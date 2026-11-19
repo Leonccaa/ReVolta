@@ -91,6 +91,9 @@ class EngineCoreReadyResponse:
     supports_lora: bool
     max_loras: int
     lookup_stats_registration: LookupStatsRegistration | None = None
+    # Whether a disaggregated consumer accepts placeholder metadata without
+    # embedding tensors.
+    allow_missing_mm_embeddings: bool = False
 
 
 class EngineCoreRequest(

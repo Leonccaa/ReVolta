@@ -1490,7 +1490,10 @@ def _sm70_qsa_lexicographic_topk_op():
     return torch.ops._C.qsa_lexicographic_topk
 
 
-@triton.jit(do_not_specialize=["NP", "NL"])
+@triton.jit(
+    do_not_specialize=["NP", "NL"],
+    do_not_specialize_on_alignment=["Positions"],
+)
 def _shared_key_local_inputs_kernel(
     Positions,
     Lengths,

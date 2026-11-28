@@ -926,6 +926,20 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         if (
             isinstance(self.speculator, DFlash2Speculator)
+            and self.cudagraph_manager is not None
+            and self.cudagraph_manager.cudagraph_mode.has_full_cudagraphs()
+        ):
+            from vllm.v1.worker.gpu.model_states.mamba_hybrid import (
+                MambaHybridModelState,
+            )
+
+            if isinstance(self.model_state, MambaHybridModelState):
+                self.model_state.warmup_dflash2_grouped_metadata(
+                    self.block_tables.get_dummy_block_tables(1), self.attn_groups
+                )
+
+        if (
+            isinstance(self.speculator, DFlash2Speculator)
             and self.rejection_sampler is not None
             and hasattr(self.model, "get_topk_tokens_and_logits")
             and warmup_dflash2_sparse_target_rejection(

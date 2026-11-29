@@ -28,6 +28,7 @@ from vllm.v1.worker.gpu.spec_decode.dflash.speculator import (
     PREPARE_DFLASH_INPUTS_TILE_CAP,
     DFlashSpeculator,
 )
+from vllm.v1.worker.gpu.spec_decode.dflash2.sparse_rejection import _TARGET_TOP_K
 from vllm.v1.worker.gpu.warmup import (
     _dflash_warmup_profiles,
     _host_kv_warmup_profiles,
@@ -822,3 +823,113 @@ def test_warmup_skips_greedy_profile_without_switch(
     for output in executions:
         for req in output.scheduled_new_reqs:
             assert req.sampling_params.temperature != 0.0
+
+
+def _mtp_runner(sm70_sparse_target_sampling: bool | str, method: str = "mtp") -> Any:
+    attention_spec = _full_attention_spec()
+    return SimpleNamespace(
+        dcp_size=1,
+        num_speculative_steps=4,
+        scheduler_config=SimpleNamespace(
+            max_num_seqs=4,
+            max_num_batched_tokens=128,
+        ),
+        max_model_len=128,
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        kv_cache_config=SimpleNamespace(
+            kv_cache_groups=[SimpleNamespace(kv_cache_spec=attention_spec)],
+            num_blocks=64,
+        ),
+        vllm_config=SimpleNamespace(
+            num_lookahead_tokens=4,
+            speculative_config=SimpleNamespace(method=method),
+            kernel_config=SimpleNamespace(
+                sm70_greedy_verify=False,
+                sm70_sparse_target_sampling=sm70_sparse_target_sampling,
+            ),
+        ),
+        model_state=SimpleNamespace(max_encoder_len=0),
+        is_pooling_model=False,
+        is_last_pp_rank=True,
+        model_config=SimpleNamespace(get_vocab_size=lambda: 64),
+        kv_connector=SimpleNamespace(set_disabled=lambda disabled: None),
+    )
+
+
+def test_warmup_compact_profile_passes_the_device_top64_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With device_top64 on, warmup runs one extra single-request prefill plus
+    draft-carrying decode with the parameters the compact target route gates on,
+    so its Top64 sort and greedy-draft rejection kernels compile at startup
+    instead of on the first qualifying request."""
+    runner = _mtp_runner("device_top64")
+    executions: list[Any] = []
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+
+    warmup_kernels(runner, executions.append, lambda _: None)
+
+    # 4 x 6 tokens of the ordinary profile, then the single-request one.
+    prefill, decode = executions[-3], executions[-2]
+    assert prefill.scheduled_new_reqs and len(prefill.scheduled_new_reqs) == 1
+    assert prefill.total_num_scheduled_tokens == 6
+    assert executions[0].total_num_scheduled_tokens == 24
+
+    params = prefill.scheduled_new_reqs[0].sampling_params
+    assert params is not None
+    # try_mtp_compact_target_rejection compares these two for equality.
+    assert params.temperature == 1.0
+    assert params.top_p == 0.95
+    # _supports_sparse_sampling_contract requires the verifier target top-k.
+    assert params.top_k == _TARGET_TOP_K
+    assert params.min_p == 0.0
+    assert params.logprobs is None
+    assert params.prompt_logprobs is None
+    assert params.logprob_token_ids is None
+    assert params.min_tokens == 0
+    assert params.frequency_penalty == 0.0
+    assert params.presence_penalty == 0.0
+    assert params.repetition_penalty == 1.0
+    assert not params.logit_bias
+    assert not params._bad_words_token_ids
+
+    # The route runs on the following draft-carrying uniform decode step.
+    (req_id,) = list(prefill.num_scheduled_tokens)
+    assert list(decode.num_scheduled_tokens) == [req_id]
+    assert decode.num_spec_tokens_to_schedule == runner.num_speculative_steps
+    assert decode.scheduled_spec_decode_tokens == {
+        req_id: [0] * runner.num_speculative_steps
+    }
+    assert decode.num_scheduled_tokens[req_id] == 1 + runner.num_speculative_steps
+    # The ordinary profile keeps the all-features sampler-warmup parameters.
+    assert executions[0].scheduled_new_reqs[0].sampling_params.logprobs == 5
+
+
+@pytest.mark.parametrize(
+    ("sampling", "method"),
+    [
+        # Switch off, and the guarded PCIe value that truncates the shortlist
+        # to the target top-k, i.e. a different kernel width.
+        (False, "mtp"),
+        (True, "mtp"),
+        # No compact route without MTP.
+        ("device_top64", "dflash"),
+    ],
+)
+def test_warmup_skips_compact_profile_when_the_route_is_inactive(
+    monkeypatch: pytest.MonkeyPatch,
+    sampling: bool | str,
+    method: str,
+) -> None:
+    runner = _mtp_runner(sampling, method)
+    executions: list[Any] = []
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+
+    warmup_kernels(runner, executions.append, lambda _: None)
+
+    # Only the ordinary profile: prefill, draft decode, cleanup.
+    assert len(executions) == 3
+    assert executions[0].total_num_scheduled_tokens == 24
+    for output in executions:
+        for req in output.scheduled_new_reqs:
+            assert req.sampling_params.temperature == 0.9

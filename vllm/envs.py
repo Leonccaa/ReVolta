@@ -1187,8 +1187,8 @@ def deprecated_env(
 
 
 # Research switches promoted to VLLM_SM70_* names (0.2.0rc5 and 0.2.0rc12):
-# old name -> registered name. The old names are honoured for one release
-# with a FutureWarning; the new name wins when both are set.
+# old name -> registered name. The old names stay honoured, with a
+# FutureWarning, until 0.3.0; the new name wins when both are set.
 PROMOTED_RESEARCH_ENVS = {
     "REVOLTA_QSA_GROUPED_LPT": "VLLM_SM70_QSA_GROUPED_LPT",
     "REVOLTA_SKINNY_MPLAN": "VLLM_SM70_GDN_SKINNY_MPLAN",
@@ -1198,11 +1198,11 @@ PROMOTED_RESEARCH_ENVS = {
 }
 # Release that drops each promoted switch's old alias, keyed by new name.
 _PROMOTED_REMOVALS = {
-    "VLLM_SM70_QSA_GROUPED_LPT": "0.2.0rc6",
-    "VLLM_SM70_GDN_SKINNY_MPLAN": "0.2.0rc6",
-    "VLLM_SM70_HOST_DECODE_FAST": "0.2.0rc13",
-    "VLLM_SM70_QSA_LOCAL_INPUTS_FUSED": "0.2.0rc13",
-    "VLLM_SM70_CHECKPOINT_CACHE_DROP": "0.2.0rc13",
+    "VLLM_SM70_QSA_GROUPED_LPT": "0.3.0",
+    "VLLM_SM70_GDN_SKINNY_MPLAN": "0.3.0",
+    "VLLM_SM70_HOST_DECODE_FAST": "0.3.0",
+    "VLLM_SM70_QSA_LOCAL_INPUTS_FUSED": "0.3.0",
+    "VLLM_SM70_CHECKPOINT_CACHE_DROP": "0.3.0",
 }
 
 
@@ -4715,7 +4715,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         category="tuning",
         declared_default="True",
         effective_default=(
-            "True; REVOLTA_RESEARCH_HOST_DECODE_FAST also controls it until 0.2.0rc13."
+            "True; REVOLTA_RESEARCH_HOST_DECODE_FAST also controls it until 0.3.0."
         ),
         automatic_conditions=(),
         acceleration_paths=("Host-history decode (host KV)",),
@@ -4732,7 +4732,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         declared_default="True",
         effective_default=(
             "True; REVOLTA_RESEARCH_QSA_LOCAL_INPUTS_FUSED also controls "
-            "it until 0.2.0rc13."
+            "it until 0.3.0."
         ),
         automatic_conditions=(),
         acceleration_paths=("QSA shared-key scoring (DCP shard)",),
@@ -4789,7 +4789,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         category="tuning",
         declared_default="False",
         effective_default=(
-            "False; REVOLTA_QSA_GROUPED_LPT=1 also enables it until 0.2.0rc6."
+            "False; REVOLTA_QSA_GROUPED_LPT=1 also enables it until 0.3.0."
         ),
         automatic_conditions=(
             "vllm/revolta_profile.py:apply_revolta_profile sets '1' for hybrid "
@@ -4844,7 +4844,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         category="tuning",
         declared_default="False",
         effective_default=(
-            "False; REVOLTA_SKINNY_MPLAN=1 also enables it until 0.2.0rc6."
+            "False; REVOLTA_SKINNY_MPLAN=1 also enables it until 0.3.0."
         ),
         automatic_conditions=(
             "vllm/revolta_profile.py:apply_revolta_profile sets '1' for hybrid "
@@ -4856,7 +4856,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "REVOLTA_QSA_GROUPED_LPT": env_var(
         deprecated_env(
             "REVOLTA_QSA_GROUPED_LPT",
-            "0.2.0rc6",
+            "0.3.0",
             "Use VLLM_SM70_QSA_GROUPED_LPT.",
             _promoted_flag("VLLM_SM70_QSA_GROUPED_LPT"),
         ),
@@ -4871,7 +4871,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "REVOLTA_SKINNY_MPLAN": env_var(
         deprecated_env(
             "REVOLTA_SKINNY_MPLAN",
-            "0.2.0rc6",
+            "0.3.0",
             "Use VLLM_SM70_GDN_SKINNY_MPLAN.",
             _promoted_flag("VLLM_SM70_GDN_SKINNY_MPLAN"),
         ),
@@ -4886,7 +4886,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "REVOLTA_RESEARCH_HOST_DECODE_FAST": env_var(
         deprecated_env(
             "REVOLTA_RESEARCH_HOST_DECODE_FAST",
-            "0.2.0rc13",
+            "0.3.0",
             "Use VLLM_SM70_HOST_DECODE_FAST.",
             _promoted_flag("VLLM_SM70_HOST_DECODE_FAST", "1"),
         ),
@@ -4901,7 +4901,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "REVOLTA_RESEARCH_QSA_LOCAL_INPUTS_FUSED": env_var(
         deprecated_env(
             "REVOLTA_RESEARCH_QSA_LOCAL_INPUTS_FUSED",
-            "0.2.0rc13",
+            "0.3.0",
             "Use VLLM_SM70_QSA_LOCAL_INPUTS_FUSED.",
             _promoted_flag("VLLM_SM70_QSA_LOCAL_INPUTS_FUSED", "1"),
         ),
@@ -4916,7 +4916,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "REVOLTA_RESEARCH_CHECKPOINT_CACHE_DROP": env_var(
         deprecated_env(
             "REVOLTA_RESEARCH_CHECKPOINT_CACHE_DROP",
-            "0.2.0rc13",
+            "0.3.0",
             "Use VLLM_SM70_CHECKPOINT_CACHE_DROP.",
             _promoted_flag("VLLM_SM70_CHECKPOINT_CACHE_DROP", "1"),
         ),
@@ -11998,7 +11998,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_DEBUG": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_DEBUG",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: bool(int(os.getenv("VLLM_DFLASH_DDTREE_DEBUG", "0"))),
         ),
@@ -12017,7 +12017,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_ENABLE_HYBRID_TREE_STATE": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_ENABLE_HYBRID_TREE_STATE",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: bool(
                 int(os.getenv("VLLM_DFLASH_DDTREE_ENABLE_HYBRID_TREE_STATE", "0"))
@@ -12038,7 +12038,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_FUSED_GDN": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_FUSED_GDN",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: bool(int(os.getenv("VLLM_DFLASH_DDTREE_FUSED_GDN", "1"))),
         ),
@@ -12057,7 +12057,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_TRITON_BRANCH_ATTN": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_TRITON_BRANCH_ATTN",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: bool(int(os.getenv("VLLM_DFLASH_DDTREE_TRITON_BRANCH_ATTN", "1"))),
         ),
@@ -12076,7 +12076,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_TRITON_BRANCH_ATTN_STRICT": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_TRITON_BRANCH_ATTN_STRICT",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: bool(
                 int(os.getenv("VLLM_DFLASH_DDTREE_TRITON_BRANCH_ATTN_STRICT", "0"))
@@ -12097,7 +12097,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_COMPACT_DRAFTER_CONTEXT": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_COMPACT_DRAFTER_CONTEXT",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: bool(
                 int(os.getenv("VLLM_DFLASH_DDTREE_COMPACT_DRAFTER_CONTEXT", "1"))
@@ -16382,8 +16382,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         category="configuration",
         declared_default="True",
         effective_default=(
-            "True; REVOLTA_RESEARCH_CHECKPOINT_CACHE_DROP also controls it "
-            "until 0.2.0rc13."
+            "True; REVOLTA_RESEARCH_CHECKPOINT_CACHE_DROP also controls it until 0.3.0."
         ),
         automatic_conditions=(),
         acceleration_paths=("Checkpoint loading (startup, GPU worker)",),
@@ -16789,7 +16788,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_ATTN_COMPACT_BATCH": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_ATTN_COMPACT_BATCH",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_ATTN_COMPACT_BATCH"),
         ),
@@ -16813,7 +16812,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_CONV_KERNEL": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_CONV_KERNEL",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_CONV_KERNEL"),
         ),
@@ -16836,7 +16835,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_DISABLE_GDN_FAST_BUILD": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_DISABLE_GDN_FAST_BUILD",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_DISABLE_GDN_FAST_BUILD"),
         ),
@@ -16860,7 +16859,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_DISABLE_GDN_FAST_BUILD_CACHE": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_DISABLE_GDN_FAST_BUILD_CACHE",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_DISABLE_GDN_FAST_BUILD_CACHE"),
         ),
@@ -16884,7 +16883,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_ENABLE_GDN_FAST_BUILD": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_ENABLE_GDN_FAST_BUILD",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_ENABLE_GDN_FAST_BUILD"),
         ),
@@ -16908,7 +16907,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_ENABLE_GDN_FAST_BUILD_CACHE": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_ENABLE_GDN_FAST_BUILD_CACHE",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_ENABLE_GDN_FAST_BUILD_CACHE"),
         ),
@@ -16932,7 +16931,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_ENGINE_PROFILE": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_ENGINE_PROFILE",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_ENGINE_PROFILE"),
         ),
@@ -16954,7 +16953,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_FAST_BUILD_DEBUG": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_FAST_BUILD_DEBUG",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_FAST_BUILD_DEBUG"),
         ),
@@ -16973,7 +16972,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_FORCE_MAMBA_COMPACT": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_FORCE_MAMBA_COMPACT",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_FORCE_MAMBA_COMPACT"),
         ),
@@ -16997,7 +16996,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_GDN_FAST_BUILD_TRITON": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_GDN_FAST_BUILD_TRITON",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_GDN_FAST_BUILD_TRITON"),
         ),
@@ -17021,7 +17020,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_GDN_SHARED_COMMON": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_GDN_SHARED_COMMON",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_GDN_SHARED_COMMON"),
         ),
@@ -17045,7 +17044,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_GPU_SAMPLER": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_GPU_SAMPLER",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_GPU_SAMPLER"),
         ),
@@ -17067,7 +17066,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_LINEAR_GDN": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_LINEAR_GDN",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_LINEAR_GDN"),
         ),
@@ -17091,7 +17090,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_MAMBA_COMPACT_BATCH": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_MAMBA_COMPACT_BATCH",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_MAMBA_COMPACT_BATCH"),
         ),
@@ -17115,7 +17114,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_METADATA_PROFILE": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_METADATA_PROFILE",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_METADATA_PROFILE"),
         ),
@@ -17143,7 +17142,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_PATH_PROBE": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_PATH_PROBE",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_PATH_PROBE"),
         ),
@@ -17167,7 +17166,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_PATH_PROBE_LAYER": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_PATH_PROBE_LAYER",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_PATH_PROBE_LAYER"),
         ),
@@ -17192,7 +17191,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_PATH_PROBE_MAX_REPORTS": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_PATH_PROBE_MAX_REPORTS",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_PATH_PROBE_MAX_REPORTS"),
         ),
@@ -17216,7 +17215,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_PATH_PROBE_NODE_LIMIT": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_PATH_PROBE_NODE_LIMIT",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_PATH_PROBE_NODE_LIMIT"),
         ),
@@ -17240,7 +17239,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_PROFILE": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_PROFILE",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_PROFILE"),
         ),
@@ -17264,7 +17263,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_QLA_GDN": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_QLA_GDN",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_QLA_GDN"),
         ),
@@ -17288,7 +17287,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_SERIAL_GDN": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_SERIAL_GDN",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_SERIAL_GDN"),
         ),
@@ -17312,7 +17311,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_SKIP_MAMBA_COMPACT": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_SKIP_MAMBA_COMPACT",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_SKIP_MAMBA_COMPACT"),
         ),
@@ -17336,7 +17335,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_STOCHASTIC_TOPK_LOGITS": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_STOCHASTIC_TOPK_LOGITS",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_STOCHASTIC_TOPK_LOGITS"),
         ),
@@ -17359,7 +17358,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_TARGET_FORWARD_NVTX": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_TARGET_FORWARD_NVTX",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_TARGET_FORWARD_NVTX"),
         ),
@@ -17383,7 +17382,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_TARGET_FORWARD_PROFILER_STEP": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_TARGET_FORWARD_PROFILER_STEP",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_TARGET_FORWARD_PROFILER_STEP"),
         ),
@@ -17407,7 +17406,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_TRACE_JSONL": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_TRACE_JSONL",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_TRACE_JSONL"),
         ),
@@ -17439,7 +17438,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_TRACE_KV_CACHE_DIFF": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_TRACE_KV_CACHE_DIFF",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_TRACE_KV_CACHE_DIFF"),
         ),
@@ -17463,7 +17462,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_TRITON_SAMPLER": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_TRITON_SAMPLER",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_TRITON_SAMPLER"),
         ),
@@ -17491,7 +17490,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE"),
         ),
@@ -17519,7 +17518,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE_CONTEXT": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE_CONTEXT",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE_CONTEXT"),
         ),
@@ -17543,7 +17542,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE_TOPK": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE_TOPK",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE_TOPK"),
         ),
@@ -17567,7 +17566,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_WORKER_PROFILE": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_WORKER_PROFILE",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_WORKER_PROFILE"),
         ),
@@ -17616,7 +17615,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DEBUG_COORD_TRACE": env_var(
         deprecated_env(
             "VLLM_DFLASH_DEBUG_COORD_TRACE",
-            "0.2.0rc6",
+            "0.3.0",
             "glm5next is outside the supported models; the switch goes away with it.",
             lambda: os.getenv("VLLM_DFLASH_DEBUG_COORD_TRACE"),
         ),
@@ -17642,7 +17641,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DEBUG_PP_AUX_DUMP_LIMIT": env_var(
         deprecated_env(
             "VLLM_DFLASH_DEBUG_PP_AUX_DUMP_LIMIT",
-            "0.2.0rc6",
+            "0.3.0",
             "glm5next is outside the supported models; the switch goes away with it.",
             lambda: os.getenv("VLLM_DFLASH_DEBUG_PP_AUX_DUMP_LIMIT"),
         ),
@@ -20479,7 +20478,7 @@ RETIRING_ENVS: dict[str, str] = {
 def validate_environ(hard_fail: bool) -> None:
     for name in sorted(set(RETIRING_ENVS) & set(os.environ)):
         logger.warning(
-            "%s is deprecated and will be removed in 0.2.0rc6: %s.",
+            "%s is deprecated and will be removed in 0.3.0: %s.",
             name,
             RETIRING_ENVS[name],
         )

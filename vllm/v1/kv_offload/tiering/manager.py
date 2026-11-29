@@ -22,9 +22,10 @@ Key Design Principles:
 
 import time
 from collections import defaultdict
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
+from typing import Any
 
 import numpy as np
 
@@ -40,7 +41,11 @@ from vllm.v1.kv_offload.base import (
     RequestOffloadingContext,
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
-from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager, ssd_snapshot
+from vllm.v1.kv_offload.cpu.manager import (
+    CPUOffloadingManager,
+    GroupedCPUOffloadingManager,
+    ssd_snapshot,
+)
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.tiering.base import (
     JobId,
@@ -657,6 +662,8 @@ class TieringOffloadingManager(OffloadingManager):
         return {
             "region_bytes": capacity,
             "allocated_main_bytes": used,
+            "allocated_state_bytes": 0,
+            "allocated_draft_bytes": 0,
             **ssd_snapshot(self.ssd_caches()),
         }
 
@@ -768,3 +775,33 @@ class TieringOffloadingManager(OffloadingManager):
             bounded(tier.shutdown, "tiering-drain")
         # Do not release the primary view while any tier still owns IO.
         bounded(self.primary_tier.shutdown, "tiering-primary-close")
+
+
+class TieringGroupedOffloadingManager(GroupedCPUOffloadingManager):
+    """Grouped manager whose per-group pools are tiering managers."""
+
+    def __init__(
+        self,
+        managers: Mapping[int, TieringOffloadingManager],
+        state_groups: Collection[int],
+    ):
+        super().__init__(managers)
+        self.tiers = managers
+        self.state_groups = frozenset(state_groups)
+
+    def tier_snapshot(self) -> dict[str, int]:
+        """Store-state byte fields: per-kind CPU pool use and SSD tier use."""
+        snapshot = {
+            "region_bytes": 0,
+            "allocated_main_bytes": 0,
+            "allocated_state_bytes": 0,
+            "allocated_draft_bytes": 0,
+        }
+        caches: dict[int, Any] = {}
+        for group, manager in self.tiers.items():
+            capacity, used = manager.primary_tier.pool_bytes()
+            kind = "state" if group in self.state_groups else "main"
+            snapshot["region_bytes"] += capacity
+            snapshot[f"allocated_{kind}_bytes"] += used
+            caches.update((id(c), c) for c in manager.ssd_caches())
+        return {**snapshot, **ssd_snapshot(caches.values())}

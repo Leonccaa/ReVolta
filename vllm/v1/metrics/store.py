@@ -435,6 +435,10 @@ class StoreMetrics:
                     gpu_t_idx=pool.index_cache_target,
                     gpu_hot_capacity_slots=pool.hot_slots(),
                 )
+        from vllm.v1.kv_offload.tiering.manager import (
+            TieringGroupedOffloadingManager,
+            TieringOffloadingManager,
+        )
         from vllm.v1.kv_offload.unified.manager import UnifiedStoreManager
 
         if isinstance(manager, UnifiedStoreManager):
@@ -454,8 +458,12 @@ class StoreMetrics:
             totals.update(
                 {f"reservation_{k}": v for k, v in manager.ledger.events.items()}
             )
-        elif (tier_snapshot := getattr(manager, "tier_snapshot", None)) is not None:
-            gauges.update({f"unified_{k}": v for k, v in tier_snapshot().items()})
+        elif isinstance(
+            manager, (TieringOffloadingManager, TieringGroupedOffloadingManager)
+        ):
+            gauges.update(
+                {f"unified_{k}": v for k, v in manager.tier_snapshot().items()}
+            )
         if exact_end is not None:
             totals.update({f"exact_end_{k}": v for k, v in exact_end.events.items()})
         if ledger is not None:

@@ -218,6 +218,24 @@ The engine selects the interconnect automatically and each worker logs `SM70 int
 | `VLLM_SM70_NVLINK_HC` | boolean | `0` | `0`, `1` | 0.2.0 | experimental | Flash-Next HC sharding, fused all-reduce and HC, and the QSA DCP2 query exchange and output merge over NVLink. All six GPU pairs must have direct NVLink and native peer atomics; `VLLM_SM70_INTERCONNECT=nvlink` does not bypass this check. The [NVLink TP4 profile](#nvlink-tp4-auto-configuration) sets it to `1` and sets `sm70_hc_ll_async: true` to allow it with asynchronous scheduling. The QSA route takes FP16 queries with six 256-element heads per rank and up to 64 rows. It can change floating-point rounding. |
 | `VLLM_SM70_DCP2_P2P` | boolean | `0` | `0`, `1` | 0.2.0 | experimental | QSA DCP2 query and packed output/LSE exchange through the registered PCIe switch push buffers, with the A2A DCP backend (the Flash-Next default). It covers eager uniform decode and dedicated FULL decode graphs up to 53 rows; PIECEWISE graphs keep NCCL. In 0.2.0 tests with four GPUs and AWQ, it gave no stable gain in cold time to first token or decode, and fixed-prompt outputs matched the NCCL path token for token. Needs the native extension from the same build. |
 
+### Measured all-reduce route selection (experimental)
+
+`topology_all_reduce` in `--kernel-config` opts a single-node tensor-parallel group into the measured peer all-reduce ported from 1CatAI/1Cat-vLLM#1245 ([#280](https://github.com/Leonccaa/ReVolta/pull/280)). Before the first model compilation and graph capture it maps which ranks reach each other directly, generates peer-reduction schedules for the activation widths this model and draft serve, compiles and qualifies them, and times each against the path the group already uses. It installs a schedule only when that measurement is more than 1% faster, so a group whose existing path wins keeps it; the winner is cached and requalified on later starts. It is off by default and the ReVolta profile never turns it on. TP1 groups, multi-node groups and tensors that do not match a tuned width, dtype or alignment keep the ordinary dispatch.
+
+| Key | Type | Default | Effect |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | Qualify, measure and install at startup. |
+| `precision` | `fp16`, `fp32` | `fp16` | `fp32` sums and partial transfers round less, at the cost of conversions and more bytes on the wire. Inputs and outputs stay FP16 in both. |
+| `cache_dir` | path | `null` | Where to keep selections; `null` uses a `topology-selections` directory under PyTorch's extension build root. |
+
+```bash
+--kernel-config '{"topology_all_reduce": {"enabled": true}}'
+```
+
+Qualification needs `nvidia-smi`, CUDA IPC and a CUDA/Ninja toolchain, and it costs about a minute of startup. The `Topology all-reduce rank=... setup=... widths=[...]` line reports the time and which method won each width. On the two interconnects ReVolta is validated on (four GPUs under one PCIe switch with P2P, and four GPUs whose six pairs are directly connected by NVLink), the measurement kept the existing path at every width, so we see no gain on either.
+
+The layouts it was written for are ones we have not measured: a two-GPU NVLink group, two GPUs under one PCIe switch, eight GPUs mixing NVLink and PCIe peer links, and PCIe peer access across switches. The gains there are upstream estimates from collective timings, not served-model measurements. If you serve on such a board, try it and tell us in [an issue](https://github.com/Leonccaa/ReVolta/issues) what the startup line reported and how your tokens/s changed.
+
 ## Sampling parameters
 
 These are request-scope settings. The server takes default sampling values from the checkpoint's `generation_config.json` (`temperature` 1.0, `top_p` 0.95, `top_k` 20), but only for fields that a request leaves out. Many chat clients send their own `temperature` and `top_p`, so check the client settings. Qwen recommends:

@@ -203,3 +203,72 @@ def test_module_load_weights_accepts_tensors_split_across_calls():
         storage = module.ngram_embedding.storage
         assert torch.equal(storage[:, :16], weight[8:16])
         assert torch.equal(storage[:, 16:], scale[8:16].view(torch.uint8))
+
+
+@pytest.mark.parametrize(
+    ("tp_size", "start", "end"), [(1, 0, 12), (4, 6, 9), (4, 0, 3)]
+)
+def test_forward_skips_rows_owned_by_other_ranks(monkeypatch, tp_size, start, end):
+    # Ids owned by another rank must reach the gather as -1 (no table read);
+    # the pre-reduce output must equal the old "read row 0, then mask" result.
+    import triton
+    from triton.runtime.interpreter import InterpretedFunction
+
+    rows, d = 12, 160
+    local = end - start
+    weight = torch.arange(local * d // 2, dtype=torch.int64).byte().reshape(-1, d // 2)
+    scale = (torch.arange(local * d // 16).reshape(local, d // 16) % 127).byte()
+    storage = torch.cat((weight, scale), -1).contiguous()
+    gscale = torch.tensor(0.037)
+    layer = object.__new__(ple.NVFP4PinnedPLEEmbedding)
+    torch.nn.Module.__init__(layer)
+    layer.tp_size = tp_size
+    layer.shard_indices = type(
+        "S",
+        (),
+        dict(
+            org_vocab_start_index=start,
+            org_vocab_end_index=end,
+            num_org_vocab_padding=0,
+            added_vocab_start_index=rows,
+            added_vocab_end_index=rows,
+        ),
+    )()
+    layer.quant_method = ple.NVFP4PLEMethod()
+    layer.embedding_dim = d
+    layer.output_dtype = torch.float16
+    layer.weight_scale_2 = gscale
+    layer.layer_name = "ple"
+    layer.row_bytes = storage.shape[1]
+    layer._host_ptr = storage
+
+    gather_k = InterpretedFunction(ple._gather_rows.fn)
+    dequant_k = InterpretedFunction(ple._dequant_rows.fn)
+    seen = []
+
+    def fake_gather(ids, output, global_scale, name):
+        seen.append(ids.clone())
+        n = ids.numel()
+        buf = torch.empty((n, layer.row_bytes), dtype=torch.uint8)
+        gather_k[(n,)](
+            storage, ids, buf, layer.row_bytes,
+            triton.next_power_of_2(layer.row_bytes),
+        )  # fmt: skip
+        dequant_k[(n,)](buf, global_scale, output, d, 256)
+
+    monkeypatch.setattr(torch.ops.vllm, "nvfp4_ple_gather", fake_gather, raising=False)
+    monkeypatch.setattr(ple, "tensor_model_parallel_all_reduce", lambda t: t)
+
+    ids = torch.tensor([[start, 0, rows - 1], [end - 1, 7, start]])
+    out = layer.forward(ids)
+
+    owned = (ids >= start) & (ids < end)
+    local_ids = torch.where(owned, ids - start, -1)
+    assert torch.equal(seen[0], local_ids.reshape(-1))
+    expected = torch.zeros(ids.shape + (d,), dtype=torch.float16)
+    for pos in owned.nonzero().tolist():
+        i = int(local_ids[tuple(pos)])
+        expected[tuple(pos)] = dequantize_nvfp4_cpu(
+            weight[i : i + 1], scale[i : i + 1].view(torch.float8_e4m3fn), gscale
+        )[0]
+    assert torch.equal(out.view(torch.int16), expected.view(torch.int16))

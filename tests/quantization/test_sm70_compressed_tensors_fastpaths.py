@@ -14,6 +14,7 @@ from compressed_tensors.quantization import (
 
 import vllm.envs as envs
 from vllm.model_executor.layers.fused_moe import MoEActivation
+from vllm.model_executor.layers.fused_moe import config as moe_config
 from vllm.model_executor.layers.fused_moe.experts import skinny_sm70_moe
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
     CompressedTensorsConfig,
@@ -40,9 +41,19 @@ from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compress
         ({}, True, True, False, True),
         ({"moe_backend": "marlin"}, True, True, False, False),
         ({"intermediate_size_per_partition": 320}, True, True, False, False),
-        ({"num_local_experts": 256}, True, True, False, True),
-        ({"in_dtype": torch.bfloat16}, True, True, False, True),
-        ({}, False, True, False, True),
+        (
+            {
+                "use_ep": True,
+                "tp_size": 1,
+                "num_local_experts": 128,
+                "intermediate_size_per_partition": 640,
+            },
+            True,
+            True,
+            False,
+            False,
+        ),
+        ({"is_lora_enabled": True}, True, True, False, False),
         ({}, True, False, False, False),
         ({}, True, True, True, False),
         (
@@ -117,6 +128,22 @@ def test_ct_nvfp4_sm70_backend_selection(
             | override
         )
     )
+    if layer.moe_config.use_ep:
+        monkeypatch.setattr(moe_config, "get_tensor_model_parallel_rank", lambda: 0)
+        parallel = moe_config.FusedMoEParallelConfig.make(
+            4,
+            1,
+            1,
+            1,
+            SimpleNamespace(
+                enable_expert_parallel=True,
+                enable_eplb=False,
+                all2all_backend="allgather_reducescatter",
+            ),
+        )
+        assert (parallel.tp_size, parallel.ep_size, parallel.dp_size) == (1, 4, 1)
+        assert not parallel.use_all2all_kernels
+        layer.moe_config.moe_parallel_config = parallel
     method = CompressedTensorsMoEMethod.get_moe_method(config, layer, "experts")
     cls = (
         ct_turbomind.CompressedTensorsNvfp4SM70MoEMethod

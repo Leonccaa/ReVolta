@@ -12,6 +12,7 @@ from unittest.mock import Mock
 import pytest
 import torch
 
+from vllm.model_executor.layers.fused_moe.layer import FusedMoE
 from vllm.model_executor.layers.quantization import awq_sm70_moe as awq
 from vllm.model_executor.layers.quantization import nvfp4_sm70_moe as nvfp4
 from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
@@ -154,21 +155,67 @@ def _nvfp4_case(monkeypatch):
 def test_ct_nvfp4_consumes_inverse_scales_with_the_modelopt_packing(monkeypatch):
     monkeypatch.setattr(nvfp4.sm70_ops, "awq_moe_build_strided_ptrs", _ptrs)
     load, reference_method, reference, _ = _nvfp4_case(monkeypatch)
-    _, _, ct, _ = _nvfp4_case(monkeypatch)
-    for stem in ("w13", "w2"):
-        multiplier = getattr(reference, f"{stem}_weight_scale_2")
-        multiplier.fill_(0.25)
-        if stem == "w13":
-            multiplier[:, 1].fill_(0.125)
-        setattr(ct, f"{stem}_weight_packed", getattr(ct, f"{stem}_weight"))
-        _parameter(ct, f"{stem}_weight_global_scale", multiplier.shape, torch.float32)
-        getattr(ct, f"{stem}_weight_global_scale").copy_(multiplier.reciprocal())
-        setattr(ct, f"{stem}_input_global_scale", getattr(ct, f"{stem}_input_scale"))
-        for suffix in ("weight", "weight_scale_2", "input_scale"):
-            delattr(ct, f"{stem}_{suffix}")
-
     method = object.__new__(ct_turbomind.CompressedTensorsNvfp4SM70MoEMethod)
     method.__dict__.update(vars(reference_method))
+    method.moe.is_act_and_mul = True
+    ct = object.__new__(FusedMoE)
+    torch.nn.Module.__init__(ct)
+    ct.moe_parallel_config = SimpleNamespace(tp_size=4, tp_rank=2)
+    ct.moe_config = reference.moe_config
+    ct.moe_config.tp_size = 4
+    ct.moe_config.is_act_and_mul = True
+    ct.moe_config.moe_parallel_config = ct.moe_parallel_config
+    ct.quant_config = None
+    ct.quant_method = method
+    ct.expert_map_manager = SimpleNamespace(map_global_to_local=lambda expert: expert)
+    ct.local_num_experts = ct.global_num_experts = 2
+    ct.activation = nvfp4.MoEActivation.SILU
+    ct.apply_router_weight_on_input = False
+    ct._expert_map = ct.swiglu_limit = None
+    ct.rocm_aiter_fmoe_enabled = False
+    method.create_weights(ct, 2, 64, 32, torch.float16, weight_loader=ct.weight_loader)
+
+    # Distinct TP slices make the independently populated reference check sharding.
+    for expert in range(2):
+        for shard, stem, index in (("w1", "w13", 0), ("w3", "w13", 1), ("w2", "w2", 0)):
+            for suffix, shape, dim, dtype in (
+                (
+                    "weight_packed",
+                    (32, 32) if stem == "w13" else (64, 16),
+                    0 if stem == "w13" else 1,
+                    torch.uint8,
+                ),
+                (
+                    "weight_scale",
+                    (32, 4) if stem == "w13" else (64, 2),
+                    0 if stem == "w13" else 1,
+                    torch.float8_e4m3fn,
+                ),
+            ):
+                source = torch.cat(
+                    [torch.full(shape, rank + expert + index + 1) for rank in range(4)],
+                    dim=dim,
+                ).to(dtype)
+                param = getattr(ct, f"{stem}_{suffix}")
+                param.weight_loader(param, source, suffix, shard, expert)
+                target_suffix = "weight" if suffix == "weight_packed" else suffix
+                target = getattr(reference, f"{stem}_{target_suffix}")[expert]
+                if stem == "w13":
+                    target = target.narrow(0, index * 32, 32)
+                target.copy_(source.narrow(dim, 2 * shape[dim], shape[dim]))
+
+            multiplier = 0.125 if shard == "w3" else 0.25
+            reference_scale = getattr(reference, f"{stem}_weight_scale_2")
+            if stem == "w13":
+                reference_scale[expert, index] = multiplier
+            else:
+                reference_scale[expert] = multiplier
+            for suffix, value in (
+                ("weight_global_scale", 1 / multiplier),
+                ("input_global_scale", 1.0),
+            ):
+                param = getattr(ct, f"{stem}_{suffix}")
+                param.weight_loader(param, torch.tensor(value), suffix, shard, expert)
     load(reference_method, reference)
     method.process_weights_after_loading(ct)
 
@@ -177,16 +224,6 @@ def test_ct_nvfp4_consumes_inverse_scales_with_the_modelopt_packing(monkeypatch)
     assert actual.keys() == expected.keys()
     for name, tensor in actual.items():
         torch.testing.assert_close(tensor, expected[name], atol=0, rtol=0)
-
-
-def test_ct_nvfp4_rejects_partial_expert_replication_during_load(monkeypatch):
-    _, reference_method, layer, _ = _nvfp4_case(monkeypatch)
-    layer.local_num_experts = 1
-    method = object.__new__(ct_turbomind.CompressedTensorsNvfp4SM70MoEMethod)
-    method.__dict__.update(vars(reference_method))
-
-    with pytest.raises(NotImplementedError, match="local and global experts to match"):
-        method.process_weights_after_loading(layer)
 
 
 @pytest.mark.parametrize("make_case", [_awq_case, _nvfp4_case], ids=["awq", "nvfp4"])

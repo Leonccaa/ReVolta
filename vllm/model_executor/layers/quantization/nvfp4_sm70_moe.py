@@ -776,7 +776,7 @@ _CHECKPOINT_FIELDS: Final = {
 
 
 def _validate_weight_layout(
-    layer: RoutedExperts, *, checkpoint_format: _CheckpointFormat = "modelopt"
+    layer: RoutedExperts, *, checkpoint_format: _CheckpointFormat
 ) -> None:
     w13_weight, w2_weight, w13_global, w2_global, *_ = _CHECKPOINT_FIELDS[
         checkpoint_format

@@ -30,8 +30,11 @@ class CompressedTensorsNvfp4SM70MoEMethod(
 def make_nvfp4_moe_method(
     layer: torch.nn.Module, layer_name: str, *, use_a16: bool
 ) -> FusedMoEMethodBase:
-    if should_use_nvfp4_moe_turbomind() and not _sm70_moe_backend_requested_explicitly(
-        layer
+    if (
+        should_use_nvfp4_moe_turbomind()
+        and not layer.moe_config.use_ep
+        and not layer.moe_config.is_lora_enabled
+        and not _sm70_moe_backend_requested_explicitly(layer)
     ):
         try:
             validate_nvfp4_sm70_moe_contract(layer.moe_config)

@@ -448,8 +448,8 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         passed to the sparse kernel: the remapped IDs are not positions, and
         the selection is already causal (the remap also drops columns at or
         past each request's length). Under DCP2, small uniform decode steps
-        read the planar INT8 hot pool with the native H12 reader when the
-        layer admits it, like the GPU arm.
+        read the FP16 or planar INT8 hot pool with the native H12 reader
+        when the layer admits it, like the GPU arm.
 
         With ``prefill_gather="union"`` a mixed step (more query rows than a
         decode step) instead fills the union of its selections into the hot
@@ -1014,12 +1014,8 @@ def _sm70_qsa_paged_h12_admitted(
     tp_size: int,
     geometry: tuple[int, int, int],
 ) -> bool:
-    """Admit the native H12 reader for a TP4/DCP2 SM70 target layer.
-
-    Host main K/V uses the INT8 instance on the planar hot pool; FP16 host
-    history keeps the Triton reader."""
+    """Admit the native H12 reader for a TP4/DCP2 SM70 target layer."""
     kernel_config = vllm_config.kernel_config
-    host_kv = kernel_config.long_context_kv
     if kv_cache_dtype == "int8":
         enabled = kernel_config.sm70_qsa_paged_int8_h12 is True
     else:
@@ -1036,11 +1032,6 @@ def _sm70_qsa_paged_h12_admitted(
         and tp_size == 4
         and geometry == (6, 1, 256)
         and vllm_config.model_config.dtype == torch.float16
-        and (
-            not host_kv.enabled
-            or host_kv.main_kv_placement == "gpu"
-            or kv_cache_dtype == "int8"
-        )
         and current_platform.is_device_capability(70)
     )
 

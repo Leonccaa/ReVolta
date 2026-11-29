@@ -761,11 +761,15 @@ class KernelConfig:
 
     sm70_mtp_bounded_target_head: bool = False
     """Select greedy target tokens on SM70 Flash-Next MTP with a bounded QPN8
-    vocabulary search (1CatAI v1.5.4): candidates are scored with the original
-    FP16 head, and rows whose bound is inconclusive run the full FP16 head.
-    Applies to TP-local argmax pairs of at most 64 rows. Shares the FP8 copy
-    of the head with the draft QPN8 head, else adds it (about 0.16 GB per rank
-    at TP4)."""
+    vocabulary search (1CatAI v1.5.4): a QPN8 coarse projection bounds every
+    vocabulary entry, the 128 highest-bound candidates per rank are rescored
+    from the original FP16 head, and a row certifies only when its winner
+    strictly exceeds every discarded bound on every TP rank. Rows the bound
+    cannot decide run the full FP16 head, so every row returns the dense
+    argmax token. Applies to TP-local argmax pairs of at most 12 rows, where
+    the search measured faster than the dense head; larger batches and heads
+    with a bias keep the dense head. Shares the FP8 copy of the head with the
+    draft QPN8 head, else adds it (about 0.16 GB per rank at TP4)."""
 
     sm70_sparse_target_sampling: bool | Literal["device_top64"] = False
     """Compact target sampling for SM70 MRv2 with uniform MTP3-5,

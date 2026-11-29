@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""MRV2 warmup must reserve the same speculative KV tail as the scheduler."""
+"""MRV2 warmup must match the scheduler's KV block reservation."""
 
 from types import SimpleNamespace
 from typing import Any
@@ -14,10 +14,12 @@ from vllm.config.vllm import VllmConfig
 from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryShape
 from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
 from vllm.triton_utils import triton
+from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_cache_interface import (
     CircularBufferSpec,
     FullAttentionSpec,
     MambaSpec,
+    MLAAttentionSpec,
     UniformTypeKVCacheSpecs,
 )
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import (
@@ -61,6 +63,7 @@ def test_kernel_prefill_warmup_runs_default_batch_and_extra_profile(
     connector_states: list[bool] = []
     attention_spec = _full_attention_spec()
     runner = SimpleNamespace(
+        dcp_size=1,
         num_speculative_steps=4,
         scheduler_config=SimpleNamespace(
             max_num_seqs=4,
@@ -152,6 +155,83 @@ def _full_attention_spec() -> FullAttentionSpec:
     )
 
 
+@pytest.mark.parametrize(("dcp_size", "sharded_prefill"), [(1, 8), (2, 4)])
+def test_long_warmup_reserves_global_dcp_blocks(
+    monkeypatch: pytest.MonkeyPatch, dcp_size: int, sharded_prefill: int
+) -> None:
+    groups = []
+    for sharded in (True, False):
+        spec = FullAttentionSpec(
+            block_size=1024,
+            num_kv_heads=1,
+            head_size=1,
+            dtype=torch.float16,
+            dcp_sharded=sharded,
+        )
+        group_spec = UniformTypeKVCacheSpecs.from_specs({"attention": spec}, dcp_size)
+        assert group_spec is not None
+        groups.append(SimpleNamespace(kv_cache_spec=group_spec))
+    runner = SimpleNamespace(
+        dcp_size=dcp_size,
+        num_speculative_steps=0,
+        hc_sp_min_tokens=1,
+        scheduler_config=SimpleNamespace(max_num_seqs=1, max_num_batched_tokens=8192),
+        max_model_len=16384,
+        compilation_config=SimpleNamespace(static_forward_context={}),
+        kv_cache_config=SimpleNamespace(kv_cache_groups=groups, num_blocks=32),
+        vllm_config=SimpleNamespace(num_lookahead_tokens=0),
+        model_state=SimpleNamespace(),
+        is_pooling_model=False,
+        is_last_pp_rank=False,
+        kv_connector=SimpleNamespace(set_disabled=lambda disabled: None),
+    )
+    executions: list[Any] = []
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    warmup_kernels(runner, executions.append, lambda *_: None)
+
+    prefill, decode, _ = executions[-3:]
+    assert prefill.total_num_scheduled_tokens == 8192
+    assert decode.scheduled_cached_reqs.num_computed_tokens == [8192]
+    assert decode.total_num_scheduled_tokens == 1
+    assert [len(ids) for ids in prefill.scheduled_new_reqs[0].block_ids] == [
+        sharded_prefill,
+        8,
+    ]
+    assert tuple(map(len, decode.scheduled_cached_reqs.new_block_ids[0])) == (1, 1)
+
+
+def test_reserved_block_count_production_page_geometry() -> None:
+    # 1600-token global page at DCP2: main KV shards over DCP (800 rows per
+    # rank), the index group shards over the TP4 group (400 rows per rank).
+    # Production puts both in one mixed-type group, main first.
+    main = FullAttentionSpec(
+        block_size=800, num_kv_heads=1, head_size=1, dtype=torch.float16
+    )
+    index = MLAAttentionSpec(
+        block_size=400,
+        num_kv_heads=1,
+        head_size=1,
+        dtype=torch.float16,
+        shard_world=4,
+    )
+    group = UniformTypeKVCacheSpecs.from_specs({"main": main, "index": index}, 2)
+    assert group is not None
+    assert group.global_block_size(2) == 1600
+    assert (
+        _reserved_block_count(
+            8192,
+            group,
+            dcp_size=2,
+            num_lookahead_tokens=0,
+            max_model_len=16384,
+            max_encoder_len=0,
+        )
+        == 6
+    )
+    # The per-rank block size of the main member would reserve 11 blocks.
+    assert cdiv(8192, main.block_size) == 11
+
+
 def _mamba_spec(mode: str) -> MambaSpec:
     return MambaSpec(
         block_size=BLOCK_SIZE,
@@ -195,6 +275,7 @@ def test_reserved_block_count_matches_speculative_tail(spec, expected) -> None:
         _reserved_block_count(
             14,
             spec,
+            dcp_size=1,
             num_lookahead_tokens=NUM_SPEC_TOKENS + 1,
             max_model_len=MAX_MODEL_LEN,
             max_encoder_len=0,
@@ -218,6 +299,7 @@ def test_warmup_numbers_block_ids_per_block_space(
     per_request_states = _reserved_block_count(
         6 + 1 + 4,
         mamba_spec,
+        dcp_size=1,
         num_lookahead_tokens=4,
         max_model_len=64,
         max_encoder_len=0,
@@ -229,6 +311,7 @@ def test_warmup_numbers_block_ids_per_block_space(
         primary=1,
     )
     runner = SimpleNamespace(
+        dcp_size=1,
         num_speculative_steps=4,
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=128),
         max_model_len=64,
@@ -305,6 +388,7 @@ def _host_kv_runner(
         hot_metrics=None,
     )
     runner = SimpleNamespace(
+        dcp_size=1,
         num_speculative_steps=4,
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=256),
         max_model_len=256,
@@ -427,6 +511,7 @@ def test_warmup_without_host_kv_attaches_no_steps(
 ) -> None:
     attention_spec = _full_attention_spec()
     runner = SimpleNamespace(
+        dcp_size=1,
         num_speculative_steps=4,
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=128),
         max_model_len=64,
@@ -468,6 +553,7 @@ def _dflash_runner(
 ) -> Any:
     attention_spec = _full_attention_spec()
     return SimpleNamespace(
+        dcp_size=1,
         num_speculative_steps=num_query_per_req - 1,
         speculator=_dflash_speculator(num_query_per_req),
         scheduler_config=SimpleNamespace(

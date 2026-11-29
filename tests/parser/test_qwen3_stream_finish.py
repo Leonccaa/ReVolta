@@ -160,3 +160,29 @@ def test_responses_serving_propagates_finish(parser, finish, empty_terminal):
     assert not any(
         event.type == "response.function_call_arguments.delta" for event in events
     )
+
+
+@pytest.mark.parametrize("empty_terminal", [False, True])
+def test_finish_keeps_bare_json_arguments_of_the_last_batch(parser, empty_terminal):
+    """The finish flush joins the call fields of the delta it ends with."""
+    request = _request(tool_choice="auto")
+    tok = parser.model_tokenizer
+    delta = parser.parse_delta(
+        "</think><tool_call>",
+        tok.encode("</think><tool_call>", add_special_tokens=False),
+        request,
+        finished=False,
+    )
+    last = '\n<function=f>{"a": 1}'
+    last_ids = tok.encode(last, add_special_tokens=False)
+    delta = parser.parse_delta(last, last_ids, request, finished=not empty_terminal)
+    arguments = "".join(
+        call.function.arguments or "" for call in (delta.tool_calls if delta else [])
+    )
+    if empty_terminal:
+        flush = parser.parse_delta("", [], request, finished=True)
+        arguments += "".join(
+            call.function.arguments or ""
+            for call in (flush.tool_calls if flush else [])
+        )
+    assert arguments == '{"a": 1}'

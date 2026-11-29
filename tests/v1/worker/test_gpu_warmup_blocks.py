@@ -2,9 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """MRV2 warmup must reserve the same speculative KV tail as the scheduler."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
+import numpy as np
 import pytest
 import torch
 
@@ -322,7 +324,7 @@ def _host_kv_runner(
             block_segments=None,
             host_kv_layers=["qsa.0"],
         ),
-        vllm_config=SimpleNamespace(num_lookahead_tokens=0),
+        vllm_config=SimpleNamespace(num_lookahead_tokens=0, speculative_config=None),
         model_state=SimpleNamespace(max_encoder_len=0),
         is_pooling_model=False,
         is_last_pp_rank=True,
@@ -406,6 +408,127 @@ def test_host_kv_warmup_runs_host_steps(monkeypatch: pytest.MonkeyPatch) -> None
 
     # Serving must still perform its own first-step reset.
     assert runner._host_history_live is False
+
+
+def test_mtp_int8_host_kv_warmup_adds_divisible_prefill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.models.qwen4_exp.nvidia.host_kv import history_kernels
+    from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryStore
+    from vllm.models.qwen4_exp.nvidia.host_kv.staged_write import prefill_slots
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    runner, executions = _host_kv_runner(slots_per_block=0)
+    runner.num_speculative_steps = 5
+    runner.vllm_config.speculative_config = SimpleNamespace(method="mtp")
+    shape = replace(
+        runner.host_history.shape,
+        dtype=torch.int8,
+        head_dim=256,
+        hot_slots=1024,
+        layout_cache_dtype="int8",
+    )
+    store = HostHistoryStore(shape, ["qsa.0"], device="cpu")
+    runner.host_history = store
+    runner._host_write_group = 0
+    tables = {0: list(range(1, 17))}
+    runner.block_tables = SimpleNamespace(
+        cpu_mirrors=[tables], group_cp=lambda _: (2, 0), cp_interleave=1
+    )
+    store.bind_pages([(i, i) for i in range(1, 17)])
+    calls: list[int] = []
+    kernel = history_kernels.write_slots_vector
+
+    class VectorKernel:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                calls.append(args[9])
+                return kernel[grid](*args, **kwargs)
+
+            return launch
+
+    monkeypatch.setattr(history_kernels, "write_slots_vector", VectorKernel())
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+
+    def execute(output: Any) -> None:
+        executions.append(output)
+        if output.scheduled_new_reqs and output.total_num_scheduled_tokens == 80:
+            batch = SimpleNamespace(
+                idx_mapping_np=np.array([0]),
+                num_scheduled_tokens=np.array([80]),
+                num_computed_prefill_tokens_np=np.array([0]),
+                is_prefilling_np=np.array([True]),
+                num_tokens_after_padding=80,
+            )
+            GPUModelRunner._set_host_write_plan(runner, batch, CUDAGraphMode.NONE)
+            slots = torch.tensor(
+                prefill_slots(tables, [0], [80], [0], [True], 80, 8, 2, 0, 1),
+                dtype=torch.int64,
+            )
+            key = torch.ones((80, 1, 256), dtype=torch.float16)
+            store.layers[0].write(key, key, slots, "int8", torch.ones(1), torch.ones(1))
+
+    try:
+        warmup_kernels(runner, execute, lambda _: None)
+        assert calls == [80]
+        assert executions[-3].host_kv is not None
+    finally:
+        store.close()
+
+
+def test_mtp_grouped_gdn_warmup_uses_sequence_length(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu.model_states import mamba_hybrid
+
+    state = object.__new__(mamba_hybrid.MambaHybridModelState)
+    state._use_dflash2_fused_gdn_metadata = False
+    state._use_mtp4_fused_gdn_metadata = True
+    state._use_dflash2_grouped_smallq_metadata = False
+    state._align_mode = True
+    state.device = torch.device("cpu")
+    state.num_accepted_tokens_gpu = torch.ones(4, dtype=torch.int32)
+    state.vllm_config = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=5, num_speculative_state_tokens=lambda: 5
+        )
+    )
+    state._get_dflash2_gdn_builders = lambda groups: groups
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        mamba_hybrid,
+        "prepare_dflash2_gdn_group_metadata",
+        lambda **kw: calls.append(kw),
+    )
+    set_lazy_env(monkeypatch, "VLLM_SM70_AUX_KERNEL_WARMUP", "1")
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu.model_runner.current_platform.is_device_capability",
+        lambda _: True,
+    )
+    runner = SimpleNamespace(
+        model_state=state,
+        cudagraph_manager=SimpleNamespace(
+            cudagraph_mode=SimpleNamespace(has_full_cudagraphs=lambda: True)
+        ),
+        block_tables=SimpleNamespace(
+            get_dummy_block_tables=lambda _: (torch.zeros(1),)
+        ),
+        attn_groups=[],
+    )
+
+    GPUModelRunner._warmup_dflash2_grouped_metadata(runner)
+
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["enable_mtp4"] is True
+    assert call["num_actual_tokens"] == 6
+    assert call["common_gdn_metadata"].num_spec_decode_tokens == 6
+    assert call["state_start_indices"] is None
+    assert call["req_index_mapping"] is None
+    assert call["seq_lens"].tolist() == [6]
+    assert call["seq_lens"].dtype == torch.int32
 
 
 def test_host_kv_warmup_static_pool_has_no_roles(

@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import torch
@@ -82,7 +82,24 @@ def _host_kv_warmup_profiles(
     eager = max(captured, min(prompt_lengths, default=0)) + 1
     if eager > max_tokens:
         return []
-    return [(eager, 1), (eager, 2)]
+    profiles = [(eager, 1), (eager, 2)]
+    spec = model_runner.vllm_config.speculative_config
+    store = cast("HostHistoryStore", model_runner.host_history)
+    if (
+        spec is not None
+        and spec.method == "mtp"
+        and store.shape.staged_writethrough
+        and store.shape.layout_cache_dtype == "int8"
+    ):
+        # The vector writer specializes on whether its row count is divisible
+        # by 16. Keep the existing probes and warm the divisible class too.
+        aligned = cdiv(eager, 16) * 16
+        if aligned <= min(
+            max_tokens,
+            model_runner.max_model_len - 1 - model_runner.num_speculative_steps,
+        ):
+            profiles.append((aligned, 1))
+    return profiles
 
 
 def _dflash_warmup_profiles(

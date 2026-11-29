@@ -901,7 +901,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             host_history.begin_blocks(block_ids)
 
     def _warmup_dflash2_grouped_metadata(self) -> None:
-        """Warm grouped DFlash2 metadata kernels outside the CUDA graph.
+        """Warm grouped speculative metadata kernels outside the CUDA graph.
 
         Runs after ``warmup_kernels``: the small-query builder allocates its
         persistent buffers on the first eager decode with prefix context.
@@ -909,7 +909,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if (
             not envs.VLLM_SM70_AUX_KERNEL_WARMUP
             or not current_platform.is_device_capability(70)
-            or not isinstance(self.speculator, DFlash2Speculator)
             or self.cudagraph_manager is None
             or not self.cudagraph_manager.cudagraph_mode.has_full_cudagraphs()
         ):

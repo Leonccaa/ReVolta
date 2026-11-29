@@ -536,6 +536,7 @@ class MambaHybridModelState(DefaultModelState):
         # prepared outside the graph only for FULL speculative decode.
         if not (
             self._use_dflash2_fused_gdn_metadata
+            or self._use_mtp4_fused_gdn_metadata
             or self._use_dflash2_grouped_smallq_metadata
         ):
             return
@@ -545,7 +546,7 @@ class MambaHybridModelState(DefaultModelState):
         num_tokens = 1 + draft_tokens
         query_cpu = torch.tensor([0, num_tokens], dtype=torch.int32)
         query = query_cpu.to(self.device)
-        if self._use_dflash2_fused_gdn_metadata:
+        if self._use_dflash2_fused_gdn_metadata or self._use_mtp4_fused_gdn_metadata:
             common = compute_common_gdn_attn_metadata(
                 num_decode_draft_tokens_cpu=torch.tensor(
                     [draft_tokens], dtype=torch.int32
@@ -557,7 +558,16 @@ class MambaHybridModelState(DefaultModelState):
             )
             assert common is not None
             accepted = self.num_accepted_tokens_gpu[:1]
-            state_start = torch.zeros_like(accepted) if self._align_mode else None
+            state_start = (
+                torch.zeros_like(accepted)
+                if self._use_dflash2_fused_gdn_metadata and self._align_mode
+                else None
+            )
+            seq_lens = (
+                torch.full_like(accepted, num_tokens)
+                if self._use_mtp4_fused_gdn_metadata and self._align_mode
+                else None
+            )
             prepare_dflash2_gdn_group_metadata(
                 builders_by_group=self._get_dflash2_gdn_builders(attn_groups),
                 block_tables=block_tables,
@@ -567,6 +577,8 @@ class MambaHybridModelState(DefaultModelState):
                 descriptor=None,
                 state_start_indices=state_start,
                 req_index_mapping=state_start,
+                seq_lens=seq_lens,
+                enable_mtp4=self._use_mtp4_fused_gdn_metadata,
             )
         if self._use_dflash2_grouped_smallq_metadata:
             prepare_dflash2_smallq_group_metadata(

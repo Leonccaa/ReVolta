@@ -14,6 +14,9 @@ import torch
 
 from vllm.model_executor.layers.quantization import awq_sm70_moe as awq
 from vllm.model_executor.layers.quantization import nvfp4_sm70_moe as nvfp4
+from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe import (  # noqa: E501
+    compressed_tensors_moe_nvfp4_turbomind as ct_turbomind,
+)
 
 
 @pytest.fixture
@@ -37,6 +40,7 @@ def _ptrs(weight, scales, k_ld, q_ld, experts):
 def _awq_case(monkeypatch):
     layer = torch.nn.Module()
     layer.moe_config = SimpleNamespace(tp_size=1)
+    layer.swiglu_limit = None
     for prefix, k, n in (("w13", 64, 64), ("w2", 32, 64)):
         _parameter(layer, f"{prefix}_qweight", (2, k, n // 8), torch.int32)
         _parameter(layer, f"{prefix}_scales", (2, k // 32, n), torch.float16)
@@ -50,6 +54,8 @@ def _awq_case(monkeypatch):
             VLLM_SM70_AWQ_MOE_LEGACY_SINGLE_TOKEN_COMPACT=False,
             VLLM_SM70_AWQ_QWEN38_MOE_INDEXED_PREFILL=False,
             VLLM_SM70_AWQ_QWEN38_MOE_COMPACT_GROUPED_DECODE=False,
+            VLLM_SM70_AWQ_QWEN38_MOE_GROUPED_DECODE20=False,
+            VLLM_SM70_AWQ_QWEN38_GROUPED_QPN=False,
             VLLM_SM70_AWQ_QWEN38_MOE_W2_CHUNK_TOKENS=0,
             VLLM_SM70_AWQ_MOE_BATCHED_LAYER_ALLOWLIST=None,
             VLLM_SM70_AWQ_MOE_BATCHED_LAYER_DENYLIST=None,
@@ -66,6 +72,7 @@ def _awq_case(monkeypatch):
         group_size=32,
         pack_factor=8,
         use_batched_gemm=False,
+        moe=SimpleNamespace(experts_per_token=1),
         _allocate_buffers=lambda layer: setattr(layer, "test_buffer", torch.ones(4)),
     )
     source_names = tuple(layer._parameters)
@@ -108,6 +115,8 @@ def _nvfp4_case(monkeypatch):
         "VLLM_SM70_GLM53_MOE_FUSED_PERMUTE_Q8",
         "VLLM_SM70_GLM53_MOE_QPN_W13_Q8",
         "VLLM_SM70_NVFP4_MOE_GROUPED_DECODE",
+        "VLLM_SM70_NVFP4_MOE_GROUPED_MTP5",
+        "VLLM_SM70_NVFP4_QWEN38_MOE_RAW_GROUPED_DECODE",
     )
     monkeypatch.setattr(nvfp4, "envs", SimpleNamespace(**dict.fromkeys(flags, False)))
     for name in (
@@ -126,7 +135,8 @@ def _nvfp4_case(monkeypatch):
         return weight.clone(), scales.clone(), torch.tensor([64, 64])
 
     monkeypatch.setattr(nvfp4.sm70_ops, "nvfp4_sm70_prepare", prepare)
-    method = SimpleNamespace(
+    method = object.__new__(nvfp4.ModelOptNvFp4SM70MoEMethod)
+    method.__dict__.update(
         moe=SimpleNamespace(has_bias=False),
         _allocate_graph_safe_decode_buffers=lambda layer: setattr(
             layer, "test_buffer", torch.ones(4)
@@ -141,11 +151,57 @@ def _nvfp4_case(monkeypatch):
     )
 
 
+def test_ct_nvfp4_consumes_inverse_scales_with_the_modelopt_packing(monkeypatch):
+    monkeypatch.setattr(nvfp4.sm70_ops, "awq_moe_build_strided_ptrs", _ptrs)
+    load, reference_method, reference, _ = _nvfp4_case(monkeypatch)
+    _, _, ct, _ = _nvfp4_case(monkeypatch)
+    for stem in ("w13", "w2"):
+        multiplier = getattr(reference, f"{stem}_weight_scale_2")
+        multiplier.fill_(0.25)
+        if stem == "w13":
+            multiplier[:, 1].fill_(0.125)
+        setattr(ct, f"{stem}_weight_packed", getattr(ct, f"{stem}_weight"))
+        _parameter(ct, f"{stem}_weight_global_scale", multiplier.shape, torch.float32)
+        getattr(ct, f"{stem}_weight_global_scale").copy_(multiplier.reciprocal())
+        setattr(ct, f"{stem}_input_global_scale", getattr(ct, f"{stem}_input_scale"))
+        for suffix in ("weight", "weight_scale_2", "input_scale"):
+            delattr(ct, f"{stem}_{suffix}")
+
+    method = object.__new__(ct_turbomind.CompressedTensorsNvfp4SM70MoEMethod)
+    method.__dict__.update(vars(reference_method))
+    load(reference_method, reference)
+    method.process_weights_after_loading(ct)
+
+    expected = dict(reference.named_parameters())
+    actual = dict(ct.named_parameters())
+    assert actual.keys() == expected.keys()
+    for name, tensor in actual.items():
+        torch.testing.assert_close(tensor, expected[name], atol=0, rtol=0)
+
+
+def test_ct_nvfp4_rejects_partial_expert_replication_during_load(monkeypatch):
+    _, reference_method, layer, _ = _nvfp4_case(monkeypatch)
+    layer.local_num_experts = 1
+    method = object.__new__(ct_turbomind.CompressedTensorsNvfp4SM70MoEMethod)
+    method.__dict__.update(vars(reference_method))
+
+    with pytest.raises(NotImplementedError, match="local and global experts to match"):
+        method.process_weights_after_loading(layer)
+
+
 @pytest.mark.parametrize("make_case", [_awq_case, _nvfp4_case], ids=["awq", "nvfp4"])
 def test_release_once_after_source_removal_preserves_prepared_tensors(
     monkeypatch, make_case
 ):
     monkeypatch.setattr(awq.sm70_ops, "awq_moe_build_strided_ptrs", _ptrs)
+    if make_case is _nvfp4_case:
+        # Exercise the CUDA allocator cleanup condition with CPU tensors.
+        monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+        monkeypatch.setattr(
+            torch.accelerator,
+            "memory_stats",
+            lambda _: {"reserved_bytes.all.current": 513 * 1024 * 1024},
+        )
     load, method, reference, _ = make_case(monkeypatch)
     monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
     load(method, reference)

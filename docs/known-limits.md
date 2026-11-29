@@ -71,7 +71,7 @@ The same rounding effect crosses launches, not only batches. Changing the prefil
 - **Sleep level 2.** Not supported on the reference system (128 GiB host, PLE tables in host memory): it needs more free host memory for the model buffers than is left. Sleep level 1 works.
 - **Small KV pools.** Startup rejects a KV pool that cannot hold one maximum-length request.
 - **First start.** With an empty compile cache, the reported GPU KV capacity can be one allocation unit lower than on later starts.
-- **First start on a fully connected NVLink machine.** A public report saw the first cold start of a fresh deployment fail with `CUDA error: unspecified launch failure` during CUDA graph capture, in both of its runs (both KV formats); the second start came up cleanly each time ([#398](https://github.com/Leonccaa/ReVolta/issues/398)). Under investigation. Restarting the service is the workaround.
+- **First start on a fully connected NVLink machine.** One public report of 0.2.0 on four V100-SXM2 in a full NVLink mesh — NVFP4 checkpoint with its own MTP layer, Host KV, 1M context, asynchronous scheduling — saw the first cold start of each of its two runs (INT8 and FP16 host pools) fail with `CUDA error: unspecified launch failure` during CUDA graph capture in `initialize_from_config`; the container's automatic restart brought it up cleanly both times ([#398](https://github.com/Leonccaa/ReVolta/issues/398)). Under investigation. Restarting is what worked in that report's configuration; it is not shown to clear the error in others.
 
 #### Whole PLE table on disk (experimental)
 

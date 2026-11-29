@@ -53,6 +53,7 @@ def _spec(instance_id: str, partition_by_group: bool):
     if partition_by_group:
         spec.cpu_group_page_sizes = {0: CPU_PAGE, 1: CPU_PAGE // 2}
         spec.cpu_group_num_blocks = {g: BLOCKS for g in (0, 1)}
+        spec.cpu_state_groups = set()
     return spec
 
 

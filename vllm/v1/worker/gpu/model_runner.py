@@ -900,6 +900,29 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if host_history is not None:
             host_history.begin_blocks(block_ids)
 
+    def _warmup_dflash2_grouped_metadata(self) -> None:
+        """Warm grouped DFlash2 metadata kernels outside the CUDA graph.
+
+        Runs after ``warmup_kernels``: the small-query builder allocates its
+        persistent buffers on the first eager decode with prefix context.
+        """
+        if (
+            not envs.VLLM_SM70_AUX_KERNEL_WARMUP
+            or not current_platform.is_device_capability(70)
+            or not isinstance(self.speculator, DFlash2Speculator)
+            or self.cudagraph_manager is None
+            or not self.cudagraph_manager.cudagraph_mode.has_full_cudagraphs()
+        ):
+            return
+        from vllm.v1.worker.gpu.model_states.mamba_hybrid import (
+            MambaHybridModelState,
+        )
+
+        if isinstance(self.model_state, MambaHybridModelState):
+            self.model_state.warmup_dflash2_grouped_metadata(
+                self.block_tables.get_dummy_block_tables(1), self.attn_groups
+            )
+
     def _warmup_sm70_aux_kernels(self) -> None:
         """Warm SM70 kernels whose production cache exists only in MRV2."""
         from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
@@ -929,20 +952,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
             warmed.extend(warmup_sm70_qwen4_exp_kernels(self.vllm_config, self.device))
-
-        if (
-            isinstance(self.speculator, DFlash2Speculator)
-            and self.cudagraph_manager is not None
-            and self.cudagraph_manager.cudagraph_mode.has_full_cudagraphs()
-        ):
-            from vllm.v1.worker.gpu.model_states.mamba_hybrid import (
-                MambaHybridModelState,
-            )
-
-            if isinstance(self.model_state, MambaHybridModelState):
-                self.model_state.warmup_dflash2_grouped_metadata(
-                    self.block_tables.get_dummy_block_tables(1), self.attn_groups
-                )
 
         if (
             isinstance(self.speculator, DFlash2Speculator)

@@ -82,7 +82,7 @@ def _host_kv_warmup_profiles(
     eager = max(captured, min(prompt_lengths, default=0)) + 1
     if eager > max_tokens:
         return []
-    return [(eager, 2)] if eager in prompt_lengths else [(eager, 1), (eager, 2)]
+    return [(eager, 1), (eager, 2)]
 
 
 def _dflash_warmup_profiles(
@@ -503,7 +503,6 @@ def warmup_kernels(
             cleanup_output.finished_req_ids = set(req_ids)
             if (
                 profile_idx == 0
-                and num_spec_steps > 0
                 and envs.VLLM_SM70_AUX_KERNEL_WARMUP
                 and current_platform.is_device_capability(70)
             ):

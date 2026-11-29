@@ -897,6 +897,9 @@ class Worker(WorkerBase):
             # Run full execute_model + sample_tokens before capture: a workspace
             # resize after capture frees what the graphs point at (vLLM #55341).
             warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
+            # After warmup_kernels: the small-query builder buffers exist now.
+            if hasattr(self.model_runner, "_warmup_dflash2_grouped_metadata"):
+                self.model_runner._warmup_dflash2_grouped_metadata()
 
         cuda_graph_memory_bytes = 0
         if not self.model_config.enforce_eager:

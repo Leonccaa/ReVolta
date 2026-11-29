@@ -339,7 +339,7 @@ def test_host_kv_warmup_profiles_start_at_first_eager_size() -> None:
     # the advertised profile 33.
     assert _host_kv_warmup_profiles(runner, (6, 33)) == [(65, 1), (65, 2)]
     assert _host_kv_warmup_profiles(runner, (6, 33, 128)) == [(65, 1), (65, 2)]
-    assert _host_kv_warmup_profiles(runner, (6, 33, 65)) == [(65, 2)]
+    assert _host_kv_warmup_profiles(runner, (6, 33, 65)) == [(65, 1), (65, 2)]
     runner, _ = _host_kv_runner(max_captured_tokens=256)
     assert _host_kv_warmup_profiles(runner, (6, 33)) == []
 

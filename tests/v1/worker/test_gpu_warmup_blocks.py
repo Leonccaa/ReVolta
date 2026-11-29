@@ -2,9 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """MRV2 warmup must match the scheduler's KV block reservation."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
+import numpy as np
 import pytest
 import torch
 
@@ -406,7 +408,7 @@ def _host_kv_runner(
             block_segments=None,
             host_kv_layers=["qsa.0"],
         ),
-        vllm_config=SimpleNamespace(num_lookahead_tokens=0),
+        vllm_config=SimpleNamespace(num_lookahead_tokens=0, speculative_config=None),
         model_state=SimpleNamespace(max_encoder_len=0),
         is_pooling_model=False,
         is_last_pp_rank=True,
@@ -422,6 +424,8 @@ def test_host_kv_warmup_profiles_start_at_first_eager_size() -> None:
     # First size dispatch() cannot route to a captured graph (64), above
     # the advertised profile 33.
     assert _host_kv_warmup_profiles(runner, (6, 33)) == [(65, 1), (65, 2)]
+    assert _host_kv_warmup_profiles(runner, (6, 33, 128)) == [(65, 1), (65, 2)]
+    assert _host_kv_warmup_profiles(runner, (6, 33, 65)) == [(65, 1), (65, 2)]
     runner, _ = _host_kv_runner(max_captured_tokens=256)
     assert _host_kv_warmup_profiles(runner, (6, 33)) == []
 
@@ -488,6 +492,127 @@ def test_host_kv_warmup_runs_host_steps(monkeypatch: pytest.MonkeyPatch) -> None
 
     # Serving must still perform its own first-step reset.
     assert runner._host_history_live is False
+
+
+def test_mtp_int8_host_kv_warmup_adds_divisible_prefill(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.models.qwen4_exp.nvidia.host_kv import history_kernels
+    from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryStore
+    from vllm.models.qwen4_exp.nvidia.host_kv.staged_write import prefill_slots
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    runner, executions = _host_kv_runner(slots_per_block=0)
+    runner.num_speculative_steps = 5
+    runner.vllm_config.speculative_config = SimpleNamespace(method="mtp")
+    shape = replace(
+        runner.host_history.shape,
+        dtype=torch.int8,
+        head_dim=256,
+        hot_slots=1024,
+        layout_cache_dtype="int8",
+    )
+    store = HostHistoryStore(shape, ["qsa.0"], device="cpu")
+    runner.host_history = store
+    runner._host_write_group = 0
+    tables = {0: list(range(1, 17))}
+    runner.block_tables = SimpleNamespace(
+        cpu_mirrors=[tables], group_cp=lambda _: (2, 0), cp_interleave=1
+    )
+    store.bind_pages([(i, i) for i in range(1, 17)])
+    calls: list[int] = []
+    kernel = history_kernels.write_slots_vector
+
+    class VectorKernel:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                calls.append(args[9])
+                return kernel[grid](*args, **kwargs)
+
+            return launch
+
+    monkeypatch.setattr(history_kernels, "write_slots_vector", VectorKernel())
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+
+    def execute(output: Any) -> None:
+        executions.append(output)
+        if output.scheduled_new_reqs and output.total_num_scheduled_tokens == 80:
+            batch = SimpleNamespace(
+                idx_mapping_np=np.array([0]),
+                num_scheduled_tokens=np.array([80]),
+                num_computed_prefill_tokens_np=np.array([0]),
+                is_prefilling_np=np.array([True]),
+                num_tokens_after_padding=80,
+            )
+            GPUModelRunner._set_host_write_plan(runner, batch, CUDAGraphMode.NONE)
+            slots = torch.tensor(
+                prefill_slots(tables, [0], [80], [0], [True], 80, 8, 2, 0, 1),
+                dtype=torch.int64,
+            )
+            key = torch.ones((80, 1, 256), dtype=torch.float16)
+            store.layers[0].write(key, key, slots, "int8", torch.ones(1), torch.ones(1))
+
+    try:
+        warmup_kernels(runner, execute, lambda _: None)
+        assert calls == [80]
+        assert executions[-3].host_kv is not None
+    finally:
+        store.close()
+
+
+def test_mtp_grouped_gdn_warmup_uses_sequence_length(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+    from vllm.v1.worker.gpu.model_states import mamba_hybrid
+
+    state = object.__new__(mamba_hybrid.MambaHybridModelState)
+    state._use_dflash2_fused_gdn_metadata = False
+    state._use_mtp4_fused_gdn_metadata = True
+    state._use_dflash2_grouped_smallq_metadata = False
+    state._align_mode = True
+    state.device = torch.device("cpu")
+    state.num_accepted_tokens_gpu = torch.ones(4, dtype=torch.int32)
+    state.vllm_config = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            num_speculative_tokens=5, num_speculative_state_tokens=lambda: 5
+        )
+    )
+    state._get_dflash2_gdn_builders = lambda groups: groups
+    calls: list[dict[str, Any]] = []
+    monkeypatch.setattr(
+        mamba_hybrid,
+        "prepare_dflash2_gdn_group_metadata",
+        lambda **kw: calls.append(kw),
+    )
+    set_lazy_env(monkeypatch, "VLLM_SM70_AUX_KERNEL_WARMUP", "1")
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu.model_runner.current_platform.is_device_capability",
+        lambda _: True,
+    )
+    runner = SimpleNamespace(
+        model_state=state,
+        cudagraph_manager=SimpleNamespace(
+            cudagraph_mode=SimpleNamespace(has_full_cudagraphs=lambda: True)
+        ),
+        block_tables=SimpleNamespace(
+            get_dummy_block_tables=lambda _: (torch.zeros(1),)
+        ),
+        attn_groups=[],
+    )
+
+    GPUModelRunner._warmup_dflash2_grouped_metadata(runner)
+
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["enable_mtp4"] is True
+    assert call["num_actual_tokens"] == 6
+    assert call["common_gdn_metadata"].num_spec_decode_tokens == 6
+    assert call["state_start_indices"] is None
+    assert call["req_index_mapping"] is None
+    assert call["seq_lens"].tolist() == [6]
+    assert call["seq_lens"].dtype == torch.int32
 
 
 def test_host_kv_warmup_static_pool_has_no_roles(
@@ -581,34 +706,45 @@ def _dflash_runner(
 # default prompt (1 + 7 spec + 1) -> span 17 (tile 32); the capped tile 256
 # starts at span 129, i.e. a per-request prefill query of exactly 121 tokens.
 _DFLASH_CAPPED_TILE_PROMPT = PREPARE_DFLASH_INPUTS_TILE_CAP // 2 + 1 - 8
+_DFLASH_HALF_CAP_TILE_PROMPT = PREPARE_DFLASH_INPUTS_TILE_CAP // 4 + 1 - 8
 
 
-def test_dflash_warmup_profile_reaches_capped_tile_bucket() -> None:
-    """The draft-input kernel's tile bucket is a compile key: one prefill
-    whose query span first crosses half the cap compiles the variant every
-    longer real prefill reuses."""
+def test_dflash_warmup_profiles_reach_largest_tile_buckets() -> None:
     runner = _dflash_runner(num_query_per_req=8)
     profiles = _dflash_warmup_profiles(runner, [9, 33, 1 + 7])
-    assert profiles == [(_DFLASH_CAPPED_TILE_PROMPT, 1)]
-    span = _DFLASH_CAPPED_TILE_PROMPT + runner.speculator.num_query_per_req
-    assert triton.next_power_of_2(span) == PREPARE_DFLASH_INPUTS_TILE_CAP
+    assert profiles == [
+        (_DFLASH_HALF_CAP_TILE_PROMPT, 1),
+        (_DFLASH_CAPPED_TILE_PROMPT, 1),
+    ]
+    spans = [prompt + runner.speculator.num_query_per_req for prompt, _ in profiles]
+    assert [triton.next_power_of_2(span) for span in spans] == [
+        PREPARE_DFLASH_INPUTS_TILE_CAP // 2,
+        PREPARE_DFLASH_INPUTS_TILE_CAP,
+    ]
 
 
 def test_dflash_warmup_profile_skipped_when_covered_or_unreachable() -> None:
-    # A profile at or past the bucket boundary already compiles the tile.
+    # A longer prefill warms the capped bucket only.
     runner = _dflash_runner(num_query_per_req=8)
-    assert _dflash_warmup_profiles(runner, [9, _DFLASH_CAPPED_TILE_PROMPT]) == []
-    # The token budget cannot schedule a span that reaches the cap, so no
-    # real prefill can either: run no extra profile.
+    assert _dflash_warmup_profiles(runner, [9, 4097]) == [
+        (_DFLASH_HALF_CAP_TILE_PROMPT, 1)
+    ]
+    assert (
+        _dflash_warmup_profiles(
+            runner, [9, _DFLASH_HALF_CAP_TILE_PROMPT, _DFLASH_CAPPED_TILE_PROMPT]
+        )
+        == []
+    )
+    # The token budget can only reach the 128-token tile.
     runner = _dflash_runner(num_query_per_req=8, max_num_batched_tokens=120)
-    assert _dflash_warmup_profiles(runner, [9]) == []
+    assert _dflash_warmup_profiles(runner, [9]) == [(_DFLASH_HALF_CAP_TILE_PROMPT, 1)]
     # Not a DFlash speculative config: unchanged behavior.
     plain = _dflash_runner()
     plain.speculator = None
     assert _dflash_warmup_profiles(plain, [9]) == []
 
 
-def test_warmup_dflash_profile_compiles_capped_tile_before_serving(
+def test_warmup_dflash_profiles_compile_largest_tiles_before_serving(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     runner = _dflash_runner(num_query_per_req=8)
@@ -620,7 +756,11 @@ def test_warmup_dflash_profile_compiles_capped_tile_before_serving(
     prefill_totals = [
         o.total_num_scheduled_tokens for o in executions if o.scheduled_new_reqs
     ]
-    assert prefill_totals == [9 * 4, _DFLASH_CAPPED_TILE_PROMPT]
+    assert prefill_totals == [
+        9 * 4,
+        _DFLASH_HALF_CAP_TILE_PROMPT,
+        _DFLASH_CAPPED_TILE_PROMPT,
+    ]
 
 
 def test_warmup_greedy_profile_reaches_sm70_verify_paths(
@@ -673,8 +813,12 @@ def test_warmup_skips_greedy_profile_without_switch(
     prefill_totals = [
         o.total_num_scheduled_tokens for o in executions if o.scheduled_new_reqs
     ]
-    # Only the default batch and the capped-tile profile, no greedy profile.
-    assert prefill_totals == [9 * 4, _DFLASH_CAPPED_TILE_PROMPT]
+    # The default batch and the two input-tile profiles use sampler warmup.
+    assert prefill_totals == [
+        9 * 4,
+        _DFLASH_HALF_CAP_TILE_PROMPT,
+        _DFLASH_CAPPED_TILE_PROMPT,
+    ]
     for output in executions:
         for req in output.scheduled_new_reqs:
             assert req.sampling_params.temperature != 0.0

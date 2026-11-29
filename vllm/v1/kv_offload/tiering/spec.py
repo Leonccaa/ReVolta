@@ -41,7 +41,6 @@ from vllm.logger import init_logger
 from vllm.v1.kv_cache_interface import KVCacheConfig, kv_tensor_num_blocks
 from vllm.v1.kv_offload.base import CanonicalKVCaches, OffloadingManager
 from vllm.v1.kv_offload.cpu.gpu_worker import CpuGpuOffloadingHandlers
-from vllm.v1.kv_offload.cpu.manager import GroupedCPUOffloadingManager
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.cpu.spec import CPUOffloadingSpec
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
@@ -49,6 +48,7 @@ from vllm.v1.kv_offload.tiering.fs.config import FS_TIER_TYPES
 from vllm.v1.kv_offload.tiering.fs.identity import KV_COMPAT_EPOCH
 from vllm.v1.kv_offload.tiering.manager import (
     CPUPrimaryTierOffloadingManager,
+    TieringGroupedOffloadingManager,
     TieringOffloadingManager,
 )
 
@@ -178,7 +178,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                 cleanup.callback(region.cleanup)
                 # Same early unlink as in get_manager (#51).
                 region.unlink()
-            managers: dict[int, OffloadingManager] = {}
+            managers: dict[int, TieringOffloadingManager] = {}
             for group, region in regions.items():
                 primary = CPUPrimaryTierOffloadingManager(
                     num_blocks=self.cpu_group_num_blocks[group],
@@ -199,7 +199,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     secondary_tiers=tiers,
                     enable_events=enable_events,
                 )
-            manager = GroupedCPUOffloadingManager(managers)
+            manager = TieringGroupedOffloadingManager(managers, self.cpu_state_groups)
             cleanup.pop_all()
             return manager
 

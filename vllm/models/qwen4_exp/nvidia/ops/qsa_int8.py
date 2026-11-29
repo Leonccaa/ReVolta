@@ -265,7 +265,7 @@ def _int8_sparse_kernel(
         )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_rows"])
 def _int8_merge_kernel(
     partial_output_ptr,
     partial_lse_ptr,

@@ -39,7 +39,7 @@ from vllm.entrypoints.utils import get_max_tokens, should_include_usage
 from vllm.exceptions import VLLMValidationError
 from vllm.inputs import EngineInput
 from vllm.logger import init_logger
-from vllm.logprobs import Logprob
+from vllm.logprobs import Logprob, PromptLogprobs
 from vllm.outputs import RequestOutput
 from vllm.sampling_params import BeamSearchParams, SamplingParams
 from vllm.tokenizers import TokenizerLike
@@ -50,6 +50,17 @@ if TYPE_CHECKING:
     from vllm.entrypoints.serve.render.serving import OpenAIServingRender
 
 logger = init_logger(__name__)
+
+
+def _padded_prompt_logprobs(
+    prompt_logprobs: PromptLogprobs | None, num_prompt_tokens: int
+) -> PromptLogprobs:
+    """One entry per prompt token; a request aborted mid-prefill has logprobs
+    only for the prompt tokens it processed, or none."""
+    if prompt_logprobs is not None and len(prompt_logprobs) == num_prompt_tokens:
+        return prompt_logprobs
+    logprobs = list(prompt_logprobs or [])
+    return logprobs + [None] * (num_prompt_tokens - len(logprobs))
 
 
 class OpenAIServingCompletion(OpenAIServing):
@@ -342,7 +353,13 @@ class OpenAIServingCompletion(OpenAIServing):
                             # only return the prompt
                             delta_text = prompt_text
                             delta_token_ids = prompt_token_ids
-                            out_logprobs = prompt_logprobs
+                            out_logprobs = (
+                                _padded_prompt_logprobs(
+                                    prompt_logprobs, len(prompt_token_ids)
+                                )
+                                if request.logprobs is not None
+                                else None
+                            )
                         else:
                             # echo the prompt and first token
                             delta_text = prompt_text + output.text
@@ -350,10 +367,16 @@ class OpenAIServingCompletion(OpenAIServing):
                                 *prompt_token_ids,
                                 *output.token_ids,
                             ]
-                            out_logprobs = [
-                                *(prompt_logprobs or []),
-                                *(output.logprobs or []),
-                            ]
+                            out_logprobs = (
+                                [
+                                    *_padded_prompt_logprobs(
+                                        prompt_logprobs, len(prompt_token_ids)
+                                    ),
+                                    *(output.logprobs or []),
+                                ]
+                                if request.logprobs is not None
+                                else None
+                            )
                         prompt_token_ids_to_return = prompt_token_ids
                         has_echoed[i] = True
                     else:
@@ -510,7 +533,13 @@ class OpenAIServingCompletion(OpenAIServing):
                     assert prompt_text is not None
                     if request.max_tokens == 0:
                         token_ids = prompt_token_ids
-                        out_logprobs = prompt_logprobs
+                        out_logprobs = (
+                            _padded_prompt_logprobs(
+                                prompt_logprobs, len(prompt_token_ids)
+                            )
+                            if request.logprobs is not None
+                            else None
+                        )
                         output_text = prompt_text
                     else:
                         token_ids = [*prompt_token_ids, *output.token_ids]
@@ -518,10 +547,11 @@ class OpenAIServingCompletion(OpenAIServing):
                         if request.logprobs is None:
                             out_logprobs = None
                         else:
-                            assert prompt_logprobs is not None
                             assert output.logprobs is not None
                             out_logprobs = [
-                                *prompt_logprobs,
+                                *_padded_prompt_logprobs(
+                                    prompt_logprobs, len(prompt_token_ids)
+                                ),
                                 *output.logprobs,
                             ]
 

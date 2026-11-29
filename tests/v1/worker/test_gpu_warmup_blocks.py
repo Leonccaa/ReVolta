@@ -14,6 +14,7 @@ from vllm.config.vllm import VllmConfig
 from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryShape
 from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
 from vllm.triton_utils import triton
+from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_cache_interface import (
     CircularBufferSpec,
     FullAttentionSpec,
@@ -40,7 +41,6 @@ NUM_SPEC_TOKENS = 7
 
 def test_kernel_prefill_warmup_profiles_are_capability_advertised() -> None:
     runner = SimpleNamespace(
-        dcp_size=1,
         scheduler_config=SimpleNamespace(max_num_batched_tokens=128),
         max_model_len=64,
         compilation_config=SimpleNamespace(
@@ -203,7 +203,8 @@ def test_long_warmup_reserves_global_dcp_blocks(
 def test_reserved_block_count_production_page_geometry() -> None:
     # 1600-token global page at DCP2: main KV shards over DCP (800 rows per
     # rank), the index group shards over the TP4 group (400 rows per rank).
-    main = MLAAttentionSpec(
+    # Production puts both in one mixed-type group, main first.
+    main = FullAttentionSpec(
         block_size=800, num_kv_heads=1, head_size=1, dtype=torch.float16
     )
     index = MLAAttentionSpec(
@@ -213,19 +214,22 @@ def test_reserved_block_count_production_page_geometry() -> None:
         dtype=torch.float16,
         shard_world=4,
     )
-    for spec in (main, index):
-        assert spec.global_block_size(2) == 1600
-        assert (
-            _reserved_block_count(
-                8192,
-                spec,
-                dcp_size=2,
-                num_lookahead_tokens=0,
-                max_model_len=16384,
-                max_encoder_len=0,
-            )
-            == 6
+    group = UniformTypeKVCacheSpecs.from_specs({"main": main, "index": index}, 2)
+    assert group is not None
+    assert group.global_block_size(2) == 1600
+    assert (
+        _reserved_block_count(
+            8192,
+            group,
+            dcp_size=2,
+            num_lookahead_tokens=0,
+            max_model_len=16384,
+            max_encoder_len=0,
         )
+        == 6
+    )
+    # The per-rank block size of the main member would reserve 11 blocks.
+    assert cdiv(8192, main.block_size) == 11
 
 
 def _mamba_spec(mode: str) -> MambaSpec:

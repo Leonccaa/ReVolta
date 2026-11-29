@@ -338,6 +338,8 @@ def test_host_kv_warmup_profiles_start_at_first_eager_size() -> None:
     # First size dispatch() cannot route to a captured graph (64), above
     # the advertised profile 33.
     assert _host_kv_warmup_profiles(runner, (6, 33)) == [(65, 1), (65, 2)]
+    assert _host_kv_warmup_profiles(runner, (6, 33, 128)) == [(65, 1), (65, 2)]
+    assert _host_kv_warmup_profiles(runner, (6, 33, 65)) == [(65, 2)]
     runner, _ = _host_kv_runner(max_captured_tokens=256)
     assert _host_kv_warmup_profiles(runner, (6, 33)) == []
 
@@ -495,34 +497,45 @@ def _dflash_runner(
 # default prompt (1 + 7 spec + 1) -> span 17 (tile 32); the capped tile 256
 # starts at span 129, i.e. a per-request prefill query of exactly 121 tokens.
 _DFLASH_CAPPED_TILE_PROMPT = PREPARE_DFLASH_INPUTS_TILE_CAP // 2 + 1 - 8
+_DFLASH_HALF_CAP_TILE_PROMPT = PREPARE_DFLASH_INPUTS_TILE_CAP // 4 + 1 - 8
 
 
-def test_dflash_warmup_profile_reaches_capped_tile_bucket() -> None:
-    """The draft-input kernel's tile bucket is a compile key: one prefill
-    whose query span first crosses half the cap compiles the variant every
-    longer real prefill reuses."""
+def test_dflash_warmup_profiles_reach_largest_tile_buckets() -> None:
     runner = _dflash_runner(num_query_per_req=8)
     profiles = _dflash_warmup_profiles(runner, [9, 33, 1 + 7])
-    assert profiles == [(_DFLASH_CAPPED_TILE_PROMPT, 1)]
-    span = _DFLASH_CAPPED_TILE_PROMPT + runner.speculator.num_query_per_req
-    assert triton.next_power_of_2(span) == PREPARE_DFLASH_INPUTS_TILE_CAP
+    assert profiles == [
+        (_DFLASH_HALF_CAP_TILE_PROMPT, 1),
+        (_DFLASH_CAPPED_TILE_PROMPT, 1),
+    ]
+    spans = [prompt + runner.speculator.num_query_per_req for prompt, _ in profiles]
+    assert [triton.next_power_of_2(span) for span in spans] == [
+        PREPARE_DFLASH_INPUTS_TILE_CAP // 2,
+        PREPARE_DFLASH_INPUTS_TILE_CAP,
+    ]
 
 
 def test_dflash_warmup_profile_skipped_when_covered_or_unreachable() -> None:
-    # A profile at or past the bucket boundary already compiles the tile.
+    # A longer prefill warms the capped bucket only.
     runner = _dflash_runner(num_query_per_req=8)
-    assert _dflash_warmup_profiles(runner, [9, _DFLASH_CAPPED_TILE_PROMPT]) == []
-    # The token budget cannot schedule a span that reaches the cap, so no
-    # real prefill can either: run no extra profile.
+    assert _dflash_warmup_profiles(runner, [9, 4097]) == [
+        (_DFLASH_HALF_CAP_TILE_PROMPT, 1)
+    ]
+    assert (
+        _dflash_warmup_profiles(
+            runner, [9, _DFLASH_HALF_CAP_TILE_PROMPT, _DFLASH_CAPPED_TILE_PROMPT]
+        )
+        == []
+    )
+    # The token budget can only reach the 128-token tile.
     runner = _dflash_runner(num_query_per_req=8, max_num_batched_tokens=120)
-    assert _dflash_warmup_profiles(runner, [9]) == []
+    assert _dflash_warmup_profiles(runner, [9]) == [(_DFLASH_HALF_CAP_TILE_PROMPT, 1)]
     # Not a DFlash speculative config: unchanged behavior.
     plain = _dflash_runner()
     plain.speculator = None
     assert _dflash_warmup_profiles(plain, [9]) == []
 
 
-def test_warmup_dflash_profile_compiles_capped_tile_before_serving(
+def test_warmup_dflash_profiles_compile_largest_tiles_before_serving(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     runner = _dflash_runner(num_query_per_req=8)
@@ -534,7 +547,11 @@ def test_warmup_dflash_profile_compiles_capped_tile_before_serving(
     prefill_totals = [
         o.total_num_scheduled_tokens for o in executions if o.scheduled_new_reqs
     ]
-    assert prefill_totals == [9 * 4, _DFLASH_CAPPED_TILE_PROMPT]
+    assert prefill_totals == [
+        9 * 4,
+        _DFLASH_HALF_CAP_TILE_PROMPT,
+        _DFLASH_CAPPED_TILE_PROMPT,
+    ]
 
 
 def test_warmup_greedy_profile_reaches_sm70_verify_paths(
@@ -587,8 +604,12 @@ def test_warmup_skips_greedy_profile_without_switch(
     prefill_totals = [
         o.total_num_scheduled_tokens for o in executions if o.scheduled_new_reqs
     ]
-    # Only the default batch and the capped-tile profile, no greedy profile.
-    assert prefill_totals == [9 * 4, _DFLASH_CAPPED_TILE_PROMPT]
+    # The default batch and the two input-tile profiles use sampler warmup.
+    assert prefill_totals == [
+        9 * 4,
+        _DFLASH_HALF_CAP_TILE_PROMPT,
+        _DFLASH_CAPPED_TILE_PROMPT,
+    ]
     for output in executions:
         for req in output.scheduled_new_reqs:
             assert req.sampling_params.temperature != 0.0

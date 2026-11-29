@@ -613,3 +613,32 @@ def test_end_tags_on_the_closing_fence_line(tokenizer, req, wrapped, burst):
     (_, calls), (_, streamed) = _both_paths(tokenizer, req, text, burst)
     assert [name for name, _ in calls] == ["write"]
     assert streamed == calls
+
+
+@pytest.mark.parametrize("burst", [1, 5])
+@pytest.mark.parametrize(
+    "bad",
+    ['{"file_path": "/tmp/a.py",}', "{'file_path': 'a'}", '{"file_path": '],
+    ids=["trailing_comma", "single_quote", "missing_value"],
+)
+def test_call_after_a_malformed_bare_json_call(tokenizer, req, bad, burst):
+    text = f"<tool_call>\n<function=Read>{bad}</function>\n</tool_call>\n{XML_CALL}"
+    (_, calls), (_, streamed) = _both_paths(tokenizer, req, text, burst)
+    assert streamed == calls
+    assert [json.loads(args) for _, args in calls] == [
+        {},
+        {"file_path": "/tmp/b.py"},
+    ]
+
+
+@pytest.mark.parametrize("burst", [1, 5])
+def test_function_header_text_inside_an_xml_parameter(tokenizer, req, burst):
+    text = (
+        "<tool_call>\n<function=write>\n<parameter=content>\n"
+        'Format: <function=Read>{"file_path":\n</parameter>\n</function>\n'
+        "</tool_call>\n" + XML_CALL
+    )
+    (_, calls), (_, streamed) = _both_paths(tokenizer, req, text, burst)
+    assert streamed == calls
+    assert [name for name, _ in calls] == ["write", "Read"]
+    assert json.loads(calls[1][1]) == {"file_path": "/tmp/b.py"}

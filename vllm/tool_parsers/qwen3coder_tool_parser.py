@@ -230,11 +230,13 @@ class Qwen3CoderToolParser(ToolParser):
             return None
         try:
             return start, json.JSONDecoder().raw_decode(text, start)[1]
-        except json.JSONDecodeError:
-            # The prefix may still grow into a valid object (an unfinished
-            # escape or number), so keep it masked; a bad object falls back
-            # when the call completes.
-            return start, len(text)
+        except json.JSONDecodeError as error:
+            # A prefix that may still grow into a valid object fails only at
+            # its unfinished tail, so no tag follows the error; keep it masked
+            # to the end. A bad object is left to the completion fallback.
+            if error.msg.startswith("Unterminated") or "<" not in text[error.pos :]:
+                return start, len(text)
+            return None
 
     def _protected_ranges(self, text: str) -> list[tuple[int, int]]:
         """Return the ranges of text whose tags are not tool call markup.

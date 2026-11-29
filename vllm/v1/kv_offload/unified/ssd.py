@@ -1617,6 +1617,7 @@ class UnitSsdStore:
             **classified,
             **dirty_by_kind,
             "ssd_bytes": self.cache._bytes,
+            "ssd_capacity_bytes": self.cache.max_size_bytes or 0,
             "ssd_reserved_bytes": self.cache._reserved,
             **{
                 key: orphans[key]

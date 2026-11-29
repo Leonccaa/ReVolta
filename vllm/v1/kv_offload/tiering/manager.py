@@ -40,7 +40,7 @@ from vllm.v1.kv_offload.base import (
     RequestOffloadingContext,
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
-from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
+from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager, ssd_snapshot
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.tiering.base import (
     JobId,
@@ -102,6 +102,12 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         ``view[b]``.
         """
         return self._kv_memoryview
+
+    def pool_bytes(self) -> tuple[int, int]:
+        """(capacity, in-use) bytes of the CPU pool across all workers."""
+        row = self._mmap_region._row_stride
+        used = self._num_blocks - self._get_num_free_blocks()
+        return self._num_blocks * row, used * row
 
     def shutdown(self) -> None:
         super().shutdown()
@@ -644,6 +650,22 @@ class TieringOffloadingManager(OffloadingManager):
             for queue in self._delayed.values()
             if queue.latest_only
         )
+
+    def tier_snapshot(self) -> dict[str, int]:
+        capacity, used = self.primary_tier.pool_bytes()
+        # An ungrouped CPU row holds every KV group, so it is not split by kind.
+        return {
+            "region_bytes": capacity,
+            "allocated_main_bytes": used,
+            **ssd_snapshot(self.ssd_caches()),
+        }
+
+    def ssd_caches(self) -> list:
+        return [
+            cache
+            for tier in self.secondary_tiers
+            if (cache := getattr(tier, "_cache", None)) is not None
+        ]
 
     def delayed_write_stats(self) -> dict[str, dict[str, int]]:
         return {tier.tier_type: q.summary() for tier, q in self._delayed.items()}

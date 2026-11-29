@@ -199,7 +199,7 @@ class TieringOffloadingSpec(CPUOffloadingSpec):
                     secondary_tiers=tiers,
                     enable_events=enable_events,
                 )
-            manager = GroupedCPUOffloadingManager(managers)
+            manager = GroupedCPUOffloadingManager(managers, self.cpu_state_groups)
             cleanup.pop_all()
             return manager
 

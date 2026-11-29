@@ -454,6 +454,8 @@ class StoreMetrics:
             totals.update(
                 {f"reservation_{k}": v for k, v in manager.ledger.events.items()}
             )
+        elif (tier_snapshot := getattr(manager, "tier_snapshot", None)) is not None:
+            gauges.update({f"unified_{k}": v for k, v in tier_snapshot().items()})
         if exact_end is not None:
             totals.update({f"exact_end_{k}": v for k, v in exact_end.events.items()})
         if ledger is not None:

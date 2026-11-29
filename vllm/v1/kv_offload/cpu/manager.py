@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Collection, Iterable, Mapping
-from typing import Literal
+from typing import Any, Literal
 
 from vllm.v1.kv_offload.base import (
     LoadStoreSpec,
@@ -31,6 +31,17 @@ _CACHE_POLICIES: dict[str, type[CachePolicy]] = {
 # "superseded" marks blocks the scheduler had demoted as superseded states.
 # "reset" counts blocks dropped by ``reset_cache`` (no removal event).
 EVICTION_REASONS: tuple[str, ...] = ("capacity", "superseded", "reset", "dependency")
+
+
+def ssd_snapshot(caches) -> dict[str, int]:
+    """SSD tier use and budget; the cache is shared by all groups of a root."""
+    caches = list(caches)
+    if not caches:
+        return {}
+    return {
+        "ssd_bytes": sum(c._bytes for c in caches),
+        "ssd_capacity_bytes": sum(c.max_size_bytes or 0 for c in caches),
+    }
 
 
 class CPUOffloadingManager(OffloadingManager):
@@ -357,8 +368,28 @@ class GroupedCPUOffloadingManager(OffloadingManager):
     repeat across groups; the GPU transfer spec carries the original group ID.
     """
 
-    def __init__(self, managers: Mapping[int, OffloadingManager]):
+    def __init__(
+        self,
+        managers: Mapping[int, OffloadingManager],
+        state_groups: Collection[int] = (),
+    ):
         self.managers = managers
+        self.state_groups = frozenset(state_groups)
+
+    def tier_snapshot(self) -> dict[str, int]:
+        """Store-state byte fields: per-kind CPU pool use and SSD tier use."""
+        snapshot = {"region_bytes": 0, "allocated_main_bytes": 0}
+        caches: dict[int, Any] = {}
+        tiers: Mapping[int, Any] = self.managers
+        for group, manager in tiers.items():
+            capacity, used = manager.primary_tier.pool_bytes()
+            kind = "state" if group in self.state_groups else "main"
+            snapshot["region_bytes"] += capacity
+            snapshot[f"allocated_{kind}_bytes"] = (
+                snapshot.get(f"allocated_{kind}_bytes", 0) + used
+            )
+            caches.update((id(c), c) for c in manager.ssd_caches())
+        return {**snapshot, **ssd_snapshot(caches.values())}
 
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
         contexts = [m.on_new_request(req_context) for m in self.managers.values()]

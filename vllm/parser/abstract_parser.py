@@ -802,6 +802,21 @@ class DelegatingParser(Parser):
                     delta_message.content = (delta_message.content or "") + (
                         flush_delta.content or ""
                     )
+                    for call in flush_delta.tool_calls:
+                        sent = next(
+                            (
+                                tc
+                                for tc in delta_message.tool_calls
+                                if tc.index == call.index
+                            ),
+                            None,
+                        )
+                        if sent is None or sent.function is None:
+                            delta_message.tool_calls.append(call)
+                        elif call.function is not None:
+                            sent.function.arguments = (
+                                sent.function.arguments or ""
+                            ) + (call.function.arguments or "")
         return delta_message
 
 

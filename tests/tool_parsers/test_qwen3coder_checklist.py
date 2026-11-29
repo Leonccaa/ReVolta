@@ -349,7 +349,7 @@ def test_tool_call_after_a_code_fence_is_a_call(tokenizer, req):
     merged = _merge(calls)
     assert len(merged) == 1
     assert json.loads(merged[0][1]) == {"file_path": "/tmp/a.py"}
-    assert "```" in content
+    assert content == f"Example:\n```\n{FENCED_CALL}\n```\nDone.\n"
 
 
 def test_bare_function_in_a_code_fence_is_content(tokenizer, req):
@@ -443,3 +443,110 @@ def test_string_argument_is_streamed_on_safe_boundaries(tokenizer, req, burst):
         trailing = len(accumulated) - len(accumulated.rstrip("\\"))
         assert trailing % 2 == 0, accumulated
         assert "�" not in fragment, fragment
+
+
+# Cases found by review: each runs on the real tokenizer, in both paths.
+
+XML_CALL = (
+    "<tool_call>\n<function=Read>\n<parameter=file_path>\n/tmp/b.py\n"
+    "</parameter>\n</function>\n</tool_call>"
+)
+JSON_WRAPPED = '<tool_call>{"name": "Read", "arguments": {"file_path": "/tmp/a.py"}}'
+
+
+def _both_paths(tokenizer, req, text, burst):
+    content, calls = _non_streaming(_parser(tokenizer, req), req, text)
+    streamed_content, streamed, _ = _streaming(
+        _parser(tokenizer, req), tokenizer, req, text, burst
+    )
+    return (content, calls), (streamed_content, _merge(streamed))
+
+
+@pytest.mark.parametrize("burst", [1, 5])
+def test_xml_call_after_a_bare_json_call(tokenizer, req, burst):
+    text = (
+        '<tool_call>\n<function=Read>{"file_path": "/tmp/a.py"}</function>\n'
+        "</tool_call>\n" + XML_CALL
+    )
+    _, (_, calls) = _both_paths(tokenizer, req, text, burst)
+    assert [json.loads(args) for _, args in calls] == [
+        {"file_path": "/tmp/a.py"},
+        {"file_path": "/tmp/b.py"},
+    ]
+
+
+@pytest.mark.parametrize("burst", [1, 5])
+def test_blank_text_before_the_bare_json_object(tokenizer, req, burst):
+    text = (
+        '<tool_call>\n<function=Read>\n\n  {"file_path": "/tmp/a.py"}\n'
+        "</function>\n</tool_call>"
+    )
+    (_, calls), (_, streamed) = _both_paths(tokenizer, req, text, burst)
+    assert json.loads(calls[0][1]) == {"file_path": "/tmp/a.py"}
+    assert streamed == calls
+
+
+@pytest.mark.parametrize("burst", [1, 5])
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param(
+            f"Format:\n```\n{JSON_WRAPPED}</tool_call>\n```\nDone.\n", id="json"
+        ),
+        pytest.param(
+            f"Outer:\n````markdown\n```python\nx = 1\n```\n{XML_CALL}\n````\nDone.\n",
+            id="long_fence",
+        ),
+        pytest.param("Use the tag:\n```\n<tool_call>\n```\nDone.\n", id="open_tag"),
+        pytest.param(
+            "Use the tags:\n```\n<tool_call>\n</tool_call>\n```\nDone.\n",
+            id="empty_pair",
+        ),
+    ],
+)
+def test_fenced_tool_markup_is_text(tokenizer, req, text, burst):
+    (content, calls), (streamed_content, streamed) = _both_paths(
+        tokenizer, req, text, burst
+    )
+    assert calls == [] and streamed == []
+    assert content == text and streamed_content == text
+
+
+@pytest.mark.parametrize("burst", [1, 5])
+@pytest.mark.parametrize(
+    "fence",
+    [
+        "```\n<tool_call>\n```",
+        "```\n<tool_call>\n</tool_call>\n```",
+        "````\n```python\n" + XML_CALL + "\n````",
+    ],
+)
+def test_call_after_fenced_tool_markup_is_a_call(tokenizer, req, fence, burst):
+    text = f"Note:\n{fence}\nNow:\n{XML_CALL}"
+    prefix = f"Note:\n{fence}\nNow:\n"
+    (content, calls), (streamed_content, streamed) = _both_paths(
+        tokenizer, req, text, burst
+    )
+    assert [json.loads(args) for _, args in calls] == [{"file_path": "/tmp/b.py"}]
+    assert streamed == calls
+    assert content == prefix and streamed_content == prefix
+
+
+@pytest.mark.parametrize("burst", [1, 5])
+def test_code_fence_in_a_bare_function_argument(tokenizer, req, burst):
+    content = "```python\nprint(1)\n```\n"
+    text = (
+        "<function=write>\n<parameter=path>\n/tmp/o.py\n</parameter>\n"
+        f"<parameter=content>\n{content}\n</parameter>\n</function>"
+    )
+    (_, calls), (_, streamed) = _both_paths(tokenizer, req, text, burst)
+    assert json.loads(calls[0][1]) == {"path": "/tmp/o.py", "content": content}
+    assert json.loads(streamed[0][1]) == {"path": "/tmp/o.py", "content": content}
+
+
+@pytest.mark.parametrize("burst", [1, 5])
+def test_bare_json_closed_by_the_wrapper_only(tokenizer, req, burst):
+    text = '<tool_call>\n<function=Read>{"file_path": "/tmp/a.py"}\n</tool_call>'
+    (_, calls), (_, streamed) = _both_paths(tokenizer, req, text, burst)
+    assert json.loads(calls[0][1]) == {"file_path": "/tmp/a.py"}
+    assert streamed == calls

@@ -135,7 +135,7 @@ def test_terminal_partial_header_keeps_real_prefix(monkeypatch, preceding):
     monkeypatch.setattr(_WrappedParser, "tool_parser_cls", Qwen3CoderToolParser)
     monkeypatch.setattr(_WrappedParser, "reasoning_parser_cls", Qwen3ReasoningParser)
     tok = _byte_tokenizer()
-    text = preceding + "<tool_call><function=f>\n"
+    text = preceding + "<tool_call><function=f>\n<parameter"
     outputs = _steps(tok, [text], eos_alone=False)
     outputs[-1].outputs[0].finish_reason = "length"
     choices = _choices(
@@ -160,7 +160,7 @@ def test_header_only_event_opens_arguments_on_a_later_delta():
     previous = ""
     previous_ids: list[int] = []
     deltas = []
-    for piece in ["<tool_call><function=f", ">\n", "\n"]:
+    for piece in ["<tool_call><function=f", ">\n", "\n", "<parameter="]:
         current = previous + piece
         ids = tok.encode(current, add_special_tokens=False)
         delta = parser.extract_tool_calls_streaming(

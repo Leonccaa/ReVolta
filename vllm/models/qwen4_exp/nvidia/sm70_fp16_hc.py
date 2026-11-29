@@ -478,7 +478,7 @@ def _hc_down_silu_inject(
         injection = x.new_empty((m, _HC_COUNT))
         partials = x.new_empty((2, m, _HC_RANK + _HC_COUNT), dtype=torch.float32)
         ops.sm70_hc_down_sk2_silu_out(lora, injection, x, down_weight, partials)
-        return lora, injection
+        return lora, injection.contiguous()
     down_and_injection = torch.nn.functional.linear(x, down_weight)
     lora = torch.ops.vllm.qwen4_exp_hc_silu(
         down_and_injection[..., :_HC_RANK], _HC_COUNT
@@ -489,7 +489,9 @@ def _hc_down_silu_inject(
 def _sm70_hc_prefill_down(
     x: torch.Tensor, down_weight: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return _hc_down_silu_inject(x, down_weight, True)
+    lora, injection = _hc_down_silu_inject(x, down_weight, True)
+    # The cuBLAS fallback returns a strided slice; the fake declares contiguous.
+    return lora, injection.contiguous()
 
 
 def _sm70_hc_prefill_down_fake(

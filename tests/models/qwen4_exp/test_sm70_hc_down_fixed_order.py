@@ -17,6 +17,7 @@ from torch import nn
 from vllm import _custom_ops as ops
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.models.qwen4_exp.nvidia import sm70_fp16_hc as hc
+from vllm.models.qwen4_exp.nvidia.hyperconnection import GatedResidual
 from vllm.models.qwen4_exp.nvidia.ops import hc as _hc_ops  # noqa: F401  registers ops
 
 pytestmark = pytest.mark.skip_global_cleanup
@@ -94,17 +95,28 @@ def _fused(down, up, x):
     return hc.maybe_apply_qwen38_sm70_fp16_fused_hc(down, up, x, True)
 
 
+def _project(down, up, x):
+    """GatedResidual._project with its real wiring, on a minimal self."""
+    me = SimpleNamespace(
+        use_combine=True,
+        input_mix_weight_down_block_inject=down,
+        input_mix_weight_up=lambda lora: up.weight.new_zeros(lora.shape[0], 10240),
+        hc_count=4,
+        lora_rank=320,
+        pad_size=12,
+    )
+    return GatedResidual._project(me, x)
+
+
 def test_dual_compile_prefill_reaches_kernel(env, monkeypatch):
-    """Dual compile: the fused entry is None at prefill; the prefill route runs."""
+    """Dual compile: the fused entry is None; _project reaches the kernel."""
     monkeypatch.setenv("VLLM_SM70_QWEN38_DUAL_COMPILE", "1")
     down, up = _layers()
     x = _x(7)
     assert _fused(down, up, x) is None
-    lora, inj = hc.maybe_apply_sm70_hc_prefill_down(down, x)
+    _, inj = _project(down, up, x)
     assert env.calls == [7]
-    ref_lora, ref_inj = _reference(x, down.weight)
-    torch.testing.assert_close(lora, ref_lora, rtol=0, atol=0)
-    torch.testing.assert_close(inj, ref_inj, rtol=0, atol=0)
+    torch.testing.assert_close(inj, _reference(x, down.weight)[1], rtol=0, atol=0)
 
 
 def test_decode_batch_keeps_cublas(env, monkeypatch):
@@ -115,9 +127,30 @@ def test_decode_batch_keeps_cublas(env, monkeypatch):
     env.ctx["qsa_has_prefill"] = False
     lora, inj = hc.maybe_apply_sm70_hc_prefill_down(down, x)
     assert env.calls == []
+    # Real output layout matches the fake op declaration.
+    assert inj.is_contiguous() and inj.stride() == (4, 1)
     proj = torch.nn.functional.linear(x, down.weight)
     torch.testing.assert_close(inj, proj[:, 320:324], rtol=0, atol=0)
     assert hc.maybe_apply_sm70_hc_prefill_down(_layers(flag=False)[0], x) is None
+
+
+def test_fallback_under_inductor_size_asserts(env, monkeypatch):
+    """The fallback output must satisfy Inductor's stride asserts."""
+    import torch._inductor.config as ind
+
+    monkeypatch.setattr(ind, "size_asserts", True)
+    monkeypatch.setattr(ind, "alignment_asserts", True)
+    env.ctx["qsa_has_prefill"] = False
+    down, _ = _layers()
+    x = _x(6)
+
+    def fn(x):
+        lora, inj = hc.maybe_apply_sm70_hc_prefill_down(down, x)
+        return lora + 1, inj + 1
+
+    torch._dynamo.reset()
+    out = torch.compile(fn, backend="inductor")(x)
+    assert out[1].shape == (6, 4)
 
 
 def test_single_compile_fallback_phase(env):

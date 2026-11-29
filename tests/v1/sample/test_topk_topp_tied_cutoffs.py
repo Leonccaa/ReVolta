@@ -219,6 +219,7 @@ def test_compact_rejection_uses_request_mapping_and_variable_row_counts(
     )
     batch = SimpleNamespace(
         has_structured_output_reqs=False,
+        num_reqs=2,
         idx_mapping_np=np.array([2, 0]),
         cu_num_logits_np=np.array([0, 1, 3]),
         expanded_idx_mapping=torch.tensor([2, 0, 0]),
@@ -233,7 +234,9 @@ def test_compact_rejection_uses_request_mapping_and_variable_row_counts(
             )
         ),
         Speculator(),
-        SimpleNamespace(sampler=SimpleNamespace(sampling_states=states)),
+        SimpleNamespace(
+            sampler=SimpleNamespace(reasoning_eos=None, sampling_states=states)
+        ),
         SimpleNamespace(device=SimpleNamespace(type="cuda")),
         batch,
         None,

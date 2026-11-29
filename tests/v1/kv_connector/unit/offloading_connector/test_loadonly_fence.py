@@ -2,11 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """A pending store is flushed in the step that can overwrite its source page.
 
-The scheduler fences a store whenever its source page is a load target, a new
-allocation or a zeroing target, even in a step that runs no forward pass.
+The scheduler fences a store whenever its source page is a load target or a new
+allocation, even in a step that runs no forward pass. Zeroing targets are
+covered by test_zeroing_fence.py.
 """
-
-from types import SimpleNamespace
 
 import pytest
 
@@ -64,8 +63,6 @@ def _producer_with_pending_store(runner):
     assert store_jobs
     sched = runner.scheduler
     sched.finish_requests("0", RequestStatus.FINISHED_STOPPED)
-    _, meta = _step(runner)
-    store_jobs |= set(meta.store_jobs)
     pending = runner.connector_scheduler._block_id_to_pending_jobs
     assert pending
     assert set().union(*pending.values()) == store_jobs
@@ -74,7 +71,8 @@ def _producer_with_pending_store(runner):
 
 @pytest.mark.parametrize("async_scheduling", [True, False])
 def test_load_only_step_flushes_store_on_load_target(async_scheduling):
-    """(a) The step has a load and no forward; its target is a store source."""
+    """(a) The step has an async KV load and no forward; its target is a store
+    source. The parameter only switches the engine's scheduling mode."""
     runner = _runner(async_scheduling)
     store_jobs, sources = _producer_with_pending_store(runner)
 
@@ -110,27 +108,3 @@ def test_store_flushed_when_source_reallocated_before_receipt(async_scheduling):
     _step(runner, completed_jobs=dict.fromkeys(store_jobs, 1))
     assert not scheduler._block_id_to_pending_jobs
     assert not (store_jobs & scheduler._jobs.keys())
-
-
-def test_zero_target_flushes_store_in_load_only_step():
-    """(c) A page announced for zeroing, in a step without any forward pass,
-    flushes the pending store that reads it."""
-    runner = _runner(async_scheduling=False)
-    store_jobs, sources = _producer_with_pending_store(runner)
-    scheduler = runner.connector_scheduler
-    page = min(sources)
-    (job,) = scheduler._block_id_to_pending_jobs[page]
-
-    output = SimpleNamespace(
-        scheduled_new_reqs=[],
-        scheduled_cached_reqs=SimpleNamespace(
-            req_ids=[], new_block_ids=[], resumed_req_ids=set()
-        ),
-        num_scheduled_tokens={},
-        finished_req_ids=set(),
-        preempted_req_ids=set(),
-        boundary_state_offloads=None,
-        new_block_ids_to_zero=[page],
-    )
-    runner.new_request(token_ids=list(range(300, 304)))  # keep a live request
-    assert scheduler.build_connector_meta(output).jobs_to_flush == {job}

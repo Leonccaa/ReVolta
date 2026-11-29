@@ -548,7 +548,8 @@ class KVCacheManager:
         per_group_needed = ledger is not None or split
         if full_sequence_must_fit or num_tokens_to_reserve:
             reason = "async successor" if num_tokens_to_reserve else "full ISL"
-            # First check and fail if the full request sequence won't fit.
+            # Check the full-sequence free-pool demand, bounded by recycling
+            # for windowed groups. The per-step check below stays uncapped.
             full_num_tokens = min(request.num_tokens, self.max_model_len)
             reserve_num_tokens = min(
                 max(full_num_tokens, num_tokens_to_reserve), self.max_model_len

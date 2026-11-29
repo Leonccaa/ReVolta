@@ -562,6 +562,15 @@ def test_sliding_window_admission_covers_peak(
         request_id, end, hits, prefix, end, apply_admission_cap=True
     )
     if prefix:
+        # Exclusively held producer pages are deducted from the reservation.
+        exclusive = sum(
+            not blk.is_null and blk.ref_cnt == 1
+            for blk in manager.req_to_blocks[producer.request_id]
+        )
+        assert exclusive > 0
+        assert manager.get_num_blocks_to_allocate(
+            producer.request_id, end, [], prefix, end, apply_admission_cap=True
+        ) == max(cap - exclusive, 0)
         manager.add_local_computed_blocks(request_id, hits, prefix, 0)
         assert hits[-1].ref_cnt == 2
         # The same shared pages are already in the request table now.

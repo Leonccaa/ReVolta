@@ -13,6 +13,7 @@ import vllm.envs as envs
 from vllm.compilation.sm70_decode_graph import use_sm70_decode_graph_semantics
 from vllm.config import get_current_vllm_config
 from vllm.distributed.device_communicators.sm70_hc_ll import MAX_ROWS, get_tp_hc_ll
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear.fp16_gemv_silu import Sm70Fp16GemvSiluKernel
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
@@ -436,23 +437,96 @@ def _runtime_ok(
 
 
 def _fixed_order_down_ok(x: torch.Tensor, down_weight: torch.Tensor) -> bool:
-    """Fixed two-segment SM70 down projection (chunk-size independent rows)."""
+    """Fixed two-segment down projection (chunk-size independent rows)."""
     if not (
-        x.is_cuda
-        and x.ndim == 2
-        and x.shape[0] >= 1
+        x.ndim == 2
         and x.shape[1] == _HC_HIDDEN
         and x.dtype == torch.float16
         and x.is_contiguous()
         and down_weight.dtype == torch.float16
         and down_weight.is_contiguous()
         and down_weight.shape in ((_HC_RANK + _HC_COUNT, _HC_HIDDEN), (336, _HC_HIDDEN))
-        and current_platform.is_device_capability((7, 0))
     ):
         return False
     from vllm import _custom_ops as ops
 
     return ops.supports_sm70_hc_down_sk2()
+
+
+def _batch_has_prefill() -> bool:
+    """Live MRv2 batch phase; false while a CUDA graph is being captured."""
+    return (
+        not torch.cuda.is_current_stream_capturing()
+        and is_forward_context_available()
+        and get_forward_context().additional_kwargs.get("qsa_has_prefill", False)
+    )
+
+
+def _hc_down_silu_inject(
+    x: torch.Tensor, down_weight: torch.Tensor, fixed_order_down: bool
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """HC down projection + SiLU; fixed-order kernel only for prefill batches."""
+    if (
+        fixed_order_down
+        and _batch_has_prefill()
+        and _fixed_order_down_ok(x, down_weight)
+    ):
+        from vllm import _custom_ops as ops
+
+        m = x.shape[0]
+        lora = x.new_empty((m, _HC_RANK))
+        injection = x.new_empty((m, _HC_COUNT))
+        partials = x.new_empty((2, m, _HC_RANK + _HC_COUNT), dtype=torch.float32)
+        ops.sm70_hc_down_sk2_silu_out(lora, injection, x, down_weight, partials)
+        return lora, injection
+    down_and_injection = torch.nn.functional.linear(x, down_weight)
+    lora = torch.ops.vllm.qwen4_exp_hc_silu(
+        down_and_injection[..., :_HC_RANK], _HC_COUNT
+    )
+    return lora, down_and_injection[..., _HC_RANK : _HC_RANK + _HC_COUNT]
+
+
+def _sm70_hc_prefill_down(
+    x: torch.Tensor, down_weight: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return _hc_down_silu_inject(x, down_weight, True)
+
+
+def _sm70_hc_prefill_down_fake(
+    x: torch.Tensor, down_weight: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return (
+        x.new_empty((*x.shape[:-1], _HC_RANK)),
+        x.new_empty((*x.shape[:-1], _HC_COUNT)),
+    )
+
+
+direct_register_custom_op(
+    op_name="sm70_hc_prefill_down",
+    op_func=_sm70_hc_prefill_down,
+    fake_impl=_sm70_hc_prefill_down_fake,
+)
+
+
+def maybe_apply_sm70_hc_prefill_down(
+    down_layer: nn.Module, x: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Prefill down projection for combine HC outside the fused decode op.
+
+    Opaque so the prefill/decode decision is made per batch at run time.
+    """
+    if not getattr(down_layer, "_sm70_hc_down_fixed_order", False):
+        return None
+    weight = getattr(down_layer, "weight", None)
+    if (
+        weight is None
+        or weight.dtype != torch.float16
+        or weight.shape != (_HC_RANK + _HC_COUNT + 12, _HC_HIDDEN)
+        or type(down_layer.quant_method)
+        not in (UnquantizedLinearMethod, Qwen38SM70FP16LinearMethod)
+    ):
+        return None
+    return torch.ops.vllm.sm70_hc_prefill_down(x, weight)
 
 
 def _qwen38_sm70_fp16_fused_hc(
@@ -563,20 +637,7 @@ def _qwen38_sm70_fp16_fused_hc(
         # for prefill and any unsupported runtime shape. This fallback lives
         # inside the opaque op so a prefill-first dynamic compile cannot bake
         # the M > 1 decision into subsequent decode graphs.
-        if fixed_order_down and _fixed_order_down_ok(x, down_weight):
-            from vllm import _custom_ops as ops
-
-            m = x.shape[0]
-            lora = x.new_empty((m, _HC_RANK))
-            injection = x.new_empty((m, _HC_COUNT))
-            partials = x.new_empty((2, m, _HC_RANK + _HC_COUNT), dtype=torch.float32)
-            ops.sm70_hc_down_sk2_silu_out(lora, injection, x, down_weight, partials)
-        else:
-            down_and_injection = torch.nn.functional.linear(x, down_weight)
-            lora = torch.ops.vllm.qwen4_exp_hc_silu(
-                down_and_injection[..., :_HC_RANK], _HC_COUNT
-            )
-            injection = down_and_injection[..., _HC_RANK : _HC_RANK + _HC_COUNT]
+        lora, injection = _hc_down_silu_inject(x, down_weight, fixed_order_down)
         gate = torch.nn.functional.linear(lora, up_weight)
         block = torch.ops.vllm.qwen4_exp_hc_gate_mix(x, gate, _HC_COUNT)
         return block, injection
@@ -929,4 +990,5 @@ __all__ = [
     "enable_qwen38_sm70_fp16_fused_hc",
     "maybe_apply_qwen38_sm70_fp16_fused_hc",
     "maybe_apply_qwen38_sm70_fp16_fused_hc_no_combine",
+    "maybe_apply_sm70_hc_prefill_down",
 ]

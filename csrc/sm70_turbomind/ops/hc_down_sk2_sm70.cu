@@ -27,24 +27,6 @@ namespace {
         "+f"(C[5]), "+f"(C[6]), "+f"(C[7])                          \
       : "r"(A0), "r"(A1), "r"(B0), "r"(B1))
 
-#define FN_MMA_884_RR(C, A0, A1, B0, B1)                            \
-  asm volatile(                                                     \
-      "mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32 "            \
-      "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, "             \
-      "{%0,%1,%2,%3,%4,%5,%6,%7};\n"                                \
-      : "+f"(C[0]), "+f"(C[1]), "+f"(C[2]), "+f"(C[3]), "+f"(C[4]), \
-        "+f"(C[5]), "+f"(C[6]), "+f"(C[7])                          \
-      : "r"(A0), "r"(A1), "r"(B0), "r"(B1))
-
-#define FN_MMA_884_CR(C, A0, A1, B0, B1)                            \
-  asm volatile(                                                     \
-      "mma.sync.aligned.m8n8k4.col.row.f32.f16.f16.f32 "            \
-      "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, "             \
-      "{%0,%1,%2,%3,%4,%5,%6,%7};\n"                                \
-      : "+f"(C[0]), "+f"(C[1]), "+f"(C[2]), "+f"(C[3]), "+f"(C[4]), \
-        "+f"(C[5]), "+f"(C[6]), "+f"(C[7])                          \
-      : "r"(A0), "r"(A1), "r"(B0), "r"(B1))
-
 // Algebraically conflict-free 128-bit shared memory indexing (+1 uint4 per 4
 // rows): Zero bank conflicts on A stores, B stores, A MMA multicast loads, and
 // B MMA loads!
@@ -369,17 +351,6 @@ void sm70_hc_down_sk2_silu_out(torch::Tensor lora, torch::Tensor inj,
   const c10::cuda::CUDAGuard guard(x.device());
   const int M = static_cast<int>(x.size(0));
   if (M == 0) return;
-  TORCH_CHECK(x.scalar_type() == at::kHalf && x.dim() == 2 &&
-                  x.size(1) == 10240 && x.is_contiguous() &&
-                  full_down.scalar_type() == at::kHalf &&
-                  full_down.dim() == 2 && full_down.size(0) >= 324 &&
-                  full_down.size(1) == 10240 && full_down.is_contiguous() &&
-                  partial_f32.scalar_type() == at::kFloat &&
-                  partial_f32.is_contiguous() && partial_f32.dim() == 3 &&
-                  partial_f32.size(0) == 2 && partial_f32.size(1) >= M &&
-                  partial_f32.size(2) == 324 && lora.is_contiguous() &&
-                  inj.is_contiguous(),
-              "HC down split-K2 requires contiguous FP16 [M,10240] input");
   C10_CUDA_CHECK(cudaFuncSetAttribute(
       hc_down_m128_n160_splitk2_kernel,
       cudaFuncAttributePreferredSharedMemoryCarveout, 100));

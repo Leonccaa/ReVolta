@@ -2,19 +2,31 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Routing and math of the fixed-order SM70 prefill HC down projection.
 
-The CUDA kernel itself needs an SM70 GPU; here a torch reference stands in for
-it. GPU checks: bitwise row stability across M, agreement with the cuBLAS path
-(see the single-GPU script that accompanies this change).
+The CUDA kernel needs an SM70 GPU, so a torch reference stands in for it, as
+do the Triton SiLU / gate-mix ops that follow. Real admission and phase logic
+run. GPU checks: bitwise row stability across M and agreement with the cuBLAS
+path (see the single-GPU script that accompanies this change).
 """
+
+from types import SimpleNamespace
 
 import pytest
 import torch
+from torch import nn
 
 from vllm import _custom_ops as ops
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.models.qwen4_exp.nvidia import sm70_fp16_hc as hc
 from vllm.models.qwen4_exp.nvidia.ops import hc as _hc_ops  # noqa: F401  registers ops
 
+pytestmark = pytest.mark.skip_global_cleanup
+
 ROWS = 336
+
+
+def _silu(p):
+    s = p.float() * 0.25
+    return (s / (1 + torch.exp(-s))).half()
 
 
 def _reference(x, w):
@@ -25,74 +37,103 @@ def _reference(x, w):
         for s in (slice(0, half), slice(half, None))
     ]
     proj = (part[0] + part[1]).half()
-    scaled = proj[:, :320].float() * 0.25
-    lora = (scaled / (1 + torch.exp(-scaled))).half()
-    return lora, proj[:, 320:324]
-
-
-def _fake_op(lora, inj, x, w, partials):
-    assert partials.shape == (2, x.shape[0], 324) and partials.dtype == torch.float32
-    lo, ij = _reference(x, w)
-    lora.copy_(lo)
-    inj.copy_(ij)
+    return _silu(proj[:, :320]), proj[:, 320:324]
 
 
 @pytest.fixture
-def routed(monkeypatch):
+def env(monkeypatch):
     calls: list[int] = []
+    ctx = {"qsa_has_prefill": True}
 
     def op(lora, inj, x, w, partials):
+        assert partials.shape == (2, x.shape[0], 324)
+        assert partials.dtype == torch.float32
         calls.append(x.shape[0])
-        _fake_op(lora, inj, x, w, partials)
+        lo, ij = _reference(x, w)
+        lora.copy_(lo)
+        inj.copy_(ij)
 
-    monkeypatch.setattr(hc, "_fixed_order_down_ok", lambda x, w: True)
+    monkeypatch.setattr(ops, "supports_sm70_hc_down_sk2", lambda: True)
     monkeypatch.setattr(ops, "sm70_hc_down_sk2_silu_out", op, raising=False)
-    return calls
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(hc, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(
+        hc, "get_forward_context", lambda: SimpleNamespace(additional_kwargs=ctx)
+    )
+    # Triton ops after the projection: torch stand-ins.
+    monkeypatch.setattr(
+        torch.ops.vllm, "qwen4_exp_hc_silu", lambda p, n: _silu(p), raising=False
+    )
+    monkeypatch.setattr(
+        torch.ops.vllm,
+        "qwen4_exp_hc_gate_mix",
+        lambda x, g, n: x.new_zeros(x.shape[0], x.shape[1] // n),
+        raising=False,
+    )
+    return SimpleNamespace(calls=calls, ctx=ctx)
 
 
-def _inputs(m, rows=ROWS):
+def _layers(rows=ROWS, flag=True):
     torch.manual_seed(0)
-    return (
-        (torch.randn(m, 10240) * 0.5).half(),
-        (torch.randn(rows, 10240) * 0.02).half(),
-        (torch.randn(10240, 320) * 0.02).half(),
-    )
+    down = nn.Module()
+    down.weight = (torch.randn(rows, 10240) * 0.02).half()
+    down.quant_method = UnquantizedLinearMethod()
+    down._sm70_hc_down_fixed_order = flag
+    up = nn.Module()
+    up.weight = (torch.randn(10240, 320) * 0.02).half()
+    up.quant_method = UnquantizedLinearMethod()
+    return down, up
 
 
-@pytest.mark.parametrize("flag", [False, True])
-def test_prefill_route_selection(routed, flag):
-    x, down, up = _inputs(7)
-    block, injection = hc._qwen38_sm70_fp16_fused_hc(x, down, up, fixed_order_down=flag)
-    assert routed == ([7] if flag else [])
-    assert block.shape == (7, 2560) and injection.shape == (7, 4)
-    ref_lora, ref_inj = _reference(x, down)
-    if flag:
-        torch.testing.assert_close(injection, ref_inj, rtol=0, atol=0)
-    else:
-        torch.testing.assert_close(
-            injection.float(),
-            torch.nn.functional.linear(x, down)[:, 320:324].float(),
-            rtol=1e-2,
-            atol=1e-2,
-        )
+def _x(m):
+    return (torch.randn(m, 10240) * 0.5).half()
 
 
-def test_matches_existing_math(routed):
-    x, down, up = _inputs(5)
-    block_new, inj_new = hc._qwen38_sm70_fp16_fused_hc(
-        x, down, up, fixed_order_down=True
-    )
-    block_old, inj_old = hc._qwen38_sm70_fp16_fused_hc(x, down, up)
-    torch.testing.assert_close(
-        block_new.float(), block_old.float(), rtol=2e-2, atol=2e-2
-    )
-    torch.testing.assert_close(inj_new.float(), inj_old.float(), rtol=2e-2, atol=2e-2)
+def _fused(down, up, x):
+    """The fused-HC entry as the model calls it."""
+    return hc.maybe_apply_qwen38_sm70_fp16_fused_hc(down, up, x, True)
 
 
-def test_unsupported_runtime_falls_back():
-    x, down, up = _inputs(3)
-    assert not hc._fixed_order_down_ok(x, down)  # CPU tensors
-    x, bad_down, up = _inputs(3, rows=320)
-    assert not hc._fixed_order_down_ok(x, bad_down)
-    block, injection = hc._qwen38_sm70_fp16_fused_hc(x, down, up, fixed_order_down=True)
-    assert block.shape == (3, 2560) and injection.shape == (3, 4)
+def test_dual_compile_prefill_reaches_kernel(env, monkeypatch):
+    """Dual compile: the fused entry is None at prefill; the prefill route runs."""
+    monkeypatch.setenv("VLLM_SM70_QWEN38_DUAL_COMPILE", "1")
+    down, up = _layers()
+    x = _x(7)
+    assert _fused(down, up, x) is None
+    lora, inj = hc.maybe_apply_sm70_hc_prefill_down(down, x)
+    assert env.calls == [7]
+    ref_lora, ref_inj = _reference(x, down.weight)
+    torch.testing.assert_close(lora, ref_lora, rtol=0, atol=0)
+    torch.testing.assert_close(inj, ref_inj, rtol=0, atol=0)
+
+
+def test_decode_batch_keeps_cublas(env, monkeypatch):
+    """No prefill rows in the batch, or flag off: no fixed-order kernel."""
+    monkeypatch.setenv("VLLM_SM70_QWEN38_DUAL_COMPILE", "1")
+    down, up = _layers()
+    x = _x(6)
+    env.ctx["qsa_has_prefill"] = False
+    lora, inj = hc.maybe_apply_sm70_hc_prefill_down(down, x)
+    assert env.calls == []
+    proj = torch.nn.functional.linear(x, down.weight)
+    torch.testing.assert_close(inj, proj[:, 320:324], rtol=0, atol=0)
+    assert hc.maybe_apply_sm70_hc_prefill_down(_layers(flag=False)[0], x) is None
+
+
+def test_single_compile_fallback_phase(env):
+    """Without dual compile the fused op's M>1 fallback follows the batch phase."""
+    down, up = _layers()
+    x = _x(5)
+    hc._qwen38_sm70_fp16_fused_hc(x, down.weight, up.weight, fixed_order_down=True)
+    assert env.calls == [5]
+    env.ctx["qsa_has_prefill"] = False
+    hc._qwen38_sm70_fp16_fused_hc(x, down.weight, up.weight, fixed_order_down=True)
+    assert env.calls == [5]
+
+
+def test_unsupported_shape_falls_back(env):
+    down, _ = _layers(rows=320)
+    x = _x(3)
+    assert hc.maybe_apply_sm70_hc_prefill_down(down, x) is None
+    hc._hc_down_silu_inject(x, down.weight, True)
+    assert env.calls == []

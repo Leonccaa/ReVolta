@@ -429,7 +429,7 @@ class BaseRenderer(ABC, Generic[_T]):
                     log_prefix="Multi-modal",
                 )
             except Exception:
-                logger.warning("Multi-modal warmup failed")
+                logger.warning("Multi-modal warmup failed", exc_info=True)
             finally:
                 self.clear_mm_cache()
 
@@ -441,7 +441,7 @@ class BaseRenderer(ABC, Generic[_T]):
                     log_prefix="Readonly multi-modal",
                 )
             except Exception:
-                logger.warning("Readonly multi-modal warmup failed")
+                logger.warning("Readonly multi-modal warmup failed", exc_info=True)
             finally:
                 self._clear_processor_cache(self._readonly_mm_processor)
 

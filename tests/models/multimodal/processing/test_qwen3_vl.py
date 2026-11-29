@@ -10,6 +10,7 @@ from typing import Any
 
 import numpy as np
 import pytest
+from PIL import Image
 
 from vllm.multimodal import MULTIMODAL_REGISTRY
 
@@ -92,3 +93,82 @@ def test_processor_num_frames_timestamp(
     assert len(video_phs) == 1, (
         f"Expected exactly 1 video placeholder, got {len(video_phs)}"
     )
+
+
+@pytest.mark.parametrize(
+    "modalities", [(), ("image",), ("video",), ("video", "image", "video")]
+)
+def test_processor_prompt_placeholders(modalities: tuple[str, ...]) -> None:
+    ctx = build_model_context(
+        MODEL_ID,
+        limit_mm_per_prompt={"image": 1, "video": 2},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    hf_processor = processor.info.get_hf_processor()
+    tokenizer = processor.info.get_tokenizer()
+    merge_area = hf_processor.image_processor.merge_size**2
+    placeholders = {
+        modality: f"{hf_processor.vision_start_token}{token}"
+        f"{hf_processor.vision_end_token}"
+        for modality, token in (
+            ("image", hf_processor.image_token),
+            ("video", hf_processor.video_token),
+        )
+    }
+    mm_data: dict[str, list[Any]] = {}
+    prompt = "Describe:"
+    for modality in modalities:
+        items = mm_data.setdefault(modality, [])
+        if modality == "image":
+            items.append(Image.new("RGB", (126, 98), "green"))
+        else:
+            ((video, metadata),) = _build_video_mm_data(
+                num_frames=4 + 2 * len(items), original_fps=4.0
+            )["video"]
+            metadata["do_sample_frames"] = False
+            items.append((video, metadata))
+        prompt += f"\n{placeholders[modality]}"
+    prompt += "\nWhat do you see?"
+
+    result = processor(prompt, mm_items=processor.info.parse_mm_data(mm_data))
+    token_ids = result["prompt_token_ids"]
+    expected_prompt = prompt
+    for modality in mm_data:
+        ranges = result["mm_placeholders"][modality]
+        assert len(ranges) == len(mm_data[modality])
+        mm_token = getattr(hf_processor, f"{modality}_token")
+        mm_token_id = getattr(hf_processor, f"{modality}_token_id")
+        offsets: list[int] = []
+        replacements: list[str] = []
+        for mm_item, span in zip(result["mm_kwargs"][modality], ranges):
+            grid = mm_item[f"{modality}_grid_thw"].data
+            assert int(grid.prod()) // merge_area == span.get_num_embeds()
+            embed_indices = (
+                range(span.length)
+                if span.is_embed is None
+                else span.is_embed.nonzero().flatten().tolist()
+            )
+            offsets.extend(span.offset + i for i in embed_indices)
+            if modality == "image":
+                replacements.append(
+                    placeholders[modality].replace(
+                        mm_token, mm_token * int(grid.prod() // merge_area)
+                    )
+                )
+            else:
+                timestamps = [(2 * i + 0.5) / 4 for i in range(int(grid[0]))]
+                assert mm_item["timestamps"].data == timestamps
+                frame = placeholders[modality].replace(
+                    mm_token, mm_token * int(grid[1:].prod() // merge_area)
+                )
+                replacements.append(
+                    "".join(f"<{t:.1f} seconds>{frame}" for t in timestamps)
+                )
+        assert offsets == [
+            i for i, token_id in enumerate(token_ids) if token_id == mm_token_id
+        ]
+        parts = expected_prompt.split(placeholders[modality])
+        expected_prompt = parts[0] + "".join(
+            replacement + suffix for replacement, suffix in zip(replacements, parts[1:])
+        )
+    assert token_ids == tokenizer.encode(expected_prompt, add_special_tokens=False)

@@ -435,6 +435,26 @@ def _runtime_ok(
     )
 
 
+def _fixed_order_down_ok(x: torch.Tensor, down_weight: torch.Tensor) -> bool:
+    """Fixed two-segment SM70 down projection (chunk-size independent rows)."""
+    if not (
+        x.is_cuda
+        and x.ndim == 2
+        and x.shape[0] >= 1
+        and x.shape[1] == _HC_HIDDEN
+        and x.dtype == torch.float16
+        and x.is_contiguous()
+        and down_weight.dtype == torch.float16
+        and down_weight.is_contiguous()
+        and down_weight.shape in ((_HC_RANK + _HC_COUNT, _HC_HIDDEN), (336, _HC_HIDDEN))
+        and current_platform.is_device_capability((7, 0))
+    ):
+        return False
+    from vllm import _custom_ops as ops
+
+    return ops.supports_sm70_hc_down_sk2()
+
+
 def _qwen38_sm70_fp16_fused_hc(
     x: torch.Tensor,
     down_weight: torch.Tensor,
@@ -444,6 +464,7 @@ def _qwen38_sm70_fp16_fused_hc(
     concurrent_batch: bool = False,
     reassociated_down: bool = False,
     ll_enabled: bool = False,
+    fixed_order_down: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     ll = get_tp_hc_ll() if ll_enabled else None
     if (
@@ -542,11 +563,20 @@ def _qwen38_sm70_fp16_fused_hc(
         # for prefill and any unsupported runtime shape. This fallback lives
         # inside the opaque op so a prefill-first dynamic compile cannot bake
         # the M > 1 decision into subsequent decode graphs.
-        down_and_injection = torch.nn.functional.linear(x, down_weight)
-        lora = torch.ops.vllm.qwen4_exp_hc_silu(
-            down_and_injection[..., :_HC_RANK], _HC_COUNT
-        )
-        injection = down_and_injection[..., _HC_RANK : _HC_RANK + _HC_COUNT]
+        if fixed_order_down and _fixed_order_down_ok(x, down_weight):
+            from vllm import _custom_ops as ops
+
+            m = x.shape[0]
+            lora = x.new_empty((m, _HC_RANK))
+            injection = x.new_empty((m, _HC_COUNT))
+            partials = x.new_empty((2, m, _HC_RANK + _HC_COUNT), dtype=torch.float32)
+            ops.sm70_hc_down_sk2_silu_out(lora, injection, x, down_weight, partials)
+        else:
+            down_and_injection = torch.nn.functional.linear(x, down_weight)
+            lora = torch.ops.vllm.qwen4_exp_hc_silu(
+                down_and_injection[..., :_HC_RANK], _HC_COUNT
+            )
+            injection = down_and_injection[..., _HC_RANK : _HC_RANK + _HC_COUNT]
         gate = torch.nn.functional.linear(lora, up_weight)
         block = torch.ops.vllm.qwen4_exp_hc_gate_mix(x, gate, _HC_COUNT)
         return block, injection
@@ -678,6 +708,7 @@ def _qwen38_sm70_fp16_fused_hc_fake(
     concurrent_batch: bool = False,
     reassociated_down: bool = False,
     ll_enabled: bool = False,
+    fixed_order_down: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     del down_weight, up_weight, packed_down, packed_up
     return (
@@ -732,6 +763,7 @@ def maybe_apply_qwen38_sm70_fp16_fused_hc(
         getattr(down_layer, "_sm70_qwen38_hc_batch_concurrent", False),
         getattr(down_layer, "_sm70_fp16_gemv_silu_ranges", False),
         allow_tp_ll and getattr(down_layer, "_sm70_hc_ll_enabled", False),
+        getattr(down_layer, "_sm70_hc_down_fixed_order", False),
     )
 
 
@@ -792,6 +824,9 @@ def enable_qwen38_sm70_fp16_fused_hc(
         config = vllm_config or get_current_vllm_config()
         child.input_mix_weight_down_block_inject._sm70_fp16_gemv_silu_ranges = (
             config.speculative_config is None and not envs.VLLM_BATCH_INVARIANT
+        )
+        child.input_mix_weight_down_block_inject._sm70_hc_down_fixed_order = (
+            config.kernel_config.sm70_hc_down_fixed_order
         )
         fp32_partials = (
             not torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction

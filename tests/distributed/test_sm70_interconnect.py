@@ -17,7 +17,11 @@ import vllm.platforms.cuda as cuda_platform
 from vllm.distributed.device_communicators import all_reduce_utils as aru
 from vllm.distributed.device_communicators import custom_all_reduce as car
 from vllm.platforms.interface import DeviceCapability
-from vllm.revolta_profile import frontend_interconnect_mode
+from vllm.platforms.sm70_interconnect import _select_interconnect
+from vllm.revolta_profile import (
+    _select_sm70_interconnect,
+    frontend_interconnect_mode,
+)
 
 from .test_sm70_pcie_switch_custom_all_reduce import PCIE_SWITCH_TOPOLOGY, _FakeNvml
 
@@ -284,6 +288,66 @@ def test_force_mode_allows_missing_nvml(topology, monkeypatch, requested):
     )
     assert resolve().mode == ("pex_p2p" if requested == "pex" else "nvlink")
     assert topology.driver.call_count == 3
+
+
+@pytest.mark.parametrize("pcie_switch,expected", [(False, "no_p2p"), (True, "pex_p2p")])
+def test_auto_mode_allows_missing_nvml(topology, monkeypatch, pcie_switch, expected):
+    # Without NVML the platform cannot answer the NVLink query (CPU preflight,
+    # CI, a container that hides the driver). That means "not fully connected"
+    # rather than an aborted start; the PCIe-switch rule still decides the rest.
+    monkeypatch.setattr(
+        car.current_platform,
+        "is_fully_connected",
+        Mock(side_effect=NotImplementedError),
+    )
+    monkeypatch.setattr(
+        car.current_platform,
+        "is_pcie_switch_connected",
+        lambda _: pcie_switch,
+        raising=False,
+    )
+    decision = _select_interconnect(4, DeviceCapability(7, 0), [0, 1, 2, 3], False)
+    assert decision.mode == expected
+    assert "query failed" in decision.nvml
+
+
+@pytest.mark.parametrize(
+    "nvlink,pcie_switch,expected",
+    [(True, False, "nvlink"), (False, True, "pex_p2p"), (False, False, "no_p2p")],
+)
+def test_auto_mode_with_nvml_unchanged(
+    topology, monkeypatch, nvlink, pcie_switch, expected
+):
+    monkeypatch.setattr(car.current_platform, "is_fully_connected", lambda _: nvlink)
+    monkeypatch.setattr(
+        car.current_platform,
+        "is_pcie_switch_connected",
+        lambda _: pcie_switch,
+        raising=False,
+    )
+    decision = _select_interconnect(4, DeviceCapability(7, 0), [0, 1, 2, 3], False)
+    assert decision.mode == expected
+
+
+def test_profile_hooks_without_nvml_stay_off(topology, monkeypatch):
+    # Both profile hooks decide from this query: the NVLink kernel profile on
+    # the frontend mode, the wide verifier on the confirmed candidate. A CPU
+    # preflight has no participating CUDA devices at all.
+    monkeypatch.setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+    monkeypatch.setattr(
+        car.current_platform, "device_id_to_physical_device_id", lambda logical: logical
+    )
+    monkeypatch.setattr(
+        car.current_platform,
+        "is_fully_connected",
+        Mock(side_effect=NotImplementedError),
+    )
+    monkeypatch.setattr(
+        car.current_platform, "is_pcie_switch_connected", lambda _: False, raising=False
+    )
+    assert _select_sm70_interconnect((), False).mode == "upstream"
+    assert _select_sm70_interconnect((0, 1, 2, 3), False).mode == "no_p2p"
+    assert frontend_interconnect_mode(device_ids=(0, 1, 2, 3)) == "pex_p2p"
 
 
 def test_force_pex_bypasses_topology_but_not_fresh_probe(topology, monkeypatch):

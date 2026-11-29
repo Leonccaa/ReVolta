@@ -1984,6 +1984,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # when encoder inputs are scheduled, because this step updates
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
+        # Piecewise graphs capture the cuBLAS HC down projection; batches with
+        # prefill rows take the NONE dispatch (compiled, not replayed) so they
+        # reach the fixed-order kernel.
+        prefill_eager = (
+            not dummy_run
+            and self.vllm_config.kernel_config.sm70_hc_down_fixed_order
+            and any(
+                self.req_states.num_computed_prefill_tokens[idx]
+                < self.req_states.prefill_len.np[idx]
+                for idx in (
+                    self.req_states.req_id_to_index[r]
+                    for r in scheduler_output.num_scheduled_tokens
+                )
+            )
+        )
 
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
@@ -1992,7 +2007,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             uniform_tok_count,
             self.dp_size,
             self.dp_rank,
-            need_eager=is_profile or skip_compiled,
+            need_eager=is_profile or skip_compiled or prefill_eager,
             allow_skip_drafts=scheduler_output.skip_drafts,
         )
         num_tokens_across_dp = (

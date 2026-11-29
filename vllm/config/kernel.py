@@ -663,6 +663,12 @@ class KernelConfig:
     """Share FP16 indexer keys across M2..8 queries of one request on SM70
     (1CatAI #1127; opt-in here, also VLLM_SM70_QSA_SHARED_KEY=1)."""
 
+    sm70_hc_down_fixed_order: bool = False
+    """Compute the SM70 prefill HyperConnection down projection with a fixed
+    two-segment FP32 kernel whose per-row result does not depend on the chunk
+    size (cuBLAS changes its split-K with M). Used only for batches that contain
+    prefill rows; decode paths keep their own projections. Off by default."""
+
     sm70_qsa_fused_topk: bool = False
     """Use native fused scoring and exact Top-512 for replicated SM70 QSA
     decode and verification batches."""

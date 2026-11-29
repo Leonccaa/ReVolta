@@ -92,9 +92,7 @@ __global__ __launch_bounds__(256, 2) void rows_int8_planar(Args a) {
   float found_k = 0.f, found_v = 0.f;
   auto stage_index = [&](int j) {
     const int col = j * C + t;
-    logical = t < C && j < ntiles && col < a.width
-                  ? a.indices[row * a.is0 + col]
-                  : -1;
+    logical = t < C && col < a.width ? a.indices[row * a.is0 + col] : -1;
   };
   auto stage_table = [&]() {
     found = -1;
@@ -336,9 +334,7 @@ __global__ __launch_bounds__(256, 2) void rows_int8_planar_h12(Args a) {
   float found_k = 0.f, found_v = 0.f;
   auto stage_index = [&](int j) {
     const int col = j * C + t;
-    logical = t < C && j < ntiles && col < a.width
-                  ? a.indices[row * a.is0 + col]
-                  : -1;
+    logical = t < C && col < a.width ? a.indices[row * a.is0 + col] : -1;
   };
   auto stage_table = [&]() {
     found = -1;

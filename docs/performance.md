@@ -216,6 +216,28 @@ In a historical pre-release comparison on a separate 275 W NVLink system, we use
 
 On the 300 W system with the release package, AWQ + DFlash2 round times were equivalent within run-to-run variation: 23.53 / 33.07 / 45.37 ms with automatic tuning versus 23.94 / 32.57 / 45.05 ms with the full manual NVLink tuning settings.
 
+## NVLink community result (0.2.0)
+
+[@jttdev](https://github.com/jttdev) measured **0.2.0 at a 200 W cap per GPU** on the same box as the [0.1.2 community result](#nvlink-community-result) ([report in #334](https://github.com/Leonccaa/ReVolta/issues/334)): 4 × V100-SXM2 32 GB with an NV2 NVLink mesh on all six pairs, an NVFP4 checkpoint with MTP5 and greedy drafting, a 512K YaRN view, TP4 + DCP2, `--gpu-memory-utilization 0.95`, `--kv-cache-dtype auto` (INT8) and asynchronous scheduling, with the NVLink auto-profile active. The start took 705 s with an empty compile cache and reported **1,265,719 GPU KV tokens** (2.41× at 512K).
+
+Decode used the reporter's `decode-bench.py` with 512 output tokens, first repetition, mean per stream and aggregate output.
+
+| Requests | Mean per-stream, tok/s | Aggregate, tok/s |
+| ---: | ---: | ---: |
+| 1 | 182.6 | 170.9 |
+| 2 | 160.0 | 287.0 |
+| 4 | 136.6 | 372.1 |
+| 6 | 108.8 | 532.5 |
+
+Cold prefill used `prefill-bench.py`, one request at a time, median of three.
+
+| Prompt tokens | Cold prefill, tok/s | Cold TTFT |
+| ---: | ---: | ---: |
+| 8,192 | **6,783** | 1.21 s |
+| 131,072 | **7,236** | 18.11 s |
+
+These rows are not comparable with the earlier rows from that box: the 0.2.0rc15.post1 run there used Uncensored AWQ g32, DFlash2 and FP8 E4M3 KV, and measured 4,283 tok/s at 8K and 4,362 tok/s at 131K cold prefill. The step above therefore covers the release and the change of checkpoint and drafter together; both setups are recommended ones.
+
 ## Kernel changes during serving
 
 <a id="triton-compilation-during-serving"></a>

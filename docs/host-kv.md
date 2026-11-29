@@ -169,6 +169,8 @@ Give the container a `--shm-size` larger than the store. At startup each worker 
 ## Limits in 0.2.0
 
 - With FP16 main K/V in Host KV mode, decode reads the hot pages with the generic Triton reader; the native reader that 0.2.0 adds for Host KV covers INT8 only. In the 0.2.0 NVLink test FP16 Host KV took 0.8–2.9 ms more per round than INT8 and held half the tokens, so keep the INT8 default.
+- A public 1M-context report on one NVLink machine, 0.2.0, the same launch with only the KV format changed, put INT8 10–11% ahead of FP16 on short-context decode and 39–51% ahead on long-context requests (211K retrieval 29.3 s against 40.7 s, a 978K-token request 160.1 s against 241.0 s), at half the host memory: 14,363,232 host tokens in a 192 GiB INT8 store, 15,016,768 in a 384 GiB FP16 one ([#398](https://github.com/Leonccaa/ReVolta/issues/398)). FP16 accepted 1.6 percentage points more draft tokens; verification stays exact, so neither run showed an answer-quality difference.
+- Since 0.2.1, FP16 Host KV can use the native paged reader as well: add `"sm70_qsa_paged_fp16_h12": true` to `--kernel-config` ([#400](https://github.com/Leonccaa/ReVolta/pull/400), off by default). On one V100 that reader alone ran 3.1–3.5× faster than the Triton reader at 8K–128K contexts. It covers the hot-pool read only, so how much of the gap above it closes is not measured yet; INT8 stays the default choice.
 - Host KV with DFlash2 is supported but was not tested separately in the 0.2.0 acceptance.
 - Reading Host KV pages back from SSD after a restart was not measured in the 0.2.0 acceptance.
 - Changing `qsa_dcp_index_shard` changes the page layout; SSD pages written with the other value are not read back.

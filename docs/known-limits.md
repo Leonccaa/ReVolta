@@ -71,6 +71,7 @@ The same rounding effect crosses launches, not only batches. Changing the prefil
 - **Sleep level 2.** Not supported on the reference system (128 GiB host, PLE tables in host memory): it needs more free host memory for the model buffers than is left. Sleep level 1 works.
 - **Small KV pools.** Startup rejects a KV pool that cannot hold one maximum-length request.
 - **First start.** With an empty compile cache, the reported GPU KV capacity can be one allocation unit lower than on later starts.
+- **First start on a fully connected NVLink machine.** A public report saw the first cold start of a fresh deployment fail with `CUDA error: unspecified launch failure` during CUDA graph capture, in both of its runs (both KV formats); the second start came up cleanly each time ([#398](https://github.com/Leonccaa/ReVolta/issues/398)). Under investigation. Restarting the service is the workaround.
 
 #### Whole PLE table on disk (experimental)
 
@@ -106,7 +107,7 @@ Release retrieval was tested at 211K tokens, and the production build retrieved 
 - **Anthropic endpoint.** On `/v1/messages`, a response that `max_tokens` cuts inside a tool call streams the partial `tool_use` input, but a non-streaming response returns no `tool_use` block. `/v1/messages` and `/v1/messages/count_tokens` return HTTP 400 for a prompt longer than `--max-model-len` and HTTP 404 for an unknown model (#32); internal errors stay HTTP 500.
 - **Chat template.** The model's own chat template rejects a system message that is not the first message (`System message must be at the beginning.`). Agent stacks that send several system messages need to merge them.
 - **Image placeholder text.** Text that contains the literal image placeholder `<|image_pad|>` can take the place of a real image in the same request. Upstream vLLM and Hugging Face behave the same (vllm-project/vllm#57740), and ReVolta follows them. Remove such tokens from untrusted text.
-- **Prompt log-probabilities.** Long prompts are processed in chunks; `prompt_logprobs=20` took about 2.3 times the ordinary prefill time (0.1.0).
+- **Prompt log-probabilities.** Long prompts are processed in chunks; `prompt_logprobs=20` took about 2.3 times the ordinary prefill time (0.1.0). On the V1 model runner (`VLLM_USE_V2_MODEL_RUNNER=0`, which the [Hy4-flash launch](hy4-flash.md#launch) sets) a request with `prompt_logprobs` scores the whole prefill chunk at once: it can run out of GPU memory and takes the engine down with it. Keep `--gpu-memory-utilization` lower on that path, or do not send `prompt_logprobs` ([#399](https://github.com/Leonccaa/ReVolta/issues/399)). Model Runner V2 bounds the memory, and Qwen4Exp always uses it, so the Flash-Next reference launch is not affected.
 - **Dashboard.** The [dashboard](dashboard.md) is optional and off by default (`--enable-dashboard`). It was tested with CPU-only suites; its cost while a model serves requests on GPUs has not been measured.
 
 ### Multimodal input

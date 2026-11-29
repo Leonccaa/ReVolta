@@ -53,9 +53,9 @@ def _planar_cache():
     return raw, carrier, KVCacheView.bind(carrier, INT8, 256)
 
 
-# Host main K/V admits only the INT8 instance (see the admission test).
 @pytest.mark.parametrize(
-    "dtype,host", [("float16", False), ("int8", False), ("int8", True)]
+    "dtype,host",
+    [("float16", False), ("float16", True), ("int8", False), ("int8", True)],
 )
 @pytest.mark.parametrize(
     "enabled,phase,rows,topk,native",
@@ -124,9 +124,9 @@ def test_qsa_h12_dcp_reader(
     if dtype == "int8":
         raw, cache, view = _planar_cache()
     else:
-        cache = torch.empty(3, 2, 416, 1, 256, dtype=torch.float16)
+        cache = torch.empty(3, 2, 4 if host else 416, 1, 256, dtype=torch.float16)
         view = KVCacheView.bind(cache, FP16, 256)
-    table = torch.tensor([[2, 0, 1]], dtype=torch.int32)
+    table = torch.tensor([[0, 1, 2] if host else [2, 0, 1]], dtype=torch.int32)
     requests = torch.zeros(rows, dtype=torch.int32)
 
     def reader(q, k, v, ids, block_table, token_to_req, out, lse, *, paged, **scales):
@@ -140,6 +140,8 @@ def test_qsa_h12_dcp_reader(
         assert block_table is table and token_to_req.shape == (rows,)
         assert ids.shape == (rows, topk // 2 + 2)
         assert ids.stride(0) == topk + 3
+        if host:
+            assert torch.all(ids == 1)
         assert out.dtype == lse.dtype == torch.float32
         if dtype == "int8":
             planes = (k, v, scales["k_scale_cache"], scales["v_scale_cache"])
@@ -232,15 +234,15 @@ def test_qsa_h12_dcp_reader(
                 output_gate=torch.ones_like(query),
             )
         else:
-            # The planar view stands in for the hot pool and the localized
-            # selection for its remapped IDs (one remap pass, same columns).
+            # The cache view stands in for the hot pool; one remap pass
+            # supplies hot IDs instead of the original localized selection.
             def one_pass(store, ids, reqs, blocks, lengths, attend, *, single_pass):
                 assert single_pass
-                attend(0, ids.shape[0], ids)
+                attend(0, ids.shape[0], ids.fill_(1))
 
             monkeypatch.setattr(history, "for_each_pass", one_pass)
             shape = SimpleNamespace(
-                decode_rows=1, prefill_gather="union", planar_scales=True
+                decode_rows=1, prefill_gather="union", planar_scales=dtype == "int8"
             )
             hot = SimpleNamespace(
                 store=SimpleNamespace(shape=shape, hot_block_table=table),
@@ -292,9 +294,9 @@ def test_qsa_h12_admission(monkeypatch, placement, dtype):
         config = _h12_config(placement, **flags)
         return qsa._sm70_qsa_paged_h12_admitted(config, dtype, sharded, tp, geometry)
 
-    # GPU main K/V keeps K2's admission; host main K/V admits INT8 only.
+    # Both supported readers admit GPU and host main K/V.
     fp16 = dtype in ("float16", "auto")
-    assert admitted() == (dtype == "int8" or (fp16 and placement != "host"))
+    assert admitted() == (dtype == "int8" or fp16)
     # Each instance has its own switch, default off.
     assert not admitted(int8=False, fp16=False)
     assert not admitted(int8=dtype != "int8", fp16=dtype == "int8")

@@ -280,6 +280,90 @@ def _int1_compares(monkeypatch):
             monkeypatch.setattr(InterpreterBuilder, name, compare)
 
 
+@pytest.mark.usefixtures("_int1_compares")
+@pytest.mark.parametrize("rank", [0, 1])
+def test_fp16_h12_reads_the_hot_pool(monkeypatch, rank):
+    """Compare real host remapping with the GPU arm and the Triton reader."""
+    import dataclasses
+    import math
+
+    from vllm.forward_context import set_forward_context
+    from vllm.models.qwen4_exp.nvidia import qsa
+
+    from .test_qsa_paged_fp16_h12_cpu import _forward_config
+
+    reads = []
+
+    def h12(q, k, v, ids, table, req, out, lse):
+        # One 64-column split: FP16 PV probabilities, FP32 normalization.
+        valid = ids >= 0
+        pos = ids.long().clamp_min(0)
+        page = table[req.long()[:, None], pos // k.shape[1]].long()
+        keys, values = (plane[page, pos % k.shape[1], 0].float() for plane in (k, v))
+        reads.append((k, v, table, ids, valid.clone(), keys.clone(), values.clone()))
+        scores = (q.float() @ keys.transpose(1, 2)) * (math.log2(math.e) / 16)
+        scores = scores.masked_fill(~valid[:, None], -torch.inf)
+        maximum = scores.amax(-1, keepdim=True)
+        probs = torch.exp2(scores - torch.where(maximum.isfinite(), maximum, 0))
+        denom = probs.sum(-1, keepdim=True)
+        out.copy_((probs.half().float() @ values) / denom.clamp_min(1))
+        lse.copy_(maximum.squeeze(-1) + denom.squeeze(-1).log2())
+
+    monkeypatch.setattr(qsa, "qsa_paged_h12", h12)
+
+    def run(arms, rows):
+        out = arms.step(rows)
+        n = len(rows)
+        return (
+            out,
+            arms.layer.dcp_partial_output_buffer[:n].clone(),
+            arms.layer.dcp_partial_lse_buffer[:n].clone(),
+        )
+
+    results = {}
+    for native in (True, False):
+        arms = Arms(
+            e4m3=False, topk=8, rows_per_pass=4, dcp=(2, rank), dim=256, heads=6
+        )
+        shape = dataclasses.replace(arms.store.shape, decode_rows=2)
+        arms.store = HostHistoryStore(shape, ["attn"], device="cpu")
+        arms.store.bind_pages([(hid, 17 - hid) for hid in range(1, 17)])
+        arms.host = arms.store.layer("attn")
+        arms.layer.sm70_qsa_paged_h12 = native
+        reads.clear()
+        arms.write(0, list(range(33)))
+        arms.write(1, [0])
+        with set_forward_context(None, _forward_config(), is_uniform_decode=True):
+            decode = run(arms, [(0, 32), (1, 0)])
+            arms.write(0, [33, 34])
+            arms.write(1, [1, 2])
+            verify = run(arms, [(0, 33), (0, 34), (1, 1), (1, 2)])
+        results[native] = (decode, verify)
+        if not native:
+            assert not reads
+            continue
+        assert len(reads) == 4
+        for gpu, host in zip(reads[::2], reads[1::2]):
+            assert gpu[0].data_ptr() == arms.paged[:, 0].data_ptr()
+            assert host[0].data_ptr() == arms.host.key_cache.data_ptr()
+            assert host[1].data_ptr() == arms.host.value_cache.data_ptr()
+            assert host[0].stride() == arms.host.key_cache.stride()
+            assert host[1].stride() == arms.host.value_cache.stride()
+            assert host[2] is arms.store.hot_block_table
+            assert host[3].data_ptr() == arms.store.indices.data_ptr()
+            assert gpu[3].shape[1] == host[3].shape[1] == 6
+            assert torch.equal(gpu[4], host[4])
+            for a, b in zip(gpu[5:], host[5:]):
+                assert torch.equal(a[gpu[4]], b[host[4]])
+        if rank == 1:
+            assert not reads[1][4][1].any()
+            assert not decode[1][1].any() and torch.isneginf(decode[2][1]).all()
+
+    for native, triton in zip(results[True], results[False]):
+        for a, b in zip(native, triton):
+            torch.testing.assert_close(a, b, rtol=2e-3, atol=2e-3)
+
+
 class PlanarInt8Arms(Arms):
     """Planar INT8 pages in both arms; DCP2 uniform verify (two rows/request)."""
 

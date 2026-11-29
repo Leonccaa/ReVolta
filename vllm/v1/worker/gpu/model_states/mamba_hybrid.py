@@ -527,6 +527,75 @@ class MambaHybridModelState(DefaultModelState):
             self._dflash2_smallq_builders = builders
         return self._dflash2_smallq_builders
 
+    def warmup_dflash2_grouped_metadata(
+        self,
+        block_tables: tuple[torch.Tensor, ...],
+        attn_groups: list[list[AttentionGroup]],
+    ) -> None:
+        # The pre-capture model warmup runs eagerly. Grouped metadata is
+        # prepared outside the graph only for FULL speculative decode.
+        if not (
+            self._use_dflash2_fused_gdn_metadata
+            or self._use_mtp4_fused_gdn_metadata
+            or self._use_dflash2_grouped_smallq_metadata
+        ):
+            return
+        spec_config = self.vllm_config.speculative_config
+        assert spec_config is not None
+        draft_tokens = spec_config.num_speculative_tokens
+        num_tokens = 1 + draft_tokens
+        query_cpu = torch.tensor([0, num_tokens], dtype=torch.int32)
+        query = query_cpu.to(self.device)
+        if self._use_dflash2_fused_gdn_metadata or self._use_mtp4_fused_gdn_metadata:
+            common = compute_common_gdn_attn_metadata(
+                num_decode_draft_tokens_cpu=torch.tensor(
+                    [draft_tokens], dtype=torch.int32
+                ),
+                query_start_loc=query,
+                query_start_loc_cpu=query_cpu,
+                num_spec_state_tokens=spec_config.num_speculative_state_tokens(),
+                legacy_mixed_decode_routing=envs.VLLM_SM70_MTP_LEGACY_GDN_MIXED_DECODE_ROUTING,
+            )
+            assert common is not None
+            accepted = self.num_accepted_tokens_gpu[:1]
+            state_start = (
+                torch.zeros_like(accepted)
+                if self._use_dflash2_fused_gdn_metadata and self._align_mode
+                else None
+            )
+            seq_lens = (
+                torch.full_like(accepted, num_tokens)
+                if self._use_mtp4_fused_gdn_metadata and self._align_mode
+                else None
+            )
+            prepare_dflash2_gdn_group_metadata(
+                builders_by_group=self._get_dflash2_gdn_builders(attn_groups),
+                block_tables=block_tables,
+                common_gdn_metadata=common,
+                num_accepted_tokens=accepted,
+                num_actual_tokens=num_tokens,
+                descriptor=None,
+                state_start_indices=state_start,
+                req_index_mapping=state_start,
+                seq_lens=seq_lens,
+                enable_mtp4=self._use_mtp4_fused_gdn_metadata,
+            )
+        if self._use_dflash2_grouped_smallq_metadata:
+            prepare_dflash2_smallq_group_metadata(
+                builders_by_group=self._get_dflash2_smallq_builders(attn_groups),
+                block_tables=block_tables,
+                seq_lens=torch.full(
+                    (1,), num_tokens, dtype=torch.int32, device=self.device
+                ),
+                query_start_loc=query,
+                query_start_loc_cpu=query_cpu,
+                num_reqs=1,
+                num_query_tokens=num_tokens,
+                max_seq_len_hint=num_tokens,
+                workspace_seq_capacity_cap=self.max_model_len,
+                descriptor=None,
+            )
+
     def prepare_attn(
         self,
         input_batch: InputBatch,

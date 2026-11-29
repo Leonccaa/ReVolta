@@ -4823,6 +4823,26 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                         validate_data=True,
                     )
                     conv_state_line.zero_()
+            if self.spec_state_replay:
+                # Mixed prefill/verification gathers the speculative rows into
+                # compact QKV and uses the full state-table width without
+                # fusing initialization of the verifier output.
+                width = self._sm70_spec_cache_stride
+                state_indices = torch.zeros(
+                    (1, width), device=device, dtype=torch.int32
+                )
+                causal_conv1d_update(
+                    torch.zeros((width, qkv_dim), device=device, dtype=dtype),
+                    conv_state,
+                    conv_weights,
+                    self.conv1d.bias,
+                    self.activation,
+                    conv_state_indices=state_indices[:, 0],
+                    num_accepted_tokens=state_indices.new_ones(1),
+                    query_start_loc=state_indices.new_tensor([0, width]),
+                    max_query_len=width,
+                    validate_data=False,
+                )
         except Exception:
             logger.warning(
                 "SM70 GDN causal-conv update warmup failed for layer %s. "

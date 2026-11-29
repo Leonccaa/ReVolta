@@ -2,13 +2,16 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections.abc import Callable, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import torch
 
 from vllm import PoolingParams, SamplingParams, envs
+from vllm.platforms import current_platform
+from vllm.triton_utils import triton
 from vllm.utils.math_utils import cdiv
+from vllm.v1.core.kv_cache_utils import MambaStateGather
 from vllm.v1.core.sched.output import (
     CachedRequestData,
     GrammarOutput,
@@ -25,6 +28,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.request import Request
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+from vllm.v1.worker.mamba_utils import get_mamba_groups
 
 if TYPE_CHECKING:
     from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryStore
@@ -38,7 +42,9 @@ def _kernel_prefill_warmup_token_counts(
     """Collect per-request prefill sizes advertised by active kernel owners."""
     max_tokens = min(
         model_runner.scheduler_config.max_num_batched_tokens,
-        model_runner.max_model_len,
+        # Each prefill profile also runs a decode with default_prompt_len - 1
+        # tokens on the same requests.
+        model_runner.max_model_len - (default_prompt_len - 1),
     )
     token_counts = {default_prompt_len}
     static_context = model_runner.compilation_config.static_forward_context
@@ -72,25 +78,35 @@ def _host_kv_warmup_profiles(
     )
     manager = model_runner.cudagraph_manager
     captured = manager.max_captured_tokens if manager is not None else -1
-    eager = max(captured, max(prompt_lengths, default=0)) + 1
+    # A longer operator-specific prefill must not increase these probe sizes.
+    eager = max(captured, min(prompt_lengths, default=0)) + 1
     if eager > max_tokens:
         return []
-    return [(eager, 1), (eager, 2)]
+    profiles = [(eager, 1), (eager, 2)]
+    spec = model_runner.vllm_config.speculative_config
+    store = cast("HostHistoryStore", model_runner.host_history)
+    if (
+        spec is not None
+        and spec.method == "mtp"
+        and store.shape.staged_writethrough
+        and store.shape.layout_cache_dtype == "int8"
+    ):
+        # The vector writer specializes on whether its row count is divisible
+        # by 16. Keep the existing probes and warm the divisible class too.
+        aligned = cdiv(eager, 16) * 16
+        if aligned <= min(
+            max_tokens,
+            model_runner.max_model_len - 1 - model_runner.num_speculative_steps,
+        ):
+            profiles.append((aligned, 1))
+    return profiles
 
 
 def _dflash_warmup_profiles(
     model_runner: GPUModelRunner,
     profiled_lengths: Sequence[int],
 ) -> list[tuple[int, int]]:
-    """One extra prefill profile that compiles ``prepare_dflash_inputs``'
-    capped tile bucket.
-
-    ``_prepare_dflash_inputs_kernel`` specializes on
-    ``BLOCK_SIZE = min(cap, next_power_of_2(query_len + num_query_per_req))``;
-    every longer prefill reuses the capped variant. The default and advertised
-    warmup prompt lengths stay below the cap, so the first long real prefill
-    used to JIT-compile the capped tile during serving.
-    """
+    """Warm the two largest DFlash input tiles with the shortest prefill."""
     speculator = getattr(model_runner, "speculator", None)
     if speculator is None:
         return []
@@ -103,15 +119,20 @@ def _dflash_warmup_profiles(
         return []
     max_tokens = min(
         model_runner.scheduler_config.max_num_batched_tokens,
-        model_runner.max_model_len,
+        model_runner.max_model_len - (1 + model_runner.num_speculative_steps),
     )
-    # Shortest per-request query length whose draft span reaches the cap.
-    tile_prompt_len = (
-        PREPARE_DFLASH_INPUTS_TILE_CAP // 2 + 1 - speculator.num_query_per_req
-    )
-    if tile_prompt_len > max_tokens or max(profiled_lengths) >= tile_prompt_len:
-        return []
-    return [(tile_prompt_len, 1)]
+    cap = PREPARE_DFLASH_INPUTS_TILE_CAP
+    query_tokens = speculator.num_query_per_req
+    covered_tiles = {
+        min(cap, triton.next_power_of_2(length + query_tokens))
+        for length in profiled_lengths
+    }
+    profiles = []
+    for tile in (cap // 2, cap):
+        prompt_len = tile // 2 + 1 - query_tokens
+        if tile not in covered_tiles and 0 < prompt_len <= max_tokens:
+            profiles.append((prompt_len, 1))
+    return profiles
 
 
 def _greedy_verify_warmup_enabled(model_runner: GPUModelRunner) -> bool:
@@ -184,11 +205,13 @@ def _reserved_block_count(
     num_tokens: int,
     kv_cache_spec: KVCacheSpec,
     *,
+    dcp_size: int,
     num_lookahead_tokens: int,
     max_model_len: int,
     max_encoder_len: int,
 ) -> int:
     """Match the scheduler's block reservation in hand-built warmup batches."""
+    block_size = kv_cache_spec.global_block_size(dcp_size)
     if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
         specs = tuple(kv_cache_spec.kv_cache_specs.values())
         assert specs
@@ -203,7 +226,7 @@ def _reserved_block_count(
         if kv_cache_spec.mamba_cache_mode == "align":
             return cdiv(num_tokens, kv_cache_spec.block_size) + num_speculative_blocks
     num_tokens = min(num_tokens + num_lookahead_tokens, max_model_len)
-    return cdiv(num_tokens, kv_cache_spec.block_size) + num_speculative_blocks
+    return cdiv(num_tokens, block_size) + num_speculative_blocks
 
 
 def _warmup_block_counter(
@@ -213,6 +236,7 @@ def _warmup_block_counter(
         return _reserved_block_count(
             num_tokens,
             kv_cache_spec,
+            dcp_size=model_runner.dcp_size,
             num_lookahead_tokens=model_runner.vllm_config.num_lookahead_tokens,
             max_model_len=model_runner.max_model_len,
             max_encoder_len=getattr(model_runner.model_state, "max_encoder_len", 0),
@@ -240,8 +264,8 @@ def warmup_kernels(
     scheduler's steps, so the step-head bookkeeping, the union windows and
     the staged write kernels are compiled before serving.
 
-    With a DFlash speculative config, one extra single-request prefill
-    compiles the draft-input kernel's capped tile bucket, and (with the SM70
+    With a DFlash speculative config, extra single-request prefills
+    compile the two largest draft-input tile buckets, and (with the SM70
     greedy verification switch on) one extra all-greedy prefill+draft-decode
     pair compiles the greedy MTP verification kernel, which no
     sampler-warmup batch can reach.
@@ -497,6 +521,28 @@ def warmup_kernels(
 
             cleanup_output = SchedulerOutput.make_empty()
             cleanup_output.finished_req_ids = set(req_ids)
+            if (
+                profile_idx == 0
+                and envs.VLLM_SM70_AUX_KERNEL_WARMUP
+                and current_platform.is_device_capability(70)
+            ):
+                from vllm.v1.worker.gpu.model_states.mamba_hybrid import (
+                    MambaHybridModelState,
+                )
+
+                model_state = model_runner.model_state
+                if (
+                    isinstance(model_state, MambaHybridModelState)
+                    and model_state._spec_state_replay
+                ):
+                    # Reuse the scheduler's replay fold on the warmup request's
+                    # state blocks. The ordinary precopy has a different key.
+                    mamba_groups, _ = get_mamba_groups(model_runner.kv_cache_config)
+                    cleanup_output.mamba_state_gathers = [
+                        MambaStateGather(
+                            1, [new_reqs[0].block_ids[g][0] for g in mamba_groups]
+                        )
+                    ]
             if host_store is not None and shared_hot_region:
                 # Request finish donates the IDs' slots back to the pool.
                 cleanup_output.host_kv = _host_kv_warmup_step(

@@ -5,10 +5,14 @@
 import torch
 
 from vllm.config import get_current_vllm_config
+from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
-from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    VocabParallelEmbedding,
+    get_masked_input_and_mask,
+)
 from vllm.model_executor.parameter import ModelWeightParameter, PerTensorScaleParameter
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import (
@@ -21,11 +25,18 @@ logger = init_logger(__name__)
 
 @triton.jit
 def _gather_rows(table, ids, output, ROW_BYTES: tl.constexpr, B: tl.constexpr):
+    # A negative id (a row owned by another TP rank) is written as zero bytes
+    # without reading the table; redirecting it to row 0 would make every rank
+    # read the same pinned-host address, which PCIe serializes.
     row = tl.program_id(0).to(tl.int64)
     offsets = tl.arange(0, B)
     idx = tl.load(ids + row).to(tl.int64)
     ptr = table.to(tl.int64).to(tl.pointer_type(tl.uint8))
-    data = tl.load(ptr + idx * ROW_BYTES + offsets, offsets < ROW_BYTES, 0)
+    data = tl.load(
+        ptr + idx * ROW_BYTES + offsets,
+        offsets < tl.where(idx >= 0, ROW_BYTES, 0),
+        0,
+    )
     tl.store(output + row * ROW_BYTES + offsets, data, offsets < ROW_BYTES)
 
 
@@ -191,6 +202,23 @@ class NVFP4PinnedPLEEmbedding(VocabParallelEmbedding):
         self._host_ptr = 0
         self._loaded_parts = set()
         self._split_parts: int | None = None
+
+    def forward(self, input_):
+        # Same as VocabParallelEmbedding.forward, except ids owned by another
+        # rank become -1, which the gather turns into zero rows without a read.
+        masked_input = input_
+        if self.tp_size > 1:
+            masked_input, input_mask = get_masked_input_and_mask(
+                input_,
+                self.shard_indices.org_vocab_start_index,
+                self.shard_indices.org_vocab_end_index,
+                self.shard_indices.num_org_vocab_padding,
+                self.shard_indices.added_vocab_start_index,
+                self.shard_indices.added_vocab_end_index,
+            )
+            masked_input = masked_input.masked_fill(input_mask, -1)
+        output_parallel = self.quant_method.embedding(self, masked_input.long())
+        return tensor_model_parallel_all_reduce(output_parallel)
 
     def materialize(self):
         if self.storage is None:

@@ -33,6 +33,17 @@ _CACHE_POLICIES: dict[str, type[CachePolicy]] = {
 EVICTION_REASONS: tuple[str, ...] = ("capacity", "superseded", "reset", "dependency")
 
 
+def ssd_snapshot(caches) -> dict[str, int]:
+    """SSD tier use and budget; the cache is shared by all groups of a root."""
+    caches = list(caches)
+    if not caches:
+        return {}
+    return {
+        "ssd_bytes": sum(c._bytes for c in caches),
+        "ssd_capacity_bytes": sum(c.max_size_bytes for c in caches),
+    }
+
+
 class CPUOffloadingManager(OffloadingManager):
     """
     An OffloadingManager with a pluggable CachePolicy (LRU or ARC).

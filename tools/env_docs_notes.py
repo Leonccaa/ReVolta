@@ -236,9 +236,12 @@ NOTES: dict[str, dict[str, str]] = {
         range="non-negative integer seconds",
         tradeoff=(
             "Locks exclusively assigned V100 GPUs at 405 MHz after this many idle "
-            "seconds; 0 disables it. Needs NVML clock permission and one engine "
-            "with TP1 or TP4 on one host. After an abnormal exit, reset the GPU "
-            "clocks before reusing the GPUs."
+            "seconds; 0 disables it. Needs root: NVML clock changes "
+            "are not documented to work with only CAP_SYS_ADMIN, so run the "
+            "server as root; otherwise the call is refused with Insufficient "
+            "Permissions, logged once, and serving continues without idle "
+            "clocks. Needs one engine with TP1 or TP4 on one host. "
+            "After an abnormal exit, reset the GPU clocks before reusing the GPUs."
         ),
         metrics="",
     ),

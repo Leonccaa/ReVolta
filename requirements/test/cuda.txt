@@ -240,6 +240,7 @@ google-cloud-storage==3.4.0
     # via runai-model-streamer-gcs
 google-crc32c==1.7.1
     # via
+    #   -c requirements/common.txt
     #   google-cloud-storage
     #   google-resumable-media
 google-resumable-media==2.7.2

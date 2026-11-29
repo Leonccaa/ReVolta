@@ -427,6 +427,19 @@ def test_reset_permission_denial_disables_without_lock(engine, caplog):
     assert "V100 idle clocks disabled" in caplog.text
 
 
+def test_lock_permission_denial_warns_once(engine, caplog):
+    engine.nvml.nvmlDeviceSetGpuLockedClocks.side_effect = NVMLError(
+        NVML_ERROR_NO_PERMISSION
+    )
+    enter_idle(engine)
+    core = engine.core
+    core._process_input_queue()
+    core._process_input_queue()
+    assert engine.nvml.nvmlDeviceSetGpuLockedClocks.call_count == 1
+    assert caplog.text.count("V100 idle clocks disabled") == 1
+    assert core._process_engine_step()
+
+
 def test_partial_lock_rolls_back(engine):
     def fail_second(uuid, low, high):
         if uuid == engine.uuids[1]:

@@ -198,7 +198,7 @@ Image resizing, video frames and per-request media budgets are in [Multimodal in
 | `--shutdown-reap-timeout` | float seconds, ≥ 0 | `--shutdown-timeout` | 0.2.0 | stable | Extra wait for processes to exit after a worker or the local engine core reports that it has retired. Capped by `--shutdown-timeout`; `0` disables the wait. It does not change request draining or SSD flush deadlines. Missing reports still lead to signal escalation. |
 | `--watchdog-config` | JSON | watchdog off | 0.1.4 | stable | Stack-dump watchdog (#33). Fields: `dump_dir` (empty default disables it), `timeout` (seconds without progress, default `300`, greater than 0) and `check_interval` (seconds between checks, default `10`). |
 
-Keep the container stop grace period (for example `docker stop --time 120`) above `--shutdown-timeout` plus `--shutdown-reap-timeout`.
+A stop waits in order: in-flight requests run for up to `--shutdown-timeout`; the host KV SSD tier then uses what is left of that window for its final flush; each GPU worker then gets 4 s to exit on its own before SIGTERM and 4 s more before SIGKILL, or `--shutdown-reap-timeout` from the moment it reports that it has retired; and the last process to leave still has to release the page-locked host memory. Give the container or service supervisor time for the whole sequence: `--stop-timeout` (`docker run`), `docker stop --time` or `TimeoutStopSec` (systemd) of at least 120 s, above `--shutdown-timeout` plus `--shutdown-reap-timeout`. A shorter grace runs out during that and stops the container with SIGKILL (exit code 137), losing pending SSD writes; `docker stop`'s default 10 s and a `-t 35` override are both below the reference launch, which uses `--stop-timeout 120`.
 
 When the watchdog is enabled, a background thread runs in the engine core process (`engine_<dp_rank>`) and in each worker (`worker_<rank>`). If that process makes no progress for `timeout` seconds, it appends a numbered dump of all its Python thread stacks to `<dump_dir>/VLLM_STACK_DUMP_for_<name>_<pid>.log`, at most once per stall, and logs `[Watchdog]Dumped stack to ...`. The engine core also dumps its stacks on SIGTERM. Waiting for incoming work does not count as a stall. The watchdog only records stacks: it does not restart or kill the process. Example:
 
@@ -217,6 +217,24 @@ The engine selects the interconnect automatically and each worker logs `SM70 int
 | `VLLM_SM70_PCIE_SWITCH_CAR_GRAPH_ONLY` | boolean | `1` | `0`, `1` | 0.1.0 | stable | `1` uses custom all-reduce only inside CUDA graphs; eager calls use NCCL. With `0`, eager calls also use it, within the same byte cap. |
 | `VLLM_SM70_NVLINK_HC` | boolean | `0` | `0`, `1` | 0.2.0 | experimental | Flash-Next HC sharding, fused all-reduce and HC, and the QSA DCP2 query exchange and output merge over NVLink. All six GPU pairs must have direct NVLink and native peer atomics; `VLLM_SM70_INTERCONNECT=nvlink` does not bypass this check. The [NVLink TP4 profile](#nvlink-tp4-auto-configuration) sets it to `1` and sets `sm70_hc_ll_async: true` to allow it with asynchronous scheduling. The QSA route takes FP16 queries with six 256-element heads per rank and up to 64 rows. It can change floating-point rounding. |
 | `VLLM_SM70_DCP2_P2P` | boolean | `0` | `0`, `1` | 0.2.0 | experimental | QSA DCP2 query and packed output/LSE exchange through the registered PCIe switch push buffers, with the A2A DCP backend (the Flash-Next default). It covers eager uniform decode and dedicated FULL decode graphs up to 53 rows; PIECEWISE graphs keep NCCL. In 0.2.0 tests with four GPUs and AWQ, it gave no stable gain in cold time to first token or decode, and fixed-prompt outputs matched the NCCL path token for token. Needs the native extension from the same build. |
+
+### Measured all-reduce route selection (experimental)
+
+`topology_all_reduce` in `--kernel-config` opts a single-node tensor-parallel group into the measured peer all-reduce ported from 1CatAI/1Cat-vLLM#1245 ([#280](https://github.com/Leonccaa/ReVolta/pull/280)). Before the first model compilation and graph capture it maps which ranks reach each other directly, generates peer-reduction schedules for the activation widths this model and draft serve, compiles and qualifies them, and times each against the path the group already uses. It installs a schedule only when that measurement is more than 1% faster, so a group whose existing path wins keeps it; the winner is cached and requalified on later starts. It is off by default and the ReVolta profile never turns it on. TP1 groups, multi-node groups and tensors that do not match a tuned width, dtype or alignment keep the ordinary dispatch.
+
+| Key | Type | Default | Effect |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | Qualify, measure and install at startup. |
+| `precision` | `fp16`, `fp32` | `fp16` | `fp32` sums and partial transfers round less, at the cost of conversions and more bytes on the wire. Inputs and outputs stay FP16 in both. |
+| `cache_dir` | path | `null` | Where to keep selections; `null` uses a `topology-selections` directory under PyTorch's extension build root. |
+
+```bash
+--kernel-config '{"topology_all_reduce": {"enabled": true}}'
+```
+
+Qualification needs `nvidia-smi`, CUDA IPC and a CUDA/Ninja toolchain, and it costs about a minute of startup. The `Topology all-reduce rank=... setup=... widths=[...]` line reports the time and which method won each width. On the two interconnects ReVolta is validated on (four GPUs under one PCIe switch with P2P, and four GPUs whose six pairs are directly connected by NVLink), the measurement kept the existing path at every width, so we see no gain on either.
+
+The layouts it was written for are ones we have not measured: a two-GPU NVLink group, two GPUs under one PCIe switch, eight GPUs mixing NVLink and PCIe peer links, and PCIe peer access across switches. The gains there are upstream estimates from collective timings, not served-model measurements. If you serve on such a board, try it and tell us in [an issue](https://github.com/Leonccaa/ReVolta/issues) what the startup line reported and how your tokens/s changed.
 
 ## Sampling parameters
 
@@ -300,7 +318,7 @@ Every variable below is read once per process (deployment scope). Columns: type 
 | `VLLM_SM70_FLASH_ATTN_V100` | bool | `True` | 0, 1 | configuration | 1Cat | The V100 FlashAttention path; set in the image. Set 0 only to diagnose backend selection; use `--attention-backend` to choose a backend. |
 | `VLLM_SM70_FLASH_V100_0DOT3_COMPILE_GRAPH` | bool | `False` | 0, 1 | configuration | 1Cat | Set to 1 in the image: torch.compile with FULL_AND_PIECEWISE CUDA graphs and small decode capture sizes. Leave as is. |
 | `VLLM_SM70_HOST_KV_STATIC_HOT_POOL` | bool | `False` | 0, 1 | configuration | 0.2.0 | Host KV only: 1 restores the separate static hot-page pool; the default lets hot pages share GPU memory with unused index pages. |
-| `VLLM_SM70_IDLE_CLOCK_SECONDS` | int | `0` | non-negative integer seconds | configuration | 0.2.0 | Locks exclusively assigned V100 GPUs at 405 MHz after this many idle seconds; 0 disables it. Needs NVML clock permission and one engine with TP1 or TP4 on one host. After an abnormal exit, reset the GPU clocks before reusing the GPUs. |
+| `VLLM_SM70_IDLE_CLOCK_SECONDS` | int | `0` | non-negative integer seconds | configuration | 0.2.0 | Locks exclusively assigned V100 GPUs at 405 MHz after this many idle seconds; 0 disables it. Needs root: NVML clock changes are not documented to work with only CAP_SYS_ADMIN, so run the server as root; otherwise the call is refused with Insufficient Permissions, logged once, and serving continues without idle clocks. Needs one engine with TP1 or TP4 on one host. After an abnormal exit, reset the GPU clocks before reusing the GPUs. |
 | `VLLM_SM70_MTP_PLE_CONV` | bool | `True` | 0, 1 | configuration | 1Cat | Fused PLE state update for MTP and DFlash2 batches. Set 0 only to diagnose a suspected kernel problem. |
 | `VLLM_SM70_PLE_GATE_NORM` | bool | `False` | 0, 1 | experimental | 0.2.0 | Opt-in fusion of the PLE gate and norm in decode graphs. It can change FP16 rounding. |
 

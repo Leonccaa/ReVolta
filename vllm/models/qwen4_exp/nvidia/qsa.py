@@ -1040,10 +1040,21 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
     """Merged Qwen full-attention owner with a QSA index side branch."""
 
     supports_dcp = True
+
     # The paged indexer and sparse attention switch launch profiles after 32
     # query rows. Advertise the first row count in the wider profile so the
     # generic MRV2 warmup can compile it before serving traffic.
-    kernel_warmup_prefill_token_counts = (33,)
+    @property
+    def kernel_warmup_prefill_token_counts(self) -> tuple[int, ...]:
+        if (
+            envs.VLLM_SM70_AUX_KERNEL_WARMUP
+            and current_platform.is_device_capability(70)
+            and self.indexer.use_fused_pre_indexer
+        ):
+            # The first larger pre-indexer tile also reaches the single-request
+            # cuBLAS scorer and leaves one row after the grouped page4 reader.
+            return (33, 4097)
+        return (33,)
 
     def __init__(
         self,

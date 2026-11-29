@@ -464,11 +464,11 @@ def _meta_layer() -> SimpleNamespace:
 
 def test_nvfp4_moe_weight_layout_is_explicit():
     layer = _meta_layer()
-    _validate_weight_layout(layer)
+    _validate_weight_layout(layer, checkpoint_format="modelopt")
 
     layer.w2_weight = torch.empty(256, 2048, 32, dtype=torch.uint8, device="meta")
     with pytest.raises(ValueError, match="w2_weight"):
-        _validate_weight_layout(layer)
+        _validate_weight_layout(layer, checkpoint_format="modelopt")
 
 
 def test_nvfp4_sm70_moe_owns_routing_without_generic_modular_wrapper():

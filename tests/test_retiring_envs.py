@@ -46,7 +46,7 @@ def test_startup_warns_once_per_set_switch(monkeypatch, caplog):
     text = caplog.text
     assert text.count("VLLM_DFLASH_DDTREE_DEBUG is deprecated") == 1
     assert text.count("VLLM_DFLASH_DEBUG_COORD_TRACE is deprecated") == 1
-    assert "0.2.0rc6" in text
+    assert "0.3.0" in text
 
 
 def test_startup_silent_when_unset(caplog):

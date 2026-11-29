@@ -1,0 +1,445 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Checklist cases for the qwen3_coder tool parser.
+
+The cases come from the four generic problems listed by the 1Cat parser
+replacement PR: bare JSON arguments, text held by an unmatched tag, tag
+shaped text that is not a real call, and string arguments streamed only up
+to a safe boundary. Each item is checked in the streaming and in the
+non-streaming path.
+"""
+
+import json
+
+import pytest
+
+from vllm.entrypoints.openai.chat_completion.protocol import (
+    ChatCompletionRequest,
+    ChatCompletionToolsParam,
+)
+from vllm.tokenizers import get_tokenizer
+from vllm.tokenizers.detokenizer_utils import detokenize_incrementally
+from vllm.tool_parsers.qwen3coder_tool_parser import Qwen3CoderToolParser
+
+MODEL = "Qwen/Qwen3-Coder-30B-A3B-Instruct-FP8"
+
+READ_TOOL = ChatCompletionToolsParam(
+    type="function",
+    function={
+        "name": "Read",
+        "description": "Read a file",
+        "parameters": {
+            "type": "object",
+            "properties": {"file_path": {"type": "string"}},
+            "required": ["file_path"],
+        },
+    },
+)
+
+WRITE_TOOL = ChatCompletionToolsParam(
+    type="function",
+    function={
+        "name": "write",
+        "description": "Write a file",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string"},
+                "content": {"type": "string"},
+            },
+            "required": ["path", "content"],
+        },
+    },
+)
+
+TOOLS = [READ_TOOL, WRITE_TOOL]
+
+
+@pytest.fixture(scope="module")
+def tokenizer():
+    return get_tokenizer(tokenizer_name=MODEL)
+
+
+@pytest.fixture
+def req():
+    return ChatCompletionRequest(model=MODEL, messages=[], tools=TOOLS)
+
+
+def _parser(tokenizer, req):
+    return Qwen3CoderToolParser(tokenizer, tools=req.tools)
+
+
+def _non_streaming(parser, req, text):
+    parsed = parser.extract_tool_calls(text, req)
+    return parsed.content or "", [
+        (call.function.name, call.function.arguments or "")
+        for call in parsed.tool_calls
+    ]
+
+
+def _streaming(parser, tokenizer, req, text, burst=1):
+    """Feed the text like the serving loop does and collect the output."""
+    ids = tokenizer.encode(text, add_special_tokens=False)
+    previous_text = ""
+    previous_tokens = None
+    prefix_offset = 0
+    read_offset = 0
+    content = ""
+    calls: list[tuple[int, str, str]] = []
+    arg_fragments: list[str] = []
+    index = 0
+    while index < len(ids):
+        step = ids[index : index + burst]
+        delta_text = ""
+        for offset in range(len(step)):
+            current_ids = ids[: index + offset + 1]
+            new_tokens, piece, prefix_offset, read_offset = detokenize_incrementally(
+                tokenizer=tokenizer,
+                all_input_ids=current_ids,
+                prev_tokens=previous_tokens,
+                prefix_offset=prefix_offset,
+                read_offset=read_offset,
+                skip_special_tokens=False,
+                spaces_between_special_tokens=True,
+            )
+            previous_tokens = (
+                previous_tokens + new_tokens if previous_tokens else new_tokens
+            )
+            delta_text += piece
+        current_text = previous_text + delta_text
+        delta = parser.extract_tool_calls_streaming(
+            previous_text,
+            current_text,
+            delta_text,
+            ids[:index],
+            ids[: index + len(step)],
+            step,
+            request=req,
+        )
+        if delta is not None:
+            content += delta.content or ""
+            for call in delta.tool_calls or []:
+                function = call.function
+                arguments = function.arguments if function is not None else ""
+                arg_fragments.append(arguments or "")
+                calls.append(
+                    (
+                        call.index if call.index is not None else index,
+                        function.name if function is not None else "",
+                        arguments or "",
+                    )
+                )
+        previous_text = current_text
+        index += len(step)
+    final = parser.finish_streaming()
+    if final is not None:
+        content += final.content or ""
+        for call in final.tool_calls or []:
+            function = call.function
+            arguments = function.arguments if function is not None else ""
+            arg_fragments.append(arguments or "")
+            calls.append(
+                (
+                    call.index if call.index is not None else index,
+                    function.name if function is not None else "",
+                    arguments or "",
+                )
+            )
+    return content, calls, arg_fragments
+
+
+def _merge(calls: list[tuple[int, str, str]]) -> list[tuple[str, str]]:
+    """Join the streamed argument fragments per call index."""
+    merged: dict[int, list[str]] = {}
+    names: dict[int, str] = {}
+    for index, name, arguments in calls:
+        merged.setdefault(index, []).append(arguments)
+        if name:
+            names.setdefault(index, name)
+    return [(names.get(index, ""), "".join(parts)) for index, parts in merged.items()]
+
+
+# 1. Bare JSON arguments: the body of <function=...> is one JSON object.
+
+
+BARE_JSON_CALLS = [
+    pytest.param(
+        '<tool_call>\n<function=Read>{"file_path": "/tmp/a.py"}</function>\n'
+        "</tool_call>",
+        {"file_path": "/tmp/a.py"},
+        id="wrapped",
+    ),
+    pytest.param(
+        '<function=Read>{"file_path": "/tmp/a.py"}</function>',
+        {"file_path": "/tmp/a.py"},
+        id="bare_function",
+    ),
+    pytest.param(
+        '<tool_call>\n<function=Read>\n{"file_path": "/tmp/a.py"}\n</function>\n'
+        "</tool_call>",
+        {"file_path": "/tmp/a.py"},
+        id="wrapped_with_newlines",
+    ),
+    pytest.param(
+        "<tool_call>\n<function=Read>"
+        '{"file_path": "/tmp/a.py", "limit": 20}</function>\n</tool_call>',
+        {"file_path": "/tmp/a.py", "limit": 20},
+        id="two_arguments",
+    ),
+]
+
+
+@pytest.mark.parametrize("text,expected", BARE_JSON_CALLS)
+def test_bare_json_arguments_non_streaming(tokenizer, req, text, expected):
+    parser = _parser(tokenizer, req)
+    content, calls = _non_streaming(parser, req, text)
+    assert len(calls) == 1
+    name, arguments = calls[0]
+    assert name == "Read"
+    assert json.loads(arguments) == expected
+
+
+@pytest.mark.parametrize("burst", [1, 5])
+@pytest.mark.parametrize("text,expected", BARE_JSON_CALLS)
+def test_bare_json_arguments_streaming(tokenizer, req, text, expected, burst):
+    parser = _parser(tokenizer, req)
+    content, calls, _ = _streaming(parser, tokenizer, req, text, burst)
+    merged = _merge(calls)
+    assert len(merged) == 1
+    name, arguments = merged[0]
+    assert name == "Read"
+    assert json.loads(arguments) == expected
+    # The streamed arguments must match the non-streaming ones byte for byte.
+    _, non_streaming_calls = _non_streaming(_parser(tokenizer, req), req, text)
+    assert arguments == non_streaming_calls[0][1]
+
+
+def test_bare_json_arguments_keep_the_xml_form(tokenizer, req):
+    text = (
+        "<tool_call>\n<function=Read>\n<parameter=file_path>\n/tmp/a.py\n"
+        "</parameter>\n</function>\n</tool_call>"
+    )
+    parser = _parser(tokenizer, req)
+    _, calls = _non_streaming(parser, req, text)
+    assert len(calls) == 1
+    assert json.loads(calls[0][1]) == {"file_path": "/tmp/a.py"}
+
+    parser = _parser(tokenizer, req)
+    _, calls, _ = _streaming(parser, tokenizer, req, text)
+    merged = _merge(calls)
+    assert len(merged) == 1
+    assert json.loads(merged[0][1]) == {"file_path": "/tmp/a.py"}
+
+
+def test_bare_json_arguments_without_a_closing_tag(tokenizer, req):
+    # The function is not closed: the arguments are still the JSON object.
+    text = '<tool_call>\n<function=Read>{"file_path": "/tmp/a.py"}'
+    parser = _parser(tokenizer, req)
+    _, calls = _non_streaming(parser, req, text)
+    assert len(calls) == 1
+    assert json.loads(calls[0][1]) == {"file_path": "/tmp/a.py"}
+
+    parser = _parser(tokenizer, req)
+    _, calls, _ = _streaming(parser, tokenizer, req, text)
+    merged = _merge(calls)
+    assert len(merged) == 1
+    assert json.loads(merged[0][1]) == {"file_path": "/tmp/a.py"}
+
+
+def test_malformed_bare_json_arguments_fall_back_to_empty(tokenizer, req):
+    text = '<tool_call>\n<function=Read>{"file_path": </function>\n</tool_call>'
+    parser = _parser(tokenizer, req)
+    _, calls = _non_streaming(parser, req, text)
+    assert len(calls) == 1
+    assert json.loads(calls[0][1]) == {}
+
+    parser = _parser(tokenizer, req)
+    _, calls, _ = _streaming(parser, tokenizer, req, text)
+    merged = _merge(calls)
+    assert len(merged) == 1
+    assert json.loads(merged[0][1]) == {}
+
+
+# 2. Text held because a tag was never closed must reach the client.
+
+
+def test_unmatched_tool_call_keeps_the_text_non_streaming(tokenizer, req):
+    text = "Let me look at the file.\n<tool_call>\nstill writing\n"
+    parser = _parser(tokenizer, req)
+    content, calls = _non_streaming(parser, req, text)
+    assert calls == []
+    assert content == text
+
+
+def test_unmatched_tool_call_keeps_the_text_streaming(tokenizer, req):
+    text = "Let me look at the file.\n<tool_call>\nstill writing\n"
+    parser = _parser(tokenizer, req)
+    content, calls, _ = _streaming(parser, tokenizer, req, text)
+    assert calls == []
+    assert content == text
+
+
+def test_unmatched_tag_after_a_call_keeps_the_content_consistent(tokenizer, req):
+    call = (
+        "<tool_call>\n<function=Read>\n<parameter=file_path>\n/tmp/a.py\n"
+        "</parameter>\n</function>\n</tool_call>"
+    )
+    text = call + "\n<tool_call>\nand then some text\n"
+    parser = _parser(tokenizer, req)
+    content, calls, _ = _streaming(parser, tokenizer, req, text)
+    assert len(_merge(calls)) == 1
+    # The content of a response with a tool call is the text before the
+    # call, in the streaming and in the non-streaming path alike.
+    _, non_streaming_calls = _non_streaming(_parser(tokenizer, req), req, text)
+    assert len(non_streaming_calls) == 1
+    assert content == ""
+
+
+def test_text_after_a_call_is_not_content(tokenizer, req):
+    call = (
+        "<tool_call>\n<function=Read>\n<parameter=file_path>\n/tmp/a.py\n"
+        "</parameter>\n</function>\n</tool_call>"
+    )
+    text = call + "\nHere is the answer.\n"
+    parser = _parser(tokenizer, req)
+    content, calls, _ = _streaming(parser, tokenizer, req, text)
+    assert len(_merge(calls)) == 1
+    non_streaming_content, non_streaming_calls = _non_streaming(
+        _parser(tokenizer, req), req, text
+    )
+    assert len(non_streaming_calls) == 1
+    # The text after the call is not part of the content in either path.
+    assert content == (non_streaming_content or "")
+
+
+# 3. Tag shaped text that is not a real call stays in the content.
+
+
+FENCED_CALL = (
+    "<tool_call>\n<function=Read>\n<parameter=file_path>\n/tmp/a.py\n"
+    "</parameter>\n</function>\n</tool_call>"
+)
+
+
+def test_tool_call_in_a_code_fence_is_content_non_streaming(tokenizer, req):
+    text = f"Example:\n```\n{FENCED_CALL}\n```\nDone.\n"
+    parser = _parser(tokenizer, req)
+    content, calls = _non_streaming(parser, req, text)
+    assert calls == []
+    assert content == text
+
+
+def test_tool_call_in_a_code_fence_is_content_streaming(tokenizer, req):
+    text = f"Example:\n```\n{FENCED_CALL}\n```\nDone.\n"
+    parser = _parser(tokenizer, req)
+    content, calls, _ = _streaming(parser, tokenizer, req, text)
+    assert calls == []
+    assert content == text
+
+
+def test_tool_call_after_a_code_fence_is_a_call(tokenizer, req):
+    text = f"Example:\n```\n{FENCED_CALL}\n```\nDone.\n{FENCED_CALL}"
+    parser = _parser(tokenizer, req)
+    content, calls = _non_streaming(parser, req, text)
+    assert len(calls) == 1
+    assert json.loads(calls[0][1]) == {"file_path": "/tmp/a.py"}
+
+    parser = _parser(tokenizer, req)
+    content, calls, _ = _streaming(parser, tokenizer, req, text)
+    merged = _merge(calls)
+    assert len(merged) == 1
+    assert json.loads(merged[0][1]) == {"file_path": "/tmp/a.py"}
+    assert "```" in content
+
+
+def test_bare_function_in_a_code_fence_is_content(tokenizer, req):
+    text = (
+        "The call format is:\n```\n"
+        '<function=Read>{"file_path": "/tmp/a.py"}</function>\n'
+        "```\n"
+    )
+    parser = _parser(tokenizer, req)
+    content, calls = _non_streaming(parser, req, text)
+    assert calls == []
+    assert content == text
+
+
+def test_inline_code_span_does_not_open_a_fence(tokenizer, req):
+    # A line that starts with a backtick run but holds another backtick is an
+    # inline code span, not a fence: the call after it stays a call.
+    text = "```tool_call```\n" + FENCED_CALL
+    parser = _parser(tokenizer, req)
+    _, calls = _non_streaming(parser, req, text)
+    assert len(calls) == 1
+    assert json.loads(calls[0][1]) == {"file_path": "/tmp/a.py"}
+
+    parser = _parser(tokenizer, req)
+    _, calls, _ = _streaming(parser, tokenizer, req, text)
+    merged = _merge(calls)
+    assert len(merged) == 1
+    assert json.loads(merged[0][1]) == {"file_path": "/tmp/a.py"}
+
+
+def test_code_fence_inside_an_argument_value_is_kept(tokenizer, req):
+    # The argument of a call may carry a code block of its own. It is no
+    # documentation, so it must reach the client unchanged.
+    content = "```python\nprint(1)\n```\n"
+    text = _write_call(content)
+    parser = _parser(tokenizer, req)
+    _, calls = _non_streaming(parser, req, text)
+    assert len(calls) == 1
+    assert json.loads(calls[0][1])["content"] == content
+
+    parser = _parser(tokenizer, req)
+    _, calls, _ = _streaming(parser, tokenizer, req, text)
+    merged = _merge(calls)
+    assert len(merged) == 1
+    assert json.loads(merged[0][1])["content"] == content
+
+
+def test_inline_function_mention_is_content(tokenizer, req):
+    text = "An inline `<function=Read></function>` is documentation."
+    parser = _parser(tokenizer, req)
+    content, calls = _non_streaming(parser, req, text)
+    assert calls == []
+    assert content == text
+
+
+# 4. String arguments are only streamed up to a safe boundary.
+
+
+ESCAPED_VALUE = 'say "hi" \\n not-newline \\\\ 中文 ✅ end'
+
+
+def _write_call(content: str) -> str:
+    return (
+        "<tool_call>\n<function=write>\n"
+        "<parameter=path>\n/tmp/out.txt\n</parameter>\n"
+        f"<parameter=content>\n{content}\n</parameter>\n"
+        "</function>\n</tool_call>"
+    )
+
+
+@pytest.mark.parametrize("burst", [1, 5])
+def test_string_argument_is_streamed_on_safe_boundaries(tokenizer, req, burst):
+    text = _write_call(ESCAPED_VALUE)
+    parser = _parser(tokenizer, req)
+    content, calls, fragments = _streaming(parser, tokenizer, req, text, burst)
+    merged = _merge(calls)
+    assert len(merged) == 1
+    name, arguments = merged[0]
+    assert name == "write"
+    assert json.loads(arguments)["content"] == ESCAPED_VALUE
+
+    # The non-streaming arguments are the reference for the streamed ones.
+    _, non_streaming_calls = _non_streaming(_parser(tokenizer, req), req, text)
+    assert arguments == non_streaming_calls[0][1]
+
+    # No fragment may end in the middle of a JSON escape sequence, and no
+    # fragment may carry half of a multi-byte character.
+    accumulated = ""
+    for fragment in fragments:
+        accumulated += fragment
+        trailing = len(accumulated) - len(accumulated.rstrip("\\"))
+        assert trailing % 2 == 0, accumulated
+        assert "�" not in fragment, fragment

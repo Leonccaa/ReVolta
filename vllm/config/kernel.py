@@ -766,8 +766,10 @@ class KernelConfig:
     from the original FP16 head, and a row certifies only when its winner
     strictly exceeds every discarded bound on every TP rank. Rows the bound
     cannot decide run the full FP16 head, so every row returns the dense
-    argmax token. Applies to TP-local argmax pairs of at most 12 rows, where
-    the search measured faster than the dense head; larger batches and heads
+    argmax token up to accumulation-order differences between the rescoring
+    and the dense projection, which can flip near ties. Applies to TP-local
+    argmax pairs of at most 12 rows; rows that certify measured faster than
+    the dense head, rows that fall back pay for both. Larger batches and heads
     with a bias keep the dense head. Shares the FP8 copy of the head with the
     draft QPN8 head, else adds it (about 0.16 GB per rank at TP4)."""
 

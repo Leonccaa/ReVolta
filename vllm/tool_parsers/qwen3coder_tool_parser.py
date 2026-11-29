@@ -109,12 +109,17 @@ class Qwen3CoderToolParser(ToolParser):
         self.tool_call_end_token_id = self.vocab.get(self.tool_call_end_token)
 
         # The fence markers and the tool call markers in one scan, so a fence
-        # inside a tool call block (an argument value with a code block) does
-        # not decide whether a later call is a call.
+        # inside a call (an argument value with a code block) does not decide
+        # whether a later call is a call.
         self._fence_or_call_re = re.compile(
             "|".join(
                 re.escape(token)
-                for token in (self.tool_call_start_token, self.tool_call_end_token)
+                for token in (
+                    self.tool_call_start_token,
+                    self.tool_call_end_token,
+                    self.tool_call_prefix,
+                    self.function_end_token,
+                )
             )
             + "|"
             + _CODE_FENCE_PATTERN,
@@ -163,7 +168,6 @@ class Qwen3CoderToolParser(ToolParser):
         self._string_tool_start = 0
         self._string_waiting_space = False
         self._has_streamed_string = False
-        self._json_direct = False
         self._string_waiting_header = False
         self._fallback_text = ""
         self._content_chars_sent = 0
@@ -208,48 +212,87 @@ class Qwen3CoderToolParser(ToolParser):
         param_types = extract_types_from_schema(param_schema)
         return coerce_to_schema_type(param_value, param_types)
 
-    def _fenced_ranges(self, text: str) -> list[tuple[int, int]]:
-        """Return the ranges of text that a markdown code fence covers.
+    def _bare_json_range(self, text: str, header_start: int) -> tuple[int, int] | None:
+        """Return the span of a bare JSON object after a function header.
 
-        Fences are only looked for outside tool call blocks, so a code block
-        in an argument value does not decide whether a later call is a call.
-        Tool call tags inside a fence are plain text: they do not count.
+        A JSON object that is still being written covers the rest of the text.
+        Tag shaped text inside its strings is argument data, not markup.
         """
-        if "```" not in text:
+        header_end = text.find(">", header_start)
+        if header_end == -1:
+            return None
+        start = header_end + 1
+        while start < len(text) and text[start].isspace():
+            start += 1
+        if not text.startswith("{", start):
+            return None
+        try:
+            return start, json.JSONDecoder().raw_decode(text, start)[1]
+        except json.JSONDecodeError as error:
+            if error.pos < len(text) and not error.msg.startswith("Unterminated"):
+                return None
+            return start, len(text)
+
+    def _protected_ranges(self, text: str) -> list[tuple[int, int]]:
+        """Return the ranges of text whose tags are not tool call markup.
+
+        These are markdown code fences, which hold documentation, and bare JSON
+        argument objects, whose strings may hold any text. Fences are only
+        looked for outside calls, so a code block in an argument value does not
+        decide whether a later call is a call.
+        """
+        if "```" not in text and self.tool_call_prefix not in text:
             return []
         ranges: list[tuple[int, int]] = []
         depth = 0
+        in_function = False
         opened: tuple[int, str] | None = None
+        skip_until = 0
         for match in self._fence_or_call_re.finditer(text):
+            if match.start() < skip_until:
+                continue
+            token = match.group()
             ticks = match.group(1)
             if opened is not None:
                 if (
                     ticks is not None
                     and len(ticks) >= len(opened[1])
-                    and match.group().strip() == ticks
+                    and token.strip() == ticks
                 ):
                     ranges.append((opened[0], match.end()))
                     opened = None
-            elif ticks is None:
-                if match.group() == self.tool_call_start_token:
-                    depth += 1
-                else:
-                    depth = max(0, depth - 1)
-            elif depth == 0:
-                opened = (match.start(), ticks)
+            elif ticks is not None:
+                if depth == 0 and not in_function:
+                    opened = (match.start(), ticks)
+            elif token == self.tool_call_start_token:
+                depth += 1
+            elif token == self.tool_call_end_token:
+                depth = max(0, depth - 1)
+            elif token == self.function_end_token:
+                in_function = False
+            else:
+                if depth == 0:
+                    line_start = text.rfind("\n", 0, match.start()) + 1
+                    if text[line_start : match.start()].strip():
+                        continue
+                    in_function = True
+                json_range = self._bare_json_range(text, match.end())
+                if json_range is not None:
+                    ranges.append(json_range)
+                    skip_until = json_range[1]
         if opened is not None:
             ranges.append((opened[0], len(text)))
         return ranges
 
-    def _mask_fenced(self, text: str) -> str:
-        """Blank out the code fences, keeping every other index in place.
+    def _mask_protected(self, text: str) -> str:
+        """Blank out the protected ranges, keeping every other index in place.
 
         Use the result to find tool call candidates; read their content from
         the original text.
         """
         parts: list[str] = []
         last = 0
-        for start, end in self._fenced_ranges(text):
+        for start, end in self._protected_ranges(text):
             parts.append(text[last:start])
             parts.append(re.sub(r"[^\n]", " ", text[start:end]))
             last = end
@@ -431,30 +474,19 @@ class Qwen3CoderToolParser(ToolParser):
             ),
         )
 
-    def _is_bare_json_body(self, body: str) -> bool:
-        """True when the body carries its arguments as one JSON object.
-
-        Such a body has no ``<parameter=`` tag and starts with ``{`` once the
-        leading whitespace is dropped.
-        """
-        return body.lstrip().startswith("{") and self.parameter_prefix not in body
-
     def _parse_bare_json_body(self, body: str) -> str | None:
         """Return the arguments of a bare JSON body, or None for the XML form."""
-        if not self._is_bare_json_body(body):
+        body = body.strip()
+        if not body.startswith("{"):
             return None
         try:
-            parsed = json.loads(body.lstrip(), object_pairs_hook=_JSONObject)
-        except (TypeError, json.JSONDecodeError):
-            return None
-        if not isinstance(parsed, dict):
+            parsed = json.loads(body, object_pairs_hook=_JSONObject)
+        except json.JSONDecodeError:
             return None
         return json.dumps(self._first_wins(parsed), ensure_ascii=False)
 
-    def _first_wins(self, arguments: dict) -> dict:
+    def _first_wins(self, arguments: _JSONObject) -> dict:
         """Keep the first value of a duplicated argument name."""
-        if not isinstance(arguments, _JSONObject):
-            return arguments
         first_arguments = {}
         for param_name, value in arguments.pairs:
             if param_name in first_arguments:
@@ -506,11 +538,11 @@ class Qwen3CoderToolParser(ToolParser):
             ),
         )
 
-    def _get_json_function_calls(self, model_output: str) -> list[ToolCall]:
+    def _get_json_function_calls(
+        self, model_output: str, masked: str
+    ) -> list[ToolCall]:
         calls: list[ToolCall] = []
-        for match in self.tool_call_complete_regex.finditer(
-            self._mask_fenced(model_output)
-        ):
+        for match in self.tool_call_complete_regex.finditer(masked):
             parsed = self._parse_json_function_call(
                 model_output[match.start(1) : match.end(1)]
             )
@@ -518,13 +550,11 @@ class Qwen3CoderToolParser(ToolParser):
                 calls.append(parsed)
         return calls
 
-    def _get_function_calls(self, model_output: str) -> list[str]:
-        # Find all tool calls
-        # Find the calls in the text without its code fences, then read them
-        # from the original: a fence inside an argument value stays intact.
-        masked = self._mask_fenced(model_output)
+    def _get_function_calls(self, model_output: str, masked: str) -> list[str]:
+        # Find the calls in the masked text, then read them from the original:
+        # a fence or a JSON string inside an argument value stays intact.
         raw_tool_calls = [
-            model_output[match.start(group) : match.end(group)]
+            (match.start(group), match.end(group))
             for match in self.tool_call_regex.finditer(masked)
             for group in (1 if match.group(1) else 2,)
         ]
@@ -540,17 +570,15 @@ class Qwen3CoderToolParser(ToolParser):
                 )
             ]
 
-        raw_function_calls = []
-        for tool_call in raw_tool_calls:
-            raw_function_calls.extend(self.tool_call_function_regex.findall(tool_call))
-
-        function_calls = [
-            match[0] if match[0] else match[1] for match in raw_function_calls
+        return [
+            model_output[match.start(group) : match.end(group)]
+            for start, end in raw_tool_calls
+            for match in self.tool_call_function_regex.finditer(masked, start, end)
+            for group in (1 if match.group(1) else 2,)
         ]
-        return function_calls
 
     def _tool_start_positions(self, text: str) -> list[int]:
-        text = self._mask_fenced(text)
+        """Find the call starts in the masked text."""
         positions: list[int] = []
         idx = 0
         while True:
@@ -601,61 +629,37 @@ class Qwen3CoderToolParser(ToolParser):
             return pending_and_delta[: -len(current_prefix)]
         return pending_and_delta
 
-    def _function_body(self, text: str, start: int = 0) -> str:
-        """Return the body of the function call that starts at or after start."""
-        func_start = text.find(self.tool_call_prefix, start)
-        if func_start == -1:
-            return ""
-        func_start += len(self.tool_call_prefix)
-        func_end = text.find(">", func_start)
-        if func_end == -1:
-            return ""
-        # The body ends where the normal parse ends it: at the function close
-        # or, failing that, at the close of the wrapper.
+    def _function_end(self, mask: str, start: int) -> int:
+        """Return where the function ends: its close tag or its wrapper's."""
         ends = [
             end
             for end in (
-                text.find(self.function_end_token, func_end),
-                text.find(self.tool_call_end_token, func_end),
+                mask.find(self.function_end_token, start),
+                mask.find(self.tool_call_end_token, start),
             )
             if end != -1
         ]
-        return text[func_end + 1 : min(ends) if ends else len(text)]
+        return min(ends) if ends else -1
 
-    def _complete_unstreamed_arguments(self, tool_text: str) -> str | None:
+    def _function_body_span(self, mask: str) -> tuple[int, int]:
+        """Return the span of the body of the first function in the text."""
+        func_start = mask.find(self.tool_call_prefix)
+        header_end = mask.find(">", func_start)
+        end = self._function_end(mask, header_end)
+        return header_end + 1, len(mask) if end == -1 else end
+
+    def _complete_unstreamed_arguments(self, tool_text: str, mask: str) -> str | None:
         """Arguments of a function that closed before any of them were sent."""
         if self.streamed_args_for_tool[self._current_call_index()]:
             return None
-        func_start = tool_text.find(self.tool_call_prefix) + len(self.tool_call_prefix)
-        func_content_end = tool_text.find(self.function_end_token, func_start)
+        func_start = mask.find(self.tool_call_prefix) + len(self.tool_call_prefix)
+        func_content_end = self._function_end(mask, func_start)
         if func_content_end == -1:
             return None
         parsed_tool = self._parse_xml_function_call(
             tool_text[func_start:func_content_end]
         )
         return parsed_tool.function.arguments if parsed_tool is not None else None
-
-    def _finish_bare_json_function(self, tool_text: str) -> DeltaMessage:
-        """Close a function whose arguments are one bare JSON object."""
-        arguments = self._parse_bare_json_body(self._function_body(tool_text))
-        if arguments is None:
-            arguments = "{}"
-        self.json_closed = True
-        self.in_function = False
-        self.accumulated_params = {}
-        index = self._current_call_index()
-        if index < len(self.streamed_args_for_tool):
-            self.streamed_args_for_tool[index] = arguments
-        if index < len(self.prev_tool_call_arr):
-            self.prev_tool_call_arr[index]["arguments"] = arguments
-        return DeltaMessage(
-            tool_calls=[
-                DeltaToolCall(
-                    index=index,
-                    function=DeltaFunctionCall(arguments=arguments),
-                )
-            ]
-        )
 
     def _finish_streaming_function(self, tool_text: str) -> None:
         """Finalize one streamed XML function and its JSON argument state."""
@@ -698,6 +702,7 @@ class Qwen3CoderToolParser(ToolParser):
         self,
         previous_text: str,
         current_text: str,
+        masked_text: str,
     ) -> DeltaMessage | None:
         """Emit complete alternate-format JSON calls as atomic deltas.
 
@@ -705,9 +710,7 @@ class Qwen3CoderToolParser(ToolParser):
         partial display: downstream agents must never observe malformed JSON
         arguments and then persist that broken call into the next turn.
         """
-        matches = list(
-            self.tool_call_complete_regex.finditer(self._mask_fenced(current_text))
-        )
+        matches = list(self.tool_call_complete_regex.finditer(masked_text))
         if self.json_tool_calls_streamed >= len(matches):
             return None
 
@@ -770,10 +773,10 @@ class Qwen3CoderToolParser(ToolParser):
     ) -> ExtractedToolCallInformation:
         self.streaming_request = request
         # Tag shaped text inside a code fence is documentation, not a call.
-        parse_text = self._mask_fenced(model_output)
+        parse_text = self._mask_protected(model_output)
         # Quick check to avoid unnecessary processing
         if self.tool_call_prefix not in parse_text:
-            json_tool_calls = self._get_json_function_calls(model_output)
+            json_tool_calls = self._get_json_function_calls(model_output, parse_text)
             if json_tool_calls:
                 self.prev_tool_call_arr = [
                     {
@@ -794,7 +797,7 @@ class Qwen3CoderToolParser(ToolParser):
             )
 
         try:
-            function_calls = self._get_function_calls(model_output)
+            function_calls = self._get_function_calls(model_output, parse_text)
             if len(function_calls) == 0:
                 return ExtractedToolCallInformation(
                     tools_called=False, tool_calls=[], content=model_output
@@ -983,6 +986,10 @@ class Qwen3CoderToolParser(ToolParser):
         result = DeltaMessage()
         calls: dict[int, DeltaToolCall] = {}
         initial_previous_text = previous_text
+        # Tag shaped text in a fence or a JSON argument is not markup. Work
+        # out the masked text once for this delta and hand it down.
+        masked_text = self._mask_protected(current_text)
+        tool_starts = self._tool_start_positions(masked_text)
         # Like ParserEngine's feed loop, consume every available transition.
         # A delta may contain the opener, several calls and their closing tags.
         while True:
@@ -995,6 +1002,7 @@ class Qwen3CoderToolParser(ToolParser):
                 current_token_ids,
                 delta_token_ids,
                 request,
+                masked_text,
             )
             if delta is not None:
                 if delta.content is not None:
@@ -1009,9 +1017,7 @@ class Qwen3CoderToolParser(ToolParser):
                             call.function.arguments or ""
                         )
                 if delta.tool_calls and self.header_sent and not self.json_started:
-                    tool_start = self._tool_start_positions(current_text)[
-                        self.current_tool_index
-                    ]
+                    tool_start = tool_starts[self.current_tool_index]
                     function_start = current_text.find(
                         self.tool_call_prefix, tool_start
                     )
@@ -1031,8 +1037,7 @@ class Qwen3CoderToolParser(ToolParser):
                 and self.content_search_start < len(current_text)
             )
             if before == self._streaming_progress() or (
-                self.current_tool_index >= len(self._tool_start_positions(current_text))
-                and not resume_content
+                self.current_tool_index >= len(tool_starts) and not resume_content
             ):
                 break
             # Revisit the buffer without replaying its prefix or resetting state.
@@ -1074,23 +1079,21 @@ class Qwen3CoderToolParser(ToolParser):
         )
 
     def finish_streaming(self) -> DeltaMessage | None:
-        if self._json_direct and self.in_function:
+        if self.in_function and not self.json_started:
             # The function was never closed. Send the arguments the body
             # carries, the way the non-streaming path parses them.
-            block_index = self.current_tool_index
-            index = self._current_call_index()
-            positions = self._tool_start_positions(self._fallback_text)
-            start = positions[block_index] if block_index < len(positions) else 0
+            masked = self._mask_protected(self._fallback_text)
+            start = self._tool_start_positions(masked)[self.current_tool_index]
+            body_start, body_end = self._function_body_span(masked[start:])
             arguments = self._parse_bare_json_body(
-                self._function_body(self._fallback_text, start)
+                self._fallback_text[start:][body_start:body_end]
             )
             if arguments is not None:
                 self.json_closed = True
                 self.in_function = False
-                if index < len(self.streamed_args_for_tool):
-                    self.streamed_args_for_tool[index] = arguments
-                if index < len(self.prev_tool_call_arr):
-                    self.prev_tool_call_arr[index]["arguments"] = arguments
+                index = self._current_call_index()
+                self.streamed_args_for_tool[index] = arguments
+                self.prev_tool_call_arr[index]["arguments"] = arguments
                 return DeltaMessage(
                     tool_calls=[
                         DeltaToolCall(
@@ -1140,6 +1143,7 @@ class Qwen3CoderToolParser(ToolParser):
         current_token_ids: Sequence[int],
         delta_token_ids: Sequence[int],
         request: ChatCompletionRequest,
+        masked_text: str,
     ) -> DeltaMessage | None:
         # Store request for type conversion
         if not previous_text:
@@ -1153,7 +1157,6 @@ class Qwen3CoderToolParser(ToolParser):
             # is False (might have been reset after processing all tools)
             if delta_token_ids and self.tool_call_end_token_id not in delta_token_ids:
                 # Count complete tool calls
-                masked_text = self._mask_fenced(current_text)
                 complete_calls = len(self.tool_call_complete_regex.findall(masked_text))
 
                 # If we have completed tool calls and populated
@@ -1205,12 +1208,10 @@ class Qwen3CoderToolParser(ToolParser):
         json_delta = self._extract_json_tool_calls_streaming(
             previous_text,
             current_text,
+            masked_text,
         )
         if json_delta is not None:
             return json_delta
-
-        # Tool call tags inside a code fence are text: they are not counted.
-        masked_text = self._mask_fenced(current_text)
 
         # Check if we need to advance to next tool
         if self.json_closed and not self.in_function:
@@ -1223,7 +1224,6 @@ class Qwen3CoderToolParser(ToolParser):
                 self.param_count = 0
                 self.json_started = False
                 self.json_closed = False
-                self._json_direct = False
                 self.accumulated_params = {}
                 self._duplicate_params_warned.clear()
                 self._has_streamed_string = False
@@ -1241,7 +1241,7 @@ class Qwen3CoderToolParser(ToolParser):
             # Check if tool call is starting
             tool_start_candidates = [
                 pos
-                for pos in self._tool_start_positions(current_text)
+                for pos in self._tool_start_positions(masked_text)
                 if pos >= self.content_search_start
             ]
             tool_start = min(tool_start_candidates) if tool_start_candidates else -1
@@ -1286,7 +1286,7 @@ class Qwen3CoderToolParser(ToolParser):
 
         # Check if we're between tool calls (waiting for next one)
         # Count tool calls we've seen vs processed
-        tool_start_positions = self._tool_start_positions(current_text)
+        tool_start_positions = self._tool_start_positions(masked_text)
         tool_starts_count = len(tool_start_positions)
         if self.current_tool_index >= tool_starts_count:
             # We're past all tool calls, shouldn't be here
@@ -1303,12 +1303,14 @@ class Qwen3CoderToolParser(ToolParser):
             tool_text = current_text[
                 tool_start_idx : tool_end_idx + len(self.tool_call_end_token)
             ]
+        # The same text with the JSON arguments blanked, for the tags.
+        tool_mask = masked_text[tool_start_idx : tool_start_idx + len(tool_text)]
 
         # Bare functions must close before committing a tool header; otherwise
         # finish_streaming can still return the buffered markup as content.
         if (
             not tool_text.startswith(self.tool_call_start_token)
-            and self.function_end_token not in tool_text
+            and self.function_end_token not in tool_mask
         ):
             return None
 
@@ -1360,9 +1362,7 @@ class Qwen3CoderToolParser(ToolParser):
                     # the complete body now and emit its arguments together
                     # with the header.
                     complete_arguments: str | None = None
-                    func_content_end = tool_text.find(
-                        self.function_end_token, func_start
-                    )
+                    func_content_end = self._function_end(tool_mask, func_start)
                     if func_content_end != -1:
                         parsed_tool = self._parse_xml_function_call(
                             tool_text[func_start:func_content_end]
@@ -1425,7 +1425,9 @@ class Qwen3CoderToolParser(ToolParser):
             # and parameter data; skipping "{" here would desync
             # json_started from what was actually streamed.
             if not self.json_started:
-                complete_arguments = self._complete_unstreamed_arguments(tool_text)
+                complete_arguments = self._complete_unstreamed_arguments(
+                    tool_text, tool_mask
+                )
                 if complete_arguments is not None:
                     # A burst completed the function after its header was sent.
                     # Emit the whole body with the brace: the stream may end
@@ -1450,18 +1452,21 @@ class Qwen3CoderToolParser(ToolParser):
                             )
                         ]
                     )
-                body = self._function_body(tool_text)
+                body_start, body_end = self._function_body_span(tool_mask)
+                body = tool_text[body_start:body_end]
                 if not body.strip():
                     # The body has not arrived yet. Wait for its first
                     # non-blank character, so the dialect is known before the
                     # opening brace is sent.
                     return None
-                self.json_started = True
-                if self._is_bare_json_body(body):
+                if (
+                    body.lstrip().startswith("{")
+                    and self.parameter_prefix not in tool_mask[body_start:body_end]
+                ):
                     # The arguments are one JSON object. They are sent whole
-                    # when the function closes, so no brace is emitted here.
-                    self._json_direct = True
+                    # when the function closes, so nothing is emitted yet.
                     return None
+                self.json_started = True
                 self.streamed_args_for_tool[self._current_call_index()] += "{"
                 return DeltaMessage(
                     tool_calls=[
@@ -1475,13 +1480,7 @@ class Qwen3CoderToolParser(ToolParser):
             param_config = find_tool_properties(
                 self.tools, self.current_function_name or ""
             )
-            # A bare JSON object is not split into parameters: it is sent
-            # whole when the function closes.
-            param_starts = (
-                []
-                if self._json_direct
-                else self._parameter_start_positions(tool_text, param_config)
-            )
+            param_starts = self._parameter_start_positions(tool_text, param_config)
 
             # Process ALL complete params in a loop (spec decode fix).
             # With speculative decoding a single delta can deliver
@@ -1630,8 +1629,6 @@ class Qwen3CoderToolParser(ToolParser):
             # "}" and set in_function=False before the parameter loop
             # ever ran, causing the parameter to be silently dropped.
             if not self.json_closed and self.function_end_token in tool_text:
-                if self._json_direct:
-                    return self._finish_bare_json_function(tool_text)
                 self._finish_streaming_function(tool_text)
 
                 result = DeltaMessage(

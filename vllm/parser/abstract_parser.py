@@ -811,9 +811,11 @@ class DelegatingParser(Parser):
                             ),
                             None,
                         )
-                        if sent is None or sent.function is None:
+                        if sent is None:
                             delta_message.tool_calls.append(call)
-                        elif call.function is not None:
+                        else:
+                            assert sent.function is not None
+                            assert call.function is not None
                             sent.function.arguments = (
                                 sent.function.arguments or ""
                             ) + (call.function.arguments or "")

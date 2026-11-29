@@ -583,3 +583,33 @@ def test_bare_json_string_may_hold_tag_text(tokenizer, req, literal, wrapped, bu
     (_, calls), (_, streamed) = _both_paths(tokenizer, req, text, burst)
     assert streamed == calls
     assert [json.loads(args) for _, args in calls] == expected
+
+
+@pytest.mark.parametrize("burst", [1, 5])
+@pytest.mark.parametrize(
+    "later",
+    [r'"\u4e2d.md"', '"x"', "1e5", "-1"],
+    ids=["escape", "plain", "exponent", "negative"],
+)
+def test_bare_json_prefix_that_may_still_grow(tokenizer, req, later, burst):
+    content = "close it with </function> here"
+    text = f'<function=write>{{"content": "{content}", "path": {later}}}</function>'
+    (_, calls), (_, streamed) = _both_paths(tokenizer, req, text, burst)
+    assert streamed == calls
+    assert len(calls) == 1
+    assert json.loads(calls[0][1])["content"] == content
+
+
+@pytest.mark.parametrize("burst", [1, 5])
+@pytest.mark.parametrize("wrapped", [True, False], ids=["wrapped", "bare_function"])
+def test_end_tags_on_the_closing_fence_line(tokenizer, req, wrapped, burst):
+    body = (
+        "<function=write>\n<parameter=path>\n/tmp/o.md\n</parameter>\n"
+        "<parameter=content>\n```python\nprint(1)\n```</parameter></function>"
+    )
+    example = "\n```\n<function=Read>\n<parameter=file_path>\nREADME.md\n"
+    example += "</parameter>\n</function>\n```"
+    text = f"<tool_call>\n{body}</tool_call>{example}" if wrapped else body + example
+    (_, calls), (_, streamed) = _both_paths(tokenizer, req, text, burst)
+    assert [name for name, _ in calls] == ["write"]
+    assert streamed == calls

@@ -47,8 +47,10 @@ logger = init_logger(__name__)
 # backticks. The rest of the line may not hold a backtick, so an inline code
 # span such as ```tool_call``` does not open a fence. A fence closes at a line
 # of at least as many backticks and nothing else. Tag shaped text inside a
-# fence is documentation, not a tool call.
-_CODE_FENCE_PATTERN = r"^[ \t]*(`{3,})[^`\n]*$"
+# fence is documentation, not a tool call. The pattern only takes the leading
+# backticks; the scan checks the rest of the line, so tags that follow them on
+# the same line are still seen.
+_CODE_FENCE_PATTERN = r"^[ \t]*(`{3,})"
 
 
 class _JSONObject(dict):
@@ -228,9 +230,10 @@ class Qwen3CoderToolParser(ToolParser):
             return None
         try:
             return start, json.JSONDecoder().raw_decode(text, start)[1]
-        except json.JSONDecodeError as error:
-            if error.pos < len(text) and not error.msg.startswith("Unterminated"):
-                return None
+        except json.JSONDecodeError:
+            # The prefix may still grow into a valid object (an unfinished
+            # escape or number), so keep it masked; a bad object falls back
+            # when the call completes.
             return start, len(text)
 
     def _protected_ranges(self, text: str) -> list[tuple[int, int]]:
@@ -253,16 +256,19 @@ class Qwen3CoderToolParser(ToolParser):
                 continue
             token = match.group()
             ticks = match.group(1)
+            if ticks is not None:
+                line_end = text.find("\n", match.end())
+                rest = text[match.end() : None if line_end == -1 else line_end]
             if opened is not None:
                 if (
                     ticks is not None
                     and len(ticks) >= len(opened[1])
-                    and token.strip() == ticks
+                    and not rest.strip()
                 ):
                     ranges.append((opened[0], match.end()))
                     opened = None
             elif ticks is not None:
-                if depth == 0 and not in_function:
+                if depth == 0 and not in_function and "`" not in rest:
                     opened = (match.start(), ticks)
             elif token == self.tool_call_start_token:
                 depth += 1
@@ -1085,9 +1091,11 @@ class Qwen3CoderToolParser(ToolParser):
             masked = self._mask_protected(self._fallback_text)
             start = self._tool_start_positions(masked)[self.current_tool_index]
             body_start, body_end = self._function_body_span(masked[start:])
-            arguments = self._parse_bare_json_body(
-                self._fallback_text[start:][body_start:body_end]
-            )
+            body = self._fallback_text[start:][body_start:body_end]
+            arguments = self._parse_bare_json_body(body)
+            if arguments is None and body.lstrip().startswith("{"):
+                # A bad object: the non-streaming path sends no arguments.
+                arguments = "{}"
             if arguments is not None:
                 self.json_closed = True
                 self.in_function = False

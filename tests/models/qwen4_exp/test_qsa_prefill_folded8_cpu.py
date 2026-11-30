@@ -10,6 +10,7 @@ import pytest
 import torch
 from torch import nn
 
+from vllm.config import KernelConfig
 from vllm.models.qwen4_exp.nvidia import indexer_qsa
 from vllm.models.qwen4_exp.nvidia.ops import qsa
 
@@ -24,10 +25,8 @@ def test_model_quantization_and_parallel_gate(monkeypatch):
     monkeypatch.setattr(parallel_state, "get_tp_group", get_group)
     monkeypatch.setattr(indexer_qsa, "ReplicatedLinear", lambda *a, **kw: nn.Identity())
     monkeypatch.setattr(indexer_qsa, "GemmaRMSNorm", lambda *a, **kw: nn.Identity())
-    monkeypatch.setattr(indexer_qsa, "QSAKeyStateCache", lambda **kw: NS())
-    monkeypatch.setattr(
-        indexer_qsa, "QSACompressedKeyCache", lambda **kw: NS(prefix="compressed")
-    )
+    monkeypatch.setattr(indexer_qsa, "QSAKeyStateCache", NS)
+    monkeypatch.setattr(indexer_qsa, "QSACompressedKeyCache", NS)
     monkeypatch.setattr(indexer_qsa, "qsa_index_dcp_sharded", lambda *a: False)
     parallel = NS(
         tensor_parallel_size=4,
@@ -38,7 +37,7 @@ def test_model_quantization_and_parallel_gate(monkeypatch):
     cfg = NS(
         cache_config=NS(),
         model_config=NS(dtype=torch.float16, uses_mrope=False),
-        kernel_config=NS(sm70_qsa_shared_key=False, sm70_qsa_fused_topk=False),
+        kernel_config=KernelConfig(),
         parallel_config=parallel,
     )
     model = NS(
@@ -75,6 +74,9 @@ def test_model_quantization_and_parallel_gate(monkeypatch):
                 quant_config=NS(fallback=quant) if wrapped else quant,
             )
             assert (obj.prefill_tp_group is group) == expected
+            assert obj.compressed_key_cache.dtype == torch.int8
+            assert obj.raw_key_cache.dtype == torch.float16
+    cfg.kernel_config.qsa_index_int8 = False
     parallel.prefill_context_parallel_size = 2
     obj = indexer_qsa.QSAIndexer(
         vllm_config=cfg,
@@ -84,6 +86,7 @@ def test_model_quantization_and_parallel_gate(monkeypatch):
         quant_config=NS(get_name=lambda: "modelopt_fp4"),
     )
     assert obj.prefill_tp_group is None
+    assert obj.compressed_key_cache.dtype == obj.raw_key_cache.dtype == torch.float16
 
 
 def test_indexer_forward_passes_tp_group(monkeypatch):

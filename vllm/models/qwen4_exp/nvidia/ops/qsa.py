@@ -2132,9 +2132,10 @@ def qsa_select_paged_tokens(
         and exact_topk
         and _SM70_QSA_TOPK_LIBRARY is None
         and rows == chunk_rows <= 64
-        and q.dtype == k_cache.dtype == torch.float16
+        and q.dtype == torch.float16
         and q.shape[1:] == (4, 128)
-        and k_cache.shape[2:] == (1, 128)
+        and (k_cache.dtype, *k_cache.shape[2:])
+        in ((torch.float16, 1, 128), (torch.int8, 1, 132))
         and all_visible is None
         and 0 < paged_columns <= capacity_columns
     ):

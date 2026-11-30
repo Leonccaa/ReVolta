@@ -966,7 +966,7 @@ def _warmup_sm70_qsa_segments(
         if isinstance(layer, Qwen4ExpQSAAttention):
             indexer = layer.indexer
             cache = indexer.compressed_key_cache
-            if cache.dtype != torch.float16 or (
+            if cache.dtype not in (torch.float16, torch.int8) or (
                 indexer.index_n_heads,
                 indexer.index_head_dim,
             ) != (4, 128):
@@ -1358,7 +1358,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         if (
             not _SM70_INDEXER_CUBLAS
             or indexer.prefill_tp_group is None
-            or cache.dtype != torch.float16
+            or cache.dtype not in (torch.float16, torch.int8)
             or (indexer.index_n_heads, indexer.index_head_dim) != (4, 128)
             or (indexer.token_topk, indexer.compress_ratio) != (2048, 4)
             or qsa_index_dcp_sharded(vllm_config, cache.prefix, indexer.compress_ratio)

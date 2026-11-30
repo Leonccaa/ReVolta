@@ -373,7 +373,7 @@ def _qsa_visible_blocks_kernel(
     )
 
 
-@triton.jit(do_not_specialize=["columns"])
+@triton.jit(do_not_specialize=["columns", "column_start"])
 def _qsa_gather_single_request_keys_kernel(
     cache_ptr,
     page_table_ptr,
@@ -390,11 +390,13 @@ def _qsa_gather_single_request_keys_kernel(
     PAGE_TABLE_WIDTH: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    column_start=0,
 ) -> None:
     column = tl.program_id(0)
     dims = tl.arange(0, BLOCK_D)
-    logical_page = column // PAGE_SIZE
-    page_offset = column % PAGE_SIZE
+    absolute_column = column_start + column
+    logical_page = absolute_column // PAGE_SIZE
+    page_offset = absolute_column % PAGE_SIZE
     physical_page = tl.load(
         page_table_ptr + logical_page * stride_table_page,
         mask=(column < columns) & (logical_page < PAGE_TABLE_WIDTH),
@@ -402,14 +404,17 @@ def _qsa_gather_single_request_keys_kernel(
     )
     valid = (column < columns) & (physical_page >= 0) & (physical_page < num_pages)
     safe_page = tl.maximum(physical_page, 0).to(tl.int64)
+    key_row = (
+        cache_ptr + safe_page * stride_cache_page + page_offset * stride_cache_token
+    )
     key = tl.load(
-        cache_ptr
-        + safe_page * stride_cache_page
-        + page_offset * stride_cache_token
-        + dims * stride_cache_dim,
+        key_row + dims * stride_cache_dim,
         mask=valid & (dims < HEAD_DIM),
         other=0.0,
     )
+    if cache_ptr.dtype.element_ty == tl.int8:
+        scale = load_index_int8_scale(key_row, valid)
+        key = (key.to(tl.float32) * scale).to(tl.float16)
     tl.store(
         keys_ptr + column * stride_keys_row + dims,
         key,
@@ -441,7 +446,7 @@ def _qsa_relu_headsum_visible_kernel(
     absolute_columns = column_start + columns
     visible = tl.load(visible_ptr + row)
     key_valid = tl.load(
-        key_valid_ptr + absolute_columns,
+        key_valid_ptr + columns,
         mask=columns < width,
         other=0,
     ).to(tl.int1)
@@ -1401,11 +1406,11 @@ def _qsa_indexer_cublas_shape_supported(
 
     return (
         q.dtype == torch.float16
-        and k_cache.dtype == torch.float16
         and q.ndim == 3
         and q.shape[1:] == (4, 128)
         and k_cache.ndim == 4
-        and k_cache.shape[2:] == (1, 128)
+        and (k_cache.dtype, *k_cache.shape[2:])
+        in ((torch.float16, 1, 128), (torch.int8, 1, 132))
         and page_table.ndim == 2
         and page_table.shape[0] == 1
     )
@@ -1651,10 +1656,12 @@ def _qsa_gather_single_request_keys(
     k_cache: torch.Tensor,
     page_table: torch.Tensor,
     columns: int,
+    column_start: int = 0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    keys = torch.empty(
-        (columns, k_cache.shape[3]), dtype=k_cache.dtype, device=k_cache.device
-    )
+    int8 = k_cache.dtype == torch.int8
+    width = k_cache.shape[3] - (4 if int8 else 0)
+    dtype = torch.float16 if int8 else k_cache.dtype
+    keys = torch.empty((columns, width), dtype=dtype, device=k_cache.device)
     valid = torch.empty(columns, dtype=torch.uint8, device=k_cache.device)
     if columns:
         _qsa_gather_single_request_keys_kernel[(columns,)](
@@ -1671,8 +1678,9 @@ def _qsa_gather_single_request_keys(
             k_cache.shape[0],
             PAGE_SIZE=k_cache.shape[1],
             PAGE_TABLE_WIDTH=page_table.shape[1],
-            HEAD_DIM=k_cache.shape[3],
-            BLOCK_D=triton.next_power_of_2(k_cache.shape[3]),
+            HEAD_DIM=width,
+            BLOCK_D=triton.next_power_of_2(width),
+            column_start=column_start,
             num_warps=4,
         )
     return keys, valid
@@ -1684,10 +1692,22 @@ def _qsa_mqa_cublas(
     key_valid: torch.Tensor,
     visible: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Score one request with Volta Tensor Cores and a fused QSA epilogue."""
+    return _qsa_mqa_cublas_tiles(
+        q,
+        visible,
+        keys.shape[0],
+        lambda start, stop: (keys[start:stop], key_valid[start:stop]),
+    )
 
+
+def _qsa_mqa_cublas_tiles(
+    q: torch.Tensor,
+    visible: torch.Tensor,
+    columns: int,
+    load_tile: Callable[[int, int], tuple[torch.Tensor, torch.Tensor]],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Score one request with Volta Tensor Cores and a fused QSA epilogue."""
     rows, num_heads, head_dim = q.shape
-    columns = keys.shape[0]
     logits = torch.empty((rows, columns), dtype=torch.float32, device=q.device)
     if not rows or not columns:
         return logits, visible
@@ -1702,11 +1722,12 @@ def _qsa_mqa_cublas(
     for column_start in range(0, columns, tile_columns):
         column_stop = min(column_start + tile_columns, columns)
         width = column_stop - column_start
+        keys, key_valid = load_tile(column_start, column_stop)
         # FP16 inputs, FP32 accumulation/output. This still selects Volta HMMA
         # through cuBLAS while avoiding an FP16 round trip before top-k.
         scores = torch.mm(
             q2,
-            keys[column_start:column_stop].t(),
+            keys.t(),
             out_dtype=torch.float32,
         )
         _qsa_relu_headsum_visible_kernel[(rows, triton.cdiv(width, 256))](
@@ -1724,6 +1745,7 @@ def _qsa_mqa_cublas(
             BLOCK_N=256,
             num_warps=4,
         )
+        del keys, key_valid
     return logits, visible
 
 
@@ -2042,12 +2064,12 @@ def qsa_select_paged_tokens(
                 rows,
                 _SM70_INDEXER_SCORE_TILE_BYTES // (1024 * 1024),
             )
-            # Gather this request's paged MQA keys once, then reuse them across
-            # every bounded logits chunk below. Generic, short-work and
-            # multi-request batches keep the paged Triton fallback.
-            contiguous_keys, key_valid = _qsa_gather_single_request_keys(
-                k_cache, page_table, score_columns
-            )
+            # Reuse the FP16 gather across row chunks. INT8 pages are instead
+            # decoded one GEMM column tile at a time below.
+            if k_cache.dtype == torch.float16:
+                contiguous_keys, key_valid = _qsa_gather_single_request_keys(
+                    k_cache, page_table, score_columns
+                )
         else:
             score_columns = capacity_columns
             all_visible = None
@@ -2062,7 +2084,7 @@ def qsa_select_paged_tokens(
         and q.shape[1:] == (4, 128)
         and token_topk == 2048
         and compress_ratio == 4
-        and contiguous_keys is not None
+        and all_visible is not None
         and not torch.cuda.is_current_stream_capturing()
     ):
         step = triton.cdiv(rows, tp_group.world_size)
@@ -2113,7 +2135,7 @@ def qsa_select_paged_tokens(
         and q.dtype == k_cache.dtype == torch.float16
         and q.shape[1:] == (4, 128)
         and k_cache.shape[2:] == (1, 128)
-        and contiguous_keys is None
+        and all_visible is None
         and 0 < paged_columns <= capacity_columns
     ):
         from .qsa_shared_key import shared_key_topk
@@ -2155,14 +2177,20 @@ def qsa_select_paged_tokens(
         row_end = min(row_start + rows_per_chunk, rows)
         row_slice = slice(row_start, row_end)
         topk_columns = score_columns
-        if contiguous_keys is not None and key_valid is not None:
-            assert all_visible is not None
-            logits, visible_blocks = _qsa_mqa_cublas(
-                q[row_slice],
-                contiguous_keys,
-                key_valid,
-                all_visible[row_slice],
-            )
+        if all_visible is not None:
+            if contiguous_keys is not None and key_valid is not None:
+                logits, visible_blocks = _qsa_mqa_cublas(
+                    q[row_slice], contiguous_keys, key_valid, all_visible[row_slice]
+                )
+            else:
+                logits, visible_blocks = _qsa_mqa_cublas_tiles(
+                    q[row_slice],
+                    all_visible[row_slice],
+                    score_columns,
+                    lambda start, stop: _qsa_gather_single_request_keys(
+                        k_cache, page_table, stop - start, column_start=start
+                    ),
+                )
         elif _use_sm70_qsa_request_segments(
             q[row_slice],
             k_cache,

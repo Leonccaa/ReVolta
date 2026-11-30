@@ -130,11 +130,11 @@ def try_mtp_compact_target_rejection(
     if reference_reqs.size:
         # Multiproc broadcasts the ordered batch; all ranks derive these
         # cutoffs from the same gathered Top64 and request sampling params.
-        # Reasoning EOS can add rows from rank-local state.
-        # Restrict to all-gather so every rank receives the packed logits.
+        # Guarded rows come from rank-local state and need the all-gather so
+        # every rank receives the same logits; with none, pack by rows.
         if (
             reference_reqs.size < idx.size
-            and reasoning_eos is None
+            and not guarded
             and fallback.processor.use_all_gather
         ):
             packed_metadata = _pack_reference_requests(input_batch, reference_reqs)

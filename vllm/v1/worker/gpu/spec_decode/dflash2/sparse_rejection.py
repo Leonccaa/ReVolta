@@ -611,8 +611,9 @@ def try_dflash2_sparse_target_rejection(
         ):
             return DFlash2LogitsFallback(fallback())
         # On SM70 the shared target probe selects the same requests on all
-        # ranks. Use the packed gather without a reasoning EOS mask.
-        if reasoning_eos is None and isinstance(fallback, CachedLogitsFallback):
+        # ranks. Guarded rows come from rank-local state, so only they force
+        # a whole-batch gather; with none, keep the packed row gather.
+        if not guarded and isinstance(fallback, CachedLogitsFallback):
             packed_metadata = _pack_reference_requests(input_batch, reference_reqs)
             reference_logits = fallback.gather_rows(packed_metadata[0])
         else:

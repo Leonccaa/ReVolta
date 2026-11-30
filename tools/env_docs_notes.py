@@ -183,8 +183,9 @@ NOTES: dict[str, dict[str, str]] = {
         since="0.2.0",
         range="0, 1",
         tradeoff=(
-            "1 keeps a request from ending its turn while it is still inside its "
-            "reasoning block; see [the reasoning end-of-turn "
+            "Keeps a request from ending its turn while it is still inside its "
+            "reasoning block; on by default since 0.2.1, set 0 to disable. See "
+            "[the reasoning end-of-turn "
             "mask](#chat-control-tokens-and-the-reasoning-end-of-turn-mask)."
         ),
         metrics="",

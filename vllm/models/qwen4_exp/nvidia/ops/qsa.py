@@ -33,6 +33,7 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.v1.attention.kv_codecs import FP8_E4M3_PER_TOKEN_HEAD, INT8, resolve_kv_codec
 
+from .qsa_index_codec import store_index_int8_row
 from .qsa_request_segments import (
     qsa_mqa_request_segments_paged,
     request_segments_unsupported,
@@ -1073,19 +1074,25 @@ def _store_qsa_rows_kernel(
     valid = (row < num_rows) & (slot >= 0) & (slot < num_blocks * PAGE_SIZE)
     block = tl.maximum(slot, 0) // PAGE_SIZE
     token = tl.maximum(slot, 0) % PAGE_SIZE
-    values = tl.load(
-        rows_ptr + row * stride_rows_row + dims * stride_rows_dim,
-        mask=valid & (dims < WIDTH),
-        other=0,
-    )
-    tl.store(
-        cache_ptr
-        + block * stride_cache_block
-        + token * stride_cache_token
-        + dims * stride_cache_dim,
-        values,
-        mask=valid & (dims < WIDTH),
-    )
+    rows = rows_ptr + row * stride_rows_row + dims * stride_rows_dim
+    if cache_ptr.dtype.element_ty == tl.int8:
+        if valid:
+            cache_row = (
+                cache_ptr
+                + block.to(tl.int64) * stride_cache_block
+                + token * stride_cache_token
+            )
+            store_index_int8_row(cache_row, dims, tl.load(rows))
+    else:
+        values = tl.load(rows, mask=valid & (dims < WIDTH), other=0)
+        tl.store(
+            cache_ptr
+            + block * stride_cache_block
+            + token * stride_cache_token
+            + dims * stride_cache_dim,
+            values,
+            mask=valid & (dims < WIDTH),
+        )
 
 
 @triton.jit
@@ -3966,7 +3973,8 @@ def qsa_store_cache_rows(
         if rows.shape[1] != 1:
             raise ValueError("QSA cache rows must have one head")
         rows = rows[:, 0]
-    if rows.shape != (slot_mapping.numel(), cache.shape[3]):
+    width = cache.shape[3] - (4 if cache.dtype == torch.int8 else 0)
+    if rows.shape != (slot_mapping.numel(), width):
         raise ValueError("QSA cache rows and slots have incompatible shapes")
     if not rows.shape[0]:
         return
@@ -3982,8 +3990,8 @@ def qsa_store_cache_rows(
         rows.shape[0],
         cache.shape[0],
         PAGE_SIZE=cache.shape[1],
-        WIDTH=cache.shape[3],
-        BLOCK_D=triton.next_power_of_2(cache.shape[3]),
+        WIDTH=width,
+        BLOCK_D=triton.next_power_of_2(width),
         num_warps=4,
     )
 

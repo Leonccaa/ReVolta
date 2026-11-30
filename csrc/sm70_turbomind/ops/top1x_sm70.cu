@@ -15,6 +15,10 @@
 
 namespace {
 constexpr int kRanks = 4, kRows = 64;
+// Peer waits share the HC LL bound: about 650 s at the V100 maximum SM clock,
+// past the default 600 s process-group timeout, so a cold-start rank skew
+// (JIT compile or autotune on one rank) does not trap (#398).
+constexpr long long kPeerWaitCycles = 1000000000000LL;
 
 __device__ __forceinline__ void st4(uint4* p, uint4 v) {
   asm volatile("st.volatile.global.v4.u32 [%0], {%1,%2,%3,%4};" ::"l"(p),
@@ -63,7 +67,7 @@ __global__ __launch_bounds__(64) void top1x_kernel(Top1Args a) {
       const long long t0 = clock64();
       do {
         w = ld4(a.buf[a.rank] + slot);
-        if (clock64() - t0 > 4000000000LL) __trap();
+        if (clock64() - t0 > kPeerWaitCycles) __trap();
       } while (w.z != tag || w.w != tag);
       const float ov = __uint_as_float(w.x);
       if (better(ov, w.y, v, id)) v = ov, id = w.y;

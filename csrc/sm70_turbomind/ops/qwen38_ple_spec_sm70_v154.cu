@@ -125,6 +125,10 @@ __global__ void ple_conv_add(const half* x, State* state, const half* weight,
 
 constexpr int kPleLLRowWords = 12800;  // 10240 key + 2560 value
 constexpr int kPlePageRows = 64;
+// Peer waits share the HC LL bound: about 650 s at the V100 maximum SM clock,
+// past the default 600 s process-group timeout, so a cold-start rank skew
+// (JIT compile or autotune on one rank) does not trap (#398).
+constexpr long long kPeerWaitCycles = 1000000000000LL;
 
 struct PlePeer {
   uint32_t* ll[4];
@@ -164,7 +168,7 @@ __device__ __forceinline__ uint4 ple_poll4(const uint32_t* p, uint32_t tag) {
     asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];"
                  : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                  : "l"(p));
-    if (clock64() - t0 > 4000000000LL) __trap();
+    if (clock64() - t0 > kPeerWaitCycles) __trap();
   } while ((v.x >> 16) != tag || (v.y >> 16) != tag || (v.z >> 16) != tag ||
            (v.w >> 16) != tag);
   return v;

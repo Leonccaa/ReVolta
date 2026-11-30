@@ -548,7 +548,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self.use_aux_hidden_state_outputs:
                 assert self.speculative_config is not None
                 set_eagle3_aux_hidden_state_layers(self.model, self.speculative_config)
-            # Before the draft loads, so its QPN8 head can share the FP8 codes.
+            # Before the draft loads, so its QPN8 head can share the codes.
             prepare_target_head = getattr(
                 self.model, "prepare_sm70_bounded_target_head", None
             )

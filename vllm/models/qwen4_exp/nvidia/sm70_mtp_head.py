@@ -5,27 +5,20 @@
 import torch
 
 from vllm import _sm70_ops
-from vllm.logger import init_logger
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.sm70_mtp_draft_qpn8 import (
     prepare_mtp_draft_qpn8_weight,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 
-logger = init_logger(__name__)
-
 
 class MTPQPN8LogitsProcessor(LogitsProcessor):
     def __init__(self, vocab_size: int, weight: torch.Tensor) -> None:
         super().__init__(vocab_size)
-        # The bounded target head keeps its own FP8 pack.
-        codes, scales = prepare_mtp_draft_qpn8_weight(weight)
+        shared = getattr(weight, "_sm70_shared_qpn8", None)
+        codes, scales = shared or prepare_mtp_draft_qpn8_weight(weight)
         self.register_buffer("codes", codes, persistent=False)
         self.register_buffer("scales", scales, persistent=False)
-        logger.info(
-            "SM70 MTP drafter vocabulary projection uses %s QPN8.",
-            "INT8" if codes.dtype == torch.int8 else "FP8",
-        )
 
     def _get_local_top1_pair(
         self,

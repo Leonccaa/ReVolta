@@ -13,6 +13,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.models.qwen4_exp.nvidia import sm70_bounded_target_head as bth
+from vllm.models.qwen4_exp.nvidia import sm70_mtp_head
 
 
 def _head(rows=64, width=2560, start=64, padding=0):
@@ -47,7 +48,7 @@ def sm70(monkeypatch):
         "current_platform",
         SimpleNamespace(is_device_capability=lambda cap: cap == 70),
     )
-    # Keep the pre-pack FP8 codes and scales visible to the emulated GEMM.
+    # Keep the pre-pack INT8 codes and scales visible to the emulated GEMM.
     monkeypatch.setattr(
         bth.sm70_ops, "fp8_qpn8_prepare_sm70", lambda q, s: (q, s), raising=False
     )
@@ -94,6 +95,24 @@ def test_model_prepare_respects_flag_and_routes_top_tokens(sm70):
         assert (seen[0] is not head) is expect
 
 
+def test_shared_int8_codes(sm70, monkeypatch):
+    head = _head()
+    head.weight.data[3].zero_()
+    prepared = bth.prepare_mtp_bounded_target_head(head, _config())
+    draft = sm70_mtp_head.MTPQPN8LogitsProcessor(248320, head.weight)
+    assert draft.codes is prepared.codes and draft.scales is prepared.scales
+    assert draft.codes.dtype == torch.int8
+    independent_codes, independent_scales = sm70_mtp_head.prepare_mtp_draft_qpn8_weight(
+        head.weight
+    )
+    assert torch.equal(draft.codes, independent_codes)
+    assert torch.equal(draft.scales, independent_scales)
+    unshared = sm70_mtp_head.MTPQPN8LogitsProcessor(248320, head.weight.detach())
+    assert unshared.codes.dtype == torch.int8
+    assert torch.equal(unshared.codes, draft.codes)
+    assert torch.equal(unshared.scales, draft.scales)
+
+
 def test_local_pair_routing(sm70, monkeypatch):
     # Batches above the row limit keep the dense head.
     processor = lp.LogitsProcessor(256)
@@ -113,9 +132,9 @@ def test_local_pair_routing(sm70, monkeypatch):
 
 def _emulate_native(monkeypatch, dense_calls):
     def gemm(out, x, codes, scales, split_k, nacc, fast, prefetch):
-        represented = (
-            ((codes.float() / 256) * (scales * 256).half().float()).half().float()
-        )
+        assert codes.dtype == torch.int8
+        assert (nacc, fast, prefetch) == (2, True, False)
+        represented = (codes.half() * scales.half()).half().float()
         out.copy_((x.float() @ represented.t()).half())
 
     def candidate_scores(scores, x, weight, ids, tiled):

@@ -326,8 +326,8 @@ def get_revolta_identity(
                 speculative.method == "mtp"
                 and getattr(draft.hf_config, "model_type", None) == "qwen4_exp_mtp"
             ):
-                # Automatic QPN8 selection changes the draft KV values.
-                draft_identity["qpn8_encoding"] = "fp8-int8-auto-v1"
+                # Fixed QPN8 projection encodings change the draft KV values.
+                draft_identity["qpn8_encoding"] = "fp8-hidden-int8-v1"
             _check_model(draft)
             _check_loader(
                 getattr(speculative, "draft_load_config", None)

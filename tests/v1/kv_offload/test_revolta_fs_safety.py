@@ -266,22 +266,28 @@ def test_mtp_qpn8_encoding_changes_ssd_namespace(tmp_path, monkeypatch):
     tensor, view = _view()
     digest = identity_module.canonical_digest
 
-    def old_digest(value):
+    def previous_digest(value):
         if isinstance(value, dict) and isinstance(value.get("draft"), dict):
             value = {**value, "draft": dict(value["draft"])}
-            value["draft"].pop("qpn8_encoding", None)
+            if version == "fp8":
+                value["draft"].pop("qpn8_encoding", None)
+            else:
+                value["draft"]["qpn8_encoding"] = "fp8-int8-auto-v1"
         return digest(value)
 
-    # Reconstruct the pre-change identity while keeping checkpoint and layout fixed.
-    for old in (True, False, True):
+    # Keep checkpoint and layout fixed across FP8, automatic and fixed encodings.
+    versions = ("fp8", "auto", "fixed", "auto", "fp8", "fixed")
+    keys = {"fp8": key(1), "auto": key(2), "fixed": key(3)}
+    for version in versions:
         with monkeypatch.context() as patch:
-            if old:
-                patch.setattr(identity_module, "canonical_digest", old_digest)
+            if version != "fixed":
+                patch.setattr(identity_module, "canonical_digest", previous_digest)
             tier = make_tier(root, view, spec=spec, content_manifest_path=manifest)
             try:
                 assert not tier.disabled
-                own, other = (key(1), key(2)) if old else (key(2), key(1))
-                assert tier.lookup(other) is False
+                for other in keys.keys() - {version}:
+                    assert tier.lookup(keys[other]) is False
+                own = keys[version]
                 if not tier.lookup(own):
                     _store(tier, tensor, own)
                 assert _load(tier, own) == [True]

@@ -8,6 +8,7 @@ import numpy as np
 import torch
 
 from vllm import PoolingParams, SamplingParams, envs
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import triton
 from vllm.utils.math_utils import cdiv
@@ -33,6 +34,8 @@ from vllm.v1.worker.mamba_utils import get_mamba_groups
 if TYPE_CHECKING:
     from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryStore
     from vllm.v1.kv_offload.host.page_table import HostKVStep
+
+logger = init_logger(__name__)
 
 
 def _kernel_prefill_warmup_token_counts(
@@ -490,6 +493,12 @@ def warmup_kernels(
                     bindings=prefill_claim,
                 )
                 prefill_output.new_block_ids_to_zero = list(prefill_claim)
+            logger.debug(
+                "Kernel warmup profile %d: %d requests x %d tokens",
+                profile_idx,
+                num_reqs,
+                prompt_len,
+            )
             worker_execute_model(prefill_output)
 
             if not model_runner.is_pooling_model:

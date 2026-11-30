@@ -73,7 +73,10 @@ class Sm70HcLLCommunicator:
         if not all(admissions):
             logger.info("SM70 HC LL disabled: requires direct NVLink and peer atomics.")
             return None
-        logger.info("SM70 HC LL enabled: six direct NVLink pairs and peer atomics.")
+        logger.info(
+            "SM70 HC LL enabled: six direct NVLink pairs and peer atomics; "
+            "peer waits tolerate cold-start rank skew (~650 s)."
+        )
         return cls(group, device, rank)
 
     def __init__(self, group: ProcessGroup, device: torch.device, rank: int) -> None:

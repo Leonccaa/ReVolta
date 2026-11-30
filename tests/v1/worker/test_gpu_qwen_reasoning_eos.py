@@ -62,7 +62,9 @@ def device(request, monkeypatch):
     return device
 
 
-def make_sampler(device, monkeypatch, temperature=1.0, enabled=True):
+def make_sampler(
+    device, monkeypatch, temperature=1.0, enabled=True, guarded=(1, 3), allowed=()
+):
     monkeypatch.setattr(envs, "VLLM_QWEN_REASONING_EOS_MASK", enabled)
     reqs = RequestState(4, 128, 16, 8, VOCAB_SIZE, device)
     sampler = Sampler(4, VOCAB_SIZE, device, reqs, num_speculative_tokens=8)
@@ -75,7 +77,8 @@ def make_sampler(device, monkeypatch, temperature=1.0, enabled=True):
                 temperature=temperature,
                 top_k=2,
                 top_p=0.5,
-                _qwen_reasoning_eos=CONFIG if slot in (1, 3) else None,
+                _qwen_reasoning_eos=CONFIG if slot in guarded else None,
+                allowed_token_ids=[EOS[0]] if slot in allowed else None,
             ),
             [END, 9],  # The first boundary is in history, before this open turn.
         )
@@ -160,6 +163,25 @@ def test_ordinary_sampler_keeps_both_eos_off_the_support(
         BODY if enabled else EOS[0],
         EOS[0],
     ]
+
+
+@pytest.mark.parametrize("temperature", [0.0, 1.0])
+def test_explicit_token_whitelist_keeps_the_end_of_turn_token(
+    device, monkeypatch, temperature
+):
+    # The chat admission leaves a request with an explicit token whitelist out
+    # of the reasoning end-of-turn mask, so a whitelist holding only the
+    # end-of-turn token keeps a finite logit and still ends the turn, while a
+    # masked thinking request in the same batch does not.
+    sampler, _ = make_sampler(
+        device, monkeypatch, temperature, guarded=(3,), allowed=(1,)
+    )
+    batch = make_batch(device, [(1, []), (3, [])])
+    logits = torch.full((2, VOCAB_SIZE), -100.0, device=device)
+    logits[:, BODY], logits[:, EOS[0]] = 100, 90
+    with interpreter_math(device):
+        tokens = sampler(logits, batch).sampled_token_ids.flatten().tolist()
+    assert tokens == [EOS[0], BODY]
 
 
 @pytest.mark.parametrize("temperature", [0.0, 1.0])

@@ -6,6 +6,7 @@
 // lexicographic Top-512 path for SM70 long-context decode.
 #include <algorithm>
 #include <cstdint>
+#include <type_traits>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
@@ -63,9 +64,30 @@ __device__ __forceinline__ int32_t ldcg_s32(const int32_t* p) {
   return v;
 }
 
-template <typename Position>
+// INT8 index rows are [128 x int8 code][FP32 scale at byte 128], 4 B aligned.
+// Restore eight codes as FP16(code * scale), the same rounding as the
+// reference dequantization, so the HMMA consumes the reference FP16 keys.
+__device__ __forceinline__ uint4 load_key8(const half* row, int offset) {
+  return __ldg(reinterpret_cast<const uint4*>(row + offset));
+}
+
+__device__ __forceinline__ uint4 load_key8(const int8_t* row, int offset) {
+  const auto* words = reinterpret_cast<const uint32_t*>(row) + offset / 4;
+  const uint32_t w[2] = {__ldg(words), __ldg(words + 1)};
+  const float scale = __ldg(reinterpret_cast<const float*>(row + 128));
+  uint4 out;
+  half* h = reinterpret_cast<half*>(&out);
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    h[i] = __float2half_rn(__fmul_rn(
+        static_cast<float>(static_cast<int8_t>(w[i / 4] >> (8 * (i % 4)))),
+        scale));
+  return out;
+}
+
+template <typename Position, typename Cache>
 __global__ void mqa_multiquery(
-    const half* __restrict__ q, const half* __restrict__ cache,
+    const half* __restrict__ q, const Cache* __restrict__ cache,
     const int* __restrict__ table, const int* __restrict__ requests,
     const Position* __restrict__ positions, const int* __restrict__ lengths,
     float* __restrict__ scores, int* __restrict__ visible, int m, int columns,
@@ -120,12 +142,15 @@ __global__ void mqa_multiquery(
 
   table += static_cast<int64_t>(req) * st0;
   const int qhead = quad * 8 + r;
+  // INT8 rows are always read through the key tile; the host checks their
+  // 4 B alignment. Only the query layout selects its vector or strided load.
+  constexpr bool kInt8 = std::is_same<Cache, int8_t>::value;
+  const bool q_aligned = sq2 == 1 && sq0 % 8 == 0 && sq1 % 8 == 0 &&
+                         reinterpret_cast<uintptr_t>(q) % 16 == 0;
   const bool fast_aligned =
-      (sc3 == 1 && sq2 == 1 && sc0 % 8 == 0 && sc1 % 8 == 0 && sq0 % 8 == 0 &&
-       sq1 % 8 == 0 &&
-       (reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(cache)) %
-               16 ==
-           0);
+      q_aligned && (kInt8 || (sc3 == 1 && sc0 % 8 == 0 && sc1 % 8 == 0 &&
+                              reinterpret_cast<uintptr_t>(cache) % 16 == 0));
+  const bool key_tile = kInt8 || fast_aligned;
 
   __shared__ __align__(16) half s_q[32][136];
   __shared__ __align__(16) half s_k[4][8][136];
@@ -155,11 +180,11 @@ __global__ void mqa_multiquery(
     const int page_k =
         (col_k < end && lp < table_width) ? __ldg(&table[lp * st1]) : -1;
     if (col_k < end && page_k >= 0 && page_k < pages) {
-      const half* k_ptr = cache + static_cast<int64_t>(page_k) * sc0 + po * sc1;
+      const Cache* k_ptr =
+          cache + static_cast<int64_t>(page_k) * sc0 + po * sc1;
 #pragma unroll
       for (int p4 = 0; p4 < 4; ++p4) {
-        kv_out[p4] = __ldg(
-            reinterpret_cast<const uint4*>(k_ptr + (p4 * 4 + vec_sub) * 8));
+        kv_out[p4] = load_key8(k_ptr, (p4 * 4 + vec_sub) * 8);
       }
     } else {
 #pragma unroll
@@ -168,7 +193,7 @@ __global__ void mqa_multiquery(
   };
 
   uint4 kv[4];
-  if (fast_aligned) {
+  if (key_tile) {
     load_tile_keys(blockIdx.x, kv);
   }
 
@@ -184,7 +209,7 @@ __global__ void mqa_multiquery(
 
     uint4 kv_next[4];
     const int next_blk_x = blk_x + gridDim.x;
-    if (fast_aligned) {
+    if (key_tile) {
 #pragma unroll
       for (int p4 = 0; p4 < 4; ++p4) {
         *reinterpret_cast<uint4*>(&s_k[warp][key_sub][(p4 * 4 + vec_sub) * 8]) =
@@ -207,9 +232,11 @@ __global__ void mqa_multiquery(
         half* bv = reinterpret_cast<half*>(&b);
         half* lv = reinterpret_cast<half*>(&lo);
         half* hv = reinterpret_cast<half*>(&hi);
-        if (fast_aligned) {
+        if (key_tile) {
           a = *reinterpret_cast<const uint4*>(&s_k[warp][r][g * 16]);
           b = *reinterpret_cast<const uint4*>(&s_k[warp][r][g * 16 + 8]);
+        }
+        if (fast_aligned) {
           if (count <= 8) {
             if (qrow < tm) {
               lo = *reinterpret_cast<const uint4*>(&s_q[qhead][g * 16]);
@@ -223,11 +250,13 @@ __global__ void mqa_multiquery(
         } else {
 #pragma unroll
           for (int j = 0; j < 8; ++j) {
-            if (key_valid) {
-              const half* k =
-                  cache + static_cast<int64_t>(page) * sc0 + col_po * sc1;
-              av[j] = k[(g * 16 + j) * sc3];
-              bv[j] = k[(g * 16 + 8 + j) * sc3];
+            if constexpr (!kInt8) {
+              if (!key_tile && key_valid) {
+                const half* k =
+                    cache + static_cast<int64_t>(page) * sc0 + col_po * sc1;
+                av[j] = k[(g * 16 + j) * sc3];
+                bv[j] = k[(g * 16 + 8 + j) * sc3];
+              }
             }
             if (qrow < tm) {
               const half* query = qt + qrow * sq0 + (qhead % 4) * sq1;
@@ -264,7 +293,7 @@ __global__ void mqa_multiquery(
       }
     }  // row tile
 
-    if (fast_aligned && next_blk_x * 32 < end) {
+    if (key_tile && next_blk_x * 32 < end) {
       __syncwarp();
 #pragma unroll
       for (int p4 = 0; p4 < 4; ++p4) kv[p4] = kv_next[p4];
@@ -923,12 +952,19 @@ void validate_mqa_inputs(const torch::Tensor& scores,
                   table.size(0) <= 65535,
               "Shared-key MQA requires FP16 M1..64/H4/D128");
   const int m = q.size(0);
-  TORCH_CHECK(cache.dim() == 4 && cache.size(2) == 1 && cache.size(3) == 128 &&
-                  cache.scalar_type() == at::kHalf &&
-                  scores.scalar_type() == at::kFloat &&
-                  scores.is_contiguous() && scores.size(0) == m &&
-                  divisor > 0 && compress > 0,
-              "Invalid MQA cache, scores, or scale");
+  // FP16 keys use D=128; INT8 rows add a trailing FP32 scale (132 B).
+  const bool fp16_cache =
+      cache.scalar_type() == at::kHalf && cache.size(3) == 128;
+  const bool int8_cache =
+      cache.scalar_type() == at::kChar && cache.size(3) == 132 &&
+      cache.stride(3) == 1 && cache.stride(0) % 4 == 0 &&
+      cache.stride(1) % 4 == 0 &&
+      reinterpret_cast<uintptr_t>(cache.data_ptr()) % 4 == 0;
+  TORCH_CHECK(
+      cache.dim() == 4 && cache.size(2) == 1 && (fp16_cache || int8_cache) &&
+          scores.scalar_type() == at::kFloat && scores.is_contiguous() &&
+          scores.size(0) == m && divisor > 0 && compress > 0,
+      "Invalid MQA cache, scores, or scale");
   for (const auto& t : {table, requests, lengths, visible})
     TORCH_CHECK(t.device() == q.device() && t.scalar_type() == at::kInt,
                 "MQA metadata must use same-device int32");
@@ -947,6 +983,44 @@ void validate_mqa_inputs(const torch::Tensor& scores,
   TORCH_CHECK(props->major == 7 && props->minor == 0, "SM70 required");
 }
 
+template <typename Position, typename Cache>
+void launch_multiquery_typed(dim3 grid, cudaStream_t stream,
+                             torch::Tensor& scores, torch::Tensor& visible,
+                             const torch::Tensor& q, const torch::Tensor& cache,
+                             const torch::Tensor& table,
+                             const torch::Tensor& requests,
+                             const torch::Tensor& positions,
+                             const torch::Tensor& lengths, double divisor,
+                             int64_t compress, int page_shift, int page_mask) {
+  configure_max_smem_once(mqa_multiquery<Position, Cache>);
+  mqa_multiquery<Position, Cache><<<grid, 128, 0, stream>>>(
+      reinterpret_cast<const half*>(q.data_ptr()),
+      reinterpret_cast<const Cache*>(cache.data_ptr()), table.data_ptr<int>(),
+      requests.data_ptr<int>(), positions.data_ptr<Position>(),
+      lengths.data_ptr<int>(), scores.data_ptr<float>(),
+      visible.data_ptr<int>(), q.size(0), scores.size(1), cache.size(0),
+      cache.size(1), page_shift, page_mask, table.size(1), q.stride(0),
+      q.stride(1), q.stride(2), cache.stride(0), cache.stride(1),
+      cache.stride(3), table.stride(0), table.stride(1), divisor, compress);
+}
+
+void launch_multiquery(dim3 grid, cudaStream_t stream, torch::Tensor& scores,
+                       torch::Tensor& visible, const torch::Tensor& q,
+                       const torch::Tensor& cache, const torch::Tensor& table,
+                       const torch::Tensor& requests,
+                       const torch::Tensor& positions,
+                       const torch::Tensor& lengths, double divisor,
+                       int64_t compress, int page_shift, int page_mask) {
+  const bool int8 = cache.scalar_type() == at::kChar;
+  const bool wide = positions.scalar_type() == at::kLong;
+  auto* fn = int8 ? (wide ? &launch_multiquery_typed<int64_t, int8_t>
+                          : &launch_multiquery_typed<int32_t, int8_t>)
+                  : (wide ? &launch_multiquery_typed<int64_t, half>
+                          : &launch_multiquery_typed<int32_t, half>);
+  fn(grid, stream, scores, visible, q, cache, table, requests, positions,
+     lengths, divisor, compress, page_shift, page_mask);
+}
+
 void mqa_out(torch::Tensor scores, torch::Tensor visible, torch::Tensor q,
              torch::Tensor cache, torch::Tensor table, torch::Tensor requests,
              torch::Tensor positions, torch::Tensor lengths, double divisor,
@@ -954,7 +1028,7 @@ void mqa_out(torch::Tensor scores, torch::Tensor visible, torch::Tensor q,
   const c10::cuda::CUDAGuard guard(q.device());
   validate_mqa_inputs(scores, visible, q, cache, table, requests, positions,
                       lengths, divisor, compress);
-  const int m = q.size(0), columns = scores.size(1);
+  const int columns = scores.size(1);
   if (!columns) return;
   int page_shift = -1, page_mask = 0;
   compute_page_shift(cache.size(1), page_shift, page_mask);
@@ -962,29 +1036,9 @@ void mqa_out(torch::Tensor scores, torch::Tensor visible, torch::Tensor q,
   const int total_col_tiles = (columns + 31) / 32;
   const int max_col_ctas = std::max(16, 400 / nreq);
   const dim3 grid(std::min(total_col_tiles, max_col_ctas), nreq);
-  if (positions.scalar_type() == at::kLong) {
-    configure_max_smem_once(mqa_multiquery<int64_t>);
-    mqa_multiquery<int64_t><<<grid, 128, 0, at::cuda::getCurrentCUDAStream()>>>(
-        reinterpret_cast<const half*>(q.data_ptr()),
-        reinterpret_cast<const half*>(cache.data_ptr()), table.data_ptr<int>(),
-        requests.data_ptr<int>(), positions.data_ptr<int64_t>(),
-        lengths.data_ptr<int>(), scores.data_ptr<float>(),
-        visible.data_ptr<int>(), m, columns, cache.size(0), cache.size(1),
-        page_shift, page_mask, table.size(1), q.stride(0), q.stride(1),
-        q.stride(2), cache.stride(0), cache.stride(1), cache.stride(3),
-        table.stride(0), table.stride(1), divisor, compress);
-  } else {
-    configure_max_smem_once(mqa_multiquery<int32_t>);
-    mqa_multiquery<int32_t><<<grid, 128, 0, at::cuda::getCurrentCUDAStream()>>>(
-        reinterpret_cast<const half*>(q.data_ptr()),
-        reinterpret_cast<const half*>(cache.data_ptr()), table.data_ptr<int>(),
-        requests.data_ptr<int>(), positions.data_ptr<int>(),
-        lengths.data_ptr<int>(), scores.data_ptr<float>(),
-        visible.data_ptr<int>(), m, columns, cache.size(0), cache.size(1),
-        page_shift, page_mask, table.size(1), q.stride(0), q.stride(1),
-        q.stride(2), cache.stride(0), cache.stride(1), cache.stride(3),
-        table.stride(0), table.stride(1), divisor, compress);
-  }
+  launch_multiquery(grid, at::cuda::getCurrentCUDAStream(), scores, visible, q,
+                    cache, table, requests, positions, lengths, divisor,
+                    compress, page_shift, page_mask);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -1033,29 +1087,9 @@ void mqa_topk_out(torch::Tensor output, torch::Tensor scores,
   const int max_col_ctas = std::max(16, 400 / nreq);
   const dim3 score_grid(std::min(total_col_tiles, max_col_ctas), nreq);
 
-  if (positions.scalar_type() == at::kLong) {
-    configure_max_smem_once(mqa_multiquery<int64_t>);
-    mqa_multiquery<int64_t><<<score_grid, 128, 0, stream>>>(
-        reinterpret_cast<const half*>(q.data_ptr()),
-        reinterpret_cast<const half*>(cache.data_ptr()), table.data_ptr<int>(),
-        requests.data_ptr<int>(), positions.data_ptr<int64_t>(),
-        lengths.data_ptr<int>(), scores.data_ptr<float>(),
-        visible.data_ptr<int>(), m, columns, cache.size(0), cache.size(1),
-        page_shift, page_mask, table.size(1), q.stride(0), q.stride(1),
-        q.stride(2), cache.stride(0), cache.stride(1), cache.stride(3),
-        table.stride(0), table.stride(1), divisor, compress);
-  } else {
-    configure_max_smem_once(mqa_multiquery<int32_t>);
-    mqa_multiquery<int32_t><<<score_grid, 128, 0, stream>>>(
-        reinterpret_cast<const half*>(q.data_ptr()),
-        reinterpret_cast<const half*>(cache.data_ptr()), table.data_ptr<int>(),
-        requests.data_ptr<int>(), positions.data_ptr<int>(),
-        lengths.data_ptr<int>(), scores.data_ptr<float>(),
-        visible.data_ptr<int>(), m, columns, cache.size(0), cache.size(1),
-        page_shift, page_mask, table.size(1), q.stride(0), q.stride(1),
-        q.stride(2), cache.stride(0), cache.stride(1), cache.stride(3),
-        table.stride(0), table.stride(1), divisor, compress);
-  }
+  launch_multiquery(score_grid, stream, scores, visible, q, cache, table,
+                    requests, positions, lengths, divisor, compress, page_shift,
+                    page_mask);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 
   uint32_t* hist_ptr = reinterpret_cast<uint32_t*>(ws_hist.data_ptr<int32_t>());

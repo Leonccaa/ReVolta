@@ -47,11 +47,26 @@ def load_operator():
     return _load_operators()[0]
 
 
+# INT8 index rows: 128 int8 codes followed by an FP32 scale at byte 128.
+INT8_ROW_BYTES = 132
+
+
+def _int8_cache_aligned(cache):
+    """INT8 rows are read as 4-byte words at their actual byte strides."""
+    return (
+        cache.shape[-1] == INT8_ROW_BYTES
+        and cache.stride(-1) == 1
+        and not any(i % 4 for i in (*cache.stride()[:2], cache.storage_offset()))
+    )
+
+
 def shared_key_reason(q, cache, table, requests, positions, lengths):
     if not current_platform.is_device_capability(70):
         return "requires_SM70"
-    if q.dtype != torch.float16 or cache.dtype != torch.float16:
-        return "requires_FP16_query_and_indexer_cache"
+    if q.dtype != torch.float16 or cache.dtype not in (torch.float16, torch.int8):
+        return "requires_FP16_query_and_FP16_or_INT8_indexer_cache"
+    if cache.dtype == torch.int8 and not _int8_cache_aligned(cache):
+        return "requires_aligned_INT8_index_rows"
     if not (2 <= q.shape[0] <= 8 and q.shape[1:] == (4, 128)):
         return "requires_M2_8_H4_D128"
     if table.shape[0] != 1:
@@ -96,6 +111,7 @@ def maybe_shared_key_scores(
 def maybe_batched_decode_scores(q, cache, table, starts, positions, lengths, compress):
     """Use MRv2 request offsets after request-segments admission."""
     rows, nreq = q.shape[0], table.shape[0]
+    int8 = cache.dtype == torch.int8
     if (
         rows > min(64, 8 * nreq)
         or starts.shape != (nreq + 1,)
@@ -103,7 +119,12 @@ def maybe_batched_decode_scores(q, cache, table, starts, positions, lengths, com
         or not all(x.is_contiguous() for x in (starts, positions, lengths))
         or q.stride(-1) != 1
         or cache.stride(-1) != 1
-        or any(i % 8 for x in (q, cache) for i in (*x.stride()[:2], x.storage_offset()))
+        or any(i % 8 for i in (*q.stride()[:2], q.storage_offset()))
+        or (
+            not _int8_cache_aligned(cache)
+            if int8
+            else any(i % 8 for i in (*cache.stride()[:2], cache.storage_offset()))
+        )
     ):
         return None
     _, batched = _load_operators()

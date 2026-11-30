@@ -26,6 +26,7 @@ from vllm.config import CacheConfig, VllmConfig
 from vllm.config.cache import CacheDType
 from vllm.logger import init_logger
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.models.qwen4_exp.common.qsa_index_codec import QSA_INDEX_INT8_ROW_BYTES
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.utils.math_utils import cdiv
@@ -1168,7 +1169,7 @@ class QSAKeyStateCache(_QSAStateCache):
 
 
 class QSACompressedKeyCache(_QSAStateCache):
-    """Normalized, group-first-RoPE 16-bit key per complete group."""
+    """Normalized, group-first-RoPE key per complete group."""
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         _, side_block_size, _ = qsa_dcp_block_geometry(vllm_config, self.prefix)
@@ -1178,7 +1179,9 @@ class QSACompressedKeyCache(_QSAStateCache):
         return MLAAttentionSpec(
             block_size=side_block_size // world if sharded else side_block_size,
             num_kv_heads=1,
-            head_size=self.head_size,
+            head_size=(
+                QSA_INDEX_INT8_ROW_BYTES if self.dtype == torch.int8 else self.head_size
+            ),
             dtype=self.dtype,
             compress_ratio=self.compress_ratio,
             dcp_sharded=sharded,

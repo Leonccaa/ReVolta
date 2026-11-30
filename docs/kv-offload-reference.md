@@ -91,6 +91,7 @@ Keys of `long_context_kv` in `--kernel-config` (all inert while `enabled` is `fa
 | `latest_only` | bool | `true` | | See [Checkpoint retention](kv-offload.md#checkpoint-retention). | 0.2.0 | experimental |
 | `enable_junction_evidence` | bool | `true` | | See [Checkpoint retention](kv-offload.md#checkpoint-retention). | 0.2.0 | experimental |
 | `superseded_keep_ssd` | bool | `false` | | See [Checkpoint retention](kv-offload.md#checkpoint-retention). | 0.2.0 | experimental |
+| `kernel_config.qsa_index_int8` | bool | `true` | `true`, `false` | Store compressed 128-wide FP16 NVIDIA QSA index keys as 132-byte INT8 rows. Set `false` to use FP16. The effective page format is part of SSD identity. | 0.2.1 | stable |
 | `kernel_config.qsa_dcp_index_shard` | bool | unset | `true`, `false` | Split the compressed index over all TP ranks at DCP2. Unset turns it on under the ReVolta profile for DFlash2, and for MTP in Host KV mode. Needed for MTP draft placement on the host at DCP2. Part of the SSD page identity. | 0.2.0 | stable |
 | `speculative_config.gdn_state_replay` | bool | unset (on) | `true`, `false` | MTP recurrent-state replay; see [GDN state replay](speculative-decoding.md#gdn-state-replay). | 0.2.0 | stable |
 | `speculative_config.gdn_state_replay_graph` | bool | unset (on for MTP) | `true`, `false` | Run the replay as a CUDA graph for full verify shapes. | 0.2.0 | stable |

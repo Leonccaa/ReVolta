@@ -256,6 +256,39 @@ def test_identity_ignores_tuning_options(tmp_path):
     assert after == before
 
 
+def test_mtp_qpn8_encoding_changes_ssd_namespace(tmp_path, monkeypatch):
+    root = tmp_path / "kv"
+    spec, manifest = checkpoint_spec(root)
+    draft = _draft(spec.vllm_config.model_config.model)
+    draft.method = "mtp"
+    draft.draft_model_config.hf_config = SimpleNamespace(model_type="qwen4_exp_mtp")
+    spec.vllm_config.speculative_config = draft
+    tensor, view = _view()
+    digest = identity_module.canonical_digest
+
+    def old_digest(value):
+        if isinstance(value, dict) and isinstance(value.get("draft"), dict):
+            value = {**value, "draft": dict(value["draft"])}
+            value["draft"].pop("qpn8_encoding", None)
+        return digest(value)
+
+    # Reconstruct the pre-change identity while keeping checkpoint and layout fixed.
+    for old in (True, False, True):
+        with monkeypatch.context() as patch:
+            if old:
+                patch.setattr(identity_module, "canonical_digest", old_digest)
+            tier = make_tier(root, view, spec=spec, content_manifest_path=manifest)
+            try:
+                assert not tier.disabled
+                own, other = (key(1), key(2)) if old else (key(2), key(1))
+                assert tier.lookup(other) is False
+                if not tier.lookup(own):
+                    _store(tier, tensor, own)
+                assert _load(tier, own) == [True]
+            finally:
+                tier.shutdown()
+
+
 def test_physical_layout_changes_namespace(tmp_path):
     tensor, view = _view()
     spec, manifest = checkpoint_spec(tmp_path / "kv")

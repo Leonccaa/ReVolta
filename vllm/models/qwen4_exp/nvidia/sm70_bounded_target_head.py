@@ -441,9 +441,6 @@ class MTPBoundedTargetHead(nn.Module):
         self.shard_indices = head.shard_indices
         self.start = self.shard_indices.org_vocab_start_index
         codes, scales, coefficients = _prepare_proposal(head.weight.detach())
-        # The draft QPN8 head quantizes the same weight identically; let it
-        # reuse these codes instead of keeping a second FP8 copy.
-        head.weight._sm70_shared_qpn8 = (codes, scales)
         self.register_buffer("codes", codes, persistent=False)
         self.register_buffer("scales", scales, persistent=False)
         self.register_buffer("coefficients", coefficients, persistent=False)

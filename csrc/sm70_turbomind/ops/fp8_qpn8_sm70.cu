@@ -1522,11 +1522,10 @@ static void qpn8_gemm_sm70_out(torch::Tensor out, torch::Tensor input,
               "fp8_qpn8_gemm_sm70_out: K/16 must be divisible by split_k");
   TORCH_CHECK(m <= 8 || split_k <= 16,
               "fp8_qpn8_gemm_sm70_out: M=9..40 does not support split_k 32");
-  TORCH_CHECK(
-      Int8 ? (accumulator_chains == 2 && fast_decoder && !prefetch_codes &&
-              (split_k == 8 || split_k == 12 || split_k == 16))
-           : (accumulator_chains == 1 || accumulator_chains == 2),
-      "fp8_qpn8_gemm_sm70_out: unsupported decoder config");
+  TORCH_CHECK(Int8 ? (accumulator_chains == 2 && fast_decoder &&
+                      !prefetch_codes && (split_k == 8 || split_k == 16))
+                   : (accumulator_chains == 1 || accumulator_chains == 2),
+              "fp8_qpn8_gemm_sm70_out: unsupported decoder config");
   TORCH_CHECK(!prefetch_codes || fast_decoder,
               "fp8_qpn8_gemm_sm70_out: prefetch experiment requires the "
               "fast decoder");
@@ -1635,8 +1634,6 @@ static void qpn8_gemm_sm70_out(torch::Tensor out, torch::Tensor input,
   if constexpr (Int8) {
     if (split_k == 8) {
       VLLM_LAUNCH_QPN8(8, 2, true, false);
-    } else if (split_k == 12) {
-      VLLM_LAUNCH_QPN8(12, 2, true, false);
     } else {
       VLLM_LAUNCH_QPN8(16, 2, true, false);
     }

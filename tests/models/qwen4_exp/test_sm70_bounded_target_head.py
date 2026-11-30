@@ -13,7 +13,6 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.models.qwen4_exp.nvidia import sm70_bounded_target_head as bth
-from vllm.models.qwen4_exp.nvidia import sm70_mtp_head
 
 
 def _head(rows=64, width=2560, start=64, padding=0):
@@ -93,37 +92,6 @@ def test_model_prepare_respects_flag_and_routes_top_tokens(sm70):
         assert (target._sm70_target_head is not None) is expect
         target.get_top_tokens(torch.zeros(1))
         assert (seen[0] is not head) is expect
-
-
-def test_draft_reuses_shared_codes(sm70, monkeypatch):
-    head = _head()
-    prepared = bth.prepare_mtp_bounded_target_head(head, _config())
-    calls = []
-
-    def prepare(weight):
-        calls.append(weight)
-        return None, None
-
-    monkeypatch.setattr(sm70_mtp_head, "prepare_channel_qpn8_weight", prepare)
-    draft = sm70_mtp_head.MTPQPN8LogitsProcessor(248320, head.weight)
-    assert not calls
-    assert draft.codes is prepared.codes and draft.scales is prepared.scales
-
-
-def test_shared_codes_match_draft_quantization(monkeypatch):
-    # The draft head may read the target pack only if both quantize alike.
-    from vllm.model_executor.layers.quantization import sm70_online_qpn8
-
-    monkeypatch.setattr(
-        sm70_online_qpn8.sm70_ops, "fp8_qpn8_prepare_sm70", lambda q, s: (q, s)
-    )
-    monkeypatch.setattr(bth.sm70_ops, "fp8_qpn8_prepare_sm70", lambda q, s: (q, s))
-    weight = _head().weight
-    weight.data[3].zero_()
-    draft_q, draft_s = sm70_online_qpn8.prepare_channel_qpn8_weight(weight)
-    target_q, target_s, _ = bth._prepare_proposal(weight)
-    assert torch.equal(draft_q.view(torch.uint8), target_q.view(torch.uint8))
-    assert torch.equal(draft_s, target_s)
 
 
 def test_local_pair_routing(sm70, monkeypatch):

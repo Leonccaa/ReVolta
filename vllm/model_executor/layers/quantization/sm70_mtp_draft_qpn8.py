@@ -69,7 +69,7 @@ def quantize_channel_int8(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Ten
         scale = torch.where(scale == 0, torch.ones_like(scale), scale)
         qweight[begin:end].copy_((values / scale).round_().clamp_(-127, 127))
         scales[begin:end].copy_(scale)
-    return qweight.contiguous(), scales
+    return qweight, scales
 
 
 def _channel_qpn8_squared_error(

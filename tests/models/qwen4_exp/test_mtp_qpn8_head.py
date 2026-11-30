@@ -47,11 +47,7 @@ def _make_admitted_draft(tp_size=4, sample_method="greedy", local_argmax=True):
     nn.Module.__init__(head)
     head.quant_method = UnquantizedEmbeddingMethod()
     head.num_embeddings = head.org_vocab_size = 248320
-    head.weight = SimpleNamespace(
-        shape=(62080, 2560),
-        dtype=torch.float16,
-        _sm70_shared_qpn8=(torch.empty(1, dtype=torch.uint8), torch.ones(1)),
-    )
+    head.weight = SimpleNamespace(shape=(62080, 2560), dtype=torch.float16)
     head.shard_indices = SimpleNamespace(
         num_org_elements=62080,
         org_vocab_start_index=62080,
@@ -156,7 +152,6 @@ def test_mrv2_load_draft_head_route(
         assert draft.logits_processor is original_processor
         return
     assert draft.logits_processor is not original_processor
-    assert shared_head.weight._sm70_shared_qpn8[0].dtype == torch.uint8
     hidden = torch.zeros((rows, 2560), dtype=torch.float16)
     actual = eagle.EagleSpeculator._sample_draft(
         runner, hidden, torch.zeros(1), torch.zeros(1), torch.zeros(1), None

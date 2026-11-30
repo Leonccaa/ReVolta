@@ -91,8 +91,8 @@ class PrepareStoreOutput:
     keys_to_store: list[OffloadKey]
     store_spec: LoadStoreSpec
     evicted_keys: list[OffloadKey]
-    # Offered keys from each group's first capacity rejection onward, in
-    # that group's offer order. Retry them rather than advancing past them.
+    # Offered keys to retry, from each group's first retry key onward in
+    # offer order. These may include keys already resident in the cache.
     keys_to_retry: list[OffloadKey] = field(default_factory=list)
 
 

@@ -2007,6 +2007,51 @@ def test_grouped_store_retries_only_the_blocked_group(blocked_group):
     assert [state.group_states[g].next_stored_block_idx for g in (0, 2)] == [1, 1]
 
 
+def test_grouped_store_retries_blocked_group_when_other_group_is_cached():
+    from vllm.v1.kv_offload.base import make_offload_key
+    from vllm.v1.kv_offload.cpu.manager import (
+        CPUOffloadingManager,
+        GroupedCPUOffloadingManager,
+    )
+
+    scheduler, req, _ = _make_scratch_scheduler(full_attention_only=True)
+    manager = GroupedCPUOffloadingManager({g: CPUOffloadingManager(1) for g in (0, 2)})
+    scheduler.manager = manager
+    state = scheduler._req_status[req.request_id]
+    ctx = state.req_context
+    cached = state.group_states[0].offload_keys[0]
+    manager.prepare_store([cached], ctx)
+    manager.complete_store([cached], ctx)
+    pinned = make_offload_key(b"pinned", 2)
+    manager.prepare_store([pinned], ctx)
+    manager.complete_store([pinned], ctx)
+    manager.prepare_load([pinned], ctx)
+
+    output = _empty_store_output(
+        scheduled_new_reqs=[SimpleNamespace(req_id=req.request_id, block_ids=None)],
+        num_scheduled_tokens={req.request_id: 16},
+    )
+    assert scheduler._build_store_jobs(output) == {}
+    assert [state.group_states[g].next_stored_block_idx for g in (0, 2)] == [1, 0]
+
+    manager.complete_load([pinned], ctx)
+    req.num_computed_tokens = 16
+    req.num_tokens = 17
+    output = _empty_store_output(
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=[req.request_id],
+            new_block_ids=[([12], [32], [22])],
+            resumed_req_ids=set(),
+        ),
+        num_scheduled_tokens={req.request_id: 1},
+    )
+    [job] = scheduler._build_store_jobs(output).values()
+    src, _ = job.transfer_spec
+    assert src.block_ids.tolist() == [21]
+    assert src.group_sizes == [0, 0, 1]
+    assert [state.group_states[g].next_stored_block_idx for g in (0, 2)] == [1, 1]
+
+
 def test_external_junction_is_recorded_when_sparse_group_misses():
     """A longer full-attention hit than the Mamba group's in the external
     tier is a shared-prefix junction; record it on the request so the state

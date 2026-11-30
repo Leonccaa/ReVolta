@@ -484,7 +484,7 @@ class GroupedCPUOffloadingManager(OffloadingManager):
             )
             evicted_keys.extend(output.evicted_keys)
         # Preserve the full-rejection result, including single-key handoffs.
-        if keys_to_retry and len(keys_to_retry) == len(keys):
+        if len(keys_to_retry) == len(keys):
             return None
         stored = [key for key in keys if key in block_ids]
         return PrepareStoreOutput(

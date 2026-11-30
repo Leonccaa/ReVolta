@@ -6,8 +6,8 @@ import torch
 
 from vllm import _sm70_ops
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
-from vllm.model_executor.layers.quantization.sm70_online_qpn8 import (
-    prepare_channel_qpn8_weight,
+from vllm.model_executor.layers.quantization.sm70_mtp_draft_qpn8 import (
+    prepare_channel_int8_qpn8_weight,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 
@@ -15,9 +15,8 @@ from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmb
 class MTPQPN8LogitsProcessor(LogitsProcessor):
     def __init__(self, vocab_size: int, weight: torch.Tensor) -> None:
         super().__init__(vocab_size)
-        # Reuse the identical pack of the bounded target head when prepared.
-        shared = getattr(weight, "_sm70_shared_qpn8", None)
-        codes, scales = shared or prepare_channel_qpn8_weight(weight)
+        # The bounded target head keeps its own FP8 pack.
+        codes, scales = prepare_channel_int8_qpn8_weight(weight)
         self.register_buffer("codes", codes, persistent=False)
         self.register_buffer("scales", scales, persistent=False)
 

@@ -148,7 +148,7 @@ def test_prepare_and_dispatch_draft_gate_up(monkeypatch):
     )
     original = layer.weight
     draft_qpn8.mark_mtp_draft_qpn8(layer)
-    codes = torch.zeros((128, 64), dtype=torch.uint8)
+    codes = torch.zeros((128, 64), dtype=torch.int8)
     scales = torch.ones((1, 64), dtype=torch.float16)
     monkeypatch.setattr(
         draft_qpn8,
@@ -156,7 +156,7 @@ def test_prepare_and_dispatch_draft_gate_up(monkeypatch):
         SimpleNamespace(is_device_capability=lambda cap: cap == 70),
     )
     monkeypatch.setattr(
-        online_qpn8, "prepare_channel_qpn8_weight", lambda _: (codes, scales)
+        draft_qpn8, "prepare_channel_int8_qpn8_weight", lambda _: (codes, scales)
     )
     monkeypatch.setattr(online_qpn8.envs, "VLLM_SM70_QWEN4_EXP_ONLINE_QPN8", False)
     workspace_requests: list[torch.Tensor] = []
@@ -182,7 +182,7 @@ def test_prepare_and_dispatch_draft_gate_up(monkeypatch):
         dispatch,
     )
     assert online_qpn8.maybe_prepare_online_qpn8(layer)
-    assert layer.weight.dtype == torch.uint8 and layer.weight is not original
+    assert layer.weight.dtype == torch.int8 and layer.weight is not original
     assert layer._sm70_mtp_draft_qpn8_scales is scales
     assert not workspace_requests
     x = torch.ones((2, 3, 128), dtype=torch.float16)

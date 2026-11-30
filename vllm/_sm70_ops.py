@@ -936,25 +936,27 @@ def fp8_qpn8_prepare_sm70(
     qweight: torch.Tensor,
     scales: torch.Tensor,
 ) -> list[torch.Tensor]:
-    """Pack checkpoint-native block/channel FP8 weights into QPN8 layout."""
+    """Pack block/channel FP8 or draft channel INT8 into QPN8 layout."""
     return _qwen38_qpn8_op("fp8_qpn8_prepare_sm70")(qweight, scales)
 
 
-if hasattr(torch.ops._C, "fp8_qpn8_prepare_sm70"):
+def _fp8_qpn8_prepare_sm70_fake(
+    qweight: torch.Tensor,
+    scales: torch.Tensor,
+) -> list[torch.Tensor]:
+    n, k = qweight.shape
+    code_dtype = torch.int8 if qweight.dtype == torch.int8 else torch.uint8
+    codes = torch.empty((k, n), dtype=code_dtype, device=qweight.device)
+    scale_shape = (1, n) if scales.shape == (n, 1) else (k // 128, n // 32)
+    group_scales = torch.empty(scale_shape, dtype=torch.float16, device=scales.device)
+    return [codes, group_scales]
 
-    @register_fake("_C::fp8_qpn8_prepare_sm70")
-    def _fp8_qpn8_prepare_sm70_fake(
-        qweight: torch.Tensor,
-        scales: torch.Tensor,
-    ) -> list[torch.Tensor]:
-        n = qweight.size(0)
-        k = qweight.size(1)
-        codes = torch.empty((k, n), dtype=torch.uint8, device=qweight.device)
-        scale_shape = (1, n) if scales.shape == (n, 1) else (k // 128, n // 32)
-        group_scales = torch.empty(
-            scale_shape, dtype=torch.float16, device=scales.device
+
+for _namespace in ("_C", "_C_qwen38"):
+    if hasattr(getattr(torch.ops, _namespace), "fp8_qpn8_prepare_sm70"):
+        register_fake(f"{_namespace}::fp8_qpn8_prepare_sm70")(
+            _fp8_qpn8_prepare_sm70_fake
         )
-        return [codes, group_scales]
 
 
 def fp8_qpn8_dequantize_sm70_out(
@@ -1103,7 +1105,7 @@ def fp8_qpn8_gemm_sm70_out(
     fast_decoder: bool,
     prefetch_codes: bool = False,
 ) -> None:
-    """Run the SM70 QPN8 FP8 GEMM into ``out``.
+    """Run the SM70 QPN8 FP8 or draft INT8 GEMM into ``out``.
 
     The model- and shape-gated automatic route and operator benchmark share
     this entry point. ``codes`` and ``group_scales`` use the QPN8 layout.

@@ -47,7 +47,11 @@ def _make_admitted_draft(tp_size=4, sample_method="greedy", local_argmax=True):
     nn.Module.__init__(head)
     head.quant_method = UnquantizedEmbeddingMethod()
     head.num_embeddings = head.org_vocab_size = 248320
-    head.weight = SimpleNamespace(shape=(62080, 2560), dtype=torch.float16)
+    head.weight = SimpleNamespace(
+        shape=(62080, 2560),
+        dtype=torch.float16,
+        _sm70_shared_qpn8=(torch.empty(1, dtype=torch.uint8), torch.ones(1)),
+    )
     head.shard_indices = SimpleNamespace(
         num_org_elements=62080,
         org_vocab_start_index=62080,
@@ -73,10 +77,11 @@ def native(monkeypatch):
 
     def prepare(weight):
         assert weight.shape == (62080, 2560)
-        return torch.empty(1, dtype=torch.uint8), torch.ones(1, dtype=torch.float16)
+        return torch.empty(1, dtype=torch.int8), torch.ones(1, dtype=torch.float16)
 
     def gemm(logits, hidden, codes, scales, *params):
         assert hidden.is_contiguous() and params == (8, 2, True)
+        assert codes.dtype == torch.int8
         logits.fill_(0)
 
     calls = []
@@ -91,7 +96,7 @@ def native(monkeypatch):
     monkeypatch.setattr(
         torch.ops._C, "qwen38_mtp_local_top1_sm70_out", top1, raising=False
     )
-    monkeypatch.setattr(sm70_mtp_head, "prepare_channel_qpn8_weight", prepare)
+    monkeypatch.setattr(sm70_mtp_head, "prepare_channel_int8_qpn8_weight", prepare)
     monkeypatch.setattr(sm70_mtp_head._sm70_ops, "fp8_qpn8_gemm_sm70_out", gemm)
     return calls
 
@@ -151,6 +156,7 @@ def test_mrv2_load_draft_head_route(
         assert draft.logits_processor is original_processor
         return
     assert draft.logits_processor is not original_processor
+    assert shared_head.weight._sm70_shared_qpn8[0].dtype == torch.uint8
     hidden = torch.zeros((rows, 2560), dtype=torch.float16)
     actual = eagle.EagleSpeculator._sample_draft(
         runner, hidden, torch.zeros(1), torch.zeros(1), torch.zeros(1), None

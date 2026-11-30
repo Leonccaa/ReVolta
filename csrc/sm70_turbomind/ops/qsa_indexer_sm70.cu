@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 // Reuse each compressed key across a single request's speculative queries.
 #include <algorithm>
+#include <cstdint>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAException.h>
@@ -122,11 +123,32 @@ __global__ void mqa_multiquery(const half* q, const half* cache,
   }
 }
 
+// INT8 index rows are [128 x int8 code][FP32 scale at byte 128], 4 B aligned.
+// Restore eight codes as FP16(code * scale), the same rounding as the
+// reference dequantization, so the HMMA consumes the reference FP16 keys.
+__device__ __forceinline__ uint4 load_key8(const half* row, int offset) {
+  return __ldg(reinterpret_cast<const uint4*>(row + offset));
+}
+
+__device__ __forceinline__ uint4 load_key8(const int8_t* row, int offset) {
+  const auto* words = reinterpret_cast<const uint32_t*>(row) + offset / 4;
+  const uint32_t w[2] = {__ldg(words), __ldg(words + 1)};
+  const float scale = __ldg(reinterpret_cast<const float*>(row + 128));
+  uint4 out;
+  half* h = reinterpret_cast<half*>(&out);
+#pragma unroll
+  for (int i = 0; i < 8; ++i)
+    h[i] = __float2half_rn(__fmul_rn(
+        static_cast<float>(static_cast<int8_t>(w[i / 4] >> (8 * (i % 4)))),
+        scale));
+  return out;
+}
+
 // Request-major scoring adapted from the 1Cat SM70 indexer. The existing
 // query-start offsets are already pointer-stable graph inputs.
-template <typename Position>
+template <typename Position, typename Cache>
 __global__ void mqa_batched_decode(
-    const half* __restrict__ q, const half* __restrict__ cache,
+    const half* __restrict__ q, const Cache* __restrict__ cache,
     const int* __restrict__ table, const int* __restrict__ starts,
     const Position* __restrict__ positions, const int* __restrict__ lengths,
     float* __restrict__ scores, int* __restrict__ visible, int rows,
@@ -180,15 +202,14 @@ __global__ void mqa_batched_decode(
   auto load_keys = [&](int tile, uint4(&key)[4]) {
     const int col = tile * 32 + warp * 8 + key_sub;
     const int page = page_at(col);
-    const half* src =
+    const Cache* src =
         page >= 0 && page < pages
             ? cache + static_cast<int64_t>(page) * sc0 + (col % page_size) * sc1
             : nullptr;
 #pragma unroll
     for (int i = 0; i < 4; ++i)
-      key[i] = src ? __ldg(reinterpret_cast<const uint4*>(
-                         src + (i * 4 + vec_sub) * 8))
-                   : make_uint4(0, 0, 0, 0);
+      key[i] =
+          src ? load_key8(src, (i * 4 + vec_sub) * 8) : make_uint4(0, 0, 0, 0);
   };
 
   const int qhead = quad * 8 + r;
@@ -307,7 +328,7 @@ void mqa_out(torch::Tensor scores, torch::Tensor visible, torch::Tensor q,
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
-template <typename Position>
+template <typename Position, typename Cache>
 void launch_batched_decode(torch::Tensor scores, torch::Tensor visible,
                            torch::Tensor q, torch::Tensor cache,
                            torch::Tensor table, torch::Tensor starts,
@@ -316,10 +337,10 @@ void launch_batched_decode(torch::Tensor scores, torch::Tensor visible,
   const int nreq = table.size(0), columns = scores.size(1);
   const dim3 grid(std::min((columns + 31) / 32, std::max(16, 400 / nreq)),
                   nreq);
-  mqa_batched_decode<Position>
+  mqa_batched_decode<Position, Cache>
       <<<grid, 128, 0, at::cuda::getCurrentCUDAStream()>>>(
           reinterpret_cast<const half*>(q.data_ptr()),
-          reinterpret_cast<const half*>(cache.data_ptr()),
+          reinterpret_cast<const Cache*>(cache.data_ptr()),
           table.data_ptr<int>(), starts.data_ptr<int>(),
           positions.data_ptr<Position>(), lengths.data_ptr<int>(),
           scores.data_ptr<float>(), visible.data_ptr<int>(), q.size(0), columns,
@@ -339,16 +360,20 @@ void mqa_batched_decode_out(torch::Tensor scores, torch::Tensor visible,
                   rows <= 64 && q.size(1) == 4 && q.size(2) == 128 &&
                   table.dim() == 2 && nreq >= 2 && nreq <= 32,
               "Batched MQA requires FP16 M<=64/H4/D128 and 2..32 requests");
-  TORCH_CHECK(cache.dim() == 4 && cache.size(2) == 1 && cache.size(3) == 128 &&
-                  cache.scalar_type() == at::kHalf && q.stride(2) == 1 &&
-                  cache.stride(3) == 1 && q.stride(0) % 8 == 0 &&
-                  q.stride(1) % 8 == 0 && cache.stride(0) % 8 == 0 &&
-                  cache.stride(1) % 8 == 0 &&
-                  (reinterpret_cast<uintptr_t>(q.data_ptr()) |
-                   reinterpret_cast<uintptr_t>(cache.data_ptr())) %
-                          16 ==
-                      0,
-              "Batched MQA requires an aligned FP16 query and cache");
+  // FP16 keys need 16 B vectors; INT8 rows (D=128 plus a trailing FP32
+  // scale, 132 B) are read as 4 B words.
+  const bool int8 = cache.scalar_type() == at::kChar;
+  const int key_align = int8 ? 4 : 8, ptr_align = int8 ? 4 : 16;
+  TORCH_CHECK(
+      cache.dim() == 4 && cache.size(2) == 1 &&
+          cache.size(3) == (int8 ? 132 : 128) &&
+          (int8 || cache.scalar_type() == at::kHalf) && q.stride(2) == 1 &&
+          cache.stride(3) == 1 && q.stride(0) % 8 == 0 &&
+          q.stride(1) % 8 == 0 && cache.stride(0) % key_align == 0 &&
+          cache.stride(1) % key_align == 0 &&
+          reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0 &&
+          reinterpret_cast<uintptr_t>(cache.data_ptr()) % ptr_align == 0,
+      "Batched MQA requires an aligned query and FP16 or INT8 cache");
   for (const auto& t : {starts, lengths, visible})
     TORCH_CHECK(t.device() == q.device() && t.scalar_type() == at::kInt &&
                     t.is_contiguous(),
@@ -370,12 +395,13 @@ void mqa_batched_decode_out(torch::Tensor scores, torch::Tensor visible,
   const auto* props = at::cuda::getCurrentDeviceProperties();
   TORCH_CHECK(props->major == 7 && props->minor == 0, "SM70 required");
   if (!scores.size(1)) return;
-  if (positions.scalar_type() == at::kLong)
-    launch_batched_decode<int64_t>(scores, visible, q, cache, table, starts,
-                                   positions, lengths, divisor, compress);
-  else
-    launch_batched_decode<int32_t>(scores, visible, q, cache, table, starts,
-                                   positions, lengths, divisor, compress);
+  const bool wide = positions.scalar_type() == at::kLong;
+  auto* launch = int8 ? (wide ? &launch_batched_decode<int64_t, int8_t>
+                              : &launch_batched_decode<int32_t, int8_t>)
+                      : (wide ? &launch_batched_decode<int64_t, half>
+                              : &launch_batched_decode<int32_t, half>);
+  launch(scores, visible, q, cache, table, starts, positions, lengths, divisor,
+         compress);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 }  // namespace

@@ -673,7 +673,7 @@ class KernelConfig:
     """Use native fused scoring and exact Top-512 for replicated SM70 QSA
     decode and verification batches."""
 
-    sm70_qsa_paged_fp16_h12: bool = False
+    sm70_qsa_paged_fp16_h12: bool = True
     """Use the native FP16 paged QSA reader for eligible TP4/DCP2 target
     decode on SM70, including the hot pool of host main K/V. Its reduction
     and probability rounding differ."""
@@ -836,7 +836,6 @@ class KernelConfig:
                 for name in (
                     "sm70_hc_ll_async",
                     "sm70_sparse_target_sampling",
-                    "sm70_qsa_paged_fp16_h12",
                 )
                 if name in raw
             )

@@ -1951,7 +1951,10 @@ def test_cacheable_misalignment_still_rejected(monkeypatch):
 
 
 @pytest.mark.parametrize("blocked_group", [0, 2])
-def test_grouped_deferred_store_preserves_scheduler_retry(blocked_group):
+def test_grouped_store_retries_only_the_blocked_group(blocked_group):
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+        OffloadingWorkerMetadata,
+    )
     from vllm.v1.kv_offload.base import make_offload_key
     from vllm.v1.kv_offload.cpu.manager import (
         CPUOffloadingManager,
@@ -1971,13 +1974,36 @@ def test_grouped_deferred_store_preserves_scheduler_retry(blocked_group):
         scheduled_new_reqs=[SimpleNamespace(req_id=req.request_id, block_ids=None)],
         num_scheduled_tokens={req.request_id: 16},
     )
-    assert scheduler._build_store_jobs(output) == {}
-    assert all(s.next_stored_block_idx == 0 for s in state.group_states)
+    [(job_id, job)] = scheduler._build_store_jobs(output).items()
+    accepted_group = 2 - blocked_group
+    src, _ = job.transfer_spec
+    assert src.block_ids.tolist() == [11 if accepted_group == 0 else 21]
+    assert src.group_sizes == [int(g == accepted_group) for g in range(3)]
+    assert state.group_states[accepted_group].next_stored_block_idx == 1
+    assert state.group_states[blocked_group].next_stored_block_idx == 0
+    scheduler.update_connector_output(
+        SimpleNamespace(
+            kv_connector_worker_meta=OffloadingWorkerMetadata(
+                completed_jobs={job_id: 1}
+            )
+        )
+    )
+
     manager.complete_load([pinned], ctx)
+    req.num_computed_tokens = 16
+    req.num_tokens = 17
+    output = _empty_store_output(
+        scheduled_cached_reqs=SimpleNamespace(
+            req_ids=[req.request_id],
+            new_block_ids=[([12], [32], [22])],
+            resumed_req_ids=set(),
+        ),
+        num_scheduled_tokens={req.request_id: 1},
+    )
     [job] = scheduler._build_store_jobs(output).values()
     src, _ = job.transfer_spec
-    assert src.block_ids.tolist() == [11, 21]
-    assert src.group_sizes == [1, 0, 1]
+    assert src.block_ids.tolist() == [11 if blocked_group == 0 else 21]
+    assert src.group_sizes == [int(g == blocked_group) for g in range(3)]
     assert [state.group_states[g].next_stored_block_idx for g in (0, 2)] == [1, 1]
 
 

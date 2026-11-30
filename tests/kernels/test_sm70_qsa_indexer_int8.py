@@ -12,11 +12,11 @@ import torch
 
 from vllm import _custom_ops as ops
 from vllm.models.qwen4_exp.nvidia.ops.qsa_shared_key import (
-    INT8_ROW_BYTES,
-    _int8_cache_aligned,
     maybe_batched_decode_scores,
     shared_key_reason,
 )
+
+INT8_ROW_BYTES = 132
 
 sm70 = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0),
@@ -42,26 +42,16 @@ def quantize_rows(keys: torch.Tensor, page_bytes: int | None = None):
     return cache, reference
 
 
-def test_int8_row_alignment_admission():
-    cache, _ = quantize_rows(torch.randn(3, 16, 1, 128), page_bytes=16 * 132 + 4)
-    assert _int8_cache_aligned(cache)
-    shifted = cache.as_strided(cache.shape, cache.stride(), 2)
-    assert not _int8_cache_aligned(shifted)
-
-
 @sm70
 @pytest.mark.parametrize("rows", [2, 8, 40])
-@pytest.mark.parametrize("strided_q", [False, True])
 @pytest.mark.parametrize("position_dtype", [torch.int32, torch.int64])
-def test_run_batch_and_topk_int8_match_dequantized_fp16(
-    rows, strided_q, position_dtype
-):
+def test_run_batch_and_topk_int8_match_dequantized_fp16(rows, position_dtype):
     torch.manual_seed(1301 + rows)
-    dev, width, page = "cuda", 4096, 204
+    # Rows=40 scores past 400 CTAs x 32 columns, so each CTA prefetches its
+    # next INT8 key tile.
+    dev, width, page = "cuda", 16384 if rows == 40 else 4096, 204
     pages = (width + page - 1) // page
-    q = torch.randn(rows, 4, 256 if strided_q else 128, device=dev).half()
-    if strided_q:
-        q = q[..., ::2]  # Strided query keeps the INT8 key tile path.
+    q = torch.randn(rows, 4, 128, device=dev).half()
     keys = torch.randn(pages, page, 1, 128, device=dev)
     keys[1, 3].zero_()  # All-zero rows restore to zero.
     # A Host KV-style padded page stride: a multiple of 4 B, not of 8 B.
@@ -92,14 +82,18 @@ def test_run_batch_and_topk_int8_match_dequantized_fp16(
         ops.sm70_qsa_indexer_run_topk(out, scores, visible, *ws, q, key_cache, *meta)
         return out, scores, visible
 
-    actual, actual_visible = score(cache)
-    expected, expected_visible = score(reference)
-    assert torch.equal(actual_visible, expected_visible)
-    for row in range(rows):
-        n = int(expected_visible[row])
-        assert torch.equal(actual[row, :n], expected[row, :n])
-    for got, want in zip(topk(cache), topk(reference)):
-        assert torch.equal(got, want)
+    def assert_same(got, want):
+        # Scores are only written in each row's visible prefix.
+        (got_scores, got_visible), (want_scores, want_visible) = got, want
+        assert torch.equal(got_visible, want_visible)
+        for row in range(rows):
+            n = int(want_visible[row])
+            assert torch.equal(got_scores[row, :n], want_scores[row, :n])
+
+    assert_same(score(cache), score(reference))
+    got, want = topk(cache), topk(reference)
+    assert torch.equal(got[0], want[0])
+    assert_same(got[1:], want[1:])
 
 
 @sm70

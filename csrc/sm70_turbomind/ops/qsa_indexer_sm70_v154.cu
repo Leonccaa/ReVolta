@@ -142,15 +142,16 @@ __global__ void mqa_multiquery(
 
   table += static_cast<int64_t>(req) * st0;
   const int qhead = quad * 8 + r;
-  // INT8 rows are always read through the key tile; the host checks their
-  // 4 B alignment. Only the query layout selects its vector or strided load.
+  // INT8 rows always take the aligned path; the host checks the query and
+  // the 4 B row alignment.
   constexpr bool kInt8 = std::is_same<Cache, int8_t>::value;
-  const bool q_aligned = sq2 == 1 && sq0 % 8 == 0 && sq1 % 8 == 0 &&
-                         reinterpret_cast<uintptr_t>(q) % 16 == 0;
   const bool fast_aligned =
-      q_aligned && (kInt8 || (sc3 == 1 && sc0 % 8 == 0 && sc1 % 8 == 0 &&
-                              reinterpret_cast<uintptr_t>(cache) % 16 == 0));
-  const bool key_tile = kInt8 || fast_aligned;
+      kInt8 ||
+      (sc3 == 1 && sq2 == 1 && sc0 % 8 == 0 && sc1 % 8 == 0 && sq0 % 8 == 0 &&
+       sq1 % 8 == 0 &&
+       (reinterpret_cast<uintptr_t>(q) | reinterpret_cast<uintptr_t>(cache)) %
+               16 ==
+           0);
 
   __shared__ __align__(16) half s_q[32][136];
   __shared__ __align__(16) half s_k[4][8][136];
@@ -193,7 +194,7 @@ __global__ void mqa_multiquery(
   };
 
   uint4 kv[4];
-  if (key_tile) {
+  if (fast_aligned) {
     load_tile_keys(blockIdx.x, kv);
   }
 
@@ -209,7 +210,7 @@ __global__ void mqa_multiquery(
 
     uint4 kv_next[4];
     const int next_blk_x = blk_x + gridDim.x;
-    if (key_tile) {
+    if (fast_aligned) {
 #pragma unroll
       for (int p4 = 0; p4 < 4; ++p4) {
         *reinterpret_cast<uint4*>(&s_k[warp][key_sub][(p4 * 4 + vec_sub) * 8]) =
@@ -232,11 +233,9 @@ __global__ void mqa_multiquery(
         half* bv = reinterpret_cast<half*>(&b);
         half* lv = reinterpret_cast<half*>(&lo);
         half* hv = reinterpret_cast<half*>(&hi);
-        if (key_tile) {
+        if (fast_aligned) {
           a = *reinterpret_cast<const uint4*>(&s_k[warp][r][g * 16]);
           b = *reinterpret_cast<const uint4*>(&s_k[warp][r][g * 16 + 8]);
-        }
-        if (fast_aligned) {
           if (count <= 8) {
             if (qrow < tm) {
               lo = *reinterpret_cast<const uint4*>(&s_q[qhead][g * 16]);
@@ -251,7 +250,7 @@ __global__ void mqa_multiquery(
 #pragma unroll
           for (int j = 0; j < 8; ++j) {
             if constexpr (!kInt8) {
-              if (!key_tile && key_valid) {
+              if (key_valid) {
                 const half* k =
                     cache + static_cast<int64_t>(page) * sc0 + col_po * sc1;
                 av[j] = k[(g * 16 + j) * sc3];
@@ -293,7 +292,7 @@ __global__ void mqa_multiquery(
       }
     }  // row tile
 
-    if (key_tile && next_blk_x * 32 < end) {
+    if (fast_aligned && next_blk_x * 32 < end) {
       __syncwarp();
 #pragma unroll
       for (int p4 = 0; p4 < 4; ++p4) kv[p4] = kv_next[p4];
@@ -952,14 +951,17 @@ void validate_mqa_inputs(const torch::Tensor& scores,
                   table.size(0) <= 65535,
               "Shared-key MQA requires FP16 M1..64/H4/D128");
   const int m = q.size(0);
-  // FP16 keys use D=128; INT8 rows add a trailing FP32 scale (132 B).
+  // FP16 keys use D=128; INT8 rows add a trailing FP32 scale (132 B) and
+  // always use the aligned path, so they also need a 16 B aligned query.
   const bool fp16_cache =
       cache.scalar_type() == at::kHalf && cache.size(3) == 128;
   const bool int8_cache =
       cache.scalar_type() == at::kChar && cache.size(3) == 132 &&
       cache.stride(3) == 1 && cache.stride(0) % 4 == 0 &&
       cache.stride(1) % 4 == 0 &&
-      reinterpret_cast<uintptr_t>(cache.data_ptr()) % 4 == 0;
+      reinterpret_cast<uintptr_t>(cache.data_ptr()) % 4 == 0 &&
+      q.stride(2) == 1 && q.stride(0) % 8 == 0 && q.stride(1) % 8 == 0 &&
+      reinterpret_cast<uintptr_t>(q.data_ptr()) % 16 == 0;
   TORCH_CHECK(
       cache.dim() == 4 && cache.size(2) == 1 && (fp16_cache || int8_cache) &&
           scores.scalar_type() == at::kFloat && scores.is_contiguous() &&

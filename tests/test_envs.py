@@ -331,6 +331,14 @@ def test_flash_v100_dflash2_grouped_layout_envs(
         assert environment_variables[name]() is False
 
 
+def test_qwen_reasoning_eos_mask_defaults_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    name = "VLLM_QWEN_REASONING_EOS_MASK"
+    monkeypatch.delenv(name, raising=False)
+    assert environment_variables[name]() is True
+    monkeypatch.setenv(name, "0")
+    assert environment_variables[name]() is False
+
+
 class TestEnvWithChoices:
     """Test cases for env_with_choices function."""
 

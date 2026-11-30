@@ -367,7 +367,7 @@ def test_bounded_turnover_reset_and_failed_stores(grouped):
     assert not index.records and not index.owners
 
 
-def test_grouped_reservation_rollback_cleans_index_after_capacity_eviction():
+def test_partial_grouped_store_updates_index_after_capacity_eviction():
     scheduler, pools = make(grouped=True, capacity=2)
     req = _request("old", PROMPT)
     scheduler.on_new_request(req)
@@ -386,9 +386,13 @@ def test_grouped_reservation_rollback_cleans_index_after_capacity_eviction():
     offered = (
         rs.group_states[FULL].offload_keys[:2] + rs.group_states[MAMBA].offload_keys[:2]
     )
-    assert scheduler._prepare_store(offered, rs) is None
+    out = scheduler._prepare_store(offered, rs)
+    assert out.keys_to_store == offered[:2]
+    assert out.keys_to_retry == offered[2:]
+    scheduler.manager.complete_store(out.keys_to_store, CTX)
     index = scheduler._dependency_index
-    assert not (set(offered) & index.records.keys())
+    assert set(out.keys_to_store) <= index.records.keys()
+    assert index.records.keys().isdisjoint(out.keys_to_retry)
     assert index.records.keys() == {k for p in pools for k in p.resident_keys()}
     assert pools[FULL].num_evicted_blocks == 2
     pools[MAMBA].complete_load([g[MAMBA][1]], CTX)

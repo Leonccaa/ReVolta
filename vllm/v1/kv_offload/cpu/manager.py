@@ -472,25 +472,26 @@ class GroupedCPUOffloadingManager(OffloadingManager):
     ) -> PrepareStoreOutput | None:
         block_ids: dict[OffloadKey, int] = {}
         evicted_keys: list[OffloadKey] = []
+        keys_to_retry: list[OffloadKey] = []
         for group_idx, group_keys in self._partition(keys).items():
             output = self.managers[group_idx].prepare_store(group_keys, req_context)
             if output is None:
-                # The scheduler advances every group's store cursor on success.
-                # Release only this call's new reservations so all groups retry.
-                # Already performed evictions are not undone; pre-existing
-                # in-flight stores must not be cancelled.
-                self.complete_store(list(block_ids), req_context, success=False)
-                return None
+                keys_to_retry.extend(group_keys)
+                continue
             assert isinstance(output.store_spec, CPULoadStoreSpec)
             block_ids.update(
                 zip(output.keys_to_store, map(int, output.store_spec.block_ids))
             )
             evicted_keys.extend(output.evicted_keys)
+        # Preserve the full-rejection result, including single-key handoffs.
+        if len(keys_to_retry) == len(keys):
+            return None
         stored = [key for key in keys if key in block_ids]
         return PrepareStoreOutput(
             keys_to_store=stored,
             store_spec=CPULoadStoreSpec([block_ids[key] for key in stored]),
             evicted_keys=evicted_keys,
+            keys_to_retry=keys_to_retry,
         )
 
     def complete_store(

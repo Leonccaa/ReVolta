@@ -96,7 +96,7 @@ def native(monkeypatch):
     monkeypatch.setattr(
         torch.ops._C, "qwen38_mtp_local_top1_sm70_out", top1, raising=False
     )
-    monkeypatch.setattr(sm70_mtp_head, "prepare_channel_int8_qpn8_weight", prepare)
+    monkeypatch.setattr(sm70_mtp_head, "prepare_mtp_draft_qpn8_weight", prepare)
     monkeypatch.setattr(sm70_mtp_head._sm70_ops, "fp8_qpn8_gemm_sm70_out", gemm)
     return calls
 

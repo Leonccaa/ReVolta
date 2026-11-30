@@ -156,7 +156,7 @@ def test_prepare_and_dispatch_draft_gate_up(monkeypatch):
         SimpleNamespace(is_device_capability=lambda cap: cap == 70),
     )
     monkeypatch.setattr(
-        draft_qpn8, "prepare_channel_int8_qpn8_weight", lambda _: (codes, scales)
+        draft_qpn8, "prepare_mtp_draft_qpn8_weight", lambda _: (codes, scales)
     )
     monkeypatch.setattr(online_qpn8.envs, "VLLM_SM70_QWEN4_EXP_ONLINE_QPN8", False)
     workspace_requests: list[torch.Tensor] = []

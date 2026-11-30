@@ -102,6 +102,15 @@ When all hold, it sets the following. Explicit values take precedence.
 
 These kernels change the reduction order, so floating-point rounding and near-tie token choices can differ from the standard verifier. To keep the standard verifier, set the three variables to `0`, `0` and `40` and add `"sm70_gdn_input_v154": false` to `--kernel-config`.
 
+For Flash-Next on SM70 under Model Runner V2, `"sm70_hc_down_fixed_order": true` in `--kernel-config` computes the HyperConnection down projection of prefill rows with a fixed-order two-segment FP32 kernel ([#403](https://github.com/Leonccaa/ReVolta/pull/403)). It is off by default. The default path uses cuBLAS, which picks its split-K from the number of rows in the batch, so the same row can round differently when `--max-num-batched-tokens` or the chunk boundaries change. Turn the option on only if you need retrieval results that do not change with the chunk size. The fixed-order kernel gives every row the same result at any row count and chunk offset (zero differing bits in the PR's single-GPU operator check). It does not improve accuracy against an FP64 reference: 99.2–99.3% correctly rounded, against 99.2–99.6% for cuBLAS. It applies only to batches that contain prefill rows, and those batches run without piecewise CUDA graph replay. On one GPU the kernel was slower than cuBLAS at 1024 rows and below, and faster from 1600 rows up. Measured on PCIe 4×V100, option on against off:
+
+| Setup | Cold prefill 1K / 32K | Mixed batch, two long decodes | 4 concurrent requests |
+| --- | --- | --- | --- |
+| NVFP4, MTP5, Host INT8 KV | +7.3% / +3.4% time | −6.4% / −3.5% tok/s | −5.7% tok/s overall |
+| AWQ, DFlash2, GPU KV | +6.1% / +5.1% time | −3.6% / −5.0% tok/s | unchanged, within 4% noise |
+
+Both setups got slower in prefill and in mixed batches, which is why the option stays off. NVLink was not measured.
+
 ## Launch options
 
 All options in this section are deployment scope.

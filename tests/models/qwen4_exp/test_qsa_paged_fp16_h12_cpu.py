@@ -297,7 +297,7 @@ def test_qsa_h12_admission(monkeypatch, placement, dtype):
     # Both supported readers admit GPU and host main K/V.
     fp16 = dtype in ("float16", "auto")
     assert admitted() == (dtype == "int8" or fp16)
-    # Each instance has its own switch, default off.
+    # Each instance has its own switch.
     assert not admitted(int8=False, fp16=False)
     assert not admitted(int8=dtype != "int8", fp16=dtype == "int8")
     assert not any(
@@ -310,6 +310,19 @@ def test_qsa_h12_admission(monkeypatch, placement, dtype):
         qsa, "current_platform", SimpleNamespace(is_device_capability=(75).__eq__)
     )
     assert not admitted()
+
+
+def test_qsa_fp16_h12_default_and_fallback(monkeypatch):
+    monkeypatch.setattr(
+        qsa, "current_platform", SimpleNamespace(is_device_capability=(70).__eq__)
+    )
+    config = _h12_config("host", int8=False, fp16=True)
+    config.kernel_config = KernelConfig()
+    assert config.kernel_config.sm70_qsa_paged_fp16_h12 is True
+    assert qsa._sm70_qsa_paged_h12_admitted(config, "float16", True, 4, (6, 1, 256))
+    assert not qsa._sm70_qsa_paged_h12_admitted(config, "float16", True, 2, (6, 1, 256))
+    config.kernel_config.sm70_qsa_paged_fp16_h12 = False
+    assert not qsa._sm70_qsa_paged_h12_admitted(config, "float16", True, 4, (6, 1, 256))
 
 
 def h12_late_scale(q, k, v, sk, sv, valid):
@@ -348,7 +361,6 @@ def h12_late_scale(q, k, v, sk, sv, valid):
 
 
 def test_qsa_h12_workspace_survives_capture_lock(monkeypatch):
-    assert not KernelConfig().sm70_qsa_paged_fp16_h12
     default = KernelConfig()
     assert not default.sm70_qsa_paged_int8_h12
     assert (

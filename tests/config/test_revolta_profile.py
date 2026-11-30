@@ -1410,7 +1410,7 @@ def test_engineargs_nvlink_profile(
     assert config.parallel_config.enable_hc_sp is enabled
     assert kernel.sm70_hc_ll_async is enabled
     assert kernel.sm70_qsa_paged_fp16_h6 is enabled
-    assert kernel.sm70_qsa_paged_fp16_h12 is enabled
+    assert kernel.sm70_qsa_paged_fp16_h12 is (case != "explicit")
     assert kernel.sm70_sparse_target_sampling == (
         "device_top64"
         if case in ("nvlink", "deferred")
@@ -1434,10 +1434,10 @@ def test_engineargs_nvlink_profile(
         for name in (
             "enable_hc_sp",
             "sm70_hc_ll_async",
-            "sm70_qsa_paged_fp16_h12",
             "sm70_sparse_target_sampling",
         ):
             assert audit["config_values"][name]["source"] == source
+        assert "sm70_qsa_paged_fp16_h12" not in audit["config_values"]
     elif case in ("pcie", "denied"):
         assert audit["config_values"] == {
             "sm70_qsa_paged_int8_h12": {"value": False, "source": "upstream_default"}

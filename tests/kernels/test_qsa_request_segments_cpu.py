@@ -20,6 +20,11 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
+from vllm.models.qwen4_exp.common.qsa_index_codec import (
+    decode_qsa_index_int8,
+    encode_qsa_index_int8,
+)
+from vllm.models.qwen4_exp.nvidia.ops.qsa_index_codec import load_index_int8_scale
 from vllm.triton_utils import tl, triton
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -45,7 +50,11 @@ def paged_kernel():
         for x in tree.body
         if isinstance(x, ast.FunctionDef) and x.name == "_qsa_mqa_paged_kernel"
     )
-    namespace = {"tl": tl, "triton": triton}
+    namespace = {
+        "tl": tl,
+        "triton": triton,
+        "load_index_int8_scale": load_index_int8_scale,
+    }
     exec(compile(ast.Module(body=[fn], type_ignores=[]), str(path), "exec"), namespace)
     return namespace[fn.name]
 
@@ -211,6 +220,25 @@ class RequestSegmentTests(unittest.TestCase):
         self.assertTrue(torch.equal(ws.descriptors, expected))
         self.assertTrue(torch.equal(owners, torch.ones_like(owners)))
         return ws
+
+    def test_int8_paged_and_segment_readers(self):
+        x = inputs((3, 4), page=17, columns=67, normal=True)
+        encoded = encode_qsa_index_int8(x[1])
+        pages, rows, _, width = encoded.shape
+        storage = torch.empty((pages, rows * width + 16), dtype=torch.int8)
+        x[1] = storage.as_strided(encoded.shape, (storage.stride(0), width, width, 1))
+        x[1].copy_(encoded)
+        ref = x.copy()
+        ref[1] = decode_qsa_index_int8(encoded)
+        expected, expected_visible = launch_baseline(self.baseline, ref, 67)
+        paged, paged_visible = launch_baseline(self.baseline, x, 67)
+        segment, segment_visible = self.mod.qsa_mqa_request_segments(
+            *x, 4, self.mod.SegmentWorkspace.allocate(x[0], 67)
+        )
+        live = torch.arange(67)[None, :] < expected_visible[:, None]
+        for scores, visible in ((paged, paged_visible), (segment, segment_visible)):
+            torch.testing.assert_close(visible, expected_visible, rtol=0, atol=0)
+            torch.testing.assert_close(scores[live], expected[live], rtol=0, atol=0)
 
     def test_ragged_split_and_layouts(self):
         for widths in ((8,), (4, 4, 4, 4), (5, 5, 5, 5), (17, 3), (1, 1, 1)):

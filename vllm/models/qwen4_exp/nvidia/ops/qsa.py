@@ -33,7 +33,7 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.v1.attention.kv_codecs import FP8_E4M3_PER_TOKEN_HEAD, INT8, resolve_kv_codec
 
-from .qsa_index_codec import store_index_int8_row
+from .qsa_index_codec import load_index_int8_scale, store_index_int8_row
 from .qsa_request_segments import (
     qsa_mqa_request_segments_paged,
     request_segments_unsupported,
@@ -287,15 +287,20 @@ def _qsa_mqa_paged_kernel(
         page_valid = live & (physical_page >= 0) & (physical_page < num_pages)
         # physical_page * block stride can overflow int32 for large caches.
         safe_physical_page = tl.maximum(physical_page, 0).to(tl.int64)
-        keys = tl.load(
+        key_rows = (
             k_cache_ptr
-            + safe_physical_page[:, None] * stride_cache_block
-            + page_offset[:, None] * stride_cache_token
-            + dims[None, :] * stride_cache_dim,
+            + safe_physical_page * stride_cache_block
+            + page_offset * stride_cache_token
+        )
+        keys = tl.load(
+            key_rows[:, None] + dims[None, :] * stride_cache_dim,
             mask=page_valid[:, None] & (dims[None, :] < HEAD_DIM),
             other=0.0,
             eviction_policy="evict_first",
         )
+        if k_cache_ptr.dtype.element_ty == tl.int8:
+            scale = load_index_int8_scale(key_rows, page_valid)
+            keys = (keys.to(tl.float32) * scale[:, None]).to(query.dtype)
         scores = tl.dot(keys, query, out_dtype=tl.float32)
         scores = tl.where(heads[None, :] < NUM_HEADS, tl.maximum(scores, 0.0), 0.0)
         if ORDERED_HEAD_SUM:
@@ -1278,7 +1283,8 @@ def qsa_mqa_paged(
         raise RuntimeError("paged QSA scoring requires CUDA and Triton")
     if k_cache.ndim != 4 or k_cache.shape[2] != 1:
         raise ValueError("QSA cache must be [pages, page_size, 1, head_dim]")
-    if k_cache.shape[3] != q.shape[2]:
+    width = k_cache.shape[3] - (4 if k_cache.dtype == torch.int8 else 0)
+    if width != q.shape[2]:
         raise ValueError("QSA query and cache dimensions must match")
     if page_table.ndim != 2:
         raise ValueError("QSA page table must be two-dimensional")

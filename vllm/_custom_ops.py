@@ -4919,6 +4919,20 @@ def sm70_hc_ll_allreduce_combine_norm_out(
     )
 
 
+def supports_sm70_hc_down_sk2() -> bool:
+    return hasattr(torch.ops._C, "sm70_hc_down_sk2_silu_out")
+
+
+def sm70_hc_down_sk2_silu_out(
+    lora: torch.Tensor,
+    inj: torch.Tensor,
+    x: torch.Tensor,
+    full_down: torch.Tensor,
+    partial_f32: torch.Tensor,
+) -> None:
+    torch.ops._C.sm70_hc_down_sk2_silu_out(lora, inj, x, full_down, partial_f32)
+
+
 def sm70_hc_ll_down_out(
     x: torch.Tensor,
     wd: torch.Tensor,

@@ -616,18 +616,7 @@ def apply_revolta_nvlink_kernel_profile(
     spec = config.speculative_config
     assert spec is not None
     kernel = config.kernel_config
-    kv_dtype = config.cache_config.cache_dtype
-    dcp2 = config.parallel_config.decode_context_parallel_size == 2
-    host = kernel.long_context_kv
-    fp16_target = kv_dtype in ("auto", "float16")
-    defaults: dict[str, Any] = {
-        "sm70_hc_ll_async": True,
-        "sm70_qsa_paged_fp16_h12": (
-            dcp2
-            and fp16_target
-            and (not host.enabled or host.main_kv_placement == "gpu")
-        ),
-    }
+    defaults: dict[str, Any] = {"sm70_hc_ll_async": True}
     if spec.method == "mtp":
         defaults["sm70_sparse_target_sampling"] = "device_top64"
 

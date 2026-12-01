@@ -5,8 +5,15 @@
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from vllm.v1.attention.kv_cache_view import align_up
 from vllm.v1.kv_cache_interface import KVCacheConfig, UniformTypeKVCacheSpecs
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
+
+
+def host_worker_page_bytes(main_and_index_bytes: int, component_bytes: int) -> int:
+    # Each rank starts with main K/V, whose planar views require 16-byte
+    # alignment. Pad the frame tail, not the logical index payloads.
+    return align_up(max(main_and_index_bytes, component_bytes), 16)
 
 
 @dataclass(frozen=True)
@@ -20,7 +27,9 @@ class HostRegionLayout:
 
     @property
     def worker_bytes(self) -> int:
-        return max(self.main_bytes + sum(self.index_bytes), self.component_bytes)
+        return host_worker_page_bytes(
+            self.main_bytes + sum(self.index_bytes), self.component_bytes
+        )
 
     def open(self, rank: int | None) -> SharedOffloadRegion:
         return SharedOffloadRegion(
@@ -73,7 +82,9 @@ def host_region_layout(config: KVCacheConfig, instance_id: str) -> HostRegionLay
         if name not in names
     )
     component_bytes = plan.geometry.host_component_bytes_per_block
-    worker_bytes = max(config.host_kv_page_size_bytes + sum(sizes), component_bytes)
+    worker_bytes = host_worker_page_bytes(
+        config.host_kv_page_size_bytes + sum(sizes), component_bytes
+    )
     num_pages = plan.host_pool_bytes // (worker_bytes * plan.geometry.num_workers)
     if num_pages < 2:
         raise ValueError("Host pool needs ZERO_PAGE and at least one data page")

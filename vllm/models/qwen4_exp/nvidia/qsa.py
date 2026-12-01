@@ -448,8 +448,8 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         passed to the sparse kernel: the remapped IDs are not positions, and
         the selection is already causal (the remap also drops columns at or
         past each request's length). Under DCP2, small uniform decode steps
-        read the planar INT8 hot pool with the native H12 reader when the
-        layer admits it, like the GPU arm.
+        read the FP16 or planar INT8 hot pool with the native H12 reader
+        when the layer admits it, like the GPU arm.
 
         With ``prefill_gather="union"`` a mixed step (more query rows than a
         decode step) instead fills the union of its selections into the hot
@@ -966,7 +966,7 @@ def _warmup_sm70_qsa_segments(
         if isinstance(layer, Qwen4ExpQSAAttention):
             indexer = layer.indexer
             cache = indexer.compressed_key_cache
-            if cache.dtype != torch.float16 or (
+            if cache.dtype not in (torch.float16, torch.int8) or (
                 indexer.index_n_heads,
                 indexer.index_head_dim,
             ) != (4, 128):
@@ -1014,12 +1014,8 @@ def _sm70_qsa_paged_h12_admitted(
     tp_size: int,
     geometry: tuple[int, int, int],
 ) -> bool:
-    """Admit the native H12 reader for a TP4/DCP2 SM70 target layer.
-
-    Host main K/V uses the INT8 instance on the planar hot pool; FP16 host
-    history keeps the Triton reader."""
+    """Admit the native H12 reader for a TP4/DCP2 SM70 target layer."""
     kernel_config = vllm_config.kernel_config
-    host_kv = kernel_config.long_context_kv
     if kv_cache_dtype == "int8":
         enabled = kernel_config.sm70_qsa_paged_int8_h12 is True
     else:
@@ -1036,11 +1032,6 @@ def _sm70_qsa_paged_h12_admitted(
         and tp_size == 4
         and geometry == (6, 1, 256)
         and vllm_config.model_config.dtype == torch.float16
-        and (
-            not host_kv.enabled
-            or host_kv.main_kv_placement == "gpu"
-            or kv_cache_dtype == "int8"
-        )
         and current_platform.is_device_capability(70)
     )
 
@@ -1049,10 +1040,21 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
     """Merged Qwen full-attention owner with a QSA index side branch."""
 
     supports_dcp = True
+
     # The paged indexer and sparse attention switch launch profiles after 32
     # query rows. Advertise the first row count in the wider profile so the
     # generic MRV2 warmup can compile it before serving traffic.
-    kernel_warmup_prefill_token_counts = (33,)
+    @property
+    def kernel_warmup_prefill_token_counts(self) -> tuple[int, ...]:
+        if (
+            envs.VLLM_SM70_AUX_KERNEL_WARMUP
+            and current_platform.is_device_capability(70)
+            and self.indexer.use_fused_pre_indexer
+        ):
+            # The first larger pre-indexer tile also reaches the single-request
+            # cuBLAS scorer and leaves one row after the grouped page4 reader.
+            return (33, 4097)
+        return (33,)
 
     def __init__(
         self,
@@ -1356,7 +1358,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         if (
             not _SM70_INDEXER_CUBLAS
             or indexer.prefill_tp_group is None
-            or cache.dtype != torch.float16
+            or cache.dtype not in (torch.float16, torch.int8)
             or (indexer.index_n_heads, indexer.index_head_dim) != (4, 128)
             or (indexer.token_topk, indexer.compress_ratio) != (2048, 4)
             or qsa_index_dcp_sharded(vllm_config, cache.prefix, indexer.compress_ratio)

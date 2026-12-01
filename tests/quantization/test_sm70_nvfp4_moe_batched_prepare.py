@@ -113,6 +113,7 @@ def _install_stubs(monkeypatch, calls, *, raw_scale=False, fused_swiglu=False):
             nvfp4, "_get_qwen38_raw_scale_workspace", lambda device: workspace
         )
     method = SimpleNamespace(
+        _checkpoint_format="modelopt",
         moe=SimpleNamespace(has_bias=False),
         _prepare_grouped_decode=lambda layer: None,
         _prepare_raw_grouped_decode=lambda layer: None,

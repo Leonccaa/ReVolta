@@ -189,7 +189,7 @@ function renderDetails(w, life, end) {
   if (detailCard === 'prefill') selected.unshift(['Computed input throughput', `${number(w.computedRate, false)} tok/s`], ['Total input throughput (incl. cached)', `${number(w.inputRate, false)} tok/s`]);
   if (detailCard === 'latency') selected.unshift(['TTFT P50 upper bound', seconds(w.ttftP50)], ['TTFT P95 upper bound (≥10 samples)', seconds(w.ttftP95)]);
   let explanation = ({
-    requests: 'RPM = completed requests × 60 / elapsed seconds. TPM = (input + output tokens) × 60 / elapsed seconds. Completed requests include the engine’s stop, length and abort finish reasons.',
+    requests: 'RPM = completed requests × 60 / elapsed seconds. TPM = (input + output tokens) × 60 / elapsed seconds. Completed requests include every finish reason.',
     decode: 'Now uses the latest two observations (normally 2 seconds). Window throughput uses output-token counter changes / actual elapsed time. Per-request ITL and TPOT are separate latency measurements.',
     prefill: 'Latest reported prefill = new KV tokens / prefill-phase seconds for matching newly completed requests. These histograms are reported at request completion. The value is retained during idle/decode; its age is shown. The window average divides newly computed input tokens by wall time. Total input throughput includes cached input.',
     cache: 'Total cache hit rate = cached input tokens / input tokens = cached input / (total tokens − output tokens). RAM and SSD input shares use all classified prompt tokens as their denominator; they are not conditional lookup hit rates. GPU Hot uses groups, not tokens. These counters have different publication times.',

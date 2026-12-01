@@ -810,8 +810,7 @@ class OffloadingConnectorScheduler:
         )
         output = self.manager.prepare_store(keys, status.req_context)
         if index is not None:
-            # Even a rejected grouped reservation can already have evicted
-            # earlier groups. The observer has cleaned those records.
+            # The observer has already removed capacity evictions from the index.
             index.annotate(
                 keys,
                 [g.offload_keys for g in status.group_states],
@@ -2016,8 +2015,20 @@ class OffloadingConnectorScheduler:
                 logger.warning("Request %s: cannot store blocks", req_id)
                 continue
 
-            # Offered (stored now or already resident): no longer deferred.
+            # Offers are ordered by block position within each group. Stop
+            # each group's cursor at its first rejected block.
+            retry_starts: dict[int, int] = {}
+            for key in store_output.keys_to_retry:
+                group_idx = get_offload_group_idx(key)
+                if group_idx not in retry_starts:
+                    retry_starts[group_idx] = req_status.group_states[
+                        group_idx
+                    ].offload_keys.index(key)
+
+            # Accepted draft offers no longer need to be deferred.
             for group_idx, selected in draft_selected.items():
+                if group_idx in retry_starts:
+                    selected = [b for b in selected if b < retry_starts[group_idx]]
                 deferred = req_status.draft_deferred.get(group_idx)
                 if deferred:
                     deferred.difference_update(selected)
@@ -2028,6 +2039,8 @@ class OffloadingConnectorScheduler:
 
             if not store_output.keys_to_store:
                 req_status.advance_stored_idx(num_offloadable_tokens)
+                for group_idx, start in retry_starts.items():
+                    req_status.group_states[group_idx].next_stored_block_idx = start
                 continue
 
             self._touch(req_status)
@@ -2085,7 +2098,9 @@ class OffloadingConnectorScheduler:
 
                 group_sizes[group_config.group_idx] = num_group_blocks
                 block_indices[group_config.group_idx] = start_gpu_block_idx or 0
-                group_state.next_stored_block_idx = num_blocks
+                group_state.next_stored_block_idx = retry_starts.get(
+                    group_config.group_idx, num_blocks
+                )
 
             src_spec = GPULoadStoreSpec(
                 src_block_ids, group_sizes=group_sizes, block_indices=block_indices

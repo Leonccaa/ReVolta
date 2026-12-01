@@ -158,7 +158,7 @@ def _dequant(packed, scale, global_scale):
 @torch.inference_mode()
 def test_hy4_nvfp4_loader_tp4_cpu(sample, monkeypatch, tp1):
     layer = _load(sample, monkeypatch, tp1, device="cpu")
-    _validate_weight_layout(layer)
+    _validate_weight_layout(layer, checkpoint_format="modelopt")
     _, reference = sample
     for expert in _LOADED_EXPERTS:
         for index, projection in enumerate(("gate_proj", "up_proj")):

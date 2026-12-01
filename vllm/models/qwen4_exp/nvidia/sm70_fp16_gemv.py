@@ -661,7 +661,7 @@ def _qwen38_sm70_fp16_gdn_input(
         and _runtime_ok(x, ba_weight)
     ):
         if envs.VLLM_SM70_QWEN38_GDN_NO_PACK:
-            # Opt-in: no packed copy; 2..48 rows read the original row-major
+            # Opt-in: no packed copy; 2..64 rows read the original row-major
             # weights in one skinny dual GEMM launch (contiguous qkv/z/b/a).
             fused = gdn_input_rowmajor(x, qkvz_weight, ba_weight, use_k4=use_skinny_k4)
             if fused is not None:
@@ -809,7 +809,7 @@ class Qwen38SM70FP16LinearMethod(UnquantizedLinearMethod):
             return  # The PLE-only/meta loader never executes this GPU route.
         use_v154 = getattr(layer, "_sm70_qwen38_gdn_input_v154", False)
         if envs.VLLM_SM70_QWEN38_GDN_NO_PACK and not use_v154:
-            # 2..48 rows read the original weights (skinny dual GEMM).
+            # 2..64 rows read the original weights (skinny dual GEMM).
             logger.info_once("SM70 Qwen3.8 GDN input: packed copy disabled.")
             return
         if not hasattr(torch.ops._C, "qwen38_gdn_input_batch_sm70_out"):

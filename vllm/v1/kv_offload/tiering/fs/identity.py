@@ -322,6 +322,16 @@ def get_revolta_identity(
             draft_identity = {
                 **_fields(speculative, _DRAFT_FIELDS),
             }
+            if (
+                speculative.method == "mtp"
+                and getattr(draft.hf_config, "model_type", None) == "qwen4_exp_mtp"
+            ):
+                # The effective draft projection encoding changes draft KV values.
+                draft_identity["qpn8_encoding"] = (
+                    "fp8-hidden-int8-v1"
+                    if vllm_config.kernel_config.sm70_mtp_draft_qpn8
+                    else "fp16-v1"
+                )
             _check_model(draft)
             _check_loader(
                 getattr(speculative, "draft_load_config", None)

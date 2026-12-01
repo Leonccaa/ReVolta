@@ -2,12 +2,17 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU launch contracts; GPU score and top-k parity is a separate gate."""
 
+import os
 from types import SimpleNamespace as NS
 
 import pytest
 import torch
 
 from vllm.models.qwen4_exp.common import qsa_cache
+from vllm.models.qwen4_exp.common.qsa_index_codec import (
+    decode_qsa_index_int8,
+    encode_qsa_index_int8,
+)
 from vllm.models.qwen4_exp.nvidia.ops import qsa
 
 
@@ -77,3 +82,42 @@ def test_cublas_bound_never_reads_visible_tensor(monkeypatch, split):
             seq_lens_cpu_upper_bound=bounds,
         )
     assert columns == [2048]
+
+
+@pytest.mark.skipif(
+    os.getenv("TRITON_INTERPRET") != "1", reason="CPU Triton interpreter required"
+)
+def test_int8_cublas_tile_offsets_and_visibility(monkeypatch):
+    columns = 278
+    encoded = encode_qsa_index_int8(torch.randn(16, 17, 1, 128, dtype=torch.float16))
+    # A host bound can include columns of the next, not yet allocated page.
+    table = torch.tensor([list(range(15, -1, -1)) + [-1]], dtype=torch.int32)
+    q = torch.randn(2, 4, 128, dtype=torch.float16)
+    visible = torch.tensor([268, 272], dtype=torch.int32)
+    monkeypatch.setattr(qsa, "_SM70_INDEXER_SCORE_TILE_BYTES", 1)
+    mm = torch.mm
+
+    def cpu_mm(a, b, *, out_dtype):
+        assert a.dtype == b.dtype == torch.float16
+        assert out_dtype == torch.float32
+        return mm(a.float(), b.float())
+
+    monkeypatch.setattr(torch, "mm", cpu_mm)
+    gathered = []
+
+    def load_tile(start, stop):
+        gathered.append((start, stop))
+        return qsa._qsa_gather_single_request_keys(
+            encoded, table, stop - start, column_start=start
+        )
+
+    scores, lengths = qsa._qsa_mqa_cublas_tiles(q, visible, columns, load_tile)
+    assert gathered == [(0, 256), (256, 278)]
+    keys = decode_qsa_index_int8(encoded.flip(0)).reshape(-1, 128)
+    expected = (q.float() @ keys.float().T).relu().sum(1) / (128**0.5)
+    torch.testing.assert_close(lengths, visible, rtol=0, atol=0)
+    for i, length in enumerate(visible.tolist()):
+        torch.testing.assert_close(scores[i, :length], expected[i, :length])
+        assert torch.isneginf(scores[i, length:]).all()
+    _, valid = qsa._qsa_gather_single_request_keys(encoded, table, 22, column_start=256)
+    assert valid.tolist() == [1] * 16 + [0] * 6

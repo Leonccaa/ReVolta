@@ -13,12 +13,12 @@ from vllm.models.qwen4_exp.nvidia import sm70_gdn_input_rowmajor as rm
 
 def test_plan_table(monkeypatch):
     monkeypatch.setattr(rm, "_SKINNY_MPLAN", False)
-    assert all(rm.plan_for(m) == rm.PLAN for m in range(2, 49))
+    assert all(rm.plan_for(m) == rm.PLAN for m in range(2, 65))
     monkeypatch.setattr(rm, "_SKINNY_MPLAN", True)
-    for m in range(2, 49):
+    for m in range(2, 65):
         plan = rm.plan_for(m)
         assert (plan.warps_k, plan.splits) == (rm.PLAN.warps_k, rm.PLAN.splits)
-        expect_ng2 = 9 <= m <= 24 or 33 <= m <= 48
+        expect_ng2 = 9 <= m <= 24 or 33 <= m <= 64
         assert plan.ng == (2 if expect_ng2 else rm.PLAN.ng)
 
 
@@ -45,7 +45,7 @@ def test_outputs_bitwise_equal_to_plan(monkeypatch):
     g = torch.Generator(device="cuda").manual_seed(5)
     qkvz = (torch.randn(*rm.QKVZ_SHAPE, generator=g, device="cuda") * 0.02).half()
     ba = (torch.randn(*rm.BA_SHAPE, generator=g, device="cuda") * 0.02).half()
-    for m in range(2, 49):
+    for m in range(2, 65):
         x = torch.randn(m, 2560, generator=g, device="cuda").half()
         monkeypatch.setattr(rm, "_SKINNY_MPLAN", False)
         ref = rm.gdn_input_rowmajor(x, qkvz, ba)

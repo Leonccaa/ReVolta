@@ -73,10 +73,11 @@ def native(monkeypatch):
 
     def prepare(weight):
         assert weight.shape == (62080, 2560)
-        return torch.empty(1, dtype=torch.uint8), torch.ones(1, dtype=torch.float16)
+        return torch.empty(1, dtype=torch.int8), torch.ones(1, dtype=torch.float16)
 
     def gemm(logits, hidden, codes, scales, *params):
         assert hidden.is_contiguous() and params == (8, 2, True)
+        assert codes.dtype == torch.int8
         logits.fill_(0)
 
     calls = []
@@ -91,7 +92,7 @@ def native(monkeypatch):
     monkeypatch.setattr(
         torch.ops._C, "qwen38_mtp_local_top1_sm70_out", top1, raising=False
     )
-    monkeypatch.setattr(sm70_mtp_head, "prepare_channel_qpn8_weight", prepare)
+    monkeypatch.setattr(sm70_mtp_head, "prepare_mtp_draft_qpn8_weight", prepare)
     monkeypatch.setattr(sm70_mtp_head._sm70_ops, "fp8_qpn8_gemm_sm70_out", gemm)
     return calls
 

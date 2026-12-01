@@ -75,3 +75,11 @@ def test_freeze_moves_startup_heap_out_of_collection():
     assert gc.get_freeze_count() >= len(static)
     gc.unfreeze()
     assert gc.get_freeze_count() == 0
+
+
+def test_grouped_metadata_warmup_runs_after_eager_decode_before_capture():
+    # The small-query builder allocates its persistent buffers on the first
+    # eager decode with prefix context, which only warmup_kernels runs.
+    calls = _calls(_method("compile_or_warm_up_model"))
+    grouped = calls.index("_warmup_dflash2_grouped_metadata")
+    assert calls.index("warmup_kernels") < grouped < calls.index("capture_model")

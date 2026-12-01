@@ -406,8 +406,8 @@ def _sm70_profile_trace_enabled() -> bool:
 
 
 # VLLM_SM70_QWEN38_WIDE_M_GDN: token bound of the widened verify admissions
-# (max_num_seqs 8 x MTP4 = 40 tokens; the Triton/copy kernels are M-generic).
-_SM70_GDN_WIDE_M_MAX_TOKENS = 48
+# (max_num_seqs 16 x K3 = 64 tokens; the Triton/copy kernels are M-generic).
+_SM70_GDN_WIDE_M_MAX_TOKENS = 64
 
 
 def _sm70_gdn_wide_tokens_ok(num_tokens: int) -> bool:
@@ -421,7 +421,7 @@ def _sm70_gdn_tail_copy_tokens_ok(num_tokens: int) -> bool:
     """Token counts of the opt-in tail-copy / direct-output routes.
 
     1CatAI #927/#928/#929/#936 admit the MTP4 verify widths 5 and 20 (1 and 4
-    requests); VLLM_SM70_QWEN38_WIDE_M_GDN admits 2..48 tokens.
+    requests); VLLM_SM70_QWEN38_WIDE_M_GDN admits 2..64 tokens.
     """
     return num_tokens in (5, 20) or _sm70_gdn_wide_tokens_ok(num_tokens)
 
@@ -4823,6 +4823,26 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                         validate_data=True,
                     )
                     conv_state_line.zero_()
+            if self.spec_state_replay:
+                # Mixed prefill/verification gathers the speculative rows into
+                # compact QKV and uses the full state-table width without
+                # fusing initialization of the verifier output.
+                width = self._sm70_spec_cache_stride
+                state_indices = torch.zeros(
+                    (1, width), device=device, dtype=torch.int32
+                )
+                causal_conv1d_update(
+                    torch.zeros((width, qkv_dim), device=device, dtype=dtype),
+                    conv_state,
+                    conv_weights,
+                    self.conv1d.bias,
+                    self.activation,
+                    conv_state_indices=state_indices[:, 0],
+                    num_accepted_tokens=state_indices.new_ones(1),
+                    query_start_loc=state_indices.new_tensor([0, width]),
+                    max_query_len=width,
+                    validate_data=False,
+                )
         except Exception:
             logger.warning(
                 "SM70 GDN causal-conv update warmup failed for layer %s. "

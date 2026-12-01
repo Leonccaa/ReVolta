@@ -227,6 +227,10 @@ class OpenAIServingChat(OpenAIServing):
             envs.VLLM_QWEN_REASONING_EOS_MASK
             and request.include_reasoning
             and not sampling_params.ignore_eos
+            # An explicit token whitelist is the caller's last word on the
+            # support: masking a whitelisted end-of-turn token could leave the
+            # row without a finite logit. Leave such requests unmasked.
+            and not sampling_params.allowed_token_ids
             and prompt_token_ids
             and isinstance(reasoning_parser, Qwen3ReasoningParser)
             and self.engine_client.vllm_config.use_v2_model_runner

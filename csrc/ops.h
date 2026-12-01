@@ -1000,6 +1000,9 @@ void sm70_qwen38_hc_batch_cta8(fptr_t _fa, torch::Tensor input,
                                torch::Tensor lora, torch::Tensor local_output,
                                torch::Tensor output, torch::Tensor injection);
 
+void sm70_hc_down_sk2_silu_out(torch::Tensor lora, torch::Tensor inj,
+                               torch::Tensor x, torch::Tensor full_down,
+                               torch::Tensor partial_f32);
 void sm70_hc_ll_down_out(torch::Tensor x, torch::Tensor wd, torch::Tensor part,
                          torch::Tensor cnt, std::vector<int64_t> ll,
                          torch::Tensor seq, int64_t rank, int64_t variant,

@@ -56,6 +56,7 @@ from .ops.hc import (
 from .sm70_fp16_hc import (
     maybe_apply_qwen38_sm70_fp16_fused_hc,
     maybe_apply_qwen38_sm70_fp16_fused_hc_no_combine,
+    maybe_apply_sm70_hc_prefill_down,
 )
 from .sm70_hcx import HD, INJ
 from .sm70_hcx import MAX_ROWS as HCX_MAX_ROWS
@@ -270,6 +271,14 @@ class GatedResidual(nn.Module):
             )
             if fused is not None:
                 return fused
+
+            fixed = maybe_apply_sm70_hc_prefill_down(
+                self.input_mix_weight_down_block_inject, xn
+            )
+            if fixed is not None:
+                lora, injection = fixed
+                gate = self.input_mix_weight_up(lora)
+                return hc_gate_mix(xn, gate, self.hc_count), injection
 
             split_sizes = [self.lora_rank, self.hc_count, self.pad_size]
             down_and_injection = self.input_mix_weight_down_block_inject(xn)

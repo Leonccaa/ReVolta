@@ -5,8 +5,11 @@
 from dataclasses import dataclass
 
 from vllm import envs
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
+
+logger = init_logger(__name__)
 
 
 def _sm70_pcie_switch_tp4_mode(
@@ -83,11 +86,23 @@ def _select_interconnect(
     try:
         fully_connected = current_platform.is_fully_connected(physical_device_ids)
         nvml = f"NVLink={fully_connected}"
-    except Exception:
-        if not (scoped and requested in ("pex", "nvlink")):
-            raise
+    except Exception as error:
+        # A platform without NVML (CPU preflight, CI, a container that hides the
+        # driver) cannot answer the query. Treat the group as not fully
+        # connected, so no NVLink-only default is selected automatically; an
+        # explicit pex/nvlink request still resolves below, where P2P stays
+        # mandatory.
         fully_connected = False
-        nvml = "NVLink=query failed (explicit override)"
+        nvml = (
+            "NVLink=query failed (explicit override)"
+            if scoped and requested in ("pex", "nvlink")
+            else "NVLink=query failed (assumed not connected)"
+        )
+        logger.info(
+            "SM70 interconnect: the NVLink availability query failed (%s); "
+            "assuming the GPUs are not fully connected.",
+            type(error).__name__,
+        )
     source = f"env:{requested}" if scoped and requested != "auto" else "auto"
     if scoped and requested == "nvlink":
         # Explicit escape hatch for unavailable NVML. P2P is still mandatory.

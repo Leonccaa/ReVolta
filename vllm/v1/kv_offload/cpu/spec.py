@@ -124,6 +124,7 @@ class CPUOffloadingSpec(OffloadingSpec):
 
         self.cpu_group_page_sizes: dict[int, int] = {}
         self.cpu_group_num_blocks: dict[int, int] = {}
+        self.cpu_state_groups: set[int] = set()
         transfer_tensors = kv_cache_config.kv_cache_tensors
         if host_layers:
             transfer_layers = kv_cache_config.connector_transfer_layers()
@@ -152,6 +153,7 @@ class CPUOffloadingSpec(OffloadingSpec):
                     mamba_spec = mamba_specs[i]
             # Physical storage contains only that group's tensors, rather than
             # every shared GPU tensor for each independently allocated group key.
+            self.cpu_state_groups = mamba_groups
             self.cpu_page_size_per_worker = sum(self.cpu_group_page_sizes.values())
             token_page = sum(
                 page

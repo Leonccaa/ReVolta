@@ -548,7 +548,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self.use_aux_hidden_state_outputs:
                 assert self.speculative_config is not None
                 set_eagle3_aux_hidden_state_layers(self.model, self.speculative_config)
-            # Before the draft loads, so its QPN8 head can share the FP8 codes.
+            # Before the draft loads, so its QPN8 head can share the codes.
             prepare_target_head = getattr(
                 self.model, "prepare_sm70_bounded_target_head", None
             )
@@ -899,6 +899,28 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         host_history = getattr(self, "host_history", None)
         if host_history is not None:
             host_history.begin_blocks(block_ids)
+
+    def _warmup_dflash2_grouped_metadata(self) -> None:
+        """Warm grouped speculative metadata kernels outside the CUDA graph.
+
+        Runs after ``warmup_kernels``: the small-query builder allocates its
+        persistent buffers on the first eager decode with prefix context.
+        """
+        if (
+            not envs.VLLM_SM70_AUX_KERNEL_WARMUP
+            or not current_platform.is_device_capability(70)
+            or self.cudagraph_manager is None
+            or not self.cudagraph_manager.cudagraph_mode.has_full_cudagraphs()
+        ):
+            return
+        from vllm.v1.worker.gpu.model_states.mamba_hybrid import (
+            MambaHybridModelState,
+        )
+
+        if isinstance(self.model_state, MambaHybridModelState):
+            self.model_state.warmup_dflash2_grouped_metadata(
+                self.block_tables.get_dummy_block_tables(1), self.attn_groups
+            )
 
     def _warmup_sm70_aux_kernels(self) -> None:
         """Warm SM70 kernels whose production cache exists only in MRV2."""
@@ -1962,6 +1984,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # when encoder inputs are scheduled, because this step updates
             # cross-attention cache with dynamic encoder outputs.
             skip_compiled = True
+        # Piecewise graphs capture the cuBLAS HC down projection; batches with
+        # prefill rows take the NONE dispatch (compiled, not replayed) so they
+        # reach the fixed-order kernel.
+        prefill_eager = (
+            not dummy_run
+            and self.vllm_config.kernel_config.sm70_hc_down_fixed_order
+            and any(
+                self.req_states.num_computed_prefill_tokens[idx]
+                < self.req_states.prefill_len.np[idx]
+                for idx in (
+                    self.req_states.req_id_to_index[r]
+                    for r in scheduler_output.num_scheduled_tokens
+                )
+            )
+        )
 
         batch_desc, dp_sync_state = dispatch_cg_and_sync_dp(
             self.cudagraph_manager,
@@ -1970,7 +2007,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             uniform_tok_count,
             self.dp_size,
             self.dp_rank,
-            need_eager=is_profile or skip_compiled,
+            need_eager=is_profile or skip_compiled or prefill_eager,
             allow_skip_drafts=scheduler_output.skip_drafts,
         )
         num_tokens_across_dp = (

@@ -302,6 +302,7 @@ Every variable below is read once per process (deployment scope). Columns: type 
 | `VLLM_SM70_GDN_NATIVE_PREFILL` | bool | `True` | 0, 1 | tuning | 0.2.0 | Runs eligible GDN prefill chunks with the native SM70 kernel (Model Runner V2). It can change floating-point rounding. Set 0 to use the TileLang kernel. |
 | `VLLM_SM70_HOST_DECODE_FAST` | bool | `True` | 0, 1 | tuning | 0.2.0 | Host KV only: fused decode kernels for the history in host memory. Set 0 to use the original kernels. |
 | `VLLM_SM70_MTP_KV_ONLY_PREFILL` | bool | `True` | 0, 1 | tuning | 0.2.0 | Lets the MTP draft skip work during chunked prefill; see [MTP settings](speculative-decoding.md#mtp-settings-you-can-change). It can change floating-point rounding. Set 0 for full draft prefill. |
+| `VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154` | bool | `True` | 0, 1 | tuning | 0.2.0 | NVFP4 MoE decode kernel for 41–64 rows, on by default from 0.2.1. Applies only with raw grouped decode, Model Runner V2 and equal gate/up global scales; other deployments are unchanged. Set 0 to use the ordinary route. |
 | `VLLM_SM70_QSA_LOCAL_INPUTS_FUSED` | bool | `True` | 0, 1 | tuning | 0.2.0 | One fused kernel for the index metadata of the DCP-sharded QSA scorer. Set 0 to use the reference implementation. |
 | `VLLM_SM70_QSA_SHORT_APPEND` | bool | `True` | 0, 1 | tuning | 0.2.0 | Lets short prompt continuations on a long cached context use the faster cuBLAS QSA scorer. Near-tied block selection can differ from the paged scorer. Set 0 to keep the paged scorer. |
 
@@ -371,7 +372,6 @@ The ReVolta profile (`vllm/revolta_profile.py`) sets these on SM70 + TP4 + FP16 
 
 | Name | Type | Default | Range | Category | Since | Effect and trade-off |
 |---|---|---|---|---|---|---|
-| `VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154` | bool | `False` | 0, 1 | experimental | 0.2.0 | Opt-in NVFP4 MoE decode kernel for 41–64 rows. Needs raw grouped decode, Model Runner V2 and equal gate/up global scales. |
 | `VLLM_SM70_NVFP4_RAW_GROUPED_NARROW_V154` | bool | `False` | 0, 1 | experimental | 0.2.0 | Opt-in NVFP4 MoE decode kernel for 3–5 rows. Needs raw grouped decode, Model Runner V2 and equal gate/up global scales. |
 
 ### Anonymous usage statistics

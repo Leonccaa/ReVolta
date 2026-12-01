@@ -14,7 +14,7 @@ The ReVolta profile (`vllm serve` on four SM70 GPUs with TP4, FP16 activations a
 | MTP | 4 or 5 draft tokens, prefix caching on, [NVLink TP4 profile](configuration.md#nvlink-tp4-auto-configuration) | `[[1,8,3]]` | 3 for 1–8 |
 | MTP | 4 draft tokens, prefix caching on (the profile default), outside the NVLink TP4 profile | `[[1,3,4],[4,8,3]]` | 4 for 1–3, 3 for 4–8 |
 
-If none of these conditions apply, the engine uses a fixed K unless you set a schedule. For example, the 0.2.0 PCIe acceptance explicitly set `[[1,3,5],[4,8,3]]` for MTP5. NVLink acceptance used the profile's `[[1,8,3]]` (logged as `[(1, 8, 3)]`), leaving the configured maximum at 5. To keep a fixed K under the profile, set the field to `null`.
+If none of these conditions apply, the engine uses a fixed K unless you set a schedule. For example, the 0.2.0 PCIe acceptance explicitly set `[[1,3,5],[4,8,3]]` for MTP5. NVLink acceptance used the profile's `[[1,8,3]]` (logged as `[(1, 8, 3)]`), leaving the configured maximum at 5. For 16 concurrent requests with `--max-num-seqs 16`, use `[[1,3,5],[4,8,3],[9,16,3]]` ([Performance](performance.md#16-concurrent-requests)). To keep a fixed K under the profile, set the field to `null`.
 
 ## Schedule format
 

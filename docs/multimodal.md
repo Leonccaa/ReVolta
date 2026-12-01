@@ -42,6 +42,8 @@ The video loader samples **16 frames** per video by default. The reference launc
 
 The frame ceiling (`VLLM_MAX_VIDEO_FRAMES`, default 64) and the decode budget apply after these settings are merged. Video backends that cannot account for frames before decoding are rejected while the decode budget is enabled.
 
+In 0.2.0 with Transformers 5.x, every Qwen3-VL video request failed with HTTP 400: the HF processor saw video placeholder tokens in the prompt text and no videos with them. The startup multimodal warmup failed the same way, so images were never warmed either; image-only and text-only requests were unaffected. Fixed in 0.2.1 ([#397](https://github.com/Leonccaa/ReVolta/pull/397)).
+
 ## Request budgets
 
 These server environment variables bound the media in one request. Set a variable to zero to disable that ceiling. Requests cannot raise them.

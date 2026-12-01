@@ -172,6 +172,10 @@ The NVFP4 PLE table uses about 26.8 GiB of pinned host memory across the four ra
 
 In 0.2.0rc12 it was checked on four V100s with TP4/DCP2, MTP4, `fp8_per_token_head` KV and long-context Host KV: every quantized path loaded and served, and greedy, sampled, tool-call, 32K prefix-reuse and 4-way concurrent requests passed. Weights took 21.5 GiB per GPU, about 0.5 GiB less than Uncensored AWQ in the same configuration. Quantization quality against BF16 has not been measured.
 
+### compressed-tensors NVFP4 checkpoints
+
+Flash-Next NVFP4 checkpoints come in ModelOpt, ModelOpt mixed precision and compressed-tensors formats. Support and limits of the compressed-tensors format, including the BF16 PLE table case: [Known limits](known-limits.md#checkpoints).
+
 ## See also
 
 - [Getting started](getting-started.md): the reference launch

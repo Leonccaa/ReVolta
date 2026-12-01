@@ -1033,13 +1033,16 @@ class EngineCore:
                     return
             self.structured_output_manager.clear_backend()
             # Host KV is drained: persist (SSD final flush) before the executor
-            # stop, whose host-memory release is bounded by worker reaping.
-            if self.scheduler and deadline is not None:
-                with _shutdown_step("scheduler-shutdown"):
-                    self.scheduler.shutdown(deadline=deadline)
-            if self.model_executor:
-                with _shutdown_step("model-executor-shutdown"):
-                    self.model_executor.shutdown()
+            # stop, whose host-memory release is bounded by worker reaping. The
+            # executor stops even if the SSD shutdown runs out of the deadline.
+            try:
+                if self.scheduler and deadline is not None:
+                    with _shutdown_step("scheduler-shutdown"):
+                        self.scheduler.shutdown(deadline=deadline)
+            finally:
+                if self.model_executor:
+                    with _shutdown_step("model-executor-shutdown"):
+                        self.model_executor.shutdown()
             if self.scheduler and deadline is None:
                 with _shutdown_step("scheduler-shutdown"):
                     self.scheduler.shutdown()

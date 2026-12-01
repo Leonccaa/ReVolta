@@ -409,9 +409,22 @@ def warmup_kernels(
             decode_block_deltas = [
                 d - p for d, p in zip(decode_block_counts, prefill_block_counts)
             ]
+            # Align-mode columns before the running state are logical only,
+            # just as in MambaManager's first prefill allocation.
+            skipped_blocks = []
+            for spec in kv_cache_specs:
+                if isinstance(spec, UniformTypeKVCacheSpecs):
+                    spec = next(iter(spec.kv_cache_specs.values()))
+                skipped_blocks.append(
+                    cdiv(prompt_len, spec.block_size) - 1
+                    if isinstance(spec, MambaSpec) and spec.mamba_cache_mode == "align"
+                    else 0
+                )
             space_blocks_per_req = [0] * len(space_blocks)
-            for space, count in zip(group_spaces, decode_block_counts):
-                space_blocks_per_req[space] += count
+            for space, count, skipped in zip(
+                group_spaces, decode_block_counts, skipped_blocks
+            ):
+                space_blocks_per_req[space] += count - skipped
             num_reqs = min(
                 model_runner.scheduler_config.max_num_seqs,
                 model_runner.scheduler_config.max_num_batched_tokens
@@ -462,7 +475,10 @@ def warmup_kernels(
                         pooling_params,
                     ),
                     block_ids=tuple(
-                        _alloc_blocks(n, g) for g, n in enumerate(prefill_block_counts)
+                        [0] * skipped + _alloc_blocks(n - skipped, g)
+                        for g, (n, skipped) in enumerate(
+                            zip(prefill_block_counts, skipped_blocks)
+                        )
                     ),
                     prefill_token_ids=prompt_token_ids,
                 )

@@ -266,7 +266,6 @@ def test_all_real_rank_receipts_reach_core_once_before_release(monkeypatch, retr
         events[1].failure = False
     engine.shutdown()
     assert not p._jobs and not p.host_pages.get(handle).io
-    # SSD final flush and region unlink run before the slow executor stop.
     assert released == ["unlink", "executor"]
     for worker in workers:
         assert worker.drain() == (set(), set(), None)

@@ -109,7 +109,7 @@ def test_tiering_uses_scheduler_deadline_and_never_unlinks_live_io():
 
 def _host_engine(monkeypatch, core, timeout, executor, scheduler):
     monkeypatch.setattr(core, "cleanup_dist_env_and_memory", lambda: None)
-    engine = core.EngineCore.__new__(core.EngineCore)
+    engine = core.EngineCoreProc.__new__(core.EngineCoreProc)
     engine.vllm_config = SimpleNamespace(shutdown_timeout=timeout)
     engine.scheduler = scheduler
     engine.model_executor = executor
@@ -122,6 +122,7 @@ def test_slow_executor_stop_cannot_skip_ssd_final_flush(monkeypatch):
     from vllm.v1.core.sched.scheduler import Scheduler
     from vllm.v1.engine import core
     from vllm.v1.kv_offload.host import persist
+    from vllm.v1.kv_offload.host.page_table import HostPageTable
 
     events = []
     monkeypatch.setattr(
@@ -130,7 +131,7 @@ def test_slow_executor_stop_cannot_skip_ssd_final_flush(monkeypatch):
     scheduler = Scheduler.__new__(Scheduler)
     scheduler.kv_event_publisher = scheduler.connector = None
     scheduler.ec_connector = scheduler.host_region = None
-    scheduler.host_history_pool = SimpleNamespace()
+    scheduler.host_history_pool = SimpleNamespace(host_pages=HostPageTable(2))
     scheduler.host_kv_ssd = SimpleNamespace(
         options={"shutdown_flush_timeout_s": 10.0},
         clock=time.monotonic,
@@ -154,6 +155,7 @@ def test_slow_executor_stop_cannot_skip_ssd_final_flush(monkeypatch):
 
 def test_zero_budget_skips_drain_and_flush_without_error_log(monkeypatch):
     from vllm.v1.engine import core
+    from vllm.v1.kv_offload.host.page_table import HostPageTable
 
     events = []
     executor = SimpleNamespace(
@@ -161,11 +163,16 @@ def test_zero_budget_skips_drain_and_flush_without_error_log(monkeypatch):
         shutdown=lambda: events.append("executor-stop"),
     )
     scheduler = SimpleNamespace(
-        host_history_pool=SimpleNamespace(),
+        host_history_pool=SimpleNamespace(host_pages=HostPageTable(2)),
         shutdown=lambda **_: events.append("flush"),
+        get_num_unfinished_requests=lambda: 0,
+        finish_requests=lambda *a: [],
     )
     engine = _host_engine(monkeypatch, core, 0, executor, scheduler)
-    monkeypatch.setattr(core.logger, "exception", lambda *a: events.append("error"))
+    engine.shutdown_state = core.EngineShutdownState.REQUESTED
+    for level in ("error", "exception"):
+        monkeypatch.setattr(core.logger, level, lambda *a: events.append("error"))
+    assert engine._handle_shutdown() is False
     engine.shutdown()
     assert events == []
     assert engine._host_kv_quarantined

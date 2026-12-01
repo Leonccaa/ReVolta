@@ -34,6 +34,15 @@ def test_default_off(monkeypatch):
     assert not envs.VLLM_SM70_NVFP4_QWEN38_MOE_RAW_GROUPED_DECODE
 
 
+def test_m48_default_on(monkeypatch):
+    monkeypatch.delenv("VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154", raising=False)
+    envs.disable_envs_cache()
+    assert envs.VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154
+    monkeypatch.setenv("VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154", "0")
+    envs.disable_envs_cache()
+    assert not envs.VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154
+
+
 @pytest.fixture
 def m48_layer(monkeypatch):
     monkeypatch.setenv("VLLM_SM70_NVFP4_QWEN38_MOE_RAW_GROUPED_DECODE", "1")
@@ -65,11 +74,11 @@ def m48_layer(monkeypatch):
 def test_raw_v154_prepare(monkeypatch, m48_layer, blocked_by, narrow):
     layer = m48_layer
     if narrow:
-        monkeypatch.delenv("VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154")
+        monkeypatch.setenv("VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154", "0")
         if blocked_by != "default":
             monkeypatch.setenv("VLLM_SM70_NVFP4_RAW_GROUPED_NARROW_V154", "1")
     if blocked_by == "default":
-        monkeypatch.delenv("VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154", raising=False)
+        monkeypatch.setenv("VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154", "0")
     elif blocked_by == "global":
         layer.w13_raw_global_scales[-1, 1] = 1.25
     elif blocked_by == "layout":
@@ -113,7 +122,7 @@ def test_raw_v154_prepare(monkeypatch, m48_layer, blocked_by, narrow):
 
 def test_wide_raw_v154_disabled_keeps_ordinary_route(monkeypatch, m48_layer):
     rows = 48
-    monkeypatch.delenv("VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154")
+    monkeypatch.setenv("VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154", "0")
     layer = m48_layer
     method = object.__new__(moe.ModelOptNvFp4SM70MoEMethod)
     method._prepare_raw_grouped_decode(layer)

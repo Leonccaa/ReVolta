@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections import Counter
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -14,6 +15,7 @@ from vllm.config import (
     VllmConfig,
     set_current_vllm_config,
 )
+from vllm.config.kernel import LongContextKVConfig
 from vllm.distributed import parallel_state
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
@@ -31,12 +33,14 @@ from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     generate_scheduler_kv_cache_config,
     get_kv_cache_config_from_groups,
+    get_kv_cache_configs,
     get_kv_cache_groups,
     get_max_concurrency_for_kv_cache_config,
     get_request_block_hasher,
     init_none_hash,
     resolve_kv_cache_block_sizes,
 )
+from vllm.v1.core.long_context_kv import HISTORY_SEGMENT, STATE_SEGMENT
 from vllm.v1.kv_cache_interface import CircularBufferSpec, SlidingWindowMLASpec
 from vllm.v1.request import Request
 from vllm.v1.worker.utils import compressed_kernel_block_size
@@ -617,6 +621,156 @@ def test_dfly2_ring_keeps_hash_block_size(vllm_config, monkeypatch, world):
     assert any(
         isinstance(spec, CircularBufferSpec) and spec.block_size == 16 for spec in rings
     )
+
+
+def hy4_groups(vllm_config, monkeypatch, world, cache_dtype, drafts):
+    """KV cache groups of the full layer stack (12 DSA + 30 SWA layers)."""
+    vllm_config.model_config = SimpleNamespace(
+        max_model_len=131072,
+        original_max_model_len=131072,
+        get_num_attention_heads=lambda parallel: 16,
+    )
+    vllm_config.cache_config.cache_dtype = cache_dtype
+    vllm_config.parallel_config.tensor_parallel_size = 4
+    vllm_config.parallel_config.decode_context_parallel_size = world
+    monkeypatch.setattr(
+        parallel_state, "_DCP", SimpleNamespace(world_size=world, rank_in_group=0)
+    )
+    monkeypatch.setattr(
+        vllm_config,
+        "speculative_config",
+        SimpleNamespace(num_speculative_tokens=drafts) if drafts else None,
+    )
+    vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    vllm_config.scheduler_config.max_num_batched_tokens = 2048
+    vllm_config.scheduler_config.max_num_seqs = 8
+    cfg = text_config()
+    cfg.kv_lora_rank = 512
+    cfg.qk_rope_head_dim = cfg.swa_qk_rope_head_dim = 64
+    cfg.compressed_indexer_head_dim = 128
+    cfg.layer_types = ["indexed_attention"] * 12 + ["sliding_attention"] * 30
+    cfg.rope_for_layer = lambda i: {"rope_theta": 1e7 if i < 12 else 1e4}
+    vllm_config.model_config.hf_text_config = cfg
+    for idx in range(42):
+        make_layer(vllm_config, cfg, idx, 1, monkeypatch, device="meta")
+    # The drafts only size the ring; the grouping below needs no drafter.
+    vllm_config.speculative_config = None
+    layers = vllm_config.compilation_config.static_forward_context
+    specs = {name: layer.spec for name, layer in layers.items()}
+    return specs, get_kv_cache_groups(vllm_config, specs)
+
+
+@pytest.mark.parametrize(
+    "world,cache_dtype,drafts,ring_in_state",
+    [
+        (4, "fp8_ds_mla", 5, True),
+        (4, "int8_ds_mla", 0, False),
+        (1, "fp8_ds_mla", 5, False),
+    ],
+)
+def test_long_context_state_segment(
+    vllm_config, monkeypatch, world, cache_dtype, drafts, ring_in_state
+):
+    """The long-context mode moves the sliding-window groups (and a ring too
+    large for its index page) into the state segment, so their pages are no
+    longer padded to the main K/V + index page."""
+    specs, groups = hy4_groups(vllm_config, monkeypatch, world, cache_dtype, drafts)
+    # The GPU-placement plan still sizes a hot pool for admission, so give it
+    # room; the real budget question belongs to the host placement.
+    budget = 12 << 30
+    unified = get_kv_cache_config_from_groups(vllm_config, groups, budget)
+    vllm_config.kernel_config.long_context_kv = LongContextKVConfig(
+        enabled=True, main_kv_placement="gpu", host_pool_gib=64.0
+    )
+    if drafts:
+        vllm_config.speculative_config = SimpleNamespace(
+            method="dfly2",
+            use_dflash=lambda: False,
+            use_dflash_family=lambda: False,
+            use_eagle=lambda: False,
+            uses_draft_model=lambda: False,
+            num_speculative_tokens=drafts,
+        )
+    (cache,) = get_kv_cache_configs(vllm_config, [specs], [budget])
+    plan = cache.long_context_plan
+    segments = cache.block_segments
+    assert plan is not None and segments is not None and plan.main_kv_on_gpu
+
+    def pages(group, ratio=None):
+        return {
+            s.page_size_bytes
+            for s in group.kv_cache_spec.kv_cache_specs.values()
+            if ratio is None or (s.compress_ratio > 1) == ratio
+        }
+
+    main, *swa, ring = cache.kv_cache_groups
+    (main_page,) = pages(main, ratio=False)
+    (index_page,) = pages(main, ratio=True)
+    (ring_page,) = pages(ring)
+    assert len(swa) == 3 and {len(g.layer_names) for g in swa} == {10}
+    assert all(pages(g) == {main_page} for g in swa)
+    # The ring shares its index page when it fits; the DCP4 DFly2 ring (16
+    # raw keys) does not, so it moves to the state segment.
+    assert (ring_page > index_page) == ring_in_state
+    assert list(segments.group_segments) == [HISTORY_SEGMENT] + [STATE_SEGMENT] * 3 + [
+        STATE_SEGMENT if ring_in_state else HISTORY_SEGMENT
+    ]
+
+    # A state block holds one unpadded page per sliding-window layer index
+    # (the three groups share each tensor); a moved ring shares those tensors
+    # when its page matches, else it gets its own.
+    if not ring_in_state:
+        state_block = 10 * main_page
+    elif ring_page == main_page:
+        state_block = 12 * main_page
+    else:
+        state_block = 10 * main_page + 12 * ring_page
+    assert plan.geometry.state_bytes_per_block == state_block
+    assert plan.history_bytes_per_block == 12 * (main_page + index_page)
+    # The unified pool pads every sliding-window block to the history page.
+    assert unified_block_bytes(unified) == plan.history_bytes_per_block
+    assert state_block < plan.history_bytes_per_block
+
+    # Every layer is in exactly one tensor, sized for its own segment.
+    owners = Counter(name for t in cache.kv_cache_tensors for name in t.shared_by)
+    assert set(owners) == set(specs) and set(owners.values()) == {1}
+    by_layer = {
+        name: (group_id, group.kv_cache_spec.kv_cache_specs[name])
+        for group_id, group in enumerate(cache.kv_cache_groups)
+        for name in group.layer_names
+    }
+    for tensor in cache.kv_cache_tensors:
+        for name in tensor.shared_by:
+            group_id, spec = by_layer[name]
+            assert tensor.num_blocks == cache.group_num_blocks(group_id)
+            assert tensor.size == spec.page_size_bytes * tensor.num_blocks
+
+
+def test_long_context_sliding_capacity_dcp4_fp8(vllm_config, monkeypatch):
+    specs, _ = hy4_groups(vllm_config, monkeypatch, 4, "fp8_ds_mla", 5)
+    vllm_config.scheduler_config.max_num_batched_tokens = 4096
+    vllm_config.scheduler_config.async_scheduling = False
+    vllm_config.kernel_config.long_context_kv = LongContextKVConfig(
+        enabled=True, main_kv_placement="gpu", host_pool_gib=64.0
+    )
+    vllm_config.speculative_config = SimpleNamespace(
+        method="dfly2",
+        use_dflash=lambda: False,
+        use_dflash_family=lambda: False,
+        use_eagle=lambda: False,
+        uses_draft_model=lambda: False,
+        num_speculative_tokens=5,
+    )
+    (cache,) = get_kv_cache_configs(vllm_config, [specs], [12 << 30])
+    plan = cache.long_context_plan
+    geo = plan.geometry
+    assert geo.state_blocks_per_request == 3 * 73 + 1
+    assert plan.state_blocks == 8 * (3 * 10 + 1) + 3 * (64 + 7) == 461
+    assert plan.max_concurrency(geo.max_model_len)["GPU state segment"] >= 8
+
+
+def unified_block_bytes(cache) -> int:
+    return sum(t.size for t in cache.kv_cache_tensors) // cache.num_blocks
 
 
 @torch.inference_mode()

@@ -8,8 +8,7 @@ block's own keys (causal). The drafter keeps no KV cache of its own. After the
 backbone, a hidden-state correction runs slot by slot: slot ``j`` uses the token
 just drafted for slot ``j - 1`` and reads the last paired layer's context again.
 
-Prototype: tensor parallel heads and experts follow the target; decode context
-parallelism is not handled yet.
+Tensor parallel heads and experts follow the target.
 """
 
 from collections.abc import Callable, Iterable
@@ -70,12 +69,8 @@ class DFly2Config:
 
     @classmethod
     def from_hf(cls, hf) -> "DFly2Config":
-        def get(key: str, default: Any = None) -> Any:
-            if isinstance(hf, dict):
-                return hf.get(key, default)
-            return getattr(hf, key, default)
-
-        rope = get("rope_parameters") or {}
+        get = hf.get
+        rope = get("rope_parameters")
         config = cls(
             hidden_size=int(get("hidden_size")),
             num_layers=int(get("num_hidden_layers")),
@@ -86,7 +81,7 @@ class DFly2Config:
             qk_rope_head_dim=int(get("qk_rope_head_dim")),
             v_head_dim=int(get("v_head_dim")),
             rms_norm_eps=float(get("rms_norm_eps")),
-            rope_theta=float(rope.get("rope_theta", get("rope_theta", 10000.0))),
+            rope_theta=float(rope["rope_theta"]),
             num_experts=int(get("num_experts")),
             num_experts_per_tok=int(get("num_experts_per_tok")),
             moe_intermediate_size=int(get("moe_intermediate_size")),
@@ -102,19 +97,6 @@ class DFly2Config:
                 get("hidden_correction_intermediate_size")
             ),
         )
-        expected = {
-            "draft_mlp_type": "moe",
-            "mtp_fusion": "slot0",
-            "attentive_correction": True,
-            "attentive_correction_block_keys": True,
-            "attentive_correction_block_mode": "gated",
-            "attentive_correction_block_kv_in": "hidden_embed",
-            "sample_from_anchor": False,
-            "enable_hidden_correction": True,
-        }
-        for key, value in expected.items():
-            if get(key) != value:
-                raise ValueError(f"DFly2 drafter expects {key}={value!r}")
         if get("attentive_correction_source_layer", -1) != -1:
             raise ValueError("DFly2 drafter expects the last layer's context")
         if config.block_size > MAX_BLOCK_SLOTS:
@@ -140,7 +122,9 @@ class DraftContext:
     """One target layer's selection for each request's row before the anchor.
 
     ``cache`` is that layer's paged KV cache; ``slots[r, :counts[r]]`` are the
-    physical cache slots the target's indexer chose for request ``r``.
+    physical cache slots the target's indexer chose for request ``r``. With
+    host-placed main K/V, ``host`` is that layer's host history and the rows
+    are read from it; ``cache`` then only gives the row dtype.
     """
 
     cache: torch.Tensor
@@ -148,16 +132,20 @@ class DraftContext:
     counts: torch.Tensor
     # The paired target layer's DCP group; its slots are this rank's shard.
     dcp_group: Any = None
+    host: Any = None
 
 
 def gather_context(ctx: DraftContext, latent: int) -> tuple[torch.Tensor, torch.Tensor]:
     """``[R, W, latent + rope]`` FP32 context keys and their ``[R, W]`` live mask."""
-    page = ctx.cache.shape[1]
     live = (
         torch.arange(ctx.slots.shape[1], device=ctx.slots.device) < ctx.counts[:, None]
     )
     slots = ctx.slots.long().masked_fill(~live, 0)
-    kv = ctx.cache[slots // page, slots % page]
+    if ctx.host is not None:
+        kv = ctx.host.read_rows(slots).view(ctx.cache.dtype)
+    else:
+        page = ctx.cache.shape[1]
+        kv = ctx.cache[slots // page, slots % page]
     if is_ds_mla_cache(ctx.cache):
         kv = unpack_ds_mla_torch(kv, latent)
     return kv.float().masked_fill(~live[..., None], 0), live
@@ -213,7 +201,7 @@ def finish_latent_attention(
         read = merged.float().view(r, s, -1, c)
         lse = lse.view(r, s, -1)
     weight = torch.exp(lse - torch.logaddexp(lse, sink.float().view(1, 1, -1)))
-    return read * weight.nan_to_num(0.0)[..., None]
+    return read * weight[..., None]
 
 
 def _gather_heads(q: torch.Tensor, dcp_group) -> torch.Tensor:
@@ -553,6 +541,8 @@ class HY4DFlyDraftModel(nn.Module):
             e_norm = corr.embed_norm(embed(prev[:, j]).to(h_j.dtype))
             inputs = torch.cat((h_norm, e_norm), -1)
             rows.append(inputs)
+            if j == 0:
+                continue
             delta = corr.down_proj(
                 F.silu(corr.gate_proj(inputs)[0]) * corr.up_proj(inputs)[0]
             )[0]
@@ -563,8 +553,6 @@ class HY4DFlyDraftModel(nn.Module):
                 ctx_live,
                 contexts[-1].dcp_group,
             ).to(delta.dtype)
-            if j == 0:
-                continue
             token = lm_head_argmax(h_j + delta)
             drafts.append(token)
             if j + 1 < s:

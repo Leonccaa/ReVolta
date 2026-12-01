@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""DFly2 speculator for Hy4 Flash on Model Runner V2 (prototype, eager).
+"""DFly2 speculator for Hy4 Flash on Model Runner V2.
 
 The drafter has no KV cache or attention layers of its own. After the target
 verifies a block, each request's anchor is its last sampled token and the row
@@ -52,11 +52,9 @@ class DFly2Speculator(DraftModelSpeculator):
         with open(os.path.join(path, "config.json")) as f:
             self.draft_hf_config = json.load(f)
         self.block_size = int(self.draft_hf_config["block_size"])
-        assert self.num_speculative_steps == self.block_size - 1
         self.mask_token_id = int(self.draft_hf_config["mask_token_id"])
         self.offsets = torch.arange(self.block_size, device=device)
 
-    # The drafter is eager in this prototype: no graphs to manage.
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
         pass
 
@@ -104,9 +102,7 @@ class DFly2Speculator(DraftModelSpeculator):
         return model
 
     def set_attn(self, model_state, kv_cache_config, block_tables, *args, **kw) -> None:
-        self.model_state = model_state
-        self.kv_cache_config = kv_cache_config
-        self.block_tables = block_tables
+        pass
 
     def _init_inputs(self, width: int) -> None:
         """Persistent draft inputs, so one CUDA graph per batch size can replay."""
@@ -131,15 +127,26 @@ class DFly2Speculator(DraftModelSpeculator):
         anchors = buf["anchors"][:reqs]
         block_ids = anchors[:, None].repeat(1, self.block_size)
         block_ids[:, 1:] = self.mask_token_id
-        contexts = [
-            DraftContext(
-                attn.attn.kv_cache,
-                buf["slots"][i, :reqs],
-                buf["counts"][i, :reqs],
-                attn.dcp_group,
+        contexts = []
+        for i, attn in enumerate(self.paired):
+            # Host-placed main K/V has no GPU cache; an empty tensor of the
+            # row dtype stands in for unpacking. ``host_history`` is bound by
+            # the host KV engine on host-placed layers only.
+            host = getattr(attn.attn, "host_history", None)
+            cache = (
+                attn.attn.kv_cache
+                if host is None
+                else torch.empty(0, dtype=attn.attn.spec.dtype, device=self.device)
             )
-            for i, attn in enumerate(self.paired)
-        ]
+            contexts.append(
+                DraftContext(
+                    cache,
+                    buf["slots"][i, :reqs],
+                    buf["counts"][i, :reqs],
+                    attn.dcp_group,
+                    host,
+                )
+            )
         with set_forward_context(None, self.vllm_config):
             # With ordered MoE dispatch, start at the drafter's first MoE layer
             # (the target's layers come first in the registry).

@@ -2143,8 +2143,10 @@ class _CSALinearTensorLayout:
     compressed_page_sizes: list[int]
     # Physical main-KV owners, as indices into ``main_kv_names``.
     main_kv_owners: list[list[int]]
-    # Sliding-window attention of a DFlash drafter (see
-    # `_fit_csa_linear_auxiliary_specs`).
+    # State-segment groups other than Mamba: sliding-window attention of a
+    # DFlash drafter (see `_fit_csa_linear_auxiliary_specs`) and, in the
+    # long-context mode, Hy4's sliding-window layers and an index ring too
+    # large to share its index page.
     auxiliary_groups: list[KVCacheGroupSpec] = field(default_factory=list)
     # Long-context mode only: MTP draft main K/V and index (+ its ring) as
     # GPU history tensors, ``(shared_by, page bytes)``. They stay members of
@@ -2192,8 +2194,13 @@ class _CSALinearTensorLayout:
         shared: list[list[str]] = [[] for _ in self.main_kv_owners]
         standalone: list[tuple[str, int]] = []
         for group in self.auxiliary_groups:
-            page_size = group.kv_cache_spec.page_size_bytes
+            spec = group.kv_cache_spec
             for index, layer_name in enumerate(group.layer_names):
+                page_size = (
+                    spec.kv_cache_specs[layer_name]
+                    if isinstance(spec, UniformTypeKVCacheSpecs)
+                    else spec
+                ).page_size_bytes
                 if index < len(shared) and page_size == self.owner_page_size(index):
                     shared[index].append(layer_name)
                 else:
@@ -2626,6 +2633,7 @@ def _get_csa_linear_tensor_layout(
 ) -> _CSALinearTensorLayout | None:
     compressed_sparse: Mapping[str, KVCacheSpec] | None = None
     compressor_state: Mapping[str, KVCacheSpec] | None = None
+    ring_group: KVCacheGroupSpec | None = None
     mamba_groups: list[KVCacheGroupSpec] = []
     auxiliary_groups: list[KVCacheGroupSpec] = []
     for group in kv_cache_groups:
@@ -2645,8 +2653,18 @@ def _get_csa_linear_tensor_layout(
             mamba_groups.append(group)
         elif type(member) is CircularBufferSpec:
             compressor_state = spec.kv_cache_specs
-        elif type(member) is FullAttentionSpec:
+            ring_group = group
+        elif type(member) is FullAttentionSpec or (
+            # Hy4: MLA main K/V and index layers in one group. Only the
+            # long-context mode places Hy4's sliding-window layers, so the
+            # unified pool keeps Hy4 on the DeepSeek V4 layout.
+            separate_mtp and type(member) is MLAAttentionSpec
+        ):
             compressed_sparse = spec.kv_cache_specs
+        elif separate_mtp and all(
+            type(m) is SlidingWindowMLASpec for m in spec.kv_cache_specs.values()
+        ):
+            auxiliary_groups.append(group)
         else:
             return None
     if compressed_sparse is None or compressor_state is None:
@@ -2706,18 +2724,33 @@ def _get_csa_linear_tensor_layout(
             n: s for n, s in compressor_state.items() if not _is_mtp_layer(n)
         }
 
+    # QSA's main K/V is full attention; Hy4's is its uncompressed MLA layer.
+    main_type = (
+        FullAttentionSpec
+        if any(type(s) is FullAttentionSpec for s in compressed_sparse.values())
+        else MLAAttentionSpec
+    )
     main_kv_names = [
         name
         for name, spec in compressed_sparse.items()
-        if type(spec) is FullAttentionSpec
+        if type(spec) is main_type and getattr(spec, "compress_ratio", 1) == 1
     ]
     compressed_names = [
         name
         for name, spec in compressed_sparse.items()
-        if type(spec) is MLAAttentionSpec
+        if type(spec) is MLAAttentionSpec and name not in main_kv_names
     ]
     if not main_kv_names or not compressed_names:
         return None
+    compressor_state_names = list(compressor_state)
+    if main_type is MLAAttentionSpec and max(
+        s.page_size_bytes for s in compressor_state.values()
+    ) > min(compressed_sparse[name].page_size_bytes for name in compressed_names):
+        # Hy4's DFly2 ring outgrows the index page: it cannot share the
+        # index tensor, so it holds one state block per request instead.
+        assert ring_group is not None
+        auxiliary_groups.append(ring_group)
+        compressor_state_names = []
 
     main_kv_page_sizes = [
         compressed_sparse[name].page_size_bytes for name in main_kv_names
@@ -2732,7 +2765,6 @@ def _get_csa_linear_tensor_layout(
     compressed_page_sizes = [
         compressed_sparse[name].page_size_bytes for name in compressed_names
     ]
-    compressor_state_names = list(compressor_state)
     for cache in host_tuples:
         # Host draft layers follow the target's: same host row and hot-slot
         # geometry, an index page beside the target's, no state-segment owner.
@@ -3343,11 +3375,13 @@ def get_long_context_geometry(
 ) -> LongContextGeometry:
     """Per-block costs of the long-context mode for one worker's groups.
 
-    The mode needs the compressed-sparse + linear-attention layout: the main
-    K/V group moves to the host history pool, the compressed index and ring
-    stay in the GPU history segment, and recurrent states and drafter windows
-    form the GPU state segment. A state block keeps today's owner-shaped
-    pages (each GDN/PLE/drafter layer pads to its owner's page).
+    The mode needs the compressed-sparse layout (QSA + linear attention, or
+    Hy4): the main K/V group moves to the host history pool, the compressed
+    index and ring stay in the GPU history segment, and recurrent states and
+    sliding windows form the GPU state segment. A state block keeps today's
+    owner-shaped pages where a layer's page matches its owner's (GDN/PLE pad
+    to it); other state layers, and a ring too large for its index page, get
+    their own unpadded pages.
     """
     from vllm.v1.kv_cache_interface import KVQuantMode
 
@@ -3397,18 +3431,44 @@ def get_long_context_geometry(
             "kernel_config.long_context_kv does not support pipeline parallelism."
         )
     spec_config = vllm_config.speculative_config
-    if (
-        spec_config is not None
-        and not spec_config.use_dflash()
-        and getattr(spec_config, "method", None) != "mtp"
-    ):
-        raise ValueError(
-            "kernel_config.long_context_kv supports DFlash or MTP drafting, or "
-            "no speculation."
-        )
     dcp = getattr(parallel, "decode_context_parallel_size", 1)
-    if dcp not in (1, 2):
+    main_spec = cast(
+        FullAttentionSpec,  # MLAAttentionSpec for Hy4
+        next(
+            member
+            for group in kv_cache_groups
+            if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
+            for name, member in group.kv_cache_spec.kv_cache_specs.items()
+            if name in layout.main_kv_names
+        ),
+    )
+    is_mla = type(main_spec) is MLAAttentionSpec
+    if spec_config is not None and not spec_config.use_dflash():
+        method = getattr(spec_config, "method", None)
+        if method != "mtp" and not (is_mla and method == "dfly2"):
+            raise ValueError(
+                "kernel_config.long_context_kv supports DFlash or MTP drafting, "
+                "DFly2 for Hy4, or no speculation."
+            )
+    if is_mla:
+        if settings is not None and settings.main_kv_placement == "host":
+            # Packed MLA rows use the host history store's passes path
+            # without staged write-through.
+            if settings.prefill_gather != "passes":
+                raise ValueError(
+                    "Hy4 host main K/V needs "
+                    "kernel_config.long_context_kv.prefill_gather='passes'."
+                )
+            if settings.staged_writethrough:
+                raise ValueError(
+                    "Hy4 host main K/V needs "
+                    "kernel_config.long_context_kv.staged_writethrough=False."
+                )
+    elif dcp not in (1, 2):
         raise ValueError("long-context hot slots support DCP1 or DCP2")
+    state_layers = {
+        name for group in layout.auxiliary_groups for name in group.layer_names
+    }
 
     group_domains: list[tuple[int, ...]] = []
     block_tokens = 0
@@ -3437,17 +3497,13 @@ def get_long_context_geometry(
             if group.layer_names
             else 0
         )
-        if FullAttentionSpec in kinds:
+        if is_mla and group.layer_names and group.layer_names[0] in state_layers:
+            # Hy4 sliding windows or an index ring too large for its index page.
+            group_domains.append((LC_STATE,))
+            state_blocks += blocks
+        elif FullAttentionSpec in kinds or (is_mla and MLAAttentionSpec in kinds):
             group_domains.append((LC_GPU_HISTORY, LC_HOST))
-            full_spec = next(
-                member
-                for name, member in (
-                    spec.kv_cache_specs.items()
-                    if isinstance(spec, UniformTypeKVCacheSpecs)
-                    else [(group.layer_names[0], spec)]
-                )
-                if type(member) is FullAttentionSpec and name in layout.main_kv_names
-            )
+            full_spec = main_spec
             block_tokens = full_spec.global_block_size(dcp)
             main_kv_dcp = dcp if full_spec.dcp_sharded else 1
             hot_head_dim = full_spec.head_size
@@ -3504,11 +3560,31 @@ def get_long_context_geometry(
         raise ValueError("long-context mode needs a compressed indexer cache.")
 
     text_config = getattr(vllm_config.model_config, "hf_text_config", None)
-    budget = int(getattr(text_config, "indexer_budget", None) or 2048)
-    if compress_ratio != 4 or budget % 4 or not 4 <= budget <= 2048:
-        raise ValueError(
-            "long-context hot slots require four-token QSA groups and 1..512 selections"
-        )
+    if is_mla:
+        # Hy4 selects group_topk compressed groups per row (the group holding
+        # the newest tokens included). A hot slot holds one rank's share of a
+        # group; a row's selection spans group_topk * ratio / dcp columns.
+        if compress_ratio % main_kv_dcp:
+            raise ValueError(
+                f"Hy4 long-context KV needs the compress ratio {compress_ratio} "
+                f"to be a multiple of the DCP size {main_kv_dcp}."
+            )
+        hy4_config = vllm_config.model_config.hf_text_config
+        group_topk = hy4_config.compressed_indexer_group_topk
+        hot_group_tokens = compress_ratio // main_kv_dcp
+        hot_row_groups = group_topk
+        hot_selection_width = group_topk * compress_ratio // main_kv_dcp
+    else:
+        budget = int(getattr(text_config, "indexer_budget", None) or 2048)
+        if compress_ratio != 4 or budget % 4 or not 4 <= budget <= 2048:
+            raise ValueError(
+                "long-context hot slots require four-token QSA groups and "
+                "1..512 selections"
+            )
+        hot_group_tokens = compress_ratio
+        # Top-k compressed groups plus the group holding the uncompressed tail.
+        hot_row_groups = budget // compress_ratio + 1
+        hot_selection_width = None
     owned = {i for owner in layout.main_kv_owners for i in owner}
     owner_bytes = sum(
         layout.owner_page_size(i) for i in range(len(layout.main_kv_owners))
@@ -3543,9 +3619,9 @@ def get_long_context_geometry(
         state_sliding_groups=state_sliding_groups,
         ring_blocks_per_request=ring_blocks,
         max_model_len=vllm_config.model_config.max_model_len,
-        hot_group_tokens=compress_ratio,
-        # Top-k compressed groups plus the group holding the uncompressed tail.
-        hot_row_groups=budget // compress_ratio + 1,
+        hot_group_tokens=hot_group_tokens,
+        hot_row_groups=hot_row_groups,
+        hot_selection_width=hot_selection_width,
         decode_rows_per_request=1 + num_spec,
         group_domains=tuple(group_domains),
         dcp_world_size=main_kv_dcp,
@@ -3762,7 +3838,11 @@ def get_long_context_kv_cache_config(
     tensors.extend(
         KVCacheTensor(
             size=index_strides[index] * num_history,
-            shared_by=[compressed_name, layout.compressor_state_names[index]],
+            # Hy4's DFly2 ring is a state-segment group instead.
+            shared_by=[
+                compressed_name,
+                *layout.compressor_state_names[index : index + 1],
+            ],
             num_blocks=num_history,
             page_stride_bytes=None if plan.main_kv_on_gpu else index_strides[index],
         )

@@ -3,7 +3,7 @@
 import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import regex as re
 
@@ -71,6 +71,7 @@ BlockIdentity = int | tuple[int, int]
 if TYPE_CHECKING:
     from vllm.v1.kv_offload.cpu.dependency import CPUBlockDependencyIndex
     from vllm.v1.kv_offload.host.hit import HostKVHitManager
+    from vllm.v1.kv_offload.unified.manager import UnifiedStoreManager
     from vllm.v1.metrics.store import PrefixAttempt
 
 
@@ -530,6 +531,7 @@ class OffloadingConnectorScheduler:
     """Implementation of Scheduler side methods"""
 
     host_kv_hits: "HostKVHitManager | None" = None
+    _stateless_window_span: int | None = None
     # host SSD persistence host-page SSD controller (attached by EngineCore when
     # host_kv.ssd
     # is enabled) and the requests that already used their one prefetch
@@ -616,6 +618,12 @@ class OffloadingConnectorScheduler:
             span = plan.geometry.block_tokens
             # Keep NEW_LOAD on the host main-page grid even without Mamba.
             self._mamba_align_size = self._mamba_align_size or span
+            if (
+                self.unified is not None
+                and spec.vllm_config.cache_config.enable_prefix_caching
+                and plan.geometry.hot_selection_width is not None
+            ):
+                self._stateless_window_span = span
 
         # Opt-in cross-group hit contract (kernel_config.qsa_cross_group_hit_check).
         self._hash_block_size: int = spec.hash_block_size
@@ -962,6 +970,24 @@ class OffloadingConnectorScheduler:
                     req_status.req_context,
                 )
 
+    def _published_window_end(
+        self, status: RequestOffloadState, end: int, start: int, span: int
+    ) -> int:
+        """Component pages can overlap without publishing a checkpoint here."""
+        from vllm.v1.kv_offload.unified.units import UnitId
+
+        # Stateless Host KV lookup only visits aligned, hashed main pages.
+        units = cast("UnifiedStoreManager", self.unified).units
+        rule = cast("HostKVHitManager", self.host_kv_hits).rule
+        chain = chain_hash_from_request(status.req.block_hashes, self._hash_block_size)
+        while end > start:
+            h_b = cast(bytes, chain(rule, end // span - 1))
+            unit = units.units.get(UnitId(h_b, units.reset_epoch))
+            if unit is not None and unit.complete:
+                break
+            end -= span
+        return end
+
     def _lookup(
         self,
         req_status: RequestOffloadState,
@@ -1099,16 +1125,15 @@ class OffloadingConnectorScheduler:
                     if shrink is not None and sliding_window_size_in_blocks is not None:
                         shrink.lower(max_hit_size_tokens)
                     if self._mamba_align_size is not None:
-                        # A group with smaller blocks (e.g. a drafter's sliding
-                        # window) can end its hit inside a Mamba page. The
-                        # recurrent lookup would then take the state at the
-                        # end of that page as the state at the hit. Keep the
-                        # hit on the page grid; a sliding-window group cut
-                        # back this way must be looked up again, as its
-                        # window has to end at the new hit.
+                        # A smaller group can end inside a Mamba or host main
+                        # page. Recheck any window cut back to the page grid.
                         aligned = round_down(
                             max_hit_size_tokens, self._mamba_align_size
                         )
+                        if (span := self._stateless_window_span) is not None:
+                            aligned = self._published_window_end(
+                                req_status, aligned, num_computed_tokens, span
+                            )
                         if (
                             aligned < max_hit_size_tokens
                             and sliding_window_size_in_blocks is not None
@@ -2484,6 +2509,31 @@ class OffloadingConnectorScheduler:
 
         return store_jobs
 
+    def _stateless_window_boundaries(
+        self, status: RequestOffloadState, cap: int, span: int
+    ) -> set[int]:
+        req = status.req
+        prefill_end = min(cap, req.num_prompt_tokens)
+        boundaries = set()
+        # Prompt tokens are already committed: offer the window in the same
+        # step that computes it, including when earlier chunks are in flight.
+        for boundary in (
+            round_down(prefill_end, span),
+            round_down(req.num_prompt_tokens - 1, span),
+        ):
+            if req.num_computed_tokens < boundary <= prefill_end:
+                boundaries.add(boundary)
+
+        # The previous store frontier was capped at the committed token count,
+        # unlike the computed position, which verify can advance past B.
+        boundary = round_down(cap, span)
+        if boundary > req.num_prompt_tokens:
+            group = self._group_config_by_idx[self._sliding_window_groups[0]]
+            frontier = status.group_states[group.group_idx].next_stored_block_idx
+            if frontier * group.offloaded_block_size < boundary:
+                boundaries.add(boundary)
+        return boundaries
+
     def _prepare_unified_boundaries(self, scheduler_output: SchedulerOutput) -> None:
         """Compile complete inventories before any component acquires an owner."""
         from vllm.v1.core.kv_cache_hit_contract import chain_hash_from_request
@@ -2508,26 +2558,33 @@ class OffloadingConnectorScheduler:
             # A request can reuse B from an earlier request and publish a new
             # branch A without offering the states again.
             junction = getattr(status.req, "shared_prefix_boundary", 0)
-            if (
+            offer_junction = (
                 isinstance(junction, int)
                 and junction > 0
                 and not status.unified_junction_offered
                 and req_id in scheduler_output.num_scheduled_tokens
-            ):
-                boundaries.add(junction)
-                status.unified_junction_offered = True
-            if not boundaries:
-                continue
-            status.update_offload_keys()
-            cap = min(
-                status.req.num_computed_tokens
-                + scheduler_output.num_scheduled_tokens.get(req_id, 0),
-                status.req.num_tokens,
             )
+            scheduled = scheduler_output.num_scheduled_tokens.get(req_id, 0)
+            stateless = self._stateless_window_span is not None and scheduled > 0
+            if not boundaries and not stateless and not offer_junction:
+                continue
+            cap = min(status.req.num_computed_tokens + scheduled, status.req.num_tokens)
             if status.max_offload_tokens is not None:
                 cap = min(cap, status.max_offload_tokens)
             if self.config.offload_prompt_only:
                 cap = min(cap, status.req.num_prompt_tokens)
+            if offer_junction and (
+                self._stateless_window_span is None or junction <= cap
+            ):
+                boundaries.add(junction)
+                status.unified_junction_offered = True
+            if stateless:
+                window_boundaries = self._stateless_window_boundaries(status, cap, span)
+                status.draft_window_boundaries.update(window_boundaries)
+                boundaries.update(window_boundaries)
+            if not boundaries:
+                continue
+            status.update_offload_keys()
             handoffs = {
                 (g, b) for g, source, b in status.pending_boundary_offloads if source
             }

@@ -4,7 +4,7 @@
 """Hy4 Flash text MLA with a shared paged reader for both layer types."""
 
 from math import lcm
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import torch
 from torch import nn
@@ -49,6 +49,9 @@ from .kernels import (
 from .rotary import apply_rotary, rotary_phases
 from .splitk import decode_workspace_specs, paged_attention_splitk
 from .swa import window_indices
+
+if TYPE_CHECKING:
+    from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryLayer
 
 
 class HYV4FlashAttention(nn.Module):
@@ -222,8 +225,11 @@ class HYV4FlashAttention(nn.Module):
     ) -> torch.Tensor:
         main = metadata[self.attn.prefix]
         tokens = main.num_actual_tokens
+        # Long-context host KV: the main cache lives in host pages and only
+        # selected rows are gathered into a hot pool before attention.
+        host: HostHistoryLayer | None = getattr(self.attn, "host_history", None)
         cache = self.attn.kv_cache
-        page = cache.shape[1]
+        page = cache.shape[1] if host is None else host.store.shape.kernel_block_tokens
         indices = self.topk_indices_buffer[:tokens, : self.width]
         slots = main.slot_mapping[:tokens]
         local_width = self.width // self.dcp_world
@@ -279,6 +285,10 @@ class HYV4FlashAttention(nn.Module):
             self.selection_capture.record(
                 self.layer_idx, indices, counts, main.query_start_loc
             )
+        if host is not None:
+            return self._host_aggregate(
+                host, q, kv_c, k_pe, slots, indices, counts, sinks, lse, main.decode
+            )
         if q.is_cuda:
             if is_ds_mla_cache(cache):
                 cache_ds_mla(kv_c[:tokens], k_pe[:tokens], cache, slots)
@@ -327,6 +337,92 @@ class HYV4FlashAttention(nn.Module):
             self.scaling,
             self.kv_lora_rank,
         )
+
+    def _host_aggregate(
+        self,
+        host: "HostHistoryLayer",
+        q: torch.Tensor,
+        kv_c: torch.Tensor,
+        k_pe: torch.Tensor,
+        slots: torch.Tensor,
+        indices: torch.Tensor,
+        counts: torch.Tensor,
+        sinks: torch.Tensor | None,
+        lse: torch.Tensor | None,
+        decode: bool,
+    ) -> torch.Tensor:
+        from vllm.models.qwen4_exp.nvidia.host_kv.history import for_each_slot_pass
+
+        tokens = slots.shape[0]
+        dtype = self.attn.spec.dtype
+        # Encode this step's rows into staging, then write host pages (and
+        # resident hot slots) before this layer gathers anything.
+        staging = host.staging_rows(tokens)
+        rows = staging.view(dtype)
+        if not q.is_cuda:
+            if is_ds_mla_cache(rows):
+                kv = pack_ds_mla_torch(kv_c[:tokens], k_pe[:tokens], dtype)
+            else:
+                kv = torch.cat((kv_c[:tokens], k_pe[:tokens]), dim=-1)
+            rows[:, 0] = kv
+        else:
+            staged = torch.arange(tokens, device=slots.device)
+            if is_ds_mla_cache(rows):
+                cache_ds_mla(kv_c[:tokens], k_pe[:tokens], rows, staged)
+            else:
+                ops.concat_and_cache_mla(
+                    kv_c[:tokens], k_pe[:tokens], rows, staged, "auto", self._k_scale
+                )
+        host.write_rows(staging[:, 0], slots)
+        hot = host.hot_rows.view(dtype)
+        if q.is_cuda and decode:
+            # One fixed-shape pass, so decode and verify stay graph-capturable.
+            state, acc = current_workspace_manager().get_simultaneous(
+                *self._decode_workspace_specs
+            )
+            latent = paged_attention_splitk(
+                q[:tokens],
+                hot,
+                host.gather_slots(indices),
+                counts,
+                sinks,
+                self.scaling,
+                state,
+                acc,
+                lse=lse,
+            )
+            return self._merge_dcp(latent, lse) if lse is not None else latent
+
+        latent = q.new_empty(
+            (tokens, q.shape[1], self.kv_lora_rank),
+            dtype=q.dtype if lse is None else torch.float32,
+        )
+
+        def attend(start: int, end: int, hot_ids: torch.Tensor) -> None:
+            if q.is_cuda:
+                latent[start:end] = paged_attention(
+                    q[start:end],
+                    hot,
+                    hot_ids,
+                    counts[start:end],
+                    sinks,
+                    self.scaling,
+                    self.kv_lora_rank,
+                    lse=None if lse is None else lse[start:end],
+                )
+            else:
+                latent[start:end] = paged_attention_torch(
+                    q[start:end],
+                    hot,
+                    hot_ids,
+                    counts[start:end],
+                    self.learnable_sink_param,
+                    self.scaling,
+                    self.kv_lora_rank,
+                )
+
+        for_each_slot_pass(host, indices, attend, single_pass=False)
+        return self._merge_dcp(latent, lse) if lse is not None else latent
 
     def _merge_dcp(self, latent: torch.Tensor, lse: torch.Tensor) -> torch.Tensor:
         assert self.dcp_group is not None

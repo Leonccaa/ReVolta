@@ -403,6 +403,13 @@ def test_gpu_auto_keeps_physical_history_and_only_budgets_hot_admission():
     assert auto.segment_num_blocks() == manual.segment_num_blocks()
     assert auto.hot_pool_groups > 0
     assert "hot pool budgets admission only" in auto.describe()
+    with pytest.raises(ValueError, match="needs exactly one of"):
+        plan_long_context_capacity(
+            LongContextKVConfig(enabled=True, main_kv_placement="gpu"),
+            geo,
+            GPU_BUDGET,
+            8,
+        )
 
 
 def test_auto_still_requires_a_manually_sized_host_pool():

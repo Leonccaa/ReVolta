@@ -753,6 +753,163 @@ def test_inproc_retired_worker_keeps_pipe_close_grace(clock, monkeypatch):
     assert 104 <= process.signals[0][1] < 104.1
 
 
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "signal_term",
+        "signal_int",
+        "process_exit",
+        "process_error",
+        "inproc",
+        "direct",
+        "actor",
+        "host",
+        "lookup",
+    ],
+)
+def test_ordered_shutdown_entries_share_worker_budget(clock, monkeypatch, entry):
+    from vllm.v1.engine import core as core_module
+    from vllm.v1.engine.core_client import InprocClient
+
+    monkeypatch.setattr(core_module, "time", clock)
+    monkeypatch.setattr(core_module, "cleanup_dist_env_and_memory", lambda: None)
+
+    class Retirement:
+        isolated = False
+        retired_at = None
+
+        def __init__(self, at):
+            self.at = at
+
+        def observe(self):
+            if clock.now >= self.at:
+                self.retired_at = self.at
+            return self.retired_at is not None
+
+        def close(self):
+            pass
+
+    slow, retired = Process(clock, 109.5), Process(clock, 107.5)
+    executor = mp.MultiprocExecutor.__new__(mp.MultiprocExecutor)
+    executor.vllm_config = SimpleNamespace(shutdown_timeout=10, shutdown_reap_timeout=0)
+    executor.workers = [
+        SimpleNamespace(
+            proc=proc,
+            retirement=Retirement(at),
+            death_writer=SimpleNamespace(close=lambda: None),
+            worker_response_mq=None,
+        )
+        for proc, at in ((slow, 109), (retired, 102))
+    ]
+    core = core_module.EngineCoreProc.__new__(core_module.EngineCoreProc)
+    core.vllm_config = executor.vllm_config
+    core.model_executor = executor
+    core.scheduler = SimpleNamespace(shutdown=lambda **kwargs: None)
+    core.structured_output_manager = SimpleNamespace(clear_backend=lambda: None)
+    core._shutdown_requested_at = None
+    if entry == "host":
+        core.scheduler.host_history_pool = object()
+        core._host_kv_drained = True
+    if entry == "lookup":
+        core.lookup_stats_shutdown = SimpleNamespace(
+            lock=threading.Lock(),
+            started=False,
+            protect_uniproc=lambda: None,
+            drain_batches=lambda deadline: None,
+            finish=lambda: SimpleNamespace(isolated=False),
+        )
+
+    if entry.startswith("signal_") or entry.startswith("process_"):
+        run = core_module.EngineCoreProc.run_engine_core
+        handlers: dict[int, Mock] = {}
+        monkeypatch.setattr(core_module, "EngineCoreProc", lambda *a, **k: core)
+        monkeypatch.setattr(core_module.signal, "signal", handlers.__setitem__)
+        monkeypatch.setattr(
+            core_module,
+            "SignalCallback",
+            lambda cb: SimpleNamespace(trigger=lambda: None, stop=lambda: None),
+        )
+        for name in (
+            "maybe_register_config_serialize_by_value",
+            "set_process_title",
+            "maybe_init_worker_tracer",
+            "decorate_logs",
+            "start_watch_dog",
+        ):
+            monkeypatch.setattr(core_module, name, lambda *a, **k: None)
+        monkeypatch.setattr(
+            core_module,
+            "get_watch_dog",
+            lambda: SimpleNamespace(
+                stop=lambda: None, handle_failure=lambda reason: None
+            ),
+        )
+        monkeypatch.setattr(core_module.envs, "VLLM_SM70_IDLE_CLOCK_SECONDS", 0)
+        core.vllm_config.parallel_config = SimpleNamespace(
+            data_parallel_size=1, numa_bind=False
+        )
+        core.vllm_config.watchdog_config = None
+        core._send_engine_dead = lambda: None
+
+        def busy_loop():
+            if entry.startswith("signal_"):
+                sig = (
+                    core_module.signal.SIGTERM
+                    if entry == "signal_term"
+                    else core_module.signal.SIGINT
+                )
+                handlers[sig](sig, None)
+                clock.now = 101
+            elif entry == "process_error":
+                raise RuntimeError("engine failure")
+
+        core.run_busy_loop = busy_loop
+        if entry == "process_error":
+            with pytest.raises(RuntimeError, match="engine failure"):
+                run(vllm_config=core.vllm_config)
+        else:
+            run(vllm_config=core.vllm_config)
+    elif entry == "inproc":
+        client = InprocClient.__new__(InprocClient)
+        client.engine_core = core
+        client.shutdown()
+    elif entry == "actor":
+        core.run_busy_loop = lambda: None
+        core_module.EngineCoreActorMixin.run(core)
+    else:
+        core.shutdown()
+
+    assert core._shutdown_requested_at == 100
+    assert executor._worker_shutdown_requested_at == 100
+    assert 109.5 <= clock.now < 109.6
+    assert executor.workers[0].retirement.retired_at == 109
+    assert all(name == "term" and at >= 109 for name, at in slow.signals)
+    assert all(name != "kill" for name, _ in retired.signals)
+    if not (entry.startswith("signal_") or entry.startswith("process_")):
+        assert retired.signals and 104 <= retired.signals[0][1] < 104.1
+
+
+def test_monitor_failure_reaping_keeps_four_second_baseline(clock, monkeypatch):
+    class MonitoredProcess(Process):
+        sentinel, name = 12, "worker"
+
+    process = MonitoredProcess(clock)
+    executor = mp.MultiprocExecutor.__new__(mp.MultiprocExecutor)
+    executor.vllm_config = SimpleNamespace(shutdown_timeout=30, shutdown_reap_timeout=0)
+    executor.workers = [
+        SimpleNamespace(
+            proc=process, retirement=None, death_writer=None, worker_response_mq=None
+        )
+    ]
+    executor.failure_callback = None
+    monkeypatch.setattr(mp.multiprocessing.connection, "wait", lambda *a: [12])
+    with pytest.raises(teardown.ShutdownIncompleteError):
+        executor.start_worker_monitor(inline=True)
+    assert [name for name, _ in process.signals] == ["term", "kill"]
+    assert 104 <= process.signals[0][1] < 104.1
+    assert 108 <= process.signals[1][1] < 108.2
+
+
 def test_worker_reap_grace_starts_after_death_pipe_close(clock, monkeypatch):
     from vllm.v1.engine import core as core_module
 

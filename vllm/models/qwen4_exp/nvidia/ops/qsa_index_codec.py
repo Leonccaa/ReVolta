@@ -14,7 +14,7 @@ def store_index_int8_row(row, dims, values):
     frac = scaled - lower
     base = lower.to(tl.int32)
     codes = base + ((frac > 0.5) | ((frac == 0.5) & ((base & 1) != 0))).to(tl.int32)
-    tl.store(row + dims, tl.clamp(codes, -127, 127).to(tl.int8))
+    tl.store(row + dims, tl.minimum(tl.maximum(codes, -127), 127).to(tl.int8))
     tl.store((row + 128).to(tl.pointer_type(tl.float32)), scale)
 
 

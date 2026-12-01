@@ -3,7 +3,7 @@
 """CPU tests of VLLM_SM70_QWEN38_GDN_NO_PACK admission and routing.
 
 No GPU arithmetic: the native dual launch is replaced by an FP64 emulation, so
-the switch, the 2..48 row range, the shape/layout/policy admission, the GDN
+the switch, the 2..64 row range, the shape/layout/policy admission, the GDN
 input route and the loader's pack skip are checked on a GPU-less host. Numerical
 evidence: tests/kernels/test_sm70_gdn_input_rowmajor.py (V100).
 """
@@ -97,12 +97,12 @@ def test_env_default_off_and_opt_in(monkeypatch):
 
 
 def test_row_range_and_plan():
-    assert [m for m in range(0, 60) if rowmajor.rows_admitted(m)] == list(range(2, 49))
+    assert [m for m in range(0, 70) if rowmajor.rows_admitted(m)] == list(range(2, 65))
     # Same plan as the N=4120, K=2560 entry of the generic skinny table.
     assert rowmajor.SkinnyConfig(1, 1, 2, 1) == rowmajor.PLAN
 
 
-@pytest.mark.parametrize("m", (2, 5, 16, 17, 33, 48))
+@pytest.mark.parametrize("m", (2, 5, 16, 17, 33, 48, 49, 56, 57, 64))
 def test_helper_launch(fake_native, weights, m):
     wq, wb = weights
     x = _half(m, 2560, seed=m)
@@ -124,7 +124,7 @@ def test_helper_rejections(fake_native, weights, monkeypatch):
     x = _half(20, 2560, seed=4)
     rejected = {
         "m1": (x[:1], wq, wb),
-        "m49": (_half(49, 2560, seed=5), wq, wb),
+        "m65": (_half(65, 2560, seed=5), wq, wb),
         "3d": (x.view(4, 5, 2560), wq, wb),
         "x_dtype": (x.float(), wq, wb),
         "qkvz_shape": (x, wq[:4088].contiguous(), wb),
@@ -163,18 +163,18 @@ def test_route_unchanged_when_unset(fake_native, weights):
     assert not fake_native
 
 
-def test_route_serves_2_to_48_rows_when_set(fake_native, weights, monkeypatch):
+def test_route_serves_2_to_64_rows_when_set(fake_native, weights, monkeypatch):
     wq, wb = weights
     monkeypatch.setenv(ENV, "1")
-    for m in (2, 5, 8, 9, 16, 17, 24, 25, 40, 48):
+    for m in (2, 5, 8, 9, 16, 17, 24, 25, 40, 48, 49, 57, 64):
         x = _half(m, 2560, seed=20 + m)
         _assert_equal(
             gemv._qwen38_sm70_fp16_gdn_input(x, wq, wb), _reference(x, wq, wb)
         )
         assert fake_native[-1] == (m, rowmajor.PLAN)
     count = len(fake_native)
-    # M=1 (decode GEMV / prefill fallback) and M>48 keep the existing routes.
-    for m in (1, 49, 64):
+    # M=1 (decode GEMV / prefill fallback) and M>64 keep the existing routes.
+    for m in (1, 65, 80):
         x = _half(m, 2560, seed=30 + m)
         _assert_equal(
             gemv._qwen38_sm70_fp16_gdn_input(x, wq, wb), _linear_split(x, wq, wb)

@@ -2,12 +2,12 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 //
 // SM70 small-M FP16 dense GEMM: out[M, N] = x[M, K] @ w[N, K]^T (+ bias),
-// M = 1..48, reading the original row-major checkpoint weight in place (no
+// M = 1..64, reading the original row-major checkpoint weight in place (no
 // packed copy). Volta mma.m8n8k4 (FP16 x FP16 -> FP32), one rounding to FP16.
 //
 // Dataflow (the quadpair-split-K form of qwen38_dense_batch_sm70_out, widened
 // to the grouped-decode row blocks of awq_grouped_decode_sm70.cu):
-//   * RB = ceil(M / 8) row blocks (1..6) share every B fragment, so each
+//   * RB = ceil(M / 8) row blocks (1..8) share every B fragment, so each
 //     weight element is read once per call for all M rows.
 //   * The four quadpairs of a warp own interleaved K chunks of one 64-element
 //     K step: quadpair q reads elements [8q, 8q + 8) and [32 + 8q, 40 + 8q).
@@ -47,8 +47,8 @@
 
 namespace {
 
-constexpr int kMaxRows = 48;
-constexpr int kMaxRowBlocks = (kMaxRows + 7) / 8;  // 6
+constexpr int kMaxRows = 64;
+constexpr int kMaxRowBlocks = (kMaxRows + 7) / 8;  // 8
 constexpr int kMaxWarps = 8;                       // warps_n * warps_k
 constexpr int kMaxSplits = 64;
 
@@ -326,7 +326,7 @@ void launch_main(const SkinnyParams& p, int warps_n, int warps_k, int ctas,
 template <int NG>
 void dispatch_rb(int rb, const SkinnyParams& p, int warps_n, int warps_k,
                  int ctas, int splits, cudaStream_t stream) {
-  static_assert(kMaxRowBlocks == 6, "add the new row-block variants");
+  static_assert(kMaxRowBlocks == 8, "add the new row-block variants");
   if constexpr (NG == 4) {
     // 4 column groups keep 32 accumulators per row block: at most 24 rows.
     TORCH_CHECK(rb <= 3, "fp16_skinny_gemm: ng=4 supports at most 24 rows");
@@ -358,8 +358,14 @@ void dispatch_rb(int rb, const SkinnyParams& p, int warps_n, int warps_k,
       case 5:
         launch_main<NG, 5>(p, warps_n, warps_k, ctas, splits, stream);
         break;
-      default:
+      case 6:
         launch_main<NG, 6>(p, warps_n, warps_k, ctas, splits, stream);
+        break;
+      case 7:
+        launch_main<NG, 7>(p, warps_n, warps_k, ctas, splits, stream);
+        break;
+      default:
+        launch_main<NG, 8>(p, warps_n, warps_k, ctas, splits, stream);
         break;
     }
   }

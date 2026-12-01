@@ -5,15 +5,13 @@
 The paged scorer (`qsa.qsa_mqa_paged`) loads every 64-key tile once per query row. In a
 decode batch the rows of one request share their page table, so this scorer loads each
 tile once per segment of up to four rows of one request and multiplies it by those rows
-together: four rows x four heads form one 128x16 query block, the same 64x128 by 128x16
-dot shape, the same 2 warps and the same software-pipelined tile loop as the paged
-kernel, and each row's score is reduced over the same 16 lanes as there, with the other
-rows' lanes zeroed. On SM70 this gives bitwise the same scores and visible lengths as
-the paged scorer (measured over the decode shapes of DFlash2 and MTP4 at 4 and 8
-requests and 32K to 256K tokens, eager and through CUDA graphs) while reading the keys a
-quarter as often. The query blocks are loaded once before the tile loop; loading them
-inside the loop, a data-dependent branch in the loop body, 8-row segments or more warps
-either spill the key tile at 2 warps or change the reduction order (not bitwise).
+together: four rows x four heads form one 128x16 query block. The dot shape and the
+software-pipelined tile loop match the paged kernel; each row's score is reduced over
+16 lanes with the other rows' lanes zeroed. On SM70 the two-warp FP16 path gives bitwise
+the same scores and visible lengths as the paged scorer (measured over the decode
+shapes of DFlash2 and MTP4 at 4 and 8 requests and 32K to 256K tokens, eager and through
+CUDA graphs) while reading the keys a quarter as often. The INT8 path uses four warps
+to distribute dequantization. Query blocks are loaded once before the tile loop.
 
 Segments are built on the device into a fixed [M, 3] descriptor buffer (no host
 readback), so the call can be captured in a CUDA graph; unused slots launch and exit.
@@ -180,6 +178,9 @@ def _segment_scores(
             cache + tl.maximum(page, 0).to(tl.int64) * sk0 + (columns % PAGE_SIZE) * sk1
         )
         key_live = valid & (columns < num_columns)
+        if cache.dtype.element_ty == tl.int8:
+            # Use the FP32 scale's row alignment for vectorized code loads.
+            key_rows = tl.multiple_of(key_rows, 4)
         keys = tl.load(
             key_rows[:, None] + dims[None, :] * sk3,
             key_live[:, None],
@@ -393,7 +394,7 @@ def qsa_mqa_request_segments(
                 MAX_ROWS=max_rows,
                 TILES_PER_PROG=tiles_per_prog,
                 STAGES=2,
-                num_warps=2,
+                num_warps=4 if cache.dtype == torch.int8 else 2,
             )
     return workspace.scores, workspace.visible
 

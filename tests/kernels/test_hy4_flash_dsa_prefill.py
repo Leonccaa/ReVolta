@@ -164,8 +164,10 @@ def test_dsa_prefill_paged_and_hot_passes(
 def test_dsa_prefill_rejects_wrong_row_mask():
     from vllm.models.hy_v4_flash.sm70.dsa_prefill import _block_union, _launch_prefill
 
-    q = torch.ones((2, 32, 576), device="cuda", dtype=torch.float16)
+    # Zero logits isolate row membership; distinct values expose slot swaps.
+    q = torch.zeros((2, 32, 576), device="cuda", dtype=torch.float16)
     cache = torch.ones((1, 32, 576), device="cuda", dtype=q.dtype)
+    cache[0, 1, :512] = 2
     slots = torch.tensor([[0, 1], [1, -1]], device="cuda")
     counts = torch.tensor([2, 1], device="cuda", dtype=torch.int32)
     blocks = torch.tensor([[0, 2]], device="cuda", dtype=torch.int32)
@@ -179,9 +181,12 @@ def test_dsa_prefill_rejects_wrong_row_mask():
 
     good = run()
     _compare(good, want, lse, ref_lse)
+    good_lse = lse.clone()
     masks[0, 1] ^= 2  # Remove only the second row's sole selected token.
     bad = run()
     with pytest.raises(AssertionError):
         _compare(bad, want, lse, ref_lse)
     torch.testing.assert_close(bad[0], good[0], atol=0, rtol=0)
+    torch.testing.assert_close(lse[0], good_lse[0], atol=0, rtol=0)
+    assert torch.count_nonzero(bad[1]) == 0
     assert torch.isneginf(lse[1]).all()

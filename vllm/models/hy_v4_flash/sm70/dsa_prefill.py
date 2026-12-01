@@ -89,35 +89,36 @@ def _fragments(x, M: tl.constexpr, N: tl.constexpr):
 
 @triton.constexpr_function
 def _layouts(n):
-    # Quadpairs vary along M and N. Warps vary along M (bits 4/5),
-    # and along V (bit 4) for PV; the latter warp bit is replicated for QK.
+    # Put the N quadpair bit next to the N fragment lane bit. Triton 3.6
+    # lowers the softmax reductions using contiguous lane bits 1 and 2.
+    # Warps vary along M (bits 4/5) and V (bit 4); QK replicates the V bit.
     cols = [1 << bit for bit in range(5, n.bit_length() - 1)]
     nb = 16 if n > 16 else 0
     linear = gl.DistributedLinearLayout
     frag = linear(
         [[0, d // 8, 0] for d in cols],
-        [[0, 0, 1], [0, 0, 2], [1, 0, 0], [0, 1, 0], [0, 0, 4]],
+        [[0, 0, 1], [0, 0, 2], [0, 1, 0], [1, 0, 0], [0, 0, 4]],
         [[2, 0, 0], [4, 0, 0], [0, nb // 8, 0]],
         [],
         [8, n // 8, 8],
     )
     a = linear(
         [[0, 1], [0, 2]],
-        [[1, 0], [2, 0], [8, 0], [0, 0], [4, 0]],
+        [[1, 0], [2, 0], [0, 0], [8, 0], [4, 0]],
         [[16, 0], [32, 0], [0, 0]],
         [],
         [64, 4],
     )
     b = linear(
         [[0, 1], [0, 2]] + [[d, 0] for d in cols],
-        [[1, 0], [2, 0], [0, 0], [8, 0], [4, 0]],
+        [[1, 0], [2, 0], [8, 0], [0, 0], [4, 0]],
         [[0, 0], [0, 0], [nb, 0]],
         [],
         [n, 4],
     )
     c = linear(
         [[0, 4], [2, 0], [0, 1]] + [[0, d] for d in cols],
-        [[1, 0], [0, 2], [8, 0], [0, 8], [4, 0]],
+        [[1, 0], [0, 2], [0, 8], [8, 0], [4, 0]],
         [[16, 0], [32, 0], [0, nb]],
         [],
         [64, n],

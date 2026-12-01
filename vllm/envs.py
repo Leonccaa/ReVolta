@@ -425,7 +425,7 @@ if TYPE_CHECKING:
     VLLM_SM70_NVFP4_QWEN38_MOE_RAW_SCALE: bool = False
     VLLM_SM70_NVFP4_QWEN38_MOE_RAW_GROUPED_DECODE: bool = False
     VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154: bool = True
-    VLLM_SM70_NVFP4_RAW_GROUPED_NARROW_V154: bool = False
+    VLLM_SM70_NVFP4_RAW_GROUPED_NARROW_V154: bool = True
     VLLM_SM70_NVFP4_QWEN38_MOE_W2_DIRECT_REDUCE: bool = True
     VLLM_SM70_NVFP4_QWEN38_MOE_INDEXED_PREFILL: bool = True
     VLLM_SM70_NVFP4_QWEN38_MOE_FUSED_SWIGLU_PREFILL: bool = True
@@ -6218,15 +6218,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
         user_visible=False,
     ),
     "VLLM_SM70_NVFP4_RAW_GROUPED_NARROW_V154": env_var(
-        lambda: bool(int(os.getenv("VLLM_SM70_NVFP4_RAW_GROUPED_NARROW_V154", "0"))),
+        lambda: bool(int(os.getenv("VLLM_SM70_NVFP4_RAW_GROUPED_NARROW_V154", "1"))),
         description=(
             "Use native v154 raw grouped NVFP4 MoE for 3-5 row target decode "
             "on SM70 TP4 Qwen3.8 with equal interleaved gate/up global scales. "
-            "Requires raw grouped decode and the V2 model runner."
+            "Requires raw grouped decode and the V2 model runner; other "
+            "deployments are unaffected. Set 0 to disable."
         ),
-        category="experimental",
-        declared_default="False",
-        effective_default="False",
+        category="tuning",
+        declared_default="True",
+        effective_default="True",
         automatic_conditions=(),
         acceleration_paths=("TurboMind NVFP4",),
         user_visible=False,

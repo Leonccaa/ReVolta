@@ -321,6 +321,7 @@ Every variable below is read once per process (deployment scope). Columns: type 
 | `VLLM_SM70_HOST_DECODE_FAST` | bool | `True` | 0, 1 | tuning | 0.2.0 | Host KV only: fused decode kernels for the history in host memory. Set 0 to use the original kernels. |
 | `VLLM_SM70_MTP_KV_ONLY_PREFILL` | bool | `True` | 0, 1 | tuning | 0.2.0 | Lets the MTP draft skip work during chunked prefill; see [MTP settings](speculative-decoding.md#mtp-settings-you-can-change). It can change floating-point rounding. Set 0 for full draft prefill. |
 | `VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154` | bool | `True` | 0, 1 | tuning | 0.2.0 | NVFP4 MoE decode kernel for 41–64 rows, on by default from 0.2.1. Applies only with raw grouped decode, Model Runner V2 and equal gate/up global scales; other deployments are unchanged. Set 0 to use the ordinary route. |
+| `VLLM_SM70_NVFP4_RAW_GROUPED_NARROW_V154` | bool | `True` | 0, 1 | tuning | 0.2.0 | NVFP4 MoE decode kernel for 3–5 rows, on by default from 0.2.1. Applies only with raw grouped decode, Model Runner V2 and equal gate/up global scales; other deployments are unchanged. Set 0 to use the ordinary route. |
 | `VLLM_SM70_QSA_LOCAL_INPUTS_FUSED` | bool | `True` | 0, 1 | tuning | 0.2.0 | One fused kernel for the index metadata of the DCP-sharded QSA scorer. Set 0 to use the reference implementation. |
 | `VLLM_SM70_QSA_SHORT_APPEND` | bool | `True` | 0, 1 | tuning | 0.2.0 | Lets short prompt continuations on a long cached context use the faster cuBLAS QSA scorer. Near-tied block selection can differ from the paged scorer. Set 0 to keep the paged scorer. |
 
@@ -385,12 +386,6 @@ The ReVolta profile (`vllm/revolta_profile.py`) sets these on SM70 + TP4 + FP16 
 | `VLLM_SM70_SKIP_REJECTED_BATCH_PACKS` | bool | `False` | `1` | 0, 1 | experimental | 0.1.0 | Skips weight packs that are never used, about 199 MiB per GPU. |
 | `VLLM_USE_AOT_COMPILE` | bool | `False` | `0` | 0, 1 | configuration | 1Cat | Ahead-of-time compile reuse. The profile sets 0. |
 | `VLLM_V2_CUDAGRAPH_MEM_MIB` | float | `0.0` | `700` (AWQ), `700` (NVFP4), `1200` (DFlash2), `1000` (AWQ+DFlash2, planar KV), `1150` (AWQ+DFlash2, planar KV, positive mixed-prefill target), `1024` (NVFP4+DFlash2, planar KV), `600` (fixed MTP, planar KV), `705` (dynamic MTP, planar KV), `800` (dynamic MTP with 5+ drafts, planar KV) | MiB | configuration | 1Cat | CUDA graph memory reserved per GPU before the KV cache is sized. The profile picks the value by method, checkpoint and KV format; see [CUDA graph reserve](#cuda-graph-reserve). Raise it if the startup log warns that the graphs took more than the reserve. |
-
-### Experimental switches (off by default)
-
-| Name | Type | Default | Range | Category | Since | Effect and trade-off |
-|---|---|---|---|---|---|---|
-| `VLLM_SM70_NVFP4_RAW_GROUPED_NARROW_V154` | bool | `False` | 0, 1 | experimental | 0.2.0 | Opt-in NVFP4 MoE decode kernel for 3–5 rows. Needs raw grouped decode, Model Runner V2 and equal gate/up global scales. |
 
 ### Anonymous usage statistics
 

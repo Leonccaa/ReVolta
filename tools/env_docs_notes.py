@@ -626,12 +626,14 @@ NOTES: dict[str, dict[str, str]] = {
         metrics="",
     ),
     "VLLM_SM70_NVFP4_RAW_GROUPED_NARROW_V154": dict(
-        section="research",
+        section="promoted",
         since="0.2.0",
         range="0, 1",
         tradeoff=(
-            "Opt-in NVFP4 MoE decode kernel for 3–5 rows. Needs raw grouped decode,"
-            " Model Runner V2 and equal gate/up global scales."
+            "NVFP4 MoE decode kernel for 3–5 rows, on by default from 0.2.1. "
+            "Applies only with raw grouped decode, Model Runner V2 and equal "
+            "gate/up global scales; other deployments are unchanged. Set 0 to "
+            "use the ordinary route."
         ),
         metrics="",
     ),

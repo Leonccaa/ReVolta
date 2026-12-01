@@ -43,11 +43,20 @@ def test_m48_default_on(monkeypatch):
     assert not envs.VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154
 
 
+def test_narrow_default_on(monkeypatch):
+    monkeypatch.delenv("VLLM_SM70_NVFP4_RAW_GROUPED_NARROW_V154", raising=False)
+    envs.disable_envs_cache()
+    assert envs.VLLM_SM70_NVFP4_RAW_GROUPED_NARROW_V154
+    monkeypatch.setenv("VLLM_SM70_NVFP4_RAW_GROUPED_NARROW_V154", "0")
+    envs.disable_envs_cache()
+    assert not envs.VLLM_SM70_NVFP4_RAW_GROUPED_NARROW_V154
+
+
 @pytest.fixture
 def m48_layer(monkeypatch):
     monkeypatch.setenv("VLLM_SM70_NVFP4_QWEN38_MOE_RAW_GROUPED_DECODE", "1")
     monkeypatch.setenv("VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154", "1")
-    monkeypatch.delenv("VLLM_SM70_NVFP4_RAW_GROUPED_NARROW_V154", raising=False)
+    monkeypatch.setenv("VLLM_SM70_NVFP4_RAW_GROUPED_NARROW_V154", "0")
     envs.disable_envs_cache()
     monkeypatch.setattr(
         moe.sm70_ops, "has_nvfp4_raw_grouped_decode_dispatch", lambda: True

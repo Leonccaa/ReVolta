@@ -3805,7 +3805,7 @@ class Scheduler(SchedulerInterface):
                 plan = FlushPlan(
                     ssd.options["shutdown_flush_timeout_s"], deadline, None, "ok"
                 )
-            # Design 3.5 step 4 (after executor shutdown), then step 5.
+            # Design 3.5 step 4 (after the Host KV drain), then step 5.
             run_final_flush(ssd, plan, ssd.clock())
             ssd.close(deadline=deadline)
         if self.host_region is not None:

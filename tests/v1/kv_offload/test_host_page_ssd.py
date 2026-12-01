@@ -1038,8 +1038,10 @@ def test_engine_fs_and_ssd_share_deadline_without_extra_grace(
     engine = EngineCore.__new__(EngineCore)
     engine.scheduler = scheduler
     engine.vllm_config = SimpleNamespace(shutdown_timeout=5.2)
+    executor_stops = []
     engine.model_executor = SimpleNamespace(
-        collective_rpc=lambda *_, **__: [(0, None, None)], shutdown=lambda: None
+        collective_rpc=lambda *_, **__: [(0, None, None)],
+        shutdown=lambda: executor_stops.append(env.ssd.quarantined),
     )
     engine.structured_output_manager = SimpleNamespace(clear_backend=lambda: None)
     monkeypatch.setattr("vllm.v1.engine.core.cleanup_dist_env_and_memory", lambda: None)
@@ -1055,6 +1057,8 @@ def test_engine_fs_and_ssd_share_deadline_without_extra_grace(
         assert manager._shutdown_deadline == engine.shutdown_deadline()
         assert scheduler.host_kv_flush_plan.deadline == engine.shutdown_deadline()
         assert env.ssd.quarantined and engine._host_kv_quarantined
+        # The SSD shutdown timed out first; the executor is still stopped.
+        assert executor_stops == [True]
         assert not getattr(engine, "_host_kv_shutdown_complete", False)
         assert scheduler.host_region is region and scheduler.host_kv_ssd is env.ssd
         assert env.table.get(handle).io and not released

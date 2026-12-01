@@ -292,6 +292,10 @@ def _qsa_mqa_paged_kernel(
             + safe_physical_page * stride_cache_block
             + page_offset * stride_cache_token
         )
+        if k_cache_ptr.dtype.element_ty == tl.int8:
+            # Row alignment for the trailing FP32 scale also lets Triton
+            # vectorize the byte loads before dequantization.
+            key_rows = tl.multiple_of(key_rows, 4)
         keys = tl.load(
             key_rows[:, None] + dims[None, :] * stride_cache_dim,
             mask=page_valid[:, None] & (dims[None, :] < HEAD_DIM),
@@ -1346,11 +1350,13 @@ def qsa_mqa_paged(
     visible_blocks = torch.empty(q.shape[0], dtype=torch.int32, device=q.device)
     if not q.shape[0] or not columns:
         return logits, visible_blocks
-    sm70_single_token = q.shape[0] == 1 and current_platform.is_device_capability(70)
-    # On V100 the GB300 decode tile leaves the 128-d scorer badly
-    # under-occupied. A 32-column, two-warp tile preserves the selected QSA
-    # blocks while exposing enough independent CTAs for the single-row path.
-    BLOCK_N = 32 if sm70_single_token else 64
+    sm70 = (
+        q.shape[0] == 1 or k_cache.dtype == torch.int8
+    ) and current_platform.is_device_capability(70)
+    # The smaller single-row tile exposes more independent CTAs on V100.
+    BLOCK_N = 32 if sm70 and q.shape[0] == 1 else 64
+    # Spread INT8 dequantization across more lanes without changing the dot tile.
+    num_warps = 4 if sm70 and BLOCK_N == 64 and k_cache.dtype == torch.int8 else 2
     BLOCK_D = max(16, triton.next_power_of_2(q.shape[2]))
     MAX_N = max(16, triton.next_power_of_2(q.shape[1]))
     # Tuned on GB300: larger row batches provide enough parallelism to reuse Q.
@@ -1392,7 +1398,7 @@ def qsa_mqa_paged(
         COMPRESS_RATIO=compress_ratio,
         INDEX_DCP_WORLD=index_dcp_world_size,
         INDEX_DCP_RANK=index_dcp_rank,
-        num_warps=2,
+        num_warps=num_warps,
     )
     return logits, visible_blocks
 

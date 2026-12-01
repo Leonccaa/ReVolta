@@ -1032,26 +1032,24 @@ class EngineCore:
                 if receipt.isolated:
                     return
             self.structured_output_manager.clear_backend()
+            # Host KV is drained: persist (SSD final flush) before the executor
+            # stop, whose host-memory release is bounded by worker reaping.
+            if self.scheduler and deadline is not None:
+                with _shutdown_step("scheduler-shutdown"):
+                    self.scheduler.shutdown(deadline=deadline)
             if self.model_executor:
                 with _shutdown_step("model-executor-shutdown"):
-                    if deadline is None:
-                        self.model_executor.shutdown()
-                    else:
-                        from vllm.v1.kv_offload.host.shutdown import wait_until
-
-                        wait_until(
-                            self.model_executor.shutdown, deadline, "executor-stop"
-                        )
-            if self.scheduler:
+                    self.model_executor.shutdown()
+            if self.scheduler and deadline is None:
                 with _shutdown_step("scheduler-shutdown"):
-                    if deadline is None:
-                        self.scheduler.shutdown()
-                    else:
-                        self.scheduler.shutdown(deadline=deadline)
+                    self.scheduler.shutdown()
         except TimeoutError:
             if host_pool is None:
                 raise
             self._host_kv_quarantined = True
+            if self.vllm_config.shutdown_timeout == 0:
+                logger.info("Host KV drain skipped (shutdown_timeout=0)")
+                return
             logger.exception(
                 "Host KV shutdown quarantined (not a successful drain or SIGKILL): "
                 "deadline=%s status=%s pending_seals=%d missing_ranks=%s",
@@ -1840,7 +1838,10 @@ class EngineCoreProc(EngineCore):
             and deadline is not None
             and time.monotonic() >= deadline
         ):
-            logger.error("Host KV request-drain budget exhausted; entering shutdown")
+            if self.vllm_config.shutdown_timeout:
+                logger.error(
+                    "Host KV request-drain budget exhausted; entering shutdown"
+                )
             return False
 
         # Exit when no work remaining

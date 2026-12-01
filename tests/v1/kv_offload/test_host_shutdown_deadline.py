@@ -105,3 +105,68 @@ def test_tiering_uses_scheduler_deadline_and_never_unlinks_live_io():
         tier.shutdown()
         region.cleanup()
         owner.cleanup()
+
+
+def _host_engine(monkeypatch, core, timeout, executor, scheduler):
+    monkeypatch.setattr(core, "cleanup_dist_env_and_memory", lambda: None)
+    engine = core.EngineCore.__new__(core.EngineCore)
+    engine.vllm_config = SimpleNamespace(shutdown_timeout=timeout)
+    engine.scheduler = scheduler
+    engine.model_executor = executor
+    engine.structured_output_manager = SimpleNamespace(clear_backend=lambda: None)
+    engine.batch_queue = []
+    return engine
+
+
+def test_slow_executor_stop_cannot_skip_ssd_final_flush(monkeypatch):
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.engine import core
+    from vllm.v1.kv_offload.host import persist
+
+    events = []
+    monkeypatch.setattr(
+        persist, "run_final_flush", lambda ssd, plan, now: events.append("flush")
+    )
+    scheduler = Scheduler.__new__(Scheduler)
+    scheduler.kv_event_publisher = scheduler.connector = None
+    scheduler.ec_connector = scheduler.host_region = None
+    scheduler.host_history_pool = SimpleNamespace()
+    scheduler.host_kv_ssd = SimpleNamespace(
+        options={"shutdown_flush_timeout_s": 10.0},
+        clock=time.monotonic,
+        close=lambda deadline: events.append("ssd-close"),
+        quarantined=False,
+    )
+
+    def slow_stop():
+        # Host-memory release outlives the shared deadline (t0 + 0.1 s).
+        time.sleep(0.3)
+        events.append("executor-stop")
+
+    executor = SimpleNamespace(shutdown=slow_stop)
+    engine = _host_engine(monkeypatch, core, 5.1, executor, scheduler)
+    engine._host_kv_drained = True
+    engine.shutdown()
+    assert events == ["flush", "ssd-close", "executor-stop"]
+    assert not getattr(engine, "_host_kv_quarantined", False)
+    assert engine._resources_shutdown_complete
+
+
+def test_zero_budget_skips_drain_and_flush_without_error_log(monkeypatch):
+    from vllm.v1.engine import core
+
+    events = []
+    executor = SimpleNamespace(
+        collective_rpc=lambda *a, **k: events.append("drain"),
+        shutdown=lambda: events.append("executor-stop"),
+    )
+    scheduler = SimpleNamespace(
+        host_history_pool=SimpleNamespace(),
+        shutdown=lambda **_: events.append("flush"),
+    )
+    engine = _host_engine(monkeypatch, core, 0, executor, scheduler)
+    monkeypatch.setattr(core.logger, "exception", lambda *a: events.append("error"))
+    engine.shutdown()
+    assert events == []
+    assert engine._host_kv_quarantined
+    assert not getattr(engine, "_resources_shutdown_complete", False)

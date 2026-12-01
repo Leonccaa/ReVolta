@@ -663,11 +663,17 @@ class KernelConfig:
     """Share FP16 indexer keys across M2..8 queries of one request on SM70
     (1CatAI #1127; opt-in here, also VLLM_SM70_QSA_SHARED_KEY=1)."""
 
+    sm70_hc_down_fixed_order: bool = False
+    """Compute the SM70 prefill HyperConnection down projection with a fixed
+    two-segment FP32 kernel whose per-row result does not depend on the chunk
+    size (cuBLAS changes its split-K with M). Used only for batches that contain
+    prefill rows; decode paths keep their own projections. Off by default."""
+
     sm70_qsa_fused_topk: bool = False
     """Use native fused scoring and exact Top-512 for replicated SM70 QSA
     decode and verification batches."""
 
-    sm70_qsa_paged_fp16_h12: bool = False
+    sm70_qsa_paged_fp16_h12: bool = True
     """Use the native FP16 paged QSA reader for eligible TP4/DCP2 target
     decode on SM70, including the hot pool of host main K/V. Its reduction
     and probability rounding differ."""
@@ -712,6 +718,12 @@ class KernelConfig:
     PCIe V100s at fixed K3, warm 32K C1 took 1.23% less time per round and
     short C2 saved 0.096 ms at the paired median. The packed path retains
     its existing precedence.
+    """
+
+    qsa_index_int8: bool = True
+    """Store 128-wide FP16 NVIDIA QSA compressed index keys as INT8 codes
+    with one FP32 scale per group. False keeps the FP16 index. This does
+    not change the raw key ring or the main KV cache format.
     """
 
     qsa_dcp_index_shard: bool | None = None
@@ -830,7 +842,6 @@ class KernelConfig:
                 for name in (
                     "sm70_hc_ll_async",
                     "sm70_sparse_target_sampling",
-                    "sm70_qsa_paged_fp16_h12",
                 )
                 if name in raw
             )

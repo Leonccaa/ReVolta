@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Qwen3.8 GDN input projection for 2..48 rows on the row-major weights (SM70).
+"""Qwen3.8 GDN input projection for 2..64 rows on the row-major weights (SM70).
 
 Opt-in ``VLLM_SM70_QWEN38_GDN_NO_PACK=1``: the loader does not build the
 packed N32/K16 copy of ``in_proj_qkvz``/``in_proj_ba`` (725.6 MiB per TP4
-rank), and :func:`gdn_input_rowmajor` serves 2..48 decode/verify rows with the
+rank), and :func:`gdn_input_rowmajor` serves 2..64 decode/verify rows with the
 SM70 FP16 skinny dual GEMM ``fp16_skinny_gemm2_sm70_out``
 (``csrc/sm70_turbomind/ops/fp16_skinny_gemm_sm70.cu``) on the original
 checkpoint weights. One launch computes both projections and writes
@@ -30,7 +30,7 @@ from vllm.platforms import current_platform
 logger = init_logger(__name__)
 
 MIN_ROWS = 2
-MAX_ROWS = 48  # kMaxRows of the native op
+MAX_ROWS = 64  # kMaxRows of the native op
 QKVZ_SHAPE = (4096, 2560)
 BA_SHAPE = (24, 2560)
 # Output column splits: qkvz -> qkv | z, ba -> b | a.
@@ -166,7 +166,7 @@ def gdn_input_rowmajor(
     plan = plan_for(m, use_k4=use_k4)
     _launch2(outs, x2d, qkvz_weight, ba_weight, _workspace(x2d, plan, n0 + n1), plan)
     logger.info_once(
-        "SM70 Qwen3.8 GDN input: row-major skinny dual GEMM for 2..48 rows "
+        "SM70 Qwen3.8 GDN input: row-major skinny dual GEMM for 2..64 rows "
         "(K4=%s, per-M ng=2 plan=%s).",
         use_k4,
         _SKINNY_MPLAN,

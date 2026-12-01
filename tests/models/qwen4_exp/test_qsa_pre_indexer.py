@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Correctness tests for the fused QSA pre-indexer."""
 
+import os
+
 import pytest
 import torch
 
@@ -9,6 +11,10 @@ from vllm.models.qwen4_exp.common.qsa_cache import (
     canonical_qsa_rope_positions,
     circular_qsa_slot_mapping,
     compressed_qsa_slot_mapping,
+)
+from vllm.models.qwen4_exp.common.qsa_index_codec import (
+    decode_qsa_index_int8,
+    encode_qsa_index_int8,
 )
 from vllm.models.qwen4_exp.nvidia.indexer_qsa import apply_qsa_rope
 from vllm.models.qwen4_exp.nvidia.ops.qsa import (
@@ -306,3 +312,86 @@ def test_qsa_fused_pre_indexer_matches_unfused(
     torch.testing.assert_close(
         fused_compressed, unfused_compressed, rtol=RTOL, atol=ATOL
     )
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() and os.getenv("TRITON_INTERPRET") != "1",
+    reason="Requires CUDA or the Triton CPU interpreter",
+)
+@pytest.mark.parametrize(
+    "use_fused",
+    [False, pytest.param(True, marks=requires_qsa_kernels)],
+)
+def test_int8_writers_only_store_closed_groups(monkeypatch, use_fused):
+    device = "cuda" if current_platform.is_cuda() else "cpu"
+    if device == "cpu":
+        monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+    positions = torch.arange(4, 15, device=device)
+    requests = torch.zeros_like(positions, dtype=torch.int32)
+    starts = torch.tensor([0, positions.numel()], dtype=torch.int32, device=device)
+    table = torch.tensor([[2, 1]], dtype=torch.int32, device=device)
+    slots = compressed_qsa_slot_mapping(table, requests, positions, 2, CR)
+    raw_slots = (positions % CR).to(torch.int64)
+    raw_table = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    work = torch.tensor([[0, 0], [0, 1], [-1, -1]], dtype=torch.int32, device=device)
+    keys = torch.randn((positions.numel(), D), dtype=torch.float16, device=device)
+    q = torch.zeros_like(keys)
+    q_out = torch.empty_like(q[:, None])
+    weight = torch.zeros(D, dtype=q.dtype, device=device)
+    angles = torch.randn((15, D // 4), dtype=q.dtype, device=device)
+    cos_sin = torch.cat((angles.cos(), angles.sin()), dim=-1)
+
+    def fused(cache):
+        raw = keys.new_zeros((1, CR, 1, D))
+        qsa_pre_indexer(
+            q,
+            keys,
+            positions,
+            cos_sin,
+            weight,
+            weight,
+            EPS,
+            q_out,
+            raw,
+            raw_slots,
+            raw_table,
+            starts,
+            positions,
+            cache,
+            slots,
+            work,
+            compress_ratio=CR,
+            mrope_section=None,
+            rope_pos_offset=None,
+        )
+        return raw
+
+    # Non-adjacent physical pages and a padded stride, with untouched bytes
+    # distinguishable from any valid stored row.
+    storage = torch.full((3, 280), -128, dtype=torch.int8, device=device)
+    expected = storage.clone()
+    int8 = storage.as_strided((3, 2, 1, 132), (280, 132, 132, 1))
+    expected_view = expected.as_strided(int8.shape, int8.stride())
+    live = slots >= 0
+    pages, rows = slots[live] // 2, slots[live] % 2
+    assert slots[live].tolist() == [5, 2]
+    if use_fused:
+        fp16 = keys.new_zeros((3, 2, 1, D))
+        raw_fp16 = fused(fp16)
+        raw_int8 = fused(int8)
+        torch.testing.assert_close(raw_int8, raw_fp16, rtol=0, atol=0)
+        dense = fp16[pages, rows]
+    else:
+        keys[3] = 0
+        keys[7, :5] = keys.new_tensor([127.0, 1.5, 2.5, -1.5, -2.5])
+        qsa_store_cache_rows(int8, slots, keys)
+        dense = keys[live, None]
+    reference = encode_qsa_index_int8(dense)
+    torch.testing.assert_close(
+        decode_qsa_index_int8(int8[pages, rows]),
+        decode_qsa_index_int8(reference),
+        rtol=0,
+        atol=0,
+    )
+    expected_view[pages, rows] = int8[pages, rows]
+    assert torch.equal(storage, expected)

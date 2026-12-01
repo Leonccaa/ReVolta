@@ -701,9 +701,11 @@ def test_window_retries_rejected_reset_store(grouped):
             job.transfer_spec[0].group_sizes[DRAFT] for job in meta.store_jobs.values()
         )
         if grouped:
-            # The full-attention reservations precede the rejected draft
-            # group. Rollback must free them so this request can retry.
-            assert manager.managers[FULL]._get_num_free_blocks() == 16
+            # The full-attention group stores all five blocks on the first step.
+            assert sum(
+                job.transfer_spec[0].group_sizes[FULL]
+                for job in meta.store_jobs.values()
+            ) == (160 // TARGET_BLOCK if tokens else 0)
         assert pressure_pool.lookup(pressure[0], state.req_context) is None
     assert state.draft_deferred[DRAFT] == {7, 8, 9}
     assert scheduler.num_skipped_draft_blocks == 7

@@ -8,6 +8,7 @@ import numpy as np
 import torch
 
 from vllm import PoolingParams, SamplingParams, envs
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.triton_utils import triton
 from vllm.utils.math_utils import cdiv
@@ -33,6 +34,8 @@ from vllm.v1.worker.mamba_utils import get_mamba_groups
 if TYPE_CHECKING:
     from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryStore
     from vllm.v1.kv_offload.host.page_table import HostKVStep
+
+logger = init_logger(__name__)
 
 
 def _kernel_prefill_warmup_token_counts(
@@ -153,6 +156,25 @@ def _greedy_verify_warmup_enabled(model_runner: GPUModelRunner) -> bool:
     )
 
 
+def _mtp_compact_top64_warmup_enabled(model_runner: GPUModelRunner) -> bool:
+    """Whether the device_top64 compact MTP target sampler can run.
+
+    The route needs a draft-carrying decode whose single request samples with
+    temperature 1.0, top_p 0.95 and the target top_k, and with no penalty,
+    bias, bad words or logprobs; neither the all-features sampler warmup nor
+    plain greedy satisfies it, so one profile of its own parameters compiles
+    its Top64 sort and greedy-draft rejection kernels before serving.
+    """
+    if model_runner.num_speculative_steps <= 0 or model_runner.is_pooling_model:
+        return False
+    vllm_config = getattr(model_runner, "vllm_config", None)
+    spec_config = getattr(vllm_config, "speculative_config", None)
+    kernel_config = getattr(vllm_config, "kernel_config", None)
+    return getattr(spec_config, "method", None) == "mtp" and (
+        getattr(kernel_config, "sm70_sparse_target_sampling", False) == "device_top64"
+    )
+
+
 def _host_kv_group_id(model_runner: GPUModelRunner) -> int:
     """KV cache group whose layers the host history store backs."""
     host_layers = set(model_runner.kv_cache_config.host_kv_layers)
@@ -269,6 +291,10 @@ def warmup_kernels(
     greedy verification switch on) one extra all-greedy prefill+draft-decode
     pair compiles the greedy MTP verification kernel, which no
     sampler-warmup batch can reach.
+
+    With device_top64 compact MTP target sampling on, one more single-request
+    pair carries that route's exact parameters (T=1, top_p 0.95, target top_k)
+    so its Top64 sort and greedy-draft rejection kernels compile at startup.
     """
     num_spec_steps = model_runner.num_speculative_steps
     # Use 1 + num_spec_steps + 1 tokens so the prefill batch's per-request
@@ -296,6 +322,13 @@ def warmup_kernels(
     greedy_profile_idx = -1
     if _greedy_verify_warmup_enabled(model_runner):
         greedy_profile_idx = len(profiles)
+        profiles.append((default_prompt_len, 1))
+    # Same reason for the device_top64 compact target sampler: its entry is
+    # gated on an exact set of sampling parameters, so one single-request
+    # profile carries them and compiles the kernels with the serving widths.
+    compact_profile_idx = -1
+    if _mtp_compact_top64_warmup_enabled(model_runner):
+        compact_profile_idx = len(profiles)
         profiles.append((default_prompt_len, 1))
 
     # Use a serving-shaped prefill before capture locks the workspace. The
@@ -346,6 +379,18 @@ def warmup_kernels(
     # Plain greedy parameters: the SM70 greedy verification fast path treats
     # any sampler feature (temperature, logprobs, penalties, bias) as a miss.
     greedy_sampling_params = SamplingParams(temperature=0.0)
+    # Compact-route parameters: temperature and top_p are compared for
+    # equality against 1.0 / 0.95, top_k against the verifier's target top-k,
+    # and every other sampler feature counts as a miss.
+    compact_sampling_params: SamplingParams | None = None
+    if compact_profile_idx >= 0:
+        from vllm.v1.worker.gpu.spec_decode.dflash2.sparse_rejection import (
+            _TARGET_TOP_K,
+        )
+
+        compact_sampling_params = SamplingParams(
+            temperature=1.0, top_p=0.95, top_k=_TARGET_TOP_K, min_p=0.0
+        )
 
     # Disable KV connector for all warmup runs. Kernel-advertised profiles run
     # with one request so adding an operator does not silently multiply startup
@@ -392,11 +437,13 @@ def warmup_kernels(
 
             req_ids = [f"_warmup_{profile_idx}_{i}_" for i in range(num_reqs)]
             next_block_ids = [1] * len(space_blocks)
-            profile_sampling_params = (
-                greedy_sampling_params
-                if profile_idx == greedy_profile_idx
-                else sampling_params
-            )
+            profile_sampling_params: SamplingParams | None
+            if profile_idx == greedy_profile_idx:
+                profile_sampling_params = greedy_sampling_params
+            elif profile_idx == compact_profile_idx:
+                profile_sampling_params = compact_sampling_params
+            else:
+                profile_sampling_params = sampling_params
 
             def _alloc_blocks(
                 num_blocks: int, group_id: int, next_ids: list[int] = next_block_ids
@@ -446,6 +493,12 @@ def warmup_kernels(
                     bindings=prefill_claim,
                 )
                 prefill_output.new_block_ids_to_zero = list(prefill_claim)
+            logger.debug(
+                "Kernel warmup profile %d: %d requests x %d tokens",
+                profile_idx,
+                num_reqs,
+                prompt_len,
+            )
             worker_execute_model(prefill_output)
 
             if not model_runner.is_pooling_model:

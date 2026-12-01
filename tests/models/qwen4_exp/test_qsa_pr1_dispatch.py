@@ -15,7 +15,8 @@ requires_sm70 = pytest.mark.skipif(
 )
 
 
-def test_shared_key_dispatch_keeps_single_request_shape(monkeypatch):
+@pytest.mark.parametrize("int8", [False, True])
+def test_shared_key_dispatch_keeps_single_request_shape(monkeypatch, int8):
     calls = []
 
     def record(name, positions, lengths):
@@ -31,7 +32,9 @@ def test_shared_key_dispatch_keeps_single_request_shape(monkeypatch):
     )
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
     q = torch.zeros(8, 4, 128, dtype=torch.float16)
-    cache = torch.zeros(1, 32, 1, 128, dtype=torch.float16)
+    cache = torch.zeros(
+        1, 32, 1, 132 if int8 else 128, dtype=torch.int8 if int8 else torch.float16
+    )
     table = torch.zeros(1, 1, dtype=torch.int32)
     req = torch.zeros(8, dtype=torch.int32)
     pos = torch.tensor([35, 36, 37, 38, 39, 40, 41, -1])
@@ -64,6 +67,31 @@ def test_shared_key_dispatch_keeps_single_request_shape(monkeypatch):
         is None
     )
     assert calls == ["batch"]
+
+
+def test_fused_topk_admits_int8_pages(monkeypatch):
+    q = torch.empty(8, 4, 128, dtype=torch.float16)
+    cache = torch.empty(8, 104, 1, 132, dtype=torch.int8)
+    table = torch.arange(8, dtype=torch.int32)[None]
+    requests = torch.zeros(len(q), dtype=torch.int32)
+    positions = torch.arange(2048, 2056, dtype=torch.int64)
+    lengths = torch.tensor([2056], dtype=torch.int32)
+    calls = []
+
+    def run_topk(*args):
+        assert args[9] is cache
+        assert args[0].shape == (len(q), 512)
+        calls.append("native")
+
+    monkeypatch.setattr(qsa_shared_key.ops, "sm70_qsa_indexer_run_topk", run_topk)
+    monkeypatch.setattr(qsa, "_SM70_QSA_TOPK_LIBRARY", None)
+    monkeypatch.setattr(qsa, "_use_sm70_qsa_lexicographic_topk", lambda k: k == 512)
+    monkeypatch.setattr(qsa, "expand_qsa_block_indices_cuda", lambda *args: args[-1])
+    result = qsa.qsa_select_paged_tokens(
+        q, cache, table, requests, positions, lengths, 2048, 4, fused_topk=True
+    )
+    assert result.shape == (len(q), 2051)
+    assert calls == ["native"]
 
 
 @pytest.mark.parametrize(

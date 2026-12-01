@@ -348,8 +348,8 @@ void launch_paged_qsa(
   const c10::cuda::CUDAGuard guard(q.device());
   const int rows = q.size(0), width = indices.size(1);
   const int splits = (width + C - 1) / C;
-  TORCH_CHECK(rows > 0 && rows <= (Draft ? 64 : 48) && q.size(1) == Heads &&
-              q.size(2) == D && splits > 0 && splits <= 64);
+  TORCH_CHECK(rows > 0 && rows <= 64 && q.size(1) == Heads && q.size(2) == D &&
+              splits > 0 && splits <= 64);
   TORCH_CHECK(partial.numel() >= rows * Heads * splits * D &&
               state.numel() >= rows * Heads * splits * 2);
   const Args a{

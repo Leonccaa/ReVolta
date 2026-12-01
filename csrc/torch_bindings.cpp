@@ -167,6 +167,11 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
 
   #ifdef ENABLE_SM70_TURBOMIND
   ops.def(
+      "sm70_hc_down_sk2_silu_out(Tensor(a!) lora, Tensor(b!) inj, Tensor x, "
+      "Tensor full_down, Tensor(c!) partial_f32) -> ()");
+  ops.impl("sm70_hc_down_sk2_silu_out", torch::kCUDA,
+           &sm70_hc_down_sk2_silu_out);
+  ops.def(
       "sm70_hc_ll_down_out(Tensor x, Tensor wd, Tensor(a!) part, Tensor(b!) "
       "cnt, "
       "int[] ll, Tensor(c!) seq, int rank, int variant, bool "

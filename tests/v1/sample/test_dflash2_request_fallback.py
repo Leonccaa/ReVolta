@@ -24,7 +24,10 @@ def test_reference_mask_keeps_safe_rows():
     np.testing.assert_array_equal(mask, [False, False, True, False])
 
 
-@pytest.mark.parametrize("fallback_kind", ["partial", "all", "callable", "reasoning"])
+@pytest.mark.parametrize(
+    "fallback_kind",
+    ["partial", "all", "callable", "mask_idle", "mask_guarded"],
+)
 def test_cached_fallback_gathers_only_reference_rows(monkeypatch, fallback_kind):
     # Three ragged requests, with permuted slot and input-buffer mappings.
     slots = torch.tensor([7, 2, 5])
@@ -69,7 +72,9 @@ def test_cached_fallback_gathers_only_reference_rows(monkeypatch, fallback_kind)
     )
     reasoning_eos = (
         SimpleNamespace(active_requests=lambda _: [])
-        if fallback_kind == "reasoning"
+        if fallback_kind == "mask_idle"
+        else SimpleNamespace(active_requests=lambda _: [1])
+        if fallback_kind == "mask_guarded"
         else None
     )
     sampler = SimpleNamespace(
@@ -129,7 +134,11 @@ def test_cached_fallback_gathers_only_reference_rows(monkeypatch, fallback_kind)
         dense_sample.assert_not_called()
         return
     rows = slice(1, 4)
-    sent = local_logits[rows] if fallback_kind == "partial" else local_logits
+    # A mounted reasoning EOS mask with no guarded request gathers the very
+    # same rows as a disabled one. Only guarded rows, which come from rank
+    # local state, widen the gather to the whole batch.
+    packed = fallback_kind in ("partial", "mask_idle")
+    sent = local_logits[rows] if packed else local_logits
     torch.testing.assert_close(gather.call_args.args[0], sent)
     expected = torch.cat((local_logits[rows], local_logits[rows] + 144), dim=1)
     logits, reqs, reqs_np, pos, draft, local = process.call_args.args

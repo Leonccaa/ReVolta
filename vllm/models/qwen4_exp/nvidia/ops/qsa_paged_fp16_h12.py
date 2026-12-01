@@ -11,7 +11,7 @@ from vllm.v1.worker.workspace import current_workspace_manager
 
 logger = init_logger(__name__)
 
-H12_MAX_ROWS = 48
+H12_MAX_ROWS = 64
 H12_MAX_WIDTH = 4096
 
 

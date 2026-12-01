@@ -38,6 +38,10 @@ constexpr int HD = 2560, KD = 10240, NC = 80, LW = 336;
 constexpr int AR_WORDS = 4 * NC * 256, LORA_WORDS = 8 * LW,
               HB_WORDS = 8 * HD / 2;
 constexpr int MAX_M = 40;
+// Peer waits share the HC LL bound: about 650 s at the V100 maximum SM clock,
+// past the default 600 s process-group timeout, so a cold-start rank skew
+// (JIT compile or autotune on one rank) does not trap (#398).
+constexpr long long kPeerWaitCycles = 1000000000000LL;
 
 struct Args {
   const half* p0;
@@ -98,7 +102,7 @@ __device__ __forceinline__ unsigned poll2(const uint2* p, unsigned tag) {
     asm volatile("ld.volatile.global.v2.u32 {%0,%1}, [%2];"
                  : "=r"(a), "=r"(b)
                  : "l"(p));
-    if (clock64() - t0 > 4000000000LL) __trap();
+    if (clock64() - t0 > kPeerWaitCycles) __trap();
   } while (b != tag);
   return a;
 }
@@ -109,7 +113,7 @@ __device__ __forceinline__ uint2 poll4(const uint2* p, unsigned tag) {
     asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];"
                  : "=r"(a), "=r"(b), "=r"(c), "=r"(d)
                  : "l"(p));
-    if (clock64() - t0 > 4000000000LL) __trap();
+    if (clock64() - t0 > kPeerWaitCycles) __trap();
   } while (b != tag || d != tag);
   return make_uint2(a, c);
 }
@@ -147,7 +151,7 @@ __device__ __forceinline__ void grid_bar(unsigned* bar, unsigned target) {
     atomicAdd(bar, 1u);
     const long long t0 = clock64();
     while (ldv(bar) < target)
-      if (clock64() - t0 > 4000000000LL) __trap();
+      if (clock64() - t0 > kPeerWaitCycles) __trap();
     __threadfence();
   }
   __syncthreads();
@@ -172,7 +176,7 @@ __device__ __forceinline__ void grid_bar_epoch(unsigned* bar, unsigned target) {
                    : "=r"(value)
                    : "l"(bar)
                    : "memory");
-      if (clock64() - start > 4000000000LL) __trap();
+      if (clock64() - start > kPeerWaitCycles) __trap();
     } while (static_cast<int>(value - target) < 0);
   }
   __syncthreads();
@@ -293,7 +297,7 @@ __global__ __launch_bounds__(256, 1) void hcx_kernel(Args a) {
           asm volatile("ld.volatile.global.v2.u32 {%0,%1}, [%2];"
                        : "=r"(u3), "=r"(e3)
                        : "l"(ar[rk] + (p3 * NC + i) * 256 + t));
-          if (clock64() - start > 4000000000LL) __trap();
+          if (clock64() - start > kPeerWaitCycles) __trap();
         } while (e1 != tag || e2 != tag || e3 != tag);
         const float x1 = __uint_as_float(u1), x2 = __uint_as_float(u2),
                     x3 = __uint_as_float(u3);

@@ -256,6 +256,74 @@ def test_identity_ignores_tuning_options(tmp_path):
     assert after == before
 
 
+@pytest.mark.parametrize("first_enabled", [True, False])
+def test_mtp_qpn8_encoding_changes_ssd_namespace(tmp_path, first_enabled):
+    from vllm.config.kernel import KernelConfig
+
+    root = tmp_path / "kv"
+    spec, manifest = checkpoint_spec(root)
+    draft = _draft(spec.vllm_config.model_config.model)
+    draft.method = "mtp"
+    draft.draft_model_config.hf_config = SimpleNamespace(model_type="qwen4_exp_mtp")
+    spec.vllm_config.speculative_config = draft
+    spec.vllm_config.kernel_config = KernelConfig()
+    tensor, view = _view()
+
+    # Reopen the same page key with each encoding, then return to both.
+    for index, enabled in enumerate(
+        (first_enabled, not first_enabled, first_enabled, not first_enabled)
+    ):
+        spec.vllm_config.kernel_config.sm70_mtp_draft_qpn8 = enabled
+        tier = make_tier(root, view, spec=spec, content_manifest_path=manifest)
+        try:
+            assert not tier.disabled
+            assert tier.lookup(key(1)) is (index >= 2)
+            if index < 2:
+                _store(tier, tensor, key(1), value=1.0 if enabled else 2.0)
+            assert _load(tier, key(1)) == [True]
+            assert tensor[1, 0].item() == (1.0 if enabled else 2.0)
+        finally:
+            tier.shutdown()
+
+
+def test_mtp_qpn8_encoding_differs_from_legacy_ssd_namespace(tmp_path, monkeypatch):
+    from vllm.config.kernel import KernelConfig
+
+    root = tmp_path / "kv"
+    spec, manifest = checkpoint_spec(root)
+    draft = _draft(spec.vllm_config.model_config.model)
+    draft.method = "mtp"
+    draft.draft_model_config.hf_config = SimpleNamespace(model_type="qwen4_exp_mtp")
+    spec.vllm_config.speculative_config = draft
+    spec.vllm_config.kernel_config = KernelConfig()
+    tensor, view = _view()
+    digest = identity_module.canonical_digest
+
+    def legacy_digest(value):
+        if isinstance(value, dict) and isinstance(value.get("draft"), dict):
+            value = {**value, "draft": dict(value["draft"])}
+            value["draft"].pop("qpn8_encoding", None)
+        return digest(value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(identity_module, "canonical_digest", legacy_digest)
+        tier = make_tier(root, view, spec=spec, content_manifest_path=manifest)
+        try:
+            assert not tier.disabled
+            _store(tier, tensor, key(1))
+        finally:
+            tier.shutdown()
+
+    for enabled in (True, False):
+        spec.vllm_config.kernel_config.sm70_mtp_draft_qpn8 = enabled
+        tier = make_tier(root, view, spec=spec, content_manifest_path=manifest)
+        try:
+            assert not tier.disabled
+            assert tier.lookup(key(1)) is False
+        finally:
+            tier.shutdown()
+
+
 def test_physical_layout_changes_namespace(tmp_path):
     tensor, view = _view()
     spec, manifest = checkpoint_spec(tmp_path / "kv")

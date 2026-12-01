@@ -25,22 +25,25 @@ EOS_TAGS = ("<|im_end|>", "<|endoftext|>")
 
 
 @pytest.mark.parametrize(
-    "switch, hidden, disabled, phase, ignore, stream, mm, mrv2",
+    "switch, hidden, disabled, phase, ignore, stream, mm, mrv2, allowed",
     [
-        (True, False, False, "open", False, True, False, True),
-        (True, False, False, "open", False, False, True, True),
-        (False, False, False, "open", False, True, False, True),
-        (True, True, False, "open", False, False, False, True),
-        (True, False, True, "open", False, False, False, True),
-        (True, False, False, "closed", False, False, False, True),
-        (True, False, False, "absent", False, False, False, True),
-        (True, False, False, "history_only", False, False, False, True),
-        (True, False, False, "open", True, False, False, True),
-        (True, False, False, "open", False, False, False, False),
+        (True, False, False, "open", False, True, False, True, False),
+        (True, False, False, "open", False, False, True, True, False),
+        (False, False, False, "open", False, True, False, True, False),
+        (True, True, False, "open", False, False, False, True, False),
+        (True, False, True, "open", False, False, False, True, False),
+        (True, False, False, "closed", False, False, False, True, False),
+        (True, False, False, "absent", False, False, False, True, False),
+        (True, False, False, "history_only", False, False, False, True, False),
+        (True, False, False, "open", True, False, False, True, False),
+        (True, False, False, "open", False, False, False, False, False),
+        # An explicit token whitelist outranks the mask: masking could leave
+        # the row without a finite logit.
+        (True, False, False, "open", False, False, False, True, True),
     ],
 )
 def test_chat_admission(
-    monkeypatch, switch, hidden, disabled, phase, ignore, stream, mm, mrv2
+    monkeypatch, switch, hidden, disabled, phase, ignore, stream, mm, mrv2, allowed
 ):
     monkeypatch.setattr(envs, "VLLM_QWEN_REASONING_EOS_MASK", switch)
     tokenizer = _byte_tokenizer()
@@ -96,6 +99,7 @@ def test_chat_admission(
         ignore_eos=ignore,
         stream=stream,
         stop_token_ids=[17],
+        allowed_token_ids=[primary] if allowed else None,
         max_tokens=16,
     )
 
@@ -105,11 +109,17 @@ def test_chat_admission(
 
     assert asyncio.run(run()) == "done"
     (params,) = captured
-    if switch and mrv2 and phase == "open" and not (hidden or disabled or ignore):
+    if (
+        switch
+        and mrv2
+        and phase == "open"
+        and not (hidden or disabled or ignore or allowed)
+    ):
         config = params._qwen_reasoning_eos
         assert config is not None and config[0] == (primary, extra)
     else:
         assert params._qwen_reasoning_eos is None
+    assert params.allowed_token_ids == ([primary] if allowed else None)
     assert 17 in params.stop_token_ids
     assert (extra in params.stop_token_ids) == (not ignore)
     assert params.eos_token_id == (None if ignore else primary)

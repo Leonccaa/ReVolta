@@ -153,17 +153,24 @@ def test_group_pool_lifecycle_and_order(policy):
     keys = [key(5, 1), key(0, 2), key(5, 3)]
     out = m.prepare_store(keys, CTX)
     assert out.keys_to_store == keys
+    assert not out.keys_to_retry
     assert list(out.store_spec.block_ids) == [0, 0, 1]
     assert m.lookup(keys[0], CTX) is None
     m.complete_store(keys, CTX)
     assert list(m.prepare_load(keys, CTX).block_ids) == [0, 0, 1]
-    # A blocked group defers the entire operation, releasing other reservations.
-    partial = m.prepare_store([key(5, 4), key(0, 4)], CTX)
-    assert partial is None
-    assert m.lookup(key(0, 4), CTX) is False
+    # Group 5 is pinned and full; group 0 still has a free slot.
+    accepted, blocked = key(0, 4), key(5, 4)
+    partial = store(m, [accepted, blocked])
+    assert partial.keys_to_store == [accepted]
+    assert partial.keys_to_retry == [blocked]
+    assert list(partial.store_spec.block_ids) == [1]
+    assert m.lookup(accepted, CTX) is True
+    assert m.lookup(blocked, CTX) is False
     m.complete_load(keys, CTX)
     m.touch([keys[0]], CTX)
-    out = store(m, [key(5, 4)])
+    out = store(m, partial.keys_to_retry)
+    assert out.keys_to_store == [blocked]
+    assert not out.keys_to_retry
     assert out.evicted_keys == [keys[2]]
     # Eviction recycles the old slot within the bounded group pool.
     assert list(out.store_spec.block_ids) == [1]
@@ -539,21 +546,23 @@ def test_grouped_worker_initialization_failure_releases_regions(monkeypatch, fai
 
 @pytest.mark.parametrize("policy", ["lru", "arc"])
 @pytest.mark.parametrize("blocked_first", [True, False])
-def test_deferred_group_releases_reservations_and_retries(policy, blocked_first):
+def test_blocked_group_does_not_defer_other_reservations(policy, blocked_first):
     m = manager(capacity=1, policy=policy)
     pinned = key(5, 1)
     store(m, [pinned])
     m.prepare_load([pinned], CTX)
-    keys = [key(5, 2), key(0, 2)]
-    if not blocked_first:
-        keys.reverse()
+    blocked, accepted = key(5, 2), key(0, 2)
+    keys = [blocked, accepted] if blocked_first else [accepted, blocked]
+    out = store(m, keys)
+    assert out.keys_to_store == [accepted]
+    assert out.keys_to_retry == [blocked]
     for _ in range(3):
-        assert m.prepare_store(keys, CTX) is None
-        assert all(m.lookup(k, CTX) is False for k in keys)
+        assert m.prepare_store(out.keys_to_retry, CTX) is None
+        assert m.lookup(accepted, CTX) is True
+        assert m.lookup(blocked, CTX) is False
         assert m.lookup(pinned, CTX) is True
     m.complete_load([pinned], CTX)
-    out = store(m, keys)
-    assert out.keys_to_store == keys
+    assert store(m, out.keys_to_retry).keys_to_store == [blocked]
     assert all(m.lookup(k, CTX) is True for k in keys)
 
 
@@ -565,11 +574,16 @@ def test_deferred_store_preserves_existing_and_inflight_keys(policy):
     store(m, [ready, *pinned])
     m.prepare_store([inflight], CTX)
     m.prepare_load(pinned, CTX)
-    assert m.prepare_store([ready, inflight, fresh, key(5, 3)], CTX) is None
+    blocked = key(5, 3)
+    out = m.prepare_store([ready, inflight, fresh, blocked], CTX)
+    assert out.keys_to_store == [fresh]
+    assert out.keys_to_retry == [blocked]
     assert m.lookup(ready, CTX) is True
     assert m.lookup(inflight, CTX) is None
-    assert m.lookup(fresh, CTX) is False
+    assert m.lookup(fresh, CTX) is None
     m.complete_store([inflight], CTX)
     assert m.lookup(inflight, CTX) is True
+    m.complete_store(out.keys_to_store, CTX)
+    assert m.lookup(fresh, CTX) is True
     m.complete_load(pinned, CTX)
-    assert store(m, [fresh, key(5, 3)]).keys_to_store == [fresh, key(5, 3)]
+    assert store(m, out.keys_to_retry).keys_to_store == [blocked]

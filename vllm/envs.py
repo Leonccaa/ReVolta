@@ -424,7 +424,7 @@ if TYPE_CHECKING:
     VLLM_SM70_NVFP4_QWEN38_MOE_QPN_BATCH_FUSED_W2: bool = True
     VLLM_SM70_NVFP4_QWEN38_MOE_RAW_SCALE: bool = False
     VLLM_SM70_NVFP4_QWEN38_MOE_RAW_GROUPED_DECODE: bool = False
-    VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154: bool = False
+    VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154: bool = True
     VLLM_SM70_NVFP4_RAW_GROUPED_NARROW_V154: bool = False
     VLLM_SM70_NVFP4_QWEN38_MOE_W2_DIRECT_REDUCE: bool = True
     VLLM_SM70_NVFP4_QWEN38_MOE_INDEXED_PREFILL: bool = True
@@ -1025,7 +1025,7 @@ if TYPE_CHECKING:
     VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD: int = 1024
     VLLM_COMPILE_CACHE_SAVE_FORMAT: Literal["binary", "unpacked"] = "binary"
     VLLM_USE_V2_MODEL_RUNNER: bool | None = None
-    VLLM_QWEN_REASONING_EOS_MASK: bool = False
+    VLLM_QWEN_REASONING_EOS_MASK: bool = True
     VLLM_PLE_CPU_OFFLOAD: bool = False
     VLLM_PLE_DISK_OFFLOAD: bool = False
     VLLM_PLE_DISK_OFFLOAD_NUM_THREADS: int = 0
@@ -3824,10 +3824,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
             )
         ),
         description=(
-            "Admit 2..48-token MTP verify batches to the fused mixed-QKV GDN "
+            "Admit 2..64-token MTP verify batches to the fused mixed-QKV GDN "
             "verifier (default 2..16, or 20 with VLLM_SM70_GDN_TAIL_COPY), and "
             "widen the opt-in VLLM_SM70_GDN_TAIL_COPY / "
-            "VLLM_SM70_MTP_GDN_DIRECT_OUTPUT token sets {5, 20} to 2..48."
+            "VLLM_SM70_MTP_GDN_DIRECT_OUTPUT token sets {5, 20} to 2..64."
         ),
         category="experimental",
         declared_default="False",
@@ -4612,7 +4612,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         description=(
             "Do not build the packed copy of the Qwen3.8 GDN in_proj_qkvz/ba "
             "weights (725.6 MiB per TP4 rank) for the 2..16-row lane; serve "
-            "2..48 decode/verify rows with the SM70 FP16 skinny dual GEMM on "
+            "2..64 decode/verify rows with the SM70 FP16 skinny dual GEMM on "
             "the original row-major weights instead. Frees the memory for the "
             "KV cache."
         ),
@@ -6201,15 +6201,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
         user_visible=False,
     ),
     "VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154": env_var(
-        lambda: bool(int(os.getenv("VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154", "0"))),
+        lambda: bool(int(os.getenv("VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154", "1"))),
         description=(
             "Use native v154 raw grouped NVFP4 MoE for 41-64 row target decode "
             "on SM70 TP4 Qwen3.8 with equal interleaved gate/up global scales. "
-            "Requires raw grouped decode and the V2 model runner."
+            "Requires raw grouped decode and the V2 model runner; other "
+            "deployments are unaffected. Set 0 to disable."
         ),
-        category="experimental",
-        declared_default="False",
-        effective_default="False",
+        category="tuning",
+        declared_default="True",
+        effective_default="True",
         automatic_conditions=(),
         acceleration_paths=("TurboMind NVFP4",),
         user_visible=False,
@@ -16150,11 +16151,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         user_visible=True,
     ),
     "VLLM_QWEN_REASONING_EOS_MASK": env_var(
-        lambda: os.getenv("VLLM_QWEN_REASONING_EOS_MASK", "0") == "1",
+        lambda: os.getenv("VLLM_QWEN_REASONING_EOS_MASK", "1") == "1",
         description="Mask model EOS during visible Qwen chat reasoning in MRv2.",
         category="configuration",
-        declared_default="False",
-        effective_default="False",
+        declared_default="True",
+        effective_default="True",
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=True,

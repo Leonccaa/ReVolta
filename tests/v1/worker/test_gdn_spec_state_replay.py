@@ -376,7 +376,7 @@ def test_dflash_replay_gdn_allocation(sm70):
 
 
 @pytest.mark.parametrize("wide", [False, True])
-@pytest.mark.parametrize("num_tokens", [1, 8, 16, 20, 24, 40, 48, 64])
+@pytest.mark.parametrize("num_tokens", [1, 8, 16, 20, 24, 40, 48, 49, 64, 65])
 def test_replay_alone_widens_the_mixed_qkv_verifier_admission(
     monkeypatch, wide, num_tokens
 ):
@@ -388,7 +388,7 @@ def test_replay_alone_widens_the_mixed_qkv_verifier_admission(
     # Replay off (MTP, no speculation, DFlash with replay off): the band as before.
     off = SimpleNamespace(spec_state_replay=False)
     assert admits(off, num_tokens) == gdn._sm70_mixed_qkv_verify_tokens_ok(num_tokens)  # type: ignore[arg-type]
-    expected_band = 1 < num_tokens <= 16 or (wide and 2 <= num_tokens <= 48)
+    expected_band = 1 < num_tokens <= 16 or (wide and 2 <= num_tokens <= 64)
     assert gdn._sm70_mixed_qkv_verify_tokens_ok(num_tokens) == expected_band
     # Replay on: every verify batch, up to 8 requests x 8 tokens.
     assert admits(SimpleNamespace(spec_state_replay=True), num_tokens)  # type: ignore[arg-type]

@@ -189,6 +189,11 @@ def test_partial_reference_gather_preserves_dense_result(
     vocab = 248320
     width = k + 1
     runner, batch, hidden, target, _ = make_batch(8, device, vocab, k=k, max_k=5)
+    # The mask is mounted by default, so an idle state must not widen this
+    # gather beyond the requests that actually need the full vocabulary.
+    reasoning = object.__new__(ReasoningEOSState)
+    reasoning.requests = set()
+    runner.sampler.reasoning_eos = reasoning
     target[:, 31] = -20 + torch.arange(8 * width, device=device) / 32
     for req in reference_requests:
         # Force a strict top-20 tie spanning candidates 20/21 inside Top64.

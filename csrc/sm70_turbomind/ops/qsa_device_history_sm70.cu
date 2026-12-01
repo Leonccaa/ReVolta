@@ -1524,6 +1524,11 @@ constexpr int kHLocal = 6;
 constexpr int kDim = 256;
 constexpr int kQSlotWords = kMaxM * kHLocal * (kDim / 2);  // 49152 uint2
 constexpr int kOSlotWords = kMaxM * kHLocal * (kDim + 1);  // 98688 uint2
+// A peer wait traps only after about 650 s at the V100 maximum SM clock
+// (1530 MHz), past the default 600 s process-group timeout. On a cold cache
+// one rank can reach a peer op seconds after the others while it JIT-compiles
+// or autotunes a kernel; the others must keep waiting for its tag (#398).
+constexpr long long kPeerWaitCycles = 1000000000000LL;
 
 __device__ __forceinline__ unsigned ldv_u32(const unsigned* p) {
   unsigned v;
@@ -1545,7 +1550,7 @@ __device__ __forceinline__ unsigned poll2_tag(const uint2* p, unsigned tag) {
     asm volatile("ld.volatile.global.v2.u32 {%0,%1}, [%2];"
                  : "=r"(a), "=r"(b)
                  : "l"(p));
-    if (clock64() - t0 > 4000000000LL) __trap();
+    if (clock64() - t0 > kPeerWaitCycles) __trap();
   } while (b != tag);
   return a;
 }

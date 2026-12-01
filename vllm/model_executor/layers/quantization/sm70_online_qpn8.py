@@ -119,11 +119,8 @@ def _hc_workspace(weight: torch.Tensor) -> torch.Tensor:
     return partials
 
 
-@torch.inference_mode()
-def prepare_channel_qpn8_weight(
-    weight: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Reuse the channel-QPN8 layout with bounded FP32 startup scratch."""
+def quantize_channel_fp8(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize with bounded FP32 startup scratch."""
     rows, _ = weight.shape
     qweight = torch.empty_like(weight, dtype=torch.float8_e4m3fn)
     scales = torch.empty((rows, 1), dtype=torch.float32, device=weight.device)
@@ -134,10 +131,15 @@ def prepare_channel_qpn8_weight(
         scale = torch.where(scale == 0, torch.ones_like(scale), scale)
         qweight[begin:end].copy_((values / scale).to(torch.float8_e4m3fn))
         scales[begin:end].copy_(scale)
-    codes, packed_scales = sm70_ops.fp8_qpn8_prepare_sm70(
-        qweight.contiguous(), scales.contiguous()
-    )
-    return codes, packed_scales
+    return qweight.contiguous(), scales
+
+
+@torch.inference_mode()
+def prepare_channel_qpn8_weight(
+    weight: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    codes, scales = sm70_ops.fp8_qpn8_prepare_sm70(*quantize_channel_fp8(weight))
+    return codes, scales
 
 
 def maybe_prepare_online_qpn8(layer: nn.Module) -> bool:

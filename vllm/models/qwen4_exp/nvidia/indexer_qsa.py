@@ -28,6 +28,7 @@ from ..common.qsa_cache import (
     is_mtp_draft_prefix,
     qsa_index_dcp_sharded,
 )
+from ..common.qsa_index_codec import QSA_INDEX_KEY_DIM
 from .ops.qsa_pre_indexer import qsa_pre_indexer
 
 
@@ -187,9 +188,16 @@ class QSAIndexer(nn.Module):
             compress_ratio=self.compress_ratio,
             vllm_config=vllm_config,
         )
+        index_dtype = vllm_config.model_config.dtype
+        if (
+            vllm_config.kernel_config.qsa_index_int8
+            and index_dtype == torch.float16
+            and self.index_head_dim == QSA_INDEX_KEY_DIM
+        ):
+            index_dtype = torch.int8
         self.compressed_key_cache = QSACompressedKeyCache(
             head_size=self.index_head_dim,
-            dtype=vllm_config.model_config.dtype,
+            dtype=index_dtype,
             compress_ratio=self.compress_ratio,
             prefix=f"{cache_prefix}compressed_key_cache",
             cache_config=cache_config,

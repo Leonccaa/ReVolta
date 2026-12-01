@@ -53,6 +53,8 @@ The PCIe FP4-Local + MTP5 smoke test also passed; it did not run the full accept
 | AWQ g32 | DFlash2, 7 drafts with DSD | GPU KV, INT8 | Passed output speed, cold TTFT, quality and RevBench checks |
 | NVFP4 | MTP, 5 drafts with DSD | Host KV, INT8 and FP16 | Startup, capacity and short-prompt timing; no separate quality gate or SSD-backed restart test |
 
+A community report ran FP4-Local with MTP, 4 drafts, and Host KV with INT8 and asynchronous scheduling on this hardware at 200 W, 256K context ([#377](https://github.com/Leonccaa/ReVolta/issues/377)): output speed at one, four and eight requests, cold prefill to about 131K tokens, a 187K-token prompt, a coherence check with sampled concurrent requests and a one-hour mixed soak with no errors. This combination is outside the release acceptance.
+
 Text-only Hy4-flash has validation support and is outside the 0.2.0 release acceptance; its status and limits are in [Hy4-flash](hy4-flash.md).
 
 ## Known limits

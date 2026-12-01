@@ -3824,10 +3824,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
             )
         ),
         description=(
-            "Admit 2..48-token MTP verify batches to the fused mixed-QKV GDN "
+            "Admit 2..64-token MTP verify batches to the fused mixed-QKV GDN "
             "verifier (default 2..16, or 20 with VLLM_SM70_GDN_TAIL_COPY), and "
             "widen the opt-in VLLM_SM70_GDN_TAIL_COPY / "
-            "VLLM_SM70_MTP_GDN_DIRECT_OUTPUT token sets {5, 20} to 2..48."
+            "VLLM_SM70_MTP_GDN_DIRECT_OUTPUT token sets {5, 20} to 2..64."
         ),
         category="experimental",
         declared_default="False",
@@ -4612,7 +4612,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         description=(
             "Do not build the packed copy of the Qwen3.8 GDN in_proj_qkvz/ba "
             "weights (725.6 MiB per TP4 rank) for the 2..16-row lane; serve "
-            "2..48 decode/verify rows with the SM70 FP16 skinny dual GEMM on "
+            "2..64 decode/verify rows with the SM70 FP16 skinny dual GEMM on "
             "the original row-major weights instead. Frees the memory for the "
             "KV cache."
         ),

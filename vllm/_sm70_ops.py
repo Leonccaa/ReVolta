@@ -4311,7 +4311,7 @@ if hasattr(torch.ops._C, "awq_moe_grouped_decode_sm70_out"):
 
 # Largest row count of the SM70 FP16 skinny GEMM (kMaxRows in
 # csrc/sm70_turbomind/ops/fp16_skinny_gemm_sm70.cu).
-FP16_SKINNY_GEMM_MAX_ROWS = 48
+FP16_SKINNY_GEMM_MAX_ROWS = 64
 
 
 def has_fp16_skinny_gemm() -> bool:
@@ -4331,7 +4331,7 @@ def fp16_skinny_gemm_sm70_out(
     warps_k: int,
     splits: int,
 ) -> None:
-    """out[M, N] = x[M, K] @ weight[N, K].T (+ bias), M = 1..48, SM70.
+    """out[M, N] = x[M, K] @ weight[N, K].T (+ bias), M = 1..64, SM70.
 
     workspace: FP32 with at least splits * M * N elements when splits > 1.
     """

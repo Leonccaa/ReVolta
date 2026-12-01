@@ -406,8 +406,8 @@ def _sm70_profile_trace_enabled() -> bool:
 
 
 # VLLM_SM70_QWEN38_WIDE_M_GDN: token bound of the widened verify admissions
-# (max_num_seqs 8 x MTP4 = 40 tokens; the Triton/copy kernels are M-generic).
-_SM70_GDN_WIDE_M_MAX_TOKENS = 48
+# (max_num_seqs 16 x K3 = 64 tokens; the Triton/copy kernels are M-generic).
+_SM70_GDN_WIDE_M_MAX_TOKENS = 64
 
 
 def _sm70_gdn_wide_tokens_ok(num_tokens: int) -> bool:
@@ -421,7 +421,7 @@ def _sm70_gdn_tail_copy_tokens_ok(num_tokens: int) -> bool:
     """Token counts of the opt-in tail-copy / direct-output routes.
 
     1CatAI #927/#928/#929/#936 admit the MTP4 verify widths 5 and 20 (1 and 4
-    requests); VLLM_SM70_QWEN38_WIDE_M_GDN admits 2..48 tokens.
+    requests); VLLM_SM70_QWEN38_WIDE_M_GDN admits 2..64 tokens.
     """
     return num_tokens in (5, 20) or _sm70_gdn_wide_tokens_ok(num_tokens)
 

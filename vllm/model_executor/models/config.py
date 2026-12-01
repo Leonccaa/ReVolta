@@ -250,6 +250,16 @@ class DeepseekV4ForCausalLMConfig(VerifyAndUpdateConfig):
 
 class HYV4FlashForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        # The shape rules cannot live in the config's own constructor:
+        # `--hf-overrides` patches the object after it is built.
+        # The loaded object may be Transformers' own config class for this
+        # model type; the rules only read checkpoint fields both share.
+        from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
+
+        HYV4FlashConfig.check_flash_config(model_config.hf_text_config)
+
+    @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
         from vllm.config.compilation import CompilationMode, CUDAGraphMode
         from vllm.config.vllm import OptimizationLevel

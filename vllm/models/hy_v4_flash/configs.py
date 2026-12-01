@@ -134,6 +134,44 @@ class HYV4FlashConfig(PretrainedConfig):
         self.rope_parameters = rope
         super().__post_init__(**kwargs)
 
+    def check_flash_config(self) -> None:
+        """Reject a configuration whose shape this runtime cannot execute.
+
+        Upstream validates the same invariants in #68296/#69013. Only the ones
+        the trimmed Hy4 Flash path actually depends on are kept here. Called at
+        engine startup from `HYV4FlashForCausalLMConfig`, after `--hf-overrides`
+        are applied; not named `validate_*`, which the strict config dataclass
+        would run at construction.
+        """
+        # The IndexPool selects `group_topk * compress_ratio` keys per row and
+        # the sliding-window layers write `sliding_window` keys per row, both
+        # into the shared `[tokens, index_topk]` top-k buffer
+        # (vllm/models/hy_v4/nvidia/model.py) and attention reads only its
+        # first `width` columns (sm70/attention.py), so a narrower buffer is
+        # sliced short instead of failing and the surplus keys vanish.
+        selected = (
+            self.compressed_indexer_group_topk * self.compressed_indexer_compress_ratio
+        )
+        if self.index_topk < selected:
+            raise ValueError(
+                f"index_topk={self.index_topk} cannot hold the IndexPool's "
+                f"compressed_indexer_group_topk * "
+                f"compressed_indexer_compress_ratio = {selected} keys per row"
+            )
+        if self.index_topk < self.sliding_window:
+            raise ValueError(
+                f"index_topk={self.index_topk} cannot hold the sliding_window="
+                f"{self.sliding_window} keys the window layers write per row"
+            )
+        # Engram gathers into the iHC residual stream, which only exists when
+        # iHC is enabled (`prepare_input` leaves a 2D tensor otherwise and the
+        # gather expects [tokens, hc_mult, hidden]).
+        if self.engram_layer_ids and not self.enable_ihc:
+            raise ValueError(
+                f"engram_layer_ids={list(self.engram_layer_ids)} requires "
+                "enable_ihc=True: the Engram writes into the iHC residual stream"
+            )
+
     def rope_for_layer(self, layer_idx: int) -> dict[str, Any]:
         assert self.layer_types is not None and self.rope_parameters is not None
         rope = self.rope_parameters

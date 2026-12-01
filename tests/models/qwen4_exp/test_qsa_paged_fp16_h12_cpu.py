@@ -61,9 +61,11 @@ def _planar_cache():
     "enabled,phase,rows,topk,native",
     [
         (True, True, 48, 2048, True),
+        (True, True, 49, 2048, True),
+        (True, True, 64, 2048, True),
         (False, True, 48, 2048, False),
         (True, False, 48, 2048, False),
-        (True, True, 49, 2048, False),
+        (True, True, 65, 2048, False),
         (True, True, 48, 8192, False),
     ],
 )
@@ -382,9 +384,9 @@ def test_qsa_h12_workspace_survives_capture_lock(monkeypatch):
     )
     qsa.Qwen4ExpQSAAttention.reserve_capture_workspace(layer)
     manager.lock()
-    partial, state = qsa_paged_fp16_h12.qsa_paged_h12_workspace(48, 1026)
-    assert partial.shape == (48, 12, 17, 256)
-    assert state.shape == (48, 12, 17, 2)
+    partial, state = qsa_paged_fp16_h12.qsa_paged_h12_workspace(64, 1026)
+    assert partial.shape == (64, 12, 17, 256)
+    assert state.shape == (64, 12, 17, 2)
     smaller, _ = qsa_paged_fp16_h12.qsa_paged_h12_workspace(6, 1026)
     assert smaller.data_ptr() == partial.data_ptr()
 

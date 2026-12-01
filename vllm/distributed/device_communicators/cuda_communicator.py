@@ -706,32 +706,29 @@ class CudaCommunicator(DeviceCommunicatorBase):
             raise ValueError("No PyNCCL communicator found")
 
     def destroy(self):
-        from vllm.distributed.shutdown import Cleanup, ShutdownError, shutdown_deadline
+        from vllm.distributed.shutdown import Cleanup, ShutdownError
 
-        with shutdown_deadline():
-            previous: list[str] = getattr(self, "_destroy_errors", [])
-            if previous:
-                raise ShutdownError("; ".join(previous))
-            cleanup = Cleanup()
-            # Publish the live error list before a later stage can interrupt
-            # teardown. A no-op retry must not erase a partial close failure.
-            self._destroy_errors = cleanup.errors
-            for name, method in (
-                ("sm70_hc_ll", "close"),
-                ("sm70_dcp2", "close"),
-                ("pynccl_comm", "destroy"),
-                ("ca_comm", "close"),
-                ("fi_ar_comm", "destroy"),
-                ("all2all_manager", "destroy"),
-            ):
-                resource = getattr(self, name, None)
-                # Keep failed owners: a no-op retry cannot prove that a partial
-                # IPC allocation was physically released.
-                if resource is not None and cleanup.run(
-                    name, getattr(resource, method)
-                ):
-                    setattr(self, name, None)
-            cleanup.finish()
+        previous: list[str] = getattr(self, "_destroy_errors", [])
+        if previous:
+            raise ShutdownError("; ".join(previous))
+        cleanup = Cleanup()
+        # Publish the live error list before a later stage can interrupt
+        # teardown. A no-op retry must not erase a partial close failure.
+        self._destroy_errors = cleanup.errors
+        for name, method in (
+            ("sm70_hc_ll", "close"),
+            ("sm70_dcp2", "close"),
+            ("pynccl_comm", "destroy"),
+            ("ca_comm", "close"),
+            ("fi_ar_comm", "destroy"),
+            ("all2all_manager", "destroy"),
+        ):
+            resource = getattr(self, name, None)
+            # Keep failed owners: a no-op retry cannot prove that a partial
+            # IPC allocation was physically released.
+            if resource is not None and cleanup.run(name, getattr(resource, method)):
+                setattr(self, name, None)
+        cleanup.finish()
 
     def all_gatherv(
         self,

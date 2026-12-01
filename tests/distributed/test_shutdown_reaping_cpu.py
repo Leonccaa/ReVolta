@@ -8,9 +8,9 @@ import os
 import platform
 import threading
 import time
-from contextlib import nullcontext
+from contextlib import nullcontext, suppress
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -180,12 +180,10 @@ def test_engine_parent_honors_receipt_and_bounded_tree_kill(
         assert (120 if retired else 105) <= kills[0][1] < (120.1 if retired else 105.1)
 
 
-@pytest.mark.parametrize("hang", [False, True])
-def test_six_half_second_aborts_share_one_deadline(monkeypatch, hang):
+def test_six_half_second_aborts_run_in_parallel(monkeypatch):
     order: list[str] = []
     comms = []
     release = threading.Event()
-    monkeypatch.setattr(teardown, "SHUTDOWN_TIMEOUT_S", 1.2)
     monkeypatch.setattr(
         pynccl.torch.accelerator, "device_index", lambda *a: nullcontext()
     )
@@ -200,11 +198,7 @@ def test_six_half_second_aborts_share_one_deadline(monkeypatch, hang):
         comm.available, comm.disabled = True, False
         comm.device = SimpleNamespace(index=0)
         comm.comm = object()
-        comm.nccl = SimpleNamespace(
-            ncclCommAbort=lambda *a, index=index: release.wait(
-                None if hang and index == 0 else 0.5
-            )
-        )
+        comm.nccl = SimpleNamespace(ncclCommAbort=lambda *a: release.wait(0.5))
         comms.append(comm)
         custom = CudaCommunicator.__new__(CudaCommunicator)
         custom.pynccl_comm = comm
@@ -216,19 +210,10 @@ def test_six_half_second_aborts_share_one_deadline(monkeypatch, hang):
         monkeypatch.setattr(ps, name, group)
     started = time.monotonic()
     try:
-        if hang:
-            with pytest.raises(
-                teardown.ShutdownIncompleteError, match="abort incomplete"
-            ):
-                ps.destroy_model_parallel()
-            assert 1.15 <= time.monotonic() - started < 1.6
-            assert order == []
-            assert comms[0].available and comms[0].disabled
-        else:
-            ps.destroy_model_parallel()
-            assert 0.45 <= time.monotonic() - started < 1.1
-            assert len(order) == 12
-            assert all(not comm.available for comm in comms)
+        ps.destroy_model_parallel()
+        assert 0.45 <= time.monotonic() - started < 1.1
+        assert len(order) == 12
+        assert all(not comm.available for comm in comms)
     finally:
         release.set()
         for comm in comms:
@@ -281,6 +266,173 @@ def test_real_unreapable_leader_waits_without_parent_signals(isolated, tmp_path)
         state.close()
 
 
+def _slow_worker_entry(ready, death, retirement, events):
+    from unittest.mock import patch
+
+    entry = mp.WorkerProc.worker_main
+    real_shutdown = mp.WorkerProc.shutdown
+    order = []
+
+    class Worker:
+        READY_STR = "READY"
+
+        def __init__(self, **kwargs):
+            self.rpc_broadcast_mq = None
+            self.worker_response_mq = SimpleNamespace(
+                export_handle=lambda: None,
+                wait_until_ready=lambda: None,
+                shutdown=lambda: order.append("response"),
+            )
+            self.peer_response_handles = []
+            self.worker = SimpleNamespace(shutdown=self.slow_runner)
+
+        def slow_runner(self):
+            time.sleep(5)
+            order.append("runner")
+
+        def monitor_death_pipe(self, pipe, requested):
+            pass
+
+        def worker_busy_loop(self):
+            with suppress(EOFError):
+                death.recv()
+
+        def shutdown(self):
+            real_shutdown(self)
+            events.send(order)
+
+    def group(name):
+        result = ps.GroupCoordinator.__new__(ps.GroupCoordinator)
+        result.device_communicator = SimpleNamespace(
+            destroy=lambda: order.append(name + ".custom")
+        )
+        result.device_group = name + ".device"
+        result.cpu_group = name + ".cpu"
+        result.mq_broadcaster = None
+        return result
+
+    names = ("TP", "DCP", "PCP", "PP", "DP", "EP", "EPLB", "WORLD")
+    patches = [patch.object(ps, "_" + name, group(name)) for name in names]
+    from contextlib import ExitStack
+
+    with ExitStack() as stack:
+        for item in patches:
+            stack.enter_context(item)
+        stack.enter_context(patch.object(ps, "context_isolated", lambda: False))
+        stack.enter_context(
+            patch.object(ps.torch.distributed, "is_initialized", lambda: True)
+        )
+        stack.enter_context(
+            patch.object(
+                ps.torch.distributed,
+                "destroy_process_group",
+                lambda pg=None: order.append(pg or "default"),
+            )
+        )
+        stack.enter_context(patch.object(mp, "WorkerProc", Worker))
+        stack.enter_context(patch.object(mp, "set_worker_net_device", lambda *a: None))
+        stack.enter_context(patch.object(mp, "start_watch_dog", lambda *a: None))
+        stack.enter_context(
+            patch.object(
+                mp, "get_watch_dog", lambda: SimpleNamespace(stop=lambda: None)
+            )
+        )
+        stack.enter_context(
+            patch.object(mp, "destroy_model_parallel", ps.destroy_model_parallel)
+        )
+        stack.enter_context(
+            patch.object(
+                mp,
+                "destroy_distributed_environment",
+                ps.destroy_distributed_environment,
+            )
+        )
+        entry(
+            ready_pipe=ready,
+            death_pipe=death,
+            retirement_pipe=retirement,
+            vllm_config=SimpleNamespace(
+                parallel_config=SimpleNamespace(numa_bind=False), watchdog_config=None
+            ),
+        )
+
+
+def test_worker_five_second_cleanup_retires_without_term():
+    context = multiprocessing.get_context("spawn")
+    ready, ready_writer = context.Pipe(duplex=False)
+    death_reader, death_writer = context.Pipe(duplex=False)
+    retirement_reader, retirement_writer = context.Pipe(duplex=False)
+    events, events_writer = context.Pipe(duplex=False)
+    proc = context.Process(
+        target=_slow_worker_entry,
+        args=(ready_writer, death_reader, retirement_writer, events_writer),
+    )
+    proc.start()
+    ready_writer.close()
+    death_reader.close()
+    retirement_writer.close()
+    events_writer.close()
+    state = reaping.ProcessRetirement(retirement_reader)
+    terminate_patch = patch.object(proc, "terminate", wraps=proc.terminate)
+    kill_patch = patch.object(proc, "kill", wraps=proc.kill)
+    terminate = terminate_patch.start()
+    kill = kill_patch.start()
+    try:
+        assert ready.poll(20)
+        assert ready.recv()["status"] == "READY"
+        executor = mp.MultiprocExecutor.__new__(mp.MultiprocExecutor)
+        executor.vllm_config = SimpleNamespace(shutdown_timeout=10)
+        executor._worker_reap_started_at = time.monotonic() - 2
+        executor._defer_worker_reap = True
+        executor.workers = [
+            SimpleNamespace(
+                proc=proc,
+                retirement=state,
+                death_writer=death_writer,
+                worker_response_mq=None,
+            )
+        ]
+        executor.shutdown()
+        assert state.observe() and not state.isolated
+        assert events.poll(1)
+        names = ("TP", "DCP", "PCP", "PP", "DP", "EP", "EPLB", "WORLD")
+        assert events.recv() == ["response", "runner"] + [
+            name + suffix for name in names for suffix in (".custom", ".device", ".cpu")
+        ] + ["default"]
+        proc.join(3)
+        assert proc.exitcode == 0
+        terminate.assert_not_called()
+        kill.assert_not_called()
+    finally:
+        terminate_patch.stop()
+        kill_patch.stop()
+        if proc.is_alive():
+            proc.kill()
+        proc.join(3)
+        ready.close()
+        death_writer.close()
+        state.close()
+        events.close()
+
+
+def test_worker_escalation_uses_remaining_shutdown_budget(clock):
+    process = Process(clock)
+    executor = mp.MultiprocExecutor.__new__(mp.MultiprocExecutor)
+    executor.vllm_config = SimpleNamespace(shutdown_timeout=10)
+    executor._worker_reap_started_at = 100
+    executor.workers = [
+        SimpleNamespace(
+            proc=process, retirement=None, death_writer=None, worker_response_mq=None
+        )
+    ]
+    clock.now = 106
+    with pytest.raises(teardown.ShutdownIncompleteError, match="exit unconfirmed"):
+        executor.shutdown()
+    assert [name for name, _ in process.signals] == ["term", "kill"]
+    assert 110 <= process.signals[0][1] < 110.1
+    assert 114 <= process.signals[1][1] < 114.2
+
+
 def _receipt_worker_entry(ready, writer, mode):
     from unittest.mock import patch
 
@@ -315,7 +467,6 @@ def _receipt_worker_entry(ready, writer, mode):
         patch.object(mp, "set_worker_net_device", lambda *a: None),
         patch.object(mp, "start_watch_dog", lambda *a: None),
         patch.object(mp, "get_watch_dog", lambda: SimpleNamespace(stop=lambda: None)),
-        patch.object(teardown, "PROCESS_SHUTDOWN_TIMEOUT_S", 0.3),
     ):
         entry(
             ready_pipe=ready,
@@ -326,7 +477,7 @@ def _receipt_worker_entry(ready, writer, mode):
         )
 
 
-@pytest.mark.parametrize("mode", ["success", "failed", "hung", "constructor"])
+@pytest.mark.parametrize("mode", ["success", "failed", "constructor"])
 def test_real_worker_entry_reports_success_or_isolation(mode, tmp_path):
     context = multiprocessing.get_context("spawn")
     reader, writer = context.Pipe(duplex=False)

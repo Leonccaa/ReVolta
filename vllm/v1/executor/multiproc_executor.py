@@ -28,7 +28,6 @@ import torch
 import vllm.envs as envs
 from vllm.config import VllmConfig
 from vllm.distributed import destroy_distributed_environment, destroy_model_parallel
-from vllm.distributed import shutdown as distributed_shutdown
 from vllm.distributed.device_communicators.shm_broadcast import Handle, MessageQueue
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.distributed.parallel_state import (
@@ -487,16 +486,24 @@ class MultiprocExecutor(Executor):
                     if w.death_writer is not None:
                         w.death_writer.close()
                         w.death_writer = None
-                self._worker_reap_started_at = time.monotonic()
-                unreaped = self._ensure_worker_termination(
+                config = getattr(self, "vllm_config", None)
+                timeout = getattr(config, "shutdown_timeout", 0)
+                started_at = getattr(self, "_worker_reap_started_at", None)
+                if started_at is None or not timeout:
+                    started_at = time.monotonic()
+                    timeout = 4
+                self._worker_reap_started_at = started_at
+                unreaped = reap_processes(
                     [w.proc for w in workers],
                     {
                         w.proc: w.retirement
                         for w in workers
                         if getattr(w, "retirement", None) is not None
                     },
-                    process_reap_timeout(getattr(self, "vllm_config", None)),
-                    getattr(self, "_defer_worker_reap", False),
+                    reap_timeout=process_reap_timeout(config),
+                    graceful_timeout=timeout,
+                    started_at=started_at,
+                    defer_retired=getattr(self, "_defer_worker_reap", False),
                 )
                 if unreaped:
                     self._worker_shutdown_incomplete = True
@@ -833,45 +840,40 @@ class WorkerProc:
     def shutdown(self):
         from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
         from vllm.compilation.cuda_graph import CUDAGraphWrapper
-        from vllm.distributed.shutdown import (
-            Cleanup,
-            ShutdownIncompleteError,
-            shutdown_deadline,
-        )
+        from vllm.distributed.shutdown import Cleanup, ShutdownIncompleteError
         from vllm.v1.spec_decode.lookup_quarantine import context_isolated
 
-        with shutdown_deadline():
-            cleanup = Cleanup()
-            for name in ("rpc_broadcast_mq", "worker_response_mq"):
-                mq = getattr(self, name, None)
-                if mq is not None and cleanup.run(name, mq.shutdown):
-                    setattr(self, name, None)
-            runner = getattr(self.worker, "model_runner", None)
-            if runner is not None:
-                runner._shutdown_gpu_retired = False
-            retired = cleanup.run("runner", self.worker.shutdown)
-            if not retired:
-                retired = getattr(runner, "_shutdown_gpu_retired", False)
-            if not retired or context_isolated():
-                raise ShutdownIncompleteError(
-                    "GPU retirement unconfirmed; isolate worker without finalize: "
-                    + "; ".join(cleanup.errors)
-                )
-            # Dynamo can retain graphs after the runner drops its model. Clear
-            # both registries only after physical retirement is confirmed.
-            graphs_cleared = cleanup.run(
-                "graphs.standard", CUDAGraphWrapper.clear_all_graphs
+        cleanup = Cleanup()
+        for name in ("rpc_broadcast_mq", "worker_response_mq"):
+            mq = getattr(self, name, None)
+            if mq is not None and cleanup.run(name, mq.shutdown):
+                setattr(self, name, None)
+        runner = getattr(self.worker, "model_runner", None)
+        if runner is not None:
+            runner._shutdown_gpu_retired = False
+        retired = cleanup.run("runner", self.worker.shutdown)
+        if not retired:
+            retired = getattr(runner, "_shutdown_gpu_retired", False)
+        if not retired or context_isolated():
+            raise ShutdownIncompleteError(
+                "GPU retirement unconfirmed; isolate worker without finalize: "
+                + "; ".join(cleanup.errors)
             )
-            graphs_cleared &= cleanup.run(
-                "graphs.breakable", BreakableCUDAGraphWrapper.clear_all_graphs
+        # Dynamo can retain graphs after the runner drops its model. Clear
+        # both registries only after physical retirement is confirmed.
+        graphs_cleared = cleanup.run(
+            "graphs.standard", CUDAGraphWrapper.clear_all_graphs
+        )
+        graphs_cleared &= cleanup.run(
+            "graphs.breakable", BreakableCUDAGraphWrapper.clear_all_graphs
+        )
+        if not graphs_cleared:
+            raise ShutdownIncompleteError(
+                "Graph release incomplete: " + "; ".join(cleanup.errors)
             )
-            if not graphs_cleared:
-                raise ShutdownIncompleteError(
-                    "Graph release incomplete: " + "; ".join(cleanup.errors)
-                )
-            cleanup.run("model_parallel", destroy_model_parallel)
-            cleanup.run("distributed_environment", destroy_distributed_environment)
-            cleanup.finish()
+        cleanup.run("model_parallel", destroy_model_parallel)
+        cleanup.run("distributed_environment", destroy_distributed_environment)
+        cleanup.finish()
 
     def monitor_death_pipe(self, death_pipe, shutdown_requested: threading.Event):
         if death_pipe is None:
@@ -886,8 +888,7 @@ class WorkerProc:
                 # This will block until parent process exits (pipe closes)
                 death_pipe.recv()
             except EOFError:
-                # Wake the main thread before any diagnostic I/O. Its terminal
-                # guard also bounds watchdog dumps and synchronous logging.
+                # Wake the main thread before any diagnostic I/O.
                 self._shutdown_from_parent = True
             except Exception as e:
                 self._death_monitor_errors.append(e)
@@ -1023,84 +1024,64 @@ class WorkerProc:
             raise e
 
         finally:
-            # Only this terminal entrypoint may bypass destructors. A native
-            # finalize/synchronize can hang after a peer is lost. Include pipe
-            # and watchdog teardown in the same process-wide hard deadline.
-            guard_kwargs = (
-                {"on_isolate": report_isolated} if retirement_pipe is not None else {}
-            )
-            with distributed_shutdown.process_shutdown_guard(**guard_kwargs):
-                try:
-                    if worker is not None and getattr(
-                        worker, "_death_pipe_shutdown_started", False
-                    ):
-                        # The first queue can wake us before the monitor has
-                        # cancelled the others. Observe all failures only after
-                        # that thread finishes, inside the same hard deadline.
-                        worker._death_pipe_monitor.join()
-                    for close_error in inherited_close_errors:
-                        logger.warning(
-                            "Error closing inherited connection: %s: %s",
-                            type(close_error),
-                            close_error,
-                        )
-                    # Exception formatting can invoke arbitrary __str__ methods.
-                    # Keep it and every terminal diagnostic behind the guard.
-                    if retained_errors:
-                        terminal_error = retained_errors[-1]
-                        if isinstance(terminal_error, SystemExit):
-                            logger.warning("WorkerProc was terminated")
-                        else:
-                            worker_failed = ready_writer is not None or not (
-                                exit_was_requested
-                                and isinstance(terminal_error, RuntimeError)
-                                and str(terminal_error) == "cancelled"
-                            )
-                            if ready_writer is not None:
-                                logger.error(
-                                    "WorkerProc failed to start.",
-                                    exc_info=terminal_error,
-                                )
-                            elif exit_was_requested:
-                                logger.info("WorkerProc shutting down.")
-                            else:
-                                logger.error(
-                                    "WorkerProc failed.", exc_info=terminal_error
-                                )
-                    if shutdown_signal == signal.SIGTERM:
-                        get_watch_dog().handle_failure("SIGTERM")
-                    if worker is not None:
-                        if getattr(worker, "_shutdown_from_parent", False):
-                            get_watch_dog().handle_failure("parent process exited")
-                        if monitor_errors := getattr(
-                            worker, "_death_monitor_errors", None
-                        ):
-                            worker_failed = True
-                            for monitor_error in monitor_errors:
-                                logger.warning(
-                                    "Death monitoring error: %s", monitor_error
-                                )
-                    get_watch_dog().stop()
-                    if ready_writer is not None:
-                        ready_writer.close()
-                    if death_pipe is not None:
-                        death_pipe.close()
-                    if worker is not None:
-                        worker.shutdown()
-                        if worker_failed:
-                            raise ShutdownIncompleteError(
-                                "Worker exited after an earlier failure"
-                            )
-                    else:
-                        # No trustworthy retirement proof after partial init.
-                        raise ShutdownIncompleteError("Worker construction incomplete")
-                except BaseException:
-                    logger.exception(
-                        "Worker shutdown failed; isolating process (exit=1)"
+            try:
+                if worker is not None and getattr(
+                    worker, "_death_pipe_shutdown_started", False
+                ):
+                    # The first queue can wake us before the monitor has
+                    # cancelled the others. Observe failures after it finishes.
+                    worker._death_pipe_monitor.join()
+                for close_error in inherited_close_errors:
+                    logger.warning(
+                        "Error closing inherited connection: %s: %s",
+                        type(close_error),
+                        close_error,
                     )
-                    report_isolated()
-                    os._exit(1)
-                notify_process_retired(retirement_pipe)
+                if retained_errors:
+                    terminal_error = retained_errors[-1]
+                    if isinstance(terminal_error, SystemExit):
+                        logger.warning("WorkerProc was terminated")
+                    else:
+                        worker_failed = ready_writer is not None or not (
+                            exit_was_requested
+                            and isinstance(terminal_error, RuntimeError)
+                            and str(terminal_error) == "cancelled"
+                        )
+                        if ready_writer is not None:
+                            logger.error(
+                                "WorkerProc failed to start.", exc_info=terminal_error
+                            )
+                        elif exit_was_requested:
+                            logger.info("WorkerProc shutting down.")
+                        else:
+                            logger.error("WorkerProc failed.", exc_info=terminal_error)
+                if shutdown_signal == signal.SIGTERM:
+                    get_watch_dog().handle_failure("SIGTERM")
+                if worker is not None:
+                    if getattr(worker, "_shutdown_from_parent", False):
+                        get_watch_dog().handle_failure("parent process exited")
+                    if monitor_errors := getattr(worker, "_death_monitor_errors", None):
+                        worker_failed = True
+                        for monitor_error in monitor_errors:
+                            logger.warning("Death monitoring error: %s", monitor_error)
+                get_watch_dog().stop()
+                if ready_writer is not None:
+                    ready_writer.close()
+                if death_pipe is not None:
+                    death_pipe.close()
+                if worker is not None:
+                    worker.shutdown()
+                    if worker_failed:
+                        raise ShutdownIncompleteError(
+                            "Worker exited after an earlier failure"
+                        )
+                else:
+                    raise ShutdownIncompleteError("Worker construction incomplete")
+            except BaseException:
+                logger.exception("Worker shutdown failed; isolating process (exit=1)")
+                report_isolated()
+                os._exit(1)
+            notify_process_retired(retirement_pipe)
 
     class ResponseStatus(Enum):
         SUCCESS = auto()

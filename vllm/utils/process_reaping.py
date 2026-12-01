@@ -20,7 +20,7 @@ _RECEIPT = struct.Struct("!Bd")
 def notify_process_retired(
     writer: Connection | None, *, isolated: bool = False
 ) -> None:
-    """Send one atomic, nonblocking receipt; safe even in the hard guard.
+    """Send one atomic, nonblocking receipt.
 
     This dedicated pipe carries only small terminal receipts before exit.
     A lost/broken pipe falls back to the parent's ordinary escalation policy.

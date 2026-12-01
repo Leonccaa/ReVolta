@@ -95,6 +95,43 @@ def test_production_geometry_reproduces_the_m0_ledger():
     assert geo.hot_slot_bytes == HOT_GROUP_BYTES
 
 
+def test_production_sliding_state_capacity():
+    config = production_config()
+    config.num_lookahead_tokens = 8
+    groups = get_kv_cache_groups(config, production_specs())
+    geo = get_long_context_geometry(config, groups)
+    assert geo.state_blocks_per_request == 56 + 15
+    settings = LongContextKVConfig(enabled=True, host_pool_gib=96.13, hot_pool_gib=1.0)
+    plan = plan_long_context_capacity(settings, geo, GPU_BUDGET, 8)
+    assert plan.state_blocks == 8 * (56 + 5) + 10 + 7 == 505
+    assert plan.max_concurrency(MI)["GPU state segment"] >= 8
+    assert not replace(plan, state_blocks=70).fits(MI)
+    assert replace(plan, state_blocks=71).fits(MI)
+    assert (
+        plan_long_context_capacity(
+            replace(settings, state_blocks=71), geo, GPU_BUDGET, 8
+        ).state_blocks
+        == 71
+    )
+
+
+def test_async_sliding_state_admits_eighth_long_request():
+    config = production_config()
+    config.scheduler_config.async_scheduling = True
+    config.max_concurrent_batches = 2
+    config.max_in_flight_tokens = 2 * config.scheduler_config.max_num_batched_tokens
+    assert config.speculative_config.num_speculative_tokens == 7
+    assert config.num_lookahead_tokens == 8
+    groups = get_kv_cache_groups(config, production_specs())
+    geo = get_long_context_geometry(config, groups)
+    settings = LongContextKVConfig(enabled=True, host_pool_gib=96.13, hot_pool_gib=1.0)
+    plan = plan_long_context_capacity(settings, geo, GPU_BUDGET, 8)
+    # Seven requests hold the decode upper bound; the eighth needs its peak.
+    free = plan.state_blocks - 7 * (56 + 5)
+    assert free >= geo.state_blocks_per_request, (free, geo.state_blocks_per_request)
+    assert (plan.state_blocks, free, geo.state_blocks_per_request) == (515, 88, 81)
+
+
 def test_hot_slots_use_worker_local_dcp_geometry():
     geo = geometry()
     # Twelve layers of [slot, K/V, four LOCAL tokens, head=1, dim=256] uint8.
@@ -151,8 +188,8 @@ def expected(n, max_len, *, replay, shard, hot_gib, host_gib):
     the history IDs never outnumber the host pages, one of which backs the
     null block). The default union prefill gather keeps its transient
     workspace out of the history budget."""
-    state_per_req = 6 * (2 if replay else 9) + 2 + 15
-    state_blocks = n * state_per_req
+    # The DFlash window uses 832-token blocks after layout resolution.
+    state_blocks = n * (6 * (2 if replay else 9) + 2 + 5) + 10 + n - 1
     index_bytes = INDEX_BLOCK_BYTES // (2 if shard else 1) + HOST_META_BYTES
     geo = geometry(max_model_len=max_len, speculative_blocks=0 if replay else 7)
     hot_groups = geo.hot_groups_for_bytes(int(hot_gib * GiB), n)
@@ -171,6 +208,7 @@ def expected(n, max_len, *, replay, shard, hot_gib, host_gib):
             gpu_history // (history + 1),
             host_blocks // history,
             hot_groups // min(-(-max_len // 2 // 4), 8 * 513 + 9),
+            state_blocks // (6 * (2 if replay else 9) + 2 + 5),
             n,
         ),
     )
@@ -591,16 +629,17 @@ def test_startup_splits_the_pool_into_state_and_history_segments():
             plan.gpu_state_bytes + plan.gpu_history_bytes
         )
     plan = on[0].long_context_plan
-    assert plan.state_blocks == 8 * 29
+    assert plan.state_blocks == 8 * (14 + 5) + 10 + 7
     assert plan.gpu_budget_bytes == GPU_BUDGET
     assert plan.host_history_blocks == 13 * GiB // (WORKERS * MAIN_KV_BLOCK_BYTES)
     assert plan.geometry.max_model_len == MI
     assert plan.history_bytes_per_block == POOL_BLOCK_BYTES
     assert plan.gpu_history_blocks == (
-        (GPU_BUDGET - 233 * STATE_BLOCK_BYTES) // POOL_BLOCK_BYTES - 1
+        (GPU_BUDGET - (plan.state_blocks + 1) * STATE_BLOCK_BYTES) // POOL_BLOCK_BYTES
+        - 1
     )
     # Without replay the 1Mi request does not fit next to 8 requests' states.
-    with pytest.raises(ValueError, match="largest max_model_len is 930,176"):
+    with pytest.raises(ValueError, match="largest max_model_len is 1,013,376"):
         kv_cache_configs(
             LongContextKVConfig(
                 enabled=True,

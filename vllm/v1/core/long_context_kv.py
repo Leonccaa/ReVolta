@@ -152,6 +152,11 @@ class LongContextGeometry:
     needs them, or that request preempts itself forever."""
     hot_layout_cache_dtype: str | None = None
     """Resolved planar main-owner format; legacy formats retain their old bill."""
+    state_decode_blocks_per_request: int | None = None
+    """State blocks per request in decode; absent in older saved geometries."""
+    state_sliding_prefill_blocks: int = 0
+    state_sliding_groups: int = 0
+    """In-flight prefill block budget and group count for request rounding."""
 
     @property
     def hot_page_layout(self) -> KVPageLayout | None:
@@ -439,7 +444,9 @@ class LongContextCapacityPlan:
         history = geo.history_blocks(num_tokens)
         return {
             DOMAIN_NAMES[STATE]: self.state_blocks
-            // max(geo.state_blocks_per_request, 1),
+            // max(
+                geo.state_decode_blocks_per_request or geo.state_blocks_per_request, 1
+            ),
             DOMAIN_NAMES[GPU_HISTORY]: self.gpu_history_blocks
             // (history + geo.ring_blocks_per_request),
             DOMAIN_NAMES[HOST]: self.host_history_blocks // history,
@@ -457,7 +464,10 @@ class LongContextCapacityPlan:
         }
 
     def fits(self, num_tokens: int) -> bool:
-        return min(self.max_concurrency(num_tokens).values()) >= 1
+        return (
+            self.state_blocks >= self.geometry.state_blocks_per_request
+            and min(self.max_concurrency(num_tokens).values()) >= 1
+        )
 
     def max_fitting_len(self) -> int:
         """Largest context one request can have in every domain (0 if none)."""
@@ -699,7 +709,13 @@ def plan_long_context_capacity(
         settings.state_blocks
         if settings.state_blocks is not None
         else max(
-            max_num_seqs * geometry.state_blocks_per_request,
+            max_num_seqs
+            * (
+                geometry.state_decode_blocks_per_request
+                or geometry.state_blocks_per_request
+            )
+            + geometry.state_sliding_prefill_blocks
+            + (max_num_seqs - 1) * geometry.state_sliding_groups,
             geometry.state_blocks_per_request + geometry.state_inflight_blocks,
         )
     )

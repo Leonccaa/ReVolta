@@ -92,6 +92,8 @@ def production_config(
             num_speculative_tokens=num_speculative_tokens,
         ),
         max_in_flight_tokens=8192,
+        max_concurrent_batches=1,
+        num_lookahead_tokens=num_speculative_tokens + 1 if dflash else 0,
         kernel_config=SimpleNamespace(
             long_context_kv=long_context or LongContextKVConfig()
         ),

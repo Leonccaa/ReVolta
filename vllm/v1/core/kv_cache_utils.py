@@ -3415,11 +3415,15 @@ def get_long_context_geometry(
     main_kv_dcp = 1
     state_blocks = 0
     state_inflight_blocks = 0
+    state_sliding_decode_delta = 0
+    state_sliding_prefill_blocks = 0
+    state_sliding_groups = 0
     ring_blocks = 0
     compress_ratio = 0
     hot_head_dim = 0
     hot_kv_heads = 0
     hot_layout_cache_dtype = None
+    num_spec = int(getattr(spec_config, "num_speculative_tokens", 0) or 0)
     for group in kv_cache_groups:
         spec = group.kv_cache_spec
         members = (
@@ -3477,6 +3481,25 @@ def get_long_context_geometry(
                 f"{group.layer_names[:2]} "
                 f"({sorted(k.__name__ for k in kinds)})."
             )
+        if (
+            group.layer_names
+            and group_domains[-1] == (LC_STATE,)
+            and all(isinstance(member, SlidingWindowSpec) for member in members)
+        ):
+            window = members[0]
+            assert isinstance(window, SlidingWindowSpec)
+            state_sliding_decode_delta += (
+                window.max_admission_blocks_per_request(
+                    vllm_config.max_concurrent_batches * (1 + num_spec)
+                    + vllm_config.num_lookahead_tokens,
+                    vllm_config.model_config.max_model_len,
+                )
+                - blocks
+            )
+            state_sliding_prefill_blocks += cdiv(
+                vllm_config.max_in_flight_tokens, window.block_size
+            )
+            state_sliding_groups += 1
     if compress_ratio <= 1:
         raise ValueError("long-context mode needs a compressed indexer cache.")
 
@@ -3486,7 +3509,6 @@ def get_long_context_geometry(
         raise ValueError(
             "long-context hot slots require four-token QSA groups and 1..512 selections"
         )
-    num_spec = int(getattr(spec_config, "num_speculative_tokens", 0) or 0)
     owned = {i for owner in layout.main_kv_owners for i in owner}
     owner_bytes = sum(
         layout.owner_page_size(i) for i in range(len(layout.main_kv_owners))
@@ -3516,6 +3538,9 @@ def get_long_context_geometry(
         unified_bytes_per_block=layout.bytes_per_block + mtp_bytes,
         state_blocks_per_request=state_blocks,
         state_inflight_blocks=state_inflight_blocks,
+        state_decode_blocks_per_request=state_blocks + state_sliding_decode_delta,
+        state_sliding_prefill_blocks=state_sliding_prefill_blocks,
+        state_sliding_groups=state_sliding_groups,
         ring_blocks_per_request=ring_blocks,
         max_model_len=vllm_config.model_config.max_model_len,
         hot_group_tokens=compress_ratio,

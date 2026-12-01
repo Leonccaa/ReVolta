@@ -1113,37 +1113,37 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_reqs = hidden_states.shape[0]
         from vllm.v1.sample.ops.topk_topp_sampler import warmup_top_k_top_p
 
-        num_logits_per_req = 1
+        num_logits = num_reqs
         if self.rejection_sampler is not None:
-            num_logits_per_req = self.decode_query_len
-            num_reqs = min(self.max_num_reqs, self.max_num_tokens // num_logits_per_req)
+            num_logits = min(
+                self.max_num_reqs * self.decode_query_len, self.max_num_tokens
+            )
+            num_reqs = (num_logits + self.decode_query_len - 1) // self.decode_query_len
             hidden_states = hidden_states.new_zeros(
-                (num_reqs * num_logits_per_req, hidden_states.shape[-1])
+                (num_logits, hidden_states.shape[-1])
             )
         logits = self.model.compute_logits(hidden_states)
         warmup_top_k_top_p(logits, self.vllm_config)
-        num_logits = num_reqs * num_logits_per_req
         dummy_input_batch = InputBatch.make_dummy(
             num_reqs, num_logits, self.input_buffers
         )
 
         # Profile verification, including the target and all draft positions.
-        if self.rejection_sampler is not None:
-            dummy_input_batch.logits_indices = torch.arange(
+        if self.rejection_sampler is not None and num_logits > num_reqs:
+            rows = torch.arange(
                 num_logits, dtype=torch.int32, device=hidden_states.device
             )
-            dummy_input_batch.cu_num_logits *= num_logits_per_req
-            dummy_input_batch.cu_num_logits_np *= num_logits_per_req
-            dummy_input_batch.expanded_idx_mapping = (
-                dummy_input_batch.idx_mapping.repeat_interleave(num_logits_per_req)
+            dummy_input_batch.logits_indices = rows
+            # A budget-limited final request may have fewer verification rows.
+            dummy_input_batch.cu_num_logits_np = np.minimum(
+                np.arange(num_reqs + 1, dtype=np.int32) * self.decode_query_len,
+                num_logits,
             )
-            dummy_input_batch.expanded_local_pos = torch.arange(
-                num_logits_per_req, dtype=torch.int32, device=hidden_states.device
-            ).repeat(num_reqs)
-            dummy_input_batch.num_draft_tokens = num_logits - num_reqs
-            dummy_input_batch.num_draft_tokens_per_req = np.full(
-                num_reqs, num_logits_per_req - 1, dtype=np.int32
-            )
+            dummy_input_batch.cu_num_logits = torch.from_numpy(
+                dummy_input_batch.cu_num_logits_np
+            ).to(hidden_states.device)
+            dummy_input_batch.expanded_idx_mapping = rows // self.decode_query_len
+            dummy_input_batch.expanded_local_pos = rows % self.decode_query_len
             assert self.speculator is not None
             self.rejection_sampler(
                 logits, dummy_input_batch, self.speculator.draft_logits

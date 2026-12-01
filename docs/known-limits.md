@@ -92,11 +92,14 @@ Release retrieval was tested at 211K tokens, and the production build retrieved 
 
 - **CUDA graph reserve.** The profile sizes the graph reserve for the speculative method by itself ([values](configuration.md#cuda-graph-reserve)). If you set `VLLM_V2_CUDAGRAPH_MEM_MIB` yourself, keep it at or above the graph size the startup log reports; a smaller reserve can run out of GPU memory under concurrent long prompts.
 - **Standard NVFP4 draft.** Use the Uncensored FP8 MTP draft, which the NVFP4 scale pack includes, as in validation. See [MTP drafts](checkpoints.md#mtp-drafts).
+- **16 concurrent requests.** The profile default is `--max-num-seqs 8`; for 16 see [Performance](performance.md#16-concurrent-requests). Prefill speed does not rise with concurrency.
+- **Reasoning end-of-turn mask.** On by default since 0.2.1 ([configuration](configuration.md#chat-control-tokens-and-the-reasoning-end-of-turn-mask)). In the PR evaluation (NVFP4 + MTP5 + INT8 Host KV), replayed agent turns that stopped with reasoning only fell from 15/90 to 0/90. On prompts that deliberately ask the model to write the end-of-turn marker in its reasoning, reaching the length limit inside reasoning rose from 5/100 to 19/100 ([#407](https://github.com/Leonccaa/ReVolta/pull/407)).
 - **Structured output with MTP.** GPU tests produced valid JSON and tool outputs, also at the zero-draft step, where the grammar leaves no draft tokens.
 
 ### Checkpoints
 
 - **NVFP4 scales.** The raw-scale path does not support different gate and up global scales. Both documented NVFP4 checkpoints use equal scales.
+- **compressed-tensors NVFP4.** Their experts run on the native SM70 MoE when the layer matches the native geometry ([#390](https://github.com/Leonccaa/ReVolta/pull/390)); with expert parallelism or MoE LoRA they keep the generic path. The PR ran on CPU only: loading a real checkpoint, speed and quality were not measured. SM70 has no native path for a BF16 PLE table, so a compressed-tensors checkpoint whose PLE is BF16 needs an FP8 PLE table.
 - **FP4-Local vision.** Keep the default vision-tower TP4. Forcing data parallelism removes the tested memory arrangement.
 
 ### API behaviour

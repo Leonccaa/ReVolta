@@ -200,6 +200,12 @@ Image resizing, video frames and per-request media budgets are in [Multimodal in
 
 `VLLM_QWEN_REASONING_EOS_MASK` (boolean, default `1`, deployment scope, since 0.2.0) suppresses the model's end-of-turn token while a request is still inside its reasoning block. It stops a Qwen chat model that writes the end-of-turn marker in its reasoning from ending the turn with reasoning only and no answer. On by default since 0.2.1; set `0` to disable it. It acts only when the request asks for reasoning content, uses the Qwen3 reasoning parser with thinking enabled, runs on Model Runner V2 and has a prompt that already contains an unclosed thinking start tag. A request that restricts sampling to an explicit `allowed_token_ids` list is not masked, because the mask could otherwise leave no selectable token. A template that lets the model write the thinking start tag itself is not masked at the start of the request. See [#157](https://github.com/Leonccaa/ReVolta/issues/157).
 
+### QSA index keys, QPN8 and M48
+
+- `qsa_index_int8` in `--kernel-config` (default `true`, since 0.2.1, [#414](https://github.com/Leonccaa/ReVolta/pull/414)) stores the compressed index keys as 132-byte INT8 rows, about 48% smaller than FP16. With Host KV the GPU history segment holds about 1.8 times as many blocks. Offline top-k recall was 0.994 on average. `false` keeps FP16 pages. The format is part of the SSD page identity, so the two are never mixed across restarts. See [Host KV](host-kv.md#int8-index-keys-021).
+- `sm70_mtp_draft_qpn8` (default on) stores the MTP draft projections as per-channel INT8 since 0.2.1, except `fc_hidden`, which stays FP8 ([#410](https://github.com/Leonccaa/ReVolta/pull/410)). Off falls back to FP16. The SSD identity of MTP draft pages records the scheme.
+- With 49–64 target rows (16 requests with three drafts each), the native H12 paged reader and the GDN input projection now serve up to 64 rows instead of 48, and `VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154` is on by default ([#411](https://github.com/Leonccaa/ReVolta/pull/411), [#412](https://github.com/Leonccaa/ReVolta/pull/412), [#413](https://github.com/Leonccaa/ReVolta/pull/413)). At 48 rows or fewer nothing changes.
+
 ### Shutdown and diagnostics
 
 | Option | Type | Default | Since | Status | Effect and trade-offs |

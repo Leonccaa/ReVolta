@@ -172,6 +172,10 @@ The NVFP4 PLE table uses about 26.8 GiB of pinned host memory across the four ra
 
 In 0.2.0rc12 it was checked on four V100s with TP4/DCP2, MTP4, `fp8_per_token_head` KV and long-context Host KV: every quantized path loaded and served, and greedy, sampled, tool-call, 32K prefix-reuse and 4-way concurrent requests passed. Weights took 21.5 GiB per GPU, about 0.5 GiB less than Uncensored AWQ in the same configuration. Quantization quality against BF16 has not been measured.
 
+### compressed-tensors NVFP4 checkpoints
+
+Flash-Next NVFP4 checkpoints come in ModelOpt, ModelOpt mixed precision and compressed-tensors formats. Since 0.2.1 compressed-tensors NVFP4 experts run on the native SM70 MoE, like ModelOpt, when the layer matches the native expert geometry and no other backend was requested; expert parallelism and MoE LoRA keep the generic path ([#390](https://github.com/Leonccaa/ReVolta/pull/390)). Tested on CPU only; a real checkpoint was not loaded. If such a checkpoint ships a BF16 PLE table (for example the RedHat one), SM70 has no native path for it: use an FP8 PLE table.
+
 ## See also
 
 - [Getting started](getting-started.md): the reference launch

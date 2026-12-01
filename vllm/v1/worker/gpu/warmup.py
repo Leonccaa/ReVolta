@@ -207,7 +207,7 @@ def _host_kv_warmup_step(
     requests = {
         req_id: (
             rows,
-            history_groups(length, s.dcp_world_size, s.interleave),
+            history_groups(length, s.dcp_world_size, s.interleave, s.group_tokens),
             0 if rows <= s.decode_rows else 1,
         )
         for req_id, rows, length in batch

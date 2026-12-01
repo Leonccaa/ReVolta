@@ -135,6 +135,9 @@ class LongContextGeometry:
     hot_layers: int = 1
     hot_max_write_rows: int = 1
     hot_staged_writethrough: bool = False
+    hot_selection_width: int | None = None
+    """Columns of one row's selection; None is the QSA formula
+    ``4 * (hot_row_groups - 1) + 3``. Hy4 sets it from group_topk."""
     hot_query_heads: int = 1
     hot_head_dim: int = 256
     hot_kv_heads: int = 1
@@ -201,7 +204,9 @@ class LongContextGeometry:
         from vllm.models.qwen4_exp.nvidia.host_kv.budget import history_metadata_bytes
 
         return sum(
-            history_metadata_bytes(self.local_block_tokens, self.hot_layers).values()
+            history_metadata_bytes(
+                self.local_block_tokens, self.hot_layers, self.hot_group_tokens
+            ).values()
         )
 
     @property
@@ -213,6 +218,12 @@ class LongContextGeometry:
             self.main_kv_bytes_per_block + self.logical_index_bytes_per_block,
             self.host_component_bytes_per_block,
         )
+
+    @property
+    def selection_width(self) -> int:
+        if self.hot_selection_width is not None:
+            return self.hot_selection_width
+        return 4 * (self.hot_row_groups - 1) + 3
 
     @property
     def hot_tail_groups(self) -> int:
@@ -268,13 +279,14 @@ class LongContextGeometry:
             num_layers=self.hot_layers,
             slot_bytes=self.hot_slot_bytes,
             max_requests=max_num_seqs,
-            selection_width=4 * (self.hot_row_groups - 1) + 3,
+            selection_width=self.selection_width,
             max_write_rows=self.hot_max_write_rows,
             staged_writethrough=self.hot_staged_writethrough,
             row_groups=self.hot_row_groups,
             tail_groups=self.hot_tail_groups,
             read_rows=self.hot_read_rows,
             page_layout=self.hot_page_layout,
+            group_tokens=self.hot_group_tokens,
         )
         payload = parts.pop("hot")
         workspace = sum(
@@ -375,8 +387,12 @@ class LongContextCapacityPlan:
             )
             + self.hot_slots_per_block
             * geo.shared_slot_metadata_bytes(self.max_num_seqs)
-            # value arbitration layer-0 shadow records: one byte per four-token group.
-            + (geo.local_block_tokens // 4 if self.value_shadow else 0)
+            # Value arbitration layer-0 shadow records: one byte per hot group.
+            + (
+                geo.local_block_tokens // geo.hot_group_tokens
+                if self.value_shadow
+                else 0
+            )
         )
 
     @property
@@ -551,7 +567,9 @@ class LongContextCapacityPlan:
         if not self.main_kv_on_gpu:
             from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
 
-            groups = history_groups(max_len, geo.dcp_world_size, geo.dcp_interleave)
+            groups = history_groups(
+                max_len, geo.dcp_world_size, geo.dcp_interleave, geo.hot_group_tokens
+            )
             pass_need = min(groups, geo.hot_row_groups + geo.hot_tail_groups) + (
                 self.max_num_seqs - 1
             ) * min(groups, geo.hot_tail_groups)
@@ -781,7 +799,10 @@ def plan_long_context_capacity(
         from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
 
         groups = history_groups(
-            geometry.max_model_len, geometry.dcp_world_size, geometry.dcp_interleave
+            geometry.max_model_len,
+            geometry.dcp_world_size,
+            geometry.dcp_interleave,
+            geometry.hot_group_tokens,
         )
         pass_need = min(groups, geometry.hot_row_groups + geometry.hot_tail_groups) + (
             max_num_seqs - 1
@@ -841,13 +862,14 @@ def shared_region_fixed_bytes(geometry: LongContextGeometry, max_num_seqs: int) 
         num_layers=geometry.hot_layers,
         slot_bytes=geometry.hot_slot_bytes,
         max_requests=max_num_seqs,
-        selection_width=4 * (geometry.hot_row_groups - 1) + 3,
+        selection_width=geometry.selection_width,
         max_write_rows=geometry.hot_max_write_rows,
         staged_writethrough=geometry.hot_staged_writethrough,
         row_groups=geometry.hot_row_groups,
         tail_groups=geometry.hot_tail_groups,
         read_rows=geometry.hot_read_rows,
         page_layout=geometry.hot_page_layout,
+        group_tokens=geometry.hot_group_tokens,
     )
     return sum(size for name, size in parts.items() if name not in SHARED_PER_SLOT)
 

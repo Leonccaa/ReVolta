@@ -452,7 +452,7 @@ class UnitSsdStore:
         }
         if {get_offload_group_idx(k) for k in state} != expected_states:
             raise ValueError("Manifest STATE inventory is incomplete")
-        if not state or not main or set(descriptors) != set((*state, *drafts, *main)):
+        if not main or set(descriptors) != set((*state, *drafts, *main)):
             raise ValueError("Manifest inventory mismatch")
         h_b, h_a = bytes.fromhex(record["h_B"]), bytes.fromhex(record["h_A"])
         if (

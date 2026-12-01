@@ -149,7 +149,7 @@ def test_slow_executor_stop_cannot_skip_ssd_final_flush(monkeypatch):
     engine._host_kv_drained = True
     engine.shutdown()
     assert events == ["flush", "ssd-close", "executor-stop"]
-    assert executor._worker_reap_started_at == engine._shutdown_requested_at
+    assert executor._worker_shutdown_requested_at == engine._shutdown_requested_at
     assert not getattr(engine, "_host_kv_quarantined", False)
     assert engine._resources_shutdown_complete
 

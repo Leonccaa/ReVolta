@@ -486,13 +486,13 @@ class MultiprocExecutor(Executor):
                     if w.death_writer is not None:
                         w.death_writer.close()
                         w.death_writer = None
+                self._worker_reap_started_at = time.monotonic()
                 config = getattr(self, "vllm_config", None)
                 timeout = getattr(config, "shutdown_timeout", 0)
-                started_at = getattr(self, "_worker_reap_started_at", None)
+                started_at = getattr(self, "_worker_shutdown_requested_at", None)
                 if started_at is None or not timeout:
-                    started_at = time.monotonic()
+                    started_at = self._worker_reap_started_at
                     timeout = 4
-                self._worker_reap_started_at = started_at
                 unreaped = reap_processes(
                     [w.proc for w in workers],
                     {

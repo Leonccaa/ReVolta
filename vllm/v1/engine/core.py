@@ -989,7 +989,7 @@ class EngineCore:
                 if not receipt.isolated and not getattr(
                     self, "_host_kv_quarantined", False
                 ):
-                    self.model_executor._worker_reap_started_at = (
+                    self.model_executor._worker_shutdown_requested_at = (
                         self._shutdown_requested_at
                     )
                     self.model_executor.shutdown()
@@ -1046,7 +1046,7 @@ class EngineCore:
                 if self.model_executor:
                     with _shutdown_step("model-executor-shutdown"):
                         # Worker cleanup shares the request-drain budget.
-                        self.model_executor._worker_reap_started_at = getattr(
+                        self.model_executor._worker_shutdown_requested_at = getattr(
                             self, "_shutdown_requested_at", None
                         )
                         self.model_executor.shutdown()

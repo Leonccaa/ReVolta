@@ -4115,6 +4115,7 @@ class VllmConfig:
                 "eagle3",
                 "mtp",
                 "dflash",
+                "dfly2",
             ):
                 unsupported.append(f"speculative method '{speculative_config.method}'")
 

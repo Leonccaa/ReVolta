@@ -274,11 +274,14 @@ class HYV4FlashForCausalLMConfig(VerifyAndUpdateConfig):
                 or parallel.prefill_context_parallel_size != 1
                 or parallel.cp_kv_cache_interleave_size != 1
                 or parallel.dcp_kv_cache_interleave_size > 1
-                or vllm_config.speculative_config is not None
+                or (
+                    vllm_config.speculative_config is not None
+                    and vllm_config.speculative_config.method != "dfly2"
+                )
             ):
                 raise NotImplementedError(
                     "Hy4 Flash DCP requires TP4, DCP2 or DCP4, interleave 1, "
-                    "PP1, PCP1 and no speculative decoding."
+                    "PP1, PCP1 and no speculative decoding other than DFly2."
                 )
             parallel.set_dcp_defaults(comm_backend="a2a")
             if parallel.dcp_comm_backend != "a2a":
@@ -287,6 +290,8 @@ class HYV4FlashForCausalLMConfig(VerifyAndUpdateConfig):
         compilation = vllm_config.compilation_config
         if compilation.mode is None:
             compilation.mode = CompilationMode.NONE
+        # DFly2 verify blocks run as uniform decode rows and take the same
+        # full decode graphs.
         if (
             compilation.cudagraph_mode is None
             and vllm_config.optimization_level != OptimizationLevel.O0

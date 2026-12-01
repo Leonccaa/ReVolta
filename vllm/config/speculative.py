@@ -96,6 +96,7 @@ EagleModelTypes = Literal[
     DSparkModelTypes,
 ]
 SpeculativeMethod = Literal[
+    "dfly2",
     "ngram",
     "medusa",
     "mlp_speculator",
@@ -107,6 +108,16 @@ SpeculativeMethod = Literal[
 ]
 RejectionSampleMethod = Literal["standard", "synthetic"]
 DraftSampleMethod = Literal["greedy", "probabilistic"]
+
+
+def _dfly2_block_size(model: str) -> int:
+    """Block size (anchor + drafts) declared by a local DFly2 drafter."""
+    import json
+    import os
+
+    path = os.path.join(model, "config.json")
+    with open(path) as f:
+        return int(json.load(f)["block_size"])
 
 
 def _get_dflash2_checkpoint_draft_tokens(hf_config: Any) -> int | None:
@@ -1281,6 +1292,32 @@ class SpeculativeConfig:
                 "experimental feature and the proposer interface is subject to "
                 "breaking changes in future vLLM releases."
             )
+            self.prompt_lookup_max = 0
+            self.prompt_lookup_min = 0
+            self.draft_model_config = self.target_model_config
+            self.draft_parallel_config = self.target_parallel_config
+        elif self.method == "dfly2":
+            # The DFly2 drafter shares the target's embedding, LM head and KV
+            # cache; DFly2Speculator loads its own weights from `model`.
+            if self.model is None:
+                raise ValueError("method='dfly2' requires the drafter path in 'model'")
+            if self.draft_sample_method != "greedy":
+                # The drafter only emits argmax tokens and no draft
+                # distribution, so rejection sampling needs one-hot drafts.
+                raise ValueError("method='dfly2' supports draft_sample_method='greedy'")
+            if (
+                self.target_model_config is not None
+                and self.target_model_config.hf_text_config.model_type != "hy_v4_flash"
+            ):
+                raise ValueError("method='dfly2' requires a Hy4 Flash target")
+            block_size = _dfly2_block_size(self.model)
+            if self.num_speculative_tokens is None:
+                self.num_speculative_tokens = block_size - 1
+            elif self.num_speculative_tokens != block_size - 1:
+                raise ValueError(
+                    f"method='dfly2' drafts {block_size - 1} tokens per step "
+                    f"(block_size {block_size}); got {self.num_speculative_tokens}"
+                )
             self.prompt_lookup_max = 0
             self.prompt_lookup_min = 0
             self.draft_model_config = self.target_model_config

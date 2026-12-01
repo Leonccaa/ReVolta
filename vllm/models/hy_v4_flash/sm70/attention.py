@@ -28,13 +28,21 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
-from .cache import POOL_PAGE, FlashCache, FlashMetadata, FlashSWABackend
+from .cache import (
+    POOL_PAGE,
+    FlashCache,
+    FlashMetadata,
+    FlashSWABackend,
+    decode_query_len,
+)
+from .capture import SelectionCapture
 from .dcp import apply_attn_sink
 from .decode import decode_slots
 from .indexpool import FlashCompressedIndexer
 from .kernels import (
-    cache_fp8_ds_mla,
-    pack_fp8_ds_mla_torch,
+    cache_ds_mla,
+    is_ds_mla_cache,
+    pack_ds_mla_torch,
     paged_attention,
     paged_attention_torch,
 )
@@ -147,13 +155,16 @@ class HYV4FlashAttention(nn.Module):
             layers, _, attention = prefix.rsplit(".", 2)
             window_idx = config.layer_types.index("sliding_attention")
             self._swa_prefix = f"{layers}.{window_idx}.{attention}.attn"
-        fp8_kv = vllm_config.cache_config.cache_dtype == "fp8_ds_mla"
-        main_cache_dtype = "fp8_ds_mla" if fp8_kv else "auto"
+        main_cache_dtype = vllm_config.cache_config.cache_dtype
+        if main_cache_dtype not in ("fp8_ds_mla", "int8_ds_mla"):
+            main_cache_dtype = "auto"
         cache_args = dict(
             block_size=block_size,
             num_kv_heads=1,
             head_size=self.kv_lora_rank + self.qk_rope_head_dim,
-            dtype=torch.uint8 if fp8_kv else torch.float16,
+            dtype={"fp8_ds_mla": torch.uint8, "int8_ds_mla": torch.int8}.get(
+                main_cache_dtype, torch.float16
+            ),
             cache_dtype_str=main_cache_dtype,
             kv_quant_mode=get_kv_quant_mode(main_cache_dtype),
             dcp_sharded=sharded,
@@ -182,11 +193,13 @@ class HYV4FlashAttention(nn.Module):
             )
             self.width = self.indexer.width
         self.topk_indices_buffer = topk_indices_buffer
+        # Set by a DFly2 drafter to keep this layer's selection for some rows.
+        self.selection_capture: SelectionCapture | None = None
         self.dcp_group = self.indexer.dcp_group if self.indexer is not None else None
         self.dcp_world = world if sharded else 1
         self.dcp_rank = self.dcp_group.rank_in_group if self.dcp_group else 0
         self._decode_workspace_specs = decode_workspace_specs(
-            vllm_config.scheduler_config.max_num_seqs,
+            vllm_config.scheduler_config.max_num_seqs * decode_query_len(vllm_config),
             self.num_local_heads * self.dcp_world,
             self.width // self.dcp_world,
             self.kv_lora_rank,
@@ -262,9 +275,13 @@ class HYV4FlashAttention(nn.Module):
         else:
             lse = None
             sinks = self.learnable_sink_param
+        if self.selection_capture is not None:
+            self.selection_capture.record(
+                self.layer_idx, indices, counts, main.query_start_loc
+            )
         if q.is_cuda:
-            if cache.dtype == torch.uint8:
-                cache_fp8_ds_mla(kv_c[:tokens], k_pe[:tokens], cache, slots)
+            if is_ds_mla_cache(cache):
+                cache_ds_mla(kv_c[:tokens], k_pe[:tokens], cache, slots)
             else:
                 ops.concat_and_cache_mla(
                     kv_c[:tokens], k_pe[:tokens], cache, slots, "auto", self._k_scale
@@ -296,8 +313,8 @@ class HYV4FlashAttention(nn.Module):
                     lse=lse,
                 )
             return self._merge_dcp(latent, lse) if lse is not None else latent
-        if cache.dtype == torch.uint8:
-            kv = pack_fp8_ds_mla_torch(kv_c[:tokens], k_pe[:tokens])
+        if is_ds_mla_cache(cache):
+            kv = pack_ds_mla_torch(kv_c[:tokens], k_pe[:tokens], cache.dtype)
         else:
             kv = torch.cat((kv_c[:tokens], k_pe[:tokens]), dim=-1)
         cache[slots // page, slots % page] = kv

@@ -9,14 +9,22 @@ from vllm.config import VllmConfig
 from vllm.distributed import get_dcp_group
 from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.layers.linear import ReplicatedLinear
-from vllm.utils.math_utils import cdiv
+from vllm.models.qwen4_exp.common.qsa_index_codec import (
+    QSA_INDEX_INT8_ROW_BYTES,
+    QSA_INDEX_KEY_DIM,
+)
+from vllm.platforms import current_platform
+from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm.v1.kv_cache_interface import CircularBufferSpec, MLAAttentionSpec
 from vllm.v1.worker.workspace import current_workspace_manager
 
-from .cache import FlashCache, FlashMetadata, QuerySpan
+from . import index_recall
+from .cache import FlashCache, FlashMetadata, QuerySpan, decode_query_len
 from .dcp import select_history
-from .decode import gather_decode_group, store_decode_group
+from .decode import gather_decode_group, store_decode_group, store_ring_keys
 from .kernels import (
+    decode_index_keys,
+    encode_index_keys,
     index_prefill_gemm_elements,
     index_prefill_key_rows,
     index_prefill_scores,
@@ -72,14 +80,30 @@ class FlashCompressedIndexer(nn.Module):
         self.ratio = config.compressed_indexer_compress_ratio
         self.history = config.compressed_indexer_group_topk - 1
         self.width = (self.history + 1) * self.ratio
+        # The raw ring is addressed by absolute position. A verify block writes
+        # all of its `drafts + 1` keys before any row closes a group, so the
+        # ring must hold the block plus up to `ratio - 1` older members of the
+        # first group it closes (which also covers a group reopened after a
+        # rejection), rounded up to whole groups. A power of two keeps the
+        # ring's block size dividing the scheduler and hash block sizes.
+        spec = vllm_config.speculative_config
+        drafts = (spec.num_speculative_tokens or 0) if spec is not None else 0
+        self.ring = next_power_of_2(self.ratio * cdiv(self.ratio + drafts, self.ratio))
         self.num_heads = config.compressed_indexer_num_attention_heads
         self.dim = config.compressed_indexer_head_dim
+        self.volta_score = (
+            self.num_heads == 16
+            and self.dim == 128
+            and current_platform.is_device_capability(70)
+        )
         self.rope_dim = config.qk_rope_head_dim
         self.eps = config.rms_norm_eps
         model_config = vllm_config.model_config
         if self.dcp_group is not None:
             assert model_config is not None
-            self.max_decode_rows = vllm_config.scheduler_config.max_num_seqs
+            self.max_decode_rows = vllm_config.scheduler_config.max_num_seqs * (
+                decode_query_len(vllm_config)
+            )
         self.max_model_len = (
             model_config.max_model_len if model_config is not None else 0
         )
@@ -109,8 +133,17 @@ class FlashCompressedIndexer(nn.Module):
             self.dim, self.dim, bias=False, dtype=torch.float32
         )
         self.key_norm = nn.RMSNorm(self.dim, eps=self.eps, dtype=torch.float32)
+        self.recall = None
+        if index_recall.RECALL_DIR:
+            layer = int(prefix.split("layers.")[1].split(".")[0])
+            self.recall = index_recall.RecallStats(layer, self.history, self.dcp_rank)
         self.intra_group_ape = nn.Parameter(
             torch.empty(self.ratio, self.dim, dtype=torch.float32)
+        )
+        # Share the 128-code + FP32 index row with QSA. The main MLA cache
+        # format and raw key ring are independent of this option.
+        self.int8 = (
+            vllm_config.kernel_config.qsa_index_int8 and self.dim == QSA_INDEX_KEY_DIM
         )
         self.k_cache = FlashCache(
             vllm_config,
@@ -118,8 +151,8 @@ class FlashCompressedIndexer(nn.Module):
             MLAAttentionSpec(
                 block_size=block_size,
                 num_kv_heads=1,
-                head_size=self.dim,
-                dtype=torch.float16,
+                head_size=QSA_INDEX_INT8_ROW_BYTES if self.int8 else self.dim,
+                dtype=torch.int8 if self.int8 else torch.float16,
                 compress_ratio=self.ratio,
                 dcp_sharded=self.dcp_world > 1,
             ),
@@ -128,7 +161,7 @@ class FlashCompressedIndexer(nn.Module):
             vllm_config,
             f"{prefix}.tail_cache",
             CircularBufferSpec(
-                block_size=self.ratio,
+                block_size=self.ring,
                 num_kv_heads=1,
                 head_size=self.dim + 1,
                 dtype=torch.float32,
@@ -170,6 +203,21 @@ class FlashCompressedIndexer(nn.Module):
         table, ring_table = metadata.block_table, tail_metadata.block_table
         raw = workspace.raw[:rows]
         group_positions = workspace.positions[:rows]
+        # Rows of one verify block share a ring: write every key first so a
+        # row that closes a group sees members from earlier rows of its block.
+        store_ring_keys[(rows,)](
+            keys,
+            positions,
+            metadata.seq_lens,
+            slots,
+            ring_table,
+            tail,
+            ring_table.stride(0),
+            tail.stride(0),
+            tail.stride(1),
+            self.dim,
+            self.ring,
+        )
         gather_decode_group[(rows,)](
             keys,
             metadata.seq_lens,
@@ -183,6 +231,7 @@ class FlashCompressedIndexer(nn.Module):
             tail.stride(1),
             self.ratio,
             self.dim,
+            self.ring,
         )
         values = self.key_value_projection(raw)
         gates = self.key_gate_projection(raw) + self.intra_group_ape
@@ -191,27 +240,21 @@ class FlashCompressedIndexer(nn.Module):
         )
         group_cos, group_sin = rotary_phases(group_positions, inv_freq)
         store_decode_group[(rows,)](
-            keys,
-            positions,
-            self._rotate(pooled, group_cos, group_sin),
+            index_recall.maybe_fakequant(self._rotate(pooled, group_cos, group_sin)),
             metadata.seq_lens,
             slots,
             table,
-            ring_table,
             pool,
-            tail,
             table.stride(0),
-            ring_table.stride(0),
             pool.stride(0),
             pool.stride(1),
-            tail.stride(0),
-            tail.stride(1),
             self.ratio,
             self.dim,
             page,
             pages_per_block,
             self.dcp_world,
             self.dcp_rank,
+            self.int8,
         )
         groups = workspace.logits.shape[1]
         logits = workspace.logits[:rows]
@@ -230,38 +273,98 @@ class FlashCompressedIndexer(nn.Module):
         query = self._rotate(query, cos[:, None], sin[:, None])
         weights = self.head_weight_projection(hidden)[0].float()
         weights *= self.num_heads**-0.5 * self.dim**-0.5
-        logits = index_scores(
-            query,
-            weights,
-            pool,
-            table,
-            0,
-            groups,
-            self.ratio,
-            pages_per_block,
-            logits=logits,
-            lengths=metadata.seq_lens,
-            slots=slots,
-            group_topk=self.history + 1,
-            world=self.dcp_world,
-            rank=self.dcp_rank,
-        )
+        if self.volta_score:
+            from .index_scores_tc import index_scores_tc
+
+            index_scores_tc(
+                query,
+                weights,
+                pool,
+                table,
+                logits,
+                metadata.seq_lens,
+                slots,
+                self.ratio,
+                pages_per_block,
+                self.history + 1,
+                self.dcp_world,
+                self.dcp_rank,
+                metadata.decode_query_len,
+            )
+        else:
+            index_scores(
+                query,
+                weights,
+                pool,
+                table,
+                0,
+                groups,
+                self.ratio,
+                pages_per_block,
+                logits=logits,
+                lengths=metadata.seq_lens,
+                slots=slots,
+                group_topk=self.history + 1,
+                world=self.dcp_world,
+                rank=self.dcp_rank,
+            )
         if self.dcp_group is not None:
             lengths = metadata.seq_lens[:rows]
             upper = ((lengths - 1) // self.ratio).masked_fill(
                 (slots < 0) | (lengths <= self.width), 0
             )
-            return select_history(logits, self.local_lengths(upper), self.dcp_group)
-        topk_groups = workspace.topk_groups[:rows]
-        torch.topk(
-            logits,
-            self.history,
-            sorted=False,
-            out=(workspace.topk_values[:rows], topk_groups),
-        )
-        sorted_groups = workspace.sorted_groups[:rows]
-        torch.sort(topk_groups, out=(sorted_groups, workspace.sort_order[:rows]))
-        return sorted_groups
+            selected = select_history(logits, self.local_lengths(upper), self.dcp_group)
+        else:
+            topk_groups = workspace.topk_groups[:rows]
+            torch.topk(
+                logits,
+                self.history,
+                sorted=False,
+                out=(workspace.topk_values[:rows], topk_groups),
+            )
+            selected = workspace.sorted_groups[:rows]
+            torch.sort(topk_groups, out=(selected, workspace.sort_order[:rows]))
+        if self.recall is not None:
+            self._record_decode(query, weights, metadata, slots, selected)
+        return selected
+
+    def _local_keys(self, table: torch.Tensor, count: int) -> torch.Tensor:
+        pool = self.k_cache.kv_cache
+        page = pool.shape[1]
+        pages_per_block = self.k_cache.spec.storage_block_size // page
+        g = torch.arange(count, device=pool.device)
+        rows = pool[pool_page_ids(g, table, page, pages_per_block), g % page]
+        return decode_index_keys(rows).half()
+
+    def _record_decode(self, query, weights, metadata, slots, selected) -> None:
+        """Evaluation only (eager): compare 8-bit key selections on a sample."""
+        assert self.recall is not None
+        if torch.cuda.is_current_stream_capturing():
+            return
+        self.recall.calls += 1
+        if self.recall.calls % index_recall.DECODE_STRIDE:
+            return
+        rows = query.shape[0]
+        lengths = metadata.seq_lens[:rows].tolist()
+        live = (slots[:rows] >= 0).tolist()
+        for row in range(rows):
+            if not live[row] or lengths[row] <= self.width:
+                continue
+            upper = (lengths[row] - 1) // self.ratio
+            count = (upper + self.dcp_world - 1 - self.dcp_rank) // self.dcp_world
+            index_recall.record_row(
+                self.recall,
+                "decode",
+                query[row],
+                weights[row],
+                lengths[row] - 1,
+                self._local_keys(metadata.block_table[row], count),
+                self.dcp_world,
+                self.dcp_rank,
+                self.dcp_group,
+                engine=selected[row],
+            )
+        self.recall.flush()
 
     def profile(self, q: torch.Tensor) -> None:
         if self.max_model_len <= self.width:
@@ -309,7 +412,8 @@ class FlashCompressedIndexer(nn.Module):
             raw = keys[:stop].float()
             group_pos = positions[:stop]
             if prev:
-                saved = tail[ring_id, :prev][0]
+                ring_start = first * self.ratio % self.ring
+                saved = tail[ring_id, ring_start : ring_start + prev][0]
                 raw = torch.cat((saved[:, : self.dim], raw), dim=0)
                 group_pos = torch.cat(
                     (saved[:, self.dim].to(positions.dtype), group_pos)
@@ -330,15 +434,20 @@ class FlashCompressedIndexer(nn.Module):
             )
             cos, sin = rotary_phases(group_pos, inv_freq)
             pages = pool_page_ids(groups, table, page, pages_per_block)
-            pool[pages, groups % page] = self._rotate(pooled, cos, sin)
-        # Earlier members of the same still-open group are left in the ring.
-        tail_start = max(span.prefix, end * self.ratio)
+            pool[pages, groups % page] = encode_index_keys(
+                index_recall.maybe_fakequant(self._rotate(pooled, cos, sin)),
+                pool.dtype,
+            )
+        # Keep the last `ring` raw keys, including members of groups closed in
+        # this span: a rejected verify tail can reopen one of them.
+        tail_start = max(span.prefix, span.length - self.ring)
         if tail_start < span.length:
             start = tail_start - span.prefix
-            tail[ring_id, tail_start % self.ratio : span.length % self.ratio] = (
-                torch.cat(
-                    (keys[start:].float(), positions[start:, None].float()), dim=-1
-                )
+            ring_slots = (
+                torch.arange(tail_start, span.length, device=keys.device) % self.ring
+            )
+            tail[ring_id, ring_slots] = torch.cat(
+                (keys[start:].float(), positions[start:, None].float()), dim=-1
             )
 
     def forward(
@@ -411,9 +520,9 @@ class FlashCompressedIndexer(nn.Module):
                     )
                 else:
                     g = torch.arange(groups, device=q.device)
-                    k = pool[
-                        pool_page_ids(g, table, page, pages_per_block), g % page
-                    ].float()
+                    k = decode_index_keys(
+                        pool[pool_page_ids(g, table, page, pages_per_block), g % page]
+                    )
                     logits = ((q.float() @ k.T).relu() * w[..., None]).sum(1)
                     logits.masked_fill_(g >= logical[:, None] // self.ratio, -torch.inf)
                 if self.dcp_group is not None:
@@ -424,3 +533,34 @@ class FlashCompressedIndexer(nn.Module):
                     tokens = select_tokens(logits, logical, self.ratio, self.history)
                 del logits
                 output[full_end + start : full_end + start + q.shape[0]] = tokens
+                if self.recall is not None:
+                    self._record_prefill(q, w, logical, table)
+
+    def _record_prefill(self, q, w, logical, table) -> None:
+        """Evaluation only: sample a few rows of one prefill chunk."""
+        assert self.recall is not None
+        n = q.shape[0]
+        picks = sorted(
+            {
+                n - 1 - i * n // index_recall.PREFILL_ROWS
+                for i in range(min(n, index_recall.PREFILL_ROWS))
+            }
+        )
+        for i in picks:
+            position = int(logical[i])
+            upper = position // self.ratio
+            if position < self.width:
+                continue
+            count = (upper + self.dcp_world - 1 - self.dcp_rank) // self.dcp_world
+            index_recall.record_row(
+                self.recall,
+                "prefill",
+                q[i],
+                w[i],
+                position,
+                self._local_keys(table, count),
+                self.dcp_world,
+                self.dcp_rank,
+                self.dcp_group,
+            )
+        self.recall.flush()

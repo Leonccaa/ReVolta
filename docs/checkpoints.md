@@ -174,7 +174,7 @@ In 0.2.0rc12 it was checked on four V100s with TP4/DCP2, MTP4, `fp8_per_token_he
 
 ### compressed-tensors NVFP4 checkpoints
 
-Flash-Next NVFP4 checkpoints come in ModelOpt, ModelOpt mixed precision and compressed-tensors formats. Since 0.2.1 compressed-tensors NVFP4 experts run on the native SM70 MoE, like ModelOpt, when the layer matches the native expert geometry and no other backend was requested; expert parallelism and MoE LoRA keep the generic path ([#390](https://github.com/Leonccaa/ReVolta/pull/390)). Tested on CPU only; a real checkpoint was not loaded. If such a checkpoint ships a BF16 PLE table (for example the RedHat one), SM70 has no native path for it: use an FP8 PLE table.
+Flash-Next NVFP4 checkpoints come in ModelOpt, ModelOpt mixed precision and compressed-tensors formats. Support and limits of the compressed-tensors format, including the BF16 PLE table case: [Known limits](known-limits.md#checkpoints).
 
 ## See also
 

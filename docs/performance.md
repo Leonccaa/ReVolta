@@ -240,9 +240,7 @@ These rows are not comparable with the earlier rows from that box: the 0.2.0rc15
 
 ## 16 concurrent requests
 
-<a id="16-concurrent-requests"></a>
-
-Eight is the profile default for `--max-num-seqs`. For 16 requests at once, use `--max-num-seqs 16` and the MTP schedule `[[1,3,5],[4,8,3],[9,16,3]]`. The 16-request verify step has 64 rows; since 0.2.1 the H12 reader, the GDN input projection and the NVFP4 grouped decode kernel all serve 64 rows natively ([#411](https://github.com/Leonccaa/ReVolta/pull/411), [#412](https://github.com/Leonccaa/ReVolta/pull/412), [#413](https://github.com/Leonccaa/ReVolta/pull/413)).
+Eight is the profile default for `--max-num-seqs`. For 16 requests at once, use `--max-num-seqs 16`, `"num_speculative_tokens": 5` in `--speculative-config` and the MTP schedule `[[1,3,5],[4,8,3],[9,16,3]]`. The 16-request verify step has 64 rows; since 0.2.1 the H12 reader, the GDN input projection and the NVFP4 grouped decode kernel all serve 64 rows natively ([#411](https://github.com/Leonccaa/ReVolta/pull/411), [#412](https://github.com/Leonccaa/ReVolta/pull/412), [#413](https://github.com/Leonccaa/ReVolta/pull/413)).
 
 Four V100 PCIe, NVFP4 + MTP + Host KV:
 
@@ -251,7 +249,7 @@ Four V100 PCIe, NVFP4 + MTP + Host KV:
 | 4K short requests, output tok/s | 559 | 854 |
 | 128K prefix hit, 16 × 128K, output tok/s | 436 | 464 |
 
-Results at 1–8 requests are unchanged. The 16-request setting takes about 11% off the GPU history segment in Host KV mode. Prefill speed does not rise with concurrency. In the NVFP4 grouped decode change, same window at 16 requests and 4K context, the kernel path took a round from 68.5 to 59.7 ms (702.7 to 807.8 tok/s) with the same acceptance length (3.01) and GSM8K at 16 concurrent requests of 0.935 / 0.960 / 0.955 against 0.945 / 0.950 / 0.960 ([#413](https://github.com/Leonccaa/ReVolta/pull/413)).
+In this PCIe comparison, results at 1–8 requests are unchanged. The 16-request setting takes about 11% off the GPU history segment in Host KV mode. Prefill speed does not rise with concurrency. In the NVFP4 grouped decode change, same window at 16 requests and 4K context, the kernel path took a round from 68.5 to 59.7 ms (702.7 to 807.8 tok/s) with the same acceptance length (3.01) and GSM8K at 16 concurrent requests of 0.935 / 0.960 / 0.955 against 0.945 / 0.950 / 0.960 ([#413](https://github.com/Leonccaa/ReVolta/pull/413)).
 
 ## Kernel changes during serving
 
@@ -263,7 +261,7 @@ Results at 1–8 requests are unchanged. The 16-request setting takes about 11% 
 
 **Row-wise INT8 QSA prefill.** On SM70 TP4/DCP2, eligible prefill batches with FP16 queries, planar INT8 KV and at least 256 rows automatically read each row's own selected tokens instead of the union for a group of eight rows. This works with GPU or Host KV, AWQ or NVFP4, and MTP or DFlash2. Decode-only batches, CUDA graph capture and FP16 KV do not use this path. In a single-V100 PCIe kernel benchmark (12 heads, head dimension 256, one DCP2 rank, causal top-512), median attention time per chunk went from 22.5 to 10.8 ms at the 8K chunk end and from 63.1 to 12.6 ms at 32K. These are kernel timings, not service TTFT ([#372](https://github.com/Leonccaa/ReVolta/pull/372)).
 
-**MTP draft QPN8 as INT8.** The SM70 MTP draft projections are stored as per-channel INT8 instead of FP8 (`fc_hidden` stays FP8), which keeps more precision for the same storage. On 4×V100 PCIe (NVFP4, MTP, INT8 Host KV, 4K context), C1 / C4 / C8 decode was 136.1 / 350.5 / 564.9 tok/s against 134.2 / 358.7 / 577.6 from an earlier build the same day, and GSM8K (200 questions, three seeds) 0.945 / 0.950 / 0.955 against 0.950 / 0.950 / 0.965 and 0.950 / 0.950 / 0.945 for two earlier same-form arms. The speed comparison was not taken in the same window ([#410](https://github.com/Leonccaa/ReVolta/pull/410)).
+**MTP draft QPN8 as INT8.** The SM70 MTP draft projections are stored as per-channel INT8 instead of FP8 (`fc_hidden` stays FP8). On 4×V100 PCIe (NVFP4, MTP, INT8 Host KV, 4K context), C1 / C4 / C8 decode was 136.1 / 350.5 / 564.9 tok/s against 134.2 / 358.7 / 577.6 from an earlier build the same day, and GSM8K (200 questions, three seeds) 0.945 / 0.950 / 0.955 against 0.950 / 0.950 / 0.965 and 0.950 / 0.950 / 0.945 for two earlier same-form arms. The speed comparison was not taken in the same window ([#410](https://github.com/Leonccaa/ReVolta/pull/410)).
 
 **FP8 PLE table reads.** The pinned-host and hybrid PLE gathers skip table reads for rows owned by another rank or another tier instead of repeatedly reading row zero over PCIe. The change is automatic, does not change the output and does not apply to NVFP4-format PLE tables. In a single-V100 PCIe kernel benchmark (96 rows, a TP4 ID mix and the first gather after a 300 µs idle gap), median gather time fell from 125–132 µs to 6.1–7.0 µs across pinned host tables of 3–12 GiB. This is a gather timing, not a decode-round or service result ([#373](https://github.com/Leonccaa/ReVolta/pull/373)).
 

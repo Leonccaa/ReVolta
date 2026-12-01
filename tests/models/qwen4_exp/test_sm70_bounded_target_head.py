@@ -48,7 +48,7 @@ def sm70(monkeypatch):
         "current_platform",
         SimpleNamespace(is_device_capability=lambda cap: cap == 70),
     )
-    # Keep the pre-pack FP8 codes and scales visible to the emulated GEMM.
+    # Keep the pre-pack INT8 codes and scales visible to the emulated GEMM.
     monkeypatch.setattr(
         bth.sm70_ops, "fp8_qpn8_prepare_sm70", lambda q, s: (q, s), raising=False
     )
@@ -95,35 +95,22 @@ def test_model_prepare_respects_flag_and_routes_top_tokens(sm70):
         assert (seen[0] is not head) is expect
 
 
-def test_draft_reuses_shared_codes(sm70, monkeypatch):
+def test_shared_int8_codes(sm70, monkeypatch):
     head = _head()
+    head.weight.data[3].zero_()
     prepared = bth.prepare_mtp_bounded_target_head(head, _config())
-    calls = []
-
-    def prepare(weight):
-        calls.append(weight)
-        return None, None
-
-    monkeypatch.setattr(sm70_mtp_head, "prepare_channel_qpn8_weight", prepare)
     draft = sm70_mtp_head.MTPQPN8LogitsProcessor(248320, head.weight)
-    assert not calls
     assert draft.codes is prepared.codes and draft.scales is prepared.scales
-
-
-def test_shared_codes_match_draft_quantization(monkeypatch):
-    # The draft head may read the target pack only if both quantize alike.
-    from vllm.model_executor.layers.quantization import sm70_online_qpn8
-
-    monkeypatch.setattr(
-        sm70_online_qpn8.sm70_ops, "fp8_qpn8_prepare_sm70", lambda q, s: (q, s)
+    assert draft.codes.dtype == torch.int8
+    independent_codes, independent_scales = sm70_mtp_head.prepare_mtp_draft_qpn8_weight(
+        head.weight
     )
-    monkeypatch.setattr(bth.sm70_ops, "fp8_qpn8_prepare_sm70", lambda q, s: (q, s))
-    weight = _head().weight
-    weight.data[3].zero_()
-    draft_q, draft_s = sm70_online_qpn8.prepare_channel_qpn8_weight(weight)
-    target_q, target_s, _ = bth._prepare_proposal(weight)
-    assert torch.equal(draft_q.view(torch.uint8), target_q.view(torch.uint8))
-    assert torch.equal(draft_s, target_s)
+    assert torch.equal(draft.codes, independent_codes)
+    assert torch.equal(draft.scales, independent_scales)
+    unshared = sm70_mtp_head.MTPQPN8LogitsProcessor(248320, head.weight.detach())
+    assert unshared.codes.dtype == torch.int8
+    assert torch.equal(unshared.codes, draft.codes)
+    assert torch.equal(unshared.scales, draft.scales)
 
 
 def test_local_pair_routing(sm70, monkeypatch):
@@ -145,9 +132,9 @@ def test_local_pair_routing(sm70, monkeypatch):
 
 def _emulate_native(monkeypatch, dense_calls):
     def gemm(out, x, codes, scales, split_k, nacc, fast, prefetch):
-        represented = (
-            ((codes.float() / 256) * (scales * 256).half().float()).half().float()
-        )
+        assert codes.dtype == torch.int8
+        assert (nacc, fast, prefetch) == (2, True, False)
+        represented = (codes.half() * scales.half()).half().float()
         out.copy_((x.float() @ represented.t()).half())
 
     def candidate_scores(scores, x, weight, ids, tiled):

@@ -25,6 +25,9 @@ from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
+from vllm.model_executor.layers.quantization.sm70_mtp_draft_qpn8 import (
+    quantize_channel_int8,
+)
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
 )
@@ -268,17 +271,15 @@ def _masked_max_finish(
 def _prepare_proposal(weight: torch.Tensor):
     """Compute the exact QPN8 effective weights and upward-rounded coefficients."""
     vocab, width = weight.shape
-    quant = torch.empty_like(weight, dtype=torch.float8_e4m3fn)
+    quant = torch.empty_like(weight, dtype=torch.int8)
     scales = torch.empty(vocab, 1, device=weight.device, dtype=torch.float32)
     coefficients = torch.empty(vocab, 2, device=weight.device, dtype=torch.float32)
     epsilon = 2**-23
     gamma = (2 * width * epsilon) / (1 - 2 * width * epsilon)
     for begin in range(0, vocab, 512):
         original = weight[begin : begin + 512]
-        scale = original.float().abs().amax(-1, keepdim=True) / 448
-        scale = torch.where(scale == 0, torch.ones_like(scale), scale)
-        codes = (original.float() / scale).to(torch.float8_e4m3fn)
-        represented = ((codes.float() / 256) * (scale * 256).half().float()).half()
+        codes, scale = quantize_channel_int8(original)
+        represented = (codes.half() * scale.half()).half()
         quant[begin : begin + 512], scales[begin : begin + 512] = codes, scale
         residual = (original.double() - represented.double()).norm(dim=-1)
         norm_sum = original.double().norm(dim=-1) + represented.double().norm(dim=-1)
@@ -302,18 +303,16 @@ def _proposal(x, codes, scales, coefficients):
     for start in range(0, rows, 40):
         stop = min(start + 40, rows)
         chunk_rows = stop - start
-        prefetch = vocab < 65536 and chunk_rows <= (8 if x.size(1) == 2560 else 16)
         split_k = 8 if (x.size(1) == 2560 and chunk_rows <= 16) else 16
-        nacc = 1 if (vocab >= 65536 and chunk_rows <= 16) else 2
         sm70_ops.fp8_qpn8_gemm_sm70_out(
             coarse[start:stop],
             x[start:stop],
             codes,
             scales,
             split_k,
-            nacc,
+            2,
             True,
-            prefetch,
+            False,
         )
     norms = torch.empty(rows, 2, device=x.device, dtype=torch.float32)
     norm_block = max(1024, triton.next_power_of_2(x.size(1)))
@@ -441,8 +440,6 @@ class MTPBoundedTargetHead(nn.Module):
         self.shard_indices = head.shard_indices
         self.start = self.shard_indices.org_vocab_start_index
         codes, scales, coefficients = _prepare_proposal(head.weight.detach())
-        # The draft QPN8 head quantizes the same weight identically; let it
-        # reuse these codes instead of keeping a second FP8 copy.
         head.weight._sm70_shared_qpn8 = (codes, scales)
         self.register_buffer("codes", codes, persistent=False)
         self.register_buffer("scales", scales, persistent=False)

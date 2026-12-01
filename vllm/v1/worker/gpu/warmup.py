@@ -223,6 +223,14 @@ def _host_kv_warmup_step(
     )
 
 
+def _unwrap_kv_cache_spec(kv_cache_spec: KVCacheSpec) -> KVCacheSpec:
+    if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
+        specs = tuple(kv_cache_spec.kv_cache_specs.values())
+        assert specs
+        return specs[0]
+    return kv_cache_spec
+
+
 def _reserved_block_count(
     num_tokens: int,
     kv_cache_spec: KVCacheSpec,
@@ -234,10 +242,7 @@ def _reserved_block_count(
 ) -> int:
     """Match the scheduler's block reservation in hand-built warmup batches."""
     block_size = kv_cache_spec.global_block_size(dcp_size)
-    if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
-        specs = tuple(kv_cache_spec.kv_cache_specs.values())
-        assert specs
-        kv_cache_spec = specs[0]
+    kv_cache_spec = _unwrap_kv_cache_spec(kv_cache_spec)
     if isinstance(kv_cache_spec, CircularBufferSpec):
         return 1
     if isinstance(kv_cache_spec, CrossAttentionSpec):
@@ -413,8 +418,7 @@ def warmup_kernels(
             # just as in MambaManager's first prefill allocation.
             skipped_blocks = []
             for spec in kv_cache_specs:
-                if isinstance(spec, UniformTypeKVCacheSpecs):
-                    spec = next(iter(spec.kv_cache_specs.values()))
+                spec = _unwrap_kv_cache_spec(spec)
                 skipped_blocks.append(
                     cdiv(prompt_len, spec.block_size) - 1
                     if isinstance(spec, MambaSpec) and spec.mamba_cache_mode == "align"

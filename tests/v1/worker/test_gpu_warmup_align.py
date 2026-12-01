@@ -75,6 +75,7 @@ def test_align_warmup_skips_logical_state_blocks(
         groups = prefill.scheduled_new_reqs[0].block_ids
         skipped = cdiv(prompt_len, span) - 1
         assert all(ids[:skipped] == [0] * skipped for ids in groups)
+        assert all(len(ids[skipped:]) == 1 + spec_tail for ids in groups)
         active = [block for ids in groups for block in ids[skipped:]]
         assert len(active) == 7 * (1 + spec_tail)
         assert len(set(active)) == len(active)
@@ -82,6 +83,7 @@ def test_align_warmup_skips_logical_state_blocks(
         new_ids = decode.scheduled_cached_reqs.new_block_ids[0]
         if prompt_len == 3 * span:
             assert new_ids is not None
+            assert all(len(ids) == 1 for ids in new_ids)
             appended = [block for ids in new_ids for block in ids]
             assert len(appended) == 7
             assert len(set(active + appended)) == len(active + appended)

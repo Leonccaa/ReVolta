@@ -7,11 +7,14 @@ one hash chain), keeps its caches as GPU history tensors and rides in the
 host row next to the target's index pages.
 """
 
+import os
 from collections import Counter
 from dataclasses import replace
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
+import torch
 
 from vllm.config.kernel import LongContextKVConfig
 from vllm.v1.core.kv_cache_utils import (
@@ -19,8 +22,8 @@ from vllm.v1.core.kv_cache_utils import (
     get_kv_cache_groups,
     get_long_context_geometry,
 )
-from vllm.v1.kv_cache_interface import FullAttentionSpec, KVQuantMode
-from vllm.v1.kv_offload.host.region import host_region_layout
+from vllm.v1.kv_cache_interface import FullAttentionSpec, KVQuantMode, MLAAttentionSpec
+from vllm.v1.kv_offload.host.region import HostRegionOwner, host_region_layout
 
 from .long_context_kv_utils import (
     SPAN,
@@ -266,6 +269,95 @@ def test_planar_mtp_main_carries_scales_in_existing_component(placement):
         assert draft_bytes in layout.index_bytes
         assert layout.main_bytes == 12 * draft_bytes
     assert layout.worker_bytes * WORKERS == geo.host_bytes_per_block
+
+
+@pytest.mark.parametrize("index_int8", [True, False], ids=["int8-index", "fp16-index"])
+def test_planar_mtp_host_binds_every_rank_at_512k(index_int8):
+    if os.environ.get("TRITON_INTERPRET") != "1":
+        pytest.skip("The CPU host store needs TRITON_INTERPRET=1")
+    from vllm.models.qwen4_exp.nvidia.host_kv.history import (
+        HostHistoryShape,
+        HostHistoryStore,
+    )
+
+    # TP4/DCP2, five MTP tokens, 13 planar main layers, 1632-token blocks.
+    span = 1632
+    specs = mtp_specs(shard_index=True, shard_draft=True)
+    for name, spec in specs.items():
+        if type(spec) is FullAttentionSpec:
+            specs[name] = replace(
+                spec,
+                block_size=span // 2,
+                dtype=torch.int8,
+                kv_quant_mode=KVQuantMode.INT8_PLANAR,
+            )
+        elif isinstance(spec, MLAAttentionSpec):
+            specs[name] = replace(
+                spec,
+                block_size=span // 4,
+                shard_world=4,
+                head_size=132 if index_int8 else 128,
+                dtype=torch.int8 if index_int8 else torch.float16,
+            )
+        elif name.endswith(".compressor_state"):
+            specs[name] = replace(spec, block_size=12, head_size=140)
+        else:
+            specs[name] = replace(spec, block_size=span)
+    config = mtp_config(
+        max_model_len=512 * 1024,
+        long_context=LongContextKVConfig(enabled=True, host_store_gib=98.0),
+    )
+    config.speculative_config.num_speculative_tokens = 5
+    config.model_config.original_max_model_len = config.model_config.max_model_len
+    cfg, *_ = get_kv_cache_configs(config, [specs] * WORKERS, [GPU_BUDGET] * WORKERS)
+    layout = host_region_layout(cfg, uuid4().hex)
+    plan = cfg.long_context_plan
+    geo = plan.geometry
+    shape = HostHistoryShape(
+        num_blocks=2,
+        kernel_blocks_per_block=1,
+        kernel_block_tokens=geo.local_block_tokens,
+        num_layers=len(cfg.host_kv_layers),
+        kv_heads=1,
+        head_dim=256,
+        dtype=torch.int8,
+        layout_cache_dtype="int8",
+        hot_slots=640,
+        max_requests=8,
+        selection_width=2051,
+        max_write_rows=8192,
+        dcp_world_size=2,
+        decode_rows=6,
+    )
+    # Keep production byte geometry, but map only two rows on the CPU.
+    bounded = replace(layout, num_pages=2)
+    try:
+        for rank in range(WORKERS):
+            store = HostHistoryStore(
+                replace(shape, dcp_rank=rank % 2),
+                cfg.host_kv_layers,
+                device="cpu",
+                region_layout=bounded,
+                rank=rank,
+            )
+            try:
+                assert store.host.storage_offset() == rank * layout.worker_bytes
+                assert store.layers[-1].host_cache[0].page_stride_bytes == (
+                    layout.worker_bytes * WORKERS
+                )
+                assert [view.shape[1] for view in store.index_payloads] == list(
+                    layout.index_bytes
+                )
+            finally:
+                store.close()
+    finally:
+        HostRegionOwner(bounded).cleanup()
+
+    assert layout.main_bytes == 5_516_160
+    assert layout.index_bytes == (13_464 if index_int8 else 26_112,) * 13
+    assert layout.worker_bytes == (5_691_200 if index_int8 else 5_855_616)
+    assert geo.host_bytes_per_block == WORKERS * layout.worker_bytes
+    assert layout.num_pages == plan.host_history_blocks
 
 
 def test_draft_main_placement_defaults_to_host():

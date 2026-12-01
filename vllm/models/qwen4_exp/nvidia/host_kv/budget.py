@@ -42,14 +42,16 @@ SHARED_PER_SLOT = frozenset(
 )
 
 
-def history_metadata_bytes(local_tokens: int, num_layers: int) -> dict[str, int]:
+def history_metadata_bytes(
+    local_tokens: int, num_layers: int, group_tokens: int = 4
+) -> dict[str, int]:
     """Device bytes per history block ID, including the null block."""
     return {
         "ready": local_tokens,
         "generation": 4,
         "page_of": 4,
-        "group_to_slot": num_layers * local_tokens,
-        "wanted": local_tokens,
+        "group_to_slot": 4 * num_layers * local_tokens // group_tokens,
+        "wanted": 4 * local_tokens // group_tokens,
     }
 
 
@@ -66,6 +68,7 @@ def history_fixed_memory_bytes(
     read_rows: int | None = READ_ROWS,
     staged_writethrough: bool = False,
     page_layout: KVPageLayout | None = None,
+    group_tokens: int = 4,
 ) -> dict[str, int]:
     """Exact bytes by tensor name; ``slot_bytes`` includes every layer.
 
@@ -93,7 +96,7 @@ def history_fixed_memory_bytes(
         "victim_counts": 12 * tiles,
         "indices": 4 * rows * selection_width,
         "hot_block_table": 4 * max_requests * slots,
-        "staging": max_write_rows * (slot_bytes // (4 * num_layers)),
+        "staging": max_write_rows * (slot_bytes // (group_tokens * num_layers)),
         "staging_slots": 8 * max_write_rows,
     }
 

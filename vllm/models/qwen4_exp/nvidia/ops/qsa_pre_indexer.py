@@ -6,6 +6,8 @@ import torch
 
 from vllm.triton_utils import tl, triton
 
+from .qsa_index_codec import store_index_int8_row
+
 
 @triton.jit
 def _norm_rope(
@@ -346,14 +348,19 @@ def _qsa_pre_indexer_kernel(
             )
             compressed_block = (compressed_slot // COMP_PAGE_SIZE).to(tl.int64)
             compressed_row = compressed_slot % COMP_PAGE_SIZE
-            tl.store(
+            row = (
                 compressed_cache_ptr
                 + compressed_block * compressed_cache_stride_block
                 + compressed_row * compressed_cache_stride_token
-                + dims,
-                tl.reshape(y, (D,)),
-                mask=valid,
             )
+            y = tl.reshape(y, (D,))
+            if compressed_cache_ptr.dtype.element_ty == tl.int8:
+                if valid:
+                    store_index_int8_row(
+                        row, dims, y.to(state_cache_ptr.dtype.element_ty)
+                    )
+            else:
+                tl.store(row + dims, y, mask=valid)
 
         if work_in_request == 0:
             # This CTA may have just read historical rows from the circular buffer.
@@ -445,7 +452,8 @@ def qsa_pre_indexer(
     assert q.stride(-1) == 1
     assert k.stride(-1) == 1
     assert q.dtype == k.dtype == q_out.dtype
-    assert q.dtype == state_cache.dtype == compressed_cache.dtype
+    assert q.dtype == state_cache.dtype
+    assert compressed_cache.dtype in (q.dtype, torch.int8)
     assert q.dtype in (torch.float16, torch.bfloat16)
     assert q_out.stride(-1) == 1
     assert cos_sin_cache.is_contiguous()

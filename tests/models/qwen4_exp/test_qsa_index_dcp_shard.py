@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from vllm.compilation.sm70_decode_graph import sm70_decode_graph_compilation
+from vllm.config import KernelConfig
 from vllm.models.qwen4_exp.common import qsa_cache
 from vllm.models.qwen4_exp.common.qsa_cache import (
     PAD_SLOT_ID,
@@ -79,6 +80,22 @@ def test_indexer_shards_over_the_tp_group() -> None:
     assert qsa_index_dcp_sharded(config, TARGET, 4)
     with pytest.raises(ValueError, match="divisible"):
         qsa_index_dcp_sharded(_config(True, block_size=1668, tp=8), TARGET, 4)
+
+
+def test_int8_index_page_geometry() -> None:
+    assert KernelConfig().qsa_index_int8
+    assert not KernelConfig(qsa_index_int8=False).qsa_index_int8
+    for sharded, rows in ((False, 416), (True, 104)):
+        cache = _side(TARGET)
+        config = _config(sharded, tp=4)
+        fp16 = cache.get_kv_cache_spec(config)
+        cache.dtype = torch.int8
+        int8 = cache.get_kv_cache_spec(config)
+        assert int8.dtype == torch.int8 and int8.head_size == 132
+        assert int8.storage_block_size == fp16.storage_block_size == rows
+        assert int8.global_block_size(2) == fp16.global_block_size(2) == 1664
+        assert int8.page_size_bytes == rows * 132
+        assert fp16.page_size_bytes == rows * 256
 
 
 def test_draft_indexer_stays_replicated() -> None:

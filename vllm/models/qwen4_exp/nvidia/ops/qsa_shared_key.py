@@ -50,8 +50,8 @@ def load_operator():
 def shared_key_reason(q, cache, table, requests, positions, lengths):
     if not current_platform.is_device_capability(70):
         return "requires_SM70"
-    if q.dtype != torch.float16 or cache.dtype != torch.float16:
-        return "requires_FP16_query_and_indexer_cache"
+    if q.dtype != torch.float16 or cache.dtype not in (torch.float16, torch.int8):
+        return "requires_FP16_query_and_FP16_or_INT8_indexer_cache"
     if not (2 <= q.shape[0] <= 8 and q.shape[1:] == (4, 128)):
         return "requires_M2_8_H4_D128"
     if table.shape[0] != 1:
@@ -103,7 +103,11 @@ def maybe_batched_decode_scores(q, cache, table, starts, positions, lengths, com
         or not all(x.is_contiguous() for x in (starts, positions, lengths))
         or q.stride(-1) != 1
         or cache.stride(-1) != 1
-        or any(i % 8 for x in (q, cache) for i in (*x.stride()[:2], x.storage_offset()))
+        or any(i % 8 for i in (*q.stride()[:2], q.storage_offset()))
+        or (
+            cache.dtype != torch.int8
+            and any(i % 8 for i in (*cache.stride()[:2], cache.storage_offset()))
+        )
     ):
         return None
     _, batched = _load_operators()

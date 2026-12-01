@@ -5,15 +5,13 @@
 The paged scorer (`qsa.qsa_mqa_paged`) loads every 64-key tile once per query row. In a
 decode batch the rows of one request share their page table, so this scorer loads each
 tile once per segment of up to four rows of one request and multiplies it by those rows
-together: four rows x four heads form one 128x16 query block, the same 64x128 by 128x16
-dot shape, the same 2 warps and the same software-pipelined tile loop as the paged
-kernel, and each row's score is reduced over the same 16 lanes as there, with the other
-rows' lanes zeroed. On SM70 this gives bitwise the same scores and visible lengths as
-the paged scorer (measured over the decode shapes of DFlash2 and MTP4 at 4 and 8
-requests and 32K to 256K tokens, eager and through CUDA graphs) while reading the keys a
-quarter as often. The query blocks are loaded once before the tile loop; loading them
-inside the loop, a data-dependent branch in the loop body, 8-row segments or more warps
-either spill the key tile at 2 warps or change the reduction order (not bitwise).
+together: four rows x four heads form one 128x16 query block. The dot shape and the
+software-pipelined tile loop match the paged kernel; each row's score is reduced over
+16 lanes with the other rows' lanes zeroed. On SM70 the two-warp FP16 path gives bitwise
+the same scores and visible lengths as the paged scorer (measured over the decode
+shapes of DFlash2 and MTP4 at 4 and 8 requests and 32K to 256K tokens, eager and through
+CUDA graphs) while reading the keys a quarter as often. The INT8 path uses four warps
+to distribute dequantization. Query blocks are loaded once before the tile loop.
 
 Segments are built on the device into a fixed [M, 3] descriptor buffer (no host
 readback), so the call can be captured in a CUDA graph; unused slots launch and exit.
@@ -27,6 +25,7 @@ from dataclasses import dataclass
 
 import torch
 
+from vllm.models.qwen4_exp.nvidia.ops.qsa_index_codec import load_index_int8_scale
 from vllm.triton_utils import tl, triton
 
 # Rows per segment: four rows fill the 16 dot lanes; eight (two query blocks) spill on
@@ -175,15 +174,22 @@ def _segment_scores(
             other=-1,
         )
         valid = live & (page >= 0) & (page < num_pages)
+        key_rows = (
+            cache + tl.maximum(page, 0).to(tl.int64) * sk0 + (columns % PAGE_SIZE) * sk1
+        )
+        key_live = valid & (columns < num_columns)
+        if cache.dtype.element_ty == tl.int8:
+            # Use the FP32 scale's row alignment for vectorized code loads.
+            key_rows = tl.multiple_of(key_rows, 4)
         keys = tl.load(
-            cache
-            + tl.maximum(page, 0).to(tl.int64)[:, None] * sk0
-            + (columns % PAGE_SIZE)[:, None] * sk1
-            + dims[None, :] * sk3,
-            valid[:, None] & (columns[:, None] < num_columns),
+            key_rows[:, None] + dims[None, :] * sk3,
+            key_live[:, None],
             other=0.0,
             eviction_policy="evict_first",
         )
+        if cache.dtype.element_ty == tl.int8:
+            scale = load_index_int8_scale(key_rows, key_live)
+            keys = (keys.to(tl.float32) * scale[:, None]).to(tl.float16)
         raw0 = tl.maximum(tl.dot(keys, query0, out_dtype=tl.float32), 0.0)
         for j in tl.static_range(4):
             if j < MAX_ROWS:
@@ -305,16 +311,17 @@ def qsa_mqa_request_segments(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Rebuild the segment descriptors and score into caller-owned buffers.
 
-    Finite FP16 Q/K, H4/D128, positive strides and integer metadata. CPU tensors
-    need Triton's interpreter. No input data or segment count is copied to the
+    FP16 Q and FP16 or INT8 K, H4/D128, positive strides and integer metadata.
+    CPU tensors need Triton's interpreter. No data or segment count is copied to the
     host, so the call can be captured in a CUDA graph.
     """
     if q.ndim != 3 or q.shape[1:] != (4, 128):
         raise ValueError("requires Q[rows,4,128]")
-    if cache.ndim != 4 or cache.shape[2:] != (1, 128):
-        raise ValueError("requires cache[pages,page_size,1,128]")
-    if q.dtype != torch.float16 or cache.dtype != torch.float16:
-        raise ValueError("requires FP16 queries and cache")
+    width = 132 if cache.dtype == torch.int8 else 128
+    if cache.ndim != 4 or cache.shape[2:] != (1, width):
+        raise ValueError("requires FP16 or INT8 QSA cache rows")
+    if q.dtype != torch.float16 or cache.dtype not in (torch.float16, torch.int8):
+        raise ValueError("requires FP16 queries and an FP16 or INT8 cache")
     if table.ndim != 2 or lengths.shape != (table.shape[0],):
         raise ValueError("requires one sequence length per request")
     if any(x.shape != (q.shape[0],) for x in (requests, positions)):
@@ -387,7 +394,7 @@ def qsa_mqa_request_segments(
                 MAX_ROWS=max_rows,
                 TILES_PER_PROG=tiles_per_prog,
                 STAGES=2,
-                num_warps=2,
+                num_warps=4 if cache.dtype == torch.int8 else 2,
             )
     return workspace.scores, workspace.visible
 
@@ -411,11 +418,12 @@ def request_segments_unsupported(
     # scorer with a quarter of its programs, which measured 0-15% slower.
     if q.shape[0] < 2 * page_table.shape[0]:
         return "one_row_per_request"
-    if q.dtype != torch.float16 or k_cache.dtype != torch.float16:
+    if q.dtype != torch.float16 or k_cache.dtype not in (torch.float16, torch.int8):
         return "dtype"
     if q.ndim != 3 or q.shape[1:] != (4, 128):
         return "query_shape"
-    if k_cache.ndim != 4 or k_cache.shape[2:] != (1, 128):
+    width = 132 if k_cache.dtype == torch.int8 else 128
+    if k_cache.ndim != 4 or k_cache.shape[2:] != (1, width):
         return "cache_shape"
     if any(
         x.dtype != torch.int32 for x in (page_table, token_to_req, sequence_lengths)

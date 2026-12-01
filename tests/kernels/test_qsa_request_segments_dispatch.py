@@ -109,7 +109,8 @@ def test_flag_and_device_gate(monkeypatch):
     "uniform,world,expected",
     [(True, 1, "batched"), (False, 1, "segment"), (True, 2, "segment")],
 )
-def test_indexer_decode_score_routing(monkeypatch, uniform, world, expected):
+@pytest.mark.parametrize("int8", [False, True])
+def test_indexer_decode_score_routing(monkeypatch, uniform, world, expected, int8):
     # Exercise the actual indexer -> selection -> batched admission path. Only
     # projection, cache update, CUDA launches, and the DCP merge are substitutes.
     rows, requests = 48, 8
@@ -131,6 +132,7 @@ def test_indexer_decode_score_routing(monkeypatch, uniform, world, expected):
         token_to_req=token_to_req,
         seq_lens=torch.full((requests,), 2000, dtype=torch.int32),
         k_work_metadata=None,
+        prefill_ranges=(),
         max_seq_len=None,
         seq_lens_cpu_upper_bound=None,
         index_dcp_world_size=world,
@@ -147,7 +149,13 @@ def test_indexer_decode_score_routing(monkeypatch, uniform, world, expected):
         index_head_dim=128,
         raw_key_cache=NS(kv_cache=torch.empty(0), rope_position_cache=None),
         compressed_key_cache=NS(
-            kv_cache=torch.empty(requests * 2, 208, 1, 128, dtype=torch.float16)
+            kv_cache=torch.empty(
+                requests * 2,
+                208,
+                1,
+                132 if int8 else 128,
+                dtype=torch.int8 if int8 else torch.float16,
+            )
         ),
         use_fused_pre_indexer=True,
         rotary_emb=NS(cos_sin_cache=torch.empty(0)),
@@ -157,17 +165,21 @@ def test_indexer_decode_score_routing(monkeypatch, uniform, world, expected):
         token_topk=2048,
         skip_topk=False,
         shared_key_scoring=True,
+        fused_topk=False,
+        prefill_tp_group=None,
     )
     calls = []
 
     def batched(scores, visible, q, cache, page_table, offsets, pos, lengths, *args):
         calls.append("batched")
+        assert cache is indexer.compressed_key_cache.kv_cache
         assert offsets is starts and page_table is table and pos is positions
         assert lengths is metadata.seq_lens
         visible.zero_()
 
     def segment(q, cache, page_table, req, pos, lengths, compress, **kwargs):
         calls.append("segment")
+        assert cache is indexer.compressed_key_cache.kv_cache
         assert torch.equal(req, token_to_req) and torch.equal(pos, positions)
         assert kwargs.get("index_dcp_world_size", 1) == world
         return torch.empty(rows, 416), torch.zeros(rows, dtype=torch.int32)
@@ -188,7 +200,11 @@ def test_indexer_decode_score_routing(monkeypatch, uniform, world, expected):
     monkeypatch.setattr(qsa, "expand_qsa_block_indices_cuda", lambda *a: a[-1])
     config = NS(
         parallel_config=NS(data_parallel_size=1),
-        compilation_config=NS(fast_moe_cold_start=False, static_forward_context={}),
+        compilation_config=NS(
+            fast_moe_cold_start=False,
+            static_forward_context={},
+            max_cudagraph_capture_size=None,
+        ),
     )
     with set_forward_context(None, config, is_uniform_decode=uniform):
         result = indexer_qsa.QSAIndexer.forward(

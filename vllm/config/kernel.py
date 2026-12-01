@@ -720,6 +720,12 @@ class KernelConfig:
     its existing precedence.
     """
 
+    qsa_index_int8: bool = True
+    """Store 128-wide FP16 NVIDIA QSA compressed index keys as INT8 codes
+    with one FP32 scale per group. False keeps the FP16 index. This does
+    not change the raw key ring or the main KV cache format.
+    """
+
     qsa_dcp_index_shard: bool | None = None
     """Shard the QSA compressed indexer keys over the TP group.
 

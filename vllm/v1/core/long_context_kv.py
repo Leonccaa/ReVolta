@@ -202,12 +202,11 @@ class LongContextGeometry:
     @property
     def host_bytes_per_block(self) -> int:
         """Host bytes of one history block summed over all workers."""
-        return (
-            max(
-                self.main_kv_bytes_per_block + self.logical_index_bytes_per_block,
-                self.host_component_bytes_per_block,
-            )
-            * self.num_workers
+        from vllm.v1.kv_offload.host.region import host_worker_page_bytes
+
+        return self.num_workers * host_worker_page_bytes(
+            self.main_kv_bytes_per_block + self.logical_index_bytes_per_block,
+            self.host_component_bytes_per_block,
         )
 
     @property

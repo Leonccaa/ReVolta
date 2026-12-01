@@ -431,7 +431,6 @@ class MultiprocExecutor(Executor):
         worker_procs: list[BaseProcess],
         retirements: dict[BaseProcess, ProcessRetirement] | None = None,
         reap_timeout: float = 0,
-        defer_retired: bool = False,
     ):
         if not time:
             return [proc for proc in worker_procs if proc.is_alive()]
@@ -439,7 +438,6 @@ class MultiprocExecutor(Executor):
             worker_procs,
             retirements,
             reap_timeout=reap_timeout,
-            defer_retired=defer_retired,
         )
 
     def reap_workers(self) -> None:
@@ -489,10 +487,11 @@ class MultiprocExecutor(Executor):
                 self._worker_reap_started_at = time.monotonic()
                 config = getattr(self, "vllm_config", None)
                 timeout = getattr(config, "shutdown_timeout", 0)
-                started_at = getattr(self, "_worker_shutdown_requested_at", None)
-                if started_at is None or not timeout:
-                    started_at = self._worker_reap_started_at
+                requested_at = getattr(self, "_worker_shutdown_requested_at", None)
+                if requested_at is None or not timeout:
                     timeout = 4
+                else:
+                    timeout += requested_at - self._worker_reap_started_at
                 unreaped = reap_processes(
                     [w.proc for w in workers],
                     {
@@ -502,7 +501,7 @@ class MultiprocExecutor(Executor):
                     },
                     reap_timeout=process_reap_timeout(config),
                     graceful_timeout=timeout,
-                    started_at=started_at,
+                    started_at=self._worker_reap_started_at,
                     defer_retired=getattr(self, "_defer_worker_reap", False),
                 )
                 if unreaped:

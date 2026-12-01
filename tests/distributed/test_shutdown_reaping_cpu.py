@@ -711,6 +711,48 @@ def test_zero_extra_budget_keeps_original_grace_across_deferred_reap(
     assert not process.is_alive()
 
 
+def test_inproc_retired_worker_keeps_pipe_close_grace(clock, monkeypatch):
+    from vllm.v1.engine import core as core_module
+    from vllm.v1.engine.core_client import InprocClient
+
+    class Retirement:
+        retired_at = None
+        isolated = False
+
+        def observe(self):
+            if clock.now >= 102:
+                self.retired_at = 102
+            return self.retired_at is not None
+
+        def close(self):
+            pass
+
+    process = Process(clock, exits_at=107.5)
+    executor = mp.MultiprocExecutor.__new__(mp.MultiprocExecutor)
+    executor.vllm_config = SimpleNamespace(shutdown_timeout=3, shutdown_reap_timeout=0)
+    executor.workers = [
+        SimpleNamespace(
+            proc=process,
+            retirement=Retirement(),
+            death_writer=SimpleNamespace(close=lambda: None),
+            worker_response_mq=None,
+        )
+    ]
+    core = core_module.EngineCore.__new__(core_module.EngineCore)
+    core.model_executor = executor
+    core.scheduler = SimpleNamespace(shutdown=lambda: None)
+    core.structured_output_manager = SimpleNamespace(clear_backend=lambda: None)
+    core._shutdown_requested_at = 100
+    monkeypatch.setattr(core_module, "cleanup_dist_env_and_memory", lambda: None)
+    client = InprocClient.__new__(InprocClient)
+    client.engine_core = core
+
+    client.shutdown()
+    assert 107.5 <= clock.now < 107.6
+    assert [name for name, _ in process.signals] == ["term"]
+    assert 104 <= process.signals[0][1] < 104.1
+
+
 def test_worker_reap_grace_starts_after_death_pipe_close(clock, monkeypatch):
     from vllm.v1.engine import core as core_module
 

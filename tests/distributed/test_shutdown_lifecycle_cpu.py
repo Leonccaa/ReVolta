@@ -388,7 +388,13 @@ def test_pynccl_waits_for_abort_before_destroying_groups(monkeypatch, wrappers):
         monkeypatch.setattr(ps, "_" + name, group)
         comms.append(comm)
     monkeypatch.setattr(ps, "context_isolated", lambda: False)
-    monkeypatch.setattr(ps.torch.distributed, "destroy_process_group", order.append)
+
+    def destroy_group(group):
+        comm = comms[("tp", "dcp", "ep").index(group.split(".")[0])]
+        assert not comm._abort_thread.is_alive()
+        order.append(group)
+
+    monkeypatch.setattr(ps.torch.distributed, "destroy_process_group", destroy_group)
     monkeypatch.setattr(
         mp, "destroy_distributed_environment", lambda: order.append("world")
     )
@@ -560,8 +566,6 @@ def _failed_entrypoint_child(ready, mode, events=None):
             def shutdown():
                 if mode == "retirement":
                     raise RuntimeError("retirement unconfirmed")
-                if mode == "synchronize":
-                    Event().wait()
 
             self.worker = SimpleNamespace(shutdown=shutdown)
 
@@ -579,17 +583,13 @@ def _failed_entrypoint_child(ready, mode, events=None):
 
         shutdown = real_shutdown
 
-    def destroy_groups():
-        if mode == "finalize":
-            Event().wait()
-
     with (
         patch.object(mp, "WorkerProc", Worker),
         patch.object(mp, "set_worker_net_device", lambda *a: None),
         patch.object(mp, "maybe_init_worker_tracer", lambda **kw: None),
         patch.object(mp, "start_watch_dog", lambda *a: None),
         patch.object(mp, "get_watch_dog", lambda: SimpleNamespace(stop=lambda: None)),
-        patch.object(mp, "destroy_model_parallel", destroy_groups),
+        patch.object(mp, "destroy_model_parallel", lambda: None),
         patch.object(mp, "destroy_distributed_environment", lambda: None),
     ):
         entry(

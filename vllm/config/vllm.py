@@ -2001,7 +2001,7 @@ class VllmConfig:
                 interconnect_mode=interconnect_mode,
                 speculative_method=getattr(self.speculative_config, "method", None),
                 allow_shared_expert_overlap=allow_shared_expert_overlap,
-                hybrid_serving=revolta_hybrid_serving,
+                hybrid_serving=revolta_hybrid_serving or revolta_hy4_serving,
             )
             qwen_qsa_profile = revolta_profile_enabled and not is_hy4_flash(
                 self.model_config

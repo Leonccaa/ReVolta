@@ -2112,11 +2112,13 @@ class EngineArgs:
             is_hy4_flash,
         )
 
+        api_server = getattr(usage_context, "name", None) == "OPENAI_API_SERVER"
         hybrid_serving = (
-            getattr(usage_context, "name", None) == "OPENAI_API_SERVER"
+            api_server
             and model_config.is_hybrid
             and model_config.runner_type == "generate"
         )
+        hy4_serving = api_server and is_hy4_flash(model_config)
         # The profile controls whether the 1Cat MTP defaults apply.
         revolta_profile_enabled = apply_revolta_profile(
             model_config,
@@ -2126,7 +2128,8 @@ class EngineArgs:
                 disable_custom_all_reduce=self.disable_custom_all_reduce
             ),
             speculative_method=(self.speculative_config or {}).get("method"),
-            hybrid_serving=hybrid_serving,
+            # Hy4 serving environment defaults use the serving-only path.
+            hybrid_serving=hybrid_serving or hy4_serving,
             allow_shared_expert_overlap=not (
                 self.enable_expert_parallel or self.enable_dbo
             ),
@@ -2136,11 +2139,7 @@ class EngineArgs:
         )
         qwen_qsa_profile = revolta_profile_enabled and not is_hy4_flash(model_config)
         revolta_hybrid_serving = qwen_qsa_profile and hybrid_serving
-        revolta_hy4_serving = (
-            revolta_profile_enabled
-            and is_hy4_flash(model_config)
-            and getattr(usage_context, "name", None) == "OPENAI_API_SERVER"
-        )
+        revolta_hy4_serving = revolta_profile_enabled and hy4_serving
         if revolta_hybrid_serving or revolta_hy4_serving:
             if self.enable_prefix_caching is None:
                 self.enable_prefix_caching = True

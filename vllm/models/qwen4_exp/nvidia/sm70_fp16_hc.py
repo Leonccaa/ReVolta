@@ -642,7 +642,7 @@ def _qwen38_sm70_fp16_fused_hc(
         lora, injection = _hc_down_silu_inject(x, down_weight, fixed_order_down)
         gate = torch.nn.functional.linear(lora, up_weight)
         block = torch.ops.vllm.qwen4_exp_hc_gate_mix(x, gate, _HC_COUNT)
-        return block, injection
+        return block, injection.contiguous()
     try:
         from vllm.distributed.parallel_state import get_tp_group
 

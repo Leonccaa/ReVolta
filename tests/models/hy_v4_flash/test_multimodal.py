@@ -66,14 +66,6 @@ def test_architectures():
         assert model_cls is expected
 
 
-@pytest.fixture
-def checkpoint_assets():
-    path = os.environ.get("HYV4_FLASH_CHECKPOINT_METADATA", "")
-    if not path:
-        pytest.skip("Set HYV4_FLASH_CHECKPOINT_METADATA to the checkpoint metadata")
-    return Path(path)
-
-
 def _feature(modality, grid, length):
     field = MultiModalFieldConfig.batched(modality, keep_on_cpu=True)
     key = f"{modality}_grid_thw"

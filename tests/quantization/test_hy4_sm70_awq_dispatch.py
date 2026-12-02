@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from vllm.model_executor.layers.quantization import awq_sm70_moe as moe
+from vllm.model_executor.warmup import awq_sm70_warmup as warmup
 
 pytestmark = pytest.mark.skip_global_cleanup
 
@@ -123,3 +124,38 @@ def test_awq_apply_dispatch(monkeypatch, qwen, m, expected):
         assert all(
             call.args[3] is buffers["grouped_plan"] for call in hy4_op.call_args_list
         )
+
+
+def test_qwen_grouped_warmup_args(monkeypatch):
+    layer, _ = _awq_layer(qwen=True)
+    layer.sm70_awq_hy4_grouped_decode = False
+    layer.w13_tm_scales = torch.empty(0, device="cpu")
+    layer.sm70_awq_qwen38_grouped_qpn_pack_rows = 16
+    monkeypatch.setenv("VLLM_SM70_AWQ_QWEN38_GROUPED_QPN_SPLIT", "8")
+    qwen_op, hy4_op = Mock(), Mock()
+    monkeypatch.setattr(warmup.sm70_ops, "awq_moe_grouped_decode_sm70_out", qwen_op)
+    monkeypatch.setattr(warmup.sm70_ops, "hy4_awq_grouped_decode_sm70_out", hy4_op)
+
+    assert warmup._warmup_moe_grouped_qpn([layer]) == qwen_op.call_count == 39
+    assert warmup._warmup_moe_hy4_grouped([layer]) == 0
+    hy4_op.assert_not_called()
+    for rows, call in enumerate(qwen_op.call_args_list, start=2):
+        out, intermediate, plan, x, w13, s13, w2, s2, ids, topk, split, pack = call.args
+        for tensor, shape, dtype in (
+            (out, (rows, 2560), torch.float16),
+            (intermediate, (rows * 10, 160), torch.float16),
+            (plan, (1928,), torch.int32),
+        ):
+            assert tensor.shape == shape and tensor.dtype == dtype
+            assert tensor.device == x.device and tensor.is_contiguous()
+        torch.testing.assert_close(
+            x, torch.zeros(rows, 2560, dtype=torch.float16), atol=0, rtol=0
+        )
+        expected_ids = (torch.arange(rows * 10, dtype=torch.int32) % 512).view(rows, 10)
+        torch.testing.assert_close(ids, expected_ids, atol=0, rtol=0)
+        torch.testing.assert_close(
+            topk, torch.full((rows, 10), 0.1, dtype=torch.float32), atol=0, rtol=0
+        )
+        assert w13 is layer.w13_tm_weight and s13 is layer.w13_tm_scales
+        assert w2 is layer.w2_tm_weight and s2 is layer.w2_tm_scales
+        assert (split, pack) == (8, 16)

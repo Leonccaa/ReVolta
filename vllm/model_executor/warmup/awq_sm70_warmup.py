@@ -872,9 +872,9 @@ def _warmup_moe_hy4_grouped(moe_layers: list[torch.nn.Module]) -> int:
         ids = torch.arange(routes, dtype=torch.int32, device=device).view(rows, 16)
         topk = torch.full((rows, 16), 1 / 16, dtype=torch.float32, device=device)
         sm70_ops.hy4_awq_grouped_decode_sm70_out(
-            layer._awq_moe_buf_output[:rows],
-            layer._awq_moe_buf_intermediate[:routes],
-            layer._awq_moe_buf_sorted_output[:routes],
+            torch.empty_like(x),
+            x.new_empty((routes, 384)),
+            x.new_empty((routes, x.size(1))),
             layer._awq_moe_buf_grouped_plan,
             x,
             layer.w13_tm_weight,

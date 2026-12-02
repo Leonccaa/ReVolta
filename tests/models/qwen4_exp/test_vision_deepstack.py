@@ -147,6 +147,8 @@ def _epd_config(tmp_path, role, *, encoder_only=False, deepstack_indexes=()):
         ),
         multimodal_config=MultiModalConfig(mm_encoder_only=encoder_only),
         model=str(tmp_path),
+        dtype=torch.float32,
+        architecture="Qwen4ExpForConditionalGeneration",
         revision=None,
         quantization=None,
         is_moe=True,

@@ -39,6 +39,9 @@ def test_execute_mm_encoder_caches_outputs_without_gathering(monkeypatch, tmp_pa
             ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
         ),
     )
+    config.model_config = SimpleNamespace(
+        model=str(tmp_path), dtype=torch.float32, multimodal_config=None
+    )
     connector = ECExampleConnector(config, ECConnectorRole.WORKER)
     monkeypatch.setattr(ec_connector, "get_ec_transfer", lambda: connector)
     state = MagicMock()

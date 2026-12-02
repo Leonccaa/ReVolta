@@ -169,6 +169,7 @@ def test_hy4_flash_vl_measures_image_and_video_merger_outputs(
     )
     nn.Module.__init__(model)
     model.visual = vision
+    model.encoder_only = True
     worker, group = _worker(model=model)
     patched(group, _vision_items())
     eow.measure_encoder_output_widths(worker.vllm_config, lambda fn: [fn(worker)])

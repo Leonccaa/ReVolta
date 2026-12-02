@@ -73,7 +73,7 @@ def checkpoint(tmp_path, *, bf16=False):
 
 @pytest.mark.parametrize("strategy", [None, "direct"])
 def test_default_loader_skips_tables_and_reads_rank_rows(
-    tmp_path, monkeypatch, strategy
+    tmp_path, monkeypatch, strategy, default_vllm_config
 ):
     weight_map = checkpoint(tmp_path)
     candidate = make_model(tmp_path, monkeypatch)

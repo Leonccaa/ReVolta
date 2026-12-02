@@ -108,6 +108,8 @@ def _config(tmp_path, role=None, *, encoder_only=False):
         multimodal_config=mm_config,
         get_multimodal_config=lambda: mm_config,
         model=str(tmp_path),
+        dtype=torch.float32,
+        architecture="HYV4FlashVLForConditionalGeneration",
         revision=None,
         quantization=None,
         is_moe=True,

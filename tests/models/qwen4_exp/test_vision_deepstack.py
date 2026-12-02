@@ -191,7 +191,7 @@ def test_epd_consumer_merges_external_embedding_without_vision_tower(
     scheduler_output.ec_connector_metadata = metadata
     monkeypatch.setattr(ec_connector, "get_ec_transfer", lambda: connector)
     cache: dict[str, torch.Tensor] = {}
-    transfer = ec_connector.ActiveECConnector(config, cache)
+    transfer = ec_connector.ActiveECConnector(cache)
 
     input_ids = torch.tensor([1, 0, 0, 0, 0, 2])
     is_mm = torch.tensor([False, True, True, True, True, False])

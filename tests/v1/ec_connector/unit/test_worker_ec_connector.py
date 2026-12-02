@@ -36,7 +36,7 @@ def _connector(
     fake.get_finished.return_value = (None, None)
     fake.build_connector_worker_meta.return_value = WORKER_META
     with patch("vllm.v1.worker.gpu.ec_connector.get_ec_transfer", return_value=fake):
-        return ActiveECConnector(SimpleNamespace(), encoder_cache or {}), fake
+        return ActiveECConnector(encoder_cache or {}), fake
 
 
 @pytest.mark.parametrize(

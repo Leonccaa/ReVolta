@@ -10,6 +10,13 @@ from unittest.mock import MagicMock
 from tests.v1.core.utils import create_scheduler
 from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionRequest,
+    ChatCompletionResponse,
+)
+from vllm.entrypoints.openai.completion.protocol import CompletionResponse
+from vllm.entrypoints.openai.engine.protocol import UsageInfo
+from vllm.entrypoints.openai.responses.protocol import (
+    ResponsesRequest,
+    ResponsesResponse,
 )
 from vllm.outputs import CompletionOutput, RequestOutput
 from vllm.sampling_params import SamplingParams
@@ -29,6 +36,23 @@ def test_ec_transfer_params_routed_to_sampling_params_extra_args():
     sp = req.to_sampling_params(max_tokens=5, default_sampling_params={})
     assert sp.extra_args is not None
     assert sp.extra_args.get("ec_transfer_params") == EC_PARAMS
+
+
+def test_openai_responses_omit_unset_ec_transfer_params():
+    responses = (
+        ChatCompletionResponse(model="test-model", choices=[], usage=UsageInfo()),
+        CompletionResponse(model="test-model", choices=[], usage=UsageInfo()),
+        ResponsesResponse.from_request(
+            request=ResponsesRequest(model="test-model", input="hi"),
+            sampling_params=SamplingParams(max_tokens=1),
+            model_name="test-model",
+            created_time=0,
+            output=[],
+            status="completed",
+        ),
+    )
+    for response in responses:
+        assert "ec_transfer_params" not in response.model_dump(mode="json")
 
 
 def test_request_output_add_propagates_ec_transfer_params():
@@ -108,7 +132,7 @@ def test_free_request_without_ec_connector_returns_none():
         pooling_params=None,
         client_index=0,
     )
-    scheduler = create_scheduler(use_ec_connector=True, ec_role="ec_producer")
+    scheduler = create_scheduler()
     scheduler.add_request(request)
     request.status = RequestStatus.FINISHED_STOPPED
 

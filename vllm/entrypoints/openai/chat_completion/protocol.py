@@ -132,7 +132,9 @@ class ChatCompletionResponse(OpenAIBaseModel):
         default=None, description="KVTransfer parameters."
     )
     ec_transfer_params: dict[str, Any] | None = Field(
-        default=None, description="ECTransfer parameters."
+        default=None,
+        description="ECTransfer parameters.",
+        exclude_if=lambda value: value is None,
     )
 
 

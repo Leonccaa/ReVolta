@@ -55,7 +55,7 @@ def test_execute_mm_encoder_caches_outputs_without_gathering(monkeypatch, tmp_pa
     runner.is_encoder_only = config.is_encoder_only
     runner.model_state = state
     runner.ec_connector = ec_connector.ActiveECConnector(
-        config, state.encoder_cache.encoder_outputs
+        state.encoder_cache.encoder_outputs
     )
     step = SchedulerOutput.make_empty()
     step.scheduled_encoder_inputs = {"req0": [0]}

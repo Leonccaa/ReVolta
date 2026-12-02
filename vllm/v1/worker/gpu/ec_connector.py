@@ -37,11 +37,7 @@ class ECConnector:
 
 
 class ActiveECConnector(ECConnector):
-    def __init__(
-        self,
-        vllm_config: VllmConfig,
-        encoder_cache: dict[str, torch.Tensor],
-    ) -> None:
+    def __init__(self, encoder_cache: dict[str, torch.Tensor]) -> None:
         self.encoder_cache = encoder_cache
         self.ec_connector = get_ec_transfer()
         assert isinstance(self.ec_connector, ECConnectorBase)
@@ -104,4 +100,4 @@ def get_ec_connector(
     ):
         return NO_OP_EC_CONNECTOR
 
-    return ActiveECConnector(vllm_config, encoder_cache.encoder_outputs)
+    return ActiveECConnector(encoder_cache.encoder_outputs)

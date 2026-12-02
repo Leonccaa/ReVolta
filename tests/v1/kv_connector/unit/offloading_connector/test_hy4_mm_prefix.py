@@ -358,6 +358,7 @@ def test_hy4_image_dfly2_verify(
         hf_text_config=SimpleNamespace(hidden_size=1)
     )
     spec.draft_tokens = torch.zeros(2, 5, dtype=torch.long)
+    spec.use_graphs = False
     spec._init_inputs(1)
     spec.set_attn(state, None, None)
     spec.capture_buf = SelectionCapture((0,), 2, 6, 1, device)

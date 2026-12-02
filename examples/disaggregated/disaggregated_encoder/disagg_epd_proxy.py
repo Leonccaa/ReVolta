@@ -153,6 +153,12 @@ async def fanout_encoder_primer(
                 detail=f"Encoder request failed: {detail}",
             )
 
+        params = (await r.json()).get("ec_transfer_params") or {}
+        if params:
+            orig_request["ec_transfer_params"] = (
+                orig_request.get("ec_transfer_params") or {}
+            ) | params
+
     logger.info(
         "[%s] All %d encoder requests completed successfully", req_id, len(mm_items)
     )

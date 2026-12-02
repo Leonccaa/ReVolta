@@ -26,6 +26,7 @@ The class provides the following primitives:
 
 import enum
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -159,6 +160,12 @@ class ECConnectorBase(ABC):
         # TODO: Implement this later for P2P feature
         return
 
+    def start_save_caches(
+        self, encoder_cache: dict[str, torch.Tensor], **kwargs: Any
+    ) -> None:
+        """Prepare outbound saves from tensors already in the runner cache."""
+        return
+
     @abstractmethod
     def start_load_caches(
         self, encoder_cache: dict[str, torch.Tensor], **kwargs
@@ -243,6 +250,42 @@ class ECConnectorBase(ABC):
             the media
         """
         pass
+
+    def bind_encoder_cache_query(
+        self, query: Callable[["Request", int], int | None]
+    ) -> None:
+        """Provide a read-only query for each input's cached embedding count."""
+        return
+
+    def ensure_cache_available(
+        self, request: "Request", num_computed_tokens: int
+    ) -> bool:
+        """
+        Ensure encoder cache items are available for the given request.
+        May initiate asynchronous transfers for items not yet local.
+
+        Args:
+            request: the request whose multimodal features to check.
+            num_computed_tokens: tokens already covered by cached KV blocks.
+
+        Returns:
+            True if all items are ready or no transfer is needed.
+            False if any items are still in transit (request should be deferred).
+        """
+        return True
+
+    def take_unavailable_requests(self) -> set[str]:
+        """Request IDs whose encoder inputs the connector can no longer obtain.
+
+        The scheduler fails these requests.
+        """
+        return set()
+
+    def requires_encoder_cache_readmission(
+        self, request: "Request", input_id: int
+    ) -> bool:
+        """Whether an evicted runner hit needs another admission check."""
+        return False
 
     @abstractmethod
     def update_state_after_alloc(self, request: "Request", index: int):

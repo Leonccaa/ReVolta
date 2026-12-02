@@ -26,7 +26,7 @@ from tests.kernels.test_hy4_flash_paged import PagedLayer, make_layer, text_conf
 from vllm.config import DeviceConfig, VllmConfig
 from vllm.forward_context import set_forward_context
 from vllm.models.hy_v4_flash.nvidia.dfly2 import DraftContext, gather_context
-from vllm.models.hy_v4_flash.sm70.kernels import pack_ds_mla_torch
+from vllm.models.hy_v4_flash.sm70.kernels import pack_ds_mla_torch, paged_attention
 from vllm.models.qwen4_exp.nvidia.host_kv import history
 from vllm.v1.attention.backend import CommonAttentionMetadata
 
@@ -351,6 +351,16 @@ def test_host_prefill_passes_match_gpu(vllm_config, monkeypatch, cache_dtype, g)
     prefix, chunk = 2400, 600
     rig = Rig(vllm_config, monkeypatch, cache_dtype, (prefix,))
     model = rig.model
+
+    # Keep the same per-row reduction on both placements for this bitwise
+    # transfer test. The different Volta query blocks and hot pass boundaries
+    # are compared against this paged reader in test_hy4_flash_dsa_prefill.py.
+    def paged(q, cache, ids, counts, sinks, lse, spans, offset):
+        return paged_attention(
+            q, cache, ids, counts, sinks, model.scaling, model.kv_lora_rank, lse=lse
+        )
+
+    monkeypatch.setattr(model, "_prefill_aggregate", paged)
     x = rig.randn(chunk)
     want = rig.paged.step((x, prefix, 0)).clone()
     gpu_cache = rig.gpu_cache.clone()

@@ -20,6 +20,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.platforms import current_platform
 from vllm.v1.attention.ops.dcp_alltoall import dcp_a2a_lse_reduce
 from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
@@ -33,6 +34,7 @@ from .cache import (
     FlashCache,
     FlashMetadata,
     FlashSWABackend,
+    QuerySpan,
     decode_query_len,
 )
 from .capture import SelectionCapture
@@ -287,7 +289,7 @@ class HYV4FlashAttention(nn.Module):
             )
         if host is not None:
             return self._host_aggregate(
-                host, q, kv_c, k_pe, slots, indices, counts, sinks, lse, main.decode
+                host, q, kv_c, k_pe, slots, indices, counts, sinks, lse, main
             )
         if q.is_cuda:
             if is_ds_mla_cache(cache):
@@ -312,15 +314,8 @@ class HYV4FlashAttention(nn.Module):
                     lse=lse,
                 )
             else:
-                latent = paged_attention(
-                    q[:tokens],
-                    cache,
-                    indices,
-                    counts,
-                    sinks,
-                    self.scaling,
-                    self.kv_lora_rank,
-                    lse=lse,
+                latent = self._prefill_aggregate(
+                    q[:tokens], cache, indices, counts, sinks, lse, main.spans, 0
                 )
             return self._merge_dcp(latent, lse) if lse is not None else latent
         if is_ds_mla_cache(cache):
@@ -338,6 +333,39 @@ class HYV4FlashAttention(nn.Module):
             self.kv_lora_rank,
         )
 
+    def _prefill_aggregate(
+        self,
+        q: torch.Tensor,
+        cache: torch.Tensor,
+        indices: torch.Tensor,
+        counts: torch.Tensor,
+        sinks: torch.Tensor | None,
+        lse: torch.Tensor | None,
+        spans: tuple[QuerySpan, ...],
+        offset: int,
+    ) -> torch.Tensor:
+        if (
+            self.indexer is not None
+            and self.kv_lora_rank == 512
+            and q.shape[2] == 576
+            and q.shape[1] <= 32
+            and current_platform.is_device_capability(70, q.device.index)
+        ):
+            from .dsa_prefill import sparse_prefill
+
+            end = offset + q.shape[0]
+            intervals = [
+                (max(begin, offset) - offset, min(stop, end) - offset)
+                for begin, stop, _, _ in spans
+                if begin < end and offset < stop
+            ]
+            return sparse_prefill(
+                q, cache, indices, counts, sinks, self.scaling, intervals, lse
+            )
+        return paged_attention(
+            q, cache, indices, counts, sinks, self.scaling, self.kv_lora_rank, lse=lse
+        )
+
     def _host_aggregate(
         self,
         host: "HostHistoryLayer",
@@ -349,7 +377,7 @@ class HYV4FlashAttention(nn.Module):
         counts: torch.Tensor,
         sinks: torch.Tensor | None,
         lse: torch.Tensor | None,
-        decode: bool,
+        main: FlashMetadata,
     ) -> torch.Tensor:
         from vllm.models.qwen4_exp.nvidia.host_kv.history import for_each_slot_pass
 
@@ -375,7 +403,7 @@ class HYV4FlashAttention(nn.Module):
                 )
         host.write_rows(staging[:, 0], slots)
         hot = host.hot_rows.view(dtype)
-        if q.is_cuda and decode:
+        if q.is_cuda and main.decode:
             # One fixed-shape pass, so decode and verify stay graph-capturable.
             state, acc = current_workspace_manager().get_simultaneous(
                 *self._decode_workspace_specs
@@ -400,15 +428,15 @@ class HYV4FlashAttention(nn.Module):
 
         def attend(start: int, end: int, hot_ids: torch.Tensor) -> None:
             if q.is_cuda:
-                latent[start:end] = paged_attention(
+                latent[start:end] = self._prefill_aggregate(
                     q[start:end],
                     hot,
                     hot_ids,
                     counts[start:end],
                     sinks,
-                    self.scaling,
-                    self.kv_lora_rank,
-                    lse=None if lse is None else lse[start:end],
+                    None if lse is None else lse[start:end],
+                    main.spans,
+                    start,
                 )
             else:
                 latent[start:end] = paged_attention_torch(

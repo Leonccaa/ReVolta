@@ -2117,6 +2117,15 @@ class VllmConfig:
                 ),
             )
 
+        # Encoder-only instances have no KV groups. Disable prefix caching
+        # before model hooks derive the Mamba cache configuration from it.
+        if self.is_encoder_only and self.cache_config.enable_prefix_caching:
+            logger.info(
+                "Disabling prefix caching: this instance runs the "
+                "multi-modal encoder only."
+            )
+            self.cache_config.enable_prefix_caching = False
+
         self.try_verify_and_update_config()
         # Models may have supplied their own DCP defaults above; anything still
         # unset falls back to the stock ones.

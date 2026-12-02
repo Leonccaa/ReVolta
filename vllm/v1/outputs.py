@@ -236,10 +236,10 @@ class ECConnectorOutput:
     ec_connector_worker_meta: ECConnectorWorkerMetadata | None = None
 
     def is_empty(self):
-        return not (
-            self.finished_sending
-            or self.finished_recving
-            or self.ec_connector_worker_meta
+        return (
+            not self.finished_sending
+            and not self.finished_recving
+            and not self.ec_connector_worker_meta
         )
 
 

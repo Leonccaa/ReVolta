@@ -391,11 +391,12 @@ class MultiprocExecutor(Executor):
             output_rank = None
 
             def _aggregate(outputs: Any) -> Any:
+                # Each aggregator merges its own connector's output onto
+                # outputs[output_rank] in place and returns it, so chaining is safe.
                 rank = unique_reply_rank or 0
                 result = outputs[rank]
                 for a in aggregators:
                     result = a.aggregate(outputs, output_rank=rank)
-                    outputs[rank] = result
                 return result
 
             aggregate = _aggregate

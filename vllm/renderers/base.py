@@ -888,14 +888,13 @@ class BaseRenderer(ABC, Generic[_T]):
         model_config = self.model_config
 
         # NOTE: When users explicitly turn off BOTH prefix caching and input
-        # processing caching, no multimodal features or embeddings will be
-        # reused across requests, therefore identifying multimodal data items
-        # by their content is no longer necessary, and we create uuids with
-        # `<mm_req_id>-<modality>-<index>`, overriding even user-provided ones.
+        # processing caching and EC transfer is disabled, content hashes are
+        # unnecessary. Use request-local IDs, overriding user-provided UUIDs.
         if (
             model_config.multimodal_config
             and model_config.multimodal_config.mm_processor_cache_gb == 0
             and not self.config.cache_config.enable_prefix_caching
+            and self.config.ec_transfer_config is None
         ):
             mm_uuid_items = {
                 modality: [f"{mm_req_id}-{modality}-{i}" for i in range(data_count)]

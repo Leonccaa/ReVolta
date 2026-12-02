@@ -216,9 +216,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.load_config = vllm_config.load_config
         self.parallel_config = vllm_config.parallel_config
         self.scheduler_config = vllm_config.scheduler_config
-        self.speculative_config = (
-            None if self.is_encoder_only else vllm_config.speculative_config
-        )
+        self.speculative_config = vllm_config.speculative_config
         self.observability_config = vllm_config.observability_config
         set_default_max_concurrency(vllm_config.max_concurrent_batches)
 
@@ -340,7 +338,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.rejection_sampler: RejectionSampler | None = None
         self.prompt_logprobs_worker: PromptLogprobsWorker | None = None
         self.structured_outputs_worker: StructuredOutputsWorker | None = None
-        if self.is_last_pp_rank and not (self.is_pooling_model or self.is_encoder_only):
+        if self.is_last_pp_rank and not self.is_pooling_model:
             # Initialize sampling-related workers.
             # These components are only set up on the last PP rank and
             # for generative (non-pooling) models.
@@ -1427,11 +1425,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
             self.lora_state.add_request(req_id, req_index, new_req_data.lora_request)
 
-            if (
-                not self.is_encoder_only
-                and self.is_last_pp_rank
-                and new_req_data.sampling_params is not None
-            ):
+            if self.is_last_pp_rank and new_req_data.sampling_params is not None:
                 assert self.sampler is not None
                 self.sampler.add_request(
                     req_index,
@@ -1971,6 +1965,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 return None
         return uniform_count
 
+    def _merge_ec_connector_no_forward(
+        self, scheduler_output: SchedulerOutput, output: ModelRunnerOutput
+    ) -> ModelRunnerOutput:
+        """Let the EC connector send/recv on a step with no work to run."""
+        return ModelRunnerOutput.with_ec_conn_output(
+            output,
+            self.ec_connector.no_forward(scheduler_output).ec_connector_output,
+        )
+
     @torch.inference_mode()
     def execute_model(
         self,
@@ -2011,11 +2014,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                         )
                     output.ec_connector_output = ec_output
                 else:
-                    output = ModelRunnerOutput.with_ec_conn_output(
-                        output,
-                        self.ec_connector.no_forward(
-                            scheduler_output
-                        ).ec_connector_output,
+                    output = self._merge_ec_connector_no_forward(
+                        scheduler_output, output
                     )
                 return output
             self.block_tables.apply_staged_writes()
@@ -2048,9 +2048,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     attach_empty_output,
                 )
 
-                empty_output = ModelRunnerOutput.with_ec_conn_output(
-                    empty_output,
-                    self.ec_connector.no_forward(scheduler_output).ec_connector_output,
+                empty_output = self._merge_ec_connector_no_forward(
+                    scheduler_output, empty_output
                 )
                 return attach_empty_output(self, empty_output)
 
@@ -2100,10 +2099,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.
             empty_output = self.kv_connector.no_forward(scheduler_output)
-            return ModelRunnerOutput.with_ec_conn_output(
-                empty_output,
-                self.ec_connector.no_forward(scheduler_output).ec_connector_output,
-            )
+            return self._merge_ec_connector_no_forward(scheduler_output, empty_output)
 
         if not dummy_run and batch_desc.cg_mode != CUDAGraphMode.NONE:
             self.mixed_prefill_timer.mark_cuda_graph()
@@ -2207,14 +2203,21 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Only first PP rank prepares multimodal embeddings.
             # NOTE(woosuk): We must call get_mm_embeddings even during dummy runs
             # to obtain inputs_embeds, because the compiled model expects this input.
-            with self.ec_connector.maybe_get_output(
-                scheduler_output
-            ) as ec_connector_output:
+            if scheduler_output.ec_connector_metadata is None:
                 inputs_embeds = self.model_state.get_mm_embeddings(
                     scheduler_output.scheduled_encoder_inputs,
                     input_batch,
                     self.req_states,
                 )
+            else:
+                with self.ec_connector.maybe_get_output(
+                    scheduler_output
+                ) as ec_connector_output:
+                    inputs_embeds = self.model_state.get_mm_embeddings(
+                        scheduler_output.scheduled_encoder_inputs,
+                        input_batch,
+                        self.req_states,
+                    )
 
         model_inputs = {
             "input_ids": input_batch.input_ids,

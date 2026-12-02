@@ -4647,6 +4647,18 @@ def _make_encoder_instance_request(
     return request
 
 
+def test_encoder_instance_starts_with_prefix_caching_enabled():
+    scheduler = create_scheduler(
+        enable_prefix_caching=True,
+        use_ec_connector=True,
+        ec_role="ec_producer",
+        num_blocks=1,
+    )
+
+    assert not scheduler.kv_cache_config.kv_cache_groups
+    assert not scheduler.kv_cache_manager.enable_caching
+
+
 def test_encoder_instance_defers_stop_until_prompt_is_consumed(monkeypatch):
     """A queued step may still be encoding the image when an earlier step ends."""
     scheduler = create_scheduler(

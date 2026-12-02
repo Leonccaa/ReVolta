@@ -14,6 +14,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.spec_decode.lookup_stats import LookupStatsMessage
 
 if TYPE_CHECKING:
+    from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorWorkerMetadata
     from vllm.distributed.kv_events import KVConnectorKVEvents
     from vllm.distributed.kv_transfer.kv_connector.v1.base import (
         KVConnectorWorkerMetadata,
@@ -21,6 +22,7 @@ if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.metrics import KVConnectorStats
     from vllm.v1.spec_decode.ddtree_payload import DDTreeDraftPayload
 else:
+    ECConnectorWorkerMetadata = object
     KVConnectorStats = object
     KVConnectorWorkerMetadata = object
     KVConnectorKVEvents = object
@@ -231,6 +233,14 @@ class ECConnectorOutput:
     # [mm_hash]
     finished_sending: set[str] | None = None
     finished_recving: set[str] | None = None
+    ec_connector_worker_meta: ECConnectorWorkerMetadata | None = None
+
+    def is_empty(self):
+        return not (
+            self.finished_sending
+            or self.finished_recving
+            or self.ec_connector_worker_meta
+        )
 
 
 @dataclass
@@ -314,6 +324,32 @@ class ModelRunnerOutput:
             return EMPTY_MODEL_RUNNER_OUTPUT
         output = copy(EMPTY_MODEL_RUNNER_OUTPUT)
         output.kv_connector_output = kv_connector_output
+        return output
+
+    @staticmethod
+    def with_ec_conn_output_only(
+        ec_connector_output: ECConnectorOutput | None,
+    ) -> "ModelRunnerOutput":
+        """Return an otherwise-empty output carrying `ec_connector_output`."""
+        return ModelRunnerOutput.with_ec_conn_output(
+            EMPTY_MODEL_RUNNER_OUTPUT, ec_connector_output
+        )
+
+    @staticmethod
+    def with_ec_conn_output(
+        output: "ModelRunnerOutput",
+        ec_connector_output: ECConnectorOutput | None,
+    ) -> "ModelRunnerOutput":
+        """Return `output` carrying `ec_connector_output`.
+
+        The shared empty output is copied rather than written to, so callers
+        must use the return value.
+        """
+        if ec_connector_output is None or ec_connector_output.is_empty():
+            return output
+        if output is EMPTY_MODEL_RUNNER_OUTPUT:
+            output = copy(EMPTY_MODEL_RUNNER_OUTPUT)
+        output.ec_connector_output = ec_connector_output
         return output
 
 

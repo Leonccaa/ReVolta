@@ -73,6 +73,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.outputs import (
     DraftTokenIds,
+    ECConnectorOutput,
     ModelRunnerOutput,
     make_empty_encoder_model_runner_output,
 )
@@ -2009,6 +2010,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                             scheduler_output.scheduled_encoder_inputs
                         )
                     output.ec_connector_output = ec_output
+                else:
+                    output = ModelRunnerOutput.with_ec_conn_output(
+                        output,
+                        self.ec_connector.no_forward(
+                            scheduler_output
+                        ).ec_connector_output,
+                    )
                 return output
             self.block_tables.apply_staged_writes()
             # Finish offload stores whose source blocks this step reuses before
@@ -2040,6 +2048,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     attach_empty_output,
                 )
 
+                empty_output = ModelRunnerOutput.with_ec_conn_output(
+                    empty_output,
+                    self.ec_connector.no_forward(scheduler_output).ec_connector_output,
+                )
                 return attach_empty_output(self, empty_output)
 
         # Get batch descriptor and sync across DP ranks.
@@ -2088,7 +2100,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.
             empty_output = self.kv_connector.no_forward(scheduler_output)
-            return empty_output
+            return ModelRunnerOutput.with_ec_conn_output(
+                empty_output,
+                self.ec_connector.no_forward(scheduler_output).ec_connector_output,
+            )
 
         if not dummy_run and batch_desc.cg_mode != CUDAGraphMode.NONE:
             self.mixed_prefill_timer.mark_cuda_graph()
@@ -2186,12 +2201,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         inputs_embeds = None
+        ec_connector_output = None
         if self.supports_mm_inputs and self.is_first_pp_rank:
             # Run MM encoder (if needed) and get multimodal embeddings.
             # Only first PP rank prepares multimodal embeddings.
             # NOTE(woosuk): We must call get_mm_embeddings even during dummy runs
             # to obtain inputs_embeds, because the compiled model expects this input.
-            with self.ec_connector.maybe_get_output(scheduler_output):
+            with self.ec_connector.maybe_get_output(
+                scheduler_output
+            ) as ec_connector_output:
                 inputs_embeds = self.model_state.get_mm_embeddings(
                     scheduler_output.scheduled_encoder_inputs,
                     input_batch,
@@ -2351,6 +2369,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             hidden_states=hidden_states,
             aux_hidden_states=aux_hidden_states,
             finished_req_ids=finished_req_ids,
+            ec_connector_output=ec_connector_output,
             num_spec_tokens_to_schedule=(
                 0 if skip_drafts else scheduler_output.num_spec_tokens_to_schedule
             ),
@@ -2378,6 +2397,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         hidden_states = execute_model_state.hidden_states
         aux_hidden_states = execute_model_state.aux_hidden_states
         finished_req_ids = execute_model_state.finished_req_ids
+        ec_connector_output = execute_model_state.ec_connector_output
         self.execute_model_state = None
         if getattr(self, "host_history", None) is not None:
             self.kv_connector.seal_host_step()
@@ -2399,7 +2419,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
             # Post-step KV connector related operations.
             kv_connector_output = self.kv_connector.post_forward(finished_req_ids)
-            return ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
+            output = ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
+            return ModelRunnerOutput.with_ec_conn_output(output, ec_connector_output)
 
         # Last rank: sample tokens
         if isinstance(self.speculator, DFlash2Speculator):
@@ -2623,6 +2644,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Post-step KV connector related operations.
         kv_connector_output = self.kv_connector.post_forward(finished_req_ids)
         model_runner_output.kv_connector_output = kv_connector_output
+        model_runner_output.ec_connector_output = ec_connector_output
         model_runner_output.mixed_prefill_timing = self.mixed_prefill_timer.finish()
 
         self._sm70_v2_mtp_profile_finish(
@@ -2655,6 +2677,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         input_batch = self.execute_model_state.input_batch
         hidden_states = self.execute_model_state.hidden_states
         finished_req_ids = self.execute_model_state.finished_req_ids
+        ec_connector_output = self.execute_model_state.ec_connector_output
         self.execute_model_state = None
 
         # Post-step KV connector related operations.
@@ -2662,7 +2685,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         if not self.is_last_pp_rank:
             self.postprocess_num_computed_tokens(input_batch)
-            return ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
+            output = ModelRunnerOutput.with_kv_conn_output_only(kv_connector_output)
+            return ModelRunnerOutput.with_ec_conn_output(output, ec_connector_output)
 
         assert self.pooling_runner is not None
         pooler_output, is_valid = self.pooling_runner.pool(
@@ -2674,6 +2698,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             req_ids=input_batch.req_ids,
             req_id_to_index={req_id: i for i, req_id in enumerate(input_batch.req_ids)},
             kv_connector_output=kv_connector_output,
+            ec_connector_output=ec_connector_output,
         )
         async_output = AsyncPoolingOutput(
             model_runner_output=model_runner_output,
@@ -2830,4 +2855,5 @@ class ExecuteModelState(NamedTuple):
     hidden_states: torch.Tensor | None
     aux_hidden_states: list[torch.Tensor] | None
     finished_req_ids: set[str]
+    ec_connector_output: ECConnectorOutput | None
     num_spec_tokens_to_schedule: int

@@ -124,6 +124,16 @@ def _model_identity(config) -> dict:
     result["multimodal_config"] = (
         None if mm is None else _plain(_fields(mm, _MULTIMODAL_FIELDS))
     )
+    if getattr(config.hf_config, "model_type", None) == "hy_v4_flash" and (
+        config.uses_mrope
+    ):
+        from vllm.models.hy_v4_flash.configs import SLIDING_ATTENTION
+
+        # Only MRoPE needs a new namespace. Hy4 uses the same section for
+        # both attention layer types, as checked by uses_mrope.
+        result["mrope_section"] = config.hf_text_config.rope_parameters[
+            SLIDING_ATTENTION
+        ]["mrope_section"]
     return result
 
 

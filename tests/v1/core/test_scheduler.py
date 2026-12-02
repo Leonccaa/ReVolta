@@ -18,6 +18,7 @@ from vllm.config import (
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.common import ECCPUWorkerMetadata
 from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import ECCPUScheduler
+from vllm.distributed.ec_transfer.ec_connector.cpu.session import ConsumerSessionResults
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
     MultiModalKwargsItem,
@@ -183,6 +184,43 @@ def test_ec_admission_defers_multimodal_request(running):
     assert request.request_id in output.num_scheduled_tokens
     _assert_right_encoder_cache_allocated(scheduler, requests=[request])
     assert not output.scheduled_encoder_inputs.get(request.request_id)
+
+
+@pytest.mark.parametrize("running", [False, True])
+def test_unavailable_encoder_input_fails_the_request_as_retryable(running):
+    scheduler = create_scheduler(
+        max_num_batched_tokens=32,
+        max_model_len=128,
+        use_ec_connector=True,
+        ec_role="ec_consumer",
+    )
+    request = _make_encoder_instance_request(
+        scheduler, text_prefix=32, image_tokens=32, text_suffix=32
+    )
+    connector = scheduler.ec_connector
+    if running:
+        first_output = scheduler.schedule()
+        assert first_output.num_scheduled_tokens == {request.request_id: 32}
+        scheduler.update_from_output(
+            first_output, make_empty_encoder_model_runner_output(first_output)
+        )
+
+    connector.ensure_cache_available = Mock(return_value=False)
+    connector.take_unavailable_requests = Mock(return_value={request.request_id})
+    scheduler_output = scheduler.schedule()
+    assert not scheduler_output.num_scheduled_tokens
+    outputs = scheduler.update_from_output(
+        scheduler_output, ModelRunnerOutput(req_ids=[], req_id_to_index={})
+    )
+
+    assert request.status == RequestStatus.FINISHED_ERROR
+    assert request.request_id not in scheduler.requests
+    assert not scheduler.running
+    assert not scheduler.waiting
+    assert not scheduler.skipped_waiting
+    (output,) = outputs[request.client_index].outputs
+    assert output.request_id == request.request_id
+    assert output.finish_reason == FinishReason.ERROR
 
 
 def test_schedule_multimodal_requests():
@@ -4950,7 +4988,13 @@ def test_ec_consumer_schedules_evicted_local_runner_hit(
         start_read.assert_called_once_with(
             "image", request.ec_transfer_params["image"], 1536
         )
-        results = Mock(completed={"image"}, tombstoned=set(), retryable=set())
+        results = ConsumerSessionResults(
+            completed={"image"},
+            tombstoned=set(),
+            quarantined=set(),
+            retryable=set(),
+            settled=[],
+        )
         delegate._process_session_results(Mock(take_results=lambda: results))
         third = scheduler.schedule()
         assert third.num_scheduled_tokens == {request.request_id: 7}

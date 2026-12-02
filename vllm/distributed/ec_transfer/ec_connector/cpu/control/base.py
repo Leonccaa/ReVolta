@@ -15,6 +15,11 @@ class ControlConnection(ABC):
     all buffered inbound messages since the last call.
     """
 
+    @property
+    @abstractmethod
+    def alive(self) -> bool:
+        """True if the connection is still usable."""
+
     @abstractmethod
     def send(self, msg: bytes) -> None:
         """Enqueue msg for delivery. Must not block."""
@@ -22,6 +27,10 @@ class ControlConnection(ABC):
     @abstractmethod
     def recv(self) -> list[bytes]:
         """Drain and return all buffered inbound messages."""
+
+    @abstractmethod
+    def mark_dead(self) -> None:
+        """Signal that the peer disconnected. Sets alive to False."""
 
     @abstractmethod
     def close(self) -> None:

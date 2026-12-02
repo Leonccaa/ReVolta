@@ -274,6 +274,13 @@ class ECConnectorBase(ABC):
         """
         return True
 
+    def take_unavailable_requests(self) -> set[str]:
+        """Request IDs whose encoder inputs the connector can no longer obtain.
+
+        The scheduler fails these requests.
+        """
+        return set()
+
     def requires_encoder_cache_readmission(
         self, request: "Request", input_id: int
     ) -> bool:

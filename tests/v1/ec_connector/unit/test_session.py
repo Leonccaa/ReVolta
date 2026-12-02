@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Tests for NIXL producer and consumer sessions."""
+"""Tests for ProducerXfer, ProducerSession, ConsumerXfer, ConsumerSession."""
 
+import time
 from unittest.mock import MagicMock
 
 import pytest
@@ -15,9 +16,11 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.embedding_cache imp
     EmbeddingCache,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.session import (
+    _CONSUMER_QUARANTINE_TIMEOUT_S,
     ConsumerSession,
     ConsumerXfer,
     ProducerSession,
+    ProducerXfer,
     XferState,
 )
 
@@ -48,21 +51,39 @@ def _ok_ack(
 
 def _xfer(
     data: MagicMock | None = None,
+    deadline: float | None = None,
     consumer_session_id: str = "sess-1",
 ) -> ConsumerXfer:
     return ConsumerXfer(
         mm_hash="h1",
         block_indices=[10, 11],
+        addr=("host", 1234),
+        deadline=deadline if deadline is not None else time.monotonic() + 60,
         data=data or _make_data(),
         consumer_session_id=consumer_session_id,
     )
 
 
-def _started(data: MagicMock | None = None) -> ConsumerXfer:
+def _started(
+    data: MagicMock | None = None, deadline: float | None = None
+) -> ConsumerXfer:
     """ConsumerXfer that has already received an OK XferAck."""
-    x = _xfer(data)
+    x = _xfer(data, deadline)
     x.handle_ack(_ok_ack(session_id="sess-1", src_indices=[5, 6]), agent_name="agent-1")
     return x
+
+
+# ── ProducerXfer ──────────────────────────────────────────────────────────────
+
+
+def test_producer_xfer_not_expired_before_deadline():
+    x = ProducerXfer("h1", [0, 1], deadline=time.monotonic() + 60)
+    assert not x.is_expired()
+
+
+def test_producer_xfer_expired_after_deadline():
+    x = ProducerXfer("h1", [0, 1], deadline=time.monotonic() - 1)
+    assert x.is_expired()
 
 
 # ── ProducerSession ───────────────────────────────────────────────────────────
@@ -158,12 +179,27 @@ def test_producer_session_notif_unpins_via_cache():
     entry = cache.get("h1")
     assert not entry.evictable  # pinned
 
-    # Reissuing an unanswered grant on reconnect keeps a single source pin.
+    # An unanswered grant reissued by the same peer keeps one source pin.
     assert s._grant_or_nack(_xfer_req()).status == XferStatus.OK
     s._data.get_new_notifs.return_value = {"agent": [b"sess-1:h1"]}
     s._drain_notifs()
 
     assert entry.evictable  # unpinned via cache
+    assert s._active_xfers == {}
+
+
+def test_producer_session_sweep_timeouts_unpins_via_cache():
+    cache = EmbeddingCache(num_blocks=8)
+    cache.alloc("h1", 2)
+    cache.mark_ready("h1")
+    s = _make_producer_session(cache)
+    s._grant_or_nack(_xfer_req(mm_hash="h1", session_id="sess-1"))
+    key = next(iter(s._active_xfers))
+    s._active_xfers[key].deadline = time.monotonic() - 1
+
+    s._sweep_timeouts()
+
+    assert cache.get("h1").evictable
     assert s._active_xfers == {}
 
 
@@ -186,7 +222,7 @@ def test_producer_session_close_unpins_outstanding_grants():
 def test_consumer_xfer_handle_ack_ok_starts_read():
     data = _make_data()
     x = _xfer(data)
-    x.handle_ack(_ok_ack(), agent_name="agent-1")
+    assert x.handle_ack(_ok_ack(), agent_name="agent-1") is True
     assert x.transfer_handle == 99
 
 
@@ -208,24 +244,49 @@ def test_consumer_xfer_handle_ack_forwards_correct_args():
     assert args[2] == [5, 6]  # remote src_block_indices
 
 
+def test_consumer_xfer_handle_ack_resets_deadline():
+    original = time.monotonic() + 2
+    x = _xfer(deadline=original)
+    x.handle_ack(_ok_ack(), agent_name="agent-1")
+    assert x.deadline > original
+
+
+def test_consumer_xfer_handle_ack_nack_returns_false():
+    data = _make_data()
+    x = _xfer(data)
+    assert (
+        x.handle_ack(XferAck(mm_hash="h1", status=XferStatus.NACK_MISSING), "a")
+        is False
+    )
+    assert x.transfer_handle is None
+    data.post_read.assert_not_called()
+
+
 # ── ConsumerXfer.poll — WAITING_ACK ──────────────────────────────────────────
 
 
-def test_consumer_xfer_poll_waiting_ack():
-    assert _xfer().poll() == XferState.WAITING_ACK
+def test_consumer_xfer_poll_waiting_ack_before_deadline():
+    assert _xfer().poll(time.monotonic()) == XferState.WAITING_ACK
+
+
+def test_consumer_xfer_poll_waiting_ack_timeout():
+    assert (
+        _xfer(deadline=time.monotonic() - 1).poll(time.monotonic())
+        == XferState.ACK_TIMEOUT
+    )
 
 
 # ── ConsumerXfer.poll — READING ───────────────────────────────────────────────
 
 
 def test_consumer_xfer_poll_reading_proc():
-    assert _started().poll() == XferState.READING
+    assert _started().poll(time.monotonic()) == XferState.READING
 
 
 def test_consumer_xfer_poll_reading_done_releases_handle():
     data = _make_data(xfer_state="DONE")
     x = _started(data)
-    assert x.poll() == XferState.DONE
+    assert x.poll(time.monotonic()) == XferState.DONE
     data.release_xfer_handle.assert_called_once_with(99)
     assert x.transfer_handle is None
 
@@ -233,12 +294,78 @@ def test_consumer_xfer_poll_reading_done_releases_handle():
 def test_consumer_xfer_poll_reading_unexpected_state_fails():
     data = _make_data(xfer_state="ERR")
     x = _started(data)
-    with pytest.raises(RuntimeError, match="EC NIXL READ failed"):
-        x.poll()
+    assert x.poll(time.monotonic()) == XferState.READ_FAILED
+    data.release_xfer_handle.assert_called_once_with(99)
+
+
+def test_consumer_xfer_poll_reading_exception_fails_gracefully():
+    data = _make_data()
+    data.check_xfer_state.side_effect = RuntimeError("nixl crash")
+    x = _started(data)
+    assert x.poll(time.monotonic()) == XferState.READ_FAILED
+
+
+def test_consumer_xfer_poll_timeout_quarantines_without_releasing():
+    data = _make_data(xfer_state="PROC")
+    x = _started(data)
+    assert x.poll(time.monotonic() + 9999) == XferState.QUARANTINED
+    data.release_xfer_handle.assert_not_called()
+    assert x.transfer_handle == 99
+
+
+# ── ConsumerXfer.poll — QUARANTINED ───────────────────────────────────────────
+
+
+def test_consumer_xfer_quarantined_proc_stays():
+    data = _make_data(xfer_state="PROC")
+    x = _started(data)
+    x.poll(time.monotonic() + 9999)  # → QUARANTINED
+    assert x.poll(time.monotonic()) == XferState.QUARANTINED
     data.release_xfer_handle.assert_not_called()
 
 
-# ── ConsumerXfer.release ────────────────────────────────────────────
+def test_consumer_xfer_quarantined_terminal_settles():
+    data = _make_data(xfer_state="PROC")
+    x = _started(data)
+    x.poll(time.monotonic() + 9999)  # → QUARANTINED
+    data.check_xfer_state.return_value = "DONE"
+    assert x.poll(time.monotonic()) == XferState.SETTLED
+    data.release_xfer_handle.assert_called_once_with(99)
+    assert x.transfer_handle is None
+
+
+def test_consumer_xfer_quarantined_exception_settles():
+    data = _make_data(xfer_state="PROC")
+    x = _started(data)
+    x.poll(time.monotonic() + 9999)
+    data.check_xfer_state.side_effect = RuntimeError("gone")
+    assert x.poll(time.monotonic()) == XferState.SETTLED
+
+
+def test_consumer_xfer_quarantined_timeout_evicts_blocks():
+    """Quarantine timeout should release handle and return READ_FAILED."""
+
+    data = _make_data(xfer_state="PROC")
+    x = _started(data)
+    # First poll transitions to QUARANTINED (deadline extended by 60s)
+    x.poll(time.monotonic() + 9999)
+    # Second poll with expired quarantine deadline should evict
+    expired_time = time.monotonic() + 9999 + _CONSUMER_QUARANTINE_TIMEOUT_S + 1
+    assert x.poll(expired_time) == XferState.READ_FAILED
+    data.release_xfer_handle.assert_called_once_with(99)
+    assert x.transfer_handle is None
+
+
+# ── ConsumerXfer.cancel / release ────────────────────────────────────────────
+
+
+def test_consumer_xfer_cancel_valid_in_waiting_ack():
+    _xfer().cancel()  # must not raise
+
+
+def test_consumer_xfer_cancel_raises_when_read_started():
+    with pytest.raises(AssertionError):
+        _started().cancel()
 
 
 def test_consumer_xfer_release_releases_handle():
@@ -279,7 +406,7 @@ def test_consumer_session_start_xfer_sends_req_with_session_id():
     import msgspec
 
     s = _make_consumer_session()
-    s.start_xfer("h1", [0, 1])
+    s.start_xfer("h1", [0, 1], deadline=time.monotonic() + 10)
     raw = s._zmq.send.call_args[0][0]
     req = msgspec.msgpack.decode(raw, type=XferReq)
     assert req.mm_hash == "h1"
@@ -291,7 +418,7 @@ def test_consumer_session_poll_done_goes_to_completed():
 
     data = _make_data(xfer_state="PROC")
     s = _make_consumer_session(data)
-    s.start_xfer("h1", [0, 1])
+    s.start_xfer("h1", [0, 1], deadline=time.monotonic() + 10)
 
     ack = XferAck(
         mm_hash="h1",
@@ -305,7 +432,7 @@ def test_consumer_session_poll_done_goes_to_completed():
     raw_ack = msgspec.msgpack.encode(ack)
 
     data.check_xfer_state.return_value = "DONE"
-    s.poll([raw_ack])
+    s.poll([raw_ack], time.monotonic())
 
     results = s.take_results()
     assert "h1" in results.completed
@@ -316,60 +443,67 @@ def test_consumer_session_poll_nack_goes_to_tombstoned():
     import msgspec
 
     s = _make_consumer_session()
-    s.start_xfer("h1", [0, 1])
+    s.start_xfer("h1", [0, 1], deadline=time.monotonic() + 10)
     nack = XferAck(mm_hash="h1", status=XferStatus.NACK_MISSING)
-    s.poll([msgspec.msgpack.encode(nack)])
+    s.poll([msgspec.msgpack.encode(nack)], time.monotonic())
     results = s.take_results()
     assert "h1" in results.tombstoned
     assert not results.completed
 
 
 def test_consumer_session_poll_not_ready_nack_goes_to_retryable():
-    """A not-ready NACK must leave the request waiting for the remote cache."""
+    """A not-ready NACK must not tombstone: tombstoning admits the request with
+    no embedding, which is fatal once the media has been rewritten away."""
     import msgspec
 
     s = _make_consumer_session()
-    s.start_xfer("h1", [0, 1])
+    s.start_xfer("h1", [0, 1], deadline=time.monotonic() + 10)
     nack = XferAck(mm_hash="h1", status=XferStatus.NACK_NOT_READY)
-    s.poll([msgspec.msgpack.encode(nack)])
+    s.poll([msgspec.msgpack.encode(nack)], time.monotonic())
     results = s.take_results()
     assert "h1" in results.retryable
     assert not results.tombstoned
     assert not results.completed
 
 
-def test_consumer_session_take_results_clears_state():
+def test_consumer_session_ack_timeout_reports_retry_once():
+    """A delayed producer ACK is retryable, and its result is drained once."""
     s = _make_consumer_session()
-    s.start_xfer("h1", [0, 1])
-    s.on_peer_down()
+    s.start_xfer("h1", [0, 1], deadline=time.monotonic() - 1)
+    s.poll([], time.monotonic())
     r1 = s.take_results()
     assert "h1" in r1.retryable
+    assert not r1.tombstoned
     r2 = s.take_results()
-    assert not r2.retryable
+    assert not r2.retryable  # cleared after first take
 
 
 def test_consumer_session_on_peer_down_cancels_waiting_ack():
     s = _make_consumer_session()
-    s.start_xfer("h1", [0, 1])
+    s.start_xfer("h1", [0, 1], deadline=time.monotonic() + 60)
     s.on_peer_down()
     results = s.take_results()
     assert "h1" in results.retryable
     assert not results.tombstoned
 
 
-def test_consumer_session_on_peer_down_leaves_posted_read_in_flight():
+def test_consumer_session_peer_down_read_settles_once_done():
+    """A READ in flight when its producer goes down must still settle."""
     import msgspec
 
     data = _make_data(xfer_state="PROC")
+    data.add_remote_peer.return_value = "agent-1"
     s = _make_consumer_session(data)
-    s.start_xfer("h1", [0, 1])
-    s.poll([msgspec.msgpack.encode(_ok_ack(session_id=s._session_id))])
-
+    s.start_xfer("h1", [0, 1], deadline=time.monotonic() + 10)
+    s.poll(
+        [msgspec.msgpack.encode(_ok_ack(session_id=s._session_id))], time.monotonic()
+    )
     s.on_peer_down()
-    assert not s.take_results().retryable
-    data.release_xfer_handle.assert_not_called()
+    assert "h1" in s.take_results().quarantined
 
+    (xfer,) = s.take_quarantined()
+    assert s.take_quarantined() == []
+    assert xfer.poll(time.monotonic()) == XferState.QUARANTINED
     data.check_xfer_state.return_value = "DONE"
-    s.poll([])
-    assert s.take_results().completed == {"h1"}
+    assert xfer.poll(time.monotonic()) == XferState.SETTLED
     data.release_xfer_handle.assert_called_once_with(99)

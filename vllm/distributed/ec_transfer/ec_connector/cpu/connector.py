@@ -120,6 +120,10 @@ class ECCPUConnector(ECConnectorBase):
             request, num_computed_tokens
         )
 
+    def take_unavailable_requests(self) -> set[str]:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.take_unavailable_requests()
+
     def requires_encoder_cache_readmission(
         self, request: "Request", input_id: int
     ) -> bool:

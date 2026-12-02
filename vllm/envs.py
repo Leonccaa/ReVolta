@@ -963,6 +963,8 @@ if TYPE_CHECKING:
     VLLM_DISABLE_REQUEST_ID_RANDOMIZATION: bool = False
     VLLM_NIXL_SIDE_CHANNEL_HOST: str = "localhost"
     VLLM_NIXL_SIDE_CHANNEL_PORT: int = 5600
+    VLLM_EC_SIDE_CHANNEL_HOST: str = ""
+    VLLM_EC_SIDE_CHANNEL_PORT: int = 0
     VLLM_MOONCAKE_BOOTSTRAP_PORT: int = 8998
     VLLM_MOONCAKE_STORE_TIER_LOG: bool = False
     VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO: float = 0.9
@@ -15149,6 +15151,32 @@ environment_variables: dict[str, Callable[[], Any]] = {
         category="configuration",
         declared_default="5600",
         effective_default="5600",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "VLLM_EC_SIDE_CHANNEL_HOST": env_var(
+        lambda: os.getenv("VLLM_EC_SIDE_CHANNEL_HOST", ""),
+        description=(
+            "Optional address override for the encoder cache control plane. "
+            "An empty value uses the local address selected by vLLM."
+        ),
+        category="configuration",
+        declared_default="''",
+        effective_default="''",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "VLLM_EC_SIDE_CHANNEL_PORT": env_var(
+        lambda: int(os.getenv("VLLM_EC_SIDE_CHANNEL_PORT", "0")),
+        description=(
+            "Encoder cache control base port plus the data-parallel index. "
+            "Zero requests an OS-assigned port."
+        ),
+        category="configuration",
+        declared_default="0",
+        effective_default="0",
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=True,

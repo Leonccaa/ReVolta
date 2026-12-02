@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import time
 import uuid
+
+import pytest
+import torch
 
 import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
 from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
@@ -8,6 +12,11 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
     ECSharedRegion,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import ECCPUScheduler
+from vllm.multimodal.inputs import (
+    MultiModalFieldElem,
+    MultiModalKwargsItem,
+    MultiModalSharedField,
+)
 
 _N, _BS, _HID, _ES = 16, 64, 32, 2
 
@@ -18,10 +27,12 @@ class _Pos:
 
 
 class _Feature:
-    def __init__(self, mm_hash, length=1):
+    def __init__(self, mm_hash, length=1, data=None):
         self.mm_hash = mm_hash
         self.identifier = mm_hash
         self.mm_position = _Pos(0, length)
+        self.data = data
+        self.modality = "image"
 
 
 class _Request:
@@ -35,7 +46,9 @@ class _FakeResults:
     def __init__(self):
         self.completed = set()
         self.tombstoned = set()
+        self.quarantined = set()
         self.retryable = set()
+        self.settled = []
 
 
 class _FakeSession:
@@ -45,10 +58,10 @@ class _FakeSession:
         self.started = []
         self._results = _FakeResults()
 
-    def start_xfer(self, mm_hash, block_indices):
+    def start_xfer(self, mm_hash, block_indices, deadline):
         self.started.append(mm_hash)
 
-    def poll(self, messages):
+    def poll(self, messages, now):
         pass
 
     def take_results(self):
@@ -168,13 +181,17 @@ def test_cancelled_request_read_completes_without_another_admit(monkeypatch):
     scheduler.shutdown()
 
 
-def test_no_params_is_ready(monkeypatch):
+@pytest.mark.parametrize("params", [None, {"x": 123}])
+def test_no_remote_announcement_is_ready(monkeypatch, params):
     s = _consumer_sched(monkeypatch)
-    assert s.ensure_cache_available(_Request([_Feature("x")], params=None), 0) is True
+    assert s.ensure_cache_available(_Request([_Feature("x")], params=params), 0)
+    assert s.take_unavailable_requests() == set()
     s.shutdown()
 
 
-def test_tombstoned_read_discards_and_blocks_retry(monkeypatch):
+@pytest.mark.parametrize("payload", [None, "pixels", "embeds", "shm"])
+def test_failed_read_falls_back_only_with_local_input(monkeypatch, payload):
+    """A remote miss is fatal only when local model input is unavailable."""
     s = _consumer_sched(monkeypatch)
     fake = _FakeSession()
 
@@ -185,34 +202,102 @@ def test_tombstoned_read_discards_and_blocks_retry(monkeypatch):
         return True
 
     monkeypatch.setattr(s, "_start_xfer", _fake_start)
-    req = _Request([_Feature("h1", 1)], params=_params("h1", 1))
+    fields = {
+        "pixels": {"pixel_values": torch.ones(1, 3)},
+        "embeds": {"image_embeds": torch.ones(1, _HID)},
+        "shm": {"address": 123, "monotonic_id": 1},
+    }
+    data = (
+        MultiModalKwargsItem(
+            {
+                key: MultiModalFieldElem(value, MultiModalSharedField(batch_size=1))
+                for key, value in fields[payload].items()
+            }
+        )
+        if payload is not None
+        else None
+    )
+    req = _Request([_Feature("h1", 1, data)], params=_params("h1", 1))
 
     # Step 1: start the read.
     assert s.ensure_cache_available(req, 0) is False
     s.build_connector_meta(scheduler_output=None)
 
-    # Producer rejected the read -> tombstoned.
     fake._results.tombstoned.add("h1")
     s._sessions[("h", 1)] = fake
 
-    # Step 2: poll discards the entry and records a tombstone; the tombstone
-    # is consumed by admit so the request proceeds to local compute.
-    assert s.ensure_cache_available(req, 0) is True
+    can_fallback = payload in ("pixels", "embeds", "shm")
+    assert s.ensure_cache_available(req, 0) is can_fallback
     assert s._cache.get("h1") is None
     assert "h1" not in s._in_flight
-    s.build_connector_meta(scheduler_output=None)
+    assert s.take_unavailable_requests() == (set() if can_fallback else {"r1"})
+    # Drained by the read, so the scheduler cannot abort it twice.
+    assert s.take_unavailable_requests() == set()
+    if can_fallback:
+        # A later scheduling step must not retry the failed remote source.
+        s.build_connector_meta(scheduler_output=None)
+        assert s.ensure_cache_available(req, 0)
+        assert fake.started == ["h1"]
+    s.shutdown()
 
-    # Step 3: tombstone was consumed, so a fresh transfer starts again.
-    assert s.ensure_cache_available(req, 0) is False
-    assert "h1" in s._in_flight
+
+@pytest.mark.parametrize("retry", [False, True], ids=["in-flight", "retryable"])
+def test_remote_wait_budget_survives_retries_and_long_steps(monkeypatch, retry):
+    """Neither retries nor delayed scheduling may restart the request budget."""
+    s = _consumer_sched(monkeypatch)
+    fake = _FakeSession()
+    s._sessions[("h", 1)] = fake
+
+    def start(mm_hash, info, size):
+        assert s._cache.alloc(mm_hash, 1) is not None
+        fake.started.append(mm_hash)
+        return True
+
+    monkeypatch.setattr(s, "_start_xfer", start)
+    now = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    req = _Request([_Feature("h1")], params=_params("h1", 1))
+    assert not s.ensure_cache_available(req, 0)
+    for elapsed in (20, 40, 121):
+        now[0] = 1000.0 + elapsed
+        if retry:
+            fake._results.retryable.add("h1")
+        s.build_connector_meta(scheduler_output=None)
+        assert not s.ensure_cache_available(req, 0)
+        assert s.take_unavailable_requests() == ({"r1"} if elapsed > 60 else set())
+    assert len(fake.started) == (3 if retry else 1)
+    s.shutdown()
+
+
+@pytest.mark.parametrize("announced", [False, True])
+def test_flash_next_consumer_fails_without_encoding(monkeypatch, announced):
+    s = _consumer_sched(monkeypatch)
+    s._requires_remote = True
+    data = MultiModalKwargsItem(
+        {
+            "pixel_values": MultiModalFieldElem(
+                torch.ones(1, 3), MultiModalSharedField(batch_size=1)
+            )
+        }
+    )
+    feature = _Feature("h1", data=data)
+    params = _params("h1", 1) if announced else None
+    if announced:
+        s._tombstones.add("h1")
+    req = _Request([feature], params=params)
+
+    assert not s.ensure_cache_available(req, 0)
+    assert s.take_unavailable_requests() == {"r1"}
+    assert s._deferred_since == {}
     s.shutdown()
 
 
 def test_retryable_read_re_requests_without_admitting(monkeypatch):
     """A not-ready NACK defers the request and re-requests the read.
 
-    The announced CPU entry still exists and will be ready after the worker
-    confirms its save.
+    Unlike a tombstone it never admits the request, because an admitted request
+    whose media was rewritten away upstream has no embedding and no way to
+    recompute one.
     """
     s = _consumer_sched(monkeypatch)
     fake = _FakeSession()
@@ -242,28 +327,47 @@ def test_retryable_read_re_requests_without_admitting(monkeypatch):
     s.shutdown()
 
 
-def test_size_mismatch_skips_transfer(monkeypatch):
+@pytest.mark.parametrize(
+    "size_fields",
+    [{"size_bytes": 999}, {"size_bytes": None}, {"size_bytes": "big"}, {}],
+    ids=["mismatch", "null-size", "text-size", "no-size"],
+)
+def test_invalid_remote_size_fails_the_request(monkeypatch, size_fields):
+    """Invalid remote sizes fail the request without raising in the scheduler."""
     s = _consumer_sched(monkeypatch)
-    # Advertised size disagrees with pos.length * hidden_dim * element_size.
-    bad = {"h1": {"peer_host": "h", "peer_port": 1, "size_bytes": 999}}
-    req = _Request([_Feature("h1", 1)], params=bad)
-    assert s.ensure_cache_available(req, 0) is True
+    announced = {"peer_host": "h", "peer_port": 1, **size_fields}
+    req = _Request([_Feature("h1", 1)], params={"h1": announced})
+    assert s.ensure_cache_available(req, 0) is False
+    assert s.take_unavailable_requests() == {"r1"}
     assert "h1" not in s._in_flight
     assert s._cache.get("h1") is None
     s.shutdown()
 
 
-def test_metadata_only_entry_admits_without_transfer(monkeypatch):
-    # A producer that reported placeholder metadata but had no cache entry
-    # to transfer omits peer_host/peer_port/size_bytes entirely; the consumer
-    # must fall back to local compute rather than treating that as a size
-    # mismatch.
+def test_deferral_budget_is_per_request(monkeypatch):
+    """Shared hashes have independent wait budgets and cancellation cleanup."""
     s = _consumer_sched(monkeypatch)
-    metadata_only = {"h1": {"image_grid_thw": [1, 2, 3]}}
-    req = _Request([_Feature("h1", 1)], params=metadata_only)
-    assert s.ensure_cache_available(req, 0) is True
+    monkeypatch.setattr(s._cache, "alloc", lambda key, n: None)
+    params = _params("h1", 1)
+    old = _Request([_Feature("h1", 1)], params=params, req_id="old")
+    new = _Request([_Feature("h1", 1)], params=params, req_id="new")
+
+    now = [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    assert s.ensure_cache_available(old, 0) is False
+    now[0] += sched_mod._ADMIT_DEFER_TIMEOUT_S - 1
+    assert s.ensure_cache_available(new, 0) is False
+    assert s.take_unavailable_requests() == set()
+
+    now[0] += 2
+    # `old` is now past its budget; `new` is not.
+    assert s.ensure_cache_available(new, 0) is False
+    assert s.take_unavailable_requests() == set()
+    assert s.request_finished(new) == (False, None)
+    assert set(s._deferred_since) == {("old", "h1")}
+    assert s.ensure_cache_available(old, 0) is False
+    assert s.take_unavailable_requests() == {"old"}
     assert "h1" not in s._in_flight
-    assert s._cache.get("h1") is None
     s.shutdown()
 
 
@@ -289,24 +393,11 @@ def test_pending_local_save_does_not_reallocate(monkeypatch):
         return real_alloc(key, n)
 
     monkeypatch.setattr(s._cache, "alloc", _spy_alloc)
-    # The local save keeps its reservation and the consumer can encode.
-    assert s.ensure_cache_available(req, 0) is True
+    # Admission waits for the local save without allocating another entry.
+    assert s.ensure_cache_available(req, 0) is False
     assert calls == []
     assert s._cache.get("h1") is entry
     assert not entry.ready
-    s.shutdown()
-
-
-def test_alloc_failure_falls_back_to_local(monkeypatch):
-    s = _consumer_sched(monkeypatch)
-
-    # Force the cache to reject the allocation.
-    monkeypatch.setattr(s._cache, "alloc", lambda key, n: None)
-    req = _Request([_Feature("h1", 1)], params=_params("h1", 1))
-
-    # _start_xfer returns False -> request admitted for local recompute.
-    assert s.ensure_cache_available(req, 0) is True
-    assert "h1" not in s._in_flight
     s.shutdown()
 
 
@@ -361,4 +452,50 @@ def test_in_flight_hash_defers_without_second_transfer(monkeypatch):
 
     assert s.ensure_cache_available(req, 0) is False
     assert started == []
+    s.shutdown()
+
+
+def test_peer_down_frees_blocks_once_the_read_settles(monkeypatch):
+    """Blocks of a READ in flight when its producer goes down are freed only
+    after the READ settles, and not lost with the closed session."""
+    from unittest.mock import MagicMock
+
+    from vllm.distributed.ec_transfer.ec_connector.cpu.session import ConsumerXfer
+
+    s = _consumer_sched(monkeypatch)
+    assert s._cache.alloc("h1", 2) is not None
+    data = MagicMock()
+    data.check_xfer_state.return_value = "PROC"
+    xfer = ConsumerXfer(
+        mm_hash="h1",
+        block_indices=[0, 1],
+        addr=("h", 1),
+        deadline=time.monotonic() + 60,
+        data=data,
+        consumer_session_id="sess",
+    )
+    xfer.transfer_handle = 7
+
+    class _DownSession(_FakeSession):
+        def on_peer_down(self):
+            xfer.quarantine(time.monotonic())
+            self._results.quarantined.add("h1")
+
+        def take_quarantined(self):
+            return [xfer]
+
+    s._sessions[("h", 1)] = _DownSession()
+    s._in_flight.add("h1")
+    s._on_peer_down(("h", 1))
+    assert ("h", 1) not in s._sessions
+
+    assert s.has_pending_push_work()
+    s.build_connector_meta(scheduler_output=None)
+    assert s._cache.get("h1") is not None  # still being written
+
+    data.check_xfer_state.return_value = "DONE"
+    s.build_connector_meta(scheduler_output=None)
+    assert s._cache.get("h1") is None
+    assert s._orphaned_xfers == []
+    assert not s.has_pending_push_work()
     s.shutdown()

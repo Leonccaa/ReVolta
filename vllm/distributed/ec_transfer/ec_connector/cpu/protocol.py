@@ -26,6 +26,7 @@ class XferStatus(enum.IntEnum):
     NACK_MISSING = 1  # producer no longer holds the encoding
     NACK_INCOMPAT = 2  # peer-compatibility hash mismatch
     NACK_VERSION = 3  # connector wire-version mismatch
+    NACK_INTERNAL = 4  # producer hit an unexpected error
     NACK_NOT_READY = 5  # announced, but its GPU->mmap save has not landed yet
 
 
@@ -61,8 +62,8 @@ class XferAck(  # type: ignore[call-arg]
 
     On status == OK: producer has pinned source blocks and returns their
     indices plus fresh NIXL metadata for the consumer to register and READ.
-    For NACK_NOT_READY the consumer requests the encoding again in a later
-    step. Other NACKs are cache misses.
+    On any NACK_* the optional fields are empty. NACK_NOT_READY permits another
+    attempt. Other NACKs mark the remote encoding unavailable.
     """
 
     mm_hash: str

@@ -995,6 +995,15 @@ class HfRenderer(BaseRenderer[HfTokenizer]):
             ),
         )
 
+    def _resolve_content_format(self, params: ChatParams) -> ChatTemplateContentFormat:
+        return resolve_chat_template_content_format(
+            chat_template=params.chat_template,
+            tools=params.chat_template_kwargs.get("tools"),
+            given_format=params.chat_template_content_format,
+            tokenizer=self.get_tokenizer(),
+            model_config=self.model_config,
+        )
+
     def render_messages(
         self,
         messages: list[ChatCompletionMessageParam],
@@ -1010,13 +1019,7 @@ class HfRenderer(BaseRenderer[HfTokenizer]):
             )
 
         messages = self._prepare_developer_messages(messages, params)
-        content_format = resolve_chat_template_content_format(
-            chat_template=params.chat_template,
-            tools=params.chat_template_kwargs.get("tools"),
-            given_format=params.chat_template_content_format,
-            tokenizer=tokenizer,
-            model_config=model_config,
-        )
+        content_format = self._resolve_content_format(params)
         conversation, mm_data, mm_uuids = parse_chat_messages(
             messages,
             model_config,
@@ -1124,13 +1127,7 @@ class HfRenderer(BaseRenderer[HfTokenizer]):
             )
 
         messages = self._prepare_developer_messages(messages, params)
-        content_format = resolve_chat_template_content_format(
-            chat_template=params.chat_template,
-            tools=params.chat_template_kwargs.get("tools"),
-            given_format=params.chat_template_content_format,
-            tokenizer=tokenizer,
-            model_config=model_config,
-        )
+        content_format = self._resolve_content_format(params)
         conversation, mm_data, mm_uuids = await parse_chat_messages_async(
             messages,
             model_config,

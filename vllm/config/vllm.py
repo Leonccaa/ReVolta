@@ -1963,6 +1963,7 @@ class VllmConfig:
             apply_revolta_profile,
             frontend_interconnect_mode,
             has_nvfp4_weights,
+            is_hy4_flash,
             is_nvlink_auto_profile,
             local_tp4_device_ids,
         )
@@ -1974,6 +1975,7 @@ class VllmConfig:
             or self.parallel_config.enable_dbo
         )
         revolta_profile_enabled = False
+        qwen_qsa_profile = False
         interconnect_mode: InterconnectMode = "pex_p2p"
         if not self.is_speculative_draft:
             device_ids = local_tp4_device_ids(self.parallel_config)
@@ -1990,11 +1992,12 @@ class VllmConfig:
                 allow_shared_expert_overlap=allow_shared_expert_overlap,
                 hybrid_serving=revolta_hybrid_serving,
             )
-            apply_revolta_kernel_profile(
-                self.kernel_config, enabled=revolta_profile_enabled
+            qwen_qsa_profile = revolta_profile_enabled and not is_hy4_flash(
+                self.model_config
             )
+            apply_revolta_kernel_profile(self.kernel_config, enabled=qwen_qsa_profile)
         nvlink_profile = (
-            revolta_profile_enabled
+            qwen_qsa_profile
             and self.speculative_config is not None
             and self.speculative_config.method in ("mtp", "dflash")
             and is_nvlink_auto_profile(self.model_config, interconnect_mode)
@@ -2058,7 +2061,7 @@ class VllmConfig:
                 "activations and recurrent states retain their precision.",
                 self.cache_config.cache_dtype,
             )
-        if revolta_profile_enabled:
+        if qwen_qsa_profile:
             # The graph reserve depends on the resolved KV dtype and draft schedule.
             apply_revolta_profile(
                 self.model_config,
@@ -2325,7 +2328,7 @@ class VllmConfig:
         config_values: dict[str, dict[str, Any]] = {}
         if not self.is_speculative_draft:
             config_values["sm70_qsa_paged_int8_h12"] = apply_revolta_int8_qsa_profile(
-                self, enabled=revolta_profile_enabled
+                self, enabled=qwen_qsa_profile
             )
         if nvlink_profile:
             config_values.update(apply_revolta_nvlink_kernel_profile(self))
@@ -2335,7 +2338,7 @@ class VllmConfig:
             }
         if self.kernel_config.sm70_qsa_paged_fp16_h6 is None:
             self.kernel_config.sm70_qsa_paged_fp16_h6 = (
-                revolta_profile_enabled
+                qwen_qsa_profile
                 and self.scheduler_config.async_scheduling
                 and self.speculative_config is not None
                 and self.speculative_config.method == "mtp"
@@ -3482,7 +3485,7 @@ class VllmConfig:
         # Resolve kv_offloading-derived connector name into kv_transfer_config
         # before the HMA check below, which inspects the connector class.
         self._post_init_kv_transfer_config()
-        wide_verify = revolta_profile_enabled and apply_awq_mtp_wide_verify_defaults(
+        wide_verify = qwen_qsa_profile and apply_awq_mtp_wide_verify_defaults(
             self, _participating_cuda_device_ids(self)
         )
         if self.kernel_config.sm70_gdn_input_v154 is None:

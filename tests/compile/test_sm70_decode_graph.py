@@ -455,3 +455,170 @@ def test_shared_capture_context_reaches_target_and_draft(
     assert phases == [False, False] + [True] * (3 if extra_warmup else 2)
     assert queried_devices == ([1] if compile_graph else [])
     assert not is_sm70_decode_graph_compiling()
+
+
+@pytest.mark.parametrize("hc_sp", [False, True])
+def test_v2_capture_compilation_time_includes_specialized_models(monkeypatch, hc_sp):
+    from contextlib import nullcontext
+
+    from vllm.compilation import monitor
+    from vllm.config.compilation import CompilationMode, CUDAGraphMode
+    from vllm.models.qwen4_exp.nvidia import model as target_module
+    from vllm.models.qwen4_exp.nvidia import mtp as draft_module
+    from vllm.v1.executor.abstract import Executor
+    from vllm.v1.worker import gpu_worker
+    from vllm.v1.worker.gpu import cudagraph_utils as cg
+    from vllm.v1.worker.worker_base import CompilationTimes
+
+    set_lazy_env(monkeypatch, "VLLM_SM70_QWEN38_DUAL_COMPILE", "1")
+    set_lazy_env(monkeypatch, "VLLM_SM70_FLASH_V100_0DOT3_COMPILE_GRAPH", "0")
+    config = VllmConfig()
+    compilation = config.compilation_config
+    compilation.mode = CompilationMode.VLLM_COMPILE
+    compilation.cudagraph_mode = CUDAGraphMode.FULL_AND_PIECEWISE
+    compilation.cudagraph_capture_sizes = [6, 48]
+    compilation.compile_sizes = []
+    compilation.compilation_time = 10.0
+    compilation.encoder_compilation_time = 7.0
+    config.scheduler_config.max_num_batched_tokens = 8192
+    config.scheduler_config.max_num_seqs = 8
+
+    def make_view(*, target_model, vllm_config):
+        return SimpleNamespace(vllm_config=vllm_config)
+
+    monkeypatch.setattr(target_module, "_Qwen4ExpDecodeGraphModel", make_view)
+    monkeypatch.setattr(target_module, "_Qwen4ExpHcSpModel", make_view)
+    monkeypatch.setattr(draft_module, "_Qwen4ExpMTPDecodeGraphModel", make_view)
+    monkeypatch.setattr(
+        target_module, "set_current_vllm_config", lambda c: nullcontext()
+    )
+    monkeypatch.setattr(
+        draft_module, "set_current_vllm_config", lambda c: nullcontext()
+    )
+    target = target_module.Qwen4ExpForCausalLM.__new__(
+        target_module.Qwen4ExpForCausalLM
+    )
+    torch.nn.Module.__init__(target)
+    target.vllm_config = config
+    target.scheduler_config = config.scheduler_config
+    target.model = torch.nn.Identity()
+    target._sm70_decode_graph_model = None
+    draft = draft_module.Qwen4ExpMTP.__new__(draft_module.Qwen4ExpMTP)
+    torch.nn.Module.__init__(draft)
+    draft.vllm_config = config
+    draft.model = torch.nn.Identity()
+    draft._sm70_decode_graph_model = None
+    # Exercise the multimodal wrapper's delegation, too.
+    wrapped = target_module.Qwen4ExpForConditionalGeneration.__new__(
+        target_module.Qwen4ExpForConditionalGeneration
+    )
+    torch.nn.Module.__init__(wrapped)
+    wrapped.language_model = target
+
+    starts = []
+    entries = []
+
+    def compile_view(view, seconds):
+        starts.append(view.vllm_config.compilation_config.compilation_time)
+        with monkeypatch.context() as m:
+            clock = iter((0.0, seconds))
+            m.setattr(monitor.time, "perf_counter", lambda: next(clock))
+            with monitor.monitor_torch_compile(view.vllm_config):
+                pass
+
+    if hc_sp:
+        wrapped.prepare_hc_sp_model()
+        compile_view(target._hc_sp_model, 4.0)
+
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    monkeypatch.setattr(cg, "graph_capture", lambda **kwargs: nullcontext())
+    monkeypatch.setattr(cg, "is_global_first_rank", lambda: False)
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", object)
+    monkeypatch.setattr(torch.cuda, "graph", lambda *args, **kwargs: nullcontext())
+    monkeypatch.setattr(
+        cg,
+        "get_offloader",
+        lambda: SimpleNamespace(
+            sync_prev_onload=lambda: None, join_after_forward=lambda: None
+        ),
+    )
+
+    def capture_one(owner, seconds):
+        owner.prepare_sm70_decode_graph_model()
+        manager = object.__new__(cg.CudaGraphManager)
+        manager.device = torch.device("cpu")
+        manager.pool = None
+        manager.capture_context = SimpleNamespace(stream=None)
+        manager.graphs = {}
+        # MTP5 at C8 uses 8 * (1 + 5) tokens for verification.
+        manager._capture_descs = {
+            mode: [cg.BatchExecutionDescriptor(cg_mode=mode, num_tokens=48, num_reqs=8)]
+            for mode in (CUDAGraphMode.PIECEWISE, CUDAGraphMode.FULL)
+        }
+        compiled = False
+
+        def create_forward(desc):
+            def forward(mode):
+                nonlocal compiled
+                if is_sm70_decode_graph_compiling() and not compiled:
+                    entries.append((desc.cg_mode, desc.num_tokens, mode))
+                    compile_view(owner._sm70_decode_graph_model, seconds)
+                    compiled = True
+
+            return forward, (None, None)
+
+        manager.capture(create_forward)
+
+    def capture():
+        capture_one(target, 2.0)
+        capture_one(draft, 3.0)
+        return 0
+
+    runner = SimpleNamespace(
+        model=wrapped,
+        speculator=SimpleNamespace(model=draft),
+        lora_config=None,
+        _dummy_run=lambda *args, **kwargs: None,
+        maybe_remove_all_loras=lambda cfg: None,
+        capture_model=capture,
+    )
+    worker = SimpleNamespace(
+        vllm_config=config,
+        compilation_config=compilation,
+        model_runner=runner,
+        model_config=SimpleNamespace(enforce_eager=False, seed=0),
+        cache_config=SimpleNamespace(kv_cache_memory_bytes=1),
+        use_v2_model_runner=True,
+        execute_model=None,
+        sample_tokens=None,
+        _warmup_multimodal_rotary=lambda: None,
+        _freeze_gc_after_warmup=lambda: None,
+    )
+    monkeypatch.setattr(gpu_worker, "kernel_warmup", lambda w: None)
+    monkeypatch.setattr(gpu_worker, "warmup_kernels", lambda *args: None)
+    monkeypatch.setattr(gpu_worker, "set_random_seed", lambda seed: None)
+    from vllm.triton_utils import jit_monitor
+
+    monkeypatch.setattr(jit_monitor, "activate", lambda: None)
+    result = gpu_worker.Worker.compile_or_warm_up_model(worker)
+    assert result.language_model == 15.0 + (4.0 if hc_sp else 0.0)
+    assert result.encoder == 7.0
+    assert starts == [0.0] * (3 if hc_sp else 2)
+    assert entries == [(CUDAGraphMode.FULL, 48, CUDAGraphMode.NONE)] * 2
+    for owner in (target, draft):
+        view_config = owner._sm70_decode_graph_model.vllm_config.compilation_config
+        ranges = view_config.get_compile_ranges()
+        assert [(r.start, r.end) for r in ranges] == [(1, 48)]
+
+    executor = SimpleNamespace(vllm_config=VllmConfig())
+    executor.collective_rpc = lambda method, **kwargs: (
+        [result, CompilationTimes(language_model=12.0, encoder=9.0)]
+        if method == "compile_or_warm_up_model"
+        else None
+    )
+    Executor.initialize_from_config(executor, [])
+    assert (
+        executor.vllm_config.compilation_config.compilation_time
+        == result.language_model
+    )
+    assert executor.vllm_config.compilation_config.encoder_compilation_time == 9.0

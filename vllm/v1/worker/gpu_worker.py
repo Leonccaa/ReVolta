@@ -1029,8 +1029,21 @@ class Worker(WorkerBase):
         activate_triton_jit_monitor()
         self._freeze_gc_after_warmup()
 
+        language_model_time = self.compilation_config.compilation_time
+        if self.use_v2_model_runner:
+            models = [self.model_runner.model]
+            speculator = self.model_runner.speculator  # type: ignore[attr-defined]
+            if speculator is not None:
+                models.append(speculator.model)
+            for model in models:
+                get_specialized_time = getattr(
+                    model, "get_specialized_compilation_time", None
+                )
+                if get_specialized_time is not None:
+                    language_model_time += get_specialized_time()
+
         return CompilationTimes(
-            language_model=self.compilation_config.compilation_time,
+            language_model=language_model_time,
             encoder=self.compilation_config.encoder_compilation_time,
         )
 

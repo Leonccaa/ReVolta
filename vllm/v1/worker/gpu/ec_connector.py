@@ -61,6 +61,9 @@ class ActiveECConnector(ECConnector):
         ec_connector = self.ec_connector
         ec_connector.bind_connector_metadata(scheduler_output.ec_connector_metadata)
 
+        if self.save_new_caches:
+            ec_connector.start_save_caches(encoder_cache=self.encoder_cache)
+
         if ec_connector.is_consumer:
             ec_connector.start_load_caches(self.encoder_cache)
 

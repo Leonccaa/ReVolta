@@ -50,6 +50,7 @@ def test_basic_allocate_and_reuse():
     cache.free_encoder_input(req, 0)
 
     assert not cache.cached["imgA"]
+    assert cache.get_cached_num_encoder_embeds(req, 0) == 4
     assert "imgA" in cache.freeable
     assert cache.num_freeable_slots == 10
     assert cache.num_free_slots == 6
@@ -108,6 +109,7 @@ def test_eviction_when_cache_is_full():
 
     # 'x' should have been evicted.
     assert "x" not in manager.cached
+    assert manager.get_cached_num_encoder_embeds(req1, 0) is None
     assert "x" in manager.get_freed_mm_hashes()
 
 
@@ -295,6 +297,7 @@ def test_reset_clears_all_state():
     manager.reset()
 
     assert len(manager.cached) == 0
+    assert manager.get_cached_num_encoder_embeds(req3, 0) is None
     assert len(manager.freeable) == 0
     assert len(manager.freed) == 0
     assert manager.num_free_slots == 20

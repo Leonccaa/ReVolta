@@ -7,6 +7,7 @@ Owns the mmap region and the embedding cache, and handles the producer
 for the ECCPUConnector.
 """
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -24,6 +25,7 @@ from vllm.logger import init_logger
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.multimodal.inputs import MultiModalFeatureSpec
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.outputs import ECConnectorOutput
     from vllm.v1.request import Request
@@ -35,6 +37,7 @@ class ECCPUScheduler:
     """Scheduler delegate for the ECCPUConnector."""
 
     def __init__(self, vllm_config: "VllmConfig") -> None:
+        self._encoder_cache_query: Callable[[Request, int], int | None] | None = None
         ec_config = vllm_config.ec_transfer_config
         assert ec_config is not None
         self._is_producer: bool = ec_config.is_ec_producer
@@ -46,6 +49,7 @@ class ECCPUScheduler:
 
         # mm_hash → block IDs allocated this step for GPU→mmap saves.
         self._pending_saves: dict[str, list[int]] = {}
+        self._republish_candidates: dict[Request, list[int]] = {}
         # mm_hash → (transfer_id, block IDs) to load from mmap→GPU this step.
         self._pending_loads: dict[str, tuple[int, list[int]]] = {}
 
@@ -171,9 +175,45 @@ class ECCPUScheduler:
         entry = self._cache.get(identifier)
         return entry is not None and entry.ready
 
+    def bind_encoder_cache_query(
+        self, query: Callable[["Request", int], int | None]
+    ) -> None:
+        self._encoder_cache_query = query
+
+    @staticmethod
+    def _remote_announcement(
+        params: dict[str, Any], identifier: str
+    ) -> dict[str, Any] | None:
+        info = params.get(identifier)
+        return info if info and "peer_host" in info else None
+
+    def requires_encoder_cache_readmission(
+        self, request: "Request", input_id: int
+    ) -> bool:
+        identifier = request.mm_features[input_id].identifier
+        return (
+            self._nixl_enabled
+            and self._is_consumer
+            and self._remote_announcement(request.ec_transfer_params or {}, identifier)
+            is not None
+            and not self.has_cache_item(identifier)
+        )
+
     def ensure_cache_available(
         self, request: "Request", num_computed_tokens: int
     ) -> bool:
+        if self._is_producer and self._encoder_cache_query is not None:
+            candidates = [
+                i
+                for i, feature in enumerate(request.mm_features)
+                if feature.mm_position.offset + feature.mm_position.length
+                > num_computed_tokens
+                and self._encoder_cache_query(request, i)
+                == feature.mm_position.get_num_embeds()
+            ]
+            if candidates:
+                self._republish_candidates[request] = candidates
+
         if not self._nixl_enabled:
             return True  # CPU offload never blocks.
         first = self._first_in_batch
@@ -194,13 +234,11 @@ class ECCPUScheduler:
         NIXL READ is still in flight (or was just started this step) defers
         the request, which the scheduler re-presents on a later step.
         """
-        params: dict[str, dict[str, Any]] = (
-            getattr(request, "ec_transfer_params", None) or {}
-        )
+        params = request.ec_transfer_params or {}
         if not params:
             return True
         pending = False
-        for feature in request.mm_features:
+        for input_id, feature in enumerate(request.mm_features):
             pos = feature.mm_position
             if pos.offset + pos.length <= num_computed_tokens:
                 continue
@@ -209,6 +247,13 @@ class ECCPUScheduler:
             if entry is not None and entry.ready:
                 # Local hit: upstream's update_state_after_alloc pins and
                 # loads it through the same path as a natively cached entry.
+                continue
+            info = self._remote_announcement(params, mm_hash)
+            if (
+                info is not None
+                and self._encoder_cache_query is not None
+                and self._encoder_cache_query(request, input_id) == pos.get_num_embeds()
+            ):
                 continue
             if mm_hash in self._in_flight:
                 pending = True
@@ -222,11 +267,7 @@ class ECCPUScheduler:
             if entry is not None:
                 # In ec_both, a local worker may still be saving this entry.
                 continue
-            info = params.get(mm_hash)
-            # Absent entirely, or present with only placeholder metadata (no
-            # cache entry existed on the producer side at request_finished
-            # time): nothing to fetch, fall back to local compute.
-            if not info or "peer_host" not in info:
+            if info is None:
                 continue
             expected = pos.length * self._hidden_dim * self._element_size
             if int(info.get("size_bytes", -1)) != expected:
@@ -332,15 +373,17 @@ class ECCPUScheduler:
         """
         self._step_completed.clear()
 
-    def update_state_after_alloc(self, request: "Request", index: int) -> None:
-        feature = request.mm_features[index]
+    def _prepare_save(self, feature: "MultiModalFeatureSpec") -> None:
         mm_hash = feature.identifier
-
         if self._is_producer and self._cache.get(mm_hash) is None:
             entry = self._cache.alloc(mm_hash, feature.mm_position.length)
             if entry is not None:
                 self._pending_saves[mm_hash] = list(entry.block_ids)
 
+    def update_state_after_alloc(self, request: "Request", index: int) -> None:
+        feature = request.mm_features[index]
+        self._prepare_save(feature)
+        mm_hash = feature.identifier
         if self._is_consumer and mm_hash not in self._pending_loads:
             entry = self._cache.get(mm_hash)
             if entry is not None and entry.ready:
@@ -350,11 +393,37 @@ class ECCPUScheduler:
                 self._pending_loads[mm_hash] = (transfer_id, list(entry.block_ids))
                 self._load_acks[transfer_id] = (mm_hash, self._expected_load_reports)
 
+    def _prepare_republishes(self, scheduler_output: "SchedulerOutput") -> None:
+        freed_hashes = set(scheduler_output.free_encoder_mm_hashes)
+        for request, candidates in self._republish_candidates.items():
+            num_tokens = scheduler_output.num_scheduled_tokens.get(request.request_id)
+            if not num_tokens:
+                continue
+            # The scheduler advances the token cursor after building metadata.
+            start = request.num_computed_tokens
+            end = start + num_tokens
+            for i in candidates:
+                feature = request.mm_features[i]
+                if feature.identifier in freed_hashes:
+                    continue
+                pos = feature.mm_position
+                first = max(0, start - pos.offset)
+                last = min(pos.length, end - pos.offset)
+                if first >= last:
+                    continue
+                embed_start, embed_end = pos.get_embeds_indices_in_range(first, last)
+                if embed_start < embed_end:
+                    self._prepare_save(feature)
+
     def build_connector_meta(
         self, scheduler_output: "SchedulerOutput"
     ) -> ECCPUConnectorMetadata:
         meta = ECCPUConnectorMetadata()
         if self._is_producer:
+            # CPU loads are already pinned, so republishing cannot evict them.
+            if self._republish_candidates:
+                self._prepare_republishes(scheduler_output)
+                self._republish_candidates.clear()
             if self._nixl_enabled and self._producer_session is not None:
                 self._producer_session.poll_step()
             meta.saves = self._pending_saves
@@ -463,6 +532,7 @@ class ECCPUScheduler:
 
     def shutdown(self) -> None:
         self._pending_saves.clear()
+        self._republish_candidates.clear()
         self._pending_loads.clear()
         self._load_acks.clear()
 

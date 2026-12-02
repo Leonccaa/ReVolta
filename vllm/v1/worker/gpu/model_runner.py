@@ -71,7 +71,11 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     UniformTypeKVCacheSpecs,
 )
-from vllm.v1.outputs import DraftTokenIds, ModelRunnerOutput
+from vllm.v1.outputs import (
+    DraftTokenIds,
+    ModelRunnerOutput,
+    make_empty_encoder_model_runner_output,
+)
 from vllm.v1.spec_decode.lookup_quarantine import isolated, require_reusable_context
 from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
 from vllm.v1.worker.gpu.async_utils import AsyncOutput, AsyncPoolingOutput
@@ -94,6 +98,7 @@ from vllm.v1.worker.gpu.cudagraph_utils import (
     get_uniform_decode_token_count,
 )
 from vllm.v1.worker.gpu.dp_utils import dispatch_cg_and_sync_dp
+from vllm.v1.worker.gpu.ec_connector import get_ec_connector
 from vllm.v1.worker.gpu.eplb_utils import EPLBController, step_eplb_after
 from vllm.v1.worker.gpu.input_batch import (
     InputBatch,
@@ -202,6 +207,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         require_reusable_context()
         self.vllm_config = vllm_config
+        self.is_encoder_only = vllm_config.is_encoder_only
         self.model_config = vllm_config.model_config
         self.cache_config = vllm_config.cache_config
         self.compilation_config = vllm_config.compilation_config
@@ -209,7 +215,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.load_config = vllm_config.load_config
         self.parallel_config = vllm_config.parallel_config
         self.scheduler_config = vllm_config.scheduler_config
-        self.speculative_config = vllm_config.speculative_config
+        self.speculative_config = (
+            None if self.is_encoder_only else vllm_config.speculative_config
+        )
         self.observability_config = vllm_config.observability_config
         set_default_max_concurrency(vllm_config.max_concurrent_batches)
 
@@ -261,6 +269,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.encoder_cache = None
         if self.supports_mm_inputs and self.is_first_pp_rank:
             self.encoder_cache = EncoderCache()
+        self.ec_connector = get_ec_connector(vllm_config, self.encoder_cache)
 
         # Speculative decoding.
         self.speculator = None
@@ -330,7 +339,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.rejection_sampler: RejectionSampler | None = None
         self.prompt_logprobs_worker: PromptLogprobsWorker | None = None
         self.structured_outputs_worker: StructuredOutputsWorker | None = None
-        if self.is_last_pp_rank and not self.is_pooling_model:
+        if self.is_last_pp_rank and not (self.is_pooling_model or self.is_encoder_only):
             # Initialize sampling-related workers.
             # These components are only set up on the last PP rank and
             # for generative (non-pooling) models.
@@ -552,7 +561,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             prepare_target_head = getattr(
                 self.model, "prepare_sm70_bounded_target_head", None
             )
-            if prepare_target_head is not None:
+            if prepare_target_head is not None and not self.is_encoder_only:
                 prepare_target_head()
             if self.speculator is not None:
                 _reclaim_before_draft_load()
@@ -640,6 +649,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         return torch.cuda.current_stream(self.device)
 
     def get_kv_cache_spec(self):
+        if self.is_encoder_only:
+            return {}
         return get_kv_cache_spec(self.vllm_config)
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
@@ -1005,6 +1016,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         profile_hc_sp: bool = False,
         **kwargs,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        if self.is_encoder_only:
+            empty = torch.empty(0, device=self.device)
+            return empty, empty
         if skip_attn and not is_profile:
             raise ValueError(
                 "skip_attn must only be True for initial memory profiling."
@@ -1168,6 +1182,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     def profile_run(self) -> None:
+        if self.is_encoder_only:
+            return
         encoder_cache = None
         mm_config = self.model_config.multimodal_config
         if (
@@ -1175,6 +1191,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             and self.is_first_pp_rank
             and mm_config is not None
             and mm_config.mm_encoder_tp_mode == "data"
+            and not self.vllm_config.is_ec_consumer_only
         ):
             encoder_cache = self.model_state.encoder_runner.profile(
                 self.vllm_config, MULTIMODAL_REGISTRY
@@ -1223,6 +1240,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     def capture_model(self) -> int:
+        if self.is_encoder_only:
+            return 0
+
         assert self.cudagraph_manager is not None
         if not self.cudagraph_manager.needs_capture():
             logger.warning(
@@ -1406,7 +1426,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
             self.lora_state.add_request(req_id, req_index, new_req_data.lora_request)
 
-            if self.is_last_pp_rank and new_req_data.sampling_params is not None:
+            if (
+                not self.is_encoder_only
+                and self.is_last_pp_rank
+                and new_req_data.sampling_params is not None
+            ):
                 assert self.sampler is not None
                 self.sampler.add_request(
                     req_index,
@@ -1975,6 +1999,17 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.free_states(scheduler_output)
             self.add_requests(scheduler_output)
             self.update_requests(scheduler_output)
+            if self.is_encoder_only:
+                output = make_empty_encoder_model_runner_output(scheduler_output)
+                if scheduler_output.scheduled_encoder_inputs:
+                    with self.ec_connector.maybe_get_output(
+                        scheduler_output
+                    ) as ec_output:
+                        self.model_state.execute_mm_encoder(
+                            scheduler_output.scheduled_encoder_inputs
+                        )
+                    output.ec_connector_output = ec_output
+                return output
             self.block_tables.apply_staged_writes()
             # Finish offload stores whose source blocks this step reuses before
             # zeroing them below; see ActiveKVConnector.handle_preemptions.
@@ -2156,11 +2191,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             # Only first PP rank prepares multimodal embeddings.
             # NOTE(woosuk): We must call get_mm_embeddings even during dummy runs
             # to obtain inputs_embeds, because the compiled model expects this input.
-            inputs_embeds = self.model_state.get_mm_embeddings(
-                scheduler_output.scheduled_encoder_inputs,
-                input_batch,
-                self.req_states,
-            )
+            with self.ec_connector.maybe_get_output(scheduler_output):
+                inputs_embeds = self.model_state.get_mm_embeddings(
+                    scheduler_output.scheduled_encoder_inputs,
+                    input_batch,
+                    self.req_states,
+                )
 
         model_inputs = {
             "input_ids": input_batch.input_ids,

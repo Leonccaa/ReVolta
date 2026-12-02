@@ -32,6 +32,7 @@ from vllm.model_executor.model_loader.weight_utils import (
     fastsafetensors_weights_iterator,
     filter_duplicate_safetensors_files,
     filter_files_not_needed_for_inference,
+    filter_mm_encoder_only_safetensors_files,
     get_quant_config,
     get_safetensors_index_weights_by_file,
     indexed_shards_in_subfolders,
@@ -175,6 +176,8 @@ class DefaultModelLoader(BaseModelLoader):
         revision: str | None,
         fall_back_to_pt: bool,
         allow_patterns_overrides: list[str] | None,
+        *,
+        skip_weight: Callable[[str], bool] | None = None,
     ) -> tuple[str, list[str], bool, dict[str, set[str]] | None]:
         """Prepare weights for the model.
 
@@ -315,6 +318,10 @@ class DefaultModelLoader(BaseModelLoader):
                     f"The checkpoint index of {model_name_or_path} names shards "
                     f"that would not be loaded: {unread[:4]}"
                 )
+            if skip_weight is not None:
+                hf_weights_files = filter_mm_encoder_only_safetensors_files(
+                    hf_weights_files, hf_folder, index_file, skip_weight
+                )
         else:
             hf_weights_files = filter_files_not_needed_for_inference(hf_weights_files)
 
@@ -338,7 +345,7 @@ class DefaultModelLoader(BaseModelLoader):
         )
 
     def _get_weights_iterator(
-        self, source: "Source"
+        self, source: "Source", *, encoder_only: bool = False
     ) -> Generator[tuple[str, torch.Tensor], None, None]:
         """Get an iterator for the model weights based on the load format."""
         extra_config = self.load_config.model_loader_extra_config
@@ -353,6 +360,7 @@ class DefaultModelLoader(BaseModelLoader):
             source.revision,
             source.fall_back_to_pt,
             source.allow_patterns_overrides,
+            skip_weight=source.skip_weight if encoder_only else None,
         )
         if self.load_config.load_format == "npcache":
             # Currently np_cache only support *.bin checkpoints
@@ -514,7 +522,10 @@ class DefaultModelLoader(BaseModelLoader):
             skip_weight=skip_weight,
             map_weight=getattr(model, "map_checkpoint_weight", None),
         )
-        yield from self._get_weights_iterator(primary_weights)
+        mm_config = model_config.multimodal_config
+        yield from self._get_weights_iterator(
+            primary_weights, encoder_only=bool(mm_config and mm_config.mm_encoder_only)
+        )
 
         secondary_weights = cast(
             Iterable[DefaultModelLoader.Source],

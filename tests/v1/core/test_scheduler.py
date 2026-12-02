@@ -34,7 +34,12 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroupSpec,
 )
-from vllm.v1.outputs import DraftTokenIds, KVConnectorOutput, ModelRunnerOutput
+from vllm.v1.outputs import (
+    DraftTokenIds,
+    KVConnectorOutput,
+    ModelRunnerOutput,
+    make_empty_encoder_model_runner_output,
+)
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.structured_output import StructuredOutputGrammar, StructuredOutputManager
 
@@ -4620,3 +4625,125 @@ def test_drafts_unused_with_async_placeholders():
     (request,) = create_requests(num_requests=1, num_tokens=16, max_tokens=3)
     request.num_output_placeholders = 2
     assert not scheduler._drafts_unused(request, 17, 3)
+
+
+def _make_encoder_instance_request(
+    scheduler, text_prefix=8, image_tokens=16, text_suffix=4
+):
+    # The scheduler fixture has no processor. Supply an encoder budget for
+    # the real scheduler's admission and cache accounting.
+    capacity = scheduler.scheduler_config.max_num_batched_tokens
+    scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=capacity)
+    scheduler.max_num_encoder_input_tokens = capacity
+
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=text_prefix + image_tokens + text_suffix,
+        max_tokens=16,
+        mm_hashes_list=[["img-hash-0"]],
+        mm_positions=[[PlaceholderRange(offset=text_prefix, length=image_tokens)]],
+    )
+    scheduler.add_request(request)
+    return request
+
+
+def test_encoder_instance_defers_stop_until_prompt_is_consumed(monkeypatch):
+    """A queued step may still be encoding the image when an earlier step ends."""
+    scheduler = create_scheduler(
+        max_num_seqs=8,
+        max_num_batched_tokens=1024,
+        use_ec_connector=True,
+        ec_role="ec_producer",
+        async_scheduling=True,
+    )
+    request = _make_encoder_instance_request(scheduler)
+    req_id = request.request_id
+
+    # Encoder budget is exhausted for the first step.
+    with monkeypatch.context() as m:
+        m.setattr(scheduler.encoder_cache_manager, "can_allocate", lambda *_: False)
+        first = scheduler.schedule()
+    assert first.num_scheduled_tokens[req_id] == 8
+    assert not first.scheduled_encoder_inputs.get(req_id)
+
+    second = scheduler.schedule()
+    assert second.scheduled_encoder_inputs[req_id] == [0]
+    assert request.num_computed_tokens == request.num_prompt_tokens
+    assert request.num_output_placeholders == 0
+
+    scheduler.update_from_output(first, make_empty_encoder_model_runner_output(first))
+    assert not request.is_finished()
+    assert request.num_output_tokens == 0
+
+    scheduler.update_from_output(second, make_empty_encoder_model_runner_output(second))
+    assert request.status == RequestStatus.FINISHED_STOPPED
+    assert request.num_output_tokens == 0
+
+
+def test_encoder_instance_finishes_request_once_prompt_is_consumed():
+    """An unblocked encoder request finishes in one step with no sampled token."""
+    scheduler = create_scheduler(
+        max_num_seqs=8,
+        max_num_batched_tokens=1024,
+        use_ec_connector=True,
+        ec_role="ec_producer",
+    )
+    request = _make_encoder_instance_request(scheduler)
+    req_id = request.request_id
+
+    output = scheduler.schedule()
+    assert output.scheduled_encoder_inputs[req_id] == [0]
+    assert output.num_scheduled_tokens[req_id] == request.num_prompt_tokens
+
+    scheduler.update_from_output(output, make_empty_encoder_model_runner_output(output))
+    assert request.status == RequestStatus.FINISHED_STOPPED
+    assert request.num_output_tokens == 0
+
+
+@pytest.mark.parametrize("ec_role", ["ec_producer", "ec_consumer"])
+def test_encoder_input_skipped_when_connector_already_has_the_item(
+    ec_role, monkeypatch
+):
+    scheduler = create_scheduler(
+        max_num_seqs=8,
+        max_num_batched_tokens=1024,
+        use_ec_connector=True,
+        ec_role=ec_role,
+    )
+    request = _make_encoder_instance_request(scheduler)
+    monkeypatch.setattr(scheduler.ec_connector, "has_cache_item", lambda _: True)
+
+    output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens[request.request_id] > 0
+    assert not output.scheduled_encoder_inputs.get(request.request_id)
+
+
+def test_encoder_only_prompt_longer_than_budget_is_chunked():
+    scheduler = create_scheduler(
+        max_num_batched_tokens=768,
+        max_model_len=2048,
+        use_ec_connector=True,
+        ec_role="ec_producer",
+    )
+    # EngineCore disables chunked prefill for models without KV cache.
+    scheduler.scheduler_config.enable_chunked_prefill = False
+    request = _make_encoder_instance_request(
+        scheduler, text_prefix=100, image_tokens=600, text_suffix=1200
+    )
+    req_id = request.request_id
+    for expected_tokens, expected_encoder_inputs in [
+        (768, [0]),
+        (768, []),
+        (364, []),
+    ]:
+        output = scheduler.schedule()
+        assert output.num_scheduled_tokens[req_id] == expected_tokens
+        assert (
+            output.scheduled_encoder_inputs.get(req_id, []) == expected_encoder_inputs
+        )
+        scheduler.update_from_output(
+            output, make_empty_encoder_model_runner_output(output)
+        )
+
+    assert request.status == RequestStatus.FINISHED_STOPPED

@@ -273,10 +273,7 @@ class EngineCore:
                 )
         self._sm70_async_cpu_trace_step = 0
 
-        self.is_ec_consumer = (
-            vllm_config.ec_transfer_config is None
-            or vllm_config.ec_transfer_config.is_ec_consumer
-        )
+        self.is_ec_consumer = not vllm_config.is_encoder_only
         self.is_pooling_model = vllm_config.model_config.runner_type == "pooling"
 
         self.request_block_hasher: Callable[[Request], list[BlockHash]] | None = None

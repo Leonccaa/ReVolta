@@ -1720,14 +1720,16 @@ class Qwen4ExpForConditionalGeneration(
         self.model_config = vllm_config.model_config
         self.multimodal_config = multimodal_config
         self.language_model_only = multimodal_config.language_model_only
+        self.encoder_only = vllm_config.is_encoder_only
+        self.skip_vision_tower = (
+            self.language_model_only or vllm_config.is_ec_consumer_only
+        )
         if self.language_model_only:
             self.use_data_parallel = False
             self.is_multimodal_pruning_enabled = False
             self.video_pruning_method = None
             self.video_pruning_rate = 0.0
             self._tokenizer = None
-            self.visual = StageMissingLayer("vision_tower")
-            self._tower_model_names = []
         else:
             self.use_data_parallel = multimodal_config.mm_encoder_tp_mode == "data"
             self._tokenizer = cached_tokenizer_from_config(vllm_config.model_config)
@@ -1736,6 +1738,10 @@ class Qwen4ExpForConditionalGeneration(
                 multimodal_config.is_multimodal_pruning_enabled()
             )
 
+        if self.skip_vision_tower:
+            self.visual = StageMissingLayer("vision_tower")
+            self._tower_model_names = []
+        else:
             with self._mark_tower_model(vllm_config, {"image", "video"}):
                 self.visual = Qwen3_VisionTransformer(
                     config.vision_config,
@@ -1747,7 +1753,10 @@ class Qwen4ExpForConditionalGeneration(
         self.use_deepstack = (
             not self.language_model_only
             and bool(getattr(config.vision_config, "deepstack_visual_indexes", []))
-            and not isinstance(self.visual, StageMissingLayer)
+            and (
+                vllm_config.is_ec_consumer_only
+                or not isinstance(self.visual, StageMissingLayer)
+            )
         )
         self.deepstack_num_level = (
             len(config.vision_config.deepstack_visual_indexes)
@@ -1756,6 +1765,11 @@ class Qwen4ExpForConditionalGeneration(
         )
         self.visual_dim = config.vision_config.out_hidden_size
         self.multiscale_dim = self.visual_dim * self.deepstack_num_level
+
+        if self.encoder_only:
+            self.language_model = StageMissingLayer("language_model")
+            self._language_model_names = ["language_model"]
+            return
 
         if self.use_deepstack:
             self.deepstack_input_embeds = [
@@ -1849,6 +1863,8 @@ class Qwen4ExpForConditionalGeneration(
         return self.language_model.prepare_sm70_decode_graph_model()
 
     def get_specialized_compilation_time(self) -> float:
+        if self.encoder_only:
+            return 0.0
         return self.language_model.get_specialized_compilation_time()
 
     def forward(
@@ -1888,14 +1904,30 @@ class Qwen4ExpForConditionalGeneration(
         # the disk tier serves the rest from the mapped checkpoint.
         return is_ple_checkpoint_shard(name)
 
+    def _is_visual_weight(self, name: str) -> bool:
+        mapped_name = self.hf_to_vllm_mapper._map_name(name)
+        return mapped_name is not None and mapped_name.startswith("visual.")
+
+    @property
+    def skip_checkpoint_weight(self) -> Callable[[str], bool] | None:
+        if self.encoder_only:
+            return lambda name: not self._is_visual_weight(name)
+        if self.skip_vision_tower and not self.language_model_only:
+            return self._is_visual_weight
+        return None
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        if self.encoder_only:
+            weights = (pair for pair in weights if self._is_visual_weight(pair[0]))
         loader = AutoWeightsLoader(
             self,
-            skip_prefixes=["visual."] if self.language_model_only else None,
+            skip_prefixes=["visual."] if self.skip_vision_tower else None,
             skip_substrs=["mtp."],
             ignore_unexpected_suffixes=_QWEN4_EXP_IGNORED_MISSING_SUFFIXES.copy(),
         )
         loaded = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)
+        if self.encoder_only:
+            return loaded
         _finalize_qsa_e4m3_scale_load(
             self,
             loaded,

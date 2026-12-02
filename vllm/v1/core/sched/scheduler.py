@@ -123,6 +123,7 @@ class Scheduler(SchedulerInterface):
             )
         self.structured_output_manager = structured_output_manager
         self.is_encoder_decoder = vllm_config.model_config.is_encoder_decoder
+        self.is_encoder_only = vllm_config.is_encoder_only
 
         # include_finished_set controls whether a separate set of finished
         # request ids should be included in the EngineCoreOutputs returned
@@ -1428,6 +1429,7 @@ class Scheduler(SchedulerInterface):
                     if (
                         not self.scheduler_config.enable_chunked_prefill
                         and num_new_tokens > token_budget
+                        and not self.is_encoder_only
                     ):
                         # If chunked_prefill is disabled,
                         # we can stop the scheduling here.
@@ -2795,6 +2797,15 @@ class Scheduler(SchedulerInterface):
                     self._end_streaming_turn(request, status_before_stop)
             elif request.pooling_params and pooler_output is not None:
                 # Pooling stops as soon as there is output.
+                request.status = RequestStatus.FINISHED_STOPPED
+                stopped = True
+            elif (
+                self.is_encoder_only
+                and request.num_computed_tokens - request.num_in_flight_tokens
+                >= request.num_prompt_tokens
+            ):
+                # Encoder-only steps publish embeddings instead of sampling.
+                # Wait for the full prompt to finish, including queued chunks.
                 request.status = RequestStatus.FINISHED_STOPPED
                 stopped = True
 

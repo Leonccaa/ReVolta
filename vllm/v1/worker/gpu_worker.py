@@ -190,8 +190,10 @@ class Worker(WorkerBase):
             )
         if envs.VLLM_PLE_DISK_OFFLOAD and not ple_offload_enabled(self.vllm_config):
             raise ValueError("VLLM_PLE_DISK_OFFLOAD requires VLLM_PLE_CPU_OFFLOAD=1")
-        self._ple_offload_enabled = self._has_ple_layers()
-        if ple_offload_enabled(self.vllm_config):
+        self._ple_offload_enabled = (
+            not vllm_config.is_encoder_only and self._has_ple_layers()
+        )
+        if not vllm_config.is_encoder_only and ple_offload_enabled(self.vllm_config):
             if self._ple_offload_enabled:
                 self._validate_ple_offload_config()
             elif self.rank == 0 and self.parallel_config.data_parallel_rank == 0:
@@ -890,10 +892,9 @@ class Worker(WorkerBase):
         # Warmup and tune the kernels used during model execution before
         # cuda graph capture.
         kernel_warmup(self)
-        if hasattr(self.model_runner, "_warmup_sm70_aux_kernels"):
-            self.model_runner._warmup_sm70_aux_kernels()
-
-        if self.use_v2_model_runner:
+        if self.use_v2_model_runner and not self.vllm_config.is_encoder_only:
+            if hasattr(self.model_runner, "_warmup_sm70_aux_kernels"):
+                self.model_runner._warmup_sm70_aux_kernels()
             # Run full execute_model + sample_tokens before capture: a workspace
             # resize after capture frees what the graphs point at (vLLM #55341).
             warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)

@@ -30,15 +30,11 @@ The recommended setup is the AWQ checkpoint with an INT8 MLA KV cache in the Hos
 hf download leoncca/Hy4-flash-AWQ-g32 --local-dir /data/revolta/models/hy4-flash-awq-g32
 hf download AngelSlim/Hy4-flash-DFly2-B6 --local-dir /data/revolta/models/hy4-flash-dfly2-b6
 
-export VLLM_SM70_QUANT_BACKEND=turbomind
-export VLLM_V2_CUDAGRAPH_MEM_MIB=384
-export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 vllm serve /data/revolta/models/hy4-flash-awq-g32 --served-model-name hy4-flash \
   --tensor-parallel-size 4 --decode-context-parallel-size 4 \
   --dtype half --kv-cache-dtype int8_ds_mla \
-  --max-model-len 524288 --max-num-batched-tokens 2048 --max-num-seqs 8 \
-  --enable-chunked-prefill --no-disable-hybrid-kv-cache-manager --enable-prefix-caching \
-  --gpu-memory-utilization 0.95 --enable-prompt-tokens-details --shutdown-timeout 20 \
+  --max-model-len 524288 --gpu-memory-utilization 0.95 \
+  --enable-prompt-tokens-details --shutdown-timeout 20 \
   --speculative-config '{"method":"dfly2","model":"/data/revolta/models/hy4-flash-dfly2-b6"}' \
   --kernel-config '{"long_context_kv":{"enabled":true,"host_store_gib":48,"prefill_gather":"passes","staged_writethrough":false}}' \
   --kv-transfer-config '{"kv_connector":"OffloadingConnector","kv_role":"kv_both","kv_connector_extra_config":{"cpu.draft_offload":"window"}}' \
@@ -49,6 +45,21 @@ vllm serve /data/revolta/models/hy4-flash-awq-g32 --served-model-name hy4-flash 
 ```
 
 In a container, give `--shm-size` at least the Host KV pool plus some margin (64g for the 48 GiB pool above).
+
+No environment variables are needed. On four V100 GPUs with `--tensor-parallel-size 4` and `--dtype half`, the ReVolta profile sets the tuned Hy4-flash values for both checkpoints, unless you set them yourself:
+
+| Name | Value | Effect |
+| --- | --- | --- |
+| `VLLM_SM70_QUANT_BACKEND` | `turbomind` | Quantized linear layers use the TurboMind kernels. |
+| `VLLM_V2_CUDAGRAPH_MEM_MIB` | `384` | GPU memory reserved for CUDA graphs, measured for this launch. |
+| `OMP_NUM_THREADS` | `4` | CPU threads per GPU worker; without it vLLM uses one. |
+| `CUDA_DEVICE_ORDER` | `PCI_BUS_ID` | GPU numbering follows the PCI bus, as in the release image. |
+| `TOKENIZERS_PARALLELISM` | `false` | Same as the release image. |
+| `PYTORCH_CUDA_ALLOC_CONF`, `PYTORCH_ALLOC_CONF` | `expandable_segments:True` | Set only when neither is set and the KV connector is safe for expandable segments (`OffloadingConnector` is). `NCCL_GRAPH_REGISTER` is then set to `0`. |
+
+The profile also fills in these launch options when you leave them out: `--enable-prefix-caching`, `--max-num-seqs 8` and `--max-num-batched-tokens 2048` (the last only while chunked prefill, on by default, stays on). It applies them to `vllm serve` only. Pass an option to choose another value.
+
+A value you export takes precedence. The startup log line `ReVolta profile {"enabled": true, ...}` lists the audited settings with their values and sources (`profile` or `environment`). See [Environment settings](configuration.md#environment-settings).
 
 - **Sampling** follows the official recommendation (`temperature=0.9`, `top_p=1.0`). The server reads these values from the checkpoint's `generation_config.json`, so requests that do not set them use them.
 - **Thinking** is on by default. Set it per request in `chat_template_kwargs` (with the OpenAI SDK, through `extra_body`):

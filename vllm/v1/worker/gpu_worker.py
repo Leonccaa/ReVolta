@@ -547,7 +547,9 @@ class Worker(WorkerBase):
             raise NotImplementedError(
                 "Weight reload is not supported with PLE CPU offload"
             )
-        self.model_runner.reload_weights(*args, **kwargs)
+        # The weight loader reads the current config, as in load_model().
+        with set_current_vllm_config(self.vllm_config):
+            self.model_runner.reload_weights(*args, **kwargs)
 
     def _warmup_profile_communicators(self) -> None:
         """Create c10d TP/DCP NCCL communicators before profiling peaks.

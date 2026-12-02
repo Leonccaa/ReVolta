@@ -203,6 +203,61 @@ def test_dedicated_identity_covers_effective_configuration(
     assert before.persistent_digest != after.persistent_digest
 
 
+def test_hy4_vl_ssd_identity_tracks_mrope(tmp_path, monkeypatch):
+    from vllm.config import ModelConfig
+    from vllm.models.hy_v4_flash.configs import SLIDING_ATTENTION, SPARSE_ATTENTION
+
+    root = tmp_path / "kv"
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text(
+        json.dumps(
+            {
+                "model_type": "hy_v4_flash",
+                "vision_config": {},
+                "text_config": {
+                    "rope_parameters": {
+                        layer: {"rope_type": "default", "mrope_section": [12, 10, 10]}
+                        for layer in (SLIDING_ATTENTION, SPARSE_ATTENTION)
+                    }
+                },
+            }
+        )
+    )
+    config = make_spec(model).vllm_config
+    target = ModelConfig(model=str(model), dtype="half", max_model_len=4096)
+    config.model_config = target
+    manifest = _write_manifest(tmp_path, {"target": str(model)})
+
+    with monkeypatch.context() as legacy:
+        # Older engines detected no MRoPE from the same checkpoint metadata.
+        legacy.setattr("vllm.config.model.uses_mrope", lambda _: False)
+        assert not target.uses_mrope
+        one_dim = get_revolta_identity(config, str(root), manifest)
+    assert target.uses_mrope
+    three_dim = get_revolta_identity(config, str(root), manifest)
+    assert one_dim is not None and three_dim is not None
+    assert one_dim.content_digest == three_dim.content_digest
+    assert one_dim.persistent_digest != three_dim.persistent_digest
+
+    rope = target.hf_text_config.rope_parameters
+    for layer in (SLIDING_ATTENTION, SPARSE_ATTENTION):
+        rope[layer]["mrope_section"] = [10, 12, 10]
+    changed_section = get_revolta_identity(config, str(root), manifest)
+    assert changed_section is not None
+    assert changed_section.persistent_digest != three_dim.persistent_digest
+
+
+def test_hy4_text_keeps_legacy_ssd_model_identity(tmp_path):
+    from vllm.config import ModelConfig
+
+    (tmp_path / "config.json").write_text('{"model_type": "hy_v4_flash"}')
+    target = ModelConfig(model=str(tmp_path), dtype="half", max_model_len=4096)
+    assert not target.uses_mrope
+    digest = identity_module.canonical_digest(identity_module._model_identity(target))
+    assert digest == "3dd7cf8262462ed3f4d5b5145d07fd4fed11e880e2c59148a574842127ae20f9"
+
+
 def test_identity_ignores_engine_version_and_compile_hash(tmp_path, monkeypatch):
     model = _checkpoint(tmp_path)
     manifest = _write_manifest(tmp_path, {"target": str(model)})
@@ -1247,6 +1302,7 @@ def test_awq_multimodal_metadata_through_real_model_config(tmp_path):
             "num_attention_heads": 4,
             "num_key_value_heads": 2,
             "max_position_embeddings": 524288,
+            "rope_parameters": {"rope_type": "default", "mrope_section": [2, 1, 1]},
         },
         vision_config={
             "depth": 1,
@@ -1286,6 +1342,11 @@ def test_awq_multimodal_metadata_through_real_model_config(tmp_path):
     assert cfg.multimodal_config.get_limit_per_prompt("image") == 16
     assert cfg.multimodal_config.get_limit_per_prompt("video") == 1
     assert cfg.multimodal_config.mm_processor_kwargs == {}
+    assert cfg.uses_mrope
+    # Preserve the model payload of the SSD identity for Qwen4Exp.
+    assert identity_module.canonical_digest(identity_module._model_identity(cfg)) == (
+        "a975f9ae53a428fcceb63cc5222a53bb588b1c7ba81acc26b0d3db12fc45b7d2"
+    )
     spec = make_spec(model)
     spec.vllm_config.model_config = cfg
     manifest = _write_manifest(tmp_path, {"target": str(model)})

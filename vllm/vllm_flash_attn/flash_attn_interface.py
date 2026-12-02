@@ -82,6 +82,21 @@ def ensure_fa2_library_loaded() -> None:
         load_fa2_library(torch.device("cuda", torch.accelerator.current_device_index()))
 
 
+# Operator that only the SM70 FA2 fork registers. A build whose FA2 library
+# came from the SM70 fork carries sm_70 machine code only; the upstream tree
+# (built when the arch list includes 8.0+) and the sm75 library do not have it.
+_FA2_SM70_FORK_OP = "sm70_d256_splitd_n32_dense_fwd"
+
+
+def fa2_library_is_sm70_only() -> bool:
+    """Whether the FA2 library for the current device is the SM70-only fork.
+
+    Raises ImportError when no FA2 library is installed for this device.
+    """
+    ensure_fa2_library_loaded()
+    return hasattr(torch.ops._vllm_fa2_C, _FA2_SM70_FORK_OP)
+
+
 try:
     from . import _vllm_fa3_C  # type: ignore[attr-defined]  # noqa: F401
 

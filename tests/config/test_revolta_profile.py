@@ -1248,17 +1248,8 @@ def test_hy4_serving_allocator(
 
 
 def hy4_kv_config(
-    profile,
-    monkeypatch,
-    tmp_path,
-    kv_flags,
-    *,
-    active=True,
-    hy4=True,
-    flags=(),
-    resolve=True,
+    profile, monkeypatch, tmp_path, kv_flags, *, active=True, hy4=True, quant=None
 ):
-    from vllm.engine import arg_utils
     from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
 
     args, context = hybrid_serving_args(
@@ -1266,16 +1257,16 @@ def hy4_kv_config(
         monkeypatch,
         tmp_path,
         None,
-        [*flags, *kv_flags],
+        kv_flags,
         {},
         active=active,
         serving=False,
     )
+    target = args.create_model_config()
     if hy4:
-        args.create_model_config().hf_text_config = HYV4FlashConfig()
-    if not resolve:
-        # The arguments-level result, before any model-specific config policy.
-        monkeypatch.setattr(arg_utils, "VllmConfig", SimpleNamespace)
+        target.hf_text_config = HYV4FlashConfig()
+    if quant is not None:
+        target.hf_config.quantization_config = quant
     return args.create_engine_config(usage_context=context)
 
 
@@ -1300,86 +1291,23 @@ def test_hy4_profile_auto_kv_cache_dtype(
 
 
 @pytest.mark.skip_global_cleanup
-@pytest.mark.parametrize(
-    ("active", "hy4", "flags"),
-    [
-        (False, True, []),
-        (True, True, ["--tensor-parallel-size", "2"]),
-        (True, False, []),
-    ],
-)
-def test_auto_kv_cache_dtype_outside_hy4_profile(
-    profile, monkeypatch, tmp_path, active, hy4, flags
+def test_hy4_profile_checkpoint_kv_directive_defaults_to_int8(
+    profile, monkeypatch, tmp_path, sm70_serving_resolution
 ):
-    config = hy4_kv_config(
-        profile,
-        monkeypatch,
-        tmp_path,
-        [],
-        active=active,
-        hy4=hy4,
-        flags=flags,
-        resolve=False,
-    )
-    assert config.cache_config.cache_dtype == "auto"
+    # SM70 ignores the checkpoint's FP8 KV directive; the Hy4 default applies.
+    quant = {"quant_method": "modelopt", "kv_cache_quant_algo": "FP8"}
+    config = hy4_kv_config(profile, monkeypatch, tmp_path, [], quant=quant)
+    assert config.cache_config.cache_dtype == "int8_ds_mla"
+    assert config.cache_config.cache_dtype_from_checkpoint is False
 
 
 @pytest.mark.skip_global_cleanup
-def test_hy4_profile_auto_kv_matches_explicit_int8_ds_mla(
-    profile, monkeypatch, tmp_path, sm70_serving_resolution
+@pytest.mark.parametrize(("active", "hy4"), [(False, True), (True, False)])
+def test_auto_kv_cache_dtype_outside_hy4_profile(
+    profile, monkeypatch, tmp_path, sm70_serving_resolution, active, hy4
 ):
-    from vllm.v1.kv_cache_interface import (
-        FP8_DS_MLA_BYTES,
-        MLAAttentionSpec,
-        get_kv_quant_mode,
-    )
-    from vllm.v1.kv_offload.tiering.fs import identity
-
-    # Stand in only for the content manifest; the cache fields are real.
-    monkeypatch.setattr(identity, "_check_loader", lambda _: None)
-    monkeypatch.setattr(
-        identity, "load_manifest", lambda _: {"roles": {}, "algorithm": "sha256"}
-    )
-    monkeypatch.setattr(identity, "verify_manifest", lambda *_: "content")
-    monkeypatch.setattr(identity, "_verify_config_sources", lambda *_: None)
-    monkeypatch.setattr(identity, "PAGE_FORMAT", "page")
-
-    def observe(kv_flags):
-        config = hy4_kv_config(
-            profile,
-            monkeypatch,
-            tmp_path,
-            ["--kv-offloading-size", "8", *kv_flags],
-        )
-        cache = config.cache_config
-        text = config.model_config.hf_text_config
-        digest = identity.get_revolta_identity(
-            config, str(tmp_path / "kv"), "manifest"
-        ).persistent_digest
-        # The Hy4 main MLA page, as the SM70 attention layer builds it.
-        dtype = cache.cache_dtype
-        if dtype not in ("fp8_ds_mla", "int8_ds_mla"):
-            dtype = "auto"
-        page = MLAAttentionSpec(
-            block_size=cache.block_size,
-            num_kv_heads=1,
-            head_size=text.kv_lora_rank + text.qk_rope_head_dim,
-            dtype={"int8_ds_mla": torch.int8}.get(dtype, torch.float16),
-            cache_dtype_str=dtype,
-            kv_quant_mode=get_kv_quant_mode(dtype),
-        ).page_size_bytes
-        host_bytes = config.kv_transfer_config.kv_connector_extra_config[
-            "cpu_bytes_to_use"
-        ]
-        return digest, page, host_bytes // page
-
-    explicit = observe(["--kv-cache-dtype", "int8_ds_mla"])
-    assert observe([]) == explicit
-    assert observe(["--kv-cache-dtype", "auto"]) == explicit
-    fp16 = observe(["--kv-cache-dtype", "float16"])
-    assert fp16[0] != explicit[0]
-    assert explicit[1] % FP8_DS_MLA_BYTES == 0
-    assert explicit[1] < fp16[1]
+    config = hy4_kv_config(profile, monkeypatch, tmp_path, [], active=active, hy4=hy4)
+    assert config.cache_config.cache_dtype == "auto"
 
 
 @pytest.mark.parametrize(

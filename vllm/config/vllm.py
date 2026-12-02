@@ -2060,6 +2060,17 @@ class VllmConfig:
             self.cache_config.cache_dtype = "auto"
             self.cache_config.cache_dtype_from_checkpoint = False
 
+        if (
+            revolta_profile_enabled
+            and is_hy4_flash(self.model_config)
+            and self.cache_config.cache_dtype == "auto"
+        ):
+            logger.info_once(
+                "Hy4-flash defaults to int8_ds_mla KV cache under the ReVolta "
+                "SM70 profile. Pass --kv-cache-dtype float16 for FP16 KV."
+            )
+            self.cache_config.cache_dtype = "int8_ds_mla"
+
         from vllm.models.qwen4_exp.common.kv_policy import (
             resolve_qsa_auto_cache_dtype,
             resolve_qsa_int8_aliases,

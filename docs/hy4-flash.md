@@ -2,7 +2,7 @@
 
 This page shows how to serve [tencent/Hy4-flash](https://huggingface.co/tencent/Hy4-flash) on four V100 32 GB GPUs, with text, image and video input.
 
-**Status.** Supported from 0.2.1rc2: AWQ and NVFP4 checkpoints, TP4 with decode context parallelism over the four GPUs (DCP4), contexts up to 512K tokens, an INT8 MLA KV cache kept in a host-memory pool (Host KV), prefix caching with optional SSD persistence, DFly2 speculative decoding, and image and video input. All measurements on this page come from 0.2.1 release candidates on four V100 32 GB PCIe GPUs.
+**Status.** Supported from 0.2.1rc2: AWQ and NVFP4 checkpoints, TP4 with decode context parallelism over the four GPUs (DCP4), contexts up to 512K tokens, an INT8 MLA KV cache kept in a host-memory pool (Host KV), prefix caching with optional SSD persistence, DFly2 speculative decoding, and image and video input. Speed and memory figures come from 0.2.1 release candidates on four V100 32 GB PCIe GPUs; the KL and top-1 quality figures come from 0.2.0rc13.
 
 Not supported: BF16 weights (the BF16 checkpoint does not fit in four V100 32 GB GPUs), pipeline parallelism, and GPU counts other than four.
 
@@ -24,7 +24,7 @@ The Engram tables stay in pinned host memory: about 60 GiB in total, split acros
 
 <a id="default-configuration"></a>
 
-The recommended setup is the AWQ checkpoint with an INT8 MLA KV cache in the Host KV pool, DCP4, 512K tokens, up to eight concurrent requests, DFly2 and image and video input.
+The recommended setup is the AWQ checkpoint with an INT8 MLA KV cache in the Host KV pool, DCP4, 512K tokens, up to eight concurrent requests, DFly2, and image and video input enabled.
 
 ```bash
 hf download leoncca/Hy4-flash-AWQ-g32 --local-dir /data/revolta/models/hy4-flash-awq-g32
@@ -38,7 +38,7 @@ vllm serve /data/revolta/models/hy4-flash-awq-g32 --served-model-name hy4-flash 
   --dtype half --kv-cache-dtype int8_ds_mla \
   --max-model-len 524288 --max-num-batched-tokens 2048 --max-num-seqs 8 \
   --enable-chunked-prefill --no-disable-hybrid-kv-cache-manager --enable-prefix-caching \
-  --gpu-memory-utilization 0.95 --enable-prompt-tokens-details \
+  --gpu-memory-utilization 0.95 --enable-prompt-tokens-details --shutdown-timeout 20 \
   --speculative-config '{"method":"dfly2","model":"/data/revolta/models/hy4-flash-dfly2-b6"}' \
   --kernel-config '{"long_context_kv":{"enabled":true,"host_store_gib":48,"prefill_gather":"passes","staged_writethrough":false}}' \
   --kv-transfer-config '{"kv_connector":"OffloadingConnector","kv_role":"kv_both","kv_connector_extra_config":{"cpu.draft_offload":"window"}}' \
@@ -54,9 +54,9 @@ In a container, give `--shm-size` at least the Host KV pool plus some margin (64
 - **Thinking** is on by default. Set it per request in `chat_template_kwargs` (with the OpenAI SDK, through `extra_body`):
     - `reasoning_effort`: `"high"` (default, thinking on), `"no_think"` (direct answer) or `"max"`. The chat template accepts `"max"`, but the official model card documents only the first two, and ReVolta has not tested it. The template rejects any other value.
     - `preserved_thinking`: whether earlier turns keep their reasoning in the prompt. When unset, it is `false` without tools and `true` with tools.
-- **KV cache.** `int8_ds_mla` stores the sparse MLA latent cache as INT8 with one scale per key and the 128-wide index as INT8 codes with one FP32 scale per key. `fp8_ds_mla` (E4M3) and an FP16 cache (leave the option out) also work.
+- **KV cache.** `int8_ds_mla` stores the 512-wide sparse MLA latent as INT8 with one FP32 scale per 128 values; the RoPE part stays FP16. The 128-wide index is stored separately as INT8 codes with one FP32 scale per key, controlled by `kernel_config.qsa_index_int8` (on by default). `fp8_ds_mla` (E4M3) and an FP16 cache (leave the option out) also work.
 - **Host KV.** With `long_context_kv` enabled, the main KV of long requests lives in a pinned host-memory pool (`host_store_gib`, split across the four ranks) and the GPUs keep only the pages each step needs. This is what makes 512K tokens with eight requests fit beside the weights: on the AWQ checkpoint the GPU KV budget is about 1 GiB per GPU, while the 48 GiB host pool holds about 6.2 M tokens. Decode speed is the same as with the KV on the GPUs. See [Host KV](host-kv.md).
-- **Prefix cache and SSD.** Prefix caching covers GPU KV and the Host KV pool, including image prompts (the image content is part of the cache key). The SSD tier (`host_kv.ssd` in `kv_connector_extra_config`) is optional and keeps prefixes across restarts; see [KV offload](kv-offload.md).
+- **Prefix cache and SSD.** Prefix caching covers GPU KV and the Host KV pool, including image prompts (the image content is part of the cache key). The SSD tier (`host_kv.ssd` in `kv_connector_extra_config`) is optional and keeps prefixes across restarts; see [KV offload](kv-offload.md). Keep `--shutdown-timeout 20` when you enable it: with the default of 0 the server skips the final write-back of pending pages at shutdown, and those pages miss after a restart.
 - **DCP4** splits the main KV cache of the sparse MLA layers across the four GPUs; the sliding-window layers keep their KV on every GPU. DCP requires TP4 and DCP2 or DCP4. DFly2 is the only speculative method supported with DCP.
 - **DFly2** drafts with the separate draft model. It honors `--enforce-eager` and `cudagraph_mode=NONE`.
 - **Model runner.** Hy4-flash runs on Model Runner V2, which is selected automatically; setting `VLLM_USE_V2_MODEL_RUNNER=0` stops the server at startup.
@@ -64,17 +64,17 @@ In a container, give `--shm-size` at least the Host KV pool plus some margin (64
 
 ### Image and video input
 
-Image and video input are on by default, with the same per-request limits as the Qwen3.8 Flash Next reference launch: up to 16 images and one video per request, 16 sampled video frames, and a video pixel budget of 12,582,912 pixels (about 12,288 visual tokens; one visual token covers about 1,024 pixels). Images use the processor default of 4,194,304 pixels each. Image and video tokens get 3D MRoPE positions in the language model, and DFly2 drafts with the same positions.
+The recommended command enables image and video input, with the same per-request limits as the Qwen3.8 Flash Next reference launch: up to 16 images and one video per request, 16 sampled video frames, and a video pixel budget of 12,582,912 pixels (about 12,288 visual tokens; one visual token covers about 1,024 pixels). Images use the processor default of 4,194,304 pixels each. Image and video tokens get 3D MRoPE positions in the language model, and DFly2 drafts with the same positions.
 
 Per-request `mm_processor_kwargs` are rejected unless the server is started with `--trust-request-mm-kwargs`, so clients cannot raise these limits. See [Multimodal input limits](multimodal.md).
 
-For text-only serving, add `--limit-mm-per-prompt '{"image":0,"video":0}'` (and leave out the two other multimodal options). This frees about 0.3 GiB of GPU KV budget per GPU and is about 3–5% faster at decode.
+For text-only serving, replace the `--limit-mm-per-prompt` value with `'{"image":0,"video":0}'` and leave out the two other multimodal options. This adds about 0.3 GiB of GPU KV budget per GPU (0.97 to 1.28 GiB on AWQ), and short-request decode with the AWQ checkpoint was about 5% faster.
 
 ## Measurements
 
 <a id="measured-on-four-v100-32-gb-gpus"></a>
 
-0.2.1 release candidates, four V100 32 GB PCIe GPUs, the recommended launch above (AWQ checkpoint unless noted).
+0.2.1 release candidates, four V100 32 GB PCIe GPUs, the recommended launch above with the AWQ checkpoint. The 128K decode, SSD and NVFP4 rows come from an earlier 0.2.1 candidate with the same launch (the SSD row with the SSD tier added); the other rows come from the candidate just before 0.2.1rc2.
 
 | | AWQ |
 | --- | ---: |
@@ -84,9 +84,9 @@ For text-only serving, add `--limit-mm-per-prompt '{"image":0,"video":0}'` (and 
 | Eight 32K requests at once (wall time) | 271 s |
 | Prefix hit after restart from SSD, 128K prompt | 130,816 tokens cached, request done in 4.3 s |
 
-The NVFP4 checkpoint decodes a 128K request at 45.7 tok/s and eight short requests at 167.8 tok/s in total; its time to first token was measured before the sliding-window prefill kernel landed (35.4 s at 32K) and is lower on 0.2.1rc2.
+The NVFP4 checkpoint decodes a 128K request at 45.7 tok/s and eight short requests at 167.8 tok/s in total; its time to first token (35.4 s at 32K) was measured before the sliding-window prefill kernel landed and has not been measured again since.
 
-**GPU memory with image and video input.** With eight concurrent requests at the limits above (each with 16 images of 2048 × 2048 pixels or one 1080p video), the peak was 32,084 MiB per GPU for AWQ (684 MiB free) and 32,272 MiB for NVFP4 (496 MiB free), with no out-of-memory errors. Text-only serving peaked at 31,572 MiB.
+**GPU memory with image and video input.** With eight concurrent requests at the limits above (each with 16 images of 2048 × 2048 pixels or one 1080p video), the highest per-GPU use while serving (as reported by `nvidia-smi`, after the startup memory profile) was 32,084 MiB for AWQ (684 MiB free) and 32,272 MiB for NVFP4 (496 MiB free), with no out-of-memory errors. The same AWQ launch in text-only mode peaked at 31,572 MiB while serving. The startup memory profile briefly reaches about 32,480 MiB.
 
 ## Known limits
 

@@ -2094,7 +2094,7 @@ class Scheduler(SchedulerInterface):
         for req_id, rows in num_scheduled_tokens.items():
             request = self.requests[req_id]
             length = min(request.num_computed_tokens + rows, geo.max_model_len)
-            groups = history_groups(length, dcp, interleave)
+            groups = history_groups(length, dcp, interleave, geo.hot_group_tokens)
             kind = 0 if rows <= geo.decode_rows_per_request else 1
             out[req_id] = (rows, groups, kind)
         return out

@@ -124,14 +124,14 @@ class HostHistoryShape:
     kernel_blocks_per_block: int
     """Kernel blocks per history block (1 unless the backend splits pages)."""
     kernel_block_tokens: int
-    """Rank-local tokens per kernel block; a multiple of four."""
+    """Rank-local tokens per kernel block; a multiple of group_tokens."""
     num_layers: int
     kv_heads: int
     head_dim: int
     dtype: torch.dtype
     """Payload dtype: uint8 (E4M3), int8 (RNE) or float16."""
     hot_slots: int
-    """Hot four-token groups per layer."""
+    """Hot token groups per layer."""
     max_requests: int
     """Rows of the attention block table in one step."""
     selection_width: int
@@ -168,6 +168,10 @@ class HostHistoryShape:
     0 keeps the static, separately allocated hot pool."""
     layout_cache_dtype: str = "auto"
     """The owning attention spec's format, independent of payload dtype."""
+    group_tokens: int = 4
+    """Rank-local tokens per hot slot."""
+    planes: int = 2
+    """Two K/V planes for QSA, one packed byte row for MLA."""
 
     def page_layout(self, tokens: int) -> KVPageLayout:
         return KVPageLayout(
@@ -183,6 +187,19 @@ class HostHistoryShape:
     def planar_scales(self) -> bool:
         return self.layout_cache_dtype in (FP8_E4M3_PER_TOKEN_HEAD.name, "int8")
 
+    def page_size_bytes(self, tokens: int) -> int:
+        if self.planes == 1:
+            return tokens * self.head_dim
+        return self.page_layout(tokens).page_size_bytes
+
+    def hot_shape(self) -> tuple[int, ...]:
+        if self.planar_scales:
+            return self.hot_slots, self.page_size_bytes(self.group_tokens)
+        rows = (self.group_tokens, self.kv_heads, self.head_dim)
+        if self.planes == 1:
+            return (self.hot_slots, *rows)
+        return (self.hot_slots, 2, *rows)
+
     def conservative_pass_geometry(self) -> tuple[int, int, list[int]]:
         """Planner inputs safe for any request assignment, without device reads.
 
@@ -194,7 +211,10 @@ class HostHistoryShape:
 
         if self.max_context_tokens is not None:
             groups = history_groups(
-                self.max_context_tokens, self.dcp_world_size, self.interleave
+                self.max_context_tokens,
+                self.dcp_world_size,
+                self.interleave,
+                self.group_tokens,
             )
             if groups <= self.row_groups + self.tail_groups:
                 tail = min(groups, self.tail_groups)
@@ -213,7 +233,7 @@ class HostHistoryShape:
 
     @property
     def groups_per_kernel_block(self) -> int:
-        return self.kernel_block_tokens // 4
+        return self.kernel_block_tokens // self.group_tokens
 
     @property
     def groups_per_block(self) -> int:
@@ -240,7 +260,7 @@ class HostHistoryShape:
         return (
             self.kernel_blocks_per_block
             * self.num_layers
-            * self.page_layout(self.kernel_block_tokens).page_size_bytes
+            * self.page_size_bytes(self.kernel_block_tokens)
         )
 
     def fixed_device_memory_bytes(self) -> dict[str, int]:
@@ -261,7 +281,7 @@ class HostHistoryShape:
         return history_fixed_memory_bytes(
             slots=self.hot_slots,
             num_layers=self.num_layers,
-            slot_bytes=self.num_layers * self.page_layout(4).page_size_bytes,
+            slot_bytes=self.num_layers * self.page_size_bytes(self.group_tokens),
             max_requests=self.max_requests,
             selection_width=self.selection_width,
             max_write_rows=self.max_write_rows,
@@ -269,7 +289,10 @@ class HostHistoryShape:
             row_groups=self.row_groups,
             tail_groups=self.tail_groups,
             read_rows=self.read_rows,
-            page_layout=self.page_layout(4) if self.planar_scales else None,
+            page_layout=self.page_layout(self.group_tokens)
+            if self.planar_scales
+            else None,
+            group_tokens=self.group_tokens,
         )
 
     def validate(self) -> None:
@@ -300,9 +323,9 @@ class HostHistoryShape:
             or self.hot_slots != self.num_blocks * self.slots_per_block
         ):
             raise ValueError("Shared hot region needs num_blocks * k slots")
-        if self.kernel_block_tokens % 4:
+        if self.kernel_block_tokens % self.group_tokens:
             raise UnsupportedHostKVConfig(
-                "Host history kernel blocks must hold a multiple of four tokens"
+                "Host history kernel blocks must hold a multiple of the hot group size"
             )
         if self.dtype not in (torch.uint8, torch.int8, torch.float16):
             raise UnsupportedHostKVConfig(
@@ -327,10 +350,13 @@ class HostHistoryShape:
         for name, factors in (
             ("history groups", (self.num_groups,)),
             ("ready tokens", (self.num_kernel_blocks, self.kernel_block_tokens)),
-            ("hot token coordinates", (self.hot_slots, 4)),
+            ("hot token coordinates", (self.hot_slots, self.group_tokens)),
             ("hot page table", (self.max_requests, self.hot_slots)),
             ("selection", (self.read_rows, self.selection_width)),
-            ("group transfer elements", (8, self.kv_heads, self.head_dim)),
+            (
+                "group transfer elements",
+                (self.planes * self.group_tokens, self.kv_heads, self.head_dim),
+            ),
             ("selection grid Y", (triton.cdiv(self.selection_width, 128),)),
         ):
             limit = {
@@ -349,11 +375,7 @@ def _check_hot_alias(
     page boundary on a slot boundary (non-divisible strides are rejected at
     planning time)."""
     s = shape
-    slot_shape = (
-        (s.hot_slots, s.page_layout(4).page_size_bytes)
-        if s.planar_scales
-        else (s.hot_slots, 2, 4, s.kv_heads, s.head_dim)
-    )
+    slot_shape = s.hot_shape()
     storage = view.untyped_storage()
     if (
         view.shape != slot_shape
@@ -369,22 +391,18 @@ def _check_hot_alias(
 
 
 def hot_alias_view(index: torch.Tensor, shape: HostHistoryShape) -> torch.Tensor:
-    """Alias ``[num_blocks, P_pad]`` index storage as ``[num_blocks*k, 2, 4,
-    H, D]`` hot slots (planar: ``[num_blocks*k, slot_bytes]``).
-    No copy: the result shares the storage."""
+    """Alias padded index pages as hot slots without copying their storage."""
     s = shape
     storage = index.untyped_storage()
     raw = torch.empty(0, dtype=torch.uint8, device=index.device)
     raw.set_(storage, 0, (storage.nbytes(),))
-    slot_bytes = s.page_layout(4).page_size_bytes
+    slot_bytes = s.page_size_bytes(s.group_tokens)
     if storage.nbytes() != s.num_blocks * s.slots_per_block * slot_bytes:
         raise ValueError(
             f"Index storage of {storage.nbytes()} bytes is not {s.num_blocks} "
             f"pages of {s.slots_per_block} hot slots"
         )
-    if s.planar_scales:
-        return raw.view(s.dtype).view(s.hot_slots, slot_bytes)
-    return raw.view(s.dtype).view(s.hot_slots, 2, 4, s.kv_heads, s.head_dim)
+    return raw.view(s.dtype).view(s.hot_shape())
 
 
 def _planar_view(raw: torch.Tensor, tokens: int, s: HostHistoryShape) -> KVCacheView:
@@ -466,12 +484,14 @@ class HostHistoryStore:
             h,
             d,
         )
-        if s.planar_scales:
+        if s.planes == 1:
+            dims = (s.num_blocks, s.kernel_blocks_per_block, layers, kbs, d)
+        elif s.planar_scales:
             dims = (
                 s.num_blocks,
                 s.kernel_blocks_per_block,
                 layers,
-                s.page_layout(kbs).page_size_bytes,
+                s.page_size_bytes(kbs),
             )
         self.region = None
         self._registration_finalizer = None
@@ -528,9 +548,7 @@ class HostHistoryStore:
             self.hot: torch.Tensor | list[torch.Tensor]
             if hot_views is None:
                 self.hot = torch.zeros(
-                    (layers, slots, s.page_layout(4).page_size_bytes)
-                    if s.planar_scales
-                    else (layers, slots, 2, 4, h, d),
+                    (layers, *s.hot_shape()),
                     dtype=s.dtype,
                     device=device,
                 )
@@ -569,13 +587,14 @@ class HostHistoryStore:
             self.hot_block_table = (
                 torch.arange(slots, **i32).unsqueeze(0).repeat(s.max_requests, 1)
             )
-            self.staging = torch.empty(
-                (s.max_write_rows, s.page_layout(1).page_size_bytes)
-                if s.planar_scales
-                else (s.max_write_rows, 2, 1, h, d),
-                dtype=s.dtype,
-                device=device,
-            )
+            staging_shape: tuple[int, ...]
+            if s.planes == 1:
+                staging_shape = (s.max_write_rows, 1, d)
+            elif s.planar_scales:
+                staging_shape = (s.max_write_rows, s.page_size_bytes(1))
+            else:
+                staging_shape = (s.max_write_rows, 2, 1, h, d)
+            self.staging = torch.empty(staging_shape, dtype=s.dtype, device=device)
             self.write_plan: WritePlan | None = None
             self.write_plan_all_prefill = False
             self.write_plan_kind = "none"
@@ -688,7 +707,8 @@ class HostHistoryStore:
     def host_page(self, block_id: int) -> torch.Tensor:
         """Pinned CPU bytes of one history block, all layers:
         ``[ratio, layers, 2, kernel_block_tokens, H, D]`` for legacy formats,
-        ``[ratio, layers, member_bytes]`` for planar pages, contiguous."""
+        ``[ratio, layers, member_bytes]`` for planar pages, or
+        ``[ratio, layers, kernel_block_tokens, row_bytes]`` for MLA."""
         if not 0 <= block_id < self.shape.num_blocks:
             raise IndexError(f"history block {block_id} is out of range")
         page = int(self.page_of_cpu[block_id])
@@ -1035,7 +1055,7 @@ class HostHistoryStore:
 
 
 class HostHistoryLayer:
-    """One QSA layer's view of the store: write, gather and the hot cache."""
+    """One attention layer's view of the store and its hot cache."""
 
     def __init__(self, store: HostHistoryStore, index: int, name: str) -> None:
         self.store, self.index, self.name = store, index, name
@@ -1046,7 +1066,9 @@ class HostHistoryLayer:
         self._host_strides = self.host_view.stride()[:5]
         self._copy_kwargs: dict[str, int] = {}
         self._stage_scale_offset = 0
-        if s.planar_scales:
+        if s.planes == 1:
+            self.hot_rows = self.hot.squeeze(2)
+        elif s.planar_scales:
             # Each subpage has a uniform history-row stride. Flattening all
             # subpages would cross other workers and logical index payloads.
             self.host_cache = [
@@ -1057,14 +1079,14 @@ class HostHistoryLayer:
                 _planar_view(self.host_device[:, sub], s.kernel_block_tokens, s)
                 for sub in range(s.kernel_blocks_per_block)
             ]
-            self.hot_cache = _planar_view(self.hot, 4, s)
+            self.hot_cache = _planar_view(self.hot, s.group_tokens, s)
             self.key_cache, self.value_cache = self.hot_cache.key, self.hot_cache.value
             self.key_scale_cache = self.hot_cache.key_scale
             self.value_scale_cache = self.hot_cache.value_scale
             self.staging_cache = _planar_view(store.staging, 1, s)
             host_layout, hot_layout = (
                 s.page_layout(s.kernel_block_tokens),
-                s.page_layout(4),
+                s.page_layout(s.group_tokens),
             )
             self._host_strides = (
                 *self.host_view.stride()[:2],
@@ -1092,6 +1114,71 @@ class HostHistoryLayer:
         self.eviction_hand = store.eviction_hand[index]
         self.rows_per_pass = s.rows_per_pass
         self.kernel_block_tokens = s.kernel_block_tokens
+
+    def staging_rows(self, n: int) -> torch.Tensor:
+        """One-token staging pages for the MLA encoder."""
+        return self.store.staging[:n]
+
+    def write_rows(self, rows: torch.Tensor, slot_mapping: torch.Tensor) -> None:
+        """Copy encoded bytes to host and any resident hot rows, then publish."""
+        store, s = self.store, self.store.shape
+        n = slot_mapping.numel()
+        if n == 0:
+            return
+        slots = slot_mapping.contiguous()
+        hk.write_mla_rows[(n,)](
+            rows, slots, self.host_device, self.hot_rows, self.group_to_slot,
+            store.page_of, rows.stride(0), *self._host_strides[:2],
+            s.kernel_block_tokens, s.kernel_blocks_per_block, s.group_tokens,
+            s.head_dim, triton.next_power_of_2(s.head_dim),
+        )  # fmt: skip
+        hk.commit_slots[(triton.cdiv(n, 256),)](
+            slots, store.ready, store.page_of,
+            s.kernel_block_tokens * s.kernel_blocks_per_block, n, 256,
+        )  # fmt: skip
+
+    def gather_slots(self, slots: torch.Tensor) -> torch.Tensor:
+        """Map physical slots to hot token IDs, preserving order and padding.
+
+        The result shares scratch with every layer and lasts until the next
+        gather. The launches depend only on fixed geometry and tensor shapes.
+        """
+        store, s = self.store, self.store.shape
+        rows, width = slots.shape
+        out = store.indices[:rows, :width]
+        if slots.numel() == 0:
+            return out
+        m = store.max_misses
+        kernels.clear_wanted[(triton.cdiv(m, 256),)](
+            store.wanted, store.wanted_groups, store.wanted_count, 256
+        )
+        kernels.begin_gather[(1,)](store.wanted_count, store.miss_count, self.clock)
+        grid = (rows, triton.cdiv(width, 128))
+        hk.mark_slots[grid](
+            slots, store.wanted, store.wanted_groups, store.wanted_count,
+            *slots.stride(), width, s.group_tokens, m, 128,
+        )  # fmt: skip
+        self._fill_from_marks()
+        hk.remap_slots[grid](
+            slots, self.group_to_slot, out, *slots.stride(), out.stride(0),
+            width, s.group_tokens, 128,
+        )  # fmt: skip
+        return out
+
+    def read_rows(self, slots: torch.Tensor) -> torch.Tensor:
+        """Read physical slots via UVA without using or changing the hot pool."""
+        store, s = self.store, self.store.shape
+        out = torch.empty(
+            (*slots.shape, s.head_dim), dtype=s.dtype, device=slots.device
+        )
+        if slots.numel():
+            hk.gather_rows[(slots.numel(),)](
+                self.host_device, out, store.page_of, slots.reshape(-1),
+                None, None, None, *self._host_strides[:2], s.kernel_block_tokens,
+                s.kernel_blocks_per_block, s.group_tokens, s.head_dim,
+                triton.next_power_of_2(s.head_dim), DIRECT=True,
+            )  # fmt: skip
+        return out
 
     # ----- writes ---------------------------------------------------------
 
@@ -1491,17 +1578,26 @@ class HostHistoryLayer:
                 store.victim_slots, store.victim_slots, self.eviction_hand, m,
                 s.hot_slots, 256, False, debug=store.debug,
             )  # fmt: skip
-        hk.gather_groups[(store.gather_workers,)](
-            self.host_device, self.hot, store.ready, store.miss_groups,
-            store.miss_slots, store.miss_count, store.page_of,
-            *self._host_strides, s.kernel_blocks_per_block,
-            s.kernel_block_tokens, s.kv_heads, s.head_dim,
-            triton.next_power_of_2(8 * s.kv_heads * s.head_dim),
-            Map=self.group_to_slot, Owner=self.slot_owner, Age=self.age,
-            Clock=self.clock, Victims=store.victim_slots, Hand=self.eviction_hand,
-            S=s.hot_slots, M=m, ALLOCATE=fast,
-            **self._copy_kwargs,
-        )  # fmt: skip
+        if s.planes == 1:
+            hk.gather_rows[(store.gather_workers,)](
+                self.host_device, self.hot_rows, store.page_of, store.miss_groups,
+                store.miss_slots, store.miss_count, store.ready,
+                *self._host_strides[:2], s.kernel_block_tokens,
+                s.kernel_blocks_per_block, s.group_tokens, s.head_dim,
+                triton.next_power_of_2(s.group_tokens * s.head_dim),
+            )  # fmt: skip
+        else:
+            hk.gather_groups[(store.gather_workers,)](
+                self.host_device, self.hot, store.ready, store.miss_groups,
+                store.miss_slots, store.miss_count, store.page_of,
+                *self._host_strides, s.kernel_blocks_per_block,
+                s.kernel_block_tokens, s.kv_heads, s.head_dim,
+                triton.next_power_of_2(8 * s.kv_heads * s.head_dim),
+                Map=self.group_to_slot, Owner=self.slot_owner, Age=self.age,
+                Clock=self.clock, Victims=store.victim_slots, Hand=self.eviction_hand,
+                S=s.hot_slots, M=m, ALLOCATE=fast,
+                **self._copy_kwargs,
+            )  # fmt: skip
         if classed:
             assert counters is not None
             hk.age_prefill_misses[(triton.cdiv(m, 256),)](
@@ -1625,7 +1721,7 @@ class HostHistoryLayer:
             for token in range(max(0, length - 32), length):
                 if not ready[slot(req, token)]:
                     raise ValueError("tail KV is not committed")
-                groups.add(slot(req, token) // 4)
+                groups.add(slot(req, token) // s.group_tokens)
         if (token_to_req < 0).any() or (token_to_req >= len(lengths)).any():
             raise ValueError("invalid host history request row")
         for row, req in zip(selection.tolist(), token_to_req.tolist()):
@@ -1637,7 +1733,7 @@ class HostHistoryLayer:
                     raise ValueError("host history selection past length")
                 if not ready[slot(req, token)]:
                     raise ValueError("selected KV is not committed")
-                row_groups.add(slot(req, token) // 4)
+                row_groups.add(slot(req, token) // s.group_tokens)
             if len(row_groups) > s.row_groups:
                 raise ValueError("host history QSA group bound exceeded")
             groups |= row_groups
@@ -1652,6 +1748,34 @@ class HostHistoryLayer:
             ]
             if (pages < 0).any():
                 raise ValueError("unbound host page read")
+
+
+def for_each_slot_pass(
+    layer: HostHistoryLayer, slots: torch.Tensor, attend, *, single_pass: bool
+) -> None:
+    """Gather each planned interval and consume it before the next gather."""
+    rows = slots.shape[0]
+    if rows == 0:
+        return
+    store, s = layer.store, layer.store.shape
+    if single_pass:
+        passes = [(0, rows)]
+    elif store.step_passes is not None:
+        passes = store.step_passes
+    else:
+        from .planning import plan_passes
+
+        row_groups, tail_groups, groups = s.conservative_pass_geometry()
+        passes = plan_passes(
+            [rows] + [0] * (s.max_requests - 1),
+            groups,
+            store.available_slots,
+            s.read_rows,
+            row_groups=row_groups,
+            tail_groups=tail_groups,
+        )
+    for start, end in passes:
+        attend(start, end, layer.gather_slots(slots[start:end]))
 
 
 def for_each_pass(

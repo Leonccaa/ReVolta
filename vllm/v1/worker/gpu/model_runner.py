@@ -856,7 +856,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
         s = store.shape
         rows = [host_step.requests[req_id][0] for req_id in input_batch.req_ids]
-        if max(rows, default=0) <= s.decode_rows:
+        # Hy4 (one-plane MLA rows) keeps the single-pass graph path only where
+        # its attention decodes: every request has 1 or decode_rows rows and
+        # none prefills. Any other short step plans its passes.
+        hy4_planned = s.planes == 1 and (
+            len(set(rows)) > 1
+            or rows[0] not in (1, s.decode_rows)
+            or bool(input_batch.is_prefilling_np.any())
+        )
+        if max(rows, default=0) <= s.decode_rows and not hy4_planned:
             store.set_step_plan(host_step.hot_slots or None, None)
             return
         if s.prefill_gather == "union":

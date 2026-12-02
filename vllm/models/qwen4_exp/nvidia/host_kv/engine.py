@@ -1,15 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Bind a worker's host history store to its QSA layers (long-context mode).
+"""Bind a worker's host history store to its main attention layers.
 
-``KVCacheConfig.host_kv_layers`` names the QSA layers whose main K/V has no
+``KVCacheConfig.host_kv_layers`` names the layers whose main K/V has no
 GPU tensor (``main_kv_placement="host"``). The model runner calls
 ``build_host_history_store`` once, after the KV cache tensors exist and
 before any CUDA graph capture; every such layer then carries
-``layer.host_history`` (a ``HostHistoryLayer``) and the QSA forward reads and
-writes through it. ``begin_blocks`` must see every new history block ID
-before the step that first writes it (the runner forwards the scheduler's
-``new_block_ids_to_zero``).
+``layer.host_history`` (a ``HostHistoryLayer``) for its forward reads and writes.
+``begin_blocks`` must see every new history block ID before the step that first
+writes it (the runner forwards the scheduler's ``new_block_ids_to_zero``).
 """
 
 from __future__ import annotations
@@ -23,6 +22,7 @@ from vllm.logger import init_logger
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
+    MLAAttentionSpec,
     UniformTypeKVCacheSpecs,
 )
 
@@ -101,16 +101,24 @@ def build_host_history_store(
         raise RuntimeError("Host main K/V kernel blocks must divide a page")
 
     parallel = vllm_config.parallel_config
-    sharded = bool(getattr(layers[0], "qsa_dcp_sharded", False))
+    mla = isinstance(spec, MLAAttentionSpec)
+    sharded = (
+        spec.dcp_sharded if mla else bool(getattr(layers[0], "qsa_dcp_sharded", False))
+    )
     dcp_world, dcp_rank = 1, 0
     if sharded:
         from vllm.distributed import get_dcp_group
 
         group = get_dcp_group()
         dcp_world, dcp_rank = group.world_size, group.rank_in_group
-    widths = {layer.indexer.output_width for layer in layers}
-    if len(widths) != 1:
-        raise RuntimeError("Host main K/V layers need one selection width")
+    if mla:
+        # This field comes from the MLA geometry integration.
+        selection_width = getattr(plan.geometry, "hot_selection_width")  # noqa: B009
+    else:
+        widths = {layer.indexer.output_width for layer in layers}
+        if len(widths) != 1:
+            raise RuntimeError("Host main K/V layers need one selection width")
+        selection_width = widths.pop()
     from vllm.config.compilation import CUDAGraphMode
 
     from .planning import validate_graph_capacity
@@ -138,10 +146,12 @@ def build_host_history_store(
         kernel_blocks_per_block=storage_block // kernel_block,
         kernel_block_tokens=kernel_block,
         num_layers=len(names),
-        kv_heads=spec.num_kv_heads,
-        head_dim=spec.head_size,
-        dtype=spec.dtype,
-        layout_cache_dtype=spec.layout_cache_dtype("auto"),
+        kv_heads=1 if mla else spec.num_kv_heads,
+        head_dim=spec.page_size_bytes // storage_block if mla else spec.head_size,
+        dtype=torch.uint8 if mla else spec.dtype,
+        layout_cache_dtype="auto" if mla else spec.layout_cache_dtype("auto"),
+        group_tokens=plan.geometry.hot_group_tokens if mla else 4,
+        planes=1 if mla else 2,
         hot_slots=(
             kv_cache_config.num_blocks * plan.hot_slots_per_block
             if plan.hot_slots_per_block
@@ -149,10 +159,10 @@ def build_host_history_store(
         ),
         slots_per_block=plan.hot_slots_per_block,
         max_requests=vllm_config.scheduler_config.max_num_seqs,
-        selection_width=widths.pop(),
+        selection_width=selection_width,
         max_write_rows=vllm_config.scheduler_config.max_num_batched_tokens,
         row_groups=plan.geometry.hot_row_groups,
-        tail_groups=TAIL_GROUPS,
+        tail_groups=plan.geometry.hot_tail_groups if mla else TAIL_GROUPS,
         dcp_world_size=dcp_world,
         dcp_rank=dcp_rank,
         interleave=parallel.cp_kv_cache_interleave_size if sharded else 1,

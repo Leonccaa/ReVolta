@@ -300,7 +300,10 @@ class SchedulerOffloadConfig(NamedTuple):
             if (
                 sliding_window_size_in_blocks is None
                 or sliding_window_size_in_blocks <= 1
-                or not is_draft_sliding_window_group(spec, group_idx)
+                or not (
+                    spec.kv_cache_config.host_kv_layers
+                    or is_draft_sliding_window_group(spec, group_idx)
+                )
             ):
                 return None
             kv_spec = spec.kv_cache_config.kv_cache_groups[group_idx].kv_cache_spec
@@ -607,6 +610,12 @@ class OffloadingConnectorScheduler:
             and speculative_config.use_eagle_kv_cache()
             else None
         )
+
+        plan = self.kv_cache_config.long_context_plan
+        if self.kv_cache_config.host_kv_layers and plan is not None:
+            span = plan.geometry.block_tokens
+            # Keep NEW_LOAD on the host main-page grid even without Mamba.
+            self._mamba_align_size = self._mamba_align_size or span
 
         # Opt-in cross-group hit contract (kernel_config.qsa_cross_group_hit_check).
         self._hash_block_size: int = spec.hash_block_size

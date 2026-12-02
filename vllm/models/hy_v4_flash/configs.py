@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The text configuration of the HYV4 Flash checkpoint."""
+"""Text and vision-language configurations for HYV4 Flash."""
 
 from copy import deepcopy
 from typing import Any
@@ -99,7 +99,11 @@ class HYV4FlashConfig(PretrainedConfig):
     def from_dict(cls, config_dict: dict[str, Any], **kwargs: Any):
         config_dict = deepcopy(config_dict)
         text = config_dict.pop("text_config", {})
-        config_dict.pop("vision_config", None)
+        vision = config_dict.pop("vision_config", None)
+        if vision is not None:
+            return HYV4FlashVLConfig.from_dict(
+                {**config_dict, "text_config": text, "vision_config": vision}, **kwargs
+            )
         config_dict.update(text)
         config_dict["model_type"] = cls.model_type
         config_dict["architectures"] = ["HYV4FlashForCausalLM"]
@@ -176,3 +180,97 @@ class HYV4FlashConfig(PretrainedConfig):
         assert self.layer_types is not None and self.rope_parameters is not None
         rope = self.rope_parameters
         return deepcopy(rope.get(self.layer_types[layer_idx], rope))
+
+
+# Adapted from vLLM #68296.
+class HYV4VLVisionConfig(PretrainedConfig):
+    """Vision tower and projector configuration for HYV4 VL."""
+
+    model_type = "hy_v4_vl_vision"
+    base_config_key = "vision_config"
+
+    def __init__(
+        self,
+        hidden_size=1152,
+        intermediate_size=4304,
+        num_hidden_layers=27,
+        num_attention_heads=16,
+        num_channels=3,
+        patch_size=16,
+        spatial_merge_size=2,
+        spatial_patch_size=1,
+        temporal_patch_size=1,
+        out_hidden_size=None,
+        hidden_act="gelu",
+        rms_norm_eps=1e-5,
+        max_image_size=2048,
+        interpolate_mode="bilinear",
+        cat_extra_token=0,
+        perceive_intermediate_size=None,
+        use_image_newline_token=True,
+        **kwargs,
+    ):
+        super().__init__(**kwargs)
+        self.hidden_size = hidden_size
+        self.intermediate_size = intermediate_size
+        self.num_hidden_layers = num_hidden_layers
+        self.num_attention_heads = num_attention_heads
+        self.num_channels = num_channels
+        self.patch_size = patch_size
+        self.spatial_merge_size = spatial_merge_size
+        self.spatial_patch_size = spatial_patch_size
+        self.temporal_patch_size = temporal_patch_size
+        self.out_hidden_size = out_hidden_size
+        self.hidden_act = hidden_act
+        self.rms_norm_eps = rms_norm_eps
+        self.max_image_size = max_image_size
+        self.interpolate_mode = interpolate_mode
+        self.cat_extra_token = cat_extra_token
+        self.perceive_intermediate_size = perceive_intermediate_size
+        self.use_image_newline_token = use_image_newline_token
+
+
+class HYV4FlashVLConfig(PretrainedConfig):
+    model_type = HYV4FlashConfig.model_type
+    sub_configs = {
+        "text_config": HYV4FlashConfig,
+        "vision_config": HYV4VLVisionConfig,
+    }
+
+    def __init__(
+        self,
+        text_config=None,
+        vision_config=None,
+        image_start_token_id=120118,
+        image_end_token_id=120119,
+        image_token_id=120120,
+        image_newline_token_id=120121,
+        video_start_token_id=120122,
+        video_end_token_id=120123,
+        video_token_id=120124,
+        **kwargs,
+    ):
+        kwargs["architectures"] = ["HYV4FlashVLForConditionalGeneration"]
+        self.text_config = HYV4FlashConfig.from_dict({**kwargs, **(text_config or {})})
+        self.vision_config = HYV4VLVisionConfig(**(vision_config or {}))
+        if self.vision_config.out_hidden_size is None:
+            self.vision_config.out_hidden_size = self.text_config.hidden_size
+        self.image_start_token_id = image_start_token_id
+        self.image_end_token_id = image_end_token_id
+        self.image_token_id = image_token_id
+        self.image_newline_token_id = image_newline_token_id
+        self.video_start_token_id = video_start_token_id
+        self.video_end_token_id = video_end_token_id
+        self.video_token_id = video_token_id
+        super().__init__(**kwargs)
+
+    def update(self, config_dict: dict[str, Any]) -> None:
+        # Keep the flat text overrides accepted by the previous Flash config.
+        text_overrides = {
+            key: value
+            for key, value in config_dict.items()
+            if key not in {"architectures", "model_type"}
+            and hasattr(self.text_config, key)
+        }
+        self.text_config.update(text_overrides)
+        super().update(config_dict)

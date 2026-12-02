@@ -855,6 +855,36 @@ def _warmup_moe_dense_stage_layers(
             )
             calls += 2
     calls += _warmup_moe_grouped_qpn(moe_layers)
+    calls += _warmup_moe_hy4_grouped(moe_layers)
+    return calls
+
+
+def _warmup_moe_hy4_grouped(moe_layers: list[torch.nn.Module]) -> int:
+    """Load one variant per eight-row band before graph capture."""
+    layer = next((m for m in moe_layers if m.sm70_awq_hy4_grouped_decode), None)
+    if layer is None:
+        return 0
+    device = layer.w13_tm_weight.device
+    calls = 0
+    for rows in range(1, sm70_ops.HY4_AWQ_GROUPED_DECODE_MAX_TOKENS + 1, 8):
+        routes = rows * 16
+        x = torch.zeros((rows, 1536), dtype=torch.float16, device=device)
+        ids = torch.arange(routes, dtype=torch.int32, device=device).view(rows, 16)
+        topk = torch.full((rows, 16), 1 / 16, dtype=torch.float32, device=device)
+        sm70_ops.hy4_awq_grouped_decode_sm70_out(
+            torch.empty_like(x),
+            x.new_empty((routes, 384)),
+            x.new_empty((routes, x.size(1))),
+            layer._awq_moe_buf_grouped_plan,
+            x,
+            layer.w13_tm_weight,
+            layer.w13_tm_scales,
+            layer.w2_tm_weight,
+            layer.w2_tm_scales,
+            ids,
+            topk,
+        )
+        calls += 1
     return calls
 
 

@@ -4265,6 +4265,33 @@ AWQ_GROUPED_DECODE_PLAN_INTS = 1928
 AWQ_GROUPED_DECODE_MAX_TOKENS = 48
 
 
+# kPlanRows + kMaxRoutes in hy4_awq_grouped_decode_sm70.cu.
+HY4_AWQ_GROUPED_DECODE_PLAN_INTS = 8 + 4 * 32 * 16
+HY4_AWQ_GROUPED_DECODE_MAX_TOKENS = 32
+
+
+def hy4_awq_grouped_decode_sm70_out(
+    out: torch.Tensor,
+    intermediate: torch.Tensor,
+    route_out: torch.Tensor,
+    plan: torch.Tensor,
+    x: torch.Tensor,
+    w13: torch.Tensor,
+    s13: torch.Tensor,
+    w2: torch.Tensor,
+    s2: torch.Tensor,
+    ids: torch.Tensor,
+    topk: torch.Tensor,
+) -> None:
+    _op("hy4_awq_grouped_decode_sm70_out")(
+        out, intermediate, route_out, plan, x, w13, s13, w2, s2, ids, topk
+    )
+
+
+if hasattr(torch.ops._C, "hy4_awq_grouped_decode_sm70_out"):
+    register_fake("_C::hy4_awq_grouped_decode_sm70_out")(lambda *args: None)
+
+
 def awq_moe_grouped_decode_sm70_out(
     out: torch.Tensor,
     intermediate: torch.Tensor,

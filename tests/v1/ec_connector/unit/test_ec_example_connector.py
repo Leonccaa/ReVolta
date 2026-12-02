@@ -72,6 +72,8 @@ def mock_vllm_config_producer(temp_storage):
     config.ec_transfer_config = Mock()
     config.ec_transfer_config.get_from_extra_config = Mock(return_value=temp_storage)
     config.ec_transfer_config.is_ec_producer = True
+    config.is_ec_consumer_only = False
+    config.model_config = Mock(model="model", dtype=torch.float16)
     return config
 
 
@@ -82,6 +84,8 @@ def mock_vllm_config_consumer(temp_storage):
     config.ec_transfer_config = Mock()
     config.ec_transfer_config.get_from_extra_config = Mock(return_value=temp_storage)
     config.ec_transfer_config.is_ec_producer = False
+    config.is_ec_consumer_only = False
+    config.model_config = Mock(model="model", dtype=torch.float16)
     return config
 
 
@@ -97,6 +101,22 @@ def mock_request_with_3_mm():
 
 
 # ------------------ Unit Tests ------------------ #
+def test_compatible_cache_loads_on_cpu(
+    mock_vllm_config_producer, mock_vllm_config_consumer
+):
+    producer = ECExampleConnector(mock_vllm_config_producer, ECConnectorRole.WORKER)
+    consumer = ECExampleConnector(mock_vllm_config_consumer, ECConnectorRole.WORKER)
+    expected = torch.arange(16, dtype=torch.float32).reshape(2, 8)
+    producer.save_caches({"image": expected}, "image")
+    assert consumer.has_cache_item("image")
+    metadata = ECExampleConnectorMetadata()
+    metadata.add_mm_data(MMMeta.make_meta("image", 2))
+    consumer.bind_connector_metadata(metadata)
+    loaded: dict[str, torch.Tensor] = {}
+    consumer.start_load_caches(loaded)
+    assert torch.equal(loaded["image"], expected)
+
+
 class TestECExampleConnectorBasics:
     """Test basic EC connector functionality."""
 

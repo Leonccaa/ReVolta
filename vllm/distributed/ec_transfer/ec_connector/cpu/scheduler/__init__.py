@@ -24,6 +24,9 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.embedding_cache imp
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     get_encoder_output_width,
 )
+from vllm.distributed.ec_transfer.ec_connector.utils import (
+    consumer_cannot_encode_locally,
+)
 from vllm.logger import init_logger
 
 if TYPE_CHECKING:
@@ -153,11 +156,7 @@ class ECCPUScheduler:
         engine_id = self._ec_config.engine_id
         assert engine_id is not None
         dp_index = vllm_config.parallel_config.data_parallel_index
-        self._requires_remote = (
-            vllm_config.is_ec_consumer_only
-            and vllm_config.model_config.architecture
-            == "Qwen4ExpForConditionalGeneration"
-        )
+        self._requires_remote = consumer_cannot_encode_locally(vllm_config)
         # Producer scheduler steps can delay the reply to an XferReq.
         self._ack_timeout_s = float(
             self._ec_config.get_from_extra_config(

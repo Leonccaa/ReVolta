@@ -34,16 +34,25 @@ DeepStack features. NIXL producers and consumers must both use EC protocol 2.
 
 NIXL transfer with `ECCPUConnector` is experimental.
 
+- Encoder and inference instances must use the same ReVolta version. NIXL
+  rejects incompatible fingerprints; the shared-directory connector reports
+  an error for a missing or incompatible fingerprint.
 - After a force-kill, manually remove the stopped instance's
   `vllm_ec_*.mmap` file from `/dev/shm` once all its processes have exited.
 - Upstream NIXL/UCX can report a handle released while its READ is still
-  in flight.
+  in flight ([vLLM #71413](https://github.com/vllm-project/vllm/issues/71413),
+  [NIXL #2532](https://github.com/ai-dynamo/nixl/issues/2532)); the fix
+  ([NIXL #2540](https://github.com/ai-dynamo/nixl/pull/2540)) awaits a release
+  after NIXL 1.5.2.
 - A cancelled READ from one encoder can keep a request for the same image
   from another encoder waiting until its 60-second budget expires.
-- A backend rejection during streaming can terminate the response stream.
+- A backend rejection during streaming can terminate the response stream, as
+  with upstream vLLM.
 - Set the encoder's per-request image limit at least as high as the inference
   engine's, or set `ENCODER_MAX_BATCH_SIZE` to the encoder's limit in the proxy
-  to split larger batches.
+  to split larger batches; otherwise a merged subrequest can be rejected (400).
+- When both instances use `--trust-request-mm-kwargs`, a request containing one
+  image and one video with per-video `second_per_grid_ts` fails as a whole.
 - Per-item processing kwargs in requests with multiple videos can produce
   different cache keys on the encoder and inference engine.
 

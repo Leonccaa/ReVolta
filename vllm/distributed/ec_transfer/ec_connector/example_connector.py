@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
@@ -13,8 +14,15 @@ from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorMetadata,
     ECConnectorRole,
 )
+from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import (
+    compute_ec_compatibility_hash,
+)
+from vllm.distributed.ec_transfer.ec_connector.utils import (
+    consumer_cannot_encode_locally,
+)
 from vllm.logger import init_logger
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.version import __version__ as VLLM_VERSION
 
 if TYPE_CHECKING:
     from vllm.v1.request import Request
@@ -51,6 +59,15 @@ class ECExampleConnector(ECConnectorBase):
         super().__init__(vllm_config=vllm_config, role=role)
         # req_id -> index
         self._mm_datas_need_loads: dict[str, int] = {}
+        self._unavailable: set[str] = set()
+        self._encoder_cache_query: Callable[[Request, int], int | None] | None = None
+        self._requires_remote = consumer_cannot_encode_locally(vllm_config)
+        self._compat_hash = compute_ec_compatibility_hash(
+            VLLM_VERSION,
+            str(vllm_config.model_config.model),
+            str(vllm_config.model_config.dtype),
+            0,  # Shared files have no CPU cache block size.
+        )
         transfer_config = vllm_config.ec_transfer_config
         if transfer_config is not None:
             self._storage_path = transfer_config.get_from_extra_config(
@@ -120,7 +137,9 @@ class ECExampleConnector(ECConnectorBase):
         tensors = {"ec_cache": ec_cache.detach().cpu()}
         with TemporaryDirectory(dir=os.path.dirname(filename)) as tmp_dir:
             temporary = os.path.join(tmp_dir, os.path.basename(filename))
-            safetensors.torch.save_file(tensors, temporary)
+            safetensors.torch.save_file(
+                tensors, temporary, metadata={"compatibility_hash": self._compat_hash}
+            )
             os.replace(temporary, filename)
         logger.debug("Save cache successful for mm_hash %s", mm_hash)
 
@@ -137,7 +156,63 @@ class ECExampleConnector(ECConnectorBase):
         Returns:
             Bool indicate that media exists in cache or not
         """
-        return self._found_match_for_mm_data(identifier)
+        filename = self._generate_filename_debug(identifier)
+        if not os.path.exists(filename):
+            return False
+        with safetensors.safe_open(filename, framework="pt", device="cpu") as f:
+            metadata = f.metadata() or {}
+        stored_hash = metadata.get("compatibility_hash")
+        if stored_hash != self._compat_hash:
+            logger.error(
+                "EC cache compatibility mismatch: producer hash=%s, consumer "
+                "hash=%s (fingerprints use vLLM version, model and dtype)",
+                stored_hash,
+                self._compat_hash,
+            )
+            return False
+        return True
+
+    def bind_encoder_cache_query(
+        self, query: Callable[["Request", int], int | None]
+    ) -> None:
+        self._encoder_cache_query = query
+
+    def requires_encoder_cache_readmission(
+        self, request: "Request", input_id: int
+    ) -> bool:
+        return self._requires_remote and not self.has_cache_item(
+            request.mm_features[input_id].identifier
+        )
+
+    def ensure_cache_available(
+        self, request: "Request", num_computed_tokens: int
+    ) -> bool:
+        if not self._requires_remote:
+            return True
+        for i, feature in enumerate(request.mm_features):
+            pos = feature.mm_position
+            if pos.offset + pos.length <= num_computed_tokens:
+                continue
+            if (
+                self._encoder_cache_query is not None
+                and self._encoder_cache_query(request, i) == pos.get_num_embeds()
+            ):
+                continue
+            if not self.has_cache_item(feature.identifier):
+                logger.error(
+                    "EC consumer: request %s needs encoding %s, but it is "
+                    "unavailable and local encoding is disabled; failing request",
+                    request.request_id,
+                    feature.identifier,
+                )
+                self._unavailable.add(request.request_id)
+                return False
+        return True
+
+    def take_unavailable_requests(self) -> set[str]:
+        unavailable = self._unavailable
+        self._unavailable = set()
+        return unavailable
 
     def update_state_after_alloc(
         self,
@@ -175,11 +250,6 @@ class ECExampleConnector(ECConnectorBase):
     # ==============================
     # Helper functions
     # ==============================
-
-    def _found_match_for_mm_data(self, mm_hash) -> bool:
-        """Check if the cache is hit for the request."""
-        filename = self._generate_filename_debug(mm_hash)
-        return os.path.exists(filename)
 
     def _generate_foldername_debug(
         self,

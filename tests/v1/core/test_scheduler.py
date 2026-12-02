@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, Mock
 
 import msgspec
 import pytest
+import safetensors.torch
 import torch
 
 from vllm.config import (
@@ -226,6 +227,69 @@ def test_unavailable_encoder_input_fails_the_request_as_retryable(running):
     (output,) = outputs[request.client_index].outputs
     assert output.request_id == request.request_id
     assert output.finish_reason == FinishReason.ERROR
+
+
+@pytest.mark.parametrize(
+    "cache", ["compatible", "mismatch", "missing_metadata", "missing"]
+)
+def test_example_connector_consumer_cache_admission(tmp_path, cache):
+    config = ECTransferConfig(
+        ec_connector="ECExampleConnector",
+        ec_role="ec_consumer",
+        ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
+    )
+    scheduler = create_scheduler(
+        max_num_batched_tokens=128, max_model_len=128, use_ec_connector=config
+    )
+    connector = scheduler.ec_connector
+    connector._requires_remote = True
+    request = _make_encoder_instance_request(
+        scheduler, text_prefix=0, image_tokens=32, text_suffix=32
+    )
+    identifier = request.mm_features[0].identifier
+    filename = connector._generate_filename_debug(identifier)
+    if cache != "missing":
+        metadata = (
+            None
+            if cache == "missing_metadata"
+            else {
+                "compatibility_hash": connector._compat_hash
+                if cache == "compatible"
+                else "other"
+            }
+        )
+        safetensors.torch.save_file({"ec_cache": torch.ones(32, 8)}, filename, metadata)
+    output = scheduler.schedule()
+    if cache == "compatible":
+        assert request.request_id in output.num_scheduled_tokens
+        assert not output.scheduled_encoder_inputs.get(request.request_id)
+        return
+    assert request.request_id not in output.num_scheduled_tokens
+    results = scheduler.update_from_output(
+        output, ModelRunnerOutput(req_ids=[], req_id_to_index={})
+    )
+    assert request.status == RequestStatus.FINISHED_ERROR
+    assert results[request.client_index].outputs[0].finish_reason == FinishReason.ERROR
+    text_request = create_requests(num_requests=1, num_tokens=8)[0]
+    text_request.request_id = "next-text"
+    scheduler.add_request(text_request)
+    assert text_request.request_id in scheduler.schedule().num_scheduled_tokens
+
+
+def test_example_connector_local_encoder_on_missing_cache(tmp_path):
+    config = ECTransferConfig(
+        ec_connector="ECExampleConnector",
+        ec_role="ec_consumer",
+        ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
+    )
+    scheduler = create_scheduler(
+        max_num_batched_tokens=128, max_model_len=128, use_ec_connector=config
+    )
+    request = _make_encoder_instance_request(
+        scheduler, text_prefix=0, image_tokens=32, text_suffix=32
+    )
+    output = scheduler.schedule()
+    assert output.scheduled_encoder_inputs[request.request_id] == [0]
 
 
 def test_schedule_multimodal_requests():

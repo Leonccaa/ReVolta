@@ -49,3 +49,20 @@ class ECOutputAggregator:
         # `output` is the shared empty output whenever `output_rank` had no work,
         # so attach through the copy-on-write helper.
         return ModelRunnerOutput.with_ec_conn_output(output, aggregated)
+
+
+# Models whose EC consumer skips the vision tower and so cannot encode a
+# missing item locally; such a miss must fail the request instead.
+_CONSUMER_WITHOUT_ENCODER_ARCHITECTURES = frozenset(
+    {"Qwen4ExpForConditionalGeneration", "HYV4FlashVLForConditionalGeneration"}
+)
+
+
+def consumer_cannot_encode_locally(vllm_config) -> bool:
+    """True for an EC consumer-only instance of a model that drops its
+    vision tower in that role."""
+    return (
+        vllm_config.is_ec_consumer_only
+        and vllm_config.model_config.architecture
+        in _CONSUMER_WITHOUT_ENCODER_ARCHITECTURES
+    )

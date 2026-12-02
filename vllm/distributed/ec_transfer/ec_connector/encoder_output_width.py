@@ -37,8 +37,6 @@ def _measure_on_worker(worker: Any) -> dict[str, int]:
     if not runner.supports_mm_inputs or not get_pp_group().is_first_rank:
         return {}
     budget = MultiModalBudget(worker.vllm_config, MULTIMODAL_REGISTRY)
-    if budget.get_encoder_budget() <= 0:
-        return {}
     model = runner.get_model()
     widths: dict[str, int] = {}
     # Budgets are built from a set of modalities. Encoder collectives require
@@ -66,7 +64,7 @@ def _measure_on_worker(worker: Any) -> dict[str, int]:
 def measure_encoder_output_widths(
     vllm_config: "VllmConfig", collective_rpc: Callable[..., list[Any]]
 ) -> None:
-    """Record the encoder output widths on an EC producer's config.
+    """Record the encoder output widths on a CPU EC producer's config.
 
     Call after the model is loaded and before the KV cache is allocated: the
     Scheduler's connector reads the widths, and once the KV cache holds the
@@ -77,7 +75,11 @@ def measure_encoder_output_widths(
 
     """
     ec_config = vllm_config.ec_transfer_config
-    if ec_config is None or not ec_config.is_ec_producer:
+    if (
+        ec_config is None
+        or ec_config.ec_connector != "ECCPUConnector"
+        or not ec_config.is_ec_producer
+    ):
         return
     reports = [widths for widths in collective_rpc(_measure_on_worker) if widths]
     if not reports:

@@ -21,6 +21,7 @@ from vllm.config import (
     VllmConfig,
     set_current_vllm_config,
 )
+from vllm.distributed import parallel_state
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
 from vllm.distributed.ec_transfer.ec_connector.example_connector import (
     ECExampleConnector,
@@ -267,3 +268,49 @@ def test_epd_producer_skips_decoder_and_language_only_shards(monkeypatch, tmp_pa
     }
     torch.testing.assert_close(producer.visual.weight, torch.ones(2, 2))
     torch.testing.assert_close(producer.visual.bias, torch.ones(2))
+
+
+def test_epd_producer_embeds_markers_in_pruned_video(monkeypatch, tmp_path):
+    config = _epd_config(tmp_path, "ec_producer", deepstack_indexes=(0,))
+    config.model_config.multimodal_config = MultiModalConfig(
+        limit_per_prompt={"image": 0, "video": 1}, video_pruning_rate=0.5
+    )
+    hf_config = config.model_config.hf_config
+    hf_config.text_config.vocab_size = 8
+    hf_config.vision_start_token_id = 1
+    hf_config.vision_end_token_id = 2
+    hf_config.video_token_id = 3
+    monkeypatch.setattr(
+        parallel_state,
+        "_TP",
+        NS(world_size=1, rank_in_group=0, all_reduce=lambda x: x),
+    )
+    tokenizer = NS(encode=lambda text, **_: [4 if text == "<0.0 seconds>" else 5])
+    monkeypatch.setattr(model, "cached_tokenizer_from_config", lambda _: tokenizer)
+    video_features = torch.arange(16, dtype=torch.float32).reshape(2, 8)
+    monkeypatch.setattr(
+        model,
+        "Qwen3_VisionTransformer",
+        lambda *_, **__: Mock(
+            return_value=video_features, dtype=torch.float32, spatial_merge_size=2
+        ),
+    )
+
+    with set_current_vllm_config(config), torch.inference_mode():
+        producer = model.Qwen4ExpForConditionalGeneration(vllm_config=config)
+        weight_name = "model.language_model.embed_tokens.weight"
+        weight = torch.arange(32, dtype=torch.float32).reshape(8, 4)
+        assert not producer.skip_checkpoint_weight(weight_name)
+        assert producer.load_weights([(weight_name, weight)]) == {
+            "marker_embed_tokens.weight"
+        }
+        (encoded,) = producer.embed_multimodal(
+            pixel_values_videos=torch.zeros(8, 4),
+            video_grid_thw=torch.tensor([[2, 2, 2]]),
+            timestamps=[[0.0, 1.0]],
+        )
+
+    assert encoded.shape == (7, 13)
+    is_video = encoded[:, -1].bool()
+    torch.testing.assert_close(encoded[~is_video, :4], weight[[4, 1, 2, 5, 1, 2]])
+    torch.testing.assert_close(encoded[is_video, :8], video_features[:1])

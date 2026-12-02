@@ -1769,6 +1769,16 @@ class Qwen4ExpForConditionalGeneration(
         if self.encoder_only:
             self.language_model = StageMissingLayer("language_model")
             self._language_model_names = ["language_model"]
+            if self.is_multimodal_pruning_enabled:
+                # Pruned video output includes timestamp and vision markers.
+                self.marker_embed_tokens = VocabParallelEmbedding(
+                    config.text_config.vocab_size, config.text_config.hidden_size
+                )
+                self.hf_to_vllm_mapper = self.hf_to_vllm_mapper | WeightsMapper(
+                    orig_to_new_prefix={
+                        "language_model.model.embed_tokens.": "marker_embed_tokens.",
+                    }
+                )
             return
 
         if self.use_deepstack:
@@ -1904,21 +1914,23 @@ class Qwen4ExpForConditionalGeneration(
         # the disk tier serves the rest from the mapped checkpoint.
         return is_ple_checkpoint_shard(name)
 
-    def _is_visual_weight(self, name: str) -> bool:
+    def _is_encoder_weight(self, name: str) -> bool:
         mapped_name = self.hf_to_vllm_mapper._map_name(name)
-        return mapped_name is not None and mapped_name.startswith("visual.")
+        return mapped_name is not None and mapped_name.startswith(
+            ("visual.", "marker_embed_tokens.")
+        )
 
     @property
     def skip_checkpoint_weight(self) -> Callable[[str], bool] | None:
         if self.encoder_only:
-            return lambda name: not self._is_visual_weight(name)
+            return lambda name: not self._is_encoder_weight(name)
         if self.skip_vision_tower and not self.language_model_only:
-            return self._is_visual_weight
+            return self._is_encoder_weight
         return None
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         if self.encoder_only:
-            weights = (pair for pair in weights if self._is_visual_weight(pair[0]))
+            weights = (pair for pair in weights if self._is_encoder_weight(pair[0]))
         loader = AutoWeightsLoader(
             self,
             skip_prefixes=["visual."] if self.skip_vision_tower else None,

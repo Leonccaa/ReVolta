@@ -10,6 +10,7 @@ import torch
 from torch import nn
 
 from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
+from vllm.config import ECTransferConfig
 from vllm.distributed.ec_transfer.ec_connector import encoder_output_width as eow
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
@@ -51,7 +52,6 @@ def patched(monkeypatch):
     def patch_inputs(group, items):
         budget = SimpleNamespace(
             mm_max_toks_per_item=dict.fromkeys(items, 8),
-            get_encoder_budget=lambda: 8,
             processor=object(),
         )
         monkeypatch.setattr(budget_mod, "MultiModalBudget", lambda *_: budget)
@@ -182,8 +182,19 @@ def test_hy4_flash_vl_measures_image_and_video_merger_outputs(
     ]
 
 
-def test_producer_records_the_widths_its_encoder_ranks_agree_on():
-    config = create_ec_vllm_config(ec_role="ec_producer", encoder_output_widths={})
+def test_shared_directory_producer_skips_width_measurement():
+    config = create_ec_vllm_config()
+    config.ec_transfer_config = ECTransferConfig(
+        ec_connector="ECExampleConnector", ec_role="ec_producer"
+    )
+    collective_rpc = Mock(return_value=[{"image": 64}])
+    eow.measure_encoder_output_widths(config, collective_rpc)
+    collective_rpc.assert_not_called()
+
+
+@pytest.mark.parametrize("ec_role", ["ec_producer", "ec_both"])
+def test_cpu_producer_records_the_widths_its_encoder_ranks_agree_on(ec_role):
+    config = create_ec_vllm_config(ec_role=ec_role, encoder_output_widths={})
     reports = [{"image": 64}, {}, {"image": 64}]
     eow.measure_encoder_output_widths(config, lambda fn: reports)
     assert config.ec_transfer_config.mm_encoder_output_widths == {"image": 64}

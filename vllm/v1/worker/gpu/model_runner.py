@@ -1113,17 +1113,45 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_reqs = hidden_states.shape[0]
         from vllm.v1.sample.ops.topk_topp_sampler import warmup_top_k_top_p
 
+        num_logits = num_reqs
+        if self.rejection_sampler is not None:
+            num_logits = min(
+                self.max_num_reqs * self.decode_query_len, self.max_num_tokens
+            )
+            num_reqs = (num_logits + self.decode_query_len - 1) // self.decode_query_len
+            hidden_states = hidden_states.new_zeros(
+                (num_logits, hidden_states.shape[-1])
+            )
         logits = self.model.compute_logits(hidden_states)
         warmup_top_k_top_p(logits, self.vllm_config)
         dummy_input_batch = InputBatch.make_dummy(
-            num_reqs, num_reqs, self.input_buffers
+            num_reqs, num_logits, self.input_buffers
         )
 
-        # NOTE(woosuk): During the initial memory profiling, the sampler may skip
-        # top_k, top_p, and logprobs, using less GPU memory than what is possible
-        # during actual execution.
-        assert self.sampler is not None
-        self.sampler(logits, dummy_input_batch)
+        # Profile verification, including the target and all draft positions.
+        if self.rejection_sampler is not None and num_logits > num_reqs:
+            rows = torch.arange(
+                num_logits, dtype=torch.int32, device=hidden_states.device
+            )
+            dummy_input_batch.logits_indices = rows
+            # A budget-limited final request may have fewer verification rows.
+            dummy_input_batch.cu_num_logits_np = np.minimum(
+                np.arange(num_reqs + 1, dtype=np.int32) * self.decode_query_len,
+                num_logits,
+            )
+            dummy_input_batch.cu_num_logits = torch.from_numpy(
+                dummy_input_batch.cu_num_logits_np
+            ).to(hidden_states.device)
+            dummy_input_batch.expanded_idx_mapping = rows // self.decode_query_len
+            dummy_input_batch.expanded_local_pos = rows % self.decode_query_len
+            assert self.speculator is not None
+            self.rejection_sampler(
+                logits, dummy_input_batch, self.speculator.draft_logits
+            )
+        else:
+            # The default sampler may skip top_k, top_p, and logprobs.
+            assert self.sampler is not None
+            self.sampler(logits, dummy_input_batch)
 
     @torch.inference_mode()
     def _dummy_pooler_run(self, hidden_states: torch.Tensor) -> None:

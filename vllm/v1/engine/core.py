@@ -1082,7 +1082,11 @@ class EngineCore:
                 raise
             self._host_kv_quarantined = True
             if self.vllm_config.shutdown_timeout == 0:
-                logger.info("Host KV drain skipped (shutdown_timeout=0)")
+                logger.info(
+                    "Host KV final write-back skipped because --shutdown-timeout "
+                    "is 0; unwritten pages will miss after restart. To preserve "
+                    "them, set a positive timeout (recommended: 20 seconds)."
+                )
                 return
             logger.exception(
                 "Host KV shutdown quarantined (not a successful drain or SIGKILL): "

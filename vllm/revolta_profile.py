@@ -3,8 +3,9 @@
 """Process-wide defaults for the FP16 QSA SM70 TP4 serving profile.
 
 Imported before env_override imports torch, solely to remember environment
-provenance. Allocator policy stays in the launcher: model/TP information is not
-available here before CUDA initialization. Operator admission remains upstream.
+provenance. apply_revolta_allocator_default() sets the allocator later, once the
+KV connector is known and before workers start. Operator admission remains
+upstream.
 """
 
 import json

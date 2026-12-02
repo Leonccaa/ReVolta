@@ -46,18 +46,21 @@ vllm serve /data/revolta/models/hy4-flash-awq-g32 --served-model-name hy4-flash 
 
 In a container, give `--shm-size` at least the Host KV pool plus some margin (64g for the 48 GiB pool above).
 
-No environment variables are needed. On four V100 GPUs with `--tensor-parallel-size 4` and `--dtype half`, the ReVolta profile sets the tuned Hy4-flash values for both checkpoints, unless you set them yourself:
+No environment variables are needed. When `vllm serve` starts on four V100 GPUs with `--tensor-parallel-size 4` and `--dtype half`, the ReVolta profile sets the tuned Hy4-flash values for both checkpoints, unless you set them yourself:
 
 | Name | Value | Effect |
 | --- | --- | --- |
-| `VLLM_SM70_QUANT_BACKEND` | `turbomind` | Quantized linear layers use the TurboMind kernels. |
+| `VLLM_SM70_QUANT_BACKEND` | `turbomind` | Quantized linear layers use the TurboMind kernels. Not set when you set the switch for your checkpoint format yourself (`VLLM_SM70_AWQ_TURBOMIND` or `VLLM_SM70_NVFP4_TURBOMIND`). |
 | `VLLM_V2_CUDAGRAPH_MEM_MIB` | `384` | GPU memory reserved for CUDA graphs, measured for this launch. |
 | `OMP_NUM_THREADS` | `4` | CPU threads per GPU worker; without it vLLM uses one. |
-| `CUDA_DEVICE_ORDER` | `PCI_BUS_ID` | GPU numbering follows the PCI bus, as in the release image. |
 | `TOKENIZERS_PARALLELISM` | `false` | Same as the release image. |
 | `PYTORCH_CUDA_ALLOC_CONF`, `PYTORCH_ALLOC_CONF` | `expandable_segments:True` | Set only when neither is set and the KV connector is safe for expandable segments (`OffloadingConnector` is). `NCCL_GRAPH_REGISTER` is then set to `0`. |
 
 The profile also fills in these launch options when you leave them out: `--enable-prefix-caching`, `--max-num-seqs 8` and `--max-num-batched-tokens 2048` (the last only while chunked prefill, on by default, stays on). It applies them to `vllm serve` only. Pass an option to choose another value.
+
+The profile applies these values to the default single-node launch, where `vllm serve` starts its GPU workers as local processes. Offline use through the `LLM` class does not get them, and a Ray deployment uses the environment its worker processes were started with; export the values there.
+
+The release image sets `CUDA_DEVICE_ORDER=PCI_BUS_ID`; the profile does not set it. On a node with other GPUs besides the four V100s, select the V100s in `CUDA_VISIBLE_DEVICES` by UUID (from `nvidia-smi -L`) rather than by index.
 
 A value you export takes precedence. The startup log line `ReVolta profile {"enabled": true, ...}` lists the audited settings with their values and sources (`profile` or `environment`). See [Environment settings](configuration.md#environment-settings).
 

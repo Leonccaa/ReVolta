@@ -82,6 +82,26 @@ def test_no_engram_layers_adds_nothing() -> None:
     assert "lookback_token_ids" not in state.prepare_dummy_inputs(1, 1)
 
 
+def test_mrope_keeps_runner_logical_positions() -> None:
+    state = make_state()
+    batch, req_states = make_inputs([0, 3, 0, 0], [1], 1)
+    batch.positions = torch.arange(3, 7)
+    batch.query_start_loc = torch.tensor([0, 4])
+    batch.num_tokens_after_padding = 4
+    req_states.prefill_len = SimpleNamespace(gpu=torch.tensor([0, 7, 0, 0]))
+    axes = torch.tensor([[3, 3, 3, 5], [3, 3, 4, 5], [3, 4, 3, 5]])
+    state.rope_state = SimpleNamespace(
+        prepare_positions=lambda *args: None, get_positions=lambda n: axes[:, :n]
+    )
+    prepared = state.prepare_inputs(batch, req_states)
+    assert prepared["positions"] is batch.positions
+    assert torch.equal(prepared["rope_positions"], axes)
+    assert prepared["lookback_token_ids"].tolist() == [[8, 9]]
+    dummy = state.prepare_dummy_inputs(1, 4)
+    assert "positions" not in dummy  # The graph uses the runner's 1D buffer.
+    assert torch.equal(dummy["rope_positions"], axes)
+
+
 @pytest.mark.parametrize("quantized", [False, True])
 def test_hy4_flash_defaults_to_model_runner_v2(quantized: bool) -> None:
     from vllm.config.vllm import VllmConfig

@@ -152,13 +152,14 @@ class FlashCompressedIndexer(nn.Module):
                 dcp_sharded=self.dcp_world > 1,
             ),
         )
+        # Each raw key is followed by its time, height and width coordinates.
         self.tail_cache = FlashCache(
             vllm_config,
             f"{prefix}.tail_cache",
             CircularBufferSpec(
                 block_size=self.ring,
                 num_kv_heads=1,
-                head_size=self.dim + 1,
+                head_size=self.dim + 3,
                 dtype=torch.float32,
                 dcp_sharded=False,
             ),
@@ -179,7 +180,7 @@ class FlashCompressedIndexer(nn.Module):
         self,
         hidden: torch.Tensor,
         q_c: torch.Tensor,
-        positions: torch.Tensor,
+        rope_positions: torch.Tensor,
         inv_freq: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
@@ -197,12 +198,13 @@ class FlashCompressedIndexer(nn.Module):
         pages_per_block = self.k_cache.spec.storage_block_size // page
         table, ring_table = metadata.block_table, tail_metadata.block_table
         raw = workspace.raw[:rows]
-        group_positions = workspace.positions[:rows]
+        group_positions = workspace.rope_positions[:, :rows]
+        rope_axes = rope_positions.expand(3, -1)
         # Rows of one verify block share a ring: write every key first so a
         # row that closes a group sees members from earlier rows of its block.
         store_ring_keys[(rows,)](
             keys,
-            positions,
+            rope_axes,
             metadata.seq_lens,
             slots,
             ring_table,
@@ -210,6 +212,7 @@ class FlashCompressedIndexer(nn.Module):
             ring_table.stride(0),
             tail.stride(0),
             tail.stride(1),
+            rope_axes.stride(0),
             self.dim,
             self.ring,
         )
@@ -224,6 +227,7 @@ class FlashCompressedIndexer(nn.Module):
             ring_table.stride(0),
             tail.stride(0),
             tail.stride(1),
+            group_positions.stride(0),
             self.ratio,
             self.dim,
             self.ring,
@@ -233,6 +237,8 @@ class FlashCompressedIndexer(nn.Module):
         pooled = self.key_norm((values * gates.softmax(dim=1)).sum(dim=1)).to(
             keys.dtype
         )
+        if rope_positions.ndim == 1:
+            group_positions = group_positions[0]
         group_cos, group_sin = rotary_phases(group_positions, inv_freq)
         store_decode_group[(rows,)](
             self._rotate(pooled, group_cos, group_sin),
@@ -350,7 +356,7 @@ class FlashCompressedIndexer(nn.Module):
     def prepare_groups(
         self,
         keys: torch.Tensor,
-        positions: torch.Tensor,
+        rope_positions: torch.Tensor,
         inv_freq: torch.Tensor,
         span: QuerySpan,
         table: torch.Tensor,
@@ -362,31 +368,34 @@ class FlashCompressedIndexer(nn.Module):
         pages_per_block = self.k_cache.spec.storage_block_size // page
         first, end = span.prefix // self.ratio, span.length // self.ratio
         prev = span.prefix % self.ratio
+        rope_axes = rope_positions.expand(3, -1)
         if first < end:
             stop = end * self.ratio - span.prefix
             raw = keys[:stop].float()
-            group_pos = positions[:stop]
+            group_pos = rope_axes[:, :stop]
             if prev:
                 ring_start = first * self.ratio % self.ring
                 saved = tail[ring_id, ring_start : ring_start + prev][0]
                 raw = torch.cat((saved[:, : self.dim], raw), dim=0)
                 group_pos = torch.cat(
-                    (saved[:, self.dim].to(positions.dtype), group_pos)
+                    (saved[:, self.dim :].T.to(rope_positions.dtype), group_pos), dim=-1
                 )
             raw = raw.reshape(-1, self.ratio, self.dim)
-            group_pos = group_pos[:: self.ratio]
+            group_pos = group_pos[:, :: self.ratio]
             groups = torch.arange(first, end, device=keys.device)
             if self.dcp_group is not None:
                 owner = slice(
                     (self.dcp_rank - first) % self.dcp_world, None, self.dcp_world
                 )
-                raw, group_pos = raw[owner], group_pos[owner]
+                raw, group_pos = raw[owner], group_pos[:, owner]
                 groups = groups[owner] // self.dcp_world
             values = self.key_value_projection(raw)
             gates = self.key_gate_projection(raw) + self.intra_group_ape
             pooled = self.key_norm((values * gates.softmax(dim=1)).sum(dim=1)).to(
                 keys.dtype
             )
+            if rope_positions.ndim == 1:
+                group_pos = group_pos[0]
             cos, sin = rotary_phases(group_pos, inv_freq)
             pages = pool_page_ids(groups, table, page, pages_per_block)
             pool[pages, groups % page] = encode_index_keys(
@@ -401,14 +410,14 @@ class FlashCompressedIndexer(nn.Module):
                 torch.arange(tail_start, span.length, device=keys.device) % self.ring
             )
             tail[ring_id, ring_slots] = torch.cat(
-                (keys[start:].float(), positions[start:, None].float()), dim=-1
+                (keys[start:].float(), rope_axes[:, start:].T.float()), dim=-1
             )
 
     def forward(
         self,
         hidden: torch.Tensor,
         q_c: torch.Tensor,
-        positions: torch.Tensor,
+        rope_positions: torch.Tensor,
         inv_freq: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
@@ -420,13 +429,13 @@ class FlashCompressedIndexer(nn.Module):
         pool = self.k_cache.kv_cache
         page = pool.shape[1]
         pages_per_block = self.k_cache.spec.storage_block_size // page
-        columns = torch.arange(self.width, device=positions.device)
+        columns = torch.arange(self.width, device=keys.device)
         for req, span in enumerate(metadata.spans):
             begin, end, prefix, length = span
             table = metadata.block_table[req]
             self.prepare_groups(
                 keys[begin:end],
-                positions[begin:end],
+                rope_positions[..., begin:end],
                 inv_freq,
                 span,
                 table,

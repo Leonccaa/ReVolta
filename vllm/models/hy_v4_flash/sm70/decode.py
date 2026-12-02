@@ -21,6 +21,7 @@ def gather_decode_group(
     ring_table_stride,
     ring_page_stride,
     ring_row_stride,
+    group_axis_stride,
     RATIO: tl.constexpr,
     DIM: tl.constexpr,
     RING: tl.constexpr,
@@ -43,10 +44,11 @@ def gather_decode_group(
     )
     raw = tl.where(member[:, None] == RATIO - 1, current[None, :], saved)
     tl.store(Raw + (row * RATIO + member[:, None]) * DIM + d[None, :], raw)
-    first_position = tl.load(base + first * ring_row_stride + DIM, close, other=0).to(
-        tl.int64
-    )
-    tl.store(GroupPositions + row, first_position)
+    for axis in tl.static_range(3):
+        first_position = tl.load(
+            base + first * ring_row_stride + DIM + axis, close, other=0
+        ).to(tl.int64)
+        tl.store(GroupPositions + axis * group_axis_stride + row, first_position)
 
 
 @triton.jit
@@ -92,7 +94,7 @@ def store_decode_group(
 @triton.jit
 def store_ring_keys(
     Keys,
-    Positions,
+    RopePositions,
     Lengths,
     Slots,
     RingTable,
@@ -100,6 +102,7 @@ def store_ring_keys(
     ring_table_stride,
     ring_page_stride,
     ring_row_stride,
+    rope_axis_stride,
     DIM: tl.constexpr,
     RING: tl.constexpr,
 ):
@@ -113,7 +116,9 @@ def store_ring_keys(
         ring_dst = Ring + ring_id.to(tl.int64) * ring_page_stride
         ring_dst += (logical % RING) * ring_row_stride
         tl.store(ring_dst + d, tl.load(Keys + row * DIM + d).to(tl.float32))
-        tl.store(ring_dst + DIM, tl.load(Positions + row).to(tl.float32))
+        for axis in tl.static_range(3):
+            position = tl.load(RopePositions + axis * rope_axis_stride + row)
+            tl.store(ring_dst + DIM + axis, position.to(tl.float32))
 
 
 @triton.jit

@@ -222,7 +222,7 @@ class HYV4FlashAttention(nn.Module):
         k_pe: torch.Tensor,
         hidden_states: torch.Tensor,
         q_c: torch.Tensor,
-        positions: torch.Tensor,
+        rope_positions: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
         metadata: dict[str, FlashMetadata],
@@ -252,7 +252,7 @@ class HYV4FlashAttention(nn.Module):
                 groups = self.indexer.decode_groups(
                     hidden_states[:tokens],
                     q_c[:tokens],
-                    positions[:tokens],
+                    rope_positions[..., :tokens],
                     self.inv_freq,
                     cos[:tokens],
                     sin[:tokens],
@@ -275,7 +275,7 @@ class HYV4FlashAttention(nn.Module):
             )
         else:
             counts = self._eager_slots(
-                hidden_states, q_c, positions, cos, sin, metadata, indices, page
+                hidden_states, q_c, rope_positions, cos, sin, metadata, indices, page
             )
         if self.dcp_group is not None:
             indices = indices[:, :local_width]
@@ -484,7 +484,7 @@ class HYV4FlashAttention(nn.Module):
         self,
         hidden_states: torch.Tensor,
         q_c: torch.Tensor,
-        positions: torch.Tensor,
+        rope_positions: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
         metadata: dict[str, FlashMetadata],
@@ -497,7 +497,7 @@ class HYV4FlashAttention(nn.Module):
             self.indexer(
                 hidden_states[:tokens],
                 q_c[:tokens],
-                positions[:tokens],
+                rope_positions[..., :tokens],
                 self.inv_freq,
                 cos[:tokens],
                 sin[:tokens],
@@ -613,14 +613,14 @@ class HYV4FlashAttention(nn.Module):
         return torch.bmm(latent.transpose(0, 1), w_uv.transpose(1, 2)).transpose(0, 1)
 
     def forward(
-        self, positions: torch.Tensor, hidden_states: torch.Tensor
+        self, rope_positions: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
         q_c = self.q_a_layernorm(self.q_a_proj(hidden_states)[0])
         q = self.q_b_proj(q_c)[0].view(-1, self.num_local_heads, self.qk_head_dim)
         kv = self.kv_a_proj_with_mqa(hidden_states)[0]
         kv_c, k_pe = kv.split((self.kv_lora_rank, self.qk_rope_head_dim), -1)
         kv_c = self.kv_a_layernorm(kv_c.contiguous())
-        cos, sin = rotary_phases(positions, self.inv_freq)
+        cos, sin = rotary_phases(rope_positions, self.inv_freq)
         q_nope, q_pe = q.split((self.qk_nope_head_dim, self.qk_rope_head_dim), -1)
         q_pe = apply_rotary(q_pe, cos[:, None], sin[:, None])
         k_pe = apply_rotary(k_pe, cos, sin)
@@ -648,7 +648,15 @@ class HYV4FlashAttention(nn.Module):
             if tokens:
                 assert metadata is not None
                 latent = self._aggregate(
-                    q, kv_c, k_pe, hidden_states, q_c, positions, cos, sin, metadata
+                    q,
+                    kv_c,
+                    k_pe,
+                    hidden_states,
+                    q_c,
+                    rope_positions,
+                    cos,
+                    sin,
+                    metadata,
                 )
                 if tokens < q.shape[0]:
                     latent = torch.nn.functional.pad(

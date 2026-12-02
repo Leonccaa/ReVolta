@@ -135,6 +135,9 @@ class LongContextGeometry:
     hot_layers: int = 1
     hot_max_write_rows: int = 1
     hot_staged_writethrough: bool = False
+    hot_selection_width: int | None = None
+    """Columns of one row's selection; None is the QSA formula
+    ``4 * (hot_row_groups - 1) + 3``. Hy4 sets it from group_topk."""
     hot_query_heads: int = 1
     hot_head_dim: int = 256
     hot_kv_heads: int = 1
@@ -152,6 +155,11 @@ class LongContextGeometry:
     needs them, or that request preempts itself forever."""
     hot_layout_cache_dtype: str | None = None
     """Resolved planar main-owner format; legacy formats retain their old bill."""
+    state_decode_blocks_per_request: int | None = None
+    """State blocks per request in decode; absent in older saved geometries."""
+    state_sliding_prefill_blocks: int = 0
+    state_sliding_groups: int = 0
+    """In-flight prefill block budget and group count for request rounding."""
 
     @property
     def hot_page_layout(self) -> KVPageLayout | None:
@@ -196,7 +204,9 @@ class LongContextGeometry:
         from vllm.models.qwen4_exp.nvidia.host_kv.budget import history_metadata_bytes
 
         return sum(
-            history_metadata_bytes(self.local_block_tokens, self.hot_layers).values()
+            history_metadata_bytes(
+                self.local_block_tokens, self.hot_layers, self.hot_group_tokens
+            ).values()
         )
 
     @property
@@ -208,6 +218,12 @@ class LongContextGeometry:
             self.main_kv_bytes_per_block + self.logical_index_bytes_per_block,
             self.host_component_bytes_per_block,
         )
+
+    @property
+    def selection_width(self) -> int:
+        if self.hot_selection_width is not None:
+            return self.hot_selection_width
+        return 4 * (self.hot_row_groups - 1) + 3
 
     @property
     def hot_tail_groups(self) -> int:
@@ -263,13 +279,14 @@ class LongContextGeometry:
             num_layers=self.hot_layers,
             slot_bytes=self.hot_slot_bytes,
             max_requests=max_num_seqs,
-            selection_width=4 * (self.hot_row_groups - 1) + 3,
+            selection_width=self.selection_width,
             max_write_rows=self.hot_max_write_rows,
             staged_writethrough=self.hot_staged_writethrough,
             row_groups=self.hot_row_groups,
             tail_groups=self.hot_tail_groups,
             read_rows=self.hot_read_rows,
             page_layout=self.hot_page_layout,
+            group_tokens=self.hot_group_tokens,
         )
         payload = parts.pop("hot")
         workspace = sum(
@@ -354,6 +371,13 @@ class LongContextCapacityPlan:
         return max(self.hot_pool_min_groups, reserved_groups)
 
     @property
+    def hot_pool_unused(self) -> bool:
+        """Hy4 with main K/V on the GPU: nothing reads hot slots, so the pool
+        neither takes memory nor limits admission (QSA keeps its virtual pool
+        as the reference arm of the host placement)."""
+        return self.main_kv_on_gpu and self.geometry.hot_selection_width is not None
+
+    @property
     def gpu_state_bytes(self) -> int:
         return (self.state_blocks + 1) * self.geometry.state_bytes_per_block
 
@@ -370,8 +394,12 @@ class LongContextCapacityPlan:
             )
             + self.hot_slots_per_block
             * geo.shared_slot_metadata_bytes(self.max_num_seqs)
-            # value arbitration layer-0 shadow records: one byte per four-token group.
-            + (geo.local_block_tokens // 4 if self.value_shadow else 0)
+            # Value arbitration layer-0 shadow records: one byte per hot group.
+            + (
+                geo.local_block_tokens // geo.hot_group_tokens
+                if self.value_shadow
+                else 0
+            )
         )
 
     @property
@@ -437,13 +465,17 @@ class LongContextCapacityPlan:
         """Arithmetic domain bounds for decode. Physical concurrency is unverified."""
         geo = self.geometry
         history = geo.history_blocks(num_tokens)
-        return {
+        bounds = {
             DOMAIN_NAMES[STATE]: self.state_blocks
-            // max(geo.state_blocks_per_request, 1),
+            // max(
+                geo.state_decode_blocks_per_request or geo.state_blocks_per_request, 1
+            ),
             DOMAIN_NAMES[GPU_HISTORY]: self.gpu_history_blocks
             // (history + geo.ring_blocks_per_request),
-            DOMAIN_NAMES[HOST]: self.host_history_blocks // history,
-            HOT_POOL_NAME: (
+        }
+        if not self.hot_pool_unused:
+            bounds[DOMAIN_NAMES[HOST]] = self.host_history_blocks // history
+            bounds[HOT_POOL_NAME] = (
                 self.gpu_history_blocks
                 // (
                     history
@@ -452,12 +484,15 @@ class LongContextCapacityPlan:
                 )
                 if self.hot_slots_per_block
                 else self.hot_pool_groups // geo.hot_reserve_groups(num_tokens)
-            ),
-            "max_num_seqs": self.max_num_seqs,
-        }
+            )
+        bounds["max_num_seqs"] = self.max_num_seqs
+        return bounds
 
     def fits(self, num_tokens: int) -> bool:
-        return min(self.max_concurrency(num_tokens).values()) >= 1
+        return (
+            self.state_blocks >= self.geometry.state_blocks_per_request
+            and min(self.max_concurrency(num_tokens).values()) >= 1
+        )
 
     def max_fitting_len(self) -> int:
         """Largest context one request can have in every domain (0 if none)."""
@@ -489,7 +524,7 @@ class LongContextCapacityPlan:
                 f"{_ceil_gib((history + ring + 1) * geo.host_bytes_per_block):.2f} "
                 f"(or host_pool_tokens >= {(history + ring + 1) * geo.block_tokens})."
             )
-        elif self.host_history_blocks < history:
+        elif not self.hot_pool_unused and self.host_history_blocks < history:
             problems.append(
                 f"{DOMAIN_NAMES[HOST]} holds {self.host_history_blocks} history "
                 f"blocks but one {max_len:,}-token request needs {history} "
@@ -507,7 +542,7 @@ class LongContextCapacityPlan:
             )
         hot_need = geo.hot_reserve_groups(max_len)
         auto_hot_shortfall = False
-        if self.hot_pool_source == "auto":
+        if self.hot_pool_source == "auto" and not self.hot_pool_unused:
             # Reserve a full verify step even when history is short or the
             # host pool caps the number of simultaneous full-length requests.
             step_need = self.hot_pool_min_groups
@@ -531,7 +566,7 @@ class LongContextCapacityPlan:
                     "lower max_num_seqs, max_model_len, prefill_staging_gib "
                     "or state_blocks, or raise gpu_memory_utilization."
                 )
-        if self.hot_pool_groups < hot_need:
+        if not self.hot_pool_unused and self.hot_pool_groups < hot_need:
             hot_gib = _ceil_gib(geo.hot_bytes_for_groups(hot_need, self.max_num_seqs))
             problems.append(
                 f"{HOT_POOL_NAME} holds {self.hot_pool_groups} groups per layer "
@@ -541,7 +576,9 @@ class LongContextCapacityPlan:
         if not self.main_kv_on_gpu:
             from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
 
-            groups = history_groups(max_len, geo.dcp_world_size, geo.dcp_interleave)
+            groups = history_groups(
+                max_len, geo.dcp_world_size, geo.dcp_interleave, geo.hot_group_tokens
+            )
             pass_need = min(groups, geo.hot_row_groups + geo.hot_tail_groups) + (
                 self.max_num_seqs - 1
             ) * min(groups, geo.hot_tail_groups)
@@ -560,14 +597,19 @@ class LongContextCapacityPlan:
         )
         if self.gpu_history_budget_blocks < history + geo.ring_blocks_per_request:
             left = self.gpu_history_budget_bytes
+            hot = (
+                ""
+                if self.hot_pool_unused
+                else f", hot pool {_fmt_gib(self.gpu_hot_pool_bytes)}"
+            )
             problems.append(
                 f"{DOMAIN_NAMES[GPU_HISTORY]} has {_fmt_gib(max(left, 0))} per GPU "
-                f"after state {_fmt_gib(self.gpu_state_bytes)}, hot pool "
-                f"{_fmt_gib(self.gpu_hot_pool_bytes)} and staging "
+                f"after state {_fmt_gib(self.gpu_state_bytes)}{hot} and staging "
                 f"{_fmt_gib(self.staging_bytes)} (of "
                 f"{_fmt_gib(self.gpu_budget_bytes)}), but one request needs "
                 f"{_fmt_gib(gpu_need)}; free "
-                f"{_fmt_gib(gpu_need - left)} by lowering hot_pool_gib, "
+                f"{_fmt_gib(gpu_need - left)} by lowering "
+                f"{'' if self.hot_pool_unused else 'hot_pool_gib, '}"
                 f"prefill_staging_gib or state_blocks, or raise "
                 f"gpu_memory_utilization."
             )
@@ -597,35 +639,49 @@ class LongContextCapacityPlan:
         geo = self.geometry
         max_len = geo.max_model_len
         concurrency = self.max_concurrency(max_len)
-        main_kv = (
-            "main K/V on GPU in the history segment, hot pool budgets admission only"
-            if self.main_kv_on_gpu
-            else "main K/V in the host pool"
+        main_kv = "main K/V in the host pool"
+        if self.main_kv_on_gpu:
+            main_kv = "main K/V on GPU in the history segment"
+            if not self.hot_pool_unused:
+                main_kv += ", hot pool budgets admission only"
+        hot = (
+            ""
+            if self.hot_pool_unused
+            else f" + hot pool {self.hot_pool_groups} groups/layer "
+            f"({_fmt_gib(self.gpu_hot_pool_bytes)})"
+        )
+        host = (
+            ""
+            if self.hot_pool_unused
+            else f"; host pool {self.host_history_blocks} blocks "
+            f"({self.host_history_blocks * geo.block_tokens:,} tokens, "
+            f"{_fmt_gib(self.host_history_blocks * geo.host_bytes_per_block)} "
+            f"over {geo.num_workers} workers)"
+        )
+        hot_details = (
+            ""
+            if self.hot_pool_unused
+            else f", hot_pool_source={self.hot_pool_source}, "
+            f"hot_pool_min_groups={self.hot_pool_min_groups}, "
+            f"hot_admission_bytes={self.hot_pool_bytes}"
         )
         return (
             f"long-context KV plan ({main_kv}): GPU KV budget "
             f"{_fmt_gib(self.gpu_budget_bytes)}"
             f"/GPU (left after weights, profiled activations and CUDA graphs) "
             f"= state {self.state_blocks}+1 blocks "
-            f"({_fmt_gib(self.gpu_state_bytes)}) + hot pool "
-            f"{self.hot_pool_groups} groups/layer "
-            f"({_fmt_gib(self.gpu_hot_pool_bytes)}) + staging "
+            f"({_fmt_gib(self.gpu_state_bytes)}){hot} + staging "
             f"{_fmt_gib(self.staging_bytes)} + history {self.gpu_history_blocks}"
-            f"+1 blocks ({_fmt_gib(self.gpu_history_bytes)}); host pool "
-            f"{self.host_history_blocks} blocks "
-            f"({self.host_history_blocks * geo.block_tokens:,} tokens, "
-            f"{_fmt_gib(self.host_history_blocks * geo.host_bytes_per_block)} "
-            f"over {geo.num_workers} workers); requests of {max_len:,} tokens "
+            f"+1 blocks ({_fmt_gib(self.gpu_history_bytes)}){host}; "
+            f"requests of {max_len:,} tokens "
             "arithmetic domain bounds (physical concurrency unverified): "
             + ", ".join(f"{name} {count}" for name, count in concurrency.items())
             + f"; per-GPU bytes budget={self.gpu_budget_bytes}, "
             f"state={self.gpu_state_bytes}, history={self.gpu_history_bytes}, "
-            f"hot={self.gpu_hot_pool_bytes}, staging={self.staging_bytes}, "
+            f"{'' if self.hot_pool_unused else f'hot={self.gpu_hot_pool_bytes}, '}"
+            f"staging={self.staging_bytes}, "
             f"history_rounding_unused={self.gpu_remaining_bytes} "
-            f"(less than one history block, not activation headroom), "
-            f"hot_pool_source={self.hot_pool_source}, "
-            f"hot_pool_min_groups={self.hot_pool_min_groups}, "
-            f"hot_admission_bytes={self.hot_pool_bytes}"
+            f"(less than one history block, not activation headroom){hot_details}"
         )
 
 
@@ -669,9 +725,11 @@ def plan_long_context_capacity(
     ``main_kv_on_gpu`` keeps the main K/V pages in the GPU history segment
     (see ``LongContextCapacityPlan.main_kv_on_gpu``); None follows
     ``settings.main_kv_placement``."""
-    settings.validate_settings()
     if main_kv_on_gpu is None:
         main_kv_on_gpu = settings.main_kv_placement == "gpu"
+    hot_pool_unused = main_kv_on_gpu and geometry.hot_selection_width is not None
+    if not hot_pool_unused:
+        settings.validate_settings()
     geometry = replace(
         geometry,
         hot_staged_writethrough=not main_kv_on_gpu and settings.staged_writethrough,
@@ -680,7 +738,9 @@ def plan_long_context_capacity(
         # The reference arm retains its original admission sizing and never
         # allocates the host reader scratch.
         geometry = replace(geometry, hot_read_rows=None)
-    if settings.host_pool_tokens is not None:
+    if hot_pool_unused:
+        host_blocks = 0
+    elif settings.host_pool_tokens is not None:
         host_blocks = settings.host_pool_tokens // geometry.block_tokens
     else:
         host_gib = settings.host_store_gib or settings.host_pool_gib
@@ -699,7 +759,13 @@ def plan_long_context_capacity(
         settings.state_blocks
         if settings.state_blocks is not None
         else max(
-            max_num_seqs * geometry.state_blocks_per_request,
+            max_num_seqs
+            * (
+                geometry.state_decode_blocks_per_request
+                or geometry.state_blocks_per_request
+            )
+            + geometry.state_sliding_prefill_blocks
+            + (max_num_seqs - 1) * geometry.state_sliding_groups,
             geometry.state_blocks_per_request + geometry.state_inflight_blocks,
         )
     )
@@ -720,6 +786,15 @@ def plan_long_context_capacity(
             not main_kv_on_gpu and settings.draft_main_placement == "host"
         ),
     )
+    if plan.hot_pool_unused:
+        # Hy4 reads its main K/V from the GPU history segment: the hot and
+        # host pools are not allocated, so they must not limit its blocks.
+        blocks = plan.gpu_history_budget_blocks
+        return replace(
+            plan,
+            gpu_history_blocks=blocks,
+            host_history_blocks=blocks,
+        )
     auto = settings.hot_pool_gib == "auto" or (
         settings.hot_pool_gib is None and settings.hot_pool_ratio is None
     )
@@ -765,7 +840,10 @@ def plan_long_context_capacity(
         from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
 
         groups = history_groups(
-            geometry.max_model_len, geometry.dcp_world_size, geometry.dcp_interleave
+            geometry.max_model_len,
+            geometry.dcp_world_size,
+            geometry.dcp_interleave,
+            geometry.hot_group_tokens,
         )
         pass_need = min(groups, geometry.hot_row_groups + geometry.hot_tail_groups) + (
             max_num_seqs - 1
@@ -825,13 +903,14 @@ def shared_region_fixed_bytes(geometry: LongContextGeometry, max_num_seqs: int) 
         num_layers=geometry.hot_layers,
         slot_bytes=geometry.hot_slot_bytes,
         max_requests=max_num_seqs,
-        selection_width=4 * (geometry.hot_row_groups - 1) + 3,
+        selection_width=geometry.selection_width,
         max_write_rows=geometry.hot_max_write_rows,
         staged_writethrough=geometry.hot_staged_writethrough,
         row_groups=geometry.hot_row_groups,
         tail_groups=geometry.hot_tail_groups,
         read_rows=geometry.hot_read_rows,
         page_layout=geometry.hot_page_layout,
+        group_tokens=geometry.hot_group_tokens,
     )
     return sum(size for name, size in parts.items() if name not in SHARED_PER_SLOT)
 
@@ -949,6 +1028,8 @@ class LongContextAdmissionLedger:
     @property
     def ledger_domains(self) -> tuple[int, ...]:
         """Block domains this ledger admits against (the others are pools)."""
+        if self.plan.hot_pool_unused:
+            return ()
         if self.physical_segments:
             return (HOST,)
         return (STATE, GPU_HISTORY, HOST)
@@ -1001,6 +1082,8 @@ class LongContextAdmissionLedger:
                 continue
             if demand[domain] > self.free(domain):
                 return domain
+        if self.plan.hot_pool_unused:
+            return None
         need = self.plan.geometry.hot_reserve_groups(self.hot_tokens(request))
         additional = max(need - self._hot.get(request.request_id, 0), 0)
         if pool is not None:
@@ -1046,6 +1129,8 @@ class LongContextAdmissionLedger:
 
     def commit(self, request: Request) -> None:
         """Reserve through completion, including any appended streaming input."""
+        if self.plan.hot_pool_unused:
+            return
         previous = self._hot.get(request.request_id, 0)
         groups = max(
             previous, self.plan.geometry.hot_reserve_groups(self.hot_tokens(request))
@@ -1066,9 +1151,10 @@ class LongContextAdmissionLedger:
             DOMAIN_NAMES[d]: (self.in_use[d], self.capacity[d])
             for d in (STATE, GPU_HISTORY, HOST)
         }
-        out[HOT_POOL_NAME] = (
-            (self.hot_used, self.elastic_pool.hot_slots())
-            if self.elastic_pool is not None
-            else (self.hot_used, self.plan.hot_pool_groups)
-        )
+        if not self.plan.hot_pool_unused:
+            out[HOT_POOL_NAME] = (
+                (self.hot_used, self.elastic_pool.hot_slots())
+                if self.elastic_pool is not None
+                else (self.hot_used, self.plan.hot_pool_groups)
+            )
         return out

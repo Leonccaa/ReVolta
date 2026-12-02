@@ -192,8 +192,10 @@ class UnitIndex:
         keys = tuple(dict.fromkeys(keys))
         if not keys or any(k not in self.components for k in keys):
             raise ValueError("Building units need a complete component inventory")
+        # Layouts without STATE groups (window checkpoints only) have no STATE
+        # component to check; the boundary is the caller's G0 chain hash.
         states = [k for k in keys if self.components[k].kind == PageKind.STATE]
-        if not states or any(get_offload_block_hash(k) != boundary for k in states):
+        if any(get_offload_block_hash(k) != boundary for k in states):
             raise ValueError("Boundary identity must match every STATE component")
         self._generation += 1
         u = Unit(uid, self._generation, keys)

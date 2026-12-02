@@ -71,6 +71,8 @@ The same rounding effect crosses launches, not only batches. Changing the prefil
 - **Sleep level 2.** Not supported on the reference system (128 GiB host, PLE tables in host memory): it needs more free host memory for the model buffers than is left. Sleep level 1 works.
 - **Small KV pools.** Startup rejects a KV pool that cannot hold one maximum-length request.
 - **First start.** With an empty compile cache, the reported GPU KV capacity can be one allocation unit lower than on later starts.
+- **First start on a fully connected NVLink machine.** On 0.2.0, one public report on four V100-SXM2 in a full NVLink mesh (NVFP4 with MTP, TP4 + DCP2, asynchronous scheduling) saw cold-cache starts fail with `CUDA error: unspecified launch failure` during warmup and CUDA graph capture ([#398](https://github.com/Leonccaa/ReVolta/issues/398)). The cause was ranks entering the SM70 peer kernels at different times while one rank was still compiling; 0.2.1 lets those waits tolerate the skew ([#409](https://github.com/Leonccaa/ReVolta/pull/409)), and the same configuration that failed 9 of 9 cold starts on 0.2.0 started cleanly on 0.2.1rc1. Each worker logs `SM70 HC LL enabled: ... peer waits tolerate cold-start rank skew (~650 s)` when the fix is present.
+- **Cold starts can exceed the engine-ready wait.** With empty compile caches, the first start on V100 can take far longer than a warm start while kernels compile; the report above measured about 1,950 s for engine initialization. The API server stops waiting for the engine after `VLLM_ENGINE_READY_TIMEOUT_S` seconds; 0.2.1 raises the default from 600 to 3600, and on 0.2.0 or older you need to set it yourself for a cold first start (for example `-e VLLM_ENGINE_READY_TIMEOUT_S=3600`). Later starts reuse the caches and are much shorter.
 
 #### Whole PLE table on disk (experimental)
 
@@ -91,11 +93,14 @@ Release retrieval was tested at 211K tokens, and the production build retrieved 
 
 - **CUDA graph reserve.** The profile sizes the graph reserve for the speculative method by itself ([values](configuration.md#cuda-graph-reserve)). If you set `VLLM_V2_CUDAGRAPH_MEM_MIB` yourself, keep it at or above the graph size the startup log reports; a smaller reserve can run out of GPU memory under concurrent long prompts.
 - **Standard NVFP4 draft.** Use the Uncensored FP8 MTP draft, which the NVFP4 scale pack includes, as in validation. See [MTP drafts](checkpoints.md#mtp-drafts).
+- **16 concurrent requests.** The profile default is `--max-num-seqs 8`; for 16 see [Performance](performance.md#16-concurrent-requests). Prefill speed does not rise with concurrency.
+- **Reasoning end-of-turn mask.** On by default since 0.2.1 ([configuration](configuration.md#chat-control-tokens-and-the-reasoning-end-of-turn-mask)). In the PR evaluation (NVFP4 + MTP5 + INT8 Host KV), replayed agent turns that stopped with reasoning only fell from 15/90 to 0/90. On prompts that deliberately ask the model to write the end-of-turn marker in its reasoning, reaching the length limit inside reasoning rose from 5/100 to 19/100 ([#407](https://github.com/Leonccaa/ReVolta/pull/407)).
 - **Structured output with MTP.** GPU tests produced valid JSON and tool outputs, also at the zero-draft step, where the grammar leaves no draft tokens.
 
 ### Checkpoints
 
 - **NVFP4 scales.** The raw-scale path does not support different gate and up global scales. Both documented NVFP4 checkpoints use equal scales.
+- **compressed-tensors NVFP4.** Their experts run on the native SM70 MoE when the layer matches the native geometry ([#390](https://github.com/Leonccaa/ReVolta/pull/390)); with expert parallelism or MoE LoRA they keep the generic path. The PR ran on CPU only: loading a real checkpoint, speed and quality were not measured. SM70 has no native path for a BF16 PLE table, so a compressed-tensors checkpoint whose PLE is BF16 needs an FP8 PLE table.
 - **FP4-Local vision.** Keep the default vision-tower TP4. Forcing data parallelism removes the tested memory arrangement.
 
 ### API behaviour
@@ -106,7 +111,7 @@ Release retrieval was tested at 211K tokens, and the production build retrieved 
 - **Anthropic endpoint.** On `/v1/messages`, a response that `max_tokens` cuts inside a tool call streams the partial `tool_use` input, but a non-streaming response returns no `tool_use` block. `/v1/messages` and `/v1/messages/count_tokens` return HTTP 400 for a prompt longer than `--max-model-len` and HTTP 404 for an unknown model (#32); internal errors stay HTTP 500.
 - **Chat template.** The model's own chat template rejects a system message that is not the first message (`System message must be at the beginning.`). Agent stacks that send several system messages need to merge them.
 - **Image placeholder text.** Text that contains the literal image placeholder `<|image_pad|>` can take the place of a real image in the same request. Upstream vLLM and Hugging Face behave the same (vllm-project/vllm#57740), and ReVolta follows them. Remove such tokens from untrusted text.
-- **Prompt log-probabilities.** Long prompts are processed in chunks; `prompt_logprobs=20` took about 2.3 times the ordinary prefill time (0.1.0).
+- **Prompt log-probabilities.** Long prompts are processed in chunks; `prompt_logprobs=20` took about 2.3 times the ordinary prefill time (0.1.0). On the V1 model runner (`VLLM_USE_V2_MODEL_RUNNER=0`, which the [Hy4-flash launch](hy4-flash.md#launch) sets) a request with `prompt_logprobs` scores the whole prefill chunk at once: it can run out of GPU memory and takes the engine down with it. Keep `--gpu-memory-utilization` lower on that path, or do not send `prompt_logprobs` ([#399](https://github.com/Leonccaa/ReVolta/issues/399)). Model Runner V2 bounds the memory, and Qwen4Exp always uses it, so the Flash-Next reference launch is not affected.
 - **Dashboard.** The [dashboard](dashboard.md) is optional and off by default (`--enable-dashboard`). It was tested with CPU-only suites; its cost while a model serves requests on GPUs has not been measured.
 
 ### Multimodal input

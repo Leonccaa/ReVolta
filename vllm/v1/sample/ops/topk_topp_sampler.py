@@ -353,7 +353,7 @@ def warmup_top_k_top_p(logits: torch.Tensor, vllm_config: "VllmConfig") -> None:
         return
     # Cover small-batch split counts and singleton scalar specializations,
     # plus the monolithic path for the maximum speculative-expanded batch.
-    logits = logits.to(torch.float32)
+    logits = logits[:1].to(torch.float32)
     batch_size = vllm_config.scheduler_config.max_num_seqs * (
         vllm_config.num_speculative_tokens + 1
     )
@@ -364,7 +364,7 @@ def warmup_top_k_top_p(logits: torch.Tensor, vllm_config: "VllmConfig") -> None:
         )
         p = torch.full((rows,), 0.95, dtype=torch.float32, device=logits.device)
         for top_k, top_p in ((k, None), (None, p), (k, p)):
-            apply_top_k_top_p(logits[:1].expand(rows, -1).clone(), top_k, top_p)
+            apply_top_k_top_p(logits.expand(rows, -1).clone(), top_k, top_p)
 
 
 def apply_top_k_top_p_pytorch(

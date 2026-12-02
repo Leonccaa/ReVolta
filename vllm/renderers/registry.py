@@ -24,6 +24,7 @@ _VLLM_RENDERERS = {
     "deepseek_v4": ("deepseek_v4", "DeepseekV4Renderer"),
     "grok2": ("grok2", "Grok2Renderer"),
     "hf": ("hf", "HfRenderer"),
+    "hy_v4": ("hy_v4", "HYV4Renderer"),
     "gguf": ("hf", "HfRenderer"),
     "kimi_audio": ("hf", "HfRenderer"),
     "mistral": ("mistral", "MistralRenderer"),
@@ -85,4 +86,9 @@ def renderer_from_config(config: "VllmConfig", **kwargs):
     tokenizer = cached_tokenizer_from_config(model_config, **kwargs)
     renderer_mode, *_ = tokenizer_args_from_config(model_config, **kwargs)
 
+    if (
+        renderer_mode == "hf"
+        and "HYV4FlashVLForConditionalGeneration" in model_config.architectures
+    ):
+        renderer_mode = "hy_v4"
     return RENDERER_REGISTRY.load_renderer(renderer_mode, config, tokenizer)

@@ -207,7 +207,7 @@ def _host_kv_warmup_step(
     requests = {
         req_id: (
             rows,
-            history_groups(length, s.dcp_world_size, s.interleave),
+            history_groups(length, s.dcp_world_size, s.interleave, s.group_tokens),
             0 if rows <= s.decode_rows else 1,
         )
         for req_id, rows, length in batch
@@ -223,6 +223,14 @@ def _host_kv_warmup_step(
     )
 
 
+def _unwrap_kv_cache_spec(kv_cache_spec: KVCacheSpec) -> KVCacheSpec:
+    if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
+        specs = tuple(kv_cache_spec.kv_cache_specs.values())
+        assert specs
+        return specs[0]
+    return kv_cache_spec
+
+
 def _reserved_block_count(
     num_tokens: int,
     kv_cache_spec: KVCacheSpec,
@@ -234,10 +242,7 @@ def _reserved_block_count(
 ) -> int:
     """Match the scheduler's block reservation in hand-built warmup batches."""
     block_size = kv_cache_spec.global_block_size(dcp_size)
-    if isinstance(kv_cache_spec, UniformTypeKVCacheSpecs):
-        specs = tuple(kv_cache_spec.kv_cache_specs.values())
-        assert specs
-        kv_cache_spec = specs[0]
+    kv_cache_spec = _unwrap_kv_cache_spec(kv_cache_spec)
     if isinstance(kv_cache_spec, CircularBufferSpec):
         return 1
     if isinstance(kv_cache_spec, CrossAttentionSpec):
@@ -409,9 +414,21 @@ def warmup_kernels(
             decode_block_deltas = [
                 d - p for d, p in zip(decode_block_counts, prefill_block_counts)
             ]
+            # Align-mode columns before the running state are logical only,
+            # just as in MambaManager's first prefill allocation.
+            skipped_blocks = []
+            for spec in kv_cache_specs:
+                spec = _unwrap_kv_cache_spec(spec)
+                skipped_blocks.append(
+                    cdiv(prompt_len, spec.block_size) - 1
+                    if isinstance(spec, MambaSpec) and spec.mamba_cache_mode == "align"
+                    else 0
+                )
             space_blocks_per_req = [0] * len(space_blocks)
-            for space, count in zip(group_spaces, decode_block_counts):
-                space_blocks_per_req[space] += count
+            for space, count, skipped in zip(
+                group_spaces, decode_block_counts, skipped_blocks
+            ):
+                space_blocks_per_req[space] += count - skipped
             num_reqs = min(
                 model_runner.scheduler_config.max_num_seqs,
                 model_runner.scheduler_config.max_num_batched_tokens
@@ -462,7 +479,10 @@ def warmup_kernels(
                         pooling_params,
                     ),
                     block_ids=tuple(
-                        _alloc_blocks(n, g) for g, n in enumerate(prefill_block_counts)
+                        [0] * skipped + _alloc_blocks(n - skipped, g)
+                        for g, (n, skipped) in enumerate(
+                            zip(prefill_block_counts, skipped_blocks)
+                        )
                     ),
                     prefill_token_ids=prompt_token_ids,
                 )

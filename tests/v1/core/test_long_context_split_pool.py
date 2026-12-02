@@ -125,8 +125,9 @@ def test_split_tensors_match_the_plan():
     num_state, num_history = plan.segment_num_blocks()
     assert segments.num_blocks == (num_state, num_history)
     assert cfg.num_blocks == num_history
-    # Replay off, 8 requests: 6 GDN x 9 + PLE 2 + drafter 15 state blocks each.
-    assert plan.state_blocks == 8 * 71
+    # Replay off: GDN/PLE keep their peak, DFlash uses decode + prefill.
+    assert plan.geometry.state_blocks_per_request == 6 * 9 + 2 + 15
+    assert plan.state_blocks == 8 * (6 * 9 + 2 + 5) + 10 + 7
     assert plan.geometry.state_bytes_per_block == STATE_BLOCK_BYTES
     assert plan.history_bytes_per_block == HISTORY_BLOCK_BYTES
 
@@ -264,7 +265,7 @@ def test_manager_allocates_each_group_from_its_segment():
     state_pool, history_pool = coordinator.block_pools
     assert manager.block_pool is history_pool
     assert manager.admission_ledger.physical_segments
-    assert state_pool.num_gpu_blocks == 8 * 71 + 1
+    assert state_pool.num_gpu_blocks == 8 * (6 * 9 + 2 + 5) + 10 + 7 + 1
     seg = manager.kv_cache_config.block_segments.group_segments
     held = []
     for i in range(3):
@@ -331,14 +332,19 @@ def build(
     max_num_seqs: int = 8,
     prefix_caching: bool = True,
     reserve_full_isl: bool = False,
+    drafter: bool = False,
 ) -> Scheduler:
-    config = make_config(max_model_len=MAX_MODEL_LEN, speculative_tokens=0)
+    config = make_config(
+        max_model_len=MAX_MODEL_LEN, speculative_tokens=2 if drafter else 0
+    )
+    if drafter:
+        config.speculative_config.method = "dflash"
     config.scheduler_config.max_num_seqs = max_num_seqs
     config.scheduler_config.scheduler_reserve_full_isl = reserve_full_isl
     config.cache_config.enable_prefix_caching = prefix_caching
     if lc is not None:
         config.kernel_config.long_context_kv = lc
-    specs = production_specs(speculative_blocks=0, drafter=False)
+    specs = production_specs(speculative_blocks=0, drafter=drafter)
     if memory is None:
         memory = memory_blocks * POOL_BLOCK_BYTES
     (worker,) = get_kv_cache_configs(config, [specs], [memory])
@@ -422,6 +428,16 @@ def test_scheduler_runs_on_two_block_spaces():
     )
     peak, _, _ = run(scheduler, requests)
     assert peak >= 2
+
+
+def test_sliding_state_mixed_chunked_prefill_finishes():
+    scheduler = build(settings(), memory_blocks=400, drafter=True)
+    requests = make_requests(4, 7 * SPAN + 31, 128) + make_requests(
+        4, 2 * SPAN + 19, 128, tag="short"
+    )
+    assert requests[0].num_prompt_tokens > scheduler.max_num_scheduled_tokens
+    peak, _, _ = run(scheduler, requests)
+    assert peak == 8
 
 
 @pytest.mark.parametrize("reserve_full_isl", [False, True])

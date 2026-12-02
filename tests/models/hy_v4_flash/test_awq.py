@@ -9,12 +9,14 @@ from torch import nn
 from torch.nn import functional as F
 
 from vllm.model_executor.layers.fused_moe import FusedMoE
+from vllm.model_executor.layers.quantization import awq_sm70_moe
 from vllm.model_executor.layers.quantization.awq import AWQConfig
 from vllm.model_executor.layers.quantization.awq_sm70_moe import (
     AWQSM70MoEMethod,
     _silu_and_mul_w13,
     _supports_compact_metadata_shape,
 )
+from vllm.model_executor.warmup import awq_sm70_warmup as warmup
 from vllm.models.hy_v4_flash.nvidia.model import HYV4FlashModel
 from vllm.platforms import current_platform
 
@@ -146,7 +148,8 @@ def test_hy4_tp4_compact_geometry():
     assert not _supports_compact_metadata_shape(layer, 32)
 
 
-def test_hy4_tp4_awq_resident_buffers_cpu(monkeypatch):
+@pytest.fixture
+def hy4_tp4_awq_layer(monkeypatch):
     layer = SimpleNamespace(
         moe_config=SimpleNamespace(has_bias=False, experts_per_token=16),
         global_num_experts=512,
@@ -156,8 +159,12 @@ def test_hy4_tp4_awq_resident_buffers_cpu(monkeypatch):
         sm70_intermediate_size=384,
         sm70_w2_n_dim=1536,
         sm70_awq_qwen38_w2_chunk_tokens=0,
+        sm70_awq_hy4_grouped_decode=True,
         sm70_ptr_row_bytes=16,
         w13_tm_weight=torch.empty(0, device="cpu"),
+        w13_tm_scales=torch.empty(0),
+        w2_tm_weight=torch.empty(0),
+        w2_tm_scales=torch.empty(0),
     )
     monkeypatch.setattr(
         torch.ops._moe_C,
@@ -165,9 +172,18 @@ def test_hy4_tp4_awq_resident_buffers_cpu(monkeypatch):
         lambda slots, experts: 1024,
         raising=False,
     )
+    return layer
+
+
+def test_hy4_tp4_awq_resident_buffers_cpu(hy4_tp4_awq_layer):
+    layer = hy4_tp4_awq_layer
     method = AWQSM70MoEMethod(4, 32, True, layer)
     method._allocate_buffers(layer)
     assert layer._awq_moe_buf_max_tokens == 32
+    assert (
+        layer._awq_moe_buf_grouped_plan.numel()
+        == warmup.sm70_ops.HY4_AWQ_GROUPED_DECODE_PLAN_INTS
+    )
     batch = method._get_buffers(layer, 8 * 16, 8, indexed_w13=False)
     for name, shape in {
         "output": (8, 1536),
@@ -192,6 +208,37 @@ def test_hy4_tp4_awq_resident_buffers_cpu(monkeypatch):
     assert torch.count_nonzero(batch["output"][0]) == 0
     torch.testing.assert_close(batch["output"][1:], snapshot[1:], atol=0, rtol=0)
     assert torch.all(snapshot[0] == 1)
+
+
+def test_hy4_grouped_warmup_with_four_resident_rows(monkeypatch, hy4_tp4_awq_layer):
+    layer = hy4_tp4_awq_layer
+    config = SimpleNamespace(
+        scheduler_config=SimpleNamespace(max_num_seqs=4), speculative_config=None
+    )
+    monkeypatch.setattr(awq_sm70_moe, "get_current_vllm_config_or_none", lambda: config)
+    monkeypatch.setenv("VLLM_SM70_AWQ_MOE_PERSISTENT_MAX_TOKENS", "0")
+    AWQSM70MoEMethod(4, 32, True, layer)._allocate_buffers(layer)
+    assert layer._awq_moe_buf_max_tokens == 4
+    assert layer._awq_moe_buf_max_slots == 64
+
+    calls = []
+    monkeypatch.setattr(
+        warmup.sm70_ops, "hy4_awq_grouped_decode_sm70_out", lambda *a: calls.append(a)
+    )
+    assert warmup._warmup_moe_hy4_grouped([layer]) == 4
+    assert [call[4].size(0) for call in calls] == [1, 9, 17, 25]
+    for out, intermediate, route_out, plan, x, *_ in calls:
+        rows = x.size(0)
+        for scratch, needed, width in (
+            (out, rows, 1536),
+            (intermediate, rows * 16, 384),
+            (route_out, rows * 16, 1536),
+        ):
+            assert scratch.size(0) >= needed
+            assert scratch.size(1) == width
+            assert scratch.dtype == x.dtype
+            assert scratch.is_contiguous()
+        assert plan is layer._awq_moe_buf_grouped_plan
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

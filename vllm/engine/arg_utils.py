@@ -2109,6 +2109,7 @@ class EngineArgs:
             apply_revolta_profile,
             frontend_interconnect_mode,
             has_nvfp4_weights,
+            is_hy4_flash,
         )
 
         hybrid_serving = (
@@ -2133,7 +2134,8 @@ class EngineArgs:
         use_sm70_mtp_graph_defaults = self._maybe_apply_sm70_mtp_defaults(
             usage_context, model_config
         )
-        revolta_hybrid_serving = revolta_profile_enabled and hybrid_serving
+        qwen_qsa_profile = revolta_profile_enabled and not is_hy4_flash(model_config)
+        revolta_hybrid_serving = qwen_qsa_profile and hybrid_serving
         if revolta_hybrid_serving:
             if self.enable_prefix_caching is None:
                 self.enable_prefix_caching = True
@@ -2432,7 +2434,7 @@ class EngineArgs:
         )
         # Resolve the scheduling defaults before selecting graph capture sizes.
         use_fixed_prefill_profile = (
-            revolta_profile_enabled
+            qwen_qsa_profile
             and speculative_config is not None
             and speculative_config.method in ("mtp", "dflash")
             and (model_config.quantization == "awq" or has_nvfp4_weights(model_config))

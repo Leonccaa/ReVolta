@@ -1472,26 +1472,23 @@ class GroupCoordinator:
         # Custom communicators may depend on the torch groups (including their
         # CPU rendezvous group). Release them while those groups are still live.
         # The caller must retire GPU work and release captured graphs first.
-        from vllm.distributed.shutdown import Cleanup, shutdown_deadline
+        from vllm.distributed.shutdown import Cleanup
 
-        with shutdown_deadline():
-            cleanup = Cleanup()
-            name = getattr(self, "unique_name", "group")
-            communicator = getattr(self, "device_communicator", None)
-            if communicator is not None and cleanup.run(
-                name + ".custom", communicator.destroy
+        cleanup = Cleanup()
+        name = getattr(self, "unique_name", "group")
+        communicator = getattr(self, "device_communicator", None)
+        if communicator is not None and cleanup.run(
+            name + ".custom", communicator.destroy
+        ):
+            self.device_communicator = None
+        for attr in ("device_group", "cpu_group"):
+            if hasattr(self, attr) and cleanup.run(
+                name + "." + attr,
+                partial(torch.distributed.destroy_process_group, getattr(self, attr)),
             ):
-                self.device_communicator = None
-            for attr in ("device_group", "cpu_group"):
-                if hasattr(self, attr) and cleanup.run(
-                    name + "." + attr,
-                    partial(
-                        torch.distributed.destroy_process_group, getattr(self, attr)
-                    ),
-                ):
-                    delattr(self, attr)
-            self.mq_broadcaster = None
-            cleanup.finish()
+                delattr(self, attr)
+        self.mq_broadcaster = None
+        cleanup.finish()
 
     def prepare_communication_buffer_for_model(self, model: torch.nn.Module):
         if self.device_communicator is not None:
@@ -2284,41 +2281,39 @@ def destroy_model_parallel():
     if context_isolated():
         return
     """Set the groups to none and destroy them."""
-    from vllm.distributed.shutdown import Cleanup, shutdown_deadline
+    from vllm.distributed.shutdown import Cleanup
 
-    with shutdown_deadline():
-        cleanup = Cleanup()
-        names = ("_TP", "_DCP", "_PCP", "_PP", "_DP", "_EP", "_EPLB")
-        # All GPU work and graphs have retired before this entrypoint. Start
-        # independent native aborts together, then retain the established group
-        # release order. No collective or per-group deadline is introduced.
-        for name in names:
-            group = globals()[name]
-            communicator = getattr(group, "device_communicator", None)
-            comm = getattr(communicator, "pynccl_comm", None)
-            if (start_abort := getattr(comm, "start_abort", None)) is not None:
-                start_abort()
-        for name in names:
-            group = globals()[name]
-            if group is not None and cleanup.run(name, group.destroy):
-                globals()[name] = None
-        cleanup.finish()
+    cleanup = Cleanup()
+    names = ("_TP", "_DCP", "_PCP", "_PP", "_DP", "_EP", "_EPLB")
+    # All GPU work and graphs have retired before this entrypoint. Start
+    # independent native aborts together, then retain the established group
+    # release order.
+    for name in names:
+        group = globals()[name]
+        communicator = getattr(group, "device_communicator", None)
+        comm = getattr(communicator, "pynccl_comm", None)
+        if (start_abort := getattr(comm, "start_abort", None)) is not None:
+            start_abort()
+    for name in names:
+        group = globals()[name]
+        if group is not None and cleanup.run(name, group.destroy):
+            globals()[name] = None
+    cleanup.finish()
 
 
 def destroy_distributed_environment():
     if context_isolated():
         return
     global _WORLD, _NODE_COUNT
-    from vllm.distributed.shutdown import Cleanup, shutdown_deadline
+    from vllm.distributed.shutdown import Cleanup
 
-    with shutdown_deadline():
-        cleanup = Cleanup()
-        if _WORLD is not None and cleanup.run("WORLD", _WORLD.destroy):
-            _WORLD = None
-        _NODE_COUNT = None
-        if torch.distributed.is_initialized():
-            cleanup.run("default", torch.distributed.destroy_process_group)
-        cleanup.finish()
+    cleanup = Cleanup()
+    if _WORLD is not None and cleanup.run("WORLD", _WORLD.destroy):
+        _WORLD = None
+    _NODE_COUNT = None
+    if torch.distributed.is_initialized():
+        cleanup.run("default", torch.distributed.destroy_process_group)
+    cleanup.finish()
 
 
 def cleanup_dist_env_and_memory(shutdown_ray: bool = False):

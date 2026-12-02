@@ -183,6 +183,17 @@ class ReasoningParser:
         previously been parsed and extracted (see constructor)
         """
 
+    def finish_streaming(self) -> "DeltaMessage | None":
+        """Release text this parser held back when the stream ends.
+
+        A parser that confirms its boundary in decoded text must withhold a
+        trailing fragment that could still turn out to be the delimiter; the
+        stream can end while it is still withheld. Called once on the final
+        delta. Only reasoning/content may come back; the default keeps parsers
+        that buffer nothing unchanged.
+        """
+        return None
+
     def adjust_request(
         self, request: "ChatCompletionRequest | ResponsesRequest"
     ) -> "ChatCompletionRequest | ResponsesRequest":

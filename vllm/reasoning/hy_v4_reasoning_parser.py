@@ -96,6 +96,14 @@ class HYV4ReasoningExtractor:
         # In no_think mode the ids are unused (kept for symmetry / debugging).
         self.start_token_id: int | None = start_token_id
         self.end_token_id: int | None = end_token_id
+        # Streaming state (one extractor instance per stream). The boundary is
+        # confirmed in decoded text, so a partial delimiter is held back until
+        # the next delta proves whether it completes.
+        self.streaming_reasoning_ended = not thinking
+        self._streaming_buffer = ""
+        self._streaming_tokens = re.compile(
+            f"{re.escape(self.start_token)}|{re.escape(self.end_token)}"
+        )
 
     def has_reasoning_ended(self, token_ids: Sequence[int]) -> bool:
         """Idempotent STATE query: has `</think>` been emitted yet?
@@ -183,57 +191,50 @@ class HYV4ReasoningExtractor:
         current_token_ids: Sequence[int],
         delta_token_ids: Sequence[int],
     ) -> ReasoningDelta | None:
-        """Classify a streaming delta as reasoning and/or content.
+        """Classify decoded text, retaining incomplete reasoning delimiters.
 
-        In no_think mode every delta is content. Otherwise: same logic as vLLM's
-        generic thinking parser, except the final branch (no start token seen
-        anywhere) treats output as reasoning-then-content, because HYV4 injects
-        `<think>` in the prompt (absent from the output).
+        Deliberately text-driven (upstream #68689): the detokenizer can delay
+        the delimiter text past the token that carries it, so a token-id
+        boundary would end reasoning too early and stream `</think...>` to the
+        client as content. Token ids stay available separately for the
+        structured-output checks and the tool-parser handoff.
         """
-        if not self.thinking:
+        if self.streaming_reasoning_ended:
             if not delta_text:
                 return None
             return ReasoningDelta(reasoning=None, content=delta_text)
 
-        # Skip a delta that is a single lone start/end special token.
-        if len(delta_token_ids) == 1 and delta_token_ids[0] in (
-            self.start_token_id,
-            self.end_token_id,
-        ):
-            return None
+        text = self._streaming_buffer + delta_text
+        self._streaming_buffer = ""
+        reasoning_parts: list[str] = []
+        content = None
+        while text:
+            match = self._streaming_tokens.search(text, partial=True)
+            if match is None:
+                reasoning_parts.append(text)
+                break
+            reasoning_parts.append(text[: match.start()])
+            if match.partial:
+                self._streaming_buffer = text[match.start() :]
+                break
+            text = text[match.end() :]
+            if match.group() == self.end_token:
+                self.streaming_reasoning_ended = True
+                content = text or None
+                break
 
-        if self.start_token_id in previous_token_ids:
-            if self.end_token_id in delta_token_ids:
-                end_index = delta_text.find(self.end_token)
-                reasoning = delta_text[:end_index]
-                content = delta_text[end_index + len(self.end_token) :]
-                return ReasoningDelta(reasoning=reasoning, content=content or None)
-            elif self.end_token_id in previous_token_ids:
-                return ReasoningDelta(reasoning=None, content=delta_text)
-            else:
-                return ReasoningDelta(reasoning=delta_text, content=None)
-        elif self.start_token_id in delta_token_ids:
-            if self.end_token_id in delta_token_ids:
-                start_index = delta_text.find(self.start_token)
-                end_index = delta_text.find(self.end_token)
-                reasoning = delta_text[start_index + len(self.start_token) : end_index]
-                content = delta_text[end_index + len(self.end_token) :]
-                return ReasoningDelta(reasoning=reasoning, content=content or None)
-            else:
-                return ReasoningDelta(reasoning=delta_text, content=None)
-        else:
-            # HYV4: <think> was injected at the end of the prompt, so it never
-            # appears in the output. Treat the stream as reasoning until
-            # </think>, then content.
-            if self.end_token_id in delta_token_ids:
-                end_index = delta_text.find(self.end_token)
-                reasoning = delta_text[:end_index]
-                content = delta_text[end_index + len(self.end_token) :]
-                return ReasoningDelta(reasoning=reasoning, content=content or None)
-            elif self.end_token_id in previous_token_ids:
-                return ReasoningDelta(reasoning=None, content=delta_text)
-            else:
-                return ReasoningDelta(reasoning=delta_text, content=None)
+        reasoning = "".join(reasoning_parts) or None
+        if reasoning is None and content is None:
+            return None
+        return ReasoningDelta(reasoning=reasoning, content=content)
+
+    def finish_streaming(self) -> ReasoningDelta | None:
+        """Release a truncated delimiter as reasoning at the end of a stream."""
+        if not self._streaming_buffer:
+            return None
+        reasoning = self._streaming_buffer
+        self._streaming_buffer = ""
+        return ReasoningDelta(reasoning=reasoning, content=None)
 
 
 def build_reasoning_extractor(
@@ -248,7 +249,9 @@ class HYV4ReasoningParser(ReasoningParser):
     """vLLM adapter around `HYV4ReasoningExtractor`.
 
     Decides `thinking` from the request's `reasoning_effort` and converts
-    the extractor's `ReasoningDelta` to `DeltaMessage`.
+    the extractor's `ReasoningDelta` to `DeltaMessage`. Streaming confirms the
+    boundary in decoded text, so the phase transition follows the parser's own
+    processed state instead of the raw token ids.
     """
 
     def __init__(self, tokenizer: TokenizerLike, *args, **kwargs):
@@ -288,8 +291,61 @@ class HYV4ReasoningParser(ReasoningParser):
     def is_reasoning_end_streaming(self, input_ids, delta_ids) -> bool:
         return self._extractor.reasoning_ended_in_delta(input_ids, delta_ids)
 
+    def is_reasoning_output_end(
+        self, input_ids: Sequence[int], delta_ids: Sequence[int], text: str
+    ) -> bool:
+        """Whether the end delimiter has been confirmed *in text*.
+
+        Upstream #68689 calls this state `has_engine_confirmed_reasoning_end`
+        and gates it behind `engine_based_streaming`; this fork has no parser
+        engine, and `is_reasoning_output_end` is the hook its streaming
+        orchestrator already asks, so the confirmed state is reported there.
+        """
+        return self._extractor.streaming_reasoning_ended
+
+    def adjust_request(
+        self, request: ChatCompletionRequest | ResponsesRequest
+    ) -> ChatCompletionRequest | ResponsesRequest:
+        """Keep reasoning delimiters visible when registered as special tokens."""
+        if self._extractor.thinking and self._extractor.end_token_id in getattr(
+            self.model_tokenizer, "all_special_ids", ()
+        ):
+            request.skip_special_tokens = False
+        return request
+
     def extract_content_ids(self, input_ids) -> list[int]:
-        return self._extractor.extract_content_ids(input_ids)
+        extractor = self._extractor
+        if not (extractor.thinking and extractor.streaming_reasoning_ended):
+            return extractor.extract_content_ids(input_ids)
+        # Streaming ended reasoning at the first delimiter in the decoded text.
+        # Cut the ids at that same boundary: the delimiter can be spelled with
+        # ordinary tokens, and an atomic delimiter id later in the output (say,
+        # quoted inside a tool argument) is not the boundary.
+        return self._ids_after_first_text_delimiter(list(input_ids))
+
+    def _ids_after_first_text_delimiter(self, ids: list[int]) -> list[int]:
+        """Ids after the shortest prefix whose text contains the delimiter.
+
+        Containment only grows with the prefix, so a binary search needs
+        O(log n) decodes, once per request.
+        """
+        end = self._extractor.end_token
+
+        def contains(n: int) -> bool:
+            return end in self.model_tokenizer.decode(
+                ids[:n], skip_special_tokens=False
+            )
+
+        if not contains(len(ids)):
+            return []
+        lo, hi = 1, len(ids)
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if contains(mid):
+                hi = mid
+            else:
+                lo = mid + 1
+        return ids[lo:]
 
     def count_reasoning_tokens(self, token_ids) -> int:
         return self._extractor.count_reasoning_tokens(token_ids)
@@ -318,6 +374,13 @@ class HYV4ReasoningParser(ReasoningParser):
             current_token_ids,
             delta_token_ids,
         )
+        if delta is None:
+            return None
+        return DeltaMessage(reasoning=delta["reasoning"], content=delta["content"])
+
+    def finish_streaming(self) -> DeltaMessage | None:
+        """Release a delimiter the stream never completed as reasoning."""
+        delta = self._extractor.finish_streaming()
         if delta is None:
             return None
         return DeltaMessage(reasoning=delta["reasoning"], content=delta["content"])

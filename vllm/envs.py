@@ -172,7 +172,7 @@ if TYPE_CHECKING:
     LOCAL_RANK: int = 0
     CUDA_VISIBLE_DEVICES: str | None = None
     VLLM_ENGINE_ITERATION_TIMEOUT_S: int = 60
-    VLLM_ENGINE_READY_TIMEOUT_S: int = 600
+    VLLM_ENGINE_READY_TIMEOUT_S: int = 3600
     VLLM_API_KEY: str | None = None
     VLLM_DEBUG_LOG_API_SERVER_RESPONSE: bool = False
     S3_ACCESS_KEY_ID: str | None = None
@@ -2273,16 +2273,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
         user_visible=True,
     ),
     # Timeout in seconds for waiting for engine cores to become ready
-    # during startup. Default is 600 seconds (10 minutes).
+    # during startup. Default is 3600 seconds (1 hour): a cold-cache first
+    # start on V100 compiles kernels for far longer than 10 minutes.
     "VLLM_ENGINE_READY_TIMEOUT_S": env_var(
-        lambda: int(os.environ.get("VLLM_ENGINE_READY_TIMEOUT_S", "600")),
+        lambda: int(os.environ.get("VLLM_ENGINE_READY_TIMEOUT_S", "3600")),
         description=(
             "Timeout in seconds for waiting for engine cores to become ready "
-            "during startup. Default is 600 seconds (10 minutes)."
+            "during startup. Default is 3600 seconds (1 hour), long enough "
+            "for a cold-cache first start on V100 to compile its kernels."
         ),
         category="configuration",
-        declared_default="600",
-        effective_default="600",
+        declared_default="3600",
+        effective_default="3600",
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=True,

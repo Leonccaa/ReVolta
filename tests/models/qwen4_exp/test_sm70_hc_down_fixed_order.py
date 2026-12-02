@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from torch import nn
+from torch._subclasses.fake_tensor import FakeTensorMode
 
 from vllm import _custom_ops as ops
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
@@ -151,6 +152,36 @@ def test_fallback_under_inductor_size_asserts(env, monkeypatch):
     torch._dynamo.reset()
     out = torch.compile(fn, backend="inductor")(x)
     assert out[1].shape == (6, 4)
+
+    down, up = _layers(flag=False)
+    x = _x(96)
+
+    def fused(x, down, up):
+        block, injection = torch.ops.vllm.qwen38_sm70_fp16_fused_hc(x, down, up)
+        return block + 1, injection + 1
+
+    block, injection = torch.compile(fused, backend="inductor", fullgraph=True)(
+        x, down.weight, up.weight
+    )
+    assert block.shape == (96, 2560)
+    proj = torch.nn.functional.linear(x, down.weight)
+    torch.testing.assert_close(injection, proj[:, 320:324] + 1, rtol=0, atol=0)
+
+
+def test_fused_dense_fallback_matches_registered_fake(env):
+    down, up = _layers(flag=False)
+    x = _x(96)
+    op = torch.ops.vllm.qwen38_sm70_fp16_fused_hc
+
+    real = op(x, down.weight, up.weight)
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        fake = op(x, down.weight, up.weight)
+    for actual, declared in zip(real, fake):
+        assert actual.shape == declared.shape
+        assert actual.dtype == declared.dtype
+        assert actual.stride() == declared.stride()
+    proj = torch.nn.functional.linear(x, down.weight)
+    torch.testing.assert_close(real[1], proj[:, 320:324], rtol=0, atol=0)
 
 
 def test_single_compile_fallback_phase(env):

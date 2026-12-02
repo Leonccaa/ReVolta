@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -10,6 +12,14 @@ from vllm.distributed import parallel_state
 from vllm.model_executor.layers import utils as layer_utils
 from vllm.platforms import current_platform
 from vllm.platforms.interface import PlatformEnum
+
+
+@pytest.fixture
+def checkpoint_assets():
+    path = os.environ.get("HYV4_FLASH_CHECKPOINT_METADATA", "")
+    if not path:
+        pytest.skip("Set HYV4_FLASH_CHECKPOINT_METADATA to the checkpoint metadata")
+    return Path(path)
 
 
 @pytest.fixture

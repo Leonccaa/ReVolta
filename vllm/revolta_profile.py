@@ -227,8 +227,26 @@ def _export_provenance() -> None:
     )
 
 
+def is_hy4_flash(model_config: Any) -> bool:
+    text = getattr(model_config, "hf_text_config", None)
+    return getattr(text, "model_type", None) == "hy_v4_flash"
+
+
 def has_qsa_capability(model_config: Any) -> bool:
-    """Use selector metadata and attention owners, never model names."""
+    """Recognize both Qwen and Hy4 sparse selector metadata."""
+    if is_hy4_flash(model_config):
+        text = model_config.hf_text_config
+        fields = ("index_n_heads", "index_head_dim", "index_topk")
+        values = [getattr(text, field, None) for field in fields]
+        return all(isinstance(v, int) and v > 0 for v in values) and any(
+            kind in ("indexed_attention", "deepseek_sparse_attention")
+            for kind in (getattr(text, "layer_types", None) or ())
+        )
+    return has_qwen_qsa_capability(model_config)
+
+
+def has_qwen_qsa_capability(model_config: Any) -> bool:
+    """Recognize the selector metadata used by Qwen's QSA kernels."""
     text = getattr(model_config, "hf_text_config", None)
     fields = (
         "indexer_n_heads",
@@ -470,6 +488,12 @@ def apply_revolta_profile(
     )
     if not enabled:
         return False
+    if is_hy4_flash(model_config):
+        # Hy4 uses the common all-reduce allocator, not the Qwen kernels,
+        # speculation policy or measured graph sizes below.
+        if interconnect_mode != "no_p2p":
+            _apply_profile_defaults(CUSTOM_AR_DEFAULTS)
+        return True
     defaults = dict(COMMON_DEFAULTS)
     mtp_planar_kv_defaults = MTP_PLANAR_KV_DEFAULTS
     if num_speculative_tokens_per_batch_size is not None:

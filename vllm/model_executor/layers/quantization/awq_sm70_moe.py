@@ -362,6 +362,49 @@ def _qwen38_grouped_qpn_chunks(
     return chunks
 
 
+def _hy4_grouped_layer_contract(
+    layer: RoutedExperts, group_size: int, top_k: int
+) -> bool:
+    return (
+        group_size == layer.sm70_awq_checkpoint_group_size == 32
+        and int(layer.moe_config.tp_size) == 4
+        and layer.expert_map is None
+        and top_k == 16
+        and layer.swiglu_limit == 10.0
+        and layer.sm70_hidden_logical_size == 1536
+        and layer.sm70_awq_moe_batched_gemm
+        and not layer.sm70_awq_moe_w13_interleaved
+        and not layer.sm70_awq_moe_int4_zero
+        and layer.w13_tm_weight.shape == (512, 1536, 96)
+        and layer.w2_tm_weight.shape == (512, 384, 192)
+    )
+
+
+def _hy4_grouped_chunks(
+    x: torch.Tensor,
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+) -> tuple[tuple[int, int], ...]:
+    num_tokens = x.shape[0]
+    limit = sm70_ops.HY4_AWQ_GROUPED_DECODE_MAX_TOKENS
+    if not (
+        1 <= num_tokens <= 2 * limit
+        and x.shape == (num_tokens, 1536)
+        and x.dtype == torch.float16
+        and x.is_contiguous()
+        and x.data_ptr() % 16 == 0
+        and topk_ids.shape == topk_weights.shape == (num_tokens, 16)
+        and topk_weights.dtype == torch.float32
+        and topk_weights.is_contiguous()
+    ):
+        return ()
+    if num_tokens <= limit:
+        return ((0, num_tokens),)
+    # Balance the two chunks; each row's routing and reduction is independent.
+    mid = (num_tokens + 1) // 2
+    return ((0, mid), (mid, num_tokens))
+
+
 def _use_temporary_buffers_for_dummy_or_capture() -> bool:
     # Dummy/profile and CUDA graph capture allocate temporary tensors. Captured
     # addresses subsequently remain fixed in the graph pool; normal eager
@@ -1216,6 +1259,9 @@ class AWQSM70MoEMethod(FusedMoEMethodBase):
             _qwen38_active_grouped_layer_contract(layer, self.group_size),
             int(self.moe.experts_per_token),
         )
+        layer.sm70_awq_hy4_grouped_decode = _hy4_grouped_layer_contract(
+            layer, self.group_size, int(self.moe.experts_per_token)
+        ) and hasattr(torch.ops._C, "hy4_awq_grouped_decode_sm70_out")
         w2_chunk_tokens = int(envs.VLLM_SM70_AWQ_QWEN38_MOE_W2_CHUNK_TOKENS)
         if w2_chunk_tokens not in (0, *_QWEN38_CHUNKED_W2_SUPPORTED_TOKENS):
             raise ValueError(
@@ -1370,12 +1416,13 @@ class AWQSM70MoEMethod(FusedMoEMethodBase):
             max_slots + 1, dtype=torch.int32, device=device
         )
         # Fixed-size routing plan of the grouped small-M route (int32).
+        plan_ints = 0
+        if getattr(layer, "sm70_awq_qwen38_grouped_qpn", False):
+            plan_ints = sm70_ops.AWQ_GROUPED_DECODE_PLAN_INTS
+        elif layer.sm70_awq_hy4_grouped_decode:
+            plan_ints = sm70_ops.HY4_AWQ_GROUPED_DECODE_PLAN_INTS
         layer._awq_moe_buf_grouped_plan = torch.empty(
-            sm70_ops.AWQ_GROUPED_DECODE_PLAN_INTS
-            if getattr(layer, "sm70_awq_qwen38_grouped_qpn", False)
-            else 0,
-            dtype=torch.int32,
-            device=device,
+            plan_ints, dtype=torch.int32, device=device
         )
         ptr_row_bytes = int(layer.sm70_ptr_row_bytes)
         layer._awq_moe_buf_compact_w13_ptrs_w = torch.empty(
@@ -1970,6 +2017,28 @@ class AWQSM70MoEMethod(FusedMoEMethodBase):
                     int(getattr(layer, "sm70_awq_qwen38_grouped_qpn_pack_rows", 0)),
                 )
             return _dump_awq_moe_buffer(layer, output, "grouped_qpn_output")
+        hy4_chunks = (
+            _hy4_grouped_chunks(x, topk_weights, topk_ids_i32)
+            if layer.sm70_awq_hy4_grouped_decode
+            else ()
+        )
+        if hy4_chunks:
+            for start, end in hy4_chunks:
+                routes = (end - start) * top_k
+                sm70_ops.hy4_awq_grouped_decode_sm70_out(
+                    output[start:end],
+                    buffers["intermediate"][:routes],
+                    buffers["sorted_output"][:routes],
+                    buffers["grouped_plan"],
+                    x[start:end],
+                    layer.w13_tm_weight,
+                    layer.w13_tm_scales,
+                    layer.w2_tm_weight,
+                    layer.w2_tm_scales,
+                    topk_ids_i32[start:end],
+                    topk_weights[start:end],
+                )
+            return _dump_awq_moe_buffer(layer, output, "hy4_grouped_output")
         output.zero_()
         if indexed_w13:
             torch.ops._moe_C.moe_permute_metadata_with_scratch(

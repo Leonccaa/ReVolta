@@ -98,8 +98,10 @@ def profile(monkeypatch):
 )
 @pytest.mark.parametrize("mode", ["pex_p2p", "nvlink", "no_p2p"])
 def test_defaults_by_format_and_interconnect(profile, quantization, mode):
+    config = model(quantization)
+    assert profile.has_qsa_capability(config)
     assert profile.apply_revolta_profile(
-        model(quantization), 4, is_sm70=True, interconnect_mode=mode
+        config, 4, is_sm70=True, interconnect_mode=mode
     )
     expected = dict(COMMON)
     if mode == "no_p2p":
@@ -127,6 +129,31 @@ def test_defaults_by_format_and_interconnect(profile, quantization, mode):
     } == expected
     assert not set(FP16) & set(os.environ)
     assert not any(name.startswith("PYTORCH_") for name in os.environ)
+
+
+@pytest.mark.parametrize("quantization", ["awq", "modelopt_fp4"])
+@pytest.mark.parametrize("mode", ["pex_p2p", "nvlink", "no_p2p"])
+def test_hy4_only_gets_shared_profile_defaults(profile, quantization, mode):
+    from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
+
+    config = model(quantization)
+    config.hf_text_config = HYV4FlashConfig()
+    assert profile.has_qsa_capability(config)
+    assert not profile.has_qwen_qsa_capability(config)
+    assert profile.apply_revolta_profile(
+        config,
+        4,
+        is_sm70=True,
+        interconnect_mode=mode,
+        speculative_method="dfly",
+        kv_cache_dtype="int8",
+    )
+    applied = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("PYTEST_CURRENT_TEST", "VLLM_REVOLTA_PROFILE_PROVENANCE")
+    }
+    assert applied == ({} if mode == "no_p2p" else {"VLLM_SM70_CAR_VMM_SAFE": "1"})
 
 
 @pytest.mark.parametrize("name,value", list(COMMON.items()) + list(AWQ.items()))

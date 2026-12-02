@@ -8,9 +8,9 @@ import os
 import platform
 import threading
 import time
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext, suppress
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
@@ -180,12 +180,10 @@ def test_engine_parent_honors_receipt_and_bounded_tree_kill(
         assert (120 if retired else 105) <= kills[0][1] < (120.1 if retired else 105.1)
 
 
-@pytest.mark.parametrize("hang", [False, True])
-def test_six_half_second_aborts_share_one_deadline(monkeypatch, hang):
+def test_six_half_second_aborts_run_in_parallel(monkeypatch):
     order: list[str] = []
     comms = []
     release = threading.Event()
-    monkeypatch.setattr(teardown, "SHUTDOWN_TIMEOUT_S", 1.2)
     monkeypatch.setattr(
         pynccl.torch.accelerator, "device_index", lambda *a: nullcontext()
     )
@@ -200,11 +198,7 @@ def test_six_half_second_aborts_share_one_deadline(monkeypatch, hang):
         comm.available, comm.disabled = True, False
         comm.device = SimpleNamespace(index=0)
         comm.comm = object()
-        comm.nccl = SimpleNamespace(
-            ncclCommAbort=lambda *a, index=index: release.wait(
-                None if hang and index == 0 else 0.5
-            )
-        )
+        comm.nccl = SimpleNamespace(ncclCommAbort=lambda *a: release.wait(0.5))
         comms.append(comm)
         custom = CudaCommunicator.__new__(CudaCommunicator)
         custom.pynccl_comm = comm
@@ -216,19 +210,10 @@ def test_six_half_second_aborts_share_one_deadline(monkeypatch, hang):
         monkeypatch.setattr(ps, name, group)
     started = time.monotonic()
     try:
-        if hang:
-            with pytest.raises(
-                teardown.ShutdownIncompleteError, match="abort incomplete"
-            ):
-                ps.destroy_model_parallel()
-            assert 1.15 <= time.monotonic() - started < 1.6
-            assert order == []
-            assert comms[0].available and comms[0].disabled
-        else:
-            ps.destroy_model_parallel()
-            assert 0.45 <= time.monotonic() - started < 1.1
-            assert len(order) == 12
-            assert all(not comm.available for comm in comms)
+        ps.destroy_model_parallel()
+        assert 0.45 <= time.monotonic() - started < 1.1
+        assert len(order) == 12
+        assert all(not comm.available for comm in comms)
     finally:
         release.set()
         for comm in comms:
@@ -281,9 +266,175 @@ def test_real_unreapable_leader_waits_without_parent_signals(isolated, tmp_path)
         state.close()
 
 
-def _receipt_worker_entry(ready, writer, mode):
-    from unittest.mock import patch
+def _slow_worker_entry(ready, death, retirement, events, release):
+    entry = mp.WorkerProc.worker_main
+    real_shutdown = mp.WorkerProc.shutdown
+    order = []
 
+    class Worker:
+        READY_STR = "READY"
+
+        def __init__(self, **kwargs):
+            self.rpc_broadcast_mq = None
+            self.worker_response_mq = SimpleNamespace(
+                export_handle=lambda: None,
+                wait_until_ready=lambda: None,
+                shutdown=lambda: order.append("response"),
+            )
+            self.peer_response_handles = []
+            self.worker = SimpleNamespace(shutdown=self.slow_runner)
+
+        def slow_runner(self):
+            time.sleep(5)
+            order.append("runner")
+
+        def monitor_death_pipe(self, pipe, requested):
+            pass
+
+        def worker_busy_loop(self):
+            with suppress(EOFError):
+                death.recv()
+
+        def shutdown(self):
+            real_shutdown(self)
+            events.send(order)
+
+    def group(name):
+        result = ps.GroupCoordinator.__new__(ps.GroupCoordinator)
+        result.device_communicator = SimpleNamespace(
+            destroy=lambda: order.append(name + ".custom")
+        )
+        result.device_group = name + ".device"
+        result.cpu_group = name + ".cpu"
+        result.mq_broadcaster = None
+        return result
+
+    names = ("TP", "DCP", "PCP", "PP", "DP", "EP", "EPLB", "WORLD")
+    patches = [patch.object(ps, "_" + name, group(name)) for name in names]
+
+    with ExitStack() as stack:
+        for item in patches:
+            stack.enter_context(item)
+        stack.enter_context(patch.object(ps, "context_isolated", lambda: False))
+        stack.enter_context(
+            patch.object(ps.torch.distributed, "is_initialized", lambda: True)
+        )
+        stack.enter_context(
+            patch.object(
+                ps.torch.distributed,
+                "destroy_process_group",
+                lambda pg=None: order.append(pg or "default"),
+            )
+        )
+        stack.enter_context(patch.object(mp, "WorkerProc", Worker))
+        stack.enter_context(patch.object(mp, "set_worker_net_device", lambda *a: None))
+        stack.enter_context(patch.object(mp, "start_watch_dog", lambda *a: None))
+        stack.enter_context(
+            patch.object(
+                mp, "get_watch_dog", lambda: SimpleNamespace(stop=lambda: None)
+            )
+        )
+        stack.enter_context(
+            patch.object(mp, "destroy_model_parallel", ps.destroy_model_parallel)
+        )
+        stack.enter_context(
+            patch.object(
+                mp,
+                "destroy_distributed_environment",
+                ps.destroy_distributed_environment,
+            )
+        )
+        entry(
+            ready_pipe=ready,
+            death_pipe=death,
+            retirement_pipe=retirement,
+            vllm_config=SimpleNamespace(
+                parallel_config=SimpleNamespace(numa_bind=False), watchdog_config=None
+            ),
+        )
+    release.wait()
+
+
+def test_worker_five_second_cleanup_retires_without_term():
+    context = multiprocessing.get_context("spawn")
+    ready, ready_writer = context.Pipe(duplex=False)
+    death_reader, death_writer = context.Pipe(duplex=False)
+    retirement_reader, retirement_writer = context.Pipe(duplex=False)
+    events, events_writer = context.Pipe(duplex=False)
+    release = context.Event()
+    proc = context.Process(
+        target=_slow_worker_entry,
+        args=(ready_writer, death_reader, retirement_writer, events_writer, release),
+    )
+    proc.start()
+    ready_writer.close()
+    death_reader.close()
+    retirement_writer.close()
+    events_writer.close()
+    state = reaping.ProcessRetirement(retirement_reader)
+    terminate_patch = patch.object(proc, "terminate", wraps=proc.terminate)
+    kill_patch = patch.object(proc, "kill", wraps=proc.kill)
+    terminate = terminate_patch.start()
+    kill = kill_patch.start()
+    try:
+        assert ready.poll(20)
+        assert ready.recv()["status"] == "READY"
+        executor = mp.MultiprocExecutor.__new__(mp.MultiprocExecutor)
+        executor.vllm_config = SimpleNamespace(shutdown_timeout=10)
+        executor._worker_shutdown_requested_at = time.monotonic() - 2
+        executor._defer_worker_reap = True
+        executor.workers = [
+            SimpleNamespace(
+                proc=proc,
+                retirement=state,
+                death_writer=death_writer,
+                worker_response_mq=None,
+            )
+        ]
+        executor.shutdown()
+        assert state.observe() and not state.isolated
+        assert events.poll(1)
+        names = ("TP", "DCP", "PCP", "PP", "DP", "EP", "EPLB", "WORLD")
+        assert events.recv() == ["response", "runner"] + [
+            name + suffix for name in names for suffix in (".custom", ".device", ".cpu")
+        ] + ["default"]
+        release.set()
+        proc.join(3)
+        assert proc.exitcode == 0
+        terminate.assert_not_called()
+        kill.assert_not_called()
+    finally:
+        release.set()
+        terminate_patch.stop()
+        kill_patch.stop()
+        if proc.is_alive():
+            proc.kill()
+        proc.join(3)
+        ready.close()
+        death_writer.close()
+        state.close()
+        events.close()
+
+
+def test_worker_escalation_uses_remaining_shutdown_budget(clock):
+    process = Process(clock)
+    executor = mp.MultiprocExecutor.__new__(mp.MultiprocExecutor)
+    executor.vllm_config = SimpleNamespace(shutdown_timeout=10)
+    executor._worker_shutdown_requested_at = 100
+    executor.workers = [
+        SimpleNamespace(
+            proc=process, retirement=None, death_writer=None, worker_response_mq=None
+        )
+    ]
+    clock.now = 106
+    with pytest.raises(teardown.ShutdownIncompleteError, match="exit unconfirmed"):
+        executor.shutdown()
+    assert [name for name, _ in process.signals] == ["term", "kill"]
+    assert 110 <= process.signals[0][1] < 110.1
+    assert 114 <= process.signals[1][1] < 114.2
+
+
+def _receipt_worker_entry(ready, writer, mode):
     entry = mp.WorkerProc.worker_main
 
     class Worker:
@@ -305,8 +456,6 @@ def _receipt_worker_entry(ready, writer, mode):
             pass
 
         def shutdown(self):
-            if mode == "hung":
-                threading.Event().wait(30)
             if mode == "failed":
                 raise RuntimeError("release incomplete")
 
@@ -315,7 +464,6 @@ def _receipt_worker_entry(ready, writer, mode):
         patch.object(mp, "set_worker_net_device", lambda *a: None),
         patch.object(mp, "start_watch_dog", lambda *a: None),
         patch.object(mp, "get_watch_dog", lambda: SimpleNamespace(stop=lambda: None)),
-        patch.object(teardown, "PROCESS_SHUTDOWN_TIMEOUT_S", 0.3),
     ):
         entry(
             ready_pipe=ready,
@@ -326,7 +474,7 @@ def _receipt_worker_entry(ready, writer, mode):
         )
 
 
-@pytest.mark.parametrize("mode", ["success", "failed", "hung", "constructor"])
+@pytest.mark.parametrize("mode", ["success", "failed", "constructor"])
 def test_real_worker_entry_reports_success_or_isolation(mode, tmp_path):
     context = multiprocessing.get_context("spawn")
     reader, writer = context.Pipe(duplex=False)
@@ -528,8 +676,13 @@ def test_worker_monitor_notifies_engine_even_when_reaping_fails(monkeypatch):
     assert executor.failure_callback is None
 
 
-def test_zero_extra_budget_keeps_original_grace_across_deferred_reap(clock):
-    process = Process(clock, exits_at=106)
+def test_zero_extra_budget_keeps_original_grace_across_deferred_reap(
+    clock, monkeypatch
+):
+    from vllm.v1.engine import core as core_module
+
+    clock.now = 120
+    process = Process(clock, exits_at=126)
     state = receipt(clock)
     executor = mp.MultiprocExecutor.__new__(mp.MultiprocExecutor)
     executor.vllm_config = SimpleNamespace(shutdown_timeout=30, shutdown_reap_timeout=0)
@@ -542,10 +695,255 @@ def test_zero_extra_budget_keeps_original_grace_across_deferred_reap(clock):
             worker_response_mq=None,
         )
     ]
-    executor.shutdown()
-    assert clock.now == 100
+    core = core_module.EngineCoreProc.__new__(core_module.EngineCoreProc)
+    core.model_executor = executor
+    core.scheduler = SimpleNamespace(shutdown=lambda: None)
+    core.structured_output_manager = SimpleNamespace(clear_backend=lambda: None)
+    core._shutdown_requested_at = 100
+    monkeypatch.setattr(core_module, "cleanup_dist_env_and_memory", lambda: None)
+    core.shutdown()
+    assert clock.now == 120
+    assert executor._worker_reap_started_at == 120
     clock.now += 2  # Scheduler persistence does not reset the original grace.
     executor.reap_workers()
     assert [name for name, _ in process.signals] == ["term"]
-    assert 104 <= process.signals[0][1] < 104.1
+    assert 124 <= process.signals[0][1] < 124.1
     assert not process.is_alive()
+
+
+def test_inproc_retired_worker_keeps_pipe_close_grace(clock, monkeypatch):
+    from vllm.v1.engine import core as core_module
+    from vllm.v1.engine.core_client import InprocClient
+
+    class Retirement:
+        retired_at = None
+        isolated = False
+
+        def observe(self):
+            if clock.now >= 102:
+                self.retired_at = 102
+            return self.retired_at is not None
+
+        def close(self):
+            pass
+
+    process = Process(clock, exits_at=107.5)
+    executor = mp.MultiprocExecutor.__new__(mp.MultiprocExecutor)
+    executor.vllm_config = SimpleNamespace(shutdown_timeout=3, shutdown_reap_timeout=0)
+    executor.workers = [
+        SimpleNamespace(
+            proc=process,
+            retirement=Retirement(),
+            death_writer=SimpleNamespace(close=lambda: None),
+            worker_response_mq=None,
+        )
+    ]
+    core = core_module.EngineCore.__new__(core_module.EngineCore)
+    core.model_executor = executor
+    core.scheduler = SimpleNamespace(shutdown=lambda: None)
+    core.structured_output_manager = SimpleNamespace(clear_backend=lambda: None)
+    core._shutdown_requested_at = 100
+    monkeypatch.setattr(core_module, "cleanup_dist_env_and_memory", lambda: None)
+    client = InprocClient.__new__(InprocClient)
+    client.engine_core = core
+
+    client.shutdown()
+    assert 107.5 <= clock.now < 107.6
+    assert [name for name, _ in process.signals] == ["term"]
+    assert 104 <= process.signals[0][1] < 104.1
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "signal_term",
+        "signal_int",
+        "process_exit",
+        "process_error",
+        "inproc",
+        "direct",
+        "actor",
+        "host",
+        "lookup",
+    ],
+)
+def test_ordered_shutdown_entries_share_worker_budget(clock, monkeypatch, entry):
+    from vllm.v1.engine import core as core_module
+    from vllm.v1.engine.core_client import InprocClient
+
+    monkeypatch.setattr(core_module, "time", clock)
+    monkeypatch.setattr(core_module, "cleanup_dist_env_and_memory", lambda: None)
+
+    class Retirement:
+        isolated = False
+        retired_at = None
+
+        def __init__(self, at):
+            self.at = at
+
+        def observe(self):
+            if clock.now >= self.at:
+                self.retired_at = self.at
+            return self.retired_at is not None
+
+        def close(self):
+            pass
+
+    slow, retired = Process(clock, 109.5), Process(clock, 107.5)
+    executor = mp.MultiprocExecutor.__new__(mp.MultiprocExecutor)
+    executor.vllm_config = SimpleNamespace(shutdown_timeout=10, shutdown_reap_timeout=0)
+    executor.workers = [
+        SimpleNamespace(
+            proc=proc,
+            retirement=Retirement(at),
+            death_writer=SimpleNamespace(close=lambda: None),
+            worker_response_mq=None,
+        )
+        for proc, at in ((slow, 109), (retired, 102))
+    ]
+    core = core_module.EngineCoreProc.__new__(core_module.EngineCoreProc)
+    core.vllm_config = executor.vllm_config
+    core.model_executor = executor
+    core.scheduler = SimpleNamespace(shutdown=lambda **kwargs: None)
+    core.structured_output_manager = SimpleNamespace(clear_backend=lambda: None)
+    core._shutdown_requested_at = None
+    if entry == "host":
+        core.scheduler.host_history_pool = object()
+        core._host_kv_drained = True
+    if entry == "lookup":
+        core.lookup_stats_shutdown = SimpleNamespace(
+            lock=threading.Lock(),
+            started=False,
+            protect_uniproc=lambda: None,
+            drain_batches=lambda deadline: None,
+            finish=lambda: SimpleNamespace(isolated=False),
+        )
+
+    if entry.startswith("signal_") or entry.startswith("process_"):
+        run = core_module.EngineCoreProc.run_engine_core
+        handlers: dict[int, Mock] = {}
+        monkeypatch.setattr(core_module, "EngineCoreProc", lambda *a, **k: core)
+        monkeypatch.setattr(core_module.signal, "signal", handlers.__setitem__)
+        monkeypatch.setattr(
+            core_module,
+            "SignalCallback",
+            lambda cb: SimpleNamespace(trigger=lambda: None, stop=lambda: None),
+        )
+        for name in (
+            "maybe_register_config_serialize_by_value",
+            "set_process_title",
+            "maybe_init_worker_tracer",
+            "decorate_logs",
+            "start_watch_dog",
+        ):
+            monkeypatch.setattr(core_module, name, lambda *a, **k: None)
+        monkeypatch.setattr(
+            core_module,
+            "get_watch_dog",
+            lambda: SimpleNamespace(
+                stop=lambda: None, handle_failure=lambda reason: None
+            ),
+        )
+        monkeypatch.setattr(core_module.envs, "VLLM_SM70_IDLE_CLOCK_SECONDS", 0)
+        core.vllm_config.parallel_config = SimpleNamespace(
+            data_parallel_size=1, numa_bind=False
+        )
+        core.vllm_config.watchdog_config = None
+        core._send_engine_dead = lambda: None
+
+        def busy_loop():
+            if entry.startswith("signal_"):
+                sig = (
+                    core_module.signal.SIGTERM
+                    if entry == "signal_term"
+                    else core_module.signal.SIGINT
+                )
+                handlers[sig](sig, None)
+                clock.now = 101
+            elif entry == "process_error":
+                raise RuntimeError("engine failure")
+
+        core.run_busy_loop = busy_loop
+        if entry == "process_error":
+            with pytest.raises(RuntimeError, match="engine failure"):
+                run(vllm_config=core.vllm_config)
+        else:
+            run(vllm_config=core.vllm_config)
+    elif entry == "inproc":
+        client = InprocClient.__new__(InprocClient)
+        client.engine_core = core
+        client.shutdown()
+    elif entry == "actor":
+        core.run_busy_loop = lambda: None
+        core_module.EngineCoreActorMixin.run(core)
+    else:
+        core.shutdown()
+
+    assert core._shutdown_requested_at == 100
+    assert executor._worker_shutdown_requested_at == 100
+    assert 109.5 <= clock.now < 109.6
+    assert executor.workers[0].retirement.retired_at == 109
+    assert all(name == "term" and at >= 109 for name, at in slow.signals)
+    assert all(name != "kill" for name, _ in retired.signals)
+    if not (entry.startswith("signal_") or entry.startswith("process_")):
+        assert retired.signals and 104 <= retired.signals[0][1] < 104.1
+
+
+def test_monitor_failure_reaping_keeps_four_second_baseline(clock, monkeypatch):
+    class MonitoredProcess(Process):
+        sentinel, name = 12, "worker"
+
+    process = MonitoredProcess(clock)
+    executor = mp.MultiprocExecutor.__new__(mp.MultiprocExecutor)
+    executor.vllm_config = SimpleNamespace(shutdown_timeout=30, shutdown_reap_timeout=0)
+    executor.workers = [
+        SimpleNamespace(
+            proc=process, retirement=None, death_writer=None, worker_response_mq=None
+        )
+    ]
+    executor.failure_callback = None
+    monkeypatch.setattr(mp.multiprocessing.connection, "wait", lambda *a: [12])
+    with pytest.raises(teardown.ShutdownIncompleteError):
+        executor.start_worker_monitor(inline=True)
+    assert [name for name, _ in process.signals] == ["term", "kill"]
+    assert 104 <= process.signals[0][1] < 104.1
+    assert 108 <= process.signals[1][1] < 108.2
+
+
+def test_worker_reap_grace_starts_after_death_pipe_close(clock, monkeypatch):
+    from vllm.v1.engine import core as core_module
+
+    class Retirement:
+        retired_at = None
+        isolated = False
+
+        def observe(self):
+            if clock.now >= 122:
+                self.retired_at = 122
+            return self.retired_at is not None
+
+        def close(self):
+            pass
+
+    clock.now = 120
+    process = Process(clock, exits_at=127)
+    executor = mp.MultiprocExecutor.__new__(mp.MultiprocExecutor)
+    executor.vllm_config = SimpleNamespace(shutdown_timeout=30, shutdown_reap_timeout=0)
+    executor.workers = [
+        SimpleNamespace(
+            proc=process,
+            retirement=Retirement(),
+            death_writer=SimpleNamespace(close=lambda: None),
+            worker_response_mq=None,
+        )
+    ]
+    core = core_module.EngineCoreProc.__new__(core_module.EngineCoreProc)
+    core.model_executor = executor
+    core.scheduler = SimpleNamespace(shutdown=lambda: None)
+    core.structured_output_manager = SimpleNamespace(clear_backend=lambda: None)
+    core._shutdown_requested_at = 100
+    monkeypatch.setattr(core_module, "cleanup_dist_env_and_memory", lambda: None)
+    core._shutdown_for_process_exit(None)
+    assert 127 <= clock.now < 127.1
+    assert [name for name, _ in process.signals] == ["term"]
+    assert 124 <= process.signals[0][1] < 124.1

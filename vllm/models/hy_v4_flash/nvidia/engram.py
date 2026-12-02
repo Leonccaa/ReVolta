@@ -55,6 +55,7 @@ class FlashNgramHashState(nn.Module):
         super().__init__()
         self.layout = FlashEngramLayout(config)
         self.lookback_depth = self.layout.max_ngram_size - 1
+        self.visual_token_ids: tuple[int, int] | None = None
         layers = len(self.layout.layer_ids)
         self.register_buffer(
             "token_maps",
@@ -115,7 +116,7 @@ class FlashNgramHashState(nn.Module):
                 dtype=torch.int32,
             )
         fn = hash_ngrams_triton if input_ids.is_cuda else hash_ngrams_torch
-        return fn(
+        hashes = fn(
             input_ids,
             metadata.query_start_loc,
             lookback_token_ids,
@@ -127,6 +128,11 @@ class FlashNgramHashState(nn.Module):
             self.layout.pad_token_id,
             metadata.num_actual_tokens,
         )
+        if self.visual_token_ids is not None:
+            image_id, video_id = self.visual_token_ids
+            visual = (input_ids == image_id) | (input_ids == video_id)
+            hashes.masked_fill_(visual[None, :, None], -1)
+        return hashes
 
 
 def head_range(sizes, tp, rank):

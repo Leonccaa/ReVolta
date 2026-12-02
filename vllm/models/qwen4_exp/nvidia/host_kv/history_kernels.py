@@ -4,8 +4,8 @@
 
 These mirror the host KV pool single-layer kernels in ``kernels.py`` but address the
 host pages and the hot groups by the scheduler's history block IDs instead of
-a request slot. A hot group ID is ``kernel_block * (kernel_block_tokens // 4)
-+ offset // 4`` in the rank-local token space, so shared prefix pages are one
+a request slot. A hot group ID is ``slot // group_tokens`` in the rank-local
+physical token space (four tokens per QSA group), so shared prefix pages are one
 identity and a batch reorder never moves residency. Victim selection and the
 mapping update are identity-agnostic and reuse ``kernels.py``.
 
@@ -981,3 +981,126 @@ def build_microblock_table(
     kernel_block = tl.load(Table + req * TS0 + m // gpk, valid, 0).to(tl.int64)
     slot = tl.load(Map + kernel_block * gpk + m % gpk, valid, -1)
     tl.store(Out + req * WMB + m, tl.where(valid, slot, -1), m < WMB)
+
+
+@triton.jit
+def _mla_page_offset(
+    slot,
+    page,
+    HS0: tl.constexpr,
+    HSS: tl.constexpr,
+    KBS: tl.constexpr,
+    RATIO: tl.constexpr,
+    D: tl.constexpr,
+):
+    return page.to(tl.int64) * HS0 + (slot // KBS % RATIO) * HSS + slot % KBS * D
+
+
+@triton.jit
+def write_mla_rows(
+    Rows,
+    Slots,
+    Host,
+    Hot,
+    Map,
+    PageOf,
+    RS0: tl.constexpr,
+    HS0: tl.constexpr,
+    HSS: tl.constexpr,
+    KBS: tl.constexpr,
+    RATIO: tl.constexpr,
+    G: tl.constexpr,
+    D: tl.constexpr,
+    B: tl.constexpr,
+):
+    """Copy an encoded MLA row to its host page and its resident hot slot."""
+    row = tl.program_id(0).to(tl.int64)
+    slot = tl.load(Slots + row).to(tl.int64)
+    if slot >= 0:
+        page = tl.load(PageOf + slot // (KBS * RATIO))
+        if page > 0:
+            x = tl.arange(0, B)
+            payload = tl.load(Rows + row * RS0 + x, x < D, 0)
+            host = _mla_page_offset(slot, page, HS0, HSS, KBS, RATIO, D)
+            tl.store(Host + host + x, payload, x < D)
+            hot = tl.load(Map + slot // G).to(tl.int64)
+            if hot >= 0:
+                tl.store(Hot + (hot * G + slot % G) * D + x, payload, x < D)
+
+
+@triton.jit
+def mark_slots(
+    Slots,
+    Wanted,
+    Touched,
+    Count,
+    SS0: tl.constexpr,
+    SS1: tl.constexpr,
+    W: tl.constexpr,
+    G: tl.constexpr,
+    M: tl.constexpr,
+    B: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    col = tl.program_id(1) * B + tl.arange(0, B)
+    slot = tl.load(Slots + row * SS0 + col * SS1, col < W, -1)
+    append_wanted(tl.maximum(slot, 0) // G, slot >= 0, Wanted, Touched, Count, M)
+
+
+@triton.jit
+def gather_rows(
+    Host,
+    Out,
+    PageOf,
+    Slots,
+    Dest,
+    Count,
+    Ready,
+    HS0: tl.constexpr,
+    HSS: tl.constexpr,
+    KBS: tl.constexpr,
+    RATIO: tl.constexpr,
+    G: tl.constexpr,
+    D: tl.constexpr,
+    B: tl.constexpr,
+    DIRECT: tl.constexpr = False,
+):
+    """Fill the missed hot groups, or read individual rows directly via UVA."""
+    pid = tl.program_id(0)
+    x = tl.arange(0, B)
+    if DIRECT:
+        slot = tl.maximum(tl.load(Slots + pid), 0)
+        page = tl.load(PageOf + slot // (KBS * RATIO))
+        src = _mla_page_offset(slot, page, HS0, HSS, KBS, RATIO, D)
+        payload = tl.load(Host + src + x, x < D, 0)
+        tl.store(Out + pid.to(tl.int64) * D + x, payload, x < D)
+    else:
+        count = tl.load(Count)
+        for i in range(pid, count, tl.num_programs(0)):
+            slot = tl.load(Slots + i).to(tl.int64) * G
+            dest = tl.load(Dest + i).to(tl.int64)
+            page = tl.load(PageOf + slot // (KBS * RATIO))
+            src = _mla_page_offset(slot, page, HS0, HSS, KBS, RATIO, D)
+            lane = x < G * D
+            ready = tl.load(Ready + slot + x // D, lane, 0)
+            payload = tl.load(Host + src + x, lane & (ready != 0), 0)
+            tl.store(Out + dest * (G * D) + x, payload, lane)
+
+
+@triton.jit
+def remap_slots(
+    Slots,
+    Map,
+    Out,
+    SS0: tl.constexpr,
+    SS1: tl.constexpr,
+    OS: tl.constexpr,
+    W: tl.constexpr,
+    G: tl.constexpr,
+    B: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    col = tl.program_id(1) * B + tl.arange(0, B)
+    slot = tl.load(Slots + row * SS0 + col * SS1, col < W, -1)
+    hot = tl.load(Map + tl.maximum(slot, 0) // G, slot >= 0, -1)
+    tl.store(Out + row * OS + col, tl.where(slot >= 0, hot * G + slot % G, -1), col < W)

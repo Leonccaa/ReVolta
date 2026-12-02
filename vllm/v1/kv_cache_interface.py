@@ -49,6 +49,7 @@ class KVQuantMode(IntEnum):
     NVFP4 = 4  # packed fp4 data + fp8 block scales
     INT8_PLANAR = 5  # v1 RNE int8, FP32 token/head planes in each kernel page
     FP8_E4M3_PLANAR = 6  # E4M3 payload with in-page FP32 token/head scales
+    INT8_DS_MLA = 7  # 656-byte MLA rows: INT8 latent, FP32 group scales, FP16 RoPE
 
     @property
     def is_per_token_head(self) -> bool:
@@ -72,6 +73,8 @@ def get_kv_quant_mode(kv_cache_dtype: str) -> KVQuantMode:
         return KVQuantMode.FP8_E4M3_PLANAR
     if kv_cache_dtype == "int8":
         return KVQuantMode.INT8_PLANAR
+    if kv_cache_dtype == "int8_ds_mla":
+        return KVQuantMode.INT8_DS_MLA
     if kv_cache_dtype == "int8_per_token_head":
         return KVQuantMode.INT8_PER_TOKEN_HEAD
     if kv_cache_dtype == "nvfp4":
@@ -436,6 +439,9 @@ class MLAAttentionSpec(FullAttentionSpec):
             # V3.2 main MLA: 656-byte custom layout (kv_lora_rank=512 +
             # qk_rope_head_dim=64, head_size=576). See flashmla_sparse.py.
             return self.block_size * FP8_DS_MLA_BYTES
+        if self.cache_dtype_str == "int8_ds_mla":
+            # Same 656-byte rows with INT8 codes in place of E4M3.
+            return self.block_size * FP8_DS_MLA_BYTES
         return (
             self.storage_block_size
             * self.num_kv_heads
@@ -671,7 +677,7 @@ class SlidingWindowMLASpec(SlidingWindowSpec):
         assert self.model_version is None, (
             f"Unsupported model version: {self.model_version}"
         )
-        if self.cache_dtype_str == "fp8_ds_mla":
+        if self.cache_dtype_str in ("fp8_ds_mla", "int8_ds_mla"):
             return self.storage_block_size * FP8_DS_MLA_BYTES
         return (
             self.storage_block_size

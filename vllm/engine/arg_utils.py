@@ -2163,10 +2163,23 @@ class EngineArgs:
         resolved_cache_dtype = resolve_kv_cache_dtype_string(
             self.kv_cache_dtype, model_config
         )
+        cache_dtype_from_checkpoint = (
+            self.kv_cache_dtype == "auto" and resolved_cache_dtype != "auto"
+        )
         resolved_cache_dtype = _resolve_sm70_flash_v100_kv_cache_dtype_alias(
             self.kv_cache_dtype,
             resolved_cache_dtype,
         )
+        if (
+            resolved_cache_dtype == "auto"
+            and revolta_profile_enabled
+            and is_hy4_flash(model_config)
+        ):
+            logger.info_once(
+                "Hy4-flash defaults to int8_ds_mla KV cache under the ReVolta "
+                "SM70 profile. Pass --kv-cache-dtype float16 for FP16 KV."
+            )
+            resolved_cache_dtype = "int8_ds_mla"
 
         assert self.enable_prefix_caching is not None, (
             "enable_prefix_caching must be set by this point"
@@ -2194,9 +2207,7 @@ class EngineArgs:
             kv_offloading_backend=self.kv_offloading_backend,
         )
 
-        cache_config.cache_dtype_from_checkpoint = (
-            self.kv_cache_dtype == "auto" and resolved_cache_dtype != "auto"
-        )
+        cache_config.cache_dtype_from_checkpoint = cache_dtype_from_checkpoint
 
         if resolved_cache_dtype.startswith("turboquant_"):
             from vllm.model_executor.layers.quantization.turboquant.config import (

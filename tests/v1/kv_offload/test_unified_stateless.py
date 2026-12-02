@@ -54,7 +54,7 @@ class StatelessEnv(UnitEnv):
         self.manager.attach_ssd(self.ssd)
         self.store = self.ssd.unit_store
 
-    def variant(self, boundary=5):
+    def variant(self, boundary=5):  # type: ignore[override]
         main = [key(i) for i in range(boundary)] + [key(boundary)]
         drafts = [key(boundary - j, g) for g in WINDOW_GROUPS for j in (1, 0)]
         for n, k in enumerate(drafts + main):

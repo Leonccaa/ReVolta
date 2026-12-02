@@ -426,36 +426,52 @@ class RequestSegmentTests(unittest.TestCase):
             self.mod.qsa_mqa_request_segments(*x, 4, ws)
 
 
+class QsaIndexInt8EncoderTests(unittest.TestCase):
+    @staticmethod
+    def _reference(keys):
+        values = keys.float()
+        scale = values.abs().amax(dim=-1, keepdim=True) / 127
+        scale = torch.where(scale == 0, 1.0, scale)
+        codes = (values / scale).round().clamp(-127, 127).to(torch.int8)
+        # Byte view via NumPy, independent of torch's stride rules.
+        raw = np.ascontiguousarray(scale.numpy().astype("<f4")).view(np.int8)
+        scale_bytes = torch.from_numpy(raw.reshape(*scale.shape[:-1], 4))
+        return torch.cat((codes, scale_bytes), dim=-1)
+
+    def test_bytes_match_reference(self):
+        from vllm.models.qwen4_exp.common.qsa_index_codec import encode_qsa_index_int8
+
+        for shape in ((128,), (5, 128), (2, 3, 4, 128), (0, 128)):
+            keys = torch.randn(shape)
+            if keys.dim() > 1 and keys.shape[0]:
+                keys[0] = 0
+            self.assertTrue(
+                torch.equal(encode_qsa_index_int8(keys), self._reference(keys)), shape
+            )
+        self.assertEqual(encode_qsa_index_int8(torch.randn(128)).shape, (132,))
+
+    def test_stride_zero_scale(self):
+        from vllm.models.qwen4_exp.common import qsa_index_codec
+
+        # Give the final scale (the torch.where result) stride 0 on its size-1
+        # dim without changing its data, as seen on GPU; a plain dtype view of
+        # such a tensor raises.
+        real_where = torch.where
+
+        def stride_zero_where(*args, **kwargs):
+            out = real_where(*args, **kwargs)
+            return out.as_strided(out.shape, (*out.stride()[:-1], 0))
+
+        for shape in ((128,), (4, 128), (2, 3, 128)):
+            keys = torch.randn(shape)
+            expected = self._reference(keys)
+            torch.where = stride_zero_where
+            try:
+                got = qsa_index_codec.encode_qsa_index_int8(keys)
+            finally:
+                torch.where = real_where
+            self.assertTrue(torch.equal(got, expected), shape)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
-
-
-def test_encode_qsa_index_int8_accepts_stride_zero_scale():
-    import torch
-
-    from vllm.models.qwen4_exp.common.qsa_index_codec import encode_qsa_index_int8
-
-    keys = torch.randn(4, 128)
-    scale = keys.abs().amax(dim=-1, keepdim=True) / 127
-    expected = torch.cat(
-        (
-            (keys / scale).round().clamp(-127, 127).to(torch.int8),
-            scale.view(torch.int8),
-        ),
-        dim=-1,
-    )
-    assert torch.equal(encode_qsa_index_int8(keys), expected)
-
-    # A size-1 dim with stride 0 is still "contiguous" but cannot be viewed
-    # as bytes; the encoder must handle it (seen with expanded keys on GPU).
-    real_amax = torch.Tensor.amax
-
-    def stride_zero_amax(self, *args, **kwargs):
-        out = real_amax(self, *args, **kwargs)
-        return out.as_strided(out.shape, (*out.stride()[:-1], 0))
-
-    torch.Tensor.amax = stride_zero_amax
-    try:
-        assert torch.equal(encode_qsa_index_int8(keys), expected)
-    finally:
-        torch.Tensor.amax = real_amax

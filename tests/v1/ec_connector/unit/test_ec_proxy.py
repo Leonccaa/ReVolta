@@ -1,98 +1,129 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import copy
+import asyncio
 
+import msgspec
 import pytest
+from fastapi.testclient import TestClient
 
 from examples.disaggregated.disaggregated_encoder import disagg_epd_proxy as proxy
 
 pytestmark = pytest.mark.cpu_test
 
 
-class Response:
+class EncoderResponse:
     status = 200
 
-    def __init__(self, body):
-        self.body = body
-
-    async def json(self):
-        return self.body
-
-    def raise_for_status(self):
-        pass
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *args):
-        pass
+    async def read(self):
+        return msgspec.json.encode(
+            {"ec_transfer_params": {"image": {"peer_port": 1234}}}
+        )
 
 
-class Session:
-    def __init__(self, responses):
-        self.responses = iter(responses)
+class EncoderSession:
+    def __init__(self):
         self.requests = []
 
-    def post(self, url, *, json, headers):
-        self.requests.append(copy.deepcopy(json))
-        response = Response(next(self.responses))
-
-        class AwaitableResponse:
-            def __await__(self):
-                async def get():
-                    return response
-
-                return get().__await__()
-
-            async def __aenter__(self):
-                return response
-
-            async def __aexit__(self, *args):
-                pass
-
-        return AwaitableResponse()
+    async def post(self, url, *, data, headers):
+        self.requests.append((url, msgspec.json.decode(data)))
+        return EncoderResponse()
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("with_prefill", [False, True])
-async def test_proxy_forwards_encoder_params(monkeypatch, with_prefill):
-    params = {"image-a": {"peer_host": "encoder", "peer_port": 1234}}
-    other = {"image-b": {"peer_host": "encoder", "peer_port": 1234}}
-    encoder = Session([{"ec_transfer_params": params}, {"ec_transfer_params": other}])
-    prefill = Session([{"kv_transfer_params": {"remote_engine_id": "prefill"}}])
-    decoder = Session([{"result": "ok"}])
-    monkeypatch.setattr(proxy, "encode_session", encoder)
-    monkeypatch.setattr(proxy, "prefill_session", prefill)
-    monkeypatch.setattr(proxy, "decode_session", decoder)
-    request: dict[str, object] = {
-        "model": "model",
-        "messages": [
-            {
-                "role": "user",
-                "content": [
-                    {"type": "image_url", "image_url": {"url": "image-a"}},
-                    {"type": "image_url", "image_url": {"url": "image-b"}},
-                ],
-            }
-        ],
+def test_single_image_requests_rotate_between_encoders(monkeypatch):
+    session = EncoderSession()
+    monkeypatch.setattr(proxy, "encode_session", session)
+    monkeypatch.setattr(proxy, "encoder_rr_idx", 0)
+    body = {
+        "messages": [{"content": [{"type": "image_url", "image_url": {"url": "a"}}]}]
     }
-    if with_prefill:
-        request["ec_transfer_params"] = None
 
-    result = await proxy.forward_non_stream(
-        request,
-        "request",
-        ["http://encoder"],
-        "http://prefill" if with_prefill else "",
-        "http://decoder",
+    async def run():
+        for _ in range(4):
+            await proxy.fanout_encoder_primer(body, ["http://e0", "http://e1"], "r")
+
+    asyncio.run(run())
+    assert [url.split("/")[2] for url, _ in session.requests] == [
+        "e0",
+        "e1",
+        "e0",
+        "e1",
+    ]
+
+
+def test_one_encoder_with_two_inference_instances(monkeypatch):
+    app = proxy.build_app(proxy.EPDProxyConfig(probe_interval=0))
+    registry = app.state.registry
+    registry.register(proxy.InstanceRecord(proxy.InstanceRole.ENCODE, "http://encoder"))
+    registry.register(
+        proxy.InstanceRecord(proxy.InstanceRole.PREFILL_DECODE, "http://d0")
     )
+    registry.register(
+        proxy.InstanceRecord(proxy.InstanceRole.PREFILL_DECODE, "http://d1")
+    )
+    session = EncoderSession()
+    monkeypatch.setattr(proxy, "encode_session", session)
+    seen = []
 
-    assert result == {"result": "ok"}
-    assert len(encoder.requests) == 2
-    assert decoder.requests[0]["ec_transfer_params"] == params | other
-    if with_prefill:
-        assert prefill.requests[0]["ec_transfer_params"] == params | other
-        assert decoder.requests[0]["kv_transfer_params"] == {
-            "remote_engine_id": "prefill"
-        }
+    async def forward(body, request_id, encoders, prefill, decoder, consumer, **kwargs):
+        prepared, _, _ = await proxy.prepare_for_decode(
+            body, request_id, encoders, prefill, consumer
+        )
+        seen.append((decoder, prepared))
+        return proxy.Response(content=b"{}", media_type="application/json")
+
+    monkeypatch.setattr(proxy, "forward_non_stream", forward)
+    body = {
+        "messages": [{"content": [{"type": "image_url", "image_url": {"url": "a"}}]}]
+    }
+    client = TestClient(app)
+    for _ in range(2):
+        assert client.post("/v1/chat/completions", json=body).status_code == 200
+    assert [d for d, _ in seen] == ["http://d0", "http://d1"]
+    assert all(
+        data["ec_transfer_params"] == {"image": {"peer_port": 1234}} for _, data in seen
+    )
+    assert len(session.requests) == 2
+
+
+def test_images_batch_per_encoder_and_keep_ec_handles(monkeypatch):
+    class Session:
+        def __init__(self):
+            self.requests = []
+
+        async def post(self, url, *, data, headers):
+            body = msgspec.json.decode(data)
+            self.requests.append((url, body))
+            params = {
+                item["image_url"]["url"]: {"peer_port": 1234}
+                for item in body["messages"][0]["content"]
+            }
+
+            class Response:
+                status = 200
+
+                async def read(self):
+                    return msgspec.json.encode({"ec_transfer_params": params})
+
+            return Response()
+
+    session = Session()
+    monkeypatch.setattr(proxy, "encode_session", session)
+    monkeypatch.setattr(proxy, "encoder_rr_idx", 0)
+    items = [{"type": "image_url", "image_url": {"url": str(i)}} for i in range(4)]
+    body = {
+        "messages": [{"content": items}],
+        "mm_processor_kwargs": {"max_pixels": 1024},
+    }
+    _, params = asyncio.run(
+        proxy.fanout_encoder_primer(body, ["http://e0", "http://e1"], "r")
+    )
+    assert [
+        [item["image_url"]["url"] for item in data["messages"][0]["content"]]
+        for _, data in session.requests
+    ] == [["0", "2"], ["1", "3"]]
+    assert all(
+        data["mm_processor_kwargs"] == body["mm_processor_kwargs"]
+        for _, data in session.requests
+    )
+    assert params == {str(i): {"peer_port": 1234} for i in range(4)}

@@ -108,6 +108,20 @@ MTP_DSD_PLANAR_KV_WIDE_DEFAULTS = {"VLLM_V2_CUDAGRAPH_MEM_MIB": "800"}
 MTP_DSD_WIDE_MIN_K = 5
 PLANAR_KV_DTYPES = ("fp8_per_token_head", "int8")
 CUSTOM_AR_DEFAULTS = {"VLLM_SM70_CAR_VMM_SAFE": "1"}
+# Hy4 TP4 serving environment of the AWQ and NVFP4 acceptance runs, including
+# the release image values that Hy4 reads and whose unset default differs.
+# Independent of the interconnect. The allocator is set separately by
+# apply_revolta_allocator_default() once the KV connector is known.
+HY4_DEFAULTS = {
+    "VLLM_SM70_QUANT_BACKEND": "turbomind",
+    "VLLM_V2_CUDAGRAPH_MEM_MIB": "384",
+    # Without it the multiprocessing executor reduces Torch threads to 1.
+    "OMP_NUM_THREADS": "4",
+    "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+    "TOKENIZERS_PARALLELISM": "false",
+}
+HY4_AWQ_DEFAULTS = dict(HY4_DEFAULTS)
+HY4_NVFP4_DEFAULTS = dict(HY4_DEFAULTS)
 
 # Config defaults have their own audit namespace; never add them to the W9
 # environment inventory or use environment provenance to resolve them.
@@ -147,6 +161,7 @@ AUDITED_NAMES = tuple(
         | set(CUSTOM_AR_DEFAULTS)
         | set(HYBRID_SERVING_DEFAULTS)
         | set(DFLASH_SERVING_DEFAULTS)
+        | set(HY4_AWQ_DEFAULTS)
         | set(UPSTREAM_AND_DEPLOYMENT)
     )
 )
@@ -155,7 +170,12 @@ AUDITED_NAMES = tuple(
 # kernel_config.sm70_fp8.enabled replaces it for FP8 linear layers) but stays
 # audited for NVFP4 mixed checkpoints, whose MoE consumers still read it.
 _ALL_AUDITED_NAMES = tuple(
-    sorted(set(AUDITED_NAMES) | set(NVFP4_DEFAULTS) | {"VLLM_SM70_FP8_TURBOMIND"})
+    sorted(
+        set(AUDITED_NAMES)
+        | set(NVFP4_DEFAULTS)
+        | set(HY4_NVFP4_DEFAULTS)
+        | {"VLLM_SM70_FP8_TURBOMIND"}
+    )
 )
 # Diagnostic transport only: never use it to resolve an operator setting.
 # The VLLM_ prefix also carries it through worker environment propagation.
@@ -491,8 +511,12 @@ def apply_revolta_profile(
     if is_hy4_flash(model_config):
         # Hy4 uses the common all-reduce allocator, not the Qwen kernels,
         # speculation policy or measured graph sizes below.
+        hy4_defaults = dict(
+            HY4_NVFP4_DEFAULTS if has_nvfp4_weights(model_config) else HY4_AWQ_DEFAULTS
+        )
         if interconnect_mode != "no_p2p":
-            _apply_profile_defaults(CUSTOM_AR_DEFAULTS)
+            hy4_defaults.update(CUSTOM_AR_DEFAULTS)
+        _apply_profile_defaults(hy4_defaults)
         return True
     defaults = dict(COMMON_DEFAULTS)
     mtp_planar_kv_defaults = MTP_PLANAR_KV_DEFAULTS

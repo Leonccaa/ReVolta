@@ -2136,6 +2136,11 @@ class EngineArgs:
         )
         qwen_qsa_profile = revolta_profile_enabled and not is_hy4_flash(model_config)
         revolta_hybrid_serving = qwen_qsa_profile and hybrid_serving
+        revolta_hy4_serving = (
+            revolta_profile_enabled
+            and is_hy4_flash(model_config)
+            and getattr(usage_context, "name", None) == "OPENAI_API_SERVER"
+        )
         if revolta_hybrid_serving:
             if self.enable_prefix_caching is None:
                 self.enable_prefix_caching = True
@@ -2706,6 +2711,7 @@ class EngineArgs:
             optimization_level=self.optimization_level,
             performance_mode=self.performance_mode,
             revolta_hybrid_serving=revolta_hybrid_serving,
+            revolta_hy4_serving=revolta_hy4_serving,
             weight_transfer_config=self.weight_transfer_config,
             shutdown_timeout=self.shutdown_timeout,
             shutdown_reap_timeout=self.shutdown_reap_timeout,

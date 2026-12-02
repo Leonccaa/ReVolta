@@ -47,6 +47,14 @@ AWQ = {
     "VLLM_SM70_AWQ_TUNE_SMALL_SHAPES": "1",
     "VLLM_V2_CUDAGRAPH_MEM_MIB": "700",
 }
+# Hy4 AWQ and NVFP4 acceptance environment, independent of the interconnect.
+HY4 = {
+    "VLLM_SM70_QUANT_BACKEND": "turbomind",
+    "VLLM_V2_CUDAGRAPH_MEM_MIB": "384",
+    "OMP_NUM_THREADS": "4",
+    "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+    "TOKENIZERS_PARALLELISM": "false",
+}
 FP16 = (
     "VLLM_SM70_QWEN38_FP16_GEMV",
     "VLLM_SM70_QWEN38_FUSED_GDN_INPUT_FP16",
@@ -153,7 +161,36 @@ def test_hy4_only_gets_shared_profile_defaults(profile, quantization, mode):
         for k, v in os.environ.items()
         if k not in ("PYTEST_CURRENT_TEST", "VLLM_REVOLTA_PROFILE_PROVENANCE")
     }
-    assert applied == ({} if mode == "no_p2p" else {"VLLM_SM70_CAR_VMM_SAFE": "1"})
+    expected = dict(HY4)
+    if mode != "no_p2p":
+        expected["VLLM_SM70_CAR_VMM_SAFE"] = "1"
+    assert applied == expected
+    audit = json.loads(profile.profile_audit(enabled=True, quantization=quantization))
+    for name, value in expected.items():
+        assert audit["values"][name] == {"value": value, "source": "profile"}
+
+
+def hy4_model(quantization="awq"):
+    from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
+
+    config = model(quantization)
+    config.hf_text_config = HYV4FlashConfig()
+    return config
+
+
+@pytest.mark.parametrize("quantization", ["awq", "modelopt_fp4"])
+@pytest.mark.parametrize("name", list(HY4))
+def test_hy4_explicit_override_survives(profile, monkeypatch, quantization, name):
+    monkeypatch.setenv(name, "7")
+    assert profile.apply_revolta_profile(hy4_model(quantization), 4, is_sm70=True)
+    assert os.environ[name] == "7"
+    values = json.loads(profile.profile_audit(enabled=True, quantization=quantization))[
+        "values"
+    ]
+    assert values[name] == {"value": "7", "source": "environment"}
+    for other, value in HY4.items():
+        if other != name:
+            assert values[other] == {"value": value, "source": "profile"}
 
 
 @pytest.mark.parametrize("name,value", list(COMMON.items()) + list(AWQ.items()))
@@ -241,7 +278,7 @@ def test_sources_after_upstream_auto_defaults(profile, monkeypatch):
         "value": "0",
         "source": "upstream_default",
     }
-    assert len(audit["values"]) == 50
+    assert len(audit["values"]) == 54
     assert audit["values"][FP16[0]]["source"] == "upstream_default"
     assert audit["values"]["NCCL_GRAPH_REGISTER"]["source"] == "upstream_default"
     assert audit["values"]["VLLM_SM70_AWQ_QWEN38_GROUPED_QPN_SPLIT"] == {
@@ -1098,6 +1135,53 @@ def test_hybrid_serving_allocator_with_connector(
     ) == expected
 
 
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("connector", "override", "serving", "expected"),
+    [
+        (None, None, True, ("expandable_segments:True",) * 2),
+        ("OffloadingConnector", None, True, ("expandable_segments:True",) * 2),
+        ("NixlConnector", None, True, (None, None)),
+        (None, None, False, (None, None)),
+        (None, "expandable_segments:False", True, ("expandable_segments:False", None)),
+    ],
+)
+def test_hy4_serving_allocator(
+    profile,
+    monkeypatch,
+    tmp_path,
+    sm70_serving_resolution,
+    connector,
+    override,
+    serving,
+    expected,
+):
+    from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
+
+    flags: list[str] = []
+    if connector:
+        config = {"kv_connector": connector, "kv_role": "kv_both"}
+        flags.extend(("--kv-transfer-config", json.dumps(config)))
+    if override:
+        monkeypatch.setenv("PYTORCH_ALLOC_CONF", override)
+    args, context = hybrid_serving_args(
+        profile, monkeypatch, tmp_path, None, flags, {}, serving=serving
+    )
+    args.create_model_config().hf_text_config = HYV4FlashConfig()
+    args.create_engine_config(usage_context=context)
+    assert all(os.environ.get(name) == value for name, value in HY4.items())
+    assert (
+        os.environ.get("PYTORCH_ALLOC_CONF"),
+        os.environ.get("PYTORCH_CUDA_ALLOC_CONF"),
+    ) == expected
+    if expected[1] is not None:
+        from vllm import revolta_profile
+
+        # The allocator default is written by the installed module.
+        assert os.environ["NCCL_GRAPH_REGISTER"] == "0"
+        assert revolta_profile.value_source("PYTORCH_CUDA_ALLOC_CONF") == "profile"
+
+
 @pytest.mark.parametrize(
     ("quantization", "method", "source", "overrides", "expected"),
     [
@@ -1288,7 +1372,7 @@ def test_frontend_interconnect_mode_and_audit(
     # policy must not read "pex_p2p" while the workers log nvlink.
     assert audit["interconnect_mode"] == logged
     assert audit["interconnect_policy"] == ("auto" if requested is None else requested)
-    assert len(audit["values"]) == 50
+    assert len(audit["values"]) == 54
 
 
 def _applied_profile(profile, monkeypatch, requested, disabled):

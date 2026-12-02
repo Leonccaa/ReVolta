@@ -1314,6 +1314,9 @@ class VllmConfig:
     revolta_hybrid_serving: InitVar[bool] = False
     """Resolve serving-only ReVolta defaults for this EngineArgs invocation."""
 
+    revolta_hy4_serving: InitVar[bool] = False
+    """Hy4 serving under the ReVolta profile; selects the allocator default."""
+
     def compute_hash(self) -> str:
         """
         WARNING: Whenever a new field is added to this config,
@@ -1952,7 +1955,9 @@ class VllmConfig:
         except (ValueError, AttributeError, ImportError, TypeError):
             return False
 
-    def __post_init__(self, revolta_hybrid_serving: bool = False):
+    def __post_init__(
+        self, revolta_hybrid_serving: bool = False, revolta_hy4_serving: bool = False
+    ):
         """Verify configs are valid & consistent with each other."""
 
         if self.speculative_config is not None:
@@ -3496,7 +3501,7 @@ class VllmConfig:
         )
         if self.kernel_config.sm70_gdn_input_v154 is None:
             self.kernel_config.sm70_gdn_input_v154 = wide_verify
-        if revolta_hybrid_serving and (
+        if (revolta_hybrid_serving or revolta_hy4_serving) and (
             self.kv_transfer_config is None
             or self.kv_transfer_config.kv_connector is None
             or self._connector_supports_vmm_safe_transfers()

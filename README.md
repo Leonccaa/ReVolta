@@ -53,7 +53,7 @@ With GPU KV every decoding request needs all of its K/V on the GPU, so the rest 
 | [Standard NVFP4](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4) | NVFP4 experts, FP8 PLE, BF16 rest (**4.50 / 5.86**) | 135 GB + 5 GB draft pack | 48 GiB | 1,488,853 tokens (MTP5) | 0.0303 / 96.4% | Widely used community format |
 | [NVIDIA FP4-Local](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local) | NVFP4 experts and PLE, MXFP8 attention and shared experts (**4.26 / 4.53**) | 102 GB, MTP layer built in | **27 GiB** | 1,518,412 tokens (MTP5 smoke test) | 0.0380 / 95.9% | NVIDIA's official checkpoint; least host memory |
 
-The PLE tables (51 of the 177 billion stored parameters) stay in host memory by default. V100 has no BF16 units, so BF16 weights run in FP16. GPU KV pools are from the 0.2.0 PCIe startup logs (INT8, 512K, 8 sequences); quality is against each checkpoint's own BF16 parent ([method](https://github.com/Leonccaa/ReVolta/blob/main/docs/performance.md#quality-measurements)). Preparation and test status: [Checkpoints](https://github.com/Leonccaa/ReVolta/blob/main/docs/checkpoints.md). DFlash2 needs the separate [incoai DFlash2 drafter](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2). Also supported: [NVIDIA NVFP4-QAD](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4-QAD) (serving checks passed) and text-only [Hy4-flash](https://github.com/Leonccaa/ReVolta/blob/main/docs/hy4-flash.md) (validation support).
+The PLE tables (51 of the 177 billion stored parameters) stay in host memory by default. V100 has no BF16 units, so BF16 weights run in FP16. GPU KV pools are from the 0.2.0 PCIe startup logs (INT8, 512K, 8 sequences); quality is against each checkpoint's own BF16 parent ([method](https://github.com/Leonccaa/ReVolta/blob/main/docs/performance.md#quality-measurements)). Preparation and test status: [Checkpoints](https://github.com/Leonccaa/ReVolta/blob/main/docs/checkpoints.md). DFlash2 needs the separate [incoai DFlash2 drafter](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2). Also supported: [NVIDIA NVFP4-QAD](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4-QAD) (serving checks passed) and [Hy4-flash](https://github.com/Leonccaa/ReVolta/blob/main/docs/hy4-flash.md) (AWQ and NVFP4, text, image and video input, from 0.2.1rc2).
 
 ## Quick start
 
@@ -90,7 +90,7 @@ For another checkpoint, follow its [preparation guide](https://github.com/Leoncc
 | Set image and video input limits | [Multimodal input limits](https://github.com/Leonccaa/ReVolta/blob/main/docs/multimodal.md) |
 | Watch one running service in a browser | [Dashboard](https://github.com/Leonccaa/ReVolta/blob/main/docs/dashboard.md) |
 | See what the anonymous usage report contains, or turn it off | [Usage statistics](https://github.com/Leonccaa/ReVolta/blob/main/docs/usage-stats.md) |
-| Run Hy4-flash (validation support) | [Hy4-flash](https://github.com/Leonccaa/ReVolta/blob/main/docs/hy4-flash.md) |
+| Run Hy4-flash | [Hy4-flash](https://github.com/Leonccaa/ReVolta/blob/main/docs/hy4-flash.md) |
 
 ## Known limits
 

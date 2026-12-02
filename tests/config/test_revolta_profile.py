@@ -870,6 +870,47 @@ def test_hybrid_serving_preserves_disabled_prefill(
     assert config.cache_config.enable_prefix_caching is False
 
 
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("flags", "serving", "expected"),
+    [
+        # Expected: sequences, tokens, prefix cache.
+        ([], True, (8, 2048, True)),
+        (
+            # Explicit values equal to the upstream server defaults.
+            ["--max-num-seqs", "512", "--max-num-batched-tokens", "8192"],
+            True,
+            (512, 8192, True),
+        ),
+        (["--no-enable-prefix-caching"], True, (8, 2048, False)),
+        (
+            ["--no-enable-chunked-prefill", "--max-model-len", "16384"],
+            True,
+            (8, 16384, True),
+        ),
+        ([], False, (1024, 16384, False)),
+    ],
+)
+def test_engineargs_hy4_serving_defaults(
+    profile, monkeypatch, tmp_path, flags, serving, expected
+):
+    from vllm.engine import arg_utils
+    from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
+
+    args, context = hybrid_serving_args(
+        profile, monkeypatch, tmp_path, None, flags, {}, serving=serving
+    )
+    args.create_model_config().hf_text_config = HYV4FlashConfig()
+    monkeypatch.setattr(arg_utils, "VllmConfig", SimpleNamespace)
+    config = args.create_engine_config(usage_context=context)
+    scheduler = config.scheduler_config
+    assert (
+        scheduler.max_num_seqs,
+        scheduler.max_num_batched_tokens,
+        config.cache_config.enable_prefix_caching,
+    ) == expected
+
+
 @pytest.fixture
 def sm70_serving_resolution(monkeypatch):
     from vllm.config import VllmConfig

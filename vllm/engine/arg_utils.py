@@ -2141,7 +2141,7 @@ class EngineArgs:
             and is_hy4_flash(model_config)
             and getattr(usage_context, "name", None) == "OPENAI_API_SERVER"
         )
-        if revolta_hybrid_serving:
+        if revolta_hybrid_serving or revolta_hy4_serving:
             if self.enable_prefix_caching is None:
                 self.enable_prefix_caching = True
             if self.max_num_seqs is None:
@@ -2150,7 +2150,7 @@ class EngineArgs:
                 self.max_num_batched_tokens is None
                 and self.enable_chunked_prefill is not False
             ):
-                self.max_num_batched_tokens = 8192
+                self.max_num_batched_tokens = 8192 if revolta_hybrid_serving else 2048
         self._set_default_chunked_prefill_and_prefix_caching_args(model_config)
         self._set_default_reasoning_config_args()
         sliding_window: int | None = None

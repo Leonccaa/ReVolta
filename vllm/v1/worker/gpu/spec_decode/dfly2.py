@@ -80,8 +80,12 @@ class DFly2Speculator(DraftModelSpeculator):
                 method.process_weights_after_loading(module)
 
         self.first_moe = model.layers[0].mlp.experts.layer_name
-        self.target = target_model
-        layers = target_model.model.layers
+        self.target = (
+            target_model.get_language_model()
+            if hasattr(target_model, "get_language_model")
+            else target_model
+        )
+        layers = self.target.model.layers
         self.paired = [layers[i].self_attn for i in model.cfg.target_kv_layers]
         width = max(attn.width // attn.dcp_world for attn in self.paired)
         self.capture_buf = SelectionCapture(

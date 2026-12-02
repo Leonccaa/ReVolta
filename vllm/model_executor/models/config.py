@@ -898,6 +898,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "GteNewForSequenceClassification": GteNewModelConfig,
     "GteNewModel": GteNewModelConfig,
     "HYV4FlashForCausalLM": HYV4FlashForCausalLMConfig,
+    "HYV4FlashVLForConditionalGeneration": HYV4FlashForCausalLMConfig,
     "JambaForSequenceClassification": JambaForSequenceClassificationConfig,
     "JinaForRanking": JinaForRankingConfig,
     "JinaVLForRanking": JinaVLForSequenceClassificationConfig,

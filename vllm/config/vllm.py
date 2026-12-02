@@ -81,6 +81,7 @@ DEFAULT_V2_MODEL_RUNNER_ARCHITECTURES = frozenset(
         "Glm5NextForCausalLM",
         "Glm5NextForConditionalGeneration",
         "HYV4FlashForCausalLM",
+        "HYV4FlashVLForConditionalGeneration",
         "Qwen3ForCausalLM",
         "Qwen4ExpForCausalLM",
         "Qwen4ExpForConditionalGeneration",
@@ -1505,7 +1506,10 @@ class VllmConfig:
         is_mrv2_dflash = (
             self.speculative_config is not None and self.speculative_config.use_dflash()
         )
-        is_hy4_flash = "HYV4FlashForCausalLM" in architectures
+        is_hy4_flash = {
+            "HYV4FlashForCausalLM",
+            "HYV4FlashVLForConditionalGeneration",
+        }.intersection(architectures)
         if use_v2_model_runner is not None:
             if is_qwen4_exp and not use_v2_model_runner:
                 raise ValueError(
@@ -1605,7 +1609,9 @@ class VllmConfig:
 
         # Hy4 Flash passes Engram lookback tokens through its V2 model state
         # and is maintained on Model Runner V2 only, quantized or not.
-        if "HYV4FlashForCausalLM" in architectures:
+        if {"HYV4FlashForCausalLM", "HYV4FlashVLForConditionalGeneration"}.intersection(
+            architectures
+        ):
             return True
 
         return not model_config.is_moe and not model_config.is_quantized

@@ -1303,8 +1303,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         cuda_graph_size = start_free_gpu_memory - end_free_gpu_memory
         # This usually takes 5~20 seconds.
         logger.info(
-            "Graph capturing (including warmup and compilation) finished in "
-            "%.0f secs, took %.2f GiB",
+            "Graph capturing finished in %.0f secs, took %.2f GiB",
             elapsed_time,
             cuda_graph_size / (1 << 30),
         )

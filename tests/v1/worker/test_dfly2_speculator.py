@@ -3,10 +3,12 @@
 
 import json
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 
+from vllm.config.compilation import CUDAGraphMode
 from vllm.config.speculative import SpeculativeConfig, _dfly2_block_size
 from vllm.v1.worker.gpu.spec_decode.dfly2 import DFly2Speculator, anchor_rows
 
@@ -21,25 +23,38 @@ def test_anchor_rows_pick_last_accepted_row():
     assert slot.tolist() == [3, 5]
 
 
-@pytest.mark.parametrize("deltas", [None, [0, 0, 0], [-2, 0, -8]])
-def test_dfly2_rope_positions_keep_logical_context(deltas):
+@pytest.mark.parametrize(
+    ("deltas", "cudagraph_mode"),
+    [
+        (None, CUDAGraphMode.NONE),
+        ([0, 0, 0], CUDAGraphMode.NONE),
+        ([-2, 0, -8], CUDAGraphMode.NONE),
+        (None, CUDAGraphMode.FULL_DECODE_ONLY),
+    ],
+)
+def test_dfly2_propose_keeps_logical_context_and_honors_graph_mode(
+    deltas, cudagraph_mode
+):
     spec = object.__new__(DFly2Speculator)
     spec.device = torch.device("cpu")
     spec.block_size = 4
     spec.offsets = torch.arange(4)
     spec.graph_sizes = [2]
     spec.graphs = {}
-    spec.use_graphs = False
-    spec.draft_tokens = torch.empty(2, 3, dtype=torch.long)
+    # Emulate CUDA capture eligibility while keeping all tensors on CPU.
+    spec.use_graphs = True
+    spec.draft_tokens = torch.full((2, 3), -1, dtype=torch.long)
     spec.inputs = {
         "anchors": torch.empty(2, dtype=torch.long),
         "rope_positions": torch.empty(2, 4, dtype=torch.long),
         "prev_hidden": torch.empty(2, 1),
         "slots": torch.empty(1, 2, 1, dtype=torch.int32),
         "counts": torch.empty(1, 2, dtype=torch.int32),
-        "drafts": torch.empty_like(spec.draft_tokens),
+        "drafts": torch.full_like(spec.draft_tokens, -1),
     }
     spec._draft = lambda n: spec.inputs["drafts"][:n].zero_()
+    graph = SimpleNamespace(replay=Mock(side_effect=lambda: spec._draft(2)))
+    spec._capture = Mock(return_value=graph)
     spec.capture_buf = SimpleNamespace(
         slots=torch.arange(8, dtype=torch.int32).view(1, 2, 4, 1),
         counts=torch.ones(1, 2, 4, dtype=torch.int32),
@@ -52,6 +67,7 @@ def test_dfly2_rope_positions_keep_logical_context(deltas):
         )
     )
     spec.set_attn(SimpleNamespace(rope_state=rope_state), None, None)
+    spec.init_cudagraph_manager(cudagraph_mode)
     batch = SimpleNamespace(
         num_reqs=2,
         positions=torch.tensor([20, 21, 22, 23, 49, 50]),
@@ -59,7 +75,7 @@ def test_dfly2_rope_positions_keep_logical_context(deltas):
         query_start_loc=torch.tensor([0, 4, 6]),
     )
     hidden = torch.arange(6, dtype=torch.float32)[:, None]
-    spec.propose(
+    drafts = spec.propose(
         batch,
         {},
         {},
@@ -72,6 +88,13 @@ def test_dfly2_rope_positions_keep_logical_context(deltas):
         torch.zeros(3),
         torch.zeros(3),
     )
+    if cudagraph_mode == CUDAGraphMode.NONE:
+        spec._capture.assert_not_called()
+        graph.replay.assert_not_called()
+    else:
+        spec._capture.assert_called_once_with(2)
+        graph.replay.assert_called_once_with()
+    assert drafts.tolist() == [[0, 0, 0], [0, 0, 0]]
     old_positions = (batch.positions[[2, 5]].long() + 1)[:, None] + spec.offsets[None]
     expected = (
         old_positions

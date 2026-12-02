@@ -54,9 +54,10 @@ class DFly2Speculator(DraftModelSpeculator):
         self.block_size = int(self.draft_hf_config["block_size"])
         self.mask_token_id = int(self.draft_hf_config["mask_token_id"])
         self.offsets = torch.arange(self.block_size, device=device)
+        self.use_graphs = self.device.type == "cuda"
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
-        pass
+        self.use_graphs = self.use_graphs and cudagraph_mode != CUDAGraphMode.NONE
 
     def capture(self) -> None:
         pass
@@ -124,7 +125,6 @@ class DFly2Speculator(DraftModelSpeculator):
         self.graph_sizes = sorted({min(b, n) for b in (1, 2, 4, 8, 16, 32)} | {n})
         self.graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.graph_pool = None
-        self.use_graphs = self.device.type == "cuda"
 
     def _draft(self, reqs: int) -> None:
         buf = self.inputs

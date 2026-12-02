@@ -790,6 +790,27 @@ class DelegatingParser(Parser):
         state.previous_text = current_text
         state.previous_token_ids = current_token_ids
 
+        # A reasoning parser that waits for its delimiter in decoded text can
+        # still hold a truncated fragment when the stream stops; let it go as
+        # reasoning. After the boundary is confirmed it withholds nothing, so
+        # gating on the phase keeps this off the tool-call path.
+        if (
+            finished
+            and not state.reasoning_ended
+            and self._reasoning_parser is not None
+        ):
+            flush_delta = self._reasoning_parser.finish_streaming()
+            if flush_delta is not None:
+                if delta_message is None:
+                    delta_message = flush_delta
+                elif flush_delta.reasoning:
+                    # A buffered end-of-reasoning tail cannot carry content:
+                    # content means the delimiter completed, and then nothing
+                    # is withheld.
+                    delta_message.reasoning = (delta_message.reasoning or "") + (
+                        flush_delta.reasoning
+                    )
+
         # Follow upstream #44017's finish propagation and the engine adapters'
         # finish_streaming hook, so every serving entry point shares cleanup.
         if finished and self._in_tool_call_phase(state):

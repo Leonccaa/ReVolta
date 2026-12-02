@@ -20,4 +20,10 @@ probes registered endpoints and routes requests to healthy instances.
 The proxy carries upstream routing capabilities; they do not change the
 project's supported configuration matrix.
 
+With `ECCPUConnector`, size the producer's CPU region to hold its largest
+media item. A consumer that relies on remote encodings needs room for all
+remaining items in an admitted request that are missing from its runner cache,
+even with chunked prefill. Requests that cannot fit fail without repeatedly
+fetching and evicting the same encodings.
+
 The proxy incorporates vLLM changes #52491, #57095, #54176 and #56657.

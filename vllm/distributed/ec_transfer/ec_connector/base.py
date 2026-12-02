@@ -346,3 +346,7 @@ class ECConnectorBase(ABC):
         leave this as False.
         """
         return False
+
+    def needs_idle_poll(self) -> bool:
+        """Whether an idle, serving engine needs to poll for new EC work."""
+        return False

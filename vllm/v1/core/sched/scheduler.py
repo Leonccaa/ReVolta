@@ -2519,21 +2519,6 @@ class Scheduler(SchedulerInterface):
         mm_hashes_to_schedule = set()
         num_embeds_to_schedule = 0
         encoder_window_end = num_computed_tokens + num_new_tokens
-        cached_inputs = set()
-        if (
-            self.ec_connector is not None
-            and request.ec_transfer_params
-            and not self.is_encoder_decoder
-        ):
-            cached_inputs = {
-                i
-                for i, feature in enumerate(mm_features)
-                if feature.mm_position.offset < encoder_window_end
-                and feature.mm_position.offset + feature.mm_position.length
-                > num_computed_tokens
-                and self.encoder_cache_manager.get_cached_num_encoder_embeds(request, i)
-                == request.get_num_encoder_embeds(i)
-            }
 
         for i, mm_feature in enumerate(mm_features):
             start_pos = mm_feature.mm_position.offset
@@ -2608,9 +2593,10 @@ class Scheduler(SchedulerInterface):
                 continue
 
             # Earlier allocations may evict a runner hit. If the connector
-            # still needs to fetch it, defer that input to the next step.
+            # still needs the encoding, defer to its admission path. This also
+            # lets consumer-only models fail a miss with no remote source.
             needs_readmission = (
-                i in cached_inputs
+                not self.is_encoder_decoder
                 and self.ec_connector is not None
                 and self.ec_connector.requires_encoder_cache_readmission(request, i)
             )

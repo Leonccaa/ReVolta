@@ -62,6 +62,14 @@ class DataTransport(ABC):
     def release_xfer_handle(self, handle: Any) -> None:
         """Release a transfer handle returned by post_read."""
 
+    def xfer_in_flight(self, handle: Any) -> bool:
+        """Whether a released transfer can still write into its local blocks."""
+        return False
+
     @abstractmethod
     def deregister(self) -> None:
         """Deregister all memory and tear down the NIXL agent."""
+
+    def region_in_use(self) -> bool:
+        """Whether the region must remain mapped after deregister()."""
+        return False

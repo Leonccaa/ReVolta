@@ -283,7 +283,7 @@ def test_flash_next_consumer_fails_without_encoding(monkeypatch, announced):
     feature = _Feature("h1", data=data)
     params = _params("h1", 1) if announced else None
     if announced:
-        s._tombstones.add("h1")
+        s._tombstones.add((("h", 1), "h1"))
     req = _Request([feature], params=params)
 
     assert not s.ensure_cache_available(req, 0)
@@ -322,7 +322,7 @@ def test_retryable_read_re_requests_without_admitting(monkeypatch):
     # request stays deferred rather than being admitted unfetched.
     assert s.ensure_cache_available(req, 0) is False
     assert "h1" in s._in_flight
-    assert "h1" not in s._tombstones
+    assert (("h", 1), "h1") not in s._tombstones
     assert fake.started.count("h1") == 2
     s.shutdown()
 
@@ -381,7 +381,7 @@ def test_pending_local_save_does_not_reallocate(monkeypatch):
     assert entry is not None and not entry.ready
     assert "h1" not in s._in_flight
     assert "h1" not in s._step_completed
-    assert "h1" not in s._tombstones
+    assert (("h", 1), "h1") not in s._tombstones
 
     # Spy on alloc: record calls, delegate to the real allocator (which
     # asserts on a duplicate key). A re-alloc for "h1" is the bug.
@@ -466,13 +466,14 @@ def test_peer_down_frees_blocks_once_the_read_settles(monkeypatch):
     assert s._cache.alloc("h1", 2) is not None
     data = MagicMock()
     data.check_xfer_state.return_value = "PROC"
+    data.xfer_in_flight.return_value = False
     xfer = ConsumerXfer(
         mm_hash="h1",
         block_indices=[0, 1],
         addr=("h", 1),
         deadline=time.monotonic() + 60,
         data=data,
-        consumer_session_id="sess",
+        transfer_id="sess",
     )
     xfer.transfer_handle = 7
 
@@ -498,4 +499,47 @@ def test_peer_down_frees_blocks_once_the_read_settles(monkeypatch):
     assert s._cache.get("h1") is None
     assert s._orphaned_xfers == []
     assert not s.has_pending_push_work()
+    s.shutdown()
+
+
+def test_orphaned_read_retains_blocks_after_nixl_refuses_release(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from tests.v1.ec_connector.unit.test_data import _make_transport
+    from vllm.distributed.ec_transfer.ec_connector.cpu.session import ConsumerSession
+    from vllm.distributed.ec_transfer.ec_connector.cpu.utils import (
+        serialize_mem_descriptor,
+    )
+
+    now = 100.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    s = _consumer_sched(monkeypatch)
+    data = _make_transport()
+    s._data = data
+    session = ConsumerSession(("h", 1), MagicMock(), MagicMock(), data, "compat")
+    s._sessions[("h", 1)] = session
+    entry = s._cache.alloc("image", _N)
+    assert entry is not None
+    session.start_xfer("image", list(entry.block_ids), now + 30)
+    xfer = session._xfers["image"]
+    agent = data.add_remote_peer(b"meta", serialize_mem_descriptor([(0, _N * _BS, 0)]))
+    session._nixl_agent_name = agent
+    data._nixl.make_prepped_xfer.return_value = 7
+    xfer.transfer_handle = data.post_read([0], agent, [0], b"grant")
+    s._in_flight.add("image")
+    s._on_peer_down(("h", 1))
+    data._nixl.remove_remote_agent.assert_not_called()
+
+    data._nixl.release_xfer_handle.side_effect = RuntimeError("NIXL_ERR_REPOST_ACTIVE")
+    now += 61
+    for _ in range(2):
+        s._poll_orphaned_xfers(now)
+        assert s._cache.alloc("replacement", _N) is None
+    data._nixl.release_xfer_handle.assert_called_once_with(7)
+
+    data._nixl.check_xfer_state.return_value = "DONE"
+    data._nixl.release_xfer_handle.side_effect = None
+    s._poll_orphaned_xfers(now)
+    assert s._cache.alloc("replacement", _N) is not None
+    data._nixl.remove_remote_agent.assert_called_once_with(agent)
     s.shutdown()

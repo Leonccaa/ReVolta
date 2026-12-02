@@ -26,6 +26,11 @@ from vllm.logger import init_logger
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import DataTransport
+    from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
+        ECSharedRegion,
+    )
+    from vllm.distributed.ec_transfer.ec_connector.cpu.utils import PeerAddr
     from vllm.multimodal.inputs import MultiModalFeatureSpec
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.outputs import ECConnectorOutput
@@ -35,6 +40,10 @@ logger = init_logger(__name__)
 
 # Total remote wait budget per request item, including all retries.
 _ADMIT_DEFER_TIMEOUT_S = 60.0
+
+# Like the upstream MoRI-IO shutdown path, retain an unabortable READ's
+# registration and destination mapping until the process exits.
+_UNSETTLED_REGIONS: set[tuple["DataTransport", "ECSharedRegion"]] = set()
 
 
 class _RemoteUnavailable(Exception):
@@ -98,7 +107,7 @@ class ECCPUScheduler:
         # Quarantined READs outlive a disconnected control session.
         self._orphaned_xfers: list[Any] = []
         self._in_flight: set[str] = set()
-        self._tombstones: set[str] = set()
+        self._tombstones: set[tuple[PeerAddr, str]] = set()
         self._step_completed: set[str] = set()
         # Per-request clocks survive retries and are cleared on completion.
         self._deferred_since: dict[tuple[str, str], float] = {}
@@ -238,15 +247,25 @@ class ECCPUScheduler:
     def ensure_cache_available(
         self, request: "Request", num_computed_tokens: int
     ) -> bool:
-        if self._is_producer and self._encoder_cache_query is not None:
-            candidates = [
-                i
-                for i, feature in enumerate(request.mm_features)
-                if feature.mm_position.offset + feature.mm_position.length
-                > num_computed_tokens
-                and self._encoder_cache_query(request, i)
-                == feature.mm_position.get_num_embeds()
-            ]
+        if self._is_producer:
+            candidates = []
+            for i, feature in enumerate(request.mm_features):
+                pos = feature.mm_position
+                if pos.offset + pos.length <= num_computed_tokens:
+                    continue
+                if pos.length > self._region.num_blocks:
+                    self._unrecoverable.add(request.request_id)
+                    logger.error(
+                        "EC producer: request %s mm_hash=%s needs %d CPU blocks, "
+                        "but the region holds %d",
+                        request.request_id,
+                        feature.identifier,
+                        pos.length,
+                        self._region.num_blocks,
+                    )
+                    return False
+                if self._has_runner_hit(request, i):
+                    candidates.append(i)
             if candidates:
                 self._republish_candidates[request] = candidates
 
@@ -266,6 +285,10 @@ class ECCPUScheduler:
         """Admit a request once its required remote encodings are ready."""
         if not request.ec_transfer_params and not self._requires_remote:
             return True
+        if len(request.mm_features) > 1 and not self._fits_cpu_cache(
+            request, num_computed_tokens
+        ):
+            return False
         now = time.monotonic()
         pending = False
         for input_id, feature in enumerate(request.mm_features):
@@ -276,6 +299,43 @@ class ECCPUScheduler:
                 if not self._fail_or_fallback(request, feature, str(error)):
                     return False
         return not pending
+
+    def _has_runner_hit(self, request: "Request", input_id: int) -> bool:
+        return (
+            self._encoder_cache_query is not None
+            and self._encoder_cache_query(request, input_id)
+            == request.mm_features[input_id].mm_position.get_num_embeds()
+        )
+
+    def _fits_cpu_cache(self, request: "Request", num_computed_tokens: int) -> bool:
+        # Admission waits for every remaining remote item. If they cannot
+        # coexist, allocating another READ would evict one we just fetched.
+        remaining = self._region.num_blocks
+        counted: set[str] = set()
+        for input_id, feature in enumerate(request.mm_features):
+            mm_hash = feature.identifier
+            pos = feature.mm_position
+            if (
+                mm_hash in counted
+                or pos.offset + pos.length <= num_computed_tokens
+                or not (
+                    self._requires_remote
+                    or self._remote_announcement(
+                        request.ec_transfer_params or {}, mm_hash
+                    )
+                    is not None
+                )
+                or self._has_runner_hit(request, input_id)
+            ):
+                continue
+            counted.add(mm_hash)
+            if pos.length <= remaining:
+                remaining -= pos.length
+            elif not self._fail_or_fallback(
+                request, feature, "the remaining encodings exceed the CPU cache size"
+            ):
+                return False
+        return True
 
     def _admit_item(
         self,
@@ -297,10 +357,8 @@ class ECCPUScheduler:
         if entry is not None and entry.ready:
             self._deferred_since.pop(key, None)
             return True
-        if (
-            (remote is not None or self._requires_remote)
-            and self._encoder_cache_query is not None
-            and self._encoder_cache_query(request, input_id) == pos.get_num_embeds()
+        if (remote is not None or self._requires_remote) and self._has_runner_hit(
+            request, input_id
         ):
             self._deferred_since.pop(key, None)
             return True
@@ -313,18 +371,21 @@ class ECCPUScheduler:
             raise _RemoteUnavailable(f"the remote wait exceeded {now - since:.0f}s")
         if mm_hash in self._in_flight or mm_hash in self._step_completed:
             return False
-        if mm_hash in self._tombstones:
-            self._tombstones.discard(mm_hash)
+        try:
+            peer = (remote["peer_host"], int(remote["peer_port"]))
+            size = int(remote["size_bytes"])
+        except (KeyError, TypeError, ValueError) as error:
+            raise _RemoteUnavailable("the announced size was unusable") from error
+        tombstone = (peer, mm_hash)
+        if tombstone in self._tombstones:
+            self._tombstones.remove(tombstone)
             raise _RemoteUnavailable("the remote read failed")
         if entry is not None:
             # A quarantined read or a pending local save still owns the blocks.
             return False
-
+        if pos.length > self._region.num_blocks:
+            raise _RemoteUnavailable("the encoding exceeds the CPU cache size")
         expected = pos.length * self._hidden_dim * self._element_size
-        try:
-            size = int(remote["size_bytes"])
-        except (KeyError, TypeError, ValueError) as error:
-            raise _RemoteUnavailable("the announced size was unusable") from error
         if size != expected:
             logger.warning(
                 "EC consumer: size mismatch mm_hash=%s announced=%d expected=%d",
@@ -443,12 +504,12 @@ class ECCPUScheduler:
             session.poll(all_messages.get(addr, []), now)
         for addr in self._transport.poll_dead():
             self._on_peer_down(addr)
-        for session in self._sessions.values():
-            self._process_session_results(session)
+        for addr, session in self._sessions.items():
+            self._process_session_results(addr, session)
         if self._orphaned_xfers:
             self._poll_orphaned_xfers(now)
 
-    def _process_session_results(self, session: Any) -> None:
+    def _process_session_results(self, addr: "PeerAddr", session: Any) -> None:
         r = session.take_results()
         for mm_hash in r.completed:
             self._in_flight.discard(mm_hash)
@@ -458,12 +519,12 @@ class ECCPUScheduler:
         for mm_hash in r.tombstoned:
             self._in_flight.discard(mm_hash)
             self._cache.discard(mm_hash)
-            self._tombstones.add(mm_hash)
+            self._tombstones.add((addr, mm_hash))
             logger.debug("EC consumer: NIXL xfer failed mm_hash=%s", mm_hash)
         for mm_hash in r.quarantined:
             # DMA may still be writing — keep the blocks reserved.
             self._in_flight.discard(mm_hash)
-            self._tombstones.add(mm_hash)
+            self._tombstones.add((addr, mm_hash))
             logger.debug(
                 "EC consumer: NIXL xfer mm_hash=%s quarantined; DMA still running",
                 mm_hash,
@@ -487,7 +548,7 @@ class ECCPUScheduler:
         if session is None:
             return
         session.on_peer_down()
-        self._process_session_results(session)
+        self._process_session_results(addr, session)
         self._orphaned_xfers.extend(session.take_quarantined())
         session.close()
         logger.info("EC consumer: producer peer down addr=%s", addr)
@@ -621,17 +682,11 @@ class ECCPUScheduler:
             logger.debug("EC consumer: mm_hash=%s unpinned after load", mm_hash)
 
     def has_pending_push_work(self) -> bool:
-        """Keep the engine stepping so this connector's polls keep running.
+        return self._cache.has_held_entries()
 
-        With NIXL enabled the engine tick is the only driver of
-        ``ProducerSession.poll_step()``, and a producer's work arrives from a
-        remote consumer, so nothing local would otherwise wake it. Without NIXL
-        this only has to outlive dispatched saves and loads, so the engine can
-        quiesce once the worker has confirmed them.
-        """
-        return (self._nixl_enabled and self._is_producer) or (
-            self._cache.has_held_entries()
-        )
+    def needs_idle_poll(self) -> bool:
+        # Only an engine tick drains new requests from remote consumers.
+        return self._nixl_enabled and self._is_producer
 
     def request_finished(
         self, request: "Request"
@@ -688,6 +743,10 @@ class ECCPUScheduler:
 
         if self._nixl_enabled:
             self._teardown_nixl()
+            if self._data is not None and self._data.region_in_use():
+                _UNSETTLED_REGIONS.add((self._data, self._region))
+                return
+            self._data = None
 
         try:
             self._region.cleanup()
@@ -734,4 +793,3 @@ class ECCPUScheduler:
                 self._data.deregister()
             except Exception:
                 logger.debug("ec: deregister failed", exc_info=True)
-            self._data = None

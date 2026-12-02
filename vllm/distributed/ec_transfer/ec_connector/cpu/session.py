@@ -20,7 +20,7 @@ Two long-lived sessions:
 
 Internal data classes:
 
-  ProducerXfer — one pinned read grant, keyed by session_id.
+  ProducerXfer — one pinned read grant, keyed by transfer ID.
   ConsumerXfer — state machine for one NIXL READ, keyed by mm_hash.
 """
 
@@ -85,7 +85,7 @@ class ProducerXfer:
     """One pinned read grant on the producer side.
 
     Pure data — lifecycle operations (pin/unpin) are performed by ProducerSession.
-    Keyed by (consumer_session_id, mm_hash) in ProducerSession._active_xfers.
+    Keyed by transfer_id in ProducerSession._active_xfers.
     """
 
     mm_hash: str
@@ -113,18 +113,17 @@ class ConsumerXfer:
     addr: PeerAddr
     deadline: float
     data: DataTransport
-    consumer_session_id: str  # session identity; combined with mm_hash for notif_msg
+    transfer_id: str
 
     transfer_handle: Any | None = field(default=None)
     _quarantined: bool = field(default=False, init=False)
+    _released_handle: Any | None = field(default=None, init=False)
 
     def handle_ack(self, ack: XferAck, agent_name: str) -> bool:
         """Issue the NIXL READ on an OK XferAck. Returns False on any NACK."""
         if ack.status != XferStatus.OK:
             return False
-        # notif_msg encodes both session_id and mm_hash so the producer can
-        # do a direct (session_id, mm_hash) → ProducerXfer lookup on completion.
-        notif_msg = f"{self.consumer_session_id}:{self.mm_hash}".encode()
+        notif_msg = self.transfer_id.encode()
         self.transfer_handle = self.data.post_read(
             self.block_indices,
             agent_name,
@@ -159,14 +158,10 @@ class ConsumerXfer:
             logger.exception(
                 "EC Connector: check_xfer_state failed for mm_hash=%s", self.mm_hash
             )
-            self.data.release_xfer_handle(self.transfer_handle)
-            self.transfer_handle = None
-            return XferState.READ_FAILED
+            return self._finish_read(now, XferState.READ_FAILED)
         if state == "DONE":
-            self.data.release_xfer_handle(self.transfer_handle)
-            self.transfer_handle = None
             logger.debug("EC consumer: NIXL READ completed mm_hash=%s", self.mm_hash)
-            return XferState.DONE
+            return self._finish_read(now, XferState.DONE)
         if state == "PROC":
             if now > self.deadline:
                 self.quarantine(now)
@@ -184,9 +179,14 @@ class ConsumerXfer:
             self.mm_hash,
             state,
         )
-        self.data.release_xfer_handle(self.transfer_handle)
-        self.transfer_handle = None
-        return XferState.READ_FAILED
+        return self._finish_read(now, XferState.READ_FAILED)
+
+    def _finish_read(self, now: float, state: XferState) -> XferState:
+        self.release()
+        if self._released_handle is not None:
+            self.quarantine(now)
+            return XferState.QUARANTINED
+        return state
 
     def quarantine(self, now: float) -> None:
         """Stop waiting for this READ; its blocks stay held until it settles."""
@@ -195,11 +195,23 @@ class ConsumerXfer:
 
     def _poll_quarantined(self, now: float) -> XferState:
         if self.transfer_handle is None:
+            if self._released_handle is not None:
+                if self.data.xfer_in_flight(self._released_handle):
+                    return XferState.QUARANTINED
+                self._released_handle = None
             return XferState.SETTLED
-        # If quarantine has been too long, assume NIXL is stuck and evict blocks.
+        # At the quarantine deadline, ask the transport to release the READ.
         if now > self.deadline:
-            self.data.release_xfer_handle(self.transfer_handle)
-            self.transfer_handle = None
+            self.release()
+            if self._released_handle is not None:
+                logger.warning(
+                    "EC Connector: quarantined mm_hash=%s from %s:%d timed out; "
+                    "keeping its blocks until the transfer ends",
+                    self.mm_hash,
+                    self.addr[0],
+                    self.addr[1],
+                )
+                return XferState.QUARANTINED
             logger.warning(
                 "EC Connector: quarantined mm_hash=%s from %s:%d timed out; "
                 "evicting blocks",
@@ -218,8 +230,9 @@ class ConsumerXfer:
             state = None
         if state == "PROC":
             return XferState.QUARANTINED
-        self.data.release_xfer_handle(self.transfer_handle)
-        self.transfer_handle = None
+        self.release()
+        if self._released_handle is not None:
+            return XferState.QUARANTINED
         logger.debug(
             "EC Connector: quarantined mm_hash=%s settled (state=%s)",
             self.mm_hash,
@@ -232,10 +245,13 @@ class ConsumerXfer:
         assert self.transfer_handle is None, "cancel() requires WAITING_ACK state"
 
     def release(self) -> None:
-        """Force-release the transfer handle. Shutdown only."""
-        if self.transfer_handle is not None:
-            self.data.release_xfer_handle(self.transfer_handle)
+        """Release the handle, retaining it if the transport cannot end it."""
+        handle = self.transfer_handle
+        if handle is not None:
+            self.data.release_xfer_handle(handle)
             self.transfer_handle = None
+            if self.data.xfer_in_flight(handle):
+                self._released_handle = handle
 
 
 # ── ProducerSession ───────────────────────────────────────────────────────────
@@ -261,8 +277,8 @@ class ProducerSession:
         self._cache = cache  # EmbeddingCache — single block owner
         self._compat_hash = compat_hash
 
-        # Key: "{consumer_session_id}:{mm_hash}" — matches the NIXL notif_msg exactly,
-        # so completion notification lookup is a direct dict pop with no parsing.
+        # Keys match the NIXL completion messages. Re-reading an evicted item
+        # gets a new grant even if the last completion is still in transit.
         self._active_xfers: dict[str, ProducerXfer] = {}
 
         self._req_decoder = msgspec.msgpack.Decoder(XferReq)
@@ -300,18 +316,23 @@ class ProducerSession:
             logger.warning(
                 "EC Connector: incompatible version for mm_hash=%s", req.mm_hash
             )
-            return XferAck(mm_hash=req.mm_hash, status=XferStatus.NACK_VERSION)
+            return XferAck(
+                mm_hash=req.mm_hash,
+                status=XferStatus.NACK_VERSION,
+                transfer_id=req.transfer_id,
+            )
         if req.compatibility_hash != self._compat_hash:
             logger.warning(
                 "EC Connector: incompatible compat hash for mm_hash=%s", req.mm_hash
             )
-            return XferAck(mm_hash=req.mm_hash, status=XferStatus.NACK_INCOMPAT)
-        if not req.session_id:
-            # Grants are keyed by (session_id, mm_hash), so an omitted id from
-            # one peer aliases another's: the first completion would unpin
-            # blocks the other peer is still reading.
+            return XferAck(
+                mm_hash=req.mm_hash,
+                status=XferStatus.NACK_INCOMPAT,
+                transfer_id=req.transfer_id,
+            )
+        if not req.transfer_id:
             logger.warning(
-                "EC Connector: XferReq without session_id for mm_hash=%s", req.mm_hash
+                "EC Connector: XferReq without transfer_id for mm_hash=%s", req.mm_hash
             )
             return XferAck(mm_hash=req.mm_hash, status=XferStatus.NACK_INTERNAL)
         entry = self._cache.pin_if_ready(req.mm_hash)
@@ -325,13 +346,13 @@ class ProducerSession:
                 req.mm_hash,
                 status.name,
             )
-            return XferAck(mm_hash=req.mm_hash, status=status)
+            return XferAck(
+                mm_hash=req.mm_hash, status=status, transfer_id=req.transfer_id
+            )
         block_indices = list(entry.block_ids)
-        key = f"{req.session_id}:{req.mm_hash}"
+        key = req.transfer_id
         if key in self._active_xfers:
-            # This peer is re-requesting a grant it still holds, having timed
-            # out waiting. Overwriting it drops the pin taken for it, which
-            # neither a completion nor the sweep would ever release.
+            # Replaying the same grant must not accumulate source pins.
             self._cache.unpin(req.mm_hash)
         self._active_xfers[key] = ProducerXfer(
             mm_hash=req.mm_hash,
@@ -347,7 +368,7 @@ class ProducerSession:
         return XferAck(
             mm_hash=req.mm_hash,
             status=XferStatus.OK,
-            session_id=req.session_id,  # echo consumer's session_id back
+            transfer_id=req.transfer_id,
             src_block_indices=block_indices,
             agent_metadata=self._data.get_agent_metadata(),
             mem_descriptor=self._data.get_mem_descriptor(),
@@ -362,7 +383,7 @@ class ProducerSession:
         for msgs in notifs.values():
             for msg in msgs:
                 try:
-                    key = msg.decode("utf-8")  # "{session_id}:{mm_hash}"
+                    key = msg.decode("utf-8")
                 except Exception:
                     logger.exception("EC Connector: Dropped malformed NIXL notif")
                     continue
@@ -429,9 +450,6 @@ class ConsumerSession:
         self._transport = transport
         self._data = data
         self._compat_hash = compat_hash
-        self._session_id = str(
-            uuid.uuid4()
-        )  # stable identity for (session_id:mm_hash) keys
 
         self._nixl_agent_name: str | None = None
         self._nixl_metadata_bytes: bytes | None = None
@@ -456,20 +474,21 @@ class ConsumerSession:
         self, mm_hash: str, block_indices: list[int], deadline: float
     ) -> None:
         """Create a ConsumerXfer and send the XferReq over the connection."""
+        transfer_id = uuid.uuid4().hex
         xfer = ConsumerXfer(
             mm_hash=mm_hash,
             block_indices=block_indices,
             addr=self._addr,
             deadline=deadline,
             data=self._data,
-            consumer_session_id=self._session_id,
+            transfer_id=transfer_id,
         )
         self._zmq.send(
             self._encoder.encode(
                 XferReq(
                     mm_hash=mm_hash,
                     compatibility_hash=self._compat_hash,
-                    session_id=self._session_id,
+                    transfer_id=transfer_id,
                 )
             )
         )
@@ -528,8 +547,12 @@ class ConsumerSession:
 
     def _dispatch_ack(self, ack: XferAck) -> None:
         xfer = self._xfers.get(ack.mm_hash)
-        if xfer is None or xfer.transfer_handle is not None:
-            return  # unknown mm_hash or duplicate ack
+        if (
+            xfer is None
+            or xfer.transfer_id != ack.transfer_id
+            or xfer.transfer_handle is not None
+        ):
+            return  # no matching READ attempt or duplicate ACK
 
         if ack.status != XferStatus.OK:
             logger.log(
@@ -552,18 +575,15 @@ class ConsumerSession:
 
         try:
             agent_name = self._ensure_registered(ack.agent_metadata, ack.mem_descriptor)
+            xfer.handle_ack(ack, agent_name)
         except Exception:
             logger.exception(
-                "EC Connector: failed to register peer %s:%d for mm_hash=%s",
+                "EC Connector: failed to register peer or post READ to %s:%d "
+                "for mm_hash=%s",
                 self._addr[0],
                 self._addr[1],
                 ack.mm_hash,
             )
-            del self._xfers[ack.mm_hash]
-            self._tombstoned.add(ack.mm_hash)
-            return
-
-        if not xfer.handle_ack(ack, agent_name):
             del self._xfers[ack.mm_hash]
             self._tombstoned.add(ack.mm_hash)
 

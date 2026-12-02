@@ -590,7 +590,7 @@ class EngineCore:
 
         # Check for any requests remaining in the scheduler - unfinished,
         # or finished and not yet removed from the batch.
-        if not self.scheduler.has_requests():
+        if not self._has_scheduler_work():
             return {}, False
         profile_part_t0 = time.perf_counter() if profile_ddtree_engine else 0.0
         scheduler_output = self.scheduler.schedule()
@@ -725,7 +725,7 @@ class EngineCore:
 
         model_executed = False
         deferred_scheduler_output = None
-        if self.scheduler.has_requests():
+        if self._has_scheduler_work():
             trace_schedule_t0 = time.perf_counter() if trace_log else 0.0
             scheduler_output = self.scheduler.schedule()
             if trace_log:
@@ -906,6 +906,14 @@ class EngineCore:
                 request_ids.extend((ids,) if isinstance(ids, str) else ids)
             # More efficient to abort all as a single batch.
             self.abort_requests(request_ids)
+
+    def _has_scheduler_work(self) -> bool:
+        if self.scheduler.has_requests():
+            return True
+        if getattr(self, "_shutdown_requested_at", None) is not None:
+            return False
+        connector = self.scheduler.get_ec_connector()
+        return connector is not None and connector.needs_idle_poll()
 
     def request_shutdown(self) -> None:
         """Record t0 once, at REQUESTED, including request-drain time."""
@@ -1724,9 +1732,7 @@ class EngineCoreProc(EngineCore):
     def has_work(self) -> bool:
         """Returns true if the engine should be stepped."""
         return (
-            self.engines_running
-            or self.scheduler.has_requests()
-            or bool(self.batch_queue)
+            self.engines_running or self._has_scheduler_work() or bool(self.batch_queue)
         )
 
     def is_running(self) -> bool:
@@ -1813,7 +1819,7 @@ class EngineCoreProc(EngineCore):
         # If no model execution happened but there is still scheduler work
         # (e.g. WAITING_FOR_REMOTE_KVS or delayed KV connector frees), yield
         # the GIL briefly to allow background transfer threads to make progress.
-        if not model_executed and self.scheduler.has_requests():
+        if not model_executed and self._has_scheduler_work():
             time.sleep(0.001)
 
         return model_executed

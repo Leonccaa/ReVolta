@@ -5,6 +5,7 @@
 import time
 from unittest.mock import MagicMock
 
+import msgspec
 import pytest
 
 from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import (
@@ -31,18 +32,19 @@ def _make_data(xfer_state: str = "PROC") -> MagicMock:
     data = MagicMock()
     data.check_xfer_state.return_value = xfer_state
     data.post_read.return_value = 99
+    data.xfer_in_flight.return_value = False
     return data
 
 
 def _ok_ack(
     mm_hash: str = "h1",
-    session_id: str = "sess-1",
+    transfer_id: str = "sess-1",
     src_indices: list | None = None,
 ) -> XferAck:
     return XferAck(
         mm_hash=mm_hash,
         status=XferStatus.OK,
-        session_id=session_id,
+        transfer_id=transfer_id,
         src_block_indices=src_indices or [0, 1],
         agent_metadata=b"meta",
         mem_descriptor=b"desc",
@@ -52,7 +54,7 @@ def _ok_ack(
 def _xfer(
     data: MagicMock | None = None,
     deadline: float | None = None,
-    consumer_session_id: str = "sess-1",
+    transfer_id: str = "sess-1",
 ) -> ConsumerXfer:
     return ConsumerXfer(
         mm_hash="h1",
@@ -60,7 +62,7 @@ def _xfer(
         addr=("host", 1234),
         deadline=deadline if deadline is not None else time.monotonic() + 60,
         data=data or _make_data(),
-        consumer_session_id=consumer_session_id,
+        transfer_id=transfer_id,
     )
 
 
@@ -69,7 +71,9 @@ def _started(
 ) -> ConsumerXfer:
     """ConsumerXfer that has already received an OK XferAck."""
     x = _xfer(data, deadline)
-    x.handle_ack(_ok_ack(session_id="sess-1", src_indices=[5, 6]), agent_name="agent-1")
+    x.handle_ack(
+        _ok_ack(transfer_id="sess-1", src_indices=[5, 6]), agent_name="agent-1"
+    )
     return x
 
 
@@ -89,9 +93,9 @@ def test_producer_xfer_expired_after_deadline():
 # ── ProducerSession ───────────────────────────────────────────────────────────
 
 
-def _xfer_req(mm_hash: str = "h1", session_id: str = "sess-1") -> XferReq:
+def _xfer_req(mm_hash: str = "h1", transfer_id: str = "sess-1") -> XferReq:
     return XferReq(
-        mm_hash=mm_hash, compatibility_hash="hash-abc", session_id=session_id
+        mm_hash=mm_hash, compatibility_hash="hash-abc", transfer_id=transfer_id
     )
 
 
@@ -145,7 +149,7 @@ def test_producer_session_grant_nacks_version_mismatch():
     req = XferReq(
         mm_hash="h1",
         compatibility_hash="hash-abc",
-        session_id="sess-1",
+        transfer_id="sess-1",
         connector_version=-1,
     )
 
@@ -161,7 +165,7 @@ def test_producer_session_grant_nacks_compat_hash_mismatch():
     cache.alloc("h1", 2)
     cache.mark_ready("h1")
     s = _make_producer_session(cache)
-    req = XferReq(mm_hash="h1", compatibility_hash="wrong-hash", session_id="sess-1")
+    req = XferReq(mm_hash="h1", compatibility_hash="wrong-hash", transfer_id="sess-1")
 
     ack = s._grant_or_nack(req)
 
@@ -175,17 +179,49 @@ def test_producer_session_notif_unpins_via_cache():
     cache.alloc("h1", 2)
     cache.mark_ready("h1")
     s = _make_producer_session(cache)
-    s._grant_or_nack(_xfer_req(mm_hash="h1", session_id="sess-1"))
+    s._grant_or_nack(_xfer_req(mm_hash="h1", transfer_id="sess-1"))
     entry = cache.get("h1")
     assert not entry.evictable  # pinned
 
-    # An unanswered grant reissued by the same peer keeps one source pin.
+    # A replay of the same grant keeps one source pin.
     assert s._grant_or_nack(_xfer_req()).status == XferStatus.OK
-    s._data.get_new_notifs.return_value = {"agent": [b"sess-1:h1"]}
+    s._data.get_new_notifs.return_value = {"agent": [b"sess-1"]}
     s._drain_notifs()
 
     assert entry.evictable  # unpinned via cache
     assert s._active_xfers == {}
+
+
+def test_producer_session_delayed_completion_keeps_second_grant_pinned():
+    cache = EmbeddingCache(num_blocks=1)
+    assert cache.alloc("h1", 1) is not None
+    cache.mark_ready("h1")
+    producer = _make_producer_session(cache)
+    consumer = _make_consumer_session()
+    consumer._compat_hash = "hash-abc"
+    now = time.monotonic()
+    consumer.start_xfer("h1", [0], deadline=now + 10)
+    producer.poll([(b"client", consumer._zmq.send.call_args.args[0])])
+    first_ack = producer._transport.send.call_args.args[1]
+    consumer._data.check_xfer_state.return_value = "DONE"
+    consumer.poll([first_ack], now)
+    assert consumer.take_results().completed == {"h1"}
+
+    # The PD can already evict and re-read while the first completion
+    # notification is only now reaching the producer.
+    old_notif = consumer._data.post_read.call_args.kwargs["notif_msg"]
+    consumer.start_xfer("h1", [0], deadline=now + 10)
+    producer._data.get_new_notifs.return_value = {"consumer": [old_notif]}
+    producer.poll([(b"client", consumer._zmq.send.call_args.args[0])])
+    second_ack = producer._transport.send.call_args.args[1]
+    assert cache.alloc("replacement", 1) is None
+    consumer.poll([second_ack], now)
+    assert consumer.take_results().completed == {"h1"}
+
+    last_notif = consumer._data.post_read.call_args.kwargs["notif_msg"]
+    producer._data.get_new_notifs.return_value = {"consumer": [last_notif]}
+    producer.poll([])
+    assert cache.alloc("replacement", 1) is not None
 
 
 def test_producer_session_sweep_timeouts_unpins_via_cache():
@@ -193,7 +229,7 @@ def test_producer_session_sweep_timeouts_unpins_via_cache():
     cache.alloc("h1", 2)
     cache.mark_ready("h1")
     s = _make_producer_session(cache)
-    s._grant_or_nack(_xfer_req(mm_hash="h1", session_id="sess-1"))
+    s._grant_or_nack(_xfer_req(mm_hash="h1", transfer_id="sess-1"))
     key = next(iter(s._active_xfers))
     s._active_xfers[key].deadline = time.monotonic() - 1
 
@@ -208,7 +244,7 @@ def test_producer_session_close_unpins_outstanding_grants():
     cache.alloc("h1", 2)
     cache.mark_ready("h1")
     s = _make_producer_session(cache)
-    s._grant_or_nack(_xfer_req(mm_hash="h1", session_id="sess-1"))
+    s._grant_or_nack(_xfer_req(mm_hash="h1", transfer_id="sess-1"))
 
     s.close()
 
@@ -226,12 +262,12 @@ def test_consumer_xfer_handle_ack_ok_starts_read():
     assert x.transfer_handle == 99
 
 
-def test_consumer_xfer_handle_ack_notif_msg_is_session_id_colon_mm_hash():
+def test_consumer_xfer_handle_ack_notif_msg_is_transfer_id():
     data = _make_data()
-    x = _xfer(data, consumer_session_id="my-sess")
+    x = _xfer(data, transfer_id="my-sess")
     x.handle_ack(_ok_ack(mm_hash="h1"), agent_name="agent-1")
     _, kwargs = data.post_read.call_args
-    assert kwargs["notif_msg"] == b"my-sess:h1"
+    assert kwargs["notif_msg"] == b"my-sess"
 
 
 def test_consumer_xfer_handle_ack_forwards_correct_args():
@@ -396,26 +432,24 @@ def _make_consumer_session(data=None):
     )
 
 
-def test_consumer_session_has_stable_session_id():
+def test_consumer_session_ignores_ack_from_expired_attempt():
     s = _make_consumer_session()
-    assert isinstance(s._session_id, str) and len(s._session_id) > 0
-    assert s._session_id == s._session_id  # stable
+    now = time.monotonic()
+    s.start_xfer("h1", [0, 1], deadline=now - 1)
+    old_req = msgspec.msgpack.decode(s._zmq.send.call_args.args[0], type=XferReq)
+    s.poll([], now)
+    s.start_xfer("h1", [0, 1], deadline=now + 10)
+    new_req = msgspec.msgpack.decode(s._zmq.send.call_args.args[0], type=XferReq)
+    assert new_req.mm_hash == old_req.mm_hash == "h1"
+    assert new_req.transfer_id != old_req.transfer_id
 
-
-def test_consumer_session_start_xfer_sends_req_with_session_id():
-    import msgspec
-
-    s = _make_consumer_session()
-    s.start_xfer("h1", [0, 1], deadline=time.monotonic() + 10)
-    raw = s._zmq.send.call_args[0][0]
-    req = msgspec.msgpack.decode(raw, type=XferReq)
-    assert req.mm_hash == "h1"
-    assert req.session_id == s._session_id
+    s.poll([msgspec.msgpack.encode(_ok_ack(transfer_id=old_req.transfer_id))], now)
+    s._data.post_read.assert_not_called()
+    s.poll([msgspec.msgpack.encode(_ok_ack(transfer_id=new_req.transfer_id))], now)
+    s._data.post_read.assert_called_once()
 
 
 def test_consumer_session_poll_done_goes_to_completed():
-    import msgspec
-
     data = _make_data(xfer_state="PROC")
     s = _make_consumer_session(data)
     s.start_xfer("h1", [0, 1], deadline=time.monotonic() + 10)
@@ -423,7 +457,7 @@ def test_consumer_session_poll_done_goes_to_completed():
     ack = XferAck(
         mm_hash="h1",
         status=XferStatus.OK,
-        session_id=s._session_id,
+        transfer_id=s._xfers["h1"].transfer_id,
         src_block_indices=[5, 6],
         agent_metadata=b"meta",
         mem_descriptor=b"desc",
@@ -440,11 +474,13 @@ def test_consumer_session_poll_done_goes_to_completed():
 
 
 def test_consumer_session_poll_nack_goes_to_tombstoned():
-    import msgspec
-
     s = _make_consumer_session()
     s.start_xfer("h1", [0, 1], deadline=time.monotonic() + 10)
-    nack = XferAck(mm_hash="h1", status=XferStatus.NACK_MISSING)
+    nack = XferAck(
+        mm_hash="h1",
+        status=XferStatus.NACK_MISSING,
+        transfer_id=s._xfers["h1"].transfer_id,
+    )
     s.poll([msgspec.msgpack.encode(nack)], time.monotonic())
     results = s.take_results()
     assert "h1" in results.tombstoned
@@ -454,11 +490,13 @@ def test_consumer_session_poll_nack_goes_to_tombstoned():
 def test_consumer_session_poll_not_ready_nack_goes_to_retryable():
     """A not-ready NACK must not tombstone: tombstoning admits the request with
     no embedding, which is fatal once the media has been rewritten away."""
-    import msgspec
-
     s = _make_consumer_session()
     s.start_xfer("h1", [0, 1], deadline=time.monotonic() + 10)
-    nack = XferAck(mm_hash="h1", status=XferStatus.NACK_NOT_READY)
+    nack = XferAck(
+        mm_hash="h1",
+        status=XferStatus.NACK_NOT_READY,
+        transfer_id=s._xfers["h1"].transfer_id,
+    )
     s.poll([msgspec.msgpack.encode(nack)], time.monotonic())
     results = s.take_results()
     assert "h1" in results.retryable
@@ -489,14 +527,13 @@ def test_consumer_session_on_peer_down_cancels_waiting_ack():
 
 def test_consumer_session_peer_down_read_settles_once_done():
     """A READ in flight when its producer goes down must still settle."""
-    import msgspec
-
     data = _make_data(xfer_state="PROC")
     data.add_remote_peer.return_value = "agent-1"
     s = _make_consumer_session(data)
     s.start_xfer("h1", [0, 1], deadline=time.monotonic() + 10)
     s.poll(
-        [msgspec.msgpack.encode(_ok_ack(session_id=s._session_id))], time.monotonic()
+        [msgspec.msgpack.encode(_ok_ack(transfer_id=s._xfers["h1"].transfer_id))],
+        time.monotonic(),
     )
     s.on_peer_down()
     assert "h1" in s.take_results().quarantined

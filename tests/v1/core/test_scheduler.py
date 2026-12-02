@@ -2,8 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import dataclasses
 from concurrent.futures import Future
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
+import msgspec
 import pytest
 import torch
 
@@ -17,8 +18,12 @@ from vllm.config import (
     VllmConfig,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.common import ECCPUWorkerMetadata
+from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import XferAck, XferStatus
 from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import ECCPUScheduler
-from vllm.distributed.ec_transfer.ec_connector.cpu.session import ConsumerSessionResults
+from vllm.distributed.ec_transfer.ec_connector.cpu.session import (
+    ConsumerSession,
+    ConsumerSessionResults,
+)
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
     MultiModalKwargsItem,
@@ -5007,7 +5012,9 @@ def test_ec_consumer_schedules_evicted_local_runner_hit(
             retryable=set(),
             settled=[],
         )
-        delegate._process_session_results(Mock(take_results=lambda: results))
+        delegate._process_session_results(
+            ("localhost", 5601), Mock(take_results=lambda: results)
+        )
         third = scheduler.schedule()
         assert third.num_scheduled_tokens == {request.request_id: 7}
         assert third.scheduled_encoder_inputs == {}
@@ -5135,3 +5142,187 @@ def test_encoder_only_prompt_longer_than_budget_is_chunked():
         )
 
     assert request.status == RequestStatus.FINISHED_STOPPED
+
+
+def test_ec_idle_nixl_producer_exits_on_shutdown(make_ec_cpu_scheduler):
+    from vllm.v1.engine.core import EngineCoreProc, EngineShutdownState
+
+    scheduler, _ = make_ec_cpu_scheduler("ec_producer", cpu_blocks=2, nixl=True)
+    core = object.__new__(EngineCoreProc)
+    core.scheduler = scheduler
+    core.vllm_config = scheduler.vllm_config
+    core.shutdown_state = EngineShutdownState.RUNNING
+    core.engines_running = False
+    core.batch_queue = None
+
+    assert core.has_work()
+    core.request_shutdown()
+    assert not core._handle_shutdown()
+
+
+def _ec_media_request(request_id, *images, peer="encoder"):
+    (request,) = create_requests(
+        num_requests=1,
+        req_ids=[request_id],
+        num_tokens=8,
+        mm_hashes_list=[list(images)],
+        mm_positions=[
+            [PlaceholderRange(offset=i, length=1) for i in range(len(images))]
+        ],
+    )
+    request.ec_transfer_params = {
+        image: {"peer_host": peer, "peer_port": 1, "size_bytes": 1536}
+        for image in images
+    }
+    return request
+
+
+def _ec_test_sessions(delegate, *hosts):
+    data = Mock()
+    data.add_remote_peer.return_value = "producer"
+    data.check_xfer_state.return_value = "DONE"
+    data.xfer_in_flight.return_value = False
+    data.region_in_use.return_value = False
+    delegate._data = data
+    delegate._compat_hash = "compat"
+    delegate._ack_timeout_s = 30
+    delegate._requires_remote = True
+    delegate._transport.poll = Mock(return_value={})
+    for host in hosts:
+        addr = (host, 1)
+        delegate._sessions[addr] = ConsumerSession(
+            addr, MagicMock(), delegate._transport, data, "compat"
+        )
+
+
+def _ec_ack(delegate, host, image, status=XferStatus.OK):
+    addr = (host, 1)
+    transfer = delegate._sessions[addr]._xfers[image]
+    delegate._transport.poll.return_value = {
+        addr: [
+            msgspec.msgpack.encode(
+                XferAck(
+                    mm_hash=image,
+                    status=status,
+                    transfer_id=transfer.transfer_id,
+                    src_block_indices=[0],
+                    agent_metadata=b"agent",
+                    mem_descriptor=b"desc",
+                )
+            )
+        ]
+    }
+
+
+def _ec_update(scheduler, output):
+    return scheduler.update_from_output(
+        output, make_empty_encoder_model_runner_output(output)
+    )
+
+
+def test_ec_post_read_failure_finishes_only_that_request(make_ec_cpu_scheduler):
+    scheduler, delegate = make_ec_cpu_scheduler("ec_consumer", 2, nixl=True)
+    _ec_test_sessions(delegate, "encoder")
+    request = _ec_media_request("read", "image")
+    scheduler.add_request(request)
+    first = scheduler.schedule()
+    assert not first.num_scheduled_tokens
+    _ec_update(scheduler, first)
+
+    _ec_ack(delegate, "encoder", "image")
+    delegate._data.post_read.side_effect = RuntimeError("peer disconnected before POST")
+    output = scheduler.schedule()
+    assert not output.num_scheduled_tokens
+    assert (
+        _ec_update(scheduler, output)[0].outputs[0].finish_reason == FinishReason.ERROR
+    )
+    assert not delegate._cache.has_held_entries()
+    (text_request,) = create_requests(num_requests=1, num_tokens=4, req_ids=["text"])
+    scheduler.add_request(text_request)
+    assert scheduler.schedule().num_scheduled_tokens == {"text": 4}
+
+
+def test_ec_missing_address_after_runner_eviction_fails_request(make_ec_cpu_scheduler):
+    scheduler, delegate = make_ec_cpu_scheduler(
+        "ec_consumer", 2, nixl=True, runner_slots=2
+    )
+    delegate._requires_remote = True
+    request = _ec_media_request("read", "from-cpu", "runner-hit")
+    request.ec_transfer_params = None
+    filler = _ec_media_request("filler", "filler")
+    manager = scheduler.encoder_cache_manager
+    manager.allocate(request, 1)
+    manager.free(request)
+    manager.allocate(filler, 0)
+    manager.free(filler)
+    assert delegate._cache.alloc("from-cpu", 1) is not None
+    delegate._cache.mark_ready("from-cpu")
+
+    scheduler.add_request(request)
+    first = scheduler.schedule()
+    assert not first.scheduled_encoder_inputs
+    assert first.ec_connector_metadata.loads.keys() == {"from-cpu"}
+    assert first.num_scheduled_tokens == {"read": 1}
+    _ec_update(scheduler, first)
+    second = scheduler.schedule()
+    assert not second.scheduled_encoder_inputs
+    assert not second.num_scheduled_tokens
+    assert (
+        _ec_update(scheduler, second)[0].outputs[0].finish_reason == FinishReason.ERROR
+    )
+
+
+def test_ec_late_nack_does_not_fail_another_peers_request(make_ec_cpu_scheduler):
+    scheduler, delegate = make_ec_cpu_scheduler("ec_consumer", 2, nixl=True)
+    _ec_test_sessions(delegate, "encoder-one", "encoder-two")
+    cancelled = _ec_media_request("cancelled", "image", peer="encoder-one")
+    healthy = _ec_media_request("healthy", "image", peer="encoder-two")
+    scheduler.add_request(cancelled)
+    _ec_update(scheduler, scheduler.schedule())
+    scheduler.finish_requests(cancelled.request_id, RequestStatus.FINISHED_ABORTED)
+
+    scheduler.add_request(healthy)
+    _ec_ack(delegate, "encoder-one", "image", XferStatus.NACK_MISSING)
+    second = scheduler.schedule()
+    assert not second.num_scheduled_tokens
+    assert all(not result.outputs for result in _ec_update(scheduler, second).values())
+    delegate._sessions[("encoder-two", 1)]._zmq.send.assert_called_once()
+
+    _ec_ack(delegate, "encoder-two", "image")
+    third = scheduler.schedule()
+    assert third.num_scheduled_tokens == {"healthy": healthy.num_prompt_tokens}
+    assert not third.scheduled_encoder_inputs
+    assert third.ec_connector_metadata.loads.keys() == {"image"}
+
+
+def test_ec_oversized_producer_item_fails_request(make_ec_cpu_scheduler):
+    scheduler, delegate = make_ec_cpu_scheduler("ec_producer", 1, nixl=True)
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=8,
+        mm_hashes_list=[["large-image"]],
+        mm_positions=[[PlaceholderRange(offset=0, length=2)]],
+    )
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert not output.scheduled_encoder_inputs
+    assert (
+        _ec_update(scheduler, output)[0].outputs[0].finish_reason == FinishReason.ERROR
+    )
+    assert not delegate._cache.has_held_entries()
+
+
+def test_ec_consumer_cannot_admit_two_images_in_one_cpu_slot(make_ec_cpu_scheduler):
+    scheduler, delegate = make_ec_cpu_scheduler(
+        "ec_consumer", 1, nixl=True, max_num_batched_tokens=1
+    )
+    _ec_test_sessions(delegate, "encoder")
+    scheduler.add_request(_ec_media_request("both", "image-a", "image-b"))
+
+    output = scheduler.schedule()
+    assert not output.num_scheduled_tokens
+    assert (
+        _ec_update(scheduler, output)[0].outputs[0].finish_reason == FinishReason.ERROR
+    )
+    delegate._sessions[("encoder", 1)]._zmq.send.assert_not_called()
+    assert not delegate._cache.has_held_entries()

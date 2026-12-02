@@ -122,7 +122,7 @@ All options in this section are deployment scope.
 
 | Value | Status | Storage format |
 | --- | --- | --- |
-| `auto` (default) | stable | Planar INT8 for the QSA target on SM70 (the reference setting). Planar E4M3 for an eligible QSA target on other CUDA devices. |
+| `auto` (default) | stable | Planar INT8 for the QSA target on SM70 (the reference setting). Planar E4M3 for an eligible QSA target on other CUDA devices. `int8_ds_mla` for Hy4-flash under the ReVolta profile (see [Hy4-flash](hy4-flash.md)). |
 | `int8`, `int8_per_token_head` | stable | Planar INT8 with round-to-nearest-even and dynamic FP32 scales per token and head. For the QSA target, both names select the same format. |
 | `fp8_per_token_head` | experimental | Planar E4M3FN with dynamic FP32 scales per token and head. No KV scale pack is needed. |
 | `fp8`, `fp8_e4m3` | stable, frozen | Scalar E4M3 with calibrated per-layer K/V scales. It still works and is functionally tested, but it is no longer optimized (#348). On SM70 with FlashAttention-V100, `fp8` resolves to `fp8_e4m3`. Setup: [Scalar E4M3 KV](checkpoints.md#scalar-e4m3-kv-frozen). |

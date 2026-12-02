@@ -32,7 +32,7 @@ hf download AngelSlim/Hy4-flash-DFly2-B6 --local-dir /data/revolta/models/hy4-fl
 
 vllm serve /data/revolta/models/hy4-flash-awq-g32 --served-model-name hy4-flash \
   --tensor-parallel-size 4 --decode-context-parallel-size 4 \
-  --dtype half --kv-cache-dtype int8_ds_mla \
+  --dtype half \
   --max-model-len 524288 --gpu-memory-utilization 0.95 \
   --enable-prompt-tokens-details --shutdown-timeout 20 \
   --speculative-config '{"method":"dfly2","model":"/data/revolta/models/hy4-flash-dfly2-b6"}' \
@@ -68,7 +68,7 @@ A value you export takes precedence. The startup log line `ReVolta profile {"ena
 - **Thinking** is on by default. Set it per request in `chat_template_kwargs` (with the OpenAI SDK, through `extra_body`):
     - `reasoning_effort`: `"high"` (default, thinking on), `"no_think"` (direct answer) or `"max"`. The chat template accepts `"max"`, but the official model card documents only the first two, and ReVolta has not tested it. The template rejects any other value.
     - `preserved_thinking`: whether earlier turns keep their reasoning in the prompt. When unset, it is `false` without tools and `true` with tools.
-- **KV cache.** `int8_ds_mla` stores the 512-wide sparse MLA latent as INT8 with one FP32 scale per 128 values; the RoPE part stays FP16. The 128-wide index is stored separately as INT8 codes with one FP32 scale per key, controlled by `kernel_config.qsa_index_int8` (on by default). `fp8_ds_mla` (E4M3) and an FP16 cache (leave the option out) also work.
+- **KV cache.** On four V100 GPUs with TP4 and `--dtype half`, Hy4-flash uses `int8_ds_mla` when `--kv-cache-dtype` is left out or set to `auto`. It stores the 512-wide sparse MLA latent as INT8 with one FP32 scale per 128 values; the RoPE part stays FP16. The 128-wide index is stored separately as INT8 codes with one FP32 scale per key, controlled by `kernel_config.qsa_index_int8` (on by default). Pass `--kv-cache-dtype float16` for an FP16 cache or `--kv-cache-dtype fp8_ds_mla` for E4M3. Prefixes saved to the SSD tier with an explicit `int8_ds_mla` setting stay valid.
 - **Host KV.** With `long_context_kv` enabled, the main KV of long requests lives in a pinned host-memory pool (`host_store_gib`, split across the four ranks) and the GPUs keep only the pages each step needs. This is what makes 512K tokens with eight requests fit beside the weights: on the AWQ checkpoint the GPU KV budget is about 1 GiB per GPU, while the 48 GiB host pool holds about 6.2 M tokens. Decode speed is the same as with the KV on the GPUs. See [Host KV](host-kv.md).
 - **Prefix cache and SSD.** Prefix caching covers GPU KV and the Host KV pool, including image prompts (the image content is part of the cache key). The SSD tier (`host_kv.ssd` in `kv_connector_extra_config`) is optional and keeps prefixes across restarts; see [KV offload](kv-offload.md). Keep `--shutdown-timeout 20` when you enable it: with the default of 0 the server skips the final write-back of pending pages at shutdown, and those pages miss after a restart.
 - **DCP4** splits the main KV cache of the sparse MLA layers across the four GPUs; the sliding-window layers keep their KV on every GPU. DCP requires TP4 and DCP2 or DCP4. DFly2 is the only speculative method supported with DCP.

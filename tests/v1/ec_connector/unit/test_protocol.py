@@ -12,7 +12,7 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import (
 
 
 def test_xferreq_roundtrip():
-    req = XferReq(mm_hash="h1", compatibility_hash="c1", transfer_id="s1")
+    req = XferReq(mm_hash="h1", compatibility_hash="c1", session_id="s1")
     data = msgspec.msgpack.encode(req)
     out = msgspec.msgpack.decode(data, type=XferReq)
     assert out.mm_hash == "h1"

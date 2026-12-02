@@ -48,8 +48,6 @@ class NixlDataTransport(DataTransport):
             )
         # agent_name → remote dlist handle (from add_remote_peer, used by post_read)
         self._peer_handles: dict[str, int] = {}
-        self._xfer_peers: dict[Any, str] = {}
-        self._unreleased: set[Any] = set()
         # None until the local region is registered, so deregister() is safe on
         # a transport whose registration failed part-way.
         self._reg_descs: Any = None
@@ -111,9 +109,6 @@ class NixlDataTransport(DataTransport):
 
     def remove_remote_peer(self, agent_name: str) -> None:
         self._peer_handles.pop(agent_name, None)
-        if agent_name in self._xfer_peers.values():
-            # getXferStatus needs the remote metadata until its READs settle.
-            return
         try:
             self._nixl.remove_remote_agent(agent_name)
         except Exception:
@@ -143,7 +138,6 @@ class NixlDataTransport(DataTransport):
             notif_msg=notif_msg,
         )
         self._nixl.transfer(handle)
-        self._xfer_peers[handle] = agent_name
         return handle
 
     def get_new_notifs(self) -> dict[str, list[bytes]]:
@@ -156,35 +150,13 @@ class NixlDataTransport(DataTransport):
         try:
             self._nixl.release_xfer_handle(handle)
         except Exception:
-            self._unreleased.add(handle)
             logger.warning("EC: release_xfer_handle failed", exc_info=True)
-            return
-        self._unreleased.discard(handle)
-        agent_name = self._xfer_peers.pop(handle, None)
-        if agent_name is not None and agent_name not in self._peer_handles:
-            self.remove_remote_peer(agent_name)
-
-    def xfer_in_flight(self, handle: Any) -> bool:
-        if handle not in self._unreleased:
-            return False
-        try:
-            state = self.check_xfer_state(handle)
-        except Exception:
-            # In NIXL 1.1.0 a refused release can cache the release error as
-            # the transfer status. That error does not prove the DMA ended.
-            return True
-        if state == "DONE":
-            self.release_xfer_handle(handle)
-        return handle in self._unreleased
 
     def deregister(self) -> None:
-        if self._reg_descs is None or self.region_in_use():
+        if self._reg_descs is None:
             return
         try:
             self._nixl.deregister_memory(self._reg_descs)
         except Exception:
             logger.warning("EC: deregister failed", exc_info=True)
         self._reg_descs = None
-
-    def region_in_use(self) -> bool:
-        return bool(self._unreleased)

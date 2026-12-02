@@ -26,4 +26,21 @@ remaining items in an admitted request that are missing from its runner cache,
 even with chunked prefill. Requests that cannot fit fail without repeatedly
 fetching and evicting the same encodings.
 
+## Known limitations
+
+NIXL transfer with `ECCPUConnector` is experimental.
+
+- After a force-kill, manually remove the stopped instance's
+  `vllm_ec_*.mmap` file from `/dev/shm` once all its processes have exited.
+- Upstream NIXL/UCX can report a handle released while its READ is still
+  in flight.
+- A cancelled READ from one encoder can keep a request for the same image
+  from another encoder waiting until its 60-second budget expires.
+- A backend rejection during streaming can terminate the response stream.
+- Set the encoder's per-request image limit at least as high as the inference
+  engine's, or set `ENCODER_MAX_BATCH_SIZE` to the encoder's limit in the proxy
+  to split larger batches.
+- Per-item processing kwargs in requests with multiple videos can produce
+  different cache keys on the encoder and inference engine.
+
 The proxy incorporates vLLM changes #52491, #57095, #54176 and #56657.

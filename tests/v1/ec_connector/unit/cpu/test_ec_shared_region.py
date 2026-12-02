@@ -7,11 +7,7 @@ import ctypes
 import errno
 import mmap
 import os
-import signal
-import subprocess
-import sys
 import uuid
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -20,7 +16,6 @@ import torch
 from vllm.config import ParallelConfig
 from vllm.distributed.ec_transfer.ec_connector.cpu import common
 from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
-    _REGION_PREFIX,
     ECSharedRegion,
     _wait_for_file_size,
 )
@@ -339,7 +334,7 @@ def test_madvise_unexpected_oserror_propagates(monkeypatch):
         # __init__ raised past the unlink-owning cleanup(), so drop the
         # backing file here rather than leaking it into /dev/shm.
         with contextlib.suppress(FileNotFoundError):
-            os.unlink(f"/dev/shm/{_REGION_PREFIX}{engine_id}.mmap")
+            os.unlink(f"/dev/shm/vllm_ec_{engine_id}.mmap")
 
 
 # ── pin_memory ───────────────────────────────────────────────────────────────
@@ -401,51 +396,3 @@ def test_pin_memory_noop_without_cuda(region):
 def test_cleanup_is_idempotent(region):
     region.cleanup()
     region.cleanup()  # fixture calls a third time — must not raise
-
-
-def test_ec_startup_reaps_killed_region_and_keeps_live_mapping(region):
-    engine_id = str(uuid.uuid4())
-    child = subprocess.Popen(
-        [
-            sys.executable,
-            "-c",
-            """
-import sys
-from vllm.distributed.ec_transfer.ec_connector.cpu import ec_shared_region
-
-region = ec_shared_region.ECSharedRegion(sys.argv[1], 16, 4096)
-print("mapped", region._mmap_path, flush=True)
-sys.stdin.read()
-""",
-            engine_id,
-        ],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        text=True,
-    )
-    assert child.stdout is not None
-    path = None
-    try:
-        path = next(
-            Path(line.strip().removeprefix("mapped "))
-            for line in child.stdout
-            if line.startswith("mapped ")
-        )
-        child.kill()
-        assert child.wait(timeout=5) == -signal.SIGKILL
-        assert path.stat().st_blocks * 512 >= 64 * 1024
-
-        # Reopen the same instance ID after the kill, with a new region size.
-        restarted = ECSharedRegion(engine_id, 8, 4096)
-        try:
-            assert path.stat().st_size == 32 * 1024
-            assert Path(region._mmap_path).exists()
-        finally:
-            restarted.cleanup()
-    finally:
-        if child.poll() is None:
-            child.kill()
-            child.wait(timeout=5)
-        child.stdout.close()
-        if path is not None:
-            path.unlink(missing_ok=True)

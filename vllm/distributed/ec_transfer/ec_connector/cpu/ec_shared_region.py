@@ -1,14 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""
-Lightweight mmap-backed shared memory region for encoder cache (EC) data.
+"""Lightweight mmap-backed shared memory region for encoder cache (EC) data.
 
 Modeled after SharedOffloadRegion (vllm/v1/kv_offload/cpu/) but simplified
 for EC: flat shared layout, no multi-tensor cursor, no block_size_factor.
 """
 
 import errno
-import fcntl
 import mmap
 import os
 import time
@@ -23,9 +21,6 @@ logger = init_logger(__name__)
 
 # MADV_POPULATE_WRITE was added in Linux 5.14 (value 23).
 _MADV_POPULATE_WRITE = getattr(mmap, "MADV_POPULATE_WRITE", 23)
-_SHM_DIR = "/dev/shm"
-# Older files have no liveness lock. Only sweep files using this convention.
-_REGION_PREFIX = f"vllm_ec_flock_{os.getuid()}_"
 
 
 def _madvise_populate_write(mmap_obj: mmap.mmap, offset: int, length: int) -> None:
@@ -70,55 +65,6 @@ def _wait_for_file_size(fd: int, expected_size: int, timeout: float = 30.0):
         time.sleep(0.005)
 
 
-def _reap_orphaned_regions(dir_fd: int) -> None:
-    """Remove EC region names whose last mapper has exited."""
-    for name in os.listdir(dir_fd):
-        if not name.startswith(_REGION_PREFIX) or not name.endswith(".mmap"):
-            continue
-        try:
-            fd = os.open(name, os.O_RDWR, dir_fd=dir_fd)
-        except FileNotFoundError:
-            continue
-        try:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                continue
-            try:
-                os.unlink(name, dir_fd=dir_fd)
-            except FileNotFoundError:
-                continue
-            logger.info("Reclaimed orphaned EC mmap file %s", name)
-        finally:
-            os.close(fd)
-
-
-def _open_region_file(name: str, size: int) -> tuple[int, bool]:
-    dir_fd = os.open(_SHM_DIR, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        # Publish the size and take the lifetime lock before any other
-        # constructor can join or sweep this file.
-        fcntl.flock(dir_fd, fcntl.LOCK_EX)
-        _reap_orphaned_regions(dir_fd)
-        try:
-            fd = os.open(name, os.O_RDWR, dir_fd=dir_fd)
-        except FileNotFoundError:
-            fd = os.open(name, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600, dir_fd=dir_fd)
-            is_creator = True
-        else:
-            is_creator = False
-        try:
-            fcntl.flock(fd, fcntl.LOCK_SH)
-            if is_creator:
-                os.ftruncate(fd, size)
-        except OSError:
-            os.close(fd)
-            raise
-        return fd, is_creator
-    finally:
-        os.close(dir_fd)
-
-
 class ECSharedRegion:
     """Flat mmap-backed memory region shared across TP workers for
     encoder cache blocks.
@@ -126,7 +72,7 @@ class ECSharedRegion:
     Layout: (num_blocks, block_size_bytes) — contiguous, no per-worker
     interleaving. All workers map the same file and see identical data.
 
-    Each opener holds a shared file lock for the lifetime of its mapping.
+    File path: /dev/shm/vllm_ec_{engine_id}.mmap
 
     This class owns only the shared memory substrate (mmap lifecycle, the
     `blocks` view, CUDA host registration). Block allocation and eviction
@@ -144,21 +90,26 @@ class ECSharedRegion:
 
         total_size_bytes = num_blocks * block_size_bytes
         # Path in /dev/shm (tmpfs); unique per engine instance.
-        name = f"{_REGION_PREFIX}{engine_id}.mmap"
-        self._mmap_path = f"{_SHM_DIR}/{name}"
+        self._mmap_path = f"/dev/shm/vllm_ec_{engine_id}.mmap"
+        # True for the process that created the file (responsible for unlink).
+        self._is_creator = False
         # True after successful cudaHostRegister (cleanup must unregister).
         self._is_pinned = False
 
         # File descriptor for the shared memory backing file.
-        fd, self._is_creator = _open_region_file(name, total_size_bytes)
-        self._fd: int | None = fd
-        if self._is_creator:
+        try:
+            self._fd: int | None = os.open(
+                self._mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
+            )
+            os.ftruncate(self._fd, total_size_bytes)
+            self._is_creator = True
             logger.info(
                 "Created EC mmap file %s (%.2f MiB)",
                 self._mmap_path,
                 total_size_bytes / (1 << 20),
             )
-        else:
+        except FileExistsError:
+            self._fd = os.open(self._mmap_path, os.O_RDWR)
             try:
                 _wait_for_file_size(self._fd, total_size_bytes)
             except Exception:
@@ -209,18 +160,30 @@ class ECSharedRegion:
             logger.debug("cudaHostRegister %.2f MB", self._blocks_nbytes / 1e6)
             self._is_pinned = True
 
-    def cleanup(self) -> None:
-        """Tear down the region. Lifecycle method; no concurrent access."""
+    def cleanup(self, keep_mapping: bool = False) -> None:
+        """Tear down the region. Lifecycle method; no concurrent access.
+
+        With `keep_mapping`, only the file name is removed: a transfer that
+        could not be cancelled may still write into the memory, so it stays
+        mapped until the process exits.
+        """
         logger.info("Starting ECSharedRegion cleanup...")
         if self._is_creator:
             try:
                 os.unlink(self._mmap_path)
                 logger.info("Removed EC mmap file %s", self._mmap_path)
-            except OSError:
+            except Exception:
                 logger.warning(
                     "Failed to unlink path %s", self._mmap_path, exc_info=True
                 )
             self._is_creator = False
+        if keep_mapping:
+            logger.warning(
+                "Keeping EC region %s mapped until exit: a transfer into it "
+                "may still be in flight",
+                self._mmap_path,
+            )
+            return
         if self._is_pinned:
             result = torch.cuda.cudart().cudaHostUnregister(self._blocks_ptr)
             if result.value != 0:

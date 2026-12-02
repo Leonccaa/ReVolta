@@ -26,10 +26,6 @@ from vllm.logger import init_logger
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.distributed.ec_transfer.ec_connector.cpu.data.base import DataTransport
-    from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
-        ECSharedRegion,
-    )
     from vllm.distributed.ec_transfer.ec_connector.cpu.utils import PeerAddr
     from vllm.multimodal.inputs import MultiModalFeatureSpec
     from vllm.v1.core.sched.output import SchedulerOutput
@@ -40,10 +36,6 @@ logger = init_logger(__name__)
 
 # Total remote wait budget per request item, including all retries.
 _ADMIT_DEFER_TIMEOUT_S = 60.0
-
-# Like the upstream MoRI-IO shutdown path, retain an unabortable READ's
-# registration and destination mapping until the process exits.
-_UNSETTLED_REGIONS: set[tuple["DataTransport", "ECSharedRegion"]] = set()
 
 
 class _RemoteUnavailable(Exception):
@@ -99,6 +91,9 @@ class ECCPUScheduler:
         )
         # NIXL fields default to None/empty so the gate-off path is untouched.
         self._data: Any = None
+        # A transport that could not cancel a READ may still write into the
+        # region; shutdown() then leaves the region mapped.
+        self._region_in_use = False
         self._compat_hash: str | None = None
         self._first_in_batch = True
         self._transport: Any = None
@@ -743,13 +738,9 @@ class ECCPUScheduler:
 
         if self._nixl_enabled:
             self._teardown_nixl()
-            if self._data is not None and self._data.region_in_use():
-                _UNSETTLED_REGIONS.add((self._data, self._region))
-                return
-            self._data = None
 
         try:
-            self._region.cleanup()
+            self._region.cleanup(keep_mapping=self._region_in_use)
         except Exception:
             logger.debug("ec: region cleanup failed", exc_info=True)
 
@@ -793,3 +784,10 @@ class ECCPUScheduler:
                 self._data.deregister()
             except Exception:
                 logger.debug("ec: deregister failed", exc_info=True)
+            # A transfer it could not cancel may still write into the region;
+            # the transport keeps itself alive, shutdown() keeps the mapping.
+            try:
+                self._region_in_use = self._data.region_in_use()
+            except Exception:
+                logger.debug("ec: region_in_use check failed", exc_info=True)
+            self._data = None

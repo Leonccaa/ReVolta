@@ -16,7 +16,7 @@ import msgspec
 
 # Bump when the on-wire shape (XferReq/XferAck) changes in a
 # backward-incompatible way. Peers reject mismatched versions.
-EC_CONNECTOR_VERSION: int = 2
+EC_CONNECTOR_VERSION: int = 1
 
 
 class XferStatus(enum.IntEnum):
@@ -46,8 +46,9 @@ class XferReq(  # type: ignore[call-arg]
 
     mm_hash: str
     compatibility_hash: str
-    # A fresh ID for each READ attempt, also used in its completion notice.
-    transfer_id: str = ""
+    # Together with mm_hash, this is the key for the producer's grant queue
+    # and for the NIXL completion notifications.
+    session_id: str = ""
     connector_version: int = EC_CONNECTOR_VERSION
 
 
@@ -66,8 +67,8 @@ class XferAck(  # type: ignore[call-arg]
 
     mm_hash: str
     status: XferStatus
-    # Echoed on both ACK and NACK to match the current attempt.
-    transfer_id: str = ""
+    # Consumer's session_id echoed back from XferReq on success.
+    session_id: str = ""
     src_block_indices: list[int] = []
     agent_metadata: bytes = b""
     mem_descriptor: bytes = b""

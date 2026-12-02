@@ -5204,7 +5204,7 @@ def _ec_ack(delegate, host, image, status=XferStatus.OK):
                 XferAck(
                     mm_hash=image,
                     status=status,
-                    transfer_id=transfer.transfer_id,
+                    session_id=transfer.consumer_session_id,
                     src_block_indices=[0],
                     agent_metadata=b"agent",
                     mem_descriptor=b"desc",

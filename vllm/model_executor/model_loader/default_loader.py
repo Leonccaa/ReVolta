@@ -522,9 +522,10 @@ class DefaultModelLoader(BaseModelLoader):
             skip_weight=skip_weight,
             map_weight=getattr(model, "map_checkpoint_weight", None),
         )
-        mm_config = model_config.multimodal_config
+        from vllm.config import get_current_vllm_config
+
         yield from self._get_weights_iterator(
-            primary_weights, encoder_only=bool(mm_config and mm_config.mm_encoder_only)
+            primary_weights, encoder_only=get_current_vllm_config().is_encoder_only
         )
 
         secondary_weights = cast(

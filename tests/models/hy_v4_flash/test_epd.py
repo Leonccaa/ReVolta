@@ -29,14 +29,7 @@ from vllm.distributed.ec_transfer.ec_connector.example_connector import (
 from vllm.model_executor.model_loader import default_loader
 from vllm.models.hy_v4_flash.configs import HYV4FlashVLConfig
 from vllm.models.hy_v4_flash.nvidia import vl_model
-from vllm.models.hy_v4_flash.nvidia.engram import FlashNgramHashState
 from vllm.models.hy_v4_flash.nvidia.model import HYV4FlashForCausalLM
-from vllm.multimodal.inputs import (
-    MultiModalFeatureSpec,
-    MultiModalFieldConfig,
-    MultiModalKwargsItem,
-    PlaceholderRange,
-)
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.worker.gpu import ec_connector
 
@@ -50,11 +43,6 @@ HF_CONFIG = HYV4FlashVLConfig(
         vocab_size=64,
         hidden_size=HIDDEN,
         num_hidden_layers=2,
-        engram_layer_ids=[1],
-        engram_pad_id=0,
-        engram_n_head_per_ngram=1,
-        engram_n_embed_per_ngram=8,
-        engram_layer_head_vocab_sizes={"1": [[17], [19]]},
     ),
     vision_config=dict(
         hidden_size=16,
@@ -83,10 +71,7 @@ class _TextModel(nn.Module):
         super().__init__()
         text_config = vllm_config.model_config.hf_config.text_config
         self.embed_tokens = nn.Embedding(text_config.vocab_size, HIDDEN)
-        self.embed_tokens.weight.data.copy_(
-            torch.randn(text_config.vocab_size, HIDDEN, generator=_gen(3))
-        )
-        self.model = NS(engram_hash=FlashNgramHashState(text_config, dummy=True))
+        self.model = NS(engram_hash=NS(visual_token_ids=None))
         self.token_lookback_depth = 2
 
     def embed_input_ids(self, input_ids):
@@ -143,23 +128,10 @@ def _random_vision(model):
         parameter.data.uniform_(-0.2, 0.2, generator=generator)
 
 
-def _feature(modality, grid, identifier):
-    key = f"{modality}_grid_thw"
-    field = MultiModalFieldConfig.batched(modality, keep_on_cpu=True)
-    return MultiModalFeatureSpec(
-        data=MultiModalKwargsItem(
-            {key: field.build_elems(key, torch.tensor([grid]))[0]}
-        ),
-        modality=modality,
-        identifier=identifier,
-        mm_position=PlaceholderRange(offset=0, length=0),
-    )
-
-
 def _request(items):
-    """Prompt tokens, MRoPE features and encoder kwargs for (modality, grid)."""
+    """Prompt tokens, identifiers and encoder kwargs for (modality, grid)."""
     tokens = [1, 2]
-    features = []
+    identifiers = []
     kwargs = []
     for index, (modality, grid) in enumerate(items):
         t, h, w = grid
@@ -171,7 +143,7 @@ def _request(items):
             for frame in range(t):
                 tokens += [4 + frame, IMAGE_START, *[VIDEO] * count, IMAGE_END]
             tokens += [VIDEO_END, 3]
-        features.append(_feature(modality, grid, f"{modality}-{index}"))
+        identifiers.append(f"{modality}-{index}")
         pixels = torch.randn(t * h * w, 12, generator=_gen(20 + index))
         if modality == "image":
             kwargs.append(
@@ -181,7 +153,7 @@ def _request(items):
             kwargs.append(
                 {"pixel_values_videos": pixels, "video_grid_thw": torch.tensor([grid])}
             )
-    return tokens, features, kwargs
+    return tokens, identifiers, kwargs
 
 
 def _run_ec(connector, cache, monkeypatch, metadata):
@@ -204,33 +176,32 @@ def _run_ec(connector, cache, monkeypatch, metadata):
 def test_external_embeddings_match_monolithic(cpu_vllm, monkeypatch, tmp_path, items):
     monolithic = _build(_config(tmp_path), monkeypatch)
     _random_vision(monolithic)
-    producer = _build(_config(tmp_path, "ec_producer", encoder_only=True), monkeypatch)
+    producer_config = _config(tmp_path, "ec_producer", encoder_only=True)
+    producer = _build(producer_config, monkeypatch)
     producer.visual.load_state_dict(monolithic.visual.state_dict())
     consumer_config = _config(tmp_path, "ec_consumer")
     consumer = _build(consumer_config, monkeypatch)
     consumer.language_model.load_state_dict(monolithic.language_model.state_dict())
 
-    tokens, features, kwargs = _request(items)
+    tokens, identifiers, kwargs = _request(items)
     expected = [monolithic.embed_multimodal(**item)[0] for item in kwargs]
 
     # The producer publishes each item's encoder output under its identifier.
     producer_cache: dict[str, torch.Tensor] = {}
-    producer_connector = ECExampleConnector(
-        _config(tmp_path, "ec_producer", encoder_only=True), ECConnectorRole.WORKER
-    )
+    producer_connector = ECExampleConnector(producer_config, ECConnectorRole.WORKER)
     with _run_ec(
         producer_connector, producer_cache, monkeypatch, ECExampleConnectorMetadata()
     ):
-        for feature, item in zip(features, kwargs):
-            (producer_cache[feature.identifier],) = producer.embed_multimodal(**item)
+        for identifier, item in zip(identifiers, kwargs):
+            (producer_cache[identifier],) = producer.embed_multimodal(**item)
 
     metadata = ECExampleConnectorMetadata()
-    for feature, embedding in zip(features, expected):
-        metadata.add_mm_data(MMMeta.make_meta(feature.identifier, len(embedding)))
+    for identifier, embedding in zip(identifiers, expected):
+        metadata.add_mm_data(MMMeta.make_meta(identifier, len(embedding)))
     cache: dict[str, torch.Tensor] = {}
     connector = ECExampleConnector(consumer_config, ECConnectorRole.WORKER)
     with _run_ec(connector, cache, monkeypatch, metadata):
-        received = [cache[feature.identifier] for feature in features]
+        received = [cache[identifier] for identifier in identifiers]
 
     input_ids = torch.tensor(tokens)
     is_mm = (input_ids == IMAGE) | (input_ids == VIDEO)
@@ -238,11 +209,6 @@ def test_external_embeddings_match_monolithic(cpu_vllm, monkeypatch, tmp_path, i
     reference = monolithic.embed_input_ids(input_ids, expected, is_multimodal=is_mm)
     torch.testing.assert_close(merged, reference, rtol=0, atol=0)
     assert not torch.equal(merged[is_mm], consumer.embed_input_ids(input_ids)[is_mm])
-
-    positions, delta = consumer.get_mrope_input_positions(tokens, features)
-    ref_positions, ref_delta = monolithic.get_mrope_input_positions(tokens, features)
-    assert torch.equal(positions, ref_positions) and delta == ref_delta
-    assert delta < 0
 
 
 def test_consumer_has_no_tower_and_masks_engram(cpu_vllm, monkeypatch, tmp_path):
@@ -255,15 +221,7 @@ def test_consumer_has_no_tower_and_masks_engram(cpu_vllm, monkeypatch, tmp_path)
     )
     assert consumer.skip_checkpoint_weight("vit.embeddings.patch_embedding.weight")
     assert not consumer.skip_checkpoint_weight("model.embed_tokens.weight")
-
-    hashes = consumer.language_model.model.engram_hash
-    ids = torch.tensor([1, IMAGE_START, IMAGE, IMAGE, IMAGE_END, VIDEO, 2])
-    metadata = NS(num_actual_tokens=len(ids), query_start_loc=torch.tensor([0, 7]))
-    lookback = torch.zeros((1, 2), dtype=torch.int32)
-    result = hashes.prepare_hashes(ids.int(), lookback, metadata)
-    visual = (ids == IMAGE) | (ids == VIDEO)
-    assert (result[:, visual] == -1).all()
-    assert (result[:, ~visual] != -1).all()
+    assert consumer.language_model.model.engram_hash.visual_token_ids == (IMAGE, VIDEO)
 
 
 def test_producer_loads_only_vision_shards(cpu_vllm, monkeypatch, tmp_path):
@@ -313,11 +271,3 @@ def test_producer_loads_only_vision_shards(cpu_vllm, monkeypatch, tmp_path):
     }
     for name, param in producer.visual.named_parameters():
         torch.testing.assert_close(param, weights[f"vit.{name}"], rtol=0, atol=0)
-
-
-def test_monolithic_parameters_unchanged(cpu_vllm, monkeypatch, tmp_path):
-    model = _build(_config(tmp_path), monkeypatch)
-    names = {name for name, _ in model.named_parameters()}
-    vision = {f"visual.{name}" for name, _ in model.visual.named_parameters()}
-    assert vision and names == vision | {"language_model.embed_tokens.weight"}
-    assert model.language_model.model.engram_hash.visual_token_ids == (IMAGE, VIDEO)

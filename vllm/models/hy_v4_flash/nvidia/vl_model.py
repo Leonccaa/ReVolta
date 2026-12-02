@@ -68,12 +68,13 @@ class HYV4FlashVLForConditionalGeneration(nn.Module, SupportsMultiModal, Support
         super().__init__()
         self.config = vllm_config.model_config.hf_config
         mm_config = vllm_config.model_config.get_multimodal_config()
-        multimodal = any(mm_config.get_limit_per_prompt(m) for m in ("image", "video"))
         with self._mark_tower_model(vllm_config, {"image", "video"}):
             self.visual = None
             # An encoder cache consumer reads the encoder outputs from the
             # EC connector instead of running the tower.
-            if multimodal and not vllm_config.is_ec_consumer_only:
+            if not vllm_config.is_ec_consumer_only and any(
+                mm_config.get_limit_per_prompt(m) for m in ("image", "video")
+            ):
                 self.visual = HYV4VisionTransformer(
                     self.config.vision_config, prefix=maybe_prefix(prefix, "visual")
                 )
@@ -91,7 +92,7 @@ class HYV4FlashVLForConditionalGeneration(nn.Module, SupportsMultiModal, Support
         engram_hash = self.language_model.model.engram_hash
         # Placeholder rows carry vision embeddings, also when they come from
         # the EC connector, so Engram must not hash their token IDs.
-        if engram_hash is not None and multimodal:
+        if engram_hash is not None:
             engram_hash.visual_token_ids = (
                 self.config.image_token_id,
                 self.config.video_token_id,

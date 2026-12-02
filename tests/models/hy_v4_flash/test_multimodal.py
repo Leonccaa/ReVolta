@@ -239,6 +239,7 @@ def test_checkpoint_mrope_reaches_runner_and_dfly2(
     spec.device, spec.dtype = device, torch.float32
     spec.max_num_reqs = 1
     spec.block_size = 4
+    spec.use_graphs = False
     spec.offsets = torch.arange(spec.block_size)
     spec.draft_tokens = torch.empty(1, 3, dtype=torch.long)
     spec.draft_model_config = mm_model_config
@@ -343,7 +344,9 @@ def test_disable_mm_with_zero_limits(checkpoint_assets, mm_model_config, monkeyp
         )
     )
     tower.assert_not_called()
-    assert model.visual is None and hashes.visual_token_ids is None
+    assert model.visual is None
+    config = disabled.hf_config
+    assert hashes.visual_token_ids == (config.image_token_id, config.video_token_id)
 
 
 @pytest.mark.skip_global_cleanup

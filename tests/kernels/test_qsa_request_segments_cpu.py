@@ -428,3 +428,34 @@ class RequestSegmentTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+def test_encode_qsa_index_int8_accepts_stride_zero_scale():
+    import torch
+
+    from vllm.models.qwen4_exp.common.qsa_index_codec import encode_qsa_index_int8
+
+    keys = torch.randn(4, 128)
+    scale = keys.abs().amax(dim=-1, keepdim=True) / 127
+    expected = torch.cat(
+        (
+            (keys / scale).round().clamp(-127, 127).to(torch.int8),
+            scale.view(torch.int8),
+        ),
+        dim=-1,
+    )
+    assert torch.equal(encode_qsa_index_int8(keys), expected)
+
+    # A size-1 dim with stride 0 is still "contiguous" but cannot be viewed
+    # as bytes; the encoder must handle it (seen with expanded keys on GPU).
+    real_amax = torch.Tensor.amax
+
+    def stride_zero_amax(self, *args, **kwargs):
+        out = real_amax(self, *args, **kwargs)
+        return out.as_strided(out.shape, (*out.stride()[:-1], 0))
+
+    torch.Tensor.amax = stride_zero_amax
+    try:
+        assert torch.equal(encode_qsa_index_int8(keys), expected)
+    finally:
+        torch.Tensor.amax = real_amax

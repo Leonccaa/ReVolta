@@ -76,7 +76,7 @@ class HYV4FlashVLForConditionalGeneration(nn.Module, SupportsMultiModal, Support
             )
         self.token_lookback_depth = self.language_model.token_lookback_depth
         engram_hash = self.language_model.model.engram_hash
-        if engram_hash is not None:
+        if engram_hash is not None and self.visual is not None:
             engram_hash.visual_token_ids = (
                 self.config.image_token_id,
                 self.config.video_token_id,
@@ -170,10 +170,10 @@ class HYV4FlashVLForConditionalGeneration(nn.Module, SupportsMultiModal, Support
         input_tokens: list[int],
         mm_features: list[MultiModalFeatureSpec],
     ) -> tuple[torch.Tensor, int]:
-        tokens = torch.tensor(input_tokens, dtype=torch.long)
         positions = torch.arange(len(input_tokens)).repeat(3, 1)
-        if not input_tokens or not mm_features:
+        if not mm_features:
             return positions, 0
+        tokens = torch.tensor(input_tokens, dtype=torch.long)
         data = MultiModalFeatureSpec.gather_kwargs(
             mm_features, {"image_grid_thw", "video_grid_thw"}
         )

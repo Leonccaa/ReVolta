@@ -3,20 +3,33 @@
 
 import json
 import os
+from copy import copy
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import numpy as np
 import pytest
 import torch
+from PIL import Image
+from torch import nn
 from transformers import AutoTokenizer
 
+from vllm.config import ModelConfig
+from vllm.forward_context import set_forward_context
 from vllm.model_executor.models.registry import ModelRegistry
-from vllm.models.hy_v4_flash.configs import HYV4FlashConfig, HYV4FlashVLConfig
+from vllm.models.hy_v4_flash.configs import (
+    SLIDING_ATTENTION,
+    HYV4FlashConfig,
+    HYV4FlashVLConfig,
+)
+from vllm.models.hy_v4_flash.nvidia import vl_model
 from vllm.models.hy_v4_flash.nvidia.engram import FlashNgramHashState
 from vllm.models.hy_v4_flash.nvidia.mm_preprocess import HYV4VLMultiModalProcessor
 from vllm.models.hy_v4_flash.nvidia.model import HYV4FlashForCausalLM
 from vllm.models.hy_v4_flash.nvidia.vl_model import HYV4FlashVLForConditionalGeneration
+from vllm.models.hy_v4_flash.sm70.attention import HYV4FlashAttention
+from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
     MultiModalFieldConfig,
@@ -24,9 +37,11 @@ from vllm.multimodal.inputs import (
     MultiModalKwargsItems,
     PlaceholderRange,
 )
+from vllm.multimodal.processing import ProcessorInputs, TimingContext
 from vllm.multimodal.processing.processor import apply_token_matches
 from vllm.renderers.base import BaseRenderer
 from vllm.transformers_utils.processors.hy_v4 import HYV4VLProcessor, smart_resize
+from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 
 
 def test_architectures():
@@ -142,23 +157,211 @@ def test_placeholder_and_mrope(checkpoint_assets, modalities):
     assert delta == start - len(tokens)
 
 
-def test_text_forward_keeps_logical_positions():
-    model = HYV4FlashVLForConditionalGeneration.__new__(
-        HYV4FlashVLForConditionalGeneration
+@pytest.fixture
+def mm_model_config(checkpoint_assets):
+    return ModelConfig(
+        model=str(checkpoint_assets),
+        dtype="half",
+        max_model_len=4096,
+        enforce_eager=True,
     )
-    torch.nn.Module.__init__(model)
-    model.language_model = Mock()
-    model.embed_multimodal = Mock(side_effect=AssertionError("Unexpected encoder call"))
+
+
+def test_video_processor_config(mm_model_config):
+    processor = MULTIMODAL_REGISTRY.create_processor(mm_model_config)
+    hf = processor.info.get_hf_processor()
+    assert hf.video_processor.max_frames == 2048
+    assert hf.video_processor.max_pixels == 61_440_000
+    assert hf.image_processor.size["longest_edge"] == 4_194_304
+
+
+def test_video_apply_preserves_timestamps(mm_model_config):
+    processor = MULTIMODAL_REGISTRY.create_processor(mm_model_config)
+    hf = processor.info.get_hf_processor()
+    assets = Path(__file__).parents[2] / "multimodal" / "assets"
+    frames = []
+    for name in ("image1.png", "image2.png"):
+        with Image.open(assets / name) as image:
+            x, y = image.width // 2, image.height // 2
+            frame = image.convert("RGB").crop((x, y, x + 64, y + 64))
+            frames.append(np.asarray(frame))
+    video = (
+        np.stack(frames),
+        {"fps": 5.0, "frames_indices": [2561, 2562], "total_num_frames": 2563},
+    )
+    result = processor.apply(
+        ProcessorInputs(
+            prompt=hf.get_placeholder("video"),
+            mm_data_items=processor.info.parse_mm_data({"video": [video]}),
+            # Already RGB and aligned; the CPU test environment has no torchvision.
+            hf_processor_mm_kwargs={
+                "do_convert_rgb": False,
+                "do_resize": False,
+                "do_normalize": False,
+            },
+        ),
+        TimingContext(enabled=False),
+    )
+    text = hf.tokenizer.decode(result["prompt_token_ids"])
+    assert "<512.2 seconds>" in text and "<512.4 seconds>" in text
+    item = result["mm_kwargs"]["video"][0]
+    assert item["pixel_values_videos"].data.dtype == torch.float16
+    assert item["video_timestamps"].data.dtype == torch.float64
+    assert item["video_timestamps"].data.tolist() == [512.2, 512.4]
+
+
+def test_disable_mm_with_zero_limits(checkpoint_assets, mm_model_config, monkeypatch):
+    assert MULTIMODAL_REGISTRY.supports_multimodal_inputs(mm_model_config)
+    disabled = ModelConfig(
+        model=str(checkpoint_assets),
+        dtype="half",
+        max_model_len=4096,
+        enforce_eager=True,
+        limit_mm_per_prompt={"image": 0, "video": 0},
+    )
+    assert disabled.hf_config.architectures == mm_model_config.hf_config.architectures
+    assert not MULTIMODAL_REGISTRY.supports_multimodal_inputs(disabled)
+
+    tower = Mock(side_effect=AssertionError("Unexpected tower initialization"))
+    monkeypatch.setattr(vl_model, "HYV4VisionTransformer", tower)
+    language_model = nn.Module()
+    language_model.token_lookback_depth = 2
+    hashes = SimpleNamespace(visual_token_ids=None)
+    language_model.model = SimpleNamespace(engram_hash=hashes)
+    monkeypatch.setattr(
+        vl_model, "HYV4FlashForCausalLM", Mock(return_value=language_model)
+    )
+    model = HYV4FlashVLForConditionalGeneration(
+        vllm_config=SimpleNamespace(model_config=disabled)
+    )
+    tower.assert_not_called()
+    assert model.visual is None and hashes.visual_token_ids is None
+
+
+@pytest.mark.skip_global_cleanup
+@torch.inference_mode()
+def test_text_forward_matches_text_model(mm_model_config, cpu_vllm, monkeypatch):
+    real_text = mm_model_config.hf_text_config
+    # One dense SWA layer with the checkpoint tokenizer and RoPE settings.
+    text_config = HYV4FlashConfig(
+        vocab_size=real_text.vocab_size,
+        hidden_size=32,
+        intermediate_size=48,
+        num_hidden_layers=1,
+        layer_types=[SLIDING_ATTENTION],
+        swa_num_attention_heads=2,
+        swa_qk_nope_head_dim=8,
+        swa_qk_rope_head_dim=real_text.swa_qk_rope_head_dim,
+        swa_v_head_dim=16,
+        q_lora_rank=16,
+        kv_lora_rank=16,
+        rope_parameters=real_text.rope_parameters,
+        engram_layer_ids=[1],
+        engram_pad_id=real_text.engram_pad_id,
+        engram_n_head_per_ngram=1,
+        engram_n_embed_per_ngram=8,
+        engram_layer_head_vocab_sizes={"1": [[17], [19]]},
+    )
+    cpu_vllm.model_config = mm_model_config
+    mm_model_config.hf_text_config = text_config
+    mm_model_config.model_arch_config.hidden_size = text_config.hidden_size
+    mm_model_config.dtype = torch.float32
+    cpu_vllm.load_config.load_format = "dummy"
+    cpu_vllm.scheduler_config.max_num_batched_tokens = 16
+    text_vllm = copy(cpu_vllm)
+    text_vllm.model_config = copy(mm_model_config)
+    text_vllm.model_config.hf_config = text_config
+    text_vllm.model_config.multimodal_config = None
+    text = HYV4FlashForCausalLM(vllm_config=text_vllm)
+
+    # The real encoder cannot run on this CPU; fail if forward dispatches it.
+    monkeypatch.setattr(vl_model, "HYV4VisionTransformer", lambda *a, **kw: nn.Module())
+    vl = HYV4FlashVLForConditionalGeneration(vllm_config=cpu_vllm)
+    vl.embed_multimodal = Mock(side_effect=AssertionError("Unexpected encoder call"))
+    generator = torch.Generator().manual_seed(59)
+    for parameter in text.parameters():
+        parameter.uniform_(-0.2, 0.2, generator=generator)
+    vl.language_model.load_state_dict(text.state_dict())
+
     renderer = SimpleNamespace(_process_multimodal=Mock())
-    prompt = BaseRenderer._process_tokens(renderer, {"prompt_token_ids": [13, 14, 15]})
+    ids = AutoTokenizer.from_pretrained(mm_model_config.model).encode(
+        "What is the capital of Canada?"
+    )
+    prompt = BaseRenderer._process_tokens(renderer, {"prompt_token_ids": ids})
     renderer._process_multimodal.assert_not_called()
-    ids = torch.tensor(prompt["prompt_token_ids"])
-    positions = torch.arange(ids.numel())
-    lookback = torch.tensor([[0, 0]])
-    model(ids, positions, lookback_token_ids=lookback)
-    assert model.language_model.call_args.args[1] is positions
-    assert model.language_model.call_args.kwargs["lookback_token_ids"] is lookback
-    model.embed_multimodal.assert_not_called()
+    input_ids = torch.tensor(prompt["prompt_token_ids"], dtype=torch.int32)
+    count = input_ids.numel()
+    positions = torch.arange(count)
+    axes, delta = vl.get_mrope_input_positions(ids, [])
+    assert delta == 0 and torch.equal(axes, positions.expand(3, -1))
+
+    cache = EncoderCache()
+    cache.mm_features["text"] = []
+    text_state = text.get_model_state_cls()(text_vllm, text, None, torch.device("cpu"))
+    vl_state = vl.get_model_state_cls()(cpu_vllm, vl, cache, torch.device("cpu"))
+    batch = SimpleNamespace(
+        req_ids=["text"],
+        num_reqs=1,
+        num_reqs_after_padding=1,
+        num_tokens=count,
+        num_tokens_after_padding=count,
+        input_ids=input_ids,
+        idx_mapping=torch.tensor([0]),
+        idx_mapping_np=np.array([0]),
+        num_scheduled_tokens=np.array([count]),
+        query_start_loc_np=np.array([0, count]),
+    )
+    reqs = SimpleNamespace(
+        prefill_len=SimpleNamespace(np=np.array([count])),
+        num_computed_prefill_tokens=np.array([0]),
+        num_computed_tokens=SimpleNamespace(gpu=torch.tensor([0])),
+        all_token_ids=SimpleNamespace(gpu=input_ids.unsqueeze(0)),
+    )
+    text_inputs = text_state.prepare_inputs(batch, reqs)
+    vl_inputs = vl_state.prepare_inputs(batch, reqs)
+    assert torch.equal(
+        vl_inputs["lookback_token_ids"], text_inputs["lookback_token_ids"]
+    )
+    assert "positions" not in vl_inputs and "positions" not in text_inputs
+    embeds = vl_state.get_mm_embeddings({}, batch, reqs)
+    assert torch.equal(embeds, text.embed_input_ids(input_ids))
+
+    rotated = []
+
+    def aggregate(self, q, kv_c, k_pe, hidden, q_c, pos, cos, sin, metadata):
+        # CPU causal attention over this prefill, without the CUDA cache kernels.
+        assert torch.equal(pos, positions)
+        rotated.append((q[..., -self.qk_rope_head_dim :], k_pe))
+        keys = torch.cat((kv_c, k_pe), dim=-1)
+        scores = torch.einsum("thd,sd->hts", q, keys) * self.scaling
+        distances = pos[:, None] - pos[None, :]
+        scores.masked_fill_((distances < 0) | (distances >= self.window), -torch.inf)
+        return scores.softmax(-1).matmul(kv_c).transpose(0, 1)
+
+    monkeypatch.setattr(HYV4FlashAttention, "_aggregate", aggregate)
+    engram_inputs = []
+    layer_outputs = []
+    outputs = []
+    for model, body, inputs in (
+        (text, text.model, text_inputs),
+        (vl, vl.language_model.model, {**vl_inputs, "inputs_embeds": embeds}),
+    ):
+        layer = body.layers[0]
+        layer.engram_layer.register_forward_pre_hook(
+            lambda _, args: engram_inputs.append(args)
+        )
+        layer.register_forward_hook(lambda _, args, out: layer_outputs.append(out[0]))
+        metadata = SimpleNamespace(
+            num_actual_tokens=count, query_start_loc=torch.tensor([0, count])
+        )
+        with set_forward_context({layer.self_attn.attn.prefix: metadata}, cpu_vllm):
+            outputs.append(model(input_ids, positions, **inputs))
+    for left, right in (*zip(*rotated), *zip(*engram_inputs), layer_outputs, outputs):
+        torch.testing.assert_close(left, right, rtol=0, atol=0)
+    torch.testing.assert_close(
+        vl.compute_logits(outputs[1]), text.compute_logits(outputs[0]), rtol=0, atol=0
+    )
+    vl.embed_multimodal.assert_not_called()
 
 
 def test_real_checkpoint_names():

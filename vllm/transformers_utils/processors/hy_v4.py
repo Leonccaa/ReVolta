@@ -318,7 +318,6 @@ class HYV4VLVideoProcessor(BaseVideoProcessor):
         videos,
         do_resize=True,
         size=None,
-        do_convert_rgb=True,
         do_rescale=True,
         rescale_factor=1 / 255,
         do_normalize=True,
@@ -341,8 +340,6 @@ class HYV4VLVideoProcessor(BaseVideoProcessor):
                 raise ValueError(
                     "Video exceeds max_frames; sample frames before encoding"
                 )
-            if do_convert_rgb:
-                video = self.convert_to_rgb(video)
             if do_resize:
                 h, w = adaptive_resize(
                     h,
@@ -475,11 +472,14 @@ class HYV4VLProcessor(ProcessorMixin):
             tokenizer = AutoTokenizer.from_pretrained(
                 pretrained_model_name_or_path, trust_remote_code=False, **load_kwargs
             )
-        processor_dict, _ = HYV4VLImageProcessor.get_image_processor_dict(
+        image_dict, _ = HYV4VLImageProcessor.get_image_processor_dict(
             pretrained_model_name_or_path, **load_kwargs
         )
-        image_kwargs = {**processor_dict, **kwargs.pop("images_kwargs", {})}
-        video_kwargs = {**processor_dict, **kwargs.pop("videos_kwargs", {})}
+        video_dict, _ = HYV4VLVideoProcessor.get_video_processor_dict(
+            pretrained_model_name_or_path, **load_kwargs
+        )
+        image_kwargs = {**image_dict, **kwargs.pop("images_kwargs", {})}
+        video_kwargs = {**video_dict, **kwargs.pop("videos_kwargs", {})}
         for key, value in kwargs.items():
             if key in HYV4ImageProcessorKwargs.__annotations__:
                 image_kwargs[key] = value

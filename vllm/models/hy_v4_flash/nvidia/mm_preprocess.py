@@ -9,6 +9,7 @@ from dataclasses import replace
 from functools import cached_property, partial
 
 import torch
+from transformers.feature_extraction_utils import BatchFeature
 
 from vllm.models.hy_v4_flash.configs import HYV4FlashVLConfig
 from vllm.multimodal.inputs import MultiModalFieldConfig
@@ -245,6 +246,37 @@ class HYV4VLMultiModalProcessor(BaseMultiModalProcessor[HYV4VLProcessingInfo]):
                 inputs, mm_data_items=mm_items, hf_processor_mm_kwargs=kwargs
             )
         return super().apply(inputs, timing_ctx)
+
+    def _apply_hf_processor_mm_only(
+        self,
+        mm_items: MultiModalDataItems,
+        hf_processor_mm_kwargs: Mapping[str, object],
+        tokenization_kwargs: Mapping[str, object],
+    ) -> BatchFeature:
+        valid_mm_items = mm_items.select(
+            {key for key, count in mm_items.get_all_counts().items() if count > 0}
+        )
+        processor_data, passthrough_data = self._get_hf_mm_data(valid_mm_items)
+        processor = self.info.get_hf_processor(**hf_processor_mm_kwargs)
+        timestamps = None
+
+        def process_media(**kwargs):
+            nonlocal timestamps
+            # The top-level processor unpacks video metadata and computes times.
+            output = processor(**kwargs)
+            # Keep time metadata out of the model-dtype cast for pixel tensors.
+            timestamps = output.pop("video_timestamps", None)
+            return output
+
+        output = self.info.ctx.call_hf_processor(
+            process_media,
+            processor_data,
+            dict(**hf_processor_mm_kwargs, **tokenization_kwargs),
+        )
+        if timestamps is not None:
+            output["video_timestamps"] = timestamps
+        output.update(passthrough_data)
+        return output
 
     def _get_mm_fields_config(self, hf_inputs, hf_processor_mm_kwargs):
         result = {}

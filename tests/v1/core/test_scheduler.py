@@ -4742,8 +4742,6 @@ def make_ec_cpu_scheduler(monkeypatch):
     def setup_nixl(delegate, config):
         # Keep the real CPU allocator and admission logic, without a transport.
         delegate._peer_host, delegate._peer_port = "localhost", 5601
-        delegate._hidden_dim = config.model_config.get_inputs_embeds_size()
-        delegate._element_size = config.model_config.dtype.itemsize
         delegate._transport = Mock(poll=lambda: {}, poll_dead=lambda: [])
 
     monkeypatch.setattr(ECCPUScheduler, "_setup_nixl", setup_nixl)
@@ -4758,6 +4756,7 @@ def make_ec_cpu_scheduler(monkeypatch):
                 "ec_enable_nixl": nixl,
             },
         )
+        config.mm_encoder_output_widths = {"image": 768}
         scheduler = create_scheduler(use_ec_connector=config, max_num_seqs=1, **kwargs)
         schedulers.append(scheduler)
         manager = scheduler.encoder_cache_manager
@@ -4833,7 +4832,7 @@ def test_ec_republish_preserves_selected_cpu_load(make_ec_cpu_scheduler, cpu_blo
         mm_positions=[[PlaceholderRange(offset=i, length=1) for i in range(2)]],
     )
     for hash_ in ("cpu-only", "evictable")[:cpu_blocks]:
-        assert delegate._cache.alloc(hash_, 1) is not None
+        assert delegate._cache.alloc(hash_, 1, (1, 768)) is not None
         delegate._cache.mark_ready(hash_)
     manager = scheduler.encoder_cache_manager
     manager.allocate(request, 1)
@@ -4911,7 +4910,12 @@ def test_ec_consumer_reuses_runner_hit_after_cpu_eviction(
 
     repeat.mm_features[0].data = None
     repeat.ec_transfer_params = {
-        "image": {"peer_host": "localhost", "peer_port": 5601, "size_bytes": 1536}
+        "image": {
+            "peer_host": "localhost",
+            "peer_port": 5601,
+            "size_bytes": 1536,
+            "shape": [1, 768],
+        }
     }
     start_read = Mock(return_value=True)
     monkeypatch.setattr(delegate, "_start_xfer", start_read)
@@ -4965,13 +4969,14 @@ def test_ec_consumer_schedules_evicted_local_runner_hit(
             "peer_host": "localhost",
             "peer_port": 5601,
             "size_bytes": 1536,
+            "shape": [1, 768],
         }
         for hash_ in ("new", "image") if source == "cpu" else ("new",):
-            assert delegate._cache.alloc(hash_, 1) is not None
+            assert delegate._cache.alloc(hash_, 1, (1, 768)) is not None
             delegate._cache.mark_ready(hash_)
 
-    def allocate_read(hash_, info, size):
-        assert delegate._cache.alloc(hash_, 1) is not None
+    def allocate_read(hash_, info, blocks, shape):
+        assert delegate._cache.alloc(hash_, blocks, shape) is not None
         return True
 
     start_read = Mock(side_effect=allocate_read)
@@ -5003,7 +5008,7 @@ def test_ec_consumer_schedules_evicted_local_runner_hit(
         second = scheduler.schedule()
         assert second.num_scheduled_tokens == {}
         start_read.assert_called_once_with(
-            "image", request.ec_transfer_params["image"], 1536
+            "image", request.ec_transfer_params["image"], 1, (1, 768)
         )
         results = ConsumerSessionResults(
             completed={"image"},
@@ -5171,7 +5176,12 @@ def _ec_media_request(request_id, *images, peer="encoder"):
         ],
     )
     request.ec_transfer_params = {
-        image: {"peer_host": peer, "peer_port": 1, "size_bytes": 1536}
+        image: {
+            "peer_host": peer,
+            "peer_port": 1,
+            "size_bytes": 1536,
+            "shape": [1, 768],
+        }
         for image in images
     }
     return request
@@ -5255,7 +5265,7 @@ def test_ec_missing_address_after_runner_eviction_fails_request(make_ec_cpu_sche
     manager.free(request)
     manager.allocate(filler, 0)
     manager.free(filler)
-    assert delegate._cache.alloc("from-cpu", 1) is not None
+    assert delegate._cache.alloc("from-cpu", 1, (1, 768)) is not None
     delegate._cache.mark_ready("from-cpu")
 
     scheduler.add_request(request)
@@ -5297,11 +5307,12 @@ def test_ec_late_nack_does_not_fail_another_peers_request(make_ec_cpu_scheduler)
 
 def test_ec_oversized_producer_item_fails_request(make_ec_cpu_scheduler):
     scheduler, delegate = make_ec_cpu_scheduler("ec_producer", 1, nixl=True)
+    scheduler.vllm_config.ec_transfer_config.mm_encoder_output_widths["image"] = 1536
     (request,) = create_requests(
         num_requests=1,
         num_tokens=8,
         mm_hashes_list=[["large-image"]],
-        mm_positions=[[PlaceholderRange(offset=0, length=2)]],
+        mm_positions=[[PlaceholderRange(offset=0, length=1)]],
     )
     scheduler.add_request(request)
     output = scheduler.schedule()
@@ -5312,12 +5323,14 @@ def test_ec_oversized_producer_item_fails_request(make_ec_cpu_scheduler):
     assert not delegate._cache.has_held_entries()
 
 
-def test_ec_consumer_cannot_admit_two_images_in_one_cpu_slot(make_ec_cpu_scheduler):
+def test_ec_consumer_cannot_admit_two_images_over_cpu_capacity(make_ec_cpu_scheduler):
     scheduler, delegate = make_ec_cpu_scheduler(
-        "ec_consumer", 1, nixl=True, max_num_batched_tokens=1
+        "ec_consumer", 2, nixl=True, max_num_batched_tokens=1
     )
     _ec_test_sessions(delegate, "encoder")
-    scheduler.add_request(_ec_media_request("both", "image-a", "image-b"))
+    request = _ec_media_request("both", "image-a", "image-b")
+    request.ec_transfer_params["image-a"].update(size_bytes=3072, shape=[1, 1536])
+    scheduler.add_request(request)
 
     output = scheduler.schedule()
     assert not output.num_scheduled_tokens

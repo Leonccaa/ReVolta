@@ -25,6 +25,9 @@ class _Pos:
     def __init__(self, offset, length):
         self.offset, self.length = offset, length
 
+    def get_num_embeds(self):
+        return self.length
+
 
 class _Feature:
     def __init__(self, mm_hash, length=1, data=None):
@@ -95,43 +98,38 @@ def _consumer_sched(monkeypatch, ec_role="ec_consumer"):
 
     # ec_enable_nixl defaults to False, so this builds gate-off; the fields
     # below flip on the NIXL consumer state directly.
-    s = ECCPUScheduler(create_ec_vllm_config(ec_role=ec_role))
+    s = ECCPUScheduler(
+        create_ec_vllm_config(
+            ec_role=ec_role,
+            encoder_output_widths={} if ec_role == "ec_consumer" else None,
+        )
+    )
     # Turn on NIXL consumer state without constructing real transports.
     s._nixl_enabled = True
     s._transport = _FakeTransport()
     s._data = None
     s._compat_hash = "c"
-    # _setup_nixl normally computes these from model_config; set them
-    # directly since this helper builds gate-off then flips fields on.
-    s._hidden_dim = _HID
-    s._element_size = _ES
     return s
 
 
-def _params(mm_hash, length):
+def _params(mm_hash, length, width=_HID):
     return {
         mm_hash: {
             "peer_host": "h",
             "peer_port": 1,
-            "size_bytes": length * _HID * _ES,
+            "size_bytes": -(-(length * width * _ES) // _BS) * _BS,
+            "shape": [length, width],
         }
     }
 
 
 def test_new_remote_read_defers_then_completes(monkeypatch):
+    """Allocate by the announced width, including a partially used block."""
     s = _consumer_sched(monkeypatch)
     fake = _FakeSession()
-
-    # Route _start_xfer to our fake session instead of real ZMQ/NIXL, but
-    # still reserve a real not-ready cache entry so mark_ready works.
-    def _fake_start(mm_hash, info, size):
-        entry = s._cache.alloc(mm_hash, 1)
-        assert entry is not None
-        fake.started.append(mm_hash)
-        return True
-
-    monkeypatch.setattr(s, "_start_xfer", _fake_start)
-    req = _Request([_Feature("h1", 1)], params=_params("h1", 1))
+    s._sessions[("h", 1)] = fake
+    width = _HID + 1
+    req = _Request([_Feature("h1", 1)], params=_params("h1", 1, width))
 
     # Step 1: unseen remote item -> read started, request deferred.
     assert s.ensure_cache_available(req, 0) is False
@@ -141,7 +139,6 @@ def test_new_remote_read_defers_then_completes(monkeypatch):
 
     # Session reports completion this step.
     fake._results.completed.add("h1")
-    s._sessions[("h", 1)] = fake
 
     # Step 2: poll drains completion -> entry marked ready, request admitted.
     assert s.ensure_cache_available(req, 0) is True
@@ -153,7 +150,9 @@ def test_new_remote_read_defers_then_completes(monkeypatch):
     # the same local path as a natively cached encoding.
     s.update_state_after_alloc(req, 0)
     meta = s.build_connector_meta(scheduler_output=None)
-    assert "h1" in meta.loads
+    _, blocks, shape = meta.loads["h1"]
+    assert len(blocks) == 2
+    assert shape == (1, width)
     assert "h1" not in s._step_completed  # cleared by promote
 
     # Step 3: still cached -> admitted directly, no new transfer.
@@ -195,8 +194,8 @@ def test_failed_read_falls_back_only_with_local_input(monkeypatch, payload):
     s = _consumer_sched(monkeypatch)
     fake = _FakeSession()
 
-    def _fake_start(mm_hash, info, size):
-        entry = s._cache.alloc(mm_hash, 1)
+    def _fake_start(mm_hash, info, n_blocks, shape):
+        entry = s._cache.alloc(mm_hash, n_blocks, shape)
         assert entry is not None
         fake.started.append(mm_hash)
         return True
@@ -248,8 +247,8 @@ def test_remote_wait_budget_survives_retries_and_long_steps(monkeypatch, retry):
     fake = _FakeSession()
     s._sessions[("h", 1)] = fake
 
-    def start(mm_hash, info, size):
-        assert s._cache.alloc(mm_hash, 1) is not None
+    def start(mm_hash, info, n_blocks, shape):
+        assert s._cache.alloc(mm_hash, n_blocks, shape) is not None
         fake.started.append(mm_hash)
         return True
 
@@ -302,8 +301,8 @@ def test_retryable_read_re_requests_without_admitting(monkeypatch):
     s = _consumer_sched(monkeypatch)
     fake = _FakeSession()
 
-    def _fake_start(mm_hash, info, size):
-        entry = s._cache.alloc(mm_hash, 1)
+    def _fake_start(mm_hash, info, n_blocks, shape):
+        entry = s._cache.alloc(mm_hash, n_blocks, shape)
         assert entry is not None
         fake.started.append(mm_hash)
         return True
@@ -328,14 +327,30 @@ def test_retryable_read_re_requests_without_admitting(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "size_fields",
-    [{"size_bytes": 999}, {"size_bytes": None}, {"size_bytes": "big"}, {}],
-    ids=["mismatch", "null-size", "text-size", "no-size"],
+    ("changes", "missing"),
+    [
+        ({"size_bytes": 999}, None),
+        ({"size_bytes": None}, None),
+        ({"size_bytes": "big"}, None),
+        ({}, "size_bytes"),
+        ({}, "shape"),
+        ({"shape": [2, _HID]}, None),
+    ],
+    ids=[
+        "size-mismatch",
+        "null-size",
+        "text-size",
+        "no-size",
+        "protocol-1-no-shape",
+        "wrong-rows",
+    ],
 )
-def test_invalid_remote_size_fails_the_request(monkeypatch, size_fields):
-    """Invalid remote sizes fail the request without raising in the scheduler."""
+def test_invalid_announcement_fails_the_request(monkeypatch, changes, missing):
+    """An unusable announcement fails the request without starting a read."""
     s = _consumer_sched(monkeypatch)
-    announced = {"peer_host": "h", "peer_port": 1, **size_fields}
+    announced = {**_params("h1", 1)["h1"], **changes}
+    if missing is not None:
+        del announced[missing]
     req = _Request([_Feature("h1", 1)], params={"h1": announced})
     assert s.ensure_cache_available(req, 0) is False
     assert s.take_unavailable_requests() == {"r1"}
@@ -347,7 +362,7 @@ def test_invalid_remote_size_fails_the_request(monkeypatch, size_fields):
 def test_deferral_budget_is_per_request(monkeypatch):
     """Shared hashes have independent wait budgets and cancellation cleanup."""
     s = _consumer_sched(monkeypatch)
-    monkeypatch.setattr(s._cache, "alloc", lambda key, n: None)
+    monkeypatch.setattr(s._cache, "alloc", lambda key, n, shape=None: None)
     params = _params("h1", 1)
     old = _Request([_Feature("h1", 1)], params=params, req_id="old")
     new = _Request([_Feature("h1", 1)], params=params, req_id="new")
@@ -388,9 +403,9 @@ def test_pending_local_save_does_not_reallocate(monkeypatch):
     real_alloc = s._cache.alloc
     calls: list[str] = []
 
-    def _spy_alloc(key, n):
+    def _spy_alloc(key, n, shape=None):
         calls.append(key)
-        return real_alloc(key, n)
+        return real_alloc(key, n, shape)
 
     monkeypatch.setattr(s._cache, "alloc", _spy_alloc)
     # Admission waits for the local save without allocating another entry.
@@ -408,9 +423,9 @@ def test_already_computed_feature_admits_without_transfer(monkeypatch):
     calls: list[str] = []
     real_alloc = s._cache.alloc
 
-    def _spy_alloc(key, n):
+    def _spy_alloc(key, n, shape=None):
         calls.append(key)
-        return real_alloc(key, n)
+        return real_alloc(key, n, shape)
 
     monkeypatch.setattr(s._cache, "alloc", _spy_alloc)
     # Feature spans [0, 4); with num_computed_tokens=4 it is fully computed.
@@ -442,7 +457,7 @@ def test_in_flight_hash_defers_without_second_transfer(monkeypatch):
     s = _consumer_sched(monkeypatch)
     started: list[str] = []
 
-    def _spy_start_xfer(mm_hash, info, size):
+    def _spy_start_xfer(mm_hash, info, n_blocks, shape):
         started.append(mm_hash)
         return True
 

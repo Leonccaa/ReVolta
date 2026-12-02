@@ -12,8 +12,14 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import (
 
 
 def test_xferreq_roundtrip():
-    req = XferReq(mm_hash="h1", compatibility_hash="c1", session_id="s1")
+    req = XferReq(
+        mm_hash="h1",
+        compatibility_hash="c1",
+        session_id="s1",
+        connector_version=EC_CONNECTOR_VERSION,
+    )
     data = msgspec.msgpack.encode(req)
+    assert msgspec.msgpack.decode(data)["connector_version"] == 2
     out = msgspec.msgpack.decode(data, type=XferReq)
     assert out.mm_hash == "h1"
     assert out.compatibility_hash == "c1"

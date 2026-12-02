@@ -16,11 +16,13 @@ import torch
 from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
     ECCPUConnectorMetadata,
     ECCPUWorkerMetadata,
-    _get_encoder_cache_hidden_dim,
     create_ec_shared_region,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.embedding_cache import (
     EmbeddingCache,
+)
+from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
+    get_encoder_output_width,
 )
 from vllm.logger import init_logger
 
@@ -46,6 +48,7 @@ class ECCPUScheduler:
     """Scheduler delegate for the ECCPUConnector."""
 
     def __init__(self, vllm_config: "VllmConfig") -> None:
+        self._vllm_config = vllm_config
         self._encoder_cache_query: Callable[[Request, int], int | None] | None = None
         ec_config = vllm_config.ec_transfer_config
         assert ec_config is not None
@@ -59,8 +62,8 @@ class ECCPUScheduler:
         # mm_hash → block IDs allocated this step for GPU→mmap saves.
         self._pending_saves: dict[str, list[int]] = {}
         self._republish_candidates: dict[Request, list[int]] = {}
-        # mm_hash → (transfer_id, block IDs) to load from mmap→GPU this step.
-        self._pending_loads: dict[str, tuple[int, list[int]]] = {}
+        # mm_hash → (transfer_id, block IDs, shape) to load from mmap→GPU.
+        self._pending_loads: dict[str, tuple[int, list[int], tuple[int, int]]] = {}
 
         # Dispatched loads awaiting completion reports, keyed by transfer id:
         # transfer_id → (mm_hash, reports still outstanding). The pin taken at
@@ -110,11 +113,9 @@ class ECCPUScheduler:
         self._requires_remote = False
         self._peer_host: str | None = None
         self._peer_port: int | None = None
-        # Model shape for size checks + compat hash; only set by
-        # _setup_nixl (the gate-off path never touches model_config).
-        self._dtype: torch.dtype | None = None
-        self._hidden_dim: int = 0
-        self._element_size: int = 0
+        dtype = vllm_config.model_config.dtype
+        assert isinstance(dtype, torch.dtype)
+        self._dtype = dtype
         self._ack_timeout_s: float = 0.0
         if self._nixl_enabled:
             try:
@@ -157,9 +158,6 @@ class ECCPUScheduler:
             and vllm_config.model_config.architecture
             == "Qwen4ExpForConditionalGeneration"
         )
-        self._dtype = vllm_config.model_config.dtype
-        self._hidden_dim = _get_encoder_cache_hidden_dim(vllm_config)
-        self._element_size = torch.empty(0, dtype=self._dtype).element_size()
         # Producer scheduler steps can delay the reply to an XferReq.
         self._ack_timeout_s = float(
             self._ec_config.get_from_extra_config(
@@ -248,14 +246,22 @@ class ECCPUScheduler:
                 pos = feature.mm_position
                 if pos.offset + pos.length <= num_computed_tokens:
                     continue
-                if pos.length > self._region.num_blocks:
+                try:
+                    blocks = self._num_blocks(self._producer_shape(feature))
+                except ValueError as error:
+                    self._unrecoverable.add(request.request_id)
+                    logger.error(
+                        "EC producer: request %s: %s", request.request_id, error
+                    )
+                    return False
+                if blocks > self._region.num_blocks:
                     self._unrecoverable.add(request.request_id)
                     logger.error(
                         "EC producer: request %s mm_hash=%s needs %d CPU blocks, "
                         "but the region holds %d",
                         request.request_id,
                         feature.identifier,
-                        pos.length,
+                        blocks,
                         self._region.num_blocks,
                     )
                     return False
@@ -310,22 +316,31 @@ class ECCPUScheduler:
         for input_id, feature in enumerate(request.mm_features):
             mm_hash = feature.identifier
             pos = feature.mm_position
+            remote = self._remote_announcement(
+                request.ec_transfer_params or {}, mm_hash
+            )
             if (
                 mm_hash in counted
                 or pos.offset + pos.length <= num_computed_tokens
-                or not (
-                    self._requires_remote
-                    or self._remote_announcement(
-                        request.ec_transfer_params or {}, mm_hash
-                    )
-                    is not None
-                )
+                or not (self._requires_remote or remote is not None)
                 or self._has_runner_hit(request, input_id)
             ):
                 continue
             counted.add(mm_hash)
-            if pos.length <= remaining:
-                remaining -= pos.length
+            entry = self._cache.get(mm_hash)
+            if entry is not None:
+                blocks = len(entry.block_ids)
+            elif remote is not None:
+                try:
+                    _, blocks = self._remote_load_spec(remote, pos.get_num_embeds())
+                except _RemoteUnavailable as error:
+                    if not self._fail_or_fallback(request, feature, str(error)):
+                        return False
+                    continue
+            else:
+                continue  # Admission handles a missing producer address.
+            if blocks <= remaining:
+                remaining -= blocks
             elif not self._fail_or_fallback(
                 request, feature, "the remaining encodings exceed the CPU cache size"
             ):
@@ -368,7 +383,6 @@ class ECCPUScheduler:
             return False
         try:
             peer = (remote["peer_host"], int(remote["peer_port"]))
-            size = int(remote["size_bytes"])
         except (KeyError, TypeError, ValueError) as error:
             raise _RemoteUnavailable("the announced size was unusable") from error
         tombstone = (peer, mm_hash)
@@ -378,20 +392,12 @@ class ECCPUScheduler:
         if entry is not None:
             # A quarantined read or a pending local save still owns the blocks.
             return False
-        if pos.length > self._region.num_blocks:
+        shape, blocks = self._remote_load_spec(remote, pos.get_num_embeds())
+        if blocks > self._region.num_blocks:
             raise _RemoteUnavailable("the encoding exceeds the CPU cache size")
-        expected = pos.length * self._hidden_dim * self._element_size
-        if size != expected:
-            logger.warning(
-                "EC consumer: size mismatch mm_hash=%s announced=%d expected=%d",
-                mm_hash,
-                size,
-                expected,
-            )
-            raise _RemoteUnavailable("the announced size was wrong")
 
         try:
-            started = self._start_xfer(mm_hash, remote, expected)
+            started = self._start_xfer(mm_hash, remote, blocks, shape)
         except Exception as error:
             logger.exception(
                 "EC consumer: failed to start NIXL xfer mm_hash=%s", mm_hash
@@ -443,22 +449,23 @@ class ECCPUScheduler:
         return failed
 
     def _start_xfer(
-        self, mm_hash: str, info: "dict[str, Any]", size_bytes: int
+        self,
+        mm_hash: str,
+        info: "dict[str, Any]",
+        n_blocks: int,
+        shape: tuple[int, int],
     ) -> bool:
         """Allocate a not-ready cache entry and start a NIXL READ into it.
 
         Returns True if the transfer was started. Returns False when the
         cache cannot accommodate the encoding; admission will retry it.
         """
-        from math import ceil
-
         from vllm.distributed.ec_transfer.ec_connector.cpu.session import (
             ConsumerSession,
         )
 
         addr = (info["peer_host"], int(info["peer_port"]))
-        n_blocks = max(1, ceil(size_bytes / self._region.block_size_bytes))
-        entry = self._cache.alloc(mm_hash, n_blocks)
+        entry = self._cache.alloc(mm_hash, n_blocks, shape)
         if entry is None:
             logger.debug(
                 "EC consumer: cache full for mm_hash=%s (%d blocks); deferring",
@@ -573,10 +580,44 @@ class ECCPUScheduler:
         """
         self._step_completed.clear()
 
+    def _num_blocks(self, shape: tuple[int, ...]) -> int:
+        size_bytes = shape[0] * shape[1] * self._dtype.itemsize
+        block_size = self._region.block_size_bytes
+        return (size_bytes + block_size - 1) // block_size
+
+    def _producer_shape(self, feature: "MultiModalFeatureSpec") -> tuple[int, int]:
+        return (
+            feature.mm_position.get_num_embeds(),
+            get_encoder_output_width(self._vllm_config, feature.modality),
+        )
+
+    def _remote_load_spec(
+        self, remote: dict[str, Any], num_embeds: int
+    ) -> tuple[tuple[int, int], int]:
+        try:
+            size = int(remote["size_bytes"])
+            shape = tuple(int(dim) for dim in remote["shape"])
+        except (KeyError, TypeError, ValueError) as error:
+            raise _RemoteUnavailable(
+                "the announced size or shape was unusable"
+            ) from error
+        # The width comes from the producer; the local placeholder fixes the rows.
+        if len(shape) != 2 or shape[0] != num_embeds:
+            raise _RemoteUnavailable(
+                f"the announced shape {shape} needs {num_embeds} rows"
+            )
+        blocks = self._num_blocks(shape)
+        if size != blocks * self._region.block_size_bytes:
+            raise _RemoteUnavailable(
+                f"the announced size {size} disagrees with {shape}"
+            )
+        return (shape[0], shape[1]), blocks
+
     def _prepare_save(self, feature: "MultiModalFeatureSpec") -> None:
         mm_hash = feature.identifier
         if self._is_producer and self._cache.get(mm_hash) is None:
-            entry = self._cache.alloc(mm_hash, feature.mm_position.length)
+            shape = self._producer_shape(feature)
+            entry = self._cache.alloc(mm_hash, self._num_blocks(shape), shape)
             if entry is not None:
                 self._pending_saves[mm_hash] = list(entry.block_ids)
 
@@ -587,10 +628,15 @@ class ECCPUScheduler:
         if self._is_consumer and mm_hash not in self._pending_loads:
             entry = self._cache.get(mm_hash)
             if entry is not None and entry.ready:
+                assert entry.shape is not None
                 self._cache.pin(mm_hash)
                 transfer_id = self._next_transfer_id
                 self._next_transfer_id += 1
-                self._pending_loads[mm_hash] = (transfer_id, list(entry.block_ids))
+                self._pending_loads[mm_hash] = (
+                    transfer_id,
+                    list(entry.block_ids),
+                    entry.shape,
+                )
                 self._load_acks[transfer_id] = (mm_hash, self._expected_load_reports)
 
     def _prepare_republishes(self, scheduler_output: "SchedulerOutput") -> None:
@@ -711,13 +757,13 @@ class ECCPUScheduler:
             # A read arriving before the save lands is NACKed NACK_NOT_READY,
             # which the consumer retries on a later step rather than treating
             # as a miss.
-            size_bytes = (
-                feature.mm_position.length * self._hidden_dim * self._element_size
-            )
+            assert entry.shape is not None
+            size_bytes = len(entry.block_ids) * self._region.block_size_bytes
             items[mm_hash] = dict(
                 peer_host=self._peer_host,
                 peer_port=self._peer_port,
                 size_bytes=size_bytes,
+                shape=list(entry.shape),
             )
         logger.debug(
             "EC producer: announcing NIXL-readable encodings req_id=%s items=%s",

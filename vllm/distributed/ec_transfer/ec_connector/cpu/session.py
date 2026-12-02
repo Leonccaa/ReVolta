@@ -490,6 +490,7 @@ class ConsumerSession:
                     mm_hash=mm_hash,
                     compatibility_hash=self._compat_hash,
                     session_id=self._session_id,
+                    connector_version=EC_CONNECTOR_VERSION,
                 )
             )
         )

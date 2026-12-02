@@ -26,6 +26,10 @@ remaining items in an admitted request that are missing from its runner cache,
 even with chunked prefill. Requests that cannot fit fail without repeatedly
 fetching and evicting the same encodings.
 
+Each CPU cache block holds one language-model input embedding vector. Entries
+use enough blocks for the encoder output width measured at startup, including
+DeepStack features. NIXL producers and consumers must both use EC protocol 2.
+
 ## Known limitations
 
 NIXL transfer with `ECCPUConnector` is experimental.

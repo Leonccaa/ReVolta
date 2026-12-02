@@ -9,6 +9,7 @@ import msgspec
 import pytest
 
 from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import (
+    EC_CONNECTOR_VERSION,
     XferAck,
     XferReq,
     XferStatus,
@@ -94,7 +95,10 @@ def test_producer_xfer_expired_after_deadline():
 
 def _xfer_req(mm_hash: str = "h1", session_id: str = "sess-1") -> XferReq:
     return XferReq(
-        mm_hash=mm_hash, compatibility_hash="hash-abc", session_id=session_id
+        mm_hash=mm_hash,
+        compatibility_hash="hash-abc",
+        session_id=session_id,
+        connector_version=EC_CONNECTOR_VERSION,
     )
 
 
@@ -149,10 +153,12 @@ def test_producer_session_grant_nacks_version_mismatch():
         mm_hash="h1",
         compatibility_hash="hash-abc",
         session_id="sess-1",
-        connector_version=-1,
+        connector_version=1,
     )
-
-    ack = s._grant_or_nack(req)
+    # The old sender omitted the version when serializing its default.
+    wire = msgspec.msgpack.encode(req)
+    assert "connector_version" not in msgspec.msgpack.decode(wire)
+    ack = s._grant_or_nack(msgspec.msgpack.decode(wire, type=XferReq))
 
     assert ack.status == XferStatus.NACK_VERSION
     entry = cache.get("h1")
@@ -164,7 +170,12 @@ def test_producer_session_grant_nacks_compat_hash_mismatch():
     cache.alloc("h1", 2)
     cache.mark_ready("h1")
     s = _make_producer_session(cache)
-    req = XferReq(mm_hash="h1", compatibility_hash="wrong-hash", session_id="sess-1")
+    req = XferReq(
+        mm_hash="h1",
+        compatibility_hash="wrong-hash",
+        session_id="sess-1",
+        connector_version=EC_CONNECTOR_VERSION,
+    )
 
     ack = s._grant_or_nack(req)
 
@@ -443,6 +454,7 @@ def test_consumer_session_start_xfer_sends_req_with_session_id():
     req = msgspec.msgpack.decode(raw, type=XferReq)
     assert req.mm_hash == "h1"
     assert req.session_id == s._session_id
+    assert req.connector_version == EC_CONNECTOR_VERSION
 
 
 def test_consumer_session_poll_done_goes_to_completed():

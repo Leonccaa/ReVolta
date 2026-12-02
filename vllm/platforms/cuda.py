@@ -487,23 +487,18 @@ class CudaPlatformBase(Platform):
 
         cc = cls.get_device_capability()
         if cc is not None and not (cc.major == 7 and cc.minor in (0, 2)):
-            # The FA2 library of a V100 build has sm_70 machine code only;
-            # on any other card FLASH_ATTN is slow there (about 2x slower
-            # than TORCH_SDPA measured on sm_86 and sm_120).
-            try:
-                from vllm.vllm_flash_attn.flash_attn_interface import (
-                    fa2_library_is_sm70_only,
-                )
+            # FA2 may have no library for this card, or only the sm_70 fork
+            # (about 2x slower than TORCH_SDPA measured on sm_86 and sm_120).
+            from vllm.vllm_flash_attn.flash_attn_interface import (
+                fa2_unusable_for_vit,
+            )
 
-                sm70_only = fa2_library_is_sm70_only()
-            except ImportError:
-                sm70_only = False
-            if sm70_only:
+            if fa2_unusable_for_vit():
                 logger.info_once(
                     "Using TORCH_SDPA for vit attention: the installed "
-                    "flash-attn library is built for SM70 only and this GPU "
-                    "is compute capability %d.%d. Pass "
-                    "--mm-encoder-attn-backend to choose another backend.",
+                    "flash-attn library does not suit this GPU (compute "
+                    "capability %d.%d). Pass --mm-encoder-attn-backend to "
+                    "choose another backend.",
                     cc.major,
                     cc.minor,
                 )

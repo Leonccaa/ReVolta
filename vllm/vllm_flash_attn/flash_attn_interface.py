@@ -88,11 +88,14 @@ def ensure_fa2_library_loaded() -> None:
 _FA2_SM70_FORK_OP = "sm70_d256_splitd_n32_dense_fwd"
 
 
-def fa2_library_is_sm70_only() -> bool:
-    """Whether the FA2 library for the current device is the SM70-only fork.
+def fa2_unusable_for_vit() -> bool:
+    """Whether FA2 is a poor choice for ViT attention on the current device.
 
-    Raises ImportError when no FA2 library is installed for this device.
+    True when no FA2 library is installed for this GPU, or when the library
+    is the SM70-only fork.
     """
+    if not _is_fa2_supported()[0]:
+        return True
     ensure_fa2_library_loaded()
     return hasattr(torch.ops._vllm_fa2_C, _FA2_SM70_FORK_OP)
 

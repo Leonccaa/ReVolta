@@ -18,7 +18,6 @@ from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm.v1.kv_cache_interface import CircularBufferSpec, MLAAttentionSpec
 from vllm.v1.worker.workspace import current_workspace_manager
 
-from . import index_recall
 from .cache import FlashCache, FlashMetadata, QuerySpan, decode_query_len
 from .dcp import select_history
 from .decode import gather_decode_group, store_decode_group, store_ring_keys
@@ -133,10 +132,6 @@ class FlashCompressedIndexer(nn.Module):
             self.dim, self.dim, bias=False, dtype=torch.float32
         )
         self.key_norm = nn.RMSNorm(self.dim, eps=self.eps, dtype=torch.float32)
-        self.recall = None
-        if index_recall.RECALL_DIR:
-            layer = int(prefix.split("layers.")[1].split(".")[0])
-            self.recall = index_recall.RecallStats(layer, self.history, self.dcp_rank)
         self.intra_group_ape = nn.Parameter(
             torch.empty(self.ratio, self.dim, dtype=torch.float32)
         )
@@ -240,7 +235,7 @@ class FlashCompressedIndexer(nn.Module):
         )
         group_cos, group_sin = rotary_phases(group_positions, inv_freq)
         store_decode_group[(rows,)](
-            index_recall.maybe_fakequant(self._rotate(pooled, group_cos, group_sin)),
+            self._rotate(pooled, group_cos, group_sin),
             metadata.seq_lens,
             slots,
             table,
@@ -324,47 +319,7 @@ class FlashCompressedIndexer(nn.Module):
             )
             selected = workspace.sorted_groups[:rows]
             torch.sort(topk_groups, out=(selected, workspace.sort_order[:rows]))
-        if self.recall is not None:
-            self._record_decode(query, weights, metadata, slots, selected)
         return selected
-
-    def _local_keys(self, table: torch.Tensor, count: int) -> torch.Tensor:
-        pool = self.k_cache.kv_cache
-        page = pool.shape[1]
-        pages_per_block = self.k_cache.spec.storage_block_size // page
-        g = torch.arange(count, device=pool.device)
-        rows = pool[pool_page_ids(g, table, page, pages_per_block), g % page]
-        return decode_index_keys(rows).half()
-
-    def _record_decode(self, query, weights, metadata, slots, selected) -> None:
-        """Evaluation only (eager): compare 8-bit key selections on a sample."""
-        assert self.recall is not None
-        if torch.cuda.is_current_stream_capturing():
-            return
-        self.recall.calls += 1
-        if self.recall.calls % index_recall.DECODE_STRIDE:
-            return
-        rows = query.shape[0]
-        lengths = metadata.seq_lens[:rows].tolist()
-        live = (slots[:rows] >= 0).tolist()
-        for row in range(rows):
-            if not live[row] or lengths[row] <= self.width:
-                continue
-            upper = (lengths[row] - 1) // self.ratio
-            count = (upper + self.dcp_world - 1 - self.dcp_rank) // self.dcp_world
-            index_recall.record_row(
-                self.recall,
-                "decode",
-                query[row],
-                weights[row],
-                lengths[row] - 1,
-                self._local_keys(metadata.block_table[row], count),
-                self.dcp_world,
-                self.dcp_rank,
-                self.dcp_group,
-                engine=selected[row],
-            )
-        self.recall.flush()
 
     def profile(self, q: torch.Tensor) -> None:
         if self.max_model_len <= self.width:
@@ -435,8 +390,7 @@ class FlashCompressedIndexer(nn.Module):
             cos, sin = rotary_phases(group_pos, inv_freq)
             pages = pool_page_ids(groups, table, page, pages_per_block)
             pool[pages, groups % page] = encode_index_keys(
-                index_recall.maybe_fakequant(self._rotate(pooled, cos, sin)),
-                pool.dtype,
+                self._rotate(pooled, cos, sin), pool.dtype
             )
         # Keep the last `ring` raw keys, including members of groups closed in
         # this span: a rejected verify tail can reopen one of them.
@@ -533,34 +487,3 @@ class FlashCompressedIndexer(nn.Module):
                     tokens = select_tokens(logits, logical, self.ratio, self.history)
                 del logits
                 output[full_end + start : full_end + start + q.shape[0]] = tokens
-                if self.recall is not None:
-                    self._record_prefill(q, w, logical, table)
-
-    def _record_prefill(self, q, w, logical, table) -> None:
-        """Evaluation only: sample a few rows of one prefill chunk."""
-        assert self.recall is not None
-        n = q.shape[0]
-        picks = sorted(
-            {
-                n - 1 - i * n // index_recall.PREFILL_ROWS
-                for i in range(min(n, index_recall.PREFILL_ROWS))
-            }
-        )
-        for i in picks:
-            position = int(logical[i])
-            upper = position // self.ratio
-            if position < self.width:
-                continue
-            count = (upper + self.dcp_world - 1 - self.dcp_rank) // self.dcp_world
-            index_recall.record_row(
-                self.recall,
-                "prefill",
-                q[i],
-                w[i],
-                position,
-                self._local_keys(table, count),
-                self.dcp_world,
-                self.dcp_rank,
-                self.dcp_group,
-            )
-        self.recall.flush()

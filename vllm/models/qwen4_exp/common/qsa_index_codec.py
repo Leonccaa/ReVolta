@@ -17,7 +17,11 @@ def encode_qsa_index_int8(keys: torch.Tensor) -> torch.Tensor:
     scale = values.abs().amax(dim=-1, keepdim=True) / 127
     scale = torch.where(scale == 0, 1.0, scale)
     codes = (values / scale).round().clamp(-127, 127).to(torch.int8)
-    return torch.cat((codes, scale.view(torch.int8)), dim=-1)
+    # The size-1 scale dim can carry stride 0, which a dtype view rejects and
+    # .contiguous() keeps; copy the scales to a dense 1-D buffer first.
+    flat = scale.reshape(-1).clone(memory_format=torch.contiguous_format)
+    scale_bytes = flat.view(torch.int8).view(*scale.shape[:-1], 4)
+    return torch.cat((codes, scale_bytes), dim=-1)
 
 
 def decode_qsa_index_int8(rows: torch.Tensor) -> torch.Tensor:

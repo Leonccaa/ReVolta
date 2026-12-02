@@ -151,9 +151,15 @@ def make_hy4_scheduler(
     async_scheduling=False,
     speculative_tokens=None,
     latest_only=True,
+    host=True,
 ):
     specs, _ = hy4_groups(
-        config, monkeypatch, 4, "int8_ds_mla", speculative_tokens or 0
+        config,
+        monkeypatch,
+        4,
+        "int8_ds_mla",
+        speculative_tokens or 0,
+        prefix="language_model.model",
     )
     hf_text_config = config.model_config.hf_text_config
     base = create_scheduler(
@@ -174,26 +180,28 @@ def make_hy4_scheduler(
         config.speculative_config.method = "dfly2"
     config.cache_config.block_size = 256
     config.cache_config.enable_prefix_caching = True
-    config.kernel_config.long_context_kv = LongContextKVConfig(
-        enabled=True,
-        host_pool_tokens=64 * 256,
-        latest_only=latest_only,
-        prefill_gather="passes",
-        staged_writethrough=False,
-    )
-    config.kv_transfer_config = KVTransferConfig(
-        kv_connector="OffloadingConnector",
-        kv_role="kv_both",
-        kv_connector_extra_config={
-            "cpu.draft_offload": "window",
-            "offload_prompt_only": False,
-        },
-    )
+    if host:
+        config.kernel_config.long_context_kv = LongContextKVConfig(
+            enabled=True,
+            host_pool_tokens=64 * 256,
+            latest_only=latest_only,
+            prefill_gather="passes",
+            staged_writethrough=False,
+        )
+        config.kv_transfer_config = KVTransferConfig(
+            kv_connector="OffloadingConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "cpu.draft_offload": "window",
+                "offload_prompt_only": False,
+            },
+        )
     (worker,) = get_kv_cache_configs(config, [specs], [GiB])
     cache = generate_scheduler_kv_cache_config([worker])
     config.cache_config.num_gpu_blocks = cache.num_blocks
     block, hash_block = resolve_kv_cache_block_sizes(cache, config)
-    assert cache.long_context_plan.geometry.block_tokens == 256
+    if host:
+        assert cache.long_context_plan.geometry.block_tokens == 256
     cls = AsyncScheduler if async_scheduling else Scheduler
     scheduler = cls(
         vllm_config=config,
@@ -208,11 +216,13 @@ def make_hy4_scheduler(
         if isinstance(group.kv_cache_spec, SlidingWindowMLASpec)
     }
     assert sum(len(group.layer_names) for group in windows.values()) == 30
-    connector = scheduler.connector.connector_scheduler
-    configured = {
-        g.group_idx: g.draft_window_tokens for g in connector.config.kv_group_configs
-    }
-    assert configured == {i: 512 for i in windows}
+    if host:
+        connector = scheduler.connector.connector_scheduler
+        configured = {
+            g.group_idx: g.draft_window_tokens
+            for g in connector.config.kv_group_configs
+        }
+        assert configured == {i: 512 for i in windows}
     return scheduler, hash_block
 
 

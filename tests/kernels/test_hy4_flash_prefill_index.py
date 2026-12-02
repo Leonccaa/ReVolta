@@ -37,7 +37,8 @@ def should_do_global_cleanup_after_test() -> bool:
     ],
 )
 @pytest.mark.parametrize("world", [1, 4])
-def test_prefill_scores_match_paged(monkeypatch, device, world):
+@pytest.mark.parametrize("int8", [False, True])
+def test_prefill_scores_match_paged(monkeypatch, device, world, int8):
     rng = torch.Generator().manual_seed(41)
     rows, heads, dim = 7, 16, 128
     first, ratio, page, pages_per_block = 2303, 4, 64, 2
@@ -66,13 +67,15 @@ def test_prefill_scores_match_paged(monkeypatch, device, world):
         pool = torch.randn(
             num_blocks * pages_per_block, page + 1, dim, generator=rng
         ).half()
+        if int8:
+            pool = kernels.encode_index_keys(pool, torch.int8)
         table = torch.randperm(num_blocks, generator=rng, dtype=torch.int32)
         g = torch.arange(local_groups)
         page_ids = (
             table[g // (page * pages_per_block)] * pages_per_block
             + g // page % pages_per_block
         )
-        keys = pool[page_ids, g % page].float()
+        keys = kernels.decode_index_keys(pool[page_ids, g % page])
         expected = ((q.float() @ keys.T).relu() * weights[..., None]).sum(1)
         masked = (g * world + rank)[None, :] >= global_upper[:, None]
         expected.masked_fill_(masked, -torch.inf)
@@ -100,7 +103,7 @@ def test_prefill_scores_match_paged(monkeypatch, device, world):
     old_error = (old[valid] - ref).norm() / ref.norm()
     new_error = (new[valid] - ref).norm() / ref.norm()
     print(
-        f"{device=} {world=} relative L2 "
+        f"{device=} {world=} {int8=} relative L2 "
         f"old={old_error.item():.8g} new={new_error.item():.8g}"
     )
     # Both paths sum FP16 products in FP32; the bound only has to separate
@@ -121,3 +124,20 @@ def test_prefill_scores_match_paged(monkeypatch, device, world):
     assert (near_cutoff | ~changed).all()
     exact = (~changed.any(dim=1)).sum().item()
     print(f"top-511 exact rows={exact}/{rows} near-tie swaps={rows - exact}/{rows}")
+
+
+def test_index_key_codec_round_trip():
+    rng = torch.Generator().manual_seed(43)
+    keys = (torch.randn(257, 128, generator=rng) * 3).half()
+    keys[0] = 0
+    keys[1, :3] = torch.tensor([127, 2.5, -3.5])
+    keys[1, 3:] = 0
+    rows = kernels.encode_index_keys(keys, torch.int8)
+    assert rows.dtype == torch.int8 and rows.shape == (257, 132)
+    assert rows[1, :3].tolist() == [127, 2, -4]
+    assert rows[0, 128:].view(torch.float32).item() == 1.0
+    decoded = kernels.decode_index_keys(rows)
+    assert torch.equal(decoded[0], torch.zeros(128))
+    scale = keys.float().abs().amax(-1, keepdim=True) / 127
+    assert ((decoded - keys.float()).abs() <= scale / 2 + 1e-6).all()
+    assert torch.equal(kernels.encode_index_keys(keys, torch.float16), keys)

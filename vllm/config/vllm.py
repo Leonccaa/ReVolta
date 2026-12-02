@@ -80,6 +80,7 @@ DEFAULT_V2_MODEL_RUNNER_ARCHITECTURES = frozenset(
     {
         "Glm5NextForCausalLM",
         "Glm5NextForConditionalGeneration",
+        "HYV4FlashForCausalLM",
         "Qwen3ForCausalLM",
         "Qwen4ExpForCausalLM",
         "Qwen4ExpForConditionalGeneration",
@@ -1504,11 +1505,17 @@ class VllmConfig:
         is_mrv2_dflash = (
             self.speculative_config is not None and self.speculative_config.use_dflash()
         )
+        is_hy4_flash = "HYV4FlashForCausalLM" in architectures
         if use_v2_model_runner is not None:
             if is_qwen4_exp and not use_v2_model_runner:
                 raise ValueError(
                     "Qwen4Exp requires Model Runner V2 for its QSA ring cache "
                     "and rollback-safe PLE n-gram context."
+                )
+            if is_hy4_flash and not use_v2_model_runner:
+                raise ValueError(
+                    "Hy4 Flash requires Model Runner V2 for its Engram lookback "
+                    "tokens; unset VLLM_USE_V2_MODEL_RUNNER or set it to 1."
                 )
             if is_mrv2_dflash and not use_v2_model_runner:
                 raise ValueError(
@@ -1532,6 +1539,11 @@ class VllmConfig:
             else ["Triton (unavailable)"]
         )
         if unsupported:
+            if is_hy4_flash:
+                raise ValueError(
+                    "Hy4 Flash requires Model Runner V2, which does not yet "
+                    f"support: {', '.join(unsupported)}"
+                )
             if is_qwen4_exp:
                 from vllm.revolta_profile import (
                     all_visible_devices_sm70,
@@ -1589,6 +1601,11 @@ class VllmConfig:
         # inputs are implemented by Model Runner V2. Its quantized checkpoint
         # is therefore an explicit V2 route rather than a generic fallback.
         if any(arch.startswith("Qwen4ExpFor") for arch in architectures):
+            return True
+
+        # Hy4 Flash passes Engram lookback tokens through its V2 model state
+        # and is maintained on Model Runner V2 only, quantized or not.
+        if "HYV4FlashForCausalLM" in architectures:
             return True
 
         return not model_config.is_moe and not model_config.is_quantized
@@ -4098,6 +4115,7 @@ class VllmConfig:
                 "eagle3",
                 "mtp",
                 "dflash",
+                "dfly2",
             ):
                 unsupported.append(f"speculative method '{speculative_config.method}'")
 

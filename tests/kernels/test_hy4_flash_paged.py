@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from collections import Counter
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -14,6 +15,7 @@ from vllm.config import (
     VllmConfig,
     set_current_vllm_config,
 )
+from vllm.config.kernel import LongContextKVConfig
 from vllm.distributed import parallel_state
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
@@ -31,12 +33,14 @@ from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     generate_scheduler_kv_cache_config,
     get_kv_cache_config_from_groups,
+    get_kv_cache_configs,
     get_kv_cache_groups,
     get_max_concurrency_for_kv_cache_config,
     get_request_block_hasher,
     init_none_hash,
     resolve_kv_cache_block_sizes,
 )
+from vllm.v1.core.long_context_kv import HISTORY_SEGMENT, STATE_SEGMENT
 from vllm.v1.kv_cache_interface import CircularBufferSpec, SlidingWindowMLASpec
 from vllm.v1.request import Request
 from vllm.v1.worker.utils import compressed_kernel_block_size
@@ -442,20 +446,24 @@ def test_window_boundaries():
 
 
 @pytest.mark.parametrize(
-    "n_swa,cache_dtype,world",
+    "n_swa,cache_dtype,world,index_int8",
     [
-        (0, "auto", 1),
-        (30, "auto", 1),
-        (30, "fp8_ds_mla", 1),
-        (30, "auto", 2),
-        (30, "fp8_ds_mla", 4),
+        (0, "auto", 1, False),
+        (30, "auto", 1, False),
+        (30, "fp8_ds_mla", 1, False),
+        (30, "auto", 2, True),
+        (30, "fp8_ds_mla", 4, True),
+        (30, "int8_ds_mla", 4, False),
     ],
 )
-def test_scheduler_page_layout(vllm_config, monkeypatch, n_swa, cache_dtype, world):
+def test_scheduler_page_layout(
+    vllm_config, monkeypatch, n_swa, cache_dtype, world, index_int8
+):
     from vllm.v1.core.kv_cache_coordinator import HybridKVCacheCoordinator
 
     vllm_config.model_config = SimpleNamespace(max_model_len=8192)
     vllm_config.cache_config.cache_dtype = cache_dtype
+    vllm_config.kernel_config.qsa_index_int8 = index_int8
     vllm_config.cache_config.gpu_memory_utilization = 0.95
     vllm_config.parallel_config.tensor_parallel_size = 4
     vllm_config.parallel_config.decode_context_parallel_size = world
@@ -481,7 +489,7 @@ def test_scheduler_page_layout(vllm_config, monkeypatch, n_swa, cache_dtype, wor
     cache = get_kv_cache_config_from_groups(vllm_config, groups, int(2.9 * (1 << 30)))
     if n_swa == 30 and world == 1:
         tokens = int(8192 * get_max_concurrency_for_kv_cache_config(vllm_config, cache))
-        expected = (1126, 129918) if cache_dtype == "fp8_ds_mla" else (666, 76843)
+        expected = (1407, 174638) if cache_dtype == "fp8_ds_mla" else (833, 103392)
         assert (cache.num_blocks, tokens) == expected
         print(f"TP4 {cache_dtype}: {cache.num_blocks} pool blocks, {tokens} tokens")
     scheduler_cache = generate_scheduler_kv_cache_config([cache])
@@ -558,12 +566,211 @@ def test_scheduler_page_layout(vllm_config, monkeypatch, n_swa, cache_dtype, wor
                     assert page == 64 // world
             if isinstance(spec, CircularBufferSpec):
                 assert spec.dtype == torch.float32
-            elif cache_dtype == "fp8_ds_mla" and name.endswith(".attn"):
-                assert spec.dtype == torch.uint8
+            elif cache_dtype in ("fp8_ds_mla", "int8_ds_mla") and name.endswith(
+                ".attn"
+            ):
+                packed = {"fp8_ds_mla": torch.uint8, "int8_ds_mla": torch.int8}
+                assert spec.dtype == packed[cache_dtype]
                 assert shape[-1] == 656
                 assert spec.real_page_size_bytes == spec.block_size * 656
+            elif index_int8 and name.endswith(".k_cache"):
+                # INT8 IndexPool rows: 128 codes and one FP32 scale.
+                assert spec.dtype == torch.int8
+                assert shape[-1] == 132
             else:
                 assert spec.dtype == torch.float16
+
+
+@pytest.mark.parametrize("world", [1, 4])
+def test_dfly2_ring_keeps_hash_block_size(vllm_config, monkeypatch, world):
+    """The verify-block raw ring (16 rows for five drafts) must not change the
+    scheduler block size or reject an explicit 8-token prefix hash."""
+    vllm_config.model_config = SimpleNamespace(max_model_len=8192)
+    vllm_config.cache_config.cache_dtype = "fp8_ds_mla"
+    vllm_config.cache_config.enable_prefix_caching = True
+    vllm_config.cache_config.hash_block_size = 8
+    vllm_config.parallel_config.tensor_parallel_size = 4
+    vllm_config.parallel_config.decode_context_parallel_size = world
+    monkeypatch.setattr(
+        parallel_state, "_DCP", SimpleNamespace(world_size=world, rank_in_group=0)
+    )
+    monkeypatch.setattr(
+        vllm_config, "speculative_config", SimpleNamespace(num_speculative_tokens=5)
+    )
+    vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    vllm_config.scheduler_config.max_num_batched_tokens = 2048
+    vllm_config.scheduler_config.max_num_seqs = 4
+    cfg = text_config()
+    cfg.kv_lora_rank = 512
+    cfg.qk_rope_head_dim = cfg.swa_qk_rope_head_dim = 64
+    cfg.compressed_indexer_head_dim = 128
+    cfg.layer_types = ["indexed_attention"] * 2 + ["sliding_attention"] * 2
+    cfg.rope_for_layer = lambda i: {"rope_theta": 1e7 if i < 2 else 1e4}
+    for idx in range(4):
+        make_layer(vllm_config, cfg, idx, 1, monkeypatch, device="meta")
+    # The drafts only size the ring; the grouping below needs no drafter.
+    vllm_config.speculative_config = None
+    layers = vllm_config.compilation_config.static_forward_context
+    groups = get_kv_cache_groups(
+        vllm_config, {name: layer.spec for name, layer in layers.items()}
+    )
+    cache = get_kv_cache_config_from_groups(vllm_config, groups, 1 << 30)
+    scheduler_cache = generate_scheduler_kv_cache_config([cache])
+    assert resolve_kv_cache_block_sizes(scheduler_cache, vllm_config) == (256, 8)
+    rings = [layer.spec for layer in layers.values()]
+    assert any(
+        isinstance(spec, CircularBufferSpec) and spec.block_size == 16 for spec in rings
+    )
+
+
+def hy4_groups(vllm_config, monkeypatch, world, cache_dtype, drafts):
+    """KV cache groups of the full layer stack (12 DSA + 30 SWA layers)."""
+    vllm_config.model_config = SimpleNamespace(
+        max_model_len=131072,
+        original_max_model_len=131072,
+        get_num_attention_heads=lambda parallel: 16,
+    )
+    vllm_config.cache_config.cache_dtype = cache_dtype
+    vllm_config.parallel_config.tensor_parallel_size = 4
+    vllm_config.parallel_config.decode_context_parallel_size = world
+    monkeypatch.setattr(
+        parallel_state, "_DCP", SimpleNamespace(world_size=world, rank_in_group=0)
+    )
+    monkeypatch.setattr(
+        vllm_config,
+        "speculative_config",
+        SimpleNamespace(num_speculative_tokens=drafts) if drafts else None,
+    )
+    vllm_config.scheduler_config.disable_hybrid_kv_cache_manager = False
+    vllm_config.scheduler_config.max_num_batched_tokens = 2048
+    vllm_config.scheduler_config.max_num_seqs = 8
+    cfg = text_config()
+    cfg.kv_lora_rank = 512
+    cfg.qk_rope_head_dim = cfg.swa_qk_rope_head_dim = 64
+    cfg.compressed_indexer_head_dim = 128
+    cfg.layer_types = ["indexed_attention"] * 12 + ["sliding_attention"] * 30
+    cfg.rope_for_layer = lambda i: {"rope_theta": 1e7 if i < 12 else 1e4}
+    vllm_config.model_config.hf_text_config = cfg
+    for idx in range(42):
+        make_layer(vllm_config, cfg, idx, 1, monkeypatch, device="meta")
+    # The drafts only size the ring; the grouping below needs no drafter.
+    vllm_config.speculative_config = None
+    layers = vllm_config.compilation_config.static_forward_context
+    specs = {name: layer.spec for name, layer in layers.items()}
+    return specs, get_kv_cache_groups(vllm_config, specs)
+
+
+@pytest.mark.parametrize(
+    "world,cache_dtype,drafts,ring_in_state",
+    [
+        (4, "fp8_ds_mla", 5, True),
+        (4, "int8_ds_mla", 0, False),
+        (1, "fp8_ds_mla", 5, False),
+    ],
+)
+def test_long_context_state_segment(
+    vllm_config, monkeypatch, world, cache_dtype, drafts, ring_in_state
+):
+    """The long-context mode moves the sliding-window groups (and a ring too
+    large for its index page) into the state segment, so their pages are no
+    longer padded to the main K/V + index page."""
+    specs, groups = hy4_groups(vllm_config, monkeypatch, world, cache_dtype, drafts)
+    # The GPU-placement plan still sizes a hot pool for admission, so give it
+    # room; the real budget question belongs to the host placement.
+    budget = 12 << 30
+    unified = get_kv_cache_config_from_groups(vllm_config, groups, budget)
+    vllm_config.kernel_config.long_context_kv = LongContextKVConfig(
+        enabled=True, main_kv_placement="gpu", host_pool_gib=64.0
+    )
+    if drafts:
+        vllm_config.speculative_config = SimpleNamespace(
+            method="dfly2",
+            use_dflash=lambda: False,
+            use_dflash_family=lambda: False,
+            use_eagle=lambda: False,
+            uses_draft_model=lambda: False,
+            num_speculative_tokens=drafts,
+        )
+    (cache,) = get_kv_cache_configs(vllm_config, [specs], [budget])
+    plan = cache.long_context_plan
+    segments = cache.block_segments
+    assert plan is not None and segments is not None and plan.main_kv_on_gpu
+
+    def pages(group, ratio=None):
+        return {
+            s.page_size_bytes
+            for s in group.kv_cache_spec.kv_cache_specs.values()
+            if ratio is None or (s.compress_ratio > 1) == ratio
+        }
+
+    main, *swa, ring = cache.kv_cache_groups
+    (main_page,) = pages(main, ratio=False)
+    (index_page,) = pages(main, ratio=True)
+    (ring_page,) = pages(ring)
+    assert len(swa) == 3 and {len(g.layer_names) for g in swa} == {10}
+    assert all(pages(g) == {main_page} for g in swa)
+    # The ring shares its index page when it fits; the DCP4 DFly2 ring (16
+    # raw keys) does not, so it moves to the state segment.
+    assert (ring_page > index_page) == ring_in_state
+    assert list(segments.group_segments) == [HISTORY_SEGMENT] + [STATE_SEGMENT] * 3 + [
+        STATE_SEGMENT if ring_in_state else HISTORY_SEGMENT
+    ]
+
+    # A state block holds one unpadded page per sliding-window layer index
+    # (the three groups share each tensor); a moved ring shares those tensors
+    # when its page matches, else it gets its own.
+    if not ring_in_state:
+        state_block = 10 * main_page
+    elif ring_page == main_page:
+        state_block = 12 * main_page
+    else:
+        state_block = 10 * main_page + 12 * ring_page
+    assert plan.geometry.state_bytes_per_block == state_block
+    assert plan.history_bytes_per_block == 12 * (main_page + index_page)
+    # The unified pool pads every sliding-window block to the history page.
+    assert unified_block_bytes(unified) == plan.history_bytes_per_block
+    assert state_block < plan.history_bytes_per_block
+
+    # Every layer is in exactly one tensor, sized for its own segment.
+    owners = Counter(name for t in cache.kv_cache_tensors for name in t.shared_by)
+    assert set(owners) == set(specs) and set(owners.values()) == {1}
+    by_layer = {
+        name: (group_id, group.kv_cache_spec.kv_cache_specs[name])
+        for group_id, group in enumerate(cache.kv_cache_groups)
+        for name in group.layer_names
+    }
+    for tensor in cache.kv_cache_tensors:
+        for name in tensor.shared_by:
+            group_id, spec = by_layer[name]
+            assert tensor.num_blocks == cache.group_num_blocks(group_id)
+            assert tensor.size == spec.page_size_bytes * tensor.num_blocks
+
+
+def test_long_context_sliding_capacity_dcp4_fp8(vllm_config, monkeypatch):
+    specs, _ = hy4_groups(vllm_config, monkeypatch, 4, "fp8_ds_mla", 5)
+    vllm_config.scheduler_config.max_num_batched_tokens = 4096
+    vllm_config.scheduler_config.async_scheduling = False
+    vllm_config.kernel_config.long_context_kv = LongContextKVConfig(
+        enabled=True, main_kv_placement="gpu", host_pool_gib=64.0
+    )
+    vllm_config.speculative_config = SimpleNamespace(
+        method="dfly2",
+        use_dflash=lambda: False,
+        use_dflash_family=lambda: False,
+        use_eagle=lambda: False,
+        uses_draft_model=lambda: False,
+        num_speculative_tokens=5,
+    )
+    (cache,) = get_kv_cache_configs(vllm_config, [specs], [12 << 30])
+    plan = cache.long_context_plan
+    geo = plan.geometry
+    assert geo.state_blocks_per_request == 3 * 73 + 1
+    assert plan.state_blocks == 8 * (3 * 10 + 1) + 3 * (64 + 7) == 461
+    assert plan.max_concurrency(geo.max_model_len)["GPU state segment"] >= 8
+
+
+def unified_block_bytes(cache) -> int:
+    return sum(t.size for t in cache.kv_cache_tensors) // cache.num_blocks
 
 
 @torch.inference_mode()
@@ -805,7 +1012,7 @@ def test_decode_metadata_reuses_runner_buffers(vllm_config, world):
     not current_platform.is_cuda() or not torch.accelerator.is_available(),
     reason="CUDA required",
 )
-@pytest.mark.parametrize("cache_dtype", ["auto", "fp8_ds_mla"])
+@pytest.mark.parametrize("cache_dtype", ["auto", "fp8_ds_mla", "int8_ds_mla"])
 @torch.inference_mode()
 def test_cuda_decode_graph_replays_eager(
     vllm_config, monkeypatch, workspace_init, cache_dtype
@@ -815,7 +1022,7 @@ def test_cuda_decode_graph_replays_eager(
     vllm_config.cache_config.cache_dtype = cache_dtype
     prefixes: tuple[int, ...] = (2051, 512)
     requests: tuple[tuple[int, ...], ...] = ((0, 1), (1,))
-    if cache_dtype == "fp8_ds_mla":
+    if cache_dtype != "auto":
         config.kv_lora_rank = 512
         config.qk_rope_head_dim = config.swa_qk_rope_head_dim = 64
         config.compressed_indexer_head_dim = 128
@@ -1107,7 +1314,7 @@ def _check_cuda_hy4_dcp(rank, world, cache_dtype, device):
     reason="TP4 requires four CUDA GPUs",
 )
 @pytest.mark.parametrize("world", [2, 4])
-@pytest.mark.parametrize("cache_dtype", ["auto", "fp8_ds_mla"])
+@pytest.mark.parametrize("cache_dtype", ["auto", "fp8_ds_mla", "int8_ds_mla"])
 def test_cuda_hy4_dcp_matches_tp4_eager(world, cache_dtype, tmp_path):
     torch.multiprocessing.spawn(
         _cuda_hy4_dcp_worker,
@@ -1170,7 +1377,7 @@ def _check_cuda_hy4_dcp_graph(rank, world, cache_dtype, device):
     reason="TP4 requires four CUDA GPUs",
 )
 @pytest.mark.parametrize("world", [2, 4])
-@pytest.mark.parametrize("cache_dtype", ["auto", "fp8_ds_mla"])
+@pytest.mark.parametrize("cache_dtype", ["auto", "fp8_ds_mla", "int8_ds_mla"])
 def test_cuda_hy4_dcp_graph_replays_eager(world, cache_dtype, tmp_path):
     torch.multiprocessing.spawn(
         _cuda_hy4_dcp_worker,
@@ -1179,6 +1386,230 @@ def test_cuda_hy4_dcp_graph_replays_eager(world, cache_dtype, tmp_path):
             cache_dtype,
             (tmp_path / "rendezvous").as_uri(),
             _check_cuda_hy4_dcp_graph,
+        ),
+        nprocs=4,
+    )
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("accepted", [1, 2, 3, 4])
+def test_rejected_verify_tail_keeps_reopened_group(
+    vllm_config, hf_layers, monkeypatch, accepted
+):
+    """A verify block that closes a group and is then rejected must leave the
+    reopened group's earlier members in the raw ring."""
+    length = 21
+    drafts = 5
+    monkeypatch.setattr(
+        vllm_config, "speculative_config", SimpleNamespace(num_speculative_tokens=5)
+    )
+    model = make_layer(vllm_config, text_config(), 0, length, monkeypatch)
+    assert model.indexer.ring == 16
+    load_layer(model, hf_layers[0][0].state_dict())
+    rng = torch.Generator().manual_seed(46)
+    x, junk = torch.randn(2, length, 32, generator=rng).half().unbind()
+    pool = model.indexer.k_cache
+
+    def closed_groups(runner):
+        return pool.kv_cache[runner.tables[pool.prefix][0, 0], : length // 4]
+
+    clean = PagedLayer(model, vllm_config, length)
+    clean.step((x[:9], 0, 7))
+    expected = clean.step((x[9:], 9, 7))
+    expected_pool = closed_groups(clean).clone()
+
+    paged = PagedLayer(model, vllm_config, length)
+    paged.step((x[:9], 0, 7))
+    # Anchor at position 9 and drafts 10..14; the block closes group 2 (8..11).
+    # The first `accepted` rows are the true tokens, the rest are rejected.
+    resume = 9 + accepted
+    block = torch.cat((x[9:resume], junk[: drafts + 1 - accepted]))
+    paged.step((block, 9, 7))
+    result = paged.step((x[resume:], resume, 7))
+    assert_parity(result, expected[resume - 9 :])
+    torch.testing.assert_close(closed_groups(paged), expected_pool, atol=0, rtol=0)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or not torch.accelerator.is_available(),
+    reason="CUDA required",
+)
+@pytest.mark.parametrize("cache_dtype", ["auto", "fp8_ds_mla", "int8_ds_mla"])
+@pytest.mark.parametrize("idx", [0, 1])
+# 2051: the block's first row closes group 2048..2051 after the last draft
+# (2056) is already in the raw ring.
+@pytest.mark.parametrize("prefixes", [(2046, 509), (2051, 509)])
+@torch.inference_mode()
+def test_cuda_verify_block_matches_single_token_decodes(
+    vllm_config, monkeypatch, workspace_init, idx, cache_dtype, prefixes
+):
+    """A uniform verify block runs as decode rows: row j of a request matches a
+    single-token decode at that position and the eager prefill path. Projection
+    GEMMs see different row counts, so results agree to rounding."""
+    from vllm.v1.worker.workspace import lock_workspace
+
+    k = 6
+    monkeypatch.setattr(
+        vllm_config, "speculative_config", SimpleNamespace(num_speculative_tokens=k - 1)
+    )
+    config = text_config()
+    config.qk_rope_head_dim = config.swa_qk_rope_head_dim = 16
+    vllm_config.cache_config.cache_dtype = cache_dtype
+    if cache_dtype != "auto":
+        config.kv_lora_rank = 512
+        config.qk_rope_head_dim = config.swa_qk_rope_head_dim = 64
+        config.compressed_indexer_head_dim = 128
+        config.num_attention_heads = 8
+        config.swa_num_attention_heads = 16
+    vllm_config.model_config = SimpleNamespace(
+        max_model_len=2304, hf_text_config=config
+    )
+    device = torch.device("cuda")
+    torch.manual_seed(81)
+    model = make_layer(vllm_config, config, idx, 2 * 2304, monkeypatch, device=device)
+    for weight in model.parameters():
+        weight.normal_(std=0.15)
+    x = [torch.randn(p + k, config.hidden_size, device=device).half() for p in prefixes]
+
+    def run(split, decode=True):
+        spec = vllm_config.speculative_config
+        if not decode:
+            # Builders made without a verify length take the eager path.
+            vllm_config.speculative_config = None
+        paged = PagedLayer(model, vllm_config, 2304, requests=2)
+        paged.step(*((x[r][:p], 0, 0) for r, p in enumerate(prefixes)))
+        if split:
+            out = [
+                paged.step(
+                    *(
+                        (x[r][p + j : p + j + 1], p + j, 0)
+                        for r, p in enumerate(prefixes)
+                    )
+                )
+                for j in range(k)
+            ]
+            out = torch.stack(out, 1).flatten(0, 1)
+        else:
+            out = paged.step(*((x[r][p : p + k], p, 0) for r, p in enumerate(prefixes)))
+        caches = [owner.kv_cache.clone() for owner in paged.owners]
+        vllm_config.speculative_config = spec
+        return out, caches
+
+    # Reserve decode scratch the way a profile run does.
+    with set_forward_context(None, vllm_config):
+        model(
+            torch.zeros(k * 2, dtype=torch.int64, device=device),
+            torch.zeros(k * 2, config.hidden_size, device=device).half(),
+        )
+    lock_workspace()
+    block, block_caches = run(split=False)
+    single, single_caches = run(split=True)
+    eager, eager_caches = run(split=False, decode=False)
+    for expected, caches in ((single, single_caches), (eager, eager_caches)):
+        assert_parity(block, expected)
+        for actual, cache in zip(block_caches, caches):
+            if actual.dtype in (torch.uint8, torch.int8):
+                # Packed FP8 rows: compare the bytes that may differ by rounding.
+                assert (actual.int() - cache.int()).abs().le(1).float().mean() > 0.999
+            else:
+                torch.testing.assert_close(actual, cache, atol=2e-3, rtol=2e-3)
+
+
+def _check_cuda_hy4_dcp_verify(rank, world, cache_dtype, device):
+    from vllm.v1.worker.workspace import (
+        init_workspace_manager,
+        lock_workspace,
+        reset_workspace_manager,
+    )
+
+    k = 6
+    config = text_config()
+    config.num_attention_heads = 32
+    config.swa_num_attention_heads = 64
+    config.kv_lora_rank = 512
+    config.qk_rope_head_dim = config.swa_qk_rope_head_dim = 64
+    config.compressed_indexer_num_attention_heads = 16
+    config.compressed_indexer_head_dim = 128
+    vc = VllmConfig(device_config=DeviceConfig(device=device))
+    vc.parallel_config.decode_context_parallel_size = world
+    vc.model_config = SimpleNamespace(max_model_len=2304, hf_text_config=config)
+    vc.cache_config.cache_dtype = cache_dtype
+    vc.scheduler_config.max_num_seqs = 4
+    vc.speculative_config = SimpleNamespace(num_speculative_tokens=k - 1)
+    prefixes = (2046, 509)
+    for idx in range(2):
+        torch.manual_seed(83 + idx)
+        with (
+            set_current_vllm_config(vc),
+            set_default_torch_dtype(torch.float16),
+            device,
+        ):
+            indices = torch.empty(2 * 2304, 2048, dtype=torch.int32)
+            layer = HYV4FlashAttention(
+                vc, config, idx, indices, f"model.layers.{idx}.self_attn"
+            )
+            # A sharded layer decodes with the unsharded window-layer slots.
+            swa = (
+                HYV4FlashAttention(vc, config, 1, indices, "model.layers.1.self_attn")
+                if layer.dcp_group is not None
+                else None
+            )
+            for weight in layer.parameters():
+                weight.normal_(std=0.15)
+            x = [
+                torch.randn(p + k, config.hidden_size, device=device).half()
+                for p in prefixes
+            ]
+        with torch.inference_mode():
+            with set_forward_context(None, vc):
+                layer(
+                    torch.zeros(2 * k, dtype=torch.int64, device=device),
+                    torch.zeros(2 * k, config.hidden_size, device=device).half(),
+                )
+
+            def run(split, layer=layer, swa=swa, x=x):
+                with set_current_vllm_config(vc), device:
+                    paged = PagedLayer(layer, vc, 2304, requests=2, swa=swa)
+                paged.step(*((x[r][:p], 0, 0) for r, p in enumerate(prefixes)))
+                # The prefill sizes the DCP all-to-all scratch; decode must fit.
+                lock_workspace()
+                if not split:
+                    return paged.step(
+                        *((x[r][p : p + k], p, 0) for r, p in enumerate(prefixes))
+                    )
+                out = [
+                    paged.step(
+                        *(
+                            (x[r][p + j : p + j + 1], p + j, 0)
+                            for r, p in enumerate(prefixes)
+                        )
+                    )
+                    for j in range(k)
+                ]
+                return torch.stack(out, 1).flatten(0, 1)
+
+            assert_parity(run(split=False), run(split=True))
+        # Each layer reserves and locks its own decode scratch.
+        reset_workspace_manager()
+        init_workspace_manager(device)
+
+
+@pytest.mark.skipif(
+    not current_platform.is_cuda() or torch.accelerator.device_count() < 4,
+    reason="TP4 requires four CUDA GPUs",
+)
+@pytest.mark.parametrize("world", [2, 4])
+@pytest.mark.parametrize("cache_dtype", ["auto", "fp8_ds_mla", "int8_ds_mla"])
+def test_cuda_hy4_dcp_verify_block_matches_single_token_decodes(
+    world, cache_dtype, tmp_path
+):
+    torch.multiprocessing.spawn(
+        _cuda_hy4_dcp_worker,
+        args=(
+            world,
+            cache_dtype,
+            (tmp_path / "rendezvous").as_uri(),
+            _check_cuda_hy4_dcp_verify,
         ),
         nprocs=4,
     )

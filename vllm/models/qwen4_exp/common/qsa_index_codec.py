@@ -24,8 +24,13 @@ def encode_qsa_index_int8(keys: torch.Tensor) -> torch.Tensor:
     return torch.cat((codes, scale_bytes), dim=-1)
 
 
-def decode_qsa_index_int8(rows: torch.Tensor) -> torch.Tensor:
-    """Restore FP16 keys before scoring, with the scale applied in FP32."""
+def dequantize_qsa_index_int8(rows: torch.Tensor) -> torch.Tensor:
+    """Restore the scaled keys in FP32."""
     codes = rows[..., :QSA_INDEX_KEY_DIM]
     scale = rows[..., QSA_INDEX_KEY_DIM:].view(torch.float32)
-    return (codes.float() * scale).to(torch.float16)
+    return codes.float() * scale
+
+
+def decode_qsa_index_int8(rows: torch.Tensor) -> torch.Tensor:
+    """Restore FP16 keys before scoring, with the scale applied in FP32."""
+    return dequantize_qsa_index_int8(rows).to(torch.float16)

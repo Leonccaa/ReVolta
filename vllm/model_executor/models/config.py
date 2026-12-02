@@ -250,6 +250,16 @@ class DeepseekV4ForCausalLMConfig(VerifyAndUpdateConfig):
 
 class HYV4FlashForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        # The shape rules cannot live in the config's own constructor:
+        # `--hf-overrides` patches the object after it is built.
+        # The loaded object may be Transformers' own config class for this
+        # model type; the rules only read checkpoint fields both share.
+        from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
+
+        HYV4FlashConfig.check_flash_config(model_config.hf_text_config)
+
+    @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
         from vllm.config.compilation import CompilationMode, CUDAGraphMode
         from vllm.config.vllm import OptimizationLevel
@@ -264,11 +274,14 @@ class HYV4FlashForCausalLMConfig(VerifyAndUpdateConfig):
                 or parallel.prefill_context_parallel_size != 1
                 or parallel.cp_kv_cache_interleave_size != 1
                 or parallel.dcp_kv_cache_interleave_size > 1
-                or vllm_config.speculative_config is not None
+                or (
+                    vllm_config.speculative_config is not None
+                    and vllm_config.speculative_config.method != "dfly2"
+                )
             ):
                 raise NotImplementedError(
                     "Hy4 Flash DCP requires TP4, DCP2 or DCP4, interleave 1, "
-                    "PP1, PCP1 and no speculative decoding."
+                    "PP1, PCP1 and no speculative decoding other than DFly2."
                 )
             parallel.set_dcp_defaults(comm_backend="a2a")
             if parallel.dcp_comm_backend != "a2a":
@@ -277,6 +290,8 @@ class HYV4FlashForCausalLMConfig(VerifyAndUpdateConfig):
         compilation = vllm_config.compilation_config
         if compilation.mode is None:
             compilation.mode = CompilationMode.NONE
+        # DFly2 verify blocks run as uniform decode rows and take the same
+        # full decode graphs.
         if (
             compilation.cudagraph_mode is None
             and vllm_config.optimization_level != OptimizationLevel.O0

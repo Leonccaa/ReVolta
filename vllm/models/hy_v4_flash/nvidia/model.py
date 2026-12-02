@@ -238,6 +238,12 @@ class HYV4FlashForCausalLM(HYV4ForCausalLM):
         self.checkpoint_model_config = vllm_config.model_config
         self.checkpoint_cache_dir = vllm_config.load_config.download_dir
 
+    @staticmethod
+    def get_model_state_cls():
+        from .model_state import HYV4FlashModelState
+
+        return HYV4FlashModelState
+
     def forward(
         self,
         input_ids: torch.Tensor,

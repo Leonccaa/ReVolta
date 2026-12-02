@@ -153,6 +153,35 @@ def test_schedule(enable_prefix_caching: bool, prompt_logprobs: int | None):
         assert scheduler.running[i] == request
 
 
+@pytest.mark.parametrize("running", [False, True])
+def test_ec_admission_defers_multimodal_request(running):
+    scheduler = create_scheduler(
+        max_num_batched_tokens=32,
+        max_model_len=128,
+        use_ec_connector=True,
+        ec_role="ec_consumer",
+    )
+    request = _make_encoder_instance_request(
+        scheduler, text_prefix=32 if running else 0, image_tokens=32, text_suffix=64
+    )
+    connector = scheduler.ec_connector
+    if running:
+        assert scheduler.schedule().num_scheduled_tokens[request.request_id] == 32
+    computed_tokens = request.num_computed_tokens
+    connector.ensure_cache_available = Mock(return_value=False)
+    output = scheduler.schedule()
+    assert request.request_id not in output.num_scheduled_tokens
+    assert request.num_computed_tokens == computed_tokens
+    _assert_right_encoder_cache_allocated(scheduler, expected_total_allocated=0)
+    connector.ensure_cache_available.assert_called_once_with(request, computed_tokens)
+    connector.ensure_cache_available.return_value = True
+    connector.has_cache_item = Mock(return_value=True)
+    output = scheduler.schedule()
+    assert request.request_id in output.num_scheduled_tokens
+    _assert_right_encoder_cache_allocated(scheduler, requests=[request])
+    assert not output.scheduled_encoder_inputs.get(request.request_id)
+
+
 def test_schedule_multimodal_requests():
     scheduler = create_scheduler(model="llava-hf/llava-1.5-7b-hf")
     mm_positions = [[PlaceholderRange(offset=i, length=100)] for i in range(10)]

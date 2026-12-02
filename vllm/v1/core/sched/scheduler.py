@@ -921,6 +921,18 @@ class Scheduler(SchedulerInterface):
                 req_index += 1
                 continue
 
+            # A later prefill chunk may need an encoding evicted since admission.
+            if (
+                self.ec_connector is not None
+                and request.mm_features
+                and not self.ec_connector.ensure_cache_available(
+                    request,
+                    request.num_computed_tokens - request.num_output_placeholders,
+                )
+            ):
+                req_index += 1
+                continue
+
             num_new_tokens = self._num_new_tokens_with_spec(request)
             ddtree_payload_for_tree_schedule = self._ddtree_payload_for_tree_schedule(
                 request
@@ -1407,6 +1419,18 @@ class Scheduler(SchedulerInterface):
                     new_computed_blocks = self.kv_cache_manager.empty_kv_cache_blocks
                     num_new_local_computed_tokens = 0
                     num_computed_tokens = request.num_computed_tokens
+
+                # Use the KV frontier for both new and resumed requests.
+                if (
+                    self.ec_connector is not None
+                    and request.mm_features
+                    and not self.ec_connector.ensure_cache_available(
+                        request, num_computed_tokens
+                    )
+                ):
+                    request_queue.pop_request()
+                    step_skipped_waiting.prepend_request(request)
+                    continue
 
                 encoder_inputs_to_schedule = None
                 external_load_encoder_input = []

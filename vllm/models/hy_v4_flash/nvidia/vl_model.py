@@ -17,7 +17,11 @@ from vllm.model_executor.models.interfaces import (
     SupportsMultiModal,
 )
 from vllm.model_executor.models.module_mapping import MultiModelKeys
-from vllm.model_executor.models.utils import WeightsMapper, maybe_prefix
+from vllm.model_executor.models.utils import (
+    StageMissingLayer,
+    WeightsMapper,
+    maybe_prefix,
+)
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.transformers_utils.processors.hy_v4 import vision_token_grid
@@ -64,19 +68,30 @@ class HYV4FlashVLForConditionalGeneration(nn.Module, SupportsMultiModal, Support
         super().__init__()
         self.config = vllm_config.model_config.hf_config
         mm_config = vllm_config.model_config.get_multimodal_config()
+        multimodal = any(mm_config.get_limit_per_prompt(m) for m in ("image", "video"))
         with self._mark_tower_model(vllm_config, {"image", "video"}):
             self.visual = None
-            if any(mm_config.get_limit_per_prompt(m) for m in ("image", "video")):
+            # An encoder cache consumer reads the encoder outputs from the
+            # EC connector instead of running the tower.
+            if multimodal and not vllm_config.is_ec_consumer_only:
                 self.visual = HYV4VisionTransformer(
                     self.config.vision_config, prefix=maybe_prefix(prefix, "visual")
                 )
+        self.encoder_only = vllm_config.is_encoder_only
+        if self.encoder_only:
+            # Skip the text model, its MoE weights and Engram host tables.
+            self.language_model = StageMissingLayer("language_model")
+            self._language_model_names = ["language_model"]
+            return
         with self._mark_language_model(vllm_config):
             self.language_model = HYV4FlashForCausalLM(
                 vllm_config=vllm_config, prefix=maybe_prefix(prefix, "language_model")
             )
         self.token_lookback_depth = self.language_model.token_lookback_depth
         engram_hash = self.language_model.model.engram_hash
-        if engram_hash is not None and self.visual is not None:
+        # Placeholder rows carry vision embeddings, also when they come from
+        # the EC connector, so Engram must not hash their token IDs.
+        if engram_hash is not None and multimodal:
             engram_hash.visual_token_ids = (
                 self.config.image_token_id,
                 self.config.video_token_id,
@@ -101,6 +116,10 @@ class HYV4FlashVLForConditionalGeneration(nn.Module, SupportsMultiModal, Support
             if isinstance(grid, list):
                 grid = torch.stack(grid)
             outputs.extend(visual(pixels.flatten(0, -2), grid.reshape(-1, 3).tolist()))
+        if self.encoder_only:
+            # Image outputs are transposed views; the EC connector saves them
+            # with safetensors, which accepts only contiguous tensors.
+            return tuple(output.contiguous() for output in outputs)
         return tuple(outputs)
 
     def forward(
@@ -136,6 +155,8 @@ class HYV4FlashVLForConditionalGeneration(nn.Module, SupportsMultiModal, Support
     def skip_checkpoint_weight(self, name: str) -> bool:
         if name.startswith("vit."):
             return self.visual is None
+        if self.encoder_only:
+            return True
         return self.language_model.skip_checkpoint_weight(name)
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -159,6 +180,11 @@ class HYV4FlashVLForConditionalGeneration(nn.Module, SupportsMultiModal, Support
                         for name, value in group
                     )
 
+        if self.encoder_only:
+            # Load the vision groups; the loader already skips text weights.
+            for _ in text_weights():
+                pass
+            return loaded
         # Text weights can be interleaved with vision across shards. Invoke the
         # text loader once so it opens and loads the large Engram tables once.
         names = self.language_model.load_weights(text_weights())

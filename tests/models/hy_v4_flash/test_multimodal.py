@@ -338,7 +338,9 @@ def test_disable_mm_with_zero_limits(checkpoint_assets, mm_model_config, monkeyp
         vl_model, "HYV4FlashForCausalLM", Mock(return_value=language_model)
     )
     model = HYV4FlashVLForConditionalGeneration(
-        vllm_config=SimpleNamespace(model_config=disabled)
+        vllm_config=SimpleNamespace(
+            model_config=disabled, is_ec_consumer_only=False, is_encoder_only=False
+        )
     )
     tower.assert_not_called()
     assert model.visual is None and hashes.visual_token_ids is None

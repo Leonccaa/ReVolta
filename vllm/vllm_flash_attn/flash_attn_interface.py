@@ -96,6 +96,15 @@ def fa2_unusable_for_vit() -> bool:
     """
     if not _is_fa2_supported()[0]:
         return True
+    from vllm.platforms import current_platform
+
+    capability = current_platform.get_device_capability(
+        torch.accelerator.current_device_index()
+    )
+    assert capability is not None  # _is_fa2_supported() found it
+    if (capability.major, capability.minor) == _FA2_TURING_CAPABILITY:
+        # The Turing library is its own build, never the SM70 fork.
+        return False
     ensure_fa2_library_loaded()
     return hasattr(torch.ops._vllm_fa2_C, _FA2_SM70_FORK_OP)
 

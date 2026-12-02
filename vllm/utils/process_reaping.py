@@ -20,7 +20,7 @@ _RECEIPT = struct.Struct("!Bd")
 def notify_process_retired(
     writer: Connection | None, *, isolated: bool = False
 ) -> None:
-    """Send one atomic, nonblocking receipt; safe even in the hard guard.
+    """Send one atomic, nonblocking receipt.
 
     This dedicated pipe carries only small terminal receipts before exit.
     A lost/broken pipe falls back to the parent's ordinary escalation policy.
@@ -80,9 +80,10 @@ def reap_processes(
 ) -> list[BaseProcess]:
     """Wait for exit, protecting receipts until their absolute reap deadline.
 
-    Unreported processes retain the shared graceful + TERM budgets. A retired
-    process gets at most reap_timeout from its receipt, then the same TERM
-    grace. Neither another rank nor a second call resets a receipt's deadline.
+    Unreported processes retain the shared graceful + TERM budgets. When
+    started_at is provided, retired workers use its original four-second grace
+    instead of the unreported deadline. A receipt can extend that grace by
+    reap_timeout. Neither another rank nor a second call resets the deadline.
     Terminal callers may defer successful retirees until persistence finishes.
     Return processes still alive after escalation; a signal is not a terminal
     observation and cannot authorize further resource cleanup.
@@ -112,6 +113,8 @@ def reap_processes(
             deadline = started + graceful_timeout
             if retired:
                 assert receipt is not None and receipt.retired_at is not None
+                if started_at is not None:
+                    deadline = started + 4
                 deadline = max(deadline, receipt.retired_at + reap_timeout)
             if now < deadline:
                 continue

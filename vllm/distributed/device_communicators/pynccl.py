@@ -169,20 +169,13 @@ class PyNcclCommunicator:
             abort_thread.start()
 
     def destroy(self):
-        from vllm.distributed.shutdown import (
-            ShutdownIncompleteError,
-            remaining_shutdown_time,
-        )
+        from vllm.distributed.shutdown import ShutdownIncompleteError
 
         self.start_abort()
         abort_thread = getattr(self, "_abort_thread", None)
         if abort_thread is None:
             return
-        abort_thread.join(timeout=remaining_shutdown_time())
-        if abort_thread.is_alive():
-            raise ShutdownIncompleteError(
-                "PyNCCL abort incomplete at shutdown deadline"
-            )
+        abort_thread.join()
         if self._abort_error is not None:
             raise ShutdownIncompleteError(f"PyNCCL abort failed: {self._abort_error}")
         self.available = False

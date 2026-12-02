@@ -966,6 +966,8 @@ class EngineCore:
         return self.shutdown_deadline()
 
     def shutdown(self):
+        if getattr(self, "_shutdown_requested_at", None) is None:
+            self.request_shutdown()
         controller = getattr(self, "lookup_stats_shutdown", None)
         if controller is None:
             return self._shutdown_resources()
@@ -976,7 +978,6 @@ class EngineCore:
                 return
             controller.started = True
             controller.protect_uniproc()
-            self.request_shutdown()
             shared = self.shutdown_deadline()
             assert shared is not None
             controller.drain_batches(shared)
@@ -989,6 +990,9 @@ class EngineCore:
                 if not receipt.isolated and not getattr(
                     self, "_host_kv_quarantined", False
                 ):
+                    self.model_executor._worker_shutdown_requested_at = (
+                        self._shutdown_requested_at
+                    )
                     self.model_executor.shutdown()
             raise
         finally:
@@ -1003,7 +1007,6 @@ class EngineCore:
         host_pool = getattr(host_scheduler, "host_history_pool", None)
         deadline = None
         if host_pool is not None:
-            self.request_shutdown()
             deadline = self.shutdown_deadline()
             assert deadline is not None
         try:
@@ -1042,6 +1045,10 @@ class EngineCore:
             finally:
                 if self.model_executor:
                     with _shutdown_step("model-executor-shutdown"):
+                        # Worker cleanup shares the request-drain budget.
+                        self.model_executor._worker_shutdown_requested_at = getattr(
+                            self, "_shutdown_requested_at", None
+                        )
                         self.model_executor.shutdown()
             if self.scheduler and deadline is None:
                 with _shutdown_step("scheduler-shutdown"):

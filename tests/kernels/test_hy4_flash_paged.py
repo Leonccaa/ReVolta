@@ -84,7 +84,15 @@ def vllm_config():
 
 
 def make_layer(
-    config, model_config, idx, rows, monkeypatch, world=1, rank=0, device="cpu"
+    config,
+    model_config,
+    idx,
+    rows,
+    monkeypatch,
+    world=1,
+    rank=0,
+    device="cpu",
+    prefix="model",
 ):
     tp = SimpleNamespace(world_size=world, rank_in_group=rank)
     monkeypatch.setattr(parallel_state, "_TP", tp)
@@ -95,7 +103,7 @@ def make_layer(
     ):
         scratch = torch.empty(rows, 2048, dtype=torch.int32)
         return HYV4FlashAttention(
-            config, model_config, idx, scratch, f"model.layers.{idx}.self_attn"
+            config, model_config, idx, scratch, f"{prefix}.layers.{idx}.self_attn"
         )
 
 
@@ -623,7 +631,7 @@ def test_dfly2_ring_keeps_hash_block_size(vllm_config, monkeypatch, world):
     )
 
 
-def hy4_groups(vllm_config, monkeypatch, world, cache_dtype, drafts):
+def hy4_groups(vllm_config, monkeypatch, world, cache_dtype, drafts, *, prefix="model"):
     """KV cache groups of the full layer stack (12 DSA + 30 SWA layers)."""
     vllm_config.model_config = SimpleNamespace(
         max_model_len=131072,
@@ -652,7 +660,7 @@ def hy4_groups(vllm_config, monkeypatch, world, cache_dtype, drafts):
     cfg.rope_for_layer = lambda i: {"rope_theta": 1e7 if i < 12 else 1e4}
     vllm_config.model_config.hf_text_config = cfg
     for idx in range(42):
-        make_layer(vllm_config, cfg, idx, 1, monkeypatch, device="meta")
+        make_layer(vllm_config, cfg, idx, 1, monkeypatch, device="meta", prefix=prefix)
     # The drafts only size the ring; the grouping below needs no drafter.
     vllm_config.speculative_config = None
     layers = vllm_config.compilation_config.static_forward_context

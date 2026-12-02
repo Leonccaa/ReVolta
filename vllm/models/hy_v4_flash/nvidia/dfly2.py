@@ -266,12 +266,12 @@ class DFly2MLA(nn.Module):
         return w.split((self.cfg.qk_nope_head_dim, self.cfg.v_head_dim), dim=1)
 
     def forward(
-        self, h: torch.Tensor, positions: torch.Tensor, ctx: DraftContext
+        self, h: torch.Tensor, rope_positions: torch.Tensor, ctx: DraftContext
     ) -> torch.Tensor:
         cfg = self.cfg
         r, s, d = h.shape
         flat = h.reshape(r * s, d)
-        cos, sin = rotary_phases(positions.reshape(-1), self.inv_freq)
+        cos, sin = rotary_phases(rope_positions.reshape(-1), self.inv_freq)
         q = self.q_b_proj(self.q_a_layernorm(self.q_a_proj(flat)[0]))[0]
         q = q.view(r * s, self.local_heads, self.qk_head_dim)
         q_nope, q_pe = q.split((cfg.qk_nope_head_dim, cfg.qk_rope_head_dim), -1)
@@ -318,9 +318,9 @@ class DFly2Layer(nn.Module):
         )
 
     def forward(
-        self, h: torch.Tensor, positions: torch.Tensor, ctx: DraftContext
+        self, h: torch.Tensor, rope_positions: torch.Tensor, ctx: DraftContext
     ) -> torch.Tensor:
-        h = h + self.self_attn(self.input_layernorm(h), positions, ctx)
+        h = h + self.self_attn(self.input_layernorm(h), rope_positions, ctx)
         shape = h.shape
         mlp_in = self.post_attention_layernorm(h).reshape(-1, shape[-1])
         return h + self.mlp(mlp_in).view(shape)
@@ -400,7 +400,7 @@ class DFly2AttentiveCorrection(nn.Module):
     def forward(
         self,
         inputs: torch.Tensor,
-        positions: torch.Tensor,
+        rope_positions: torch.Tensor,
         ctx_kv: torch.Tensor,
         ctx_live: torch.Tensor,
         dcp_group=None,
@@ -412,7 +412,7 @@ class DFly2AttentiveCorrection(nn.Module):
         cfg = self.cfg
         r, n, _ = inputs.shape
         flat = inputs.reshape(r * n, -1)
-        cos, sin = rotary_phases(positions.reshape(-1), self.inv_freq)
+        cos, sin = rotary_phases(rope_positions.reshape(-1), self.inv_freq)
         q = self.q_b_proj(self.q_a_layernorm(self.q_in(flat)[0]))[0]
         q = q.view(r, n, self.local_heads, self.qk_head_dim)[:, -1]
         q_nope, q_pe = q.split((cfg.qk_nope_head_dim, cfg.qk_rope_head_dim), -1)
@@ -502,7 +502,7 @@ class HY4DFlyDraftModel(nn.Module):
         self,
         block_embeds: torch.Tensor,
         prev_hidden: torch.Tensor,
-        positions: torch.Tensor,
+        rope_positions: torch.Tensor,
         contexts: list[DraftContext],
     ) -> torch.Tensor:
         """block_embeds ``[R, S, D]`` = E([anchor, mask, ...]); prev_hidden ``[R, D]``
@@ -511,7 +511,7 @@ class HY4DFlyDraftModel(nn.Module):
         h = block_embeds.clone()
         h[:, 0] = h[:, 0] + self.mtp_fusion(block_embeds[:, 0], prev_hidden)
         for layer, ctx in zip(self.layers, contexts):
-            h = layer(h, positions, ctx)
+            h = layer(h, rope_positions, ctx)
         return self.norm(h)
 
     def draft(
@@ -519,13 +519,14 @@ class HY4DFlyDraftModel(nn.Module):
         block_embeds: torch.Tensor,
         prev_hidden: torch.Tensor,
         anchor_ids: torch.Tensor,
-        positions: torch.Tensor,
+        rope_positions: torch.Tensor,
         contexts: list[DraftContext],
         embed: Callable[[torch.Tensor], torch.Tensor],
         lm_head_argmax: Callable[[torch.Tensor], torch.Tensor],
     ) -> torch.Tensor:
         """Returns ``[R, block_size - 1]`` greedy draft tokens for slots 1..S-1."""
-        hidden = self.backbone(block_embeds, prev_hidden, positions, contexts)
+        # Generated slots have the same coordinate on all three RoPE axes.
+        hidden = self.backbone(block_embeds, prev_hidden, rope_positions, contexts)
         r, s, _ = hidden.shape
         corr = self.hidden_correction
         ctx_kv, ctx_live = gather_context(contexts[-1], self.cfg.kv_lora_rank)
@@ -548,7 +549,7 @@ class HY4DFlyDraftModel(nn.Module):
             )[0]
             delta = delta + corr.attention(
                 torch.stack(rows, 1),
-                positions[:, : j + 1],
+                rope_positions[:, : j + 1],
                 ctx_kv,
                 ctx_live,
                 contexts[-1].dcp_group,

@@ -20,6 +20,7 @@ from vllm.forward_context import set_forward_context
 from vllm.model_executor.models.registry import ModelRegistry
 from vllm.models.hy_v4_flash.configs import (
     SLIDING_ATTENTION,
+    SPARSE_ATTENTION,
     HYV4FlashConfig,
     HYV4FlashVLConfig,
 )
@@ -29,6 +30,7 @@ from vllm.models.hy_v4_flash.nvidia.mm_preprocess import HYV4VLMultiModalProcess
 from vllm.models.hy_v4_flash.nvidia.model import HYV4FlashForCausalLM
 from vllm.models.hy_v4_flash.nvidia.vl_model import HYV4FlashVLForConditionalGeneration
 from vllm.models.hy_v4_flash.sm70.attention import HYV4FlashAttention
+from vllm.models.hy_v4_flash.sm70.capture import SelectionCapture
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import (
     MultiModalFeatureSpec,
@@ -41,7 +43,9 @@ from vllm.multimodal.processing import ProcessorInputs, TimingContext
 from vllm.multimodal.processing.processor import apply_token_matches
 from vllm.renderers.base import BaseRenderer
 from vllm.transformers_utils.processors.hy_v4 import HYV4VLProcessor, smart_resize
+from vllm.v1.worker.gpu import buffer_utils
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+from vllm.v1.worker.gpu.spec_decode.dfly2 import DFly2Speculator
 
 
 def test_architectures():
@@ -167,6 +171,116 @@ def mm_model_config(checkpoint_assets):
     )
 
 
+@pytest.fixture
+def cpu_rope_buffers(monkeypatch):
+    if os.environ.get("TRITON_INTERPRET") != "1":
+        pytest.skip("requires the Triton CPU interpreter")
+
+    def cpu_uva(size, dtype):
+        cpu = torch.zeros(size, dtype=dtype)
+        return SimpleNamespace(cpu=cpu, np=cpu.numpy(), uva=cpu)
+
+    monkeypatch.setattr(buffer_utils, "UvaBuffer", cpu_uva)
+    monkeypatch.setattr(
+        buffer_utils,
+        "async_tensor_h2d",
+        lambda data, dtype, device: torch.tensor(data, dtype=dtype, device=device),
+    )
+
+
+@pytest.mark.skip_global_cleanup
+def test_checkpoint_mrope_reaches_runner_and_dfly2(
+    mm_model_config, cpu_vllm, cpu_rope_buffers
+):
+    assert mm_model_config.architectures == ["HYV4FlashVLForConditionalGeneration"]
+    rope = mm_model_config.hf_text_config.rope_parameters
+    assert rope[SLIDING_ATTENTION]["mrope_section"] == [12, 10, 10]
+    assert rope[SPARSE_ATTENTION]["mrope_section"] == [12, 10, 10]
+    assert mm_model_config.uses_mrope
+
+    # Use the real model's position method without loading model weights.
+    model = HYV4FlashVLForConditionalGeneration.__new__(
+        HYV4FlashVLForConditionalGeneration
+    )
+    nn.Module.__init__(model)
+    model.config = config = mm_model_config.hf_config
+    hf = MULTIMODAL_REGISTRY.create_processor(mm_model_config).info.get_hf_processor()
+    grid = (1, 4, 6)
+    replacement = hf.get_replacement("image", grid, None)
+    ids = [13, config.image_start_token_id, *replacement, config.image_end_token_id, 13]
+    feature = _feature("image", grid, len(replacement))
+    feature.mm_position = PlaceholderRange(offset=2, length=len(replacement))
+    count = len(ids)
+    cpu_vllm.model_config = mm_model_config
+    cpu_vllm.scheduler_config.max_num_seqs = 1
+    cpu_vllm.scheduler_config.max_num_batched_tokens = count
+    device = torch.device("cpu")
+    state = model.get_model_state_cls()(cpu_vllm, model, EncoderCache(), device)
+    assert state.rope_state is not None
+    state.add_request(0, SimpleNamespace(prefill_token_ids=ids, mm_features=[feature]))
+    state.apply_staged_writes()
+    batch = SimpleNamespace(
+        num_reqs=1,
+        num_reqs_after_padding=1,
+        num_tokens_after_padding=count,
+        idx_mapping=torch.tensor([0], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, count], dtype=torch.int32),
+        positions=torch.arange(count),
+    )
+    reqs = SimpleNamespace(
+        prefill_len=SimpleNamespace(gpu=torch.tensor([count], dtype=torch.int32)),
+        num_computed_tokens=SimpleNamespace(gpu=torch.zeros(1, dtype=torch.int32)),
+        all_token_ids=SimpleNamespace(gpu=torch.tensor([ids], dtype=torch.int32)),
+    )
+    prepared = state.prepare_inputs(batch, reqs)
+    # Same T/H/W grid as the phase oracle, including the image newline column.
+    expected = torch.tensor(
+        [(0, 0, 0), (1, 1, 1)]
+        + [(2, 2 + row, 2 + col) for row in range(2) for col in range(4)]
+        + [(6, 6, 6), (7, 7, 7)]
+    ).T
+    assert prepared["positions"] is batch.positions
+    torch.testing.assert_close(prepared["rope_positions"], expected)
+    assert state.rope_state.prefill_delta.gpu.tolist() == [-4]
+
+    spec = object.__new__(DFly2Speculator)
+    spec.device, spec.dtype = device, torch.float32
+    spec.max_num_reqs = 1
+    spec.block_size = 4
+    spec.offsets = torch.arange(spec.block_size)
+    spec.draft_tokens = torch.empty(1, 3, dtype=torch.long)
+    spec.draft_model_config = mm_model_config
+    spec.paired = [None]
+    spec.capture_buf = SelectionCapture((0,), 1, spec.block_size, 1, device)
+    spec._init_inputs(1)
+    spec._draft = Mock(side_effect=lambda n: spec.inputs["drafts"][:n].zero_())
+    spec.set_attn(state, None, None)
+    spec.propose(
+        batch,
+        {},
+        {},
+        torch.zeros(count, mm_model_config.hf_text_config.hidden_size),
+        None,
+        torch.ones(1, dtype=torch.int32),
+        torch.zeros(1, dtype=torch.int32),
+        torch.tensor([[13]]),
+        torch.zeros(1),
+        torch.zeros(1),
+        torch.zeros(1),
+    )
+    assert spec.inputs["rope_positions"].tolist() == [[8, 9, 10, 11]]
+
+
+def test_text_checkpoint_has_no_mrope(checkpoint_assets, tmp_path):
+    # Use the same per-layer RoPE metadata with the text-only architecture.
+    config = json.loads((checkpoint_assets / "config.json").read_text())
+    del config["vision_config"]
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    text = ModelConfig(model=str(tmp_path), dtype="half", max_model_len=4096)
+    assert text.architectures == ["HYV4FlashForCausalLM"]
+    assert not text.uses_mrope
+
+
 def test_video_processor_config(mm_model_config):
     processor = MULTIMODAL_REGISTRY.create_processor(mm_model_config)
     hf = processor.info.get_hf_processor()
@@ -240,7 +354,9 @@ def test_disable_mm_with_zero_limits(checkpoint_assets, mm_model_config, monkeyp
 
 @pytest.mark.skip_global_cleanup
 @torch.inference_mode()
-def test_text_forward_matches_text_model(mm_model_config, cpu_vllm, monkeypatch):
+def test_text_forward_matches_text_model(
+    mm_model_config, cpu_vllm, cpu_rope_buffers, monkeypatch
+):
     real_text = mm_model_config.hf_text_config
     # One dense SWA layer with the checkpoint tokenizer and RoPE settings.
     text_config = HYV4FlashConfig(
@@ -299,6 +415,8 @@ def test_text_forward_matches_text_model(mm_model_config, cpu_vllm, monkeypatch)
     cache.mm_features["text"] = []
     text_state = text.get_model_state_cls()(text_vllm, text, None, torch.device("cpu"))
     vl_state = vl.get_model_state_cls()(cpu_vllm, vl, cache, torch.device("cpu"))
+    vl_state.add_request(0, SimpleNamespace(prefill_token_ids=ids, mm_features=[]))
+    vl_state.apply_staged_writes()
     batch = SimpleNamespace(
         req_ids=["text"],
         num_reqs=1,
@@ -306,15 +424,19 @@ def test_text_forward_matches_text_model(mm_model_config, cpu_vllm, monkeypatch)
         num_tokens=count,
         num_tokens_after_padding=count,
         input_ids=input_ids,
-        idx_mapping=torch.tensor([0]),
+        positions=positions,
+        idx_mapping=torch.tensor([0], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, count], dtype=torch.int32),
         idx_mapping_np=np.array([0]),
         num_scheduled_tokens=np.array([count]),
         query_start_loc_np=np.array([0, count]),
     )
     reqs = SimpleNamespace(
-        prefill_len=SimpleNamespace(np=np.array([count])),
+        prefill_len=SimpleNamespace(
+            np=np.array([count]), gpu=torch.tensor([count], dtype=torch.int32)
+        ),
         num_computed_prefill_tokens=np.array([0]),
-        num_computed_tokens=SimpleNamespace(gpu=torch.tensor([0])),
+        num_computed_tokens=SimpleNamespace(gpu=torch.zeros(1, dtype=torch.int32)),
         all_token_ids=SimpleNamespace(gpu=input_ids.unsqueeze(0)),
     )
     text_inputs = text_state.prepare_inputs(batch, reqs)
@@ -322,19 +444,21 @@ def test_text_forward_matches_text_model(mm_model_config, cpu_vllm, monkeypatch)
     assert torch.equal(
         vl_inputs["lookback_token_ids"], text_inputs["lookback_token_ids"]
     )
-    assert "positions" not in vl_inputs and "positions" not in text_inputs
+    assert "positions" not in text_inputs and "rope_positions" not in text_inputs
+    assert vl_inputs["positions"] is positions
+    assert torch.equal(vl_inputs["rope_positions"], axes)
     embeds = vl_state.get_mm_embeddings({}, batch, reqs)
     assert torch.equal(embeds, text.embed_input_ids(input_ids))
 
-    rotated = []
+    rotated: list[tuple[torch.Tensor, torch.Tensor]] = []
 
     def aggregate(self, q, kv_c, k_pe, hidden, q_c, pos, cos, sin, metadata):
-        # CPU causal attention over this prefill, without the CUDA cache kernels.
-        assert torch.equal(pos, positions)
+        # VL rotates with three axes, but causal attention still uses token order.
+        assert torch.equal(pos, (positions, axes)[len(rotated)])
         rotated.append((q[..., -self.qk_rope_head_dim :], k_pe))
         keys = torch.cat((kv_c, k_pe), dim=-1)
         scores = torch.einsum("thd,sd->hts", q, keys) * self.scaling
-        distances = pos[:, None] - pos[None, :]
+        distances = positions[:, None] - positions[None, :]
         scores.masked_fill_((distances < 0) | (distances >= self.window), -torch.inf)
         return scores.softmax(-1).matmul(kv_c).transpose(0, 1)
 
@@ -343,7 +467,7 @@ def test_text_forward_matches_text_model(mm_model_config, cpu_vllm, monkeypatch)
     layer_outputs = []
     outputs = []
     for model, body, inputs in (
-        (text, text.model, text_inputs),
+        (text, text.model, {**text_inputs, "positions": positions}),
         (vl, vl.language_model.model, {**vl_inputs, "inputs_embeds": embeds}),
     ):
         layer = body.layers[0]
@@ -355,7 +479,7 @@ def test_text_forward_matches_text_model(mm_model_config, cpu_vllm, monkeypatch)
             num_actual_tokens=count, query_start_loc=torch.tensor([0, count])
         )
         with set_forward_context({layer.self_attn.attn.prefix: metadata}, cpu_vllm):
-            outputs.append(model(input_ids, positions, **inputs))
+            outputs.append(model(input_ids, **inputs))
     for left, right in (*zip(*rotated), *zip(*engram_inputs), layer_outputs, outputs):
         torch.testing.assert_close(left, right, rtol=0, atol=0)
     torch.testing.assert_close(

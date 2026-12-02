@@ -519,6 +519,21 @@ def _uses_mrope(config: PretrainedConfig) -> bool:
 
 def uses_mrope(config: PretrainedConfig) -> bool:
     """Detect if the model with this config uses M-ROPE."""
+    if config.model_type == "hy_v4_flash":
+        from vllm.models.hy_v4_flash.configs import (
+            SLIDING_ATTENTION,
+            SPARSE_ATTENTION,
+            HYV4FlashVLConfig,
+        )
+
+        if isinstance(config, HYV4FlashVLConfig):
+            # Hy4 VL uses one MRoPE layout for both attention layer types.
+            rope = config.text_config.rope_parameters or {}
+            section = rope.get(SLIDING_ATTENTION, {}).get("mrope_section")
+            assert section == rope.get(SPARSE_ATTENTION, {}).get("mrope_section")
+            if section is not None:
+                return True
+
     return (
         _uses_mrope(config)
         or _uses_mrope(config.get_text_config())

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Model Runner V2 state for Hy4 Flash Engram lookback tokens."""
+"""Model Runner V2 state for Hy4 Flash RoPE and Engram."""
 
 from typing import Any
 
@@ -70,9 +70,12 @@ class HYV4FlashModelState(DefaultModelState):
     def prepare_inputs(
         self, input_batch: InputBatch, req_states: RequestState
     ) -> dict[str, Any]:
-        model_inputs: dict[str, Any] = dict(
-            super().prepare_inputs(input_batch, req_states)
-        )
+        model_inputs = super().prepare_inputs(input_batch, req_states)
+        # The default state uses `positions` for RoPE. Keep that tensor separate
+        # from the runner's logical token positions.
+        if self.rope_state is not None:
+            model_inputs["rope_positions"] = model_inputs["positions"]
+            model_inputs["positions"] = input_batch.positions
         if self.lookback_len > 0:
             model_inputs["lookback_token_ids"] = self._prepare_lookback(
                 input_batch, req_states
@@ -81,6 +84,8 @@ class HYV4FlashModelState(DefaultModelState):
 
     def prepare_dummy_inputs(self, num_reqs: int, num_tokens: int) -> dict[str, Any]:
         model_inputs = super().prepare_dummy_inputs(num_reqs, num_tokens)
+        if self.rope_state is not None:
+            model_inputs["rope_positions"] = model_inputs.pop("positions")
         if self.lookback_len > 0:
             lookback = self.lookback_token_ids[:num_reqs]
             lookback.fill_(self.pad_token_id)

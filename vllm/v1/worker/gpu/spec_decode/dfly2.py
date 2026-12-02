@@ -54,9 +54,10 @@ class DFly2Speculator(DraftModelSpeculator):
         self.block_size = int(self.draft_hf_config["block_size"])
         self.mask_token_id = int(self.draft_hf_config["mask_token_id"])
         self.offsets = torch.arange(self.block_size, device=device)
+        self.use_graphs = self.device.type == "cuda"
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:
-        pass
+        self.use_graphs = self.use_graphs and cudagraph_mode != CUDAGraphMode.NONE
 
     def capture(self) -> None:
         pass
@@ -106,7 +107,7 @@ class DFly2Speculator(DraftModelSpeculator):
         return model
 
     def set_attn(self, model_state, kv_cache_config, block_tables, *args, **kw) -> None:
-        pass
+        self.rope_state = model_state.rope_state
 
     def _init_inputs(self, width: int) -> None:
         """Persistent draft inputs, so one CUDA graph per batch size can replay."""
@@ -115,7 +116,7 @@ class DFly2Speculator(DraftModelSpeculator):
         hidden = self.draft_model_config.hf_text_config.hidden_size
         self.inputs = {
             "anchors": torch.zeros(n, dtype=torch.long, device=dev),
-            "positions": torch.zeros(n, s, dtype=torch.long, device=dev),
+            "rope_positions": torch.zeros(n, s, dtype=torch.long, device=dev),
             "prev_hidden": torch.zeros(n, hidden, dtype=self.dtype, device=dev),
             "slots": torch.zeros(layers, n, width, dtype=torch.int32, device=dev),
             "counts": torch.zeros(layers, n, dtype=torch.int32, device=dev),
@@ -124,7 +125,6 @@ class DFly2Speculator(DraftModelSpeculator):
         self.graph_sizes = sorted({min(b, n) for b in (1, 2, 4, 8, 16, 32)} | {n})
         self.graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.graph_pool = None
-        self.use_graphs = self.device.type == "cuda"
 
     def _draft(self, reqs: int) -> None:
         buf = self.inputs
@@ -162,7 +162,7 @@ class DFly2Speculator(DraftModelSpeculator):
                 embed(block_ids),
                 buf["prev_hidden"][:reqs],
                 anchors,
-                buf["positions"][:reqs],
+                buf["rope_positions"][:reqs],
                 contexts,
                 embed,
                 self._lm_head_argmax,
@@ -229,9 +229,14 @@ class DFly2Speculator(DraftModelSpeculator):
         buf = self.inputs
         # Padded rows read no context; their drafts are discarded.
         buf["counts"][:, num_reqs:graph_reqs] = 0
-        buf["anchors"][:num_reqs] = last_sampled[input_batch.idx_mapping[:num_reqs], 0]
-        anchor_pos = input_batch.positions[rows].long() + 1
-        buf["positions"][:num_reqs] = anchor_pos[:, None] + self.offsets[None]
+        req_indices = input_batch.idx_mapping[:num_reqs]
+        buf["anchors"][:num_reqs] = last_sampled[req_indices, 0]
+        rope_anchor = input_batch.positions[rows].long() + 1
+        if self.rope_state is not None:
+            # All three generated axes use the same offset. Context slots
+            # still come from the target's logical selection capture.
+            rope_anchor += self.rope_state.prefill_delta.gpu[req_indices]
+        buf["rope_positions"][:num_reqs] = rope_anchor[:, None] + self.offsets[None]
         buf["prev_hidden"][:num_reqs] = last_hidden_states[rows]
         buf["slots"][:, :num_reqs] = self.capture_buf.slots[:, reqs, slot]
         buf["counts"][:, :num_reqs] = self.capture_buf.counts[:, reqs, slot]

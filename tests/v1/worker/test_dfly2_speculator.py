@@ -2,12 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import json
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
 
+from vllm.config.compilation import CUDAGraphMode
 from vllm.config.speculative import SpeculativeConfig, _dfly2_block_size
-from vllm.v1.worker.gpu.spec_decode.dfly2 import anchor_rows
+from vllm.v1.worker.gpu.spec_decode.dfly2 import DFly2Speculator, anchor_rows
 
 pytestmark = pytest.mark.skip_global_cleanup
 
@@ -18,6 +21,90 @@ def test_anchor_rows_pick_last_accepted_row():
     rows, slot = anchor_rows(torch.tensor([6, 20]), torch.tensor([2, 0]), 6)
     assert rows.tolist() == [3, 19]
     assert slot.tolist() == [3, 5]
+
+
+@pytest.mark.parametrize(
+    ("deltas", "cudagraph_mode"),
+    [
+        (None, CUDAGraphMode.NONE),
+        ([0, 0, 0], CUDAGraphMode.NONE),
+        ([-2, 0, -8], CUDAGraphMode.NONE),
+        (None, CUDAGraphMode.FULL_DECODE_ONLY),
+    ],
+)
+def test_dfly2_propose_keeps_logical_context_and_honors_graph_mode(
+    deltas, cudagraph_mode
+):
+    spec = object.__new__(DFly2Speculator)
+    spec.device = torch.device("cpu")
+    spec.block_size = 4
+    spec.offsets = torch.arange(4)
+    spec.graph_sizes = [2]
+    spec.graphs = {}
+    # Emulate CUDA capture eligibility while keeping all tensors on CPU.
+    spec.use_graphs = True
+    spec.draft_tokens = torch.full((2, 3), -1, dtype=torch.long)
+    spec.inputs = {
+        "anchors": torch.empty(2, dtype=torch.long),
+        "rope_positions": torch.empty(2, 4, dtype=torch.long),
+        "prev_hidden": torch.empty(2, 1),
+        "slots": torch.empty(1, 2, 1, dtype=torch.int32),
+        "counts": torch.empty(1, 2, dtype=torch.int32),
+        "drafts": torch.full_like(spec.draft_tokens, -1),
+    }
+    spec._draft = lambda n: spec.inputs["drafts"][:n].zero_()
+    graph = SimpleNamespace(replay=Mock(side_effect=lambda: spec._draft(2)))
+    spec._capture = Mock(return_value=graph)
+    spec.capture_buf = SimpleNamespace(
+        slots=torch.arange(8, dtype=torch.int32).view(1, 2, 4, 1),
+        counts=torch.ones(1, 2, 4, dtype=torch.int32),
+    )
+    rope_state = (
+        None
+        if deltas is None
+        else SimpleNamespace(
+            prefill_delta=SimpleNamespace(gpu=torch.tensor(deltas, dtype=torch.int32))
+        )
+    )
+    spec.set_attn(SimpleNamespace(rope_state=rope_state), None, None)
+    spec.init_cudagraph_manager(cudagraph_mode)
+    batch = SimpleNamespace(
+        num_reqs=2,
+        positions=torch.tensor([20, 21, 22, 23, 49, 50]),
+        idx_mapping=torch.tensor([2, 0], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, 4, 6]),
+    )
+    hidden = torch.arange(6, dtype=torch.float32)[:, None]
+    drafts = spec.propose(
+        batch,
+        {},
+        {},
+        hidden,
+        None,
+        torch.tensor([3, 1]),
+        torch.tensor([1, 0]),
+        torch.tensor([[111], [222], [333]]),
+        torch.zeros(3),
+        torch.zeros(3),
+        torch.zeros(3),
+    )
+    if cudagraph_mode == CUDAGraphMode.NONE:
+        spec._capture.assert_not_called()
+        graph.replay.assert_not_called()
+    else:
+        spec._capture.assert_called_once_with(2)
+        graph.replay.assert_called_once_with()
+    assert drafts.tolist() == [[0, 0, 0], [0, 0, 0]]
+    old_positions = (batch.positions[[2, 5]].long() + 1)[:, None] + spec.offsets[None]
+    expected = (
+        old_positions
+        if not deltas
+        else old_positions + torch.tensor([deltas[2], deltas[0]])[:, None]
+    )
+    assert torch.equal(spec.inputs["rope_positions"], expected)
+    assert spec.inputs["anchors"].tolist() == [333, 111]
+    assert spec.inputs["slots"].flatten().tolist() == [2, 7]
+    assert torch.equal(spec.inputs["prev_hidden"], hidden[[2, 5]])
 
 
 def test_dfly2_block_size_reads_local_config(tmp_path):

@@ -43,7 +43,7 @@ class QuerySpan(NamedTuple):
 
 class IndexPoolDecodeWorkspace(NamedTuple):
     raw: torch.Tensor
-    positions: torch.Tensor
+    rope_positions: torch.Tensor
     logits: torch.Tensor
     topk_values: torch.Tensor
     topk_groups: torch.Tensor
@@ -111,7 +111,7 @@ class FlashMetadataBuilder(AttentionMetadataBuilder[FlashMetadata]):
                         dtype=torch.float32,
                         device=device,
                     ),
-                    torch.empty(rows, dtype=torch.int64, device=device),
+                    torch.empty((3, rows), dtype=torch.int64, device=device),
                     torch.empty(
                         (rows, groups if topk_shape[1] else 0),
                         dtype=torch.float32,

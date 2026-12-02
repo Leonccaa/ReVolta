@@ -15,6 +15,9 @@ from vllm.v1.core.kv_cache_utils import (
     get_kv_cache_configs,
     get_long_context_geometry,
 )
+from vllm.v1.kv_cache_interface import CircularBufferSpec
+from vllm.v1.kv_offload.host.region import host_region_layout
+from vllm.v1.kv_offload.tiering.fs.identity import canonical_digest
 
 pytestmark = pytest.mark.cpu_test
 
@@ -107,11 +110,32 @@ def test_c8_512k_fits_in_1p2_gib(vllm_config, monkeypatch, index_int8):  # noqa:
     specs, _ = hy4_groups(vllm_config, monkeypatch, 4, "int8_ds_mla", 5)
     set_max_len(vllm_config, 524288)
     configure(vllm_config, settings=host_settings(), drafts=5)
-    (cache,) = get_kv_cache_configs(vllm_config, [specs], [int(1.2 * GiB)])
-    plan = cache.long_context_plan
+    old_specs = {
+        name: replace(spec, head_size=129, page_size_padded=None)
+        if isinstance(spec, CircularBufferSpec)
+        else replace(spec)
+        for name, spec in specs.items()
+    }
+    budget = int(1.2 * GiB)
+    (old_cache,) = get_kv_cache_configs(vllm_config, [old_specs], [budget])
+    (cache,) = get_kv_cache_configs(vllm_config, [specs], [budget])
+    plan, old = cache.long_context_plan, old_cache.long_context_plan
+    rings = [spec for spec in specs.values() if isinstance(spec, CircularBufferSpec)]
+    assert len(rings) == 12
+    assert all(spec.real_page_size_bytes == 16 * 131 * 4 for spec in rings)
+    # The extra columns fit in the existing physical page padding.
+    assert plan.gpu_state_bytes == old.gpu_state_bytes
+    assert plan.history_bytes_per_block == old.history_bytes_per_block
+    assert plan.host_history_blocks == old.host_history_blocks
+    assert host_region_layout(cache, "test") == host_region_layout(old_cache, "test")
+    # SSD layout identity covers the group specs even when page strides agree.
+    assert canonical_digest(cache.kv_cache_groups) != canonical_digest(
+        old_cache.kv_cache_groups
+    )
     assert not plan.main_kv_on_gpu and plan.max_num_seqs == 8
     assert plan.fits(524288)
     bounds = plan.max_concurrency(524288)
+    assert bounds == old.max_concurrency(524288)
     # Decode state is sized for eight requests; the per-request peak bound is
     # the single-request prefill case.
     assert plan.state_blocks >= 8 * plan.geometry.state_decode_blocks_per_request

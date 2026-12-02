@@ -107,6 +107,7 @@ class HYV4FlashModel(HYV4Model):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         lookback_token_ids: torch.Tensor | None = None,
+        rope_positions: torch.Tensor | None = None,
     ) -> torch.Tensor:
         hidden = (
             inputs_embeds
@@ -128,12 +129,14 @@ class HYV4FlashModel(HYV4Model):
                 self.layers[0].self_attn.attn.prefix,
                 hashes,
             )
+        # Attention derives logical slots from metadata; the layer input is RoPE only.
+        rope_positions = positions if rope_positions is None else rope_positions
         residual = None
         for index, layer in enumerate(self.layers):
             if index in self.engram_indices:
                 hidden = layer.hc_attn_layer.prepare_input(hidden)
                 hidden = layer.engram_layer(hidden, hashes[self.engram_indices[index]])
-            hidden, residual = layer(positions, hidden, residual)
+            hidden, residual = layer(rope_positions, hidden, residual)
         if self.enable_ihc:
             hidden = self.hc_head(hidden)
         elif residual is not None:
@@ -251,6 +254,7 @@ class HYV4FlashForCausalLM(HYV4ForCausalLM):
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         lookback_token_ids: torch.Tensor | None = None,
+        rope_positions: torch.Tensor | None = None,
     ) -> torch.Tensor:
         return self.model(
             input_ids,
@@ -258,6 +262,7 @@ class HYV4FlashForCausalLM(HYV4ForCausalLM):
             intermediate_tensors,
             inputs_embeds,
             lookback_token_ids,
+            rope_positions,
         )
 
     @staticmethod

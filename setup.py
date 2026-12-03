@@ -1609,6 +1609,7 @@ setup(
     rust_extensions=rust_extensions,
     install_requires=get_requirements(),
     extras_require={
+        **({"mtmd": ["revolta-mtmd-libs==0.12931.0"]} if _no_device() else {}),
         # AMD Zen CPU optimizations via zentorch
         "zen": [
             "zentorch-weekly==5.2.1.dev20260408"

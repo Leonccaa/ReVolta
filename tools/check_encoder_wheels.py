@@ -46,14 +46,14 @@ def check(main_path, encoder_path):
                     raise ValueError("encoder wheel contains native files")
         requirements = encoder_meta.get_all("Requires-Dist", [])
         expected = re.compile(
-            rf"""^revolta[-_.]mtmd[-_.]libs\s*\(?==\s*{re.escape(VERSION)}"""
+            rf"""^revolta[-_.]+mtmd[-_.]+libs\s*\(?==\s*{re.escape(VERSION)}"""
             r"""\)?\s*;\s*extra\s*==\s*["']mtmd["']\s*$""",
             re.I,
         )
         mtmd = [
             item
             for item in requirements
-            if re.match(r"^revolta[-_.]mtmd[-_.]libs(?=\s|[;(<>=!~\[]|$)", item, re.I)
+            if re.match(r"^revolta[-_.]+mtmd[-_.]+libs(?=\s|[;(<>=!~\[]|$)", item, re.I)
         ]
         if len(mtmd) != 1 or not expected.fullmatch(mtmd[0]):
             raise ValueError("mtmd extra does not pin the expected version")

@@ -109,6 +109,15 @@ def test_release_check(tmp_path):
     )
     with pytest.raises(ValueError, match="mtmd extra"):
         check_encoder_wheels.check(main, encoder)
+    # pip normalizes runs of "-", "_" and "." in names, so this is the same package.
+    make_wheel(
+        encoder,
+        "revolta-encoder",
+        "0.2.2",
+        requirement + '\nRequires-Dist: revolta--mtmd_libs==0.12930.0; extra == "mtmd"',
+    )
+    with pytest.raises(ValueError, match="mtmd extra"):
+        check_encoder_wheels.check(main, encoder)
 
 
 def test_setup_extra_only_on_encoder():

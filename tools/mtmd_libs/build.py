@@ -26,7 +26,7 @@ ARCHIVES = {
     "macos": (
         "llama-b12931-bin-macos-arm64.tar.gz",
         "7895967b0e1389f6e7b00c6e1cd4104adee1824a4b7f752e89a8e90656684696",
-        "macosx_14_0_arm64",
+        None,  # Derived from the libraries' LC_BUILD_VERSION.
     ),
 }
 

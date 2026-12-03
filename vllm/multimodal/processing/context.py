@@ -551,6 +551,12 @@ class BaseProcessingInfo:
 
         return None
 
+    @property
+    def allow_missing_mm_embeddings(self) -> bool:
+        """Whether pre-computed embedding tensors may be omitted."""
+        mm_config = self.ctx.model_config.multimodal_config
+        return mm_config is not None and mm_config.allow_missing_mm_embeddings
+
     def get_data_parser(self) -> MultiModalDataParser:
         """
         Constructs a parser to preprocess multi-modal data items
@@ -563,6 +569,7 @@ class BaseProcessingInfo:
         """
         return MultiModalDataParser(
             expected_hidden_size=self._get_expected_hidden_size(),
+            allow_missing_mm_embeddings=self.allow_missing_mm_embeddings,
         )
 
     @cached_property

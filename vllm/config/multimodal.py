@@ -384,6 +384,20 @@ class MultiModalConfig:
     - "direct_rpc": Use msgspec serialization via RPC
     - "torch_shm": Use torch.multiprocessing shared memory for zero-copy IPC
     Defaults to "direct_rpc". """
+    allow_missing_mm_embeddings: bool = False
+    """Whether a pre-computed-embedding input may omit the `*_embeds` tensor.
+
+    In an encode/prefill/decode (EPD) deployment the encoder instance publishes
+    embeddings through the EC connector. An EC consumer loads those embeddings
+    from the connector, while a KV consumer receives the resulting prompt KV
+    cache. Their requests only need the grid/size metadata that sizes the
+    placeholder range.
+
+    Derived, not user-settable: `VllmConfig.__post_init__` sets this to True
+    on EC consumers, and on KV consumers unless `language_model_only` is set
+    without `enable_mm_embeds`. Everywhere else it stays False so that a request
+    which forgets its embeddings still fails fast in the frontend, with a clear
+    error, rather than deep inside the model."""
 
     @field_validator("limit_per_prompt", mode="before")
     @classmethod

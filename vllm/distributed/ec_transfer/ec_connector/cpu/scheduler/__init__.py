@@ -25,6 +25,8 @@ from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     get_encoder_output_width,
 )
 from vllm.distributed.ec_transfer.ec_connector.utils import (
+    PlaceholderMetadataResolver,
+    collect_ec_item_metadata,
     consumer_cannot_encode_locally,
 )
 from vllm.logger import init_logger
@@ -61,6 +63,7 @@ class ECCPUScheduler:
         self._region = create_ec_shared_region(vllm_config)
         # Block allocator + LRU eviction policy for the shared region.
         self._cache = EmbeddingCache(self._region.num_blocks)
+        self._metadata_resolver = PlaceholderMetadataResolver(vllm_config.model_config)
 
         # mm_hash → block IDs allocated this step for GPU→mmap saves.
         self._pending_saves: dict[str, list[int]] = {}
@@ -412,13 +415,10 @@ class ECCPUScheduler:
         """Resolve an unavailable remote encoding and clear its wait budget."""
         mm_hash = feature.identifier
         self._deferred_since.pop((request.request_id, mm_hash), None)
-        data = feature.data
-        # Requests forwarded by the proxy keep their original model inputs.
-        # Flash-Next consumer-only workers have no vision tower.
-        if (
-            not self._requires_remote
-            and data
-            and any(value.data is not None for value in data.values())
+        # Flash-Next consumer-only workers have no vision tower. A
+        # metadata-only item carries nothing the encoder can run on either.
+        if not self._requires_remote and self._metadata_resolver.has_encoder_input(
+            feature
         ):
             request.ec_transfer_params = dict(request.ec_transfer_params or {})
             request.ec_transfer_params.pop(mm_hash, None)
@@ -738,15 +738,21 @@ class ECCPUScheduler:
         if not request.mm_features:
             return False, None
 
-        items: dict[str, dict[str, Any]] = {}
+        items = collect_ec_item_metadata(request.mm_features, self._metadata_resolver)
 
         for feature in request.mm_features:
             mm_hash = feature.identifier
             entry = self._cache.get(mm_hash)
             if entry is None:
-                # No usable source address for an entry never saved or evicted.
+                # Never saved, or evicted since. Publishing placeholder
+                # metadata without an address invites an orchestrator to
+                # rewrite the media into a reference to an encoding no
+                # consumer can fetch, leaving the decoder nothing to embed.
+                # Publish neither, so the media stays on the request.
+                items[mm_hash]["metadata"] = {}
                 logger.debug(
-                    "EC producer: mm_hash=%s absent at request_finished",
+                    "EC producer: mm_hash=%s absent at request_finished; "
+                    "announcing no metadata so the media is not rewritten away",
                     mm_hash,
                 )
                 continue
@@ -758,7 +764,7 @@ class ECCPUScheduler:
             # as a miss.
             assert entry.shape is not None
             size_bytes = len(entry.block_ids) * self._region.block_size_bytes
-            items[mm_hash] = dict(
+            items[mm_hash].update(
                 peer_host=self._peer_host,
                 peer_port=self._peer_port,
                 size_bytes=size_bytes,

@@ -14,7 +14,14 @@ It applies to Qwen3.8 Flash-Next and Hy4-flash. Text-only requests skip the enco
 
 1. The proxy receives the chat request and sends its images and videos to the encoder instance.
 2. The encoder instance computes the embeddings and stores them through an **EC connector**: a shared directory by default, or CPU memory with NIXL for GPU encoders on another host.
-3. The proxy sends the original request to the inference server, which loads the stored embeddings instead of running the vision encoder.
+3. The encoder reports, for each item, the few numbers that size its place in the prompt: the patch grid, and for a video also its frame timestamps.
+4. The proxy replaces each image and video with a reference that carries only these numbers and sends the request to the inference server. The inference server builds the prompt from them and loads the stored embeddings, so it neither receives nor decodes, resizes or runs the vision encoder on the media.
+
+When the encoder reports nothing for an item, for example an older encoder, the proxy sends the original media of that modality instead, under the same embedding key. `vllm epd-proxy --no-rewrite` always sends the original media, for comparisons.
+
+The proxy keys each item by a hash of its URL or data, or by the `uuid` the client gives the item. The same URL therefore reuses its stored embedding across requests; give an item its own `uuid` if the content behind a URL changes.
+
+An encoder on an NVIDIA GPU can also run the image and video transform on the GPU with `--mm-processor-device cuda` (with `serve-epd`: in `--encoder-args`). The default, `auto`, does so only when the encoder also uses `--mm-tensor-ipc torch_shm`, and otherwise keeps the transform on the CPU. The inference server refuses the option, since it shares its GPU with the language model.
 
 Both instances must run the **same ReVolta version**, use the **same `--model` path string** and dtype, and apply the **same media processing options** (image size limit, video frames and so on). The version, path and dtype form a compatibility fingerprint (with NIXL also the size of each transfer block), and the inference server rejects embeddings with another one. The media options are not part of it: see [Known limits](#known-limits).
 
@@ -151,7 +158,7 @@ Set the limit in the inference server's options, for example `--engine-args='--c
 
 ## Known limits
 
-- **Media options must match on both instances.** The embeddings are found by a key that includes the media and the request's own processing options, but not the server's defaults. `serve-epd` passes the inference server's options to the encoder. Instances started separately with different options: with the shared-directory connector, the inference server rejects an embedding whose row count does not match and fails that request with an error in its log; differences that keep the row count are not detected.
+- **Media options must match on both instances.** The embeddings are found by a key that includes the media and the request's own processing options, but not the server's defaults. `serve-epd` passes the inference server's options to the encoder. With metadata references the inference server sizes each item from the encoder's report. When the proxy sends the original media instead, instances started separately with different options can disagree: with the shared-directory connector, the inference server rejects an embedding whose row count does not match and fails that request with an error in its log; differences that keep the row count are not detected.
 - **The shared directory must be writable by both instances.** An instance that cannot write it stops when it has to create an entry there, for example when it looks up an embedding that is missing.
 - **libmtmd does not support `--video-pruning-rate` above 0** for Flash-Next; the encoder refuses to start with it.
 - **libmtmd works with the shared-directory connector only.** When it rejects an output (wrong token count, all zeros or non-finite values), it does not store it and the inference server fails that request; only the shared-directory connector ends such a request cleanly. Requests with the same embedding key keep failing until the encoder evicts the entry from its cache or restarts.

@@ -4,8 +4,15 @@ When and how to run a separate encoder, its backends and its speed on CPUs and M
 
 The proxy supports static encoder and inference URLs, or launcher-managed
 registration. Image items assigned to the same encoder are sent together;
-audio and video items are sent individually. Original media is forwarded to
-the inference server, together with the encoder's EC transfer parameters.
+audio and video items are sent individually. Each item goes to the encoder
+under a `uuid`, the client's own or a hash of its URL or data. The encoder
+reports each item's placeholder metadata (the patch grid, and for a video its
+frame timestamps), and the proxy forwards the item to the inference server as
+an `image_embeds` or `video_embeds` reference carrying that metadata as JSON
+arrays, with the same `uuid` and the encoder's EC transfer parameters. When
+the encoder reports no metadata for an item, every item of that modality is
+forwarded as the original media under its `uuid`. `--no-rewrite` forwards the
+original media of every request.
 Other GET requests that the proxy does not handle itself, such as `/version`
 and `/metrics`, are answered by an inference server.
 
@@ -28,7 +35,7 @@ are ready. The temporary EC directory follows `TMPDIR`.
 
 ## Raising media limits with a separate encoder
 
-The out-of-the-box limits for Qwen3.8 Flash-Next (images resized to at most 1,048,576 pixels, 16 sampled video frames, and 16 images and 1 video per request) are sized for a single server that runs the vision encoder on the same GPU as the language model. With a separate encoder, the vision encoder's weights, compute and activations move to the encoder instance. A larger image limit then costs the inference server mainly more image tokens per image: longer prefill, more KV cache, and room for the larger image embeddings. The inference server still receives the original media, so its media decode budgets and context length still apply. You can therefore raise the limits for an EPD deployment as your inference server's memory allows, for example by adding `--mm-processor-kwargs.images_kwargs.max_pixels=4194304` to the same `--engine-args` as the inference server's other options; `serve-epd` passes the value to the encoder. On a CPU encoder, encoding time grows with the image size. See [Multimodal input limits](../../../docs/multimodal.md#defaults-and-overrides) for the defaults and how to change them.
+The out-of-the-box limits for Qwen3.8 Flash-Next (images resized to at most 1,048,576 pixels, 16 sampled video frames, and 16 images and 1 video per request) are sized for a single server that runs the vision encoder on the same GPU as the language model. With a separate encoder, the vision encoder's weights, compute and activations move to the encoder instance. A larger image limit then costs the inference server mainly more image tokens per image: longer prefill, more KV cache, and room for the larger image embeddings. The inference server receives metadata references instead of the media, so its context length still applies, and its media decode budgets apply when the proxy forwards the media. You can therefore raise the limits for an EPD deployment as your inference server's memory allows, for example by adding `--mm-processor-kwargs.images_kwargs.max_pixels=4194304` to the same `--engine-args` as the inference server's other options; `serve-epd` passes the value to the encoder. On a CPU encoder, encoding time grows with the image size. See [Multimodal input limits](../../../docs/multimodal.md#defaults-and-overrides) for the defaults and how to change them.
 
 When you start the encoder and inference server separately, set the same media processing options on both. With the shared-directory connector and an inference server that does not load the vision encoder, a request whose encoding has a different number of rows from the inference server's placeholders fails, and the inference server logs the row-count mismatch; differences that keep the row count unchanged are not detected.
 
@@ -84,5 +91,7 @@ NIXL transfer with `ECCPUConnector` is experimental.
   image and one video with per-video `second_per_grid_ts` fails as a whole.
 - Per-item processing kwargs in requests with multiple videos can produce
   different cache keys on the encoder and inference engine.
+- The proxy keys an item without a `uuid` by its URL, so content that changes
+  behind the same URL reuses the earlier embedding.
 
-The proxy incorporates vLLM changes #52491, #57095, #54176 and #56657.
+The proxy incorporates vLLM changes #50390, #52491, #54176, #54242, #56090, #56657, #57095, #57887 and #62573.

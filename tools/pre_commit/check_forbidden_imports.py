@@ -71,7 +71,6 @@ CHECK_IMPORTS = {
         allowed_files={
             "setup.py",
             # Standalone release tools use only the Python standard library.
-            "tools/mtmd_libs/build.py",
             "tools/check_encoder_wheels.py",
         },
     ),

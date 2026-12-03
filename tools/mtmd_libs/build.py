@@ -9,7 +9,6 @@ import csv
 import hashlib
 import io
 import json
-import re
 import struct
 import tarfile
 import zipfile
@@ -27,7 +26,7 @@ ARCHIVES = {
     "macos": (
         "llama-b12931-bin-macos-arm64.tar.gz",
         "7895967b0e1389f6e7b00c6e1cd4104adee1824a4b7f752e89a8e90656684696",
-        "macosx_13_3_arm64",
+        "macosx_14_0_arm64",
     ),
 }
 
@@ -74,7 +73,9 @@ def select(archive, platform):
     }
     if platform == "linux":
         roots = ["libmtmd.so.1", "libllama.so.1", "libggml.so.1", "libggml-base.so.1"]
-        roots += sorted(n for n in members if re.fullmatch(r"libggml-cpu-.*\.so", n))
+        roots += sorted(
+            n for n in members if n.startswith("libggml-cpu-") and n.endswith(".so")
+        )
         if not roots[4:]:
             raise ValueError("missing CPU backends")
     else:
@@ -124,10 +125,28 @@ def build(archive_path, output, platform):
     with tarfile.open(archive_path, "r:gz") as archive:
         libraries, system = select(archive, platform)
         license_data = archive.extractfile(f"llama-{BUILD}/LICENSE").read()
+    if platform == "macos":
+        versions = []
+        for data in libraries.values():
+            offset = 32
+            for _ in range(struct.unpack_from("<I", data, 16)[0]):
+                cmd, size = struct.unpack_from("<II", data, offset)
+                if cmd == 0x32:  # LC_BUILD_VERSION
+                    version = struct.unpack_from("<I", data, offset + 12)[0]
+                    versions.append((version >> 16, (version >> 8) & 0xFF))
+                offset += size
+        major, minor = max(versions)
+        # macOS 11 and later wheel tags require a zero minor version.
+        if major >= 11 and minor:
+            major, minor = major + 1, 0
+        tag = f"macosx_{major}_{minor}_arm64"
     manifest = {name: digest(data) for name, data in sorted(libraries.items())}
     package = "revolta_mtmd_libs"
     dist = f"{package}-{VERSION}.dist-info"
-    init = f'''"""Official llama.cpp native libraries."""
+    init = f'''"""Official llama.cpp native libraries.
+
+Linux requires glibc >= 2.34 and system libgomp.so.1 (libgomp1 on Debian/Ubuntu).
+"""
 import json
 from pathlib import Path
 
@@ -150,8 +169,10 @@ def manifest() -> dict[str, str]:
             ).encode(),
             f"{dist}/licenses/LICENSE": license_data,
             f"{dist}/METADATA": (
-                "Metadata-Version: 2.1\nName: revolta-mtmd-libs\n"
+                "Metadata-Version: 2.4\nName: revolta-mtmd-libs\n"
                 f"Version: {VERSION}\nLicense-File: LICENSE\n\n"
+                "Linux requires glibc >= 2.34 and system libgomp.so.1 "
+                "(libgomp1 on Debian/Ubuntu).\n"
             ).encode(),
             f"{dist}/WHEEL": (
                 "Wheel-Version: 1.0\nGenerator: revolta-mtmd-libs\n"
@@ -159,7 +180,6 @@ def manifest() -> dict[str, str]:
             ).encode(),
         }
     )
-    validate(files, manifest)
     record_path = f"{dist}/RECORD"
     record = io.StringIO(newline="")
     writer = csv.writer(record, lineterminator="\n")

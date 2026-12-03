@@ -80,7 +80,7 @@ def make_wheel(path, name, version, requirement=None, native=False):
     with zipfile.ZipFile(path, "w") as wheel:
         wheel.writestr(f"{name}-1.dist-info/METADATA", metadata)
         if native:
-            wheel.writestr("vllm/native.so", b"library")
+            wheel.writestr("vllm/vllm-rs", b"\x7fELF" + b"library")
 
 
 def test_release_check(tmp_path):
@@ -98,6 +98,14 @@ def test_release_check(tmp_path):
         check_encoder_wheels.check(main, encoder)
     make_wheel(
         encoder, "revolta-encoder", "0.2.2", 'revolta-mtmd-libs==1.0; extra == "mtmd"'
+    )
+    with pytest.raises(ValueError, match="mtmd extra"):
+        check_encoder_wheels.check(main, encoder)
+    make_wheel(
+        encoder,
+        "revolta-encoder",
+        "0.2.2",
+        requirement + '\nRequires-Dist: revolta-mtmd-libs==1.0; extra == "mtmd"',
     )
     with pytest.raises(ValueError, match="mtmd extra"):
         check_encoder_wheels.check(main, encoder)

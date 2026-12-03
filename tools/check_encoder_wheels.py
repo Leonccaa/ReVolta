@@ -28,18 +28,34 @@ def check(main_path, encoder_path):
             raise ValueError("not a revolta-encoder wheel")
         if main_meta["Version"] != encoder_meta["Version"]:
             raise ValueError("wheel versions differ")
-        if any(
-            re.search(r"\.(so(?:\.[0-9.]+)?|dylib|dll|pyd)$", name, re.I)
-            for name in encoder.namelist()
-        ):
-            raise ValueError("encoder wheel contains native files")
+        magic = (
+            b"\x7fELF",
+            b"MZ",
+            b"\xfe\xed\xfa\xce",
+            b"\xce\xfa\xed\xfe",
+            b"\xfe\xed\xfa\xcf",
+            b"\xcf\xfa\xed\xfe",
+            b"\xca\xfe\xba\xbe",
+            b"\xbe\xba\xfe\xca",
+            b"\xca\xfe\xba\xbf",
+            b"\xbf\xba\xfe\xca",
+        )
+        for name in encoder.namelist():
+            with encoder.open(name) as file:
+                if file.read(4).startswith(magic):
+                    raise ValueError("encoder wheel contains native files")
         requirements = encoder_meta.get_all("Requires-Dist", [])
         expected = re.compile(
             rf"""^revolta[-_.]mtmd[-_.]libs\s*\(?==\s*{re.escape(VERSION)}"""
             r"""\)?\s*;\s*extra\s*==\s*["']mtmd["']\s*$""",
             re.I,
         )
-        if sum(bool(expected.fullmatch(item)) for item in requirements) != 1:
+        mtmd = [
+            item
+            for item in requirements
+            if re.match(r"^revolta[-_.]mtmd[-_.]libs(?=\s|[;(<>=!~\[]|$)", item, re.I)
+        ]
+        if len(mtmd) != 1 or not expected.fullmatch(mtmd[0]):
             raise ValueError("mtmd extra does not pin the expected version")
 
 

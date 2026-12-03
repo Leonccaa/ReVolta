@@ -1379,11 +1379,12 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
                 ):
                     video_scoped_kwargs["fps"] = None
 
-                video_outputs = super()._call_hf_processor(
-                    prompt=video_placeholder,
-                    mm_data=video_mm_data,
-                    mm_kwargs=video_mm_kwargs,
-                    tok_kwargs=tok_kwargs,
+                # The kwargs are merged and resolved; do not merge them with
+                # the configured kwargs again.
+                video_outputs = self.info.ctx.call_hf_processor_merged(
+                    self.info.get_hf_processor(**video_mm_kwargs),
+                    dict(text=video_placeholder, **video_mm_data),
+                    video_mm_kwargs | dict(tok_kwargs),
                 )
 
                 video_grid_thw_lst.append(video_outputs["video_grid_thw"])
@@ -1399,11 +1400,10 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
         else:
             video_outputs = dict()
 
-        processed_outputs = super()._call_hf_processor(
-            prompt=prompt,
-            mm_data=mm_data,
-            mm_kwargs=merged_mm_kwargs,
-            tok_kwargs=tok_kwargs,
+        processed_outputs = self.info.ctx.call_hf_processor_merged(
+            self.info.get_hf_processor(**merged_mm_kwargs),
+            dict(text=prompt, **mm_data),
+            merged_mm_kwargs | dict(tok_kwargs),
         )
         combined_outputs = dict(
             processed_outputs,

@@ -514,6 +514,32 @@ def test_min_pixels_and_do_resize_keep_default_budget(mm_model_config):
     assert "total max_pixels budget" in str(error.value.__cause__)
 
 
+@pytest.mark.parametrize(
+    "operator,request_kwargs",
+    [
+        ({"min_pixels": 65_536}, {}),
+        ({"images_kwargs": {"min_pixels": 65_536}}, {}),
+        ({}, {"min_pixels": 65_536}),
+        ({}, {"images_kwargs": {"min_pixels": 65_536}}),
+    ],
+)
+def test_explicit_min_pixels(checkpoint_assets, operator, request_kwargs):
+    # An explicit min_pixels upscales a small image as the equivalent
+    # size.shortest_edge does, rather than falling back to the default.
+    image = Image.new("RGB", (64, 64))
+    size_form = MULTIMODAL_REGISTRY.create_processor(
+        _config(
+            checkpoint_assets, {"images_kwargs": {"size": {"shortest_edge": 65_536}}}
+        )
+    )
+    expected = _apply(size_form, "image", image, {})
+    processor = MULTIMODAL_REGISTRY.create_processor(
+        _config(checkpoint_assets, operator)
+    )
+    assert expected[1] == 72
+    assert _apply(processor, "image", image, request_kwargs) == expected
+
+
 def test_video_apply_preserves_timestamps(mm_model_config):
     processor = MULTIMODAL_REGISTRY.create_processor(mm_model_config)
     hf = processor.info.get_hf_processor()

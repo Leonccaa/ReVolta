@@ -410,3 +410,85 @@ def test_other_models_keep_mm_limits(monkeypatch):
     model_config = _limit_config("Qwen3VLForConditionalGeneration", {})
     vllm_config._apply_default_mm_limits(model_config)
     assert model_config.multimodal_config.limit_per_prompt == {}
+
+
+def _video_grid(info, frames, height, width, request=None):
+    """Run the video through the model's real HF processor call."""
+    processor = Qwen3VLMultiModalProcessor(info, Qwen3VLDummyInputsBuilder(info))
+    metadata = dict(
+        fps=8.0,
+        total_num_frames=frames,
+        frames_indices=list(range(frames)),
+        do_sample_frames=False,
+    )
+    video = np.zeros((frames, height, width, 3), dtype=np.uint8)
+    result = processor._call_hf_processor(
+        prompt="<|vision_start|><|video_pad|><|vision_end|>",
+        mm_data={"videos": [(video, metadata)]},
+        mm_kwargs=request or {},
+        tok_kwargs={},
+    )
+    return result["video_grid_thw"].tolist()
+
+
+@pytest.mark.parametrize(
+    "operator,request_kwargs",
+    [
+        ({"videos_kwargs": {"max_pixels": 4194304}}, {}),
+        ({"max_pixels": 4194304}, {}),
+        (
+            {"videos_kwargs": {"max_pixels": 1048576}},
+            {"videos_kwargs": {"size": {"longest_edge": 4194304}}},
+        ),
+        ({}, {"videos_kwargs": {"max_pixels": 4194304}}),
+    ],
+)
+def test_video_pixel_alias_reaches_processor(info_factory, operator, request_kwargs):
+    # The min/max_pixels aliases are folded into size once; HF must not get
+    # them back from the configured kwargs.
+    expected = _video_grid(
+        info_factory({"videos_kwargs": {"size": {"longest_edge": 4194304}}}),
+        4,
+        2048,
+        2048,
+    )
+    assert expected != _video_grid(info_factory({}), 4, 2048, 2048)
+    assert _video_grid(info_factory(operator), 4, 2048, 2048, request_kwargs) == (
+        expected
+    )
+
+
+def test_video_pixel_alias_dummy_profile(info_factory):
+    info = info_factory({"videos_kwargs": {"max_pixels": 4194304}})
+    processor = Qwen3VLMultiModalProcessor(info, Qwen3VLDummyInputsBuilder(info))
+    dummy = processor.dummy_inputs.get_dummy_mm_data(
+        seq_len=524288, mm_counts={"video": 1}, mm_options={}
+    )
+    result = processor._call_hf_processor(
+        prompt="<|vision_start|><|video_pad|><|vision_end|>",
+        mm_data={"videos": dummy["video"]},
+        mm_kwargs={},
+        tok_kwargs={},
+    )
+    t, h, w = result["video_grid_thw"][0].tolist()
+    assert t * h * w * 16**2 * 2 <= 4194304
+
+
+@pytest.mark.parametrize(
+    "image_pixels,decode_bytes,tokens",
+    [
+        (16777216, 536870912, 16384),
+        # 0 disables the per-image limit; the request decode budget remains.
+        (0, 536870912, 131072),
+        (0, 33554432, 8192),
+        # With both disabled, the checkpoint's own max_pixels.
+        (0, 0, 16384),
+    ],
+)
+def test_no_resize_estimate_follows_loader_limits(
+    info_factory, monkeypatch, image_pixels, decode_bytes, tokens
+):
+    monkeypatch.setattr(envs, "VLLM_MAX_IMAGE_PIXELS", image_pixels)
+    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", decode_bytes)
+    info = info_factory({"images_kwargs": {"do_resize": False}})
+    assert info.get_max_image_tokens() == tokens

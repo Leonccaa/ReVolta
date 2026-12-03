@@ -101,8 +101,10 @@ class HYV4VLProcessingInfo(BaseProcessingInfo):
                 merged, operator, scope, component.size, default, label
             )
             # The checkpoint also stores the min/max_pixels aliases, and the
-            # processor prefers them to size.
+            # processor prefers them to size. An explicit min_pixels wins.
             size = merged[scope]["size"]
+            if (min_pixels := merged[scope].get("min_pixels")) is not None:
+                size["shortest_edge"] = min_pixels
             merged[scope]["min_pixels"] = size["shortest_edge"]
             merged[scope]["max_pixels"] = size["longest_edge"]
         videos = merged["videos_kwargs"]
@@ -342,7 +344,7 @@ class HYV4VLMultiModalProcessor(BaseMultiModalProcessor[HYV4VLProcessingInfo]):
             timestamps = output.pop("video_timestamps", None)
             return output
 
-        output = self.info.ctx.call_hf_processor(
+        output = self.info.ctx.call_hf_processor_merged(
             process_media,
             processor_data,
             dict(

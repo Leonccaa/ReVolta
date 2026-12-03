@@ -1242,6 +1242,33 @@ class Qwen2VLDummyInputsBuilder(BaseDummyInputsBuilder[Qwen2VLProcessingInfo]):
 
 
 class Qwen2VLMultiModalProcessor(BaseMultiModalProcessor[Qwen2VLProcessingInfo]):
+    def _merge_hf_processor_kwargs(
+        self,
+        mm_kwargs: Mapping[str, object],
+    ) -> dict[str, object]:
+        # Use the same merge and size aliases as the token estimates.
+        merged_mm_kwargs = self.info._merge_and_resolve_mm_processor_kwargs(mm_kwargs)
+        hf_processor = self.info.get_hf_processor()
+        for scope, component in (
+            ("images_kwargs", "image_processor"),
+            ("videos_kwargs", "video_processor"),
+        ):
+            scoped_kwargs = merged_mm_kwargs.get(scope)
+            # The HF processors require both `size` edges; fill a partial
+            # override from the processor defaults, as the estimates do.
+            if scoped_kwargs and scoped_kwargs.keys() & {
+                "size",
+                "min_pixels",
+                "max_pixels",
+            }:
+                merged_mm_kwargs[scope] = dict(scoped_kwargs) | {
+                    "size": self.info._get_vision_size(
+                        scoped_kwargs,
+                        default_size=getattr(hf_processor, component).size,
+                    )
+                }
+        return merged_mm_kwargs
+
     def _get_prompt_updates(
         self,
         mm_items: MultiModalDataItems,

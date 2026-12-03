@@ -399,9 +399,21 @@ class InputProcessingContext:
         Call `hf_processor` on the prompt `data`
         (text, image, audio...) with configurable options `kwargs`.
         """
-        assert callable(hf_processor)
+        return self.call_hf_processor_merged(
+            hf_processor, data, self.get_merged_mm_kwargs(kwargs)
+        )
 
-        merged_kwargs = self.get_merged_mm_kwargs(kwargs)
+    def call_hf_processor_merged(
+        self,
+        hf_processor: Callable[..., BatchFeature] | ProcessorMixin,
+        data: Mapping[str, object],
+        merged_kwargs: Mapping[str, object],
+    ) -> BatchFeature:
+        """
+        Like `call_hf_processor`, for `merged_kwargs` that already include
+        the configured `mm_processor_kwargs`, so they are not merged again.
+        """
+        assert callable(hf_processor)
 
         allowed_kwargs = get_allowed_kwarg_only_overrides(
             hf_processor,

@@ -1161,11 +1161,18 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         Call the HF processor on the prompt text and
         associated multi-modal data.
         """
-        return self.info.ctx.call_hf_processor(
+        return self.info.ctx.call_hf_processor_merged(
             self.info.get_hf_processor(**mm_kwargs),
             dict(text=prompt, **mm_data),
-            dict(**mm_kwargs, **tok_kwargs),
+            self._merge_hf_processor_kwargs(mm_kwargs) | dict(tok_kwargs),
         )
+
+    def _merge_hf_processor_kwargs(
+        self,
+        mm_kwargs: Mapping[str, object],
+    ) -> dict[str, object]:
+        """Merge the configured and request kwargs passed to the HF processor."""
+        return self.info.ctx.get_merged_mm_kwargs(mm_kwargs)
 
     def _hf_processor_applies_updates(
         self,
@@ -1312,13 +1319,14 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         )
         processor_data, passthrough_data = self._get_hf_mm_data(valid_mm_items)
 
-        processed_data = self.info.ctx.call_hf_processor(
+        processed_data = self.info.ctx.call_hf_processor_merged(
             partial(
                 call_hf_processor_mm_only,
                 self.info.get_hf_processor(**hf_processor_mm_kwargs),
             ),
             processor_data,
-            dict(**hf_processor_mm_kwargs, **tokenization_kwargs),
+            self._merge_hf_processor_kwargs(hf_processor_mm_kwargs)
+            | dict(tokenization_kwargs),
         )
         processed_data.update(passthrough_data)
 

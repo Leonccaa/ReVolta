@@ -352,3 +352,45 @@ def test_get_image_size_with_most_features(
         t, h, w = grid_thw[0]
         tokens = (t * h * w) // (merge_size**2)
         assert tokens < max_tokens
+
+
+@pytest.mark.parametrize("model_id", ["Qwen/Qwen2-VL-2B-Instruct"])
+@pytest.mark.parametrize(
+    "request_kwargs",
+    [
+        {"images_kwargs": {"size": {"shortest_edge": 3136, "longest_edge": 512**2}}},
+        {"images_kwargs": {"max_pixels": 512**2}},
+    ],
+)
+def test_request_size_alias_reaches_processor(
+    image_assets: ImageTestAssets,
+    model_id: str,
+    request_kwargs: dict[str, object],
+):
+    """A request `size` overrides a configured `max_pixels` in real processing,
+    as the equivalent `max_pixels` does, and matches the estimate."""
+    ctx = build_model_context(
+        model_id,
+        mm_processor_kwargs={"max_pixels": 1024**2},
+        limit_mm_per_prompt={"image": 1},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    info = processor.info
+    image = image_assets[0].pil_image
+
+    # The HF call made for items missing from the processing cache.
+    processed = processor._apply_hf_processor_mm_only(
+        mm_items=info.parse_mm_data({"image": [image]}),
+        hf_processor_mm_kwargs=request_kwargs,
+        tokenization_kwargs={},
+    )
+    hf_processor = info.get_hf_processor()
+    tokens = int(processed["image_grid_thw"].prod()) // 4
+
+    assert tokens == 330
+    assert tokens == info.get_num_image_tokens(
+        image_width=image.width,
+        image_height=image.height,
+        image_processor=hf_processor.image_processor,
+        mm_kwargs=request_kwargs,
+    )

@@ -19,7 +19,7 @@ ReVolta uses the upstream vLLM and Hugging Face settings and keeps their upstrea
 | Decoded pixels per image or frame (`VLLM_MAX_IMAGE_PIXELS`) | 16,777,216 | 16,777,216 |
 | Startup log | `Qwen4Exp image max_pixels=... source=...` | `HYV4 image max_pixels=... source=...`, `HYV4 video max_pixels=... source=...`, `HYV4 video max_frames=... source=...` |
 
-The startup memory profile uses the same effective values as processing. Both models also log `Multimodal limit image=... source=...` and `Multimodal limit video=... source=...` for the item counts. The log `source` is `default`, `operator` or `request`. The item-count default applies on every GPU, including V100; other models keep the counts in [Item counts per request](#item-counts-per-request).
+The startup memory profile uses the same effective values as processing. Both models also log `Multimodal limit image=... source=...` and `Multimodal limit video=... source=...` for the item counts. The log `source` is `default`, `operator` or `request`. The item-count default applies on CUDA GPUs, including V100; on other platforms, and for other models, the counts in [Item counts per request](#item-counts-per-request) apply.
 
 ### Differences from upstream defaults
 
@@ -30,7 +30,7 @@ The startup memory profile uses the same effective values as processing. Both mo
 | `VLLM_MAX_IMAGE_PIXELS` | 16,777,216 | 178,956,970 |
 | Hy4-flash video (`max_frames`, video `max_pixels`) | 16 frames, 12,582,912 pixels | The processor's 2,048 frames and 61,440,000 pixels |
 
-The upstream 1Cat release scripts disable video and do not limit image pixels.
+The upstream 1Cat release scripts disable video and do not set an image pixel limit explicitly; the image processor default still applies.
 
 ### Changing a default
 
@@ -57,14 +57,14 @@ A request can change processor settings only when the server runs with `--trust-
 
 `do_resize: false` turns off resizing as each image processor defines it, and the two processors differ:
 
-- **Qwen3.8 Flash-Next** (Qwen2-VL image processor): the image is neither resized nor checked against `max_pixels`, so only `VLLM_MAX_IMAGE_PIXELS` (16,777,216 by default) bounds it. One image can then take up to about 16,000 visual tokens (16,384 at 4096 × 4096) instead of 1,024. The startup estimate assumes the largest image that `VLLM_MAX_IMAGE_PIXELS` allows, so the encoder cache and memory profile grow to match and less memory is left for the KV cache.
+- **Qwen3.8 Flash-Next** (Qwen2-VL image processor): the image is neither resized nor checked against `max_pixels`, so only `VLLM_MAX_IMAGE_PIXELS` (16,777,216 by default) bounds it. One image can then take up to about 16,000 visual tokens (16,384 at 4096 × 4096) instead of 1,024. The startup estimate assumes the largest image that `VLLM_MAX_IMAGE_PIXELS` allows, so the encoder cache and memory profile grow to match and less memory is left for the KV cache. With `VLLM_MAX_IMAGE_PIXELS=0` (no per-image limit), the estimate uses the request decode budget instead, `VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES` / 4 pixels (131,072 tokens by default); with both set to 0, it uses the checkpoint's `max_pixels` (16,777,216), and a larger image is rejected when its tokens exceed the encoder cache. The image sides must still be multiples of 32 (patch size × merge size); for example, 1280 × 720 fails with an error.
 - **Hy4-flash**: the image processor still checks `max_pixels` without resizing. With only `do_resize: false`, an image above 1,048,576 pixels is rejected with `Image exceeds max_pixels with resizing disabled`, and an image whose sides are not multiples of 32 is rejected with `Image dimensions must align with patch_size * merge_size`. To accept larger images, also set `max_pixels`, for example `{"images_kwargs": {"do_resize": false, "max_pixels": 4194304}}`. The startup estimate uses the largest aligned image within `max_pixels`.
 
-For video, `do_resize: false` stops per-frame resizing but keeps the video pixel budget: on Hy4-flash, 16 frames of 1024 × 1024 are rejected with `Processed video exceeds its total max_pixels budget`. To accept larger video, set the video `max_pixels` explicitly.
+For video on Hy4-flash, `do_resize: false` stops per-frame resizing, but the processor still checks the video pixel budget: 16 frames of 1024 × 1024 are rejected with `Processed video exceeds its total max_pixels budget`. To accept larger video, set the video `max_pixels` explicitly. On Qwen3.8 Flash-Next, video without resizing is not covered by the startup estimate; see [Support and known limits](known-limits.md#multimodal-input).
 
 ### Profiling options in `--limit-mm-per-prompt`
 
-`--limit-mm-per-prompt` also accepts a mapping per modality, for example `'{"image": {"count": 16, "width": 1024, "height": 1024}, "video": {"count": 1, "num_frames": 16}}'`. `width`, `height` and `num_frames` set the dummy input of the startup memory profile only. They do not resize or limit real input; use `--mm-processor-kwargs` and `--media-io-kwargs` for that. Values smaller than the real limits make the profile underestimate memory use.
+`--limit-mm-per-prompt` also accepts a mapping per modality, for example `'{"image": {"count": 16, "width": 1024, "height": 1024}, "video": {"count": 1, "num_frames": 16}}'` (Hy4-flash). `width`, `height` and `num_frames` set the dummy input of the startup memory profile only. They do not resize or limit real input; use `--mm-processor-kwargs` and `--media-io-kwargs` for that. Values smaller than the real limits make the profile underestimate memory use. The Qwen3.8 Flash-Next dummy video has 2 frames, and a larger `num_frames` is ignored with a warning.
 
 ### With a separate encoder
 

@@ -22,7 +22,9 @@ from vllm.entrypoints.cli.serve_epd import _backend_args, _serve_parser
         ("interleave_mm_strings", "--interleave-mm-strings"),
         ("language_model_only", "--language-model-only"),
         ("limit_mm_per_prompt", "--limit-mm-per-prompt.image=2"),
+        ("limit_mm_per_prompt", "--limit-mm-per-prompt null"),
         ("media_io_kwargs", "--media_io_kw.video.num_frames 16"),
+        ("media_io_kwargs", "--media-io-kwargs null"),
         (
             "mm_processor_kwargs",
             "--mm-processor-kw.max_pixels=65536 --mm-processor-kwargs.min_pixels=32768",
@@ -30,6 +32,8 @@ from vllm.entrypoints.cli.serve_epd import _backend_args, _serve_parser
         ("model_impl", "--model-impl vllm"),
         ("revision", "--revision=revision"),
         ("served_model_name", "--served-model vision -1"),
+        ("served_model_name", "--served-model-name=-1.0"),
+        ("revision", "--revision=-1.0"),
         ("skip_tokenizer_init", "--skip-tokenizer-init"),
         ("tokenizer", "--tokenizer tokenizer"),
         ("tokenizer_mode", "--tokenizer-mode hf"),
@@ -54,7 +58,6 @@ def test_media_round_trip(dest, args):
         "--served-model vision -1",
         "--mm_processor_kwargs.min_pixels=64",
         "--trust-remote-code",
-        "--revision old --enable-mm-embeds",
     ],
 )
 def test_encoder_media_options_rejected(args):
@@ -78,8 +81,18 @@ def test_non_media_options_pass_through():
     assert "--io-processor-plugin" not in encoder
 
 
-def test_launcher_model_is_kept(capfd):
-    encoder, engine = _backend_args("--model other --dtype float", "--model=ignored")
-    assert encoder == ["--dtype", "float"]
-    assert engine == []
-    assert "Ignoring --model" in "".join(capfd.readouterr())
+@pytest.mark.parametrize(
+    ("encoder_args", "engine_args"),
+    [("--model other", ""), ("", "--model=other")],
+)
+def test_backend_model_rejected(encoder_args, engine_args):
+    with pytest.raises(ValueError, match="serve-epd MODEL argument"):
+        _backend_args(encoder_args, engine_args)
+
+
+def test_dotted_value_that_looks_like_model_is_kept():
+    args = "--hf-overrides.id2label.0 --model="
+    encoder, engine = _backend_args("", args)
+    assert engine == shlex.split(args)
+    parsed = _serve_parser().parse_args(["test", *encoder])
+    assert parsed.hf_overrides == {"id2label": {"0": "--model="}}

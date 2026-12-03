@@ -81,6 +81,16 @@ sys.exit(asyncio.run(serve_epd.run(args)))
 """
 
 
+def _option(argv, name):
+    """Value of an option written as "name value" or "name=value"."""
+    for i, token in enumerate(argv):
+        if token == name:
+            return argv[i + 1]
+        if token.startswith(name + "="):
+            return token.split("=", 1)[1]
+    raise AssertionError(f"{name} not in {argv}")
+
+
 def free_ports():
     sockets = [socket.socket() for _ in range(3)]
     try:
@@ -143,11 +153,11 @@ async def test_real_processes_stop_together(tmp_path, cause):
             assert argv[len(argv) - 1 - argv[::-1].index("--dtype") + 1] == (
                 "bfloat16" if cause == "SIGINT" else "half"
             )
-            assert argv[argv.index("--served-model-name") + 1] == "test"
+            assert _option(argv, "--served-model-name") == "test"
         encoder_argv = children["encoder"]["argv"]
-        assert json.loads(
-            encoder_argv[encoder_argv.index("--mm-processor-kwargs") + 1]
-        ) == {"max_pixels": 1024}
+        assert json.loads(_option(encoder_argv, "--mm-processor-kwargs")) == {
+            "max_pixels": 1024
+        }
         assert "--trust-remote-code" in encoder_argv
         assert "--mm-encoder-only" in encoder_argv
         assert children["encoder"]["device"] == "cpu"

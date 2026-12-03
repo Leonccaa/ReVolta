@@ -58,23 +58,13 @@ def _backend_args(encoder_args: str, engine_args: str) -> tuple[list[str], list[
     encoder_tokens = shlex.split(encoder_args)
     engine_tokens = shlex.split(engine_args)
 
-    # The launcher owns the model, even if a backend argument supplies it.
-    for tokens in (encoder_tokens, engine_tokens):
-        for token in tokens[:]:
-            if token == "--model":
-                index = tokens.index(token)
-                del tokens[index : index + 2]
-                logger.warning(
-                    "Ignoring --model in backend arguments; use the launcher model"
-                )
-            elif token.startswith("--model="):
-                tokens.remove(token)
-                logger.warning(
-                    "Ignoring --model in backend arguments; use the launcher model"
-                )
-
     encoder = parser.parse_args(["placeholder", *encoder_tokens])
     engine = parser.parse_args(["placeholder", *engine_tokens])
+    if encoder.model != defaults.model or engine.model != defaults.model:
+        raise ValueError(
+            "Pass the model as the serve-epd MODEL argument, not as --model "
+            "in --encoder-args or --engine-args"
+        )
     conflicts = [
         name
         for name in sorted(_MEDIA_OPTIONS)
@@ -93,14 +83,18 @@ def _backend_args(encoder_args: str, engine_args: str) -> tuple[list[str], list[
         value = getattr(engine, dest)
         if value == getattr(defaults, dest):
             continue
+        # Media booleans default to False, so a changed value is True.
         if isinstance(value, bool):
-            encoder_tokens.append("--" + ("" if value else "no-") + name)
-        elif isinstance(value, dict):
-            encoder_tokens.extend(["--" + name, json.dumps(value)])
-        elif isinstance(value, list):
+            encoder_tokens.append("--" + name)
+        elif isinstance(value, list) and len(value) > 1:
             encoder_tokens.extend(["--" + name, *map(str, value)])
         else:
-            encoder_tokens.extend(["--" + name, str(value)])
+            # "--name=value" keeps values such as "-1.0" from reading as options.
+            if isinstance(value, list):
+                value = value[0]
+            elif value is None or isinstance(value, dict):
+                value = json.dumps(value)
+            encoder_tokens.append(f"--{name}={value}")
     return encoder_tokens, engine_tokens
 
 

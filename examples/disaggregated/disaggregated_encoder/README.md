@@ -10,7 +10,8 @@ CPU encoder and V100 inference server when CPU encoder support is installed.
 Pass additional options as `--encoder-args='--option value'` and
 `--engine-args='--option value'`. Set media processing options explicitly in
 `--engine-args` only; the launcher forwards them to the encoder. Setting a
-media option in `--encoder-args` causes a startup error.
+media option to a non-default value in `--encoder-args`, or passing `--model`
+in either, causes a startup error.
 When launching instances separately, use the same API model alias, dtype, and
 media processing options on both. A missing encoding fails the request when
 the consumer cannot encode locally; settings outside the compatibility
@@ -23,9 +24,9 @@ are ready. The temporary EC directory follows `TMPDIR`.
 
 ## Raising media limits with a separate encoder
 
-The out-of-the-box limits (images resized to at most 1,048,576 pixels, 16 sampled video frames, and the reference launch's 16 images and 1 video per request) are sized for a single server that runs the vision encoder on the same GPU as the language model. With a separate encoder, the vision encoder's weights, compute and activations move to the encoder instance. A larger image limit then costs the inference server mainly more image tokens per image: longer prefill, more KV cache, and room for the larger image embeddings. You can therefore raise the limits for an EPD deployment as your inference server's memory allows, for example `--engine-args='--mm-processor-kwargs.images_kwargs.max_pixels=4194304'`; `serve-epd` passes the value to the encoder. On a CPU encoder, encoding time grows with the image size. See [Multimodal input limits](../../../docs/multimodal.md#defaults-and-overrides) for the defaults and how to change them.
+The out-of-the-box limits for Qwen3.8 Flash-Next (images resized to at most 1,048,576 pixels, 16 sampled video frames, and the reference launch's 16 images and 1 video per request; without `--limit-mm-per-prompt`, V100 allows 1 image and no video) are sized for a single server that runs the vision encoder on the same GPU as the language model. With a separate encoder, the vision encoder's weights, compute and activations move to the encoder instance. A larger image limit then costs the inference server mainly more image tokens per image: longer prefill, more KV cache, and room for the larger image embeddings. The inference server still receives the original media, so its media decode budgets and context length still apply. You can therefore raise the limits for an EPD deployment as your inference server's memory allows, for example `--engine-args='--mm-processor-kwargs.images_kwargs.max_pixels=4194304'`; `serve-epd` passes the value to the encoder. On a CPU encoder, encoding time grows with the image size. See [Multimodal input limits](../../../docs/multimodal.md#defaults-and-overrides) for the defaults and how to change them.
 
-When you start the encoder and inference server separately, set the same media processing options on both. With the shared-directory connector, a request whose encoding has a different number of rows from the inference server's placeholders fails, and the inference server logs the row-count mismatch.
+When you start the encoder and inference server separately, set the same media processing options on both. With the shared-directory connector, a request whose encoding has a different number of rows from the inference server's placeholders fails, and the inference server logs the row-count mismatch; differences that keep the row count unchanged are not detected.
 
 The examples script is a thin entrypoint and requires the same version of the
 package to be installed. For deployments that previously mounted only the

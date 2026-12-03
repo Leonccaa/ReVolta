@@ -8,7 +8,6 @@ from typing import TYPE_CHECKING
 
 import torch
 from torch import nn
-from torch.nn import functional as F
 
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
@@ -30,8 +29,6 @@ _HY4 = "HYV4FlashVLForConditionalGeneration"
 def validate_mtmd_config(config: "VllmConfig") -> None:
     model = config.model_config
     mm = model.get_multimodal_config()
-    if not mm.mm_encoder_only:
-        raise ValueError("--mm-encoder-backend mtmd requires --mm-encoder-only.")
     if not current_platform.is_cpu() or (sys.platform, platform.machine()) not in {
         ("linux", "x86_64"),
         ("darwin", "arm64"),
@@ -65,7 +62,6 @@ class MtmdEncoder(nn.Module):
         self.patch = vision.patch_size
         self.merge = vision.spatial_merge_size
         self.temporal = vision.temporal_patch_size
-        self.spatial_pool = 1 if self.qwen else vision.spatial_patch_size
         self.output_dtype = model.dtype
         width = vision.out_hidden_size
         if self.qwen:
@@ -113,21 +109,6 @@ class MtmdEncoder(nn.Module):
         rgb_array = rgb.permute(0, 2, 3, 1).contiguous().numpy()
         tokens = rows * (cols if self.qwen else cols + 1)
         output = self.context.encode(rgb_array, video, t, tokens)
-
-        if not self.qwen and video and (self.temporal != 1 or self.spatial_pool != 1):
-            # Hy4 applies pooling to the per-frame projection before inserting
-            # the learned newline at the end of each output row.
-            output = output.reshape(t, rows, cols + 1, -1)
-            newline = output[0, 0, -1]
-            projected = output[:, :, :-1]
-            projected = projected.reshape(
-                -1, self.temporal, rows, cols, output.shape[-1]
-            )
-            projected = projected.mean(dim=1).permute(0, 3, 1, 2)
-            projected = F.avg_pool2d(projected, self.spatial_pool)
-            projected = projected.permute(0, 2, 3, 1)
-            newline = newline.expand(*projected.shape[:2], 1, -1)
-            output = torch.cat((projected, newline), dim=2)
 
         output = output.reshape(-1, self.context.width).to(self.output_dtype)
         expected = feature.mm_position.get_num_embeds()

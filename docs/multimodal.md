@@ -88,8 +88,8 @@ vllm serve ./encoder-checkpoint --mm-encoder-only --mm-encoder-backend mtmd \
 The backend supports Flash-Next and Hy4-Flash VL with the shared-directory
 ExampleConnector. It uses CPU on Linux x86_64 and Metal on macOS arm64.
 On Debian and Ubuntu, install `libgomp1` to provide `libgomp.so.1`.
-The default backend is Torch. Keep the ExampleConnector storage, checkpoint
-identity, and dtype aligned with the consumer as for the Torch encoder.
+The default backend is Torch. Only the shared-directory connector lets a
+request fail cleanly when the encoder does not publish a bad output.
 
 At startup, the encoder reads the checkpoint's tokenizer, processor
 configuration and vision safetensors index and shards. It generates a minimal
@@ -98,13 +98,9 @@ vocabulary and a F16 mmproj under `VLLM_CACHE_ROOT`. Explicit
 Use checkpoint-default pixel rescaling and normalization. The same processor
 still controls image resizing and video frame sampling.
 
-libmtmd runs in the same precision class as V100 FP16 encoding. Flash-Next
-rounds normalized patch inputs to FP16 for the convolution. Hy4-Flash VL's
-libmtmd ViT uses the tanh approximation to GELU. The encoder publishes the
-result in the serving dtype. If an item yields the wrong number of tokens,
-only zeros, or non-finite values, the producer logs the item and omits it
-from the shared cache. The consumer rejects the request when it needs that
-encoding.
+libmtmd runs in the same precision class as V100 FP16 encoding: Flash-Next
+rounds convolution inputs to FP16, and Hy4-Flash VL uses tanh GELU.
+Bad outputs are not published, and the consumer fails the request.
 
 ## See also
 

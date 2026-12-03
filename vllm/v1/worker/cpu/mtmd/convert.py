@@ -70,7 +70,6 @@ def _publish(writer: gguf.GGUFWriter, target: Path) -> None:
 
 def _write_vocab(target: Path, model: Path) -> None:
     tokenizer = json.loads((model / "tokenizer.json").read_text())
-    tokenizer_config = json.loads((model / "tokenizer_config.json").read_text())
     # GPT-2's reversible byte-to-Unicode alphabet.
     byte_symbols = [*range(33, 127), *range(161, 173), *range(174, 256)]
     tokens = [chr(i) for i in byte_symbols]
@@ -78,11 +77,8 @@ def _write_vocab(target: Path, model: Path) -> None:
     normal = gguf.TokenType.NORMAL
     types = [normal] * len(tokens)
 
-    added = tokenizer["added_tokens"] + list(
-        tokenizer_config.get("added_tokens_decoder", {}).values()
-    )
     seen = set(tokens)
-    for entry in added:
+    for entry in tokenizer["added_tokens"]:
         content = entry["content"]
         if content not in seen:
             seen.add(content)
@@ -131,8 +127,7 @@ def _vision_metadata(
     writer.add_vision_use_gelu(True)
     if qwen:
         writer.add_vision_image_size(
-            config.get("image_size")
-            or math.isqrt(config["num_position_embeddings"]) * config["patch_size"]
+            math.isqrt(config["num_position_embeddings"]) * config["patch_size"]
         )
         writer.add_vision_attention_layernorm_eps(1e-6)
         writer.add_array(
@@ -155,7 +150,7 @@ def _map_tensor(
     name: str, tensor: torch.Tensor, config: dict, qwen: bool
 ) -> Iterable[tuple[str, torch.Tensor]]:
     if qwen:
-        name = name.removeprefix("model.").removeprefix("visual.")
+        name = name.removeprefix("model.visual.")
         if name == "patch_embed.proj.weight":
             yield "v.patch_embd.weight", tensor[:, :, 0]
             yield "v.patch_embd.weight.1", tensor[:, :, 1]
@@ -168,7 +163,7 @@ def _map_tensor(
             yield f"v.deepstack.{layer}.{part}.{suffix}", tensor
             return
     else:
-        name = name.removeprefix("vit.").removeprefix("vit.")
+        name = name.removeprefix("vit.")
         if name == "embeddings.position_embedding.weight":
             tensor = tensor[1:]
         if name == "perceive.image_newline":
@@ -234,10 +229,7 @@ def prepare_gguf(model: Path, image: dict, video: dict) -> tuple[Path, Path]:
     config_path = model / "config.json"
     config = json.loads(config_path.read_text())
     qwen = config["model_type"] == "qwen4_exp"
-    vocab = _cache_path(
-        "vocab.gguf",
-        (config_path, model / "tokenizer.json", model / "tokenizer_config.json"),
-    )
+    vocab = _cache_path("vocab.gguf", (model / "tokenizer.json",))
     vocab.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(str(vocab) + ".lock"):
         if not vocab.is_file():
@@ -245,7 +237,7 @@ def prepare_gguf(model: Path, image: dict, video: dict) -> tuple[Path, Path]:
 
     index = model / "model.safetensors.index.json"
     weight_map = json.loads(index.read_text())["weight_map"]
-    prefixes = ("model.visual.", "visual.") if qwen else ("vit.",)
+    prefixes = ("model.visual.",) if qwen else ("vit.",)
     shards: dict[Path, list[str]] = defaultdict(list)
     for name, filename in weight_map.items():
         if name.startswith(prefixes):

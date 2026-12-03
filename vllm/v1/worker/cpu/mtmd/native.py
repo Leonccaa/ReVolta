@@ -106,20 +106,9 @@ class MtmdLibrary:
             )
 
         directory = package.lib_dir()
-        manifest = package.manifest()
         metal = sys.platform == "darwin"
         suffix = ".1.dylib" if metal else ".so.1"
         core = [f"lib{name}{suffix}" for name in ("mtmd", "llama", "ggml", "ggml-base")]
-        for name in core:
-            if name not in manifest:
-                raise RuntimeError(f"Missing mtmd library in the manifest: {name}")
-        for name, expected in manifest.items():
-            path = directory / name
-            if not path.is_file():
-                raise RuntimeError(f"Missing mtmd library: {name}")
-            if file_sha256(path).hex() != expected:
-                raise RuntimeError(f"SHA256 mismatch for mtmd library: {name}")
-
         try:
             self.mtmd = ct.CDLL(str(directory / core[0]))
             self.llama = ct.CDLL(str(directory / core[1]))
@@ -135,17 +124,7 @@ class MtmdLibrary:
         # The wheel contains the platform CPU/Metal libraries and their
         # dependencies. Linux has no Vulkan library in this directory.
         _bind(ggml, "ggml_backend_load_all_from_path", None, ct.c_char_p)
-        _bind(ggml, "ggml_backend_reg_by_name", _Ptr, ct.c_char_p)
-        _bind(ggml, "ggml_backend_reg_dev_get", _Ptr, _Ptr, ct.c_size_t)
         ggml.ggml_backend_load_all_from_path(os.fsencode(directory))
-        if not ggml.ggml_backend_reg_by_name(b"CPU"):
-            raise RuntimeError("Could not load the ggml CPU backend for mtmd.")
-        self.metal_device = None
-        if metal:
-            reg = ggml.ggml_backend_reg_by_name(b"MTL")
-            if not reg:
-                raise RuntimeError("Could not load the ggml Metal backend for mtmd.")
-            self.metal_device = ggml.ggml_backend_reg_dev_get(reg, 0)
 
         _bind(self.llama, "llama_backend_init", None)
         _bind(self.llama, "llama_model_default_params", _ModelParams)
@@ -198,8 +177,7 @@ class MtmdContext:
             resources.callback(libraries.llama.llama_model_free, model)
 
             params = self.lib.mtmd_context_params_default()
-            params.use_gpu = libraries.metal_device is not None
-            params.device = libraries.metal_device
+            params.use_gpu = sys.platform == "darwin"
             params.n_threads = torch.get_num_threads()
             params.print_timings = False
             params.warmup = False

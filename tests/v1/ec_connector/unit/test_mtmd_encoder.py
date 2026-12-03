@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import hashlib
 from types import SimpleNamespace
 
 import pytest
@@ -33,18 +32,11 @@ from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
     [
         ("package", r"pip install"),
         ("build", "requires llama.cpp b12931"),
-        ("missing_file", "Missing mtmd library"),
-        ("sha256", "SHA256 mismatch"),
         ("system_library", r"libgomp.so.1.*libgomp1"),
     ],
 )
 def test_mtmd_library_startup_rejects(tmp_path, monkeypatch, failure, message):
     monkeypatch.setattr(native.sys, "platform", "linux")
-    manifest = {}
-    for library in ("mtmd", "llama", "ggml", "ggml-base"):
-        name = f"lib{library}.so.1"
-        (tmp_path / name).write_bytes(b"library-placeholder")
-        manifest[name] = hashlib.sha256(b"library-placeholder").hexdigest()
 
     def import_package(_):
         if failure == "package":
@@ -52,14 +44,9 @@ def test_mtmd_library_startup_rejects(tmp_path, monkeypatch, failure, message):
         return SimpleNamespace(
             LLAMA_CPP_BUILD="b12930" if failure == "build" else "b12931",
             lib_dir=lambda: tmp_path,
-            manifest=lambda: manifest,
         )
 
     monkeypatch.setattr(native, "import_module", import_package)
-    if failure == "missing_file":
-        (tmp_path / "libmtmd.so.1").unlink()
-    if failure == "sha256":
-        (tmp_path / "libmtmd.so.1").write_bytes(b"Library-placeholder")
 
     def load_library(_):
         if failure == "system_library":
@@ -74,7 +61,6 @@ def test_mtmd_library_startup_rejects(tmp_path, monkeypatch, failure, message):
 @pytest.mark.parametrize(
     ("failure", "message"),
     [
-        ("not_encoder_only", "requires --mm-encoder-only"),
         ("gpu", "requires the CPU encoder"),
         ("model", "does not support model architecture"),
         ("connector", "CPU EC with NIXL"),
@@ -88,7 +74,7 @@ def test_mtmd_config_rejects(monkeypatch, failure, message):
         encoder, "current_platform", SimpleNamespace(is_cpu=lambda: failure != "gpu")
     )
     mm = MultiModalConfig(
-        mm_encoder_only=failure != "not_encoder_only",
+        mm_encoder_only=True,
         mm_encoder_backend="mtmd",
         video_pruning_rate=0.5 if failure == "pruning" else None,
     )

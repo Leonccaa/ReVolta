@@ -279,21 +279,24 @@ def test_encoder_handles_and_json_metadata_survive_rewrite(proxy, push, monkeypa
     assert original["ec_transfer_params"] == {"existing": {"peer_port": 1}}
     assert prepared["ec_transfer_params"]["existing"] == {"peer_port": 1}
     assert prepared["ec_transfer_params"]["engine-hash"] == handle
+    items = prepared["ec_transfer_params"]["ec_items"]
+    assert [item["mm_hash"] for item in items] == ["engine-hash", "engine-hash"]
+    assert items[0]["transfer_id"] != items[1]["transfer_id"]
     assert session.post.call_count == 1
     sent = msgspec.json.decode(session.post.call_args.kwargs["data"]).get(
         "ec_transfer_params"
     )
     if push:
-        items = prepared["ec_transfer_params"]["ec_items"]
-        assert [item["mm_hash"] for item in items] == ["engine-hash", "engine-hash"]
-        assert items[0]["transfer_id"] != items[1]["transfer_id"]
         assert sent == {
             "consumer_zmq": "tcp://decode:14579",
             "ec_items": [{"transfer_id": item["transfer_id"]} for item in items],
         }
     else:
         assert sent is None
-    assert prepared["messages"] == original["messages"]
+    for index in range(2):
+        assert prepared["messages"][0]["content"][index]["image_embeds"] == {
+            "image_grid_thw": [1, 2, 3]
+        }
 
 
 def test_registering_proxy_does_not_configure_root_logger():

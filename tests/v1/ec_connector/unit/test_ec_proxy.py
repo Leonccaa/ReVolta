@@ -87,7 +87,7 @@ def test_one_encoder_with_two_inference_instances(monkeypatch):
         assert client.post("/v1/chat/completions", json=body).status_code == 200
     assert [d for d, _ in seen] == ["http://d0", "http://d1"]
     assert all(
-        data["ec_transfer_params"] == {"image": {"peer_port": 1234}} for _, data in seen
+        data["ec_transfer_params"]["image"] == {"peer_port": 1234} for _, data in seen
     )
     assert len(session.requests) == 2
 
@@ -101,8 +101,8 @@ def test_images_batch_per_encoder_and_keep_ec_handles(monkeypatch):
             body = msgspec.json.decode(data)
             self.requests.append((url, body))
             params = {
-                item["image_url"]["url"]: {"peer_port": 1234}
-                for item in body["messages"][0]["content"]
+                item["image_url"]["url"]: {"peer_port": 1234, "item_indices": [i]}
+                for i, item in enumerate(body["messages"][0]["content"])
             }
 
             class Response(EncoderResponse):
@@ -130,4 +130,6 @@ def test_images_batch_per_encoder_and_keep_ec_handles(monkeypatch):
         data["mm_processor_kwargs"] == body["mm_processor_kwargs"]
         for _, data in session.requests
     )
-    assert params == {str(i): {"peer_port": 1234} for i in range(4)}
+    assert {key: value["peer_port"] for key, value in params.items()} == {
+        str(i): 1234 for i in range(4)
+    }

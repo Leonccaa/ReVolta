@@ -100,3 +100,80 @@ def test_mooncake_e_pd_routing_is_supported(proxy):
 def test_mooncake_independent_prefill_routing_fails_fast(proxy):
     with pytest.raises(ValueError, match=r"supports E\+PD only"):
         proxy.validate_ec_consumer_routing(["http://prefill"], ["tcp://decode:19019"])
+
+
+def test_decode_rewrite_preserves_engine_reported_ec_hash(proxy):
+    request = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [{"type": "image_url", "image_url": {"url": "image"}}],
+            }
+        ]
+    }
+
+    rewritten = proxy.rewrite_for_decode(
+        request,
+        {
+            0: [
+                {
+                    "mm_hash": "engine-derived-hash",
+                    "modality": "image",
+                    "transfer_id": "transfer",
+                    "metadata": {"image_grid_thw": [1, 2, 3]},
+                }
+            ]
+        },
+    )
+
+    assert rewritten["messages"][0]["content"][0]["uuid"] == proxy.content_uuid(
+        request["messages"][0]["content"][0]
+    )
+    assert rewritten["messages"][0]["content"][0]["image_embeds"] == {
+        "image_grid_thw": [1, 2, 3]
+    }
+    assert rewritten["ec_transfer_params"]["ec_items"] == [
+        {"mm_hash": "engine-derived-hash", "transfer_id": "transfer"}
+    ]
+
+
+def test_decode_rewrite_keeps_the_encoder_key_on_raw_fallback(proxy):
+    """An item the encoder reported no metadata for stays raw, but under the
+    uuid the encoder keyed its embedding by, so the decoder still finds it."""
+    image = {"type": "image_url", "image_url": {"url": "image"}}
+    request = {"messages": [{"role": "user", "content": [image]}]}
+
+    for item_meta in ({}, {0: [{"mm_hash": "h", "modality": "image", "metadata": {}}]}):
+        rewritten = proxy.rewrite_for_decode(request, item_meta)
+        assert rewritten["messages"][0]["content"] == [
+            {**image, "uuid": proxy.content_uuid(image)}
+        ]
+    assert "uuid" not in image
+
+
+def test_decode_rewrite_carries_video_timestamps(proxy):
+    """Qwen3-VL sizes a video prompt from the grid and the frame timestamps."""
+    video = {"type": "video_url", "video_url": {"url": "video"}}
+    request = {"messages": [{"role": "user", "content": [video]}]}
+    rewritten = proxy.rewrite_for_decode(
+        request,
+        {
+            0: [
+                {
+                    "mm_hash": "h",
+                    "modality": "video",
+                    "metadata": {
+                        "video_grid_thw": [2, 4, 6],
+                        "timestamps": [0.25, 1.75],
+                    },
+                }
+            ]
+        },
+    )
+    assert rewritten["messages"][0]["content"] == [
+        {
+            "type": "video_embeds",
+            "video_embeds": {"video_grid_thw": [2, 4, 6], "timestamps": [0.25, 1.75]},
+            "uuid": proxy.content_uuid(video),
+        }
+    ]

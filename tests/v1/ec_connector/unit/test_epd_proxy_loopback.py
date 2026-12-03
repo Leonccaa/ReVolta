@@ -208,11 +208,14 @@ async def test_success_and_text_bypass(services, stream, image):
         result = await response.read()
     assert (b"data: [DONE]" if stream else b'"ok"') in result
     assert len(state["encoder"]) == int(image)
-    assert state["engine"] == [body(stream, image)]
+    expected = body(stream, image)
     if image:
-        assert state["encoder"][0]["messages"][0]["content"] == [
-            body(stream)["messages"][0]["content"][1]
-        ]
+        # The encoder reported no metadata, so the media goes to the engine
+        # under the uuid the encoder keyed its embedding by.
+        item = expected["messages"][0]["content"][1]
+        item["uuid"] = proxy.content_uuid(item)
+        assert state["encoder"][0]["messages"][0]["content"] == [item]
+    assert state["engine"] == [expected]
 
 
 @pytest.mark.asyncio

@@ -9,6 +9,9 @@ from typing import Any
 
 import torch
 from torch import nn
+from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
+    smart_resize as image_smart_resize,
+)
 
 from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
@@ -86,8 +89,10 @@ from vllm.models.common.ops.sequence_parallel import (
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
+from vllm.multimodal.parse import ImageSize
 from vllm.multimodal.pixel_limits import (
     apply_default_max_pixels,
+    max_image_tokens,
     merge_mm_kwargs_with_size_aliases,
 )
 from vllm.sequence import IntermediateTensors
@@ -1652,6 +1657,30 @@ class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
             "Qwen4Exp image",
         )
         return merged
+
+    def _most_image_features(self) -> tuple[ImageSize, int]:
+        images = self._merge_and_resolve_mm_processor_kwargs({})["images_kwargs"]
+        vision_config = self.get_hf_config().vision_config
+        factor = vision_config.patch_size * vision_config.spatial_merge_size
+        do_resize = self.get_hf_processor().image_processor.do_resize
+        return max_image_tokens(
+            max_pixels=images["size"]["longest_edge"],
+            min_pixels=images["size"]["shortest_edge"],
+            factor=factor,
+            do_resize=images.get("do_resize", do_resize),
+            resize=image_smart_resize,
+            count=lambda height, width: height * width // factor**2,
+        )
+
+    def get_image_size_with_most_features(
+        self, max_pixels: int | None = None
+    ) -> ImageSize:
+        if max_pixels is not None:  # The video estimate passes its own budget.
+            return super().get_image_size_with_most_features(max_pixels)
+        return self._most_image_features()[0]
+
+    def get_max_image_tokens(self) -> int:
+        return self._most_image_features()[1]
 
 
 @MULTIMODAL_REGISTRY.register_processor(

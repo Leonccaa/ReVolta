@@ -346,3 +346,21 @@ def test_small_image_alignment_boundary(info_factory):
     assert image.width * image.height <= 1048576
     assert old == [[1, 68, 62]]
     assert new == [[1, 66, 60]]
+
+
+@pytest.mark.parametrize(
+    "kwargs,tokens",
+    [
+        ({}, 1024),
+        ({"images_kwargs": {"do_resize": False}}, 1024),
+        ({"max_pixels": 4194304}, 4096),
+        ({"images_kwargs": {"do_resize": False, "max_pixels": 4194304}}, 4096),
+    ],
+)
+def test_startup_estimate_matches_dummy_image(info_factory, kwargs, tokens):
+    # The profiled dummy image produces exactly the estimated token count.
+    info = info_factory(kwargs)
+    assert info.get_max_image_tokens() == tokens
+    size = info.get_image_size_with_most_features()
+    grid = _grid(info, Image.new("RGB", tuple(size)))[0]
+    assert grid[1] * grid[2] // 4 == tokens

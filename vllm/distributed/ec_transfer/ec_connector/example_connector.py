@@ -261,7 +261,10 @@ class ECExampleConnector(ECConnectorBase):
         If `create_folder` is True (default) the directory is created
         recursively the first time it is needed.
         """
-        foldername = os.path.join(self._storage_path, mm_hash)
+        # Instances with different compatibility fingerprints (version, model,
+        # dtype) never share a file: a newer producer cannot replace an entry
+        # between the scheduler's fingerprint check and the worker's read.
+        foldername = os.path.join(self._storage_path, self._compat_hash, mm_hash)
         if create_folder:
             os.makedirs(foldername, exist_ok=True)
         return foldername

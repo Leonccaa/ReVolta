@@ -4321,7 +4321,14 @@ class VllmConfig:
         ec_config = self.ec_transfer_config
         kv_config = self.kv_transfer_config
         is_ec_consumer = ec_config is not None and ec_config.is_ec_consumer
-        is_kv_consumer = kv_config is not None and kv_config.is_kv_consumer
+        # Local offloading reloads this instance's own KV: it is not a
+        # disaggregated consumer, and must not turn embedding inputs on.
+        is_kv_consumer = (
+            kv_config is not None
+            and kv_config.is_kv_consumer
+            and kv_config.kv_connector
+            not in ("OffloadingConnector", "SimpleCPUOffloadConnector")
+        )
         # Derived, so overwrite unconditionally rather than honouring a value
         # that was set by hand.
         # A language-model-only KV consumer (text-only P/D) stays text-only

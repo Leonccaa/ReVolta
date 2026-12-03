@@ -337,6 +337,34 @@ def test_consumer_resolves_mm_embedding_inputs(
 
 
 @pytest.mark.parametrize(
+    "connector", ["OffloadingConnector", "SimpleCPUOffloadConnector"]
+)
+@pytest.mark.parametrize("ec_consumer", [False, True])
+def test_local_kv_offload_is_not_a_consumer(connector: str, ec_consumer: bool):
+    """Host KV offloading (kv_both) on a single instance keeps embedding
+    inputs off, even with image and video limits of zero; an EPD decoder
+    with the same offloading still takes them as an EC consumer."""
+    mm_config = MultiModalConfig(limit_per_prompt={"image": 0, "video": 0})
+    model_config = MagicMock(spec=ModelConfig)
+    model_config.multimodal_config = mm_config
+    vllm_config = MagicMock(spec=VllmConfig)
+    vllm_config.model_config = model_config
+    vllm_config.ec_transfer_config = (
+        ECTransferConfig(ec_connector="ECExampleConnector", ec_role="ec_consumer")
+        if ec_consumer
+        else None
+    )
+    vllm_config.kv_transfer_config = KVTransferConfig(
+        kv_connector=connector, kv_role="kv_both"
+    )
+
+    VllmConfig._resolve_mm_embedding_inputs(vllm_config)
+
+    assert mm_config.allow_missing_mm_embeddings is ec_consumer
+    assert mm_config.enable_mm_embeds is ec_consumer
+
+
+@pytest.mark.parametrize(
     ("device", "expected"),
     [
         (None, None),

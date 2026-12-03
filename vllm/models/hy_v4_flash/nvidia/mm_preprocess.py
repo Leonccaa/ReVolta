@@ -7,10 +7,12 @@ import math
 from collections.abc import Mapping
 from dataclasses import replace
 from functools import cached_property, partial
+from typing import Any
 
 import torch
 from transformers.feature_extraction_utils import BatchFeature
 
+from vllm.logger import init_logger
 from vllm.models.hy_v4_flash.configs import HYV4FlashVLConfig
 from vllm.multimodal.inputs import MultiModalFieldConfig
 from vllm.multimodal.parse import (
@@ -19,6 +21,7 @@ from vllm.multimodal.parse import (
     MultiModalDataParser,
     VideoProcessorItems,
 )
+from vllm.multimodal.pixel_limits import apply_default_max_pixels, resolve_default
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
     BaseMultiModalProcessor,
@@ -27,14 +30,22 @@ from vllm.multimodal.processing import (
     PromptUpdateDetails,
 )
 from vllm.multimodal.processing.processor import _cached_encode, replace_token_matches
-from vllm.transformers_utils.processor import get_processor_kwargs_keys
 from vllm.transformers_utils.processors.hy_v4 import (
     HYV4VLProcessor,
-    HYV4VLProcessorKwargs,
     adaptive_resize,
     smart_resize,
     vision_token_count,
 )
+
+logger = init_logger(__name__)
+
+# Out-of-the-box limits matching Qwen3.8 Flash-Next: a 1024 x 1024 image budget,
+# and the 16 frames the video loader samples by default. The checkpoint limits
+# (4 MP images, 2048 frames and 61.44 MP per video) would size the startup
+# profile for about 124k tokens per video.
+DEFAULT_IMAGE_MAX_PIXELS = 1024 * 1024
+DEFAULT_VIDEO_MAX_FRAMES = 16
+DEFAULT_VIDEO_MAX_PIXELS = 12_582_912
 
 
 class HYV4VLDataParser(MultiModalDataParser):
@@ -65,50 +76,121 @@ class HYV4VLProcessingInfo(BaseProcessingInfo):
     def get_hf_processor(self, **kwargs) -> HYV4VLProcessor:
         return self._processor
 
-    def _processor_options(self):
-        kwargs = self.ctx.get_merged_mm_kwargs({})
-        dynamic_keys = get_processor_kwargs_keys(HYV4VLProcessorKwargs)
-        return self._processor._merge_kwargs(
-            HYV4VLProcessorKwargs,
-            tokenizer_init_kwargs={},
-            **{key: value for key, value in kwargs.items() if key in dynamic_keys},
+    def _merge_and_resolve_mm_processor_kwargs(
+        self,
+        mm_kwargs: Mapping[str, object],
+    ) -> dict[str, Any]:
+        merged = super()._merge_and_resolve_mm_processor_kwargs(mm_kwargs)
+        operator = super()._merge_and_resolve_mm_processor_kwargs({})
+        processor = self._processor
+        for scope, component, default, label in (
+            (
+                "images_kwargs",
+                processor.image_processor,
+                DEFAULT_IMAGE_MAX_PIXELS,
+                "HYV4 image",
+            ),
+            (
+                "videos_kwargs",
+                processor.video_processor,
+                DEFAULT_VIDEO_MAX_PIXELS,
+                "HYV4 video",
+            ),
+        ):
+            apply_default_max_pixels(
+                merged, operator, scope, component.size, default, label
+            )
+            # The checkpoint also stores the min/max_pixels aliases, and the
+            # processor prefers them to size. An explicit min_pixels wins.
+            size = merged[scope]["size"]
+            if (min_pixels := merged[scope].get("min_pixels")) is not None:
+                size["shortest_edge"] = min_pixels
+            merged[scope]["min_pixels"] = size["shortest_edge"]
+            merged[scope]["max_pixels"] = size["longest_edge"]
+        videos = merged["videos_kwargs"]
+        videos["max_frames"], source = resolve_default(
+            videos.get("max_frames"),
+            operator.get("videos_kwargs", {}).get("max_frames"),
+            DEFAULT_VIDEO_MAX_FRAMES,
         )
+        logger.info_once(
+            "HYV4 video max_frames=%d source=%s", videos["max_frames"], source
+        )
+        return merged
 
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
         return {"image": None, "video": None}
 
     def get_max_frames_per_video(self) -> int:
-        processor = self.get_hf_processor().video_processor
-        options = self._processor_options().get("videos_kwargs", {})
-        return int(options.get("max_frames", processor.max_frames))
+        return self._merge_and_resolve_mm_processor_kwargs({})["videos_kwargs"][
+            "max_frames"
+        ]
 
     def get_data_parser(self):
         return HYV4VLDataParser(video_needs_metadata=True)
 
-    def get_image_size_with_most_features(self):
+    def _most_image_features(self) -> tuple[ImageSize, int]:
+        """Return an input size with the most tokens for one image, and the count.
+
+        With resizing, the candidates are the aligned grids within the 200:1
+        input ratio, plus the narrowest inputs at that ratio, whose rounded
+        size can exceed it (80 x 15,960 resizes to 64 x 15,968). Without
+        resizing, ``max_pixels`` is the largest area the processor or the
+        media loader accepts, and any aligned size within it is taken as is.
+        """
         processor = self.get_hf_processor().image_processor
-        options = self._processor_options().get("images_kwargs", {})
-        factor = processor.patch_size * processor.merge_size
-        maximum = options.get("max_pixels", processor.size["longest_edge"])
-        minimum = options.get("min_pixels", processor.size["shortest_edge"])
-        cells = max(1, maximum // factor**2)
-        candidates = []
-        for rows in range(1, math.isqrt(cells * 200) + 1):
-            cols = min(cells // rows, rows * 200)
-            if cols and rows <= cols * 200:
-                candidates.append((rows * (cols + 1), rows, cols))
-        _, rows, cols = max(candidates)
-        height, width = smart_resize(
-            rows * factor, cols * factor, factor, minimum, maximum
-        )
-        return ImageSize(width=width, height=height)
+        images = self._merge_and_resolve_mm_processor_kwargs({})["images_kwargs"]
+        config = self.get_hf_config().vision_config
+        patch_size = processor.patch_size
+        factor = patch_size * processor.merge_size
+        max_pixels = images["max_pixels"]
+        min_pixels = images["min_pixels"]
+        do_resize = images.get("do_resize", processor.do_resize)
+        cells = max(1, max_pixels // factor**2)
+        if do_resize:
+            candidates = []
+            for rows in range(1, math.isqrt(cells * 200) + 1):
+                cols = min(cells // rows, rows * 200)
+                if cols and rows <= cols * 200:
+                    candidates.append((rows * factor, cols * factor))
+            for width in range(1, math.isqrt(max_pixels // 200) + 2 * factor):
+                cols = max(1, round(width / factor))
+                candidates.append((200 * width, width))
+                candidates.append((min(200 * width, cells // cols * factor), width))
+            candidates += [(width, height) for height, width in candidates]
+        else:
+            candidates = [
+                (rows * factor, cells // rows * factor) for rows in range(1, cells + 1)
+            ]
+
+        def tokens(size: tuple[int, int]) -> int:
+            height, width = size
+            if min(height, width) <= 0:
+                return 0
+            if do_resize:
+                try:
+                    height, width = smart_resize(
+                        height, width, factor, min_pixels, max_pixels
+                    )
+                except ValueError:  # The processor rejects this input size.
+                    return 0
+            return vision_token_count(
+                (1, height // patch_size, width // patch_size), config, "image"
+            )
+
+        # Prefer the most square input among equal counts.
+        height, width = max(candidates, key=lambda size: (tokens(size), -max(size)))
+        return ImageSize(width=width, height=height), tokens((height, width))
+
+    def get_image_size_with_most_features(self):
+        return self._most_image_features()[0]
 
     def get_dummy_video_shape(self, seq_len, mm_counts):
         processor = self.get_hf_processor().video_processor
-        options = self._processor_options().get("videos_kwargs", {})
+        options = self._merge_and_resolve_mm_processor_kwargs({})["videos_kwargs"]
         config = self.get_hf_config().vision_config
-        maximum = options.get("max_pixels", processor.size["longest_edge"])
-        max_frames = options.get("max_frames", processor.max_frames)
+        maximum = options["max_pixels"]
+        max_frames = options["max_frames"]
         side = options.get("video_max_image_size", processor.video_max_image_size)
         available = max(1, seq_len // max(1, sum(mm_counts.values())))
         best = (
@@ -142,17 +224,11 @@ class HYV4VLProcessingInfo(BaseProcessingInfo):
 
     def get_mm_max_tokens_per_item(self, seq_len, mm_counts):
         config = self.get_hf_config().vision_config
-        size = self.get_image_size_with_most_features()
-        image_tokens = vision_token_count(
-            (1, size.height // config.patch_size, size.width // config.patch_size),
-            config,
-            "image",
-        )
-        video = self.get_hf_processor().video_processor
-        options = self._processor_options().get("videos_kwargs", {})
+        image_tokens = self._most_image_features()[1]
+        options = self._merge_and_resolve_mm_processor_kwargs({})["videos_kwargs"]
         factor = config.patch_size * config.spatial_merge_size
-        max_frames = options.get("max_frames", video.max_frames)
-        max_pixels = options.get("max_pixels", video.size["longest_edge"])
+        max_frames = options["max_frames"]
+        max_pixels = options["max_pixels"]
         video_tokens = 2 * (max_pixels // factor**2 + max_frames)
         video_tokens += 2 * max_frames * int(bool(config.cat_extra_token))
         return {"image": image_tokens, "video": video_tokens}
@@ -268,10 +344,12 @@ class HYV4VLMultiModalProcessor(BaseMultiModalProcessor[HYV4VLProcessingInfo]):
             timestamps = output.pop("video_timestamps", None)
             return output
 
-        output = self.info.ctx.call_hf_processor(
+        output = self.info.ctx.call_hf_processor_merged(
             process_media,
             processor_data,
-            dict(**hf_processor_mm_kwargs, **tokenization_kwargs),
+            self.info._merge_and_resolve_mm_processor_kwargs(
+                {**hf_processor_mm_kwargs, **tokenization_kwargs}
+            ),
         )
         if timestamps is not None:
             output["video_timestamps"] = timestamps

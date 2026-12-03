@@ -116,9 +116,10 @@ Release retrieval was tested at 211K tokens, and the production build retrieved 
 
 ### Multimodal input
 
-- On V100 with FlashAttention-V100, a launch without `--limit-mm-per-prompt` allows 1 image and no video per request; set the option and include `"video"`, as in the [reference launch](getting-started.md#4-launch). The model has no audio input.
+- A launch without `--limit-mm-per-prompt` allows 16 images and 1 video per request, as in the [reference launch](getting-started.md#4-launch). The model has no audio input.
 - Large images are resized to at most 1,048,576 pixels, so small text can become blurry; video sampling defaults to 16 frames. Limits, budgets and how to change them are in [Multimodal input limits](multimodal.md).
 - With a [separate vision encoder](encoder-disaggregation.md), both instances must use the same media processing options, a CPU encoder takes seconds per image, and its libmtmd backend works with the shared-directory connector only; see [its known limits](encoder-disaggregation.md#known-limits).
+- Qwen3.8 Flash-Next: the startup estimate for video can be smaller than what the processor produces. The Qwen3-VL video processor sizes the frames against the pixel budget before padding the frame count to a multiple of 2, and with `videos_kwargs.do_resize: false` it does not apply the budget at all. With the reference 8,192-token batch, a 9-frame 1920 × 1600 video gives 15,000 tokens and 16 unresized 1536 × 1280 frames give 15,360, against an encoder cache of 12,288 tokens, so such a request is rejected. This behavior predates 0.2.2. Sample fewer or smaller frames, or raise `--max-num-batched-tokens`.
 
 ## See also
 

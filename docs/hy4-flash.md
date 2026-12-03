@@ -38,9 +38,6 @@ vllm serve /data/revolta/models/hy4-flash-awq-g32 --served-model-name hy4-flash 
   --speculative-config '{"method":"dfly2","model":"/data/revolta/models/hy4-flash-dfly2-b6"}' \
   --kernel-config '{"long_context_kv":{"enabled":true,"host_store_gib":48,"prefill_gather":"passes","staged_writethrough":false}}' \
   --kv-transfer-config '{"kv_connector":"OffloadingConnector","kv_role":"kv_both","kv_connector_extra_config":{"cpu.draft_offload":"window"}}' \
-  --limit-mm-per-prompt '{"image":16,"video":1}' \
-  --media-io-kwargs '{"video":{"num_frames":16}}' \
-  --mm-processor-kwargs '{"videos_kwargs":{"max_pixels":12582912}}' \
   --reasoning-parser hy_v4 --tool-call-parser hy_v4 --enable-auto-tool-choice
 ```
 
@@ -78,11 +75,13 @@ A value you export takes precedence. The startup log line `ReVolta profile {"ena
 
 ### Image and video input
 
-The recommended command enables image and video input, with the same per-request limits as the Qwen3.8 Flash Next reference launch: up to 16 images and one video per request, 16 sampled video frames, and a video pixel budget of 12,582,912 pixels (about 12,288 visual tokens; one visual token covers about 1,024 pixels). Images use the processor default of 4,194,304 pixels each. Image and video tokens get 3D MRoPE positions in the language model, and DFly2 drafts with the same positions.
+The recommended command enables image and video input with the [out-of-the-box defaults](multimodal.md#defaults-and-overrides): up to 16 images and one video per request, 1,048,576 pixels per image as on Qwen3.8 Flash-Next, 16 sampled video frames, and a video pixel budget of 12,582,912 pixels (about 12,288 visual tokens; one visual token covers about 1,024 pixels). The startup memory profile uses the same limits. Image and video tokens get 3D MRoPE positions in the language model, and DFly2 drafts with the same positions.
+
+The image default was previously the checkpoint's 4,194,304 pixels. Small text in large images can now be blurrier; crop the relevant region, or restore the previous budget with `--mm-processor-kwargs '{"images_kwargs": {"max_pixels": 4194304}}'`. Earlier versions needed `--limit-mm-per-prompt '{"image":16,"video":1}'`, `--media-io-kwargs` and `--mm-processor-kwargs` for these limits; they are now the defaults, and existing settings keep working.
 
 Per-request `mm_processor_kwargs` are rejected unless the server is started with `--trust-request-mm-kwargs`, so clients cannot raise these limits. See [Multimodal input limits](multimodal.md).
 
-For text-only serving, replace the `--limit-mm-per-prompt` value with `'{"image":0,"video":0}'` and leave out the two other multimodal options. This adds about 0.3 GiB of GPU KV budget per GPU (0.97 to 1.28 GiB on AWQ), and short-request decode with the AWQ checkpoint was about 5% faster.
+For text-only serving, add `--limit-mm-per-prompt '{"image":0,"video":0}'`. This added about 0.3 GiB of GPU KV budget per GPU (0.97 to 1.28 GiB on AWQ, measured with the previous 4,194,304-pixel image default), and short-request decode with the AWQ checkpoint was about 5% faster.
 
 ## Measurements
 
@@ -100,7 +99,7 @@ For text-only serving, replace the `--limit-mm-per-prompt` value with `'{"image"
 
 The NVFP4 checkpoint decodes a 128K request at 45.7 tok/s and eight short requests at 167.8 tok/s in total; its time to first token (35.4 s at 32K) was measured before the sliding-window prefill kernel landed and has not been measured again since.
 
-**GPU memory with image and video input.** With eight concurrent requests at the limits above (each with 16 images of 2048 × 2048 pixels or one 1080p video), the highest per-GPU use while serving (as reported by `nvidia-smi`, after the startup memory profile) was 32,084 MiB for AWQ (684 MiB free) and 32,272 MiB for NVFP4 (496 MiB free), with no out-of-memory errors. The same AWQ launch in text-only mode peaked at 31,572 MiB while serving. The startup memory profile briefly reaches about 32,480 MiB.
+**GPU memory with image and video input.** Measured with the previous 4,194,304-pixel image default. With eight concurrent requests at the limits above (each with 16 images of 2048 × 2048 pixels or one 1080p video), the highest per-GPU use while serving (as reported by `nvidia-smi`, after the startup memory profile) was 32,084 MiB for AWQ (684 MiB free) and 32,272 MiB for NVFP4 (496 MiB free), with no out-of-memory errors. The same AWQ launch in text-only mode peaked at 31,572 MiB while serving. The startup memory profile briefly reaches about 32,480 MiB.
 
 ## Known limits
 

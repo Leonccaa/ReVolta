@@ -77,7 +77,7 @@ def test_video_sampling_and_encoder_budget(video_processor):
 
     limits = info.get_mm_max_tokens_per_item(524288, {"video": 1, "image": 1})
     assert limits["video"] == 16416
-    assert limits["image"] == 4914
+    assert limits["image"] == 1500  # longest grid under the 1024x1024 budget
     scheduler = SchedulerConfig(
         max_num_batched_tokens=8192,
         max_num_seqs=8,

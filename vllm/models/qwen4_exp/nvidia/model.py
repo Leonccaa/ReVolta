@@ -3,12 +3,12 @@
 """Inference-only Qwen4Exp model."""
 
 import copy
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from itertools import islice
+from typing import Any
 
 import torch
 from torch import nn
-from transformers.models.qwen3_vl import Qwen3VLProcessor
 
 from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
@@ -86,6 +86,8 @@ from vllm.models.common.ops.sequence_parallel import (
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
+from vllm.multimodal.parse import ImageSize
+from vllm.multimodal.pixel_limits import apply_default_max_pixels
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.transformers_utils.configs.qwen4_exp import (
@@ -1633,57 +1635,56 @@ class Qwen4ExpForCausalLM(
         return loaded
 
 
+# Out-of-the-box image budget: 1024 x 1024 in area, against the checkpoint's
+# 16,777,216 pixels. An explicit max_pixels or size.longest_edge replaces it.
+DEFAULT_IMAGE_MAX_PIXELS = 1024 * 1024
+
+
 class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
     def get_hf_config(self) -> Qwen4ExpConfig:
         return self.ctx.get_hf_config(Qwen4ExpConfig)
 
-    def get_hf_processor(self, **kwargs: object) -> Qwen3VLProcessor:
-        processor = super().get_hf_processor(**kwargs)
-        merged_kwargs = self.ctx.get_merged_mm_kwargs(kwargs)
-        image_kwargs = merged_kwargs | merged_kwargs.get("images_kwargs", {})
-        size_keys = ("size", "min_pixels", "max_pixels", "do_resize")
-        explicit_size = any(image_kwargs.get(key) is not None for key in size_keys)
-        operator_kwargs = self.ctx.get_merged_mm_kwargs({})
-        operator_image_kwargs = operator_kwargs | operator_kwargs.get(
-            "images_kwargs", {}
+    def _merge_and_resolve_mm_processor_kwargs(
+        self,
+        mm_kwargs: Mapping[str, object],
+    ) -> dict[str, Any]:
+        merged = super()._merge_and_resolve_mm_processor_kwargs(mm_kwargs)
+        apply_default_max_pixels(
+            merged,
+            super()._merge_and_resolve_mm_processor_kwargs({}),
+            "images_kwargs",
+            self.get_hf_processor().image_processor.size,
+            DEFAULT_IMAGE_MAX_PIXELS,
+            "Qwen4Exp image",
         )
-        operator_size = any(
-            operator_image_kwargs.get(key) is not None for key in size_keys
-        )
+        return merged
 
-        # HF caches this processor across callers. Copy only the image component
-        # so the video processor and the cached checkpoint defaults stay intact.
-        processor = copy.copy(processor)
-        image_processor = copy.copy(processor.image_processor)
-        size = dict(image_processor.size)
-        if explicit_size:
-            size.update(image_kwargs.get("size") or {})
-            if (min_pixels := image_kwargs.get("min_pixels")) is not None:
-                size["shortest_edge"] = min_pixels
-            if (max_pixels := image_kwargs.get("max_pixels")) is not None:
-                size["longest_edge"] = max_pixels
-        else:
-            size["longest_edge"] = 1024 * 1024
-        image_processor.size = size
-        # Older HF processors also store these aliases; newer ones only use
-        # size and warn if the deprecated aliases are added back.
-        if hasattr(image_processor, "min_pixels"):
-            image_processor.min_pixels = size["shortest_edge"]
-        if hasattr(image_processor, "max_pixels"):
-            image_processor.max_pixels = size["longest_edge"]
-        if (do_resize := image_kwargs.get("do_resize")) is not None:
-            image_processor.do_resize = do_resize
-        processor.image_processor = image_processor
+    def get_image_size_with_most_features(
+        self, max_pixels: int | None = None
+    ) -> ImageSize:
+        if max_pixels is None:
+            images = self._merge_and_resolve_mm_processor_kwargs({})["images_kwargs"]
+            if not images.get(
+                "do_resize", self.get_hf_processor().image_processor.do_resize
+            ):
+                # Without resizing, the image processor neither scales nor
+                # checks the image, so only the media loader's limits bound
+                # it. 0 disables a loader limit; with both disabled, use the
+                # checkpoint's own max_pixels, not the configured one.
+                max_pixels = (
+                    envs.VLLM_MAX_IMAGE_PIXELS
+                    or envs.VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES // 4
+                    or self.get_hf_processor(max_pixels=None).image_processor.size[
+                        "longest_edge"
+                    ]
+                )
+        return super().get_image_size_with_most_features(max_pixels)
 
-        logger.info_once(
-            "Qwen4Exp image max_pixels=%s source=%s do_resize=%s",
-            size["longest_edge"] if image_processor.do_resize else "unbounded",
-            ("operator" if operator_size else "request")
-            if explicit_size
-            else "default",
-            image_processor.do_resize,
-        )
-        return processor
+    def get_max_image_tokens(self) -> int:
+        vision_config = self.get_hf_config().vision_config
+        factor = vision_config.patch_size * vision_config.spatial_merge_size
+        size = self.get_image_size_with_most_features()
+        return size.width * size.height // factor**2
 
 
 @MULTIMODAL_REGISTRY.register_processor(

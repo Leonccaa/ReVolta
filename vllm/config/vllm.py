@@ -488,6 +488,46 @@ def _any_participating_device_is_capability(
     )
 
 
+def _apply_default_mm_limits(model_config: ModelConfig | None) -> None:
+    """Allow 16 images and 1 video per prompt for Flash-Next and Hy4-flash.
+
+    Their images default to 1 MP each (see their ProcessingInfo). Only the
+    modalities ``--limit-mm-per-prompt`` leaves unset are filled.
+    """
+    from vllm.platforms import current_platform
+
+    if not (
+        current_platform.is_cuda()
+        and model_config is not None
+        and model_config.multimodal_config is not None
+        and {
+            "Qwen4ExpForConditionalGeneration",
+            "HYV4FlashVLForConditionalGeneration",
+        }.intersection(model_config.architectures or ())
+    ):
+        return
+    from .multimodal import ImageDummyOptions, VideoDummyOptions
+
+    limit_per_prompt = model_config.multimodal_config.limit_per_prompt
+    for modality, options in (
+        ("image", ImageDummyOptions(count=16, width=None, height=None)),
+        (
+            "video",
+            VideoDummyOptions(count=1, num_frames=None, width=None, height=None),
+        ),
+    ):
+        source = "operator"
+        if modality not in limit_per_prompt:
+            limit_per_prompt[modality] = options
+            source = "default"
+        logger.info_once(
+            "Multimodal limit %s=%d source=%s",
+            modality,
+            limit_per_prompt[modality].count,
+            source,
+        )
+
+
 def _any_participating_device_is_pre_ampere(cfg: "VllmConfig") -> bool:
     """Whether any participating CUDA device is Volta or Turing.
 
@@ -2614,6 +2654,7 @@ class VllmConfig:
             )
             self.compilation_config.mode = CompilationMode.NONE
 
+        _apply_default_mm_limits(self.model_config)
         sm70_compile_disabled_by_user = (
             (self.model_config is not None and self.model_config.enforce_eager)
             or os.environ.get("TORCH_COMPILE_DISABLE") == "1"

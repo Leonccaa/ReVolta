@@ -146,6 +146,9 @@ class MultiModalConfig:
 
     This is usually only valid in disaggregated Encoder process.
     """
+    mm_encoder_backend: Literal["torch", "mtmd"] = "torch"
+    """Vision execution backend for encoder-only instances. Defaults to torch."""
+
     mm_encoder_tp_mode: MMEncoderTPMode = "weights"
     """Indicates how to optimize multi-modal encoder inference using tensor
     parallelism (TP).

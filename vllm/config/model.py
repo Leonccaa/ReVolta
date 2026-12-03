@@ -389,6 +389,7 @@ class ModelConfig:
     mm_processor_cache_type: InitVar[MMCacheType | None] = None
     mm_shm_cache_max_object_size_mb: InitVar[int | None] = None
     mm_encoder_only: InitVar[bool | None] = None
+    mm_encoder_backend: InitVar[Literal["torch", "mtmd"] | None] = None
     mm_encoder_tp_mode: InitVar[MMEncoderTPMode | None] = None
     _mm_encoder_tp_mode_explicit: bool = field(default=False, init=False, repr=False)
     """Whether encoder TP mode was supplied by the caller, before resolution."""
@@ -520,6 +521,7 @@ class ModelConfig:
         mm_processor_cache_type: MMCacheType | None,
         mm_shm_cache_max_object_size_mb: int | None,
         mm_encoder_only: bool | None,
+        mm_encoder_backend: Literal["torch", "mtmd"] | None,
         mm_encoder_tp_mode: MMEncoderTPMode | None,
         mm_encoder_attn_backend: AttentionBackendEnum | str | None,
         mm_encoder_attn_dtype: str | None,
@@ -717,6 +719,11 @@ class ModelConfig:
             mm_processor_cache_gb = 0
             logger.info("Encoder-decoder model detected, disabling mm processor cache.")
 
+        if mm_encoder_backend is not None and not (
+            mm_encoder_only and self._model_info.supports_multimodal
+        ):
+            raise ValueError("--mm-encoder-backend requires --mm-encoder-only.")
+
         # Init multimodal config if needed
         self._mm_encoder_tp_mode_explicit = mm_encoder_tp_mode is not None
         if self._model_info.supports_multimodal:
@@ -740,6 +747,7 @@ class ModelConfig:
                 mm_processor_cache_type=mm_processor_cache_type,
                 mm_shm_cache_max_object_size_mb=mm_shm_cache_max_object_size_mb,
                 mm_encoder_only=mm_encoder_only,
+                mm_encoder_backend=mm_encoder_backend,
                 mm_encoder_tp_mode=mm_encoder_tp_mode,
                 mm_encoder_attn_backend=mm_encoder_attn_backend,
                 mm_encoder_attn_dtype=mm_encoder_attn_dtype,

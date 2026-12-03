@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 import safetensors
+import safetensors.torch
 import torch
 
 from vllm.config import DeviceConfig, ECTransferConfig, VllmConfig
@@ -610,7 +611,7 @@ class TestFilenameGeneration:
         mm_hash = "test_folder_hash"
         folder = connector._generate_foldername_debug(mm_hash)
 
-        assert folder == os.path.join(temp_storage, mm_hash)
+        assert folder == os.path.join(temp_storage, connector._compat_hash, mm_hash)
         assert os.path.isdir(folder)  # Should be created
 
     def test_generate_filename(self, mock_vllm_config_producer, temp_storage):
@@ -623,9 +624,34 @@ class TestFilenameGeneration:
         mm_hash = "test_file_hash"
         filename = connector._generate_filename_debug(mm_hash)
 
-        expected = os.path.join(temp_storage, mm_hash, "encoder_cache.safetensors")
+        expected = os.path.join(
+            temp_storage, connector._compat_hash, mm_hash, "encoder_cache.safetensors"
+        )
         assert filename == expected
         assert os.path.isdir(os.path.dirname(filename))  # Folder created
+
+    def test_other_fingerprint_cannot_replace_admitted_file(
+        self, mock_vllm_config_producer, temp_storage
+    ):
+        """A producer with another fingerprint writes beside, not over, a file
+        a consumer has already admitted for the same mm_hash."""
+        ours = ECExampleConnector(
+            vllm_config=mock_vllm_config_producer, role=ECConnectorRole.WORKER
+        )
+        other = ECExampleConnector(
+            vllm_config=mock_vllm_config_producer, role=ECConnectorRole.WORKER
+        )
+        other._compat_hash = "f" * 64
+        mm_hash = "shared_hash"
+        ours.save_caches({mm_hash: torch.ones(2, 4)}, mm_hash)
+        assert ours.has_cache_item(mm_hash)
+        other.save_caches({mm_hash: torch.zeros(2, 4)}, mm_hash)
+
+        assert ours._generate_filename_debug(mm_hash) != other._generate_filename_debug(
+            mm_hash
+        )
+        loaded = safetensors.torch.load_file(ours._generate_filename_debug(mm_hash))
+        assert torch.equal(loaded["ec_cache"], torch.ones(2, 4))
 
     def test_generate_filename_consistency(self, mock_vllm_config_producer):
         """Test filename generation is consistent."""

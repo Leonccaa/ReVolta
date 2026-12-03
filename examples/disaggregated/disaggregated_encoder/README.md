@@ -9,7 +9,9 @@ Run `vllm serve-epd MODEL --encoder-device cpu --dtype half` for a local
 CPU encoder and V100 inference server when CPU encoder support is installed.
 Pass additional options as `--encoder-args='--option value'` and
 `--engine-args='--option value'`. Use the same API model alias, dtype, and media
-processing options on both backends. The dtype defaults to `auto` on both.
+processing options on both backends. With a CPU encoder, `--dtype auto`
+selects `bfloat16` when the GPU supports it and `half` otherwise; V100 uses
+`half`. Without a CPU encoder, `auto` is passed through unchanged.
 Both backends bind to loopback; the proxy listens on `--host` and `--port`.
 The proxy starts immediately: requests fail individually until the backends
 are ready. The temporary EC directory follows `TMPDIR`.

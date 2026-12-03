@@ -51,10 +51,15 @@ while True:
 """
 
 HARNESS = r"""
-import argparse, asyncio, json, os, sys
+import argparse, asyncio, json, sys
+from types import SimpleNamespace
+import torch
+from vllm import platforms
 from vllm.entrypoints.cli import serve_epd
-os.environ["VLLM_TARGET_DEVICE"] = "cuda"
-stub, directory, encoder_port, engine_port, proxy_port = sys.argv[1:]
+stub, directory, encoder_port, engine_port, proxy_port, bf16 = sys.argv[1:]
+platforms._current_platform = SimpleNamespace(
+    supported_dtypes=([torch.bfloat16, torch.float16] if bf16 == '1'
+                      else [torch.float16]))
 spawn = asyncio.create_subprocess_exec
 async def start(*cmd, **kwargs):
     role = 'proxy' if 'epd-proxy' in cmd else (
@@ -70,7 +75,7 @@ async def start(*cmd, **kwargs):
 asyncio.create_subprocess_exec = start
 args = argparse.Namespace(model='test', host='0.0.0.0', port=int(proxy_port),
     encoder_port=int(encoder_port), engine_port=int(engine_port),
-    encoder_device='cpu', dtype='half',
+    encoder_device='cpu', dtype='auto',
     encoder_args='--host 0.0.0.0 --port 1 --dtype float --served-model-name test',
     engine_args='--host 0.0.0.0 --port 1 --dtype float --served-model-name test')
 sys.exit(asyncio.run(serve_epd.run(args)))
@@ -103,6 +108,7 @@ async def test_real_processes_stop_together(tmp_path, cause):
         STUB,
         str(tmp_path),
         *(str(port) for port in ports),
+        "1" if cause == "SIGINT" else "0",
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.DEVNULL,
         start_new_session=True,
@@ -135,12 +141,12 @@ async def test_real_processes_stop_together(tmp_path, cause):
             config = json.loads(argv[argv.index("--ec-transfer-config") + 1])
             assert config["ec_connector"] == "ECExampleConnector"
             assert config["ec_role"] == expected_role
-            assert argv[len(argv) - 1 - argv[::-1].index("--dtype") + 1] == "half"
+            assert argv[len(argv) - 1 - argv[::-1].index("--dtype") + 1] == (
+                "bfloat16" if cause == "SIGINT" else "half"
+            )
             assert argv[argv.index("--served-model-name") + 1] == "test"
         assert "--mm-encoder-only" in children["encoder"]["argv"]
         assert children["encoder"]["device"] == "cpu"
-        assert children["engine"]["device"] is None
-        assert children["proxy"]["device"] is None
         if cause in roles:
             os.kill(children[cause]["pid"], signal.SIGKILL)
         else:

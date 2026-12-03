@@ -16,6 +16,17 @@ from vllm.entrypoints.cli.types import CLISubcommand
 
 
 async def run(args: argparse.Namespace) -> int:
+    dtype = args.dtype
+    if args.encoder_device == "cpu" and dtype == "auto":
+        import torch
+
+        from vllm.platforms import current_platform
+
+        dtype = (
+            "bfloat16"
+            if torch.bfloat16 in current_platform.supported_dtypes
+            else "half"
+        )
     with tempfile.TemporaryDirectory(prefix="vllm-epd-") as shared:
 
         def ec_config(role):
@@ -39,7 +50,7 @@ async def run(args: argparse.Namespace) -> int:
                 ec_config("ec_producer"),
                 *shlex.split(args.encoder_args),
                 "--dtype",
-                args.dtype,
+                dtype,
                 "--host",
                 "127.0.0.1",
                 "--port",
@@ -55,7 +66,7 @@ async def run(args: argparse.Namespace) -> int:
                 ec_config("ec_consumer"),
                 *shlex.split(args.engine_args),
                 "--dtype",
-                args.dtype,
+                dtype,
                 "--host",
                 "127.0.0.1",
                 "--port",
@@ -92,8 +103,6 @@ async def run(args: argparse.Namespace) -> int:
                 env = os.environ.copy()
                 if name == "encoder" and args.encoder_device:
                     env["VLLM_TARGET_DEVICE"] = args.encoder_device
-                elif name != "encoder":
-                    env.pop("VLLM_TARGET_DEVICE", None)
                 process = await asyncio.create_subprocess_exec(
                     *command, env=env, start_new_session=True
                 )
@@ -124,8 +133,15 @@ class ServeEPDSubcommand(CLISubcommand):
         parser.add_argument("--port", type=int, default=8000, help="Proxy port")
         parser.add_argument("--encoder-port", type=int, default=8001)
         parser.add_argument("--engine-port", type=int, default=8002)
-        parser.add_argument("--encoder-device", choices=("cpu", "cuda"))
-        parser.add_argument("--dtype", default="auto")
+        parser.add_argument("--encoder-device", choices=("cpu",))
+        parser.add_argument(
+            "--dtype",
+            default="auto",
+            help=(
+                "Shared dtype; auto with CPU encoder uses bfloat16 if the GPU "
+                "supports it, otherwise half"
+            ),
+        )
         parser.add_argument(
             "--encoder-args", default="", help="Extra encoder arguments"
         )

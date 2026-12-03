@@ -6,6 +6,7 @@ import asyncio
 import itertools
 import json
 import socket
+from contextlib import asynccontextmanager
 from typing import Any
 
 import aiohttp
@@ -14,6 +15,8 @@ import pytest_asyncio
 import uvicorn
 from aiohttp import web
 from aiohttp.test_utils import TestServer
+from fastapi import Request
+from fastapi.responses import StreamingResponse
 
 from vllm.entrypoints.epd import disagg_epd_proxy as proxy
 
@@ -55,9 +58,11 @@ async def services(loopback_socket, monkeypatch):
             cancelled.set()
             raise
 
+    @asynccontextmanager
     async def observed_forward(*args, **kwargs):
         try:
-            return await original_forward(*args, **kwargs)
+            async with original_forward(*args, **kwargs) as response:
+                yield response
         except asyncio.CancelledError:
             state["decode_cancelled"].set()
             raise
@@ -82,6 +87,13 @@ async def services(loopback_socket, monkeypatch):
         if state["encoder_mode"] == "wait":
             entered.set()
             await release.wait()
+        if state["encoder_mode"] == "truncated_error":
+            response = web.StreamResponse(status=400, headers={"Content-Length": "100"})
+            await response.prepare(request)
+            await response.write(b"x")
+            await entered.wait()
+            request.transport.close()
+            return response
         if state["encoder_mode"] == "error":
             return web.Response(status=500, text="encoder failed")
         return web.json_response({})
@@ -335,4 +347,81 @@ async def test_disconnect_during_stream_releases_decode_connection(services):
             await asyncio.sleep(0.01)
 
     await asyncio.wait_for(wait_for_release(), 3)
+    release.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_encoder_error_with_truncated_body_preserves_status(
+    services, monkeypatch, stream
+):
+    state, client, url, entered, _, _, _ = services
+    state["encoder_mode"] = "truncated_error"
+    original_read = aiohttp.ClientResponse.read
+
+    async def observed_read(response):
+        if response.status == 400:
+            entered.set()
+        return await original_read(response)
+
+    monkeypatch.setattr(aiohttp.ClientResponse, "read", observed_read)
+    async with await post(client, url, body(stream)) as response:
+        assert response.status == 400
+        assert "<unable to read body>" in await response.text()
+    assert state["engine"] == []
+
+
+@pytest.mark.asyncio
+async def test_cancel_after_headers_before_stream_releases_connection(
+    services, monkeypatch
+):
+    state, _, _, entered, release, _, _ = services
+    state["engine_mode"] = "hold_stream"
+    before_stream = asyncio.Event()
+    waiting = 0
+
+    async def blocked_stream(self, scope, receive, send):
+        assert waiting == 0
+        before_stream.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(StreamingResponse, "__call__", blocked_stream)
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/v1/chat/completions",
+        "headers": [],
+        "asgi": {"version": "3.0"},
+    }
+
+    async def receive():
+        nonlocal waiting
+        waiting += 1
+        try:
+            await asyncio.Event().wait()
+        finally:
+            waiting -= 1
+
+    async def send(message):
+        pass
+
+    request = Request(scope, receive)
+    response = await proxy.start_streaming(
+        request,
+        body(True, False),
+        "r",
+        proxy.app.state.e_urls,
+        None,
+        proxy.app.state.d_urls[0],
+        None,
+    )
+    task = asyncio.create_task(response(scope, receive, send))
+    await asyncio.wait_for(before_stream.wait(), 3)
+    await asyncio.wait_for(entered.wait(), 3)
+    connector = proxy.decode_session.connector
+    assert len(connector._acquired) == 1
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert len(connector._acquired) == 0
     release.set()

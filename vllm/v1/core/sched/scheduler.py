@@ -16,6 +16,9 @@ from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorRole,
 )
 from vllm.distributed.ec_transfer.ec_connector.factory import ECConnectorFactory
+from vllm.distributed.ec_transfer.ec_connector.utils import (
+    consumer_cannot_encode_locally,
+)
 from vllm.distributed.kv_events import EventPublisherFactory, KVEventBatch
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 from vllm.distributed.kv_transfer.kv_connector.v1 import (
@@ -31,6 +34,7 @@ from vllm.model_executor.layers.fused_moe.routed_experts_capturer import (
 )
 from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 from vllm.multimodal.encoder_budget import MultiModalBudget
+from vllm.multimodal.inputs import MultiModalFeatureSpec, MultiModalKwargsItem
 from vllm.platforms import current_platform
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.encoder_cache_manager import (
@@ -94,6 +98,24 @@ def _ddtree_debug_enabled() -> bool:
 def _ddtree_debug_log(message: str, *args: object) -> None:
     if _ddtree_debug_enabled():
         logger.info("DFlash DDTree debug: %s", message % args if args else message)
+
+
+_PIXEL_KEYS = ("pixel_values", "pixel_values_videos")
+
+
+def _without_pixels(
+    features: list[MultiModalFeatureSpec],
+) -> list[MultiModalFeatureSpec]:
+    """Copy features for the workers without their pixel tensors."""
+    slim = []
+    for feature in features:
+        if feature.data is not None:
+            data = MultiModalKwargsItem(
+                {k: v for k, v in feature.data.items() if k not in _PIXEL_KEYS}
+            )
+            feature = replace(feature, data=data)
+        slim.append(feature)
+    return slim
 
 
 class Scheduler(SchedulerInterface):
@@ -387,6 +409,12 @@ class Scheduler(SchedulerInterface):
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         self.use_v2_model_runner = vllm_config.use_v2_model_runner
+        # An EC consumer that drops the vision tower loads every encoding
+        # through the EC connector. Its workers read the item grids and
+        # placeholders but never the pixels.
+        self.send_worker_pixels = not (
+            self.use_v2_model_runner and consumer_cannot_encode_locally(vllm_config)
+        )
         self.current_step = 0
         from vllm.v1.core.history_block_pool import HistoryBlockPool
 
@@ -1789,6 +1817,9 @@ class Scheduler(SchedulerInterface):
                 )
                 for req in scheduled_new_reqs
             ]
+            if not self.send_worker_pixels:
+                for req_data in new_reqs_data:
+                    req_data.mm_features = _without_pixels(req_data.mm_features)
         else:
             new_reqs_data = [
                 NewRequestData.from_request(

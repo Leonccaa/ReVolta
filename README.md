@@ -12,7 +12,7 @@ ReVolta turns a server with four or more V100 32 GB GPUs and plenty of system me
 - Docker with GPU support, or Python 3.12 with glibc 2.34 or newer.
 - About 142 GB of disk for the default checkpoint. Tested hardware and limits: [Support and known limits](https://github.com/Leonccaa/ReVolta/blob/main/docs/known-limits.md).
 
-**Current release: [0.2.0](https://github.com/Leonccaa/ReVolta/releases/tag/v0.2.0)**: INT8 KV by default, Host KV for many long sessions at once, and automatic NVLink tuning. Upgrading from 0.1.5: read the [release notes](https://github.com/Leonccaa/ReVolta/releases/tag/v0.2.0).
+**Current release: [0.2.1](https://github.com/Leonccaa/ReVolta/releases/tag/v0.2.1)**: sixteen requests at once, INT8 QSA index keys by default, and Hy4-flash support (AWQ and NVFP4, with image and video input). Upgrading from 0.2.0: read the [release notes](https://github.com/Leonccaa/ReVolta/releases/tag/v0.2.1).
 
 ## At a glance
 
@@ -53,16 +53,16 @@ With GPU KV every decoding request needs all of its K/V on the GPU, so the rest 
 | [Standard NVFP4](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4) | NVFP4 experts, FP8 PLE, BF16 rest (**4.50 / 5.86**) | 135 GB + 5 GB draft pack | 48 GiB | 1,488,853 tokens (MTP5) | 0.0303 / 96.4% | Widely used community format |
 | [NVIDIA FP4-Local](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-FP4-Local) | NVFP4 experts and PLE, MXFP8 attention and shared experts (**4.26 / 4.53**) | 102 GB, MTP layer built in | **27 GiB** | 1,518,412 tokens (MTP5 smoke test) | 0.0380 / 95.9% | NVIDIA's official checkpoint; least host memory |
 
-The PLE tables (51 of the 177 billion stored parameters) stay in host memory by default. V100 has no BF16 units, so BF16 weights run in FP16. GPU KV pools are from the 0.2.0 PCIe startup logs (INT8, 512K, 8 sequences); quality is against each checkpoint's own BF16 parent ([method](https://github.com/Leonccaa/ReVolta/blob/main/docs/performance.md#quality-measurements)). Preparation and test status: [Checkpoints](https://github.com/Leonccaa/ReVolta/blob/main/docs/checkpoints.md). DFlash2 needs the separate [incoai DFlash2 drafter](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2). Also supported: [NVIDIA NVFP4-QAD](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4-QAD) (serving checks passed) and [Hy4-flash](https://github.com/Leonccaa/ReVolta/blob/main/docs/hy4-flash.md) (AWQ and NVFP4, text, image and video input, from 0.2.1rc2).
+The PLE tables (51 of the 177 billion stored parameters) stay in host memory by default. V100 has no BF16 units, so BF16 weights run in FP16. GPU KV pools are from the 0.2.0 PCIe startup logs (INT8, 512K, 8 sequences); quality is against each checkpoint's own BF16 parent ([method](https://github.com/Leonccaa/ReVolta/blob/main/docs/performance.md#quality-measurements)). Preparation and test status: [Checkpoints](https://github.com/Leonccaa/ReVolta/blob/main/docs/checkpoints.md). DFlash2 needs the separate [incoai DFlash2 drafter](https://huggingface.co/incoai/Qwen3.8-Flash-Next-DFlash2). Also supported: [NVIDIA NVFP4-QAD](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4-QAD) (serving checks passed) and [Hy4-flash](https://github.com/Leonccaa/ReVolta/blob/main/docs/hy4-flash.md) (AWQ and NVFP4, text, image and video input, from 0.2.1).
 
 ## Quick start
 
 1. Pull the image, or install the package (the Python import and the CLI stay `vllm`):
 
    ```bash
-   docker pull ghcr.io/leonccaa/revolta:0.2.0
+   docker pull ghcr.io/leonccaa/revolta:0.2.1
    # or, in a Python 3.12 virtual environment:
-   pip install revolta==0.2.0   # the first start also needs the CUDA 12.8 Toolkit (nvcc)
+   pip install revolta==0.2.1   # the first start also needs the CUDA 12.8 Toolkit (nvcc)
    ```
 
 2. Download the checkpoint and make its 512K views with [step 2 of Getting started](https://github.com/Leonccaa/ReVolta/blob/main/docs/getting-started.md#2-download-the-checkpoint-and-make-512k-views).
@@ -105,7 +105,7 @@ The complete list and the test boundaries are in [Support and known limits](http
 
 ReVolta focuses on dependable daily service on V100. Releases check output correctness, long-context retrieval, concurrent use, cache recovery and speed on the reference machine.
 
-After 0.2.0, work continues on faster decoding with several concurrent requests, smoother service when long prompts arrive during decoding, and further tuning for NVLink systems. Longer-term work includes lower host-memory use and fewer runtime dependencies. There are no release dates.
+After 0.2.1, work continues on faster decoding with several concurrent requests, smoother service when long prompts arrive during decoding, and further tuning for NVLink systems. Longer-term work includes lower host-memory use and fewer runtime dependencies. There are no release dates.
 
 ## Getting help
 

@@ -55,7 +55,6 @@ import argparse, asyncio, json, sys
 import torch
 from vllm import platforms
 from vllm.entrypoints.cli import serve_epd
-from vllm.entrypoints.cli.serve import ServeSubcommand
 stub, directory, encoder_port, engine_port, proxy_port, bf16 = sys.argv[1:]
 type(platforms.current_platform).supported_dtypes = property(
     lambda self: [torch.bfloat16, torch.float16] if bf16 == '1' else [torch.float16])
@@ -75,8 +74,7 @@ asyncio.create_subprocess_exec = start
 args = argparse.Namespace(model='test', host='0.0.0.0', port=int(proxy_port),
     encoder_port=int(encoder_port), engine_port=int(engine_port),
     encoder_device='cpu', dtype='auto',
-    encoder_args='--host 0.0.0.0 --port 1 --dtype float --served-model-name test '
-        '--mm-processor-kwargs.max_pixels=64',
+    encoder_args='--host 0.0.0.0 --port 1 --dtype float',
     engine_args='--host 0.0.0.0 --port 1 --dtype float --served-model-name test '
         '--mm-processor-kwargs.max_pixels=1024 --trust-remote-code')
 sys.exit(asyncio.run(serve_epd.run(args)))
@@ -147,8 +145,9 @@ async def test_real_processes_stop_together(tmp_path, cause):
             )
             assert argv[argv.index("--served-model-name") + 1] == "test"
         encoder_argv = children["encoder"]["argv"]
-        assert "--mm-processor-kwargs.max_pixels=1024" in encoder_argv
-        assert "--mm-processor-kwargs.max_pixels=64" not in encoder_argv
+        assert json.loads(
+            encoder_argv[encoder_argv.index("--mm-processor-kwargs") + 1]
+        ) == {"max_pixels": 1024}
         assert "--trust-remote-code" in encoder_argv
         assert "--mm-encoder-only" in encoder_argv
         assert children["encoder"]["device"] == "cpu"

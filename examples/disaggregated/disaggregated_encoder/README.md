@@ -9,9 +9,8 @@ Run `vllm serve-epd MODEL --encoder-device cpu --dtype half` for a local
 CPU encoder and V100 inference server when CPU encoder support is installed.
 Pass additional options as `--encoder-args='--option value'` and
 `--engine-args='--option value'`. Set media processing options explicitly in
-`--engine-args`; the launcher forwards them to the encoder, overriding matching
-encoder options with a warning. Media settings inside a `--config` file are not
-expanded by the launcher; pass them explicitly in `--engine-args` as well.
+`--engine-args` only; the launcher forwards them to the encoder. Setting a
+media option in `--encoder-args` causes a startup error.
 When launching instances separately, use the same API model alias, dtype, and
 media processing options on both. A missing encoding fails the request when
 the consumer cannot encode locally; settings outside the compatibility

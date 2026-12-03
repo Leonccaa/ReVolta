@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Launch an encoder, an inference server, and an EPD proxy locally."""
+"""Launch EPD locally; set shared media options only in engine arguments."""
 
 import argparse
 import asyncio
@@ -52,61 +52,55 @@ def _serve_parser():
     return ServeSubcommand().subparser_init(parser.add_subparsers())
 
 
-def _split_options(args: list[str], parser) -> list[tuple[str | None, list[str]]]:
-    groups: list[tuple[str | None, list[str]]] = []
-    i = 0
-    while i < len(args):
-        token = args[i]
-        key, equal, value = token.partition("=")
-        option, dot, suffix = key.partition(".")
-        if not option.startswith("--"):
-            groups.append((None, [token]))
-            i += 1
-            continue
-        match = parser._parse_optional(option.replace("_", "-"))
-        action = match[0] if match else None
-        name = action.dest.replace("_", "-") if action else None
-        if action is None or name not in _MEDIA_OPTIONS | {"model"}:
-            groups.append((None, [token]))
-            i += 1
-            continue
-        canonical = match[1] + dot + suffix + equal + value
-        start = i
-        i += 1
-        if not equal and action.nargs != 0 and i < len(args):
-            i += 1
-            if action.nargs in ("+", "*"):
-                while i < len(args) and not args[i].startswith("-"):
-                    i += 1
-        groups.append((name, [canonical, *args[start + 1 : i]]))
-    return groups
-
-
 def _backend_args(encoder_args: str, engine_args: str) -> tuple[list[str], list[str]]:
     parser = _serve_parser()
-    engine = _split_options(shlex.split(engine_args), parser)
-    encoder = _split_options(shlex.split(encoder_args), parser)
-    shared = {name for name, _ in engine if name in _MEDIA_OPTIONS}
-    conflicts = {name for name, _ in encoder if name in shared}
+    defaults = parser.parse_args(["placeholder"])
+    encoder_tokens = shlex.split(encoder_args)
+    engine_tokens = shlex.split(engine_args)
+
+    # The launcher owns the model, even if a backend argument supplies it.
+    for tokens in (encoder_tokens, engine_tokens):
+        for token in tokens[:]:
+            if token == "--model":
+                index = tokens.index(token)
+                del tokens[index : index + 2]
+                logger.warning(
+                    "Ignoring --model in backend arguments; use the launcher model"
+                )
+            elif token.startswith("--model="):
+                tokens.remove(token)
+                logger.warning(
+                    "Ignoring --model in backend arguments; use the launcher model"
+                )
+
+    encoder = parser.parse_args(["placeholder", *encoder_tokens])
+    engine = parser.parse_args(["placeholder", *engine_tokens])
+    conflicts = [
+        name
+        for name in sorted(_MEDIA_OPTIONS)
+        if getattr(encoder, name.replace("-", "_"))
+        != getattr(defaults, name.replace("-", "_"))
+    ]
     if conflicts:
-        logger.warning(
-            "Encoder arguments overridden by engine arguments: %s",
-            ", ".join("--" + name for name in sorted(conflicts)),
+        raise ValueError(
+            "Media options must be set only in --engine-args; serve-epd "
+            "automatically forwards them to the encoder: "
+            + ", ".join("--" + name for name in conflicts)
         )
-    if any(name == "model" for name, _ in encoder + engine):
-        logger.warning("Ignoring --model in backend arguments; use the launcher model")
-    encoder_tokens = [
-        token
-        for name, tokens in encoder
-        if name not in shared and name != "model"
-        for token in tokens
-    ]
-    encoder_tokens.extend(
-        token for name, tokens in engine if name in shared for token in tokens
-    )
-    engine_tokens = [
-        token for name, tokens in engine if name != "model" for token in tokens
-    ]
+
+    for name in sorted(_MEDIA_OPTIONS):
+        dest = name.replace("-", "_")
+        value = getattr(engine, dest)
+        if value == getattr(defaults, dest):
+            continue
+        if isinstance(value, bool):
+            encoder_tokens.append("--" + ("" if value else "no-") + name)
+        elif isinstance(value, dict):
+            encoder_tokens.extend(["--" + name, json.dumps(value)])
+        elif isinstance(value, list):
+            encoder_tokens.extend(["--" + name, *map(str, value)])
+        else:
+            encoder_tokens.extend(["--" + name, str(value)])
     return encoder_tokens, engine_tokens
 
 

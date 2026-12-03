@@ -4,8 +4,37 @@ The proxy supports static encoder and inference URLs, or launcher-managed
 registration. Image items assigned to the same encoder are sent together;
 audio and video items are sent individually. Original media is forwarded to
 the inference server, together with the encoder's EC transfer parameters.
+Other GET requests that the proxy does not handle itself, such as `/version`
+and `/metrics`, are answered by an inference server.
 
-For static routing, start the proxy with `--encode-servers-urls`,
+Run `vllm serve-epd MODEL --encoder-device cpu --dtype half` for a local
+CPU encoder and V100 inference server when CPU encoder support is installed.
+Pass additional options as `--encoder-args='--option value'` and
+`--engine-args='--option value'`. Set media processing options explicitly in
+`--engine-args` only; the launcher forwards them to the encoder. Setting a
+media option to a non-default value in `--encoder-args`, or passing `--model`
+in either, causes a startup error.
+When launching instances separately, use the same API model alias, dtype, and
+media processing options on both. A missing encoding fails the request when
+the consumer cannot encode locally; settings outside the compatibility
+fingerprint must still match. With a CPU encoder, `--dtype auto` selects
+`bfloat16` when the GPU supports it and `half` otherwise; V100 uses
+`half`. Without a CPU encoder, `auto` is passed through unchanged.
+Both backends bind to loopback; the proxy listens on `--host` and `--port`.
+The proxy starts immediately: requests fail individually until the backends
+are ready. The temporary EC directory follows `TMPDIR`.
+
+## Raising media limits with a separate encoder
+
+The out-of-the-box limits for Qwen3.8 Flash-Next (images resized to at most 1,048,576 pixels, 16 sampled video frames, and the reference launch's 16 images and 1 video per request; without `--limit-mm-per-prompt`, V100 allows 1 image and no video) are sized for a single server that runs the vision encoder on the same GPU as the language model. With a separate encoder, the vision encoder's weights, compute and activations move to the encoder instance. A larger image limit then costs the inference server mainly more image tokens per image: longer prefill, more KV cache, and room for the larger image embeddings. The inference server still receives the original media, so its media decode budgets and context length still apply. You can therefore raise the limits for an EPD deployment as your inference server's memory allows, for example `--engine-args='--mm-processor-kwargs.images_kwargs.max_pixels=4194304'`; `serve-epd` passes the value to the encoder. On a CPU encoder, encoding time grows with the image size. See [Multimodal input limits](../../../docs/multimodal.md#defaults-and-overrides) for the defaults and how to change them.
+
+When you start the encoder and inference server separately, set the same media processing options on both. With the shared-directory connector and an inference server that does not load the vision encoder, a request whose encoding has a different number of rows from the inference server's placeholders fails, and the inference server logs the row-count mismatch; differences that keep the row count unchanged are not detected.
+
+The examples script is a thin entrypoint and requires the same version of the
+package to be installed. For deployments that previously mounted only the
+script, install the matching package and use `vllm epd-proxy`.
+
+For separately managed instances, run `vllm epd-proxy`. For static routing, start the proxy with `--encode-servers-urls`,
 `--decode-servers-urls`, and `--prefill-servers-urls`. Use `none` for the
 prefill URLs when each inference server handles both prefill and decode.
 
@@ -46,8 +75,6 @@ NIXL transfer with `ECCPUConnector` is experimental.
   after NIXL 1.5.2.
 - A cancelled READ from one encoder can keep a request for the same image
   from another encoder waiting until its 60-second budget expires.
-- A backend rejection during streaming can terminate the response stream, as
-  with upstream vLLM.
 - Set the encoder's per-request image limit at least as high as the inference
   engine's, or set `ENCODER_MAX_BATCH_SIZE` to the encoder's limit in the proxy
   to split larger batches; otherwise a merged subrequest can be rejected (400).

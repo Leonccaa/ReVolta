@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Body handling across the EPD proxy's decode retries.
 
-Exercises the REAL helpers loaded from the ``examples/`` proxy, so a future
+Exercises the REAL helpers loaded from the packaged proxy, so a future
 change to them is what these tests catch.
 """
 
@@ -18,7 +18,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-PROXY_REL = "examples/disaggregated/disaggregated_encoder/disagg_epd_proxy.py"
+PROXY_REL = "vllm/entrypoints/epd/disagg_epd_proxy.py"
 
 
 @pytest.fixture(scope="module")
@@ -72,8 +72,11 @@ class _EncoderResponse:
     async def read(self):
         return msgspec.json.encode({"ec_transfer_params": self._params})
 
-    async def text(self):
-        return ""
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        pass
 
 
 class _EncoderSession:
@@ -82,7 +85,7 @@ class _EncoderSession:
     def __init__(self, replies):
         self._replies = list(replies)
 
-    async def post(self, url, data=None, headers=None):
+    def post(self, url, data=None, headers=None):
         return _EncoderResponse(self._replies.pop(0))
 
 

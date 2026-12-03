@@ -3,6 +3,8 @@
 """Routing and registration behaviour of the EPD proxy."""
 
 import asyncio
+import subprocess
+import sys
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 
@@ -11,10 +13,8 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from examples.disaggregated.disaggregated_encoder import (
-    disagg_epd_proxy as proxy_module,
-)
-from examples.disaggregated.disaggregated_encoder.disagg_epd_proxy import (
+from vllm.entrypoints.epd import disagg_epd_proxy as proxy_module
+from vllm.entrypoints.epd.disagg_epd_proxy import (
     EPDProxy,
     EPDProxyConfig,
     InstanceRecord,
@@ -140,6 +140,19 @@ class TestProxyApi:
         )
         assert response.status_code == 503
         assert client.get("/v1/models").status_code == 503
+        assert client.get("/version").status_code == 503
+        assert client.get("/instances/", follow_redirects=False).status_code == 307
+
+    def test_unrouted_get_does_not_advance_chat_rotation(self, monkeypatch):
+        monkeypatch.setenv("ADMIN_API_KEY", "test-key")
+        app = build_app(EPDProxyConfig(probe_interval=0))
+        proxy = app.state.proxy
+        for url in ("http://127.0.0.1:9", "http://127.0.0.1:10"):
+            proxy.registry.register(InstanceRecord(PD, url))
+        with TestClient(app, raise_server_exceptions=False) as client:
+            assert proxy.route(0).decode.url == "http://127.0.0.1:9"
+            client.get("/version")  # nothing listens; only the routing matters
+            assert proxy.route(0).decode.url == "http://127.0.0.1:10"
 
     def test_http_registration_keeps_consumer_replica_and_address_together(
         self, client
@@ -248,7 +261,10 @@ def test_encoder_handles_and_json_metadata_survive_rewrite(proxy, push, monkeypa
             )
         ),
     )
-    session = Mock(post=AsyncMock(return_value=response))
+    context = Mock()
+    context.__aenter__ = AsyncMock(return_value=response)
+    context.__aexit__ = AsyncMock(return_value=None)
+    session = Mock(post=Mock(return_value=context))
     monkeypatch.setattr(proxy_module, "encode_session", session)
     original = {
         "messages": [{"role": "user", "content": [IMAGE_ITEM, IMAGE_ITEM]}],
@@ -278,3 +294,16 @@ def test_encoder_handles_and_json_metadata_survive_rewrite(proxy, push, monkeypa
     else:
         assert sent is None
     assert prepared["messages"] == original["messages"]
+
+
+def test_registering_proxy_does_not_configure_root_logger():
+    code = """
+import argparse
+import logging
+from vllm.entrypoints.cli.epd_proxy import EPDProxySubcommand
+logging.root.handlers.clear()
+parser = argparse.ArgumentParser()
+EPDProxySubcommand().subparser_init(parser.add_subparsers())
+assert not logging.root.handlers
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)

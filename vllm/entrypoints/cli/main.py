@@ -17,12 +17,14 @@ logger = init_logger(__name__)
 def main():
     import vllm.entrypoints.cli.benchmark.main
     import vllm.entrypoints.cli.collect_env
+    import vllm.entrypoints.cli.epd_proxy
     import vllm.entrypoints.cli.extract_encoder
     import vllm.entrypoints.cli.image
     import vllm.entrypoints.cli.launch
     import vllm.entrypoints.cli.openai
     import vllm.entrypoints.cli.run_batch
     import vllm.entrypoints.cli.serve
+    import vllm.entrypoints.cli.serve_epd
     import vllm.entrypoints.cli.video
     from vllm.entrypoints.utils import VLLM_SUBCMD_PARSER_EPILOG, cli_env_setup
     from vllm.utils.argparse_utils import FlexibleArgumentParser
@@ -33,6 +35,8 @@ def main():
         vllm.entrypoints.cli.launch,
         vllm.entrypoints.cli.benchmark.main,
         vllm.entrypoints.cli.collect_env,
+        vllm.entrypoints.cli.epd_proxy,
+        vllm.entrypoints.cli.serve_epd,
         vllm.entrypoints.cli.run_batch,
         vllm.entrypoints.cli.video,
         vllm.entrypoints.cli.image,

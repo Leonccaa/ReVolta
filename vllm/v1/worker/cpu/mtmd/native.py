@@ -97,7 +97,9 @@ class MtmdLibrary:
             package = import_module("revolta_mtmd_libs")
         except ImportError as exc:
             raise RuntimeError(
-                'The mtmd backend requires pip install "revolta-encoder[mtmd]".'
+                "The mtmd backend requires the revolta-mtmd-libs package: "
+                'pip install "revolta-encoder[mtmd]" with revolta-encoder, or '
+                "pip install revolta-mtmd-libs with revolta."
             ) from exc
         if package.LLAMA_CPP_BUILD != LLAMA_CPP_BUILD:
             raise RuntimeError(

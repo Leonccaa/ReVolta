@@ -84,7 +84,31 @@ vllm serve-epd /data/revolta/views/target-512k --encoder-device cpu --dtype half
      --decode-servers-urls http://inference-host:8000 --prefill-servers-urls none --port 9000
    ```
 
-   With the shared-directory connector, `/shared/ec` must be one directory that both hosts see (for example over NFS) and that **both** processes can write: the inference server also creates entries when it looks one up. GPU encoders on another host can use `ECCPUConnector` with NIXL instead; the [proxy README](../examples/disaggregated/disaggregated_encoder/README.md) has its sizing and limits. CPU encoder instances have been tested with the shared-directory connector only.
+   With the shared-directory connector, `/shared/ec` must be one directory that both hosts see (for example over NFS) and that **both** processes can write: the inference server also creates entries when it looks one up. GPU encoders on another host can use `ECCPUConnector` with NIXL instead: see [Choosing the transfer](#choosing-the-transfer-shared-directory-or-nixl). CPU encoder instances have been tested with the shared-directory connector only.
+
+## Choosing the transfer: shared directory or NIXL
+
+The encoder hands its embeddings to the inference server through one of two connectors. Both are about equally fast: in our tests, the pause that a new image request causes in the streams already running was 422 ms with NIXL and 431 ms with the shared directory.
+
+| | Shared directory (`ECExampleConnector`) | CPU memory with NIXL (`ECCPUConnector`, `ec_enable_nixl`) |
+| --- | --- | --- |
+| Needs | storage that both hosts can read and write, such as NFS | a network path between the two hosts that UCX can use |
+| Memory | none beyond the file cache | a resident `ec_cpu_bytes` region on each side, plus process memory and a peak while large images are transferred |
+| Upkeep | old entries accumulate and must be deleted | none |
+| Encoders tested | GPU and CPU (PyTorch and libmtmd) | GPU |
+
+**Choose NIXL when shared storage is hard to set up**: across hosts or sites without a common file system, or when you do not want to manage a directory that fills up. Its costs:
+
+- **Host memory on both sides.** Each side keeps an `ec_cpu_bytes` region in shared memory for as long as it runs. On the inference server it must hold all images of one request: 2 GiB fits 16 images of 16 MP (about 1.3 GiB). We run the encoder with 8 GiB. The processes take up to about 2 GiB more, and the transfer of large images adds a short peak, more than 8 GiB in our tests. Leave this headroom under the container's memory limit. If it does not fit, make the Host KV store or `ec_cpu_bytes` smaller; we lowered Host KV from 115 to about 107 GiB for this.
+- **A reachable network path.** Both hosts' UCX interfaces must reach each other: set `UCX_NET_DEVICES` to an interface on the shared network, not to a host-only bridge (otherwise the transfer fails with "No route to host"). The encoder announces its control address through `VLLM_EC_SIDE_CHANNEL_HOST` and `VLLM_EC_SIDE_CHANNEL_PORT`.
+- **A pause on the first connection.** The first transfer, and the first one after the encoder restarts, waits while the two sides exchange their memory descriptors.
+
+The [proxy README](../examples/disaggregated/disaggregated_encoder/README.md) has the sizing rules and NIXL's open issues.
+
+**The shared directory's costs**:
+
+- **Shared storage that both instances can write.** A directory that one side cannot write stops that instance (see [Known limits](#known-limits)).
+- **Cleanup.** Entries are not deleted while the instances run. Delete old ones on a schedule, for example every hour the entries older than a few hours; keep anything younger than your longest request, or that request fails. `serve-epd` uses a temporary directory and removes it when it exits.
 
 ## Encoder backends
 

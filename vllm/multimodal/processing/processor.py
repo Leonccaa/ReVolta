@@ -1211,6 +1211,35 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         )
         processor_data, passthrough_data = self._get_hf_mm_data(valid_mm_items)
 
+        if passthrough_data:
+            # Pre-computed embedding inputs, such as the metadata-only items an
+            # EPD decoder receives, give the HF processor nothing to process,
+            # and it rejects a prompt whose placeholders have no media. Only
+            # the media items go through it; vLLM applies every prompt update.
+            from transformers.feature_extraction_utils import BatchFeature
+
+            prompt_ids = self._apply_hf_processor_text_only(
+                prompt_text, tokenization_kwargs
+            )
+            media_items = valid_mm_items.select(
+                {
+                    modality
+                    for modality, items in valid_mm_items.items()
+                    if not isinstance(items, (EmbeddingItems, DictEmbeddingItems))
+                }
+            )
+            processed_data = (
+                self._apply_hf_processor_mm_only(
+                    mm_items=media_items,
+                    hf_processor_mm_kwargs=hf_processor_mm_kwargs,
+                    tokenization_kwargs=tokenization_kwargs,
+                )
+                if media_items
+                else BatchFeature()
+            )
+            processed_data.update(passthrough_data)
+            return prompt_ids, processed_data, False
+
         processed_data = self._call_hf_processor(
             prompt=prompt_text,
             mm_data=processor_data,

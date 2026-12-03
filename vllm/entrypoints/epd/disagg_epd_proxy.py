@@ -809,7 +809,14 @@ async def fanout_encoder_primer(
                 # connector's own handle on the published embedding (for NIXL,
                 # peer_host/peer_port/size_bytes). The decoder's connector
                 # looks it up by mm_hash on the request, so carry it through.
-                ec_params.update(features)
+                for mm_hash, reported in features:
+                    # A duplicate item sent to another encoder can report the
+                    # same hash after that encoder evicted it; keep the
+                    # address of the encoder that still holds it.
+                    if "peer_host" in reported or "peer_host" not in ec_params.get(
+                        mm_hash, {}
+                    ):
+                        ec_params[mm_hash] = reported
                 if NO_REWRITE and consumer_zmq is not None:
                     transfer_items[idx] = [
                         {

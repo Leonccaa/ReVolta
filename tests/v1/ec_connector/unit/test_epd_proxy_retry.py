@@ -710,3 +710,49 @@ class _FanoutSession:
             )
             entry["item_indices"].append(index)
         return _EncoderResponse(params)
+
+
+@pytest.mark.parametrize("evicted_first", [False, True])
+def test_duplicate_item_keeps_the_address_an_encoder_still_holds(
+    proxy, monkeypatch, evicted_first
+):
+    """One image twice, on two NIXL encoders. The second evicts its copy
+    before its request finishes and reports no address; the decoder must
+    still be pointed at the first, which holds it."""
+    from tests.v1.ec_connector.unit.test_scheduler_nixl_producer import (
+        _N,
+        _Feature,
+        _Request,
+        _sched_gate_off,
+    )
+
+    reports = {}
+    for host, evict in (("e-hold", False), ("e-evict", True)):
+        scheduler = _sched_gate_off(monkeypatch)
+        scheduler._nixl_enabled = True
+        scheduler._peer_host, scheduler._peer_port = host, 5601
+        scheduler._cache.alloc("h", 2, (2, 32))
+        scheduler._cache.mark_ready("h")
+        if evict:
+            # Capacity pressure from other requests evicts the ready entry.
+            assert scheduler._cache.alloc("other", _N, (_N, 32)) is not None
+            assert scheduler._cache.get("h") is None
+        _, reports[f"http://{host}"] = scheduler.request_finished(
+            _Request([_Feature("h", length=2)])
+        )
+        scheduler.shutdown()
+    assert "peer_host" not in reports["http://e-evict"]["h"]
+
+    class Session:
+        def post(self, url, data=None, headers=None):
+            return _EncoderResponse(reports[url.removesuffix("/v1/chat/completions")])
+
+    urls = ["http://e-hold", "http://e-evict"]
+    if evicted_first:
+        urls.reverse()
+    monkeypatch.setattr(proxy, "encode_session", Session())
+    monkeypatch.setattr(proxy, "encoder_rr_idx", 0)
+    image = {"type": "image_url", "image_url": {"url": "same"}}
+    body = {"messages": [{"role": "user", "content": [image, image]}]}
+    prepared, _, _ = asyncio.run(proxy.prepare_for_decode(body, "r", urls, "", None))
+    assert prepared["ec_transfer_params"]["h"]["peer_host"] == "e-hold"

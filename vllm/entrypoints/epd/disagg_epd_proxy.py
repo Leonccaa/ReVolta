@@ -493,14 +493,22 @@ def rewrite_for_decode(req_data: dict, item_meta: dict[int, list[dict]]) -> dict
     load_audio = _loads_audio_from_video(req_data.get("mm_processor_kwargs"))
     # Audio processors may consume placeholders from other modalities too.
     # Keep the whole request raw if any item cannot be rewritten safely.
+    missing = [
+        not item_meta.get(i) or any(not feature["metadata"] for feature in item_meta[i])
+        for i in range(len(mm_items))
+    ]
     raw_audio_request = any(
         item["type"] in {"audio_url", "input_audio"}
         or (item["type"] == "video_url" and load_audio)
         for item in mm_items
-    ) and any(
-        not item_meta.get(i) or any(not feature["metadata"] for feature in item_meta[i])
-        for i in range(len(mm_items))
-    )
+    ) and any(missing)
+    # The decoder rejects raw media and embeddings of one modality in the same
+    # request, so one item without metadata keeps its whole modality raw.
+    raw_types = {
+        EMBEDS_TYPES[item["type"]]
+        for item, item_missing in zip(mm_items, missing)
+        if item_missing
+    }
     rewritten = 0
     transfer_items = []
     idx = 0
@@ -530,7 +538,7 @@ def rewrite_for_decode(req_data: dict, item_meta: dict[int, list[dict]]) -> dict
             # declared as needed to size the placeholder range; the proxy does
             # not need to know their names.
             # Downstream stacks per item; keep the existing per-item vector shape.
-            if not features or any(not feature["metadata"] for feature in features):
+            if EMBEDS_TYPES[item["type"]] in raw_types:
                 # Nothing to size the placeholder range with. A processor cache
                 # hit is not a cause on its own: with the default `lru` type the
                 # engine restores the item before the scheduler reports it. It

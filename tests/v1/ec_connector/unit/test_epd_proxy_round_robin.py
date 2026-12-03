@@ -177,3 +177,27 @@ def test_decode_rewrite_carries_video_timestamps(proxy):
             "uuid": proxy.content_uuid(video),
         }
     ]
+
+
+def test_decode_rewrite_keeps_a_modality_raw_when_one_item_lacks_metadata(proxy):
+    """The decoder rejects raw media and embeddings of one modality together."""
+    images = [{"type": "image_url", "image_url": {"url": url}} for url in "AB"]
+    video = {"type": "video_url", "video_url": {"url": "V"}}
+    request = {"messages": [{"role": "user", "content": [*images, video]}]}
+
+    def feature(modality, metadata):
+        return [{"mm_hash": "h", "modality": modality, "metadata": metadata}]
+
+    rewritten = proxy.rewrite_for_decode(
+        request,
+        {
+            0: feature("image", {"image_grid_thw": [1, 2, 2]}),
+            1: feature("image", {}),
+            2: feature("video", {"video_grid_thw": [2, 2, 2]}),
+        },
+    )
+    content = rewritten["messages"][0]["content"]
+    assert content[:2] == [
+        {**image, "uuid": proxy.content_uuid(image)} for image in images
+    ]
+    assert content[2]["type"] == "video_embeds"

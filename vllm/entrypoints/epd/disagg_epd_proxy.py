@@ -25,9 +25,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import enum
-import hashlib
 import itertools
-import json
 import logging
 import os
 import random
@@ -452,54 +450,32 @@ if ENCODER_MAX_BATCH_SIZE < 0:
 DECODE_RETRIES = 1
 
 
-# Grid metadata reported by the encoder instance, keyed by item index.
-# Empty when the encoder did not report any (then nothing is rewritten).
-def content_uuid(item: dict) -> str:
-    """Cache key for a multimodal item, derived from its content.
-
-    Must be content-derived, not request-derived: the EC cache is keyed by this
-    value, so a per-request key (a request id, say) would make every request a
-    miss and throw away cross-request reuse of already-encoded media -- while
-    the unmodified path, which hashes the content, would keep it. That asymmetry
-    silently biases any comparison between the two.
-    """
-    url = (
-        item.get("image_url") or item.get("audio_url") or item.get("video_url") or {}
-    ).get("url") or ""
-    payload = url or json.dumps(item, sort_keys=True)
-    return hashlib.sha256(payload.encode()).hexdigest()
-
-
-def _loads_audio_from_video(mm_kwargs: Any) -> bool:
-    """Resolve the request setting with the same precedence as the renderer."""
-    if not isinstance(mm_kwargs, dict):
-        return False
-    load_audio = mm_kwargs.get("load_audio_from_video")
-    if load_audio is None:
-        load_audio = mm_kwargs.get("use_audio_in_video")
-    return bool(load_audio)
-
-
 def rewrite_for_decode(req_data: dict, item_meta: dict[int, list[dict]]) -> dict:
     """Replace each media item with a metadata-only reference for the decoder.
 
     The decoder receives embeddings through the connector. Sending only the
     placeholder metadata avoids repeating media preprocessing.
 
-    Each source item may produce multiple features (e.g. video and its audio).
-    Their modalities, cache keys and placeholder metadata come from the encoder.
+    Each reference carries, as its uuid, the mm_hash the encoder keyed the
+    embedding by. The encoder derived it from the media it actually loaded and
+    the request's processing options (or from the caller's uuid), and an EC
+    consumer takes the uuid of an embedding item as that key verbatim.
     """
     mm_items = extract_mm_items(req_data)
-    load_audio = _loads_audio_from_video(req_data.get("mm_processor_kwargs"))
     # Audio processors may consume placeholders from other modalities too.
     # Keep the whole request raw if any item cannot be rewritten safely.
+    # A reference has one uuid, so an item whose media produced several
+    # features (a video with its audio) cannot become one.
     missing = [
-        not item_meta.get(i) or any(not feature["metadata"] for feature in item_meta[i])
+        len(item_meta.get(i, [])) != 1 or not item_meta[i][0]["metadata"]
         for i in range(len(mm_items))
     ]
     raw_audio_request = any(
         item["type"] in {"audio_url", "input_audio"}
-        or (item["type"] == "video_url" and load_audio)
+        or (
+            item["type"] == "video_url"
+            and (req_data.get("mm_processor_kwargs") or {}).get("use_audio_in_video")
+        )
         for item in mm_items
     ) and any(missing)
     # The decoder rejects raw media and embeddings of one modality in the same
@@ -525,14 +501,13 @@ def rewrite_for_decode(req_data: dict, item_meta: dict[int, list[dict]]) -> dict
                 continue
             features = item_meta.get(idx, [])
             idx += 1
-            item_uuid = item.get("uuid") or content_uuid(item)
             for feature in features:
                 if transfer_id := feature.get("transfer_id"):
                     transfer_items.append(
                         {"mm_hash": feature["mm_hash"], "transfer_id": transfer_id}
                     )
             if raw_audio_request:
-                new_content.append({**item, "uuid": item_uuid})
+                new_content.append(item)
                 continue
             # Whatever keys the encoder reported are the metadata its model
             # declared as needed to size the placeholder range; the proxy does
@@ -545,10 +520,11 @@ def rewrite_for_decode(req_data: dict, item_meta: dict[int, list[dict]]) -> dict
                 # goes missing when the encode request failed, or under
                 # `--mm-processor-cache-type shm`, where a hit replaces the item
                 # with its shared-memory address and only the worker restores
-                # it. Send the media so the decoder can derive the grid itself,
-                # under the uuid the encoder keyed its embedding by: a decoder
+                # it. Send the media as the encoder got it, so the decoder
+                # derives the grid itself and, from the same media and options
+                # (or the caller's uuid), the key the encoder used: a decoder
                 # without a vision tower cannot encode a key that missed.
-                new_content.append({**item, "uuid": item_uuid})
+                new_content.append(item)
                 continue
             metadata = {
                 feature["modality"] + "_embeds": {
@@ -558,7 +534,11 @@ def rewrite_for_decode(req_data: dict, item_meta: dict[int, list[dict]]) -> dict
                 for feature in features
             }
             new_content.append(
-                {"type": EMBEDS_TYPES[item["type"]], **metadata, "uuid": item_uuid}
+                {
+                    "type": EMBEDS_TYPES[item["type"]],
+                    **metadata,
+                    "uuid": features[0]["mm_hash"],
+                }
             )
             rewritten += 1
         new_messages.append({**msg, "content": new_content})
@@ -608,8 +588,7 @@ async def fanout_encoder_primer(
 
     Returns, per item index, the metadata the encoder reported in
     `ec_transfer_params`: its EC cache key and the grid its processor produced.
-    The proxy still supplies the uuid so both sides key the cache the same way;
-    the grid can only come from the encoder, which is the side that computed it.
+    Both come from the encoder, the side that loaded and processed the media.
 
     Also returns the connector handles to put on the decode body, as a fresh
     mapping. `orig_request` is left untouched so a retry re-encodes from the
@@ -623,8 +602,6 @@ async def fanout_encoder_primer(
         return {}, {}  # nothing to do
 
     logger.info("[%s] got %d multimodal items...", req_id, len(mm_items))
-    mm_kwargs = orig_request.get("mm_processor_kwargs")
-    load_audio = _loads_audio_from_video(mm_kwargs)
 
     tasks = []
     item_uuids: dict[int, str] = {}
@@ -677,19 +654,24 @@ async def fanout_encoder_primer(
         child_req_id = f"{req_id}:{indices[0]}:{uuid.uuid4().hex[:6]}"
         headers = {"x-request-id": child_req_id, "Content-Type": "application/json"}
 
-        # With --no-rewrite the decoder still receives the raw image and derives
-        # the cache key by hashing it, so the encoder must do the same -- passing
-        # a uuid here would make the two disagree and silently defeat the EC
-        # transfer, leaving the decoder to encode the image itself.
+        # The item goes as the client sent it: the encoder keys its embedding
+        # by the media it loads and the request's options (or the caller's
+        # uuid), and reports that key back for the decoder.
         content = []
         for idx in indices:
             item = mm_items[idx]
-            item_uuid = None if NO_REWRITE else (item.get("uuid") or content_uuid(item))
-            if item_uuid is not None:
-                item_uuids[idx] = item_uuid
-            num_features = 1 + int(item["type"] == "video_url" and load_audio)
+            if item.get("uuid"):
+                item_uuids[idx] = item["uuid"]
+            num_features = 1 + int(
+                item["type"] == "video_url"
+                and bool(
+                    (orig_request.get("mm_processor_kwargs") or {}).get(
+                        "use_audio_in_video"
+                    )
+                )
+            )
             item_transfer_ids[idx] = [uuid.uuid4().hex for _ in range(num_features)]
-            content.append(item if item_uuid is None else {**item, "uuid": item_uuid})
+            content.append(item)
 
         encoder_req = {
             "model": orig_request.get("model"),

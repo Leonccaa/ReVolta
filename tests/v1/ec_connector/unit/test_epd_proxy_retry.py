@@ -106,7 +106,7 @@ def test_partial_audio_metadata_falls_back_with_all_transfers(
             body = msgspec.json.decode(data)
             seen.append(body)
             item = body["messages"][0]["content"][0]
-            mm_hash = item["uuid"] + "-processed"
+            mm_hash = item.get("uuid", f"content-{len(seen)}") + "-processed"
             entry: dict[str, Any] = {
                 "metadata": {"audio_feature_lengths": [100]} if len(seen) == 1 else {},
                 "item_indices": [0],
@@ -278,9 +278,11 @@ def test_audio_in_video_accepts_single_video_feature(
     )
     content = prepared["messages"][0]["content"]
     expected = (
-        {"type": "video_embeds", "video_embeds": metadata} if has_metadata else video
+        {"type": "video_embeds", "video_embeds": metadata, "uuid": "video-hash"}
+        if has_metadata
+        else video
     )
-    assert content == [{**expected, "uuid": proxy.content_uuid(video)}]
+    assert content == [expected]
     if consumer is not None:
         assert prepared["ec_transfer_params"]["ec_items"] == [
             {
@@ -423,7 +425,8 @@ async def test_http_roundtrip_preserves_payload_and_response_bytes(
         if stage == "encode":
             params: dict[str, dict[str, Any]] = {}
             for index, item in enumerate(body["messages"][0]["content"]):
-                mm_hash = item["uuid"]
+                assert "uuid" not in item
+                mm_hash = "content-hash"
                 if body.get("mm_processor_kwargs"):
                     mm_hash += "-processed"
                 entry = params.setdefault(
@@ -555,15 +558,15 @@ async def test_http_roundtrip_preserves_payload_and_response_bytes(
         assert final[key] == body[key]
     content = final["messages"][0]["content"]
     assert content[0] == body["messages"][0]["content"][0]
+    mm_hash = "content-hash"
+    if request_options:
+        mm_hash += "-processed"
     for reference in content[1:]:
         assert reference == {
             "type": "image_embeds",
             "image_embeds": {"image_grid_thw": [1, 2, 2]},
-            "uuid": proxy.content_uuid(item),
+            "uuid": mm_hash,
         }
-    mm_hash = proxy.content_uuid(item)
-    if request_options:
-        mm_hash += "-processed"
     assert set(final["ec_transfer_params"]) - {"ec_items"} == {mm_hash}
     assert final["ec_transfer_params"][mm_hash]["peer_port"] == 2
     if prefill:
@@ -669,43 +672,16 @@ def test_video_audio_rewrite(proxy, monkeypatch, no_rewrite, transfer, has_metad
                 "video",
                 "audio",
             }
-    elif not has_metadata:
-        assert [item["type"] for item in final] == [
-            "image_url",
-            "video_url",
-            "image_url",
-        ]
-        assert final[1]["uuid"] == proxy.content_uuid(video)
+    else:
+        # One reference carries one uuid, so a video whose audio is a second
+        # feature keeps the request raw, as the encoder got it.
+        assert final == original["messages"][0]["content"]
         assert {entry["mm_hash"] for entry in handles["ec_items"]} == {
             "A",
             "B",
             "video",
             "audio",
         }
-    else:
-        assert [item["type"] for item in final] == [
-            "image_embeds",
-            "video_embeds",
-            "image_embeds",
-        ]
-        assert final[1] == {
-            "type": "video_embeds",
-            "video_embeds": video_metadata["video"]["metadata"],
-            "audio_embeds": video_metadata["audio"]["metadata"],
-            "uuid": proxy.content_uuid(video),
-        }
-        for position, image, key in ((0, images[0], "A"), (2, images[1], "B")):
-            assert final[position] == {
-                "type": "image_embeds",
-                "image_embeds": image_metadata[key]["metadata"],
-                "uuid": proxy.content_uuid(image),
-            }
-        assert [item["mm_hash"] for item in handles["ec_items"]] == [
-            "A",
-            "video",
-            "audio",
-            "B",
-        ]
 
 
 def _vid(url: str) -> dict[str, Any]:

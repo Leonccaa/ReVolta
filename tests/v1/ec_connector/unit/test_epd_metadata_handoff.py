@@ -29,6 +29,7 @@ from vllm.entrypoints.chat_utils import parse_chat_messages
 from vllm.entrypoints.epd import disagg_epd_proxy as proxy
 from vllm.model_executor.models.registry import ModelRegistry
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.multimodal.parse import parse_mm_uuids
 from vllm.multimodal.utils import (
@@ -51,9 +52,12 @@ def model_path(request) -> str:
     return str(path)
 
 
-def _model_config(path: str, consumer: bool) -> ModelConfig:
+def _model_config(path: str, consumer: bool, media_dir: str = "") -> ModelConfig:
     config = ModelConfig(
-        path, runner="generate", limit_mm_per_prompt={"image": 4, "video": 2}
+        path,
+        runner="generate",
+        limit_mm_per_prompt={"image": 4, "video": 2},
+        allowed_local_media_path=media_dir,
     )
     if consumer:
         # What VllmConfig resolves for an EC consumer.
@@ -63,12 +67,19 @@ def _model_config(path: str, consumer: bool) -> ModelConfig:
     return config
 
 
-def _process(config: ModelConfig, messages: list, mm_kwargs: dict | None):
+def _process(config: ModelConfig, body: dict, processor=None):
+    """What a server does with a chat request, up to the processor output."""
+    mm_kwargs = body.get("mm_processor_kwargs")
     conversation, mm_data, mm_uuids = parse_chat_messages(
-        messages, config, content_format="string"
+        body["messages"],
+        config,
+        content_format="string",
+        media_io_kwargs=body.get("media_io_kwargs"),
+        mm_processor_kwargs=mm_kwargs,
     )
     prompt = "".join(message["content"] for message in conversation)
-    processor = MULTIMODAL_REGISTRY.create_processor(config)
+    if processor is None:
+        processor = MULTIMODAL_REGISTRY.create_processor(config)
     out = processor(
         prompt,
         processor.info.parse_mm_data(mm_data),
@@ -105,11 +116,15 @@ class _Response:
 
 
 class _EncoderSession:
-    """Runs each encoder subrequest through the real processor and reports
-    what ECExampleConnector.request_finished reports for it."""
+    """Runs each encoder subrequest through one real processor, with its
+    processor cache kept across requests as on a server, and reports what
+    ECExampleConnector.request_finished reports for it."""
 
     def __init__(self, config: ModelConfig):
         self.config = config
+        self.processor = MULTIMODAL_REGISTRY.create_processor(
+            config, cache=MultiModalProcessorOnlyCache(config)
+        )
         self.resolver = PlaceholderMetadataResolver(config)
         self.requests: list[dict] = []
         self.hashes: list[str] = []
@@ -117,9 +132,7 @@ class _EncoderSession:
     def post(self, url, *, data, headers):
         body = msgspec.json.decode(data)
         self.requests.append(body)
-        _, features = _process(
-            self.config, body["messages"], body.get("mm_processor_kwargs")
-        )
+        _, features = _process(self.config, body, self.processor)
         self.hashes += [feature.identifier for feature in features]
         params = collect_ec_item_metadata(features, self.resolver)
         return _Response(msgspec.json.encode({"ec_transfer_params": params}))
@@ -160,9 +173,9 @@ def _mrope(config: ModelConfig, out, features):
     return positions.tolist(), delta
 
 
-def _handoff(path: str, request: dict):
-    producer = _model_config(path, consumer=False)
-    session = _EncoderSession(producer)
+def _handoff(path: str, request: dict, session: _EncoderSession | None = None):
+    if session is None:
+        session = _EncoderSession(_model_config(path, consumer=False))
     proxy.encode_session = session
     proxy.encoder_rr_idx = 0
     item_meta, handles = asyncio.run(
@@ -181,10 +194,11 @@ def test_metadata_path_matches_media_path(model_path, mm_kwargs):
     session, item_meta, handles, rewritten = _handoff(model_path, request)
     assert request == original
 
-    # One batch of images and one video request, all keyed by the proxy's uuid.
+    # One batch of images and one video request, sent as the client sent them:
+    # the encoder keys each item by its media and the request's options.
     assert len(session.requests) == 2
     for body in session.requests:
-        assert all(item["uuid"] for item in body["messages"][0]["content"])
+        assert not any("uuid" in item for item in body["messages"][0]["content"])
         assert body.get("mm_processor_kwargs") == mm_kwargs
 
     content = rewritten["messages"][0]["content"]
@@ -199,14 +213,15 @@ def test_metadata_path_matches_media_path(model_path, mm_kwargs):
     # Metadata only: a few hundred bytes instead of the media.
     assert len(msgspec.json.encode(rewritten)) < 2048
 
+    # Each reference carries the key the encoder published under.
+    assert [
+        item["uuid"] for item in content if item["type"] != "text"
+    ] == session.hashes
+
     consumer = _model_config(model_path, consumer=True)
-    meta_out, meta_features = _process(consumer, rewritten["messages"], mm_kwargs)
+    meta_out, meta_features = _process(consumer, rewritten)
     # The media path, as the proxy forwards an item it could not rewrite.
-    raw_messages = copy.deepcopy(original["messages"])
-    for item in raw_messages[0]["content"]:
-        if item["type"] != "text":
-            item["uuid"] = proxy.content_uuid(item)
-    raw_out, raw_features = _process(consumer, raw_messages, mm_kwargs)
+    raw_out, raw_features = _process(consumer, original)
 
     assert meta_out["prompt_token_ids"] == raw_out["prompt_token_ids"]
     assert meta_out["mm_hashes"] == raw_out["mm_hashes"]
@@ -226,9 +241,98 @@ def test_metadata_path_matches_media_path(model_path, mm_kwargs):
 
 
 def test_same_media_keeps_its_key_across_requests(model_path):
-    _, _, first, _ = _handoff(model_path, _request(with_video=False))
-    _, _, second, _ = _handoff(model_path, _request(with_video=False))
+    session = _EncoderSession(_model_config(model_path, consumer=False))
+    _, first_meta, first, _ = _handoff(model_path, _request(True), session)
+    _, second_meta, second, _ = _handoff(model_path, _request(True), session)
     assert set(first) - {"ec_items"} == set(second) - {"ec_items"}
+    for meta in (first_meta, second_meta):
+        for features in meta.values():
+            for feature in features:
+                feature.pop("transfer_id")
+    assert second_meta == first_meta
+
+
+def _video_request(url: str, **options) -> dict:
+    content = [{"type": "video_url", "video_url": {"url": url}}]
+    return {"model": "m", "messages": [{"role": "user", "content": content}], **options}
+
+
+def _write_video(path, frames: int, seed: int) -> None:
+    import cv2
+
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 4, (128, 96))
+    rng = np.random.default_rng(seed)
+    for _ in range(frames):
+        writer.write(rng.integers(0, 255, (96, 128, 3)).astype(np.uint8))
+    writer.release()
+
+
+def test_options_and_content_behind_a_url_key_the_embedding(model_path, tmp_path):
+    """One URL, sampled at 4 and then 8 frames, then with new content behind
+    it: each request is its own key and the decoder sizes it from its own grid
+    and timestamps, although the encoder keeps one processor cache."""
+    video = tmp_path / "clip.mp4"
+    _write_video(video, 32, 0)
+    url = video.as_uri()
+    producer = _model_config(model_path, consumer=False, media_dir=str(tmp_path))
+    consumer = _model_config(model_path, consumer=True, media_dir=str(tmp_path))
+    session = _EncoderSession(producer)
+    requests = [
+        _video_request(url, media_io_kwargs={"video": {"num_frames": 4}}),
+        _video_request(url, media_io_kwargs={"video": {"num_frames": 8}}),
+        None,
+    ]
+    if model_path == MODELS["hy4"]:
+        # HY4 takes the frame interval as a request option.
+        requests.append(
+            _video_request(url, mm_processor_kwargs={"second_per_grid_ts": [1.0]})
+        )
+    keys, grids = [], []
+    for request in requests:
+        if request is None:
+            _write_video(video, 32, 1)
+            request = _video_request(url, media_io_kwargs={"video": {"num_frames": 8}})
+        _, item_meta, _, rewritten = _handoff(model_path, request, session)
+        assert rewritten["messages"][0]["content"][0]["type"] == "video_embeds"
+        meta_out, meta_features = _process(consumer, rewritten)
+        raw_out, _ = _process(consumer, request)
+        # What the decoder would have built from the media itself.
+        assert meta_out["prompt_token_ids"] == raw_out["prompt_token_ids"]
+        assert meta_out["mm_hashes"] == raw_out["mm_hashes"]
+        assert meta_out["mm_placeholders"] == raw_out["mm_placeholders"]
+        assert meta_features[0].identifier == session.hashes[-1]
+        keys.append(session.hashes[-1])
+        grids.append(item_meta[0][0]["metadata"])
+    assert len(set(keys)) == len(keys)
+    # Twice the frames, twice the temporal grid.
+    assert grids[1]["video_grid_thw"][0] == 2 * grids[0]["video_grid_thw"][0]
+
+
+@pytest.mark.parametrize("mm_kwargs", [None, {"max_pixels": 200_000}])
+def test_caller_uuid_keys_the_embedding(model_path, mm_kwargs):
+    """A caller's uuid keys the item as upstream does: verbatim, or hashed
+    with the request's processing options when there are any."""
+    request = _request(with_video=False)
+    for index, item in enumerate(request["messages"][0]["content"]):
+        if item["type"] == "image_url":
+            item["uuid"] = f"caller-{index}"
+    if mm_kwargs is not None:
+        request["mm_processor_kwargs"] = mm_kwargs
+    session, _, _, rewritten = _handoff(model_path, request)
+    assert [item["uuid"] for item in session.requests[0]["messages"][0]["content"]] == [
+        "caller-0",
+        "caller-2",
+        "caller-3",
+    ]
+    if mm_kwargs is None:
+        assert session.hashes == ["caller-0", "caller-2", "caller-3"]
+    else:
+        assert not {"caller-0", "caller-2", "caller-3"} & set(session.hashes)
+    consumer = _model_config(model_path, consumer=True)
+    meta_out, _ = _process(consumer, rewritten)
+    raw_out, _ = _process(consumer, request)
+    assert meta_out["mm_hashes"]["image"] == raw_out["mm_hashes"]["image"]
+    assert meta_out["mm_hashes"]["image"] == session.hashes
 
 
 def test_tampered_metadata_changes_the_prompt(model_path):
@@ -236,10 +340,10 @@ def test_tampered_metadata_changes_the_prompt(model_path):
     request = _request(with_video=False)
     _, _, _, rewritten = _handoff(model_path, request)
     consumer = _model_config(model_path, consumer=True)
-    out, _ = _process(consumer, rewritten["messages"], None)
+    out, _ = _process(consumer, rewritten)
     grid = rewritten["messages"][0]["content"][2]["image_embeds"]["image_grid_thw"]
     grid[1] += 2
-    tampered, _ = _process(consumer, rewritten["messages"], None)
+    tampered, _ = _process(consumer, rewritten)
     assert tampered["prompt_token_ids"] != out["prompt_token_ids"]
 
 
@@ -253,7 +357,7 @@ def test_missing_video_metadata_is_rejected(model_path):
     video.pop("video_timestamps", None)
     consumer = _model_config(model_path, consumer=True)
     with pytest.raises(ValueError):
-        _process(consumer, rewritten["messages"], None)
+        _process(consumer, rewritten)
 
 
 def test_one_item_without_metadata_stays_media(model_path):
@@ -274,12 +378,8 @@ def test_one_item_without_metadata_stays_media(model_path):
     ]
 
     consumer = _model_config(model_path, consumer=True)
-    mixed, features = _process(consumer, rewritten["messages"], None)
-    raw_messages = copy.deepcopy(request["messages"])
-    for item in raw_messages[0]["content"]:
-        if item["type"] != "text":
-            item["uuid"] = proxy.content_uuid(item)
-    raw, _ = _process(consumer, raw_messages, None)
+    mixed, features = _process(consumer, rewritten)
+    raw, _ = _process(consumer, request)
     assert mixed["prompt_token_ids"] == raw["prompt_token_ids"]
     assert mixed["mm_placeholders"] == raw["mm_placeholders"]
     assert [feature.identifier for feature in features] == session.hashes

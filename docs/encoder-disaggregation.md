@@ -17,9 +17,9 @@ It applies to Qwen3.8 Flash-Next and Hy4-flash. Text-only requests skip the enco
 3. The encoder reports, for each item, the few numbers that size its place in the prompt: the patch grid, and for a video also its frame timestamps.
 4. The proxy replaces each image and video with a reference that carries only these numbers and sends the request to the inference server. The inference server builds the prompt from them and loads the stored embeddings, so it neither receives nor decodes, resizes or runs the vision encoder on the media.
 
-When the encoder reports nothing for an item, for example an older encoder, the proxy sends the original media of that modality instead, under the same embedding key. `vllm epd-proxy --no-rewrite` always sends the original media, for comparisons.
+When the encoder reports nothing for an item, the proxy sends the original media of that whole modality instead, exactly as the encoder received it, and the inference server derives the same embedding key from it. This happens when the encoder's NIXL entry was evicted before the request finished, or when a hit in an encoder's `--mm-processor-cache-type shm` cache leaves the item without its grid. `vllm epd-proxy --no-rewrite` always sends the original media; use it for troubleshooting and comparisons.
 
-The proxy keys each item by a hash of its URL or data, or by the `uuid` the client gives the item. The same URL therefore reuses its stored embedding across requests; give an item its own `uuid` if the content behind a URL changes.
+The encoder keys each embedding by the media it loaded and the request's processing options, or by the `uuid` the client gives the item (combined with the request's processing options, if any), and the proxy passes that key on with the reference. The same media therefore reuses its stored embedding across requests, while new content behind a URL, or other options such as the number of video frames, gets its own.
 
 An encoder on an NVIDIA GPU can also run the image and video transform on the GPU with `--mm-processor-device cuda` (with `serve-epd`: in `--encoder-args`). The default, `auto`, does so only when the encoder also uses `--mm-tensor-ipc torch_shm`, and otherwise keeps the transform on the CPU. The inference server refuses the option, since it shares its GPU with the language model.
 

@@ -5,14 +5,17 @@ When and how to run a separate encoder, its backends and its speed on CPUs and M
 The proxy supports static encoder and inference URLs, or launcher-managed
 registration. Image items assigned to the same encoder are sent together;
 audio and video items are sent individually. Each item goes to the encoder
-under a `uuid`, the client's own or a hash of its URL or data. The encoder
-reports each item's placeholder metadata (the patch grid, and for a video its
-frame timestamps), and the proxy forwards the item to the inference server as
-an `image_embeds` or `video_embeds` reference carrying that metadata as JSON
-arrays, with the same `uuid` and the encoder's EC transfer parameters. When
-the encoder reports no metadata for an item, every item of that modality is
-forwarded as the original media under its `uuid`. `--no-rewrite` forwards the
-original media of every request.
+as the client sent it. The encoder keys its embedding by the loaded media and
+the request's processing options, or by the client's `uuid`, and reports that
+key with the item's placeholder metadata (the patch grid, and for a video its
+frame timestamps). The proxy forwards the item to the inference server as an
+`image_embeds` or `video_embeds` reference carrying that metadata as JSON
+arrays, the encoder's key as its `uuid`, and the encoder's EC transfer
+parameters. When the encoder reports no metadata for an item, every item of
+that modality is forwarded as the original media, as the encoder received it,
+and the inference server derives the same key from it. `--no-rewrite`
+forwards the original media of every request, for troubleshooting and
+comparisons.
 Other GET requests that the proxy does not handle itself, such as `/version`
 and `/metrics`, are answered by an inference server.
 
@@ -91,7 +94,7 @@ NIXL transfer with `ECCPUConnector` is experimental.
   image and one video with per-video `second_per_grid_ts` fails as a whole.
 - Per-item processing kwargs in requests with multiple videos can produce
   different cache keys on the encoder and inference engine.
-- The proxy keys an item without a `uuid` by its URL, so content that changes
-  behind the same URL reuses the earlier embedding.
+- An item's `uuid` stands for its content: content that changes behind a URL
+  sent with the same `uuid` reuses the earlier embedding.
 
 The proxy incorporates vLLM changes #50390, #52491, #54176, #54242, #56090, #56657, #57095, #57887 and #62573.

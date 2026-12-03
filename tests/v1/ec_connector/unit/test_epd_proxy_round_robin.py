@@ -126,9 +126,7 @@ def test_decode_rewrite_preserves_engine_reported_ec_hash(proxy):
         },
     )
 
-    assert rewritten["messages"][0]["content"][0]["uuid"] == proxy.content_uuid(
-        request["messages"][0]["content"][0]
-    )
+    assert rewritten["messages"][0]["content"][0]["uuid"] == "engine-derived-hash"
     assert rewritten["messages"][0]["content"][0]["image_embeds"] == {
         "image_grid_thw": [1, 2, 3]
     }
@@ -137,18 +135,18 @@ def test_decode_rewrite_preserves_engine_reported_ec_hash(proxy):
     ]
 
 
-def test_decode_rewrite_keeps_the_encoder_key_on_raw_fallback(proxy):
-    """An item the encoder reported no metadata for stays raw, but under the
-    uuid the encoder keyed its embedding by, so the decoder still finds it."""
+@pytest.mark.parametrize("caller_uuid", [None, "caller"])
+def test_decode_rewrite_keeps_the_encoder_key_on_raw_fallback(proxy, caller_uuid):
+    """An item the encoder reported no metadata for stays raw, exactly as the
+    encoder got it, so the decoder derives the key the encoder used."""
     image = {"type": "image_url", "image_url": {"url": "image"}}
+    if caller_uuid:
+        image["uuid"] = caller_uuid
     request = {"messages": [{"role": "user", "content": [image]}]}
 
     for item_meta in ({}, {0: [{"mm_hash": "h", "modality": "image", "metadata": {}}]}):
         rewritten = proxy.rewrite_for_decode(request, item_meta)
-        assert rewritten["messages"][0]["content"] == [
-            {**image, "uuid": proxy.content_uuid(image)}
-        ]
-    assert "uuid" not in image
+        assert rewritten["messages"][0]["content"] == [image]
 
 
 def test_decode_rewrite_carries_video_timestamps(proxy):
@@ -174,7 +172,7 @@ def test_decode_rewrite_carries_video_timestamps(proxy):
         {
             "type": "video_embeds",
             "video_embeds": {"video_grid_thw": [2, 4, 6], "timestamps": [0.25, 1.75]},
-            "uuid": proxy.content_uuid(video),
+            "uuid": "h",
         }
     ]
 
@@ -197,7 +195,5 @@ def test_decode_rewrite_keeps_a_modality_raw_when_one_item_lacks_metadata(proxy)
         },
     )
     content = rewritten["messages"][0]["content"]
-    assert content[:2] == [
-        {**image, "uuid": proxy.content_uuid(image)} for image in images
-    ]
+    assert content[:2] == images
     assert content[2]["type"] == "video_embeds"

@@ -1150,6 +1150,18 @@ async def stop_profile(request: Request):
     return await _profile_cmd("stop", body, e_url, p_url, d_url)
 
 
+@app.get("/{path:path}")
+async def passthrough_get(path: str, request: Request):
+    # Read-only endpoints the proxy does not handle itself (/version, /metrics,
+    # ...) are answered by the first decode server, so a client or monitor
+    # that used to talk to a single engine keeps working behind the proxy.
+    url = f"{app.state.d_urls[0]}/{path}"
+    async with decode_session.get(url, params=request.query_params) as resp:
+        body = await resp.read()
+        media_type = resp.headers.get("Content-Type")
+        return Response(content=body, status_code=resp.status, media_type=media_type)
+
+
 def build_app(config: EPDProxyConfig | None = None) -> FastAPI:
     config = config or EPDProxyConfig()
     registry = InstanceRegistry(

@@ -7,11 +7,13 @@ import pytest
 import torch
 
 from vllm.config import ModelConfig, ParallelConfig, VllmConfig
+from vllm.config.multimodal import MultiModalConfig
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.cache import (
     BaseMultiModalProcessorCache,
     BaseMultiModalReceiverCache,
     MultiModalCache,
+    MultiModalCacheMissError,
     MultiModalProcessorCacheInItem,
     MultiModalProcessorCacheItem,
     MultiModalProcessorCacheItemMetadata,
@@ -22,6 +24,7 @@ from vllm.multimodal.cache import (
 )
 from vllm.multimodal.hasher import MultiModalHasher
 from vllm.multimodal.inputs import (
+    MultiModalBatchedField,
     MultiModalFeatureSpec,
     MultiModalFieldElem,
     MultiModalKwargsItem,
@@ -588,3 +591,72 @@ def test_sleep_wake_preserves_mm_cache_consistency():
     llm.wake_up()
     output2 = llm.generate([prompt], sampling_params)
     assert output2[0].outputs[0].text
+
+
+class _MetadataStubModelConfig:
+    """Only what the receiver cache reads from a model config."""
+
+    def __init__(self, allow_missing_mm_embeddings: bool) -> None:
+        self._mm_config = MultiModalConfig(mm_processor_cache_gb=1)
+        self._mm_config.allow_missing_mm_embeddings = allow_missing_mm_embeddings
+
+    def get_multimodal_config(self) -> MultiModalConfig:
+        return self._mm_config
+
+
+def _image_feature(data: MultiModalKwargsItem | None, mm_hash: str):
+    return MultiModalFeatureSpec(
+        data=data,
+        modality="image",
+        identifier=mm_hash,
+        mm_position=PlaceholderRange(offset=0, length=4),
+        mm_hash=mm_hash,
+    )
+
+
+def _grid_item() -> MultiModalKwargsItem:
+    return MultiModalKwargsItem(
+        {
+            "image_grid_thw": MultiModalFieldElem(
+                data=torch.tensor([1, 2, 2]), field=MultiModalBatchedField()
+            )
+        }
+    )
+
+
+@pytest.mark.skip_global_cleanup
+def test_receiver_cache_keeps_metadata_only_features_out():
+    """An EC consumer's metadata-only item must not replace a cached item the
+    encoder can run on, nor be cached to stand in for one later."""
+    from vllm.distributed.ec_transfer.ec_connector.utils import (
+        PlaceholderMetadataResolver,
+    )
+
+    model_config = _MetadataStubModelConfig(allow_missing_mm_embeddings=True)
+    p1 = MultiModalReceiverCache(model_config)
+    resolver = PlaceholderMetadataResolver(model_config)
+    resolver._cache["image"] = {"image_grid_thw"}
+    p1._metadata_resolver = resolver
+
+    pixels = MultiModalKwargsItem.dummy(nbytes=64)
+    p1.get_and_update_features([_image_feature(pixels, "seen")])
+    grid = _grid_item()
+    (served,) = p1.get_and_update_features([_image_feature(grid, "seen")])
+    assert served.data is grid
+    assert p1.get_and_update_item(None, "seen") is pixels
+
+    p1.get_and_update_features([_image_feature(_grid_item(), "fresh")])
+    assert "fresh" not in p1._cache
+    with pytest.raises(MultiModalCacheMissError):
+        p1.get_and_update_item(None, "fresh")
+
+
+@pytest.mark.skip_global_cleanup
+def test_receiver_cache_caches_everything_off_ec_consumers():
+    p1 = MultiModalReceiverCache(
+        _MetadataStubModelConfig(allow_missing_mm_embeddings=False)
+    )
+    grid = _grid_item()
+    p1.get_and_update_features([_image_feature(grid, "h")])
+    assert p1._metadata_resolver is None
+    assert p1.get_and_update_item(None, "h") is grid

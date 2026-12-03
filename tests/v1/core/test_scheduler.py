@@ -18,6 +18,7 @@ from vllm.config import (
     SpeculativeConfig,
     VllmConfig,
 )
+from vllm.config.multimodal import MultiModalConfig
 from vllm.distributed.ec_transfer.ec_connector.cpu.common import ECCPUWorkerMetadata
 from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import XferAck, XferStatus
 from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import ECCPUScheduler
@@ -25,8 +26,11 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.session import (
     ConsumerSession,
     ConsumerSessionResults,
 )
+from vllm.distributed.ec_transfer.ec_connector.utils import PlaceholderMetadataResolver
 from vllm.multimodal.inputs import (
+    MultiModalBatchedField,
     MultiModalFeatureSpec,
+    MultiModalFieldElem,
     MultiModalKwargsItem,
     PlaceholderRange,
 )
@@ -227,6 +231,57 @@ def test_unavailable_encoder_input_fails_the_request_as_retryable(running):
     (output,) = outputs[request.client_index].outputs
     assert output.request_id == request.request_id
     assert output.finish_reason == FinishReason.ERROR
+
+
+@pytest.mark.parametrize("has_pixels", [False, True])
+def test_ec_connector_cache_miss_fails_metadata_only_item(has_pixels):
+    """An item with only placeholder metadata cannot be encoded locally.
+
+    On an EC miss the request must finish with an error rather than hand the
+    vision encoder an item with no pixels. An item with pixels still encodes.
+    """
+    scheduler = create_scheduler(
+        max_num_batched_tokens=64,
+        max_model_len=128,
+        use_ec_connector=True,
+        ec_role="ec_consumer",
+    )
+    mm_config = MultiModalConfig()
+    mm_config.allow_missing_mm_embeddings = True
+    scheduler.vllm_config.model_config.multimodal_config = mm_config
+    request = _make_encoder_instance_request(
+        scheduler, text_prefix=8, image_tokens=16, text_suffix=4
+    )
+    data = {
+        "image_grid_thw": MultiModalFieldElem(
+            data=torch.tensor([1, 8, 8]), field=MultiModalBatchedField()
+        )
+    }
+    if has_pixels:
+        data["pixel_values"] = MultiModalFieldElem(
+            data=torch.ones(64, 4), field=MultiModalBatchedField()
+        )
+    request.mm_features[0].data = MultiModalKwargsItem(data)
+    resolver = PlaceholderMetadataResolver(scheduler.vllm_config.model_config)
+    resolver._cache["image"] = {"image_grid_thw"}
+    scheduler._ec_metadata_resolver = resolver
+    scheduler.ec_connector.has_cache_item = Mock(return_value=False)
+
+    output = scheduler.schedule()
+    if has_pixels:
+        assert output.scheduled_encoder_inputs[request.request_id] == [0]
+        return
+    assert request.request_id not in output.num_scheduled_tokens
+    assert not output.scheduled_encoder_inputs
+
+    outputs = scheduler.update_from_output(
+        output, make_empty_encoder_model_runner_output(output)
+    )
+    assert request.status == RequestStatus.FINISHED_ERROR
+    (error,) = outputs[request.client_index].outputs
+    assert error.request_id == request.request_id
+    assert error.finish_reason == FinishReason.ERROR
+    assert request.request_id not in scheduler.requests
 
 
 @pytest.mark.parametrize(

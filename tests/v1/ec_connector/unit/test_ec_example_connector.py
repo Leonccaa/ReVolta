@@ -676,6 +676,37 @@ class TestFilenameGeneration:
         loaded = safetensors.torch.load_file(ours._generate_filename_debug(mm_hash))
         assert torch.equal(loaded["ec_cache"], torch.ones(2, 4))
 
+    @pytest.mark.parametrize("same_protocol", [True, False])
+    def test_protocol_version_not_vllm_version_decides_interop(
+        self,
+        mock_vllm_config_producer,
+        mock_vllm_config_consumer,
+        monkeypatch,
+        same_protocol,
+    ):
+        """An encoder on another vLLM release serves the decoder when the EC
+        protocol version matches; another protocol version is not found."""
+        import vllm
+        import vllm.version
+        from vllm.distributed.ec_transfer.ec_connector import example_connector
+
+        version = example_connector.EC_CONNECTOR_VERSION
+        for module in (vllm, vllm.version):
+            monkeypatch.setattr(module, "__version__", "0.2.1")
+        if not same_protocol:
+            monkeypatch.setattr(example_connector, "EC_CONNECTOR_VERSION", version - 1)
+        encoder = ECExampleConnector(
+            vllm_config=mock_vllm_config_producer, role=ECConnectorRole.WORKER
+        )
+        for module in (vllm, vllm.version):
+            monkeypatch.setattr(module, "__version__", "0.2.2")
+        monkeypatch.setattr(example_connector, "EC_CONNECTOR_VERSION", version)
+        decoder = ECExampleConnector(
+            vllm_config=mock_vllm_config_consumer, role=ECConnectorRole.SCHEDULER
+        )
+        encoder.save_caches({"h": torch.ones(2, 4)}, "h")
+        assert decoder.has_cache_item("h") == same_protocol
+
     def test_generate_filename_consistency(self, mock_vllm_config_producer):
         """Test filename generation is consistent."""
         connector = ECExampleConnector(

@@ -13,6 +13,7 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import (
     XferAck,
     XferReq,
     XferStatus,
+    compute_ec_compatibility_hash,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler.embedding_cache import (
     EmbeddingCache,
@@ -163,6 +164,35 @@ def test_producer_session_grant_nacks_version_mismatch():
     assert ack.status == XferStatus.NACK_VERSION
     entry = cache.get("h1")
     assert entry.evictable  # nothing was pinned
+
+
+@pytest.mark.parametrize("same_protocol", [True, False])
+def test_producer_session_grants_by_protocol_version(same_protocol):
+    """Peers on different vLLM releases interoperate when the EC protocol
+    version matches; otherwise the fingerprint differs and is refused."""
+    cache = EmbeddingCache(num_blocks=8)
+    cache.alloc("h1", 2)
+    cache.mark_ready("h1")
+    data = _make_data()
+    producer = ProducerSession(
+        transport=MagicMock(),
+        data=data,
+        cache=cache,
+        compat_hash=compute_ec_compatibility_hash(
+            EC_CONNECTOR_VERSION, "m", "bfloat16", 4096
+        ),
+    )
+    consumer_version = EC_CONNECTOR_VERSION if same_protocol else 3
+    req = XferReq(
+        mm_hash="h1",
+        compatibility_hash=compute_ec_compatibility_hash(
+            consumer_version, "m", "bfloat16", 4096
+        ),
+        session_id="sess-1",
+        connector_version=EC_CONNECTOR_VERSION,
+    )
+    ack = producer._grant_or_nack(req)
+    assert ack.status == (XferStatus.OK if same_protocol else XferStatus.NACK_INCOMPAT)
 
 
 def test_producer_session_grant_nacks_compat_hash_mismatch():

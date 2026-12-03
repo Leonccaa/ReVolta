@@ -12,6 +12,7 @@ from torch import nn
 from tests.utils import set_lazy_env
 from vllm.config import DeviceConfig, ECTransferConfig, VllmConfig
 from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import (
+    EC_CONNECTOR_VERSION,
     compute_ec_compatibility_hash,
 )
 from vllm.distributed.ec_transfer.ec_connector.example_connector import (
@@ -28,7 +29,6 @@ from vllm.platforms import current_platform
 from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
 from vllm.v1.executor.uniproc_executor import UniProcExecutor
 from vllm.v1.worker.cpu import encoder_worker
-from vllm.version import __version__
 
 pytestmark = pytest.mark.skipif(
     not current_platform.is_cpu(), reason="requires the CPU encoder worker"
@@ -104,7 +104,7 @@ def test_cpu_encoder_publishes_declared_dtype_with_ple_env(
             f"**/{feature.identifier}/encoder_cache.safetensors"
         )
         expected_hash = compute_ec_compatibility_hash(
-            __version__, config.model_config.model, str(dtype), 0
+            EC_CONNECTOR_VERSION, config.model_config.model, str(dtype), 0
         )
         with safe_open(artifact, framework="pt", device="cpu") as cache:
             published = cache.get_tensor("ec_cache")

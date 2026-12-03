@@ -23,7 +23,7 @@ The encoder keys each embedding by the media it loaded and the request's process
 
 An encoder on an NVIDIA GPU can also run the image and video transform on the GPU with `--mm-processor-device cuda` (with `serve-epd`: in `--encoder-args`). The default, `auto`, does so only when the encoder also uses `--mm-tensor-ipc torch_shm`, and otherwise keeps the transform on the CPU. The inference server refuses the option, since it shares its GPU with the language model.
 
-Both instances must run the **same ReVolta version**, use the **same `--model` path string** and dtype, and apply the **same media processing options** (image size limit, video frames and so on). The version, path and dtype form a compatibility fingerprint (with NIXL also the size of each transfer block), and the inference server rejects embeddings with another one. The media options are not part of it: see [Known limits](#known-limits).
+Both instances must run releases with the **same EC protocol version**, use the **same `--model` path string** and dtype, and apply the **same media processing options** (image size limit, video frames and so on). The protocol version, path and dtype form a compatibility fingerprint (with NIXL also the size of each transfer block), and the inference server rejects embeddings with another one, failing each image or video request. The same ReVolta version on both is recommended; the inference server can also be upgraded alone, and both need upgrading together only when a release changes the protocol version. Unlike upstream vLLM, whose CPU connector fingerprint includes the full vLLM version, the fingerprint here leaves the release out. Releases before 0.2.2 fingerprinted the release itself, so they work only with the same release. The media options are not part of the fingerprint: see [Known limits](#known-limits).
 
 The proxy does not pass the client's `Authorization` header to the instances. Start them without `--api-key` and without `VLLM_API_KEY` in their environment, and protect the proxy's port instead.
 
@@ -64,7 +64,7 @@ vllm serve-epd /data/revolta/views/target-512k --encoder-device cpu --dtype half
 
    Add `--video-pruning` if a Flash-Next encoder will run with `--video-pruning-rate` above 0; only the PyTorch backend supports that. Copy the directory to the encoder host and **serve it under the same path string** that the inference server uses as `--model` (here `/data/revolta/views/target-512k`), for example by mounting it at that path in a container.
 
-2. **Install on the encoder host.** On a host without an NVIDIA GPU, install `revolta-encoder`, the pure-Python package of the same release, at exactly the same version as `revolta` on the inference server. On Linux, install the CPU build of PyTorch first so that pip does not fetch the CUDA build:
+2. **Install on the encoder host.** On a host without an NVIDIA GPU, install `revolta-encoder`, the pure-Python package of the same release, preferably at the same version as `revolta` on the inference server (another release works if it has the same EC protocol version). On Linux, install the CPU build of PyTorch first so that pip does not fetch the CUDA build:
 
    ```bash
    pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu   # Linux only

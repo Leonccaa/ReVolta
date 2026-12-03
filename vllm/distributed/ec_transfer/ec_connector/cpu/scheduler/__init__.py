@@ -141,6 +141,7 @@ class ECCPUScheduler:
             NixlDataTransport,
         )
         from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import (
+            EC_CONNECTOR_VERSION,
             compute_ec_compatibility_hash,
         )
         from vllm.distributed.ec_transfer.ec_connector.cpu.session import (
@@ -149,7 +150,6 @@ class ECCPUScheduler:
         )
         from vllm.distributed.nixl_utils import NixlWrapper, nixl_agent_config
         from vllm.utils.network_utils import get_ip
-        from vllm.version import __version__ as VLLM_VERSION
 
         if NixlWrapper is None or nixl_agent_config is None:
             raise RuntimeError(
@@ -167,7 +167,7 @@ class ECCPUScheduler:
             )
         )
         self._compat_hash = compute_ec_compatibility_hash(
-            vllm_version=VLLM_VERSION,
+            connector_version=EC_CONNECTOR_VERSION,
             model=str(vllm_config.model_config.model),
             dtype=str(self._dtype),
             block_size_bytes=self._region.block_size_bytes,

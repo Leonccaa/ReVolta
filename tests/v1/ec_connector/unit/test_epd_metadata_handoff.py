@@ -383,3 +383,59 @@ def test_one_item_without_metadata_stays_media(model_path):
     assert mixed["prompt_token_ids"] == raw["prompt_token_ids"]
     assert mixed["mm_placeholders"] == raw["mm_placeholders"]
     assert [feature.identifier for feature in features] == session.hashes
+
+
+@pytest.mark.parametrize("same_protocol", [True, False])
+def test_decoder_upgraded_alone(model_path, tmp_path, monkeypatch, same_protocol):
+    """The encoder runs another vLLM release and reports no metadata (as for
+    evicted entries). With the same EC protocol version the proxy sends the
+    media, and the decoder derives the encoder's keys and finds its
+    embeddings in the shared directory; with another protocol version it
+    finds none."""
+    from unittest.mock import Mock
+
+    import torch
+
+    import vllm
+    import vllm.version
+    from vllm.config import VllmConfig
+    from vllm.distributed.ec_transfer.ec_connector import example_connector
+    from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
+
+    protocol = example_connector.EC_CONNECTOR_VERSION
+
+    def connector(release: str, version: int, producer: bool):
+        for module in (vllm, vllm.version):
+            monkeypatch.setattr(module, "__version__", release)
+        monkeypatch.setattr(example_connector, "EC_CONNECTOR_VERSION", version)
+        config = Mock(spec=VllmConfig)
+        config.ec_transfer_config = Mock()
+        config.ec_transfer_config.get_from_extra_config = Mock(
+            return_value=str(tmp_path)
+        )
+        config.ec_transfer_config.is_ec_producer = producer
+        config.is_ec_consumer_only = not producer
+        config.model_config = Mock(model=model_path, dtype=torch.bfloat16)
+        return example_connector.ECExampleConnector(
+            vllm_config=config,
+            role=ECConnectorRole.WORKER if producer else ECConnectorRole.SCHEDULER,
+        )
+
+    class OtherRelease(_EncoderSession):
+        def post(self, url, *, data, headers):
+            super().post(url, data=data, headers=headers)
+            for mm_hash in self.hashes:
+                publisher.save_caches({mm_hash: torch.ones(2, 4)}, mm_hash)
+            return _Response(msgspec.json.encode({}))
+
+    publisher = connector("0.2.1", protocol if same_protocol else protocol - 1, True)
+    reader = connector("0.2.2", protocol, False)
+    request = _request(with_video=True)
+    session = OtherRelease(_model_config(model_path, consumer=False))
+    _, _, _, rewritten = _handoff(model_path, request, session)
+    assert rewritten["messages"] == request["messages"]
+
+    out, features = _process(_model_config(model_path, consumer=True), rewritten)
+    assert [feature.identifier for feature in features] == session.hashes
+    found = [reader.has_cache_item(feature.identifier) for feature in features]
+    assert found == [same_protocol] * len(features)

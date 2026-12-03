@@ -75,9 +75,12 @@ DeepStack features. NIXL producers and consumers must both use EC protocol 3.
 
 NIXL transfer with `ECCPUConnector` is experimental.
 
-- Encoder and inference instances must use the same ReVolta version. NIXL
-  rejects incompatible fingerprints; the shared-directory connector reports
-  an error for a missing or incompatible fingerprint.
+- Encoder and inference instances must use releases with the same EC
+  protocol version; the same ReVolta version is recommended. The fingerprint
+  uses the protocol version instead of the full vLLM version that upstream's
+  CPU connector uses. NIXL rejects incompatible fingerprints; the
+  shared-directory connector reports an error for a missing or incompatible
+  fingerprint.
 - After a force-kill, manually remove the stopped instance's
   `vllm_ec_*.mmap` file from `/dev/shm` once all its processes have exited.
 - Upstream NIXL/UCX can report a handle released while its READ is still

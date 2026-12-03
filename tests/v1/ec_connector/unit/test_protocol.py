@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import hashlib
+
 import msgspec
 
 from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import (
@@ -19,7 +21,7 @@ def test_xferreq_roundtrip():
         connector_version=EC_CONNECTOR_VERSION,
     )
     data = msgspec.msgpack.encode(req)
-    assert msgspec.msgpack.decode(data)["connector_version"] == 3
+    assert msgspec.msgpack.decode(data)["connector_version"] == 4
     out = msgspec.msgpack.decode(data, type=XferReq)
     assert out.mm_hash == "h1"
     assert out.compatibility_hash == "c1"
@@ -40,8 +42,23 @@ def test_xferack_roundtrip_ok():
 
 
 def test_compat_hash_deterministic_and_sensitive():
-    a = compute_ec_compatibility_hash("0.1", "m", "float16", 64)
-    b = compute_ec_compatibility_hash("0.1", "m", "float16", 64)
-    c = compute_ec_compatibility_hash("0.1", "m", "float16", 128)
+    a = compute_ec_compatibility_hash(4, "m", "float16", 64)
+    b = compute_ec_compatibility_hash(4, "m", "float16", 64)
     assert a == b
-    assert a != c
+    for other in (
+        compute_ec_compatibility_hash(5, "m", "float16", 64),
+        compute_ec_compatibility_hash(4, "n", "float16", 64),
+        compute_ec_compatibility_hash(4, "m", "bfloat16", 64),
+        compute_ec_compatibility_hash(4, "m", "float16", 128),
+    ):
+        assert a != other
+
+
+def test_compat_hash_anchor():
+    """Anchor: a change to the handoff protocol or to the fingerprint's
+    factors must update this test, and bump EC_CONNECTOR_VERSION per the rule
+    on the constant."""
+    assert EC_CONNECTOR_VERSION == 4
+    assert compute_ec_compatibility_hash(4, "m", "float16", 64) == (
+        hashlib.sha256(b'[4,"m","float16",64]').hexdigest()
+    )

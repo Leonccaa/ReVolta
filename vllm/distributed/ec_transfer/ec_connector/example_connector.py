@@ -15,6 +15,7 @@ from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorRole,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import (
+    EC_CONNECTOR_VERSION,
     compute_ec_compatibility_hash,
 )
 from vllm.distributed.ec_transfer.ec_connector.utils import (
@@ -24,7 +25,6 @@ from vllm.distributed.ec_transfer.ec_connector.utils import (
 )
 from vllm.logger import init_logger
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.version import __version__ as VLLM_VERSION
 
 if TYPE_CHECKING:
     from vllm.v1.request import Request
@@ -66,7 +66,7 @@ class ECExampleConnector(ECConnectorBase):
         self._requires_remote = consumer_cannot_encode_locally(vllm_config)
         self._metadata_resolver = PlaceholderMetadataResolver(vllm_config.model_config)
         self._compat_hash = compute_ec_compatibility_hash(
-            VLLM_VERSION,
+            EC_CONNECTOR_VERSION,
             str(vllm_config.model_config.model),
             str(vllm_config.model_config.dtype),
             0,  # Shared files have no CPU cache block size.
@@ -168,7 +168,7 @@ class ECExampleConnector(ECConnectorBase):
         if stored_hash != self._compat_hash:
             logger.error(
                 "EC cache compatibility mismatch: producer hash=%s, consumer "
-                "hash=%s (fingerprints use vLLM version, model and dtype)",
+                "hash=%s (fingerprints use EC protocol version, model and dtype)",
                 stored_hash,
                 self._compat_hash,
             )

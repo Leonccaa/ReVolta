@@ -285,6 +285,14 @@ _HC_WEIGHTS_MAPPER = WeightsMapper(
     }
 )
 
+# An encoder-only instance that prunes video loads the text embedding table
+# for the timestamp and vision marker tokens.
+MARKER_EMBED_WEIGHTS_MAPPER = WeightsMapper(
+    orig_to_new_prefix={
+        "language_model.model.embed_tokens.": "marker_embed_tokens.",
+    }
+)
+
 _QWEN3_5_WEIGHTS_MAPPER = WeightsMapper(
     orig_to_new_stacked={
         ".q_proj": (".qkv_proj", "q"),
@@ -1774,10 +1782,8 @@ class Qwen4ExpForConditionalGeneration(
                 self.marker_embed_tokens = VocabParallelEmbedding(
                     config.text_config.vocab_size, config.text_config.hidden_size
                 )
-                self.hf_to_vllm_mapper = self.hf_to_vllm_mapper | WeightsMapper(
-                    orig_to_new_prefix={
-                        "language_model.model.embed_tokens.": "marker_embed_tokens.",
-                    }
+                self.hf_to_vllm_mapper = (
+                    self.hf_to_vllm_mapper | MARKER_EMBED_WEIGHTS_MAPPER
                 )
             return
 

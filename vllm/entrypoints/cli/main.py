@@ -17,6 +17,7 @@ logger = init_logger(__name__)
 def main():
     import vllm.entrypoints.cli.benchmark.main
     import vllm.entrypoints.cli.collect_env
+    import vllm.entrypoints.cli.extract_encoder
     import vllm.entrypoints.cli.image
     import vllm.entrypoints.cli.launch
     import vllm.entrypoints.cli.openai
@@ -35,6 +36,7 @@ def main():
         vllm.entrypoints.cli.run_batch,
         vllm.entrypoints.cli.video,
         vllm.entrypoints.cli.image,
+        vllm.entrypoints.cli.extract_encoder,
     ]
 
     cli_env_setup()

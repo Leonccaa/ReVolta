@@ -76,8 +76,10 @@ asyncio.create_subprocess_exec = start
 args = argparse.Namespace(model='test', host='0.0.0.0', port=int(proxy_port),
     encoder_port=int(encoder_port), engine_port=int(engine_port),
     encoder_device='cpu', dtype='auto',
-    encoder_args='--host 0.0.0.0 --port 1 --dtype float --served-model-name test',
-    engine_args='--host 0.0.0.0 --port 1 --dtype float --served-model-name test')
+    encoder_args='--host 0.0.0.0 --port 1 --dtype float --served-model-name test '
+        '--mm-processor-kwargs.max_pixels=64',
+    engine_args='--host 0.0.0.0 --port 1 --dtype float --served-model-name test '
+        '--mm-processor-kwargs.max_pixels=1024 --trust-remote-code')
 sys.exit(asyncio.run(serve_epd.run(args)))
 """
 
@@ -145,7 +147,11 @@ async def test_real_processes_stop_together(tmp_path, cause):
                 "bfloat16" if cause == "SIGINT" else "half"
             )
             assert argv[argv.index("--served-model-name") + 1] == "test"
-        assert "--mm-encoder-only" in children["encoder"]["argv"]
+        encoder_argv = children["encoder"]["argv"]
+        assert "--mm-processor-kwargs.max_pixels=1024" in encoder_argv
+        assert "--mm-processor-kwargs.max_pixels=64" not in encoder_argv
+        assert "--trust-remote-code" in encoder_argv
+        assert "--mm-encoder-only" in encoder_argv
         assert children["encoder"]["device"] == "cpu"
         if cause in roles:
             os.kill(children[cause]["pid"], signal.SIGKILL)

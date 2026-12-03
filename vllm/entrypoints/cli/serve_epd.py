@@ -5,6 +5,7 @@
 import argparse
 import asyncio
 import json
+import logging
 import os
 import shlex
 import signal
@@ -14,8 +15,98 @@ from contextlib import suppress
 
 from vllm.entrypoints.cli.types import CLISubcommand
 
+logger = logging.getLogger(__name__)
+
+# Settings that determine media inputs, processing, or the model configuration.
+_MEDIA_OPTIONS = {
+    "allowed-local-media-path",
+    "allowed-media-domains",
+    "code-revision",
+    "config-format",
+    "enable-mm-embeds",
+    "hf-config-path",
+    "hf-overrides",
+    "interleave-mm-strings",
+    "io-processor-plugin",
+    "language-model-only",
+    "limit-mm-per-prompt",
+    "media-io-kwargs",
+    "mm-processor-kwargs",
+    "model-impl",
+    "revision",
+    "served-model-name",
+    "skip-tokenizer-init",
+    "tokenizer",
+    "tokenizer-mode",
+    "tokenizer-revision",
+    "trust-remote-code",
+    "trust-request-mm-kwargs",
+    "video-pruning-rate",
+}
+_BOOL_OPTIONS = {
+    "enable-mm-embeds",
+    "interleave-mm-strings",
+    "language-model-only",
+    "skip-tokenizer-init",
+    "trust-remote-code",
+    "trust-request-mm-kwargs",
+}
+_LIST_OPTIONS = {"allowed-media-domains", "served-model-name"}
+
+
+def _split_options(args: list[str]) -> list[tuple[str | None, list[str]]]:
+    groups: list[tuple[str | None, list[str]]] = []
+    i = 0
+    while i < len(args):
+        token = args[i]
+        option = token.split("=", 1)[0].split(".", 1)[0]
+        name = option.removeprefix("--").replace("_", "-")
+        if name.startswith("no-") and name[3:] in _BOOL_OPTIONS:
+            name = name[3:]
+        if not token.startswith("--") or name not in _MEDIA_OPTIONS | {"model"}:
+            groups.append((None, [token]))
+            i += 1
+            continue
+        start = i
+        i += 1
+        if "=" not in token and name not in _BOOL_OPTIONS and i < len(args):
+            i += 1
+            if name in _LIST_OPTIONS:
+                while i < len(args) and not args[i].startswith("-"):
+                    i += 1
+        groups.append((name, args[start:i]))
+    return groups
+
+
+def _backend_args(encoder_args: str, engine_args: str) -> tuple[list[str], list[str]]:
+    engine = _split_options(shlex.split(engine_args))
+    encoder = _split_options(shlex.split(encoder_args))
+    shared = {name for name, _ in engine if name in _MEDIA_OPTIONS}
+    conflicts = {name for name, _ in encoder if name in shared}
+    if conflicts:
+        logger.warning(
+            "Encoder arguments overridden by engine arguments: %s",
+            ", ".join("--" + name for name in sorted(conflicts)),
+        )
+    if any(name == "model" for name, _ in encoder + engine):
+        logger.warning("Ignoring --model in backend arguments; use the launcher model")
+    encoder_tokens = [
+        token
+        for name, tokens in encoder
+        if name not in shared and name != "model"
+        for token in tokens
+    ]
+    encoder_tokens.extend(
+        token for name, tokens in engine if name in shared for token in tokens
+    )
+    engine_tokens = [
+        token for name, tokens in engine if name != "model" for token in tokens
+    ]
+    return encoder_tokens, engine_tokens
+
 
 async def run(args: argparse.Namespace) -> int:
+    encoder_args, engine_args = _backend_args(args.encoder_args, args.engine_args)
     dtype = args.dtype
     if args.encoder_device == "cpu" and dtype == "auto":
         import torch
@@ -48,7 +139,7 @@ async def run(args: argparse.Namespace) -> int:
                 "--mm-encoder-only",
                 "--ec-transfer-config",
                 ec_config("ec_producer"),
-                *shlex.split(args.encoder_args),
+                *encoder_args,
                 "--dtype",
                 dtype,
                 "--host",
@@ -64,7 +155,7 @@ async def run(args: argparse.Namespace) -> int:
                 args.model,
                 "--ec-transfer-config",
                 ec_config("ec_consumer"),
-                *shlex.split(args.engine_args),
+                *engine_args,
                 "--dtype",
                 dtype,
                 "--host",

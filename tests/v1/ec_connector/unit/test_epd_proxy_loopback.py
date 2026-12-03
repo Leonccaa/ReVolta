@@ -6,7 +6,6 @@ import asyncio
 import itertools
 import json
 import socket
-from contextlib import asynccontextmanager
 from typing import Any
 
 import aiohttp
@@ -58,11 +57,9 @@ async def services(loopback_socket, monkeypatch):
             cancelled.set()
             raise
 
-    @asynccontextmanager
     async def observed_forward(*args, **kwargs):
         try:
-            async with original_forward(*args, **kwargs) as response:
-                yield response
+            return await original_forward(*args, **kwargs)
         except asyncio.CancelledError:
             state["decode_cancelled"].set()
             raise

@@ -933,18 +933,17 @@ async def start_streaming(
     async def prepare_stream(stack: AsyncExitStack) -> Response:
         start = time.perf_counter()
         encoded = await fanout_encoder_primer(req_data, e_urls, req_id, consumer_zmq)
-        return await stack.enter_async_context(
-            forward_stream(
-                req_data,
-                req_id,
-                e_urls,
-                p_url,
-                d_url,
-                consumer_zmq,
-                dp_rank,
-                prefill_dp_rank,
-                initial_encode=(encoded, time.perf_counter() - start),
-            )
+        return await forward_stream(
+            req_data,
+            req_id,
+            e_urls,
+            p_url,
+            d_url,
+            consumer_zmq,
+            dp_rank,
+            prefill_dp_rank,
+            stack=stack,
+            initial_encode=(encoded, time.perf_counter() - start),
         )
 
     class RequestResponse(Response):
@@ -960,18 +959,15 @@ async def start_streaming(
                         response = Response(status_code=499)
                     else:
                         response = response_task.result()
-                    disconnect_task.cancel()
-                    await asyncio.gather(disconnect_task, return_exceptions=True)
-                    await response(scope, receive, send)
                 finally:
                     for task in tasks:
                         task.cancel()
                     await asyncio.gather(*tasks, return_exceptions=True)
+                await response(scope, receive, send)
 
     return RequestResponse()
 
 
-@asynccontextmanager
 async def forward_stream(
     req_data: dict,
     req_id: str,
@@ -982,91 +978,87 @@ async def forward_stream(
     dp_rank: int | None = None,
     prefill_dp_rank: int | None = None,
     *,
+    stack: AsyncExitStack,
     initial_encode: tuple[tuple[dict[int, dict], dict[str, Any]], float] | None = None,
-) -> AsyncIterator[Response]:
-    async def stream_response(
-        resp, encode_s, rewrite_s, _t2, attempt
-    ) -> AsyncIterator[bytes]:
-        first = None
-        try:
-            async for chunk in resp.content.iter_any():
-                if chunk:
-                    if first is None:
-                        first = time.perf_counter()
-                    yield chunk
-        finally:
-            end = time.perf_counter()
-            logger.info(
-                "STAGE %s encode=%.1f rewrite=%.2f decode_ttfb=%.1f "
-                "decode_total=%.1f attempt=%d",
-                "raw",
-                encode_s * 1e3,
-                rewrite_s * 1e3,
-                ((first or end) - _t2) * 1e3,
-                (end - _t2) * 1e3,
-                attempt,
+) -> Response:
+    try:
+        for attempt in range(DECODE_RETRIES + 1):
+            first_encode = initial_encode if attempt == 0 else None
+            prepared, encode_s, rewrite_s = await prepare_for_decode(
+                req_data,
+                req_id,
+                e_urls,
+                p_url,
+                consumer_zmq,
+                prefill_dp_rank,
+                initial_encode=first_encode,
             )
-
-    async with AsyncExitStack() as stack:
-        try:
-            for attempt in range(DECODE_RETRIES + 1):
-                first_encode = initial_encode if attempt == 0 else None
-                prepared, encode_s, rewrite_s = await prepare_for_decode(
-                    req_data,
-                    req_id,
-                    e_urls,
-                    p_url,
-                    consumer_zmq,
-                    prefill_dp_rank,
-                    initial_encode=first_encode,
-                )
-                _t2 = time.perf_counter()
-                headers = {"x-request-id": req_id, "Content-Type": "application/json"}
-                if dp_rank is not None:
-                    headers["X-data-parallel-rank"] = str(dp_rank)
-                resp = await stack.enter_async_context(
-                    decode_session.post(
-                        f"{d_url}/v1/chat/completions",
-                        data=msgspec.json.encode(prepared),
-                        headers=headers,
-                    )
-                )
-                if not 200 <= resp.status < 300:
+            _t2 = time.perf_counter()
+            headers = {"x-request-id": req_id, "Content-Type": "application/json"}
+            if dp_rank is not None:
+                headers["X-data-parallel-rank"] = str(dp_rank)
+            resp = await decode_session.post(
+                f"{d_url}/v1/chat/completions",
+                data=msgspec.json.encode(prepared),
+                headers=headers,
+            )
+            if not 200 <= resp.status < 300:
+                try:
                     detail = await resp.read()
-                    if resp.status == 500 and attempt < DECODE_RETRIES:
-                        logger.warning(
-                            "[%s] Decode returned 500 before streaming, re-encoding "
-                            "and retrying (attempt %d/%d)",
-                            req_id,
-                            attempt + 1,
-                            DECODE_RETRIES,
-                        )
-                        await stack.aclose()
-                        continue
-                    response = Response(
-                        content=detail,
-                        status_code=resp.status,
-                        headers={
-                            "Content-Type": resp.headers.get(
-                                "Content-Type", "application/json"
-                            )
-                        },
+                finally:
+                    resp.release()
+                if resp.status == 500 and attempt < DECODE_RETRIES:
+                    logger.warning(
+                        "[%s] Decode returned 500 before streaming, re-encoding "
+                        "and retrying (attempt %d/%d)",
+                        req_id,
+                        attempt + 1,
+                        DECODE_RETRIES,
                     )
-                    break
-                response = StreamingResponse(
-                    stream_response(resp, encode_s, rewrite_s, _t2, attempt),
-                    media_type="text/event-stream",
+                    continue
+                return Response(
+                    content=detail,
+                    status_code=resp.status,
+                    headers={
+                        "Content-Type": resp.headers.get(
+                            "Content-Type", "application/json"
+                        )
+                    },
                 )
-                break
-        except HTTPException:
-            raise
-        except Exception as e:
-            logger.exception("[%s] Error in forward_stream: %s", req_id, str(e))
-            raise HTTPException(
-                status_code=500, detail=f"Proxy streaming error: {str(e)}"
-            ) from e
 
-        yield response
+            break
+
+        stack.callback(resp.release)
+
+        async def stream_response() -> AsyncIterator[bytes]:
+            first = None
+            try:
+                async for chunk in resp.content.iter_any():
+                    if chunk:
+                        if first is None:
+                            first = time.perf_counter()
+                        yield chunk
+            finally:
+                end = time.perf_counter()
+                logger.info(
+                    "STAGE %s encode=%.1f rewrite=%.2f decode_ttfb=%.1f "
+                    "decode_total=%.1f attempt=%d",
+                    "raw",
+                    encode_s * 1e3,
+                    rewrite_s * 1e3,
+                    ((first or end) - _t2) * 1e3,
+                    (end - _t2) * 1e3,
+                    attempt,
+                )
+
+        return StreamingResponse(stream_response(), media_type="text/event-stream")
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("[%s] Error in forward_stream: %s", req_id, str(e))
+        raise HTTPException(
+            status_code=500, detail=f"Proxy streaming error: {str(e)}"
+        ) from e
 
 
 ###############################################################################

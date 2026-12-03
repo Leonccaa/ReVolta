@@ -8,9 +8,15 @@ the inference server, together with the encoder's EC transfer parameters.
 Run `vllm serve-epd MODEL --encoder-device cpu --dtype half` for a local
 CPU encoder and V100 inference server when CPU encoder support is installed.
 Pass additional options as `--encoder-args='--option value'` and
-`--engine-args='--option value'`. Use the same API model alias, dtype, and media
-processing options on both backends. With a CPU encoder, `--dtype auto`
-selects `bfloat16` when the GPU supports it and `half` otherwise; V100 uses
+`--engine-args='--option value'`. Set media processing options explicitly in
+`--engine-args`; the launcher forwards them to the encoder, overriding matching
+encoder options with a warning. Media settings inside a `--config` file are not
+expanded by the launcher; pass them explicitly in `--engine-args` as well.
+When launching instances separately, use the same API model alias, dtype, and
+media processing options on both. A missing encoding fails the request when
+the consumer cannot encode locally; settings outside the compatibility
+fingerprint must still match. With a CPU encoder, `--dtype auto` selects
+`bfloat16` when the GPU supports it and `half` otherwise; V100 uses
 `half`. Without a CPU encoder, `auto` is passed through unchanged.
 Both backends bind to loopback; the proxy listens on `--host` and `--port`.
 The proxy starts immediately: requests fail individually until the backends

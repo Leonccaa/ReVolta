@@ -410,6 +410,25 @@ def test_default_mm_limits(monkeypatch, architecture, limits, expected, sources)
     ]
 
 
+@pytest.mark.parametrize("cpu_encoder_only,expected", [(True, 16), (False, 8)])
+def test_cpu_encoder_takes_the_inference_defaults(
+    monkeypatch, cpu_encoder_only, expected
+):
+    """Without --limit-mm-per-prompt, a 9-image request must pass the encoder.
+
+    serve-epd forwards only explicit options, so a CPU encoder instance has to
+    reach the same default as the CUDA inference server.
+    """
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: False)
+    model_config = _limit_config("Qwen4ExpForConditionalGeneration", {})
+    vllm_config._apply_default_mm_limits(model_config, cpu_encoder_only)
+    mm_config = model_config.multimodal_config
+    assert mm_config.get_limit_per_prompt("image") == expected
+    if cpu_encoder_only:
+        assert mm_config.get_limit_per_prompt("image") >= 9
+        assert mm_config.get_limit_per_prompt("video") == 1
+
+
 def test_other_models_keep_mm_limits(monkeypatch):
     monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
     model_config = _limit_config("Qwen3VLForConditionalGeneration", {})

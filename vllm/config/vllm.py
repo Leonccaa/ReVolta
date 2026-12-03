@@ -488,16 +488,20 @@ def _any_participating_device_is_capability(
     )
 
 
-def _apply_default_mm_limits(model_config: ModelConfig | None) -> None:
+def _apply_default_mm_limits(
+    model_config: ModelConfig | None, cpu_encoder_only: bool = False
+) -> None:
     """Allow 16 images and 1 video per prompt for Flash-Next and Hy4-flash.
 
     Their images default to 1 MP each (see their ProcessingInfo). Only the
-    modalities ``--limit-mm-per-prompt`` leaves unset are filled.
+    modalities ``--limit-mm-per-prompt`` leaves unset are filled. A CPU
+    encoder-only instance takes the same defaults as the CUDA inference
+    server it encodes for, so it accepts the same requests.
     """
     from vllm.platforms import current_platform
 
     if not (
-        current_platform.is_cuda()
+        (current_platform.is_cuda() or cpu_encoder_only)
         and model_config is not None
         and model_config.multimodal_config is not None
         and {
@@ -2654,7 +2658,9 @@ class VllmConfig:
             )
             self.compilation_config.mode = CompilationMode.NONE
 
-        _apply_default_mm_limits(self.model_config)
+        _apply_default_mm_limits(
+            self.model_config, cpu_encoder_only=self.is_cpu_encoder_only
+        )
         sm70_compile_disabled_by_user = (
             (self.model_config is not None and self.model_config.enforce_eager)
             or os.environ.get("TORCH_COMPILE_DISABLE") == "1"

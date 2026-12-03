@@ -19,7 +19,7 @@ def test_xferreq_roundtrip():
         connector_version=EC_CONNECTOR_VERSION,
     )
     data = msgspec.msgpack.encode(req)
-    assert msgspec.msgpack.decode(data)["connector_version"] == 2
+    assert msgspec.msgpack.decode(data)["connector_version"] == 3
     out = msgspec.msgpack.decode(data, type=XferReq)
     assert out.mm_hash == "h1"
     assert out.compatibility_hash == "c1"

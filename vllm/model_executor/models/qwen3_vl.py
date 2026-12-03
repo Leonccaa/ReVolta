@@ -27,7 +27,7 @@
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from functools import lru_cache, partial
 from itertools import islice
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import torch
@@ -912,6 +912,16 @@ class Qwen3VLProcessingInfo(Qwen2VLProcessingInfo):
             expected_hidden_size=self._get_expected_hidden_size(),
         )
 
+    def get_supported_mm_processor_kwargs(self) -> dict[str, set[str]]:
+        supported = super().get_supported_mm_processor_kwargs()
+
+        # vLLM has historically accepted `min_pixels` / `max_pixels` for
+        # Qwen3-VL video. Include them in the routing schema even though
+        # Qwen3VLVideoProcessor only accepts the equivalent `size`; they are
+        # folded into `size` before calling HF.
+        supported["videos_kwargs"].update({"min_pixels", "max_pixels"})
+        return supported
+
     def _get_vision_info(
         self,
         *,
@@ -921,6 +931,7 @@ class Qwen3VLProcessingInfo(Qwen2VLProcessingInfo):
         do_resize: bool = True,
         image_processor: Qwen2VLImageProcessorFast | Qwen3VLVideoProcessor,
         mm_kwargs: Mapping[str, object],
+        modality: Literal["image", "video"] | None = None,
     ) -> tuple[ImageSize, int]:
         is_video = isinstance(image_processor, Qwen3VLVideoProcessor)
 
@@ -930,14 +941,16 @@ class Qwen3VLProcessingInfo(Qwen2VLProcessingInfo):
         merge_size = vision_config.spatial_merge_size
         temporal_patch_size = vision_config.temporal_patch_size
 
-        mm_kwargs = self.ctx.get_merged_mm_kwargs(mm_kwargs)
-        size = image_processor.size
-        if override_size := mm_kwargs.get("size"):
-            size = size | override_size
-        if (override_min_pixels := mm_kwargs.get("min_pixels")) is not None:
-            size = size | {"shortest_edge": override_min_pixels}
-        if (override_max_pixels := mm_kwargs.get("max_pixels")) is not None:
-            size = size | {"longest_edge": override_max_pixels}
+        if modality is None:
+            modality = "video" if is_video else "image"
+
+        merged_mm_kwargs = self._merge_and_resolve_mm_processor_kwargs(mm_kwargs)
+        scope = "videos_kwargs" if modality == "video" else "images_kwargs"
+        scoped_mm_kwargs = merged_mm_kwargs.get(scope, {})
+        size = self._get_vision_size(
+            scoped_mm_kwargs,
+            default_size=image_processor.size,
+        )
 
         if do_resize:
             if is_video:
@@ -994,9 +1007,13 @@ class Qwen3VLProcessingInfo(Qwen2VLProcessingInfo):
     ) -> int:
         video_processor = self.get_video_processor()
 
-        mm_kwargs = self.ctx.get_merged_mm_kwargs({})
-        video_size = mm_kwargs.get("size", video_processor.size)
-        temporal_patch_size = mm_kwargs.get(
+        merged_mm_kwargs = self._merge_and_resolve_mm_processor_kwargs({})
+        video_mm_kwargs = merged_mm_kwargs.get("videos_kwargs", {})
+        video_size = self._get_vision_size(
+            video_mm_kwargs,
+            default_size=video_processor.size,
+        )
+        temporal_patch_size = video_mm_kwargs.get(
             "temporal_patch_size", video_processor.temporal_patch_size
         )
 
@@ -1130,9 +1147,13 @@ class Qwen3VLDummyInputsBuilder(BaseDummyInputsBuilder[Qwen3VLProcessingInfo]):
 
         video_processor = self.info.get_video_processor()
 
-        mm_kwargs = self.info.ctx.get_merged_mm_kwargs({})
-        video_size = mm_kwargs.get("size", video_processor.size)
-        temporal_patch_size = mm_kwargs.get(
+        merged_mm_kwargs = self.info._merge_and_resolve_mm_processor_kwargs({})
+        video_mm_kwargs = merged_mm_kwargs.get("videos_kwargs", {})
+        video_size = self.info._get_vision_size(
+            video_mm_kwargs,
+            default_size=video_processor.size,
+        )
+        temporal_patch_size = video_mm_kwargs.get(
             "temporal_patch_size", video_processor.temporal_patch_size
         )
 
@@ -1262,6 +1283,47 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
         mm_data = dict(mm_data)
         video_placeholder = "<|vision_start|><|video_pad|><|vision_end|>"
 
+        # Merge and resolve the multimodal processor kwargs once so every HF
+        # call below starts from the same engine/request state and scoped form.
+        merged_mm_kwargs = self.info._merge_and_resolve_mm_processor_kwargs(mm_kwargs)
+
+        if "images_kwargs" in merged_mm_kwargs:
+            image_scoped_kwargs = dict(merged_mm_kwargs["images_kwargs"])
+
+            # Qwen2VLImageProcessor requires both `size` edges. If a partial size
+            # override is passed, fill missing edges from the processor defaults
+            # before any HF call.
+            if image_scoped_kwargs.keys() & {"size", "min_pixels", "max_pixels"}:
+                default_image_size = self.info.get_image_processor().size
+                image_scoped_kwargs["size"] = self.info._get_vision_size(
+                    image_scoped_kwargs,
+                    default_size=default_image_size,
+                )
+
+            merged_mm_kwargs["images_kwargs"] = image_scoped_kwargs
+
+        if "videos_kwargs" in merged_mm_kwargs:
+            video_scoped_kwargs = dict(merged_mm_kwargs["videos_kwargs"])
+
+            # Qwen3VLVideoProcessor requires both `size` edges. If a partial size
+            # override is passed, fill missing edges from the processor defaults
+            # before any HF call.
+            if video_scoped_kwargs.keys() & {"size", "min_pixels", "max_pixels"}:
+                default_video_size = self.info.get_video_processor().size
+                video_scoped_kwargs["size"] = self.info._get_vision_size(
+                    video_scoped_kwargs,
+                    default_size=default_video_size,
+                )
+
+            # Qwen3VLVideoProcessor does not accept vLLM's min/max pixel
+            # compatibility kwargs. They have already been folded into `size`,
+            # so remove them before any HF call, including calls that contain
+            # only text/images.
+            video_scoped_kwargs.pop("min_pixels", None)
+            video_scoped_kwargs.pop("max_pixels", None)
+
+            merged_mm_kwargs["videos_kwargs"] = video_scoped_kwargs
+
         # Separate video processing from image processing. Because the videos
         # are processed into several image patches
         if videos := mm_data.pop("videos", []):
@@ -1277,13 +1339,16 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
                 # used to calculate the timestamps. Make sure that
                 # do_sample_frames in mm_kwargs is false for presampled videos.
 
-                # NOTE: a copy of is created to update do_sample_frames,
-                # otherwise mm_hash for the object will be incorrect.
-                video_mm_kwargs = dict(**mm_kwargs)
-                if "do_sample_frames" not in video_mm_kwargs:
+                # The root copy is shallow, so give each item its own video
+                # scope before modifying per-video values below.
+                video_mm_kwargs = dict(merged_mm_kwargs)
+                video_scoped_kwargs = dict(video_mm_kwargs.get("videos_kwargs", {}))
+                video_mm_kwargs["videos_kwargs"] = video_scoped_kwargs
+
+                if "do_sample_frames" not in video_scoped_kwargs:
                     # qwen_vl_utils already has "do_sample_frames" in
                     # mm_kwargs, don't overwrite it.
-                    video_mm_kwargs["do_sample_frames"] = metadata.get(
+                    video_scoped_kwargs["do_sample_frames"] = metadata.get(
                         "do_sample_frames", False
                     )
 
@@ -1294,9 +1359,9 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
                 # Compute timestamps here where we have access to metadata
                 timestamps = self.info._get_video_second_idx(
                     metadata=metadata,
-                    do_sample_frames=video_mm_kwargs["do_sample_frames"],
-                    sampled_fps=video_mm_kwargs.get("fps"),
-                    sampled_num_frames=video_mm_kwargs.get("num_frames"),
+                    do_sample_frames=video_scoped_kwargs["do_sample_frames"],
+                    sampled_fps=video_scoped_kwargs.get("fps"),
+                    sampled_num_frames=video_scoped_kwargs.get("num_frames"),
                 )
                 timestamps_per_video.append(timestamps)
 
@@ -1308,8 +1373,11 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
                 # to prevent HF's BaseVideoProcessor.preprocess() from
                 # filling in the class default (fps=2) via setdefault(),
                 # which would conflict with num_frames (mutually exclusive).
-                if "num_frames" in video_mm_kwargs and "fps" not in video_mm_kwargs:
-                    video_mm_kwargs["fps"] = None
+                if (
+                    "num_frames" in video_scoped_kwargs
+                    and "fps" not in video_scoped_kwargs
+                ):
+                    video_scoped_kwargs["fps"] = None
 
                 video_outputs = super()._call_hf_processor(
                     prompt=video_placeholder,
@@ -1334,7 +1402,7 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
         processed_outputs = super()._call_hf_processor(
             prompt=prompt,
             mm_data=mm_data,
-            mm_kwargs=mm_kwargs,
+            mm_kwargs=merged_mm_kwargs,
             tok_kwargs=tok_kwargs,
         )
         combined_outputs = dict(

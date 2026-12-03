@@ -9,11 +9,13 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import Executor, ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import copy
 from dataclasses import replace
 from functools import cached_property
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Generic, overload
 
+import torch
 from typing_extensions import TypeVar
 
 from vllm.inputs import (
@@ -270,10 +272,15 @@ class BaseRenderer(ABC, Generic[_T]):
         )
         if mm_registry.supports_multimodal_inputs(config.model_config):
             mm_processor_cache = mm_registry.processor_cache_from_config(config)
+            processor_model_config = config.model_config
+            if config.is_cpu_encoder_only:
+                # Keep pixels in FP32 before the CPU tower consumes them.
+                processor_model_config = copy(processor_model_config)
+                processor_model_config.dtype = torch.float32
 
             with set_default_torch_num_threads():
                 self.mm_processor = mm_registry.create_processor(
-                    config.model_config,
+                    processor_model_config,
                     tokenizer=self.tokenizer,
                     cache=mm_processor_cache,
                 )
@@ -288,7 +295,7 @@ class BaseRenderer(ABC, Generic[_T]):
             if ro_cache is not None:
                 with set_default_torch_num_threads():
                     self._readonly_mm_processor = mm_registry.create_processor(
-                        config.model_config,
+                        processor_model_config,
                         tokenizer=self.tokenizer,
                         cache=ro_cache,
                     )

@@ -10,7 +10,7 @@ __compat_version_tuple__ = (1, 5, 0)
 
 def get_distribution_name() -> str:
     """Prefer ReVolta metadata, retaining support for inherited installations."""
-    for name in ("revolta", "1cat-vllm", "vllm"):
+    for name in ("revolta", "revolta-encoder", "1cat-vllm", "vllm"):
         try:
             distribution(name)
             return name

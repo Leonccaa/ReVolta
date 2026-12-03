@@ -684,7 +684,9 @@ class Qwen3_VisionTransformer(nn.Module):
 
     def fast_pos_embed_interpolate(self, grid_thw: list[list[int]]) -> torch.Tensor:
         interpolate_fn = (
-            triton_pos_embed_interpolate if HAS_TRITON else pos_embed_interpolate_native
+            triton_pos_embed_interpolate
+            if HAS_TRITON and self.device.type != "cpu"
+            else pos_embed_interpolate_native
         )
         outputs = []
         for t, h, w in grid_thw:

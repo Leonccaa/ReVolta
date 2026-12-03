@@ -1453,6 +1453,10 @@ class VllmConfig:
         return self.is_ec_producer_only or bool(mm_config and mm_config.mm_encoder_only)
 
     @property
+    def is_cpu_encoder_only(self) -> bool:
+        return self.device_config.device_type == "cpu" and self.is_encoder_only
+
+    @property
     def max_concurrent_batches(self) -> int:
         # Scheduler-side upper bound mirroring the executors'
         # `max_concurrent_batches` (multiproc: queue depth under async
@@ -1524,6 +1528,10 @@ class VllmConfig:
 
     @property
     def use_v2_model_runner(self) -> bool:
+        if self.is_cpu_encoder_only:
+            # The CPU encoder worker uses the MRV2 scheduler contract.
+            return True
+
         use_v2_model_runner = envs.VLLM_USE_V2_MODEL_RUNNER
         architectures = (
             getattr(self.model_config, "architectures", [])
@@ -2213,7 +2221,19 @@ class VllmConfig:
                 "`--enable-mamba-cache-stochastic-rounding`."
             )
 
-        if self.quant_config is None and self.model_config is not None:
+        if (
+            self.quant_config is None
+            and self.model_config is not None
+            # These CPU encoder-only instances load the unquantized tower.
+            # The decoder's quantization metadata still describes the checkpoint.
+            and not (
+                self.is_cpu_encoder_only
+                and {
+                    "Qwen4ExpForConditionalGeneration",
+                    "HYV4FlashVLForConditionalGeneration",
+                }.intersection(self.model_config.architectures)
+            )
+        ):
             self.quant_config = VllmConfig._get_quantization_config(
                 self.model_config, self.load_config
             )
@@ -3436,7 +3456,7 @@ class VllmConfig:
                     "Dynamic MTP on hybrid models requires mamba_cache_mode='align'."
                 )
 
-        if self.use_v2_model_runner:
+        if self.use_v2_model_runner and not self.is_cpu_encoder_only:
             self._validate_v2_model_runner()
 
         # Re-compute compile ranges after platform-specific config updates

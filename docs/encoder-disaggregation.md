@@ -8,7 +8,7 @@ Use it when:
 - **Image bursts should hold up text requests less.** The vision encoder runs in another process, so the GPU no longer stops decoding to encode an image; it still prefills the image tokens.
 - **Only a few images arrive.** A CPU encoder on the same host handles occasional images without using GPU memory, at the speeds listed [below](#how-fast-is-a-cpu-or-mac-encoder).
 
-It applies to Qwen3.8 Flash-Next and Hy4-flash. Text-only requests go straight to the inference server and are not affected.
+It applies to Qwen3.8 Flash-Next and Hy4-flash. Text-only requests skip the encoder; the proxy adds one local hop to them (about 60–120 ms to the first token in our tests).
 
 ## How a request flows
 
@@ -16,18 +16,32 @@ It applies to Qwen3.8 Flash-Next and Hy4-flash. Text-only requests go straight t
 2. The encoder instance computes the embeddings and stores them through an **EC connector**: a shared directory by default, or CPU memory with NIXL for GPU encoders on another host.
 3. The proxy sends the original request to the inference server, which loads the stored embeddings instead of running the vision encoder.
 
-Both instances must run the **same ReVolta version**, use the **same `--model` path string** and dtype, and apply the **same media processing options** (image size limit, video frames and so on). The version, path and dtype form a compatibility fingerprint, and the inference server rejects embeddings with another one. The media options are not part of it: see [Known limits](#known-limits).
+Both instances must run the **same ReVolta version**, use the **same `--model` path string** and dtype, and apply the **same media processing options** (image size limit, video frames and so on). The version, path and dtype form a compatibility fingerprint (with NIXL also the size of each transfer block), and the inference server rejects embeddings with another one. The media options are not part of it: see [Known limits](#known-limits).
+
+The proxy does not pass the client's `Authorization` header to the instances. Do not start them with `--api-key`; protect the proxy's port instead.
 
 ## Same host: one command
 
-`vllm serve-epd` starts the inference server, the encoder instance and the proxy together:
+`vllm serve-epd` starts the inference server, the encoder instance and the proxy together. The simplest way to pass the inference server's options is a YAML file with the options of the [reference launch](getting-started.md#4-launch), one per line, without the model path and `--dtype`:
 
-```bash
-vllm serve-epd /data/models/qwen38-flash-next --encoder-device cpu --dtype half --port 8000 \
-  --engine-args='--served-model-name QWEN-Flash --max-model-len 524288 --limit-mm-per-prompt.image=16 --limit-mm-per-prompt.video=1'
+```yaml
+# engine.yaml
+served-model-name: Qwen3.8-Flash-Next
+tensor-parallel-size: 4
+decode-context-parallel-size: 2
+max-model-len: 524288
+limit-mm-per-prompt: '{"image": 16, "video": 1}'
+media-io-kwargs: '{"video": {"num_frames": 16}}'
+attention-backend: FLASH_ATTN_V100
+# ...the other options of the reference launch
 ```
 
-- **Pass the inference server's options in `--engine-args`**, as you would to `vllm serve`. Media processing options set there (`--mm-processor-kwargs`, `--media-io-kwargs`, `--limit-mm-per-prompt`, `--trust-remote-code` and the other options that change how media are processed) are passed to the encoder automatically. Setting one of them to a non-default value in `--encoder-args` is a startup error, and so is `--model` in either argument: the model is the positional `MODEL`.
+```bash
+vllm serve-epd /data/revolta/views/target-512k --encoder-device cpu --dtype half --port 8000 \
+  --engine-args='--config /data/revolta/engine.yaml'
+```
+
+- **Pass the inference server's options in `--engine-args`**, as a config file or as you would to `vllm serve`. Inside `--engine-args`, write JSON values in dotted form (`--limit-mm-per-prompt.image=16`), since the string is split like a shell command and loses its inner quotes. Media processing options set there, also inside the config file, (`--mm-processor-kwargs`, `--media-io-kwargs`, `--limit-mm-per-prompt`, `--trust-remote-code` and the other options that change how media are processed) are passed to the encoder automatically. Setting one of them to a non-default value in `--encoder-args` is a startup error, and so is `--model` in either argument: the model is the positional `MODEL`.
 - **`--encoder-device cpu`** runs the encoder instance on the CPU; leave it out to run it on the GPU. With a CPU encoder, `--dtype auto` picks `bfloat16` when the GPU supports it and `half` otherwise (V100 uses `half`).
 - **Only the proxy listens on `--host` and `--port`.** The encoder and the inference server bind to loopback on `--encoder-port` (8001) and `--engine-port` (8002). The embeddings go through a temporary directory under `TMPDIR`.
 - **If any of the three processes exits, the launcher stops the other two** (SIGTERM, then SIGKILL after 30 seconds) and exits with status 1; after SIGTERM or SIGINT it exits with 0. It does not restart anything: run it under systemd, Docker or another supervisor.
@@ -41,7 +55,7 @@ vllm serve-epd /data/models/qwen38-flash-next --encoder-device cpu --dtype half 
    vllm extract-encoder --model /data/models/qwen38-flash-next --output-dir /data/models/qwen38-flash-next-encoder
    ```
 
-   Add `--video-pruning` if the encoder will run with `--video-pruning-rate` above 0. Copy the directory to the encoder host and **serve it under the same path string** that the inference server uses as `--model`, for example by mounting it at that path in a container.
+   Add `--video-pruning` if a Flash-Next encoder will run with `--video-pruning-rate` above 0; only the PyTorch backend supports that. Copy the directory to the encoder host and **serve it under the same path string** that the inference server uses as `--model`, for example by mounting it at that path in a container.
 
 2. **Install on the encoder host.** On a host without an NVIDIA GPU, install `revolta-encoder`, the pure-Python package of the same release, at exactly the same version as `revolta` on the inference server. On Linux, install the CPU build of PyTorch first so that pip does not fetch the CUDA build:
 
@@ -52,24 +66,25 @@ vllm serve-epd /data/models/qwen38-flash-next --encoder-device cpu --dtype half 
 
    `revolta-encoder` selects the CPU platform when no accelerator is present. To run a CPU encoder on a host that has NVIDIA GPUs and the full `revolta` package, start it with `VLLM_TARGET_DEVICE=cpu`.
 
-3. **Start the three parts** with the same media options on both instances:
+3. **Start the three parts.** Both instances use the same model path, `--served-model-name`, `--dtype` and media options; the proxy forwards the request's `model` to the encoder, which rejects a name it does not serve.
 
    ```bash
-   # Encoder host
-   vllm serve /data/models/qwen38-flash-next --mm-encoder-only --dtype half \
-     --served-model-name QWEN-Flash --limit-mm-per-prompt '{"image":16,"video":1}' \
-     --ec-transfer-config '{"ec_connector":"ECExampleConnector","ec_role":"ec_producer","ec_connector_extra_config":{"shared_storage_path":"/shared/ec"}}' \
-     --port 8001
-
-   # Inference host: your usual vllm serve options plus
+   # Inference host: the reference launch plus the consumer connector
+   vllm serve /data/revolta/views/target-512k --config /data/revolta/engine.yaml --dtype half --port 8000 \
      --ec-transfer-config '{"ec_connector":"ECExampleConnector","ec_role":"ec_consumer","ec_connector_extra_config":{"shared_storage_path":"/shared/ec"}}'
+
+   # Encoder host: the encoder directory mounted at the same path
+   vllm serve /data/revolta/views/target-512k --mm-encoder-only --dtype half --port 8001 \
+     --served-model-name Qwen3.8-Flash-Next \
+     --limit-mm-per-prompt '{"image": 16, "video": 1}' --media-io-kwargs '{"video": {"num_frames": 16}}' \
+     --ec-transfer-config '{"ec_connector":"ECExampleConnector","ec_role":"ec_producer","ec_connector_extra_config":{"shared_storage_path":"/shared/ec"}}'
 
    # Proxy
    vllm epd-proxy --encode-servers-urls http://encoder-host:8001 \
      --decode-servers-urls http://inference-host:8000 --prefill-servers-urls none --port 9000
    ```
 
-   With the shared-directory connector, `/shared/ec` must be one directory that both hosts see (for example over NFS) and that the encoder process can write. GPU encoders on another host can use `ECCPUConnector` with NIXL instead; its settings and limits are in the [proxy README](../examples/disaggregated/disaggregated_encoder/README.md). CPU encoder instances have been tested with the shared-directory connector only.
+   With the shared-directory connector, `/shared/ec` must be one directory that both hosts see (for example over NFS) and that **both** processes can write: the inference server also creates entries when it looks one up. GPU encoders on another host can use `ECCPUConnector` with NIXL instead; the [proxy README](../examples/disaggregated/disaggregated_encoder/README.md) has its sizing and limits. CPU encoder instances have been tested with the shared-directory connector only.
 
 ## Encoder backends
 
@@ -77,13 +92,14 @@ The encoder instance has two ways to run the vision encoder. Both are selected o
 
 | | PyTorch (default) | libmtmd |
 | --- | --- | --- |
-| Select | nothing to set | `pip install "revolta-encoder[mtmd]"` and `--mm-encoder-backend mtmd` |
-| Runs on | any PyTorch device; CPU computes in FP32 | Linux x86_64 CPU, macOS arm64 with Metal |
+| Install | nothing extra | separate host: `pip install "revolta-encoder[mtmd]==0.2.2"`; with `serve-epd` in the `revolta` environment: `pip install revolta-mtmd-libs==0.12931.0` |
+| Select | nothing to set | `--mm-encoder-backend mtmd` on the encoder (with `serve-epd`: `--encoder-args='--mm-encoder-backend mtmd'`) |
+| Runs on | NVIDIA GPUs with `revolta`; the CPU on Linux x86_64 and macOS arm64, computing in FP32 | Linux x86_64 with glibc 2.34 or later (CPU), macOS 14 or later on Apple Silicon (Metal) |
 | Extra files | none | none to download: the first start writes a small vocabulary file and an F16 projector file from your checkpoint to `VLLM_CACHE_ROOT` |
 | Precision | CPU: FP32, published in the serving dtype | the same class as V100 FP16 encoding |
 | Connectors | all | shared directory only |
 
-libmtmd is the multimodal library of [llama.cpp](https://github.com/ggml-org/llama.cpp). The optional `revolta-mtmd-libs` package carries its official prebuilt b12931 libraries unchanged (MIT license). On Debian and Ubuntu it also needs the system package `libgomp1`; the encoder names a missing system library at startup. Its precision, its limits and how to raise the image budget for it are in [Multimodal input limits](multimodal.md#libmtmd-for-cpu-encoder-only-instances).
+libmtmd is the multimodal library of [llama.cpp](https://github.com/ggml-org/llama.cpp). The optional `revolta-mtmd-libs` package carries its official prebuilt b12931 libraries unchanged (MIT license). Do not install `revolta-encoder` into the same environment as `revolta`: both provide the `vllm` package. On Debian and Ubuntu libmtmd also needs the system package `libgomp1`; the encoder names a missing system library at startup. Its precision, its limits and how to raise the image budget for it are in [Multimodal input limits](multimodal.md#libmtmd-for-cpu-encoder-only-instances).
 
 The two backends produce embeddings that differ by a few percent, a difference of the same order as FP16 against FP32 encoding. On one of our test images, FP16 rounding of the input alone changes a single image token strongly, in V100 PyTorch FP16 as much as in libmtmd. For Hy4-flash, libmtmd uses the tanh approximation of GELU in the vision MLP, where the reference uses the exact function ([llama.cpp #33573](https://github.com/ggml-org/llama.cpp/issues/33573)).
 
@@ -109,16 +125,16 @@ How to read it:
 - **An image becomes about one token per 1,024 pixels**: 0.26 MP is about 256 image tokens, 1 MP about 1,024. The inference server still prefills these tokens like text of the same length.
 - **Time grows faster than the pixel count** within one image: from 1 MP to 4 MP, about 7–8 times on CPUs. Lowering the image size limit saves more than sending fewer images.
 - **Several images add up**: four 1 MP images take about four times one. A video costs about as much as its frames as images: Qwen3.8 Flash-Next pairs consecutive frames, so half the frame count; Hy4-flash encodes every frame.
-- **Threads**: 4 to 8 threads is about 1.8 times faster and 8 to 16 about 1.7 times; beyond 16 the gain is small. About 16 threads for the encoder leaves the rest of the CPU to the inference server.
+- **Threads help up to the number of physical cores**: 4 to 8 threads is about 1.8 times faster and 8 to 16 about 1.7 times. On the 32-core EPYC, 16 to 32 threads is another 1.7 times; on the 16-core Ryzen, 32 threads with SMT gain only 1.2 times over 16. Leave enough cores for the inference server.
 - Times are for one request at a time. The encoder processes one batch at a time, so concurrent requests wait.
 
-**Suggested image size limits for a CPU encoder** (16–32 threads; a Mac with Metal is in the same range):
+**Suggested image size limits for a CPU encoder**, from the table above (an Apple M1 with Metal is close to the 32-thread rows):
 
-| Target time per image | Image limit (`max_pixels`) | Example size |
+| Target time per image | 16 threads | 32 physical cores |
 | --- | --- | --- |
-| about 1 s | 0.15 MP (147,456) | 384 × 384 |
-| about 3 s | 0.4–0.6 MP (589,824) | 768 × 768 |
-| about 10 s | 1–1.5 MP (1,048,576, the default) | 1024 × 1024 |
+| about 1 s | 0.15 MP (`max_pixels` 147,456, 384 × 384) | 0.25 MP (262,144, 512 × 512) |
+| about 3 s | 0.4 MP (409,600, 640 × 640) | 0.6 MP (589,824, 768 × 768) |
+| about 10 s | 1 MP (1,048,576, the default) | 1.5 MP (1,572,864) |
 
 Set the limit in the inference server's options, for example `--engine-args='--mm-processor-kwargs.images_kwargs.max_pixels=589824'` with `serve-epd`; on separate hosts set the same value on both instances. On an NVIDIA encoder, 1 MP takes 0.1–0.2 s and needs no extra limit. With a separate encoder you can also raise the limit above the default: see [Raising media limits](../examples/disaggregated/disaggregated_encoder/README.md#raising-media-limits-with-a-separate-encoder).
 
@@ -136,7 +152,8 @@ Set the limit in the inference server's options, for example `--engine-args='--m
 ## Known limits
 
 - **Media options must match on both instances.** The embeddings are found by a key that includes the media and the request's own processing options, but not the server's defaults. `serve-epd` passes the inference server's options to the encoder. Instances started separately with different options: with the shared-directory connector, the inference server rejects an embedding whose row count does not match and fails that request with an error in its log; differences that keep the row count are not detected.
-- **The shared directory must be writable by the encoder.** If it is not, the encoder instance stops at its first request.
+- **The shared directory must be writable by both instances.** An instance that cannot write it stops when it first looks up an embedding there.
+- **libmtmd does not support `--video-pruning-rate` above 0** for Flash-Next; the encoder refuses to start with it.
 - **libmtmd works with the shared-directory connector only.** When it rejects an output (wrong token count, all zeros or non-finite values), it does not store it and the inference server fails that request; only the shared-directory connector ends such a request cleanly. Requests with the same embedding key keep failing until the encoder evicts the entry from its cache or restarts.
 - **Leave host memory headroom for the CPU connector.** With `ECCPUConnector` (with or without NIXL), the inference server's container memory limit must leave room for its `ec_cpu_bytes` region and for the short peak while a large image is transferred, on top of the PLE table and any Host KV store.
 - **The launcher does not restart processes.** `serve-epd` stops everything when one part exits; use a supervisor.

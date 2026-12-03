@@ -83,7 +83,12 @@ def test_non_media_options_pass_through():
 
 @pytest.mark.parametrize(
     ("encoder_args", "engine_args"),
-    [("--model other", ""), ("", "--model=other")],
+    [
+        ("--model other", ""),
+        ("", "--model=other"),
+        ("", "--model=Qwen/Qwen3-0.6B"),
+        ("--model Qwen/Qwen3-0.6B", ""),
+    ],
 )
 def test_backend_model_rejected(encoder_args, engine_args):
     with pytest.raises(ValueError, match="serve-epd MODEL argument"):
@@ -96,3 +101,11 @@ def test_dotted_value_that_looks_like_model_is_kept():
     assert engine == shlex.split(args)
     parsed = _serve_parser().parse_args(["test", *encoder])
     assert parsed.hf_overrides == {"id2label": {"0": "--model="}}
+
+
+def test_config_file_model_is_allowed(tmp_path):
+    config = tmp_path / "settings.yaml"
+    config.write_text("model: other\nmax-num-seqs: 2\n")
+    encoder, engine = _backend_args("", f"--config {config}")
+    assert engine == ["--config", str(config)]
+    assert encoder == []

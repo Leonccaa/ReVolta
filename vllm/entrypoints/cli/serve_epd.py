@@ -13,6 +13,8 @@ import sys
 import tempfile
 from contextlib import suppress
 
+import regex as re
+
 from vllm.entrypoints.cli.types import CLISubcommand
 
 logger = logging.getLogger(__name__)
@@ -58,13 +60,15 @@ def _backend_args(encoder_args: str, engine_args: str) -> tuple[list[str], list[
     encoder_tokens = shlex.split(encoder_args)
     engine_tokens = shlex.split(engine_args)
 
-    encoder = parser.parse_args(["placeholder", *encoder_tokens])
-    engine = parser.parse_args(["placeholder", *engine_tokens])
-    if encoder.model != defaults.model or engine.model != defaults.model:
+    # Same rule `vllm serve` uses to find a command-line --model; a config
+    # file's model stays allowed because the positional MODEL takes priority.
+    if any(re.match(r"^--model(=.+|$)", t) for t in encoder_tokens + engine_tokens):
         raise ValueError(
             "Pass the model as the serve-epd MODEL argument, not as --model "
             "in --encoder-args or --engine-args"
         )
+    encoder = parser.parse_args(["placeholder", *encoder_tokens])
+    engine = parser.parse_args(["placeholder", *engine_tokens])
     conflicts = [
         name
         for name in sorted(_MEDIA_OPTIONS)

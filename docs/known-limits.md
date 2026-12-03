@@ -118,6 +118,7 @@ Release retrieval was tested at 211K tokens, and the production build retrieved 
 
 - On V100 with FlashAttention-V100, a launch without `--limit-mm-per-prompt` allows 1 image and no video per request; set the option and include `"video"`, as in the [reference launch](getting-started.md#4-launch). The model has no audio input.
 - Large images are resized to at most 1,048,576 pixels, so small text can become blurry; video sampling defaults to 16 frames. Limits, budgets and how to change them are in [Multimodal input limits](multimodal.md).
+- With a [separate vision encoder](encoder-disaggregation.md), both instances must use the same media processing options, a CPU encoder takes seconds per image, and its libmtmd backend works with the shared-directory connector only; see [its known limits](encoder-disaggregation.md#known-limits).
 
 ## See also
 

@@ -1285,7 +1285,11 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
 
         # Merge and resolve the multimodal processor kwargs once so every HF
         # call below starts from the same engine/request state and scoped form.
-        merged_mm_kwargs = self.info._merge_and_resolve_mm_processor_kwargs(mm_kwargs)
+        # Include the tokenizer kwargs so a configured text_kwargs value and
+        # the same flat key are resolved to one.
+        merged_mm_kwargs = self.info._merge_and_resolve_mm_processor_kwargs(
+            {**mm_kwargs, **tok_kwargs}
+        )
 
         if "images_kwargs" in merged_mm_kwargs:
             image_scoped_kwargs = dict(merged_mm_kwargs["images_kwargs"])
@@ -1384,7 +1388,7 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
                 video_outputs = self.info.ctx.call_hf_processor_merged(
                     self.info.get_hf_processor(**video_mm_kwargs),
                     dict(text=video_placeholder, **video_mm_data),
-                    video_mm_kwargs | dict(tok_kwargs),
+                    video_mm_kwargs,
                 )
 
                 video_grid_thw_lst.append(video_outputs["video_grid_thw"])
@@ -1403,7 +1407,7 @@ class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo])
         processed_outputs = self.info.ctx.call_hf_processor_merged(
             self.info.get_hf_processor(**merged_mm_kwargs),
             dict(text=prompt, **mm_data),
-            merged_mm_kwargs | dict(tok_kwargs),
+            merged_mm_kwargs,
         )
         combined_outputs = dict(
             processed_outputs,

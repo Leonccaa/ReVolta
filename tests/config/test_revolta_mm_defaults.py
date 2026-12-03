@@ -24,7 +24,11 @@ from vllm.models.qwen4_exp.config import Qwen4ExpConfig
 from vllm.models.qwen4_exp.nvidia.model import Qwen4ExpProcessingInfo
 from vllm.multimodal import pixel_limits
 from vllm.multimodal.media import ImageMediaIO, VideoMediaIO
-from vllm.multimodal.processing import InputProcessingContext
+from vllm.multimodal.processing import (
+    InputProcessingContext,
+    ProcessorInputs,
+    TimingContext,
+)
 from vllm.platforms import current_platform
 from vllm.v1.core.encoder_cache_manager import compute_mm_encoder_budget
 
@@ -76,6 +80,7 @@ def info_factory(tmp_path):
             trust_remote_code=False,
             hf_config=config,
             dtype=torch.float16,
+            multimodal_config=mm_config,
             get_multimodal_config=lambda: mm_config,
         )
         return Qwen4ExpProcessingInfo(InputProcessingContext(model, tokenizer))
@@ -492,3 +497,40 @@ def test_no_resize_estimate_follows_loader_limits(
     monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", decode_bytes)
     info = info_factory({"images_kwargs": {"do_resize": False}})
     assert info.get_max_image_tokens() == tokens
+
+
+def test_no_resize_checkpoint_size_ignores_configured_max_pixels(
+    info_factory, monkeypatch
+):
+    # With both loader limits disabled, a configured max_pixels does not
+    # bound an image that is not resized.
+    monkeypatch.setattr(envs, "VLLM_MAX_IMAGE_PIXELS", 0)
+    monkeypatch.setattr(envs, "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES", 0)
+    info = info_factory({"images_kwargs": {"do_resize": False}, "max_pixels": 4194304})
+    assert info.get_max_image_tokens() == 16384
+
+
+@pytest.mark.parametrize("modality", ["image", "video"])
+def test_configured_text_kwargs_with_tokenizer_kwargs(info_factory, modality):
+    # The dummy inputs pass a flat truncation=False; a configured
+    # text_kwargs.truncation must not reach HF a second time.
+    info = info_factory({"text_kwargs": {"truncation": False}})
+    processor = Qwen3VLMultiModalProcessor(info, Qwen3VLDummyInputsBuilder(info))
+    inputs = processor.dummy_inputs.get_dummy_processor_inputs(
+        seq_len=524288, mm_counts={modality: 1}, mm_options={}
+    )
+    assert inputs.tokenization_kwargs == {"truncation": False}
+    result = processor.apply(inputs, timing_ctx=TimingContext(enabled=False))
+    assert result["mm_kwargs"].get_data()[f"{modality}_grid_thw"].shape == (1, 3)
+
+    # A normal request with the same configured kwargs.
+    image = Image.new("RGB", (512, 512))
+    result = processor.apply(
+        ProcessorInputs(
+            prompt="<|vision_start|><|image_pad|><|vision_end|>",
+            mm_data_items=info.parse_mm_data({"image": [image]}),
+            hf_processor_mm_kwargs={"images_kwargs": {"max_pixels": 65536}},
+        ),
+        timing_ctx=TimingContext(enabled=False),
+    )
+    assert result["mm_kwargs"].get_data()["image_grid_thw"].tolist() == [[1, 16, 16]]

@@ -1164,7 +1164,7 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         return self.info.ctx.call_hf_processor_merged(
             self.info.get_hf_processor(**mm_kwargs),
             dict(text=prompt, **mm_data),
-            self._merge_hf_processor_kwargs(mm_kwargs) | dict(tok_kwargs),
+            self._merge_hf_processor_kwargs({**mm_kwargs, **tok_kwargs}),
         )
 
     def _merge_hf_processor_kwargs(
@@ -1325,8 +1325,9 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
                 self.info.get_hf_processor(**hf_processor_mm_kwargs),
             ),
             processor_data,
-            self._merge_hf_processor_kwargs(hf_processor_mm_kwargs)
-            | dict(tokenization_kwargs),
+            self._merge_hf_processor_kwargs(
+                {**hf_processor_mm_kwargs, **tokenization_kwargs}
+            ),
         )
         processed_data.update(passthrough_data)
 

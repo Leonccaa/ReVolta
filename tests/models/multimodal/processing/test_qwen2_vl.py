@@ -394,3 +394,32 @@ def test_request_size_alias_reaches_processor(
         image_processor=hf_processor.image_processor,
         mm_kwargs=request_kwargs,
     )
+
+
+@pytest.mark.parametrize("model_id", ["Qwen/Qwen2.5-VL-3B-Instruct"])
+def test_configured_text_kwargs_with_tokenizer_kwargs(
+    image_assets: ImageTestAssets,
+    model_id: str,
+):
+    """A configured `text_kwargs.truncation` and the flat `truncation` of the
+    dummy inputs reach the HF processor once."""
+    ctx = build_model_context(
+        model_id,
+        mm_processor_kwargs={"text_kwargs": {"truncation": False}},
+        limit_mm_per_prompt={"image": 1},
+    )
+    processor = MULTIMODAL_REGISTRY.create_processor(ctx.model_config)
+    info = processor.info
+
+    dummy = MULTIMODAL_REGISTRY.get_dummy_mm_inputs(
+        ctx.model_config, {"image": 1}, processor=processor
+    )
+    assert dummy["mm_kwargs"].get_data()["image_grid_thw"].shape == (1, 3)
+
+    # A normal request, through the HF call made on a processing cache miss.
+    processed = processor._apply_hf_processor_mm_only(
+        mm_items=info.parse_mm_data({"image": [image_assets[0].pil_image]}),
+        hf_processor_mm_kwargs={"images_kwargs": {"max_pixels": 512**2}},
+        tokenization_kwargs={"truncation": False},
+    )
+    assert int(processed["image_grid_thw"].prod()) // 4 == 330

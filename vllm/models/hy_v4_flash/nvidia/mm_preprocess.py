@@ -347,11 +347,8 @@ class HYV4VLMultiModalProcessor(BaseMultiModalProcessor[HYV4VLProcessingInfo]):
         output = self.info.ctx.call_hf_processor_merged(
             process_media,
             processor_data,
-            dict(
-                **self.info._merge_and_resolve_mm_processor_kwargs(
-                    hf_processor_mm_kwargs
-                ),
-                **tokenization_kwargs,
+            self.info._merge_and_resolve_mm_processor_kwargs(
+                {**hf_processor_mm_kwargs, **tokenization_kwargs}
             ),
         )
         if timestamps is not None:

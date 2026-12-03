@@ -1662,11 +1662,13 @@ class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
                 # Without resizing, the image processor neither scales nor
                 # checks the image, so only the media loader's limits bound
                 # it. 0 disables a loader limit; with both disabled, use the
-                # checkpoint's own max_pixels.
+                # checkpoint's own max_pixels, not the configured one.
                 max_pixels = (
                     envs.VLLM_MAX_IMAGE_PIXELS
                     or envs.VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES // 4
-                    or self.get_hf_processor().image_processor.size["longest_edge"]
+                    or self.get_hf_processor(max_pixels=None).image_processor.size[
+                        "longest_edge"
+                    ]
                 )
         return super().get_image_size_with_most_features(max_pixels)
 

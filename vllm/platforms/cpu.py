@@ -109,6 +109,23 @@ class CpuPlatform(Platform):
 
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
+        from vllm.config import CompilationMode, CUDAGraphMode
+
+        if vllm_config.is_encoder_only:
+            parallel_config = vllm_config.parallel_config
+            if parallel_config.worker_cls == "auto":
+                parallel_config.worker_cls = (
+                    "vllm.v1.worker.cpu.encoder_worker.CPUEncoderWorker"
+                )
+            parallel_config.disable_custom_all_reduce = True
+            vllm_config.scheduler_config.async_scheduling = False
+            compilation_config = vllm_config.compilation_config
+            compilation_config.mode = CompilationMode.NONE
+            compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+            compilation_config.cudagraph_capture_sizes = []
+            os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
+            return
+
         model_config = vllm_config.model_config
 
         if model_config is not None:
@@ -167,8 +184,6 @@ class CpuPlatform(Platform):
             )
 
         # Note: workaround for v1 gpu_model_runner
-        from vllm.config import CompilationMode
-
         vllm_config.compilation_config.cudagraph_capture_sizes = []
 
         compilation_config = vllm_config.compilation_config
@@ -316,6 +331,8 @@ class CpuPlatform(Platform):
 
     @classmethod
     def update_block_size_for_backend(cls, vllm_config: "VllmConfig") -> None:
+        if vllm_config.is_encoder_only:
+            return
         model_config = vllm_config.model_config
         if model_config is None or not model_config.is_hybrid:
             return

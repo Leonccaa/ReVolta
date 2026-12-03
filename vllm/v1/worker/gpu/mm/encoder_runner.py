@@ -125,7 +125,7 @@ class EncoderRunner:
         self,
         mm_kwargs: list[tuple[str, MultiModalKwargsItem]],
     ) -> list[torch.Tensor]:
-        log_peak = envs.VLLM_SM70_LOG_MEMORY_PEAKS
+        log_peak = self.device.type != "cpu" and envs.VLLM_SM70_LOG_MEMORY_PEAKS
         if log_peak:
             torch.accelerator.synchronize()
             base = torch.accelerator.memory_allocated(self.device)

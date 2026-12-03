@@ -99,7 +99,7 @@ def should_require_rust_frontend() -> bool:
     return value.lower() not in ("", "0", "false", "no")
 
 
-if sys.platform.startswith("darwin") and VLLM_TARGET_DEVICE != "cpu":
+if sys.platform.startswith("darwin") and VLLM_TARGET_DEVICE not in ("cpu", "empty"):
     logger.warning("VLLM_TARGET_DEVICE automatically set to `cpu` due to macOS")
     VLLM_TARGET_DEVICE = "cpu"
 elif not (sys.platform.startswith("linux") or sys.platform.startswith("darwin")):
@@ -1326,7 +1326,7 @@ def get_requirements() -> list[str]:
         return resolved_requirements
 
     if _no_device():
-        requirements = _read_requirements("common.txt")
+        requirements = _read_requirements("common.txt") + ["torchvision"]
     elif _is_cuda():
         requirements = _read_requirements("cuda.txt")
         cuda_major, cuda_minor = torch.version.cuda.split(".")
@@ -1488,15 +1488,10 @@ package_data = {
     "flash_qla": [
         "LICENSE",
         "ops/gated_delta_rule/chunk/sm70/csrc/*.cu",
-        "ops/gated_delta_rule/chunk/sm70/*.so",
-    ],
-    "flash_attn_v100": [
-        "*.so",
     ],
     "vllm": [
         "py.typed",
         "assets/*.pt",
-        "libs/*.so*",
         "model_executor/layers/fused_moe/configs/*.json",
         "model_executor/layers/quantization/utils/configs/*.json",
         "entrypoints/serve/instrumentator/static/*.js",
@@ -1518,8 +1513,13 @@ package_data = {
 }
 
 
+if not _no_device():
+    package_data["flash_qla"].append("ops/gated_delta_rule/chunk/sm70/*.so")
+    package_data["flash_attn_v100"] = ["*.so"]
+    package_data["vllm"].extend(["libs/*.so*", "third_party/gguf_native/*"])
+
 # If using precompiled artifacts, extract and patch package_data in advance.
-if USE_PRECOMPILED_RUST_FRONTEND:
+if not _no_device() and USE_PRECOMPILED_RUST_FRONTEND:
     wheel_url, download_filename = precompiled_wheel_utils.determine_wheel_url()
     patch = precompiled_wheel_utils.extract_precompiled_and_patch_package(
         wheel_url,
@@ -1532,7 +1532,7 @@ if USE_PRECOMPILED_RUST_FRONTEND:
 
 # If the rust frontend binary is already present in the source tree (e.g.,
 # pre-built in a separate Docker build stage), ship it as-is.
-if PRECOMPILED_RUST_FRONTEND_PATH.exists():
+if not _no_device() and PRECOMPILED_RUST_FRONTEND_PATH.exists():
     vllm_files = package_data.setdefault("vllm", [])
     if "vllm-rs" not in vllm_files:
         vllm_files.append("vllm-rs")
@@ -1541,12 +1541,12 @@ if PRECOMPILED_RUST_FRONTEND_PATH.exists():
 # unchanged base operators come from a precompiled wheel. Ship that normally
 # installed module in the final wheel, rather than a task-cache sidecar.
 if (
-    build_gguf()
+    not _no_device()
+    and build_gguf()
     and USE_PRECOMPILED_EXTENSIONS
     and (ROOT_DIR / "vllm/_C_gguf.abi3.so").is_file()
 ):
     package_data.setdefault("vllm", []).append("_C_gguf.abi3.so")
-package_data.setdefault("vllm", []).append("third_party/gguf_native/*")
 
 if _no_device():
     ext_modules = []
@@ -1559,7 +1559,9 @@ else:
         if USE_PRECOMPILED_EXTENSIONS
         else cmake_build_ext,
     }
-if USE_PRECOMPILED_RUST_FRONTEND or PRECOMPILED_RUST_FRONTEND_PATH.exists():
+if not _no_device() and (
+    USE_PRECOMPILED_RUST_FRONTEND or PRECOMPILED_RUST_FRONTEND_PATH.exists()
+):
     cmdclass["build_rust"] = precompiled_build_rust
 cmdclass["bdist_wheel"] = vllm_bdist_wheel
 
@@ -1577,6 +1579,10 @@ rust_extensions = [
         optional=not should_require_rust_frontend(),
     ),
 ]
+
+if _no_device():
+    # An optional Rust extension would still make the wheel platform-specific.
+    rust_extensions = []
 
 setup(
     # static metadata should rather go in pyproject.toml

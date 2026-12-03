@@ -3,6 +3,8 @@
 """Routing and registration behaviour of the EPD proxy."""
 
 import asyncio
+import subprocess
+import sys
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 
@@ -246,7 +248,10 @@ def test_encoder_handles_and_json_metadata_survive_rewrite(proxy, push, monkeypa
             )
         ),
     )
-    session = Mock(post=AsyncMock(return_value=response))
+    context = Mock()
+    context.__aenter__ = AsyncMock(return_value=response)
+    context.__aexit__ = AsyncMock(return_value=None)
+    session = Mock(post=Mock(return_value=context))
     monkeypatch.setattr(proxy_module, "encode_session", session)
     original = {
         "messages": [{"role": "user", "content": [IMAGE_ITEM, IMAGE_ITEM]}],
@@ -276,3 +281,16 @@ def test_encoder_handles_and_json_metadata_survive_rewrite(proxy, push, monkeypa
     else:
         assert sent is None
     assert prepared["messages"] == original["messages"]
+
+
+def test_registering_proxy_does_not_configure_root_logger():
+    code = """
+import argparse
+import logging
+from vllm.entrypoints.cli.epd_proxy import EPDProxySubcommand
+logging.root.handlers.clear()
+parser = argparse.ArgumentParser()
+EPDProxySubcommand().subparser_init(parser.add_subparsers())
+assert not logging.root.handlers
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)

@@ -72,8 +72,11 @@ class _EncoderResponse:
     async def read(self):
         return msgspec.json.encode({"ec_transfer_params": self._params})
 
-    async def text(self):
-        return ""
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        pass
 
 
 class _EncoderSession:
@@ -82,7 +85,7 @@ class _EncoderSession:
     def __init__(self, replies):
         self._replies = list(replies)
 
-    async def post(self, url, data=None, headers=None):
+    def post(self, url, data=None, headers=None):
         return _EncoderResponse(self._replies.pop(0))
 
 

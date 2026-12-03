@@ -5,6 +5,7 @@
 import argparse
 import asyncio
 import json
+import os
 import shlex
 import signal
 import sys
@@ -15,7 +16,7 @@ from vllm.entrypoints.cli.types import CLISubcommand
 
 
 async def run(args: argparse.Namespace) -> int:
-    with tempfile.TemporaryDirectory(prefix="vllm-epd-", dir=args.shared_dir) as shared:
+    with tempfile.TemporaryDirectory(prefix="vllm-epd-") as shared:
 
         def ec_config(role):
             return json.dumps(
@@ -33,14 +34,16 @@ async def run(args: argparse.Namespace) -> int:
                 "vllm.entrypoints.cli.main",
                 "serve",
                 args.model,
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(args.encoder_port),
                 "--mm-encoder-only",
                 "--ec-transfer-config",
                 ec_config("ec_producer"),
                 *shlex.split(args.encoder_args),
+                "--dtype",
+                args.dtype,
+                "--host",
+                "127.0.0.1",
+                "--port",
+                str(args.encoder_port),
             ],
             "engine": [
                 sys.executable,
@@ -48,13 +51,15 @@ async def run(args: argparse.Namespace) -> int:
                 "vllm.entrypoints.cli.main",
                 "serve",
                 args.model,
+                "--ec-transfer-config",
+                ec_config("ec_consumer"),
+                *shlex.split(args.engine_args),
+                "--dtype",
+                args.dtype,
                 "--host",
                 "127.0.0.1",
                 "--port",
                 str(args.engine_port),
-                "--ec-transfer-config",
-                ec_config("ec_consumer"),
-                *shlex.split(args.engine_args),
             ],
             "proxy": [
                 sys.executable,
@@ -72,7 +77,6 @@ async def run(args: argparse.Namespace) -> int:
             ],
         }
         processes = []
-        readers = []
         loop = asyncio.get_running_loop()
         stopped = loop.create_future()
 
@@ -83,32 +87,27 @@ async def run(args: argparse.Namespace) -> int:
         for sig in (signal.SIGINT, signal.SIGTERM):
             loop.add_signal_handler(sig, stop)
 
-        async def copy_output(name, stream):
-            while line := await stream.readline():
-                sys.stdout.buffer.write(f"[{name}] ".encode() + line)
-                sys.stdout.buffer.flush()
-
         try:
             for name, command in commands.items():
+                env = os.environ.copy()
+                if name == "encoder" and args.encoder_device:
+                    env["VLLM_TARGET_DEVICE"] = args.encoder_device
+                elif name != "encoder":
+                    env.pop("VLLM_TARGET_DEVICE", None)
                 process = await asyncio.create_subprocess_exec(
-                    *command,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.STDOUT,
+                    *command, env=env, start_new_session=True
                 )
                 processes.append(process)
-                readers.append(asyncio.create_task(copy_output(name, process.stdout)))
             waiters = [asyncio.create_task(process.wait()) for process in processes]
             await asyncio.wait([*waiters, stopped], return_when=asyncio.FIRST_COMPLETED)
         finally:
             for process in processes:
-                if process.returncode is None:
-                    with suppress(ProcessLookupError):
-                        process.terminate()
+                with suppress(ProcessLookupError):
+                    os.killpg(process.pid, signal.SIGTERM)
             await asyncio.gather(*(process.wait() for process in processes))
-            await asyncio.gather(*readers)
             for sig in (signal.SIGINT, signal.SIGTERM):
                 loop.remove_signal_handler(sig)
-        return 1
+        return 0 if stopped.done() else 1
 
 
 class ServeEPDSubcommand(CLISubcommand):
@@ -125,7 +124,8 @@ class ServeEPDSubcommand(CLISubcommand):
         parser.add_argument("--port", type=int, default=8000, help="Proxy port")
         parser.add_argument("--encoder-port", type=int, default=8001)
         parser.add_argument("--engine-port", type=int, default=8002)
-        parser.add_argument("--shared-dir", help="Parent directory for EC data")
+        parser.add_argument("--encoder-device", choices=("cpu", "cuda"))
+        parser.add_argument("--dtype", default="auto")
         parser.add_argument(
             "--encoder-args", default="", help="Extra encoder arguments"
         )

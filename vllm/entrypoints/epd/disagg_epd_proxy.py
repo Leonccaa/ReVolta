@@ -35,7 +35,7 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import Any
 
 import aiohttp
 import msgspec
@@ -48,7 +48,6 @@ from pydantic import AnyHttpUrl, BaseModel, Field, model_validator
 # FastAPI app & global state
 ###############################################################################
 
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s")
 logger = logging.getLogger("proxy")
 
 DEFAULT_PROBE_INTERVAL = 5.0
@@ -386,9 +385,9 @@ class EPDProxy:
 
 
 app = FastAPI()
-encode_session = cast(aiohttp.ClientSession, None)
-prefill_session = cast(aiohttp.ClientSession, None)
-decode_session = cast(aiohttp.ClientSession, None)
+encode_session: aiohttp.ClientSession | None = None
+prefill_session: aiohttp.ClientSession | None = None
+decode_session: aiohttp.ClientSession | None = None
 
 # Cursor for round-robin encoder assignment, shared across requests so the
 # fan-out doesn't restart from e_urls[0] every time.
@@ -507,6 +506,14 @@ async def fanout_encoder_primer(
         else:
             groups.append((target_url, [idx]))
 
+    async def encode(target_url, encoder_req, headers):
+        async with encode_session.post(
+            f"{target_url}/v1/chat/completions",
+            data=msgspec.json.encode(encoder_req),
+            headers=headers,
+        ) as response:
+            return response.status, await response.read()
+
     for target_url, indices in groups:
         # Derive a *child* request id:  <parent>:<index>:<random-short>
         child_req_id = f"{req_id}:{indices[0]}:{uuid.uuid4().hex[:6]}"
@@ -545,13 +552,7 @@ async def fanout_encoder_primer(
                     {"transfer_id": item_transfer_ids[idx]} for idx in indices
                 ],
             }
-        tasks.append(
-            encode_session.post(
-                f"{target_url}/v1/chat/completions",
-                data=msgspec.json.encode(encoder_req),
-                headers=headers,
-            )
-        )
+        tasks.append(encode(target_url, encoder_req, headers))
 
     results = await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -569,25 +570,22 @@ async def fanout_encoder_primer(
             raise HTTPException(
                 status_code=502, detail=f"Encoder request failed: {str(r)}"
             )
-        r = cast(aiohttp.ClientResponse, r)
-        if r.status != 200:
-            try:
-                detail = await r.text()
-            except Exception:
-                detail = "<unable to read body>"
+        status, body = r
+        if status != 200:
+            detail = body.decode("utf-8", errors="replace")
             logger.error(
                 "[%s] Encoder request #%d returned status %s: %s",
                 req_id,
                 idx,
-                r.status,
+                status,
                 detail,
             )
             raise HTTPException(
-                status_code=r.status,
+                status_code=status,
                 detail=f"Encoder request failed: {detail}",
             )
 
-        params = msgspec.json.decode(await r.read()).get("ec_transfer_params") or {}
+        params = msgspec.json.decode(body).get("ec_transfer_params") or {}
         ec_params.update(params)
         if consumer_zmq is not None and params:
             by_index = {}
@@ -624,7 +622,7 @@ async def fanout_encoder_primer(
 
 async def maybe_prefill(
     req_data: dict,
-    p_url: str | None,
+    p_url: str,
     req_id: str,
     dp_rank: int | None = None,
 ) -> dict:
@@ -653,7 +651,7 @@ async def process_prefill_stage(
     p_url: str,
     req_id: str,
     dp_rank: int | None = None,
-) -> aiohttp.ClientResponse:
+) -> dict:
     """Process request through Prefill stage and return kv_transfer_params"""
     logger.info("[%s] Sending prefill request to: %s", req_id, p_url)
 
@@ -800,7 +798,7 @@ async def prepare_for_decode(
     req_data: dict,
     req_id: str,
     e_urls: list[str],
-    p_url: str | None,
+    p_url: str,
     consumer_zmq: str | None,
     prefill_dp_rank: int | None = None,
     *,
@@ -810,16 +808,15 @@ async def prepare_for_decode(
 
     `req_data` is left untouched so retries use fresh transfer handles.
     """
-    _t0 = time.perf_counter()
     if initial_encode is None:
+        _t0 = time.perf_counter()
         _, ec_params = await fanout_encoder_primer(
             req_data, e_urls, req_id, consumer_zmq
         )
-        _t1 = time.perf_counter()
+        encode_s = time.perf_counter() - _t0
     else:
-        (_, ec_params), elapsed = initial_encode
-        _t1 = time.perf_counter()
-        _t0 = _t1 - elapsed
+        (_, ec_params), encode_s = initial_encode
+    _t1 = time.perf_counter()
     prepared = req_data
     if ec_params:
         # Keep this attempt's handles out of the body used by retries.
@@ -828,14 +825,14 @@ async def prepare_for_decode(
         prepared = {**prepared, "ec_transfer_params": handles}
     _t2 = time.perf_counter()
     prepared = await maybe_prefill(prepared, p_url, req_id, prefill_dp_rank)
-    return prepared, _t1 - _t0, _t2 - _t1
+    return prepared, encode_s, _t2 - _t1
 
 
 async def forward_non_stream(
     req_data: dict,
     req_id: str,
     e_urls: list[str],
-    p_url: str | None,
+    p_url: str,
     d_url: str,
     consumer_zmq: str | None,
     dp_rank: int | None = None,
@@ -916,7 +913,7 @@ async def start_streaming(
     req_data: dict,
     req_id: str,
     e_urls: list[str],
-    p_url: str | None,
+    p_url: str,
     d_url: str,
     consumer_zmq: str | None,
     dp_rank: int | None = None,
@@ -926,32 +923,11 @@ async def start_streaming(
         while (await request.receive())["type"] != "http.disconnect":
             pass
 
-    # The request body is already read. Listen for disconnects until the
-    # encoder finishes and StreamingResponse takes over.
-    start = time.perf_counter()
-    encode_task = asyncio.create_task(
-        fanout_encoder_primer(
-            req_data,
-            e_urls,
-            req_id,
-            consumer_zmq,
-        )
-    )
-    disconnect_task = asyncio.create_task(wait_for_disconnect())
-    tasks = (encode_task, disconnect_task)
-    try:
-        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-        if disconnect_task.done():
-            disconnect_task.result()
-            return Response(status_code=499)
-        encoded = encode_task.result()
-    finally:
-        for task in tasks:
-            task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
-
-    return StreamingResponse(
-        forward_stream(
+    # Listen for disconnects until the upstream response is ready to stream.
+    async def prepare_stream() -> Response:
+        start = time.perf_counter()
+        encoded = await fanout_encoder_primer(req_data, e_urls, req_id, consumer_zmq)
+        return await forward_stream(
             req_data,
             req_id,
             e_urls,
@@ -961,26 +937,38 @@ async def start_streaming(
             dp_rank,
             prefill_dp_rank,
             initial_encode=(encoded, time.perf_counter() - start),
-        ),
-        media_type="text/event-stream",
-    )
+        )
+
+    response_task = asyncio.create_task(prepare_stream())
+    disconnect_task = asyncio.create_task(wait_for_disconnect())
+    tasks = (response_task, disconnect_task)
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        if response_task.done():
+            return response_task.result()
+        disconnect_task.result()
+        return Response(status_code=499)
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def forward_stream(
     req_data: dict,
     req_id: str,
     e_urls: list[str],
-    p_url: str | None,
+    p_url: str,
     d_url: str,
     consumer_zmq: str | None,
     dp_rank: int | None = None,
     prefill_dp_rank: int | None = None,
     *,
     initial_encode: tuple[tuple[dict[int, dict], dict[str, Any]], float] | None = None,
-) -> AsyncIterator[bytes]:
+) -> Response:
     try:
         for attempt in range(DECODE_RETRIES + 1):
-            _t0 = time.perf_counter()
+            first_encode = initial_encode if attempt == 0 else None
             prepared, encode_s, rewrite_s = await prepare_for_decode(
                 req_data,
                 req_id,
@@ -988,57 +976,71 @@ async def forward_stream(
                 p_url,
                 consumer_zmq,
                 prefill_dp_rank,
-                initial_encode=initial_encode if attempt == 0 else None,
+                initial_encode=first_encode,
             )
             _t2 = time.perf_counter()
-
-            logger.info("[%s] Starting streaming from decode: %s", req_id, d_url)
             headers = {"x-request-id": req_id, "Content-Type": "application/json"}
             if dp_rank is not None:
                 headers["X-data-parallel-rank"] = str(dp_rank)
-
-            _first = None
-            async with decode_session.post(
+            resp = await decode_session.post(
                 f"{d_url}/v1/chat/completions",
                 data=msgspec.json.encode(prepared),
                 headers=headers,
-            ) as resp:
-                # Retry only before the first chunk: once anything reached the
-                # client the response cannot be replaced.
+            )
+            if not 200 <= resp.status < 300:
+                try:
+                    detail = await resp.read()
+                finally:
+                    resp.release()
                 if resp.status == 500 and attempt < DECODE_RETRIES:
-                    detail = await resp.text()
                     logger.warning(
                         "[%s] Decode returned 500 before streaming, re-encoding "
-                        "and retrying (attempt %d/%d): %s",
+                        "and retrying (attempt %d/%d)",
                         req_id,
                         attempt + 1,
                         DECODE_RETRIES,
-                        detail[:200],
                     )
                     continue
-                resp.raise_for_status()
+                return Response(
+                    content=detail,
+                    status_code=resp.status,
+                    headers={
+                        "Content-Type": resp.headers.get(
+                            "Content-Type", "application/json"
+                        )
+                    },
+                )
+
+            break
+        else:
+            raise HTTPException(
+                status_code=500, detail="Decode failed after re-encoding"
+            )
+
+        async def stream_response() -> AsyncIterator[bytes]:
+            first = None
+            try:
                 async for chunk in resp.content.iter_any():
                     if chunk:
-                        if _first is None:
-                            _first = time.perf_counter()
+                        if first is None:
+                            first = time.perf_counter()
                         yield chunk
-            _t3 = time.perf_counter()
+            finally:
+                resp.release()
+                end = time.perf_counter()
+                logger.info(
+                    "STAGE %s encode=%.1f rewrite=%.2f decode_ttfb=%.1f "
+                    "decode_total=%.1f attempt=%d",
+                    "raw",
+                    encode_s * 1e3,
+                    rewrite_s * 1e3,
+                    ((first or end) - _t2) * 1e3,
+                    (end - _t2) * 1e3,
+                    attempt,
+                )
 
-            logger.info(
-                "STAGE %s encode=%.1f rewrite=%.2f decode_ttfb=%.1f "
-                "decode_total=%.1f attempt=%d",
-                "raw",
-                encode_s * 1e3,
-                rewrite_s * 1e3,
-                ((_first or _t3) - _t2) * 1e3,
-                (_t3 - _t2) * 1e3,
-                attempt,
-            )
-            logger.info("[%s] Streaming completed", req_id)
-            return
-
+        return StreamingResponse(stream_response(), media_type="text/event-stream")
     except HTTPException:
-        logger.exception("[%s] HTTPException in forward_stream", req_id)
         raise
     except Exception as e:
         logger.exception("[%s] Error in forward_stream: %s", req_id, str(e))
@@ -1169,9 +1171,7 @@ async def _post_if_available(
         raise
 
 
-async def _profile_cmd(
-    cmd: str, payload: dict, e_url: str, p_url: str | None, d_url: str
-):
+async def _profile_cmd(cmd: str, payload: dict, e_url: str, p_url: str, d_url: str):
     """Fire & forget to both clusters, tolerate 404."""
     headers = {"Authorization": f"Bearer {os.getenv('OPENAI_API_KEY', '')}"}
 
@@ -1282,22 +1282,21 @@ def build_app(config: EPDProxyConfig | None = None) -> FastAPI:
         req_data = msgspec.json.decode(await request.body())
         req_id = request.headers.get("x-request-id", str(uuid.uuid4()))
         route = proxy.route(len(extract_mm_items(req_data)))
-        p_url = route.prefill.url if route.prefill else None
-        dp_rank = route.dp_rank if route.prefill is None else None
-        prefill_dp_rank = route.dp_rank if route.prefill is not None else None
         args = (
             req_data,
             req_id,
             route.encoder_urls,
-            p_url,
+            route.prefill.url if route.prefill else None,
             route.decode.url,
             route.consumer_zmq,
-            dp_rank,
-            prefill_dp_rank,
         )
+        ranks = {
+            "dp_rank": route.dp_rank if route.prefill is None else None,
+            "prefill_dp_rank": route.dp_rank if route.prefill is not None else None,
+        }
         if req_data.get("stream", False):
-            return await start_streaming(request, *args)
-        return await forward_non_stream(*args)
+            return await start_streaming(request, *args, **ranks)
+        return await forward_non_stream(*args, **ranks)
 
     @app.get("/v1/models")
     async def list_models():
@@ -1423,6 +1422,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s"
+    )
     global app, DECODE_RETRIES
     if args.fail_threshold < 1:
         parser.error("--fail-threshold must be at least 1")

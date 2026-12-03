@@ -43,7 +43,10 @@ async def services(loopback_socket, monkeypatch):
     entered = asyncio.Event()
     release = asyncio.Event()
     cancelled = asyncio.Event()
+    partial_ready = asyncio.Event()
     original_fanout = proxy.fanout_encoder_primer
+    original_forward = proxy.forward_stream
+    state["decode_cancelled"] = asyncio.Event()
 
     async def observed_fanout(*args, **kwargs):
         try:
@@ -52,10 +55,30 @@ async def services(loopback_socket, monkeypatch):
             cancelled.set()
             raise
 
+    async def observed_forward(*args, **kwargs):
+        try:
+            return await original_forward(*args, **kwargs)
+        except asyncio.CancelledError:
+            state["decode_cancelled"].set()
+            raise
+
     monkeypatch.setattr(proxy, "fanout_encoder_primer", observed_fanout)
+    monkeypatch.setattr(proxy, "forward_stream", observed_forward)
 
     async def encoder(request):
         state["encoder"].append(await request.json())
+        if state["encoder_mode"] == "partial":
+            if len(state["encoder"]) == 1:
+                response = web.StreamResponse(headers={"Content-Length": "100"})
+                await response.prepare(request)
+                await response.write(b"x")
+                partial_ready.set()
+                await release.wait()
+                return response
+            await partial_ready.wait()
+            entered.set()
+            await release.wait()
+            return web.json_response({})
         if state["encoder_mode"] == "wait":
             entered.set()
             await release.wait()
@@ -67,6 +90,9 @@ async def services(loopback_socket, monkeypatch):
         body = await request.json()
         state["engine"].append(body)
         mode = state["engine_mode"]
+        if mode == "wait":
+            entered.set()
+            await release.wait()
         if mode in ("400", "500"):
             return web.Response(status=int(mode), text="engine failed")
         if not body.get("stream"):
@@ -74,7 +100,13 @@ async def services(loopback_socket, monkeypatch):
         response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
         await response.prepare(request)
         await response.write(b"data: partial\n\n")
+        if mode == "hold_stream":
+            entered.set()
+            await release.wait()
+            return response
         if mode == "disconnect":
+            entered.set()
+            await release.wait()
             request.transport.close()
             return response
         if mode == "sse_error":
@@ -177,16 +209,26 @@ async def test_encoder_failure_before_stream(services, failure):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode", ["400", "500", "disconnect", "sse_error"])
 async def test_engine_failure_stream_ends_and_next_request_works(services, mode):
-    state, client, url, *_ = services
+    state, client, url, entered, release, *_ = services
     state["engine_mode"] = mode
     received = bytearray()
     async with await post(client, url, body(True)) as response:
-        assert response.status == 200
+        assert response.status == (int(mode) if mode in ("400", "500") else 200)
+        if mode in ("400", "500"):
+            assert await response.read() == b"engine failed"
+        if mode == "disconnect":
+            await asyncio.wait_for(entered.wait(), 3)
+            received.extend(await response.content.readany())
+            assert b"data: partial" in received
+            release.set()
         try:
             async for chunk in response.content.iter_any():
                 received.extend(chunk)
         except aiohttp.ClientPayloadError:
             pass
+    if mode == "500":
+        assert len(state["encoder"]) == 2
+        assert len(state["engine"]) == 2
     if mode in ("disconnect", "sse_error"):
         assert b"data: partial" in received
     if mode == "sse_error":
@@ -220,3 +262,77 @@ async def test_disconnect_during_encoding_cancels_work(services):
     release.set()
     assert state["engine"] == []
     del reader
+
+
+@pytest.mark.asyncio
+async def test_disconnect_releases_multiple_encoder_connections(services):
+    state, _, url, entered, release, cancelled, _ = services
+    state["encoder_mode"] = "partial"
+    request = body(True, False)
+    request["messages"][0]["content"].extend(
+        [
+            {"type": "video_url", "video_url": {"url": "https://example.org/a.mp4"}},
+            {"type": "video_url", "video_url": {"url": "https://example.org/b.mp4"}},
+        ]
+    )
+    _, writer = await asyncio.open_connection("127.0.0.1", int(url.rsplit(":", 1)[1]))
+    data = json.dumps(request).encode()
+    writer.write(
+        b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+        b"Content-Type: application/json\r\nContent-Length: "
+        + str(len(data)).encode()
+        + b"\r\n\r\n"
+        + data
+    )
+    await writer.drain()
+    await asyncio.wait_for(entered.wait(), 3)
+    connector = proxy.encode_session.connector
+    assert len(connector._acquired) == 2
+    writer.close()
+    await writer.wait_closed()
+    await asyncio.wait_for(cancelled.wait(), 3)
+    assert len(connector._acquired) == 0
+    assert state["engine"] == []
+    release.set()
+
+
+@pytest.mark.asyncio
+async def test_disconnect_before_decode_headers_cancels_request(services):
+    state, _, url, entered, release, _, _ = services
+    state["engine_mode"] = "wait"
+    _, writer = await asyncio.open_connection("127.0.0.1", int(url.rsplit(":", 1)[1]))
+    data = json.dumps(body(True, False)).encode()
+    writer.write(
+        b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+        b"Content-Type: application/json\r\nContent-Length: "
+        + str(len(data)).encode()
+        + b"\r\n\r\n"
+        + data
+    )
+    await writer.drain()
+    await asyncio.wait_for(entered.wait(), 3)
+    writer.close()
+    await writer.wait_closed()
+    await asyncio.wait_for(state["decode_cancelled"].wait(), 3)
+    assert len(state["engine"]) == 1
+    release.set()
+
+
+@pytest.mark.asyncio
+async def test_disconnect_during_stream_releases_decode_connection(services):
+    state, client, url, entered, release, _, _ = services
+    state["engine_mode"] = "hold_stream"
+    response = await post(client, url, body(True, False))
+    assert response.status == 200
+    assert b"data: partial" in await response.content.readany()
+    await asyncio.wait_for(entered.wait(), 3)
+    connector = proxy.decode_session.connector
+    assert len(connector._acquired) == 1
+    response.close()
+
+    async def wait_for_release():
+        while connector._acquired:
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(wait_for_release(), 3)
+    release.set()

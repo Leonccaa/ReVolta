@@ -13,40 +13,66 @@ from contextlib import suppress
 import pytest
 
 STUB = r"""
-import json, os, signal, socket, sys
+import json, os, signal, socket, subprocess, sys, time
 from pathlib import Path
-role, host, port, directory = sys.argv[1:]
+role, host, port, directory, arguments = sys.argv[1:]
+print('x' * 70000)
 root = Path(directory)
 sock = socket.socket()
 sock.bind((host, int(port)))
 sock.listen()
+grand_code = '''import signal, sys
+from pathlib import Path
+p = Path(sys.argv[1])
+def stop(sig, frame):
+    p.with_name(p.name + '.stopped').write_text(str(sig))
+    sys.exit(0)
+signal.signal(signal.SIGTERM, stop)
+p.write_text('ready')
+signal.pause()
+'''
+grand_ready = root / (role + '.grand-ready')
+grand = subprocess.Popen([sys.executable, '-c', grand_code, str(grand_ready)])
+while not grand_ready.exists():
+    time.sleep(0.01)
 def stop(signum, frame):
+    grand.wait()
     (root / (role + '.stopped')).write_text(str(signum))
     sys.exit(0)
 signal.signal(signal.SIGTERM, stop)
 signal.signal(signal.SIGINT, stop)
 (root / (role + '.json')).write_text(
-    json.dumps({'pid': os.getpid(), 'address': sock.getsockname()}))
+    json.dumps({'pid': os.getpid(), 'address': sock.getsockname(),
+                'argv': json.loads(arguments)['argv'],
+                'inherited': json.loads(arguments)['inherited'],
+                'device': os.environ.get('VLLM_TARGET_DEVICE')}))
 while True:
     signal.pause()
 """
 
 HARNESS = r"""
-import argparse, asyncio, sys
+import argparse, asyncio, json, os, sys
 from vllm.entrypoints.cli import serve_epd
+os.environ["VLLM_TARGET_DEVICE"] = "cuda"
 stub, directory, encoder_port, engine_port, proxy_port = sys.argv[1:]
 spawn = asyncio.create_subprocess_exec
 async def start(*cmd, **kwargs):
     role = 'proxy' if 'epd-proxy' in cmd else (
         'encoder' if '--mm-encoder-only' in cmd else 'engine')
-    host = cmd[cmd.index('--host') + 1]
-    port = cmd[cmd.index('--port') + 1]
+    host = cmd[len(cmd) - 1 - cmd[::-1].index('--host') + 1]
+    port = cmd[len(cmd) - 1 - cmd[::-1].index('--port') + 1]
     return await spawn(sys.executable, '-u', '-c', stub, role, host, port,
-                       directory, **kwargs)
+                       directory, json.dumps({
+                           "argv": cmd,
+                           "inherited": kwargs.get("stdout") is None
+                           and kwargs.get("stderr") is None,
+                       }), **kwargs)
 asyncio.create_subprocess_exec = start
 args = argparse.Namespace(model='test', host='0.0.0.0', port=int(proxy_port),
     encoder_port=int(encoder_port), engine_port=int(engine_port),
-    shared_dir=directory, encoder_args='', engine_args='')
+    encoder_device='cpu', dtype='half',
+    encoder_args='--host 0.0.0.0 --port 1 --dtype float --served-model-name test',
+    engine_args='--host 0.0.0.0 --port 1 --dtype float --served-model-name test')
 sys.exit(asyncio.run(serve_epd.run(args)))
 """
 
@@ -77,42 +103,63 @@ async def test_real_processes_stop_together(tmp_path, cause):
         STUB,
         str(tmp_path),
         *(str(port) for port in ports),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT,
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL,
         start_new_session=True,
     )
-    stdout = parent.stdout
-    assert stdout is not None
     roles = ("encoder", "engine", "proxy")
     try:
 
         async def wait_for_ready():
             while not all((tmp_path / f"{role}.json").exists() for role in roles):
                 if parent.returncode is not None:
-                    raise AssertionError((await stdout.read()).decode())
+                    raise AssertionError("launcher exited before children were ready")
                 await asyncio.sleep(0.02)
 
         await asyncio.wait_for(wait_for_ready(), 20)
         children = {
             role: json.loads((tmp_path / f"{role}.json").read_text()) for role in roles
         }
+        assert all(children[role]["inherited"] for role in roles)
         assert [children[role]["address"][0] for role in roles] == [
             "127.0.0.1",
             "127.0.0.1",
             "0.0.0.0",
         ]
         assert [children[role]["address"][1] for role in roles] == ports
+        for role, expected_role in (
+            ("encoder", "ec_producer"),
+            ("engine", "ec_consumer"),
+        ):
+            argv = children[role]["argv"]
+            config = json.loads(argv[argv.index("--ec-transfer-config") + 1])
+            assert config["ec_connector"] == "ECExampleConnector"
+            assert config["ec_role"] == expected_role
+            assert argv[len(argv) - 1 - argv[::-1].index("--dtype") + 1] == "half"
+            assert argv[argv.index("--served-model-name") + 1] == "test"
+        assert "--mm-encoder-only" in children["encoder"]["argv"]
+        assert children["encoder"]["device"] == "cpu"
+        assert children["engine"]["device"] is None
+        assert children["proxy"]["device"] is None
         if cause in roles:
-            os.kill(children[cause]["pid"], signal.SIGTERM)
+            os.kill(children[cause]["pid"], signal.SIGKILL)
         else:
             os.kill(parent.pid, getattr(signal, cause))
-        output = await asyncio.wait_for(parent.communicate(), 10)
-        assert parent.returncode != 0, output[0].decode()
+        await asyncio.wait_for(parent.communicate(), 10)
+        assert parent.returncode == (0 if cause.startswith("SIG") else 1)
         for role in roles:
-            assert (tmp_path / f"{role}.stopped").read_text() == str(signal.SIGTERM)
+            if role != cause:
+                assert (tmp_path / f"{role}.stopped").read_text() == str(signal.SIGTERM)
+            assert (tmp_path / f"{role}.stopped").exists() or role == cause
+            assert (tmp_path / f"{role}.grand-ready.stopped").exists()
             with pytest.raises(ProcessLookupError):
                 os.kill(children[role]["pid"], 0)
     finally:
+        for role in roles:
+            path = tmp_path / f"{role}.json"
+            if path.exists():
+                with suppress(ProcessLookupError):
+                    os.killpg(json.loads(path.read_text())["pid"], signal.SIGKILL)
         with suppress(ProcessLookupError):
             os.killpg(parent.pid, signal.SIGKILL)
         await parent.wait()

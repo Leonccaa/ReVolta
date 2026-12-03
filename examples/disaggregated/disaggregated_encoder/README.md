@@ -5,13 +5,18 @@ registration. Image items assigned to the same encoder are sent together;
 audio and video items are sent individually. Original media is forwarded to
 the inference server, together with the encoder's EC transfer parameters.
 
-Run `vllm serve-epd MODEL` for a local encoder, inference server and proxy.
-Use `--encoder-args` and `--engine-args` to pass additional arguments to each
-backend, for example `--encoder-args="--device cpu"` when CPU encoder support
-is available. Both backends bind to loopback; the proxy listens on `--host`
-and `--port`. The proxy starts immediately: requests fail individually until
-the backends are ready. `--shared-dir` chooses the parent of the temporary
-EC shared directory.
+Run `vllm serve-epd MODEL --encoder-device cpu --dtype half` for a local
+CPU encoder and V100 inference server when CPU encoder support is installed.
+Pass additional options as `--encoder-args='--option value'` and
+`--engine-args='--option value'`. Use the same API model alias, dtype, and media
+processing options on both backends. The dtype defaults to `auto` on both.
+Both backends bind to loopback; the proxy listens on `--host` and `--port`.
+The proxy starts immediately: requests fail individually until the backends
+are ready. The temporary EC directory follows `TMPDIR`.
+
+The examples script is a thin entrypoint and requires the same version of the
+package to be installed. For deployments that previously mounted only the
+script, install the matching package and use `vllm epd-proxy`.
 
 For separately managed instances, run `vllm epd-proxy`. For static routing, start the proxy with `--encode-servers-urls`,
 `--decode-servers-urls`, and `--prefill-servers-urls`. Use `none` for the
@@ -54,8 +59,6 @@ NIXL transfer with `ECCPUConnector` is experimental.
   after NIXL 1.5.2.
 - A cancelled READ from one encoder can keep a request for the same image
   from another encoder waiting until its 60-second budget expires.
-- Encoder errors are returned before streaming starts. A prefill or inference
-  rejection can terminate a stream after HTTP 200, as with upstream vLLM.
 - Set the encoder's per-request image limit at least as high as the inference
   engine's, or set `ENCODER_MAX_BATCH_SIZE` to the encoder's limit in the proxy
   to split larger batches; otherwise a merged subrequest can be rejected (400).

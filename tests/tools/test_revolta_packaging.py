@@ -31,15 +31,16 @@ def load_setup_function(name, *dependencies, **scope):
 
 
 @pytest.mark.parametrize(
-    ("override", "skip_suffix", "expected"),
+    ("override", "skip_suffix", "no_device", "expected"),
     [
-        (None, True, "0.2.0"),
-        (None, False, "0.2.0+precompiled"),
-        ("0.2.0rc15+local.g0123456789", True, "0.2.0rc15+local.g0123456789"),
+        (None, True, False, "0.2.0"),
+        (None, False, False, "0.2.0+precompiled"),
+        ("0.2.0rc15+local.g0123456789", True, False, "0.2.0rc15+local.g0123456789"),
+        (None, True, True, "0.2.0"),
     ],
 )
 def test_release_version_and_generated_stamp_agree(
-    monkeypatch, tmp_path, override, skip_suffix, expected
+    monkeypatch, tmp_path, override, skip_suffix, no_device, expected
 ):
     from setuptools_scm import get_version
 
@@ -60,7 +61,7 @@ def test_release_version_and_generated_stamp_agree(
         get_version=get_version,
         envs=SimpleNamespace(VLLM_SKIP_PRECOMPILED_VERSION_SUFFIX=skip_suffix),
         USE_PRECOMPILED_EXTENSIONS=True,
-        _no_device=lambda: False,
+        _no_device=lambda: no_device,
         _is_cuda=lambda: True,
     )
     assert fn() == expected
@@ -91,10 +92,28 @@ def test_metadata_prefers_revolta():
     from vllm import version
 
     with patch(
-        "vllm.version.distribution", return_value=object(), create=True
+        "vllm.version.distribution",
+        return_value=SimpleNamespace(locate_file=lambda _: version.__file__),
     ) as lookup:
         assert version.get_distribution_name() == "revolta"
         lookup.assert_called_once_with("revolta")
+
+
+def test_metadata_selects_encoder_source(monkeypatch, tmp_path):
+    from vllm import version
+
+    source = tmp_path / "encoder" / "vllm" / "version.py"
+    main_source = tmp_path / "main" / "vllm" / "version.py"
+
+    def distribution(name):
+        if name == "revolta":
+            return SimpleNamespace(locate_file=lambda _: main_source)
+        assert name == "revolta-encoder"
+        return SimpleNamespace(locate_file=lambda _: source)
+
+    monkeypatch.setattr(version, "__file__", str(source))
+    monkeypatch.setattr(version, "distribution", distribution)
+    assert version.get_distribution_name() == "revolta-encoder"
 
 
 def test_metric_compatibility_survives_version_reset():

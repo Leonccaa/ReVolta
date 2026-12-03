@@ -12,14 +12,14 @@ CPU = "vllm.platforms.cpu.CpuPlatform"
 CUDA = "vllm.platforms.cuda.CudaPlatform"
 
 
-def test_empty_wheel_without_accelerators_selects_cpu(monkeypatch):
+def test_encoder_distribution_without_accelerators_selects_cpu(monkeypatch):
     monkeypatch.delenv("VLLM_TARGET_DEVICE", raising=False)
     monkeypatch.setattr(platforms, "load_plugins_by_group", lambda _: {})
     monkeypatch.setattr(platforms, "builtin_platform_plugins", {})
     monkeypatch.setattr(
         platforms,
-        "vllm_version_matches_substr",
-        lambda fragment: fragment in "0.2.2+empty",
+        "get_distribution_name",
+        lambda: "revolta-encoder",
     )
 
     assert platforms.resolve_current_platform_cls_qualname() == CPU

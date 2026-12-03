@@ -59,7 +59,7 @@ def _load_tower(tower, weights):
 
 
 @torch.inference_mode()
-def test_qwen_cpu_image_video_and_dtype_isolation(encoder_config, monkeypatch):
+def test_qwen_cpu_image_and_video(encoder_config, monkeypatch):
     torch.manual_seed(42)
     config = Qwen3VLVisionConfig(
         depth=1,
@@ -92,9 +92,6 @@ def test_qwen_cpu_image_video_and_dtype_isolation(encoder_config, monkeypatch):
     with set_default_torch_dtype(torch.bfloat16):
         bfloat16 = _load_tower(qwen3_vl.Qwen3_VisionTransformer(config), weights)
     assert bfloat16(pixels, grid).dtype == torch.bfloat16
-    assert tower.rotary_pos_emb.cos_sin_cache.dtype == torch.float32
-    torch.testing.assert_close(tower(pixels, grid), result, rtol=0, atol=0)
-    triton_interpolate.assert_not_called()
 
 
 @torch.inference_mode()

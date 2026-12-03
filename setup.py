@@ -20,6 +20,7 @@ from packaging.version import Version, parse
 from setuptools import Extension, find_packages, setup
 from setuptools.command.bdist_wheel import bdist_wheel
 from setuptools.command.build_ext import build_ext
+from setuptools.dist import Distribution
 from setuptools_rust import Binding, RustExtension
 from setuptools_rust.build import build_rust
 from setuptools_scm import get_version
@@ -99,7 +100,7 @@ def should_require_rust_frontend() -> bool:
     return value.lower() not in ("", "0", "false", "no")
 
 
-if sys.platform.startswith("darwin") and VLLM_TARGET_DEVICE not in ("cpu", "empty"):
+if sys.platform.startswith("darwin") and VLLM_TARGET_DEVICE != "cpu":
     logger.warning("VLLM_TARGET_DEVICE automatically set to `cpu` due to macOS")
     VLLM_TARGET_DEVICE = "cpu"
 elif not (sys.platform.startswith("linux") or sys.platform.startswith("darwin")):
@@ -1240,12 +1241,12 @@ def get_vllm_version() -> str:
         or os.getenv("SETUPTOOLS_SCM_PRETEND_VERSION")
         or "0.2.0"
     )
+    if _no_device():
+        return write_vllm_version(version)
+
     sep = "+" if "+" not in version else "."  # dev versions might contain +
 
-    if _no_device():
-        if envs.VLLM_TARGET_DEVICE == "empty":
-            version += f"{sep}empty"
-    elif _is_cuda():
+    if _is_cuda():
         if USE_PRECOMPILED_EXTENSIONS:
             if not envs.VLLM_SKIP_PRECOMPILED_VERSION_SUFFIX:
                 version += f"{sep}precompiled"
@@ -1569,22 +1570,31 @@ cmdclass["bdist_wheel"] = vllm_bdist_wheel
 # package directory alongside the Python modules.
 # TODO: we may use `RustBin` to directly install it into `bin` directory, but this
 # requires extra work on using precompiled binaries.
-rust_extensions = [
-    RustExtension(
-        target="vllm.vllm-rs",
-        path="rust/src/cmd/Cargo.toml",
-        args=["--bin", "vllm-rs"],
-        features=["native-tls-vendored"],
-        binding=Binding.Exec,
-        optional=not should_require_rust_frontend(),
-    ),
-]
+rust_extensions = (
+    []
+    if _no_device()
+    else [
+        RustExtension(
+            target="vllm.vllm-rs",
+            path="rust/src/cmd/Cargo.toml",
+            args=["--bin", "vllm-rs"],
+            features=["native-tls-vendored"],
+            binding=Binding.Exec,
+            optional=not should_require_rust_frontend(),
+        ),
+    ]
+)
 
-if _no_device():
-    # An optional Rust extension would still make the wheel platform-specific.
-    rust_extensions = []
+
+class EncoderDistribution(Distribution):
+    def parse_config_files(self, filenames=None, ignore_option_errors=False):
+        super().parse_config_files(filenames, ignore_option_errors)
+        # PEP 621 requires the main distribution name to be static.
+        self.metadata.name = "revolta-encoder"
+
 
 setup(
+    distclass=EncoderDistribution if _no_device() else Distribution,
     # static metadata should rather go in pyproject.toml
     version=get_vllm_version(),
     packages=(find_packages(include=["vllm*", "flash_qla*"]) + ["flash_attn_v100"]),

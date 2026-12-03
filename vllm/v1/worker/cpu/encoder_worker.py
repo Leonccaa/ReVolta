@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import os
+from copy import copy
 from datetime import timedelta
 from typing import TYPE_CHECKING
 
@@ -34,6 +35,8 @@ if TYPE_CHECKING:
 class CPUEncoderWorker(WorkerBase):
     """Run the multimodal tower without allocating decoder state."""
 
+    device: torch.device
+
     def init_device(self) -> None:
         self.device = torch.device("cpu")
         parallel_config = self.parallel_config
@@ -42,7 +45,7 @@ class CPUEncoderWorker(WorkerBase):
         init_distributed_environment(
             parallel_config.world_size,
             self.rank,
-            self.distributed_init_method or "env://",
+            self.distributed_init_method,
             self.local_rank,
             self.current_platform.dist_backend,
             timedelta(seconds=timeout) if timeout is not None else None,
@@ -60,15 +63,18 @@ class CPUEncoderWorker(WorkerBase):
         self.ec_connector = get_ec_connector(self.vllm_config, self.encoder_cache)
 
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
-        assert self.device is not None
-        with set_current_vllm_config(self.vllm_config):
-            self.model = get_model(vllm_config=self.vllm_config)
+        # Keep the declared dtype on the serving config used by the EC connector.
+        compute_config = copy(self.vllm_config)
+        compute_config.model_config = copy(self.model_config)
+        compute_config.model_config.dtype = torch.float32
+        with set_current_vllm_config(compute_config):
+            self.model = get_model(vllm_config=compute_config)
         self.encoder_runner = EncoderRunner(
             model=self.model,
             max_num_tokens=0,
             hidden_size=self.model_config.get_inputs_embeds_size(),
             encoder_cache=self.encoder_cache,
-            dtype=self.model_config.dtype,
+            dtype=torch.float32,
             device=self.device,
         )
 
@@ -109,7 +115,9 @@ class CPUEncoderWorker(WorkerBase):
             )
             if mm_kwargs:
                 embeddings = self.encoder_runner.execute_mm_encoder(mm_kwargs)
-                cache.encoder_outputs.update(zip(mm_hashes, embeddings))
+                cache.encoder_outputs.update(
+                    zip(mm_hashes, (x.to(self.model_config.dtype) for x in embeddings))
+                )
         return ModelRunnerOutput.with_ec_conn_output(
             make_empty_encoder_model_runner_output(scheduler_output), ec_output
         )

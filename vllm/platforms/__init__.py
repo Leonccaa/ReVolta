@@ -11,6 +11,7 @@ from vllm import envs
 from vllm.plugins import PLATFORM_PLUGINS_GROUP, load_plugins_by_group
 from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.utils.torch_utils import supports_xccl
+from vllm.version import get_distribution_name
 
 from .interface import CpuArchEnum, Platform, PlatformEnum
 
@@ -22,8 +23,6 @@ def vllm_version_matches_substr(substr: str) -> bool:
     Check to see if the vLLM version matches a substring.
     """
     from importlib.metadata import version
-
-    from vllm.version import get_distribution_name
 
     vllm_version = version(get_distribution_name())
     return substr in vllm_version
@@ -255,7 +254,7 @@ def resolve_current_platform_cls_qualname() -> str:
         )
     else:
         try:
-            if vllm_version_matches_substr("empty"):
+            if get_distribution_name() == "revolta-encoder":
                 return "vllm.platforms.cpu.CpuPlatform"
         except PackageNotFoundError:
             pass

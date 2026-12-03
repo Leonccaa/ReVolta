@@ -109,7 +109,7 @@ class CpuPlatform(Platform):
 
     @classmethod
     def check_and_update_config(cls, vllm_config: VllmConfig) -> None:
-        from vllm.config import CompilationMode, CUDAGraphMode
+        from vllm.config import CompilationMode
 
         if vllm_config.is_encoder_only:
             parallel_config = vllm_config.parallel_config
@@ -117,11 +117,9 @@ class CpuPlatform(Platform):
                 parallel_config.worker_cls = (
                     "vllm.v1.worker.cpu.encoder_worker.CPUEncoderWorker"
                 )
-            parallel_config.disable_custom_all_reduce = True
             vllm_config.scheduler_config.async_scheduling = False
             compilation_config = vllm_config.compilation_config
             compilation_config.mode = CompilationMode.NONE
-            compilation_config.cudagraph_mode = CUDAGraphMode.NONE
             compilation_config.cudagraph_capture_sizes = []
             os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
             return

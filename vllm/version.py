@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from importlib.metadata import PackageNotFoundError, distribution
+from os.path import abspath
 
 # The inherited metric lifecycle keeps its original numbering when the public
 # distribution starts at 0.1.0. Bump this only when changing metric compatibility.
@@ -9,13 +10,20 @@ __compat_version_tuple__ = (1, 5, 0)
 
 
 def get_distribution_name() -> str:
-    """Prefer ReVolta metadata, retaining support for inherited installations."""
-    for name in ("revolta", "1cat-vllm", "vllm"):
+    """Find the distribution supplying vLLM, including with a source overlay."""
+    fallback = None
+    for name in ("revolta", "revolta-encoder", "1cat-vllm", "vllm"):
         try:
-            distribution(name)
-            return name
+            dist = distribution(name)
         except PackageNotFoundError:
-            pass
+            continue
+        if abspath(str(dist.locate_file("vllm/version.py"))) == __file__:
+            return name
+        if fallback is None:
+            fallback = name
+
+    if fallback is not None:
+        return fallback
     raise PackageNotFoundError("revolta")
 
 

@@ -71,22 +71,24 @@ class UniProcExecutor(Executor):
         self.driver_worker.init_worker(all_kwargs=[kwargs])
         self.driver_worker.init_device()
 
-        if (
-            ple_offload_enabled(self.vllm_config)
-            and not envs.VLLM_SM70_QWEN38_HYBRID_PLE
-        ):
-            self.driver_worker.spawn_ple_offload()
-        elif envs.VLLM_SM70_QWEN38_HYBRID_PLE:
-            self.driver_worker.prepare_ple_offload_spawn()
+        if not self.vllm_config.is_cpu_encoder_only:
+            if (
+                ple_offload_enabled(self.vllm_config)
+                and not envs.VLLM_SM70_QWEN38_HYBRID_PLE
+            ):
+                self.driver_worker.spawn_ple_offload()
+            elif envs.VLLM_SM70_QWEN38_HYBRID_PLE:
+                self.driver_worker.prepare_ple_offload_spawn()
 
         if envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
             self.driver_worker.elastic_ep_execute("load_model")
         else:
             self.driver_worker.load_model()
-        if envs.VLLM_SM70_QWEN38_HYBRID_PLE:
-            self.driver_worker.spawn_ple_offload()
-        if ple_offload_enabled(self.vllm_config):
-            self.driver_worker.wait_ple_offload_ready()
+        if not self.vllm_config.is_cpu_encoder_only:
+            if envs.VLLM_SM70_QWEN38_HYBRID_PLE:
+                self.driver_worker.spawn_ple_offload()
+            if ple_offload_enabled(self.vllm_config):
+                self.driver_worker.wait_ple_offload_ready()
         current_platform.update_block_size_for_backend(self.vllm_config)
 
     def _distributed_args(self) -> tuple[str, int, int]:

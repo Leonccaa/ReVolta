@@ -34,7 +34,6 @@ def test_mtmd_uses_server_image_budget(monkeypatch):
     monkeypatch.setattr(encoder, "prepare_gguf", lambda *args: (None, None))
     processor = SimpleNamespace(
         image_processor=SimpleNamespace(size={"longest_edge": 262144}),
-        video_processor=SimpleNamespace(size={"longest_edge": 65536}),
     )
     monkeypatch.setattr(
         encoder.MULTIMODAL_REGISTRY,

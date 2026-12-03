@@ -81,10 +81,9 @@ class MtmdEncoder(nn.Module):
             processor = MULTIMODAL_REGISTRY.get_processing_info(
                 model
             ).get_hf_processor()
-            max_pixels = max(
-                processor.image_processor.size["longest_edge"],
-                processor.video_processor.size["longest_edge"],
-            )
+            # Video frames are only grid-aligned by mtmd, so the image budget
+            # is the one that must match the processor.
+            max_pixels = processor.image_processor.size["longest_edge"]
             patch_area = (self.patch * self.merge) ** 2
             max_tokens = (max_pixels + patch_area - 1) // patch_area
         self.context = MtmdContext(libraries, vocab, projector, width, max_tokens)
@@ -146,7 +145,7 @@ class MtmdEncoder(nn.Module):
                 try:
                     cache.encoder_outputs[mm_hash] = self.encode(feature)
                 except MediaEncodingError as exc:
-                    # The same media fails until encoder cache eviction or restart.
+                    # This cache key fails until encoder cache eviction or restart.
                     logger.error(
                         "mtmd encoder request %s mm_hash %s: %s",
                         request_id,

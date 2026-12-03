@@ -97,15 +97,16 @@ vocabulary and a F16 mmproj under `VLLM_CACHE_ROOT`. Explicit
 `--video-pruning-rate` values above zero are unsupported for Flash-Next.
 Use checkpoint-default pixel rescaling and normalization. The same processor
 still controls image resizing and video frame sampling.
-For a separately deployed encoder, raise the server-level image limit with
-`--mm-processor-kwargs` when needed. Request-level increases beyond that budget
-can fail the token count check.
+For a separately deployed encoder, you can raise the server-level image limit
+with `--mm-processor-kwargs`. Set the same value on the inference server;
+`vllm serve-epd` passes the inference server's value to the encoder.
+Request-level increases beyond that budget can fail the token count check.
 
 libmtmd runs in the same precision class as V100 FP16 encoding: Flash-Next
 rounds convolution inputs to FP16, and Hy4-Flash VL uses tanh GELU.
 Bad outputs are not published, and the consumer fails the request.
-After an item is rejected, requests for the same media keep failing until the
-encoder evicts it from its cache or the encoder is restarted.
+After an item is rejected, requests with the same cache key keep failing until
+the encoder evicts it from its cache or the encoder is restarted.
 
 ## See also
 

@@ -608,6 +608,7 @@ class EngineArgs:
         MultiModalConfig.mm_shm_cache_max_object_size_mb
     )
     mm_encoder_only: bool = MultiModalConfig.mm_encoder_only
+    mm_encoder_backend: Literal["torch", "mtmd"] | None = None
     mm_encoder_tp_mode: MMEncoderTPMode | None = None
     mm_encoder_attn_backend: AttentionBackendEnum | str | None = (
         MultiModalConfig.mm_encoder_attn_backend
@@ -1316,6 +1317,10 @@ class EngineArgs:
             "--mm-encoder-only", **multimodal_kwargs["mm_encoder_only"]
         )
         multimodal_group.add_argument(
+            "--mm-encoder-backend",
+            **{**multimodal_kwargs["mm_encoder_backend"], "default": None},
+        )
+        multimodal_group.add_argument(
             "--mm-encoder-tp-mode",
             **{**multimodal_kwargs["mm_encoder_tp_mode"], "default": None},
         )
@@ -1721,6 +1726,7 @@ class EngineArgs:
             mm_processor_cache_type=self.mm_processor_cache_type,
             mm_shm_cache_max_object_size_mb=self.mm_shm_cache_max_object_size_mb,
             mm_encoder_only=self.mm_encoder_only,
+            mm_encoder_backend=self.mm_encoder_backend,
             mm_encoder_tp_mode=self.mm_encoder_tp_mode,
             mm_encoder_attn_backend=self.mm_encoder_attn_backend,
             mm_encoder_attn_dtype=self.mm_encoder_attn_dtype,

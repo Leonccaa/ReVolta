@@ -76,6 +76,38 @@ Requests that carry a non-empty `mm_processor_kwargs` or `media_io_kwargs` are r
 
 The budgets limit admitted and retained media data; they are not a hard ceiling on process memory. Decoders and image conversion make temporary copies, and each concurrent request has its own budget. Image and video preprocessing runs in the API server process; see [System memory and storage](configuration.md#system-memory-and-storage) for a measured burst. Also bound HTTP request bodies, concurrent requests and process or container memory.
 
+## libmtmd for CPU encoder-only instances
+
+Install `revolta-encoder[mtmd]` and use a local encoder checkpoint directory:
+
+```bash
+vllm serve ./encoder-checkpoint --mm-encoder-only --mm-encoder-backend mtmd \
+  --ec-transfer-config '{"ec_connector":"ECExampleConnector","ec_role":"ec_producer","ec_connector_extra_config":{"shared_storage_path":"./ec"}}'
+```
+
+The backend supports Flash-Next and Hy4-Flash VL with the shared-directory
+ExampleConnector. It uses CPU on Linux x86_64 and Metal on macOS arm64.
+On Debian and Ubuntu, install `libgomp1` to provide `libgomp.so.1`.
+The default backend is Torch. Only the shared-directory connector lets a
+request fail cleanly when the encoder does not publish a bad output.
+
+At startup, the encoder reads the checkpoint's tokenizer, processor
+configuration and vision safetensors index and shards. It generates a minimal
+vocabulary and a F16 mmproj under `VLLM_CACHE_ROOT`. Explicit
+`--video-pruning-rate` values above zero are unsupported for Flash-Next.
+Use checkpoint-default pixel rescaling and normalization. The same processor
+still controls image resizing and video frame sampling.
+For a separately deployed encoder, you can raise the server-level image limit
+with `--mm-processor-kwargs`. Set the same value on the inference server;
+`vllm serve-epd` passes the inference server's value to the encoder.
+Request-level increases beyond that budget can fail the token count check.
+
+libmtmd runs in the same precision class as V100 FP16 encoding: Flash-Next
+rounds convolution inputs to FP16, and Hy4-Flash VL uses tanh GELU.
+Bad outputs are not published, and the consumer fails the request.
+After an item is rejected, requests with the same cache key keep failing until
+the encoder evicts it from its cache or the encoder is restarted.
+
 ## See also
 
 - [Getting started](getting-started.md): the reference multimodal launch options

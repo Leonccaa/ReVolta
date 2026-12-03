@@ -30,12 +30,14 @@ from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+    from vllm.v1.worker.cpu.mtmd.encoder import MtmdEncoder
 
 
 class CPUEncoderWorker(WorkerBase):
     """Run the multimodal tower without allocating decoder state."""
 
     device: torch.device
+    mtmd_encoder: "MtmdEncoder | None" = None
 
     def init_device(self) -> None:
         self.device = torch.device("cpu")
@@ -63,6 +65,13 @@ class CPUEncoderWorker(WorkerBase):
         self.ec_connector = get_ec_connector(self.vllm_config, self.encoder_cache)
 
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
+        if self.model_config.get_multimodal_config().mm_encoder_backend == "mtmd":
+            from vllm.v1.worker.cpu.mtmd.encoder import MtmdEncoder
+
+            self.mtmd_encoder = MtmdEncoder(self.vllm_config)
+            self.model = self.mtmd_encoder
+            return
+
         # Keep the declared dtype on the serving config used by the EC connector.
         compute_config = copy(self.vllm_config)
         compute_config.model_config = copy(self.model_config)
@@ -121,17 +130,27 @@ class CPUEncoderWorker(WorkerBase):
             cache.add_request(request.req_id, request.mm_features)
 
         with self.ec_connector.maybe_get_output(scheduler_output) as ec_output:
-            mm_hashes, mm_kwargs = self.encoder_runner.prepare_mm_inputs(
-                scheduler_output.scheduled_encoder_inputs
-            )
-            if mm_kwargs:
-                embeddings = self.encoder_runner.execute_mm_encoder(mm_kwargs)
-                cache.encoder_outputs.update(
-                    zip(mm_hashes, (x.to(self.model_config.dtype) for x in embeddings))
+            if self.mtmd_encoder is not None:
+                self.mtmd_encoder.encode_scheduled(
+                    cache, scheduler_output.scheduled_encoder_inputs
                 )
+            else:
+                mm_hashes, mm_kwargs = self.encoder_runner.prepare_mm_inputs(
+                    scheduler_output.scheduled_encoder_inputs
+                )
+                if mm_kwargs:
+                    embeddings = self.encoder_runner.execute_mm_encoder(mm_kwargs)
+                    cache.encoder_outputs.update(
+                        zip(
+                            mm_hashes,
+                            (x.to(self.model_config.dtype) for x in embeddings),
+                        )
+                    )
         return ModelRunnerOutput.with_ec_conn_output(
             make_empty_encoder_model_runner_output(scheduler_output), ec_output
         )
 
     def shutdown(self) -> None:
+        if self.mtmd_encoder is not None:
+            self.mtmd_encoder.close()
         ensure_ec_transfer_shutdown()

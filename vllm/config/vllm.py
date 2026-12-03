@@ -1995,6 +1995,12 @@ class VllmConfig:
     ):
         """Verify configs are valid & consistent with each other."""
 
+        mm_config = self.model_config and self.model_config.multimodal_config
+        if mm_config and mm_config.mm_encoder_backend == "mtmd":
+            from vllm.v1.worker.cpu.mtmd.encoder import validate_mtmd_config
+
+            validate_mtmd_config(self)
+
         if self.speculative_config is not None:
             self.speculative_config.require_lookup_runtime()
 

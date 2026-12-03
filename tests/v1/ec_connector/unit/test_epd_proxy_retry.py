@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Body handling across the EPD proxy's decode retries.
 
-Exercises the REAL helpers loaded from the ``examples/`` proxy, so a future
+Exercises the REAL helpers loaded from the packaged proxy, so a future
 change to them is what these tests catch.
 """
 
@@ -18,7 +18,7 @@ import pytest
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
-PROXY_REL = "examples/disaggregated/disaggregated_encoder/disagg_epd_proxy.py"
+PROXY_REL = "vllm/entrypoints/epd/disagg_epd_proxy.py"
 
 
 @pytest.fixture(scope="module")

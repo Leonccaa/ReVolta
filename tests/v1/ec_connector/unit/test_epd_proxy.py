@@ -11,10 +11,8 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
-from examples.disaggregated.disaggregated_encoder import (
-    disagg_epd_proxy as proxy_module,
-)
-from examples.disaggregated.disaggregated_encoder.disagg_epd_proxy import (
+from vllm.entrypoints.epd import disagg_epd_proxy as proxy_module
+from vllm.entrypoints.epd.disagg_epd_proxy import (
     EPDProxy,
     EPDProxyConfig,
     InstanceRecord,

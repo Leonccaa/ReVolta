@@ -5,7 +5,15 @@ registration. Image items assigned to the same encoder are sent together;
 audio and video items are sent individually. Original media is forwarded to
 the inference server, together with the encoder's EC transfer parameters.
 
-For static routing, start the proxy with `--encode-servers-urls`,
+Run `vllm serve-epd MODEL` for a local encoder, inference server and proxy.
+Use `--encoder-args` and `--engine-args` to pass additional arguments to each
+backend, for example `--encoder-args="--device cpu"` when CPU encoder support
+is available. Both backends bind to loopback; the proxy listens on `--host`
+and `--port`. The proxy starts immediately: requests fail individually until
+the backends are ready. `--shared-dir` chooses the parent of the temporary
+EC shared directory.
+
+For separately managed instances, run `vllm epd-proxy`. For static routing, start the proxy with `--encode-servers-urls`,
 `--decode-servers-urls`, and `--prefill-servers-urls`. Use `none` for the
 prefill URLs when each inference server handles both prefill and decode.
 
@@ -46,8 +54,8 @@ NIXL transfer with `ECCPUConnector` is experimental.
   after NIXL 1.5.2.
 - A cancelled READ from one encoder can keep a request for the same image
   from another encoder waiting until its 60-second budget expires.
-- A backend rejection during streaming can terminate the response stream, as
-  with upstream vLLM.
+- Encoder errors are returned before streaming starts. A prefill or inference
+  rejection can terminate a stream after HTTP 200, as with upstream vLLM.
 - Set the encoder's per-request image limit at least as high as the inference
   engine's, or set `ENCODER_MAX_BATCH_SIZE` to the encoder's limit in the proxy
   to split larger batches; otherwise a merged subrequest can be rejected (400).

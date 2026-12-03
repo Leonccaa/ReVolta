@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-PROXY_REL = "examples/disaggregated/disaggregated_encoder/disagg_epd_proxy.py"
+PROXY_REL = "vllm/entrypoints/epd/disagg_epd_proxy.py"
 
 
 def _load_proxy_module():

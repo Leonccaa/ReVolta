@@ -211,6 +211,6 @@ def test_mtmd_publishes_only_good_items(
     worker.execute_model(scheduled)
     assert producer.has_cache_item("good")
     assert not producer.has_cache_item("bad")
-    (artifact,) = tmp_path.glob("*/encoder_cache.safetensors")
+    (artifact,) = tmp_path.glob("**/encoder_cache.safetensors")
     assert torch.equal(load_file(artifact)["ec_cache"], good[0].bfloat16())
     assert "request bad mm_hash bad: " in caplog.text and reason in caplog.text

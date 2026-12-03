@@ -65,7 +65,8 @@ class CPUEncoderWorker(WorkerBase):
         self.ec_connector = get_ec_connector(self.vllm_config, self.encoder_cache)
 
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
-        if self.model_config.get_multimodal_config().mm_encoder_backend == "mtmd":
+        mm_config = self.model_config.multimodal_config
+        if mm_config is not None and mm_config.mm_encoder_backend == "mtmd":
             from vllm.v1.worker.cpu.mtmd.encoder import MtmdEncoder
 
             self.mtmd_encoder = MtmdEncoder(self.vllm_config)

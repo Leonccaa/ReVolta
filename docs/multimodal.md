@@ -68,7 +68,7 @@ For video on Hy4-flash, `do_resize: false` stops per-frame resizing, but the pro
 
 ### With a separate encoder
 
-When the vision encoder runs as a separate deployment, you can raise these defaults. The vision encoder then runs on the encoder GPUs, so larger images mainly cost prefill time and KV cache on the main model's GPUs. Both deployments must use the same processing settings; see [Raising media limits with a separate encoder](../examples/disaggregated/disaggregated_encoder/README.md#raising-media-limits-with-a-separate-encoder).
+When the vision encoder runs as a separate deployment, you can raise these defaults. The vision encoder then runs on the encoder GPUs, so larger images mainly cost prefill time and KV cache on the main model's GPUs. The main model's server receives each image and video as a reference with its patch grid (and, for a video, its frame timestamps) instead of the media, so it does not decode or resize them again. Both deployments must use the same processing settings; see [Raising media limits with a separate encoder](../examples/disaggregated/disaggregated_encoder/README.md#raising-media-limits-with-a-separate-encoder).
 
 ## How settings are merged
 

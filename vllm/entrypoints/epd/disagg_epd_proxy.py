@@ -9,7 +9,7 @@ For a local three-process setup, use ``vllm serve-epd MODEL``.
 Use static server URLs, or --dynamic-registration for launcher-managed HTTP
 registration of E, P/PD and D instances. Both modes route OpenAI-compatible
 ``/v1/chat/completions`` requests through encoder and inference clusters and
-share encoder fan-out, prefill, and retry/streaming
+share encoder fan-out, metadata-only rewriting, prefill, and retry/streaming
 forwarding.
 
 For MM input we:
@@ -401,6 +401,15 @@ encoder_rr_lock = asyncio.Lock()
 
 MM_TYPES = {"image_url", "audio_url", "input_audio", "video_url"}
 
+# The embeds content type each MM item is rewritten to once the encoder has
+# published its embedding out of band.
+EMBEDS_TYPES = {
+    "image_url": "image_embeds",
+    "audio_url": "audio_embeds",
+    "input_audio": "audio_embeds",
+    "video_url": "video_embeds",
+}
+
 
 def encoder_rr_assignment(
     e_urls: list[str], start: int, count: int
@@ -427,13 +436,123 @@ def validate_ec_consumer_routing(
         )
 
 
+# Diagnostic switch: forward the original request to the decoder so the
+# only difference from the rewrite path is the rewrite itself.
+NO_REWRITE = False
 # Maximum images per encoder subrequest; 0 leaves batches unlimited.
 ENCODER_MAX_BATCH_SIZE = int(os.getenv("ENCODER_MAX_BATCH_SIZE", "0"))
 if ENCODER_MAX_BATCH_SIZE < 0:
     raise ValueError("ENCODER_MAX_BATCH_SIZE must be non-negative")
 
-# Retry decode errors by re-encoding the request.
+# Decode-side retries for a retryable internal error (`finish_reason="error"`,
+# e.g. an encoder embedding the connector could not deliver). Re-issuing runs
+# the encode again, which produces a fresh transfer.
 DECODE_RETRIES = 1
+
+
+def rewrite_for_decode(req_data: dict, item_meta: dict[int, list[dict]]) -> dict:
+    """Replace each media item with a metadata-only reference for the decoder.
+
+    The decoder receives embeddings through the connector. Sending only the
+    placeholder metadata avoids repeating media preprocessing.
+
+    Each reference carries, as its uuid, the mm_hash the encoder keyed the
+    embedding by. The encoder derived it from the media it actually loaded and
+    the request's processing options (or from the caller's uuid), and an EC
+    consumer takes the uuid of an embedding item as that key verbatim.
+    """
+    mm_items = extract_mm_items(req_data)
+    # Audio processors may consume placeholders from other modalities too.
+    # Keep the whole request raw if any item cannot be rewritten safely.
+    # A reference has one uuid, so an item whose media produced several
+    # features (a video with its audio) cannot become one.
+    missing = [
+        len(item_meta.get(i, [])) != 1 or not item_meta[i][0]["metadata"]
+        for i in range(len(mm_items))
+    ]
+    raw_audio_request = any(
+        item["type"] in {"audio_url", "input_audio"}
+        or (
+            item["type"] == "video_url"
+            and (req_data.get("mm_processor_kwargs") or {}).get("use_audio_in_video")
+        )
+        for item in mm_items
+    ) and any(missing)
+    # The decoder rejects raw media and embeddings of one modality in the same
+    # request, so one item without metadata keeps its whole modality raw.
+    raw_types = {
+        EMBEDS_TYPES[item["type"]]
+        for item, item_missing in zip(mm_items, missing)
+        if item_missing
+    }
+    rewritten = 0
+    transfer_items = []
+    idx = 0
+    new_messages = []
+    for msg in req_data.get("messages", []):
+        content = msg.get("content")
+        if not isinstance(content, list):
+            new_messages.append(msg)
+            continue
+        new_content = []
+        for item in content:
+            if item.get("type") not in MM_TYPES:
+                new_content.append(item)
+                continue
+            features = item_meta.get(idx, [])
+            idx += 1
+            for feature in features:
+                if transfer_id := feature.get("transfer_id"):
+                    transfer_items.append(
+                        {"mm_hash": feature["mm_hash"], "transfer_id": transfer_id}
+                    )
+            if raw_audio_request:
+                new_content.append(item)
+                continue
+            # Whatever keys the encoder reported are the metadata its model
+            # declared as needed to size the placeholder range; the proxy does
+            # not need to know their names.
+            # Downstream stacks per item; keep the existing per-item vector shape.
+            if EMBEDS_TYPES[item["type"]] in raw_types:
+                # Nothing to size the placeholder range with. A processor cache
+                # hit is not a cause on its own: with the default `lru` type the
+                # engine restores the item before the scheduler reports it. It
+                # goes missing when the encode request failed, or under
+                # `--mm-processor-cache-type shm`, where a hit replaces the item
+                # with its shared-memory address and only the worker restores
+                # it. Send the media as the encoder got it, so the decoder
+                # derives the grid itself and, from the same media and options
+                # (or the caller's uuid), the key the encoder used: a decoder
+                # without a vision tower cannot encode a key that missed.
+                new_content.append(item)
+                continue
+            metadata = {
+                feature["modality"] + "_embeds": {
+                    k: [x for v in values for x in (v if isinstance(v, list) else [v])]
+                    for k, values in feature["metadata"].items()
+                }
+                for feature in features
+            }
+            new_content.append(
+                {
+                    "type": EMBEDS_TYPES[item["type"]],
+                    **metadata,
+                    "uuid": features[0]["mm_hash"],
+                }
+            )
+            rewritten += 1
+        new_messages.append({**msg, "content": new_content})
+
+    if not idx:
+        return req_data
+    if rewritten:
+        logger.info("Rewrote %d media item(s) as metadata references", rewritten)
+    rewritten_request = {**req_data, "messages": new_messages}
+    if transfer_items:
+        ec_transfer_params = dict(req_data.get("ec_transfer_params") or {})
+        ec_transfer_params["ec_items"] = transfer_items
+        rewritten_request["ec_transfer_params"] = ec_transfer_params
+    return rewritten_request
 
 
 def extract_mm_items(request_data: dict) -> list[dict]:
@@ -454,17 +573,24 @@ def extract_mm_items(request_data: dict) -> list[dict]:
     return items
 
 
+EncoderResult = tuple[dict[int, list[dict]], dict[str, Any]]
+
+
 async def fanout_encoder_primer(
     orig_request: dict,
     e_urls: list[str],
     req_id: str,
     consumer_zmq: str | None = None,
-) -> tuple[dict[int, dict], dict[str, Any]]:
+) -> EncoderResult:
     """1. Group images by encoder, retaining per-item round-robin assignment.
     2. Send them concurrently to the encode cluster.
     3. Raise if any of them fails.
 
-    Returns connector handles to put on the decode body, as a fresh
+    Returns, per item index, the metadata the encoder reported in
+    `ec_transfer_params`: its EC cache key and the grid its processor produced.
+    Both come from the encoder, the side that loaded and processed the media.
+
+    Also returns the connector handles to put on the decode body, as a fresh
     mapping. `orig_request` is left untouched so a retry re-encodes from the
     original request instead of carrying the previous attempt's handles.
     """
@@ -478,8 +604,10 @@ async def fanout_encoder_primer(
     logger.info("[%s] got %d multimodal items...", req_id, len(mm_items))
 
     tasks = []
-    item_transfer_ids: dict[int, str] = {}
-    transfer_items: dict[int, dict[str, str]] = {}
+    item_uuids: dict[int, str] = {}
+    item_transfer_ids: dict[int, list[str]] = {}
+    item_meta: dict[int, list[dict]] = {}
+    transfer_items: dict[int, list[dict[str, str]]] = {}
     ec_params: dict[str, Any] = {}
 
     # Round-robin over encode servers to distribute load a bit. The cursor
@@ -526,9 +654,24 @@ async def fanout_encoder_primer(
         child_req_id = f"{req_id}:{indices[0]}:{uuid.uuid4().hex[:6]}"
         headers = {"x-request-id": child_req_id, "Content-Type": "application/json"}
 
-        content = [mm_items[idx] for idx in indices]
+        # The item goes as the client sent it: the encoder keys its embedding
+        # by the media it loads and the request's options (or the caller's
+        # uuid), and reports that key back for the decoder.
+        content = []
         for idx in indices:
-            item_transfer_ids[idx] = uuid.uuid4().hex
+            item = mm_items[idx]
+            if item.get("uuid"):
+                item_uuids[idx] = item["uuid"]
+            num_features = 1 + int(
+                item["type"] == "video_url"
+                and bool(
+                    (orig_request.get("mm_processor_kwargs") or {}).get(
+                        "use_audio_in_video"
+                    )
+                )
+            )
+            item_transfer_ids[idx] = [uuid.uuid4().hex for _ in range(num_features)]
+            content.append(item)
 
         encoder_req = {
             "model": orig_request.get("model"),
@@ -551,12 +694,14 @@ async def fanout_encoder_primer(
             if key in orig_request:
                 encoder_req[key] = orig_request[key]
         if consumer_zmq is not None:
-            # The engine may rehash UUIDs with processing options. Match by
-            # position instead; batches contain only images in input order.
+            # Feature positions, not source UUIDs: processing options rehash
+            # UUIDs and a video with audio produces two features.
             encoder_req["ec_transfer_params"] = {
                 "consumer_zmq": consumer_zmq,
                 "ec_items": [
-                    {"transfer_id": item_transfer_ids[idx]} for idx in indices
+                    {"transfer_id": transfer_id}
+                    for idx in indices
+                    for transfer_id in item_transfer_ids[idx]
                 ],
             }
         tasks.append(encode(target_url, encoder_req, headers))
@@ -592,9 +737,13 @@ async def fanout_encoder_primer(
                 detail=f"Encoder request failed: {detail}",
             )
 
-        params = msgspec.json.decode(body).get("ec_transfer_params") or {}
-        ec_params.update(params)
-        if consumer_zmq is not None and params:
+        # Each processed feature has its own hash, position and metadata.
+        try:
+            params = msgspec.json.decode(body).get("ec_transfer_params") or {}
+        except Exception:
+            logger.warning("[%s] Could not read encoder metadata #%d", req_id, idx)
+            params = {}
+        if params:
             by_index = {}
             for mm_hash, reported in params.items():
                 if len(indices) == 1:
@@ -606,25 +755,86 @@ async def fanout_encoder_primer(
                         raise HTTPException(502, "Invalid encoder item index")
                     if local_index in by_index:
                         raise HTTPException(502, "Duplicate encoder item index")
-                    by_index[local_index] = mm_hash
+                    by_index[local_index] = (mm_hash, reported)
             for local_index, idx in enumerate(indices):
-                mm_hash = by_index.get(local_index)
-                if mm_hash is None and len(indices) == 1 and len(params) == 1:
-                    mm_hash = next(iter(params))
-                if mm_hash is None:
-                    raise HTTPException(502, "Encoder metadata cannot be matched")
-                transfer_items[idx] = {
-                    "mm_hash": mm_hash,
-                    "transfer_id": item_transfer_ids[idx],
-                }
+                audio_in_video = (
+                    len(item_transfer_ids[idx]) == 2
+                    and len(params) == 2
+                    and {entry.get("modality") for entry in params.values()}
+                    == {
+                        "video",
+                        "audio",
+                    }
+                )
+                if audio_in_video:
+                    features = sorted(
+                        params.items(), key=lambda pair: pair[1]["modality"] != "video"
+                    )
+                    positions = [entry.get("item_indices") for _, entry in features]
+                    if positions not in ([[0], [1]], [[1], [0]]):
+                        raise HTTPException(502, "Invalid encoder audio/video indices")
+                else:
+                    matched = by_index.get(local_index)
+                    if matched is None:
+                        # Compatibility with encoders without position metadata.
+                        mm_hash = item_uuids.get(idx)
+                        if mm_hash in params:
+                            matched = (mm_hash, params[mm_hash])
+                        elif len(indices) == 1 and len(params) == 1:
+                            matched = next(iter(params.items()))
+                        else:
+                            raise HTTPException(
+                                502, "Encoder metadata cannot be matched"
+                            )
+                    features = [matched]
+                item_meta[idx] = []
+                for mm_hash, reported in features:
+                    feature_index = reported["item_indices"][0] if audio_in_video else 0
+                    # Push IDs are per occurrence; reports may be grouped by hash.
+                    transfer_id = item_transfer_ids[idx][feature_index]
+                    if consumer_zmq is None:
+                        transfer_id = reported.get("transfer_id") or transfer_id
+                    item_meta[idx].append(
+                        {
+                            "metadata": reported.get("metadata") or {},
+                            "modality": reported.get("modality")
+                            or EMBEDS_TYPES[mm_items[idx]["type"]].removesuffix(
+                                "_embeds"
+                            ),
+                            "mm_hash": mm_hash,
+                            "transfer_id": transfer_id,
+                        }
+                    )
+                # Whatever the encoder reported alongside `metadata` is the
+                # connector's own handle on the published embedding (for NIXL,
+                # peer_host/peer_port/size_bytes). The decoder's connector
+                # looks it up by mm_hash on the request, so carry it through.
+                for mm_hash, reported in features:
+                    # A duplicate item sent to another encoder can report the
+                    # same hash after that encoder evicted it; keep the
+                    # address of the encoder that still holds it.
+                    if "peer_host" in reported or "peer_host" not in ec_params.get(
+                        mm_hash, {}
+                    ):
+                        ec_params[mm_hash] = reported
+                if NO_REWRITE and consumer_zmq is not None:
+                    transfer_items[idx] = [
+                        {
+                            "mm_hash": feature["mm_hash"],
+                            "transfer_id": feature["transfer_id"],
+                        }
+                        for feature in item_meta[idx]
+                    ]
 
     if transfer_items:
-        ec_params["ec_items"] = [transfer_items[idx] for idx in sorted(transfer_items)]
+        ec_params["ec_items"] = [
+            feature for idx in sorted(transfer_items) for feature in transfer_items[idx]
+        ]
 
     logger.info(
         "[%s] All %d encoder requests completed successfully", req_id, len(groups)
     )
-    return {}, ec_params
+    return item_meta, ec_params
 
 
 async def maybe_prefill(
@@ -809,24 +1019,27 @@ async def prepare_for_decode(
     consumer_zmq: str | None,
     prefill_dp_rank: int | None = None,
     *,
-    initial_encode: tuple[tuple[dict[int, dict], dict[str, Any]], float] | None = None,
+    initial_encode: tuple[EncoderResult, float] | None = None,
 ) -> tuple[dict, float, float]:
-    """Encode and prefill, returning the body to send to decode.
+    """Encode, rewrite and prefill, returning the body to send to decode.
 
-    `req_data` is left untouched so retries use fresh transfer handles.
+    `req_data` is left untouched so a retry starts from the original media
+    rather than from a body whose images are already metadata references.
     """
     if initial_encode is None:
         _t0 = time.perf_counter()
-        _, ec_params = await fanout_encoder_primer(
+        item_meta, ec_params = await fanout_encoder_primer(
             req_data, e_urls, req_id, consumer_zmq
         )
         encode_s = time.perf_counter() - _t0
     else:
-        (_, ec_params), encode_s = initial_encode
+        (item_meta, ec_params), encode_s = initial_encode
     _t1 = time.perf_counter()
-    prepared = req_data
+    prepared = req_data if NO_REWRITE else rewrite_for_decode(req_data, item_meta)
     if ec_params:
-        # Keep this attempt's handles out of the body used by retries.
+        # A fresh body every time: `rewrite_for_decode` hands back `req_data`
+        # itself when it rewrote nothing, and this attempt's handles must not
+        # outlive it into a retry.
         handles = dict(prepared.get("ec_transfer_params") or {})
         handles.update(ec_params)
         prepared = {**prepared, "ec_transfer_params": handles}
@@ -890,7 +1103,7 @@ async def forward_non_stream(
                 logger.info(
                     "STAGE %s encode=%.1f rewrite=%.1f decode=%.1f total=%.1f "
                     "attempt=%d",
-                    "raw",
+                    "no-rewrite" if NO_REWRITE else "rewrite",
                     encode_s * 1e3,
                     rewrite_s * 1e3,
                     (_t3 - _t2) * 1e3,
@@ -979,7 +1192,7 @@ async def forward_stream(
     prefill_dp_rank: int | None = None,
     *,
     stack: AsyncExitStack,
-    initial_encode: tuple[tuple[dict[int, dict], dict[str, Any]], float] | None = None,
+    initial_encode: tuple[EncoderResult, float] | None = None,
 ) -> Response:
     try:
         for attempt in range(DECODE_RETRIES + 1):
@@ -1043,7 +1256,7 @@ async def forward_stream(
                 logger.info(
                     "STAGE %s encode=%.1f rewrite=%.2f decode_ttfb=%.1f "
                     "decode_total=%.1f attempt=%d",
-                    "raw",
+                    "no-rewrite" if NO_REWRITE else "rewrite",
                     encode_s * 1e3,
                     rewrite_s * 1e3,
                     ((first or end) - _t2) * 1e3,
@@ -1435,6 +1648,11 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
         ),
     )
     parser.add_argument(
+        "--no-rewrite",
+        action="store_true",
+        help="Forward images to the decoder unchanged (for stage-timing A/B).",
+    )
+    parser.add_argument(
         "--encode-servers-urls",
         default="",
         help='Comma-separated encode URLs ("http://e1:8001,http://e2:8001")',
@@ -1488,12 +1706,13 @@ def run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s: %(message)s"
     )
-    global app, DECODE_RETRIES
+    global app, DECODE_RETRIES, NO_REWRITE
     if args.fail_threshold < 1:
         parser.error("--fail-threshold must be at least 1")
     if args.log_requests:
         logging.getLogger().setLevel(logging.DEBUG)
         app.middleware("http")(log_requests)
+    NO_REWRITE = args.no_rewrite
     DECODE_RETRIES = max(0, args.decode_retries)
     if args.dynamic_registration:
         if not os.getenv("ADMIN_API_KEY"):

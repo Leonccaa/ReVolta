@@ -4,7 +4,7 @@ import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from tempfile import TemporaryDirectory
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import safetensors
 
@@ -15,14 +15,16 @@ from vllm.distributed.ec_transfer.ec_connector.base import (
     ECConnectorRole,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.protocol import (
+    EC_CONNECTOR_VERSION,
     compute_ec_compatibility_hash,
 )
 from vllm.distributed.ec_transfer.ec_connector.utils import (
+    PlaceholderMetadataResolver,
+    collect_ec_item_metadata,
     consumer_cannot_encode_locally,
 )
 from vllm.logger import init_logger
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.version import __version__ as VLLM_VERSION
 
 if TYPE_CHECKING:
     from vllm.v1.request import Request
@@ -62,8 +64,9 @@ class ECExampleConnector(ECConnectorBase):
         self._unavailable: set[str] = set()
         self._encoder_cache_query: Callable[[Request, int], int | None] | None = None
         self._requires_remote = consumer_cannot_encode_locally(vllm_config)
+        self._metadata_resolver = PlaceholderMetadataResolver(vllm_config.model_config)
         self._compat_hash = compute_ec_compatibility_hash(
-            VLLM_VERSION,
+            EC_CONNECTOR_VERSION,
             str(vllm_config.model_config.model),
             str(vllm_config.model_config.dtype),
             0,  # Shared files have no CPU cache block size.
@@ -165,7 +168,7 @@ class ECExampleConnector(ECConnectorBase):
         if stored_hash != self._compat_hash:
             logger.error(
                 "EC cache compatibility mismatch: producer hash=%s, consumer "
-                "hash=%s (fingerprints use vLLM version, model and dtype)",
+                "hash=%s (fingerprints use EC protocol version, model and dtype)",
                 stored_hash,
                 self._compat_hash,
             )
@@ -268,6 +271,26 @@ class ECExampleConnector(ECConnectorBase):
             meta.add_mm_data(MMMeta.make_meta(mm_hash, num_encoder_token))
         self._mm_datas_need_loads.clear()
         return meta
+
+    def request_finished(
+        self,
+        request: "Request",
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Report each item's cache key and grid so a consumer can skip the
+        image transform.
+
+        A consumer only needs the grid to size the prompt's placeholder range;
+        the embedding itself arrives through this connector. Reporting the grid
+        the producer actually computed keeps the two sides in agreement without
+        the caller re-deriving it from the raw media.
+        """
+        if not self.is_producer:
+            return False, None
+
+        items = collect_ec_item_metadata(request.mm_features, self._metadata_resolver)
+        if not items:
+            return False, None
+        return False, items
 
     # ==============================
     # Helper functions

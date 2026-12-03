@@ -19,6 +19,7 @@ from vllm.distributed.ec_transfer.ec_connector.example_connector import (
     ECExampleConnectorMetadata,
     MMMeta,
 )
+from vllm.distributed.ec_transfer.ec_connector.utils import collect_ec_item_metadata
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.v1.core.sched.output import SchedulerOutput
 
@@ -58,6 +59,28 @@ class MockRequest:
     def get_num_encoder_embeds(self, input_id: int) -> int:
         assert input_id < len(self._token_counts)
         return self._token_counts[input_id]
+
+
+def test_metadata_preserves_repeated_item_positions():
+    request = MockRequest("request", ["A", "B", "A"], [4, 4, 4])
+    resolver = Mock()
+    resolver.fields_for.return_value = {"image_grid_thw"}
+    for feature in request.mm_features:
+        feature.data = Mock()
+        feature.data.get_data.return_value = {"image_grid_thw": torch.tensor([1, 2, 2])}
+    items = collect_ec_item_metadata(request.mm_features, resolver)
+    assert items == {
+        "A": {
+            "modality": "image",
+            "metadata": {"image_grid_thw": [1, 2, 2]},
+            "item_indices": [0, 2],
+        },
+        "B": {
+            "modality": "image",
+            "metadata": {"image_grid_thw": [1, 2, 2]},
+            "item_indices": [1],
+        },
+    }
 
 
 @pytest.fixture
@@ -652,6 +675,37 @@ class TestFilenameGeneration:
         )
         loaded = safetensors.torch.load_file(ours._generate_filename_debug(mm_hash))
         assert torch.equal(loaded["ec_cache"], torch.ones(2, 4))
+
+    @pytest.mark.parametrize("same_protocol", [True, False])
+    def test_protocol_version_not_vllm_version_decides_interop(
+        self,
+        mock_vllm_config_producer,
+        mock_vllm_config_consumer,
+        monkeypatch,
+        same_protocol,
+    ):
+        """An encoder on another vLLM release serves the decoder when the EC
+        protocol version matches; another protocol version is not found."""
+        import vllm
+        import vllm.version
+        from vllm.distributed.ec_transfer.ec_connector import example_connector
+
+        version = example_connector.EC_CONNECTOR_VERSION
+        for module in (vllm, vllm.version):
+            monkeypatch.setattr(module, "__version__", "0.2.1")
+        if not same_protocol:
+            monkeypatch.setattr(example_connector, "EC_CONNECTOR_VERSION", version - 1)
+        encoder = ECExampleConnector(
+            vllm_config=mock_vllm_config_producer, role=ECConnectorRole.WORKER
+        )
+        for module in (vllm, vllm.version):
+            monkeypatch.setattr(module, "__version__", "0.2.2")
+        monkeypatch.setattr(example_connector, "EC_CONNECTOR_VERSION", version)
+        decoder = ECExampleConnector(
+            vllm_config=mock_vllm_config_consumer, role=ECConnectorRole.SCHEDULER
+        )
+        encoder.save_caches({"h": torch.ones(2, 4)}, "h")
+        assert decoder.has_cache_item("h") == same_protocol
 
     def test_generate_filename_consistency(self, mock_vllm_config_producer):
         """Test filename generation is consistent."""

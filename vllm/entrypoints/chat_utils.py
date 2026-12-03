@@ -60,7 +60,7 @@ from vllm.renderers.embed_utils import (
     safe_load_prompt_embeds_async,
 )
 from vllm.utils import random_uuid
-from vllm.utils.collection_utils import is_list_of
+from vllm.utils.collection_utils import is_list_of, is_list_of_numbers
 from vllm.utils.import_utils import LazyLoader
 
 if TYPE_CHECKING:
@@ -133,12 +133,15 @@ class ChatCompletionContentPartAudioParam(TypedDict, total=False):
     """The type of the content part."""
 
 
+MultiModalEmbedsPayload: TypeAlias = str | dict[str, str | list[int | float]]
+
+
 class ChatCompletionContentPartImageEmbedsParam(TypedDict, total=False):
-    image_embeds: str | dict[str, str] | None
+    image_embeds: MultiModalEmbedsPayload | None
     """
     The image embeddings. It can be either:
     - A single base64 string.
-    - A dictionary where each value is a base64 string.
+    - A dictionary of base64 tensors or numeric JSON metadata arrays.
     """
     type: Required[Literal["image_embeds"]]
     """The type of the content part."""
@@ -150,13 +153,29 @@ class ChatCompletionContentPartImageEmbedsParam(TypedDict, total=False):
 
 
 class ChatCompletionContentPartAudioEmbedsParam(TypedDict, total=False):
-    audio_embeds: str | dict[str, str] | None
+    audio_embeds: MultiModalEmbedsPayload | None
     """
     The audio embeddings. It can be either:
     - A single base64 string representing a serialized torch tensor.
-    - A dictionary where each value is a base64 string.
+    - A dictionary of base64 tensors or numeric JSON metadata arrays.
     """
     type: Required[Literal["audio_embeds"]]
+    """The type of the content part."""
+    uuid: str | None
+    """
+    User-provided UUID of a media. User must guarantee that it is properly
+    generated and unique for different medias.
+    """
+
+
+class ChatCompletionContentPartVideoEmbedsParam(TypedDict, total=False):
+    video_embeds: MultiModalEmbedsPayload | None
+    """
+    The video embeddings. It can be either:
+    - A single base64 string representing a serialized torch tensor.
+    - A dictionary of base64 tensors or numeric JSON metadata arrays.
+    """
+    type: Required[Literal["video_embeds"]]
     """The type of the content part."""
     uuid: str | None
     """
@@ -311,6 +330,7 @@ ChatCompletionContentPartParam: TypeAlias = (
     | CustomChatCompletionContentSimpleImageParam
     | ChatCompletionContentPartImageEmbedsParam
     | ChatCompletionContentPartAudioEmbedsParam
+    | ChatCompletionContentPartVideoEmbedsParam
     | ChatCompletionContentPartPromptEmbedsParam
     | CustomChatCompletionContentSimpleAudioParam
     | CustomChatCompletionContentSimpleVideoParam
@@ -402,6 +422,7 @@ ModalityStr = Literal[
     "video",
     "image_embeds",
     "audio_embeds",
+    "video_embeds",
     "vision_chunk",
     "prompt_embeds",
 ]
@@ -496,6 +517,18 @@ def _merge_embeds(
     return data_merged
 
 
+def _parse_metadata_array(key: str, value: list, metadata_fields: set[str]):
+    if key not in metadata_fields:
+        raise VLLMValidationError(f"JSON arrays are only supported for metadata: {key}")
+    if not is_list_of_numbers(value):
+        raise VLLMValidationError(f"Metadata {key} must be a finite numeric array.")
+    dtype = torch.float64 if any(isinstance(v, float) for v in value) else torch.int64
+    try:
+        return torch.tensor(value, dtype=dtype)
+    except (ValueError, TypeError, OverflowError, RuntimeError) as error:
+        raise VLLMValidationError(f"Invalid metadata array: {key}") from error
+
+
 def _get_embeds_data(
     modality: str,
     data_items: list[Any],
@@ -513,6 +546,18 @@ def _get_embeds_data(
         return _merge_embeds(dict_items, mm_processor)[embeds_key]
 
     if is_list_of(data_items, dict):
+        metadata_fields = mm_processor.info.data_parser.placeholder_metadata_fields(
+            modality
+        )
+        data_items = [
+            {
+                key: _parse_metadata_array(key, value, metadata_fields)
+                if isinstance(value, list)
+                else value
+                for key, value in item.items()
+            }
+            for item in data_items
+        ]
         return _merge_embeds(data_items, mm_processor)
 
     raise NotImplementedError(type(data_items))
@@ -723,6 +768,8 @@ def _resolve_items(
         raise ValueError("Mixing raw image and embedding inputs is not allowed")
     if "audio" in items_by_modality and "audio_embeds" in items_by_modality:
         raise ValueError("Mixing raw audio and embedding inputs is not allowed")
+    if "video" in items_by_modality and "video_embeds" in items_by_modality:
+        raise ValueError("Mixing raw video and embedding inputs is not allowed")
     # `prompt_embeds` bypasses HF MM processors. Every other modality requires one.
     processor_modalities = items_by_modality.keys() - {"prompt_embeds"}
     if processor_modalities and mm_processor is None:
@@ -757,6 +804,14 @@ def _resolve_items(
     if "video" in items_by_modality:
         mm_data["video"] = [data for data, uuid in items_by_modality["video"]]
         mm_uuids["video"] = [uuid for data, uuid in items_by_modality["video"]]
+    if "video_embeds" in items_by_modality:
+        assert mm_processor is not None
+        mm_data["video"] = _get_embeds_data(
+            "video",
+            [data for data, uuid in items_by_modality["video_embeds"]],
+            mm_processor,
+        )
+        mm_uuids["video"] = [uuid for data, uuid in items_by_modality["video_embeds"]]
     if "vision_chunk" in items_by_modality:
         assert mm_processor is not None
         # Process vision_chunk items - extract from (data, modality) tuples
@@ -870,7 +925,7 @@ class BaseMultiModalContentParser(ABC):
     @abstractmethod
     def parse_image_embeds(
         self,
-        image_embeds: str | dict[str, str] | None,
+        image_embeds: MultiModalEmbedsPayload | None,
         uuid: str | None = None,
     ) -> None:
         raise NotImplementedError
@@ -894,7 +949,7 @@ class BaseMultiModalContentParser(ABC):
     @abstractmethod
     def parse_audio_embeds(
         self,
-        audio_embeds: str | dict[str, str] | None,
+        audio_embeds: MultiModalEmbedsPayload | None,
         uuid: str | None = None,
     ) -> None:
         raise NotImplementedError
@@ -905,6 +960,14 @@ class BaseMultiModalContentParser(ABC):
 
     @abstractmethod
     def parse_video(self, video_url: str | None, uuid: str | None = None) -> None:
+        raise NotImplementedError
+
+    @abstractmethod
+    def parse_video_embeds(
+        self,
+        video_embeds: MultiModalEmbedsPayload | None,
+        uuid: str | None = None,
+    ) -> None:
         raise NotImplementedError
 
 
@@ -955,7 +1018,7 @@ class MultiModalContentParser(BaseMultiModalContentParser):
 
     def parse_image_embeds(
         self,
-        image_embeds: str | dict[str, str] | None,
+        image_embeds: MultiModalEmbedsPayload | None,
         uuid: str | None = None,
     ) -> None:
         mm_config = self.model_config.get_multimodal_config()
@@ -966,7 +1029,7 @@ class MultiModalContentParser(BaseMultiModalContentParser):
 
         if isinstance(image_embeds, dict):
             embeds = {
-                k: self._connector.fetch_image_embedding(v)
+                k: self._connector.fetch_image_embedding(v) if isinstance(v, str) else v
                 for k, v in image_embeds.items()
             }
             placeholder = self._tracker.add("image_embeds", (embeds, uuid))
@@ -982,7 +1045,7 @@ class MultiModalContentParser(BaseMultiModalContentParser):
 
     def parse_audio_embeds(
         self,
-        audio_embeds: str | dict[str, str] | None,
+        audio_embeds: MultiModalEmbedsPayload | None,
         uuid: str | None = None,
     ) -> None:
         mm_config = self.model_config.get_multimodal_config()
@@ -993,7 +1056,7 @@ class MultiModalContentParser(BaseMultiModalContentParser):
 
         if isinstance(audio_embeds, dict):
             embeds = {
-                k: self._connector.fetch_audio_embedding(v)
+                k: self._connector.fetch_audio_embedding(v) if isinstance(v, str) else v
                 for k, v in audio_embeds.items()
             }
             placeholder = self._tracker.add("audio_embeds", (embeds, uuid))
@@ -1004,6 +1067,31 @@ class MultiModalContentParser(BaseMultiModalContentParser):
             placeholder = self._tracker.add("audio_embeds", (None, uuid))
 
         self._add_placeholder("audio", placeholder)
+
+    def parse_video_embeds(
+        self,
+        video_embeds: MultiModalEmbedsPayload | None,
+        uuid: str | None = None,
+    ) -> None:
+        mm_config = self.model_config.get_multimodal_config()
+        if not mm_config.enable_mm_embeds:
+            raise ValueError(
+                "You must set `--enable-mm-embeds` to input `video_embeds`"
+            )
+
+        if isinstance(video_embeds, dict):
+            embeds = {
+                k: self._connector.fetch_video_embedding(v) if isinstance(v, str) else v
+                for k, v in video_embeds.items()
+            }
+            placeholder = self._tracker.add("video_embeds", (embeds, uuid))
+        elif isinstance(video_embeds, str):
+            embedding = self._connector.fetch_video_embedding(video_embeds)
+            placeholder = self._tracker.add("video_embeds", (embedding, uuid))
+        else:
+            placeholder = self._tracker.add("video_embeds", (None, uuid))
+
+        self._add_placeholder("video", placeholder)
 
     def parse_image_pil(
         self, image_pil: Image.Image | None, uuid: str | None = None
@@ -1116,7 +1204,7 @@ class AsyncMultiModalContentParser(BaseMultiModalContentParser):
 
     def parse_image_embeds(
         self,
-        image_embeds: str | dict[str, str] | None,
+        image_embeds: MultiModalEmbedsPayload | None,
         uuid: str | None = None,
     ) -> None:
         mm_config = self.model_config.get_multimodal_config()
@@ -1127,7 +1215,7 @@ class AsyncMultiModalContentParser(BaseMultiModalContentParser):
 
         if isinstance(image_embeds, dict):
             embeds = {
-                k: self._connector.fetch_image_embedding(v)
+                k: self._connector.fetch_image_embedding(v) if isinstance(v, str) else v
                 for k, v in image_embeds.items()
             }
         elif isinstance(image_embeds, str):
@@ -1142,7 +1230,7 @@ class AsyncMultiModalContentParser(BaseMultiModalContentParser):
 
     def parse_audio_embeds(
         self,
-        audio_embeds: str | dict[str, str] | None,
+        audio_embeds: MultiModalEmbedsPayload | None,
         uuid: str | None = None,
     ) -> None:
         mm_config = self.model_config.get_multimodal_config()
@@ -1153,7 +1241,7 @@ class AsyncMultiModalContentParser(BaseMultiModalContentParser):
 
         if isinstance(audio_embeds, dict):
             embeds = {
-                k: self._connector.fetch_audio_embedding(v)
+                k: self._connector.fetch_audio_embedding(v) if isinstance(v, str) else v
                 for k, v in audio_embeds.items()
             }
         elif isinstance(audio_embeds, str):
@@ -1165,6 +1253,32 @@ class AsyncMultiModalContentParser(BaseMultiModalContentParser):
             "audio_embeds", partial(self._item_with_uuid_async, embeds, uuid)
         )
         self._add_placeholder("audio", placeholder)
+
+    def parse_video_embeds(
+        self,
+        video_embeds: MultiModalEmbedsPayload | None,
+        uuid: str | None = None,
+    ) -> None:
+        mm_config = self.model_config.get_multimodal_config()
+        if not mm_config.enable_mm_embeds:
+            raise ValueError(
+                "You must set `--enable-mm-embeds` to input `video_embeds`"
+            )
+
+        if isinstance(video_embeds, dict):
+            embeds = {
+                k: self._connector.fetch_video_embedding(v) if isinstance(v, str) else v
+                for k, v in video_embeds.items()
+            }
+        elif isinstance(video_embeds, str):
+            embeds = self._connector.fetch_video_embedding(video_embeds)
+        else:
+            embeds = None
+
+        placeholder = self._tracker.add(
+            "video_embeds", partial(self._item_with_uuid_async, embeds, uuid)
+        )
+        self._add_placeholder("video", placeholder)
 
     def parse_image_pil(
         self,
@@ -1402,6 +1516,7 @@ def _get_full_multimodal_text_prompt(
 _TextParser = partial(cast, ChatCompletionContentPartTextParam)
 _ImageEmbedsParser = partial(cast, ChatCompletionContentPartImageEmbedsParam)
 _AudioEmbedsParser = partial(cast, ChatCompletionContentPartAudioEmbedsParam)
+_VideoEmbedsParser = partial(cast, ChatCompletionContentPartVideoEmbedsParam)
 _PromptEmbedsParser = partial(cast, ChatCompletionContentPartPromptEmbedsParam)
 _InputAudioParser = partial(cast, ChatCompletionContentPartInputAudioParam)
 _RefusalParser = partial(cast, ChatCompletionContentPartRefusalParam)
@@ -1413,7 +1528,9 @@ _AudioParser = TypeAdapter(ChatCompletionContentPartAudioParam).validate_python
 _VideoParser = TypeAdapter(ChatCompletionContentPartVideoParam).validate_python
 
 _ResponsesInputImageParser = TypeAdapter(ResponseInputImageParam).validate_python
-_ContentPart: TypeAlias = str | dict[str, str] | InputAudio | PILImage
+_ContentPart: TypeAlias = (
+    MultiModalEmbedsPayload | dict[str, str] | InputAudio | PILImage
+)
 
 # Define a mapping from part types to their corresponding parsing functions.
 MM_PARSER_MAP: dict[
@@ -1428,6 +1545,7 @@ MM_PARSER_MAP: dict[
     "image_url": lambda part: _ImageParser(part).get("image_url", {}).get("url", None),
     "image_embeds": lambda part: _ImageEmbedsParser(part).get("image_embeds", None),
     "audio_embeds": lambda part: _AudioEmbedsParser(part).get("audio_embeds", None),
+    "video_embeds": lambda part: _VideoEmbedsParser(part).get("video_embeds", None),
     "prompt_embeds": lambda part: _PromptEmbedsParser(part).get("data", None),
     "image_pil": lambda part: _PILImageParser(part).get("image_pil", None),
     "audio_url": lambda part: _AudioParser(part).get("audio_url", {}).get("url", None),
@@ -1507,6 +1625,13 @@ def _parse_chat_message_content_mm_part(
             )
             audio_embeds = audio_params.get("audio_embeds", None)
             return "audio_embeds", audio_embeds
+        if "video_embeds" in part:
+            # "video_embeds" could be None if UUID is provided.
+            video_embeds_params = cast(  # type: ignore[assignment]
+                ChatCompletionContentPartVideoEmbedsParam, part
+            )
+            video_embeds = video_embeds_params.get("video_embeds", None)
+            return "video_embeds", video_embeds
         if "prompt_embeds" in part:
             prompt_embeds_params = cast(  # type: ignore[assignment]
                 ChatCompletionContentPartPromptEmbedsParam, part
@@ -1669,13 +1794,23 @@ def _parse_chat_message_content_part(
         mm_parser.parse_image(str_content, uuid)
         modality = "image"
     elif part_type == "image_embeds":
-        content = cast(str | dict[str, str], content) if content is not None else None
+        content = (
+            cast(MultiModalEmbedsPayload, content) if content is not None else None
+        )
         mm_parser.parse_image_embeds(content, uuid)
         modality = "image"
     elif part_type == "audio_embeds":
-        content = cast(str | dict[str, str], content) if content is not None else None
+        content = (
+            cast(MultiModalEmbedsPayload, content) if content is not None else None
+        )
         mm_parser.parse_audio_embeds(content, uuid)
         modality = "audio"
+    elif part_type == "video_embeds":
+        content = (
+            cast(MultiModalEmbedsPayload, content) if content is not None else None
+        )
+        mm_parser.parse_video_embeds(content, uuid)
+        modality = "video"
     elif part_type == "prompt_embeds":
         if not content:
             raise ValueError(_PROMPT_EMBEDS_MISSING_DATA_ERROR)

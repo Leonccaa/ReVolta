@@ -10,6 +10,7 @@ import asyncio
 import importlib.util
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -89,6 +90,230 @@ class _EncoderSession:
         return _EncoderResponse(self._replies.pop(0))
 
 
+@pytest.mark.parametrize("second_type", ["image_url", "audio_url", "input_audio"])
+@pytest.mark.parametrize("transfer", ["example", "nixl", "mooncake"])
+def test_partial_audio_metadata_falls_back_with_all_transfers(
+    proxy, monkeypatch, second_type, transfer
+):
+    """Never mix metadata-only audio with raw media, or lose EC identities."""
+    import copy
+
+    seen = []
+    reported = {}
+
+    class Session:
+        def post(self, url, data=None, headers=None):
+            body = msgspec.json.decode(data)
+            seen.append(body)
+            item = body["messages"][0]["content"][0]
+            mm_hash = item.get("uuid", f"content-{len(seen)}") + "-processed"
+            entry: dict[str, Any] = {
+                "metadata": {"audio_feature_lengths": [100]} if len(seen) == 1 else {},
+                "item_indices": [0],
+            }
+            if transfer == "nixl":
+                entry.update(peer_host="encoder", peer_port=1234, size_bytes=4096)
+            reported[mm_hash] = entry
+            return _EncoderResponse({mm_hash: entry})
+
+    second = (
+        {"type": second_type, "input_audio": {"data": "large", "format": "wav"}}
+        if second_type == "input_audio"
+        else {"type": second_type, second_type: {"url": "large"}}
+    )
+    body = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "audio_url",
+                        "audio_url": {"url": "small"},
+                        "uuid": "user-audio",
+                    },
+                    second,
+                ],
+            }
+        ],
+        "mm_processor_kwargs": {"sampling_rate": 16000},
+    }
+    original = copy.deepcopy(body)
+    monkeypatch.setattr(proxy, "encode_session", Session())
+    monkeypatch.setattr(proxy, "NO_REWRITE", False)
+    consumer = "tcp://consumer:1" if transfer == "mooncake" else None
+    prepared, _, _ = asyncio.run(
+        proxy.prepare_for_decode(body, "r", ["http://encoder"], "", consumer)
+    )
+    assert body == original
+    assert prepared["mm_processor_kwargs"] == body["mm_processor_kwargs"]
+    content = prepared["messages"][0]["content"]
+    assert [item["type"] for item in content] == ["audio_url", second_type]
+    assert content[0]["uuid"] == "user-audio"
+    for item, encoded in zip(content, seen):
+        assert item == encoded["messages"][0]["content"][0]
+    params = prepared["ec_transfer_params"]
+    for mm_hash, entry in reported.items():
+        assert params[mm_hash] == entry
+    if transfer == "mooncake":
+        assert params["ec_items"] == [
+            {
+                "mm_hash": mm_hash,
+                "transfer_id": encoded["ec_transfer_params"]["ec_items"][0][
+                    "transfer_id"
+                ],
+            }
+            for mm_hash, encoded in zip(reported, seen)
+        ]
+
+
+@pytest.mark.parametrize("no_rewrite", [False, True])
+@pytest.mark.parametrize(
+    "batch_size, expected_sizes", [(0, [3, 3]), (1, [1] * 6), (2, [2, 2, 1, 1])]
+)
+def test_image_batches_preserve_item_identity(
+    proxy, monkeypatch, no_rewrite, batch_size, expected_sizes
+):
+    """Rehashed and repeated images retain metadata and per-occurrence transfers."""
+    seen = []
+
+    class Session:
+        def post(self, url, data=None, headers=None):
+            body = msgspec.json.decode(data)
+            seen.append((url, body))
+            params: dict[str, dict[str, Any]] = {}
+            for index, item in enumerate(body["messages"][0]["content"]):
+                image = item["image_url"]["url"]
+                entry = params.setdefault(
+                    image + "-processed",
+                    {
+                        "metadata": {"image_grid_thw": [1, 2, ord(image)]},
+                        "item_indices": [],
+                        "peer_port": 1234,
+                    },
+                )
+                entry["item_indices"].append(index)
+                # Mooncake aggregates by hash, retaining the last occurrence's ID.
+                entry["transfer_id"] = body["ec_transfer_params"]["ec_items"][index][
+                    "transfer_id"
+                ]
+            # Response ordering must not affect the image-to-metadata mapping.
+            return _EncoderResponse(dict(reversed(list(params.items()))))
+
+    monkeypatch.setattr(proxy, "encode_session", Session())
+    monkeypatch.setattr(proxy, "NO_REWRITE", no_rewrite)
+    monkeypatch.setattr(proxy, "ENCODER_MAX_BATCH_SIZE", batch_size)
+    monkeypatch.setattr(proxy, "encoder_rr_idx", 0)
+    images = ["A", "A", "C", "D", "A", "F"]
+    body = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": image}}
+                    for image in images
+                ],
+            }
+        ],
+        "mm_processor_kwargs": {"max_pixels": 262144},
+    }
+    meta, handles = asyncio.run(
+        proxy.fanout_encoder_primer(
+            body, ["http://e0", "http://e1"], "r", "tcp://consumer:1"
+        )
+    )
+    assert [len(b["messages"][0]["content"]) for _, b in seen] == expected_sizes
+    assert (
+        len(
+            {
+                x["transfer_id"]
+                for _, b in seen
+                for x in b["ec_transfer_params"]["ec_items"]
+            }
+        )
+        == 6
+    )
+    for url, batch in seen:
+        assert batch["mm_processor_kwargs"] == body["mm_processor_kwargs"]
+        for item in batch["messages"][0]["content"]:
+            assert item["image_url"]["url"] in (
+                {"A", "C"} if url.startswith("http://e0/") else {"A", "D", "F"}
+            )
+    assert [meta[i][0]["metadata"]["image_grid_thw"][-1] for i in range(6)] == list(
+        map(ord, images)
+    )
+    assert [meta[i][0]["mm_hash"] for i in range(6)] == [
+        x + "-processed" for x in images
+    ]
+    assert handles["A-processed"]["peer_port"] == 1234
+    assert "ec_transfer_params" not in body
+
+
+@pytest.mark.parametrize("consumer", [None, "tcp://consumer:1"])
+@pytest.mark.parametrize("has_indices", [False, True])
+@pytest.mark.parametrize("has_metadata", [False, True])
+def test_audio_in_video_accepts_single_video_feature(
+    proxy, monkeypatch, consumer, has_indices, has_metadata
+):
+    """A video-only encoder can ignore use_audio_in_video without breaking decode."""
+    seen = []
+    metadata = {"video_grid_thw": [1, 2, 4]} if has_metadata else {}
+    entry: dict[str, Any] = {"modality": "video", "metadata": metadata}
+    if has_indices:
+        entry["item_indices"] = [0]
+
+    class Session:
+        def post(self, url, data=None, headers=None):
+            seen.append(msgspec.json.decode(data))
+            return _EncoderResponse({"video-hash": entry})
+
+    monkeypatch.setattr(proxy, "encode_session", Session())
+    monkeypatch.setattr(proxy, "NO_REWRITE", False)
+    video = {"type": "video_url", "video_url": {"url": "video-only"}}
+    body = {
+        "messages": [{"role": "user", "content": [video]}],
+        "mm_processor_kwargs": {"use_audio_in_video": True},
+    }
+    prepared, _, _ = asyncio.run(
+        proxy.prepare_for_decode(body, "r", ["http://encoder"], "", consumer)
+    )
+    content = prepared["messages"][0]["content"]
+    expected = (
+        {"type": "video_embeds", "video_embeds": metadata, "uuid": "video-hash"}
+        if has_metadata
+        else video
+    )
+    assert content == [expected]
+    if consumer is not None:
+        assert prepared["ec_transfer_params"]["ec_items"] == [
+            {
+                "mm_hash": "video-hash",
+                "transfer_id": seen[0]["ec_transfer_params"]["ec_items"][0][
+                    "transfer_id"
+                ],
+            }
+        ]
+
+
+def test_batch_rejects_ambiguous_metadata(proxy, monkeypatch):
+    monkeypatch.setattr(
+        proxy,
+        "encode_session",
+        _EncoderSession([{"unknown": {"metadata": {"image_grid_thw": [1, 2, 2]}}}]),
+    )
+    body = {
+        "messages": [
+            {
+                "content": [
+                    {"type": "image_url", "image_url": {"url": image}}
+                    for image in ["A", "B"]
+                ]
+            }
+        ]
+    }
+    with pytest.raises(proxy.HTTPException, match="cannot be matched"):
+        asyncio.run(proxy.fanout_encoder_primer(body, ["http://e0"], "r"))
+
+
 def test_a_decode_retry_does_not_inherit_the_previous_handles(proxy, monkeypatch):
     """The retry loop re-enters `prepare_for_decode` with the same body.
 
@@ -132,6 +357,33 @@ def test_a_decode_retry_does_not_inherit_the_previous_handles(proxy, monkeypatch
     assert "ec_transfer_params" not in second
 
 
+def test_raw_media_keeps_encoder_transfer_identity(proxy, monkeypatch):
+    handle = {"metadata": {"image_grid_thw": [1, 2, 2]}}
+    monkeypatch.setattr(proxy, "NO_REWRITE", True)
+    monkeypatch.setattr(
+        proxy, "encode_session", _EncoderSession([{"encoded-hash": handle}])
+    )
+    body = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [{"type": "image_url", "image_url": {"url": "image"}}],
+            }
+        ]
+    }
+    prepared, _, _ = asyncio.run(
+        proxy.prepare_for_decode(
+            body, "request", ["http://encoder"], "", "tcp://consumer:1"
+        )
+    )
+    assert prepared["messages"] == body["messages"]
+    assert "ec_transfer_params" not in body
+    params = prepared["ec_transfer_params"]
+    assert params["encoded-hash"] == handle
+    assert params["ec_items"][0]["mm_hash"] == "encoded-hash"
+    assert params["ec_items"][0]["transfer_id"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("prefill", [False, True])
@@ -173,7 +425,8 @@ async def test_http_roundtrip_preserves_payload_and_response_bytes(
         if stage == "encode":
             params: dict[str, dict[str, Any]] = {}
             for index, item in enumerate(body["messages"][0]["content"]):
-                mm_hash = item["image_url"]["url"]
+                assert "uuid" not in item
+                mm_hash = "content-hash"
                 if body.get("mm_processor_kwargs"):
                     mm_hash += "-processed"
                 entry = params.setdefault(
@@ -305,11 +558,16 @@ async def test_http_roundtrip_preserves_payload_and_response_bytes(
         assert final[key] == body[key]
     content = final["messages"][0]["content"]
     assert content[0] == body["messages"][0]["content"][0]
-    assert content[1:] == [item, item]
-    mm_hash = item["image_url"]["url"]
+    mm_hash = "content-hash"
     if request_options:
         mm_hash += "-processed"
-    assert set(final["ec_transfer_params"]) == {mm_hash}
+    for reference in content[1:]:
+        assert reference == {
+            "type": "image_embeds",
+            "image_embeds": {"image_grid_thw": [1, 2, 2]},
+            "uuid": mm_hash,
+        }
+    assert set(final["ec_transfer_params"]) - {"ec_items"} == {mm_hash}
     assert final["ec_transfer_params"][mm_hash]["peer_port"] == 2
     if prefill:
         assert final["kv_transfer_params"] == {"remote_block_ids": [2]}
@@ -338,3 +596,163 @@ def test_pooled_connections_are_retired_before_the_server_closes_them(
         assert proxy.decode_session.connector._keepalive_timeout == pooled_for
     finally:
         asyncio.run(proxy.on_shutdown())
+
+
+@pytest.mark.parametrize(
+    "no_rewrite, transfer",
+    [
+        (False, None),
+        (True, None),
+        (False, "push"),
+        (True, "push"),
+        (False, "handle"),
+    ],
+)
+@pytest.mark.parametrize("has_metadata", [False, True])
+def test_video_audio_rewrite(proxy, monkeypatch, no_rewrite, transfer, has_metadata):
+    """One video publishes two features; forward both even on raw fallback."""
+    import copy
+
+    from vllm.distributed.ec_transfer.ec_connector.utils import collect_ec_item_metadata
+    from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
+
+    video = {"type": "video_url", "video_url": {"url": "video-with-audio"}}
+    images = [{"type": "image_url", "image_url": {"url": key}} for key in ("A", "B")]
+    body: dict[str, Any] = {
+        "messages": [{"content": [images[0], video, images[1]]}],
+        "mm_processor_kwargs": {"use_audio_in_video": True},
+    }
+    original = copy.deepcopy(body)
+    # Collector indices describe two processed features from one video item.
+    video_metadata = collect_ec_item_metadata(
+        [
+            MultiModalFeatureSpec(
+                data=None,
+                modality=key,
+                identifier=key,
+                mm_position=PlaceholderRange(offset=0, length=0),
+            )
+            for key in ("video", "audio")
+        ],
+        SimpleNamespace(fields_for=lambda _: set()),
+    )
+    if has_metadata:
+        video_metadata["video"]["metadata"] = {
+            "video_grid_thw": [4, 2, 2],
+            "second_per_grid_ts": [0.5],
+        }
+        video_metadata["audio"]["metadata"] = {"audio_feature_lengths": [100]}
+    if transfer == "handle":
+        video_metadata["audio"]["transfer_id"] = "reservation"
+    image_metadata = {
+        key: {"metadata": {"image_grid_thw": [1, 2, size]}, "item_indices": [i]}
+        for i, (key, size) in enumerate((("A", 2), ("B", 4)))
+    }
+    # Images form the first group, the singleton video the second.
+    monkeypatch.setattr(proxy, "ENCODER_MAX_BATCH_SIZE", 0)
+    monkeypatch.setattr(proxy, "NO_REWRITE", no_rewrite)
+    replies = _EncoderSession([image_metadata, video_metadata])
+    monkeypatch.setattr(proxy, "encode_session", replies)
+    consumer = "tcp://consumer:1" if transfer == "push" else None
+    preparation = proxy.prepare_for_decode(body, "r", ["http://e0"], "", consumer)
+    prepared, _, _ = asyncio.run(preparation)
+    assert body == original
+    assert prepared["mm_processor_kwargs"] == body["mm_processor_kwargs"]
+    final = prepared["messages"][0]["content"]
+    handles = prepared["ec_transfer_params"]
+    assert all(handles[key] == value for key, value in video_metadata.items())
+    if no_rewrite:
+        assert final == original["messages"][0]["content"]
+        if consumer is None:
+            assert "ec_items" not in handles
+        else:
+            assert {entry["mm_hash"] for entry in handles["ec_items"]} == {
+                "A",
+                "B",
+                "video",
+                "audio",
+            }
+    else:
+        # One reference carries one uuid, so a video whose audio is a second
+        # feature keeps the request raw, as the encoder got it.
+        assert final == original["messages"][0]["content"]
+        assert {entry["mm_hash"] for entry in handles["ec_items"]} == {
+            "A",
+            "B",
+            "video",
+            "audio",
+        }
+
+
+def _vid(url: str) -> dict[str, Any]:
+    return {"type": "video_url", "video_url": {"url": url}}
+
+
+def _img(url: str) -> dict[str, Any]:
+    return {"type": "image_url", "image_url": {"url": url}}
+
+
+class _FanoutSession:
+    """Record each encoder child body; reply with one entry per item."""
+
+    def __init__(self, seen: list):
+        self._seen = seen
+
+    def post(self, url, data=None, headers=None):
+        body = msgspec.json.decode(data)
+        self._seen.append((url, body))
+        params: dict[str, dict[str, Any]] = {}
+        for index, item in enumerate(body["messages"][0]["content"]):
+            media = item.get("video_url") or item.get("image_url") or {}
+            entry = params.setdefault(
+                media["url"],
+                {"metadata": {"video_grid_thw": [1, 2, 3]}, "item_indices": []},
+            )
+            entry["item_indices"].append(index)
+        return _EncoderResponse(params)
+
+
+@pytest.mark.parametrize("evicted_first", [False, True])
+def test_duplicate_item_keeps_the_address_an_encoder_still_holds(
+    proxy, monkeypatch, evicted_first
+):
+    """One image twice, on two NIXL encoders. The second evicts its copy
+    before its request finishes and reports no address; the decoder must
+    still be pointed at the first, which holds it."""
+    from tests.v1.ec_connector.unit.test_scheduler_nixl_producer import (
+        _N,
+        _Feature,
+        _Request,
+        _sched_gate_off,
+    )
+
+    reports = {}
+    for host, evict in (("e-hold", False), ("e-evict", True)):
+        scheduler = _sched_gate_off(monkeypatch)
+        scheduler._nixl_enabled = True
+        scheduler._peer_host, scheduler._peer_port = host, 5601
+        scheduler._cache.alloc("h", 2, (2, 32))
+        scheduler._cache.mark_ready("h")
+        if evict:
+            # Capacity pressure from other requests evicts the ready entry.
+            assert scheduler._cache.alloc("other", _N, (_N, 32)) is not None
+            assert scheduler._cache.get("h") is None
+        _, reports[f"http://{host}"] = scheduler.request_finished(
+            _Request([_Feature("h", length=2)])
+        )
+        scheduler.shutdown()
+    assert "peer_host" not in reports["http://e-evict"]["h"]
+
+    class Session:
+        def post(self, url, data=None, headers=None):
+            return _EncoderResponse(reports[url.removesuffix("/v1/chat/completions")])
+
+    urls = ["http://e-hold", "http://e-evict"]
+    if evicted_first:
+        urls.reverse()
+    monkeypatch.setattr(proxy, "encode_session", Session())
+    monkeypatch.setattr(proxy, "encoder_rr_idx", 0)
+    image = {"type": "image_url", "image_url": {"url": "same"}}
+    body = {"messages": [{"role": "user", "content": [image, image]}]}
+    prepared, _, _ = asyncio.run(proxy.prepare_for_decode(body, "r", urls, "", None))
+    assert prepared["ec_transfer_params"]["h"]["peer_host"] == "e-hold"

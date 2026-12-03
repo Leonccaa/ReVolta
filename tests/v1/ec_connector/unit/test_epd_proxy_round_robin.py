@@ -100,3 +100,100 @@ def test_mooncake_e_pd_routing_is_supported(proxy):
 def test_mooncake_independent_prefill_routing_fails_fast(proxy):
     with pytest.raises(ValueError, match=r"supports E\+PD only"):
         proxy.validate_ec_consumer_routing(["http://prefill"], ["tcp://decode:19019"])
+
+
+def test_decode_rewrite_preserves_engine_reported_ec_hash(proxy):
+    request = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [{"type": "image_url", "image_url": {"url": "image"}}],
+            }
+        ]
+    }
+
+    rewritten = proxy.rewrite_for_decode(
+        request,
+        {
+            0: [
+                {
+                    "mm_hash": "engine-derived-hash",
+                    "modality": "image",
+                    "transfer_id": "transfer",
+                    "metadata": {"image_grid_thw": [1, 2, 3]},
+                }
+            ]
+        },
+    )
+
+    assert rewritten["messages"][0]["content"][0]["uuid"] == "engine-derived-hash"
+    assert rewritten["messages"][0]["content"][0]["image_embeds"] == {
+        "image_grid_thw": [1, 2, 3]
+    }
+    assert rewritten["ec_transfer_params"]["ec_items"] == [
+        {"mm_hash": "engine-derived-hash", "transfer_id": "transfer"}
+    ]
+
+
+@pytest.mark.parametrize("caller_uuid", [None, "caller"])
+def test_decode_rewrite_keeps_the_encoder_key_on_raw_fallback(proxy, caller_uuid):
+    """An item the encoder reported no metadata for stays raw, exactly as the
+    encoder got it, so the decoder derives the key the encoder used."""
+    image = {"type": "image_url", "image_url": {"url": "image"}}
+    if caller_uuid:
+        image["uuid"] = caller_uuid
+    request = {"messages": [{"role": "user", "content": [image]}]}
+
+    for item_meta in ({}, {0: [{"mm_hash": "h", "modality": "image", "metadata": {}}]}):
+        rewritten = proxy.rewrite_for_decode(request, item_meta)
+        assert rewritten["messages"][0]["content"] == [image]
+
+
+def test_decode_rewrite_carries_video_timestamps(proxy):
+    """Qwen3-VL sizes a video prompt from the grid and the frame timestamps."""
+    video = {"type": "video_url", "video_url": {"url": "video"}}
+    request = {"messages": [{"role": "user", "content": [video]}]}
+    rewritten = proxy.rewrite_for_decode(
+        request,
+        {
+            0: [
+                {
+                    "mm_hash": "h",
+                    "modality": "video",
+                    "metadata": {
+                        "video_grid_thw": [2, 4, 6],
+                        "timestamps": [0.25, 1.75],
+                    },
+                }
+            ]
+        },
+    )
+    assert rewritten["messages"][0]["content"] == [
+        {
+            "type": "video_embeds",
+            "video_embeds": {"video_grid_thw": [2, 4, 6], "timestamps": [0.25, 1.75]},
+            "uuid": "h",
+        }
+    ]
+
+
+def test_decode_rewrite_keeps_a_modality_raw_when_one_item_lacks_metadata(proxy):
+    """The decoder rejects raw media and embeddings of one modality together."""
+    images = [{"type": "image_url", "image_url": {"url": url}} for url in "AB"]
+    video = {"type": "video_url", "video_url": {"url": "V"}}
+    request = {"messages": [{"role": "user", "content": [*images, video]}]}
+
+    def feature(modality, metadata):
+        return [{"mm_hash": "h", "modality": modality, "metadata": metadata}]
+
+    rewritten = proxy.rewrite_for_decode(
+        request,
+        {
+            0: feature("image", {"image_grid_thw": [1, 2, 2]}),
+            1: feature("image", {}),
+            2: feature("video", {"video_grid_thw": [2, 2, 2]}),
+        },
+    )
+    content = rewritten["messages"][0]["content"]
+    assert content[:2] == images
+    assert content[2]["type"] == "video_embeds"

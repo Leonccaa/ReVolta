@@ -14,9 +14,16 @@ It applies to Qwen3.8 Flash-Next and Hy4-flash. Text-only requests skip the enco
 
 1. The proxy receives the chat request and sends its images and videos to the encoder instance.
 2. The encoder instance computes the embeddings and stores them through an **EC connector**: a shared directory by default, or CPU memory with NIXL for GPU encoders on another host.
-3. The proxy sends the original request to the inference server, which loads the stored embeddings instead of running the vision encoder.
+3. The encoder reports, for each item, the few numbers that size its place in the prompt: the patch grid, and for a video also its frame timestamps.
+4. The proxy replaces each image and video with a reference that carries only these numbers and sends the request to the inference server. The inference server builds the prompt from them and loads the stored embeddings, so it neither receives nor decodes, resizes or runs the vision encoder on the media.
 
-Both instances must run the **same ReVolta version**, use the **same `--model` path string** and dtype, and apply the **same media processing options** (image size limit, video frames and so on). The version, path and dtype form a compatibility fingerprint (with NIXL also the size of each transfer block), and the inference server rejects embeddings with another one. The media options are not part of it: see [Known limits](#known-limits).
+When the encoder reports nothing for an item, the proxy sends the original media of that whole modality instead, exactly as the encoder received it, and the inference server derives the same embedding key from it. This happens when the encoder's NIXL entry was evicted before the request finished, or when a hit in an encoder's `--mm-processor-cache-type shm` cache leaves the item without its grid. `vllm epd-proxy --no-rewrite` always sends the original media; use it for troubleshooting and comparisons.
+
+The encoder keys each embedding by the media it loaded and the request's processing options, or by the `uuid` the client gives the item (combined with the request's processing options, if any), and the proxy passes that key on with the reference. The same media therefore reuses its stored embedding across requests, while new content behind a URL, or other options such as the number of video frames, gets its own.
+
+An encoder on an NVIDIA GPU can also run the image and video transform on the GPU with `--mm-processor-device cuda` (with `serve-epd`: in `--encoder-args`). The default, `auto`, does so only when the encoder also uses `--mm-tensor-ipc torch_shm`, and otherwise keeps the transform on the CPU. The inference server refuses the option, since it shares its GPU with the language model.
+
+Both instances must run releases with the **same EC protocol version**, use the **same `--model` path string** and dtype, and apply the **same media processing options** (image size limit, video frames and so on). The protocol version, path and dtype form a compatibility fingerprint (with NIXL also the size of each transfer block), and the inference server rejects embeddings with another one, failing each image or video request. The same ReVolta version on both is recommended; the inference server can also be upgraded alone, and both need upgrading together only when a release changes the protocol version. Unlike upstream vLLM, whose CPU connector fingerprint includes the full vLLM version, the fingerprint here leaves the release out. The media options are not part of the fingerprint: see [Known limits](#known-limits).
 
 The proxy does not pass the client's `Authorization` header to the instances. Start them without `--api-key` and without `VLLM_API_KEY` in their environment, and protect the proxy's port instead.
 
@@ -57,7 +64,7 @@ vllm serve-epd /data/revolta/views/target-512k --encoder-device cpu --dtype half
 
    Add `--video-pruning` if a Flash-Next encoder will run with `--video-pruning-rate` above 0; only the PyTorch backend supports that. Copy the directory to the encoder host and **serve it under the same path string** that the inference server uses as `--model` (here `/data/revolta/views/target-512k`), for example by mounting it at that path in a container.
 
-2. **Install on the encoder host.** On a host without an NVIDIA GPU, install `revolta-encoder`, the pure-Python package of the same release, at exactly the same version as `revolta` on the inference server. On Linux, install the CPU build of PyTorch first so that pip does not fetch the CUDA build:
+2. **Install on the encoder host.** On a host without an NVIDIA GPU, install `revolta-encoder`, the pure-Python package of the same release, preferably at the same version as `revolta` on the inference server (another release works if it has the same EC protocol version). On Linux, install the CPU build of PyTorch first so that pip does not fetch the CUDA build:
 
    ```bash
    pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu   # Linux only
@@ -175,7 +182,7 @@ Set the limit in the inference server's options, for example `--engine-args='--c
 
 ## Known limits
 
-- **Media options must match on both instances.** The embeddings are found by a key that includes the media and the request's own processing options, but not the server's defaults. `serve-epd` passes the inference server's options to the encoder. Instances started separately with different options: with the shared-directory connector, the inference server rejects an embedding whose row count does not match and fails that request with an error in its log; differences that keep the row count are not detected.
+- **Media options must match on both instances.** The embeddings are found by a key that includes the media and the request's own processing options, but not the server's defaults. `serve-epd` passes the inference server's options to the encoder. With metadata references the inference server sizes each item from the encoder's report. When the proxy sends the original media instead, instances started separately with different options can disagree: with the shared-directory connector, the inference server rejects an embedding whose row count does not match and fails that request with an error in its log; differences that keep the row count are not detected.
 - **The shared directory must be writable by both instances.** An instance that cannot write it stops when it has to create an entry there, for example when it looks up an embedding that is missing.
 - **libmtmd does not support `--video-pruning-rate` above 0** for Flash-Next; the encoder refuses to start with it.
 - **libmtmd works with the shared-directory connector only.** When it rejects an output (wrong token count, all zeros or non-finite values), it does not store it and the inference server fails that request; only the shared-directory connector ends such a request cleanly. Requests with the same embedding key keep failing until the encoder evicts the entry from its cache or restarts.

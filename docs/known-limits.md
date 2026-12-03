@@ -116,7 +116,7 @@ Release retrieval was tested at 211K tokens, and the production build retrieved 
 
 ### Multimodal input
 
-- On V100 with FlashAttention-V100, a launch without `--limit-mm-per-prompt` allows 1 image and no video per request; set the option and include `"video"`, as in the [reference launch](getting-started.md#4-launch). The model has no audio input.
+- A launch without `--limit-mm-per-prompt` allows 16 images and 1 video per request, as in the [reference launch](getting-started.md#4-launch). The model has no audio input.
 - Large images are resized to at most 1,048,576 pixels, so small text can become blurry; video sampling defaults to 16 frames. Limits, budgets and how to change them are in [Multimodal input limits](multimodal.md).
 
 ## See also

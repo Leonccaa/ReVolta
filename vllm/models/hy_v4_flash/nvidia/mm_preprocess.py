@@ -23,7 +23,6 @@ from vllm.multimodal.parse import (
 from vllm.multimodal.pixel_limits import (
     apply_default_max_pixels,
     max_image_tokens,
-    merge_mm_kwargs_with_size_aliases,
     resolve_default,
 )
 from vllm.multimodal.processing import (
@@ -84,8 +83,8 @@ class HYV4VLProcessingInfo(BaseProcessingInfo):
         self,
         mm_kwargs: Mapping[str, object],
     ) -> dict[str, Any]:
-        merged = merge_mm_kwargs_with_size_aliases(self, mm_kwargs)
-        operator = merge_mm_kwargs_with_size_aliases(self, {})
+        merged = super()._merge_and_resolve_mm_processor_kwargs(mm_kwargs)
+        operator = super()._merge_and_resolve_mm_processor_kwargs({})
         processor = self._processor
         for scope, component, default, label in (
             (

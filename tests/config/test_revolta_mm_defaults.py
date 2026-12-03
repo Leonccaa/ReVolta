@@ -14,6 +14,7 @@ from transformers import PreTrainedTokenizerFast
 
 from vllm import envs
 from vllm.config import SchedulerConfig
+from vllm.config import vllm as vllm_config
 from vllm.config.multimodal import MultiModalConfig
 from vllm.model_executor.models.qwen3_vl import (
     Qwen3VLDummyInputsBuilder,
@@ -24,6 +25,7 @@ from vllm.models.qwen4_exp.nvidia.model import Qwen4ExpProcessingInfo
 from vllm.multimodal import pixel_limits
 from vllm.multimodal.media import ImageMediaIO, VideoMediaIO
 from vllm.multimodal.processing import InputProcessingContext
+from vllm.platforms import current_platform
 from vllm.v1.core.encoder_cache_manager import compute_mm_encoder_budget
 
 
@@ -177,14 +179,15 @@ def test_operator_and_request_size(info_factory, kwargs, expected, grid):
             {"size": {"longest_edge": 2097152}},
             2097152,
         ),
-        # Within one source, the scoped size edge wins over the flat alias.
+        # As upstream, aliases are completed in the request only: within the
+        # operator kwargs the HF processor lets max_pixels win over size.
         (
             {
                 "max_pixels": 4194304,
                 "images_kwargs": {"size": {"longest_edge": 2097152}},
             },
             {},
-            2097152,
+            4194304,
         ),
         (
             {},
@@ -276,6 +279,9 @@ def _admitted(info, tokens):
         ({}, (80, 15960), [1, 998, 4]),
         ({"images_kwargs": {"do_resize": False}}, (64, 16384), [1, 1024, 4]),
         ({"images_kwargs": {"do_resize": False}}, (32, 32768), [1, 2048, 2]),
+        # Without resizing the HF processor neither scales nor checks the
+        # image, so anything the media loader accepts must be admitted.
+        ({"images_kwargs": {"do_resize": False}}, (4096, 4096), [1, 256, 256]),
     ],
 )
 def test_long_image_fits_startup_budget(info_factory, kwargs, size, grid):
@@ -352,9 +358,10 @@ def test_small_image_alignment_boundary(info_factory):
     "kwargs,tokens",
     [
         ({}, 1024),
-        ({"images_kwargs": {"do_resize": False}}, 1024),
+        # Without resizing, VLLM_MAX_IMAGE_PIXELS bounds the image instead.
+        ({"images_kwargs": {"do_resize": False}}, 16384),
         ({"max_pixels": 4194304}, 4096),
-        ({"images_kwargs": {"do_resize": False, "max_pixels": 4194304}}, 4096),
+        ({"images_kwargs": {"do_resize": False, "max_pixels": 4194304}}, 16384),
     ],
 )
 def test_startup_estimate_matches_dummy_image(info_factory, kwargs, tokens):
@@ -364,3 +371,46 @@ def test_startup_estimate_matches_dummy_image(info_factory, kwargs, tokens):
     size = info.get_image_size_with_most_features()
     grid = _grid(info, Image.new("RGB", tuple(size)))[0]
     assert grid[1] * grid[2] // 4 == tokens
+
+
+def _limit_config(architecture, limits):
+    mm_config = MultiModalConfig(limit_per_prompt=limits)
+    return SimpleNamespace(architectures=[architecture], multimodal_config=mm_config)
+
+
+@pytest.mark.parametrize(
+    "architecture",
+    ["Qwen4ExpForConditionalGeneration", "HYV4FlashVLForConditionalGeneration"],
+)
+@pytest.mark.parametrize(
+    "limits,expected,sources",
+    [
+        ({}, (16, 1), ("default", "default")),
+        ({"image": 4}, (4, 1), ("operator", "default")),
+        ({"video": 0}, (16, 0), ("default", "operator")),
+    ],
+)
+def test_default_mm_limits(monkeypatch, architecture, limits, expected, sources):
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    logs = []
+    monkeypatch.setattr(
+        vllm_config.logger, "info_once", lambda fmt, *args: logs.append(fmt % args)
+    )
+    model_config = _limit_config(architecture, limits)
+    vllm_config._apply_default_mm_limits(model_config)
+    mm_config = model_config.multimodal_config
+    assert (
+        mm_config.get_limit_per_prompt("image"),
+        mm_config.get_limit_per_prompt("video"),
+    ) == expected
+    assert logs == [
+        f"Multimodal limit image={expected[0]} source={sources[0]}",
+        f"Multimodal limit video={expected[1]} source={sources[1]}",
+    ]
+
+
+def test_other_models_keep_mm_limits(monkeypatch):
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    model_config = _limit_config("Qwen3VLForConditionalGeneration", {})
+    vllm_config._apply_default_mm_limits(model_config)
+    assert model_config.multimodal_config.limit_per_prompt == {}

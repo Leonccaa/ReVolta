@@ -42,7 +42,6 @@ vllm serve /data/revolta/models/hy4-flash-awq-g32 --served-model-name hy4-flash 
   --speculative-config '{"method":"dfly2","model":"/data/revolta/models/hy4-flash-dfly2-b6"}' \
   --kernel-config '{"long_context_kv":{"enabled":true,"host_store_gib":48,"prefill_gather":"passes","staged_writethrough":false}}' \
   --kv-transfer-config '{"kv_connector":"OffloadingConnector","kv_role":"kv_both","kv_connector_extra_config":{"cpu.draft_offload":"window"}}' \
-  --limit-mm-per-prompt '{"image":16,"video":1}' \
   --reasoning-parser hy_v4 --tool-call-parser hy_v4 --enable-auto-tool-choice
 ```
 
@@ -62,13 +61,13 @@ In a container, give `--shm-size` at least the Host KV pool plus some margin (64
 
 ### Image and video input
 
-The recommended command enables image and video input with up to 16 images and one video per request. The other limits are the [out-of-the-box defaults](multimodal.md#out-of-the-box-defaults): 1,048,576 pixels per image as on Qwen3.8 Flash-Next, 16 sampled video frames, and a video pixel budget of 12,582,912 pixels (about 12,288 visual tokens; one visual token covers about 1,024 pixels). The startup memory profile uses the same limits. Image and video tokens get 3D MRoPE positions in the language model, and DFly2 drafts with the same positions.
+The recommended command enables image and video input with the [out-of-the-box defaults](multimodal.md#defaults-and-overrides): up to 16 images and one video per request, 1,048,576 pixels per image as on Qwen3.8 Flash-Next, 16 sampled video frames, and a video pixel budget of 12,582,912 pixels (about 12,288 visual tokens; one visual token covers about 1,024 pixels). The startup memory profile uses the same limits. Image and video tokens get 3D MRoPE positions in the language model, and DFly2 drafts with the same positions.
 
-The image default was previously the checkpoint's 4,194,304 pixels. Small text in large images can now be blurrier; crop the relevant region, or restore the previous budget with `--mm-processor-kwargs '{"images_kwargs": {"max_pixels": 4194304}}'`. Earlier versions needed `--media-io-kwargs` and `--mm-processor-kwargs` for the video limits; they are now the defaults, and existing settings keep working.
+The image default was previously the checkpoint's 4,194,304 pixels. Small text in large images can now be blurrier; crop the relevant region, or restore the previous budget with `--mm-processor-kwargs '{"images_kwargs": {"max_pixels": 4194304}}'`. Earlier versions needed `--limit-mm-per-prompt '{"image":16,"video":1}'`, `--media-io-kwargs` and `--mm-processor-kwargs` for these limits; they are now the defaults, and existing settings keep working.
 
 Per-request `mm_processor_kwargs` are rejected unless the server is started with `--trust-request-mm-kwargs`, so clients cannot raise these limits. See [Multimodal input limits](multimodal.md).
 
-For text-only serving, replace the `--limit-mm-per-prompt` value with `'{"image":0,"video":0}'`. This added about 0.3 GiB of GPU KV budget per GPU (0.97 to 1.28 GiB on AWQ, measured with the previous 4,194,304-pixel image default), and short-request decode with the AWQ checkpoint was about 5% faster.
+For text-only serving, add `--limit-mm-per-prompt '{"image":0,"video":0}'`. This added about 0.3 GiB of GPU KV budget per GPU (0.97 to 1.28 GiB on AWQ, measured with the previous 4,194,304-pixel image default), and short-request decode with the AWQ checkpoint was about 5% faster.
 
 ## Measurements
 

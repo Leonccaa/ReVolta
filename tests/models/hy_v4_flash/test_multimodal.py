@@ -424,14 +424,15 @@ def test_request_processor_limits(mm_model_config, monkeypatch):
             {"max_pixels": 2**24},
             (2**24, 20, 2**24),
         ),
-        # Within one source, the nested size edge wins over the top-level alias.
+        # As upstream, HYV4 does not complete size aliases: within one source
+        # the processor lets max_pixels win over size.longest_edge.
         (
             {
                 "max_pixels": 4_194_304,
                 "images_kwargs": {"size": {"longest_edge": 2**21}},
             },
             {},
-            (2**21, 16, 4_194_304),
+            (4_194_304, 16, 4_194_304),
         ),
         (
             {},
@@ -439,7 +440,7 @@ def test_request_processor_limits(mm_model_config, monkeypatch):
                 "max_pixels": 4_194_304,
                 "images_kwargs": {"size": {"longest_edge": 2**21}},
             },
-            (2**21, 16, 4_194_304),
+            (4_194_304, 16, 4_194_304),
         ),
     ],
 )
@@ -478,6 +479,24 @@ def test_no_resize_long_image_fits_startup_budget(checkpoint_assets):
         * 16
         * int(bool(processor.info.get_hf_config().vision_config.cat_extra_token)),
     }
+
+
+def test_no_resize_keeps_image_max_pixels(checkpoint_assets):
+    # The HYV4 image processor still checks max_pixels without resizing, so a
+    # larger image needs an explicit max_pixels as well.
+    config = _config(checkpoint_assets, {"images_kwargs": {"do_resize": False}})
+    processor = MULTIMODAL_REGISTRY.create_processor(config)
+    image = Image.new("RGB", (2048, 2048))
+    with pytest.raises(ValueError) as error:
+        _apply(processor, "image", image, {})
+    assert "Image exceeds max_pixels with resizing disabled" in str(
+        error.value.__cause__
+    )
+    kwargs = {"images_kwargs": {"do_resize": False, "max_pixels": 4_194_304}}
+    processor = MULTIMODAL_REGISTRY.create_processor(_config(checkpoint_assets, kwargs))
+    grid, embeds = _apply(processor, "image", image, {})
+    assert grid == [1, 128, 128]
+    assert _admitted(processor.info, embeds)
 
 
 def test_min_pixels_and_do_resize_keep_default_budget(mm_model_config):

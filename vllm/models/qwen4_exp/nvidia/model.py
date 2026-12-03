@@ -93,7 +93,6 @@ from vllm.multimodal.parse import ImageSize
 from vllm.multimodal.pixel_limits import (
     apply_default_max_pixels,
     max_image_tokens,
-    merge_mm_kwargs_with_size_aliases,
 )
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.registry import cached_tokenizer_from_config
@@ -1647,10 +1646,10 @@ class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
         self,
         mm_kwargs: Mapping[str, object],
     ) -> dict[str, Any]:
-        merged = merge_mm_kwargs_with_size_aliases(self, mm_kwargs)
+        merged = super()._merge_and_resolve_mm_processor_kwargs(mm_kwargs)
         apply_default_max_pixels(
             merged,
-            merge_mm_kwargs_with_size_aliases(self, {}),
+            super()._merge_and_resolve_mm_processor_kwargs({}),
             "images_kwargs",
             self.get_hf_processor().image_processor.size,
             DEFAULT_IMAGE_MAX_PIXELS,
@@ -1662,12 +1661,19 @@ class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
         images = self._merge_and_resolve_mm_processor_kwargs({})["images_kwargs"]
         vision_config = self.get_hf_config().vision_config
         factor = vision_config.patch_size * vision_config.spatial_merge_size
-        do_resize = self.get_hf_processor().image_processor.do_resize
+        do_resize = images.get(
+            "do_resize", self.get_hf_processor().image_processor.do_resize
+        )
+        # Without resizing, the image processor neither scales nor checks the
+        # image, so only the media loader's limit bounds it.
+        max_pixels = (
+            images["size"]["longest_edge"] if do_resize else envs.VLLM_MAX_IMAGE_PIXELS
+        )
         return max_image_tokens(
-            max_pixels=images["size"]["longest_edge"],
+            max_pixels=max_pixels,
             min_pixels=images["size"]["shortest_edge"],
             factor=factor,
-            do_resize=images.get("do_resize", do_resize),
+            do_resize=do_resize,
             resize=image_smart_resize,
             count=lambda height, width: height * width // factor**2,
         )

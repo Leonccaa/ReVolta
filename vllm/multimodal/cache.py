@@ -684,9 +684,10 @@ class MultiModalReceiverCache(BaseMultiModalReceiverCache):
     - If the item is in the cache, replace the input with the cached item.
     - If the item is not in the cache, store that item (which includes tensor
       data) into the cache, and return the input.
-    - A payload with only placeholder metadata (an EC consumer's metadata-only
-      item) bypasses the cache: it must not replace, or later stand in for,
-      an item that the encoder can run on.
+    - A request with a payload of only placeholder metadata (an EC consumer's
+      metadata-only item) bypasses the cache as a whole, as the sender cache
+      does for any request with embedding inputs: inserting its raw items here
+      alone would evict entries the sender still counts on.
     """
 
     def __init__(self, model_config: "ModelConfig") -> None:
@@ -707,15 +708,12 @@ class MultiModalReceiverCache(BaseMultiModalReceiverCache):
         self,
         mm_features: list["MultiModalFeatureSpec"],
     ) -> list["MultiModalFeatureSpec"]:
-        if not self._accepts_metadata_only:
-            return super().get_and_update_features(mm_features)
-        cacheable = [
-            feature
+        if self._accepts_metadata_only and any(
+            feature.data is not None and not self._has_encoder_input(feature)
             for feature in mm_features
-            if feature.data is None or self._has_encoder_input(feature)
-        ]
-        super().get_and_update_features(cacheable)
-        return mm_features
+        ):
+            return mm_features
+        return super().get_and_update_features(mm_features)
 
     def _has_encoder_input(self, feature: "MultiModalFeatureSpec") -> bool:
         if self._metadata_resolver is None:

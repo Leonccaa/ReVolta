@@ -10,6 +10,7 @@ import torch
 from torch import nn
 
 from vllm.logger import init_logger
+from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 
 from .convert import prepare_gguf, processor_configs
@@ -75,7 +76,18 @@ class MtmdEncoder(nn.Module):
             for key, processor in (("image", image), ("video", video))
         }
         vocab, projector = prepare_gguf(model_dir, image, video)
-        self.context = MtmdContext(libraries, vocab, projector, width)
+        max_tokens = -1
+        if self.qwen:
+            processor = MULTIMODAL_REGISTRY.get_processing_info(
+                model
+            ).get_hf_processor()
+            max_pixels = max(
+                processor.image_processor.size["longest_edge"],
+                processor.video_processor.size["longest_edge"],
+            )
+            patch_area = (self.patch * self.merge) ** 2
+            max_tokens = (max_pixels + patch_area - 1) // patch_area
+        self.context = MtmdContext(libraries, vocab, projector, width, max_tokens)
 
     def close(self) -> None:
         self.context.close()
@@ -134,6 +146,7 @@ class MtmdEncoder(nn.Module):
                 try:
                     cache.encoder_outputs[mm_hash] = self.encode(feature)
                 except MediaEncodingError as exc:
+                    # The same media fails until encoder cache eviction or restart.
                     logger.error(
                         "mtmd encoder request %s mm_hash %s: %s",
                         request_id,

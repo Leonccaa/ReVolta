@@ -108,7 +108,7 @@ class MtmdLibrary:
         directory = package.lib_dir()
         metal = sys.platform == "darwin"
         suffix = ".1.dylib" if metal else ".so.1"
-        core = [f"lib{name}{suffix}" for name in ("mtmd", "llama", "ggml", "ggml-base")]
+        core = [f"lib{name}{suffix}" for name in ("mtmd", "llama", "ggml")]
         try:
             self.mtmd = ct.CDLL(str(directory / core[0]))
             self.llama = ct.CDLL(str(directory / core[1]))
@@ -164,7 +164,12 @@ class MtmdLibrary:
 
 class MtmdContext:
     def __init__(
-        self, libraries: MtmdLibrary, vocab: Path, projector: Path, width: int
+        self,
+        libraries: MtmdLibrary,
+        vocab: Path,
+        projector: Path,
+        width: int,
+        image_max_tokens: int = -1,
     ) -> None:
         self.lib = libraries.mtmd
         self.width = width
@@ -181,6 +186,7 @@ class MtmdContext:
             params.n_threads = torch.get_num_threads()
             params.print_timings = False
             params.warmup = False
+            params.image_max_tokens = image_max_tokens
             self.ctx = self.lib.mtmd_init_from_file(
                 os.fsencode(projector), model, params
             )

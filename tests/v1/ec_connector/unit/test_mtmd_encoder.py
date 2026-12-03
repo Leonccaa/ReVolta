@@ -27,6 +27,41 @@ from vllm.v1.worker.gpu import ec_connector
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 
 
+def test_mtmd_uses_server_image_budget(monkeypatch):
+    image = {"image_mean": [0.5] * 3, "image_std": [0.5] * 3}
+    monkeypatch.setattr(encoder, "MtmdLibrary", lambda: None)
+    monkeypatch.setattr(encoder, "processor_configs", lambda *args: (image, image))
+    monkeypatch.setattr(encoder, "prepare_gguf", lambda *args: (None, None))
+    processor = SimpleNamespace(
+        image_processor=SimpleNamespace(size={"longest_edge": 262144}),
+        video_processor=SimpleNamespace(size={"longest_edge": 65536}),
+    )
+    monkeypatch.setattr(
+        encoder.MULTIMODAL_REGISTRY,
+        "get_processing_info",
+        lambda model: SimpleNamespace(get_hf_processor=lambda: processor),
+    )
+    monkeypatch.setattr(
+        encoder, "MtmdContext", lambda *args: SimpleNamespace(max_tokens=args[-1])
+    )
+    vision = SimpleNamespace(
+        patch_size=16,
+        spatial_merge_size=2,
+        temporal_patch_size=2,
+        out_hidden_size=1,
+        deepstack_visual_indexes=[],
+    )
+    model = SimpleNamespace(
+        model="test",
+        architecture=encoder._QWEN,
+        hf_config=SimpleNamespace(vision_config=vision),
+        dtype=torch.float32,
+    )
+    instance = encoder.MtmdEncoder(SimpleNamespace(model_config=model))
+    assert instance.context.max_tokens == 256
+    assert instance.context.max_tokens != 64
+
+
 @pytest.mark.parametrize(
     ("failure", "message"),
     [

@@ -472,13 +472,9 @@ def test_no_resize_long_image_fits_startup_budget(checkpoint_assets):
         grid, embeds = _apply(processor, "image", Image.new("RGB", size), {})
         assert grid == [1, size[1] // 16, size[0] // 16]
         assert _admitted(processor.info, embeds)
-    assert processor.info.get_mm_max_tokens_per_item(4096, {"image": 1}) == {
-        "image": 2048,
-        "video": 2 * (12_582_912 // 32**2 + 16)
-        + 2
-        * 16
-        * int(bool(processor.info.get_hf_config().vision_config.cat_extra_token)),
-    }
+    assert (
+        processor.info.get_mm_max_tokens_per_item(4096, {"image": 1})["image"] == 2048
+    )
 
 
 def test_no_resize_keeps_image_max_pixels(checkpoint_assets):

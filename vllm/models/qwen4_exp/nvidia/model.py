@@ -9,9 +9,6 @@ from typing import Any
 
 import torch
 from torch import nn
-from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
-    smart_resize as image_smart_resize,
-)
 
 from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
@@ -90,10 +87,7 @@ from vllm.models.common.ops.sequence_parallel import (
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.multimodal.parse import ImageSize
-from vllm.multimodal.pixel_limits import (
-    apply_default_max_pixels,
-    max_image_tokens,
-)
+from vllm.multimodal.pixel_limits import apply_default_max_pixels
 from vllm.sequence import IntermediateTensors
 from vllm.tokenizers.registry import cached_tokenizer_from_config
 from vllm.transformers_utils.configs.qwen4_exp import (
@@ -1657,36 +1651,24 @@ class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
         )
         return merged
 
-    def _most_image_features(self) -> tuple[ImageSize, int]:
-        images = self._merge_and_resolve_mm_processor_kwargs({})["images_kwargs"]
-        vision_config = self.get_hf_config().vision_config
-        factor = vision_config.patch_size * vision_config.spatial_merge_size
-        do_resize = images.get(
-            "do_resize", self.get_hf_processor().image_processor.do_resize
-        )
-        # Without resizing, the image processor neither scales nor checks the
-        # image, so only the media loader's limit bounds it.
-        max_pixels = (
-            images["size"]["longest_edge"] if do_resize else envs.VLLM_MAX_IMAGE_PIXELS
-        )
-        return max_image_tokens(
-            max_pixels=max_pixels,
-            min_pixels=images["size"]["shortest_edge"],
-            factor=factor,
-            do_resize=do_resize,
-            resize=image_smart_resize,
-            count=lambda height, width: height * width // factor**2,
-        )
-
     def get_image_size_with_most_features(
         self, max_pixels: int | None = None
     ) -> ImageSize:
-        if max_pixels is not None:  # The video estimate passes its own budget.
-            return super().get_image_size_with_most_features(max_pixels)
-        return self._most_image_features()[0]
+        if max_pixels is None:
+            images = self._merge_and_resolve_mm_processor_kwargs({})["images_kwargs"]
+            if not images.get(
+                "do_resize", self.get_hf_processor().image_processor.do_resize
+            ):
+                # Without resizing, the image processor neither scales nor
+                # checks the image, so only the media loader's limit bounds it.
+                max_pixels = envs.VLLM_MAX_IMAGE_PIXELS
+        return super().get_image_size_with_most_features(max_pixels)
 
     def get_max_image_tokens(self) -> int:
-        return self._most_image_features()[1]
+        vision_config = self.get_hf_config().vision_config
+        factor = vision_config.patch_size * vision_config.spatial_merge_size
+        size = self.get_image_size_with_most_features()
+        return size.width * size.height // factor**2
 
 
 @MULTIMODAL_REGISTRY.register_processor(

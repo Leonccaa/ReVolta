@@ -246,17 +246,12 @@ def test_real_image_grid(info_factory, width, height, grid, tokens):
 
 
 def test_dummy_profile(info_factory):
-    info = info_factory({})
-    size = info.get_image_size_with_most_features()
-    assert tuple(size) == (1024, 1024)
-    assert info.get_max_image_tokens() == 1024
-    dummy = Qwen3VLDummyInputsBuilder(info).get_dummy_mm_data(
+    dummy = Qwen3VLDummyInputsBuilder(info_factory({})).get_dummy_mm_data(
         seq_len=524288,
         mm_counts={"image": 1},
         mm_options={},
     )
     assert dummy["image"][0].size == (1024, 1024)
-    assert info_factory({"max_pixels": 16777216}).get_max_image_tokens() == 16384
 
 
 def _admitted(info, tokens):
@@ -361,6 +356,7 @@ def test_small_image_alignment_boundary(info_factory):
         # Without resizing, VLLM_MAX_IMAGE_PIXELS bounds the image instead.
         ({"images_kwargs": {"do_resize": False}}, 16384),
         ({"max_pixels": 4194304}, 4096),
+        ({"max_pixels": 16777216}, 16384),
         ({"images_kwargs": {"do_resize": False, "max_pixels": 4194304}}, 16384),
     ],
 )

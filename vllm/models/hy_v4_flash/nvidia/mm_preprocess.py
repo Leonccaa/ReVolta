@@ -3,6 +3,7 @@
 # Copyright 2025 The HunYuan team.
 # Adapted from vLLM #68296 to this branch's processor API.
 
+import math
 from collections.abc import Mapping
 from dataclasses import replace
 from functools import cached_property, partial
@@ -20,11 +21,7 @@ from vllm.multimodal.parse import (
     MultiModalDataParser,
     VideoProcessorItems,
 )
-from vllm.multimodal.pixel_limits import (
-    apply_default_max_pixels,
-    max_image_tokens,
-    resolve_default,
-)
+from vllm.multimodal.pixel_limits import apply_default_max_pixels, resolve_default
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
     BaseMultiModalProcessor,
@@ -131,20 +128,57 @@ class HYV4VLProcessingInfo(BaseProcessingInfo):
         return HYV4VLDataParser(video_needs_metadata=True)
 
     def _most_image_features(self) -> tuple[ImageSize, int]:
+        """Return an input size with the most tokens for one image, and the count.
+
+        With resizing, the candidates are the aligned grids within the 200:1
+        input ratio, plus the narrowest inputs at that ratio, whose rounded
+        size can exceed it (80 x 15,960 resizes to 64 x 15,968). Without
+        resizing, ``max_pixels`` is the largest area the processor or the
+        media loader accepts, and any aligned size within it is taken as is.
+        """
         processor = self.get_hf_processor().image_processor
         images = self._merge_and_resolve_mm_processor_kwargs({})["images_kwargs"]
         config = self.get_hf_config().vision_config
         patch_size = processor.patch_size
-        return max_image_tokens(
-            max_pixels=images["max_pixels"],
-            min_pixels=images["min_pixels"],
-            factor=patch_size * processor.merge_size,
-            do_resize=images.get("do_resize", processor.do_resize),
-            resize=smart_resize,
-            count=lambda height, width: vision_token_count(
+        factor = patch_size * processor.merge_size
+        max_pixels = images["max_pixels"]
+        min_pixels = images["min_pixels"]
+        do_resize = images.get("do_resize", processor.do_resize)
+        cells = max(1, max_pixels // factor**2)
+        if do_resize:
+            candidates = []
+            for rows in range(1, math.isqrt(cells * 200) + 1):
+                cols = min(cells // rows, rows * 200)
+                if cols and rows <= cols * 200:
+                    candidates.append((rows * factor, cols * factor))
+            for width in range(1, math.isqrt(max_pixels // 200) + 2 * factor):
+                cols = max(1, round(width / factor))
+                candidates.append((200 * width, width))
+                candidates.append((min(200 * width, cells // cols * factor), width))
+            candidates += [(width, height) for height, width in candidates]
+        else:
+            candidates = [
+                (rows * factor, cells // rows * factor) for rows in range(1, cells + 1)
+            ]
+
+        def tokens(size: tuple[int, int]) -> int:
+            height, width = size
+            if min(height, width) <= 0:
+                return 0
+            if do_resize:
+                try:
+                    height, width = smart_resize(
+                        height, width, factor, min_pixels, max_pixels
+                    )
+                except ValueError:  # The processor rejects this input size.
+                    return 0
+            return vision_token_count(
                 (1, height // patch_size, width // patch_size), config, "image"
-            ),
-        )
+            )
+
+        # Prefer the most square input among equal counts.
+        height, width = max(candidates, key=lambda size: (tokens(size), -max(size)))
+        return ImageSize(width=width, height=height), tokens((height, width))
 
     def get_image_size_with_most_features(self):
         return self._most_image_features()[0]

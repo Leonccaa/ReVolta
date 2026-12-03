@@ -102,15 +102,8 @@ Other rules:
 
 The model's image processor resizes each image to at most **1,048,576 pixels (1024 × 1024 in area)**. Larger decoded images are resized, not rejected. HF's `smart_resize` keeps the aspect ratio and aligns both sides to multiples of 32 pixels, and the checkpoint's other preprocessing rules still apply; for example, 800 × 600 becomes 800 × 608. Near the limit, even a smaller image can change size because of the 32-pixel rounding: 977 × 1073 becomes 960 × 1056 under this budget, against 992 × 1088 under the checkpoint's own budget.
 
-Small text can become blurry when a large image is reduced. Crop the relevant region, or raise the budget when fine detail matters. To restore the checkpoint's 16,777,216-pixel budget:
+Small text can become blurry when a large image is reduced. Crop the relevant region, or raise the budget when fine detail matters. The default, how to change it and the startup log are described [above](#defaults-and-overrides).
 
-```bash
---mm-processor-kwargs '{"images_kwargs": {"size": {"longest_edge": 16777216, "shortest_edge": 65536}}}'
-```
-
-- An omitted or empty `--mm-processor-kwargs` selects the 1,048,576-pixel default. An explicit `max_pixels` or `size.longest_edge`, top-level or inside `images_kwargs`, replaces it; `min_pixels` and `do_resize` do not. With `do_resize: false` the budget no longer applies; see [Turning off resizing](#turning-off-resizing).
-- The startup log reports the effective budget and its source: `Qwen4Exp image max_pixels=<value> source=<default|operator|request>`.
-- The default changes only images. Top-level size settings also reach the video processor; use `images_kwargs` for an image-only change.
 - Memory profiling uses the same budget: at most 1,024 image tokens per image by default, against 16,384 with the checkpoint's budget. A smaller image budget does not by itself guarantee a larger KV cache; encoder and KV memory also depend on video input and the measured GPU allocations.
 
 ## Video frames

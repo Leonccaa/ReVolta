@@ -69,7 +69,7 @@ fetching and evicting the same encodings.
 
 Each CPU cache block holds one language-model input embedding vector. Entries
 use enough blocks for the encoder output width measured at startup, including
-DeepStack features. NIXL producers and consumers must both use EC protocol 3.
+DeepStack features.
 
 ## Known limitations
 

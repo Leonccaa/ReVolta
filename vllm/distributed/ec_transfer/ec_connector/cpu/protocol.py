@@ -23,8 +23,6 @@ import msgspec
 # encoder computing in F32 before casting to the declared dtype); the row
 # count; the row width or block layout; or the meaning of the placeholder
 # metadata and cache keys the encoder reports. Peers reject mismatches.
-# 4: encoders report placeholder metadata, and the decoder takes the reported
-# mm_hash of a metadata-only item as its cache key.
 EC_CONNECTOR_VERSION: int = 4
 
 

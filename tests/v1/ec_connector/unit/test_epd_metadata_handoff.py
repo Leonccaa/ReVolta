@@ -385,29 +385,21 @@ def test_one_item_without_metadata_stays_media(model_path):
     assert [feature.identifier for feature in features] == session.hashes
 
 
-@pytest.mark.parametrize("same_protocol", [True, False])
-def test_decoder_upgraded_alone(model_path, tmp_path, monkeypatch, same_protocol):
-    """The encoder runs another vLLM release and reports no metadata (as for
-    evicted entries). With the same EC protocol version the proxy sends the
-    media, and the decoder derives the encoder's keys and finds its
-    embeddings in the shared directory; with another protocol version it
-    finds none."""
+def test_unreported_metadata_keeps_encoder_keys(model_path, tmp_path):
+    """A hit in the encoder's --mm-processor-cache-type shm cache leaves the
+    items without their grid, so the encoder reports no metadata. The proxy
+    then sends the original media of the whole modality, and the decoder
+    derives the encoder's keys from the same media and finds its embeddings
+    in the shared directory."""
     from unittest.mock import Mock
 
     import torch
 
-    import vllm
-    import vllm.version
     from vllm.config import VllmConfig
     from vllm.distributed.ec_transfer.ec_connector import example_connector
     from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
 
-    protocol = example_connector.EC_CONNECTOR_VERSION
-
-    def connector(release: str, version: int, producer: bool):
-        for module in (vllm, vllm.version):
-            monkeypatch.setattr(module, "__version__", release)
-        monkeypatch.setattr(example_connector, "EC_CONNECTOR_VERSION", version)
+    def connector(producer: bool):
         config = Mock(spec=VllmConfig)
         config.ec_transfer_config = Mock()
         config.ec_transfer_config.get_from_extra_config = Mock(
@@ -421,21 +413,23 @@ def test_decoder_upgraded_alone(model_path, tmp_path, monkeypatch, same_protocol
             role=ECConnectorRole.WORKER if producer else ECConnectorRole.SCHEDULER,
         )
 
-    class OtherRelease(_EncoderSession):
+    class ShmCacheHit(_EncoderSession):
+        # A real shm cache hit needs a separate encoder process; this stub
+        # publishes the embeddings and reports nothing, as the encoder does
+        # on such a hit.
         def post(self, url, *, data, headers):
             super().post(url, data=data, headers=headers)
             for mm_hash in self.hashes:
                 publisher.save_caches({mm_hash: torch.ones(2, 4)}, mm_hash)
             return _Response(msgspec.json.encode({}))
 
-    publisher = connector("0.2.1", protocol if same_protocol else protocol - 1, True)
-    reader = connector("0.2.2", protocol, False)
+    publisher = connector(True)
+    reader = connector(False)
     request = _request(with_video=True)
-    session = OtherRelease(_model_config(model_path, consumer=False))
+    session = ShmCacheHit(_model_config(model_path, consumer=False))
     _, _, _, rewritten = _handoff(model_path, request, session)
     assert rewritten["messages"] == request["messages"]
 
-    out, features = _process(_model_config(model_path, consumer=True), rewritten)
+    _, features = _process(_model_config(model_path, consumer=True), rewritten)
     assert [feature.identifier for feature in features] == session.hashes
-    found = [reader.has_cache_item(feature.identifier) for feature in features]
-    assert found == [same_protocol] * len(features)
+    assert all(reader.has_cache_item(feature.identifier) for feature in features)

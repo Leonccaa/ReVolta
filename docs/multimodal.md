@@ -2,7 +2,35 @@
 
 <a id="defaults-and-overrides"></a><a id="allocation-boundaries"></a>
 
-This page lists the limits that apply to image and video input and how an operator changes them: how many items a request may contain, how large images are resized, how many video frames are sampled, and the per-request byte and pixel budgets. It applies to Qwen3.8 Flash-Next, which takes images and video but not audio.
+This page lists the limits that apply to image and video input and how an operator changes them: how many items a request may contain, how large images are resized, how many video frames are sampled, and the per-request byte and pixel budgets. It applies to Qwen3.8 Flash-Next and Hy4-flash, which take images and video but not audio. The sections after the defaults describe Qwen3.8 Flash-Next; the merge rules, request budgets and per-request override policy apply to both models.
+
+## Out-of-the-box defaults
+
+When neither the operator (`--mm-processor-kwargs`) nor a trusted request (`mm_processor_kwargs`) sets a limit, these defaults apply. The startup memory profile uses the same effective values as processing.
+
+| | Qwen3.8 Flash-Next | Hy4-flash |
+| --- | --- | --- |
+| Image pixel budget | 1,048,576 (1024 × 1024 in area) | 1,048,576 (1024 × 1024 in area) |
+| Sampled video frames | 16 (video loader) | 16 (video loader); the processor accepts up to 16 (`max_frames`) |
+| Video pixel budget, all frames together | From the checkpoint (not changed) | 12,582,912 (about 12,288 visual tokens) |
+| Startup log | `Qwen4Exp image max_pixels=... source=...` | `HYV4 image max_pixels=... source=...`, `HYV4 video max_pixels=... source=...`, `HYV4 video max_frames=... source=...` |
+
+The log `source` is `default`, `operator` or `request`. Only `max_pixels` or `size.longest_edge` replaces a pixel default; `min_pixels` and `do_resize` keep it. With `do_resize` false, Hy4-flash rejects input above the budget, while the Qwen3.8 Flash-Next processor keeps the input size and an image above the budget can be rejected at admission (see [Per-request overrides](#per-request-overrides)).
+
+On Hy4-flash, the video processor rejects a video with more frames than `max_frames`. If you raise the loader's frame count with `--media-io-kwargs '{"video": {"num_frames": N}}'`, raise the processor limit with it, for example `--mm-processor-kwargs '{"videos_kwargs": {"max_frames": N}}'`. To restore the Hy4-flash checkpoint limits:
+
+```bash
+--mm-processor-kwargs '{"images_kwargs": {"max_pixels": 4194304}, "videos_kwargs": {"max_frames": 2048, "max_pixels": 61440000}}'
+```
+
+## How settings are merged
+
+Operator and request `mm_processor_kwargs` are merged as in upstream vLLM ([#56372](https://github.com/vllm-project/vllm/pull/56372)):
+
+- Nested values merge field by field: a request that sets one field keeps the operator's other fields.
+- Each processor scope (`images_kwargs`, `videos_kwargs`) is merged separately. For a key in that scope the precedence is operator top-level < operator scoped < request top-level < request scoped.
+- A top-level key goes to every scope whose processor accepts it, so a top-level `max_pixels` changes both images and video. Use `images_kwargs` or `videos_kwargs` to change one of them.
+- `min_pixels` / `max_pixels` and `size.shortest_edge` / `size.longest_edge` are the same setting. Within one source, the scoped value wins even when the two use different names.
 
 ## Item counts per request
 
@@ -31,9 +59,9 @@ Small text can become blurry when a large image is reduced. Crop the relevant re
 --mm-processor-kwargs '{"images_kwargs": {"size": {"longest_edge": 16777216, "shortest_edge": 65536}}}'
 ```
 
-- An omitted or empty `--mm-processor-kwargs` selects the 1,048,576-pixel default. Explicit `size`, `max_pixels`, `min_pixels` or `do_resize` settings, including those inside `images_kwargs`, take precedence.
-- The startup log reports the effective budget and its source: `Qwen4Exp image max_pixels=<value> source=<default|operator|request> do_resize=<value>`.
-- The default changes only the image processor. Top-level size settings can also reach the video processor through HF's routing; use `images_kwargs` for an image-only change.
+- An omitted or empty `--mm-processor-kwargs` selects the 1,048,576-pixel default. An explicit `max_pixels` or `size.longest_edge`, top-level or inside `images_kwargs`, replaces it; `min_pixels` and `do_resize` do not.
+- The startup log reports the effective budget and its source: `Qwen4Exp image max_pixels=<value> source=<default|operator|request>`.
+- The default changes only images. Top-level size settings also reach the video processor; use `images_kwargs` for an image-only change.
 - Memory profiling uses the same budget: at most 1,024 image tokens per image by default, against 16,384 with the checkpoint's budget. A smaller image budget does not by itself guarantee a larger KV cache; encoder and KV memory also depend on video input and the measured GPU allocations.
 
 ## Video frames
@@ -66,6 +94,13 @@ These server environment variables bound the media in one request. Set a variabl
 ## Per-request overrides
 
 Requests that carry a non-empty `mm_processor_kwargs` or `media_io_kwargs` are rejected with HTTP 400 by default. Enable `--trust-request-mm-kwargs` only when all API clients are trusted. Omitted values, `null` and empty dictionaries are accepted. The server-level `--mm-processor-kwargs` and `--media-io-kwargs` remain operator settings. The same policy applies to the render, tokenize, pooling and `run-batch` frontends; the local Python `LLM` API keeps accepting caller-controlled overrides.
+
+Operator settings are part of the startup estimate; request settings are not. The operator's limits recompute the logical budgets for preprocessing and the encoder cache at startup. Only paths that support and enable vision memory profiling also reserve GPU memory from them (the Hy4-flash weights tensor-parallel path does not profile the vision encoder). Neither guarantees that serving never runs out of GPU memory. With `--trust-request-mm-kwargs`, a request can raise image or video size above the operator's limits:
+
+- An item larger than the encoder cache budget is rejected before scheduling, and only that request fails.
+- An item within that budget is not rejected by this check, even when it is far above the size estimated at startup. The vision encoder processes the whole item at once; if the GPU runs out of memory there, the engine can stop and fail the other requests on the same server.
+
+When you need larger images or videos, raise the limits with the server-level `--mm-processor-kwargs` instead of relying on per-request overrides.
 
 ## Image decoding
 

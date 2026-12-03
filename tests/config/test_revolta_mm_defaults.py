@@ -13,12 +13,18 @@ from tokenizers.models import WordLevel
 from transformers import PreTrainedTokenizerFast
 
 from vllm import envs
+from vllm.config import SchedulerConfig
 from vllm.config.multimodal import MultiModalConfig
-from vllm.model_executor.models.qwen3_vl import Qwen3VLDummyInputsBuilder
+from vllm.model_executor.models.qwen3_vl import (
+    Qwen3VLDummyInputsBuilder,
+    Qwen3VLMultiModalProcessor,
+)
 from vllm.models.qwen4_exp.config import Qwen4ExpConfig
 from vllm.models.qwen4_exp.nvidia.model import Qwen4ExpProcessingInfo
+from vllm.multimodal import pixel_limits
 from vllm.multimodal.media import ImageMediaIO, VideoMediaIO
 from vllm.multimodal.processing import InputProcessingContext
+from vllm.v1.core.encoder_cache_manager import compute_mm_encoder_budget
 
 
 @pytest.fixture
@@ -92,42 +98,113 @@ def test_modality_defaults():
     assert MultiModalConfig(language_model_only=True).get_limit_per_prompt("image") == 0
 
 
+def _process(info, image, request=None):
+    """Run the image through the model's real HF processor call."""
+    processor = Qwen3VLMultiModalProcessor(info, Qwen3VLDummyInputsBuilder(info))
+    return processor._call_hf_processor(
+        prompt="<|vision_start|><|image_pad|><|vision_end|>",
+        mm_data={"images": [image]},
+        mm_kwargs=request or {},
+        tok_kwargs={},
+    )
+
+
+def _grid(info, image, request=None):
+    return _process(info, image, request).image_grid_thw.tolist()
+
+
+def _max_pixels(info, request=None):
+    merged = info._merge_and_resolve_mm_processor_kwargs(request or {})
+    return merged["images_kwargs"]["size"]["longest_edge"]
+
+
 @pytest.mark.parametrize("kwargs", [None, {}, {"do_rescale": True}])
 def test_unset_image_size(info_factory, kwargs):
     info = info_factory(kwargs)
-    assert info.get_image_processor().size == {
+    merged = info._merge_and_resolve_mm_processor_kwargs({})
+    assert merged["images_kwargs"]["size"] == {
         "longest_edge": 1048576,
         "shortest_edge": 65536,
     }
+    assert _grid(info, Image.new("RGB", (2048, 2048))) == [[1, 64, 64]]
 
 
 @pytest.mark.parametrize(
-    "kwargs,expected",
+    "kwargs,expected,grid",
     [
-        ({"size": {"longest_edge": 4194304, "shortest_edge": 65536}}, 4194304),
-        ({"max_pixels": 4194304}, 4194304),
-        ({"min_pixels": 32768}, 16777216),
-        ({"size": {"longest_edge": 16777216, "shortest_edge": 65536}}, 16777216),
-        ({"do_resize": False}, 16777216),
         (
-            {
-                "images_kwargs": {
-                    "size": {"longest_edge": 4194304, "shortest_edge": 65536}
-                }
-            },
+            {"size": {"longest_edge": 4194304, "shortest_edge": 65536}},
             4194304,
+            [1, 128, 128],
         ),
+        ({"max_pixels": 4194304}, 4194304, [1, 128, 128]),
+        ({"images_kwargs": {"max_pixels": 4194304}}, 4194304, [1, 128, 128]),
+        (
+            {"images_kwargs": {"size": {"longest_edge": 4194304}}},
+            4194304,
+            [1, 128, 128],
+        ),
+        # min_pixels and do_resize do not lift the default budget.
+        ({"min_pixels": 32768}, 1048576, [1, 64, 64]),
+        ({"images_kwargs": {"size": {"shortest_edge": 32768}}}, 1048576, [1, 64, 64]),
+        # Without resizing, the HF processor keeps the input size.
+        ({"do_resize": False}, 1048576, [1, 128, 128]),
     ],
 )
-def test_operator_size_wins(info_factory, kwargs, expected):
-    info = info_factory(kwargs)
-    assert info.get_image_processor().size["longest_edge"] == expected
+def test_operator_and_request_size(info_factory, kwargs, expected, grid):
     image = Image.new("RGB", (2048, 2048))
-    result = info.ctx.call_hf_processor(
-        info.get_hf_processor(),
-        dict(text="<|image_pad|>", images=[image]),
-    )
-    assert result.image_grid_thw.tolist() == [[1, 128, 128]]
+    operator = info_factory(kwargs)
+    assert _max_pixels(operator) == expected
+    assert _grid(operator, image) == [grid]
+    request = info_factory({})
+    assert _max_pixels(request, kwargs) == expected
+    assert _grid(request, image, kwargs) == [grid]
+
+
+@pytest.mark.parametrize(
+    "operator,request_kwargs,expected",
+    [
+        # operator flat < operator scoped < request flat < request scoped
+        ({"max_pixels": 4194304}, {"images_kwargs": {"max_pixels": 2097152}}, 2097152),
+        (
+            {"max_pixels": 4194304},
+            {"images_kwargs": {"size": {"longest_edge": 2097152}}},
+            2097152,
+        ),
+        ({"images_kwargs": {"max_pixels": 4194304}}, {"max_pixels": 2097152}, 2097152),
+        (
+            {"images_kwargs": {"size": {"longest_edge": 4194304}}},
+            {"size": {"longest_edge": 2097152}},
+            2097152,
+        ),
+        # Within one source, the scoped size edge wins over the flat alias.
+        (
+            {
+                "max_pixels": 4194304,
+                "images_kwargs": {"size": {"longest_edge": 2097152}},
+            },
+            {},
+            2097152,
+        ),
+        (
+            {},
+            {
+                "max_pixels": 4194304,
+                "images_kwargs": {"size": {"longest_edge": 2097152}},
+            },
+            2097152,
+        ),
+        # A request min_pixels keeps the operator's max_pixels.
+        ({"images_kwargs": {"max_pixels": 4194304}}, {"min_pixels": 32768}, 4194304),
+    ],
+)
+def test_flat_and_scoped_precedence(info_factory, operator, request_kwargs, expected):
+    info = info_factory(operator)
+    assert _max_pixels(info, request_kwargs) == expected
+    side = 2048 if expected == 4194304 else 1448
+    grid = _grid(info, Image.new("RGB", (2048, 2048)), request_kwargs)[0]
+    assert grid[1] * grid[2] * 16**2 <= expected
+    assert grid[1] * 16 >= side - 32
 
 
 @pytest.mark.parametrize(
@@ -142,12 +219,11 @@ def test_operator_size_wins(info_factory, kwargs, expected):
 )
 def test_real_image_grid(info_factory, width, height, grid, tokens):
     info = info_factory({})
-    processor = info.get_hf_processor()
     # Nonuniform pixels also exercise the bitwise comparison below.
     image = Image.fromarray(
         np.random.default_rng(42).integers(0, 256, (height, width, 3), dtype=np.uint8)
     )
-    result = processor(text="<|image_pad|>", images=[image], return_tensors="pt")
+    result = _process(info, image)
     assert result.image_grid_thw.tolist() == [grid]
     assert result.pixel_values.shape == (tokens * 4, 1536)
     assert grid[1] * grid[2] * 16**2 <= 1048576
@@ -155,14 +231,13 @@ def test_real_image_grid(info_factory, width, height, grid, tokens):
         info.get_num_image_tokens(
             image_width=width,
             image_height=height,
-            image_processor=processor.image_processor,
+            image_processor=info.get_image_processor(),
             mm_kwargs={},
         )
         == tokens
     )
     if width * height <= 1048576:
-        old = info_factory({"max_pixels": 16777216}).get_hf_processor()
-        old_result = old(text="<|image_pad|>", images=[image], return_tensors="pt")
+        old_result = _process(info_factory({"max_pixels": 16777216}), image)
         assert torch.equal(result.pixel_values, old_result.pixel_values)
         assert torch.equal(result.input_ids, old_result.input_ids)
 
@@ -181,38 +256,50 @@ def test_dummy_profile(info_factory):
     assert info_factory({"max_pixels": 16777216}).get_max_image_tokens() == 16384
 
 
-def test_video_unchanged_and_cached_processor_isolation(info_factory):
+def _admitted(info, tokens):
+    # Image-only launch: the encoder cache is sized from the image estimate.
+    scheduler = SchedulerConfig(
+        max_num_batched_tokens=512,
+        max_num_seqs=8,
+        max_model_len=4096,
+        is_encoder_decoder=False,
+    )
+    limits = info.get_mm_max_tokens_per_item(4096, {"image": 1})
+    _, cache_size = compute_mm_encoder_budget(scheduler, {"image": limits["image"]})
+    return tokens <= cache_size
+
+
+@pytest.mark.parametrize(
+    "kwargs,size,grid",
+    [
+        # Rounding turns this 199.5:1 image into a 64 x 15,968 grid.
+        ({}, (80, 15960), [1, 998, 4]),
+        ({"images_kwargs": {"do_resize": False}}, (64, 16384), [1, 1024, 4]),
+        ({"images_kwargs": {"do_resize": False}}, (32, 32768), [1, 2048, 2]),
+    ],
+)
+def test_long_image_fits_startup_budget(info_factory, kwargs, size, grid):
+    info = info_factory(kwargs)
+    result = _grid(info, Image.new("RGB", size))
+    assert result == [grid]
+    assert _admitted(info, grid[1] * grid[2] // 4)
+
+
+def test_video_unchanged(info_factory):
     info = info_factory({})
     p = info.get_hf_processor()
-    raw = info.ctx.get_hf_processor(type(p), use_fast=True)
-    assert raw.image_processor.size["longest_edge"] == 16777216
-    assert p.video_processor is raw.video_processor
+    assert p.image_processor.size["longest_edge"] == 16777216
     assert p.video_processor.size == {"longest_edge": 25165824, "shortest_edge": 4096}
-    video = np.zeros((2, 1080, 1920, 3), dtype=np.uint8)
-    expected = raw.video_processor(
-        videos=[video], do_sample_frames=False, return_tensors="pt"
-    )
-    actual = p.video_processor(
-        videos=[video], do_sample_frames=False, return_tensors="pt"
-    )
-    assert torch.equal(actual.pixel_values_videos, expected.pixel_values_videos)
-    assert torch.equal(actual.video_grid_thw, expected.video_grid_thw)
+    assert "videos_kwargs" not in info._merge_and_resolve_mm_processor_kwargs({})
     assert info.get_max_video_tokens(524288, {"video": 1}) == 12288
 
 
-def test_request_override_is_still_possible_in_this_lane(info_factory):
+def test_request_override_does_not_leak(info_factory):
     info = info_factory({})
-    assert (
-        info.get_hf_processor(max_pixels=4194304).image_processor.size["longest_edge"]
-        == 4194304
-    )
-    result = info.ctx.call_hf_processor(
-        info.get_hf_processor(max_pixels=4194304),
-        dict(text="<|image_pad|>", images=[Image.new("RGB", (2048, 2048))]),
-        dict(max_pixels=4194304),
-    )
-    assert result.image_grid_thw.tolist() == [[1, 128, 128]]
-    assert info.get_image_processor().size["longest_edge"] == 1048576
+    image = Image.new("RGB", (2048, 2048))
+    assert _grid(info, image, {"max_pixels": 4194304}) == [[1, 128, 128]]
+    assert _grid(info, image) == [[1, 64, 64]]
+    assert _max_pixels(info) == 1048576
 
 
 def test_video_default_and_decode_limits():
@@ -223,43 +310,39 @@ def test_video_default_and_decode_limits():
 
 
 @pytest.mark.parametrize(
-    "kwargs,expected,source",
+    "kwargs,request_kwargs,expected,source",
     [
-        ({}, 1048576, "default"),
-        ({"max_pixels": 4194304}, 4194304, "operator"),
+        ({}, {}, 1048576, "default"),
+        ({"max_pixels": 4194304}, {}, 4194304, "operator"),
+        ({"max_pixels": 4194304}, {"max_pixels": 2097152}, 2097152, "request"),
     ],
 )
-def test_image_budget_log(info_factory, monkeypatch, kwargs, expected, source):
-    from vllm.models.qwen4_exp.nvidia import model
-
+def test_image_budget_log(
+    info_factory, monkeypatch, kwargs, request_kwargs, expected, source
+):
     logs = []
     monkeypatch.setattr(
-        model.logger, "info_once", lambda fmt, *args: logs.append(fmt % args)
+        pixel_limits.logger, "info_once", lambda fmt, *args: logs.append(fmt % args)
     )
-    info_factory(kwargs).get_hf_processor()
-    assert logs == [
-        f"Qwen4Exp image max_pixels={expected} source={source} do_resize=True"
-    ]
+    info_factory(kwargs)._merge_and_resolve_mm_processor_kwargs(request_kwargs)
+    assert logs == [f"Qwen4Exp image max_pixels={expected} source={source}"]
 
 
 def test_text_tokenization_unchanged(info_factory):
     info = info_factory({})
-    processor = info.get_hf_processor()
-    raw = info.ctx.get_hf_processor(type(processor), use_fast=True)
-    new = processor(text="example text", return_tensors="pt")
-    old = raw(text="example text", return_tensors="pt")
+    processor = Qwen3VLMultiModalProcessor(info, Qwen3VLDummyInputsBuilder(info))
+    new = processor._call_hf_processor(
+        prompt="example text", mm_data={}, mm_kwargs={}, tok_kwargs={}
+    )
+    old = info.get_hf_processor()(text="example text", return_tensors="pt")
     assert torch.equal(new.input_ids, old.input_ids)
 
 
 def test_small_image_alignment_boundary(info_factory):
     # HF alignment can cross the new area budget even for a smaller source.
     image = Image.new("RGB", (977, 1073))
-    new = info_factory({}).get_hf_processor()(
-        text="<|image_pad|>", images=[image], return_tensors="pt"
-    )
-    old = info_factory({"max_pixels": 16777216}).get_hf_processor()(
-        text="<|image_pad|>", images=[image], return_tensors="pt"
-    )
+    new = _grid(info_factory({}), image)
+    old = _grid(info_factory({"max_pixels": 16777216}), image)
     assert image.width * image.height <= 1048576
-    assert old.image_grid_thw.tolist() == [[1, 68, 62]]
-    assert new.image_grid_thw.tolist() == [[1, 66, 60]]
+    assert old == [[1, 68, 62]]
+    assert new == [[1, 66, 60]]

@@ -78,6 +78,7 @@ from vllm.multimodal.parse import (
     MultiModalDataItems,
     MultiModalDataParser,
 )
+from vllm.multimodal.pixel_limits import complete_size_aliases
 from vllm.multimodal.processing import (
     BaseDummyInputsBuilder,
     BaseMultiModalProcessor,
@@ -884,55 +885,8 @@ class Qwen2VLProcessingInfo(BaseProcessingInfo):
         ``images_kwargs`` / ``videos_kwargs`` mapping. Values are not propagated
         between these mappings.
         """
-
-        def add_missing_size_aliases(
-            kwargs: Mapping[str, object],
-        ) -> dict[str, object]:
-            """Add missing size aliases within a kwargs mapping."""
-            out_kwargs = dict(kwargs)
-            # Copy `size` separately because `out_kwargs` is a shallow copy and
-            # size edges may be added below.
-            raw_size = cast(
-                Mapping[str, object] | None,
-                out_kwargs.get("size"),
-            )
-            size_kwargs = {} if raw_size is None else dict(raw_size)
-
-            for edge_key, pixel_key in (
-                ("shortest_edge", "min_pixels"),
-                ("longest_edge", "max_pixels"),
-            ):
-                # Add the pixel alias from `size` when only the size edge is
-                # present.
-                if pixel_key not in out_kwargs:
-                    if edge_key in size_kwargs and size_kwargs[edge_key] is not None:
-                        out_kwargs[pixel_key] = size_kwargs[edge_key]
-                    continue
-
-                pixel_value = out_kwargs[pixel_key]
-                # HF treats `min_pixels` / `max_pixels` set to None as no size
-                # override, so do not propagate them to the equivalent size edge.
-                if pixel_value is None:
-                    continue
-
-                # Add the size edge when only the pixel alias is present.
-                if edge_key not in size_kwargs:
-                    size_kwargs[edge_key] = pixel_value
-                    out_kwargs["size"] = size_kwargs
-
-            return out_kwargs
-
-        prepared_mm_kwargs = add_missing_size_aliases(mm_kwargs)
-        # Complete aliases independently inside existing image/video kwargs;
-        # flat values are not copied into the nested mappings.
-        for nested_kwargs_key in ("images_kwargs", "videos_kwargs"):
-            nested_kwargs = prepared_mm_kwargs.get(nested_kwargs_key)
-            if isinstance(nested_kwargs, Mapping):
-                prepared_mm_kwargs[nested_kwargs_key] = add_missing_size_aliases(
-                    nested_kwargs
-                )
-
-        return prepared_mm_kwargs
+        # The implementation is shared with other Qwen-VL style processors.
+        return complete_size_aliases(mm_kwargs)
 
     def _merge_and_resolve_mm_processor_kwargs(
         self,

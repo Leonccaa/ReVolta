@@ -12,7 +12,7 @@ Terms used in the tables:
 
 <a id="settings-used-by-the-reference-deployment"></a>
 
-The engine turns on the ReVolta profile when all of these hold: every visible GPU is SM70 (V100), `--tensor-parallel-size 4`, the model has QSA selector metadata (Qwen3.8 Flash-Next) and `--dtype half`. The profile then sets tuned kernel switches and serving defaults for that server. A value you set yourself, as an environment variable or a launch option, always takes precedence.
+The engine turns on the ReVolta profile when all of these hold: every visible GPU is SM70 (V100), `--tensor-parallel-size 4`, the model has QSA selector metadata (Qwen3.8 Flash-Next or Hy4-flash) and `--dtype half`. Hy4-flash gets its own, smaller set of values; see [Hy4-flash](hy4-flash.md#default-configuration). The profile then sets tuned kernel switches and serving defaults for that server. A value you set yourself, as an environment variable or a launch option, always takes precedence.
 
 To check it, look for `ReVolta profile {"enabled": true, ...}` in the startup log. The line lists the audited settings with their values and sources (`profile`, `environment` or `upstream_default`); not every setting the profile applies is in that list.
 
@@ -122,7 +122,7 @@ All options in this section are deployment scope.
 
 | Value | Status | Storage format |
 | --- | --- | --- |
-| `auto` (default) | stable | Planar INT8 for the QSA target on SM70 (the reference setting). Planar E4M3 for an eligible QSA target on other CUDA devices. |
+| `auto` (default) | stable | Planar INT8 for the QSA target on SM70 (the reference setting). Planar E4M3 for an eligible QSA target on other CUDA devices. `int8_ds_mla` for Hy4-flash under the ReVolta profile (see [Hy4-flash](hy4-flash.md)). |
 | `int8`, `int8_per_token_head` | stable | Planar INT8 with round-to-nearest-even and dynamic FP32 scales per token and head. For the QSA target, both names select the same format. |
 | `fp8_per_token_head` | experimental | Planar E4M3FN with dynamic FP32 scales per token and head. No KV scale pack is needed. |
 | `fp8`, `fp8_e4m3` | stable, frozen | Scalar E4M3 with calibrated per-layer K/V scales. It still works and is functionally tested, but it is no longer optimized (#348). On SM70 with FlashAttention-V100, `fp8` resolves to `fp8_e4m3`. Setup: [Scalar E4M3 KV](checkpoints.md#scalar-e4m3-kv-frozen). |

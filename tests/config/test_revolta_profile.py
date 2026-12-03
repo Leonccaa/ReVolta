@@ -47,6 +47,14 @@ AWQ = {
     "VLLM_SM70_AWQ_TUNE_SMALL_SHAPES": "1",
     "VLLM_V2_CUDAGRAPH_MEM_MIB": "700",
 }
+# Hy4 AWQ and NVFP4 acceptance serving environment, independent of the
+# interconnect; the API server only.
+HY4 = {
+    "VLLM_SM70_QUANT_BACKEND": "turbomind",
+    "VLLM_V2_CUDAGRAPH_MEM_MIB": "384",
+    "OMP_NUM_THREADS": "4",
+    "TOKENIZERS_PARALLELISM": "false",
+}
 FP16 = (
     "VLLM_SM70_QWEN38_FP16_GEMV",
     "VLLM_SM70_QWEN38_FUSED_GDN_INPUT_FP16",
@@ -131,9 +139,10 @@ def test_defaults_by_format_and_interconnect(profile, quantization, mode):
     assert not any(name.startswith("PYTORCH_") for name in os.environ)
 
 
+@pytest.mark.parametrize("serving", [True, False])
 @pytest.mark.parametrize("quantization", ["awq", "modelopt_fp4"])
 @pytest.mark.parametrize("mode", ["pex_p2p", "nvlink", "no_p2p"])
-def test_hy4_only_gets_shared_profile_defaults(profile, quantization, mode):
+def test_hy4_only_gets_shared_profile_defaults(profile, quantization, mode, serving):
     from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
 
     config = model(quantization)
@@ -146,6 +155,7 @@ def test_hy4_only_gets_shared_profile_defaults(profile, quantization, mode):
         is_sm70=True,
         interconnect_mode=mode,
         speculative_method="dfly",
+        hybrid_serving=serving,
         kv_cache_dtype="int8",
     )
     applied = {
@@ -153,7 +163,63 @@ def test_hy4_only_gets_shared_profile_defaults(profile, quantization, mode):
         for k, v in os.environ.items()
         if k not in ("PYTEST_CURRENT_TEST", "VLLM_REVOLTA_PROFILE_PROVENANCE")
     }
-    assert applied == ({} if mode == "no_p2p" else {"VLLM_SM70_CAR_VMM_SAFE": "1"})
+    expected = dict(HY4) if serving else {}
+    if mode != "no_p2p":
+        expected["VLLM_SM70_CAR_VMM_SAFE"] = "1"
+    assert applied == expected
+    audit = json.loads(profile.profile_audit(enabled=True, quantization=quantization))
+    for name, value in expected.items():
+        assert audit["values"][name] == {"value": value, "source": "profile"}
+
+
+def hy4_model(quantization="awq"):
+    from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
+
+    config = model(quantization)
+    config.hf_text_config = HYV4FlashConfig()
+    return config
+
+
+@pytest.mark.parametrize("name", list(HY4))
+def test_hy4_explicit_override_survives(profile, monkeypatch, name):
+    monkeypatch.setenv(name, "7")
+    assert profile.apply_revolta_profile(
+        hy4_model(), 4, is_sm70=True, hybrid_serving=True
+    )
+    assert os.environ[name] == "7"
+    values = json.loads(profile.profile_audit(enabled=True, quantization="awq"))[
+        "values"
+    ]
+    assert values[name] == {"value": "7", "source": "environment"}
+    for other, value in HY4.items():
+        if other != name:
+            assert values[other] == {"value": value, "source": "profile"}
+
+
+@pytest.mark.parametrize(
+    ("quantization", "switch", "value", "backend", "capability"),
+    [
+        ("awq", "VLLM_SM70_AWQ_TURBOMIND", None, "turbomind", 70),
+        ("awq", "VLLM_SM70_AWQ_TURBOMIND", "0", None, 75),
+        ("modelopt_fp4", "VLLM_SM70_NVFP4_TURBOMIND", None, "turbomind", 70),
+        ("modelopt_fp4", "VLLM_SM70_NVFP4_TURBOMIND", "0", None, 75),
+    ],
+)
+def test_hy4_quant_switch_selects_backend(
+    profile, monkeypatch, quantization, switch, value, backend, capability
+):
+    from vllm.model_executor.layers.quantization.awq import AWQConfig
+    from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4Config
+
+    if value is not None:
+        monkeypatch.setenv(switch, value)
+    assert profile.apply_revolta_profile(
+        hy4_model(quantization), 4, is_sm70=True, hybrid_serving=True
+    )
+    assert os.environ.get("VLLM_SM70_QUANT_BACKEND") == backend
+    config = AWQConfig if quantization == "awq" else ModelOptNvFp4Config
+    # SM70 admission follows the effective TurboMind selection.
+    assert config.get_min_capability() == capability
 
 
 @pytest.mark.parametrize("name,value", list(COMMON.items()) + list(AWQ.items()))
@@ -241,7 +307,7 @@ def test_sources_after_upstream_auto_defaults(profile, monkeypatch):
         "value": "0",
         "source": "upstream_default",
     }
-    assert len(audit["values"]) == 50
+    assert len(audit["values"]) == 53
     assert audit["values"][FP16[0]]["source"] == "upstream_default"
     assert audit["values"]["NCCL_GRAPH_REGISTER"]["source"] == "upstream_default"
     assert audit["values"]["VLLM_SM70_AWQ_QWEN38_GROUPED_QPN_SPLIT"] == {
@@ -833,6 +899,41 @@ def test_hybrid_serving_preserves_disabled_prefill(
     assert config.cache_config.enable_prefix_caching is False
 
 
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("flags", "serving", "expected"),
+    [
+        # Expected: sequences, tokens, prefix cache.
+        ([], True, (8, 2048, True)),
+        (
+            # Explicit values equal to the upstream server defaults.
+            ["--max-num-seqs", "512", "--max-num-batched-tokens", "8192"],
+            True,
+            (512, 8192, True),
+        ),
+        ([], False, (1024, 16384, False)),
+    ],
+)
+def test_engineargs_hy4_serving_defaults(
+    profile, monkeypatch, tmp_path, flags, serving, expected
+):
+    from vllm.engine import arg_utils
+    from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
+
+    args, context = hybrid_serving_args(
+        profile, monkeypatch, tmp_path, None, flags, {}, serving=serving
+    )
+    args.create_model_config().hf_text_config = HYV4FlashConfig()
+    monkeypatch.setattr(arg_utils, "VllmConfig", SimpleNamespace)
+    config = args.create_engine_config(usage_context=context)
+    scheduler = config.scheduler_config
+    assert (
+        scheduler.max_num_seqs,
+        scheduler.max_num_batched_tokens,
+        config.cache_config.enable_prefix_caching,
+    ) == expected
+
+
 @pytest.fixture
 def sm70_serving_resolution(monkeypatch):
     from vllm.config import VllmConfig
@@ -1098,6 +1199,117 @@ def test_hybrid_serving_allocator_with_connector(
     ) == expected
 
 
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("connector", "serving", "expected"),
+    [
+        (None, True, ("expandable_segments:True",) * 2),
+        ("OffloadingConnector", True, ("expandable_segments:True",) * 2),
+        (None, False, (None, None)),
+    ],
+)
+def test_hy4_serving_allocator(
+    profile,
+    monkeypatch,
+    tmp_path,
+    sm70_serving_resolution,
+    connector,
+    serving,
+    expected,
+):
+    from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
+
+    flags: list[str] = []
+    if connector:
+        config = {"kv_connector": connector, "kv_role": "kv_both"}
+        flags.extend(("--kv-transfer-config", json.dumps(config)))
+    args, context = hybrid_serving_args(
+        profile, monkeypatch, tmp_path, None, flags, {}, serving=serving
+    )
+    args.create_model_config().hf_text_config = HYV4FlashConfig()
+    vllm_config = args.create_engine_config(usage_context=context)
+    # Offline use keeps the process environment through both profile calls.
+    assert {name: os.environ.get(name) for name in HY4} == (
+        HY4 if serving else dict.fromkeys(HY4)
+    )
+    if connector:
+        # The recommended Host KV connector keeps the hybrid KV cache manager.
+        assert vllm_config.scheduler_config.disable_hybrid_kv_cache_manager is False
+    assert (
+        os.environ.get("PYTORCH_ALLOC_CONF"),
+        os.environ.get("PYTORCH_CUDA_ALLOC_CONF"),
+    ) == expected
+    if expected[1] is not None:
+        from vllm import revolta_profile
+
+        # The allocator default is written by the installed module.
+        assert os.environ["NCCL_GRAPH_REGISTER"] == "0"
+        assert revolta_profile.value_source("PYTORCH_CUDA_ALLOC_CONF") == "profile"
+
+
+def hy4_kv_config(
+    profile, monkeypatch, tmp_path, kv_flags, *, active=True, hy4=True, quant=None
+):
+    from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
+
+    args, context = hybrid_serving_args(
+        profile,
+        monkeypatch,
+        tmp_path,
+        None,
+        kv_flags,
+        {},
+        active=active,
+        serving=False,
+    )
+    target = args.create_model_config()
+    if hy4:
+        target.hf_text_config = HYV4FlashConfig()
+    if quant is not None:
+        target.hf_config.quantization_config = quant
+    return args.create_engine_config(usage_context=context)
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("kv_flags", "expected"),
+    [
+        ([], "int8_ds_mla"),
+        (["--kv-cache-dtype", "auto"], "int8_ds_mla"),
+        (["--kv-cache-dtype", "float16"], "float16"),
+        (["--kv-cache-dtype", "fp8_ds_mla"], "fp8_ds_mla"),
+        (["--kv-cache-dtype", "int8_ds_mla"], "int8_ds_mla"),
+    ],
+)
+def test_hy4_profile_auto_kv_cache_dtype(
+    profile, monkeypatch, tmp_path, sm70_serving_resolution, kv_flags, expected
+):
+    # Offline use: the KV format follows the profile, not the API server.
+    config = hy4_kv_config(profile, monkeypatch, tmp_path, kv_flags)
+    assert config.cache_config.cache_dtype == expected
+    assert config.cache_config.cache_dtype_from_checkpoint is False
+
+
+@pytest.mark.skip_global_cleanup
+def test_hy4_profile_checkpoint_kv_directive_defaults_to_int8(
+    profile, monkeypatch, tmp_path, sm70_serving_resolution
+):
+    # SM70 ignores the checkpoint's FP8 KV directive; the Hy4 default applies.
+    quant = {"quant_method": "modelopt", "kv_cache_quant_algo": "FP8"}
+    config = hy4_kv_config(profile, monkeypatch, tmp_path, [], quant=quant)
+    assert config.cache_config.cache_dtype == "int8_ds_mla"
+    assert config.cache_config.cache_dtype_from_checkpoint is False
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(("active", "hy4"), [(False, True), (True, False)])
+def test_auto_kv_cache_dtype_outside_hy4_profile(
+    profile, monkeypatch, tmp_path, sm70_serving_resolution, active, hy4
+):
+    config = hy4_kv_config(profile, monkeypatch, tmp_path, [], active=active, hy4=hy4)
+    assert config.cache_config.cache_dtype == "auto"
+
+
 @pytest.mark.parametrize(
     ("quantization", "method", "source", "overrides", "expected"),
     [
@@ -1288,7 +1500,7 @@ def test_frontend_interconnect_mode_and_audit(
     # policy must not read "pex_p2p" while the workers log nvlink.
     assert audit["interconnect_mode"] == logged
     assert audit["interconnect_policy"] == ("auto" if requested is None else requested)
-    assert len(audit["values"]) == 50
+    assert len(audit["values"]) == 53
 
 
 def _applied_profile(profile, monkeypatch, requested, disabled):

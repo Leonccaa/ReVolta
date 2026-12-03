@@ -2112,11 +2112,13 @@ class EngineArgs:
             is_hy4_flash,
         )
 
+        api_server = getattr(usage_context, "name", None) == "OPENAI_API_SERVER"
         hybrid_serving = (
-            getattr(usage_context, "name", None) == "OPENAI_API_SERVER"
+            api_server
             and model_config.is_hybrid
             and model_config.runner_type == "generate"
         )
+        hy4_serving = api_server and is_hy4_flash(model_config)
         # The profile controls whether the 1Cat MTP defaults apply.
         revolta_profile_enabled = apply_revolta_profile(
             model_config,
@@ -2126,7 +2128,8 @@ class EngineArgs:
                 disable_custom_all_reduce=self.disable_custom_all_reduce
             ),
             speculative_method=(self.speculative_config or {}).get("method"),
-            hybrid_serving=hybrid_serving,
+            # Hy4 serving environment defaults use the serving-only path.
+            hybrid_serving=hybrid_serving or hy4_serving,
             allow_shared_expert_overlap=not (
                 self.enable_expert_parallel or self.enable_dbo
             ),
@@ -2136,7 +2139,8 @@ class EngineArgs:
         )
         qwen_qsa_profile = revolta_profile_enabled and not is_hy4_flash(model_config)
         revolta_hybrid_serving = qwen_qsa_profile and hybrid_serving
-        if revolta_hybrid_serving:
+        revolta_hy4_serving = revolta_profile_enabled and hy4_serving
+        if revolta_hybrid_serving or revolta_hy4_serving:
             if self.enable_prefix_caching is None:
                 self.enable_prefix_caching = True
             if self.max_num_seqs is None:
@@ -2145,7 +2149,7 @@ class EngineArgs:
                 self.max_num_batched_tokens is None
                 and self.enable_chunked_prefill is not False
             ):
-                self.max_num_batched_tokens = 8192
+                self.max_num_batched_tokens = 8192 if revolta_hybrid_serving else 2048
         self._set_default_chunked_prefill_and_prefix_caching_args(model_config)
         self._set_default_reasoning_config_args()
         sliding_window: int | None = None
@@ -2706,6 +2710,7 @@ class EngineArgs:
             optimization_level=self.optimization_level,
             performance_mode=self.performance_mode,
             revolta_hybrid_serving=revolta_hybrid_serving,
+            revolta_hy4_serving=revolta_hy4_serving,
             weight_transfer_config=self.weight_transfer_config,
             shutdown_timeout=self.shutdown_timeout,
             shutdown_reap_timeout=self.shutdown_reap_timeout,

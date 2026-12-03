@@ -7,7 +7,7 @@ import msgspec
 import pytest
 from fastapi.testclient import TestClient
 
-from examples.disaggregated.disaggregated_encoder import disagg_epd_proxy as proxy
+from vllm.entrypoints.epd import disagg_epd_proxy as proxy
 
 pytestmark = pytest.mark.cpu_test
 
@@ -20,12 +20,18 @@ class EncoderResponse:
             {"ec_transfer_params": {"image": {"peer_port": 1234}}}
         )
 
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        return False
+
 
 class EncoderSession:
     def __init__(self):
         self.requests = []
 
-    async def post(self, url, *, data, headers):
+    def post(self, url, *, data, headers):
         self.requests.append((url, msgspec.json.decode(data)))
         return EncoderResponse()
 
@@ -91,7 +97,7 @@ def test_images_batch_per_encoder_and_keep_ec_handles(monkeypatch):
         def __init__(self):
             self.requests = []
 
-        async def post(self, url, *, data, headers):
+        def post(self, url, *, data, headers):
             body = msgspec.json.decode(data)
             self.requests.append((url, body))
             params = {
@@ -99,9 +105,7 @@ def test_images_batch_per_encoder_and_keep_ec_handles(monkeypatch):
                 for item in body["messages"][0]["content"]
             }
 
-            class Response:
-                status = 200
-
+            class Response(EncoderResponse):
                 async def read(self):
                     return msgspec.json.encode({"ec_transfer_params": params})
 

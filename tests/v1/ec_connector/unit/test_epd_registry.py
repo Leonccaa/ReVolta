@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 import pytest
 
-from examples.disaggregated.disaggregated_encoder.disagg_epd_proxy import (
+from vllm.entrypoints.epd.disagg_epd_proxy import (
     InstanceRecord,
     InstanceRegistry,
     InstanceRole,
@@ -35,7 +35,7 @@ async def _probe_round(registry, healthy: set[str], now: float = 0.0):
     with (
         patch.object(InstanceRegistry, "_probe", fake_probe),
         patch(
-            "examples.disaggregated.disaggregated_encoder.disagg_epd_proxy.time.monotonic",
+            "vllm.entrypoints.epd.disagg_epd_proxy.time.monotonic",
             return_value=now,
         ),
     ):

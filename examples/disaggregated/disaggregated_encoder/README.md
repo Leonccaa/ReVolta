@@ -1,5 +1,7 @@
 # Encoder disaggregation proxy
 
+When and how to run a separate encoder, its backends and its speed on CPUs and Macs: [Separate vision encoder](../../../docs/encoder-disaggregation.md).
+
 The proxy supports static encoder and inference URLs, or launcher-managed
 registration. Image items assigned to the same encoder are sent together;
 audio and video items are sent individually. Original media is forwarded to

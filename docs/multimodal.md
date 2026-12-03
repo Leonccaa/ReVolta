@@ -111,5 +111,6 @@ the encoder evicts it from its cache or the encoder is restarted.
 ## See also
 
 - [Getting started](getting-started.md): the reference multimodal launch options
+- [Separate vision encoder](encoder-disaggregation.md): running the encoder as its own instance, on the GPU host, its CPU or another machine
 - [Multimodal launch options](configuration.md#multimodal-input)
 - [Support and known limits](known-limits.md#multimodal-input)

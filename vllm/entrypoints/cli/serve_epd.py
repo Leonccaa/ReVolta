@@ -27,7 +27,6 @@ _MEDIA_OPTIONS = {
     "hf-config-path",
     "hf-overrides",
     "interleave-mm-strings",
-    "io-processor-plugin",
     "language-model-only",
     "limit-mm-per-prompt",
     "media-io-kwargs",
@@ -43,44 +42,50 @@ _MEDIA_OPTIONS = {
     "trust-request-mm-kwargs",
     "video-pruning-rate",
 }
-_BOOL_OPTIONS = {
-    "enable-mm-embeds",
-    "interleave-mm-strings",
-    "language-model-only",
-    "skip-tokenizer-init",
-    "trust-remote-code",
-    "trust-request-mm-kwargs",
-}
-_LIST_OPTIONS = {"allowed-media-domains", "served-model-name"}
 
 
-def _split_options(args: list[str]) -> list[tuple[str | None, list[str]]]:
+def _serve_parser():
+    from vllm.entrypoints.cli.serve import ServeSubcommand
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    parser = FlexibleArgumentParser()
+    return ServeSubcommand().subparser_init(parser.add_subparsers())
+
+
+def _split_options(args: list[str], parser) -> list[tuple[str | None, list[str]]]:
     groups: list[tuple[str | None, list[str]]] = []
     i = 0
     while i < len(args):
         token = args[i]
-        option = token.split("=", 1)[0].split(".", 1)[0]
-        name = option.removeprefix("--").replace("_", "-")
-        if name.startswith("no-") and name[3:] in _BOOL_OPTIONS:
-            name = name[3:]
-        if not token.startswith("--") or name not in _MEDIA_OPTIONS | {"model"}:
+        key, equal, value = token.partition("=")
+        option, dot, suffix = key.partition(".")
+        if not option.startswith("--"):
             groups.append((None, [token]))
             i += 1
             continue
+        match = parser._parse_optional(option.replace("_", "-"))
+        action = match[0] if match else None
+        name = action.dest.replace("_", "-") if action else None
+        if action is None or name not in _MEDIA_OPTIONS | {"model"}:
+            groups.append((None, [token]))
+            i += 1
+            continue
+        canonical = match[1] + dot + suffix + equal + value
         start = i
         i += 1
-        if "=" not in token and name not in _BOOL_OPTIONS and i < len(args):
+        if not equal and action.nargs != 0 and i < len(args):
             i += 1
-            if name in _LIST_OPTIONS:
+            if action.nargs in ("+", "*"):
                 while i < len(args) and not args[i].startswith("-"):
                     i += 1
-        groups.append((name, args[start:i]))
+        groups.append((name, [canonical, *args[start + 1 : i]]))
     return groups
 
 
 def _backend_args(encoder_args: str, engine_args: str) -> tuple[list[str], list[str]]:
-    engine = _split_options(shlex.split(engine_args))
-    encoder = _split_options(shlex.split(encoder_args))
+    parser = _serve_parser()
+    engine = _split_options(shlex.split(engine_args), parser)
+    encoder = _split_options(shlex.split(encoder_args), parser)
     shared = {name for name, _ in engine if name in _MEDIA_OPTIONS}
     conflicts = {name for name, _ in encoder if name in shared}
     if conflicts:

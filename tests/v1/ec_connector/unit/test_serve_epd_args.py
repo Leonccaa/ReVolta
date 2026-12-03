@@ -4,7 +4,6 @@
 
 import argparse
 import json
-import logging
 import shlex
 
 from vllm.entrypoints.cli.serve_epd import _backend_args
@@ -23,7 +22,7 @@ def parser():
     return result
 
 
-def test_engine_media_options_override_encoder_and_warn(caplog):
+def test_engine_media_options_override_encoder_and_warn(capfd):
     encoder = (
         "--mm_processor_kwargs.min_pixels=64 --revision old "
         "--no-trust-remote-code --model other --dtype float"
@@ -35,8 +34,9 @@ def test_engine_media_options_override_encoder_and_warn(caplog):
         "--limit-mm-per-prompt '{\"image\": 2}' --model ignored "
         "--mm-processor-cache-gb 2"
     )
-    with caplog.at_level(logging.WARNING):
-        encoder_tokens, engine_tokens = _backend_args(encoder, engine)
+    encoder_tokens, engine_tokens = _backend_args(encoder, engine)
+    output = capfd.readouterr()
+    warning = output.out + output.err
     assert "--model" not in encoder_tokens and "--model" not in engine_tokens
     assert "--mm-processor-cache-gb" not in encoder_tokens
     assert "--mm-processor-cache-gb" in engine_tokens
@@ -50,17 +50,16 @@ def test_engine_media_options_override_encoder_and_warn(caplog):
     assert parsed.served_model_name == ["alias1", "alias2"]
     assert parsed.allowed_media_domains == ["example.org", "example.com"]
     assert parsed.dtype == "half"
-    assert any("--mm-processor-kwargs" in record.message for record in caplog.records)
-    assert any("--trust-remote-code" in record.message for record in caplog.records)
-    assert any("--revision" in record.message for record in caplog.records)
+    assert "--mm-processor-kwargs" in warning
+    assert "--trust-remote-code" in warning
+    assert "--revision" in warning
 
 
-def test_preserves_distinct_encoder_options_without_warning(caplog):
-    with caplog.at_level(logging.WARNING):
-        encoder, engine = _backend_args(
-            "--mm-processor-cache-gb 1 --max-num-seqs 2",
-            "--media-io-kwargs.video.num_frames 16 --dtype float",
-        )
+def test_preserves_distinct_encoder_options_without_warning(capfd):
+    encoder, engine = _backend_args(
+        "--mm-processor-cache-gb 1 --max-num-seqs 2",
+        "--media-io-kwargs.video.num_frames 16 --dtype float",
+    )
     assert encoder == [
         "--mm-processor-cache-gb",
         "1",
@@ -70,7 +69,8 @@ def test_preserves_distinct_encoder_options_without_warning(caplog):
         "16",
     ]
     assert engine[-2:] == ["--dtype", "float"]
-    assert not caplog.records
+    output = capfd.readouterr()
+    assert "Encoder arguments overridden" not in output.out + output.err
 
 
 def test_forwards_media_and_model_configuration_options():
@@ -89,8 +89,6 @@ def test_forwards_media_and_model_configuration_options():
         "configuration",
         "--hf-overrides.vision_config.hidden_size=32",
         "--interleave-mm-strings",
-        "--io-processor-plugin",
-        "plugin",
         "--language-model-only",
         "--limit-mm-per-prompt.image=2",
         "--media-io-kwargs.video.num_frames=16",
@@ -117,3 +115,56 @@ def test_forwards_media_and_model_configuration_options():
     encoder, engine = _backend_args("", shlex.join(engine_tokens))
     assert encoder == engine_tokens
     assert engine == engine_tokens
+
+
+def test_abbreviated_engine_alias_is_forwarded():
+    encoder, engine = _backend_args("", "--served-model vision")
+    assert encoder == ["--served-model-name", "vision"]
+
+    from vllm.entrypoints.openai.cli_args import make_arg_parser
+
+    parsed_encoder = make_arg_parser(FlexibleArgumentParser()).parse_args(
+        ["test", *encoder]
+    )
+    parsed_engine = make_arg_parser(FlexibleArgumentParser()).parse_args(
+        ["test", *engine]
+    )
+    assert parsed_encoder.served_model_name == parsed_engine.served_model_name
+    assert parsed_encoder.served_model_name == ["vision"]
+
+
+def test_abbreviated_encoder_option_is_overridden(capfd):
+    encoder, engine = _backend_args(
+        "--media-io-kw.video.num_frames=8",
+        '--media_io_kwargs \'{"video": {"num_frames": 16}}\'',
+    )
+    output = capfd.readouterr()
+
+    from vllm.entrypoints.openai.cli_args import make_arg_parser
+
+    parsed_encoder = make_arg_parser(FlexibleArgumentParser()).parse_args(
+        ["test", *encoder]
+    )
+    parsed_engine = make_arg_parser(FlexibleArgumentParser()).parse_args(
+        ["test", *engine]
+    )
+    assert parsed_encoder.media_io_kwargs == {"video": {"num_frames": 16}}
+    assert parsed_engine.media_io_kwargs == parsed_encoder.media_io_kwargs
+    assert "--media-io-kw.video.num_frames=8" not in encoder
+    assert "--media-io-kwargs" in output.out + output.err
+
+
+def test_abbreviated_dotted_json_is_canonicalized():
+    encoder, _ = _backend_args("", "--media_io_kw.video.num_frames 16")
+    assert encoder == ["--media-io-kwargs.video.num_frames", "16"]
+
+    from vllm.entrypoints.cli.serve_epd import _serve_parser
+
+    parsed = _serve_parser().parse_args(["test", *encoder])
+    assert parsed.media_io_kwargs == {"video": {"num_frames": 16}}
+
+
+def test_pooling_io_plugin_is_not_forwarded():
+    encoder, engine = _backend_args("", "--io-processor-plugin my-plugin")
+    assert encoder == []
+    assert engine == ["--io-processor-plugin", "my-plugin"]

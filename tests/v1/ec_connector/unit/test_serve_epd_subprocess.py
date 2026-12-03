@@ -52,14 +52,13 @@ while True:
 
 HARNESS = r"""
 import argparse, asyncio, json, sys
-from types import SimpleNamespace
 import torch
 from vllm import platforms
 from vllm.entrypoints.cli import serve_epd
+from vllm.entrypoints.cli.serve import ServeSubcommand
 stub, directory, encoder_port, engine_port, proxy_port, bf16 = sys.argv[1:]
-platforms._current_platform = SimpleNamespace(
-    supported_dtypes=([torch.bfloat16, torch.float16] if bf16 == '1'
-                      else [torch.float16]))
+type(platforms.current_platform).supported_dtypes = property(
+    lambda self: [torch.bfloat16, torch.float16] if bf16 == '1' else [torch.float16])
 spawn = asyncio.create_subprocess_exec
 async def start(*cmd, **kwargs):
     role = 'proxy' if 'epd-proxy' in cmd else (

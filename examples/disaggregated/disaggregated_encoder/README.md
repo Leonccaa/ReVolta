@@ -4,6 +4,8 @@ The proxy supports static encoder and inference URLs, or launcher-managed
 registration. Image items assigned to the same encoder are sent together;
 audio and video items are sent individually. Original media is forwarded to
 the inference server, together with the encoder's EC transfer parameters.
+Other GET requests that the proxy does not handle itself, such as `/version`
+and `/metrics`, are answered by an inference server.
 
 Run `vllm serve-epd MODEL --encoder-device cpu --dtype half` for a local
 CPU encoder and V100 inference server when CPU encoder support is installed.

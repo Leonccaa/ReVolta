@@ -128,6 +128,17 @@ async def services(loopback_socket, monkeypatch):
     encoder_app, engine_app = web.Application(), web.Application()
     encoder_app.router.add_post("/v1/chat/completions", encoder)
     engine_app.router.add_post("/v1/chat/completions", engine)
+
+    async def engine_get(request):
+        if request.path == "/metrics":
+            return web.Response(
+                text=f"m {request.query_string}", content_type="text/plain"
+            )
+        return web.json_response({"version": "test"})
+
+    engine_app.router.add_get("/version", engine_get)
+    engine_app.router.add_get("/metrics", engine_get)
+    engine_app.router.add_get("/health", engine_get)
     e_server, d_server = TestServer(encoder_app), TestServer(engine_app)
     await e_server.start_server(host="127.0.0.1")
     await d_server.start_server(host="127.0.0.1")
@@ -422,3 +433,19 @@ async def test_cancel_after_headers_before_stream_releases_connection(
         await task
     assert len(connector._acquired) == 0
     release.set()
+
+
+@pytest.mark.asyncio
+async def test_unrouted_get_is_answered_by_engine(services):
+    _, client, url, *_ = services
+    response = await client.get(url + "/version")
+    assert response.status == 200
+    assert await response.json() == {"version": "test"}
+    response = await client.get(url + "/metrics", params={"name": "x"})
+    assert response.status == 200
+    assert response.content_type == "text/plain"
+    assert await response.text() == "m name=x"
+    assert (await client.get(url + "/missing")).status == 404
+    # The proxy's own routes still answer.
+    response = await client.get(url + "/health")
+    assert "version" not in await response.text()

@@ -140,6 +140,7 @@ class TestProxyApi:
         )
         assert response.status_code == 503
         assert client.get("/v1/models").status_code == 503
+        assert client.get("/version").status_code == 503
 
     def test_http_registration_keeps_consumer_replica_and_address_together(
         self, client

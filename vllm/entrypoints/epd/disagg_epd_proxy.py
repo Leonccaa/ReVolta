@@ -1237,6 +1237,28 @@ async def stop_profile(request: Request):
     return await _profile_cmd("stop", body, e_url, p_url, d_url)
 
 
+@app.get("/{path:path}")
+async def passthrough_get(path: str, request: Request):
+    # Registered last so the proxy's own GET routes take precedence.
+    return await _forward_get(app.state.d_urls[0], path, request)
+
+
+async def _forward_get(base_url: str, path: str, request: Request) -> Response:
+    """Answer a GET the proxy does not route itself from an inference server.
+
+    Clients and monitors written for a single engine also call endpoints such
+    as /version and /metrics; forwarding them keeps those working.
+    """
+    async with decode_session.get(
+        f"{base_url}/{path}", params=request.query_params
+    ) as resp:
+        return Response(
+            content=await resp.read(),
+            status_code=resp.status,
+            media_type=resp.headers.get("Content-Type"),
+        )
+
+
 def build_app(config: EPDProxyConfig | None = None) -> FastAPI:
     config = config or EPDProxyConfig()
     registry = InstanceRegistry(
@@ -1337,6 +1359,18 @@ def build_app(config: EPDProxyConfig | None = None) -> FastAPI:
     @app.post("/stop_profile")
     async def stop_profile(request: Request):
         return await _profile(registry, "stop", await request.json())
+
+    @app.get("/{path:path}")
+    async def passthrough_get(path: str, request: Request):
+        # Registered last so the proxy's own GET routes take precedence.
+        decode = registry.pick(InstanceRole.PREFILL_DECODE) or registry.pick(
+            InstanceRole.DECODE
+        )
+        if decode is None:
+            raise HTTPException(
+                status_code=503, detail="No decode instance is registered"
+            )
+        return await _forward_get(decode.url, path, request)
 
     return app
 

@@ -236,7 +236,13 @@ def prepare_gguf(model: Path, image: dict, video: dict) -> tuple[Path, Path]:
             _write_vocab(vocab, model)
 
     index = model / "model.safetensors.index.json"
-    weight_map = json.loads(index.read_text())["weight_map"]
+    if index.is_file():
+        weight_map = json.loads(index.read_text())["weight_map"]
+        sources = [index]
+    else:  # Single-file checkpoint.
+        with safe_open(model / "model.safetensors", framework="pt") as f:
+            weight_map = dict.fromkeys(f.keys(), "model.safetensors")
+        sources = []
     prefixes = ("model.visual.",) if qwen else ("vit.",)
     shards: dict[Path, list[str]] = defaultdict(list)
     for name, filename in weight_map.items():
@@ -249,7 +255,7 @@ def prepare_gguf(model: Path, image: dict, video: dict) -> tuple[Path, Path]:
     )
     projector = _cache_path(
         "mmproj.gguf",
-        (config_path, index, *shards, *(model / name for name in processors)),
+        (config_path, *sources, *shards, *(model / name for name in processors)),
     )
     projector.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(str(projector) + ".lock"):

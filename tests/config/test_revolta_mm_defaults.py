@@ -534,3 +534,20 @@ def test_configured_text_kwargs_with_tokenizer_kwargs(info_factory, modality):
         timing_ctx=TimingContext(enabled=False),
     )
     assert result["mm_kwargs"].get_data()["image_grid_thw"].tolist() == [[1, 16, 16]]
+
+
+def test_raw_prompt_with_return_tensors(info_factory):
+    # A raw prompt with tokenization_kwargs return_tensors reaches HF once.
+    info = info_factory({})
+    processor = Qwen3VLMultiModalProcessor(info, Qwen3VLDummyInputsBuilder(info))
+    image = Image.new("RGB", (512, 512))
+    result = processor.apply(
+        ProcessorInputs(
+            prompt="<|vision_start|><|image_pad|><|vision_end|>",
+            mm_data_items=info.parse_mm_data({"image": [image]}),
+            hf_processor_mm_kwargs={"images_kwargs": {"max_pixels": 65536}},
+            tokenization_kwargs={"return_tensors": "pt"},
+        ),
+        timing_ctx=TimingContext(enabled=False),
+    )
+    assert result["mm_kwargs"].get_data()["image_grid_thw"].tolist() == [[1, 16, 16]]

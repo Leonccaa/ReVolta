@@ -115,10 +115,11 @@ def _resolve_mm_processor_kwargs(
 
     # With ``supported_mm_processor_kwargs``, collect the flat kwargs before
     # routing each one to the processor kwarg scopes that support it.
+    # `return_tensors` stays flat: the HF call sets its default there.
     flat_kwargs = {
         key: value
         for key, value in resolved.items()
-        if key not in _HF_PROCESSOR_KWARG_SCOPES
+        if key not in _HF_PROCESSOR_KWARG_SCOPES and key != "return_tensors"
     }
 
     for key, flat_value in flat_kwargs.items():

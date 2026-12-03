@@ -412,9 +412,7 @@ class Scheduler(SchedulerInterface):
         # An EC consumer that drops the vision tower loads every encoding
         # through the EC connector. Its workers read the item grids and
         # placeholders but never the pixels.
-        self.send_worker_pixels = not (
-            self.use_v2_model_runner and consumer_cannot_encode_locally(vllm_config)
-        )
+        self.send_worker_pixels = not consumer_cannot_encode_locally(vllm_config)
         self.current_step = 0
         from vllm.v1.core.history_block_pool import HistoryBlockPool
 

@@ -134,11 +134,14 @@ async def services(loopback_socket, monkeypatch):
             return web.Response(
                 text=f"m {request.query_string}", content_type="text/plain"
             )
+        if request.path == "/dashboard":
+            raise web.HTTPTemporaryRedirect("/dashboard/")
+        if request.path == "/style.css":
+            return web.Response(body=b"a{}", headers={"Content-Type": "text/css"})
         return web.json_response({"version": "test"})
 
-    engine_app.router.add_get("/version", engine_get)
-    engine_app.router.add_get("/metrics", engine_get)
-    engine_app.router.add_get("/health", engine_get)
+    for path in ("/version", "/metrics", "/health", "/dashboard", "/style.css"):
+        engine_app.router.add_get(path, engine_get)
     e_server, d_server = TestServer(encoder_app), TestServer(engine_app)
     await e_server.start_server(host="127.0.0.1")
     await d_server.start_server(host="127.0.0.1")
@@ -441,11 +444,19 @@ async def test_unrouted_get_is_answered_by_engine(services):
     response = await client.get(url + "/version")
     assert response.status == 200
     assert await response.json() == {"version": "test"}
-    response = await client.get(url + "/metrics", params={"name": "x"})
+    response = await client.get(url + "/metrics?name=a&name=b")
     assert response.status == 200
     assert response.content_type == "text/plain"
-    assert await response.text() == "m name=x"
+    assert await response.text() == "m name=a&name=b"
     assert (await client.get(url + "/missing")).status == 404
-    # The proxy's own routes still answer.
+    response = await client.get(url + "/dashboard", allow_redirects=False)
+    assert (response.status, response.headers["Location"]) == (307, "/dashboard/")
+    response = await client.get(url + "/style.css")
+    assert response.headers["Content-Type"] == "text/css"
+    # The proxy's own routes, redirects and methods still answer.
     response = await client.get(url + "/health")
     assert "version" not in await response.text()
+    response = await client.get(url + "/health/", allow_redirects=False)
+    assert response.status == 307
+    response = await client.post(url + "/version")
+    assert response.status == 404

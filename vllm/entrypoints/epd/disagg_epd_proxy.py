@@ -32,7 +32,7 @@ import random
 import secrets
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from typing import Any
@@ -1237,26 +1237,43 @@ async def stop_profile(request: Request):
     return await _profile_cmd("stop", body, e_url, p_url, d_url)
 
 
-@app.get("/{path:path}")
-async def passthrough_get(path: str, request: Request):
-    # Registered last so the proxy's own GET routes take precedence.
-    return await _forward_get(app.state.d_urls[0], path, request)
-
-
-async def _forward_get(base_url: str, path: str, request: Request) -> Response:
-    """Answer a GET the proxy does not route itself from an inference server.
+def _forward_unrouted_gets(target: FastAPI, base_url: Callable[[], str | None]):
+    """Answer GETs that no proxy route matches from an inference server.
 
     Clients and monitors written for a single engine also call endpoints such
-    as /version and /metrics; forwarding them keeps those working.
+    as /version and /metrics. This is the router's fallback, so the proxy's
+    own routes, trailing-slash redirects and 405 responses are unchanged.
     """
-    async with decode_session.get(
-        f"{base_url}/{path}", params=request.query_params
-    ) as resp:
-        return Response(
-            content=await resp.read(),
-            status_code=resp.status,
-            media_type=resp.headers.get("Content-Type"),
-        )
+    not_found = target.router.default
+
+    async def fallback(scope, receive, send):
+        if scope["type"] != "http" or scope["method"] != "GET":
+            await not_found(scope, receive, send)
+            return
+        url = base_url()
+        if url is None:
+            response: Response = JSONResponse(
+                {"detail": "No decode instance is registered"}, status_code=503
+            )
+        else:
+            params = Request(scope).query_params.multi_items()
+            async with decode_session.get(
+                url + scope["path"], params=params, allow_redirects=False
+            ) as resp:
+                headers = {
+                    name: resp.headers[name]
+                    for name in ("Content-Type", "Location")
+                    if name in resp.headers
+                }
+                response = Response(
+                    await resp.read(), status_code=resp.status, headers=headers
+                )
+        await response(scope, receive, send)
+
+    target.router.default = fallback
+
+
+_forward_unrouted_gets(app, lambda: app.state.d_urls[0])
 
 
 def build_app(config: EPDProxyConfig | None = None) -> FastAPI:
@@ -1360,18 +1377,18 @@ def build_app(config: EPDProxyConfig | None = None) -> FastAPI:
     async def stop_profile(request: Request):
         return await _profile(registry, "stop", await request.json())
 
-    @app.get("/{path:path}")
-    async def passthrough_get(path: str, request: Request):
-        # Registered last so the proxy's own GET routes take precedence.
-        decode = registry.pick(InstanceRole.PREFILL_DECODE) or registry.pick(
-            InstanceRole.DECODE
-        )
-        if decode is None:
-            raise HTTPException(
-                status_code=503, detail="No decode instance is registered"
-            )
-        return await _forward_get(decode.url, path, request)
-
+    # The first live instance, without advancing the chat round-robin, so
+    # repeated /metrics scrapes keep reading the same server.
+    _forward_unrouted_gets(
+        app,
+        lambda: next(
+            iter(
+                registry.urls(InstanceRole.PREFILL_DECODE)
+                or registry.urls(InstanceRole.DECODE)
+            ),
+            None,
+        ),
+    )
     return app
 
 

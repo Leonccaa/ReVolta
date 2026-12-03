@@ -141,6 +141,18 @@ class TestProxyApi:
         assert response.status_code == 503
         assert client.get("/v1/models").status_code == 503
         assert client.get("/version").status_code == 503
+        assert client.get("/instances/", follow_redirects=False).status_code == 307
+
+    def test_unrouted_get_does_not_advance_chat_rotation(self, monkeypatch):
+        monkeypatch.setenv("ADMIN_API_KEY", "test-key")
+        app = build_app(EPDProxyConfig(probe_interval=0))
+        proxy = app.state.proxy
+        for url in ("http://127.0.0.1:9", "http://127.0.0.1:10"):
+            proxy.registry.register(InstanceRecord(PD, url))
+        with TestClient(app, raise_server_exceptions=False) as client:
+            assert proxy.route(0).decode.url == "http://127.0.0.1:9"
+            client.get("/version")  # nothing listens; only the routing matters
+            assert proxy.route(0).decode.url == "http://127.0.0.1:10"
 
     def test_http_registration_keeps_consumer_replica_and_address_together(
         self, client

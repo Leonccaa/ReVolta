@@ -207,7 +207,29 @@ class ECExampleConnector(ECConnectorBase):
                 )
                 self._unavailable.add(request.request_id)
                 return False
+            # The media hash leaves out server-side processing defaults, so a
+            # producer started with other image or video sizes can publish an
+            # encoding of the same hash with a different number of rows.
+            rows = self._cached_rows(feature.identifier)
+            if rows != pos.get_num_embeds():
+                logger.error(
+                    "EC consumer: request %s encoding %s has %s rows but the "
+                    "prompt holds %d; check that both instances use the same "
+                    "multimodal processing arguments; failing request",
+                    request.request_id,
+                    feature.identifier,
+                    rows,
+                    pos.get_num_embeds(),
+                )
+                self._unavailable.add(request.request_id)
+                return False
         return True
+
+    def _cached_rows(self, identifier: str) -> int | None:
+        filename = self._generate_filename_debug(identifier)
+        with safetensors.safe_open(filename, framework="pt", device="cpu") as f:
+            shape = f.get_slice("ec_cache").get_shape()
+        return int(shape[0]) if shape else None
 
     def take_unavailable_requests(self) -> set[str]:
         unavailable = self._unavailable
@@ -261,7 +283,10 @@ class ECExampleConnector(ECConnectorBase):
         If `create_folder` is True (default) the directory is created
         recursively the first time it is needed.
         """
-        foldername = os.path.join(self._storage_path, mm_hash)
+        # Instances with different compatibility fingerprints (version, model,
+        # dtype) never share a file: a newer producer cannot replace an entry
+        # between the scheduler's fingerprint check and the worker's read.
+        foldername = os.path.join(self._storage_path, self._compat_hash, mm_hash)
         if create_folder:
             os.makedirs(foldername, exist_ok=True)
         return foldername

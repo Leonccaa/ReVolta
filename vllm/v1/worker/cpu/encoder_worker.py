@@ -84,6 +84,17 @@ class CPUEncoderWorker(WorkerBase):
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         return ("generate",)
 
+    # Executors start decoder PLE offload through these hooks; an encoder-only
+    # CPU worker has no decoder, so they do nothing.
+    def prepare_ple_offload_spawn(self) -> None:
+        pass
+
+    def spawn_ple_offload(self) -> None:
+        pass
+
+    def wait_ple_offload_ready(self) -> None:
+        pass
+
     def get_kv_cache_spec(self) -> dict[str, "KVCacheSpec"]:
         return {}
 

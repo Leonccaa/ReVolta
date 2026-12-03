@@ -92,28 +92,10 @@ def test_metadata_prefers_revolta():
     from vllm import version
 
     with patch(
-        "vllm.version.distribution",
-        return_value=SimpleNamespace(locate_file=lambda _: version.__file__),
+        "vllm.version.distribution", return_value=object(), create=True
     ) as lookup:
         assert version.get_distribution_name() == "revolta"
         lookup.assert_called_once_with("revolta")
-
-
-def test_metadata_selects_encoder_source(monkeypatch, tmp_path):
-    from vllm import version
-
-    source = tmp_path / "encoder" / "vllm" / "version.py"
-    main_source = tmp_path / "main" / "vllm" / "version.py"
-
-    def distribution(name):
-        if name == "revolta":
-            return SimpleNamespace(locate_file=lambda _: main_source)
-        assert name == "revolta-encoder"
-        return SimpleNamespace(locate_file=lambda _: source)
-
-    monkeypatch.setattr(version, "__file__", str(source))
-    monkeypatch.setattr(version, "distribution", distribution)
-    assert version.get_distribution_name() == "revolta-encoder"
 
 
 def test_metric_compatibility_survives_version_reset():

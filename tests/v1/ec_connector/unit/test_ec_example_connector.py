@@ -766,3 +766,24 @@ class TestEdgeCases:
         result = connector.has_cache_item("nonexistent_hash")
 
         assert result is False
+
+
+@pytest.mark.parametrize("prompt_rows, admitted", [(2, True), (3, False), (1, False)])
+def test_consumer_without_encoder_rejects_wrong_row_count(
+    mock_vllm_config_producer, mock_vllm_config_consumer, prompt_rows, admitted
+):
+    """The media hash ignores server-side processing defaults, so a producer
+    started with other sizes can publish the same hash with other rows. A
+    consumer that cannot encode locally must fail the request, not truncate."""
+    producer = ECExampleConnector(
+        vllm_config=mock_vllm_config_producer, role=ECConnectorRole.WORKER
+    )
+    producer.save_caches({"h": torch.ones(2, 4)}, "h")
+    consumer = ECExampleConnector(
+        vllm_config=mock_vllm_config_consumer, role=ECConnectorRole.SCHEDULER
+    )
+    consumer._requires_remote = True
+    request = MockRequest("req", ["h"], [prompt_rows])
+
+    assert consumer.ensure_cache_available(request, 0) is admitted
+    assert consumer.take_unavailable_requests() == (set() if admitted else {"req"})

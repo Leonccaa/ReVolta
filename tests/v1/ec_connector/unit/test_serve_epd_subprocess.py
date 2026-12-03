@@ -41,6 +41,8 @@ def stop(signum, frame):
     sys.exit(0)
 signal.signal(signal.SIGTERM, stop)
 signal.signal(signal.SIGINT, stop)
+if (root / (role + '.ignore-term')).exists():
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
 (root / (role + '.json')).write_text(
     json.dumps({'pid': os.getpid(), 'address': sock.getsockname(),
                 'argv': json.loads(arguments)['argv'],
@@ -55,6 +57,7 @@ import argparse, asyncio, json, sys
 import torch
 from vllm import platforms
 from vllm.entrypoints.cli import serve_epd
+serve_epd._STOP_TIMEOUT_S = 2
 stub, directory, encoder_port, engine_port, proxy_port, bf16 = sys.argv[1:]
 type(platforms.current_platform).supported_dtypes = property(
     lambda self: [torch.bfloat16, torch.float16] if bf16 == '1' else [torch.float16])
@@ -103,8 +106,15 @@ def free_ports():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cause", ["encoder", "engine", "proxy", "SIGTERM", "SIGINT"])
+@pytest.mark.parametrize(
+    "cause", ["encoder", "engine", "proxy", "SIGTERM", "SIGINT", "stuck-engine"]
+)
 async def test_real_processes_stop_together(tmp_path, cause):
+    # stuck-engine: the encoder exits and the engine ignores SIGTERM.
+    stuck = cause == "stuck-engine"
+    if stuck:
+        (tmp_path / "engine.ignore-term").touch()
+        cause = "encoder"
     try:
         ports = free_ports()
     except PermissionError:
@@ -168,10 +178,12 @@ async def test_real_processes_stop_together(tmp_path, cause):
         await asyncio.wait_for(parent.communicate(), 10)
         assert parent.returncode == (0 if cause.startswith("SIG") else 1)
         for role in roles:
-            if role != cause:
+            killed = role == cause or (stuck and role == "engine")
+            if not killed:
                 assert (tmp_path / f"{role}.stopped").read_text() == str(signal.SIGTERM)
-            assert (tmp_path / f"{role}.stopped").exists() or role == cause
-            assert (tmp_path / f"{role}.grand-ready.stopped").exists()
+            assert (tmp_path / f"{role}.stopped").exists() != killed
+            if not (stuck and role == "engine"):
+                assert (tmp_path / f"{role}.grand-ready.stopped").exists()
             with pytest.raises(ProcessLookupError):
                 os.kill(children[role]["pid"], 0)
     finally:

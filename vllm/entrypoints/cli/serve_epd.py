@@ -18,6 +18,7 @@ import regex as re
 from vllm.entrypoints.cli.types import CLISubcommand
 
 logger = logging.getLogger(__name__)
+_STOP_TIMEOUT_S = 30
 
 # Settings that determine media inputs, processing, or the model configuration.
 _MEDIA_OPTIONS = {
@@ -201,7 +202,24 @@ async def run(args: argparse.Namespace) -> int:
             for process in processes:
                 with suppress(ProcessLookupError):
                     os.killpg(process.pid, signal.SIGTERM)
-            await asyncio.gather(*(process.wait() for process in processes))
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*(process.wait() for process in processes)),
+                    _STOP_TIMEOUT_S,
+                )
+            except TimeoutError:
+                # A backend can ignore SIGTERM, for example while it loads
+                # weights; do not keep the launcher alive behind it.
+                for process in processes:
+                    if process.returncode is None:
+                        logger.warning(
+                            "Backend pid %d did not stop within %d s; killing it",
+                            process.pid,
+                            _STOP_TIMEOUT_S,
+                        )
+                        with suppress(ProcessLookupError):
+                            os.killpg(process.pid, signal.SIGKILL)
+                await asyncio.gather(*(process.wait() for process in processes))
             for sig in (signal.SIGINT, signal.SIGTERM):
                 loop.remove_signal_handler(sig)
         return 0 if stopped.done() else 1

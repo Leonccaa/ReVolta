@@ -17,6 +17,7 @@ from vllm.config.model_arch import (
 from vllm.config.multimodal import (
     MMCacheType,
     MMEncoderTPMode,
+    MMProcessorDevice,
     MMTensorIPC,
     MultiModalConfig,
 )
@@ -402,6 +403,7 @@ class ModelConfig:
     skip_mm_profiling: InitVar[bool | None] = None
     video_pruning_rate: InitVar[float | None] = None
     mm_tensor_ipc: InitVar[MMTensorIPC] = None
+    mm_processor_device: InitVar[MMProcessorDevice | None] = None
 
     def compute_hash(self) -> str:
         """
@@ -532,6 +534,7 @@ class ModelConfig:
         skip_mm_profiling: bool | None,
         video_pruning_rate: float | None,
         mm_tensor_ipc: MMTensorIPC,
+        mm_processor_device: MMProcessorDevice | None,
     ) -> None:
         # Keep set served_model_name before maybe_model_redirect(self.model)
         self.served_model_name = get_served_model_name(
@@ -736,6 +739,10 @@ class ModelConfig:
                     "Falling back to `--mm-encoder-tp-mode weights`."
                 )
                 mm_encoder_tp_mode = "weights"
+
+            mm_processor_kwargs = MultiModalConfig.fold_mm_processor_device(
+                mm_processor_kwargs, mm_processor_device
+            )
 
             mm_config_kwargs = dict(
                 language_model_only=language_model_only,

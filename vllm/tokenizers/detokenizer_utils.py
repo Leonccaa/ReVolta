@@ -57,6 +57,20 @@ def _convert_tokens_to_string_with_added_encoders(
     return "".join(sub_texts)
 
 
+def decode_spaced_prefix(
+    tokenizer: TokenizerLike, token_ids: list[int], text: str
+) -> str:
+    """Decode an output prefix with the incremental slow tokenizer's spacing."""
+    prefix = _convert_tokens_to_string_with_added_encoders(
+        tokenizer, tokenizer.convert_ids_to_tokens(token_ids), False, True
+    )
+    # Incremental decoding can add a separator after the final prompt token.
+    with_separator = " " + prefix
+    if text.startswith(with_separator) or with_separator.startswith(text):
+        return with_separator
+    return prefix
+
+
 # 5 is an arbitrary value that should work for all
 # tokenizers (bigger = more conservative).
 INITIAL_INCREMENTAL_DETOKENIZATION_OFFSET = 5

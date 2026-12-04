@@ -108,6 +108,7 @@ _REASONING_PARSERS_TO_REGISTER = {
         "olmo3_reasoning_parser",
         "Olmo3ReasoningParser",
     ),
+    "qwen4": ("qwen4_reasoning_parser", "Qwen4ReasoningParser"),
     "qwen3": (
         "qwen3_reasoning_parser",
         "Qwen3ReasoningParser",

@@ -104,7 +104,7 @@ def _pack_hc_batch_weight(
     raise ValueError("Unsupported HC batch weight role/geometry")
 
 
-def _use_replicated_hc_batch() -> bool:
+def _use_replicated_hc_batch(qwen4: bool = False) -> bool:
     from vllm import _custom_ops as ops
     from vllm.distributed.parallel_state import get_tp_group
 
@@ -112,8 +112,9 @@ def _use_replicated_hc_batch() -> bool:
     # when custom all-reduce is (force-)enabled as fully connected.
     # 1CatAI #900 is opt-in on this branch (VLLM_SM70_QWEN38_HC_REPLICATED=1).
     prefer = envs.VLLM_SM70_QWEN38_HC_PREFER_REPLICATED
+    # HC LL only serves the Flash-Next width; Qwen4 stays replicated beside it.
     if (
-        get_tp_hc_ll() is not None
+        (get_tp_hc_ll() is not None and not qwen4)
         or not (prefer or envs.VLLM_SM70_QWEN38_HC_REPLICATED)
         or torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
     ):
@@ -134,7 +135,7 @@ def _prepare_hc_batch_weight(layer: nn.Module) -> None:
     if not ops.supports_sm70_qwen38_hc_batch():
         raise RuntimeError("Rebuild the SM70 extension for batched HC")
     rank: int | None = get_tp_group().rank_in_group
-    if _use_replicated_hc_batch():
+    if _use_replicated_hc_batch(_QWEN4_HC_DIM * _HC_COUNT in weight.shape):
         if envs.VLLM_SM70_QWEN38_HC_PREFER_REPLICATED:
             logger.info_once(
                 "SM70 batched HC: replicated FP32 packs preferred by "
@@ -962,13 +963,13 @@ def enable_qwen38_sm70_fp16_fused_hc(
                     config.kernel_config.sm70_hc_down_fixed_order
                 )
                 qwen4_count += 1
-                if not (concurrent_batch and _use_replicated_hc_batch()):
+                if not (concurrent_batch and _use_replicated_hc_batch(True)):
                     continue
             elif (
                 not combined
                 and hasattr(child, "input_mix_weight_down")
                 and concurrent_batch
-                and _use_replicated_hc_batch()
+                and _use_replicated_hc_batch(True)
             ):
                 down = child.input_mix_weight_down
                 child._sm70_qwen38_fp16_fused_hc_no_combine = True
@@ -1046,6 +1047,38 @@ def _qwen38_sm70_fp16_fused_hc_no_combine(
         replicated = _apply_replicated_hc_batch(x, packed_down, packed_up, True)
         if replicated is not None:
             return replicated[0]
+        if x.shape[0] == 1 and x.is_contiguous():
+            # MTP follow-up drafts: the M=1 combine route's two Triton kernels.
+            # Grid RANK leaves the injection store masked off.
+            width = x.shape[1]
+            dim = width // _HC_COUNT
+            rank = _HC_RANK_BY_WIDTH[width]
+            lora = x.new_empty((1, rank))
+            block = x.new_empty((1, dim))
+            _qwen38_hc_down_silu_inject_kernel[(rank,)](
+                x,
+                down_weight,
+                lora,
+                lora,
+                K=width,
+                BLOCK_K=256,
+                RANK_VALUE=rank,
+                HC_COUNT=_HC_COUNT,
+                num_warps=4,
+            )
+            _qwen38_hc_up_gate_mix_row4_kernel[(triton.cdiv(dim, 4),)](
+                lora,
+                up_weight,
+                x,
+                block,
+                K=rank,
+                HC_DIMENSION=dim,
+                HC_COUNT=_HC_COUNT,
+                BLOCK_N=4,
+                BLOCK_K=triton.next_power_of_2(rank),
+                num_warps=4,
+            )
+            return block
     lora = torch.ops.vllm.qwen4_exp_hc_silu(
         torch.nn.functional.linear(x, down_weight), _HC_COUNT
     )

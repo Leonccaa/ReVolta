@@ -527,3 +527,51 @@ def test_mtp_dense_batch_honors_explicit_fp16_accumulation(monkeypatch):
     assert not gemv._can_use_dense_batch(
         x, weight, "model.layers.0.linear_attn.out_proj"
     )
+
+
+def test_qwen4_final_mixer_single_row_matches_dense(monkeypatch):
+    if hc.current_platform.is_cuda() and hc.current_platform.is_device_capability(
+        (7, 0)
+    ):
+        device = "cuda"
+    elif hc.triton.knobs.runtime.interpret:
+        device = "cpu"
+        monkeypatch.setattr(torch.Tensor, "is_cuda", True)
+    else:
+        pytest.skip("Requires SM70 or the Triton interpreter")
+    generator = torch.Generator(device=device).manual_seed(11)
+
+    def randn(shape, scale):
+        return torch.randn(
+            shape, generator=generator, device=device, dtype=torch.float16
+        ).mul_(scale)
+
+    x = randn((1, 8192), 0.5)
+    down = randn((256, 8192), 0.02)
+    up = randn((8192, 256), 0.02)
+    reference = hc_gate_mix(x, F.linear(hc_silu(F.linear(x, down), 4), up), 4)
+    packed_down = x.new_empty((9, 512, 2, 32, 8))
+    packed_up = x.new_empty((256, 16, 2, 4, 8, 8))
+    actual = torch.ops.vllm.qwen38_sm70_fp16_fused_hc_no_combine(
+        x, down, up, packed_down, packed_up
+    )
+    assert actual.shape == (1, 2048)
+    torch.testing.assert_close(actual, reference, rtol=2e-3, atol=2e-4)
+
+
+@pytest.mark.parametrize("hc_ll", [False, True])
+def test_hc_ll_blocks_replicated_only_for_flash_next(monkeypatch, hc_ll):
+    group = SimpleNamespace(
+        rank_in_group=0, world_size=4, device_communicator=SimpleNamespace(ca_comm=None)
+    )
+    monkeypatch.setattr(parallel_state, "_TP", group)
+    monkeypatch.setattr(hc, "get_tp_hc_ll", lambda: object() if hc_ll else None)
+    monkeypatch.setattr(ops, "supports_sm70_qwen38_hc_replicated", lambda: True)
+    monkeypatch.setenv("VLLM_SM70_QWEN38_HC_PREFER_REPLICATED", "1")
+    monkeypatch.setattr(
+        torch.backends.cuda,
+        "matmul",
+        SimpleNamespace(allow_fp16_reduced_precision_reduction=False),
+    )
+    assert hc._use_replicated_hc_batch(qwen4=True)
+    assert hc._use_replicated_hc_batch() is not hc_ll

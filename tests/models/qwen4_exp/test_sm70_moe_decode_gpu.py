@@ -22,11 +22,18 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.fixture
+def fp32_reductions():
+    # A property outside the instance __dict__: assign it, do not monkeypatch.
+    matmul = torch.backends.cuda.matmul
+    previous = matmul.allow_fp16_reduced_precision_reduction
+    matmul.allow_fp16_reduced_precision_reduction = False
+    yield
+    matmul.allow_fp16_reduced_precision_reduction = previous
+
+
 @torch.inference_mode()
-def test_qwen4_block_matches_stepwise_skinny(monkeypatch):
-    monkeypatch.setattr(
-        torch.backends.cuda.matmul, "allow_fp16_reduced_precision_reduction", False
-    )
+def test_qwen4_block_matches_stepwise_skinny(monkeypatch, fp32_reductions):
     assert moe._enabled()
     device = torch.device("cuda")
     manager = WorkspaceManager(device)

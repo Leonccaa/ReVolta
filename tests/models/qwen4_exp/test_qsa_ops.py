@@ -602,6 +602,10 @@ def test_chunked_selection_allocates_scratch_only_for_generic_topk(monkeypatch, 
     monkeypatch.setattr(qsa_ops, "_use_sm70_qsa_indexer_cublas", lambda *a: False)
     monkeypatch.setattr(qsa_ops, "_use_sm70_qsa_lexicographic_topk", lambda *a: exact)
     monkeypatch.setattr(qsa_ops, "_sm70_qsa_lexicographic_topk_op", lambda: select)
+    # The compact exact selector is a CUDA-only native operator.
+    monkeypatch.setattr(
+        qsa_ops.ops, "qsa_lexicographic_topk_v154", select, raising=False
+    )
     monkeypatch.setattr(
         qsa_ops.current_platform, "has_device_capability", lambda *a: False
     )

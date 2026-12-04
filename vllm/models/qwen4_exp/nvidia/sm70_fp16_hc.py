@@ -33,6 +33,9 @@ _HC_COUNT = 4
 _HC_DIM = 2560
 _HC_RANK = 320
 _HC_HIDDEN = _HC_COUNT * _HC_DIM
+_QWEN4_HC_DIM = 2048
+_QWEN4_HC_RANK = 256
+_HC_GEOMETRIES = ((_HC_DIM, _HC_RANK), (_QWEN4_HC_DIM, _QWEN4_HC_RANK))
 
 
 def _mtp_batch_runtime_contract(vllm_config=None) -> bool:
@@ -415,14 +418,21 @@ def _qwen38_hc_up_gate_mix_row4_kernel(
     tl.store(out_ptr + hidden, result / HC_COUNT, mask=hidden_mask)
 
 
+def _fused_hc_weights_match(down_weight: torch.Tensor, up_weight: torch.Tensor) -> bool:
+    return any(
+        down_weight.shape == (rank + _HC_COUNT + 12, dim * _HC_COUNT)
+        and up_weight.shape == (dim * _HC_COUNT, rank)
+        for dim, rank in _HC_GEOMETRIES
+    )
+
+
 def _runtime_ok(
     x: torch.Tensor, down_weight: torch.Tensor, up_weight: torch.Tensor
 ) -> bool:
     return bool(
         x.ndim == 2
-        and x.shape == (1, _HC_HIDDEN)
-        and down_weight.shape == (_HC_RANK + _HC_COUNT + 12, _HC_HIDDEN)
-        and up_weight.shape == (_HC_HIDDEN, _HC_RANK)
+        and _fused_hc_weights_match(down_weight, up_weight)
+        and x.shape == (1, up_weight.shape[0])
         and x.dtype == torch.float16
         and down_weight.dtype == torch.float16
         and up_weight.dtype == torch.float16
@@ -463,7 +473,10 @@ def _batch_has_prefill() -> bool:
 
 
 def _hc_down_silu_inject(
-    x: torch.Tensor, down_weight: torch.Tensor, fixed_order_down: bool
+    x: torch.Tensor,
+    down_weight: torch.Tensor,
+    fixed_order_down: bool,
+    rank: int = _HC_RANK,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """HC down projection + SiLU; fixed-order kernel only for prefill batches."""
     if (
@@ -480,10 +493,8 @@ def _hc_down_silu_inject(
         ops.sm70_hc_down_sk2_silu_out(lora, injection, x, down_weight, partials)
         return lora, injection.contiguous()
     down_and_injection = torch.nn.functional.linear(x, down_weight)
-    lora = torch.ops.vllm.qwen4_exp_hc_silu(
-        down_and_injection[..., :_HC_RANK], _HC_COUNT
-    )
-    return lora, down_and_injection[..., _HC_RANK : _HC_RANK + _HC_COUNT]
+    lora = torch.ops.vllm.qwen4_exp_hc_silu(down_and_injection[..., :rank], _HC_COUNT)
+    return lora, down_and_injection[..., rank : rank + _HC_COUNT]
 
 
 def _sm70_hc_prefill_down(
@@ -634,22 +645,27 @@ def _qwen38_sm70_fp16_fused_hc(
                 "SM70 TP4 local batch HC unavailable: packaged local operators "
                 "missing; retaining dense HC projections."
             )
+    width = x.shape[-1]
+    dim = width // _HC_COUNT
+    rank = _QWEN4_HC_RANK if dim == _QWEN4_HC_DIM else _HC_RANK
     if not _runtime_ok(x, down_weight, up_weight):
         # Preserve the ordinary projection and FP16 materialization boundaries
         # for prefill and any unsupported runtime shape. This fallback lives
         # inside the opaque op so a prefill-first dynamic compile cannot bake
         # the M > 1 decision into subsequent decode graphs.
-        lora, injection = _hc_down_silu_inject(x, down_weight, fixed_order_down)
+        lora, injection = _hc_down_silu_inject(x, down_weight, fixed_order_down, rank)
         gate = torch.nn.functional.linear(lora, up_weight)
         block = torch.ops.vllm.qwen4_exp_hc_gate_mix(x, gate, _HC_COUNT)
         return block, injection.contiguous()
-    try:
-        from vllm.distributed.parallel_state import get_tp_group
+    custom_ar = None
+    if dim == _HC_DIM:
+        try:
+            from vllm.distributed.parallel_state import get_tp_group
 
-        device_communicator = get_tp_group().device_communicator
-        custom_ar = getattr(device_communicator, "ca_comm", None)
-    except (AssertionError, AttributeError, RuntimeError, ValueError):
-        custom_ar = None
+            device_communicator = get_tp_group().device_communicator
+            custom_ar = getattr(device_communicator, "ca_comm", None)
+        except (AssertionError, AttributeError, RuntimeError, ValueError):
+            pass
 
     if custom_ar is not None and custom_ar.can_sm70_qwen38_hc_shard(x):
         tp_rank = int(custom_ar.rank)
@@ -719,46 +735,49 @@ def _qwen38_sm70_fp16_fused_hc(
         )
         return block, gathered_down[..., _HC_RANK : _HC_RANK + _HC_COUNT]
 
-    lora = x.new_empty((1, _HC_RANK))
+    lora = x.new_empty((1, rank))
     injection = x.new_empty((1, _HC_COUNT))
-    block = x.new_empty((1, _HC_DIM))
+    block = x.new_empty((1, dim))
     if reassociated_down:
-        projected = x.new_empty((1, _HC_RANK + _HC_COUNT))
+        projected = x.new_empty((1, rank + _HC_COUNT))
         Sm70Fp16GemvSiluKernel.apply_out(
             x,
             down_weight,
             projected,
-            _HC_RANK + _HC_COUNT,
-            _HC_RANK,
-            suffix_start=_HC_RANK,
+            rank + _HC_COUNT,
+            rank,
+            suffix_start=rank,
             divisor=float(_HC_COUNT),
         )
-        lora, injection = projected[:, :_HC_RANK], projected[:, _HC_RANK:]
+        lora, injection = projected[:, :rank], projected[:, rank:]
     else:
-        _qwen38_hc_down_silu_inject_kernel[(_HC_RANK + _HC_COUNT,)](
+        _qwen38_hc_down_silu_inject_kernel[(rank + _HC_COUNT,)](
             x,
             down_weight,
             lora,
             injection,
-            K=_HC_HIDDEN,
+            K=width,
             BLOCK_K=256,
-            RANK_VALUE=_HC_RANK,
+            RANK_VALUE=rank,
             HC_COUNT=_HC_COUNT,
             num_warps=4,
         )
-    _qwen38_hc_up_gate_mix_row4_kernel[(triton.cdiv(_HC_DIM, 4),)](
+    _qwen38_hc_up_gate_mix_row4_kernel[(triton.cdiv(dim, 4),)](
         lora,
         up_weight,
         x,
         block,
-        K=_HC_RANK,
-        HC_DIMENSION=_HC_DIM,
+        K=rank,
+        HC_DIMENSION=dim,
         HC_COUNT=_HC_COUNT,
         BLOCK_N=4,
-        BLOCK_K=512,
-        num_warps=8,
+        BLOCK_K=triton.next_power_of_2(rank),
+        num_warps=8 if dim == _HC_DIM else 4,
     )
-    logger.info_once("SM70 Qwen3.8 fused checkpoint-FP16 HC M=1 route enabled.")
+    if dim == _HC_DIM:
+        logger.info_once("SM70 Qwen3.8 fused checkpoint-FP16 HC M=1 route enabled.")
+    else:
+        logger.info_once("SM70 Qwen4 fused checkpoint-FP16 HC M=1 route enabled.")
     return block, injection
 
 
@@ -775,7 +794,7 @@ def _qwen38_sm70_fp16_fused_hc_fake(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     del down_weight, up_weight, packed_down, packed_up
     return (
-        x.new_empty((*x.shape[:-1], _HC_DIM)),
+        x.new_empty((*x.shape[:-1], x.shape[-1] // _HC_COUNT)),
         x.new_empty((*x.shape[:-1], _HC_COUNT)),
     )
 
@@ -812,10 +831,7 @@ def maybe_apply_qwen38_sm70_fp16_fused_hc(
         return None
     if down_weight.dtype != torch.float16 or up_weight.dtype != torch.float16:
         return None
-    if down_weight.shape != (
-        _HC_RANK + _HC_COUNT + 12,
-        _HC_HIDDEN,
-    ) or up_weight.shape != (_HC_HIDDEN, _HC_RANK):
+    if not _fused_hc_weights_match(down_weight, up_weight):
         return None
     return torch.ops.vllm.qwen38_sm70_fp16_fused_hc(
         x,
@@ -835,8 +851,9 @@ def enable_qwen38_sm70_fp16_fused_hc(
 ) -> None:
     """Mark exact base-model HC modules for the fused M=1 route."""
     ll_enabled = get_tp_hc_ll() is not None
+    fused_enabled = envs.VLLM_SM70_QWEN38_FUSED_HC_FP16
     if (
-        not (ll_enabled or envs.VLLM_SM70_QWEN38_FUSED_HC_FP16)
+        not (ll_enabled or fused_enabled)
         or envs.VLLM_SM70_QWEN4_EXP_ONLINE_QPN8
         or dtype != torch.float16
         or not current_platform.is_device_capability((7, 0))
@@ -848,13 +865,16 @@ def enable_qwen38_sm70_fp16_fused_hc(
     tp4 = (
         vllm_config or get_current_vllm_config()
     ).parallel_config.tensor_parallel_size == 4
+    qwen4_count = 0
     for child in module.modules():
+        dim = getattr(child, "hidden_size", None)
+        rank = getattr(child, "lora_rank", None)
         if (
             ll_enabled
             and not getattr(child, "use_combine", True)
-            and getattr(child, "lora_rank", None) == _HC_RANK
+            and rank == _HC_RANK
             and getattr(child, "hc_count", None) == _HC_COUNT
-            and getattr(child, "hidden_size", None) == _HC_DIM
+            and dim == _HC_DIM
             and hasattr(child, "input_mix_weight_down")
             and hasattr(child, "input_mix_weight_up")
         ):
@@ -871,12 +891,16 @@ def enable_qwen38_sm70_fp16_fused_hc(
             continue
         if not (
             getattr(child, "use_combine", False)
-            and getattr(child, "lora_rank", None) == _HC_RANK
+            and (dim, rank) in _HC_GEOMETRIES
             and getattr(child, "hc_count", None) == _HC_COUNT
-            and getattr(child, "hidden_size", None) == _HC_DIM
             and hasattr(child, "input_mix_weight_down_block_inject")
             and hasattr(child, "input_mix_weight_up")
         ):
+            continue
+        if dim == _QWEN4_HC_DIM:
+            if fused_enabled:
+                child._sm70_qwen38_fp16_fused_hc = True
+                qwen4_count += 1
             continue
         child._sm70_qwen38_fp16_fused_hc = True
         if ll_enabled:
@@ -932,6 +956,10 @@ def enable_qwen38_sm70_fp16_fused_hc(
         logger.info_once(
             "Prepared %d Qwen3.8 SM70 fused checkpoint-FP16 HC modules.",
             enabled_count,
+        )
+    if qwen4_count:
+        logger.info_once(
+            "Prepared %d Qwen4 SM70 fused checkpoint-FP16 HC modules.", qwen4_count
         )
 
 

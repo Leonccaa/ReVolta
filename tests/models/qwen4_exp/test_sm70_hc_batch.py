@@ -6,11 +6,18 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from torch.nn import functional as F
 
 import vllm.envs as envs
+from vllm.distributed import parallel_state
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.models.qwen4_exp.nvidia import sm70_fp16_gemv as gemv
 from vllm.models.qwen4_exp.nvidia import sm70_fp16_hc as hc
+from vllm.models.qwen4_exp.nvidia.hyperconnection import (
+    GatedResidual,
+    HyperConnectionConfig,
+)
+from vllm.models.qwen4_exp.nvidia.ops.hc import hc_gate_mix, hc_silu
 
 
 @pytest.fixture(autouse=True)
@@ -175,12 +182,72 @@ def test_hc_loader_tags_only_when_admitted(config, monkeypatch, enabled):
 
 
 @pytest.mark.parametrize("rows", [1, 2, 3, 8, 16, 17])
-def test_cpu_rejected_and_fake_shapes(rows, monkeypatch):
+@pytest.mark.parametrize("dim", [2560, 2048])
+def test_cpu_rejected_and_fake_shapes(rows, dim, monkeypatch):
     monkeypatch.setenv("VLLM_SM70_QWEN38_BATCH_FASTPATH", "1")
-    x = torch.empty(rows, 10240, dtype=torch.float16)
+    x = torch.empty(rows, 4 * dim, dtype=torch.float16)
     assert not hc._batch_runtime_ok(x, None, None)
     fake = hc._qwen38_sm70_fp16_fused_hc_fake(x, x, x, x, x)
-    assert [tuple(t.shape) for t in fake] == [(rows, 2560), (rows, 4)]
+    assert [tuple(t.shape) for t in fake] == [(rows, dim), (rows, 4)]
+
+
+def test_qwen4_hc_loader_keeps_full_unpacked_weights(config, monkeypatch):
+    monkeypatch.setattr(
+        parallel_state, "_TP", SimpleNamespace(rank_in_group=1, world_size=4)
+    )
+    monkeypatch.setattr(hc.current_platform, "is_device_capability", lambda _: True)
+    monkeypatch.setenv("VLLM_SM70_QWEN38_BATCH_FASTPATH", "1")
+    monkeypatch.setenv("VLLM_SM70_QWEN38_FUSED_HC_FP16", "0")
+    module = GatedResidual(
+        HyperConnectionConfig(hidden_size=2048, hc_lowrank=256, params_dtype=torch.half)
+    )
+    hc.enable_qwen38_sm70_fp16_fused_hc(module, torch.float16, config)
+    assert not getattr(module, "_sm70_qwen38_fp16_fused_hc", False)
+
+    monkeypatch.setenv("VLLM_SM70_QWEN38_FUSED_HC_FP16", "1")
+    hc.enable_qwen38_sm70_fp16_fused_hc(module, torch.float16, config)
+    assert module._sm70_qwen38_fp16_fused_hc
+    down = module.input_mix_weight_down_block_inject
+    up = module.input_mix_weight_up
+    assert module.pad_size == 12
+    assert down.weight.shape == (272, 8192) and up.weight.shape == (8192, 256)
+    for layer in (down, up):
+        assert type(layer.quant_method) is UnquantizedLinearMethod
+        assert not hasattr(layer, "_sm70_qwen38_hc_batch_role")
+
+
+def test_qwen4_hc_matches_dense(monkeypatch):
+    if hc.current_platform.is_cuda() and hc.current_platform.is_device_capability(
+        (7, 0)
+    ):
+        device = "cuda"
+    elif hc.triton.knobs.runtime.interpret:
+        device = "cpu"
+    else:
+        pytest.skip("Requires SM70 or the Triton interpreter")
+    generator = torch.Generator(device=device).manual_seed(7)
+
+    def randn(shape, scale):
+        return torch.randn(
+            shape, generator=generator, device=device, dtype=torch.float16
+        ).mul_(scale)
+
+    x = randn((1, 8192), 0.5)
+    down = randn((272, 8192), 0.02)
+    up = randn((8192, 256), 0.02)
+    projected = F.linear(x, down)
+    lora = hc_silu(projected[:, :256], 4)
+    reference = hc_gate_mix(x, F.linear(lora, up), 4), projected[:, 256:260]
+
+    if device == "cpu":
+        dense = torch.ops.vllm.qwen38_sm70_fp16_fused_hc(x, down, up)
+        for output, expected in zip(dense, reference):
+            assert output.is_contiguous()
+            torch.testing.assert_close(output, expected, rtol=0, atol=0)
+        monkeypatch.setattr(torch.Tensor, "is_cuda", True)
+    actual = torch.ops.vllm.qwen38_sm70_fp16_fused_hc(x, down, up)
+    for output, expected in zip(actual, reference):
+        torch.testing.assert_close(output, expected, rtol=2e-3, atol=2e-4)
 
 
 def test_packed_hc_survives_fake_export():

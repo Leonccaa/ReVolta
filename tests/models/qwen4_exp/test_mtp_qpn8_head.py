@@ -250,3 +250,46 @@ def test_static_draft_vocabulary_uses_the_qpn8_head(monkeypatch):
         None,
     )
     assert actual.tolist() == [(16384 + 7) * 3]
+
+
+@pytest.mark.parametrize(("rows", "split_k"), [(1, 8), (12, 8), (20, 16), (33, None)])
+def test_static_vocabulary_hot_top1_covers_multi_request_prefill(
+    monkeypatch, rows, split_k
+):
+    # Qwen4-35B-A3B: built-in 147,456-entry vocabulary, 36,864 rows per TP4 rank.
+    monkeypatch.setattr(
+        sm70_mtp_head,
+        "prepare_mtp_draft_qpn8_weight",
+        lambda weight: (torch.empty(1, dtype=torch.int8), torch.ones(1)),
+    )
+    gemms = []
+
+    def gemm(logits, hidden, codes, scales, *params):
+        gemms.append(params)
+        logits.fill_(0)
+
+    def hot_top1(pairs, logits, hot_ids):
+        assert logits.shape == (rows, 36864) and hot_ids.dtype == torch.int32
+        assert hot_ids[0].item() == 73728 and hot_ids[-1].item() == 73728 + 36863
+        pairs[:, 0] = 6
+        pairs[:, 1] = hot_ids[7].float()
+
+    monkeypatch.setattr(sm70_mtp_head._sm70_ops, "fp8_qpn8_gemm_sm70_out", gemm)
+    monkeypatch.setattr(
+        torch.ops._C, "sm70_mtp_hot_local_top1_out", hot_top1, raising=False
+    )
+    weight = SimpleNamespace(shape=(36864, 2048), device=torch.device("cpu"))
+    processor = sm70_mtp_head.MTPQPN8LogitsProcessor(36864, weight, hot_start=73728)
+    head = SimpleNamespace(weight=weight)
+    hidden = torch.zeros((rows, 2048), dtype=torch.float16)
+    if split_k is None:
+        fallback = torch.zeros((rows, 2))
+        monkeypatch.setattr(
+            lp.LogitsProcessor, "_get_local_top1_pair", lambda *a: fallback
+        )
+        assert processor._get_local_top1_pair(head, hidden, None) is fallback
+        assert not gemms
+        return
+    pairs = processor._get_local_top1_pair(head, hidden, None)
+    assert gemms == [(split_k, 2, True)]
+    assert pairs.tolist() == [[6, 73735]] * rows

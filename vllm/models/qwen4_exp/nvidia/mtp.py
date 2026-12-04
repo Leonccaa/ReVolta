@@ -785,7 +785,9 @@ class Qwen4ExpMTP(nn.Module, SupportsPP, Qwen4ExpMixtureOfExperts):
         # The draft-only pack only replaces greedy top-1 selection; full
         # logits still use the shared FP16 head.
         if static_draft_vocab is not None:
-            static_draft_vocab.logits_processor = MTPQPN8LogitsProcessor(n, weight)
+            static_draft_vocab.logits_processor = MTPQPN8LogitsProcessor(
+                n, weight, hot_start=head.shard_indices.org_vocab_start_index
+            )
             logger.info_once(
                 "SM70 greedy MTP static draft vocabulary QPN8 head enabled."
             )

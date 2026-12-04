@@ -9723,8 +9723,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING": env_var(
         lambda: os.getenv("VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING"),
         description=(
-            "SM70: mtp static draft vocab ranking. The consumer locations and "
-            "unset defaults are listed below."
+            "SM70: mtp static draft vocab ranking: a ranking artifact path, or "
+            "the built-in name qwen4_bpe_special (top Qwen4 BPE ids plus the 33 "
+            "special tokens; size defaults to 147456). The consumer locations "
+            "and unset defaults are listed below."
         ),
         category="configuration",
         declared_default="None",

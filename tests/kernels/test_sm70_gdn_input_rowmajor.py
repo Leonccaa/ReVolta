@@ -206,6 +206,32 @@ def test_graph_replay_of_route(weights, monkeypatch, m):
         assert _equal(captured, _native(new_x, wq, wb, rowmajor.PLAN)), seed
 
 
+@pytest.mark.parametrize("m", (4, 8, 16, 32, 64))
+def test_qwen4_graph_replay_against_linear(m):
+    rowmajor, _ = _modules()
+    rng = torch.Generator(device="cuda").manual_seed(m)
+    wq, wb = (
+        (torch.randn(n, 2048, device="cuda", generator=rng) * 0.02).half()
+        for n in (3072, 16)
+    )
+    x = torch.randn(m, 2048, device="cuda", dtype=torch.float16, generator=rng)
+    eager = torch.ops.vllm.qwen38_sm70_fp16_gdn_input(x, wq, wb)
+    assert _equal(eager, rowmajor.gdn_input_rowmajor(x, wq, wb))
+    assert [o.shape for o in eager] == [(m, n) for n in (2048, 1024, 8, 8)]
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = torch.ops.vllm.qwen38_sm70_fp16_gdn_input(x, wq, wb)
+    for _ in range(3):
+        x.normal_(generator=rng)
+        graph.replay()
+        assert _equal(captured, rowmajor.gdn_input_rowmajor(x, wq, wb))
+        qkvz, ba = F.linear(x, wq), F.linear(x, wb)
+        for got, ref in zip(_cat(captured), (qkvz, ba), strict=True):
+            diff = (got.float() - ref.float()).abs().max().item()
+            assert diff <= REL_TOL * ref.abs().max().item() + 2**-24
+
+
 @pytest.mark.parametrize("m", (2, 9, 16, 33, 48, 64))
 def test_route_when_set_and_unset(weights, monkeypatch, m):
     rowmajor, gemv = _modules()

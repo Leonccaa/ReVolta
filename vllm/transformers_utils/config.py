@@ -226,6 +226,17 @@ class HFConfigParser(ConfigParserBase):
                 trust_remote_code=trust_remote_code,
                 **kwargs,
             )
+        elif model_type == "qwen4_moe":
+            # Qwen4 MoE checkpoints run on the Qwen4Exp implementation; adapt
+            # their config until Transformers supports qwen4_moe configs.
+            for section in ("text", "vision"):
+                if f"{section}_config" in config_dict:
+                    config_dict[f"{section}_config"]["model_type"] = (
+                        f"qwen4_exp_{section}"
+                    )
+            config_dict["model_type"] = "qwen4_exp"
+            kwargs.setdefault("name_or_path", str(model))
+            config = _CONFIG_REGISTRY["qwen4_exp"].from_dict(config_dict, **kwargs)
         else:
             if model_type in _CONFIG_REGISTRY:
                 # Register the config class to AutoConfig to ensure it's used

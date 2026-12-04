@@ -1,17 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
+from importlib import import_module
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
 
-from vllm.config import VllmConfig
+from vllm.config import ModelConfig, VllmConfig
+from vllm.model_executor.model_loader.utils import get_model_architecture
 from vllm.model_executor.models.config import (
     Qwen3_5ForConditionalGenerationConfig,
     Qwen4ExpForConditionalGenerationConfig,
 )
+from vllm.models.qwen4_exp.config import Qwen4ExpTextConfig
 from vllm.models.qwen4_exp.nvidia.model_state import Qwen4ExpModelState
 from vllm.v1.attention.backends.short_conv_attn import (
     PleShortConvAttentionMetadataBuilder,
@@ -91,7 +95,11 @@ def test_sm70_route_accepts_multimodal_tower_and_preserves_mrope(
 
 @pytest.mark.parametrize(
     "architecture",
-    ["Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration"],
+    [
+        "Qwen4ExpForCausalLM",
+        "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
+    ],
 )
 def test_qwen4_exp_defaults_to_v2_even_when_quantized_moe(
     architecture: str,
@@ -106,6 +114,34 @@ def test_qwen4_exp_defaults_to_v2_even_when_quantized_moe(
     )
 
     assert VllmConfig._is_default_v2_model_runner_model(vllm_config)
+
+
+def test_qwen4_moe_checkpoint_config_loads(tmp_path) -> None:
+    """A `qwen4_moe` config.json with nested text/vision configs loads through
+    ModelConfig and resolves to the Qwen4Exp model implementation."""
+    text_config = Qwen4ExpTextConfig(
+        num_hidden_layers=2,
+        layer_types=["linear_attention", "full_attention"],
+        split_ngram_parts=128,
+    ).to_dict()
+    config = {
+        "model_type": "qwen4_moe",
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "text_config": {**text_config, "model_type": "qwen4_moe_text"},
+        "vision_config": {"model_type": "qwen4_moe_vision"},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+
+    model_config = ModelConfig(str(tmp_path), skip_tokenizer_init=True)
+
+    assert model_config.hf_config.model_type == "qwen4_exp"
+    assert model_config.hf_text_config.num_hidden_layers == 2
+    assert model_config.hf_text_config.split_ngram_parts == 128
+    assert model_config.architecture == "Qwen4MoeForConditionalGeneration"
+    model_cls, arch = get_model_architecture(model_config)
+    assert arch == "Qwen4MoeForConditionalGeneration"
+    qwen4_exp = import_module("vllm.models.qwen4_exp")
+    assert model_cls is qwen4_exp.Qwen4ExpForConditionalGeneration
 
 
 def test_qwen4_exp_rejects_explicit_v1_override(

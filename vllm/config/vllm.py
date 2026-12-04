@@ -85,6 +85,7 @@ DEFAULT_V2_MODEL_RUNNER_ARCHITECTURES = frozenset(
         "Qwen3ForCausalLM",
         "Qwen4ExpForCausalLM",
         "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
     }
 )
 _SM70_NOMTP_CUDAGRAPH_CAPTURE_SIZES = (1, 2, 4, 8, 16, 32)
@@ -185,8 +186,12 @@ def _is_sm70_qwen38_decode_compile_contract(
         return False
     architectures = set(getattr(model_config, "architectures", ()) or ())
     multimodal_config = getattr(model_config, "multimodal_config", None)
+    is_multimodal_class = bool(
+        architectures
+        & {"Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration"}
+    )
     supported_architecture = "Qwen4ExpForCausalLM" in architectures or (
-        "Qwen4ExpForConditionalGeneration" in architectures
+        is_multimodal_class
         and multimodal_config is not None
         and getattr(multimodal_config, "language_model_only", False)
     )
@@ -195,7 +200,7 @@ def _is_sm70_qwen38_decode_compile_contract(
     if (
         not supported_architecture
         and envs.VLLM_SM70_QWEN38_CONTRACT_MULTIMODAL
-        and "Qwen4ExpForConditionalGeneration" in architectures
+        and is_multimodal_class
     ):
         supported_architecture = True
     return bool(
@@ -457,6 +462,7 @@ def _gdn_spec_state_replay_reasons(
                 "Qwen3_5MoeForConditionalGeneration",
                 "Qwen4ExpForCausalLM",
                 "Qwen4ExpForConditionalGeneration",
+                "Qwen4MoeForConditionalGeneration",
             )
             or getattr(text_config, "linear_key_head_dim", None) != 128
             or getattr(text_config, "linear_value_head_dim", None) != 128
@@ -506,6 +512,7 @@ def _apply_default_mm_limits(
         and model_config.multimodal_config is not None
         and {
             "Qwen4ExpForConditionalGeneration",
+            "Qwen4MoeForConditionalGeneration",
             "HYV4FlashVLForConditionalGeneration",
         }.intersection(model_config.architectures or ())
     ):
@@ -1583,7 +1590,8 @@ class VllmConfig:
             else []
         )
         is_qwen4_exp = any(
-            architecture.startswith("Qwen4ExpFor") for architecture in architectures
+            architecture.startswith(("Qwen4ExpFor", "Qwen4MoeFor"))
+            for architecture in architectures
         )
         is_mrv2_dflash = (
             self.speculative_config is not None and self.speculative_config.use_dflash()
@@ -1686,7 +1694,9 @@ class VllmConfig:
         # Qwen4Exp is a hybrid MoE model whose QSA ring cache and PLE raw-token
         # inputs are implemented by Model Runner V2. Its quantized checkpoint
         # is therefore an explicit V2 route rather than a generic fallback.
-        if any(arch.startswith("Qwen4ExpFor") for arch in architectures):
+        if any(
+            arch.startswith(("Qwen4ExpFor", "Qwen4MoeFor")) for arch in architectures
+        ):
             return True
 
         # Hy4 Flash passes Engram lookback tokens through its V2 model state
@@ -2280,6 +2290,7 @@ class VllmConfig:
                 self.is_cpu_encoder_only
                 and {
                     "Qwen4ExpForConditionalGeneration",
+                    "Qwen4MoeForConditionalGeneration",
                     "HYV4FlashVLForConditionalGeneration",
                 }.intersection(self.model_config.architectures)
             )

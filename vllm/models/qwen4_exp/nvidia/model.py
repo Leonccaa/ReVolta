@@ -629,15 +629,20 @@ class Qwen4ExpDecoderLayer(nn.Module):
             # combine_and_mix returns the materialized multi-stream state of the
             # previous layer; reading it adds no work to the target path.
             assert aux_hidden_states is not None
-            aux_hidden_states.append(
-                # A copy: the feature must not alias the attention input.
-                block_input.clone()
-                if self.aux_hidden_state_block_input
-                else hc_stream_mean(hidden_states, self.hc_count)
-            )
+            if self.aux_hidden_state_block_input:
+                local = (
+                    sp_shard(block_input)
+                    if hc_sp and attn_hc._sm70_hc_prefill_gathers
+                    else block_input
+                )
+                aux_hidden_states.append(local.clone())
+            else:
+                aux_hidden_states.append(hc_stream_mean(hidden_states, self.hc_count))
 
         if hc_sp:
-            block_input = sp_all_gather(block_input)[: positions.shape[-1]]
+            if not attn_hc._sm70_hc_prefill_gathers:
+                block_input = sp_all_gather(block_input)
+            block_input = block_input[: positions.shape[-1]]
 
         if row_indices is not None:
             # Single-layer MTP uses all rows for cache writes, then only
@@ -697,7 +702,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
             hidden_states, pending_attn, injection, **hc_kwargs
         )
         if hc_sp:
-            block_input = sp_all_gather(block_input)[: positions.shape[-1]]
+            if not mlp_hc._sm70_hc_prefill_gathers:
+                block_input = sp_all_gather(block_input)
+            block_input = block_input[: positions.shape[-1]]
         if (
             peer_prefill
             and isinstance(self.mlp, Qwen4ExpSparseMoeBlock)
@@ -1432,10 +1439,13 @@ class Qwen4ExpForCausalLM(
                 )
                 if (
                     communicator.sm70_hc_prefill_peer is not None
-                    and self.vllm_config.kernel_config.sm70_skinny_pf_prefill
                     and self.vllm_config.lora_config is None
                 ):
-                    self._prepare_hc_sp_shared_experts()
+                    for module in self.model.modules():
+                        if isinstance(module, GatedResidual):
+                            module.prepare_sm70_hc_prefill_projection()
+                    if self.vllm_config.kernel_config.sm70_skinny_pf_prefill:
+                        self._prepare_hc_sp_shared_experts()
         config = copy.copy(self.vllm_config)
         config.compilation_config = copy.copy(config.compilation_config)
         compilation = config.compilation_config

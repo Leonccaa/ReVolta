@@ -120,8 +120,10 @@ def test_hc_sp_leaves_the_tp_sum_at_the_peer_boundary(monkeypatch, admitted):
     combine_and_mix = Mock(return_value=(hidden, local, injection))
     rs = Mock(return_value=local)
     layer = SimpleNamespace(
-        attn_hyper_connection=SimpleNamespace(mix=mix),
-        mlp_hyper_connection=SimpleNamespace(combine_and_mix=combine_and_mix),
+        attn_hyper_connection=SimpleNamespace(mix=mix, _sm70_hc_prefill_gathers=False),
+        mlp_hyper_connection=SimpleNamespace(
+            combine_and_mix=combine_and_mix, _sm70_hc_prefill_gathers=False
+        ),
         _sm70_hc_ar=False,
         _sm70_hc_ll=False,
         ple=None,

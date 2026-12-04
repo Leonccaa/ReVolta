@@ -13,7 +13,7 @@ from vllm import _custom_ops as ops
 from vllm.distributed import get_tp_group
 from vllm.distributed.parallel_state import model_parallel_is_initialized
 from vllm.logger import init_logger
-from vllm.models.common.ops.sequence_parallel import sp_reduce_scatter
+from vllm.models.common.ops.sequence_parallel import sp_all_gather, sp_reduce_scatter
 from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import direct_register_custom_op
 
@@ -28,7 +28,7 @@ _SYNC_BYTES = 256
 
 
 class HcPrefillPeerRuntime:
-    """Own the TP group's reusable RS banks and launch epochs."""
+    """Own the TP group's reusable RS and AG banks and launch epochs."""
 
     def __init__(
         self, group: ProcessGroup, device: torch.device, rank: int, max_rows: int
@@ -41,15 +41,25 @@ class HcPrefillPeerRuntime:
         self.rank = rank
         self.padded_max_rows = round_up(min(16384, max(1024, max_rows)), _TP_SIZE)
         self.rs_bank_bytes = self.padded_max_rows * _HIDDEN_SIZE * 2
+        self.ag_bank_bytes = self.rs_bank_bytes
         self._rs_ep_host = 0
+        self._ag_ep_host = 0
         self._rs_prestaged: tuple[int, int, bool, int, bool] | None = None
 
+        ag_offset = 2 * self.rs_bank_bytes
+        sync_offset = ag_offset + 2 * self.ag_bank_bytes
         with torch.accelerator.device_index(device.index):
             self.rs_ptrs = CustomAllreduce.create_shared_buffer(
-                2 * self.rs_bank_bytes + _SYNC_BYTES, group=group
+                sync_offset + _SYNC_BYTES, group=group
             )
-            self.rs_sync = [ptr + 2 * self.rs_bank_bytes for ptr in self.rs_ptrs]
+            self.rs_sync = [ptr + sync_offset for ptr in self.rs_ptrs]
+            self.ag_ptrs = [ptr + ag_offset for ptr in self.rs_ptrs]
+            self.ag_sync = [ptr + sync_offset + 128 for ptr in self.rs_ptrs]
             self.rs_ep = torch.zeros(2, dtype=torch.int32, device=device)
+            self.ag_ep = torch.zeros_like(self.rs_ep)
+            self._ag_pull_stream = torch.cuda.Stream(device=device, priority=-1)
+            self._ag_mix_event = torch.cuda.Event()
+            self._ag_pull_done_event = torch.cuda.Event()
             torch.accelerator.synchronize()
         dist.barrier(group=group)
         logger.info(
@@ -174,6 +184,49 @@ class HcPrefillPeerRuntime:
         self._rs_ep_host += 1
         return updated, normalized
 
+    def up_gate_mix_h2048_allgather(
+        self, x: torch.Tensor, lora: torch.Tensor, up_weight: torch.Tensor
+    ) -> torch.Tensor:
+        native = torch.ops.vllm_sm70_fn_prefill
+        local_rows = x.shape[0]
+        out_rows = _TP_SIZE * local_rows
+        args = (*self.ag_ptrs, *self.ag_sync, self.ag_ep, self.ag_bank_bytes, self.rank)
+        if out_rows > self.padded_max_rows:
+            output = x.new_empty((out_rows, _HIDDEN_SIZE))
+            native.hc_p2p_up_gate_mix_h2048_allgather(output, x, lora, up_weight, *args)
+        else:
+            slot = self._ag_ep_host & 1
+            ptr = self.ag_ptrs[self.rank] + slot * self.ag_bank_bytes
+            if local_rows >= 512:
+                main_stream = torch.cuda.current_stream(self.device)
+                native.hc_p2p_up_gate_mix_h2048_local_only(x, lora, up_weight, *args)
+                self._ag_mix_event.record(main_stream)
+                with torch.cuda.stream(self._ag_pull_stream):
+                    self._ag_pull_stream.wait_event(self._ag_mix_event)
+                    native.hc_p2p_gather_peers_async_h2048(
+                        out_rows,
+                        local_rows,
+                        *self.ag_ptrs,
+                        self.ag_sync[self.rank],
+                        self.ag_ep,
+                        self.ag_bank_bytes,
+                        self.rank,
+                        18,
+                    )
+                    self._ag_pull_done_event.record(self._ag_pull_stream)
+                # Consumers receive a complete view. The overlap path moves
+                # this dependency to their first read of the remote rows.
+                main_stream.wait_event(self._ag_pull_done_event)
+            else:
+                native.hc_p2p_up_gate_mix_h2048_peers_pull(
+                    x, lora, up_weight, out_rows, *args
+                )
+            output = native.wrap_ipc_half_2d(
+                ptr, out_rows, _HIDDEN_SIZE, self.device.index or 0
+            )
+        self._ag_ep_host += 1
+        return output
+
     def close(self) -> None:
         from vllm.distributed.device_communicators.custom_all_reduce import (
             CustomAllreduce,
@@ -255,4 +308,50 @@ direct_register_custom_op(
     op_name="qwen4exp_sm70_hc_prefill_combine_norm",
     op_func=_combine_norm,
     fake_impl=_combine_norm_fake,
+)
+
+
+def _project_allgather(
+    x: torch.Tensor,
+    down_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+    fixed_order: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    native = torch.ops.vllm_sm70_fn_prefill
+    x = x.contiguous()
+    rows = x.shape[0]
+    if fixed_order:
+        lora, injection = torch.ops.vllm.sm70_hc_prefill_down(x, down_weight)
+    else:
+        projected = torch.nn.functional.linear(x, down_weight)
+        lora = x.new_empty((rows, 256))
+        injection = x.new_empty((rows, _TP_SIZE))
+        native.hc_split_silu_h256(lora, injection, projected)
+    owner = get_tp_hc_prefill_peer()
+    if (
+        owner is not None
+        and 0 < rows <= owner.padded_max_rows
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        return owner.up_gate_mix_h2048_allgather(x, lora, up_weight), injection
+    block = x.new_empty((rows, _HIDDEN_SIZE))
+    native.hc_up_gate_mix_h2048(block, x, lora, up_weight)
+    return sp_all_gather(block), injection
+
+
+def _project_allgather_fake(
+    x: torch.Tensor,
+    down_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+    fixed_order: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return x.new_empty((x.shape[0] * _TP_SIZE, _HIDDEN_SIZE)), x.new_empty(
+        (x.shape[0], _TP_SIZE)
+    )
+
+
+direct_register_custom_op(
+    op_name="qwen4exp_sm70_hc_prefill_project_allgather",
+    op_func=_project_allgather,
+    fake_impl=_project_allgather_fake,
 )

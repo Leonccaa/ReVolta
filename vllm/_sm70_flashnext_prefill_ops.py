@@ -30,7 +30,7 @@ def has_sm70_flashnext_prefill_ops() -> bool:
 
 def has_sm70_hc_prefill_peer_ops() -> bool:
     return has_sm70_flashnext_prefill_ops() and hasattr(
-        torch.ops.vllm_sm70_fn_prefill, "hc_p2p_reduce_combine_norm"
+        torch.ops.vllm_sm70_fn_prefill, "hc_p2p_gather_peers_async_h2048"
     )
 
 

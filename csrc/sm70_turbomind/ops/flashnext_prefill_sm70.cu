@@ -1367,6 +1367,522 @@ void hc_p2p_reduce_combine_norm_out(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+__device__ __forceinline__ int smem_idx17(int row, int slot4) {
+  const int swz = slot4 ^ (row & 2) ^ ((row >> 3) & 1);
+  return (row >> 2) * 17 + (row & 3) * 4 + swz;
+}
+
+__global__ __launch_bounds__(32) void hc_p2p_barrier_kernel(
+    PeerPtrs4 sync_ptrs, unsigned* __restrict__ local_ep_ptr, int my_rank) {
+  const int tx = threadIdx.x;
+  if (tx >= 4) return;
+  const unsigned ep = *local_ep_ptr + 1u;
+  __threadfence_system();
+  unsigned* peer_flag = reinterpret_cast<unsigned*>(sync_ptrs.p[tx]) + my_rank;
+  p2p_st_u32(peer_flag, ep);
+
+  const unsigned* my_flag =
+      reinterpret_cast<const unsigned*>(sync_ptrs.p[my_rank]) + tx;
+  const long long t0 = clock64();
+  while (p2p_ld_u32(my_flag) < ep) {
+    if (clock64() - t0 > kPeerWaitCycles) __trap();
+  }
+  __syncwarp(0xfu);
+  if (tx == 0) {
+    *local_ep_ptr = ep;
+  }
+}
+
+__global__ __launch_bounds__(256, 3) void hc_p2p_gather_rows_kernel(
+    PeerPtrs4 ag_ptrs, uintptr_t my_sync_ptr,
+    const unsigned* __restrict__ ep_ptr, int64_t bank_elems,
+    half* __restrict__ out, int my_rank, int local_rows, int out_rows,
+    int row_width, int local_ctas = 16) {
+  const unsigned ep = *ep_ptr;
+  if (my_sync_ptr != 0) {
+    hc_p2p_wait_peers(my_sync_ptr, ep);
+  }
+  const int slot = static_cast<int>((ep - 1u) & 1u);
+  const int vec_per_row = row_width / 8;
+
+  int owner = my_rank;
+  int cta_idx = blockIdx.x;
+  int num_ctas = local_ctas;
+  const bool is_peer = (static_cast<int>(blockIdx.x) >= local_ctas);
+  if (is_peer) {
+    const int rel = static_cast<int>(blockIdx.x) - local_ctas;
+    const int p = rel % 3;
+    owner = (my_rank + 1 + p) & 3;
+    cta_idx = rel / 3;
+    num_ctas = (static_cast<int>(gridDim.x) - local_ctas) / 3;
+  }
+
+  const int g_base = owner * local_rows;
+  const int valid_rows = max(0, min(local_rows, out_rows - g_base));
+  const int64_t peer_vecs = static_cast<int64_t>(valid_rows) * vec_per_row;
+  const int64_t stride = static_cast<int64_t>(num_ctas) * 256;
+  const int64_t tid = static_cast<int64_t>(cta_idx) * 256 + threadIdx.x;
+
+  const uintptr_t owner_ptr =
+      (owner == 0)
+          ? ag_ptrs.p[0]
+          : ((owner == 1) ? ag_ptrs.p[1]
+                          : ((owner == 2) ? ag_ptrs.p[2] : ag_ptrs.p[3]));
+  const uint4* src =
+      reinterpret_cast<const uint4*>(reinterpret_cast<const half*>(owner_ptr) +
+                                     static_cast<int64_t>(slot) * bank_elems);
+  uint4* dst =
+      reinterpret_cast<uint4*>(out + static_cast<int64_t>(g_base) * row_width);
+  int64_t v = tid;
+  const int64_t s3 = stride * 3;
+  const int64_t s4 = stride * 4;
+  if (is_peer) {
+    for (; v + s3 < peer_vecs; v += s4) {
+      const uint4 u0 = p2p_ld_cv_u4(src + v);
+      const uint4 u1 = p2p_ld_cv_u4(src + v + stride);
+      const uint4 u2 = p2p_ld_cv_u4(src + v + stride * 2);
+      const uint4 u3 = p2p_ld_cv_u4(src + v + s3);
+      dst[v] = u0;
+      dst[v + stride] = u1;
+      dst[v + stride * 2] = u2;
+      dst[v + s3] = u3;
+    }
+    for (; v < peer_vecs; v += stride) {
+      dst[v] = p2p_ld_cv_u4(src + v);
+    }
+  } else {
+    for (; v + s3 < peer_vecs; v += s4) {
+      const uint4 u0 = __ldg(src + v);
+      const uint4 u1 = __ldg(src + v + stride);
+      const uint4 u2 = __ldg(src + v + stride * 2);
+      const uint4 u3 = __ldg(src + v + s3);
+      dst[v] = u0;
+      dst[v + stride] = u1;
+      dst[v + stride * 2] = u2;
+      dst[v + s3] = u3;
+    }
+    for (; v < peer_vecs; v += stride) {
+      dst[v] = __ldg(src + v);
+    }
+  }
+}
+
+template <int HD>
+__global__ __launch_bounds__(256, 3) void hc_p2p_gather_peers_only_kernel(
+    PeerPtrs4 ag_ptrs, uintptr_t my_sync_ptr,
+    const unsigned* __restrict__ ep_ptr, int64_t bank_elems, int my_rank,
+    int local_rows, int out_rows) {
+  constexpr int kVecsPerRow = HD / 8;
+  const unsigned ep = *ep_ptr;
+  if (my_sync_ptr != 0) {
+    hc_p2p_wait_peers(my_sync_ptr, ep);
+  }
+  const int slot = static_cast<int>((ep - 1u) & 1u);
+  const int p = blockIdx.x % 3;
+  const int owner = (my_rank + 1 + p) & 3;
+  const int cta_idx = blockIdx.x / 3;
+  const int num_ctas = gridDim.x / 3;
+
+  const int g_base = owner * local_rows;
+  const int valid_rows = max(0, min(local_rows, out_rows - g_base));
+  const int64_t peer_vecs = static_cast<int64_t>(valid_rows) * kVecsPerRow;
+  const int64_t stride = static_cast<int64_t>(num_ctas) * 256;
+  const int64_t tid = static_cast<int64_t>(cta_idx) * 256 + threadIdx.x;
+
+  const int64_t region_off = static_cast<int64_t>(slot) * bank_elems +
+                             static_cast<int64_t>(g_base) * HD;
+  const uintptr_t owner_ptr =
+      (owner == 0)
+          ? ag_ptrs.p[0]
+          : ((owner == 1) ? ag_ptrs.p[1]
+                          : ((owner == 2) ? ag_ptrs.p[2] : ag_ptrs.p[3]));
+  const uintptr_t my_ptr =
+      (my_rank == 0)
+          ? ag_ptrs.p[0]
+          : ((my_rank == 1) ? ag_ptrs.p[1]
+                            : ((my_rank == 2) ? ag_ptrs.p[2] : ag_ptrs.p[3]));
+  const uint4* src = reinterpret_cast<const uint4*>(
+      reinterpret_cast<const half*>(owner_ptr) + region_off);
+  uint4* dst =
+      reinterpret_cast<uint4*>(reinterpret_cast<half*>(my_ptr) + region_off);
+
+  int64_t v = tid;
+  const int64_t s3 = stride * 3;
+  const int64_t s4 = stride * 4;
+  for (; v + s3 < peer_vecs; v += s4) {
+    const uint4 u0 = p2p_ld_cv_u4(src + v);
+    const uint4 u1 = p2p_ld_cv_u4(src + v + stride);
+    const uint4 u2 = p2p_ld_cv_u4(src + v + stride * 2);
+    const uint4 u3 = p2p_ld_cv_u4(src + v + s3);
+    dst[v] = u0;
+    dst[v + stride] = u1;
+    dst[v + stride * 2] = u2;
+    dst[v + s3] = u3;
+  }
+  for (; v < peer_vecs; v += stride) {
+    dst[v] = p2p_ld_cv_u4(src + v);
+  }
+}
+
+void hc_p2p_gather_peers_async_h2048_out(int64_t out_rows, int64_t local_rows,
+                                         int64_t a0, int64_t a1, int64_t a2,
+                                         int64_t a3, int64_t my_sync,
+                                         torch::Tensor ep_state,
+                                         int64_t bank_bytes, int64_t my_rank,
+                                         int64_t num_ctas) {
+  const c10::cuda::CUDAGuard guard(ep_state.device());
+  if (local_rows <= 0) return;
+  const int64_t bank_elems = bank_bytes / sizeof(half);
+  auto stream = at::cuda::getCurrentCUDAStream();
+
+  PeerPtrs4 ag_ptrs{{static_cast<uintptr_t>(a0), static_cast<uintptr_t>(a1),
+                     static_cast<uintptr_t>(a2), static_cast<uintptr_t>(a3)}};
+  unsigned* ep_ptr = reinterpret_cast<unsigned*>(ep_state.data_ptr<int32_t>());
+  const int rk = static_cast<int>(my_rank);
+  const int ctas = std::max(3, ((static_cast<int>(num_ctas) + 2) / 3) * 3);
+  hc_p2p_gather_peers_only_kernel<2048><<<ctas, 256, 0, stream>>>(
+      ag_ptrs, static_cast<uintptr_t>(my_sync), ep_ptr, bank_elems, rk,
+      static_cast<int>(local_rows), static_cast<int>(out_rows));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+__global__ __launch_bounds__(128, 8) void hc_split_silu_h256_kernel(
+    half* __restrict__ lora, half* __restrict__ inj,
+    const half* __restrict__ projected, int M, int proj_stride) {
+  const int m = blockIdx.x;
+  if (m >= M) return;
+  const int tx = threadIdx.x;  // 0..127 -> 2 halves each = 256
+  const half* row_in = projected + static_cast<size_t>(m) * proj_stride;
+  const half2 v = __ldg(reinterpret_cast<const half2*>(row_in + tx * 2));
+  const float x0 = __half2float(__low2half(v)) * 0.25f;
+  const float x1 = __half2float(__high2half(v)) * 0.25f;
+  *reinterpret_cast<half2*>(lora + static_cast<size_t>(m) * 256 + tx * 2) =
+      __floats2half2_rn(x0 / (1.0f + expf(-x0)), x1 / (1.0f + expf(-x1)));
+  if (inj != nullptr && tx < 2) {
+    *reinterpret_cast<half2*>(inj + static_cast<size_t>(m) * 4 + tx * 2) =
+        __ldg(reinterpret_cast<const half2*>(row_in + 256 + tx * 2));
+  }
+}
+
+void hc_split_silu_h256_out(torch::Tensor lora,
+                            std::optional<torch::Tensor> inj,
+                            torch::Tensor projected) {
+  const c10::cuda::CUDAGuard guard(projected.device());
+  const int M = static_cast<int>(projected.size(0));
+  if (M == 0) return;
+  const int proj_stride = static_cast<int>(projected.stride(0));
+  half* inj_ptr = (inj.has_value() && inj->defined())
+                      ? reinterpret_cast<half*>(inj->data_ptr())
+                      : nullptr;
+  auto stream = at::cuda::getCurrentCUDAStream();
+  hc_split_silu_h256_kernel<<<M, 128, 0, stream>>>(
+      reinterpret_cast<half*>(lora.data_ptr()), inj_ptr,
+      reinterpret_cast<const half*>(projected.data_ptr()), M, proj_stride);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// Computes CTA_M=64 rows x CTA_C=32 cols across ALL 4 STREAMS in ONE K=256 pass
+// (loads lora ONCE instead of 4x!), stages exact FP16 gate into 16B-aligned
+// s_gate[64][4][40], reads x via 100% coalesced uint4!
+template <bool TO_IPC, bool INLINE_SIGNAL, bool OFFSET_BY_RANK>
+__global__ __launch_bounds__(256, 2) void hc_up_all4_gate_mix_h2048_kernel(
+    half* __restrict__ out_or_ag, PeerPtrs4 sync_ptrs,
+    unsigned* __restrict__ ep_ptr, int64_t bank_elems,
+    const half* __restrict__ x, const half* __restrict__ lora,
+    const half* __restrict__ full_up, int my_rank, int local_rows) {
+  const int c_blk = blockIdx.x;  // 0..63 -> 32 cols each = 2048 cols
+  const int m_start = blockIdx.y * 64;
+  const int m_count = max(0, min(64, local_rows - m_start));
+  const int slot = TO_IPC ? static_cast<int>(*ep_ptr & 1u) : 0;
+
+  if (m_count > 0) {
+    constexpr int kHd = 2048;
+    constexpr int kLora = 256;
+    constexpr int kStepK = 32;
+    constexpr int kNumStages = kLora / kStepK;  // 8
+
+    union SharedHcUpAll4H2048 {
+      struct {
+        uint4 s_A[2][16 * 17];             //  8,704 B: [64, 32] lora
+        uint4 s_B[2][32 * 17];             // 17,408 B: [4 * 32, 32] full_up
+      } mainloop;                          // 26,112 B <= 48 KiB -> 2 CTAs/SM!
+      alignas(16) half s_gate[64][4][40];  // 20,480 B
+    };
+    __shared__ __align__(16) SharedHcUpAll4H2048 smem;
+
+    const int tx = threadIdx.x;    // 0..255
+    const int lane = tx & 31;      // 0..31
+    const int warp = tx >> 5;      // 0..7
+    const int warp_m = warp >> 2;  // 0..1 -> 32 rows each = 64 rows
+    const int warp_s = warp & 3;   // 0..3 -> stream 0..3 (32 cols each!)
+
+    const int a_r = tx >> 2;  // 0..63
+    const int a_s = tx & 3;   // 0..3
+    const int a_smem_idx = smem_idx17(a_r, a_s);
+    const half* a_base =
+        (a_r < m_count)
+            ? (lora + static_cast<size_t>(m_start + a_r) * kLora + a_s * 8)
+            : nullptr;
+
+    const int b_r0 = tx >> 2;    // 0..63  -> streams 0..1, cols 0..31
+    const int b_r1 = b_r0 + 64;  // 64..127 -> streams 2..3, cols 0..31
+    const int b_s = tx & 3;      // 0..3
+    const int b_smem_idx0 = smem_idx17(b_r0, b_s);
+    const int b_smem_idx1 = smem_idx17(b_r1, b_s);
+    const half* b_ptr0 =
+        full_up +
+        static_cast<size_t>((b_r0 >> 5) * kHd + c_blk * 32 + (b_r0 & 31)) *
+            kLora +
+        b_s * 8;
+    const half* b_ptr1 =
+        full_up +
+        static_cast<size_t>((b_r1 >> 5) * kHd + c_blk * 32 + (b_r1 & 31)) *
+            kLora +
+        b_s * 8;
+
+    {
+      const uint4 av = a_base ? __ldg(reinterpret_cast<const uint4*>(a_base))
+                              : make_uint4(0, 0, 0, 0);
+      const uint4 bv0 = __ldg(reinterpret_cast<const uint4*>(b_ptr0));
+      const uint4 bv1 = __ldg(reinterpret_cast<const uint4*>(b_ptr1));
+      smem.mainloop.s_A[0][a_smem_idx] = av;
+      smem.mainloop.s_B[0][b_smem_idx0] = bv0;
+      smem.mainloop.s_B[0][b_smem_idx1] = bv1;
+    }
+    __syncthreads();
+
+    const int mma_row = (lane & 3) + ((lane & 16) ? 4 : 0);
+    const int quad = (lane >> 2) & 3;
+    const int b_col = warp_s * 32 + quad * 8 + mma_row;
+    const int m_base = warp_m * 32;
+    const int r0 = m_base + mma_row;
+
+    float acc0[8] = {}, acc1[8] = {}, acc2[8] = {}, acc3[8] = {};
+
+#pragma unroll
+    for (int st = 0; st < kNumStages; ++st) {
+      const int cur = st & 1;
+      const int nxt = cur ^ 1;
+      uint4 av = make_uint4(0, 0, 0, 0);
+      uint4 bv0 = make_uint4(0, 0, 0, 0);
+      uint4 bv1 = make_uint4(0, 0, 0, 0);
+      if (st + 1 < kNumStages) {
+        const int k_next = (st + 1) * kStepK;
+        if (a_base) av = __ldg(reinterpret_cast<const uint4*>(a_base + k_next));
+        bv0 = __ldg(reinterpret_cast<const uint4*>(b_ptr0 + k_next));
+        bv1 = __ldg(reinterpret_cast<const uint4*>(b_ptr1 + k_next));
+      }
+
+      if (m_base < m_count) {
+#pragma unroll
+        for (int sl = 0; sl < 4; ++sl) {
+          const uint4 b = smem.mainloop.s_B[cur][smem_idx17(b_col, sl)];
+          uint4 a = smem.mainloop.s_A[cur][smem_idx17(r0, sl)];
+          FN_MMA_884_RC(acc0, a.x, a.y, b.x, b.y);
+          FN_MMA_884_RC(acc0, a.z, a.w, b.z, b.w);
+          a = smem.mainloop.s_A[cur][smem_idx17(r0 + 8, sl)];
+          FN_MMA_884_RC(acc1, a.x, a.y, b.x, b.y);
+          FN_MMA_884_RC(acc1, a.z, a.w, b.z, b.w);
+          a = smem.mainloop.s_A[cur][smem_idx17(r0 + 16, sl)];
+          FN_MMA_884_RC(acc2, a.x, a.y, b.x, b.y);
+          FN_MMA_884_RC(acc2, a.z, a.w, b.z, b.w);
+          a = smem.mainloop.s_A[cur][smem_idx17(r0 + 24, sl)];
+          FN_MMA_884_RC(acc3, a.x, a.y, b.x, b.y);
+          FN_MMA_884_RC(acc3, a.z, a.w, b.z, b.w);
+        }
+      }
+
+      if (st + 1 < kNumStages) {
+        smem.mainloop.s_A[nxt][a_smem_idx] = av;
+        smem.mainloop.s_B[nxt][b_smem_idx0] = bv0;
+        smem.mainloop.s_B[nxt][b_smem_idx1] = bv1;
+      }
+      __syncthreads();
+    }
+
+    const int r_sub = ((lane & 16) ? 4 : 0) | (lane & 1);
+    const int c_sub = quad * 8 + (((lane >> 1) & 1) << 1);
+    auto stage_gate8 = [&](const float (&acc)[8], int row_base) {
+      if (row_base >= m_count) return;
+      const int rb0 = row_base + r_sub;
+      const int rb2 = rb0 + 2;
+      *reinterpret_cast<half2*>(&smem.s_gate[rb0][warp_s][c_sub]) =
+          __floats2half2_rn(acc[0], acc[1]);
+      *reinterpret_cast<half2*>(&smem.s_gate[rb2][warp_s][c_sub]) =
+          __floats2half2_rn(acc[2], acc[3]);
+      *reinterpret_cast<half2*>(&smem.s_gate[rb0][warp_s][c_sub + 4]) =
+          __floats2half2_rn(acc[4], acc[5]);
+      *reinterpret_cast<half2*>(&smem.s_gate[rb2][warp_s][c_sub + 4]) =
+          __floats2half2_rn(acc[6], acc[7]);
+    };
+    stage_gate8(acc0, m_base + 0);
+    stage_gate8(acc1, m_base + 8);
+    stage_gate8(acc2, m_base + 16);
+    stage_gate8(acc3, m_base + 24);
+    __syncthreads();
+
+    const int orow = tx >> 2;        // 0..63
+    const int ocol8 = (tx & 3) * 8;  // 0, 8, 16, 24
+    if (orow < m_count) {
+      const int col_glb = c_blk * 32 + ocol8;
+      float mix[8] = {};
+#pragma unroll
+      for (int s = 0; s < 4; ++s) {
+        const int64_t x_off =
+            (static_cast<int64_t>(m_start + orow) * 4 + s) * kHd + col_glb;
+        const uint4 xu = __ldg(reinterpret_cast<const uint4*>(x + x_off));
+        const uint4 gu =
+            *reinterpret_cast<const uint4*>(&smem.s_gate[orow][s][ocol8]);
+        const half* xh = reinterpret_cast<const half*>(&xu);
+        const half* gh = reinterpret_cast<const half*>(&gu);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          const float gf = __half2float(gh[j]);
+          const float sig = 1.0f / (1.0f + expf(-gf));
+          mix[j] = __fmaf_rn(sig, __half2float(xh[j]), mix[j]);
+        }
+      }
+      uint4 out_u4;
+      half* oh = reinterpret_cast<half*>(&out_u4);
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        oh[j] = __float2half_rn(mix[j] * 0.25f);
+      }
+      half* dst = out_or_ag;
+      if constexpr (TO_IPC) {
+        dst += static_cast<int64_t>(slot) * bank_elems;
+        if constexpr (OFFSET_BY_RANK) {
+          dst += static_cast<int64_t>(my_rank * local_rows) * kHd;
+        }
+      }
+      *reinterpret_cast<uint4*>(
+          dst + static_cast<int64_t>(m_start + orow) * kHd + col_glb) = out_u4;
+    }
+  }
+  if constexpr (INLINE_SIGNAL) {
+    hc_p2p_signal_last_cta(sync_ptrs, ep_ptr, my_rank);
+  }
+}
+
+static void ensure_hc_up_all4_h2048_configured(int cur_dev) {
+  static bool configured_h2048_all4[16] = {};
+  if (cur_dev >= 0 && cur_dev < 16 && !configured_h2048_all4[cur_dev]) {
+    C10_CUDA_CHECK(cudaFuncSetAttribute(
+        hc_up_all4_gate_mix_h2048_kernel<false, false, false>,
+        cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(
+        hc_up_all4_gate_mix_h2048_kernel<true, false, false>,
+        cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(
+        hc_up_all4_gate_mix_h2048_kernel<true, true, true>,
+        cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+    configured_h2048_all4[cur_dev] = true;
+  }
+}
+
+void hc_up_gate_mix_h2048_out(torch::Tensor block_out, torch::Tensor x,
+                              torch::Tensor lora, torch::Tensor full_up) {
+  const c10::cuda::CUDAGuard guard(x.device());
+  const int rows = static_cast<int>(x.size(0));
+  if (rows == 0) return;
+  ensure_hc_up_all4_h2048_configured(x.device().index());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  PeerPtrs4 dummy_sync{{0, 0, 0, 0}};
+  hc_up_all4_gate_mix_h2048_kernel<false, false, false>
+      <<<dim3(64, (rows + 63) / 64), 256, 0, stream>>>(
+          reinterpret_cast<half*>(block_out.data_ptr()), dummy_sync, nullptr, 0,
+          reinterpret_cast<const half*>(x.data_ptr()),
+          reinterpret_cast<const half*>(lora.data_ptr()),
+          reinterpret_cast<const half*>(full_up.data_ptr()), 0, rows);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void hc_p2p_up_gate_mix_h2048_allgather_out(
+    torch::Tensor block_out, torch::Tensor x, torch::Tensor lora,
+    torch::Tensor full_up, int64_t a0, int64_t a1, int64_t a2, int64_t a3,
+    int64_t s0, int64_t s1, int64_t s2, int64_t s3, torch::Tensor ep_state,
+    int64_t bank_bytes, int64_t my_rank) {
+  const c10::cuda::CUDAGuard guard(x.device());
+  const int local_rows = static_cast<int>(x.size(0));
+  if (local_rows == 0) return;
+  const int out_rows = static_cast<int>(block_out.size(0));
+  const int64_t bank_elems = bank_bytes / sizeof(half);
+  ensure_hc_up_all4_h2048_configured(x.device().index());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  PeerPtrs4 ag_ptrs{{static_cast<uintptr_t>(a0), static_cast<uintptr_t>(a1),
+                     static_cast<uintptr_t>(a2), static_cast<uintptr_t>(a3)}};
+  PeerPtrs4 sync_ptrs{{static_cast<uintptr_t>(s0), static_cast<uintptr_t>(s1),
+                       static_cast<uintptr_t>(s2), static_cast<uintptr_t>(s3)}};
+  unsigned* ep_ptr = reinterpret_cast<unsigned*>(ep_state.data_ptr<int32_t>());
+  const int rk = static_cast<int>(my_rank);
+  hc_up_all4_gate_mix_h2048_kernel<true, false, false>
+      <<<dim3(64, (local_rows + 63) / 64), 256, 0, stream>>>(
+          reinterpret_cast<half*>(ag_ptrs.p[rk]), sync_ptrs, ep_ptr, bank_elems,
+          reinterpret_cast<const half*>(x.data_ptr()),
+          reinterpret_cast<const half*>(lora.data_ptr()),
+          reinterpret_cast<const half*>(full_up.data_ptr()), rk, local_rows);
+  hc_p2p_barrier_kernel<<<1, 32, 0, stream>>>(sync_ptrs, ep_ptr, rk);
+  hc_p2p_gather_rows_kernel<<<256, 256, 0, stream>>>(
+      ag_ptrs, 0, ep_ptr, bank_elems,
+      reinterpret_cast<half*>(block_out.data_ptr()), rk, local_rows, out_rows,
+      2048);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void hc_p2p_up_gate_mix_h2048_local_only_out(
+    torch::Tensor x, torch::Tensor lora, torch::Tensor full_up, int64_t a0,
+    int64_t a1, int64_t a2, int64_t a3, int64_t s0, int64_t s1, int64_t s2,
+    int64_t s3, torch::Tensor ep_state, int64_t bank_bytes, int64_t my_rank) {
+  const c10::cuda::CUDAGuard guard(x.device());
+  const int local_rows = static_cast<int>(x.size(0));
+  if (local_rows == 0) return;
+  const int64_t bank_elems = bank_bytes / sizeof(half);
+  ensure_hc_up_all4_h2048_configured(x.device().index());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  PeerPtrs4 ag_ptrs{{static_cast<uintptr_t>(a0), static_cast<uintptr_t>(a1),
+                     static_cast<uintptr_t>(a2), static_cast<uintptr_t>(a3)}};
+  PeerPtrs4 sync_ptrs{{static_cast<uintptr_t>(s0), static_cast<uintptr_t>(s1),
+                       static_cast<uintptr_t>(s2), static_cast<uintptr_t>(s3)}};
+  unsigned* ep_ptr = reinterpret_cast<unsigned*>(ep_state.data_ptr<int32_t>());
+  const int rk = static_cast<int>(my_rank);
+  hc_up_all4_gate_mix_h2048_kernel<true, true, true>
+      <<<dim3(64, (local_rows + 63) / 64), 256, 0, stream>>>(
+          reinterpret_cast<half*>(ag_ptrs.p[rk]), sync_ptrs, ep_ptr, bank_elems,
+          reinterpret_cast<const half*>(x.data_ptr()),
+          reinterpret_cast<const half*>(lora.data_ptr()),
+          reinterpret_cast<const half*>(full_up.data_ptr()), rk, local_rows);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void hc_p2p_up_gate_mix_h2048_peers_pull_out(
+    torch::Tensor x, torch::Tensor lora, torch::Tensor full_up,
+    int64_t out_rows, int64_t a0, int64_t a1, int64_t a2, int64_t a3,
+    int64_t s0, int64_t s1, int64_t s2, int64_t s3, torch::Tensor ep_state,
+    int64_t bank_bytes, int64_t my_rank) {
+  const c10::cuda::CUDAGuard guard(x.device());
+  const int local_rows = static_cast<int>(x.size(0));
+  if (local_rows == 0) return;
+  const int64_t bank_elems = bank_bytes / sizeof(half);
+  ensure_hc_up_all4_h2048_configured(x.device().index());
+  auto stream = at::cuda::getCurrentCUDAStream();
+  PeerPtrs4 ag_ptrs{{static_cast<uintptr_t>(a0), static_cast<uintptr_t>(a1),
+                     static_cast<uintptr_t>(a2), static_cast<uintptr_t>(a3)}};
+  PeerPtrs4 sync_ptrs{{static_cast<uintptr_t>(s0), static_cast<uintptr_t>(s1),
+                       static_cast<uintptr_t>(s2), static_cast<uintptr_t>(s3)}};
+  unsigned* ep_ptr = reinterpret_cast<unsigned*>(ep_state.data_ptr<int32_t>());
+  const int rk = static_cast<int>(my_rank);
+  hc_up_all4_gate_mix_h2048_kernel<true, true, true>
+      <<<dim3(64, (local_rows + 63) / 64), 256, 0, stream>>>(
+          reinterpret_cast<half*>(ag_ptrs.p[rk]), sync_ptrs, ep_ptr, bank_elems,
+          reinterpret_cast<const half*>(x.data_ptr()),
+          reinterpret_cast<const half*>(lora.data_ptr()),
+          reinterpret_cast<const half*>(full_up.data_ptr()), rk, local_rows);
+  hc_p2p_gather_peers_only_kernel<2048>
+      <<<240, 256, 0, stream>>>(ag_ptrs, sync_ptrs.p[rk], ep_ptr, bank_elems,
+                                rk, local_rows, static_cast<int>(out_rows));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 torch::Tensor wrap_ipc_half_2d(int64_t ptr, int64_t rows, int64_t cols,
                                int64_t device_idx) {
   auto opts = torch::TensorOptions()
@@ -1381,6 +1897,48 @@ torch::Tensor wrap_ipc_half_2d(int64_t ptr, int64_t rows, int64_t cols,
 }  // namespace vllm_fn_sm70
 
 TORCH_LIBRARY_FRAGMENT(vllm_sm70_fn_prefill, m) {
+  m.def(
+      "hc_split_silu_h256(Tensor(a!) lora, Tensor(b!)? inj, Tensor projected) "
+      "-> ()");
+  m.impl("hc_split_silu_h256", torch::kCUDA,
+         &vllm_fn_sm70::hc_p2p::hc_split_silu_h256_out);
+
+  m.def(
+      "hc_up_gate_mix_h2048(Tensor(a!) block_out, Tensor x, Tensor lora, "
+      "Tensor full_up) -> ()");
+  m.impl("hc_up_gate_mix_h2048", torch::kCUDA,
+         &vllm_fn_sm70::hc_p2p::hc_up_gate_mix_h2048_out);
+
+  m.def(
+      "hc_p2p_up_gate_mix_h2048_allgather(Tensor(a!) block_out, Tensor x, "
+      "Tensor lora, Tensor full_up, int a0, int a1, int a2, int a3, int s0, "
+      "int s1, int s2, int s3, Tensor(b!) ep_state, int bank_bytes, "
+      "int my_rank) -> ()");
+  m.impl("hc_p2p_up_gate_mix_h2048_allgather", torch::kCUDA,
+         &vllm_fn_sm70::hc_p2p::hc_p2p_up_gate_mix_h2048_allgather_out);
+
+  m.def(
+      "hc_p2p_up_gate_mix_h2048_local_only(Tensor x, Tensor lora, "
+      "Tensor full_up, int a0, int a1, int a2, int a3, int s0, int s1, int s2, "
+      "int s3, Tensor(a!) ep_state, int bank_bytes, int my_rank) -> ()");
+  m.impl("hc_p2p_up_gate_mix_h2048_local_only", torch::kCUDA,
+         &vllm_fn_sm70::hc_p2p::hc_p2p_up_gate_mix_h2048_local_only_out);
+
+  m.def(
+      "hc_p2p_up_gate_mix_h2048_peers_pull(Tensor x, Tensor lora, "
+      "Tensor full_up, int out_rows, int a0, int a1, int a2, int a3, int s0, "
+      "int s1, int s2, int s3, Tensor(a!) ep_state, int bank_bytes, "
+      "int my_rank) -> ()");
+  m.impl("hc_p2p_up_gate_mix_h2048_peers_pull", torch::kCUDA,
+         &vllm_fn_sm70::hc_p2p::hc_p2p_up_gate_mix_h2048_peers_pull_out);
+
+  m.def(
+      "hc_p2p_gather_peers_async_h2048(int out_rows, int local_rows, int a0, "
+      "int a1, int a2, int a3, int my_sync, Tensor ep_state, int bank_bytes, "
+      "int my_rank, int num_ctas) -> ()");
+  m.impl("hc_p2p_gather_peers_async_h2048", torch::kCUDA,
+         &vllm_fn_sm70::hc_p2p::hc_p2p_gather_peers_async_h2048_out);
+
   m.def("shared_gate_mul_inplace(Tensor(a!) out, Tensor gate_logits) -> ()");
   m.impl("shared_gate_mul_inplace", torch::kCUDA,
          &vllm_fn_sm70::shared_gate_mul_inplace_out);

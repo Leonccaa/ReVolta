@@ -231,7 +231,7 @@ def test_load_pin_protects_blocks_until_freed_and_released(monkeypatch):
     reports the copies before the free finished. Observable: a save that needs
     eviction cannot reclaim a still-pinned loaded entry."""
     # 2 blocks, both occupied by "a" (ready).
-    s = _make_scheduler(monkeypatch, num_blocks=2)
+    s = _make_scheduler(monkeypatch, num_blocks=2, ec_role="ec_consumer")
     _seed_cached(s, "a", n_blocks=2)
 
     # Load "a" — pins it.
@@ -242,15 +242,37 @@ def test_load_pin_protects_blocks_until_freed_and_released(monkeypatch):
 
     # Still resident: a report for it is not expected and must not unpin.
     s.update_connector_output(_WorkerOutput(loads=[transfer_id]))
-    assert _can_evict(s, "b", 2) is False
+    assert not _evictable(s, "a")
 
     # Freed: the release goes out, but the blocks hold until it is reported.
     meta = s.build_connector_meta(scheduler_output=scheduler_step(freed=("a",)))
     assert meta.releases == [transfer_id]
-    assert _can_evict(s, "c", 2) is False
+    assert not _evictable(s, "a")
 
     s.update_connector_output(_WorkerOutput(loads=[transfer_id]))
-    assert _can_evict(s, "d", 2) is True
+    assert _evictable(s, "a")
+    s.shutdown()
+
+
+def _evictable(s: ECCPUScheduler, mm_hash: str) -> bool:
+    """Whether the region may reclaim the blocks of a consumer's entry."""
+    return s._cache.get(mm_hash).evictable
+
+
+def test_ec_both_load_pin_holds_until_copy_completes(monkeypatch):
+    """An ec_both instance copies loads whole to the GPU: the pin is released
+    once every rank reports its copy, without waiting for a free."""
+    s = _make_scheduler(monkeypatch, num_blocks=2)
+    _seed_cached(s, "a", n_blocks=2)
+    s.update_state_after_alloc(_Request([_Feature("a")]), 0)
+    meta = s.build_connector_meta(scheduler_output=scheduler_step())
+    (transfer_id,) = _load_ids(meta)
+    assert _can_evict(s, "b", 2) is False
+    assert s.has_pending_push_work() is True
+
+    s.update_connector_output(_WorkerOutput(loads=[transfer_id]))
+    assert s.has_pending_push_work() is False
+    assert _can_evict(s, "c", 2) is True
     s.shutdown()
 
 
@@ -273,7 +295,9 @@ def test_release_needs_every_participant_before_unpin(monkeypatch):
     This is the multi-rank case: each rank copies rows from the same CPU
     blocks, so the blocks stay in use until the last rank is done.
     """
-    s = _make_scheduler(monkeypatch, num_blocks=2, tensor_parallel_size=2)
+    s = _make_scheduler(
+        monkeypatch, num_blocks=2, tensor_parallel_size=2, ec_role="ec_consumer"
+    )
     _seed_cached(s, "a", n_blocks=2)
 
     s.update_state_after_alloc(_Request([_Feature("a")]), 0)
@@ -284,13 +308,13 @@ def test_release_needs_every_participant_before_unpin(monkeypatch):
 
     # First rank reports: still in use by the second, so "a" must hold.
     s.update_connector_output(_WorkerOutput(loads=[transfer_id]))
-    assert _can_evict(s, "b", 2) is False
+    assert not _evictable(s, "a")
     assert s.has_pending_push_work() is True
 
     # Second rank reports: now it is genuinely free.
     s.update_connector_output(_WorkerOutput(loads=[transfer_id]))
     assert s.has_pending_push_work() is False
-    assert _can_evict(s, "c", 2) is True
+    assert _evictable(s, "a")
     s.shutdown()
 
 
@@ -301,7 +325,9 @@ def test_late_report_does_not_release_a_later_load_of_same_hash(monkeypatch):
     This is what the transfer id is for: mm_hash identifies a cache entry, not
     a transfer, so it cannot tell the two dispatches apart.
     """
-    s = _make_scheduler(monkeypatch, num_blocks=2, tensor_parallel_size=2)
+    s = _make_scheduler(
+        monkeypatch, num_blocks=2, tensor_parallel_size=2, ec_role="ec_consumer"
+    )
     _seed_cached(s, "a", n_blocks=2)
 
     # First dispatch, freed and fully reported by both ranks → pin released.
@@ -320,7 +346,7 @@ def test_late_report_does_not_release_a_later_load_of_same_hash(monkeypatch):
     # A replayed report for the first dispatch must be ignored entirely.
     s.update_connector_output(_WorkerOutput(loads=[first_id, first_id]))
     assert s.has_pending_push_work() is True
-    assert _can_evict(s, "b", 2) is False
+    assert not _evictable(s, "a")
     s.shutdown()
 
 
@@ -332,7 +358,7 @@ def test_resident_load_survives_chunks_sharing_and_preemption(monkeypatch):
     allocates again in one pass is never freed on the worker, so it keeps its
     load. Preemption frees the entry; a recompute loads it again.
     """
-    s = _make_scheduler(monkeypatch, num_blocks=2)
+    s = _make_scheduler(monkeypatch, num_blocks=2, ec_role="ec_consumer")
     _seed_cached(s, "a", n_blocks=2)
     req1, req2 = _Request([_Feature("a")]), _Request([_Feature("a")])
 
@@ -364,7 +390,7 @@ def test_resident_load_survives_chunks_sharing_and_preemption(monkeypatch):
 def test_encoder_cache_reset_releases_resident_loads(monkeypatch):
     """A reset drops GPU encoder cache entries without freeing them; their
     loads are released, and the next allocation loads again."""
-    s = _make_scheduler(monkeypatch, num_blocks=2)
+    s = _make_scheduler(monkeypatch, num_blocks=2, ec_role="ec_consumer")
     _seed_cached(s, "a", n_blocks=2)
     s.update_state_after_alloc(_Request([_Feature("a")]), 0)
     (first_id,) = _load_ids(s.build_connector_meta(scheduler_step()))
@@ -503,7 +529,7 @@ def test_has_pending_push_work_tracks_inflight_save(monkeypatch):
 def test_has_pending_push_work_tracks_inflight_release(monkeypatch):
     """A resident load is idle work; a release keeps push work pending until
     its completion report unpins the entry."""
-    s = _make_scheduler(monkeypatch)
+    s = _make_scheduler(monkeypatch, ec_role="ec_consumer")
     _seed_cached(s, "a", n_blocks=1)
     assert s.has_pending_push_work() is False  # ready + unpinned
 

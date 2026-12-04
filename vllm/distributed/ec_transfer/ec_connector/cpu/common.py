@@ -35,10 +35,11 @@ class ECCPUConnectorMetadata(ECConnectorMetadata):
     # Consumer role: mm_hashes whose bytes are available in the local mmap,
     # mapped to (transfer_id, block_ids, shape); the worker's start_load_caches
     # makes mmap[block_ids] the encoder_cache entry, which each step copies its
-    # rows from. The blocks stay pinned until the GPU encoder cache frees the
-    # entry. The id is minted per dispatch, so two loads of the same mm_hash
-    # in different steps are distinct and a late report from the earlier one
-    # cannot release the later one's pin.
+    # rows from; the blocks stay pinned until the GPU encoder cache frees the
+    # entry. An ec_both worker copies the blocks whole to the GPU and reports
+    # the transfer_id once its copy lands. The id is minted per dispatch, so
+    # two loads of the same mm_hash in different steps are distinct and a late
+    # report from the earlier one cannot release the later one's pin.
     loads: dict[str, tuple[int, list[int], tuple[int, int]]] = field(
         default_factory=dict
     )
@@ -54,8 +55,9 @@ class ECCPUWorkerMetadata(ECConnectorWorkerMetadata):
     """Per-step worker → scheduler payload for the ECCPUConnector.
 
     Reports the GPU copies that completed this step: saved mm_hashes become
-    safe to mark ready, and released loads, whose last row copy has finished,
-    become safe to unpin once every participating rank has reported them. Built by
+    safe to mark ready, and loads whose copy landed or, when host resident,
+    released loads whose last row copy has finished become safe to unpin once
+    every participating rank has reported them. Built by
     `ECCPUWorker.build_connector_worker_meta`; consumed by
     `ECCPUScheduler.update_connector_output`.
 

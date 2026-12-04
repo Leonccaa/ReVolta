@@ -10,12 +10,14 @@ from vllm.multimodal.inputs import MultiModalFeatureSpec
 
 
 def uses_host_encoder_cache(vllm_config: VllmConfig) -> bool:
-    """An ECCPUConnector consumer keeps loaded encoder outputs in the pinned
-    host region and copies only each step's rows to the GPU."""
+    """A consumer-only ECCPUConnector instance keeps loaded encoder outputs in
+    the pinned host region and copies only each step's rows to the GPU. An
+    ec_both instance loads whole outputs into the GPU encoder cache."""
     ec_config = vllm_config.ec_transfer_config
     return (
         ec_config is not None
         and ec_config.is_ec_consumer
+        and not ec_config.is_ec_producer
         and ec_config.ec_connector == "ECCPUConnector"
     )
 

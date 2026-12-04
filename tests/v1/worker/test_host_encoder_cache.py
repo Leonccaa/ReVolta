@@ -78,6 +78,7 @@ def test_gather_matches_whole_item_load(host_copy, width):
     worker = object.__new__(ECCPUWorker)
     worker._region = SimpleNamespace(blocks=region, block_size_bytes=BLOCK_SIZE)
     worker._dtype = DTYPE
+    worker._host_resident = True
 
     host_cache, whole_cache = EncoderCache(), EncoderCache()
     loads = {}
@@ -129,21 +130,3 @@ def test_gather_matches_whole_item_load(host_copy, width):
     got, _ = host.gather_mm_embeddings(*last_row)
     want, _ = whole.gather_mm_embeddings(*last_row)
     assert not torch.equal(got[0].view(torch.int16), want[0].view(torch.int16))
-
-
-def test_staging_holds_one_step_of_rows():
-    """The device side of a host-resident cache is one step's rows wide,
-    including DeepStack's multiscale features."""
-    model = SimpleNamespace(visual_dim=16, multiscale_dim=48)
-    runner = EncoderRunner(
-        model=model,
-        max_num_tokens=MAX_TOKENS,
-        hidden_size=16,
-        encoder_cache=EncoderCache(),
-        dtype=DTYPE,
-        device=torch.device("cpu"),
-        host_encoder_cache=True,
-    )
-    assert runner.host_staging is not None
-    assert runner.host_staging.nbytes == MAX_TOKENS * 64 * DTYPE.itemsize
-    assert _runner(EncoderCache(), 16, False).host_staging is None

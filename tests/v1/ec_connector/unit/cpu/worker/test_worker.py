@@ -21,7 +21,6 @@ Mocking policy
 """
 
 import contextlib
-import ctypes
 import logging
 import time
 import uuid
@@ -34,6 +33,7 @@ import pytest
 import torch
 
 from tests.v1.ec_connector.unit.utils import create_ec_vllm_config, scheduler_step
+from vllm.config.ec_transfer import ECRole
 from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
     ECCPUConnectorMetadata,
 )
@@ -43,7 +43,7 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
 from vllm.distributed.ec_transfer.ec_connector.cpu.worker import ECCPUWorker
 from vllm.multimodal.inputs import PlaceholderRange
 from vllm.platforms import current_platform
-from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache, HostEncoderOutput
+from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
 
 # ── shape constants ──────────────────────────────────────────────────────────
@@ -92,8 +92,8 @@ def _make_region() -> ECSharedRegion:
     )
 
 
-def _vllm_config(rank: int = 0) -> Mock:
-    config = create_ec_vllm_config(rank=rank, dtype=_DTYPE)
+def _vllm_config(rank: int = 0, ec_role: ECRole = "ec_both") -> Mock:
+    config = create_ec_vllm_config(rank=rank, dtype=_DTYPE, ec_role=ec_role)
     config.model_config.get_inputs_embeds_size.return_value = _HIDDEN_DIM
     return config
 
@@ -134,6 +134,7 @@ def make_worker():
         tp_rank: int = 0,
         pcp_rank: int = 0,
         pin_memory_available: bool = False,
+        ec_role: ECRole = "ec_both",
     ) -> ECCPUWorker:
         region = _make_region()
         regions.append(region)
@@ -157,7 +158,7 @@ def make_worker():
                 return_value=pcp_group,
             ),
         ):
-            worker = ECCPUWorker(_vllm_config(rank=rank))
+            worker = ECCPUWorker(_vllm_config(rank=rank, ec_role=ec_role))
         workers.append(worker)
         return worker
 
@@ -414,41 +415,6 @@ def test_save_descriptors_hold_high_bit_source_addresses(make_worker):
 # ── start_load_caches ────────────────────────────────────────────────────────
 
 
-def _read_rows(entry: HostEncoderOutput, start: int, end: int) -> torch.Tensor:
-    """Host copy of rows `[start, end)` through the entry's copy list."""
-    out = torch.empty(end - start, entry.shape[1], dtype=entry.dtype)
-    for addr, offset, size in zip(*entry.row_copies(start, end)):
-        ctypes.memmove(out.data_ptr() + int(offset), int(addr), int(size))
-    return out
-
-
-@pytest.mark.parametrize("width", [_HIDDEN_DIM, 3 * _HIDDEN_DIM + 1])
-def test_start_load_caches_maps_entries_onto_host_blocks(make_worker, width):
-    """A load leaves the bytes in the region: the entry's copies of any row
-    range read the same bytes a whole-entry load would, including rows that
-    straddle blocks and runs, and stop short of the tail padding."""
-    worker = make_worker()
-    worker._region.blocks.copy_(
-        torch.randint(-128, 128, worker._region.blocks.shape, dtype=torch.int8)
-    )
-    # Two runs; a 25-wide row spans 50 bytes, so rows cross block and run
-    # boundaries and the last block holds padding.
-    block_ids = [0, 1, 2, 4, 5, 6, 7]
-    rows = (len(block_ids) * _BLOCK_SIZE_BYTES) // (width * _DTYPE.itemsize)
-    meta = ECCPUConnectorMetadata(loads={"h": (0, block_ids, (rows, width))})
-    encoder_cache: dict = {}
-    worker.start_load_caches(encoder_cache, meta)
-
-    entry = encoder_cache["h"]
-    assert isinstance(entry, HostEncoderOutput)
-    whole = worker._region.blocks[block_ids].reshape(-1).view(_DTYPE)
-    whole = whole[: rows * width].view(rows, width)
-    for start in range(rows):
-        for end in range(start + 1, rows + 1):
-            got = _read_rows(entry, start, end).view(torch.int16)
-            assert torch.equal(got, whole[start:end].view(torch.int16))
-
-
 def test_start_load_caches_noop_when_loads_is_empty(make_worker):
     worker = make_worker()
     encoder_cache: dict = {}
@@ -462,7 +428,7 @@ def test_release_is_reported_once_its_event_fires(make_worker, monkeypatch):
     copies already queued from its blocks, and only once."""
     worker_module = "vllm.distributed.ec_transfer.ec_connector.cpu.worker"
     monkeypatch.setattr(f"{worker_module}.current_platform", MagicMock())
-    worker = make_worker()
+    worker = make_worker(ec_role="ec_consumer")
     event = MagicMock()
     event.query.return_value = False
     monkeypatch.setattr(worker, "_acquire_event", lambda: event)
@@ -632,6 +598,7 @@ def test_shutdown_calls_region_cleanup_and_swallows_errors(caplog_vllm):
     worker._save_count = 0
     worker._save_mm_hashes = []
     worker._inflight_saves = deque()
+    worker._inflight_loads = deque()
     worker._inflight_releases = deque()
     worker._stream_pool = []
     worker._event_pool = []
@@ -659,8 +626,8 @@ def test_shutdown_calls_region_cleanup_and_swallows_errors(caplog_vllm):
 def test_e2e_scheduler_worker_save_then_load(make_worker, monkeypatch):
     """Full pipeline: scheduler allocates blocks, worker saves a GPU tensor to
     mmap via flush_saves, the worker's completion report marks the entry ready,
-    the worker loads it as a host entry, the encoder runner gathers its rows
-    back to the GPU, and the result matches the original.
+    the ec_both worker loads it back to the GPU, the encoder runner gathers
+    its rows, and the result matches the original.
 
     Exercises the real scheduler + worker cooperation through a shared
     ECSharedRegion, with real accelerator transfers and stream coordination,

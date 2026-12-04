@@ -75,30 +75,23 @@ class EncoderRunner:
             return
         encoder_outputs = self.encoder_cache.encoder_outputs
 
-        if vllm_config.is_ec_consumer_only or not budget.mm_max_toks_per_item:
+        if not budget.mm_max_toks_per_item:
+            logger.info(
+                "Skipping encoder profiling for embedding-only mode "
+                "(all modality limits=0 with enable_mm_embeds=True).",
+            )
+            budget.reset_cache()
+            return
+
+        if vllm_config.is_ec_consumer_only:
             # No local tower to run: an EC consumer loads embeddings from the
-            # encoder instance, and embedding-only mode takes them from the
-            # prompt. The cache still fills with full-width outputs on every
-            # rank.
+            # encoder instance. The cache still fills with full-width outputs
+            # on every rank.
             width = self._cache_width()
             if self.host_staging is not None:
                 # The outputs stay in the ECCPU host region; only the staging
                 # buffer, allocated at init, is on the GPU.
-                ec_config = vllm_config.ec_transfer_config
-                assert ec_config is not None
-                cpu_bytes = int(ec_config.get_from_extra_config("ec_cpu_bytes", 0))
-                host_bytes = budget.encoder_cache_size * width * self.dtype.itemsize
-                if cpu_bytes < 2 * host_bytes:
-                    logger.warning_once(
-                        "ec_cpu_bytes=%d holds encoder outputs the encoder cache "
-                        "keeps pinned (%d bytes for %d tokens) and remote reads "
-                        "in flight; below %d bytes, reads can wait for space "
-                        "until their requests time out.",
-                        cpu_bytes,
-                        host_bytes,
-                        budget.encoder_cache_size,
-                        2 * host_bytes,
-                    )
+                self._check_host_region(vllm_config, budget, width)
                 budget.reset_cache()
                 return
             no_outputs = torch.empty(0, width, dtype=self.dtype, device=self.device)
@@ -164,6 +157,37 @@ class EncoderRunner:
             format_gib(cache_bytes),
         )
         budget.reset_cache()
+
+    def _check_host_region(
+        self, vllm_config: VllmConfig, budget: MultiModalBudget, width: int
+    ) -> None:
+        """The ECCPU region holds the outputs a full encoder cache keeps
+        pinned, and every remaining item of a request being admitted. With
+        less, that request's reads evict each other and it is never admitted.
+        """
+        ec_config = vllm_config.ec_transfer_config
+        assert ec_config is not None
+        cpu_bytes = int(ec_config.get_from_extra_config("ec_cpu_bytes", 0))
+        row_bytes = width * self.dtype.itemsize
+        block_bytes = (
+            vllm_config.model_config.get_inputs_embeds_size() * self.dtype.itemsize
+        )
+        request_bytes = sum(
+            budget.mm_max_items_per_prompt[modality]
+            * -(-num_rows * row_bytes // block_bytes)
+            * block_bytes
+            for modality, num_rows in budget.mm_max_toks_per_item.items()
+        )
+        resident_bytes = budget.encoder_cache_size * row_bytes
+        if cpu_bytes < resident_bytes + request_bytes:
+            raise ValueError(
+                f"ec_cpu_bytes={cpu_bytes} is too small for this EC consumer: "
+                f"it needs {resident_bytes} bytes for the {budget.encoder_cache_size}"
+                f" encoder cache tokens it keeps pinned plus {request_bytes} bytes "
+                f"for the multimodal items of one request at the per-prompt "
+                f"limits. Set ec_cpu_bytes to at least "
+                f"{resident_bytes + request_bytes}."
+            )
 
     def _profile_data_parallel_encoder(
         self,
@@ -307,6 +331,7 @@ class EncoderRunner:
             total_num_scheduled_tokens, dtype=torch.bool, device="cpu"
         )
         host_copies: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+        staged_bytes = 0
         for i, req_id in enumerate(req_ids):
             if not is_prefilling[i]:
                 # OPTIMIZATION: Skip decode requests.
@@ -358,8 +383,9 @@ class EncoderRunner:
                     rows = (start_idx, end_idx)
                 if isinstance(encoder_output, HostEncoderOutput):
                     mm_embeds_item = self._stage_host_rows(
-                        encoder_output, *rows, host_copies
+                        encoder_output, *rows, staged_bytes, host_copies
                     )
+                    staged_bytes += mm_embeds_item.nbytes
                 else:
                     mm_embeds_item = encoder_output[rows[0] : rows[1]]
 
@@ -384,18 +410,17 @@ class EncoderRunner:
         output: HostEncoderOutput,
         start: int,
         end: int,
+        offset: int,
         host_copies: list[tuple[np.ndarray, np.ndarray, np.ndarray]],
     ) -> torch.Tensor:
-        """Reserve staging space for rows `[start, end)` of a host-resident
-        output, queue their copies, and return the staged view."""
+        """Queue the copies of rows `[start, end)` of a host-resident output
+        to staging byte `offset`, and return the staged view."""
         assert self.host_staging is not None
-        used = sum(int(sizes.sum()) for _, _, sizes in host_copies)
-        num_bytes = (end - start) * output.shape[1] * output.dtype.itemsize
-        assert used + num_bytes <= self.host_staging.numel()
         addrs, offsets, sizes = output.row_copies(start, end)
-        dst_base = self.host_staging.data_ptr() + used
+        dst_base = self.host_staging.data_ptr() + offset
         host_copies.append((addrs, offsets + dst_base, sizes))
-        staged = self.host_staging[used : used + num_bytes]
+        num_bytes = (end - start) * output.shape[1] * output.dtype.itemsize
+        staged = self.host_staging[offset : offset + num_bytes]
         return staged.view(output.dtype).view(end - start, output.shape[1])
 
     @torch.inference_mode()

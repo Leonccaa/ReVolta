@@ -73,6 +73,26 @@ def test_worker_shutdown_flushes_route_summary_once(monkeypatch):
     assert not counts
 
 
+def test_worker_shutdown_closes_ec_after_gpu_retirement(monkeypatch):
+    """Encoder gathers queued on the GPU read the EC host region, so the EC
+    connector shuts down only after the runner has synchronized the GPU."""
+    from vllm.v1.worker import gpu_worker
+
+    calls: list[str] = []
+    monkeypatch.setattr(gpu_worker, "ensure_kv_transfer_shutdown", lambda: None)
+    monkeypatch.setattr(
+        gpu_worker, "ensure_ec_transfer_shutdown", lambda: calls.append("ec")
+    )
+    worker = object.__new__(gpu_worker.Worker)
+    worker.profiler = None
+    worker._ple_offload_worker_handle = None
+    worker.model_runner = SimpleNamespace(shutdown=lambda: calls.append("runner"))
+
+    worker.shutdown()
+
+    assert calls == ["runner", "ec"]
+
+
 def test_sm70_workspace_cleanup_releases_all_tensor_owners():
     from vllm.model_executor.layers.quantization import (
         fp8,

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+from typing import Any
 
 import msgspec
 import pytest
@@ -133,3 +134,35 @@ def test_images_batch_per_encoder_and_keep_ec_handles(monkeypatch):
     assert {key: value["peer_port"] for key, value in params.items()} == {
         str(i): 1234 for i in range(4)
     }
+
+
+def test_video_seconds_go_only_to_their_video_child(monkeypatch):
+    """An image and a video with second_per_grid_ts: the image child must not
+    carry the video's time values, which its processor rejects for a request
+    with no video, and each video child carries only its own."""
+    session = EncoderSession()
+    monkeypatch.setattr(proxy, "encode_session", session)
+    monkeypatch.setattr(proxy, "encoder_rr_idx", 0)
+    body: dict[str, Any] = {
+        "messages": [
+            {
+                "content": [
+                    {"type": "video_url", "video_url": {"url": "v0"}},
+                    {"type": "image_url", "image_url": {"url": "i"}},
+                    {"type": "video_url", "video_url": {"url": "v1"}},
+                ]
+            }
+        ],
+        "mm_processor_kwargs": {"second_per_grid_ts": [0.75, 0.5], "fps": 2},
+    }
+    asyncio.run(proxy.fanout_encoder_primer(body, ["http://e0"], "r"))
+    sent = {}
+    for _, data in session.requests:
+        (item,) = data["messages"][0]["content"]
+        sent[item[item["type"]]["url"]] = data["mm_processor_kwargs"]
+    assert sent == {
+        "v0": {"second_per_grid_ts": [0.75], "fps": 2},
+        "i": {"fps": 2},
+        "v1": {"second_per_grid_ts": [0.5], "fps": 2},
+    }
+    assert body["mm_processor_kwargs"]["second_per_grid_ts"] == [0.75, 0.5]

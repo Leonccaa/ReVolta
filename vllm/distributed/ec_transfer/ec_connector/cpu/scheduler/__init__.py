@@ -30,6 +30,7 @@ from vllm.distributed.ec_transfer.ec_connector.utils import (
     consumer_cannot_encode_locally,
 )
 from vllm.logger import init_logger
+from vllm.v1.worker.gpu.mm.encoder_cache import uses_host_encoder_cache
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -59,6 +60,9 @@ class ECCPUScheduler:
         assert ec_config is not None
         self._is_producer: bool = ec_config.is_ec_producer
         self._is_consumer: bool = ec_config.is_ec_consumer
+        # Loads stay pinned while the GPU encoder cache holds them only when
+        # the workers copy each step's rows from the host blocks.
+        self._host_resident = uses_host_encoder_cache(vllm_config)
 
         self._region = create_ec_shared_region(vllm_config)
         # Block allocator + LRU eviction policy for the shared region.
@@ -71,9 +75,10 @@ class ECCPUScheduler:
         # mm_hash → (transfer_id, block IDs, shape) to load from mmap→GPU.
         self._pending_loads: dict[str, tuple[int, list[int], tuple[int, int]]] = {}
 
-        # Released loads awaiting completion reports, keyed by transfer id:
-        # transfer_id → (mm_hash, reports still outstanding). The pin taken at
-        # dispatch is released only once the count reaches zero.
+        # Loads awaiting completion reports, keyed by transfer id: transfer_id
+        # → (mm_hash, reports still outstanding). A load is reported once its
+        # copy lands or, when host resident, once it is released. The pin taken
+        # at dispatch is released only once the count reaches zero.
         self._load_acks: dict[int, tuple[str, int]] = {}
         self._next_transfer_id = 0
         # mm_hash → transfer id of the load the GPU encoder cache still holds.
@@ -631,7 +636,11 @@ class ECCPUScheduler:
         mm_hash = feature.identifier
         # An entry evicted and allocated again in one scheduling pass is never
         # freed on the worker, which still holds the load.
-        if self._is_consumer and mm_hash not in self._resident:
+        if (
+            self._is_consumer
+            and mm_hash not in self._pending_loads
+            and mm_hash not in self._resident
+        ):
             entry = self._cache.get(mm_hash)
             if entry is not None and entry.ready:
                 assert entry.shape is not None
@@ -643,7 +652,13 @@ class ECCPUScheduler:
                     list(entry.block_ids),
                     entry.shape,
                 )
-                self._resident[mm_hash] = transfer_id
+                if self._host_resident:
+                    self._resident[mm_hash] = transfer_id
+                else:
+                    self._load_acks[transfer_id] = (
+                        mm_hash,
+                        self._expected_load_reports,
+                    )
 
     def _release(self, mm_hash: str) -> None:
         transfer_id = self._resident.pop(mm_hash)

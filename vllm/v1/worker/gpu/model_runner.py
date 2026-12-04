@@ -1181,6 +1181,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     def profile_run(self) -> None:
+        self.encoder_profile_peak = 0
+        self.decoder_activation_peak = 0
         if self.is_encoder_only:
             return
         if self.supports_mm_inputs and self.is_first_pp_rank:
@@ -1189,6 +1191,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.model_state.encoder_runner.profile_encoder_cache(
                     self.vllm_config, MULTIMODAL_REGISTRY
                 )
+        # SM70 graph pools hold decoder activations only, so measure them
+        # apart from the encoder profile's peak and the encoder cache it
+        # leaves allocated. The KV budget still takes the larger peak.
+        self.encoder_profile_peak = torch.accelerator.max_memory_allocated(self.device)
+        torch.accelerator.reset_peak_memory_stats(self.device)
+        decoder_base = torch.accelerator.memory_allocated(self.device)
         hc_sp_min_tokens = self.hc_sp_min_tokens
         if hc_sp_min_tokens is not None and self.max_num_tokens >= hc_sp_min_tokens:
             self._dummy_run(
@@ -1207,6 +1215,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self._dummy_pooler_run(hidden_states)
 
         torch.accelerator.synchronize()
+        self.decoder_activation_peak = (
+            torch.accelerator.max_memory_allocated(self.device) - decoder_base
+        )
         del hidden_states, sample_hidden_states
         self.reset_encoder_cache()
         gc.collect()

@@ -1382,6 +1382,10 @@ class Qwen4ExpForCausalLM(
         object.__setattr__(self, "_sm70_target_head", None)
 
     def prepare_sm70_bounded_target_head(self) -> None:
+        # The first hook after process_weights_after_loading on the target.
+        from .sm70_fp16_gemv import prepare_qwen4_sm70_qpn8_inputs
+
+        prepare_qwen4_sm70_qpn8_inputs(self, self.vllm_config)
         if not self.vllm_config.kernel_config.sm70_mtp_bounded_target_head:
             return
         from .sm70_bounded_target_head import prepare_mtp_bounded_target_head

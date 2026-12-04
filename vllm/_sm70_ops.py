@@ -936,7 +936,7 @@ def fp8_qpn8_prepare_sm70(
     qweight: torch.Tensor,
     scales: torch.Tensor,
 ) -> list[torch.Tensor]:
-    """Pack block/channel FP8 or draft channel INT8 into QPN8 layout."""
+    """Pack block/channel FP8, draft channel INT8 or row-group INT8 into QPN8."""
     return _qwen38_qpn8_op("fp8_qpn8_prepare_sm70")(qweight, scales)
 
 
@@ -949,9 +949,16 @@ if hasattr(torch.ops._C, "fp8_qpn8_prepare_sm70"):
     ) -> list[torch.Tensor]:
         n = qweight.size(0)
         k = qweight.size(1)
-        code_dtype = torch.int8 if qweight.dtype == torch.int8 else torch.uint8
+        channel = scales.shape == (n, 1)
+        # INT8 with [N, K/128] scales: offset-binary codes, [K/128, N] scales.
+        row_group = qweight.dtype == torch.int8 and not channel
+        code_dtype = (
+            torch.int8 if qweight.dtype == torch.int8 and channel else torch.uint8
+        )
         codes = torch.empty((k, n), dtype=code_dtype, device=qweight.device)
-        scale_shape = (1, n) if scales.shape == (n, 1) else (k // 128, n // 32)
+        scale_shape = (
+            (1, n) if channel else (k // 128, n) if row_group else (k // 128, n // 32)
+        )
         group_scales = torch.empty(
             scale_shape, dtype=torch.float16, device=scales.device
         )

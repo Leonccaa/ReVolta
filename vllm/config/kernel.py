@@ -797,6 +797,14 @@ class KernelConfig:
     with a bias keep the dense head. Shares the FP8 copy of the head with the
     draft QPN8 head, else adds it (about 0.16 GB per rank at TP4)."""
 
+    sm70_qwen4_qpn8_projections: bool = False
+    """Run the SM70 Qwen4 H=2048 GDN/QSA input and output projections for
+    1..40 decode rows from load-time per-row K=128 signed-INT8 QPN8 copies of
+    their FP16 weights (the GDN b/a projection stays FP16). This changes the
+    projection math to an INT8 approximation. 41..64 rows and prefill keep the
+    FP16 weights, which stay resident; the copies add about 0.34 GB per rank
+    at TP4."""
+
     sm70_sparse_target_sampling: bool | Literal["device_top64"] = False
     """Compact target sampling for SM70 MRv2 with uniform MTP3-5,
     greedy drafts and target temperature=1, top_k=20, top_p=0.95.
@@ -933,6 +941,8 @@ class KernelConfig:
             ignored_factors.add("sm70_qsa_paged_fp16_h6")
         if not self.sm70_gdn_input_skinny_k4:
             ignored_factors.add("sm70_gdn_input_skinny_k4")
+        if not self.sm70_qwen4_qpn8_projections:
+            ignored_factors.add("sm70_qwen4_qpn8_projections")
         if not self.sm70_skinny_moe_applicable:
             ignored_factors.add("sm70_skinny_moe")
         if not self.sm70_dflash2_fp16_m8:

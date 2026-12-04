@@ -218,3 +218,108 @@ def test_shared_up_batch_admits_flash_next_and_qwen4(monkeypatch, shape, admitte
     envs.disable_envs_cache()
     assert isinstance(layer.quant_method, gemv.Qwen38SM70FP16LinearMethod) == admitted
     assert getattr(layer, "_sm70_mtp_prepare_shared_batch", False) == admitted
+
+
+QPN8_ROWS = [1, 2, 8, 9, 16, 17, 24, 32, 33, 40, 41, 48, 64]
+
+
+def _record_qpn8_ops(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        torch.ops,
+        "_C",
+        SimpleNamespace(
+            fp8_qpn8_dispatch_sm70_out=lambda *args: calls.append("out"),
+            fp8_qpn8_dispatch_ba_split_sm70_out=lambda *args: calls.append("ba"),
+        ),
+        raising=False,
+    )
+    return calls
+
+
+def _meta(*shape):
+    return torch.empty(*shape, dtype=torch.float16, device="meta")
+
+
+def _registry(role=None):
+    entry = {0: (_meta(1), _meta(1))}  # meta data_ptr() is 0
+    return {name: entry if name == role else {} for name in ("gdn", "qsa", "out")}
+
+
+@pytest.mark.parametrize("rows", QPN8_ROWS)
+@pytest.mark.parametrize("enabled", [False, True])
+def test_qwen4_qpn8_out_proj_rows(monkeypatch, rows, enabled):
+    calls = _record_qpn8_ops(monkeypatch)
+    monkeypatch.setattr(gemv, "_QWEN4_QPN8", _registry("out" if enabled else None))
+    out = gemv._qwen38_sm70_fp16_gemv(
+        _meta(rows, 1024), _meta(2048, 1024), "layers.0.linear_attn.out_proj"
+    )
+    assert out.shape == (rows, 2048)
+    assert calls == (["out"] if enabled and rows <= 40 else [])
+
+
+@pytest.mark.parametrize("rows", QPN8_ROWS)
+@pytest.mark.parametrize("enabled", [False, True])
+def test_qwen4_qpn8_qsa_input_rows(monkeypatch, rows, enabled):
+    calls = _record_qpn8_ops(monkeypatch)
+    monkeypatch.setattr(gemv, "_QWEN4_QPN8", _registry("qsa" if enabled else None))
+    qkv, index = gemv._qwen38_sm70_fp16_qsa_input(
+        _meta(rows, 2048), _meta(2560, 2048), _meta(640, 2048), _meta(1), _meta(1)
+    )
+    assert qkv.shape == (rows, 2560) and index.shape == (rows, 640)
+    assert calls == (["ba"] if enabled and rows <= 40 else [])
+
+
+@pytest.mark.parametrize("rows", QPN8_ROWS)
+@pytest.mark.parametrize("enabled", [False, True])
+def test_qwen4_qpn8_gdn_input_rows(monkeypatch, rows, enabled):
+    calls = _record_qpn8_ops(monkeypatch)
+    monkeypatch.setattr(gemv, "_QWEN4_QPN8", _registry("gdn" if enabled else None))
+    monkeypatch.setattr(gemv, "_can_use_packed_gdn_input", lambda *args: True)
+    monkeypatch.setattr(
+        gemv,
+        "ops",
+        SimpleNamespace(
+            qwen4_gdn_input_splitk4_sm70_out=lambda *args: calls.append("fp16")
+        ),
+    )
+    outs = gemv._qwen38_sm70_fp16_gdn_input(
+        _meta(rows, 2048), _meta(3072, 2048), _meta(16, 2048), _meta(1), _meta(1)
+    )
+    assert [out.shape for out in outs] == [
+        (rows, 2048),
+        (rows, 1024),
+        (rows, 8),
+        (rows, 8),
+    ]
+    assert calls == (["ba"] if enabled and rows <= 40 else ["fp16"])
+
+
+def test_qwen4_qpn8_prepare_is_off_by_default(monkeypatch):
+    monkeypatch.setattr(gemv, "_QWEN4_QPN8", _registry())
+    config = SimpleNamespace(
+        kernel_config=SimpleNamespace(sm70_qwen4_qpn8_projections=False)
+    )
+    assert gemv.prepare_qwen4_sm70_qpn8_inputs(torch.nn.Module(), config) == 0
+    assert _registry() == gemv._QWEN4_QPN8
+
+
+def test_row_group_int8_quantization_round_trip(monkeypatch):
+    from vllm.model_executor.layers.quantization import sm70_online_qpn8
+
+    monkeypatch.setattr(
+        sm70_online_qpn8,
+        "sm70_ops",
+        SimpleNamespace(fp8_qpn8_prepare_sm70=lambda q, s: (q, s)),
+    )
+    torch.manual_seed(0)
+    weight = (torch.randn(64, 1024) * 0.02).half()
+    q, scales = sm70_online_qpn8.prepare_row_group_int8_qpn8_weight(weight)
+    assert q.dtype == torch.int8 and scales.shape == (64, 8)
+    assert q.abs().max() <= 127
+    step = scales.repeat_interleave(128, dim=1)
+    restored = q.float() * step
+    error = (restored - weight.float()).abs()
+    assert torch.all(error <= step / 2 + 1e-6)
+    sqnr = 10 * torch.log10(weight.float().pow(2).sum() / error.pow(2).sum())
+    assert sqnr > 40

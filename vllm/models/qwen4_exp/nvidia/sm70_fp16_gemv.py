@@ -66,6 +66,15 @@ _SHARED_UP_SUFFIX = ".mlp.shared_expert.gate_up_proj"
 _SHARED_BATCH_ANY_VERIFY_SHAPES = ((256, 2048),)
 _OUTPUT_SUFFIXES = (_GDN_OUT_SUFFIX, _QSA_OUT_SUFFIX)
 _QWEN4_QSA_INPUT_SHAPES = ((2560, 2048), (640, 2048))
+# Per role: FP16 weight data_ptr -> (QPN8 codes, K=128 row-group scales).
+# Filled only by prepare_qwen4_sm70_qpn8_inputs(); the FP16 weights and their
+# packed copies stay. The QSA entry holds the merged qkv + index projection.
+_QWEN4_QPN8: dict[str, dict[int, tuple[torch.Tensor, torch.Tensor]]] = {
+    "gdn": {},
+    "qsa": {},
+    "out": {},
+}
+_QWEN4_QPN8_MAX_ROWS = 40
 
 # Plans are cold-cache CUDA Graph winners on real checkpoint weights. Keep the
 # role in the key: GDN and QSA can share a physical shape while remaining
@@ -492,6 +501,18 @@ def _qwen38_sm70_fp16_gemv(
     packed_router: torch.Tensor | None = None,
     dense_batch: bool = False,
 ) -> torch.Tensor:
+    qpn8 = _QWEN4_QPN8["out"].get(weight.data_ptr())
+    if (
+        qpn8 is not None
+        and 1 <= x.shape[0] <= _QWEN4_QPN8_MAX_ROWS
+        and x.is_contiguous()
+    ):
+        out = x.new_empty((x.shape[0], weight.shape[0]))
+        torch.ops._C.fp8_qpn8_dispatch_sm70_out(
+            out, 0, x, qpn8[0], qpn8[1], 16, 2, False, False
+        )
+        logger.info_once("SM70 Qwen4 K=128 signed-INT8 QPN8 out_proj enabled.")
+        return out
     if dense_batch and _can_use_dense_batch(x, weight, role):
         out = x.new_empty((x.shape[0], weight.shape[0]))
         if _qwen4_dense_output_enabled(role, tuple(weight.shape)) or (
@@ -568,6 +589,33 @@ def _qwen38_sm70_fp16_qsa_input(
     packed_qkv: torch.Tensor,
     packed_index: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    qpn8 = _QWEN4_QPN8["qsa"].get(qkv_weight.data_ptr())
+    if (
+        qpn8 is not None
+        and x.ndim == 2
+        and 1 <= x.shape[0] <= _QWEN4_QPN8_MAX_ROWS
+        and x.is_contiguous()
+    ):
+        # One launch writes qkv and the index projection (ba_n = 0).
+        qkv = x.new_empty((x.shape[0], qkv_weight.shape[0]))
+        index = x.new_empty((x.shape[0], index_weight.shape[0]))
+        no_ba = x.new_empty((x.shape[0], 0))
+        empty = x.new_empty((0,))
+        torch.ops._C.fp8_qpn8_dispatch_ba_split_sm70_out(
+            qkv,
+            index,
+            no_ba,
+            no_ba,
+            empty,
+            empty,
+            0,
+            x,
+            qpn8[0],
+            qpn8[1],
+            x.new_empty((0, x.shape[1])),
+        )
+        logger.info_once("SM70 Qwen4 QSA K=128 signed-INT8 QPN8 input enabled.")
+        return qkv, index
     if (
         x.ndim == 2
         and 2 <= x.shape[0] <= 64
@@ -725,6 +773,24 @@ def _qwen38_sm70_fp16_gdn_input(
     use_skinny_k4: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     shapes = (qkvz_weight.shape, ba_weight.shape)
+    qpn8 = _QWEN4_QPN8["gdn"].get(qkvz_weight.data_ptr())
+    if (
+        qpn8 is not None
+        and x.ndim == 2
+        and 1 <= x.shape[0] <= _QWEN4_QPN8_MAX_ROWS
+        and x.is_contiguous()
+    ):
+        # qkvz from INT8 QPN8; b/a stay exact FP16 in appended CTAs.
+        qwen4_cols = GDN_INPUT_OUTPUT_COLS[QWEN4_GDN_INPUT_SHAPES]
+        qkv, z, b, a = (x.new_empty((x.shape[0], n)) for n in qwen4_cols)
+        empty = x.new_empty((0,))
+        torch.ops._C.fp8_qpn8_dispatch_ba_split_sm70_out(
+            qkv, z, b, a, empty, empty, 0, x, qpn8[0], qpn8[1], ba_weight
+        )
+        logger.info_once(
+            "SM70 Qwen4 GDN K=128 signed-INT8 QPN8 + FP16 b/a input enabled."
+        )
+        return qkv, z, b, a
     if (
         shapes == QWEN4_GDN_INPUT_SHAPES
         and not envs.VLLM_SM70_QWEN38_GDN_NO_PACK
@@ -1232,8 +1298,80 @@ def enable_qwen38_sm70_fp16_gemv(
         logger.warning_once("Fused checkpoint-FP16 GDN input opt-in found no targets.")
 
 
+def prepare_qwen4_sm70_qpn8_inputs(module: nn.Module, vllm_config) -> int:
+    """Add per-row K=128 signed-INT8 QPN8 copies of the H=2048 GDN/QSA input
+    and output projections for 1..40 decode rows.
+
+    The FP16 weights and their packed copies are kept for prefill and for
+    41..64 rows; the GDN b/a projection stays FP16.
+    """
+    if (
+        not vllm_config.kernel_config.sm70_qwen4_qpn8_projections
+        or not current_platform.is_device_capability(70)
+        or envs.VLLM_BATCH_INVARIANT
+    ):
+        return 0
+    from vllm.model_executor.layers.quantization.sm70_online_qpn8 import (
+        prepare_row_group_int8_qpn8_weight,
+    )
+
+    from .qsa import Qwen4ExpQSAAttention
+
+    def add(role: str, layer: nn.Module, weight: torch.Tensor) -> None:
+        codes, scales = prepare_row_group_int8_qpn8_weight(weight)
+        layer.register_buffer("_sm70_qwen4_qpn8_codes", codes, persistent=False)
+        layer.register_buffer("_sm70_qwen4_qpn8_scales", scales, persistent=False)
+        _QWEN4_QPN8[role][layer.weight.data_ptr()] = (codes, scales)
+
+    counts = [0, 0, 0]
+    for child in module.modules():
+        if getattr(child, "sm70_qwen38_fp16_fused_input", False):
+            qkvz, ba = child.in_proj_qkvz, child.in_proj_ba
+            if (
+                (tuple(qkvz.weight.shape), tuple(ba.weight.shape))
+                == QWEN4_GDN_INPUT_SHAPES
+                and qkvz.weight.is_cuda
+                and qkvz.weight.dtype == torch.float16
+            ):
+                add("gdn", qkvz, qkvz.weight)
+                counts[0] += 1
+        if isinstance(child, Qwen4ExpQSAAttention) and getattr(
+            child.qkv_proj, "_sm70_prepare_qsa_input_batch", False
+        ):
+            qkv, index = child.qkv_proj, child.indexer.index_qk_proj
+            if (
+                tuple(qkv.weight.shape),
+                tuple(index.weight.shape),
+            ) == _QWEN4_QSA_INPUT_SHAPES:
+                add("qsa", qkv, torch.cat((qkv.weight, index.weight)))
+                counts[1] += 1
+        prefix = getattr(child, "prefix", "")
+        if (
+            isinstance(child, LinearBase)
+            and isinstance(
+                getattr(child, "quant_method", None), Qwen38SM70FP16LinearMethod
+            )
+            and isinstance(prefix, str)
+            and prefix.endswith((_GDN_OUT_SUFFIX, _QSA_OUT_SUFFIX))
+            and tuple(child.weight.shape) == (2048, 1024)
+            and child.weight.is_cuda
+            and child.weight.dtype == torch.float16
+            and getattr(child, "bias", None) is None
+        ):
+            add("out", child, child.weight)
+            counts[2] += 1
+    logger.info_once(
+        "Prepared SM70 Qwen4 H=2048 K=128 signed-INT8 QPN8 decode buffers "
+        "(%d GDN + %d QSA + %d out_proj); FP16 weights kept for prefill, "
+        "41..64 rows and GDN b/a.",
+        *counts,
+    )
+    return sum(counts)
+
+
 __all__ = [
     "Qwen38SM70FP16LinearMethod",
     "_qwen38_fp16_gdn_input_kernel",
     "enable_qwen38_sm70_fp16_gemv",
+    "prepare_qwen4_sm70_qpn8_inputs",
 ]

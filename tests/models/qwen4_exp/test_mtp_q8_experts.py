@@ -188,7 +188,11 @@ def test_expert_format_selection_and_compile_identity(monkeypatch):
     "mmq,rows,expected",
     [
         (False, 0, []),
+        (False, 17, [17]),
+        (False, 24, [24]),
+        (False, 32, [32]),
         (False, 33, [33]),
+        (False, 48, [48]),
         (False, 64, [64]),
         (False, 65, [64, 1]),
         (True, 64, [64]),

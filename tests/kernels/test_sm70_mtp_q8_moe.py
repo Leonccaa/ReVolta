@@ -54,6 +54,73 @@ def run_q8_moe(x, w13, w2, weights, ids):
     return out
 
 
+@pytest.mark.parametrize("tokens", [16, 17, 19, 20, 21, 24, 32, 40, 41, 48, 64])
+def test_grouped_mtp_matches_ungrouped_and_torch(tokens):
+    torch.manual_seed(3000 + tokens)
+    experts, hidden, inter, top_k = 32, 2048, 128, 8
+    dev = torch.device("cuda")
+    w13 = quantize_q8_0(torch.randn(experts, 2 * inter, hidden, device=dev) * 0.02)
+    w2 = quantize_q8_0(torch.randn(experts, hidden, inter, device=dev) * 0.02)
+    x = torch.randn(tokens, hidden, device=dev, dtype=torch.float16)
+    ids = torch.stack(
+        [torch.randperm(experts, device=dev)[:top_k] for _ in range(tokens)]
+    ).to(torch.int32)
+    weights = torch.rand(tokens, top_k, device=dev).softmax(-1)
+
+    actual = run_q8_moe(x, w13, w2, weights, ids)
+    ungrouped = torch.cat(
+        [
+            run_q8_moe(x[i : i + 1], w13, w2, weights[i : i + 1], ids[i : i + 1])
+            for i in range(tokens)
+        ]
+    )
+    rel = (actual.float() - ungrouped.float()).norm() / ungrouped.float().norm()
+    cos = torch.nn.functional.cosine_similarity(
+        actual.float().flatten(), ungrouped.float().flatten(), dim=0
+    )
+    assert rel < 2e-3, f"rel_vs_ungrouped={rel}"
+    assert cos > 0.99999, f"cos_vs_ungrouped={cos}"
+
+    g13, g2 = dequantize_q8_0(w13).float(), dequantize_q8_0(w2).float()
+    ref = torch.zeros(tokens, hidden, device=dev)
+    for t in range(tokens):
+        for k in range(top_k):
+            e = ids[t, k]
+            gate, up = (g13[e] @ x[t].float()).split(inter)
+            act = (torch.nn.functional.silu(gate) * up).half().float()
+            ref[t] += weights[t, k] * (g2[e] @ act)
+    rel = (actual.float() - ref).norm() / ref.norm()
+    assert rel < 2e-2, f"rel_vs_torch={rel}"
+
+
+@pytest.mark.parametrize("tokens", [20, 21, 32, 40, 48, 64])
+def test_grouped_mtp_cudagraph_replay(tokens):
+    torch.manual_seed(4000 + tokens)
+    experts, hidden, inter, top_k = 32, 2048, 128, 8
+    dev = torch.device("cuda")
+    w13 = quantize_q8_0(torch.randn(experts, 2 * inter, hidden, device=dev) * 0.02)
+    w2 = quantize_q8_0(torch.randn(experts, hidden, inter, device=dev) * 0.02)
+    x = torch.randn(tokens, hidden, device=dev, dtype=torch.float16)
+    ids = torch.randint(experts, (tokens, top_k), device=dev, dtype=torch.int32)
+    weights = torch.rand(tokens, top_k, device=dev).softmax(-1)
+    run_q8_moe(x, w13, w2, weights, ids)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = run_q8_moe(x, w13, w2, weights, ids)
+    for _ in range(3):
+        x.normal_()
+        ids.random_(experts)
+        graph.replay()
+        expected = torch.cat(
+            [
+                run_q8_moe(x[i : i + 1], w13, w2, weights[i : i + 1], ids[i : i + 1])
+                for i in range(tokens)
+            ]
+        )
+        rel = (out.float() - expected.float()).norm() / expected.float().norm()
+        assert rel < 2e-3, f"rel_vs_ungrouped={rel}"
+
+
 @pytest.mark.parametrize("inter", [160, 320, 640])
 @pytest.mark.parametrize("tokens", [1, 2, 4, 8, 16, 40, 64])
 def test_sm70_mtp_q8_moe_matches_gguf_and_dequant(inter, tokens):

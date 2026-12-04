@@ -42,7 +42,6 @@ def _make_layer(batch, tokens, slots, conv, ssm, weight):
     layer.enable_sm70_dflash2_fused_gdn_verify = False
     layer.enable_sm70_fused_sigmoid_mixed_qkv = True
     layer.spec_state_replay = True
-    layer._replay_general_geometry = slots == 5  # Native MTP4
     layer.activation = "silu"
     layer.conv1d = SimpleNamespace(weight=weight.unsqueeze(1), bias=None)
     layer.kv_cache = (conv, ssm)

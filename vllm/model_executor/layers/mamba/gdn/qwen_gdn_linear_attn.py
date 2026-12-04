@@ -2625,11 +2625,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             vllm_config.speculative_config is not None
             and vllm_config.speculative_config.gdn_spec_state_replay
         )
-        self._replay_general_geometry = bool(
-            self.spec_state_replay
-            and vllm_config.speculative_config is not None
-            and not vllm_config.speculative_config.use_dflash()
-        )
         if self.spec_state_replay:
             speculative = vllm_config.speculative_config
             assert speculative is not None
@@ -5705,9 +5700,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
     def _mixed_qkv_verify_geometry_supported(self) -> bool:
         # The legacy shape band is a dispatch policy, not a kernel limit.
-        # Non-DFlash replay uses the general kernel geometry; DFlash keeps
-        # its existing dispatch policy.
-        return self._replay_general_geometry or (
+        # Replay records this verifier's inputs, so it takes every geometry.
+        return self.spec_state_replay or (
             self.num_k_heads // self.tp_size == 4
             and self.num_v_heads // self.tp_size == 12
             and self.head_k_dim == self.head_v_dim == 128

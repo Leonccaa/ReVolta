@@ -677,16 +677,20 @@ def test_replay_graphs_capture_on_the_second_full_step(monkeypatch):
     assert eager == [1, 1] and replays == [1]
 
 
-@pytest.mark.parametrize("general", [False, True])
-@pytest.mark.parametrize("geometry", [(4, 12, 128), (16, 48, 128), (1, 2, 16)])
-def test_mixed_qkv_verify_geometry_policy(general, geometry):
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize(
+    "geometry", [(4, 12, 128), (4, 8, 128), (16, 48, 128), (1, 2, 16)]
+)
+def test_mixed_qkv_verify_geometry_policy(replay, geometry):
+    # Replay raises on the split verifier, so MTP and DFlash alike take the
+    # mixed-QKV verifier for every geometry; (4, 8, 128) is Qwen4-35B-A3B on TP4.
     from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
         QwenGatedDeltaNetAttention,
     )
 
     key_heads, value_heads, head_dim = geometry
     layer = SimpleNamespace(
-        _replay_general_geometry=general,
+        spec_state_replay=replay,
         num_k_heads=key_heads,
         num_v_heads=value_heads,
         head_k_dim=head_dim,
@@ -694,5 +698,5 @@ def test_mixed_qkv_verify_geometry_policy(general, geometry):
         tp_size=1,
     )
     assert QwenGatedDeltaNetAttention._mixed_qkv_verify_geometry_supported(layer) == (
-        general or geometry == (4, 12, 128)
+        replay or geometry == (4, 12, 128)
     )

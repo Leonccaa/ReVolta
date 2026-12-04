@@ -103,6 +103,7 @@ constexpr size_t kSm70Tp4PushAllreduceQwen4ExpMtp5Bytes =
 constexpr size_t kSm70Tp4PushAllreduceQwen38M2Bytes = 2 * 2560 * sizeof(half);
 constexpr size_t kSm70Tp4PushAllreduceQwen38M4Bytes = 4 * 2560 * sizeof(half);
 constexpr size_t kSm70Tp4PushAllreduceQwen38M8Bytes = 8 * 2560 * sizeof(half);
+constexpr size_t kSm70Tp4PushAllreduceQwen4_35BRowBytes = 2048 * sizeof(half);
 constexpr size_t kSm70Tp4PushAllreduceSignalBytes =
     ((kSm70Tp4PushAllreduceBlocks * sizeof(uint32_t) + 127) / 128) * 128;
 constexpr size_t kSm70Tp4PushAllreduceGenericBufferBytes =
@@ -183,6 +184,15 @@ inline int sm70_pex_tp4_push_blocks(size_t bytes) {
                   static_cast<int>((bytes + block_bytes - 1) / block_bytes));
 }
 
+// Match _sm70_tp4_push_sum2_size for Qwen4-35B-A3B: up to eight draft rows
+// or even verification batches through M16. Do not claim QFN M12's payload.
+inline bool sm70_qwen4_35b_push_batch_size(size_t bytes) {
+  constexpr size_t row_bytes = kSm70Tp4PushAllreduceQwen4_35BRowBytes;
+  const size_t rows = bytes / row_bytes;
+  return bytes % row_bytes == 0 && rows >= 2 && rows <= 16 &&
+         (rows <= 8 || rows % 2 == 0);
+}
+
 inline int sm70_tp4_push_allreduce_blocks(size_t bytes,
                                           bool allow_generic = false) {
   // Experimental message-size admission, independent of model or batch shape.
@@ -209,6 +219,9 @@ inline int sm70_tp4_push_allreduce_blocks(size_t bytes,
   if (bytes == kSm70Tp4PushAllreduceQwen4ExpBytes) {
     return 3;
   }
+  if (bytes == kSm70Tp4PushAllreduceQwen4_35BRowBytes) {
+    return 2;
+  }
   const char* batch = std::getenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_QWEN38_BATCH");
   const bool batch_enabled = batch == nullptr || std::strcmp(batch, "1") == 0;
   const char* fastpath = std::getenv("VLLM_SM70_QWEN38_BATCH_FASTPATH");
@@ -230,6 +243,9 @@ inline int sm70_tp4_push_allreduce_blocks(size_t bytes,
         return parsed;
       }
     }
+    return static_cast<int>(bytes / (kSm70Tp4PushAllreduceThreads * 16));
+  }
+  if (batch_enabled && sm70_qwen4_35b_push_batch_size(bytes)) {
     return static_cast<int>(bytes / (kSm70Tp4PushAllreduceThreads * 16));
   }
   const char* mtp5 = std::getenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_MTP5");
@@ -2307,11 +2323,12 @@ class CustomAllreduce {
     if constexpr (std::is_same_v<T, half>) {
       const char* batch =
           std::getenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_QWEN38_BATCH");
-      const bool qwen38_batch =
+      const bool batch_enabled =
           (batch == nullptr || std::strcmp(batch, "1") == 0) &&
           (bytes == kSm70Tp4PushAllreduceQwen38M4Bytes ||
            bytes == kSm70Tp4PushAllreduceQwen38M8Bytes ||
-           bytes == kSm70Tp4PushAllreduceBytes);
+           bytes == kSm70Tp4PushAllreduceBytes ||
+           sm70_qwen4_35b_push_batch_size(bytes));
       const char* batch_fastpath =
           std::getenv("VLLM_SM70_QWEN38_BATCH_FASTPATH");
       const bool qwen38_m2 = bytes == kSm70Tp4PushAllreduceQwen38M2Bytes &&
@@ -2325,7 +2342,8 @@ class CustomAllreduce {
       const char* qwen4_exp_m1 =
           std::getenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_SUM2_M1");
       const bool qwen4_exp_m1_enabled =
-          bytes == kSm70Tp4PushAllreduceQwen4ExpBytes &&
+          (bytes == kSm70Tp4PushAllreduceQwen4ExpBytes ||
+           bytes == kSm70Tp4PushAllreduceQwen4_35BRowBytes) &&
           (qwen4_exp_m1 == nullptr || std::strcmp(qwen4_exp_m1, "1") == 0);
       const int pex_push_blocks =
           sm70_pcie_switch_ ? sm70_pex_tp4_push_blocks(bytes) : 0;
@@ -2345,7 +2363,7 @@ class CustomAllreduce {
       if (sm70_tp4_push_buffers_registered_ &&
           status == cudaStreamCaptureStatusActive &&
           world_size_ == kSm70Tp4PushAllreduceWorldSize && fully_connected_ &&
-          (pex_push_blocks > 0 || qwen38_batch || qwen38_m2 || qwen38_mtp5 ||
+          (pex_push_blocks > 0 || batch_enabled || qwen38_m2 || qwen38_mtp5 ||
            qwen4_exp_m1_enabled) &&
           custom_allreduce_current_device_is_sm70()) {
         const int push_blocks = pex_push_blocks > 0

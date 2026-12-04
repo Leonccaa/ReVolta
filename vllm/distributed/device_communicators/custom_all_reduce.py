@@ -45,6 +45,7 @@ _SM70_PEX_TP4_PUSH_WIDE_BYTES = frozenset(
     rows * 2560 * 2 for rows in (18, 28, 36, *range(42, 65))
 )
 _SM70_PEX_TP4_PUSH_MID_MAX_BYTES = 200 * 1024
+_SM70_QWEN4_35B_ROW_BYTES = 2048 * torch.float16.itemsize
 
 
 def _sm70_pex_tp4_push_size(nbytes: int, max_bytes: int) -> bool:
@@ -70,11 +71,14 @@ def _sm70_tp4_push_sum2_size(nbytes: int) -> bool:
     if batch in (None, "1"):
         if nbytes in (20480, 40960, 81920):
             return True
+        rows, remainder = divmod(nbytes, _SM70_QWEN4_35B_ROW_BYTES)
+        if remainder == 0 and 2 <= rows <= 16 and (rows <= 8 or rows % 2 == 0):
+            return True
         if nbytes == 10240 and os.getenv("VLLM_SM70_QWEN38_BATCH_FASTPATH") == "1":
             return True
     if nbytes == 25600:
         return os.getenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_MTP5") in (None, "1")
-    if nbytes == 5120:
+    if nbytes in (5120, _SM70_QWEN4_35B_ROW_BYTES):
         return os.getenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_SUM2_M1") in (None, "1")
     return False
 

@@ -71,9 +71,10 @@ def _reap_orphaned_regions() -> None:
     """Unlink EC region files that no process has open.
 
     Every process that maps a region keeps its fd open, and the kernel closes
-    it however the process exits, SIGKILL included. The kernel grants a write
-    lease only while no other process has the file open, whatever its PID
-    namespace or version, so a file that takes one is an orphan.
+    it however the process exits, SIGKILL included. The kernel grants a read
+    lease only while no process has the file open for writing, whatever its
+    PID namespace or version, so a file that takes one is an orphan. Scanners
+    only read, so concurrent scans do not break each other's leases.
     """
     for path in glob.glob("/dev/shm/vllm_ec_*.mmap"):
         try:
@@ -81,7 +82,7 @@ def _reap_orphaned_regions() -> None:
         except OSError:
             continue  # removed meanwhile, or another user's file
         try:
-            fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+            fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_RDLCK)
             os.unlink(path)
             logger.info("Removed orphaned EC mmap file %s", path)
         except OSError:

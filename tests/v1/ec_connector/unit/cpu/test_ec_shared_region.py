@@ -19,6 +19,7 @@ from vllm.config import ParallelConfig
 from vllm.distributed.ec_transfer.ec_connector.cpu import common
 from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
     ECSharedRegion,
+    _reap_orphaned_regions,
     _wait_for_file_size,
 )
 
@@ -438,3 +439,49 @@ def test_only_regions_no_process_holds_are_reaped(current):
     assert os.path.exists(path), "SIGKILL skips cleanup, so the file remains"
     with _region():
         assert not os.path.exists(path)
+
+
+def _scan(path: str, leased, scanned, hold: bool) -> None:
+    """Scan /dev/shm; with `hold`, keep the lease on `path` until the other
+    scanner has opened the file too."""
+    unlink = os.unlink
+
+    def held_unlink(target):
+        if target == path:
+            leased.set()
+            scanned.wait(30)
+        unlink(target)
+
+    if hold:
+        os.unlink = held_unlink  # type: ignore[assignment]
+    else:
+        leased.wait(30)
+    _reap_orphaned_regions()
+    if not hold:
+        scanned.set()
+
+
+def test_parallel_scans_of_one_orphan_do_not_signal_each_other():
+    """Engines starting together scan the same leftover file. A scanner's
+    lease must not be broken by another scanner opening that file: the
+    break raises SIGIO, which kills the starting worker."""
+    path = f"/dev/shm/vllm_ec_{uuid.uuid4()}.mmap"
+    os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
+    ctx = multiprocessing.get_context("fork")
+    leased, scanned = ctx.Event(), ctx.Event()
+    procs = [
+        ctx.Process(target=_scan, args=(path, leased, scanned, hold))
+        for hold in (True, False)
+    ]
+    try:
+        for proc in procs:
+            proc.start()
+        for proc in procs:
+            proc.join(60)
+        assert [proc.exitcode for proc in procs] == [0, 0]
+        assert not os.path.exists(path)
+    finally:
+        for proc in procs:
+            proc.kill()
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)

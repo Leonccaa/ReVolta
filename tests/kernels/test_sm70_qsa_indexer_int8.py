@@ -131,3 +131,36 @@ def test_batched_decode_int8_matches_dequantized_fp16(nreq, position_dtype):
     columns = torch.arange(actual[0].shape[1], device=dev)[None, :]
     mask = columns < expected[1][:, None]
     assert torch.equal(actual[0][mask], expected[0][mask])
+
+
+@sm70
+def test_folded8_prefill_scores_match_full_height():
+    from vllm.models.qwen4_exp.nvidia.ops import qsa
+
+    torch.manual_seed(109)
+    rows, columns, page = 4096, 1024, 64
+    queries = torch.randn(rows, 4, 128, device="cuda", dtype=torch.float16)
+    keys = torch.randn(columns // page, page, 1, 128, device="cuda")
+    cache, _ = quantize_rows(keys)
+    table = torch.randperm(columns // page, device="cuda", dtype=torch.int32)[None]
+    positions = torch.arange(rows, device="cuda")
+    visible = qsa._qsa_visible_blocks(
+        torch.zeros(rows, device="cuda", dtype=torch.int32),
+        positions,
+        torch.tensor([rows], device="cuda", dtype=torch.int32),
+        4,
+    )
+    owned = torch.cat((positions[512:1024], positions[3072:3584]))
+
+    def load_tile(start, stop):
+        return qsa._qsa_gather_single_request_keys(
+            cache, table, stop - start, column_start=start
+        )
+
+    expected, _ = qsa._qsa_mqa_cublas_tiles(queries, visible, columns, load_tile)
+    actual, actual_visible = qsa._qsa_mqa_cublas_tiles(
+        queries[owned], visible[owned], columns, load_tile
+    )
+    assert torch.equal(actual_visible, visible[owned])
+    # Different cuBLAS M shapes may use different reduction orders.
+    torch.testing.assert_close(actual, expected[owned], rtol=2e-6, atol=2e-6)

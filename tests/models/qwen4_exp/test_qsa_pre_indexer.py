@@ -556,3 +556,74 @@ def test_int8_writers_only_store_closed_groups(monkeypatch, use_fused):
     )
     expected_view[pages, rows] = int8[pages, rows]
     assert torch.equal(storage, expected)
+
+
+@pytest.mark.skipif(
+    os.getenv("TRITON_INTERPRET") != "1" and not current_platform.is_cuda(),
+    reason="requires CUDA or the Triton interpreter",
+)
+def test_pre_indexer_independent_q_positions():
+    device = "cpu" if os.getenv("TRITON_INTERPRET") == "1" else "cuda"
+    torch.manual_seed(127)
+    rows = 16
+    logical = torch.arange(rows, device=device)
+    positions = torch.stack((logical, logical + 1, logical + 3))
+    angles = torch.arange(rows + 3, device=device)[:, None] * torch.linspace(
+        0.1, 1, D // 4, device=device
+    )
+    cos_sin = torch.cat((angles.cos(), angles.sin()), dim=-1).half()
+    q = torch.randn(rows, HQ * D, dtype=torch.float16, device=device)
+    k = torch.randn(rows, D, dtype=q.dtype, device=device)
+    weight = torch.randn(D, dtype=q.dtype, device=device) * 0.2
+    raw_slots = logical % CR
+    table = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    starts = torch.tensor([0, rows], dtype=torch.int32, device=device)
+    compressed_slots = torch.where(raw_slots == CR - 1, logical // CR, -1)
+    groups = torch.arange(rows // CR, dtype=torch.int32, device=device)
+    work = torch.stack((torch.zeros_like(groups), groups), dim=1)
+
+    def prepare(query, **kwargs):
+        out = query.new_empty((query.shape[0], HQ, D))
+        raw = k.new_zeros((1, CR, 1, D))
+        compressed = torch.zeros(
+            (1, COMP_PAGE, 1, D + 4), device=device, dtype=torch.int8
+        )
+        qsa_pre_indexer(
+            query,
+            k,
+            positions,
+            cos_sin,
+            weight,
+            weight,
+            EPS,
+            out,
+            raw,
+            raw_slots,
+            table,
+            starts,
+            logical,
+            compressed,
+            compressed_slots,
+            work,
+            compress_ratio=CR,
+            mrope_section=MROPE_SECTION,
+            rope_pos_offset=None,
+            **kwargs,
+        )
+        return out, raw, compressed
+
+    full_q, full_raw, full_compressed = prepare(q)
+    explicit_positions = positions.T.contiguous().T
+    same_size = prepare(q, q_positions=explicit_positions)
+    for actual, expected in zip(same_size, (full_q, full_raw, full_compressed)):
+        assert torch.equal(actual, expected)
+
+    owned = torch.tensor([2, 3, 12, 13], device=device)
+    folded_q, folded_raw, folded_compressed = prepare(
+        q[owned], q_positions=explicit_positions[:, owned]
+    )
+    assert torch.equal(folded_q, full_q[owned])
+    assert torch.equal(folded_raw, full_raw)
+    assert torch.equal(folded_compressed, full_compressed)
+    assert torch.equal(full_raw[0, :, 0], k[-CR:])
+    assert torch.all(full_compressed[..., :D].count_nonzero(dim=-1) > 0)

@@ -10,7 +10,10 @@ import torch
 from torch import nn
 
 import vllm.envs as envs
-from vllm._sm70_flashnext_prefill_ops import hc_prefill_input_linear
+from vllm._sm70_flashnext_prefill_ops import (
+    hc_prefill_input_linear,
+    maybe_fold_qsa_prefill_input,
+)
 from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
@@ -271,29 +274,52 @@ class QSAIndexer(nn.Module):
 
         raw_metadata, compressed_metadata = metadata
         num_tokens = raw_metadata.num_actual_tokens
-        hidden_states = hidden_states[:num_tokens]
         positions = positions[..., :num_tokens]
 
+        folded = None
         if (
-            hasattr(self.index_qk_proj, "_sm70_qsa_input_packed")
-            and hidden_states.shape[-1] == self.index_qk_proj.output_size
+            2048 < num_tokens == hidden_states.shape[0] <= 16384
+            and num_tokens % 8 == 0
+            and self.use_fused_pre_indexer
+            and self.prefill_tp_group is not None
+            and self.prefill_tp_group.world_size == 4
+            and (self.token_topk, self.compress_ratio) == (2048, 4)
+            and select
+            and not self.skip_topk
+            and row_indices is None
+            and compressed_metadata.index_dcp_world_size == 1
+            and compressed_metadata.block_table.shape[0] == 1
         ):
-            projected_qk = hidden_states
+            folded = maybe_fold_qsa_prefill_input(
+                hidden_states, positions, self.index_qk_proj
+            )
+        q_positions = None
+        if folded is not None:
+            projected_q, raw_keys, q_positions = folded
         else:
-            projected_qk = hc_prefill_input_linear(hidden_states, self.index_qk_proj)
-        projected_q, raw_keys = projected_qk.split(
-            (
-                self.index_n_heads * self.index_head_dim,
-                self.index_kv_heads * self.index_head_dim,
-            ),
-            dim=-1,
-        )
+            hidden_states = hidden_states[:num_tokens]
+            if (
+                hasattr(self.index_qk_proj, "_sm70_qsa_input_packed")
+                and hidden_states.shape[-1] == self.index_qk_proj.output_size
+            ):
+                projected_qk = hidden_states
+            else:
+                projected_qk = hc_prefill_input_linear(
+                    hidden_states, self.index_qk_proj
+                )
+            projected_q, raw_keys = projected_qk.split(
+                (
+                    self.index_n_heads * self.index_head_dim,
+                    self.index_kv_heads * self.index_head_dim,
+                ),
+                dim=-1,
+            )
         raw_key_state_cache = self.raw_key_cache
         compressed_key_cache = self.compressed_key_cache.kv_cache
 
         if self.use_fused_pre_indexer:
             q = projected_q.new_empty(
-                num_tokens,
+                projected_q.shape[0],
                 self.index_n_heads,
                 self.index_head_dim,
             )
@@ -321,6 +347,7 @@ class QSAIndexer(nn.Module):
                     if raw_key_state_cache.rope_position_cache is not None
                     else None
                 ),
+                q_positions=q_positions,
                 main=main_prepare,
             )
         else:
@@ -434,6 +461,7 @@ class QSAIndexer(nn.Module):
             fused_topk=self.fused_topk and uniform_decode,
             fuse_topk_expand=main_prepare is not None,
             tp_group=self.prefill_tp_group,
+            q_already_folded8=folded is not None,
         )
 
 

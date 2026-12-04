@@ -98,6 +98,57 @@ def hc_prefill_input_linear(x: torch.Tensor, layer: torch.nn.Module) -> torch.Te
     return output
 
 
+def maybe_fold_qsa_prefill_input(
+    x: torch.Tensor, positions: torch.Tensor, layer: torch.nn.Module
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Project full-height K and only this peer rank's two Q row eighths."""
+    from vllm.models.qwen4_exp.nvidia.sm70_hc_prefill_peer import (
+        get_active_hc_prefill_peer,
+    )
+
+    owner = get_active_hc_prefill_peer()
+    if owner is None or x.shape[1] != 2048 or x.dtype != torch.float16:
+        return None
+
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm.models.qwen4_exp.nvidia.ops.qsa import (
+        _SM70_INDEXER_CUBLAS,
+        _SM70_INDEXER_CUBLAS_MIN_ROWS,
+        _qsa_indexer_cublas_work_supported,
+    )
+    from vllm.models.qwen4_exp.nvidia.sm70_fp16_gemv import (
+        Qwen38SM70FP16LinearMethod,
+    )
+
+    rows = x.shape[0]
+    part_rows = rows >> 2
+    if not (
+        _SM70_INDEXER_CUBLAS
+        and part_rows >= _SM70_INDEXER_CUBLAS_MIN_ROWS
+        and _qsa_indexer_cublas_work_supported(part_rows, part_rows)
+        and layer.output_size == 640
+        and layer.bias is None
+        and type(layer.quant_method)
+        in (UnquantizedLinearMethod, Qwen38SM70FP16LinearMethod)
+        and layer.weight.dtype == x.dtype
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        return None
+
+    owner.wait_ag_peers_ready()
+    raw_keys = torch.nn.functional.linear(x, layer.weight[512:])
+    h_step = rows >> 3
+    rank = owner.rank
+    first = slice(rank * h_step, (rank + 1) * h_step)
+    second = slice((7 - rank) * h_step, (8 - rank) * h_step)
+    projected_q = x.new_empty((part_rows, 512))
+    q_weight_t = layer.weight[:512].T
+    torch.mm(x[first], q_weight_t, out=projected_q[:h_step])
+    torch.mm(x[second], q_weight_t, out=projected_q[h_step:])
+    q_positions = torch.cat((positions[..., first], positions[..., second]), dim=-1)
+    return projected_q, raw_keys, q_positions
+
+
 def _clone_after_hc_ag(x: torch.Tensor) -> torch.Tensor:
     wait_hc_ag_peers_if_needed()
     return x.clone()

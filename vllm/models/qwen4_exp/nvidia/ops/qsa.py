@@ -1965,6 +1965,7 @@ def qsa_select_paged_tokens(
     fused_topk: bool = False,
     fuse_topk_expand: bool = False,
     tp_group: Any = None,
+    q_already_folded8: bool = False,
 ) -> torch.Tensor:
     """Score and select QSA indices, using a host bound when available.
 
@@ -1991,7 +1992,7 @@ def qsa_select_paged_tokens(
             "rank-local columns when eligible (see 'Using SM70 QSA shared-key')."
         )
 
-    rows = q.shape[0]
+    rows = q.shape[0] * 4 if q_already_folded8 else q.shape[0]
     output_width = token_topk + compress_ratio - 1
     if out is None:
         out = torch.empty((rows, output_width), dtype=torch.int32, device=q.device)
@@ -1999,21 +2000,25 @@ def qsa_select_paged_tokens(
         raise ValueError("QSA selection output has an invalid shape")
     if not rows:
         return out
-    if query_start_loc_cpu is not None and _qsa_select_by_request(
-        q,
-        k_cache,
-        page_table,
-        token_to_req,
-        query_positions,
-        sequence_lengths,
-        token_topk,
-        compress_ratio,
-        out,
-        query_start_loc_cpu,
-        max_seq_len,
-        seq_lens_cpu_upper_bound,
-        prefill_ranges=prefill_ranges,
-        **shard_kwargs,
+    if (
+        not q_already_folded8
+        and query_start_loc_cpu is not None
+        and _qsa_select_by_request(
+            q,
+            k_cache,
+            page_table,
+            token_to_req,
+            query_positions,
+            sequence_lengths,
+            token_topk,
+            compress_ratio,
+            out,
+            query_start_loc_cpu,
+            max_seq_len,
+            seq_lens_cpu_upper_bound,
+            prefill_ranges=prefill_ranges,
+            **shard_kwargs,
+        )
     ):
         return out
 
@@ -2049,8 +2054,10 @@ def qsa_select_paged_tokens(
     bounded_columns = (
         triton.cdiv(route_columns, 4) * 4 if route_columns is not None else None
     )
-    if _use_sm70_qsa_indexer_cublas(q, k_cache, page_table, bounded_columns) and (
-        world == 1 or max_seq_len is not None
+    # Pre-folded Q holds only the two row eighths owned by this rank.
+    if q_already_folded8 or (
+        _use_sm70_qsa_indexer_cublas(q, k_cache, page_table, bounded_columns)
+        and (world == 1 or max_seq_len is not None)
     ):
         # Sharded ranks need a host bound: a device max of their local
         # visibility differs by rank and would desynchronize the merges.
@@ -2074,7 +2081,7 @@ def qsa_select_paged_tokens(
             )
             route_columns = score_columns
         assert route_columns is not None
-        if _qsa_indexer_cublas_work_supported(rows, route_columns):
+        if q_already_folded8 or _qsa_indexer_cublas_work_supported(rows, route_columns):
             logger.info_once(
                 "Using SM70 QSA indexer prefill cuBLAS path "
                 "(single-request FP16, rows=%d, score_tile_mib=%d).",
@@ -2106,8 +2113,9 @@ def qsa_select_paged_tokens(
     ):
         step = triton.cdiv(rows, tp_group.world_size)
         smallest_partition = rows - (tp_group.world_size - 1) * step
-        if smallest_partition >= _SM70_INDEXER_CUBLAS_MIN_ROWS and (
-            _qsa_indexer_cublas_work_supported(smallest_partition, score_columns)
+        if q_already_folded8 or (
+            smallest_partition >= _SM70_INDEXER_CUBLAS_MIN_ROWS
+            and _qsa_indexer_cublas_work_supported(smallest_partition, score_columns)
         ):
             tp_step = step
             assert all_visible is not None
@@ -2117,7 +2125,8 @@ def qsa_select_paged_tokens(
                 rank = tp_group.rank_in_group
                 s0 = slice(rank * h_step, (rank + 1) * h_step)
                 s1 = slice((7 - rank) * h_step, (8 - rank) * h_step)
-                q = torch.cat((q[s0], q[s1]), dim=0)
+                if not q_already_folded8:
+                    q = torch.cat((q[s0], q[s1]), dim=0)
                 all_visible = torch.cat((all_visible[s0], all_visible[s1]), dim=0)
                 rows = 2 * h_step
             else:

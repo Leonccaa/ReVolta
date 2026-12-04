@@ -482,7 +482,7 @@ def prepare_mtp_bounded_target_head(
     if (
         not current_platform.is_device_capability(70)
         or weight.dtype != torch.float16
-        or weight.shape[1] not in (2048, 2560, 5120)
+        or weight.shape[1] not in (2560, 5120)
         or weight.shape[0] % 32
         or shard.num_org_vocab_padding
         or shard.num_added_elements

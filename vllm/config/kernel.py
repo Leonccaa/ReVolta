@@ -847,7 +847,6 @@ class KernelConfig:
                     "sm70_sparse_target_sampling",
                     "sm70_qsa_device_history",
                     "sm70_qsa_input_batch",
-                    "sm70_mtp_bounded_target_head",
                     "sm70_hc_down_fixed_order",
                 )
                 if name in raw

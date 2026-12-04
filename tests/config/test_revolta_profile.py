@@ -424,8 +424,8 @@ def test_qwen4_35b_mtp_kernel_defaults_keep_explicit_values():
     assert revolta_profile.has_qwen4_35b_mtp_profile(resolved)
     values = revolta_profile.apply_revolta_qwen4_35b_mtp_kernel_profile(resolved)
     kernel = resolved.kernel_config
-    assert kernel.sm70_qsa_device_history and kernel.sm70_mtp_bounded_target_head
-    assert kernel.sm70_hc_down_fixed_order
+    assert kernel.sm70_qsa_device_history and kernel.sm70_hc_down_fixed_order
+    assert not kernel.sm70_mtp_bounded_target_head
     assert not kernel.sm70_qsa_input_batch
     assert values["sm70_qsa_input_batch"] == {"value": False, "source": "explicit"}
     assert values["sm70_qsa_device_history"] == {"value": True, "source": "profile"}

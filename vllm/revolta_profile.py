@@ -86,7 +86,6 @@ QWEN4_35B_MTP_DEFAULTS = {
 QWEN4_35B_MTP_KERNEL_DEFAULTS = {
     "sm70_qsa_device_history": True,
     "sm70_qsa_input_batch": True,
-    "sm70_mtp_bounded_target_head": True,
     # Long-chunk HC kernels: with the NVFP4 M64 expert prefill below, 4K
     # prompt processing went from 5,821 to 6,307 tokens per second.
     "sm70_hc_down_fixed_order": True,

@@ -85,6 +85,28 @@ def test_qwen38_sm70_fused_shared_gate_uses_local_tp_shape() -> None:
     assert not _sm70_fused_shared_expert_gate_module_supported(gate_up, down)
 
 
+def test_qwen38_sm70_fused_shared_gate_accepts_qwen4_tp4_shape() -> None:
+    # Qwen4-35B-A3B TP4: hidden 2048, shared expert 512 / 4 = 128 per rank.
+    gate_up = SimpleNamespace(
+        input_size_per_partition=2048,
+        output_partition_sizes=(128, 128),
+    )
+    down = SimpleNamespace(
+        input_size_per_partition=128,
+        output_size_per_partition=2048,
+    )
+    assert _sm70_fused_shared_expert_gate_module_supported(gate_up, down)
+    x = torch.empty(4, 2048, dtype=torch.float16)
+    assert _sm70_fused_shared_expert_gate_shape_supported(x, torch.empty_like(x))
+
+    # Hidden and shared widths must belong to the same model.
+    gate_up.output_partition_sizes = (160, 160)
+    assert not _sm70_fused_shared_expert_gate_module_supported(gate_up, down)
+    assert not _sm70_fused_shared_expert_gate_shape_supported(
+        x, torch.empty(4, 2560, dtype=torch.float16)
+    )
+
+
 def test_qwen38_sm70_shared_expert_custom_silu_capability(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

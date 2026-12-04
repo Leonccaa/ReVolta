@@ -14,7 +14,7 @@
 
 namespace {
 
-constexpr int kQwen38SharedGateHidden = 2560;
+// Hidden widths: Flash-Next 2560, Qwen4-35B-A3B 2048.
 constexpr int kQwen38SharedGateThreads = 256;
 
 __device__ __forceinline__ float qwen38_shared_gate_warp_sum(float value) {
@@ -25,9 +25,11 @@ __device__ __forceinline__ float qwen38_shared_gate_warp_sum(float value) {
   return value;
 }
 
+template <int kQwen38SharedGateHidden>
 __global__ void qwen38_shared_gate_exact_kernel(
     half* __restrict__ output, const half* __restrict__ input,
     const half* __restrict__ weight) {
+  static_assert(kQwen38SharedGateHidden % kQwen38SharedGateThreads == 0);
   constexpr int kValuesPerThread =
       kQwen38SharedGateHidden / kQwen38SharedGateThreads;
   const int tid = threadIdx.x;
@@ -66,8 +68,10 @@ __global__ void qwen38_shared_gate_exact_kernel(
   }
 }
 
+template <int kQwen38SharedGateHidden>
 __global__ void qwen38_shared_gate_sigmoid_mul_kernel(
     half* __restrict__ output, const half* __restrict__ logits) {
+  static_assert(kQwen38SharedGateHidden % 512 == 0);
   constexpr int kTilesPerRow = kQwen38SharedGateHidden / 512;
   const int row = blockIdx.x / kTilesPerRow;
   const int tile = blockIdx.x % kTilesPerRow;
@@ -1452,17 +1456,21 @@ void qwen38_shared_gate_exact_out(torch::Tensor out, torch::Tensor input,
   TORCH_CHECK(
       out.is_contiguous() && input.is_contiguous() && weight.is_contiguous(),
       "qwen38_shared_gate_exact_out: tensors must be contiguous");
-  TORCH_CHECK(out.sizes() == torch::IntArrayRef({1, 2560}) &&
-                  input.sizes() == torch::IntArrayRef({1, 2560}) &&
-                  weight.sizes() == torch::IntArrayRef({1, 2560}),
-              "qwen38_shared_gate_exact_out: expected M1/N1/K2560 tensors");
+  const int64_t hidden = input.dim() == 2 ? input.size(1) : 0;
+  TORCH_CHECK((hidden == 2560 || hidden == 2048) &&
+                  out.sizes() == torch::IntArrayRef({1, hidden}) &&
+                  input.sizes() == torch::IntArrayRef({1, hidden}) &&
+                  weight.sizes() == torch::IntArrayRef({1, hidden}),
+              "qwen38_shared_gate_exact_out: expected M1/N1/K2560 or K2048 "
+              "tensors");
   TORCH_CHECK(out.get_device() == input.get_device() &&
                   out.get_device() == weight.get_device(),
               "qwen38_shared_gate_exact_out: device mismatch");
 
   const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
-  qwen38_shared_gate_exact_kernel<<<1, kQwen38SharedGateThreads, 0,
-                                    at::cuda::getCurrentCUDAStream()>>>(
+  const auto kernel = hidden == 2560 ? qwen38_shared_gate_exact_kernel<2560>
+                                     : qwen38_shared_gate_exact_kernel<2048>;
+  kernel<<<1, kQwen38SharedGateThreads, 0, at::cuda::getCurrentCUDAStream()>>>(
       reinterpret_cast<half*>(out.data_ptr<at::Half>()),
       reinterpret_cast<const half*>(input.data_ptr<at::Half>()),
       reinterpret_cast<const half*>(weight.data_ptr<at::Half>()));
@@ -1479,18 +1487,22 @@ void qwen38_shared_gate_sigmoid_mul_out(torch::Tensor out,
   TORCH_CHECK(out.is_contiguous() && logits.is_contiguous(),
               "qwen38_shared_gate_sigmoid_mul_out: tensors must be contiguous");
   TORCH_CHECK(out.dim() == 2 && out.size(0) >= 2 && out.size(0) <= 16 &&
-                  out.size(1) == kQwen38SharedGateHidden && logits.dim() == 2 &&
-                  logits.size(0) == out.size(0) && logits.size(1) == 1,
-              "qwen38_shared_gate_sigmoid_mul_out: expected M2-16/H2560 "
-              "output and [M, 1] logits");
+                  (out.size(1) == 2560 || out.size(1) == 2048) &&
+                  logits.dim() == 2 && logits.size(0) == out.size(0) &&
+                  logits.size(1) == 1,
+              "qwen38_shared_gate_sigmoid_mul_out: expected M2-16/H2560 or "
+              "H2048 output and [M, 1] logits");
   TORCH_CHECK(out.get_device() == logits.get_device(),
               "qwen38_shared_gate_sigmoid_mul_out: device mismatch");
   TORCH_CHECK(
       reinterpret_cast<uintptr_t>(out.data_ptr()) % alignof(half2) == 0,
       "qwen38_shared_gate_sigmoid_mul_out: output must be half2 aligned");
   const at::cuda::OptionalCUDAGuard device_guard(device_of(out));
-  qwen38_shared_gate_sigmoid_mul_kernel<<<out.size(0) * 5, 256, 0,
-                                          at::cuda::getCurrentCUDAStream()>>>(
+  const bool hidden_2560 = out.size(1) == 2560;
+  const auto kernel = hidden_2560 ? qwen38_shared_gate_sigmoid_mul_kernel<2560>
+                                  : qwen38_shared_gate_sigmoid_mul_kernel<2048>;
+  kernel<<<out.size(0) * (out.size(1) / 512), 256, 0,
+           at::cuda::getCurrentCUDAStream()>>>(
       reinterpret_cast<half*>(out.data_ptr<at::Half>()),
       reinterpret_cast<const half*>(logits.data_ptr<at::Half>()));
   C10_CUDA_KERNEL_LAUNCH_CHECK();

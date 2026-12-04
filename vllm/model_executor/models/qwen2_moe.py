@@ -118,8 +118,8 @@ def _sm70_fused_shared_expert_gate_shape_supported(
         and out.ndim == 2
         and 0 < x.shape[0] <= _SM70_FUSED_SHARED_GATE_MAX_TOKENS
         and out.shape[0] == x.shape[0]
-        and x.shape[1] == 2560
-        and out.shape[1] == 2560
+        and x.shape[1] in (2560, 2048)
+        and out.shape[1] == x.shape[1]
         and x.is_contiguous()
         and out.is_contiguous()
         and x.dtype == torch.float16
@@ -131,12 +131,15 @@ def _sm70_fused_shared_expert_gate_module_supported(
     gate_up_proj: torch.nn.Module,
     down_proj: torch.nn.Module,
 ) -> bool:
-    """Match the local TP projection shape used by the native gate kernel."""
+    """Match the local TP projection shapes used by the native gate kernels:
+    Flash-Next (hidden 2560, TP4 shared 160) and Qwen4-35B-A3B (2048, 128)."""
+    hidden = int(getattr(gate_up_proj, "input_size_per_partition", 0))
+    shared = {2560: 160, 2048: 128}.get(hidden)
     return bool(
-        int(getattr(gate_up_proj, "input_size_per_partition", 0)) == 2560
-        and tuple(getattr(gate_up_proj, "output_partition_sizes", ())) == (160, 160)
-        and int(getattr(down_proj, "input_size_per_partition", 0)) == 160
-        and int(getattr(down_proj, "output_size_per_partition", 0)) == 2560
+        shared is not None
+        and tuple(getattr(gate_up_proj, "output_partition_sizes", ())) == (shared,) * 2
+        and int(getattr(down_proj, "input_size_per_partition", 0)) == shared
+        and int(getattr(down_proj, "output_size_per_partition", 0)) == hidden
     )
 
 

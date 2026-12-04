@@ -298,9 +298,12 @@ def test_qwen4_skinny_prefill_plan(monkeypatch):
         return perm.int(), ordered, torch.tensor([ids.numel()])
 
     monkeypatch.setattr(skinny, "moe_align_block_size", align)
-    rows = torch.arange(2144, dtype=torch.int32).unsqueeze(1)
-    ids = (rows * 3 + torch.arange(8, dtype=torch.int32)) % 251
-    perm, gids, offsets = skinny._plan_skinny_prefill(ids)
+    # Compiled Triton reads device memory only; the CPU run uses its interpreter.
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    rows = torch.arange(2144, dtype=torch.int32, device=device).unsqueeze(1)
+    ids = (rows * 3 + torch.arange(8, dtype=torch.int32, device=device)) % 251
+    perm, gids, offsets = (t.cpu() for t in skinny._plan_skinny_prefill(ids))
+    ids = ids.cpu()
     counts = torch.bincount(ids.flatten().long(), minlength=256)
     expected_offsets = torch.cat((torch.zeros(1), counts.cumsum(0))).int()
     assert torch.equal(offsets[:257], expected_offsets)
@@ -704,8 +707,14 @@ def test_qwen4_skinny_m64_prefill_matches_grouped(scale_mode):
     torch.ops._C.qwen4_skinny_m64_prefill_sm70_out(
         output, x, ids, scores, w13, s13, g1, w2, s2, g2, scale_mode
     )
+    # The two routes accumulate split-K partials and routed experts in a
+    # different order. The E8M0 case yields outputs in the FP16 subnormal
+    # range, where one step (2**-24) exceeds the relative bound.
     torch.testing.assert_close(
-        output, reference, rtol=0, atol=3e-3 * reference.abs().max().item()
+        output,
+        reference,
+        rtol=0,
+        atol=max(3e-3 * reference.abs().max().item(), 2 * 2.0**-24),
     )
 
 

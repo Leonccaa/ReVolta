@@ -3,6 +3,7 @@
 import json
 from types import SimpleNamespace
 
+import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
@@ -11,19 +12,19 @@ from vllm.entrypoints.cli import extract_encoder
 from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
 
 
-def test_qwen4_exp_filter_keeps_marker_table_only_for_video_pruning():
+@pytest.mark.parametrize(
+    "architecture",
+    ["Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration"],
+)
+def test_qwen4_filter_keeps_marker_table_only_for_video_pruning(architecture):
     names = [
         "model.visual.blocks.0.attn.qkv.weight",
         "model.language_model.embed_tokens.weight",
         "model.language_model.layers.0.mlp.gate.weight",
         "lm_head.weight",
     ]
-    plain = extract_encoder.encoder_weight_filter(
-        "Qwen4ExpForConditionalGeneration", video_pruning=False
-    )
-    pruning = extract_encoder.encoder_weight_filter(
-        "Qwen4ExpForConditionalGeneration", video_pruning=True
-    )
+    plain = extract_encoder.encoder_weight_filter(architecture, video_pruning=False)
+    pruning = extract_encoder.encoder_weight_filter(architecture, video_pruning=True)
     assert [plain(n) for n in names] == [True, False, False, False]
     assert [pruning(n) for n in names] == [True, True, False, False]
 

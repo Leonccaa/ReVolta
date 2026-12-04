@@ -23,7 +23,10 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-_QWEN = "Qwen4ExpForConditionalGeneration"
+_QWEN = (
+    "Qwen4ExpForConditionalGeneration",
+    "Qwen4MoeForConditionalGeneration",
+)
 _HY4 = "HYV4FlashVLForConditionalGeneration"
 
 
@@ -37,7 +40,7 @@ def validate_mtmd_config(config: "VllmConfig") -> None:
         raise ValueError(
             "mtmd requires the CPU encoder on Linux x86_64 or macOS arm64 (Metal)."
         )
-    if model.architecture not in (_QWEN, _HY4):
+    if model.architecture not in (*_QWEN, _HY4):
         raise ValueError(
             f"mtmd does not support model architecture {model.architecture}."
         )
@@ -48,7 +51,7 @@ def validate_mtmd_config(config: "VllmConfig") -> None:
             "can schedule a local encode for missing outputs, and CPU EC with "
             "NIXL can wait on unpublished outputs."
         )
-    if model.architecture == _QWEN and (mm.video_pruning_rate or 0) > 0:
+    if model.architecture in _QWEN and (mm.video_pruning_rate or 0) > 0:
         raise ValueError("The mtmd backend does not support --video-pruning-rate > 0.")
 
 
@@ -58,7 +61,7 @@ class MtmdEncoder(nn.Module):
         libraries = MtmdLibrary()
         model = config.model_config
         model_dir = Path(model.model)
-        self.qwen = model.architecture == _QWEN
+        self.qwen = model.architecture in _QWEN
         vision = model.hf_config.vision_config
         self.patch = vision.patch_size
         self.merge = vision.spatial_merge_size

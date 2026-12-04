@@ -330,6 +330,7 @@ def resolve_mtp_expert_default(vllm_config: VllmConfig) -> None:
     checkpoint stores them as floating-point or block-FP8 tensors."""
     from vllm.model_executor.layers.quantization.awq import AWQConfig
     from vllm.model_executor.layers.quantization.awq_marlin import AWQMarlinConfig
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
     from vllm.model_executor.layers.quantization.modelopt import (
         ModelOptMixedPrecisionConfig,
         ModelOptQuantConfigBase,
@@ -387,6 +388,10 @@ def resolve_mtp_expert_default(vllm_config: VllmConfig) -> None:
                     prefix, quant.modules_to_not_convert, skip_with_substr=True
                 )
             }
+        elif isinstance(quant, Fp8Config) and quant.is_checkpoint_fp8_serialized:
+            # The experts a serialized FP8 checkpoint does not convert are
+            # floating-point tensors.
+            remaining = set()
         if remaining:
             return
     spec.mtp_expert_quantization = "q8_0"

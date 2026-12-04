@@ -413,10 +413,14 @@ def test_block_fp8_conversion_preserves_unpadded_tp_offsets(monkeypatch):
         ("mixed_nvfp4", None),
         ("awq_excluded", "q8_0"),
         ("awq_packed", None),
+        ("fp8_serialized", "q8_0"),
+        ("fp8_serialized_float_mtp", "q8_0"),
+        ("fp8_dynamic", None),
     ],
 )
 def test_auto_expert_format_uses_draft_checkpoint_source(monkeypatch, source, expected):
     from vllm.model_executor.layers.quantization.awq import AWQConfig
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
     from vllm.model_executor.layers.quantization.modelopt import (
         ModelOptMixedPrecisionConfig,
     )
@@ -442,6 +446,18 @@ def test_auto_expert_format_uses_draft_checkpoint_source(monkeypatch, source, ex
     elif source.startswith("awq"):
         quant_config = AWQConfig(
             4, 32, True, ["mtp"] if source == "awq_excluded" else []
+        )
+    elif source == "fp8_dynamic":
+        quant_config = Fp8Config()
+    elif source.startswith("fp8"):
+        # An FP8 body whose MTP experts come from the BF16 release lists
+        # them as not converted.
+        quant_config = Fp8Config(
+            True,
+            ignored_layers=(
+                ["mtp.layers.0.mlp.experts"] if source.endswith("float_mtp") else []
+            ),
+            weight_block_size=[128, 128],
         )
     cfg = _auto_expert_format_config()
     monkeypatch.setattr(mtp, "get_draft_quant_config", lambda _: quant_config)

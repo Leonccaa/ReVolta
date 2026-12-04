@@ -213,6 +213,18 @@ AUDITED_NAMES = tuple(
 _ALL_AUDITED_NAMES = tuple(
     sorted(set(AUDITED_NAMES) | set(NVFP4_DEFAULTS) | {"VLLM_SM70_FP8_TURBOMIND"})
 )
+# Audited for Qwen4-35B-A3B only, so other models keep their audit line.
+QWEN4_35B_AUDITED_NAMES = tuple(
+    sorted(
+        set(QWEN4_35B_SPEC_DEFAULTS)
+        | set(QWEN4_35B_MTP_DEFAULTS)
+        | set(QWEN4_35B_MTP_NVFP4_DEFAULTS)
+        | set(QWEN4_35B_MTP_FP8_DEFAULTS)
+    )
+)
+_TRANSPORTED_NAMES = tuple(
+    sorted(set(_ALL_AUDITED_NAMES) | set(QWEN4_35B_AUDITED_NAMES))
+)
 # Diagnostic transport only: never use it to resolve an operator setting.
 # The VLLM_ prefix also carries it through worker environment propagation.
 _PROVENANCE_ENV = "VLLM_REVOLTA_PROFILE_PROVENANCE"
@@ -227,7 +239,7 @@ def _inherited_provenance() -> dict[str, dict[str, Any]]:
         return {
             name: row
             for name, row in rows.items()
-            if name in _ALL_AUDITED_NAMES
+            if name in _TRANSPORTED_NAMES
             and row["source"] in ("profile", "environment", "upstream_default")
             and isinstance(row["value"], str)
         }
@@ -238,7 +250,7 @@ def _inherited_provenance() -> dict[str, dict[str, Any]]:
 
 _INHERITED_PROVENANCE = _inherited_provenance()
 _INITIAL_ENV = {
-    name: os.environ[name] for name in _ALL_AUDITED_NAMES if name in os.environ
+    name: os.environ[name] for name in _TRANSPORTED_NAMES if name in os.environ
 }
 _PROFILE_VALUES: dict[str, str] = {}
 
@@ -275,7 +287,7 @@ def _export_provenance() -> None:
             "version": 1,
             "values": {
                 name: {"value": os.environ.get(name), "source": _source(name)}
-                for name in _ALL_AUDITED_NAMES
+                for name in _TRANSPORTED_NAMES
                 if name in os.environ
             },
         },
@@ -757,7 +769,7 @@ def apply_revolta_skinny_moe_profile(
     """
     kernel = config.kernel_config
     value = kernel.sm70_skinny_moe
-    if value is not None:
+    if value is not None and "sm70_skinny_moe" not in kernel._profile_applied:
         return {"value": value, "source": "explicit"}
     # An explicitly selected backend keeps the kernels it asks for.
     if (
@@ -766,6 +778,9 @@ def apply_revolta_skinny_moe_profile(
         and has_nvfp4_weights(config.model_config)
     ):
         kernel.sm70_skinny_moe = has_qwen4_35b_mtp_profile(config)
+        kernel._profile_applied = tuple(
+            sorted({*kernel._profile_applied, "sm70_skinny_moe"})
+        )
         return {"value": kernel.sm70_skinny_moe, "source": "profile"}
     return {"value": True, "source": "upstream_default"}
 
@@ -774,18 +789,24 @@ def _apply_kernel_defaults(
     kernel: Any, defaults: dict[str, Any]
 ) -> dict[str, dict[str, Any]]:
     values = {}
+    applied = set(kernel._profile_applied)
     for name, default in defaults.items():
         value = getattr(kernel, name)
-        # A set value also covers assignment after construction.
-        explicit = name in kernel._profile_fields or bool(value)
+        # A set value also covers assignment after construction, unless an
+        # earlier resolution of this config put it there.
+        explicit = name in kernel._profile_fields or (
+            bool(value) and name not in applied
+        )
         if not explicit:
             setattr(kernel, name, default)
+            applied.add(name)
         values[name] = {
             "value": value if explicit else default,
             "source": (
                 "explicit" if explicit else "profile" if default else "upstream_default"
             ),
         }
+    kernel._profile_applied = tuple(sorted(applied))
     return values
 
 
@@ -822,6 +843,7 @@ def profile_audit(
     quantization: str | None = None,
     kernel_config: Any = None,
     config_values: dict[str, dict[str, Any]] | None = None,
+    model_config: Any = None,
 ) -> str:
     """One JSON line, after upstream config policy has resolved its defaults."""
     from vllm import envs
@@ -832,6 +854,8 @@ def profile_audit(
         if quantization in ("modelopt_fp4", "modelopt_mixed")
         else AUDITED_NAMES
     )
+    if _has_qwen4_35b_gdn_shape(model_config):
+        names = tuple(sorted(set(names) | set(QWEN4_35B_AUDITED_NAMES)))
     for name in names:
         value: str | None
         if name in os.environ:

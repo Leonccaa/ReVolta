@@ -829,6 +829,8 @@ class KernelConfig:
 
     _profile_fields: tuple[str, ...] = Field(default=(), init=False, repr=False)
     """Explicit kernel inputs used when resolving profile defaults."""
+    _profile_applied: tuple[str, ...] = Field(default=(), init=False, repr=False)
+    """Fields a profile filled in, so a later resolution keeps their source."""
 
     @model_validator(mode="wrap")
     @classmethod
@@ -888,6 +890,7 @@ class KernelConfig:
         """
         ignored_factors = {
             "_profile_fields",
+            "_profile_applied",
             "topology_all_reduce",  # Include enabled math policy below, not cache path.
             "enable_flashinfer_autotune",
             "ir_op_priority",  # handled separately below

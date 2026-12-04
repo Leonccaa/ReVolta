@@ -3769,6 +3769,7 @@ class VllmConfig:
                     quantization=getattr(self.model_config, "quantization", None),
                     kernel_config=self.kernel_config,
                     config_values=config_values,
+                    model_config=self.model_config,
                 ),
             )
 

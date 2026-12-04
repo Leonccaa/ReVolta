@@ -371,6 +371,33 @@ def test_qwen4_35b_mtp_nvfp4_takes_the_skinny_experts(profile):
     assert resolve("mtp") == ({"value": True, "source": "profile"}, True)
     assert resolve("dflash") == ({"value": False, "source": "profile"}, False)
 
+    config = SimpleNamespace(
+        kernel_config=KernelConfig(),
+        model_config=_qwen4_35b("modelopt_fp4"),
+        speculative_config=SimpleNamespace(method="mtp"),
+    )
+    first = profile.apply_revolta_skinny_moe_profile(config, enabled=True)
+    # A second resolution of the same config still reports the profile.
+    assert profile.apply_revolta_skinny_moe_profile(config, enabled=True) == first
+
+
+def test_qwen4_35b_defaults_are_audited_for_that_model_only(profile):
+    assert profile.apply_revolta_profile(
+        _qwen4_35b("modelopt_fp4"), 4, is_sm70=True, speculative_method="mtp"
+    )
+    names = (
+        "VLLM_SM70_QWEN4_HC_ALLREDUCE_COMBINE",
+        "VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING",
+        "VLLM_SM70_NVFP4_QWEN38_MOE_FAST_PREFILL",
+        "VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE",
+    )
+    rows = json.loads(profile.profile_audit(enabled=True, model_config=_qwen4_35b()))
+    for name in names[:3]:
+        assert rows["values"][name]["source"] == "profile"
+    assert rows["values"][names[3]]["source"] == "upstream_default"
+    other = json.loads(profile.profile_audit(enabled=True, model_config=model()))
+    assert not set(names) & set(other["values"])
+
 
 def test_qwen4_35b_mtp_decode_route_override_survives(profile, monkeypatch):
     name = "VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING"
@@ -402,6 +429,10 @@ def test_qwen4_35b_mtp_kernel_defaults_keep_explicit_values():
     assert not kernel.sm70_qsa_input_batch
     assert values["sm70_qsa_input_batch"] == {"value": False, "source": "explicit"}
     assert values["sm70_qsa_device_history"] == {"value": True, "source": "profile"}
+    # A second resolution of the same config keeps both sources.
+    assert revolta_profile.apply_revolta_qwen4_35b_mtp_kernel_profile(resolved) == (
+        values
+    )
 
 
 @pytest.mark.parametrize("tp", [1, 2, 8])

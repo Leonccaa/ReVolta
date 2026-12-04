@@ -1863,12 +1863,6 @@ class EngineArgs:
         if not revolta_hybrid_serving:
             return spec
 
-        if spec.method == "mtp":
-            from vllm.revolta_profile import reject_qwen4_35b_mtp_zero_draft_range
-
-            reject_qwen4_35b_mtp_zero_draft_range(
-                target_model_config, spec.num_speculative_tokens_per_batch_size
-            )
         defaults: dict[str, Any] = {}
         k = spec.num_speculative_tokens
         dflash2_k7 = (

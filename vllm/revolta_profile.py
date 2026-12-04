@@ -544,22 +544,6 @@ def mtp_defaults_to_async_scheduling(model_config: Any, mode: InterconnectMode) 
     )
 
 
-def reject_qwen4_35b_mtp_zero_draft_range(model_config: Any, schedule: Any) -> None:
-    """Refuse an MTP schedule that turns drafting off for a batch-size range.
-
-    On Qwen4-35B-A3B the steps of such a range returned the same wrong token
-    for every request (seen with 9 to 16 requests on four PCIe V100s).
-    """
-    if _has_qwen4_35b_gdn_shape(model_config) and any(
-        drafts == 0 for _, _, drafts in schedule or ()
-    ):
-        raise ValueError(
-            "num_speculative_tokens_per_batch_size: a batch-size range with 0 "
-            "speculative tokens is not supported with MTP on Qwen4-35B-A3B. "
-            "Use at least 1 in every range."
-        )
-
-
 def apply_revolta_profile(
     model_config: Any,
     tensor_parallel_size: int,

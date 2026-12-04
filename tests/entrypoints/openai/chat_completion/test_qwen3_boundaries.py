@@ -557,7 +557,7 @@ def test_batch_chat_guards_stop_like_chat(tok, monkeypatch):
     serving.chat_template_content_format = "auto"
     serving.default_chat_template_kwargs = {}
     serving.models = SimpleNamespace(model_name=lambda lora_request=None: "test")
-    serving.model_config = SimpleNamespace(max_model_len=128)
+    serving.model_config = SimpleNamespace(max_model_len=128, is_encoder_decoder=False)
     serving.default_sampling_params = {}
     serving.override_max_tokens = None
     serving.request_logger = None
@@ -574,7 +574,9 @@ def test_batch_chat_guards_stop_like_chat(tok, monkeypatch):
     async def full(*args, **kwargs):
         return "done"
 
-    serving.engine_client = SimpleNamespace(generate=generate)
+    serving.engine_client = SimpleNamespace(
+        generate=generate, vllm_config=SimpleNamespace(use_v2_model_runner=True)
+    )
     monkeypatch.setattr(serving, "_maybe_get_adapters", lambda *a, **k: None)
     monkeypatch.setattr(serving, "_extract_prompt_len", lambda prompt: 3)
     monkeypatch.setattr(serving, "render_batch_chat_request", render)

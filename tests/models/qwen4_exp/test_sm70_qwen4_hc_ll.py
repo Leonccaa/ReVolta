@@ -187,6 +187,24 @@ def _mock_ll(monkeypatch, rows):
     return project
 
 
+def _run_hc_op_bodies(monkeypatch):
+    # The HC custom ops have no CPU kernel on hosts with CUDA; run their
+    # bodies so these CPU-tensor tests hold there too.
+    from vllm.models.qwen4_exp.nvidia.ops import hc as hc_ops
+
+    for name in ("silu", "gate_mix", "combine", "combine_norm"):
+        monkeypatch.setattr(
+            torch.ops.vllm,
+            f"qwen4_exp_hc_{name}",
+            getattr(hc_ops, f"_hc_{name}"),
+            raising=False,
+        )
+    for name in ("qwen38_sm70_fp16_fused_hc", "qwen38_sm70_fp16_fused_hc_no_combine"):
+        monkeypatch.setattr(
+            torch.ops.vllm, name, getattr(sm70_fp16_hc, f"_{name}"), raising=False
+        )
+
+
 @pytest.mark.parametrize("rows", [1, 2, 8, 9, 16, 17, 32, 40, 41, 64])
 def test_combined_projection_uses_ll_for_every_row_count(monkeypatch, rows):
     x = torch.randn((rows, _WIDTH)).half()
@@ -207,6 +225,7 @@ def test_combined_projection_uses_ll_for_every_row_count(monkeypatch, rows):
 
 
 def test_projection_without_ll_admission_keeps_the_old_route(monkeypatch):
+    _run_hc_op_bodies(monkeypatch)
     x = torch.randn((8, _WIDTH)).half()
     down = torch.zeros((272, _WIDTH), dtype=torch.float16)
     up = torch.zeros((_WIDTH, 256), dtype=torch.float16)
@@ -219,6 +238,7 @@ def test_projection_without_ll_admission_keeps_the_old_route(monkeypatch):
 
 @pytest.mark.parametrize("rows,use_ll", [(1, True), (64, True), (65, False)])
 def test_final_mixer_uses_ll_up_to_64_rows(monkeypatch, rows, use_ll):
+    _run_hc_op_bodies(monkeypatch)
     x = torch.randn((rows, _WIDTH)).half()
     down = (torch.randn((256, _WIDTH)) * 0.01).half()
     up = (torch.randn((_WIDTH, 256)) * 0.01).half()

@@ -595,9 +595,17 @@ def test_qwen4_partial_has_one_consumer_across_m8_m9(monkeypatch, qwen4_seam):
 
     qwen4_seam.native.side_effect = native
     # Run the op bodies: the registered ops have no CPU kernel on CUDA hosts.
+    from vllm.models.qwen4_exp.nvidia import sm70_fp16_hc
+    from vllm.models.qwen4_exp.nvidia.ops import hc as hc_ops
+
     for name, body in (
         ("qwen4exp_sm70_hcx_combine_and_mix", hc._hc_hcx_combine_and_mix),
         ("qwen4exp_sm70_hc_ll_combine_norm", hc._hc_ll_combine_norm),
+        ("qwen4_exp_hc_silu", hc_ops._hc_silu),
+        ("qwen4_exp_hc_gate_mix", hc_ops._hc_gate_mix),
+        ("qwen4_exp_hc_combine", hc_ops._hc_combine),
+        ("qwen4_exp_hc_combine_norm", hc_ops._hc_combine_norm),
+        ("qwen38_sm70_fp16_fused_hc", sm70_fp16_hc._qwen38_sm70_fp16_fused_hc),
     ):
         monkeypatch.setattr(torch.ops.vllm, name, body, raising=False)
     g = torch.Generator().manual_seed(5)

@@ -378,6 +378,7 @@ def test_h4_gpu_history_dispatch(rows, dtype, enabled, prefill, hits, monkeypatc
     layer = SimpleNamespace(
         topk_indices_buffer=indices,
         sm70_qsa_device_history=enabled,
+        sm70_qsa_prefill_page4=False,
         qsa_draft_native_scales=None,
         sm70_qsa_paged_int8_h6=False,
         _k_scale_float=1.0,

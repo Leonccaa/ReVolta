@@ -163,6 +163,8 @@ def test_hc_prefill_async_ag_loopback():
         torch.testing.assert_close(chunk, reference, atol=1e-3, rtol=2e-3)
         assert sync[p][rank].item() == 1
     assert owner.ag_ep[0].item() == 1
-    torch.testing.assert_close(
-        projected, torch.nn.functional.linear(gathered, weight), atol=1e-3, rtol=2e-3
-    )
+    # The local and remote row blocks are separate GEMMs, which may pick other
+    # tilings than one full-height GEMM; compare both with the FP32 product at
+    # FP16 output resolution (values reach about 4, where one step is 2e-3).
+    reference = torch.nn.functional.linear(gathered.float(), weight.float())
+    torch.testing.assert_close(projected.float(), reference, atol=4e-3, rtol=2e-3)

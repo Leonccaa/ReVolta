@@ -263,12 +263,13 @@ def test_rejected_rows_and_policies_fall_back(weights, monkeypatch):
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "1")
     assert rowmajor.gdn_input_rowmajor(x20, wq, wb) is None
     monkeypatch.delenv("VLLM_BATCH_INVARIANT")
-    if hasattr(torch.backends.cuda.matmul, "allow_fp16_accumulation"):
-        monkeypatch.setattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", True)
+    matmul = torch.backends.cuda.matmul
+    if hasattr(matmul, "allow_fp16_accumulation"):
+        # Assigned directly: the property lives outside the instance __dict__,
+        # which monkeypatch cannot undo. _fp32_policy restores it.
+        matmul.allow_fp16_accumulation = True
         assert rowmajor.gdn_input_rowmajor(x20, wq, wb) is None
-        monkeypatch.setattr(
-            torch.backends.cuda.matmul, "allow_fp16_accumulation", False
-        )
+        matmul.allow_fp16_accumulation = False
     # A strided, misaligned input is copied into an aligned buffer first.
     g = torch.Generator(device="cuda").manual_seed(21)
     big = torch.randn(20, 2560 + 24, device="cuda", generator=g).half()

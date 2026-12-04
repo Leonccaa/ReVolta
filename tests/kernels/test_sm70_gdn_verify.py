@@ -281,3 +281,237 @@ def test_cuda_gated_norm_verify_writes_per_position_states(
     torch.testing.assert_close(ssm, ref_ssm, atol=1e-5, rtol=1e-4)
     torch.testing.assert_close(conv, ref_conv, atol=0, rtol=0)
     assert torch.count_nonzero(out[live_tokens:]) == 0
+
+
+@pytest.mark.parametrize("requests", [9, 12, 16])
+@pytest.mark.parametrize("width", [2, 4, 8])
+def test_sync_replay_wide_matches_triton(requests, width):
+    _check_sync_replay_sequence([requests], width)
+
+
+def test_sync_replay_request_count_changes():
+    _check_sync_replay_sequence([8, 9, 8], 4)
+
+
+def _check_sync_replay_sequence(counts, width):
+    torch.manual_seed(818)
+    device = "cuda"
+    state = torch.randn(17, HV, K, K, device=device) * 0.1
+    ref_state = state.clone()
+    A_log = torch.randn(HV, device=device) * 0.5
+    dt_bias = torch.randn(HV, device=device) * 0.5
+    for requests in counts:
+        tokens = requests * width
+        qkv = torch.randn(tokens, (2 * H + HV) * K, device=device).half() * 0.1
+        a = torch.randn(tokens, HV, device=device).half()
+        b = torch.randn_like(a)
+        cu = torch.arange(0, tokens + 1, width, device=device, dtype=torch.int32)
+        table = torch.full((requests, 9), PAD_SLOT_ID, device=device, dtype=torch.int32)
+        table[:, -1] = torch.arange(requests, device=device, dtype=torch.int32)
+        selectors = torch.full((requests,), 9, device=device, dtype=torch.int32)
+        out = torch.zeros(tokens, HV, K, device=device, dtype=torch.float16)
+        ref, _ = fused_sigmoid_gating_delta_rule_update_mixed_qkv(
+            A_log=A_log,
+            a=a,
+            b=b,
+            dt_bias=dt_bias,
+            mixed_qkv=qkv,
+            num_q_heads=H,
+            num_v_heads=HV,
+            head_k_dim=K,
+            head_v_dim=K,
+            initial_state=ref_state,
+            inplace_final_state=True,
+            cu_seqlens=cu,
+            ssm_state_indices=table,
+            num_accepted_tokens=selectors,
+            use_qk_l2norm_in_kernel=True,
+        )
+        torch.ops._C.sm70_gdn_verify_out(
+            qkv,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            state,
+            out,
+            cu,
+            table,
+            selectors,
+            H,
+            HV,
+            K**-0.5,
+            1,
+            None,
+            None,
+            None,
+            8,
+        )
+        torch.testing.assert_close(
+            out.float(), ref.reshape_as(out).float(), atol=2e-3, rtol=2e-3
+        )
+        accepted = torch.arange(requests, device=device, dtype=torch.int32) % width + 1
+        split_table = torch.full(
+            (2 * requests, 9), PAD_SLOT_ID, device=device, dtype=torch.int32
+        )
+        split_table[::2, -1] = table[:, -1]
+        rows = torch.arange(requests, device=device)
+        split_table[2 * rows, accepted.long() - 1] = table[:, -1]
+        split_cu = torch.empty(2 * requests + 1, device=device, dtype=torch.int32)
+        split_cu[::2] = cu
+        split_cu[1::2] = cu[:-1] + accepted
+        split_selectors = torch.full(
+            (2 * requests,), 9, device=device, dtype=torch.int32
+        )
+        fused_sigmoid_gating_delta_rule_update_mixed_qkv(
+            A_log=A_log,
+            a=a,
+            b=b,
+            dt_bias=dt_bias,
+            mixed_qkv=qkv,
+            num_q_heads=H,
+            num_v_heads=HV,
+            head_k_dim=K,
+            head_v_dim=K,
+            initial_state=ref_state,
+            inplace_final_state=True,
+            cu_seqlens=split_cu,
+            ssm_state_indices=split_table,
+            num_accepted_tokens=split_selectors,
+            use_qk_l2norm_in_kernel=True,
+        )
+        torch.ops._C.sm70_gdn_verify_out(
+            qkv,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            state,
+            out,
+            split_cu,
+            split_table,
+            split_selectors,
+            H,
+            HV,
+            K**-0.5,
+            1,
+            None,
+            None,
+            None,
+            8,
+        )
+        torch.testing.assert_close(state, ref_state, atol=1e-5, rtol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "capacity,live_counts", [(12, (9, 11, 12)), (16, (13, 15, 16))]
+)
+def test_sync_replay_graph_padding(capacity, live_counts):
+    from vllm.v1.worker.gpu.gdn_spec_replay import build_replay_prefix_launch
+
+    torch.manual_seed(822)
+    device, width = "cuda", 4
+    tokens = capacity * width
+    qkv = (torch.randn(tokens, (2 * H + HV) * K, device=device) * 0.1).half()
+    a = torch.randn(tokens, HV, device=device).half()
+    b = torch.randn_like(a)
+    A_log = torch.randn(HV, device=device) * 0.5
+    dt_bias = torch.randn(HV, device=device) * 0.5
+    state = torch.randn(capacity + 1, HV, K, K, device=device) * 0.1
+    initial_state = state.clone()
+    base = torch.full((capacity,), PAD_SLOT_ID, device=device, dtype=torch.int32)
+    cu = torch.zeros(capacity + 1, device=device, dtype=torch.int32)
+    rows = torch.full((capacity,), -1, device=device, dtype=torch.int64)
+    idx = torch.arange(capacity, device=device, dtype=torch.int32)
+    accepted = torch.arange(capacity, device=device, dtype=torch.int32) % width + 1
+    computed = torch.full((capacity,), 10, device=device, dtype=torch.int32)
+    blocks = torch.zeros(capacity, 2, device=device, dtype=torch.int32)
+    out = torch.zeros(tokens, HV, K, device=device, dtype=torch.float16)
+    selectors = torch.full((2 * capacity,), 9, device=device, dtype=torch.int32)
+
+    def launch():
+        table, split_cu = build_replay_prefix_launch(
+            base_state_ids=base,
+            cu_seqlens=cu,
+            num_reqs=capacity,
+            num_columns=9,
+            spec_rows=rows,
+            idx_mapping=idx,
+            num_sampled=accepted,
+            num_computed_tokens=computed,
+            block_table=blocks,
+            block_size=1024,
+        )
+        torch.ops._C.sm70_gdn_verify_out(
+            qkv,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            state,
+            out,
+            split_cu,
+            table,
+            selectors,
+            H,
+            HV,
+            K**-0.5,
+            1,
+            None,
+            None,
+            None,
+            8,
+        )
+        return table, split_cu
+
+    launch()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        table, split_cu = launch()
+    for live in live_counts:
+        base.fill_(PAD_SLOT_ID)
+        base[:live] = idx[:live]
+        rows.fill_(-1)
+        rows[:live] = idx[:live]
+        cu[: live + 1] = (
+            torch.arange(live + 1, device=device, dtype=torch.int32) * width
+        )
+        cu[live + 1 :] = live * width
+        state.copy_(initial_state)
+        ref_state = initial_state.clone()
+        graph.replay()
+        assert torch.all(table[2 * live :] == PAD_SLOT_ID)
+        fused_sigmoid_gating_delta_rule_update_mixed_qkv(
+            A_log=A_log,
+            a=a,
+            b=b,
+            dt_bias=dt_bias,
+            mixed_qkv=qkv,
+            num_q_heads=H,
+            num_v_heads=HV,
+            head_k_dim=K,
+            head_v_dim=K,
+            initial_state=ref_state,
+            inplace_final_state=True,
+            cu_seqlens=split_cu,
+            ssm_state_indices=table,
+            num_accepted_tokens=selectors,
+            use_qk_l2norm_in_kernel=True,
+        )
+        torch.testing.assert_close(state, ref_state, atol=1e-5, rtol=1e-4)
+
+
+@pytest.mark.parametrize("requests", [9, 12, 16])
+@pytest.mark.parametrize("width", [2, 3, 4, 8])
+def test_sync_replay_fused_conv_zero(requests, width):
+    from tests.v1.worker.test_gdn_verify_preprocess import QWEN4_HEADS, check_verify
+
+    check_verify(
+        requests,
+        width,
+        3072,
+        10,
+        torch.device("cuda"),
+        graph=requests in (12, 16),
+        heads=QWEN4_HEADS,
+    )

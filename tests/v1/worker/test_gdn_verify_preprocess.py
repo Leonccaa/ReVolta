@@ -34,6 +34,8 @@ FLASH_NEXT_HEADS = (16, 48)
 # inside the 3072-wide QKVZ projection. MTP3 (q4), MTP4 (q5) and DFlash (q8).
 QWEN4_HEADS = (16, 32)
 QWEN4_CASES = [
+    (9, 2, 3072, 10),
+    (12, 3, 3072, 10),
     (1, 4, 3072, 6),
     (4, 4, 3072, 6),
     (8, 4, 2048, 6),
@@ -41,6 +43,29 @@ QWEN4_CASES = [
     (2, 8, 3072, 10),
     (8, 8, 3072, 10),
 ]
+
+
+@pytest.mark.parametrize("heads", [QWEN4_HEADS, FLASH_NEXT_HEADS])
+@pytest.mark.parametrize("requests", [8, 9, 12, 16, 17])
+@pytest.mark.parametrize("width", [2, 3, 4, 8])
+def test_sync_replay_native_admission(requests, width, heads):
+    layer = object.__new__(gdn.QwenGatedDeltaNetAttention)
+    torch.nn.Module.__init__(layer)
+    layer._native_gdn_verify = True
+    layer._replay_slots = 8
+    layer.tp_size = 4
+    layer.num_k_heads, layer.num_v_heads = heads
+    limit = 16 if heads == QWEN4_HEADS else 8
+    layer.kv_cache = (None, torch.empty(1, 1, 128, 128))
+    metadata = GDNAttentionMetadata(
+        0, 0, 0, 0, requests, requests * width, requests * width
+    )
+    assert layer.native_gdn_verify_width(metadata, requests, requests * width) == (
+        8 if requests <= limit else 0
+    )
+    if requests == 9 and width == 2 and heads == QWEN4_HEADS:
+        ragged = GDNAttentionMetadata(0, 0, 0, 0, requests, 17, 17)
+        assert layer.native_gdn_verify_width(ragged, requests, 17) == 0
 
 
 def _make_layer(batch, tokens, slots, conv, ssm, weight, heads=FLASH_NEXT_HEADS):

@@ -804,24 +804,25 @@ __global__ __launch_bounds__(128, 4) void gdn_input_split4_packed_kernel(
   }
 }
 
-template <int Groups>
+template <int Groups, int K, int QkvTiles, int IndexTiles>
 __global__ __launch_bounds__(128, 4) void qsa_input_split4_packed_kernel(
     const half* __restrict__ x, const half* __restrict__ qw,
     const half* __restrict__ iw, half* __restrict__ qkv,
     half* __restrict__ idx_qk, int m) {
   __shared__ float smem[4][8][33];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  const bool is_idx = blockIdx.x >= 112;
-  const int tile = is_idx ? (blockIdx.x - 112) : blockIdx.x;
+  const bool is_idx = blockIdx.x >= QkvTiles;
+  const int tile = is_idx ? (blockIdx.x - QkvTiles) : blockIdx.x;
   const int row_offset = blockIdx.y * (Groups * 8);
   const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
   const int quad = (lane >> 2) & 3;
   const int col = quad * 8 + r;
-  const half* w = (is_idx ? iw : qw) + static_cast<size_t>(tile) * 2560 * 32;
+  const half* w = (is_idx ? iw : qw) + static_cast<size_t>(tile) * K * 32;
   float acc[Groups][8] = {};
+  constexpr int kStepsPerWarp = K / (4 * 16);
 
 #pragma unroll 8
-  for (int g = warp * 40; g < (warp + 1) * 40; ++g) {
+  for (int g = warp * kStepsPerWarp; g < (warp + 1) * kStepsPerWarp; ++g) {
     const uint4 lo =
         __ldcs(reinterpret_cast<const uint4*>(w + (g * 64 + col) * 8));
     const uint4 hi =
@@ -831,7 +832,7 @@ __global__ __launch_bounds__(128, 4) void qsa_input_split4_packed_kernel(
       const int row = row_offset + p * 8 + r;
       uint4 a = make_uint4(0, 0, 0, 0), b = a;
       if (row < m) {
-        const half* input = x + static_cast<size_t>(row) * 2560 + g * 16;
+        const half* input = x + static_cast<size_t>(row) * K + g * 16;
         a = __ldg(reinterpret_cast<const uint4*>(input));
         b = __ldg(reinterpret_cast<const uint4*>(input + 8));
       }
@@ -843,7 +844,7 @@ __global__ __launch_bounds__(128, 4) void qsa_input_split4_packed_kernel(
   }
 
   half* dst = is_idx ? idx_qk : qkv;
-  const int out_stride = is_idx ? 640 : 3584;
+  const int out_stride = 32 * (is_idx ? IndexTiles : QkvTiles);
   const int outcol = tile * 32 + lane;
 #pragma unroll
   for (int p = 0; p < Groups; ++p) {
@@ -1284,9 +1285,10 @@ void gdn_input_mtp_batch(torch::Tensor qkv, torch::Tensor z, torch::Tensor b,
 
 void qsa_input_mtp_batch(torch::Tensor qkv, torch::Tensor idx_qk,
                          torch::Tensor x, torch::Tensor qw, torch::Tensor iw) {
-  TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.size(1) == 2560 &&
-                  x.size(0) >= 2 && x.size(0) <= 64,
-              "Qwen3.8 MTP batched QSA requires CUDA [2..64, 2560] input");
+  TORCH_CHECK(x.is_cuda() && x.dim() == 2 &&
+                  (x.size(1) == 2560 || x.size(1) == 2048) && x.size(0) >= 2 &&
+                  x.size(0) <= 64,
+              "SM70 batched QSA requires CUDA [2..64, 2048|2560] input");
   const c10::cuda::CUDAGuard guard(x.device());
   const auto* properties = at::cuda::getCurrentDeviceProperties();
   TORCH_CHECK(properties->major == 7 && properties->minor == 0,
@@ -1297,23 +1299,37 @@ void qsa_input_mtp_batch(torch::Tensor qkv, torch::Tensor idx_qk,
                     reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0,
                 "Qwen3.8 MTP batched QSA requires 16B-aligned FP16");
   }
-  TORCH_CHECK(qw.sizes() == at::IntArrayRef({112, 160, 2, 32, 8}) &&
-                  iw.sizes() == at::IntArrayRef({20, 160, 2, 32, 8}),
-              "Invalid Qwen3.8 packed QSA weight geometry");
   const int m = x.size(0);
-  TORCH_CHECK(qkv.sizes() == at::IntArrayRef({m, 3584}) &&
-                  idx_qk.sizes() == at::IntArrayRef({m, 640}),
-              "Invalid Qwen3.8 QSA output geometry");
+  const int k = x.size(1);
+  const int qkv_tiles = k == 2048 ? 80 : 112;
+  constexpr int kIndexTiles = 20;
+  TORCH_CHECK(
+      qw.sizes() == at::IntArrayRef({qkv_tiles, k / 16, 2, 32, 8}) &&
+          iw.sizes() == at::IntArrayRef({kIndexTiles, k / 16, 2, 32, 8}),
+      "Invalid packed QSA weight geometry");
+  TORCH_CHECK(qkv.sizes() == at::IntArrayRef({m, qkv_tiles * 32}) &&
+                  idx_qk.sizes() == at::IntArrayRef({m, kIndexTiles * 32}),
+              "Invalid QSA output geometry");
   const auto stream = at::cuda::getCurrentCUDAStream();
   auto launch = [&](auto groups_tag, int row_blocks) {
     constexpr int G = decltype(groups_tag)::value;
-    qsa_input_split4_packed_kernel<G>
-        <<<dim3(132, row_blocks), 128, 0, stream>>>(
-            reinterpret_cast<const half*>(x.data_ptr()),
-            reinterpret_cast<const half*>(qw.data_ptr()),
-            reinterpret_cast<const half*>(iw.data_ptr()),
-            reinterpret_cast<half*>(qkv.data_ptr()),
-            reinterpret_cast<half*>(idx_qk.data_ptr()), m);
+    auto launch_width = [&](auto width_tag, auto qkv_tag) {
+      constexpr int K = decltype(width_tag)::value;
+      constexpr int QkvTiles = decltype(qkv_tag)::value;
+      qsa_input_split4_packed_kernel<G, K, QkvTiles, kIndexTiles>
+          <<<dim3(QkvTiles + kIndexTiles, row_blocks), 128, 0, stream>>>(
+              reinterpret_cast<const half*>(x.data_ptr()),
+              reinterpret_cast<const half*>(qw.data_ptr()),
+              reinterpret_cast<const half*>(iw.data_ptr()),
+              reinterpret_cast<half*>(qkv.data_ptr()),
+              reinterpret_cast<half*>(idx_qk.data_ptr()), m);
+    };
+    if (k == 2048)
+      launch_width(std::integral_constant<int, 2048>{},
+                   std::integral_constant<int, 80>{});
+    else
+      launch_width(std::integral_constant<int, 2560>{},
+                   std::integral_constant<int, 112>{});
   };
   if (m <= 8)
     launch(std::integral_constant<int, 1>{}, 1);

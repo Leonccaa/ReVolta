@@ -510,7 +510,10 @@ direct_register_custom_op(
 
 def _pack_qsa_input_weight(weight: torch.Tensor) -> torch.Tensor:
     return (
-        weight.detach().reshape(-1, 32, 160, 2, 8).permute(0, 2, 3, 1, 4).contiguous()
+        weight.detach()
+        .reshape(-1, 32, weight.shape[1] // 16, 2, 8)
+        .permute(0, 2, 3, 1, 4)
+        .contiguous()
     )
 
 
@@ -524,14 +527,14 @@ def _qwen38_sm70_fp16_qsa_input(
     if (
         x.ndim == 2
         and 2 <= x.shape[0] <= 64
-        and x.shape[1] == 2560
+        and x.shape[1] in (2048, 2560)
         and x.is_cuda
         and x.dtype == torch.float16
         and _is_packed_row_major(x)
         and x.data_ptr() % 16 == 0
     ):
-        qkv = x.new_empty((x.shape[0], 3584))
-        index = x.new_empty((x.shape[0], 640))
+        qkv = x.new_empty((x.shape[0], qkv_weight.shape[0]))
+        index = x.new_empty((x.shape[0], index_weight.shape[0]))
         torch.ops._C.qwen38_qsa_input_mtp_batch_sm70_out(
             qkv, index, x, packed_qkv, packed_index
         )
@@ -550,7 +553,10 @@ def _qwen38_sm70_fp16_qsa_input_fake(
     packed_qkv: torch.Tensor,
     packed_index: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    return x.new_empty((*x.shape[:-1], 3584)), x.new_empty((*x.shape[:-1], 640))
+    return (
+        x.new_empty((*x.shape[:-1], qkv_weight.shape[0])),
+        x.new_empty((*x.shape[:-1], index_weight.shape[0])),
+    )
 
 
 direct_register_custom_op(
@@ -992,14 +998,14 @@ def enable_qwen38_sm70_fp16_gemv(
         and batch_allowed
         and envs.VLLM_SM70_QWEN38_DUAL_COMPILE
         and vllm_config.parallel_config.tensor_parallel_size == 4
-        and vllm_config.model_config.quantization == "modelopt_fp4"
         and vllm_config.speculative_config is not None
-        and vllm_config.speculative_config.use_qwen4_exp_mtp()
         and not torch.backends.cuda.matmul.allow_fp16_accumulation
         and not torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
     ):
         from .qsa import Qwen4ExpQSAAttention
 
+        spec = vllm_config.speculative_config
+        quantization = vllm_config.model_config.quantization
         for child in module.modules():
             if not isinstance(child, Qwen4ExpQSAAttention):
                 continue
@@ -1009,8 +1015,20 @@ def enable_qwen38_sm70_fp16_gemv(
                 and isinstance(index.quant_method, Qwen38SM70FP16LinearMethod)
                 and qkv.bias is None
                 and index.bias is None
-                and qkv.weight.shape == (3584, 2560)
-                and index.weight.shape == (640, 2560)
+                and (
+                    (
+                        qkv.weight.shape == (3584, 2560)
+                        and index.weight.shape == (640, 2560)
+                        and quantization == "modelopt_fp4"
+                        and spec.use_qwen4_exp_mtp()
+                    )
+                    or (
+                        qkv.weight.shape == (2560, 2048)
+                        and index.weight.shape == (640, 2048)
+                        and quantization in ("fp8", "modelopt_fp4", "modelopt_mixed")
+                        and (spec.use_qwen4_exp_mtp() or spec.use_dflash())
+                    )
+                )
             ):
                 qkv._sm70_prepare_qsa_input_batch = True
                 index._sm70_prepare_qsa_input_batch = True

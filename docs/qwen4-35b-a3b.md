@@ -23,10 +23,11 @@ Download the whole FP8 release, and from the BF16 release only the index, the sh
 ```bash
 hf download Qwen/Qwen4-35B-A3B-FP8 --local-dir fp8
 hf download Qwen/Qwen4-35B-A3B --local-dir bf16 \
-  --include "model.safetensors.index.json" "tokenizer-compat/*" \
-            "preprocessor_config.json" "video_preprocessor_config.json" \
-            "model-00031-of-00033.safetensors" "model-00032-of-00033.safetensors" \
-            "model-00033-of-00033.safetensors"
+  --include "model.safetensors.index.json" --include "tokenizer-compat/*" \
+  --include "preprocessor_config.json" --include "video_preprocessor_config.json" \
+  --include "model-00031-of-00033.safetensors" \
+  --include "model-00032-of-00033.safetensors" \
+  --include "model-00033-of-00033.safetensors"
 ```
 
 Then build the view in a new directory on the same file system:
@@ -138,12 +139,12 @@ vllm serve /path/to/qwen4-fp8-mtpbf16 \
   --host 0.0.0.0 --port 8000
 ```
 
-The other checkpoints run with the same command. With the NVFP4 checkpoint or the FP8 checkpoint as released, add `--tokenizer /path/to/checkpoint/tokenizer-compat`; that unmodified tokenizer is covered by CPU tests only, and its template rejects the OpenAI effort names (see Thinking).
+The other checkpoints run with the same command. With the NVFP4 checkpoint, the FP8 checkpoint as released or the BF16 checkpoint, add `--tokenizer /path/to/checkpoint/tokenizer-compat` (without it the tokenizer is loaded from the checkpoint root, whose native tokenizer does not load in this mode); that unmodified tokenizer is covered by CPU tests only, and its template rejects the OpenAI effort names (see Thinking).
 
-The native entry uses the checkpoint's own tokenizer and chat encoder, which Qwen recommends. It needs `tiktoken` and `--trust-remote-code`. In this release candidate it is covered by CPU tests only (token IDs equal to the checkpoint's reference encoder for text, tools and images); it has not been run on GPUs yet. To try it, replace the `--tokenizer-mode`, `--tool-call-parser` and `--reasoning-parser` lines with:
+The native entry uses the checkpoint's own tokenizer and chat encoder, which Qwen recommends. It needs `tiktoken` and `--trust-remote-code`. In this release candidate it is covered by CPU tests only (token IDs equal to the checkpoint's reference encoder for text, tools and images); it has not been run on GPUs yet. To try it, replace the `--tokenizer-mode`, `--tool-call-parser` and `--reasoning-parser` lines with the lines below; `--tokenizer` must point to a download of a Qwen4-35B-A3B release that includes its root tokenizer and encoder files, since the view above carries only the compatibility tokenizer (otherwise chat requests fail with "requires native chat encoding"):
 
 ```bash
-  --trust-remote-code --tokenizer-mode qwen4 \
+  --trust-remote-code --tokenizer /path/to/Qwen4-35B-A3B --tokenizer-mode qwen4 \
   --tool-call-parser qwen4 \
   --reasoning-parser qwen4 \
 ```
@@ -194,7 +195,7 @@ Without a schedule, the profile drafts 7 tokens for one request and 3 from 2 req
 | Thinking GSM8K problems, tokens per second | 301 | 541 | 716 | | 859 |
 
 - A coding request with a 3,858-token prompt decodes at 305 tokens per second (3.1 tokens per verification step, 10.2 ms per step).
-- Prompt processing: 6,170 tokens per second for a 4K-token prompt and 6,750 for a 16K-token prompt.
+- Prompt processing: 6,170 tokens per second for a 4K-token prompt and 6,750 for a 16K-token prompt (3,344 and 13,246 tokens on average; measured on an earlier build of 0.2.2rc2 with the same kernels).
 - Compared with 0.2.2rc1: with the same tool on the same machine (greedy 512-token outputs without thinking, total tokens per second over the wave), the deployed configuration serves 172.3 / 501.1 / 799.1 tokens per second at 1 / 4 / 8 requests, against 83.2 / 248.8 / 430.6 for the rc1 deployment (`--max-num-seqs 8`, MTP schedule `[[1,4,3],[5,8,1]]`).
 
 Prompt processing on PCIe is bounded by the two full-width all-reduces per layer: they already run at about the rate of the links and take about 30% of a 4K prefill.
@@ -220,9 +221,9 @@ Not run. From the pool sizes measured on 32 GB cards, the NVFP4 checkpoint needs
 
 - Greedy output for a long prompt can differ between the first request and later requests that hit the prefix cache. The part of the prompt that is not cached is recomputed in a smaller chunk, which takes different kernels with a different accumulation order.
 - Greedy output with several concurrent requests is not identical from run to run or between batch sizes: the kernels are chosen by batch shape, so the accumulation order depends on which requests share a step, and near-ties can flip. Answers agree within the usual tolerance (28 to 30 of 30 GSM8K answers between 1, 8 and 16 requests).
-- With the recommended MTP schedule, 8 requests decode 4 to 8% slower than with a maximum of 2 drafts, although both draft one token there ([#454](https://github.com/Leonccaa/ReVolta/issues/454)).
+- With the recommended MTP schedule, 8 requests decode 3.6 to 8.7% slower than with a maximum of 2 drafts (PCIe and NVLink, with and without thinking), although both draft one token there ([#454](https://github.com/Leonccaa/ReVolta/issues/454)).
 - Switching between DFlash2 at low concurrency and MTP at high concurrency within one server is not supported; choose one per deployment.
-- A separate vision-encoder instance (encoder disaggregation) recognizes this architecture, covered by CPU tests only; it has not been run with this model.
+- A separate vision-encoder instance (encoder disaggregation) recognizes this architecture, covered by CPU tests only; it has not been run with this model. With a separate encoder, an image request that has no embedding from the encoder stops the engine ([#450](https://github.com/Leonccaa/ReVolta/issues/450), seen with Qwen3.8 Flash-Next).
 - Validated with the GPU KV cache and up to 128K context. Host KV does not support this model yet; KV offloading to CPU memory through the OffloadingConnector works. Decode context parallelism and longer contexts have not been tried with this model.
 
 ## See also

@@ -57,7 +57,6 @@ def is_candidate(block: "Qwen4ExpSparseMoeBlock", config: "VllmConfig") -> bool:
     method = block.experts.quant_method
     return (
         config.kernel_config.sm70_skinny_moe is True
-        and envs.VLLM_SM70_NVFP4_QWEN38_MOE_W2_DIRECT_REDUCE
         and config.model_config.quantization in ("modelopt_fp4", "modelopt_mixed")
         and config.model_config.dtype == torch.float16
         and config.lora_config is None

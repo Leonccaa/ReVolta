@@ -269,22 +269,6 @@ def _use_qwen38_indexed_prefill(
     )
 
 
-def _use_qwen4_m64_w13_prefill(
-    layer: RoutedExperts, num_tokens: int, fused_indexed_w13: bool
-) -> bool:
-    return (
-        fused_indexed_w13
-        and num_tokens >= 1536
-        and layer.sm70_nvfp4_hidden_size == 2048
-        and layer.expert_map is None
-        # Flash-Next defaults to fast prefill. Qwen4 requires an explicit arm.
-        and "VLLM_SM70_NVFP4_QWEN38_MOE_FAST_PREFILL" in os.environ
-        and envs.VLLM_SM70_NVFP4_QWEN38_MOE_FAST_PREFILL
-        and is_forward_context_available()
-        and get_forward_context().additional_kwargs.get("qsa_has_prefill", False)
-    )
-
-
 def _use_qwen38_qpn_batch_decode(
     layer: RoutedExperts,
     x: torch.Tensor,
@@ -375,27 +359,17 @@ def _grouped_decode_context_ok() -> bool:
 
 
 def _use_grouped_decode(layer, x: torch.Tensor, topk_ids: torch.Tensor) -> bool:
-    if not (
+    """Local operator contract only; no TP/KV/scheduler/model-name binding."""
+    return bool(
         getattr(layer, "sm70_nvfp4_grouped_decode", False)
         and x.ndim == 2
+        and x.shape[0] in (8, 16)
+        and x.shape[1] == 2560
         and x.dtype == torch.float16
         and x.is_contiguous()
+        and topk_ids.shape == (x.shape[0], 10)
         and topk_ids.dtype == torch.int32
         and topk_ids.is_contiguous()
-    ):
-        return False
-    tokens, hidden = x.shape
-    if hidden == 2048:
-        return bool(
-            2 <= tokens <= 16
-            and topk_ids.shape == (tokens, 8)
-            and is_forward_context_available()
-            and get_forward_context().additional_kwargs.get("sm70_nvfp4_decode_only")
-        )
-    return (
-        hidden == 2560
-        and tokens in (8, 16)
-        and topk_ids.shape == (tokens, 10)
         and _grouped_decode_context_ok()
     )
 
@@ -1493,14 +1467,14 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
         hidden = layer.sm70_nvfp4_hidden_size
         intermediate = layer.sm70_nvfp4_intermediate_size
         raw_scale = layer.sm70_nvfp4_qwen38_raw_scale
-        shape = (num_experts, hidden, intermediate, layer.sm70_nvfp4_top_k)
-        prepared = not raw_scale and layer.swiglu_limit is None
-        grouped_supported = prepared and shape == (512, 2560, 160, 10)
-        qwen4_grouped = (
-            prepared and shape == (256, 2048, 128, 8) and layer.moe_config.tp_size == 4
+        grouped_supported = bool(
+            (num_experts, hidden, intermediate, layer.sm70_nvfp4_top_k)
+            == (512, 2560, 160, 10)
+            and not raw_scale
+            and layer.swiglu_limit is None
         )
-        grouped_requested = envs.VLLM_SM70_NVFP4_MOE_GROUPED_DECODE and (
-            grouped_supported or qwen4_grouped
+        grouped_requested = bool(
+            envs.VLLM_SM70_NVFP4_MOE_GROUPED_DECODE and grouped_supported
         )
         grouped_mtp5 = bool(
             envs.VLLM_SM70_NVFP4_MOE_GROUPED_MTP5
@@ -1510,10 +1484,7 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
         )
         if (grouped_requested or grouped_mtp5) and (
             not sm70_ops.has_nvfp4_grouped_decode_dispatch()
-            or (
-                (grouped_mtp5 or qwen4_grouped)
-                and not sm70_ops.has_nvfp4_grouped_batch_reduce_dispatch()
-            )
+            or (grouped_mtp5 and not sm70_ops.has_nvfp4_grouped_batch_reduce_dispatch())
         ):
             raise RuntimeError(
                 "SM70 grouped MoE decode requires a matching native build."
@@ -1536,7 +1507,7 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
             slots = (
                 _GROUPED_DECODE_MAX_TOKENS * layer.sm70_nvfp4_top_k
                 if layer.sm70_nvfp4_grouped_decode_v154
-                else 16 * layer.sm70_nvfp4_top_k
+                else 160
             )
             layer._nvfp4_grouped_rows = torch.empty(
                 slots, 8, dtype=torch.int32, device=device
@@ -1941,11 +1912,10 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
                 )
             else:
                 w13_op = sm70_ops.nvfp4_grouped_w13_sm70_out
-                batch_reduce = grouped_mtp5 or hidden == 2048
-                split = 4 if batch_reduce or num_tokens == 8 else 8
+                split = 4 if grouped_mtp5 or num_tokens == 8 else 8
                 w2_op = (
                     sm70_ops.nvfp4_grouped_w2_batch_reduce_sm70_out
-                    if batch_reduce
+                    if grouped_mtp5
                     else sm70_ops.nvfp4_grouped_w2_sm70_out
                 )
             w13_op(
@@ -1988,27 +1958,7 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
             getattr(layer, "sm70_nvfp4_qwen38_fast_prefill", False)
         )
         raw_scale = bool(getattr(layer, "sm70_nvfp4_qwen38_raw_scale", False))
-        qwen4_m64_w13 = _use_qwen4_m64_w13_prefill(layer, num_tokens, fused_indexed_w13)
-        if (
-            qwen4_m64_w13
-            and envs.VLLM_SM70_NVFP4_QWEN38_MOE_W2_DIRECT_REDUCE
-            and topk_weights.is_contiguous()
-            and hasattr(torch.ops._C, "qwen4_nvfp4_m64_prefill_sm70_out")
-        ):
-            output = x.new_empty(x.shape)
-            torch.ops._C.qwen4_nvfp4_m64_prefill_sm70_out(
-                output,
-                x,
-                topk_ids,
-                topk_weights,
-                layer.w13_tm_weight,
-                layer.w13_tm_scales,
-                layer.w2_tm_weight,
-                layer.w2_tm_scales,
-            )
-            logger.info_once("SM70 Qwen4 NVFP4 M64 W13 and W2 reduce prefill enabled.")
-            return output
-        use_m64_w13 = qwen4_m64_w13 or (
+        use_m64_w13 = (
             split_fused_indexed_w13
             and raw_scale
             and num_tokens >= 1536
@@ -2346,16 +2296,6 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
             )
 
         if use_m64_w13:
-            if qwen4_m64_w13:
-                logger.info_once(
-                    "SM70 Qwen4-35B-A3B NVFP4 M64 W13 prefill "
-                    "(E256/K8, prepared FP16 scales)."
-                )
-                scales = layer.w13_tm_scales
-                globals_ = x.new_empty(0, dtype=torch.float32)
-            else:
-                scales = layer.w13_raw_scale_codes
-                globals_ = layer.w13_raw_global_scales
             torch.ops._C.nvfp4_prefill_m64_w13_sm70_out(
                 buffers["intermediate"],
                 buffers["expert_offsets"],
@@ -2364,8 +2304,8 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
                 x,
                 topk_ids,
                 layer.w13_tm_weight,
-                scales,
-                globals_,
+                layer.w13_raw_scale_codes,
+                layer.w13_raw_global_scales,
             )
             buffers["expert_offsets64"].copy_(
                 buffers["expert_offsets"], non_blocking=True

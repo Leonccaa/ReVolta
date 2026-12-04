@@ -283,23 +283,9 @@ __device__ __forceinline__ uint4 decode_w13(unsigned packed, Scale scale,
   if constexpr (kSkinnyScaleMode >= 0) {
     return decode_e2m1x8_u4(
         packed, __hmul2(decode_scale<kSkinnyScaleMode>(scale), skinny_global));
-  } else if constexpr (std::is_same_v<Scale, uint8_t>) {
+  } else {
     const half scaled = nvfp4_fast_hmma_scale(scale, global_x256);
     return decode_e2m1x8_u4(packed, __halves2half2(scaled, scaled));
-  } else {
-    // Match TurboMind: decode E2M1 before applying the prepared FP16 scale.
-    // This avoids rescaling the FP16 scale by 4096.
-    using Packed = turbomind::Array<turbomind::fp4_e2m1_t, 8>;
-    alignas(16) auto values =
-        turbomind::ConvertKvCache<turbomind::fp4_e2m1_t, half>::convert(
-            reinterpret_cast<const Packed&>(packed));
-    const half2 scale2 = __halves2half2(scale, scale);
-#pragma unroll
-    for (int i = 0; i < 8; i += 2) {
-      half2& v = reinterpret_cast<half2&>(values[i]);
-      v = __hmul2(v, scale2);
-    }
-    return reinterpret_cast<const uint4&>(values);
   }
 }
 
@@ -384,7 +370,7 @@ __global__ __launch_bounds__(kRawN * 2, 1) void fn_nvfp4_w13_m64_kernel(
   half2 skinny_global{};
   if constexpr (kSkinnyScaleMode >= 0) {
     skinny_global = __float2half2_rn(__ldg(global_scales + expert) * 16384.f);
-  } else if constexpr (std::is_same_v<Scale, uint8_t>) {
+  } else {
     gs_b_x256 =
         __ldg(global_scales + static_cast<size_t>(expert) * 2 + (col_b & 1)) *
         256.0f;
@@ -851,25 +837,18 @@ void launch_w13_prefill(
           reinterpret_cast<const half*>(x.data_ptr()),
           reinterpret_cast<const uint32_t*>(weight.data_ptr()),
           reinterpret_cast<const Scale*>(scales.data_ptr()),
-          std::is_same_v<Scale, uint8_t> ? globals.data_ptr<float>() : nullptr,
-          sorted_tokens.data_ptr<int32_t>(), schedule,
-          num_tiles.data_ptr<int32_t>(),
+          globals.data_ptr<float>(), sorted_tokens.data_ptr<int32_t>(),
+          schedule, num_tiles.data_ptr<int32_t>(),
           reinterpret_cast<half*>(intermediate.data_ptr()));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   if constexpr (kRunW2) {
     static_assert(kMoEExperts == 256 && kMoETopK == 8 && kHidden == 2048 &&
-                  kRawN == 256 &&
-                  (kSkinnyScaleMode >= 0 ? std::is_same_v<Scale, uint8_t>
-                                         : std::is_same_v<Scale, half>));
-    const float* w2_global_ptr = nullptr;
-    if constexpr (kSkinnyScaleMode >= 0) {
-      w2_global_ptr = w2_globals.data_ptr<float>();
-    }
+                  kRawN == 256 && std::is_same_v<Scale, uint8_t>);
     launch_m64_w2_prefill<turbomind::fp4_e2m1_t, uint32_t, 16,
                           kSkinnyScaleMode>(
         output, intermediate, w2_weight, w2_scales, sorted_tokens, topk_weights,
         schedule, num_tiles.data_ptr<int32_t>(), max_tiles, stream,
-        w2_global_ptr);
+        w2_globals.data_ptr<float>());
   }
 }
 void w13_prefill(torch::Tensor intermediate, torch::Tensor offsets,
@@ -877,31 +856,9 @@ void w13_prefill(torch::Tensor intermediate, torch::Tensor offsets,
                  const torch::Tensor& x, const torch::Tensor& ids,
                  const torch::Tensor& weight, const torch::Tensor& scales,
                  const torch::Tensor& globals) {
-  if (x.size(1) == 2048) {
-    launch_w13_prefill<256, 8, 2048, 256, half>(intermediate, offsets, inverse,
-                                                sorted_tokens, x, ids, weight,
-                                                scales, globals);
-  } else {
-    launch_w13_prefill<512, 10, 2560, 320, uint8_t>(
-        intermediate, offsets, inverse, sorted_tokens, x, ids, weight, scales,
-        globals);
-  }
-}
-
-void qwen4_nvfp4_m64_prefill(torch::Tensor output, const torch::Tensor& x,
-                             const torch::Tensor& ids,
-                             const torch::Tensor& topk_weights,
-                             const torch::Tensor& w13_weight,
-                             const torch::Tensor& w13_scales,
-                             const torch::Tensor& w2_weight,
-                             const torch::Tensor& w2_scales) {
-  const auto slots = ids.numel();
-  auto intermediate = torch::empty({slots, 128}, output.options());
-  auto offsets = torch::empty({257}, ids.options());
-  auto sorted_slots = torch::empty({slots}, ids.options());
-  launch_w13_prefill<256, 8, 2048, 256, half, true>(
-      intermediate, offsets, {}, sorted_slots, x, ids, w13_weight, w13_scales,
-      {}, output, topk_weights, w2_weight, w2_scales);
+  launch_w13_prefill<512, 10, 2560, 320, uint8_t>(intermediate, offsets,
+                                                  inverse, sorted_tokens, x,
+                                                  ids, weight, scales, globals);
 }
 
 void qwen4_skinny_m64_prefill(
@@ -955,11 +912,6 @@ TORCH_LIBRARY_FRAGMENT(_C, m) {
       "Tensor(c!) inverse, Tensor(d!) sorted_tokens, Tensor x, Tensor ids, "
       "Tensor weight, Tensor scales, Tensor globals) -> ()");
   m.def(
-      "qwen4_nvfp4_m64_prefill_sm70_out(Tensor(a!) output, "
-      "Tensor x, Tensor ids, Tensor topk_weights, "
-      "Tensor w13_weight, Tensor w13_scales, Tensor w2_weight, "
-      "Tensor w2_scales) -> ()");
-  m.def(
       "qwen4_skinny_m64_prefill_sm70_out(Tensor(a!) output, Tensor x, "
       "Tensor ids, Tensor topk_weights, Tensor w13_weight, Tensor w13_scales, "
       "Tensor w13_globals, Tensor w2_weight, Tensor w2_scales, "
@@ -974,7 +926,6 @@ TORCH_LIBRARY_FRAGMENT(_C, m) {
 
 TORCH_LIBRARY_IMPL(_C, CUDA, m) {
   m.impl("nvfp4_prefill_m64_w13_sm70_out", &w13_prefill);
-  m.impl("qwen4_nvfp4_m64_prefill_sm70_out", &qwen4_nvfp4_m64_prefill);
   m.impl("qwen4_skinny_m64_prefill_sm70_out", &qwen4_skinny_m64_prefill);
   m.impl("qwen4_fp8_m64_w2_prefill_sm70_out", &qwen4_fp8_m64_w2_prefill);
 }

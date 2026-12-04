@@ -86,12 +86,9 @@ QWEN4_35B_MTP_DEFAULTS = {
 QWEN4_35B_MTP_KERNEL_DEFAULTS = {
     "sm70_qsa_device_history": True,
     "sm70_qsa_input_batch": True,
-    # Long-chunk HC kernels: with the NVFP4 M64 expert prefill below, 4K
+    # Long-chunk HC kernels: with the NVFP4 M64 expert prefill, 4K
     # prompt processing went from 5,821 to 6,307 tokens per second.
     "sm70_hc_down_fixed_order": True,
-}
-QWEN4_35B_MTP_NVFP4_DEFAULTS = {
-    "VLLM_SM70_NVFP4_QWEN38_MOE_FAST_PREFILL": "1",
 }
 # The block-level FP8 expert decode needs its own weight layout, which the
 # single-token compact route (on by default) would otherwise claim at load.
@@ -217,7 +214,6 @@ QWEN4_35B_AUDITED_NAMES = tuple(
     sorted(
         set(QWEN4_35B_SPEC_DEFAULTS)
         | set(QWEN4_35B_MTP_DEFAULTS)
-        | set(QWEN4_35B_MTP_NVFP4_DEFAULTS)
         | set(QWEN4_35B_MTP_FP8_DEFAULTS)
     )
 )
@@ -647,9 +643,7 @@ def apply_revolta_profile(
         defaults.update(QWEN4_35B_SPEC_DEFAULTS)
         if speculative_method == "mtp":
             defaults.update(QWEN4_35B_MTP_DEFAULTS)
-            if has_nvfp4_weights(model_config):
-                defaults.update(QWEN4_35B_MTP_NVFP4_DEFAULTS)
-            elif getattr(model_config, "quantization", None) == "fp8":
+            if getattr(model_config, "quantization", None) == "fp8":
                 defaults.update(QWEN4_35B_MTP_FP8_DEFAULTS)
     if interconnect_mode != "no_p2p":
         defaults.update(CUSTOM_AR_DEFAULTS)

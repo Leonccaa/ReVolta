@@ -336,16 +336,7 @@ def test_qwen4_35b_mtp_decode_route_defaults(profile, config, method, expected):
     for name, value in profile.QWEN4_35B_MTP_DEFAULTS.items():
         other = profile.COMMON_DEFAULTS.get(name)
         assert os.environ.get(name) == (value if expected else other)
-    # The expert defaults belong to their weight formats only.
-    assert "VLLM_SM70_NVFP4_QWEN38_MOE_FAST_PREFILL" not in os.environ
     assert "VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE" not in os.environ
-
-
-def test_qwen4_35b_mtp_nvfp4_uses_the_m64_expert_prefill(profile):
-    assert profile.apply_revolta_profile(
-        _qwen4_35b("modelopt_fp4"), 4, is_sm70=True, speculative_method="mtp"
-    )
-    assert os.environ["VLLM_SM70_NVFP4_QWEN38_MOE_FAST_PREFILL"] == "1"
 
 
 def test_qwen4_35b_mtp_fp8_uses_the_block_level_expert_decode(profile):
@@ -388,13 +379,12 @@ def test_qwen4_35b_defaults_are_audited_for_that_model_only(profile):
     names = (
         "VLLM_SM70_QWEN4_HC_ALLREDUCE_COMBINE",
         "VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING",
-        "VLLM_SM70_NVFP4_QWEN38_MOE_FAST_PREFILL",
         "VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE",
     )
     rows = json.loads(profile.profile_audit(enabled=True, model_config=_qwen4_35b()))
-    for name in names[:3]:
+    for name in names[:2]:
         assert rows["values"][name]["source"] == "profile"
-    assert rows["values"][names[3]]["source"] == "upstream_default"
+    assert rows["values"][names[2]]["source"] == "upstream_default"
     other = json.loads(profile.profile_audit(enabled=True, model_config=model()))
     assert not set(names) & set(other["values"])
 

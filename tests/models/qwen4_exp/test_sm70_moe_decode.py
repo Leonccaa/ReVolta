@@ -31,7 +31,6 @@ from vllm.v1.worker.workspace import WorkspaceManager
     ],
 )
 def test_qwen4_block_candidate(monkeypatch, quant, tp, hidden, skinny, sm70, expected):
-    monkeypatch.setattr(moe.envs, "VLLM_SM70_NVFP4_QWEN38_MOE_W2_DIRECT_REDUCE", True)
     monkeypatch.setattr(moe.current_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(moe.current_platform, "is_device_capability", lambda _: sm70)
     method = ModelOptNvFp4FusedMoE.__new__(ModelOptNvFp4FusedMoE)
@@ -67,11 +66,6 @@ def test_qwen4_block_candidate(monkeypatch, quant, tp, hidden, skinny, sm70, exp
         lora_config=None,
     )
     assert moe.is_candidate(block, config) is expected
-    if expected:
-        monkeypatch.setattr(
-            moe.envs, "VLLM_SM70_NVFP4_QWEN38_MOE_W2_DIRECT_REDUCE", False
-        )
-        assert not moe.is_candidate(block, config)
 
 
 def test_qwen4_q8_draft_opt_in_preserves_qpn8_fallback(monkeypatch):

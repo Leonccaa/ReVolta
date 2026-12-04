@@ -16,19 +16,18 @@ constexpr int kChunks = kMaxRoutes / kPack;
 
 // Integer atomics only: route order within a pack is immaterial because both
 // projections scatter back to the original route before the unchanged W2.
-template <int Experts>
 __global__ void plan_kernel(const int32_t* ids, int32_t* rows, int32_t* experts,
                             int32_t* sizes, int32_t* total, int routes) {
-  __shared__ int counts[Experts + 1];
-  __shared__ int groups[Experts + 1][kChunks];
+  __shared__ int counts[kExperts + 1];
+  __shared__ int groups[kExperts + 1][kChunks];
   const int t = threadIdx.x;
-  for (int e = t; e <= Experts; e += blockDim.x) counts[e] = 0;
+  for (int e = t; e <= kExperts; e += blockDim.x) counts[e] = 0;
   if (t == 0) *total = 0;
   __syncthreads();
   int expert = 0, ordinal = 0;
   if (t < routes) {
     expert = ids[t];
-    if (expert < 0 || expert >= Experts) expert = Experts;
+    if (expert < 0 || expert >= kExperts) expert = kExperts;
     ordinal = atomicAdd(counts + expert, 1);
   }
   __syncthreads();
@@ -66,7 +65,7 @@ __device__ __forceinline__ void decode(unsigned packed, half2 scale,
         "+f"(C[5]), "+f"(C[6]), "+f"(C[7])                          \
       : "r"(A0), "r"(A1), "r"(B0), "r"(B1))
 
-template <int Split, bool Interleaved, int H, int I, int Experts, int TopK>
+template <int Split, bool Interleaved>
 __global__ void w13_kernel(const half* x, const uint32_t* weights,
                            const half* scales, const int32_t* rows,
                            const int32_t* experts, const int32_t* sizes,
@@ -79,27 +78,23 @@ __global__ void w13_kernel(const half* x, const uint32_t* weights,
   const int count = sizes[group_id], expert = experts[group_id];
   const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
   const int projection = warp / Split, split = warp % Split;
-  constexpr int Groups = H / 16;
-  static_assert(H % (16 * Split) == 0 && I % 32 == 0);
-  const int tile = Interleaved ? blockIdx.x * 2 + projection
-                               : blockIdx.x + projection * (I / 32);
+  const int tile =
+      Interleaved ? blockIdx.x * 2 + projection : blockIdx.x + projection * 5;
   const int mma_row = (lane & 3) + ((lane & 16) ? 4 : 0);
   const int quad = (lane >> 2) & 3;
   const int col = quad * 8 + mma_row;
   const int route = mma_row < count ? rows[group_id * kPack + mma_row] : 0;
   float accum[8] = {};
-  if (expert < Experts) {
-    const uint32_t* w = weights + static_cast<size_t>(expert) * H * (2 * I / 8);
-    const half* s = scales + static_cast<size_t>(expert) * Groups * (2 * I);
-    const half* input = x + static_cast<size_t>(route / TopK) * H;
+  if (expert < kExperts) {
+    const uint32_t* w = weights + static_cast<size_t>(expert) * 2560 * 40;
+    const half* s = scales + static_cast<size_t>(expert) * 160 * 320;
+    const half* input = x + static_cast<size_t>(route / 10) * 2560;
 #pragma unroll 4
-    for (int g = split * (Groups / Split); g < (split + 1) * (Groups / Split);
-         ++g) {
+    for (int g = split * (160 / Split); g < (split + 1) * (160 / Split); ++g) {
       const size_t offset =
-          (static_cast<size_t>(tile) * (2 * Groups) + g * 2) * 32 + col;
-      const half scalar =
-          __hmul(__ldg(s + (g * (2 * I / 32) + tile) * 32 + col),
-                 __float2half_rn(16384.0f));
+          (static_cast<size_t>(tile) * 320 + g * 2) * 32 + col;
+      const half scalar = __hmul(__ldg(s + (g * 10 + tile) * 32 + col),
+                                 __float2half_rn(16384.0f));
       const half2 scale = __halves2half2(scalar, scalar);
       half2 decoded[8];
       decode(__ldcs(w + offset), scale, decoded);
@@ -141,20 +136,18 @@ __global__ void w13_kernel(const half* x, const uint32_t* weights,
     const half up = Interleaved ? projected[p][r][pc + 1] : projected[1][r][c];
     const float gf = __half2float(gate);
     const half activated = __float2half_rn(gf / (1.0f + expf(-gf)));
-    out[static_cast<size_t>(rows[group_id * kPack + r]) * I + blockIdx.x * 32 +
-        c] = __hmul(activated, up);
+    out[static_cast<size_t>(rows[group_id * kPack + r]) * 160 +
+        blockIdx.x * 32 + c] = __hmul(activated, up);
   }
 }
 
-template <int H, int I, int Experts, int TopK>
-void run_shape(torch::Tensor out, torch::Tensor x, torch::Tensor w,
-               torch::Tensor s, torch::Tensor ids, torch::Tensor rows,
-               torch::Tensor experts, torch::Tensor sizes, torch::Tensor total,
-               int64_t split, bool interleaved) {
+void run(torch::Tensor out, torch::Tensor x, torch::Tensor w, torch::Tensor s,
+         torch::Tensor ids, torch::Tensor rows, torch::Tensor experts,
+         torch::Tensor sizes, torch::Tensor total, int64_t split,
+         bool interleaved) {
   const c10::cuda::CUDAGuard guard(x.device());
-  const int routes = x.size(0) * TopK;
-  TORCH_CHECK(x.dim() == 2 && x.size(1) == H && routes > 0 &&
-              routes <= 16 * TopK);
+  const int routes = x.size(0) * 10;
+  TORCH_CHECK(x.dim() == 2 && x.size(1) == 2560 && routes > 0 && routes <= 160);
   for (const auto& t : {out, x, w, s, ids, rows, experts, sizes, total}) {
     TORCH_CHECK(t.is_cuda() && t.device() == x.device() && t.is_contiguous());
   }
@@ -164,23 +157,20 @@ void run_shape(torch::Tensor out, torch::Tensor x, torch::Tensor w,
     TORCH_CHECK(t.scalar_type() == at::kInt);
   TORCH_CHECK(ids.numel() == routes && rows.numel() >= routes * kPack &&
               experts.numel() >= routes && sizes.numel() >= routes &&
-              total.numel() == 1 && out.numel() == routes * I &&
-              w.numel() == Experts * H * (2 * I / 8) &&
-              s.numel() == Experts * (H / 16) * (2 * I));
+              total.numel() == 1 && out.numel() == routes * 160 &&
+              w.numel() == 512 * 2560 * 40 && s.numel() == 512 * 160 * 320);
   const auto stream = at::cuda::getCurrentCUDAStream(x.get_device());
-  plan_kernel<Experts><<<1, 256, 0, stream>>>(
+  plan_kernel<<<1, 256, 0, stream>>>(
       ids.data_ptr<int32_t>(), rows.data_ptr<int32_t>(),
       experts.data_ptr<int32_t>(), sizes.data_ptr<int32_t>(),
       total.data_ptr<int32_t>(), routes);
-#define LAUNCH(S, INTERLEAVED)                                   \
-  w13_kernel<S, INTERLEAVED, H, I, Experts, TopK>                \
-      <<<dim3(I / 32, routes), 64 * S, 0, stream>>>(             \
-          reinterpret_cast<const half*>(x.data_ptr()),           \
-          reinterpret_cast<const uint32_t*>(w.data_ptr()),       \
-          reinterpret_cast<const half*>(s.data_ptr()),           \
-          rows.data_ptr<int32_t>(), experts.data_ptr<int32_t>(), \
-          sizes.data_ptr<int32_t>(), total.data_ptr<int32_t>(),  \
-          reinterpret_cast<half*>(out.data_ptr()))
+#define LAUNCH(S, I)                                                         \
+  w13_kernel<S, I><<<dim3(5, routes), 64 * S, 0, stream>>>(                  \
+      reinterpret_cast<const half*>(x.data_ptr()),                           \
+      reinterpret_cast<const uint32_t*>(w.data_ptr()),                       \
+      reinterpret_cast<const half*>(s.data_ptr()), rows.data_ptr<int32_t>(), \
+      experts.data_ptr<int32_t>(), sizes.data_ptr<int32_t>(),                \
+      total.data_ptr<int32_t>(), reinterpret_cast<half*>(out.data_ptr()))
 #define CASE(S)         \
   case S:               \
     if (interleaved) {  \
@@ -189,36 +179,18 @@ void run_shape(torch::Tensor out, torch::Tensor x, torch::Tensor w,
       LAUNCH(S, false); \
     }                   \
     break
-  if constexpr (H == 2048) {
-    TORCH_CHECK(split == 4 && !interleaved);
-    LAUNCH(4, false);
-  } else {
-    switch (split) {
-      CASE(1);
-      CASE(2);
-      CASE(4);
-      CASE(5);
-      CASE(8);
-      default:
-        TORCH_CHECK(false, "Unsupported split");
-    }
+  switch (split) {
+    CASE(1);
+    CASE(2);
+    CASE(4);
+    CASE(5);
+    CASE(8);
+    default:
+      TORCH_CHECK(false, "Unsupported split");
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 #undef CASE
 #undef LAUNCH
-}
-
-void run(torch::Tensor out, torch::Tensor x, torch::Tensor w, torch::Tensor s,
-         torch::Tensor ids, torch::Tensor rows, torch::Tensor experts,
-         torch::Tensor sizes, torch::Tensor total, int64_t split,
-         bool interleaved) {
-  if (x.size(1) == 2048) {
-    run_shape<2048, 128, 256, 8>(out, x, w, s, ids, rows, experts, sizes, total,
-                                 split, interleaved);
-  } else {
-    run_shape<2560, 160, 512, 10>(out, x, w, s, ids, rows, experts, sizes,
-                                  total, split, interleaved);
-  }
 }
 
 // All groups, including singletons, use one kernel. The earlier prototype
@@ -287,13 +259,11 @@ __global__ void reduce_kernel(const half* routed, const float* weights,
 // groups rather than token slots. Keep the FP16 W2 boundary in CTA memory;
 // after one barrier, reduce each token in the original top-k order. No global
 // scatter tensor, floating-point atomics, or inter-CTA synchronization.
-template <int H, int I, int Experts, int TopK>
 __global__ __launch_bounds__(1024) void w2_batch_reduce_kernel(
     const half* x, const uint32_t* weights, const half* scales,
     const float* topk, const int32_t* rows, const int32_t* experts,
     const int32_t* sizes, const int32_t* total, half* out, int tokens) {
-  static_assert(I % 16 == 0 && H % 32 == 0);
-  __shared__ half values[16 * TopK][32];
+  __shared__ half values[kMaxRoutes][32];
   const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
   const int quad = (lane >> 2) & 3;
   const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
@@ -303,14 +273,14 @@ __global__ __launch_bounds__(1024) void w2_batch_reduce_kernel(
     const int count = sizes[group], expert = experts[group];
     const int route = r < count ? rows[group * kPack + r] : 0;
     float accum[8] = {};
-    if (expert < Experts) {
-      const uint32_t* w = weights + static_cast<size_t>(expert) * I * (H / 8);
-      const half* s = scales + static_cast<size_t>(expert) * (I / 16) * H;
-      const half* input = x + static_cast<size_t>(route) * I;
+    if (expert < kExperts) {
+      const uint32_t* w = weights + static_cast<size_t>(expert) * 160 * 320;
+      const half* s = scales + static_cast<size_t>(expert) * 10 * 2560;
+      const half* input = x + static_cast<size_t>(route) * 160;
 #pragma unroll
-      for (int g = 0; g < I / 16; ++g) {
-        const int offset = (tile * (I / 8) + g * 2) * 32 + col;
-        const half scalar = __hmul(__ldg(s + (g * (H / 32) + tile) * 32 + col),
+      for (int g = 0; g < 10; ++g) {
+        const int offset = (tile * 20 + g * 2) * 32 + col;
+        const half scalar = __hmul(__ldg(s + (g * 80 + tile) * 32 + col),
                                    __float2half_rn(16384.0f));
         const half2 scale = __halves2half2(scalar, scalar);
         half2 decoded[8];
@@ -343,11 +313,11 @@ __global__ __launch_bounds__(1024) void w2_batch_reduce_kernel(
     const int token = idx / 32, c = idx % 32;
     float weighted = 0.0f;
 #pragma unroll
-    for (int slot = 0; slot < TopK; ++slot) {
-      weighted = fmaf(__half2float(values[token * TopK + slot][c]),
-                      __ldg(topk + token * TopK + slot), weighted);
+    for (int slot = 0; slot < 10; ++slot) {
+      weighted = fmaf(__half2float(values[token * 10 + slot][c]),
+                      __ldg(topk + token * 10 + slot), weighted);
     }
-    out[token * H + tile * 32 + c] = __float2half_rn(weighted);
+    out[token * 2560 + tile * 32 + c] = __float2half_rn(weighted);
   }
 }
 
@@ -356,14 +326,8 @@ void w2_dispatch(torch::Tensor out, torch::Tensor routed, torch::Tensor x,
                  torch::Tensor rows, torch::Tensor experts, torch::Tensor sizes,
                  torch::Tensor total, bool batch_reduce) {
   const c10::cuda::CUDAGuard guard(x.device());
-  const bool qwen4 = batch_reduce && x.size(1) == 128;
-  const int hidden = qwen4 ? 2048 : 2560;
-  const int intermediate = qwen4 ? 128 : 160;
-  const int num_experts = qwen4 ? 256 : 512;
-  const int top_k = qwen4 ? 8 : 10;
-  TORCH_CHECK(x.dim() == 2 && x.size(1) == intermediate &&
-              x.size(0) % top_k == 0);
-  const int routes = x.size(0), tokens = routes / top_k;
+  TORCH_CHECK(x.dim() == 2 && x.size(1) == 160 && x.size(0) % 10 == 0);
+  const int routes = x.size(0), tokens = routes / 10;
   TORCH_CHECK(tokens >= 1 && tokens <= 16);
   for (const auto& t :
        {out, routed, x, w, s, topk, rows, experts, sizes, total})
@@ -373,30 +337,21 @@ void w2_dispatch(torch::Tensor out, torch::Tensor routed, torch::Tensor x,
   for (const auto& t : {w, rows, experts, sizes, total})
     TORCH_CHECK(t.scalar_type() == at::kInt);
   TORCH_CHECK(topk.scalar_type() == at::kFloat && topk.numel() == routes &&
-              out.numel() == tokens * hidden &&
-              routed.numel() == routes * hidden && rows.numel() >= routes * 8 &&
-              experts.numel() >= routes && sizes.numel() >= routes &&
-              total.numel() == 1 &&
-              w.numel() == num_experts * intermediate * (hidden / 8) &&
-              s.numel() == num_experts * (intermediate / 16) * hidden);
+              out.numel() == tokens * 2560 && routed.numel() == routes * 2560 &&
+              rows.numel() >= routes * 8 && experts.numel() >= routes &&
+              sizes.numel() >= routes && total.numel() == 1 &&
+              w.numel() == 512 * 160 * 320 && s.numel() == 512 * 10 * 2560);
   const auto stream = at::cuda::getCurrentCUDAStream(x.get_device());
   if (batch_reduce) {
-    TORCH_CHECK(qwen4 || tokens == 5 || tokens == 8 || tokens == 16,
+    TORCH_CHECK(tokens == 5 || tokens == 8 || tokens == 16,
                 "Grouped batch reduction is screened for M5/M8/M16 only");
-#define LAUNCH_BATCH_REDUCE(H, I, E, K)                                    \
-  w2_batch_reduce_kernel<H, I, E, K><<<H / 32, 1024, 0, stream>>>(         \
-      reinterpret_cast<const half*>(x.data_ptr()),                         \
-      reinterpret_cast<const uint32_t*>(w.data_ptr()),                     \
-      reinterpret_cast<const half*>(s.data_ptr()), topk.data_ptr<float>(), \
-      rows.data_ptr<int32_t>(), experts.data_ptr<int32_t>(),               \
-      sizes.data_ptr<int32_t>(), total.data_ptr<int32_t>(),                \
-      reinterpret_cast<half*>(out.data_ptr()), tokens)
-    if (qwen4) {
-      LAUNCH_BATCH_REDUCE(2048, 128, 256, 8);
-    } else {
-      LAUNCH_BATCH_REDUCE(2560, 160, 512, 10);
-    }
-#undef LAUNCH_BATCH_REDUCE
+    w2_batch_reduce_kernel<<<80, 1024, 0, stream>>>(
+        reinterpret_cast<const half*>(x.data_ptr()),
+        reinterpret_cast<const uint32_t*>(w.data_ptr()),
+        reinterpret_cast<const half*>(s.data_ptr()), topk.data_ptr<float>(),
+        rows.data_ptr<int32_t>(), experts.data_ptr<int32_t>(),
+        sizes.data_ptr<int32_t>(), total.data_ptr<int32_t>(),
+        reinterpret_cast<half*>(out.data_ptr()), tokens);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return;
   }

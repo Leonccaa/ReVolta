@@ -55,7 +55,6 @@ def profile_values(source: str) -> dict[str, list[str]]:
         "AWQ_MTP_WIDE_VERIFY_DEFAULTS": "AWQ MTP4 wide verifier",
         "QWEN4_35B_SPEC_DEFAULTS": "Qwen4-35B-A3B with MTP or DFlash2",
         "QWEN4_35B_MTP_DEFAULTS": "Qwen4-35B-A3B with MTP",
-        "QWEN4_35B_MTP_NVFP4_DEFAULTS": "Qwen4-35B-A3B NVFP4 with MTP",
         "QWEN4_35B_MTP_FP8_DEFAULTS": "Qwen4-35B-A3B FP8 with MTP",
         "NVFP4_DEFAULTS": "NVFP4",
         "DFLASH_DEFAULTS": "DFlash2",

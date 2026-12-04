@@ -302,10 +302,13 @@ def test_qwen4_35b_fp8_fused_decode_matches_turbomind(monkeypatch):
 
     def pack(n, k, interleave):
         prepared = []
+        reference = []
         for _ in range(top_k):
             weight = torch.randn(n, k, device="cuda").to(torch.float8_e4m3fn)
             scales = torch.rand(n // 128, k // 128, device="cuda") * 0.04 + 0.01
             prepared.append(sm70_ops.fp8_sm70_prepare(weight, scales, 128, interleave))
+            scale_half = scales.half().repeat_interleave(128, 0)
+            reference.append(weight.half() * scale_half.repeat_interleave(128, 1))
         packed_weights, packed_scales, metadata = zip(*prepared)
         expert_to_weight = torch.arange(experts, device="cuda") % top_k
         weight = torch.stack(packed_weights)[expert_to_weight]
@@ -314,7 +317,7 @@ def test_qwen4_35b_fp8_fused_decode_matches_turbomind(monkeypatch):
         ptrs = sm70_ops.awq_moe_build_strided_ptrs(
             weight, scales, ld, scale_ld, experts
         )
-        return weight, scales, ptrs
+        return weight, scales, ptrs, torch.stack(reference)
 
     x = torch.randn(rows, hidden, device="cuda", dtype=torch.float16) * 0.1
     # Reuse each expert across more than eight tokens and vary the top-k order.
@@ -327,8 +330,8 @@ def test_qwen4_35b_fp8_fused_decode_matches_turbomind(monkeypatch):
     indices = torch.empty(slots, device="cuda", dtype=torch.int32)
     inverse = torch.empty_like(ids)
     gathered = x.new_empty((slots, hidden))
-    _w13, _s13, ptr13 = pack(2 * inter, hidden, True)
-    w2, s2, ptr2 = pack(hidden, inter, False)
+    _w13, _s13, ptr13, ref_w13 = pack(2 * inter, hidden, True)
+    w2, s2, ptr2, ref_w2 = pack(hidden, inter, False)
 
     ops.qwen38_moe_permute_dense_sm70_out(x, ids, gathered, offsets, indices, inverse)
     gate_up = x.new_empty((slots, 2 * inter))
@@ -374,7 +377,7 @@ def test_qwen4_35b_fp8_fused_decode_matches_turbomind(monkeypatch):
     # Ramp the logits so the reference has no near-ties.
     logits = torch.arange(experts, device=x.device, dtype=x.dtype) / 32
     logits = logits.expand(rows, -1).contiguous()
-    for m in (1, 4, 16):
+    for m in (1, 4, 8, 9, 16):
         mx, ma = x[:m], shared_act[:m]
         weights_m = weights[:m]
         rows_m = indexed_rows[: m * top_k]
@@ -423,18 +426,17 @@ def test_qwen4_35b_fp8_fused_decode_matches_turbomind(monkeypatch):
             actual[:m], expected[:m] + shared, rtol=2e-3, atol=2e-3
         )
 
-    from types import SimpleNamespace
-
     from vllm.config.compilation import CUDAGraphMode
     from vllm.models.qwen4_exp.nvidia import sm70_moe_decode as block_moe
     from vllm.v1.worker.workspace import WorkspaceManager
 
     manager = WorkspaceManager(torch.device("cuda"))
     monkeypatch.setattr(block_moe, "current_workspace_manager", lambda: manager)
-    block_moe._fp8_workspace(16)
-    manager.lock()
     router_w = x.new_zeros((experts, hidden))
     router_w[:, 0] = torch.arange(experts, device=x.device) / 32
+    # One expert is selected by every row, even when the other routes change.
+    router_w[experts // 2, 0] = 0
+    router_w[experts // 2, 1] = 9
     up_w = x.new_empty((2 * inter, hidden)).normal_(std=0.03)
     runner = block_moe.MoERunner.__new__(block_moe.MoERunner)
     torch.nn.Module.__init__(runner)
@@ -456,10 +458,11 @@ def test_qwen4_35b_fp8_fused_decode_matches_turbomind(monkeypatch):
         ),
         _sm70_moe_shared_up=None,
     )
-    block_moe._packed_shared_up(block, block.shared_expert)
     monkeypatch.setattr(block_moe, "_enabled", lambda: False)
     monkeypatch.setattr(block_moe, "_fp8_enabled", lambda: True)
     monkeypatch.setattr(block_moe, "_fp8_runner", lambda _: runner)
+    block_moe.reserve_capture_workspace(block)
+    manager.lock()
     monkeypatch.setattr(block_moe, "get_layer_from_name", lambda _: None)
     monkeypatch.setattr(
         block_moe,
@@ -471,46 +474,57 @@ def test_qwen4_35b_fp8_fused_decode_matches_turbomind(monkeypatch):
             additional_kwargs={},
         ),
     )
-    for m in (17, 24, 32, 48, 64):
-        mx = x.new_empty((m, hidden)).normal_(std=0.1)
-        mx[:, 0] = torch.where(torch.arange(m, device=x.device) % 2 == 0, 1, -1)
+
+    def check_block(mx, actual):
+        m = mx.shape[0]
+        _, _, route_weights, rows, inverse, offsets, w13_out = block_moe._fp8_workspace(
+            m
+        )
         logits = F.linear(mx, router_w)
         selected, selected_ids = logits.float().topk(top_k, dim=1)
         selected_weights = selected.softmax(dim=1)
-        selected_ids = selected_ids.int()
-        offsets_m = torch.empty_like(offsets)
-        indices_m = torch.empty(m * top_k, device="cuda", dtype=torch.int32)
-        inverse_m = torch.empty_like(selected_ids)
-        gathered_m = mx.new_empty((m * top_k, hidden))
-        ops.qwen38_moe_permute_dense_sm70_out(
-            mx, selected_ids, gathered_m, offsets_m, indices_m, inverse_m
+        token_ids = torch.arange(m, device=x.device)
+        torch.testing.assert_close(route_weights, selected_weights)
+        torch.testing.assert_close(
+            offsets[1:] - offsets[:-1],
+            selected_ids.flatten().bincount(minlength=experts).int(),
         )
-        gate_up_m = mx.new_empty((m * top_k, 2 * inter))
-        inter_m = mx.new_empty((m * top_k, inter))
-        sorted_m = mx.new_empty((m * top_k, hidden))
-        expected_m = torch.empty_like(mx)
-        sm70_ops.fp8_moe_gemm_sm70_out(
-            gate_up_m,
-            gathered_m,
-            offsets_m,
-            *ptr13,
-            experts,
-            hidden,
-            2 * inter,
-            128,
-            False,
+        torch.testing.assert_close(
+            torch.searchsorted(offsets[1:], inverse, right=True),
+            selected_ids.flatten(),
         )
-        sm70_ops.silu_and_mul_interleaved(inter_m, gate_up_m)
-        sm70_ops.fp8_moe_gemm_sm70_out(
-            sorted_m, inter_m, offsets_m, *ptr2, experts, inter, hidden, 128, False
+        torch.testing.assert_close(
+            rows[inverse.long()], token_ids.int().repeat_interleave(top_k)
         )
-        torch.ops._moe_C.moe_unpermute(
-            sorted_m, selected_weights, inverse_m, None, top_k, expected_m
+        weight_ids = selected_ids % top_k
+        gate, up = (mx @ ref_w13.transpose(1, 2)).chunk(2, dim=-1)
+        inter_ref = F.silu(gate) * up
+        torch.testing.assert_close(
+            w13_out[inverse.long()].view(m, top_k, inter),
+            inter_ref[weight_ids, token_ids[:, None]],
+            rtol=2e-3,
+            atol=2e-3,
         )
+        w2_ref = torch.bmm(inter_ref, ref_w2.transpose(1, 2))
+        routed = w2_ref[weight_ids, token_ids[:, None]].float()
+        expected = (routed * selected_weights[..., None]).sum(dim=1).half()
         gate, up = F.linear(mx, up_w).chunk(2, dim=-1)
-        expected_m += (
+        expected += (
             F.linear(F.silu(gate) * up, shared_down)
             * F.linear(mx, shared_gate).sigmoid()
         )
-        actual_m = block_moe._forward(mx, "mlp", reduce_results=False)
-        torch.testing.assert_close(actual_m, expected_m, rtol=2e-3, atol=2e-3)
+        torch.testing.assert_close(actual, expected, rtol=2e-3, atol=2e-3)
+
+    decode = torch.ops.vllm.qwen4_sm70_moe_decode
+    for m in (17, 24, 32, 40, 41, 48, 64):
+        mx = x.new_empty((m, hidden)).normal_(std=0.1)
+        mx[:, 0] = torch.where(torch.arange(m, device=x.device) % 2 == 0, 1, -1)
+        mx[:, 1] = 1
+        check_block(mx, decode(mx, "mlp", False))
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            captured = decode(mx, "mlp", False)
+        mx[:, 0].neg_()
+        graph.replay()
+        check_block(mx, captured)

@@ -10261,6 +10261,38 @@ void fp8_moe_gemm_sm70_out_impl(
                           ? active_group_indices_flat.data_ptr<int>()
                           : nullptr;
 
+  if (gated_silu && use_a_indices && num_experts == 256 && k == 2048 &&
+      n == 256 && input_tokens > 16 && input_tokens <= 64 &&
+      total_tokens == input_tokens * 8) {
+    // A full decode batch uses the same indexed A and gated epilogue as
+    // the registered kernels, with one K partition and no split-K scratch.
+    using namespace turbomind::gemm;
+    using Config = sm70_s884::Config_E4M3<kColMajor, 0>;
+    using Default = turbomind::cache_policy::Default;
+    using Gemm = Config::Type<8, 128, 32, 1, 4, 1, Default, Default, 2, false,
+                              1, 128>::Kernel;
+    using Scheduler = Gemm::Scheduler;
+    constexpr int smem = sizeof(Gemm::SharedStorage);
+    static_assert(smem <= 48 * 1024);
+
+    Scheduler scheduler{{static_cast<int>(total_tokens), 256, 2048, 256}};
+    scheduler.offsets_ = desc_D.offsets;
+    const GemmParam param{
+        to_param(sorted_input.data_ptr(), desc_A),
+        to_param(strided_ptrs_w.data_ptr(), transpose(desc_B)),
+        to_param(nullptr, desc_U),
+        to_param(strided_ptrs_s.data_ptr(), transpose(desc_V))};
+    EpilogueParam epilogue{};
+    epilogue.c = to_param(out.data_ptr(), desc_D);
+    epilogue.combine_mat.alpha = 1.f;
+    epilogue.silu_act = true;
+    gemm_kernel<Gemm>
+        <<<scheduler.get_grid_shape(), Gemm::WARP_CNT * 32, smem, stream>>>(
+            param, epilogue, scheduler);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return;
+  }
+
   turbomind::gemm::Operation op{};
   op.dispatch = vllm::awq_sm70::select_fp8_moe_dispatch_policy(
       device, static_cast<int>(total_tokens), static_cast<int>(n),
@@ -10355,7 +10387,10 @@ __device__ __forceinline__ void fp8_moe_shared_down_gated(
   constexpr int kSteps = kInter / (4 * MMA::K);
   static_assert(kInter % (4 * MMA::K) == 0 &&
                 sizeof(MMA::FragB) == sizeof(uint4));
-  __shared__ __align__(16) half act[MaxRows][kInter + 8];
+  // The wide instance reads the activation from its existing global
+  // buffer so that the routed slots and shared expert fit in 48 KiB.
+  constexpr bool kStageAct = MaxRows <= 16;
+  __shared__ __align__(16) half act[kStageAct ? MaxRows : 1][kInter + 8];
   __shared__ half gates[MaxRows];
   __shared__ float partial[3][8][32];
   const int lane = threadIdx.x % 32;
@@ -10386,9 +10421,11 @@ __device__ __forceinline__ void fp8_moe_shared_down_gated(
       gates[row] = __float2half_rn(1.f / (1.f + expf(-rounded)));
     }
   }
-  for (int i = tid * 8; i < tokens * kInter; i += 128 * 8) {
-    *reinterpret_cast<uint4*>(&act[i / kInter][i % kInter]) =
-        __ldg(reinterpret_cast<const uint4*>(shared.activation + i));
+  if constexpr (kStageAct) {
+    for (int i = tid * 8; i < tokens * kInter; i += 128 * 8) {
+      *reinterpret_cast<uint4*>(&act[i / kInter][i % kInter]) =
+          __ldg(reinterpret_cast<const uint4*>(shared.activation + i));
+    }
   }
 
   const int first_k = shared_warp * kSteps * MMA::K;
@@ -10407,8 +10444,11 @@ __device__ __forceinline__ void fp8_moe_shared_down_gated(
     for (int k = 0; k < kSteps; ++k) {
       MMA::FragA a{};
       if (row < tokens) {
+        const int offset = first_k + k * MMA::K;
         const uint4 packed =
-            *reinterpret_cast<const uint4*>(&act[row][first_k + k * MMA::K]);
+            kStageAct ? *reinterpret_cast<const uint4*>(&act[row][offset])
+                      : __ldg(reinterpret_cast<const uint4*>(
+                            shared.activation + row * kInter + offset));
         a = reinterpret_cast<const MMA::FragA&>(packed);
       }
       MMA::fma(acc, a, reinterpret_cast<const MMA::FragB&>(weights[k]), acc);
@@ -10540,9 +10580,12 @@ void launch_fp8_moe_w2_batch_reduce(
   const c10::cuda::CUDAGuard guard(input.device());
   const auto stream = at::cuda::getCurrentCUDAStream();
   const int tokens = out.size(0);
-  const auto kernel = tokens <= 8
-                          ? fp8_moe_w2_batch_reduce_sm70_kernel<8, WithShared>
-                          : fp8_moe_w2_batch_reduce_sm70_kernel<16, WithShared>;
+  auto kernel = tokens <= 8
+                    ? fp8_moe_w2_batch_reduce_sm70_kernel<8, WithShared>
+                    : fp8_moe_w2_batch_reduce_sm70_kernel<16, WithShared>;
+  if constexpr (WithShared) {
+    if (tokens > 16) kernel = fp8_moe_w2_batch_reduce_sm70_kernel<64, true>;
+  }
   kernel<<<2048 / 32, 1024, 0, stream>>>(
       reinterpret_cast<const half*>(input.data_ptr<at::Half>()),
       reinterpret_cast<const uint2*>(packed_weight.data_ptr<uint8_t>()),

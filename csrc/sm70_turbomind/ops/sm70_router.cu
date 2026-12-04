@@ -191,11 +191,14 @@ void select_and_plan_e256_k8_dense(torch::Tensor weights, torch::Tensor offsets,
                                    torch::Tensor inverse,
                                    torch::Tensor logits) {
   const c10::cuda::CUDAGuard guard(logits.device());
-  vllm::sm70_router::select_and_plan_e256_k8_dense_kernel<<<
-      1, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+  const int rows = logits.size(0);
+  const auto kernel =
+      rows <= 16 ? vllm::sm70_router::select_and_plan_e256_k8_dense_kernel<16>
+                 : vllm::sm70_router::select_and_plan_e256_k8_dense_kernel<64>;
+  kernel<<<1, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
       reinterpret_cast<const half*>(logits.data_ptr<at::Half>()),
       weights.data_ptr<float>(), offsets.data_ptr<int>(),
-      input_rows.data_ptr<int>(), inverse.data_ptr<int>(), logits.size(0));
+      input_rows.data_ptr<int>(), inverse.data_ptr<int>(), rows);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 }  // namespace

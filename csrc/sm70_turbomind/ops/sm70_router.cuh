@@ -595,12 +595,14 @@ static __global__ void select_and_plan_e256_k8_batch_kernel(
 }
 
 // Dense TurboMind variant of the E256/K8 plan in 1Cat-vLLM 7bab446f6d.
-// One CTA, 256 threads, at most 16 rows and 128 selected slots.
+// One CTA keeps a dense offset for every expert and scatters all selected
+// slots.
+template <int MaxRows>
 static __global__ void select_and_plan_e256_k8_dense_kernel(
     const half* __restrict__ logits, float* __restrict__ weights,
     int* __restrict__ offsets, int* __restrict__ input_rows,
     int* __restrict__ inverse, int m) {
-  __shared__ int ids[128];
+  __shared__ int ids[MaxRows * 8];
   __shared__ int counts[256];
   __shared__ int cursors[256];
   __shared__ int warp_counts[8];
@@ -614,7 +616,11 @@ static __global__ void select_and_plan_e256_k8_dense_kernel(
     select_row_e256_k8(logits + row * 256, weights + row * 8, ids + row * 8);
   }
   __syncthreads();
-  if (tid < slots) atomicAdd(&counts[ids[tid]], 1);
+#pragma unroll
+  for (int base = 0; base < MaxRows * 8; base += 256) {
+    const int slot = base + tid;
+    if (slot < slots) atomicAdd(&counts[ids[slot]], 1);
+  }
   __syncthreads();
 
   const int count = counts[tid];
@@ -643,10 +649,14 @@ static __global__ void select_and_plan_e256_k8_dense_kernel(
   cursors[tid] = first;
   if (tid == 0) offsets[256] = slots;
   __syncthreads();
-  if (tid < slots) {
-    const int sorted_slot = atomicAdd(&cursors[ids[tid]], 1);
-    input_rows[sorted_slot] = tid / 8;
-    inverse[tid] = sorted_slot;
+#pragma unroll
+  for (int base = 0; base < MaxRows * 8; base += 256) {
+    const int slot = base + tid;
+    if (slot < slots) {
+      const int sorted_slot = atomicAdd(&cursors[ids[slot]], 1);
+      input_rows[sorted_slot] = slot / 8;
+      inverse[slot] = sorted_slot;
+    }
   }
 }
 

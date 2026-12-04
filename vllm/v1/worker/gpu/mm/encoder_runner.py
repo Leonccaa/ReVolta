@@ -47,15 +47,35 @@ class EncoderRunner:
         runs entirely on one rank. Use the real item assignment, without
         dividing the encoder budget by TP. KV allocation takes the minimum
         block count across ranks, so the busiest encoder rank limits every
-        rank's KV pool. Weight TP profiling intentionally stays unchanged.
+        rank's KV pool. Weight TP and EC consumers only reserve the cache.
         """
         mm_config = vllm_config.model_config.get_multimodal_config()
-        if mm_config.mm_encoder_tp_mode != "data" or mm_config.skip_mm_profiling:
+        if mm_config.skip_mm_profiling:
             return None
 
         budget = MultiModalBudget(vllm_config, mm_registry)
         if budget.encoder_cache_size == 0:
             return None
+
+        if mm_config.mm_encoder_tp_mode != "data" or vllm_config.is_ec_consumer_only:
+            # Weight TP and EC consumers still fill the encoder cache, with
+            # full-width outputs on every rank. An EC consumer may have no
+            # tower to run, so only reserve the cache. DeepStack models emit
+            # the multiscale features alongside the visual embedding.
+            width = getattr(self.model, "visual_dim", self.hidden_size) + getattr(
+                self.model, "multiscale_dim", 0
+            )
+            encoder_cache = torch.empty(
+                budget.encoder_cache_size, width, dtype=self.dtype, device=self.device
+            )
+            logger.info(
+                "Reserving %d encoder cache tokens (%d bytes) per rank for "
+                "the memory profile",
+                budget.encoder_cache_size,
+                encoder_cache.nbytes,
+            )
+            budget.reset_cache()
+            return encoder_cache
 
         # Data TP may return views into a padded all-gather: one item's
         # backing storage can be TP times its logical size. Reserve that

@@ -1185,13 +1185,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             return
         encoder_cache = None
         mm_config = self.model_config.multimodal_config
-        if (
-            self.supports_mm_inputs
-            and self.is_first_pp_rank
-            and mm_config is not None
-            and mm_config.mm_encoder_tp_mode == "data"
-            and not self.vllm_config.is_ec_consumer_only
-        ):
+        if self.supports_mm_inputs and self.is_first_pp_rank and mm_config is not None:
             encoder_cache = self.model_state.encoder_runner.profile(
                 self.vllm_config, MULTIMODAL_REGISTRY
             )

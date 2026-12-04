@@ -33,6 +33,8 @@ IMAGE_TOKENS = 16384
 HIDDEN_SIZE = 2560
 TP = 4
 CACHE_BYTES = IMAGE_TOKENS * HIDDEN_SIZE * 2 * TP
+# Weight TP and EC consumers hold full-width outputs that are not padded views.
+UNPADDED_CACHE_BYTES = IMAGE_TOKENS * HIDDEN_SIZE * 2
 
 
 def test_qwen_maximum_dummy_image_and_video_shapes(monkeypatch):
@@ -118,9 +120,10 @@ class Registry:
         }
 
 
-def config(mode="data", **mm_kwargs):
+def config(mode="data", consumer=False, **mm_kwargs):
     mm_config = MultiModalConfig(mm_encoder_tp_mode=mode, **mm_kwargs)
     return SimpleNamespace(
+        is_ec_consumer_only=consumer,
         parallel_config=SimpleNamespace(tensor_parallel_size=TP),
         model_config=SimpleNamespace(
             max_model_len=524288,
@@ -144,7 +147,7 @@ def runner_fixture(monkeypatch, cfg, registry, rank=0, **runner_kwargs):
 
     def empty(*args, **kwargs):
         tensor = original_empty(*args, **kwargs)
-        if args == (IMAGE_TOKENS * TP, HIDDEN_SIZE) and "device" in kwargs:
+        if len(args) == 2 and args[1] == HIDDEN_SIZE and "device" in kwargs:
             allocations.append(weakref.ref(tensor))
         return tensor
 
@@ -169,15 +172,21 @@ def runner_fixture(monkeypatch, cfg, registry, rank=0, **runner_kwargs):
 
     def dummy_run(num_tokens, **kwargs):
         events.append(("decoder", num_tokens, kwargs))
-        if cfg.model_config.multimodal_config.mm_encoder_tp_mode == "data" and not (
-            cfg.model_config.multimodal_config.skip_mm_profiling
-        ):
+        mm_config = cfg.model_config.multimodal_config
+        reserves = runner.supports_mm_inputs and runner.is_first_pp_rank
+        if reserves and not mm_config.skip_mm_profiling:
             assert allocations
             cache = allocations[0]()
-            assert cache is not None and cache.nbytes == CACHE_BYTES
+            padded = mm_config.mm_encoder_tp_mode == "data" and not (
+                cfg.is_ec_consumer_only
+            )
+            assert cache is not None
+            assert cache.nbytes == (CACHE_BYTES if padded else UNPADDED_CACHE_BYTES)
         return torch.ones(8, 1), torch.ones(8, 1)
 
     runner = SimpleNamespace(
+        is_encoder_only=False,
+        hc_sp_min_tokens=None,
         supports_mm_inputs=True,
         is_first_pp_rank=True,
         is_last_pp_rank=True,
@@ -219,25 +228,36 @@ def test_data_profiles_indivisible_image_and_cache_with_full_prefill(monkeypatch
     assert len(allocations) == 1 and allocations[0]() is None
 
 
-@pytest.mark.parametrize("quantization", ["awq", "standard_nvfp4"])
-def test_weight_tp_keeps_profile_calls_and_extra_reserved_bytes_unchanged(
-    monkeypatch, quantization
+@pytest.mark.parametrize(
+    "mode,consumer", [("weights", False), ("weights", True), ("data", True)]
+)
+def test_weight_tp_and_ec_consumer_reserve_cache_without_running_a_tower(
+    monkeypatch, mode, consumer
 ):
-    cfg, registry = config("weights"), Registry()
-    cfg.model_config.quantization = quantization
+    cfg, registry = config(mode, consumer=consumer), Registry()
     runner, _, events, allocations, assignments = runner_fixture(
         monkeypatch, cfg, registry
     )
     model_runner.GPUModelRunner.profile_run(runner)
+    # dummy_run checks the full-width cache is held through the decoder
+    # profile; no encoder forward runs, and the cache is freed afterwards.
     assert events == [
         ("decoder", 8192, {"skip_attn": True, "is_profile": True}),
         "sampler",
         "sync",
     ]
-    assert registry.calls == assignments == allocations == []
-    # Zero additional bytes and no changed decoder/sampler inputs, also on
-    # the unmodified base. Actual GPU KV and numerical parity need a GPU gate.
-    assert sum(ref().nbytes for ref in allocations) == 0
+    assert registry.calls == ["processor_cache"]
+    assert assignments == []
+    assert len(allocations) == 1 and allocations[0]() is None
+
+
+def test_ec_consumer_reserves_deepstack_width(monkeypatch):
+    cfg, registry = config("weights", consumer=True), Registry()
+    _, encoder, _, _, _ = runner_fixture(monkeypatch, cfg, registry)
+    encoder.model.visual_dim = HIDDEN_SIZE
+    encoder.model.multiscale_dim = 3 * HIDDEN_SIZE
+    cache = encoder.profile(cfg, registry)
+    assert cache.shape == (IMAGE_TOKENS, 4 * HIDDEN_SIZE)
 
 
 def test_skip_mm_profiling_keeps_explicit_opt_out(monkeypatch):

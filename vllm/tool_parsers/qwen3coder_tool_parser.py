@@ -1283,6 +1283,8 @@ class Qwen3CoderToolParser(ToolParser):
             ]
             tool_start = min(tool_start_candidates) if tool_start_candidates else -1
             last_start = current_text.rfind(self.tool_call_start_token)
+            # A subclass that masks literal delimiters by token ID finds every
+            # real opener through tool_start; current_text may spell another.
             start_token_arrived = (
                 self._allow_bare_function
                 and self.tool_call_start_token_id in delta_token_ids

@@ -7,6 +7,9 @@ from tests.entrypoints.openai.chat_completion.test_output_correctness import (
 )
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.reasoning import ReasoningParserManager
+from vllm.sampling_params import SamplingParams
+from vllm.v1.engine import EngineCoreRequest
+from vllm.v1.engine.detokenizer import IncrementalDetokenizer
 
 
 @pytest.mark.parametrize(
@@ -66,3 +69,40 @@ def test_qwen4_stream_keeps_the_explicit_special_token_spacing():
     text = " Plan </think> 391"
     delta = parser.extract_reasoning_streaming("", text, text, [], ids, ids)
     assert (delta.reasoning, delta.content) == (" Plan ", " 391")
+
+
+@pytest.mark.parametrize(
+    ("controls", "prompt", "kept"),
+    [
+        ({"reasoning_effort": "high"}, "q<think>", "think STOP more</think>answer "),
+        ({"reasoning_effort": "none"}, "q<think></think>", "think "),
+    ],
+)
+def test_qwen4_stop_string_skips_reasoning(controls, prompt, kept):
+    """A stop string ends the request only outside the reasoning span, which
+    follows the Qwen4 thinking controls."""
+    tokenizer = _byte_tokenizer()
+    request = EngineCoreRequest(
+        request_id="test",
+        external_req_id="test",
+        prompt_token_ids=tokenizer.encode(prompt),
+        mm_features=None,
+        sampling_params=SamplingParams(stop=["STOP"]),
+        pooling_params=None,
+        arrival_time=0,
+        lora_request=None,
+        cache_salt=None,
+        data_parallel_rank=None,
+        reasoning_ended=prompt.endswith("</think>"),
+        reasoning_parser_kwargs={"chat_template_kwargs": controls},
+    )
+    detokenizer = IncrementalDetokenizer.from_new_request(
+        tokenizer, request, reasoning_parser_name="qwen4"
+    )
+
+    hit = detokenizer.update(
+        tokenizer.encode("think STOP more</think>answer STOP tail"), False
+    )
+
+    assert hit == "STOP"
+    assert detokenizer.output_text == kept

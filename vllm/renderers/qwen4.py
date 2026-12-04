@@ -22,6 +22,14 @@ from .inputs import DictPrompt
 from .inputs.preprocess import parse_dec_only_prompt
 from .params import ChatParams
 
+# OpenAI effort names the request schema accepts but the encoder does not list.
+_REASONING_EFFORT_NAMES = {
+    "none": "off",
+    "minimal": "low",
+    "medium": "high",
+    "max": "xhigh",
+}
+
 
 def _reorder_tool_results(
     messages: list[ChatCompletionMessageParam],
@@ -106,8 +114,9 @@ class Qwen4Renderer(HfRenderer):
             )
         if "thinking" in kwargs:
             kwargs["enable_thinking"] = kwargs.pop("thinking")
-        if kwargs.get("reasoning_effort") == "none":
-            kwargs["reasoning_effort"] = "off"
+        effort = kwargs.get("reasoning_effort")
+        if effort in _REASONING_EFFORT_NAMES:
+            kwargs["reasoning_effort"] = _REASONING_EFFORT_NAMES[effort]
         tools = kwargs.pop("tools", None)
         kwargs = {
             key: value

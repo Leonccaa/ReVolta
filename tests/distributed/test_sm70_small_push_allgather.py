@@ -30,7 +30,11 @@ def _ca(push_ready: bool = True):
         ((1, 2), torch.float32, True),  # top-1 pair
         ((4, 2), torch.float32, True),
         ((64, 2), torch.float32, True),
-        ((33, 4, 512), torch.float16, False),
+        ((33, 4, 512), torch.float16, True),
+        ((48, 4, 512), torch.float16, True),
+        ((64, 4, 512), torch.float16, True),
+        ((65, 4, 512), torch.float16, False),
+        ((28, 4, 640), torch.float16, False),
         ((1, 4, 640), torch.float16, False),  # Flash-Next fc shard
         ((65, 2), torch.float32, False),
         ((1, 2), torch.int64, False),
@@ -49,7 +53,10 @@ def _comm(ca):
     return comm
 
 
-@pytest.mark.parametrize(("shape", "dim"), [((4, 4, 512), -1), ((3, 2), -1)])
+@pytest.mark.parametrize(
+    ("shape", "dim"),
+    [((4, 4, 512), -1), ((48, 4, 512), -1), ((64, 4, 512), -1), ((3, 2), -1)],
+)
 def test_push_allgather_matches_concat_layout(shape, dim):
     dtype = torch.float16 if len(shape) == 3 else torch.float32
     base = torch.arange(torch.Size(shape).numel()).reshape(shape)

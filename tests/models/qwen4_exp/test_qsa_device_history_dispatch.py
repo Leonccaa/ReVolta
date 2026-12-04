@@ -316,17 +316,32 @@ def test_h4_gpu_history_admission(monkeypatch):
     assert not admit(config, "int8", (4, 1, 256))
 
 
+@pytest.mark.parametrize("rows", (16, 32, 64))
+def test_h4_gpu_history_reserves_configured_capture_width(monkeypatch, rows):
+    reserve = Mock()
+    monkeypatch.setattr(qsa_owner, "qsa_gpu_history_workspace", reserve)
+    layer = SimpleNamespace(
+        qsa_dcp_sharded=False,
+        indexer=SimpleNamespace(output_width=WIDTH),
+        sm70_qsa_device_history=True,
+        _qsa_gpu_history_reserve_rows=rows,
+        sm70_qsa_paged_int8_h6=False,
+        qsa_draft_native_scales=None,
+    )
+    qsa_owner.Qwen4ExpQSAAttention.reserve_capture_workspace(layer)
+    reserve.assert_called_once_with(rows, WIDTH)
+
+
 @pytest.mark.parametrize(
     ("rows", "dtype", "enabled", "prefill", "hits"),
     [
         *(
             (rows, dtype, True, False, True)
-            for rows in (1, 4, 5, 8, 10, 12, 15, 16)
+            for rows in (1, 4, 5, 8, 10, 12, 15, 16, 17, 24, 32, 48, 64)
             for dtype in ("int8", "float16")
         ),
         (4, "int8", False, False, False),
         (4, "float16", True, True, False),
-        (17, "float16", True, False, False),
     ],
 )
 def test_h4_gpu_history_dispatch(rows, dtype, enabled, prefill, hits, monkeypatch):
@@ -416,9 +431,9 @@ def test_h4_gpu_history_dispatch(rows, dtype, enabled, prefill, hits, monkeypatc
     monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
     init_workspace_manager(torch.device("cpu"))
     try:
-        reserved_partial, _ = qsa.qsa_gpu_history_workspace(16, WIDTH)
+        reserved_partial, _ = qsa.qsa_gpu_history_workspace(64, WIDTH)
         lock_workspace()
-        with set_forward_context(None, VllmConfig()):
+        with set_forward_context(None, VllmConfig(), is_uniform_decode=rows > 16):
             ctx = qsa_owner.get_forward_context()
             ctx.additional_kwargs["qsa_has_prefill"] = prefill
             ctx.additional_kwargs["sm70_qsa_draft_decode"] = rows == 1
@@ -492,8 +507,21 @@ def test_h4_mtp_retained_selection_keeps_main_kv_write(
     owner.impl.forward_qsa.assert_called_once()
 
 
-@pytest.mark.parametrize(("rows", "fused"), [(4, True), (32, False)])
-def test_h4_mtp_prepare_writes_every_row_before_last_row_selection(rows, fused):
+@pytest.mark.parametrize(
+    ("rows", "uniform", "fused"),
+    [
+        (4, False, True),
+        (17, True, True),
+        (24, True, True),
+        (32, True, True),
+        (48, True, True),
+        (64, True, True),
+        (32, False, False),
+    ],
+)
+def test_h4_mtp_prepare_writes_every_row_before_last_row_selection(
+    rows, uniform, fused
+):
     positions = torch.arange(rows)
     slots = positions + 32
     selected_rows = torch.tensor([rows - 1])
@@ -563,7 +591,7 @@ def test_h4_mtp_prepare_writes_every_row_before_last_row_selection(rows, fused):
             seq_lens=lengths,
         ),
     }
-    with set_forward_context(metadata, VllmConfig()):
+    with set_forward_context(metadata, VllmConfig(), is_uniform_decode=uniform):
         qsa_owner.Qwen4ExpQSAAttention._run_qsa(
             owner,
             torch.empty(rows, 2048),
@@ -594,11 +622,48 @@ def _require_cuda_reader():
     load_qsa_device_history()
 
 
-def test_h4_int8_empty_splits_do_not_reuse_previous_kv():
+@pytest.mark.parametrize("rows", (17, 24, 32, 48, 64))
+@pytest.mark.parametrize("dtype", ("int8", "float16"))
+def test_h4_wide_gpu_history_matches_attention(rows, dtype):
+    _require_cuda_reader()
+    torch.manual_seed(727)
+    device = "cuda"
+    q = torch.randn(rows, 4, 256, dtype=torch.float16, device=device)
+    shape = (1, 32, 1, 256)
+    if dtype == "int8":
+        k = torch.randint(-8, 9, shape, dtype=torch.int8, device=device)
+        v = torch.randint_like(k, -8, 9)
+        scales = torch.full((1, 32, 1), 0.1, device=device)
+        kw = {"k_scale_cache": scales, "v_scale_cache": scales}
+        keys, values = k[0, :16, 0].float() * 0.1, v[0, :16, 0].float() * 0.1
+    else:
+        k = torch.randn(shape, dtype=torch.float16, device=device)
+        v = torch.randn_like(k)
+        kw = {}
+        keys, values = k[0, :16, 0].float(), v[0, :16, 0].float()
+    selected = torch.arange(16, dtype=torch.int32, device=device).repeat(rows, 1)
+    table = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    requests = torch.zeros(rows, dtype=torch.int32, device=device)
+    positions = torch.full((rows,), 15, dtype=torch.int64, device=device)
+    lengths = torch.tensor([16], dtype=torch.int32, device=device)
+    out = torch.empty_like(q)
+    init_workspace_manager(torch.device(device))
+    try:
+        qsa.qsa_gpu_history(
+            q, k, v, selected, table, requests, positions, lengths, out, None, **kw
+        )
+        expected = (q.float() @ keys.T / 16).softmax(-1) @ values
+        torch.testing.assert_close(out.float(), expected, atol=2e-3, rtol=2e-3)
+    finally:
+        reset_workspace_manager()
+
+
+@pytest.mark.parametrize("rows", (4, 17, 24, 32, 48, 64))
+def test_h4_int8_empty_splits_do_not_reuse_previous_kv(rows):
     _require_cuda_reader()
     torch.manual_seed(726)
     device = torch.device("cuda")
-    rows, pages, page_size = 4, math.ceil(WIDTH / 32), 32
+    pages, page_size = math.ceil(WIDTH / 32), 32
     query = torch.randn(rows, 4, 256, dtype=torch.float16, device=device)
     gate = torch.randn_like(query)
     cache_shape = (pages, page_size, 1, 256)

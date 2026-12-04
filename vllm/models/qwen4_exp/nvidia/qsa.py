@@ -82,7 +82,6 @@ from ..common.qsa_cache import (
 from .indexer_qsa import QSAIndexer
 from .ops.qsa import (
     _SM70_INDEXER_CUBLAS,
-    QSA_GPU_HISTORY_MAX_ROWS,
     QSA_GPU_HISTORY_MAX_WIDTH,
     expand_qsa_block_indices_cuda,
     qsa_gpu_history,
@@ -119,6 +118,8 @@ if TYPE_CHECKING:
     from .host_kv.history import HostHistoryLayer
 
 logger = init_logger(__name__)
+
+QSA_GPU_HISTORY_MAX_ROWS = 64
 
 
 class Qwen4ExpQSAMetadataBuilder(FlashAttentionMetadataBuilder):
@@ -381,6 +382,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         if (
             getattr(layer, "sm70_qsa_device_history", False)
             and num_tokens <= QSA_GPU_HISTORY_MAX_ROWS
+            and (num_tokens <= 16 or get_forward_context().is_uniform_decode)
             and logical_indices.shape[1] <= QSA_GPU_HISTORY_MAX_WIDTH
             and query_positions is not None
             and sequence_lengths is not None
@@ -1381,6 +1383,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             and self.use_fused_qk_norm_rope_gate
             and self.indexer.use_fused_pre_indexer
         )
+        spec = vllm_config.speculative_config
+        query_width = 1 if spec is None else spec.num_speculative_state_tokens() + 1
+        self._qsa_gpu_history_reserve_rows = min(
+            QSA_GPU_HISTORY_MAX_ROWS,
+            max(16, vllm_config.scheduler_config.max_num_seqs * query_width),
+        )
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self._set_topk_indices_buffer(
             max_tokens=max_tokens,
@@ -1515,7 +1523,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         if not self.qsa_dcp_sharded:
             width = self.indexer.output_width
             if self.sm70_qsa_device_history and 0 < width <= QSA_GPU_HISTORY_MAX_WIDTH:
-                qsa_gpu_history_workspace(QSA_GPU_HISTORY_MAX_ROWS, width)
+                qsa_gpu_history_workspace(self._qsa_gpu_history_reserve_rows, width)
             if 0 < width <= DEVICE_HISTORY_MAX_WIDTH and (
                 self.sm70_qsa_paged_int8_h6
                 or (
@@ -1657,7 +1665,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         if query.ndim == 2:
             # The opt-in forward path passes the packed projection in query.
             qkv = query
-            if calibrating or num_tokens > QSA_GPU_HISTORY_MAX_ROWS:
+            if (
+                calibrating
+                or num_tokens > QSA_GPU_HISTORY_MAX_ROWS
+                or num_tokens > 16
+                and not get_forward_context().is_uniform_decode
+            ):
                 q, k, v, output_gate = self._project_qkv_gate(qkv, positions)
                 query = q.view(-1, self.num_heads, self.head_dim)
                 key = k.view(-1, self.num_kv_heads, self.head_dim)
@@ -1839,7 +1852,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         # The decode graph can be traced at a larger batch than it replays.
         # Let the opaque QSA op select the prepare path from the active rows.
         fused_prepare = self.use_fused_qsa_prepare and (
-            decode_graph or num_tokens <= QSA_GPU_HISTORY_MAX_ROWS
+            decode_graph or num_tokens <= 16
         )
         if fused_prepare:
             query = key = value = qkv

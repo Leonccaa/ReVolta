@@ -195,7 +195,7 @@ def test_qsa_xqa_page4_route_uses_configured_boundary(monkeypatch):
     assert not qsa_ops._use_sm70_qsa_xqa_page4(query, *args)
 
 
-@pytest.mark.parametrize("rows", [1, 4, 8, 16, 24, 56])
+@pytest.mark.parametrize("rows", [1, 4, 8, 16, 17, 24, 32, 48, 56, 64])
 def test_qsa_h4_fp16_xqa_admits_decode_rows(monkeypatch, rows):
     query = torch.empty(rows, 4, 256, dtype=torch.float16)
     key_cache = torch.empty(2, 400, 1, 256, dtype=torch.float16)

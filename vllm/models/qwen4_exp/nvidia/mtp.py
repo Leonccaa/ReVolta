@@ -666,7 +666,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         if (
             self._sm70_mtp_pre_fc_norms
             and is_sm70_decode_graph_compiling()
-            and 1 <= inputs_embeds.shape[0] <= 8
+            and 1 <= inputs_embeds.shape[0] <= 64
         ):
             inputs_embeds, hidden_states = torch.ops.vllm.qwen4_mtp_pre_fc_norms(
                 inputs_embeds,

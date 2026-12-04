@@ -483,7 +483,10 @@ def test_direct_native_verify_norm_policy(
     assert layer._sm70_fused_verify_norm is expected
 
 
-@pytest.mark.parametrize(("requests", "query_len"), [(1, 4), (3, 4), (8, 2)])
+@pytest.mark.parametrize(
+    ("requests", "query_len"),
+    [(1, 4), (3, 4), (8, 2), (9, 2), (12, 2), (16, 2), (12, 4), (16, 4)],
+)
 def test_direct_native_verify_uses_per_position_slots(monkeypatch, requests, query_len):
     tokens = requests * query_len
     conv = torch.zeros(requests, 2048, 6, dtype=torch.float16)

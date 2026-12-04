@@ -149,13 +149,13 @@ def test_gdn_qwen4_pack_and_dispatch(sm70, monkeypatch):
     native, row_major = Mock(), Mock()
     monkeypatch.setattr(gemv.ops, "qwen4_gdn_input_splitk4_sm70_out", native)
     monkeypatch.setattr(gemv, "gdn_input_rowmajor", row_major)
-    for m in (*_VERIFY_ROWS, 24):
+    for m in (*_VERIFY_ROWS, 17, 24, 32, 48, 64):
         x = torch.empty(m, 2048, dtype=torch.float16)
         native.reset_mock()
         out = gemv._qwen38_sm70_fp16_gdn_input(x, qkvz, ba, *packed)
         assert [t.shape for t in out] == [(m, n) for n in (2048, 1024, 8, 8)]
         native.assert_called_once_with(*out, x, *packed)
-    for m, no_pack in ((25, "0"), (4, "1")):
+    for m, no_pack in ((65, "0"), (4, "1")):
         x = torch.empty(m, 2048, dtype=torch.float16)
         monkeypatch.setenv(_NO_PACK, no_pack)
         native.reset_mock()
@@ -207,6 +207,24 @@ def test_output_projection_candidate_and_gdn_fallback(sm70, monkeypatch):
     native.assert_not_called()
 
 
+@pytest.mark.parametrize("rows", (17, 24, 32, 48, 64))
+@pytest.mark.parametrize("role", (gemv._QSA_OUT_SUFFIX, gemv._GDN_OUT_SUFFIX))
+def test_wide_output_projection_dispatch(sm70, monkeypatch, rows, role):
+    weight = torch.empty(2048, 1024, dtype=torch.float16)
+    x = torch.empty(rows, 1024, dtype=torch.float16)
+    calls = []
+
+    def native(out, batch, passed_weight):
+        assert passed_weight is weight
+        calls.append((out.shape[0], batch.shape[0]))
+
+    monkeypatch.setattr(gemv.ops, "qwen4_dense_batch_out_sm70_out", native)
+    out = gemv._qwen38_sm70_fp16_gemv(x, weight, role, dense_batch=True)
+    sizes = [rows] if rows <= 40 else [32, rows - 32]
+    assert out.shape == (rows, 2048)
+    assert calls == [(size, size) for size in sizes]
+
+
 @pytest.mark.parametrize("history", (False, True))
 def test_h4_qsa_output_uses_device_history_opt_in(sm70, monkeypatch, history):
     monkeypatch.delenv(_BATCH)
@@ -234,5 +252,7 @@ def test_h4_qsa_output_uses_device_history_opt_in(sm70, monkeypatch, history):
         assert out.shape == (rows, 2048)
         if history and rows == 4:
             native.assert_called_once_with(out, x, owner.o_proj.weight)
+        elif history:
+            assert native.call_count == 2
         else:
             native.assert_not_called()

@@ -156,7 +156,10 @@ def test_cuda_verify_qwen4_hv12_and_batches(requests, hv):
     torch.testing.assert_close(new_state, ref_state, atol=1e-5, rtol=1e-4)
 
 
-@pytest.mark.parametrize(("requests", "query_len"), [(1, 4), (3, 4), (8, 2)])
+@pytest.mark.parametrize(
+    ("requests", "query_len"),
+    [(1, 4), (3, 4), (8, 2), (9, 2), (12, 2), (16, 2), (12, 4), (16, 4)],
+)
 def test_cuda_gated_norm_verify_writes_per_position_states(
     monkeypatch, requests, query_len
 ):

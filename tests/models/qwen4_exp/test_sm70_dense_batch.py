@@ -64,12 +64,17 @@ def test_qwen4_dense_batch_matches_linear(m, n, k):
     torch.testing.assert_close(actual, F.linear(x, weight), rtol=2e-3, atol=2e-3)
 
 
-def test_qwen4_qsa_shared_memory_output_matches_linear():
+@pytest.mark.parametrize("m", (4, 17, 24, 32, 48, 64))
+def test_qwen4_qsa_shared_memory_output_matches_linear(m, monkeypatch):
+    from vllm.models.qwen4_exp.nvidia import sm70_fp16_gemv as gemv
+
+    monkeypatch.setenv("VLLM_SM70_QWEN38_BATCH_FASTPATH", "1")
     torch.manual_seed(20930)
-    x = torch.randn(4, 1024, dtype=torch.float16, device="cuda")
+    x = torch.randn(m, 1024, dtype=torch.float16, device="cuda")
     weight = torch.randn(2048, 1024, dtype=torch.float16, device="cuda") * 0.02
-    actual = torch.empty(4, 2048, dtype=x.dtype, device=x.device)
-    torch.ops._C.qwen4_dense_batch_out_sm70_out(actual, x, weight)
+    actual = gemv._qwen38_sm70_fp16_gemv(
+        x, weight, gemv._QSA_OUT_SUFFIX, dense_batch=True
+    )
     torch.testing.assert_close(actual, F.linear(x, weight), rtol=2e-3, atol=2e-3)
 
 

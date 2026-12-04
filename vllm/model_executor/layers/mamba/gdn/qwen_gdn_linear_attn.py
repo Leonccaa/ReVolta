@@ -5895,7 +5895,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if (
             metadata.num_prefills
             or metadata.num_decodes
-            or not 1 <= requests <= 8
+            or not 1 <= requests <= 16
             or indices is None
             or starts is None
             or selectors is None

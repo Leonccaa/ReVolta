@@ -901,7 +901,13 @@ class CustomAllreduce:
 
     def can_sm70_tp4_small_push_allgather(self, inp: torch.Tensor) -> bool:
         return (
-            inp.nbytes in _SM70_TP4_PUSH_ALLGATHER_BYTES
+            (
+                inp.nbytes in _SM70_TP4_PUSH_ALLGATHER_BYTES
+                or inp.ndim == 3
+                and inp.shape[1:] == (4, 512)
+                and 33 <= inp.shape[0] <= 64
+                and inp.dtype == torch.float16
+            )
             and inp.dtype in (torch.float16, torch.float32)
             and self._can_sm70_tp4_push_allgather(inp)
         )

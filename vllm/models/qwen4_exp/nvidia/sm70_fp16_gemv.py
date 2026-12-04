@@ -494,8 +494,18 @@ def _qwen38_sm70_fp16_gemv(
 ) -> torch.Tensor:
     if dense_batch and _can_use_dense_batch(x, weight, role):
         out = x.new_empty((x.shape[0], weight.shape[0]))
-        if _qwen4_dense_output_enabled(role, tuple(weight.shape)):
-            ops.qwen4_dense_batch_out_sm70_out(out, x, weight)
+        if _qwen4_dense_output_enabled(role, tuple(weight.shape)) or (
+            role.endswith(_GDN_OUT_SUFFIX)
+            and tuple(weight.shape) == (2048, 1024)
+            and x.shape[0] > 16
+        ):
+            if x.shape[0] <= 40:
+                ops.qwen4_dense_batch_out_sm70_out(out, x, weight)
+            else:
+                for start in range(0, x.shape[0], 32):
+                    ops.qwen4_dense_batch_out_sm70_out(
+                        out[start : start + 32], x[start : start + 32], weight
+                    )
             logger.info_once("SM70 Qwen4 shared-memory output projection enabled.")
         else:
             torch.ops._C.qwen38_dense_batch_sm70_out(out, x, weight)
@@ -623,16 +633,16 @@ def _dense_batch_rows(role: str, shape: tuple[int, ...]) -> tuple[int, ...]:
         return tuple(range(2, 17))
     if role.endswith(_OUTPUT_SUFFIXES) and shape == (2560, 1536):
         return (2, 3, 4, 5, 6, 7, 8, 12)
-    # Qwen4-35B-A3B GDN output projection: every verify width M2..16.
+    # Qwen4-35B-A3B GDN output projection: every verify width M2..64.
     if role.endswith(_GDN_OUT_SUFFIX) and shape == (2048, 1024):
-        return tuple(range(2, 17))
+        return tuple(range(2, 65))
     return ()
 
 
 def _can_use_dense_batch(x: torch.Tensor, weight: torch.Tensor, role: str) -> bool:
     shape = tuple(weight.shape)
     rows = (
-        range(2, 41)
+        range(2, 65)
         if _qwen4_dense_output_enabled(role, shape)
         else _dense_batch_rows(role, shape)
     )
@@ -725,7 +735,7 @@ def _qwen38_sm70_fp16_gdn_input(
         and not envs.VLLM_SM70_QWEN38_GDN_NO_PACK
         and packed_qkvz is not None
         and packed_ba is not None
-        and _can_use_packed_gdn_input(x, packed_qkvz, packed_ba, 24)
+        and _can_use_packed_gdn_input(x, packed_qkvz, packed_ba, 64)
     ):
         qwen4_cols = GDN_INPUT_OUTPUT_COLS[QWEN4_GDN_INPUT_SHAPES]
         qkv, z, b, a = (x.new_empty((x.shape[0], n)) for n in qwen4_cols)

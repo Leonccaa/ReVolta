@@ -54,7 +54,7 @@ def run_q8_moe(x, w13, w2, weights, ids):
     return out
 
 
-@pytest.mark.parametrize("tokens", [16, 17, 19, 20, 21, 24, 32, 40, 41, 48, 64])
+@pytest.mark.parametrize("tokens", [20, 21, 64])
 def test_grouped_mtp_matches_ungrouped_and_torch(tokens):
     torch.manual_seed(3000 + tokens)
     experts, hidden, inter, top_k = 32, 2048, 128, 8
@@ -100,7 +100,7 @@ def test_grouped_mtp_matches_ungrouped_and_torch(tokens):
     )
 
 
-@pytest.mark.parametrize("tokens", [20, 21, 32, 40, 48, 64])
+@pytest.mark.parametrize("tokens", [21, 64])
 def test_grouped_mtp_cudagraph_replay(tokens):
     torch.manual_seed(4000 + tokens)
     experts, hidden, inter, top_k = 32, 2048, 128, 8

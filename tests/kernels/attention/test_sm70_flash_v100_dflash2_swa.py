@@ -213,11 +213,24 @@ def test_sm70_dflash_draft_gqa4_graph_replay(num_reqs: int) -> None:
         torch.testing.assert_close(out.float(), reference, atol=2e-2, rtol=2e-2)
 
 
-@pytest.mark.parametrize("rows", [8, 16, 17, 24, 32, 40, 48, 64, 72])
 @pytest.mark.parametrize(
-    "case", ["ok", "no_window", "noncausal", "q_per_kv6", "d256", "fp8"]
+    "rows,case,max_query_len,expected",
+    [
+        (8, "ok", 8, True),
+        (64, "ok", 8, True),
+        (17, "ok", 8, False),
+        (72, "ok", 8, False),
+        (16, "ok", 16, False),
+        (8, "no_window", 8, False),
+        (8, "noncausal", 8, False),
+        (8, "q_per_kv6", 8, False),
+        (8, "d256", 8, False),
+        (8, "fp8", 8, False),
+    ],
 )
-def test_dflash_draft_gqa4_admission(monkeypatch, rows: int, case: str) -> None:
+def test_dflash_draft_gqa4_admission(
+    monkeypatch, rows: int, case: str, max_query_len: int, expected: bool
+) -> None:
     from types import SimpleNamespace
 
     from vllm.v1.attention.backends import flash_attn_v100 as backend
@@ -231,13 +244,12 @@ def test_dflash_draft_gqa4_admission(monkeypatch, rows: int, case: str) -> None:
     kv_dtype = torch.uint8 if case == "fp8" else torch.float16
     key_cache = torch.empty(4, 16, 1, head_dim, dtype=kv_dtype)
     window = {"no_window": (-1, -1), "noncausal": (2047, 2047)}.get(case, (2047, 0))
-    allowed = backend._dflash_draft_gqa4_allowed(
+    draft_op = backend._dflash_draft_gqa4_allowed(
         SimpleNamespace(is_dflash_draft_attn=True),
         query,
         key_cache,
         key_cache,
-        SimpleNamespace(max_query_len=8),
-        kv_cache_dtype="fp8_e5m2" if case == "fp8" else "auto",
+        SimpleNamespace(max_query_len=max_query_len),
         window_size=window,
     )
-    assert allowed == (case == "ok" and rows % 8 == 0 and rows <= 64)
+    assert (draft_op is not None) is expected

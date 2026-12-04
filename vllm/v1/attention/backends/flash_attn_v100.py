@@ -1318,27 +1318,29 @@ def _dflash_draft_gqa4_allowed(
     value_cache: torch.Tensor,
     attn_metadata,
     *,
-    kv_cache_dtype: str,
     window_size: tuple[int, int],
-) -> bool:
-    """Causal sliding-window DFlash draft blocks: D128, GQA4, 8-64 rows."""
+):
+    """Causal sliding-window DFlash draft blocks: D128, GQA4, 8-64 rows.
+
+    Returns the draft decoder when the block is admitted, else None.
+    """
     rows = int(query.shape[0])
-    return (
+    if not (
         bool(getattr(layer, "is_dflash_draft_attn", False))
         and window_size[0] >= 0
         and window_size[1] == 0
         and query.dtype == torch.float16
         and query.shape[2] == 128
-        and key_cache.shape[2] > 0
         and query.shape[1] == 4 * key_cache.shape[2]
-        and kv_cache_dtype in ("auto", "float16", "bfloat16")
         and key_cache.dtype == torch.float16
         and value_cache.dtype == torch.float16
         and 8 <= rows <= 64
         and rows % 8 == 0
-        and int(getattr(attn_metadata, "max_query_len", 0)) % 8 == 0
-        and _get_flash_dflash_draft_gqa4_op() is not None
-    )
+        # The kernel groups each request's fixed 8-row draft block.
+        and int(getattr(attn_metadata, "max_query_len", 0)) == 8
+    ):
+        return None
+    return _get_flash_dflash_draft_gqa4_op()
 
 
 def _get_flash_grouped_verify_op():
@@ -6306,17 +6308,15 @@ class FlashAttnV100Impl(TritonAttentionImpl):
             _record_route("prefill_smallq_e4m3_grouped_fp32")
             return
         window_size = self._flash_v100_window_size(causal=True)
-        if _dflash_draft_gqa4_allowed(
+        draft_op = _dflash_draft_gqa4_allowed(
             layer,
             query,
             key_cache,
             value_cache,
             attn_metadata,
-            kv_cache_dtype=self.kv_cache_dtype,
             window_size=window_size,
-        ):
-            draft_op = _get_flash_dflash_draft_gqa4_op()
-            assert draft_op is not None
+        )
+        if draft_op is not None:
             draft_op(
                 query,
                 key_cache,

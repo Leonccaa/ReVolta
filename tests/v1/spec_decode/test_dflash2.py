@@ -1906,14 +1906,9 @@ def test_dflash_topk_pack_unpack_interpreter():
     assert torch.equal(out_ids, torch.cat(ids, dim=-1))
 
 
-@pytest.mark.parametrize("rows", [1, 17, 24, 32, 48, 64])
+@pytest.mark.parametrize("rows", [1, 16, 17, 64])
 def test_dflash_topk_custom_ar_wiring(monkeypatch, rows):
     from vllm.model_executor.layers import sm70_topk_gather as gather
-
-    class CudaTensor(torch.Tensor):
-        @property
-        def is_cuda(self):
-            return True
 
     class Launch:
         def __init__(self, fn):
@@ -1962,11 +1957,8 @@ def test_dflash_topk_custom_ar_wiring(monkeypatch, rows):
         "get_tp_group",
         lambda: SimpleNamespace(device_communicator=SimpleNamespace(ca_comm=ca)),
     )
-    monkeypatch.setattr(
-        gather.current_platform, "is_device_capability", lambda *a, **k: True
-    )
     result = gather._try_custom_ar_topk_gather(
-        values.as_subclass(CudaTensor), ids, vocab_size=248320, tp_size=tp
+        values, ids, vocab_size=248320, tp_size=tp
     )
     assert result is not None
     torch.testing.assert_close(
@@ -1974,32 +1966,24 @@ def test_dflash_topk_custom_ar_wiring(monkeypatch, rows):
     )
     assert torch.equal(result[1], torch.cat(rank_ids, dim=-1))
     assert (
-        gather._try_custom_ar_topk_gather(
-            values.as_subclass(CudaTensor), ids, vocab_size=2**24, tp_size=tp
-        )
+        gather._try_custom_ar_topk_gather(values, ids, vocab_size=2**24, tp_size=tp)
         is None
     )
     ca.disabled = True
     assert (
-        gather._try_custom_ar_topk_gather(
-            values.as_subclass(CudaTensor), ids, vocab_size=248320, tp_size=tp
-        )
+        gather._try_custom_ar_topk_gather(values, ids, vocab_size=248320, tp_size=tp)
         is None
     )
     ca.disabled = False
     ca.sm70_pcie_switch = True
     assert (
-        gather._try_custom_ar_topk_gather(
-            values.as_subclass(CudaTensor), ids, vocab_size=248320, tp_size=tp
-        )
+        gather._try_custom_ar_topk_gather(values, ids, vocab_size=248320, tp_size=tp)
         is None
     )
     ca.sm70_pcie_switch = False
     ca.should_custom_ar = lambda x: False
     assert (
-        gather._try_custom_ar_topk_gather(
-            values.as_subclass(CudaTensor), ids, vocab_size=248320, tp_size=tp
-        )
+        gather._try_custom_ar_topk_gather(values, ids, vocab_size=248320, tp_size=tp)
         is None
     )
 

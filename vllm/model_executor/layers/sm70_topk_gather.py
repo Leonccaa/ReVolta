@@ -8,7 +8,6 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tp_group,
 )
-from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 
 
@@ -70,9 +69,7 @@ def _try_custom_ar_topk_gather(
     Token IDs up to 2^24 - 1 are exactly representable in FP32.
     """
     if (
-        not values.is_cuda
-        or not current_platform.is_device_capability(70, device_id=values.device.index)
-        or tp_size not in (2, 4)
+        tp_size not in (2, 4)
         or values.ndim != 2
         or not 1 <= values.shape[0] <= 64
         or not 1 <= values.shape[1] <= 128

@@ -142,6 +142,14 @@ def test_qwen4_prefill_sigmoid_norm_dispatch(
         SimpleNamespace(gdn_rmsnorm_gated_d128_sigmoid=lambda out, *_: out.fill_(4)),
         raising=False,
     )
+    # The exact-norm fallback is registered for the host's accelerator only;
+    # these CPU tensors would not reach it on a host with the built extension.
+    monkeypatch.setattr(
+        torch.ops.vllm,
+        "sm70_rmsnorm_gated_exact",
+        lambda x, *_: torch.full_like(x, 2),
+        raising=False,
+    )
     x = torch.zeros(tokens, heads, 128, dtype=torch.float16)
     with forward_context(layer, tokens, prefills):
         out = project(x, x, tokens)

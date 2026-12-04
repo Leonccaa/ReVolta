@@ -2962,13 +2962,11 @@ def _use_sm70_qsa_xqa_page4(
         _SM70_QSA_XQA_PAGE4
         and current_platform.is_device_capability(70)
         and (
-            # H4 decode and verification, and prefill from the H6 row threshold.
-            (q.shape[0] <= 16 or q.shape[0] >= _SM70_QSA_XQA_PAGE4_MIN_ROWS)
-            if q.shape[1] == 4
-            else (
-                q.shape[0] >= _SM70_QSA_XQA_PAGE4_MIN_ROWS
-                or (k_cache.dtype == torch.uint8 and q.shape[0] > 16)
-            )
+            # H4 at any row count: whole groups of eight rows take the grouped
+            # reader and the remaining rows the XQA reader.
+            q.shape[1] == 4
+            or q.shape[0] >= _SM70_QSA_XQA_PAGE4_MIN_ROWS
+            or (k_cache.dtype == torch.uint8 and q.shape[0] > 16)
         )
         and _qsa_xqa_page4_shape_supported(
             q,

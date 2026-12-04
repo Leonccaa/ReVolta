@@ -230,6 +230,27 @@ class Qwen3ReasoningParser(BaseThinkingReasoningParser):
         self._tool_opener_in_content = not _json_constrained(request)
         self._stream_boundary = self._new_boundary()
 
+    def adjust_request(
+        self, request: "ChatCompletionRequest | ResponsesRequest"
+    ) -> "ChatCompletionRequest | ResponsesRequest":
+        request = super().adjust_request(request)
+        if self.end_token_id in self.model_tokenizer.all_special_ids:
+            request.skip_special_tokens = False
+        return request
+
+    def _boundary_offsets(
+        self, ids: Sequence[int], index: int, text: str
+    ) -> tuple[int, int]:
+        before_ids, after_ids = list(ids[:index]), list(ids[: index + 1])
+        before = self.model_tokenizer.decode(before_ids, skip_special_tokens=False)
+        after = self.model_tokenizer.decode(after_ids, skip_special_tokens=False)
+        # Some tokenizers classify the markers as special and remove them.
+        # Choose the decode mode matching the actual detokenized prefix.
+        if not after.startswith(text) and not text.startswith(after):
+            before = self.model_tokenizer.decode(before_ids, skip_special_tokens=True)
+            after = self.model_tokenizer.decode(after_ids, skip_special_tokens=True)
+        return len(before), len(after)
+
     def _observe_boundary(
         self,
         boundary: Qwen3ReasoningBoundary,
@@ -249,22 +270,8 @@ class Qwen3ReasoningParser(BaseThinkingReasoningParser):
                 self._tool_call_token_id,
             ):
                 continue
-            before = self.model_tokenizer.decode(
-                list(ids[:i]), skip_special_tokens=False
-            )
-            after = self.model_tokenizer.decode(
-                list(ids[: i + 1]), skip_special_tokens=False
-            )
-            # Some tokenizers classify the markers as special and remove them.
-            # Choose the decode mode matching the actual detokenized prefix.
-            if not after.startswith(text) and not text.startswith(after):
-                before = self.model_tokenizer.decode(
-                    list(ids[:i]), skip_special_tokens=True
-                )
-                after = self.model_tokenizer.decode(
-                    list(ids[: i + 1]), skip_special_tokens=True
-                )
-            boundary.observe(token_id, len(before), len(after))
+            before, after = self._boundary_offsets(ids, i, text)
+            boundary.observe(token_id, before, after)
 
     def _boundary_matches_text(
         self, boundary: Qwen3ReasoningBoundary, text: str

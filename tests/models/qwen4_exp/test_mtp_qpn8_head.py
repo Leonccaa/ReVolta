@@ -207,8 +207,13 @@ def test_static_draft_vocabulary_uses_the_qpn8_head(monkeypatch):
         pairs[:, 0] = 6
         pairs[:, 1] = start + 7
 
+    # A stand-in namespace: this case covers the route without the hot
+    # top-1 operator, which a host with the built extension would provide.
     monkeypatch.setattr(
-        torch.ops._C, "qwen38_mtp_local_top1_sm70_out", top1, raising=False
+        torch.ops,
+        "_C",
+        SimpleNamespace(qwen38_mtp_local_top1_sm70_out=top1),
+        raising=False,
     )
     draft = _make_admitted_draft()
     original = draft.logits_processor

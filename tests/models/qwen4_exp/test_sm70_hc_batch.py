@@ -275,6 +275,11 @@ def test_replicated_hc_admission_and_fake(rows, dim, rank, replicated_hc_runtime
     assert mixer.shape == (rows, dim)
 
 
+@pytest.mark.skipif(
+    torch.cuda.is_available(),
+    reason="drives the dispatch with CPU tensors; on a CUDA host the custom "
+    "operators register for CUDA only",
+)
 @pytest.mark.parametrize(
     "method,opt_in", [("mtp", False), ("mtp", True), ("dflash", True)]
 )

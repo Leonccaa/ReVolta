@@ -26,6 +26,9 @@ def test_fp8_fused_decode_pack_admission(
     monkeypatch, flag, experts, hidden, inter, top_k, expected
 ):
     monkeypatch.setenv("VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE", str(int(flag)))
+    # The single-token compact route claims the weight layout where it is
+    # available; the profile turns it off for this model.
+    monkeypatch.setattr(moe, "_legacy_single_token_compact_enabled", lambda: False)
     moe.envs.disable_envs_cache()
     method = object.__new__(moe.Fp8SM70MoEMethod)
     method.weight_block_size = (128, 128)

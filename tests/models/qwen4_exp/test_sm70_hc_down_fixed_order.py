@@ -136,6 +136,11 @@ def test_decode_batch_keeps_cublas(env, monkeypatch):
     assert hc.maybe_apply_sm70_hc_prefill_down(_layers(flag=False)[0], x) is None
 
 
+@pytest.mark.skipif(
+    torch.cuda.is_available(),
+    reason="drives the dispatch with CPU tensors; on a CUDA host the custom "
+    "operators register for CUDA only",
+)
 def test_qwen4_prefill_down_keeps_rank_and_injection_layout(env):
     down = nn.Module()
     down.weight = (torch.randn(272, 8192) * 0.02).half()

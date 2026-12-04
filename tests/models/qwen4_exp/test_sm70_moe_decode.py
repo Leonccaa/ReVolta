@@ -255,7 +255,10 @@ def test_qwen4_native_stage_order(monkeypatch, rows, fused_projection, first):
     reserved = moe._workspace(moe.MAX_ROWS)
     manager.lock()
     calls = []
-    native = torch.ops._C
+    # A stand-in namespace: on a host with the built extension the real
+    # operators would otherwise answer for the ones this test leaves out.
+    native = SimpleNamespace()
+    monkeypatch.setattr(torch.ops, "_C", native, raising=False)
     for name, label in (
         ("qwen38_dense_batch_sm70_out", "router"),
         ("qwen38_shared_up_batch_fp32_sm70_out", "shared_up"),
@@ -269,8 +272,6 @@ def test_qwen4_native_stage_order(monkeypatch, rows, fused_projection, first):
         monkeypatch.setattr(
             native, joint, lambda *args: calls.append("joint"), raising=False
         )
-    else:
-        monkeypatch.delattr(native, joint, raising=False)
 
     def plan(weights, perm, gids, goff, logits):
         assert logits.shape == (rows, 256)
@@ -376,7 +377,8 @@ def test_qwen4_fp8_block_candidate_requires_loaded_layout_and_new_ops(
     monkeypatch.setattr(moe, "_standard_decode_enabled", lambda: True)
     monkeypatch.setattr(moe, "_sm70_native_router_available", lambda: True)
     monkeypatch.setattr(moe.envs, "VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE", True)
-    native = torch.ops._C
+    native = SimpleNamespace()
+    monkeypatch.setattr(torch.ops, "_C", native, raising=False)
     for name in (
         "fp8_moe_indexed_gated_w13_sm70_out",
         "qwen38_dense_batch_sm70_out",
@@ -390,7 +392,6 @@ def test_qwen4_fp8_block_candidate_requires_loaded_layout_and_new_ops(
         raising=False,
     )
     shared_w2 = "fp8_moe_w2_batch_reduce_shared_sm70_out"
-    monkeypatch.delattr(native, shared_w2, raising=False)
     config = SimpleNamespace(
         model_config=SimpleNamespace(dtype=torch.float16),
         lora_config=None,

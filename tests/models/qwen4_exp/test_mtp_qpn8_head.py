@@ -257,7 +257,9 @@ def test_static_draft_vocabulary_uses_the_qpn8_head(monkeypatch):
     assert actual.tolist() == [(16384 + 7) * 3]
 
 
-@pytest.mark.parametrize(("rows", "split_k"), [(1, 8), (12, 8), (20, 16), (33, None)])
+@pytest.mark.parametrize(
+    ("rows", "split_k"), [(1, 8), (12, 8), (16, 8), (20, 16), (33, None)]
+)
 def test_static_vocabulary_hot_top1_covers_multi_request_prefill(
     monkeypatch, rows, split_k
 ):

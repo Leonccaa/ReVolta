@@ -85,6 +85,7 @@ DEFAULT_V2_MODEL_RUNNER_ARCHITECTURES = frozenset(
         "Qwen3ForCausalLM",
         "Qwen4ExpForCausalLM",
         "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
     }
 )
 _SM70_NOMTP_CUDAGRAPH_CAPTURE_SIZES = (1, 2, 4, 8, 16, 32)
@@ -185,8 +186,12 @@ def _is_sm70_qwen38_decode_compile_contract(
         return False
     architectures = set(getattr(model_config, "architectures", ()) or ())
     multimodal_config = getattr(model_config, "multimodal_config", None)
+    is_multimodal_class = bool(
+        architectures
+        & {"Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration"}
+    )
     supported_architecture = "Qwen4ExpForCausalLM" in architectures or (
-        "Qwen4ExpForConditionalGeneration" in architectures
+        is_multimodal_class
         and multimodal_config is not None
         and getattr(multimodal_config, "language_model_only", False)
     )
@@ -195,7 +200,7 @@ def _is_sm70_qwen38_decode_compile_contract(
     if (
         not supported_architecture
         and envs.VLLM_SM70_QWEN38_CONTRACT_MULTIMODAL
-        and "Qwen4ExpForConditionalGeneration" in architectures
+        and is_multimodal_class
     ):
         supported_architecture = True
     return bool(
@@ -457,6 +462,7 @@ def _gdn_spec_state_replay_reasons(
                 "Qwen3_5MoeForConditionalGeneration",
                 "Qwen4ExpForCausalLM",
                 "Qwen4ExpForConditionalGeneration",
+                "Qwen4MoeForConditionalGeneration",
             )
             or getattr(text_config, "linear_key_head_dim", None) != 128
             or getattr(text_config, "linear_value_head_dim", None) != 128
@@ -486,6 +492,51 @@ def _any_participating_device_is_capability(
         current_platform.is_device_capability(capability, device_id=device_id)
         for device_id in _participating_cuda_device_ids(cfg)
     )
+
+
+def _apply_default_mm_limits(
+    model_config: ModelConfig | None, cpu_encoder_only: bool = False
+) -> None:
+    """Allow 16 images and 1 video per prompt for Flash-Next and Hy4-flash.
+
+    Their images default to 1 MP each (see their ProcessingInfo). Only the
+    modalities ``--limit-mm-per-prompt`` leaves unset are filled. A CPU
+    encoder-only instance takes the same defaults as the CUDA inference
+    server it encodes for, so it accepts the same requests.
+    """
+    from vllm.platforms import current_platform
+
+    if not (
+        (current_platform.is_cuda() or cpu_encoder_only)
+        and model_config is not None
+        and model_config.multimodal_config is not None
+        and {
+            "Qwen4ExpForConditionalGeneration",
+            "Qwen4MoeForConditionalGeneration",
+            "HYV4FlashVLForConditionalGeneration",
+        }.intersection(model_config.architectures or ())
+    ):
+        return
+    from .multimodal import ImageDummyOptions, VideoDummyOptions
+
+    limit_per_prompt = model_config.multimodal_config.limit_per_prompt
+    for modality, options in (
+        ("image", ImageDummyOptions(count=16, width=None, height=None)),
+        (
+            "video",
+            VideoDummyOptions(count=1, num_frames=None, width=None, height=None),
+        ),
+    ):
+        source = "operator"
+        if modality not in limit_per_prompt:
+            limit_per_prompt[modality] = options
+            source = "default"
+        logger.info_once(
+            "Multimodal limit %s=%d source=%s",
+            modality,
+            limit_per_prompt[modality].count,
+            source,
+        )
 
 
 def _any_participating_device_is_pre_ampere(cfg: "VllmConfig") -> bool:
@@ -1314,6 +1365,9 @@ class VllmConfig:
     revolta_hybrid_serving: InitVar[bool] = False
     """Resolve serving-only ReVolta defaults for this EngineArgs invocation."""
 
+    revolta_hy4_serving: InitVar[bool] = False
+    """Hy4 serving under the ReVolta profile; selects the allocator default."""
+
     def compute_hash(self) -> str:
         """
         WARNING: Whenever a new field is added to this config,
@@ -1423,6 +1477,37 @@ class VllmConfig:
         return hash_str
 
     @property
+    def is_ec_producer_only(self) -> bool:
+        ec_config = self.ec_transfer_config
+        return (
+            ec_config is not None
+            and ec_config.is_ec_producer
+            and not ec_config.is_ec_consumer
+        )
+
+    @property
+    def is_ec_consumer_only(self) -> bool:
+        ec_config = self.ec_transfer_config
+        return (
+            ec_config is not None
+            and ec_config.is_ec_consumer
+            and not ec_config.is_ec_producer
+        )
+
+    @property
+    def is_encoder_only(self) -> bool:
+        mm_config = (
+            self.model_config.multimodal_config
+            if self.model_config is not None
+            else None
+        )
+        return self.is_ec_producer_only or bool(mm_config and mm_config.mm_encoder_only)
+
+    @property
+    def is_cpu_encoder_only(self) -> bool:
+        return self.device_config.device_type == "cpu" and self.is_encoder_only
+
+    @property
     def max_concurrent_batches(self) -> int:
         # Scheduler-side upper bound mirroring the executors'
         # `max_concurrent_batches` (multiproc: queue depth under async
@@ -1494,6 +1579,10 @@ class VllmConfig:
 
     @property
     def use_v2_model_runner(self) -> bool:
+        if self.is_cpu_encoder_only:
+            # The CPU encoder worker uses the MRV2 scheduler contract.
+            return True
+
         use_v2_model_runner = envs.VLLM_USE_V2_MODEL_RUNNER
         architectures = (
             getattr(self.model_config, "architectures", [])
@@ -1501,7 +1590,8 @@ class VllmConfig:
             else []
         )
         is_qwen4_exp = any(
-            architecture.startswith("Qwen4ExpFor") for architecture in architectures
+            architecture.startswith(("Qwen4ExpFor", "Qwen4MoeFor"))
+            for architecture in architectures
         )
         is_mrv2_dflash = (
             self.speculative_config is not None and self.speculative_config.use_dflash()
@@ -1604,7 +1694,9 @@ class VllmConfig:
         # Qwen4Exp is a hybrid MoE model whose QSA ring cache and PLE raw-token
         # inputs are implemented by Model Runner V2. Its quantized checkpoint
         # is therefore an explicit V2 route rather than a generic fallback.
-        if any(arch.startswith("Qwen4ExpFor") for arch in architectures):
+        if any(
+            arch.startswith(("Qwen4ExpFor", "Qwen4MoeFor")) for arch in architectures
+        ):
             return True
 
         # Hy4 Flash passes Engram lookback tokens through its V2 model state
@@ -1952,8 +2044,16 @@ class VllmConfig:
         except (ValueError, AttributeError, ImportError, TypeError):
             return False
 
-    def __post_init__(self, revolta_hybrid_serving: bool = False):
+    def __post_init__(
+        self, revolta_hybrid_serving: bool = False, revolta_hy4_serving: bool = False
+    ):
         """Verify configs are valid & consistent with each other."""
+
+        mm_config = self.model_config and self.model_config.multimodal_config
+        if mm_config and mm_config.mm_encoder_backend == "mtmd":
+            from vllm.v1.worker.cpu.mtmd.encoder import validate_mtmd_config
+
+            validate_mtmd_config(self)
 
         if self.speculative_config is not None:
             self.speculative_config.require_lookup_runtime()
@@ -1996,7 +2096,7 @@ class VllmConfig:
                 interconnect_mode=interconnect_mode,
                 speculative_method=getattr(self.speculative_config, "method", None),
                 allow_shared_expert_overlap=allow_shared_expert_overlap,
-                hybrid_serving=revolta_hybrid_serving,
+                hybrid_serving=revolta_hybrid_serving or revolta_hy4_serving,
             )
             qwen_qsa_profile = revolta_profile_enabled and not is_hy4_flash(
                 self.model_config
@@ -2055,6 +2155,17 @@ class VllmConfig:
             self.cache_config.cache_dtype = "auto"
             self.cache_config.cache_dtype_from_checkpoint = False
 
+        if (
+            revolta_profile_enabled
+            and is_hy4_flash(self.model_config)
+            and self.cache_config.cache_dtype == "auto"
+        ):
+            logger.info_once(
+                "Hy4-flash defaults to int8_ds_mla KV cache under the ReVolta "
+                "SM70 profile. Pass --kv-cache-dtype float16 for FP16 KV."
+            )
+            self.cache_config.cache_dtype = "int8_ds_mla"
+
         from vllm.models.qwen4_exp.common.kv_policy import (
             resolve_qsa_auto_cache_dtype,
             resolve_qsa_int8_aliases,
@@ -2089,6 +2200,15 @@ class VllmConfig:
                     self.scheduler_config.mixed_prefill_step_latency_ms
                 ),
             )
+
+        # Encoder-only instances have no KV groups. Disable prefix caching
+        # before model hooks derive the Mamba cache configuration from it.
+        if self.is_encoder_only and self.cache_config.enable_prefix_caching:
+            logger.info(
+                "Disabling prefix caching: this instance runs the "
+                "multi-modal encoder only."
+            )
+            self.cache_config.enable_prefix_caching = False
 
         self.try_verify_and_update_config()
         # Models may have supplied their own DCP defaults above; anything still
@@ -2161,7 +2281,20 @@ class VllmConfig:
                 "`--enable-mamba-cache-stochastic-rounding`."
             )
 
-        if self.quant_config is None and self.model_config is not None:
+        if (
+            self.quant_config is None
+            and self.model_config is not None
+            # These CPU encoder-only instances load the unquantized tower.
+            # The decoder's quantization metadata still describes the checkpoint.
+            and not (
+                self.is_cpu_encoder_only
+                and {
+                    "Qwen4ExpForConditionalGeneration",
+                    "Qwen4MoeForConditionalGeneration",
+                    "HYV4FlashVLForConditionalGeneration",
+                }.intersection(self.model_config.architectures)
+            )
+        ):
             self.quant_config = VllmConfig._get_quantization_config(
                 self.model_config, self.load_config
             )
@@ -2536,6 +2669,9 @@ class VllmConfig:
             )
             self.compilation_config.mode = CompilationMode.NONE
 
+        _apply_default_mm_limits(
+            self.model_config, cpu_encoder_only=self.is_cpu_encoder_only
+        )
         sm70_compile_disabled_by_user = (
             (self.model_config is not None and self.model_config.enforce_eager)
             or os.environ.get("TORCH_COMPILE_DISABLE") == "1"
@@ -3339,6 +3475,10 @@ class VllmConfig:
             )
         current_platform.check_and_update_config(self)
 
+        self._resolve_mm_embedding_inputs()
+        self._resolve_mm_processor_device()
+        self._validate_mm_processor_device()
+
         spec_config = self.speculative_config
         # A drafter's derived config does not schedule; the target's config
         # validates and owns the schedule.
@@ -3384,7 +3524,7 @@ class VllmConfig:
                     "Dynamic MTP on hybrid models requires mamba_cache_mode='align'."
                 )
 
-        if self.use_v2_model_runner:
+        if self.use_v2_model_runner and not self.is_cpu_encoder_only:
             self._validate_v2_model_runner()
 
         # Re-compute compile ranges after platform-specific config updates
@@ -3496,7 +3636,7 @@ class VllmConfig:
         )
         if self.kernel_config.sm70_gdn_input_v154 is None:
             self.kernel_config.sm70_gdn_input_v154 = wide_verify
-        if revolta_hybrid_serving and (
+        if (revolta_hybrid_serving or revolta_hy4_serving) and (
             self.kv_transfer_config is None
             or self.kv_transfer_config.kv_connector is None
             or self._connector_supports_vmm_safe_transfers()
@@ -4172,11 +4312,124 @@ class VllmConfig:
             # Will be added by https://github.com/vllm-project/vllm/pull/35045
             unsupported.append("KV sharing fast prefill")
 
-        if self.ec_transfer_config is not None:
-            # Will be added by https://github.com/vllm-project/vllm/pull/38390
-            unsupported.append("EC transfer")
-
         return unsupported
+
+    def _resolve_mm_embedding_inputs(self) -> None:
+        """Accept embedding inputs, tensor optional, on disaggregated consumers.
+
+        An EC consumer loads embeddings from its connector. A KV consumer
+        receives the prompt KV produced from those embeddings, so it does not
+        need the tensors either. On every other deployment a missing tensor is
+        a client error and must keep failing fast in the frontend.
+        """
+        model_config = self.model_config
+        if model_config is None:
+            return
+        mm_config = model_config.multimodal_config
+        if mm_config is None:
+            return
+
+        ec_config = self.ec_transfer_config
+        kv_config = self.kv_transfer_config
+        is_ec_consumer = ec_config is not None and ec_config.is_ec_consumer
+        # Local offloading reloads this instance's own KV: it is not a
+        # disaggregated consumer, and must not turn embedding inputs on.
+        is_kv_consumer = (
+            kv_config is not None
+            and kv_config.is_kv_consumer
+            and kv_config.kv_connector
+            not in ("OffloadingConnector", "SimpleCPUOffloadConnector")
+        )
+        # Derived, so overwrite unconditionally rather than honouring a value
+        # that was set by hand.
+        # A language-model-only KV consumer (text-only P/D) stays text-only
+        # unless the user opts in with --enable-mm-embeds.
+        mm_config.allow_missing_mm_embeddings = is_ec_consumer or (
+            is_kv_consumer
+            and (not mm_config.language_model_only or mm_config.enable_mm_embeds)
+        )
+        if not mm_config.allow_missing_mm_embeddings:
+            return
+
+        if not mm_config.enable_mm_embeds:
+            # Allowing missing tensors still requires enabling embedding inputs
+            # for the frontend to accept metadata-only requests.
+            mm_config.enable_mm_embeds = True
+            logger.info_once(
+                "EC/KV consumer: accepting pre-computed-embedding inputs, "
+                "which this role is sent by definition."
+            )
+        logger.info_once(
+            "EC/KV consumer: pre-computed-embedding inputs may "
+            "omit the embedding tensor."
+        )
+
+    def _resolve_mm_processor_device(self) -> None:
+        """Settle `--mm-processor-device=auto` now that the EC role is known.
+
+        "auto" means "the accelerator, but only where the processor has it to
+        itself and its output can be handed over without a copy back to host":
+        an encode-only instance whose tensor transport carries device tensors.
+        Every other deployment keeps the processor on CPU.
+
+        An explicit device -- from `--mm-processor-device` or straight from
+        `mm_processor_kwargs` -- is already folded in by `MultiModalConfig`, so
+        it is left alone here and validated by `_validate_mm_processor_device`.
+        """
+        model_config = self.model_config
+        if model_config is None:
+            return
+        mm_config = model_config.multimodal_config
+        if mm_config is None:
+            return
+        if mm_config.get_mm_processor_device_type() is not None:
+            return
+
+        from vllm.platforms import current_platform
+
+        device_type = current_platform.device_type
+        if device_type in ("", "cpu"):
+            return
+
+        ec_config = self.ec_transfer_config
+        # An EC producer that is not also a consumer runs no forward pass and
+        # allocates no KV cache, so frontend accelerator work has the device to
+        # itself.
+        if ec_config is None or not ec_config.is_encode_only:
+            return
+
+        if mm_config.mm_tensor_ipc != "torch_shm":
+            # Any other transport serializes host bytes, so the output would be
+            # copied back, and that copy costs more than running the transform
+            # on device saves.
+            logger.info_once(
+                "EPD encoder instance: keeping the multi-modal processor on CPU "
+                "because mm_tensor_ipc=%s cannot carry device tensors. Add "
+                "--mm-tensor-ipc=torch_shm to run it on the accelerator.",
+                mm_config.mm_tensor_ipc,
+            )
+            return
+
+        mm_config.mm_processor_kwargs = {
+            **(mm_config.mm_processor_kwargs or {}),
+            "device": device_type,
+        }
+        logger.info_once(
+            "EPD encoder instance: running the multi-modal processor on %s. "
+            "Override with --mm-processor-device=cpu.",
+            device_type,
+        )
+
+    def _validate_mm_processor_device(self) -> None:
+        """Hand the EC config to `MultiModalConfig`, which owns the rule."""
+        model_config = self.model_config
+        if model_config is None:
+            return
+        mm_config = model_config.multimodal_config
+        if mm_config is None:
+            return
+
+        mm_config.validate_mm_processor_device(self.ec_transfer_config)
 
     def _validate_v2_model_runner(self) -> None:
         """Check for features not yet supported by the V2 model runner."""

@@ -24,6 +24,7 @@ _VLLM_RENDERERS = {
     "deepseek_v4": ("deepseek_v4", "DeepseekV4Renderer"),
     "grok2": ("grok2", "Grok2Renderer"),
     "hf": ("hf", "HfRenderer"),
+    "qwen4": ("qwen4", "Qwen4Renderer"),
     "hy_v4": ("hy_v4", "HYV4Renderer"),
     "gguf": ("hf", "HfRenderer"),
     "kimi_audio": ("hf", "HfRenderer"),

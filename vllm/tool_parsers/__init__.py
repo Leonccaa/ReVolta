@@ -158,6 +158,7 @@ _TOOL_PARSERS_TO_REGISTER = {
         "pythonic_tool_parser",
         "PythonicToolParser",
     ),
+    "qwen4": ("qwen4_tool_parser", "Qwen4ToolParser"),
     "qwen3_coder": (
         "qwen3coder_tool_parser",
         "Qwen3CoderToolParser",

@@ -83,7 +83,12 @@ from vllm.config.model import (
     RunnerOption,
     TokenizerMode,
 )
-from vllm.config.multimodal import MMCacheType, MMEncoderTPMode, MMTensorIPC
+from vllm.config.multimodal import (
+    MMCacheType,
+    MMEncoderTPMode,
+    MMProcessorDevice,
+    MMTensorIPC,
+)
 from vllm.config.observability import DetailedTraceModules
 from vllm.config.parallel import (
     All2AllBackend,
@@ -608,6 +613,7 @@ class EngineArgs:
         MultiModalConfig.mm_shm_cache_max_object_size_mb
     )
     mm_encoder_only: bool = MultiModalConfig.mm_encoder_only
+    mm_encoder_backend: Literal["torch", "mtmd"] | None = None
     mm_encoder_tp_mode: MMEncoderTPMode | None = None
     mm_encoder_attn_backend: AttentionBackendEnum | str | None = (
         MultiModalConfig.mm_encoder_attn_backend
@@ -626,6 +632,7 @@ class EngineArgs:
     skip_mm_profiling: bool = MultiModalConfig.skip_mm_profiling
     video_pruning_rate: float | None = MultiModalConfig.video_pruning_rate
     mm_tensor_ipc: MMTensorIPC = MultiModalConfig.mm_tensor_ipc
+    mm_processor_device: MMProcessorDevice = "auto"
     # LoRA fields
     enable_lora: bool = False
     max_loras: int = LoRAConfig.max_loras
@@ -1316,6 +1323,10 @@ class EngineArgs:
             "--mm-encoder-only", **multimodal_kwargs["mm_encoder_only"]
         )
         multimodal_group.add_argument(
+            "--mm-encoder-backend",
+            **{**multimodal_kwargs["mm_encoder_backend"], "default": None},
+        )
+        multimodal_group.add_argument(
             "--mm-encoder-tp-mode",
             **{**multimodal_kwargs["mm_encoder_tp_mode"], "default": None},
         )
@@ -1351,6 +1362,30 @@ class EngineArgs:
         )
         multimodal_group.add_argument(
             "--mm-tensor-ipc", **multimodal_kwargs["mm_tensor_ipc"]
+        )
+        multimodal_group.add_argument(
+            "--mm-processor-device",
+            choices=["auto", "cpu"]
+            + (
+                [current_platform.device_type]
+                if current_platform.device_type not in ("", "cpu")
+                else []
+            ),
+            default="auto",
+            help="Device the HF multi-modal processor runs the image/video "
+            "transform on. Convenience for `--mm-processor-kwargs "
+            "'{\"device\": ...}'`: the value is resolved here and stored there, "
+            "it is not kept as separate state. Only takes effect for HF "
+            '"fast" (torchvision-backed) processors, which accept a `device` '
+            "argument; the others ignore it and stay on CPU.\n\n"
+            '"auto" uses the accelerator on encoder instances of an '
+            "encode/prefill/decode deployment -- an EC producer that is not "
+            "also a consumer allocates no KV cache, so its accelerator is not "
+            "contended by the language model -- and then only when "
+            "`--mm-tensor-ipc=torch_shm` can carry device tensors, since every "
+            "other transport would copy the result back to the host and that "
+            'copy costs more than it saves. "auto" resolves to "cpu" '
+            "everywhere else.",
         )
 
         # LoRA related configs
@@ -1721,6 +1756,7 @@ class EngineArgs:
             mm_processor_cache_type=self.mm_processor_cache_type,
             mm_shm_cache_max_object_size_mb=self.mm_shm_cache_max_object_size_mb,
             mm_encoder_only=self.mm_encoder_only,
+            mm_encoder_backend=self.mm_encoder_backend,
             mm_encoder_tp_mode=self.mm_encoder_tp_mode,
             mm_encoder_attn_backend=self.mm_encoder_attn_backend,
             mm_encoder_attn_dtype=self.mm_encoder_attn_dtype,
@@ -1737,6 +1773,7 @@ class EngineArgs:
             logits_processors=self.logits_processors,
             video_pruning_rate=self.video_pruning_rate,
             mm_tensor_ipc=self.mm_tensor_ipc,
+            mm_processor_device=self.mm_processor_device,
             io_processor_plugin=self.io_processor_plugin,
             renderer_num_workers=self.renderer_num_workers,
             sanitize_control_tokens=self.sanitize_control_tokens,
@@ -2112,11 +2149,13 @@ class EngineArgs:
             is_hy4_flash,
         )
 
+        api_server = getattr(usage_context, "name", None) == "OPENAI_API_SERVER"
         hybrid_serving = (
-            getattr(usage_context, "name", None) == "OPENAI_API_SERVER"
+            api_server
             and model_config.is_hybrid
             and model_config.runner_type == "generate"
         )
+        hy4_serving = api_server and is_hy4_flash(model_config)
         # The profile controls whether the 1Cat MTP defaults apply.
         revolta_profile_enabled = apply_revolta_profile(
             model_config,
@@ -2126,7 +2165,8 @@ class EngineArgs:
                 disable_custom_all_reduce=self.disable_custom_all_reduce
             ),
             speculative_method=(self.speculative_config or {}).get("method"),
-            hybrid_serving=hybrid_serving,
+            # Hy4 serving environment defaults use the serving-only path.
+            hybrid_serving=hybrid_serving or hy4_serving,
             allow_shared_expert_overlap=not (
                 self.enable_expert_parallel or self.enable_dbo
             ),
@@ -2136,7 +2176,8 @@ class EngineArgs:
         )
         qwen_qsa_profile = revolta_profile_enabled and not is_hy4_flash(model_config)
         revolta_hybrid_serving = qwen_qsa_profile and hybrid_serving
-        if revolta_hybrid_serving:
+        revolta_hy4_serving = revolta_profile_enabled and hy4_serving
+        if revolta_hybrid_serving or revolta_hy4_serving:
             if self.enable_prefix_caching is None:
                 self.enable_prefix_caching = True
             if self.max_num_seqs is None:
@@ -2145,7 +2186,7 @@ class EngineArgs:
                 self.max_num_batched_tokens is None
                 and self.enable_chunked_prefill is not False
             ):
-                self.max_num_batched_tokens = 8192
+                self.max_num_batched_tokens = 8192 if revolta_hybrid_serving else 2048
         self._set_default_chunked_prefill_and_prefix_caching_args(model_config)
         self._set_default_reasoning_config_args()
         sliding_window: int | None = None
@@ -2706,6 +2747,7 @@ class EngineArgs:
             optimization_level=self.optimization_level,
             performance_mode=self.performance_mode,
             revolta_hybrid_serving=revolta_hybrid_serving,
+            revolta_hy4_serving=revolta_hy4_serving,
             weight_transfer_config=self.weight_transfer_config,
             shutdown_timeout=self.shutdown_timeout,
             shutdown_reap_timeout=self.shutdown_reap_timeout,

@@ -60,3 +60,22 @@ def test_load_model_preserves_allocator_config(
     except RuntimeError as error:
         assert fail and str(error) == "loading failed"
     assert settings == [scoped, restored]
+
+
+def test_reload_weights_sets_current_config():
+    from types import SimpleNamespace
+
+    from vllm.config import VllmConfig, get_current_vllm_config
+
+    config = VllmConfig()
+    seen = []
+    worker = gpu_worker.Worker.__new__(gpu_worker.Worker)
+    worker.vllm_config = config
+    worker._ple_offload_enabled = False
+    worker.model_runner = SimpleNamespace(
+        reload_weights=lambda: seen.append(get_current_vllm_config())
+    )
+
+    worker.reload_weights()
+
+    assert seen == [config]

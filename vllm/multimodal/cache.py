@@ -33,6 +33,9 @@ from .inputs import (
 
 if TYPE_CHECKING:
     from vllm.config import ModelConfig, VllmConfig
+    from vllm.distributed.ec_transfer.ec_connector.utils import (
+        PlaceholderMetadataResolver,
+    )
 
     from .processing.processor import ResolvedPromptUpdate
 
@@ -681,6 +684,10 @@ class MultiModalReceiverCache(BaseMultiModalReceiverCache):
     - If the item is in the cache, replace the input with the cached item.
     - If the item is not in the cache, store that item (which includes tensor
       data) into the cache, and return the input.
+    - A request with a payload of only placeholder metadata (an EC consumer's
+      metadata-only item) bypasses the cache as a whole, as the sender cache
+      does for any request with embedding inputs: inserting its raw items here
+      alone would evict entries the sender still counts on.
     """
 
     def __init__(self, model_config: "ModelConfig") -> None:
@@ -692,6 +699,30 @@ class MultiModalReceiverCache(BaseMultiModalReceiverCache):
             mm_config.mm_processor_cache_gb,
             MultiModalKwargsItem,
         )
+        self._model_config = model_config
+        self._accepts_metadata_only = mm_config.allow_missing_mm_embeddings
+        self._metadata_resolver: PlaceholderMetadataResolver | None = None
+
+    @override
+    def get_and_update_features(
+        self,
+        mm_features: list["MultiModalFeatureSpec"],
+    ) -> list["MultiModalFeatureSpec"]:
+        if self._accepts_metadata_only and any(
+            feature.data is not None and not self._has_encoder_input(feature)
+            for feature in mm_features
+        ):
+            return mm_features
+        return super().get_and_update_features(mm_features)
+
+    def _has_encoder_input(self, feature: "MultiModalFeatureSpec") -> bool:
+        if self._metadata_resolver is None:
+            from vllm.distributed.ec_transfer.ec_connector.utils import (
+                PlaceholderMetadataResolver,
+            )
+
+            self._metadata_resolver = PlaceholderMetadataResolver(self._model_config)
+        return self._metadata_resolver.has_encoder_input(feature)
 
     @override
     def get_and_update_item(

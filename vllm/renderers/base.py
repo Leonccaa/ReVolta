@@ -9,11 +9,13 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import Executor, ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import copy
 from dataclasses import replace
 from functools import cached_property
 from threading import Lock
 from typing import TYPE_CHECKING, Any, Generic, overload
 
+import torch
 from typing_extensions import TypeVar
 
 from vllm.inputs import (
@@ -270,10 +272,15 @@ class BaseRenderer(ABC, Generic[_T]):
         )
         if mm_registry.supports_multimodal_inputs(config.model_config):
             mm_processor_cache = mm_registry.processor_cache_from_config(config)
+            processor_model_config = config.model_config
+            if config.is_cpu_encoder_only:
+                # Keep pixels in FP32 before the CPU tower consumes them.
+                processor_model_config = copy(processor_model_config)
+                processor_model_config.dtype = torch.float32
 
             with set_default_torch_num_threads():
                 self.mm_processor = mm_registry.create_processor(
-                    config.model_config,
+                    processor_model_config,
                     tokenizer=self.tokenizer,
                     cache=mm_processor_cache,
                 )
@@ -288,7 +295,7 @@ class BaseRenderer(ABC, Generic[_T]):
             if ro_cache is not None:
                 with set_default_torch_num_threads():
                     self._readonly_mm_processor = mm_registry.create_processor(
-                        config.model_config,
+                        processor_model_config,
                         tokenizer=self.tokenizer,
                         cache=ro_cache,
                     )
@@ -888,14 +895,13 @@ class BaseRenderer(ABC, Generic[_T]):
         model_config = self.model_config
 
         # NOTE: When users explicitly turn off BOTH prefix caching and input
-        # processing caching, no multimodal features or embeddings will be
-        # reused across requests, therefore identifying multimodal data items
-        # by their content is no longer necessary, and we create uuids with
-        # `<mm_req_id>-<modality>-<index>`, overriding even user-provided ones.
+        # processing caching and EC transfer is disabled, content hashes are
+        # unnecessary. Use request-local IDs, overriding user-provided UUIDs.
         if (
             model_config.multimodal_config
             and model_config.multimodal_config.mm_processor_cache_gb == 0
             and not self.config.cache_config.enable_prefix_caching
+            and self.config.ec_transfer_config is None
         ):
             mm_uuid_items = {
                 modality: [f"{mm_req_id}-{modality}-{i}" for i in range(data_count)]

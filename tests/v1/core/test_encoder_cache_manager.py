@@ -50,6 +50,7 @@ def test_basic_allocate_and_reuse():
     cache.free_encoder_input(req, 0)
 
     assert not cache.cached["imgA"]
+    assert cache.get_cached_num_encoder_embeds(req, 0) == 4
     assert "imgA" in cache.freeable
     assert cache.num_freeable_slots == 10
     assert cache.num_free_slots == 6
@@ -108,6 +109,7 @@ def test_eviction_when_cache_is_full():
 
     # 'x' should have been evicted.
     assert "x" not in manager.cached
+    assert manager.get_cached_num_encoder_embeds(req1, 0) is None
     assert "x" in manager.get_freed_mm_hashes()
 
 
@@ -157,6 +159,25 @@ def test_get_freed_mm_hashes_clears_freed_list():
     freed = manager.get_freed_mm_hashes()
     assert "a" in freed
     assert manager.get_freed_mm_hashes() == []
+
+
+def test_reallocated_hash_is_not_reported_as_freed():
+    manager = EncoderCacheManager(cache_size=8)
+    req_a = MockRequest("reqA", ["a"], [4])
+    req_b = MockRequest("reqB", ["b"], [4])
+    req_c = MockRequest("reqC", ["c"], [4])
+
+    manager.allocate(req_a, 0)
+    manager.allocate(req_b, 0)
+    manager.free(req_a)
+    manager.free(req_b)
+
+    assert manager.can_allocate(req_c, 0, int(1e9), 0)
+    manager.allocate(req_c, 0)
+    assert manager.can_allocate(req_a, 0, int(1e9), 0)
+    manager.allocate(req_a, 0)
+
+    assert manager.get_freed_mm_hashes() == ["b"]
 
 
 def test_schedule_request_multi_images_respect_space_limit():
@@ -276,6 +297,7 @@ def test_reset_clears_all_state():
     manager.reset()
 
     assert len(manager.cached) == 0
+    assert manager.get_cached_num_encoder_embeds(req3, 0) is None
     assert len(manager.freeable) == 0
     assert len(manager.freed) == 0
     assert manager.num_free_slots == 20

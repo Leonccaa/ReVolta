@@ -3,8 +3,9 @@
 """Process-wide defaults for the FP16 QSA SM70 TP4 serving profile.
 
 Imported before env_override imports torch, solely to remember environment
-provenance. Allocator policy stays in the launcher: model/TP information is not
-available here before CUDA initialization. Operator admission remains upstream.
+provenance. apply_revolta_allocator_default() sets the allocator later, once the
+KV connector is known and before workers start. Operator admission remains
+upstream.
 """
 
 import json
@@ -108,6 +109,18 @@ MTP_DSD_PLANAR_KV_WIDE_DEFAULTS = {"VLLM_V2_CUDAGRAPH_MEM_MIB": "800"}
 MTP_DSD_WIDE_MIN_K = 5
 PLANAR_KV_DTYPES = ("fp8_per_token_head", "int8")
 CUSTOM_AR_DEFAULTS = {"VLLM_SM70_CAR_VMM_SAFE": "1"}
+# Hy4 TP4 serving environment of the AWQ and NVFP4 acceptance runs, including
+# the release image values that Hy4 reads and whose unset default differs.
+# Applied to the OpenAI API server only, independent of the interconnect. The
+# allocator is set separately by apply_revolta_allocator_default() once the
+# KV connector is known.
+HY4_DEFAULTS = {
+    "VLLM_SM70_QUANT_BACKEND": "turbomind",
+    "VLLM_V2_CUDAGRAPH_MEM_MIB": "384",
+    # Without it the multiprocessing executor reduces Torch threads to 1.
+    "OMP_NUM_THREADS": "4",
+    "TOKENIZERS_PARALLELISM": "false",
+}
 
 # Config defaults have their own audit namespace; never add them to the W9
 # environment inventory or use environment provenance to resolve them.
@@ -147,6 +160,7 @@ AUDITED_NAMES = tuple(
         | set(CUSTOM_AR_DEFAULTS)
         | set(HYBRID_SERVING_DEFAULTS)
         | set(DFLASH_SERVING_DEFAULTS)
+        | set(HY4_DEFAULTS)
         | set(UPSTREAM_AND_DEPLOYMENT)
     )
 )
@@ -491,6 +505,17 @@ def apply_revolta_profile(
     if is_hy4_flash(model_config):
         # Hy4 uses the common all-reduce allocator, not the Qwen kernels,
         # speculation policy or measured graph sizes below.
+        if hybrid_serving:
+            hy4_defaults = dict(HY4_DEFAULTS)
+            # The backend overrides the format switch; an explicit switch wins.
+            switch = (
+                "VLLM_SM70_NVFP4_TURBOMIND"
+                if has_nvfp4_weights(model_config)
+                else "VLLM_SM70_AWQ_TURBOMIND"
+            )
+            if switch in os.environ:
+                del hy4_defaults["VLLM_SM70_QUANT_BACKEND"]
+            _apply_profile_defaults(hy4_defaults)
         if interconnect_mode != "no_p2p":
             _apply_profile_defaults(CUSTOM_AR_DEFAULTS)
         return True

@@ -301,6 +301,9 @@ def warmup_kernels(
     pair carries that route's exact parameters (T=1, top_p 0.95, target top_k)
     so its Top64 sort and greedy-draft rejection kernels compile at startup.
     """
+    if model_runner.is_encoder_only:
+        return
+
     num_spec_steps = model_runner.num_speculative_steps
     # Use 1 + num_spec_steps + 1 tokens so the prefill batch's per-request
     # query length exceeds decode_query_len (= 1 + num_spec_steps), preventing

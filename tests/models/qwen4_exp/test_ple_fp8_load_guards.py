@@ -36,6 +36,7 @@ def module(request, monkeypatch):
             setattr(layer, attr, getattr(module.ngram_embedding, attr))
         layer.weight = module.ngram_embedding.weight
         layer.weight_scale = module.ngram_embedding.weight_scale
+        layer._fp8 = True
         layer.ple_device_table = torch.full((1, 2), -1.0).to(torch.float8_e4m3fn)
         layer.ple_host_storage = torch.full((3, 2), -1.0).to(torch.float8_e4m3fn)
         layer._device_rows, layer._host_rows, layer._disk_rows = 1, 3, 0

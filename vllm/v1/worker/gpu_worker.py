@@ -190,7 +190,9 @@ class Worker(WorkerBase):
             )
         if envs.VLLM_PLE_DISK_OFFLOAD and not ple_offload_enabled(self.vllm_config):
             raise ValueError("VLLM_PLE_DISK_OFFLOAD requires VLLM_PLE_CPU_OFFLOAD=1")
-        self._ple_offload_enabled = self._has_ple_layers()
+        self._ple_offload_enabled = (
+            not vllm_config.is_encoder_only and self._has_ple_layers()
+        )
         if ple_offload_enabled(self.vllm_config):
             if self._ple_offload_enabled:
                 self._validate_ple_offload_config()
@@ -545,7 +547,9 @@ class Worker(WorkerBase):
             raise NotImplementedError(
                 "Weight reload is not supported with PLE CPU offload"
             )
-        self.model_runner.reload_weights(*args, **kwargs)
+        # The weight loader reads the current config, as in load_model().
+        with set_current_vllm_config(self.vllm_config):
+            self.model_runner.reload_weights(*args, **kwargs)
 
     def _warmup_profile_communicators(self) -> None:
         """Create c10d TP/DCP NCCL communicators before profiling peaks.
@@ -890,7 +894,9 @@ class Worker(WorkerBase):
         # Warmup and tune the kernels used during model execution before
         # cuda graph capture.
         kernel_warmup(self)
-        if hasattr(self.model_runner, "_warmup_sm70_aux_kernels"):
+        if not self.vllm_config.is_encoder_only and hasattr(
+            self.model_runner, "_warmup_sm70_aux_kernels"
+        ):
             self.model_runner._warmup_sm70_aux_kernels()
 
         if self.use_v2_model_runner:

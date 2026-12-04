@@ -583,7 +583,9 @@ async def test_native_renderer_in_chat_completions(checkpoint_dir, native_tokeni
     model_config.tokenizer = str(checkpoint_dir)
     model_config.tokenizer_mode = "qwen4"
     model_config.trust_remote_code = True
-    renderer = renderer_from_config(MockVllmConfig(model_config, MockParallelConfig()))
+    renderer = renderer_from_config(
+        MockVllmConfig(model_config, MockParallelConfig())  # type: ignore[arg-type]
+    )
     assert isinstance(renderer, Qwen4Renderer)
 
     engine = MagicMock(spec=AsyncLLM)

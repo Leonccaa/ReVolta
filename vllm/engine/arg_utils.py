@@ -1903,11 +1903,9 @@ class EngineArgs:
             if dflash2_k7:
                 from vllm.revolta_profile import _has_qwen4_35b_gdn_shape
 
-                # Qwen4-35B-A3B NVFP4 on four PCIe V100s, thinking coding
-                # requests: 7 drafts at one request (284 tokens per second
-                # against 245 with 3); 3 from 2 requests up (667/685/645/684
-                # at 6/8/12/16 requests against 586/612/598/632 with 1). Without
-                # thinking, 1 draft is faster from 3 requests up.
+                # Measured fastest for thinking requests on Qwen4-35B-A3B
+                # (four PCIe V100s); without thinking, 1 draft is faster from
+                # 3 requests up.
                 defaults[schedule_key] = (
                     [(1, 1, 7), (2, 16, 3)]
                     if _has_qwen4_35b_gdn_shape(target_model_config)

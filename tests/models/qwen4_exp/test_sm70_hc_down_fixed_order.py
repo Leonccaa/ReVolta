@@ -275,8 +275,7 @@ def test_unsupported_shape_falls_back(env):
     assert env.calls == []
 
 
-@pytest.mark.parametrize("rows", [128, 1536, 8192])
-def test_qwen4_hc4_local_up_gate_cuda(rows):
+def test_qwen4_hc4_local_up_gate_cuda():
     from vllm.platforms import current_platform
 
     if not (
@@ -285,18 +284,20 @@ def test_qwen4_hc4_local_up_gate_cuda(rows):
         and hasattr(torch.ops._C, "sm70_hc_prefill_up_gate_mix_out")
     ):
         pytest.skip("Requires the SM70 HC up and gate mix operator")
+    # The call site takes this kernel from 1536 rows; every width runs the
+    # same path, and this one also checks graph replay.
+    rows = 1536
     x = torch.randn(rows, 8192, device="cuda", dtype=torch.float16) * 0.5
     lora = torch.randn(rows, 256, device="cuda", dtype=torch.float16) * 0.1
     up = torch.randn(8192, 256, device="cuda", dtype=torch.float16) * 0.1
     out = x.new_empty((rows, 2048))
     op = torch.ops._C.sm70_hc_prefill_up_gate_mix_out
     op(out, x, lora, up)
-    if rows == 1536:
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            op(out, x, lora, up)
-        lora.mul_(2)
-        graph.replay()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        op(out, x, lora, up)
+    lora.mul_(2)
+    graph.replay()
 
     gate = torch.nn.functional.linear(lora.float(), up.float()).half().float()
     expected = (gate.sigmoid() * x.float()).view(rows, 4, 2048).mean(dim=1)

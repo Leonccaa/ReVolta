@@ -2831,7 +2831,10 @@ def _qsa_xqa_page4_shape_supported(
         == query_positions.device
         == sequence_lengths.device
         and q.ndim == 3
-        and q.shape[1:] == (6, 256)
+        and (
+            q.shape[1:] == (6, 256)
+            or (q.shape[1:] == (4, 256) and k_cache.dtype == torch.float16)
+        )
         and q.stride(2) == 1
         and k_cache.ndim == 4
         and v_cache.shape == k_cache.shape
@@ -2875,8 +2878,13 @@ def _use_sm70_qsa_xqa_page4(
         _SM70_QSA_XQA_PAGE4
         and current_platform.is_device_capability(70)
         and (
-            q.shape[0] >= _SM70_QSA_XQA_PAGE4_MIN_ROWS
-            or (k_cache.dtype == torch.uint8 and q.shape[0] > 16)
+            # H4 decode and verification, independent of the H6 prefill tuning.
+            1 <= q.shape[0] <= 16
+            if q.shape[1] == 4
+            else (
+                q.shape[0] >= _SM70_QSA_XQA_PAGE4_MIN_ROWS
+                or (k_cache.dtype == torch.uint8 and q.shape[0] > 16)
+            )
         )
         and _qsa_xqa_page4_shape_supported(
             q,
@@ -3170,7 +3178,8 @@ def _qsa_grouped_page4_plan(
         physical_page_stride,
         k_cache.shape[0],
     )
-    if _SM70_QSA_GROUPED_PAD_FIX:
+    if _SM70_QSA_GROUPED_PAD_FIX and q.shape[1] != 4:
+        # H4 clears masked K/V rows in the grouped kernel.
         # W12: the planner pads each category to a multiple of 8 with
         # (physical microblock 0 = null block, mask 0) and counts the
         # padding in seq_len. The forward loads page 0's K/V for those
@@ -3464,9 +3473,12 @@ def _qsa_sparse_paged_attention_sm70_xqa_page4_batch(
         k_cache.stride(0) // (4 * q.shape[2]),
     )
     # Generic E4M3 G6 XQA supports P256 for virtual page4 caches. Its P1024
-    # specialization is restricted to the page1568 layout.
+    # specialization is restricted to the page1568 layout. Use P256 for H4
+    # decode as well to expose more context partitions in small batches.
     partition_size = (
-        256 if kv_cache_dtype == "fp8_e4m3" else _SM70_QSA_XQA_PAGE4_PARTITION
+        256
+        if kv_cache_dtype == "fp8_e4m3" or q.shape[1] == 4
+        else _SM70_QSA_XQA_PAGE4_PARTITION
     )
     num_partitions = math.ceil(logical_indices.shape[1] / partition_size)
     partial_dtype = torch.float32 if kv_cache_dtype == "fp8_e4m3" else torch.float16
@@ -3549,7 +3561,12 @@ def _qsa_sparse_paged_attention_sm70_xqa_page4(
     ):
         # Scalar XQA only accepts one row. Triton reads the retained indices.
         return None
-    if grouped_enabled and not reuses_selection:
+    h4_draft_decode = (
+        q.shape[1] == 4
+        and is_forward_context_available()
+        and get_forward_context().additional_kwargs.get("sm70_qsa_draft_decode")
+    )
+    if grouped_enabled and not reuses_selection and not h4_draft_decode:
         grouped_rows = (
             q.shape[0] // _SM70_QSA_GROUPED_PAGE4_QUERIES
         ) * _SM70_QSA_GROUPED_PAGE4_QUERIES

@@ -195,6 +195,35 @@ def test_qsa_xqa_page4_route_uses_configured_boundary(monkeypatch):
     assert not qsa_ops._use_sm70_qsa_xqa_page4(query, *args)
 
 
+@pytest.mark.parametrize("rows", [1, 4, 8, 16])
+def test_qsa_h4_fp16_xqa_admits_decode_rows(monkeypatch, rows):
+    query = torch.empty(rows, 4, 256, dtype=torch.float16)
+    key_cache = torch.empty(2, 400, 1, 256, dtype=torch.float16)
+    indices = torch.empty(rows, 2051, dtype=torch.int32)
+    page_table = torch.empty(1, 2, dtype=torch.int32)
+    requests = torch.zeros(rows, dtype=torch.int32)
+    positions = torch.arange(rows, dtype=torch.int64)
+    lengths = torch.full((1,), rows, dtype=torch.int32)
+    monkeypatch.setattr(qsa_ops, "_SM70_QSA_XQA_PAGE4", True)
+    monkeypatch.setattr(qsa_ops, "_SM70_QSA_XQA_PAGE4_MIN_ROWS", 64)
+    monkeypatch.setattr(
+        qsa_ops.current_platform, "is_device_capability", lambda _: True
+    )
+    args = (
+        query,
+        key_cache,
+        key_cache,
+        indices,
+        page_table,
+        requests,
+        positions,
+        lengths,
+    )
+    assert qsa_ops._use_sm70_qsa_xqa_page4(*args)
+    monkeypatch.setattr(qsa_ops, "_SM70_QSA_XQA_PAGE4", False)
+    assert not qsa_ops._use_sm70_qsa_xqa_page4(*args)
+
+
 def test_qsa_grouped_page4_modern_abi_forwards_quantized_kv_metadata():
     calls = []
 
@@ -288,15 +317,32 @@ def test_qsa_e4m3_page4_routes_large_mixed_batch_below_prefill_boundary(
 
 
 @pytest.mark.parametrize(
-    ("rows", "kv_cache_dtype"),
-    [(49, "fp8_e4m3"), (65, "auto")],
+    ("rows", "heads", "kv_cache_dtype", "draft", "grouped_rows"),
+    [
+        (49, 6, "fp8_e4m3", False, 48),
+        (65, 6, "auto", False, 64),
+        (4, 4, "auto", False, 0),
+        (8, 4, "auto", False, 8),
+        (10, 4, "auto", False, 8),
+        (16, 4, "auto", False, 16),
+        (8, 4, "auto", True, 0),
+    ],
 )
-def test_qsa_xqa_page4_splits_non_grouped_large_batch(
+def test_qsa_xqa_page4_splits_non_grouped_batch(
     monkeypatch,
     rows,
+    heads,
     kv_cache_dtype,
+    draft,
+    grouped_rows,
 ):
-    query = torch.empty(rows, 6, 256, dtype=torch.float16)
+    query = torch.empty(rows, heads, 256, dtype=torch.float16)
+    monkeypatch.setattr(qsa_ops, "is_forward_context_available", lambda: draft)
+    monkeypatch.setattr(
+        qsa_ops,
+        "get_forward_context",
+        lambda: SimpleNamespace(additional_kwargs={"sm70_qsa_draft_decode": True}),
+    )
     flash_cuda = SimpleNamespace(
         decode_paged_xqa_fwd=object(),
         grouped_sparse_page4_abi_version=lambda: 2,
@@ -399,17 +445,10 @@ def test_qsa_xqa_page4_splits_non_grouped_large_batch(
     )
 
     assert result is out
-    grouped_rows = rows // 8 * 8
     assert calls == [
-        (
-            "grouped",
-            grouped_rows,
-            grouped_rows,
-            grouped_rows,
-            grouped_rows,
-            grouped_rows,
-        ),
-        ("xqa", *(rows - grouped_rows,) * 5),
+        (route, *(count,) * 5)
+        for route, count in (("grouped", grouped_rows), ("xqa", rows - grouped_rows))
+        if count
     ]
 
 

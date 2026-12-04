@@ -13,6 +13,7 @@
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
+#include "fused_mha.h"
 #include "fused_mma.h"
 
 namespace {
@@ -592,3 +593,29 @@ void launch_flash_attention_decode_xqa_split_reduce(
 }  // namespace
 
 #include "int8_page4.cuh"
+
+void launch_grouped_sparse_fp16_page4_h4(
+    const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+    at::Tensor& out, const at::Tensor& table, const at::Tensor& masks,
+    const at::Tensor& lengths, at::Tensor& lse, float softmax_scale) {
+  constexpr int kQueries = 8;
+  constexpr int kHeads = 4;
+  using Traits = GroupedVerifyTraits<kQueries, kHeads>;
+  constexpr size_t bytes = sizeof(GroupedVerifySmem<Traits::kRows>);
+  static_assert(bytes <= 64 * 1024);
+  auto kernel = int8_page4::flash_attention_grouped_verify_e5m2_partial_kernel<
+      kQueries, false, 4, false, false, false, int8_kv::KV_CACHE_DTYPE_FP16,
+      true, __half, false, false, false, kHeads>;
+  C10_CUDA_CHECK(cudaFuncSetAttribute(
+      kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+  const int groups = q.size(0) / kQueries;
+  kernel<<<dim3(1, 1, groups), kGroupedVerifyThreads, bytes,
+           at::cuda::getCurrentCUDAStream().stream()>>>(
+      reinterpret_cast<const __half*>(q.data_ptr()), k.data_ptr(), v.data_ptr(),
+      table.data_ptr<int>(), lengths.data_ptr<int>(),
+      reinterpret_cast<__half*>(out.data_ptr()), lse.data_ptr<float>(),
+      kQueries, table.size(1), 4, k.stride(0), k.stride(1), k.stride(2),
+      v.stride(0), v.stride(1), v.stride(2), softmax_scale, 1.0f,
+      masks.data_ptr<uint32_t>(), groups);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}

@@ -81,6 +81,11 @@ at::Tensor flash_attention_grouped_sparse_page4(
     const float softmax_scale, const std::string& kv_cache_dtype,
     const float k_scale, const float v_scale);
 
+void launch_grouped_sparse_fp16_page4_h4(
+    const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+    at::Tensor& out, const at::Tensor& table, const at::Tensor& masks,
+    const at::Tensor& lengths, at::Tensor& lse, float softmax_scale);
+
 at::Tensor flash_attention_grouped_sparse_page4_plan(
     const at::Tensor& logical_indices, const at::Tensor& block_table,
     const at::Tensor& token_to_req, const at::Tensor& query_positions,

@@ -14,6 +14,7 @@ from tests.entrypoints.openai.chat_completion.test_output_correctness import (
 )
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.engine.protocol import RequestResponseMetadata
+from vllm.entrypoints.openai.responses.context import ParsableContext
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.parser.parser_manager import ParserManager
 from vllm.reasoning import ReasoningParserManager
@@ -375,6 +376,63 @@ def test_qwen_responses_full_response_follows_reasoning_closed_in_prompt():
 
     assert kinds("q<think></think>") == ["message"]
     assert kinds("q<think>") == ["reasoning"]
+
+
+def test_qwen_responses_tool_loop_uses_current_prompt_token_ids():
+    tokenizer = _byte_tokenizer()
+    context = ParsableContext(
+        response_messages=[],
+        tokenizer=tokenizer,
+        reasoning_parser_cls=ReasoningParserManager.get_reasoning_parser("qwen3"),
+        request=ResponsesRequest(input="hi"),
+        available_tools=None,
+        tool_parser_cls=None,
+        chat_template=None,
+        chat_template_content_format="auto",
+    )
+
+    for prompt, kind in [("q<think>", "reasoning"), ("q<think></think>", "message")]:
+        output = _output("Yes.", tokenizer.encode("Yes."), "stop")
+        output.prompt_token_ids = tokenizer.encode(prompt)
+        context.append_output(output)
+        assert context.parser.response_messages[-1].type == kind
+
+
+def test_qwen4_responses_tool_loop_uses_current_content_token_ids():
+    tokenizer = _byte_tokenizer()
+    request = ResponsesRequest(
+        input="hi",
+        tools=[{"type": "function", "name": "f", "parameters": {}}],
+        tool_choice="auto",
+    )
+    request.spaces_between_special_tokens = False
+    context = ParsableContext(
+        response_messages=[],
+        tokenizer=tokenizer,
+        reasoning_parser_cls=ReasoningParserManager.get_reasoning_parser("qwen4"),
+        request=request,
+        available_tools=None,
+        tool_parser_cls=ToolParserManager.get_tool_parser("qwen4"),
+        chat_template=None,
+        chat_template_content_format="auto",
+    )
+    call = "<tool_call>\n<function=f>\n</function>\n</tool_call>"
+
+    control_ids = tokenizer.encode(call)
+    literal_ids = [i for char in call for i in tokenizer.encode(char)]
+    for call_ids in (control_ids, literal_ids):
+        ids = tokenizer.encode("plan</think>") + call_ids
+        output = _output(tokenizer.decode(ids), ids, "stop")
+        output.prompt_token_ids = tokenizer.encode("q<think>")
+        context.append_output(output)
+
+    reasoning, tool, next_reasoning, message = context.parser.response_messages
+    assert reasoning.type == next_reasoning.type == "reasoning"
+    assert tool.type == "function_call"
+    assert tool.name == "f"
+    assert message.type == "message"
+    assert message.content[0].type == "output_text"
+    assert message.content[0].text == call
 
 
 def test_qwen4_full_response_ignores_a_closer_hidden_by_stop():

@@ -326,7 +326,7 @@ class ParsableContext(ConversationContext):
             self.kv_transfer_params = output.kv_transfer_params
         if output.ec_transfer_params is not None:
             self.ec_transfer_params = output.ec_transfer_params
-        self.parser.process(output.outputs[0])
+        self.parser.process(output.outputs[0], output.prompt_token_ids)
         output_token_ids = output.outputs[0].token_ids or []
         self._accumulated_token_ids.extend(output_token_ids)
 

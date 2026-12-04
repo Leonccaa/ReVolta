@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import logging
+from collections.abc import Sequence
 from typing import Any
 
 from openai.types.responses import ResponseFunctionToolCall, ResponseOutputItem
@@ -60,20 +61,23 @@ class ResponsesParser:
                 chat_template_content_format=chat_template_content_format,
             ),
         )
-        self.tool_parser_instance = None
-        if tool_parser_cls is not None:
-            self.tool_parser_instance = tool_parser_cls(tokenizer, request.tools)
+        self.tool_parser_cls = tool_parser_cls
 
         # Store the last finish_reason to determine response status
         self.finish_reason: str | None = None
 
-    def process(self, output: CompletionOutput) -> "ResponsesParser":
+    def process(
+        self, output: CompletionOutput, prompt_token_ids: Sequence[int] | None
+    ) -> "ResponsesParser":
         # Store the finish_reason from the output
         self.finish_reason = output.finish_reason
 
         reasoning, content = (
             self.reasoning_parser_instance.extract_reasoning_with_token_ids(
-                output.text, output.token_ids, request=self.request
+                output.text,
+                output.token_ids,
+                request=self.request,
+                prompt_token_ids=prompt_token_ids,
             )
         )
         if reasoning:
@@ -92,13 +96,22 @@ class ResponsesParser:
             )
 
         function_calls: list[ResponseFunctionToolCall] = []
-        if self.tool_parser_instance is not None:
-            tool_call_info = self.tool_parser_instance.extract_tool_calls(
+        if self.tool_parser_cls is not None:
+            # Tool parsers can retain token offsets within a completion.
+            tool_parser = self.tool_parser_cls(self.tokenizer, self.request.tools)
+            content_token_ids = (
+                output.token_ids
+                if content == output.text
+                else self.reasoning_parser_instance.extract_content_ids(
+                    list(output.token_ids)
+                )
+            )
+            tool_call_info = tool_parser.extract_tool_calls_with_token_ids(
                 content if content is not None else "",
+                content_token_ids,
                 request=self.request,  # type: ignore
             )
             if tool_call_info is not None and tool_call_info.tools_called:
-                # extract_tool_calls() returns a list of tool calls.
                 function_calls.extend(
                     ResponseFunctionToolCall(
                         id=f"fc_{random_uuid()}",

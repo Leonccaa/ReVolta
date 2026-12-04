@@ -177,8 +177,7 @@ def test_loaded_experts_admission(clamp, corrected, expected):
         (8, True, None, True, True, True),
         (12, False, False, True, True, True),
         (40, True, None, True, True, True),
-        (41, True, None, True, True, False),
-        (64, True, None, True, True, False),
+        (65, True, None, True, True, False),
         (4, False, True, True, True, False),
         (4, False, None, True, True, False),
         (4, True, None, False, True, False),
@@ -472,7 +471,7 @@ def test_qwen4_fp8_stage_order_and_workspace(monkeypatch, fp8_block, rows):
     [
         (4, CUDAGraphMode.FULL, True, None, True),
         (16, CUDAGraphMode.NONE, False, False, True),
-        (17, CUDAGraphMode.NONE, False, False, False),
+        (65, CUDAGraphMode.NONE, False, False, False),
         (4, CUDAGraphMode.NONE, False, True, False),
         (4, CUDAGraphMode.PIECEWISE, False, False, False),
     ],
@@ -526,3 +525,45 @@ def test_qwen4_fp8_rejects_clamp_and_corrected_router(fp8_block):
     layer.swiglu_limit = None
     layer.runner.router = SimpleNamespace(e_score_correction_bias=torch.ones(256))
     assert moe._fp8_runner(fp8_block) is None
+
+
+@pytest.mark.parametrize("rows", [17, 24, 32, 48, 64])
+@pytest.mark.parametrize("fp8", [False, True])
+def test_qwen4_chunked_decode_dispatch(monkeypatch, fp8_block, rows, fp8):
+    runner = fp8_block.experts.runner
+    ctx = SimpleNamespace(
+        no_compile_layers={"mlp": fp8_block},
+        cudagraph_runtime_mode=CUDAGraphMode.FULL,
+        is_uniform_decode=True,
+        additional_kwargs={},
+    )
+    monkeypatch.setattr(moe, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(moe, "get_layer_from_name", lambda _: None)
+    monkeypatch.setattr(moe, "_enabled", lambda: not fp8)
+    monkeypatch.setattr(moe, "_fp8_enabled", lambda: fp8)
+    monkeypatch.setattr(moe, "_loaded_experts", lambda _: object())
+    calls = []
+
+    def run(x, block, *args):
+        out = args[-1] if args and isinstance(args[-1], torch.Tensor) else None
+        calls.append(x.shape[0])
+        if out is None:
+            return x + 1
+        out.copy_(x + 1)
+        return out
+
+    monkeypatch.setattr(moe, "_local_output", run)
+    monkeypatch.setattr(moe, "_fp8_local_output", run)
+    reductions = []
+
+    def reduce(x, _):
+        reductions.append(1)
+        return x
+
+    monkeypatch.setattr(runner, "_maybe_reduce_final_output", reduce)
+    x = torch.arange(rows * 2048, dtype=torch.float32).reshape(rows, 2048).half()
+    result = moe._forward(x, "mlp")
+    assert torch.equal(result, x + 1)
+    limit = 16 if fp8 else 40
+    assert calls == [min(limit, rows - i) for i in range(0, rows, limit)]
+    assert reductions == [1]

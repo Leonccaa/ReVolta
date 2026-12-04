@@ -49,6 +49,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 MAX_ROWS = 40
 FP8_MAX_ROWS = 16
+DECODE_MAX_ROWS = 64
 
 
 def is_candidate(block: "Qwen4ExpSparseMoeBlock", config: "VllmConfig") -> bool:
@@ -336,7 +337,10 @@ def _project(
 
 
 def _local_output(
-    x: torch.Tensor, block: "Qwen4ExpSparseMoeBlock", experts: Nvfp4SkinnySm70Experts
+    x: torch.Tensor,
+    block: "Qwen4ExpSparseMoeBlock",
+    experts: Nvfp4SkinnySm70Experts,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     rows = x.shape[0]
     shared = block.shared_expert
@@ -371,7 +375,8 @@ def _local_output(
         skinny_w1_splitk(rows, 2048),
         experts._scale_mode,
     )
-    out = torch.empty_like(x)
+    if out is None:
+        out = torch.empty_like(x)
     torch.ops._C.skinny_moe_qpn_w2_reduce_shared_sm70(
         out,
         inter,
@@ -391,7 +396,9 @@ def _local_output(
     return out
 
 
-def _fp8_local_output(x: torch.Tensor, block: "Qwen4ExpSparseMoeBlock") -> torch.Tensor:
+def _fp8_local_output(
+    x: torch.Tensor, block: "Qwen4ExpSparseMoeBlock", out: torch.Tensor | None = None
+) -> torch.Tensor:
     layer = block.experts
     shared = block.shared_expert
     assert shared is not None
@@ -420,7 +427,8 @@ def _fp8_local_output(x: torch.Tensor, block: "Qwen4ExpSparseMoeBlock") -> torch
         layer.w13_strided_ptrs_s,
         layer.sm70_fp8_moe_batched_w13_per_expert_dispatch,
     )
-    out = torch.empty_like(x)
+    if out is None:
+        out = torch.empty_like(x)
     torch.ops._C.fp8_moe_w2_batch_reduce_shared_sm70_out(
         out,
         inter,
@@ -441,7 +449,7 @@ def _decode_batch(x: torch.Tensor) -> bool:
     ctx = get_forward_context()
     return (
         x.ndim == 2
-        and 1 <= x.shape[0] <= MAX_ROWS
+        and 1 <= x.shape[0] <= DECODE_MAX_ROWS
         and x.shape[1] == 2048
         and x.dtype == torch.float16
         and x.is_contiguous()
@@ -499,21 +507,39 @@ def _forward(x: torch.Tensor, name: str, reduce_results: bool = True) -> torch.T
             assert isinstance(runner, MoERunner)
             # Consume the same cold-start layer slot as ordinary moe_forward_shared.
             get_layer_from_name(_resolve_layer_name(runner._encode_layer_name()))
-            out = _local_output(x, block, experts)
+            if x.shape[0] <= MAX_ROWS:
+                out = _local_output(x, block, experts)
+            else:
+                out = torch.empty_like(x)
+                for start in range(0, x.shape[0], MAX_ROWS):
+                    _local_output(
+                        x[start : start + MAX_ROWS],
+                        block,
+                        experts,
+                        out[start : start + MAX_ROWS],
+                    )
             logger.info_once("SM70 Qwen4 NVFP4 Skinny block-level MoE decode enabled.")
             return (
                 runner._maybe_reduce_final_output(out, 2048) if reduce_results else out
             )
     if (
         decode
-        and x.shape[0] <= FP8_MAX_ROWS
         and _fp8_enabled()
         and ctx.cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE
     ):
         fp8_runner = _fp8_runner(block)
         if fp8_runner is not None:
             get_layer_from_name(_resolve_layer_name(fp8_runner._encode_layer_name()))
-            out = _fp8_local_output(x, block)
+            if x.shape[0] <= FP8_MAX_ROWS:
+                out = _fp8_local_output(x, block)
+            else:
+                out = torch.empty_like(x)
+                for start in range(0, x.shape[0], FP8_MAX_ROWS):
+                    _fp8_local_output(
+                        x[start : start + FP8_MAX_ROWS],
+                        block,
+                        out[start : start + FP8_MAX_ROWS],
+                    )
             logger.info_once("SM70 Qwen4 FP8 TurboMind block-level MoE decode enabled.")
             if not reduce_results:
                 return out

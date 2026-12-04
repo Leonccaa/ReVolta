@@ -290,7 +290,7 @@ def test_qwen4_fp8_prefill_uses_indexed_w13_and_matching_w2_routes(
         unpermute.assert_called_once()
 
 
-def test_qwen4_35b_fp8_fused_decode_matches_turbomind():
+def test_qwen4_35b_fp8_fused_decode_matches_turbomind(monkeypatch):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0):
         pytest.skip("SM70 CUDA required")
 
@@ -422,3 +422,95 @@ def test_qwen4_35b_fp8_fused_decode_matches_turbomind():
         torch.testing.assert_close(
             actual[:m], expected[:m] + shared, rtol=2e-3, atol=2e-3
         )
+
+    from types import SimpleNamespace
+
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.models.qwen4_exp.nvidia import sm70_moe_decode as block_moe
+    from vllm.v1.worker.workspace import WorkspaceManager
+
+    manager = WorkspaceManager(torch.device("cuda"))
+    monkeypatch.setattr(block_moe, "current_workspace_manager", lambda: manager)
+    block_moe._fp8_workspace(16)
+    manager.lock()
+    router_w = x.new_zeros((experts, hidden))
+    router_w[:, 0] = torch.arange(experts, device=x.device) / 32
+    up_w = x.new_empty((2 * inter, hidden)).normal_(std=0.03)
+    runner = block_moe.MoERunner.__new__(block_moe.MoERunner)
+    torch.nn.Module.__init__(runner)
+    runner._encode_layer_name = lambda: "mlp"
+    block = SimpleNamespace(
+        experts=SimpleNamespace(
+            runner=runner,
+            w13_strided_ptrs_w=ptr13[0],
+            w13_strided_ptrs_s=ptr13[1],
+            sm70_fp8_moe_batched_w13_per_expert_dispatch=False,
+            w2_tm_weight=w2,
+            w2_tm_scales=s2,
+        ),
+        gate=SimpleNamespace(weight=router_w),
+        shared_expert_gate=SimpleNamespace(weight=shared_gate),
+        shared_expert=SimpleNamespace(
+            gate_up_proj=SimpleNamespace(weight=up_w),
+            down_proj=SimpleNamespace(weight=shared_down),
+        ),
+        _sm70_moe_shared_up=None,
+    )
+    block_moe._packed_shared_up(block, block.shared_expert)
+    monkeypatch.setattr(block_moe, "_enabled", lambda: False)
+    monkeypatch.setattr(block_moe, "_fp8_enabled", lambda: True)
+    monkeypatch.setattr(block_moe, "_fp8_runner", lambda _: runner)
+    monkeypatch.setattr(block_moe, "get_layer_from_name", lambda _: None)
+    monkeypatch.setattr(
+        block_moe,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            no_compile_layers={"mlp": block},
+            cudagraph_runtime_mode=CUDAGraphMode.FULL,
+            is_uniform_decode=True,
+            additional_kwargs={},
+        ),
+    )
+    for m in (17, 24, 32, 48, 64):
+        mx = x.new_empty((m, hidden)).normal_(std=0.1)
+        mx[:, 0] = torch.where(torch.arange(m, device=x.device) % 2 == 0, 1, -1)
+        logits = F.linear(mx, router_w)
+        selected, selected_ids = logits.float().topk(top_k, dim=1)
+        selected_weights = selected.softmax(dim=1)
+        selected_ids = selected_ids.int()
+        offsets_m = torch.empty_like(offsets)
+        indices_m = torch.empty(m * top_k, device="cuda", dtype=torch.int32)
+        inverse_m = torch.empty_like(selected_ids)
+        gathered_m = mx.new_empty((m * top_k, hidden))
+        ops.qwen38_moe_permute_dense_sm70_out(
+            mx, selected_ids, gathered_m, offsets_m, indices_m, inverse_m
+        )
+        gate_up_m = mx.new_empty((m * top_k, 2 * inter))
+        inter_m = mx.new_empty((m * top_k, inter))
+        sorted_m = mx.new_empty((m * top_k, hidden))
+        expected_m = torch.empty_like(mx)
+        sm70_ops.fp8_moe_gemm_sm70_out(
+            gate_up_m,
+            gathered_m,
+            offsets_m,
+            *ptr13,
+            experts,
+            hidden,
+            2 * inter,
+            128,
+            False,
+        )
+        sm70_ops.silu_and_mul_interleaved(inter_m, gate_up_m)
+        sm70_ops.fp8_moe_gemm_sm70_out(
+            sorted_m, inter_m, offsets_m, *ptr2, experts, inter, hidden, 128, False
+        )
+        torch.ops._moe_C.moe_unpermute(
+            sorted_m, selected_weights, inverse_m, None, top_k, expected_m
+        )
+        gate, up = F.linear(mx, up_w).chunk(2, dim=-1)
+        expected_m += (
+            F.linear(F.silu(gate) * up, shared_down)
+            * F.linear(mx, shared_gate).sigmoid()
+        )
+        actual_m = block_moe._forward(mx, "mlp", reduce_results=False)
+        torch.testing.assert_close(actual_m, expected_m, rtol=2e-3, atol=2e-3)

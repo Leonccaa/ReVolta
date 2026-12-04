@@ -33,7 +33,8 @@ def fp32_reductions():
 
 
 @torch.inference_mode()
-def test_qwen4_block_matches_stepwise_skinny(monkeypatch, fp32_reductions):
+@pytest.mark.parametrize("rows", [4, 16, 17, 24, 32, 48, 64])
+def test_qwen4_block_matches_stepwise_skinny(monkeypatch, fp32_reductions, rows):
     assert moe._enabled()
     device = torch.device("cuda")
     manager = WorkspaceManager(device)
@@ -96,19 +97,33 @@ def test_qwen4_block_matches_stepwise_skinny(monkeypatch, fp32_reductions):
         shared_output = F.linear(F.silu(gate) * up, down_w)
         return routed + shared_output * F.linear(x, gate_w).sigmoid()
 
-    for rows in (4, 16):
-        x = fp16((rows, 2048), 0.5)
-        expected = ordinary_skinny(x)
-        actual = moe._local_output(x, block, experts)
-        torch.testing.assert_close(actual, expected, atol=2e-3, rtol=1e-2)
-        if rows == 4:
-            padded = moe._local_output(torch.cat((x, x[:1])), block, experts)
-            # Five rows select the original W13 epilogue with the same split-K.
-            torch.testing.assert_close(actual, padded[:rows], atol=0, rtol=0)
-        graph = torch.cuda.CUDAGraph()
-        torch.accelerator.synchronize()
-        with torch.cuda.graph(graph):
-            captured = moe._local_output(x, block, experts)
-        x.mul_(0.875)
-        graph.replay()
-        torch.testing.assert_close(captured, ordinary_skinny(x), atol=2e-3, rtol=1e-2)
+    runner = moe.MoERunner.__new__(moe.MoERunner)
+    torch.nn.Module.__init__(runner)
+    runner._encode_layer_name = lambda: "mlp"
+    block.experts.runner = runner
+    monkeypatch.setattr(moe, "_loaded_experts", lambda _: experts)
+    monkeypatch.setattr(moe, "get_layer_from_name", lambda _: None)
+    monkeypatch.setattr(
+        moe,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            no_compile_layers={"mlp": block},
+            is_uniform_decode=True,
+            additional_kwargs={},
+        ),
+    )
+    x = fp16((rows, 2048), 0.5)
+    expected = ordinary_skinny(x)
+    actual = moe._forward(x, "mlp", reduce_results=False)
+    torch.testing.assert_close(actual, expected, atol=2e-3, rtol=1e-2)
+    if rows == 4:
+        padded = moe._local_output(torch.cat((x, x[:1])), block, experts)
+        # Five rows select the original W13 epilogue with the same split-K.
+        torch.testing.assert_close(actual, padded[:rows], atol=0, rtol=0)
+    graph = torch.cuda.CUDAGraph()
+    torch.accelerator.synchronize()
+    with torch.cuda.graph(graph):
+        captured = moe._forward(x, "mlp", reduce_results=False)
+    x.mul_(0.875)
+    graph.replay()
+    torch.testing.assert_close(captured, ordinary_skinny(x), atol=2e-3, rtol=1e-2)

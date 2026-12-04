@@ -1776,21 +1776,35 @@ def test_engineargs_int8_qsa_reader_profile(
 
 
 @pytest.mark.parametrize(
-    ("quantization", "enabled", "explicit", "expected"),
+    ("quantization", "enabled", "explicit", "backend", "expected"),
     [
-        ("modelopt_fp4", True, None, {"value": False, "source": "profile"}),
-        ("modelopt_fp4", True, True, {"value": True, "source": "explicit"}),
-        ("modelopt_fp4", False, None, {"value": True, "source": "upstream_default"}),
-        ("awq", True, None, {"value": True, "source": "upstream_default"}),
+        ("modelopt_fp4", True, None, "auto", {"value": False, "source": "profile"}),
+        ("modelopt_fp4", True, True, "auto", {"value": True, "source": "explicit"}),
+        (
+            "modelopt_fp4",
+            False,
+            None,
+            "auto",
+            {"value": True, "source": "upstream_default"},
+        ),
+        ("awq", True, None, "auto", {"value": True, "source": "upstream_default"}),
+        # Selecting the skinny backend by name must not be undone by the profile.
+        (
+            "modelopt_fp4",
+            True,
+            None,
+            "sm70_skinny",
+            {"value": True, "source": "upstream_default"},
+        ),
     ],
 )
 def test_nvfp4_profile_keeps_turbomind_experts(
-    profile, quantization, enabled, explicit, expected
+    profile, quantization, enabled, explicit, backend, expected
 ):
     from vllm.config.kernel import KernelConfig
 
     config = SimpleNamespace(
-        kernel_config=KernelConfig(sm70_skinny_moe=explicit),
+        kernel_config=KernelConfig(sm70_skinny_moe=explicit, moe_backend=backend),
         model_config=model(quantization),
     )
     assert profile.apply_revolta_skinny_moe_profile(config, enabled=enabled) == expected

@@ -687,7 +687,12 @@ def apply_revolta_skinny_moe_profile(
     value = kernel.sm70_skinny_moe
     if value is not None:
         return {"value": value, "source": "explicit"}
-    if enabled and has_nvfp4_weights(config.model_config):
+    # An explicitly selected backend keeps the kernels it asks for.
+    if (
+        enabled
+        and kernel.moe_backend == "auto"
+        and has_nvfp4_weights(config.model_config)
+    ):
         kernel.sm70_skinny_moe = False
         return {"value": False, "source": "profile"}
     return {"value": True, "source": "upstream_default"}

@@ -499,13 +499,7 @@ def _qwen38_sm70_fp16_gemv(
             and tuple(weight.shape) == (2048, 1024)
             and x.shape[0] > 16
         ):
-            if x.shape[0] <= 40:
-                ops.qwen4_dense_batch_out_sm70_out(out, x, weight)
-            else:
-                for start in range(0, x.shape[0], 32):
-                    ops.qwen4_dense_batch_out_sm70_out(
-                        out[start : start + 32], x[start : start + 32], weight
-                    )
+            ops.qwen4_dense_batch_out_sm70_out(out, x, weight)
             logger.info_once("SM70 Qwen4 shared-memory output projection enabled.")
         else:
             torch.ops._C.qwen38_dense_batch_sm70_out(out, x, weight)
@@ -628,9 +622,9 @@ def _dense_batch_rows(role: str, shape: tuple[int, ...]) -> tuple[int, ...]:
     if role.endswith(_ROUTER_SUFFIX) and shape == (512, 2560):
         return (2, 3, 4)
     # Qwen4-35B-A3B router: no packed M5/M10 router, so the dense kernel
-    # covers its whole M2..16 range (MTP verify 4/8/12/16, DFlash2 8/16).
+    # covers its whole M2..64 range.
     if role.endswith(_ROUTER_SUFFIX) and shape == (256, 2048):
-        return tuple(range(2, 17))
+        return tuple(range(2, 65))
     if role.endswith(_OUTPUT_SUFFIXES) and shape == (2560, 1536):
         return (2, 3, 4, 5, 6, 7, 8, 12)
     # Qwen4-35B-A3B GDN output projection: every verify width M2..64.

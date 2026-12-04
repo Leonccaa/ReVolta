@@ -40,12 +40,12 @@ def tensor_descriptor(m, k):
     )
 
 
-@pytest.mark.parametrize("rows", (1, 2, 3, 4, 7, 8, 9, 12, 16, 24, 32))
+@pytest.mark.parametrize("rows", (1, 2, 3, 4, 7, 8, 9, 12, 16, 24, 32, 64, 65))
 @pytest.mark.parametrize(
     "role,n,k,limit",
     (
         ("mlp.gate", 512, 2560, 4),
-        ("mlp.gate", 256, 2048, 16),
+        ("mlp.gate", 256, 2048, 64),
         ("linear_attn.out_proj", 2560, 1536, 8),
         ("self_attn.o_proj", 2560, 1536, 8),
         ("self_attn.qkv_proj", 3584, 2560, 0),

@@ -167,7 +167,7 @@ def test_role_policy_preserves_values_in_changing_input_graph():
 
 def test_qwen4_router_uses_dense_batch_rows():
     role = "model.layers.0.mlp.gate"
-    assert gemv._dense_batch_rows(role, (256, 2048)) == tuple(range(2, 17))
+    assert gemv._dense_batch_rows(role, (256, 2048)) == tuple(range(2, 65))
     assert gemv._dense_batch_rows(role, (512, 2560)) == (2, 3, 4)
     assert gemv._plan_for(role, (256, 2048)) == gemv._GemvPlan(512, 4, 0)
     shared = "model.layers.0.mlp.shared_expert.gate_up_proj"

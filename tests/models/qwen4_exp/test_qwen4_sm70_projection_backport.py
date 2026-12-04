@@ -220,9 +220,8 @@ def test_wide_output_projection_dispatch(sm70, monkeypatch, rows, role):
 
     monkeypatch.setattr(gemv.ops, "qwen4_dense_batch_out_sm70_out", native)
     out = gemv._qwen38_sm70_fp16_gemv(x, weight, role, dense_batch=True)
-    sizes = [rows] if rows <= 40 else [32, rows - 32]
     assert out.shape == (rows, 2048)
-    assert calls == [(size, size) for size in sizes]
+    assert calls == [(rows, rows)]
 
 
 @pytest.mark.parametrize("history", (False, True))
@@ -250,9 +249,7 @@ def test_h4_qsa_output_uses_device_history_opt_in(sm70, monkeypatch, history):
             dense_batch=owner.o_proj._sm70_qwen38_dense_batch,
         )
         assert out.shape == (rows, 2048)
-        if history and rows == 4:
+        if history:
             native.assert_called_once_with(out, x, owner.o_proj.weight)
-        elif history:
-            assert native.call_count == 2
         else:
             native.assert_not_called()

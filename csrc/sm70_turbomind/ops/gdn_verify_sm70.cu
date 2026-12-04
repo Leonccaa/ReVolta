@@ -546,7 +546,11 @@ static void sm70_gdn_verify_impl(
   };
   switch (cfg) {
     case 1:
-      if (N == 1 && HV >= 12) {
+      if (N == 1 && HV <= 8) {
+        // One request with eight value heads: 16 CTAs per head instead of 4.
+        go(std::pair<std::integral_constant<int, 8>,
+                     std::integral_constant<int, 1>>{});
+      } else if (N == 1 && HV >= 12) {
         go(std::pair<std::integral_constant<int, 8>,
                      std::integral_constant<int, 2>>{});
       } else {

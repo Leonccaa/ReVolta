@@ -13154,11 +13154,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
         description="Use native SM70 GDN verification and accepted-state replay.",
         category="configuration",
         declared_default="False",
-        effective_default="False; the AWQ MTP4 wide verifier profile enables it.",
+        effective_default=(
+            "False; the AWQ MTP4 wide verifier profile and the Qwen4-35B-A3B "
+            "MTP profile enable it."
+        ),
         automatic_conditions=(
             "vllm/revolta_profile.py:apply_awq_mtp_wide_verify_defaults enables "
             "this for the qualified AWQ MTP4 profile with DCP2, PCIe, GPU KV, "
             "synchronous scheduling and GDN state replay. Explicit values win.",
+            "vllm/revolta_profile.py:apply_revolta_profile enables this for MTP "
+            "on the Qwen4-35B-A3B GDN geometry (16 key and 32 value heads of "
+            "dimension 128). Explicit values win.",
         ),
         acceleration_paths=("MTP verifier",),
         user_visible=True,

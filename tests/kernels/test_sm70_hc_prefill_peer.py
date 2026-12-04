@@ -1,0 +1,101 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Single-SM70 loopback of the TP4 prefill RS banks and peer epochs."""
+
+import pytest
+import torch
+
+from vllm._sm70_flashnext_prefill_ops import has_sm70_hc_prefill_peer_ops
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0),
+    reason="SM70 CUDA only",
+)
+
+
+def test_hc_prefill_peer_reduce_loopback():
+    assert has_sm70_hc_prefill_peer_ops()
+    native = torch.ops.vllm_sm70_fn_prefill
+    torch.manual_seed(0)
+    rank, local_rows, hidden_size = 3, 82, 2048
+    padded_rows = 4 * local_rows
+    rows = padded_rows - 1
+    owned = slice(rank * local_rows, padded_rows)
+    banks = [
+        torch.empty((2, padded_rows, hidden_size), device="cuda", dtype=torch.float16)
+        for _ in range(4)
+    ]
+    sync = [torch.zeros(64, device="cuda", dtype=torch.int32) for _ in range(4)]
+    pointers = [buf.data_ptr() for buf in banks]
+    sync_pointers = [buf.data_ptr() for buf in sync]
+    epoch = torch.zeros(2, device="cuda", dtype=torch.int32)
+    bank_bytes = padded_rows * hidden_size * 2
+    residual = torch.randn((local_rows, 4, hidden_size), device="cuda") * 0.25
+    residual = residual.half()
+    injection = torch.randn((local_rows, 4), device="cuda").half()
+    weight = (torch.randn((4, hidden_size), device="cuda") * 0.1).half()
+
+    for seq, (prestaged, normalize) in enumerate(
+        [(False, True), (True, True), (False, False)], start=1
+    ):
+        slot = (seq - 1) & 1
+        partials = (torch.randn((4, rows, hidden_size), device="cuda") * 0.125).half()
+        wire = partials if not prestaged else (partials.float() * 0.125).half()
+        for p in range(4):
+            if p != rank:
+                banks[p][slot, :rows].copy_(wire[p])
+                banks[p][slot, rows:].zero_()
+                sync[rank][p] = seq
+        if prestaged:
+            view = native.wrap_ipc_half_2d(
+                pointers[rank] + slot * bank_bytes,
+                padded_rows,
+                hidden_size,
+                residual.device.index,
+            )
+            view[:rows].copy_(wire[rank])
+            view[rows:].zero_()
+            first = view[:rows]
+        else:
+            first = partials[rank]
+        updated = torch.empty_like(residual)
+        normalized = (
+            torch.empty_like(residual) if normalize else residual.new_empty((0,))
+        )
+        native.hc_p2p_reduce_combine_norm(
+            updated.view(local_rows, -1),
+            normalized,
+            residual.view(local_rows, -1),
+            first,
+            None,
+            injection,
+            weight,
+            1e-6,
+            normalize,
+            *pointers,
+            *sync_pointers,
+            epoch,
+            bank_bytes,
+            rank,
+            prestaged,
+            prestaged,
+            False,
+        )
+
+        block = torch.nn.functional.pad(
+            wire.float().sum(0) * (8 if prestaged else 1), (0, 0, 0, 1)
+        )[owned]
+        factor = 2 * torch.sigmoid(injection.float() * 0.25)
+        expected = (
+            residual.float() + block.half().float()[:, None] * factor[:, :, None]
+        ).half()
+        torch.testing.assert_close(updated, expected, atol=1e-3, rtol=1e-3)
+        if normalize:
+            v = expected.float()
+            ref = v * (v.square().mean(-1, keepdim=True) + 1e-6).rsqrt()
+            ref = (ref * (1 + weight.float())).half()
+            torch.testing.assert_close(normalized, ref, atol=3e-3, rtol=2e-3)
+        for p in range(4):
+            assert sync[p][rank].item() == seq
+        assert epoch[0].item() == seq
+        assert torch.count_nonzero(banks[rank][slot, rows:]).item() == 0

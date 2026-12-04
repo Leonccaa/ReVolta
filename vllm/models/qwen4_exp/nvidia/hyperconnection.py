@@ -346,7 +346,17 @@ class GatedResidual(nn.Module):
         block's mix. Its combine with ``block_output`` is fused with this
         module's input RMSNorm.
         """
-        if isinstance(prev_block_output, HCTensorParallelPartial):
+        if hc_sp and isinstance(prev_block_output, HCTensorParallelPartial):
+            hidden_states, xn = torch.ops.vllm.qwen4exp_sm70_hc_prefill_combine_norm(
+                hidden_states,
+                prev_block_output.value,
+                prev_block_output.secondary,
+                prev_injection,
+                self.hc_norm.weight,
+                self.config.rms_norm_eps,
+                True,
+            )
+        elif isinstance(prev_block_output, HCTensorParallelPartial):
             hcx_name = self._sm70_hcx_name
             if (
                 hcx_name is not None
@@ -390,8 +400,21 @@ class GatedResidual(nn.Module):
         hidden_states: torch.Tensor,
         block_output: torch.Tensor | HCTensorParallelPartial,
         injection: torch.Tensor,
+        *,
+        hc_sp: bool = False,
     ) -> torch.Tensor:
         if isinstance(block_output, HCTensorParallelPartial):
+            if hc_sp:
+                updated, _ = torch.ops.vllm.qwen4exp_sm70_hc_prefill_combine_norm(
+                    hidden_states,
+                    block_output.value,
+                    block_output.secondary,
+                    injection,
+                    self.hc_norm.weight,
+                    self.config.rms_norm_eps,
+                    False,
+                )
+                return updated
             partial = block_output.value
             if block_output.secondary is not None:
                 partial = partial + block_output.secondary

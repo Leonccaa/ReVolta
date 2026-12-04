@@ -24,6 +24,7 @@ from .base_device_communicator import DeviceCommunicatorBase
 
 if TYPE_CHECKING:
     from vllm.models.qwen4_exp.nvidia.ops.sm70_dcp2 import Sm70Dcp2Runtime
+    from vllm.models.qwen4_exp.nvidia.sm70_hc_prefill_peer import HcPrefillPeerRuntime
 
 logger = init_logger(__name__)
 _SM70_TP4_LONG_PREFILL_BUFFER_BYTES = 8192 * 5120 * 2
@@ -142,6 +143,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
         self.ca_comm: CustomAllreduce | None = None
         self.sm70_hc_ll = None
+        self.sm70_hc_prefill_peer: HcPrefillPeerRuntime | None = None
         self.sm70_dcp2 = None
         self.sm70_dcp2_pex = None
         self.qr_comm: QuickAllReduce | None = None
@@ -720,6 +722,26 @@ class CudaCommunicator(DeviceCommunicatorBase):
         else:
             raise ValueError("No PyNCCL communicator found")
 
+    def prepare_sm70_hc_prefill_peer(self, max_rows: int) -> None:
+        from vllm._sm70_flashnext_prefill_ops import has_sm70_hc_prefill_peer_ops
+
+        from .custom_all_reduce import get_sm70_interconnect_mode
+
+        # HC LL admission verifies the six physical links and peer atomics.
+        if (
+            self.sm70_hc_prefill_peer is None
+            and self.sm70_hc_ll is not None
+            and get_sm70_interconnect_mode(self.ca_comm) == "nvlink"
+            and has_sm70_hc_prefill_peer_ops()
+        ):
+            from vllm.models.qwen4_exp.nvidia.sm70_hc_prefill_peer import (
+                HcPrefillPeerRuntime,
+            )
+
+            self.sm70_hc_prefill_peer = HcPrefillPeerRuntime(
+                self.cpu_group, self.device, self.rank_in_group, max_rows
+            )
+
     def destroy(self):
         from vllm.distributed.shutdown import Cleanup, ShutdownError
 
@@ -731,6 +753,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         # teardown. A no-op retry must not erase a partial close failure.
         self._destroy_errors = cleanup.errors
         for name, method in (
+            ("sm70_hc_prefill_peer", "close"),
             ("sm70_hc_ll", "close"),
             ("sm70_dcp2", "close"),
             ("pynccl_comm", "destroy"),

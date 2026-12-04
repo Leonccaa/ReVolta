@@ -19,6 +19,7 @@ from vllm.compilation.sm70_decode_graph import (
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.config.speculative_kv import dflash_draft_cache_dtype
 from vllm.distributed import get_pp_group, get_tp_group
+from vllm.distributed.device_communicators.cuda_communicator import CudaCommunicator
 from vllm.distributed.device_communicators.sm70_hc_ll import get_tp_hc_ll
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
@@ -108,6 +109,7 @@ from .hyperconnection import (
 )
 from .sm70_fp16_gemv import enable_qwen38_sm70_fp16_gemv
 from .sm70_fp16_hc import enable_qwen38_sm70_fp16_fused_hc
+from .sm70_hc_prefill_peer import get_tp_hc_prefill_peer
 
 try:
     from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
@@ -586,6 +588,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor | HCTensorParallelPartial, torch.Tensor]:
         attn_hc = self.attn_hyper_connection
         hc_kwargs = {"hc_sp": True} if hc_sp else {}
+        peer_prefill = hc_sp and get_tp_hc_prefill_peer() is not None
         tap = aux_hidden_states is not None and self.aux_hidden_state_tap
         hc_ar = self._sm70_hc_ar and not hc_sp and use_sm70_decode_graph_semantics()
         attn_partial = hc_ar and row_indices is None
@@ -594,7 +597,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             # must be materialized before the addition.
             if prev_block_output is not None and prev_injection is not None:
                 hidden_states = attn_hc.combine(
-                    hidden_states, prev_block_output, prev_injection
+                    hidden_states, prev_block_output, prev_injection, **hc_kwargs
                 )
                 prev_block_output = prev_injection = None
             if tap and not self.aux_hidden_state_block_input:
@@ -683,7 +686,11 @@ class Qwen4ExpDecoderLayer(nn.Module):
         mlp_hc = self.mlp_hyper_connection
         pending_attn: torch.Tensor | HCTensorParallelPartial = attn_out
         if hc_sp:
-            pending_attn = sp_reduce_scatter(attn_out, dynamic_pad=True)
+            pending_attn = (
+                HCTensorParallelPartial(attn_out)
+                if peer_prefill
+                else sp_reduce_scatter(attn_out, dynamic_pad=True)
+            )
         elif self._sm70_hc_ll_attn_partial or attn_partial:
             pending_attn = HCTensorParallelPartial(attn_out)
         hidden_states, block_input, injection = mlp_hc.combine_and_mix(
@@ -698,7 +705,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
         )
         if hc_sp:
             if isinstance(mlp_out, HCTensorParallelPartial):
-                mlp_out = sp_reduce_scatter(mlp_out.value, dynamic_pad=True)
+                if not peer_prefill:
+                    mlp_out = sp_reduce_scatter(mlp_out.value, dynamic_pad=True)
             else:
                 mlp_out = sp_shard(mlp_out, dynamic_pad=True)
         return hidden_states, mlp_out, injection
@@ -1125,7 +1133,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                 # Deepstack is an external addition to the materialized
                 # multi-stream state and therefore terminates delayed combine.
                 hidden_states = layer.mlp_hyper_connection.combine(
-                    hidden_states, block_output, injection
+                    hidden_states, block_output, injection, **hc_kwargs
                 )
                 block_output = None
                 injection = None
@@ -1398,6 +1406,16 @@ class Qwen4ExpForCausalLM(
         )
 
     def prepare_hc_sp_model(self) -> None:
+        if (
+            self.config.hidden_size == 2048
+            and self.config.hc_count == 4
+            and self.model_config.dtype == torch.float16
+        ):
+            communicator = get_tp_group().device_communicator
+            if isinstance(communicator, CudaCommunicator):
+                communicator.prepare_sm70_hc_prefill_peer(
+                    self.scheduler_config.max_num_batched_tokens
+                )
         config = copy.copy(self.vllm_config)
         config.compilation_config = copy.copy(config.compilation_config)
         compilation = config.compilation_config

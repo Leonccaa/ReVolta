@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 #include <type_traits>
 
 #include <ATen/cuda/CUDAContext.h>
@@ -884,9 +885,427 @@ void qsa_sparse_page4_fwd_d256_sm70_out(
 
 }  // namespace qsa_sm70
 
+namespace hc_p2p {
+
+// Match the HC LL and HCX cold-start peer wait budget.
+constexpr long long kPeerWaitCycles = 1000000000000LL;
+
+struct PeerPtrs4 {
+  uintptr_t p[4];
+};
+
+__device__ __forceinline__ void p2p_st_u32(unsigned* addr, unsigned val) {
+  asm volatile("st.volatile.global.u32 [%0], %1;" ::"l"(addr), "r"(val)
+               : "memory");
+}
+
+__device__ __forceinline__ unsigned p2p_ld_u32(const unsigned* addr) {
+  unsigned v;
+  asm volatile("ld.volatile.global.u32 %0, [%1];" : "=r"(v) : "l"(addr));
+  return v;
+}
+
+__device__ __forceinline__ uint4 p2p_ld_cv_u4(const uint4* addr) {
+  uint4 v;
+  asm volatile("ld.global.cv.v4.u32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+               : "l"(addr));
+  return v;
+}
+
+__device__ __forceinline__ void hc_p2p_signal_last_cta(
+    PeerPtrs4 sync_ptrs, unsigned* __restrict__ local_ep_ptr, int my_rank) {
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    __threadfence_system();
+    unsigned* done_cnt = reinterpret_cast<unsigned*>(sync_ptrs.p[my_rank]) + 4;
+    const unsigned total_ctas = gridDim.x * gridDim.y * gridDim.z;
+    if (atomicAdd(done_cnt, 1u) + 1u == total_ctas) {
+      *done_cnt = 0u;
+      const unsigned ep = *local_ep_ptr + 1u;
+      *local_ep_ptr = ep;
+      __threadfence_system();
+#pragma unroll
+      for (int p = 0; p < 4; ++p) {
+        p2p_st_u32(reinterpret_cast<unsigned*>(sync_ptrs.p[p]) + my_rank, ep);
+      }
+    }
+  }
+}
+
+__device__ __forceinline__ void hc_p2p_wait_peers(uintptr_t my_sync_ptr,
+                                                  unsigned ep) {
+  if (threadIdx.x < 4) {
+    const unsigned* my_flag =
+        reinterpret_cast<const unsigned*>(my_sync_ptr) + threadIdx.x;
+    const long long t0 = clock64();
+    while (p2p_ld_u32(my_flag) < ep) {
+      const long long w0 = clock64();
+      while (clock64() - w0 < 64) {
+      }
+      if (w0 - t0 > kPeerWaitCycles) __trap();
+    }
+  }
+  __syncthreads();
+}
+
+__global__ __launch_bounds__(32) void hc_p2p_signal_only_kernel(
+    PeerPtrs4 sync_ptrs, unsigned* __restrict__ local_ep_ptr, int my_rank) {
+  const int tx = threadIdx.x;
+  if (tx >= 4) return;
+  const unsigned ep = *local_ep_ptr + 1u;
+  __threadfence_system();
+  if (tx == 0) {
+    *local_ep_ptr = ep;
+  }
+  unsigned* peer_flag = reinterpret_cast<unsigned*>(sync_ptrs.p[tx]) + my_rank;
+  p2p_st_u32(peer_flag, ep);
+}
+
+template <int HD, bool SUM2>
+__global__ __launch_bounds__(256) void hc_stage_partials_f16_v3_kernel(
+    half* __restrict__ dst_base, PeerPtrs4 sync_ptrs,
+    unsigned* __restrict__ ep_ptr, int my_rank, int64_t bank_elems,
+    const half* __restrict__ first, const half* __restrict__ second,
+    int valid_rows, int padded_rows) {
+  constexpr int kVecsPerRow = HD / 8;
+  const int slot = static_cast<int>(*ep_ptr & 1u);
+  half* dst = dst_base + static_cast<int64_t>(slot) * bank_elems;
+  const int64_t total_vec = static_cast<int64_t>(padded_rows) * kVecsPerRow;
+  const int64_t valid_vec = static_cast<int64_t>(valid_rows) * kVecsPerRow;
+  for (int64_t v = static_cast<int64_t>(blockIdx.x) * 256 + threadIdx.x;
+       v < total_vec; v += static_cast<int64_t>(gridDim.x) * 256) {
+    uint4 val = make_uint4(0, 0, 0, 0);
+    if (v < valid_vec) {
+      if constexpr (!SUM2) {
+        val = __ldg(reinterpret_cast<const uint4*>(first + v * 8));
+      } else {
+        const uint4 a = __ldg(reinterpret_cast<const uint4*>(first + v * 8));
+        const uint4 b = __ldg(reinterpret_cast<const uint4*>(second + v * 8));
+        const half* ah = reinterpret_cast<const half*>(&a);
+        const half* bh = reinterpret_cast<const half*>(&b);
+        half* vh = reinterpret_cast<half*>(&val);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          vh[j] = __float2half_rn((__half2float(ah[j]) + __half2float(bh[j])) *
+                                  0.125f);
+        }
+      }
+    }
+    *reinterpret_cast<uint4*>(dst + v * 8) = val;
+  }
+  hc_p2p_signal_last_cta(sync_ptrs, ep_ptr, my_rank);
+}
+
+template <int HD, bool SCALED8, bool NORMALIZE>
+__global__ __launch_bounds__(HD / 8, 2) void hc_p2p_reduce_combine_norm_kernel(
+    const half* __restrict__ ptr0, const half* __restrict__ ptr1,
+    const half* __restrict__ ptr2, const half* __restrict__ ptr3,
+    uintptr_t my_sync_ptr, const unsigned* __restrict__ ep_ptr,
+    int64_t bank_elems, const half* __restrict__ hidden,
+    const half* __restrict__ inj, const half* __restrict__ weight,
+    half* __restrict__ updated, half* __restrict__ normalized, int my_rank,
+    int local_rows, bool w_shared, float eps) {
+  constexpr int kThreads = HD / 8;
+  constexpr int kWarps = kThreads / 32;
+  constexpr float kInvHd = 1.0f / static_cast<float>(HD);
+  __shared__ uint4 s_w[4][kThreads];
+  __shared__ float s_warp_sq[4][kWarps];
+  __shared__ float s_rrms[4];
+
+  const int tx = threadIdx.x;
+  const int c8 = tx * 8;
+  if constexpr (NORMALIZE) {
+    if (w_shared) {
+      const uint4 sw = __ldg(reinterpret_cast<const uint4*>(weight + c8));
+      s_w[0][tx] = sw;
+      s_w[1][tx] = sw;
+      s_w[2][tx] = sw;
+      s_w[3][tx] = sw;
+    } else {
+#pragma unroll
+      for (int stream = 0; stream < 4; ++stream) {
+        s_w[stream][tx] =
+            __ldg(reinterpret_cast<const uint4*>(weight + stream * HD + c8));
+      }
+    }
+  }
+
+  const unsigned ep = *ep_ptr;
+  hc_p2p_wait_peers(my_sync_ptr, ep);
+
+  const int slot = static_cast<int>((ep - 1u) & 1u);
+  int row = blockIdx.x;
+  if (row >= local_rows) return;
+
+  uint4 u0, u1, u2, u3;
+  {
+    const int global_row = my_rank * local_rows + row;
+    const int64_t off = static_cast<int64_t>(slot) * bank_elems +
+                        static_cast<int64_t>(global_row) * HD + c8;
+    u0 = __ldg(reinterpret_cast<const uint4*>(ptr0 + off));
+    u1 = p2p_ld_cv_u4(reinterpret_cast<const uint4*>(ptr1 + off));
+    u2 = p2p_ld_cv_u4(reinterpret_cast<const uint4*>(ptr2 + off));
+    u3 = p2p_ld_cv_u4(reinterpret_cast<const uint4*>(ptr3 + off));
+  }
+
+  for (; row < local_rows; row += gridDim.x) {
+    const uint2 inj_u2 = __ldg(reinterpret_cast<const uint2*>(inj + row * 4));
+
+    const half* h0 = reinterpret_cast<const half*>(&u0);
+    const half* h1 = reinterpret_cast<const half*>(&u1);
+    const half* h2 = reinterpret_cast<const half*>(&u2);
+    const half* h3 = reinterpret_cast<const half*>(&u3);
+    float blk[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float sum = (__half2float(h0[j]) + __half2float(h1[j])) +
+                        (__half2float(h2[j]) + __half2float(h3[j]));
+      const float s = SCALED8 ? (sum * 8.0f) : sum;
+      blk[j] =
+          __half2float(__float2half_rn(fminf(fmaxf(s, -65504.f), 65504.f)));
+    }
+
+    const half* inj_h = reinterpret_cast<const half*>(&inj_u2);
+
+    uint4 upd_u4[4];
+    float sq[4] = {};
+#pragma unroll
+    for (int stream = 0; stream < 4; ++stream) {
+      const float factor =
+          2.0f / (1.0f + expf(-__half2float(inj_h[stream]) * 0.25f));
+      const int64_t h_off = (static_cast<int64_t>(row) * 4 + stream) * HD + c8;
+      const uint4 res_v = __ldg(reinterpret_cast<const uint4*>(hidden + h_off));
+      const half* res_h = reinterpret_cast<const half*>(&res_v);
+      half* uh = reinterpret_cast<half*>(&upd_u4[stream]);
+      float s_sq = 0.f;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const float combined = fminf(
+            fmaxf(__half2float(res_h[j]) + factor * blk[j], -65504.f), 65504.f);
+        const half hv = __float2half_rn(combined);
+        uh[j] = hv;
+        if constexpr (NORMALIZE) {
+          const float fv = __half2float(hv);
+          s_sq = __fmaf_rn(fv, fv, s_sq);
+        }
+      }
+      *reinterpret_cast<uint4*>(updated + h_off) = upd_u4[stream];
+      sq[stream] = s_sq;
+    }
+
+    // Issue next row's 3-link NVLink peer loads BEFORE __syncthreads() so
+    // NVLink stays 100% saturated across row barriers and normalized HBM
+    // stores!
+    const int next_row = row + gridDim.x;
+    if (next_row < local_rows) {
+      const int next_glb = my_rank * local_rows + next_row;
+      const int64_t n_off = static_cast<int64_t>(slot) * bank_elems +
+                            static_cast<int64_t>(next_glb) * HD + c8;
+      u0 = __ldg(reinterpret_cast<const uint4*>(ptr0 + n_off));
+      u1 = p2p_ld_cv_u4(reinterpret_cast<const uint4*>(ptr1 + n_off));
+      u2 = p2p_ld_cv_u4(reinterpret_cast<const uint4*>(ptr2 + n_off));
+      u3 = p2p_ld_cv_u4(reinterpret_cast<const uint4*>(ptr3 + n_off));
+    }
+
+    if constexpr (NORMALIZE) {
+      const int lane = tx & 31;
+      const int warp = tx >> 5;
+#pragma unroll
+      for (int stream = 0; stream < 4; ++stream) {
+        float v_sq = sq[stream];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+          v_sq += __shfl_xor_sync(0xffffffffu, v_sq, o);
+        }
+        if (lane == 0) s_warp_sq[stream][warp] = v_sq;
+      }
+      __syncthreads();
+
+      if (tx < 4) {
+        float tot = 0.f;
+#pragma unroll
+        for (int w = 0; w < kWarps; ++w) tot += s_warp_sq[tx][w];
+        s_rrms[tx] = rsqrtf(tot * kInvHd + eps);
+      }
+      __syncthreads();
+
+#pragma unroll
+      for (int stream = 0; stream < 4; ++stream) {
+        const float rrms = s_rrms[stream];
+        const uint4 w_v = s_w[stream][tx];
+        const half* wh = reinterpret_cast<const half*>(&w_v);
+        const half* uh = reinterpret_cast<const half*>(&upd_u4[stream]);
+        uint4 norm_u4;
+        half* nh = reinterpret_cast<half*>(&norm_u4);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+          float y = __half2float(uh[j]) * rrms;
+          y = __fmaf_rn(y, __half2float(wh[j]), y);
+          nh[j] = __float2half_rn(y);
+        }
+        const int64_t h_off =
+            (static_cast<int64_t>(row) * 4 + stream) * HD + c8;
+        *reinterpret_cast<uint4*>(normalized + h_off) = norm_u4;
+      }
+      if (next_row < local_rows) {
+        __syncthreads();
+      }
+    }
+  }
+}
+
+template <int HD>
+void hc_p2p_reduce_combine_norm_dispatch(
+    torch::Tensor updated, torch::Tensor normalized, torch::Tensor hidden,
+    torch::Tensor first, std::optional<torch::Tensor> second,
+    torch::Tensor injection, torch::Tensor weight, double eps, bool normalize,
+    PeerPtrs4 rs_ptrs, PeerPtrs4 sync_ptrs, unsigned* ep_ptr,
+    int64_t bank_elems, int rk, bool skip_stage, bool pre_scaled8,
+    bool already_signaled, cudaStream_t stream) {
+  constexpr int kThreads = HD / 8;
+  const int local_rows = static_cast<int>(hidden.size(0));
+  const int valid_rows = static_cast<int>(first.size(0));
+  const int padded_rows = 4 * local_rows;
+  const bool has_second = second.has_value() && second->defined();
+  const int stage_ctas = std::min((padded_rows * kThreads + 255) / 256, 160);
+  const bool w_shared = (weight.numel() == HD);
+  const bool scaled8 = skip_stage ? pre_scaled8 : has_second;
+
+  if (!skip_stage) {
+    if (has_second) {
+      hc_stage_partials_f16_v3_kernel<HD, true><<<stage_ctas, 256, 0, stream>>>(
+          reinterpret_cast<half*>(rs_ptrs.p[rk]), sync_ptrs, ep_ptr, rk,
+          bank_elems, reinterpret_cast<const half*>(first.data_ptr()),
+          reinterpret_cast<const half*>(second->data_ptr()), valid_rows,
+          padded_rows);
+    } else {
+      hc_stage_partials_f16_v3_kernel<HD, false>
+          <<<stage_ctas, 256, 0, stream>>>(
+              reinterpret_cast<half*>(rs_ptrs.p[rk]), sync_ptrs, ep_ptr, rk,
+              bank_elems, reinterpret_cast<const half*>(first.data_ptr()),
+              nullptr, valid_rows, padded_rows);
+    }
+  } else if (!already_signaled) {
+    hc_p2p_signal_only_kernel<<<1, 32, 0, stream>>>(sync_ptrs, ep_ptr, rk);
+  }
+  const uintptr_t my_sync = sync_ptrs.p[rk];
+  const half* ptr0 = reinterpret_cast<const half*>(rs_ptrs.p[rk]);
+  const half* ptr1 = reinterpret_cast<const half*>(rs_ptrs.p[(rk + 1) & 3]);
+  const half* ptr2 = reinterpret_cast<const half*>(rs_ptrs.p[(rk + 2) & 3]);
+  const half* ptr3 = reinterpret_cast<const half*>(rs_ptrs.p[(rk + 3) & 3]);
+  const int cur_dev = hidden.device().index();
+  static bool configured_hc_rcn[16] = {};
+  if (cur_dev >= 0 && cur_dev < 16 && !configured_hc_rcn[cur_dev]) {
+    C10_CUDA_CHECK(cudaFuncSetAttribute(
+        hc_p2p_reduce_combine_norm_kernel<HD, true, true>,
+        cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(
+        hc_p2p_reduce_combine_norm_kernel<HD, false, true>,
+        cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+    configured_hc_rcn[cur_dev] = true;
+  }
+  const int norm_ctas = std::min(local_rows, 240);
+  if (scaled8) {
+    if (normalize) {
+      hc_p2p_reduce_combine_norm_kernel<HD, true, true>
+          <<<norm_ctas, kThreads, 0, stream>>>(
+              ptr0, ptr1, ptr2, ptr3, my_sync, ep_ptr, bank_elems,
+              reinterpret_cast<const half*>(hidden.data_ptr()),
+              reinterpret_cast<const half*>(injection.data_ptr()),
+              reinterpret_cast<const half*>(weight.data_ptr()),
+              reinterpret_cast<half*>(updated.data_ptr()),
+              reinterpret_cast<half*>(normalized.data_ptr()), rk, local_rows,
+              w_shared, static_cast<float>(eps));
+    } else {
+      hc_p2p_reduce_combine_norm_kernel<HD, true, false>
+          <<<norm_ctas, kThreads, 0, stream>>>(
+              ptr0, ptr1, ptr2, ptr3, my_sync, ep_ptr, bank_elems,
+              reinterpret_cast<const half*>(hidden.data_ptr()),
+              reinterpret_cast<const half*>(injection.data_ptr()),
+              reinterpret_cast<const half*>(weight.data_ptr()),
+              reinterpret_cast<half*>(updated.data_ptr()), nullptr, rk,
+              local_rows, w_shared, static_cast<float>(eps));
+    }
+  } else {
+    if (normalize) {
+      hc_p2p_reduce_combine_norm_kernel<HD, false, true>
+          <<<norm_ctas, kThreads, 0, stream>>>(
+              ptr0, ptr1, ptr2, ptr3, my_sync, ep_ptr, bank_elems,
+              reinterpret_cast<const half*>(hidden.data_ptr()),
+              reinterpret_cast<const half*>(injection.data_ptr()),
+              reinterpret_cast<const half*>(weight.data_ptr()),
+              reinterpret_cast<half*>(updated.data_ptr()),
+              reinterpret_cast<half*>(normalized.data_ptr()), rk, local_rows,
+              w_shared, static_cast<float>(eps));
+    } else {
+      hc_p2p_reduce_combine_norm_kernel<HD, false, false>
+          <<<norm_ctas, kThreads, 0, stream>>>(
+              ptr0, ptr1, ptr2, ptr3, my_sync, ep_ptr, bank_elems,
+              reinterpret_cast<const half*>(hidden.data_ptr()),
+              reinterpret_cast<const half*>(injection.data_ptr()),
+              reinterpret_cast<const half*>(weight.data_ptr()),
+              reinterpret_cast<half*>(updated.data_ptr()), nullptr, rk,
+              local_rows, w_shared, static_cast<float>(eps));
+    }
+  }
+}
+
+void hc_p2p_reduce_combine_norm_out(
+    torch::Tensor updated, torch::Tensor normalized, torch::Tensor hidden,
+    torch::Tensor first, std::optional<torch::Tensor> second,
+    torch::Tensor injection, torch::Tensor weight, double eps, bool normalize,
+    int64_t p0, int64_t p1, int64_t p2, int64_t p3, int64_t s0, int64_t s1,
+    int64_t s2, int64_t s3, torch::Tensor ep_state, int64_t bank_bytes,
+    int64_t my_rank, bool skip_stage = false, bool pre_scaled8 = false,
+    bool already_signaled = false) {
+  const c10::cuda::CUDAGuard guard(hidden.device());
+  const int local_rows = static_cast<int>(hidden.size(0));
+  if (local_rows == 0) return;
+  const int hd = static_cast<int>(first.size(1));
+  TORCH_CHECK(hd == 2048, "HC prefill peer reduce requires H2048");
+  auto stream = at::cuda::getCurrentCUDAStream();
+  PeerPtrs4 rs_ptrs{{static_cast<uintptr_t>(p0), static_cast<uintptr_t>(p1),
+                     static_cast<uintptr_t>(p2), static_cast<uintptr_t>(p3)}};
+  PeerPtrs4 sync_ptrs{{static_cast<uintptr_t>(s0), static_cast<uintptr_t>(s1),
+                       static_cast<uintptr_t>(s2), static_cast<uintptr_t>(s3)}};
+  unsigned* ep_ptr = reinterpret_cast<unsigned*>(ep_state.data_ptr<int32_t>());
+  const int64_t bank_elems = bank_bytes / sizeof(half);
+  const int rk = static_cast<int>(my_rank);
+  hc_p2p_reduce_combine_norm_dispatch<2048>(
+      updated, normalized, hidden, first, second, injection, weight, eps,
+      normalize, rs_ptrs, sync_ptrs, ep_ptr, bank_elems, rk, skip_stage,
+      pre_scaled8, already_signaled, stream);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+torch::Tensor wrap_ipc_half_2d(int64_t ptr, int64_t rows, int64_t cols,
+                               int64_t device_idx) {
+  auto opts = torch::TensorOptions()
+                  .dtype(torch::kFloat16)
+                  .device(torch::kCUDA, static_cast<int>(device_idx));
+  return torch::from_blob(reinterpret_cast<void*>(static_cast<uintptr_t>(ptr)),
+                          {rows, cols}, opts);
+}
+
+}  // namespace hc_p2p
+
 }  // namespace vllm_fn_sm70
 
 TORCH_LIBRARY_FRAGMENT(vllm_sm70_fn_prefill, m) {
+  m.def(
+      "hc_p2p_reduce_combine_norm(Tensor(a!) updated, Tensor(b!) normalized, "
+      "Tensor hidden, Tensor first, Tensor? second, Tensor injection, "
+      "Tensor weight, float eps, bool normalize, int p0, int p1, int p2, "
+      "int p3, int s0, int s1, int s2, int s3, Tensor(c!) ep_state, "
+      "int bank_bytes, int my_rank, bool skip_stage=False, "
+      "bool pre_scaled8=False, bool already_signaled=False) -> ()");
+  m.impl("hc_p2p_reduce_combine_norm", torch::kCUDA,
+         &vllm_fn_sm70::hc_p2p::hc_p2p_reduce_combine_norm_out);
+  m.def(
+      "wrap_ipc_half_2d(int ptr, int rows, int cols, int device_idx) -> "
+      "Tensor");
+  m.impl("wrap_ipc_half_2d", &vllm_fn_sm70::hc_p2p::wrap_ipc_half_2d);
   m.def(
       "gdn_rmsnorm_gated_d128_sigmoid(Tensor(a!) out, Tensor x, Tensor z, "
       "Tensor weight, float eps) -> ()");

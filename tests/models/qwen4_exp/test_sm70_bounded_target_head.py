@@ -62,7 +62,8 @@ def sm70(monkeypatch):
         ({"method": "dflash"}, {}, False),
         ({"draft": "probabilistic"}, {}, False),
         ({}, {"padding": 32}, False),
-        ({}, {"width": 2048}, False),
+        ({}, {"width": 2048}, True),  # Qwen4-35B-A3B
+        ({}, {"width": 3072}, False),
         ({}, {"rows": 48}, False),
     ],
 )

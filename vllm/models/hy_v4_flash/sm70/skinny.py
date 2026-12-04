@@ -21,6 +21,8 @@ _RowPlans = tuple[tuple[int, _Plan], ...]
 # TP4 weight shape (N, K) -> inclusive M limits and (ng, warps_n, warps_k, splits).
 # Plans use the cold-weight V100 measurements at M = 1, 6, 12 and 48.
 _PLANS: dict[tuple[int, int], _RowPlans] = {
+    (1744, 3072): ((1, (1, 1, 8, 1)), (48, (2, 1, 4, 1))),  # DSA A
+    (1600, 3072): ((6, (1, 1, 8, 1)), (48, (2, 1, 4, 1))),  # SWA A
     (2048, 1024): ((12, (2, 1, 4, 1)),),  # DSA q_b and indexer query
     (2048, 3072): ((48, (2, 1, 4, 1)),),  # DSA gate
     (4096, 3072): (  # SWA gate

@@ -108,22 +108,13 @@ class FlashCompressedIndexer(nn.Module):
         )
         self.max_local_groups = cdiv(self.max_model_len, self.ratio * self.dcp_world)
         self.logits_budget = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024 // 4
-        for name, in_dim, out_dim in (
-            ("query_projection", config.q_lora_rank, self.num_heads * self.dim),
-            ("head_weight_projection", config.hidden_size, self.num_heads),
-            ("token_key_projection", config.hidden_size, self.dim),
-        ):
-            setattr(
-                self,
-                name,
-                ReplicatedLinear(
-                    in_dim,
-                    out_dim,
-                    bias=False,
-                    quant_config=vllm_config.quant_config,
-                    prefix=f"{prefix}.{name}",
-                ),
-            )
+        self.query_projection = ReplicatedLinear(
+            config.q_lora_rank,
+            self.num_heads * self.dim,
+            bias=False,
+            quant_config=vllm_config.quant_config,
+            prefix=f"{prefix}.query_projection",
+        )
         self.token_key_norm = RMSNorm(self.dim, self.eps)
         self.key_value_projection = nn.Linear(
             self.dim, self.dim, bias=False, dtype=torch.float32
@@ -178,7 +169,8 @@ class FlashCompressedIndexer(nn.Module):
 
     def decode_groups(
         self,
-        hidden: torch.Tensor,
+        token_keys: torch.Tensor,
+        head_weights: torch.Tensor,
         q_c: torch.Tensor,
         rope_positions: torch.Tensor,
         inv_freq: torch.Tensor,
@@ -191,7 +183,7 @@ class FlashCompressedIndexer(nn.Module):
         """Update the decode caches and return the sorted history group IDs."""
         workspace = metadata.index_workspace
         assert workspace is not None
-        keys = self.token_key_norm(self.token_key_projection(hidden)[0])
+        keys = self.token_key_norm(token_keys)
         rows = keys.shape[0]
         pool, tail = self.k_cache.kv_cache, self.tail_cache.kv_cache
         page = pool.shape[1]
@@ -272,8 +264,7 @@ class FlashCompressedIndexer(nn.Module):
             return None
         query = self.query_projection(q_c)[0].view(rows, self.num_heads, self.dim)
         query = self._rotate(query, cos[:, None], sin[:, None])
-        weights = self.head_weight_projection(hidden)[0].float()
-        weights *= self.num_heads**-0.5 * self.dim**-0.5
+        weights = head_weights.float() * (self.num_heads**-0.5 * self.dim**-0.5)
         if self.volta_score:
             from .index_scores_tc import index_scores_tc
 
@@ -415,7 +406,8 @@ class FlashCompressedIndexer(nn.Module):
 
     def forward(
         self,
-        hidden: torch.Tensor,
+        token_keys: torch.Tensor,
+        head_weights: torch.Tensor,
         q_c: torch.Tensor,
         rope_positions: torch.Tensor,
         inv_freq: torch.Tensor,
@@ -425,7 +417,7 @@ class FlashCompressedIndexer(nn.Module):
         tail_metadata: FlashMetadata,
         output: torch.Tensor,
     ) -> None:
-        keys = self.token_key_norm(self.token_key_projection(hidden)[0])
+        keys = self.token_key_norm(token_keys)
         pool = self.k_cache.kv_cache
         page = pool.shape[1]
         pages_per_block = self.k_cache.spec.storage_block_size // page
@@ -457,8 +449,9 @@ class FlashCompressedIndexer(nn.Module):
             query = self._rotate(
                 query, cos[full_end:end, None], sin[full_end:end, None]
             )
-            weights = self.head_weight_projection(hidden[full_end:end])[0].float()
-            weights *= self.num_heads**-0.5 * self.dim**-0.5
+            weights = head_weights[full_end:end].float() * (
+                self.num_heads**-0.5 * self.dim**-0.5
+            )
             first = prefix + full_end - begin
             groups = cdiv(length, self.ratio * self.dcp_world)
             chunk = max(1, self.logits_budget // groups)

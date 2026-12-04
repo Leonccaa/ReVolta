@@ -227,9 +227,22 @@ class HYV4FlashModel(HYV4Model):
 class HYV4FlashForCausalLM(HYV4ForCausalLM):
     model_cls = HYV4FlashModel
     requires_raw_input_tokens = True
-    packed_modules_mapping = {"gate_up_proj": ["gate_proj", "up_proj"]}
+    packed_modules_mapping = {
+        "gate_up_proj": ["gate_proj", "up_proj"],
+        "fused_qkv_a_proj": ["q_a_proj", "kv_a_proj_with_mqa"],
+    }
     hf_to_vllm_mapper = WeightsMapper(
         orig_to_new_stacked={
+            ".self_attn.q_a_proj.": (".self_attn.fused_qkv_a_proj.", 0),
+            ".self_attn.kv_a_proj_with_mqa.": (".self_attn.fused_qkv_a_proj.", 1),
+            ".self_attn.indexer.token_key_projection.": (
+                ".self_attn.fused_qkv_a_proj.",
+                2,
+            ),
+            ".self_attn.indexer.head_weight_projection.": (
+                ".self_attn.fused_qkv_a_proj.",
+                3,
+            ),
             ".mlp.gate_proj": (".mlp.gate_up_proj", 0),
             ".mlp.up_proj": (".mlp.gate_up_proj", 1),
             ".shared_experts.gate_proj": (".shared_experts.gate_up_proj", 0),

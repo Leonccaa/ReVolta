@@ -19,6 +19,7 @@ from vllm.config.kernel import LongContextKVConfig
 from vllm.distributed import parallel_state
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.models.hy_v4_flash.nvidia.model import HYV4FlashForCausalLM
 from vllm.models.hy_v4_flash.sm70 import indexpool
 from vllm.models.hy_v4_flash.sm70.attention import HYV4FlashAttention
 from vllm.models.hy_v4_flash.sm70.kernels import index_scores, paged_attention
@@ -110,13 +111,22 @@ def make_layer(
 def load_layer(layer, weights):
     params = dict(layer.named_parameters())
     loaded = set()
-    for name, weight in weights.items():
+    prefix = f"{layer.prefix}."
+    mapper = HYV4FlashForCausalLM.hf_to_vllm_mapper
+    for name, weight in mapper.apply(
+        (prefix + name, weight) for name, weight in weights.items()
+    ):
+        name = name.removeprefix(prefix)
         name = {
             "gate_proj.weight": "linear_gate.weight",
             "sinks": "learnable_sink_param",
-        }.get(name, name.replace("compressed_indexer.", "indexer."))
+        }.get(name, name)
         param = params[name]
-        getattr(param, "weight_loader", default_weight_loader)(param, weight)
+        loader = getattr(param, "weight_loader", default_weight_loader)
+        if (shard_id := getattr(weight, "shard_id", None)) is None:
+            loader(param, weight)
+        else:
+            loader(param, weight, shard_id)
         loaded.add(name)
     assert loaded == set(params)
 

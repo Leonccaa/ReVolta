@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.models.hy_v4_flash.sm70.cache import IndexPoolDecodeWorkspace, QuerySpan
 from vllm.models.hy_v4_flash.sm70.indexpool import FlashCompressedIndexer, expand_groups
 from vllm.models.hy_v4_flash.sm70.rotary import apply_rotary, rotary_phases
@@ -95,14 +96,38 @@ def test_indexpool_open_group_rope(cpu_vllm, image):
         rms_norm_eps=1e-5,
     )
     cpu_vllm.kernel_config.qsa_index_int8 = False
+    split_sizes = [
+        cfg.q_lora_rank,
+        2 * cfg.qk_rope_head_dim,
+        cfg.compressed_indexer_head_dim,
+        cfg.compressed_indexer_num_attention_heads,
+    ]
     with torch.random.fork_rng(devices=[]):
         torch.manual_seed(41)
         with set_default_torch_dtype(torch.float16):
             indexer = FlashCompressedIndexer(cpu_vllm, cfg, "indexer", 16)
-        for param in indexer.parameters():
+            fused_qkv_a_proj = MergedColumnParallelLinear(
+                cfg.hidden_size, split_sizes, bias=False, disable_tp=True
+            )
+        fused_qkv_a_proj.weight.zero_()
+        _, _, token_key_weight, head_weight = fused_qkv_a_proj.weight.split(split_sizes)
+        # Preserve the original draw order for the group selection fixture.
+        for param in (
+            indexer.intra_group_ape,
+            indexer.query_projection.weight,
+            head_weight,
+            token_key_weight,
+            indexer.token_key_norm.weight,
+            indexer.key_value_projection.weight,
+            indexer.key_gate_projection.weight,
+            indexer.key_norm.weight,
+        ):
             param.uniform_(-0.1, 0.1)
         hidden = torch.randn(13, 64).half()
-    keys = indexer.token_key_norm(indexer.token_key_projection(hidden)[0])
+    _, _, token_keys, head_weights = fused_qkv_a_proj(hidden)[0].split(
+        split_sizes, dim=-1
+    )
+    keys = indexer.token_key_norm(token_keys)
     q_c = hidden
     inv_freq = 1.0 / 1e7 ** (torch.arange(0, 64, 2, dtype=torch.float32) / 64)
     logical = torch.arange(13)
@@ -155,7 +180,8 @@ def test_indexpool_open_group_rope(cpu_vllm, image):
         )
         cos, sin = rotary_phases(rope[..., sl], inv_freq)
         selected = indexer.decode_groups(
-            hidden[sl],
+            token_keys[sl],
+            head_weights[sl],
             q_c[sl],
             rope[..., sl],
             inv_freq,
@@ -169,9 +195,7 @@ def test_indexpool_open_group_rope(cpu_vllm, image):
         upper = row // 4
         query = indexer.query_projection(q_c[sl])[0].view(1, 2, 64)
         query = reference_rotate(query, ref_cos[sl, None], ref_sin[sl, None])
-        weights = (
-            indexer.head_weight_projection(hidden[sl])[0].float() * (2 * 64) ** -0.5
-        )
+        weights = head_weights[sl].float() * (2 * 64) ** -0.5
         scores = (
             (query.float() @ expected[:upper].float().T).relu() * weights[..., None]
         ).sum(1)

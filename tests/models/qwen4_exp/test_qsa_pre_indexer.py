@@ -22,10 +22,13 @@ from vllm.models.qwen4_exp.nvidia.ops.qsa import (
     qsa_store_cache_rows,
 )
 from vllm.models.qwen4_exp.nvidia.ops.qsa_pre_indexer import (
+    QSAMainPrepare,
     qsa_pre_indexer,
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
+from vllm.v1.attention.kv_cache_view import KVCacheView, bind_planar_kv_cache
+from vllm.v1.attention.kv_codecs import resolve_kv_codec
 
 requires_qsa_kernels = pytest.mark.skipif(
     not current_platform.is_cuda() or not HAS_TRITON,
@@ -66,6 +69,147 @@ def _make_block_table(block_counts):
         table[request, :count] = physical_blocks[offset : offset + count]
         offset += count
     return table, num_blocks
+
+
+@pytest.mark.skipif(
+    os.environ.get("TRITON_INTERPRET") != "1" and not current_platform.is_cuda(),
+    reason="requires CUDA or the Triton interpreter",
+)
+@pytest.mark.parametrize(
+    ("rows", "kv_dtype", "mrope"), [(4, "int8", True), (16, "float16", False)]
+)
+def test_qwen4_fused_main_prepare(rows, kv_dtype, mrope):
+    device = "cpu" if os.environ.get("TRITON_INTERPRET") == "1" else "cuda"
+    torch.manual_seed(41)
+    hq, head_dim = 4, 256
+    positions = torch.arange(rows, device=device, dtype=torch.int64)
+    rope_positions = (
+        torch.stack((positions, positions + 1, positions + 3)) if mrope else positions
+    )
+    theta = torch.arange(rows + 3, device=device)[:, None] * torch.linspace(
+        0.1, 1, 32, device=device
+    )
+    cos_sin = torch.cat((theta.cos(), theta.sin()), dim=-1).half()
+    qkv = torch.randn(rows, (2 * hq + 2) * head_dim, dtype=torch.float16, device=device)
+    if kv_dtype == "int8":
+        qkv[0, -head_dim : -head_dim + 5] = torch.tensor(
+            [127, 0.5, 1.5, -0.5, -1.5], device=device
+        )
+    q_weight = torch.randn(head_dim, dtype=torch.float16, device=device) * 0.2
+    k_weight = q_weight.flip(0)
+    # Write both pages through a sliced carrier with a nonzero storage offset.
+    slots = positions + 31
+    slots[-1] = -1
+    if kv_dtype == "int8":
+        page_bytes = 32 * 2 * (head_dim + 4)
+        carrier = bind_planar_kv_cache(
+            torch.zeros(4 * page_bytes, device=device, dtype=torch.uint8),
+            num_blocks=2,
+            scheduler_block_size=32,
+            kernel_block_size=32,
+            num_heads=1,
+            head_size=head_dim,
+            page_size_bytes=page_bytes,
+            member_index=1,
+            member_count=2,
+        )
+    else:
+        carrier = torch.zeros(
+            4, 2, 32, 1, head_dim, dtype=torch.float16, device=device
+        )[1::2]
+    codec = resolve_kv_codec(kv_dtype)
+    assert codec is not None
+    view = KVCacheView.bind(carrier, codec, head_dim)
+    q_out = torch.empty(rows, hq, head_dim, dtype=torch.float16, device=device)
+    gate_out = torch.empty_like(q_out)
+    main = QSAMainPrepare(qkv, q_out, gate_out, q_weight, k_weight, EPS, view, slots)
+
+    side_q = qkv[:, : HQ * D]
+    side_k = qkv[:, -D:]
+    side_slots = positions % CR
+    side_page = torch.zeros((1, 1), dtype=torch.int32, device=device)
+    starts = torch.tensor([0, rows], dtype=torch.int32, device=device)
+    comp_slots = torch.where(positions % CR == CR - 1, positions // CR, -1)
+    work = torch.stack(
+        (torch.zeros_like(positions[: rows // CR]), positions[: rows // CR]), dim=1
+    )
+
+    def prepare(main_args):
+        side_out = torch.empty(rows, HQ, D, dtype=torch.float16, device=device)
+        ring = torch.zeros(1, CR, 1, D, dtype=torch.float16, device=device)
+        compressed = torch.zeros_like(ring)
+        qsa_pre_indexer(
+            side_q,
+            side_k,
+            rope_positions,
+            cos_sin,
+            q_weight[:D],
+            k_weight[:D],
+            EPS,
+            side_out,
+            ring,
+            side_slots,
+            side_page,
+            starts,
+            positions,
+            compressed,
+            comp_slots,
+            work,
+            compress_ratio=CR,
+            mrope_section=MROPE_SECTION if mrope else None,
+            rope_pos_offset=None,
+            main=main_args,
+        )
+        return side_out, ring, compressed
+
+    for actual, expected in zip(prepare(main), prepare(None)):
+        assert torch.equal(actual, expected)
+
+    raw_qg, raw_k, raw_v = qkv.split((2 * hq * head_dim, head_dim, head_dim), dim=-1)
+    raw_q, gate = raw_qg.view(rows, hq, 2 * head_dim).chunk(2, dim=-1)
+    pairs = torch.arange(32, device=device)
+    if mrope:
+        axes = torch.where(pairs % 3 == 1, 1, torch.where(pairs % 3 == 2, 2, 0))
+        rope_rows = rope_positions[axes, positions[:, None]]
+    else:
+        rope_rows = positions[:, None]
+    cos = cos_sin[rope_rows, pairs][:, None].float()
+    sin = cos_sin[rope_rows, pairs + 32][:, None].float()
+
+    def reference(x, weight):
+        normed = _gemma_rmsnorm(x, weight, EPS)
+        x1, x2, rest = normed.split((32, 32, 192), dim=-1)
+        return torch.cat(
+            (
+                x1.float() * cos - x2.float() * sin,
+                x2.float() * cos + x1.float() * sin,
+                rest,
+            ),
+            dim=-1,
+        ).half()
+
+    assert torch.equal(gate_out, gate)
+    torch.testing.assert_close(q_out, reference(raw_q, q_weight), atol=2e-3, rtol=2e-3)
+    pages = slots[:-1] // 32
+    offsets = slots[:-1] % 32
+    for payload, scale, ref in (
+        (view.key, view.key_scale, reference(raw_k[:, None], k_weight)),
+        (view.value, view.value_scale, raw_v[:, None]),
+    ):
+        written = payload[pages, offsets]
+        assert not payload[1, offsets[-1] + 1].count_nonzero()
+        if scale is None:
+            torch.testing.assert_close(written, ref[:-1], atol=2e-3, rtol=2e-3)
+        else:
+            f32 = ref[:-1].float()
+            expected_scale = (f32.abs().amax(dim=-1) / 127).clamp_min(1e-6)
+            expected_codes = (f32 / expected_scale[..., None]).round().clamp(-128, 127)
+            if payload is view.value:
+                assert torch.equal(scale[pages, offsets], expected_scale)
+                assert torch.equal(written, expected_codes.to(torch.int8))
+            else:
+                torch.testing.assert_close(scale[pages, offsets], expected_scale)
+                assert (written.float() - expected_codes).abs().max() <= 1
 
 
 @requires_qsa_kernels

@@ -625,6 +625,68 @@ def test_chunked_selection_allocates_scratch_only_for_generic_topk(monkeypatch, 
     assert events == ["score", "select", "expand"] * 3
 
 
+@pytest.mark.parametrize("fused", (False, True))
+def test_qwen4_compact_topk_expansion_dispatch(monkeypatch, fused):
+    from vllm.models.qwen4_exp.nvidia.ops import qsa_shared_key
+
+    rows, columns = 4, 2048
+    q = torch.empty(rows, 4, 128, dtype=torch.float16)
+    output = torch.full((rows, 2051), -2, dtype=torch.int32)
+    requests = torch.zeros(rows, dtype=torch.int32)
+    positions = torch.arange(8192, 8192 + rows)
+    lengths = torch.tensor([8196], dtype=torch.int32)
+    logits = torch.empty(rows, columns)
+    visible = torch.full((rows,), columns, dtype=torch.int32)
+    events = []
+
+    def fused_select(scores, closed, blocks, pos, seq, req, out, decode_batch):
+        assert scores is logits and closed is visible
+        assert torch.equal(pos, positions) and torch.equal(req, requests)
+        assert seq is lengths and out.data_ptr() == output.data_ptr()
+        assert blocks.shape == (rows, 512)
+        out.fill_(-1)
+        events.append("fused")
+
+    def expand(*args):
+        args[-1].fill_(-1)
+        events.append("expand")
+
+    monkeypatch.setenv("VLLM_SM70_QSA_COMPACT_TOPK", "1")
+    monkeypatch.setattr(qsa_ops, "_SM70_QSA_TOPK_LIBRARY", None)
+    monkeypatch.setattr(qsa_ops, "_use_sm70_qsa_indexer_cublas", lambda *a: False)
+    monkeypatch.setattr(qsa_ops, "_use_sm70_qsa_request_segments", lambda *a: False)
+    monkeypatch.setattr(qsa_ops, "_use_sm70_qsa_lexicographic_topk", lambda *a: True)
+    monkeypatch.setattr(qsa_ops, "qsa_mqa_paged", lambda *a, **kw: (logits, visible))
+    monkeypatch.setattr(qsa_shared_key, "load_operator", lambda: True)
+    monkeypatch.setattr(
+        torch.ops.vllm_sm70_qsa_indexer,
+        "run_compact_topk_expand",
+        fused_select,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        qsa_ops.ops,
+        "qsa_lexicographic_topk_v154",
+        lambda *a: events.append("select"),
+    )
+    monkeypatch.setattr(qsa_ops, "expand_qsa_block_indices_cuda", expand)
+
+    actual = qsa_ops.qsa_select_paged_tokens(
+        q,
+        torch.empty(1, columns, 1, 128),
+        torch.zeros(1, 1, dtype=torch.int32),
+        requests,
+        positions,
+        lengths,
+        2048,
+        4,
+        output,
+        fuse_topk_expand=fused,
+    )
+    assert actual is output and torch.all(output == -1)
+    assert events == (["fused"] if fused else ["select", "expand"])
+
+
 # The release configuration keeps 1CatAI #1171 opt-in; the native launcher reads
 # VLLM_SM70_QSA_COMPACT_TOPK once per process, so set it at collection
 # time (before any test runs).

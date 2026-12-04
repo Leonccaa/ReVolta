@@ -158,6 +158,7 @@ def test_target_forward_passes_projected_indices_only_during_decode(monkeypatch)
         num_kv_heads=1,
         head_dim=256,
         layer_name="model.layers.3.self_attn",
+        use_fused_qsa_prepare=False,
         _project_qkv_gate=lambda *a: (
             torch.empty(4, 1536),
             torch.empty(4, 256),

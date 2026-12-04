@@ -22,6 +22,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_world_size,
 )
 from vllm.forward_context import get_forward_context
+from vllm.logger import init_logger
 from vllm.model_executor.layers.attention.attention import (
     set_default_quant_scales,
 )
@@ -61,7 +62,8 @@ from vllm.v1.attention.backends.flash_attn import (
     FlashAttentionMetadataBuilder,
 )
 from vllm.v1.attention.backends.utils import PAD_SLOT_ID
-from vllm.v1.attention.kv_codecs import FP8_E4M3_PER_TOKEN_HEAD
+from vllm.v1.attention.kv_cache_view import KVCacheView
+from vllm.v1.attention.kv_codecs import FP8_E4M3_PER_TOKEN_HEAD, resolve_kv_codec
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     FullAttentionSpec,
@@ -109,11 +111,14 @@ from .ops.qsa_paged_fp16_h12 import (
     qsa_paged_h12,
     qsa_paged_h12_workspace,
 )
+from .ops.qsa_pre_indexer import QSAMainPrepare
 from .ops.qsa_request_segments import warmup_build_segments
 from .ops.sm70_dcp2 import get_sm70_dcp2_for_batch
 
 if TYPE_CHECKING:
     from .host_kv.history import HostHistoryLayer
+
+logger = init_logger(__name__)
 
 
 class Qwen4ExpQSAMetadataBuilder(FlashAttentionMetadataBuilder):
@@ -324,9 +329,8 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             raise NotImplementedError("QSA does not support sliding-window attention")
 
         num_tokens = attn_metadata.num_actual_tokens
-        output.zero_()
         if num_tokens == 0:
-            return output
+            return output.zero_()
 
         topk_buffer = getattr(layer, "topk_indices_buffer", None)
         if topk_buffer is None:
@@ -335,9 +339,6 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         token_to_req = token_to_req[:num_tokens]
         # This tree's FlashAttention cache ABI keeps K/V on dimension 1:
         # [num_blocks, 2, block_size, num_kv_heads, head_size].
-        from vllm.v1.attention.kv_cache_view import KVCacheView
-        from vllm.v1.attention.kv_codecs import resolve_kv_codec
-
         codec = resolve_kv_codec(self.kv_cache_dtype)
         if self.kv_cache_dtype == "auto" and kv_cache.dtype == torch.bfloat16:
             codec = resolve_kv_codec("bfloat16")
@@ -360,6 +361,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         from .ops.qsa import qsa_sparse_paged_attention
 
         if getattr(layer, "qsa_dcp_sharded", False):
+            output.zero_()
             if output_gate is None:
                 raise RuntimeError("QSA DCP requires its output gate")
             self._forward_qsa_dcp(
@@ -384,6 +386,9 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             and sequence_lengths is not None
             and not get_forward_context().additional_kwargs.get("qsa_has_prefill")
         ):
+            # The merge writes every active element, including empty selections.
+            if num_tokens < output.shape[0]:
+                output[num_tokens:].zero_()
             qsa_gpu_history(
                 query[:num_tokens],
                 key_cache,
@@ -399,6 +404,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             )
             return output
 
+        output.zero_()
         draft_scales = layer.qsa_draft_native_scales
         if (
             draft_scales is not None or layer.sm70_qsa_paged_int8_h6
@@ -1368,6 +1374,13 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             quant_config=quant_config,
             prefix=f"{prefix}.indexer",
         )
+        self.use_fused_qsa_prepare = (
+            self.sm70_qsa_device_history
+            and not self.qsa_dcp_sharded
+            and self.num_heads == 4
+            and self.use_fused_qk_norm_rope_gate
+            and self.indexer.use_fused_pre_indexer
+        )
         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self._set_topk_indices_buffer(
             max_tokens=max_tokens,
@@ -1634,7 +1647,40 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         if side_metadata.num_actual_tokens != num_tokens:
             raise RuntimeError("QSA main and side metadata token counts disagree")
-        if os.getenv("VLLM_QSA_KV_CALIBRATION_DIR"):
+        calibrating = os.getenv("VLLM_QSA_KV_CALIBRATION_DIR")
+        reuse_selection = (
+            self.sm70_qsa_device_history
+            and not self.qsa_dcp_sharded
+            and self.indexer.skip_topk
+        )
+        main_prepare = None
+        if query.ndim == 2:
+            # The opt-in forward path passes the packed projection in query.
+            qkv = query
+            if reuse_selection or calibrating:
+                q, k, v, output_gate = self._project_qkv_gate(qkv, positions)
+                query = q.view(-1, self.num_heads, self.head_dim)
+                key = k.view(-1, self.num_kv_heads, self.head_dim)
+                value = v.view_as(key)
+            else:
+                codec = resolve_kv_codec(self.kv_cache_dtype)
+                assert codec is not None
+                query = qkv.new_empty((num_tokens, self.num_heads, self.head_dim))
+                output_gate = torch.empty_like(query)
+                main_prepare = QSAMainPrepare(
+                    qkv[:num_tokens],
+                    query,
+                    output_gate,
+                    self.q_norm.weight,
+                    self.k_norm.weight,
+                    self.q_norm.variance_epsilon,
+                    KVCacheView.bind(self.kv_cache, codec, self.head_dim),
+                    main_metadata.slot_mapping,
+                )
+                logger.info_once(
+                    "Using fused SM70 H4 QSA prepare (%s).", self.kv_cache_dtype
+                )
+        if calibrating:
             from .ops.qsa_kv_calibration import observe_qsa_kv
 
             observe_qsa_kv(
@@ -1646,11 +1692,15 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         selected = self.topk_indices_buffer[:num_queries]
         # Later drafts that reuse step-0 selections do not read speculative
         # side-key rows. The next step 0 writes the accepted rows.
-        if not (
-            self.sm70_qsa_device_history
-            and not self.qsa_dcp_sharded
-            and self.indexer.skip_topk
-        ):
+        if main_prepare is not None:
+            selected = self.indexer(
+                hidden_states,
+                positions,
+                selected,
+                row_indices=row_indices,
+                main_prepare=main_prepare,
+            )
+        elif not reuse_selection:
             selected = self.indexer(
                 hidden_states, positions, selected, row_indices=row_indices
             )
@@ -1665,7 +1715,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             "qsa",
             selected,
         )
-        self._write_main_kv(key, value, main_metadata.slot_mapping)
+        if main_prepare is None:
+            self._write_main_kv(key, value, main_metadata.slot_mapping)
         token_to_req = side_metadata.token_to_req
         logical_positions = side_metadata.logical_positions
         if row_indices is not None:
@@ -1780,16 +1831,28 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             )
         else:
             qkv, _ = self.qkv_proj(hidden_states)
-        q, k, v, gate = self._project_qkv_gate(qkv, positions)
         num_tokens = hidden_states.shape[0]
-        query = q.view(num_tokens, self.num_heads, self.head_dim)
+        fused_prepare = (
+            self.use_fused_qsa_prepare
+            and num_tokens <= QSA_GPU_HISTORY_MAX_ROWS
+            and not self.indexer.skip_topk
+        )
+        if fused_prepare:
+            query = qkv
+            _, k, v = qkv.split((2 * self.q_size, self.kv_size, self.kv_size), dim=-1)
+            gate = None
+        else:
+            q, k, v, gate = self._project_qkv_gate(qkv, positions)
+            query = q.view(num_tokens, self.num_heads, self.head_dim)
         key = k.view(num_tokens, self.num_kv_heads, self.head_dim)
         value = v.view(num_tokens, self.num_kv_heads, self.head_dim)
+        num_queries = num_tokens if row_indices is None else row_indices.numel()
+        if fused_prepare or row_indices is not None:
+            attn_output = query.new_empty((num_queries, self.num_heads, self.head_dim))
+        else:
+            attn_output = torch.empty_like(query)
         encoded_layer_name = _encode_layer_name(self.layer_name)
         if row_indices is not None:
-            attn_output = query.new_empty(
-                (row_indices.numel(), self.num_heads, self.head_dim)
-            )
             self._run_qsa(
                 indexer_input,
                 positions,
@@ -1801,7 +1864,6 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 row_indices=row_indices,
             )
         elif current_platform.opaque_attention_op():
-            attn_output = torch.empty_like(query)
             torch.ops.vllm.qwen4_exp_qsa_with_output(
                 indexer_input,
                 positions,
@@ -1813,7 +1875,6 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 encoded_layer_name,
             )
         else:
-            attn_output = torch.empty_like(query)
             qwen4_exp_qsa_with_output(
                 indexer_input,
                 positions,

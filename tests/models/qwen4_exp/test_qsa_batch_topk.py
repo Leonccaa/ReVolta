@@ -75,6 +75,45 @@ def test_empty_batch_topk():
     torch.ops._C.qsa_lexicographic_topk(logits, lengths, output, 512, True)
 
 
+@pytest.mark.parametrize("rows", (4, 16))
+def test_qwen4_compact_topk_with_expansion_is_exact(rows):
+    from vllm.models.qwen4_exp.nvidia.ops.qsa import expand_qsa_block_indices_cuda
+    from vllm.models.qwen4_exp.nvidia.ops.qsa_shared_key import load_operator
+
+    assert load_operator()
+    device = "cuda"
+    columns = 4096
+    scores = (torch.arange(columns + 3, device=device) % 17).float()
+    logits = scores.repeat(rows, 1)[:, :columns]
+    # Exercise a short unranked prefix, decode-ranked prefix, and a long
+    # compact prefix. Include equal cutoff scores and all open-block widths.
+    requests = torch.arange(rows, device=device, dtype=torch.int32) % 3
+    lengths = torch.tensor([448, 8216, 15832], device=device, dtype=torch.int32)
+    positions = lengths[requests].long() - 8 + (torch.arange(rows, device=device) % 4)
+    visible = (
+        torch.minimum(positions + 1, lengths[requests])
+        .div(4, rounding_mode="floor")
+        .int()
+    )
+    blocks = torch.empty(rows, 512, device=device, dtype=torch.int32)
+    actual = torch.empty(rows, 2051, device=device, dtype=torch.int32)
+    torch.ops._C.qsa_lexicographic_topk_v154(logits, visible, blocks, 512, True)
+    expected = expand_qsa_block_indices_cuda(
+        blocks, positions, lengths, requests, 4, 2048
+    )
+    torch.ops.vllm_sm70_qsa_indexer.run_compact_topk_expand(
+        logits,
+        visible,
+        blocks,
+        positions,
+        lengths,
+        requests,
+        actual,
+        True,
+    )
+    assert torch.equal(actual, expected)
+
+
 @pytest.mark.parametrize(
     "rows,columns",
     [(1, 32767), (4, 32768), (5, 8364), (20, 32844), (32, 65600), (33, 32844)],

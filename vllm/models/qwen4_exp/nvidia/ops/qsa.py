@@ -1956,6 +1956,7 @@ def qsa_select_paged_tokens(
     prefill_ranges: tuple[tuple[int, int], ...] = (),
     batch_query_starts: torch.Tensor | None = None,
     fused_topk: bool = False,
+    fuse_topk_expand: bool = False,
     tp_group: Any = None,
 ) -> torch.Tensor:
     """Score and select QSA indices, using a host bound when available.
@@ -2178,6 +2179,24 @@ def qsa_select_paged_tokens(
         and envs.VLLM_SM70_QSA_COMPACT_TOPK
         and _SM70_QSA_TOPK_LIBRARY is None
     )
+    compact_topk_expand = None
+    if (
+        fuse_topk_expand
+        and compact_batch_topk
+        and world == 1
+        and not prefill_ranges
+        and not tp_step
+        and (token_topk, compress_ratio) == (2048, 4)
+        and out.stride(1) == 1
+        and query_positions.dtype == torch.int64
+        and sequence_lengths.dtype == token_to_req.dtype == torch.int32
+    ):
+        from .qsa_shared_key import load_operator
+
+        if load_operator():
+            compact_topk_expand = getattr(
+                torch.ops.vllm_sm70_qsa_indexer, "run_compact_topk_expand", None
+            )
     topk_workspace = (
         None
         if exact_topk
@@ -2258,6 +2277,19 @@ def qsa_select_paged_tokens(
             if tp_step
             else blocks_buffer[: row_end - row_start]
         )
+        if compact_topk_expand is not None and logits.shape[1] >= 2048:
+            compact_topk_expand(
+                logits,
+                visible_blocks,
+                blocks,
+                query_positions[row_slice],
+                sequence_lengths,
+                token_to_req[row_slice],
+                out[row_slice],
+                _SM70_QSA_MTP_TOPK,
+            )
+            logger.info_once("Using SM70 QSA compact Top-512 with token expansion.")
+            continue
         use_cooperative_topk = (
             blocks.shape[0] <= 32
             and logits.stride(0) % 4 == 0

@@ -21,6 +21,7 @@ from vllm.models.qwen4_exp.nvidia.ops.qsa_device_history import (
 )
 from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAFlashAttentionImpl
 from vllm.triton_utils import triton
+from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
 from vllm.v1.attention.kv_cache_view import (
     KVCacheView,
     bind_attention_cache,
@@ -349,7 +350,7 @@ def test_h4_gpu_history_dispatch(rows, dtype, enabled, prefill, hits, monkeypatc
     view = KVCacheView.bind(carrier, codec, 256)
     q = torch.empty(rows + 1, 4, 512, dtype=torch.float16)[..., :256]
     gate = torch.zeros(rows + 1, 1024, dtype=torch.float16)
-    out = torch.empty(rows + 1, 4, 256, dtype=torch.float16)
+    out = torch.full((rows + 1, 4, 256), 7, dtype=torch.float16)
     indices = torch.full((rows + 1, WIDTH), -1, dtype=torch.int32)
     # Full logical pages may arrive out of order, before the retained tail.
     indices[:, :11] = torch.tensor(
@@ -396,10 +397,12 @@ def test_h4_gpu_history_dispatch(rows, dtype, enabled, prefill, hits, monkeypatc
         assert partial.shape == (rows * 4 * 33, 256)
         assert partial.data_ptr() == reserved_partial.data_ptr()
         assert state.shape == (rows * 4 * 33, 2)
+        assert torch.all(output == 7)
         output.fill_(2)
         calls.append("native")
 
     def fallback(query, k, v, selection, table, requests, output, **kwargs):
+        assert not output.count_nonzero()
         output.fill_(2)
         calls.append("page4")
 
@@ -487,6 +490,85 @@ def test_h4_mtp_retained_selection_keeps_main_kv_write(
     assert torch.equal(selection, saved)
     owner._write_main_kv.assert_called_once_with(key, value, slot_mapping)
     owner.impl.forward_qsa.assert_called_once()
+
+
+def test_h4_fused_mtp_prepare_writes_every_row_before_last_row_selection():
+    rows = 4
+    positions = torch.arange(rows)
+    slots = positions + 32
+    selected_rows = torch.tensor([3])
+    selection = torch.full((rows, WIDTH), -1, dtype=torch.int32)
+    qkv = torch.zeros(rows, 2560, dtype=torch.float16)
+    cache = torch.empty(2, 2, 32, 1, 256, dtype=torch.float16)
+    norm = SimpleNamespace(weight=torch.ones(256), variance_epsilon=1e-6)
+
+    def indexer(hidden, pos, out, *, row_indices, main_prepare):
+        assert row_indices is selected_rows
+        assert main_prepare.slots is slots
+        assert main_prepare.qkv.data_ptr() == qkv.data_ptr()
+        assert main_prepare.cache.key.data_ptr() == cache.data_ptr()
+        main_prepare.q.copy_(positions[:, None, None])
+        main_prepare.gate.copy_(positions[:, None, None] + 1)
+        return out
+
+    indexer = Mock(side_effect=indexer)
+    indexer.skip_topk = False
+    indexer.output_width = WIDTH
+    indexer.raw_key_cache.prefix = "raw"
+    owner = SimpleNamespace(
+        layer_name="qsa",
+        indexer=indexer,
+        kv_cache=cache,
+        kv_cache_dtype="float16",
+        _qsa_kv_scales_finalized=True,
+        topk_indices_buffer=selection,
+        sm70_qsa_device_history=True,
+        qsa_dcp_sharded=False,
+        num_heads=4,
+        head_dim=256,
+        q_norm=norm,
+        k_norm=norm,
+        _write_main_kv=Mock(),
+        impl=SimpleNamespace(forward_qsa=Mock()),
+    )
+    lengths = torch.tensor([rows], dtype=torch.int32)
+    metadata = {
+        "qsa": FlashAttentionMetadata(
+            num_actual_tokens=rows,
+            max_query_len=rows,
+            query_start_loc=torch.tensor([0, rows], dtype=torch.int32),
+            max_seq_len=rows,
+            seq_lens=lengths,
+            block_table=torch.tensor([[1]], dtype=torch.int32),
+            slot_mapping=slots,
+            use_cascade=False,
+            common_prefix_len=0,
+            cu_prefix_query_lens=None,
+            prefix_kv_lens=None,
+            suffix_kv_lens=None,
+        ),
+        "raw": SimpleNamespace(
+            num_actual_tokens=rows,
+            token_to_req=torch.zeros(rows, dtype=torch.int32),
+            logical_positions=positions,
+            seq_lens=lengths,
+        ),
+    }
+    with set_forward_context(metadata, VllmConfig()):
+        qsa_owner.Qwen4ExpQSAAttention._run_qsa(
+            owner,
+            torch.empty(rows, 2048),
+            positions,
+            qkv,
+            qkv,
+            qkv,
+            qkv.new_empty((1, 4, 256)),
+            row_indices=selected_rows,
+        )
+    owner._write_main_kv.assert_not_called()
+    args, kwargs = owner.impl.forward_qsa.call_args
+    assert args[1].shape == (1, 4, 256) and torch.all(args[1] == 3)
+    assert torch.all(kwargs["output_gate"] == 4)
 
 
 def _require_cuda_reader():

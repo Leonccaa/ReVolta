@@ -29,7 +29,7 @@ from ..common.qsa_cache import (
     qsa_index_dcp_sharded,
 )
 from ..common.qsa_index_codec import QSA_INDEX_KEY_DIM
-from .ops.qsa_pre_indexer import qsa_pre_indexer
+from .ops.qsa_pre_indexer import QSAMainPrepare, qsa_pre_indexer
 
 
 def apply_qsa_rope(
@@ -242,6 +242,7 @@ class QSAIndexer(nn.Module):
         select: bool = True,
         *,
         row_indices: torch.Tensor | None = None,
+        main_prepare: QSAMainPrepare | None = None,
     ) -> torch.Tensor:
         """Write key caches and optionally select request-relative token indices."""
 
@@ -319,6 +320,7 @@ class QSAIndexer(nn.Module):
                     if raw_key_state_cache.rope_position_cache is not None
                     else None
                 ),
+                main=main_prepare,
             )
         else:
             # The torch reference also works where FlashInfer's CuTe RMSNorm
@@ -429,6 +431,7 @@ class QSAIndexer(nn.Module):
                 compressed_metadata.query_start_loc if uniform_decode else None
             ),
             fused_topk=self.fused_topk and uniform_decode,
+            fuse_topk_expand=main_prepare is not None,
             tp_group=self.prefill_tp_group,
         )
 

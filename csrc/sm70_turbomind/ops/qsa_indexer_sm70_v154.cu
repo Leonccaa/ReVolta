@@ -18,6 +18,8 @@
 #include <torch/types.h>
 #include <pybind11/pybind11.h>
 
+#include "../../qsa_lexicographic_topk.cuh"
+
 namespace {
 
 constexpr int kTopK = 512;
@@ -1117,6 +1119,68 @@ void mqa_topk_out(torch::Tensor output, torch::Tensor scores,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+__global__
+__launch_bounds__(vllm::qsa::kLexicographicTopKThreads) void qsa_compact_topk_expand_kernel(
+    const float* scores, const int32_t* visible, int32_t* blocks,
+    const int64_t* positions, const int32_t* lengths, const int32_t* requests,
+    int32_t* output, uint32_t rows, uint32_t columns, uint32_t score_stride,
+    int32_t num_requests, int64_t out_stride, bool decode_batch) {
+  using namespace vllm::qsa;
+  constexpr int Capacity = 3584;
+  constexpr int MinLength = 2048;
+  constexpr int Ratio = 4;
+  constexpr int Width = kTopK * Ratio + Ratio - 1;
+  using Sort = cub::BlockRadixSort<uint32_t, kLexicographicTopKThreads, 1>;
+  __shared__ union {
+    CompactTopKShared<Capacity> compact;
+    LexicographicTopKShared<kTopK> exact;
+    LexicographicDecodeTopKShared<kTopK, Capacity> decode;
+    typename Sort::TempStorage sort;
+  } shared;
+  qsa_lexicographic_compact_topk_body<kTopK, Capacity, MinLength, true, false>(
+      scores, visible, blocks, rows, columns, score_stride, decode_batch,
+      shared);
+  __syncthreads();
+
+  const uint32_t row = blockIdx.x;
+  const int32_t request = requests[row];
+  const int32_t length =
+      request >= 0 && request < num_requests ? lengths[request] : 0;
+  const int64_t end = positions[row] + 1;
+  const int64_t full = end / Ratio;
+  const int64_t count =
+      min(min(full, int64_t(length / Ratio)), int64_t(kTopK)) * Ratio;
+  const int64_t tail_start = full * Ratio;
+  const int64_t tail_size = end - tail_start;
+  const int32_t* chosen = blocks + int64_t(row) * kTopK;
+  int32_t* dst = output + int64_t(row) * out_stride;
+  for (int col = threadIdx.x; col < Width; col += blockDim.x) {
+    int64_t token = -1;
+    if (col < count) {
+      token = chosen[col / Ratio] * Ratio + col % Ratio;
+    } else if (col - count < tail_size) {
+      token = tail_start + col - count;
+    }
+    dst[col] = token >= 0 && token < length ? static_cast<int32_t>(token) : -1;
+  }
+}
+
+void compact_topk_expand(torch::Tensor scores, torch::Tensor visible,
+                         torch::Tensor blocks, torch::Tensor positions,
+                         torch::Tensor lengths, torch::Tensor requests,
+                         torch::Tensor output, bool decode_batch) {
+  const c10::cuda::CUDAGuard guard(scores.device());
+  qsa_compact_topk_expand_kernel<<<scores.size(0),
+                                   vllm::qsa::kLexicographicTopKThreads, 0,
+                                   at::cuda::getCurrentCUDAStream()>>>(
+      scores.data_ptr<float>(), visible.data_ptr<int32_t>(),
+      blocks.data_ptr<int32_t>(), positions.data_ptr<int64_t>(),
+      lengths.data_ptr<int32_t>(), requests.data_ptr<int32_t>(),
+      output.data_ptr<int32_t>(), scores.size(0), scores.size(1),
+      scores.stride(0), lengths.numel(), output.stride(0), decode_batch);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(vllm_sm70_qsa_indexer, m) {
@@ -1133,4 +1197,9 @@ TORCH_LIBRARY_FRAGMENT(vllm_sm70_qsa_indexer, m) {
       "Tensor table, Tensor requests, Tensor positions, Tensor lengths, "
       "float divisor, int compress) -> ()");
   m.impl("run_topk", torch::kCUDA, &mqa_topk_out);
+  m.def(
+      "run_compact_topk_expand(Tensor scores, Tensor visible, Tensor(a!) "
+      "blocks, Tensor positions, Tensor lengths, Tensor requests, "
+      "Tensor(b!) output, bool decode_batch) -> ()");
+  m.impl("run_compact_topk_expand", torch::kCUDA, &compact_topk_expand);
 }

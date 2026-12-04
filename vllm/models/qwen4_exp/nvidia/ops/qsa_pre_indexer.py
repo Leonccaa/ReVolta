@@ -1,12 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Fused QSA pre-indexer kernel for Qwen4Exp."""
+"""Fused QSA pre-indexer and optional main-attention preparation."""
+
+from typing import NamedTuple
 
 import torch
 
 from vllm.triton_utils import tl, triton
+from vllm.v1.attention.kv_cache_view import KVCacheView
 
 from .qsa_index_codec import store_index_int8_row
+
+
+class QSAMainPrepare(NamedTuple):
+    qkv: torch.Tensor
+    q: torch.Tensor
+    gate: torch.Tensor
+    q_norm: torch.Tensor
+    k_norm: torch.Tensor
+    eps: float
+    cache: KVCacheView
+    slots: torch.Tensor
 
 
 @triton.jit
@@ -82,12 +96,139 @@ def _norm_rope(
     return tl.reshape(result, (TILE_T, TILE_H, D))
 
 
+@triton.jit
+def _store_main_kv_row(
+    cache, scale_cache, page, token, cache_strides, scale_strides, values
+):
+    dims = tl.arange(0, values.shape[0])
+    dst = cache + page * cache_strides[0] + token * cache_strides[1] + dims
+    if cache.dtype.element_ty == tl.int8:
+        x = values.to(tl.float32)
+        scale = tl.maximum(tl.div_rn(tl.max(tl.abs(x), axis=0), 127.0), 1e-6)
+        scaled = tl.div_rn(x, scale)
+        lower = tl.floor(scaled)
+        frac = scaled - lower
+        base = lower.to(tl.int32)
+        rounded = base + ((frac > 0.5) | ((frac == 0.5) & ((base & 1) != 0))).to(
+            tl.int32
+        )
+        tl.store(dst, tl.maximum(tl.minimum(rounded, 127), -128).to(tl.int8))
+        tl.store(
+            scale_cache + page * scale_strides[0] + token * scale_strides[1], scale
+        )
+    else:
+        tl.store(dst, values)
+
+
+@triton.jit
+def _prepare_main_head(
+    pid,
+    pos_ptr,
+    pos_stride_axis,
+    pos_stride_token,
+    cos_sin_ptr,
+    main,
+    IS_2D_POSITIONS: tl.constexpr,
+    MROPE_H: tl.constexpr,
+    MROPE_W: tl.constexpr,
+):
+    # Main-attention CTAs from vLLM #57097, with separate K/V and scale planes.
+    (
+        qkv,
+        qkv_stride,
+        q_out,
+        gate_out,
+        q_norm,
+        k_norm,
+        eps,
+        k_cache,
+        v_cache,
+        k_scale,
+        v_scale,
+        k_strides,
+        v_strides,
+        ks_strides,
+        vs_strides,
+        slots,
+        page_size,
+    ) = main
+    HQ: tl.constexpr = 4
+    D: tl.constexpr = 256
+    HALF_ROPE: tl.constexpr = 32
+    token = pid // (HQ + 1)
+    head = pid % (HQ + 1)
+    is_key = head == HQ
+    dims = tl.arange(0, D)
+    rot = tl.arange(0, HALF_ROPE)
+    src = qkv + token * qkv_stride + 2 * head * D
+    norm = tl.where(is_key, k_norm, q_norm)
+    x = tl.load(src + dims).to(tl.float32)
+    inv_rms = tl.rsqrt(tl.sum(x * x, axis=0) / D + eps)
+    weights = tl.load(norm + dims).to(tl.float32) + 1.0
+    y = (x * inv_rms * weights).to(tl.float16)
+    x1 = (
+        (
+            tl.load(src + rot).to(tl.float32)
+            * inv_rms
+            * (tl.load(norm + rot).to(tl.float32) + 1.0)
+        )
+        .to(tl.float16)
+        .to(tl.float32)
+    )
+    x2 = (
+        (
+            tl.load(src + HALF_ROPE + rot).to(tl.float32)
+            * inv_rms
+            * (tl.load(norm + HALF_ROPE + rot).to(tl.float32) + 1.0)
+        )
+        .to(tl.float16)
+        .to(tl.float32)
+    )
+    pos = tl.load(pos_ptr + token * pos_stride_token).to(tl.int64)
+    if IS_2D_POSITIONS:
+        pos_h = tl.load(pos_ptr + pos_stride_axis + token * pos_stride_token)
+        pos_w = tl.load(pos_ptr + 2 * pos_stride_axis + token * pos_stride_token)
+        is_h = (rot % 3 == 1) & (rot <= 3 * MROPE_H)
+        is_w = (rot % 3 == 2) & (rot <= 3 * MROPE_W)
+        pos = tl.where(is_h, pos_h, tl.where(is_w, pos_w, pos))
+    cos = tl.load(cos_sin_ptr + pos * (2 * HALF_ROPE) + rot).to(tl.float32)
+    sin = tl.load(cos_sin_ptr + pos * (2 * HALF_ROPE) + HALF_ROPE + rot).to(tl.float32)
+    y1 = (x1 * cos - x2 * sin).to(tl.float16)
+    y2 = (x2 * cos + x1 * sin).to(tl.float16)
+    if is_key:
+        slot = tl.load(slots + token).to(tl.int64)
+        if slot >= 0:
+            page = slot // page_size
+            offset = slot % page_size
+            # Pad each rotary half to one full head before selecting the lanes
+            # to replace. INT8 reduction must see the final half-precision K.
+            first = tl.gather(y1, dims % HALF_ROPE, axis=0)
+            second = tl.gather(y2, dims % HALF_ROPE, axis=0)
+            key = tl.where(
+                dims < HALF_ROPE, first, tl.where(dims < 2 * HALF_ROPE, second, y)
+            )
+            value = tl.load(src + D + dims)
+            _store_main_kv_row(
+                k_cache, k_scale, page, offset, k_strides, ks_strides, key
+            )
+            _store_main_kv_row(
+                v_cache, v_scale, page, offset, v_strides, vs_strides, value
+            )
+    else:
+        out = (token * HQ + head) * D
+        tl.store(q_out + out + rot, y1)
+        tl.store(q_out + out + HALF_ROPE + rot, y2)
+        tl.store(q_out + out + dims, y, dims >= 2 * HALF_ROPE)
+        tl.store(gate_out + out + dims, tl.load(src + D + dims))
+
+
 @triton.jit(
     do_not_specialize=[
         "num_tokens",
         "num_state_blocks",
         "num_compressed_blocks",
         "num_k_work",
+        "num_index_work",
         "cos_sin_rows",
     ]
 )
@@ -124,6 +265,9 @@ def _qsa_pre_indexer_kernel(
     num_state_blocks,
     num_compressed_blocks,
     num_k_work,
+    num_index_work,
+    main,
+    HAS_MAIN: tl.constexpr,
     HQ: tl.constexpr,
     D: tl.constexpr,
     TILE_T_Q: tl.constexpr,
@@ -139,6 +283,19 @@ def _qsa_pre_indexer_kernel(
     MROPE_W: tl.constexpr,
 ):
     pid = tl.program_id(0)
+    if HAS_MAIN and pid >= num_index_work:
+        _prepare_main_head(
+            pid - num_index_work,
+            pos_ptr,
+            pos_stride_axis,
+            pos_stride_token,
+            cos_sin_ptr,
+            main,
+            IS_2D_POSITIONS,
+            MROPE_H,
+            MROPE_W,
+        )
+        return
     # K work occupies the first programs; the remaining programs tile Q. This
     # keeps both paths in one launch while leaving their register shapes
     # independent.
@@ -440,6 +597,7 @@ def qsa_pre_indexer(
     compress_ratio: int,
     mrope_section: tuple[int, int, int] | None,
     rope_pos_offset: int | None,
+    main: QSAMainPrepare | None = None,
 ) -> None:
     """Normalize Q, compress K, then update the circular raw state."""
     num_tokens = q.shape[0]
@@ -480,7 +638,33 @@ def qsa_pre_indexer(
         TILE_T_Q, TILE_H_Q = 2, 4
     num_k_work = k_work_metadata.shape[0]
     num_q_work = triton.cdiv(num_tokens, TILE_T_Q) * triton.cdiv(num_q_heads, TILE_H_Q)
-    _qsa_pre_indexer_kernel[(num_k_work + num_q_work,)](
+    num_index_work = num_k_work + num_q_work
+    num_main_work = 0
+    main_args: tuple[object, ...] = ()
+    if main is not None:
+        main_cache = main.cache
+        ks, vs = main_cache.key_scale, main_cache.value_scale
+        num_main_work = num_tokens * (main.q.shape[1] + main_cache.key.shape[2])
+        main_args = (
+            main.qkv,
+            main.qkv.stride(0),
+            main.q,
+            main.gate,
+            main.q_norm,
+            main.k_norm,
+            main.eps,
+            main_cache.key,
+            main_cache.value,
+            ks,
+            vs,
+            main_cache.key.stride()[:2],
+            main_cache.value.stride()[:2],
+            ks.stride()[:2] if ks is not None else (),
+            vs.stride()[:2] if vs is not None else (),
+            main.slots,
+            main_cache.key.shape[1],
+        )
+    _qsa_pre_indexer_kernel[(num_index_work + num_main_work,)](
         q,
         q.stride(0),
         k,
@@ -513,6 +697,9 @@ def qsa_pre_indexer(
         state_cache.shape[0],
         compressed_cache.shape[0],
         num_k_work,
+        num_index_work,
+        main_args,
+        HAS_MAIN=main is not None,
         HQ=num_q_heads,
         D=head_dim,
         TILE_T_Q=TILE_T_Q,

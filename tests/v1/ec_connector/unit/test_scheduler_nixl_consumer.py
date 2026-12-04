@@ -7,7 +7,7 @@ import pytest
 import torch
 
 import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
-from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
+from tests.v1.ec_connector.unit.utils import create_ec_vllm_config, scheduler_step
 from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
     ECSharedRegion,
 )
@@ -135,7 +135,7 @@ def test_new_remote_read_defers_then_completes(monkeypatch):
     assert s.ensure_cache_available(req, 0) is False
     assert "h1" in s._in_flight
     assert "h1" in fake.started
-    s.build_connector_meta(scheduler_output=None)  # re-arms _first_in_batch
+    s.build_connector_meta(scheduler_output=scheduler_step())  # re-arms _first_in_batch
 
     # Session reports completion this step.
     fake._results.completed.add("h1")
@@ -149,7 +149,7 @@ def test_new_remote_read_defers_then_completes(monkeypatch):
     # The scheduler now allocates encoder input; the ready entry loads through
     # the same local path as a natively cached encoding.
     s.update_state_after_alloc(req, 0)
-    meta = s.build_connector_meta(scheduler_output=None)
+    meta = s.build_connector_meta(scheduler_output=scheduler_step())
     _, blocks, shape = meta.loads["h1"]
     assert len(blocks) == 2
     assert shape == (1, width)
@@ -167,12 +167,12 @@ def test_cancelled_request_read_completes_without_another_admit(monkeypatch):
     scheduler._sessions[("h", 1)] = session
     request = _Request([_Feature("h1", 1)], params=_params("h1", 1))
     assert not scheduler.ensure_cache_available(request, 0)
-    scheduler.build_connector_meta(scheduler_output=None)
+    scheduler.build_connector_meta(scheduler_output=scheduler_step())
 
     # The cancelled request is no longer presented to the connector.
     session._results.completed.add("h1")
     assert scheduler.has_pending_push_work()
-    metadata = scheduler.build_connector_meta(scheduler_output=None)
+    metadata = scheduler.build_connector_meta(scheduler_output=scheduler_step())
 
     assert not metadata.loads
     assert scheduler.has_cache_item("h1")
@@ -220,7 +220,7 @@ def test_failed_read_falls_back_only_with_local_input(monkeypatch, payload):
 
     # Step 1: start the read.
     assert s.ensure_cache_available(req, 0) is False
-    s.build_connector_meta(scheduler_output=None)
+    s.build_connector_meta(scheduler_output=scheduler_step())
 
     fake._results.tombstoned.add("h1")
     s._sessions[("h", 1)] = fake
@@ -234,7 +234,7 @@ def test_failed_read_falls_back_only_with_local_input(monkeypatch, payload):
     assert s.take_unavailable_requests() == set()
     if can_fallback:
         # A later scheduling step must not retry the failed remote source.
-        s.build_connector_meta(scheduler_output=None)
+        s.build_connector_meta(scheduler_output=scheduler_step())
         assert s.ensure_cache_available(req, 0)
         assert fake.started == ["h1"]
     s.shutdown()
@@ -261,7 +261,7 @@ def test_remote_wait_budget_survives_retries_and_long_steps(monkeypatch, retry):
         now[0] = 1000.0 + elapsed
         if retry:
             fake._results.retryable.add("h1")
-        s.build_connector_meta(scheduler_output=None)
+        s.build_connector_meta(scheduler_output=scheduler_step())
         assert not s.ensure_cache_available(req, 0)
         assert s.take_unavailable_requests() == ({"r1"} if elapsed > 60 else set())
     assert len(fake.started) == (3 if retry else 1)
@@ -311,7 +311,7 @@ def test_retryable_read_re_requests_without_admitting(monkeypatch):
     req = _Request([_Feature("h1", 1)], params=_params("h1", 1))
 
     assert s.ensure_cache_available(req, 0) is False
-    s.build_connector_meta(scheduler_output=None)
+    s.build_connector_meta(scheduler_output=scheduler_step())
 
     # Producer's save has not landed: retryable, not tombstoned.
     fake._results.retryable.add("h1")
@@ -506,11 +506,11 @@ def test_peer_down_frees_blocks_once_the_read_settles(monkeypatch):
     assert ("h", 1) not in s._sessions
 
     assert s.has_pending_push_work()
-    s.build_connector_meta(scheduler_output=None)
+    s.build_connector_meta(scheduler_output=scheduler_step())
     assert s._cache.get("h1") is not None  # still being written
 
     data.check_xfer_state.return_value = "DONE"
-    s.build_connector_meta(scheduler_output=None)
+    s.build_connector_meta(scheduler_output=scheduler_step())
     assert s._cache.get("h1") is None
     assert s._orphaned_xfers == []
     assert not s.has_pending_push_work()

@@ -4,6 +4,7 @@ import numpy as np
 import torch
 
 from vllm import envs
+from vllm._custom_ops import swap_blocks_batch
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.model_executor.models.interfaces import SupportsMultiModal
@@ -12,7 +13,7 @@ from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.multimodal.registry import MultiModalRegistry
 from vllm.multimodal.utils import group_and_batch_mm_kwargs
 from vllm.utils.mem_utils import format_gib
-from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache, HostEncoderOutput
 from vllm.v1.worker.utils import (
     reserve_encoder_cache_residency,
     sanity_check_mm_encoder_outputs,
@@ -30,6 +31,7 @@ class EncoderRunner:
         encoder_cache: EncoderCache,
         dtype: torch.dtype,
         device: torch.device,
+        host_encoder_cache: bool = False,
     ):
         self.model = model
         self.max_num_tokens = max_num_tokens
@@ -40,6 +42,23 @@ class EncoderRunner:
 
         self.inputs_embeds = torch.zeros(
             max_num_tokens, hidden_size, dtype=dtype, device=device
+        )
+        # Host-resident encoder outputs are copied here one step's rows at a
+        # time. A step gathers at most max_num_tokens rows; the drafter's
+        # gather reuses the buffer after the target forward has consumed it.
+        self.host_staging: torch.Tensor | None = None
+        if host_encoder_cache:
+            self.host_staging = torch.empty(
+                max_num_tokens * self._cache_width() * dtype.itemsize,
+                dtype=torch.uint8,
+                device=device,
+            )
+
+    def _cache_width(self) -> int:
+        # DeepStack models carry the multiscale features alongside the
+        # visual embedding.
+        return getattr(self.model, "visual_dim", self.hidden_size) + getattr(
+            self.model, "multiscale_dim", 0
         )
 
     @torch.inference_mode()
@@ -60,11 +79,28 @@ class EncoderRunner:
             # No local tower to run: an EC consumer loads embeddings from the
             # encoder instance, and embedding-only mode takes them from the
             # prompt. The cache still fills with full-width outputs on every
-            # rank. DeepStack models carry the multiscale features alongside
-            # the visual embedding.
-            width = getattr(self.model, "visual_dim", self.hidden_size) + getattr(
-                self.model, "multiscale_dim", 0
-            )
+            # rank.
+            width = self._cache_width()
+            if self.host_staging is not None:
+                # The outputs stay in the ECCPU host region; only the staging
+                # buffer, allocated at init, is on the GPU.
+                ec_config = vllm_config.ec_transfer_config
+                assert ec_config is not None
+                cpu_bytes = int(ec_config.get_from_extra_config("ec_cpu_bytes", 0))
+                host_bytes = budget.encoder_cache_size * width * self.dtype.itemsize
+                if cpu_bytes < 2 * host_bytes:
+                    logger.warning_once(
+                        "ec_cpu_bytes=%d holds encoder outputs the encoder cache "
+                        "keeps pinned (%d bytes for %d tokens) and remote reads "
+                        "in flight; below %d bytes, reads can wait for space "
+                        "until their requests time out.",
+                        cpu_bytes,
+                        host_bytes,
+                        budget.encoder_cache_size,
+                        2 * host_bytes,
+                    )
+                budget.reset_cache()
+                return
             no_outputs = torch.empty(0, width, dtype=self.dtype, device=self.device)
             cache_bytes = reserve_encoder_cache_residency(
                 encoder_outputs, [no_outputs], budget.encoder_cache_size
@@ -270,6 +306,7 @@ class EncoderRunner:
         is_mm_embed = torch.zeros(
             total_num_scheduled_tokens, dtype=torch.bool, device="cpu"
         )
+        host_copies: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
         for i, req_id in enumerate(req_ids):
             if not is_prefilling[i]:
                 # OPTIMIZATION: Skip decode requests.
@@ -316,9 +353,15 @@ class EncoderRunner:
 
                 if (is_embed := pos_info.is_embed) is not None:
                     is_embed = is_embed[start_idx:end_idx]
-                    mm_embeds_item = encoder_output[curr_embeds_start:curr_embeds_end]
+                    rows = (curr_embeds_start, curr_embeds_end)
                 else:
-                    mm_embeds_item = encoder_output[start_idx:end_idx]
+                    rows = (start_idx, end_idx)
+                if isinstance(encoder_output, HostEncoderOutput):
+                    mm_embeds_item = self._stage_host_rows(
+                        encoder_output, *rows, host_copies
+                    )
+                else:
+                    mm_embeds_item = encoder_output[rows[0] : rows[1]]
 
                 req_start_pos = query_start_loc[i] + start_pos - query_start[i]
                 is_mm_embed[req_start_pos + start_idx : req_start_pos + end_idx] = (
@@ -326,7 +369,34 @@ class EncoderRunner:
                 )
                 mm_embeds.append(mm_embeds_item)
 
+        if host_copies:
+            # One batched H2D copy on the compute stream, ahead of every reader
+            # of the staged rows. The ECCPU connector keeps the host blocks
+            # pinned until an event recorded after this copy has fired.
+            src, dst, sizes = (np.concatenate(parts) for parts in zip(*host_copies))
+            swap_blocks_batch(
+                torch.from_numpy(src), torch.from_numpy(dst), torch.from_numpy(sizes)
+            )
         return mm_embeds, is_mm_embed
+
+    def _stage_host_rows(
+        self,
+        output: HostEncoderOutput,
+        start: int,
+        end: int,
+        host_copies: list[tuple[np.ndarray, np.ndarray, np.ndarray]],
+    ) -> torch.Tensor:
+        """Reserve staging space for rows `[start, end)` of a host-resident
+        output, queue their copies, and return the staged view."""
+        assert self.host_staging is not None
+        used = sum(int(sizes.sum()) for _, _, sizes in host_copies)
+        num_bytes = (end - start) * output.shape[1] * output.dtype.itemsize
+        assert used + num_bytes <= self.host_staging.numel()
+        addrs, offsets, sizes = output.row_copies(start, end)
+        dst_base = self.host_staging.data_ptr() + used
+        host_copies.append((addrs, offsets + dst_base, sizes))
+        staged = self.host_staging[used : used + num_bytes]
+        return staged.view(output.dtype).view(end - start, output.shape[1])
 
     @torch.inference_mode()
     def get_inputs_embeds(

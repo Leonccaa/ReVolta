@@ -178,6 +178,7 @@ def runner_fixture(monkeypatch, cfg, registry, rank=0, **runner_kwargs):
     encoder.encoder_cache = EncoderCache()
     encoder.dtype = torch.float16
     encoder.device = torch.device("cpu")
+    encoder.host_staging = None
 
     def dummy_run(num_tokens, **kwargs):
         events.append(("decoder", num_tokens, kwargs))
@@ -283,6 +284,29 @@ def test_ec_consumer_reserves_deepstack_width(monkeypatch):
     encoder.profile_encoder_cache(cfg, registry)
     cache = encoder.encoder_cache.encoder_outputs["tmp_residency"]
     assert cache.shape == (IMAGE_TOKENS, 4 * HIDDEN_SIZE)
+
+
+@pytest.mark.parametrize("cpu_bytes", [UNPADDED_CACHE_BYTES, 2 * UNPADDED_CACHE_BYTES])
+def test_host_ec_consumer_reserves_only_staging(monkeypatch, cpu_bytes):
+    """An ECCPUConnector consumer keeps encoder outputs in host memory: the
+    profile reserves no encoder cache, only the staging buffer allocated at
+    init, and warns when the host region cannot hold the pinned outputs plus
+    reads in flight."""
+    cfg, registry = config("weights", consumer=True), Registry()
+    cfg.ec_transfer_config = SimpleNamespace(
+        get_from_extra_config=lambda key, default: {"ec_cpu_bytes": cpu_bytes}[key]
+    )
+    _, encoder, _, allocations, _ = runner_fixture(monkeypatch, cfg, registry)
+    encoder.host_staging = torch.empty(8192 * HIDDEN_SIZE * 2, dtype=torch.uint8)
+    warnings = []
+    monkeypatch.setattr(
+        "vllm.v1.worker.gpu.mm.encoder_runner.logger.warning_once",
+        lambda *args, **kwargs: warnings.append(args),
+    )
+    encoder.profile_encoder_cache(cfg, registry)
+    assert encoder.encoder_cache.encoder_outputs == {}
+    assert allocations == []
+    assert len(warnings) == (cpu_bytes < 2 * UNPADDED_CACHE_BYTES)
 
 
 def test_skip_mm_profiling_keeps_explicit_opt_out(monkeypatch):

@@ -748,8 +748,9 @@ def _prepare_sm70_hcx(config: VllmConfig, layers: Iterable[nn.Module]) -> None:
     by_index = {layer.layer_idx: layer for layer in decoder}
     seams = []
     for layer in decoder if config.kernel_config.sm70_hcx else ():
-        # Attention partial entering this layer's MLP HC.
-        if layer._sm70_hc_ll_attn_partial:
+        # Attention partial entering this layer's MLP HC. Qwen4-35B-A3B hands
+        # it over on the TP4 push all-reduce route (_sm70_hc_ar).
+        if layer._sm70_hc_ll_attn_partial or layer._sm70_hc_ar:
             seams.append(
                 (f"qwen4exp.hcx.attn.{layer.layer_idx}", layer.mlp_hyper_connection)
             )
@@ -758,7 +759,7 @@ def _prepare_sm70_hcx(config: VllmConfig, layers: Iterable[nn.Module]) -> None:
         producer = by_index.get(layer.layer_idx - 1)
         if (
             producer is not None
-            and producer._sm70_hc_ll
+            and (producer._sm70_hc_ll or producer._sm70_hc_ar)
             and layer.ple is None
             and isinstance(producer.mlp, Qwen4ExpSparseMoeBlock)
             and producer.mlp.experts.runner.can_defer_tp_reduce()

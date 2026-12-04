@@ -59,7 +59,7 @@ from .sm70_fp16_hc import (
     maybe_apply_qwen38_sm70_fp16_fused_hc_no_combine,
     maybe_apply_sm70_hc_prefill_down,
 )
-from .sm70_hcx import HD, INJ
+from .sm70_hcx import INJ
 from .sm70_hcx import MAX_ROWS as HCX_MAX_ROWS
 
 logger = init_logger(__name__)
@@ -172,7 +172,7 @@ def _hc_hcx_combine_and_mix(
 def _hc_hcx_combine_and_mix_fake(partial, residual, injection, name, secondary=None):
     return (
         torch.empty_like(residual, memory_format=torch.contiguous_format),
-        partial.new_empty((residual.shape[0], HD)),
+        partial.new_empty((residual.shape[0], residual.shape[1] // 4)),
         injection.new_empty((residual.shape[0], INJ)),
     )
 

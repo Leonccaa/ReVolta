@@ -116,8 +116,6 @@ The experimental `VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE` switch defaults to `0`. 
 
 The experimental `VLLM_SM70_QWEN4_HC_ALLREDUCE_COMBINE` switch defaults to `0`. Set it to `1` before loading Qwen4-35B-A3B on SM70 TP4 to hand each attention and MLP block output to the next HyperConnection module unreduced; inside a captured CUDA graph with 1–16 rows, one kernel then performs the TP4 push all-reduce together with the HyperConnection combine and RMSNorm. Other shapes keep the separate all-reduce and combine.
 
-The experimental `VLLM_SM70_QWEN4_HC_DOWN_UP` switch defaults to `0`. Set it to `1` before loading Qwen4-35B-A3B on SM70 to run the replicated HyperConnection down and up projections for 2–20 decode rows as one kernel, so the up weights stream while the down projection is still running. The results are the same as with the default two kernels.
-
 ## Launch options
 
 All options in this section are deployment scope.

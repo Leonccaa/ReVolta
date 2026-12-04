@@ -5,6 +5,7 @@ import json
 import os
 
 import pytest
+from xgrammar import GrammarCompiler, GrammarMatcher, TokenizerInfo
 
 from tests.entrypoints.openai.chat_completion.test_output_correctness import (
     _byte_tokenizer,
@@ -17,6 +18,11 @@ from tests.entrypoints.openai.chat_completion.test_qwen3_boundaries import (
     detok,
     encode,
     literal,
+)
+from tests.tool_parsers.test_qwen_xml_tool_grammar import (
+    ANSWER_SCHEMA,
+    JSON_SCHEMA,
+    make_request,
 )
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.engine.protocol import RequestResponseMetadata
@@ -31,6 +37,9 @@ from vllm.tool_parsers import ToolParserManager, qwen4_tool_parser
 
 _CALL = "<function=f>\n<parameter=a>\n1\n</parameter>\n</function>\n"
 _WRAPPED_CALL = f"<tool_call>\n{_CALL}</tool_call>"
+_JSON_TOOL_EXAMPLE = json.dumps(
+    {"answer": "<tool_call><function=get_weather></function></tool_call>"}
+)
 
 
 def test_qwen4_tool_call_opens_on_the_control_token():
@@ -319,6 +328,70 @@ def test_qwen4_chat_completion_full_response_reads_content_token_ids(real_call):
         assert message.content == call
 
 
+@pytest.mark.parametrize("grammar_branch", ["pure-json", "union-json", "union-xml"])
+def test_qwen4_chat_full_response_respects_grammar_branch(grammar_branch):
+    tokenizer = _byte_tokenizer()
+    tool_parser = ToolParserManager.get_tool_parser("qwen4")
+    reasoning_parser = ReasoningParserManager.get_reasoning_parser("qwen4")(tokenizer)
+    if grammar_branch == "pure-json":
+        request = make_request({"structured_outputs": {"json": ANSWER_SCHEMA}})
+        boundary = "</think>"
+    else:
+        request = make_request({"response_format": JSON_SCHEMA})
+        # The scheduler starts applying the union after the implicit end token.
+        boundary = "<tool_call>"
+    request = tool_parser(tokenizer, request.tools).adjust_request(request)
+    params = request.to_sampling_params(128, {}).structured_outputs
+    compiler = GrammarCompiler(TokenizerInfo.from_huggingface(tokenizer))
+    grammar = (
+        compiler.compile_json_schema(params.json)
+        if grammar_branch == "pure-json"
+        else compiler.compile_structural_tag(params.structural_tag)
+    )
+    body = (
+        " \n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n"
+        "</parameter>\n</function>\n</tool_call>"
+        if grammar_branch == "union-xml"
+        else _JSON_TOOL_EXAMPLE
+    )
+    body_ids = encode(tokenizer, body)
+    assert tokenizer.vocab["<tool_call>"] in body_ids
+    assert tokenizer.vocab["</tool_call>"] in body_ids
+    matcher = GrammarMatcher(grammar, terminate_without_stop_token=True)
+    assert all(matcher.accept_token(token_id) for token_id in body_ids)
+    assert matcher.is_terminated()
+
+    serving = _serving()
+    serving.tool_parser = tool_parser
+    ids = encode(tokenizer, "plan" + boundary) + body_ids
+    output = _output(tokenizer.decode(ids), ids, "stop")
+    output.prompt_token_ids = encode(tokenizer, "q<think>")
+    response = asyncio.run(
+        serving.chat_completion_full_generator(
+            request,
+            _generate([output]),
+            "test",
+            "test",
+            [],
+            tokenizer,
+            RequestResponseMetadata(request_id="test"),
+            reasoning_parser=reasoning_parser,
+        )
+    )
+    choice = response.choices[0]
+    assert choice.message.reasoning == "plan"
+    if grammar_branch == "union-xml":
+        (call,) = choice.message.tool_calls
+        assert call.function.name == "get_weather"
+        assert json.loads(call.function.arguments) == {"city": "Paris"}
+        assert choice.message.content is None
+        assert choice.finish_reason == "tool_calls"
+    else:
+        assert choice.message.content == body
+        assert not choice.message.tool_calls
+        assert choice.finish_reason == "stop"
+
+
 def _responses_parser(reasoning, tool, tokenizer, request, **kwargs):
     parser_cls = ParserManager.get_parser(
         tool_parser_name=tool, reasoning_parser_name=reasoning, enable_auto_tools=True
@@ -471,6 +544,41 @@ def test_qwen4_responses_full_response_reads_content_token_ids(real_call):
 
     kinds = [item.type for item in items]
     assert kinds == ["reasoning", "function_call" if real_call else "message"]
+
+
+def test_qwen4_responses_full_response_preserves_json_tool_example():
+    tokenizer = _byte_tokenizer()
+    request = ResponsesRequest.model_validate(
+        {
+            "input": "Return the example in JSON",
+            "tool_choice": "auto",
+            "tools": [{"type": "function", "name": "get_weather", "parameters": {}}],
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "answer",
+                    "schema": ANSWER_SCHEMA,
+                }
+            },
+        }
+    )
+    parser = _responses_parser("qwen4", "qwen4", tokenizer, request)
+    request = parser.adjust_request(request)
+    body_ids = encode(tokenizer, _JSON_TOOL_EXAMPLE)
+    assert tokenizer.vocab["<tool_call>"] in body_ids
+    assert tokenizer.vocab["</tool_call>"] in body_ids
+    ids = encode(tokenizer, "plan<tool_call>") + body_ids
+    reasoning, message = parser.extract_response_outputs(
+        model_output=tokenizer.decode(ids),
+        model_output_token_ids=ids,
+        request=request,
+        enable_auto_tools=True,
+        prompt_token_ids=encode(tokenizer, "q<think>"),
+    )
+    assert reasoning.type == "reasoning"
+    assert reasoning.content[0].text == "plan"
+    assert message.type == "message"
+    assert message.content[0].text == _JSON_TOOL_EXAMPLE
 
 
 def test_qwen_responses_full_response_follows_reasoning_closed_in_prompt():

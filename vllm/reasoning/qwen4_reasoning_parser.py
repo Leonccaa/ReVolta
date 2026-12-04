@@ -8,6 +8,7 @@ from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.reasoning.qwen3_reasoning_parser import Qwen3ReasoningParser
 from vllm.tokenizers import TokenizerLike
 from vllm.tokenizers.detokenizer_utils import decode_spaced_prefix
+from vllm.tool_parsers.qwen_xml_tool_grammar import has_qwen_xml_tool_json_union
 
 
 def adjust_qwen4_detokenization(
@@ -44,6 +45,15 @@ class Qwen4ReasoningParser(Qwen3ReasoningParser):
     ) -> None:
         super().prepare_streaming(request)
         self._spaced_stream = getattr(request, "spaces_between_special_tokens", True)
+
+    def _keep_implicit_tool_opener(
+        self, request: ChatCompletionRequest | ResponsesRequest
+    ) -> bool:
+        # The union starts after the reasoning boundary, even when a tool
+        # opener rather than the thinking closer ended reasoning.
+        return super()._keep_implicit_tool_opener(
+            request
+        ) and not has_qwen_xml_tool_json_union(request)
 
     def extract_reasoning_with_token_ids(
         self,

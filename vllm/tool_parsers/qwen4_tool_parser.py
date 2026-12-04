@@ -7,11 +7,13 @@ import regex as re
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.engine.protocol import ExtractedToolCallInformation
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+from vllm.reasoning.qwen3_reasoning_parser import _json_constrained
 from vllm.reasoning.qwen4_reasoning_parser import adjust_qwen4_detokenization
 from vllm.tokenizers import TokenizerLike
 from vllm.tokenizers.detokenizer_utils import decode_spaced_prefix
 from vllm.tool_parsers.abstract_tool_parser import Tool
 from vllm.tool_parsers.qwen3coder_tool_parser import Qwen3CoderToolParser
+from vllm.tool_parsers.qwen_xml_tool_grammar import has_qwen_xml_tool_json_union
 
 _TOOL_BOUNDARY = re.compile(r"</?tool_call>")
 
@@ -34,6 +36,22 @@ class Qwen4ToolParser(Qwen3CoderToolParser):
         token_ids: Sequence[int],
         request: ChatCompletionRequest,
     ) -> ExtractedToolCallInformation:
+        # A JSON string can contain even real tool delimiter tokens. In the
+        # union, only the XML branch starts its body with the tool opener.
+        if (
+            request.tool_choice == "auto"
+            and not getattr(request, "use_beam_search", False)
+            and (
+                _json_constrained(request)
+                or (
+                    has_qwen_xml_tool_json_union(request)
+                    and not model_output.lstrip().startswith(self.tool_call_start_token)
+                )
+            )
+        ):
+            return ExtractedToolCallInformation(
+                tools_called=False, tool_calls=[], content=model_output
+            )
         literal_masked = self._mask_literal_boundaries(model_output, token_ids, request)
         if any(
             model_output[offset : offset + len(marker)] != marker

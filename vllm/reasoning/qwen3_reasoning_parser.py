@@ -200,13 +200,18 @@ class Qwen3ReasoningParser(BaseThinkingReasoningParser):
         tool_call_index = model_output.find(self._tool_call_tag)
         if tool_call_index != -1:
             reasoning = model_output[:tool_call_index]
-            if _json_constrained(request):
+            if not self._keep_implicit_tool_opener(request):
                 tool_call_index += len(self._tool_call_tag)
             content = model_output[tool_call_index:]
             return reasoning or None, content or None
         # Thinking enabled but no </think>: output was truncated.
         # Everything generated so far is reasoning.
         return model_output, None
+
+    def _keep_implicit_tool_opener(
+        self, request: "ChatCompletionRequest | ResponsesRequest"
+    ) -> bool:
+        return not _json_constrained(request)
 
     def _new_boundary(self) -> Qwen3ReasoningBoundary:
         return Qwen3ReasoningBoundary(
@@ -300,7 +305,7 @@ class Qwen3ReasoningParser(BaseThinkingReasoningParser):
             # close it on a switch this parser does not read (Qwen4:
             # reasoning_effort="off"), so the prompt decides when it is known.
             return None, model_output
-        self._tool_opener_in_content = not _json_constrained(request)
+        self._tool_opener_in_content = self._keep_implicit_tool_opener(request)
         boundary = self._new_boundary()
         self._observe_boundary(boundary, token_ids, 0, model_output)
         if not self._boundary_matches_text(boundary, model_output):

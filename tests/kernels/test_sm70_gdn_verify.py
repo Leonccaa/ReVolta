@@ -283,33 +283,34 @@ def test_cuda_gated_norm_verify_writes_per_position_states(
     assert torch.count_nonzero(out[live_tokens:]) == 0
 
 
+@pytest.mark.parametrize("value_heads", [8, 12])
 @pytest.mark.parametrize("requests", [9, 12, 16])
 @pytest.mark.parametrize("width", [2, 4, 8])
-def test_sync_replay_wide_matches_triton(requests, width):
-    _check_sync_replay_sequence([requests], width)
+def test_sync_replay_wide_matches_triton(requests, width, value_heads):
+    _check_sync_replay_sequence([requests], width, value_heads)
 
 
 def test_sync_replay_request_count_changes():
     _check_sync_replay_sequence([8, 9, 8], 4)
 
 
-def _check_sync_replay_sequence(counts, width):
+def _check_sync_replay_sequence(counts, width, value_heads=HV):
     torch.manual_seed(818)
     device = "cuda"
-    state = torch.randn(17, HV, K, K, device=device) * 0.1
+    state = torch.randn(17, value_heads, K, K, device=device) * 0.1
     ref_state = state.clone()
-    A_log = torch.randn(HV, device=device) * 0.5
-    dt_bias = torch.randn(HV, device=device) * 0.5
+    A_log = torch.randn(value_heads, device=device) * 0.5
+    dt_bias = torch.randn(value_heads, device=device) * 0.5
     for requests in counts:
         tokens = requests * width
-        qkv = torch.randn(tokens, (2 * H + HV) * K, device=device).half() * 0.1
-        a = torch.randn(tokens, HV, device=device).half()
+        qkv = torch.randn(tokens, (2 * H + value_heads) * K, device=device).half() * 0.1
+        a = torch.randn(tokens, value_heads, device=device).half()
         b = torch.randn_like(a)
         cu = torch.arange(0, tokens + 1, width, device=device, dtype=torch.int32)
         table = torch.full((requests, 9), PAD_SLOT_ID, device=device, dtype=torch.int32)
         table[:, -1] = torch.arange(requests, device=device, dtype=torch.int32)
         selectors = torch.full((requests,), 9, device=device, dtype=torch.int32)
-        out = torch.zeros(tokens, HV, K, device=device, dtype=torch.float16)
+        out = torch.zeros(tokens, value_heads, K, device=device, dtype=torch.float16)
         ref, _ = fused_sigmoid_gating_delta_rule_update_mixed_qkv(
             A_log=A_log,
             a=a,
@@ -317,7 +318,7 @@ def _check_sync_replay_sequence(counts, width):
             dt_bias=dt_bias,
             mixed_qkv=qkv,
             num_q_heads=H,
-            num_v_heads=HV,
+            num_v_heads=value_heads,
             head_k_dim=K,
             head_v_dim=K,
             initial_state=ref_state,
@@ -339,7 +340,7 @@ def _check_sync_replay_sequence(counts, width):
             table,
             selectors,
             H,
-            HV,
+            value_heads,
             K**-0.5,
             1,
             None,
@@ -370,7 +371,7 @@ def _check_sync_replay_sequence(counts, width):
             dt_bias=dt_bias,
             mixed_qkv=qkv,
             num_q_heads=H,
-            num_v_heads=HV,
+            num_v_heads=value_heads,
             head_k_dim=K,
             head_v_dim=K,
             initial_state=ref_state,
@@ -392,7 +393,7 @@ def _check_sync_replay_sequence(counts, width):
             split_table,
             split_selectors,
             H,
-            HV,
+            value_heads,
             K**-0.5,
             1,
             None,

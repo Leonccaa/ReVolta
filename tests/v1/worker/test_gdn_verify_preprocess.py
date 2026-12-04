@@ -55,13 +55,12 @@ def test_sync_replay_native_admission(requests, width, heads):
     layer._replay_slots = 8
     layer.tp_size = 4
     layer.num_k_heads, layer.num_v_heads = heads
-    limit = 16 if heads == QWEN4_HEADS else 8
     layer.kv_cache = (None, torch.empty(1, 1, 128, 128))
     metadata = GDNAttentionMetadata(
         0, 0, 0, 0, requests, requests * width, requests * width
     )
     assert layer.native_gdn_verify_width(metadata, requests, requests * width) == (
-        8 if requests <= limit else 0
+        8 if requests <= 16 else 0
     )
     if requests == 9 and width == 2 and heads == QWEN4_HEADS:
         ragged = GDNAttentionMetadata(0, 0, 0, 0, requests, 17, 17)

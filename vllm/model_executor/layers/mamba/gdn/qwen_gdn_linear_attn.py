@@ -5762,18 +5762,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         )
         self._sm70_fused_verify_norm = self._sm70_direct_verify_norm
 
-    def _replay_max_requests(self) -> int:
-        # Qwen4-35B-A3B (8 value heads per rank at TP4) serves 16 requests;
-        # Flash-Next keeps the 8 it was validated with.
-        return 16 if self.num_v_heads // self.tp_size == 8 else 8
-
     def native_gdn_verify_width(
         self, metadata: GDNAttentionMetadata, num_reqs: int, num_tokens: int
     ) -> int:
         """Use the same launch admission in verify and MRv2 postprocessing."""
         if (
             not self._native_gdn_verify
-            or not 1 <= num_reqs <= self._replay_max_requests()
+            or not 1 <= num_reqs <= 16
             or not 1 <= self._replay_slots <= 8
             or metadata.num_prefills
             or metadata.num_decodes
@@ -6324,7 +6319,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and spec_sequence_masks is not None
             and attn_metadata.num_prefills == attn_metadata.num_decodes == 0
             and ddtree_parent_ids is None
-            and 1 <= num_spec_reqs <= self._replay_max_requests()
+            and 1 <= num_spec_reqs <= 16
             and query_len in (2, 3, 4, 5, 8)
             and attn_metadata.num_spec_decode_tokens == num_spec_reqs * query_len
             and self.conv1d.bias is None

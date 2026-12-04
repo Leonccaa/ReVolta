@@ -979,6 +979,17 @@ void sm70_gdn_verify_out(torch::Tensor qkv, torch::Tensor a, torch::Tensor b,
                          std::optional<torch::Tensor> ckt,
                          std::optional<torch::Tensor> cks);
 
+void sm70_gdn_verify_gated_norm_out(
+    torch::Tensor qkv, torch::Tensor a, torch::Tensor b, torch::Tensor A_log,
+    torch::Tensor dt_bias, torch::Tensor state, torch::Tensor o,
+    torch::Tensor cu, torch::Tensor idx, std::optional<torch::Tensor> nacc,
+    int64_t H, int64_t HV, double scale, int64_t cfg,
+    std::optional<torch::Tensor> rbuf, std::optional<torch::Tensor> rn,
+    std::optional<torch::Tensor> ctr, int64_t tmax,
+    std::optional<torch::Tensor> rmap, std::optional<torch::Tensor> ckt,
+    std::optional<torch::Tensor> cks, torch::Tensor z, torch::Tensor norm_w,
+    double norm_eps);
+
 void sm70_hcx_out(torch::Tensor p0, std::optional<torch::Tensor> p1,
                   torch::Tensor res, torch::Tensor inj, torch::Tensor nw,
                   double eps, torch::Tensor wd, torch::Tensor wu,

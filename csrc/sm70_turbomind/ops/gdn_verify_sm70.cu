@@ -53,7 +53,86 @@ struct P {
   // cks[n] (an aligned prefix checkpoint inside the round), -1 for none.
   const int* ckt;
   const int* cks;
+  // Optional fused gated-RMSNorm epilogue (last CTA per head runs exact
+  // 1-warp/token norm in-place on p.o using strided p.z).
+  const half* z;
+  long long z_row_stride;
+  const void* norm_w;
+  bool norm_w_f32;
+  float norm_eps;
 };
+
+constexpr int kMaxFusedNormHeads = 4096;
+__device__ unsigned g_gdn_verify_norm_done[kMaxFusedNormHeads];
+
+__device__ __forceinline__ void gdn_verify_run_fused_norm(const P& p, int bos,
+                                                          int Tc, int hv,
+                                                          int warp, int lane,
+                                                          int warps) {
+  for (int t = warp; t < Tc; t += warps) {
+    const long long o_off = ((long long)(bos + t) * p.HV + hv) * KD + lane * 4;
+    const long long z_off =
+        (long long)(bos + t) * p.z_row_stride + (long long)hv * KD + lane * 4;
+    const uint2 xv = __ldcg(reinterpret_cast<const uint2*>(p.o + o_off));
+    const uint2 zv = __ldg(reinterpret_cast<const uint2*>(p.z + z_off));
+    const half2 x01 = *reinterpret_cast<const half2*>(&xv.x);
+    const half2 x23 = *reinterpret_cast<const half2*>(&xv.y);
+    const half2 z01 = *reinterpret_cast<const half2*>(&zv.x);
+    const half2 z23 = *reinterpret_cast<const half2*>(&zv.y);
+    const float x0 = __low2float(x01), x1 = __high2float(x01);
+    const float x2 = __low2float(x23), x3 = __high2float(x23);
+    const float z0 = __low2float(z01), z1 = __high2float(z01);
+    const float z2 = __low2float(z23), z3 = __high2float(z23);
+    float w0, w1, w2, w3;
+    if (p.norm_w_f32) {
+      const float4 wv = __ldg(reinterpret_cast<const float4*>(p.norm_w) + lane);
+      w0 = wv.x;
+      w1 = wv.y;
+      w2 = wv.z;
+      w3 = wv.w;
+    } else {
+      const uint2 wv = __ldg(reinterpret_cast<const uint2*>(p.norm_w) + lane);
+      const half2 w01 = *reinterpret_cast<const half2*>(&wv.x);
+      const half2 w23 = *reinterpret_cast<const half2*>(&wv.y);
+      w0 = __low2float(w01);
+      w1 = __high2float(w01);
+      w2 = __low2float(w23);
+      w3 = __high2float(w23);
+    }
+    float sq = 0.0f;
+    sq = __fadd_rn(sq, __fmul_rn(x0, x0));
+    sq = __fadd_rn(sq, __fmul_rn(x1, x1));
+    sq = __fadd_rn(sq, __fmul_rn(x2, x2));
+    sq = __fadd_rn(sq, __fmul_rn(x3, x3));
+#pragma unroll
+    for (int s = 16; s > 0; s >>= 1) {
+      sq = __fadd_rn(sq, __shfl_down_sync(0xffffffffu, sq, s));
+    }
+    sq = __shfl_sync(0xffffffffu, sq, 0);
+    const bool is_sigmoid = p.norm_eps < 0.0f;
+    const float eps = is_sigmoid ? -p.norm_eps : p.norm_eps;
+    const float mean = __fmul_rn(sq, 1.0f / 128.0f);
+    const float rstd = rsqrtf(__fadd_rn(mean, eps));
+    const float g0 = is_sigmoid ? (1.0f / __fadd_rn(1.0f, expf(-z0)))
+                                : (z0 / __fadd_rn(1.0f, expf(-z0)));
+    const float g1 = is_sigmoid ? (1.0f / __fadd_rn(1.0f, expf(-z1)))
+                                : (z1 / __fadd_rn(1.0f, expf(-z1)));
+    const float g2 = is_sigmoid ? (1.0f / __fadd_rn(1.0f, expf(-z2)))
+                                : (z2 / __fadd_rn(1.0f, expf(-z2)));
+    const float g3 = is_sigmoid ? (1.0f / __fadd_rn(1.0f, expf(-z3)))
+                                : (z3 / __fadd_rn(1.0f, expf(-z3)));
+    const float y0 = __fmul_rn(__fmul_rn(__fmul_rn(x0, rstd), w0), g0);
+    const float y1 = __fmul_rn(__fmul_rn(__fmul_rn(x1, rstd), w1), g1);
+    const float y2 = __fmul_rn(__fmul_rn(__fmul_rn(x2, rstd), w2), g2);
+    const float y3 = __fmul_rn(__fmul_rn(__fmul_rn(x3, rstd), w3), g3);
+    const half2 o01 = __floats2half2_rn(y0, y1);
+    const half2 o23 = __floats2half2_rn(y2, y3);
+    uint2 ov;
+    ov.x = *reinterpret_cast<const unsigned*>(&o01);
+    ov.y = *reinterpret_cast<const unsigned*>(&o23);
+    *reinterpret_cast<uint2*>(p.o + o_off) = ov;
+  }
+}
 
 __device__ __forceinline__ long long seq_floats(int H, int HV) {
   return (long long)TMAX * (H * KD + HV * KD + HV * 2);
@@ -84,7 +163,8 @@ struct GdnVerifySmem {
   float2 rgb[REPLAY ? TMAX : 1];
 };
 
-template <typename TA, typename TD, int WARPS, int ROWS, bool REPLAY, int TT>
+template <typename TA, typename TD, int WARPS, int ROWS, bool REPLAY, int TT,
+          bool FusedNorm = false>
 __global__ __launch_bounds__(WARPS * 32, (WARPS <= 4 ? 8 : 4)) void gdn_verify(
     P p, const TA* __restrict__ A_log, const TD* __restrict__ dt_bias) {
   constexpr int CTA_ROWS = WARPS * ROWS;
@@ -101,6 +181,18 @@ __global__ __launch_bounds__(WARPS * 32, (WARPS <= 4 ? 8 : 4)) void gdn_verify(
   const int slot0 =
       p.idx[n * p.s_idx + (REPLAY ? 0 : (p.nacc ? p.nacc[n] - 1 : 0))];
   if (slot0 < 0) {
+    if constexpr (FusedNorm) {
+      const int cta_row0_pad = blockIdx.x * CTA_ROWS;
+      const int row0_pad = cta_row0_pad + warp * ROWS;
+      const int Tc_pad = min(T, TT);
+      if (lane < ROWS) {
+        const half zero_h = __float2half(0.0f);
+        for (int t = 0; t < Tc_pad; ++t) {
+          p.o[((long long)(bos + t) * p.HV + hv) * KD + row0_pad + lane] =
+              zero_h;
+        }
+      }
+    }
     if (REPLAY && !p.rmap) round_done(p);
     return;
   }
@@ -314,21 +406,40 @@ __global__ __launch_bounds__(WARPS * 32, (WARPS <= 4 ? 8 : 4)) void gdn_verify(
                make_float4(hs[j][0], hs[j][1], hs[j][2], hs[j][3]));
     }
   }
+  if constexpr (FusedNorm) {
+    if (Tc > 0) {
+      __threadfence();
+      __syncthreads();
+      __shared__ bool is_last;
+      if (threadIdx.x == 0) {
+        const unsigned prev =
+            atomicAdd(&g_gdn_verify_norm_done[blockIdx.y], 1u);
+        is_last = (prev == gridDim.x - 1u);
+        if (is_last) g_gdn_verify_norm_done[blockIdx.y] = 0u;
+      }
+      __syncthreads();
+      if (is_last) {
+        gdn_verify_run_fused_norm(p, bos, Tc, hv, warp, lane, WARPS);
+      }
+    }
+  }
   if (REPLAY && !p.rmap) round_done(p);
 }
 }  // namespace
 
-void sm70_gdn_verify_out(torch::Tensor qkv, torch::Tensor a, torch::Tensor b,
-                         torch::Tensor A_log, torch::Tensor dt_bias,
-                         torch::Tensor state, torch::Tensor o, torch::Tensor cu,
-                         torch::Tensor idx, std::optional<torch::Tensor> nacc,
-                         int64_t H, int64_t HV, double scale, int64_t cfg,
-                         std::optional<torch::Tensor> rbuf,
-                         std::optional<torch::Tensor> rn,
-                         std::optional<torch::Tensor> ctr, int64_t tmax,
-                         std::optional<torch::Tensor> rmap,
-                         std::optional<torch::Tensor> ckt,
-                         std::optional<torch::Tensor> cks) {
+template <bool FusedNorm>
+static void sm70_gdn_verify_impl(
+    torch::Tensor qkv, torch::Tensor a, torch::Tensor b, torch::Tensor A_log,
+    torch::Tensor dt_bias, torch::Tensor state, torch::Tensor o,
+    torch::Tensor cu, torch::Tensor idx, std::optional<torch::Tensor> nacc,
+    int64_t H, int64_t HV, double scale, int64_t cfg,
+    std::optional<torch::Tensor> rbuf, std::optional<torch::Tensor> rn,
+    std::optional<torch::Tensor> ctr, int64_t tmax,
+    std::optional<torch::Tensor> rmap, std::optional<torch::Tensor> ckt,
+    std::optional<torch::Tensor> cks,
+    std::optional<torch::Tensor> z = std::nullopt,
+    std::optional<torch::Tensor> norm_w = std::nullopt,
+    double norm_eps = 1e-6) {
   const c10::cuda::CUDAGuard guard(qkv.device());
   TORCH_CHECK(tmax >= 1 && tmax <= TMAX);
   TORCH_CHECK(state.dtype() == torch::kFloat32 && state.size(-1) == KD &&
@@ -355,6 +466,25 @@ void sm70_gdn_verify_out(torch::Tensor qkv, torch::Tensor a, torch::Tensor b,
   p.ldb = b.dim() == 2 ? b.stride(0) : HV;
   TORCH_CHECK(a.stride(-1) == 1 && b.stride(-1) == 1,
               "a/b must be unit-stride in the head dim");
+  if constexpr (FusedNorm) {
+    TORCH_CHECK(z.has_value() && norm_w.has_value());
+    TORCH_CHECK(z->dim() == 3 && z->dtype() == torch::kHalf &&
+                    z->size(1) == HV && z->size(2) == KD && z->stride(2) == 1 &&
+                    z->stride(1) == KD && z->stride(0) % 4 == 0 &&
+                    reinterpret_cast<uintptr_t>(z->data_ptr()) % 8 == 0,
+                "z must be fp16 [T, HV, 128] with 8-byte aligned rows");
+    TORCH_CHECK(norm_w->dim() == 1 && norm_w->size(0) == KD &&
+                norm_w->is_contiguous() &&
+                (norm_w->dtype() == torch::kFloat32 ||
+                 norm_w->dtype() == torch::kHalf));
+    p.z = reinterpret_cast<const half*>(z->data_ptr());
+    p.z_row_stride = z->stride(0);
+    p.norm_w = norm_w->data_ptr();
+    p.norm_w_f32 = (norm_w->dtype() == torch::kFloat32);
+    p.norm_eps = static_cast<float>(norm_eps);
+    TORCH_CHECK(N * HV <= kMaxFusedNormHeads,
+                "Fused GDN verify norm exceeds static head counter capacity");
+  }
   const bool replay = rbuf.has_value();
   if (replay) {
     TORCH_CHECK(rn && (ctr || rmap) && rbuf->dtype() == torch::kFloat32);
@@ -385,17 +515,20 @@ void sm70_gdn_verify_out(torch::Tensor qkv, torch::Tensor a, torch::Tensor b,
     constexpr int TTV = decltype(tt)::value;
     const dim3 grid(KD / (W * R), N * HV);
     if (A_log.dtype() == torch::kFloat32 && dt_bias.dtype() == torch::kFloat32)
-      gdn_verify<float, float, W, R, RP, TTV><<<grid, W * 32, 0, stream>>>(
-          p, A_log.data_ptr<float>(), dt_bias.data_ptr<float>());
+      gdn_verify<float, float, W, R, RP, TTV, FusedNorm>
+          <<<grid, W * 32, 0, stream>>>(p, A_log.data_ptr<float>(),
+                                        dt_bias.data_ptr<float>());
     else if (A_log.dtype() == torch::kFloat32 &&
              dt_bias.dtype() == torch::kHalf)
-      gdn_verify<float, half, W, R, RP, TTV><<<grid, W * 32, 0, stream>>>(
-          p, A_log.data_ptr<float>(),
-          reinterpret_cast<const half*>(dt_bias.data_ptr()));
+      gdn_verify<float, half, W, R, RP, TTV, FusedNorm>
+          <<<grid, W * 32, 0, stream>>>(
+              p, A_log.data_ptr<float>(),
+              reinterpret_cast<const half*>(dt_bias.data_ptr()));
     else if (A_log.dtype() == torch::kHalf && dt_bias.dtype() == torch::kHalf)
-      gdn_verify<half, half, W, R, RP, TTV><<<grid, W * 32, 0, stream>>>(
-          p, reinterpret_cast<const half*>(A_log.data_ptr()),
-          reinterpret_cast<const half*>(dt_bias.data_ptr()));
+      gdn_verify<half, half, W, R, RP, TTV, FusedNorm>
+          <<<grid, W * 32, 0, stream>>>(
+              p, reinterpret_cast<const half*>(A_log.data_ptr()),
+              reinterpret_cast<const half*>(dt_bias.data_ptr()));
     else
       TORCH_CHECK(false, "A_log/dt_bias dtypes");
   };
@@ -425,4 +558,35 @@ void sm70_gdn_verify_out(torch::Tensor qkv, torch::Tensor a, torch::Tensor b,
       TORCH_CHECK(false, "cfg");
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void sm70_gdn_verify_out(torch::Tensor qkv, torch::Tensor a, torch::Tensor b,
+                         torch::Tensor A_log, torch::Tensor dt_bias,
+                         torch::Tensor state, torch::Tensor o, torch::Tensor cu,
+                         torch::Tensor idx, std::optional<torch::Tensor> nacc,
+                         int64_t H, int64_t HV, double scale, int64_t cfg,
+                         std::optional<torch::Tensor> rbuf,
+                         std::optional<torch::Tensor> rn,
+                         std::optional<torch::Tensor> ctr, int64_t tmax,
+                         std::optional<torch::Tensor> rmap,
+                         std::optional<torch::Tensor> ckt,
+                         std::optional<torch::Tensor> cks) {
+  sm70_gdn_verify_impl<false>(qkv, a, b, A_log, dt_bias, state, o, cu, idx,
+                              nacc, H, HV, scale, cfg, rbuf, rn, ctr, tmax,
+                              rmap, ckt, cks);
+}
+
+void sm70_gdn_verify_gated_norm_out(
+    torch::Tensor qkv, torch::Tensor a, torch::Tensor b, torch::Tensor A_log,
+    torch::Tensor dt_bias, torch::Tensor state, torch::Tensor o,
+    torch::Tensor cu, torch::Tensor idx, std::optional<torch::Tensor> nacc,
+    int64_t H, int64_t HV, double scale, int64_t cfg,
+    std::optional<torch::Tensor> rbuf, std::optional<torch::Tensor> rn,
+    std::optional<torch::Tensor> ctr, int64_t tmax,
+    std::optional<torch::Tensor> rmap, std::optional<torch::Tensor> ckt,
+    std::optional<torch::Tensor> cks, torch::Tensor z, torch::Tensor norm_w,
+    double norm_eps) {
+  sm70_gdn_verify_impl<true>(qkv, a, b, A_log, dt_bias, state, o, cu, idx, nacc,
+                             H, HV, scale, cfg, rbuf, rn, ctr, tmax, rmap, ckt,
+                             cks, z, norm_w, norm_eps);
 }

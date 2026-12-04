@@ -331,3 +331,152 @@ def test_native_gdn_verify_admits_local_head_groups(monkeypatch, value_heads, wi
         cu = torch.tensor([0, 4], dtype=torch.int32)
         layer.replay_spec_states(layer._replay_table[:1], cu, 4, native_width=width)
         assert calls == [(4, hv)]
+
+
+@pytest.mark.parametrize(
+    "reqs,width,proj_width,qkv_width,heads",
+    [
+        (1, 4, 3072, 2048, 8),
+        (4, 4, 3072, 2048, 8),
+        (8, 2, 3072, 2048, 8),
+        (2, 4, 4096, 2560, 12),
+    ],
+)
+def test_replay_record_kernel_matches_copies(reqs, width, proj_width, qkv_width, heads):
+    """The single record launch writes what the four copies wrote."""
+    tokens = reqs * width
+    slots = width
+    gen = torch.Generator().manual_seed(tokens + heads)
+    proj = torch.randn(tokens, proj_width, generator=gen).half()
+    qkv = proj[:, :qkv_width]
+    a = torch.randn(tokens, heads, generator=gen).half()
+    b = torch.randn(tokens, heads, generator=gen).half()
+    indices = torch.arange(reqs * (slots + 1), dtype=torch.int32).view(reqs, -1)
+    replay_qkv = torch.zeros(tokens + 3, qkv_width, dtype=torch.float16)
+    replay_a = torch.zeros(tokens + 3, heads, dtype=torch.float16)
+    replay_b = torch.zeros_like(replay_a)
+    table = torch.full((reqs + 1, slots + 1), PAD_SLOT_ID, dtype=torch.int32)
+    start = indices[:, 0]
+    gdn._gdn_spec_replay_record_kernel[(tokens,)](
+        qkv,
+        qkv.stride(0),
+        a,
+        a.stride(0),
+        b,
+        b.stride(0),
+        start,
+        start.stride(0),
+        replay_qkv,
+        replay_a,
+        replay_b,
+        table[:, slots],
+        table.stride(0),
+        reqs,
+        QKV_WIDTH=qkv_width,
+        HEADS=heads,
+        BLOCK_QKV=gdn.triton.next_power_of_2(qkv_width),
+        BLOCK_HEADS=gdn.triton.next_power_of_2(heads),
+    )
+    assert torch.equal(replay_qkv[:tokens], qkv)
+    assert torch.equal(replay_a[:tokens], a) and torch.equal(replay_b[:tokens], b)
+    assert (replay_qkv[tokens:] == 0).all()
+    assert torch.equal(table[:reqs, slots], start)
+    assert (table[:, :slots] == PAD_SLOT_ID).all() and table[reqs, slots] == PAD_SLOT_ID
+
+
+@pytest.mark.parametrize("value_heads", [32, 48])
+@pytest.mark.parametrize("activation", ["silu", "sigmoid"])
+def test_native_verify_fuses_gated_norm(monkeypatch, value_heads, activation):
+    """Qwen4 (4K/8V) and Flash-Next (4K/12V) take the fused-norm verifier."""
+    layer = object.__new__(gdn.QwenGatedDeltaNetAttention)
+    torch.nn.Module.__init__(layer)
+    layer.tp_size = 4
+    layer.num_k_heads, layer.num_v_heads = 16, value_heads
+    layer.head_k_dim = layer.head_v_dim = 128
+    layer.key_dim, layer.value_dim = 16 * 128, value_heads * 128
+    hv = value_heads // 4
+    layer.kv_cache = (None, torch.zeros(2, hv, 128, 128))
+    layer.A_log = torch.zeros(hv)
+    layer.dt_bias = torch.zeros(hv, dtype=torch.float16)
+    layer.norm = SimpleNamespace(
+        weight=torch.ones(128, dtype=torch.float16),
+        group_size=None,
+        norm_before_gate=True,
+        activation=activation,
+        eps=1e-6,
+    )
+    config = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            num_speculative_state_tokens=lambda: 3,
+            use_qwen4_exp_mtp=lambda: True,
+        ),
+        model_config=SimpleNamespace(dtype=torch.float16),
+        scheduler_config=SimpleNamespace(max_num_seqs=2),
+    )
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    for name in ("sm70_gdn_verify_out", "sm70_gdn_verify_gated_norm_out"):
+        monkeypatch.setattr(torch.ops._C, name, object(), raising=False)
+    monkeypatch.setenv("VLLM_SM70_MTP_GDN_NATIVE_VERIFY", "1")
+    layer._init_spec_state_replay(config)
+    assert layer._sm70_fused_verify_norm
+
+    calls = []
+    monkeypatch.setattr(
+        gdn.ops, "sm70_gdn_verify_gated_norm_out", lambda *args: calls.append(args)
+    )
+    monkeypatch.setattr(
+        gdn.ops, "sm70_gdn_verify_out", lambda *args: calls.append(("plain",))
+    )
+    out = torch.empty(8, hv, 128, dtype=torch.float16)
+    z = torch.randn(10, hv, 128).half()
+    cu = torch.tensor([0, 4, 8], dtype=torch.int32)
+    table = layer._replay_table[:2]
+    sel = layer._replay_selectors[:2]
+    layer._launch_native_gdn_verify(out, layer.kv_cache[1], table, cu, sel, 4, z)
+    (args,) = calls
+    assert args[10:12] == (4, hv) and args[17] == 4
+    assert torch.equal(args[21], z[:8]) and args[22] is layer.norm.weight
+    assert args[23] == (-1e-6 if activation == "sigmoid" else 1e-6)
+    calls.clear()
+    layer._launch_native_gdn_verify(out, layer.kv_cache[1], table, cu, sel, 4)
+    assert calls == [("plain",)]
+
+
+def test_fused_norm_core_norms_other_batches(monkeypatch):
+    """Batches the native verifier does not take get the norm in the core op."""
+    layer = SimpleNamespace(_sm70_fused_norm_z=None, _sm70_norm_fused_done=False)
+    seen = []
+
+    def core(self, **kwargs):
+        seen.append(self._sm70_fused_norm_z)
+        kwargs["core_attn_out"].fill_(2)
+
+    def norm(rows, z, num_tokens, layer_name):
+        assert rows.shape == z.shape == (6, 128) and num_tokens == 3
+        return rows + z
+
+    layer._gated_norm = norm
+    monkeypatch.setattr(gdn, "_qwen_gdn_run_recurrent_core", core)
+    monkeypatch.setattr(
+        gdn,
+        "get_forward_context",
+        lambda: SimpleNamespace(no_compile_layers={"gdn": layer}),
+    )
+    z = torch.ones(3, 2, 128)
+    out = torch.zeros(3, 2, 128)
+    empty = torch.empty(0)
+    res = gdn.qwen_gdn_attention_core_fused_norm(
+        empty, empty, empty, z, out, empty, empty, "gdn"
+    )
+    assert res is out and (out == 3).all() and seen[0] is z
+    assert layer._sm70_fused_norm_z is None
+
+    def fused_core(self, **kwargs):
+        kwargs["core_attn_out"].fill_(5)
+        self._sm70_norm_fused_done = True
+
+    monkeypatch.setattr(gdn, "_qwen_gdn_run_recurrent_core", fused_core)
+    gdn.qwen_gdn_attention_core_fused_norm(
+        empty, empty, empty, z, out, empty, empty, "gdn"
+    )
+    assert (out == 5).all() and not layer._sm70_norm_fused_done

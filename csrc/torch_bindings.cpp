@@ -210,6 +210,15 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "Tensor? ckt=None, Tensor? cks=None) -> ()");
   ops.impl("sm70_gdn_verify_out", torch::kCUDA, &sm70_gdn_verify_out);
   ops.def(
+      "sm70_gdn_verify_gated_norm_out(Tensor qkv, Tensor a, Tensor b, "
+      "Tensor A_log, Tensor dt_bias, Tensor(a!) state, Tensor(b!) o, "
+      "Tensor cu, Tensor idx, Tensor? nacc, int H, int HV, float scale, "
+      "int cfg, Tensor? rbuf, Tensor? rn, Tensor? ctr, int tmax, "
+      "Tensor? rmap, Tensor? ckt, Tensor? cks, Tensor z, Tensor norm_w, "
+      "float norm_eps) -> ()");
+  ops.impl("sm70_gdn_verify_gated_norm_out", torch::kCUDA,
+           &sm70_gdn_verify_gated_norm_out);
+  ops.def(
       "sm70_dflash2_fp16_m8_out(Tensor(a!) output, Tensor input, Tensor "
       "packed, int tile, int warps) -> ()");
   ops.impl("sm70_dflash2_fp16_m8_out", torch::kCUDA, &sm70_dflash2_fp16_m8_out);

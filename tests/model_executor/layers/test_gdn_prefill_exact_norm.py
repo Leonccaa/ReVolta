@@ -43,6 +43,7 @@ def projection(monkeypatch, default_vllm_config):
     )
     layer_type = gdn.QwenGatedDeltaNetAttention
     layer._full_forward = MethodType(layer_type._full_forward, layer)
+    layer._gated_norm = MethodType(layer_type._gated_norm, layer)
     project = MethodType(layer_type._compute_output_projection, layer)
 
     def forward(x, out):

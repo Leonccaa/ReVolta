@@ -6,11 +6,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.config.compilation import CUDAGraphMode
 from vllm.model_executor.layers.fused_moe.experts.skinny_sm70_moe import (
     Nvfp4SkinnySm70Experts,
     _ScaleCaches,
 )
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.quantization.fp8_sm70_moe import Fp8SM70MoEMethod
 from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4FusedMoE
 from vllm.models.qwen4_exp.nvidia import sm70_moe_decode as moe
 from vllm.v1.worker.workspace import WorkspaceManager
@@ -257,3 +259,200 @@ def test_qwen4_native_stage_order(monkeypatch, rows, fused_projection, first):
     moe.refresh_shared_up(block)
     assert block._sm70_moe_shared_up is packed
     assert torch.all(packed == 1)
+
+
+@pytest.fixture
+def fp8_block():
+    runner = moe.MoERunner.__new__(moe.MoERunner)
+    torch.nn.Module.__init__(runner)
+    runner.can_defer_tp_reduce = lambda: True
+    runner.routed_scaling_factor = 1.0
+    runner.router = moe.FusedTopKRouter(top_k=8, global_num_experts=256)
+    runner._encode_layer_name = lambda: "from_forward_context"
+    return SimpleNamespace(
+        tp_size=4,
+        experts=SimpleNamespace(
+            moe_config=SimpleNamespace(dp_size=1, ep_size=1, pcp_size=1),
+            quant_method=Fp8SM70MoEMethod.__new__(Fp8SM70MoEMethod),
+            sm70_fp8_fused_decode=True,
+            runner=runner,
+            activation=moe.MoEActivation.SILU,
+            swiglu_limit=None,
+            w13_strided_ptrs_w=object(),
+            w13_strided_ptrs_s=object(),
+            sm70_fp8_moe_batched_w13_per_expert_dispatch=False,
+            w2_tm_weight=object(),
+            w2_tm_scales=object(),
+        ),
+        gate=SimpleNamespace(weight=torch.empty(256, 2048, device="meta")),
+        shared_expert_gate=SimpleNamespace(weight=torch.empty(1, 2048, device="meta")),
+        shared_expert=SimpleNamespace(
+            gate_up_proj=SimpleNamespace(
+                weight=torch.empty(256, 2048, device="meta"),
+                quant_method=UnquantizedLinearMethod(),
+                _sm70_mtp_shared_packed=torch.empty(8, 128, 2, 32, 8, device="meta"),
+            ),
+            down_proj=SimpleNamespace(
+                weight=torch.empty(2048, 128, device="meta"),
+                quant_method=UnquantizedLinearMethod(),
+            ),
+        ),
+    )
+
+
+def test_qwen4_fp8_block_candidate_requires_loaded_layout_and_new_ops(
+    monkeypatch, fp8_block
+):
+    monkeypatch.setattr(moe.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(moe.current_platform, "is_device_capability", lambda _: True)
+    monkeypatch.setattr(moe, "_standard_decode_enabled", lambda: True)
+    monkeypatch.setattr(moe, "_sm70_native_router_available", lambda: True)
+    monkeypatch.setattr(moe.envs, "VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE", True)
+    native = torch.ops._C
+    for name in (
+        "fp8_moe_indexed_gated_w13_sm70_out",
+        "qwen38_dense_batch_sm70_out",
+        "qwen38_shared_up_batch_fp32_sm70_out",
+    ):
+        monkeypatch.setattr(native, name, object(), raising=False)
+    monkeypatch.setattr(
+        torch.ops.vllm_sm70_router,
+        "select_and_plan_e256_k8_dense",
+        object(),
+        raising=False,
+    )
+    shared_w2 = "fp8_moe_w2_batch_reduce_shared_sm70_out"
+    monkeypatch.delattr(native, shared_w2, raising=False)
+    config = SimpleNamespace(
+        model_config=SimpleNamespace(dtype=torch.float16),
+        lora_config=None,
+        is_speculative_draft=False,
+    )
+    assert not moe.is_fp8_candidate(fp8_block, config)
+    monkeypatch.setattr(native, shared_w2, object(), raising=False)
+    assert moe.is_fp8_candidate(fp8_block, config)
+    monkeypatch.setattr(moe.envs, "VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE", False)
+    assert not moe.is_fp8_candidate(fp8_block, config)
+    monkeypatch.setattr(moe.envs, "VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE", True)
+    fp8_block.experts.sm70_fp8_fused_decode = False
+    assert not moe.is_fp8_candidate(fp8_block, config)
+
+
+@pytest.mark.parametrize("rows", [1, 4, 16])
+def test_qwen4_fp8_stage_order_and_workspace(monkeypatch, fp8_block, rows):
+    manager = WorkspaceManager(torch.device("cpu"))
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    monkeypatch.setattr(moe, "current_workspace_manager", lambda: manager)
+    monkeypatch.setattr(moe, "_fp8_enabled", lambda: True)
+    moe.reserve_capture_workspace(fp8_block)
+    manager.lock()
+
+    calls = []
+    native = torch.ops._C
+    for label, name in (
+        ("joint", "qwen38_router_shared_up_batch_fp32_sm70_out"),
+        ("router", "qwen38_dense_batch_sm70_out"),
+        ("up", "qwen38_shared_up_batch_fp32_sm70_out"),
+    ):
+        monkeypatch.setattr(
+            native, name, lambda *args, label=label: calls.append(label), raising=False
+        )
+
+    def plan(weights, offsets, input_rows, inverse, logits):
+        assert weights.shape == (rows, 8) and weights.dtype == torch.float32
+        assert logits.shape == (rows, 256)
+        assert offsets.shape == (257,)
+        assert input_rows.shape == inverse.shape == (rows * 8,)
+        assert all(t.dtype == torch.int32 for t in (offsets, input_rows, inverse))
+        calls.append("plan")
+
+    def w13(inter, x, input_rows, offsets, *weight_args):
+        assert inter.shape == (rows * 8, 128) and x.shape == (rows, 2048)
+        assert input_rows.shape == (rows * 8,) and offsets.shape == (257,)
+        assert weight_args[-1] is False
+        calls.append("w13")
+
+    def w2(out, inter, w, scales, offsets, inverse, weights, x, act, down, gate):
+        assert out.shape == x.shape == (rows, 2048)
+        assert act.shape == (rows, 128) and inter.shape == (rows * 8, 128)
+        assert down is fp8_block.shared_expert.down_proj.weight
+        assert gate is fp8_block.shared_expert_gate.weight
+        calls.append("w2_shared")
+
+    monkeypatch.setattr(
+        torch.ops.vllm_sm70_router,
+        "select_and_plan_e256_k8_dense",
+        plan,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        native, "fp8_moe_indexed_gated_w13_sm70_out", w13, raising=False
+    )
+    monkeypatch.setattr(
+        native, "fp8_moe_w2_batch_reduce_shared_sm70_out", w2, raising=False
+    )
+    assert moe._fp8_local_output(
+        torch.empty(rows, 2048, dtype=torch.float16), fp8_block
+    ).shape == (rows, 2048)
+    first = ["joint"] if rows <= 8 else ["router", "up"]
+    assert calls == [*first, "plan", "w13", "w2_shared"]
+
+
+@pytest.mark.parametrize(
+    "rows,mode,uniform,prefill,expected",
+    [
+        (4, CUDAGraphMode.FULL, True, None, True),
+        (16, CUDAGraphMode.NONE, False, False, True),
+        (17, CUDAGraphMode.NONE, False, False, False),
+        (4, CUDAGraphMode.NONE, False, True, False),
+        (4, CUDAGraphMode.PIECEWISE, False, False, False),
+    ],
+)
+def test_qwen4_fp8_forward_or_original(
+    monkeypatch, fp8_block, rows, mode, uniform, prefill, expected
+):
+    calls = []
+    runner = fp8_block.experts.runner
+    monkeypatch.setattr(
+        moe,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            no_compile_layers={"mlp": fp8_block},
+            cudagraph_runtime_mode=mode,
+            is_uniform_decode=uniform,
+            additional_kwargs={} if prefill is None else {"qsa_has_prefill": prefill},
+        ),
+    )
+    monkeypatch.setattr(moe, "_enabled", lambda: False)
+    monkeypatch.setattr(moe, "_fp8_enabled", lambda: True)
+    monkeypatch.setattr(moe, "get_layer_from_name", lambda _: calls.append("layer"))
+
+    def local(x, block):
+        calls.append("local")
+        return x
+
+    def reduce(x, width):
+        assert width == 2048
+        calls.append("tp")
+        return x
+
+    def original(block, x):
+        calls.append("original")
+        return x
+
+    monkeypatch.setattr(moe, "_fp8_local_output", local)
+    monkeypatch.setattr(runner, "_maybe_reduce_final_output", reduce)
+    monkeypatch.setattr(moe.Qwen3NextSparseMoeBlock, "forward", original)
+    x = torch.empty(rows, 2048, dtype=torch.float16)
+    assert moe._forward(x, "mlp") is x
+    assert calls == (["layer", "local", "tp"] if expected else ["original"])
+
+
+def test_qwen4_fp8_rejects_clamp_and_corrected_router(fp8_block):
+    layer = fp8_block.experts
+    assert moe._fp8_runner(fp8_block) is layer.runner
+    layer.swiglu_limit = 7.0
+    assert moe._fp8_runner(fp8_block) is None
+    layer.swiglu_limit = None
+    layer.runner.router = SimpleNamespace(e_score_correction_bias=torch.ones(256))
+    assert moe._fp8_runner(fp8_block) is None

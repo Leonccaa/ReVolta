@@ -1,12 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The card-local Qwen4 NVFP4 decode sequence from 1Cat-vLLM #1701."""
+"""Card-local Qwen4 MoE decode based on 1Cat-vLLM #1701."""
 
 from typing import TYPE_CHECKING
 
 import torch
 
 from vllm import envs
+from vllm.config.compilation import CUDAGraphMode
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
@@ -25,6 +26,7 @@ from vllm.model_executor.layers.fused_moe.runner.moe_runner import (
     get_layer_from_name,
 )
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.quantization.fp8_sm70_moe import Fp8SM70MoEMethod
 from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4FusedMoE
 from vllm.model_executor.models.qwen3_next import Qwen3NextSparseMoeBlock
 from vllm.platforms import current_platform
@@ -41,6 +43,7 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 MAX_ROWS = 40
+FP8_MAX_ROWS = 16
 
 
 def is_candidate(block: "Qwen4ExpSparseMoeBlock", config: "VllmConfig") -> bool:
@@ -98,12 +101,18 @@ def _loaded_experts(
     return None
 
 
-def _enabled() -> bool:
+def _standard_decode_enabled() -> bool:
     return (
         not envs.VLLM_BATCH_INVARIANT
         and not envs.VLLM_SM70_DUMP_QWEN_LAYER_DIR
         and not envs.VLLM_SM70_DUMP_QWEN_MLP_INTERNALS
         and not torch.backends.cuda.matmul.allow_fp16_accumulation
+    )
+
+
+def _enabled() -> bool:
+    return (
+        _standard_decode_enabled()
         and hasattr(torch.ops._C, "skinny_moe_qpn_w13_silu_sm70")
         and hasattr(torch.ops._C, "skinny_moe_qpn_w2_reduce_shared_sm70")
         and hasattr(torch.ops._C, "qwen38_dense_batch_sm70_out")
@@ -111,6 +120,63 @@ def _enabled() -> bool:
         and _sm70_native_router_available()
         and hasattr(torch.ops.vllm_sm70_router, "select_and_plan_e256_k8")
     )
+
+
+def _fp8_enabled() -> bool:
+    native = torch.ops._C
+    return (
+        envs.VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE
+        and _standard_decode_enabled()
+        and hasattr(native, "fp8_moe_indexed_gated_w13_sm70_out")
+        and hasattr(native, "fp8_moe_w2_batch_reduce_shared_sm70_out")
+        and hasattr(native, "qwen38_dense_batch_sm70_out")
+        and hasattr(native, "qwen38_shared_up_batch_fp32_sm70_out")
+        and _sm70_native_router_available()
+        and hasattr(torch.ops.vllm_sm70_router, "select_and_plan_e256_k8_dense")
+    )
+
+
+def is_fp8_candidate(block: "Qwen4ExpSparseMoeBlock", config: "VllmConfig") -> bool:
+    layer = block.experts
+    moe = layer.moe_config
+    shared = block.shared_expert
+    return (
+        isinstance(layer.quant_method, Fp8SM70MoEMethod)
+        # Set by the FP8 loader for the interleaved E256/H2048/I128/K8 W13.
+        and layer.sm70_fp8_fused_decode
+        and (block.tp_size, moe.dp_size, moe.ep_size, moe.pcp_size) == (4, 1, 1, 1)
+        and not config.is_speculative_draft
+        and config.model_config.dtype == torch.float16
+        and config.lora_config is None
+        and shared is not None
+        and isinstance(shared.gate_up_proj.quant_method, UnquantizedLinearMethod)
+        and isinstance(shared.down_proj.quant_method, UnquantizedLinearMethod)
+        and shared.gate_up_proj.weight.shape == (256, 2048)
+        and shared.down_proj.weight.shape == (2048, 128)
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability(70)
+        and _fp8_enabled()
+    )
+
+
+def _fp8_runner(block: "Qwen4ExpSparseMoeBlock") -> MoERunner | None:
+    layer = block.experts
+    runner = layer.runner
+    if (
+        isinstance(layer.quant_method, Fp8SM70MoEMethod)
+        and layer.sm70_fp8_fused_decode
+        and isinstance(runner, MoERunner)
+        and runner.can_defer_tp_reduce()
+        and type(runner.router) is FusedTopKRouter
+        and runner.router.top_k == 8
+        and runner.router.renormalize
+        and runner.router.scoring_func == "softmax"
+        and runner.routed_scaling_factor == 1.0
+        and layer.activation == MoEActivation.SILU
+        and layer.swiglu_limit is None
+    ):
+        return runner
+    return None
 
 
 def _workspace(rows: int) -> list[torch.Tensor]:
@@ -122,6 +188,19 @@ def _workspace(rows: int) -> list[torch.Tensor]:
         ((slots,), torch.int32),
         ((slots,), torch.int32),
         ((slots + 1,), torch.int32),
+        ((slots, 128), torch.float16),
+    )
+
+
+def _fp8_workspace(rows: int) -> list[torch.Tensor]:
+    slots = rows * 8
+    return current_workspace_manager().get_simultaneous(
+        ((rows, 256), torch.float16),
+        ((rows, 128), torch.float16),
+        ((rows, 8), torch.float32),
+        ((slots,), torch.int32),
+        ((slots,), torch.int32),
+        ((257,), torch.int32),
         ((slots, 128), torch.float16),
     )
 
@@ -148,6 +227,12 @@ def refresh_shared_up(block: "Qwen4ExpSparseMoeBlock") -> None:
 
 
 def reserve_capture_workspace(block: "Qwen4ExpSparseMoeBlock") -> None:
+    if _fp8_enabled() and _fp8_runner(block) is not None:
+        shared = block.shared_expert
+        assert shared is not None
+        _packed_shared_up(block, shared)
+        _fp8_workspace(FP8_MAX_ROWS)
+        return
     if not _enabled():
         return
     experts = _loaded_experts(block)
@@ -248,6 +333,52 @@ def _local_output(
     return out
 
 
+def _fp8_local_output(x: torch.Tensor, block: "Qwen4ExpSparseMoeBlock") -> torch.Tensor:
+    layer = block.experts
+    shared = block.shared_expert
+    assert shared is not None
+    logits, shared_act, weights, input_rows, inverse, offsets, inter = _fp8_workspace(
+        x.shape[0]
+    )
+    _project(
+        x,
+        block.gate.weight,
+        shared.gate_up_proj.weight,
+        _packed_shared_up(block, shared),
+        logits,
+        shared_act,
+        weights,
+        inter,
+    )
+    torch.ops.vllm_sm70_router.select_and_plan_e256_k8_dense(
+        weights, offsets, input_rows, inverse, logits
+    )
+    torch.ops._C.fp8_moe_indexed_gated_w13_sm70_out(
+        inter,
+        x,
+        input_rows,
+        offsets,
+        layer.w13_strided_ptrs_w,
+        layer.w13_strided_ptrs_s,
+        layer.sm70_fp8_moe_batched_w13_per_expert_dispatch,
+    )
+    out = torch.empty_like(x)
+    torch.ops._C.fp8_moe_w2_batch_reduce_shared_sm70_out(
+        out,
+        inter,
+        layer.w2_tm_weight,
+        layer.w2_tm_scales,
+        offsets,
+        inverse,
+        weights,
+        x,
+        shared_act,
+        shared.down_proj.weight,
+        block.shared_expert_gate.weight,
+    )
+    return out
+
+
 def _decode_batch(x: torch.Tensor) -> bool:
     ctx = get_forward_context()
     return (
@@ -265,8 +396,10 @@ def _decode_batch(x: torch.Tensor) -> bool:
 
 
 def _forward(x: torch.Tensor, name: str) -> torch.Tensor:
-    block: Qwen4ExpSparseMoeBlock = get_forward_context().no_compile_layers[name]
-    if _decode_batch(x) and _enabled():
+    ctx = get_forward_context()
+    block: Qwen4ExpSparseMoeBlock = ctx.no_compile_layers[name]
+    decode = _decode_batch(x)
+    if decode and _enabled():
         experts = _loaded_experts(block)
         if experts is not None:
             runner = block.experts.runner
@@ -276,6 +409,18 @@ def _forward(x: torch.Tensor, name: str) -> torch.Tensor:
             out = _local_output(x, block, experts)
             logger.info_once("SM70 Qwen4 NVFP4 Skinny block-level MoE decode enabled.")
             return runner._maybe_reduce_final_output(out, 2048)
+    if (
+        decode
+        and x.shape[0] <= FP8_MAX_ROWS
+        and _fp8_enabled()
+        and ctx.cudagraph_runtime_mode != CUDAGraphMode.PIECEWISE
+    ):
+        fp8_runner = _fp8_runner(block)
+        if fp8_runner is not None:
+            get_layer_from_name(_resolve_layer_name(fp8_runner._encode_layer_name()))
+            out = _fp8_local_output(x, block)
+            logger.info_once("SM70 Qwen4 FP8 TurboMind block-level MoE decode enabled.")
+            return fp8_runner._maybe_reduce_final_output(out, 2048)
     return Qwen3NextSparseMoeBlock.forward(block, x)
 
 

@@ -393,7 +393,9 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
             include_fused=True,
         )
         self._sm70_moe_decode_name: str | None = None
-        if sm70_moe_decode.is_candidate(self, vllm_config):
+        if sm70_moe_decode.is_candidate(
+            self, vllm_config
+        ) or sm70_moe_decode.is_fp8_candidate(self, vllm_config):
             self._sm70_moe_decode_name = prefix
             self.register_buffer("_sm70_moe_shared_up", None, persistent=False)
             vllm_config.compilation_config.static_forward_context[prefix] = self

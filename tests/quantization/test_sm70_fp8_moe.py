@@ -6,7 +6,11 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+from torch.nn import functional as F
 
+from vllm.model_executor.layers.fused_moe.router.fused_topk_router import (
+    _sm70_native_router_available,
+)
 from vllm.model_executor.layers.quantization import fp8_sm70_moe as moe
 
 
@@ -266,3 +270,61 @@ def test_qwen4_35b_fp8_fused_decode_matches_turbomind():
         actual, expected_inter, w2, s2, indexed_offsets, indexed_inverse, weights
     )
     torch.testing.assert_close(actual, expected, rtol=2e-3, atol=2e-3)
+
+    assert _sm70_native_router_available()
+    router = torch.ops.vllm_sm70_router
+    shared_act = x.new_empty((rows, inter)).normal_(std=0.15)
+    shared_down = x.new_empty((hidden, inter)).normal_(std=0.05)
+    shared_gate = x.new_empty((1, hidden)).normal_(std=0.05)
+    # All eight selected experts stay active past one HMMA row tile at M16.
+    # Ramp the logits so the reference has no near-ties.
+    logits = torch.arange(experts, device=x.device, dtype=x.dtype) / 32
+    logits = logits.expand(rows, -1).contiguous()
+    for m in (1, 4, 16):
+        mx, ma = x[:m], shared_act[:m]
+        weights_m = weights[:m]
+        rows_m = indexed_rows[: m * top_k]
+        inverse_m = indexed_inverse.view(-1)[: m * top_k]
+        inter_m = actual_inter[: m * top_k]
+        router.select_and_plan_e256_k8_dense(
+            weights_m, indexed_offsets, rows_m, inverse_m, logits[:m]
+        )
+        selected, ids_m = logits[:m].float().topk(top_k, dim=1)
+        torch.testing.assert_close(weights_m, selected.softmax(dim=1))
+        torch.testing.assert_close(
+            indexed_offsets[1:] - indexed_offsets[:-1],
+            ids_m.flatten().bincount(minlength=experts).int(),
+        )
+        torch.testing.assert_close(
+            torch.searchsorted(indexed_offsets[1:], inverse_m, right=True),
+            ids_m.flatten(),
+        )
+        torch.testing.assert_close(
+            rows_m[inverse_m.long()],
+            torch.arange(m, device=x.device, dtype=torch.int32).repeat_interleave(
+                top_k
+            ),
+        )
+        ops.fp8_moe_indexed_gated_w13_sm70_out(
+            inter_m, mx, rows_m, indexed_offsets, *ptr13, False
+        )
+        ops.fp8_moe_w2_batch_reduce_sm70_out(
+            expected[:m], inter_m, w2, s2, indexed_offsets, inverse_m, weights_m
+        )
+        ops.fp8_moe_w2_batch_reduce_shared_sm70_out(
+            actual[:m],
+            inter_m,
+            w2,
+            s2,
+            indexed_offsets,
+            inverse_m,
+            weights_m,
+            mx,
+            ma,
+            shared_down,
+            shared_gate,
+        )
+        shared = F.linear(ma, shared_down) * F.linear(mx, shared_gate).sigmoid()
+        torch.testing.assert_close(
+            actual[:m], expected[:m] + shared, rtol=2e-3, atol=2e-3
+        )

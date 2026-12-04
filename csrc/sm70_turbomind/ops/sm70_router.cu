@@ -238,6 +238,18 @@ void select_quantize(torch::Tensor weights, torch::Tensor ids,
       reinterpret_cast<vllm::sm70_gguf::Q8_1*>(q8.data_ptr()), m);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+void select_and_plan_e256_k8_dense(torch::Tensor weights, torch::Tensor offsets,
+                                   torch::Tensor input_rows,
+                                   torch::Tensor inverse,
+                                   torch::Tensor logits) {
+  const c10::cuda::CUDAGuard guard(logits.device());
+  vllm::sm70_router::select_and_plan_e256_k8_dense_kernel<<<
+      1, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const half*>(logits.data_ptr<at::Half>()),
+      weights.data_ptr<float>(), offsets.data_ptr<int>(),
+      input_rows.data_ptr<int>(), inverse.data_ptr<int>(), logits.size(0));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
 }  // namespace
 TORCH_LIBRARY(vllm_sm70_router, m) {
   m.def(
@@ -273,5 +285,10 @@ TORCH_LIBRARY(vllm_sm70_router, m) {
   m.impl("skinny_weighted_reduce_add", torch::kCUDA,
          &skinny_weighted_reduce_add);
   m.impl("select_quantize", torch::kCUDA, &select_quantize);
+  m.def(
+      "select_and_plan_e256_k8_dense(Tensor(a!) weights, Tensor(b!) offsets, "
+      "Tensor(c!) input_rows, Tensor(d!) inverse, Tensor logits) -> ()");
+  m.impl("select_and_plan_e256_k8_dense", torch::kCUDA,
+         &select_and_plan_e256_k8_dense);
 }
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {}

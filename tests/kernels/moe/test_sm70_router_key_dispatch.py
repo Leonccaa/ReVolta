@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU route guards for the lossless FP16 E512/K10 sort-key specialization."""
 
+from unittest.mock import Mock
+
 import pytest
 import torch
 
@@ -30,6 +32,42 @@ def test_packed_half_key_preserves_dtype_and_batch_guards(monkeypatch, dtype, ro
     assert grid == (rows,)
     assert kwargs["PACKED_HALF_KEY"] == (rows <= 16 and dtype == torch.float16)
     assert kwargs["num_warps"] == 8  # Keep the FP32 normalization reduction.
+
+
+def test_qwen4_35b_packed_top8_dispatch(monkeypatch):
+    calls = []
+
+    class Kernel:
+        def __getitem__(self, grid):
+            def launch(*args, **kwargs):
+                calls.append((grid, kwargs))
+
+            return launch
+
+    generic = Mock(side_effect=lambda weights, ids, *args: (weights, ids))
+    monkeypatch.setattr(mod, "_sm70_qwen38_router_topk_kernel", Kernel())
+    monkeypatch.setattr(mod, "dispatch_topk_softmax_func", lambda **_: generic)
+    monkeypatch.setattr(mod.current_platform, "is_device_capability", lambda _: True)
+    monkeypatch.setattr(mod.envs, "VLLM_SM70_QWEN38_ROUTER_TOPK", True)
+    monkeypatch.setattr(mod.envs, "VLLM_SM70_MTP_ROUTER_TOP16", True)
+
+    for rows in (4, 8, 16):
+        args = (
+            torch.empty(rows, 2048, dtype=torch.float16),
+            torch.empty(rows, 256, dtype=torch.float16),
+            8,
+            True,
+        )
+        mod.fused_topk(*args)
+        grid, kwargs = calls.pop()
+        assert grid == (rows,)
+        assert (kwargs["E"], kwargs["K"], kwargs["BLOCK_E"]) == (256, 8, 256)
+        assert kwargs["PACKED_HALF_KEY"] and kwargs["SELECT_TOP16"]
+
+    monkeypatch.setattr(mod.envs, "VLLM_SM70_QWEN38_ROUTER_TOPK", False)
+    mod.fused_topk(*args)
+    assert calls == []
+    generic.assert_called_once()
 
 
 @pytest.mark.parametrize(

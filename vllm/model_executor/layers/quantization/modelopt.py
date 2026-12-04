@@ -1935,6 +1935,24 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
     ) -> torch.Tensor:
         assert not self.is_monolithic
         assert self.moe_kernel is not None
+        if shared_experts is not None and x.shape[0] > 64:
+            maybe_prefill = getattr(
+                self.moe_kernel.fused_experts, "maybe_apply_prefill_with_shared", None
+            )
+            if maybe_prefill is not None:
+                output = maybe_prefill(
+                    x,
+                    layer.w13_weight,
+                    layer.w2_weight,
+                    topk_weights,
+                    topk_ids,
+                    layer.activation,
+                    layer.expert_map,
+                    layer.apply_router_weight_on_input,
+                    shared_experts,
+                )
+                if output is not None:
+                    return output
         return self.moe_kernel.apply(
             x,
             layer.w13_weight,

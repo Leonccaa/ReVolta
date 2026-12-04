@@ -4,7 +4,8 @@
 
 For Qwen3.8, opt-in ``VLLM_SM70_QWEN38_GDN_NO_PACK=1``: the loader skips the
 packed N32/K16 copy of ``in_proj_qkvz``/``in_proj_ba`` (725.6 MiB per TP4
-rank). Qwen4 uses row-major weights for every fused batch. This path uses the
+rank). Qwen4 uses row-major weights when the packed projection is off or
+the batch exceeds its row limit. This path uses the
 SM70 FP16 skinny dual GEMM ``fp16_skinny_gemm2_sm70_out``
 (``csrc/sm70_turbomind/ops/fp16_skinny_gemm_sm70.cu``) on the original
 checkpoint weights. One launch computes both projections and writes
@@ -33,11 +34,12 @@ MIN_ROWS = 2
 MAX_ROWS = 64  # kMaxRows of the native op
 # (qkvz weight shape, ba weight shape) -> (qkv, z, b, a) columns.
 QFN_GDN_INPUT_SHAPES = ((4096, 2560), (24, 2560))
+QWEN4_GDN_INPUT_SHAPES = ((3072, 2048), (16, 2048))
 GDN_INPUT_OUTPUT_COLS: dict[
     tuple[tuple[int, ...], tuple[int, ...]], tuple[int, int, int, int]
 ] = {
     QFN_GDN_INPUT_SHAPES: (2560, 1536, 12, 12),
-    ((3072, 2048), (16, 2048)): (2048, 1024, 8, 8),
+    QWEN4_GDN_INPUT_SHAPES: (2048, 1024, 8, 8),
 }
 _OP2 = "fp16_skinny_gemm2_sm70_out"
 

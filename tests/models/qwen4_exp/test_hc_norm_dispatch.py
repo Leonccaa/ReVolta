@@ -20,6 +20,9 @@ import vllm.models.qwen4_exp.nvidia.ops.hc as hc
         (1, 2560, torch.float32, True, False),
         (1, 1280, torch.float16, True, False),
         (1, 2560, torch.float16, False, False),
+        (4, 2048, torch.float16, True, True),
+        (16, 2048, torch.float16, True, True),
+        (64, 2048, torch.float16, True, False),
     ],
 )
 def test_hc_norm_prefetch_is_exact_decode_shape_only(

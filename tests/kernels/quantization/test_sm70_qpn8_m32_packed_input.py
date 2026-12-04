@@ -139,3 +139,111 @@ def test_qpn8_m32_gated_changed_input_graph(rows, k, width):
             invoke()
             assert torch.isfinite(out).all()
             assert torch.equal(out.view(torch.int16), reference.view(torch.int16))
+
+
+def _row_group_qpn8(weight):
+    from vllm.model_executor.layers.quantization.sm70_online_qpn8 import (
+        prepare_row_group_int8_qpn8_weight,
+    )
+
+    codes, scales = prepare_row_group_int8_qpn8_weight(weight)
+    dense = torch.empty(weight.shape[1], weight.shape[0], **_half_cuda())
+    _sm70_ops.fp8_qpn8_dequantize_sm70_out(dense, codes, scales)
+    return codes, scales, dense.t()
+
+
+def _half_cuda():
+    return {"device": "cuda", "dtype": torch.float16}
+
+
+def _check_row_group(out, x, dequantized, weight):
+    reference = (x.float() @ dequantized.float().t()).half()
+    torch.testing.assert_close(out, reference, atol=2e-3, rtol=1e-2)
+    fp16 = (x.float() @ weight.float().t()).flatten()
+    cosine = torch.nn.functional.cosine_similarity(out.float().flatten(), fp16, dim=0)
+    assert cosine > 0.9999
+
+
+@pytest.mark.parametrize("rows", [1, 2, 4, 8, 9, 16, 17, 24, 32, 33, 40])
+def test_row_group_int8_qpn8_projections(rows):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0):
+        pytest.skip("requires SM70")
+    torch.manual_seed(rows)
+    x = torch.randn(rows, 2048, **_half_cuda())
+
+    # GDN qkvz from INT8 QPN8 with exact FP16 b/a in the same launch.
+    qkvz_w = torch.randn(3072, 2048, **_half_cuda()) * 0.02
+    ba_w = torch.randn(16, 2048, **_half_cuda()) * 0.02
+    codes, scales, dense = _row_group_qpn8(qkvz_w)
+    qkv, z = (
+        torch.empty(rows, 2048, **_half_cuda()),
+        torch.empty(rows, 1024, **_half_cuda()),
+    )
+    b, a = (torch.empty(rows, 8, **_half_cuda()) for _ in range(2))
+    empty = torch.empty(0, **_half_cuda())
+    _sm70_ops.fp8_qpn8_dispatch_ba_split_sm70_out(
+        qkv, z, b, a, empty, empty, 0, x, codes, scales, ba_w
+    )
+    _check_row_group(torch.cat((qkv, z), dim=1), x, dense, qkvz_w)
+    ba = (x.float() @ ba_w.float().t()).half()
+    torch.testing.assert_close(torch.cat((b, a), dim=1), ba, atol=2e-3, rtol=1e-2)
+
+    # QSA qkv + index merged, no b/a rows.
+    qsa_w = torch.randn(3200, 2048, **_half_cuda()) * 0.02
+    codes, scales, dense = _row_group_qpn8(qsa_w)
+    qkv, index = (
+        torch.empty(rows, 2560, **_half_cuda()),
+        torch.empty(rows, 640, **_half_cuda()),
+    )
+    no_ba = torch.empty(rows, 0, **_half_cuda())
+    _sm70_ops.fp8_qpn8_dispatch_ba_split_sm70_out(
+        qkv,
+        index,
+        no_ba,
+        no_ba,
+        empty,
+        empty,
+        0,
+        x,
+        codes,
+        scales,
+        torch.empty(0, 2048, **_half_cuda()),
+    )
+    _check_row_group(torch.cat((qkv, index), dim=1), x, dense, qsa_w)
+
+    # GDN/QSA out_proj without a dense workspace.
+    out_w = torch.randn(2048, 1024, **_half_cuda()) * 0.02
+    codes, scales, dense = _row_group_qpn8(out_w)
+    y = torch.randn(rows, 1024, **_half_cuda())
+    out = torch.empty(rows, 2048, **_half_cuda())
+    _sm70_ops.fp8_qpn8_dispatch_sm70_out(out, 0, y, codes, scales, 16, 2, False, False)
+    _check_row_group(out, y, dense, out_w)
+
+
+@pytest.mark.parametrize("rows", [8, 40])
+def test_row_group_int8_qpn8_graph_replay(rows):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0):
+        pytest.skip("requires SM70")
+    torch.manual_seed(rows)
+    qkvz_w = torch.randn(3072, 2048, **_half_cuda()) * 0.02
+    ba_w = torch.randn(16, 2048, **_half_cuda()) * 0.02
+    codes, scales, _ = _row_group_qpn8(qkvz_w)
+    x = torch.randn(rows, 2048, **_half_cuda())
+    outs = [torch.empty(rows, n, **_half_cuda()) for n in (2048, 1024, 8, 8)]
+    empty = torch.empty(0, **_half_cuda())
+
+    def dispatch():
+        _sm70_ops.fp8_qpn8_dispatch_ba_split_sm70_out(
+            *outs, empty, empty, 0, x, codes, scales, ba_w
+        )
+
+    dispatch()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        dispatch()
+    x.copy_(torch.randn_like(x))
+    graph.replay()
+    replayed = [out.clone() for out in outs]
+    dispatch()
+    for got, eager in zip(replayed, outs):
+        torch.testing.assert_close(got, eager, rtol=0, atol=0)

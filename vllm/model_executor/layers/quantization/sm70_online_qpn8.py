@@ -142,6 +142,36 @@ def prepare_channel_qpn8_weight(
     return codes, scales
 
 
+@torch.inference_mode()
+def prepare_row_group_int8_qpn8_weight(
+    weight: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize an FP16 weight to per-row K=128 signed INT8 in QPN8 layout.
+
+    Retains the exact 1-byte weight bandwidth of QPN8 while raising precision
+    from 3-bit per-channel FP8 E4M3 (~22 dB SQNR) to 7-bit K=128 group-scaled
+    INT8 (~47 dB SQNR, cos > 0.99998 vs FP16).
+    """
+    rows, cols = weight.shape
+    if cols < 256 or cols % 128 != 0:
+        return prepare_channel_qpn8_weight(weight)
+    k_groups = cols // 128
+    qweight = torch.empty_like(weight, dtype=torch.int8)
+    scales = torch.empty((rows, k_groups), dtype=torch.float32, device=weight.device)
+    for begin in range(0, rows, 4096):
+        end = min(begin + 4096, rows)
+        values = weight[begin:end].float().reshape(end - begin, k_groups, 128)
+        scale = values.abs().amax(dim=2) / 127.0
+        safe_scale = torch.where(scale == 0, torch.ones_like(scale), scale)
+        q = torch.round(values / safe_scale.unsqueeze(-1)).clamp_(-127.0, 127.0)
+        qweight[begin:end].copy_(q.reshape(end - begin, cols).to(torch.int8))
+        scales[begin:end].copy_(scale)
+    codes, packed_scales = sm70_ops.fp8_qpn8_prepare_sm70(
+        qweight.contiguous(), scales.contiguous()
+    )
+    return codes, packed_scales
+
+
 def maybe_prepare_online_qpn8(layer: nn.Module) -> bool:
     """Quantize one admitted FP16 weight and retain only its QPN8 layout."""
     from vllm.model_executor.layers.quantization.sm70_mtp_draft_qpn8 import (

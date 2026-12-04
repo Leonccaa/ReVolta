@@ -24,7 +24,7 @@ def _async_indices(monkeypatch):
     monkeypatch.setenv("VLLM_PLE_ASYNC_REQUEST_INDICES", "1")
 
 
-def _build(query_lengths, drafts, monkeypatch):
+def _builder_and_batch(query_lengths, monkeypatch):
     monkeypatch.setattr(
         short_conv_attn, "mamba_get_block_table_tensor", lambda table, *_: table
     )
@@ -49,10 +49,17 @@ def _build(query_lengths, drafts, monkeypatch):
         query_start_loc_cpu=starts.clone(),
         num_reqs=n,
         num_actual_tokens=sum(query_lengths),
+        max_query_len=max(query_lengths),
         block_table_tensor=slots,
         seq_lens=torch.tensor(query_lengths, dtype=torch.int32) + 16,
         compute_num_computed_tokens=lambda: torch.full((n,), 16),
     )
+    return builder, batch
+
+
+def _build(query_lengths, drafts, monkeypatch):
+    builder, batch = _builder_and_batch(query_lengths, monkeypatch)
+    n = len(query_lengths)
     return builder.build(
         0,
         batch,
@@ -104,3 +111,21 @@ def test_mixed_batch_repeat_interleave_has_output_size(
             assert got is None
         else:
             torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("requests", [1, 9, 16])
+def test_one_row_graph_captures_the_plain_decode_branch(requests, monkeypatch):
+    # A live step without drafts marks every request as a plain decode (it
+    # passes -1 draft counts, or none). The graph of one-row requests has to
+    # be captured on that branch too: captured as speculative rows with zero
+    # drafts, its replay reads buffers that such a step does not fill.
+    def capture(query_len):
+        builder, batch = _builder_and_batch([query_len] * requests, monkeypatch)
+        builder.decode_cudagraph_max_bs = builder.decode_cudagraph_max_tokens = 64
+        calls = []
+        monkeypatch.setattr(builder, "build", lambda *a, **k: calls.append(k))
+        builder.build_for_cudagraph_capture(batch)
+        return calls[0]
+
+    assert "num_decode_draft_tokens_cpu" not in capture(1)
+    assert capture(2)["num_decode_draft_tokens_cpu"].tolist() == [1] * requests

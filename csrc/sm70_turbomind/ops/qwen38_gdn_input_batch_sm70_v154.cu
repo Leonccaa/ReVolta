@@ -370,9 +370,14 @@ __device__ __forceinline__ float partial_float(float value) { return value; }
 // partitions. Keep the exact FP16/FP32 partial rounding and left-to-right
 // split sum inside shared memory with one 8-warp CTA per (N32 gate+up pair,
 // 8-row group) so concurrent batches parallelize across SMs while hitting L2.
-template <typename Partial>
+// K/N_HALF: Flash-Next K2560/N160 (defaults), Qwen4-35B-A3B K2048/N128.
+template <typename Partial, int K = 2560, int N_HALF = 160>
 __global__ __launch_bounds__(256, 4) void shared_up_fused_silu_kernel(
     const half* x, const half* w, half* out, int m) {
+  constexpr int kGroups = K / 16;
+  constexpr int kSplitGroups = kGroups / 8;
+  constexpr int kTiles = N_HALF / 32;
+  static_assert(K % 128 == 0 && N_HALF % 32 == 0);
   __shared__ Partial smem_part[8][8][32];
   const int split = threadIdx.x >> 5, lane = threadIdx.x & 31;
   const int quad = (lane >> 2) & 3;
@@ -383,17 +388,17 @@ __global__ __launch_bounds__(256, 4) void shared_up_fused_silu_kernel(
   float acc_g[8] = {};
   float acc_u[8] = {};
 #pragma unroll 10
-  for (int g = split * 20; g < (split + 1) * 20; ++g) {
-    const int off_g = (blockIdx.x * 160 + g) * 512 + col * 8;
-    const int off_u = ((blockIdx.x + 5) * 160 + g) * 512 + col * 8;
+  for (int g = split * kSplitGroups; g < (split + 1) * kSplitGroups; ++g) {
+    const int off_g = (blockIdx.x * kGroups + g) * 512 + col * 8;
+    const int off_u = ((blockIdx.x + kTiles) * kGroups + g) * 512 + col * 8;
     const uint4 lo_g = *reinterpret_cast<const uint4*>(w + off_g);
     const uint4 hi_g = *reinterpret_cast<const uint4*>(w + off_g + 256);
     const uint4 lo_u = *reinterpret_cast<const uint4*>(w + off_u);
     const uint4 hi_u = *reinterpret_cast<const uint4*>(w + off_u + 256);
     uint4 a = {}, b = {};
     if (row < m) {
-      a = *reinterpret_cast<const uint4*>(x + row * 2560 + g * 16);
-      b = *reinterpret_cast<const uint4*>(x + row * 2560 + g * 16 + 8);
+      a = *reinterpret_cast<const uint4*>(x + row * K + g * 16);
+      b = *reinterpret_cast<const uint4*>(x + row * K + g * 16 + 8);
     }
     GDN_MMA(acc_g, a.x, a.y, lo_g.x, lo_g.y);
     GDN_MMA(acc_g, a.z, a.w, lo_g.z, lo_g.w);
@@ -445,7 +450,7 @@ __global__ __launch_bounds__(256, 4) void shared_up_fused_silu_kernel(
     const float value = __half2float(gate_saved);
     const half activated =
         __float2half_rn(value / __fadd_rn(1.f, expf(-value)));
-    out[(row_base + rr_t) * 160 + blockIdx.x * 32 + cc_t] =
+    out[(row_base + rr_t) * N_HALF + blockIdx.x * 32 + cc_t] =
         __hmul(activated, u);
   }
 }
@@ -487,13 +492,17 @@ __device__ __forceinline__ float warp_sum_down(float val) {
   return val;
 }
 
-__global__ __launch_bounds__(320) void shared_gate_dot_mul_kernel(
+// One thread per 8 hidden values: H2560 -> 320 threads, H2048 -> 256.
+template <int H = 2560>
+__global__ __launch_bounds__(H / 8) void shared_gate_dot_mul_kernel(
     half* __restrict__ inout, const half* __restrict__ x,
     const half* __restrict__ gate_w) {
+  constexpr int kWarps = H / 256;
+  static_assert(H % 256 == 0);
   const int row = blockIdx.x;
   const int tid = threadIdx.x;
   const int warp = tid >> 5, lane = tid & 31;
-  const size_t off = static_cast<size_t>(row) * 2560 + tid * 8;
+  const size_t off = static_cast<size_t>(row) * H + tid * 8;
   const uint4 xv = __ldg(reinterpret_cast<const uint4*>(x + off));
   const uint4 gw = __ldg(reinterpret_cast<const uint4*>(gate_w + tid * 8));
   const half* xh = reinterpret_cast<const half*>(&xv);
@@ -504,14 +513,14 @@ __global__ __launch_bounds__(320) void shared_gate_dot_mul_kernel(
     sum = __fmaf_rn(__half2float(xh[j]), __half2float(wh[j]), sum);
   }
   sum = warp_sum_down(sum);
-  __shared__ float s_warp[10];
+  __shared__ float s_warp[kWarps];
   __shared__ half s_factor;
   if (lane == 0) s_warp[warp] = sum;
   __syncthreads();
   if (tid == 0) {
     float tot = s_warp[0];
 #pragma unroll
-    for (int w = 1; w < 10; ++w) tot = __fadd_rn(tot, s_warp[w]);
+    for (int w = 1; w < kWarps; ++w) tot = __fadd_rn(tot, s_warp[w]);
     const float value = __half2float(__float2half_rn(tot));
     s_factor = __float2half_rn(1.f / __fadd_rn(1.f, expf(-value)));
   }
@@ -526,16 +535,18 @@ __global__ __launch_bounds__(320) void shared_gate_dot_mul_kernel(
   *reinterpret_cast<uint4*>(inout + off) = dv;
 }
 
-template <int K_DOWN>
+// H: hidden width (Flash-Next 2560, Qwen4-35B-A3B 2048); grid.x = H / 32.
+template <int K_DOWN, int H = 2560>
 __global__ __launch_bounds__(128, 4) void shared_down_gated_m1_kernel(
     const half* __restrict__ hidden_x, const half* __restrict__ act_out,
     const half* __restrict__ down_w, const half* __restrict__ gate_w,
     half* __restrict__ out) {
+  static_assert(H % 128 == 0);
   const int tid = threadIdx.x;
   const int lane = tid & 31, warp = tid >> 5;
   float gsum = 0.0f;
 #pragma unroll
-  for (int item = 0; item < 20; ++item) {
+  for (int item = 0; item < H / 128; ++item) {
     const int idx = tid + item * 128;
     gsum =
         __fmaf_rn(__half2float(hidden_x[idx]), __half2float(gate_w[idx]), gsum);
@@ -576,11 +587,13 @@ __global__ __launch_bounds__(128, 4) void shared_down_gated_m1_kernel(
   if (sub == 0) out[col] = __hmul(__float2half_rn(acc), shared_gate);
 }
 
-template <int K_DOWN, int Groups = 1>
+template <int K_DOWN, int Groups = 1, int H = 2560>
 __global__ __launch_bounds__(64, 8) void shared_down_gated_batch_kernel(
     const half* __restrict__ hidden_x, const half* __restrict__ act_out,
     const half* __restrict__ down_w, const half* __restrict__ gate_w,
     half* __restrict__ out, int m) {
+  constexpr int kGateSteps = H / 256;
+  static_assert(H % 256 == 0);
   const int tid = threadIdx.x;
   const int warp = tid >> 5, lane = tid & 31;
   const int col_base = blockIdx.x * 32;
@@ -591,16 +604,16 @@ __global__ __launch_bounds__(64, 8) void shared_down_gated_batch_kernel(
   __shared__ __align__(16) half act_s[Groups * 8][K_DOWN + 8];
   __shared__ float red[Groups][8][32];
 
-  uint4 gw[10];
+  uint4 gw[kGateSteps];
 #pragma unroll
-  for (int s = 0; s < 10; ++s)
+  for (int s = 0; s < kGateSteps; ++s)
     gw[s] = __ldg(reinterpret_cast<const uint4*>(gate_w + (s * 32 + lane) * 8));
 
   for (int rr = warp; rr < gm; rr += 2) {
-    const half* xrow = hidden_x + static_cast<size_t>(row_base + rr) * 2560;
+    const half* xrow = hidden_x + static_cast<size_t>(row_base + rr) * H;
     float gsum = 0.0f;
 #pragma unroll
-    for (int s = 0; s < 10; ++s) {
+    for (int s = 0; s < kGateSteps; ++s) {
       const uint4 xv =
           __ldg(reinterpret_cast<const uint4*>(xrow + (s * 32 + lane) * 8));
       const half* xh = reinterpret_cast<const half*>(&xv);
@@ -667,7 +680,7 @@ __global__ __launch_bounds__(64, 8) void shared_down_gated_batch_kernel(
         if (rr < gm) {
           const half dv =
               __float2half_rn(__fadd_rn(acc[p][i], red[p][i][lane]));
-          out[static_cast<size_t>(row_base + rr) * 2560 + col_base + cc] =
+          out[static_cast<size_t>(row_base + rr) * H + col_base + cc] =
               __hmul(dv, gate_s[rr]);
         }
       }
@@ -791,24 +804,25 @@ __global__ __launch_bounds__(128, 4) void gdn_input_split4_packed_kernel(
   }
 }
 
-template <int Groups>
+template <int Groups, int K, int QkvTiles, int IndexTiles>
 __global__ __launch_bounds__(128, 4) void qsa_input_split4_packed_kernel(
     const half* __restrict__ x, const half* __restrict__ qw,
     const half* __restrict__ iw, half* __restrict__ qkv,
     half* __restrict__ idx_qk, int m) {
   __shared__ float smem[4][8][33];
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  const bool is_idx = blockIdx.x >= 112;
-  const int tile = is_idx ? (blockIdx.x - 112) : blockIdx.x;
+  const bool is_idx = blockIdx.x >= QkvTiles;
+  const int tile = is_idx ? (blockIdx.x - QkvTiles) : blockIdx.x;
   const int row_offset = blockIdx.y * (Groups * 8);
   const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
   const int quad = (lane >> 2) & 3;
   const int col = quad * 8 + r;
-  const half* w = (is_idx ? iw : qw) + static_cast<size_t>(tile) * 2560 * 32;
+  const half* w = (is_idx ? iw : qw) + static_cast<size_t>(tile) * K * 32;
   float acc[Groups][8] = {};
+  constexpr int kStepsPerWarp = K / (4 * 16);
 
 #pragma unroll 8
-  for (int g = warp * 40; g < (warp + 1) * 40; ++g) {
+  for (int g = warp * kStepsPerWarp; g < (warp + 1) * kStepsPerWarp; ++g) {
     const uint4 lo =
         __ldcs(reinterpret_cast<const uint4*>(w + (g * 64 + col) * 8));
     const uint4 hi =
@@ -818,7 +832,7 @@ __global__ __launch_bounds__(128, 4) void qsa_input_split4_packed_kernel(
       const int row = row_offset + p * 8 + r;
       uint4 a = make_uint4(0, 0, 0, 0), b = a;
       if (row < m) {
-        const half* input = x + static_cast<size_t>(row) * 2560 + g * 16;
+        const half* input = x + static_cast<size_t>(row) * K + g * 16;
         a = __ldg(reinterpret_cast<const uint4*>(input));
         b = __ldg(reinterpret_cast<const uint4*>(input + 8));
       }
@@ -830,7 +844,7 @@ __global__ __launch_bounds__(128, 4) void qsa_input_split4_packed_kernel(
   }
 
   half* dst = is_idx ? idx_qk : qkv;
-  const int out_stride = is_idx ? 640 : 3584;
+  const int out_stride = 32 * (is_idx ? IndexTiles : QkvTiles);
   const int outcol = tile * 32 + lane;
 #pragma unroll
   for (int p = 0; p < Groups; ++p) {
@@ -1031,9 +1045,10 @@ void router_batch(torch::Tensor output, torch::Tensor x, torch::Tensor packed) {
 
 void shared_up_batch(torch::Tensor output, torch::Tensor partial,
                      torch::Tensor x, torch::Tensor packed) {
-  TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.size(1) == 2560 &&
-                  x.size(0) >= 2 && x.size(0) <= 64,
-              "Shared expert batch projection requires K2560 and valid M");
+  TORCH_CHECK(x.is_cuda() && x.dim() == 2 &&
+                  (x.size(1) == 2560 || x.size(1) == 2048) && x.size(0) >= 2 &&
+                  x.size(0) <= 64,
+              "Shared expert batch projection requires K2560/K2048, valid M");
   const c10::cuda::CUDAGuard guard(x.device());
   const auto* props = at::cuda::getCurrentDeviceProperties();
   TORCH_CHECK(props->major == 7 && props->minor == 0, "SM70 required");
@@ -1050,17 +1065,28 @@ void shared_up_batch(torch::Tensor output, torch::Tensor partial,
                    reinterpret_cast<uintptr_t>(partial.data_ptr()) % 16 == 0),
               "Shared expert partials require aligned FP16 or FP32 storage");
   const int m = x.size(0);
-  TORCH_CHECK(packed.sizes() == at::IntArrayRef({10, 160, 2, 32, 8}) &&
-                  (partial.numel() == 0 ||
-                   partial.sizes() == at::IntArrayRef({8, m, 320})) &&
-                  output.sizes() == at::IntArrayRef({m, 160}),
-              "Invalid shared expert batch geometry");
-  const dim3 grid(5, (m + 7) / 8);
+  // Flash-Next K2560 -> 2x160; Qwen4-35B-A3B K2048 -> 2x128.
+  const bool k2560 = x.size(1) == 2560;
+  const int k_groups = k2560 ? 160 : 128, n_half = k2560 ? 160 : 128;
+  TORCH_CHECK(
+      packed.sizes() == at::IntArrayRef({n_half / 16, k_groups, 2, 32, 8}) &&
+          (partial.numel() == 0 ||
+           partial.sizes() == at::IntArrayRef({8, m, 2 * n_half})) &&
+          output.sizes() == at::IntArrayRef({m, n_half}),
+      "Invalid shared expert batch geometry");
+  const dim3 grid(n_half / 32, (m + 7) / 8);
   const auto stream = at::cuda::getCurrentCUDAStream();
   const auto* input = reinterpret_cast<const half*>(x.data_ptr());
   const auto* weight = reinterpret_cast<const half*>(packed.data_ptr());
   auto* out = reinterpret_cast<half*>(output.data_ptr());
-  if (partial.scalar_type() == at::kFloat) {
+  if (!k2560) {
+    if (partial.scalar_type() == at::kFloat)
+      shared_up_fused_silu_kernel<float, 2048, 128>
+          <<<grid, 256, 0, stream>>>(input, weight, out, m);
+    else
+      shared_up_fused_silu_kernel<half, 2048, 128>
+          <<<grid, 256, 0, stream>>>(input, weight, out, m);
+  } else if (partial.scalar_type() == at::kFloat) {
     shared_up_fused_silu_kernel<float>
         <<<grid, 256, 0, stream>>>(input, weight, out, m);
   } else {
@@ -1079,8 +1105,8 @@ void shared_up_batch_fp32(torch::Tensor output, torch::Tensor partial,
 void shared_gate_dot_mul(torch::Tensor inout, torch::Tensor x,
                          torch::Tensor gate_w) {
   TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.size(0) >= 1 &&
-                  x.size(0) <= 64 && x.size(1) == 2560,
-              "Shared gate dot+mul requires M1..64, K2560");
+                  x.size(0) <= 64 && (x.size(1) == 2560 || x.size(1) == 2048),
+              "Shared gate dot+mul requires M1..64, K2560/K2048");
   const c10::cuda::CUDAGuard guard(x.device());
   const auto* props = at::cuda::getCurrentDeviceProperties();
   TORCH_CHECK(props->major == 7 && props->minor == 0, "SM70 required");
@@ -1091,10 +1117,13 @@ void shared_gate_dot_mul(torch::Tensor inout, torch::Tensor x,
                 "Shared gate dot+mul requires 16B-aligned contiguous FP16");
   }
   const int m = x.size(0);
-  TORCH_CHECK(inout.sizes() == at::IntArrayRef({m, 2560}) &&
-                  gate_w.sizes() == at::IntArrayRef({1, 2560}),
+  const int h = x.size(1);
+  TORCH_CHECK(inout.sizes() == at::IntArrayRef({m, h}) &&
+                  gate_w.sizes() == at::IntArrayRef({1, h}),
               "Invalid shared gate dot+mul geometry");
-  shared_gate_dot_mul_kernel<<<m, 320, 0, at::cuda::getCurrentCUDAStream()>>>(
+  const auto kernel = h == 2560 ? shared_gate_dot_mul_kernel<2560>
+                                : shared_gate_dot_mul_kernel<2048>;
+  kernel<<<m, h / 8, 0, at::cuda::getCurrentCUDAStream()>>>(
       reinterpret_cast<half*>(inout.data_ptr()),
       reinterpret_cast<const half*>(x.data_ptr()),
       reinterpret_cast<const half*>(gate_w.data_ptr()));
@@ -1106,8 +1135,8 @@ void shared_down_gated(torch::Tensor out, torch::Tensor hidden_x,
                        torch::Tensor gate_w) {
   TORCH_CHECK(hidden_x.is_cuda() && hidden_x.dim() == 2 &&
                   hidden_x.size(0) >= 1 && hidden_x.size(0) <= 64 &&
-                  hidden_x.size(1) == 2560,
-              "Shared down+gate requires CUDA [1..64, 2560] hidden_x");
+                  (hidden_x.size(1) == 2560 || hidden_x.size(1) == 2048),
+              "Shared down+gate requires CUDA [1..64, 2560/2048] hidden_x");
   const c10::cuda::CUDAGuard guard(hidden_x.device());
   const auto* props = at::cuda::getCurrentDeviceProperties();
   TORCH_CHECK(props->major == 7 && props->minor == 0, "SM70 required");
@@ -1118,20 +1147,48 @@ void shared_down_gated(torch::Tensor out, torch::Tensor hidden_x,
                 "Shared down+gate requires 16B-aligned contiguous FP16");
   }
   const int m = hidden_x.size(0);
+  const int h = hidden_x.size(1);
   const int k_down = act_out.size(1);
-  TORCH_CHECK(act_out.dim() == 2 && act_out.size(0) == m &&
-                  (k_down == 160 || k_down == 320 || k_down == 640) &&
-                  down_w.sizes() == at::IntArrayRef({2560, k_down}) &&
-                  gate_w.sizes() == at::IntArrayRef({1, 2560}) &&
-                  out.sizes() == at::IntArrayRef({m, 2560}),
-              "Invalid shared down+gate tensor shapes");
+  // Qwen4-35B-A3B TP4 is H2048/K128; Flash-Next keeps H2560/K160..640.
+  TORCH_CHECK(
+      act_out.dim() == 2 && act_out.size(0) == m &&
+          (h == 2048 ? k_down == 128
+                     : (k_down == 160 || k_down == 320 || k_down == 640)) &&
+          down_w.sizes() == at::IntArrayRef({h, k_down}) &&
+          gate_w.sizes() == at::IntArrayRef({1, h}) &&
+          out.sizes() == at::IntArrayRef({m, h}),
+      "Invalid shared down+gate tensor shapes");
   const auto stream = at::cuda::getCurrentCUDAStream();
   const auto* hx = reinterpret_cast<const half*>(hidden_x.data_ptr());
   const auto* ao = reinterpret_cast<const half*>(act_out.data_ptr());
   const auto* dw = reinterpret_cast<const half*>(down_w.data_ptr());
   const auto* gw = reinterpret_cast<const half*>(gate_w.data_ptr());
   auto* op = reinterpret_cast<half*>(out.data_ptr());
-  if (k_down == 160) {
+  if (h == 2048) {
+    // Same row-group dispatch as K160 below; 64 CTAs cover N2048.
+    if (m == 1) {
+      shared_down_gated_m1_kernel<128, 2048>
+          <<<64, 128, 0, stream>>>(hx, ao, dw, gw, op);
+    } else if (m <= 8) {
+      shared_down_gated_batch_kernel<128, 1, 2048>
+          <<<dim3(64, 1), 64, 0, stream>>>(hx, ao, dw, gw, op, m);
+    } else if (m <= 16) {
+      shared_down_gated_batch_kernel<128, 2, 2048>
+          <<<dim3(64, 1), 64, 0, stream>>>(hx, ao, dw, gw, op, m);
+    } else if (m <= 24) {
+      shared_down_gated_batch_kernel<128, 3, 2048>
+          <<<dim3(64, 1), 64, 0, stream>>>(hx, ao, dw, gw, op, m);
+    } else if (m <= 32) {
+      shared_down_gated_batch_kernel<128, 4, 2048>
+          <<<dim3(64, 1), 64, 0, stream>>>(hx, ao, dw, gw, op, m);
+    } else if (m <= 40) {
+      shared_down_gated_batch_kernel<128, 5, 2048>
+          <<<dim3(64, 1), 64, 0, stream>>>(hx, ao, dw, gw, op, m);
+    } else {
+      shared_down_gated_batch_kernel<128, 4, 2048>
+          <<<dim3(64, 2), 64, 0, stream>>>(hx, ao, dw, gw, op, m);
+    }
+  } else if (k_down == 160) {
     if (m == 1) {
       shared_down_gated_m1_kernel<160>
           <<<80, 128, 0, stream>>>(hx, ao, dw, gw, op);
@@ -1228,9 +1285,10 @@ void gdn_input_mtp_batch(torch::Tensor qkv, torch::Tensor z, torch::Tensor b,
 
 void qsa_input_mtp_batch(torch::Tensor qkv, torch::Tensor idx_qk,
                          torch::Tensor x, torch::Tensor qw, torch::Tensor iw) {
-  TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.size(1) == 2560 &&
-                  x.size(0) >= 2 && x.size(0) <= 64,
-              "Qwen3.8 MTP batched QSA requires CUDA [2..64, 2560] input");
+  TORCH_CHECK(x.is_cuda() && x.dim() == 2 &&
+                  (x.size(1) == 2560 || x.size(1) == 2048) && x.size(0) >= 2 &&
+                  x.size(0) <= 64,
+              "SM70 batched QSA requires CUDA [2..64, 2048|2560] input");
   const c10::cuda::CUDAGuard guard(x.device());
   const auto* properties = at::cuda::getCurrentDeviceProperties();
   TORCH_CHECK(properties->major == 7 && properties->minor == 0,
@@ -1241,23 +1299,37 @@ void qsa_input_mtp_batch(torch::Tensor qkv, torch::Tensor idx_qk,
                     reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0,
                 "Qwen3.8 MTP batched QSA requires 16B-aligned FP16");
   }
-  TORCH_CHECK(qw.sizes() == at::IntArrayRef({112, 160, 2, 32, 8}) &&
-                  iw.sizes() == at::IntArrayRef({20, 160, 2, 32, 8}),
-              "Invalid Qwen3.8 packed QSA weight geometry");
   const int m = x.size(0);
-  TORCH_CHECK(qkv.sizes() == at::IntArrayRef({m, 3584}) &&
-                  idx_qk.sizes() == at::IntArrayRef({m, 640}),
-              "Invalid Qwen3.8 QSA output geometry");
+  const int k = x.size(1);
+  const int qkv_tiles = k == 2048 ? 80 : 112;
+  constexpr int kIndexTiles = 20;
+  TORCH_CHECK(
+      qw.sizes() == at::IntArrayRef({qkv_tiles, k / 16, 2, 32, 8}) &&
+          iw.sizes() == at::IntArrayRef({kIndexTiles, k / 16, 2, 32, 8}),
+      "Invalid packed QSA weight geometry");
+  TORCH_CHECK(qkv.sizes() == at::IntArrayRef({m, qkv_tiles * 32}) &&
+                  idx_qk.sizes() == at::IntArrayRef({m, kIndexTiles * 32}),
+              "Invalid QSA output geometry");
   const auto stream = at::cuda::getCurrentCUDAStream();
   auto launch = [&](auto groups_tag, int row_blocks) {
     constexpr int G = decltype(groups_tag)::value;
-    qsa_input_split4_packed_kernel<G>
-        <<<dim3(132, row_blocks), 128, 0, stream>>>(
-            reinterpret_cast<const half*>(x.data_ptr()),
-            reinterpret_cast<const half*>(qw.data_ptr()),
-            reinterpret_cast<const half*>(iw.data_ptr()),
-            reinterpret_cast<half*>(qkv.data_ptr()),
-            reinterpret_cast<half*>(idx_qk.data_ptr()), m);
+    auto launch_width = [&](auto width_tag, auto qkv_tag) {
+      constexpr int K = decltype(width_tag)::value;
+      constexpr int QkvTiles = decltype(qkv_tag)::value;
+      qsa_input_split4_packed_kernel<G, K, QkvTiles, kIndexTiles>
+          <<<dim3(QkvTiles + kIndexTiles, row_blocks), 128, 0, stream>>>(
+              reinterpret_cast<const half*>(x.data_ptr()),
+              reinterpret_cast<const half*>(qw.data_ptr()),
+              reinterpret_cast<const half*>(iw.data_ptr()),
+              reinterpret_cast<half*>(qkv.data_ptr()),
+              reinterpret_cast<half*>(idx_qk.data_ptr()), m);
+    };
+    if (k == 2048)
+      launch_width(std::integral_constant<int, 2048>{},
+                   std::integral_constant<int, 80>{});
+    else
+      launch_width(std::integral_constant<int, 2560>{},
+                   std::integral_constant<int, 112>{});
   };
   if (m <= 8)
     launch(std::integral_constant<int, 1>{}, 1);

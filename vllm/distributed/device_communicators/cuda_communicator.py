@@ -24,6 +24,7 @@ from .base_device_communicator import DeviceCommunicatorBase
 
 if TYPE_CHECKING:
     from vllm.models.qwen4_exp.nvidia.ops.sm70_dcp2 import Sm70Dcp2Runtime
+    from vllm.models.qwen4_exp.nvidia.sm70_hc_prefill_peer import HcPrefillPeerRuntime
 
 logger = init_logger(__name__)
 _SM70_TP4_LONG_PREFILL_BUFFER_BYTES = 8192 * 5120 * 2
@@ -142,6 +143,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
         self.ca_comm: CustomAllreduce | None = None
         self.sm70_hc_ll = None
+        self.sm70_hc_prefill_peer: HcPrefillPeerRuntime | None = None
         self.sm70_dcp2 = None
         self.sm70_dcp2_pex = None
         self.qr_comm: QuickAllReduce | None = None
@@ -605,6 +607,21 @@ class CudaCommunicator(DeviceCommunicatorBase):
             _trace_all_reduce_path(self, "sm70_awq_mlp_down_tile_overlap", input_)
         return out
 
+    def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        ca_comm = self.ca_comm
+        if ca_comm is not None and ca_comm.can_sm70_tp4_small_push_allgather(input_):
+            # Captured small TP4 gathers use the SM70 push mailbox (two
+            # launches) instead of an NCCL ring kernel.
+            if dim < 0:
+                dim += input_.dim()
+            gathered = ca_comm.try_sm70_tp4_push_allgather(input_.contiguous())
+            assert gathered is not None
+            size = input_.size()
+            return gathered.movedim(0, dim).reshape(
+                size[:dim] + (self.world_size * size[dim],) + size[dim + 1 :]
+            )
+        return super().all_gather(input_, dim)
+
     def reduce_scatter(self, input_: torch.Tensor, dim: int = -1):
         world_size = self.world_size
         pynccl_comm = self.pynccl_comm
@@ -705,6 +722,26 @@ class CudaCommunicator(DeviceCommunicatorBase):
         else:
             raise ValueError("No PyNCCL communicator found")
 
+    def prepare_sm70_hc_prefill_peer(self, max_rows: int) -> None:
+        from vllm._sm70_flashnext_prefill_ops import has_sm70_hc_prefill_peer_ops
+
+        from .custom_all_reduce import get_sm70_interconnect_mode
+
+        # HC LL admission verifies the six physical links and peer atomics.
+        if (
+            self.sm70_hc_prefill_peer is None
+            and self.sm70_hc_ll is not None
+            and get_sm70_interconnect_mode(self.ca_comm) == "nvlink"
+            and has_sm70_hc_prefill_peer_ops()
+        ):
+            from vllm.models.qwen4_exp.nvidia.sm70_hc_prefill_peer import (
+                HcPrefillPeerRuntime,
+            )
+
+            self.sm70_hc_prefill_peer = HcPrefillPeerRuntime(
+                self.cpu_group, self.device, self.rank_in_group, max_rows
+            )
+
     def destroy(self):
         from vllm.distributed.shutdown import Cleanup, ShutdownError
 
@@ -716,6 +753,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         # teardown. A no-op retry must not erase a partial close failure.
         self._destroy_errors = cleanup.errors
         for name, method in (
+            ("sm70_hc_prefill_peer", "close"),
             ("sm70_hc_ll", "close"),
             ("sm70_dcp2", "close"),
             ("pynccl_comm", "destroy"),

@@ -6,11 +6,21 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from torch.nn import functional as F
 
 import vllm.envs as envs
+from vllm import _custom_ops as ops
+from vllm.config.kernel import KernelConfig
+from vllm.distributed import parallel_state
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.models.qwen4_exp.nvidia import sm70_fp16_gemv as gemv
 from vllm.models.qwen4_exp.nvidia import sm70_fp16_hc as hc
+from vllm.models.qwen4_exp.nvidia.hyperconnection import (
+    GatedResidual,
+    HyperConnectionConfig,
+)
+from vllm.models.qwen4_exp.nvidia.ops.hc import hc_gate_mix, hc_silu
+from vllm.v1.worker.workspace import WorkspaceManager
 
 
 @pytest.fixture(autouse=True)
@@ -52,6 +62,7 @@ def config():
         ),
         parallel_config=SimpleNamespace(tensor_parallel_size=4, use_ubatching=False),
         speculative_config=None,
+        kernel_config=KernelConfig(),
     )
 
 
@@ -77,6 +88,33 @@ def test_up_pack_preserves_all_branch_bits(rank):
         restored.view(torch.int16),
         raw.view(4, 2560, 320)[:, rank * 640 : (rank + 1) * 640],
     )
+
+
+@pytest.mark.parametrize("dim,rank", [(2560, 320), (2048, 256)])
+def test_replicated_pack_matches_mma_weight_indices(dim, rank):
+    width = 4 * dim
+    for source_rows in (rank, rank + 16):
+        raw = torch.randint(-(2**15), 2**15, (source_rows, width), dtype=torch.int16)
+        packed = hc._pack_hc_batch_weight(raw.view(torch.float16), "down", None)
+        shape = (rank // 32 + 1, width // 16, 2, 32, 8)
+        assert packed.shape == shape and packed.is_contiguous()
+        tile, kg, half, col, element = torch.meshgrid(
+            *(torch.arange(n) for n in shape), indexing="ij"
+        )
+        n = tile * 32 + col
+        k = kg * 16 + half * 8 + element
+        expected = raw[n.clamp(max=source_rows - 1), k].masked_fill(n >= source_rows, 0)
+        assert torch.equal(packed.view(torch.int16), expected)
+
+    raw = torch.randint(-(2**15), 2**15, (width, rank), dtype=torch.int16)
+    packed = hc._pack_hc_batch_weight(raw.view(torch.float16), "up", None)
+    up_shape = (dim // 8, rank // 16, 2, 4, 8, 8)
+    assert packed.shape == up_shape and packed.is_contiguous()
+    tile, kg, half, branch, col, element = torch.meshgrid(
+        *(torch.arange(n) for n in up_shape), indexing="ij"
+    )
+    expected = raw[branch * dim + tile * 8 + col, kg * 16 + half * 8 + element]
+    assert torch.equal(packed.view(torch.int16), expected)
 
 
 @pytest.mark.parametrize(
@@ -163,8 +201,14 @@ def test_hc_loader_tags_only_when_admitted(config, monkeypatch, enabled):
         layer = torch.nn.Module()
         layer.quant_method = UnquantizedLinearMethod()
         module.add_module(name, layer)
+    workspace = WorkspaceManager(torch.device("cpu"))
+    monkeypatch.setattr(hc, "current_workspace_manager", lambda: workspace)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
     hc.enable_qwen38_sm70_fp16_fused_hc(module, torch.float16, config)
     assert module._sm70_qwen38_fp16_fused_hc
+    # The 48-row batch HC workspace is reserved at load time.
+    reserved = workspace._workspace_size_bytes(workspace._current_workspaces[0])
+    assert reserved == (460800 if enabled else 0)
     for role, layer in zip(("down", "up"), module.children()):
         assert hasattr(layer, "_sm70_qwen38_hc_batch_role") == enabled
         if enabled:
@@ -175,12 +219,195 @@ def test_hc_loader_tags_only_when_admitted(config, monkeypatch, enabled):
 
 
 @pytest.mark.parametrize("rows", [1, 2, 3, 8, 16, 17])
-def test_cpu_rejected_and_fake_shapes(rows, monkeypatch):
+@pytest.mark.parametrize("dim", [2560, 2048])
+def test_cpu_rejected_and_fake_shapes(rows, dim, monkeypatch):
     monkeypatch.setenv("VLLM_SM70_QWEN38_BATCH_FASTPATH", "1")
-    x = torch.empty(rows, 10240, dtype=torch.float16)
+    x = torch.empty(rows, 4 * dim, dtype=torch.float16)
     assert not hc._batch_runtime_ok(x, None, None)
     fake = hc._qwen38_sm70_fp16_fused_hc_fake(x, x, x, x, x)
-    assert [tuple(t.shape) for t in fake] == [(rows, 2560), (rows, 4)]
+    assert [tuple(t.shape) for t in fake] == [(rows, dim), (rows, 4)]
+
+
+def test_qwen4_hc_loader_keeps_full_unpacked_weights(config, monkeypatch):
+    monkeypatch.setattr(
+        parallel_state, "_TP", SimpleNamespace(rank_in_group=1, world_size=4)
+    )
+    monkeypatch.setattr(hc.current_platform, "is_device_capability", lambda _: True)
+    monkeypatch.setenv("VLLM_SM70_QWEN38_BATCH_FASTPATH", "1")
+    monkeypatch.setenv("VLLM_SM70_QWEN38_FUSED_HC_FP16", "0")
+    module = GatedResidual(
+        HyperConnectionConfig(hidden_size=2048, hc_lowrank=256, params_dtype=torch.half)
+    )
+    hc.enable_qwen38_sm70_fp16_fused_hc(module, torch.float16, config)
+    assert not getattr(module, "_sm70_qwen38_fp16_fused_hc", False)
+
+    monkeypatch.setenv("VLLM_SM70_QWEN38_FUSED_HC_FP16", "1")
+    hc.enable_qwen38_sm70_fp16_fused_hc(module, torch.float16, config)
+    assert module._sm70_qwen38_fp16_fused_hc
+    down = module.input_mix_weight_down_block_inject
+    up = module.input_mix_weight_up
+    assert module.pad_size == 12
+    assert down.weight.shape == (272, 8192) and up.weight.shape == (8192, 256)
+    for layer in (down, up):
+        assert type(layer.quant_method) is UnquantizedLinearMethod
+        assert not hasattr(layer, "_sm70_qwen38_hc_batch_role")
+
+
+@pytest.fixture
+def replicated_hc_runtime(monkeypatch):
+    monkeypatch.setenv("VLLM_SM70_QWEN38_BATCH_FASTPATH", "1")
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
+    monkeypatch.setattr(
+        torch.backends.cuda,
+        "matmul",
+        SimpleNamespace(
+            allow_fp16_reduced_precision_reduction=False, allow_fp16_accumulation=False
+        ),
+    )
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    ctx = SimpleNamespace(is_uniform_decode=True)
+    monkeypatch.setattr(hc, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(hc, "get_forward_context", lambda: ctx)
+    return ctx
+
+
+@pytest.mark.parametrize("dim,rank", [(2560, 320), (2048, 256)])
+@pytest.mark.parametrize("rows", [1, 2, 16, 17, 20, 24, 32, 48, 64, 65])
+def test_replicated_hc_admission_and_fake(rows, dim, rank, replicated_hc_runtime):
+    x = torch.empty((rows, 4 * dim), device="meta", dtype=torch.float16)
+    down = x.new_empty((rank // 32 + 1, dim // 4, 2, 32, 8))
+    up = x.new_empty((dim // 8, rank // 16, 2, 4, 8, 8))
+    expected = rows in (2, 16, 20) or (dim == 2048 and 17 <= rows <= 64)
+    assert hc._replicated_runtime_ok(x, down, up, True) == expected
+    assert not hc._replicated_runtime_ok(x, down, up, False)
+    assert not hc._replicated_runtime_ok(x, down[:3], up, True)
+    fake = torch.ops.vllm.qwen38_sm70_fp16_fused_hc(x, x, x, down, up, True)
+    assert tuple(t.shape for t in fake) == ((rows, dim), (rows, 4))
+    mixer = torch.ops.vllm.qwen38_sm70_fp16_fused_hc_no_combine(x, x, x, down, up)
+    assert mixer.shape == (rows, dim)
+    replicated_hc_runtime.is_uniform_decode = False
+    assert hc._replicated_runtime_ok(x, down, up, True) == (rows in (2, 16, 20))
+
+
+@pytest.mark.skipif(
+    torch.cuda.is_available(),
+    reason="drives the dispatch with CPU tensors; on a CUDA host the custom "
+    "operators register for CUDA only",
+)
+@pytest.mark.parametrize(
+    "method,opt_in,rows",
+    [
+        ("mtp", False, 4),
+        ("mtp", True, 4),
+        ("dflash", True, 8),
+        ("mtp", True, 17),
+        ("mtp", True, 24),
+        ("mtp", True, 32),
+        ("dflash", True, 48),
+        ("mtp", True, 64),
+    ],
+)
+def test_qwen4_replicated_hc_loader_and_dispatch(
+    config, monkeypatch, replicated_hc_runtime, method, opt_in, rows
+):
+    config.speculative_config = SimpleNamespace(method=method)
+    group = SimpleNamespace(
+        rank_in_group=1, world_size=4, device_communicator=SimpleNamespace(ca_comm=None)
+    )
+    monkeypatch.setattr(parallel_state, "_TP", group)
+    monkeypatch.setattr(hc.current_platform, "is_device_capability", lambda _: True)
+    monkeypatch.setattr(hc.current_platform, "is_cpu", lambda: False)
+    monkeypatch.setattr(hc, "use_sm70_decode_graph_semantics", lambda: True)
+    monkeypatch.setenv("VLLM_SM70_QWEN38_FUSED_HC_FP16", "1")
+    monkeypatch.setenv("VLLM_SM70_MTP_HC_BATCH", "1")
+    monkeypatch.setenv("VLLM_SM70_QWEN38_HC_REPLICATED", str(int(opt_in)))
+    monkeypatch.setenv("VLLM_SM70_QWEN38_HC_PREFER_REPLICATED", "0")
+    monkeypatch.setenv("VLLM_SM70_QWEN4_EXP_ONLINE_QPN8", "0")
+    monkeypatch.setattr(ops, "supports_sm70_qwen38_hc_batch", lambda: True)
+    monkeypatch.setattr(ops, "supports_sm70_qwen38_hc_replicated", lambda: True)
+    workspace = WorkspaceManager(torch.device("cpu"))
+    monkeypatch.setattr(hc, "current_workspace_manager", lambda: workspace)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.ops.vllm, "qwen4_exp_hc_silu", lambda p, _: p)
+    monkeypatch.setattr(
+        torch.ops.vllm, "qwen4_exp_hc_gate_mix", lambda x, g, n: x[:, : x.shape[1] // n]
+    )
+    calls = []
+
+    def run(x, down, up, partials, lora, block, injection):
+        m = x.shape[0]
+        calls.append((down, up))
+        assert (partials.shape, partials.dtype) == ((16, m, 288), torch.float32)
+        assert lora.shape == (m, 256)
+        if m > 16:
+            assert partials.untyped_storage().data_ptr() == (
+                lora.untyped_storage().data_ptr()
+            )
+        block.fill_(1)
+        injection.fill_(2)
+
+    monkeypatch.setattr(ops, "sm70_qwen38_hc_replicated", run)
+    config_hc = HyperConnectionConfig(
+        hidden_size=2048, hc_lowrank=256, params_dtype=torch.half
+    )
+    for combined in (True, False):
+        module = GatedResidual(config_hc, use_combine=combined)
+        hc.enable_qwen38_sm70_fp16_fused_hc(module, torch.float16, config)
+        workspace.lock()
+        down = (
+            module.input_mix_weight_down_block_inject
+            if combined
+            else module.input_mix_weight_down
+        )
+        up = module.input_mix_weight_up
+        for layer in (down, up):
+            assert hasattr(layer, "_sm70_qwen38_hc_batch_role") == opt_in
+            layer.quant_method.process_weights_after_loading(layer)
+        x = torch.zeros(rows, 8192, dtype=torch.float16)
+        block, injection = module._project(x)
+        assert block.shape == (rows, 2048)
+        assert (injection is not None) == combined
+        if opt_in:
+            assert calls[-1][0] is down._sm70_qwen38_hc_batch_packed
+            assert calls[-1][1] is up._sm70_qwen38_hc_batch_packed
+            assert torch.all(block == 1)
+            if combined:
+                assert torch.all(injection == 2)
+    assert len(calls) == 2 * int(opt_in)
+
+
+def test_qwen4_hc_matches_dense(monkeypatch):
+    if hc.current_platform.is_cuda() and hc.current_platform.is_device_capability(
+        (7, 0)
+    ):
+        device = "cuda"
+    elif hc.triton.knobs.runtime.interpret:
+        device = "cpu"
+    else:
+        pytest.skip("Requires SM70 or the Triton interpreter")
+    generator = torch.Generator(device=device).manual_seed(7)
+
+    def randn(shape, scale):
+        return torch.randn(
+            shape, generator=generator, device=device, dtype=torch.float16
+        ).mul_(scale)
+
+    x = randn((1, 8192), 0.5)
+    down = randn((272, 8192), 0.02)
+    up = randn((8192, 256), 0.02)
+    projected = F.linear(x, down)
+    lora = hc_silu(projected[:, :256], 4)
+    reference = hc_gate_mix(x, F.linear(lora, up), 4), projected[:, 256:260]
+
+    if device == "cpu":
+        dense = torch.ops.vllm.qwen38_sm70_fp16_fused_hc(x, down, up)
+        for output, expected in zip(dense, reference):
+            assert output.is_contiguous()
+            torch.testing.assert_close(output, expected, rtol=0, atol=0)
+        monkeypatch.setattr(torch.Tensor, "is_cuda", True)
+    actual = torch.ops.vllm.qwen38_sm70_fp16_fused_hc(x, down, up)
+    for output, expected in zip(actual, reference):
+        torch.testing.assert_close(output, expected, rtol=2e-3, atol=2e-4)
 
 
 def test_packed_hc_survives_fake_export():
@@ -245,7 +472,8 @@ def test_hc_fusion_never_bypasses_adapter_or_quantized_forward(monkeypatch):
     assert len(calls) == 1
 
 
-def test_admitted_hc_selects_fused_native_output(monkeypatch):
+@pytest.mark.parametrize("rows", [2, 16, 17, 24, 32, 40, 41, 48])
+def test_admitted_hc_selects_fused_native_output(monkeypatch, rows):
     from vllm.distributed import parallel_state
 
     calls = []
@@ -261,7 +489,10 @@ def test_admitted_hc_selects_fused_native_output(monkeypatch):
             device_communicator=SimpleNamespace(ca_comm=communicator)
         ),
     )
-    x = torch.empty(2, 10240, dtype=torch.float16)
+    workspace = WorkspaceManager(torch.device("cpu"))
+    monkeypatch.setattr(hc, "current_workspace_manager", lambda: workspace)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    x = torch.empty(rows, 10240, dtype=torch.float16)
     block, injection = hc._qwen38_sm70_fp16_fused_hc(
         x, x, x, x, x, concurrent_batch=True
     )
@@ -271,8 +502,43 @@ def test_admitted_hc_selects_fused_native_output(monkeypatch):
         "full_unroll": False,
         "fused_chain": True,
     }
+    partials, lora, local = calls[0][0][3:6]
+    assert (partials.shape, partials.dtype) == ((20, rows, 96), torch.float32)
+    assert lora.shape == (rows, 320) and local.shape == (rows, 640)
+    # Rows above 16 take the load-time workspace, not a fresh allocation.
+    shared = {t.untyped_storage().data_ptr() for t in (partials, lora, local)}
+    assert (len(shared) == 1) == (rows > 16)
     assert calls[0][0][6] is block and calls[0][0][7] is injection
-    assert block.shape == (2, 2560) and injection.shape == (2, 4)
+    assert block.shape == (rows, 2560) and injection.shape == (rows, 4)
+
+
+@pytest.mark.parametrize("rows", [1, 2, 16, 17, 24, 32, 40, 41, 48, 49, 64, 65])
+def test_flash_next_batch_hc_admits_wide_uniform_decode(rows, replicated_hc_runtime):
+    x = torch.empty((rows, 10240), device="meta", dtype=torch.float16)
+    down = x.new_empty((3, 640, 2, 32, 8))
+    up = x.new_empty((80, 20, 2, 4, 8, 8))
+    assert hc._batch_runtime_ok(x, down, up, True) == (2 <= rows <= 48)
+    # Mixed prefill batches above 16 rows keep the dense projections.
+    replicated_hc_runtime.is_uniform_decode = False
+    assert hc._batch_runtime_ok(x, down, up, True) == (2 <= rows <= 16)
+    # The replicated packs keep their Flash-Next limits.
+    assert not hc._replicated_runtime_ok(x, down, up, True)
+
+
+@pytest.mark.parametrize("rows", [1, 2, 16, 17, 32, 41, 64, 65])
+def test_flash_next_batch_hc_communicator_rows(monkeypatch, rows):
+    from vllm.distributed.device_communicators import custom_all_reduce as car
+
+    ca = car.CustomAllreduce.__new__(car.CustomAllreduce)
+    ca.disabled = False
+    ca.world_size = 4
+    ca.fully_connected = True
+    ca.sm70_tp4_push_buffer_ptrs = [0, 0, 0, 0]
+    ca._ptr = 0
+    monkeypatch.setattr(car.ops, "supports_sm70_qwen38_hc_batch", lambda: True)
+    x = torch.empty((rows, 10240), device="meta", dtype=torch.float16)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    assert ca.can_sm70_qwen38_hc_batch(x) == (2 <= rows <= 64)
 
 
 @pytest.mark.parametrize(
@@ -342,3 +608,51 @@ def test_mtp_dense_batch_honors_explicit_fp16_accumulation(monkeypatch):
     assert not gemv._can_use_dense_batch(
         x, weight, "model.layers.0.linear_attn.out_proj"
     )
+
+
+def test_qwen4_final_mixer_single_row_matches_dense(monkeypatch):
+    if hc.current_platform.is_cuda() and hc.current_platform.is_device_capability(
+        (7, 0)
+    ):
+        device = "cuda"
+    elif hc.triton.knobs.runtime.interpret:
+        device = "cpu"
+        monkeypatch.setattr(torch.Tensor, "is_cuda", True)
+    else:
+        pytest.skip("Requires SM70 or the Triton interpreter")
+    generator = torch.Generator(device=device).manual_seed(11)
+
+    def randn(shape, scale):
+        return torch.randn(
+            shape, generator=generator, device=device, dtype=torch.float16
+        ).mul_(scale)
+
+    x = randn((1, 8192), 0.5)
+    down = randn((256, 8192), 0.02)
+    up = randn((8192, 256), 0.02)
+    reference = hc_gate_mix(x, F.linear(hc_silu(F.linear(x, down), 4), up), 4)
+    packed_down = x.new_empty((9, 512, 2, 32, 8))
+    packed_up = x.new_empty((256, 16, 2, 4, 8, 8))
+    actual = torch.ops.vllm.qwen38_sm70_fp16_fused_hc_no_combine(
+        x, down, up, packed_down, packed_up
+    )
+    assert actual.shape == (1, 2048)
+    torch.testing.assert_close(actual, reference, rtol=2e-3, atol=2e-4)
+
+
+@pytest.mark.parametrize("hc_ll", [False, True])
+def test_hc_ll_blocks_replicated_packs(monkeypatch, hc_ll):
+    group = SimpleNamespace(
+        rank_in_group=0, world_size=4, device_communicator=SimpleNamespace(ca_comm=None)
+    )
+    monkeypatch.setattr(parallel_state, "_TP", group)
+    monkeypatch.setattr(hc, "get_tp_hc_ll", lambda: object() if hc_ll else None)
+    monkeypatch.setattr(ops, "supports_sm70_qwen38_hc_replicated", lambda: True)
+    monkeypatch.setenv("VLLM_SM70_QWEN38_HC_PREFER_REPLICATED", "1")
+    monkeypatch.setattr(
+        torch.backends.cuda,
+        "matmul",
+        SimpleNamespace(allow_fp16_reduced_precision_reduction=False),
+    )
+    # An admitted HC LL owns the shard packs of both HC widths.
+    assert hc._use_replicated_hc_batch() is not hc_ll

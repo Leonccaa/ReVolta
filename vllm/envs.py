@@ -567,6 +567,8 @@ if TYPE_CHECKING:
     VLLM_SM70_DSV4_SPARSE_MLA_QK_DSPLIT: bool = False
     VLLM_SM70_FP8_MOE_DEQUANT_FALLBACK: bool = False
     VLLM_SM70_FP8_MOE_BATCHED_GEMM: bool = True
+    VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE: bool = False
+    VLLM_SM70_QWEN4_HC_ALLREDUCE_COMBINE: bool = False
     VLLM_SM70_FP8_MOE_BATCHED_W13_PER_EXPERT_DISPATCH: bool = False
     VLLM_SM70_FP8_MOE_BATCHED_W2_PER_EXPERT_DISPATCH: bool = False
     VLLM_SM70_FP8_MOE_COMPACT_STRICT_COMPARE_FAIL: bool = False
@@ -596,6 +598,7 @@ if TYPE_CHECKING:
     VLLM_SM70_MTP_PROFILE: bool = False
     VLLM_SM70_MTP_PROFILE_INTERVAL: int = 16
     VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS: bool = False
+    VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH: bool = False
     VLLM_SM70_MTP_CONCURRENCY_WARMUP: bool = False
     VLLM_SM70_MTP_CONTEXT_BUCKETS: str | None = None
     VLLM_SM70_DSV4_DECODE_CONTEXT_BUCKETS: str | None = None
@@ -5090,8 +5093,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         category="experimental",
         declared_default="False",
-        effective_default="False",
-        automatic_conditions=(),
+        effective_default=(
+            "False; the Qwen4-35B-A3B MTP and DFlash2 profile enables it."
+        ),
+        automatic_conditions=(
+            "vllm/revolta_profile.py:apply_revolta_profile enables this for MTP "
+            "and DFlash2 on the Qwen4-35B-A3B geometry (hidden 2048, 16 key and "
+            "32 value GDN heads of dimension 128). Explicit values win.",
+        ),
         acceleration_paths=("MTP verifier",),
         user_visible=False,
     ),
@@ -8733,6 +8742,30 @@ environment_variables: dict[str, Callable[[], Any]] = {
         acceleration_paths=("TurboMind FP8",),
         user_visible=False,
     ),
+    "VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE": env_var(
+        lambda: bool(int(os.getenv("VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE", "0"))),
+        description="Fuse the Qwen4 block-FP8 MoE verification stages on SM70.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("TurboMind FP8",),
+        user_visible=False,
+    ),
+    "VLLM_SM70_QWEN4_HC_ALLREDUCE_COMBINE": env_var(
+        lambda: bool(int(os.getenv("VLLM_SM70_QWEN4_HC_ALLREDUCE_COMBINE", "0"))),
+        description=(
+            "Hand Qwen4-35B-A3B block outputs to the next HC module unreduced "
+            "and fuse the captured TP4 push all-reduce with its combine and "
+            "RMSNorm on SM70 (1..16 rows)."
+        ),
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("MTP verifier", "DFlash2 verifier"),
+        user_visible=False,
+    ),
     # Stage-local dispatch choices for the native FP8 MoE batched route. They
     # reuse the shared route policy but keep FP8-specific kernels; keep them
     # default-off as diagnostic lanes separate from the batched throughput
@@ -9442,6 +9475,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
         acceleration_paths=("MTP verifier",),
         user_visible=True,
     ),
+    # Whole-round MTP draft graph (ported from 1CatAI b3f1229d8f,
+    # kernel_config.sm70_draft_single_graph).
+    "VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH": env_var(
+        lambda: bool(int(os.getenv("VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH", "0"))),
+        description=(
+            "Capture all MTP draft decode steps after the first, including "
+            "their slot mappings and attention metadata, as one CUDA graph "
+            "instead of one replay per step. Used for full-width rounds of "
+            "at least three draft tokens with FULL decode graphs; narrower "
+            "rounds keep the per-step graphs."
+        ),
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("MTP proposal and verifier",),
+        user_visible=False,
+    ),
     # Compile alternate single/concurrent MTP helper signatures at startup.
     # Default-off until matched cold-start and steady-state evidence is complete.
     "VLLM_SM70_MTP_CONCURRENCY_WARMUP": env_var(
@@ -9698,8 +9749,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING": env_var(
         lambda: os.getenv("VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING"),
         description=(
-            "SM70: mtp static draft vocab ranking. The consumer locations and "
-            "unset defaults are listed below."
+            "SM70: mtp static draft vocab ranking: a ranking artifact path, or "
+            "the built-in name qwen4_bpe_special (top Qwen4 BPE ids plus the 33 "
+            "special tokens; size defaults to 147456). The consumer locations "
+            "and unset defaults are listed below."
         ),
         category="configuration",
         declared_default="None",

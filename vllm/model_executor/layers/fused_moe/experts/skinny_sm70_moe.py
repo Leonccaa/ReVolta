@@ -17,6 +17,7 @@ from dataclasses import dataclass
 import torch
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
@@ -24,6 +25,10 @@ from vllm.model_executor.layers.fused_moe.experts.nvfp4_emulation_moe import (
     Nvfp4QuantizationEmulationTritonExperts,
 )
 from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
+from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
+    moe_align_block_size,
+)
+from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kMxfp4Static,
@@ -31,12 +36,50 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kNvfp4Static,
 )
 from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
+from vllm.utils.math_utils import round_up
 
 logger = init_logger(__name__)
 
 # The grouped operator uses slots as its grid-y dimension.
 _CUDA_GRID_Y_LIMIT = 65535
 _QPN_MAX_M = 16
+
+_SKINNY_PREFILL_WS: dict[torch.device, dict[str, torch.Tensor]] = {}
+
+
+def _get_skinny_prefill_ws(
+    device: torch.device,
+    num_slots: int,
+    num_experts: int,
+    inter_dim: int,
+) -> dict[str, torch.Tensor]:
+    """Lazily grow per-device workspace buffers for skinny_moe_qpn_prefill_sm70."""
+    ws = _SKINNY_PREFILL_WS.get(device)
+    if ws is None:
+        ws = {}
+        _SKINNY_PREFILL_WS[device] = ws
+
+    def _ensure_1d(key: str, size: int, dtype: torch.dtype) -> torch.Tensor:
+        buf = ws.get(key)
+        if buf is None or buf.numel() < size:
+            buf = torch.empty((size,), dtype=dtype, device=device)
+            ws[key] = buf
+        return buf
+
+    max_tiles = (num_slots + 63) // 64 + num_experts
+
+    _ensure_1d("counts", num_experts, torch.int32)
+    _ensure_1d("offsets", num_experts + 1, torch.int32)
+    _ensure_1d("cursors", num_experts, torch.int32)
+    _ensure_1d("sorted_tok", num_slots, torch.int32)
+    _ensure_1d("sorted_wt", num_slots, torch.float32)
+    _ensure_1d("tile_exp", max_tiles, torch.int32)
+    _ensure_1d("tile_start", max_tiles, torch.int32)
+    _ensure_1d("tile_count", max_tiles, torch.int32)
+    _ensure_1d("num_tiles", 1, torch.int32)
+    _ensure_1d("act_flat", num_slots * inter_dim, torch.float16)
+    return ws
 
 
 def grouped_splitk(k: int, preferred: int) -> int:
@@ -275,6 +318,73 @@ class _ScaleCaches:
     w2_scales_u8: torch.Tensor
 
 
+def use_qwen4_skinny_decode(
+    num_tokens: int, hidden_dim: int, inter_dim: int, num_experts: int, top_k: int
+) -> bool:
+    return 1 <= num_tokens <= 64 and (hidden_dim, inter_dim, num_experts, top_k) == (
+        2048,
+        128,
+        256,
+        8,
+    )
+
+
+def skinny_w1_splitk(num_tokens: int, hidden_dim: int) -> int:
+    if hidden_dim == 2048:
+        if 6 <= num_tokens <= 12:
+            return 8
+        if 20 <= num_tokens <= 28:
+            return 4
+        if 29 <= num_tokens <= 52:
+            return 8
+        if num_tokens >= 53:
+            return 4
+    return grouped_splitk(hidden_dim, 16)
+
+
+@triton.jit
+def _skinny_prefill_group_offsets(
+    sorted_experts,
+    gids,
+    goff,
+    slots,
+    SEARCH_STEPS: tl.constexpr,
+):
+    block = tl.program_id(0)
+    index = block * 256 + tl.arange(0, 256)
+    if block == 0:
+        # block_size=1 in moe_align_block_size leaves a sorted expert ID
+        # for every slot, even when some experts received no tokens.
+        lo = tl.full((256,), 0, tl.int32)
+        hi = tl.full((256,), slots, tl.int32)
+        for _ in range(SEARCH_STEPS):
+            mid = (lo + hi) // 2
+            expert = tl.load(sorted_experts + mid, mid < slots, other=256)
+            right = expert < index
+            lo = tl.where(right, mid + 1, lo)
+            hi = tl.where(right, hi, mid)
+        tl.store(gids + index, index)
+        tl.store(goff + index, lo)
+    else:
+        # The grouped QPN ABI launches by slot and skips empty groups.
+        tl.store(goff + index, slots, index <= slots)
+
+
+def _plan_skinny_prefill(
+    topk_ids: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    slots = topk_ids.numel()
+    perm, sorted_experts, _ = moe_align_block_size(
+        topk_ids.contiguous(), block_size=1, num_experts=256
+    )
+    gids = torch.empty_like(perm)
+    goff = perm.new_empty(slots + 1)
+    _skinny_prefill_group_offsets[(triton.cdiv(slots + 1, 256),)](
+        sorted_experts, gids, goff, slots, slots.bit_length()
+    )
+    return perm, gids, goff
+
+
 class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
     """NVFP4 MoE over the skinny QPN kernels on fragment-order expert weights."""
 
@@ -284,6 +394,11 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
         # rasters move out of the quant config so no base-class path
         # mistakes them for fp scales.
         TritonExperts.__init__(self, moe_config, quant_config)
+        from vllm.config import get_current_vllm_config
+
+        self._sm70_skinny_pf_prefill = (
+            get_current_vllm_config().kernel_config.sm70_skinny_pf_prefill
+        )
         logger.info_once(
             "Using %s MoE backend: skinny QPN FP4 kernels on fragment-order "
             "expert weights, fp16 activations.",
@@ -531,6 +646,53 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
         expert_tokens_meta,
         apply_router_weight_on_input,
     ):
+        if (
+            self._sm70_skinny_pf_prefill
+            and self._use_qwen4_prefill(hidden_states, w1, topk_ids, activation)
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            self._check_apply_args(
+                w1, hidden_states, expert_map, apply_router_weight_on_input
+            )
+            inter_dim = self.adjust_N_for_activation(w1.size(1), activation)
+            for start in range(0, hidden_states.size(0), 8192):
+                end = min(start + 8192, hidden_states.size(0))
+                self._apply_prefill(
+                    output[start:end],
+                    hidden_states[start:end],
+                    w1,
+                    w2,
+                    topk_weights[start:end],
+                    topk_ids[start:end],
+                    inter_dim,
+                )
+            return
+        # M64 uses two 32-row warp groups. Use it once the mean expert load
+        # reaches one warp group, and plan the whole prefill chunk at once.
+        if (
+            hidden_states.size(0) >= 1024
+            and self._use_qwen4_prefill(hidden_states, w1, topk_ids, activation)
+            and hasattr(torch.ops._C, "qwen4_skinny_m64_prefill_sm70_out")
+        ):
+            self._check_apply_args(
+                w1, hidden_states, expert_map, apply_router_weight_on_input
+            )
+            scales = self._get_scale_caches()
+            logger.info_once("SM70 Qwen4 E256/K8 NVFP4 Skinny M64 prefill enabled.")
+            torch.ops._C.qwen4_skinny_m64_prefill_sm70_out(
+                output,
+                hidden_states.contiguous(),
+                topk_ids.to(dtype=torch.int32, memory_format=torch.contiguous_format),
+                topk_weights.contiguous(),
+                w1,
+                scales.w1_scales_u8,
+                scales.g1_t,
+                w2,
+                scales.w2_scales_u8,
+                scales.g2_t,
+                self._scale_mode,
+            )
+            return
         # Grid-y is the native routing limit, independent of model, TP or
         # concurrency. Chunking also bounds slot-major temporary allocations.
         top_k = topk_ids.size(1)
@@ -551,6 +713,154 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
                 expert_map,
                 apply_router_weight_on_input,
             )
+
+    def maybe_apply_prefill_with_shared(
+        self,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        expert_map: torch.Tensor | None,
+        apply_router_weight_on_input: bool,
+        shared_experts: SharedExperts,
+    ) -> torch.Tensor | None:
+        from vllm._sm70_flashnext_prefill_ops import pop_pending_shared_gate_logits
+        from vllm.models.qwen4_exp.nvidia.sm70_hc_prefill_peer import (
+            get_active_hc_prefill_peer,
+        )
+
+        owner = get_active_hc_prefill_peer()
+        shared_mlp = shared_experts._layer
+        if (
+            owner is None
+            or getattr(shared_mlp, "_sm70_hc_prefill_shared_weight", None) is None
+        ):
+            return None
+        shared = shared_experts._output[shared_experts._output_idx]
+        if shared is None:
+            return None
+        gate_logits = pop_pending_shared_gate_logits(shared_mlp.down_proj.weight)
+        rows = hidden_states.shape[0]
+        padded_rows = round_up(rows, 4)
+        ipc_view = None
+        if (
+            self._sm70_skinny_pf_prefill
+            and self._use_qwen4_prefill(hidden_states, w1, topk_ids, activation)
+            and expert_map is None
+            and not apply_router_weight_on_input
+        ):
+            ipc_view = owner.get_next_rs_view(padded_rows)
+        if ipc_view is None:
+            if gate_logits is not None:
+                torch.ops.vllm_sm70_fn_prefill.shared_gate_mul_inplace(
+                    shared, gate_logits
+                )
+            return None
+
+        inter_dim = self.adjust_N_for_activation(w1.size(1), activation)
+        for start in range(0, rows, 8192):
+            end = min(start + 8192, rows)
+            out_end = padded_rows if end == rows else end
+            self._apply_prefill(
+                ipc_view[start:out_end],
+                hidden_states[start:end],
+                w1,
+                w2,
+                topk_weights[start:end],
+                topk_ids[start:end],
+                inter_dim,
+                shared_out=shared[start:end],
+                shared_gate_logits=None
+                if gate_logits is None
+                else gate_logits[start:end],
+                scale_0125=True,
+            )
+        output = ipc_view[:rows]
+        owner.mark_rs_prestaged(
+            output.data_ptr(), shared.data_ptr(), True, ipc_view.data_ptr()
+        )
+        logger.info_once(
+            "SM70 skinny NVFP4 prefill MoE direct-to-RS-IPC with shared expert enabled."
+        )
+        return output
+
+    def _apply_prefill(
+        self,
+        output: torch.Tensor,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        inter_dim: int,
+        *,
+        shared_out: torch.Tensor | None = None,
+        shared_gate_logits: torch.Tensor | None = None,
+        scale_0125: bool = False,
+    ) -> None:
+        scales = self._get_scale_caches()
+        num_tokens, top_k = topk_ids.shape
+        num_slots = num_tokens * top_k
+        num_experts = scales.g2_t.size(0)
+
+        x_c = hidden_states.contiguous()
+        out_is_contig = output.is_contiguous()
+        out_c = output if out_is_contig else torch.empty_like(output)
+        ids_c = (
+            topk_ids
+            if (
+                topk_ids.dtype in (torch.int32, torch.int64)
+                and topk_ids.is_contiguous()
+            )
+            else topk_ids.to(torch.int32).contiguous()
+        )
+        wts_c = (
+            topk_weights
+            if (topk_weights.dtype == torch.float32 and topk_weights.is_contiguous())
+            else topk_weights.to(torch.float32).contiguous()
+        )
+        sh_c = shared_out.contiguous() if shared_out is not None else None
+        gl_c = (
+            shared_gate_logits.contiguous() if shared_gate_logits is not None else None
+        )
+
+        ws = _get_skinny_prefill_ws(
+            x_c.device,
+            num_slots,
+            num_experts,
+            inter_dim,
+        )
+        ws_act = ws["act_flat"][: num_slots * inter_dim].view(num_slots, inter_dim)
+        torch.ops._C.skinny_moe_qpn_prefill_sm70(
+            out_c,
+            x_c,
+            ids_c,
+            wts_c,
+            w1,
+            scales.w1_scales_u8,
+            scales.g1_t,
+            w2,
+            scales.w2_scales_u8,
+            scales.g2_t,
+            ws["counts"],
+            ws["offsets"],
+            ws["cursors"],
+            ws["sorted_tok"],
+            ws["sorted_wt"],
+            ws["tile_exp"],
+            ws["tile_start"],
+            ws["tile_count"],
+            ws["num_tiles"],
+            ws_act,
+            self._scale_mode,
+            sh_c,
+            gl_c,
+            scale_0125,
+        )
+        if not out_is_contig:
+            output.copy_(out_c)
 
     def _check_apply_args(
         self, w1, hidden_states, expert_map, apply_router_weight_on_input
@@ -585,6 +895,25 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             )
         return self._scale_caches
 
+    def _use_qwen4_prefill(
+        self,
+        x: torch.Tensor,
+        w1: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+    ) -> bool:
+        return (
+            x.size(0) > 64
+            and (x.size(1), w1.size(0), w1.size(1), topk_ids.size(1))
+            == (2048, 256, 256, 8)
+            and type(self) is Nvfp4SkinnySm70Experts
+            and activation == MoEActivation.SILU
+            and self.quant_config.gemm1_clamp_limit is None
+            and current_platform.is_device_capability(70)
+            and is_forward_context_available()
+            and get_forward_context().additional_kwargs.get("qsa_has_prefill", False)
+        )
+
     def _apply_grouped(
         self,
         output,
@@ -609,45 +938,91 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
         # gids[g] = group's expert, goff[g]..goff[g+1] = its slot range;
         # unused group slots stay empty (goff = S) and the kernel skips
         # them -- the launch never scales with the expert count.
-        flat = topk_ids.reshape(-1).to(torch.int64)
-        num_slots = flat.numel()
-        perm = torch.argsort(flat, stable=True).to(torch.int32)
-        sorted_e = flat[perm.long()]
-        new_group = torch.ones(num_slots, dtype=torch.bool, device=device)
-        new_group[1:] = sorted_e[1:] != sorted_e[:-1]
-        gidx = torch.cumsum(new_group, 0) - 1
-        goff = torch.full((num_slots + 1,), num_slots, dtype=torch.int64, device=device)
-        goff.scatter_reduce_(
-            0,
-            gidx,
-            torch.arange(num_slots, dtype=torch.int64, device=device),
-            reduce="amin",
+        num_slots = topk_ids.numel()
+        from vllm import _custom_ops as ops
+
+        qwen4_decode = (
+            use_qwen4_skinny_decode(
+                num_tokens, hidden_states.size(1), inter_dim, w1.size(0), top_k
+            )
+            and type(self) is Nvfp4SkinnySm70Experts
+            and activation == MoEActivation.SILU
+            and self.quant_config.gemm1_clamp_limit is None
+            and current_platform.is_device_capability(70)
+            and hasattr(torch.ops._C, "skinny_moe_qpn_w13_silu_sm70")
         )
-        gids = torch.zeros(num_slots, dtype=torch.int64, device=device)
-        gids.scatter_(0, gidx, sorted_e)
-        gids32, goff32 = gids.to(torch.int32), goff.to(torch.int32)
-        y13 = torch.empty(
-            (num_slots, w1.size(1)), dtype=hidden_states.dtype, device=device
+        planned = (
+            ops.try_native_plan_skinny_routes_e256(topk_ids, w1.size(0))
+            if qwen4_decode
+            else None
         )
-        torch.ops._C.skinny_moe_qpn_sm70(
-            hidden_states,
-            w1,
-            scales.w1_scales_u8,
-            scales.g1_t,
-            perm,
-            gids32,
-            goff32,
-            top_k,
-            y13,
-            False,
-            num_tokens,
-            grouped_splitk(hidden_states.size(1), 16),
-            1,
-            self._scale_mode,
+        qwen4_prefill = self._use_qwen4_prefill(hidden_states, w1, topk_ids, activation)
+        if qwen4_prefill:
+            logger.info_once("SM70 Qwen4 E256/K8 NVFP4 Skinny prefill routing enabled.")
+            perm, gids32, goff32 = _plan_skinny_prefill(topk_ids)
+        elif planned is not None:
+            perm, gids32, goff32 = planned
+        else:
+            flat = topk_ids.reshape(-1).to(torch.int64)
+            perm = torch.argsort(flat, stable=True).to(torch.int32)
+            sorted_e = flat[perm.long()]
+            new_group = torch.ones(num_slots, dtype=torch.bool, device=device)
+            new_group[1:] = sorted_e[1:] != sorted_e[:-1]
+            gidx = torch.cumsum(new_group, 0) - 1
+            goff = torch.full(
+                (num_slots + 1,), num_slots, dtype=torch.int64, device=device
+            )
+            goff.scatter_reduce_(
+                0,
+                gidx,
+                torch.arange(num_slots, dtype=torch.int64, device=device),
+                reduce="amin",
+            )
+            gids = torch.zeros(num_slots, dtype=torch.int64, device=device)
+            gids.scatter_(0, gidx, sorted_e)
+            gids32, goff32 = gids.to(torch.int32), goff.to(torch.int32)
+        inter = torch.empty(
+            (num_slots, inter_dim), dtype=hidden_states.dtype, device=device
         )
-        inter = torch.empty((num_slots, inter_dim), dtype=y13.dtype, device=device)
-        self.activation(activation, inter, y13)
-        y2 = torch.empty((num_slots, w2.size(1)), dtype=y13.dtype, device=device)
+        if qwen4_decode:
+            logger.info_once("SM70 Qwen4 E256/K8 NVFP4 Skinny MoE decode enabled.")
+            torch.ops._C.skinny_moe_qpn_w13_silu_sm70(
+                hidden_states,
+                w1,
+                scales.w1_scales_u8,
+                scales.g1_t,
+                perm,
+                gids32,
+                goff32,
+                top_k,
+                inter,
+                num_tokens,
+                skinny_w1_splitk(num_tokens, hidden_states.size(1)),
+                self._scale_mode,
+            )
+        else:
+            y13 = torch.empty(
+                (num_slots, w1.size(1)), dtype=hidden_states.dtype, device=device
+            )
+            torch.ops._C.skinny_moe_qpn_sm70(
+                hidden_states,
+                w1,
+                scales.w1_scales_u8,
+                scales.g1_t,
+                perm,
+                gids32,
+                goff32,
+                top_k,
+                y13,
+                False,
+                num_tokens,
+                grouped_splitk(hidden_states.size(1), 16),
+                1,
+                self._scale_mode,
+            )
+            self.activation(activation, inter, y13)
+        y2 = torch.empty((num_slots, w2.size(1)), dtype=inter.dtype, device=device)
+        w2_splitk = 1 if inter_dim == 128 else grouped_splitk(inter_dim, 8)
         torch.ops._C.skinny_moe_qpn_sm70(
             inter,
             w2,
@@ -660,13 +1035,14 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             y2,
             True,
             num_tokens,
-            grouped_splitk(inter_dim, 8),
+            w2_splitk,
             1,
             self._scale_mode,
         )
-        weighted = y2.view(num_tokens, top_k, -1).float() * topk_weights.to(
-            torch.float32
-        ).unsqueeze(-1)
+        y2_3d = y2.view(num_tokens, top_k, -1)
+        if ops.try_native_skinny_weighted_reduce(output, y2_3d, topk_weights):
+            return
+        weighted = y2_3d.float() * topk_weights.to(torch.float32).unsqueeze(-1)
         output.copy_(weighted.sum(1).to(output.dtype))
 
 

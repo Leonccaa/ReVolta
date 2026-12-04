@@ -17,6 +17,7 @@
 #include <cub/block/block_radix_sort.cuh>
 
 #include "fp8_kv_utils.cuh"
+#include "fused_mha.h"
 #include "fused_mma.h"
 
 namespace {
@@ -4868,11 +4869,13 @@ at::Tensor flash_attention_grouped_sparse_page4(
                   seq_lens.dtype() == torch::kInt32 &&
                   token_masks.scalar_type() == at::ScalarType::UInt32,
               "grouped sparse page4 tables must be int32/uint32");
+  const bool fp16_h4 = !e4m3_kv && q.size(1) == 4;
   TORCH_CHECK(q.dim() == 3 && q.size(0) > 0 &&
                   q.size(0) % kQueriesPerGroup == 0 &&
-                  q.size(1) == kGroupedVerifyHeads &&
+                  (q.size(1) == kGroupedVerifyHeads || fp16_h4) &&
                   q.size(2) == kGroupedVerifyHeadDim,
-              "grouped sparse page4 q must have shape [8*N, 6, 256]");
+              "grouped sparse page4 q must have shape [8*N, 6, 256] "
+              "or [8*N, 4, 256] with FP16 KV");
   TORCH_CHECK(k_cache.dim() == 4 && v_cache.dim() == 4 &&
                   k_cache.sizes() == v_cache.sizes() && k_cache.size(1) == 4 &&
                   k_cache.size(2) == 1 &&
@@ -4889,10 +4892,9 @@ at::Tensor flash_attention_grouped_sparse_page4(
               "grouped sparse page4 q/metadata must be contiguous");
   TORCH_CHECK(k_cache.stride(-1) == 1 && v_cache.stride(-1) == 1,
               "grouped sparse page4 KV head dimension must be contiguous");
-  TORCH_CHECK(
-      lse.sizes() == at::IntArrayRef({q.size(0), kGroupedVerifyHeads}) &&
-          lse.dtype() == torch::kFloat32 && lse.is_contiguous(),
-      "grouped sparse page4 lse must be contiguous [rows, 6] fp32");
+  TORCH_CHECK(lse.sizes() == at::IntArrayRef({q.size(0), q.size(1)}) &&
+                  lse.dtype() == torch::kFloat32 && lse.is_contiguous(),
+              "grouped sparse page4 lse must be contiguous [rows, heads] fp32");
 
   at::Tensor out = out_.has_value() ? out_.value() : torch::empty_like(q);
   TORCH_CHECK(out.is_cuda() && out.device() == q.device() &&
@@ -4911,6 +4913,12 @@ at::Tensor flash_attention_grouped_sparse_page4(
   const auto* properties = at::cuda::getCurrentDeviceProperties();
   TORCH_CHECK(properties->major == 7 && properties->minor == 0,
               "grouped sparse page4 supports SM70 only");
+  if (fp16_h4) {
+    launch_grouped_sparse_fp16_page4_h4(q, k_cache, v_cache, out, block_table,
+                                        token_masks, seq_lens, lse,
+                                        softmax_scale);
+    return out;
+  }
   cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
   const dim3 grid(1, 1, static_cast<unsigned>(num_groups));
   const size_t shared_mem = sizeof(GroupedVerifySmem);

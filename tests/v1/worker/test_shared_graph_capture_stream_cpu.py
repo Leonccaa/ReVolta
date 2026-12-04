@@ -177,3 +177,30 @@ def test_eagle_graph_managers_use_the_global_pool():
                     ), module.__name__
     init = _source_tree(cg.CudaGraphManager.__init__)
     assert "get_global_graph_pool" in ast.dump(init)
+
+
+@pytest.mark.parametrize(
+    ("enabled", "steps", "mode", "expected"),
+    [
+        (True, 3, CUDAGraphMode.FULL_AND_PIECEWISE, True),
+        (True, 2, CUDAGraphMode.FULL_AND_PIECEWISE, False),
+        (True, 3, CUDAGraphMode.PIECEWISE, False),
+        (False, 3, CUDAGraphMode.FULL_AND_PIECEWISE, False),
+    ],
+)
+def test_single_graph_draft_manager_shares_the_context(
+    fake_streams, monkeypatch, enabled, steps, mode, expected
+):
+    monkeypatch.setattr(eagle.envs, "VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH", enabled)
+    speculator = _make_speculator(monkeypatch, mode)
+    speculator.num_speculative_steps = steps
+    speculator.init_cudagraph_manager(mode, capture_context=None)
+    multistep = speculator.multistep_cudagraph_manager
+    if not expected:
+        assert multistep is None
+        return
+    assert multistep is not speculator.decode_cudagraph_manager
+    assert (
+        multistep.capture_context is speculator.decode_cudagraph_manager.capture_context
+    )
+    assert multistep.pool is _GLOBAL_POOL

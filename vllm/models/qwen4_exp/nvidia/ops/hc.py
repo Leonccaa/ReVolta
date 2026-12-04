@@ -380,10 +380,13 @@ def _hc_combine_norm(
         EPS=eps,
         BLOCK_SIZE=BLOCK_SIZE,
         launch_pdl=current_platform.is_arch_support_pdl(),
+        # Qwen4-35B-A3B decode rows follow 1CatAI/1Cat-vLLM 7bab446f6d.
         PREFETCH_WEIGHT=(
             current_platform.is_device_capability(70)
-            and N in (1, 5, 10)
-            and hc_dim == 2560
+            and (
+                (hc_dim == 2560 and N in (1, 5, 10))
+                or (hc_dim == 2048 and (N <= 16 or N in (20, 40)))
+            )
             and hc_count == 4
             and residual.dtype == torch.float16
         ),

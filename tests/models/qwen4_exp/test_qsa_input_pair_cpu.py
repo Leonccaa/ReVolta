@@ -20,13 +20,19 @@ def should_do_global_cleanup_after_test():
     return False
 
 
-def test_target_pair_packing_and_dispatch(monkeypatch):
+@pytest.mark.parametrize(
+    ("k", "n", "verify_rows"), [(2560, 3584, 12), (2048, 2560, 16)]
+)
+def test_target_pair_packing_and_dispatch(monkeypatch, k, n, verify_rows):
     assert not KernelConfig().sm70_qsa_input_batch
-    qkv = torch.arange(3584 * 2560, dtype=torch.int32).reshape(3584, 2560)
+    qkv = torch.arange(n * k, dtype=torch.int32).reshape(n, k)
     qkv = (qkv % 511).half()
     index = qkv[:640].clone()
     packs = tuple(gemv._pack_qsa_input_weight(t) for t in (qkv, index))
-    assert [p.shape for p in packs] == [(112, 160, 2, 32, 8), (20, 160, 2, 32, 8)]
+    assert [p.shape for p in packs] == [
+        (n // 32, k // 16, 2, 32, 8),
+        (20, k // 16, 2, 32, 8),
+    ]
     for original, packed in zip((qkv, index), packs, strict=True):
         assert packed.is_contiguous()
         assert packed.nbytes == original.nbytes
@@ -35,20 +41,25 @@ def test_target_pair_packing_and_dispatch(monkeypatch):
         )
 
     native = Mock()
-    monkeypatch.setattr(
-        torch.ops._C, "qwen38_qsa_input_mtp_batch_sm70_out", native, raising=False
-    )
+    # Flash-Next uses the original operator; Qwen4-35B-A3B has its own packed
+    # entry unless the split-K kernel is selected explicitly.
+    for op in (
+        "qwen38_qsa_input_mtp_batch_sm70_out",
+        "qwen4_qsa_input_packed_sm70_out",
+    ):
+        monkeypatch.setattr(torch.ops._C, op, native, raising=False)
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
     fallback = Mock(
         side_effect=lambda x, w, role: x.new_zeros((x.shape[0], w.shape[0]))
     )
     monkeypatch.setattr(gemv, "_qwen38_sm70_fp16_gemv", fallback)
-    for m in (1, 3, 4, 12, 48, 64, 65):
+    rows = (1, 3, 4, verify_rows, 48, 64, 65) if k == 2560 else (1, 2, 4, 8, 16, 65)
+    for m in rows:
         native.reset_mock()
         fallback.reset_mock()
-        x = torch.empty(m, 2560, dtype=torch.float16)
+        x = torch.empty(m, k, dtype=torch.float16)
         a, b = gemv._qwen38_sm70_fp16_qsa_input(x, qkv, index, *packs)
-        assert a.shape == (m, 3584) and b.shape == (m, 640)
+        assert a.shape == (m, n) and b.shape == (m, 640)
         if 2 <= m <= 64:
             native.assert_called_once_with(a, b, x, *packs)
             fallback.assert_not_called()
@@ -59,17 +70,28 @@ def test_target_pair_packing_and_dispatch(monkeypatch):
                 gemv._QSA_INDEX_SUFFIX,
             ]
     with FakeTensorMode(allow_non_fake_inputs=True):
-        x = torch.empty(48, 2560, dtype=torch.float16)
+        x = torch.empty(48, k, dtype=torch.float16)
         out = torch.ops.vllm.qwen38_sm70_fp16_qsa_input(x, qkv, index, *packs)
-        assert [p.shape for p in out] == [(48, 3584), (48, 640)]
+        assert [p.shape for p in out] == [(48, n), (48, 640)]
 
 
-def test_target_pair_preparation_scope(monkeypatch):
+@pytest.mark.parametrize(
+    ("k", "n", "quant", "dflash", "admitted"),
+    [
+        (2560, 3584, "modelopt_fp4", False, True),
+        (2560, 3584, "modelopt_fp4", True, False),
+        (2048, 2560, "fp8", False, True),
+        (2048, 2560, "fp8", True, True),
+        (2048, 2560, "modelopt_mixed", False, True),
+        (2048, 2560, "modelopt_mixed", True, True),
+    ],
+)
+def test_target_pair_preparation_scope(monkeypatch, k, n, quant, dflash, admitted):
     class Linear(nn.Module):
         def __init__(self, prefix, rows):
             super().__init__()
             self.prefix = prefix
-            self.weight = nn.Parameter(torch.empty(rows, 2560, device="meta"))
+            self.weight = nn.Parameter(torch.empty(rows, k, device="meta"))
             self.bias = None
             self.quant_method = gemv.UnquantizedLinearMethod()
 
@@ -92,14 +114,17 @@ def test_target_pair_preparation_scope(monkeypatch):
     config = NS(
         kernel_config=KernelConfig(),
         parallel_config=NS(tensor_parallel_size=4),
-        model_config=NS(quantization="modelopt_fp4"),
-        speculative_config=NS(use_qwen4_exp_mtp=lambda: True),
+        model_config=NS(quantization=quant),
+        speculative_config=NS(
+            use_qwen4_exp_mtp=lambda: not dflash, use_dflash=lambda: dflash
+        ),
     )
     for enabled, target in ((False, True), (True, False), (True, True)):
         # Only QSA's two projections participate in model-load preparation.
         owner = qsa.Qwen4ExpQSAAttention.__new__(qsa.Qwen4ExpQSAAttention)
         nn.Module.__init__(owner)
-        owner.qkv_proj = Linear("model.layers.3.self_attn.qkv_proj", 3584)
+        owner.sm70_qsa_device_history = False
+        owner.qkv_proj = Linear("model.layers.3.self_attn.qkv_proj", n)
         owner.indexer = nn.Module()
         owner.indexer.index_qk_proj = Linear(
             "model.layers.3.self_attn.indexer.index_qk_proj", 640
@@ -111,7 +136,7 @@ def test_target_pair_preparation_scope(monkeypatch):
         for linear in (owner.qkv_proj, owner.indexer.index_qk_proj):
             assert isinstance(linear.quant_method, gemv.Qwen38SM70FP16LinearMethod)
             assert hasattr(linear, "_sm70_prepare_qsa_input_batch") == (
-                enabled and target
+                enabled and target and admitted
             )
 
 
@@ -134,6 +159,7 @@ def test_target_forward_passes_projected_indices_only_during_decode(monkeypatch)
         num_kv_heads=1,
         head_dim=256,
         layer_name="model.layers.3.self_attn",
+        use_fused_qsa_prepare=False,
         _project_qkv_gate=lambda *a: (
             torch.empty(4, 1536),
             torch.empty(4, 256),
@@ -181,3 +207,40 @@ def test_target_forward_passes_projected_indices_only_during_decode(monkeypatch)
     index_proj.assert_not_called()
     torch.testing.assert_close(side_input.call_args.args[0], idx[:3, :512])
     torch.testing.assert_close(side_input.call_args.args[1], idx[:3, 512:])
+
+
+def test_h4_decode_graph_leaves_prepare_dispatch_to_attention_op(monkeypatch):
+    rows = 32
+    x = torch.empty(rows, 2048)
+    qkv = torch.empty(rows, 2560)
+    prepare = Mock(
+        return_value=(
+            torch.empty(rows, 1024),
+            torch.empty(rows, 256),
+            torch.empty(rows, 256),
+            torch.empty(rows, 1024),
+        )
+    )
+    attention_call = Mock()
+    monkeypatch.setattr(qsa, "current_platform", NS(opaque_attention_op=lambda: False))
+    monkeypatch.setattr(qsa, "qwen4_exp_qsa_with_output", attention_call)
+    owner = NS(
+        qkv_proj=lambda _: (qkv, None),
+        indexer=NS(index_qk_proj=NS()),
+        num_heads=4,
+        num_kv_heads=1,
+        head_dim=256,
+        layer_name="model.layers.3.self_attn",
+        use_fused_qsa_prepare=True,
+        _project_qkv_gate=prepare,
+        o_proj=lambda y: (y, None),
+    )
+    positions = torch.arange(rows)
+    with sm70_decode_graph_compilation():
+        qsa.Qwen4ExpQSAAttention.forward(owner, positions, None, x)
+    assert attention_call.call_args.args[2] is qkv
+    prepare.assert_not_called()
+
+    qsa.Qwen4ExpQSAAttention.forward(owner, positions, None, x)
+    prepare.assert_called_once_with(qkv, positions)
+    assert attention_call.call_args.args[2].shape == (rows, 4, 256)

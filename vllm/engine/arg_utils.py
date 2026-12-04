@@ -1871,11 +1871,13 @@ class EngineArgs:
         )
         mtp_with_prefix_cache = spec.method == "mtp" and self.enable_prefix_caching
         nvlink_mtp = False
+        async_mtp = False
         if mtp_with_prefix_cache:
             from vllm.revolta_profile import (
                 frontend_interconnect_mode,
                 is_nvlink_auto_profile,
                 local_tp4_device_ids,
+                mtp_defaults_to_async_scheduling,
             )
 
             mode = frontend_interconnect_mode(
@@ -1883,10 +1885,11 @@ class EngineArgs:
                 device_ids=local_tp4_device_ids(target_parallel_config),
             )
             nvlink_mtp = is_nvlink_auto_profile(target_model_config, mode)
+            async_mtp = mtp_defaults_to_async_scheduling(target_model_config, mode)
         if (
             mtp_with_prefix_cache
             and "gdn_state_replay" not in self.speculative_config
-            and (not nvlink_mtp or self.async_scheduling is False)
+            and (not async_mtp or self.async_scheduling is False)
         ):
             defaults["gdn_state_replay"] = True
 
@@ -1898,11 +1901,16 @@ class EngineArgs:
             and target_parallel_config.pipeline_parallel_size == 1
         ):
             if dflash2_k7:
-                defaults[schedule_key] = [
-                    (1, 3, 7),
-                    (4, 4, 3),
-                    (5, 8, 4),
-                ]
+                from vllm.revolta_profile import _has_qwen4_35b_gdn_shape
+
+                # Measured fastest for thinking requests on Qwen4-35B-A3B
+                # (four PCIe V100s); without thinking, 1 draft is faster from
+                # 3 requests up.
+                defaults[schedule_key] = (
+                    [(1, 1, 7), (2, 16, 3)]
+                    if _has_qwen4_35b_gdn_shape(target_model_config)
+                    else [(1, 3, 7), (4, 4, 3), (5, 8, 4)]
+                )
             elif nvlink_dsd:
                 defaults[schedule_key] = [(1, 8, 3)]
             elif k == 4 and mtp_with_prefix_cache:

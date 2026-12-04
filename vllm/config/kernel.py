@@ -634,6 +634,9 @@ class KernelConfig:
     """Admit compatible NVFP4/MXFP4 skinny MoE kernels on SM70/SM75. Unset
     admits them, except under the ReVolta profile with NVFP4 weights."""
 
+    sm70_skinny_pf_prefill: bool = False
+    """Use the QPN prefill kernels for Qwen4 NVFP4 skinny MoE."""
+
     sm70_skinny_moe_applicable: bool = Field(default=False, init=False)
     """Whether a loaded MoE family consults the skinny kernel policy."""
 
@@ -699,6 +702,9 @@ class KernelConfig:
     """Pack and fuse the two checkpoint-FP16 QSA input projections in the
     SM70 TP4 NVFP4 target MTP decode graph."""
 
+    sm70_qsa_prefill_page4: bool = False
+    """Use the SM70 Qwen4 TP4 FP16 KV prefill page4 planner and HMMA reader."""
+
     sm70_mtp_draft_qpn8: bool = True
     """Requantize the Qwen4Exp native MTP drafter's decoder projections to
     channel-QPN8 on SM70. Only draft proposals change; verification uses the
@@ -710,6 +716,10 @@ class KernelConfig:
     decoding. Applies to AWQ g32 and standard NVFP4 FP16 projections, not
     FP4-Local or QAD MXFP8 projections. Changes reduction order. When unset,
     enable only for the validated ReVolta AWQ MTP4 profile."""
+
+    sm70_gdn_prefill_roofline: bool = False
+    """Use the SM70 Qwen4 long-prefill sigmoid norm and the wider native
+    recurrence tile for multiple sequences with eight local value heads."""
 
     sm70_gdn_input_skinny_k4: bool = False
     """Use four K warps in the SM70 row-major FP16 GDN input projection.
@@ -787,6 +797,14 @@ class KernelConfig:
     with a bias keep the dense head. Shares the FP8 copy of the head with the
     draft QPN8 head, else adds it (about 0.16 GB per rank at TP4)."""
 
+    sm70_qwen4_qpn8_projections: bool = False
+    """Run the SM70 Qwen4 H=2048 GDN/QSA input and output projections for
+    1..40 decode rows from load-time per-row K=128 signed-INT8 QPN8 copies of
+    their FP16 weights (the GDN b/a projection stays FP16). This changes the
+    projection math to an INT8 approximation. 41..64 rows and prefill keep the
+    FP16 weights, which stay resident; the copies add about 0.34 GB per rank
+    at TP4."""
+
     sm70_sparse_target_sampling: bool | Literal["device_top64"] = False
     """Compact target sampling for SM70 MRv2 with uniform MTP3-5,
     greedy drafts and target temperature=1, top_k=20, top_p=0.95.
@@ -827,22 +845,27 @@ class KernelConfig:
     sm70_hcx_active: bool = Field(default=False, init=False)
     """HCX operator/weight preparation changed the target compiler graph."""
 
-    _nvlink_profile_fields: tuple[str, ...] = Field(default=(), init=False, repr=False)
-    """Explicit kernel inputs used when resolving NVLink profile defaults."""
+    _profile_fields: tuple[str, ...] = Field(default=(), init=False, repr=False)
+    """Explicit kernel inputs used when resolving profile defaults."""
+    _profile_applied: tuple[str, ...] = Field(default=(), init=False, repr=False)
+    """Fields a profile filled in, so a later resolution keeps their source."""
 
     @model_validator(mode="wrap")
     @classmethod
-    def _record_nvlink_profile_fields(
+    def _record_profile_fields(
         cls, data: Any, handler: ModelWrapValidatorHandler["KernelConfig"]
     ) -> "KernelConfig":
         result = handler(data)
         raw = (data.kwargs or {}) if isinstance(data, ArgsKwargs) else data
         if isinstance(raw, dict):
-            result._nvlink_profile_fields = tuple(
+            result._profile_fields = tuple(
                 name
                 for name in (
                     "sm70_hc_ll_async",
                     "sm70_sparse_target_sampling",
+                    "sm70_qsa_device_history",
+                    "sm70_qsa_input_batch",
+                    "sm70_hc_down_fixed_order",
                 )
                 if name in raw
             )
@@ -883,7 +906,8 @@ class KernelConfig:
         Any future fields that don't affect compilation should be excluded.
         """
         ignored_factors = {
-            "_nvlink_profile_fields",
+            "_profile_fields",
+            "_profile_applied",
             "topology_all_reduce",  # Include enabled math policy below, not cache path.
             "enable_flashinfer_autotune",
             "ir_op_priority",  # handled separately below
@@ -903,6 +927,9 @@ class KernelConfig:
             "sm70_top1x",
             "sm70_sparse_target_sampling",
             "sm70_hc_ll_async",  # Compiled model uses sm70_nvlink_hc_active.
+            # Read inside runtime prefill operators.
+            "sm70_gdn_prefill_roofline",
+            "sm70_qsa_prefill_page4",
             # Scheduler-only prefix-hit check; no compiled graph changes.
             "qsa_cross_group_hit_check",
         }
@@ -914,6 +941,8 @@ class KernelConfig:
             ignored_factors.add("sm70_qsa_paged_fp16_h6")
         if not self.sm70_gdn_input_skinny_k4:
             ignored_factors.add("sm70_gdn_input_skinny_k4")
+        if not self.sm70_qwen4_qpn8_projections:
+            ignored_factors.add("sm70_qwen4_qpn8_projections")
         if not self.sm70_skinny_moe_applicable:
             ignored_factors.add("sm70_skinny_moe")
         if not self.sm70_dflash2_fp16_m8:

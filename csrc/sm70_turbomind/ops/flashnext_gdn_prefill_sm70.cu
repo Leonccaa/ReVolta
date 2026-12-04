@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -52,7 +53,6 @@ namespace vllm_fn_sm70 {
 namespace gdn_sm70 {
 
 constexpr int kGdnHg = 4;
-constexpr int kGdnH = 12;
 constexpr int kGdnK = 128;
 constexpr int kGdnV = 128;
 constexpr int kGdnS = 64;
@@ -63,20 +63,20 @@ constexpr float kLog2E = 1.4426950408889634f;
 // Eliminates chunk_local_cumsum + tilelang_kkt_solve_kernel + 5.4 GB
 // intermediate a_mat HBM read/write + duplicate K HBM read! 35,328 B static
 // smem <= 48 KiB -> 2 CTAs/SM (16 warps/SM), 0 spills!
-template <typename BetaT, typename IdxT>
+template <typename BetaT, typename IdxT, int kGdnH>
 __global__ __launch_bounds__(256, 2) void fn_gdn_cumsum_kkt_prep_ap_kernel(
     const half* __restrict__ q,      // [1, T, 4, 128]
     const half* __restrict__ k,      // [1, T, 4, 128]
-    half* __restrict__ a_bar_out,    // [1, T, 12, 64]
-    half* __restrict__ p_out,        // [1, T, 12, 64]
-    float* __restrict__ g_out,       // [1, T, 12]
-    const float* __restrict__ g_in,  // [1, T, 12] (raw un-cumsum'd g)
-    const BetaT* __restrict__ b,     // [1, T, 12]
+    half* __restrict__ a_bar_out,    // [1, T, H, 64]
+    half* __restrict__ p_out,        // [1, T, H, 64]
+    float* __restrict__ g_out,       // [1, T, H]
+    const float* __restrict__ g_in,  // [1, T, H] (raw un-cumsum'd g)
+    const BetaT* __restrict__ b,     // [1, T, H]
     const int32_t* __restrict__ cu_seqlens,
     const IdxT* __restrict__ chunk_indices,  // [num_chunks, 2]
     float scale) {
   const int bc = blockIdx.x;
-  const int bh = blockIdx.y;  // 0..11
+  const int bh = blockIdx.y;
   const int bhg = bh / (kGdnH / kGdnHg);
   const int batch_idx = static_cast<int>(chunk_indices[bc * 2 + 0]);
   const int chunk_idx = static_cast<int>(chunk_indices[bc * 2 + 1]);
@@ -384,20 +384,20 @@ struct GdnRecurrentSmem {
   float s_grev[kGdnS];   //    256 B -> Total = 62,976 B (<= 64 KB on 80 SMs!)
 };
 
-template <bool MODE_96CTA>
+template <int kTileCols, int kGdnH>
 __global__ __launch_bounds__(256, 1) void fn_gdn_recurrent_kernel(
     const half* __restrict__ q,      // [1, T, 4, 128]
     const half* __restrict__ k,      // [1, T, 4, 128]
-    const half* __restrict__ v,      // [1, T, 12, 128]
-    const half* __restrict__ a_bar,  // [1, T, 12, 64]
-    const half* __restrict__ p_mat,  // [1, T, 12, 64]
-    const float* __restrict__ g,     // [1, T, 12]
-    float* __restrict__ h0_state,    // [slots, 12, 128, 128]
+    const half* __restrict__ v,      // [1, T, H, 128]
+    const half* __restrict__ a_bar,  // [1, T, H, 64]
+    const half* __restrict__ p_mat,  // [1, T, H, 64]
+    const float* __restrict__ g,     // [1, T, H]
+    float* __restrict__ h0_state,    // [slots, H, 128, 128]
     const int32_t* __restrict__ cu_seqlens,
     const int32_t* __restrict__ state_indices,
     const bool* __restrict__ has_initial_state,
-    half* __restrict__ o_out,    // [1, T, 12, 128]
-    float* __restrict__ ht_out,  // [B, 12, 128, 128] or nullptr
+    half* __restrict__ o_out,    // [1, T, H, 128]
+    float* __restrict__ ht_out,  // [B, H, 128, 128] or nullptr
     float scale, bool use_initial_state, bool state_layout_vlk,
     bool inplace_final_state, bool store_final_state) {
   extern __shared__ __align__(16) char raw_smem[];
@@ -406,10 +406,11 @@ __global__ __launch_bounds__(256, 1) void fn_gdn_recurrent_kernel(
   const int cta_id = blockIdx.x;
   const int bb = blockIdx.y;
   int bh = 0, col_start = 0, bv = 16;
-  if constexpr (MODE_96CTA) {
-    bh = cta_id >> 3;  // 0..11
-    col_start = (cta_id & 7) * 16;
-    bv = 16;
+  if constexpr (kTileCols != 0) {
+    constexpr int kTilesPerHead = kGdnV / kTileCols;
+    bh = cta_id / kTilesPerHead;
+    col_start = (cta_id % kTilesPerHead) * kTileCols;
+    bv = kTileCols;
   } else {
     // Exact 80-CTA decomposition across all 80 V100 SMs (zero idle SMs!):
     // Heads 0..7: 7 CTAs each (24, 24, 16, 16, 16, 16, 16) = 56 CTAs
@@ -823,15 +824,23 @@ __global__ __launch_bounds__(256, 1) void fn_gdn_recurrent_kernel(
   }
 }
 
-void gdn_chunk_fwd_fused_sm70_out(
-    torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor a_bar_buf,
-    torch::Tensor p_buf, torch::Tensor g_cs_buf, torch::Tensor g_raw,
-    torch::Tensor b, torch::Tensor initial_state, torch::Tensor cu_seqlens,
-    torch::Tensor chunk_indices, std::optional<torch::Tensor> state_indices,
-    std::optional<torch::Tensor> has_initial_state, torch::Tensor out,
-    std::optional<torch::Tensor> final_state, double scale,
-    bool use_initial_state, bool state_layout_vlk, bool inplace_final_state,
-    bool store_final_state) {
+template <int kGdnH, bool kWideBatch>
+void launch_gdn_chunk_fwd_fused_sm70(
+    const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
+    const torch::Tensor& a_bar_buf, const torch::Tensor& p_buf,
+    const torch::Tensor& g_cs_buf, const torch::Tensor& g_raw,
+    const torch::Tensor& b, const torch::Tensor& initial_state,
+    const torch::Tensor& cu_seqlens, const torch::Tensor& chunk_indices,
+    const std::optional<torch::Tensor>& state_indices,
+    const std::optional<torch::Tensor>& has_initial_state,
+    const torch::Tensor& out, const std::optional<torch::Tensor>& final_state,
+    double scale, bool use_initial_state, bool state_layout_vlk,
+    bool inplace_final_state, bool store_final_state) {
+  // 1CatAI/1Cat-vLLM#1705: wider tiles reuse Q/K and chunk scratch
+  // when 16-column tiles need more than one wave.
+  constexpr int kTileCols = kWideBatch ? 32 : (kGdnH == 8 ? 16 : 0);
+  constexpr int kRecurrentCtas =
+      kTileCols == 0 ? 80 : kGdnH * (kGdnV / kTileCols);
   const c10::cuda::CUDAGuard guard(q.device());
   const int cur_dev = q.device().index();
   const int num_chunks = static_cast<int>(chunk_indices.size(0));
@@ -843,19 +852,19 @@ void gdn_chunk_fwd_fused_sm70_out(
   constexpr size_t kRecSmem = sizeof(GdnRecurrentSmem);
   if (cur_dev >= 0 && cur_dev < 16 && !configured_gdn_fused_devs[cur_dev]) {
     C10_CUDA_CHECK(cudaFuncSetAttribute(
-        fn_gdn_cumsum_kkt_prep_ap_kernel<float, int32_t>,
+        fn_gdn_cumsum_kkt_prep_ap_kernel<float, int32_t, kGdnH>,
         cudaFuncAttributePreferredSharedMemoryCarveout, 100));
     C10_CUDA_CHECK(cudaFuncSetAttribute(
-        fn_gdn_cumsum_kkt_prep_ap_kernel<float, int64_t>,
+        fn_gdn_cumsum_kkt_prep_ap_kernel<float, int64_t, kGdnH>,
         cudaFuncAttributePreferredSharedMemoryCarveout, 100));
     C10_CUDA_CHECK(cudaFuncSetAttribute(
-        fn_gdn_cumsum_kkt_prep_ap_kernel<half, int32_t>,
+        fn_gdn_cumsum_kkt_prep_ap_kernel<half, int32_t, kGdnH>,
         cudaFuncAttributePreferredSharedMemoryCarveout, 100));
     C10_CUDA_CHECK(cudaFuncSetAttribute(
-        fn_gdn_cumsum_kkt_prep_ap_kernel<half, int64_t>,
+        fn_gdn_cumsum_kkt_prep_ap_kernel<half, int64_t, kGdnH>,
         cudaFuncAttributePreferredSharedMemoryCarveout, 100));
     C10_CUDA_CHECK(cudaFuncSetAttribute(
-        fn_gdn_recurrent_kernel<false>,
+        fn_gdn_recurrent_kernel<kTileCols, kGdnH>,
         cudaFuncAttributeMaxDynamicSharedMemorySize, kRecSmem));
     configured_gdn_fused_devs[cur_dev] = true;
   }
@@ -864,7 +873,7 @@ void gdn_chunk_fwd_fused_sm70_out(
     dim3 prep_grid(num_chunks, kGdnH);
     if (b.scalar_type() == at::kFloat) {
       if (chunk_indices.scalar_type() == at::kInt) {
-        fn_gdn_cumsum_kkt_prep_ap_kernel<float, int32_t>
+        fn_gdn_cumsum_kkt_prep_ap_kernel<float, int32_t, kGdnH>
             <<<prep_grid, 256, 0, stream>>>(
                 reinterpret_cast<const half*>(q.data_ptr()),
                 reinterpret_cast<const half*>(k.data_ptr()),
@@ -874,7 +883,7 @@ void gdn_chunk_fwd_fused_sm70_out(
                 b.data_ptr<float>(), cu_seqlens.data_ptr<int32_t>(),
                 chunk_indices.data_ptr<int32_t>(), static_cast<float>(scale));
       } else {
-        fn_gdn_cumsum_kkt_prep_ap_kernel<float, int64_t>
+        fn_gdn_cumsum_kkt_prep_ap_kernel<float, int64_t, kGdnH>
             <<<prep_grid, 256, 0, stream>>>(
                 reinterpret_cast<const half*>(q.data_ptr()),
                 reinterpret_cast<const half*>(k.data_ptr()),
@@ -886,7 +895,7 @@ void gdn_chunk_fwd_fused_sm70_out(
       }
     } else {
       if (chunk_indices.scalar_type() == at::kInt) {
-        fn_gdn_cumsum_kkt_prep_ap_kernel<half, int32_t>
+        fn_gdn_cumsum_kkt_prep_ap_kernel<half, int32_t, kGdnH>
             <<<prep_grid, 256, 0, stream>>>(
                 reinterpret_cast<const half*>(q.data_ptr()),
                 reinterpret_cast<const half*>(k.data_ptr()),
@@ -897,7 +906,7 @@ void gdn_chunk_fwd_fused_sm70_out(
                 cu_seqlens.data_ptr<int32_t>(),
                 chunk_indices.data_ptr<int32_t>(), static_cast<float>(scale));
       } else {
-        fn_gdn_cumsum_kkt_prep_ap_kernel<half, int64_t>
+        fn_gdn_cumsum_kkt_prep_ap_kernel<half, int64_t, kGdnH>
             <<<prep_grid, 256, 0, stream>>>(
                 reinterpret_cast<const half*>(q.data_ptr()),
                 reinterpret_cast<const half*>(k.data_ptr()),
@@ -923,8 +932,8 @@ void gdn_chunk_fwd_fused_sm70_out(
                       ? final_state->data_ptr<float>()
                       : nullptr;
 
-  fn_gdn_recurrent_kernel<false>
-      <<<dim3(80, real_batch), 256, kRecSmem, stream>>>(
+  fn_gdn_recurrent_kernel<kTileCols, kGdnH>
+      <<<dim3(kRecurrentCtas, real_batch), 256, kRecSmem, stream>>>(
           reinterpret_cast<const half*>(q.data_ptr()),
           reinterpret_cast<const half*>(k.data_ptr()),
           reinterpret_cast<const half*>(v.data_ptr()),
@@ -938,21 +947,50 @@ void gdn_chunk_fwd_fused_sm70_out(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+template <bool kWideBatch>
+void gdn_chunk_fwd_fused_sm70_out(
+    torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor a_bar_buf,
+    torch::Tensor p_buf, torch::Tensor g_cs_buf, torch::Tensor g_raw,
+    torch::Tensor b, torch::Tensor initial_state, torch::Tensor cu_seqlens,
+    torch::Tensor chunk_indices, std::optional<torch::Tensor> state_indices,
+    std::optional<torch::Tensor> has_initial_state, torch::Tensor out,
+    std::optional<torch::Tensor> final_state, double scale,
+    bool use_initial_state, bool state_layout_vlk, bool inplace_final_state,
+    bool store_final_state) {
+  if (v.size(2) == 8) {
+    launch_gdn_chunk_fwd_fused_sm70<8, kWideBatch>(
+        q, k, v, a_bar_buf, p_buf, g_cs_buf, g_raw, b, initial_state,
+        cu_seqlens, chunk_indices, state_indices, has_initial_state, out,
+        final_state, scale, use_initial_state, state_layout_vlk,
+        inplace_final_state, store_final_state);
+  } else {
+    launch_gdn_chunk_fwd_fused_sm70<12, false>(
+        q, k, v, a_bar_buf, p_buf, g_cs_buf, g_raw, b, initial_state,
+        cu_seqlens, chunk_indices, state_indices, has_initial_state, out,
+        final_state, scale, use_initial_state, state_layout_vlk,
+        inplace_final_state, store_final_state);
+  }
+}
+
 }  // namespace gdn_sm70
 
 }  // namespace vllm_fn_sm70
 
 TORCH_LIBRARY(vllm_sm70_fn_prefill, m) {
-  m.def(
-      "gdn_chunk_fwd_fused_sm70(Tensor q, Tensor k, Tensor v, "
+  const std::string args =
+      "(Tensor q, Tensor k, Tensor v, "
       "Tensor(a!) a_bar_buf, Tensor(b!) p_buf, Tensor(c!) g_cs_buf, "
       "Tensor g_raw, Tensor b, Tensor(d!) initial_state, Tensor cu_seqlens, "
       "Tensor chunk_indices, Tensor? state_indices, Tensor? has_initial_state, "
       "Tensor(e!) out, Tensor(f!)? final_state, float scale, "
       "bool use_initial_state, bool state_layout_vlk, "
-      "bool inplace_final_state, bool store_final_state) -> ()");
+      "bool inplace_final_state, bool store_final_state) -> ()";
+  m.def(("gdn_chunk_fwd_fused_sm70" + args).c_str());
   m.impl("gdn_chunk_fwd_fused_sm70", torch::kCUDA,
-         &vllm_fn_sm70::gdn_sm70::gdn_chunk_fwd_fused_sm70_out);
+         &vllm_fn_sm70::gdn_sm70::gdn_chunk_fwd_fused_sm70_out<false>);
+  m.def(("gdn_chunk_fwd_fused_wide_sm70" + args).c_str());
+  m.impl("gdn_chunk_fwd_fused_wide_sm70", torch::kCUDA,
+         &vllm_fn_sm70::gdn_sm70::gdn_chunk_fwd_fused_sm70_out<true>);
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {

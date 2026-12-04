@@ -8,9 +8,11 @@ import pytest
 import torch
 
 import vllm.envs as envs
+from vllm.config.kernel import KernelConfig
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.models.qwen4_exp.nvidia import sm70_fp16_gemv as gemv
 from vllm.models.qwen4_exp.nvidia import sm70_fp16_hc as hc
+from vllm.v1.worker.workspace import WorkspaceManager
 
 
 @pytest.fixture(autouse=True)
@@ -52,6 +54,7 @@ def config():
         ),
         parallel_config=SimpleNamespace(tensor_parallel_size=4, use_ubatching=False),
         speculative_config=SimpleNamespace(method="mtp", num_speculative_tokens=4),
+        kernel_config=KernelConfig(),
     )
 
 
@@ -130,6 +133,11 @@ def test_hc_loader_tags_only_when_admitted(config, monkeypatch, enabled, reduced
         layer = torch.nn.Module()
         layer.quant_method = UnquantizedLinearMethod()
         module.add_module(name, layer)
+    # The FP32 concurrent chain reserves its 64-row workspace at load time.
+    monkeypatch.setattr(
+        hc, "current_workspace_manager", lambda: WorkspaceManager(torch.device("cpu"))
+    )
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
     hc.enable_qwen38_sm70_fp16_fused_hc(module, torch.float16, config)
     assert module._sm70_qwen38_fp16_fused_hc
     for role, layer in zip(("down", "up"), module.children()):

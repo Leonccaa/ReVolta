@@ -571,7 +571,10 @@ class PleShortConvAttentionMetadataBuilder(ShortConvAttentionMetadataBuilder):
             f"token capture size ({self.decode_cudagraph_max_tokens})."
         )
 
-        if self.use_spec_decode:
+        # A graph of one-row requests replays for steps without drafts, and a
+        # live step marks those requests as plain decodes: capture that
+        # branch, so that the graph reads the buffers the live step fills.
+        if self.use_spec_decode and m.max_query_len > 1:
             num_accepted_tokens = torch.diff(m.query_start_loc)
             num_decode_draft_tokens_cpu = (num_accepted_tokens - 1).cpu()
             return self.build(

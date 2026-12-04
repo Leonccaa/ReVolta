@@ -887,6 +887,7 @@ class DFlash2Speculator(DFlashSpeculator):
         from vllm.v1.attention.backends.flash_attn_v100 import (
             FlashAttnV100Impl,
             FlashAttnV100MetadataBuilder,
+            _sm70_prepare_smallq_decode_metadata,
         )
 
         has_causal = (
@@ -900,7 +901,7 @@ class DFlash2Speculator(DFlashSpeculator):
             self.block_tables.group_cp(gid)[0] != 1
             for gid in self.draft_kv_cache_group_ids
         )
-        if sharded or has_causal:
+        if sharded:
             return
         if any(
             not isinstance(a.impl, FlashAttnV100Impl)
@@ -927,13 +928,33 @@ class DFlash2Speculator(DFlashSpeculator):
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 for gid, builder in builders:
-                    builder.copy_dflash_graph_metadata(
-                        self.block_tables.input_block_tables[gid][:num_reqs],
-                        self.input_buffers.seq_lens[:num_reqs],
-                        self.input_buffers.query_start_loc[: num_reqs + 1],
-                    )
+                    bt = self.block_tables.input_block_tables[gid][:num_reqs]
+                    sl = self.input_buffers.seq_lens[:num_reqs]
+                    qsl = self.input_buffers.query_start_loc[: num_reqs + 1]
+                    builder.copy_dflash_graph_metadata(bt, sl, qsl)
+                    if (
+                        has_causal
+                        and builder._smallq_decode_block_table is not None
+                        and builder._smallq_decode_seq_lens is not None
+                        and builder._smallq_query_start_loc is not None
+                    ):
+                        _sm70_prepare_smallq_decode_metadata(
+                            builder._smallq_decode_block_table,
+                            builder._smallq_decode_seq_lens,
+                            builder._smallq_query_start_loc,
+                            bt,
+                            sl,
+                            qsl,
+                            num_reqs=num_reqs,
+                            num_query_tokens=num_tokens,
+                            real_num_query_tokens=num_tokens,
+                        )
             self._draft_metadata_graphs[num_reqs, num_tokens] = graph
-        logger.info("SM70 DFlash2 paged graph metadata refresh captured: %s.", shapes)
+        logger.info(
+            "SM70 DFlash2 paged graph metadata refresh captured (causal=%s): %s.",
+            has_causal,
+            shapes,
+        )
 
     def _refresh_draft_graph_metadata(self, num_reqs: int, num_tokens: int) -> bool:
         graph = self._draft_metadata_graphs.get((num_reqs, num_tokens))

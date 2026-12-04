@@ -11,6 +11,7 @@ expert-weight copy.
 from __future__ import annotations
 
 import os
+from contextlib import nullcontext
 from typing import ClassVar, Final, Literal
 
 import torch
@@ -75,6 +76,9 @@ _COMPACT_GROUPED_MAX_SLOTS: Final = 80
 _QWEN38_QPN_M1_W13_SPLIT_K: Final = 16
 _QWEN38_QPN_M1_W2_SPLIT_K: Final = 1
 _QWEN38_INDEXED_PREFILL_MIN_TOKENS: Final = 128
+_QFN_PREFILL_GEOMETRY: Final = (512, 2560, 160, 10)
+_QWEN4_PREFILL_GEOMETRY: Final = (256, 2048, 128, 8)
+_INDEXED_PREFILL_GEOMETRIES: Final = (_QFN_PREFILL_GEOMETRY, _QWEN4_PREFILL_GEOMETRY)
 _QWEN38_QPN_MTP5_W13_SPLIT_K: Final = 4
 # Split choices retained by the per-width performance screen. The direct
 # kernel is deterministic, but TurboMind's grouped baseline can autotune to a
@@ -238,7 +242,13 @@ def _use_qwen38_indexed_prefill(
     x: torch.Tensor,
     topk_ids: torch.Tensor,
 ) -> bool:
-    """Admit only long exact Qwen3.8 TP4 W13 prefill batches."""
+    """Admit long TP4 W13 prefill batches for the supported expert layouts."""
+    geometry = (
+        layer.sm70_nvfp4_num_experts,
+        layer.sm70_nvfp4_hidden_size,
+        layer.sm70_nvfp4_intermediate_size,
+        layer.sm70_nvfp4_top_k,
+    )
     return bool(
         getattr(
             layer,
@@ -248,17 +258,14 @@ def _use_qwen38_indexed_prefill(
         and envs.VLLM_SM70_NVFP4_MOE_GROUPED_PREFILL
         and x.ndim == 2
         and x.shape[0] >= _QWEN38_INDEXED_PREFILL_MIN_TOKENS
-        and x.shape[1] == 2560
+        and x.shape[1] == layer.sm70_nvfp4_hidden_size
         and x.dtype == torch.float16
         and x.is_contiguous()
-        and topk_ids.shape == (x.shape[0], 10)
+        and topk_ids.shape == (x.shape[0], layer.sm70_nvfp4_top_k)
         and topk_ids.dtype == torch.int32
         and topk_ids.is_contiguous()
         and int(layer.moe_config.tp_size) == 4
-        and int(layer.sm70_nvfp4_num_experts) == 512
-        and int(layer.sm70_nvfp4_hidden_size) == 2560
-        and int(layer.sm70_nvfp4_intermediate_size) == 160
-        and int(layer.sm70_nvfp4_top_k) == 10
+        and geometry in _INDEXED_PREFILL_GEOMETRIES
     )
 
 
@@ -948,13 +955,17 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
         num_experts = int(layer.local_num_experts)
         hidden = int(layer.moe_config.hidden_dim)
         intermediate = int(layer.moe_config.intermediate_size_per_partition)
+        prefill_geometry = (
+            num_experts,
+            hidden,
+            intermediate,
+            int(layer.moe_config.experts_per_token),
+        )
+        qfn_prefill = prefill_geometry == _QFN_PREFILL_GEOMETRY
         fused_swiglu_requested = bool(
             envs.VLLM_SM70_NVFP4_QWEN38_MOE_FUSED_SWIGLU_PREFILL
             and int(layer.moe_config.tp_size) == 4
-            and num_experts == 512
-            and hidden == 2560
-            and intermediate == 160
-            and int(layer.moe_config.experts_per_token) == 10
+            and prefill_geometry in _INDEXED_PREFILL_GEOMETRIES
             and layer.swiglu_limit is None
         )
         fused_swiglu_available = hasattr(
@@ -969,23 +980,25 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
             and fused_swiglu_explicit
         ):
             raise RuntimeError(
-                "SM70 Qwen3.8 fused-SwiGLU prefill requires the TurboMind "
+                "SM70 NVFP4 fused-SwiGLU prefill requires the TurboMind "
                 "extension with nvfp4_moe_indexed_fused_swiglu_sm70_out."
             )
         if fused_swiglu_requested and not fused_swiglu_available:
             logger.warning_once(
-                "The default SM70 Qwen3.8 fused-SwiGLU prefill op is absent "
+                "The default SM70 NVFP4 fused-SwiGLU prefill op is absent "
                 "from the loaded extension; retaining the standalone "
                 "activation route. Explicit opt-in fails closed."
             )
         fused_swiglu_prefill = bool(fused_swiglu_requested and fused_swiglu_available)
         fused_swiglu_decode = bool(
             envs.VLLM_SM70_NVFP4_QWEN38_MOE_QPN_M1_DECODE
+            and qfn_prefill
             and fused_swiglu_prefill
             and sm70_ops.has_nvfp4_qwen38_w13_fused_swiglu()
         )
         if (
             envs.VLLM_SM70_NVFP4_QWEN38_MOE_QPN_M1_DECODE
+            and qfn_prefill
             and fused_swiglu_prefill
             and not fused_swiglu_decode
         ):
@@ -994,7 +1007,9 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
                 "retaining separate exact W13 and activation kernels."
             )
         fast_prefill = bool(
-            fused_swiglu_prefill and envs.VLLM_SM70_NVFP4_QWEN38_MOE_FAST_PREFILL
+            qfn_prefill
+            and fused_swiglu_prefill
+            and envs.VLLM_SM70_NVFP4_QWEN38_MOE_FAST_PREFILL
         )
         raw_scale_requested = bool(
             envs.VLLM_SM70_NVFP4_QWEN38_MOE_RAW_SCALE
@@ -1347,8 +1362,9 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
             )
         if fused_swiglu_prefill:
             logger.info_once(
-                "SM70 Qwen3.8 indexed-A fused-SwiGLU prefill candidate "
-                "enabled (interleaved W13, exact FP16 epilogue arithmetic)."
+                "SM70 %s indexed-A fused-SwiGLU prefill candidate "
+                "enabled (interleaved W13, exact FP16 epilogue arithmetic).",
+                "Qwen3.8" if qfn_prefill else "Qwen4-35B-A3B",
             )
         if fused_swiglu_decode:
             logger.info_once(
@@ -1518,9 +1534,20 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
             _GROUPED_DECODE_MAX_TOKENS if grouped else _GRAPH_SAFE_MAX_TOKENS
         )
 
-        layer._nvfp4_sm70_output = torch.empty(
-            output_tokens, hidden, dtype=torch.float16, device=device
+        from vllm.distributed.device_communicators.custom_all_reduce import (
+            sm70_custom_ar_ipc_safe_allocation,
         )
+
+        # Reuse the FP8 allocation policy for the resident sum2 input.
+        allocation = (
+            sm70_custom_ar_ipc_safe_allocation()
+            if (hidden, intermediate, experts, top_k) == (2048, 128, 256, 8)
+            else nullcontext()
+        )
+        with allocation:
+            layer._nvfp4_sm70_output = torch.empty(
+                output_tokens, hidden, dtype=torch.float16, device=device
+            )
         config = get_current_vllm_config_or_none()
         share_scratch = device.type == "cuda" and (
             config is None or not config.parallel_config.use_ubatching
@@ -2141,6 +2168,16 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
             else:
                 _mtp_weighted_reduce(buffers["sorted_output"], topk_weights, output)
             return output
+        qwen4_batched_tp = (
+            hidden == 2048 and layer.sm70_nvfp4_intermediate_size == 128 and top_k == 8
+        )
+        dense_permute = (
+            qwen4_batched_tp
+            and _COMPACT_GROUPED_MAX_SLOTS < slots <= 16 * top_k
+            and x.is_contiguous()
+            and topk_ids.is_contiguous()
+            and hasattr(torch.ops._C, "qwen38_moe_permute_dense_sm70_out")
+        )
         if direct_single_token:
             _prepare_single_token_slots(
                 x,
@@ -2151,6 +2188,16 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
             stage_offsets = buffers["compact_offsets"]
             stage_expert_ids = buffers["active_expert_ids"]
             stage_experts = top_k
+        elif dense_permute:
+            torch.ops._C.qwen38_moe_permute_dense_sm70_out(
+                x,
+                topk_ids,
+                buffers["permuted_input"],
+                buffers["expert_offsets"],
+                buffers["sorted_row_idx"],
+                buffers["inv_permuted_idx"],
+            )
+            logger.info_once("SM70 Qwen4 NVFP4 fused dense MoE permute enabled.")
         elif glm53_fused_permute_q8:
             sm70_ops.sm70_glm53_moe_permute_q8_out(
                 x,
@@ -2165,10 +2212,17 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
             stage_expert_ids = buffers["active_expert_ids"]
             stage_experts = slots
         elif not use_m64_w13:
-            output.zero_()
-            topk_ids_i32 = buffers["topk_ids"]
-            topk_ids_i32.copy_(topk_ids, non_blocking=True)
-            buffers["permuted_idx"].fill_(slots)
+            if not qwen4_batched_tp:
+                output.zero_()
+                buffers["permuted_idx"].fill_(slots)
+            topk_ids_i32 = topk_ids
+            if not (
+                qwen4_batched_tp
+                and topk_ids.dtype == torch.int32
+                and topk_ids.is_contiguous()
+            ):
+                topk_ids_i32 = buffers["topk_ids"]
+                topk_ids_i32.copy_(topk_ids, non_blocking=True)
             if indexed_w13:
                 torch.ops._moe_C.moe_permute_metadata_with_scratch(
                     x,
@@ -2290,8 +2344,8 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
                 )
         elif fused_indexed_w13:
             logger.info_once(
-                "SM70 Qwen3.8 NVFP4 indexed-A fused-SwiGLU W13 prefill "
-                "candidate enabled."
+                "SM70 %s NVFP4 indexed-A fused-SwiGLU W13 prefill candidate enabled.",
+                "Qwen4-35B-A3B" if hidden == 2048 else "Qwen3.8",
             )
             sm70_ops.nvfp4_moe_indexed_fused_swiglu_sm70_out(
                 buffers["intermediate"],
@@ -2308,8 +2362,11 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
             )
         elif indexed_w13:
             logger.info_once(
-                "SM70 Qwen3.8 NVFP4 indexed-A W13 prefill route enabled "
-                "(TP4, E512/K10, materialized input rows skipped)."
+                "SM70 %s NVFP4 indexed-A W13 prefill route enabled "
+                "(TP4, E%d/K%d, materialized input rows skipped).",
+                "Qwen4-35B-A3B" if hidden == 2048 else "Qwen3.8",
+                layer.sm70_nvfp4_num_experts,
+                top_k,
             )
             sm70_ops.nvfp4_moe_indexed_dense_stage_sm70_out(
                 buffers["gate_up"],
@@ -2386,7 +2443,9 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
                 buffers["sorted_output"],
                 topk_weights,
                 buffers["inv_permuted_idx"],
-                None if glm53_fused_permute_q8 else buffers["expert_offsets64"],
+                None
+                if glm53_fused_permute_q8 or dense_permute
+                else buffers["expert_offsets64"],
                 top_k,
                 output,
             )

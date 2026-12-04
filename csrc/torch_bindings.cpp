@@ -210,6 +210,15 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "Tensor? ckt=None, Tensor? cks=None) -> ()");
   ops.impl("sm70_gdn_verify_out", torch::kCUDA, &sm70_gdn_verify_out);
   ops.def(
+      "sm70_gdn_verify_gated_norm_out(Tensor qkv, Tensor a, Tensor b, "
+      "Tensor A_log, Tensor dt_bias, Tensor(a!) state, Tensor(b!) o, "
+      "Tensor cu, Tensor idx, Tensor? nacc, int H, int HV, float scale, "
+      "int cfg, Tensor? rbuf, Tensor? rn, Tensor? ctr, int tmax, "
+      "Tensor? rmap, Tensor? ckt, Tensor? cks, Tensor z, Tensor norm_w, "
+      "float norm_eps) -> ()");
+  ops.impl("sm70_gdn_verify_gated_norm_out", torch::kCUDA,
+           &sm70_gdn_verify_gated_norm_out);
+  ops.def(
       "sm70_dflash2_fp16_m8_out(Tensor(a!) output, Tensor input, Tensor "
       "packed, int tile, int warps) -> ()");
   ops.impl("sm70_dflash2_fp16_m8_out", torch::kCUDA, &sm70_dflash2_fp16_m8_out);
@@ -1246,6 +1255,12 @@ TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _custom_ar), custom_ar) {
   custom_ar.def(
       "all_reduce_sum2(int fa, Tensor inp_a, Tensor inp_b, Tensor! out) -> ()");
   custom_ar.impl("all_reduce_sum2", torch::kCUDA, &all_reduce_sum2);
+  custom_ar.def(
+      "sm70_push_allreduce_hc_combine_norm(int fa, Tensor inp_a, Tensor? "
+      "inp_b, Tensor residual, Tensor injection, Tensor weight, float eps, "
+      "Tensor(a!) hidden_out, Tensor(b!) norm_out) -> ()");
+  custom_ar.impl("sm70_push_allreduce_hc_combine_norm", torch::kCUDA,
+                 &sm70_push_allreduce_hc_combine_norm);
   custom_ar.def(
       "sm70_qwen38_hc_down_allgather(int fa, Tensor inp, Tensor! out) -> ()");
   custom_ar.impl("sm70_qwen38_hc_down_allgather", torch::kCUDA,

@@ -19,6 +19,7 @@ from vllm.compilation.sm70_decode_graph import (
 from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
 from vllm.config.speculative_kv import dflash_draft_cache_dtype
 from vllm.distributed import get_pp_group, get_tp_group
+from vllm.distributed.device_communicators.cuda_communicator import CudaCommunicator
 from vllm.distributed.device_communicators.sm70_hc_ll import get_tp_hc_ll
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
@@ -100,6 +101,7 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, get_kv_quant_mode
 
 from ..config import Qwen4ExpConfig
+from . import sm70_moe_decode
 from .hyperconnection import (
     GatedResidual,
     HCTensorParallelPartial,
@@ -107,6 +109,7 @@ from .hyperconnection import (
 )
 from .sm70_fp16_gemv import enable_qwen38_sm70_fp16_gemv
 from .sm70_fp16_hc import enable_qwen38_sm70_fp16_fused_hc
+from .sm70_hc_prefill_peer import get_tp_hc_prefill_peer, hc_prefill_peer_context
 
 try:
     from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
@@ -368,6 +371,8 @@ def hc_stream_mean(hidden_states: torch.Tensor, hc_count: int) -> torch.Tensor:
 class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
     """Qwen3Next MoE with Qwen4Exp HC validation."""
 
+    _sm70_moe_shared_up: torch.Tensor | None
+
     def __init__(self, vllm_config: VllmConfig, prefix: str = "") -> None:
         parallel_config = vllm_config.parallel_config
         if parallel_config.use_sequence_parallel_moe:
@@ -389,11 +394,39 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
             num_redundant_experts=self.n_redundant_experts,
             include_fused=True,
         )
+        self._sm70_moe_decode_name: str | None = None
+        if sm70_moe_decode.is_candidate(
+            self, vllm_config
+        ) or sm70_moe_decode.is_fp8_candidate(self, vllm_config):
+            self._sm70_moe_decode_name = prefix
+            self.register_buffer("_sm70_moe_shared_up", None, persistent=False)
+            vllm_config.compilation_config.static_forward_context[prefix] = self
+
+    def forward(
+        self, hidden_states: torch.Tensor, *, reduce_results: bool = True
+    ) -> torch.Tensor:
+        if self._sm70_moe_decode_name is not None and (
+            reduce_results or envs.VLLM_SM70_QWEN4_HC_ALLREDUCE_COMBINE
+        ):
+            # Unreduced output goes to the HC module that fuses the TP sum.
+            return torch.ops.vllm.qwen4_sm70_moe_decode(
+                hidden_states, self._sm70_moe_decode_name, reduce_results
+            )
+        return super().forward(hidden_states, reduce_results=reduce_results)
+
+    def reserve_capture_workspace(self) -> None:
+        if self._sm70_moe_decode_name is not None:
+            sm70_moe_decode.reserve_capture_workspace(self)
+
+    def refresh_derived_weights(self) -> None:
+        if self._sm70_moe_decode_name is not None:
+            sm70_moe_decode.refresh_shared_up(self)
 
 
 class Qwen4ExpDecoderLayer(nn.Module):
     _sm70_hc_ll = False
     _sm70_hc_ll_attn_partial = False
+    _sm70_hc_ar = False
 
     def __init__(
         self,
@@ -520,6 +553,17 @@ class Qwen4ExpDecoderLayer(nn.Module):
             if projection.reduce_results:
                 projection.reduce_results = False
                 self._sm70_hc_ll_attn_partial = True
+        # Qwen4-35B-A3B on the TP4 push all-reduce: block outputs reach the
+        # next HC module unreduced, and it fuses the reduction with its
+        # combine and RMSNorm.
+        self._sm70_hc_ar = (
+            envs.VLLM_SM70_QWEN4_HC_ALLREDUCE_COMBINE
+            and not self._sm70_hc_ll
+            and config.hc_count == 4
+            and config.hidden_size == 2048
+            and model_config.dtype == torch.float16
+            and get_tp_group().world_size == 4
+        )
         # Set by Qwen4ExpModel when a drafter conditions on the state entering
         # this layer, i.e. the completed output of the previous layer.
         self.aux_hidden_state_tap = False
@@ -544,13 +588,16 @@ class Qwen4ExpDecoderLayer(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor | HCTensorParallelPartial, torch.Tensor]:
         attn_hc = self.attn_hyper_connection
         hc_kwargs = {"hc_sp": True} if hc_sp else {}
+        peer_prefill = hc_sp and get_tp_hc_prefill_peer() is not None
         tap = aux_hidden_states is not None and self.aux_hidden_state_tap
+        hc_ar = self._sm70_hc_ar and not hc_sp and use_sm70_decode_graph_semantics()
+        attn_partial = hc_ar and row_indices is None
         if self.ple is not None:
             # PLE adds directly to the multi-stream state, so pending HC state
             # must be materialized before the addition.
             if prev_block_output is not None and prev_injection is not None:
                 hidden_states = attn_hc.combine(
-                    hidden_states, prev_block_output, prev_injection
+                    hidden_states, prev_block_output, prev_injection, **hc_kwargs
                 )
                 prev_block_output = prev_injection = None
             if tap and not self.aux_hidden_state_block_input:
@@ -582,15 +629,25 @@ class Qwen4ExpDecoderLayer(nn.Module):
             # combine_and_mix returns the materialized multi-stream state of the
             # previous layer; reading it adds no work to the target path.
             assert aux_hidden_states is not None
-            aux_hidden_states.append(
-                # A copy: the feature must not alias the attention input.
-                block_input.clone()
-                if self.aux_hidden_state_block_input
-                else hc_stream_mean(hidden_states, self.hc_count)
-            )
+            if self.aux_hidden_state_block_input:
+                local = (
+                    sp_shard(block_input)
+                    if hc_sp and attn_hc._sm70_hc_prefill_gathers
+                    else block_input
+                )
+                local_copy = (
+                    torch.ops.vllm.sm70_clone_after_hc_ag(local)
+                    if peer_prefill and attn_hc._sm70_hc_prefill_gathers
+                    else local.clone()
+                )
+                aux_hidden_states.append(local_copy)
+            else:
+                aux_hidden_states.append(hc_stream_mean(hidden_states, self.hc_count))
 
         if hc_sp:
-            block_input = sp_all_gather(block_input)[: positions.shape[-1]]
+            if not attn_hc._sm70_hc_prefill_gathers:
+                block_input = sp_all_gather(block_input)
+            block_input = block_input[: positions.shape[-1]]
 
         if row_indices is not None:
             # Single-layer MTP uses all rows for cache writes, then only
@@ -605,7 +662,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             assert injection is not None
             injection = injection.index_select(0, row_indices)
         elif self.layer_type == "linear_attention":
-            use_direct_attention_output = (
+            use_direct_attention_output = peer_prefill or (
                 envs.VLLM_SM70_TP4_LONG_PREFILL_FUSED_NORM
                 and torch.compiler.is_compiling()
             )
@@ -615,7 +672,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             projected_attn_out = self.linear_attn(
                 hidden_states=block_input,
                 output=attn_buffer,
-                **({"defer_tp_reduce": True} if hc_sp else {}),
+                **({"defer_tp_reduce": True} if hc_sp or attn_partial else {}),
             )
             if use_direct_attention_output:
                 if projected_attn_out is None:
@@ -627,11 +684,17 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 assert attn_buffer is not None
                 attn_out = attn_buffer
         elif self.layer_type == "full_attention":
+            if (
+                peer_prefill
+                and attn_hc._sm70_hc_prefill_gathers
+                and not isinstance(self.self_attn, Qwen4ExpQSAAttention)
+            ):
+                block_input = torch.ops.vllm.sm70_clone_after_hc_ag(block_input)
             attn_out = self.self_attn(
                 hidden_states=block_input,
                 positions=positions,
                 output=None,
-                **({"reduce_results": False} if hc_sp else {}),
+                **({"reduce_results": False} if hc_sp or attn_partial else {}),
             )
         else:
             raise ValueError("Invalid layer_type")
@@ -639,22 +702,49 @@ class Qwen4ExpDecoderLayer(nn.Module):
         mlp_hc = self.mlp_hyper_connection
         pending_attn: torch.Tensor | HCTensorParallelPartial = attn_out
         if hc_sp:
-            pending_attn = sp_reduce_scatter(attn_out, dynamic_pad=True)
-        elif self._sm70_hc_ll_attn_partial:
+            pending_attn = (
+                HCTensorParallelPartial(attn_out)
+                if peer_prefill
+                else sp_reduce_scatter(attn_out, dynamic_pad=True)
+            )
+        elif self._sm70_hc_ll_attn_partial or attn_partial:
             pending_attn = HCTensorParallelPartial(attn_out)
         hidden_states, block_input, injection = mlp_hc.combine_and_mix(
             hidden_states, pending_attn, injection, **hc_kwargs
         )
         if hc_sp:
-            block_input = sp_all_gather(block_input)[: positions.shape[-1]]
-        mlp_out = self._forward_mlp(
-            block_input,
-            defer_tp_reduce=hc_sp or self._sm70_hc_ll,
-            dual_moe_partials=dual_moe_partials and not hc_sp,
-        )
+            if not mlp_hc._sm70_hc_prefill_gathers:
+                block_input = sp_all_gather(block_input)
+            block_input = block_input[: positions.shape[-1]]
+        if (
+            peer_prefill
+            and isinstance(self.mlp, Qwen4ExpSparseMoeBlock)
+            and getattr(self.mlp.shared_expert, "_sm70_hc_prefill_shared_weight", None)
+            is not None
+        ):
+            runner = self.mlp.experts.runner
+            assert isinstance(runner, MoERunner)
+            expert_input, router_logits = self.mlp._prepare_expert_inputs(block_input)
+            shared, routed = runner.forward_tp_partials(expert_input, router_logits)
+            # A prestaged routed tensor already includes shared. The HC consumer
+            # sees both dependencies and skips adding shared again.
+            mlp_out = HCTensorParallelPartial(routed, shared)
+        else:
+            if (
+                peer_prefill
+                and mlp_hc._sm70_hc_prefill_gathers
+                and not isinstance(self.mlp, Qwen4ExpSparseMoeBlock)
+            ):
+                block_input = torch.ops.vllm.sm70_clone_after_hc_ag(block_input)
+            mlp_out = self._forward_mlp(
+                block_input,
+                defer_tp_reduce=hc_sp or self._sm70_hc_ll or hc_ar,
+                dual_moe_partials=dual_moe_partials and not hc_sp,
+            )
         if hc_sp:
             if isinstance(mlp_out, HCTensorParallelPartial):
-                mlp_out = sp_reduce_scatter(mlp_out.value, dynamic_pad=True)
+                if not peer_prefill:
+                    mlp_out = sp_reduce_scatter(mlp_out.value, dynamic_pad=True)
             else:
                 mlp_out = sp_shard(mlp_out, dynamic_pad=True)
         return hidden_states, mlp_out, injection
@@ -704,8 +794,9 @@ def _prepare_sm70_hcx(config: VllmConfig, layers: Iterable[nn.Module]) -> None:
     by_index = {layer.layer_idx: layer for layer in decoder}
     seams = []
     for layer in decoder if config.kernel_config.sm70_hcx else ():
-        # Attention partial entering this layer's MLP HC.
-        if layer._sm70_hc_ll_attn_partial:
+        # Attention partial entering this layer's MLP HC. Qwen4-35B-A3B hands
+        # it over on the TP4 push all-reduce route (_sm70_hc_ar).
+        if layer._sm70_hc_ll_attn_partial or layer._sm70_hc_ar:
             seams.append(
                 (f"qwen4exp.hcx.attn.{layer.layer_idx}", layer.mlp_hyper_connection)
             )
@@ -714,7 +805,7 @@ def _prepare_sm70_hcx(config: VllmConfig, layers: Iterable[nn.Module]) -> None:
         producer = by_index.get(layer.layer_idx - 1)
         if (
             producer is not None
-            and producer._sm70_hc_ll
+            and (producer._sm70_hc_ll or producer._sm70_hc_ar)
             and layer.ple is None
             and isinstance(producer.mlp, Qwen4ExpSparseMoeBlock)
             and producer.mlp.experts.runner.can_defer_tp_reduce()
@@ -1080,7 +1171,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                 # Deepstack is an external addition to the materialized
                 # multi-stream state and therefore terminates delayed combine.
                 hidden_states = layer.mlp_hyper_connection.combine(
-                    hidden_states, block_output, injection
+                    hidden_states, block_output, injection, **hc_kwargs
                 )
                 block_output = None
                 injection = None
@@ -1338,6 +1429,10 @@ class Qwen4ExpForCausalLM(
         object.__setattr__(self, "_sm70_target_head", None)
 
     def prepare_sm70_bounded_target_head(self) -> None:
+        # The first hook after process_weights_after_loading on the target.
+        from .sm70_fp16_gemv import prepare_qwen4_sm70_qpn8_inputs
+
+        prepare_qwen4_sm70_qpn8_inputs(self, self.vllm_config)
         if not self.vllm_config.kernel_config.sm70_mtp_bounded_target_head:
             return
         from .sm70_bounded_target_head import prepare_mtp_bounded_target_head
@@ -1349,6 +1444,25 @@ class Qwen4ExpForCausalLM(
         )
 
     def prepare_hc_sp_model(self) -> None:
+        if (
+            self.config.hidden_size == 2048
+            and self.config.hc_count == 4
+            and self.model_config.dtype == torch.float16
+        ):
+            communicator = get_tp_group().device_communicator
+            if isinstance(communicator, CudaCommunicator):
+                communicator.prepare_sm70_hc_prefill_peer(
+                    self.scheduler_config.max_num_batched_tokens
+                )
+                if (
+                    communicator.sm70_hc_prefill_peer is not None
+                    and self.vllm_config.lora_config is None
+                ):
+                    for module in self.model.modules():
+                        if isinstance(module, GatedResidual):
+                            module.prepare_sm70_hc_prefill_projection()
+                    if self.vllm_config.kernel_config.sm70_skinny_pf_prefill:
+                        self._prepare_hc_sp_shared_experts()
         config = copy.copy(self.vllm_config)
         config.compilation_config = copy.copy(config.compilation_config)
         compilation = config.compilation_config
@@ -1366,6 +1480,33 @@ class Qwen4ExpForCausalLM(
         with set_current_vllm_config(config):
             backbone = _Qwen4ExpHcSpModel(target_model=self.model, vllm_config=config)
         object.__setattr__(self, "_hc_sp_model", backbone)
+
+    def _prepare_hc_sp_shared_experts(self) -> None:
+        from vllm.model_executor.layers.fused_moe.experts.skinny_sm70_moe import (
+            Nvfp4SkinnySm70Experts,
+        )
+        from vllm.model_executor.layers.quantization.modelopt import (
+            ModelOptNvFp4FusedMoE,
+        )
+
+        for layer in self.model.layers:
+            mlp = getattr(layer, "mlp", None)
+            if not isinstance(mlp, Qwen4ExpSparseMoeBlock) or mlp.shared_expert is None:
+                continue
+            runner = mlp.experts.runner
+            quant_method = mlp.experts.quant_method
+            if (
+                isinstance(runner, MoERunner)
+                and runner.can_defer_tp_reduce()
+                and runner.routed_scaling_factor == 1.0
+                and runner.routed_output_transform is None
+                and isinstance(quant_method, ModelOptNvFp4FusedMoE)
+                and quant_method.moe_kernel is not None
+                and not quant_method.mk_can_overlap_shared_experts
+                and type(quant_method.moe_kernel.fused_experts)
+                is Nvfp4SkinnySm70Experts
+            ):
+                mlp.shared_expert.prepare_sm70_hc_prefill_shared_weight()
 
     def prepare_sm70_decode_graph_model(self) -> bool:
         """Create the shared-weight decode compiler just before graph capture."""
@@ -1415,6 +1556,16 @@ class Qwen4ExpForCausalLM(
         backbone: Qwen4ExpModel | _Qwen4ExpHcSpModel = self.model
         if hc_sp:
             backbone = self._hc_sp_model
+            owner = get_tp_hc_prefill_peer()
+            if owner is not None:
+                with hc_prefill_peer_context(owner):
+                    return backbone(
+                        input_ids,
+                        positions,
+                        intermediate_tensors,
+                        inputs_embeds,
+                        **kwargs,
+                    )
         elif envs.VLLM_SM70_QWEN38_DUAL_COMPILE and is_sm70_decode_graph_compiling():
             decode_backbone = self._sm70_decode_graph_model
             if decode_backbone is None:

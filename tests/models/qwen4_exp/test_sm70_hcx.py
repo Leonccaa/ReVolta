@@ -560,6 +560,11 @@ def test_qwen4_no_moe_seam_without_deferred_reduce(qwen4_seam):
     assert set(static) == {"qwen4exp.hcx.attn.1"}
 
 
+@pytest.mark.skipif(
+    torch.cuda.is_available(),
+    reason="CPU-tensor routing test; the HCX kernel is covered by "
+    "tests/kernels/test_sm70_hcx_h2048.py",
+)
 def test_qwen4_partial_has_one_consumer_across_m8_m9(monkeypatch, qwen4_seam):
     model._prepare_sm70_hcx(qwen4_seam.config, [qwen4_seam.layer])
     module = qwen4_seam.module

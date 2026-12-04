@@ -187,6 +187,15 @@ def _mock_ll(monkeypatch, rows):
     return project
 
 
+# Routing tests on CPU tensors: the HC bodies launch Triton kernels, which run
+# under the interpreter on CPU hosts but need device tensors on CUDA hosts. The
+# device kernels are covered by tests/kernels/test_sm70_hc_ll_h2048.py and
+# tests/kernels/test_sm70_hcx_h2048.py.
+_cpu_routing_only = pytest.mark.skipif(
+    torch.cuda.is_available(), reason="CPU-tensor routing test"
+)
+
+
 def _run_hc_op_bodies(monkeypatch):
     # The HC custom ops have no CPU kernel on hosts with CUDA; run their
     # bodies so these CPU-tensor tests hold there too.
@@ -224,6 +233,7 @@ def test_combined_projection_uses_ll_for_every_row_count(monkeypatch, rows):
     assert torch.equal(block, project.return_value[0])
 
 
+@_cpu_routing_only
 def test_projection_without_ll_admission_keeps_the_old_route(monkeypatch):
     _run_hc_op_bodies(monkeypatch)
     x = torch.randn((8, _WIDTH)).half()
@@ -236,6 +246,7 @@ def test_projection_without_ll_admission_keeps_the_old_route(monkeypatch):
     assert block.shape == (8, 2048) and injection.shape == (8, 4)
 
 
+@_cpu_routing_only
 @pytest.mark.parametrize("rows,use_ll", [(1, True), (64, True), (65, False)])
 def test_final_mixer_uses_ll_up_to_64_rows(monkeypatch, rows, use_ll):
     _run_hc_op_bodies(monkeypatch)

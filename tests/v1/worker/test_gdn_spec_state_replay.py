@@ -394,36 +394,40 @@ def test_replay_alone_widens_the_mixed_qkv_verifier_admission(
     assert admits(SimpleNamespace(spec_state_replay=True), num_tokens)  # type: ignore[arg-type]
 
 
-def _qkvz_rows(num_tokens):
+def _qkvz_rows(num_tokens, value_heads=48):
     # The q/k/v/z projection output; q/k/v is its row-strided leading slice.
-    qkvz = torch.zeros(num_tokens, 2560 + 1536, dtype=torch.float16)
-    return qkvz[:, :2560]
+    z_cols = value_heads // 4 * 128
+    qkv_cols = 2 * 4 * 128 + z_cols
+    qkvz = torch.zeros(num_tokens, qkv_cols + z_cols, dtype=torch.float16)
+    return qkvz[:, :qkv_cols]
 
 
-def _strided_layer(replay):
+def _strided_layer(replay, value_heads=48):
     return SimpleNamespace(
         spec_state_replay=replay,
         enable_sm70_fused_sigmoid_mixed_qkv=True,
         num_k_heads=16,
-        num_v_heads=48,
+        num_v_heads=value_heads,
         tp_size=4,
     )
 
 
-@pytest.mark.parametrize("num_tokens", [8, 24, 40, 64])
-def test_replay_verifier_reads_row_strided_qkv(num_tokens):
+@pytest.mark.parametrize(
+    "num_tokens,value_heads", [(8, 48), (24, 48), (40, 48), (64, 48), (8, 32)]
+)
+def test_replay_verifier_reads_row_strided_qkv(num_tokens, value_heads):
     # Batches outside the fused input projection hand the verifier a strided
     # view; without this the replay layer reached the split verifier and raised.
     from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as gdn
 
     reads = gdn.QwenGatedDeltaNetAttention._replay_reads_strided_qkv
-    qkv = _qkvz_rows(num_tokens)
+    qkv = _qkvz_rows(num_tokens, value_heads)
     assert not qkv.is_contiguous()
-    assert reads(_strided_layer(True), qkv)  # type: ignore[arg-type]
+    assert reads(_strided_layer(True, value_heads), qkv)  # type: ignore[arg-type]
     # Replay off: no input is admitted by this path, so the original
     # contiguity and tail-copy conditions alone decide, as before.
-    assert not reads(_strided_layer(False), qkv)  # type: ignore[arg-type]
-    assert not reads(_strided_layer(False), qkv.contiguous())  # type: ignore[arg-type]
+    assert not reads(_strided_layer(False, value_heads), qkv)  # type: ignore[arg-type]
+    assert not reads(_strided_layer(False, value_heads), qkv.contiguous())  # type: ignore[arg-type]
 
 
 def test_replay_verifier_rejects_layouts_the_kernel_cannot_read():

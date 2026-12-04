@@ -5595,6 +5595,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self._replay_slots = spec_config.num_speculative_state_tokens() + 1
         max_reqs = vllm_config.scheduler_config.max_num_seqs
         max_tokens = max_reqs * self._replay_slots
+        num_k_heads = self.num_k_heads // self.tp_size
         num_v_heads = self.num_v_heads // self.tp_size
         qkv_width = (2 * self.key_dim + self.value_dim) // self.tp_size
         dtype = vllm_config.model_config.dtype
@@ -5630,8 +5631,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and not envs.VLLM_BATCH_INVARIANT
             and dtype == torch.float16
             and self.tp_size == 4
-            and self.num_k_heads == 16
-            and self.num_v_heads == 48
+            and num_v_heads % num_k_heads == 0
             and self.head_k_dim == self.head_v_dim == 128
             and hasattr(torch.ops._C, "sm70_gdn_verify_out")
         )
@@ -5679,8 +5679,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             cu_seqlens,
             state_indices,
             selectors,
-            4,
-            12,
+            self.num_k_heads // self.tp_size,
+            self.num_v_heads // self.tp_size,
             128**-0.5,
             1,
             None,

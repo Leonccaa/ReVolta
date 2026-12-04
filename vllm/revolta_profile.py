@@ -81,10 +81,11 @@ QWEN4_35B_SPEC_DEFAULTS = {
     "VLLM_SM70_QWEN38_GDN_NO_PACK": "0",
 }
 # The draft vocabulary ranking only narrows what the drafter can propose; the
-# target still verifies against the full vocabulary.
+# target still verifies against the full vocabulary. Single-graph draft rounds
+# stay off: the round graph records the Flash-V100 decode partition count of
+# the capture, so later draft steps read only part of a long context.
 QWEN4_35B_MTP_DEFAULTS = {
     "VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING": "qwen4_bpe_special",
-    "VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH": "1",
 }
 QWEN4_35B_SPEC_KERNEL_DEFAULTS = {
     "sm70_qsa_device_history": True,

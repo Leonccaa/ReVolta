@@ -76,7 +76,17 @@ class HYV4FlashModel(HYV4Model):
     decoder_layer_cls = HYV4FlashDecoderLayer
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
+        from vllm.models.hy_v4_flash.sm70.attention import bind_decode_rope
+
         super().__init__(vllm_config=vllm_config, prefix=prefix)
+        bind_decode_rope(
+            (
+                layer.self_attn
+                for layer in self.layers[self.start_layer : self.end_layer]
+            ),
+            vllm_config,
+            self.topk_indices_buffer.device,
+        )
         self._init_expert_mapping()
         self.engram_hash = None
         self.engram_indices = {

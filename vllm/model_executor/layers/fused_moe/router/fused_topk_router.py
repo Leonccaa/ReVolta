@@ -59,23 +59,22 @@ def _sm70_qwen38_router_topk_kernel(
     # Transform float32 into an ascending-sortable key. Packing the expert ID
     # into the low bits preserves the generic kernel's lower-ID tie break.
     if PACKED_HALF_KEY:
-        # FP16 -> FP32 above is exact. Sort the original 16-bit values plus
-        # nine expert-ID bits in one int32, without quantizing any logits.
-        # Degenerate rows use -offsets (0..511), also exactly representable.
-        tl.static_assert(E == 512 and BLOCK_E == 512)
+        # Sort the original FP16 values and expert IDs without quantizing logits.
+        tl.static_assert((E == 256 or E == 512) and BLOCK_E == E)
+        id_bits: tl.constexpr = 8 if E == 256 else 9
         bits = sort_logits.to(tl.float16).to(tl.int16, bitcast=True).to(tl.int32)
         key = tl.where(bits < 0, bits ^ 0x8000, bits ^ 0xFFFF) & 0xFFFF
         # Original int64 sort is signed: flip the key sign bit when moving
-        # to a positive 25-bit key so positive logits still precede negatives.
-        packed = ((key ^ 0x8000) << 9) | offsets
+        # to a positive int32 key so positive logits still precede negatives.
+        packed = ((key ^ 0x8000) << id_bits) | offsets
         if SELECT_TOP16:
             # Keys include the expert ID, so partial selection keeps the same
-            # total order. Only the first ten values enter normalization.
+            # total order. Only the first K values enter normalization.
             sorted_packed = -tl.topk(-packed, 16)
         else:
             sorted_packed = tl.sort(packed, descending=False)
-        sorted_keys = (sorted_packed >> 9) ^ 0x8000
-        sorted_ids = sorted_packed & 0x1FF
+        sorted_keys = (sorted_packed >> id_bits) ^ 0x8000
+        sorted_ids = sorted_packed & (E - 1)
         sorted_bits = tl.where(
             (sorted_keys & 0x8000) != 0,
             sorted_keys ^ 0xFFFF,
@@ -98,7 +97,7 @@ def _sm70_qwen38_router_topk_kernel(
         sorted_logits = sorted_bits.to(tl.float32, bitcast=True)
 
     if SELECT_TOP16:
-        tl.static_assert(PACKED_HALF_KEY and K == 10)
+        tl.static_assert(PACKED_HALF_KEY and (K == 8 or K == 10))
         offsets = tl.arange(0, 16)
     raw_weights = tl.math.exp2((sorted_logits - max_logit) * 1.4426950408889634)
     raw_weights = tl.where(invalid_row, 0.0, raw_weights)
@@ -122,23 +121,24 @@ def _sm70_qwen38_router_topk(
     token_expert_indices: torch.Tensor,
     gating_output: torch.Tensor,
 ) -> None:
-    num_tokens = gating_output.shape[0]
+    num_tokens, experts = gating_output.shape
+    top_k = topk_ids.shape[1]
     _sm70_qwen38_router_topk_kernel[(num_tokens,)](
         gating_output,
         topk_weights,
         topk_ids,
         token_expert_indices,
-        E=512,
-        K=10,
+        E=experts,
+        K=top_k,
         M=num_tokens,
-        BLOCK_E=512,
+        BLOCK_E=experts,
         PACKED_HALF_KEY=(
             gating_output.dtype == torch.float16 and 1 <= num_tokens <= 16
         ),
         SELECT_TOP16=(
             envs.VLLM_SM70_MTP_ROUTER_TOP16
             and gating_output.dtype == torch.float16
-            and num_tokens in (5, 10)
+            and (experts == 256 or num_tokens in (5, 10))
         ),
         num_warps=8,
     )
@@ -269,16 +269,25 @@ def fused_topk(
         if (
             envs.VLLM_SM70_QWEN38_ROUTER_TOPK
             and 1 <= M <= 16
-            and gating_output.shape == (M, 512)
             and gating_output.dtype == torch.float16
             and gating_output.is_contiguous()
-            and topk == 10
             and renormalize
             and topk_ids.dtype == torch.int32
+            and (
+                (gating_output.shape == (M, 512) and topk == 10)
+                or (
+                    gating_output.shape == (M, 256)
+                    and hidden_states.shape[1] == 2048
+                    and topk == 8
+                )
+            )
             and current_platform.is_device_capability(70)
         ):
             logger.info_once(
-                "SM70 Qwen3.8 E512/K10 router top-k path enabled for M=%d.", M
+                "SM70 Qwen3.8 E%d/K%d router top-k path enabled for M=%d.",
+                gating_output.shape[1],
+                topk,
+                M,
             )
             _sm70_qwen38_router_topk(
                 topk_weights,

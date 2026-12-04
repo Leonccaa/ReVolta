@@ -569,6 +569,7 @@ if TYPE_CHECKING:
     VLLM_SM70_FP8_MOE_BATCHED_GEMM: bool = True
     VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE: bool = False
     VLLM_SM70_QWEN4_HC_ALLREDUCE_COMBINE: bool = False
+    VLLM_SM70_QWEN4_HC_DOWN_UP: bool = False
     VLLM_SM70_FP8_MOE_BATCHED_W13_PER_EXPERT_DISPATCH: bool = False
     VLLM_SM70_FP8_MOE_BATCHED_W2_PER_EXPERT_DISPATCH: bool = False
     VLLM_SM70_FP8_MOE_COMPACT_STRICT_COMPARE_FAIL: bool = False
@@ -8758,6 +8759,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "Hand Qwen4-35B-A3B block outputs to the next HC module unreduced "
             "and fuse the captured TP4 push all-reduce with its combine and "
             "RMSNorm on SM70 (1..16 rows)."
+        ),
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("MTP verifier", "DFlash2 verifier"),
+        user_visible=False,
+    ),
+    "VLLM_SM70_QWEN4_HC_DOWN_UP": env_var(
+        lambda: bool(int(os.getenv("VLLM_SM70_QWEN4_HC_DOWN_UP", "0"))),
+        description=(
+            "Run the Qwen4-35B-A3B replicated HC down and up projections as "
+            "one launch on SM70 (2..20 rows) so the up weight stream overlaps "
+            "the down one; same arithmetic as the two launches."
         ),
         category="experimental",
         declared_default="False",

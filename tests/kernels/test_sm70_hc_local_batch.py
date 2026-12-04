@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import os
+import subprocess
+import sys
+
 import pytest
 import torch
 
@@ -141,3 +145,13 @@ def test_replicated_hc_fp32_reference_and_changed_input_graph(m, dim, rank):
     previous = block.clone()
     graph.replay()
     torch.testing.assert_close(block, previous, rtol=0, atol=0)
+
+
+def test_qwen4_replicated_hc_single_launch_down_up():
+    # The native launcher reads VLLM_SM70_QWEN4_HC_DOWN_UP once per process.
+    env = dict(os.environ, VLLM_SM70_QWEN4_HC_DOWN_UP="1")
+    test = f"{__file__}::test_replicated_hc_fp32_reference_and_changed_input_graph"
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", test, "-k", "2048"], env=env
+    )
+    assert result.returncode == 0

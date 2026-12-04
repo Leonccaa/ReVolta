@@ -948,6 +948,16 @@ void sm70_qwen38_hc_up_local(torch::Tensor lora, torch::Tensor packed,
 }
 
 #if !defined(USE_ROCM)
+// Trial selection for the Qwen4 replicated HC: VLLM_SM70_QWEN4_HC_DOWN_UP=1
+// runs down and up as one launch (read once per process; default two).
+static bool sm70_qwen4_hc_down_up_enabled() {
+  static const bool enabled = [] {
+    const char* raw = std::getenv("VLLM_SM70_QWEN4_HC_DOWN_UP");
+    return raw != nullptr && std::atoi(raw) != 0;
+  }();
+  return enabled;
+}
+
 template <int Hidden, int Rank>
 static void launch_sm70_hc_replicated(const torch::Tensor& input,
                                       const torch::Tensor& packed_down,
@@ -977,6 +987,20 @@ static void launch_sm70_hc_replicated(const torch::Tensor& input,
   if constexpr (Hidden == 2048) {
     // Eight warps split K inside each CTA: four K16 groups per warp for down
     // and two for up, instead of one warp walking the whole split serially.
+    if (sm70_qwen4_hc_down_up_enabled()) {
+      const int groups = (m + 7) / 8;
+      vllm::qwen38_hc_batch::hc_down_up_replicated_cta<8, Hidden, Rank, N, K>
+          <<<(N / 32) * groups * Splits + (Hidden / 8) * groups, 256, 0,
+             stream>>>(reinterpret_cast<const half*>(input.data_ptr()),
+                       reinterpret_cast<const half*>(packed_down.data_ptr()),
+                       reinterpret_cast<const half*>(packed_up.data_ptr()),
+                       partials.data_ptr<float>(),
+                       reinterpret_cast<half*>(lora.data_ptr()),
+                       reinterpret_cast<half*>(injection.data_ptr()),
+                       reinterpret_cast<half*>(output.data_ptr()), m);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      return;
+    }
     vllm::qwen38_hc_batch::hc_down_reduce_replicated_cta<8, Rank, N, K>
         <<<dim3(N / 32, (m + 7) / 8, Splits), 256, 0, stream>>>(
             reinterpret_cast<const half*>(input.data_ptr()),

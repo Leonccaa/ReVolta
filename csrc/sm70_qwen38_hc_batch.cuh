@@ -265,27 +265,31 @@ __global__ __launch_bounds__(32, 4) void hc_down_reduce_replicated(
 // hc_down_reduce_replicated with K split among Warps warps inside each CTA,
 // as in hc_down_cta_split: every warp walks 32 / Warps K16 groups instead of
 // all 32, and the warp sums are added in warp order through shared memory.
+// Columns at or past Rank + 4 never reach the reduction, so their weights
+// are not read (Qwen4: 28 of the 32 columns in the last tile). Returns true
+// in the CTA that reduced its (tile, row group).
 template <int Warps, int Rank, int N, int K>
-__global__ __launch_bounds__(32 * Warps) void hc_down_reduce_replicated_cta(
+__device__ __forceinline__ bool hc_down_reduce_replicated_cta_body(
     const half* x, const half* packed, float* partials, half* lora,
-    half* injection, int rows) {
+    half* injection, int rows, int tile, int group, int split,
+    float (&sums)[Warps][8][32], uint32_t& ticket) {
   constexpr int Splits = K / 512;
   constexpr int Columns = Rank + 4;
   static_assert(Warps * 32 >= 256 && 32 % Warps == 0);
-  __shared__ float sums[Warps][8][32];
-  __shared__ uint32_t ticket;
   const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-  const int tile = blockIdx.x, group = blockIdx.y, split = blockIdx.z;
   const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
   const int quad = (lane >> 2) & 3, col = quad * 8 + r;
   const int row = group * 8 + r;
+  const bool live = tile * 32 + col < Columns;
   const half* w = packed + static_cast<size_t>(tile) * K * 32;
   float accum[8] = {};
   for (int g = warp * (32 / Warps); g < (warp + 1) * (32 / Warps); ++g) {
     const int kg = split * 32 + g;
-    const uint4 lo = *reinterpret_cast<const uint4*>(w + (kg * 64 + col) * 8);
-    const uint4 hi =
-        *reinterpret_cast<const uint4*>(w + (kg * 64 + 32 + col) * 8);
+    uint4 lo = {}, hi = {};
+    if (live) {
+      lo = *reinterpret_cast<const uint4*>(w + (kg * 64 + col) * 8);
+      hi = *reinterpret_cast<const uint4*>(w + (kg * 64 + 32 + col) * 8);
+    }
     uint4 a = {}, b = {};
     if (row < rows) {
       const half* input = x + row * K + kg * 16;
@@ -313,12 +317,12 @@ __global__ __launch_bounds__(32 * Warps) void hc_down_reduce_replicated_cta(
       value = __fadd_rn(value, sums[v][t / 32][t % 32]);
     partials[(split * rows + out_row) * N + out_col] = value;
   }
-  uint32_t* counter = replicated_tile_counters + group * gridDim.x + tile;
+  uint32_t* counter = replicated_tile_counters + group * (N / 32) + tile;
   __threadfence();
   __syncthreads();
   if (t == 0) ticket = atomicAdd(counter, 1u);
   __syncthreads();
-  if (ticket != static_cast<uint32_t>(Splits - 1)) return;
+  if (ticket != static_cast<uint32_t>(Splits - 1)) return false;
   __threadfence();
   if (t < 256 && out_row < rows && out_col < Columns) {
     float acc = 0.0f;
@@ -336,41 +340,90 @@ __global__ __launch_bounds__(32 * Warps) void hc_down_reduce_replicated_cta(
     }
   }
   if (t == 0) *counter = 0u;
+  return true;
+}
+
+template <int Warps, int Rank, int N, int K>
+__global__ __launch_bounds__(32 * Warps) void hc_down_reduce_replicated_cta(
+    const half* x, const half* packed, float* partials, half* lora,
+    half* injection, int rows) {
+  __shared__ float sums[Warps][8][32];
+  __shared__ uint32_t ticket;
+  hc_down_reduce_replicated_cta_body<Warps, Rank, N, K>(
+      x, packed, partials, lora, injection, rows, blockIdx.x, blockIdx.y,
+      blockIdx.z, sums, ticket);
 }
 
 // hc_up_batch<false, 1, 4, true, false, Hidden, Rank> with the Rank / 16 K16
 // groups split among Warps warps, as in hc_up_cta_split_gather without the
 // TP gather. Gate Half boundary, sigmoid mix order and /4 are unchanged.
-template <int Warps, int Hidden, int Rank>
-__global__ __launch_bounds__(32 * Warps) void hc_up_replicated_cta(
+// Weights and branch values are fetched before the LoRA input; with Wait the
+// CTA then waits until `ready` reaches `target` and reads the LoRA from L2.
+template <int Warps, int Hidden, int Rank, bool Wait>
+__device__ __forceinline__ void hc_up_replicated_cta_body(
     const half* lora, const half* packed, const half* branches, half* out,
-    int rows) {
+    int rows, int tile, int group, float (&sums)[Warps][8][32],
+    half (&gates)[8][32], const uint32_t* ready, uint32_t target) {
   constexpr int Groups = Rank / 16;
+  constexpr int PerWarp = Groups / Warps;
   static_assert(Warps * 32 >= 256 && Groups % Warps == 0);
-  __shared__ float sums[Warps][8][32];
-  __shared__ half gates[8][32];
   const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-  const int tile = blockIdx.x, group = blockIdx.y;
   const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
   const int branch = (lane >> 2) & 3, col = branch * 8 + r;
   const int row = group * 8 + r;
   const half* w = packed + static_cast<size_t>(tile) * Rank * 32;
+  uint4 lo[PerWarp], hi[PerWarp];
+#pragma unroll
+  for (int i = 0; i < PerWarp; ++i) {
+    const int g = warp * PerWarp + i;
+    lo[i] = *reinterpret_cast<const uint4*>(w + (g * 64 + col) * 8);
+    hi[i] = *reinterpret_cast<const uint4*>(w + (g * 64 + 32 + col) * 8);
+  }
+  const int t = threadIdx.x;
+  const int mix_row = t / 8, h = tile * 8 + t % 8;
+  const int out_row = group * 8 + mix_row;
+  const bool mix = t < 64 && out_row < rows;
+  float values[4] = {};
+  if (mix) {
+#pragma unroll
+    for (int b = 0; b < 4; ++b)
+      values[b] =
+          __half2float(branches[out_row * (4 * Hidden) + b * Hidden + h]);
+  }
+  if constexpr (Wait) {
+    if (t == 0) {
+      uint32_t seen;
+      while (true) {
+        asm volatile("ld.volatile.global.u32 %0, [%1];"
+                     : "=r"(seen)
+                     : "l"(ready));
+        if (seen >= target) break;
+        __nanosleep(32);
+      }
+    }
+    __threadfence();
+    __syncthreads();
+  }
   float accum[8] = {};
-  for (int g = warp * (Groups / Warps); g < (warp + 1) * (Groups / Warps);
-       ++g) {
-    const uint4 lo = *reinterpret_cast<const uint4*>(w + (g * 64 + col) * 8);
-    const uint4 hi =
-        *reinterpret_cast<const uint4*>(w + (g * 64 + 32 + col) * 8);
+#pragma unroll
+  for (int i = 0; i < PerWarp; ++i) {
+    const int g = warp * PerWarp + i;
     uint4 a = {}, b = {};
     if (row < rows) {
-      const half* input = lora + row * Rank + g * 16;
-      a = *reinterpret_cast<const uint4*>(input);
-      b = *reinterpret_cast<const uint4*>(input + 8);
+      const uint4* input =
+          reinterpret_cast<const uint4*>(lora + row * Rank + g * 16);
+      if constexpr (Wait) {
+        a = __ldcg(input);
+        b = __ldcg(input + 1);
+      } else {
+        a = input[0];
+        b = input[1];
+      }
     }
-    mma(accum, a.x, a.y, lo.x, lo.y);
-    mma(accum, a.z, a.w, lo.z, lo.w);
-    mma(accum, b.x, b.y, hi.x, hi.y);
-    mma(accum, b.z, b.w, hi.z, hi.w);
+    mma(accum, a.x, a.y, lo[i].x, lo[i].y);
+    mma(accum, a.z, a.w, lo[i].z, lo[i].w);
+    mma(accum, b.x, b.y, hi[i].x, hi[i].y);
+    mma(accum, b.z, b.w, hi[i].z, hi[i].w);
   }
 #pragma unroll
   for (int i = 0; i < 8; ++i) {
@@ -379,7 +432,6 @@ __global__ __launch_bounds__(32 * Warps) void hc_up_replicated_cta(
     sums[warp][rr][branch * 8 + cc] = accum[i];
   }
   __syncthreads();
-  const int t = threadIdx.x;
   if (t < 256) {
     float value = 0.0f;
 #pragma unroll
@@ -388,18 +440,68 @@ __global__ __launch_bounds__(32 * Warps) void hc_up_replicated_cta(
     gates[t / 32][t % 32] = __float2half_rn(value);
   }
   __syncthreads();
-  if (t < 64 && group * 8 + t / 8 < rows) {
-    const int rr = t / 8, h = tile * 8 + t % 8;
-    const int out_row = group * 8 + rr;
+  if (mix) {
     float mixed = 0.0f;
 #pragma unroll
     for (int b = 0; b < 4; ++b) {
-      const float gate = __half2float(gates[rr][b * 8 + t % 8]);
-      const float value =
-          __half2float(branches[out_row * (4 * Hidden) + b * Hidden + h]);
-      mixed = fmaf(sigmoid(gate), value, mixed);
+      const float gate = __half2float(gates[mix_row][b * 8 + t % 8]);
+      mixed = fmaf(sigmoid(gate), values[b], mixed);
     }
     out[out_row * Hidden + h] = __float2half_rn(div_full(mixed, 4.0f));
+  }
+}
+
+template <int Warps, int Hidden, int Rank>
+__global__ __launch_bounds__(32 * Warps) void hc_up_replicated_cta(
+    const half* lora, const half* packed, const half* branches, half* out,
+    int rows) {
+  __shared__ float sums[Warps][8][32];
+  __shared__ half gates[8][32];
+  hc_up_replicated_cta_body<Warps, Hidden, Rank, false>(
+      lora, packed, branches, out, rows, blockIdx.x, blockIdx.y, sums, gates,
+      nullptr, 0u);
+}
+
+// [0] (tile, row group) reductions published by the down CTAs, [1] finished
+// up CTAs. The last up CTA resets both, so every launch starts from zero.
+__device__ uint32_t replicated_down_up_counters[2];
+
+// hc_down_reduce_replicated_cta and hc_up_replicated_cta in one launch so the
+// up weight stream overlaps the down one. The first Tiles x groups x Splits
+// blocks run the down CTAs in the two-kernel order; the remaining blocks run
+// the up CTAs, which load their weights and branch values first and then wait
+// for every down reduction. Up blocks only wait on lower block indices, which
+// are dispatched first (as in CUTLASS serial split-K). Same arithmetic as the
+// two launches.
+template <int Warps, int Hidden, int Rank, int N, int K>
+__global__ __launch_bounds__(32 * Warps) void hc_down_up_replicated_cta(
+    const half* x, const half* packed_down, const half* packed_up,
+    float* partials, half* lora, half* injection, half* out, int rows) {
+  constexpr int Tiles = N / 32, UpTiles = Hidden / 8;
+  __shared__ float sums[Warps][8][32];
+  __shared__ half gates[8][32];
+  __shared__ uint32_t ticket;
+  const int groups = (rows + 7) / 8;
+  const int down_blocks = Tiles * groups * (K / 512);
+  const int block = blockIdx.x;
+  if (block < down_blocks) {
+    if (hc_down_reduce_replicated_cta_body<Warps, Rank, N, K>(
+            x, packed_down, partials, lora, injection, rows, block % Tiles,
+            block / Tiles % groups, block / (Tiles * groups), sums, ticket)) {
+      __threadfence();
+      __syncthreads();
+      if (threadIdx.x == 0) atomicAdd(replicated_down_up_counters, 1u);
+    }
+    return;
+  }
+  const int up = block - down_blocks;
+  hc_up_replicated_cta_body<Warps, Hidden, Rank, true>(
+      lora, packed_up, x, out, rows, up % UpTiles, up / UpTiles, sums, gates,
+      replicated_down_up_counters, static_cast<uint32_t>(Tiles * groups));
+  if (threadIdx.x == 0 && atomicAdd(replicated_down_up_counters + 1, 1u) ==
+                              static_cast<uint32_t>(UpTiles * groups - 1)) {
+    replicated_down_up_counters[0] = 0u;
+    replicated_down_up_counters[1] = 0u;
   }
 }
 

@@ -37,6 +37,9 @@ _QWEN4_HC_DIM = 2048
 _QWEN4_HC_RANK = 256
 _HC_GEOMETRIES = ((_HC_DIM, _HC_RANK), (_QWEN4_HC_DIM, _QWEN4_HC_RANK))
 _HC_RANK_BY_WIDTH = {dim * _HC_COUNT: rank for dim, rank in _HC_GEOMETRIES}
+_HC_PREFILL_DOWN_SHAPES = {
+    (rank + _HC_COUNT + 12, width) for width, rank in _HC_RANK_BY_WIDTH.items()
+}
 
 
 def _mtp_batch_runtime_contract(vllm_config=None) -> bool:
@@ -476,14 +479,16 @@ def _runtime_ok(
 
 def _fixed_order_down_ok(x: torch.Tensor, down_weight: torch.Tensor) -> bool:
     """Fixed two-segment down projection (chunk-size independent rows)."""
+    rank = _HC_RANK_BY_WIDTH.get(x.shape[-1])
     if not (
         x.ndim == 2
-        and x.shape[1] == _HC_HIDDEN
+        and rank is not None
         and x.dtype == torch.float16
         and x.is_contiguous()
         and down_weight.dtype == torch.float16
         and down_weight.is_contiguous()
-        and down_weight.shape in ((_HC_RANK + _HC_COUNT, _HC_HIDDEN), (336, _HC_HIDDEN))
+        and down_weight.shape
+        in ((rank + _HC_COUNT, x.shape[1]), (rank + _HC_COUNT + 12, x.shape[1]))
     ):
         return False
     from vllm import _custom_ops as ops
@@ -515,9 +520,9 @@ def _hc_down_silu_inject(
         from vllm import _custom_ops as ops
 
         m = x.shape[0]
-        lora = x.new_empty((m, _HC_RANK))
+        lora = x.new_empty((m, rank))
         injection = x.new_empty((m, _HC_COUNT))
-        partials = x.new_empty((2, m, _HC_RANK + _HC_COUNT), dtype=torch.float32)
+        partials = x.new_empty((2, m, rank + _HC_COUNT), dtype=torch.float32)
         ops.sm70_hc_down_sk2_silu_out(lora, injection, x, down_weight, partials)
         return lora, injection.contiguous()
     down_and_injection = torch.nn.functional.linear(x, down_weight)
@@ -528,7 +533,8 @@ def _hc_down_silu_inject(
 def _sm70_hc_prefill_down(
     x: torch.Tensor, down_weight: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    lora, injection = _hc_down_silu_inject(x, down_weight, True)
+    rank = _HC_RANK_BY_WIDTH[down_weight.shape[1]]
+    lora, injection = _hc_down_silu_inject(x, down_weight, True, rank)
     # The cuBLAS fallback returns a strided slice; the fake declares contiguous.
     return lora, injection.contiguous()
 
@@ -537,7 +543,7 @@ def _sm70_hc_prefill_down_fake(
     x: torch.Tensor, down_weight: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return (
-        x.new_empty((*x.shape[:-1], _HC_RANK)),
+        x.new_empty((*x.shape[:-1], _HC_RANK_BY_WIDTH[down_weight.shape[1]])),
         x.new_empty((*x.shape[:-1], _HC_COUNT)),
     )
 
@@ -562,7 +568,7 @@ def maybe_apply_sm70_hc_prefill_down(
     if (
         weight is None
         or weight.dtype != torch.float16
-        or weight.shape != (_HC_RANK + _HC_COUNT + 12, _HC_HIDDEN)
+        or weight.shape not in _HC_PREFILL_DOWN_SHAPES
         or type(down_layer.quant_method)
         not in (UnquantizedLinearMethod, Qwen38SM70FP16LinearMethod)
     ):
@@ -952,6 +958,9 @@ def enable_qwen38_sm70_fp16_fused_hc(
                 continue
             if combined and down is not None:
                 child._sm70_qwen38_fp16_fused_hc = True
+                down._sm70_hc_down_fixed_order = (
+                    config.kernel_config.sm70_hc_down_fixed_order
+                )
                 qwen4_count += 1
                 if not (concurrent_batch and _use_replicated_hc_batch()):
                     continue

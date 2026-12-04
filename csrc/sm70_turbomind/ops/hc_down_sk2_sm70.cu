@@ -35,23 +35,25 @@ __device__ __forceinline__ int smem_idx17(int row, int slot4) {
   return (row >> 2) * 17 + (row & 3) * 4 + swz;
 }
 
-// CTA_N=160
-// + fused inj CTA_M=256, CTA_N=4 -> exact 80 CTAs at M=2048 across 80 V100
-// SMs): Cuts HBM reads 2.5x vs cuBLAS 64x64 split-K=2 (180 MiB vs 448 MiB)!
-__global__ __launch_bounds__(640, 1) void hc_down_m128_n160_splitk2_kernel(
-    const half* __restrict__ x,          // [M, 10240]
-    const half* __restrict__ full_down,  // [>=324, 10240]
-    float* __restrict__ partial_f32,     // [2, >=M, 324], stride0 = ps0
+// The main CTAs cover half the rank each. Injection CTAs cover 256 rows
+// with the same sixteen warps for both model geometries.
+template <int kHidden, int kRank>
+__global__ __launch_bounds__(kRank * 2, 1) void hc_down_m128_splitk2_kernel(
+    const half* __restrict__ x,          // [M, kHidden]
+    const half* __restrict__ full_down,  // [>=kRank + 4, kHidden]
+    float* __restrict__ partial_f32,     // [2, M, kRank + 4]
     int M, int m_tiles, int inj_tiles, int64_t ps0) {
-  constexpr int kHidden = 10240;
-  constexpr int kHalfK = 5120;
+  constexpr int kHalfK = kHidden / 2;
   constexpr int kStepK = 32;
-  constexpr int kNumStages = kHalfK / kStepK;  // 160
+  constexpr int kNumStages = kHalfK / kStepK;
+  constexpr int kTileN = kRank / 2;
+  constexpr int kWarpsN = kTileN / 32;
+  constexpr int kPartialWidth = kRank + 4;
 
   union SharedHcDownSplitK {
     struct {
       uint4 s_A[2][32 * 17];
-      uint4 s_B[2][40 * 17];
+      uint4 s_B[2][(kTileN / 4) * 17];
     } main128;
     struct {
       uint4 s_A[2][64 * 17];
@@ -60,7 +62,7 @@ __global__ __launch_bounds__(640, 1) void hc_down_m128_n160_splitk2_kernel(
   };
   __shared__ __align__(16) SharedHcDownSplitK smem;
 
-  const int tx = threadIdx.x;  // 0..639
+  const int tx = threadIdx.x;
   const int lane = tx & 31;
   const int warp = tx >> 5;
   const int main_ctas = 4 * m_tiles;
@@ -68,14 +70,14 @@ __global__ __launch_bounds__(640, 1) void hc_down_m128_n160_splitk2_kernel(
   if (blockIdx.x < main_ctas) {
     const int k_split = blockIdx.x / (2 * m_tiles);
     const int rem = blockIdx.x % (2 * m_tiles);
-    const int n_blk = rem / m_tiles;  // 0..1 -> 160 cols each = 320 cols
+    const int n_blk = rem / m_tiles;
     const int m_blk = rem % m_tiles;
     const int m_start = m_blk * 128;
     const int m_count = min(128, M - m_start);
     const int k_base = k_split * kHalfK;
 
-    const int warp_m = warp / 5;  // 0..3 -> 32 rows each = 128 rows
-    const int warp_n = warp % 5;  // 0..4 -> 32 cols each = 160 cols
+    const int warp_m = warp / kWarpsN;  // 0..3 -> 32 rows each = 128 rows
+    const int warp_n = warp % kWarpsN;
 
     const int a_r = tx >> 2;
     const int a_s = tx & 3;
@@ -86,11 +88,11 @@ __global__ __launch_bounds__(640, 1) void hc_down_m128_n160_splitk2_kernel(
                a_s * 8)
             : nullptr;
 
-    const int b_r = tx >> 2;  // 0..159 (all 640 threads!)
-    const int b_s = tx & 3;   // 0..3
+    const int b_r = tx >> 2;
+    const int b_s = tx & 3;  // 0..3
     const int b_smem_idx = smem_idx17(b_r, b_s);
     const half* b_ptr = full_down +
-                        static_cast<size_t>(n_blk * 160 + b_r) * kHidden +
+                        static_cast<size_t>(n_blk * kTileN + b_r) * kHidden +
                         k_base + b_s * 8;
 
     {
@@ -168,7 +170,7 @@ __global__ __launch_bounds__(640, 1) void hc_down_m128_n160_splitk2_kernel(
     }
 
     float* dst_split = partial_f32 + static_cast<int64_t>(k_split) * ps0;
-    const int col_base = n_blk * 160 + warp_n * 32 + quad * 8;
+    const int col_base = n_blk * kTileN + warp_n * 32 + quad * 8;
     auto write_acc = [&](const float (&acc)[8], int row_base) {
 #pragma unroll
       for (int i = 0; i < 8; i += 2) {
@@ -176,8 +178,8 @@ __global__ __launch_bounds__(640, 1) void hc_down_m128_n160_splitk2_kernel(
         if (r < m_count) {
           const int c = col_base + ((((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
           *reinterpret_cast<float2*>(
-              dst_split + static_cast<int64_t>(m_start + r) * 324 + c) =
-              make_float2(acc[i], acc[i + 1]);
+              dst_split + static_cast<int64_t>(m_start + r) * kPartialWidth +
+              c) = make_float2(acc[i], acc[i + 1]);
         }
       }
     };
@@ -214,7 +216,7 @@ __global__ __launch_bounds__(640, 1) void hc_down_m128_n160_splitk2_kernel(
     const int b_s = tx & 3;
     const int b_smem_idx = (tx < 32) ? smem_idx17(b_r, b_s) : 0;
     const half* b_ptr =
-        (tx < 16) ? (full_down + static_cast<size_t>(320 + b_r) * kHidden +
+        (tx < 16) ? (full_down + static_cast<size_t>(kRank + b_r) * kHidden +
                      k_base + b_s * 8)
                   : nullptr;
 
@@ -304,8 +306,8 @@ __global__ __launch_bounds__(640, 1) void hc_down_m128_n160_splitk2_kernel(
               row_base + ((i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1));
           if (r < m_count) {
             *reinterpret_cast<float2*>(
-                dst_split + static_cast<int64_t>(m_start + r) * 324 + 320 + c) =
-                make_float2(acc[i], acc[i + 1]);
+                dst_split + static_cast<int64_t>(m_start + r) * kPartialWidth +
+                kRank + c) = make_float2(acc[i], acc[i + 1]);
           }
         }
       };
@@ -315,14 +317,17 @@ __global__ __launch_bounds__(640, 1) void hc_down_m128_n160_splitk2_kernel(
   }
 }
 
+template <int kRank>
 __global__ __launch_bounds__(192, 4) void hc_reduce2_silu_kernel(
     const float* __restrict__ partial_f32, int64_t ps0, half* __restrict__ lora,
     half* __restrict__ inj) {
+  constexpr int kPartialWidth = kRank + 4;
+  constexpr int kRankPairs = kRank / 2;
   const int m = blockIdx.x;
   const int tx = threadIdx.x;
-  const float* p0 = partial_f32 + static_cast<int64_t>(m) * 324;
-  const float* p1 = partial_f32 + ps0 + static_cast<int64_t>(m) * 324;
-  if (tx < 160) {
+  const float* p0 = partial_f32 + static_cast<int64_t>(m) * kPartialWidth;
+  const float* p1 = partial_f32 + ps0 + static_cast<int64_t>(m) * kPartialWidth;
+  if (tx < kRankPairs) {
     const float2 v0 = __ldg(reinterpret_cast<const float2*>(p0 + tx * 2));
     const float2 v1 = __ldg(reinterpret_cast<const float2*>(p1 + tx * 2));
     const half h0 = __float2half_rn(v0.x + v1.x);
@@ -331,41 +336,50 @@ __global__ __launch_bounds__(192, 4) void hc_reduce2_silu_kernel(
     const float x1 = __half2float(h1) * 0.25f;
     const half2 out2 =
         __floats2half2_rn(x0 / (1.0f + expf(-x0)), x1 / (1.0f + expf(-x1)));
-    *reinterpret_cast<half2*>(lora + static_cast<size_t>(m) * 320 + tx * 2) =
+    *reinterpret_cast<half2*>(lora + static_cast<size_t>(m) * kRank + tx * 2) =
         out2;
-  } else if (tx < 162) {
-    const int ic = (tx - 160) * 2;
-    const float2 v0 = __ldg(reinterpret_cast<const float2*>(p0 + 320 + ic));
-    const float2 v1 = __ldg(reinterpret_cast<const float2*>(p1 + 320 + ic));
+  } else if (tx < kRankPairs + 2) {
+    const int ic = (tx - kRankPairs) * 2;
+    const float2 v0 = __ldg(reinterpret_cast<const float2*>(p0 + kRank + ic));
+    const float2 v1 = __ldg(reinterpret_cast<const float2*>(p1 + kRank + ic));
     const half2 out2 = __floats2half2_rn(v0.x + v1.x, v0.y + v1.y);
     *reinterpret_cast<half2*>(inj + static_cast<size_t>(m) * 4 + ic) = out2;
   }
 }
-}  // namespace
-
-// lora: [M, 320] FP16 (SiLU applied), inj: [M, 4] FP16, x: [M, 10240] FP16,
-// full_down: [>=324, 10240] FP16, partial_f32: [2, M, 324] FP32 workspace.
-void sm70_hc_down_sk2_silu_out(torch::Tensor lora, torch::Tensor inj,
-                               torch::Tensor x, torch::Tensor full_down,
-                               torch::Tensor partial_f32) {
+template <int kHidden, int kRank>
+void launch_hc_down_sk2_silu(const torch::Tensor& lora,
+                             const torch::Tensor& inj, const torch::Tensor& x,
+                             const torch::Tensor& full_down,
+                             const torch::Tensor& partial_f32) {
   const c10::cuda::CUDAGuard guard(x.device());
   const int M = static_cast<int>(x.size(0));
   if (M == 0) return;
   C10_CUDA_CHECK(cudaFuncSetAttribute(
-      hc_down_m128_n160_splitk2_kernel,
+      hc_down_m128_splitk2_kernel<kHidden, kRank>,
       cudaFuncAttributePreferredSharedMemoryCarveout, 100));
   const int m_tiles = (M + 127) / 128;
   const int inj_tiles = (M + 255) / 256;
   const int grid = 4 * m_tiles + 2 * inj_tiles;
   const int64_t ps0 = partial_f32.stride(0);
   auto stream = at::cuda::getCurrentCUDAStream();
-  hc_down_m128_n160_splitk2_kernel<<<grid, 640, 0, stream>>>(
+  hc_down_m128_splitk2_kernel<kHidden, kRank><<<grid, kRank * 2, 0, stream>>>(
       reinterpret_cast<const half*>(x.data_ptr()),
       reinterpret_cast<const half*>(full_down.data_ptr()),
       partial_f32.data_ptr<float>(), M, m_tiles, inj_tiles, ps0);
-  hc_reduce2_silu_kernel<<<M, 192, 0, stream>>>(
-      partial_f32.data_ptr<float>(), ps0,
-      reinterpret_cast<half*>(lora.data_ptr()),
-      reinterpret_cast<half*>(inj.data_ptr()));
+  hc_reduce2_silu_kernel<kRank>
+      <<<M, 192, 0, stream>>>(partial_f32.data_ptr<float>(), ps0,
+                              reinterpret_cast<half*>(lora.data_ptr()),
+                              reinterpret_cast<half*>(inj.data_ptr()));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+}  // namespace
+
+void sm70_hc_down_sk2_silu_out(torch::Tensor lora, torch::Tensor inj,
+                               torch::Tensor x, torch::Tensor full_down,
+                               torch::Tensor partial_f32) {
+  if (x.size(1) == 8192) {
+    launch_hc_down_sk2_silu<8192, 256>(lora, inj, x, full_down, partial_f32);
+  } else {
+    launch_hc_down_sk2_silu<10240, 320>(lora, inj, x, full_down, partial_f32);
+  }
 }

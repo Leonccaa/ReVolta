@@ -31,15 +31,15 @@ def _silu(p):
     return (s / (1 + torch.exp(-s))).half()
 
 
-def _reference(x, w):
+def _reference(x, w, rank=320):
     """FP32 sum in two K segments, round to FP16, then 0.25 * SiLU."""
     half = x.shape[1] // 2
     part = [
-        x[:, s].float() @ w[:324, s].float().T
+        x[:, s].float() @ w[: rank + 4, s].float().T
         for s in (slice(0, half), slice(half, None))
     ]
     proj = (part[0] + part[1]).half()
-    return _silu(proj[:, :320]), proj[:, 320:324]
+    return _silu(proj[:, :rank]), proj[:, rank : rank + 4]
 
 
 @pytest.fixture
@@ -48,10 +48,11 @@ def env(monkeypatch):
     ctx = {"qsa_has_prefill": True}
 
     def op(lora, inj, x, w, partials):
-        assert partials.shape == (2, x.shape[0], 324)
+        rank = lora.shape[1]
+        assert partials.shape == (2, x.shape[0], rank + 4)
         assert partials.dtype == torch.float32
         calls.append(x.shape[0])
-        lo, ij = _reference(x, w)
+        lo, ij = _reference(x, w, rank)
         lora.copy_(lo)
         inj.copy_(ij)
 
@@ -133,6 +134,24 @@ def test_decode_batch_keeps_cublas(env, monkeypatch):
     proj = torch.nn.functional.linear(x, down.weight)
     torch.testing.assert_close(inj, proj[:, 320:324], rtol=0, atol=0)
     assert hc.maybe_apply_sm70_hc_prefill_down(_layers(flag=False)[0], x) is None
+
+
+def test_qwen4_prefill_down_keeps_rank_and_injection_layout(env):
+    down = nn.Module()
+    down.weight = (torch.randn(272, 8192) * 0.02).half()
+    down.quant_method = UnquantizedLinearMethod()
+    down._sm70_hc_down_fixed_order = True
+    x = (torch.randn(9, 8192) * 0.5).half()
+
+    lora, injection = hc.maybe_apply_sm70_hc_prefill_down(down, x)
+    assert env.calls == [9]
+    expected_lora, expected_injection = _reference(x, down.weight, rank=256)
+    torch.testing.assert_close(lora, expected_lora, rtol=0, atol=0)
+    torch.testing.assert_close(injection, expected_injection, rtol=0, atol=0)
+    with FakeTensorMode(allow_non_fake_inputs=True):
+        fake_lora, fake_injection = hc.maybe_apply_sm70_hc_prefill_down(down, x)
+    assert fake_lora.shape == lora.shape
+    assert fake_injection.stride() == injection.stride()
 
 
 def test_fallback_under_inductor_size_asserts(env, monkeypatch):

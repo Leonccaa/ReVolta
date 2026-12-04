@@ -117,6 +117,43 @@ def test_native_router_wide_dispatch(monkeypatch, rows, enabled):
     assert calls == [expected]
 
 
+@pytest.mark.parametrize(
+    "rows,enabled,expected",
+    [
+        (1, True, "native"),
+        (8, True, "native"),
+        (9, True, "native"),
+        (64, True, "native"),
+        (65, True, "generic"),
+        (16, False, "generic"),
+    ],
+)
+def test_native_e256_router_dispatch(monkeypatch, rows, enabled, expected):
+    monkeypatch.setattr(mod.envs, "VLLM_SM70_QWEN38_NATIVE_ROUTER_TOPK", enabled)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    monkeypatch.setattr(mod.current_platform, "is_device_capability", lambda _: True)
+    monkeypatch.setattr(mod, "_sm70_native_router_available", lambda: True)
+    calls = []
+
+    def native(weights, ids, source, logits):
+        assert weights.shape == ids.shape == source.shape == (rows, 8)
+        assert logits.shape == (rows, 256)
+        calls.append("native")
+
+    def generic(weights, ids, source, logits, renormalize):
+        calls.append("generic")
+        return weights, ids
+
+    monkeypatch.setattr(
+        torch.ops.vllm_sm70_router, "top8_e256_batch", native, raising=False
+    )
+    monkeypatch.setattr(mod, "dispatch_topk_softmax_func", lambda **_: generic)
+    mod.fused_topk(
+        torch.empty(rows, 2048), torch.empty(rows, 256, dtype=torch.float16), 8, True
+    )
+    assert calls == [expected]
+
+
 @pytest.mark.parametrize("rows", [5, 10])
 @pytest.mark.parametrize("select_top16", [False, True])
 def test_mtp_public_route_preserves_graph_weights_ids_and_source_rows(

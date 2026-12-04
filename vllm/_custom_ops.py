@@ -5623,3 +5623,92 @@ def sm70_router_top10_batch(
 
     import_module("vllm._sm70_router_C")
     torch.ops.vllm_sm70_router.top10_batch(weights, ids, source, logits)
+
+
+def _skinny_out_fake(*args, **kwargs) -> None:
+    return None
+
+
+if hasattr(torch.ops._C, "skinny_moe_qpn_w13_silu_sm70"):
+    register_fake("_C::skinny_moe_qpn_w13_silu_sm70")(_skinny_out_fake)
+
+if hasattr(torch.ops._C, "skinny_moe_qpn_w2_reduce_shared_sm70"):
+    register_fake("_C::skinny_moe_qpn_w2_reduce_shared_sm70")(_skinny_out_fake)
+
+
+def try_native_plan_skinny_routes_e256(
+    topk_ids: torch.Tensor,
+    num_experts: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    from vllm.model_executor.layers.fused_moe.router.fused_topk_router import (
+        _sm70_native_router_available,
+    )
+
+    num_slots = topk_ids.numel()
+    if not (
+        0 < num_experts <= 256
+        and 1 <= num_slots <= 512
+        and topk_ids.is_cuda
+        and current_platform.is_device_capability(70)
+        and _sm70_native_router_available()
+        and hasattr(torch.ops.vllm_sm70_router, "plan_skinny_routes_e256")
+    ):
+        return None
+    flat_ids = topk_ids.reshape(-1).to(torch.int32).contiguous()
+    perm = flat_ids.new_empty((num_slots,))
+    gids = flat_ids.new_empty((num_slots,))
+    goff = flat_ids.new_empty((num_slots + 1,))
+    torch.ops.vllm_sm70_router.plan_skinny_routes_e256(perm, gids, goff, flat_ids)
+    return perm, gids, goff
+
+
+def try_native_skinny_weighted_reduce(
+    output: torch.Tensor,
+    y2: torch.Tensor,
+    topk_weights: torch.Tensor,
+) -> bool:
+    from vllm.model_executor.layers.fused_moe.router.fused_topk_router import (
+        _sm70_native_router_available,
+    )
+
+    if not (
+        output.is_contiguous()
+        and output.data_ptr() % 16 == 0
+        and topk_weights.dtype == torch.float32
+        and topk_weights.is_contiguous()
+        and _sm70_native_router_available()
+        and hasattr(torch.ops.vllm_sm70_router, "skinny_weighted_reduce")
+    ):
+        return False
+    torch.ops.vllm_sm70_router.skinny_weighted_reduce(output, y2, topk_weights)
+    return True
+
+
+def try_native_router_top8_e256(
+    topk_weights: torch.Tensor,
+    topk_ids: torch.Tensor,
+    token_expert_indices: torch.Tensor,
+    gating_output: torch.Tensor,
+) -> bool:
+    from vllm.model_executor.layers.fused_moe.router.fused_topk_router import (
+        _sm70_native_router_available,
+    )
+
+    num_tokens = gating_output.shape[0]
+    if not (
+        gating_output.shape == (num_tokens, 256)
+        and topk_ids.shape == (num_tokens, 8)
+        and 1 <= num_tokens <= 64
+        and gating_output.dtype == torch.float16
+        and gating_output.is_cuda
+        and gating_output.is_contiguous()
+        and topk_ids.dtype == torch.int32
+        and current_platform.is_device_capability(70)
+        and _sm70_native_router_available()
+        and hasattr(torch.ops.vllm_sm70_router, "top8_e256_batch")
+    ):
+        return False
+    torch.ops.vllm_sm70_router.top8_e256_batch(
+        topk_weights, topk_ids, token_expert_indices, gating_output
+    )
+    return True

@@ -17,6 +17,7 @@ from vllm.model_executor.layers.fused_moe.experts.skinny_sm70_moe import (
     nvfp4_skinny_scale_reason,
     qpn_prepack,
     rebase_e8m0_for_fp16,
+    use_qwen4_skinny_decode,
 )
 from vllm.model_executor.layers.fused_moe.oracle.mxfp4 import (
     Mxfp4MoeBackend,
@@ -220,6 +221,73 @@ def test_grouped_launch_uses_actual_alignment(k):
 def test_grouped_launch_rejects_unsupported_alignment(k):
     with pytest.raises(ValueError):
         grouped_splitk(k, 16)
+
+
+@pytest.mark.parametrize(
+    "rows,splitk", [(1, 16), (4, 16), (5, 16), (10, 8), (15, 16), (16, 16)]
+)
+def test_qwen4_skinny_decode_runs_the_native_stages(monkeypatch, rows, splitk):
+    from vllm import _custom_ops as ops
+
+    experts = Nvfp4SkinnySm70Experts.__new__(Nvfp4SkinnySm70Experts)
+    experts.quant_config = SimpleNamespace(gemm1_clamp_limit=None)
+    experts._scale_mode = 0
+    experts._scale_caches = _ScaleCaches(
+        g1=[],
+        g2=[],
+        g1_t=torch.empty(0),
+        g2_t=torch.empty(0),
+        w1_scales_u8=torch.empty(0),
+        w2_scales_u8=torch.empty(0),
+    )
+    perm = torch.empty(rows * 8, dtype=torch.int32)
+    gids = torch.empty_like(perm)
+    goff = torch.empty(rows * 8 + 1, dtype=torch.int32)
+    calls = []
+
+    def plan(topk_ids, num_experts):
+        assert topk_ids.shape == (rows, 8) and num_experts == 256
+        calls.append("plan")
+        return perm, gids, goff
+
+    def w13(*args):
+        assert args[4:7] == (perm, gids, goff)
+        assert args[7] == 8 and args[8].shape == (rows * 8, 128)
+        assert args[9:] == (rows, splitk, 0)
+        calls.append("w13")
+
+    def w2(*args):
+        assert args[0].shape == (rows * 8, 128)
+        assert args[9:] == (True, rows, 1, 1, 0)
+        calls.append("w2")
+
+    def reduce(output, y2, weights):
+        assert y2.shape == (rows, 8, 2048)
+        calls.append("reduce")
+        return True
+
+    monkeypatch.setattr(current_platform, "is_device_capability", lambda _: True)
+    monkeypatch.setattr(ops, "try_native_plan_skinny_routes_e256", plan)
+    monkeypatch.setattr(ops, "try_native_skinny_weighted_reduce", reduce)
+    monkeypatch.setattr(
+        torch.ops._C, "skinny_moe_qpn_w13_silu_sm70", w13, raising=False
+    )
+    monkeypatch.setattr(torch.ops._C, "skinny_moe_qpn_sm70", w2, raising=False)
+
+    x = torch.empty(rows, 2048, dtype=torch.float16)
+    experts._apply_grouped(
+        torch.empty_like(x),
+        x,
+        torch.empty(256, 256, 1024, dtype=torch.uint8, device="meta"),
+        torch.empty(256, 2048, 64, dtype=torch.uint8, device="meta"),
+        torch.empty(rows, 8),
+        torch.empty(rows, 8, dtype=torch.int32),
+        MoEActivation.SILU,
+        None,
+        False,
+    )
+    assert calls == ["plan", "w13", "w2", "reduce"]
+    assert not use_qwen4_skinny_decode(rows, 2560, 160, 512, 10)
 
 
 @pytest.mark.parametrize("scale_mode", [0, 1])

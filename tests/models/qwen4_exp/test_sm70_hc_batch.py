@@ -20,6 +20,7 @@ from vllm.models.qwen4_exp.nvidia.hyperconnection import (
     HyperConnectionConfig,
 )
 from vllm.models.qwen4_exp.nvidia.ops.hc import hc_gate_mix, hc_silu
+from vllm.v1.worker.workspace import WorkspaceManager
 
 
 @pytest.fixture(autouse=True)
@@ -258,21 +259,28 @@ def replicated_hc_runtime(monkeypatch):
         ),
     )
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    ctx = SimpleNamespace(is_uniform_decode=True)
+    monkeypatch.setattr(hc, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(hc, "get_forward_context", lambda: ctx)
+    return ctx
 
 
 @pytest.mark.parametrize("dim,rank", [(2560, 320), (2048, 256)])
-@pytest.mark.parametrize("rows", [1, 2, 16, 17, 20, 32, 64])
+@pytest.mark.parametrize("rows", [1, 2, 16, 17, 20, 24, 32, 48, 64, 65])
 def test_replicated_hc_admission_and_fake(rows, dim, rank, replicated_hc_runtime):
     x = torch.empty((rows, 4 * dim), device="meta", dtype=torch.float16)
     down = x.new_empty((rank // 32 + 1, dim // 4, 2, 32, 8))
     up = x.new_empty((dim // 8, rank // 16, 2, 4, 8, 8))
-    assert hc._replicated_runtime_ok(x, down, up, True) == (rows in (2, 16, 20))
+    expected = rows in (2, 16, 20) or (dim == 2048 and 17 <= rows <= 64)
+    assert hc._replicated_runtime_ok(x, down, up, True) == expected
     assert not hc._replicated_runtime_ok(x, down, up, False)
     assert not hc._replicated_runtime_ok(x, down[:3], up, True)
     fake = torch.ops.vllm.qwen38_sm70_fp16_fused_hc(x, x, x, down, up, True)
     assert tuple(t.shape for t in fake) == ((rows, dim), (rows, 4))
     mixer = torch.ops.vllm.qwen38_sm70_fp16_fused_hc_no_combine(x, x, x, down, up)
     assert mixer.shape == (rows, dim)
+    replicated_hc_runtime.is_uniform_decode = False
+    assert hc._replicated_runtime_ok(x, down, up, True) == (rows in (2, 16, 20))
 
 
 @pytest.mark.skipif(
@@ -281,10 +289,20 @@ def test_replicated_hc_admission_and_fake(rows, dim, rank, replicated_hc_runtime
     "operators register for CUDA only",
 )
 @pytest.mark.parametrize(
-    "method,opt_in", [("mtp", False), ("mtp", True), ("dflash", True)]
+    "method,opt_in,rows",
+    [
+        ("mtp", False, 4),
+        ("mtp", True, 4),
+        ("dflash", True, 8),
+        ("mtp", True, 17),
+        ("mtp", True, 24),
+        ("mtp", True, 32),
+        ("dflash", True, 48),
+        ("mtp", True, 64),
+    ],
 )
 def test_qwen4_replicated_hc_loader_and_dispatch(
-    config, monkeypatch, replicated_hc_runtime, method, opt_in
+    config, monkeypatch, replicated_hc_runtime, method, opt_in, rows
 ):
     config.speculative_config = SimpleNamespace(method=method)
     group = SimpleNamespace(
@@ -301,6 +319,13 @@ def test_qwen4_replicated_hc_loader_and_dispatch(
     monkeypatch.setenv("VLLM_SM70_QWEN4_EXP_ONLINE_QPN8", "0")
     monkeypatch.setattr(ops, "supports_sm70_qwen38_hc_batch", lambda: True)
     monkeypatch.setattr(ops, "supports_sm70_qwen38_hc_replicated", lambda: True)
+    workspace = WorkspaceManager(torch.device("cpu"))
+    monkeypatch.setattr(hc, "current_workspace_manager", lambda: workspace)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.ops.vllm, "qwen4_exp_hc_silu", lambda p, _: p)
+    monkeypatch.setattr(
+        torch.ops.vllm, "qwen4_exp_hc_gate_mix", lambda x, g, n: x[:, : x.shape[1] // n]
+    )
     calls = []
 
     def run(x, down, up, partials, lora, block, injection):
@@ -308,6 +333,10 @@ def test_qwen4_replicated_hc_loader_and_dispatch(
         calls.append((down, up))
         assert (partials.shape, partials.dtype) == ((16, m, 288), torch.float32)
         assert lora.shape == (m, 256)
+        if m > 16:
+            assert partials.untyped_storage().data_ptr() == (
+                lora.untyped_storage().data_ptr()
+            )
         block.fill_(1)
         injection.fill_(2)
 
@@ -315,10 +344,10 @@ def test_qwen4_replicated_hc_loader_and_dispatch(
     config_hc = HyperConnectionConfig(
         hidden_size=2048, hc_lowrank=256, params_dtype=torch.half
     )
-    rows = 4 if method == "mtp" else 8
     for combined in (True, False):
         module = GatedResidual(config_hc, use_combine=combined)
         hc.enable_qwen38_sm70_fp16_fused_hc(module, torch.float16, config)
+        workspace.lock()
         down = (
             module.input_mix_weight_down_block_inject
             if combined

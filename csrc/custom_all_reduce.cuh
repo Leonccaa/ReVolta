@@ -1017,9 +1017,13 @@ __global__ void __launch_bounds__(1024, 1)
 constexpr int kSm70PushHcHidden = 2048;
 constexpr int kSm70PushHcStreams = 4;
 constexpr int kSm70PushHcThreads = 2 * kSm70Tp4PushAllreduceThreads;
-constexpr int kSm70PushHcMaxRows = 16;
+constexpr int kSm70PushHcMaxRows = 64;
+constexpr int kSm70PushHcRowsPerLaunch = 40;
 static_assert(kSm70PushHcThreads * 8 == kSm70PushHcHidden);
-static_assert(2 * kSm70PushHcMaxRows <= kSm70Tp4PushAllreduceBlocks);
+static_assert(2 * kSm70PushHcRowsPerLaunch <= kSm70Tp4PushAllreduceBlocks);
+static_assert(kSm70PushHcRowsPerLaunch *
+                  kSm70Tp4PushAllreduceQwen4_35BRowBytes <=
+              kSm70Tp4PushAllreduceMaxBytes);
 
 template <int ngpus>
 __global__ void __launch_bounds__(kSm70PushHcThreads, 1)

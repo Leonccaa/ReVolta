@@ -838,7 +838,7 @@ void sm70_push_allreduce_hc_combine_norm(
   TORCH_CHECK(inp_a.dim() == 2 && rows >= 1 &&
                   rows <= vllm::kSm70PushHcMaxRows &&
                   inp_a.size(1) == vllm::kSm70PushHcHidden,
-              "Push all-reduce HC combine requires a [1..16, 2048] input");
+              "Push all-reduce HC combine requires a [1..64, 2048] input");
   const int64_t width = vllm::kSm70PushHcStreams * vllm::kSm70PushHcHidden;
   TORCH_CHECK(residual.sizes() == at::IntArrayRef({rows, width}) &&
                   hidden_out.sizes() == residual.sizes() &&
@@ -854,17 +854,29 @@ void sm70_push_allreduce_hc_combine_norm(
                 "Push all-reduce HC combine partials differ in shape");
     b = reinterpret_cast<const half*>(inp_b->data_ptr());
   }
-  vllm::sm70_push_allreduce_hc_combine_norm<
-      vllm::kSm70Tp4PushAllreduceWorldSize>
-      <<<rows, vllm::kSm70PushHcThreads, 0, stream>>>(
-          fa->sm70_tp4_push_buffers_,
-          reinterpret_cast<const half*>(inp_a.data_ptr()), b,
-          reinterpret_cast<const half*>(residual.data_ptr()),
-          reinterpret_cast<const half*>(injection.data_ptr()),
-          reinterpret_cast<const half*>(weight.data_ptr()),
-          weight.numel() == width ? 1 : 0, static_cast<float>(eps),
-          reinterpret_cast<half*>(hidden_out.data_ptr()),
-          reinterpret_cast<half*>(norm_out.data_ptr()), fa->rank_);
+  // Each launch advances the existing mailbox epochs for its local rows.
+  // Only the tensor pointers advance between launches, not the mailbox slots.
+  for (int64_t row = 0; row < rows; row += vllm::kSm70PushHcRowsPerLaunch) {
+    const int64_t count =
+        std::min<int64_t>(rows - row, vllm::kSm70PushHcRowsPerLaunch);
+    const int64_t block_offset = row * vllm::kSm70PushHcHidden;
+    const int64_t residual_offset = row * width;
+    vllm::sm70_push_allreduce_hc_combine_norm<
+        vllm::kSm70Tp4PushAllreduceWorldSize>
+        <<<count, vllm::kSm70PushHcThreads, 0, stream>>>(
+            fa->sm70_tp4_push_buffers_,
+            reinterpret_cast<const half*>(inp_a.data_ptr()) + block_offset,
+            b == nullptr ? nullptr : b + block_offset,
+            reinterpret_cast<const half*>(residual.data_ptr()) +
+                residual_offset,
+            reinterpret_cast<const half*>(injection.data_ptr()) +
+                row * vllm::kSm70PushHcStreams,
+            reinterpret_cast<const half*>(weight.data_ptr()),
+            weight.numel() == width ? 1 : 0, static_cast<float>(eps),
+            reinterpret_cast<half*>(hidden_out.data_ptr()) + residual_offset,
+            reinterpret_cast<half*>(norm_out.data_ptr()) + residual_offset,
+            fa->rank_);
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 #endif
 }
@@ -972,8 +984,11 @@ static void launch_sm70_hc_replicated(const torch::Tensor& input,
           partials.sizes() == at::IntArrayRef({Splits, m, N}),
       "Invalid replicated batch HC geometry");
   const auto stream = c10::cuda::getCurrentCUDAStream().stream();
-  // Rows <= 20 gives at most three row groups of tile counters.
-  static_assert((N / 32) * 3 <= 64, "replicated HC tile counters");
+  constexpr int MaxRows =
+      Hidden == 2048 ? vllm::qwen38_hc_batch::kReplicatedQwen4MaxRows : 20;
+  static_assert((N / 32) * ((MaxRows + 7) / 8) <=
+                    vllm::qwen38_hc_batch::kReplicatedTileCounters,
+                "replicated HC tile counters");
   if constexpr (Hidden == 2048) {
     // Eight warps split K inside each CTA: four K16 groups per warp for down
     // and two for up, instead of one warp walking the whole split serially.
@@ -1018,11 +1033,14 @@ void sm70_qwen38_hc_replicated(torch::Tensor input, torch::Tensor packed_down,
 #else
   TORCH_CHECK(input.is_cuda(), "Replicated batch HC requires CUDA");
   const at::cuda::OptionalCUDAGuard guard(device_of(input));
-  TORCH_CHECK(vllm::custom_allreduce_current_device_is_sm70() &&
-                  input.dim() == 2 && input.size(0) >= 2 &&
-                  input.size(0) <= 20 &&
-                  (input.size(1) == 10240 || input.size(1) == 8192),
-              "Replicated batch HC requires SM70 [2..20, 10240 or 8192] input");
+  TORCH_CHECK(
+      vllm::custom_allreduce_current_device_is_sm70() && input.dim() == 2 &&
+          input.size(0) >= 2 &&
+          ((input.size(1) == 10240 && input.size(0) <= 20) ||
+           (input.size(1) == 8192 &&
+            input.size(0) <= vllm::qwen38_hc_batch::kReplicatedQwen4MaxRows)),
+      "Replicated batch HC requires SM70 [2..20, 10240] or "
+      "[2..64, 8192] input");
   for (const auto& tensor :
        {input, packed_down, packed_up, lora, output, injection})
     TORCH_CHECK(tensor.is_cuda() && tensor.device() == input.device() &&

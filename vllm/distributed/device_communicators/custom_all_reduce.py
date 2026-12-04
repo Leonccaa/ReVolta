@@ -944,7 +944,7 @@ class CustomAllreduce:
             and torch.cuda.is_current_stream_capturing()
             and partial.dtype == torch.float16
             and partial.ndim == 2
-            and 1 <= rows <= 16
+            and 1 <= rows <= 64
             and partial.shape[1] == 2048
             and residual.shape == (rows, 4 * 2048)
             and residual.dtype == torch.float16

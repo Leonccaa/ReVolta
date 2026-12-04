@@ -216,7 +216,9 @@ __global__ void down_local_packet(const float* partials, half* output, int rank,
 
 // Tile arrival counters for hc_down_reduce_replicated. The last split CTA of
 // a tile resets its counter, so every launch starts from zero.
-__device__ uint32_t replicated_tile_counters[64];
+constexpr int kReplicatedQwen4MaxRows = 64;
+constexpr int kReplicatedTileCounters = 72;
+__device__ uint32_t replicated_tile_counters[kReplicatedTileCounters];
 
 // Split-K down partials whose last arriving split CTA per (tile, row group)
 // reduces that tile: FP32 sum in split order, Half boundary, then SiLU for

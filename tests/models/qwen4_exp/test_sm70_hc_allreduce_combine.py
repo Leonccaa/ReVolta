@@ -46,7 +46,12 @@ def _communicator(monkeypatch, capturing=True):
         (1, 2048, True, False, True),
         (4, 2048, True, False, True),
         (16, 2048, True, True, True),
-        (17, 2048, True, False, False),
+        (17, 2048, True, False, True),
+        (24, 2048, True, True, True),
+        (32, 2048, True, False, True),
+        (48, 2048, True, True, True),
+        (64, 2048, True, False, True),
+        (65, 2048, True, False, False),
         (4, 2560, True, False, False),
         (4, 2048, False, False, False),
     ],
@@ -221,13 +226,23 @@ def _tp4_worker(rank: int, rendezvous: str) -> None:
         torch.accelerator.synchronize()
         eps = 1e-6
         fixtures = {}
-        for rows, dual in ((1, False), (4, False), (9, True), (16, True)):
+        for rows, dual in (
+            (1, False),
+            (4, False),
+            (9, True),
+            (16, True),
+            (17, False),
+            (24, True),
+            (32, False),
+            (48, True),
+            (64, True),
+        ):
             partial = torch.zeros((rows, 2048), dtype=torch.float16, device="cuda")
             second = torch.zeros_like(partial) if dual else None
             residual = torch.zeros((rows, 8192), dtype=torch.float16, device="cuda")
             injection = torch.zeros((rows, 4), dtype=torch.float16, device="cuda")
             weight = torch.zeros(8192, dtype=torch.float16, device="cuda")
-            plain = torch.zeros_like(partial)
+            plain = torch.zeros_like(partial[:16])
             graph = torch.cuda.CUDAGraph()
             with ca.capture(), torch.cuda.graph(graph):
                 before = ca.custom_all_reduce(plain)
@@ -242,7 +257,7 @@ def _tp4_worker(rank: int, rendezvous: str) -> None:
                 graph,
             )
         # Shrink and growth between generations reuse the shared epoch words.
-        for step, rows in enumerate((4, 16, 1, 9, 16, 4, 1)):
+        for step, rows in enumerate((4, 16, 64, 1, 17, 48, 24, 9, 32, 64, 16, 4, 1)):
             inputs, outputs, graph = fixtures[rows]
             partial, second, residual, injection, weight, plain = inputs
             gen = torch.Generator(device="cuda").manual_seed(1000 * step + rank)

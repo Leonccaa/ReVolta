@@ -20,6 +20,7 @@ from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMetho
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.v1.worker.workspace import current_workspace_manager
 
 from .sm70_fp16_gemv import (
     Qwen38SM70FP16LinearMethod,
@@ -35,6 +36,7 @@ _HC_RANK = 320
 _HC_HIDDEN = _HC_COUNT * _HC_DIM
 _QWEN4_HC_DIM = 2048
 _QWEN4_HC_RANK = 256
+_QWEN4_HC_MAX_ROWS = 64
 _HC_GEOMETRIES = ((_HC_DIM, _HC_RANK), (_QWEN4_HC_DIM, _QWEN4_HC_RANK))
 _HC_RANK_BY_WIDTH = {dim * _HC_COUNT: rank for dim, rank in _HC_GEOMETRIES}
 _HC_PREFILL_DOWN_SHAPES = {
@@ -202,9 +204,18 @@ def _replicated_runtime_ok(x, down, up, concurrent_batch):
         and not envs.VLLM_BATCH_INVARIANT
         and not torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
         and not torch.backends.cuda.matmul.allow_fp16_accumulation
-        and (2 <= rows <= 16 or rows == 20)
-        and rank is not None
         and x.is_cuda
+        and (
+            2 <= rows <= 16
+            or rows == 20
+            or (
+                width == _QWEN4_HC_DIM * _HC_COUNT
+                and 17 <= rows <= _QWEN4_HC_MAX_ROWS
+                and is_forward_context_available()
+                and get_forward_context().is_uniform_decode
+            )
+        )
+        and rank is not None
         and x.dtype == torch.float16
         and x.is_contiguous()
         and x.data_ptr() % 16 == 0
@@ -614,6 +625,17 @@ def maybe_apply_sm70_hc_prefill_down(
     return torch.ops.vllm.sm70_hc_prefill_down(x, weight)
 
 
+def _qwen4_replicated_hc_workspace(rows: int) -> list[torch.Tensor]:
+    # The down and up kernels run consecutively on the current stream.
+    return current_workspace_manager().get_simultaneous(
+        (
+            (_QWEN4_HC_DIM * _HC_COUNT // 512, rows, _QWEN4_HC_RANK + 32),
+            torch.float32,
+        ),
+        ((rows, _QWEN4_HC_RANK), torch.float16),
+    )
+
+
 def _apply_replicated_hc_batch(
     x: torch.Tensor,
     packed_down: torch.Tensor | None,
@@ -628,10 +650,13 @@ def _apply_replicated_hc_batch(
         return None
     m, width = x.shape
     rank = _HC_RANK_BY_WIDTH[width]
-    partials = x.new_empty((width // 512, m, rank + 32), dtype=torch.float32)
-    lora, block, injection = (
-        x.new_empty((m, n)) for n in (rank, width // _HC_COUNT, _HC_COUNT)
-    )
+    if width == _QWEN4_HC_DIM * _HC_COUNT and m > 16:
+        partials, lora = _qwen4_replicated_hc_workspace(m)
+    else:
+        partials = x.new_empty((width // 512, m, rank + 32), dtype=torch.float32)
+        lora = x.new_empty((m, rank))
+    block = x.new_empty((m, width // _HC_COUNT))
+    injection = x.new_empty((m, _HC_COUNT))
     ops.sm70_qwen38_hc_replicated(
         x, packed_down, packed_up, partials, lora, block, injection
     )
@@ -971,6 +996,7 @@ def enable_qwen38_sm70_fp16_fused_hc(
         and (not mtp_batch or (envs.VLLM_SM70_MTP_HC_BATCH and fp32_partials))
     )
     qwen4_count = 0
+    qwen4_batch = False
     for child in module.modules():
         dim = getattr(child, "hidden_size", None)
         rank = getattr(child, "lora_rank", None)
@@ -1023,6 +1049,7 @@ def enable_qwen38_sm70_fp16_fused_hc(
                 qwen4_count += 1
             else:
                 continue
+            qwen4_batch = True
         else:
             if not combined or down is None:
                 continue
@@ -1050,6 +1077,9 @@ def enable_qwen38_sm70_fp16_fused_hc(
                 raise RuntimeError("Batched HC requires checkpoint-FP16 linears")
             layer._sm70_qwen38_hc_batch_role = role
             layer._sm70_qwen38_hc_batch_concurrent = concurrent_batch
+
+    if qwen4_batch:
+        _qwen4_replicated_hc_workspace(_QWEN4_HC_MAX_ROWS)
 
     if enabled_count:
         logger.info_once(

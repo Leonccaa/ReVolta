@@ -161,7 +161,14 @@ def test_qwen4_prefill_down_keeps_rank_and_injection_layout(env):
 
 @pytest.mark.parametrize(
     ("rows", "has_prefill", "enabled"),
-    [(1536, True, True), (1535, True, True), (1536, False, True), (1536, True, False)],
+    [
+        (64, True, True),
+        (64, False, True),
+        (1536, True, True),
+        (1535, True, True),
+        (1536, False, True),
+        (1536, True, False),
+    ],
 )
 def test_qwen4_prefill_project_selects_large_batch_up_gate(
     env, monkeypatch, rows, has_prefill, enabled

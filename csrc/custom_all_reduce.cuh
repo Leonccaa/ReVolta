@@ -139,22 +139,33 @@ constexpr size_t kSm70Qwen38HcUpFusedPacketOffset =
     kSm70Qwen38HcUpFusedEpochOffset +
     kSm70Qwen38HcUpFusedBlocks * sizeof(uint32_t);
 constexpr size_t kSm70Qwen38HcBatchCounterBytes = 256;
+// The down and fused up/output channels of the FP32 concurrent chain hold
+// 64 rows. The four-launch output channel (MTP M5/M10 only) keeps 16.
+constexpr int kSm70Qwen38HcBatchMaxRows = 64;
+constexpr int kSm70Qwen38HcBatchOutputRows = 16;
 constexpr size_t kSm70Qwen38HcBatchDownOffset =
     kSm70Qwen38HcUpFusedPacketOffset +
     kSm70Tp4PushAllreduceEpochs * 4 * 640 * sizeof(uint32_t);
 // Separate channels preserve half bits and isolate batch HC from M1/MoE.
 constexpr size_t kSm70Qwen38HcBatchOutputOffset =
     kSm70Qwen38HcBatchDownOffset + kSm70Qwen38HcBatchCounterBytes +
-    kSm70Tp4PushAllreduceEpochs * 4 * 16 * 88 * sizeof(uint32_t);
+    kSm70Tp4PushAllreduceEpochs * 4 * kSm70Qwen38HcBatchMaxRows * 88 *
+        sizeof(uint32_t);
 // Fused up/output has tile-major packets and an independent epoch per block.
-constexpr int kSm70Qwen38HcBatchFusedBlocks = 160;
+constexpr int kSm70Qwen38HcBatchFusedBlocks =
+    80 * (kSm70Qwen38HcBatchMaxRows / 8);
 constexpr size_t kSm70Qwen38HcBatchFusedOffset =
     kSm70Qwen38HcBatchOutputOffset + kSm70Qwen38HcBatchCounterBytes +
-    kSm70Tp4PushAllreduceEpochs * 4 * 16 * 640 * sizeof(uint32_t);
+    kSm70Tp4PushAllreduceEpochs * 4 * kSm70Qwen38HcBatchOutputRows * 640 *
+        sizeof(uint32_t);
 constexpr size_t kSm70Tp4PushAllreduceAndHcBytes =
     kSm70Qwen38HcBatchFusedOffset +
     kSm70Qwen38HcBatchFusedBlocks * sizeof(uint32_t) +
-    kSm70Tp4PushAllreduceEpochs * 4 * 16 * 640 * sizeof(uint32_t);
+    kSm70Tp4PushAllreduceEpochs * 4 * kSm70Qwen38HcBatchMaxRows * 640 *
+        sizeof(uint32_t);
+// down_gather_coalesced uses one epoch counter per 128-value CTA.
+static_assert((kSm70Qwen38HcBatchMaxRows * 88 + 127) / 128 <=
+              kSm70Qwen38HcBatchCounterBytes / sizeof(uint32_t));
 constexpr int kSm70Tp4GatherTileBytes = 4096;
 constexpr int kSm70Tp4GatherTiles = 80;
 struct alignas(16) Sm70Tp4GatherMailbox {

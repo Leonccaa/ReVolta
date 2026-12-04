@@ -201,8 +201,14 @@ def test_hc_loader_tags_only_when_admitted(config, monkeypatch, enabled):
         layer = torch.nn.Module()
         layer.quant_method = UnquantizedLinearMethod()
         module.add_module(name, layer)
+    workspace = WorkspaceManager(torch.device("cpu"))
+    monkeypatch.setattr(hc, "current_workspace_manager", lambda: workspace)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
     hc.enable_qwen38_sm70_fp16_fused_hc(module, torch.float16, config)
     assert module._sm70_qwen38_fp16_fused_hc
+    # The 64-row batch HC workspace is reserved at load time.
+    reserved = workspace._workspace_size_bytes(workspace._current_workspaces[0])
+    assert reserved == (614400 if enabled else 0)
     for role, layer in zip(("down", "up"), module.children()):
         assert hasattr(layer, "_sm70_qwen38_hc_batch_role") == enabled
         if enabled:
@@ -466,7 +472,8 @@ def test_hc_fusion_never_bypasses_adapter_or_quantized_forward(monkeypatch):
     assert len(calls) == 1
 
 
-def test_admitted_hc_selects_fused_native_output(monkeypatch):
+@pytest.mark.parametrize("rows", [2, 16, 17, 24, 32, 40, 41, 48, 64])
+def test_admitted_hc_selects_fused_native_output(monkeypatch, rows):
     from vllm.distributed import parallel_state
 
     calls = []
@@ -482,7 +489,10 @@ def test_admitted_hc_selects_fused_native_output(monkeypatch):
             device_communicator=SimpleNamespace(ca_comm=communicator)
         ),
     )
-    x = torch.empty(2, 10240, dtype=torch.float16)
+    workspace = WorkspaceManager(torch.device("cpu"))
+    monkeypatch.setattr(hc, "current_workspace_manager", lambda: workspace)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    x = torch.empty(rows, 10240, dtype=torch.float16)
     block, injection = hc._qwen38_sm70_fp16_fused_hc(
         x, x, x, x, x, concurrent_batch=True
     )
@@ -492,8 +502,43 @@ def test_admitted_hc_selects_fused_native_output(monkeypatch):
         "full_unroll": False,
         "fused_chain": True,
     }
+    partials, lora, local = calls[0][0][3:6]
+    assert (partials.shape, partials.dtype) == ((20, rows, 96), torch.float32)
+    assert lora.shape == (rows, 320) and local.shape == (rows, 640)
+    # Rows above 16 take the load-time workspace, not a fresh allocation.
+    shared = {t.untyped_storage().data_ptr() for t in (partials, lora, local)}
+    assert (len(shared) == 1) == (rows > 16)
     assert calls[0][0][6] is block and calls[0][0][7] is injection
-    assert block.shape == (2, 2560) and injection.shape == (2, 4)
+    assert block.shape == (rows, 2560) and injection.shape == (rows, 4)
+
+
+@pytest.mark.parametrize("rows", [1, 2, 16, 17, 24, 32, 40, 41, 48, 64, 65])
+def test_flash_next_batch_hc_admits_wide_uniform_decode(rows, replicated_hc_runtime):
+    x = torch.empty((rows, 10240), device="meta", dtype=torch.float16)
+    down = x.new_empty((3, 640, 2, 32, 8))
+    up = x.new_empty((80, 20, 2, 4, 8, 8))
+    assert hc._batch_runtime_ok(x, down, up, True) == (2 <= rows <= 64)
+    # Mixed prefill batches above 16 rows keep the dense projections.
+    replicated_hc_runtime.is_uniform_decode = False
+    assert hc._batch_runtime_ok(x, down, up, True) == (2 <= rows <= 16)
+    # The replicated packs keep their Flash-Next limits.
+    assert not hc._replicated_runtime_ok(x, down, up, True)
+
+
+@pytest.mark.parametrize("rows", [1, 2, 16, 17, 32, 41, 64, 65])
+def test_flash_next_batch_hc_communicator_rows(monkeypatch, rows):
+    from vllm.distributed.device_communicators import custom_all_reduce as car
+
+    ca = car.CustomAllreduce.__new__(car.CustomAllreduce)
+    ca.disabled = False
+    ca.world_size = 4
+    ca.fully_connected = True
+    ca.sm70_tp4_push_buffer_ptrs = [0, 0, 0, 0]
+    ca._ptr = 0
+    monkeypatch.setattr(car.ops, "supports_sm70_qwen38_hc_batch", lambda: True)
+    x = torch.empty((rows, 10240), device="meta", dtype=torch.float16)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    assert ca.can_sm70_qwen38_hc_batch(x) == (2 <= rows <= 64)
 
 
 @pytest.mark.parametrize(

@@ -1076,9 +1076,15 @@ static void sm70_qwen38_hc_batch_impl(
                   fa->sm70_tp4_push_buffers_registered_ &&
                   vllm::custom_allreduce_current_device_is_sm70(),
               "Batch HC requires a registered fully-connected SM70 TP4 group");
-  TORCH_CHECK(input.dim() == 2 && input.size(0) >= 2 && input.size(0) <= 16 &&
-                  input.size(1) == 10240,
-              "Batch HC requires [2..16, 10240] input");
+  // The fused FP32 chain has 64-row down and output channels; the other
+  // schedules keep the 16-row output channel.
+  const int max_rows = !Split8 && fused_chain
+                           ? vllm::kSm70Qwen38HcBatchMaxRows
+                           : vllm::kSm70Qwen38HcBatchOutputRows;
+  TORCH_CHECK(input.dim() == 2 && input.size(0) >= 2 &&
+                  input.size(0) <= max_rows && input.size(1) == 10240,
+              "Batch HC requires [2..16, 10240] input, or [2..64, 10240] for "
+              "the fused FP32 chain");
   const int m = input.size(0);
   for (const auto& t :
        {input, packed_down, packed_up, lora, local_output, output, injection}) {

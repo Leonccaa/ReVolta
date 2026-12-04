@@ -37,6 +37,8 @@ _HC_HIDDEN = _HC_COUNT * _HC_DIM
 _QWEN4_HC_DIM = 2048
 _QWEN4_HC_RANK = 256
 _QWEN4_HC_MAX_ROWS = 64
+# The Flash-Next TP4 FP32 concurrent chain takes 17..64 uniform decode rows.
+_HC_BATCH_MAX_ROWS = 64
 _HC_GEOMETRIES = ((_HC_DIM, _HC_RANK), (_QWEN4_HC_DIM, _QWEN4_HC_RANK))
 _HC_RANK_BY_WIDTH = {dim * _HC_COUNT: rank for dim, rank in _HC_GEOMETRIES}
 _HC_PREFILL_DOWN_SHAPES = {
@@ -164,8 +166,18 @@ def _batch_runtime_ok(x, packed_down, packed_up, concurrent_batch=False) -> bool
     if x.ndim != 2:
         return False
     reduced = torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
+    rows = x.shape[0]
     admitted = (
-        envs.VLLM_SM70_QWEN38_BATCH_FASTPATH and not reduced and 2 <= x.shape[0] <= 16
+        envs.VLLM_SM70_QWEN38_BATCH_FASTPATH
+        and not reduced
+        and (
+            2 <= rows <= 16
+            or (
+                17 <= rows <= _HC_BATCH_MAX_ROWS
+                and is_forward_context_available()
+                and get_forward_context().is_uniform_decode
+            )
+        )
         if concurrent_batch
         else envs.VLLM_SM70_MTP_HC_BATCH and reduced and x.shape[0] in (5, 10)
     )
@@ -636,6 +648,15 @@ def _qwen4_replicated_hc_workspace(rows: int) -> list[torch.Tensor]:
     )
 
 
+def _qwen38_batch_hc_workspace(rows: int) -> list[torch.Tensor]:
+    # Consumed by the three consecutive batch HC launches on this stream.
+    return current_workspace_manager().get_simultaneous(
+        ((20, rows, 96), torch.float32),
+        ((rows, _HC_RANK), torch.float16),
+        ((rows, _HC_DIM // _HC_COUNT), torch.float16),
+    )
+
+
 def _apply_replicated_hc_batch(
     x: torch.Tensor,
     packed_down: torch.Tensor | None,
@@ -694,10 +715,12 @@ def _qwen38_sm70_fp16_fused_hc(
         custom_ar = getattr(get_tp_group().device_communicator, "ca_comm", None)
         if custom_ar is not None and custom_ar.can_sm70_qwen38_hc_batch(x):
             m = x.shape[0]
-            partials = x.new_empty((20, m, 96), dtype=torch.float32)
-            lora, local_block, block, injection = (
-                x.new_empty((m, n)) for n in (320, 640, 2560, 4)
-            )
+            if m > 16:
+                partials, lora, local_block = _qwen38_batch_hc_workspace(m)
+            else:
+                partials = x.new_empty((20, m, 96), dtype=torch.float32)
+                lora, local_block = (x.new_empty((m, n)) for n in (320, 640))
+            block, injection = (x.new_empty((m, n)) for n in (2560, 4))
             custom_ar.sm70_qwen38_hc_batch(
                 x,
                 packed_down,
@@ -997,6 +1020,7 @@ def enable_qwen38_sm70_fp16_fused_hc(
     )
     qwen4_count = 0
     qwen4_batch = False
+    qwen38_batch = False
     for child in module.modules():
         dim = getattr(child, "hidden_size", None)
         rank = getattr(child, "lora_rank", None)
@@ -1077,9 +1101,12 @@ def enable_qwen38_sm70_fp16_fused_hc(
                 raise RuntimeError("Batched HC requires checkpoint-FP16 linears")
             layer._sm70_qwen38_hc_batch_role = role
             layer._sm70_qwen38_hc_batch_concurrent = concurrent_batch
+        qwen38_batch |= dim == _HC_DIM and concurrent_batch and not ll_enabled
 
     if qwen4_batch:
         _qwen4_replicated_hc_workspace(_QWEN4_HC_MAX_ROWS)
+    if qwen38_batch:
+        _qwen38_batch_hc_workspace(_HC_BATCH_MAX_ROWS)
 
     if enabled_count:
         logger.info_once(

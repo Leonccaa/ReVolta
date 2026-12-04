@@ -992,7 +992,7 @@ class CustomAllreduce:
             and branches.is_cuda
             and branches.dtype == torch.float16
             and branches.ndim == 2
-            and 2 <= branches.shape[0] <= 16
+            and 2 <= branches.shape[0] <= 64
             and branches.shape[1] == 10240
             and branches.is_contiguous()
             and ops.supports_sm70_qwen38_hc_batch()

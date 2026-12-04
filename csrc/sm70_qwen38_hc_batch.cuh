@@ -430,7 +430,8 @@ __device__ __forceinline__ void gather_body(RankData buffers, const void* input,
                                             int rank, int rows, int block) {
   constexpr int cols = Down ? 88 : 640;
   constexpr int packs_per_row = cols / 8;
-  constexpr int stride = 16 * cols;
+  constexpr int stride =
+      (Down ? kSm70Qwen38HcBatchMaxRows : kSm70Qwen38HcBatchOutputRows) * cols;
   constexpr size_t channel =
       Down ? kSm70Qwen38HcBatchDownOffset : kSm70Qwen38HcBatchOutputOffset;
   auto* local =
@@ -623,7 +624,7 @@ __global__ __launch_bounds__(32 * Warps, 4) void hc_up_batch_fused_gather(
     }
   }
   if constexpr (FuseGather) {
-    constexpr int stride = 16 * 640;
+    constexpr int stride = kSm70Qwen38HcBatchMaxRows * 640;
     constexpr int header = kSm70Qwen38HcBatchFusedBlocks * sizeof(uint32_t);
     constexpr size_t channel = kSm70Qwen38HcBatchFusedOffset;
     const int block = group * 80 + tile;
@@ -682,7 +683,7 @@ __global__ __launch_bounds__(32 * Warps, 4) void hc_up_batch_fused_gather(
 __global__ void down_gather_coalesced(RankData buffers, const float* partials,
                                       half* lora, half* injection, int rank,
                                       int rows) {
-  constexpr int cols = 88, stride = 16 * cols;
+  constexpr int cols = 88, stride = kSm70Qwen38HcBatchMaxRows * cols;
   constexpr size_t channel = kSm70Qwen38HcBatchDownOffset;
   __shared__ __align__(16) uint32_t packets[128];
   auto* local =
@@ -799,7 +800,7 @@ __device__ __forceinline__ void hc_publish_packets(RankData buffers, int rank,
                                                    const uint32_t* packets,
                                                    half* gathered, int rows) {
   const int lane = threadIdx.x % 32;
-  constexpr int stride = 16 * 640;
+  constexpr int stride = kSm70Qwen38HcBatchMaxRows * 640;
   constexpr int header = kSm70Qwen38HcBatchFusedBlocks * sizeof(uint32_t);
   constexpr size_t channel = kSm70Qwen38HcBatchFusedOffset;
   const int block = group * 80 + tile;

@@ -7,6 +7,8 @@ for EC: flat shared layout, no multi-tensor cursor, no block_size_factor.
 """
 
 import errno
+import fcntl
+import glob
 import mmap
 import os
 import time
@@ -65,6 +67,30 @@ def _wait_for_file_size(fd: int, expected_size: int, timeout: float = 30.0):
         time.sleep(0.005)
 
 
+def _reap_orphaned_regions() -> None:
+    """Unlink EC region files that no process has open.
+
+    Every process that maps a region keeps its fd open, and the kernel closes
+    it however the process exits, SIGKILL included. The kernel grants a read
+    lease only while no process has the file open for writing, whatever its
+    PID namespace or version, so a file that takes one is an orphan. Scanners
+    only read, so concurrent scans do not break each other's leases.
+    """
+    for path in glob.glob("/dev/shm/vllm_ec_*.mmap"):
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except OSError:
+            continue  # removed meanwhile, or another user's file
+        try:
+            fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_RDLCK)
+            os.unlink(path)
+            logger.info("Removed orphaned EC mmap file %s", path)
+        except OSError:
+            pass  # in use, or already removed by another starting engine
+        finally:
+            os.close(fd)
+
+
 class ECSharedRegion:
     """Flat mmap-backed memory region shared across TP workers for
     encoder cache blocks.
@@ -96,11 +122,13 @@ class ECSharedRegion:
         # True after successful cudaHostRegister (cleanup must unregister).
         self._is_pinned = False
 
-        # File descriptor for the shared memory backing file.
+        # File descriptor for the shared memory backing file. Open until
+        # cleanup, it marks the file as in use.
         try:
             self._fd: int | None = os.open(
                 self._mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
             )
+            _reap_orphaned_regions()
             os.ftruncate(self._fd, total_size_bytes)
             self._is_creator = True
             logger.info(

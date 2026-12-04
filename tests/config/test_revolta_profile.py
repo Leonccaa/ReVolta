@@ -269,6 +269,20 @@ def test_qwen4_35b_mtp_uses_the_native_gdn_verifier(profile, config, method, exp
     assert os.environ.get(name) == expected
 
 
+@pytest.mark.parametrize(
+    ("config", "mode", "expected"),
+    [
+        (_qwen4_35b, "pex_p2p", True),
+        (_qwen4_35b, "nvlink", True),
+        (model, "pex_p2p", False),
+        (model, "nvlink", True),
+    ],
+)
+def test_mtp_defaults_to_async_scheduling(profile, monkeypatch, config, mode, expected):
+    monkeypatch.delenv("VLLM_SM70_INTERCONNECT", raising=False)
+    assert profile.mtp_defaults_to_async_scheduling(config(), mode) is expected
+
+
 def test_qwen4_35b_native_gdn_verifier_override_survives(profile, monkeypatch):
     name = "VLLM_SM70_MTP_GDN_NATIVE_VERIFY"
     monkeypatch.setenv(name, "0")

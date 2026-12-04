@@ -490,6 +490,19 @@ def _has_qwen4_35b_gdn_shape(model_config: Any) -> bool:
     )
 
 
+def mtp_defaults_to_async_scheduling(model_config: Any, mode: InterconnectMode) -> bool:
+    """MTP configurations that keep one GDN state per draft position.
+
+    GDN state replay needs synchronous scheduling, which puts the scheduling
+    and input preparation of the next step on the path between two verifier
+    launches. On NVLink, and for Qwen4-35B-A3B on any interconnect, that host
+    time is a larger share of the step than the replay saves in KV memory.
+    """
+    return is_nvlink_auto_profile(model_config, mode) or _has_qwen4_35b_gdn_shape(
+        model_config
+    )
+
+
 def apply_revolta_profile(
     model_config: Any,
     tensor_parallel_size: int,

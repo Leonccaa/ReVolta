@@ -1871,11 +1871,13 @@ class EngineArgs:
         )
         mtp_with_prefix_cache = spec.method == "mtp" and self.enable_prefix_caching
         nvlink_mtp = False
+        async_mtp = False
         if mtp_with_prefix_cache:
             from vllm.revolta_profile import (
                 frontend_interconnect_mode,
                 is_nvlink_auto_profile,
                 local_tp4_device_ids,
+                mtp_defaults_to_async_scheduling,
             )
 
             mode = frontend_interconnect_mode(
@@ -1883,10 +1885,11 @@ class EngineArgs:
                 device_ids=local_tp4_device_ids(target_parallel_config),
             )
             nvlink_mtp = is_nvlink_auto_profile(target_model_config, mode)
+            async_mtp = mtp_defaults_to_async_scheduling(target_model_config, mode)
         if (
             mtp_with_prefix_cache
             and "gdn_state_replay" not in self.speculative_config
-            and (not nvlink_mtp or self.async_scheduling is False)
+            and (not async_mtp or self.async_scheduling is False)
         ):
             defaults["gdn_state_replay"] = True
 

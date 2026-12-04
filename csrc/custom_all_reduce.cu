@@ -920,6 +920,25 @@ static void launch_sm70_hc_replicated(const torch::Tensor& input,
   const auto stream = c10::cuda::getCurrentCUDAStream().stream();
   // Rows <= 20 gives at most three row groups of tile counters.
   static_assert((N / 32) * 3 <= 64, "replicated HC tile counters");
+  if constexpr (Hidden == 2048) {
+    // Eight warps split K inside each CTA: four K16 groups per warp for down
+    // and two for up, instead of one warp walking the whole split serially.
+    vllm::qwen38_hc_batch::hc_down_reduce_replicated_cta<8, Rank, N, K>
+        <<<dim3(N / 32, (m + 7) / 8, Splits), 256, 0, stream>>>(
+            reinterpret_cast<const half*>(input.data_ptr()),
+            reinterpret_cast<const half*>(packed_down.data_ptr()),
+            partials.data_ptr<float>(),
+            reinterpret_cast<half*>(lora.data_ptr()),
+            reinterpret_cast<half*>(injection.data_ptr()), m);
+    vllm::qwen38_hc_batch::hc_up_replicated_cta<8, Hidden, Rank>
+        <<<dim3(Hidden / 8, (m + 7) / 8), 256, 0, stream>>>(
+            reinterpret_cast<const half*>(lora.data_ptr()),
+            reinterpret_cast<const half*>(packed_up.data_ptr()),
+            reinterpret_cast<const half*>(input.data_ptr()),
+            reinterpret_cast<half*>(output.data_ptr()), m);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return;
+  }
   vllm::qwen38_hc_batch::hc_down_reduce_replicated<Rank, N, K>
       <<<dim3(N / 32, (m + 7) / 8, Splits), 32, 0, stream>>>(
           reinterpret_cast<const half*>(input.data_ptr()),

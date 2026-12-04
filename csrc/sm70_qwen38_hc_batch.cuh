@@ -262,6 +262,147 @@ __global__ __launch_bounds__(32, 4) void hc_down_reduce_replicated(
   if (threadIdx.x == 0) *counter = 0u;
 }
 
+// hc_down_reduce_replicated with K split among Warps warps inside each CTA,
+// as in hc_down_cta_split: every warp walks 32 / Warps K16 groups instead of
+// all 32, and the warp sums are added in warp order through shared memory.
+template <int Warps, int Rank, int N, int K>
+__global__ __launch_bounds__(32 * Warps) void hc_down_reduce_replicated_cta(
+    const half* x, const half* packed, float* partials, half* lora,
+    half* injection, int rows) {
+  constexpr int Splits = K / 512;
+  constexpr int Columns = Rank + 4;
+  static_assert(Warps * 32 >= 256 && 32 % Warps == 0);
+  __shared__ float sums[Warps][8][32];
+  __shared__ uint32_t ticket;
+  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  const int tile = blockIdx.x, group = blockIdx.y, split = blockIdx.z;
+  const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int quad = (lane >> 2) & 3, col = quad * 8 + r;
+  const int row = group * 8 + r;
+  const half* w = packed + static_cast<size_t>(tile) * K * 32;
+  float accum[8] = {};
+  for (int g = warp * (32 / Warps); g < (warp + 1) * (32 / Warps); ++g) {
+    const int kg = split * 32 + g;
+    const uint4 lo = *reinterpret_cast<const uint4*>(w + (kg * 64 + col) * 8);
+    const uint4 hi =
+        *reinterpret_cast<const uint4*>(w + (kg * 64 + 32 + col) * 8);
+    uint4 a = {}, b = {};
+    if (row < rows) {
+      const half* input = x + row * K + kg * 16;
+      a = *reinterpret_cast<const uint4*>(input);
+      b = *reinterpret_cast<const uint4*>(input + 8);
+    }
+    mma(accum, a.x, a.y, lo.x, lo.y);
+    mma(accum, a.z, a.w, lo.z, lo.w);
+    mma(accum, b.x, b.y, hi.x, hi.y);
+    mma(accum, b.z, b.w, hi.z, hi.w);
+  }
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int rr = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+    const int cc = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+    sums[warp][rr][quad * 8 + cc] = accum[i];
+  }
+  __syncthreads();
+  const int t = threadIdx.x;
+  const int out_row = group * 8 + t / 32, out_col = tile * 32 + t % 32;
+  if (t < 256 && out_row < rows) {
+    float value = 0.0f;
+#pragma unroll
+    for (int v = 0; v < Warps; ++v)
+      value = __fadd_rn(value, sums[v][t / 32][t % 32]);
+    partials[(split * rows + out_row) * N + out_col] = value;
+  }
+  uint32_t* counter = replicated_tile_counters + group * gridDim.x + tile;
+  __threadfence();
+  __syncthreads();
+  if (t == 0) ticket = atomicAdd(counter, 1u);
+  __syncthreads();
+  if (ticket != static_cast<uint32_t>(Splits - 1)) return;
+  __threadfence();
+  if (t < 256 && out_row < rows && out_col < Columns) {
+    float acc = 0.0f;
+#pragma unroll
+    for (int s = 0; s < Splits; ++s)
+      acc =
+          __fadd_rn(acc, __ldcg(partials + (s * rows + out_row) * N + out_col));
+    const half value = __float2half_rn(acc);
+    if (out_col < Rank) {
+      const float v = div_full(__half2float(value), 4.0f);
+      lora[out_row * Rank + out_col] =
+          __float2half_rn(__fmul_rn(v, sigmoid(v)));
+    } else {
+      injection[out_row * 4 + out_col - Rank] = value;
+    }
+  }
+  if (t == 0) *counter = 0u;
+}
+
+// hc_up_batch<false, 1, 4, true, false, Hidden, Rank> with the Rank / 16 K16
+// groups split among Warps warps, as in hc_up_cta_split_gather without the
+// TP gather. Gate Half boundary, sigmoid mix order and /4 are unchanged.
+template <int Warps, int Hidden, int Rank>
+__global__ __launch_bounds__(32 * Warps) void hc_up_replicated_cta(
+    const half* lora, const half* packed, const half* branches, half* out,
+    int rows) {
+  constexpr int Groups = Rank / 16;
+  static_assert(Warps * 32 >= 256 && Groups % Warps == 0);
+  __shared__ float sums[Warps][8][32];
+  __shared__ half gates[8][32];
+  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  const int tile = blockIdx.x, group = blockIdx.y;
+  const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int branch = (lane >> 2) & 3, col = branch * 8 + r;
+  const int row = group * 8 + r;
+  const half* w = packed + static_cast<size_t>(tile) * Rank * 32;
+  float accum[8] = {};
+  for (int g = warp * (Groups / Warps); g < (warp + 1) * (Groups / Warps);
+       ++g) {
+    const uint4 lo = *reinterpret_cast<const uint4*>(w + (g * 64 + col) * 8);
+    const uint4 hi =
+        *reinterpret_cast<const uint4*>(w + (g * 64 + 32 + col) * 8);
+    uint4 a = {}, b = {};
+    if (row < rows) {
+      const half* input = lora + row * Rank + g * 16;
+      a = *reinterpret_cast<const uint4*>(input);
+      b = *reinterpret_cast<const uint4*>(input + 8);
+    }
+    mma(accum, a.x, a.y, lo.x, lo.y);
+    mma(accum, a.z, a.w, lo.z, lo.w);
+    mma(accum, b.x, b.y, hi.x, hi.y);
+    mma(accum, b.z, b.w, hi.z, hi.w);
+  }
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int rr = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+    const int cc = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+    sums[warp][rr][branch * 8 + cc] = accum[i];
+  }
+  __syncthreads();
+  const int t = threadIdx.x;
+  if (t < 256) {
+    float value = 0.0f;
+#pragma unroll
+    for (int v = 0; v < Warps; ++v)
+      value = __fadd_rn(value, sums[v][t / 32][t % 32]);
+    gates[t / 32][t % 32] = __float2half_rn(value);
+  }
+  __syncthreads();
+  if (t < 64 && group * 8 + t / 8 < rows) {
+    const int rr = t / 8, h = tile * 8 + t % 8;
+    const int out_row = group * 8 + rr;
+    float mixed = 0.0f;
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+      const float gate = __half2float(gates[rr][b * 8 + t % 8]);
+      const float value =
+          __half2float(branches[out_row * (4 * Hidden) + b * Hidden + h]);
+      mixed = fmaf(sigmoid(gate), value, mixed);
+    }
+    out[out_row * Hidden + h] = __float2half_rn(div_full(mixed, 4.0f));
+  }
+}
+
 template <bool Down>
 __device__ __forceinline__ void gather_body(RankData buffers, const void* input,
                                             half* output, half* injection,

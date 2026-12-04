@@ -1092,8 +1092,7 @@ def test_engineargs_qwen4_35b_dflash_schedule(profile, monkeypatch, tmp_path):
     spec = config.speculative_config
     assert spec.num_speculative_tokens_per_batch_size == [
         (1, 1, 7),
-        (2, 4, 3),
-        (5, 16, 1),
+        (2, 16, 3),
     ]
 
 

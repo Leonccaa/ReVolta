@@ -4,6 +4,7 @@
  */
 
 #include <torch/all.h>
+#include <torch/library.h>
 #include <ATen/cuda/Exceptions.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -10108,15 +10109,12 @@ void fp8_moe_gemm_sm70_out_impl(
               "fp8_moe_gemm_sm70: A ld=0 broadcast is unsupported.");
   TORCH_CHECK(total_tokens >= 0,
               "fp8_moe_gemm_sm70: invalid logical token count.");
-  if (broadcast_a) {
+  const bool use_a_indices = a_indices.defined() && a_indices.numel() > 0;
+  if (broadcast_a && !use_a_indices) {
     TORCH_CHECK(input_tokens == 1,
                 "fp8_moe_gemm_sm70: broadcast input must have one row.");
-  } else {
-    TORCH_CHECK(input_tokens == total_tokens,
-                "fp8_moe_gemm_sm70: input rows must match logical rows.");
   }
   torch::Tensor a_indices_flat = a_indices;
-  const bool use_a_indices = a_indices.defined() && a_indices.numel() > 0;
   if (use_a_indices) {
     TORCH_CHECK(a_indices.is_cuda() && a_indices.scalar_type() == torch::kInt32,
                 "fp8_moe_gemm_sm70: A row indices must be CUDA int32.");
@@ -10322,6 +10320,141 @@ void fp8_moe_gemm_sm70_per_expert_dispatch_out(
       out, sorted_input, expert_offsets, strided_ptrs_w, strided_ptrs_s,
       num_experts, k, n, group_size, gated_silu, torch::Tensor(),
       torch::Tensor(), false, -1, -1, torch::Tensor(), torch::Tensor(), true);
+}
+
+namespace {
+
+void fp8_moe_indexed_gated_w13_sm70_out(torch::Tensor out, torch::Tensor input,
+                                        torch::Tensor input_rows,
+                                        torch::Tensor expert_offsets,
+                                        torch::Tensor strided_ptrs_w,
+                                        torch::Tensor strided_ptrs_s,
+                                        bool per_expert_dispatch) {
+  fp8_moe_gemm_sm70_out_impl(
+      out, input, expert_offsets, strided_ptrs_w, strided_ptrs_s, 256, 2048,
+      256, 128, true, torch::Tensor(), torch::Tensor(), false, out.size(0), -1,
+      input_rows, torch::Tensor(), per_expert_dispatch);
+}
+
+// The prepared FP8 W2 uses the SM70 HMMA_884 B and V converter layouts.
+// As in the NVFP4 grouped W2, one CTA owns a column tile for all routes.
+template <int MaxRows>
+__global__ __launch_bounds__(1024, 1) void fp8_moe_w2_batch_reduce_sm70_kernel(
+    const half* input, const uint2* codes, const half* scales,
+    const int* offsets, const int* inverse, const float* topk, half* output,
+    int tokens) {
+  using MMA = turbomind::gemm::SM70_MMA_884;
+  using PackedB = turbomind::Array<turbomind::fp8_e4m3_t, MMA::K>;
+  constexpr int kExperts = 256;
+  constexpr int kHidden = 2048;
+  constexpr int kIntermediate = 128;
+  constexpr int kTopK = 8;
+  constexpr int kWarps = 32;
+  constexpr int kSteps = kIntermediate / MMA::K;
+  static_assert(kIntermediate % MMA::K == 0 && kHidden % MMA::N == 0);
+  static_assert(sizeof(PackedB) == sizeof(uint2));
+  __shared__ half values[MaxRows * kTopK][MMA::N];
+
+  const int lane = threadIdx.x % 32;
+  const int warp = threadIdx.x / 32;
+  const int tile = blockIdx.x;
+  const int mma_row = (lane & 3) + (lane / 16) * 4;
+  const int col = (lane & 12) * 2 + mma_row;
+  for (int expert = warp; expert < kExperts; expert += kWarps) {
+    const int end = offsets[expert + 1];
+    const int first = offsets[expert];
+    if (first == end) continue;
+
+    const uint2* w = codes + (expert * kHidden + tile * MMA::N) * kSteps + col;
+    const half scale = scales[expert * kHidden + tile * MMA::N + col];
+    const half2 scale2 = __halves2half2(scale, scale);
+    for (int begin = first; begin < end; begin += MMA::M) {
+      const int row = begin + mma_row;
+      MMA::FragC acc{};
+  #pragma unroll
+      for (int k = 0; k < kSteps; ++k) {
+        const uint2 q = w[k * MMA::N];
+        auto b = turbomind::gemm::Transform_HMMA_SIMT_B::decode<half>(
+            reinterpret_cast<const PackedB&>(q));
+  #pragma unroll
+        for (int i = 0; i < MMA::K; i += 2) {
+          auto& pair = reinterpret_cast<half2&>(b[i]);
+          pair = __hmul2(pair, scale2);
+        }
+        MMA::FragA a{};
+        if (row < end) {
+          const uint4 packed = *reinterpret_cast<const uint4*>(
+              input + row * kIntermediate + k * MMA::K);
+          a = reinterpret_cast<const MMA::FragA&>(packed);
+        }
+        MMA::fma(acc, a, b, acc);
+      }
+      const int2 coord = MMA::thread_offset_C();
+      constexpr auto fragment_offsets = MMA::static_offset_C();
+  #pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const int r = begin + coord.x + fragment_offsets[i].x;
+        const int c = coord.y + fragment_offsets[i].y;
+        if (r < end) {
+          values[r][c] = __float2half_rn(acc[2 * i]);
+          values[r][c + 1] = __float2half_rn(acc[2 * i + 1]);
+        }
+      }
+    }
+  }
+  __syncthreads();
+
+  for (int i = threadIdx.x; i < tokens * MMA::N; i += blockDim.x) {
+    const int token = i / MMA::N;
+    const int c = i % MMA::N;
+    float sum = 0.f;
+  #pragma unroll
+    for (int k = 0; k < kTopK; ++k) {
+      const int slot = token * kTopK + k;
+      sum = fmaf(__half2float(values[inverse[slot]][c]), topk[slot], sum);
+    }
+    output[token * kHidden + tile * MMA::N + c] = __float2half_rn(sum);
+  }
+}
+
+void fp8_moe_w2_batch_reduce_sm70_out(torch::Tensor out, torch::Tensor input,
+                                      torch::Tensor packed_weight,
+                                      torch::Tensor packed_scales,
+                                      torch::Tensor expert_offsets,
+                                      torch::Tensor inverse,
+                                      torch::Tensor topk_weights) {
+  const c10::cuda::CUDAGuard guard(input.device());
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  const int tokens = out.size(0);
+  const auto kernel = tokens <= 8 ? fp8_moe_w2_batch_reduce_sm70_kernel<8>
+                                  : fp8_moe_w2_batch_reduce_sm70_kernel<16>;
+  kernel<<<2048 / 32, 1024, 0, stream>>>(
+      reinterpret_cast<const half*>(input.data_ptr<at::Half>()),
+      reinterpret_cast<const uint2*>(packed_weight.data_ptr<uint8_t>()),
+      reinterpret_cast<const half*>(packed_scales.data_ptr<at::Half>()),
+      expert_offsets.data_ptr<int>(), inverse.data_ptr<int>(),
+      topk_weights.data_ptr<float>(),
+      reinterpret_cast<half*>(out.data_ptr<at::Half>()), tokens);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+}  // namespace
+
+TORCH_LIBRARY_FRAGMENT(_C, m) {
+  m.def(
+      "fp8_moe_indexed_gated_w13_sm70_out(Tensor(a!) out, Tensor input, "
+      "Tensor input_rows, Tensor expert_offsets, Tensor strided_ptrs_w, "
+      "Tensor strided_ptrs_s, bool per_expert_dispatch) -> ()");
+  m.def(
+      "fp8_moe_w2_batch_reduce_sm70_out(Tensor(a!) out, Tensor input, "
+      "Tensor packed_weight, Tensor packed_scales, Tensor expert_offsets, "
+      "Tensor inverse, Tensor topk_weights) -> ()");
+}
+
+TORCH_LIBRARY_IMPL(_C, CUDA, m) {
+  m.impl("fp8_moe_indexed_gated_w13_sm70_out",
+         &fp8_moe_indexed_gated_w13_sm70_out);
+  m.impl("fp8_moe_w2_batch_reduce_sm70_out", &fp8_moe_w2_batch_reduce_sm70_out);
 }
 
 void fp8_moe_dense_stage_sm70_out(torch::Tensor out, torch::Tensor input,

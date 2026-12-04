@@ -112,6 +112,8 @@ Since 0.2.1 (0.2.0 does not have this key and fails to start with it), for Flash
 
 Both setups got slower in prefill and in mixed batches, which is why the option stays off. NVLink was not measured.
 
+The experimental `VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE` switch defaults to `0`. Set it to `1` before loading Qwen4-35B-A3B on SM70 TP4 to fuse the routed block-FP8 expert stages for 4–16 decode rows.
+
 ## Launch options
 
 All options in this section are deployment scope.

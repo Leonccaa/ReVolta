@@ -567,6 +567,7 @@ if TYPE_CHECKING:
     VLLM_SM70_DSV4_SPARSE_MLA_QK_DSPLIT: bool = False
     VLLM_SM70_FP8_MOE_DEQUANT_FALLBACK: bool = False
     VLLM_SM70_FP8_MOE_BATCHED_GEMM: bool = True
+    VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE: bool = False
     VLLM_SM70_FP8_MOE_BATCHED_W13_PER_EXPERT_DISPATCH: bool = False
     VLLM_SM70_FP8_MOE_BATCHED_W2_PER_EXPERT_DISPATCH: bool = False
     VLLM_SM70_FP8_MOE_COMPACT_STRICT_COMPARE_FAIL: bool = False
@@ -8736,6 +8737,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
         category="configuration",
         declared_default="True",
         effective_default="True",
+        automatic_conditions=(),
+        acceleration_paths=("TurboMind FP8",),
+        user_visible=False,
+    ),
+    "VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE": env_var(
+        lambda: bool(int(os.getenv("VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE", "0"))),
+        description="Fuse the Qwen4 block-FP8 MoE verification stages on SM70.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
         automatic_conditions=(),
         acceleration_paths=("TurboMind FP8",),
         user_visible=False,

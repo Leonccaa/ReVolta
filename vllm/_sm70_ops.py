@@ -5164,3 +5164,45 @@ if hasattr(torch.ops._C, "gguf_lattice_blas_sm70_out"):
         group_size: int,
     ) -> None:
         return None
+
+
+if hasattr(torch.ops._C, "fp8_moe_w2_batch_reduce_sm70_out"):
+
+    @register_fake("_C::fp8_moe_w2_batch_reduce_sm70_out")
+    def _fp8_moe_w2_batch_reduce_sm70_out_fake(
+        out: torch.Tensor,
+        input: torch.Tensor,
+        packed_weight: torch.Tensor,
+        packed_scales: torch.Tensor,
+        expert_offsets: torch.Tensor,
+        inverse: torch.Tensor,
+        topk_weights: torch.Tensor,
+    ) -> None:
+        return None
+
+
+if hasattr(torch.ops._C, "fp8_moe_indexed_gated_w13_sm70_out"):
+
+    @register_fake("_C::fp8_moe_indexed_gated_w13_sm70_out")
+    def _fp8_moe_indexed_gated_w13_sm70_out_fake(
+        out: torch.Tensor,
+        input: torch.Tensor,
+        input_rows: torch.Tensor,
+        expert_offsets: torch.Tensor,
+        strided_ptrs_w: torch.Tensor,
+        strided_ptrs_s: torch.Tensor,
+        per_expert_dispatch: bool,
+    ) -> None:
+        return None
+
+
+if hasattr(torch.ops._C, "qwen4_fp8_moe_indexed_plan_sm70_out"):
+
+    @register_fake("_C::qwen4_fp8_moe_indexed_plan_sm70_out")
+    def _qwen4_fp8_moe_indexed_plan_sm70_out_fake(
+        topk_ids: torch.Tensor,
+        expert_offsets: torch.Tensor,
+        input_rows: torch.Tensor,
+        inverse: torch.Tensor,
+    ) -> None:
+        return None

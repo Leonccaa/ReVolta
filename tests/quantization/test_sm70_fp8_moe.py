@@ -10,11 +10,51 @@ import torch
 from vllm.model_executor.layers.quantization import fp8_sm70_moe as moe
 
 
-@pytest.mark.parametrize("dense_permute", (False, True))
-def test_qwen4_35b_batched_fp8_uses_router_ids_and_written_buffers(
-    monkeypatch, dense_permute
+@pytest.mark.parametrize(
+    ("flag", "experts", "hidden", "inter", "top_k", "expected"),
+    [
+        (False, 256, 2048, 128, 8, False),
+        (True, 256, 2048, 128, 8, True),
+        (True, 512, 2560, 160, 10, False),
+    ],
+)
+def test_fp8_fused_decode_pack_admission(
+    monkeypatch, flag, experts, hidden, inter, top_k, expected
 ):
-    rows, hidden, top_k = 4, 2048, 8
+    monkeypatch.setenv("VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE", str(int(flag)))
+    moe.envs.disable_envs_cache()
+    method = object.__new__(moe.Fp8SM70MoEMethod)
+    method.weight_block_size = (128, 128)
+    method.use_batched_gemm = True
+    method.compact_compare_reference = False
+    method.moe = SimpleNamespace(experts_per_token=top_k)
+    layer = torch.nn.Module()
+    layer.moe_config = SimpleNamespace(tp_size=4)
+    layer.expert_map = None
+    layer.vllm_config = SimpleNamespace(
+        model_config=SimpleNamespace(architecture="Qwen4MoeForConditionalGeneration")
+    )
+    with torch.device("meta"):
+        method.create_weights(layer, experts, hidden, inter, torch.float16)
+
+    assert layer.sm70_fp8_fused_decode == expected
+
+
+@pytest.mark.parametrize(
+    ("rows", "dense_permute", "fused_decode", "decode_graph", "native"),
+    [
+        (4, False, False, True, False),
+        (4, True, False, True, True),
+        (4, True, True, True, False),
+        (5, True, True, True, True),
+        (16, True, True, True, True),
+        (16, True, True, False, True),
+    ],
+)
+def test_qwen4_35b_batched_fp8_uses_router_ids_and_written_buffers(
+    monkeypatch, rows, dense_permute, fused_decode, decode_graph, native
+):
+    hidden, top_k = 2048, 8
     x = torch.empty((rows, hidden), dtype=torch.float16)
     ids = torch.arange(rows * top_k, dtype=torch.int32).view(rows, top_k)
     weights = torch.full((rows, top_k), 1 / top_k)
@@ -22,20 +62,20 @@ def test_qwen4_35b_batched_fp8_uses_router_ids_and_written_buffers(
     permuted_idx = torch.full((rows * top_k,), -1, dtype=torch.int32)
     buffers = dict.fromkeys(
         (
-            "gate_up",
-            "intermediate",
-            "inv_permuted_idx",
             "permuted_experts_id",
             "permuted_input",
             "sort_workspace",
             "sorted_output",
-            "sorted_row_idx",
             "token_expert_indices",
             "topk_ids_for_sort",
         )
     )
     buffers.update(
         output=output,
+        intermediate=torch.empty(rows * top_k, 128),
+        gate_up=torch.empty(rows * top_k, 256),
+        sorted_row_idx=torch.empty(rows * top_k, dtype=torch.int32),
+        inv_permuted_idx=torch.empty_like(ids),
         permuted_idx=permuted_idx,
         expert_offsets=torch.zeros(257, dtype=torch.int32),
         expert_offsets64=torch.ones(257, dtype=torch.int64),
@@ -46,6 +86,7 @@ def test_qwen4_35b_batched_fp8_uses_router_ids_and_written_buffers(
         local_num_experts=256,
         global_num_experts=256,
         expert_map=None,
+        sm70_fp8_fused_decode=fused_decode,
         sm70_fp8_moe_permute_with_scratch=True,
         sm70_fp8_moe_batched_gemm=True,
         sm70_fp8_moe_batched_w13_per_expert_dispatch=False,
@@ -59,6 +100,8 @@ def test_qwen4_35b_batched_fp8_uses_router_ids_and_written_buffers(
         w13_strided_ptrs_s=None,
         w2_strided_ptrs_w=None,
         w2_strided_ptrs_s=None,
+        w2_tm_weight=torch.empty(0),
+        w2_tm_scales=torch.empty(0),
     )
     method = object.__new__(moe.Fp8SM70MoEMethod)
     method.group_size = 128
@@ -68,23 +111,158 @@ def test_qwen4_35b_batched_fp8_uses_router_ids_and_written_buffers(
         torch.ops._moe_C, "moe_permute_with_scratch", permute, raising=False
     )
     monkeypatch.setattr(torch.ops._moe_C, "moe_unpermute", unpermute, raising=False)
-    monkeypatch.setattr(moe.sm70_ops, "fp8_moe_gemm_sm70_out", Mock())
+    gemm = Mock()
+    interleaved_silu = Mock()
+    monkeypatch.setattr(moe.sm70_ops, "fp8_moe_gemm_sm70_out", gemm)
+    monkeypatch.setattr(moe.sm70_ops, "silu_and_mul_interleaved", interleaved_silu)
+    monkeypatch.setattr(moe, "use_sm70_decode_graph_semantics", lambda: decode_graph)
     native_ops = SimpleNamespace(silu_and_mul=Mock())
     native_permute = Mock()
     if dense_permute:
         native_ops.qwen38_moe_permute_dense_sm70_out = native_permute
+    indexed_plan, indexed_w13, fused_w2 = Mock(), Mock(), Mock()
+    if native:
+        native_ops.qwen4_fp8_moe_indexed_plan_sm70_out = indexed_plan
+        native_ops.fp8_moe_indexed_gated_w13_sm70_out = indexed_w13
+        native_ops.fp8_moe_w2_batch_reduce_sm70_out = fused_w2
     monkeypatch.setattr(torch.ops, "_C", native_ops)
 
     assert method.apply(layer, x, weights, ids, None, None) is output
+    use_fused = fused_decode and decode_graph
+    use_native = use_fused and native
+    if use_native:
+        indexed_plan.assert_called_once_with(
+            ids,
+            buffers["expert_offsets"],
+            buffers["sorted_row_idx"],
+            buffers["inv_permuted_idx"],
+        )
+        indexed_w13.assert_called_once_with(
+            buffers["intermediate"],
+            x,
+            buffers["sorted_row_idx"],
+            buffers["expert_offsets"],
+            layer.w13_strided_ptrs_w,
+            layer.w13_strided_ptrs_s,
+            False,
+        )
+        native_permute.assert_not_called()
+        gemm.assert_not_called()
+    elif use_fused:
+        w13 = gemm.call_args_list[0].args
+        assert w13[0] is buffers["intermediate"]
+        assert w13[-1] is True
+    else:
+        w13 = gemm.call_args_list[0].args
+        assert w13[0] is buffers["gate_up"]
+        assert w13[-1] is False
+        activation = interleaved_silu if fused_decode else native_ops.silu_and_mul
+        activation.assert_called_once_with(buffers["intermediate"], buffers["gate_up"])
+    if use_fused:
+        interleaved_silu.assert_not_called()
+        native_ops.silu_and_mul.assert_not_called()
+    if use_native:
+        unpermute.assert_not_called()
+        fused_w2.assert_called_once_with(
+            output,
+            buffers["intermediate"],
+            layer.w2_tm_weight,
+            layer.w2_tm_scales,
+            buffers["expert_offsets"],
+            buffers["inv_permuted_idx"],
+            weights,
+        )
+    else:
+        indexed_plan.assert_not_called()
+        indexed_w13.assert_not_called()
+        fused_w2.assert_not_called()
+        assert gemm.call_count == 2
+        assert unpermute.call_args.args[-1] is output
+        offsets = None if dense_permute else buffers["expert_offsets64"]
+        assert unpermute.call_args.args[3] is offsets
     if dense_permute:
-        assert native_permute.call_args.args[1] is ids
-        assert unpermute.call_args.args[3] is None
+        if not use_native:
+            assert native_permute.call_args.args[1] is ids
         assert torch.all(buffers["expert_offsets"] == 0)
         permute.assert_not_called()
     else:
         assert permute.call_args.args[1] is ids
-        assert unpermute.call_args.args[3] is buffers["expert_offsets64"]
         assert torch.all(buffers["expert_offsets"] == 1)
-    assert unpermute.call_args.args[-1] is output
     assert torch.all(permuted_idx == -1)
     assert torch.all(output == 1)
+
+
+def test_qwen4_35b_fp8_fused_decode_matches_turbomind():
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0):
+        pytest.skip("SM70 CUDA required")
+
+    torch.manual_seed(42)
+    rows, experts, hidden, inter, top_k = 16, 256, 2048, 128, 8
+    slots = rows * top_k
+    ops = torch.ops._C
+    sm70_ops = moe.sm70_ops
+
+    def pack(n, k, interleave):
+        prepared = []
+        for _ in range(top_k):
+            weight = torch.randn(n, k, device="cuda").to(torch.float8_e4m3fn)
+            scales = torch.rand(n // 128, k // 128, device="cuda") * 0.04 + 0.01
+            prepared.append(sm70_ops.fp8_sm70_prepare(weight, scales, 128, interleave))
+        packed_weights, packed_scales, metadata = zip(*prepared)
+        expert_to_weight = torch.arange(experts, device="cuda") % top_k
+        weight = torch.stack(packed_weights)[expert_to_weight]
+        scales = torch.stack(packed_scales)[expert_to_weight]
+        ld, scale_ld = metadata[0].tolist()
+        ptrs = sm70_ops.awq_moe_build_strided_ptrs(
+            weight, scales, ld, scale_ld, experts
+        )
+        return weight, scales, ptrs
+
+    x = torch.randn(rows, hidden, device="cuda", dtype=torch.float16) * 0.1
+    # Reuse each expert across more than eight tokens and vary the top-k order.
+    ids = (
+        torch.arange(top_k, device="cuda") + torch.arange(rows, device="cuda")[:, None]
+    )
+    ids = ((ids % top_k) * 31).to(torch.int32)
+    weights = torch.rand(rows, top_k, device="cuda").softmax(dim=-1)
+    offsets = torch.empty(experts + 1, device="cuda", dtype=torch.int32)
+    indices = torch.empty(slots, device="cuda", dtype=torch.int32)
+    inverse = torch.empty_like(ids)
+    gathered = x.new_empty((slots, hidden))
+    _w13, _s13, ptr13 = pack(2 * inter, hidden, True)
+    w2, s2, ptr2 = pack(hidden, inter, False)
+
+    ops.qwen38_moe_permute_dense_sm70_out(x, ids, gathered, offsets, indices, inverse)
+    gate_up = x.new_empty((slots, 2 * inter))
+    expected_inter = x.new_empty((slots, inter))
+    sm70_ops.fp8_moe_gemm_sm70_out(
+        gate_up, gathered, offsets, *ptr13, experts, hidden, 2 * inter, 128, False
+    )
+    sm70_ops.silu_and_mul_interleaved(expected_inter, gate_up)
+    sorted_w2 = x.new_empty((slots, hidden))
+    expected = torch.empty_like(x)
+    sm70_ops.fp8_moe_gemm_sm70_out(
+        sorted_w2, expected_inter, offsets, *ptr2, experts, inter, hidden, 128, False
+    )
+    torch.ops._moe_C.moe_unpermute(sorted_w2, weights, inverse, None, top_k, expected)
+
+    indexed_offsets = torch.empty_like(offsets)
+    indexed_rows = torch.empty_like(indices)
+    indexed_inverse = torch.empty_like(inverse)
+    ops.qwen4_fp8_moe_indexed_plan_sm70_out(
+        ids, indexed_offsets, indexed_rows, indexed_inverse
+    )
+    torch.testing.assert_close(indexed_offsets, offsets)
+    torch.testing.assert_close(indexed_rows, indices // top_k)
+    torch.testing.assert_close(indexed_inverse, inverse)
+    actual_inter = torch.empty_like(expected_inter)
+    ops.fp8_moe_indexed_gated_w13_sm70_out(
+        actual_inter, x, indexed_rows, indexed_offsets, *ptr13, False
+    )
+    torch.testing.assert_close(actual_inter, expected_inter, rtol=2e-3, atol=2e-3)
+
+    actual = torch.empty_like(x)
+    ops.fp8_moe_w2_batch_reduce_sm70_out(
+        actual, expected_inter, w2, s2, indexed_offsets, indexed_inverse, weights
+    )
+    torch.testing.assert_close(actual, expected, rtol=2e-3, atol=2e-3)

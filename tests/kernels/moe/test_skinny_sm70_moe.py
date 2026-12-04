@@ -925,8 +925,10 @@ def test_qpn_prefill_matches_m64_and_torch(rows):
     if rows in (65, 128, 256, 257):
         shared = torch.randn(x.shape, device=device, dtype=x.dtype, generator=generator)
         logits = torch.randn(rows, device=device, dtype=x.dtype, generator=generator)
+        prestaged = rows == 257
+        shared_result = x.new_empty((260, 2048)) if prestaged else result
         experts._apply_prefill(
-            result,
+            shared_result,
             x,
             w13,
             w2,
@@ -935,11 +937,15 @@ def test_qpn_prefill_matches_m64_and_torch(rows):
             128,
             shared_out=shared,
             shared_gate_logits=logits,
+            scale_0125=prestaged,
         )
         reference = (
             expected.float() + shared.float() * logits.float().sigmoid()[:, None]
         )
-        torch.testing.assert_close(result.float(), reference, rtol=1e-3, atol=2e-3)
+        actual = shared_result[:rows].float() * (8 if prestaged else 1)
+        torch.testing.assert_close(actual, reference, rtol=1e-3, atol=2e-3)
+        if prestaged:
+            assert torch.count_nonzero(shared_result[rows:]).item() == 0
 
 
 @pytest.mark.parametrize(

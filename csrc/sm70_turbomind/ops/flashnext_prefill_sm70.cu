@@ -885,6 +885,94 @@ void qsa_sparse_page4_fwd_d256_sm70_out(
 
 }  // namespace qsa_sm70
 
+__global__ __launch_bounds__(320, 3) void shared_gate_mul_inplace_kernel(
+    half* __restrict__ out, const half* __restrict__ gate_logits, int H) {
+  __shared__ half s_sig;
+  const int m = blockIdx.x;
+  const int tx = threadIdx.x;
+  if (tx == 0) {
+    const float gf = __half2float(gate_logits[m]);
+    s_sig = __float2half_rn(1.0f / (1.0f + expf(-gf)));
+  }
+  __syncthreads();
+  const half2 sig2 = __halves2half2(s_sig, s_sig);
+  for (int c8 = tx * 8; c8 < H; c8 += blockDim.x * 8) {
+    uint4* row_ptr =
+        reinterpret_cast<uint4*>(out + static_cast<size_t>(m) * H + c8);
+    uint4 v = __ldg(row_ptr);
+    half2* v2 = reinterpret_cast<half2*>(&v);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      v2[i] = __hmul2(v2[i], sig2);
+    }
+    *row_ptr = v;
+  }
+}
+
+void shared_gate_mul_inplace_out(torch::Tensor out, torch::Tensor gate_logits) {
+  const c10::cuda::CUDAGuard guard(out.device());
+  const int M = static_cast<int>(out.size(0));
+  const int H = static_cast<int>(out.size(1));
+  if (M == 0 || H == 0) return;
+  TORCH_CHECK((H & 7) == 0, "shared_gate_mul_inplace requires H % 8 == 0");
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const int threads = (H <= 2560) ? (H >> 3) : 256;
+  shared_gate_mul_inplace_kernel<<<M, threads, 0, stream>>>(
+      reinterpret_cast<half*>(out.data_ptr()),
+      reinterpret_cast<const half*>(gate_logits.data_ptr()), H);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// Generalized fused SiLU*Mul + shared_expert_gate extraction from packed
+// [M, raw_stride] = [shared_gate(inter_s); shared_up(inter_s); shared_eg(1);
+// pad] Works for Qwen4-35B TP1 (512), TP2 (256), TP4 (128).
+__global__ __launch_bounds__(256, 6) void silu_mul_split_gate_gen_kernel(
+    half* __restrict__ act_out, half* __restrict__ gate_logits,
+    const half* __restrict__ raw, int M, int inter_s, int raw_stride) {
+  const int m = blockIdx.x;
+  if (m >= M) return;
+  const int tx = threadIdx.x;
+  const half* row = raw + static_cast<size_t>(m) * raw_stride;
+  const int i_vecs = inter_s >> 3;
+  for (int k = tx; k < i_vecs; k += blockDim.x) {
+    const uint4 g8 = __ldg(reinterpret_cast<const uint4*>(row + k * 8));
+    const uint4 u8 =
+        __ldg(reinterpret_cast<const uint4*>(row + inter_s + k * 8));
+    const half* gh = reinterpret_cast<const half*>(&g8);
+    const half* uh = reinterpret_cast<const half*>(&u8);
+    uint4 out8;
+    half* oh = reinterpret_cast<half*>(&out8);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+      const float gf = __half2float(gh[j]);
+      const half act_h = __float2half_rn(gf / (1.0f + expf(-gf)));
+      oh[j] = __hmul(act_h, uh[j]);
+    }
+    *reinterpret_cast<uint4*>(act_out + static_cast<size_t>(m) * inter_s +
+                              k * 8) = out8;
+  }
+  if (tx == 0) {
+    gate_logits[m] = __ldg(row + 2 * inter_s);
+  }
+}
+
+void silu_mul_split_gate_gen_out(torch::Tensor act_out,
+                                 torch::Tensor gate_logits, torch::Tensor raw) {
+  const c10::cuda::CUDAGuard guard(raw.device());
+  const int M = static_cast<int>(raw.size(0));
+  if (M == 0) return;
+  const int inter_s = static_cast<int>(act_out.size(1));
+  const int raw_stride = static_cast<int>(raw.size(1));
+  TORCH_CHECK((inter_s & 7) == 0 && raw_stride >= 2 * inter_s + 1);
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const int threads = std::min(256, (((inter_s >> 3) + 31) / 32) * 32);
+  silu_mul_split_gate_gen_kernel<<<M, threads, 0, stream>>>(
+      reinterpret_cast<half*>(act_out.data_ptr()),
+      reinterpret_cast<half*>(gate_logits.data_ptr()),
+      reinterpret_cast<const half*>(raw.data_ptr()), M, inter_s, raw_stride);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 namespace hc_p2p {
 
 // Match the HC LL and HCX cold-start peer wait budget.
@@ -1293,6 +1381,14 @@ torch::Tensor wrap_ipc_half_2d(int64_t ptr, int64_t rows, int64_t cols,
 }  // namespace vllm_fn_sm70
 
 TORCH_LIBRARY_FRAGMENT(vllm_sm70_fn_prefill, m) {
+  m.def("shared_gate_mul_inplace(Tensor(a!) out, Tensor gate_logits) -> ()");
+  m.impl("shared_gate_mul_inplace", torch::kCUDA,
+         &vllm_fn_sm70::shared_gate_mul_inplace_out);
+  m.def(
+      "silu_mul_split_gate_gen(Tensor(a!) act_out, Tensor(b!) gate_logits, "
+      "Tensor raw) -> ()");
+  m.impl("silu_mul_split_gate_gen", torch::kCUDA,
+         &vllm_fn_sm70::silu_mul_split_gate_gen_out);
   m.def(
       "hc_p2p_reduce_combine_norm(Tensor(a!) updated, Tensor(b!) normalized, "
       "Tensor hidden, Tensor first, Tensor? second, Tensor injection, "

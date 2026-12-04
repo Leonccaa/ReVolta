@@ -127,6 +127,7 @@ def test_hc_sp_leaves_the_tp_sum_at_the_peer_boundary(monkeypatch, admitted):
         ple=None,
         layer_type="full_attention",
         self_attn=Mock(return_value=projected),
+        mlp=object(),
         _forward_mlp=Mock(return_value=model.HCTensorParallelPartial(projected)),
     )
     monkeypatch.setattr(model, "get_tp_hc_prefill_peer", lambda: admitted or None)

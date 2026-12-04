@@ -28,6 +28,7 @@ from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExpert
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
     moe_align_block_size,
 )
+from vllm.model_executor.layers.fused_moe.runner.shared_experts import SharedExperts
 from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     kMxfp4Static,
@@ -36,6 +37,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
+from vllm.utils.math_utils import round_up
 
 logger = init_logger(__name__)
 
@@ -711,6 +713,78 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
                 expert_map,
                 apply_router_weight_on_input,
             )
+
+    def maybe_apply_prefill_with_shared(
+        self,
+        hidden_states: torch.Tensor,
+        w1: torch.Tensor,
+        w2: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+        activation: MoEActivation,
+        expert_map: torch.Tensor | None,
+        apply_router_weight_on_input: bool,
+        shared_experts: SharedExperts,
+    ) -> torch.Tensor | None:
+        from vllm._sm70_flashnext_prefill_ops import pop_pending_shared_gate_logits
+        from vllm.models.qwen4_exp.nvidia.sm70_hc_prefill_peer import (
+            get_active_hc_prefill_peer,
+        )
+
+        owner = get_active_hc_prefill_peer()
+        shared_mlp = shared_experts._layer
+        if (
+            owner is None
+            or getattr(shared_mlp, "_sm70_hc_prefill_shared_weight", None) is None
+        ):
+            return None
+        shared = shared_experts._output[shared_experts._output_idx]
+        if shared is None:
+            return None
+        gate_logits = pop_pending_shared_gate_logits(shared_mlp.down_proj.weight)
+        rows = hidden_states.shape[0]
+        padded_rows = round_up(rows, 4)
+        ipc_view = None
+        if (
+            self._sm70_skinny_pf_prefill
+            and self._use_qwen4_prefill(hidden_states, w1, topk_ids, activation)
+            and expert_map is None
+            and not apply_router_weight_on_input
+        ):
+            ipc_view = owner.get_next_rs_view(padded_rows)
+        if ipc_view is None:
+            if gate_logits is not None:
+                torch.ops.vllm_sm70_fn_prefill.shared_gate_mul_inplace(
+                    shared, gate_logits
+                )
+            return None
+
+        inter_dim = self.adjust_N_for_activation(w1.size(1), activation)
+        for start in range(0, rows, 8192):
+            end = min(start + 8192, rows)
+            out_end = padded_rows if end == rows else end
+            self._apply_prefill(
+                ipc_view[start:out_end],
+                hidden_states[start:end],
+                w1,
+                w2,
+                topk_weights[start:end],
+                topk_ids[start:end],
+                inter_dim,
+                shared_out=shared[start:end],
+                shared_gate_logits=None
+                if gate_logits is None
+                else gate_logits[start:end],
+                scale_0125=True,
+            )
+        output = ipc_view[:rows]
+        owner.mark_rs_prestaged(
+            output.data_ptr(), shared.data_ptr(), True, ipc_view.data_ptr()
+        )
+        logger.info_once(
+            "SM70 skinny NVFP4 prefill MoE direct-to-RS-IPC with shared expert enabled."
+        )
+        return output
 
     def _apply_prefill(
         self,

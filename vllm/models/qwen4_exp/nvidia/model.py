@@ -109,7 +109,7 @@ from .hyperconnection import (
 )
 from .sm70_fp16_gemv import enable_qwen38_sm70_fp16_gemv
 from .sm70_fp16_hc import enable_qwen38_sm70_fp16_fused_hc
-from .sm70_hc_prefill_peer import get_tp_hc_prefill_peer
+from .sm70_hc_prefill_peer import get_tp_hc_prefill_peer, hc_prefill_peer_context
 
 try:
     from .low_latency_gemm import enable_qwen4_exp_low_latency_gemm
@@ -652,7 +652,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             assert injection is not None
             injection = injection.index_select(0, row_indices)
         elif self.layer_type == "linear_attention":
-            use_direct_attention_output = (
+            use_direct_attention_output = peer_prefill or (
                 envs.VLLM_SM70_TP4_LONG_PREFILL_FUSED_NORM
                 and torch.compiler.is_compiling()
             )
@@ -698,11 +698,25 @@ class Qwen4ExpDecoderLayer(nn.Module):
         )
         if hc_sp:
             block_input = sp_all_gather(block_input)[: positions.shape[-1]]
-        mlp_out = self._forward_mlp(
-            block_input,
-            defer_tp_reduce=hc_sp or self._sm70_hc_ll or hc_ar,
-            dual_moe_partials=dual_moe_partials and not hc_sp,
-        )
+        if (
+            peer_prefill
+            and isinstance(self.mlp, Qwen4ExpSparseMoeBlock)
+            and getattr(self.mlp.shared_expert, "_sm70_hc_prefill_shared_weight", None)
+            is not None
+        ):
+            runner = self.mlp.experts.runner
+            assert isinstance(runner, MoERunner)
+            expert_input, router_logits = self.mlp._prepare_expert_inputs(block_input)
+            shared, routed = runner.forward_tp_partials(expert_input, router_logits)
+            # A prestaged routed tensor already includes shared. The HC consumer
+            # sees both dependencies and skips adding shared again.
+            mlp_out = HCTensorParallelPartial(routed, shared)
+        else:
+            mlp_out = self._forward_mlp(
+                block_input,
+                defer_tp_reduce=hc_sp or self._sm70_hc_ll or hc_ar,
+                dual_moe_partials=dual_moe_partials and not hc_sp,
+            )
         if hc_sp:
             if isinstance(mlp_out, HCTensorParallelPartial):
                 if not peer_prefill:
@@ -1416,6 +1430,12 @@ class Qwen4ExpForCausalLM(
                 communicator.prepare_sm70_hc_prefill_peer(
                     self.scheduler_config.max_num_batched_tokens
                 )
+                if (
+                    communicator.sm70_hc_prefill_peer is not None
+                    and self.vllm_config.kernel_config.sm70_skinny_pf_prefill
+                    and self.vllm_config.lora_config is None
+                ):
+                    self._prepare_hc_sp_shared_experts()
         config = copy.copy(self.vllm_config)
         config.compilation_config = copy.copy(config.compilation_config)
         compilation = config.compilation_config
@@ -1433,6 +1453,33 @@ class Qwen4ExpForCausalLM(
         with set_current_vllm_config(config):
             backbone = _Qwen4ExpHcSpModel(target_model=self.model, vllm_config=config)
         object.__setattr__(self, "_hc_sp_model", backbone)
+
+    def _prepare_hc_sp_shared_experts(self) -> None:
+        from vllm.model_executor.layers.fused_moe.experts.skinny_sm70_moe import (
+            Nvfp4SkinnySm70Experts,
+        )
+        from vllm.model_executor.layers.quantization.modelopt import (
+            ModelOptNvFp4FusedMoE,
+        )
+
+        for layer in self.model.layers:
+            mlp = getattr(layer, "mlp", None)
+            if not isinstance(mlp, Qwen4ExpSparseMoeBlock) or mlp.shared_expert is None:
+                continue
+            runner = mlp.experts.runner
+            quant_method = mlp.experts.quant_method
+            if (
+                isinstance(runner, MoERunner)
+                and runner.can_defer_tp_reduce()
+                and runner.routed_scaling_factor == 1.0
+                and runner.routed_output_transform is None
+                and isinstance(quant_method, ModelOptNvFp4FusedMoE)
+                and quant_method.moe_kernel is not None
+                and not quant_method.mk_can_overlap_shared_experts
+                and type(quant_method.moe_kernel.fused_experts)
+                is Nvfp4SkinnySm70Experts
+            ):
+                mlp.shared_expert.prepare_sm70_hc_prefill_shared_weight()
 
     def prepare_sm70_decode_graph_model(self) -> bool:
         """Create the shared-weight decode compiler just before graph capture."""
@@ -1482,6 +1529,16 @@ class Qwen4ExpForCausalLM(
         backbone: Qwen4ExpModel | _Qwen4ExpHcSpModel = self.model
         if hc_sp:
             backbone = self._hc_sp_model
+            owner = get_tp_hc_prefill_peer()
+            if owner is not None:
+                with hc_prefill_peer_context(owner):
+                    return backbone(
+                        input_ids,
+                        positions,
+                        intermediate_tensors,
+                        inputs_embeds,
+                        **kwargs,
+                    )
         elif envs.VLLM_SM70_QWEN38_DUAL_COMPILE and is_sm70_decode_graph_compiling():
             decode_backbone = self._sm70_decode_graph_model
             if decode_backbone is None:

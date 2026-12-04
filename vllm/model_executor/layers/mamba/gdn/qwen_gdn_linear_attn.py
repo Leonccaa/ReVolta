@@ -4353,7 +4353,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         core_attn_out = core_attn_out.flatten(-2)  # ... h d -> ... (h d)
         profile_start = _sm70_gdn_prefill_profile_start()
         if defer_tp_reduce:
-            proj_out, _ = self.out_proj(core_attn_out, reduce_results=False)
+            from vllm._sm70_flashnext_prefill_ops import (
+                maybe_hc_prefill_output_projection,
+            )
+
+            proj_out = maybe_hc_prefill_output_projection(core_attn_out, self.out_proj)
+            if proj_out is None:
+                proj_out, _ = self.out_proj(core_attn_out, reduce_results=False)
         else:
             proj_out, _ = self.out_proj(core_attn_out)
         _sm70_gdn_prefill_profile_end(

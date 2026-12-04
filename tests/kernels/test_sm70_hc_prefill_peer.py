@@ -5,7 +5,10 @@
 import pytest
 import torch
 
-from vllm._sm70_flashnext_prefill_ops import has_sm70_hc_prefill_peer_ops
+from vllm._sm70_flashnext_prefill_ops import (
+    _hc_prefill_shared_expert,
+    has_sm70_hc_prefill_peer_ops,
+)
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0),
@@ -99,3 +102,18 @@ def test_hc_prefill_peer_reduce_loopback():
             assert sync[p][rank].item() == seq
         assert epoch[0].item() == seq
         assert torch.count_nonzero(banks[rank][slot, rows:]).item() == 0
+
+
+def test_packed_hc_prefill_shared_expert_matches_separate_linears():
+    assert has_sm70_hc_prefill_peer_ops()
+    torch.manual_seed(0)
+    x = (torch.randn((323, 2048), device="cuda") * 0.25).half()
+    gate_up = (torch.randn((256, 2048), device="cuda") * 0.01).half()
+    gate = (torch.randn((1, 2048), device="cuda") * 0.01).half()
+    down = (torch.randn((2048, 128), device="cuda") * 0.05).half()
+    packed = torch.nn.functional.pad(torch.cat((gate_up, gate)), (0, 0, 0, 7))
+    actual = _hc_prefill_shared_expert(x, packed, down)
+    a, b = torch.nn.functional.linear(x, gate_up).chunk(2, dim=-1)
+    shared = torch.nn.functional.linear(torch.nn.functional.silu(a) * b, down)
+    expected = shared * torch.nn.functional.linear(x, gate).sigmoid()
+    torch.testing.assert_close(actual, expected, atol=1e-4, rtol=2e-3)

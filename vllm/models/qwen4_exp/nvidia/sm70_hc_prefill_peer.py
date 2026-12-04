@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """TP4 NVLink prefill reduction from 1CatAI/1Cat-vLLM #1705."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
@@ -57,11 +60,14 @@ class HcPrefillPeerRuntime:
     def _next_rs_slot_ptr(self) -> int:
         return self.rs_ptrs[self.rank] + (self._rs_ep_host & 1) * self.rs_bank_bytes
 
+    def can_prestage_rows(self, padded_rows: int) -> bool:
+        return (
+            _MIN_ROWS <= padded_rows <= self.padded_max_rows
+            and not torch.cuda.is_current_stream_capturing()
+        )
+
     def get_next_rs_view(self, padded_rows: int) -> torch.Tensor | None:
-        if (
-            not _MIN_ROWS <= padded_rows <= self.padded_max_rows
-            or torch.cuda.is_current_stream_capturing()
-        ):
+        if not self.can_prestage_rows(padded_rows):
             return None
         return torch.ops.vllm_sm70_fn_prefill.wrap_ipc_half_2d(
             self._next_rs_slot_ptr(),
@@ -179,6 +185,29 @@ class HcPrefillPeerRuntime:
                 if rank != self.rank:
                     ops.sm70_ring_close_mem_handle(pointer)
             CustomAllreduce.free_shared_buffer(self.rs_ptrs, rank=self.rank)
+
+
+_ACTIVE_PEER: ContextVar[HcPrefillPeerRuntime | None] = ContextVar(
+    "qwen4exp_hc_prefill_peer", default=None
+)
+
+
+@contextmanager
+def hc_prefill_peer_context(owner: HcPrefillPeerRuntime):
+    token = _ACTIVE_PEER.set(owner)
+    try:
+        yield
+    finally:
+        _ACTIVE_PEER.reset(token)
+
+
+def get_active_hc_prefill_peer() -> HcPrefillPeerRuntime | None:
+    return _ACTIVE_PEER.get()
+
+
+@torch.compiler.assume_constant_result
+def hc_prefill_peer_active() -> bool:
+    return get_active_hc_prefill_peer() is not None
 
 
 def get_tp_hc_prefill_peer() -> HcPrefillPeerRuntime | None:

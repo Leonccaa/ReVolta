@@ -1947,12 +1947,22 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 encoded_layer_name,
             )
         flat_output = attn_output.flatten(1)
-        if reduce_results is None:
-            projected_output, _ = self.o_proj(flat_output)
-        else:
-            projected_output, _ = self.o_proj(
-                flat_output, reduce_results=reduce_results
+        projected_output = None
+        if reduce_results is False and output is None and row_indices is None:
+            from vllm._sm70_flashnext_prefill_ops import (
+                maybe_hc_prefill_output_projection,
             )
+
+            projected_output = maybe_hc_prefill_output_projection(
+                flat_output, self.o_proj
+            )
+        if projected_output is None:
+            if reduce_results is None:
+                projected_output, _ = self.o_proj(flat_output)
+            else:
+                projected_output, _ = self.o_proj(
+                    flat_output, reduce_results=reduce_results
+                )
         if output is not None:
             output.copy_(projected_output)
         return projected_output

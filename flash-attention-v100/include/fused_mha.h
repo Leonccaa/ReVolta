@@ -29,6 +29,13 @@ at::Tensor flash_attention_decode_paged(
     const int window_size_right, const std::optional<at::Tensor>& anchor_lens,
     const int64_t anchored_window);
 
+at::Tensor flash_attention_dflash_draft_gqa4_decode(
+    const at::Tensor& q, const at::Tensor& k_cache, const at::Tensor& v_cache,
+    at::Tensor& out, const at::Tensor& block_table, const at::Tensor& seq_lens,
+    at::Tensor& tmp_out, at::Tensor& max_logits, at::Tensor& exp_sums,
+    const double softmax_scale, const int64_t window_size_left,
+    const int64_t num_partitions);
+
 at::Tensor flash_attention_decode_paged_xqa(
     const at::Tensor& q, const at::Tensor& k_cache, const at::Tensor& v_cache,
     std::optional<at::Tensor>& out_, const at::Tensor& block_table,

@@ -1287,6 +1287,58 @@ def _get_flash_ops():
     )
 
 
+_flash_attn_dflash_draft_gqa4_decode = None
+_flash_attn_dflash_draft_gqa4_checked = False
+
+
+def _get_flash_dflash_draft_gqa4_op():
+    """Load the SM70 tensor-core causal sliding-window DFlash draft decoder."""
+    global _flash_attn_dflash_draft_gqa4_decode
+    global _flash_attn_dflash_draft_gqa4_checked
+    if not _flash_attn_dflash_draft_gqa4_checked:
+        _flash_attn_dflash_draft_gqa4_checked = True
+        try:
+            from flash_attn_v100 import (
+                flash_attn_dflash_draft_gqa4_available,
+                flash_attn_dflash_draft_gqa4_decode,
+            )
+        except ImportError:
+            return None
+        if flash_attn_dflash_draft_gqa4_available():
+            _flash_attn_dflash_draft_gqa4_decode = flash_attn_dflash_draft_gqa4_decode
+    return _flash_attn_dflash_draft_gqa4_decode
+
+
+def _dflash_draft_gqa4_allowed(
+    layer: torch.nn.Module,
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    value_cache: torch.Tensor,
+    attn_metadata,
+    *,
+    kv_cache_dtype: str,
+    window_size: tuple[int, int],
+) -> bool:
+    """Causal sliding-window DFlash draft blocks: D128, GQA4, 8-64 rows."""
+    rows = int(query.shape[0])
+    return (
+        bool(getattr(layer, "is_dflash_draft_attn", False))
+        and window_size[0] >= 0
+        and window_size[1] == 0
+        and query.dtype == torch.float16
+        and query.shape[2] == 128
+        and key_cache.shape[2] > 0
+        and query.shape[1] == 4 * key_cache.shape[2]
+        and kv_cache_dtype in ("auto", "float16", "bfloat16")
+        and key_cache.dtype == torch.float16
+        and value_cache.dtype == torch.float16
+        and 8 <= rows <= 64
+        and rows % 8 == 0
+        and int(getattr(attn_metadata, "max_query_len", 0)) % 8 == 0
+        and _get_flash_dflash_draft_gqa4_op() is not None
+    )
+
+
 def _get_flash_grouped_verify_op():
     """Load the optional exact SM70 DFlash2 grouped verifier."""
     global _flash_attn_grouped_verify_paged
@@ -6252,6 +6304,36 @@ class FlashAttnV100Impl(TritonAttentionImpl):
             _record_route("prefill_smallq_e4m3_grouped_fp32")
             return
         window_size = self._flash_v100_window_size(causal=True)
+        if _dflash_draft_gqa4_allowed(
+            layer,
+            query,
+            key_cache,
+            value_cache,
+            attn_metadata,
+            kv_cache_dtype=self.kv_cache_dtype,
+            window_size=window_size,
+        ):
+            draft_op = _get_flash_dflash_draft_gqa4_op()
+            assert draft_op is not None
+            draft_op(
+                query,
+                key_cache,
+                value_cache,
+                block_table,
+                seq_lens,
+                softmax_scale=self.scale,
+                out=out,
+                window_size_left=window_size[0],
+            )
+            logger.info_once(
+                "FLASH_ATTN_V100 DFlash draft GQA4 tensor-core decode active "
+                "(rows=%d, window_left=%d).",
+                int(query.shape[0]),
+                window_size[0],
+                scope="process",
+            )
+            _record_route("prefill_smallq_dflash_draft_gqa4")
+            return
         if self._smallq_decode_xqa_allowed(
             query,
             key_cache,

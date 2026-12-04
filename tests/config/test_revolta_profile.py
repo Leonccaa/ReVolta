@@ -278,6 +278,33 @@ def test_qwen4_35b_native_gdn_verifier_override_survives(profile, monkeypatch):
     assert os.environ[name] == "0"
 
 
+@pytest.mark.parametrize(
+    ("config", "method", "expected"),
+    [
+        (_qwen4_35b, "mtp", "1"),
+        (_qwen4_35b, "dflash", "1"),
+        (_qwen4_35b, None, None),
+        (model, "mtp", None),
+        (model, "dflash", None),
+    ],
+)
+def test_qwen4_35b_spec_prefers_replicated_batch_hc(profile, config, method, expected):
+    name = "VLLM_SM70_QWEN38_HC_PREFER_REPLICATED"
+    assert profile.apply_revolta_profile(
+        config(), 4, is_sm70=True, speculative_method=method
+    )
+    assert os.environ.get(name) == expected
+
+
+def test_qwen4_35b_replicated_batch_hc_override_survives(profile, monkeypatch):
+    name = "VLLM_SM70_QWEN38_HC_PREFER_REPLICATED"
+    monkeypatch.setenv(name, "0")
+    assert profile.apply_revolta_profile(
+        _qwen4_35b(), 4, is_sm70=True, speculative_method="dflash"
+    )
+    assert os.environ[name] == "0"
+
+
 @pytest.mark.parametrize("tp", [1, 2, 8])
 def test_other_tp_does_not_mutate_environment(profile, tp):
     assert not profile.apply_revolta_profile(model(), tp, is_sm70=True)

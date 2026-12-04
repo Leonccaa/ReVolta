@@ -62,6 +62,12 @@ AWQ_MTP_WIDE_VERIFY_DEFAULTS = {
 # weights and MTP3 on four PCIe V100s the native verifier raised single-request
 # decode from 50.8 to 51.9 verification steps per second.
 QWEN4_35B_MTP_DEFAULTS = {"VLLM_SM70_MTP_GDN_NATIVE_VERIFY": "1"}
+# The Flash-Next TP4 batched-HC chain is built for hidden 2560 only, so the
+# Qwen4-35B-A3B MTP and DFlash2 verify batches (2..16 rows) reach a fused HC
+# only through the replicated packs. Custom all-reduce reports PCIe TP4 as
+# fully connected, which would otherwise skip them. About 688.5 MiB more per
+# rank for the target model.
+QWEN4_35B_SPEC_DEFAULTS = {"VLLM_SM70_QWEN38_HC_PREFER_REPLICATED": "1"}
 NVFP4_DEFAULTS = {
     "VLLM_SM70_MTP_Q8_PREFILL_MMQ": "1",
     "VLLM_SM70_NVFP4_QWEN38_MOE_RAW_SCALE": "1",
@@ -572,6 +578,10 @@ def apply_revolta_profile(
             defaults.update(mtp_planar_kv_defaults)
     if speculative_method == "mtp" and _has_qwen4_35b_gdn_shape(model_config):
         defaults.update(QWEN4_35B_MTP_DEFAULTS)
+    if speculative_method in ("mtp", "dflash") and _has_qwen4_35b_gdn_shape(
+        model_config
+    ):
+        defaults.update(QWEN4_35B_SPEC_DEFAULTS)
     if interconnect_mode != "no_p2p":
         defaults.update(CUSTOM_AR_DEFAULTS)
     if speculative_method in ("mtp", "dflash") and is_nvlink_auto_profile(

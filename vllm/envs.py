@@ -5090,8 +5090,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         category="experimental",
         declared_default="False",
-        effective_default="False",
-        automatic_conditions=(),
+        effective_default=(
+            "False; the Qwen4-35B-A3B MTP and DFlash2 profile enables it."
+        ),
+        automatic_conditions=(
+            "vllm/revolta_profile.py:apply_revolta_profile enables this for MTP "
+            "and DFlash2 on the Qwen4-35B-A3B geometry (hidden 2048, 16 key and "
+            "32 value GDN heads of dimension 128). Explicit values win.",
+        ),
         acceleration_paths=("MTP verifier",),
         user_visible=False,
     ),

@@ -379,15 +379,8 @@ class DelegatingParser(Parser):
             request=request,
             content=content,
             enable_auto_tools=enable_auto_tools,
-            # The token IDs behind the content, cut where the reasoning
-            # parser cut the text, for tool parsers that read them.
-            content_token_ids=(
-                model_output_token_ids
-                if self._reasoning_parser is None or content == model_output
-                else self._reasoning_parser.extract_content_ids(
-                    list(model_output_token_ids)
-                )
-            ),
+            model_output=model_output,
+            model_output_token_ids=model_output_token_ids,
         )
 
         # Build output items
@@ -463,7 +456,8 @@ class DelegatingParser(Parser):
         request: ResponsesRequest,
         content: str | None,
         enable_auto_tools: bool,
-        content_token_ids: Sequence[int] | None = None,
+        model_output: str,
+        model_output_token_ids: Sequence[int],
     ) -> tuple[list[FunctionCall], str | None]:
         """
         TODO(qandrew): merge _parse_tool_calls_from_content
@@ -511,17 +505,13 @@ class DelegatingParser(Parser):
             and (request.tool_choice == "auto" or request.tool_choice is None)
         ):
             # Automatic Tool Call Parsing
-            if content_token_ids is None:
-                tool_call_info = self._tool_parser.extract_tool_calls(
-                    content if content is not None else "",
-                    request=request,  # type: ignore
-                )
-            else:
-                tool_call_info = self._tool_parser.extract_tool_calls_with_token_ids(
-                    content if content is not None else "",
-                    content_token_ids,
-                    request=request,  # type: ignore
-                )
+            tool_call_info = self._tool_parser.extract_tool_calls_from_content(
+                content,
+                request,
+                model_output,
+                model_output_token_ids,
+                self._reasoning_parser,
+            )
             if tool_call_info is not None and tool_call_info.tools_called:
                 function_calls.extend(
                     FunctionCall(

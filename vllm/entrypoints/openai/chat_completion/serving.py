@@ -1225,14 +1225,6 @@ class OpenAIServingChat(OpenAIServing):
                 reasoning = None
                 content = output.text
 
-            # The token IDs behind the content, cut where the reasoning
-            # parser cut the text, for tool parsers that read them.
-            content_token_ids = (
-                output.token_ids
-                if reasoning_parser is None or content == output.text
-                else reasoning_parser.extract_content_ids(list(output.token_ids))
-            )
-
             auto_tools_called = False
             # if auto tools are not enabled, and a named tool choice using
             #   outlines is not being used
@@ -1242,7 +1234,8 @@ class OpenAIServingChat(OpenAIServing):
                 content=content,
                 enable_auto_tools=self.enable_auto_tools,
                 tool_parser_cls=self.tool_parser,
-                content_token_ids=content_token_ids,
+                output=output,
+                reasoning_parser=reasoning_parser,
             )
             if is_mistral_tokenizer(tokenizer):
                 from vllm.tool_parsers.mistral_tool_parser import MistralToolCall

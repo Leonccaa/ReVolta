@@ -99,17 +99,12 @@ class ResponsesParser:
         if self.tool_parser_cls is not None:
             # Tool parsers can retain token offsets within a completion.
             tool_parser = self.tool_parser_cls(self.tokenizer, self.request.tools)
-            content_token_ids = (
-                output.token_ids
-                if content == output.text
-                else self.reasoning_parser_instance.extract_content_ids(
-                    list(output.token_ids)
-                )
-            )
-            tool_call_info = tool_parser.extract_tool_calls_with_token_ids(
-                content if content is not None else "",
-                content_token_ids,
-                request=self.request,  # type: ignore
+            tool_call_info = tool_parser.extract_tool_calls_from_content(
+                content,
+                self.request,
+                output.text,
+                output.token_ids,
+                self.reasoning_parser_instance,
             )
             if tool_call_info is not None and tool_call_info.tools_called:
                 function_calls.extend(

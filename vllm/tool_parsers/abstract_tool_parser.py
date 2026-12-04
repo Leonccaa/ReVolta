@@ -6,6 +6,7 @@ import json
 import os
 from collections.abc import Callable, Sequence
 from functools import cached_property
+from typing import TYPE_CHECKING, cast
 
 from openai.types.responses import (
     ResponseFormatTextJSONSchemaConfig,
@@ -38,6 +39,9 @@ from vllm.tool_parsers.utils import (
 )
 from vllm.utils.collection_utils import is_list_of
 from vllm.utils.import_utils import import_from_path
+
+if TYPE_CHECKING:
+    from vllm.reasoning.abs_reasoning_parsers import ReasoningParser
 
 __all__ = ["Tool"]
 
@@ -202,6 +206,27 @@ class ToolParser:
         the same delimiters, as its streaming path does.
         """
         return self.extract_tool_calls(model_output, request)
+
+    def extract_tool_calls_from_content(
+        self,
+        content: str | None,
+        request: ChatCompletionRequest | ResponsesRequest,
+        model_output: str,
+        token_ids: Sequence[int],
+        reasoning_parser: "ReasoningParser | None",
+    ) -> ExtractedToolCallInformation:
+        """Slice off reasoning only for tool parsers that use token IDs."""
+        tool_request = cast(ChatCompletionRequest, request)
+        if (
+            type(self).extract_tool_calls_with_token_ids
+            is ToolParser.extract_tool_calls_with_token_ids
+        ):
+            return self.extract_tool_calls(content or "", tool_request)
+        if reasoning_parser is not None and content != model_output:
+            token_ids = reasoning_parser.extract_content_ids(list(token_ids))
+        return self.extract_tool_calls_with_token_ids(
+            content or "", token_ids, tool_request
+        )
 
     def extract_tool_calls_streaming(
         self,

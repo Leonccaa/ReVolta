@@ -277,6 +277,19 @@ def fused_topk(
     )
 
     if scoring_func == "softmax":
+        # The native 256-expert selection is an explicit option; when it is
+        # set it takes precedence over the packed selector below.
+        if (
+            topk == 8
+            and envs.VLLM_SM70_QWEN38_NATIVE_ROUTER_TOPK
+            and renormalize
+            and ops.try_native_router_top8_e256(
+                topk_weights, topk_ids, token_expert_indices, gating_output
+            )
+        ):
+            logger.info_once("SM70 Qwen4 E256/K8 native router enabled for M=%d.", M)
+            return topk_weights, topk_ids, token_expert_indices
+
         if (
             envs.VLLM_SM70_QWEN38_ROUTER_TOPK
             and 1 <= M <= 16
@@ -316,17 +329,6 @@ def fused_topk(
             getattr(torch.ops.vllm_sm70_router, name)(
                 topk_weights, topk_ids, token_expert_indices, gating_output
             )
-            return topk_weights, topk_ids, token_expert_indices
-
-        if (
-            topk == 8
-            and envs.VLLM_SM70_QWEN38_NATIVE_ROUTER_TOPK
-            and renormalize
-            and ops.try_native_router_top8_e256(
-                topk_weights, topk_ids, token_expert_indices, gating_output
-            )
-        ):
-            logger.info_once("SM70 Qwen4 E256/K8 native router enabled for M=%d.", M)
             return topk_weights, topk_ids, token_expert_indices
 
         topk_func = dispatch_topk_softmax_func(

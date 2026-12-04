@@ -130,6 +130,8 @@ def test_native_router_wide_dispatch(monkeypatch, rows, enabled):
 )
 def test_native_e256_router_dispatch(monkeypatch, rows, enabled, expected):
     monkeypatch.setattr(mod.envs, "VLLM_SM70_QWEN38_NATIVE_ROUTER_TOPK", enabled)
+    # The packed selector has its own cases; keep it out of this dispatch.
+    monkeypatch.setattr(mod.envs, "VLLM_SM70_QWEN38_ROUTER_TOPK", False)
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
     monkeypatch.setattr(mod.current_platform, "is_device_capability", lambda _: True)
     monkeypatch.setattr(mod, "_sm70_native_router_available", lambda: True)

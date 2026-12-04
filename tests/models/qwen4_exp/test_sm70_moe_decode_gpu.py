@@ -11,8 +11,12 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.experts.skinny_sm70_moe import (
     Nvfp4SkinnySm70Experts,
     _ScaleCaches,
+    qpn_prepack,
 )
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import fused_topk
+from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
+    break_fp4_bytes,
+)
 from vllm.models.qwen4_exp.nvidia import sm70_moe_decode as moe
 from vllm.v1.worker.workspace import WorkspaceManager
 
@@ -33,7 +37,7 @@ def fp32_reductions():
 
 
 @torch.inference_mode()
-@pytest.mark.parametrize("rows", [4, 16, 17, 24, 32, 48, 64])
+@pytest.mark.parametrize("rows", [4, 8, 16, 17, 24, 25, 32, 40, 41, 48, 64])
 def test_qwen4_block_matches_stepwise_skinny(monkeypatch, fp32_reductions, rows):
     assert moe._enabled()
     device = torch.device("cuda")
@@ -127,3 +131,70 @@ def test_qwen4_block_matches_stepwise_skinny(monkeypatch, fp32_reductions, rows)
     x.mul_(0.875)
     graph.replay()
     torch.testing.assert_close(captured, ordinary_skinny(x), atol=2e-3, rtol=1e-2)
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("rows", [8, 16, 17, 24, 25, 32, 40, 41, 48, 64])
+def test_w2_shared_matches_torch_and_graph(fp32_reductions, rows):
+    device = torch.device("cuda")
+    gen = torch.Generator(device=device).manual_seed(42)
+    codes = torch.randint(
+        256, (2048, 64), device=device, dtype=torch.uint8, generator=gen
+    )
+    scales = torch.randint(
+        53, 59, (2048, 8), device=device, dtype=torch.uint8, generator=gen
+    )
+    weight = (
+        break_fp4_bytes(codes, torch.float32)
+        * scales.view(torch.float8_e4m3fn).float().repeat_interleave(16, dim=1)
+        * 2**-5
+    )
+    packed, packed_scales = qpn_prepack(codes, scales)
+    global_scale = torch.tensor([2**-5], device=device)
+    inter = torch.randn((rows * 8, 128), device=device, generator=gen).half() * 0.1
+    x = torch.randn((rows, 2048), device=device, generator=gen).half() * 0.1
+    act = torch.randn((rows, 128), device=device, generator=gen).half() * 0.1
+    down = torch.randn((2048, 128), device=device, generator=gen).half() * 0.03
+    gate = torch.randn((1, 2048), device=device, generator=gen).half() * 0.03
+    weights = torch.rand((rows, 8), device=device, generator=gen)
+    weights /= weights.sum(dim=1, keepdim=True)
+    perm = torch.arange(rows * 8, device=device, dtype=torch.int32)
+    gids = torch.zeros(rows * 8, device=device, dtype=torch.int32)
+    goff = torch.full((rows * 8 + 1,), rows * 8, device=device, dtype=torch.int32)
+    goff[0] = 0
+    out = torch.empty_like(x)
+
+    def run():
+        torch.ops._C.skinny_moe_qpn_w2_reduce_shared_sm70(
+            out,
+            inter,
+            packed,
+            packed_scales,
+            global_scale,
+            weights,
+            perm,
+            gids,
+            goff,
+            x,
+            act,
+            down,
+            gate,
+            0,
+        )
+
+    def reference():
+        routed = (inter.float() @ weight.T).half().float().view(rows, 8, 2048)
+        routed = (routed * weights[:, :, None]).sum(dim=1).half()
+        shared = (act.float() @ down.float().T).half()
+        gate_value = (x.float() @ gate.float().T).half().float().sigmoid().half()
+        return (routed.float() + (shared * gate_value).float()).half()
+
+    run()
+    torch.testing.assert_close(out, reference(), atol=2e-3, rtol=1e-2)
+    graph = torch.cuda.CUDAGraph()
+    torch.accelerator.synchronize()
+    with torch.cuda.graph(graph):
+        run()
+    inter.mul_(0.875)
+    graph.replay()
+    torch.testing.assert_close(out, reference(), atol=2e-3, rtol=1e-2)

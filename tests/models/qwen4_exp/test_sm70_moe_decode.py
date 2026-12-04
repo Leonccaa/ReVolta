@@ -244,7 +244,12 @@ def test_qwen4_forward_or_original(
         (12, True, ["router", "shared_up"]),
         (15, True, ["router", "shared_up"]),
         (16, True, ["router", "shared_up"]),
+        (17, True, ["shared_up"]),
+        (24, True, ["shared_up"]),
+        (32, True, ["shared_up"]),
         (40, True, ["shared_up"]),
+        (48, True, ["shared_up"]),
+        (64, True, ["shared_up"]),
     ],
 )
 def test_qwen4_native_stage_order(monkeypatch, rows, fused_projection, first):
@@ -564,6 +569,5 @@ def test_qwen4_chunked_decode_dispatch(monkeypatch, fp8_block, rows, fp8):
     x = torch.arange(rows * 2048, dtype=torch.float32).reshape(rows, 2048).half()
     result = moe._forward(x, "mlp")
     assert torch.equal(result, x + 1)
-    limit = 16 if fp8 else 40
-    assert calls == [min(limit, rows - i) for i in range(0, rows, limit)]
+    assert calls == ([min(16, rows - i) for i in range(0, rows, 16)] if fp8 else [rows])
     assert reductions == [1]

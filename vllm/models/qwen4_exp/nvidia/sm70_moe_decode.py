@@ -47,7 +47,7 @@ if TYPE_CHECKING:
     from .model import Qwen4ExpSparseMoeBlock
 
 logger = init_logger(__name__)
-MAX_ROWS = 40
+MAX_ROWS = 64
 FP8_MAX_ROWS = 16
 DECODE_MAX_ROWS = 64
 
@@ -507,17 +507,7 @@ def _forward(x: torch.Tensor, name: str, reduce_results: bool = True) -> torch.T
             assert isinstance(runner, MoERunner)
             # Consume the same cold-start layer slot as ordinary moe_forward_shared.
             get_layer_from_name(_resolve_layer_name(runner._encode_layer_name()))
-            if x.shape[0] <= MAX_ROWS:
-                out = _local_output(x, block, experts)
-            else:
-                out = torch.empty_like(x)
-                for start in range(0, x.shape[0], MAX_ROWS):
-                    _local_output(
-                        x[start : start + MAX_ROWS],
-                        block,
-                        experts,
-                        out[start : start + MAX_ROWS],
-                    )
+            out = _local_output(x, block, experts)
             logger.info_once("SM70 Qwen4 NVFP4 Skinny block-level MoE decode enabled.")
             return (
                 runner._maybe_reduce_final_output(out, 2048) if reduce_results else out

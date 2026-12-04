@@ -651,7 +651,7 @@ __global__ void __launch_bounds__(32 * SPLITK) skinny_nvfp4_moe_qpn_w13_silu(
 }
 
 // 3-in-1 fused W2 + shared_down_gated + weighted_reduce for Qwen4-35B TP4
-// decode (K=128, N=2048, topk=8, 1 <= M <= 40).
+// decode (K=128, N=2048, topk=8, 1 <= M <= 64).
 // Grid = <<<64, 1024>>> (32 warps/CTA):
 //   - Warps 0..27 (28 warps): grouped NVFP4 W2 directly into smem
 //     `values[MaxM*8][32]` (ZERO y2 HBM write/read!).
@@ -679,7 +679,7 @@ __global__ void __launch_bounds__(1024, 1)
 
   __shared__ __align__(16) half values[MaxM * kTopK][32];
   __shared__ half s_gate[MaxM];
-  __shared__ __align__(16) half s_act[MaxM][kInter + 8];
+  __shared__ __align__(16) half s_act[MaxM <= 40 ? MaxM : 1][kInter + 8];
   __shared__ float s_sh_red[3][8][32];
   __shared__ __align__(16) half s_shared[MaxM][32];
 
@@ -779,11 +779,13 @@ __global__ void __launch_bounds__(1024, 1)
         s_gate[rr] = __float2half_rn(1.0f / (1.0f + expf(-rounded)));
       }
     }
-    for (int idx = stid * 8; idx < tokens * kInter; idx += 128 * 8) {
-      const int rr = idx / kInter, kk = idx % kInter;
-      *reinterpret_cast<uint4*>(&s_act[rr][kk]) =
-          __ldg(reinterpret_cast<const uint4*>(shared_act +
-                                               (size_t)rr * kInter + kk));
+    if constexpr (MaxM <= 40) {
+      for (int idx = stid * 8; idx < tokens * kInter; idx += 128 * 8) {
+        const int rr = idx / kInter, kk = idx % kInter;
+        *reinterpret_cast<uint4*>(&s_act[rr][kk]) =
+            __ldg(reinterpret_cast<const uint4*>(shared_act +
+                                                 (size_t)rr * kInter + kk));
+      }
     }
     // Load shared_down_w once into registers and reuse across all 8-row groups.
     const half* wrow = shared_down_w + (size_t)(tile * 32 + col) * kInter;
@@ -804,9 +806,15 @@ __global__ void __launch_bounds__(1024, 1)
         const int g = sw * 2 + s;
         uint4 a = make_uint4(0, 0, 0, 0), b = a;
         if (r < gm) {
-          a = *reinterpret_cast<const uint4*>(&s_act[first_row + r][g * 16]);
-          b = *reinterpret_cast<const uint4*>(
-              &s_act[first_row + r][g * 16 + 8]);
+          if constexpr (MaxM <= 40) {
+            a = *reinterpret_cast<const uint4*>(&s_act[first_row + r][g * 16]);
+            b = *reinterpret_cast<const uint4*>(
+                &s_act[first_row + r][g * 16 + 8]);
+          } else {
+            const half* act = shared_act + (size_t)(first_row + r) * kInter;
+            a = __ldg(reinterpret_cast<const uint4*>(act + g * 16));
+            b = __ldg(reinterpret_cast<const uint4*>(act + g * 16 + 8));
+          }
         }
         SKINNY_MMA_8N8K4(sh_acc, a.x, a.y, wlo[s].x, wlo[s].y);
         SKINNY_MMA_8N8K4(sh_acc, a.z, a.w, wlo[s].z, wlo[s].w);
@@ -1122,7 +1130,7 @@ void skinny_moe_qpn_w2_reduce_shared_sm70(
               out.is_contiguous() && out.dim() == 2 && out.size(1) == 2048);
   const c10::cuda::CUDAGuard device_guard(out.device());
   const int64_t T = out.size(0);
-  TORCH_CHECK(T >= 1 && T <= 40, "w2_reduce_shared supports M 1..40, got ", T);
+  TORCH_CHECK(T >= 1 && T <= 64, "w2_reduce_shared supports M 1..64, got ", T);
   const int64_t S = T * 8;
   TORCH_CHECK(inter.size(0) == S && inter.size(1) == 128 &&
               inter.is_contiguous() && hidden_x.size(0) == T &&
@@ -1159,8 +1167,10 @@ void skinny_moe_qpn_w2_reduce_shared_sm70(
     LAUNCH_W2_RS_M(8);
   } else if (T <= 24) {
     LAUNCH_W2_RS_M(24);
-  } else {
+  } else if (T <= 40) {
     LAUNCH_W2_RS_M(40);
+  } else {
+    LAUNCH_W2_RS_M(64);
   }
 #undef LAUNCH_W2_RS_M
 #undef LAUNCH_W2_RS

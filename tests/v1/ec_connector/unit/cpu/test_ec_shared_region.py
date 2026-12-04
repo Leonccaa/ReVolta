@@ -6,7 +6,10 @@ import contextlib
 import ctypes
 import errno
 import mmap
+import multiprocessing
 import os
+import signal
+import time
 import uuid
 from unittest.mock import MagicMock, patch
 
@@ -396,3 +399,52 @@ def test_pin_memory_noop_without_cuda(region):
 def test_cleanup_is_idempotent(region):
     region.cleanup()
     region.cleanup()  # fixture calls a third time — must not raise
+
+
+# ── orphan reaping ───────────────────────────────────────────────────────────
+
+
+def _hold_region(engine_id: str, ready) -> None:
+    """Create a region and hold it, without cleanup, until killed."""
+    ECSharedRegion(engine_id=engine_id, num_blocks=4, block_size_bytes=64)
+    ready.set()
+    while True:
+        time.sleep(1)
+
+
+def _start_holder(engine_id: str):
+    ctx = multiprocessing.get_context("fork")
+    ready = ctx.Event()
+    proc = ctx.Process(target=_hold_region, args=(engine_id, ready))
+    proc.start()
+    assert ready.wait(30)
+    return proc
+
+
+def test_sigkilled_region_is_reaped_on_next_start():
+    """A region left behind by a SIGKILLed process is removed when the next
+    region is created."""
+    engine_id = str(uuid.uuid4())
+    path = f"/dev/shm/vllm_ec_{engine_id}.mmap"
+    proc = _start_holder(engine_id)
+    os.kill(proc.pid, signal.SIGKILL)
+    proc.join(10)
+    assert os.path.exists(path), "SIGKILL skips cleanup, so the file remains"
+
+    with _region():
+        assert not os.path.exists(path)
+
+
+def test_region_in_use_is_not_reaped():
+    """A region held by a live process survives another engine's start."""
+    engine_id = str(uuid.uuid4())
+    path = f"/dev/shm/vllm_ec_{engine_id}.mmap"
+    proc = _start_holder(engine_id)
+    try:
+        with _region():
+            assert os.path.exists(path)
+    finally:
+        proc.kill()
+        proc.join(10)
+    with _region():
+        assert not os.path.exists(path)

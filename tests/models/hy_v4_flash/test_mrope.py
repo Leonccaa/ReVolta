@@ -10,7 +10,11 @@ import torch
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.models.hy_v4_flash.sm70.cache import IndexPoolDecodeWorkspace, QuerySpan
 from vllm.models.hy_v4_flash.sm70.indexpool import FlashCompressedIndexer, expand_groups
-from vllm.models.hy_v4_flash.sm70.rotary import apply_rotary, rotary_phases
+from vllm.models.hy_v4_flash.sm70.rotary import (
+    DecodeRotaryRows,
+    apply_rotary,
+    rotary_phases,
+)
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils.torch_utils import set_default_torch_dtype
 
@@ -63,18 +67,27 @@ def test_interleaved_mrope(grids, theta):
     x = torch.randn(
         text.numel(), 64, generator=torch.Generator().manual_seed(17)
     ).half()
+    row_table = DecodeRotaryRows(torch.arange(text.numel() + 1), 64)
     cos, sin = rotary_phases(axes, inv_freq)
     ref_cos, ref_sin = reference_phases(axes, inv_freq)
     assert_bits(cos, ref_cos)
     assert_bits(sin, ref_sin)
     assert_bits(apply_rotary(x, cos, sin), reference_rotate(x, ref_cos, ref_sin))
+    row_table.prepare(axes, inv_freq)
+    row_cos, row_sin = row_table.cache[: text.numel()].chunk(2, dim=-1)
+    assert_bits(row_cos, cos)
+    assert_bits(row_sin, sin)
+    assert_bits(
+        apply_rotary(x, row_cos, row_sin), reference_rotate(x, ref_cos, ref_sin)
+    )
     angles = text.float()[:, None] * inv_freq
     for rope_positions in (text, text.repeat(3, 1)):
-        cos, sin = rotary_phases(rope_positions, inv_freq)
-        assert_bits(cos, angles.cos())
-        assert_bits(sin, angles.sin())
+        row_table.prepare(rope_positions, inv_freq)
+        assert_bits(row_cos, angles.cos())
+        assert_bits(row_sin, angles.sin())
         assert_bits(
-            apply_rotary(x, cos, sin), reference_rotate(x, angles.cos(), angles.sin())
+            apply_rotary(x, row_cos, row_sin),
+            reference_rotate(x, angles.cos(), angles.sin()),
         )
 
 
@@ -178,15 +191,12 @@ def test_indexpool_open_group_rope(cpu_vllm, image):
         metadata = SimpleNamespace(
             index_workspace=workspace, block_table=table[None], seq_lens=logical[sl] + 1
         )
-        cos, sin = rotary_phases(rope[..., sl], inv_freq)
         selected = indexer.decode_groups(
             token_keys[sl],
             head_weights[sl],
             q_c[sl],
             rope[..., sl],
             inv_freq,
-            cos,
-            sin,
             metadata,
             metadata,
             slots,
@@ -213,6 +223,18 @@ def test_indexpool_open_group_rope(cpu_vllm, image):
             assert_bits(workspace.raw[0], raw[2])
             assert_bits(workspace.rope_positions[:, 0], axes[:, 8])
             assert_bits(pool[1, :3], expected)
+            group_rope = DecodeRotaryRows(torch.arange(3), 64)
+            for theta in (1e4, 1e7):
+                inv = 1.0 / theta ** (torch.arange(0, 64, 2, dtype=torch.float32) / 64)
+                group_rope.prepare(workspace.rope_positions[:, :1], inv)
+                cos, sin = group_rope.cache[:1].chunk(2, dim=-1)
+                group_cos, group_sin = reference_phases(axes[:, 8:9], inv)
+                assert_bits(cos, group_cos)
+                assert_bits(sin, group_sin)
+                assert_bits(
+                    apply_rotary(pooled[2:3], cos, sin),
+                    reference_rotate(pooled[2:3], group_cos, group_sin),
+                )
     assert_bits(
         ring[1, logical[-4:] % indexer.ring],
         torch.cat((keys[-4:].float(), axes[:, -4:].T.float()), dim=1),

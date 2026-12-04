@@ -3,6 +3,7 @@
 
 """Hy4 Flash text MLA with a shared paged reader for both layer types."""
 
+from collections.abc import Iterable
 from math import lcm
 from typing import TYPE_CHECKING, cast
 
@@ -10,6 +11,7 @@ import torch
 from torch import nn
 
 from vllm import _custom_ops as ops
+from vllm.config import VllmConfig
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.layernorm import RMSNorm
@@ -48,7 +50,7 @@ from .kernels import (
     paged_attention,
     paged_attention_torch,
 )
-from .rotary import apply_rotary, rotary_phases
+from .rotary import DecodeRotaryRows, apply_rotary, rotary_phases
 from .skinny import install_skinny_projections
 from .splitk import decode_workspace_specs, paged_attention_splitk
 from .swa import window_indices
@@ -58,7 +60,32 @@ if TYPE_CHECKING:
     from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryLayer
 
 
+def bind_decode_rope(
+    layers: Iterable["HYV4FlashAttention"], config: VllmConfig, device: torch.device
+) -> None:
+    """Allocate shared decode rows and assign their writers in layer order."""
+    rows = config.scheduler_config.max_num_seqs * decode_query_len(config)
+    row_ids = torch.arange(rows, device=device)
+    token_rope: dict[bool, DecodeRotaryRows] = {}
+    group_rope = None
+    for layer in layers:
+        window = layer.is_window_layer
+        layer.prepare_decode_rope = window not in token_rope
+        if layer.prepare_decode_rope:
+            token_rope[window] = DecodeRotaryRows(row_ids, layer.qk_rope_head_dim)
+        layer.decode_rope = token_rope[window]
+        if (indexer := layer.indexer) is not None:
+            if group_rope is None:
+                group_rope = DecodeRotaryRows(row_ids, indexer.rope_dim)
+            indexer.decode_token_rope = layer.decode_rope
+            indexer.decode_group_rope = group_rope
+            indexer.prepare_decode_rope = layer.prepare_decode_rope
+
+
 class HYV4FlashAttention(nn.Module):
+    decode_rope: DecodeRotaryRows
+    prepare_decode_rope: bool
+
     def __init__(self, vllm_config, config, layer_idx, topk_indices_buffer, prefix):
         super().__init__()
         # TP axes follow vLLM PR #68296. The KV-A and
@@ -235,8 +262,8 @@ class HYV4FlashAttention(nn.Module):
         indexer_inputs: list[torch.Tensor],
         q_c: torch.Tensor,
         rope_positions: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
+        cos: torch.Tensor | None,
+        sin: torch.Tensor | None,
         metadata: dict[str, FlashMetadata],
     ) -> torch.Tensor:
         main = metadata[self.attn.prefix]
@@ -268,8 +295,6 @@ class HYV4FlashAttention(nn.Module):
                     q_c[:tokens],
                     rope_positions[..., :tokens],
                     self.inv_freq,
-                    cos[:tokens],
-                    sin[:tokens],
                     metadata[self.indexer.k_cache.prefix],
                     metadata[self.indexer.tail_cache.prefix],
                     active_slots,
@@ -288,6 +313,7 @@ class HYV4FlashAttention(nn.Module):
                 self.dcp_rank,
             )
         else:
+            assert cos is not None and sin is not None
             counts = self._eager_slots(
                 indexer_inputs, q_c, rope_positions, cos, sin, metadata, indices, page
             )
@@ -638,16 +664,23 @@ class HYV4FlashAttention(nn.Module):
         q = self.q_b_proj(q_c)[0].view(-1, self.num_local_heads, self.qk_head_dim)
         kv_c, k_pe = kv.split((self.kv_lora_rank, self.qk_rope_head_dim), -1)
         kv_c = self.kv_a_layernorm(kv_c.contiguous())
-        cos, sin = rotary_phases(rope_positions, self.inv_freq)
         q_nope, q_pe = q.split((self.qk_nope_head_dim, self.qk_rope_head_dim), -1)
-        q_pe = apply_rotary(q_pe, cos[:, None], sin[:, None])
-        k_pe = apply_rotary(k_pe, cos, sin)
 
         metadata = cast(
             dict[str, FlashMetadata] | None, get_forward_context().attn_metadata
         )
         main = None if metadata is None else metadata[self.attn.prefix]
         tokens = 0 if main is None else main.num_actual_tokens
+        if q.is_cuda and main is not None and main.decode:
+            if self.prepare_decode_rope:
+                self.decode_rope.prepare(rope_positions[..., :tokens], self.inv_freq)
+            self.decode_rope.apply_(q_pe[:tokens], k_pe[:tokens])
+            cos = sin = None
+        else:
+            cos, sin = rotary_phases(rope_positions, self.inv_freq)
+            q_pe = apply_rotary(q_pe, cos[:, None], sin[:, None])
+            k_pe = apply_rotary(k_pe, cos, sin)
+
         if (
             q.is_cuda
             and self.is_window_layer

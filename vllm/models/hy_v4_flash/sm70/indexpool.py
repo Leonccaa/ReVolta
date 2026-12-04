@@ -29,7 +29,7 @@ from .kernels import (
     index_prefill_scores,
     index_scores,
 )
-from .rotary import apply_rotary, rotary_phases
+from .rotary import DecodeRotaryRows, apply_rotary, rotary_phases
 
 
 def pool_page_ids(
@@ -70,6 +70,10 @@ def expand_groups(
 
 class FlashCompressedIndexer(nn.Module):
     """Coarse-only Hy4 IndexPool with FP16 pages and an open-group raw ring."""
+
+    decode_token_rope: DecodeRotaryRows
+    decode_group_rope: DecodeRotaryRows
+    prepare_decode_rope: bool
 
     def __init__(self, vllm_config: VllmConfig, config, prefix: str, block_size: int):
         super().__init__()
@@ -174,8 +178,6 @@ class FlashCompressedIndexer(nn.Module):
         q_c: torch.Tensor,
         rope_positions: torch.Tensor,
         inv_freq: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
         metadata: FlashMetadata,
         tail_metadata: FlashMetadata,
         slots: torch.Tensor,
@@ -229,11 +231,18 @@ class FlashCompressedIndexer(nn.Module):
         pooled = self.key_norm((values * gates.softmax(dim=1)).sum(dim=1)).to(
             keys.dtype
         )
-        if rope_positions.ndim == 1:
-            group_positions = group_positions[0]
-        group_cos, group_sin = rotary_phases(group_positions, inv_freq)
+        if keys.is_cuda:
+            if self.prepare_decode_rope:
+                # All sparse rings record the same coordinates for each logical key.
+                self.decode_group_rope.prepare(group_positions, inv_freq)
+            self.decode_group_rope.apply_(pooled[..., -self.rope_dim :])
+        else:
+            if rope_positions.ndim == 1:
+                group_positions = group_positions[0]
+            group_cos, group_sin = rotary_phases(group_positions, inv_freq)
+            pooled = self._rotate(pooled, group_cos, group_sin)
         store_decode_group[(rows,)](
-            self._rotate(pooled, group_cos, group_sin),
+            pooled,
             metadata.seq_lens,
             slots,
             table,
@@ -263,7 +272,11 @@ class FlashCompressedIndexer(nn.Module):
         elif groups == 0:
             return None
         query = self.query_projection(q_c)[0].view(rows, self.num_heads, self.dim)
-        query = self._rotate(query, cos[:, None], sin[:, None])
+        if keys.is_cuda:
+            self.decode_token_rope.apply_(query[..., -self.rope_dim :])
+        else:
+            cos, sin = rotary_phases(rope_positions, inv_freq)
+            query = self._rotate(query, cos[:, None], sin[:, None])
         weights = head_weights.float() * (self.num_heads**-0.5 * self.dim**-0.5)
         if self.volta_score:
             from .index_scores_tc import index_scores_tc

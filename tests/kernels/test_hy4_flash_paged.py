@@ -21,7 +21,7 @@ from vllm.forward_context import set_forward_context
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.models.hy_v4_flash.nvidia.model import HYV4FlashForCausalLM
 from vllm.models.hy_v4_flash.sm70 import indexpool
-from vllm.models.hy_v4_flash.sm70.attention import HYV4FlashAttention
+from vllm.models.hy_v4_flash.sm70.attention import HYV4FlashAttention, bind_decode_rope
 from vllm.models.hy_v4_flash.sm70.kernels import index_scores, paged_attention
 from vllm.models.hy_v4_flash.sm70.swa import window_indices
 from vllm.platforms import current_platform
@@ -167,6 +167,7 @@ class PagedLayer:
         self.layer = model
         self.config = config
         self.device = model.topk_indices_buffer.device
+        bind_decode_rope((model,), config, self.device)
         self.owners = [model.attn]
         if model.indexer is not None:
             self.owners += [model.indexer.k_cache, model.indexer.tail_cache]

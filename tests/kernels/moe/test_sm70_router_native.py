@@ -25,6 +25,41 @@ def buffers(m):
     ]
 
 
+def test_e256_k8_four_row_plan_matches_padded_plan():
+    def routed(logits):
+        rows = logits.size(0)
+        slots = rows * 8
+        weights = logits.new_empty((rows, 8), dtype=torch.float32)
+        perm = logits.new_empty((slots,), dtype=torch.int32)
+        gids = torch.empty_like(perm)
+        offsets = perm.new_empty((slots + 1,))
+        torch.ops.vllm_sm70_router.select_and_plan_e256_k8(
+            weights, perm, gids, offsets, logits
+        )
+
+        torch.testing.assert_close(
+            perm.sort().values,
+            torch.arange(slots, device=perm.device, dtype=perm.dtype),
+        )
+        sorted_ids = gids.repeat_interleave(offsets.diff(), output_size=slots)
+        ids = torch.empty_like(perm).scatter_(0, perm.long(), sorted_ids)
+        return weights, ids.view(rows, 8)
+
+    gen = torch.Generator(device="cuda").manual_seed(89)
+    logits = torch.randn(4, 256, device="cuda", dtype=torch.float16, generator=gen)
+    weights, ids = routed(logits)
+    ref_weights, ref_ids = routed(torch.cat((logits, logits[:1])))
+    assert torch.equal(ids, ref_ids[:4])
+    assert torch.equal(weights, ref_weights[:4])
+
+    # Equal maxima from both halves must still rank by ascending expert id.
+    logits[:, 120:132] = 8.0
+    weights, ids = routed(logits)
+    ref_weights, ref_ids = routed(torch.cat((logits, logits[:1])))
+    assert torch.equal(ids, ref_ids[:4])
+    assert torch.equal(weights, ref_weights[:4])
+
+
 def control(logits, output):
     m = logits.size(0)
     if m > 16:

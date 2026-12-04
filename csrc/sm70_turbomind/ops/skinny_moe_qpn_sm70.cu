@@ -489,18 +489,17 @@ __global__ void __launch_bounds__(128, 8) skinny_nvfp4_moe_qpn_w2_nt4(
 // Fused W13 (gate+up) + SiLU*mul grouped MoE QPN kernel for decode (RB=1).
 // Each CTA computes BOTH gate tile `tile` and up tile `tile + N_half/32`,
 // loading activation rows `x` ONCE instead of twice, reusing a single 16 KB
-// `cs[SPLITK][256]` smem reduction buffer (first for gate, then for up),
+// `cs[SPLITK][256]` smem reduction buffer for gate and up,
 // and writing SiLU(half(gate)) * half(up) directly to `inter_slots[S, N_half]`.
-template <int SPLITK, int SCALE_MODE = SCALE_NVFP4_FP8_16>
+template <int SPLITK, int SCALE_MODE = SCALE_NVFP4_FP8_16, int MaxRows = 8>
 __global__ void __launch_bounds__(32 * SPLITK) skinny_nvfp4_moe_qpn_w13_silu(
     const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
     const float* __restrict__ gscales, const half* __restrict__ x,
     half* __restrict__ inter_slots, const int* __restrict__ perm,
     const int* __restrict__ gids, const int* __restrict__ goff, int N_half,
     int K, int topk) {
-  constexpr int MMAX = 8;
-  __shared__ const half* xrows[MMAX];
-  __shared__ int slots[MMAX];
+  __shared__ const half* xrows[MaxRows];
+  __shared__ int slots[MaxRows];
   __shared__ __align__(16) float cs[SPLITK][256];
 
   const int grp = blockIdx.y;
@@ -511,11 +510,14 @@ __global__ void __launch_bounds__(32 * SPLITK) skinny_nvfp4_moe_qpn_w13_silu(
 
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   const int tile = blockIdx.x;
-  const int half_tiles = N_half >> 5;
+  const int hidden = MaxRows == 4 ? 2048 : K;
+  const int intermediate = MaxRows == 4 ? 128 : N_half;
+  const int experts_per_token = MaxRows == 4 ? 8 : topk;
+  const int half_tiles = intermediate >> 5;
   const int total_tiles = half_tiles * 2;
   const int qp = (lane >> 2) & 3;
   const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
-  const int G = K >> 4, Gq = G / SPLITK;
+  const int G = hidden >> 4, Gq = G / SPLITK;
   const int g0 = warp * Gq;
   const uint2* cb_g = reinterpret_cast<const uint2*>(qcodes) +
                       ((size_t)e * total_tiles + tile) * G * 32 + lane;
@@ -529,14 +531,14 @@ __global__ void __launch_bounds__(32 * SPLITK) skinny_nvfp4_moe_qpn_w13_silu(
       qscales + ((size_t)e * total_tiles + tile + half_tiles) * SG * 32 + lane;
   const half2 gm2 = __float2half2_rn(gscales[e] * 16384.f);
 
-  for (int base = 0; base < cnt; base += MMAX) {
-    const int rows = min(MMAX, cnt - base);
+  for (int base = 0; base < cnt; base += MaxRows) {
+    const int rows = min(MaxRows, cnt - base);
     __syncthreads();
-    if (threadIdx.x < MMAX) {
+    if (threadIdx.x < MaxRows) {
       const int m = threadIdx.x;
       const int slot = m < rows ? perm[beg + base + m] : 0;
       slots[m] = slot;
-      xrows[m] = x + (size_t)(slot / topk) * K;
+      xrows[m] = x + (size_t)(slot / experts_per_token) * hidden;
     }
     __syncthreads();
 
@@ -576,6 +578,36 @@ __global__ void __launch_bounds__(32 * SPLITK) skinny_nvfp4_moe_qpn_w13_silu(
       SKINNY_MMA_8N8K4(cu, A1[2], A1[3], Bu[6], Bu[7]);
     }
 
+    if constexpr (MaxRows == 4) {
+      // The four live rows of each projection fit side by side in cs.
+      if (lane < 16) {
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+          const int row = (i & 2) | (lane & 1);
+          const int col = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+          const int index = row * 32 + qp * 8 + col;
+          cs[warp][index] = cg[i];
+          cs[warp][index + MaxRows * 32] = cu[i];
+        }
+      }
+      __syncthreads();
+      if (threadIdx.x < rows * 32) {
+        const int row = threadIdx.x >> 5, col = threadIdx.x & 31;
+        float vg = 0.f, vu = 0.f;
+#pragma unroll
+        for (int w = 0; w < SPLITK; w++) {
+          vg += cs[w][threadIdx.x];
+          vu += cs[w][threadIdx.x + MaxRows * 32];
+        }
+        const float gf = __half2float(__float2half_rn(vg));
+        const float uf = __half2float(__float2half_rn(vu));
+        const float act = (gf / (1.0f + expf(-gf))) * uf;
+        inter_slots[(size_t)slots[row] * intermediate + (size_t)tile * 32 +
+                    col] = __float2half_rn(act);
+      }
+      continue;
+    }
+
     // Pass 1: reduce gate across SPLITK warps into thread-local register.
 #pragma unroll
     for (int i = 0; i < 8; i++) {
@@ -611,8 +643,8 @@ __global__ void __launch_bounds__(32 * SPLITK) skinny_nvfp4_moe_qpn_w13_silu(
         const float gf = __half2float(__float2half_rn(vg_saved));
         const float uf = __half2float(__float2half_rn(vu));
         const float act = (gf / (1.0f + expf(-gf))) * uf;
-        inter_slots[(size_t)slots[row] * N_half + (size_t)tile * 32 + col] =
-            __float2half_rn(act);
+        inter_slots[(size_t)slots[row] * intermediate + (size_t)tile * 32 +
+                    col] = __float2half_rn(act);
       }
     }
   }
@@ -1047,8 +1079,8 @@ void skinny_moe_qpn_w13_silu_sm70(torch::Tensor x, torch::Tensor qcodes,
   const dim3 grid((unsigned)(N_half / 32), (unsigned)S);
   auto stream = at::cuda::getCurrentCUDAStream();
 
-#define LAUNCH_W13_SILU_S(SPv, SMv)                                         \
-  skinny_nvfp4_moe_qpn_w13_silu<SPv, SMv>                                   \
+#define LAUNCH_W13_SILU_S(SPv, SMv, ROWS)                                   \
+  skinny_nvfp4_moe_qpn_w13_silu<SPv, SMv, ROWS>                             \
       <<<grid, dim3(32 * SPv), 0, stream>>>(                                \
           qcodes.data_ptr<uint8_t>(), qscales.data_ptr<uint8_t>(),          \
           gscales.data_ptr<float>(),                                        \
@@ -1057,20 +1089,22 @@ void skinny_moe_qpn_w13_silu_sm70(torch::Tensor x, torch::Tensor qcodes,
           perm.data_ptr<int>(), gids.data_ptr<int>(), goff.data_ptr<int>(), \
           (int)N_half, (int)K, (int)topk)
 
-#define LAUNCH_W13_SILU(SPv)                       \
-  do {                                             \
-    if (scale_mode == SCALE_MXFP4_E8M0_32)         \
-      LAUNCH_W13_SILU_S(SPv, SCALE_MXFP4_E8M0_32); \
-    else                                           \
-      LAUNCH_W13_SILU_S(SPv, SCALE_NVFP4_FP8_16);  \
+#define LAUNCH_W13_SILU(SPv, ROWS)                       \
+  do {                                                   \
+    if (scale_mode == SCALE_MXFP4_E8M0_32)               \
+      LAUNCH_W13_SILU_S(SPv, SCALE_MXFP4_E8M0_32, ROWS); \
+    else                                                 \
+      LAUNCH_W13_SILU_S(SPv, SCALE_NVFP4_FP8_16, ROWS);  \
   } while (0)
 
   if (splitk == 8) {
-    LAUNCH_W13_SILU(8);
+    LAUNCH_W13_SILU(8, 8);
   } else if (splitk == 10) {
-    LAUNCH_W13_SILU(10);
+    LAUNCH_W13_SILU(10, 8);
+  } else if (T == 4 && K == 2048 && N_half == 128 && E == 256 && topk == 8) {
+    LAUNCH_W13_SILU(16, 4);
   } else {
-    LAUNCH_W13_SILU(16);
+    LAUNCH_W13_SILU(16, 8);
   }
 #undef LAUNCH_W13_SILU
 #undef LAUNCH_W13_SILU_S

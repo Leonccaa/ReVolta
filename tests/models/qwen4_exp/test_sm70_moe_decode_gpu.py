@@ -101,6 +101,10 @@ def test_qwen4_block_matches_stepwise_skinny(monkeypatch, fp32_reductions):
         expected = ordinary_skinny(x)
         actual = moe._local_output(x, block, experts)
         torch.testing.assert_close(actual, expected, atol=2e-3, rtol=1e-2)
+        if rows == 4:
+            padded = moe._local_output(torch.cat((x, x[:1])), block, experts)
+            # Five rows select the original W13 epilogue with the same split-K.
+            torch.testing.assert_close(actual, padded[:rows], atol=0, rtol=0)
         graph = torch.cuda.CUDAGraph()
         torch.accelerator.synchronize()
         with torch.cuda.graph(graph):

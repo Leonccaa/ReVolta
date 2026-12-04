@@ -267,7 +267,7 @@ __device__ __forceinline__ void select_row_e256_k8(const half* logits,
 
 // 2-warp-per-row fast Top-8 router for E=256, 1 <= m <= 8 (single CTA),
 // optionally fused with O(1) skinny route planning (DoPlan=true).
-template <bool DoPlan = false>
+template <bool DoPlan = false, bool FourRows = false>
 static __global__ void select_e256_k8_m8_kernel(
     const half* __restrict__ logits, float* __restrict__ weights,
     int* __restrict__ ids, int* __restrict__ source, int* __restrict__ perm,
@@ -287,7 +287,7 @@ static __global__ void select_e256_k8_m8_kernel(
   const int row = warp >> 1;
   const int sub = warp & 1;
 
-  if constexpr (DoPlan) {
+  if constexpr (DoPlan && !FourRows) {
     if (tid < 256) s_counts[tid] = 0;
   }
 
@@ -344,15 +344,29 @@ static __global__ void select_e256_k8_m8_kernel(
         }
       }
     } else {
-      unsigned c0 = lane < 16 ? s_cand[row][lane] : 0u;
       unsigned own_winner = 0;
       float largest = 0.0f;
+      if constexpr (FourRows) {
+        // The two descending lists form a bitonic sequence when the second
+        // is reversed. The maxima contain the best eight of the sixteen keys.
+        const int rank = lane & 7;
+        unsigned best = max(s_cand[row][rank], s_cand[row][15 - rank]);
 #pragma unroll
-      for (int rank = 0; rank < 8; ++rank) {
-        const unsigned winner = warp_max(c0);
-        if (rank == 0) largest = unpack(winner);
-        if (lane == rank) own_winner = winner;
-        if (c0 == winner) c0 = 0u;
+        for (int d = 4; d > 0; d >>= 1) {
+          const unsigned other = __shfl_xor_sync(0xffffffffu, best, d, 8);
+          best = (rank & d) ? min(best, other) : max(best, other);
+        }
+        own_winner = best;
+        largest = unpack(__shfl_sync(0xffffffffu, best, 0, 8));
+      } else {
+        unsigned c0 = lane < 16 ? s_cand[row][lane] : 0u;
+#pragma unroll
+        for (int rank = 0; rank < 8; ++rank) {
+          const unsigned winner = warp_max(c0);
+          if (rank == 0) largest = unpack(winner);
+          if (lane == rank) own_winner = winner;
+          if (c0 == winner) c0 = 0u;
+        }
       }
       float exponential = 0.0f;
       if (lane < 8) {
@@ -384,7 +398,38 @@ static __global__ void select_e256_k8_m8_kernel(
     }
   }
 
-  if constexpr (DoPlan) {
+  if constexpr (FourRows) {
+    // Sort the 32 slots by (expert, original slot). Every group start can
+    // then write its offset and expert without a histogram or atomics.
+    __syncthreads();
+    if (warp == 0) {
+      unsigned entry = (static_cast<unsigned>(s_ids[lane]) << 5) | lane;
+#pragma unroll
+      for (int size = 2; size <= 32; size <<= 1) {
+#pragma unroll
+        for (int d = size >> 1; d > 0; d >>= 1) {
+          const unsigned other = __shfl_xor_sync(0xffffffffu, entry, d);
+          const bool take_min = ((lane & size) == 0) == ((lane & d) == 0);
+          entry = take_min ? min(entry, other) : max(entry, other);
+        }
+      }
+      const unsigned expert = entry >> 5;
+      const unsigned previous = __shfl_up_sync(0xffffffffu, expert, 1);
+      const bool first = lane == 0 || expert != previous;
+      const unsigned starts = __ballot_sync(0xffffffffu, first);
+      perm[lane] = entry & 31u;
+      if (first) {
+        const int group = __popc(starts & ((1u << lane) - 1u));
+        gids[group] = expert;
+        goff[group] = lane;
+      }
+      if (lane >= __popc(starts)) {
+        gids[lane] = 0;
+        goff[lane] = 32;
+      }
+      if (lane == 0) goff[32] = 32;
+    }
+  } else if constexpr (DoPlan) {
     __syncthreads();
     const int num_slots = m * 8;
     if (tid < num_slots) {

@@ -129,11 +129,13 @@ void select_and_plan_e256_k8(torch::Tensor weights, torch::Tensor perm,
       "Expected contiguous CUDA outputs for select_and_plan_e256_k8");
   if (m <= 8) {
     const int threads = m * 64 < 256 ? 256 : m * 64;
-    vllm::sm70_router::select_e256_k8_m8_kernel<true>
-        <<<1, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
-            reinterpret_cast<const half*>(logits.data_ptr()),
-            weights.data_ptr<float>(), nullptr, nullptr, perm.data_ptr<int>(),
-            gids.data_ptr<int>(), goff.data_ptr<int>(), m);
+    const auto kernel =
+        m == 4 ? vllm::sm70_router::select_e256_k8_m8_kernel<true, true>
+               : vllm::sm70_router::select_e256_k8_m8_kernel<true>;
+    kernel<<<1, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
+        reinterpret_cast<const half*>(logits.data_ptr()),
+        weights.data_ptr<float>(), nullptr, nullptr, perm.data_ptr<int>(),
+        gids.data_ptr<int>(), goff.data_ptr<int>(), m);
   } else {
     vllm::sm70_router::select_and_plan_e256_k8_batch_kernel<<<
         1, 256, 0, at::cuda::getCurrentCUDAStream()>>>(

@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <string>
 #include <type_traits>
 #include <vector>
 
@@ -383,7 +384,7 @@ struct GdnRecurrentSmem {
   float s_grev[kGdnS];   //    256 B -> Total = 62,976 B (<= 64 KB on 80 SMs!)
 };
 
-template <bool UNIFORM_TILES, int kGdnH>
+template <int kTileCols, int kGdnH>
 __global__ __launch_bounds__(256, 1) void fn_gdn_recurrent_kernel(
     const half* __restrict__ q,      // [1, T, 4, 128]
     const half* __restrict__ k,      // [1, T, 4, 128]
@@ -405,10 +406,11 @@ __global__ __launch_bounds__(256, 1) void fn_gdn_recurrent_kernel(
   const int cta_id = blockIdx.x;
   const int bb = blockIdx.y;
   int bh = 0, col_start = 0, bv = 16;
-  if constexpr (UNIFORM_TILES) {
-    bh = cta_id >> 3;
-    col_start = (cta_id & 7) * 16;
-    bv = 16;
+  if constexpr (kTileCols != 0) {
+    constexpr int kTilesPerHead = kGdnV / kTileCols;
+    bh = cta_id / kTilesPerHead;
+    col_start = (cta_id % kTilesPerHead) * kTileCols;
+    bv = kTileCols;
   } else {
     // Exact 80-CTA decomposition across all 80 V100 SMs (zero idle SMs!):
     // Heads 0..7: 7 CTAs each (24, 24, 16, 16, 16, 16, 16) = 56 CTAs
@@ -822,7 +824,7 @@ __global__ __launch_bounds__(256, 1) void fn_gdn_recurrent_kernel(
   }
 }
 
-template <int kGdnH>
+template <int kGdnH, bool kWideBatch>
 void launch_gdn_chunk_fwd_fused_sm70(
     const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
     const torch::Tensor& a_bar_buf, const torch::Tensor& p_buf,
@@ -834,9 +836,11 @@ void launch_gdn_chunk_fwd_fused_sm70(
     const torch::Tensor& out, const std::optional<torch::Tensor>& final_state,
     double scale, bool use_initial_state, bool state_layout_vlk,
     bool inplace_final_state, bool store_final_state) {
-  // Eight value heads reuse the uniform 16-column recurrence tiles.
-  constexpr bool kUniformTiles = kGdnH == 8;
-  constexpr int kRecurrentCtas = kUniformTiles ? 8 * kGdnH : 80;
+  // 1CatAI/1Cat-vLLM#1705: wider tiles reuse Q/K and chunk scratch
+  // when 16-column tiles need more than one wave.
+  constexpr int kTileCols = kWideBatch ? 32 : (kGdnH == 8 ? 16 : 0);
+  constexpr int kRecurrentCtas =
+      kTileCols == 0 ? 80 : kGdnH * (kGdnV / kTileCols);
   const c10::cuda::CUDAGuard guard(q.device());
   const int cur_dev = q.device().index();
   const int num_chunks = static_cast<int>(chunk_indices.size(0));
@@ -860,7 +864,7 @@ void launch_gdn_chunk_fwd_fused_sm70(
         fn_gdn_cumsum_kkt_prep_ap_kernel<half, int64_t, kGdnH>,
         cudaFuncAttributePreferredSharedMemoryCarveout, 100));
     C10_CUDA_CHECK(cudaFuncSetAttribute(
-        fn_gdn_recurrent_kernel<kUniformTiles, kGdnH>,
+        fn_gdn_recurrent_kernel<kTileCols, kGdnH>,
         cudaFuncAttributeMaxDynamicSharedMemorySize, kRecSmem));
     configured_gdn_fused_devs[cur_dev] = true;
   }
@@ -928,7 +932,7 @@ void launch_gdn_chunk_fwd_fused_sm70(
                       ? final_state->data_ptr<float>()
                       : nullptr;
 
-  fn_gdn_recurrent_kernel<kUniformTiles, kGdnH>
+  fn_gdn_recurrent_kernel<kTileCols, kGdnH>
       <<<dim3(kRecurrentCtas, real_batch), 256, kRecSmem, stream>>>(
           reinterpret_cast<const half*>(q.data_ptr()),
           reinterpret_cast<const half*>(k.data_ptr()),
@@ -943,6 +947,7 @@ void launch_gdn_chunk_fwd_fused_sm70(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+template <bool kWideBatch>
 void gdn_chunk_fwd_fused_sm70_out(
     torch::Tensor q, torch::Tensor k, torch::Tensor v, torch::Tensor a_bar_buf,
     torch::Tensor p_buf, torch::Tensor g_cs_buf, torch::Tensor g_raw,
@@ -953,13 +958,13 @@ void gdn_chunk_fwd_fused_sm70_out(
     bool use_initial_state, bool state_layout_vlk, bool inplace_final_state,
     bool store_final_state) {
   if (v.size(2) == 8) {
-    launch_gdn_chunk_fwd_fused_sm70<8>(
+    launch_gdn_chunk_fwd_fused_sm70<8, kWideBatch>(
         q, k, v, a_bar_buf, p_buf, g_cs_buf, g_raw, b, initial_state,
         cu_seqlens, chunk_indices, state_indices, has_initial_state, out,
         final_state, scale, use_initial_state, state_layout_vlk,
         inplace_final_state, store_final_state);
   } else {
-    launch_gdn_chunk_fwd_fused_sm70<12>(
+    launch_gdn_chunk_fwd_fused_sm70<12, false>(
         q, k, v, a_bar_buf, p_buf, g_cs_buf, g_raw, b, initial_state,
         cu_seqlens, chunk_indices, state_indices, has_initial_state, out,
         final_state, scale, use_initial_state, state_layout_vlk,
@@ -972,16 +977,20 @@ void gdn_chunk_fwd_fused_sm70_out(
 }  // namespace vllm_fn_sm70
 
 TORCH_LIBRARY(vllm_sm70_fn_prefill, m) {
-  m.def(
-      "gdn_chunk_fwd_fused_sm70(Tensor q, Tensor k, Tensor v, "
+  const std::string args =
+      "(Tensor q, Tensor k, Tensor v, "
       "Tensor(a!) a_bar_buf, Tensor(b!) p_buf, Tensor(c!) g_cs_buf, "
       "Tensor g_raw, Tensor b, Tensor(d!) initial_state, Tensor cu_seqlens, "
       "Tensor chunk_indices, Tensor? state_indices, Tensor? has_initial_state, "
       "Tensor(e!) out, Tensor(f!)? final_state, float scale, "
       "bool use_initial_state, bool state_layout_vlk, "
-      "bool inplace_final_state, bool store_final_state) -> ()");
+      "bool inplace_final_state, bool store_final_state) -> ()";
+  m.def(("gdn_chunk_fwd_fused_sm70" + args).c_str());
   m.impl("gdn_chunk_fwd_fused_sm70", torch::kCUDA,
-         &vllm_fn_sm70::gdn_sm70::gdn_chunk_fwd_fused_sm70_out);
+         &vllm_fn_sm70::gdn_sm70::gdn_chunk_fwd_fused_sm70_out<false>);
+  m.def(("gdn_chunk_fwd_fused_wide_sm70" + args).c_str());
+  m.impl("gdn_chunk_fwd_fused_wide_sm70", torch::kCUDA,
+         &vllm_fn_sm70::gdn_sm70::gdn_chunk_fwd_fused_sm70_out<true>);
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {

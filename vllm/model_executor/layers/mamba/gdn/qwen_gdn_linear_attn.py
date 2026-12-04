@@ -2003,6 +2003,7 @@ def flashqla_sm70_chunk_gated_delta_rule(
     gate_is_exp: bool = False,
     *,
     allow_native: bool = False,
+    wide_batch: bool = False,
 ):
     use_original_tilelang = _sm70_flashqla_original_prefill_enabled()
     if use_original_tilelang:
@@ -2134,7 +2135,14 @@ def flashqla_sm70_chunk_gated_delta_rule(
                 if has_initial_state is not None
                 else None
             )
-            torch.ops.vllm_sm70_fn_prefill.gdn_chunk_fwd_fused_sm70(
+            use_wide = wide_batch and num_v_heads == 8 and cu_arg.numel() > 2
+            native = torch.ops.vllm_sm70_fn_prefill
+            launch_chunk = (
+                native.gdn_chunk_fwd_fused_wide_sm70
+                if use_wide
+                else native.gdn_chunk_fwd_fused_sm70
+            )
+            launch_chunk(
                 q_arg,
                 k_arg,
                 v_arg,
@@ -2158,7 +2166,7 @@ def flashqla_sm70_chunk_gated_delta_rule(
             )
             _log_runtime_route_once(
                 "Using native SM70 %d-CTA HMMA GDN chunk prefill path.",
-                64 if num_v_heads == 8 else 80,
+                32 if use_wide else (64 if num_v_heads == 8 else 80),
             )
         else:
             _, _, out, _, final_state = chunk_gated_delta_rule_fwd_sm70_tilelang(
@@ -2270,6 +2278,11 @@ class ChunkGatedDeltaRule(CustomOp):
         vllm_config = get_current_vllm_config()
         backend, active_backend = _resolve_gdn_prefill_backend(vllm_config)
         self.gdn_prefill_backend = active_backend
+        self._sm70_gdn_prefill_roofline = (
+            vllm_config.kernel_config.sm70_gdn_prefill_roofline
+            and vllm_config.model_config is not None
+            and vllm_config.model_config.get_hidden_size() == 2048
+        )
 
         if (
             backend in ("flashinfer", "cutedsl", "flashqla_sm70")
@@ -2392,6 +2405,7 @@ class ChunkGatedDeltaRule(CustomOp):
             core_attn_out=core_attn_out,
             gate_is_exp=gate_is_exp,
             allow_native=self._use_v2_model_runner,
+            wide_batch=self._sm70_gdn_prefill_roofline,
         )
         return o, final_state
 
@@ -2628,6 +2642,17 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self._prefill_kernels_warmed_up = False
         builds_on_accelerator = self.dt_bias.device.type not in ("cpu", "meta")
         is_sm70 = builds_on_accelerator and current_platform.is_device_capability(70)
+        self._sm70_prefill_sigmoid_norm = (
+            is_sm70
+            and vllm_config.use_v2_model_runner
+            and vllm_config.kernel_config.sm70_gdn_prefill_roofline
+            and self.hidden_size == 2048
+            and self.num_v_heads // self.tp_size == 8
+            and self.head_v_dim == 128
+            and self.norm.activation == "sigmoid"
+            and envs.VLLM_SM70_GDN_NATIVE_PREFILL
+            and flashnext_prefill_ops.has_sm70_flashnext_prefill_ops()
+        )
         if (
             is_sm70
             and vllm_config.use_v2_model_runner
@@ -4221,6 +4246,20 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         layer_name: LayerNameType,
     ) -> torch.Tensor:
         """RMSNormGated of ``[tokens * heads, head_v_dim]`` rows."""
+        if (
+            not torch.compiler.is_compiling()
+            and self._sm70_prefill_sigmoid_norm
+            and num_tokens >= 256
+            and not envs.VLLM_BATCH_INVARIANT
+            and core_attn_out.dtype == z.dtype == torch.float16
+            and core_attn_out.is_contiguous()
+            and z.is_contiguous()
+            and self.norm.weight.dtype in (torch.float16, torch.float32)
+            and _qwen_gdn_has_prefill(layer_name)
+        ):
+            return ops.sm70_gdn_prefill_sigmoid_norm(
+                core_attn_out, z, self.norm.weight, self.norm.eps, num_tokens
+            )
         use_sm70_onepass_norm = (
             self.enable_sm70_gdn_rmsnorm_onepass
             and num_tokens == 1

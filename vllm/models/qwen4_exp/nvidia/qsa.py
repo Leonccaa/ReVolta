@@ -14,6 +14,7 @@ import torch
 from torch import nn
 
 from vllm import envs
+from vllm._sm70_flashnext_prefill_ops import has_sm70_flashnext_prefill_ops
 from vllm.compilation.sm70_decode_graph import is_sm70_decode_graph_compiling
 from vllm.config import CacheConfig, ModelConfig, VllmConfig
 from vllm.config.cache import CacheDType
@@ -86,6 +87,8 @@ from .ops.qsa import (
     expand_qsa_block_indices_cuda,
     qsa_gpu_history,
     qsa_gpu_history_workspace,
+    qsa_prefill_page4_workspace,
+    qsa_sparse_prefill_sm70_page4,
 )
 from .ops.qsa_device_history import (
     H6_MAX_ROWS,
@@ -442,21 +445,44 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             ):
                 return output
 
+        prefill_rows = 0
+        if (
+            getattr(layer, "sm70_qsa_prefill_page4", False)
+            and get_forward_context().additional_kwargs.get("qsa_has_prefill")
+            and query_positions is not None
+            and sequence_lengths is not None
+        ):
+            prefill_rows = qsa_sparse_prefill_sm70_page4(
+                query[:num_tokens],
+                key_cache,
+                value_cache,
+                logical_indices,
+                attn_metadata.block_table,
+                token_to_req,
+                query_positions[:num_tokens],
+                sequence_lengths,
+                output[:num_tokens],
+                output_gate,
+                attn_metadata.max_seq_len,
+            )
+            if prefill_rows == num_tokens:
+                return output
+
         qsa_metadata: dict[str, torch.Tensor] = {}
         if query_positions is not None:
-            qsa_metadata["query_positions"] = query_positions[:num_tokens]
+            qsa_metadata["query_positions"] = query_positions[prefill_rows:num_tokens]
         if sequence_lengths is not None:
             qsa_metadata["sequence_lengths"] = sequence_lengths
         if output_gate is not None:
-            qsa_metadata["output_gate"] = output_gate[:num_tokens]
+            qsa_metadata["output_gate"] = output_gate[prefill_rows:num_tokens]
         qsa_sparse_paged_attention(
-            query[:num_tokens],
+            query[prefill_rows:num_tokens],
             key_cache,
             value_cache,
-            logical_indices,
+            logical_indices[prefill_rows:],
             attn_metadata.block_table,
-            token_to_req,
-            output[:num_tokens],
+            token_to_req[prefill_rows:],
+            output[prefill_rows:num_tokens],
             kv_cache_dtype=self.kv_cache_dtype,
             k_scale=layer._k_scale_float,
             v_scale=layer._v_scale_float,
@@ -1261,6 +1287,25 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.kv_cache_dtype = cache_config.cache_dtype
         kernel_config = vllm_config.kernel_config
         host_kv = kernel_config.long_context_kv
+        self.sm70_qsa_prefill_page4 = (
+            kernel_config.sm70_qsa_prefill_page4
+            and vllm_config.use_v2_model_runner
+            and vllm_config.scheduler_config.max_num_batched_tokens >= 16
+            and not vllm_config.is_speculative_draft
+            and not self.qsa_dcp_sharded
+            and not host_kv.enabled
+            and tp_size == 4
+            and self.hidden_size == 2048
+            and (self.num_heads, self.num_kv_heads, self.head_dim) == (4, 1, 256)
+            and model_config.dtype == torch.float16
+            and self.kv_cache_dtype in ("auto", "float16")
+            and current_platform.is_device_capability(70)
+            and has_sm70_flashnext_prefill_ops()
+        )
+        if self.sm70_qsa_prefill_page4:
+            qsa_prefill_page4_workspace(
+                vllm_config.scheduler_config.max_num_batched_tokens, 8192
+            )
         native_draft = (
             kernel_config.sm70_qsa_paged_fp16_h6
             and vllm_config.is_speculative_draft

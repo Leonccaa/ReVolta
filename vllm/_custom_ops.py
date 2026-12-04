@@ -4891,6 +4891,22 @@ def sm70_gdn_verify_out(
     )
 
 
+def sm70_gdn_prefill_sigmoid_norm(
+    x: torch.Tensor,
+    z: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    num_tokens: int,
+) -> torch.Tensor:
+    """Apply the SM70 D=128 sigmoid gate to the local prefill heads."""
+    heads = x.view(num_tokens, -1, 128)
+    out = torch.empty_like(x)
+    torch.ops.vllm_sm70_fn_prefill.gdn_rmsnorm_gated_d128_sigmoid(
+        out, heads, z.view_as(heads), weight, eps
+    )
+    return out
+
+
 def sm70_gdn_verify_gated_norm_out(
     qkv: torch.Tensor,
     a: torch.Tensor,

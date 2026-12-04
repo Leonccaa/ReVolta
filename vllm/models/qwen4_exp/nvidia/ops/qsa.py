@@ -3136,6 +3136,85 @@ def _qsa_grouped_page4_workspace(
     )
 
 
+def qsa_prefill_page4_workspace(rows: int, max_pages: int) -> list[torch.Tensor]:
+    from vllm.v1.worker.workspace import current_workspace_manager
+
+    groups = rows // 16
+    return current_workspace_manager().get_simultaneous(
+        ((groups, max_pages), torch.int32),
+        ((groups, max_pages), torch.int64),
+        ((groups,), torch.int32),
+    )
+
+
+def qsa_sparse_prefill_sm70_page4(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    logical_indices: torch.Tensor,
+    block_table: torch.Tensor,
+    token_to_req: torch.Tensor,
+    query_positions: torch.Tensor,
+    sequence_lengths: torch.Tensor,
+    out: torch.Tensor,
+    output_gate: torch.Tensor | None,
+    max_seq_len: int,
+) -> int:
+    """Write complete Q16 groups; the caller handles any remaining rows."""
+    rows = q.shape[0] // 16 * 16
+    if (
+        rows == 0
+        or q.shape[1:] != (4, 256)
+        or k_cache.dtype != torch.float16
+        or not q.is_contiguous()
+        or not out.is_contiguous()
+        or not _qsa_xqa_page4_shape_supported(
+            q,
+            k_cache,
+            v_cache,
+            logical_indices,
+            block_table,
+            token_to_req,
+            query_positions,
+            sequence_lengths,
+        )
+        or torch.cuda.is_current_stream_capturing()
+    ):
+        return 0
+
+    # Each group can contain up to 16 requests. The hash planner drops
+    # entries when its table fills, so bound the union using live lengths.
+    max_pages = triton.cdiv(max_seq_len, 4) * min(sequence_lengths.numel(), 16)
+    if max_pages > 8192:
+        return 0
+    use_small_hash = max_pages <= 3584
+    pages, masks, lengths = qsa_prefill_page4_workspace(rows, max_pages)
+    native = torch.ops.vllm_sm70_fn_prefill
+    native.qsa_sparse_page4_plan_sm70(
+        logical_indices[:rows],
+        block_table,
+        token_to_req[:rows],
+        query_positions[:rows],
+        sequence_lengths,
+        pages,
+        masks,
+        lengths,
+        k_cache.shape[1],
+        k_cache.shape[0],
+        16,
+        use_small_hash,
+    )
+    native.qsa_sparse_page4_fwd_d256_sm70(
+        out[:rows], q[:rows], k_cache, v_cache, pages, masks, lengths, 256**-0.5
+    )
+    if output_gate is not None:
+        _qsa_output_gate(out[:rows], output_gate[:rows].view_as(out[:rows]))
+    logger.info_once(
+        "Using native SM70 QSA page4 prefill (G=4, Q_GROUP=16, hash planner)."
+    )
+    return rows
+
+
 def _qsa_grouped_page4_scratch(
     q: torch.Tensor, rows: int, output_dtype: torch.dtype
 ) -> tuple[torch.Tensor, torch.Tensor]:

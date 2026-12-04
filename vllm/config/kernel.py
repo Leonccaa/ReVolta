@@ -699,6 +699,9 @@ class KernelConfig:
     """Pack and fuse the two checkpoint-FP16 QSA input projections in the
     SM70 TP4 NVFP4 target MTP decode graph."""
 
+    sm70_qsa_prefill_page4: bool = False
+    """Use the SM70 Qwen4 TP4 FP16 KV prefill page4 planner and HMMA reader."""
+
     sm70_mtp_draft_qpn8: bool = True
     """Requantize the Qwen4Exp native MTP drafter's decoder projections to
     channel-QPN8 on SM70. Only draft proposals change; verification uses the
@@ -710,6 +713,10 @@ class KernelConfig:
     decoding. Applies to AWQ g32 and standard NVFP4 FP16 projections, not
     FP4-Local or QAD MXFP8 projections. Changes reduction order. When unset,
     enable only for the validated ReVolta AWQ MTP4 profile."""
+
+    sm70_gdn_prefill_roofline: bool = False
+    """Use the SM70 Qwen4 long-prefill sigmoid norm and the wider native
+    recurrence tile for multiple sequences with eight local value heads."""
 
     sm70_gdn_input_skinny_k4: bool = False
     """Use four K warps in the SM70 row-major FP16 GDN input projection.
@@ -909,6 +916,9 @@ class KernelConfig:
             "sm70_top1x",
             "sm70_sparse_target_sampling",
             "sm70_hc_ll_async",  # Compiled model uses sm70_nvlink_hc_active.
+            # Read inside runtime prefill operators.
+            "sm70_gdn_prefill_roofline",
+            "sm70_qsa_prefill_page4",
             # Scheduler-only prefix-hit check; no compiled graph changes.
             "qsa_cross_group_hit_check",
         }

@@ -197,7 +197,8 @@ def test_combined_projection_uses_ll_for_every_row_count(monkeypatch, rows):
         for w, r in ((down, "down"), (up, "up"))
     ]
     project = _mock_ll(monkeypatch, rows)
-    run = torch.ops.vllm.qwen38_sm70_fp16_fused_hc
+    # The op body: the registered op has no CPU kernel on hosts with CUDA.
+    run = sm70_fp16_hc._qwen38_sm70_fp16_fused_hc
     block, injection = run(x, down, up, *packs, False, False, True)
     project.assert_called_once()
     assert torch.equal(project.call_args.args[0], x)
@@ -210,7 +211,7 @@ def test_projection_without_ll_admission_keeps_the_old_route(monkeypatch):
     down = torch.zeros((272, _WIDTH), dtype=torch.float16)
     up = torch.zeros((_WIDTH, 256), dtype=torch.float16)
     project = _mock_ll(monkeypatch, 8)
-    run = torch.ops.vllm.qwen38_sm70_fp16_fused_hc
+    run = sm70_fp16_hc._qwen38_sm70_fp16_fused_hc
     block, injection = run(x, down, up, None, None, False, False, False)
     project.assert_not_called()
     assert block.shape == (8, 2048) and injection.shape == (8, 4)
@@ -226,7 +227,7 @@ def test_final_mixer_uses_ll_up_to_64_rows(monkeypatch, rows, use_ll):
         for w, r in ((down, "down"), (up, "up"))
     ]
     project = _mock_ll(monkeypatch, rows)
-    block = torch.ops.vllm.qwen38_sm70_fp16_fused_hc_no_combine(x, down, up, *packs)
+    block = sm70_fp16_hc._qwen38_sm70_fp16_fused_hc_no_combine(x, down, up, *packs)
     if use_ll:
         project.assert_called_once()
         assert torch.equal(block, project.return_value[0])

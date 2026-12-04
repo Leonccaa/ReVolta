@@ -5,7 +5,10 @@ from collections.abc import Sequence
 import regex as re
 
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
-from vllm.entrypoints.openai.engine.protocol import DeltaMessage
+from vllm.entrypoints.openai.engine.protocol import (
+    DeltaMessage,
+    ExtractedToolCallInformation,
+)
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.reasoning.qwen4_reasoning_parser import adjust_qwen4_detokenization
 from vllm.tokenizers import TokenizerLike
@@ -48,6 +51,26 @@ class Qwen4ToolParser(Qwen3CoderToolParser):
             current_token_ids,
             delta_token_ids,
             request,
+        )
+
+    def extract_tool_calls_with_token_ids(
+        self,
+        model_output: str,
+        token_ids: Sequence[int],
+        request: ChatCompletionRequest,
+    ) -> ExtractedToolCallInformation:
+        self._boundaries = {}
+        self._boundary_ids_seen = 0
+        literal_masked = self._mask_literal_boundaries(model_output, token_ids, request)
+        if self._boundary_ids_seen != len(token_ids) or any(
+            model_output[offset : offset + len(marker)] != marker
+            for offset, marker in self._boundaries.items()
+        ):
+            # These token IDs do not decode to this text around the
+            # delimiters, so their offsets would move calls silently.
+            return self.extract_tool_calls(model_output, request)
+        return self._extract_tool_calls(
+            model_output, self._mask_protected(literal_masked), request
         )
 
     def _mask_streaming_tool_calls(

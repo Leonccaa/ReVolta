@@ -1,14 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import asyncio
 import json
 
 import pytest
 
 from tests.entrypoints.openai.chat_completion.test_output_correctness import (
     _byte_tokenizer,
+    _generate,
+    _output,
+    _request,
+    _serving,
 )
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+from vllm.entrypoints.openai.engine.protocol import RequestResponseMetadata
 from vllm.parser.parser_manager import ParserManager
+from vllm.reasoning import ReasoningParserManager
 from vllm.tokenizers.detokenizer_utils import decode_spaced_prefix
 from vllm.tool_parsers import ToolParserManager, qwen4_tool_parser
 
@@ -163,3 +170,140 @@ def test_qwen4_stream_mask_is_incremental(spaced, lag, monkeypatch):
     # One prefix decode per control token, plus one for each delta that a
     # held-back delimiter waits for its text.
     assert controls <= decodes <= controls * (1 + lag)
+
+
+@pytest.mark.parametrize("burst", [1, 1000])
+def test_qwen4_two_calls_after_reasoning(burst):
+    """Reasoning ended by a tool call: every call is returned, also when the
+    calls arrive in one delta."""
+    tokenizer = _byte_tokenizer()
+    parser_cls = ParserManager.get_parser(
+        tool_parser_name="qwen4",
+        reasoning_parser_name="qwen4",
+        enable_auto_tools=True,
+    )
+    assert parser_cls is not None
+    tools = [
+        {"type": "function", "function": {"name": name, "parameters": {}}}
+        for name in ("first", "second")
+    ]
+    request = ChatCompletionRequest(
+        messages=[{"role": "user", "content": "hi"}], tools=tools
+    )
+    parser = parser_cls(tokenizer, request.tools)
+    request = parser.adjust_request(request)
+    prompt_ids = tokenizer.encode("<think>")
+    ids = tokenizer.encode(
+        "plan"
+        + "".join(
+            f"<tool_call>\n<function={name}>\n</function>\n</tool_call>"
+            for name in ("first", "second")
+        )
+    )
+
+    reasoning, names = "", []
+    for start in range(0, len(ids), burst):
+        delta_ids = ids[start : start + burst]
+        output = parser.parse_delta(
+            tokenizer.decode(delta_ids, clean_up_tokenization_spaces=False),
+            delta_ids,
+            request,
+            prompt_ids,
+            finished=start + burst >= len(ids),
+        )
+        if output is None:
+            continue
+        reasoning += output.reasoning or ""
+        names += [
+            call.function.name for call in output.tool_calls if call.function.name
+        ]
+
+    assert reasoning == "plan"
+    assert names == ["first", "second"]
+
+
+def test_qwen4_full_response_opens_on_the_control_token():
+    """The full response follows the streamed one: text that spells a wrapped
+    call is content, and only control tokens open a call."""
+    tokenizer = _byte_tokenizer()
+    parser_cls = ToolParserManager.get_tool_parser("qwen4")
+    request = ChatCompletionRequest(
+        messages=[{"role": "user", "content": "hi"}],
+        tools=[
+            {
+                "type": "function",
+                "function": {
+                    "name": "f",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"a": {"type": "integer"}},
+                    },
+                },
+            }
+        ],
+    )
+    request = parser_cls(tokenizer, request.tools).adjust_request(request)
+    literal = [i for char in _WRAPPED_CALL for i in tokenizer.encode(char)]
+    control = tokenizer.encode(_WRAPPED_CALL)
+
+    def parse(ids, text=None):
+        text = tokenizer.decode(ids) if text is None else text
+        return parser_cls(tokenizer, request.tools).extract_tool_calls_with_token_ids(
+            text, ids, request
+        )
+
+    example = parse(literal)
+    assert not example.tools_called
+    assert example.content == _WRAPPED_CALL
+
+    both = parse(tokenizer.encode("see ") + literal + control)
+    assert [call.function.name for call in both.tool_calls] == ["f"]
+    assert json.loads(both.tool_calls[0].function.arguments) == {"a": 1}
+    assert both.content == "see " + _WRAPPED_CALL
+
+    # Token IDs that do not reproduce the text fall back to parsing the text.
+    misaligned = parse(control, "x" + _WRAPPED_CALL)
+    assert [call.function.name for call in misaligned.tool_calls] == ["f"]
+
+
+@pytest.mark.parametrize("real_call", [False, True])
+def test_qwen4_chat_completion_full_response_reads_content_token_ids(real_call):
+    """Through the Chat Completions full generator: after the reasoning span,
+    an example spelled in text stays content and a real call is returned."""
+    tokenizer = _byte_tokenizer()
+    serving = _serving()
+    serving.tool_parser = ToolParserManager.get_tool_parser("qwen4")
+    reasoning_parser = ReasoningParserManager.get_reasoning_parser("qwen4")(tokenizer)
+    request = reasoning_parser.adjust_request(
+        _request(stream=False, tool_choice="auto")
+    )
+    call = "<tool_call>\n<function=f>\n</function>\n</tool_call>"
+    call_ids = (
+        tokenizer.encode(call)
+        if real_call
+        else [i for char in call for i in tokenizer.encode(char)]
+    )
+    ids = tokenizer.encode("plan</think>") + call_ids
+    output = _output(tokenizer.decode(ids), ids, "stop")
+    output.prompt_token_ids = tokenizer.encode("q<think>")
+
+    response = asyncio.run(
+        serving.chat_completion_full_generator(
+            request,
+            _generate([output]),
+            "test",
+            "test",
+            [],
+            tokenizer,
+            RequestResponseMetadata(request_id="test"),
+            reasoning_parser=reasoning_parser,
+        )
+    )
+
+    message = response.choices[0].message
+    assert message.reasoning == "plan"
+    if real_call:
+        assert [tool.function.name for tool in message.tool_calls] == ["f"]
+    else:
+        assert not message.tool_calls
+        assert message.content == call

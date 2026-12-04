@@ -152,14 +152,13 @@ class Qwen3ReasoningParser(BaseThinkingReasoningParser):
         result = super().extract_content_ids(input_ids)
         if result:
             return result
-        # Fall back: content starts at <tool_call> (implicit reasoning end).
+        # Fall back: content starts at the first <tool_call>, which ends
+        # reasoning implicitly; later calls in the same delta are content too.
         if (
             self._tool_call_token_id is not None
             and self._tool_call_token_id in input_ids
         ):
-            tool_call_index = (
-                len(input_ids) - 1 - input_ids[::-1].index(self._tool_call_token_id)
-            )
+            tool_call_index = input_ids.index(self._tool_call_token_id)
             if not self._tool_opener_in_content:
                 tool_call_index += 1
             return input_ids[tool_call_index:]

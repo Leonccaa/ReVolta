@@ -8,6 +8,7 @@ from tests.entrypoints.openai.chat_completion.test_output_correctness import (
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.reasoning import ReasoningParserManager
 from vllm.sampling_params import SamplingParams
+from vllm.tokenizers.detokenizer_utils import decode_spaced_prefix
 from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.engine.detokenizer import IncrementalDetokenizer
 
@@ -106,3 +107,43 @@ def test_qwen4_stop_string_skips_reasoning(controls, prompt, kept):
 
     assert hit == "STOP"
     assert detokenizer.output_text == kept
+
+
+@pytest.mark.parametrize("leading_separator", [False, True])
+def test_qwen4_full_response_keeps_the_explicit_special_token_spacing(
+    leading_separator,
+):
+    """With spaces around special tokens, the full response splits at the real
+    end token even after reasoning quotes the tag as text."""
+    tokenizer = _byte_tokenizer()
+    parser = ReasoningParserManager.get_reasoning_parser("qwen4")(tokenizer)
+    request = ChatCompletionRequest(
+        messages=[{"role": "user", "content": "hi"}],
+        spaces_between_special_tokens=True,
+    )
+    quoted = [i for char in "quote </think> more" for i in tokenizer.encode(char)]
+    ids = quoted + tokenizer.encode("</think>391")
+    text = decode_spaced_prefix(tokenizer, ids, "")
+    assert text.startswith(" ")
+    if not leading_separator:
+        text = text[1:]
+
+    reasoning, content = parser.extract_reasoning_with_token_ids(text, ids, request)
+
+    assert reasoning is not None and reasoning.strip() == "quote </think> more"
+    assert content is not None and content.strip() == "391"
+
+
+def test_qwen_content_ids_start_at_the_first_tool_call():
+    """Two tool calls arriving together both belong to the content that the
+    first opener starts."""
+    tokenizer = _byte_tokenizer()
+    parser = ReasoningParserManager.get_reasoning_parser("qwen4")(tokenizer)
+    call = "<tool_call>\n<function=f>\n</function>\n</tool_call>"
+    ids = tokenizer.encode("plan" + call + call)
+    opener = tokenizer.vocab["<tool_call>"]
+
+    content_ids = parser.extract_content_ids(ids)
+
+    assert content_ids == ids[ids.index(opener) :]
+    assert content_ids.count(opener) == 2

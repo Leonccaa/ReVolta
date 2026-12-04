@@ -362,11 +362,12 @@ def test_qwen4_35b_mtp_decode_route_defaults(profile, config, method, expected):
     assert "VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE" not in os.environ
 
 
-def test_qwen4_35b_mtp_fp8_uses_the_block_level_expert_decode(profile):
+@pytest.mark.parametrize("method", ["mtp", "dflash"])
+def test_qwen4_35b_spec_fp8_uses_the_block_level_expert_decode(profile, method):
     assert profile.apply_revolta_profile(
-        _qwen4_35b("fp8"), 4, is_sm70=True, speculative_method="mtp"
+        _qwen4_35b("fp8"), 4, is_sm70=True, speculative_method=method
     )
-    for name, value in profile.QWEN4_35B_MTP_FP8_DEFAULTS.items():
+    for name, value in profile.QWEN4_35B_SPEC_FP8_DEFAULTS.items():
         assert os.environ[name] == value
 
 
@@ -859,6 +860,7 @@ def hybrid_serving_args(
     indexer_budget=2048,
     dflash_selector=True,
     shorthand=False,
+    target_text=None,
 ):
     from transformers import Qwen3Config
 
@@ -935,6 +937,7 @@ def hybrid_serving_args(
     target.quantization = "awq"
     target.hf_text_config.update(vars(model().hf_text_config))
     target.hf_text_config.indexer_budget = indexer_budget
+    target.hf_text_config.update(target_text or {})
     target.hf_config.quantization_config = model().hf_config.quantization_config
     monkeypatch.setattr(args, "create_model_config", lambda: target)
 
@@ -1068,6 +1071,30 @@ def test_engineargs_revolta_hybrid_serving_defaults(
         else None,
         scheduler.long_prefill_token_threshold,
     ) == expected
+
+
+@pytest.mark.skip_global_cleanup
+def test_engineargs_qwen4_35b_dflash_schedule(profile, monkeypatch, tmp_path):
+    from vllm.engine import arg_utils
+
+    qwen4 = {
+        "hidden_size": 2048,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+    }
+    args, context = hybrid_serving_args(
+        profile, monkeypatch, tmp_path, "dflash", [], {}, target_text=qwen4
+    )
+    monkeypatch.setattr(arg_utils, "VllmConfig", SimpleNamespace)
+    config = args.create_engine_config(usage_context=context)
+    spec = config.speculative_config
+    assert spec.num_speculative_tokens_per_batch_size == [
+        (1, 1, 7),
+        (2, 4, 3),
+        (5, 16, 1),
+    ]
 
 
 @pytest.mark.skip_global_cleanup

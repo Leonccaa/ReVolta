@@ -95,7 +95,7 @@ QWEN4_35B_SPEC_KERNEL_DEFAULTS = {
 }
 # The block-level FP8 expert decode needs its own weight layout, which the
 # single-token compact route (on by default) would otherwise claim at load.
-QWEN4_35B_MTP_FP8_DEFAULTS = {
+QWEN4_35B_SPEC_FP8_DEFAULTS = {
     "VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE": "1",
     "VLLM_SM70_FP8_MOE_LEGACY_SINGLE_TOKEN_COMPACT": "0",
 }
@@ -217,7 +217,7 @@ QWEN4_35B_AUDITED_NAMES = tuple(
     sorted(
         set(QWEN4_35B_SPEC_DEFAULTS)
         | set(QWEN4_35B_MTP_DEFAULTS)
-        | set(QWEN4_35B_MTP_FP8_DEFAULTS)
+        | set(QWEN4_35B_SPEC_FP8_DEFAULTS)
     )
 )
 _TRANSPORTED_NAMES = tuple(
@@ -650,8 +650,8 @@ def apply_revolta_profile(
         defaults.update(QWEN4_35B_SPEC_DEFAULTS)
         if speculative_method == "mtp":
             defaults.update(QWEN4_35B_MTP_DEFAULTS)
-            if getattr(model_config, "quantization", None) == "fp8":
-                defaults.update(QWEN4_35B_MTP_FP8_DEFAULTS)
+        if getattr(model_config, "quantization", None) == "fp8":
+            defaults.update(QWEN4_35B_SPEC_FP8_DEFAULTS)
     if interconnect_mode != "no_p2p":
         defaults.update(CUSTOM_AR_DEFAULTS)
     if speculative_method in ("mtp", "dflash") and is_nvlink_auto_profile(

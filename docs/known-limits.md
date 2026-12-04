@@ -55,6 +55,8 @@ The PCIe FP4-Local + MTP5 smoke test also passed; it did not run the full accept
 
 Hy4-flash is supported from 0.2.1rc2 on four V100 GPUs (AWQ and NVFP4, text, image and video input); its status and limits are in [Hy4-flash](hy4-flash.md).
 
+Qwen4-35B-A3B is experimental (from 0.2.2rc1); the validated configuration, its speed and its limits are in [Qwen4-35B-A3B](qwen4-35b-a3b.md).
+
 ## Known limits
 
 ### Output reproducibility

@@ -4,6 +4,7 @@
 
 from contextlib import contextmanager
 from contextvars import ContextVar
+from datetime import timedelta
 
 import torch
 import torch.distributed as dist
@@ -39,6 +40,7 @@ class HcPrefillPeerRuntime:
 
         self.device = device
         self.rank = rank
+        self.group = group
         self.padded_max_rows = round_up(min(16384, max(1024, max_rows)), _TP_SIZE)
         self.rs_bank_bytes = self.padded_max_rows * _HIDDEN_SIZE * 2
         self.ag_bank_bytes = self.rs_bank_bytes
@@ -253,6 +255,10 @@ class HcPrefillPeerRuntime:
             for rank, pointer in enumerate(self.rs_ptrs):
                 if rank != self.rank:
                     ops.sm70_ring_close_mem_handle(pointer)
+            # Peers write into this rank's bank and keep it mapped until their
+            # own close; free it only after every rank has unmapped. A rank
+            # that never arrives raises here and the bank stays allocated.
+            dist.monitored_barrier(group=self.group, timeout=timedelta(seconds=60))
             CustomAllreduce.free_shared_buffer(self.rs_ptrs, rank=self.rank)
 
 

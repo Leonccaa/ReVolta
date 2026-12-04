@@ -1041,11 +1041,15 @@ __global__ __launch_bounds__(32) void hc_p2p_signal_only_kernel(
     PeerPtrs4 sync_ptrs, unsigned* __restrict__ local_ep_ptr, int my_rank) {
   const int tx = threadIdx.x;
   if (tx >= 4) return;
-  const unsigned ep = *local_ep_ptr + 1u;
-  __threadfence_system();
+  // One read and one increment: Volta lanes advance independently, so a lane
+  // that read after lane 0's write-back would send the next epoch to a peer.
+  unsigned ep = 0u;
   if (tx == 0) {
+    ep = *local_ep_ptr + 1u;
     *local_ep_ptr = ep;
   }
+  ep = __shfl_sync(0xfu, ep, 0);
+  __threadfence_system();
   unsigned* peer_flag = reinterpret_cast<unsigned*>(sync_ptrs.p[tx]) + my_rank;
   p2p_st_u32(peer_flag, ep);
 }

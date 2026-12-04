@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.compilation.sm70_decode_graph import sm70_decode_graph_compilation
 from vllm.models.qwen4_exp.nvidia import sm70_fp16_gemv as gemv
 
 
@@ -229,7 +230,7 @@ def _record_qpn8_ops(monkeypatch):
         torch.ops,
         "_C",
         SimpleNamespace(
-            fp8_qpn8_dispatch_sm70_out=lambda *args: calls.append("out"),
+            fp8_qpn8_gemm_sm70_out=lambda *args: calls.append("out"),
             fp8_qpn8_dispatch_ba_split_sm70_out=lambda *args: calls.append("ba"),
         ),
         raising=False,
@@ -251,9 +252,10 @@ def _registry(role=None):
 def test_qwen4_qpn8_out_proj_rows(monkeypatch, rows, enabled):
     calls = _record_qpn8_ops(monkeypatch)
     monkeypatch.setattr(gemv, "_QWEN4_QPN8", _registry("out" if enabled else None))
-    out = gemv._qwen38_sm70_fp16_gemv(
-        _meta(rows, 1024), _meta(2048, 1024), "layers.0.linear_attn.out_proj"
-    )
+    with sm70_decode_graph_compilation():
+        out = gemv._qwen38_sm70_fp16_gemv(
+            _meta(rows, 1024), _meta(2048, 1024), "layers.0.linear_attn.out_proj"
+        )
     assert out.shape == (rows, 2048)
     assert calls == (["out"] if enabled and rows <= 40 else [])
 
@@ -263,9 +265,10 @@ def test_qwen4_qpn8_out_proj_rows(monkeypatch, rows, enabled):
 def test_qwen4_qpn8_qsa_input_rows(monkeypatch, rows, enabled):
     calls = _record_qpn8_ops(monkeypatch)
     monkeypatch.setattr(gemv, "_QWEN4_QPN8", _registry("qsa" if enabled else None))
-    qkv, index = gemv._qwen38_sm70_fp16_qsa_input(
-        _meta(rows, 2048), _meta(2560, 2048), _meta(640, 2048), _meta(1), _meta(1)
-    )
+    with sm70_decode_graph_compilation():
+        qkv, index = gemv._qwen38_sm70_fp16_qsa_input(
+            _meta(rows, 2048), _meta(2560, 2048), _meta(640, 2048), _meta(1), _meta(1)
+        )
     assert qkv.shape == (rows, 2560) and index.shape == (rows, 640)
     assert calls == (["ba"] if enabled and rows <= 40 else [])
 
@@ -283,9 +286,10 @@ def test_qwen4_qpn8_gdn_input_rows(monkeypatch, rows, enabled):
             qwen4_gdn_input_splitk4_sm70_out=lambda *args: calls.append("fp16")
         ),
     )
-    outs = gemv._qwen38_sm70_fp16_gdn_input(
-        _meta(rows, 2048), _meta(3072, 2048), _meta(16, 2048), _meta(1), _meta(1)
-    )
+    with sm70_decode_graph_compilation():
+        outs = gemv._qwen38_sm70_fp16_gdn_input(
+            _meta(rows, 2048), _meta(3072, 2048), _meta(16, 2048), _meta(1), _meta(1)
+        )
     assert [out.shape for out in outs] == [
         (rows, 2048),
         (rows, 1024),
@@ -293,6 +297,33 @@ def test_qwen4_qpn8_gdn_input_rows(monkeypatch, rows, enabled):
         (rows, 8),
     ]
     assert calls == (["ba"] if enabled and rows <= 40 else ["fp16"])
+
+
+def test_qwen4_qpn8_keeps_fp16_outside_the_decode_graph(monkeypatch):
+    # Prefill and eager steps keep the FP16 projections, also when the dual
+    # compile lane is turned off.
+    monkeypatch.setenv("VLLM_SM70_QWEN38_DUAL_COMPILE", "0")
+    calls = _record_qpn8_ops(monkeypatch)
+    entry = {0: (_meta(1), _meta(1))}
+    monkeypatch.setattr(gemv, "_QWEN4_QPN8", {"gdn": entry, "qsa": entry, "out": entry})
+    monkeypatch.setattr(gemv, "_can_use_packed_gdn_input", lambda *args: True)
+    monkeypatch.setattr(
+        gemv,
+        "ops",
+        SimpleNamespace(
+            qwen4_gdn_input_splitk4_sm70_out=lambda *args: calls.append("fp16")
+        ),
+    )
+    gemv._qwen38_sm70_fp16_gemv(
+        _meta(8, 1024), _meta(2048, 1024), "layers.0.linear_attn.out_proj"
+    )
+    gemv._qwen38_sm70_fp16_qsa_input(
+        _meta(8, 2048), _meta(2560, 2048), _meta(640, 2048), _meta(1), _meta(1)
+    )
+    gemv._qwen38_sm70_fp16_gdn_input(
+        _meta(8, 2048), _meta(3072, 2048), _meta(16, 2048), _meta(1), _meta(1)
+    )
+    assert calls == ["fp16"]
 
 
 def test_qwen4_qpn8_prepare_is_off_by_default(monkeypatch):

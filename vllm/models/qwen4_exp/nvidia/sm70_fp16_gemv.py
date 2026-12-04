@@ -506,10 +506,14 @@ def _qwen38_sm70_fp16_gemv(
         qpn8 is not None
         and 1 <= x.shape[0] <= _QWEN4_QPN8_MAX_ROWS
         and x.is_contiguous()
+        and is_sm70_decode_graph_compiling()
     ):
         out = x.new_empty((x.shape[0], weight.shape[0]))
-        torch.ops._C.fp8_qpn8_dispatch_sm70_out(
-            out, 0, x, qpn8[0], qpn8[1], 16, 2, False, False
+        # The GEMM entry covers row-group INT8 for 1..40 rows by itself; the
+        # dispatch entry would need an FP16 workspace when its native
+        # policy is turned off.
+        torch.ops._C.fp8_qpn8_gemm_sm70_out(
+            out, x, qpn8[0], qpn8[1], 16, 2, True, False
         )
         logger.info_once("SM70 Qwen4 K=128 signed-INT8 QPN8 out_proj enabled.")
         return out
@@ -595,6 +599,7 @@ def _qwen38_sm70_fp16_qsa_input(
         and x.ndim == 2
         and 1 <= x.shape[0] <= _QWEN4_QPN8_MAX_ROWS
         and x.is_contiguous()
+        and is_sm70_decode_graph_compiling()
     ):
         # One launch writes qkv and the index projection (ba_n = 0).
         qkv = x.new_empty((x.shape[0], qkv_weight.shape[0]))
@@ -779,6 +784,7 @@ def _qwen38_sm70_fp16_gdn_input(
         and x.ndim == 2
         and 1 <= x.shape[0] <= _QWEN4_QPN8_MAX_ROWS
         and x.is_contiguous()
+        and is_sm70_decode_graph_compiling()
     ):
         # qkvz from INT8 QPN8; b/a stay exact FP16 in appended CTAs.
         qwen4_cols = GDN_INPUT_OUTPUT_COLS[QWEN4_GDN_INPUT_SHAPES]

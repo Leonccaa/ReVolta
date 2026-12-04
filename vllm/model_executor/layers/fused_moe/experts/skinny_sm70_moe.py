@@ -706,7 +706,7 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             )
             self.activation(activation, inter, y13)
         y2 = torch.empty((num_slots, w2.size(1)), dtype=inter.dtype, device=device)
-        w2_splitk = 1 if qwen4_decode else grouped_splitk(inter_dim, 8)
+        w2_splitk = 1 if inter_dim == 128 else grouped_splitk(inter_dim, 8)
         torch.ops._C.skinny_moe_qpn_sm70(
             inter,
             w2,
@@ -724,9 +724,7 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             self._scale_mode,
         )
         y2_3d = y2.view(num_tokens, top_k, -1)
-        if qwen4_decode and ops.try_native_skinny_weighted_reduce(
-            output, y2_3d, topk_weights
-        ):
+        if ops.try_native_skinny_weighted_reduce(output, y2_3d, topk_weights):
             return
         weighted = y2_3d.float() * topk_weights.to(torch.float32).unsqueeze(-1)
         output.copy_(weighted.sum(1).to(output.dtype))

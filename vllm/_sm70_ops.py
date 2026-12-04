@@ -3034,6 +3034,20 @@ if hasattr(torch.ops._C, "sm70_glm53_fp16_gemv_out"):
         return None
 
 
+if hasattr(torch.ops._C, "qwen38_moe_permute_dense_sm70_out"):
+
+    @register_fake("_C::qwen38_moe_permute_dense_sm70_out")
+    def _qwen38_moe_permute_dense_sm70_out_fake(
+        input: torch.Tensor,
+        topk_ids: torch.Tensor,
+        permuted_input: torch.Tensor,
+        expert_offsets: torch.Tensor,
+        sorted_row_idx: torch.Tensor,
+        inv_permuted_idx: torch.Tensor,
+    ) -> None:
+        return None
+
+
 def sm70_glm53_moe_permute_q8_out(
     input: torch.Tensor,
     topk_ids: torch.Tensor,

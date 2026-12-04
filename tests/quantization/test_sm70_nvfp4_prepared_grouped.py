@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from contextlib import nullcontext
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
@@ -11,6 +12,7 @@ from vllm import _custom_ops as ops
 from vllm import _sm70_ops as sm70_ops
 from vllm import envs
 from vllm.config import CUDAGraphMode, DeviceConfig, VllmConfig
+from vllm.distributed.device_communicators import custom_all_reduce
 from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.model_executor.layers.quantization import nvfp4_sm70_moe as moe
 from vllm.v1.worker.gpu import cudagraph_utils as graphs
@@ -33,6 +35,15 @@ def make_layer(tp):
         w2_tm_weight=torch.empty(0),
         w2_tm_scales=torch.empty(0),
     )
+
+
+def make_qwen4_35b_layer():
+    layer = make_layer(4)
+    layer.global_num_experts = layer.sm70_nvfp4_num_experts = 256
+    layer.sm70_nvfp4_hidden_size = 2048
+    layer.sm70_nvfp4_intermediate_size = 128
+    layer.sm70_nvfp4_top_k = 8
+    return layer
 
 
 @pytest.fixture
@@ -121,6 +132,78 @@ def test_apply_prepared_grouped(method, monkeypatch, tp, m, q, split, legacy):
     assert all(left is right for left, right in zip(a[5:9], b[6:10]))
     assert b[1].shape == (min(m * 10, routed_capacity), 2560)
     assert out is b[0] and out.shape == x.shape
+
+
+@pytest.mark.parametrize("m", (4, 8, 16))
+def test_apply_qwen4_35b_grouped_verify(method, monkeypatch, m):
+    layer = make_qwen4_35b_layer()
+    method._prepare_grouped_decode(layer)
+    allocation = Mock(side_effect=nullcontext)
+    monkeypatch.setattr(
+        custom_all_reduce, "sm70_custom_ar_ipc_safe_allocation", allocation
+    )
+    method._allocate_graph_safe_decode_buffers(layer)
+    allocation.assert_called_once()
+    assert layer._nvfp4_grouped_rows.shape == (128, 8)
+    assert layer._nvfp4_sm70_output.shape == (18, 2048)
+
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    monkeypatch.setattr(moe, "is_exact_sm70_cuda", lambda *a, **k: True)
+    w13, w2 = Mock(), Mock()
+    monkeypatch.setattr(sm70_ops, "nvfp4_grouped_w13_sm70_out", w13)
+    monkeypatch.setattr(sm70_ops, "nvfp4_grouped_w2_batch_reduce_sm70_out", w2)
+
+    cfg = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    x = torch.empty(m, 2048, dtype=torch.float16)
+    ids = torch.empty(m, 8, dtype=torch.int32)
+    weights = torch.empty(m, 8, dtype=torch.float32)
+    with set_forward_context({}, cfg):
+        assert not moe._use_grouped_decode(layer, x, ids)
+        get_forward_context().additional_kwargs["sm70_nvfp4_decode_only"] = True
+        out = method.apply(layer, x, weights, ids, None, None)
+
+    w13.assert_called_once()
+    w2.assert_called_once()
+    assert w13.call_args.args[-2:] == (4, False)
+    assert w13.call_args.args[0].shape == (m * 8, 128)
+    assert w13.call_args.args[0] is w2.call_args.args[2]
+    assert out.shape == (m, 2048)
+
+
+def test_qwen4_35b_generic_nvfp4_permute_past_compact_limit(method, monkeypatch):
+    layer = make_qwen4_35b_layer()
+    layer.expert_map = None
+    layer.sm70_nvfp4_group_size = 16
+    layer.sm70_nvfp4_w13_k_dim = layer.sm70_nvfp4_w2_n_dim = 2048
+    layer.sm70_nvfp4_w13_n_dim = 256
+    layer.sm70_nvfp4_w2_k_dim = 128
+    layer.w13_strided_ptrs_w = layer.w13_strided_ptrs_s = None
+    layer.w2_strided_ptrs_w = layer.w2_strided_ptrs_s = None
+    method._allocate_graph_safe_decode_buffers(layer)
+
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+    monkeypatch.setattr(moe, "is_exact_sm70_cuda", lambda *a, **k: True)
+    permute, gemm, unpermute = Mock(), Mock(), Mock()
+    monkeypatch.setattr(
+        torch.ops._C, "qwen38_moe_permute_dense_sm70_out", permute, raising=False
+    )
+    monkeypatch.setattr(sm70_ops, "nvfp4_moe_dense_stage_sm70_out", gemm)
+    monkeypatch.setattr(method, "_apply_swiglu", Mock())
+    monkeypatch.setattr(torch.ops._moe_C, "moe_unpermute", unpermute, raising=False)
+
+    x = torch.empty(16, 2048, dtype=torch.float16)
+    ids = torch.arange(16 * 8, dtype=torch.int32).view(16, 8)
+    weights = torch.full((16, 8), 1 / 8)
+    output = method.apply(layer, x, weights, ids, None, None)
+
+    assert permute.call_args.args[1] is ids
+    assert permute.call_args.args[3] is layer._nvfp4_sm70_expert_offsets
+    assert gemm.call_count == 2
+    assert all(
+        call.args[2] is permute.call_args.args[3] for call in gemm.call_args_list
+    )
+    assert unpermute.call_args.args[3] is None
+    assert unpermute.call_args.args[-1] is output
 
 
 @pytest.mark.parametrize("reason", ["flag", "raw", "limit", "ubatch", "shape"])

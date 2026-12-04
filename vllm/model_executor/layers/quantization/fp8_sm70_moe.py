@@ -1057,12 +1057,36 @@ class Fp8SM70MoEMethod(FusedMoEMethodBase):
         total_slots = num_tokens * top_k
         buffers = self._get_buffers(layer, total_slots, num_tokens)
         output = buffers["output"]
-        output.zero_()
+        qwen4_batched_tp = (
+            num_tokens > 1
+            and x.shape[1] == 2048
+            and layer.local_num_experts == 256
+            and layer.sm70_w2_k_dim == 128
+            and top_k == 8
+            and layer.expert_map is None
+        )
+        # Unpermute writes the entire output for the multi-row TP route.
+        if not qwen4_batched_tp:
+            output.zero_()
         if total_slots == 0:
             return output
 
-        topk_ids_i32 = buffers["topk_ids"]
-        topk_ids_i32.copy_(topk_ids, non_blocking=True)
+        dense_permute = (
+            qwen4_batched_tp
+            and num_tokens <= 16
+            and layer.sm70_fp8_moe_permute_with_scratch
+            and x.is_contiguous()
+            and topk_ids.is_contiguous()
+            and hasattr(torch.ops._C, "qwen38_moe_permute_dense_sm70_out")
+        )
+        topk_ids_i32 = topk_ids
+        if not dense_permute and not (
+            qwen4_batched_tp
+            and topk_ids.dtype == torch.int32
+            and topk_ids.is_contiguous()
+        ):
+            topk_ids_i32 = buffers["topk_ids"]
+            topk_ids_i32.copy_(topk_ids, non_blocking=True)
         if (
             num_tokens == 1
             and layer.sm70_fp8_moe_batched_gemm
@@ -1200,8 +1224,19 @@ class Fp8SM70MoEMethod(FusedMoEMethodBase):
                     output,
                 )
             return output
-        if layer.sm70_fp8_moe_permute_with_scratch:
-            buffers["permuted_idx"].fill_(total_slots)
+        if dense_permute:
+            torch.ops._C.qwen38_moe_permute_dense_sm70_out(
+                x,
+                topk_ids,
+                buffers["permuted_input"],
+                buffers["expert_offsets"],
+                buffers["sorted_row_idx"],
+                buffers["inv_permuted_idx"],
+            )
+            _log_runtime_route_once("SM70 Qwen4 FP8 fused dense MoE permute enabled.")
+        elif layer.sm70_fp8_moe_permute_with_scratch:
+            if not qwen4_batched_tp:
+                buffers["permuted_idx"].fill_(total_slots)
             torch.ops._moe_C.moe_permute_with_scratch(
                 x,
                 topk_ids_i32,
@@ -1233,7 +1268,10 @@ class Fp8SM70MoEMethod(FusedMoEMethodBase):
                 buffers["inv_permuted_idx"],
                 buffers["permuted_idx"],
             )
-        buffers["expert_offsets"].copy_(buffers["expert_offsets64"], non_blocking=True)
+        if not dense_permute:
+            buffers["expert_offsets"].copy_(
+                buffers["expert_offsets64"], non_blocking=True
+            )
 
         route_plan = select_sm70_quantized_moe_route(
             batched_enabled=layer.sm70_fp8_moe_batched_gemm,
@@ -1342,7 +1380,7 @@ class Fp8SM70MoEMethod(FusedMoEMethodBase):
             buffers["sorted_output"],
             topk_weights,
             buffers["inv_permuted_idx"],
-            buffers["expert_offsets64"],
+            None if dense_permute else buffers["expert_offsets64"],
             top_k,
             output,
         )

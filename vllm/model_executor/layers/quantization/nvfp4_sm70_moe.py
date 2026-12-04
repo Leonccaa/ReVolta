@@ -11,6 +11,7 @@ expert-weight copy.
 from __future__ import annotations
 
 import os
+from contextlib import nullcontext
 from typing import ClassVar, Final, Literal
 
 import torch
@@ -358,17 +359,27 @@ def _grouped_decode_context_ok() -> bool:
 
 
 def _use_grouped_decode(layer, x: torch.Tensor, topk_ids: torch.Tensor) -> bool:
-    """Local operator contract only; no TP/KV/scheduler/model-name binding."""
-    return bool(
+    if not (
         getattr(layer, "sm70_nvfp4_grouped_decode", False)
         and x.ndim == 2
-        and x.shape[0] in (8, 16)
-        and x.shape[1] == 2560
         and x.dtype == torch.float16
         and x.is_contiguous()
-        and topk_ids.shape == (x.shape[0], 10)
         and topk_ids.dtype == torch.int32
         and topk_ids.is_contiguous()
+    ):
+        return False
+    tokens, hidden = x.shape
+    if hidden == 2048:
+        return bool(
+            2 <= tokens <= 16
+            and topk_ids.shape == (tokens, 8)
+            and is_forward_context_available()
+            and get_forward_context().additional_kwargs.get("sm70_nvfp4_decode_only")
+        )
+    return (
+        hidden == 2560
+        and tokens in (8, 16)
+        and topk_ids.shape == (tokens, 10)
         and _grouped_decode_context_ok()
     )
 
@@ -1466,14 +1477,14 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
         hidden = layer.sm70_nvfp4_hidden_size
         intermediate = layer.sm70_nvfp4_intermediate_size
         raw_scale = layer.sm70_nvfp4_qwen38_raw_scale
-        grouped_supported = bool(
-            (num_experts, hidden, intermediate, layer.sm70_nvfp4_top_k)
-            == (512, 2560, 160, 10)
-            and not raw_scale
-            and layer.swiglu_limit is None
+        shape = (num_experts, hidden, intermediate, layer.sm70_nvfp4_top_k)
+        prepared = not raw_scale and layer.swiglu_limit is None
+        grouped_supported = prepared and shape == (512, 2560, 160, 10)
+        qwen4_grouped = (
+            prepared and shape == (256, 2048, 128, 8) and layer.moe_config.tp_size == 4
         )
-        grouped_requested = bool(
-            envs.VLLM_SM70_NVFP4_MOE_GROUPED_DECODE and grouped_supported
+        grouped_requested = envs.VLLM_SM70_NVFP4_MOE_GROUPED_DECODE and (
+            grouped_supported or qwen4_grouped
         )
         grouped_mtp5 = bool(
             envs.VLLM_SM70_NVFP4_MOE_GROUPED_MTP5
@@ -1483,7 +1494,10 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
         )
         if (grouped_requested or grouped_mtp5) and (
             not sm70_ops.has_nvfp4_grouped_decode_dispatch()
-            or (grouped_mtp5 and not sm70_ops.has_nvfp4_grouped_batch_reduce_dispatch())
+            or (
+                (grouped_mtp5 or qwen4_grouped)
+                and not sm70_ops.has_nvfp4_grouped_batch_reduce_dispatch()
+            )
         ):
             raise RuntimeError(
                 "SM70 grouped MoE decode requires a matching native build."
@@ -1506,7 +1520,7 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
             slots = (
                 _GROUPED_DECODE_MAX_TOKENS * layer.sm70_nvfp4_top_k
                 if layer.sm70_nvfp4_grouped_decode_v154
-                else 160
+                else 16 * layer.sm70_nvfp4_top_k
             )
             layer._nvfp4_grouped_rows = torch.empty(
                 slots, 8, dtype=torch.int32, device=device
@@ -1533,9 +1547,20 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
             _GROUPED_DECODE_MAX_TOKENS if grouped else _GRAPH_SAFE_MAX_TOKENS
         )
 
-        layer._nvfp4_sm70_output = torch.empty(
-            output_tokens, hidden, dtype=torch.float16, device=device
+        from vllm.distributed.device_communicators.custom_all_reduce import (
+            sm70_custom_ar_ipc_safe_allocation,
         )
+
+        # Reuse the FP8 allocation policy for the resident sum2 input.
+        allocation = (
+            sm70_custom_ar_ipc_safe_allocation()
+            if (hidden, intermediate, experts, top_k) == (2048, 128, 256, 8)
+            else nullcontext()
+        )
+        with allocation:
+            layer._nvfp4_sm70_output = torch.empty(
+                output_tokens, hidden, dtype=torch.float16, device=device
+            )
         config = get_current_vllm_config_or_none()
         share_scratch = device.type == "cuda" and (
             config is None or not config.parallel_config.use_ubatching
@@ -1900,10 +1925,11 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
                 )
             else:
                 w13_op = sm70_ops.nvfp4_grouped_w13_sm70_out
-                split = 4 if grouped_mtp5 or num_tokens == 8 else 8
+                batch_reduce = grouped_mtp5 or hidden == 2048
+                split = 4 if batch_reduce or num_tokens == 8 else 8
                 w2_op = (
                     sm70_ops.nvfp4_grouped_w2_batch_reduce_sm70_out
-                    if grouped_mtp5
+                    if batch_reduce
                     else sm70_ops.nvfp4_grouped_w2_sm70_out
                 )
             w13_op(
@@ -2156,6 +2182,16 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
             else:
                 _mtp_weighted_reduce(buffers["sorted_output"], topk_weights, output)
             return output
+        qwen4_batched_tp = (
+            hidden == 2048 and layer.sm70_nvfp4_intermediate_size == 128 and top_k == 8
+        )
+        dense_permute = (
+            qwen4_batched_tp
+            and _COMPACT_GROUPED_MAX_SLOTS < slots <= 16 * top_k
+            and x.is_contiguous()
+            and topk_ids.is_contiguous()
+            and hasattr(torch.ops._C, "qwen38_moe_permute_dense_sm70_out")
+        )
         if direct_single_token:
             _prepare_single_token_slots(
                 x,
@@ -2166,6 +2202,16 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
             stage_offsets = buffers["compact_offsets"]
             stage_expert_ids = buffers["active_expert_ids"]
             stage_experts = top_k
+        elif dense_permute:
+            torch.ops._C.qwen38_moe_permute_dense_sm70_out(
+                x,
+                topk_ids,
+                buffers["permuted_input"],
+                buffers["expert_offsets"],
+                buffers["sorted_row_idx"],
+                buffers["inv_permuted_idx"],
+            )
+            logger.info_once("SM70 Qwen4 NVFP4 fused dense MoE permute enabled.")
         elif glm53_fused_permute_q8:
             sm70_ops.sm70_glm53_moe_permute_q8_out(
                 x,
@@ -2180,10 +2226,17 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
             stage_expert_ids = buffers["active_expert_ids"]
             stage_experts = slots
         elif not use_m64_w13:
-            output.zero_()
-            topk_ids_i32 = buffers["topk_ids"]
-            topk_ids_i32.copy_(topk_ids, non_blocking=True)
-            buffers["permuted_idx"].fill_(slots)
+            if not qwen4_batched_tp:
+                output.zero_()
+                buffers["permuted_idx"].fill_(slots)
+            topk_ids_i32 = topk_ids
+            if not (
+                qwen4_batched_tp
+                and topk_ids.dtype == torch.int32
+                and topk_ids.is_contiguous()
+            ):
+                topk_ids_i32 = buffers["topk_ids"]
+                topk_ids_i32.copy_(topk_ids, non_blocking=True)
             if indexed_w13:
                 torch.ops._moe_C.moe_permute_metadata_with_scratch(
                     x,
@@ -2404,7 +2457,9 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
                 buffers["sorted_output"],
                 topk_weights,
                 buffers["inv_permuted_idx"],
-                None if glm53_fused_permute_q8 else buffers["expert_offsets64"],
+                None
+                if glm53_fused_permute_q8 or dense_permute
+                else buffers["expert_offsets64"],
                 top_k,
                 output,
             )

@@ -284,6 +284,15 @@ def test_mtp_defaults_to_async_scheduling(profile, monkeypatch, config, mode, ex
     assert profile.mtp_defaults_to_async_scheduling(config(), mode) is expected
 
 
+def test_qwen4_35b_mtp_schedule_needs_a_draft_in_every_range(profile):
+    schedule = [(1, 4, 3), (5, 8, 1), (9, 16, 0)]
+    with pytest.raises(ValueError, match="0 speculative tokens"):
+        profile.reject_qwen4_35b_mtp_zero_draft_range(_qwen4_35b(), schedule)
+    profile.reject_qwen4_35b_mtp_zero_draft_range(_qwen4_35b(), schedule[:2])
+    profile.reject_qwen4_35b_mtp_zero_draft_range(_qwen4_35b(), None)
+    profile.reject_qwen4_35b_mtp_zero_draft_range(model(), schedule)
+
+
 def test_qwen4_35b_native_gdn_verifier_override_survives(profile, monkeypatch):
     name = "VLLM_SM70_MTP_GDN_NATIVE_VERIFY"
     monkeypatch.setenv(name, "0")

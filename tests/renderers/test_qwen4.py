@@ -165,6 +165,31 @@ def test_apply_chat_template_maps_standard_reasoning_none():
     assert "documents" not in kwargs
 
 
+@pytest.mark.parametrize(
+    ("requested", "encoded"),
+    [
+        ("minimal", "low"),
+        ("low", "low"),
+        ("medium", "high"),
+        ("high", "high"),
+        ("xhigh", "xhigh"),
+        ("max", "xhigh"),
+    ],
+)
+def test_apply_chat_template_maps_openai_reasoning_efforts(requested, encoded):
+    """Every effort name the request schema accepts reaches the encoder as one
+    of the names it supports."""
+    tokenizer = StubTokenizer()
+    renderer = _make_renderer(tokenizer)
+    params = ChatParams(
+        chat_template_kwargs={"reasoning_effort": requested, "enable_thinking": True}
+    )
+
+    renderer._apply_chat_template([{"role": "user", "content": "hi"}], params)
+
+    assert tokenizer.calls[-1]["reasoning_effort"] == encoded
+
+
 def test_apply_chat_template_accepts_thinking_alias_and_filters_unknown_kwargs():
     tokenizer = StubTokenizer()
     renderer = _make_renderer(tokenizer)

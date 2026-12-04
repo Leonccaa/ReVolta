@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import asyncio
 import json
+import os
 
 import pytest
 
@@ -12,12 +13,19 @@ from tests.entrypoints.openai.chat_completion.test_output_correctness import (
     _request,
     _serving,
 )
+from tests.entrypoints.openai.chat_completion.test_qwen3_boundaries import (
+    detok,
+    encode,
+    literal,
+)
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.engine.protocol import RequestResponseMetadata
 from vllm.entrypoints.openai.responses.context import ParsableContext
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
 from vllm.parser.parser_manager import ParserManager
 from vllm.reasoning import ReasoningParserManager
+from vllm.sampling_params import StructuredOutputsParams
+from vllm.tokenizers import get_tokenizer
 from vllm.tokenizers.detokenizer_utils import decode_spaced_prefix
 from vllm.tool_parsers import ToolParserManager, qwen4_tool_parser
 
@@ -317,6 +325,120 @@ def _responses_parser(reasoning, tool, tokenizer, request, **kwargs):
     )
     assert parser_cls is not None
     return parser_cls(tokenizer, request.tools, **kwargs)
+
+
+@pytest.fixture(scope="module")
+def native_tokenizer():
+    if not (path := os.environ.get("QWEN4_CHECKPOINT_DIR")):
+        pytest.skip("Set QWEN4_CHECKPOINT_DIR to a local Qwen4 checkpoint")
+    return get_tokenizer(path, tokenizer_mode="qwen4", trust_remote_code=True)
+
+
+@pytest.mark.parametrize(
+    ("api", "real_call"), [("chat", False), ("responses", False), ("chat", True)]
+)
+def test_qwen4_full_response_matches_stream_after_implicit_end(
+    native_tokenizer, api, real_call
+):
+    tokenizer = native_tokenizer
+    schema = {
+        "type": "object",
+        "properties": {"example": {"type": "string"}},
+        "required": ["example"],
+    }
+    call = "<tool_call>\n<function=f>\n</function>\n</tool_call>"
+    answer = json.dumps({"example": call})
+    if api == "chat":
+        request = _request(
+            stream=False,
+            tool_choice="auto",
+            structured_outputs=None
+            if real_call
+            else StructuredOutputsParams(json=schema),
+        )
+    else:
+        request = ResponsesRequest.model_validate(
+            {
+                "input": "hi",
+                "tool_choice": "auto",
+                "tools": [{"type": "function", "name": "f", "parameters": {}}],
+                "text": {
+                    "format": {
+                        "type": "json_schema",
+                        "name": "example",
+                        "schema": schema,
+                    }
+                },
+            }
+        )
+
+    def make_parser():
+        return _responses_parser("qwen4", "qwen4", tokenizer, request)
+
+    request = make_parser().adjust_request(request)
+    decoder = detok(
+        tokenizer,
+        skip_special_tokens=request.skip_special_tokens,
+        spaces_between_special_tokens=getattr(
+            request, "spaces_between_special_tokens", True
+        ),
+    )
+    ids = encode(tokenizer, "Plan" + (call if real_call else "<tool_call>"))
+    if not real_call:
+        ids += literal(tokenizer, answer)
+    decoder.update(ids, stop_terminated=False)
+    text = decoder.get_next_output_text(finished=True, delta=False)
+    prompt_ids = encode(tokenizer, "q<think>\n")
+
+    streamed = make_parser().parse_delta(text, ids, request, prompt_ids, finished=True)
+    assert streamed is not None
+    expected = (
+        "Plan " if api == "responses" else "Plan",
+        " " + answer if api == "responses" else None if real_call else answer,
+        ["f"] if real_call else [],
+    )
+    assert (
+        streamed.reasoning,
+        streamed.content or None,
+        [call.function.name for call in streamed.tool_calls],
+    ) == expected
+
+    if isinstance(request, ChatCompletionRequest):
+        serving = _serving()
+        serving.tool_parser = ToolParserManager.get_tool_parser("qwen4")
+        output = _output(text, ids, "stop")
+        output.prompt_token_ids = prompt_ids
+        response = asyncio.run(
+            serving.chat_completion_full_generator(
+                request,
+                _generate([output]),
+                "test",
+                "test",
+                [],
+                tokenizer,
+                RequestResponseMetadata(request_id="test"),
+                reasoning_parser=ReasoningParserManager.get_reasoning_parser("qwen4")(
+                    tokenizer
+                ),
+            )
+        )
+        message = response.choices[0].message
+        full = (
+            message.reasoning,
+            message.content,
+            [call.function.name for call in message.tool_calls],
+        )
+    else:
+        reasoning, message = make_parser().extract_response_outputs(
+            model_output=text,
+            model_output_token_ids=ids,
+            request=request,
+            enable_auto_tools=True,
+            prompt_token_ids=prompt_ids,
+        )
+        assert reasoning.type == "reasoning" and message.type == "message"
+        full = (reasoning.content[0].text, message.content[0].text, [])
+    assert full == expected
 
 
 @pytest.mark.parametrize("real_call", [False, True])

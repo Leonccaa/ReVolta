@@ -208,16 +208,12 @@ class Qwen3ReasoningParser(BaseThinkingReasoningParser):
         # Everything generated so far is reasoning.
         return model_output, None
 
-    def _new_boundary(
-        self, tool_opener_in_content: bool | None = None
-    ) -> Qwen3ReasoningBoundary:
-        if tool_opener_in_content is None:
-            tool_opener_in_content = self._tool_opener_in_content
+    def _new_boundary(self) -> Qwen3ReasoningBoundary:
         return Qwen3ReasoningBoundary(
             self.start_token_id,
             self.end_token_id,
             self._tool_call_token_id,
-            tool_opener_in_content=tool_opener_in_content,
+            tool_opener_in_content=self._tool_opener_in_content,
         )
 
     def prepare_streaming(
@@ -304,7 +300,8 @@ class Qwen3ReasoningParser(BaseThinkingReasoningParser):
             # close it on a switch this parser does not read (Qwen4:
             # reasoning_effort="off"), so the prompt decides when it is known.
             return None, model_output
-        boundary = self._new_boundary(not _json_constrained(request))
+        self._tool_opener_in_content = not _json_constrained(request)
+        boundary = self._new_boundary()
         self._observe_boundary(boundary, token_ids, 0, model_output)
         if not self._boundary_matches_text(boundary, model_output):
             # Offsets come from decoding token prefixes. If that decode does

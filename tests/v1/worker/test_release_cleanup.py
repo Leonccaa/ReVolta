@@ -183,3 +183,43 @@ def test_mrv2_shutdown_drops_target_draft_graph_and_model_refs(monkeypatch):
     assert runner.attn_groups == []
     assert target_model[0].kv_cache.numel() == 0
     assert draft_model[0].kv_cache.numel() == 0
+
+
+def test_profile_failure_still_closes_ec_after_gpu_sync(monkeypatch):
+    """A profile error (e.g. ec_cpu_bytes too small) leaves the EC region
+    mapped and the KV cache uninitialized. Shutdown still synchronizes the
+    GPU and then closes the EC connector."""
+    from vllm.v1.worker import gpu_worker
+    from vllm.v1.worker.gpu import model_runner as model_runner_module
+    from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+
+    calls: list[str] = []
+    monkeypatch.setattr(gpu_worker, "ensure_kv_transfer_shutdown", lambda: None)
+    monkeypatch.setattr(
+        gpu_worker, "ensure_ec_transfer_shutdown", lambda: calls.append("ec")
+    )
+    monkeypatch.setattr(
+        model_runner_module.torch.accelerator,
+        "synchronize",
+        lambda: calls.append("sync"),
+    )
+    monkeypatch.setattr(
+        model_runner_module.torch.accelerator, "empty_cache", MagicMock()
+    )
+    monkeypatch.setattr(model_runner_module, "free_before_shutdown", MagicMock())
+
+    # Constructed, model loaded, profile raised: no KV cache state yet.
+    runner = object.__new__(GPUModelRunner)
+    runner.vllm_config = MagicMock()
+    runner._ple_offload_connector = None
+    runner.cudagraph_manager = object()
+    runner.speculator = None
+    runner.model = nn.Linear(1, 1)
+    worker = object.__new__(gpu_worker.Worker)
+    worker.profiler = None
+    worker._ple_offload_worker_handle = None
+    worker.model_runner = runner
+
+    worker.shutdown()
+
+    assert calls == ["sync", "ec"]

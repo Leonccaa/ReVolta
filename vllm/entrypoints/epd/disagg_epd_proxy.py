@@ -700,7 +700,7 @@ async def fanout_encoder_primer(
             if key in orig_request:
                 encoder_req[key] = orig_request[key]
         mm_kwargs = encoder_req.get("mm_processor_kwargs")
-        if mm_kwargs and "second_per_grid_ts" in mm_kwargs:
+        if mm_kwargs and mm_kwargs.get("second_per_grid_ts") is not None:
             # One value per video of the whole request: a child carries only
             # its own video's, and an image child none.
             mm_kwargs = dict(mm_kwargs)

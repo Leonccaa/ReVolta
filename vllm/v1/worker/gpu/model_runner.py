@@ -205,6 +205,10 @@ def _should_use_hc_sp(
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
+    # None from construction: shutdown reads it even when startup failed
+    # before the KV cache was initialized.
+    host_history: "HostHistoryStore | None" = None
+
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         require_reusable_context()
         self.vllm_config = vllm_config
@@ -781,7 +785,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             kernel_block_sizes,
             self.vllm_config,
         )
-        self.host_history: HostHistoryStore | None = None
+        self.host_history = None
         if getattr(self.kv_cache_config, "host_kv_layers", None):
             # Long-context mode with the main QSA K/V in host memory: one page
             # per history block ID, bound to the QSA layers before any capture.

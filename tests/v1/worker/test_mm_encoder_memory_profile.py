@@ -518,3 +518,46 @@ def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(monkeypatch):
     worker.determine_available_memory()
     assert worker.cudagraph_memory_estimate == 300 * MiB
     assert worker.peak_activation_memory == 1200 * MiB
+
+
+HY4 = {"image": 16, "video": 1}
+
+
+@pytest.mark.parametrize(
+    "hidden, resident, rows, limits, max_model_len, cpu_mib, fits",
+    [
+        # Hy4 at 32K context: one request is bounded by its context.
+        (3072, 120128, {"image": 4914, "video": 120128}, HY4, 32768, 1024, True),
+        # Hy4 and QFN 2 GiB references: 16 images and one video.
+        (3072, 120128, {"image": 4914, "video": 120128}, HY4, 262144, 2048, True),
+        (2560, 16384, {"image": 16384, "video": 12288}, HY4, 262144, 2048, True),
+        # QFN at 24K, images only: two smaller images fill the context.
+        (2560, 16384, {"image": 16384}, {"image": 16}, 24576, 160, False),
+    ],
+)
+def test_host_region_holds_one_request_up_to_its_context(
+    hidden, resident, rows, limits, max_model_len, cpu_mib, fits
+):
+    encoder = object.__new__(EncoderRunner)
+    encoder.dtype = torch.bfloat16
+    cfg = SimpleNamespace(
+        ec_transfer_config=SimpleNamespace(
+            get_from_extra_config=lambda key, default: cpu_mib * 1024 * 1024
+        ),
+        model_config=SimpleNamespace(get_inputs_embeds_size=lambda: hidden),
+    )
+    budget = SimpleNamespace(
+        encoder_cache_size=resident,
+        mm_max_toks_per_item=rows,
+        mm_limits=limits,
+        # As MultiModalBudget derives it: whole maximum-size items only.
+        mm_max_items_per_prompt={
+            m: max(1, min(limits[m], max_model_len // n)) for m, n in rows.items()
+        },
+        max_model_len=max_model_len,
+    )
+    if fits:
+        encoder._check_host_region(cfg, budget, hidden)
+    else:
+        with pytest.raises(ValueError, match="too small"):
+            encoder._check_host_region(cfg, budget, hidden)

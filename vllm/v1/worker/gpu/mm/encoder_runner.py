@@ -164,6 +164,8 @@ class EncoderRunner:
         """The ECCPU region holds the outputs a full encoder cache keeps
         pinned, and every remaining item of a request being admitted. With
         less, that request's reads evict each other and it is never admitted.
+        A request holds up to the per-prompt limit of items of each modality,
+        and no more rows than its context.
         """
         ec_config = vllm_config.ec_transfer_config
         assert ec_config is not None
@@ -172,12 +174,14 @@ class EncoderRunner:
         block_bytes = (
             vllm_config.model_config.get_inputs_embeds_size() * self.dtype.itemsize
         )
-        request_bytes = sum(
-            budget.mm_max_items_per_prompt[modality]
-            * -(-num_rows * row_bytes // block_bytes)
-            * block_bytes
-            for modality, num_rows in budget.mm_max_toks_per_item.items()
+        request_rows = min(
+            sum(
+                budget.mm_limits[modality] * num_rows
+                for modality, num_rows in budget.mm_max_toks_per_item.items()
+            ),
+            budget.max_model_len,
         )
+        request_bytes = -(-request_rows * row_bytes // block_bytes) * block_bytes
         resident_bytes = budget.encoder_cache_size * row_bytes
         if cpu_bytes < resident_bytes + request_bytes:
             raise ValueError(

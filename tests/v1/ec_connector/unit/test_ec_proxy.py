@@ -166,3 +166,26 @@ def test_video_seconds_go_only_to_their_video_child(monkeypatch):
         "v1": {"second_per_grid_ts": [0.5], "fps": 2},
     }
     assert body["mm_processor_kwargs"]["second_per_grid_ts"] == [0.75, 0.5]
+
+
+def test_null_video_seconds_pass_through_to_every_child(monkeypatch):
+    """second_per_grid_ts: null asks the processor for its default timing;
+    the proxy forwards it unchanged instead of splitting it."""
+    session = EncoderSession()
+    monkeypatch.setattr(proxy, "encode_session", session)
+    monkeypatch.setattr(proxy, "encoder_rr_idx", 0)
+    body: dict[str, Any] = {
+        "messages": [
+            {
+                "content": [
+                    {"type": "video_url", "video_url": {"url": "v0"}},
+                    {"type": "image_url", "image_url": {"url": "i"}},
+                ]
+            }
+        ],
+        "mm_processor_kwargs": {"second_per_grid_ts": None},
+    }
+    asyncio.run(proxy.fanout_encoder_primer(body, ["http://e0"], "r"))
+    assert [data["mm_processor_kwargs"] for _, data in session.requests] == [
+        {"second_per_grid_ts": None}
+    ] * 2

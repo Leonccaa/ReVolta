@@ -110,10 +110,10 @@ _SM70_QSA_XQA_PAGE4_WORKSPACES: dict[
     tuple[int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
 ] = {}
 _SM70_QSA_GROUPED_PAGE4_SCRATCH: dict[
-    tuple[torch.device, int, torch.dtype], tuple[torch.Tensor, torch.Tensor]
+    tuple[torch.device, int, torch.dtype, int], tuple[torch.Tensor, torch.Tensor]
 ] = {}
 _SM70_QSA_GROUPED_PAGE4_WORKSPACES: dict[
-    tuple[int, int],
+    tuple[int, int, int],
     tuple[
         int,
         torch.Tensor,
@@ -3006,7 +3006,7 @@ def _qsa_grouped_page4_workspace(
     groups = q.shape[0] // _SM70_QSA_GROUPED_PAGE4_QUERIES
     device_index = q.device.index if q.device.index is not None else -1
     stream_id = int(torch.cuda.current_stream(q.device).cuda_stream)
-    key = (device_index, stream_id)
+    key = (device_index, stream_id, q.shape[1])
     workspace = _SM70_QSA_GROUPED_PAGE4_WORKSPACES.get(key)
     if workspace is None or workspace[0] < groups:
         capacity = 1 << (groups - 1).bit_length()
@@ -3048,17 +3048,18 @@ def _qsa_grouped_page4_workspace(
 def _qsa_grouped_page4_scratch(
     q: torch.Tensor, rows: int, output_dtype: torch.dtype
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    heads = 4 if q.shape[1] == 4 else 6
     # During capture, let the graph pool own these addresses. A later warmup
     # on the shared capture stream can grow and replace the eager allocation.
     if torch.cuda.is_current_stream_capturing():
-        shape = (rows, 6, q.shape[2])
+        shape = (rows, heads, q.shape[2])
         return q.new_empty(shape), q.new_empty(shape, dtype=output_dtype)
     stream = int(torch.cuda.current_stream(q.device).cuda_stream)
-    key = (q.device, stream, output_dtype)
+    key = (q.device, stream, output_dtype, heads)
     scratch = _SM70_QSA_GROUPED_PAGE4_SCRATCH.get(key)
     if scratch is None or scratch[0].shape[0] < rows:
         capacity = 1 << (rows - 1).bit_length()
-        shape = (capacity, 6, q.shape[2])
+        shape = (capacity, heads, q.shape[2])
         scratch = (
             torch.empty(shape, device=q.device, dtype=q.dtype),
             torch.empty(shape, device=q.device, dtype=output_dtype),

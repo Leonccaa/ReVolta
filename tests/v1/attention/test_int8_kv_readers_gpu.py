@@ -50,13 +50,13 @@ def fixture(rows, member=1, padding=0, codec=INT8, block=16, heads=6):
     table = torch.stack(
         [
             torch.randperm(view.key.shape[0], device="cuda", dtype=torch.int32)
-            for _ in range(8)
+            for _ in range(max(8, math.ceil(rows / 5)))
         ]
     )
     req = torch.arange(rows, device="cuda", dtype=torch.int32) // 5
     pos = 2046 + torch.arange(rows, device="cuda", dtype=torch.int64) % 5
     indices.copy_(torch.where(indices <= pos[:, None], indices, -1))
-    lens = torch.full((8,), 2051, device="cuda", dtype=torch.int32)
+    lens = torch.full((table.shape[0],), 2051, device="cuda", dtype=torch.int32)
     return raw, view, q, indices, table, req, pos, lens
 
 
@@ -119,6 +119,10 @@ def test_triton_e4m3_partial_and_lse():
     + [
         pytest.param(0, "decode", 1, 4, id="h4-decode-m1"),
         pytest.param(0, "decode", 4, 4, id="h4-decode-m4"),
+        pytest.param(0, "grouped", 8, 4, id="h4-grouped-m8"),
+        pytest.param(0, "grouped", 16, 4, id="h4-grouped-m16"),
+        pytest.param(0, "grouped", 32, 4, id="h4-grouped-m32"),
+        pytest.param(0, "grouped", 64, 4, id="h4-grouped-m64"),
     ],
 )
 def test_native_readers_and_graph(padding, route, rows, heads):

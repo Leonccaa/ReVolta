@@ -600,8 +600,10 @@ def native_grouped(
         mapping.owner_page_span,
         k.shape[0],
     )
-    for head in range(0, q.shape[1], 6):
-        head_query = q[:, head : head + 6]
+    heads_per_slice = slice_query.shape[1]
+    for head in range(0, q.shape[1], heads_per_slice):
+        head_slice = slice(head, head + heads_per_slice)
+        head_query = q[:, head_slice]
         if padded != rows or not head_query.is_contiguous():
             slice_query[:rows].copy_(head_query)
             head_query = slice_query
@@ -619,10 +621,10 @@ def native_grouped(
             mapping.owner_page_span,
             q.shape[2] ** -0.5,
         )
-        out[:, head : head + 6].copy_(slice_out[:rows])
+        out[:, head_slice].copy_(slice_out[:rows])
         if lse is not None:
             sl = slice_lse[:rows]
-            lse[:, head : head + 6].copy_(
+            lse[:, head_slice].copy_(
                 (sl * math.log2(math.e)).masked_fill(sl <= -1e29, -math.inf)
             )
     return out
@@ -646,7 +648,7 @@ def sparse_attention(
     codec=INT8,
     compacted_indices=False,
 ):
-    from .qsa import _SM70_QSA_XQA_PAGE4, _qsa_output_gate
+    from .qsa import _SM70_QSA_GROUPED_PAGE4, _SM70_QSA_XQA_PAGE4, _qsa_output_gate
 
     if out is None:
         out = torch.empty_like(q)
@@ -670,7 +672,9 @@ def sparse_attention(
         if use_decode:
             use_native = heads == 6 or _SM70_QSA_XQA_PAGE4
         else:
-            use_native = heads != 4 and not get_forward_context().additional_kwargs.get(
+            use_native = (
+                heads != 4 or _SM70_QSA_GROUPED_PAGE4
+            ) and not get_forward_context().additional_kwargs.get(
                 "qsa_reuses_mtp_selection"
             )
         if use_native:

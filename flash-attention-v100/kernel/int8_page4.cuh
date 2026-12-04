@@ -863,7 +863,7 @@ template <int MAX_QUERY_TOKENS, bool TWO_PASS, int PAGE_BLOCK_SIZE = 0,
           int KV_DTYPE = int8_kv::KV_CACHE_DTYPE_FP8_E5M2,
           bool SPARSE_PAGE4 = false, typename PARTIAL_T = __half,
           bool ROW_SEQLENS = false, bool COMPENSATE_P = false,
-          bool PAIRED_BYTE_LOAD = false>
+          bool PAIRED_BYTE_LOAD = false, int NUM_HEADS = kGroupedVerifyHeads>
 __global__
 __launch_bounds__(kGroupedVerifyThreads, 1) void flash_attention_grouped_verify_e5m2_partial_kernel(
     const __half* __restrict__ q, const void* __restrict__ k_cache,
@@ -886,7 +886,10 @@ __launch_bounds__(kGroupedVerifyThreads, 1) void flash_attention_grouped_verify_
                 "probability compensation requires sparse output or "
                 "explicit-row FP32 groups");
   constexpr bool kRowScales = int8_kv::KVCodecTraits<KV_DTYPE>::per_token_head;
-  using Traits = GroupedVerifyTraits<MAX_QUERY_TOKENS>;
+  using Traits = GroupedVerifyTraits<MAX_QUERY_TOKENS, NUM_HEADS>;
+  constexpr int kRows = Traits::kRows;
+  constexpr int kOutputTilesPerWarp = Traits::kOutputTilesPerWarp;
+  using Smem = GroupedVerifySmem<kRows>;
   const int head_group = blockIdx.x;
   const int split_id = blockIdx.y;
   const int group_idx = blockIdx.z;
@@ -901,11 +904,9 @@ __launch_bounds__(kGroupedVerifyThreads, 1) void flash_attention_grouped_verify_
 
   if constexpr (!SPARSE_PAGE4) {
     partial_out += static_cast<int64_t>(group_idx) * Traits::kSplits *
-                   MAX_QUERY_TOKENS * kGroupedVerifyHeads *
-                   kGroupedVerifyHeadDim;
+                   MAX_QUERY_TOKENS * NUM_HEADS * kGroupedVerifyHeadDim;
     partial_lse += static_cast<int64_t>(group_idx) * Traits::kSplits *
-                   MAX_QUERY_TOKENS * kGroupedVerifyHeads *
-                   (ROW_SEQLENS ? 2 : 1);
+                   MAX_QUERY_TOKENS * NUM_HEADS * (ROW_SEQLENS ? 2 : 1);
   }
 
   int total_kv = seq_lens[group_idx];
@@ -917,15 +918,14 @@ __launch_bounds__(kGroupedVerifyThreads, 1) void flash_attention_grouped_verify_
   if (total_kv <= 0) {
     if constexpr (SPARSE_PAGE4) {
       constexpr int kGroupOutputElements =
-          kGroupedVerifyQ8MaxQ * kGroupedVerifyHeads * kGroupedVerifyHeadDim;
+          kGroupedVerifyQ8MaxQ * NUM_HEADS * kGroupedVerifyHeadDim;
       const int64_t group_output_offset =
           static_cast<int64_t>(group_idx) * kGroupOutputElements;
       for (int idx = threadIdx.x; idx < kGroupOutputElements;
            idx += kGroupedVerifyThreads) {
         partial_out[group_output_offset + idx] = __float2half_rn(0.0f);
       }
-      constexpr int kGroupLseElements =
-          kGroupedVerifyQ8MaxQ * kGroupedVerifyHeads;
+      constexpr int kGroupLseElements = kGroupedVerifyQ8MaxQ * NUM_HEADS;
       if (threadIdx.x < kGroupLseElements) {
         partial_lse[static_cast<int64_t>(group_idx) * kGroupLseElements +
                     threadIdx.x] = kXQANegInf;
@@ -958,8 +958,7 @@ __launch_bounds__(kGroupedVerifyThreads, 1) void flash_attention_grouped_verify_
   const int lane_id = tid % kWarpSize;
 
   extern __shared__ char grouped_verify_smem_raw[];
-  GroupedVerifySmem& smem =
-      *reinterpret_cast<GroupedVerifySmem*>(grouped_verify_smem_raw);
+  Smem& smem = *reinterpret_cast<Smem*>(grouped_verify_smem_raw);
   __half* shared_q = smem.storage.compute.q;
   __half* shared_kv = smem.storage.compute.kv;
   float* shared_scores = smem.storage.compute.scores;
@@ -967,8 +966,8 @@ __launch_bounds__(kGroupedVerifyThreads, 1) void flash_attention_grouped_verify_
   // The compensated entry reserves one padded probability panel after the
   // legacy layout. Match P's shared-memory stride without aliasing live QK
   // rows. Legacy entries retain their existing shared-memory footprint.
-  __half* shared_prob_residual = reinterpret_cast<__half*>(
-      grouped_verify_smem_raw + sizeof(GroupedVerifySmem));
+  __half* shared_prob_residual =
+      reinterpret_cast<__half*>(grouped_verify_smem_raw + sizeof(Smem));
   constexpr int kResidualStride = kGroupedVerifyProbStride;
   const int* page_ids =
       block_table + static_cast<int64_t>(group_idx) * max_num_blocks;
@@ -999,24 +998,22 @@ __launch_bounds__(kGroupedVerifyThreads, 1) void flash_attention_grouped_verify_
   constexpr int kSharedQVecsPerRow = kGroupedVerifyQStride / 8;
   const uint4* q_vec = reinterpret_cast<const uint4*>(q);
   uint4* shared_q_vec = reinterpret_cast<uint4*>(shared_q);
-  for (int idx = tid; idx < kGroupedVerifyRows * kVecsPerRow;
-       idx += kGroupedVerifyThreads) {
+  for (int idx = tid; idx < kRows * kVecsPerRow; idx += kGroupedVerifyThreads) {
     const int row = idx / kVecsPerRow;
     const int vec_col = idx % kVecsPerRow;
     const int token_idx = row / Traits::kHeadsPerCta;
     const int local_head = row % Traits::kHeadsPerCta;
     const int head_idx = head_start + local_head;
-    if (token_idx < query_len && head_idx < kGroupedVerifyHeads) {
+    if (token_idx < query_len && head_idx < NUM_HEADS) {
       const int64_t query_row =
           static_cast<int64_t>(group_idx) * MAX_QUERY_TOKENS + token_idx;
       shared_q_vec[row * kSharedQVecsPerRow + vec_col] = __ldg(
-          q_vec + (query_row * kGroupedVerifyHeads + head_idx) * kVecsPerRow +
-          vec_col);
+          q_vec + (query_row * NUM_HEADS + head_idx) * kVecsPerRow + vec_col);
     } else {
       shared_q_vec[row * kSharedQVecsPerRow + vec_col] = make_uint4(0, 0, 0, 0);
     }
   }
-  if (tid < kGroupedVerifyRows) {
+  if (tid < kRows) {
     smem.row_max[tid] = kXQANegInf;
     smem.row_sum[tid] = 0.0f;
     smem.row_scale[tid] = 1.0f;
@@ -1028,9 +1025,9 @@ __launch_bounds__(kGroupedVerifyThreads, 1) void flash_attention_grouped_verify_
   constexpr int kSharedStrideVec = kGroupedVerifyKVStride / 8;
 
   volta::fragment<volta::accumulator, 16, 16, 16, float>
-      output_fragments[kGroupedVerifyOutputTilesPerWarp];
+      output_fragments[kOutputTilesPerWarp];
 #pragma unroll
-  for (int fragment_idx = 0; fragment_idx < kGroupedVerifyOutputTilesPerWarp;
+  for (int fragment_idx = 0; fragment_idx < kOutputTilesPerWarp;
        ++fragment_idx) {
     volta::fill_fragment(output_fragments[fragment_idx], 0.0f);
   }
@@ -1090,7 +1087,7 @@ __launch_bounds__(kGroupedVerifyThreads, 1) void flash_attention_grouped_verify_
         __syncthreads();
       }
 
-      int active_m_tiles = 0x7;
+      int active_m_tiles = (1 << (kRows / 16)) - 1;
       if constexpr (SPARSE_PAGE4) {
         uint32_t active_query_nibbles = 0;
 #pragma unroll
@@ -1101,33 +1098,31 @@ __launch_bounds__(kGroupedVerifyThreads, 1) void flash_attention_grouped_verify_
 #pragma unroll
         for (int token = 0; token < kGroupedVerifyQ8MaxQ; ++token) {
           if ((active_query_nibbles & (0xFu << (token * 4))) != 0) {
-            const int first_row = token * kGroupedVerifyHeads;
-            const int last_row = first_row + kGroupedVerifyHeads - 1;
+            const int first_row = token * NUM_HEADS;
+            const int last_row = first_row + NUM_HEADS - 1;
             active_m_tiles |= 1 << (first_row / 16);
             active_m_tiles |= 1 << (last_row / 16);
           }
         }
       }
-      grouped_verify_qk<COMPENSATE_P>(shared_q, shared_kv, shared_scores,
-                                      qk_scale, active_m_tiles);
+      grouped_verify_qk<COMPENSATE_P, Traits::kQKWarps>(
+          shared_q, shared_kv, shared_scores, qk_scale, active_m_tiles);
       __syncthreads();
       if constexpr (kRowScales) {
         int8_kv::scale_attention_tile<KV_DTYPE>(
-            shared_scores, kGroupedVerifyRows, valid_k_rows,
-            kGroupedVerifyScoreStride, scales.key, page_ids, tile_page_offset,
-            page_block_size, 0);
+            shared_scores, kRows, valid_k_rows, kGroupedVerifyScoreStride,
+            scales.key, page_ids, tile_page_offset, page_block_size, 0);
         __syncthreads();
       }
 
 #pragma unroll
-      for (int row = warp_id; row < kGroupedVerifyRows;
-           row += kGroupedVerifyWarps) {
+      for (int row = warp_id; row < kRows; row += kGroupedVerifyWarps) {
         const int token_idx = row / Traits::kHeadsPerCta;
         const int local_head = row % Traits::kHeadsPerCta;
         const int head_idx = head_start + local_head;
         const int kv_idx = tile_start + lane_id;
         const bool visible =
-            grouped_verify_key_visible<SPARSE_PAGE4, ROW_SEQLENS>(
+            grouped_verify_key_visible<SPARSE_PAGE4, ROW_SEQLENS, NUM_HEADS>(
                 smem.sparse_token_masks, token_idx, query_len, head_idx, kv_idx,
                 valid_k_rows, lane_id, prefix_kv_len, row_lengths);
         const float score =
@@ -1217,7 +1212,7 @@ __launch_bounds__(kGroupedVerifyThreads, 1) void flash_attention_grouped_verify_
       __syncthreads();
     }
 
-    int active_m_tiles = 0x7;
+    int active_m_tiles = (1 << (kRows / 16)) - 1;
     if constexpr (COMPENSATE_P) {
       // Native MTP4 supplies five rows: only 30 of the 48 packed rows are
       // live. Avoid QK/PV for wholly padded M tiles to pay for the residual
@@ -1235,26 +1230,25 @@ __launch_bounds__(kGroupedVerifyThreads, 1) void flash_attention_grouped_verify_
 #pragma unroll
       for (int token = 0; token < kGroupedVerifyQ8MaxQ; ++token) {
         if ((active_query_nibbles & (0xFu << (token * 4))) != 0) {
-          const int first_row = token * kGroupedVerifyHeads;
-          const int last_row = first_row + kGroupedVerifyHeads - 1;
+          const int first_row = token * NUM_HEADS;
+          const int last_row = first_row + NUM_HEADS - 1;
           active_m_tiles |= 1 << (first_row / 16);
           active_m_tiles |= 1 << (last_row / 16);
         }
       }
     }
-    grouped_verify_qk<COMPENSATE_P>(shared_q, shared_kv, shared_scores,
-                                    qk_scale, active_m_tiles);
+    grouped_verify_qk<COMPENSATE_P, Traits::kQKWarps>(
+        shared_q, shared_kv, shared_scores, qk_scale, active_m_tiles);
     __syncthreads();
     if constexpr (kRowScales && TWO_PASS) {
       int8_kv::scale_attention_tile<KV_DTYPE>(
-          shared_scores, kGroupedVerifyRows, valid_k_rows,
-          kGroupedVerifyScoreStride, scales.key, page_ids, tile_page_offset,
-          page_block_size, 0);
+          shared_scores, kRows, valid_k_rows, kGroupedVerifyScoreStride,
+          scales.key, page_ids, tile_page_offset, page_block_size, 0);
       __syncthreads();
     }
 
     if constexpr (TWO_PASS) {
-      for (int idx = tid; idx < kGroupedVerifyRows * kGroupedVerifyBlockN;
+      for (int idx = tid; idx < kRows * kGroupedVerifyBlockN;
            idx += kGroupedVerifyThreads) {
         const int row = idx / kGroupedVerifyBlockN;
         const int col = idx % kGroupedVerifyBlockN;
@@ -1263,7 +1257,7 @@ __launch_bounds__(kGroupedVerifyThreads, 1) void flash_attention_grouped_verify_
         const int head_idx = head_start + local_head;
         const int kv_idx = tile_start + col;
         const bool visible =
-            grouped_verify_key_visible<SPARSE_PAGE4, ROW_SEQLENS>(
+            grouped_verify_key_visible<SPARSE_PAGE4, ROW_SEQLENS, NUM_HEADS>(
                 smem.sparse_token_masks, token_idx, query_len, head_idx, kv_idx,
                 valid_k_rows, col, prefix_kv_len, row_lengths) &&
             (smem.row_sum[row] > 0.0f ||
@@ -1292,8 +1286,7 @@ __launch_bounds__(kGroupedVerifyThreads, 1) void flash_attention_grouped_verify_
       __syncthreads();
     } else {
 #pragma unroll
-      for (int row = warp_id; row < kGroupedVerifyRows;
-           row += kGroupedVerifyWarps) {
+      for (int row = warp_id; row < kRows; row += kGroupedVerifyWarps) {
         if constexpr (COMPENSATE_P) {
           if ((active_m_tiles & (1 << (row / 16))) == 0) {
             continue;
@@ -1304,7 +1297,7 @@ __launch_bounds__(kGroupedVerifyThreads, 1) void flash_attention_grouped_verify_
         const int head_idx = head_start + local_head;
         const int kv_idx = tile_start + lane_id;
         const bool visible =
-            grouped_verify_key_visible<SPARSE_PAGE4, ROW_SEQLENS>(
+            grouped_verify_key_visible<SPARSE_PAGE4, ROW_SEQLENS, NUM_HEADS>(
                 smem.sparse_token_masks, token_idx, query_len, head_idx, kv_idx,
                 valid_k_rows, lane_id, prefix_kv_len, row_lengths);
         float score = kXQANegInf;
@@ -1355,8 +1348,8 @@ __launch_bounds__(kGroupedVerifyThreads, 1) void flash_attention_grouped_verify_
       __syncthreads();
       if constexpr (!COMPENSATE_P) {
 #pragma unroll
-        for (int fragment_idx = 0;
-             fragment_idx < kGroupedVerifyOutputTilesPerWarp; ++fragment_idx) {
+        for (int fragment_idx = 0; fragment_idx < kOutputTilesPerWarp;
+             ++fragment_idx) {
           const int output_tile = warp_id + fragment_idx * kGroupedVerifyWarps;
           const int m_tile = output_tile / (kGroupedVerifyHeadDim / 16);
           grouped_verify_scale_output_fragment(output_fragments[fragment_idx],
@@ -1405,7 +1398,7 @@ __launch_bounds__(kGroupedVerifyThreads, 1) void flash_attention_grouped_verify_
     __syncthreads();
 
 #pragma unroll
-    for (int fragment_idx = 0; fragment_idx < kGroupedVerifyOutputTilesPerWarp;
+    for (int fragment_idx = 0; fragment_idx < kOutputTilesPerWarp;
          ++fragment_idx) {
       const int output_tile = warp_id + fragment_idx * kGroupedVerifyWarps;
       const int m_tile = output_tile / (kGroupedVerifyHeadDim / 16);
@@ -1478,7 +1471,7 @@ __launch_bounds__(kGroupedVerifyThreads, 1) void flash_attention_grouped_verify_
   __syncthreads();
   float* shared_output = smem.storage.output;
 #pragma unroll
-  for (int fragment_idx = 0; fragment_idx < kGroupedVerifyOutputTilesPerWarp;
+  for (int fragment_idx = 0; fragment_idx < kOutputTilesPerWarp;
        ++fragment_idx) {
     const int output_tile = warp_id + fragment_idx * kGroupedVerifyWarps;
     const int m_tile = output_tile / (kGroupedVerifyHeadDim / 16);
@@ -1490,14 +1483,14 @@ __launch_bounds__(kGroupedVerifyThreads, 1) void flash_attention_grouped_verify_
   }
   __syncthreads();
 
-  for (int idx = tid; idx < kGroupedVerifyRows * kGroupedVerifyHeadDim;
+  for (int idx = tid; idx < kRows * kGroupedVerifyHeadDim;
        idx += kGroupedVerifyThreads) {
     const int row = idx / kGroupedVerifyHeadDim;
     const int d = idx % kGroupedVerifyHeadDim;
     const int token_idx = row / Traits::kHeadsPerCta;
     const int local_head = row % Traits::kHeadsPerCta;
     const int head_idx = head_start + local_head;
-    if (token_idx < query_len && head_idx < kGroupedVerifyHeads) {
+    if (token_idx < query_len && head_idx < NUM_HEADS) {
       const float sum = smem.row_sum[row];
       // Explicit-row FP32 groups retain the numerator until the final merge.
       // Normalizing each partition and encoding its weight as m+log(sum)
@@ -1509,13 +1502,13 @@ __launch_bounds__(kGroupedVerifyThreads, 1) void flash_attention_grouped_verify_
       if constexpr (SPARSE_PAGE4) {
         const int64_t global_token_idx =
             static_cast<int64_t>(group_idx) * MAX_QUERY_TOKENS + token_idx;
-        output_idx = (global_token_idx * kGroupedVerifyHeads + head_idx) *
-                         kGroupedVerifyHeadDim +
-                     d;
+        output_idx =
+            (global_token_idx * NUM_HEADS + head_idx) * kGroupedVerifyHeadDim +
+            d;
       } else {
         output_idx =
             (((static_cast<int64_t>(split_id) * MAX_QUERY_TOKENS + token_idx) *
-                  kGroupedVerifyHeads +
+                  NUM_HEADS +
               head_idx) *
                  kGroupedVerifyHeadDim +
              d);
@@ -1527,21 +1520,21 @@ __launch_bounds__(kGroupedVerifyThreads, 1) void flash_attention_grouped_verify_
       }
     }
   }
-  if (tid < kGroupedVerifyRows) {
+  if (tid < kRows) {
     const int token_idx = tid / Traits::kHeadsPerCta;
     const int local_head = tid % Traits::kHeadsPerCta;
     const int head_idx = head_start + local_head;
-    if (token_idx < query_len && head_idx < kGroupedVerifyHeads) {
+    if (token_idx < query_len && head_idx < NUM_HEADS) {
       const float sum = smem.row_sum[tid];
       int64_t lse_idx;
       if constexpr (SPARSE_PAGE4) {
         const int64_t global_token_idx =
             static_cast<int64_t>(group_idx) * MAX_QUERY_TOKENS + token_idx;
-        lse_idx = global_token_idx * kGroupedVerifyHeads + head_idx;
+        lse_idx = global_token_idx * NUM_HEADS + head_idx;
       } else {
         lse_idx =
             (static_cast<int64_t>(split_id) * MAX_QUERY_TOKENS + token_idx) *
-                kGroupedVerifyHeads +
+                NUM_HEADS +
             head_idx;
       }
       if constexpr (ROW_SEQLENS) {
@@ -1665,7 +1658,7 @@ at::Tensor decode_row_scaled_page4(const at::Tensor& q, const at::Tensor& k,
   return out;
 }
 
-template <int KV_DTYPE>
+template <int KV_DTYPE, int NUM_HEADS = kGroupedVerifyHeads>
 at::Tensor grouped_row_scaled_page4(const at::Tensor& q, const at::Tensor& k,
                                     const at::Tensor& v, at::Tensor& out,
                                     const at::Tensor& table,
@@ -1673,7 +1666,8 @@ at::Tensor grouped_row_scaled_page4(const at::Tensor& q, const at::Tensor& k,
                                     const at::Tensor& lengths, at::Tensor& lse,
                                     const at::Tensor& sk, const at::Tensor& sv,
                                     int64_t owner_span, double softmax_scale) {
-  const auto scales = int8_page4::bind(q, k, v, sk, sv, owner_span);
+  using Traits = GroupedVerifyTraits<kGroupedVerifyQ8MaxQ, NUM_HEADS>;
+  const auto scales = int8_page4::bind<NUM_HEADS>(q, k, v, sk, sv, owner_span);
   int8_page4::metadata(table, q, at::kInt);
   int8_page4::metadata(masks, q, at::ScalarType::UInt32);
   int8_page4::metadata(lengths, q, at::kInt);
@@ -1685,25 +1679,25 @@ at::Tensor grouped_row_scaled_page4(const at::Tensor& q, const at::Tensor& k,
   TORCH_CHECK(groups > 0 && q.size(0) % 8 == 0 && table.dim() == 2 &&
                   table.size(0) == groups && masks.sizes() == table.sizes() &&
                   lengths.sizes() == at::IntArrayRef({groups}) &&
-                  lse.sizes() == at::IntArrayRef({q.size(0), 6}) &&
+                  lse.sizes() == at::IntArrayRef({q.size(0), NUM_HEADS}) &&
                   out.sizes() == q.sizes(),
               "INT8 grouped page4 metadata mismatch");
   c10::cuda::CUDAGuard guard(q.device());
   const auto* prop = at::cuda::getCurrentDeviceProperties();
   TORCH_CHECK(prop->major == 7 && prop->minor == 0, "INT8 page4 requires SM70");
   constexpr size_t bytes =
-      sizeof(GroupedVerifySmem) +
-      kGroupedVerifyRows * kGroupedVerifyProbStride * sizeof(__half);
+      sizeof(GroupedVerifySmem<Traits::kRows>) +
+      Traits::kRows * kGroupedVerifyProbStride * sizeof(__half);
   static_assert(bytes <= 64 * 1024);
   auto launch = [&](auto tag) {
     using Output = decltype(tag);
     auto kernel =
         int8_page4::flash_attention_grouped_verify_e5m2_partial_kernel<
             8, false, 4, false, false, false, KV_DTYPE, true, Output, false,
-            true, true>;
+            true, true, NUM_HEADS>;
     C10_CUDA_CHECK(cudaFuncSetAttribute(
         kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
-    kernel<<<dim3(1, 1, groups), kGroupedVerifyThreads, bytes,
+    kernel<<<dim3(Traits::kHeadGroups, 1, groups), kGroupedVerifyThreads, bytes,
              at::cuda::getCurrentCUDAStream().stream()>>>(
         reinterpret_cast<const __half*>(q.data_ptr()), k.data_ptr(),
         v.data_ptr(), table.data_ptr<int>(), lengths.data_ptr<int>(),
@@ -1750,6 +1744,11 @@ at::Tensor flash_attention_grouped_sparse_int8_page4(
   if (k.scalar_type() == at::kByte) {
     return grouped_row_scaled_page4<
         int8_kv::KV_CACHE_DTYPE_FP8_E4M3_PER_TOKEN_HEAD>(
+        q, k, v, out, table, masks, lengths, lse, sk, sv, owner_span,
+        softmax_scale);
+  }
+  if (q.size(1) == 4) {
+    return grouped_row_scaled_page4<int8_kv::KV_CACHE_DTYPE_INT8, 4>(
         q, k, v, out, table, masks, lengths, lse, sk, sv, owner_span,
         softmax_scale);
   }

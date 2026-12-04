@@ -753,9 +753,10 @@ def _strip_qwen4_exp_mrope(model_config: "ModelConfig") -> None:
 
 
 # How a DFlash drafter's target features were reduced from Qwen4Exp's
-# hyper-connection streams during training. Only the plain stream mean of a
-# completed layer is implemented (Qwen4ExpModel aux capture).
-QWEN4_EXP_DFLASH_FEATURE_CONTRACTS = frozenset({"hc_mean"})
+# hyper-connection streams during training (Qwen4ExpModel aux capture):
+# "hc_mean" is the plain stream mean of a completed layer, "hc_block_input" the
+# gated stream mix that enters the next layer's attention block.
+QWEN4_EXP_DFLASH_FEATURE_CONTRACTS = frozenset({"hc_mean", "hc_block_input"})
 
 
 def qwen4_exp_dflash_feature_contract(spec_config: Any) -> str | None:
@@ -818,7 +819,8 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
                     "dflash_config.target_feature_reduction in the draft config "
                     f"to one of {sorted(QWEN4_EXP_DFLASH_FEATURE_CONTRACTS)} "
                     f"(got {contract!r}). 'hc_mean' is the stream mean of a "
-                    "completed layer; learned HC contractions are not supported"
+                    "completed layer, 'hc_block_input' the gated stream mix that "
+                    "enters the next layer's attention block"
                 )
             if vllm_config.parallel_config.pipeline_parallel_size > 1:
                 # The CSA+linear drafter cache and the aux-state handoff are

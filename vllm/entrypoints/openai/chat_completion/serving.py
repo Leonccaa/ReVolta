@@ -1122,6 +1122,14 @@ class OpenAIServingChat(OpenAIServing):
             history_tool_call_cnt = 0
 
         role = self.get_chat_request_role(request)
+        # A chat template can close reasoning in the prompt on a switch the
+        # parser does not read (Qwen4: reasoning_effort="off"). Streaming
+        # already sends such output to content.
+        prompt_closed_reasoning = (
+            isinstance(reasoning_parser, Qwen3ReasoningParser)
+            and final_res.prompt_token_ids is not None
+            and reasoning_parser.is_reasoning_end(final_res.prompt_token_ids)
+        )
         for output in final_res.outputs:
             # check for error finish reason and raise GenerationError
             # finish_reason='error' indicates a retryable request-level internal error
@@ -1210,7 +1218,9 @@ class OpenAIServingChat(OpenAIServing):
                 choices.append(choice_data)
                 continue
 
-            if reasoning_parser:
+            if prompt_closed_reasoning:
+                reasoning, content = None, output.text
+            elif reasoning_parser:
                 # If the reasoning parser is enabled,
                 # tool calls are extracted exclusively from the content.
                 reasoning, content = reasoning_parser.extract_reasoning_with_token_ids(

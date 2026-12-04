@@ -724,3 +724,32 @@ def test_thinking_enabled_split_unchanged(tok, marker):
     parser = Qwen3ReasoningParser(tok)
     expected = ("想一想", "答案") if marker == "token" else (text, None)
     assert split(parser, text, ids) == expected
+
+
+@pytest.mark.parametrize("closed", [True, False])
+def test_non_streaming_follows_reasoning_closed_in_prompt(tok, closed):
+    # A template can close reasoning in the prompt on a switch the parser does
+    # not read (Qwen4: reasoning_effort="off"). Streaming sends such output to
+    # content, and so must the full response.
+    from vllm.entrypoints.openai.engine.protocol import RequestResponseMetadata
+
+    output = _output("Yes.", encode(tok, "Yes."), "stop")
+    output.prompt_token_ids = encode(tok, "q<think></think>" if closed else "q<think>")
+    response = asyncio.run(
+        _serving().chat_completion_full_generator(
+            _request(stream=False, tool_choice="none"),
+            _generate([output]),
+            "test",
+            "test",
+            [],
+            tok,
+            RequestResponseMetadata(request_id="test"),
+            reasoning_parser=Qwen3ReasoningParser(
+                tok, chat_template_kwargs={"reasoning_effort": "off"}
+            ),
+        )
+    )
+    message = response.choices[0].message
+    assert (message.reasoning, message.content) == (
+        (None, "Yes.") if closed else ("Yes.", None)
+    )

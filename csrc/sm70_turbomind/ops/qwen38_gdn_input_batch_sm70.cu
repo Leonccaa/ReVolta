@@ -311,14 +311,16 @@ __global__ void shared_gate_mul_kernel(const half* logits, const half* source,
 }
 
 __device__ unsigned g_shared_up_80cta_done[5];
-__device__ float g_shared_up_80cta_buf[8 * 8 * 320];
+__device__ float g_shared_up_80cta_buf[8 * 64 * 320];
 
 // Fused shared_up + SiLU*up + router in one launch for M <= 8:
 //   - H=2560: 144 CTAs (80 shared_up + 64 router)
 //   - H=2048:  96 CTAs (64 shared_up + 32 router)
 // Both halves share x[M, K] in L2 and eliminate 40-48 kernel launches/round.
+// Groups > 1 (Qwen4 M9..64) loops over 8-row groups inside each CTA, reusing
+// every weight load; each row keeps the M <= 8 arithmetic.
 template <bool RowMajor, typename Partial, int K = 2560, int HALF_TILES = 5,
-          int ROUTER_N = 512>
+          int ROUTER_N = 512, int Groups = 1>
 __global__ __launch_bounds__(128, 4) void router_shared_up_144cta_m8_kernel(
     const half* __restrict__ x, const half* __restrict__ rw,
     const half* __restrict__ sw, half* __restrict__ router_out,
@@ -333,6 +335,8 @@ __global__ __launch_bounds__(128, 4) void router_shared_up_144cta_m8_kernel(
   constexpr int kQuadK = K / 4;
   constexpr int kQuadGroups = kQuadK / 16;
   constexpr int kRouterWarpGroups = kQuadGroups / 4;
+  constexpr int kRows = Groups * 8;
+  static_assert(8 * kRows * kWide <= 8 * 64 * 320, "partial buffer too small");
   __shared__ float smem[4][8][32];
   __shared__ bool is_last;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -343,7 +347,7 @@ __global__ __launch_bounds__(128, 4) void router_shared_up_144cta_m8_kernel(
     const int tile_idx = blockIdx.x % kTotalTiles;
     const int k_split = blockIdx.x / kTotalTiles;
     const int col = quad * 8 + r;
-    float acc[8] = {};
+    float acc[Groups][8] = {};
     const int g_begin = k_split * kSplitGroups + warp * kWarpGroups;
 #pragma unroll
     for (int kg = 0; kg < kWarpGroups; ++kg) {
@@ -351,37 +355,47 @@ __global__ __launch_bounds__(128, 4) void router_shared_up_144cta_m8_kernel(
       const int off = (tile_idx * kGroups + g) * 512 + col * 8;
       const uint4 lo = __ldg(reinterpret_cast<const uint4*>(sw + off));
       const uint4 hi = __ldg(reinterpret_cast<const uint4*>(sw + off + 256));
-      uint4 a = {}, b = {};
-      if (r < m) {
-        a = __ldg(reinterpret_cast<const uint4*>(x + r * K + g * 16));
-        b = __ldg(reinterpret_cast<const uint4*>(x + r * K + g * 16 + 8));
+#pragma unroll
+      for (int p = 0; p < Groups; ++p) {
+        const int row = p * 8 + r;
+        uint4 a = {}, b = {};
+        if (row < m) {
+          a = __ldg(reinterpret_cast<const uint4*>(x + row * K + g * 16));
+          b = __ldg(reinterpret_cast<const uint4*>(x + row * K + g * 16 + 8));
+        }
+        GDN_MMA(acc[p], a.x, a.y, lo.x, lo.y);
+        GDN_MMA(acc[p], a.z, a.w, lo.z, lo.w);
+        GDN_MMA(acc[p], b.x, b.y, hi.x, hi.y);
+        GDN_MMA(acc[p], b.z, b.w, hi.z, hi.w);
       }
-      GDN_MMA(acc, a.x, a.y, lo.x, lo.y);
-      GDN_MMA(acc, a.z, a.w, lo.z, lo.w);
-      GDN_MMA(acc, b.x, b.y, hi.x, hi.y);
-      GDN_MMA(acc, b.z, b.w, hi.z, hi.w);
     }
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      const int rr = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
-      const int cc =
-          quad * 8 + ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
-      smem[warp][rr][cc] = acc[i];
-    }
-    __syncthreads();
-    const int total_elems = m * 32;
-    for (int idx = threadIdx.x; idx < total_elems; idx += 128) {
-      const int rr = idx >> 5, cc = idx & 31;
-      float s = __fadd_rn(__fadd_rn(smem[0][rr][cc], smem[1][rr][cc]),
-                          __fadd_rn(smem[2][rr][cc], smem[3][rr][cc]));
-      const size_t p_off =
-          (static_cast<size_t>(k_split) * 8 + rr) * kWide + tile_idx * 32 + cc;
-      if constexpr (std::is_same_v<Partial, half>) {
-        g_shared_up_80cta_buf[p_off] = __half2float(__float2half_rn(s));
-      } else {
-        g_shared_up_80cta_buf[p_off] = s;
+    for (int p = 0; p < Groups; ++p) {
+      if (p) __syncthreads();
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        const int rr = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+        const int cc =
+            quad * 8 + ((i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2));
+        smem[warp][rr][cc] = acc[p][i];
+      }
+      __syncthreads();
+      const int group_elems = min(m - p * 8, 8) * 32;
+      for (int idx = threadIdx.x; idx < group_elems; idx += 128) {
+        const int rr = idx >> 5, cc = idx & 31;
+        float s = __fadd_rn(__fadd_rn(smem[0][rr][cc], smem[1][rr][cc]),
+                            __fadd_rn(smem[2][rr][cc], smem[3][rr][cc]));
+        const size_t p_off =
+            (static_cast<size_t>(k_split) * kRows + p * 8 + rr) * kWide +
+            tile_idx * 32 + cc;
+        if constexpr (std::is_same_v<Partial, half>) {
+          g_shared_up_80cta_buf[p_off] = __half2float(__float2half_rn(s));
+        } else {
+          g_shared_up_80cta_buf[p_off] = s;
+        }
       }
     }
+    const int total_elems = m * 32;
     __threadfence();
     __syncthreads();
     const int half_tile =
@@ -398,7 +412,7 @@ __global__ __launch_bounds__(128, 4) void router_shared_up_144cta_m8_kernel(
       float gate = 0.f, up = 0.f;
 #pragma unroll
       for (int s = 0; s < 8; ++s) {
-        const size_t base_off = (static_cast<size_t>(s) * 8 + rr) * kWide;
+        const size_t base_off = (static_cast<size_t>(s) * kRows + rr) * kWide;
         gate = __fadd_rn(gate, __ldcg(g_shared_up_80cta_buf + base_off +
                                       half_tile * 32 + cc));
         up = __fadd_rn(up, __ldcg(g_shared_up_80cta_buf + base_off +
@@ -414,7 +428,7 @@ __global__ __launch_bounds__(128, 4) void router_shared_up_144cta_m8_kernel(
   } else {
     const int col_tile = blockIdx.x - kSharedCtas;
     const int split = quad;
-    float acc[8] = {};
+    float acc[Groups][8] = {};
     const int g_begin = warp * kRouterWarpGroups;
 #pragma unroll 4
     for (int kg = 0; kg < kRouterWarpGroups; ++kg) {
@@ -428,38 +442,46 @@ __global__ __launch_bounds__(128, 4) void router_shared_up_144cta_m8_kernel(
       const uint4 lo = __ldcs(reinterpret_cast<const uint4*>(weights));
       const uint4 hi = __ldcs(
           reinterpret_cast<const uint4*>(weights + (RowMajor ? 8 : 32 * 8)));
-      uint4 a = {}, b = {};
-      if (r < m) {
-        const half* input =
-            x + static_cast<size_t>(r) * K + split * kQuadK + g * 16;
-        a = __ldg(reinterpret_cast<const uint4*>(input));
-        b = __ldg(reinterpret_cast<const uint4*>(input + 8));
+#pragma unroll
+      for (int p = 0; p < Groups; ++p) {
+        const int row = p * 8 + r;
+        uint4 a = {}, b = {};
+        if (row < m) {
+          const half* input =
+              x + static_cast<size_t>(row) * K + split * kQuadK + g * 16;
+          a = __ldg(reinterpret_cast<const uint4*>(input));
+          b = __ldg(reinterpret_cast<const uint4*>(input + 8));
+        }
+        GDN_MMA(acc[p], a.x, a.y, lo.x, lo.y);
+        GDN_MMA(acc[p], a.z, a.w, lo.z, lo.w);
+        GDN_MMA(acc[p], b.x, b.y, hi.x, hi.y);
+        GDN_MMA(acc[p], b.z, b.w, hi.z, hi.w);
       }
-      GDN_MMA(acc, a.x, a.y, lo.x, lo.y);
-      GDN_MMA(acc, a.z, a.w, lo.z, lo.w);
-      GDN_MMA(acc, b.x, b.y, hi.x, hi.y);
-      GDN_MMA(acc, b.z, b.w, hi.z, hi.w);
     }
     const int base = lane & ~12;
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      const int rr = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
-      const int cc = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
-      float value = __shfl_sync(0xffffffff, acc[i], base);
+    for (int p = 0; p < Groups; ++p) {
+      if (p) __syncthreads();
 #pragma unroll
-      for (int s = 1; s < 4; ++s)
-        value =
-            __fadd_rn(value, __shfl_sync(0xffffffff, acc[i], base | (s << 2)));
-      if (split == 0) smem[warp][rr][cc] = value;
-    }
-    __syncthreads();
-    if (threadIdx.x < 64) {
-      const int rr = threadIdx.x >> 3, cc = threadIdx.x & 7;
-      if (rr < m) {
-        float s01 = __fadd_rn(smem[0][rr][cc], smem[1][rr][cc]);
-        float s23 = __fadd_rn(smem[2][rr][cc], smem[3][rr][cc]);
-        router_out[rr * ROUTER_N + col_tile * 8 + cc] =
-            __float2half_rn(__fadd_rn(s01, s23));
+      for (int i = 0; i < 8; ++i) {
+        const int rr = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+        const int cc = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+        float value = __shfl_sync(0xffffffff, acc[p][i], base);
+#pragma unroll
+        for (int s = 1; s < 4; ++s)
+          value = __fadd_rn(
+              value, __shfl_sync(0xffffffff, acc[p][i], base | (s << 2)));
+        if (split == 0) smem[warp][rr][cc] = value;
+      }
+      __syncthreads();
+      if (threadIdx.x < 64) {
+        const int rr = threadIdx.x >> 3, cc = threadIdx.x & 7;
+        if (p * 8 + rr < m) {
+          float s01 = __fadd_rn(smem[0][rr][cc], smem[1][rr][cc]);
+          float s23 = __fadd_rn(smem[2][rr][cc], smem[3][rr][cc]);
+          router_out[(p * 8 + rr) * ROUTER_N + col_tile * 8 + cc] =
+              __float2half_rn(__fadd_rn(s01, s23));
+        }
       }
     }
   }
@@ -1148,8 +1170,8 @@ __global__ __launch_bounds__(64, 8) void gdn_input_splitk4_h2048_kernel(
 #undef GDN_MMA
 
 void dense_batch(torch::Tensor output, torch::Tensor x, torch::Tensor weight) {
-  TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.size(0) >= 2 && x.size(0) <= 16,
-              "Qwen3.8 dense batch requires CUDA M2..16");
+  TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.size(0) >= 2 && x.size(0) <= 64,
+              "Qwen3.8 dense batch requires CUDA M2..64");
   const c10::cuda::CUDAGuard guard(x.device());
   const auto* props = at::cuda::getCurrentDeviceProperties();
   TORCH_CHECK(props->major == 7 && props->minor == 0, "SM70 required");
@@ -1172,6 +1194,10 @@ void dense_batch(torch::Tensor output, torch::Tensor x, torch::Tensor weight) {
   const bool gdn_output_2048 = n == 2048 && k == 1024;
   TORCH_CHECK(router || router_2048 || attention_output || gdn_output_2048,
               "Qwen3.8 dense batch supports only router/output projections");
+  // The Qwen4 [256, 2048] and [2048, 1024] instances add one 8-row CTA row
+  // per eight rows; each row keeps the M2..16 arithmetic.
+  TORCH_CHECK(m <= 16 || router_2048 || gdn_output_2048,
+              "Qwen3.8 dense batch requires M2..16");
   const auto* input = reinterpret_cast<const half*>(x.data_ptr());
   const auto* w = reinterpret_cast<const half*>(weight.data_ptr());
   auto* out = reinterpret_cast<half*>(output.data_ptr());
@@ -1319,8 +1345,8 @@ void shared_gate_mul(torch::Tensor output, torch::Tensor logits,
 
 void dense_batch_out_2048(torch::Tensor output, torch::Tensor x,
                           torch::Tensor weight) {
-  TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.size(0) >= 2 && x.size(0) <= 40,
-              "Qwen4 output projection requires CUDA M2..40");
+  TORCH_CHECK(x.is_cuda() && x.dim() == 2 && x.size(0) >= 2 && x.size(0) <= 64,
+              "Qwen4 output projection requires CUDA M2..64");
   const c10::cuda::CUDAGuard guard(x.device());
   const auto* props = at::cuda::getCurrentDeviceProperties();
   TORCH_CHECK(props->major == 7 && props->minor == 0, "SM70 required");
@@ -1356,9 +1382,17 @@ void dense_batch_out_2048(torch::Tensor output, torch::Tensor x,
   else if (m <= 32)
     dense_batch_out_smem_m8_kernel<4, 4, 2048, 1024, 4>
         <<<256, 128, 0, stream>>>(input, w, out, m);
-  else
+  else if (m <= 40)
     dense_batch_out_smem_m8_kernel<4, 4, 2048, 1024, 5>
         <<<256, 128, 0, stream>>>(input, w, out, m);
+  // M41..64: two 24/32-row CTA rows in one launch reuse the M17..32
+  // instances, so the second weight pass is served from L2.
+  else if (m <= 48)
+    dense_batch_out_smem_m8_kernel<4, 5, 2048, 1024, 3>
+        <<<dim3(256, 2), 128, 0, stream>>>(input, w, out, m);
+  else
+    dense_batch_out_smem_m8_kernel<4, 4, 2048, 1024, 4>
+        <<<dim3(256, 2), 128, 0, stream>>>(input, w, out, m);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -1568,15 +1602,33 @@ void qsa_input_mtp_batch(torch::Tensor qkv, torch::Tensor idx_qk,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+template <bool RowMajor, typename Partial>
+void launch_router_shared_up_2048(const half* xp, const half* rwp,
+                                  const half* swp, half* rop, half* sop, int m,
+                                  cudaStream_t stream) {
+  if (m <= 8)
+    router_shared_up_144cta_m8_kernel<RowMajor, Partial, 2048, 4, 256, 1>
+        <<<96, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
+  else if (m <= 16)
+    router_shared_up_144cta_m8_kernel<RowMajor, Partial, 2048, 4, 256, 2>
+        <<<96, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
+  else if (m <= 32)
+    router_shared_up_144cta_m8_kernel<RowMajor, Partial, 2048, 4, 256, 4>
+        <<<96, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
+  else
+    router_shared_up_144cta_m8_kernel<RowMajor, Partial, 2048, 4, 256, 8>
+        <<<96, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
+}
+
 void router_shared_up_batch_impl(torch::Tensor router_out,
                                  torch::Tensor shared_out, torch::Tensor x,
                                  torch::Tensor rw, torch::Tensor sw,
                                  bool fp32_partials) {
   const int k = static_cast<int>(x.size(1));
-  TORCH_CHECK(
-      x.is_cuda() && x.dim() == 2 && (k == 2560 || k == 2048) &&
-          x.size(0) >= 1 && x.size(0) <= 8,
-      "Qwen3.8/4 fused router+shared_up requires CUDA [1..8, 2048|2560]");
+  TORCH_CHECK(x.is_cuda() && x.dim() == 2 && (k == 2560 || k == 2048) &&
+                  x.size(0) >= 1 && x.size(0) <= (k == 2048 ? 64 : 8),
+              "Qwen3.8/4 fused router+shared_up requires CUDA [1..8, 2560] or "
+              "[1..64, 2048]");
   const c10::cuda::CUDAGuard guard(x.device());
   const auto* properties = at::cuda::getCurrentDeviceProperties();
   TORCH_CHECK(properties->major == 7 && properties->minor == 0,
@@ -1631,18 +1683,18 @@ void router_shared_up_batch_impl(torch::Tensor router_out,
                 "Invalid Qwen4 fused router+shared_up output geometry");
     if (fp32_partials) {
       if (row_major)
-        router_shared_up_144cta_m8_kernel<true, float, 2048, 4, 256>
-            <<<96, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
+        launch_router_shared_up_2048<true, float>(xp, rwp, swp, rop, sop, m,
+                                                  stream);
       else
-        router_shared_up_144cta_m8_kernel<false, float, 2048, 4, 256>
-            <<<96, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
+        launch_router_shared_up_2048<false, float>(xp, rwp, swp, rop, sop, m,
+                                                   stream);
     } else {
       if (row_major)
-        router_shared_up_144cta_m8_kernel<true, half, 2048, 4, 256>
-            <<<96, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
+        launch_router_shared_up_2048<true, half>(xp, rwp, swp, rop, sop, m,
+                                                 stream);
       else
-        router_shared_up_144cta_m8_kernel<false, half, 2048, 4, 256>
-            <<<96, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
+        launch_router_shared_up_2048<false, half>(xp, rwp, swp, rop, sop, m,
+                                                  stream);
     }
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();

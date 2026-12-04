@@ -133,10 +133,10 @@ def test_qwen4_q8_draft_opt_in_preserves_qpn8_fallback(monkeypatch):
     monkeypatch.setattr(
         moe.Qwen3NextSparseMoeBlock, "forward", lambda *_, **__: "original"
     )
-    for rows in (1, 4, 5):
+    for rows in (1, 4, 5, 9, 16):
         x = torch.empty(rows, 2048, device="meta", dtype=torch.float16)
         assert moe._forward(x, name) == "fused"
-    x = torch.empty(9, 2048, device="meta", dtype=torch.float16)
+    x = torch.empty(17, 2048, device="meta", dtype=torch.float16)
     assert moe._forward(x, name) == "original"
     ctx.additional_kwargs.clear()
     assert moe._forward(x[:4], name) == "original"
@@ -240,16 +240,18 @@ def test_qwen4_forward_or_original(
         (4, False, ["router", "shared_up"]),
         (5, True, ["joint"]),
         (8, True, ["joint"]),
-        (10, True, ["router", "shared_up"]),
-        (12, True, ["router", "shared_up"]),
-        (15, True, ["router", "shared_up"]),
-        (16, True, ["router", "shared_up"]),
-        (17, True, ["shared_up"]),
-        (24, True, ["shared_up"]),
-        (32, True, ["shared_up"]),
-        (40, True, ["shared_up"]),
-        (48, True, ["shared_up"]),
-        (64, True, ["shared_up"]),
+        (10, True, ["joint"]),
+        (12, True, ["joint"]),
+        (15, True, ["joint"]),
+        (16, True, ["joint"]),
+        (16, False, ["router", "shared_up"]),
+        (17, True, ["joint"]),
+        (24, True, ["joint"]),
+        (32, True, ["joint"]),
+        (40, True, ["joint"]),
+        (40, False, ["shared_up"]),
+        (48, True, ["joint"]),
+        (64, True, ["joint"]),
     ],
 )
 def test_qwen4_native_stage_order(monkeypatch, rows, fused_projection, first):
@@ -332,6 +334,22 @@ def test_qwen4_native_stage_order(monkeypatch, rows, fused_projection, first):
     moe.refresh_shared_up(block)
     assert block._sm70_moe_shared_up is packed
     assert torch.all(packed == 1)
+
+
+@pytest.mark.parametrize("rows", [17, 24, 32, 48, 64])
+def test_qwen4_project_joint_covers_64_rows(monkeypatch, rows):
+    calls = []
+    native = SimpleNamespace(
+        qwen38_router_shared_up_batch_fp32_sm70_out=lambda logits, act, x, *_: (
+            calls.append((logits.shape, act.shape, x.shape))
+        )
+    )
+    monkeypatch.setattr(torch.ops, "_C", native, raising=False)
+    x = torch.zeros(rows, 2048, dtype=torch.float16)
+    logits = torch.empty(rows, 256, dtype=torch.float16)
+    act = torch.empty(rows, 128, dtype=torch.float16)
+    moe._project(x, None, None, None, logits, act, None, None)
+    assert calls == [((rows, 256), (rows, 128), (rows, 2048))]
 
 
 @pytest.fixture
@@ -467,7 +485,7 @@ def test_qwen4_fp8_stage_order_and_workspace(monkeypatch, fp8_block, rows):
     assert moe._fp8_local_output(
         torch.empty(rows, 2048, dtype=torch.float16), fp8_block
     ).shape == (rows, 2048)
-    first = ["joint"] if rows <= 8 else ["router", "up"]
+    first = ["joint"]
     assert calls == [*first, "plan", "w13", "w2_shared"]
 
 

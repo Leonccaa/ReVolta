@@ -315,7 +315,9 @@ def _project(
 ) -> None:
     rows = x.shape[0]
     native = torch.ops._C
-    if rows <= 8 and hasattr(native, "qwen38_router_shared_up_batch_fp32_sm70_out"):
+    if rows <= DECODE_MAX_ROWS and hasattr(
+        native, "qwen38_router_shared_up_batch_fp32_sm70_out"
+    ):
         native.qwen38_router_shared_up_batch_fp32_sm70_out(
             logits, shared_act, x, router_w, packed
         )
@@ -493,7 +495,7 @@ def _forward(x: torch.Tensor, name: str, reduce_results: bool = True) -> torch.T
         packed_up = block._sm70_q8_draft_shared_up
         if (
             packed_up is not None
-            and x.shape[0] <= 8
+            and x.shape[0] <= 16
             and ctx.additional_kwargs.get("sm70_qsa_draft_decode")
             and x.is_contiguous()
         ):

@@ -768,8 +768,12 @@ class Qwen4ExpMTP(nn.Module, SupportsPP, Qwen4ExpMixtureOfExperts):
         enable_qwen38_sm70_fp16_fused_hc(self, config_dtype, vllm_config)
         object.__setattr__(self, "_sm70_decode_graph_model", None)
 
-    def prepare_sm70_mtp_draft_head(self) -> None:
-        weight = self.lm_head.weight
+    def prepare_sm70_mtp_draft_head(self, static_draft_vocab=None) -> None:
+        # A static draft vocabulary keeps its reduced head in the same format.
+        head = (
+            self.lm_head if static_draft_vocab is None else static_draft_vocab.lm_head
+        )
+        weight = head.weight
         n, k = weight.shape
         if (
             not current_platform.is_device_capability(70)
@@ -780,6 +784,12 @@ class Qwen4ExpMTP(nn.Module, SupportsPP, Qwen4ExpMixtureOfExperts):
             return
         # The draft-only pack only replaces greedy top-1 selection; full
         # logits still use the shared FP16 head.
+        if static_draft_vocab is not None:
+            static_draft_vocab.logits_processor = MTPQPN8LogitsProcessor(n, weight)
+            logger.info_once(
+                "SM70 greedy MTP static draft vocabulary QPN8 head enabled."
+            )
+            return
         self.logits_processor = MTPQPN8LogitsProcessor(self.config.vocab_size, weight)
         logger.info_once("SM70 greedy MTP draft QPN8 head enabled.")
 

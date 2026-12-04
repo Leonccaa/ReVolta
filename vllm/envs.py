@@ -596,6 +596,7 @@ if TYPE_CHECKING:
     VLLM_SM70_MTP_PROFILE: bool = False
     VLLM_SM70_MTP_PROFILE_INTERVAL: int = 16
     VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS: bool = False
+    VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH: bool = False
     VLLM_SM70_MTP_CONCURRENCY_WARMUP: bool = False
     VLLM_SM70_MTP_CONTEXT_BUCKETS: str | None = None
     VLLM_SM70_DSV4_DECODE_CONTEXT_BUCKETS: str | None = None
@@ -9447,6 +9448,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=("MTP verifier",),
         user_visible=True,
+    ),
+    # Whole-round MTP draft graph (ported from 1CatAI b3f1229d8f,
+    # kernel_config.sm70_draft_single_graph).
+    "VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH": env_var(
+        lambda: bool(int(os.getenv("VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH", "0"))),
+        description=(
+            "Capture all MTP draft decode steps after the first, including "
+            "their slot mappings and attention metadata, as one CUDA graph "
+            "instead of one replay per step. Used for full-width rounds of "
+            "at least three draft tokens with FULL decode graphs; narrower "
+            "rounds keep the per-step graphs."
+        ),
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("MTP proposal and verifier",),
+        user_visible=False,
     ),
     # Compile alternate single/concurrent MTP helper signatures at startup.
     # Default-off until matched cold-start and steady-state evidence is complete.

@@ -390,6 +390,7 @@ The ReVolta profile (`vllm/revolta_profile.py`) sets these on SM70 + TP4 + FP16 
 
 | Name | Type | Default | Range | Category | Since | Effect and trade-off |
 |---|---|---|---|---|---|---|
+| `VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH` | bool | `False` | 0, 1 | experimental | 0.2.2 | Replays all MTP draft decode steps of a full-width round (three or more drafts) as one CUDA graph. Adds one graph per draft decode size to the pool. |
 | `VLLM_SM70_NVFP4_RAW_GROUPED_NARROW_V154` | bool | `False` | 0, 1 | experimental | 0.2.0 | Opt-in NVFP4 MoE decode kernel for 3–5 rows. Needs raw grouped decode, Model Runner V2 and equal gate/up global scales. |
 
 ### Anonymous usage statistics

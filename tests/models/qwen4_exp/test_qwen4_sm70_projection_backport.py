@@ -104,6 +104,38 @@ def test_target_projection_loader_admits_both_checkpoint_formats(
         assert not hasattr(quantized_index, "_sm70_prepare_qsa_input_batch")
 
 
+@pytest.mark.parametrize(
+    ("shape", "method", "expected"),
+    [
+        # Qwen4-35B-A3B: the batch kernels cover every verify width.
+        ((256, 2048), "mtp", True),
+        ((256, 2048), "dflash", True),
+        ((256, 2048), None, False),
+        # Flash-Next keeps its MTP-only admission.
+        ((320, 2560), "mtp", True),
+        ((320, 2560), "dflash", False),
+        ((320, 2560), None, False),
+    ],
+)
+def test_shared_expert_batch_admission_by_geometry(sm70, shape, method, expected):
+    config = NS(
+        model_config=NS(
+            architectures=["Qwen4ExpForCausalLM"],
+            dtype=torch.float16,
+            quantization="fp8",
+        ),
+        parallel_config=NS(tensor_parallel_size=4),
+        speculative_config=None if method is None else NS(method=method),
+        kernel_config=KernelConfig(),
+    )
+    owner = nn.Module()
+    owner.shared_up = _Linear(gemv._SHARED_UP_SUFFIX, shape)
+    gemv.enable_qwen38_sm70_fp16_gemv(owner, torch.float16, config)
+    shared_up = owner.shared_up
+    assert getattr(shared_up, "_sm70_mtp_prepare_shared_batch", False) == expected
+    assert hasattr(shared_up, "forward_fused_silu_and_mul") == expected
+
+
 def test_gdn_qwen4_pack_and_dispatch(sm70, monkeypatch):
     qkvz = torch.empty(3072, 2048, dtype=torch.float16)
     raw_ba = torch.arange(16 * 2048, dtype=torch.int16).reshape(16, 2048)

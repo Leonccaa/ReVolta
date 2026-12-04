@@ -172,7 +172,7 @@ Model Runner V2 cannot measure CUDA graph memory before it sizes the KV cache, s
 | MTP | Scalar E4M3 or FP16 | 700 MiB |
 | None | Any | 700 MiB |
 | DFlash2, AWQ | Planar | 1000 MiB (1150 MiB with a positive `--mixed-prefill-step-latency-ms`) |
-| DFlash2, NVFP4 | Planar | 1024 MiB |
+| DFlash2, NVFP4 or FP8 | Planar | 1024 MiB (FP8 takes the NVFP4 value; not measured with FP8) |
 | DFlash2 | Scalar E4M3 or FP16 | 1200 MiB |
 
 With DFlash2 the profile also turns off the single-request verifier tail graphs. An explicit `VLLM_V2_CUDAGRAPH_MEM_MIB` takes precedence.
@@ -364,7 +364,7 @@ The ReVolta profile (`vllm/revolta_profile.py`) sets these on SM70 + TP4 + FP16 
 | `VLLM_SM70_DFLASH2_TAIL_CUDAGRAPHS` | bool | `True` | `0` (DFlash2) | 0, 1 | configuration | 1Cat | Single-request DFlash2 verifier tail graphs. The profile sets 0 for DFlash2 so that their memory goes to the KV cache; with 1, also raise `VLLM_V2_CUDAGRAPH_MEM_MIB`. |
 | `VLLM_SM70_GDN_SKINNY_MPLAN` | bool | `False` | `1` (vllm serve) | 0, 1 | tuning | 0.2.0 | Faster GDN projection plans for some batch sizes; needs `VLLM_SM70_QWEN38_GDN_NO_PACK`. |
 | `VLLM_SM70_GREEDY_VERIFY` | bool | `False` | `1` | 0, 1 | experimental | 0.1.0 | Faster MTP verification when every request in the batch is greedy. |
-| `VLLM_SM70_MTP_GDN_NATIVE_VERIFY` | bool | `False` | `1` (AWQ MTP4 wide verifier), `1` (Qwen4-35B-A3B with MTP) | 0, 1 | configuration | 0.2.0 | Native GDN verification for the [AWQ MTP4 wide verifier](#awq-mtp4-wide-verifier). Set 0 to disable. |
+| `VLLM_SM70_MTP_GDN_NATIVE_VERIFY` | bool | `False` | `1` (AWQ MTP4 wide verifier), `1` (Qwen4-35B-A3B with MTP or DFlash2) | 0, 1 | configuration | 0.2.0 | Native GDN verification for the [AWQ MTP4 wide verifier](#awq-mtp4-wide-verifier). Set 0 to disable. |
 | `VLLM_SM70_MTP_Q8_PREFILL_MMQ` | bool | `False` | `1` (NVFP4) | 0, 1 | configuration | 0.2.0 | Grouped kernel for large MTP draft prefill batches (above 64 rows). It uses more temporary GPU memory and can change rounding. Set 0 for the smaller per-row kernel. |
 | `VLLM_SM70_NVFP4_MOE_GROUPED_DECODE` | bool | `False` | `0` (NVFP4) | 0, 1 | experimental | 1Cat | Alternative NVFP4 MoE decode kernel; needs `VLLM_SM70_NVFP4_QWEN38_MOE_RAW_SCALE=0`. The profile keeps it off because its quality is not validated. |
 | `VLLM_SM70_NVFP4_MOE_GROUPED_PREFILL` | bool | `True` | `1` (NVFP4) | 0, 1 | configuration | 1Cat | One grouped call for all routed experts in NVFP4 prefill. |
@@ -386,7 +386,7 @@ The ReVolta profile (`vllm/revolta_profile.py`) sets these on SM70 + TP4 + FP16 
 | `VLLM_SM70_QWEN38_WIDE_M` | bool | `False` | `1` | 0, 1 | experimental | 0.1.0 | Extends the fast Qwen3.8 decode and verify kernels from 4 to 8 requests. |
 | `VLLM_SM70_SKIP_REJECTED_BATCH_PACKS` | bool | `False` | `1` | 0, 1 | experimental | 0.1.0 | Skips weight packs that are never used, about 199 MiB per GPU. |
 | `VLLM_USE_AOT_COMPILE` | bool | `False` | `0` | 0, 1 | configuration | 1Cat | Ahead-of-time compile reuse. The profile sets 0. |
-| `VLLM_V2_CUDAGRAPH_MEM_MIB` | float | `0.0` | `700` (AWQ), `700` (NVFP4), `1200` (DFlash2), `1000` (AWQ+DFlash2, planar KV), `1150` (AWQ+DFlash2, planar KV, positive mixed-prefill target), `1024` (NVFP4+DFlash2, planar KV), `600` (fixed MTP, planar KV), `705` (dynamic MTP, planar KV), `800` (dynamic MTP with 5+ drafts, planar KV) | MiB | configuration | 1Cat | CUDA graph memory reserved per GPU before the KV cache is sized. The profile picks the value by method, checkpoint and KV format; see [CUDA graph reserve](#cuda-graph-reserve). Raise it if the startup log warns that the graphs took more than the reserve. |
+| `VLLM_V2_CUDAGRAPH_MEM_MIB` | float | `0.0` | `700` (AWQ), `700` (NVFP4), `1200` (DFlash2), `1000` (AWQ+DFlash2, planar KV), `1150` (AWQ+DFlash2, planar KV, positive mixed-prefill target), `1024` (NVFP4/FP8+DFlash2, planar KV), `600` (fixed MTP, planar KV), `705` (dynamic MTP, planar KV), `800` (dynamic MTP with 5+ drafts, planar KV) | MiB | configuration | 1Cat | CUDA graph memory reserved per GPU before the KV cache is sized. The profile picks the value by method, checkpoint and KV format; see [CUDA graph reserve](#cuda-graph-reserve). Raise it if the startup log warns that the graphs took more than the reserve. |
 
 ### Experimental switches (off by default)
 

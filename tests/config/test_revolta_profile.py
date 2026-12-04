@@ -256,12 +256,13 @@ def _qwen4_35b(quantization="compressed-tensors"):
     ("config", "method", "expected"),
     [
         (_qwen4_35b, "mtp", "1"),
-        (_qwen4_35b, "dflash", None),
+        (_qwen4_35b, "dflash", "1"),
         (_qwen4_35b, None, None),
         (model, "mtp", None),
+        (model, "dflash", None),
     ],
 )
-def test_qwen4_35b_mtp_uses_the_native_gdn_verifier(profile, config, method, expected):
+def test_qwen4_35b_spec_uses_the_native_gdn_verifier(profile, config, method, expected):
     name = "VLLM_SM70_MTP_GDN_NATIVE_VERIFY"
     assert profile.apply_revolta_profile(
         config(), 4, is_sm70=True, speculative_method=method
@@ -1915,6 +1916,24 @@ def test_graph_reserve_follows_the_kv_dtype(
         kv_cache_dtype=kv,
     )
     assert os.environ[GRAPH_RESERVE] == expected
+
+
+@pytest.mark.parametrize(
+    ("method", "kv", "reserve", "tail"),
+    [
+        ("dflash", None, "1200", "0"),
+        ("dflash", "float16", "1200", "0"),
+        ("dflash", "int8", "1024", "0"),
+        ("mtp", "int8", None, None),
+        (None, None, None, None),
+    ],
+)
+def test_fp8_dflash_takes_the_nvfp4_graph_defaults(profile, method, kv, reserve, tail):
+    assert profile.apply_revolta_profile(
+        model("fp8"), 4, is_sm70=True, speculative_method=method, kv_cache_dtype=kv
+    )
+    assert os.environ.get(GRAPH_RESERVE) == reserve
+    assert os.environ.get(TAIL_GRAPHS) == tail
 
 
 def test_resolved_kv_dtype_refines_the_reserve(profile):

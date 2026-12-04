@@ -17,7 +17,7 @@ pytestmark = pytest.mark.skipif(
 H, HV, K = 4, 8, 128  # TP4 shard of Flash-Next GDN
 
 
-@pytest.mark.parametrize("tokens", [1, 5])
+@pytest.mark.parametrize("tokens", [1, 5, 8])
 @pytest.mark.parametrize("accepted", [1, 3])
 def test_cuda_verify_matches_triton(tokens, accepted):
     torch.manual_seed(tokens * 7 + accepted)

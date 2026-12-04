@@ -57,6 +57,13 @@ _QSA_OUT_SUFFIX = ".self_attn.o_proj"
 _QSA_INDEX_SUFFIX = ".self_attn.indexer.index_qk_proj"
 _ROUTER_SUFFIX = ".mlp.gate"
 _SHARED_UP_SUFFIX = ".mlp.shared_expert.gate_up_proj"
+# Shared-expert gate_up shapes (TP4) whose batch kernels cover every
+# multi-token verify width: up+SiLU with FP32 partials for 2..64 rows, fused
+# down+gate up to 8 rows, cuBLAS down plus the fused gate dot-multiply above.
+# Such a geometry takes MTP and DFlash verify batches alike. Flash-Next's
+# (320, 2560) batch route was qualified on the MTP M5/M10 widths only, so it
+# stays with MTP.
+_SHARED_BATCH_ANY_VERIFY_SHAPES = ((256, 2048),)
 _OUTPUT_SUFFIXES = (_GDN_OUT_SUFFIX, _QSA_OUT_SUFFIX)
 _QWEN4_QSA_INPUT_SHAPES = ((2560, 2048), (640, 2048))
 
@@ -1078,6 +1085,11 @@ def enable_qwen38_sm70_fp16_gemv(
     batch_allowed = bool(
         envs.VLLM_SM70_QWEN38_BATCH_FASTPATH and _batch_runtime_contract(vllm_config)
     )
+    # Speculative verify batches admitted by the batch contract (MTP, DFlash).
+    spec_batch = (
+        batch_allowed
+        and (vllm_config or get_current_vllm_config()).speculative_config is not None
+    )
     qwen4_router_shared = (
         batch_allowed
         and envs.VLLM_SM70_MTP_ROUTER_BATCH
@@ -1104,7 +1116,10 @@ def enable_qwen38_sm70_fp16_gemv(
                 prefix.endswith(_SHARED_UP_SUFFIX)
                 # Flash-Next and Qwen4-35B-A3B TP4 shared expert gate_up.
                 and shape in ((320, 2560), (256, 2048))
-                and _mtp_batch_runtime_contract(vllm_config)
+                and (
+                    _mtp_batch_runtime_contract(vllm_config)
+                    or (shape in _SHARED_BATCH_ANY_VERIFY_SHAPES and spec_batch)
+                )
             )
         fused_router_shared = (
             qwen4_router_shared

@@ -790,6 +790,7 @@ def test_native_gdn_prefill_mrv2_mixed_batch(
     [
         ("1", "native"),
         ("beta_fp16", "native"),
+        ("qwen4", "native"),
         ("disabled", "tilelang"),
         ("v1", "tilelang"),
         ("q_shape", "tilelang"),
@@ -826,7 +827,8 @@ def test_native_gdn_prefill_dispatch(monkeypatch, case, expected):
         lambda: case != "missing_extension",
     )
     calls: list[tuple[str, Any]] = []
-    tokens = 1 if case == "1" else 256
+    tokens = {"1": 1, "qwen4": 3344}.get(case, 256)
+    num_v_heads = {"v_shape": 11, "qwen4": 8}.get(case, 12)
     chunks = (tokens + 63) // 64
     indices = torch.tensor([[0, i] for i in range(chunks)], dtype=torch.int32)
     monkeypatch.setitem(
@@ -872,11 +874,11 @@ def test_native_gdn_prefill_dispatch(monkeypatch, case, expected):
     k = torch.zeros(
         (1, tokens, 3 if case == "k_shape" else 4, 128), dtype=torch.float16
     )
-    v = torch.zeros(
-        (1, tokens, 11 if case == "v_shape" else 12, 128), dtype=torch.float16
-    )
+    v = torch.zeros((1, tokens, num_v_heads, 128), dtype=torch.float16)
+    operand_heads = 12 if case == "v_shape" else num_v_heads
     g = torch.zeros(
-        (1, tokens, 12), dtype=torch.float16 if case == "gate_dtype" else torch.float32
+        (1, tokens, operand_heads),
+        dtype=torch.float16 if case == "gate_dtype" else torch.float32,
     )
     beta_dtype = (
         torch.bfloat16
@@ -885,9 +887,9 @@ def test_native_gdn_prefill_dispatch(monkeypatch, case, expected):
         if case == "beta_fp16"
         else torch.float32
     )
-    beta = torch.zeros((1, tokens, 12), dtype=beta_dtype)
+    beta = torch.zeros((1, tokens, operand_heads), dtype=beta_dtype)
     state = torch.zeros(
-        (1, 12, 128, 128),
+        (1, operand_heads, 128, 128),
         dtype=torch.float16 if case == "state_dtype" else torch.float32,
     )
     cu = torch.tensor([0, tokens], dtype=torch.int32)
@@ -909,7 +911,13 @@ def test_native_gdn_prefill_dispatch(monkeypatch, case, expected):
     )
     assert len(calls) == 1 and calls[0][0] == expected
     if expected == "native":
-        assert torch.equal(calls[0][1][10], indices)
+        native_args = calls[0][1]
+        assert (
+            native_args[3].shape == native_args[4].shape == (1, tokens, num_v_heads, 64)
+        )
+        assert native_args[5].shape == (1, tokens, num_v_heads)
+        assert torch.equal(native_args[10], indices)
+        assert out.shape == v.shape and final_state.shape == state.shape
         assert torch.all(out == 1) and torch.all(final_state == 2)
     elif expected == "tilelang":
         assert calls[0][1]["chunk_offsets"] is offsets

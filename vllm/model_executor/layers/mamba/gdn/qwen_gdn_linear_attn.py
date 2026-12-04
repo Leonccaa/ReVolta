@@ -1926,12 +1926,14 @@ def fi_chunk_gated_delta_rule(
         return result.unsqueeze(0), None
 
 
-def _sm70_native_gdn_prefill_workspace(tokens: int) -> list[torch.Tensor]:
-    scratch_shape = (1, tokens, 12, 64)
+def _sm70_native_gdn_prefill_workspace(
+    tokens: int, num_v_heads: int = 12
+) -> list[torch.Tensor]:
+    scratch_shape = (1, tokens, num_v_heads, 64)
     return current_workspace_manager().get_simultaneous(
         (scratch_shape, torch.float16),
         (scratch_shape, torch.float16),
-        ((1, tokens, 12), torch.float32),
+        ((1, tokens, num_v_heads), torch.float32),
     )
 
 
@@ -2036,6 +2038,7 @@ def flashqla_sm70_chunk_gated_delta_rule(
         # The native kernel consumes chunk_indices but not chunk_offsets; this
         # call requests only the final state, not intermediate chunk states.
         # This also covers single-token rows already routed through the chunk path.
+        num_v_heads = v_arg.shape[2]
         use_native = (
             allow_native
             and envs.VLLM_SM70_GDN_NATIVE_PREFILL
@@ -2043,7 +2046,8 @@ def flashqla_sm70_chunk_gated_delta_rule(
             and q_arg.shape[0] == 1
             and q_arg.shape[2:] == (4, 128)
             and k_arg.shape == q_arg.shape
-            and v_arg.shape == (1, q_arg.shape[1], 12, 128)
+            and num_v_heads in (8, 12)
+            and v_arg.shape == (1, q_arg.shape[1], num_v_heads, 128)
             and g_arg.dtype == torch.float32
             and beta_arg.dtype in (torch.float16, torch.float32)
             and state_arg.dtype == torch.float32
@@ -2060,7 +2064,7 @@ def flashqla_sm70_chunk_gated_delta_rule(
             # Both native launches use the current model stream and neither
             # scratch nor its views escape this call. Capture uses TileLang.
             a_bar_buf, p_buf, g_cs_buf = _sm70_native_gdn_prefill_workspace(
-                q_arg.shape[1]
+                q_arg.shape[1], num_v_heads
             )
             out = torch.empty_like(v_arg) if output is None else output
             need_store = bool(output_final_state or inplace_final_state)
@@ -2068,7 +2072,7 @@ def flashqla_sm70_chunk_gated_delta_rule(
                 None
                 if (inplace_final_state or not output_final_state)
                 else torch.empty(
-                    (cu_arg.numel() - 1, 12, 128, 128),
+                    (cu_arg.numel() - 1, num_v_heads, 128, 128),
                     dtype=torch.float32,
                     device=q_arg.device,
                 )
@@ -2106,7 +2110,8 @@ def flashqla_sm70_chunk_gated_delta_rule(
                 need_store,
             )
             _log_runtime_route_once(
-                "Using native SM70 80-CTA HMMA GDN chunk prefill path."
+                "Using native SM70 %d-CTA HMMA GDN chunk prefill path.",
+                64 if num_v_heads == 8 else 80,
             )
         else:
             _, _, out, _, final_state = chunk_gated_delta_rule_fwd_sm70_tilelang(

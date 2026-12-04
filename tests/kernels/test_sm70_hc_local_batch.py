@@ -165,8 +165,6 @@ def _tp4_batch_worker(rank: int, rendezvous: str) -> None:
     assert group is not None
     ca = car.CustomAllreduce(group, rank)
     try:
-        if ca.sm70_tp4_push_buffer_ptrs is None:
-            return
         gen = torch.Generator(device="cuda").manual_seed(20261204)
         down = (torch.randn(336, 10240, generator=gen, device="cuda") * 0.005).half()
         up = (torch.randn(10240, 320, generator=gen, device="cuda") * 0.005).half()

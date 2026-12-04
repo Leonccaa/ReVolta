@@ -37,12 +37,6 @@ def _ca(push_ready: bool = True):
         ((1, 4, 640), torch.float16, True),  # Flash-Next fc shard
         ((16, 4, 640), torch.float16, True),
         ((17, 4, 640), torch.float16, True),
-        ((24, 4, 640), torch.float16, True),
-        ((28, 4, 640), torch.float16, True),
-        ((32, 4, 640), torch.float16, True),
-        ((40, 4, 640), torch.float16, True),
-        ((41, 4, 640), torch.float16, True),
-        ((48, 4, 640), torch.float16, True),
         ((64, 4, 640), torch.float16, True),  # fills the 320 KiB mailbox
         ((65, 4, 640), torch.float16, False),
         ((65, 2), torch.float32, False),

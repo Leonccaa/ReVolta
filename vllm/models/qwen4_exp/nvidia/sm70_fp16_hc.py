@@ -36,8 +36,8 @@ _HC_RANK = 320
 _HC_HIDDEN = _HC_COUNT * _HC_DIM
 _QWEN4_HC_DIM = 2048
 _QWEN4_HC_RANK = 256
-_QWEN4_HC_MAX_ROWS = 64
-# The Flash-Next TP4 FP32 concurrent chain takes 17..64 uniform decode rows.
+# Batched HC (Qwen4 and the Flash-Next TP4 FP32 concurrent chain) takes up
+# to 64 uniform decode rows.
 _HC_BATCH_MAX_ROWS = 64
 _HC_GEOMETRIES = ((_HC_DIM, _HC_RANK), (_QWEN4_HC_DIM, _QWEN4_HC_RANK))
 _HC_RANK_BY_WIDTH = {dim * _HC_COUNT: rank for dim, rank in _HC_GEOMETRIES}
@@ -248,7 +248,7 @@ def _replicated_runtime_ok(x, down, up, concurrent_batch):
             or rows == 20
             or (
                 width == _QWEN4_HC_DIM * _HC_COUNT
-                and 17 <= rows <= _QWEN4_HC_MAX_ROWS
+                and 17 <= rows <= _HC_BATCH_MAX_ROWS
                 and is_forward_context_available()
                 and get_forward_context().is_uniform_decode
             )
@@ -1128,7 +1128,7 @@ def enable_qwen38_sm70_fp16_fused_hc(
         qwen38_batch |= dim == _HC_DIM and concurrent_batch and not ll_enabled
 
     if qwen4_batch:
-        _qwen4_replicated_hc_workspace(_QWEN4_HC_MAX_ROWS)
+        _qwen4_replicated_hc_workspace(_HC_BATCH_MAX_ROWS)
     if qwen38_batch:
         _qwen38_batch_hc_workspace(_HC_BATCH_MAX_ROWS)
 

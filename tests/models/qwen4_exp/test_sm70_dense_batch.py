@@ -144,26 +144,6 @@ def test_flash_next_dense_batch_wide_rows_match_linear(m, n, k):
     assert torch.all(storage[:8] == 17) and torch.all(storage[-8:] == 17)
 
 
-@pytest.mark.parametrize("m", (1, 8, 9, 16, 17, 24, 32, 40, 41, 48, 64))
-def test_flash_next_router_shared_up_rows_match_reference(m):
-    from vllm.models.qwen4_exp.nvidia.sm70_fp16_gemv import _pack_shared_up_weight
-
-    torch.manual_seed(20934)
-    x = torch.randn(m, 2560, dtype=torch.float16, device="cuda")
-    router_w = torch.randn(512, 2560, dtype=torch.float16, device="cuda") * 0.02
-    up_w = torch.randn(320, 2560, dtype=torch.float16, device="cuda") * 0.02
-    packed = _pack_shared_up_weight(up_w).contiguous()
-    router = torch.empty(m, 512, dtype=torch.float16, device="cuda")
-    shared = torch.empty(m, 160, dtype=torch.float16, device="cuda")
-    op = torch.ops._C.qwen38_router_shared_up_batch_fp32_sm70_out
-    op(router, shared, x, router_w, packed)
-    gate, up = F.linear(x, up_w).chunk(2, dim=-1)
-    torch.testing.assert_close(router, F.linear(x, router_w), rtol=2e-3, atol=2e-3)
-    torch.testing.assert_close(shared, F.silu(gate) * up, rtol=2e-3, atol=2e-3)
-    if m > 8:
-        _graph_rows_match_chunks(op, (router, shared), (x, router_w, packed), 8)
-
-
 @pytest.mark.parametrize("m", (4, 17, 24, 32, 48, 64))
 def test_qwen4_qsa_shared_memory_output_matches_linear(m, monkeypatch):
     from vllm.models.qwen4_exp.nvidia import sm70_fp16_gemv as gemv

@@ -317,8 +317,8 @@ __device__ float g_shared_up_80cta_buf[8 * 64 * 320];
 //   - H=2560: 144 CTAs (80 shared_up + 64 router)
 //   - H=2048:  96 CTAs (64 shared_up + 32 router)
 // Both halves share x[M, K] in L2 and eliminate 40-48 kernel launches/round.
-// Groups > 1 (M9..64) loops over 8-row groups inside each CTA, reusing every
-// weight load; each row keeps the M <= 8 arithmetic.
+// Groups > 1 (Qwen4 M9..64) loops over 8-row groups inside each CTA, reusing
+// every weight load; each row keeps the M <= 8 arithmetic.
 template <bool RowMajor, typename Partial, int K = 2560, int HALF_TILES = 5,
           int ROUTER_N = 512, int Groups = 1>
 __global__ __launch_bounds__(128, 4) void router_shared_up_144cta_m8_kernel(
@@ -1605,24 +1605,6 @@ void qsa_input_mtp_batch(torch::Tensor qkv, torch::Tensor idx_qk,
 }
 
 template <bool RowMajor, typename Partial>
-void launch_router_shared_up_2560(const half* xp, const half* rwp,
-                                  const half* swp, half* rop, half* sop, int m,
-                                  cudaStream_t stream) {
-  if (m <= 8)
-    router_shared_up_144cta_m8_kernel<RowMajor, Partial, 2560, 5, 512, 1>
-        <<<144, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
-  else if (m <= 16)
-    router_shared_up_144cta_m8_kernel<RowMajor, Partial, 2560, 5, 512, 2>
-        <<<144, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
-  else if (m <= 32)
-    router_shared_up_144cta_m8_kernel<RowMajor, Partial, 2560, 5, 512, 4>
-        <<<144, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
-  else
-    router_shared_up_144cta_m8_kernel<RowMajor, Partial, 2560, 5, 512, 8>
-        <<<144, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
-}
-
-template <bool RowMajor, typename Partial>
 void launch_router_shared_up_2048(const half* xp, const half* rwp,
                                   const half* swp, half* rop, half* sop, int m,
                                   cudaStream_t stream) {
@@ -1646,9 +1628,9 @@ void router_shared_up_batch_impl(torch::Tensor router_out,
                                  bool fp32_partials) {
   const int k = static_cast<int>(x.size(1));
   TORCH_CHECK(x.is_cuda() && x.dim() == 2 && (k == 2560 || k == 2048) &&
-                  x.size(0) >= 1 && x.size(0) <= 64,
-              "Qwen3.8/4 fused router+shared_up requires CUDA [1..64, "
-              "2048|2560]");
+                  x.size(0) >= 1 && x.size(0) <= (k == 2048 ? 64 : 8),
+              "Qwen3.8/4 fused router+shared_up requires CUDA [1..8, 2560] or "
+              "[1..64, 2048]");
   const c10::cuda::CUDAGuard guard(x.device());
   const auto* properties = at::cuda::getCurrentDeviceProperties();
   TORCH_CHECK(properties->major == 7 && properties->minor == 0,
@@ -1678,18 +1660,18 @@ void router_shared_up_batch_impl(torch::Tensor router_out,
                 "Invalid Qwen3.8 fused router+shared_up output geometry");
     if (fp32_partials) {
       if (row_major)
-        launch_router_shared_up_2560<true, float>(xp, rwp, swp, rop, sop, m,
-                                                  stream);
+        router_shared_up_144cta_m8_kernel<true, float, 2560, 5, 512>
+            <<<144, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
       else
-        launch_router_shared_up_2560<false, float>(xp, rwp, swp, rop, sop, m,
-                                                   stream);
+        router_shared_up_144cta_m8_kernel<false, float, 2560, 5, 512>
+            <<<144, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
     } else {
       if (row_major)
-        launch_router_shared_up_2560<true, half>(xp, rwp, swp, rop, sop, m,
-                                                 stream);
+        router_shared_up_144cta_m8_kernel<true, half, 2560, 5, 512>
+            <<<144, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
       else
-        launch_router_shared_up_2560<false, half>(xp, rwp, swp, rop, sop, m,
-                                                  stream);
+        router_shared_up_144cta_m8_kernel<false, half, 2560, 5, 512>
+            <<<144, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
     }
   } else {
     const bool row_major = rw.sizes() == at::IntArrayRef({256, 2048});

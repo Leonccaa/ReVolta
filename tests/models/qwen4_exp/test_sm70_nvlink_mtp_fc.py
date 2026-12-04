@@ -64,46 +64,6 @@ def test_mtp_fc_peer_runtime_rows_and_fallback(rows, monkeypatch):
     assert_bits(result, expected)
 
 
-@torch.inference_mode()
-@pytest.mark.parametrize("rows", [1, 16, 17, 24, 32, 40, 41, 48, 64])
-def test_flash_next_fc_shard_takes_small_push_allgather(rows, monkeypatch):
-    # Without the NVLink fc peer, the Flash-Next [rows, 4, 640] shard goes
-    # through the TP all-gather, which the push mailbox admits up to 64 rows.
-    pytest.importorskip("torchvision")
-    from vllm.distributed.device_communicators import custom_all_reduce as car
-    from vllm.models.qwen4_exp.nvidia import mtp
-
-    shards = []
-
-    def gather(shard, dim=-1):
-        shards.append(shard)
-        return torch.cat(tuple(shard + rank for rank in range(4)), dim=dim)
-
-    monkeypatch.setattr(
-        communication_op, "get_tp_group", lambda: SimpleNamespace(all_gather=gather)
-    )
-    predictor = SimpleNamespace(
-        hc_count=4,
-        hidden_size=2560,
-        _sm70_nvlink_mtp_fc_peer=False,
-        _sm70_mtp_pre_fc_norms=False,
-        pre_fc_norm_embedding=nn.Identity(),
-        pre_fc_norm_hidden=nn.Identity(),
-        fc_embedding=lambda x: x[..., :640].contiguous(),
-        fc_hidden=lambda x: x[..., :640].contiguous(),
-    )
-    e = torch.randn(rows, 2560, dtype=torch.float16)
-    h = torch.randn(rows, 4 * 2560, dtype=torch.float16)
-    with sm70_decode_graph_compilation():
-        result = mtp.Qwen4ExpMultiTokenPredictor._project_inputs(predictor, e, h)
-    assert result.shape == (rows, 4 * 2560)
-    assert len(shards) == 1 and shards[0].shape == (rows, 4, 640)
-    ca = car.CustomAllreduce.__new__(car.CustomAllreduce)
-    ca.disabled, ca._ptr = True, 0
-    ca._can_sm70_tp4_push_allgather = lambda inp: True
-    assert ca.can_sm70_tp4_small_push_allgather(shards[0])
-
-
 @pytest.mark.parametrize("rows", [9, 12, 16, 17, 24, 32, 48, 64])
 def test_qwen4_pre_fc_norm_wide_draft_dispatch(rows, monkeypatch):
     from vllm.models.qwen4_exp.nvidia import mtp

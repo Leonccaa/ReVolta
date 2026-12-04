@@ -1183,12 +1183,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def profile_run(self) -> None:
         if self.is_encoder_only:
             return
-        encoder_cache = None
-        mm_config = self.model_config.multimodal_config
-        if self.supports_mm_inputs and self.is_first_pp_rank and mm_config is not None:
-            encoder_cache = self.model_state.encoder_runner.profile(
-                self.vllm_config, MULTIMODAL_REGISTRY
-            )
+        if self.supports_mm_inputs and self.is_first_pp_rank:
+            mm_config = self.model_config.multimodal_config
+            if mm_config is not None and not mm_config.skip_mm_profiling:
+                self.model_state.encoder_runner.profile_encoder_cache(
+                    self.vllm_config, MULTIMODAL_REGISTRY
+                )
         hc_sp_min_tokens = self.hc_sp_min_tokens
         if hc_sp_min_tokens is not None and self.max_num_tokens >= hc_sp_min_tokens:
             self._dummy_run(
@@ -1207,7 +1207,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self._dummy_pooler_run(hidden_states)
 
         torch.accelerator.synchronize()
-        del hidden_states, sample_hidden_states, encoder_cache
+        del hidden_states, sample_hidden_states
+        self.reset_encoder_cache()
         gc.collect()
 
     def post_kv_cache_wake_up(self) -> None:

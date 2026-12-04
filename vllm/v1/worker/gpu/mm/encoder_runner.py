@@ -11,8 +11,12 @@ from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.multimodal.registry import MultiModalRegistry
 from vllm.multimodal.utils import group_and_batch_mm_kwargs
+from vllm.utils.mem_utils import format_gib
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
-from vllm.v1.worker.utils import sanity_check_mm_encoder_outputs
+from vllm.v1.worker.utils import (
+    reserve_encoder_cache_residency,
+    sanity_check_mm_encoder_outputs,
+)
 
 logger = init_logger(__name__)
 
@@ -38,56 +42,119 @@ class EncoderRunner:
             max_num_tokens, hidden_size, dtype=dtype, device=device
         )
 
-    def profile(
+    @torch.inference_mode()
+    def profile_encoder_cache(
         self, vllm_config: VllmConfig, mm_registry: MultiModalRegistry
-    ) -> torch.Tensor | None:
+    ) -> None:
+        """Profile multimodal encoder and temporary encoder cache memory.
+
+        The dummy outputs and reservations stay in the encoder cache under
+        ``tmp_*`` keys through the decoder profile; profile_run clears them.
+        """
+        budget = MultiModalBudget(vllm_config, mm_registry)
+        if (encoder_budget := budget.get_encoder_budget()) <= 0:
+            return
+        encoder_outputs = self.encoder_cache.encoder_outputs
+
+        if vllm_config.is_ec_consumer_only or not budget.mm_max_toks_per_item:
+            # No local tower to run: an EC consumer loads embeddings from the
+            # encoder instance, and embedding-only mode takes them from the
+            # prompt. The cache still fills with full-width outputs on every
+            # rank. DeepStack models carry the multiscale features alongside
+            # the visual embedding.
+            width = getattr(self.model, "visual_dim", self.hidden_size) + getattr(
+                self.model, "multiscale_dim", 0
+            )
+            no_outputs = torch.empty(0, width, dtype=self.dtype, device=self.device)
+            cache_bytes = reserve_encoder_cache_residency(
+                encoder_outputs, [no_outputs], budget.encoder_cache_size
+            )
+            logger.info_once(
+                "Encoder cache can hold %s tokens of embeddings without a local "
+                "encoder (%s GiB, taken from the KV cache).",
+                budget.encoder_cache_size,
+                format_gib(cache_bytes),
+            )
+            budget.reset_cache()
+            return
+
+        mm_config = vllm_config.model_config.get_multimodal_config()
+        if mm_config.mm_encoder_tp_mode == "data":
+            self._profile_data_parallel_encoder(vllm_config, mm_registry, budget)
+            budget.reset_cache()
+            return
+
+        # NOTE: Currently model is profiled with a single non-text modality
+        # with the max possible input tokens even when it supports multiple.
+        dummy_modality = budget.get_modality_with_max_tokens()
+        max_mm_items_per_batch = budget.mm_max_items_per_batch[dummy_modality]
+
+        logger.info_once(
+            "Encoder cache will be initialized with a budget of %s tokens, "
+            "and profiled with %s %s items of the maximum feature size.",
+            encoder_budget,
+            max_mm_items_per_batch,
+            dummy_modality,
+        )
+
+        dummy_inputs = mm_registry.get_dummy_mm_inputs(
+            vllm_config.model_config,
+            mm_counts={dummy_modality: 1},
+            processor=budget.processor,
+        )
+        dummy_item = dummy_inputs["mm_kwargs"][dummy_modality][0]
+        assert dummy_item is not None
+        dummy_encoder_outputs = self.execute_mm_encoder(
+            [(dummy_modality, dummy_item)] * max_mm_items_per_batch
+        )
+
+        sanity_check_mm_encoder_outputs(
+            dummy_encoder_outputs,
+            expected_num_items=max_mm_items_per_batch,
+        )
+        encoder_outputs.update(
+            (f"tmp_{i}", output) for i, output in enumerate(dummy_encoder_outputs)
+        )
+        cache_bytes = reserve_encoder_cache_residency(
+            encoder_outputs,
+            dummy_encoder_outputs,
+            budget.encoder_cache_size,
+        )
+        logger.info_once(
+            "Encoder cache can hold %s tokens of %s embeddings across requests "
+            "(%s GiB, taken from the KV cache).",
+            budget.encoder_cache_size,
+            dummy_modality,
+            format_gib(cache_bytes),
+        )
+        budget.reset_cache()
+
+    def _profile_data_parallel_encoder(
+        self,
+        vllm_config: VllmConfig,
+        mm_registry: MultiModalRegistry,
+        budget: MultiModalBudget,
+    ) -> None:
         """Profile replicated encoders and retain cache space for the decoder.
 
         An item is indivisible in data TP mode: a single maximum-size image
         runs entirely on one rank. Use the real item assignment, without
         dividing the encoder budget by TP. KV allocation takes the minimum
         block count across ranks, so the busiest encoder rank limits every
-        rank's KV pool. Weight TP and EC consumers only reserve the cache.
+        rank's KV pool.
         """
-        mm_config = vllm_config.model_config.get_multimodal_config()
-        if mm_config.skip_mm_profiling:
-            return None
-
-        budget = MultiModalBudget(vllm_config, mm_registry)
-        if budget.encoder_cache_size == 0:
-            return None
-
-        if mm_config.mm_encoder_tp_mode != "data" or vllm_config.is_ec_consumer_only:
-            # Weight TP and EC consumers still fill the encoder cache, with
-            # full-width outputs on every rank. An EC consumer may have no
-            # tower to run, so only reserve the cache. DeepStack models emit
-            # the multiscale features alongside the visual embedding.
-            width = getattr(self.model, "visual_dim", self.hidden_size) + getattr(
-                self.model, "multiscale_dim", 0
-            )
-            encoder_cache = torch.empty(
-                budget.encoder_cache_size, width, dtype=self.dtype, device=self.device
-            )
-            logger.info(
-                "Reserving %d encoder cache tokens (%d bytes) per rank for "
-                "the memory profile",
-                budget.encoder_cache_size,
-                encoder_cache.nbytes,
-            )
-            budget.reset_cache()
-            return encoder_cache
-
         # Data TP may return views into a padded all-gather: one item's
         # backing storage can be TP times its logical size. Reserve that
         # full-cache upper bound on every rank, also during encoder execution,
         # and keep it alive through the max_num_batched_tokens decoder profile.
-        encoder_cache = torch.empty(
+        reserved = torch.empty(
             budget.encoder_cache_size
             * vllm_config.parallel_config.tensor_parallel_size,
             self.hidden_size,
             dtype=self.dtype,
             device=self.device,
         )
+        self.encoder_cache.encoder_outputs["tmp_residency"] = reserved
         for modality, num_items in budget.mm_max_items_per_batch.items():
             if num_items == 0:
                 continue
@@ -106,7 +173,7 @@ class EncoderRunner:
                 num_items,
                 modality,
                 budget.encoder_cache_size,
-                encoder_cache.nbytes,
+                reserved.nbytes,
             )
             for _, batch_size, kwargs in group_and_batch_mm_kwargs(
                 [(modality, dummy_item)] * num_items,
@@ -119,8 +186,6 @@ class EncoderRunner:
                 sanity_check_mm_encoder_outputs(outputs, expected_num_items=batch_size)
                 del outputs
             del kwargs, dummy_inputs, dummy_item
-        budget.reset_cache()
-        return encoder_cache
 
     def prepare_mm_inputs(
         self, scheduled_encoder_inputs: dict[str, list[int]]

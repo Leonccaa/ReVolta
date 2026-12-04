@@ -258,6 +258,7 @@ from .utils import (
     bind_kv_cache,
     compressed_kernel_block_size,
     prepare_kernel_block_sizes,
+    reserve_encoder_cache_residency,
     sanity_check_mm_encoder_outputs,
 )
 
@@ -11830,6 +11831,11 @@ class GPUModelRunner(
                         )
                         for i, output in enumerate(dummy_encoder_outputs):
                             self.encoder_cache[f"tmp_{i}"] = output
+                        reserve_encoder_cache_residency(
+                            self.encoder_cache,
+                            dummy_encoder_outputs,
+                            mm_budget.encoder_cache_size,
+                        )
 
         # Add `is_profile` here to pre-allocate communication buffers
         _sm70_profile_trace("profile_run dummy_run enter")

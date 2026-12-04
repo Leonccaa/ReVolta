@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CPU regressions for MRv2's replicated encoder memory profile.
+"""CPU regressions for MRv2's multimodal encoder memory profile.
 
 Only patch metadata and output shapes are simulated, not CUDA memory usage.
 The budget, batching, item assignment and profile_run are the real code.
@@ -25,6 +25,7 @@ from vllm.model_executor.models.vision import get_load_balance_assignment
 from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItems
 from vllm.v1.worker.gpu import model_runner
+from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
 
 pytestmark = pytest.mark.skip_global_cleanup
@@ -33,7 +34,7 @@ IMAGE_TOKENS = 16384
 HIDDEN_SIZE = 2560
 TP = 4
 CACHE_BYTES = IMAGE_TOKENS * HIDDEN_SIZE * 2 * TP
-# Weight TP and EC consumers hold full-width outputs that are not padded views.
+# Weight TP outputs and EC consumer reservations are not padded views.
 UNPADDED_CACHE_BYTES = IMAGE_TOKENS * HIDDEN_SIZE * 2
 
 
@@ -147,7 +148,13 @@ def runner_fixture(monkeypatch, cfg, registry, rank=0, **runner_kwargs):
 
     def empty(*args, **kwargs):
         tensor = original_empty(*args, **kwargs)
-        if len(args) == 2 and args[1] == HIDDEN_SIZE and "device" in kwargs:
+        # Encoder cache reservations: (tokens, k * HIDDEN_SIZE) on a device.
+        if (
+            "device" in kwargs
+            and tensor.dim() == 2
+            and tensor.numel()
+            and tensor.shape[1] % HIDDEN_SIZE == 0
+        ):
             allocations.append(weakref.ref(tensor))
         return tensor
 
@@ -156,8 +163,9 @@ def runner_fixture(monkeypatch, cfg, registry, rank=0, **runner_kwargs):
     assignments = []
 
     def embed_multimodal(pixels, grid):
-        # Full encoder-cache reservation must coexist with encoder activations.
-        assert allocations and allocations[0]() is not None
+        if cfg.model_config.multimodal_config.mm_encoder_tp_mode == "data":
+            # Full encoder-cache reservation must coexist with activations.
+            assert allocations and allocations[0]() is not None
         sizes = grid.prod(-1).tolist()
         _, _, per_rank = get_load_balance_assignment(sizes, 4)
         assignments.append(per_rank)
@@ -167,6 +175,7 @@ def runner_fixture(monkeypatch, cfg, registry, rank=0, **runner_kwargs):
     encoder = object.__new__(EncoderRunner)
     encoder.model = SimpleNamespace(embed_multimodal=embed_multimodal)
     encoder.hidden_size = HIDDEN_SIZE
+    encoder.encoder_cache = EncoderCache()
     encoder.dtype = torch.float16
     encoder.device = torch.device("cpu")
 
@@ -175,13 +184,14 @@ def runner_fixture(monkeypatch, cfg, registry, rank=0, **runner_kwargs):
         mm_config = cfg.model_config.multimodal_config
         reserves = runner.supports_mm_inputs and runner.is_first_pp_rank
         if reserves and not mm_config.skip_mm_profiling:
-            assert allocations
-            cache = allocations[0]()
+            # The whole encoder cache is resident through the decoder profile.
+            resident = encoder.encoder_cache.encoder_outputs.values()
             padded = mm_config.mm_encoder_tp_mode == "data" and not (
                 cfg.is_ec_consumer_only
             )
-            assert cache is not None
-            assert cache.nbytes == (CACHE_BYTES if padded else UNPADDED_CACHE_BYTES)
+            assert sum(t.nbytes for t in resident) == (
+                CACHE_BYTES if padded else UNPADDED_CACHE_BYTES
+            )
         return torch.ones(8, 1), torch.ones(8, 1)
 
     runner = SimpleNamespace(
@@ -197,6 +207,7 @@ def runner_fixture(monkeypatch, cfg, registry, rank=0, **runner_kwargs):
         pooling_runner=None,
         _dummy_run=dummy_run,
         _dummy_sampler_run=lambda _: events.append("sampler"),
+        reset_encoder_cache=encoder.encoder_cache.reset_encoder_cache,
     )
     runner.__dict__.update(runner_kwargs)
     monkeypatch.setattr(model_runner, "MULTIMODAL_REGISTRY", registry)
@@ -228,13 +239,26 @@ def test_data_profiles_indivisible_image_and_cache_with_full_prefill(monkeypatch
     assert len(allocations) == 1 and allocations[0]() is None
 
 
-@pytest.mark.parametrize(
-    "mode,consumer", [("weights", False), ("weights", True), ("data", True)]
-)
-def test_weight_tp_and_ec_consumer_reserve_cache_without_running_a_tower(
-    monkeypatch, mode, consumer
-):
-    cfg, registry = config(mode, consumer=consumer), Registry()
+def test_weight_tp_profiles_the_tower_and_holds_its_outputs(monkeypatch):
+    cfg, registry = config("weights"), Registry()
+    runner, encoder, events, _, assignments = runner_fixture(monkeypatch, cfg, registry)
+    model_runner.GPUModelRunner.profile_run(runner)
+    # One maximum-size image fills the 16384-token cache, so dummy_run sees
+    # the tower output itself as the resident cache and nothing extra.
+    assert len(assignments) == 1
+    assert events == [
+        ("encoder", 65536, 1),
+        ("decoder", 8192, {"skip_attn": True, "is_profile": True}),
+        "sampler",
+        "sync",
+    ]
+    assert registry.calls == ["processor_cache", "image"]
+    assert encoder.encoder_cache.encoder_outputs == {}
+
+
+@pytest.mark.parametrize("mode", ["weights", "data"])
+def test_ec_consumer_reserves_cache_without_running_a_tower(monkeypatch, mode):
+    cfg, registry = config(mode, consumer=True), Registry()
     runner, _, events, allocations, assignments = runner_fixture(
         monkeypatch, cfg, registry
     )
@@ -256,7 +280,8 @@ def test_ec_consumer_reserves_deepstack_width(monkeypatch):
     _, encoder, _, _, _ = runner_fixture(monkeypatch, cfg, registry)
     encoder.model.visual_dim = HIDDEN_SIZE
     encoder.model.multiscale_dim = 3 * HIDDEN_SIZE
-    cache = encoder.profile(cfg, registry)
+    encoder.profile_encoder_cache(cfg, registry)
+    cache = encoder.encoder_cache.encoder_outputs["tmp_residency"]
     assert cache.shape == (IMAGE_TOKENS, 4 * HIDDEN_SIZE)
 
 
@@ -294,7 +319,8 @@ def test_data_profiles_every_enabled_modality_without_resetting_peaks(monkeypatc
 def test_disabled_towers_do_not_allocate_an_encoder_cache(monkeypatch):
     cfg, registry = config(), Registry(limits={"image": 0})
     _, encoder, _, allocations, _ = runner_fixture(monkeypatch, cfg, registry)
-    assert encoder.profile(cfg, registry) is None
+    encoder.profile_encoder_cache(cfg, registry)
+    assert encoder.encoder_cache.encoder_outputs == {}
     assert allocations == []
     assert registry.calls == ["processor_cache"]
 
@@ -303,8 +329,10 @@ def test_embedding_only_mode_reserves_cache_without_running_a_tower(monkeypatch)
     cfg = config(enable_mm_embeds=True)
     registry = Registry(limits={"image": 0})
     _, encoder, events, allocations, _ = runner_fixture(monkeypatch, cfg, registry)
-    cache = encoder.profile(cfg, registry)
-    assert cache.nbytes == CACHE_BYTES == 335544320
+    encoder.profile_encoder_cache(cfg, registry)
+    cache = encoder.encoder_cache.encoder_outputs["tmp_residency"]
+    # Prompt embeddings are not padded all-gather views.
+    assert cache.nbytes == UNPADDED_CACHE_BYTES == 83886080
     assert events == []
     assert len(allocations) == 1
 

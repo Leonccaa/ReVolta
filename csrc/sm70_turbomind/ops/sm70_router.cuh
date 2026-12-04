@@ -190,9 +190,7 @@ __device__ __forceinline__ void cswap_desc(unsigned& a, unsigned& b) {
 }
 
 __device__ __forceinline__ void select_row_e256_k8(const half* logits,
-                                                   float* weights, int* ids,
-                                                   int* source, int m,
-                                                   int row) {
+                                                   float* weights, int* ids) {
   const int lane = threadIdx.x & 31;
   unsigned keys[8];
   bool invalid = false, finite_max = false;
@@ -210,7 +208,6 @@ __device__ __forceinline__ void select_row_e256_k8(const half* logits,
     if (lane < 8) {
       weights[lane] = 0.0f;
       ids[lane] = lane;
-      if (source != nullptr) source[lane] = lane * m + row;
     }
     return;
   }
@@ -261,17 +258,17 @@ __device__ __forceinline__ void select_row_e256_k8(const half* logits,
         : "f"(exponential), "f"(denominator));
     weights[lane] = norm_w;
     ids[lane] = 511 - static_cast<int>(own_winner & 511u);
-    if (source != nullptr) source[lane] = lane * m + row;
   }
 }
 
 // 2-warp-per-row fast Top-8 router for E=256, 1 <= m <= 8 (single CTA),
-// optionally fused with O(1) skinny route planning (DoPlan=true).
-template <bool DoPlan = false, bool FourRows = false>
-static __global__ void select_e256_k8_m8_kernel(
-    const half* __restrict__ logits, float* __restrict__ weights,
-    int* __restrict__ ids, int* __restrict__ source, int* __restrict__ perm,
-    int* __restrict__ gids, int* __restrict__ goff, int m) {
+// fused with O(1) skinny route planning.
+template <bool FourRows>
+static __global__ void select_e256_k8_m8_kernel(const half* __restrict__ logits,
+                                                float* __restrict__ weights,
+                                                int* __restrict__ perm,
+                                                int* __restrict__ gids,
+                                                int* __restrict__ goff, int m) {
   __shared__ unsigned s_cand[8][16];
   __shared__ int s_flags[8][2];
   __shared__ int s_ids[64];
@@ -287,7 +284,7 @@ static __global__ void select_e256_k8_m8_kernel(
   const int row = warp >> 1;
   const int sub = warp & 1;
 
-  if constexpr (DoPlan && !FourRows) {
+  if constexpr (!FourRows) {
     if (tid < 256) s_counts[tid] = 0;
   }
 
@@ -336,12 +333,7 @@ static __global__ void select_e256_k8_m8_kernel(
     if (row_invalid) {
       if (lane < 8) {
         weights[row * 8 + lane] = 0.0f;
-        if constexpr (DoPlan) {
-          s_ids[row * 8 + lane] = lane;
-        } else {
-          ids[row * 8 + lane] = lane;
-          source[row * 8 + lane] = lane * m + row;
-        }
+        s_ids[row * 8 + lane] = lane;
       }
     } else {
       unsigned own_winner = 0;
@@ -388,12 +380,7 @@ static __global__ void select_e256_k8_m8_kernel(
             : "f"(exponential), "f"(denominator));
         const int expert_id = 511 - static_cast<int>(own_winner & 511u);
         weights[row * 8 + lane] = norm_w;
-        if constexpr (DoPlan) {
-          s_ids[row * 8 + lane] = expert_id;
-        } else {
-          ids[row * 8 + lane] = expert_id;
-          source[row * 8 + lane] = lane * m + row;
-        }
+        s_ids[row * 8 + lane] = expert_id;
       }
     }
   }
@@ -429,7 +416,7 @@ static __global__ void select_e256_k8_m8_kernel(
       }
       if (lane == 0) goff[32] = 32;
     }
-  } else if constexpr (DoPlan) {
+  } else {
     __syncthreads();
     const int num_slots = m * 8;
     if (tid < num_slots) {
@@ -512,14 +499,6 @@ static __global__ void select_e256_k8_m8_kernel(
   }
 }
 
-static __global__ void select_e256_k8_kernel(const half* logits, float* weights,
-                                             int* ids, int* source, int m) {
-  const int row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
-  if (row < m)
-    select_row_e256_k8(logits + row * 256, weights + row * 8, ids + row * 8,
-                       source + row * 8, m, row);
-}
-
 // Single-CTA fused Top-8 selection + O(1) skinny route planning for E=256,
 // 1 <= m <= 64 (num_slots <= 512). Replaces select + plan (2 launches + HBM
 // topk_ids roundtrip) with 1 launch for C=2/4/8 decode.
@@ -540,8 +519,7 @@ static __global__ void select_and_plan_e256_k8_batch_kernel(
   s_counts[tid] = 0;
 
   for (int row = warp; row < m; row += 8) {
-    select_row_e256_k8(logits + row * 256, weights + row * 8, s_ids + row * 8,
-                       nullptr, m, row);
+    select_row_e256_k8(logits + row * 256, weights + row * 8, s_ids + row * 8);
   }
   __syncthreads();
 
@@ -633,8 +611,7 @@ static __global__ void select_and_plan_e256_k8_dense_kernel(
   const int slots = m * 8;
   counts[tid] = 0;
   for (int row = warp; row < m; row += 8) {
-    select_row_e256_k8(logits + row * 256, weights + row * 8, ids + row * 8,
-                       nullptr, m, row);
+    select_row_e256_k8(logits + row * 256, weights + row * 8, ids + row * 8);
   }
   __syncthreads();
   if (tid < slots) atomicAdd(&counts[ids[tid]], 1);
@@ -789,7 +766,6 @@ __global__ void select_quantize_kernel(const half* logits, const half* x,
 // out[row, col] = half(sum_{k=0..top_k-1} float(y2[row, k, col]) * weights[row,
 // k]). Replaces 4 PyTorch launches (mul + sum + cast + copy_) with a single
 // vectorized kernel.
-template <bool AddToOut = false>
 static __global__ __launch_bounds__(256, 4) void skinny_weighted_reduce_kernel(
     half* __restrict__ out, const half* __restrict__ y2,
     const float* __restrict__ weights, int hidden, int top_k) {
@@ -816,19 +792,9 @@ static __global__ __launch_bounds__(256, 4) void skinny_weighted_reduce_kernel(
   }
   uint4 dst;
   half* dh = reinterpret_cast<half*>(&dst);
-  if constexpr (AddToOut) {
-    const uint4 prev = *reinterpret_cast<const uint4*>(
-        out + static_cast<size_t>(row) * hidden + col);
-    const half* ph = reinterpret_cast<const half*>(&prev);
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      dh[j] = __hadd(ph[j], __float2half_rn(acc[j]));
-    }
-  } else {
-#pragma unroll
-    for (int j = 0; j < 8; ++j) {
-      dh[j] = __float2half_rn(acc[j]);
-    }
+  for (int j = 0; j < 8; ++j) {
+    dh[j] = __float2half_rn(acc[j]);
   }
   *reinterpret_cast<uint4*>(out + static_cast<size_t>(row) * hidden + col) =
       dst;

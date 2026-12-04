@@ -164,11 +164,9 @@ def _sm70_native_router_available() -> bool:
         with suppress(RuntimeError):  # May be registered by another import path.
             torch.library.register_fake(f"vllm_sm70_router::{name}", _router_fake)
     for name in (
-        "top8_e256_batch",
         "select_and_plan_e256_k8",
         "plan_skinny_routes_e256",
         "skinny_weighted_reduce",
-        "skinny_weighted_reduce_add",
     ):
         if hasattr(torch.ops.vllm_sm70_router, name):
             torch.library.register_fake(
@@ -277,19 +275,6 @@ def fused_topk(
     )
 
     if scoring_func == "softmax":
-        # The native 256-expert selection is an explicit option; when it is
-        # set it takes precedence over the packed selector below.
-        if (
-            topk == 8
-            and envs.VLLM_SM70_QWEN38_NATIVE_ROUTER_TOPK
-            and renormalize
-            and ops.try_native_router_top8_e256(
-                topk_weights, topk_ids, token_expert_indices, gating_output
-            )
-        ):
-            logger.info_once("SM70 Qwen4 E256/K8 native router enabled for M=%d.", M)
-            return topk_weights, topk_ids, token_expert_indices
-
         if (
             envs.VLLM_SM70_QWEN38_ROUTER_TOPK
             and 1 <= M <= 16

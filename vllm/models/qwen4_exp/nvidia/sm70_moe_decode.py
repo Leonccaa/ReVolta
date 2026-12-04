@@ -33,7 +33,12 @@ from vllm.platforms import current_platform
 from vllm.utils.torch_utils import direct_register_custom_op
 from vllm.v1.worker.workspace import current_workspace_manager
 
-from .sm70_fp16_gemv import _pack_shared_up_weight
+from .mtp_q8_experts import MTPQ80MoEMethod
+from .sm70_fp16_gemv import (
+    _pack_shared_up_weight,
+    _qwen4_sm70_router_shared_up,
+    _qwen38_sm70_shared_down_gated,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -157,6 +162,60 @@ def is_fp8_candidate(block: "Qwen4ExpSparseMoeBlock", config: "VllmConfig") -> b
         and current_platform.is_device_capability(70)
         and _fp8_enabled()
     )
+
+
+def register_q8_draft(block: "Qwen4ExpSparseMoeBlock", config: "VllmConfig") -> None:
+    layer = block.experts
+    moe = layer.moe_config
+    shared = block.shared_expert
+    runner = layer.runner
+    if not (
+        (
+            config.kernel_config.sm70_skinny_moe is True
+            or envs.VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE
+        )
+        and config.model_config.dtype == torch.float16
+        and config.lora_config is None
+        and isinstance(layer.quant_method, MTPQ80MoEMethod)
+        and (block.tp_size, moe.dp_size, moe.ep_size, moe.pcp_size) == (4, 1, 1, 1)
+        and (moe.hidden_dim, moe.intermediate_size_per_partition) == (2048, 128)
+        and block.n_routed_experts == 256
+        and isinstance(runner, MoERunner)
+        and runner.can_defer_tp_reduce()
+        and type(runner.router) is FusedTopKRouter
+        and runner.router.top_k == 8
+        and runner.router.renormalize
+        and runner.router.scoring_func == "softmax"
+        and runner.routed_scaling_factor == 1.0
+        and shared is not None
+        and isinstance(shared.gate_up_proj.quant_method, UnquantizedLinearMethod)
+        and isinstance(shared.down_proj.quant_method, UnquantizedLinearMethod)
+        and shared.gate_up_proj.weight.shape == (256, 2048)
+        and shared.down_proj.weight.shape == (2048, 128)
+        and current_platform.is_device_capability(70)
+        and _standard_decode_enabled()
+        and hasattr(torch.ops._C, "qwen38_router_shared_up_batch_fp32_sm70_out")
+        and hasattr(torch.ops._C, "qwen38_shared_down_gated_sm70_out")
+    ):
+        return
+    name = block.gate.prefix.removesuffix(".gate")
+    block._sm70_moe_decode_name = name
+    block.register_buffer("_sm70_moe_shared_up", None, persistent=False)
+    block.register_buffer("_sm70_q8_draft_shared_up", None, persistent=False)
+    block.register_buffer("_sm70_q8_draft_shared_down", None, persistent=False)
+    config.compilation_config.static_forward_context[name] = block
+
+
+def prepare_q8_draft_shared(block: "Qwen4ExpSparseMoeBlock") -> None:
+    if hasattr(block, "_sm70_q8_draft_shared_up"):
+        shared = block.shared_expert
+        assert shared is not None
+        # The regular post-load QPN8 pass replaces both FP16 parameters.
+        # Keep its projections available for wider draft and prompt batches.
+        block._sm70_q8_draft_shared_up = _pack_shared_up_weight(
+            shared.gate_up_proj.weight
+        ).contiguous()
+        block._sm70_q8_draft_shared_down = shared.down_proj.weight.detach()
 
 
 def _fp8_runner(block: "Qwen4ExpSparseMoeBlock") -> MoERunner | None:
@@ -395,9 +454,41 @@ def _decode_batch(x: torch.Tensor) -> bool:
     )
 
 
+def _q8_draft_output(
+    x: torch.Tensor,
+    block: "Qwen4ExpSparseMoeBlock",
+    packed_up: torch.Tensor,
+) -> torch.Tensor:
+    layer = block.experts
+    runner = layer.runner
+    assert isinstance(runner, MoERunner)
+    get_layer_from_name(_resolve_layer_name(runner._encode_layer_name()))
+    logits, shared_act = _qwen4_sm70_router_shared_up(x, block.gate.weight, packed_up)
+    weights, ids = runner.router.select_experts(x, logits)
+    routed = layer.quant_method.apply(layer, x, weights, ids, None, None)
+    shared = _qwen38_sm70_shared_down_gated(
+        x, shared_act, block._sm70_q8_draft_shared_down, block.shared_expert_gate.weight
+    )
+    logger.info_once("SM70 Qwen4 Q8_0 MTP draft MoE fusion enabled.")
+    out = runner._maybe_sm70_moe_sum2_allreduce(shared, routed, x.shape[-1])
+    if out is not None:
+        return out
+    return runner._maybe_reduce_final_output(shared + routed, x.shape[-1])
+
+
 def _forward(x: torch.Tensor, name: str) -> torch.Tensor:
     ctx = get_forward_context()
     block: Qwen4ExpSparseMoeBlock = ctx.no_compile_layers[name]
+    if hasattr(block, "_sm70_q8_draft_shared_up"):
+        packed_up = block._sm70_q8_draft_shared_up
+        if (
+            packed_up is not None
+            and x.shape[0] <= 8
+            and ctx.additional_kwargs.get("sm70_qsa_draft_decode")
+            and x.is_contiguous()
+        ):
+            return _q8_draft_output(x, block, packed_up)
+        return Qwen3NextSparseMoeBlock.forward(block, x)
     decode = _decode_batch(x)
     if decode and _enabled():
         experts = _loaded_experts(block)

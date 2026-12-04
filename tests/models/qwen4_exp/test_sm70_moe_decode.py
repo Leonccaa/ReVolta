@@ -74,6 +74,78 @@ def test_qwen4_block_candidate(monkeypatch, quant, tp, hidden, skinny, sm70, exp
         assert not moe.is_candidate(block, config)
 
 
+def test_qwen4_q8_draft_opt_in_preserves_qpn8_fallback(monkeypatch):
+    monkeypatch.setattr(moe.current_platform, "is_device_capability", lambda _: True)
+    monkeypatch.setattr(moe, "_standard_decode_enabled", lambda: True)
+    for name in (
+        "qwen38_router_shared_up_batch_fp32_sm70_out",
+        "qwen38_shared_down_gated_sm70_out",
+    ):
+        monkeypatch.setattr(torch.ops._C, name, object(), raising=False)
+    monkeypatch.setattr(moe.envs, "VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE", False)
+
+    block = torch.nn.Module()
+    block.tp_size, block.n_routed_experts = 4, 256
+    block.gate = SimpleNamespace(prefix="mtp.layers.40.mlp.gate")
+    method = moe.MTPQ80MoEMethod.__new__(moe.MTPQ80MoEMethod)
+    runner = moe.MoERunner.__new__(moe.MoERunner)
+    torch.nn.Module.__init__(runner)
+    runner.can_defer_tp_reduce = lambda: True
+    runner.routed_scaling_factor = 1.0
+    runner.router = moe.FusedTopKRouter(top_k=8, global_num_experts=256)
+    block.experts = SimpleNamespace(
+        runner=runner,
+        quant_method=method,
+        moe_config=SimpleNamespace(
+            dp_size=1,
+            ep_size=1,
+            pcp_size=1,
+            hidden_dim=2048,
+            intermediate_size_per_partition=128,
+        ),
+    )
+    up = torch.empty(256, 2048, dtype=torch.float16, device="meta")
+    down = torch.empty(2048, 128, dtype=torch.float16, device="meta")
+    block.shared_expert = SimpleNamespace(
+        gate_up_proj=SimpleNamespace(weight=up, quant_method=UnquantizedLinearMethod()),
+        down_proj=SimpleNamespace(weight=down, quant_method=UnquantizedLinearMethod()),
+    )
+    config = SimpleNamespace(
+        kernel_config=SimpleNamespace(sm70_skinny_moe=False),
+        model_config=SimpleNamespace(dtype=torch.float16),
+        lora_config=None,
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+    moe.register_q8_draft(block, config)
+    assert not config.compilation_config.static_forward_context
+
+    config.kernel_config.sm70_skinny_moe = True
+    moe.register_q8_draft(block, config)
+    moe.prepare_q8_draft_shared(block)
+    assert block._sm70_q8_draft_shared_up.shape == (8, 128, 2, 32, 8)
+    assert block._sm70_q8_draft_shared_down.dtype == torch.float16
+    block.shared_expert.gate_up_proj.weight = up.to(torch.int8)
+    block.shared_expert.down_proj.weight = down.to(torch.int8)
+    assert block._sm70_q8_draft_shared_up.dtype == torch.float16
+    assert block._sm70_q8_draft_shared_down.dtype == torch.float16
+
+    name = block._sm70_moe_decode_name
+    ctx = SimpleNamespace(
+        no_compile_layers=config.compilation_config.static_forward_context,
+        additional_kwargs={"sm70_qsa_draft_decode": True},
+    )
+    monkeypatch.setattr(moe, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(moe, "_q8_draft_output", lambda *_: "fused")
+    monkeypatch.setattr(moe.Qwen3NextSparseMoeBlock, "forward", lambda *_: "original")
+    for rows in (1, 4, 5):
+        x = torch.empty(rows, 2048, device="meta", dtype=torch.float16)
+        assert moe._forward(x, name) == "fused"
+    x = torch.empty(9, 2048, device="meta", dtype=torch.float16)
+    assert moe._forward(x, name) == "original"
+    ctx.additional_kwargs.clear()
+    assert moe._forward(x[:4], name) == "original"
+
+
 @pytest.mark.parametrize(
     "clamp,corrected,expected",
     [(None, False, True), (7.0, False, False), (None, True, False)],

@@ -987,7 +987,9 @@ static void launch_sm70_hc_replicated(const torch::Tensor& input,
   if constexpr (Hidden == 2048) {
     // Eight warps split K inside each CTA: four K16 groups per warp for down
     // and two for up, instead of one warp walking the whole split serially.
-    if (sm70_qwen4_hc_down_up_enabled()) {
+    // One row group keeps every block resident at once (400 of 480 slots on
+    // a V100), so the waiting up blocks cannot hold back a down block.
+    if (m <= 8 && sm70_qwen4_hc_down_up_enabled()) {
       const int groups = (m + 7) / 8;
       vllm::qwen38_hc_batch::hc_down_up_replicated_cta<8, Hidden, Rank, N, K>
           <<<(N / 32) * groups * Splits + (Hidden / 8) * groups, 256, 0,

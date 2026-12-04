@@ -192,5 +192,10 @@ class DefaultModelState(ModelState):
             positions=input_batch.positions,
             for_cudagraph_capture=for_capture,
             prefix_anchor_lens=input_batch.prefix_anchor_lens,
+            is_prefilling=(
+                torch.from_numpy(input_batch.is_prefilling_np)
+                if self.model_config.hf_text_config.model_type == "hy_v4_flash"
+                else None
+            ),
         )
         return attn_metadata

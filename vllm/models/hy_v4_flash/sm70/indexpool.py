@@ -225,6 +225,7 @@ class FlashCompressedIndexer(nn.Module):
             self.ratio,
             self.dim,
             self.ring,
+            WRITE_GROUP_POSITIONS=not keys.is_cuda or self.prepare_decode_rope,
         )
         values = self.key_value_projection(raw)
         gates = self.key_gate_projection(raw) + self.intra_group_ape

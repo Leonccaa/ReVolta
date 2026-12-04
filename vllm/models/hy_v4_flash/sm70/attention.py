@@ -51,7 +51,6 @@ from .kernels import (
     paged_attention_torch,
 )
 from .rotary import DecodeRotaryRows, apply_rotary, rotary_phases
-from .skinny import install_skinny_projections
 from .splitk import decode_workspace_specs, paged_attention_splitk
 from .swa import window_indices
 from .window_prefill import prefill_requests, window_prefill
@@ -229,14 +228,6 @@ class HYV4FlashAttention(nn.Module):
                 block_size,
             )
             self.width = self.indexer.width
-            install_skinny_projections(self.attn.prefix, self.indexer.query_projection)
-        install_skinny_projections(
-            self.attn.prefix,
-            self.fused_qkv_a_proj,
-            self.q_b_proj,
-            self.linear_gate,
-            self.o_proj,
-        )
         self.topk_indices_buffer = topk_indices_buffer
         # Set by a DFly2 drafter to keep this layer's selection for some rows.
         self.selection_capture: SelectionCapture | None = None

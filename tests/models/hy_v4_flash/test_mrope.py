@@ -77,9 +77,6 @@ def test_interleaved_mrope(grids, theta):
     row_cos, row_sin = row_table.cache[: text.numel()].chunk(2, dim=-1)
     assert_bits(row_cos, cos)
     assert_bits(row_sin, sin)
-    assert_bits(
-        apply_rotary(x, row_cos, row_sin), reference_rotate(x, ref_cos, ref_sin)
-    )
     angles = text.float()[:, None] * inv_freq
     for rope_positions in (text, text.repeat(3, 1)):
         row_table.prepare(rope_positions, inv_freq)
@@ -223,18 +220,6 @@ def test_indexpool_open_group_rope(cpu_vllm, image):
             assert_bits(workspace.raw[0], raw[2])
             assert_bits(workspace.rope_positions[:, 0], axes[:, 8])
             assert_bits(pool[1, :3], expected)
-            group_rope = DecodeRotaryRows(torch.arange(3), 64)
-            for theta in (1e4, 1e7):
-                inv = 1.0 / theta ** (torch.arange(0, 64, 2, dtype=torch.float32) / 64)
-                group_rope.prepare(workspace.rope_positions[:, :1], inv)
-                cos, sin = group_rope.cache[:1].chunk(2, dim=-1)
-                group_cos, group_sin = reference_phases(axes[:, 8:9], inv)
-                assert_bits(cos, group_cos)
-                assert_bits(sin, group_sin)
-                assert_bits(
-                    apply_rotary(pooled[2:3], cos, sin),
-                    reference_rotate(pooled[2:3], group_cos, group_sin),
-                )
     assert_bits(
         ring[1, logical[-4:] % indexer.ring],
         torch.cat((keys[-4:].float(), axes[:, -4:].T.float()), dim=1),

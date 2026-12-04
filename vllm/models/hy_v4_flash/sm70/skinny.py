@@ -9,7 +9,7 @@ import torch
 from torch import nn
 
 from vllm import _sm70_ops, envs
-from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.platforms import current_platform
 
@@ -61,18 +61,13 @@ class _Hy4SkinnyLinearMethod(UnquantizedLinearMethod):
     ) -> torch.Tensor:
         weight = layer.weight
         if (
-            x.is_cuda
-            and x.dtype == weight.dtype == torch.float16
+            x.dtype == weight.dtype == torch.float16
             and x.ndim == 2
             and 1 <= x.shape[0] <= self.plans[-1][0]
             and x.stride(1) == 1
             and (x.shape[0] == 1 or x.stride(0) >= x.shape[1] and x.stride(0) % 8 == 0)
             and x.storage_offset() % 8 == 0
-            and weight.is_contiguous()
-            and weight.storage_offset() % 8 == 0
             and not envs.VLLM_BATCH_INVARIANT
-            and not torch.backends.cuda.matmul.allow_fp16_accumulation
-            and is_forward_context_available()
         ):
             metadata = cast(
                 dict[str, FlashMetadata] | None, get_forward_context().attn_metadata

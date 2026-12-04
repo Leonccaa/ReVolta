@@ -15,13 +15,17 @@ from vllm.config import (
     VllmConfig,
     set_current_vllm_config,
 )
+from vllm.config.compilation import CUDAGraphMode
 from vllm.config.kernel import LongContextKVConfig
 from vllm.distributed import parallel_state
 from vllm.forward_context import set_forward_context
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
+from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
 from vllm.models.hy_v4_flash.nvidia.model import HYV4FlashForCausalLM
+from vllm.models.hy_v4_flash.nvidia.model_state import HYV4FlashModelState
 from vllm.models.hy_v4_flash.sm70 import indexpool
 from vllm.models.hy_v4_flash.sm70.attention import HYV4FlashAttention, bind_decode_rope
+from vllm.models.hy_v4_flash.sm70.cache import FlashSparseBackend
 from vllm.models.hy_v4_flash.sm70.kernels import index_scores, paged_attention
 from vllm.models.hy_v4_flash.sm70.swa import window_indices
 from vllm.platforms import current_platform
@@ -42,9 +46,16 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_kv_cache_block_sizes,
 )
 from vllm.v1.core.long_context_kv import HISTORY_SEGMENT, STATE_SEGMENT
-from vllm.v1.kv_cache_interface import CircularBufferSpec, SlidingWindowMLASpec
+from vllm.v1.kv_cache_interface import (
+    CircularBufferSpec,
+    KVCacheConfig,
+    KVCacheGroupSpec,
+    MLAAttentionSpec,
+    SlidingWindowMLASpec,
+)
 from vllm.v1.request import Request
-from vllm.v1.worker.utils import compressed_kernel_block_size
+from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
+from vllm.v1.worker.utils import AttentionGroup, compressed_kernel_block_size
 
 
 @pytest.fixture
@@ -942,10 +953,54 @@ def test_cuda_weighted_pool_scores():
     torch.testing.assert_close(actual.cpu(), expected, rtol=2e-3, atol=1e-4)
 
 
+@pytest.mark.parametrize(
+    "query_len,is_prefilling,decode",
+    [
+        (1, [True], False),
+        (6, [True], False),
+        (1, [False, True], False),
+        (6, [False, True], False),
+        (1, [False], True),
+        (6, [False], True),
+    ],
+)
+def test_mrv2_decode_metadata_uses_prefill_phase(
+    vllm_config, query_len, is_prefilling, decode
+):
+    device = torch.device("cpu")
+    vllm_config.speculative_config = SimpleNamespace(num_speculative_tokens=5)
+    state = HYV4FlashModelState.__new__(HYV4FlashModelState)
+    state.model_config = SimpleNamespace(hf_text_config=HYV4FlashConfig())
+    spec = MLAAttentionSpec(
+        block_size=256, num_kv_heads=1, head_size=576, dtype=torch.float16
+    )
+    layer_names = ["attn"]
+    group = AttentionGroup(FlashSparseBackend, layer_names, spec, 0)
+    group.create_metadata_builders(vllm_config, device)
+    kv_cache = KVCacheConfig(3, [], [KVCacheGroupSpec(layer_names, spec)])
+    num_reqs = len(is_prefilling)
+    num_tokens = num_reqs * query_len
+    batch = InputBatch.make_dummy(
+        num_reqs, num_tokens, InputBuffers(num_reqs, num_tokens, device)
+    )
+    batch.is_dummy_batch = False
+    batch.is_prefilling_np[:] = is_prefilling
+    batch.seq_lens[~torch.from_numpy(batch.is_prefilling_np)] += 32
+    batch.seq_lens_cpu_upper_bound = batch.seq_lens.clone()
+    metadata = state.prepare_attn(
+        batch,
+        CUDAGraphMode.NONE,
+        (torch.arange(1, num_reqs + 1, dtype=torch.int32)[:, None],),
+        torch.arange(num_tokens, dtype=torch.int64)[None, :],
+        [[group]],
+        kv_cache,
+    )
+    assert metadata["attn"].decode is decode
+
+
 @pytest.mark.parametrize("world", [1, 2, 4])
 def test_decode_metadata_reuses_runner_buffers(vllm_config, world):
     from vllm.models.hy_v4_flash.sm70.cache import FlashMetadataBuilder
-    from vllm.v1.kv_cache_interface import MLAAttentionSpec
 
     vllm_config.parallel_config.decode_context_parallel_size = world
     spec = MLAAttentionSpec(

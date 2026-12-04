@@ -65,25 +65,13 @@ class HYV4FlashDecoderLayer(HYV4DecoderLayer):
         dense = config.mlp_layer_types[self.layer_idx] == "dense"
         mlp_cls = HYV4FlashFeedForward if dense else HYV4FlashMoE
         self.mlp = mlp_cls(config, quant_config, f"{prefix}.mlp")
-        if isinstance(self.mlp, HYV4FlashFeedForward):
-            install_skinny_projections(
-                self.self_attn.attn.prefix, self.mlp.gate_up_proj, self.mlp.down_proj
-            )
-        else:
-            if self.mlp.shared_experts is not None:
-                install_skinny_projections(
-                    self.self_attn.attn.prefix, self.mlp.shared_experts.down_proj
-                )
-            if config.routed_expert_hidden_size is not None:
-                install_skinny_projections(
-                    self.self_attn.attn.prefix, self.mlp.routed_expert_up_proj
-                )
         self.hc_attn_layer = HYV4HCLayer(
             config, self.layer_idx, prefix=f"{prefix}.hc_attn_layer"
         )
         self.hc_mlp_layer = HYV4HCLayer(
             config, self.layer_idx, prefix=f"{prefix}.hc_mlp_layer"
         )
+        install_skinny_projections(self.self_attn.attn.prefix, *self.modules())
 
 
 class HYV4FlashModel(HYV4Model):

@@ -176,7 +176,10 @@ def test_three_layer_body(
             out.fill_(17)
 
     _install_module(
-        monkeypatch, "sm70.attention", HYV4FlashAttention=ReferenceAttention
+        monkeypatch,
+        "sm70.attention",
+        HYV4FlashAttention=ReferenceAttention,
+        bind_decode_rope=lambda *_: None,
     )
     _install_module(
         monkeypatch,

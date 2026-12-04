@@ -616,6 +616,7 @@ void launch_grouped_sparse_fp16_page4_h4(
       reinterpret_cast<__half*>(out.data_ptr()), lse.data_ptr<float>(),
       kQueries, table.size(1), 4, k.stride(0), k.stride(1), k.stride(2),
       v.stride(0), v.stride(1), v.stride(2), softmax_scale, 1.0f,
-      masks.data_ptr<uint32_t>(), groups);
+      masks.data_ptr<uint32_t>(), groups, nullptr, int8_kv::KVScaleView{}, true,
+      true);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

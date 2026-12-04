@@ -27,6 +27,7 @@ def test_ple_placement_with_and_without_host_cap(monkeypatch, cap, cascade, rows
     table = SimpleNamespace(
         _meta_weight_shape=(100, 4),
         embedding_dim=4,
+        _row_bytes=4,
         _device_spill_bytes=Mock(return_value=200),
         _cap_derived_host_budget=Mock(return_value=80),
     )

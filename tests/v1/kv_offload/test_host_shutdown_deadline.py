@@ -125,6 +125,8 @@ def test_slow_executor_stop_cannot_skip_ssd_final_flush(monkeypatch):
     from vllm.v1.kv_offload.host.page_table import HostPageTable
 
     events = []
+    logs = []
+    monkeypatch.setattr(core.logger, "info", lambda msg, *args: logs.append(msg % args))
     monkeypatch.setattr(
         persist, "run_final_flush", lambda ssd, plan, now: events.append("flush")
     )
@@ -149,6 +151,7 @@ def test_slow_executor_stop_cannot_skip_ssd_final_flush(monkeypatch):
     engine._host_kv_drained = True
     engine.shutdown()
     assert events == ["flush", "ssd-close", "executor-stop"]
+    assert not any("final write-back skipped" in message for message in logs)
     assert executor._worker_shutdown_requested_at == engine._shutdown_requested_at
     assert not getattr(engine, "_host_kv_quarantined", False)
     assert engine._resources_shutdown_complete
@@ -159,6 +162,8 @@ def test_zero_budget_skips_drain_and_flush_without_error_log(monkeypatch):
     from vllm.v1.kv_offload.host.page_table import HostPageTable
 
     events = []
+    logs = []
+    monkeypatch.setattr(core.logger, "info", lambda msg, *args: logs.append(msg % args))
     executor = SimpleNamespace(
         collective_rpc=lambda *a, **k: events.append("drain"),
         shutdown=lambda: events.append("executor-stop"),
@@ -176,5 +181,29 @@ def test_zero_budget_skips_drain_and_flush_without_error_log(monkeypatch):
     assert engine._handle_shutdown() is False
     engine.shutdown()
     assert events == []
+    assert (
+        "Host KV final write-back skipped because --shutdown-timeout is 0; "
+        "unwritten pages will miss after restart. To preserve them, set a "
+        "positive timeout (recommended: 20 seconds)."
+    ) in logs
     assert engine._host_kv_quarantined
     assert not getattr(engine, "_resources_shutdown_complete", False)
+
+
+def test_positive_budget_exhaustion_keeps_error_log(monkeypatch):
+    from vllm.v1.engine import core
+
+    logs = []
+    monkeypatch.setattr(core.logger, "info", lambda msg, *args: logs.append(msg % args))
+    monkeypatch.setattr(
+        core.logger, "error", lambda msg, *args: logs.append(msg % args)
+    )
+    scheduler = SimpleNamespace(
+        host_history_pool=object(), get_num_unfinished_requests=lambda: 0
+    )
+    engine = _host_engine(monkeypatch, core, 3, None, scheduler)
+    engine.shutdown_state = core.EngineShutdownState.REQUESTED
+
+    assert engine._handle_shutdown() is False
+    assert "Host KV request-drain budget exhausted; entering shutdown" in logs
+    assert not any("final write-back skipped" in message for message in logs)

@@ -1,23 +1,100 @@
 # Multimodal input limits
 
-<a id="defaults-and-overrides"></a><a id="allocation-boundaries"></a>
+<a id="allocation-boundaries"></a>
 
-This page lists the limits that apply to image and video input and how an operator changes them: how many items a request may contain, how large images are resized, how many video frames are sampled, and the per-request byte and pixel budgets. It applies to Qwen3.8 Flash-Next, which takes images and video but not audio.
+This page lists the limits that apply to image and video input and how an operator changes them: how many items a request may contain, how large images are resized, how many video frames are sampled, and the per-request byte and pixel budgets. It applies to Qwen3.8 Flash-Next and Hy4-flash, which take images and video but not audio. The sections after the defaults describe Qwen3.8 Flash-Next; the merge rules, request budgets and per-request override policy apply to both models.
+
+<a id="defaults-and-overrides"></a>
+
+## Out-of-the-box defaults and how to change them
+
+ReVolta uses the upstream vLLM and Hugging Face settings and keeps their upstream meaning: `max_pixels` / `size.longest_edge`, `min_pixels`, `do_resize`, `max_frames`, `--limit-mm-per-prompt` and `--mm-processor-kwargs`. It only fills in a default for a setting that neither the operator (`--mm-processor-kwargs`, `--limit-mm-per-prompt`) nor a trusted request (`mm_processor_kwargs`) sets. Setting a value replaces that default and nothing else; other keys, such as `min_pixels` or `do_resize`, do not change whether a default applies.
+
+| | Qwen3.8 Flash-Next | Hy4-flash |
+| --- | --- | --- |
+| Items per request | 16 images and 1 video | 16 images and 1 video |
+| Image pixel budget (`max_pixels`) | 1,048,576 (1024 × 1024 in area) | 1,048,576 (1024 × 1024 in area) |
+| Sampled video frames | 16 (video loader) | 16 (video loader); the processor accepts up to 16 (`max_frames`) |
+| Video pixel budget, all frames together | From the checkpoint (not changed) | 12,582,912 (about 12,288 visual tokens) |
+| Decoded pixels per image or frame (`VLLM_MAX_IMAGE_PIXELS`) | 16,777,216 | 16,777,216 |
+| Startup log | `Qwen4Exp image max_pixels=... source=...` | `HYV4 image max_pixels=... source=...`, `HYV4 video max_pixels=... source=...`, `HYV4 video max_frames=... source=...` |
+
+The startup memory profile uses the same effective values as processing. Both models also log `Multimodal limit image=... source=...` and `Multimodal limit video=... source=...` for the item counts. The log `source` is `default`, `operator` or `request`. The item-count default applies on CUDA GPUs, including V100; on other platforms, and for other models, the counts in [Item counts per request](#item-counts-per-request) apply.
+
+### Differences from upstream defaults
+
+| Setting | ReVolta default | Upstream default |
+| --- | --- | --- |
+| Image pixel budget (`max_pixels`) on Flash-Next and Hy4-flash | 1,048,576 | The model's image processor: 16,777,216 for Flash-Next (Qwen3-VL processor), 4,194,304 for Hy4-flash |
+| Items per request on Flash-Next and Hy4-flash | 16 images and 1 video | vLLM: 999 per modality. ReVolta for other models: 8 images and 1 video, and on V100 1 image and no video |
+| `VLLM_MAX_IMAGE_PIXELS` | 16,777,216 | 178,956,970 |
+| Hy4-flash video (`max_frames`, video `max_pixels`) | 16 frames, 12,582,912 pixels | The processor's 2,048 frames and 61,440,000 pixels |
+
+The upstream 1Cat release scripts disable video and do not set an image pixel limit explicitly; the image processor default still applies.
+
+### Changing a default
+
+Set the value at server level with `--mm-processor-kwargs` or `--limit-mm-per-prompt`. For example, to restore the image budget of the model's processor:
+
+```bash
+# Qwen3.8 Flash-Next
+--mm-processor-kwargs '{"images_kwargs": {"max_pixels": 16777216}}'
+# Hy4-flash
+--mm-processor-kwargs '{"images_kwargs": {"max_pixels": 4194304}}'
+```
+
+On Hy4-flash, the video processor rejects a video with more frames than `max_frames`. If you raise the loader's frame count with `--media-io-kwargs '{"video": {"num_frames": N}}'`, raise the processor limit with it, for example `--mm-processor-kwargs '{"videos_kwargs": {"max_frames": N}}'`. To restore all Hy4-flash checkpoint limits:
+
+```bash
+--mm-processor-kwargs '{"images_kwargs": {"max_pixels": 4194304}, "videos_kwargs": {"max_frames": 2048, "max_pixels": 61440000}}'
+```
+
+`--limit-mm-per-prompt '{"image": 4}'` changes only the image count; the video count keeps its default of 1. `'{"image": 16, "video": 0}'` disables video.
+
+A request can change processor settings only when the server runs with `--trust-request-mm-kwargs`, and such a request is not covered by the startup estimate; see [Per-request overrides](#per-request-overrides). Prefer the server-level settings.
+
+### Turning off resizing
+
+`do_resize: false` turns off resizing as each image processor defines it, and the two processors differ:
+
+- **Qwen3.8 Flash-Next** (Qwen2-VL image processor): the image is neither resized nor checked against `max_pixels`, so only the media loader limits bound it: `VLLM_MAX_IMAGE_PIXELS` (16,777,216 by default) per image and the request decode budget `VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES`. One image can then take up to about 16,000 visual tokens (16,384 at 4096 × 4096) instead of 1,024. The startup estimate assumes the largest image that `VLLM_MAX_IMAGE_PIXELS` allows, so the encoder cache and memory profile grow to match and less memory is left for the KV cache. With `VLLM_MAX_IMAGE_PIXELS=0` (no per-image limit), the estimate uses the request decode budget instead, `VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES` / 4 pixels (131,072 tokens by default); with both set to 0, it uses the checkpoint's `max_pixels` (16,777,216), not a configured `max_pixels`, and a larger image is rejected when its tokens exceed the encoder cache. The image sides must still be multiples of 32 (patch size × merge size); for example, 1280 × 720 fails with an error.
+- **Hy4-flash**: the image processor still checks `max_pixels` without resizing. With only `do_resize: false`, an image above 1,048,576 pixels is rejected with `Image exceeds max_pixels with resizing disabled`, and an image whose sides are not multiples of 32 is rejected with `Image dimensions must align with patch_size * merge_size`. To accept larger images, also set `max_pixels`, for example `{"images_kwargs": {"do_resize": false, "max_pixels": 4194304}}`. The startup estimate uses the largest aligned image within `max_pixels`.
+
+For video on Hy4-flash, `do_resize: false` stops per-frame resizing, but the processor still checks the video pixel budget: 16 frames of 1024 × 1024 are rejected with `Processed video exceeds its total max_pixels budget`. To accept larger video, set the video `max_pixels` explicitly. On Qwen3.8 Flash-Next, video without resizing is not covered by the startup estimate; see [Support and known limits](known-limits.md#multimodal-input).
+
+### Profiling options in `--limit-mm-per-prompt`
+
+`--limit-mm-per-prompt` also accepts a mapping per modality, for example `'{"image": {"count": 16, "width": 1024, "height": 1024}, "video": {"count": 1, "num_frames": 16}}'` (Hy4-flash). `width`, `height` and `num_frames` set the dummy input of the startup memory profile only. They do not resize or limit real input; use `--mm-processor-kwargs` and `--media-io-kwargs` for that. Values smaller than the real limits make the profile underestimate memory use. The Qwen3.8 Flash-Next dummy video has 2 frames, and a larger `num_frames` is ignored with a warning.
+
+### With a separate encoder
+
+When the vision encoder runs as a separate deployment, you can raise these defaults. The vision encoder then runs on the encoder GPUs, so larger images mainly cost prefill time and KV cache on the main model's GPUs. The main model's server receives each image and video as a reference with its patch grid (and, for a video, its frame timestamps) instead of the media, so it does not decode or resize them again. Both deployments must use the same processing settings; see [Raising media limits with a separate encoder](../examples/disaggregated/disaggregated_encoder/README.md#raising-media-limits-with-a-separate-encoder).
+
+## How settings are merged
+
+Operator and request `mm_processor_kwargs` are merged as in upstream vLLM ([#56372](https://github.com/vllm-project/vllm/pull/56372)):
+
+- Nested values merge field by field: a request that sets one field keeps the operator's other fields.
+- Each processor scope (`images_kwargs`, `videos_kwargs`) is merged separately. For a key in that scope the precedence is operator top-level < operator scoped < request top-level < request scoped.
+- A top-level key goes to every scope whose processor accepts it, so a top-level `max_pixels` changes both images and video. Use `images_kwargs` or `videos_kwargs` to change one of them.
+- `min_pixels` / `max_pixels` and `size.shortest_edge` / `size.longest_edge` are the same setting. On Flash-Next, as on the other Qwen-VL models, a request's missing alias is completed before the merge, so a request value wins over the operator's in either form. Hy4-flash, as upstream, does not complete aliases. When a merged scope holds both forms, both processors use `max_pixels` / `min_pixels`. Give each limit in one form to avoid surprises.
 
 ## Item counts per request
 
-On V100 the engine allows only **1 image and no video** per request unless you set `--limit-mm-per-prompt`. This V100 default applies on pre-Ampere GPUs when the V100 attention path is active (`VLLM_SM70_FLASH_ATTN_V100=1`, the default) and the attention backend is unset, `FLASH_ATTN_V100` or `FLASHINFER_SM70`. The engine then logs `Using SM70 Flash-V100 multimodal default: image=1, video=0`, and a second image is rejected with `At most 1 image(s) may be provided in one prompt`.
+On CUDA, Flash-Next and Hy4-flash allow 16 images and 1 video per request unless you set `--limit-mm-per-prompt` (see [above](#defaults-and-overrides)). The rest of this section is about other models.
 
-So always set `--limit-mm-per-prompt` on V100, and include `"video"`: a value that leaves out `"video"` sets video to 0 (disabled).
+For other models on V100, the engine allows only **1 image and no video** per request unless you set `--limit-mm-per-prompt`. This V100 default applies on pre-Ampere GPUs when the V100 attention path is active (`VLLM_SM70_FLASH_ATTN_V100=1`, the default) and the attention backend is unset, `FLASH_ATTN_V100` or `FLASHINFER_SM70`. The engine then logs `Using SM70 Flash-V100 multimodal default: image=1, video=0`, and a second image is rejected with `At most 1 image(s) may be provided in one prompt`.
 
-- The [reference launch](getting-started.md#4-launch) uses `--limit-mm-per-prompt '{"image": 16, "video": 1}'`.
-- `--limit-mm-per-prompt '{"image": 8, "video": 1}'` gives the generic vLLM counts. A lower image count leaves more host memory for bursts of large images.
+So for other models, always set `--limit-mm-per-prompt` on V100, and include `"video"`: a value that leaves out `"video"` sets video to 0 (disabled).
+
+- `--limit-mm-per-prompt '{"image": 16, "video": 1}'` gives the Flash-Next counts.
+- `--limit-mm-per-prompt '{"image": 8, "video": 1}'` gives the generic counts. A lower image count leaves more host memory for bursts of large images.
 
 Other rules:
 
 - The count covers the **whole request**, including images in earlier chat messages, not only the latest message.
 - A count of zero disables that modality.
-- Images left out of the option default to 8, and video to 1 except on V100, where it becomes 0. For example, `'{"video": 1}'` allows 8 images.
+- For other models, images left out of the option default to 8, and video to 1 except on V100, where it becomes 0. For example, `'{"video": 1}'` allows 8 images.
 - These counts are separate from the request-wide item ceiling `VLLM_MAX_MEDIA_REQUEST_ITEMS` (below). Count overrides cannot bypass the byte, pixel or frame ceilings.
 - Embedding-only and UUID-only cache references do not fetch raw media and are outside the raw-media byte accounting. The count limits still apply to them, except for precomputed embeddings with `--enable-mm-embeds` when that modality's count is 0.
 
@@ -25,15 +102,8 @@ Other rules:
 
 The model's image processor resizes each image to at most **1,048,576 pixels (1024 × 1024 in area)**. Larger decoded images are resized, not rejected. HF's `smart_resize` keeps the aspect ratio and aligns both sides to multiples of 32 pixels, and the checkpoint's other preprocessing rules still apply; for example, 800 × 600 becomes 800 × 608. Near the limit, even a smaller image can change size because of the 32-pixel rounding: 977 × 1073 becomes 960 × 1056 under this budget, against 992 × 1088 under the checkpoint's own budget.
 
-Small text can become blurry when a large image is reduced. Crop the relevant region, or raise the budget when fine detail matters. To restore the checkpoint's 16,777,216-pixel budget:
+Small text can become blurry when a large image is reduced. Crop the relevant region, or raise the budget when fine detail matters. The default, how to change it and the startup log are described [above](#defaults-and-overrides).
 
-```bash
---mm-processor-kwargs '{"images_kwargs": {"size": {"longest_edge": 16777216, "shortest_edge": 65536}}}'
-```
-
-- An omitted or empty `--mm-processor-kwargs` selects the 1,048,576-pixel default. Explicit `size`, `max_pixels`, `min_pixels` or `do_resize` settings, including those inside `images_kwargs`, take precedence.
-- The startup log reports the effective budget and its source: `Qwen4Exp image max_pixels=<value> source=<default|operator|request> do_resize=<value>`.
-- The default changes only the image processor. Top-level size settings can also reach the video processor through HF's routing; use `images_kwargs` for an image-only change.
 - Memory profiling uses the same budget: at most 1,024 image tokens per image by default, against 16,384 with the checkpoint's budget. A smaller image budget does not by itself guarantee a larger KV cache; encoder and KV memory also depend on video input and the measured GPU allocations.
 
 ## Video frames
@@ -67,6 +137,13 @@ These server environment variables bound the media in one request. Set a variabl
 
 Requests that carry a non-empty `mm_processor_kwargs` or `media_io_kwargs` are rejected with HTTP 400 by default. Enable `--trust-request-mm-kwargs` only when all API clients are trusted. Omitted values, `null` and empty dictionaries are accepted. The server-level `--mm-processor-kwargs` and `--media-io-kwargs` remain operator settings. The same policy applies to the render, tokenize, pooling and `run-batch` frontends; the local Python `LLM` API keeps accepting caller-controlled overrides.
 
+Operator settings are part of the startup estimate; request settings are not. The operator's limits recompute the logical budgets for preprocessing and the encoder cache at startup. Only paths that support and enable vision memory profiling also reserve GPU memory from them (the Hy4-flash weights tensor-parallel path does not profile the vision encoder). Neither guarantees that serving never runs out of GPU memory. With `--trust-request-mm-kwargs`, a request can raise image or video size above the operator's limits:
+
+- An item larger than the encoder cache budget is rejected before scheduling, and only that request fails.
+- An item within that budget is not rejected by this check, even when it is far above the size estimated at startup. The vision encoder processes the whole item at once; if the GPU runs out of memory there, the engine can stop and fail the other requests on the same server.
+
+When you need larger images or videos, raise the limits with the server-level `--mm-processor-kwargs` instead of relying on per-request overrides.
+
 ## Image decoding
 
 - EXIF orientation is applied when encoded images are loaded.
@@ -76,8 +153,41 @@ Requests that carry a non-empty `mm_processor_kwargs` or `media_io_kwargs` are r
 
 The budgets limit admitted and retained media data; they are not a hard ceiling on process memory. Decoders and image conversion make temporary copies, and each concurrent request has its own budget. Image and video preprocessing runs in the API server process; see [System memory and storage](configuration.md#system-memory-and-storage) for a measured burst. Also bound HTTP request bodies, concurrent requests and process or container memory.
 
+## libmtmd for CPU encoder-only instances
+
+Install `revolta-encoder[mtmd]` and use a local encoder checkpoint directory:
+
+```bash
+vllm serve ./encoder-checkpoint --mm-encoder-only --mm-encoder-backend mtmd \
+  --ec-transfer-config '{"ec_connector":"ECExampleConnector","ec_role":"ec_producer","ec_connector_extra_config":{"shared_storage_path":"./ec"}}'
+```
+
+The backend supports Flash-Next and Hy4-Flash VL with the shared-directory
+ExampleConnector. It uses CPU on Linux x86_64 and Metal on macOS arm64.
+On Debian and Ubuntu, install `libgomp1` to provide `libgomp.so.1`.
+The default backend is Torch. Only the shared-directory connector lets a
+request fail cleanly when the encoder does not publish a bad output.
+
+At startup, the encoder reads the checkpoint's tokenizer, processor
+configuration and vision safetensors index and shards. It generates a minimal
+vocabulary and a F16 mmproj under `VLLM_CACHE_ROOT`. Explicit
+`--video-pruning-rate` values above zero are unsupported for Flash-Next.
+Use checkpoint-default pixel rescaling and normalization. The same processor
+still controls image resizing and video frame sampling.
+For a separately deployed encoder, you can raise the server-level image limit
+with `--mm-processor-kwargs`. Set the same value on the inference server;
+`vllm serve-epd` passes the inference server's value to the encoder.
+Request-level increases beyond that budget can fail the token count check.
+
+libmtmd runs in the same precision class as V100 FP16 encoding: Flash-Next
+rounds convolution inputs to FP16, and Hy4-Flash VL uses tanh GELU.
+Bad outputs are not published, and the consumer fails the request.
+After an item is rejected, requests with the same cache key keep failing until
+the encoder evicts it from its cache or the encoder is restarted.
+
 ## See also
 
 - [Getting started](getting-started.md): the reference multimodal launch options
+- [Separate vision encoder](encoder-disaggregation.md): running the encoder as its own instance, on the GPU host, its CPU or another machine
 - [Multimodal launch options](configuration.md#multimodal-input)
 - [Support and known limits](known-limits.md#multimodal-input)

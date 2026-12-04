@@ -6,17 +6,47 @@ Covers the fix for num_frames-based timestamp calculation
 (issue vllm-project/vllm#35909).
 """
 
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
 import pytest
 from PIL import Image
+from transformers.models.qwen3_vl import Qwen3VLVideoProcessor
 
+from vllm.model_executor.models.qwen3_vl import Qwen3VLProcessingInfo
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.processing.context import BaseProcessingInfo
 
 from ...utils import build_model_context
 
 MODEL_ID = "Qwen/Qwen3-VL-4B-Instruct"
+
+
+def test_qwen3_video_routing_schema_adds_vllm_compatibility_kwargs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    native_video_kwargs = set(Qwen3VLVideoProcessor.valid_kwargs.__annotations__)
+    assert "size" in native_video_kwargs
+    assert "min_pixels" not in native_video_kwargs
+    assert "max_pixels" not in native_video_kwargs
+
+    info = Qwen3VLProcessingInfo(SimpleNamespace(tokenizer=None))
+    parent_supported = {
+        "text_kwargs": {"padding"},
+        "images_kwargs": {"size", "min_pixels", "max_pixels"},
+        "videos_kwargs": set(native_video_kwargs),
+    }
+    monkeypatch.setattr(
+        BaseProcessingInfo,
+        "get_supported_mm_processor_kwargs",
+        lambda self: {scope: set(kwargs) for scope, kwargs in parent_supported.items()},
+    )
+
+    supported = info.supported_mm_processor_kwargs
+
+    assert {"min_pixels", "max_pixels"} <= supported["videos_kwargs"]
+    assert parent_supported["videos_kwargs"] == native_video_kwargs
 
 
 def _build_video_mm_data(

@@ -182,11 +182,15 @@ class HYV4VisionPatchMerger(nn.Module):
         dtype = x.dtype
         x = self.proj(x.permute(0, 3, 1, 2).contiguous())
         if x.shape[0] > 1:
-            x = F.avg_pool3d(
-                x.permute(1, 0, 2, 3),
-                (config.temporal_patch_size, 1, 1),
-                stride=(config.temporal_patch_size, 1, 1),
-            ).permute(1, 0, 2, 3)
+            if x.device.type == "cpu":
+                # CPU avg_pool3d does not implement BF16 temporal pooling.
+                x = x.reshape(-1, config.temporal_patch_size, *x.shape[1:]).mean(dim=1)
+            else:
+                x = F.avg_pool3d(
+                    x.permute(1, 0, 2, 3),
+                    (config.temporal_patch_size, 1, 1),
+                    stride=(config.temporal_patch_size, 1, 1),
+                ).permute(1, 0, 2, 3)
             x = F.avg_pool2d(
                 x, config.spatial_patch_size, stride=config.spatial_patch_size
             )

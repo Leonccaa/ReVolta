@@ -843,6 +843,32 @@ def get_safetensors_index_weights_by_file(
     return None
 
 
+def filter_mm_encoder_only_safetensors_files(
+    hf_weights_files: list[str],
+    hf_folder: str,
+    index_file: str,
+    skip_weight: Callable[[str], bool],
+) -> list[str]:
+    """Keep indexed shards that contain weights the encoder needs."""
+    index_path = os.path.join(hf_folder, index_file)
+    if not os.path.isfile(index_path):
+        return hf_weights_files
+
+    with open(index_path) as f:
+        weight_map: dict[str, str] = json.load(f)["weight_map"]
+
+    indexed_shards = set(weight_map.values())
+    encoder_shards = {
+        shard for name, shard in weight_map.items() if not skip_weight(name)
+    }
+    skipped_shards = indexed_shards - encoder_shards
+    return [
+        path
+        for path in hf_weights_files
+        if os.path.relpath(path, hf_folder) not in skipped_shards
+    ]
+
+
 def filter_files_not_needed_for_inference(hf_weights_files: list[str]) -> list[str]:
     """
     Exclude files that are not needed for inference.

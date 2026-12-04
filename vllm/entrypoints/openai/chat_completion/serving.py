@@ -77,6 +77,7 @@ from vllm.reasoning.qwen3_reasoning_parser import Qwen3ReasoningParser
 from vllm.renderers import ChatParams
 from vllm.sampling_params import BeamSearchParams, SamplingParams
 from vllm.tokenizers import TokenizerLike
+from vllm.tool_parsers import ToolParser
 from vllm.utils.collection_utils import as_list
 from vllm.utils.mistral import is_mistral_tokenizer, is_mistral_tool_parser
 
@@ -1122,6 +1123,14 @@ class OpenAIServingChat(OpenAIServing):
             history_tool_call_cnt = 0
 
         role = self.get_chat_request_role(request)
+        # A chat template can close reasoning in the prompt on a switch the
+        # parser does not read (Qwen4: reasoning_effort="off"). Streaming
+        # already sends such output to content.
+        prompt_closed_reasoning = (
+            isinstance(reasoning_parser, Qwen3ReasoningParser)
+            and final_res.prompt_token_ids is not None
+            and reasoning_parser.is_reasoning_end(final_res.prompt_token_ids)
+        )
         for output in final_res.outputs:
             # check for error finish reason and raise GenerationError
             # finish_reason='error' indicates a retryable request-level internal error
@@ -1210,7 +1219,9 @@ class OpenAIServingChat(OpenAIServing):
                 choices.append(choice_data)
                 continue
 
-            if reasoning_parser:
+            if prompt_closed_reasoning:
+                reasoning, content = None, output.text
+            elif reasoning_parser:
                 # If the reasoning parser is enabled,
                 # tool calls are extracted exclusively from the content.
                 reasoning, content = reasoning_parser.extract_reasoning_with_token_ids(
@@ -1222,6 +1233,20 @@ class OpenAIServingChat(OpenAIServing):
                 reasoning = None
                 content = output.text
 
+            # Only for a tool parser that reads them: the token IDs behind
+            # the content, cut where the reasoning parser cut the text.
+            content_token_ids = None
+            if (
+                self.tool_parser is not None
+                and self.tool_parser.extract_tool_calls_with_token_ids
+                is not ToolParser.extract_tool_calls_with_token_ids
+            ):
+                content_token_ids = (
+                    output.token_ids
+                    if reasoning_parser is None or content == output.text
+                    else reasoning_parser.extract_content_ids(list(output.token_ids))
+                )
+
             auto_tools_called = False
             # if auto tools are not enabled, and a named tool choice using
             #   outlines is not being used
@@ -1231,6 +1256,7 @@ class OpenAIServingChat(OpenAIServing):
                 content=content,
                 enable_auto_tools=self.enable_auto_tools,
                 tool_parser_cls=self.tool_parser,
+                content_token_ids=content_token_ids,
             )
             if is_mistral_tokenizer(tokenizer):
                 from vllm.tool_parsers.mistral_tool_parser import MistralToolCall
@@ -1494,6 +1520,7 @@ class OpenAIServingChat(OpenAIServing):
             ),
             prompt_text=prompt_text,
             kv_transfer_params=final_res.kv_transfer_params,
+            ec_transfer_params=final_res.ec_transfer_params,
         )
 
         # Log complete response if output logging is enabled

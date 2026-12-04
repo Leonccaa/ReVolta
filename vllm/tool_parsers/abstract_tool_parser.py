@@ -190,6 +190,19 @@ class ToolParser:
             "AbstractToolParser.extract_tool_calls has not been implemented!"
         )
 
+    def extract_tool_calls_with_token_ids(
+        self,
+        model_output: str,
+        token_ids: Sequence[int],
+        request: ChatCompletionRequest,
+    ) -> ExtractedToolCallInformation:
+        """
+        Extract tool calls from a complete response whose token IDs are known.
+        A parser can use them to tell control tokens from text that spells
+        the same delimiters, as its streaming path does.
+        """
+        return self.extract_tool_calls(model_output, request)
+
     def extract_tool_calls_streaming(
         self,
         previous_text: str,

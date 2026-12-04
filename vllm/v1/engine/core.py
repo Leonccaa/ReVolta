@@ -27,6 +27,9 @@ from vllm.distributed import (
     cleanup_dist_env_and_memory,
     stateless_destroy_torch_distributed_process_group,
 )
+from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
+    measure_encoder_output_widths,
+)
 from vllm.envs import enable_envs_cache
 from vllm.logger import init_logger
 from vllm.logging_utils.dump_input import dump_engine_exception
@@ -169,6 +172,8 @@ class EngineCore:
         if envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
             self._eep_scale_up_before_kv_init()
 
+        measure_encoder_output_widths(vllm_config, self.collective_rpc)
+
         # Setup KV Caches and update CacheConfig after profiling.
         kv_cache_config = self._initialize_kv_caches(vllm_config)
         self.structured_output_manager = StructuredOutputManager(vllm_config)
@@ -228,6 +233,8 @@ class EngineCore:
                     unified.attach_ssd(host_scheduler.host_kv_ssd)
         if self.scheduler.connector is not None:  # type: ignore
             self.model_executor.init_kv_output_aggregator(self.scheduler.connector)  # type: ignore
+        if self.scheduler.ec_connector is not None:  # type: ignore
+            self.model_executor.init_ec_output_aggregator()
 
         mm_registry = MULTIMODAL_REGISTRY
         self.mm_receiver_cache = mm_registry.engine_receiver_cache_from_config(
@@ -483,6 +490,15 @@ class EngineCore:
                 "Disabling KVTransfer for this request."
             )
 
+        if (
+            request.ec_transfer_params is not None
+            and self.scheduler.get_ec_connector() is None
+        ):
+            logger.warning(
+                "Got ec_transfer_params, but no ECConnector found. "
+                "Disabling ECTransfer for this request."
+            )
+
         self.scheduler.add_request(request)
         if request.abort_immediately:
             # Immediately abort so the connector's request_finished hook runs
@@ -579,7 +595,7 @@ class EngineCore:
 
         # Check for any requests remaining in the scheduler - unfinished,
         # or finished and not yet removed from the batch.
-        if not self.scheduler.has_requests():
+        if not self._has_scheduler_work():
             return {}, False
         profile_part_t0 = time.perf_counter() if profile_ddtree_engine else 0.0
         scheduler_output = self.scheduler.schedule()
@@ -714,7 +730,7 @@ class EngineCore:
 
         model_executed = False
         deferred_scheduler_output = None
-        if self.scheduler.has_requests():
+        if self._has_scheduler_work():
             trace_schedule_t0 = time.perf_counter() if trace_log else 0.0
             scheduler_output = self.scheduler.schedule()
             if trace_log:
@@ -896,6 +912,14 @@ class EngineCore:
             # More efficient to abort all as a single batch.
             self.abort_requests(request_ids)
 
+    def _has_scheduler_work(self) -> bool:
+        if self.scheduler.has_requests():
+            return True
+        if getattr(self, "_shutdown_requested_at", None) is not None:
+            return False
+        connector = self.scheduler.get_ec_connector()
+        return connector is not None and connector.needs_idle_poll()
+
     def request_shutdown(self) -> None:
         """Record t0 once, at REQUESTED, including request-drain time."""
         if getattr(self, "_shutdown_requested_at", None) is None:
@@ -1058,7 +1082,11 @@ class EngineCore:
                 raise
             self._host_kv_quarantined = True
             if self.vllm_config.shutdown_timeout == 0:
-                logger.info("Host KV drain skipped (shutdown_timeout=0)")
+                logger.info(
+                    "Host KV final write-back skipped because --shutdown-timeout "
+                    "is 0; unwritten pages will miss after restart. To preserve "
+                    "them, set a positive timeout (recommended: 20 seconds)."
+                )
                 return
             logger.exception(
                 "Host KV shutdown quarantined (not a successful drain or SIGKILL): "
@@ -1713,9 +1741,7 @@ class EngineCoreProc(EngineCore):
     def has_work(self) -> bool:
         """Returns true if the engine should be stepped."""
         return (
-            self.engines_running
-            or self.scheduler.has_requests()
-            or bool(self.batch_queue)
+            self.engines_running or self._has_scheduler_work() or bool(self.batch_queue)
         )
 
     def is_running(self) -> bool:
@@ -1802,7 +1828,7 @@ class EngineCoreProc(EngineCore):
         # If no model execution happened but there is still scheduler work
         # (e.g. WAITING_FOR_REMOTE_KVS or delayed KV connector frees), yield
         # the GIL briefly to allow background transfer threads to make progress.
-        if not model_executed and self.scheduler.has_requests():
+        if not model_executed and self._has_scheduler_work():
             time.sleep(0.001)
 
         return model_executed

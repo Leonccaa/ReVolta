@@ -71,6 +71,8 @@ class EncoderCacheManager:
 
         # mm_hash of mm_data => ids of requests that reference the mm_data
         self.cached: dict[str, set[str]] = {}
+        # mm_hash of mm_data => number of cached encoder embeddings
+        self.num_embeds_by_hash: dict[str, int] = {}
 
         # mm_hash of mm_data => num_encoder_embeds of the mm_data
         self.freeable: OrderedDict[str, int] = OrderedDict()
@@ -83,6 +85,7 @@ class EncoderCacheManager:
         Called when model weights are updated to invalidate stale embeddings.
         """
         self.cached.clear()
+        self.num_embeds_by_hash.clear()
         self.freeable.clear()
         self.freed.clear()
         self.num_free_slots = self.cache_size
@@ -115,6 +118,12 @@ class EncoderCacheManager:
 
         self.cached[mm_hash].add(request.request_id)
         return True
+
+    def get_cached_num_encoder_embeds(
+        self, request: Request, input_id: int
+    ) -> int | None:
+        """Return the encoder-embedding count stored for a cached input."""
+        return self.num_embeds_by_hash.get(request.mm_features[input_id].identifier)
 
     def can_allocate(
         self,
@@ -173,6 +182,7 @@ class EncoderCacheManager:
         while num_embeds > self.num_free_slots:
             mm_hash, num_free_embeds = self.freeable.popitem(last=False)
             del self.cached[mm_hash]
+            del self.num_embeds_by_hash[mm_hash]
             self.freed.append(mm_hash)
             self.num_free_slots += num_free_embeds
         return True
@@ -190,10 +200,10 @@ class EncoderCacheManager:
 
         mm_hash = request.mm_features[input_id].identifier
         request_id = request.request_id
+        num_encoder_embeds = request.get_num_encoder_embeds(input_id)
         if mm_hash not in self.cached:
             self.cached[mm_hash] = set()
-
-        num_encoder_embeds = request.get_num_encoder_embeds(input_id)
+            self.num_embeds_by_hash[mm_hash] = num_encoder_embeds
 
         # NOTE: Encoder cache should always have enough space for encoder inputs
         # that are scheduled since eviction takes place at can_allocate().
@@ -269,7 +279,7 @@ class EncoderCacheManager:
             return
         self.cached[mm_hash].discard(req_id)
         if not self.cached[mm_hash]:
-            num_encoder_embeds = request.get_num_encoder_embeds(input_id)
+            num_encoder_embeds = self.num_embeds_by_hash[mm_hash]
             self.freeable[mm_hash] = num_encoder_embeds
             self.num_freeable_slots += num_encoder_embeds
 
@@ -295,7 +305,9 @@ class EncoderCacheManager:
             encoder outputs can be removed from their caches. The internal
             list is cleared after this call.
         """
-        freed = self.freed
+        # An entry evicted early in the scheduling pass can be allocated again
+        # later in the same pass. Keep its worker-side tensor in that case.
+        freed = [mm_hash for mm_hash in self.freed if mm_hash not in self.cached]
         self.freed = []
         return freed
 

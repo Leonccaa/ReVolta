@@ -30,6 +30,8 @@ class AsyncScheduler(Scheduler):
 
     def _update_after_schedule(self, scheduler_output: SchedulerOutput) -> None:
         super()._update_after_schedule(scheduler_output)
+        if self.is_encoder_only:
+            return
         spec_decode_tokens = scheduler_output.scheduled_spec_decode_tokens
         # With DP, the worker skips drafting only if every rank agrees.
         if (

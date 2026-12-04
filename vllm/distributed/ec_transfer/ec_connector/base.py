@@ -20,10 +20,13 @@ The class provides the following primitives:
 
         get_finished() - called with ids of finished requests, returns
             ids of requests that have completed async sending/recving.
+        build_connector_worker_meta() - builds metadata to be sent
+            back to the scheduler-side connector
 """
 
 import enum
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -54,6 +57,27 @@ class ECConnectorMetadata(ABC):  # noqa: B024
     """
 
     pass
+
+
+class ECConnectorWorkerMetadata(ABC):
+    """
+    Abstract Metadata used to communicate back
+    Worker ECConnector -> Scheduler ECConnector.
+
+    Each worker can output its own metadata.
+    For a single engine step, all metadata objects returned by workers
+    will be aggregated using the `aggregate` method below, before
+    being passed to the Scheduler ECConnector.
+    """
+
+    @abstractmethod
+    def aggregate(
+        self, other: "ECConnectorWorkerMetadata"
+    ) -> "ECConnectorWorkerMetadata":
+        """
+        Aggregate metadata with another `ECConnectorWorkerMetadata` object.
+        """
+        pass
 
 
 class ECConnectorBase(ABC):
@@ -136,6 +160,12 @@ class ECConnectorBase(ABC):
         # TODO: Implement this later for P2P feature
         return
 
+    def start_save_caches(
+        self, encoder_cache: dict[str, torch.Tensor], **kwargs: Any
+    ) -> None:
+        """Prepare outbound saves from tensors already in the runner cache."""
+        return
+
     @abstractmethod
     def start_load_caches(
         self, encoder_cache: dict[str, torch.Tensor], **kwargs
@@ -190,6 +220,16 @@ class ECConnectorBase(ABC):
         """
         return None, None
 
+    def build_connector_worker_meta(self) -> ECConnectorWorkerMetadata | None:
+        """
+        Build the ECConnector worker metadata for this engine step.
+
+        Returns:
+            ECConnectorWorkerMetadata: the worker metadata.
+            None if no worker metadata is available.
+        """
+        return None
+
     # ==============================
     # Scheduler-side methods
     # ==============================
@@ -210,6 +250,42 @@ class ECConnectorBase(ABC):
             the media
         """
         pass
+
+    def bind_encoder_cache_query(
+        self, query: Callable[["Request", int], int | None]
+    ) -> None:
+        """Provide a read-only query for each input's cached embedding count."""
+        return
+
+    def ensure_cache_available(
+        self, request: "Request", num_computed_tokens: int
+    ) -> bool:
+        """
+        Ensure encoder cache items are available for the given request.
+        May initiate asynchronous transfers for items not yet local.
+
+        Args:
+            request: the request whose multimodal features to check.
+            num_computed_tokens: tokens already covered by cached KV blocks.
+
+        Returns:
+            True if all items are ready or no transfer is needed.
+            False if any items are still in transit (request should be deferred).
+        """
+        return True
+
+    def take_unavailable_requests(self) -> set[str]:
+        """Request IDs whose encoder inputs the connector can no longer obtain.
+
+        The scheduler fails these requests.
+        """
+        return set()
+
+    def requires_encoder_cache_readmission(
+        self, request: "Request", input_id: int
+    ) -> bool:
+        """Whether an evicted runner hit needs another admission check."""
+        return False
 
     @abstractmethod
     def update_state_after_alloc(self, request: "Request", index: int):
@@ -258,3 +334,19 @@ class ECConnectorBase(ABC):
             get_finished().
         """
         return False, None
+
+    def has_pending_push_work(self) -> bool:
+        """Return True if the connector has push-mode work that requires
+        the engine main loop to keep stepping (e.g. for EPD,
+        Producer has push work when Xfer is in progress - Consumer
+        is reading it).
+        This mirrors exactly the KV Connector's has_pending_push_work().
+
+        Connectors that don't implement push-based EC transfer should
+        leave this as False.
+        """
+        return False
+
+    def needs_idle_poll(self) -> bool:
+        """Whether an idle, serving engine needs to poll for new EC work."""
+        return False

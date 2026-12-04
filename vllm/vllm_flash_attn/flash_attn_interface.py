@@ -82,6 +82,33 @@ def ensure_fa2_library_loaded() -> None:
         load_fa2_library(torch.device("cuda", torch.accelerator.current_device_index()))
 
 
+# Operator that only the SM70 FA2 fork registers. A build whose FA2 library
+# came from the SM70 fork carries sm_70 machine code only; the upstream tree
+# (built when the arch list includes 8.0+) and the sm75 library do not have it.
+_FA2_SM70_FORK_OP = "sm70_d256_splitd_n32_dense_fwd"
+
+
+def fa2_unusable_for_vit() -> bool:
+    """Whether FA2 is a poor choice for ViT attention on the current device.
+
+    True when no FA2 library is installed for this GPU, or when the library
+    is the SM70-only fork.
+    """
+    if not _is_fa2_supported()[0]:
+        return True
+    from vllm.platforms import current_platform
+
+    capability = current_platform.get_device_capability(
+        torch.accelerator.current_device_index()
+    )
+    assert capability is not None  # _is_fa2_supported() found it
+    if (capability.major, capability.minor) == _FA2_TURING_CAPABILITY:
+        # The Turing library is its own build, never the SM70 fork.
+        return False
+    ensure_fa2_library_loaded()
+    return hasattr(torch.ops._vllm_fa2_C, _FA2_SM70_FORK_OP)
+
+
 try:
     from . import _vllm_fa3_C  # type: ignore[attr-defined]  # noqa: F401
 

@@ -50,10 +50,11 @@ class Qwen4ReasoningParser(Qwen3ReasoningParser):
         model_output: str,
         token_ids: Sequence[int],
         request: ChatCompletionRequest | ResponsesRequest,
+        prompt_token_ids: Sequence[int] | None = None,
     ) -> tuple[str | None, str | None]:
         self._spaced_stream = getattr(request, "spaces_between_special_tokens", True)
         return super().extract_reasoning_with_token_ids(
-            model_output, token_ids, request
+            model_output, token_ids, request, prompt_token_ids
         )
 
     def _boundary_offsets(

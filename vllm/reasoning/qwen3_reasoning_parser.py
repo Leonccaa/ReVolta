@@ -147,22 +147,19 @@ class Qwen3ReasoningParser(BaseThinkingReasoningParser):
 
     def extract_content_ids(self, input_ids: list[int]) -> list[int]:
         """
-        Extract content token ids from the input_ids.
+        Extract content token ids from the input_ids: after the end token, or
+        from the <tool_call> that ended reasoning implicitly, whichever comes
+        first, as Qwen3ReasoningBoundary splits the text.
         """
-        result = super().extract_content_ids(input_ids)
-        if result:
-            return result
-        # Fall back: content starts at the first <tool_call>, which ends
-        # reasoning implicitly; later calls in the same delta are content too.
-        if (
-            self._tool_call_token_id is not None
-            and self._tool_call_token_id in input_ids
-        ):
-            tool_call_index = input_ids.index(self._tool_call_token_id)
-            if not self._tool_opener_in_content:
-                tool_call_index += 1
-            return input_ids[tool_call_index:]
-        return []
+        tool_call_token_id = self._tool_call_token_id
+        if tool_call_token_id is not None and tool_call_token_id in input_ids:
+            tool_call_index = input_ids.index(tool_call_token_id)
+            if self.end_token_id not in input_ids[:tool_call_index]:
+                # Later calls and a </think> inside an argument are content.
+                if not self._tool_opener_in_content:
+                    tool_call_index += 1
+                return input_ids[tool_call_index:]
+        return super().extract_content_ids(input_ids)
 
     def extract_reasoning(
         self, model_output: str, request: "ChatCompletionRequest | ResponsesRequest"
@@ -296,11 +293,16 @@ class Qwen3ReasoningParser(BaseThinkingReasoningParser):
         model_output: str,
         token_ids: Sequence[int],
         request: "ChatCompletionRequest | ResponsesRequest",
+        prompt_token_ids: Sequence[int] | None = None,
     ) -> tuple[str | None, str | None]:
-        if not self.thinking_enabled:
+        if not self.thinking_enabled or (
+            prompt_token_ids is not None and self.is_reasoning_end(prompt_token_ids)
+        ):
             # The chat template already closed reasoning in the prompt, and
             # streaming routes every delta to content. A literal </think> in
-            # the answer must not split it here either.
+            # the answer must not split it here either. The template may
+            # close it on a switch this parser does not read (Qwen4:
+            # reasoning_effort="off"), so the prompt decides when it is known.
             return None, model_output
         boundary = self._new_boundary(not _json_constrained(request))
         self._observe_boundary(boundary, token_ids, 0, model_output)

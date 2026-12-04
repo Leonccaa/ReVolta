@@ -282,6 +282,7 @@ class OpenAIServingChatBatch(OpenAIServingChat):
                             output.text,
                             output.token_ids,
                             request=request,  # type: ignore[arg-type]
+                            prompt_token_ids=final_res.prompt_token_ids,
                         )
                     )
                     if not getattr(request, "include_reasoning", True):

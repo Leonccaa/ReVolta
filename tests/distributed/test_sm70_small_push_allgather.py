@@ -117,3 +117,31 @@ def test_local_top1_pair_admission_is_sm70_fp16(monkeypatch):
     # CPU tensors never take the segmented SM70 top-1 route.
     pair = proc._get_local_top1_pair(head, torch.zeros(4, 4, dtype=torch.float16), None)
     assert pair.shape == (4, 2) and seen == [4]
+
+
+def test_local_top1_pair_keeps_fp32_logits_off_the_fp16_kernel(monkeypatch):
+    from vllm.model_executor.layers import logits_processor as lp
+
+    def native(*_):
+        raise AssertionError("the segmented kernel reads FP16 logits only")
+
+    monkeypatch.setattr(
+        torch.ops,
+        "_C",
+        SimpleNamespace(qwen38_mtp_local_top1_sm70_out=native),
+        raising=False,
+    )
+    monkeypatch.setattr(lp.current_platform, "is_device_capability", lambda _: True)
+    # DFlash2 fp32_logits: FP16 hidden states and weights, FP32 projection.
+    logits = torch.tensor([[0.0, 3.0, 1.0, 9.0], [2.0, -1.0, 0.5, 9.0]])
+    head = SimpleNamespace(
+        weight=torch.zeros(4, 4, dtype=torch.float16),
+        maybe_get_sm70_lm_head_top1=lambda x, b: None,
+        quant_method=SimpleNamespace(apply=lambda head, x, bias=None: logits.clone()),
+        shard_indices=SimpleNamespace(
+            num_org_vocab_padding=1, org_vocab_start_index=100, num_org_elements=3
+        ),
+    )
+    hidden = SimpleNamespace(shape=(2, 4), dtype=torch.float16, is_cuda=True)
+    pair = lp.LogitsProcessor(4)._get_local_top1_pair(head, hidden, None)
+    assert pair.tolist() == [[3.0, 101.0], [2.0, 100.0]]

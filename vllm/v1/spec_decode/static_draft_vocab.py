@@ -68,7 +68,8 @@ def resolve_mtp_draft_vocab_config(
 ) -> MTPDraftVocabConfig:
     """Resolve explicit controls or the model-specific default MTP vocabulary."""
     config = MTPDraftVocabConfig(
-        ranking_path=envs.VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING,
+        # An empty value turns the ranking off, as for an unset variable.
+        ranking_path=envs.VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING or None,
         shortlist_size=envs.VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_SIZE,
         dynamic_tail_size=envs.VLLM_SM70_MTP_DYNAMIC_DRAFT_VOCAB_TAIL_SIZE,
         full_refresh_interval=(

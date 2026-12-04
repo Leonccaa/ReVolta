@@ -396,15 +396,22 @@ class LogitsProcessor(PluggableLayer):
                     lm_head, hidden_states, bias=embedding_bias
                 )
                 shard = lm_head.shard_indices
-                valid = shard.num_org_elements
-                pairs = logits.new_empty((rows, 2), dtype=torch.float32)
-                partial = logits.new_empty(
-                    (rows, (valid + 511) // 512, 2), dtype=torch.float32
-                )
-                torch.ops._C.qwen38_mtp_local_top1_sm70_out(
-                    pairs, partial, logits, valid, shard.org_vocab_start_index
-                )
-                return pairs
+                if logits.dtype == torch.float16:
+                    valid = shard.num_org_elements
+                    pairs = logits.new_empty((rows, 2), dtype=torch.float32)
+                    partial = logits.new_empty(
+                        (rows, (valid + 511) // 512, 2), dtype=torch.float32
+                    )
+                    torch.ops._C.qwen38_mtp_local_top1_sm70_out(
+                        pairs, partial, logits, valid, shard.org_vocab_start_index
+                    )
+                    return pairs
+                # An FP32 projection (DFlash2 fp32_logits) keeps its precision:
+                # the segmented kernel reads FP16 logits only.
+                if shard.num_org_vocab_padding > 0:
+                    logits[..., -shard.num_org_vocab_padding :] = -float("inf")
+                values, indices = logits.max(dim=-1)
+                local_top1 = (values, indices + shard.org_vocab_start_index)
         if local_top1 is None:
             local_top1 = self.get_local_top1(lm_head, hidden_states, embedding_bias)
         values, indices = local_top1

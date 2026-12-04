@@ -10,6 +10,7 @@ from torch.nn import functional as F
 
 import vllm.envs as envs
 from vllm import _custom_ops as ops
+from vllm.config.kernel import KernelConfig
 from vllm.distributed import parallel_state
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.models.qwen4_exp.nvidia import sm70_fp16_gemv as gemv
@@ -60,6 +61,7 @@ def config():
         ),
         parallel_config=SimpleNamespace(tensor_parallel_size=4, use_ubatching=False),
         speculative_config=None,
+        kernel_config=KernelConfig(),
     )
 
 

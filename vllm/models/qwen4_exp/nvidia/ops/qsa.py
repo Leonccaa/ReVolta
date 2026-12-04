@@ -2878,8 +2878,8 @@ def _use_sm70_qsa_xqa_page4(
         _SM70_QSA_XQA_PAGE4
         and current_platform.is_device_capability(70)
         and (
-            # H4 decode and verification, independent of the H6 prefill tuning.
-            1 <= q.shape[0] <= 16
+            # H4 decode and verification, and prefill from the H6 row threshold.
+            (q.shape[0] <= 16 or q.shape[0] >= _SM70_QSA_XQA_PAGE4_MIN_ROWS)
             if q.shape[1] == 4
             else (
                 q.shape[0] >= _SM70_QSA_XQA_PAGE4_MIN_ROWS

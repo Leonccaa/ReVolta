@@ -99,8 +99,9 @@ void select_and_plan_e256_k8(torch::Tensor weights, torch::Tensor perm,
         weights.data_ptr<float>(), perm.data_ptr<int>(), gids.data_ptr<int>(),
         goff.data_ptr<int>(), m);
   } else {
+    const int threads = m <= 16 ? 512 : 1024;
     vllm::sm70_router::select_and_plan_e256_k8_batch_kernel<<<
-        1, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+        1, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
         reinterpret_cast<const half*>(logits.data_ptr()),
         weights.data_ptr<float>(), perm.data_ptr<int>(), gids.data_ptr<int>(),
         goff.data_ptr<int>(), m);
@@ -192,13 +193,20 @@ void select_and_plan_e256_k8_dense(torch::Tensor weights, torch::Tensor offsets,
                                    torch::Tensor logits) {
   const c10::cuda::CUDAGuard guard(logits.device());
   const int rows = logits.size(0);
-  const auto kernel =
-      rows <= 16 ? vllm::sm70_router::select_and_plan_e256_k8_dense_kernel<16>
-                 : vllm::sm70_router::select_and_plan_e256_k8_dense_kernel<64>;
-  kernel<<<1, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
-      reinterpret_cast<const half*>(logits.data_ptr<at::Half>()),
-      weights.data_ptr<float>(), offsets.data_ptr<int>(),
-      input_rows.data_ptr<int>(), inverse.data_ptr<int>(), rows);
+  const auto* logits_ptr =
+      reinterpret_cast<const half*>(logits.data_ptr<at::Half>());
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  if (rows <= 16) {
+    vllm::sm70_router::select_and_plan_e256_k8_dense_kernel<16, 256>
+        <<<1, 256, 0, stream>>>(
+            logits_ptr, weights.data_ptr<float>(), offsets.data_ptr<int>(),
+            input_rows.data_ptr<int>(), inverse.data_ptr<int>(), rows);
+  } else {
+    vllm::sm70_router::select_and_plan_e256_k8_dense_kernel<64, 1024>
+        <<<1, 1024, 0, stream>>>(
+            logits_ptr, weights.data_ptr<float>(), offsets.data_ptr<int>(),
+            input_rows.data_ptr<int>(), inverse.data_ptr<int>(), rows);
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 }  // namespace

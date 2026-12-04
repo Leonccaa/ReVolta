@@ -67,23 +67,25 @@ AWQ_MTP_WIDE_VERIFY_DEFAULTS = {
 # weights and MTP3 on four PCIe V100s the native verifier raised single-request
 # decode from 50.8 to 51.9 verification steps per second. DFlash2 replays
 # states through the same verifier launch (width 8), so it takes it as well.
+# The remaining routes were measured together on four PCIe V100s with NVFP4
+# weights and INT8 KV: single-request decode went from 17.2 to 10.8 ms per
+# verification step with MTP3, and from 21.6 to 13.4 ms with DFlash2 and
+# seven drafts.
 QWEN4_35B_SPEC_DEFAULTS = {
     "VLLM_SM70_QWEN38_HC_PREFER_REPLICATED": "1",
     "VLLM_SM70_MTP_GDN_NATIVE_VERIFY": "1",
-}
-# Measured together on four PCIe V100s with NVFP4 weights, INT8 KV and MTP3:
-# single-request decode went from 17.2 to 10.8 ms per verification step. The
-# draft vocabulary ranking only narrows what the drafter can propose; the
-# target still verifies against the full vocabulary.
-QWEN4_35B_MTP_DEFAULTS = {
-    "VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING": "qwen4_bpe_special",
-    "VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH": "1",
     "VLLM_SM70_QWEN4_HC_ALLREDUCE_COMBINE": "1",
     # The split-K4 GDN input projection: 6 us less per GDN layer for a packed
     # copy of the projection weights, about 364 MiB per rank.
     "VLLM_SM70_QWEN38_GDN_NO_PACK": "0",
 }
-QWEN4_35B_MTP_KERNEL_DEFAULTS = {
+# The draft vocabulary ranking only narrows what the drafter can propose; the
+# target still verifies against the full vocabulary.
+QWEN4_35B_MTP_DEFAULTS = {
+    "VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING": "qwen4_bpe_special",
+    "VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH": "1",
+}
+QWEN4_35B_SPEC_KERNEL_DEFAULTS = {
     "sm70_qsa_device_history": True,
     "sm70_qsa_input_batch": True,
     # Long-chunk HC kernels: with the NVFP4 M64 expert prefill, 4K
@@ -773,8 +775,9 @@ def apply_revolta_skinny_moe_profile(
 ) -> dict[str, Any]:
     """Keep NVFP4 experts on TurboMind, which NVFP4_DEFAULTS tunes.
 
-    Qwen4-35B-A3B MTP is the exception: its block-level Skinny decode needs
-    the option set, and its prompt processing matches TurboMind.
+    Qwen4-35B-A3B with MTP or DFlash2 is the exception: its block-level
+    Skinny decode needs the option set, and its prompt processing matches
+    TurboMind.
     """
     kernel = config.kernel_config
     value = kernel.sm70_skinny_moe
@@ -786,7 +789,7 @@ def apply_revolta_skinny_moe_profile(
         and kernel.moe_backend == "auto"
         and has_nvfp4_weights(config.model_config)
     ):
-        kernel.sm70_skinny_moe = has_qwen4_35b_mtp_profile(config)
+        kernel.sm70_skinny_moe = has_qwen4_35b_spec_profile(config)
         kernel._profile_applied = tuple(
             sorted({*kernel._profile_applied, "sm70_skinny_moe"})
         )
@@ -830,19 +833,19 @@ def apply_revolta_nvlink_kernel_profile(
     return _apply_kernel_defaults(config.kernel_config, defaults)
 
 
-def has_qwen4_35b_mtp_profile(config: "VllmConfig") -> bool:
+def has_qwen4_35b_spec_profile(config: "VllmConfig") -> bool:
     spec = config.speculative_config
     return (
         spec is not None
-        and spec.method == "mtp"
+        and spec.method in ("mtp", "dflash")
         and _has_qwen4_35b_gdn_shape(config.model_config)
     )
 
 
-def apply_revolta_qwen4_35b_mtp_kernel_profile(
+def apply_revolta_qwen4_35b_spec_kernel_profile(
     config: "VllmConfig",
 ) -> dict[str, dict[str, Any]]:
-    return _apply_kernel_defaults(config.kernel_config, QWEN4_35B_MTP_KERNEL_DEFAULTS)
+    return _apply_kernel_defaults(config.kernel_config, QWEN4_35B_SPEC_KERNEL_DEFAULTS)
 
 
 def profile_audit(

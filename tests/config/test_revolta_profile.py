@@ -318,6 +318,9 @@ def test_qwen4_35b_spec_prefers_replicated_batch_hc(profile, config, method, exp
         config(), 4, is_sm70=True, speculative_method=method
     )
     assert os.environ.get(name) == expected
+    for name, value in profile.QWEN4_35B_SPEC_DEFAULTS.items():
+        other = profile.COMMON_DEFAULTS.get(name)
+        assert os.environ.get(name) == (value if expected else other)
 
 
 def test_qwen4_35b_replicated_batch_hc_override_survives(profile, monkeypatch):
@@ -356,7 +359,7 @@ def test_qwen4_35b_mtp_fp8_uses_the_block_level_expert_decode(profile):
         assert os.environ[name] == value
 
 
-def test_qwen4_35b_mtp_nvfp4_takes_the_skinny_experts(profile):
+def test_qwen4_35b_spec_nvfp4_takes_the_skinny_experts(profile):
     from vllm.config.kernel import KernelConfig
 
     def resolve(method):
@@ -369,7 +372,8 @@ def test_qwen4_35b_mtp_nvfp4_takes_the_skinny_experts(profile):
         return row, config.kernel_config.sm70_skinny_moe
 
     assert resolve("mtp") == ({"value": True, "source": "profile"}, True)
-    assert resolve("dflash") == ({"value": False, "source": "profile"}, False)
+    assert resolve("dflash") == ({"value": True, "source": "profile"}, True)
+    assert resolve(None) == ({"value": False, "source": "profile"}, False)
 
     config = SimpleNamespace(
         kernel_config=KernelConfig(),
@@ -407,7 +411,7 @@ def test_qwen4_35b_mtp_decode_route_override_survives(profile, monkeypatch):
     assert os.environ[name] == ""
 
 
-def test_qwen4_35b_mtp_kernel_defaults_keep_explicit_values():
+def test_qwen4_35b_spec_kernel_defaults_keep_explicit_values():
     from vllm import revolta_profile
     from vllm.config.kernel import KernelConfig
 
@@ -418,10 +422,11 @@ def test_qwen4_35b_mtp_kernel_defaults_keep_explicit_values():
             speculative_config=SimpleNamespace(method=method),
         )
 
-    assert not revolta_profile.has_qwen4_35b_mtp_profile(config("dflash"))
+    assert not revolta_profile.has_qwen4_35b_spec_profile(config(None))
+    assert revolta_profile.has_qwen4_35b_spec_profile(config("dflash"))
     resolved = config("mtp", sm70_qsa_input_batch=False)
-    assert revolta_profile.has_qwen4_35b_mtp_profile(resolved)
-    values = revolta_profile.apply_revolta_qwen4_35b_mtp_kernel_profile(resolved)
+    assert revolta_profile.has_qwen4_35b_spec_profile(resolved)
+    values = revolta_profile.apply_revolta_qwen4_35b_spec_kernel_profile(resolved)
     kernel = resolved.kernel_config
     assert kernel.sm70_qsa_device_history and kernel.sm70_hc_down_fixed_order
     assert not kernel.sm70_mtp_bounded_target_head
@@ -429,7 +434,7 @@ def test_qwen4_35b_mtp_kernel_defaults_keep_explicit_values():
     assert values["sm70_qsa_input_batch"] == {"value": False, "source": "explicit"}
     assert values["sm70_qsa_device_history"] == {"value": True, "source": "profile"}
     # A second resolution of the same config keeps both sources.
-    assert revolta_profile.apply_revolta_qwen4_35b_mtp_kernel_profile(resolved) == (
+    assert revolta_profile.apply_revolta_qwen4_35b_spec_kernel_profile(resolved) == (
         values
     )
 

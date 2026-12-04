@@ -270,7 +270,7 @@ def test_mrv2_phase_and_native_dispatch(
         kwargs["lse"].fill_(-torch.inf)
 
     monkeypatch.setattr(qsa_dcp, "qsa_localize_dcp_indices", localize)
-    monkeypatch.setattr(qsa, "_qsa_output_gate", lambda *_: None)
+    monkeypatch.setattr(qsa, "_qsa_output_gate", lambda *_, **__: None)
     monkeypatch.setattr(qsa, "qsa_sparse_paged_attention", fallback)
     monkeypatch.setattr(
         torch.ops.vllm_sm70_qsa_device, "run_paged_dcp", native, raising=False

@@ -1879,6 +1879,162 @@ def test_draft_candidates_use_reranked_lm_head_without_dense_logits(monkeypatch)
     assert torch.equal(actual_values, values.float())
 
 
+@pytest.mark.skipif(
+    os.environ.get("TRITON_INTERPRET") != "1", reason="CPU Triton interpreter required"
+)
+def test_dflash_topk_pack_unpack_interpreter():
+    from vllm.model_executor.layers.sm70_topk_gather import (
+        _pack_f32_stacked,
+        _unpack_f32_stacked,
+    )
+
+    rows, k, tp = 3, 16, 4
+    values = [
+        torch.arange(rows * k).reshape(rows, k).half() - rank for rank in range(tp)
+    ]
+    ids = [torch.arange(rows * k).reshape(rows, k) + rank * 60000 for rank in range(tp)]
+    ids[-1][-1, -1] = 248319
+    wires = []
+    for rank in range(tp):
+        wire = torch.empty((rows, tp * k * 2), dtype=torch.float32)
+        _pack_f32_stacked[(1,)](values[rank], ids[rank], wire, rows, k, tp, rank, 256)
+        wires.append(wire)
+    out_values = torch.empty((rows, tp * k), dtype=torch.float16)
+    out_ids = torch.empty((rows, tp * k), dtype=torch.int64)
+    _unpack_f32_stacked[(1,)](sum(wires), out_values, out_ids, rows * tp * k, True, 256)
+    assert torch.equal(out_values, torch.cat(values, dim=-1))
+    assert torch.equal(out_ids, torch.cat(ids, dim=-1))
+
+
+@pytest.mark.parametrize("rows", [1, 17, 24, 32, 48, 64])
+def test_dflash_topk_custom_ar_wiring(monkeypatch, rows):
+    from vllm.model_executor.layers import sm70_topk_gather as gather
+
+    class CudaTensor(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    class Launch:
+        def __init__(self, fn):
+            self.fn = fn
+
+        def __getitem__(self, grid):
+            return self.fn
+
+    k, tp = 16, 4
+    values = (torch.arange(rows * k).reshape(rows, k) / 8).half()
+    ids = torch.arange(rows * k).reshape(rows, k) % 248320
+    ids[0, 0] = 248319
+    rank_values = [values + rank for rank in range(tp)]
+    rank_ids = [(ids + rank * 60000) % 248320 for rank in range(tp)]
+
+    def pack(vals, tokens, out, nrows, width, nranks, rank, block):
+        wire = out.view(nrows, nranks, width, 2)
+        wire.zero_()
+        wire[:, rank, :, 0] = vals
+        wire[:, rank, :, 1] = tokens
+
+    def unpack(wire, out_values, out_ids, count, half, block):
+        pairs = wire.view(rows, tp * k, 2)
+        out_values.copy_(pairs[..., 0])
+        out_ids.copy_(pairs[..., 1].to(torch.int64))
+
+    def reduce(wire):
+        result = wire.clone()
+        for rank in range(1, tp):
+            peer = torch.empty_like(wire)
+            pack(rank_values[rank], rank_ids[rank], peer, rows, k, tp, rank, 256)
+            result += peer
+        return result
+
+    ca = SimpleNamespace(
+        disabled=False,
+        sm70_pcie_switch=False,
+        should_custom_ar=lambda x: True,
+        custom_all_reduce=reduce,
+    )
+    monkeypatch.setattr(gather, "_pack_f32_stacked", Launch(pack))
+    monkeypatch.setattr(gather, "_unpack_f32_stacked", Launch(unpack))
+    monkeypatch.setattr(gather, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(
+        gather,
+        "get_tp_group",
+        lambda: SimpleNamespace(device_communicator=SimpleNamespace(ca_comm=ca)),
+    )
+    monkeypatch.setattr(
+        gather.current_platform, "is_device_capability", lambda *a, **k: True
+    )
+    result = gather._try_custom_ar_topk_gather(
+        values.as_subclass(CudaTensor), ids, vocab_size=248320, tp_size=tp
+    )
+    assert result is not None
+    torch.testing.assert_close(
+        result[0], torch.cat(rank_values, dim=-1), rtol=0, atol=0
+    )
+    assert torch.equal(result[1], torch.cat(rank_ids, dim=-1))
+    assert (
+        gather._try_custom_ar_topk_gather(
+            values.as_subclass(CudaTensor), ids, vocab_size=2**24, tp_size=tp
+        )
+        is None
+    )
+    ca.disabled = True
+    assert (
+        gather._try_custom_ar_topk_gather(
+            values.as_subclass(CudaTensor), ids, vocab_size=248320, tp_size=tp
+        )
+        is None
+    )
+    ca.disabled = False
+    ca.sm70_pcie_switch = True
+    assert (
+        gather._try_custom_ar_topk_gather(
+            values.as_subclass(CudaTensor), ids, vocab_size=248320, tp_size=tp
+        )
+        is None
+    )
+    ca.sm70_pcie_switch = False
+    ca.should_custom_ar = lambda x: False
+    assert (
+        gather._try_custom_ar_topk_gather(
+            values.as_subclass(CudaTensor), ids, vocab_size=248320, tp_size=tp
+        )
+        is None
+    )
+
+
+def test_dflash_topk_collective_fallback(monkeypatch):
+    values = torch.arange(16, dtype=torch.float16).reshape(1, 16)
+    ids = torch.arange(16, dtype=torch.int64).reshape(1, 16)
+    head = SimpleNamespace(
+        quant_method=UnquantizedEmbeddingMethod(),
+        maybe_get_sm70_dflash2_top20=lambda *args: (values, ids),
+        num_embeddings_padded=248320,
+    )
+    model = SimpleNamespace(
+        lm_head=head,
+        model=SimpleNamespace(candidate_selector=SimpleNamespace(top_k=16)),
+        output_multiplier=1.0,
+        final_logit_softcapping=None,
+    )
+    gather = Mock(side_effect=lambda x, dim: torch.cat([x, x], dim=dim))
+    monkeypatch.setattr(
+        dflash2_model, "get_tensor_model_parallel_world_size", lambda: 2
+    )
+    monkeypatch.setattr(
+        dflash2_model, "_try_custom_ar_topk_gather", lambda *a, **k: None
+    )
+    monkeypatch.setattr(dflash2_model, "tensor_model_parallel_all_gather", gather)
+    actual_ids, actual_values = DFlash2Qwen3ForCausalLM.compute_candidates(
+        model, torch.empty((1, 8))
+    )
+    expected_values, selected = torch.topk(torch.cat([values, values], dim=-1), 16)
+    assert torch.equal(actual_values, expected_values.float())
+    assert torch.equal(actual_ids, torch.cat([ids, ids], dim=-1).gather(-1, selected))
+    assert gather.call_count == 2
+
+
 def test_lm_head_candidate_interface_falls_back_when_rerank_is_disabled(monkeypatch):
     monkeypatch.setattr(envs, "VLLM_SM70_DFLASH2_QPN8_RERANK", False)
     layer = SimpleNamespace()

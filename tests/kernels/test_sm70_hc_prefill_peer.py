@@ -7,9 +7,13 @@ import torch
 
 from vllm._sm70_flashnext_prefill_ops import (
     _hc_prefill_shared_expert,
+    _linear_with_ag_overlap,
     has_sm70_hc_prefill_peer_ops,
 )
-from vllm.models.qwen4_exp.nvidia.sm70_hc_prefill_peer import HcPrefillPeerRuntime
+from vllm.models.qwen4_exp.nvidia.sm70_hc_prefill_peer import (
+    HcPrefillPeerRuntime,
+    hc_prefill_peer_context,
+)
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0),
@@ -138,6 +142,7 @@ def test_hc_prefill_async_ag_loopback():
     owner.ag_sync = [buf.data_ptr() for buf in sync]
     owner.ag_ep = torch.zeros(2, device="cuda", dtype=torch.int32)
     owner._ag_ep_host = 0
+    owner._ag_pending = None
     owner._ag_pull_stream = torch.cuda.Stream(device=x.device, priority=-1)
     owner._ag_mix_event = torch.cuda.Event()
     owner._ag_pull_done_event = torch.cuda.Event()
@@ -148,6 +153,9 @@ def test_hc_prefill_async_ag_loopback():
             sync[rank][p] = 1
 
     gathered = owner.up_gate_mix_h2048_allgather(x, lora, up)
+    weight = (torch.randn((16, width), device="cuda") * 0.02).half()
+    with hc_prefill_peer_context(owner):
+        projected = _linear_with_ag_overlap(gathered, weight)
     gates = torch.nn.functional.linear(lora, up).float().sigmoid().view(rows, 4, width)
     expected = ((gates * x.float().view(rows, 4, width)).sum(1) * 0.25).half()
     for p, chunk in enumerate(gathered.split(rows)):
@@ -155,3 +163,6 @@ def test_hc_prefill_async_ag_loopback():
         torch.testing.assert_close(chunk, reference, atol=1e-3, rtol=2e-3)
         assert sync[p][rank].item() == 1
     assert owner.ag_ep[0].item() == 1
+    torch.testing.assert_close(
+        projected, torch.nn.functional.linear(gathered, weight), atol=1e-3, rtol=2e-3
+    )

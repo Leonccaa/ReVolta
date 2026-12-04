@@ -34,6 +34,82 @@ def has_sm70_hc_prefill_peer_ops() -> bool:
     )
 
 
+def wait_hc_ag_peers_if_needed() -> None:
+    from vllm.models.qwen4_exp.nvidia.sm70_hc_prefill_peer import (
+        get_active_hc_prefill_peer,
+    )
+
+    owner = get_active_hc_prefill_peer()
+    if owner is not None:
+        owner.wait_ag_peers_ready()
+
+
+def _linear_with_ag_overlap(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    from vllm.models.qwen4_exp.nvidia.sm70_hc_prefill_peer import (
+        get_active_hc_prefill_peer,
+    )
+
+    owner = get_active_hc_prefill_peer()
+    if owner is not None:
+        local_rows = owner.ag_local_rows(x)
+        if local_rows is not None:
+            first, last = local_rows
+            out = x.new_empty((x.shape[0], weight.shape[0]))
+            if first < last:
+                torch.mm(x[first:last], weight.T, out=out[first:last])
+            owner.wait_ag_peers_ready()
+            if first > 0:
+                torch.mm(x[:first], weight.T, out=out[:first])
+            if last < x.shape[0]:
+                torch.mm(x[last:], weight.T, out=out[last:])
+            return out
+        owner.wait_ag_peers_ready()
+    return torch.nn.functional.linear(x, weight)
+
+
+def hc_prefill_input_linear(x: torch.Tensor, layer: torch.nn.Module) -> torch.Tensor:
+    """Run the first eligible projection inside its existing opaque boundary."""
+    from vllm.models.qwen4_exp.nvidia.sm70_hc_prefill_peer import (
+        get_active_hc_prefill_peer,
+    )
+
+    owner = get_active_hc_prefill_peer()
+    if owner is not None and owner.ag_local_rows(x) is not None:
+        from vllm.model_executor.layers.linear import (
+            ColumnParallelLinear,
+            ReplicatedLinear,
+            UnquantizedLinearMethod,
+        )
+        from vllm.models.qwen4_exp.nvidia.sm70_fp16_gemv import (
+            Qwen38SM70FP16LinearMethod,
+        )
+
+        if (
+            isinstance(layer, (ColumnParallelLinear, ReplicatedLinear))
+            and not (isinstance(layer, ColumnParallelLinear) and layer.gather_output)
+            and layer.bias is None
+            and type(layer.quant_method)
+            in (UnquantizedLinearMethod, Qwen38SM70FP16LinearMethod)
+            and layer.weight.dtype == x.dtype == torch.float16
+        ):
+            return _linear_with_ag_overlap(x, layer.weight)
+    wait_hc_ag_peers_if_needed()
+    output, _ = layer(x)
+    return output
+
+
+def _clone_after_hc_ag(x: torch.Tensor) -> torch.Tensor:
+    wait_hc_ag_peers_if_needed()
+    return x.clone()
+
+
+direct_register_custom_op(
+    op_name="sm70_clone_after_hc_ag",
+    op_func=_clone_after_hc_ag,
+    fake_impl=torch.empty_like,
+)
+
+
 def _hc_prefill_output_projection(
     x: torch.Tensor, weight: torch.Tensor
 ) -> torch.Tensor:
@@ -112,7 +188,7 @@ def _hc_prefill_shared_expert(
     )
 
     rows = x.shape[0]
-    raw = torch.nn.functional.linear(x, packed_weight)
+    raw = _linear_with_ag_overlap(x, packed_weight)
     act = x.new_empty((rows, down_weight.shape[1]))
     gate_logits = x.new_empty((rows, 1))
     native = torch.ops.vllm_sm70_fn_prefill

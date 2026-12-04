@@ -40,7 +40,9 @@ def test_gate_is_local_when_shared_expert_can_run_after_routed(monkeypatch, rows
     x = torch.ones((rows, 2), dtype=torch.float16)
     packed = torch.ones((10, 2), dtype=torch.float16)
     down = torch.ones((2, 1), dtype=torch.float16)
-    owner = SimpleNamespace(can_prestage_rows=lambda _: True)
+    owner = peer.HcPrefillPeerRuntime.__new__(peer.HcPrefillPeerRuntime)
+    owner._ag_pending = None
+    monkeypatch.setattr(owner, "can_prestage_rows", lambda _: True)
 
     def split(act, logits, raw):
         act.copy_(torch.nn.functional.silu(raw[:, :1]) * raw[:, 1:2])

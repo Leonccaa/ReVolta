@@ -635,7 +635,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
                     if hc_sp and attn_hc._sm70_hc_prefill_gathers
                     else block_input
                 )
-                aux_hidden_states.append(local.clone())
+                local_copy = (
+                    torch.ops.vllm.sm70_clone_after_hc_ag(local)
+                    if peer_prefill and attn_hc._sm70_hc_prefill_gathers
+                    else local.clone()
+                )
+                aux_hidden_states.append(local_copy)
             else:
                 aux_hidden_states.append(hc_stream_mean(hidden_states, self.hc_count))
 
@@ -679,6 +684,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 assert attn_buffer is not None
                 attn_out = attn_buffer
         elif self.layer_type == "full_attention":
+            if (
+                peer_prefill
+                and attn_hc._sm70_hc_prefill_gathers
+                and not isinstance(self.self_attn, Qwen4ExpQSAAttention)
+            ):
+                block_input = torch.ops.vllm.sm70_clone_after_hc_ag(block_input)
             attn_out = self.self_attn(
                 hidden_states=block_input,
                 positions=positions,
@@ -719,6 +730,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
             # sees both dependencies and skips adding shared again.
             mlp_out = HCTensorParallelPartial(routed, shared)
         else:
+            if (
+                peer_prefill
+                and mlp_hc._sm70_hc_prefill_gathers
+                and not isinstance(self.mlp, Qwen4ExpSparseMoeBlock)
+            ):
+                block_input = torch.ops.vllm.sm70_clone_after_hc_ag(block_input)
             mlp_out = self._forward_mlp(
                 block_input,
                 defer_tp_reduce=hc_sp or self._sm70_hc_ll or hc_ar,

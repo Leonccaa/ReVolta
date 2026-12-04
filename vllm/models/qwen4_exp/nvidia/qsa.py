@@ -14,7 +14,10 @@ import torch
 from torch import nn
 
 from vllm import envs
-from vllm._sm70_flashnext_prefill_ops import has_sm70_flashnext_prefill_ops
+from vllm._sm70_flashnext_prefill_ops import (
+    has_sm70_flashnext_prefill_ops,
+    hc_prefill_input_linear,
+)
 from vllm.compilation.sm70_decode_graph import is_sm70_decode_graph_compiling
 from vllm.config import CacheConfig, ModelConfig, VllmConfig
 from vllm.config.cache import CacheDType
@@ -116,6 +119,7 @@ from .ops.qsa_paged_fp16_h12 import (
 from .ops.qsa_pre_indexer import QSAMainPrepare, qsa_prepare_main
 from .ops.qsa_request_segments import warmup_build_segments
 from .ops.sm70_dcp2 import get_sm70_dcp2_for_batch
+from .sm70_hc_prefill_peer import hc_prefill_peer_active
 
 if TYPE_CHECKING:
     from .host_kv.history import HostHistoryLayer
@@ -1883,7 +1887,13 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         packed_qkv = getattr(self.qkv_proj, "_sm70_qsa_input_packed", None)
         packed_index = getattr(index_proj, "_sm70_qsa_input_packed", None)
         decode_graph = is_sm70_decode_graph_compiling()
-        if packed_qkv is not None and packed_index is not None and decode_graph:
+        if hc_prefill_peer_active():
+            qkv = torch.ops.vllm.qwen4_exp_qsa_prefill_qkv(
+                hidden_states,
+                _encode_layer_name(self.layer_name),
+                self.qkv_proj.output_size_per_partition,
+            )
+        elif packed_qkv is not None and packed_index is not None and decode_graph:
             qkv, indexer_input = torch.ops.vllm.qwen38_sm70_fp16_qsa_input(
                 hidden_states,
                 self.qkv_proj.weight,
@@ -1966,6 +1976,26 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         if output is not None:
             output.copy_(projected_output)
         return projected_output
+
+
+def qwen4_exp_qsa_prefill_qkv(
+    hidden_states: torch.Tensor, layer_name: LayerNameType, output_size: int
+) -> torch.Tensor:
+    layer = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
+    return hc_prefill_input_linear(hidden_states, layer.qkv_proj)
+
+
+def qwen4_exp_qsa_prefill_qkv_fake(
+    hidden_states: torch.Tensor, layer_name: LayerNameType, output_size: int
+) -> torch.Tensor:
+    return hidden_states.new_empty((hidden_states.shape[0], output_size))
+
+
+direct_register_custom_op(
+    op_name="qwen4_exp_qsa_prefill_qkv",
+    op_func=qwen4_exp_qsa_prefill_qkv,
+    fake_impl=qwen4_exp_qsa_prefill_qkv_fake,
+)
 
 
 def qwen4_exp_qsa_with_output(

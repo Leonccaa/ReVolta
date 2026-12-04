@@ -10,6 +10,7 @@ import torch
 from torch import nn
 
 import vllm.envs as envs
+from vllm._sm70_flashnext_prefill_ops import hc_prefill_input_linear
 from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm
@@ -279,7 +280,7 @@ class QSAIndexer(nn.Module):
         ):
             projected_qk = hidden_states
         else:
-            projected_qk, _ = self.index_qk_proj(hidden_states)
+            projected_qk = hc_prefill_input_linear(hidden_states, self.index_qk_proj)
         projected_q, raw_keys = projected_qk.split(
             (
                 self.index_n_heads * self.index_head_dim,

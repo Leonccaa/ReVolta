@@ -1092,6 +1092,8 @@ def _sm70_gdn_graph_buffer_copy(
         }
     else:
         _SM70_GDN_GRAPH_META[key].update(tensor_meta)
+    if label == "gdn_hidden_states":
+        flashnext_prefill_ops.wait_hc_ag_peers_if_needed()
     buffer.copy_(tensor)
 
 
@@ -1329,6 +1331,8 @@ def _sm70_gdn_projection_dump_impl(
     label: str,
     layer_name: LayerNameType,
 ) -> torch.Tensor:
+    if label.startswith("gdn_hidden_states"):
+        flashnext_prefill_ops.wait_hc_ag_peers_if_needed()
     _sm70_gdn_graph_buffer_copy(label, layer_name, tensor, "proj")
     if torch.cuda.is_current_stream_capturing():
         return tensor.clone()
@@ -4577,6 +4581,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             layer_name,
             hidden_states,
         )
+        from vllm.models.qwen4_exp.nvidia.sm70_hc_prefill_peer import (
+            hc_prefill_peer_active,
+        )
+
+        peer_prefill = hc_prefill_peer_active()
         use_qwen38_fused_input = bool(
             getattr(self, "sm70_qwen38_fp16_fused_input", False)
             # A LoRA wrapper owns additional projection work. Only bypass plain
@@ -4584,6 +4593,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and isinstance(self.in_proj_qkvz, LinearBase)
             and isinstance(self.in_proj_ba, LinearBase)
             and use_sm70_decode_graph_semantics()
+            and not peer_prefill
             and not _sm70_gdn_projection_dump_requested(layer_name)
         )
         if use_qwen38_fused_input:
@@ -4599,8 +4609,18 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
             z = z.reshape(z.size(0), -1, self.head_v_dim)
         else:
-            mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
-            ba, _ = self.in_proj_ba(hidden_states)
+            if peer_prefill:
+                mixed_qkvz, ba = torch.ops.vllm.qwen_gdn_hc_prefill_input(
+                    hidden_states,
+                    layer_name,
+                    (2 * self.key_dim + 2 * self.value_dim) // self.tp_size,
+                    2
+                    * self.num_v_heads
+                    // (1 if self.disable_tp_for_ba_proj else self.tp_size),
+                )
+            else:
+                mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+                ba, _ = self.in_proj_ba(hidden_states)
             mixed_qkvz = _sm70_dump_gdn_projection_tensor(
                 "in_proj_qkvz", layer_name, mixed_qkvz
             )
@@ -8571,6 +8591,39 @@ def _sm70_gdn_qpn8_ba_split_eligible(
     )
 
 
+def qwen_gdn_hc_prefill_input(
+    hidden_states: torch.Tensor,
+    layer_name: LayerNameType,
+    qkvz_size: int,
+    ba_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    layer = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
+    qkvz = flashnext_prefill_ops.hc_prefill_input_linear(
+        hidden_states, layer.in_proj_qkvz
+    )
+    ba, _ = layer.in_proj_ba(hidden_states)
+    return qkvz, ba
+
+
+def qwen_gdn_hc_prefill_input_fake(
+    hidden_states: torch.Tensor,
+    layer_name: LayerNameType,
+    qkvz_size: int,
+    ba_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    rows = hidden_states.shape[0]
+    return hidden_states.new_empty((rows, qkvz_size)), hidden_states.new_empty(
+        (rows, ba_size)
+    )
+
+
+direct_register_custom_op(
+    op_name="qwen_gdn_hc_prefill_input",
+    op_func=qwen_gdn_hc_prefill_input,
+    fake_impl=qwen_gdn_hc_prefill_input_fake,
+)
+
+
 def qwen_gdn_input_projection_core(
     hidden_states: torch.Tensor,
     z_out: torch.Tensor,
@@ -8615,7 +8668,9 @@ def qwen_gdn_input_projection_core(
         )
         z = z_out
     else:
-        mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+        mixed_qkvz = flashnext_prefill_ops.hc_prefill_input_linear(
+            hidden_states, self.in_proj_qkvz
+        )
         ba, _ = self.in_proj_ba(hidden_states)
         mixed_qkvz = _sm70_dump_gdn_projection_tensor(
             "input_core_in_proj_qkvz",
@@ -8748,7 +8803,9 @@ def qwen_gdn_input_projection(
         )
         return
 
-    mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+    mixed_qkvz = flashnext_prefill_ops.hc_prefill_input_linear(
+        hidden_states, self.in_proj_qkvz
+    )
     assert self.in_proj_ba is not None
     ba, _ = self.in_proj_ba(hidden_states)
 

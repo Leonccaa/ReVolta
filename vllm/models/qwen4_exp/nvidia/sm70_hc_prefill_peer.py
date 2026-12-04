@@ -44,6 +44,7 @@ class HcPrefillPeerRuntime:
         self.ag_bank_bytes = self.rs_bank_bytes
         self._rs_ep_host = 0
         self._ag_ep_host = 0
+        self._ag_pending: tuple[int, int] | None = None
         self._rs_prestaged: tuple[int, int, bool, int, bool] | None = None
 
         ag_offset = 2 * self.rs_bank_bytes
@@ -187,6 +188,7 @@ class HcPrefillPeerRuntime:
     def up_gate_mix_h2048_allgather(
         self, x: torch.Tensor, lora: torch.Tensor, up_weight: torch.Tensor
     ) -> torch.Tensor:
+        self.wait_ag_peers_ready()
         native = torch.ops.vllm_sm70_fn_prefill
         local_rows = x.shape[0]
         out_rows = _TP_SIZE * local_rows
@@ -214,9 +216,7 @@ class HcPrefillPeerRuntime:
                         18,
                     )
                     self._ag_pull_done_event.record(self._ag_pull_stream)
-                # Consumers receive a complete view. The overlap path moves
-                # this dependency to their first read of the remote rows.
-                main_stream.wait_event(self._ag_pull_done_event)
+                self._ag_pending = (ptr, local_rows)
             else:
                 native.hc_p2p_up_gate_mix_h2048_peers_pull(
                     x, lora, up_weight, out_rows, *args
@@ -226,6 +226,22 @@ class HcPrefillPeerRuntime:
             )
         self._ag_ep_host += 1
         return output
+
+    def wait_ag_peers_ready(self) -> None:
+        if self._ag_pending is not None:
+            torch.cuda.current_stream(self.device).wait_event(self._ag_pull_done_event)
+            self._ag_pending = None
+
+    def ag_local_rows(self, x: torch.Tensor) -> tuple[int, int] | None:
+        if self._ag_pending is None or x.ndim != 2 or not x.is_contiguous():
+            return None
+        ptr, local_rows = self._ag_pending
+        if x.device != self.device or x.data_ptr() != ptr:
+            return None
+        rows = x.shape[0]
+        return min(rows, self.rank * local_rows), min(
+            rows, (self.rank + 1) * local_rows
+        )
 
     def close(self) -> None:
         from vllm.distributed.device_communicators.custom_all_reduce import (
@@ -327,7 +343,7 @@ def _project_allgather(
         lora = x.new_empty((rows, 256))
         injection = x.new_empty((rows, _TP_SIZE))
         native.hc_split_silu_h256(lora, injection, projected)
-    owner = get_tp_hc_prefill_peer()
+    owner = get_active_hc_prefill_peer()
     if (
         owner is not None
         and 0 < rows <= owner.padded_max_rows

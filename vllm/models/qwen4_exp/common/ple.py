@@ -615,9 +615,9 @@ def check_ple_host_share(
         return
     reserve = ple_host_reserve_bytes(total)
     if budget is None and config is not None:
-        from ..nvidia.ple_layer import full_fp8_ple_bytes_per_rank
+        from ..nvidia.ple_layer import full_ple_bytes_per_rank
 
-        full_table = full_fp8_ple_bytes_per_rank(config) * ranks_sharing_host
+        full_table = full_ple_bytes_per_rank(config) * ranks_sharing_host
         required = full_table + reserve
         if full_table and available < required:
             # A warm restart can reclaim inactive file pages before pinning PLE.
@@ -628,7 +628,7 @@ def check_ple_host_share(
                 headroom, headroom_source = available, source
             if headroom < required:
                 raise RuntimeError(
-                    "Automatic Qwen4Exp FP8 PLE placement needs "
+                    "Automatic Qwen4Exp PLE placement needs "
                     f"{format_gib(required)} GiB of host memory including reserve; "
                     f"{format_gib(headroom)} GiB available ({headroom_source}). "
                     "Free host memory or set a smaller VLLM_QWEN4EXP_PLE_HOST_GIB "

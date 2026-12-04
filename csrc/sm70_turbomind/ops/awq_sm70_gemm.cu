@@ -10818,26 +10818,28 @@ void nvfp4_moe_indexed_dense_stage_sm70_out_impl(
     torch::Tensor expert_offsets, torch::Tensor dense_expert_ids,
     torch::Tensor ptrs_w, torch::Tensor ptrs_s, int64_t num_experts, int64_t k,
     int64_t n, int64_t group_size, bool fused_swiglu) {
-  constexpr int kQwen38TopK = 10;
   const char* split_w13_raw =
       std::getenv("VLLM_SM70_NVFP4_QWEN38_MOE_FAST_PREFILL");
   const bool split_w13_candidate =
       (!split_w13_raw || std::atoi(split_w13_raw) != 0) && fused_swiglu &&
       (n == 256 || n == 64);
-  TORCH_CHECK(input.dim() == 2 && input.size(0) > 0 && input.size(1) == 2560 &&
+  const bool qwen38_w13 =
+      num_experts == 512 && k == 2560 && (n == 320 || split_w13_candidate);
+  const bool qwen4_w13 = num_experts == 256 && k == 2048 && n == 256;
+  const int top_k = qwen4_w13 ? 8 : 10;
+  TORCH_CHECK(input.dim() == 2 && input.size(0) > 0 && input.size(1) == k &&
                   input.scalar_type() == torch::kFloat16 && input.is_cuda(),
-              "nvfp4_moe_indexed_dense_stage_sm70_out: exact Qwen3.8 CUDA "
-              "FP16 [tokens, 2560] input is required.");
-  TORCH_CHECK(num_experts == 512 && k == 2560 &&
-                  (n == 320 || split_w13_candidate) && group_size == 16,
-              "nvfp4_moe_indexed_dense_stage_sm70_out: exact Qwen3.8 TP4 W13 "
+              "nvfp4_moe_indexed_dense_stage_sm70_out: CUDA FP16 "
+              "[tokens, hidden] input is required.");
+  TORCH_CHECK((qwen38_w13 || qwen4_w13) && group_size == 16,
+              "nvfp4_moe_indexed_dense_stage_sm70_out: exact TP4 W13 "
               "contract is required.");
   TORCH_CHECK(input_row_indices.is_cuda() &&
                   input_row_indices.scalar_type() == torch::kInt32 &&
                   input_row_indices.is_contiguous() &&
-                  input_row_indices.numel() == input.size(0) * kQwen38TopK,
+                  input_row_indices.numel() == input.size(0) * top_k,
               "nvfp4_moe_indexed_dense_stage_sm70_out: input row indices must "
-              "contain exactly tokens*10 contiguous CUDA int32 entries.");
+              "contain exactly tokens*top_k contiguous CUDA int32 entries.");
   TORCH_CHECK(out.dim() == 2 && out.size(0) == input_row_indices.numel() &&
                   out.size(1) == (fused_swiglu ? n / 2 : n),
               "nvfp4_moe_indexed_dense_stage_sm70_out: output shape mismatch.");

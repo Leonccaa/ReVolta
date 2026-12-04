@@ -23,13 +23,13 @@ from vllm.model_executor.layers.quantization.sm70_turbomind import (
 pytestmark = pytest.mark.skip_global_cleanup
 
 
-def _make_layer(num_experts, hidden, intermediate, *, tp_size=1, seed=0):
+def _make_layer(num_experts, hidden, intermediate, *, tp_size=1, top_k=10, seed=0):
     layer = torch.nn.Module()
     layer.moe_config = SimpleNamespace(
         tp_size=tp_size,
         hidden_dim=hidden,
         intermediate_size_per_partition=intermediate,
-        experts_per_token=10,
+        experts_per_token=top_k,
     )
     layer.local_num_experts = layer.global_num_experts = num_experts
     layer.activation = nvfp4.MoEActivation.SILU
@@ -219,8 +219,7 @@ def test_perturbed_weight_is_detected(monkeypatch):
 
 
 def test_batched_prepare_matches_qwen38_raw_scale_layer(monkeypatch):
-    # The raw-scale and fused-SwiGLU routes only engage at the exact
-    # Qwen3.8-Flash-Next TP4 shape, so this case uses the real dimensions.
+    # The raw-scale route requires the Flash-Next TP4 expert geometry.
     num_experts, hidden, intermediate = 512, 2560, 160
     layer = _make_layer(num_experts, hidden, intermediate, tp_size=4, seed=3)
     calls: list = []
@@ -232,3 +231,19 @@ def test_batched_prepare_matches_qwen38_raw_scale_layer(monkeypatch):
     _compare(layer, calls, reference, raw_scale=True)
     assert bool(layer.sm70_nvfp4_qwen38_fused_swiglu_prefill) is True
     assert bool(layer.sm70_nvfp4_qwen38_raw_scale) is True
+
+
+def test_qwen4_prepares_interleaved_w13_and_ordinary_w2(monkeypatch):
+    layer = _make_layer(256, 2048, 128, tp_size=4, top_k=8)
+    load, method = _install_stubs(monkeypatch, [], fused_swiglu=True)
+    monkeypatch.setattr(nvfp4.envs, "VLLM_SM70_NVFP4_QWEN38_MOE_FAST_PREFILL", True)
+    prepare = Mock(wraps=nvfp4.sm70_ops.nvfp4_sm70_prepare)
+    monkeypatch.setattr(nvfp4.sm70_ops, "nvfp4_sm70_prepare", prepare)
+
+    load(method, layer)
+
+    assert layer.sm70_nvfp4_qwen38_fused_swiglu_prefill
+    assert not layer.sm70_nvfp4_qwen38_fast_prefill
+    assert prepare.call_count == 512
+    assert prepare.call_args_list[0].kwargs["interleave_gated_silu"]
+    assert not prepare.call_args_list[1].kwargs.get("interleave_gated_silu", False)

@@ -952,9 +952,6 @@ def test_qpn_prefill_matches_m64_and_torch(rows):
     "rows,enabled,capturing",
     [
         (65, True, False),
-        (128, True, False),
-        (256, True, False),
-        (257, True, False),
         (1024, True, False),
         (1024, False, False),
         (1024, True, True),

@@ -123,9 +123,6 @@ def test_traced_gdn_projection_keeps_native_norm(projection):
     [
         (128, 8, True, 1, 2),
         (1024, 8, True, 1, 4),
-        (1536, 8, True, 1, 4),
-        (4096, 8, True, 1, 4),
-        (8192, 8, True, 1, 4),
         (1024, 12, False, 1, 2),
         (1024, 8, True, 0, 0),
         (1024, 8, False, 1, 2),

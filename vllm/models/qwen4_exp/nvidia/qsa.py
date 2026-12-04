@@ -450,7 +450,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
 
         prefill_rows = 0
         if (
-            getattr(layer, "sm70_qsa_prefill_page4", False)
+            layer.sm70_qsa_prefill_page4
             and get_forward_context().additional_kwargs.get("qsa_has_prefill")
             and query_positions is not None
             and sequence_lengths is not None

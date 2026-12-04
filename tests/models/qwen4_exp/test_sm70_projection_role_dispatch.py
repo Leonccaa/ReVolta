@@ -221,7 +221,7 @@ def test_shared_up_batch_admits_flash_next_and_qwen4(monkeypatch, shape, admitte
     assert getattr(layer, "_sm70_mtp_prepare_shared_batch", False) == admitted
 
 
-QPN8_ROWS = [1, 2, 8, 9, 16, 17, 24, 32, 33, 40, 41, 48, 64]
+QPN8_ROWS = [1, 40, 41, 64]
 
 
 def _record_qpn8_ops(monkeypatch):

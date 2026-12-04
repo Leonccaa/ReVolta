@@ -2654,6 +2654,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and self.num_v_heads // self.tp_size == 8
             and self.head_v_dim == 128
             and self.norm.activation == "sigmoid"
+            and self.norm.weight.dtype in (torch.float16, torch.float32)
             and envs.VLLM_SM70_GDN_NATIVE_PREFILL
             and flashnext_prefill_ops.has_sm70_flashnext_prefill_ops()
         )
@@ -4258,7 +4259,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and core_attn_out.dtype == z.dtype == torch.float16
             and core_attn_out.is_contiguous()
             and z.is_contiguous()
-            and self.norm.weight.dtype in (torch.float16, torch.float32)
             and _qwen_gdn_has_prefill(layer_name)
         ):
             return ops.sm70_gdn_prefill_sigmoid_norm(

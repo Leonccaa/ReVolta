@@ -7,6 +7,9 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <type_traits>
+
+#include "src/turbomind/kernels/attention/quantization.h"
 
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
@@ -56,11 +59,6 @@ __device__ __forceinline__ uint4 decode_e2m1x8_u4(unsigned packed,
                     *reinterpret_cast<const unsigned*>(&h3));
 }
 
-__device__ __forceinline__ void decode_e2m1x8(unsigned packed, half2 scale,
-                                              half2* out) {
-  *reinterpret_cast<uint4*>(out) = decode_e2m1x8_u4(packed, scale);
-}
-
 __device__ __forceinline__ half nvfp4_fast_hmma_scale(uint8_t scale_code,
                                                       float gs_x256) {
   const unsigned code = scale_code;
@@ -75,9 +73,6 @@ __device__ __forceinline__ half nvfp4_fast_hmma_scale(uint8_t scale_code,
 // Part 1: Counting-Sort MoE Permute + Weighted Scatter + Tile Scheduler
 // ============================================================================
 
-constexpr int kMoEExperts = 512;
-constexpr int kMoETopK = 10;
-
 struct alignas(16) MoETileDesc {
   int32_t expert;
   int32_t start;
@@ -85,13 +80,14 @@ struct alignas(16) MoETileDesc {
   int32_t pad;
 };
 
+template <int kMoEExperts>
 __global__ __launch_bounds__(256) void moe_block_hist_kernel(
     const int32_t* __restrict__ topk_ids, int32_t* __restrict__ block_counts,
     int slots_per_blk, int total_slots) {
   __shared__ int32_t s_cnt[kMoEExperts];
   const int tx = threadIdx.x;
   s_cnt[tx] = 0;
-  s_cnt[tx + 256] = 0;
+  if constexpr (kMoEExperts == 512) s_cnt[tx + 256] = 0;
   __syncthreads();
 
   const int start = blockIdx.x * slots_per_blk;
@@ -103,18 +99,20 @@ __global__ __launch_bounds__(256) void moe_block_hist_kernel(
 
   int32_t* dst = block_counts + static_cast<int>(blockIdx.x) * kMoEExperts;
   dst[tx] = s_cnt[tx];
-  dst[tx + 256] = s_cnt[tx + 256];
+  if constexpr (kMoEExperts == 512) dst[tx + 256] = s_cnt[tx + 256];
 }
 
 // Convert block counts into local offsets and emit the W13 expert tiles.
-__global__ __launch_bounds__(512) void moe_block_scan_schedule_kernel(
+template <int kMoEExperts>
+__global__ __launch_bounds__(kMoEExperts) void moe_block_scan_schedule_kernel(
     int32_t* __restrict__ block_counts, int num_blks,
     int32_t* __restrict__ offsets, MoETileDesc* __restrict__ tiles,
     int32_t* __restrict__ num_tiles) {
-  __shared__ int32_t s_warp_c[16];
-  __shared__ int32_t s_warp_tc[16];
+  constexpr int kWarps = kMoEExperts / 32;
+  __shared__ int32_t s_warp_c[kWarps];
+  __shared__ int32_t s_warp_tc[kWarps];
 
-  const int tx = threadIdx.x;  // 0..511
+  const int tx = threadIdx.x;
   const int lane = tx & 31;
   const int warp = tx >> 5;
 
@@ -135,13 +133,13 @@ __global__ __launch_bounds__(512) void moe_block_scan_schedule_kernel(
   if (lane == 31) s_warp_c[warp] = scan_c;
   __syncthreads();
   if (warp == 0) {
-    int wc = (lane < 16) ? s_warp_c[lane] : 0;
+    int wc = (lane < kWarps) ? s_warp_c[lane] : 0;
 #pragma unroll
-    for (int d = 1; d < 16; d <<= 1) {
+    for (int d = 1; d < kWarps; d <<= 1) {
       const int nc = __shfl_up_sync(0xffffffffu, wc, d);
       if (lane >= d) wc += nc;
     }
-    if (lane < 16) s_warp_c[lane] = wc;
+    if (lane < kWarps) s_warp_c[lane] = wc;
   }
   __syncthreads();
 
@@ -162,13 +160,13 @@ __global__ __launch_bounds__(512) void moe_block_scan_schedule_kernel(
   if (lane == 31) s_warp_tc[warp] = scan_tc;
   __syncthreads();
   if (warp == 0) {
-    int wtc = (lane < 16) ? s_warp_tc[lane] : 0;
+    int wtc = (lane < kWarps) ? s_warp_tc[lane] : 0;
 #pragma unroll
-    for (int d = 1; d < 16; d <<= 1) {
+    for (int d = 1; d < kWarps; d <<= 1) {
       const int ntc = __shfl_up_sync(0xffffffffu, wtc, d);
       if (lane >= d) wtc += ntc;
     }
-    if (lane < 16) s_warp_tc[lane] = wtc;
+    if (lane < kWarps) s_warp_tc[lane] = wtc;
   }
   __syncthreads();
 
@@ -181,6 +179,7 @@ __global__ __launch_bounds__(512) void moe_block_scan_schedule_kernel(
   }
 }
 
+template <int kMoEExperts, int kMoETopK>
 __global__ __launch_bounds__(256) void moe_block_scatter_kernel(
     const int32_t* __restrict__ topk_ids, const int32_t* __restrict__ offsets,
     const int32_t* __restrict__ block_counts,
@@ -192,9 +191,11 @@ __global__ __launch_bounds__(256) void moe_block_scatter_kernel(
   const int32_t* blk_row =
       block_counts + static_cast<int>(blockIdx.x) * kMoEExperts;
   s_cnt[tx] = 0;
-  s_cnt[tx + 256] = 0;
   s_base[tx] = offsets[tx] + blk_row[tx];
-  s_base[tx + 256] = offsets[tx + 256] + blk_row[tx + 256];
+  if constexpr (kMoEExperts == 512) {
+    s_cnt[tx + 256] = 0;
+    s_base[tx + 256] = offsets[tx + 256] + blk_row[tx + 256];
+  }
   __syncthreads();
 
   const int start = blockIdx.x * slots_per_blk;
@@ -226,16 +227,48 @@ __global__ __launch_bounds__(256) void moe_block_scatter_kernel(
       FN_SWIGLU_ELEM_OUT((ACC)[6], (ACC)[7], r_b + 2, c_b + 2);        \
     }                                                                  \
   } while (0)
-__global__ __launch_bounds__(640, 1) void fn_nvfp4_w13_m64_n320_kernel(
-    const half* __restrict__ x,               // [M, 2560]
-    const uint32_t* __restrict__ weights,     // [512, 2560, 40]
-    const uint8_t* __restrict__ scale_codes,  // [512, 160, 320]
-    const float* __restrict__ global_scales,  // [512, 2]
+template <typename Scale>
+__device__ __forceinline__ uint4 decode_w13(unsigned packed, Scale scale,
+                                            float global_x256) {
+  if constexpr (std::is_same_v<Scale, uint8_t>) {
+    const half scaled = nvfp4_fast_hmma_scale(scale, global_x256);
+    return decode_e2m1x8_u4(packed, __halves2half2(scaled, scaled));
+  } else {
+    // Match TurboMind: decode E2M1 before applying the prepared FP16 scale.
+    // This avoids rescaling the FP16 scale by 4096.
+    using Packed = turbomind::Array<turbomind::fp4_e2m1_t, 8>;
+    alignas(16) auto values =
+        turbomind::ConvertKvCache<turbomind::fp4_e2m1_t, half>::convert(
+            reinterpret_cast<const Packed&>(packed));
+    const half2 scale2 = __halves2half2(scale, scale);
+#pragma unroll
+    for (int i = 0; i < 8; i += 2) {
+      half2& v = reinterpret_cast<half2&>(values[i]);
+      v = __hmul2(v, scale2);
+    }
+    return reinterpret_cast<const uint4&>(values);
+  }
+}
+
+template <int kRawN>
+struct W13M64Shared {
+  union {
+    struct {
+      uint4 s_A[2][32 * 17];
+      uint4 s_B[2][(kRawN / 4) * 17];
+    } mainloop;
+    half s_out[64][kRawN / 2 + 8];
+  };
+  int32_t s_tok[64];
+};
+
+template <int kHidden, int kRawN, typename Scale>
+__global__ __launch_bounds__(kRawN * 2, 1) void fn_nvfp4_w13_m64_kernel(
+    const half* __restrict__ x, const uint32_t* __restrict__ weights,
+    const Scale* __restrict__ scales, const float* __restrict__ global_scales,
     const int32_t* __restrict__ sorted_token_idx,
     const MoETileDesc* __restrict__ tiles,
-    const int32_t* __restrict__ num_tiles_ptr,
-    half* __restrict__ out)  // [M * 10, 160]
-{
+    const int32_t* __restrict__ num_tiles_ptr, half* __restrict__ out) {
   const int tile_id = blockIdx.x;
   if (tile_id >= *num_tiles_ptr) return;
 
@@ -244,32 +277,22 @@ __global__ __launch_bounds__(640, 1) void fn_nvfp4_w13_m64_n320_kernel(
   const int m_start = desc.start;
   const int m_count = desc.count;
 
-  constexpr int kHidden = 2560;
-  constexpr int kRawN = 320;
-  constexpr int kInter = 160;
+  constexpr int kInter = kRawN / 2;
+  constexpr int kWarpN = kRawN / 32;
+  constexpr int kThreads = kRawN * 2;
   constexpr int kStepK = 32;
-  constexpr int kNumStages = kHidden / kStepK;  // 80
+  constexpr int kNumStages = kHidden / kStepK;
+  static_assert(kHidden % 64 == 0 && kRawN % 32 == 0 && kThreads >= 512);
 
-  struct SharedW13M64N320 {
-    union {
-      struct {
-        uint4 s_A[2][32 * 17];  // [2][64 rows, 64 halves] = 17,408 B (2
-                                // K-stages/buf!)
-        uint4 s_B[2][80 * 17];  // [2][320 cols, 32 halves] = 43,520 B
-      } mainloop;               // 60,928 B + 256 B = 61,184 B <= 96 KiB!
-      half s_out[64][168];
-    };
-    int32_t s_tok[64];
-  };
-  extern __shared__ __align__(16) unsigned char w13_n320_raw[];
-  SharedW13M64N320& smem = *reinterpret_cast<SharedW13M64N320*>(w13_n320_raw);
+  extern __shared__ __align__(16) unsigned char w13_shared[];
+  auto& smem = *reinterpret_cast<W13M64Shared<kRawN>*>(w13_shared);
   int32_t* s_tok = smem.s_tok;
 
-  const int tx = threadIdx.x;    // 0..639
-  const int lane = tx & 31;      // 0..31
-  const int warp = tx >> 5;      // 0..19
-  const int warp_m = warp / 10;  // 0..1 -> 32 rows each = 64 rows
-  const int warp_n = warp % 10;  // 0..9 -> 32 raw cols (16 SwiGLU cols) each
+  const int tx = threadIdx.x;
+  const int lane = tx & 31;
+  const int warp = tx >> 5;
+  const int warp_m = warp / kWarpN;  // 32 rows per warp
+  const int warp_n = warp % kWarpN;  // 32 raw columns per warp
 
   if (tx < 64) {
     smem.s_tok[tx] = (tx < m_count) ? sorted_token_idx[m_start + tx] : -1;
@@ -293,40 +316,38 @@ __global__ __launch_bounds__(640, 1) void fn_nvfp4_w13_m64_n320_kernel(
   }
 
   const int sub_b = warp_m;  // 0..1
-  const int col320_b = warp_n * 32 + lane;
-  const int b_store_idx0 = smem_idx17(col320_b, sub_b * 2);
-  const int b_store_idx1 = smem_idx17(col320_b, sub_b * 2 + 1);
-  const int t32_b = warp_n;  // 0..9
+  const int col_b = warp_n * 32 + lane;
+  const int b_store_idx0 = smem_idx17(col_b, sub_b * 2);
+  const int b_store_idx1 = smem_idx17(col_b, sub_b * 2 + 1);
 
   const uint32_t* exp_w =
       weights + static_cast<size_t>(expert) * kHidden * (kRawN / 8);
-  const uint8_t* exp_sc =
-      scale_codes + static_cast<size_t>(expert) * (kHidden / 16) * kRawN;
+  const Scale* exp_sc =
+      scales + static_cast<size_t>(expert) * (kHidden / 16) * kRawN;
   // TurboMind's packed W13 alternates gate and up columns.
-  const float gs_b_x256 =
-      __ldg(global_scales + static_cast<size_t>(expert) * 2 + (col320_b & 1)) *
-      256.0f;
+  float gs_b_x256 = 0.0f;
+  if constexpr (std::is_same_v<Scale, uint8_t>) {
+    gs_b_x256 =
+        __ldg(global_scales + static_cast<size_t>(expert) * 2 + (col_b & 1)) *
+        256.0f;
+  }
 
   {
     const uint4 av0 = x_ptr0 ? __ldg(reinterpret_cast<const uint4*>(x_ptr0))
                              : make_uint4(0, 0, 0, 0);
     const int g = sub_b;
-    const size_t w_off = (static_cast<size_t>(t32_b) * 320 + g * 2) * 32 + lane;
-    const size_t s_idx = (static_cast<size_t>(g) * 10 + t32_b) * 32 + lane;
+    const size_t w_off =
+        (static_cast<size_t>(warp_n) * (kHidden / 8) + g * 2) * 32 + lane;
+    const size_t s_idx = (static_cast<size_t>(g) * kWarpN + warp_n) * 32 + lane;
     const uint32_t w0 = __ldg(exp_w + w_off);
     const uint32_t w1 = __ldg(exp_w + w_off + 32);
-    const uint8_t sc = __ldg(exp_sc + s_idx);
+    const Scale sc = __ldg(exp_sc + s_idx);
 
     if (tx < 512) {
       smem.mainloop.s_A[0][a_smem_idx] = av0;
     }
-    const half s_h = nvfp4_fast_hmma_scale(sc, gs_b_x256);
-    const half2 scale2 = __halves2half2(s_h, s_h);
-    alignas(16) half2 dec0[4], dec1[4];
-    decode_e2m1x8(w0, scale2, dec0);
-    decode_e2m1x8(w1, scale2, dec1);
-    smem.mainloop.s_B[0][b_store_idx0] = *reinterpret_cast<const uint4*>(dec0);
-    smem.mainloop.s_B[0][b_store_idx1] = *reinterpret_cast<const uint4*>(dec1);
+    smem.mainloop.s_B[0][b_store_idx0] = decode_w13(w0, sc, gs_b_x256);
+    smem.mainloop.s_B[0][b_store_idx1] = decode_w13(w1, sc, gs_b_x256);
   }
   __syncthreads();
 
@@ -360,12 +381,13 @@ __global__ __launch_bounds__(640, 1) void fn_nvfp4_w13_m64_n320_kernel(
       const int a_row_off = sub_st * 64;
 
       uint32_t w0 = 0, w1 = 0;
-      uint8_t sc = 0;
+      Scale sc{};
       if (st + 1 < kNumStages) {
         const int g = (st + 1) * 2 + sub_b;
         const size_t w_off =
-            (static_cast<size_t>(t32_b) * 320 + g * 2) * 32 + lane;
-        const size_t s_idx = (static_cast<size_t>(g) * 10 + t32_b) * 32 + lane;
+            (static_cast<size_t>(warp_n) * (kHidden / 8) + g * 2) * 32 + lane;
+        const size_t s_idx =
+            (static_cast<size_t>(g) * kWarpN + warp_n) * 32 + lane;
         w0 = __ldg(exp_w + w_off);
         w1 = __ldg(exp_w + w_off + 32);
         sc = __ldg(exp_sc + s_idx);
@@ -411,15 +433,8 @@ __global__ __launch_bounds__(640, 1) void fn_nvfp4_w13_m64_n320_kernel(
         smem.mainloop.s_A[nxt_a][a_smem_idx] = av_next;
       }
       if (st + 1 < kNumStages) {
-        const half s_h = nvfp4_fast_hmma_scale(sc, gs_b_x256);
-        const half2 scale2 = __halves2half2(s_h, s_h);
-        alignas(16) half2 dec0[4], dec1[4];
-        decode_e2m1x8(w0, scale2, dec0);
-        decode_e2m1x8(w1, scale2, dec1);
-        smem.mainloop.s_B[nxt_b][b_store_idx0] =
-            *reinterpret_cast<const uint4*>(dec0);
-        smem.mainloop.s_B[nxt_b][b_store_idx1] =
-            *reinterpret_cast<const uint4*>(dec1);
+        smem.mainloop.s_B[nxt_b][b_store_idx0] = decode_w13(w0, sc, gs_b_x256);
+        smem.mainloop.s_B[nxt_b][b_store_idx1] = decode_w13(w1, sc, gs_b_x256);
       }
       __syncthreads();
     }
@@ -433,9 +448,9 @@ __global__ __launch_bounds__(640, 1) void fn_nvfp4_w13_m64_n320_kernel(
 
 #pragma unroll
   for (int i = 0; i < 2; ++i) {
-    const int vec_id = tx + i * 640;
-    const int out_r = vec_id / 20;
-    const int out_c8 = (vec_id % 20) * 8;
+    const int vec_id = tx + i * kThreads;
+    const int out_r = vec_id / (kInter / 8);
+    const int out_c8 = (vec_id % (kInter / 8)) * 8;
     if (out_r < m_count) {
       *reinterpret_cast<uint4*>(
           out + static_cast<size_t>(m_start + out_r) * kInter + out_c8) =
@@ -444,11 +459,13 @@ __global__ __launch_bounds__(640, 1) void fn_nvfp4_w13_m64_n320_kernel(
   }
 }
 
-void w13_prefill(torch::Tensor intermediate, torch::Tensor offsets,
-                 torch::Tensor inverse, torch::Tensor sorted_tokens,
-                 const torch::Tensor& x, const torch::Tensor& ids,
-                 const torch::Tensor& weight, const torch::Tensor& scales,
-                 const torch::Tensor& globals) {
+template <int kMoEExperts, int kMoETopK, int kHidden, int kRawN, typename Scale>
+void launch_w13_prefill(torch::Tensor intermediate, torch::Tensor offsets,
+                        torch::Tensor inverse, torch::Tensor sorted_tokens,
+                        const torch::Tensor& x, const torch::Tensor& ids,
+                        const torch::Tensor& weight,
+                        const torch::Tensor& scales,
+                        const torch::Tensor& globals) {
   const c10::cuda::CUDAGuard guard(x.device());
   const auto stream = at::cuda::getCurrentCUDAStream();
   const int rows = x.size(0);
@@ -461,35 +478,53 @@ void w13_prefill(torch::Tensor intermediate, torch::Tensor offsets,
   auto tiles = torch::empty({max_tiles, 4}, ids.options());
   auto num_tiles = torch::empty({1}, ids.options());
   auto* schedule = reinterpret_cast<MoETileDesc*>(tiles.data_ptr());
-  constexpr int smem = 61184;
+  constexpr int smem = sizeof(W13M64Shared<kRawN>);
+  static_assert(smem <= 96 * 1024);
   static thread_local int configured_device = -1;
   if (configured_device != x.get_device()) {
     C10_CUDA_CHECK(cudaFuncSetAttribute(
-        fn_nvfp4_w13_m64_n320_kernel,
+        fn_nvfp4_w13_m64_kernel<kHidden, kRawN, Scale>,
         cudaFuncAttributePreferredSharedMemoryCarveout, 100));
     C10_CUDA_CHECK(cudaFuncSetAttribute(
-        fn_nvfp4_w13_m64_n320_kernel,
+        fn_nvfp4_w13_m64_kernel<kHidden, kRawN, Scale>,
         cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     configured_device = x.get_device();
   }
-  moe_block_hist_kernel<<<blocks, 256, 0, stream>>>(ids.data_ptr<int32_t>(),
-                                                    counts.data_ptr<int32_t>(),
-                                                    slots_per_block, slots);
-  moe_block_scan_schedule_kernel<<<1, kMoEExperts, 0, stream>>>(
+  moe_block_hist_kernel<kMoEExperts><<<blocks, 256, 0, stream>>>(
+      ids.data_ptr<int32_t>(), counts.data_ptr<int32_t>(), slots_per_block,
+      slots);
+  moe_block_scan_schedule_kernel<kMoEExperts><<<1, kMoEExperts, 0, stream>>>(
       counts.data_ptr<int32_t>(), blocks, offsets.data_ptr<int32_t>(), schedule,
       num_tiles.data_ptr<int32_t>());
-  moe_block_scatter_kernel<<<blocks, 256, 0, stream>>>(
+  moe_block_scatter_kernel<kMoEExperts, kMoETopK><<<blocks, 256, 0, stream>>>(
       ids.data_ptr<int32_t>(), offsets.data_ptr<int32_t>(),
       counts.data_ptr<int32_t>(), sorted_tokens.data_ptr<int32_t>(),
       inverse.data_ptr<int32_t>(), slots_per_block, slots);
-  fn_nvfp4_w13_m64_n320_kernel<<<max_tiles, 640, smem, stream>>>(
-      reinterpret_cast<const half*>(x.data_ptr()),
-      reinterpret_cast<const uint32_t*>(weight.data_ptr()),
-      scales.data_ptr<uint8_t>(), globals.data_ptr<float>(),
-      sorted_tokens.data_ptr<int32_t>(), schedule,
-      num_tiles.data_ptr<int32_t>(),
-      reinterpret_cast<half*>(intermediate.data_ptr()));
+  fn_nvfp4_w13_m64_kernel<kHidden, kRawN, Scale>
+      <<<max_tiles, kRawN * 2, smem, stream>>>(
+          reinterpret_cast<const half*>(x.data_ptr()),
+          reinterpret_cast<const uint32_t*>(weight.data_ptr()),
+          reinterpret_cast<const Scale*>(scales.data_ptr()),
+          std::is_same_v<Scale, uint8_t> ? globals.data_ptr<float>() : nullptr,
+          sorted_tokens.data_ptr<int32_t>(), schedule,
+          num_tiles.data_ptr<int32_t>(),
+          reinterpret_cast<half*>(intermediate.data_ptr()));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+void w13_prefill(torch::Tensor intermediate, torch::Tensor offsets,
+                 torch::Tensor inverse, torch::Tensor sorted_tokens,
+                 const torch::Tensor& x, const torch::Tensor& ids,
+                 const torch::Tensor& weight, const torch::Tensor& scales,
+                 const torch::Tensor& globals) {
+  if (x.size(1) == 2048) {
+    launch_w13_prefill<256, 8, 2048, 256, half>(intermediate, offsets, inverse,
+                                                sorted_tokens, x, ids, weight,
+                                                scales, globals);
+  } else {
+    launch_w13_prefill<512, 10, 2560, 320, uint8_t>(
+        intermediate, offsets, inverse, sorted_tokens, x, ids, weight, scales,
+        globals);
+  }
 }
 }  // namespace
 

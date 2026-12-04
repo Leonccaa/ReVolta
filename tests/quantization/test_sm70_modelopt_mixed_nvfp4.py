@@ -29,6 +29,7 @@ from vllm.model_executor.layers.quantization.nvfp4_sm70_moe import (
     _raw_scales_match_prepared,
     _single_token_weighted_reduce,
     _use_compact_grouped,
+    _use_qwen4_m64_w13_prefill,
     _use_qwen38_indexed_prefill,
     _use_qwen38_qpn_batch_decode,
     _use_qwen38_qpn_batch_fused_w2,
@@ -260,6 +261,26 @@ def test_qwen4_indexed_prefill_uses_its_tp4_geometry(monkeypatch):
     assert not _use_qwen38_indexed_prefill(layer, x[:16], topk_ids[:16])
     monkeypatch.setenv("VLLM_SM70_NVFP4_QWEN38_MOE_INDEXED_PREFILL", "0")
     assert not _use_qwen38_indexed_prefill(layer, x, topk_ids)
+
+
+def test_qwen4_m64_w13_requires_opt_in_and_prefill(monkeypatch):
+    from vllm.model_executor.layers.quantization import nvfp4_sm70_moe as nvfp4
+
+    layer = SimpleNamespace(sm70_nvfp4_hidden_size=2048, expert_map=None)
+    context = SimpleNamespace(additional_kwargs={"qsa_has_prefill": True})
+    monkeypatch.setattr(nvfp4, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(nvfp4, "get_forward_context", lambda: context)
+    name = "VLLM_SM70_NVFP4_QWEN38_MOE_FAST_PREFILL"
+    monkeypatch.delenv(name, raising=False)
+    assert not _use_qwen4_m64_w13_prefill(layer, 3350, True)
+    monkeypatch.setenv(name, "0")
+    assert not _use_qwen4_m64_w13_prefill(layer, 3350, True)
+    monkeypatch.setenv(name, "1")
+    assert _use_qwen4_m64_w13_prefill(layer, 3350, True)
+    assert not _use_qwen4_m64_w13_prefill(layer, 1535, True)
+    assert not _use_qwen4_m64_w13_prefill(layer, 3350, False)
+    context.additional_kwargs["qsa_has_prefill"] = False
+    assert not _use_qwen4_m64_w13_prefill(layer, 3350, True)
 
 
 @pytest.mark.parametrize("tokens", (2, 4, 8, 16))

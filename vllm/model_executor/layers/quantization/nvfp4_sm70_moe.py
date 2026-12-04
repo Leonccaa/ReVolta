@@ -269,6 +269,22 @@ def _use_qwen38_indexed_prefill(
     )
 
 
+def _use_qwen4_m64_w13_prefill(
+    layer: RoutedExperts, num_tokens: int, fused_indexed_w13: bool
+) -> bool:
+    return (
+        fused_indexed_w13
+        and num_tokens >= 1536
+        and layer.sm70_nvfp4_hidden_size == 2048
+        and layer.expert_map is None
+        # Flash-Next defaults to fast prefill. Qwen4 requires an explicit arm.
+        and "VLLM_SM70_NVFP4_QWEN38_MOE_FAST_PREFILL" in os.environ
+        and envs.VLLM_SM70_NVFP4_QWEN38_MOE_FAST_PREFILL
+        and is_forward_context_available()
+        and get_forward_context().additional_kwargs.get("qsa_has_prefill", False)
+    )
+
+
 def _use_qwen38_qpn_batch_decode(
     layer: RoutedExperts,
     x: torch.Tensor,
@@ -1972,7 +1988,8 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
             getattr(layer, "sm70_nvfp4_qwen38_fast_prefill", False)
         )
         raw_scale = bool(getattr(layer, "sm70_nvfp4_qwen38_raw_scale", False))
-        use_m64_w13 = (
+        qwen4_m64_w13 = _use_qwen4_m64_w13_prefill(layer, num_tokens, fused_indexed_w13)
+        use_m64_w13 = qwen4_m64_w13 or (
             split_fused_indexed_w13
             and raw_scale
             and num_tokens >= 1536
@@ -2310,6 +2327,16 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
             )
 
         if use_m64_w13:
+            if qwen4_m64_w13:
+                logger.info_once(
+                    "SM70 Qwen4-35B-A3B NVFP4 M64 W13 prefill "
+                    "(E256/K8, prepared FP16 scales)."
+                )
+                scales = layer.w13_tm_scales
+                globals_ = x.new_empty(0, dtype=torch.float32)
+            else:
+                scales = layer.w13_raw_scale_codes
+                globals_ = layer.w13_raw_global_scales
             torch.ops._C.nvfp4_prefill_m64_w13_sm70_out(
                 buffers["intermediate"],
                 buffers["expert_offsets"],
@@ -2318,8 +2345,8 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
                 x,
                 topk_ids,
                 layer.w13_tm_weight,
-                layer.w13_raw_scale_codes,
-                layer.w13_raw_global_scales,
+                scales,
+                globals_,
             )
             buffers["expert_offsets64"].copy_(
                 buffers["expert_offsets"], non_blocking=True

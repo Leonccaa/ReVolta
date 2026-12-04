@@ -962,7 +962,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             warmed.append("zero_kv_blocks")
 
         if any(
-            arch.startswith("Qwen4ExpFor") for arch in self.model_config.architectures
+            arch.startswith(("Qwen4ExpFor", "Qwen4MoeFor"))
+            for arch in self.model_config.architectures
         ):
             from vllm.models.qwen4_exp.nvidia.warmup import (
                 warmup_sm70_qwen4_exp_kernels,

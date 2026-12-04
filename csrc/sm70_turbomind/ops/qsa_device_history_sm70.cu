@@ -399,10 +399,10 @@ __global__ __launch_bounds__(256, 3) void partial_fp8_lite(Args a) {
   __shared__ float lut[256];
   if constexpr (!GPU_INT8) lut[t] = e4m3(t);
   const int req = a.requests[row];
+  int64_t slot = -1;
   if (t < C) {
     const int col = split * C + t;
     const int logical = col < a.width ? a.indices[row * a.is0 + col] : -1;
-    int64_t slot = -1;
     // DCP selection is already causal in global token space.
     if (req >= 0 && req < a.num_requests && logical >= 0 &&
         logical / a.page < a.table_width &&
@@ -432,7 +432,19 @@ __global__ __launch_bounds__(256, 3) void partial_fp8_lite(Args a) {
                                    a.q + row * a.qs0 + head * a.qs1 + d8))
                              : make_uint4(0, 0, 0, 0);
   *reinterpret_cast<uint4*>(&query[head][d8]) = qv;
-  __syncthreads();
+  if constexpr (GPU_INT8) {
+    // As in the FP16 reader, an empty split contributes only a zero state.
+    if (!__syncthreads_or(slot >= 0)) {
+      if (t < NH) {
+        float* state = a.state + ((row * NH + t) * a.splits + split) * 2;
+        state[0] = -1e20f;
+        state[1] = 0.f;
+      }
+      return;
+    }
+  } else {
+    __syncthreads();
+  }
   constexpr int kChunks = C * 32 / 256;
   uint2 vraw[kChunks];
 #pragma unroll

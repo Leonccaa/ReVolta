@@ -94,6 +94,49 @@ def test_fused_topk_admits_int8_pages(monkeypatch):
     assert calls == ["native"]
 
 
+@pytest.mark.parametrize("fuse_expand", [False, True])
+def test_short_history_scorer_requires_compact_expansion(monkeypatch, fuse_expand):
+    calls = []
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+    monkeypatch.setattr(qsa.current_platform, "is_device_capability", lambda _: True)
+    monkeypatch.setattr(qsa_shared_key, "load_operator", lambda: True)
+    monkeypatch.setattr(qsa, "_SM70_QSA_TOPK_LIBRARY", None)
+    monkeypatch.setattr(qsa.envs, "VLLM_SM70_QSA_COMPACT_TOPK", True)
+    monkeypatch.setattr(
+        torch.ops,
+        "vllm_sm70_qsa_indexer",
+        SimpleNamespace(
+            run_batch=lambda *_: calls.append("score"),
+            run_batch_for_topk=lambda *_: calls.append("score_for_topk"),
+            run_compact_topk_expand=lambda *_: calls.append("topk_expand"),
+        ),
+    )
+    monkeypatch.setattr(
+        qsa.ops, "qsa_lexicographic_topk_v154", lambda *_: calls.append("topk")
+    )
+    monkeypatch.setattr(
+        qsa, "expand_qsa_block_indices_cuda", lambda *_: calls.append("expand")
+    )
+    qsa.qsa_select_paged_tokens(
+        torch.empty(4, 4, 128, dtype=torch.float16),
+        torch.empty(64, 32, 1, 132, dtype=torch.int8),
+        torch.arange(64, dtype=torch.int32)[None],
+        torch.zeros(4, dtype=torch.int32),
+        torch.arange(4),
+        torch.tensor([4], dtype=torch.int32),
+        2048,
+        4,
+        shared_key_scoring=True,
+        fuse_topk_expand=fuse_expand,
+    )
+    expected = (
+        ["score_for_topk", "topk_expand"]
+        if fuse_expand
+        else ["score", "topk", "expand"]
+    )
+    assert calls == expected
+
+
 @pytest.mark.parametrize(
     "rows,enabled,overlay,expected",
     [

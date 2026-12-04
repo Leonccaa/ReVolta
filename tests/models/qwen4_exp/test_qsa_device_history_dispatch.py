@@ -492,25 +492,32 @@ def test_h4_mtp_retained_selection_keeps_main_kv_write(
     owner.impl.forward_qsa.assert_called_once()
 
 
-def test_h4_fused_mtp_prepare_writes_every_row_before_last_row_selection():
-    rows = 4
+@pytest.mark.parametrize(("rows", "fused"), [(4, True), (32, False)])
+def test_h4_mtp_prepare_writes_every_row_before_last_row_selection(rows, fused):
     positions = torch.arange(rows)
     slots = positions + 32
-    selected_rows = torch.tensor([3])
+    selected_rows = torch.tensor([rows - 1])
     selection = torch.full((rows, WIDTH), -1, dtype=torch.int32)
     qkv = torch.zeros(rows, 2560, dtype=torch.float16)
     cache = torch.empty(2, 2, 32, 1, 256, dtype=torch.float16)
     norm = SimpleNamespace(weight=torch.ones(256), variance_epsilon=1e-6)
 
-    def indexer(hidden, pos, out, *, row_indices, main_prepare):
+    def indexer(hidden, pos, out, *, row_indices, main_prepare=None):
         assert row_indices is selected_rows
-        assert main_prepare.slots is slots
-        assert main_prepare.qkv.data_ptr() == qkv.data_ptr()
-        assert main_prepare.cache.key.data_ptr() == cache.data_ptr()
-        main_prepare.q.copy_(positions[:, None, None])
-        main_prepare.gate.copy_(positions[:, None, None] + 1)
+        if fused:
+            assert main_prepare.slots is slots
+            assert main_prepare.qkv.data_ptr() == qkv.data_ptr()
+            assert main_prepare.cache.key.data_ptr() == cache.data_ptr()
+            main_prepare.q.copy_(positions[:, None, None])
+            main_prepare.gate.copy_(positions[:, None, None] + 1)
+        else:
+            assert main_prepare is None
         return out
 
+    q = positions[:, None].expand(-1, 1024).half()
+    k = torch.empty(rows, 256, dtype=qkv.dtype)
+    v = torch.empty_like(k)
+    gate = q + 1
     indexer = Mock(side_effect=indexer)
     indexer.skip_topk = False
     indexer.output_width = WIDTH
@@ -525,9 +532,11 @@ def test_h4_fused_mtp_prepare_writes_every_row_before_last_row_selection():
         sm70_qsa_device_history=True,
         qsa_dcp_sharded=False,
         num_heads=4,
+        num_kv_heads=1,
         head_dim=256,
         q_norm=norm,
         k_norm=norm,
+        _project_qkv_gate=Mock(return_value=(q, k, v, gate)),
         _write_main_kv=Mock(),
         impl=SimpleNamespace(forward_qsa=Mock()),
     )
@@ -565,16 +574,72 @@ def test_h4_fused_mtp_prepare_writes_every_row_before_last_row_selection():
             qkv.new_empty((1, 4, 256)),
             row_indices=selected_rows,
         )
-    owner._write_main_kv.assert_not_called()
+    if fused:
+        owner._project_qkv_gate.assert_not_called()
+        owner._write_main_kv.assert_not_called()
+    else:
+        owner._project_qkv_gate.assert_called_once_with(qkv, positions)
+        written_k, written_v, written_slots = owner._write_main_kv.call_args.args
+        assert written_k.data_ptr() == k.data_ptr()
+        assert written_v.data_ptr() == v.data_ptr()
+        assert written_slots is slots
     args, kwargs = owner.impl.forward_qsa.call_args
-    assert args[1].shape == (1, 4, 256) and torch.all(args[1] == 3)
-    assert torch.all(kwargs["output_gate"] == 4)
+    assert args[1].shape == (1, 4, 256) and torch.all(args[1] == rows - 1)
+    assert torch.all(kwargs["output_gate"] == rows)
 
 
 def _require_cuda_reader():
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0):
         pytest.skip("native QSA history requires SM70")
     load_qsa_device_history()
+
+
+def test_h4_int8_empty_splits_do_not_reuse_previous_kv():
+    _require_cuda_reader()
+    torch.manual_seed(726)
+    device = torch.device("cuda")
+    rows, pages, page_size = 4, math.ceil(WIDTH / 32), 32
+    query = torch.randn(rows, 4, 256, dtype=torch.float16, device=device)
+    gate = torch.randn_like(query)
+    cache_shape = (pages, page_size, 1, 256)
+    key = torch.randint(-127, 128, cache_shape, dtype=torch.int8, device=device)
+    value = torch.randint_like(key, -127, 128)
+    scales = torch.full(cache_shape[:-1], 0.01, device=device)
+    table = torch.arange(pages, dtype=torch.int32, device=device)[None]
+    requests = torch.zeros(rows, dtype=torch.int32, device=device)
+    positions = torch.full((rows,), WIDTH - 1, dtype=torch.int64, device=device)
+    lengths = torch.tensor([WIDTH], dtype=torch.int32, device=device)
+    selection = torch.arange(WIDTH, dtype=torch.int32, device=device)
+    selection = selection.expand(rows, -1).contiguous()
+    actual, expected = torch.empty_like(query), torch.empty_like(query)
+
+    def read(indices, out):
+        qsa.qsa_gpu_history(
+            query,
+            key,
+            value,
+            indices,
+            table,
+            requests,
+            positions,
+            lengths,
+            out,
+            gate,
+            k_scale_cache=scales,
+            v_scale_cache=scales,
+        )
+
+    init_workspace_manager(device)
+    try:
+        read(selection, actual)
+        positions.fill_(64)
+        lengths.fill_(65)
+        selection[:, 65:] = -1
+        read(selection, actual)
+        read(selection[:, :65].contiguous(), expected)
+        assert torch.equal(actual, expected)
+    finally:
+        reset_workspace_manager()
 
 
 @pytest.mark.parametrize(

@@ -659,7 +659,7 @@ def _qwen4_dense_output_enabled(role: str, shape: tuple[int, ...]) -> bool:
     return (
         shape == (2048, 1024)
         and role.endswith(_OUTPUT_SUFFIXES)
-        and _qwen4_batch_opt_in()
+        and (role.endswith(_QSA_OUT_SUFFIX) or _qwen4_batch_opt_in())
     )
 
 
@@ -1096,6 +1096,13 @@ def enable_qwen38_sm70_fp16_gemv(
         and envs.is_set("VLLM_SM70_MTP_ROUTER_BATCH")
         and envs.VLLM_SM70_MTP_SHARED_BATCH
     )
+    from .qsa import Qwen4ExpQSAAttention
+
+    qsa_history_outputs = {
+        child.o_proj
+        for child in module.modules()
+        if isinstance(child, Qwen4ExpQSAAttention) and child.sm70_qsa_device_history
+    }
     for child in module.modules():
         if not (
             isinstance(child, LinearBase)
@@ -1135,7 +1142,10 @@ def enable_qwen38_sm70_fp16_gemv(
             batch_allowed
             and (
                 _dense_batch_rows(prefix, shape)
-                or _qwen4_dense_output_enabled(prefix, shape)
+                or (
+                    _qwen4_dense_output_enabled(prefix, shape)
+                    and (_qwen4_batch_opt_in() or child in qsa_history_outputs)
+                )
             )
         )
         if shared_batch:
@@ -1166,8 +1176,6 @@ def enable_qwen38_sm70_fp16_gemv(
         and not torch.backends.cuda.matmul.allow_fp16_accumulation
         and not torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
     ):
-        from .qsa import Qwen4ExpQSAAttention
-
         for child in module.modules():
             if not isinstance(child, Qwen4ExpQSAAttention):
                 continue

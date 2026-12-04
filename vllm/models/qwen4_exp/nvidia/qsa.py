@@ -1657,7 +1657,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         if query.ndim == 2:
             # The opt-in forward path passes the packed projection in query.
             qkv = query
-            if calibrating:
+            if calibrating or num_tokens > QSA_GPU_HISTORY_MAX_ROWS:
                 q, k, v, output_gate = self._project_qkv_gate(qkv, positions)
                 query = q.view(-1, self.num_heads, self.head_dim)
                 key = k.view(-1, self.num_kv_heads, self.head_dim)
@@ -1824,11 +1824,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         index_proj = self.indexer.index_qk_proj
         packed_qkv = getattr(self.qkv_proj, "_sm70_qsa_input_packed", None)
         packed_index = getattr(index_proj, "_sm70_qsa_input_packed", None)
-        if (
-            packed_qkv is not None
-            and packed_index is not None
-            and is_sm70_decode_graph_compiling()
-        ):
+        decode_graph = is_sm70_decode_graph_compiling()
+        if packed_qkv is not None and packed_index is not None and decode_graph:
             qkv, indexer_input = torch.ops.vllm.qwen38_sm70_fp16_qsa_input(
                 hidden_states,
                 self.qkv_proj.weight,
@@ -1839,18 +1836,19 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         else:
             qkv, _ = self.qkv_proj(hidden_states)
         num_tokens = hidden_states.shape[0]
-        fused_prepare = (
-            self.use_fused_qsa_prepare and num_tokens <= QSA_GPU_HISTORY_MAX_ROWS
+        # The decode graph can be traced at a larger batch than it replays.
+        # Let the opaque QSA op select the prepare path from the active rows.
+        fused_prepare = self.use_fused_qsa_prepare and (
+            decode_graph or num_tokens <= QSA_GPU_HISTORY_MAX_ROWS
         )
         if fused_prepare:
-            query = qkv
-            _, k, v = qkv.split((2 * self.q_size, self.kv_size, self.kv_size), dim=-1)
+            query = key = value = qkv
             gate = None
         else:
             q, k, v, gate = self._project_qkv_gate(qkv, positions)
             query = q.view(num_tokens, self.num_heads, self.head_dim)
-        key = k.view(num_tokens, self.num_kv_heads, self.head_dim)
-        value = v.view(num_tokens, self.num_kv_heads, self.head_dim)
+            key = k.view(num_tokens, self.num_kv_heads, self.head_dim)
+            value = v.view(num_tokens, self.num_kv_heads, self.head_dim)
         num_queries = num_tokens if row_indices is None else row_indices.numel()
         if fused_prepare or row_indices is not None:
             attn_output = query.new_empty((num_queries, self.num_heads, self.head_dim))

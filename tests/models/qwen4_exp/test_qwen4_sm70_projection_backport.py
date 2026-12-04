@@ -55,7 +55,7 @@ def test_target_projection_loader_admits_both_checkpoint_formats(
     sm70, monkeypatch, quantization, method, cache_dtype
 ):
     class TargetQSA(nn.Module):
-        pass
+        sm70_qsa_device_history = False
 
     monkeypatch.setattr(qsa, "Qwen4ExpQSAAttention", TargetQSA)
     config = NS(
@@ -213,6 +213,37 @@ def test_output_projection_candidate_and_gdn_fallback(sm70, monkeypatch):
     out = gemv._qwen38_sm70_fp16_gemv(x, weight, gemv._GDN_OUT_SUFFIX, dense_batch=True)
     legacy.assert_called_once_with(out, x, weight)
     native.assert_not_called()
+
+
+@pytest.mark.parametrize("history", (False, True))
+def test_h4_qsa_output_uses_device_history_opt_in(sm70, monkeypatch, history):
+    monkeypatch.delenv(_BATCH)
+    monkeypatch.setattr(gemv, "_exact_runtime_contract", lambda _: True)
+    monkeypatch.setattr(gemv, "_batch_runtime_contract", lambda _: True)
+    config = NS(speculative_config=NS())
+    owner = qsa.Qwen4ExpQSAAttention.__new__(qsa.Qwen4ExpQSAAttention)
+    nn.Module.__init__(owner)
+    owner.sm70_qsa_device_history = history
+    owner.o_proj = _Linear(gemv._QSA_OUT_SUFFIX, (2048, 1024))
+    gemv.enable_qwen38_sm70_fp16_gemv(owner, torch.float16, config)
+    assert owner.o_proj._sm70_qwen38_dense_batch is history
+
+    native = Mock()
+    monkeypatch.setattr(gemv.ops, "qwen4_dense_batch_out_sm70_out", native)
+    for rows in (4, 41):
+        native.reset_mock()
+        x = torch.empty(rows, 1024, dtype=torch.float16)
+        out = gemv._qwen38_sm70_fp16_gemv(
+            x,
+            owner.o_proj.weight,
+            owner.o_proj.prefix,
+            dense_batch=owner.o_proj._sm70_qwen38_dense_batch,
+        )
+        assert out.shape == (rows, 2048)
+        if history and rows == 4:
+            native.assert_called_once_with(out, x, owner.o_proj.weight)
+        else:
+            native.assert_not_called()
 
 
 def test_router_shared_joint_projection_uses_m1_to_m8(sm70, monkeypatch):

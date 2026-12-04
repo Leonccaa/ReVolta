@@ -37,6 +37,8 @@ def _load_operators():
         return None
 
     torch.library.register_fake("vllm_sm70_qsa_indexer::run_batch")(fake)
+    if hasattr(torch.ops.vllm_sm70_qsa_indexer, "run_batch_for_topk"):
+        torch.library.register_fake("vllm_sm70_qsa_indexer::run_batch_for_topk")(fake)
     batched = getattr(torch.ops.vllm_sm70_qsa_indexer, "run_batched_decode", None)
     if batched is not None:
         torch.library.register_fake("vllm_sm70_qsa_indexer::run_batched_decode")(fake)
@@ -68,7 +70,16 @@ def shared_key_reason(q, cache, table, requests, positions, lengths):
 
 
 def maybe_shared_key_scores(
-    q, cache, table, requests, positions, lengths, compress, columns, divisor
+    q,
+    cache,
+    table,
+    requests,
+    positions,
+    lengths,
+    compress,
+    columns,
+    divisor,
+    skip_full_selection=False,
 ):
     reason = shared_key_reason(q, cache, table, requests, positions, lengths)
     if reason is not None:
@@ -77,7 +88,11 @@ def maybe_shared_key_scores(
     scores = torch.empty((q.shape[0], columns), dtype=torch.float32, device=q.device)
     visible = torch.empty(q.shape[0], dtype=torch.int32, device=q.device)
     # One request's rows form a contiguous span in the QSA metadata.
-    torch.ops.vllm_sm70_qsa_indexer.run_batch(
+    native = torch.ops.vllm_sm70_qsa_indexer
+    scorer = native.run_batch
+    if skip_full_selection:
+        scorer = getattr(native, "run_batch_for_topk", scorer)
+    scorer(
         scores,
         visible,
         q,

@@ -64,6 +64,15 @@ def test_qwen4_dense_batch_matches_linear(m, n, k):
     torch.testing.assert_close(actual, F.linear(x, weight), rtol=2e-3, atol=2e-3)
 
 
+def test_qwen4_qsa_shared_memory_output_matches_linear():
+    torch.manual_seed(20930)
+    x = torch.randn(4, 1024, dtype=torch.float16, device="cuda")
+    weight = torch.randn(2048, 1024, dtype=torch.float16, device="cuda") * 0.02
+    actual = torch.empty(4, 2048, dtype=x.dtype, device=x.device)
+    torch.ops._C.qwen4_dense_batch_out_sm70_out(actual, x, weight)
+    torch.testing.assert_close(actual, F.linear(x, weight), rtol=2e-3, atol=2e-3)
+
+
 @pytest.mark.parametrize("m,n,k", ((1, 512, 2560), (17, 512, 2560), (2, 640, 2560)))
 def test_dense_batch_unsupported_geometry(m, n, k):
     x = torch.empty(m, k, dtype=torch.float16, device="cuda")

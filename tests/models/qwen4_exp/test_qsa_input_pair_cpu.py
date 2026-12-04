@@ -123,6 +123,7 @@ def test_target_pair_preparation_scope(monkeypatch, k, n, quant, dflash, admitte
         # Only QSA's two projections participate in model-load preparation.
         owner = qsa.Qwen4ExpQSAAttention.__new__(qsa.Qwen4ExpQSAAttention)
         nn.Module.__init__(owner)
+        owner.sm70_qsa_device_history = False
         owner.qkv_proj = Linear("model.layers.3.self_attn.qkv_proj", n)
         owner.indexer = nn.Module()
         owner.indexer.index_qk_proj = Linear(
@@ -206,3 +207,40 @@ def test_target_forward_passes_projected_indices_only_during_decode(monkeypatch)
     index_proj.assert_not_called()
     torch.testing.assert_close(side_input.call_args.args[0], idx[:3, :512])
     torch.testing.assert_close(side_input.call_args.args[1], idx[:3, 512:])
+
+
+def test_h4_decode_graph_leaves_prepare_dispatch_to_attention_op(monkeypatch):
+    rows = 32
+    x = torch.empty(rows, 2048)
+    qkv = torch.empty(rows, 2560)
+    prepare = Mock(
+        return_value=(
+            torch.empty(rows, 1024),
+            torch.empty(rows, 256),
+            torch.empty(rows, 256),
+            torch.empty(rows, 1024),
+        )
+    )
+    attention_call = Mock()
+    monkeypatch.setattr(qsa, "current_platform", NS(opaque_attention_op=lambda: False))
+    monkeypatch.setattr(qsa, "qwen4_exp_qsa_with_output", attention_call)
+    owner = NS(
+        qkv_proj=lambda _: (qkv, None),
+        indexer=NS(index_qk_proj=NS()),
+        num_heads=4,
+        num_kv_heads=1,
+        head_dim=256,
+        layer_name="model.layers.3.self_attn",
+        use_fused_qsa_prepare=True,
+        _project_qkv_gate=prepare,
+        o_proj=lambda y: (y, None),
+    )
+    positions = torch.arange(rows)
+    with sm70_decode_graph_compilation():
+        qsa.Qwen4ExpQSAAttention.forward(owner, positions, None, x)
+    assert attention_call.call_args.args[2] is qkv
+    prepare.assert_not_called()
+
+    qsa.Qwen4ExpQSAAttention.forward(owner, positions, None, x)
+    prepare.assert_called_once_with(qkv, positions)
+    assert attention_call.call_args.args[2].shape == (rows, 4, 256)

@@ -1279,6 +1279,8 @@ def qsa_mqa_paged(
     shared_key_scoring: bool = False,
     index_dcp_world_size: int = 1,
     index_dcp_rank: int = 0,
+    *,
+    skip_full_selection: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute QSA scores directly from a paged compressed-key cache.
 
@@ -1288,6 +1290,9 @@ def qsa_mqa_paged(
     length, so it receives equivalent local values instead (see
     ``_shared_key_local_inputs``); each local column's score is computed
     exactly as for the matching global column.
+
+    The compact selector can request visibility alone for rows it fully
+    selects. The scores of those rows must then stay unread.
     """
 
     _validate_mqa(q)
@@ -1346,6 +1351,7 @@ def qsa_mqa_paged(
             compress_ratio,
             columns,
             score_divisor,
+            skip_full_selection,
         )
         if result is not None:
             return result
@@ -2202,6 +2208,11 @@ def qsa_select_paged_tokens(
         if exact_topk
         else torch.empty((_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device)
     )
+    score_kwargs = (
+        {"skip_full_selection": True}
+        if compact_topk_expand is not None and paged_columns >= 2048
+        else {}
+    )
     for row_start in range(0, rows, rows_per_chunk):
         row_end = min(row_start + rows_per_chunk, rows)
         row_slice = slice(row_start, row_end)
@@ -2269,6 +2280,7 @@ def qsa_select_paged_tokens(
                 compress_ratio,
                 num_columns=paged_columns,
                 shared_key_scoring=shared_key_scoring,
+                **score_kwargs,
                 **shard_kwargs,
             )
             topk_columns = paged_columns

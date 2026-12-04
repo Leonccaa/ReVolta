@@ -29,29 +29,45 @@ CASES = [
     (1, 5, 2560, 7),
     (4, 5, 4096, 7),
 ]
+FLASH_NEXT_HEADS = (16, 48)
+# Qwen4-35B-A3B: TP4 shards hold 4 key and 8 value heads, a 2048-wide QKV row
+# inside the 3072-wide QKVZ projection. MTP3 (q4), MTP4 (q5) and DFlash (q8).
+QWEN4_HEADS = (16, 32)
+QWEN4_CASES = [
+    (1, 4, 3072, 6),
+    (4, 4, 3072, 6),
+    (8, 4, 2048, 6),
+    (1, 5, 3072, 7),
+    (2, 8, 3072, 10),
+    (8, 8, 3072, 10),
+]
 
 
-def _make_layer(batch, tokens, slots, conv, ssm, weight):
+def _make_layer(batch, tokens, slots, conv, ssm, weight, heads=FLASH_NEXT_HEADS):
     layer = object.__new__(gdn.QwenGatedDeltaNetAttention)
     torch.nn.Module.__init__(layer)
     layer.prefix = "gdn"
     layer.tp_size = 4
-    layer.num_k_heads, layer.num_v_heads = 16, 48
+    layer.num_k_heads, layer.num_v_heads = heads
     layer.head_k_dim = layer.head_v_dim = 128
+    v_heads = heads[1] // 4
+    qkv_width = (2 * heads[0] + heads[1]) // 4 * 128
     layer.enable_packed_recurrent_decode = False
     layer.enable_sm70_dflash2_fused_gdn_verify = False
     layer.enable_sm70_fused_sigmoid_mixed_qkv = True
     layer.spec_state_replay = True
+    layer._native_gdn_verify = False
+    layer._native_spec_replay = None
     layer.activation = "silu"
     layer.conv1d = SimpleNamespace(weight=weight.unsqueeze(1), bias=None)
     layer.kv_cache = (conv, ssm)
-    layer.A_log = torch.linspace(-1, 1, 12, device=conv.device)
-    layer.dt_bias = torch.linspace(-0.5, 0.5, 12, device=conv.device)
+    layer.A_log = torch.linspace(-1, 1, v_heads, device=conv.device)
+    layer.dt_bias = torch.linspace(-0.5, 0.5, v_heads, device=conv.device)
     layer._replay_slots = slots
-    layer._replay_qkv = conv.new_empty(tokens, 2560)
-    layer._replay_a = conv.new_empty(tokens, 12)
-    layer._replay_b = conv.new_empty(tokens, 12)
-    layer._replay_out = conv.new_empty(1, tokens, 12, 128)
+    layer._replay_qkv = conv.new_empty(tokens, qkv_width)
+    layer._replay_a = conv.new_empty(tokens, v_heads)
+    layer._replay_b = conv.new_empty(tokens, v_heads)
+    layer._replay_out = conv.new_empty(1, tokens, v_heads, 128)
     layer._replay_table = torch.full(
         (batch, slots + 1), PAD_SLOT_ID, dtype=torch.int32, device=conv.device
     )
@@ -59,10 +75,22 @@ def _make_layer(batch, tokens, slots, conv, ssm, weight):
     return layer
 
 
-def check_verify(batch, q, row_stride, history, device, *, graph=False, fuse=True):
+def check_verify(
+    batch,
+    q,
+    row_stride,
+    history,
+    device,
+    *,
+    graph=False,
+    fuse=True,
+    heads=FLASH_NEXT_HEADS,
+):
     """Run the target's opaque recurrent op and accepted replay on one TP4 shard."""
     slots = history - 2
     tokens = batch * q
+    v_heads = heads[1] // 4
+    qkv_width = (2 * heads[0] + heads[1]) // 4 * 128
     gen = torch.Generator().manual_seed(17)
 
     def rand(*shape, dtype=torch.float16):
@@ -72,17 +100,18 @@ def check_verify(batch, q, row_stride, history, device, *, graph=False, fuse=Tru
         return torch.tensor(values, dtype=torch.int32, device=device)
 
     raw = rand(tokens, row_stride)
-    conv = rand(batch + 1, history, 2560)
+    conv = rand(batch + 1, history, qkv_width)
     if gdn.is_conv_state_dim_first():
         conv = conv.transpose(1, 2).contiguous()
-    ssm = rand(batch + 1, 12, 128, 128, dtype=torch.float32)
-    weight, a, b = rand(2560, 4), rand(tokens, 12), rand(tokens, 12)
+    ssm = rand(batch + 1, v_heads, 128, 128, dtype=torch.float32)
+    weight = rand(qkv_width, 4)
+    a, b = rand(tokens, v_heads), rand(tokens, v_heads)
     layers = [
-        _make_layer(batch, tokens, slots, conv.clone(), ssm.clone(), weight)
+        _make_layer(batch, tokens, slots, conv.clone(), ssm.clone(), weight, heads)
         for _ in range(2)
     ]
     inputs = [raw.clone(), raw.clone()]
-    outputs = [raw.new_empty(tokens + 1, 12, 128) for _ in layers]
+    outputs = [raw.new_empty(tokens + 1, v_heads, 128) for _ in layers]
     state_ids = i32([[PAD_SLOT_ID] * slots for _ in range(tokens)])
     selectors = i32([1] * tokens)
     cu = i32([0] * (tokens + 1))
@@ -140,7 +169,7 @@ def check_verify(batch, q, row_stride, history, device, *, graph=False, fuse=Tru
             ),
         ):
             args = (
-                inputs[index][:, :2560],
+                inputs[index][:, :qkv_width],
                 b,
                 a,
                 outputs[index],
@@ -245,6 +274,16 @@ def test_gdn_verify_preprocess(monkeypatch, batch, q, row_stride, history):
         gdn.current_platform, "is_device_capability", lambda cap: cap == 70
     )
     check_verify(batch, q, row_stride, history, torch.device("cpu"))
+
+
+@pytest.mark.parametrize("batch,q,row_stride,history", QWEN4_CASES)
+def test_gdn_verify_preprocess_qwen4_geometry(
+    monkeypatch, batch, q, row_stride, history
+):
+    monkeypatch.setattr(
+        gdn.current_platform, "is_device_capability", lambda cap: cap == 70
+    )
+    check_verify(batch, q, row_stride, history, torch.device("cpu"), heads=QWEN4_HEADS)
 
 
 def test_ragged_verify_uses_original_conv(monkeypatch):

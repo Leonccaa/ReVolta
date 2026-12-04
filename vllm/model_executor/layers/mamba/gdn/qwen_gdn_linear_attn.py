@@ -6033,8 +6033,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         query_len = attn_metadata.max_query_len
         num_spec_reqs = attn_metadata.num_spec_decodes
-        num_k_heads = self.num_k_heads // self.tp_size
-        num_v_heads = self.num_v_heads // self.tp_size
         fuse_conv_zero = (
             self.spec_state_replay
             and spec_sequence_masks is not None
@@ -6053,7 +6051,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and ssm_state.dtype == torch.float32
             and self._replay_reads_strided_qkv(mixed_qkv)
             and core_attn_out.is_contiguous()
-            and num_v_heads == 3 * num_k_heads
             and self.head_k_dim == self.head_v_dim == 128
             and self._mixed_qkv_verify_geometry_supported()
         )

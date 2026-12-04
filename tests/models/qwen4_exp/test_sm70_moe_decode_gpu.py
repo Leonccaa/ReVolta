@@ -1,0 +1,103 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+from torch.nn import functional as F
+
+from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.experts.skinny_sm70_moe import (
+    Nvfp4SkinnySm70Experts,
+    _ScaleCaches,
+)
+from vllm.model_executor.layers.fused_moe.router.fused_topk_router import fused_topk
+from vllm.models.qwen4_exp.nvidia import sm70_moe_decode as moe
+from vllm.v1.worker.workspace import WorkspaceManager
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0),
+    reason="Requires SM70 native MoE",
+)
+
+
+@torch.inference_mode()
+def test_qwen4_block_matches_stepwise_skinny(monkeypatch):
+    monkeypatch.setattr(
+        torch.backends.cuda.matmul, "allow_fp16_reduced_precision_reduction", False
+    )
+    assert moe._enabled()
+    device = torch.device("cuda")
+    manager = WorkspaceManager(device)
+    monkeypatch.setattr(moe, "current_workspace_manager", lambda: manager)
+    moe._workspace(moe.MAX_ROWS)
+    manager.lock()
+    gen = torch.Generator(device=device).manual_seed(43)
+
+    def fp16(shape, std):
+        return torch.randn(shape, generator=gen, device=device).mul_(std).half()
+
+    def codes(shape):
+        # Generate directly in the fragment layout consumed by both arms.
+        return torch.randint(
+            256, shape, generator=gen, device=device, dtype=torch.uint8
+        )
+
+    def scales(shape):
+        return torch.randint(
+            53, 59, shape, generator=gen, device=device, dtype=torch.uint8
+        )
+
+    w13 = codes((256, 256, 1024))
+    w2 = codes((256, 2048, 64))
+    router_w = fp16((256, 2048), 0.03)
+    up_w = fp16((256, 2048), 0.03)
+    down_w = fp16((2048, 128), 0.03)
+    gate_w = fp16((1, 2048), 0.03)
+    shared = SimpleNamespace(
+        gate_up_proj=SimpleNamespace(weight=up_w),
+        down_proj=SimpleNamespace(weight=down_w),
+    )
+    block = SimpleNamespace(
+        gate=SimpleNamespace(weight=router_w),
+        shared_expert_gate=SimpleNamespace(weight=gate_w),
+        shared_expert=shared,
+        experts=SimpleNamespace(w13_weight=w13, w2_weight=w2),
+        _sm70_moe_shared_up=None,
+    )
+    moe._packed_shared_up(block, shared)
+    experts = Nvfp4SkinnySm70Experts.__new__(Nvfp4SkinnySm70Experts)
+    experts.quant_config = SimpleNamespace(gemm1_clamp_limit=None)
+    experts._scale_mode = 0
+    experts._scale_caches = _ScaleCaches(
+        [],
+        [],
+        torch.full((256,), 2**-6, device=device, dtype=torch.float32),
+        torch.full((256,), 2**-5, device=device, dtype=torch.float32),
+        scales((256, 256, 128)),
+        scales((256, 2048, 8)),
+    )
+
+    def ordinary_skinny(x):
+        weights, ids, _ = fused_topk(x, F.linear(x, router_w), 8, True)
+        routed = torch.empty_like(x)
+        experts._apply_grouped(
+            routed, x, w13, w2, weights, ids, MoEActivation.SILU, None, False
+        )
+        gate, up = F.linear(x, up_w).chunk(2, dim=-1)
+        shared_output = F.linear(F.silu(gate) * up, down_w)
+        return routed + shared_output * F.linear(x, gate_w).sigmoid()
+
+    for rows in (4, 16):
+        x = fp16((rows, 2048), 0.5)
+        expected = ordinary_skinny(x)
+        actual = moe._local_output(x, block, experts)
+        torch.testing.assert_close(actual, expected, atol=2e-3, rtol=1e-2)
+        graph = torch.cuda.CUDAGraph()
+        torch.accelerator.synchronize()
+        with torch.cuda.graph(graph):
+            captured = moe._local_output(x, block, experts)
+        x.mul_(0.875)
+        graph.replay()
+        torch.testing.assert_close(captured, ordinary_skinny(x), atol=2e-3, rtol=1e-2)

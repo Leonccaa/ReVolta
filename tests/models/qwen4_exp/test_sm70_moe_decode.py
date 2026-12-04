@@ -1,0 +1,259 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from vllm.model_executor.layers.fused_moe.experts.skinny_sm70_moe import (
+    Nvfp4SkinnySm70Experts,
+    _ScaleCaches,
+)
+from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4FusedMoE
+from vllm.models.qwen4_exp.nvidia import sm70_moe_decode as moe
+from vllm.v1.worker.workspace import WorkspaceManager
+
+
+@pytest.mark.parametrize(
+    "quant,tp,hidden,skinny,sm70,expected",
+    [
+        ("modelopt_fp4", 4, 2048, True, True, True),
+        ("modelopt_mixed", 4, 2048, True, True, True),
+        ("fp8", 4, 2048, True, True, False),
+        ("modelopt_fp4", 4, 2560, True, True, False),
+        ("modelopt_fp4", 2, 2048, True, True, False),
+        ("modelopt_fp4", 4, 2048, False, True, False),
+        ("modelopt_fp4", 4, 2048, True, False, False),
+    ],
+)
+def test_qwen4_block_candidate(monkeypatch, quant, tp, hidden, skinny, sm70, expected):
+    monkeypatch.setattr(moe.envs, "VLLM_SM70_NVFP4_QWEN38_MOE_W2_DIRECT_REDUCE", True)
+    monkeypatch.setattr(moe.current_platform, "is_cuda", lambda: True)
+    monkeypatch.setattr(moe.current_platform, "is_device_capability", lambda _: sm70)
+    method = ModelOptNvFp4FusedMoE.__new__(ModelOptNvFp4FusedMoE)
+    method.experts_cls = Nvfp4SkinnySm70Experts
+    block = SimpleNamespace(
+        tp_size=tp,
+        n_routed_experts=256,
+        experts=SimpleNamespace(
+            quant_method=method,
+            moe_config=SimpleNamespace(
+                dp_size=1,
+                ep_size=1,
+                pcp_size=1,
+                hidden_dim=hidden,
+                intermediate_size_per_partition=128,
+                experts_per_token=8,
+            ),
+        ),
+        shared_expert=SimpleNamespace(
+            gate_up_proj=SimpleNamespace(
+                weight=torch.empty(256, 2048, device="meta"),
+                quant_method=UnquantizedLinearMethod(),
+            ),
+            down_proj=SimpleNamespace(
+                weight=torch.empty(2048, 128, device="meta"),
+                quant_method=UnquantizedLinearMethod(),
+            ),
+        ),
+    )
+    config = SimpleNamespace(
+        kernel_config=SimpleNamespace(sm70_skinny_moe=skinny),
+        model_config=SimpleNamespace(quantization=quant, dtype=torch.float16),
+        lora_config=None,
+    )
+    assert moe.is_candidate(block, config) is expected
+    if expected:
+        monkeypatch.setattr(
+            moe.envs, "VLLM_SM70_NVFP4_QWEN38_MOE_W2_DIRECT_REDUCE", False
+        )
+        assert not moe.is_candidate(block, config)
+
+
+@pytest.mark.parametrize(
+    "clamp,corrected,expected",
+    [(None, False, True), (7.0, False, False), (None, True, False)],
+)
+def test_loaded_experts_admission(clamp, corrected, expected):
+    runner = moe.MoERunner.__new__(moe.MoERunner)
+    torch.nn.Module.__init__(runner)
+    runner.can_defer_tp_reduce = lambda: True
+    runner.routed_scaling_factor = 1.0
+    runner.router = (
+        SimpleNamespace(e_score_correction_bias=torch.ones(256))
+        if corrected
+        else moe.FusedTopKRouter(top_k=8, global_num_experts=256)
+    )
+    experts = Nvfp4SkinnySm70Experts.__new__(Nvfp4SkinnySm70Experts)
+    experts.quant_config = SimpleNamespace(gemm1_clamp_limit=clamp)
+    layer = SimpleNamespace(
+        runner=runner,
+        quant_method=SimpleNamespace(moe_kernel=SimpleNamespace(fused_experts=experts)),
+        activation=moe.MoEActivation.SILU,
+        w13_weight=torch.empty(256, 256, 1024, dtype=torch.uint8, device="meta"),
+        w2_weight=torch.empty(256, 2048, 64, dtype=torch.uint8, device="meta"),
+    )
+    assert moe._loaded_experts(SimpleNamespace(experts=layer)) is (
+        experts if expected else None
+    )
+
+
+@pytest.mark.parametrize(
+    "rows,uniform,prefill,enabled,loaded,expected",
+    [
+        (4, True, None, True, True, True),
+        (8, True, None, True, True, True),
+        (12, False, False, True, True, True),
+        (40, True, None, True, True, True),
+        (41, True, None, True, True, False),
+        (64, True, None, True, True, False),
+        (4, False, True, True, True, False),
+        (4, False, None, True, True, False),
+        (4, True, None, False, True, False),
+        (4, True, None, True, False, False),
+    ],
+)
+def test_qwen4_forward_or_original(
+    monkeypatch, rows, uniform, prefill, enabled, loaded, expected
+):
+    name = "layers.0.mlp"
+    x = torch.empty(rows, 2048, dtype=torch.float16)
+    local, reduced, fallback = (torch.empty_like(x) for _ in range(3))
+    runner = moe.MoERunner.__new__(moe.MoERunner)
+    torch.nn.Module.__init__(runner)
+    runner._encode_layer_name = lambda: "from_forward_context"
+    block = SimpleNamespace(experts=SimpleNamespace(runner=runner))
+    context = SimpleNamespace(
+        no_compile_layers={name: block},
+        is_uniform_decode=uniform,
+        additional_kwargs={} if prefill is None else {"qsa_has_prefill": prefill},
+    )
+    calls = []
+
+    def consume(name):
+        assert name == "from_forward_context"
+        calls.append("layer")
+
+    def run(input_, block_, experts):
+        assert input_ is x and block_ is block and experts is loaded
+        calls.append("local")
+        return local
+
+    def reduce(input_, width):
+        assert input_ is local and width == 2048
+        calls.append("tp")
+        return reduced
+
+    def original(block_, input_):
+        assert block_ is block and input_ is x
+        calls.append("original")
+        return fallback
+
+    monkeypatch.setattr(moe, "get_forward_context", lambda: context)
+    monkeypatch.setattr(moe, "get_layer_from_name", consume)
+    monkeypatch.setattr(moe, "_enabled", lambda: enabled)
+    monkeypatch.setattr(moe, "_loaded_experts", lambda _: loaded or None)
+    monkeypatch.setattr(moe, "_local_output", run)
+    monkeypatch.setattr(runner, "_maybe_reduce_final_output", reduce)
+    monkeypatch.setattr(moe.Qwen3NextSparseMoeBlock, "forward", original)
+    assert moe._forward(x, name) is (reduced if expected else fallback)
+    assert calls == (["layer", "local", "tp"] if expected else ["original"])
+
+
+@pytest.mark.parametrize(
+    "rows,fused_projection,first",
+    [
+        (1, True, ["joint"]),
+        (1, False, ["silu"]),
+        (4, True, ["joint"]),
+        (4, False, ["router", "shared_up"]),
+        (5, True, ["joint"]),
+        (8, True, ["joint"]),
+        (10, True, ["router", "shared_up"]),
+        (12, True, ["router", "shared_up"]),
+        (15, True, ["router", "shared_up"]),
+        (16, True, ["router", "shared_up"]),
+        (40, True, ["shared_up"]),
+    ],
+)
+def test_qwen4_native_stage_order(monkeypatch, rows, fused_projection, first):
+    manager = WorkspaceManager(torch.device("cpu"))
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    monkeypatch.setattr(moe, "current_workspace_manager", lambda: manager)
+    reserved = moe._workspace(moe.MAX_ROWS)
+    manager.lock()
+    calls = []
+    native = torch.ops._C
+    for name, label in (
+        ("qwen38_dense_batch_sm70_out", "router"),
+        ("qwen38_shared_up_batch_fp32_sm70_out", "shared_up"),
+        ("silu_and_mul", "silu"),
+    ):
+        monkeypatch.setattr(
+            native, name, lambda *args, label=label: calls.append(label), raising=False
+        )
+    joint = "qwen38_router_shared_up_batch_fp32_sm70_out"
+    if fused_projection:
+        monkeypatch.setattr(
+            native, joint, lambda *args: calls.append("joint"), raising=False
+        )
+    else:
+        monkeypatch.delattr(native, joint, raising=False)
+
+    def plan(weights, perm, gids, goff, logits):
+        assert logits.shape == (rows, 256)
+        assert weights.dtype == torch.float32 and weights.shape == (rows, 8)
+        assert all(t.dtype == torch.int32 for t in (perm, gids, goff))
+        assert (perm.numel(), gids.numel(), goff.numel()) == (
+            8 * rows,
+            8 * rows,
+            8 * rows + 1,
+        )
+        assert logits.data_ptr() == reserved[0].data_ptr()
+        calls.append("plan")
+
+    def w13(*args):
+        assert args[7] == 8 and args[8].shape == (8 * rows, 128)
+        assert args[9:] == (rows, 8 if 6 <= rows <= 12 else 16, 0)
+        calls.append("w13_silu")
+
+    def w2(out, inter, *args):
+        assert out.shape == (rows, 2048) and inter.shape == (8 * rows, 128)
+        assert args[-4].shape == (rows, 128)
+        assert args[-3].shape == (2048, 128) and args[-2].shape == (1, 2048)
+        calls.append("w2_reduce_shared")
+
+    monkeypatch.setattr(
+        torch.ops.vllm_sm70_router, "select_and_plan_e256_k8", plan, raising=False
+    )
+    monkeypatch.setattr(native, "skinny_moe_qpn_w13_silu_sm70", w13, raising=False)
+    monkeypatch.setattr(
+        native, "skinny_moe_qpn_w2_reduce_shared_sm70", w2, raising=False
+    )
+    x = torch.zeros(rows, 2048, dtype=torch.float16)
+    fp16 = dict(dtype=torch.float16)
+    block = SimpleNamespace(
+        gate=SimpleNamespace(weight=torch.zeros((256, 2048), **fp16)),
+        shared_expert_gate=SimpleNamespace(weight=torch.empty((1, 2048), **fp16)),
+        shared_expert=SimpleNamespace(
+            gate_up_proj=SimpleNamespace(weight=torch.zeros((256, 2048), **fp16)),
+            down_proj=SimpleNamespace(weight=torch.empty((2048, 128), **fp16)),
+        ),
+        experts=SimpleNamespace(w13_weight=None, w2_weight=None),
+        _sm70_moe_shared_up=None,
+    )
+    experts = Nvfp4SkinnySm70Experts.__new__(Nvfp4SkinnySm70Experts)
+    experts._scale_mode = 0
+    experts._scale_caches = _ScaleCaches(
+        [], [], torch.empty(0), torch.empty(0), torch.empty(0), torch.empty(0)
+    )
+    assert moe._local_output(x, block, experts).shape == x.shape
+    assert calls == [*first, "plan", "w13_silu", "w2_reduce_shared"]
+    packed = block._sm70_moe_shared_up
+    assert packed.shape == (8, 128, 2, 32, 8)
+    block.shared_expert.gate_up_proj.weight.fill_(1)
+    moe.refresh_shared_up(block)
+    assert block._sm70_moe_shared_up is packed
+    assert torch.all(packed == 1)

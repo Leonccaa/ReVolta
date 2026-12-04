@@ -100,6 +100,7 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, get_kv_quant_mode
 
 from ..config import Qwen4ExpConfig
+from . import sm70_moe_decode
 from .hyperconnection import (
     GatedResidual,
     HCTensorParallelPartial,
@@ -368,6 +369,8 @@ def hc_stream_mean(hidden_states: torch.Tensor, hc_count: int) -> torch.Tensor:
 class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
     """Qwen3Next MoE with Qwen4Exp HC validation."""
 
+    _sm70_moe_shared_up: torch.Tensor | None
+
     def __init__(self, vllm_config: VllmConfig, prefix: str = "") -> None:
         parallel_config = vllm_config.parallel_config
         if parallel_config.use_sequence_parallel_moe:
@@ -389,6 +392,28 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
             num_redundant_experts=self.n_redundant_experts,
             include_fused=True,
         )
+        self._sm70_moe_decode_name: str | None = None
+        if sm70_moe_decode.is_candidate(self, vllm_config):
+            self._sm70_moe_decode_name = prefix
+            self.register_buffer("_sm70_moe_shared_up", None, persistent=False)
+            vllm_config.compilation_config.static_forward_context[prefix] = self
+
+    def forward(
+        self, hidden_states: torch.Tensor, *, reduce_results: bool = True
+    ) -> torch.Tensor:
+        if reduce_results and self._sm70_moe_decode_name is not None:
+            return torch.ops.vllm.qwen4_sm70_moe_decode(
+                hidden_states, self._sm70_moe_decode_name
+            )
+        return super().forward(hidden_states, reduce_results=reduce_results)
+
+    def reserve_capture_workspace(self) -> None:
+        if self._sm70_moe_decode_name is not None:
+            sm70_moe_decode.reserve_capture_workspace(self)
+
+    def refresh_derived_weights(self) -> None:
+        if self._sm70_moe_decode_name is not None:
+            sm70_moe_decode.refresh_shared_up(self)
 
 
 class Qwen4ExpDecoderLayer(nn.Module):

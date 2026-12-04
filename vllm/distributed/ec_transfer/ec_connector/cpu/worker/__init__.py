@@ -10,7 +10,6 @@ blocks to copy in each direction.
 from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
-from itertools import chain
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -324,12 +323,7 @@ class ECCPUWorker:
         # copying unconditionally means every participating rank reports each
         # transfer exactly once, which is what the scheduler counts to release
         # the pin.
-        # Ordered by first block so entries that neighbour each other in the
-        # region land next to each other in the destination and coalesce into
-        # one descriptor. Every loop below consumes this same order.
-        load_items = sorted(
-            connector_metadata.loads.items(), key=lambda kv: kv[1][1][0]
-        )
+        load_items = list(connector_metadata.loads.items())
         total_blocks = sum(len(block_ids) for _, (_, block_ids, _) in load_items)
 
         stream = self._acquire_stream()
@@ -337,25 +331,30 @@ class ECCPUWorker:
         start_event = self._acquire_event()
         end_event = self._acquire_event()
         with current_platform.stream(stream):
-            # Single contiguous destination buffer for all loads.
-            dst_buf = torch.empty(
-                total_blocks, block_size, dtype=torch.int8, device=device_type
-            )
-            dst_buf.record_stream(compute_stream)
-            # See save_caches: device addresses are added up in uint64.
-            dst_buf_base = np.uint64(dst_buf.data_ptr())
-
             bufs = self._buf_pool.acquire(total_blocks)
-            slots, first_blocks, num_blocks = _coalesce_runs(
-                list(chain.from_iterable(ids for _, (_, ids, _) in load_items))
-            )
-            bufs.add_copies(
-                0,
-                src_base + first_blocks * block_size,
-                dst_buf_base + slots.astype(np.uint64) * np.uint64(block_size),
-                num_blocks * block_size,
-            )
-            op_idx = slots.size
+            op_idx = 0
+            # One destination per entry: the scheduler evicts and accounts for
+            # entries one by one, so an entry must not keep the memory of
+            # others loaded in the same step alive. Runs therefore coalesce
+            # only within an entry.
+            for mm_hash, (_, block_ids, shape) in load_items:
+                dst = torch.empty(
+                    len(block_ids), block_size, dtype=torch.int8, device=device_type
+                )
+                dst.record_stream(compute_stream)
+                # See save_caches: device addresses are added up in uint64.
+                dst_base = np.uint64(dst.data_ptr())
+                slots, first_blocks, num_blocks = _coalesce_runs(block_ids)
+                bufs.add_copies(
+                    op_idx,
+                    src_base + first_blocks * block_size,
+                    dst_base + slots.astype(np.uint64) * np.uint64(block_size),
+                    num_blocks * block_size,
+                )
+                op_idx += slots.size
+                flat = dst.view(dtype).reshape(-1)
+                encoder_cache[mm_hash] = flat[: shape[0] * shape[1]].view(shape)
+
             src_ptrs = bufs.src_ptrs[:op_idx]
             dst_ptrs = bufs.dst_ptrs[:op_idx]
             sizes = bufs.sizes[:op_idx]
@@ -373,14 +372,6 @@ class ECCPUWorker:
                     num_bytes=total_blocks * block_size,
                 )
             )
-
-            # Slice contiguous buffer into per-hash views.
-            offset = 0
-            for mm_hash, (_, block_ids, shape) in load_items:
-                n = len(block_ids)
-                flat = dst_buf[offset : offset + n].view(dtype).reshape(-1)
-                encoder_cache[mm_hash] = flat[: shape[0] * shape[1]].view(shape)
-                offset += n
 
         current_platform.current_stream().wait_stream(stream)
 

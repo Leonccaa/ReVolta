@@ -21,6 +21,7 @@ Mocking policy
 """
 
 import contextlib
+import ctypes
 import logging
 import time
 import uuid
@@ -444,17 +445,19 @@ def test_start_load_caches_copies_with_correct_shape_dtype_and_bytes(make_worker
 @pytest.mark.parametrize(
     "loads,expected_sizes",
     [
-        ({"a": [2, 3], "b": [4, 5]}, [4 * _BLOCK_SIZE_BYTES]),
-        ({"b": [4, 5], "a": [2, 3]}, [4 * _BLOCK_SIZE_BYTES]),
-        ({"a": [2, 3], "b": [6, 7]}, [2 * _BLOCK_SIZE_BYTES] * 2),
+        ({"a": [2, 3, 4]}, [3 * _BLOCK_SIZE_BYTES]),
+        ({"a": [2, 3, 6]}, [2 * _BLOCK_SIZE_BYTES, _BLOCK_SIZE_BYTES]),
+        ({"a": [2, 3], "b": [4, 5]}, [2 * _BLOCK_SIZE_BYTES] * 2),
     ],
-    ids=["adjacent-entries", "adjacent-entries-reversed", "gap-between-entries"],
+    ids=["one-run", "gap-within-entry", "adjacent-entries"],
 )
-def test_start_load_caches_coalesces_across_entries(make_worker, loads, expected_sizes):
-    """Blocks adjacent in the region share a descriptor across entries too.
+def test_start_load_caches_coalesces_only_within_entries(
+    make_worker, loads, expected_sizes
+):
+    """Blocks adjacent in the region share a descriptor only within an entry.
 
-    Entries are ordered by first block, so whether they coalesce follows from
-    the region layout rather than the order the scheduler dispatched them.
+    Each entry has its own destination, so a run cannot span two entries even
+    when their blocks neighbour each other in the region.
     """
     worker = make_worker()
     captured: list[list[int]] = []
@@ -466,6 +469,49 @@ def test_start_load_caches_coalesces_across_entries(make_worker, loads, expected
         worker.start_load_caches({}, _meta(loads=loads))
 
     assert captured == [expected_sizes]
+
+
+def test_start_load_caches_gives_each_entry_its_own_storage(make_worker, monkeypatch):
+    """Entries loaded in one step must not share memory.
+
+    The scheduler evicts and accounts for encoder cache entries one at a time.
+    If entries were views of one step-wide buffer, evicting one would free
+    nothing while another from the same step stayed resident. Runs on CPU: the
+    batched DMA is replaced by a host copy of each descriptor and the stream
+    primitives by no-ops; the allocation and descriptors are the real ones.
+    """
+    worker_module = "vllm.distributed.ec_transfer.ec_connector.cpu.worker"
+    platform = MagicMock(device_type="cpu")
+    platform.stream.return_value = contextlib.nullcontext()
+    monkeypatch.setattr(f"{worker_module}.current_platform", platform)
+    monkeypatch.setattr(torch.Tensor, "record_stream", lambda self, stream: None)
+
+    def host_copy(src, dst, sizes, **kw):
+        for s, d, n in zip(src.tolist(), dst.tolist(), sizes.tolist()):
+            ctypes.memmove(d, s, n)
+
+    monkeypatch.setattr(f"{worker_module}.swap_blocks_batch", host_copy)
+
+    worker = make_worker()
+    monkeypatch.setattr(worker, "_acquire_event", MagicMock)
+    a_blocks, b_blocks = [2, 3], [4, 5]
+    for block_idx in a_blocks + b_blocks:
+        worker._region.blocks[block_idx].fill_(block_idx)
+
+    encoder_cache: dict[str, torch.Tensor] = {}
+    worker.start_load_caches(encoder_cache, _meta(loads={"a": a_blocks, "b": b_blocks}))
+
+    for mm_hash, block_ids in (("a", a_blocks), ("b", b_blocks)):
+        entry = encoder_cache[mm_hash]
+        expected = worker._region.blocks[block_ids].reshape(-1)
+        assert torch.equal(entry.reshape(-1).view(torch.int8), expected)
+        assert entry.untyped_storage().nbytes() == len(block_ids) * _BLOCK_SIZE_BYTES, (
+            f"{mm_hash} holds memory beyond its own blocks"
+        )
+
+    survivor = encoder_cache["b"]
+    del encoder_cache["a"]
+    assert survivor.untyped_storage().nbytes() == len(b_blocks) * _BLOCK_SIZE_BYTES
 
 
 @_requires_accelerator

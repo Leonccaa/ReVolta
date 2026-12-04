@@ -124,6 +124,46 @@ def test_qwen4_router_shared_up_rows_match_reference(m):
         _graph_rows_match_chunks(op, (router, shared), (x, router_w, packed), 8)
 
 
+_FLASH_NEXT_WIDE_ROWS = (16, 17, 24, 32, 33, 40, 41, 48, 64)
+
+
+@pytest.mark.parametrize("n,k", ((512, 2560), (2560, 1536)))
+@pytest.mark.parametrize("m", _FLASH_NEXT_WIDE_ROWS)
+def test_flash_next_dense_batch_wide_rows_match_linear(m, n, k):
+    # Flash-Next router [512, 2560] and output projection [2560, 1536]: one
+    # launch over 17..64 rows; each row equals the M <= 8 instances.
+    torch.manual_seed(20933)
+    x = torch.randn(m, k, dtype=torch.float16, device="cuda")
+    weight = torch.randn(n, k, dtype=torch.float16, device="cuda") * 0.02
+    storage = torch.full((m * n + 16,), 17, dtype=torch.float16, device="cuda")
+    actual = storage[8:-8].view(m, n)
+    op = torch.ops._C.qwen38_dense_batch_sm70_out
+    op(actual, x, weight)
+    torch.testing.assert_close(actual, F.linear(x, weight), rtol=2e-3, atol=2e-3)
+    _graph_rows_match_chunks(op, (actual,), (x, weight), 8)
+    assert torch.all(storage[:8] == 17) and torch.all(storage[-8:] == 17)
+
+
+@pytest.mark.parametrize("m", (1, 8, 9, 16, 17, 24, 32, 40, 41, 48, 64))
+def test_flash_next_router_shared_up_rows_match_reference(m):
+    from vllm.models.qwen4_exp.nvidia.sm70_fp16_gemv import _pack_shared_up_weight
+
+    torch.manual_seed(20934)
+    x = torch.randn(m, 2560, dtype=torch.float16, device="cuda")
+    router_w = torch.randn(512, 2560, dtype=torch.float16, device="cuda") * 0.02
+    up_w = torch.randn(320, 2560, dtype=torch.float16, device="cuda") * 0.02
+    packed = _pack_shared_up_weight(up_w).contiguous()
+    router = torch.empty(m, 512, dtype=torch.float16, device="cuda")
+    shared = torch.empty(m, 160, dtype=torch.float16, device="cuda")
+    op = torch.ops._C.qwen38_router_shared_up_batch_fp32_sm70_out
+    op(router, shared, x, router_w, packed)
+    gate, up = F.linear(x, up_w).chunk(2, dim=-1)
+    torch.testing.assert_close(router, F.linear(x, router_w), rtol=2e-3, atol=2e-3)
+    torch.testing.assert_close(shared, F.silu(gate) * up, rtol=2e-3, atol=2e-3)
+    if m > 8:
+        _graph_rows_match_chunks(op, (router, shared), (x, router_w, packed), 8)
+
+
 @pytest.mark.parametrize("m", (4, 17, 24, 32, 48, 64))
 def test_qwen4_qsa_shared_memory_output_matches_linear(m, monkeypatch):
     from vllm.models.qwen4_exp.nvidia import sm70_fp16_gemv as gemv
@@ -142,9 +182,9 @@ def test_qwen4_qsa_shared_memory_output_matches_linear(m, monkeypatch):
     "m,n,k",
     (
         (1, 512, 2560),
-        (17, 512, 2560),
+        (65, 512, 2560),
         (2, 640, 2560),
-        (17, 2560, 1536),
+        (65, 2560, 1536),
         (65, 256, 2048),
     ),
 )
@@ -164,16 +204,17 @@ def test_dense_batch_unaligned_input_rejected():
         torch.ops._C.qwen38_dense_batch_sm70_out(out, x, w)
 
 
-@pytest.mark.parametrize("m", (1, 2, 4, 8, 12, 16))
+@pytest.mark.parametrize("m", (1, 2, 4, 5, 8, 10, 12, 16, 17, 32, 64))
 @pytest.mark.parametrize(
-    "role,n,k,limit",
+    "role,n,k,skipped",
     (
-        ("mlp.gate", 512, 2560, 4),
-        ("linear_attn.out_proj", 2560, 1536, 8),
-        ("self_attn.o_proj", 2560, 1536, 8),
+        # M5/M10 of the router keep the packed kernel (or cuBLAS).
+        ("mlp.gate", 512, 2560, (5, 10)),
+        ("linear_attn.out_proj", 2560, 1536, ()),
+        ("self_attn.o_proj", 2560, 1536, ()),
     ),
 )
-def test_dense_runtime_route_and_fallback_bits(m, role, n, k, limit, monkeypatch):
+def test_dense_runtime_route_and_fallback_bits(m, role, n, k, skipped, monkeypatch):
     import vllm.envs as envs
     from vllm.models.qwen4_exp.nvidia import sm70_fp16_gemv as gemv
 
@@ -194,6 +235,10 @@ def test_dense_runtime_route_and_fallback_bits(m, role, n, k, limit, monkeypatch
 
     monkeypatch.setattr(torch.ops._C, "qwen38_dense_batch_sm70_out", tracked)
     actual = torch.ops.vllm.qwen38_sm70_fp16_gemv(x, w, role, dense_batch=True)
-    assert len(calls) == int(2 <= m <= limit or (m == 12 and limit == 8))
-    assert torch.equal(actual.view(torch.int16), reference.view(torch.int16))
+    assert len(calls) == int(m >= 2 and m not in skipped)
+    if m <= 16:
+        assert torch.equal(actual.view(torch.int16), reference.view(torch.int16))
+    else:
+        # Wider cuBLAS products may change their split-K order.
+        torch.testing.assert_close(actual, reference, rtol=2e-3, atol=2e-3)
     envs.disable_envs_cache()

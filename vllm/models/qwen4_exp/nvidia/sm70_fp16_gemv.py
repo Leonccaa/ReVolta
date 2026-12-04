@@ -619,14 +619,15 @@ def _qwen4_dense_output_enabled(role: str, shape: tuple[int, ...]) -> bool:
 
 
 def _dense_batch_rows(role: str, shape: tuple[int, ...]) -> tuple[int, ...]:
+    # Flash-Next router: M5/M10 keep the packed router kernel.
     if role.endswith(_ROUTER_SUFFIX) and shape == (512, 2560):
-        return (2, 3, 4)
+        return tuple(m for m in range(2, 65) if m not in (5, 10))
     # Qwen4-35B-A3B router: no packed M5/M10 router, so the dense kernel
     # covers its whole M2..64 range.
     if role.endswith(_ROUTER_SUFFIX) and shape == (256, 2048):
         return tuple(range(2, 65))
     if role.endswith(_OUTPUT_SUFFIXES) and shape == (2560, 1536):
-        return (2, 3, 4, 5, 6, 7, 8, 12)
+        return tuple(range(2, 65))
     # Qwen4-35B-A3B GDN output projection: every verify width M2..64.
     if role.endswith(_GDN_OUT_SUFFIX) and shape == (2048, 1024):
         return tuple(range(2, 65))

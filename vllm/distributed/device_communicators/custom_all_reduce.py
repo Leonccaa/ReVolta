@@ -907,6 +907,11 @@ class CustomAllreduce:
                 and inp.shape[1:] == (4, 512)
                 and 33 <= inp.shape[0] <= 64
                 and inp.dtype == torch.float16
+                # Flash-Next MTP fc shard; 64 rows fill the 320 KiB mailbox.
+                or inp.ndim == 3
+                and inp.shape[1:] == (4, 640)
+                and 1 <= inp.shape[0] <= 64
+                and inp.dtype == torch.float16
             )
             and inp.dtype in (torch.float16, torch.float32)
             and self._can_sm70_tp4_push_allgather(inp)

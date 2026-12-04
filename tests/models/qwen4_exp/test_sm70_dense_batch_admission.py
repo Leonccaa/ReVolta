@@ -40,21 +40,25 @@ def tensor_descriptor(m, k):
     )
 
 
-@pytest.mark.parametrize("rows", (1, 2, 3, 4, 7, 8, 9, 12, 16, 24, 32, 64, 65))
+_ROWS = (1, 2, 3, 4, 5, 7, 8, 9, 10, 12, 16, 17, 24, 32, 40, 41, 48, 64, 65)
+
+
+@pytest.mark.parametrize("rows", _ROWS)
 @pytest.mark.parametrize(
-    "role,n,k,limit",
+    "role,n,k,admitted",
     (
-        ("mlp.gate", 512, 2560, 4),
-        ("mlp.gate", 256, 2048, 64),
-        ("linear_attn.out_proj", 2560, 1536, 8),
-        ("self_attn.o_proj", 2560, 1536, 8),
-        ("self_attn.qkv_proj", 3584, 2560, 0),
+        # Flash-Next router: M5/M10 stay on the packed router kernel.
+        ("mlp.gate", 512, 2560, set(range(2, 65)) - {5, 10}),
+        ("mlp.gate", 256, 2048, set(range(2, 65))),
+        ("linear_attn.out_proj", 2560, 1536, set(range(2, 65))),
+        ("self_attn.o_proj", 2560, 1536, set(range(2, 65))),
+        ("self_attn.qkv_proj", 3584, 2560, set()),
     ),
 )
-def test_only_winning_batch_shapes_are_admitted(rows, role, n, k, limit):
+def test_only_winning_batch_shapes_are_admitted(rows, role, n, k, admitted):
     x, w = tensor_descriptor(rows, k), tensor_descriptor(n, k)
     assert gemv._can_use_dense_batch(x, w, "model.layers.0." + role) == (
-        2 <= rows <= limit or (rows == 12 and limit == 8)
+        rows in admitted
     )
 
 
@@ -104,14 +108,15 @@ def test_dense_permission_survives_fake_export():
     assert len(calls) == 1 and calls[0].args[-1] is True
 
 
-@pytest.mark.parametrize("rows", (2, 4, 5, 8, 12))
+@pytest.mark.parametrize("rows", (2, 4, 5, 8, 9, 12, 16, 17, 32, 41, 64))
 def test_reduced_precision_output_keeps_baseline_schedule(rows):
     torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = True
+    # M < 8 and M12 keep cuBLAS; the other widths had no native kernel.
     assert gemv._can_use_dense_batch(
         tensor_descriptor(rows, 1536),
         tensor_descriptor(2560, 1536),
         "layers.0.linear_attn.out_proj",
-    ) == (rows == 8)
+    ) == (rows >= 8 and rows != 12)
     assert gemv._can_use_dense_batch(
         tensor_descriptor(4, 2560),
         tensor_descriptor(512, 2560),

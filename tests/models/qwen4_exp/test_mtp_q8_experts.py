@@ -154,6 +154,7 @@ def test_expert_format_selection_and_compile_identity(monkeypatch):
         use_local_argmax_reduction=False,
         sm70_dflash2=SimpleNamespace(resolved=False),
         gdn_spec_state_replay=False,
+        gdn_deferred_commit_metadata=False,
         use_dflash_family=lambda: False,
         use_dspark=lambda: False,
         use_dflash_ddtree=lambda: False,

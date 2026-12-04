@@ -8,6 +8,7 @@ import pytest
 import torch
 
 import vllm.envs as envs
+from vllm.config.kernel import KernelConfig
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 from vllm.models.qwen4_exp.nvidia import sm70_fp16_gemv as gemv
 from vllm.models.qwen4_exp.nvidia import sm70_fp16_hc as hc
@@ -52,6 +53,7 @@ def config():
         ),
         parallel_config=SimpleNamespace(tensor_parallel_size=4, use_ubatching=False),
         speculative_config=SimpleNamespace(method="mtp", num_speculative_tokens=4),
+        kernel_config=KernelConfig(),
     )
 
 

@@ -39,6 +39,11 @@ _QWEN4_HC_RANK = 256
 # Batched HC (Qwen4 and the Flash-Next TP4 FP32 concurrent chain) takes up
 # to 64 uniform decode rows.
 _HC_BATCH_MAX_ROWS = 64
+# The Flash-Next chain pushes every row's output over the TP links. On four
+# PCIe V100s with MTP5 it was faster than the dense route at 32 and 48 rows
+# (8 and 12 requests: 367 against 359, 418 against 412 tokens per second) and
+# slower at 64 (16 requests: 458 against 472).
+_QWEN38_HC_BATCH_MAX_ROWS = 48
 _HC_GEOMETRIES = ((_HC_DIM, _HC_RANK), (_QWEN4_HC_DIM, _QWEN4_HC_RANK))
 _HC_RANK_BY_WIDTH = {dim * _HC_COUNT: rank for dim, rank in _HC_GEOMETRIES}
 _HC_PREFILL_DOWN_SHAPES = {
@@ -199,7 +204,7 @@ def _batch_runtime_ok(x, packed_down, packed_up, concurrent_batch=False) -> bool
         and (
             2 <= rows <= 16
             or (
-                17 <= rows <= _HC_BATCH_MAX_ROWS
+                17 <= rows <= _QWEN38_HC_BATCH_MAX_ROWS
                 and is_forward_context_available()
                 and get_forward_context().is_uniform_decode
             )
@@ -1130,7 +1135,7 @@ def enable_qwen38_sm70_fp16_fused_hc(
     if qwen4_batch:
         _qwen4_replicated_hc_workspace(_HC_BATCH_MAX_ROWS)
     if qwen38_batch:
-        _qwen38_batch_hc_workspace(_HC_BATCH_MAX_ROWS)
+        _qwen38_batch_hc_workspace(_QWEN38_HC_BATCH_MAX_ROWS)
 
     if enabled_count:
         logger.info_once(

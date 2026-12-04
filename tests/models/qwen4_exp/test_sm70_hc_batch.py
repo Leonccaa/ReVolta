@@ -206,9 +206,9 @@ def test_hc_loader_tags_only_when_admitted(config, monkeypatch, enabled):
     monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
     hc.enable_qwen38_sm70_fp16_fused_hc(module, torch.float16, config)
     assert module._sm70_qwen38_fp16_fused_hc
-    # The 64-row batch HC workspace is reserved at load time.
+    # The 48-row batch HC workspace is reserved at load time.
     reserved = workspace._workspace_size_bytes(workspace._current_workspaces[0])
-    assert reserved == (614400 if enabled else 0)
+    assert reserved == (460800 if enabled else 0)
     for role, layer in zip(("down", "up"), module.children()):
         assert hasattr(layer, "_sm70_qwen38_hc_batch_role") == enabled
         if enabled:
@@ -472,7 +472,7 @@ def test_hc_fusion_never_bypasses_adapter_or_quantized_forward(monkeypatch):
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize("rows", [2, 16, 17, 24, 32, 40, 41, 48, 64])
+@pytest.mark.parametrize("rows", [2, 16, 17, 24, 32, 40, 41, 48])
 def test_admitted_hc_selects_fused_native_output(monkeypatch, rows):
     from vllm.distributed import parallel_state
 
@@ -512,12 +512,12 @@ def test_admitted_hc_selects_fused_native_output(monkeypatch, rows):
     assert block.shape == (rows, 2560) and injection.shape == (rows, 4)
 
 
-@pytest.mark.parametrize("rows", [1, 2, 16, 17, 24, 32, 40, 41, 48, 64, 65])
+@pytest.mark.parametrize("rows", [1, 2, 16, 17, 24, 32, 40, 41, 48, 49, 64, 65])
 def test_flash_next_batch_hc_admits_wide_uniform_decode(rows, replicated_hc_runtime):
     x = torch.empty((rows, 10240), device="meta", dtype=torch.float16)
     down = x.new_empty((3, 640, 2, 32, 8))
     up = x.new_empty((80, 20, 2, 4, 8, 8))
-    assert hc._batch_runtime_ok(x, down, up, True) == (2 <= rows <= 64)
+    assert hc._batch_runtime_ok(x, down, up, True) == (2 <= rows <= 48)
     # Mixed prefill batches above 16 rows keep the dense projections.
     replicated_hc_runtime.is_uniform_decode = False
     assert hc._batch_runtime_ok(x, down, up, True) == (2 <= rows <= 16)

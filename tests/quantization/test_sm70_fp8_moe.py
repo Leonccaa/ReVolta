@@ -196,6 +196,97 @@ def test_qwen4_35b_batched_fp8_uses_router_ids_and_written_buffers(
     assert torch.all(output == 1)
 
 
+@pytest.mark.parametrize("native_w2", [False, True])
+def test_qwen4_fp8_prefill_uses_indexed_w13_and_matching_w2_routes(
+    monkeypatch, native_w2
+):
+    rows, hidden, top_k = 1536, 2048, 8
+    x = torch.empty(rows, hidden, dtype=torch.float16)
+    ids = (torch.arange(rows * top_k, dtype=torch.int32) % 256).view(rows, top_k)
+    weights = torch.full((rows, top_k), 1 / top_k)
+    expert_offsets = torch.zeros(257, dtype=torch.int32)
+    expert_offsets64 = torch.ones(257, dtype=torch.int64)
+    buffers = dict.fromkeys(
+        (
+            "token_expert_indices",
+            "inv_permuted_idx",
+            "sort_workspace",
+            "permuted_experts_id",
+            "topk_ids_for_sort",
+            "intermediate",
+            "sorted_output",
+        )
+    )
+    buffers.update(
+        output=torch.empty_like(x),
+        sorted_row_idx=torch.empty(rows * top_k, dtype=torch.int32),
+        sorted_expert_ids=torch.empty(rows * top_k, dtype=torch.int32),
+        permuted_idx=torch.empty(rows * top_k, dtype=torch.int32),
+        expert_offsets=expert_offsets,
+        expert_offsets64=expert_offsets64,
+    )
+    layer = SimpleNamespace(
+        apply_router_weight_on_input=False,
+        local_num_experts=256,
+        global_num_experts=256,
+        expert_map=None,
+        sm70_fp8_fused_decode=True,
+        sm70_fp8_moe_permute_with_scratch=True,
+        sm70_fp8_moe_batched_gemm=True,
+        sm70_fp8_moe_batched_w13_per_expert_dispatch=False,
+        sm70_fp8_moe_batched_w2_per_expert_dispatch=False,
+        sm70_num_experts=256,
+        sm70_w2_k_dim=128,
+        sm70_w2_n_dim=hidden,
+        w13_strided_ptrs_w=object(),
+        w13_strided_ptrs_s=object(),
+        w2_strided_ptrs_w=object(),
+        w2_strided_ptrs_s=object(),
+        w2_tm_weight=object(),
+        w2_tm_scales=object(),
+    )
+    method = object.__new__(moe.Fp8SM70MoEMethod)
+    method.group_size = 128
+    get_buffers = Mock(return_value=buffers)
+    monkeypatch.setattr(method, "_get_buffers", get_buffers)
+    monkeypatch.setattr(moe, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(
+        moe,
+        "get_forward_context",
+        lambda: SimpleNamespace(additional_kwargs={"qsa_has_prefill": True}),
+    )
+    metadata, unpermute, grouped_w2 = Mock(), Mock(), Mock()
+    monkeypatch.setattr(
+        torch.ops._moe_C, "moe_permute_metadata_with_scratch", metadata, raising=False
+    )
+    monkeypatch.setattr(torch.ops._moe_C, "moe_unpermute", unpermute, raising=False)
+    monkeypatch.setattr(moe.sm70_ops, "fp8_moe_gemm_sm70_out", grouped_w2)
+    indexed_w13, prefill_w2 = Mock(), Mock()
+    ops = SimpleNamespace(fp8_moe_indexed_gated_w13_sm70_out=indexed_w13)
+    if native_w2:
+        ops.qwen4_fp8_m64_w2_prefill_sm70_out = prefill_w2
+    monkeypatch.setattr(torch.ops, "_C", ops)
+
+    assert method.apply(layer, x, weights, ids, None, None) is buffers["output"]
+    get_buffers.assert_called_once_with(
+        layer, rows * top_k, rows, indexed_prefill=True, fused_prefill_w2=native_w2
+    )
+    assert metadata.call_args.args[1] is ids
+    assert metadata.call_args.args[9] is buffers["permuted_idx"]
+    assert metadata.call_args.args[10] is buffers["sorted_expert_ids"]
+    assert indexed_w13.call_args.args[2] is buffers["sorted_expert_ids"]
+    assert torch.equal(expert_offsets.long(), expert_offsets64)
+    if native_w2:
+        assert prefill_w2.call_args.args[3] is buffers["permuted_idx"]
+        assert prefill_w2.call_args.args[4] is weights
+        grouped_w2.assert_not_called()
+        unpermute.assert_not_called()
+    else:
+        prefill_w2.assert_not_called()
+        grouped_w2.assert_called_once()
+        unpermute.assert_called_once()
+
+
 def test_qwen4_35b_fp8_fused_decode_matches_turbomind():
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0):
         pytest.skip("SM70 CUDA required")

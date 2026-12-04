@@ -154,6 +154,47 @@ def test_qwen4_prefill_down_keeps_rank_and_injection_layout(env):
     assert fake_injection.stride() == injection.stride()
 
 
+@pytest.mark.parametrize(
+    ("rows", "has_prefill", "enabled"),
+    [(1536, True, True), (1535, True, True), (1536, False, True), (1536, True, False)],
+)
+def test_qwen4_prefill_project_selects_large_batch_up_gate(
+    env, monkeypatch, rows, has_prefill, enabled
+):
+    monkeypatch.setenv("VLLM_SM70_QWEN38_DUAL_COMPILE", "1")
+    monkeypatch.setattr(hc, "LinearBase", nn.Module)
+    env.ctx["qsa_has_prefill"] = has_prefill
+    down, up = nn.Module(), nn.Module()
+    down.quant_method = up.quant_method = UnquantizedLinearMethod()
+    down.weight = torch.empty(272, 8192, dtype=torch.float16)
+    up.weight = torch.empty(8192, 256, dtype=torch.float16)
+    down._sm70_hc_down_fixed_order = enabled
+    x = torch.empty(rows, 8192, dtype=torch.float16)
+    lora = x.new_empty((rows, 256))
+    injection = x.new_empty((rows, 4))
+    calls = []
+
+    monkeypatch.setattr(hc, "_sm70_hc_prefill_down", lambda *_: (lora, injection))
+    monkeypatch.setattr(
+        torch.ops.vllm, "sm70_hc_prefill_project", hc._sm70_hc_prefill_project
+    )
+
+    def up_gate(block, actual_x, actual_lora, weight):
+        assert actual_x is x and actual_lora is lora and weight is up.weight
+        calls.append(block)
+
+    monkeypatch.setattr(
+        torch.ops._C, "sm70_hc_prefill_up_gate_mix_out", up_gate, raising=False
+    )
+    result = _fused(down, up, x)
+    if enabled:
+        assert result is not None and result[1] is injection
+        assert result[0].shape == (rows, 2048)
+    else:
+        assert result is None
+    assert len(calls) == int(rows >= 1536 and has_prefill and enabled)
+
+
 def test_fallback_under_inductor_size_asserts(env, monkeypatch):
     """The fallback output must satisfy Inductor's stride asserts."""
     import torch._inductor.config as ind

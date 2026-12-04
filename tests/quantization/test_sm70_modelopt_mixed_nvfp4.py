@@ -3,7 +3,7 @@
 """Narrow SM70 admission and shape gates for ModelOpt mixed NVFP4."""
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -281,6 +281,59 @@ def test_qwen4_m64_w13_requires_opt_in_and_prefill(monkeypatch):
     assert not _use_qwen4_m64_w13_prefill(layer, 3350, False)
     context.additional_kwargs["qsa_has_prefill"] = False
     assert not _use_qwen4_m64_w13_prefill(layer, 3350, True)
+
+
+def test_qwen4_m64_prefill_passes_the_prepared_banks_to_w13_w2(monkeypatch):
+    from vllm.model_executor.layers.quantization import nvfp4_sm70_moe as nvfp4
+
+    class CpuActivation(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    monkeypatch.setenv("VLLM_SM70_NVFP4_QWEN38_MOE_FAST_PREFILL", "1")
+    monkeypatch.setenv("VLLM_SM70_NVFP4_QWEN38_MOE_W2_DIRECT_REDUCE", "1")
+    monkeypatch.setattr(nvfp4, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(nvfp4, "is_exact_sm70_cuda", lambda *_, **__: True)
+    monkeypatch.setattr(
+        nvfp4,
+        "get_forward_context",
+        lambda: SimpleNamespace(additional_kwargs={"qsa_has_prefill": True}),
+    )
+    op = Mock()
+    monkeypatch.setattr(
+        torch.ops._C, "qwen4_nvfp4_m64_prefill_sm70_out", op, raising=False
+    )
+
+    x = torch.empty(1536, 2048, dtype=torch.float16).as_subclass(CpuActivation)
+    ids = (torch.arange(1536 * 8, dtype=torch.int32) % 256).view(1536, 8)
+    weights = torch.full((1536, 8), 1 / 8)
+    layer = SimpleNamespace(
+        moe_config=_qwen4_moe_contract(),
+        sm70_nvfp4_top_k=8,
+        sm70_nvfp4_hidden_size=2048,
+        sm70_nvfp4_intermediate_size=128,
+        sm70_nvfp4_num_experts=256,
+        sm70_nvfp4_qwen38_fused_swiglu_prefill=True,
+        expert_map=None,
+        w13_tm_weight=object(),
+        w13_tm_scales=object(),
+        w2_tm_weight=object(),
+        w2_tm_scales=object(),
+    )
+    method = object.__new__(ModelOptNvFp4SM70MoEMethod)
+    output = method.apply(layer, x, weights, ids, None, None)
+    assert output.shape == x.shape and output.dtype == torch.float16
+    op.assert_called_once_with(
+        output,
+        x,
+        ids,
+        weights,
+        layer.w13_tm_weight,
+        layer.w13_tm_scales,
+        layer.w2_tm_weight,
+        layer.w2_tm_scales,
+    )
 
 
 @pytest.mark.parametrize("tokens", (2, 4, 8, 16))

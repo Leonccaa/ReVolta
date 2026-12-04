@@ -556,6 +556,43 @@ direct_register_custom_op(
 )
 
 
+def _sm70_hc_prefill_project(
+    x: torch.Tensor, down_weight: torch.Tensor, up_weight: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    lora, injection = _sm70_hc_prefill_down(x, down_weight)
+    if (
+        x.shape[0] >= 1536
+        and x.dtype == torch.float16
+        and x.is_contiguous()
+        and up_weight.is_contiguous()
+        and _batch_has_prefill()
+        and hasattr(torch.ops._C, "sm70_hc_prefill_up_gate_mix_out")
+    ):
+        block = x.new_empty((x.shape[0], _QWEN4_HC_DIM))
+        torch.ops._C.sm70_hc_prefill_up_gate_mix_out(block, x, lora, up_weight)
+        logger.info_once("SM70 Qwen4 HC prefill fused up and gate mix enabled.")
+    else:
+        gate = torch.nn.functional.linear(lora, up_weight)
+        block = torch.ops.vllm.qwen4_exp_hc_gate_mix(x, gate, _HC_COUNT)
+    return block, injection
+
+
+def _sm70_hc_prefill_project_fake(
+    x: torch.Tensor, down_weight: torch.Tensor, up_weight: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return (
+        x.new_empty((x.shape[0], _QWEN4_HC_DIM)),
+        x.new_empty((x.shape[0], _HC_COUNT)),
+    )
+
+
+direct_register_custom_op(
+    op_name="sm70_hc_prefill_project",
+    op_func=_sm70_hc_prefill_project,
+    fake_impl=_sm70_hc_prefill_project_fake,
+)
+
+
 def maybe_apply_sm70_hc_prefill_down(
     down_layer: nn.Module, x: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -702,6 +739,8 @@ def _qwen38_sm70_fp16_fused_hc(
         # for prefill and any unsupported runtime shape. This fallback lives
         # inside the opaque op so a prefill-first dynamic compile cannot bake
         # the M > 1 decision into subsequent decode graphs.
+        if fixed_order_down and dim == _QWEN4_HC_DIM and _batch_has_prefill():
+            return _sm70_hc_prefill_project(x, down_weight, up_weight)
         lora, injection = _hc_down_silu_inject(x, down_weight, fixed_order_down, rank)
         gate = torch.nn.functional.linear(lora, up_weight)
         block = torch.ops.vllm.qwen4_exp_hc_gate_mix(x, gate, _HC_COUNT)
@@ -863,7 +902,11 @@ def maybe_apply_qwen38_sm70_fp16_fused_hc(
     *,
     allow_tp_ll: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor] | None:
-    if not enabled or not use_sm70_decode_graph_semantics():
+    if not enabled:
+        return None
+    prefill_graph = not use_sm70_decode_graph_semantics()
+    fixed_order_down = getattr(down_layer, "_sm70_hc_down_fixed_order", False)
+    if prefill_graph and not fixed_order_down:
         return None
     # LoRA wrappers and quantized methods must retain their own forward path.
     # Enabling unrelated FP16 projections must never bypass adapter updates.
@@ -882,6 +925,10 @@ def maybe_apply_qwen38_sm70_fp16_fused_hc(
         return None
     if not _fused_hc_weights_match(down_weight, up_weight):
         return None
+    if prefill_graph:
+        if down_weight.shape[1] != _QWEN4_HC_DIM * _HC_COUNT:
+            return None
+        return torch.ops.vllm.sm70_hc_prefill_project(x, down_weight, up_weight)
     return torch.ops.vllm.qwen38_sm70_fp16_fused_hc(
         x,
         down_weight,
@@ -891,7 +938,7 @@ def maybe_apply_qwen38_sm70_fp16_fused_hc(
         getattr(down_layer, "_sm70_qwen38_hc_batch_concurrent", False),
         getattr(down_layer, "_sm70_fp16_gemv_silu_ranges", False),
         allow_tp_ll and getattr(down_layer, "_sm70_hc_ll_enabled", False),
-        getattr(down_layer, "_sm70_hc_down_fixed_order", False),
+        fixed_order_down,
     )
 
 

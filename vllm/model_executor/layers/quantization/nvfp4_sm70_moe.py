@@ -1989,6 +1989,25 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
         )
         raw_scale = bool(getattr(layer, "sm70_nvfp4_qwen38_raw_scale", False))
         qwen4_m64_w13 = _use_qwen4_m64_w13_prefill(layer, num_tokens, fused_indexed_w13)
+        if (
+            qwen4_m64_w13
+            and envs.VLLM_SM70_NVFP4_QWEN38_MOE_W2_DIRECT_REDUCE
+            and topk_weights.is_contiguous()
+            and hasattr(torch.ops._C, "qwen4_nvfp4_m64_prefill_sm70_out")
+        ):
+            output = x.new_empty(x.shape)
+            torch.ops._C.qwen4_nvfp4_m64_prefill_sm70_out(
+                output,
+                x,
+                topk_ids,
+                topk_weights,
+                layer.w13_tm_weight,
+                layer.w13_tm_scales,
+                layer.w2_tm_weight,
+                layer.w2_tm_scales,
+            )
+            logger.info_once("SM70 Qwen4 NVFP4 M64 W13 and W2 reduce prefill enabled.")
+            return output
         use_m64_w13 = qwen4_m64_w13 or (
             split_fused_indexed_w13
             and raw_scale

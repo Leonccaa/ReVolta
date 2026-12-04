@@ -9,6 +9,7 @@ import torch
 from torch import nn
 
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+from vllm.model_executor.layers.fused_moe.experts import skinny_sm70_moe as skinny
 from vllm.model_executor.layers.fused_moe.experts.skinny_sm70_moe import (
     Mxfp4SkinnySm70Experts,
     Nvfp4SkinnySm70Experts,
@@ -290,6 +291,119 @@ def test_qwen4_skinny_decode_runs_the_native_stages(monkeypatch, rows, splitk):
     assert not use_qwen4_skinny_decode(rows, 2560, 160, 512, 10)
 
 
+def test_qwen4_skinny_prefill_plan(monkeypatch):
+    def align(ids, block_size, num_experts):
+        assert (block_size, num_experts) == (1, 256)
+        ordered, perm = ids.flatten().sort()
+        return perm.int(), ordered, torch.tensor([ids.numel()])
+
+    monkeypatch.setattr(skinny, "moe_align_block_size", align)
+    rows = torch.arange(2144, dtype=torch.int32).unsqueeze(1)
+    ids = (rows * 3 + torch.arange(8, dtype=torch.int32)) % 251
+    perm, gids, offsets = skinny._plan_skinny_prefill(ids)
+    counts = torch.bincount(ids.flatten().long(), minlength=256)
+    expected_offsets = torch.cat((torch.zeros(1), counts.cumsum(0))).int()
+    assert torch.equal(offsets[:257], expected_offsets)
+    assert torch.all(offsets[257:] == ids.numel())
+    assert torch.equal(gids[:256], torch.arange(256, dtype=torch.int32))
+    assert torch.equal(perm.sort().values, torch.arange(ids.numel(), dtype=torch.int32))
+    assert torch.equal(
+        ids.flatten()[perm.long()],
+        torch.arange(256, dtype=torch.int32).repeat_interleave(counts),
+    )
+
+
+@pytest.mark.parametrize(
+    "rows,hidden,intermediate,experts_count,topk,prefill,expected",
+    [
+        (2144, 2048, 128, 256, 8, True, True),
+        (2144, 2048, 128, 256, 8, False, False),
+        (16, 2048, 128, 256, 8, True, False),
+        (2144, 2560, 160, 512, 10, True, False),
+    ],
+)
+def test_qwen4_skinny_prefill_admission(
+    monkeypatch, rows, hidden, intermediate, experts_count, topk, prefill, expected
+):
+    experts = Nvfp4SkinnySm70Experts.__new__(Nvfp4SkinnySm70Experts)
+    experts.quant_config = SimpleNamespace(gemm1_clamp_limit=None)
+    monkeypatch.setattr(current_platform, "is_device_capability", lambda _: True)
+    monkeypatch.setattr(skinny, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(
+        skinny,
+        "get_forward_context",
+        lambda: SimpleNamespace(additional_kwargs={"qsa_has_prefill": prefill}),
+    )
+    assert (
+        experts._use_qwen4_prefill(
+            torch.empty(rows, hidden, device="meta"),
+            torch.empty(experts_count, 2 * intermediate, hidden // 2, device="meta"),
+            torch.empty(rows, topk, device="meta"),
+            MoEActivation.SILU,
+        )
+        is expected
+    )
+
+
+@pytest.mark.parametrize(
+    "rows,has_native,expected_chunks",
+    [(2144, True, []), (2144, False, [1310, 834]), (1023, True, [1023])],
+)
+def test_qwen4_skinny_prefill_dispatch(monkeypatch, rows, has_native, expected_chunks):
+    device = torch.device("meta")
+    x = torch.empty(rows, 2048, dtype=torch.float16, device=device)
+    w13 = torch.empty(256, 256, 1024, dtype=torch.uint8, device=device)
+    w2 = torch.empty(256, 2048, 64, dtype=torch.uint8, device=device)
+    ids = torch.empty(8, rows, dtype=torch.int64, device=device).T
+    weights = torch.empty(rows, 8, device=device)
+    global_scales = torch.empty(256)
+    experts = _skinny_experts(device, w13, w13, w2, w2, global_scales, global_scales)
+    caches = experts._get_scale_caches()
+    chunks = []
+    native_rows = []
+
+    def native(output, hidden_states, topk_ids, topk_weights, *args):
+        assert hidden_states is x and topk_weights is weights
+        assert output.shape == x.shape
+        assert topk_ids.dtype == torch.int32 and topk_ids.is_contiguous()
+        assert args == (w13, w13, caches.g1_t, w2, w2, caches.g2_t, 0)
+        native_rows.append(hidden_states.size(0))
+
+    native_ops = SimpleNamespace()
+    if has_native:
+        native_ops.qwen4_skinny_m64_prefill_sm70_out = native
+    monkeypatch.setattr(torch.ops, "_C", native_ops)
+    monkeypatch.setattr(current_platform, "is_device_capability", lambda _: True)
+    monkeypatch.setattr(skinny, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(
+        skinny,
+        "get_forward_context",
+        lambda: SimpleNamespace(additional_kwargs={"qsa_has_prefill": True}),
+    )
+    monkeypatch.setattr(
+        experts, "_apply_grouped", lambda out, x, *args: chunks.append(x.size(0))
+    )
+    experts.apply(
+        torch.empty_like(x),
+        x,
+        w13,
+        w2,
+        weights,
+        ids,
+        MoEActivation.SILU,
+        256,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        False,
+    )
+    assert chunks == expected_chunks
+    assert native_rows == ([] if expected_chunks else [rows])
+
+
 @pytest.mark.parametrize("scale_mode", [0, 1])
 def test_large_batches_keep_the_scale_format_and_device_routing(scale_mode):
     experts = Nvfp4SkinnySm70Experts.__new__(Nvfp4SkinnySm70Experts)
@@ -534,6 +648,65 @@ def _skinny_experts(device, w13, s13, w2, s2, g1, g2):
         w2_scales_u8=s2,
     )
     return experts
+
+
+@pytest.mark.parametrize("scale_mode", [0, 1])
+def test_qwen4_skinny_m64_prefill_matches_grouped(scale_mode):
+    devices = _devices((7, 0))
+    if not devices:
+        pytest.skip("requires SM70")
+    device = torch.device("cuda", devices[0])
+    generator = torch.Generator(device=device).manual_seed(5)
+    group = 16 if scale_mode == 0 else 32
+
+    def weights(n, k):
+        codes = torch.randint(
+            0,
+            256,
+            (256 * n, k // 2),
+            dtype=torch.uint8,
+            device=device,
+            generator=generator,
+        )
+        low, high = (32, 64) if scale_mode == 0 else (116, 122)
+        scales = torch.randint(
+            low,
+            high,
+            (256 * n, k // group),
+            dtype=torch.uint8,
+            device=device,
+            generator=generator,
+        )
+        packed, packed_scales = qpn_prepack(codes, scales, group)
+        return packed.view(256, n, k // 2), packed_scales.view(256, n, k // group)
+
+    w13, s13 = weights(256, 2048)
+    w2, s2 = weights(2048, 128)
+    g1 = torch.linspace(0.04, 0.16, 256, device=device)
+    g2 = torch.linspace(0.12, 0.06, 256, device=device)
+    experts = _skinny_experts(device, w13, s13, w2, s2, g1, g2)
+    experts._scale_mode = scale_mode
+    rows = 2144
+    x = (
+        torch.randn(rows, 2048, device=device, dtype=torch.float16, generator=generator)
+        * 0.1
+    )
+    token = torch.arange(rows, device=device, dtype=torch.int32).unsqueeze(1)
+    picks = torch.arange(8, device=device, dtype=torch.int32)
+    ids = (token * 3 + picks) % 251 + 5
+    scores = torch.rand(rows, 8, device=device, generator=generator)
+    scores /= scores.sum(dim=1, keepdim=True)
+    reference = torch.empty_like(x)
+    experts._apply_grouped(
+        reference, x, w13, w2, scores, ids, MoEActivation.SILU, None, False
+    )
+    output = torch.empty_like(x)
+    torch.ops._C.qwen4_skinny_m64_prefill_sm70_out(
+        output, x, ids, scores, w13, s13, g1, w2, s2, g2, scale_mode
+    )
+    torch.testing.assert_close(
+        output, reference, rtol=0, atol=3e-3 * reference.abs().max().item()
+    )
 
 
 @pytest.mark.parametrize("path", ["grouped", "dispatch"])

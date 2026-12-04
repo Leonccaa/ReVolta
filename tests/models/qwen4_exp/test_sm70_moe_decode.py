@@ -293,7 +293,15 @@ def test_qwen4_native_stage_order(monkeypatch, rows, fused_projection, first):
 
     def w13(*args):
         assert args[7] == 8 and args[8].shape == (8 * rows, 128)
-        assert args[9:] == (rows, 8 if 6 <= rows <= 12 else 16, 0)
+        assert args[9:] == (
+            rows,
+            4
+            if 20 <= rows <= 28 or rows >= 53
+            else 8
+            if 6 <= rows <= 12 or 29 <= rows <= 52
+            else 16,
+            0,
+        )
         calls.append("w13_silu")
 
     def w2(out, inter, *args):
@@ -302,6 +310,21 @@ def test_qwen4_native_stage_order(monkeypatch, rows, fused_projection, first):
         assert args[-3].shape == (2048, 128) and args[-2].shape == (1, 2048)
         calls.append("w2_reduce_shared")
 
+    def w2_f32(*args):
+        assert args[9].shape == (rows, 2048)
+        assert args[9].data_ptr() == reserved[7].data_ptr()
+        calls.append("w2_reduce_f32")
+
+    def shared_f32(out, x, act, down, gate, scratch):
+        assert scratch.data_ptr() == reserved[7].data_ptr()
+        calls.append("shared_add")
+
+    monkeypatch.setattr(
+        native, "skinny_moe_qpn_w2_reduce_f32_sm70", w2_f32, raising=False
+    )
+    monkeypatch.setattr(
+        native, "qwen38_shared_down_gated_add_f32_sm70_out", shared_f32, raising=False
+    )
     monkeypatch.setattr(
         torch.ops.vllm_sm70_router, "select_and_plan_e256_k8", plan, raising=False
     )
@@ -327,7 +350,8 @@ def test_qwen4_native_stage_order(monkeypatch, rows, fused_projection, first):
         [], [], torch.empty(0), torch.empty(0), torch.empty(0), torch.empty(0)
     )
     assert moe._local_output(x, block, experts).shape == x.shape
-    assert calls == [*first, "plan", "w13_silu", "w2_reduce_shared"]
+    final = ["w2_reduce_shared"] if rows <= 40 else ["w2_reduce_f32", "shared_add"]
+    assert calls == [*first, "plan", "w13_silu", *final]
     packed = block._sm70_moe_shared_up
     assert packed.shape == (8, 128, 2, 32, 8)
     block.shared_expert.gate_up_proj.weight.fill_(1)

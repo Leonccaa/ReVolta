@@ -163,6 +163,27 @@ def test_w2_shared_matches_torch_and_graph(fp32_reductions, rows):
     goff = torch.full((rows * 8 + 1,), rows * 8, device=device, dtype=torch.int32)
     goff[0] = 0
     out = torch.empty_like(x)
+    split_out = torch.empty_like(x)
+    routed_f32 = torch.zeros_like(x, dtype=torch.float32)
+
+    def run_split():
+        torch.ops._C.skinny_moe_qpn_w2_reduce_f32_sm70(
+            inter,
+            packed,
+            packed_scales,
+            global_scale,
+            perm,
+            gids,
+            goff,
+            weights,
+            8,
+            routed_f32,
+            rows,
+            0,
+        )
+        torch.ops._C.qwen38_shared_down_gated_add_f32_sm70_out(
+            split_out, x, act, down, gate, routed_f32
+        )
 
     def run():
         torch.ops._C.skinny_moe_qpn_w2_reduce_shared_sm70(
@@ -190,11 +211,99 @@ def test_w2_shared_matches_torch_and_graph(fp32_reductions, rows):
         return (routed.float() + (shared * gate_value).float()).half()
 
     run()
+    run_split()
     torch.testing.assert_close(out, reference(), atol=2e-3, rtol=1e-2)
+    torch.testing.assert_close(split_out, reference(), atol=2e-3, rtol=1e-2)
+    torch.testing.assert_close(split_out, out, atol=2e-3, rtol=1e-2)
     graph = torch.cuda.CUDAGraph()
     torch.accelerator.synchronize()
     with torch.cuda.graph(graph):
         run()
+        run_split()
     inter.mul_(0.875)
     graph.replay()
     torch.testing.assert_close(out, reference(), atol=2e-3, rtol=1e-2)
+    torch.testing.assert_close(split_out, reference(), atol=2e-3, rtol=1e-2)
+    torch.testing.assert_close(split_out, out, atol=2e-3, rtol=1e-2)
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("rows", [8, 16, 17, 24, 32, 40, 41, 48, 64])
+def test_full_nvfp4_moe_matches_torch(monkeypatch, fp32_reductions, rows):
+    device = torch.device("cuda")
+    manager = WorkspaceManager(device)
+    monkeypatch.setattr(moe, "current_workspace_manager", lambda: manager)
+    moe._workspace(moe.MAX_ROWS)
+    manager.lock()
+    gen = torch.Generator(device=device).manual_seed(73)
+
+    def random_half(shape, scale):
+        return (torch.randn(shape, device=device, generator=gen) * scale).half()
+
+    def expert_weight(n, k, global_scale):
+        codes = torch.randint(
+            256, (n, k // 2), device=device, dtype=torch.uint8, generator=gen
+        )
+        scales = torch.randint(
+            53, 59, (n, k // 16), device=device, dtype=torch.uint8, generator=gen
+        )
+        decoded = (
+            break_fp4_bytes(codes, torch.float32)
+            * scales.view(torch.float8_e4m3fn).float().repeat_interleave(16, dim=1)
+            * global_scale
+        )
+        packed, packed_scales = qpn_prepack(codes, scales)
+        return (
+            decoded,
+            packed.view(n, k // 2).repeat(256, 1, 1),
+            packed_scales.view(n, k // 16).repeat(256, 1, 1),
+        )
+
+    w13_ref, w13, s13 = expert_weight(256, 2048, 2**-6)
+    w2_ref, w2, s2 = expert_weight(2048, 128, 2**-5)
+    router = random_half((256, 2048), 0.03)
+    up = random_half((256, 2048), 0.03)
+    down = random_half((2048, 128), 0.03)
+    gate = random_half((1, 2048), 0.03)
+    block = SimpleNamespace(
+        gate=SimpleNamespace(weight=router),
+        shared_expert_gate=SimpleNamespace(weight=gate),
+        shared_expert=SimpleNamespace(
+            gate_up_proj=SimpleNamespace(weight=up),
+            down_proj=SimpleNamespace(weight=down),
+        ),
+        experts=SimpleNamespace(w13_weight=w13, w2_weight=w2),
+        _sm70_moe_shared_up=None,
+    )
+    moe._packed_shared_up(block, block.shared_expert)
+    experts = Nvfp4SkinnySm70Experts.__new__(Nvfp4SkinnySm70Experts)
+    experts._scale_mode = 0
+    experts._scale_caches = _ScaleCaches(
+        [],
+        [],
+        torch.full((256,), 2**-6, device=device),
+        torch.full((256,), 2**-5, device=device),
+        s13,
+        s2,
+    )
+    x = random_half((rows, 2048), 0.1)
+
+    def reference():
+        proj = (x.float() @ w13_ref.T).half()
+        gate_part, up_part = proj.chunk(2, dim=-1)
+        act = (F.silu(gate_part.float()) * up_part.float()).half()
+        routed = (act.float() @ w2_ref.T).half()
+        shared_gate, shared_up = F.linear(x, up).chunk(2, dim=-1)
+        shared = F.linear(F.silu(shared_gate) * shared_up, down)
+        return routed + shared * F.linear(x, gate).sigmoid()
+
+    expected = reference()
+    actual = moe._local_output(x, block, experts)
+    torch.testing.assert_close(actual, expected, atol=2e-3, rtol=1e-2)
+    graph = torch.cuda.CUDAGraph()
+    torch.accelerator.synchronize()
+    with torch.cuda.graph(graph):
+        actual = moe._local_output(x, block, experts)
+    x.mul_(0.875)
+    graph.replay()
+    torch.testing.assert_close(actual, reference(), atol=2e-3, rtol=1e-2)

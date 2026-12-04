@@ -238,9 +238,12 @@ def _fp8_runner(block: "Qwen4ExpSparseMoeBlock") -> MoERunner | None:
     return None
 
 
+_ROUTED_F32_SCRATCH: dict[torch.device, torch.Tensor] = {}
+
+
 def _workspace(rows: int) -> list[torch.Tensor]:
     slots = rows * 8
-    return current_workspace_manager().get_simultaneous(
+    workspace = current_workspace_manager().get_simultaneous(
         ((rows, 256), torch.float16),
         ((rows, 128), torch.float16),
         ((rows, 8), torch.float32),
@@ -249,6 +252,12 @@ def _workspace(rows: int) -> list[torch.Tensor]:
         ((slots + 1,), torch.int32),
         ((slots, 128), torch.float16),
     )
+    device = workspace[0].device
+    if device not in _ROUTED_F32_SCRATCH:
+        _ROUTED_F32_SCRATCH[device] = torch.zeros(
+            (MAX_ROWS, 2048), dtype=torch.float32, device=device
+        )
+    return [*workspace, _ROUTED_F32_SCRATCH[device][:rows]]
 
 
 def _fp8_workspace(rows: int) -> list[torch.Tensor]:
@@ -346,7 +355,7 @@ def _local_output(
     assert shared is not None
     layer = block.experts
     scales = experts._get_scale_caches()
-    logits, shared_act, weights, perm, gids, goff, inter = _workspace(rows)
+    logits, shared_act, weights, perm, gids, goff, inter, routed_f32 = _workspace(rows)
     _project(
         x,
         block.gate.weight,
@@ -375,22 +384,46 @@ def _local_output(
         experts._scale_mode,
     )
     out = torch.empty_like(x)
-    torch.ops._C.skinny_moe_qpn_w2_reduce_shared_sm70(
-        out,
-        inter,
-        layer.w2_weight,
-        scales.w2_scales_u8,
-        scales.g2_t,
-        weights,
-        perm,
-        gids,
-        goff,
-        x,
-        shared_act,
-        shared.down_proj.weight,
-        block.shared_expert_gate.weight,
-        experts._scale_mode,
-    )
+    if rows <= 40:
+        torch.ops._C.skinny_moe_qpn_w2_reduce_shared_sm70(
+            out,
+            inter,
+            layer.w2_weight,
+            scales.w2_scales_u8,
+            scales.g2_t,
+            weights,
+            perm,
+            gids,
+            goff,
+            x,
+            shared_act,
+            shared.down_proj.weight,
+            block.shared_expert_gate.weight,
+            experts._scale_mode,
+        )
+    else:
+        torch.ops._C.skinny_moe_qpn_w2_reduce_f32_sm70(
+            inter,
+            layer.w2_weight,
+            scales.w2_scales_u8,
+            scales.g2_t,
+            perm,
+            gids,
+            goff,
+            weights,
+            8,
+            routed_f32,
+            rows,
+            experts._scale_mode,
+        )
+        torch.ops._C.qwen38_shared_down_gated_add_f32_sm70_out(
+            out,
+            x,
+            shared_act,
+            shared.down_proj.weight,
+            block.shared_expert_gate.weight,
+            routed_f32,
+        )
     return out
 
 

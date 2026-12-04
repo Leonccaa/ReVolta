@@ -292,8 +292,15 @@ def use_qwen4_skinny_decode(
 
 
 def skinny_w1_splitk(num_tokens: int, hidden_dim: int) -> int:
-    if hidden_dim == 2048 and 6 <= num_tokens <= 12:
-        return 8
+    if hidden_dim == 2048:
+        if 6 <= num_tokens <= 12:
+            return 8
+        if 20 <= num_tokens <= 28:
+            return 4
+        if 29 <= num_tokens <= 52:
+            return 8
+        if num_tokens >= 53:
+            return 4
     return grouped_splitk(hidden_dim, 16)
 
 

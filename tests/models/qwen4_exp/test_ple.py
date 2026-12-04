@@ -42,6 +42,7 @@ from vllm.models.qwen4_exp.nvidia.ple_layer import (
     Qwen4ExpPinnedHostEmbedding,
     Qwen4ExpPLEFp8EmbeddingMethod,
     Qwen4ExpPLELayer,
+    Qwen4ExpPLEPinnedHostMethod,
     _get_ple_embedding_quant_method,
 )
 
@@ -379,6 +380,48 @@ def test_derived_host_share_cut_by_the_host_goes_to_the_disk_tier(
     with set_current_vllm_config(VllmConfig()):
         layer.materialize_tables()
     assert (layer._device_rows, layer._host_rows, layer._disk_rows) == (6, 3, 7)
+
+
+def test_pinned_host_ple_holds_unquantized_rows_in_the_model_dtype(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_tp(monkeypatch, rank=0, world_size=1)
+    with set_current_vllm_config(VllmConfig()):
+        layer = Qwen4ExpPinnedHostEmbedding(
+            num_embeddings=8,
+            embedding_dim=8,
+            params_dtype=torch.float16,
+            padding_size=8,
+            prefix="model.layers.2.ple.ngram_embedding",
+            quant_method=None,
+        )
+        assert isinstance(layer.quant_method, Qwen4ExpPLEPinnedHostMethod)
+        assert layer.weight_scale is None
+        assert layer._output_dtype == torch.float16
+        # Two bytes per value: a host budget of three rows holds three rows.
+        monkeypatch.setattr(ple_module, "ple_host_budget_bytes", lambda: 3 * 8 * 2)
+        placement = layer._plan_placement(torch.device("cpu"))
+    assert (placement.vram_rows, placement.host_rows) == (5, 3)
+
+    # The CPU stands in for the device tier; materialize_tables keeps them.
+    layer.ple_device_table = torch.empty((5, 8), dtype=torch.float16)
+    layer.ple_host_storage = torch.empty((3, 8), dtype=torch.float16)
+    layer._device_rows, layer._host_rows = 5, 3
+    checkpoint = torch.randn(8, 8).bfloat16()
+    assert layer.load_shard(checkpoint, checkpoint_start=0, tp_start=0, tp_end=8)
+    expected = checkpoint.to(torch.float16)
+    table = torch.cat([layer.ple_device_table, layer.ple_host_storage])
+    assert torch.equal(table, expected)
+    ids = torch.tensor([7, 0, 4, 5])
+    assert torch.equal(F.embedding(ids, table), expected[ids])
+
+    with pytest.raises(ValueError, match="dtype mismatch"):
+        layer.load_shard(
+            checkpoint.to(torch.float8_e4m3fn),
+            checkpoint_start=0,
+            tp_start=0,
+            tp_end=8,
+        )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

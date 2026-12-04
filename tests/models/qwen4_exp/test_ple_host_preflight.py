@@ -87,6 +87,7 @@ def test_full_fp8_host_preflight(
         ngram_vocab_size_base=20_000_000,
         make_ngram_vocab_size_divisible_by=128,
         ple_embed_dim=2560,
+        ple_embedding_dtype="float8_e4m3fn",
     )
     config = NS(
         model_config=NS(hf_text_config=text),
@@ -183,6 +184,7 @@ def test_explicit_partial_host_placement_warns_and_keeps_existing_split(monkeypa
     )
     layer = Qwen4ExpPinnedHostEmbedding.__new__(Qwen4ExpPinnedHostEmbedding)
     layer.embedding_dim = 2
+    layer._row_bytes = 2
     layer._meta_weight_shape = (16, 2)
     warnings = []
     from vllm.models.qwen4_exp.nvidia import ple_layer
@@ -206,3 +208,31 @@ def test_increasing_cap_does_not_increase_actual_resident_table():
         for gib in (12, 16)
     ]
     assert plans[0] == plans[1]
+
+
+def test_unquantized_table_needs_two_bytes_per_value():
+    import torch
+
+    from vllm.models.qwen4_exp.nvidia.ple_layer import full_ple_bytes_per_rank
+
+    def config(**dtype):
+        text = NS(
+            ple_layer_ids=[1],
+            ple_offload_embedding=True,
+            ngram_size=3,
+            heads_per_ngram=8,
+            ngram_vocab_size_base=20_000_000,
+            make_ngram_vocab_size_divisible_by=128,
+            ple_embed_dim=2560,
+            **dtype,
+        )
+        return NS(
+            model_config=NS(hf_text_config=text, dtype=torch.float16),
+            parallel_config=NS(tensor_parallel_size=4),
+            kernel_config=NS(ple_disk_cascade_active=False),
+            quant_config=None,
+        )
+
+    fp8 = full_ple_bytes_per_rank(config(ple_embedding_dtype="float8_e4m3fn"))
+    assert fp8 > 0
+    assert full_ple_bytes_per_rank(config()) == 2 * fp8

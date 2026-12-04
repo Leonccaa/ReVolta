@@ -1,6 +1,6 @@
 # Getting started
 
-This tutorial installs ReVolta 0.2.0, prepares the default checkpoint and launches the reference configuration, then checks that the server answers.
+This tutorial installs ReVolta 0.2.1, prepares the default checkpoint and launches the reference configuration, then checks that the server answers.
 
 You need:
 
@@ -14,23 +14,23 @@ The reference configuration is Uncensored AWQ g32 with tensor parallelism of fou
 
 ## 1. Install
 
-The distribution is `revolta` (version `0.2.0`). The Python import name and the CLI stay **`vllm`** (`import vllm`, `vllm serve`). The build contains only compute capability 7.0 (V100), with CUDA 12.8, Python 3.12 and PyTorch 2.10.
+The distribution is `revolta` (version `0.2.1`). The Python import name and the CLI stay **`vllm`** (`import vllm`, `vllm serve`). The build contains only compute capability 7.0 (V100), with CUDA 12.8, Python 3.12 and PyTorch 2.10.
 
 From PyPI:
 
 ```bash
 python3.12 -m venv /data/revolta/venv
 . /data/revolta/venv/bin/activate
-pip install revolta==0.2.0
-vllm --version          # 0.2.0
+pip install revolta==0.2.1
+vllm --version          # 0.2.1
 ```
 
-The wheel pins `torch==2.10.0` (the CUDA 12.8 build on PyPI) with the matching `torchaudio` and `torchvision`. The first start compiles kernels, so a pip install needs the CUDA 12.8 Toolkit on the serving host: check that `nvcc --version` reports CUDA 12.8. The wheel attached to the [GitHub release](https://github.com/Leonccaa/ReVolta/releases/tag/v0.2.0) has the same files and installs the same PyTorch versions from `download.pytorch.org`.
+The wheel pins `torch==2.10.0` (the CUDA 12.8 build on PyPI) with the matching `torchaudio` and `torchvision`. The first start compiles kernels, so a pip install needs the CUDA 12.8 Toolkit on the serving host: check that `nvcc --version` reports CUDA 12.8. The wheel attached to the [GitHub release](https://github.com/Leonccaa/ReVolta/releases/tag/v0.2.1) has the same files and installs the same PyTorch versions from `download.pytorch.org`.
 
 Or use the Docker image, which includes the compiler tools for the first start:
 
 ```bash
-docker pull ghcr.io/leonccaa/revolta:0.2.0
+docker pull ghcr.io/leonccaa/revolta:0.2.1
 ```
 
 ReVolta does not report to the upstream vLLM statistics server. It sends its own anonymous usage report; see [Anonymous usage statistics](usage-stats.md) for what it contains and how to turn it off.
@@ -209,7 +209,7 @@ docker run --rm --gpus all \
   -e VLLM_PLE_OFFLOAD_READY_TIMEOUT=1200 \
   -e TILELANG_CACHE_DIR=/data/revolta/cache/tilelang \
   -e VLLM_CACHE_ROOT=/data/revolta/cache/vllm \
-  ghcr.io/leonccaa/revolta:0.2.0 \
+  ghcr.io/leonccaa/revolta:0.2.1 \
   /data/revolta/views/target-512k \
   --served-model-name Qwen3.8-Flash-Next \
   --dtype half \

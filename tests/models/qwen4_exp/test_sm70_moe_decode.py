@@ -136,7 +136,9 @@ def test_qwen4_q8_draft_opt_in_preserves_qpn8_fallback(monkeypatch):
     )
     monkeypatch.setattr(moe, "get_forward_context", lambda: ctx)
     monkeypatch.setattr(moe, "_q8_draft_output", lambda *_: "fused")
-    monkeypatch.setattr(moe.Qwen3NextSparseMoeBlock, "forward", lambda *_: "original")
+    monkeypatch.setattr(
+        moe.Qwen3NextSparseMoeBlock, "forward", lambda *_, **__: "original"
+    )
     for rows in (1, 4, 5):
         x = torch.empty(rows, 2048, device="meta", dtype=torch.float16)
         assert moe._forward(x, name) == "fused"
@@ -220,8 +222,8 @@ def test_qwen4_forward_or_original(
         calls.append("tp")
         return reduced
 
-    def original(block_, input_):
-        assert block_ is block and input_ is x
+    def original(block_, input_, reduce_results=True):
+        assert block_ is block and input_ is x and reduce_results
         calls.append("original")
         return fallback
 
@@ -508,7 +510,8 @@ def test_qwen4_fp8_forward_or_original(
         calls.append("tp")
         return x
 
-    def original(block, x):
+    def original(block, x, reduce_results=True):
+        assert reduce_results
         calls.append("original")
         return x
 

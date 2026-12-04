@@ -3124,6 +3124,26 @@ def all_reduce_sum2(
     _custom_ar_op("all_reduce_sum2")(fa, inp_a, inp_b, out)
 
 
+def supports_sm70_push_allreduce_hc_combine_norm() -> bool:
+    return hasattr(_custom_ar_owner_namespace(), "sm70_push_allreduce_hc_combine_norm")
+
+
+def sm70_push_allreduce_hc_combine_norm(
+    fa: int,
+    inp_a: torch.Tensor,
+    inp_b: torch.Tensor | None,
+    residual: torch.Tensor,
+    injection: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    hidden_out: torch.Tensor,
+    norm_out: torch.Tensor,
+) -> None:
+    _custom_ar_owner_namespace().sm70_push_allreduce_hc_combine_norm(
+        fa, inp_a, inp_b, residual, injection, weight, eps, hidden_out, norm_out
+    )
+
+
 def supports_sm70_qwen38_hc_batch() -> bool:
     return hasattr(_custom_ar_owner_namespace(), "sm70_qwen38_hc_batch")
 

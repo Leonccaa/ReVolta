@@ -568,6 +568,7 @@ if TYPE_CHECKING:
     VLLM_SM70_FP8_MOE_DEQUANT_FALLBACK: bool = False
     VLLM_SM70_FP8_MOE_BATCHED_GEMM: bool = True
     VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE: bool = False
+    VLLM_SM70_QWEN4_HC_ALLREDUCE_COMBINE: bool = False
     VLLM_SM70_FP8_MOE_BATCHED_W13_PER_EXPERT_DISPATCH: bool = False
     VLLM_SM70_FP8_MOE_BATCHED_W2_PER_EXPERT_DISPATCH: bool = False
     VLLM_SM70_FP8_MOE_COMPACT_STRICT_COMPARE_FAIL: bool = False
@@ -8749,6 +8750,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
         effective_default="False",
         automatic_conditions=(),
         acceleration_paths=("TurboMind FP8",),
+        user_visible=False,
+    ),
+    "VLLM_SM70_QWEN4_HC_ALLREDUCE_COMBINE": env_var(
+        lambda: bool(int(os.getenv("VLLM_SM70_QWEN4_HC_ALLREDUCE_COMBINE", "0"))),
+        description=(
+            "Hand Qwen4-35B-A3B block outputs to the next HC module unreduced "
+            "and fuse the captured TP4 push all-reduce with its combine and "
+            "RMSNorm on SM70 (1..16 rows)."
+        ),
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("MTP verifier", "DFlash2 verifier"),
         user_visible=False,
     ),
     # Stage-local dispatch choices for the native FP8 MoE batched route. They

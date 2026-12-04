@@ -114,6 +114,8 @@ Both setups got slower in prefill and in mixed batches, which is why the option 
 
 The experimental `VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE` switch defaults to `0`. Set it to `1` before loading Qwen4-35B-A3B on SM70 TP4 to fuse the routed block-FP8 expert stages for 4–16 decode rows.
 
+The experimental `VLLM_SM70_QWEN4_HC_ALLREDUCE_COMBINE` switch defaults to `0`. Set it to `1` before loading Qwen4-35B-A3B on SM70 TP4 to hand each attention and MLP block output to the next HyperConnection module unreduced; inside a captured CUDA graph with 1–16 rows, one kernel then performs the TP4 push all-reduce together with the HyperConnection combine and RMSNorm. Other shapes keep the separate all-reduce and combine.
+
 ## Launch options
 
 All options in this section are deployment scope.

@@ -1004,6 +1004,168 @@ __global__ void __launch_bounds__(1024, 1)
   }
 }
 
+// Push all-reduce of one Qwen4-35B-A3B block output (optionally the sum of
+// two local partials, as in the sum2 kernel), followed by the delayed HC
+// combine and the grouped Gemma RMSNorm of the next HC module. One CTA owns
+// one 2048-wide row so that each stream's sum of squares stays in the CTA.
+// Its two 128-thread halves use the epoch words 2*row and 2*row+1: the same
+// packed-offset -> epoch-word mapping as sm70_cross_device_reduce_1stage_push
+// for these rows, so both kernels share slots and epochs without new storage.
+// Combine and normalization follow _hc_combine_norm_kernel: the reduced block
+// output is rounded to FP16, the combine result is rounded to FP16 before the
+// FP32 sum of squares, and the affine is (1 + w) applied as fmaf(y, w, y).
+constexpr int kSm70PushHcHidden = 2048;
+constexpr int kSm70PushHcStreams = 4;
+constexpr int kSm70PushHcThreads = 2 * kSm70Tp4PushAllreduceThreads;
+constexpr int kSm70PushHcMaxRows = 16;
+static_assert(kSm70PushHcThreads * 8 == kSm70PushHcHidden);
+static_assert(2 * kSm70PushHcMaxRows <= kSm70Tp4PushAllreduceBlocks);
+
+template <int ngpus>
+__global__ void __launch_bounds__(kSm70PushHcThreads, 1)
+    sm70_push_allreduce_hc_combine_norm(
+        RankData push_buffers, const half* __restrict__ input_a,
+        const half* __restrict__ input_b, const half* __restrict__ residual,
+        const half* __restrict__ injection, const half* __restrict__ weight,
+        int weight_full, float eps, half* __restrict__ hidden_out,
+        half* __restrict__ norm_out, int rank) {
+  static_assert(ngpus == kSm70Tp4PushAllreduceWorldSize);
+  using P = typename packed_t<half>::P;
+  using A = typename packed_t<half>::A;
+  constexpr int kWarps = kSm70PushHcThreads / 32;
+  constexpr int kPacksPerRow = kSm70PushHcHidden / P::size;
+
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int epoch_block = 2 * row + tid / kSm70Tp4PushAllreduceThreads;
+  const int offset = row * kPacksPerRow + tid;
+
+  auto* local_storage =
+      const_cast<char*>(reinterpret_cast<const char*>(push_buffers.ptrs[rank]));
+  auto* local_epochs = reinterpret_cast<uint32_t*>(local_storage);
+  const uint32_t epoch = local_epochs[epoch_block];
+  constexpr int packed_stride = kSm70Tp4PushAllreduceMaxBytes / sizeof(P);
+  const int epoch_offset = epoch * ngpus * packed_stride;
+
+  P value = reinterpret_cast<const P*>(input_a)[offset];
+  if (input_b != nullptr) {
+    packed_assign_add(value, reinterpret_cast<const P*>(input_b)[offset]);
+  }
+#pragma unroll
+  for (int element = 0; element < P::size; ++element) {
+    sm70_push_escape_sentinel(value.data[element]);
+  }
+#pragma unroll
+  for (int destination_rank = 0; destination_rank < ngpus; ++destination_rank) {
+    auto* destination_base = const_cast<char*>(
+        reinterpret_cast<const char*>(push_buffers.ptrs[destination_rank]));
+    void* destination = destination_base + kSm70Tp4PushAllreduceSignalBytes +
+                        (epoch_offset + rank * packed_stride) * sizeof(P);
+    sm70_push_store_volatile_16b(value, destination, offset);
+  }
+
+  // Issue the local combine and norm reads while the peer packets travel.
+  const size_t row_base =
+      static_cast<size_t>(row) * kSm70PushHcStreams * kSm70PushHcHidden;
+  P res[kSm70PushHcStreams];
+  P w[kSm70PushHcStreams];
+  float gain[kSm70PushHcStreams];
+#pragma unroll
+  for (int s = 0; s < kSm70PushHcStreams; ++s) {
+    res[s] = reinterpret_cast<const P*>(residual + row_base +
+                                        s * kSm70PushHcHidden)[tid];
+    w[s] = reinterpret_cast<const P*>(
+        weight + (weight_full ? s * kSm70PushHcHidden : 0))[tid];
+    const float logit = __half2float(injection[row * kSm70PushHcStreams + s]) /
+                        static_cast<float>(kSm70PushHcStreams);
+    gain[s] = 2.0f * (1.0f / (1.0f + __expf(-logit)));
+  }
+
+  P peer_values[ngpus];
+  while (true) {
+    bool has_empty_slot = false;
+#pragma unroll
+    for (int source_rank = 0; source_rank < ngpus; ++source_rank) {
+      const void* source =
+          local_storage + kSm70Tp4PushAllreduceSignalBytes +
+          (epoch_offset + source_rank * packed_stride) * sizeof(P);
+      sm70_push_load_volatile_16b(peer_values[source_rank], source, offset);
+#pragma unroll
+      for (int element = 0; element < P::size; ++element) {
+        has_empty_slot |=
+            sm70_push_is_sentinel(peer_values[source_rank].data[element]);
+      }
+    }
+    if (!has_empty_slot) break;
+  }
+  const A block = upcast(sm70_push_reduce<P, ngpus, A>(peer_values));
+
+  P empty;
+#pragma unroll
+  for (int element = 0; element < P::size; ++element) {
+    *reinterpret_cast<uint16_t*>(&empty.data[element]) =
+        kSm70Tp4PushAllreduceSentinel;
+  }
+#pragma unroll
+  for (int source_rank = 0; source_rank < ngpus; ++source_rank) {
+    void* source = local_storage + kSm70Tp4PushAllreduceSignalBytes +
+                   (epoch_offset + source_rank * packed_stride) * sizeof(P);
+    sm70_push_store_volatile_16b(empty, source, offset);
+  }
+
+  __shared__ float warp_sq[kSm70PushHcStreams][kWarps];
+  __shared__ float stream_rrms[kSm70PushHcStreams];
+  A combined[kSm70PushHcStreams];
+#pragma unroll
+  for (int s = 0; s < kSm70PushHcStreams; ++s) {
+    P out;
+    float sq = 0.0f;
+#pragma unroll
+    for (int element = 0; element < P::size; ++element) {
+      out.data[element] = __float2half_rn(__half2float(res[s].data[element]) +
+                                          block.data[element] * gain[s]);
+      const float value_f = __half2float(out.data[element]);
+      combined[s].data[element] = value_f;
+      sq = __fmaf_rn(value_f, value_f, sq);
+    }
+    reinterpret_cast<P*>(hidden_out + row_base + s * kSm70PushHcHidden)[tid] =
+        out;
+#pragma unroll
+    for (int delta = 16; delta > 0; delta >>= 1) {
+      sq += __shfl_down_sync(0xffffffffu, sq, delta);
+    }
+    if (lane == 0) warp_sq[s][warp] = sq;
+  }
+  __syncthreads();
+  if (tid < kSm70PushHcStreams) {
+    float total = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kWarps; ++i) total += warp_sq[tid][i];
+    stream_rrms[tid] =
+        rsqrtf(total / static_cast<float>(kSm70PushHcHidden) + eps);
+    if (tid < 2) {
+      // Every thread of this CTA read its epoch word before the barrier.
+      local_epochs[2 * row + tid] =
+          (local_epochs[2 * row + tid] + 1) % kSm70Tp4PushAllreduceEpochs;
+    }
+  }
+  __syncthreads();
+#pragma unroll
+  for (int s = 0; s < kSm70PushHcStreams; ++s) {
+    const float rrms = stream_rrms[s];
+    P y;
+#pragma unroll
+    for (int element = 0; element < P::size; ++element) {
+      const float scaled = combined[s].data[element] * rrms;
+      y.data[element] = __float2half_rn(
+          __fmaf_rn(scaled, __half2float(w[s].data[element]), scaled));
+    }
+    reinterpret_cast<P*>(norm_out + row_base + s * kSm70PushHcHidden)[tid] = y;
+  }
+}
+
 // Fine-grained two-level push reduction for the 4+4 NVLink topology used by
 // the TP8 GLM verifier. Every packed lane first pushes its FP16 input within
 // its four-GPU clique, forms an ordered FP32 clique partial, and exchanges the

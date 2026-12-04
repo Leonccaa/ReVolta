@@ -907,6 +907,57 @@ class CustomAllreduce:
         ops.sm70_qsa_shard_merge(packed, out, self._ptr)
         return True
 
+    def try_sm70_push_allreduce_hc_combine_norm(
+        self,
+        partial: torch.Tensor,
+        secondary: torch.Tensor | None,
+        residual: torch.Tensor,
+        injection: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Reduce a Qwen4-35B-A3B block partial and apply the HC combine+norm.
+
+        Uses the captured TP4 push protocol, one CTA per 2048-wide row.
+        Returns None when the shape or context is not admitted.
+        """
+        rows = partial.shape[0]
+        if not (
+            not self.disabled
+            and self.world_size == 4
+            and self.fully_connected
+            and self.sm70_tp4_push_buffer_ptrs is not None
+            and torch.cuda.is_current_stream_capturing()
+            and partial.dtype == torch.float16
+            and partial.ndim == 2
+            and 1 <= rows <= 16
+            and partial.shape[1] == 2048
+            and residual.shape == (rows, 4 * 2048)
+            and residual.dtype == torch.float16
+            and injection.shape == (rows, 4)
+            and injection.dtype == torch.float16
+            and weight.dtype == torch.float16
+            and weight.is_contiguous()
+            and weight.numel() in (2048, 4 * 2048)
+            and ops.supports_sm70_push_allreduce_hc_combine_norm()
+        ):
+            return None
+        residual = residual.contiguous()
+        hidden = torch.empty_like(residual)
+        norm = torch.empty_like(residual)
+        ops.sm70_push_allreduce_hc_combine_norm(
+            self._ptr,
+            partial.contiguous(),
+            None if secondary is None else secondary.contiguous(),
+            residual,
+            injection.contiguous(),
+            weight,
+            eps,
+            hidden,
+            norm,
+        )
+        return hidden, norm
+
     def can_sm70_qwen38_hc_batch(self, branches: torch.Tensor) -> bool:
         return bool(
             not self.disabled

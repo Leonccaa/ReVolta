@@ -815,6 +815,60 @@ void all_reduce_sum2(fptr_t _fa, torch::Tensor& inp_a, torch::Tensor& inp_b,
   }
 }
 
+void sm70_push_allreduce_hc_combine_norm(
+    fptr_t _fa, torch::Tensor& inp_a, const std::optional<torch::Tensor>& inp_b,
+    torch::Tensor& residual, torch::Tensor& injection, torch::Tensor& weight,
+    double eps, torch::Tensor& hidden_out, torch::Tensor& norm_out) {
+#if defined(USE_ROCM)
+  TORCH_CHECK(false, "SM70 push all-reduce HC combine is unavailable on ROCm");
+#else
+  auto* fa = reinterpret_cast<vllm::CustomAllreduce*>(_fa);
+  const at::cuda::OptionalCUDAGuard device_guard(device_of(inp_a));
+  auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  cudaStreamCaptureStatus status = cudaStreamCaptureStatusNone;
+  AT_CUDA_CHECK(cudaStreamIsCapturing(stream, &status));
+  TORCH_CHECK(fa->world_size_ == vllm::kSm70Tp4PushAllreduceWorldSize &&
+                  fa->fully_connected_ &&
+                  fa->sm70_tp4_push_buffers_registered_ &&
+                  status == cudaStreamCaptureStatusActive &&
+                  vllm::custom_allreduce_current_device_is_sm70(),
+              "Push all-reduce HC combine requires a captured, registered, "
+              "fully-connected SM70 TP4 group");
+  const int64_t rows = inp_a.size(0);
+  TORCH_CHECK(inp_a.dim() == 2 && rows >= 1 &&
+                  rows <= vllm::kSm70PushHcMaxRows &&
+                  inp_a.size(1) == vllm::kSm70PushHcHidden,
+              "Push all-reduce HC combine requires a [1..16, 2048] input");
+  const int64_t width = vllm::kSm70PushHcStreams * vllm::kSm70PushHcHidden;
+  TORCH_CHECK(residual.sizes() == at::IntArrayRef({rows, width}) &&
+                  hidden_out.sizes() == residual.sizes() &&
+                  norm_out.sizes() == residual.sizes() &&
+                  injection.sizes() ==
+                      at::IntArrayRef({rows, vllm::kSm70PushHcStreams}) &&
+                  (weight.numel() == width ||
+                   weight.numel() == vllm::kSm70PushHcHidden),
+              "Invalid push all-reduce HC combine geometry");
+  const half* b = nullptr;
+  if (inp_b.has_value()) {
+    TORCH_CHECK(inp_b->sizes() == inp_a.sizes(),
+                "Push all-reduce HC combine partials differ in shape");
+    b = reinterpret_cast<const half*>(inp_b->data_ptr());
+  }
+  vllm::sm70_push_allreduce_hc_combine_norm<
+      vllm::kSm70Tp4PushAllreduceWorldSize>
+      <<<rows, vllm::kSm70PushHcThreads, 0, stream>>>(
+          fa->sm70_tp4_push_buffers_,
+          reinterpret_cast<const half*>(inp_a.data_ptr()), b,
+          reinterpret_cast<const half*>(residual.data_ptr()),
+          reinterpret_cast<const half*>(injection.data_ptr()),
+          reinterpret_cast<const half*>(weight.data_ptr()),
+          weight.numel() == width ? 1 : 0, static_cast<float>(eps),
+          reinterpret_cast<half*>(hidden_out.data_ptr()),
+          reinterpret_cast<half*>(norm_out.data_ptr()), fa->rank_);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+#endif
+}
+
 void sm70_qwen38_hc_down_local(torch::Tensor input, torch::Tensor packed,
                                torch::Tensor partials, torch::Tensor output,
                                int64_t rank) {

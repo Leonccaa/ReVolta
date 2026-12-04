@@ -29,9 +29,10 @@ from torch import nn
 
 from vllm.compilation.sm70_decode_graph import use_sm70_decode_graph_semantics
 from vllm.config.compilation import CUDAGraphMode
-from vllm.distributed import tensor_model_parallel_all_reduce
+from vllm.distributed import get_tp_group, tensor_model_parallel_all_reduce
 from vllm.distributed.device_communicators.sm70_hc_ll import MAX_ROWS, get_tp_hc_ll
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
@@ -61,6 +62,8 @@ from .sm70_fp16_hc import (
 from .sm70_hcx import HD, INJ
 from .sm70_hcx import MAX_ROWS as HCX_MAX_ROWS
 
+logger = init_logger(__name__)
+
 
 class HCTensorParallelPartial(NamedTuple):
     """A block output whose one remaining TP sum is owned by HC."""
@@ -78,10 +81,23 @@ def _hc_ll_combine_norm(
     hc_count: int,
     secondary: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    # Layers hand over partials only after the HC LL geometry admission.
-    ll = get_tp_hc_ll()
-    if ll is not None and 1 <= residual.shape[0] <= MAX_ROWS:
-        return ll.combine_norm(partial, residual, injection, weight, eps, secondary)
+    if partial.shape[-1] == 2048:
+        # Qwen4-35B-A3B: TP4 push all-reduce fused with this combine+norm.
+        ca = getattr(get_tp_group().device_communicator, "ca_comm", None)
+        if ca is not None:
+            fused = ca.try_sm70_push_allreduce_hc_combine_norm(
+                partial, secondary, residual, injection, weight, eps
+            )
+            if fused is not None:
+                logger.info_once(
+                    "SM70 Qwen4 HC combine+norm fused into the TP4 push all-reduce."
+                )
+                return fused
+    else:
+        # Layers hand over partials only after the HC LL geometry admission.
+        ll = get_tp_hc_ll()
+        if ll is not None and 1 <= residual.shape[0] <= MAX_ROWS:
+            return ll.combine_norm(partial, residual, injection, weight, eps, secondary)
     if secondary is not None:
         partial = partial + secondary
     return hc_combine_norm(

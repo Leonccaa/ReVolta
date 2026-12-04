@@ -458,6 +458,7 @@ def _q8_draft_output(
     x: torch.Tensor,
     block: "Qwen4ExpSparseMoeBlock",
     packed_up: torch.Tensor,
+    reduce_results: bool,
 ) -> torch.Tensor:
     layer = block.experts
     runner = layer.runner
@@ -470,13 +471,15 @@ def _q8_draft_output(
         x, shared_act, block._sm70_q8_draft_shared_down, block.shared_expert_gate.weight
     )
     logger.info_once("SM70 Qwen4 Q8_0 MTP draft MoE fusion enabled.")
+    if not reduce_results:
+        return shared + routed
     out = runner._maybe_sm70_moe_sum2_allreduce(shared, routed, x.shape[-1])
     if out is not None:
         return out
     return runner._maybe_reduce_final_output(shared + routed, x.shape[-1])
 
 
-def _forward(x: torch.Tensor, name: str) -> torch.Tensor:
+def _forward(x: torch.Tensor, name: str, reduce_results: bool = True) -> torch.Tensor:
     ctx = get_forward_context()
     block: Qwen4ExpSparseMoeBlock = ctx.no_compile_layers[name]
     if hasattr(block, "_sm70_q8_draft_shared_up"):
@@ -487,8 +490,8 @@ def _forward(x: torch.Tensor, name: str) -> torch.Tensor:
             and ctx.additional_kwargs.get("sm70_qsa_draft_decode")
             and x.is_contiguous()
         ):
-            return _q8_draft_output(x, block, packed_up)
-        return Qwen3NextSparseMoeBlock.forward(block, x)
+            return _q8_draft_output(x, block, packed_up, reduce_results)
+        return Qwen3NextSparseMoeBlock.forward(block, x, reduce_results=reduce_results)
     decode = _decode_batch(x)
     if decode and _enabled():
         experts = _loaded_experts(block)
@@ -499,7 +502,9 @@ def _forward(x: torch.Tensor, name: str) -> torch.Tensor:
             get_layer_from_name(_resolve_layer_name(runner._encode_layer_name()))
             out = _local_output(x, block, experts)
             logger.info_once("SM70 Qwen4 NVFP4 Skinny block-level MoE decode enabled.")
-            return runner._maybe_reduce_final_output(out, 2048)
+            return (
+                runner._maybe_reduce_final_output(out, 2048) if reduce_results else out
+            )
     if (
         decode
         and x.shape[0] <= FP8_MAX_ROWS
@@ -511,11 +516,13 @@ def _forward(x: torch.Tensor, name: str) -> torch.Tensor:
             get_layer_from_name(_resolve_layer_name(fp8_runner._encode_layer_name()))
             out = _fp8_local_output(x, block)
             logger.info_once("SM70 Qwen4 FP8 TurboMind block-level MoE decode enabled.")
+            if not reduce_results:
+                return out
             return fp8_runner._maybe_reduce_final_output(out, 2048)
-    return Qwen3NextSparseMoeBlock.forward(block, x)
+    return Qwen3NextSparseMoeBlock.forward(block, x, reduce_results=reduce_results)
 
 
-def _fake(x: torch.Tensor, name: str) -> torch.Tensor:
+def _fake(x: torch.Tensor, name: str, reduce_results: bool = True) -> torch.Tensor:
     return torch.empty_like(x)
 
 

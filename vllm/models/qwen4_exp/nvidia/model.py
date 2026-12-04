@@ -403,9 +403,12 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
     def forward(
         self, hidden_states: torch.Tensor, *, reduce_results: bool = True
     ) -> torch.Tensor:
-        if reduce_results and self._sm70_moe_decode_name is not None:
+        if self._sm70_moe_decode_name is not None and (
+            reduce_results or envs.VLLM_SM70_QWEN4_HC_ALLREDUCE_COMBINE
+        ):
+            # Unreduced output goes to the HC module that fuses the TP sum.
             return torch.ops.vllm.qwen4_sm70_moe_decode(
-                hidden_states, self._sm70_moe_decode_name
+                hidden_states, self._sm70_moe_decode_name, reduce_results
             )
         return super().forward(hidden_states, reduce_results=reduce_results)
 
@@ -421,6 +424,7 @@ class Qwen4ExpSparseMoeBlock(Qwen3NextSparseMoeBlock):
 class Qwen4ExpDecoderLayer(nn.Module):
     _sm70_hc_ll = False
     _sm70_hc_ll_attn_partial = False
+    _sm70_hc_ar = False
 
     def __init__(
         self,
@@ -547,6 +551,17 @@ class Qwen4ExpDecoderLayer(nn.Module):
             if projection.reduce_results:
                 projection.reduce_results = False
                 self._sm70_hc_ll_attn_partial = True
+        # Qwen4-35B-A3B on the TP4 push all-reduce: block outputs reach the
+        # next HC module unreduced, and it fuses the reduction with its
+        # combine and RMSNorm.
+        self._sm70_hc_ar = (
+            envs.VLLM_SM70_QWEN4_HC_ALLREDUCE_COMBINE
+            and not self._sm70_hc_ll
+            and config.hc_count == 4
+            and config.hidden_size == 2048
+            and model_config.dtype == torch.float16
+            and get_tp_group().world_size == 4
+        )
         # Set by Qwen4ExpModel when a drafter conditions on the state entering
         # this layer, i.e. the completed output of the previous layer.
         self.aux_hidden_state_tap = False
@@ -572,6 +587,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
         attn_hc = self.attn_hyper_connection
         hc_kwargs = {"hc_sp": True} if hc_sp else {}
         tap = aux_hidden_states is not None and self.aux_hidden_state_tap
+        hc_ar = self._sm70_hc_ar and not hc_sp and use_sm70_decode_graph_semantics()
+        attn_partial = hc_ar and row_indices is None
         if self.ple is not None:
             # PLE adds directly to the multi-stream state, so pending HC state
             # must be materialized before the addition.
@@ -642,7 +659,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             projected_attn_out = self.linear_attn(
                 hidden_states=block_input,
                 output=attn_buffer,
-                **({"defer_tp_reduce": True} if hc_sp else {}),
+                **({"defer_tp_reduce": True} if hc_sp or attn_partial else {}),
             )
             if use_direct_attention_output:
                 if projected_attn_out is None:
@@ -658,7 +675,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 hidden_states=block_input,
                 positions=positions,
                 output=None,
-                **({"reduce_results": False} if hc_sp else {}),
+                **({"reduce_results": False} if hc_sp or attn_partial else {}),
             )
         else:
             raise ValueError("Invalid layer_type")
@@ -667,7 +684,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         pending_attn: torch.Tensor | HCTensorParallelPartial = attn_out
         if hc_sp:
             pending_attn = sp_reduce_scatter(attn_out, dynamic_pad=True)
-        elif self._sm70_hc_ll_attn_partial:
+        elif self._sm70_hc_ll_attn_partial or attn_partial:
             pending_attn = HCTensorParallelPartial(attn_out)
         hidden_states, block_input, injection = mlp_hc.combine_and_mix(
             hidden_states, pending_attn, injection, **hc_kwargs
@@ -676,7 +693,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             block_input = sp_all_gather(block_input)[: positions.shape[-1]]
         mlp_out = self._forward_mlp(
             block_input,
-            defer_tp_reduce=hc_sp or self._sm70_hc_ll,
+            defer_tp_reduce=hc_sp or self._sm70_hc_ll or hc_ar,
             dual_moe_partials=dual_moe_partials and not hc_sp,
         )
         if hc_sp:

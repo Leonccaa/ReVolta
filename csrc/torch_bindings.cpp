@@ -1256,6 +1256,12 @@ TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _custom_ar), custom_ar) {
       "all_reduce_sum2(int fa, Tensor inp_a, Tensor inp_b, Tensor! out) -> ()");
   custom_ar.impl("all_reduce_sum2", torch::kCUDA, &all_reduce_sum2);
   custom_ar.def(
+      "sm70_push_allreduce_hc_combine_norm(int fa, Tensor inp_a, Tensor? "
+      "inp_b, Tensor residual, Tensor injection, Tensor weight, float eps, "
+      "Tensor(a!) hidden_out, Tensor(b!) norm_out) -> ()");
+  custom_ar.impl("sm70_push_allreduce_hc_combine_norm", torch::kCUDA,
+                 &sm70_push_allreduce_hc_combine_norm);
+  custom_ar.def(
       "sm70_qwen38_hc_down_allgather(int fa, Tensor inp, Tensor! out) -> ()");
   custom_ar.impl("sm70_qwen38_hc_down_allgather", torch::kCUDA,
                  &sm70_qwen38_hc_down_allgather);

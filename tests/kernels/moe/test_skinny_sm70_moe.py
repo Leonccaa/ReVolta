@@ -411,6 +411,7 @@ def test_qwen4_skinny_prefill_dispatch(monkeypatch, rows, has_native, expected_c
 def test_large_batches_keep_the_scale_format_and_device_routing(scale_mode):
     experts = Nvfp4SkinnySm70Experts.__new__(Nvfp4SkinnySm70Experts)
     experts._scale_mode = scale_mode
+    experts._sm70_skinny_pf_prefill = False
     calls = []
 
     def grouped(output, hidden_states, *args):
@@ -640,6 +641,7 @@ def _skinny_experts(device, w13, s13, w2, s2, g1, g2):
     experts = Nvfp4SkinnySm70Experts.__new__(Nvfp4SkinnySm70Experts)
     experts.quant_config = SimpleNamespace(gemm1_clamp_limit=None)
     experts._scale_mode = 0
+    experts._sm70_skinny_pf_prefill = False
     experts._w1_block_scales = s13
     experts._w2_block_scales = s2
     experts._scale_caches = _ScaleCaches(
@@ -849,3 +851,149 @@ def test_large_mxfp4_dispatch_matches_reference(device):
         rtol=0,
         atol=3e-3 * reference.abs().max().item(),
     )
+
+
+@pytest.mark.parametrize("rows", [65, 128, 256, 257, 1024, 1536, 4096, 8192])
+def test_qpn_prefill_matches_m64_and_torch(rows):
+    devices = _devices((7, 0))
+    if not devices:
+        pytest.skip("requires SM70")
+    device = torch.device("cuda", devices[0])
+    generator = torch.Generator(device=device).manual_seed(17)
+
+    def weights(n, k):
+        codes = torch.randint(
+            0,
+            256,
+            (256, n, k // 2),
+            dtype=torch.uint8,
+            device=device,
+            generator=generator,
+        )
+        scales = torch.randint(
+            32,
+            64,
+            (256, n, k // 16),
+            dtype=torch.uint8,
+            device=device,
+            generator=generator,
+        )
+        packed, packed_scales = qpn_prepack(
+            codes.view(256 * n, k // 2), scales.view(256 * n, k // 16), 16
+        )
+        return (packed.view_as(codes), packed_scales.view_as(scales), codes, scales)
+
+    w13, s13, raw13, raw_s13 = weights(256, 2048)
+    w2, s2, raw2, raw_s2 = weights(2048, 128)
+    g1 = torch.full((256,), 0.04, device=device)
+    g2 = torch.full((256,), 0.06, device=device)
+    experts = _skinny_experts(device, w13, s13, w2, s2, g1, g2)
+    x = (
+        torch.randn(rows, 2048, device=device, dtype=torch.float16, generator=generator)
+        * 0.1
+    )
+    ids = (
+        torch.arange(rows, device=device, dtype=torch.int32)[:, None] * 3
+        + torch.arange(8, device=device, dtype=torch.int32)
+    ) % 256
+    scores = torch.rand(rows, 8, device=device, generator=generator)
+    scores /= scores.sum(dim=1, keepdim=True)
+    expected = torch.empty_like(x)
+    torch.ops._C.qwen4_skinny_m64_prefill_sm70_out(
+        expected, x, ids, scores, w13, s13, g1, w2, s2, g2, 0
+    )
+    result = torch.empty_like(x)
+    experts._apply_prefill(result, x, w13, w2, scores, ids, 128)
+    tolerance = max(3e-3 * expected.abs().max().item(), 2 * 2.0**-24)
+    torch.testing.assert_close(result, expected, rtol=0, atol=tolerance)
+
+    first = torch.zeros(2048)
+    for j in range(8):
+        w1_ref = _nvfp4_weight(raw13[j].cpu(), raw_s13[j].cpu(), 0.04)
+        w2_ref = _nvfp4_weight(raw2[j].cpu(), raw_s2[j].cpu(), 0.06)
+        gate, up = (x[0].float().cpu() @ w1_ref.T).chunk(2)
+        first += scores[0, j].item() * (
+            (torch.nn.functional.silu(gate) * up) @ w2_ref.T
+        )
+    torch.testing.assert_close(
+        result[0].float().cpu(),
+        first,
+        rtol=0,
+        atol=max(3e-3 * first.abs().max().item(), 2 * 2.0**-24),
+    )
+
+    if rows in (65, 128, 256, 257):
+        shared = torch.randn(x.shape, device=device, dtype=x.dtype, generator=generator)
+        logits = torch.randn(rows, device=device, dtype=x.dtype, generator=generator)
+        experts._apply_prefill(
+            result,
+            x,
+            w13,
+            w2,
+            scores,
+            ids,
+            128,
+            shared_out=shared,
+            shared_gate_logits=logits,
+        )
+        reference = (
+            expected.float() + shared.float() * logits.float().sigmoid()[:, None]
+        )
+        torch.testing.assert_close(result.float(), reference, rtol=1e-3, atol=2e-3)
+
+
+@pytest.mark.parametrize(
+    "rows,enabled,capturing",
+    [
+        (65, True, False),
+        (128, True, False),
+        (256, True, False),
+        (257, True, False),
+        (1024, True, False),
+        (1024, False, False),
+        (1024, True, True),
+    ],
+)
+def test_qpn_prefill_dispatch(monkeypatch, rows, enabled, capturing):
+    device = torch.device("meta")
+    x = torch.empty(rows, 2048, dtype=torch.float16, device=device)
+    w13 = torch.empty(256, 256, 1024, dtype=torch.uint8, device=device)
+    w2 = torch.empty(256, 2048, 64, dtype=torch.uint8, device=device)
+    ids = torch.empty(rows, 8, dtype=torch.int32, device=device)
+    weights = torch.empty(rows, 8, device=device)
+    scales = torch.ones(256)
+    experts = _skinny_experts(device, w13, w13, w2, w2, scales, scales)
+    experts._sm70_skinny_pf_prefill = enabled
+    called = []
+    native_ops = SimpleNamespace(
+        skinny_moe_qpn_prefill_sm70=lambda *args: None,
+        qwen4_skinny_m64_prefill_sm70_out=lambda *args: called.append("m64"),
+    )
+    monkeypatch.setattr(torch.ops, "_C", native_ops, raising=False)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    monkeypatch.setattr(current_platform, "is_device_capability", lambda _: True)
+    monkeypatch.setattr(skinny, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(
+        skinny,
+        "get_forward_context",
+        lambda: SimpleNamespace(additional_kwargs={"qsa_has_prefill": True}),
+    )
+    monkeypatch.setattr(experts, "_apply_prefill", lambda *args: called.append("qpn"))
+    experts.apply(
+        torch.empty_like(x),
+        x,
+        w13,
+        w2,
+        weights,
+        ids,
+        MoEActivation.SILU,
+        256,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        False,
+    )
+    assert called == (["qpn"] if enabled and not capturing else ["m64"])

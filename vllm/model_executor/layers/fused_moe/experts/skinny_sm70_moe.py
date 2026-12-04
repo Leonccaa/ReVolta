@@ -468,7 +468,7 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
         # Record consultation before the disable check: enabled and disabled
         # executions of a loaded MoE family require distinct compiled graphs.
         kernel_config.sm70_skinny_moe_applicable = True
-        if not kernel_config.sm70_skinny_moe:
+        if kernel_config.sm70_skinny_moe is False:
             return False, "disabled by kernel_config.sm70_skinny_moe"
         for name, k in (
             ("hidden", moe_config.hidden_dim),

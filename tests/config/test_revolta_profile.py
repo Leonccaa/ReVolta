@@ -1679,7 +1679,8 @@ def test_engineargs_nvlink_profile(
         assert "sm70_qsa_paged_fp16_h12" not in audit["config_values"]
     elif case in ("pcie", "denied"):
         assert audit["config_values"] == {
-            "sm70_qsa_paged_int8_h12": {"value": False, "source": "upstream_default"}
+            "sm70_qsa_paged_int8_h12": {"value": False, "source": "upstream_default"},
+            "sm70_skinny_moe": {"value": True, "source": "upstream_default"},
         }
 
 
@@ -1737,6 +1738,29 @@ def test_engineargs_int8_qsa_reader_profile(
     values = audit.call_args.kwargs["config_values"]
     assert values[name] == {"value": expected, "source": source}
     assert ("enable_hc_sp" in values) is (mode == "nvlink")
+
+
+@pytest.mark.parametrize(
+    ("quantization", "enabled", "explicit", "expected"),
+    [
+        ("modelopt_fp4", True, None, {"value": False, "source": "profile"}),
+        ("modelopt_fp4", True, True, {"value": True, "source": "explicit"}),
+        ("modelopt_fp4", False, None, {"value": True, "source": "upstream_default"}),
+        ("awq", True, None, {"value": True, "source": "upstream_default"}),
+    ],
+)
+def test_nvfp4_profile_keeps_turbomind_experts(
+    profile, quantization, enabled, explicit, expected
+):
+    from vllm.config.kernel import KernelConfig
+
+    config = SimpleNamespace(
+        kernel_config=KernelConfig(sm70_skinny_moe=explicit),
+        model_config=model(quantization),
+    )
+    assert profile.apply_revolta_skinny_moe_profile(config, enabled=enabled) == expected
+    # Only False turns the skinny kernels off; unset keeps the upstream default.
+    assert (config.kernel_config.sm70_skinny_moe is not False) is expected["value"]
 
 
 def test_audit_logs_disabled_profile(profile):

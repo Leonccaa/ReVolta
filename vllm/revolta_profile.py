@@ -659,6 +659,20 @@ def apply_revolta_int8_qsa_profile(
     return {"value": value, "source": "profile" if value else "upstream_default"}
 
 
+def apply_revolta_skinny_moe_profile(
+    config: "VllmConfig", *, enabled: bool
+) -> dict[str, Any]:
+    """Keep NVFP4 experts on TurboMind, which NVFP4_DEFAULTS tunes."""
+    kernel = config.kernel_config
+    value = kernel.sm70_skinny_moe
+    if value is not None:
+        return {"value": value, "source": "explicit"}
+    if enabled and has_nvfp4_weights(config.model_config):
+        kernel.sm70_skinny_moe = False
+        return {"value": False, "source": "profile"}
+    return {"value": True, "source": "upstream_default"}
+
+
 def apply_revolta_nvlink_kernel_profile(
     config: "VllmConfig",
 ) -> dict[str, dict[str, Any]]:

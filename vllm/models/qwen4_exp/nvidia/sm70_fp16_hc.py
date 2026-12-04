@@ -108,7 +108,32 @@ def _pack_hc_batch_weight(
     raise ValueError("Unsupported HC batch weight role/geometry")
 
 
-def _use_replicated_hc_batch(qwen4: bool = False) -> bool:
+def _pack_qwen4_hc_ll_weight(
+    weight: torch.Tensor, role: str, rank: int
+) -> torch.Tensor:
+    """Qwen4 H2048/R256 TP4 HC LL shard packs (1Cat-vLLM #1701)."""
+    weight = weight.detach()
+    width = _QWEN4_HC_DIM * _HC_COUNT
+    if role == "down":
+        if weight.shape == (_QWEN4_HC_RANK, width):
+            # Final mixers have no injection rows; zero rows keep the LL layout.
+            weight = torch.nn.functional.pad(weight, (0, 0, 0, 16))
+        # 64 local low-rank rows, then rows 256..263 (injection) on rank 3.
+        padded = weight.new_zeros((96, width))
+        padded[:72].copy_(weight[rank * 64 : rank * 64 + 72])
+        return padded.reshape(3, 32, 512, 2, 8).permute(0, 2, 3, 1, 4).contiguous()
+    # Each rank owns 512 output columns of every stream.
+    shard = weight.reshape(_HC_COUNT, _QWEN4_HC_DIM, _QWEN4_HC_RANK)
+    shard = shard[:, rank * 512 : (rank + 1) * 512]
+    return (
+        shard.contiguous()
+        .reshape(_HC_COUNT, 64, 8, 16, 2, 8)
+        .permute(1, 3, 4, 0, 2, 5)
+        .contiguous()
+    )
+
+
+def _use_replicated_hc_batch() -> bool:
     from vllm import _custom_ops as ops
     from vllm.distributed.parallel_state import get_tp_group
 
@@ -116,9 +141,9 @@ def _use_replicated_hc_batch(qwen4: bool = False) -> bool:
     # when custom all-reduce is (force-)enabled as fully connected.
     # 1CatAI #900 is opt-in on this branch (VLLM_SM70_QWEN38_HC_REPLICATED=1).
     prefer = envs.VLLM_SM70_QWEN38_HC_PREFER_REPLICATED
-    # HC LL only serves the Flash-Next width; Qwen4 stays replicated beside it.
+    # An admitted HC LL owns the TP4 shard packs of both HC widths.
     if (
-        (get_tp_hc_ll() is not None and not qwen4)
+        get_tp_hc_ll() is not None
         or not (prefer or envs.VLLM_SM70_QWEN38_HC_REPLICATED)
         or torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
     ):
@@ -139,18 +164,19 @@ def _prepare_hc_batch_weight(layer: nn.Module) -> None:
     if not ops.supports_sm70_qwen38_hc_batch():
         raise RuntimeError("Rebuild the SM70 extension for batched HC")
     rank: int | None = get_tp_group().rank_in_group
-    if _use_replicated_hc_batch(_QWEN4_HC_DIM * _HC_COUNT in weight.shape):
+    if _use_replicated_hc_batch():
         if envs.VLLM_SM70_QWEN38_HC_PREFER_REPLICATED:
             logger.info_once(
                 "SM70 batched HC: replicated FP32 packs preferred by "
                 "VLLM_SM70_QWEN38_HC_PREFER_REPLICATED=1."
             )
         rank = None
-    layer.register_buffer(
-        "_sm70_qwen38_hc_batch_packed",
-        _pack_hc_batch_weight(weight, layer._sm70_qwen38_hc_batch_role, rank),
-        persistent=False,
-    )
+    role = layer._sm70_qwen38_hc_batch_role
+    if rank is not None and _QWEN4_HC_DIM * _HC_COUNT in weight.shape:
+        packed = _pack_qwen4_hc_ll_weight(weight, role, rank)
+    else:
+        packed = _pack_hc_batch_weight(weight, role, rank)
+    layer.register_buffer("_sm70_qwen38_hc_batch_packed", packed, persistent=False)
     layer.refresh_derived_weights = MethodType(refresh_hc_batch_weight, layer)
 
 
@@ -1052,28 +1078,26 @@ def enable_qwen38_sm70_fp16_fused_hc(
         down = getattr(child, "input_mix_weight_down_block_inject", None)
         combined = getattr(child, "use_combine", True)
         if dim == _QWEN4_HC_DIM:
-            if not fused_enabled:
+            if not (fused_enabled or ll_enabled):
                 continue
+            # HC LL shard packs replace the replicated packs (1Cat #1701).
+            packed = ll_enabled or (concurrent_batch and _use_replicated_hc_batch())
             if combined and down is not None:
                 child._sm70_qwen38_fp16_fused_hc = True
                 down._sm70_hc_down_fixed_order = (
                     config.kernel_config.sm70_hc_down_fixed_order
                 )
+                down._sm70_hc_ll_enabled = ll_enabled
                 qwen4_count += 1
-                if not (concurrent_batch and _use_replicated_hc_batch(True)):
+                if not packed:
                     continue
-            elif (
-                not combined
-                and hasattr(child, "input_mix_weight_down")
-                and concurrent_batch
-                and _use_replicated_hc_batch(True)
-            ):
+            elif not combined and hasattr(child, "input_mix_weight_down") and packed:
                 down = child.input_mix_weight_down
                 child._sm70_qwen38_fp16_fused_hc_no_combine = True
                 qwen4_count += 1
             else:
                 continue
-            qwen4_batch = True
+            qwen4_batch = qwen4_batch or not ll_enabled
         else:
             if not combined or down is None:
                 continue
@@ -1115,7 +1139,10 @@ def enable_qwen38_sm70_fp16_fused_hc(
         )
     if qwen4_count:
         logger.info_once(
-            "Prepared %d Qwen4 SM70 fused checkpoint-FP16 HC modules.", qwen4_count
+            "Prepared %d Qwen4 SM70 fused checkpoint-FP16 HC modules "
+            "(HC LL shard packs: %s).",
+            qwen4_count,
+            ll_enabled,
         )
 
 
@@ -1143,11 +1170,10 @@ def _qwen38_sm70_fp16_fused_hc_no_combine(
     packed_down: torch.Tensor,
     packed_up: torch.Tensor,
 ) -> torch.Tensor:
-    if x.shape[-1] == _HC_HIDDEN:
-        ll = get_tp_hc_ll()
-        if ll is not None and x.shape[0] <= MAX_ROWS:
-            return ll.project(x.contiguous(), packed_down, packed_up)[0]
-    else:
+    ll = get_tp_hc_ll()
+    if ll is not None and x.shape[0] <= MAX_ROWS:
+        return ll.project(x.contiguous(), packed_down, packed_up)[0]
+    if x.shape[-1] != _HC_HIDDEN:
         replicated = _apply_replicated_hc_batch(x, packed_down, packed_up, True)
         if replicated is not None:
             return replicated[0]

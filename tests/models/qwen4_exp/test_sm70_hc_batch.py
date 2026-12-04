@@ -641,7 +641,7 @@ def test_qwen4_final_mixer_single_row_matches_dense(monkeypatch):
 
 
 @pytest.mark.parametrize("hc_ll", [False, True])
-def test_hc_ll_blocks_replicated_only_for_flash_next(monkeypatch, hc_ll):
+def test_hc_ll_blocks_replicated_packs(monkeypatch, hc_ll):
     group = SimpleNamespace(
         rank_in_group=0, world_size=4, device_communicator=SimpleNamespace(ca_comm=None)
     )
@@ -654,5 +654,5 @@ def test_hc_ll_blocks_replicated_only_for_flash_next(monkeypatch, hc_ll):
         "matmul",
         SimpleNamespace(allow_fp16_reduced_precision_reduction=False),
     )
-    assert hc._use_replicated_hc_batch(qwen4=True)
+    # An admitted HC LL owns the shard packs of both HC widths.
     assert hc._use_replicated_hc_batch() is not hc_ll

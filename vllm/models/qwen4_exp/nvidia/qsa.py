@@ -111,7 +111,7 @@ from .ops.qsa_paged_fp16_h12 import (
     qsa_paged_h12,
     qsa_paged_h12_workspace,
 )
-from .ops.qsa_pre_indexer import QSAMainPrepare
+from .ops.qsa_pre_indexer import QSAMainPrepare, qsa_prepare_main
 from .ops.qsa_request_segments import warmup_build_segments
 from .ops.sm70_dcp2 import get_sm70_dcp2_for_batch
 
@@ -1657,7 +1657,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         if query.ndim == 2:
             # The opt-in forward path passes the packed projection in query.
             qkv = query
-            if reuse_selection or calibrating:
+            if calibrating:
                 q, k, v, output_gate = self._project_qkv_gate(qkv, positions)
                 query = q.view(-1, self.num_heads, self.head_dim)
                 key = k.view(-1, self.num_kv_heads, self.head_dim)
@@ -1692,7 +1692,14 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         selected = self.topk_indices_buffer[:num_queries]
         # Later drafts that reuse step-0 selections do not read speculative
         # side-key rows. The next step 0 writes the accepted rows.
-        if main_prepare is not None:
+        if main_prepare is not None and reuse_selection:
+            qsa_prepare_main(
+                main_prepare,
+                positions[..., :num_tokens],
+                self.rotary_emb.cos_sin_cache,
+                getattr(self.rotary_emb, "mrope_section", None),
+            )
+        elif main_prepare is not None:
             selected = self.indexer(
                 hidden_states,
                 positions,
@@ -1833,9 +1840,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             qkv, _ = self.qkv_proj(hidden_states)
         num_tokens = hidden_states.shape[0]
         fused_prepare = (
-            self.use_fused_qsa_prepare
-            and num_tokens <= QSA_GPU_HISTORY_MAX_ROWS
-            and not self.indexer.skip_topk
+            self.use_fused_qsa_prepare and num_tokens <= QSA_GPU_HISTORY_MAX_ROWS
         )
         if fused_prepare:
             query = qkv

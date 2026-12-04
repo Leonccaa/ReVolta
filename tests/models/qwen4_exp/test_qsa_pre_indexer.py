@@ -24,6 +24,7 @@ from vllm.models.qwen4_exp.nvidia.ops.qsa import (
 from vllm.models.qwen4_exp.nvidia.ops.qsa_pre_indexer import (
     QSAMainPrepare,
     qsa_pre_indexer,
+    qsa_prepare_main,
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON
@@ -76,7 +77,14 @@ def _make_block_table(block_counts):
     reason="requires CUDA or the Triton interpreter",
 )
 @pytest.mark.parametrize(
-    ("rows", "kv_dtype", "mrope"), [(4, "int8", True), (16, "float16", False)]
+    ("rows", "kv_dtype", "mrope"),
+    [
+        (1, "int8", True),
+        (1, "float16", False),
+        (4, "int8", True),
+        (5, "float16", True),
+        (16, "float16", False),
+    ],
 )
 def test_qwen4_fused_main_prepare(rows, kv_dtype, mrope):
     device = "cpu" if os.environ.get("TRITON_INTERPRET") == "1" else "cuda"
@@ -99,7 +107,8 @@ def test_qwen4_fused_main_prepare(rows, kv_dtype, mrope):
     k_weight = q_weight.flip(0)
     # Write both pages through a sliced carrier with a nonzero storage offset.
     slots = positions + 31
-    slots[-1] = -1
+    if rows > 1:
+        slots[-1] = -1
     if kv_dtype == "int8":
         page_bytes = 32 * 2 * (head_dim + 4)
         carrier = bind_planar_kv_cache(
@@ -162,8 +171,13 @@ def test_qwen4_fused_main_prepare(rows, kv_dtype, mrope):
         )
         return side_out, ring, compressed
 
-    for actual, expected in zip(prepare(main), prepare(None)):
-        assert torch.equal(actual, expected)
+    if rows == 1:
+        qsa_prepare_main(
+            main, rope_positions, cos_sin, MROPE_SECTION if mrope else None
+        )
+    else:
+        for actual, expected in zip(prepare(main), prepare(None)):
+            assert torch.equal(actual, expected)
 
     raw_qg, raw_k, raw_v = qkv.split((2 * hq * head_dim, head_dim, head_dim), dim=-1)
     raw_q, gate = raw_qg.view(rows, hq, 2 * head_dim).chunk(2, dim=-1)
@@ -190,18 +204,21 @@ def test_qwen4_fused_main_prepare(rows, kv_dtype, mrope):
 
     assert torch.equal(gate_out, gate)
     torch.testing.assert_close(q_out, reference(raw_q, q_weight), atol=2e-3, rtol=2e-3)
-    pages = slots[:-1] // 32
-    offsets = slots[:-1] % 32
+    active = slots >= 0
+    pages = slots[active] // 32
+    offsets = slots[active] % 32
     for payload, scale, ref in (
         (view.key, view.key_scale, reference(raw_k[:, None], k_weight)),
         (view.value, view.value_scale, raw_v[:, None]),
     ):
         written = payload[pages, offsets]
-        assert not payload[1, offsets[-1] + 1].count_nonzero()
+        if rows > 1:
+            page, offset = divmod(31 + rows - 1, 32)
+            assert not payload[page, offset].count_nonzero()
         if scale is None:
-            torch.testing.assert_close(written, ref[:-1], atol=2e-3, rtol=2e-3)
+            torch.testing.assert_close(written, ref[active], atol=2e-3, rtol=2e-3)
         else:
-            f32 = ref[:-1].float()
+            f32 = ref[active].float()
             expected_scale = (f32.abs().amax(dim=-1) / 127).clamp_min(1e-6)
             expected_codes = (f32 / expected_scale[..., None]).round().clamp(-128, 127)
             if payload is view.value:

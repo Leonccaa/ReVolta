@@ -576,6 +576,79 @@ def _qsa_pre_indexer_kernel(
                     tl.store(tail + 2, pos_w.to(tl.int64), mask=valid_slot)
 
 
+def _main_prepare_args(main: QSAMainPrepare) -> tuple[object, ...]:
+    cache = main.cache
+    ks, vs = cache.key_scale, cache.value_scale
+    return (
+        main.qkv,
+        main.qkv.stride(0),
+        main.q,
+        main.gate,
+        main.q_norm,
+        main.k_norm,
+        main.eps,
+        cache.key,
+        cache.value,
+        ks,
+        vs,
+        cache.key.stride()[:2],
+        cache.value.stride()[:2],
+        ks.stride()[:2] if ks is not None else (),
+        vs.stride()[:2] if vs is not None else (),
+        main.slots,
+        cache.key.shape[1],
+    )
+
+
+@triton.jit
+def _qsa_prepare_main_kernel(
+    pos,
+    pos_stride_axis,
+    pos_stride_token,
+    cos_sin,
+    main,
+    IS_2D_POSITIONS: tl.constexpr,
+    MROPE_H: tl.constexpr,
+    MROPE_W: tl.constexpr,
+):
+    _prepare_main_head(
+        tl.program_id(0),
+        pos,
+        pos_stride_axis,
+        pos_stride_token,
+        cos_sin,
+        main,
+        IS_2D_POSITIONS,
+        MROPE_H,
+        MROPE_W,
+    )
+
+
+def qsa_prepare_main(
+    main: QSAMainPrepare,
+    positions: torch.Tensor,
+    cos_sin_cache: torch.Tensor,
+    mrope_section: tuple[int, int, int] | None,
+) -> None:
+    """Prepare main Q/KV while reusing the previous draft's side selection."""
+    rows = main.q.shape[0]
+    if rows == 0:
+        return
+    is_2d = positions.ndim == 2
+    _, mrope_h, mrope_w = mrope_section or (0, 0, 0)
+    _qsa_prepare_main_kernel[(rows * (main.q.shape[1] + main.cache.key.shape[2]),)](
+        positions,
+        positions.stride(0) if is_2d else 0,
+        positions.stride(-1),
+        cos_sin_cache,
+        _main_prepare_args(main),
+        IS_2D_POSITIONS=is_2d,
+        MROPE_H=mrope_h,
+        MROPE_W=mrope_w,
+        num_warps=1,
+    )
+
+
 def qsa_pre_indexer(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -642,28 +715,8 @@ def qsa_pre_indexer(
     num_main_work = 0
     main_args: tuple[object, ...] = ()
     if main is not None:
-        main_cache = main.cache
-        ks, vs = main_cache.key_scale, main_cache.value_scale
-        num_main_work = num_tokens * (main.q.shape[1] + main_cache.key.shape[2])
-        main_args = (
-            main.qkv,
-            main.qkv.stride(0),
-            main.q,
-            main.gate,
-            main.q_norm,
-            main.k_norm,
-            main.eps,
-            main_cache.key,
-            main_cache.value,
-            ks,
-            vs,
-            main_cache.key.stride()[:2],
-            main_cache.value.stride()[:2],
-            ks.stride()[:2] if ks is not None else (),
-            vs.stride()[:2] if vs is not None else (),
-            main.slots,
-            main_cache.key.shape[1],
-        )
+        num_main_work = num_tokens * (main.q.shape[1] + main.cache.key.shape[2])
+        main_args = _main_prepare_args(main)
     _qsa_pre_indexer_kernel[(num_index_work + num_main_work,)](
         q,
         q.stride(0),
@@ -717,4 +770,4 @@ def qsa_pre_indexer(
     )
 
 
-__all__ = ["qsa_pre_indexer"]
+__all__ = ["qsa_pre_indexer", "qsa_prepare_main"]

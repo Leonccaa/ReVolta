@@ -2067,6 +2067,7 @@ class VllmConfig:
             apply_revolta_kernel_profile,
             apply_revolta_nvlink_kernel_profile,
             apply_revolta_profile,
+            apply_revolta_skinny_moe_profile,
             frontend_interconnect_mode,
             has_nvfp4_weights,
             is_hy4_flash,
@@ -2467,6 +2468,9 @@ class VllmConfig:
         config_values: dict[str, dict[str, Any]] = {}
         if not self.is_speculative_draft:
             config_values["sm70_qsa_paged_int8_h12"] = apply_revolta_int8_qsa_profile(
+                self, enabled=qwen_qsa_profile
+            )
+            config_values["sm70_skinny_moe"] = apply_revolta_skinny_moe_profile(
                 self, enabled=qwen_qsa_profile
             )
         if nvlink_profile:

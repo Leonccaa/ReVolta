@@ -139,7 +139,10 @@ def test_nomtp_policy_does_not_overwrite_explicit_mtp_policy(
         "allow_bf16_reduced_precision_reduction",
         "allow_fp16_accumulation",
     ):
-        monkeypatch.setattr(backend, name, enabled)
+        # Assigned directly: these properties live outside the instance
+        # __dict__, which monkeypatch cannot undo. The autouse fixture
+        # restores them.
+        setattr(backend, name, enabled)
     gemv.enable_qwen38_sm70_fp16_gemv(torch.nn.Module(), torch.float16, config)
     assert backend.allow_fp16_reduced_precision_reduction == enabled
     assert backend.allow_bf16_reduced_precision_reduction == enabled
@@ -331,12 +334,11 @@ def test_mtp_dense_batch_honors_explicit_fp16_accumulation(monkeypatch):
         stride=lambda: (1536, 1),
         data_ptr=lambda: 16,
     )
-    monkeypatch.setattr(
-        torch.backends.cuda.matmul, "allow_fp16_reduced_precision_reduction", False
-    )
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", False)
+    # Assigned directly; the autouse fixture restores them.
+    torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
+    torch.backends.cuda.matmul.allow_fp16_accumulation = False
     assert gemv._can_use_dense_batch(x, weight, "model.layers.0.linear_attn.out_proj")
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", True)
+    torch.backends.cuda.matmul.allow_fp16_accumulation = True
     assert not gemv._can_use_dense_batch(
         x, weight, "model.layers.0.linear_attn.out_proj"
     )

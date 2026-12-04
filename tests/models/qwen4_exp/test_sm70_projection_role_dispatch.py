@@ -88,6 +88,24 @@ def test_other_tp_shards_and_widths_have_a_row_kernel_plan(shape):
     assert gemv._plan_for("unrelated.layer", shape) is None
 
 
+def test_qwen4_unfused_gdn_input_uses_both_row_gemvs(monkeypatch):
+    launches = []
+
+    class Kernel:
+        def __getitem__(self, grid):
+            return lambda *args, **kwargs: launches.append((grid, kwargs))
+
+    monkeypatch.setattr(gemv, "_runtime_ok", lambda *args: True)
+    monkeypatch.setattr(gemv, "_qwen38_fp16_row_gemv_kernel", Kernel())
+    x = torch.empty(1, 2048, dtype=torch.float16, device="meta")
+    for role, n in (("in_proj_qkvz", 3072), ("in_proj_ba", 16)):
+        w = x.new_empty((n, 2048))
+        out = gemv._qwen38_sm70_fp16_gemv(x, w, f"layers.0.linear_attn.{role}")
+        assert out.shape == (1, n)
+    plan = {"K": 2048, "BLOCK_K": 512, "LOAD_POLICY": 0, "num_warps": 4}
+    assert launches == [((3072,), plan), ((16,), plan)]
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_generic_row_plan_masks_tails_and_replays_changing_inputs():
     if torch.cuda.get_device_capability() != (7, 0):

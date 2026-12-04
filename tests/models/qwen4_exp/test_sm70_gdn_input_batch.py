@@ -144,7 +144,8 @@ def test_unsupported_batch_falls_back(cuda_weights, monkeypatch, m):
 def test_fp16_accumulation_falls_back(cuda_weights, monkeypatch, m):
     monkeypatch.setenv("VLLM_SM70_QWEN38_GDN_INPUT_BATCH", "1")
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", True)
+    # Assigned directly; the autouse fixture restores it.
+    torch.backends.cuda.matmul.allow_fp16_accumulation = True
     envs.disable_envs_cache()
     q, b, pq, pb = cuda_weights
     x = torch.randn(m, 2560, device="cuda", dtype=torch.float16)

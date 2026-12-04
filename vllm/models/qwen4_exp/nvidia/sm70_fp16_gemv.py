@@ -31,7 +31,11 @@ from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.torch_utils import direct_register_custom_op
 
-from .sm70_gdn_input_rowmajor import gdn_input_rowmajor
+from .sm70_gdn_input_rowmajor import (
+    GDN_INPUT_OUTPUT_COLS,
+    QFN_GDN_INPUT_SHAPES,
+    gdn_input_rowmajor,
+)
 
 logger = init_logger(__name__)
 
@@ -210,11 +214,14 @@ def _qwen38_fp16_gdn_input_kernel(
     b_out_ptr,
     a_out_ptr,
     K: tl.constexpr,
+    QKVZ: tl.constexpr,
+    QKV: tl.constexpr,
+    B: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ):
     row = tl.program_id(0)
-    is_qkvz = row < 4096
-    ba_row = row - 4096
+    is_qkvz = row < QKVZ
+    ba_row = row - QKVZ
     offsets = tl.arange(0, BLOCK_K)
     acc = tl.zeros((BLOCK_K,), dtype=tl.float32)
     for block_start in tl.static_range(0, K, BLOCK_K):
@@ -235,14 +242,14 @@ def _qwen38_fp16_gdn_input_kernel(
         acc += x.to(tl.float32) * weight.to(tl.float32)
 
     value = tl.sum(acc, axis=0)
-    is_qkv = is_qkvz & (row < 2560)
-    is_z = is_qkvz & (row >= 2560)
-    is_b = (~is_qkvz) & (ba_row < 12)
-    is_a = (~is_qkvz) & (ba_row >= 12)
+    is_qkv = is_qkvz & (row < QKV)
+    is_z = is_qkvz & (row >= QKV)
+    is_b = (~is_qkvz) & (ba_row < B)
+    is_a = (~is_qkvz) & (ba_row >= B)
     tl.store(qkv_out_ptr + row, value, mask=is_qkv)
-    tl.store(z_out_ptr + row - 2560, value, mask=is_z)
+    tl.store(z_out_ptr + row - QKV, value, mask=is_z)
     tl.store(b_out_ptr + ba_row, value, mask=is_b)
-    tl.store(a_out_ptr + ba_row - 12, value, mask=is_a)
+    tl.store(a_out_ptr + ba_row - B, value, mask=is_a)
 
 
 def _is_packed_row_major(tensor: torch.Tensor) -> bool:
@@ -654,15 +661,12 @@ def _qwen38_sm70_fp16_gdn_input(
         else:
             logger.info_once("SM70 Qwen3.8 checkpoint-FP16 batched GDN input enabled.")
         return qkv, z, b, a
-    if not (
-        qkvz_weight.shape == (4096, 2560)
-        and ba_weight.shape == (24, 2560)
-        and _runtime_ok(x, qkvz_weight)
-        and _runtime_ok(x, ba_weight)
-    ):
-        if envs.VLLM_SM70_QWEN38_GDN_NO_PACK:
-            # Opt-in: no packed copy; 2..64 rows read the original row-major
-            # weights in one skinny dual GEMM launch (contiguous qkv/z/b/a).
+    shapes = (qkvz_weight.shape, ba_weight.shape)
+    cols = GDN_INPUT_OUTPUT_COLS.get(shapes)
+    if cols is None or not (_runtime_ok(x, qkvz_weight) and _runtime_ok(x, ba_weight)):
+        if envs.VLLM_SM70_QWEN38_GDN_NO_PACK or (
+            cols is not None and shapes != QFN_GDN_INPUT_SHAPES
+        ):
             fused = gdn_input_rowmajor(x, qkvz_weight, ba_weight, use_k4=use_skinny_k4)
             if fused is not None:
                 return fused
@@ -671,18 +675,16 @@ def _qwen38_sm70_fp16_gdn_input(
         if _can_fuse_gdn_projection_split(qkvz, ba):
             logger.info_once("SM70 GDN batched projection split-copy fusion enabled.")
             return _split_gdn_projection_outputs(qkvz, ba)
+        qkv_cols, _, b_cols, _ = cols or GDN_INPUT_OUTPUT_COLS[QFN_GDN_INPUT_SHAPES]
         return (
-            qkvz[..., :2560].contiguous(),
-            qkvz[..., 2560:].contiguous(),
-            ba[..., :12].contiguous(),
-            ba[..., 12:].contiguous(),
+            qkvz[..., :qkv_cols].contiguous(),
+            qkvz[..., qkv_cols:].contiguous(),
+            ba[..., :b_cols].contiguous(),
+            ba[..., b_cols:].contiguous(),
         )
 
-    qkv = x.new_empty((1, 2560))
-    z = x.new_empty((1, 1536))
-    b = x.new_empty((1, 12))
-    a = x.new_empty((1, 12))
-    _qwen38_fp16_gdn_input_kernel[(4096 + 24,)](
+    qkv, z, b, a = (x.new_empty((1, n)) for n in cols)
+    _qwen38_fp16_gdn_input_kernel[(qkvz_weight.shape[0] + ba_weight.shape[0],)](
         x,
         qkvz_weight,
         ba_weight,
@@ -690,11 +692,14 @@ def _qwen38_sm70_fp16_gdn_input(
         z,
         b,
         a,
-        K=2560,
+        K=qkvz_weight.shape[1],
+        QKVZ=qkvz_weight.shape[0],
+        QKV=cols[0],
+        B=cols[2],
         BLOCK_K=512,
         num_warps=2,
     )
-    logger.info_once("SM70 Qwen3.8 checkpoint-FP16 fused GDN input route enabled.")
+    logger.info_once("SM70 checkpoint-FP16 fused GDN input route enabled.")
     return qkv, z, b, a
 
 
@@ -707,13 +712,17 @@ def _qwen38_sm70_fp16_gdn_input_fake(
     use_v154_m3_m4: bool = False,
     use_skinny_k4: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    del qkvz_weight, ba_weight, packed_qkvz, packed_ba, use_v154_m3_m4, use_skinny_k4
+    del packed_qkvz, packed_ba, use_v154_m3_m4, use_skinny_k4
+    cols = GDN_INPUT_OUTPUT_COLS.get(
+        (qkvz_weight.shape, ba_weight.shape),
+        GDN_INPUT_OUTPUT_COLS[QFN_GDN_INPUT_SHAPES],
+    )
     batch_shape = x.shape[:-1]
     return (
-        x.new_empty((*batch_shape, 2560)),
-        x.new_empty((*batch_shape, 1536)),
-        x.new_empty((*batch_shape, 12)),
-        x.new_empty((*batch_shape, 12)),
+        x.new_empty((*batch_shape, cols[0])),
+        x.new_empty((*batch_shape, cols[1])),
+        x.new_empty((*batch_shape, cols[2])),
+        x.new_empty((*batch_shape, cols[3])),
     )
 
 
@@ -1001,9 +1010,8 @@ def enable_qwen38_sm70_fp16_gemv(
             ba_weight = getattr(ba, "weight", None)
             if not (
                 isinstance(qkvz_weight, torch.Tensor)
-                and qkvz_weight.shape == (4096, 2560)
                 and isinstance(ba_weight, torch.Tensor)
-                and ba_weight.shape == (24, 2560)
+                and (qkvz_weight.shape, ba_weight.shape) in GDN_INPUT_OUTPUT_COLS
                 and isinstance(
                     getattr(qkvz, "quant_method", None),
                     Qwen38SM70FP16LinearMethod,
@@ -1017,6 +1025,9 @@ def enable_qwen38_sm70_fp16_gemv(
             ):
                 continue
             child.sm70_qwen38_fp16_fused_input = True
+            fused_gdn_inputs += 1
+            if (qkvz_weight.shape, ba_weight.shape) != QFN_GDN_INPUT_SHAPES:
+                continue
             # Automatic promotion covers ordinary decode and MTP. Retain an
             # explicit legacy opt-in for other proposers; they need paired
             # quality before this default can be widened.
@@ -1040,7 +1051,6 @@ def enable_qwen38_sm70_fp16_gemv(
                 ):
                     qkvz._sm70_qwen38_gdn_input_v154 = True
                     ba._sm70_qwen38_gdn_input_v154 = True
-            fused_gdn_inputs += 1
 
     if replaced:
         logger.info_once(
@@ -1054,13 +1064,11 @@ def enable_qwen38_sm70_fp16_gemv(
         )
     if fused_gdn_inputs:
         logger.info_once(
-            "Prepared %d Qwen3.8 fused checkpoint-FP16 GDN inputs.",
+            "Prepared %d fused checkpoint-FP16 GDN inputs.",
             fused_gdn_inputs,
         )
     elif envs.VLLM_SM70_QWEN38_FUSED_GDN_INPUT_FP16:
-        logger.warning_once(
-            "Qwen3.8 fused checkpoint-FP16 GDN input opt-in found no targets."
-        )
+        logger.warning_once("Fused checkpoint-FP16 GDN input opt-in found no targets.")
 
 
 __all__ = [

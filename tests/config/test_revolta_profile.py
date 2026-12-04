@@ -243,6 +243,41 @@ def test_every_default_has_profile_provenance(profile, name, value):
     assert row == {"value": value, "source": "profile"}
 
 
+def _qwen4_35b(quantization="compressed-tensors"):
+    config = model(quantization)
+    text = config.hf_text_config
+    text.hidden_size = 2048
+    text.linear_num_key_heads, text.linear_num_value_heads = 16, 32
+    text.linear_key_head_dim = text.linear_value_head_dim = 128
+    return config
+
+
+@pytest.mark.parametrize(
+    ("config", "method", "expected"),
+    [
+        (_qwen4_35b, "mtp", "1"),
+        (_qwen4_35b, "dflash", None),
+        (_qwen4_35b, None, None),
+        (model, "mtp", None),
+    ],
+)
+def test_qwen4_35b_mtp_uses_the_native_gdn_verifier(profile, config, method, expected):
+    name = "VLLM_SM70_MTP_GDN_NATIVE_VERIFY"
+    assert profile.apply_revolta_profile(
+        config(), 4, is_sm70=True, speculative_method=method
+    )
+    assert os.environ.get(name) == expected
+
+
+def test_qwen4_35b_native_gdn_verifier_override_survives(profile, monkeypatch):
+    name = "VLLM_SM70_MTP_GDN_NATIVE_VERIFY"
+    monkeypatch.setenv(name, "0")
+    assert profile.apply_revolta_profile(
+        _qwen4_35b(), 4, is_sm70=True, speculative_method="mtp"
+    )
+    assert os.environ[name] == "0"
+
+
 @pytest.mark.parametrize("tp", [1, 2, 8])
 def test_other_tp_does_not_mutate_environment(profile, tp):
     assert not profile.apply_revolta_profile(model(), tp, is_sm70=True)
@@ -1679,7 +1714,8 @@ def test_engineargs_nvlink_profile(
         assert "sm70_qsa_paged_fp16_h12" not in audit["config_values"]
     elif case in ("pcie", "denied"):
         assert audit["config_values"] == {
-            "sm70_qsa_paged_int8_h12": {"value": False, "source": "upstream_default"}
+            "sm70_qsa_paged_int8_h12": {"value": False, "source": "upstream_default"},
+            "sm70_skinny_moe": {"value": True, "source": "upstream_default"},
         }
 
 
@@ -1737,6 +1773,43 @@ def test_engineargs_int8_qsa_reader_profile(
     values = audit.call_args.kwargs["config_values"]
     assert values[name] == {"value": expected, "source": source}
     assert ("enable_hc_sp" in values) is (mode == "nvlink")
+
+
+@pytest.mark.parametrize(
+    ("quantization", "enabled", "explicit", "backend", "expected"),
+    [
+        ("modelopt_fp4", True, None, "auto", {"value": False, "source": "profile"}),
+        ("modelopt_fp4", True, True, "auto", {"value": True, "source": "explicit"}),
+        (
+            "modelopt_fp4",
+            False,
+            None,
+            "auto",
+            {"value": True, "source": "upstream_default"},
+        ),
+        ("awq", True, None, "auto", {"value": True, "source": "upstream_default"}),
+        # Selecting the skinny backend by name must not be undone by the profile.
+        (
+            "modelopt_fp4",
+            True,
+            None,
+            "sm70_skinny",
+            {"value": True, "source": "upstream_default"},
+        ),
+    ],
+)
+def test_nvfp4_profile_keeps_turbomind_experts(
+    profile, quantization, enabled, explicit, backend, expected
+):
+    from vllm.config.kernel import KernelConfig
+
+    config = SimpleNamespace(
+        kernel_config=KernelConfig(sm70_skinny_moe=explicit, moe_backend=backend),
+        model_config=model(quantization),
+    )
+    assert profile.apply_revolta_skinny_moe_profile(config, enabled=enabled) == expected
+    # Only False turns the skinny kernels off; unset keeps the upstream default.
+    assert (config.kernel_config.sm70_skinny_moe is not False) is expected["value"]
 
 
 def test_audit_logs_disabled_profile(profile):

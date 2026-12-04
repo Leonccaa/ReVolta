@@ -42,6 +42,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
 )
+from vllm.model_executor.models.config import qwen4_exp_dflash_feature_contract
 from vllm.model_executor.models.interfaces import (
     EagleModelMixin,
     HasInnerState,
@@ -522,6 +523,9 @@ class Qwen4ExpDecoderLayer(nn.Module):
         # Set by Qwen4ExpModel when a drafter conditions on the state entering
         # this layer, i.e. the completed output of the previous layer.
         self.aux_hidden_state_tap = False
+        # The drafter reads that state as this layer's attention block input
+        # (the "hc_block_input" contract) instead of the stream mean.
+        self.aux_hidden_state_block_input = False
 
     def forward(
         self,
@@ -549,7 +553,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                     hidden_states, prev_block_output, prev_injection
                 )
                 prev_block_output = prev_injection = None
-            if tap:
+            if tap and not self.aux_hidden_state_block_input:
                 # The previous layer's output, before this layer's PLE term.
                 assert aux_hidden_states is not None
                 aux_hidden_states.append(hc_stream_mean(hidden_states, self.hc_count))
@@ -578,7 +582,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
             # combine_and_mix returns the materialized multi-stream state of the
             # previous layer; reading it adds no work to the target path.
             assert aux_hidden_states is not None
-            aux_hidden_states.append(hc_stream_mean(hidden_states, self.hc_count))
+            aux_hidden_states.append(
+                # A copy: the feature must not alias the attention input.
+                block_input.clone()
+                if self.aux_hidden_state_block_input
+                else hc_stream_mean(hidden_states, self.hc_count)
+            )
 
         if hc_sp:
             block_input = sp_all_gather(block_input)[: positions.shape[-1]]
@@ -913,6 +922,10 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
         else:
             self._mtp_hidden_buffer = None
         self._aux_hidden_state_final = False
+        self._aux_hidden_state_block_input = (
+            qwen4_exp_dflash_feature_contract(vllm_config.speculative_config)
+            == "hc_block_input"
+        )
 
     def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         """Select layer boundaries whose HC-mean state is returned as aux.
@@ -946,9 +959,17 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                 raise ValueError(
                     "the final Qwen4Exp aux boundary requires the last PP rank"
                 )
+            if boundary == num_layers and self._aux_hidden_state_block_input:
+                raise ValueError(
+                    "the final Qwen4Exp aux boundary has no attention block; "
+                    "hc_block_input cannot read it"
+                )
         self.aux_hidden_state_layers = layers
         for layer_idx in range(self.start_layer, self.end_layer):
             self.layers[layer_idx].aux_hidden_state_tap = layer_idx in layers
+            self.layers[
+                layer_idx
+            ].aux_hidden_state_block_input = self._aux_hidden_state_block_input
         self._aux_hidden_state_final = num_layers in layers
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:

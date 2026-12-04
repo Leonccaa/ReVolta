@@ -42,7 +42,6 @@ def _make_layer(batch, tokens, slots, conv, ssm, weight):
     layer.enable_sm70_dflash2_fused_gdn_verify = False
     layer.enable_sm70_fused_sigmoid_mixed_qkv = True
     layer.spec_state_replay = True
-    layer._replay_general_geometry = slots == 5  # Native MTP4
     layer.activation = "silu"
     layer.conv1d = SimpleNamespace(weight=weight.unsqueeze(1), bias=None)
     layer.kv_cache = (conv, ssm)
@@ -253,3 +252,43 @@ def test_ragged_verify_uses_original_conv(monkeypatch):
         gdn.current_platform, "is_device_capability", lambda cap: cap == 70
     )
     check_verify(2, 8, 4096, 10, torch.device("cpu"), fuse=False)
+
+
+@pytest.mark.parametrize("value_heads,width", [(48, 4), (32, 4), (36, 0)])
+def test_native_gdn_verify_admits_local_head_groups(monkeypatch, value_heads, width):
+    layer = object.__new__(gdn.QwenGatedDeltaNetAttention)
+    torch.nn.Module.__init__(layer)
+    layer.tp_size = 4
+    layer.num_k_heads, layer.num_v_heads = 16, value_heads
+    layer.head_k_dim = layer.head_v_dim = 128
+    layer.key_dim, layer.value_dim = 16 * 128, value_heads * 128
+    hv = value_heads // 4
+    state = torch.zeros(2, hv, 128, 128)
+    layer.kv_cache = (None, state)
+    layer.A_log = torch.zeros(hv)
+    layer.dt_bias = torch.zeros(hv, dtype=torch.float16)
+    config = SimpleNamespace(
+        speculative_config=SimpleNamespace(
+            num_speculative_state_tokens=lambda: 3,
+            use_qwen4_exp_mtp=lambda: True,
+        ),
+        model_config=SimpleNamespace(dtype=torch.float16),
+        scheduler_config=SimpleNamespace(max_num_seqs=2),
+    )
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(torch.ops._C, "sm70_gdn_verify_out", object(), raising=False)
+    monkeypatch.setenv("VLLM_SM70_MTP_GDN_NATIVE_VERIFY", "1")
+    layer._init_spec_state_replay(config)
+    metadata = GDNAttentionMetadata(0, 0, 0, 0, 1, 4, 4)
+    assert layer.native_gdn_verify_width(metadata, 1, 4) == width
+
+    if width:
+        assert layer._replay_qkv.shape == (8, (8 + hv) * 128)
+        assert layer._replay_out.shape == (1, 8, hv, 128)
+        calls = []
+        monkeypatch.setattr(
+            gdn.ops, "sm70_gdn_verify_out", lambda *args: calls.append(args[10:12])
+        )
+        cu = torch.tensor([0, 4], dtype=torch.int32)
+        layer.replay_spec_states(layer._replay_table[:1], cu, 4, native_width=width)
+        assert calls == [(4, hv)]

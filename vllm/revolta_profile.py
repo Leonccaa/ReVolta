@@ -58,6 +58,10 @@ AWQ_MTP_WIDE_VERIFY_DEFAULTS = {
     "VLLM_SM70_QWEN38_NATIVE_ROUTER_TOPK": "1",
     "VLLM_SM70_AWQ_QWEN38_GROUPED_QPN_MAX_TOKENS": "48",
 }
+# Qwen4-35B-A3B at TP4 has 4 key and 8 value GDN heads per rank. With FP8
+# weights and MTP3 on four PCIe V100s the native verifier raised single-request
+# decode from 50.8 to 51.9 verification steps per second.
+QWEN4_35B_MTP_DEFAULTS = {"VLLM_SM70_MTP_GDN_NATIVE_VERIFY": "1"}
 NVFP4_DEFAULTS = {
     "VLLM_SM70_MTP_Q8_PREFILL_MMQ": "1",
     "VLLM_SM70_NVFP4_QWEN38_MOE_RAW_SCALE": "1",
@@ -466,6 +470,20 @@ def has_nvfp4_weights(model_config: Any) -> bool:
     return False
 
 
+def _has_qwen4_35b_gdn_shape(model_config: Any) -> bool:
+    text = getattr(model_config, "hf_text_config", None)
+    return all(
+        getattr(text, name, None) == value
+        for name, value in (
+            ("hidden_size", 2048),
+            ("linear_num_key_heads", 16),
+            ("linear_num_value_heads", 32),
+            ("linear_key_head_dim", 128),
+            ("linear_value_head_dim", 128),
+        )
+    )
+
+
 def apply_revolta_profile(
     model_config: Any,
     tensor_parallel_size: int,
@@ -552,6 +570,8 @@ def apply_revolta_profile(
                 defaults.update(NVFP4_DFLASH_PLANAR_KV_DEFAULTS)
         elif speculative_method == "mtp" and kv_cache_dtype in PLANAR_KV_DTYPES:
             defaults.update(mtp_planar_kv_defaults)
+    if speculative_method == "mtp" and _has_qwen4_35b_gdn_shape(model_config):
+        defaults.update(QWEN4_35B_MTP_DEFAULTS)
     if interconnect_mode != "no_p2p":
         defaults.update(CUSTOM_AR_DEFAULTS)
     if speculative_method in ("mtp", "dflash") and is_nvlink_auto_profile(
@@ -657,6 +677,25 @@ def apply_revolta_int8_qsa_profile(
     )
     kernel.sm70_qsa_paged_int8_h12 = value
     return {"value": value, "source": "profile" if value else "upstream_default"}
+
+
+def apply_revolta_skinny_moe_profile(
+    config: "VllmConfig", *, enabled: bool
+) -> dict[str, Any]:
+    """Keep NVFP4 experts on TurboMind, which NVFP4_DEFAULTS tunes."""
+    kernel = config.kernel_config
+    value = kernel.sm70_skinny_moe
+    if value is not None:
+        return {"value": value, "source": "explicit"}
+    # An explicitly selected backend keeps the kernels it asks for.
+    if (
+        enabled
+        and kernel.moe_backend == "auto"
+        and has_nvfp4_weights(config.model_config)
+    ):
+        kernel.sm70_skinny_moe = False
+        return {"value": False, "source": "profile"}
+    return {"value": True, "source": "upstream_default"}
 
 
 def apply_revolta_nvlink_kernel_profile(

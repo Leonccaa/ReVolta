@@ -630,8 +630,9 @@ class KernelConfig:
     sm70_sparse: Sm70SparseConfig = Field(default_factory=Sm70SparseConfig)
     """SM70 sparse attention policy; admission uses actual tensor capabilities."""
 
-    sm70_skinny_moe: bool = True
-    """Admit compatible NVFP4/MXFP4 skinny MoE kernels on SM70/SM75."""
+    sm70_skinny_moe: bool | None = None
+    """Admit compatible NVFP4/MXFP4 skinny MoE kernels on SM70/SM75. Unset
+    admits them, except under the ReVolta profile with NVFP4 weights."""
 
     sm70_skinny_moe_applicable: bool = Field(default=False, init=False)
     """Whether a loaded MoE family consults the skinny kernel policy."""

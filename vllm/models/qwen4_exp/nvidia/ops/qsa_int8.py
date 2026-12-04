@@ -646,15 +646,16 @@ def sparse_attention(
     codec=INT8,
     compacted_indices=False,
 ):
-    from .qsa import _qsa_output_gate
+    from .qsa import _SM70_QSA_XQA_PAGE4, _qsa_output_gate
 
     if out is None:
         out = torch.empty_like(q)
     if q.shape[0] == 0:
         return out
+    heads = q.shape[1]
     native_shape = (
         q.dtype == torch.float16
-        and q.shape[1] % 6 == 0
+        and (heads % 6 == 0 or (heads == 4 and codec is INT8))
         and q.shape[2] == 256
         and indices.shape[1] == 2051
         and k.shape[2:] == (1, 256)
@@ -662,13 +663,17 @@ def sparse_attention(
         and seq_lens is not None
     )
     if native_shape and lse is None:
-        use_decode = q.shape[1] == 6 and (
+        use_decode = heads in (4, 6) and (
             q.shape[0] < 8
             or get_forward_context().additional_kwargs.get("sm70_qsa_draft_decode")
         )
-        if use_decode or not get_forward_context().additional_kwargs.get(
-            "qsa_reuses_mtp_selection"
-        ):
+        if use_decode:
+            use_native = heads == 6 or _SM70_QSA_XQA_PAGE4
+        else:
+            use_native = heads != 4 and not get_forward_context().additional_kwargs.get(
+                "qsa_reuses_mtp_selection"
+            )
+        if use_native:
             read = native_decode if use_decode else native_grouped
             read(
                 q,

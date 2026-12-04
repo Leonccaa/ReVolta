@@ -30,8 +30,8 @@ def workspace_cache(monkeypatch):
     ops._SM70_QSA_XQA_PAGE4_WORKSPACES.update(saved)
 
 
-def _query(rows=3):
-    return torch.zeros(rows, 6, 256, dtype=torch.float16)
+def _query(rows=3, heads=6):
+    return torch.zeros(rows, heads, 256, dtype=torch.float16)
 
 
 @pytest.mark.parametrize("partial_dtype", [torch.float16, torch.float32])
@@ -43,6 +43,19 @@ def test_workspace_matches_native_output_contract_on_cpu(partial_dtype):
     assert temporary.shape == (3, 6, 8, 256)
     assert maximum.dtype == sums.dtype == torch.float32
     assert active.dtype == torch.int32 and active.tolist() == [8]
+
+
+def test_workspace_separates_four_and_six_query_heads():
+    six_heads = ops._qsa_xqa_page4_workspace(_query(4), 9, torch.float32)
+    with override_forward_context(
+        ForwardContext({}, {}, {}, max_cudagraph_capture_size=40)
+    ):
+        draft = ops._qsa_xqa_page4_workspace(_query(1, 4), 9, torch.float32)
+        target = ops._qsa_xqa_page4_workspace(_query(4, 4), 9, torch.float32)
+    assert [t.shape for t in target] == [(4, 4, 9, 256), (4, 4, 9), (4, 4, 9), (1,)]
+    assert target[3].tolist() == [9]
+    assert [t.data_ptr() for t in draft] == [t.data_ptr() for t in target]
+    assert target[0].data_ptr() != six_heads[0].data_ptr()
 
 
 def test_workspace_cache_separates_incompatible_dtypes():
@@ -145,8 +158,13 @@ def test_xqa_page4_plan_matches_selected_tokens_during_mtp(owner_tokens):
         torch.testing.assert_close(physical_tokens[:selected_count], expected)
 
 
-@pytest.mark.parametrize("block,route,rows", [(4, "decode", 3), (64, "grouped", 9)])
-def test_planar_int8_native_mapping_and_workspace(block, route, rows, monkeypatch):
+@pytest.mark.parametrize(
+    "block,route,rows,heads",
+    [(4, "decode", 3, 6), (64, "grouped", 9, 6), (4, "decode", 4, 4)],
+)
+def test_planar_int8_native_mapping_and_workspace(
+    block, route, rows, heads, monkeypatch
+):
     codec = INT8
     raw = torch.zeros(2 * 2 * 128 * 520, dtype=torch.uint8)
     carrier = bind_planar_kv_cache(
@@ -163,7 +181,7 @@ def test_planar_int8_native_mapping_and_workspace(block, route, rows, monkeypatc
     )
     view = KVCacheView.bind(carrier, codec, 256)
     saved = raw.clone()
-    q = _query(rows)
+    q = _query(rows, heads)
     ids = torch.zeros(rows, 2051, dtype=torch.int32)
     table = torch.zeros(1, view.key.shape[0], dtype=torch.int32)
     req = torch.zeros(rows, dtype=torch.int32)
@@ -179,7 +197,7 @@ def test_planar_int8_native_mapping_and_workspace(block, route, rows, monkeypatc
         assert args[-2:] == (block // 4, 1 / 16)
         if route == "decode":
             assert args[6].dtype == args[7].dtype == args[8].dtype == torch.float32
-            assert args[6].shape == (rows, 6, 9, 256)
+            assert args[6].shape == (rows, heads, 9, 256)
         else:
             assert args[0].shape == (16, 6, 256)
             assert args[3].dtype == torch.float32

@@ -1565,12 +1565,15 @@ __launch_bounds__(kGroupedVerifyThreads, 1) void flash_attention_grouped_verify_
 }  // namespace int8_page4
 
 namespace int8_page4 {
+template <int GROUP_SIZE = 6>
 inline int8_kv::KVScaleView bind(const at::Tensor& q, const at::Tensor& k,
                                  const at::Tensor& v, const at::Tensor& sk,
                                  const at::Tensor& sv, int owner_span) {
   TORCH_CHECK(q.is_cuda() && q.scalar_type() == at::kHalf && q.dim() == 3 &&
-                  q.size(1) == 6 && q.size(2) == 256 && q.is_contiguous(),
-              "INT8 page4 requires contiguous CUDA FP16 [M,6,256] queries");
+                  q.size(1) == GROUP_SIZE && q.size(2) == 256 &&
+                  q.is_contiguous(),
+              "INT8 page4 requires contiguous CUDA FP16 [M,", GROUP_SIZE,
+              ",256] queries");
   TORCH_CHECK(
       k.dim() == 4 && k.sizes() == v.sizes() &&
           (k.scalar_type() == at::kChar || k.scalar_type() == at::kByte) &&
@@ -1606,7 +1609,7 @@ inline void metadata(const at::Tensor& t, const at::Tensor& q,
 
 int64_t flash_attention_int8_page4_abi_version() { return 2; }
 
-template <int KV_DTYPE>
+template <int KV_DTYPE, int GROUP_SIZE = 6>
 at::Tensor decode_row_scaled_page4(const at::Tensor& q, const at::Tensor& k,
                                    const at::Tensor& v, at::Tensor& out,
                                    const at::Tensor& table,
@@ -1615,7 +1618,7 @@ at::Tensor decode_row_scaled_page4(const at::Tensor& q, const at::Tensor& k,
                                    at::Tensor& sums, const at::Tensor& active,
                                    const at::Tensor& sk, const at::Tensor& sv,
                                    int64_t owner_span, double softmax_scale) {
-  const auto scales = int8_page4::bind(q, k, v, sk, sv, owner_span);
+  const auto scales = int8_page4::bind<GROUP_SIZE>(q, k, v, sk, sv, owner_span);
   for (const auto& t : {table, lengths, active})
     int8_page4::metadata(t, q, at::kInt);
   for (const auto& t : {partial, maxima, sums})
@@ -1624,8 +1627,9 @@ at::Tensor decode_row_scaled_page4(const at::Tensor& q, const at::Tensor& k,
   const int parts = partial.dim() == 4 ? partial.size(2) : 0;
   TORCH_CHECK(
       q.size(0) > 0 && parts > 0 && parts <= 128 &&
-          partial.sizes() == at::IntArrayRef({q.size(0), 6, parts, 256}) &&
-          maxima.sizes() == at::IntArrayRef({q.size(0), 6, parts}) &&
+          partial.sizes() ==
+              at::IntArrayRef({q.size(0), GROUP_SIZE, parts, 256}) &&
+          maxima.sizes() == at::IntArrayRef({q.size(0), GROUP_SIZE, parts}) &&
           sums.sizes() == maxima.sizes() && out.sizes() == q.sizes() &&
           lengths.sizes() == at::IntArrayRef({q.size(0)}) && table.dim() == 2 &&
           table.size(0) == q.size(0) && table.size(1) > 0 &&
@@ -1634,13 +1638,14 @@ at::Tensor decode_row_scaled_page4(const at::Tensor& q, const at::Tensor& k,
   c10::cuda::CUDAGuard guard(q.device());
   const auto* prop = at::cuda::getCurrentDeviceProperties();
   TORCH_CHECK(prop->major == 7 && prop->minor == 0, "INT8 page4 requires SM70");
-  constexpr int threads = 256;
+  constexpr int threads = GROUP_SIZE == 4 ? 4 * kWarpSize : 256;
   constexpr size_t bytes = sizeof(XQATCSmem256WideLayout<true, false>) +
                            2 * kXQATCBlockN * sizeof(float);
   auto kernel =
       int8_page4::flash_attention_decode_xqa_tc_partition_kernel_256_wide<
-          kXQAG6Page4PartitionTokens, 6, true, threads, 1, 4, false, false,
-          KV_DTYPE, kXQARouteAllSeqLens, false, true, true, false, float>;
+          kXQAG6Page4PartitionTokens, GROUP_SIZE, true, threads, 1, 4, false,
+          false, KV_DTYPE, kXQARouteAllSeqLens, false, true, true, false,
+          float>;
   C10_CUDA_CHECK(cudaFuncSetAttribute(
       kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
   auto stream = at::cuda::getCurrentCUDAStream().stream();
@@ -1648,7 +1653,7 @@ at::Tensor decode_row_scaled_page4(const at::Tensor& q, const at::Tensor& k,
       reinterpret_cast<const __half*>(q.data_ptr()), k.data_ptr(), v.data_ptr(),
       partial.data_ptr<float>(), maxima.data_ptr<float>(),
       sums.data_ptr<float>(), table.data_ptr<int>(), lengths.data_ptr<int>(),
-      active.data_ptr<int>(), q.size(0), table.size(1), parts, 6, 1, 4,
+      active.data_ptr<int>(), q.size(0), table.size(1), parts, GROUP_SIZE, 1, 4,
       q.stride(0), q.stride(1), partial.stride(0), partial.stride(1),
       partial.stride(2), maxima.stride(0), maxima.stride(1), k.stride(0),
       k.stride(1), k.stride(2), v.stride(0), v.stride(1), v.stride(2),
@@ -1724,6 +1729,11 @@ at::Tensor flash_attention_decode_int8_page4(
   if (k.scalar_type() == at::kByte) {
     return decode_row_scaled_page4<
         int8_kv::KV_CACHE_DTYPE_FP8_E4M3_PER_TOKEN_HEAD>(
+        q, k, v, out, table, lengths, partial, maxima, sums, active, sk, sv,
+        owner_span, softmax_scale);
+  }
+  if (q.size(1) == 4) {
+    return decode_row_scaled_page4<int8_kv::KV_CACHE_DTYPE_INT8, 4>(
         q, k, v, out, table, lengths, partial, maxima, sums, active, sk, sv,
         owner_span, softmax_scale);
   }

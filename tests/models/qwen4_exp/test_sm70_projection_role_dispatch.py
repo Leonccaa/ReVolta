@@ -172,3 +172,36 @@ def test_qwen4_router_uses_dense_batch_rows():
     assert gemv._plan_for(role, (256, 2048)) == gemv._GemvPlan(512, 4, 0)
     shared = "model.layers.0.mlp.shared_expert.gate_up_proj"
     assert gemv._dense_batch_rows(shared, (256, 2048)) == ()
+
+
+@pytest.mark.parametrize(
+    "shape,admitted",
+    [((320, 2560), True), ((256, 2048), True), ((256, 2560), False)],
+)
+def test_shared_up_batch_admits_flash_next_and_qwen4(monkeypatch, shape, admitted):
+    import vllm.envs as envs
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm.models.qwen4_exp.nvidia import sm70_fp16_hc
+
+    class Dense(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.empty(shape, device="meta"))
+            self.prefix = "model.layers.0.mlp.shared_expert.gate_up_proj"
+            self.quant_method = UnquantizedLinearMethod()
+
+    monkeypatch.setattr(gemv, "LinearBase", Dense)
+    monkeypatch.setattr(gemv.current_platform, "is_device_capability", lambda _: True)
+    monkeypatch.setattr(gemv, "_exact_runtime_contract", lambda *args: True)
+    monkeypatch.setattr(gemv, "_batch_runtime_contract", lambda *args: True)
+    monkeypatch.setattr(sm70_fp16_hc, "_mtp_batch_runtime_contract", lambda *args: True)
+    monkeypatch.setenv("VLLM_SM70_QWEN38_FP16_GEMV", "1")
+    monkeypatch.setenv("VLLM_SM70_QWEN4_EXP_ONLINE_QPN8", "0")
+    monkeypatch.setenv("VLLM_SM70_MTP_SHARED_BATCH", "1")
+    envs.disable_envs_cache()
+    config = SimpleNamespace(speculative_config=SimpleNamespace(method="mtp"))
+    layer = Dense()
+    gemv.enable_qwen38_sm70_fp16_gemv(layer, torch.float16, config)
+    envs.disable_envs_cache()
+    assert isinstance(layer.quant_method, gemv.Qwen38SM70FP16LinearMethod) == admitted
+    assert getattr(layer, "_sm70_mtp_prepare_shared_batch", False) == admitted

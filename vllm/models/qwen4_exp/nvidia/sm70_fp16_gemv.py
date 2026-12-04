@@ -309,7 +309,8 @@ def _shared_batch_input_ok(x: torch.Tensor) -> bool:
         and not envs.VLLM_BATCH_INVARIANT
         and x.ndim == 2
         and 2 <= x.shape[0] <= 64
-        and x.shape[1] == 2560
+        # Flash-Next hidden 2560; Qwen4-35B-A3B hidden 2048 (FP32 path only).
+        and x.shape[1] in (2560, 2048)
         and x.is_cuda
         and x.dtype == torch.float16
         and x.is_contiguous()
@@ -321,13 +322,17 @@ def _shared_batch_input_ok(x: torch.Tensor) -> bool:
 def _shared_batch_runtime_ok(x: torch.Tensor) -> bool:
     return bool(
         _shared_batch_input_ok(x)
+        # The reduced-precision M5/M10 kernels are built for K2560 only.
+        and x.shape[1] == 2560
         and x.shape[0] in (5, 10)
         and torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
     )
 
 
 def _pack_shared_up_weight(weight: torch.Tensor) -> torch.Tensor:
-    return weight.detach().reshape(10, 32, 160, 2, 8).permute(0, 2, 3, 1, 4)
+    # [N, K] -> [N/32, K/16, 2, 32, 8]: (320, 2560) and (256, 2048).
+    n, k = weight.shape
+    return weight.detach().reshape(n // 32, 32, k // 16, 2, 8).permute(0, 2, 3, 1, 4)
 
 
 def _refresh_shared_up_pack(layer: nn.Module) -> None:
@@ -339,6 +344,7 @@ def _refresh_shared_up_pack(layer: nn.Module) -> None:
 def _qwen38_sm70_shared_up(
     x: torch.Tensor, weight: torch.Tensor, packed: torch.Tensor | None
 ) -> torch.Tensor:
+    width = weight.shape[0] // 2
     if packed is not None and _shared_batch_runtime_ok(x):
         out = x.new_empty((x.shape[0], 160))
         partial = x.new_empty((8, x.shape[0], 320))
@@ -352,13 +358,13 @@ def _qwen38_sm70_shared_up(
     ):
         # 1Cat v1.5.4: MTP verify rows keep FP32 split partials when cuBLAS
         # reduced-precision reduction is off.
-        out = x.new_empty((x.shape[0], 160))
+        out = x.new_empty((x.shape[0], width))
         partial = x.new_empty((0,), dtype=torch.float32)
         torch.ops._C.qwen38_shared_up_batch_fp32_sm70_out(out, partial, x, packed)
         logger.info_once("SM70 MTP shared-expert batch projection enabled (FP32).")
         return out
     gate_up = torch.nn.functional.linear(x, weight)
-    out = gate_up.new_empty((*gate_up.shape[:-1], 160))
+    out = gate_up.new_empty((*gate_up.shape[:-1], width))
     torch.ops._C.silu_and_mul(out, gate_up)
     return out
 
@@ -366,7 +372,7 @@ def _qwen38_sm70_shared_up(
 def _qwen38_sm70_shared_up_fake(
     x: torch.Tensor, weight: torch.Tensor, packed: torch.Tensor | None
 ) -> torch.Tensor:
-    return x.new_empty((*x.shape[:-1], 160))
+    return x.new_empty((*x.shape[:-1], weight.shape[0] // 2))
 
 
 direct_register_custom_op(
@@ -408,7 +414,7 @@ def _qwen38_sm70_shared_down_gated(
     # 1Cat v1.5.4 MTP routing: one fused down+gate kernel up to M8; wider
     # verify batches keep the down GEMM and fuse the gate dot and multiply.
     if x.shape[0] <= 8:
-        out = x.new_empty((x.shape[0], 2560))
+        out = x.new_empty((x.shape[0], down_weight.shape[0]))
         torch.ops._C.qwen38_shared_down_gated_sm70_out(
             out, x, act_out, down_weight, gate_weight
         )
@@ -951,7 +957,8 @@ def enable_qwen38_sm70_fp16_gemv(
 
             shared_batch = (
                 prefix.endswith(_SHARED_UP_SUFFIX)
-                and shape == (320, 2560)
+                # Flash-Next and Qwen4-35B-A3B TP4 shared expert gate_up.
+                and shape in ((320, 2560), (256, 2048))
                 and _mtp_batch_runtime_contract(vllm_config)
             )
         if _plan_for(prefix, shape) is None and not shared_batch:

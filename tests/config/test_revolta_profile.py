@@ -284,6 +284,26 @@ def test_mtp_defaults_to_async_scheduling(profile, monkeypatch, config, mode, ex
     assert profile.mtp_defaults_to_async_scheduling(config(), mode) is expected
 
 
+@pytest.mark.parametrize(
+    ("config", "mode", "expected"),
+    [
+        (lambda: _qwen4_35b("fp8"), "nvlink", True),
+        (lambda: _qwen4_35b("fp8"), "pex_p2p", False),
+        (lambda: model("fp8"), "nvlink", False),
+        (lambda: _qwen4_35b("compressed-tensors"), "nvlink", False),
+    ],
+)
+def test_qwen4_35b_fp8_takes_the_nvlink_profile(
+    profile, monkeypatch, config, mode, expected
+):
+    monkeypatch.delenv("VLLM_SM70_INTERCONNECT", raising=False)
+    assert profile.is_nvlink_auto_profile(config(), mode) is expected
+    assert profile.apply_revolta_profile(
+        config(), 4, is_sm70=True, interconnect_mode=mode, speculative_method="mtp"
+    )
+    assert (os.environ.get("VLLM_SM70_NVLINK_HC") == "1") is expected
+
+
 def test_qwen4_35b_native_gdn_verifier_override_survives(profile, monkeypatch):
     name = "VLLM_SM70_MTP_GDN_NATIVE_VERIFY"
     monkeypatch.setenv(name, "0")

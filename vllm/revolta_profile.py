@@ -59,10 +59,11 @@ AWQ_MTP_WIDE_VERIFY_DEFAULTS = {
     "VLLM_SM70_AWQ_QWEN38_GROUPED_QPN_MAX_TOKENS": "48",
 }
 # The Flash-Next TP4 batched-HC chain is built for hidden 2560 only, so the
-# Qwen4-35B-A3B MTP and DFlash2 verify batches (2..16 rows) reach a fused HC
+# Qwen4-35B-A3B MTP and DFlash2 verify batches (2..64 rows) reach a fused HC
 # only through the replicated packs. Custom all-reduce reports PCIe TP4 as
 # fully connected, which would otherwise skip them. About 688.5 MiB more per
-# rank for the target model.
+# rank for the target model; an admitted NVLink HC LL takes its own shard
+# packs instead.
 # Qwen4-35B-A3B at TP4 has 4 key and 8 value GDN heads per rank. With FP8
 # weights and MTP3 on four PCIe V100s the native verifier raised single-request
 # decode from 50.8 to 51.9 verification steps per second. DFlash2 replays
@@ -465,12 +466,16 @@ def _select_sm70_interconnect(
 
 
 def is_nvlink_auto_profile(model_config: Any, mode: InterconnectMode) -> bool:
+    quantization = getattr(model_config, "quantization", None)
     return (
         mode == "nvlink"
         and envs.VLLM_SM70_INTERCONNECT == "auto"
         and (
-            getattr(model_config, "quantization", None) == "awq"
+            quantization == "awq"
             or has_nvfp4_weights(model_config)
+            # Qwen4-35B-A3B HC and NVLink paths do not depend on the expert
+            # weight format, and its official checkpoint is FP8.
+            or (quantization == "fp8" and _has_qwen4_35b_gdn_shape(model_config))
         )
     )
 

@@ -20,8 +20,22 @@ from vllm.logger import init_logger
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
 
 logger = init_logger(__name__)
+
+
+@triton.jit
+def _tp_top1_pick_kernel(gathered_ptr, out_ptr, TP: tl.constexpr, TP_PAD: tl.constexpr):
+    # gathered[row] = TP (value, id) float32 pairs, rank-major.
+    row = tl.program_id(0)
+    rank = tl.arange(0, TP_PAD)
+    base = gathered_ptr + row * 2 * TP + rank * 2
+    values = tl.load(base, mask=rank < TP, other=float("-inf"))
+    ids = tl.load(base + 1, mask=rank < TP, other=0.0)
+    best = tl.argmax(values, axis=0)
+    token = tl.sum(tl.where(rank == best, ids, 0.0), axis=0)
+    tl.store(out_ptr + row, token.to(tl.int64))
 
 
 def _ddtree_worker_profile_enabled() -> bool:
@@ -360,7 +374,40 @@ class LogitsProcessor(PluggableLayer):
             pair = pair_getter(hidden_states, embedding_bias)
             if pair is not None:
                 return pair
-        values, indices = self.get_local_top1(lm_head, hidden_states, embedding_bias)
+        rows = hidden_states.shape[0]
+        local_top1 = None
+        if (
+            self.soft_cap is None
+            and self.scale == 1.0
+            and 1 <= rows <= 128
+            and hidden_states.dtype == torch.float16
+            and lm_head.weight.dtype == torch.float16
+            and hidden_states.is_cuda
+            and current_platform.is_device_capability(70)
+            and hasattr(torch.ops._C, "qwen38_mtp_local_top1_sm70_out")
+        ):
+            local_top1 = lm_head.maybe_get_sm70_lm_head_top1(
+                hidden_states, embedding_bias
+            )
+            if local_top1 is None:
+                # Without a fused head top-1, one segmented top-1 pass over
+                # the local logits writes the pairs (as the MTP draft head).
+                logits = lm_head.quant_method.apply(
+                    lm_head, hidden_states, bias=embedding_bias
+                )
+                shard = lm_head.shard_indices
+                valid = shard.num_org_elements
+                pairs = logits.new_empty((rows, 2), dtype=torch.float32)
+                partial = logits.new_empty(
+                    (rows, (valid + 511) // 512, 2), dtype=torch.float32
+                )
+                torch.ops._C.qwen38_mtp_local_top1_sm70_out(
+                    pairs, partial, logits, valid, shard.org_vocab_start_index
+                )
+                return pairs
+        if local_top1 is None:
+            local_top1 = self.get_local_top1(lm_head, hidden_states, embedding_bias)
+        values, indices = local_top1
         # Use float32 to avoid bf16 precision loss on vocabulary indices.
         return torch.stack([values.float(), indices.float()], dim=-1)
 
@@ -420,6 +467,19 @@ class LogitsProcessor(PluggableLayer):
 
         # [batch, 2] -> [batch, 2 * tp_size]
         gathered = tensor_model_parallel_all_gather(local_pair, dim=-1)
+        if gathered.is_cuda:
+            rows = hidden_states.shape[0]
+            top_tokens = gathered.new_empty((rows,), dtype=torch.int64)
+            _tp_top1_pick_kernel[(rows,)](
+                gathered,
+                top_tokens,
+                TP=tp_size,
+                TP_PAD=triton.next_power_of_2(tp_size),
+            )
+            self._maybe_dump_top_token_margin(
+                lm_head, hidden_states, embedding_bias, top_tokens
+            )
+            return top_tokens
         # [batch, tp_size, 2] where [:, :, 0]=values, [:, :, 1]=indices
         gathered = gathered.view(hidden_states.shape[0], tp_size, 2)
         max_rank_idx = gathered[:, :, 0].argmax(dim=-1, keepdim=True)

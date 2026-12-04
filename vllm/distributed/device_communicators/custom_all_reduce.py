@@ -46,6 +46,13 @@ _SM70_PEX_TP4_PUSH_WIDE_BYTES = frozenset(
 )
 _SM70_PEX_TP4_PUSH_MID_MAX_BYTES = 200 * 1024
 _SM70_QWEN4_35B_ROW_BYTES = 2048 * torch.float16.itemsize
+# Small TP4 all-gathers admitted to the push mailbox: the Qwen4-35B-A3B MTP
+# fc shard [rows, 4 HC streams, 512] FP16, and float32 (value, id) top-1
+# pairs [rows, 2] from the vocab-parallel heads.
+_SM70_TP4_PUSH_ALLGATHER_BYTES = frozenset(
+    {rows * 4 * 512 * torch.float16.itemsize for rows in range(1, 33)}
+    | {rows * 2 * torch.float32.itemsize for rows in range(1, 65)}
+)
 
 
 def _sm70_pex_tp4_push_size(nbytes: int, max_bytes: int) -> bool:
@@ -890,6 +897,13 @@ class CustomAllreduce:
             and self.sm70_tp4_push_buffer_ptrs is not None
             and 0 < inp.nbytes <= 320 * 1024
             and torch.cuda.is_current_stream_capturing()
+        )
+
+    def can_sm70_tp4_small_push_allgather(self, inp: torch.Tensor) -> bool:
+        return (
+            inp.nbytes in _SM70_TP4_PUSH_ALLGATHER_BYTES
+            and inp.dtype in (torch.float16, torch.float32)
+            and self._can_sm70_tp4_push_allgather(inp)
         )
 
     def try_sm70_tp4_push_allgather(self, inp: torch.Tensor) -> torch.Tensor | None:

@@ -605,6 +605,21 @@ class CudaCommunicator(DeviceCommunicatorBase):
             _trace_all_reduce_path(self, "sm70_awq_mlp_down_tile_overlap", input_)
         return out
 
+    def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        ca_comm = self.ca_comm
+        if ca_comm is not None and ca_comm.can_sm70_tp4_small_push_allgather(input_):
+            # Captured small TP4 gathers use the SM70 push mailbox (two
+            # launches) instead of an NCCL ring kernel.
+            if dim < 0:
+                dim += input_.dim()
+            gathered = ca_comm.try_sm70_tp4_push_allgather(input_.contiguous())
+            assert gathered is not None
+            size = input_.size()
+            return gathered.movedim(0, dim).reshape(
+                size[:dim] + (self.world_size * size[dim],) + size[dim + 1 :]
+            )
+        return super().all_gather(input_, dim)
+
     def reduce_scatter(self, input_: torch.Tensor, dim: int = -1):
         world_size = self.world_size
         pynccl_comm = self.pynccl_comm

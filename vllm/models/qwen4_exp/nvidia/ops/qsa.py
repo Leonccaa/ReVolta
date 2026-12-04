@@ -1499,7 +1499,8 @@ def _use_sm70_qsa_request_segments(
         q, k_cache, page_table, token_to_req, query_positions, sequence_lengths
     )
     if reason is not None:
-        if reason != "single_request":
+        # The shared-key scorer takes these batches (see `shared_key_reason`).
+        if reason not in ("single_request", "one_row_per_request"):
             logger.info_once("SM70 QSA request-segmented scorer fallback: %s.", reason)
         return False
     logger.info_once(

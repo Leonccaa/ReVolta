@@ -73,14 +73,14 @@ def test_causal_scores_selection_and_changed_input_graph(rows, strided, position
 def test_c4_falls_back_without_changing_scores():
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0):
         pytest.skip("SM70 required")
-    q = torch.randn(20, 4, 128, device="cuda", dtype=torch.float16)
+    q = torch.randn(80, 4, 128, device="cuda", dtype=torch.float16)
     cache = torch.randn(128, 16, 1, 128, device="cuda", dtype=torch.float16)
-    table = torch.arange(128, device="cuda", dtype=torch.int32).view(4, 32)
-    req = torch.arange(20, device="cuda", dtype=torch.int32) // 5
-    pos = torch.full((20,), 1024, device="cuda", dtype=torch.int64)
-    lengths = torch.full((4,), 1025, device="cuda", dtype=torch.int32)
+    table = torch.arange(128, device="cuda", dtype=torch.int32).view(16, 8)
+    req = torch.arange(80, device="cuda", dtype=torch.int32) // 5
+    pos = torch.full((80,), 100, device="cuda", dtype=torch.int64)
+    lengths = torch.full((16,), 101, device="cuda", dtype=torch.int32)
     args = (q, cache, table, req, pos, lengths, 4)
-    assert shared_key_reason(*args[:6]) == "requires_M2_8_H4_D128"
+    assert shared_key_reason(*args[:6]) == "requires_M2_64_H4_D128"
     expected, ev = qsa_mqa_paged(*args)
     actual, av = qsa_mqa_paged(*args, shared_key_scoring=True)
     assert torch.equal(av, ev)
@@ -153,3 +153,66 @@ def test_negative_positions_match_triton_integer_division():
     _, expected = qsa_mqa_paged(*args)
     _, actual = qsa_mqa_paged(*args, shared_key_scoring=True)
     assert torch.equal(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "nreq,rows_per_request", [(9, 1), (16, 1), (12, 2), (16, 2), (12, 4), (16, 4)]
+)
+@pytest.mark.parametrize("int8", [False, True])
+def test_multi_request_scores_match_paged_in_graph(nreq, rows_per_request, int8):
+    """9-16 requests with 1-4 rows each (9-64 rows) in one native launch."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0):
+        pytest.skip("SM70 required")
+    assert load_operator(), "Build and install the packaged QSA indexer extension"
+    torch.manual_seed(1301 + nreq * 8 + rows_per_request)
+    pages, page_size, width = 8, 64, 132 if int8 else 128
+    rows = nreq * rows_per_request
+    # Graph-padded rows map to request 0 with a negative position.
+    padded = rows + 3 if rows <= 61 else rows
+    query = torch.randn(padded, 4, 128, device="cuda", dtype=torch.float16)
+    if int8:
+        cache = torch.randint(
+            -127, 128, (nreq * pages, page_size, 1, width), device="cuda"
+        ).to(torch.int8)
+        scales = torch.rand(nreq * pages, page_size, 1, 1, device="cuda") / 64 + 1e-3
+        cache[..., 128:] = scales.view(torch.int8)
+    else:
+        cache = torch.randn(
+            nreq * pages, page_size, 1, width, device="cuda", dtype=torch.float16
+        )
+    table = torch.randperm(nreq * pages, device="cuda", dtype=torch.int32).view(
+        nreq, pages
+    )
+    requests = torch.zeros(padded, device="cuda", dtype=torch.int32)
+    requests[:rows] = torch.arange(nreq, device="cuda").repeat_interleave(
+        rows_per_request
+    )
+    lengths = torch.randint(
+        200, pages * page_size * 4, (nreq,), device="cuda", dtype=torch.int32
+    )
+    positions = torch.full((padded,), -1, device="cuda", dtype=torch.int64)
+    offsets = torch.arange(rows, device="cuda") % rows_per_request
+    positions[:rows] = (
+        lengths.long().repeat_interleave(rows_per_request) - rows_per_request + offsets
+    )
+    args = (query, cache, table, requests, positions, lengths, 4)
+    assert shared_key_reason(*args[:6]) is None
+    qsa_mqa_paged(*args, shared_key_scoring=True)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual, visible = qsa_mqa_paged(*args, shared_key_scoring=True)
+    for case in range(3):
+        query.normal_()
+        if case == 1:
+            lengths.copy_(lengths.flip(0))
+        if case == 2:
+            table[0, 1] = -1
+        actual.fill_(float("nan"))
+        graph.replay()
+        reference, expected_visible = qsa_mqa_paged(*args)
+        assert torch.equal(visible, expected_visible)
+        for row in range(rows):
+            n = min(int(visible[row]), actual.shape[1])
+            torch.testing.assert_close(
+                actual[row, :n], reference[row, :n], rtol=2e-6, atol=2e-6
+            )

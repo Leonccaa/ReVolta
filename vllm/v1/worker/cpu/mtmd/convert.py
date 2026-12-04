@@ -22,6 +22,7 @@ from .native import LLAMA_CPP_BUILD, file_sha256
 # Tensor layout and metadata follow llama.cpp b12931:
 # conversion/qwen3vl.py, conversion/hy_v4_flash.py, and gguf-py/gguf/tensor_mapping.py.
 _CONVERTER_VERSION = 1
+_QWEN_MODEL_TYPES = {"qwen4_exp", "qwen4_moe"}
 _QWEN_BLOCK = {
     "attn.proj": "attn_out",
     "attn.qkv": "attn_qkv",
@@ -182,7 +183,7 @@ def _map_tensor(
 def _write_mmproj(
     target: Path, config: dict, image: dict, video: dict, shards: dict[Path, list[str]]
 ) -> None:
-    qwen = config["model_type"] == "qwen4_exp"
+    qwen = config["model_type"] in _QWEN_MODEL_TYPES
     vision = config["vision_config"]
     writer = gguf.GGUFWriter(target, "clip")
     _vision_metadata(writer, vision, image, video, qwen)
@@ -228,7 +229,7 @@ def _cache_path(filename: str, files: Iterable[Path]) -> Path:
 def prepare_gguf(model: Path, image: dict, video: dict) -> tuple[Path, Path]:
     config_path = model / "config.json"
     config = json.loads(config_path.read_text())
-    qwen = config["model_type"] == "qwen4_exp"
+    qwen = config["model_type"] in _QWEN_MODEL_TYPES
     vocab = _cache_path("vocab.gguf", (model / "tokenizer.json",))
     vocab.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(str(vocab) + ".lock"):

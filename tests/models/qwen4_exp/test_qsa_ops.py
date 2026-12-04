@@ -195,6 +195,35 @@ def test_qsa_xqa_page4_route_uses_configured_boundary(monkeypatch):
     assert not qsa_ops._use_sm70_qsa_xqa_page4(query, *args)
 
 
+@pytest.mark.parametrize("rows", [1, 4, 8, 16, 17, 24, 32, 48, 56, 64])
+def test_qsa_h4_fp16_xqa_admits_decode_rows(monkeypatch, rows):
+    query = torch.empty(rows, 4, 256, dtype=torch.float16)
+    key_cache = torch.empty(2, 400, 1, 256, dtype=torch.float16)
+    indices = torch.empty(rows, 2051, dtype=torch.int32)
+    page_table = torch.empty(1, 2, dtype=torch.int32)
+    requests = torch.zeros(rows, dtype=torch.int32)
+    positions = torch.arange(rows, dtype=torch.int64)
+    lengths = torch.full((1,), rows, dtype=torch.int32)
+    monkeypatch.setattr(qsa_ops, "_SM70_QSA_XQA_PAGE4", True)
+    monkeypatch.setattr(qsa_ops, "_SM70_QSA_XQA_PAGE4_MIN_ROWS", 64)
+    monkeypatch.setattr(
+        qsa_ops.current_platform, "is_device_capability", lambda _: True
+    )
+    args = (
+        query,
+        key_cache,
+        key_cache,
+        indices,
+        page_table,
+        requests,
+        positions,
+        lengths,
+    )
+    assert qsa_ops._use_sm70_qsa_xqa_page4(*args)
+    monkeypatch.setattr(qsa_ops, "_SM70_QSA_XQA_PAGE4", False)
+    assert not qsa_ops._use_sm70_qsa_xqa_page4(*args)
+
+
 def test_qsa_grouped_page4_modern_abi_forwards_quantized_kv_metadata():
     calls = []
 
@@ -288,15 +317,32 @@ def test_qsa_e4m3_page4_routes_large_mixed_batch_below_prefill_boundary(
 
 
 @pytest.mark.parametrize(
-    ("rows", "kv_cache_dtype"),
-    [(49, "fp8_e4m3"), (65, "auto")],
+    ("rows", "heads", "kv_cache_dtype", "draft", "grouped_rows"),
+    [
+        (49, 6, "fp8_e4m3", False, 48),
+        (65, 6, "auto", False, 64),
+        (4, 4, "auto", False, 0),
+        (8, 4, "auto", False, 8),
+        (10, 4, "auto", False, 8),
+        (16, 4, "auto", False, 16),
+        (8, 4, "auto", True, 0),
+    ],
 )
-def test_qsa_xqa_page4_splits_non_grouped_large_batch(
+def test_qsa_xqa_page4_splits_non_grouped_batch(
     monkeypatch,
     rows,
+    heads,
     kv_cache_dtype,
+    draft,
+    grouped_rows,
 ):
-    query = torch.empty(rows, 6, 256, dtype=torch.float16)
+    query = torch.empty(rows, heads, 256, dtype=torch.float16)
+    monkeypatch.setattr(qsa_ops, "is_forward_context_available", lambda: draft)
+    monkeypatch.setattr(
+        qsa_ops,
+        "get_forward_context",
+        lambda: SimpleNamespace(additional_kwargs={"sm70_qsa_draft_decode": True}),
+    )
     flash_cuda = SimpleNamespace(
         decode_paged_xqa_fwd=object(),
         grouped_sparse_page4_abi_version=lambda: 2,
@@ -399,17 +445,10 @@ def test_qsa_xqa_page4_splits_non_grouped_large_batch(
     )
 
     assert result is out
-    grouped_rows = rows // 8 * 8
     assert calls == [
-        (
-            "grouped",
-            grouped_rows,
-            grouped_rows,
-            grouped_rows,
-            grouped_rows,
-            grouped_rows,
-        ),
-        ("xqa", *(rows - grouped_rows,) * 5),
+        (route, *(count,) * 5)
+        for route, count in (("grouped", grouped_rows), ("xqa", rows - grouped_rows))
+        if count
     ]
 
 
@@ -563,6 +602,10 @@ def test_chunked_selection_allocates_scratch_only_for_generic_topk(monkeypatch, 
     monkeypatch.setattr(qsa_ops, "_use_sm70_qsa_indexer_cublas", lambda *a: False)
     monkeypatch.setattr(qsa_ops, "_use_sm70_qsa_lexicographic_topk", lambda *a: exact)
     monkeypatch.setattr(qsa_ops, "_sm70_qsa_lexicographic_topk_op", lambda: select)
+    # The compact exact selector is a CUDA-only native operator.
+    monkeypatch.setattr(
+        qsa_ops.ops, "qsa_lexicographic_topk_v154", select, raising=False
+    )
     monkeypatch.setattr(
         qsa_ops.current_platform, "has_device_capability", lambda *a: False
     )
@@ -584,6 +627,68 @@ def test_chunked_selection_allocates_scratch_only_for_generic_topk(monkeypatch, 
     assert torch.all(output == -1)
     assert len(scratch) == (0 if exact else 1)
     assert events == ["score", "select", "expand"] * 3
+
+
+@pytest.mark.parametrize("fused", (False, True))
+def test_qwen4_compact_topk_expansion_dispatch(monkeypatch, fused):
+    from vllm.models.qwen4_exp.nvidia.ops import qsa_shared_key
+
+    rows, columns = 4, 2048
+    q = torch.empty(rows, 4, 128, dtype=torch.float16)
+    output = torch.full((rows, 2051), -2, dtype=torch.int32)
+    requests = torch.zeros(rows, dtype=torch.int32)
+    positions = torch.arange(8192, 8192 + rows)
+    lengths = torch.tensor([8196], dtype=torch.int32)
+    logits = torch.empty(rows, columns)
+    visible = torch.full((rows,), columns, dtype=torch.int32)
+    events = []
+
+    def fused_select(scores, closed, blocks, pos, seq, req, out, decode_batch):
+        assert scores is logits and closed is visible
+        assert torch.equal(pos, positions) and torch.equal(req, requests)
+        assert seq is lengths and out.data_ptr() == output.data_ptr()
+        assert blocks.shape == (rows, 512)
+        out.fill_(-1)
+        events.append("fused")
+
+    def expand(*args):
+        args[-1].fill_(-1)
+        events.append("expand")
+
+    monkeypatch.setenv("VLLM_SM70_QSA_COMPACT_TOPK", "1")
+    monkeypatch.setattr(qsa_ops, "_SM70_QSA_TOPK_LIBRARY", None)
+    monkeypatch.setattr(qsa_ops, "_use_sm70_qsa_indexer_cublas", lambda *a: False)
+    monkeypatch.setattr(qsa_ops, "_use_sm70_qsa_request_segments", lambda *a: False)
+    monkeypatch.setattr(qsa_ops, "_use_sm70_qsa_lexicographic_topk", lambda *a: True)
+    monkeypatch.setattr(qsa_ops, "qsa_mqa_paged", lambda *a, **kw: (logits, visible))
+    monkeypatch.setattr(qsa_shared_key, "load_operator", lambda: True)
+    monkeypatch.setattr(
+        torch.ops.vllm_sm70_qsa_indexer,
+        "run_compact_topk_expand",
+        fused_select,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        qsa_ops.ops,
+        "qsa_lexicographic_topk_v154",
+        lambda *a: events.append("select"),
+    )
+    monkeypatch.setattr(qsa_ops, "expand_qsa_block_indices_cuda", expand)
+
+    actual = qsa_ops.qsa_select_paged_tokens(
+        q,
+        torch.empty(1, columns, 1, 128),
+        torch.zeros(1, 1, dtype=torch.int32),
+        requests,
+        positions,
+        lengths,
+        2048,
+        4,
+        output,
+        fuse_topk_expand=fused,
+    )
+    assert actual is output and torch.all(output == -1)
+    assert events == (["fused"] if fused else ["select", "expand"])
 
 
 # The release configuration keeps 1CatAI #1171 opt-in; the native launcher reads

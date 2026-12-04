@@ -25,7 +25,10 @@ def encoder_weight_filter(
     architecture: str, video_pruning: bool
 ) -> Callable[[str], bool]:
     """Return the model's own test for an encoder-only checkpoint tensor."""
-    if architecture == "Qwen4ExpForConditionalGeneration":
+    if architecture in {
+        "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
+    }:
         from vllm.models.qwen4_exp.nvidia.model import (
             MARKER_EMBED_WEIGHTS_MAPPER,
             Qwen4ExpForConditionalGeneration,

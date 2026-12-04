@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Qwen3.8 GDN input projection for 2..64 rows on the row-major weights (SM70).
+"""GDN input projection for 2..64 rows on the row-major weights (SM70).
 
-Opt-in ``VLLM_SM70_QWEN38_GDN_NO_PACK=1``: the loader does not build the
+For Qwen3.8, opt-in ``VLLM_SM70_QWEN38_GDN_NO_PACK=1``: the loader skips the
 packed N32/K16 copy of ``in_proj_qkvz``/``in_proj_ba`` (725.6 MiB per TP4
-rank), and :func:`gdn_input_rowmajor` serves 2..64 decode/verify rows with the
+rank). Qwen4 uses row-major weights when the packed projection is off or
+the batch exceeds its row limit. This path uses the
 SM70 FP16 skinny dual GEMM ``fp16_skinny_gemm2_sm70_out``
 (``csrc/sm70_turbomind/ops/fp16_skinny_gemm_sm70.cu``) on the original
 checkpoint weights. One launch computes both projections and writes
@@ -31,11 +32,15 @@ logger = init_logger(__name__)
 
 MIN_ROWS = 2
 MAX_ROWS = 64  # kMaxRows of the native op
-QKVZ_SHAPE = (4096, 2560)
-BA_SHAPE = (24, 2560)
-# Output column splits: qkvz -> qkv | z, ba -> b | a.
-QKV_COLS = 2560
-B_COLS = 12
+# (qkvz weight shape, ba weight shape) -> (qkv, z, b, a) columns.
+QFN_GDN_INPUT_SHAPES = ((4096, 2560), (24, 2560))
+QWEN4_GDN_INPUT_SHAPES = ((3072, 2048), (16, 2048))
+GDN_INPUT_OUTPUT_COLS: dict[
+    tuple[tuple[int, ...], tuple[int, ...]], tuple[int, int, int, int]
+] = {
+    QFN_GDN_INPUT_SHAPES: (2560, 1536, 12, 12),
+    QWEN4_GDN_INPUT_SHAPES: (2048, 1024, 8, 8),
+}
 _OP2 = "fp16_skinny_gemm2_sm70_out"
 
 
@@ -97,10 +102,9 @@ def rows_admitted(m: int) -> bool:
     return MIN_ROWS <= m <= MAX_ROWS
 
 
-def _weight_ok(weight: torch.Tensor, x: torch.Tensor, shape: tuple) -> bool:
+def _weight_ok(weight: torch.Tensor, x: torch.Tensor) -> bool:
     return bool(
-        tuple(weight.shape) == shape
-        and weight.dtype == torch.float16
+        weight.dtype == torch.float16
         and _device_ok(weight)
         and weight.device == x.device
         and weight.shape[1] == x.shape[-1]
@@ -117,8 +121,9 @@ def admitted(
         and rows_admitted(x.shape[0])
         and x.dtype == torch.float16
         and _device_ok(x)
-        and _weight_ok(qkvz_weight, x, QKVZ_SHAPE)
-        and _weight_ok(ba_weight, x, BA_SHAPE)
+        and (qkvz_weight.shape, ba_weight.shape) in GDN_INPUT_OUTPUT_COLS
+        and _weight_ok(qkvz_weight, x)
+        and _weight_ok(ba_weight, x)
         and not envs.VLLM_BATCH_INVARIANT
         # FP32 accumulation only: an explicit FP16-accumulation request keeps
         # the cuBLAS route that honors it.
@@ -157,16 +162,13 @@ def gdn_input_rowmajor(
     if not admitted(x, qkvz_weight, ba_weight):
         return None
     m = x.shape[0]
-    n0, n1 = QKVZ_SHAPE[0], BA_SHAPE[0]
+    cols = GDN_INPUT_OUTPUT_COLS[qkvz_weight.shape, ba_weight.shape]
     x2d = _input_2d(x)
-    outs = tuple(
-        x2d.new_empty((m, cols))
-        for cols in (QKV_COLS, n0 - QKV_COLS, B_COLS, n1 - B_COLS)
-    )
+    outs = tuple(x2d.new_empty((m, n)) for n in cols)
     plan = plan_for(m, use_k4=use_k4)
-    _launch2(outs, x2d, qkvz_weight, ba_weight, _workspace(x2d, plan, n0 + n1), plan)
+    _launch2(outs, x2d, qkvz_weight, ba_weight, _workspace(x2d, plan, sum(cols)), plan)
     logger.info_once(
-        "SM70 Qwen3.8 GDN input: row-major skinny dual GEMM for 2..64 rows "
+        "SM70 GDN input: row-major skinny dual GEMM for 2..64 rows "
         "(K4=%s, per-M ng=2 plan=%s).",
         use_k4,
         _SKINNY_MPLAN,

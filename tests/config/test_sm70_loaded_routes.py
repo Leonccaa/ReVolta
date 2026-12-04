@@ -147,3 +147,38 @@ def test_inspection_reads_final_kernel_and_preparation_flags():
     assert preparations["variants"]["0"]["flags"] == {"_sm70_qwen38_dense_batch": True}
     assert preparations["variants"]["0"]["prepared_buffers"] == ["_sm70_test_packed"]
     assert preparations["packed_buffer_bytes"] == 0  # CPU buffers are not VRAM.
+
+
+def test_qwen4_shared_expert_pack_is_reported(monkeypatch):
+    import torch
+
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm.models.qwen4_exp.nvidia import sm70_fp16_gemv as gemv
+    from vllm.sm70_profiles.acceleration import loaded_sm70_preparations
+
+    # Qwen4-35B-A3B TP4 shared expert gate_up: [2 x 128, 2048] per rank.
+    gate_up = torch.nn.Module()
+    gate_up.weight = torch.nn.Parameter(
+        torch.zeros(256, 2048, dtype=torch.float16), requires_grad=False
+    )
+    gate_up._sm70_mtp_prepare_shared_batch = True
+    gate_up.quant_method = gemv.Qwen38SM70FP16LinearMethod()
+    model = torch.nn.Module()
+    model.gate_up_proj = gate_up
+    with monkeypatch.context() as m:
+        m.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+        m.setattr(
+            UnquantizedLinearMethod, "process_weights_after_loading", lambda *a: None
+        )
+        m.setattr(
+            torch.ops._C,
+            "qwen38_shared_up_batch_sm70_out",
+            lambda *a: None,
+            raising=False,
+        )
+        gate_up.quant_method.process_weights_after_loading(gate_up)
+    assert gate_up._sm70_mtp_shared_packed.shape == (8, 128, 2, 32, 8)
+    row = loaded_sm70_preparations(model)["variants"]["gate_up_proj"]
+    assert row["method"] == "Qwen38SM70FP16LinearMethod"
+    assert row["flags"] == {"_sm70_mtp_prepare_shared_batch": True}
+    assert row["prepared_buffers"] == ["_sm70_mtp_shared_packed"]

@@ -49,10 +49,16 @@ def _reference_smallq_metadata(
     decode_seq_lens = (
         seq_lens_rep - query_lens_rep + token_indices - start_locs_rep + 1
     ).contiguous()
-    if real_num_query_tokens < num_query_tokens:
-        padding_mask = token_indices >= real_num_query_tokens
-        decode_seq_lens = decode_seq_lens.masked_fill(padding_mask, 0)
-        decode_block_table = decode_block_table.masked_fill(padding_mask[:, None], 0)
+    # Rows past the real tokens, and rows of requests a replayed graph pads
+    # with zero lengths, carry no KV.
+    padding_mask = (token_indices >= real_num_query_tokens) | (
+        torch.repeat_interleave(
+            seq_lens, repeat_query_lens, output_size=num_query_tokens
+        )
+        <= 0
+    )
+    decode_seq_lens = decode_seq_lens.masked_fill(padding_mask, 0)
+    decode_block_table = decode_block_table.masked_fill(padding_mask[:, None], 0)
     return decode_block_table, decode_seq_lens
 
 
@@ -63,6 +69,8 @@ def _reference_smallq_metadata(
         ([8], [128], 8),
         ([3, 2, 0], [8, 7, 0], 6),
         ([1, 4, 2, 0], [1, 10, 8, 0], 8),
+        # Three DFlash2 draft blocks replaying a graph captured for four.
+        ([8, 8, 8, 8], [30, 20, 10, 0], 32),
     ],
 )
 def test_sm70_fused_smallq_metadata_matches_repeat_interleave(

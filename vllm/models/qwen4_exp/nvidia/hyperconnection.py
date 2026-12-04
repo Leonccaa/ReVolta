@@ -29,9 +29,10 @@ from torch import nn
 
 from vllm.compilation.sm70_decode_graph import use_sm70_decode_graph_semantics
 from vllm.config.compilation import CUDAGraphMode
-from vllm.distributed import tensor_model_parallel_all_reduce
+from vllm.distributed import get_tp_group, tensor_model_parallel_all_reduce
 from vllm.distributed.device_communicators.sm70_hc_ll import MAX_ROWS, get_tp_hc_ll
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
@@ -58,8 +59,10 @@ from .sm70_fp16_hc import (
     maybe_apply_qwen38_sm70_fp16_fused_hc_no_combine,
     maybe_apply_sm70_hc_prefill_down,
 )
-from .sm70_hcx import HD, INJ
+from .sm70_hcx import INJ
 from .sm70_hcx import MAX_ROWS as HCX_MAX_ROWS
+
+logger = init_logger(__name__)
 
 
 class HCTensorParallelPartial(NamedTuple):
@@ -78,10 +81,23 @@ def _hc_ll_combine_norm(
     hc_count: int,
     secondary: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    # Layers hand over partials only after the HC LL geometry admission.
-    ll = get_tp_hc_ll()
-    if ll is not None and 1 <= residual.shape[0] <= MAX_ROWS:
-        return ll.combine_norm(partial, residual, injection, weight, eps, secondary)
+    if partial.shape[-1] == 2048:
+        # Qwen4-35B-A3B: TP4 push all-reduce fused with this combine+norm.
+        ca = getattr(get_tp_group().device_communicator, "ca_comm", None)
+        if ca is not None:
+            fused = ca.try_sm70_push_allreduce_hc_combine_norm(
+                partial, secondary, residual, injection, weight, eps
+            )
+            if fused is not None:
+                logger.info_once(
+                    "SM70 Qwen4 HC combine+norm fused into the TP4 push all-reduce."
+                )
+                return fused
+    else:
+        # Layers hand over partials only after the HC LL geometry admission.
+        ll = get_tp_hc_ll()
+        if ll is not None and 1 <= residual.shape[0] <= MAX_ROWS:
+            return ll.combine_norm(partial, residual, injection, weight, eps, secondary)
     if secondary is not None:
         partial = partial + secondary
     return hc_combine_norm(
@@ -156,7 +172,7 @@ def _hc_hcx_combine_and_mix(
 def _hc_hcx_combine_and_mix_fake(partial, residual, injection, name, secondary=None):
     return (
         torch.empty_like(residual, memory_format=torch.contiguous_format),
-        partial.new_empty((residual.shape[0], HD)),
+        partial.new_empty((residual.shape[0], residual.shape[1] // 4)),
         injection.new_empty((residual.shape[0], INJ)),
     )
 
@@ -187,6 +203,7 @@ class GatedResidual(nn.Module):
     """
 
     _sm70_hcx_name: str | None = None
+    _sm70_hc_prefill_gathers = False
 
     def __init__(
         self,
@@ -250,10 +267,41 @@ class GatedResidual(nn.Module):
             return_bias=False,
         )
 
+    def prepare_sm70_hc_prefill_projection(self) -> None:
+        from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+        from .sm70_fp16_gemv import Qwen38SM70FP16LinearMethod
+
+        if not self.use_combine or (self.hidden_size, self.lora_rank) != (2048, 256):
+            return
+        down = self.input_mix_weight_down_block_inject
+        up = self.input_mix_weight_up
+        # LL shard packs are derived decode buffers. The checkpoint linears
+        # retain the dense layout consumed by the sequence-parallel projection.
+        self._sm70_hc_prefill_gathers = (
+            down.weight.shape == (272, 8192)
+            and up.weight.shape == (8192, 256)
+            and all(
+                type(layer.quant_method)
+                in (UnquantizedLinearMethod, Qwen38SM70FP16LinearMethod)
+                and layer.weight.dtype == torch.float16
+                and layer.weight.is_contiguous()
+                for layer in (down, up)
+            )
+        )
+
     def _project(
         self, xn: torch.Tensor, *, hc_sp: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if self.use_combine:
+            if hc_sp and self._sm70_hc_prefill_gathers:
+                down = self.input_mix_weight_down_block_inject
+                return torch.ops.vllm.qwen4exp_sm70_hc_prefill_project_allgather(
+                    xn,
+                    down.weight,
+                    self.input_mix_weight_up.weight,
+                    getattr(down, "_sm70_hc_down_fixed_order", False),
+                )
             fused_fp16 = maybe_apply_qwen38_sm70_fp16_fused_hc(
                 self.input_mix_weight_down_block_inject,
                 self.input_mix_weight_up,
@@ -330,7 +378,17 @@ class GatedResidual(nn.Module):
         block's mix. Its combine with ``block_output`` is fused with this
         module's input RMSNorm.
         """
-        if isinstance(prev_block_output, HCTensorParallelPartial):
+        if hc_sp and isinstance(prev_block_output, HCTensorParallelPartial):
+            hidden_states, xn = torch.ops.vllm.qwen4exp_sm70_hc_prefill_combine_norm(
+                hidden_states,
+                prev_block_output.value,
+                prev_block_output.secondary,
+                prev_injection,
+                self.hc_norm.weight,
+                self.config.rms_norm_eps,
+                True,
+            )
+        elif isinstance(prev_block_output, HCTensorParallelPartial):
             hcx_name = self._sm70_hcx_name
             if (
                 hcx_name is not None
@@ -374,8 +432,21 @@ class GatedResidual(nn.Module):
         hidden_states: torch.Tensor,
         block_output: torch.Tensor | HCTensorParallelPartial,
         injection: torch.Tensor,
+        *,
+        hc_sp: bool = False,
     ) -> torch.Tensor:
         if isinstance(block_output, HCTensorParallelPartial):
+            if hc_sp:
+                updated, _ = torch.ops.vllm.qwen4exp_sm70_hc_prefill_combine_norm(
+                    hidden_states,
+                    block_output.value,
+                    block_output.secondary,
+                    injection,
+                    self.hc_norm.weight,
+                    self.config.rms_norm_eps,
+                    False,
+                )
+                return updated
             partial = block_output.value
             if block_output.secondary is not None:
                 partial = partial + block_output.secondary

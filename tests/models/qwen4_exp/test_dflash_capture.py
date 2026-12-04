@@ -17,6 +17,7 @@ import pytest
 import torch
 from torch import nn
 
+from vllm.config.kernel import KernelConfig
 from vllm.model_executor.models.config import (
     Qwen3_5ForConditionalGenerationConfig,
     Qwen4ExpForConditionalGenerationConfig,
@@ -74,8 +75,9 @@ def _no_base_verify(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.usefixtures("_no_base_verify")
-def test_dflash_with_hc_mean_contract_is_admitted() -> None:
-    config = dict(INCOAI_DFLASH_CONFIG, target_feature_reduction="hc_mean")
+@pytest.mark.parametrize("contract", ["hc_mean", "hc_block_input"])
+def test_dflash_with_a_supported_contract_is_admitted(contract: str) -> None:
+    config = dict(INCOAI_DFLASH_CONFIG, target_feature_reduction=contract)
     Qwen4ExpForConditionalGenerationConfig.verify_and_update_config(
         _vllm_config("dflash", config)
     )
@@ -87,9 +89,9 @@ def test_dflash_with_hc_mean_contract_is_admitted() -> None:
     [
         None,
         dict(INCOAI_DFLASH_CONFIG),
-        dict(INCOAI_DFLASH_CONFIG, target_feature_reduction="hc_learned_mix"),
+        dict(INCOAI_DFLASH_CONFIG, target_feature_reduction="hc_first_stream"),
     ],
-    ids=["no-draft-config", "undeclared", "learned-mixer"],
+    ids=["no-draft-config", "undeclared", "unknown-contract"],
 )
 def test_dflash_without_a_supported_contract_is_rejected(dflash_config) -> None:
     with pytest.raises(NotImplementedError, match="target_feature_reduction"):
@@ -203,6 +205,7 @@ def _layer(tap: bool, *, ple=None) -> Qwen4ExpDecoderLayer:
     layer.mlp = lambda hidden: hidden * 3
     layer.hc_count = 4
     layer.aux_hidden_state_tap = tap
+    layer.aux_hidden_state_block_input = False
     return layer
 
 
@@ -239,6 +242,36 @@ def test_tap_layer_appends_previous_layer_output_and_keeps_main_path() -> None:
     assert torch.equal(aux[0], hc_stream_mean(completed, 4))
     for a, b in zip(plain, tapped):
         assert torch.equal(a, b)
+
+
+def test_block_input_tap_reads_the_attention_block_input() -> None:
+    hidden, block, injection = _inputs()
+    plain = _run(_layer(tap=False), hidden, block, injection)
+    layer = _layer(tap=True)
+    layer.aux_hidden_state_block_input = True
+    aux: list[torch.Tensor] = []
+    tapped = _run(layer, hidden, block, injection, aux_hidden_states=aux)
+
+    hc = _CombiningHyperConnection(4)
+    _, block_input, _ = hc.combine_and_mix(hidden, block, injection)
+    assert len(aux) == 1
+    assert torch.equal(aux[0], block_input)
+    for a, b in zip(plain, tapped):
+        assert torch.equal(a, b)
+
+
+def test_block_input_tap_on_a_ple_layer_includes_its_ple_term() -> None:
+    hidden, block, injection = _inputs()
+    ple_term = torch.full_like(hidden, 0.5)
+    layer = _layer(tap=True, ple=lambda *_args: ple_term)
+    layer.aux_hidden_state_block_input = True
+    aux: list[torch.Tensor] = []
+    _run(layer, hidden, block, injection, aux_hidden_states=aux)
+
+    hc = _CombiningHyperConnection(4)
+    _, block_input, _ = hc.mix(hc.materialize(hidden, block, injection) + ple_term)
+    assert len(aux) == 1
+    assert torch.equal(aux[0], block_input)
 
 
 def test_non_tap_layer_appends_nothing() -> None:
@@ -342,6 +375,7 @@ def _model(monkeypatch: pytest.MonkeyPatch, num_layers: int = 8) -> Qwen4ExpMode
         scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
         cache_config=SimpleNamespace(cache_dtype="auto"),
         compilation_config=SimpleNamespace(mode=0),
+        kernel_config=KernelConfig(),
         speculative_config=None,
     )
     model = Qwen4ExpModel(vllm_config=vllm_config)
@@ -398,6 +432,17 @@ def test_backbone_rejects_invalid_boundaries(monkeypatch, layers) -> None:
     model = _model(monkeypatch, num_layers=48)
     with pytest.raises(ValueError):
         model._set_aux_hidden_state_layers(layers)
+
+
+def test_block_input_contract_reaches_the_layers_and_has_no_final_boundary(
+    monkeypatch,
+) -> None:
+    model = _model(monkeypatch, num_layers=4)
+    model._aux_hidden_state_block_input = True
+    model._set_aux_hidden_state_layers((2, 3))
+    assert all(layer.aux_hidden_state_block_input for layer in model.layers)
+    with pytest.raises(ValueError, match="hc_block_input"):
+        model._set_aux_hidden_state_layers((2, 4))
 
 
 def test_vl_shell_routes_aux_layers_to_the_text_backbone(monkeypatch) -> None:

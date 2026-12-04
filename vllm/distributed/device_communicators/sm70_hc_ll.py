@@ -119,8 +119,9 @@ class Sm70HcLLCommunicator:
     def project(
         self, x: torch.Tensor, down: torch.Tensor, up: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        rows = x.shape[0]
-        out = x.new_empty((rows, 2560))
+        rows, width = x.shape
+        # Flash-Next H2560 or Qwen4-35B-A3B H2048 (1Cat #1701).
+        out = x.new_empty((rows, width // 4))
         injection = x.new_empty((rows, 4))
         # 1Cat v1.5.4 (1fa9c438bc) uses the fused down+up kernel by default.
         ops.sm70_hc_ll_fused_down_up_out(

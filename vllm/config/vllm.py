@@ -2067,8 +2067,11 @@ class VllmConfig:
             apply_revolta_kernel_profile,
             apply_revolta_nvlink_kernel_profile,
             apply_revolta_profile,
+            apply_revolta_qwen4_35b_spec_kernel_profile,
+            apply_revolta_skinny_moe_profile,
             frontend_interconnect_mode,
             has_nvfp4_weights,
+            has_qwen4_35b_spec_profile,
             is_hy4_flash,
             is_nvlink_auto_profile,
             local_tp4_device_ids,
@@ -2469,6 +2472,11 @@ class VllmConfig:
             config_values["sm70_qsa_paged_int8_h12"] = apply_revolta_int8_qsa_profile(
                 self, enabled=qwen_qsa_profile
             )
+            config_values["sm70_skinny_moe"] = apply_revolta_skinny_moe_profile(
+                self, enabled=qwen_qsa_profile
+            )
+            if qwen_qsa_profile and has_qwen4_35b_spec_profile(self):
+                config_values.update(apply_revolta_qwen4_35b_spec_kernel_profile(self))
         if nvlink_profile:
             config_values.update(apply_revolta_nvlink_kernel_profile(self))
             config_values["enable_hc_sp"] = {
@@ -3761,6 +3769,7 @@ class VllmConfig:
                     quantization=getattr(self.model_config, "quantization", None),
                     kernel_config=self.kernel_config,
                     config_values=config_values,
+                    model_config=self.model_config,
                 ),
             )
 

@@ -10,7 +10,8 @@ The ReVolta profile (`vllm serve` on four SM70 GPUs with TP4, FP16 activations a
 
 | Method | Condition | Default schedule | Draft tokens by running requests |
 | --- | --- | --- | --- |
-| DFlash2 | 7 draft tokens, no legacy `ngram_assist` | `[[1,3,7],[4,4,3],[5,8,4]]` | 7 for 1–3, 3 for 4, 4 for 5–8 |
+| DFlash2 | 7 draft tokens, no legacy `ngram_assist`, Qwen4-35B-A3B | `[[1,1,7],[2,16,3]]` | 7 for 1, 3 for 2 and more (measured with thinking; without thinking, 1 draft is faster from 3 requests up) |
+| DFlash2 | 7 draft tokens, no legacy `ngram_assist`, other models | `[[1,3,7],[4,4,3],[5,8,4]]` | 7 for 1–3, 3 for 4, 4 for 5–8 |
 | MTP | 4 or 5 draft tokens, prefix caching on, [NVLink TP4 profile](configuration.md#nvlink-tp4-auto-configuration) | `[[1,8,3]]` | 3 for 1–8 |
 | MTP | 4 draft tokens, prefix caching on (the profile default), outside the NVLink TP4 profile | `[[1,3,4],[4,8,3]]` | 4 for 1–3, 3 for 4–8 |
 

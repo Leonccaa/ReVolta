@@ -103,6 +103,7 @@ constexpr size_t kSm70Tp4PushAllreduceQwen4ExpMtp5Bytes =
 constexpr size_t kSm70Tp4PushAllreduceQwen38M2Bytes = 2 * 2560 * sizeof(half);
 constexpr size_t kSm70Tp4PushAllreduceQwen38M4Bytes = 4 * 2560 * sizeof(half);
 constexpr size_t kSm70Tp4PushAllreduceQwen38M8Bytes = 8 * 2560 * sizeof(half);
+constexpr size_t kSm70Tp4PushAllreduceQwen4_35BRowBytes = 2048 * sizeof(half);
 constexpr size_t kSm70Tp4PushAllreduceSignalBytes =
     ((kSm70Tp4PushAllreduceBlocks * sizeof(uint32_t) + 127) / 128) * 128;
 constexpr size_t kSm70Tp4PushAllreduceGenericBufferBytes =
@@ -138,22 +139,33 @@ constexpr size_t kSm70Qwen38HcUpFusedPacketOffset =
     kSm70Qwen38HcUpFusedEpochOffset +
     kSm70Qwen38HcUpFusedBlocks * sizeof(uint32_t);
 constexpr size_t kSm70Qwen38HcBatchCounterBytes = 256;
+// The down and fused up/output channels of the FP32 concurrent chain hold
+// 64 rows. The four-launch output channel (MTP M5/M10 only) keeps 16.
+constexpr int kSm70Qwen38HcBatchMaxRows = 64;
+constexpr int kSm70Qwen38HcBatchOutputRows = 16;
 constexpr size_t kSm70Qwen38HcBatchDownOffset =
     kSm70Qwen38HcUpFusedPacketOffset +
     kSm70Tp4PushAllreduceEpochs * 4 * 640 * sizeof(uint32_t);
 // Separate channels preserve half bits and isolate batch HC from M1/MoE.
 constexpr size_t kSm70Qwen38HcBatchOutputOffset =
     kSm70Qwen38HcBatchDownOffset + kSm70Qwen38HcBatchCounterBytes +
-    kSm70Tp4PushAllreduceEpochs * 4 * 16 * 88 * sizeof(uint32_t);
+    kSm70Tp4PushAllreduceEpochs * 4 * kSm70Qwen38HcBatchMaxRows * 88 *
+        sizeof(uint32_t);
 // Fused up/output has tile-major packets and an independent epoch per block.
-constexpr int kSm70Qwen38HcBatchFusedBlocks = 160;
+constexpr int kSm70Qwen38HcBatchFusedBlocks =
+    80 * (kSm70Qwen38HcBatchMaxRows / 8);
 constexpr size_t kSm70Qwen38HcBatchFusedOffset =
     kSm70Qwen38HcBatchOutputOffset + kSm70Qwen38HcBatchCounterBytes +
-    kSm70Tp4PushAllreduceEpochs * 4 * 16 * 640 * sizeof(uint32_t);
+    kSm70Tp4PushAllreduceEpochs * 4 * kSm70Qwen38HcBatchOutputRows * 640 *
+        sizeof(uint32_t);
 constexpr size_t kSm70Tp4PushAllreduceAndHcBytes =
     kSm70Qwen38HcBatchFusedOffset +
     kSm70Qwen38HcBatchFusedBlocks * sizeof(uint32_t) +
-    kSm70Tp4PushAllreduceEpochs * 4 * 16 * 640 * sizeof(uint32_t);
+    kSm70Tp4PushAllreduceEpochs * 4 * kSm70Qwen38HcBatchMaxRows * 640 *
+        sizeof(uint32_t);
+// down_gather_coalesced uses one epoch counter per 128-value CTA.
+static_assert((kSm70Qwen38HcBatchMaxRows * 88 + 127) / 128 <=
+              kSm70Qwen38HcBatchCounterBytes / sizeof(uint32_t));
 constexpr int kSm70Tp4GatherTileBytes = 4096;
 constexpr int kSm70Tp4GatherTiles = 80;
 struct alignas(16) Sm70Tp4GatherMailbox {
@@ -183,6 +195,15 @@ inline int sm70_pex_tp4_push_blocks(size_t bytes) {
                   static_cast<int>((bytes + block_bytes - 1) / block_bytes));
 }
 
+// Match _sm70_tp4_push_sum2_size for Qwen4-35B-A3B: up to eight draft rows
+// or even verification batches through M16. Do not claim QFN M12's payload.
+inline bool sm70_qwen4_35b_push_batch_size(size_t bytes) {
+  constexpr size_t row_bytes = kSm70Tp4PushAllreduceQwen4_35BRowBytes;
+  const size_t rows = bytes / row_bytes;
+  return bytes % row_bytes == 0 && rows >= 2 && rows <= 16 &&
+         (rows <= 8 || rows % 2 == 0);
+}
+
 inline int sm70_tp4_push_allreduce_blocks(size_t bytes,
                                           bool allow_generic = false) {
   // Experimental message-size admission, independent of model or batch shape.
@@ -209,6 +230,9 @@ inline int sm70_tp4_push_allreduce_blocks(size_t bytes,
   if (bytes == kSm70Tp4PushAllreduceQwen4ExpBytes) {
     return 3;
   }
+  if (bytes == kSm70Tp4PushAllreduceQwen4_35BRowBytes) {
+    return 2;
+  }
   const char* batch = std::getenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_QWEN38_BATCH");
   const bool batch_enabled = batch == nullptr || std::strcmp(batch, "1") == 0;
   const char* fastpath = std::getenv("VLLM_SM70_QWEN38_BATCH_FASTPATH");
@@ -230,6 +254,9 @@ inline int sm70_tp4_push_allreduce_blocks(size_t bytes,
         return parsed;
       }
     }
+    return static_cast<int>(bytes / (kSm70Tp4PushAllreduceThreads * 16));
+  }
+  if (batch_enabled && sm70_qwen4_35b_push_batch_size(bytes)) {
     return static_cast<int>(bytes / (kSm70Tp4PushAllreduceThreads * 16));
   }
   const char* mtp5 = std::getenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_MTP5");
@@ -985,6 +1012,172 @@ __global__ void __launch_bounds__(1024, 1)
   __syncthreads();
   if (threadIdx.x == 0) {
     local_epochs[blockIdx.x] = (epoch + 1) % kSm70Tp4PushAllreduceEpochs;
+  }
+}
+
+// Push all-reduce of one Qwen4-35B-A3B block output (optionally the sum of
+// two local partials, as in the sum2 kernel), followed by the delayed HC
+// combine and the grouped Gemma RMSNorm of the next HC module. One CTA owns
+// one 2048-wide row so that each stream's sum of squares stays in the CTA.
+// Its two 128-thread halves use the epoch words 2*row and 2*row+1: the same
+// packed-offset -> epoch-word mapping as sm70_cross_device_reduce_1stage_push
+// for these rows, so both kernels share slots and epochs without new storage.
+// Combine and normalization follow _hc_combine_norm_kernel: the reduced block
+// output is rounded to FP16, the combine result is rounded to FP16 before the
+// FP32 sum of squares, and the affine is (1 + w) applied as fmaf(y, w, y).
+constexpr int kSm70PushHcHidden = 2048;
+constexpr int kSm70PushHcStreams = 4;
+constexpr int kSm70PushHcThreads = 2 * kSm70Tp4PushAllreduceThreads;
+constexpr int kSm70PushHcMaxRows = 64;
+constexpr int kSm70PushHcRowsPerLaunch = 40;
+static_assert(kSm70PushHcThreads * 8 == kSm70PushHcHidden);
+static_assert(2 * kSm70PushHcRowsPerLaunch <= kSm70Tp4PushAllreduceBlocks);
+static_assert(kSm70PushHcRowsPerLaunch *
+                  kSm70Tp4PushAllreduceQwen4_35BRowBytes <=
+              kSm70Tp4PushAllreduceMaxBytes);
+
+template <int ngpus>
+__global__ void __launch_bounds__(kSm70PushHcThreads, 1)
+    sm70_push_allreduce_hc_combine_norm(
+        RankData push_buffers, const half* __restrict__ input_a,
+        const half* __restrict__ input_b, const half* __restrict__ residual,
+        const half* __restrict__ injection, const half* __restrict__ weight,
+        int weight_full, float eps, half* __restrict__ hidden_out,
+        half* __restrict__ norm_out, int rank) {
+  static_assert(ngpus == kSm70Tp4PushAllreduceWorldSize);
+  using P = typename packed_t<half>::P;
+  using A = typename packed_t<half>::A;
+  constexpr int kWarps = kSm70PushHcThreads / 32;
+  constexpr int kPacksPerRow = kSm70PushHcHidden / P::size;
+
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int epoch_block = 2 * row + tid / kSm70Tp4PushAllreduceThreads;
+  const int offset = row * kPacksPerRow + tid;
+
+  auto* local_storage =
+      const_cast<char*>(reinterpret_cast<const char*>(push_buffers.ptrs[rank]));
+  auto* local_epochs = reinterpret_cast<uint32_t*>(local_storage);
+  const uint32_t epoch = local_epochs[epoch_block];
+  constexpr int packed_stride = kSm70Tp4PushAllreduceMaxBytes / sizeof(P);
+  const int epoch_offset = epoch * ngpus * packed_stride;
+
+  P value = reinterpret_cast<const P*>(input_a)[offset];
+  if (input_b != nullptr) {
+    packed_assign_add(value, reinterpret_cast<const P*>(input_b)[offset]);
+  }
+#pragma unroll
+  for (int element = 0; element < P::size; ++element) {
+    sm70_push_escape_sentinel(value.data[element]);
+  }
+#pragma unroll
+  for (int destination_rank = 0; destination_rank < ngpus; ++destination_rank) {
+    auto* destination_base = const_cast<char*>(
+        reinterpret_cast<const char*>(push_buffers.ptrs[destination_rank]));
+    void* destination = destination_base + kSm70Tp4PushAllreduceSignalBytes +
+                        (epoch_offset + rank * packed_stride) * sizeof(P);
+    sm70_push_store_volatile_16b(value, destination, offset);
+  }
+
+  // Issue the local combine and norm reads while the peer packets travel.
+  const size_t row_base =
+      static_cast<size_t>(row) * kSm70PushHcStreams * kSm70PushHcHidden;
+  P res[kSm70PushHcStreams];
+  P w[kSm70PushHcStreams];
+  float gain[kSm70PushHcStreams];
+#pragma unroll
+  for (int s = 0; s < kSm70PushHcStreams; ++s) {
+    res[s] = reinterpret_cast<const P*>(residual + row_base +
+                                        s * kSm70PushHcHidden)[tid];
+    w[s] = reinterpret_cast<const P*>(
+        weight + (weight_full ? s * kSm70PushHcHidden : 0))[tid];
+    const float logit = __half2float(injection[row * kSm70PushHcStreams + s]) /
+                        static_cast<float>(kSm70PushHcStreams);
+    gain[s] = 2.0f * (1.0f / (1.0f + __expf(-logit)));
+  }
+
+  P peer_values[ngpus];
+  while (true) {
+    bool has_empty_slot = false;
+#pragma unroll
+    for (int source_rank = 0; source_rank < ngpus; ++source_rank) {
+      const void* source =
+          local_storage + kSm70Tp4PushAllreduceSignalBytes +
+          (epoch_offset + source_rank * packed_stride) * sizeof(P);
+      sm70_push_load_volatile_16b(peer_values[source_rank], source, offset);
+#pragma unroll
+      for (int element = 0; element < P::size; ++element) {
+        has_empty_slot |=
+            sm70_push_is_sentinel(peer_values[source_rank].data[element]);
+      }
+    }
+    if (!has_empty_slot) break;
+  }
+  const A block = upcast(sm70_push_reduce<P, ngpus, A>(peer_values));
+
+  P empty;
+#pragma unroll
+  for (int element = 0; element < P::size; ++element) {
+    *reinterpret_cast<uint16_t*>(&empty.data[element]) =
+        kSm70Tp4PushAllreduceSentinel;
+  }
+#pragma unroll
+  for (int source_rank = 0; source_rank < ngpus; ++source_rank) {
+    void* source = local_storage + kSm70Tp4PushAllreduceSignalBytes +
+                   (epoch_offset + source_rank * packed_stride) * sizeof(P);
+    sm70_push_store_volatile_16b(empty, source, offset);
+  }
+
+  __shared__ float warp_sq[kSm70PushHcStreams][kWarps];
+  __shared__ float stream_rrms[kSm70PushHcStreams];
+  A combined[kSm70PushHcStreams];
+#pragma unroll
+  for (int s = 0; s < kSm70PushHcStreams; ++s) {
+    P out;
+    float sq = 0.0f;
+#pragma unroll
+    for (int element = 0; element < P::size; ++element) {
+      out.data[element] = __float2half_rn(__half2float(res[s].data[element]) +
+                                          block.data[element] * gain[s]);
+      const float value_f = __half2float(out.data[element]);
+      combined[s].data[element] = value_f;
+      sq = __fmaf_rn(value_f, value_f, sq);
+    }
+    reinterpret_cast<P*>(hidden_out + row_base + s * kSm70PushHcHidden)[tid] =
+        out;
+#pragma unroll
+    for (int delta = 16; delta > 0; delta >>= 1) {
+      sq += __shfl_down_sync(0xffffffffu, sq, delta);
+    }
+    if (lane == 0) warp_sq[s][warp] = sq;
+  }
+  __syncthreads();
+  if (tid < kSm70PushHcStreams) {
+    float total = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kWarps; ++i) total += warp_sq[tid][i];
+    stream_rrms[tid] =
+        rsqrtf(total / static_cast<float>(kSm70PushHcHidden) + eps);
+    if (tid < 2) {
+      // Every thread of this CTA read its epoch word before the barrier.
+      local_epochs[2 * row + tid] =
+          (local_epochs[2 * row + tid] + 1) % kSm70Tp4PushAllreduceEpochs;
+    }
+  }
+  __syncthreads();
+#pragma unroll
+  for (int s = 0; s < kSm70PushHcStreams; ++s) {
+    const float rrms = stream_rrms[s];
+    P y;
+#pragma unroll
+    for (int element = 0; element < P::size; ++element) {
+      const float scaled = combined[s].data[element] * rrms;
+      y.data[element] = __float2half_rn(
+          __fmaf_rn(scaled, __half2float(w[s].data[element]), scaled));
+    }
+    reinterpret_cast<P*>(norm_out + row_base + s * kSm70PushHcHidden)[tid] = y;
   }
 }
 
@@ -2307,11 +2500,12 @@ class CustomAllreduce {
     if constexpr (std::is_same_v<T, half>) {
       const char* batch =
           std::getenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_QWEN38_BATCH");
-      const bool qwen38_batch =
+      const bool batch_enabled =
           (batch == nullptr || std::strcmp(batch, "1") == 0) &&
           (bytes == kSm70Tp4PushAllreduceQwen38M4Bytes ||
            bytes == kSm70Tp4PushAllreduceQwen38M8Bytes ||
-           bytes == kSm70Tp4PushAllreduceBytes);
+           bytes == kSm70Tp4PushAllreduceBytes ||
+           sm70_qwen4_35b_push_batch_size(bytes));
       const char* batch_fastpath =
           std::getenv("VLLM_SM70_QWEN38_BATCH_FASTPATH");
       const bool qwen38_m2 = bytes == kSm70Tp4PushAllreduceQwen38M2Bytes &&
@@ -2325,7 +2519,8 @@ class CustomAllreduce {
       const char* qwen4_exp_m1 =
           std::getenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_SUM2_M1");
       const bool qwen4_exp_m1_enabled =
-          bytes == kSm70Tp4PushAllreduceQwen4ExpBytes &&
+          (bytes == kSm70Tp4PushAllreduceQwen4ExpBytes ||
+           bytes == kSm70Tp4PushAllreduceQwen4_35BRowBytes) &&
           (qwen4_exp_m1 == nullptr || std::strcmp(qwen4_exp_m1, "1") == 0);
       const int pex_push_blocks =
           sm70_pcie_switch_ ? sm70_pex_tp4_push_blocks(bytes) : 0;
@@ -2345,7 +2540,7 @@ class CustomAllreduce {
       if (sm70_tp4_push_buffers_registered_ &&
           status == cudaStreamCaptureStatusActive &&
           world_size_ == kSm70Tp4PushAllreduceWorldSize && fully_connected_ &&
-          (pex_push_blocks > 0 || qwen38_batch || qwen38_m2 || qwen38_mtp5 ||
+          (pex_push_blocks > 0 || batch_enabled || qwen38_m2 || qwen38_mtp5 ||
            qwen4_exp_m1_enabled) &&
           custom_allreduce_current_device_is_sm70()) {
         const int push_blocks = pex_push_blocks > 0

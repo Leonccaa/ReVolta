@@ -772,6 +772,7 @@ class CompilationConfig:
         "vllm::qwen_gdn_attention_core_spec_commit",
         "vllm::qwen_gdn_attention_core_context",
         "vllm::qwen_gdn_attention_core_003_spec",
+        "vllm::qwen_gdn_attention_core_fused_norm",
         "vllm::qwen_gdn_full_forward",
         "vllm::qwen_gdn_input_projection_core",
         "vllm::qwen_gdn_input_projection",

@@ -45,6 +45,14 @@ _SM70_PEX_TP4_PUSH_WIDE_BYTES = frozenset(
     rows * 2560 * 2 for rows in (18, 28, 36, *range(42, 65))
 )
 _SM70_PEX_TP4_PUSH_MID_MAX_BYTES = 200 * 1024
+_SM70_QWEN4_35B_ROW_BYTES = 2048 * torch.float16.itemsize
+# Small TP4 all-gathers admitted to the push mailbox: the Qwen4-35B-A3B MTP
+# fc shard [rows, 4 HC streams, 512] FP16, and float32 (value, id) top-1
+# pairs [rows, 2] from the vocab-parallel heads.
+_SM70_TP4_PUSH_ALLGATHER_BYTES = frozenset(
+    {rows * 4 * 512 * torch.float16.itemsize for rows in range(1, 33)}
+    | {rows * 2 * torch.float32.itemsize for rows in range(1, 65)}
+)
 
 
 def _sm70_pex_tp4_push_size(nbytes: int, max_bytes: int) -> bool:
@@ -70,11 +78,14 @@ def _sm70_tp4_push_sum2_size(nbytes: int) -> bool:
     if batch in (None, "1"):
         if nbytes in (20480, 40960, 81920):
             return True
+        rows, remainder = divmod(nbytes, _SM70_QWEN4_35B_ROW_BYTES)
+        if remainder == 0 and 2 <= rows <= 16 and (rows <= 8 or rows % 2 == 0):
+            return True
         if nbytes == 10240 and os.getenv("VLLM_SM70_QWEN38_BATCH_FASTPATH") == "1":
             return True
     if nbytes == 25600:
         return os.getenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_MTP5") in (None, "1")
-    if nbytes == 5120:
+    if nbytes in (5120, _SM70_QWEN4_35B_ROW_BYTES):
         return os.getenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_SUM2_M1") in (None, "1")
     return False
 
@@ -888,6 +899,24 @@ class CustomAllreduce:
             and torch.cuda.is_current_stream_capturing()
         )
 
+    def can_sm70_tp4_small_push_allgather(self, inp: torch.Tensor) -> bool:
+        return (
+            (
+                inp.nbytes in _SM70_TP4_PUSH_ALLGATHER_BYTES
+                or inp.ndim == 3
+                and inp.shape[1:] == (4, 512)
+                and 33 <= inp.shape[0] <= 64
+                and inp.dtype == torch.float16
+                # Flash-Next MTP fc shard; 64 rows fill the 320 KiB mailbox.
+                or inp.ndim == 3
+                and inp.shape[1:] == (4, 640)
+                and 1 <= inp.shape[0] <= 64
+                and inp.dtype == torch.float16
+            )
+            and inp.dtype in (torch.float16, torch.float32)
+            and self._can_sm70_tp4_push_allgather(inp)
+        )
+
     def try_sm70_tp4_push_allgather(self, inp: torch.Tensor) -> torch.Tensor | None:
         if not self._can_sm70_tp4_push_allgather(inp):
             return None
@@ -903,6 +932,57 @@ class CustomAllreduce:
         ops.sm70_qsa_shard_merge(packed, out, self._ptr)
         return True
 
+    def try_sm70_push_allreduce_hc_combine_norm(
+        self,
+        partial: torch.Tensor,
+        secondary: torch.Tensor | None,
+        residual: torch.Tensor,
+        injection: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Reduce a Qwen4-35B-A3B block partial and apply the HC combine+norm.
+
+        Uses the captured TP4 push protocol, one CTA per 2048-wide row.
+        Returns None when the shape or context is not admitted.
+        """
+        rows = partial.shape[0]
+        if not (
+            not self.disabled
+            and self.world_size == 4
+            and self.fully_connected
+            and self.sm70_tp4_push_buffer_ptrs is not None
+            and torch.cuda.is_current_stream_capturing()
+            and partial.dtype == torch.float16
+            and partial.ndim == 2
+            and 1 <= rows <= 64
+            and partial.shape[1] == 2048
+            and residual.shape == (rows, 4 * 2048)
+            and residual.dtype == torch.float16
+            and injection.shape == (rows, 4)
+            and injection.dtype == torch.float16
+            and weight.dtype == torch.float16
+            and weight.is_contiguous()
+            and weight.numel() in (2048, 4 * 2048)
+            and ops.supports_sm70_push_allreduce_hc_combine_norm()
+        ):
+            return None
+        residual = residual.contiguous()
+        hidden = torch.empty_like(residual)
+        norm = torch.empty_like(residual)
+        ops.sm70_push_allreduce_hc_combine_norm(
+            self._ptr,
+            partial.contiguous(),
+            None if secondary is None else secondary.contiguous(),
+            residual,
+            injection.contiguous(),
+            weight,
+            eps,
+            hidden,
+            norm,
+        )
+        return hidden, norm
+
     def can_sm70_qwen38_hc_batch(self, branches: torch.Tensor) -> bool:
         return bool(
             not self.disabled
@@ -912,7 +992,7 @@ class CustomAllreduce:
             and branches.is_cuda
             and branches.dtype == torch.float16
             and branches.ndim == 2
-            and 2 <= branches.shape[0] <= 16
+            and 2 <= branches.shape[0] <= 64
             and branches.shape[1] == 10240
             and branches.is_contiguous()
             and ops.supports_sm70_qwen38_hc_batch()

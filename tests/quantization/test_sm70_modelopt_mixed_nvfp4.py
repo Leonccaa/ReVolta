@@ -244,6 +244,24 @@ def test_qwen38_indexed_prefill_is_default_on_and_exact_shape_only(monkeypatch):
     assert not _use_qwen38_indexed_prefill(layer, x, topk_ids)
 
 
+def test_qwen4_indexed_prefill_uses_its_tp4_geometry(monkeypatch):
+    layer = SimpleNamespace(
+        moe_config=_qwen4_moe_contract(),
+        sm70_nvfp4_num_experts=256,
+        sm70_nvfp4_hidden_size=2048,
+        sm70_nvfp4_intermediate_size=128,
+        sm70_nvfp4_top_k=8,
+    )
+    x = torch.empty(3344, 2048, dtype=torch.float16)
+    topk_ids = torch.empty(3344, 8, dtype=torch.int32)
+    monkeypatch.delenv("VLLM_SM70_NVFP4_QWEN38_MOE_INDEXED_PREFILL", raising=False)
+    monkeypatch.delenv("VLLM_SM70_NVFP4_MOE_GROUPED_PREFILL", raising=False)
+    assert _use_qwen38_indexed_prefill(layer, x, topk_ids)
+    assert not _use_qwen38_indexed_prefill(layer, x[:16], topk_ids[:16])
+    monkeypatch.setenv("VLLM_SM70_NVFP4_QWEN38_MOE_INDEXED_PREFILL", "0")
+    assert not _use_qwen38_indexed_prefill(layer, x, topk_ids)
+
+
 @pytest.mark.parametrize("tokens", (2, 4, 8, 16))
 def test_qwen38_qpn_batch_decode_defaults_on_and_is_shape_gated(monkeypatch, tokens):
     layer = SimpleNamespace(

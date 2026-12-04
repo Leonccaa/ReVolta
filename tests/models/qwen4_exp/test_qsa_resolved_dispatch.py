@@ -39,3 +39,115 @@ def test_unsupported_routes_unchanged(monkeypatch, bad):
         k.shape = (2**31, 400, 1, 256)
     dtype = "fp8_e4m3" if bad == "kv" else "float16"
     assert not qsa._use_sm70_qsa_resolved_indices(q, k, ids, dtype)
+
+
+@pytest.mark.parametrize(
+    "heads,enabled,prefill,expected_rows",
+    [
+        (4, True, True, 128),
+        (4, False, True, 0),
+        (4, True, False, 0),
+        (6, True, True, 0),
+    ],
+)
+def test_qwen4_prefill_page4_dispatch(
+    monkeypatch, heads, enabled, prefill, expected_rows
+):
+    from vllm.models.qwen4_exp.nvidia import qsa as owner
+    from vllm.v1.worker import workspace
+
+    rows = 129
+    query = torch.zeros(rows, heads, 256, dtype=torch.float16)
+    gate = torch.zeros_like(query)
+    output = torch.empty_like(query)
+    cache = torch.empty((1, 2, 400, 1, 256), dtype=torch.float16)
+    indices = torch.full((rows, 2051), -1, dtype=torch.int32)
+    layer = NS(
+        topk_indices_buffer=indices,
+        qsa_draft_native_scales=None,
+        sm70_qsa_paged_int8_h6=False,
+        sm70_qsa_prefill_page4=enabled,
+        _k_scale_float=1.0,
+        _v_scale_float=1.0,
+    )
+    impl = NS(
+        alibi_slopes=None,
+        sinks=None,
+        sliding_window=(-1, -1),
+        kv_cache_dtype="float16",
+        head_size=256,
+    )
+    metadata = NS(
+        num_actual_tokens=rows,
+        max_seq_len=rows,
+        block_table=torch.zeros((1, 1), dtype=torch.int32),
+    )
+    calls = []
+
+    def plan(
+        ids,
+        table,
+        req,
+        positions,
+        lens,
+        pages,
+        masks,
+        lengths,
+        block_size,
+        blocks,
+        q_group,
+        small,
+    ):
+        assert ids.shape == (expected_rows, 2051)
+        assert pages.shape == masks.shape == (expected_rows // 16, 33)
+        assert lengths.shape == (expected_rows // 16,)
+        assert (block_size, blocks, q_group, small) == (400, 1, 16, True)
+        calls.append("plan")
+
+    def reader(out, *_):
+        out.fill_(2)
+        calls.append("reader")
+
+    def baseline(q, k, v, ids, table, req, out, **kwargs):
+        assert q.shape[0] == rows - expected_rows
+        assert kwargs["output_gate"].shape == out.shape
+        assert kwargs["query_positions"][0].item() == expected_rows
+        out.fill_(3)
+        calls.append("baseline")
+
+    monkeypatch.setattr(
+        owner,
+        "get_forward_context",
+        lambda: NS(additional_kwargs={"qsa_has_prefill": prefill}),
+    )
+    monkeypatch.setattr(
+        workspace, "_manager", workspace.WorkspaceManager(torch.device("cpu"))
+    )
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(
+        torch.ops,
+        "vllm_sm70_fn_prefill",
+        NS(qsa_sparse_page4_plan_sm70=plan, qsa_sparse_page4_fwd_d256_sm70=reader),
+        raising=False,
+    )
+    monkeypatch.setattr(qsa, "_qsa_output_gate", lambda out, gate: out.mul_(0.5))
+    monkeypatch.setattr(qsa, "qsa_sparse_paged_attention", baseline)
+    actual = owner.Qwen4ExpQSAFlashAttentionImpl.forward_qsa(
+        impl,
+        layer,
+        query,
+        query,
+        query,
+        cache,
+        metadata,
+        output,
+        torch.zeros(rows, dtype=torch.int32),
+        gate,
+        torch.arange(rows),
+        torch.tensor([rows], dtype=torch.int32),
+    )
+    assert actual is output
+    assert calls == (["plan", "reader", "baseline"] if expected_rows else ["baseline"])
+    assert torch.all(output[:expected_rows] == 1)
+    assert torch.all(output[expected_rows:] == 3)

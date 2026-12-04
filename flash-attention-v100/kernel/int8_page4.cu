@@ -13,6 +13,7 @@
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
+#include "fused_mha.h"
 #include "fused_mma.h"
 
 namespace {
@@ -219,7 +220,6 @@ constexpr int kGroupedVerifyQ16MaxQ = 16;
 constexpr int kGroupedVerifyMaxSupportedQ = kGroupedVerifyQ16MaxQ;
 constexpr int kGroupedVerifyHeads = 6;
 constexpr int kGroupedVerifyHeadDim = 256;
-constexpr int kGroupedVerifyRows = 48;
 constexpr int kGroupedVerifyBlockN = 32;
 constexpr int kGroupedVerifyQStride = 264;
 constexpr int kGroupedVerifyKVStride = 264;
@@ -242,52 +242,49 @@ constexpr int kGroupedVerifySingleQueryMinTokensPerSplit = 128;
 constexpr int kGroupedVerifyShortContextMaxTokens = 128;
 constexpr int kGroupedVerifyThreads = 512;
 constexpr int kGroupedVerifyWarps = kGroupedVerifyThreads / kWarpSize;
-constexpr int kGroupedVerifyQKWarps =
-    (kGroupedVerifyRows / 16) * (kGroupedVerifyBlockN / 16);
-constexpr int kGroupedVerifyOutputTiles =
-    (kGroupedVerifyRows / 16) * (kGroupedVerifyHeadDim / 16);
-constexpr int kGroupedVerifyOutputTilesPerWarp =
-    kGroupedVerifyOutputTiles / kGroupedVerifyWarps;
 
-template <int MAX_QUERY_TOKENS>
+template <int MAX_QUERY_TOKENS, int NUM_HEADS = kGroupedVerifyHeads>
 struct GroupedVerifyTraits {
   static_assert(MAX_QUERY_TOKENS == kGroupedVerifyQ8MaxQ ||
                     MAX_QUERY_TOKENS == kGroupedVerifyQ16MaxQ,
                 "grouped verifier supports q8 and q16 workspaces only");
-  static constexpr int kHeadsPerCta = kGroupedVerifyRows / MAX_QUERY_TOKENS;
-  static constexpr int kHeadGroups = kGroupedVerifyHeads / kHeadsPerCta;
+  static constexpr int kRows = kGroupedVerifyQ8MaxQ * NUM_HEADS;
+  static constexpr int kHeadsPerCta = kRows / MAX_QUERY_TOKENS;
+  static constexpr int kHeadGroups = NUM_HEADS / kHeadsPerCta;
   static constexpr int kSplits = kGroupedVerifyWorkspaceRows / MAX_QUERY_TOKENS;
-  static_assert(MAX_QUERY_TOKENS * kHeadsPerCta == kGroupedVerifyRows,
-                "grouped verifier CTA must retain 48 rows");
-  static_assert(kGroupedVerifyHeads % kHeadsPerCta == 0,
+  static constexpr int kQKWarps = (kRows / 16) * (kGroupedVerifyBlockN / 16);
+  static constexpr int kOutputTiles =
+      (kRows / 16) * (kGroupedVerifyHeadDim / 16);
+  static constexpr int kOutputTilesPerWarp = kOutputTiles / kGroupedVerifyWarps;
+  static_assert(MAX_QUERY_TOKENS * kHeadsPerCta == kRows,
+                "query tokens and heads must fill the grouped CTA");
+  static_assert(NUM_HEADS % kHeadsPerCta == 0,
                 "query heads must divide evenly across grouped CTAs");
   static_assert(kSplits * MAX_QUERY_TOKENS == kGroupedVerifyWorkspaceRows,
                 "q8 and q16 workspaces must have equal element counts");
+  static_assert(kOutputTiles % kGroupedVerifyWarps == 0,
+                "output tiles must divide evenly across warps");
 };
 
+template <int ROWS>
 struct alignas(256) GroupedVerifySmem {
   union {
     struct {
-      alignas(16) __half q[kGroupedVerifyRows * kGroupedVerifyQStride];
+      alignas(16) __half q[ROWS * kGroupedVerifyQStride];
       alignas(16) __half kv[kGroupedVerifyBlockN * kGroupedVerifyKVStride];
-      alignas(16) float scores[kGroupedVerifyRows * kGroupedVerifyScoreStride];
-      alignas(16) __half probs[kGroupedVerifyRows * kGroupedVerifyProbStride];
+      alignas(16) float scores[ROWS * kGroupedVerifyScoreStride];
+      alignas(16) __half probs[ROWS * kGroupedVerifyProbStride];
     } compute;
-    alignas(16) float output[kGroupedVerifyRows * kGroupedVerifyHeadDim];
+    alignas(16) float output[ROWS * kGroupedVerifyHeadDim];
   } storage;
-  alignas(16) float row_max[kGroupedVerifyRows];
-  alignas(16) float row_sum[kGroupedVerifyRows];
-  alignas(16) float row_scale[kGroupedVerifyRows];
+  alignas(16) float row_max[ROWS];
+  alignas(16) float row_sum[ROWS];
+  alignas(16) float row_scale[ROWS];
   alignas(16) int page_ids[kGroupedVerifyPageIdsCapacity];
   alignas(16) uint32_t sparse_token_masks[kGroupedVerifyBlockN / 4];
   float key_scales[kGroupedVerifyBlockN];
   float value_scales[kGroupedVerifyBlockN];
 };
-
-static_assert(sizeof(GroupedVerifySmem) <= 64 * 1024,
-              "packed grouped verifier must fit Volta's 64 KiB opt-in budget");
-static_assert(kGroupedVerifyOutputTiles % kGroupedVerifyWarps == 0,
-              "output tiles must divide evenly across warps");
 
 template <int MAX_QUERY_TOKENS, bool SINGLE_QUERY>
 __device__ __forceinline__ int grouped_verify_active_splits(
@@ -305,13 +302,13 @@ __device__ __forceinline__ int grouped_verify_active_splits(
   return total_kv <= kGroupedVerifyShortContextMaxTokens ? 1 : active_splits;
 }
 
-template <bool COMPENSATE = false>
+template <bool COMPENSATE, int QK_WARPS>
 __device__ __forceinline__ void grouped_verify_qk(
     const __half* __restrict__ shared_q, const __half* __restrict__ shared_k,
     float* __restrict__ shared_scores, const float qk_scale,
     const int active_m_tiles) {
   const int warp_id = threadIdx.x / kWarpSize;
-  if (warp_id >= kGroupedVerifyQKWarps) {
+  if (warp_id >= QK_WARPS) {
     return;
   }
 
@@ -398,14 +395,13 @@ __device__ __forceinline__ void grouped_verify_add_output_tile(
   }
 }
 
-template <bool SPARSE_PAGE4, bool ROW_SEQLENS = false>
+template <bool SPARSE_PAGE4, bool ROW_SEQLENS, int NUM_HEADS>
 __device__ __forceinline__ bool grouped_verify_key_visible(
     const uint32_t* __restrict__ sparse_tile_masks, const int token_idx,
     const int query_len, const int head_idx, const int kv_idx,
     const int valid_k_rows, const int lane_or_col, const int prefix_kv_len,
     const int* row_lengths = nullptr) {
-  const bool row_valid = token_idx < query_len &&
-                         head_idx < kGroupedVerifyHeads &&
+  const bool row_valid = token_idx < query_len && head_idx < NUM_HEADS &&
                          lane_or_col < valid_k_rows;
   if (!row_valid) {
     return false;
@@ -597,3 +593,30 @@ void launch_flash_attention_decode_xqa_split_reduce(
 }  // namespace
 
 #include "int8_page4.cuh"
+
+void launch_grouped_sparse_fp16_page4_h4(
+    const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+    at::Tensor& out, const at::Tensor& table, const at::Tensor& masks,
+    const at::Tensor& lengths, at::Tensor& lse, float softmax_scale) {
+  constexpr int kQueries = 8;
+  constexpr int kHeads = 4;
+  using Traits = GroupedVerifyTraits<kQueries, kHeads>;
+  constexpr size_t bytes = sizeof(GroupedVerifySmem<Traits::kRows>);
+  static_assert(bytes <= 64 * 1024);
+  auto kernel = int8_page4::flash_attention_grouped_verify_e5m2_partial_kernel<
+      kQueries, false, 4, false, false, false, int8_kv::KV_CACHE_DTYPE_FP16,
+      true, __half, false, false, false, kHeads>;
+  C10_CUDA_CHECK(cudaFuncSetAttribute(
+      kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+  const int groups = q.size(0) / kQueries;
+  kernel<<<dim3(1, 1, groups), kGroupedVerifyThreads, bytes,
+           at::cuda::getCurrentCUDAStream().stream()>>>(
+      reinterpret_cast<const __half*>(q.data_ptr()), k.data_ptr(), v.data_ptr(),
+      table.data_ptr<int>(), lengths.data_ptr<int>(),
+      reinterpret_cast<__half*>(out.data_ptr()), lse.data_ptr<float>(),
+      kQueries, table.size(1), 4, k.stride(0), k.stride(1), k.stride(2),
+      v.stride(0), v.stride(1), v.stride(2), softmax_scale, 1.0f,
+      masks.data_ptr<uint32_t>(), groups, nullptr, int8_kv::KVScaleView{}, true,
+      true);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}

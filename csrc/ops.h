@@ -829,6 +829,10 @@ void sm70_tp4_reduce_scatter_gemma_rms_norm_all_gather(
     fptr_t reg_output_buffer, int64_t reg_buffer_sz_bytes, double epsilon);
 void all_reduce_sum2(fptr_t _fa, torch::Tensor& inp_a, torch::Tensor& inp_b,
                      torch::Tensor& out);
+void sm70_push_allreduce_hc_combine_norm(
+    fptr_t _fa, torch::Tensor& inp_a, const std::optional<torch::Tensor>& inp_b,
+    torch::Tensor& residual, torch::Tensor& injection, torch::Tensor& weight,
+    double eps, torch::Tensor& hidden_out, torch::Tensor& norm_out);
 void sm70_qwen38_hc_down_allgather(fptr_t _fa, torch::Tensor& input,
                                    torch::Tensor& output);
 void sm70_qwen38_hc_batch(fptr_t _fa, torch::Tensor input,
@@ -978,6 +982,17 @@ void sm70_gdn_verify_out(torch::Tensor qkv, torch::Tensor a, torch::Tensor b,
                          std::optional<torch::Tensor> rmap,
                          std::optional<torch::Tensor> ckt,
                          std::optional<torch::Tensor> cks);
+
+void sm70_gdn_verify_gated_norm_out(
+    torch::Tensor qkv, torch::Tensor a, torch::Tensor b, torch::Tensor A_log,
+    torch::Tensor dt_bias, torch::Tensor state, torch::Tensor o,
+    torch::Tensor cu, torch::Tensor idx, std::optional<torch::Tensor> nacc,
+    int64_t H, int64_t HV, double scale, int64_t cfg,
+    std::optional<torch::Tensor> rbuf, std::optional<torch::Tensor> rn,
+    std::optional<torch::Tensor> ctr, int64_t tmax,
+    std::optional<torch::Tensor> rmap, std::optional<torch::Tensor> ckt,
+    std::optional<torch::Tensor> cks, torch::Tensor z, torch::Tensor norm_w,
+    double norm_eps);
 
 void sm70_hcx_out(torch::Tensor p0, std::optional<torch::Tensor> p1,
                   torch::Tensor res, torch::Tensor inj, torch::Tensor nw,

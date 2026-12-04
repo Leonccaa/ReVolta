@@ -152,6 +152,7 @@ def test_qwen4_exp_rejects_explicit_v1_override(
         False,
     )
     vllm_config = SimpleNamespace(
+        is_cpu_encoder_only=False,
         speculative_config=None,
         model_config=SimpleNamespace(
             architectures=["Qwen4ExpForCausalLM"],

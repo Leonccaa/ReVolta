@@ -43,7 +43,7 @@ The profile applies these defaults to the OpenAI-compatible server (`vllm serve`
 | `--max-num-batched-tokens` | `8192`, unless chunked prefill is disabled | Total token budget per scheduler step. |
 | `--long-prefill-token-threshold` | `4896`, capped at `--max-model-len` | Caps one long prefill when other requests may need the step. |
 | `--attention-backend` | `FLASH_ATTN_V100` | Selects the V100 FlashAttention backend for the target model. |
-| `gdn_state_replay` in `--speculative-config` | `true` for MTP with prefix caching, except by default on NVLink with async scheduling | Replays accepted GDN tokens instead of storing one state per draft position. |
+| `gdn_state_replay` in `--speculative-config` | `true` for MTP with prefix caching, except by default on NVLink and for Qwen4-35B-A3B, which use async scheduling | Replays accepted GDN tokens instead of storing one state per draft position. Replay needs synchronous scheduling; pass `--no-async-scheduling` to select it where the default is async. |
 | `num_speculative_tokens_per_batch_size` | A schedule for MTP with K=4 (also K=5 on fully connected NVLink TP4) with prefix caching, and for DFlash2 with K=7 | Chooses the number of drafts from the number of scheduled requests. The schedules are in [Default schedules](dynamic-speculative-decoding.md#default-schedules). |
 | `dflash2_lookup` and the `sm70_dflash2` verifier options | Native history lookup for single requests and the verifier fast paths, for the DFlash2 selector | See [What the profile sets](dflash2.md#what-the-profile-sets). |
 | `qsa_index_int8` in `--kernel-config` | `true` | Stores each 128-wide FP16 NVIDIA QSA compressed index key in 132 bytes: 128 signed codes and one FP32 scale. Set `false` to retain FP16 index pages. Does not change the raw key ring or main K/V. |
@@ -112,6 +112,12 @@ Since 0.2.1 (0.2.0 does not have this key and fails to start with it), for Flash
 
 Both setups got slower in prefill and in mixed batches, which is why the option stays off. NVLink was not measured.
 
+The experimental `VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE` switch defaults to `0`. Set it to `1` before loading Qwen4-35B-A3B on SM70 TP4 to fuse the routed block-FP8 expert stages for 4–16 decode rows.
+
+The experimental `VLLM_SM70_QWEN4_HC_ALLREDUCE_COMBINE` switch defaults to `0`. Set it to `1` before loading Qwen4-35B-A3B on SM70 TP4 to hand each attention and MLP block output to the next HyperConnection module unreduced; inside a captured CUDA graph with 1–16 rows, one kernel then performs the TP4 push all-reduce together with the HyperConnection combine and RMSNorm. Other shapes keep the separate all-reduce and combine.
+
+For Qwen4-35B-A3B with MTP or DFlash2 on SM70 TP4, the ReVolta profile turns on the routes that were measured together: in `--kernel-config`, `sm70_qsa_device_history`, `sm70_qsa_input_batch`, `sm70_hc_down_fixed_order` and, for NVFP4 weights, `sm70_skinny_moe`; in the environment, `VLLM_SM70_QWEN4_HC_ALLREDUCE_COMBINE=1` and `VLLM_SM70_QWEN38_GDN_NO_PACK=0`. MTP adds `VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH=1` and `VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING=qwen4_bpe_special`. With FP8 weights, both methods add `VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE=1` with `VLLM_SM70_FP8_MOE_LEGACY_SINGLE_TOKEN_COMPACT=0`. A value given explicitly always wins, and the startup profile line reports each one with its source.
+
 ## Launch options
 
 All options in this section are deployment scope.
@@ -170,7 +176,7 @@ Model Runner V2 cannot measure CUDA graph memory before it sizes the KV cache, s
 | MTP | Scalar E4M3 or FP16 | 700 MiB |
 | None | Any | 700 MiB |
 | DFlash2, AWQ | Planar | 1000 MiB (1150 MiB with a positive `--mixed-prefill-step-latency-ms`) |
-| DFlash2, NVFP4 | Planar | 1024 MiB |
+| DFlash2, NVFP4 or FP8 | Planar | 1024 MiB (FP8 takes the NVFP4 value; not measured with FP8) |
 | DFlash2 | Scalar E4M3 or FP16 | 1200 MiB |
 
 With DFlash2 the profile also turns off the single-request verifier tail graphs. An explicit `VLLM_V2_CUDAGRAPH_MEM_MIB` takes precedence.
@@ -362,7 +368,7 @@ The ReVolta profile (`vllm/revolta_profile.py`) sets these on SM70 + TP4 + FP16 
 | `VLLM_SM70_DFLASH2_TAIL_CUDAGRAPHS` | bool | `True` | `0` (DFlash2) | 0, 1 | configuration | 1Cat | Single-request DFlash2 verifier tail graphs. The profile sets 0 for DFlash2 so that their memory goes to the KV cache; with 1, also raise `VLLM_V2_CUDAGRAPH_MEM_MIB`. |
 | `VLLM_SM70_GDN_SKINNY_MPLAN` | bool | `False` | `1` (vllm serve) | 0, 1 | tuning | 0.2.0 | Faster GDN projection plans for some batch sizes; needs `VLLM_SM70_QWEN38_GDN_NO_PACK`. |
 | `VLLM_SM70_GREEDY_VERIFY` | bool | `False` | `1` | 0, 1 | experimental | 0.1.0 | Faster MTP verification when every request in the batch is greedy. |
-| `VLLM_SM70_MTP_GDN_NATIVE_VERIFY` | bool | `False` | `1` (AWQ MTP4 wide verifier) | 0, 1 | configuration | 0.2.0 | Native GDN verification for the [AWQ MTP4 wide verifier](#awq-mtp4-wide-verifier). Set 0 to disable. |
+| `VLLM_SM70_MTP_GDN_NATIVE_VERIFY` | bool | `False` | `1` (AWQ MTP4 wide verifier), `1` (Qwen4-35B-A3B with MTP or DFlash2) | 0, 1 | configuration | 0.2.0 | Native GDN verification for the [AWQ MTP4 wide verifier](#awq-mtp4-wide-verifier). Set 0 to disable. |
 | `VLLM_SM70_MTP_Q8_PREFILL_MMQ` | bool | `False` | `1` (NVFP4) | 0, 1 | configuration | 0.2.0 | Grouped kernel for large MTP draft prefill batches (above 64 rows). It uses more temporary GPU memory and can change rounding. Set 0 for the smaller per-row kernel. |
 | `VLLM_SM70_NVFP4_MOE_GROUPED_DECODE` | bool | `False` | `0` (NVFP4) | 0, 1 | experimental | 1Cat | Alternative NVFP4 MoE decode kernel; needs `VLLM_SM70_NVFP4_QWEN38_MOE_RAW_SCALE=0`. The profile keeps it off because its quality is not validated. |
 | `VLLM_SM70_NVFP4_MOE_GROUPED_PREFILL` | bool | `True` | `1` (NVFP4) | 0, 1 | configuration | 1Cat | One grouped call for all routed experts in NVFP4 prefill. |
@@ -378,18 +384,19 @@ The ReVolta profile (`vllm/revolta_profile.py`) sets these on SM70 + TP4 + FP16 
 | `VLLM_SM70_QSA_GROUPED_LPT` | bool | `False` | `1` (vllm serve) | 0, 1 | tuning | 0.2.0 | Starts the longest QSA work first, which shortens uneven decode batches. |
 | `VLLM_SM70_QSA_REQUEST_SEGMENTS` | bool | `False` | `1` | 0, 1 | experimental | 0.2.0 | Reads the QSA keys once per request in multi-request decode. |
 | `VLLM_SM70_QSA_SHARED_KEY` | bool | `False` | `1` | 0, 1 | experimental | 0.1.0 | Faster QSA indexer for the 2–8 verification queries of one request. |
-| `VLLM_SM70_QWEN38_GDN_NO_PACK` | bool | `False` | `1` | 0, 1 | experimental | 0.1.0 | Skips a packed copy of the GDN weights (about 0.7 GiB per GPU), which frees memory for the KV cache. |
+| `VLLM_SM70_QWEN38_GDN_NO_PACK` | bool | `False` | `1`, `0` (Qwen4-35B-A3B with MTP or DFlash2) | 0, 1 | experimental | 0.1.0 | Skips a packed copy of the GDN weights (about 0.7 GiB per GPU), which frees memory for the KV cache. |
 | `VLLM_SM70_QWEN38_HYBRID_PLE` | bool | `False` | `0` | 0, 1 | configuration | 1Cat | Per-rank pinned PLE shards for decode. The profile sets 0 (one shared PLE placement). |
 | `VLLM_SM70_QWEN38_NATIVE_ROUTER_TOPK` | bool | `False` | `1` (AWQ MTP4 wide verifier) | 0, 1 | experimental | 0.1.0 | Native MoE router for 17–64 rows in the [AWQ MTP4 wide verifier](#awq-mtp4-wide-verifier). Set 0 to disable. |
 | `VLLM_SM70_QWEN38_WIDE_M` | bool | `False` | `1` | 0, 1 | experimental | 0.1.0 | Extends the fast Qwen3.8 decode and verify kernels from 4 to 8 requests. |
 | `VLLM_SM70_SKIP_REJECTED_BATCH_PACKS` | bool | `False` | `1` | 0, 1 | experimental | 0.1.0 | Skips weight packs that are never used, about 199 MiB per GPU. |
 | `VLLM_USE_AOT_COMPILE` | bool | `False` | `0` | 0, 1 | configuration | 1Cat | Ahead-of-time compile reuse. The profile sets 0. |
-| `VLLM_V2_CUDAGRAPH_MEM_MIB` | float | `0.0` | `700` (AWQ), `700` (NVFP4), `1200` (DFlash2), `1000` (AWQ+DFlash2, planar KV), `1150` (AWQ+DFlash2, planar KV, positive mixed-prefill target), `1024` (NVFP4+DFlash2, planar KV), `600` (fixed MTP, planar KV), `705` (dynamic MTP, planar KV), `800` (dynamic MTP with 5+ drafts, planar KV) | MiB | configuration | 1Cat | CUDA graph memory reserved per GPU before the KV cache is sized. The profile picks the value by method, checkpoint and KV format; see [CUDA graph reserve](#cuda-graph-reserve). Raise it if the startup log warns that the graphs took more than the reserve. |
+| `VLLM_V2_CUDAGRAPH_MEM_MIB` | float | `0.0` | `700` (AWQ), `700` (NVFP4), `1200` (DFlash2), `1000` (AWQ+DFlash2, planar KV), `1150` (AWQ+DFlash2, planar KV, positive mixed-prefill target), `1024` (NVFP4/FP8+DFlash2, planar KV), `600` (fixed MTP, planar KV), `705` (dynamic MTP, planar KV), `800` (dynamic MTP with 5+ drafts, planar KV) | MiB | configuration | 1Cat | CUDA graph memory reserved per GPU before the KV cache is sized. The profile picks the value by method, checkpoint and KV format; see [CUDA graph reserve](#cuda-graph-reserve). Raise it if the startup log warns that the graphs took more than the reserve. |
 
 ### Experimental switches (off by default)
 
 | Name | Type | Default | Range | Category | Since | Effect and trade-off |
 |---|---|---|---|---|---|---|
+| `VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH` | bool | `False` | 0, 1 | experimental | 0.2.2 | Replays all MTP draft decode steps of a full-width round (three or more drafts) as one CUDA graph. Adds one graph per draft decode size to the pool. |
 | `VLLM_SM70_NVFP4_RAW_GROUPED_NARROW_V154` | bool | `False` | 0, 1 | experimental | 0.2.0 | Opt-in NVFP4 MoE decode kernel for 3–5 rows. Needs raw grouped decode, Model Runner V2 and equal gate/up global scales. |
 
 ### Anonymous usage statistics

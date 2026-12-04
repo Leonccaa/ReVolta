@@ -29,6 +29,13 @@ at::Tensor flash_attention_decode_paged(
     const int window_size_right, const std::optional<at::Tensor>& anchor_lens,
     const int64_t anchored_window);
 
+at::Tensor flash_attention_dflash_draft_gqa4_decode(
+    const at::Tensor& q, const at::Tensor& k_cache, const at::Tensor& v_cache,
+    at::Tensor& out, const at::Tensor& block_table, const at::Tensor& seq_lens,
+    at::Tensor& tmp_out, at::Tensor& max_logits, at::Tensor& exp_sums,
+    const double softmax_scale, const int64_t window_size_left,
+    const int64_t num_partitions);
+
 at::Tensor flash_attention_decode_paged_xqa(
     const at::Tensor& q, const at::Tensor& k_cache, const at::Tensor& v_cache,
     std::optional<at::Tensor>& out_, const at::Tensor& block_table,
@@ -80,6 +87,11 @@ at::Tensor flash_attention_grouped_sparse_page4(
     const at::Tensor& token_masks, const at::Tensor& seq_lens, at::Tensor& lse,
     const float softmax_scale, const std::string& kv_cache_dtype,
     const float k_scale, const float v_scale);
+
+void launch_grouped_sparse_fp16_page4_h4(
+    const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+    at::Tensor& out, const at::Tensor& table, const at::Tensor& masks,
+    const at::Tensor& lengths, at::Tensor& lse, float softmax_scale);
 
 at::Tensor flash_attention_grouped_sparse_page4_plan(
     const at::Tensor& logical_indices, const at::Tensor& block_table,

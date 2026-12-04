@@ -243,6 +243,214 @@ def test_every_default_has_profile_provenance(profile, name, value):
     assert row == {"value": value, "source": "profile"}
 
 
+def _qwen4_35b(quantization="compressed-tensors"):
+    config = model(quantization)
+    text = config.hf_text_config
+    text.hidden_size = 2048
+    text.linear_num_key_heads, text.linear_num_value_heads = 16, 32
+    text.linear_key_head_dim = text.linear_value_head_dim = 128
+    return config
+
+
+@pytest.mark.parametrize(
+    ("config", "method", "expected"),
+    [
+        (_qwen4_35b, "mtp", "1"),
+        (_qwen4_35b, "dflash", "1"),
+        (_qwen4_35b, None, None),
+        (model, "mtp", None),
+        (model, "dflash", None),
+    ],
+)
+def test_qwen4_35b_spec_uses_the_native_gdn_verifier(profile, config, method, expected):
+    name = "VLLM_SM70_MTP_GDN_NATIVE_VERIFY"
+    assert profile.apply_revolta_profile(
+        config(), 4, is_sm70=True, speculative_method=method
+    )
+    assert os.environ.get(name) == expected
+
+
+@pytest.mark.parametrize(
+    ("config", "mode", "expected"),
+    [
+        (_qwen4_35b, "pex_p2p", True),
+        (_qwen4_35b, "nvlink", True),
+        (model, "pex_p2p", False),
+        (model, "nvlink", True),
+    ],
+)
+def test_mtp_defaults_to_async_scheduling(profile, monkeypatch, config, mode, expected):
+    monkeypatch.delenv("VLLM_SM70_INTERCONNECT", raising=False)
+    assert profile.mtp_defaults_to_async_scheduling(config(), mode) is expected
+
+
+@pytest.mark.parametrize(
+    ("config", "mode", "expected"),
+    [
+        (lambda: _qwen4_35b("fp8"), "nvlink", True),
+        (lambda: _qwen4_35b("fp8"), "pex_p2p", False),
+        (lambda: model("fp8"), "nvlink", False),
+        (lambda: _qwen4_35b("compressed-tensors"), "nvlink", False),
+    ],
+)
+def test_qwen4_35b_fp8_takes_the_nvlink_profile(
+    profile, monkeypatch, config, mode, expected
+):
+    monkeypatch.delenv("VLLM_SM70_INTERCONNECT", raising=False)
+    assert profile.is_nvlink_auto_profile(config(), mode) is expected
+    assert profile.apply_revolta_profile(
+        config(), 4, is_sm70=True, interconnect_mode=mode, speculative_method="mtp"
+    )
+    assert (os.environ.get("VLLM_SM70_NVLINK_HC") == "1") is expected
+
+
+def test_qwen4_35b_native_gdn_verifier_override_survives(profile, monkeypatch):
+    name = "VLLM_SM70_MTP_GDN_NATIVE_VERIFY"
+    monkeypatch.setenv(name, "0")
+    assert profile.apply_revolta_profile(
+        _qwen4_35b(), 4, is_sm70=True, speculative_method="mtp"
+    )
+    assert os.environ[name] == "0"
+
+
+@pytest.mark.parametrize(
+    ("config", "method", "expected"),
+    [
+        (_qwen4_35b, "mtp", "1"),
+        (_qwen4_35b, "dflash", "1"),
+        (_qwen4_35b, None, None),
+        (model, "mtp", None),
+        (model, "dflash", None),
+    ],
+)
+def test_qwen4_35b_spec_prefers_replicated_batch_hc(profile, config, method, expected):
+    name = "VLLM_SM70_QWEN38_HC_PREFER_REPLICATED"
+    assert profile.apply_revolta_profile(
+        config(), 4, is_sm70=True, speculative_method=method
+    )
+    assert os.environ.get(name) == expected
+    for name, value in profile.QWEN4_35B_SPEC_DEFAULTS.items():
+        other = profile.COMMON_DEFAULTS.get(name)
+        assert os.environ.get(name) == (value if expected else other)
+
+
+def test_qwen4_35b_replicated_batch_hc_override_survives(profile, monkeypatch):
+    name = "VLLM_SM70_QWEN38_HC_PREFER_REPLICATED"
+    monkeypatch.setenv(name, "0")
+    assert profile.apply_revolta_profile(
+        _qwen4_35b(), 4, is_sm70=True, speculative_method="dflash"
+    )
+    assert os.environ[name] == "0"
+
+
+@pytest.mark.parametrize(
+    ("config", "method", "expected"),
+    [
+        (_qwen4_35b, "mtp", True),
+        (_qwen4_35b, "dflash", False),
+        (_qwen4_35b, None, False),
+        (model, "mtp", False),
+    ],
+)
+def test_qwen4_35b_mtp_decode_route_defaults(profile, config, method, expected):
+    assert profile.apply_revolta_profile(
+        config(), 4, is_sm70=True, speculative_method=method
+    )
+    for name, value in profile.QWEN4_35B_MTP_DEFAULTS.items():
+        other = profile.COMMON_DEFAULTS.get(name)
+        assert os.environ.get(name) == (value if expected else other)
+    assert "VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE" not in os.environ
+
+
+@pytest.mark.parametrize("method", ["mtp", "dflash"])
+def test_qwen4_35b_spec_fp8_uses_the_block_level_expert_decode(profile, method):
+    assert profile.apply_revolta_profile(
+        _qwen4_35b("fp8"), 4, is_sm70=True, speculative_method=method
+    )
+    for name, value in profile.QWEN4_35B_SPEC_FP8_DEFAULTS.items():
+        assert os.environ[name] == value
+
+
+def test_qwen4_35b_spec_nvfp4_takes_the_skinny_experts(profile):
+    from vllm.config.kernel import KernelConfig
+
+    def resolve(method):
+        config = SimpleNamespace(
+            kernel_config=KernelConfig(),
+            model_config=_qwen4_35b("modelopt_fp4"),
+            speculative_config=SimpleNamespace(method=method),
+        )
+        row = profile.apply_revolta_skinny_moe_profile(config, enabled=True)
+        return row, config.kernel_config.sm70_skinny_moe
+
+    assert resolve("mtp") == ({"value": True, "source": "profile"}, True)
+    assert resolve("dflash") == ({"value": True, "source": "profile"}, True)
+    assert resolve(None) == ({"value": False, "source": "profile"}, False)
+
+    config = SimpleNamespace(
+        kernel_config=KernelConfig(),
+        model_config=_qwen4_35b("modelopt_fp4"),
+        speculative_config=SimpleNamespace(method="mtp"),
+    )
+    first = profile.apply_revolta_skinny_moe_profile(config, enabled=True)
+    # A second resolution of the same config still reports the profile.
+    assert profile.apply_revolta_skinny_moe_profile(config, enabled=True) == first
+
+
+def test_qwen4_35b_defaults_are_audited_for_that_model_only(profile):
+    assert profile.apply_revolta_profile(
+        _qwen4_35b("modelopt_fp4"), 4, is_sm70=True, speculative_method="mtp"
+    )
+    names = (
+        "VLLM_SM70_QWEN4_HC_ALLREDUCE_COMBINE",
+        "VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING",
+        "VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE",
+    )
+    rows = json.loads(profile.profile_audit(enabled=True, model_config=_qwen4_35b()))
+    for name in names[:2]:
+        assert rows["values"][name]["source"] == "profile"
+    assert rows["values"][names[2]]["source"] == "upstream_default"
+    other = json.loads(profile.profile_audit(enabled=True, model_config=model()))
+    assert not set(names) & set(other["values"])
+
+
+def test_qwen4_35b_mtp_decode_route_override_survives(profile, monkeypatch):
+    name = "VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING"
+    monkeypatch.setenv(name, "")
+    assert profile.apply_revolta_profile(
+        _qwen4_35b(), 4, is_sm70=True, speculative_method="mtp"
+    )
+    assert os.environ[name] == ""
+
+
+def test_qwen4_35b_spec_kernel_defaults_keep_explicit_values():
+    from vllm import revolta_profile
+    from vllm.config.kernel import KernelConfig
+
+    def config(method, **kernel):
+        return SimpleNamespace(
+            kernel_config=KernelConfig(**kernel),
+            model_config=_qwen4_35b(),
+            speculative_config=SimpleNamespace(method=method),
+        )
+
+    assert not revolta_profile.has_qwen4_35b_spec_profile(config(None))
+    assert revolta_profile.has_qwen4_35b_spec_profile(config("dflash"))
+    resolved = config("mtp", sm70_qsa_input_batch=False)
+    assert revolta_profile.has_qwen4_35b_spec_profile(resolved)
+    values = revolta_profile.apply_revolta_qwen4_35b_spec_kernel_profile(resolved)
+    kernel = resolved.kernel_config
+    assert kernel.sm70_qsa_device_history and kernel.sm70_hc_down_fixed_order
+    assert not kernel.sm70_mtp_bounded_target_head
+    assert not kernel.sm70_qsa_input_batch
+    assert values["sm70_qsa_input_batch"] == {"value": False, "source": "explicit"}
+    assert values["sm70_qsa_device_history"] == {"value": True, "source": "profile"}
+    # A second resolution of the same config keeps both sources.
+    assert revolta_profile.apply_revolta_qwen4_35b_spec_kernel_profile(resolved) == (
+        values
+    )
+
+
 @pytest.mark.parametrize("tp", [1, 2, 8])
 def test_other_tp_does_not_mutate_environment(profile, tp):
     assert not profile.apply_revolta_profile(model(), tp, is_sm70=True)
@@ -652,6 +860,7 @@ def hybrid_serving_args(
     indexer_budget=2048,
     dflash_selector=True,
     shorthand=False,
+    target_text=None,
 ):
     from transformers import Qwen3Config
 
@@ -728,6 +937,7 @@ def hybrid_serving_args(
     target.quantization = "awq"
     target.hf_text_config.update(vars(model().hf_text_config))
     target.hf_text_config.indexer_budget = indexer_budget
+    target.hf_text_config.update(target_text or {})
     target.hf_config.quantization_config = model().hf_config.quantization_config
     monkeypatch.setattr(args, "create_model_config", lambda: target)
 
@@ -861,6 +1071,29 @@ def test_engineargs_revolta_hybrid_serving_defaults(
         else None,
         scheduler.long_prefill_token_threshold,
     ) == expected
+
+
+@pytest.mark.skip_global_cleanup
+def test_engineargs_qwen4_35b_dflash_schedule(profile, monkeypatch, tmp_path):
+    from vllm.engine import arg_utils
+
+    qwen4 = {
+        "hidden_size": 2048,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+    }
+    args, context = hybrid_serving_args(
+        profile, monkeypatch, tmp_path, "dflash", [], {}, target_text=qwen4
+    )
+    monkeypatch.setattr(arg_utils, "VllmConfig", SimpleNamespace)
+    config = args.create_engine_config(usage_context=context)
+    spec = config.speculative_config
+    assert spec.num_speculative_tokens_per_batch_size == [
+        (1, 1, 7),
+        (2, 16, 3),
+    ]
 
 
 @pytest.mark.skip_global_cleanup
@@ -1679,7 +1912,8 @@ def test_engineargs_nvlink_profile(
         assert "sm70_qsa_paged_fp16_h12" not in audit["config_values"]
     elif case in ("pcie", "denied"):
         assert audit["config_values"] == {
-            "sm70_qsa_paged_int8_h12": {"value": False, "source": "upstream_default"}
+            "sm70_qsa_paged_int8_h12": {"value": False, "source": "upstream_default"},
+            "sm70_skinny_moe": {"value": True, "source": "upstream_default"},
         }
 
 
@@ -1737,6 +1971,44 @@ def test_engineargs_int8_qsa_reader_profile(
     values = audit.call_args.kwargs["config_values"]
     assert values[name] == {"value": expected, "source": source}
     assert ("enable_hc_sp" in values) is (mode == "nvlink")
+
+
+@pytest.mark.parametrize(
+    ("quantization", "enabled", "explicit", "backend", "expected"),
+    [
+        ("modelopt_fp4", True, None, "auto", {"value": False, "source": "profile"}),
+        ("modelopt_fp4", True, True, "auto", {"value": True, "source": "explicit"}),
+        (
+            "modelopt_fp4",
+            False,
+            None,
+            "auto",
+            {"value": True, "source": "upstream_default"},
+        ),
+        ("awq", True, None, "auto", {"value": True, "source": "upstream_default"}),
+        # Selecting the skinny backend by name must not be undone by the profile.
+        (
+            "modelopt_fp4",
+            True,
+            None,
+            "sm70_skinny",
+            {"value": True, "source": "upstream_default"},
+        ),
+    ],
+)
+def test_nvfp4_profile_keeps_turbomind_experts(
+    profile, quantization, enabled, explicit, backend, expected
+):
+    from vllm.config.kernel import KernelConfig
+
+    config = SimpleNamespace(
+        kernel_config=KernelConfig(sm70_skinny_moe=explicit, moe_backend=backend),
+        model_config=model(quantization),
+        speculative_config=None,
+    )
+    assert profile.apply_revolta_skinny_moe_profile(config, enabled=enabled) == expected
+    # Only False turns the skinny kernels off; unset keeps the upstream default.
+    assert (config.kernel_config.sm70_skinny_moe is not False) is expected["value"]
 
 
 def test_audit_logs_disabled_profile(profile):
@@ -1801,6 +2073,24 @@ def test_graph_reserve_follows_the_kv_dtype(
         kv_cache_dtype=kv,
     )
     assert os.environ[GRAPH_RESERVE] == expected
+
+
+@pytest.mark.parametrize(
+    ("method", "kv", "reserve", "tail"),
+    [
+        ("dflash", None, "1200", "0"),
+        ("dflash", "float16", "1200", "0"),
+        ("dflash", "int8", "1024", "0"),
+        ("mtp", "int8", None, None),
+        (None, None, None, None),
+    ],
+)
+def test_fp8_dflash_takes_the_nvfp4_graph_defaults(profile, method, kv, reserve, tail):
+    assert profile.apply_revolta_profile(
+        model("fp8"), 4, is_sm70=True, speculative_method=method, kv_cache_dtype=kv
+    )
+    assert os.environ.get(GRAPH_RESERVE) == reserve
+    assert os.environ.get(TAIL_GRAPHS) == tail
 
 
 def test_resolved_kv_dtype_refines_the_reserve(profile):

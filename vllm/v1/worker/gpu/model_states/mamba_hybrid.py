@@ -812,6 +812,8 @@ class MambaHybridModelState(DefaultModelState):
         forward_context = self.vllm_config.compilation_config.static_forward_context
         layers: list[GDNSpecReplayLayer] = []
         launch: tuple[int, int] | None = None
+        # Layers of one KV cache group share a metadata object; slice it once.
+        views: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
             for layer_name in group.layer_names:
                 layer = forward_context.get(layer_name)
@@ -836,12 +838,15 @@ class MambaHybridModelState(DefaultModelState):
                     )
                 assert launch is None or launch == layer_launch
                 launch = layer_launch
-                assert metadata.spec_state_indices_tensor is not None
-                assert metadata.spec_query_start_loc is not None
-                base_state_ids = metadata.spec_state_indices_tensor[
-                    : layer_launch[0], 0
-                ]
-                cu_seqlens = metadata.spec_query_start_loc[: layer_launch[0] + 1]
+                view = views.get(id(metadata))
+                if view is None:
+                    assert metadata.spec_state_indices_tensor is not None
+                    assert metadata.spec_query_start_loc is not None
+                    view = views[id(metadata)] = (
+                        metadata.spec_state_indices_tensor[: layer_launch[0], 0],
+                        metadata.spec_query_start_loc[: layer_launch[0] + 1],
+                    )
+                base_state_ids, cu_seqlens = view
                 layers.append(
                     GDNSpecReplayLayer(
                         layer=layer,

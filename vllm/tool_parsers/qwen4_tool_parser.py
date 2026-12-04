@@ -5,16 +5,15 @@ from collections.abc import Sequence
 import regex as re
 
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
-from vllm.entrypoints.openai.engine.protocol import (
-    DeltaMessage,
-    ExtractedToolCallInformation,
-)
+from vllm.entrypoints.openai.engine.protocol import ExtractedToolCallInformation
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+from vllm.reasoning.qwen3_reasoning_parser import _json_constrained
 from vllm.reasoning.qwen4_reasoning_parser import adjust_qwen4_detokenization
 from vllm.tokenizers import TokenizerLike
 from vllm.tokenizers.detokenizer_utils import decode_spaced_prefix
 from vllm.tool_parsers.abstract_tool_parser import Tool
 from vllm.tool_parsers.qwen3coder_tool_parser import Qwen3CoderToolParser
+from vllm.tool_parsers.qwen_xml_tool_grammar import has_qwen_xml_tool_json_union
 
 _TOOL_BOUNDARY = re.compile(r"</?tool_call>")
 
@@ -27,31 +26,9 @@ class Qwen4ToolParser(Qwen3CoderToolParser):
         super().__init__(tokenizer, tools)
         # Text offsets of the delimiters that are real control tokens. Output
         # already streamed never changes, so each one is located only once.
+        # A parser instance serves one response.
         self._boundaries: dict[int, str] = {}
         self._boundary_ids_seen = 0
-
-    def extract_tool_calls_streaming(
-        self,
-        previous_text: str,
-        current_text: str,
-        delta_text: str,
-        previous_token_ids: Sequence[int],
-        current_token_ids: Sequence[int],
-        delta_token_ids: Sequence[int],
-        request: ChatCompletionRequest,
-    ) -> DeltaMessage | None:
-        if not previous_token_ids:
-            self._boundaries = {}
-            self._boundary_ids_seen = 0
-        return super().extract_tool_calls_streaming(
-            previous_text,
-            current_text,
-            delta_text,
-            previous_token_ids,
-            current_token_ids,
-            delta_token_ids,
-            request,
-        )
 
     def extract_tool_calls_with_token_ids(
         self,
@@ -59,10 +36,24 @@ class Qwen4ToolParser(Qwen3CoderToolParser):
         token_ids: Sequence[int],
         request: ChatCompletionRequest,
     ) -> ExtractedToolCallInformation:
-        self._boundaries = {}
-        self._boundary_ids_seen = 0
+        # A JSON string can contain even real tool delimiter tokens. In the
+        # union, only the XML branch starts its body with the tool opener.
+        if (
+            request.tool_choice == "auto"
+            and not getattr(request, "use_beam_search", False)
+            and (
+                _json_constrained(request)
+                or (
+                    has_qwen_xml_tool_json_union(request)
+                    and not model_output.lstrip().startswith(self.tool_call_start_token)
+                )
+            )
+        ):
+            return ExtractedToolCallInformation(
+                tools_called=False, tool_calls=[], content=model_output
+            )
         literal_masked = self._mask_literal_boundaries(model_output, token_ids, request)
-        if self._boundary_ids_seen != len(token_ids) or any(
+        if any(
             model_output[offset : offset + len(marker)] != marker
             for offset, marker in self._boundaries.items()
         ):

@@ -94,6 +94,49 @@ def test_fused_topk_admits_int8_pages(monkeypatch):
     assert calls == ["native"]
 
 
+@pytest.mark.parametrize("fuse_expand", [False, True])
+def test_short_history_scorer_requires_compact_expansion(monkeypatch, fuse_expand):
+    calls = []
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+    monkeypatch.setattr(qsa.current_platform, "is_device_capability", lambda _: True)
+    monkeypatch.setattr(qsa_shared_key, "load_operator", lambda: True)
+    monkeypatch.setattr(qsa, "_SM70_QSA_TOPK_LIBRARY", None)
+    monkeypatch.setattr(qsa.envs, "VLLM_SM70_QSA_COMPACT_TOPK", True)
+    monkeypatch.setattr(
+        torch.ops,
+        "vllm_sm70_qsa_indexer",
+        SimpleNamespace(
+            run_batch=lambda *_: calls.append("score"),
+            run_batch_for_topk=lambda *_: calls.append("score_for_topk"),
+            run_compact_topk_expand=lambda *_: calls.append("topk_expand"),
+        ),
+    )
+    monkeypatch.setattr(
+        qsa.ops, "qsa_lexicographic_topk_v154", lambda *_: calls.append("topk")
+    )
+    monkeypatch.setattr(
+        qsa, "expand_qsa_block_indices_cuda", lambda *_: calls.append("expand")
+    )
+    qsa.qsa_select_paged_tokens(
+        torch.empty(4, 4, 128, dtype=torch.float16),
+        torch.empty(64, 32, 1, 132, dtype=torch.int8),
+        torch.arange(64, dtype=torch.int32)[None],
+        torch.zeros(4, dtype=torch.int32),
+        torch.arange(4),
+        torch.tensor([4], dtype=torch.int32),
+        2048,
+        4,
+        shared_key_scoring=True,
+        fuse_topk_expand=fuse_expand,
+    )
+    expected = (
+        ["score_for_topk", "topk_expand"]
+        if fuse_expand
+        else ["score", "topk", "expand"]
+    )
+    assert calls == expected
+
+
 @pytest.mark.parametrize(
     "rows,enabled,overlay,expected",
     [
@@ -272,3 +315,85 @@ def test_compact_topk_matches_legacy_order_in_graph(rows, width):
         graph.replay()
         old(logits, length, control, 512, rows in (5, 10))
         assert torch.equal(candidate, control)
+
+
+def _admit_native(monkeypatch, calls):
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+    monkeypatch.setattr(qsa.current_platform, "is_device_capability", lambda _: True)
+    monkeypatch.setattr(qsa_shared_key, "load_operator", lambda: True)
+    monkeypatch.setattr(qsa, "_SM70_QSA_TOPK_LIBRARY", None)
+    monkeypatch.setattr(qsa.envs, "VLLM_SM70_QSA_COMPACT_TOPK", True)
+    monkeypatch.setattr(
+        torch.ops,
+        "vllm_sm70_qsa_indexer",
+        SimpleNamespace(
+            run_batch=lambda *_: calls.append("score"),
+            run_batch_for_topk=lambda *_: calls.append("score_for_topk"),
+            run_compact_topk_expand=lambda *_: calls.append("topk_expand"),
+        ),
+        raising=False,
+    )
+
+
+def _rows(nreq, rows):
+    return (
+        torch.empty(rows, 4, 128, dtype=torch.float16),
+        torch.empty(nreq * 64, 32, 1, 132, dtype=torch.int8),
+        torch.arange(nreq * 64, dtype=torch.int32).view(nreq, 64),
+        torch.arange(rows, dtype=torch.int32) * nreq // rows,
+        torch.arange(rows) + 100,
+        torch.full((nreq,), 200, dtype=torch.int32),
+    )
+
+
+@pytest.mark.parametrize(
+    "nreq,rows", [(9, 9), (16, 16), (16, 17), (16, 24), (16, 32), (16, 48), (16, 64)]
+)
+def test_shared_key_admits_multi_request_batches_to_64_rows(monkeypatch, nreq, rows):
+    calls: list[str] = []
+    _admit_native(monkeypatch, calls)
+    x = _rows(nreq, rows)
+    assert qsa_shared_key.shared_key_reason(*x) is None
+    qsa.qsa_mqa_paged(*x, 4, shared_key_scoring=True)
+    assert calls == ["score"]
+
+
+@pytest.mark.parametrize(
+    "nreq,rows,reason",
+    [
+        (16, 65, "requires_M2_64_H4_D128"),
+        (8, 8, "multiple_requests"),
+        (2, 2, "multiple_requests"),
+        (1, 9, "single_request_M9_64"),
+        (1, 1, "requires_M2_64_H4_D128"),
+    ],
+)
+def test_shared_key_keeps_other_shapes(monkeypatch, nreq, rows, reason):
+    _admit_native(monkeypatch, [])
+    assert qsa_shared_key.shared_key_reason(*_rows(nreq, rows)) == reason
+
+
+@pytest.mark.parametrize("nreq,rows", [(9, 9), (16, 16), (16, 17), (16, 24), (16, 31)])
+@pytest.mark.parametrize("fuse_expand", [False, True])
+def test_one_row_per_request_selects_with_native_scorer(
+    monkeypatch, nreq, rows, fuse_expand
+):
+    calls: list[str] = []
+    _admit_native(monkeypatch, calls)
+    monkeypatch.setattr(
+        qsa.ops, "qsa_lexicographic_topk_v154", lambda *_: calls.append("topk")
+    )
+    monkeypatch.setattr(
+        qsa, "expand_qsa_block_indices_cuda", lambda *_: calls.append("expand")
+    )
+    x = _rows(nreq, rows)
+    assert qsa.request_segments_unsupported(*x) == "one_row_per_request"
+    qsa.qsa_select_paged_tokens(
+        *x, 2048, 4, shared_key_scoring=True, fuse_topk_expand=fuse_expand
+    )
+    expected = (
+        ["score_for_topk", "topk_expand"]
+        if fuse_expand
+        else ["score", "topk", "expand"]
+    )
+    assert calls == expected

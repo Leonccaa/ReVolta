@@ -3124,6 +3124,26 @@ def all_reduce_sum2(
     _custom_ar_op("all_reduce_sum2")(fa, inp_a, inp_b, out)
 
 
+def supports_sm70_push_allreduce_hc_combine_norm() -> bool:
+    return hasattr(_custom_ar_owner_namespace(), "sm70_push_allreduce_hc_combine_norm")
+
+
+def sm70_push_allreduce_hc_combine_norm(
+    fa: int,
+    inp_a: torch.Tensor,
+    inp_b: torch.Tensor | None,
+    residual: torch.Tensor,
+    injection: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    hidden_out: torch.Tensor,
+    norm_out: torch.Tensor,
+) -> None:
+    _custom_ar_owner_namespace().sm70_push_allreduce_hc_combine_norm(
+        fa, inp_a, inp_b, residual, injection, weight, eps, hidden_out, norm_out
+    )
+
+
 def supports_sm70_qwen38_hc_batch() -> bool:
     return hasattr(_custom_ar_owner_namespace(), "sm70_qwen38_hc_batch")
 
@@ -4871,6 +4891,76 @@ def sm70_gdn_verify_out(
     )
 
 
+def sm70_gdn_prefill_sigmoid_norm(
+    x: torch.Tensor,
+    z: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    num_tokens: int,
+) -> torch.Tensor:
+    """Apply the SM70 D=128 sigmoid gate to the local prefill heads."""
+    heads = x.view(num_tokens, -1, 128)
+    out = torch.empty_like(x)
+    torch.ops.vllm_sm70_fn_prefill.gdn_rmsnorm_gated_d128_sigmoid(
+        out, heads, z.view_as(heads), weight, eps
+    )
+    return out
+
+
+def sm70_gdn_verify_gated_norm_out(
+    qkv: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    state: torch.Tensor,
+    o: torch.Tensor,
+    cu: torch.Tensor,
+    idx: torch.Tensor,
+    nacc: torch.Tensor | None,
+    H: int,
+    HV: int,
+    scale: float,
+    cfg: int,
+    rbuf: torch.Tensor | None,
+    rn: torch.Tensor | None,
+    ctr: torch.Tensor | None,
+    tmax: int,
+    rmap: torch.Tensor | None,
+    ckt: torch.Tensor | None,
+    cks: torch.Tensor | None,
+    z: torch.Tensor,
+    norm_w: torch.Tensor,
+    norm_eps: float,
+) -> None:
+    torch.ops._C.sm70_gdn_verify_gated_norm_out(
+        qkv,
+        a,
+        b,
+        A_log,
+        dt_bias,
+        state,
+        o,
+        cu,
+        idx,
+        nacc,
+        H,
+        HV,
+        scale,
+        cfg,
+        rbuf,
+        rn,
+        ctr,
+        tmax,
+        rmap,
+        ckt,
+        cks,
+        z,
+        norm_w,
+        norm_eps,
+    )
+
+
 def sm70_hc_ll_add_all_gather_fc_out(
     out: torch.Tensor,
     el: torch.Tensor,
@@ -5623,3 +5713,102 @@ def sm70_router_top10_batch(
 
     import_module("vllm._sm70_router_C")
     torch.ops.vllm_sm70_router.top10_batch(weights, ids, source, logits)
+
+
+def _skinny_out_fake(*args, **kwargs) -> None:
+    return None
+
+
+if hasattr(torch.ops._C, "skinny_moe_qpn_w13_silu_sm70"):
+    register_fake("_C::skinny_moe_qpn_w13_silu_sm70")(_skinny_out_fake)
+
+if hasattr(torch.ops._C, "skinny_moe_qpn_w2_reduce_shared_sm70"):
+    register_fake("_C::skinny_moe_qpn_w2_reduce_shared_sm70")(_skinny_out_fake)
+
+
+def try_native_plan_skinny_routes_e256(
+    topk_ids: torch.Tensor,
+    num_experts: int,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    from vllm.model_executor.layers.fused_moe.router.fused_topk_router import (
+        _sm70_native_router_available,
+    )
+
+    num_slots = topk_ids.numel()
+    if not (
+        0 < num_experts <= 256
+        and 1 <= num_slots <= 512
+        and topk_ids.is_cuda
+        and current_platform.is_device_capability(70)
+        and _sm70_native_router_available()
+        and hasattr(torch.ops.vllm_sm70_router, "plan_skinny_routes_e256")
+    ):
+        return None
+    flat_ids = topk_ids.reshape(-1).to(torch.int32).contiguous()
+    perm = flat_ids.new_empty((num_slots,))
+    gids = flat_ids.new_empty((num_slots,))
+    goff = flat_ids.new_empty((num_slots + 1,))
+    torch.ops.vllm_sm70_router.plan_skinny_routes_e256(perm, gids, goff, flat_ids)
+    return perm, gids, goff
+
+
+def try_native_skinny_weighted_reduce(
+    output: torch.Tensor,
+    y2: torch.Tensor,
+    topk_weights: torch.Tensor,
+) -> bool:
+    from vllm.model_executor.layers.fused_moe.router.fused_topk_router import (
+        _sm70_native_router_available,
+    )
+
+    if not (
+        output.is_contiguous()
+        and output.data_ptr() % 16 == 0
+        and topk_weights.dtype == torch.float32
+        and topk_weights.is_contiguous()
+        and _sm70_native_router_available()
+        and hasattr(torch.ops.vllm_sm70_router, "skinny_weighted_reduce")
+    ):
+        return False
+    torch.ops.vllm_sm70_router.skinny_weighted_reduce(output, y2, topk_weights)
+    return True
+
+
+def qwen4_dense_batch_out_sm70_out(
+    out: torch.Tensor, x: torch.Tensor, weight: torch.Tensor
+) -> None:
+    torch.ops._C.qwen4_dense_batch_out_sm70_out(out, x, weight)
+
+
+def qwen4_gdn_input_splitk4_sm70_out(
+    qkv: torch.Tensor,
+    z: torch.Tensor,
+    b: torch.Tensor,
+    a: torch.Tensor,
+    x: torch.Tensor,
+    qw: torch.Tensor,
+    bw: torch.Tensor,
+) -> None:
+    torch.ops._C.qwen4_gdn_input_splitk4_sm70_out(qkv, z, b, a, x, qw, bw)
+
+
+def qwen4_qsa_input_packed_sm70_out(
+    qkv: torch.Tensor,
+    idx_qk: torch.Tensor,
+    x: torch.Tensor,
+    qw: torch.Tensor,
+    iw: torch.Tensor,
+) -> None:
+    torch.ops._C.qwen4_qsa_input_packed_sm70_out(qkv, idx_qk, x, qw, iw)
+
+
+def qwen38_router_shared_up_batch_fp32_sm70_out(
+    router_out: torch.Tensor,
+    shared_out: torch.Tensor,
+    x: torch.Tensor,
+    router_weight: torch.Tensor,
+    shared_packed: torch.Tensor,
+) -> None:
+    torch.ops._C.qwen38_router_shared_up_batch_fp32_sm70_out(
+        router_out, shared_out, x, router_weight, shared_packed
+    )

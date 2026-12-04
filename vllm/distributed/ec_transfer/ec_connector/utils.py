@@ -156,7 +156,11 @@ class ECOutputAggregator:
 # Models whose EC consumer skips the vision tower and so cannot encode a
 # missing item locally; such a miss must fail the request instead.
 _CONSUMER_WITHOUT_ENCODER_ARCHITECTURES = frozenset(
-    {"Qwen4ExpForConditionalGeneration", "HYV4FlashVLForConditionalGeneration"}
+    {
+        "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
+        "HYV4FlashVLForConditionalGeneration",
+    }
 )
 
 

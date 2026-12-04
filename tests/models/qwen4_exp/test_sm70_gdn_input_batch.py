@@ -100,6 +100,29 @@ def cuda_weights():
     return q, b, _pack_gdn_input_weight(q), _pack_gdn_input_weight(b)
 
 
+@pytest.mark.parametrize("rows", (17, 24, 32, 48, 64))
+def test_qwen4_wide_gdn_input_matches_linear(rows):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0):
+        pytest.skip("SM70 required")
+    from vllm import _custom_ops
+
+    x = torch.randn(rows, 2048, device="cuda", dtype=torch.float16)
+    q = torch.randn(3072, 2048, device="cuda", dtype=torch.float16) * 0.02
+    ba = torch.randn(16, 2048, device="cuda", dtype=torch.float16) * 0.02
+    packed_q, packed_ba = _pack_gdn_input_weight(q), _pack_gdn_input_weight(ba)
+    outputs = tuple(
+        torch.empty(rows, width, device="cuda", dtype=torch.float16)
+        for width in (2048, 1024, 8, 8)
+    )
+    _custom_ops.qwen4_gdn_input_splitk4_sm70_out(*outputs, x, packed_q, packed_ba)
+    qz = torch.nn.functional.linear(x, q)
+    ba_out = torch.nn.functional.linear(x, ba)
+    for actual, expected in zip(
+        outputs, (*qz.split((2048, 1024), -1), *ba_out.chunk(2, -1))
+    ):
+        torch.testing.assert_close(actual, expected, rtol=2e-3, atol=2e-3)
+
+
 @pytest.mark.parametrize("m", range(2, 17))
 @pytest.mark.parametrize("row_major", (False, True))
 def test_dynamic_graph_bitwise(cuda_weights, monkeypatch, m, row_major):
@@ -144,7 +167,8 @@ def test_unsupported_batch_falls_back(cuda_weights, monkeypatch, m):
 def test_fp16_accumulation_falls_back(cuda_weights, monkeypatch, m):
     monkeypatch.setenv("VLLM_SM70_QWEN38_GDN_INPUT_BATCH", "1")
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", True)
+    # Assigned directly; the autouse fixture restores it.
+    torch.backends.cuda.matmul.allow_fp16_accumulation = True
     envs.disable_envs_cache()
     q, b, pq, pb = cuda_weights
     x = torch.randn(m, 2560, device="cuda", dtype=torch.float16)

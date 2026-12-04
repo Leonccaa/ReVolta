@@ -15,6 +15,7 @@ from vllm import _custom_ops as ops
 HD, KD, LORA, INJ = 2560, 10240, 320, 4
 MAX_ROWS = 8
 # Only group 0 is used by the native full-mesh local schedule for M <= 8.
+# Sized for hidden 2560; the hidden-2048 (Qwen4-35B-A3B) kernel uses less.
 _AR_BYTES = 4 * 80 * 256 * 8
 _LORA_BYTES = 8 * 336 * 8
 _HB_BYTES = 8 * HD * 4
@@ -25,18 +26,23 @@ _LANE_Q = [(L >> 2) & 3 for L in range(32)]
 
 
 def pack_down(w: torch.Tensor, rank: int) -> torch.Tensor:
-    """[336, 10240] FP16 -> [80 cta, 6 warp, 4 kstep, 2, 32 lane, 8]."""
-    assert w.shape == (336, KD) and w.dtype == torch.float16
+    """[336, 10240] or [272, 8192] FP16 -> [NC cta, 6 warp, 4 kstep, 2, 32 lane, 8]."""
+    assert w.dtype == torch.float16 and w.shape in ((336, 10240), (272, 8192))
+    lw, kd = w.shape
+    hd = kd // 4
+    nc = hd // 32
+    lora = hd // 8
+    local_lora = lora // 4
     dev = w.device
     lane_r = torch.tensor(_LANE_R, device=dev)
     lane_q = torch.tensor(_LANE_Q, device=dev)
     n = torch.arange(96, device=dev)
-    g = torch.where(n < 80, rank * 80 + n, 320 + n - 80)
-    ok = (n < 80) | ((rank == 3) & (n < 84))
+    g = torch.where(n < local_lora, rank * local_lora + n, lora + n - local_lora)
+    ok = (n < local_lora) | ((rank == 3) & (n < local_lora + 4))
     cols = torch.where(
-        ok[:, None], w[g.clamp(max=335)], torch.zeros((), dtype=w.dtype, device=dev)
+        ok[:, None], w[g.clamp(max=lw - 1)], torch.zeros((), dtype=w.dtype, device=dev)
     )
-    i = torch.arange(80, device=dev).view(80, 1, 1, 1, 1, 1)
+    i = torch.arange(nc, device=dev).view(nc, 1, 1, 1, 1, 1)
     wp = torch.arange(6, device=dev).view(1, 6, 1, 1, 1, 1)
     s = torch.arange(4, device=dev).view(1, 1, 4, 1, 1, 1)
     hl = torch.arange(2, device=dev).view(1, 1, 1, 2, 1, 1)
@@ -45,23 +51,28 @@ def pack_down(w: torch.Tensor, rank: int) -> torch.Tensor:
     tile, kh = wp >> 1, wp & 1
     nn = tile * 32 + (lane_q[lane] * 8 + lane_r[lane])
     kl = (kh * 4 + s) * 16 + hl * 8 + j
-    k = (kl // 32) * HD + 32 * i + kl % 32
+    k = (kl // 32) * hd + 32 * i + kl % 32
     return cols[nn, k].contiguous()
 
 
 def pack_up(w: torch.Tensor, rank: int) -> torch.Tensor:
-    """[10240, 320] FP16 -> [80 cta, 5 warp, 4 kstep, 2, 32 lane, 8]."""
-    assert w.shape == (KD, LORA) and w.dtype == torch.float16
+    """Pack [10240, 320] or [8192, 256] FP16 into [NC, UP_WARPS, 4, 2, 32, 8]."""
+    assert w.dtype == torch.float16 and w.shape in ((10240, 320), (8192, 256))
+    kd, lora = w.shape
+    hd = kd // 4
+    nc = hd // 32
+    up_warps = lora // 64
+    slice_w = hd // 4
     dev = w.device
     lane_r = torch.tensor(_LANE_R, device=dev)
     lane_q = torch.tensor(_LANE_Q, device=dev)
-    i = torch.arange(80, device=dev).view(80, 1, 1, 1, 1, 1)
-    uw = torch.arange(5, device=dev).view(1, 5, 1, 1, 1, 1)
+    i = torch.arange(nc, device=dev).view(nc, 1, 1, 1, 1, 1)
+    uw = torch.arange(up_warps, device=dev).view(1, up_warps, 1, 1, 1, 1)
     s = torch.arange(4, device=dev).view(1, 1, 4, 1, 1, 1)
     hl = torch.arange(2, device=dev).view(1, 1, 1, 2, 1, 1)
     lane = torch.arange(32, device=dev).view(1, 1, 1, 1, 32, 1)
     j = torch.arange(8, device=dev).view(1, 1, 1, 1, 1, 8)
-    row = lane_q[lane] * HD + 640 * rank + 8 * i + lane_r[lane]
+    row = lane_q[lane] * hd + slice_w * rank + 8 * i + lane_r[lane]
     k = (uw * 4 + s) * 16 + hl * 8 + j
     return w[row, k].contiguous()
 
@@ -111,8 +122,8 @@ class Sm70HcxRuntime:
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         rows = partial.shape[0]
         assert 1 <= rows <= MAX_ROWS
-        hidden = residual.new_empty((rows, KD))
-        block = partial.new_empty((rows, HD))
+        hidden = residual.new_empty((rows, residual.shape[1]))
+        block = partial.new_empty((rows, partial.shape[1]))
         inject = injection.new_empty((rows, INJ))
         # Use ReVolta's shipped ABI: no deferred projection or gated GDN args.
         ops.sm70_hcx_out(

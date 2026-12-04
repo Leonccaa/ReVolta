@@ -6,14 +6,18 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_fp16.h>
 #include <climits>
+#include <cstdint>
 #include <cmath>
 #include <torch/library.h>
 #include <torch/types.h>
 
 namespace {
 __device__ bool better(float b, int bi, float a, int ai) {
-  if (isnan(b)) return !isnan(a) || bi < ai;
-  if (isnan(a)) return false;
+  if (bi == INT_MAX) return false;
+  if (ai == INT_MAX) return true;
+  const bool b_nan = isnan(b), a_nan = isnan(a);
+  if (b_nan != a_nan) return !b_nan;
+  if (b_nan) return bi < ai;
   return b > a || (b == a && bi < ai);
 }
 
@@ -113,11 +117,117 @@ void run(torch::Tensor pairs, torch::Tensor partial, torch::Tensor logits,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 }  // namespace
+
+// Moved from 1CatAI gdn_verify_sm70.cu (4279ea99ae, unchanged in #1701).
+
+namespace {
+// Fused single-launch local top-1 + hot_ids remap for MTP draft head
+// (replaces segments + merge + _remap_hot_pair_ids: 3 launches -> 1).
+__global__ __launch_bounds__(512, 2) void sm70_mtp_hot_local_top1_kernel(
+    float* __restrict__ pairs, const half* __restrict__ logits,
+    const int* __restrict__ hot_ids, int hot_count) {
+  const int row = blockIdx.x;
+  const int tid = threadIdx.x;
+  const half* row_ptr = logits + static_cast<long long>(row) * hot_count;
+  float best_val = -INFINITY;
+  int best_idx = 0;
+  const int vec_count = hot_count >> 2;
+  const uint2* vptr = reinterpret_cast<const uint2*>(row_ptr);
+  for (int vi = tid; vi < vec_count; vi += 512) {
+    const uint2 raw = __ldg(vptr + vi);
+    const half2 h01 = *reinterpret_cast<const half2*>(&raw.x);
+    const half2 h23 = *reinterpret_cast<const half2*>(&raw.y);
+    const float vals[4] = {__low2float(h01), __high2float(h01),
+                           __low2float(h23), __high2float(h23)};
+    const int base = vi << 2;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const float v = vals[j];
+      const int idx = base + j;
+      if (v > best_val || (v == best_val && idx < best_idx)) {
+        best_val = v;
+        best_idx = idx;
+      }
+    }
+  }
+  for (int idx = (vec_count << 2) + tid; idx < hot_count; idx += 512) {
+    const float v = __half2float(__ldg(row_ptr + idx));
+    if (v > best_val || (v == best_val && idx < best_idx)) {
+      best_val = v;
+      best_idx = idx;
+    }
+  }
+#pragma unroll
+  for (int offset = 16; offset > 0; offset >>= 1) {
+    const float ov = __shfl_down_sync(0xffffffffu, best_val, offset);
+    const int oi = __shfl_down_sync(0xffffffffu, best_idx, offset);
+    if (ov > best_val || (ov == best_val && oi < best_idx)) {
+      best_val = ov;
+      best_idx = oi;
+    }
+  }
+  __shared__ float s_val[16];
+  __shared__ int s_idx[16];
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  if (lane == 0) {
+    s_val[warp] = best_val;
+    s_idx[warp] = best_idx;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    float bv = lane < 16 ? s_val[lane] : -INFINITY;
+    int bi = lane < 16 ? s_idx[lane] : hot_count;
+#pragma unroll
+    for (int offset = 8; offset > 0; offset >>= 1) {
+      const float ov = __shfl_down_sync(0xffffffffu, bv, offset);
+      const int oi = __shfl_down_sync(0xffffffffu, bi, offset);
+      if (ov > bv || (ov == bv && oi < bi)) {
+        bv = ov;
+        bi = oi;
+      }
+    }
+    if (lane == 0) {
+      pairs[row * 2 + 0] = bv;
+      pairs[row * 2 + 1] = static_cast<float>(hot_ids[bi]);
+    }
+  }
+}
+
+void sm70_mtp_hot_local_top1_out(torch::Tensor pairs, torch::Tensor logits,
+                                 torch::Tensor hot_ids) {
+  const c10::cuda::CUDAGuard guard(logits.device());
+  TORCH_CHECK(logits.dim() == 2 && logits.dtype() == torch::kHalf &&
+              logits.is_contiguous());
+  TORCH_CHECK(pairs.dim() == 2 && pairs.size(0) == logits.size(0) &&
+              pairs.size(1) == 2 && pairs.dtype() == torch::kFloat32 &&
+              pairs.is_contiguous());
+  TORCH_CHECK(hot_ids.dim() == 1 && hot_ids.size(0) == logits.size(1) &&
+              hot_ids.dtype() == torch::kInt32 && hot_ids.is_contiguous());
+  const int rows = static_cast<int>(logits.size(0));
+  const int hot_count = static_cast<int>(logits.size(1));
+  if (rows == 0 || hot_count == 0) return;
+  TORCH_CHECK(hot_count % 4 == 0 &&
+                  reinterpret_cast<uintptr_t>(logits.data_ptr()) % 8 == 0,
+              "sm70_mtp_hot_local_top1_out requires 8-byte aligned rows and "
+              "hot_count % 4 == 0");
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  sm70_mtp_hot_local_top1_kernel<<<rows, 512, 0, stream>>>(
+      pairs.data_ptr<float>(), reinterpret_cast<const half*>(logits.data_ptr()),
+      hot_ids.data_ptr<int>(), hot_count);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+}  // namespace
+
 TORCH_LIBRARY_FRAGMENT(_C, m) {
   m.def(
       "qwen38_mtp_local_top1_sm70_out(Tensor(a!) pairs, Tensor(b!) partial, "
       "Tensor logits, int valid, int start) -> ()");
+  m.def(
+      "sm70_mtp_hot_local_top1_out(Tensor(a!) pairs, Tensor logits, "
+      "Tensor hot_ids) -> ()");
 }
 TORCH_LIBRARY_IMPL(_C, CUDA, m) {
   m.impl("qwen38_mtp_local_top1_sm70_out", &run);
+  m.impl("sm70_mtp_hot_local_top1_out", &sm70_mtp_hot_local_top1_out);
 }

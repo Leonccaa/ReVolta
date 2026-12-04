@@ -625,6 +625,17 @@ NOTES: dict[str, dict[str, str]] = {
         ),
         metrics="",
     ),
+    "VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH": dict(
+        section="research",
+        since="0.2.2",
+        range="0, 1",
+        tradeoff=(
+            "Replays all MTP draft decode steps of a full-width round (three or"
+            " more drafts) as one CUDA graph. Adds one graph per draft decode"
+            " size to the pool."
+        ),
+        metrics="",
+    ),
     "VLLM_SM70_NVFP4_RAW_GROUPED_NARROW_V154": dict(
         section="research",
         since="0.2.0",

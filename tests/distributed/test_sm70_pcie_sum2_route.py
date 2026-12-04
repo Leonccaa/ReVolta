@@ -72,9 +72,12 @@ def test_ordinary_push_switches_do_not_widen_sum2(monkeypatch, value):
             monkeypatch.setenv(key, value)
     for key in FLAGS:
         monkeypatch.delenv(key, raising=False)
-    for size in (0, 16, 8192, 163840, 327680):
+    for size in (0, 16, 163840, 327680):
         assert not car._sm70_tp4_push_sum2_size(size)
+    assert car._sm70_tp4_push_sum2_size(8192)  # Qwen4-35B M2 draft.
     assert car._sm70_tp4_push_sum2_size(81920)
+    monkeypatch.setenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_QWEN38_BATCH", "0")
+    assert not car._sm70_tp4_push_sum2_size(8192)
 
 
 def _custom(monkeypatch, *, switch=True, capturing=True):
@@ -112,6 +115,28 @@ def _cuda(custom):
     comm.device_group = None
     comm.all_reduce = Mock(wraps=comm.all_reduce)
     return comm
+
+
+@pytest.mark.parametrize("value", [None, "0"])
+def test_qwen4_35b_sum2_push_covers_draft_and_verify(monkeypatch, value):
+    custom = _custom(monkeypatch)
+    comm = _cuda(custom)
+    if value is not None:
+        monkeypatch.setenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_QWEN38_BATCH", value)
+        monkeypatch.setenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_SUM2_M1", value)
+
+    for rows in (1, 2, 3, 4, 8, 10, 12, 14, 15, 16, 17):
+        inp = torch.zeros((rows, 2048), dtype=torch.float16)
+        out = comm.all_reduce_sum2(inp, inp)
+        if value is None and rows not in (15, 17):
+            assert out is inp
+            custom.all_reduce_sum2.assert_called_once_with(inp, inp)
+            comm.all_reduce.assert_not_called()
+        else:
+            custom.all_reduce_sum2.assert_not_called()
+            comm.all_reduce.assert_called_once()
+        custom.all_reduce_sum2.reset_mock()
+        comm.all_reduce.reset_mock()
 
 
 @pytest.mark.parametrize("tokens", range(1, 65))

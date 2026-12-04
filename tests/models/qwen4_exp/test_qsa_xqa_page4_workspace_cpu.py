@@ -25,13 +25,14 @@ def workspace_cache(monkeypatch):
     )
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(ops, "_SM70_QSA_GROUPED_PAGE4_SCRATCH", {})
+    monkeypatch.setattr(ops, "_SM70_QSA_GROUPED_PAGE4_WORKSPACES", {})
     yield
     ops._SM70_QSA_XQA_PAGE4_WORKSPACES.clear()
     ops._SM70_QSA_XQA_PAGE4_WORKSPACES.update(saved)
 
 
-def _query(rows=3):
-    return torch.zeros(rows, 6, 256, dtype=torch.float16)
+def _query(rows=3, heads=6):
+    return torch.zeros(rows, heads, 256, dtype=torch.float16)
 
 
 @pytest.mark.parametrize("partial_dtype", [torch.float16, torch.float32])
@@ -43,6 +44,19 @@ def test_workspace_matches_native_output_contract_on_cpu(partial_dtype):
     assert temporary.shape == (3, 6, 8, 256)
     assert maximum.dtype == sums.dtype == torch.float32
     assert active.dtype == torch.int32 and active.tolist() == [8]
+
+
+def test_workspace_separates_four_and_six_query_heads():
+    six_heads = ops._qsa_xqa_page4_workspace(_query(4), 9, torch.float32)
+    with override_forward_context(
+        ForwardContext({}, {}, {}, max_cudagraph_capture_size=40)
+    ):
+        draft = ops._qsa_xqa_page4_workspace(_query(1, 4), 9, torch.float32)
+        target = ops._qsa_xqa_page4_workspace(_query(4, 4), 9, torch.float32)
+    assert [t.shape for t in target] == [(4, 4, 9, 256), (4, 4, 9), (4, 4, 9), (1,)]
+    assert target[3].tolist() == [9]
+    assert [t.data_ptr() for t in draft] == [t.data_ptr() for t in target]
+    assert target[0].data_ptr() != six_heads[0].data_ptr()
 
 
 def test_workspace_cache_separates_incompatible_dtypes():
@@ -97,6 +111,17 @@ def test_grouped_scratch_reuses_buffers_and_separates_output_dtypes():
     assert different[1].data_ptr() != first[1].data_ptr()
 
 
+def test_grouped_workspace_separates_four_and_six_query_heads():
+    for heads in (6, 4, 6):
+        q = _query(16, heads)
+        query, out = ops._qsa_grouped_page4_scratch(q, 16, torch.float32)
+        pages, masks, lengths, lse = ops._qsa_grouped_page4_workspace(query)
+        assert query.shape == out.shape == (16, heads, 256)
+        assert lse.shape == (16, heads) and lse.is_contiguous()
+        assert pages.shape == masks.shape and pages.shape[0] == 2
+        assert lengths.shape == (2,)
+
+
 @pytest.mark.skipif(
     os.environ.get("TRITON_INTERPRET") != "1", reason="CPU Triton interpreter required"
 )
@@ -145,8 +170,18 @@ def test_xqa_page4_plan_matches_selected_tokens_during_mtp(owner_tokens):
         torch.testing.assert_close(physical_tokens[:selected_count], expected)
 
 
-@pytest.mark.parametrize("block,route,rows", [(4, "decode", 3), (64, "grouped", 9)])
-def test_planar_int8_native_mapping_and_workspace(block, route, rows, monkeypatch):
+@pytest.mark.parametrize(
+    "block,route,rows,heads",
+    [
+        (4, "decode", 3, 6),
+        (64, "grouped", 9, 6),
+        (4, "decode", 4, 4),
+        (64, "grouped", 9, 4),
+    ],
+)
+def test_planar_int8_native_mapping_and_workspace(
+    block, route, rows, heads, monkeypatch
+):
     codec = INT8
     raw = torch.zeros(2 * 2 * 128 * 520, dtype=torch.uint8)
     carrier = bind_planar_kv_cache(
@@ -163,7 +198,7 @@ def test_planar_int8_native_mapping_and_workspace(block, route, rows, monkeypatc
     )
     view = KVCacheView.bind(carrier, codec, 256)
     saved = raw.clone()
-    q = _query(rows)
+    q = _query(rows, heads)
     ids = torch.zeros(rows, 2051, dtype=torch.int32)
     table = torch.zeros(1, view.key.shape[0], dtype=torch.int32)
     req = torch.zeros(rows, dtype=torch.int32)
@@ -179,9 +214,10 @@ def test_planar_int8_native_mapping_and_workspace(block, route, rows, monkeypatc
         assert args[-2:] == (block // 4, 1 / 16)
         if route == "decode":
             assert args[6].dtype == args[7].dtype == args[8].dtype == torch.float32
-            assert args[6].shape == (rows, 6, 9, 256)
+            assert args[6].shape == (rows, heads, 9, 256)
         else:
-            assert args[0].shape == (16, 6, 256)
+            assert args[0].shape == (16, heads, 256)
+            assert args[7].shape == (16, heads)
             assert args[3].dtype == torch.float32
             args[7].fill_(2)
         args[3].fill_(3)
@@ -206,18 +242,8 @@ def test_planar_int8_native_mapping_and_workspace(block, route, rows, monkeypatc
         SimpleNamespace(flash_attn_v100_cuda=native),
     )
     monkeypatch.setattr(ops, "_qsa_xqa_page4_block_table", decode_plan)
-    monkeypatch.setattr(
-        ops,
-        "_qsa_grouped_page4_workspace",
-        lambda q: (
-            torch.zeros(2, 520, dtype=torch.int32),
-            torch.zeros(2, 520, dtype=torch.uint32),
-            torch.zeros(2, dtype=torch.int32),
-            torch.empty(16, 6),
-        ),
-    )
     out = torch.empty_like(q, dtype=torch.float32 if route == "grouped" else q.dtype)
-    lse = torch.empty(rows, 6)
+    lse = torch.empty(rows, heads)
     if route == "decode":
         reader.sparse_attention(
             q,

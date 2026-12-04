@@ -19,6 +19,7 @@ import torch
 from torch import nn
 
 import vllm.envs as envs
+from vllm import _custom_ops as ops
 from vllm.compilation.sm70_decode_graph import (
     is_sm70_decode_graph_compiling,
     use_sm70_decode_graph_semantics,
@@ -34,6 +35,7 @@ from vllm.utils.torch_utils import direct_register_custom_op
 from .sm70_gdn_input_rowmajor import (
     GDN_INPUT_OUTPUT_COLS,
     QFN_GDN_INPUT_SHAPES,
+    QWEN4_GDN_INPUT_SHAPES,
     gdn_input_rowmajor,
 )
 
@@ -55,6 +57,8 @@ _QSA_OUT_SUFFIX = ".self_attn.o_proj"
 _QSA_INDEX_SUFFIX = ".self_attn.indexer.index_qk_proj"
 _ROUTER_SUFFIX = ".mlp.gate"
 _SHARED_UP_SUFFIX = ".mlp.shared_expert.gate_up_proj"
+_OUTPUT_SUFFIXES = (_GDN_OUT_SUFFIX, _QSA_OUT_SUFFIX)
+_QWEN4_QSA_INPUT_SHAPES = ((2560, 2048), (640, 2048))
 
 # Plans are cold-cache CUDA Graph winners on real checkpoint weights. Keep the
 # role in the key: GDN and QSA can share a physical shape while remaining
@@ -382,6 +386,58 @@ direct_register_custom_op(
 )
 
 
+def _qwen4_sm70_router_shared_up(
+    x: torch.Tensor, router_weight: torch.Tensor, shared_packed: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    router_out, shared_out = _qwen4_sm70_router_shared_up_fake(
+        x, router_weight, shared_packed
+    )
+    ops.qwen38_router_shared_up_batch_fp32_sm70_out(
+        router_out, shared_out, x, router_weight, shared_packed
+    )
+    logger.info_once("SM70 Qwen4 fused router and shared-expert up enabled.")
+    return router_out, shared_out
+
+
+def _qwen4_sm70_router_shared_up_fake(
+    x: torch.Tensor, router_weight: torch.Tensor, shared_packed: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return x.new_empty((x.shape[0], 256)), x.new_empty((x.shape[0], 128))
+
+
+direct_register_custom_op(
+    op_name="qwen4_sm70_router_shared_up",
+    op_func=_qwen4_sm70_router_shared_up,
+    fake_impl=_qwen4_sm70_router_shared_up_fake,
+)
+
+
+def try_qwen4_router_shared_up(
+    x: torch.Tensor, router: nn.Module, shared_up: nn.Module
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Return router logits and the activated shared intermediate."""
+    if not (
+        getattr(shared_up, "_sm70_qwen4_prepare_router_shared", False)
+        and use_sm70_decode_graph_semantics()
+        and isinstance(shared_up, LinearBase)
+        and isinstance(router, LinearBase)
+        and isinstance(router.quant_method, Qwen38SM70FP16LinearMethod)
+        and router.weight.shape == (256, 2048)
+        and x.ndim == 2
+        and 1 <= x.shape[0] <= 8
+        and x.shape[1] == 2048
+        and x.dtype == torch.float16
+        and x.is_cuda
+        and x.is_contiguous()
+        and not torch.backends.cuda.matmul.allow_fp16_accumulation
+    ):
+        return None
+    packed = getattr(shared_up, "_sm70_mtp_shared_packed", None)
+    if packed is None:
+        return None
+    return torch.ops.vllm.qwen4_sm70_router_shared_up(x, router.weight, packed)
+
+
 def _qwen38_sm70_shared_gate_mul(
     logits: torch.Tensor, source: torch.Tensor
 ) -> torch.Tensor:
@@ -464,8 +520,14 @@ def _qwen38_sm70_fp16_gemv(
 ) -> torch.Tensor:
     if dense_batch and _can_use_dense_batch(x, weight, role):
         out = x.new_empty((x.shape[0], weight.shape[0]))
-        torch.ops._C.qwen38_dense_batch_sm70_out(out, x, weight)
-        logger.info_once("SM70 Qwen3.8 exact small-batch dense projections enabled.")
+        if _qwen4_dense_output_enabled(role, tuple(weight.shape)):
+            ops.qwen4_dense_batch_out_sm70_out(out, x, weight)
+            logger.info_once("SM70 Qwen4 shared-memory output projection enabled.")
+        else:
+            torch.ops._C.qwen38_dense_batch_sm70_out(out, x, weight)
+            logger.info_once(
+                "SM70 Qwen3.8 exact small-batch dense projections enabled."
+            )
         return out
     if role.endswith(_ROUTER_SUFFIX) and _router_batch_runtime_ok(x, packed_router):
         out = x.new_empty((x.shape[0], 512))
@@ -517,6 +579,10 @@ def _pack_qsa_input_weight(weight: torch.Tensor) -> torch.Tensor:
     )
 
 
+def _refresh_qwen4_qsa_input_pack(layer: nn.Module) -> None:
+    layer._sm70_qsa_input_packed.copy_(_pack_qsa_input_weight(layer.weight))
+
+
 def _qwen38_sm70_fp16_qsa_input(
     x: torch.Tensor,
     qkv_weight: torch.Tensor,
@@ -535,10 +601,19 @@ def _qwen38_sm70_fp16_qsa_input(
     ):
         qkv = x.new_empty((x.shape[0], qkv_weight.shape[0]))
         index = x.new_empty((x.shape[0], index_weight.shape[0]))
-        torch.ops._C.qwen38_qsa_input_mtp_batch_sm70_out(
-            qkv, index, x, packed_qkv, packed_index
-        )
-        logger.info_once("SM70 packed target QSA input projections enabled.")
+        if x.shape[1] == 2560:
+            torch.ops._C.qwen38_qsa_input_mtp_batch_sm70_out(
+                qkv, index, x, packed_qkv, packed_index
+            )
+            logger.info_once("SM70 packed target QSA input projections enabled.")
+        elif _qwen4_batch_opt_in() and x.shape[0] <= 32:
+            ops.qwen4_qsa_input_splitk4_sm70_out(
+                qkv, index, x, packed_qkv, packed_index
+            )
+            logger.info_once("SM70 Qwen4 split-K4 QSA input projection enabled.")
+        else:
+            ops.qwen4_qsa_input_packed_sm70_out(qkv, index, x, packed_qkv, packed_index)
+            logger.info_once("SM70 Qwen4 four-warp packed QSA input enabled.")
         return qkv, index
     return (
         _qwen38_sm70_fp16_gemv(x, qkv_weight, _QSA_QKV_SUFFIX),
@@ -566,6 +641,21 @@ direct_register_custom_op(
 )
 
 
+def _qwen4_batch_opt_in() -> bool:
+    # The implicit enable still selects the existing batch routes.
+    return envs.VLLM_SM70_QWEN38_BATCH_FASTPATH and envs.is_set(
+        "VLLM_SM70_QWEN38_BATCH_FASTPATH"
+    )
+
+
+def _qwen4_dense_output_enabled(role: str, shape: tuple[int, ...]) -> bool:
+    return (
+        shape == (2048, 1024)
+        and role.endswith(_OUTPUT_SUFFIXES)
+        and _qwen4_batch_opt_in()
+    )
+
+
 def _dense_batch_rows(role: str, shape: tuple[int, ...]) -> tuple[int, ...]:
     if role.endswith(_ROUTER_SUFFIX) and shape == (512, 2560):
         return (2, 3, 4)
@@ -573,7 +663,7 @@ def _dense_batch_rows(role: str, shape: tuple[int, ...]) -> tuple[int, ...]:
     # covers its whole M2..16 range (MTP verify 4/8/12/16, DFlash2 8/16).
     if role.endswith(_ROUTER_SUFFIX) and shape == (256, 2048):
         return tuple(range(2, 17))
-    if role.endswith((_GDN_OUT_SUFFIX, _QSA_OUT_SUFFIX)) and shape == (2560, 1536):
+    if role.endswith(_OUTPUT_SUFFIXES) and shape == (2560, 1536):
         return (2, 3, 4, 5, 6, 7, 8, 12)
     # Qwen4-35B-A3B GDN output projection: every verify width M2..16.
     if role.endswith(_GDN_OUT_SUFFIX) and shape == (2048, 1024):
@@ -582,6 +672,12 @@ def _dense_batch_rows(role: str, shape: tuple[int, ...]) -> tuple[int, ...]:
 
 
 def _can_use_dense_batch(x: torch.Tensor, weight: torch.Tensor, role: str) -> bool:
+    shape = tuple(weight.shape)
+    rows = (
+        range(2, 41)
+        if _qwen4_dense_output_enabled(role, shape)
+        else _dense_batch_rows(role, shape)
+    )
     return bool(
         envs.VLLM_SM70_QWEN38_BATCH_FASTPATH
         and not envs.VLLM_BATCH_INVARIANT
@@ -596,7 +692,7 @@ def _can_use_dense_batch(x: torch.Tensor, weight: torch.Tensor, role: str) -> bo
         )
         and _is_packed_row_major(x)
         and _is_packed_row_major(weight)
-        and x.shape[0] in _dense_batch_rows(role, tuple(weight.shape))
+        and x.shape[0] in rows
         and x.shape[1] == weight.shape[1]
         and x.is_cuda
         and weight.is_cuda
@@ -610,12 +706,20 @@ def _can_use_dense_batch(x: torch.Tensor, weight: torch.Tensor, role: str) -> bo
 
 def _pack_gdn_input_weight(weight: torch.Tensor) -> torch.Tensor:
     """Copy FP16 bits into N32/K16 tiles; keep originals for M1/prefill."""
-    if weight.dtype != torch.float16 or weight.shape not in ((4096, 2560), (24, 2560)):
+    if weight.dtype != torch.float16 or weight.shape not in (
+        QFN_GDN_INPUT_SHAPES + QWEN4_GDN_INPUT_SHAPES
+    ):
         raise ValueError("Unsupported packed GDN input weight")
     weight = weight.detach()
-    if weight.shape[0] == 24:
-        weight = torch.cat((weight, weight.new_zeros((8, 2560))))
-    return weight.reshape(-1, 32, 160, 2, 8).permute(0, 2, 3, 1, 4).contiguous()
+    if weight.shape[0] < 32:
+        weight = torch.cat(
+            (weight, weight.new_zeros((32 - weight.shape[0], weight.shape[1])))
+        )
+    return _pack_qsa_input_weight(weight)
+
+
+def _refresh_qwen4_gdn_input_pack(layer: nn.Module) -> None:
+    layer._sm70_qwen38_gdn_packed.copy_(_pack_gdn_input_weight(layer.weight))
 
 
 def _can_use_packed_gdn_input(x, packed_qkvz, packed_ba, max_rows=16) -> bool:
@@ -627,15 +731,16 @@ def _can_use_packed_gdn_input(x, packed_qkvz, packed_ba, max_rows=16) -> bool:
         and not torch.backends.cuda.matmul.allow_fp16_accumulation
         and x.ndim == 2
         and 2 <= x.shape[0] <= max_rows
-        and x.shape[1] == 2560
+        and x.shape[1] in (2048, 2560)
         and x.is_cuda
         and x.dtype == torch.float16
         and x.is_contiguous()
         and x.data_ptr() % 16 == 0
         and packed_qkvz is not None
         and packed_ba is not None
-        and packed_qkvz.shape == (128, 160, 2, 32, 8)
-        and packed_ba.shape == (1, 160, 2, 32, 8)
+        and packed_qkvz.shape
+        == ((96, 128, 2, 32, 8) if x.shape[1] == 2048 else (128, 160, 2, 32, 8))
+        and packed_ba.shape == (1, x.shape[1] // 16, 2, 32, 8)
         and all(
             w.device == x.device
             and w.dtype == x.dtype
@@ -656,6 +761,19 @@ def _qwen38_sm70_fp16_gdn_input(
     use_v154_m3_m4: bool = False,
     use_skinny_k4: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    shapes = (qkvz_weight.shape, ba_weight.shape)
+    if (
+        shapes == QWEN4_GDN_INPUT_SHAPES
+        and not envs.VLLM_SM70_QWEN38_GDN_NO_PACK
+        and packed_qkvz is not None
+        and packed_ba is not None
+        and _can_use_packed_gdn_input(x, packed_qkvz, packed_ba, 24)
+    ):
+        qwen4_cols = GDN_INPUT_OUTPUT_COLS[QWEN4_GDN_INPUT_SHAPES]
+        qkv, z, b, a = (x.new_empty((x.shape[0], n)) for n in qwen4_cols)
+        ops.qwen4_gdn_input_splitk4_sm70_out(qkv, z, b, a, x, packed_qkvz, packed_ba)
+        logger.info_once("SM70 Qwen4 split-K4 GDN input projection enabled.")
+        return qkv, z, b, a
     use_v154 = (
         use_v154_m3_m4
         and is_sm70_decode_graph_compiling()
@@ -665,8 +783,12 @@ def _qwen38_sm70_fp16_gdn_input(
         )
     )
     # With NO_PACK=1 the packed weights are only for the FULL trial.
-    if (use_v154 or not envs.VLLM_SM70_QWEN38_GDN_NO_PACK) and (
-        _can_use_packed_gdn_input(x, packed_qkvz, packed_ba, 64 if use_v154 else 16)
+    if (
+        shapes == QFN_GDN_INPUT_SHAPES
+        and (use_v154 or not envs.VLLM_SM70_QWEN38_GDN_NO_PACK)
+        and (
+            _can_use_packed_gdn_input(x, packed_qkvz, packed_ba, 64 if use_v154 else 16)
+        )
     ):
         op = (
             torch.ops._C.qwen38_gdn_input_mtp_batch_sm70_out
@@ -680,7 +802,6 @@ def _qwen38_sm70_fp16_gdn_input(
         else:
             logger.info_once("SM70 Qwen3.8 checkpoint-FP16 batched GDN input enabled.")
         return qkv, z, b, a
-    shapes = (qkvz_weight.shape, ba_weight.shape)
     cols = GDN_INPUT_OUTPUT_COLS.get(shapes)
     if cols is None or not (_runtime_ok(x, qkvz_weight) and _runtime_ok(x, ba_weight)):
         if envs.VLLM_SM70_QWEN38_GDN_NO_PACK or (
@@ -791,6 +912,10 @@ class Qwen38SM70FP16LinearMethod(UnquantizedLinearMethod):
                     _pack_qsa_input_weight(weight),
                     persistent=False,
                 )
+                if weight.shape[1] == 2048:
+                    layer.refresh_derived_weights = MethodType(
+                        _refresh_qwen4_qsa_input_pack, layer
+                    )
         if (
             getattr(layer, "_sm70_qwen38_dense_batch", False)
             and layer.weight.is_cuda
@@ -799,8 +924,9 @@ class Qwen38SM70FP16LinearMethod(UnquantizedLinearMethod):
             raise RuntimeError(
                 "Rebuild the SM70 extension for batched dense projections"
             )
-        if getattr(
-            layer, "_sm70_mtp_prepare_shared_batch", False
+        if (
+            getattr(layer, "_sm70_mtp_prepare_shared_batch", False)
+            or getattr(layer, "_sm70_qwen4_prepare_router_shared", False)
         ) and _mtp_batch_packing_allowed(layer, "shared"):
             weight = layer.weight
             if weight.is_cuda and weight.dtype == torch.float16:
@@ -845,6 +971,10 @@ class Qwen38SM70FP16LinearMethod(UnquantizedLinearMethod):
         layer.register_buffer(
             "_sm70_qwen38_gdn_packed", _pack_gdn_input_weight(weight), persistent=False
         )
+        if getattr(layer, "_sm70_qwen4_gdn_splitk4", False):
+            layer.refresh_derived_weights = MethodType(
+                _refresh_qwen4_gdn_input_pack, layer
+            )
 
     def apply(
         self,
@@ -948,6 +1078,12 @@ def enable_qwen38_sm70_fp16_gemv(
     batch_allowed = bool(
         envs.VLLM_SM70_QWEN38_BATCH_FASTPATH and _batch_runtime_contract(vllm_config)
     )
+    qwen4_router_shared = (
+        batch_allowed
+        and envs.VLLM_SM70_MTP_ROUTER_BATCH
+        and envs.is_set("VLLM_SM70_MTP_ROUTER_BATCH")
+        and envs.VLLM_SM70_MTP_SHARED_BATCH
+    )
     for child in module.modules():
         if not (
             isinstance(child, LinearBase)
@@ -970,17 +1106,30 @@ def enable_qwen38_sm70_fp16_gemv(
                 and shape in ((320, 2560), (256, 2048))
                 and _mtp_batch_runtime_contract(vllm_config)
             )
-        if _plan_for(prefix, shape) is None and not shared_batch:
+        fused_router_shared = (
+            qwen4_router_shared
+            and prefix.endswith(_SHARED_UP_SUFFIX)
+            and shape == (256, 2048)
+        )
+        if _plan_for(prefix, shape) is None and not (
+            shared_batch or fused_router_shared
+        ):
             continue
         child.quant_method = Qwen38SM70FP16LinearMethod()
         child._sm70_qwen38_dense_batch = bool(
-            batch_allowed and _dense_batch_rows(prefix, shape)
+            batch_allowed
+            and (
+                _dense_batch_rows(prefix, shape)
+                or _qwen4_dense_output_enabled(prefix, shape)
+            )
         )
         if shared_batch:
             child._sm70_mtp_prepare_shared_batch = True
             child.forward_fused_silu_and_mul = MethodType(
                 _forward_shared_batch_silu, child
             )
+        if fused_router_shared:
+            child._sm70_qwen4_prepare_router_shared = True
         if (
             envs.VLLM_SM70_MTP_ROUTER_BATCH
             and str(getattr(child, "prefix", "")).endswith(_ROUTER_SUFFIX)
@@ -1004,31 +1153,22 @@ def enable_qwen38_sm70_fp16_gemv(
     ):
         from .qsa import Qwen4ExpQSAAttention
 
-        spec = vllm_config.speculative_config
-        quantization = vllm_config.model_config.quantization
         for child in module.modules():
             if not isinstance(child, Qwen4ExpQSAAttention):
                 continue
             qkv, index = child.qkv_proj, child.indexer.index_qk_proj
-            if (
+            if not (
                 isinstance(qkv.quant_method, Qwen38SM70FP16LinearMethod)
                 and isinstance(index.quant_method, Qwen38SM70FP16LinearMethod)
                 and qkv.bias is None
                 and index.bias is None
-                and (
-                    (
-                        qkv.weight.shape == (3584, 2560)
-                        and index.weight.shape == (640, 2560)
-                        and quantization == "modelopt_fp4"
-                        and spec.use_qwen4_exp_mtp()
-                    )
-                    or (
-                        qkv.weight.shape == (2560, 2048)
-                        and index.weight.shape == (640, 2048)
-                        and quantization in ("fp8", "modelopt_fp4", "modelopt_mixed")
-                        and (spec.use_qwen4_exp_mtp() or spec.use_dflash())
-                    )
-                )
+            ):
+                continue
+            shapes = (qkv.weight.shape, index.weight.shape)
+            if shapes == _QWEN4_QSA_INPUT_SHAPES or (
+                shapes == ((3584, 2560), (640, 2560))
+                and vllm_config.model_config.quantization == "modelopt_fp4"
+                and vllm_config.speculative_config.use_qwen4_exp_mtp()
             ):
                 qkv._sm70_prepare_qsa_input_batch = True
                 index._sm70_prepare_qsa_input_batch = True
@@ -1059,6 +1199,16 @@ def enable_qwen38_sm70_fp16_gemv(
             child.sm70_qwen38_fp16_fused_input = True
             fused_gdn_inputs += 1
             if (qkvz_weight.shape, ba_weight.shape) != QFN_GDN_INPUT_SHAPES:
+                if (
+                    envs.is_set("VLLM_SM70_QWEN38_GDN_NO_PACK")
+                    and not envs.VLLM_SM70_QWEN38_GDN_NO_PACK
+                    and batch_allowed
+                ):
+                    assert qkvz is not None and ba is not None
+                    qkvz._sm70_qwen38_prepare_gdn_batch = True
+                    ba._sm70_qwen38_prepare_gdn_batch = True
+                    qkvz._sm70_qwen4_gdn_splitk4 = True
+                    ba._sm70_qwen4_gdn_splitk4 = True
                 continue
             # Automatic promotion covers ordinary decode and MTP. Retain an
             # explicit legacy opt-in for other proposers; they need paired
@@ -1107,4 +1257,5 @@ __all__ = [
     "Qwen38SM70FP16LinearMethod",
     "_qwen38_fp16_gdn_input_kernel",
     "enable_qwen38_sm70_fp16_gemv",
+    "try_qwen4_router_shared_up",
 ]

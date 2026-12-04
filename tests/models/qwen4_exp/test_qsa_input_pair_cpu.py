@@ -41,9 +41,13 @@ def test_target_pair_packing_and_dispatch(monkeypatch, k, n, verify_rows):
         )
 
     native = Mock()
-    monkeypatch.setattr(
-        torch.ops._C, "qwen38_qsa_input_mtp_batch_sm70_out", native, raising=False
-    )
+    # Flash-Next uses the original operator; Qwen4-35B-A3B has its own packed
+    # entry unless the split-K kernel is selected explicitly.
+    for op in (
+        "qwen38_qsa_input_mtp_batch_sm70_out",
+        "qwen4_qsa_input_packed_sm70_out",
+    ):
+        monkeypatch.setattr(torch.ops._C, op, native, raising=False)
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
     fallback = Mock(
         side_effect=lambda x, w, role: x.new_zeros((x.shape[0], w.shape[0]))

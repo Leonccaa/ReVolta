@@ -5712,3 +5712,53 @@ def try_native_router_top8_e256(
         topk_weights, topk_ids, token_expert_indices, gating_output
     )
     return True
+
+
+def qwen4_dense_batch_out_sm70_out(
+    out: torch.Tensor, x: torch.Tensor, weight: torch.Tensor
+) -> None:
+    torch.ops._C.qwen4_dense_batch_out_sm70_out(out, x, weight)
+
+
+def qwen4_gdn_input_splitk4_sm70_out(
+    qkv: torch.Tensor,
+    z: torch.Tensor,
+    b: torch.Tensor,
+    a: torch.Tensor,
+    x: torch.Tensor,
+    qw: torch.Tensor,
+    bw: torch.Tensor,
+) -> None:
+    torch.ops._C.qwen4_gdn_input_splitk4_sm70_out(qkv, z, b, a, x, qw, bw)
+
+
+def qwen4_qsa_input_splitk4_sm70_out(
+    qkv: torch.Tensor,
+    idx_qk: torch.Tensor,
+    x: torch.Tensor,
+    qw: torch.Tensor,
+    iw: torch.Tensor,
+) -> None:
+    torch.ops._C.qwen4_qsa_input_splitk4_sm70_out(qkv, idx_qk, x, qw, iw)
+
+
+def qwen4_qsa_input_packed_sm70_out(
+    qkv: torch.Tensor,
+    idx_qk: torch.Tensor,
+    x: torch.Tensor,
+    qw: torch.Tensor,
+    iw: torch.Tensor,
+) -> None:
+    torch.ops._C.qwen4_qsa_input_packed_sm70_out(qkv, idx_qk, x, qw, iw)
+
+
+def qwen38_router_shared_up_batch_fp32_sm70_out(
+    router_out: torch.Tensor,
+    shared_out: torch.Tensor,
+    x: torch.Tensor,
+    router_weight: torch.Tensor,
+    shared_packed: torch.Tensor,
+) -> None:
+    torch.ops._C.qwen38_router_shared_up_batch_fp32_sm70_out(
+        router_out, shared_out, x, router_weight, shared_packed
+    )

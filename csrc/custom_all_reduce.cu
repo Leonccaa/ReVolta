@@ -918,13 +918,12 @@ static void launch_sm70_hc_replicated(const torch::Tensor& input,
           partials.sizes() == at::IntArrayRef({Splits, m, N}),
       "Invalid replicated batch HC geometry");
   const auto stream = c10::cuda::getCurrentCUDAStream().stream();
-  vllm::qwen38_hc_batch::hc_down_partials<false, 1, false, N, false, K>
+  // Rows <= 20 gives at most three row groups of tile counters.
+  static_assert((N / 32) * 3 <= 64, "replicated HC tile counters");
+  vllm::qwen38_hc_batch::hc_down_reduce_replicated<Rank, N, K>
       <<<dim3(N / 32, (m + 7) / 8, Splits), 32, 0, stream>>>(
           reinterpret_cast<const half*>(input.data_ptr()),
           reinterpret_cast<const half*>(packed_down.data_ptr()),
-          partials.data_ptr<float>(), m);
-  vllm::qwen38_hc_batch::down_replicated_reduce<Rank, Splits, N>
-      <<<(m * (Rank + 4) + 127) / 128, 128, 0, stream>>>(
           partials.data_ptr<float>(), reinterpret_cast<half*>(lora.data_ptr()),
           reinterpret_cast<half*>(injection.data_ptr()), m);
   vllm::qwen38_hc_batch::hc_up_batch<false, 1, 4, true, false, Hidden, Rank>

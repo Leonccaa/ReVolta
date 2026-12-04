@@ -214,24 +214,52 @@ __global__ void down_local_packet(const float* partials, half* output, int rank,
   output[index] = value;
 }
 
-template <int Rank, int Splits, int N>
-__global__ void down_replicated_reduce(const float* partials, half* lora,
-                                       half* injection, int rows) {
+// Tile arrival counters for hc_down_reduce_replicated. The last split CTA of
+// a tile resets its counter, so every launch starts from zero.
+__device__ uint32_t replicated_tile_counters[64];
+
+// Split-K down partials whose last arriving split CTA per (tile, row group)
+// reduces that tile: FP32 sum in split order, Half boundary, then SiLU for
+// the LoRA columns. Same arithmetic as a separate ordered reduction launch.
+template <int Rank, int N, int K>
+__global__ __launch_bounds__(32, 4) void hc_down_reduce_replicated(
+    const half* x, const half* packed, float* partials, half* lora,
+    half* injection, int rows) {
+  constexpr int Splits = K / 512;
   constexpr int Columns = Rank + 4;
-  const int index = blockIdx.x * blockDim.x + threadIdx.x;
-  if (index >= rows * Columns) return;
-  const int row = index / Columns, col = index % Columns;
-  float acc = 0.0f;
+  hc_down_partials_body<false, 1, false, N, false, 4, K>(
+      x, packed, partials, rows, blockIdx.x, blockIdx.y, blockIdx.z);
+  __shared__ uint32_t ticket;
+  uint32_t* counter =
+      replicated_tile_counters + blockIdx.y * gridDim.x + blockIdx.x;
+  __threadfence();
+  __syncthreads();
+  if (threadIdx.x == 0) ticket = atomicAdd(counter, 1u);
+  __syncthreads();
+  if (ticket != static_cast<uint32_t>(Splits - 1)) return;
+  __threadfence();
+  const int col = blockIdx.x * 32 + threadIdx.x;
+  if (col < Columns) {
 #pragma unroll
-  for (int split = 0; split < Splits; ++split)
-    acc = __fadd_rn(acc, partials[(split * rows + row) * N + col]);
-  const half value = __float2half_rn(acc);
-  if (col < Rank) {
-    const float x = div_full(__half2float(value), 4.0f);
-    lora[row * Rank + col] = __float2half_rn(__fmul_rn(x, sigmoid(x)));
-  } else {
-    injection[row * 4 + col - Rank] = value;
+    for (int i = 0; i < 8; ++i) {
+      const int row = blockIdx.y * 8 + i;
+      if (row < rows) {
+        float acc = 0.0f;
+#pragma unroll
+        for (int split = 0; split < Splits; ++split)
+          acc =
+              __fadd_rn(acc, __ldcg(partials + (split * rows + row) * N + col));
+        const half value = __float2half_rn(acc);
+        if (col < Rank) {
+          const float v = div_full(__half2float(value), 4.0f);
+          lora[row * Rank + col] = __float2half_rn(__fmul_rn(v, sigmoid(v)));
+        } else {
+          injection[row * 4 + col - Rank] = value;
+        }
+      }
+    }
   }
+  if (threadIdx.x == 0) *counter = 0u;
 }
 
 template <bool Down>

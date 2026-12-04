@@ -332,7 +332,9 @@ void dense_batch(torch::Tensor output, torch::Tensor x, torch::Tensor weight) {
   // Qwen4-35B-A3B router: 256 experts over the full 2048 hidden width.
   const bool router_2048 = n == 256 && k == 2048;
   const bool attention_output = n == 2560 && k == 1536;
-  TORCH_CHECK(router || router_2048 || attention_output,
+  // Qwen4-35B-A3B TP4 GDN output projection: 8 value heads x 128 -> 2048.
+  const bool gdn_output_2048 = n == 2048 && k == 1024;
+  TORCH_CHECK(router || router_2048 || attention_output || gdn_output_2048,
               "Qwen3.8 dense batch supports only router/output projections");
   const auto* input = reinterpret_cast<const half*>(x.data_ptr());
   const auto* w = reinterpret_cast<const half*>(weight.data_ptr());
@@ -343,6 +345,9 @@ void dense_batch(torch::Tensor output, torch::Tensor x, torch::Tensor weight) {
         input, w, out, m, n);
   else if (router_2048)
     dense_batch_kernel<2048><<<grid, 32, 0, at::cuda::getCurrentCUDAStream()>>>(
+        input, w, out, m, n);
+  else if (gdn_output_2048)
+    dense_batch_kernel<1024><<<grid, 32, 0, at::cuda::getCurrentCUDAStream()>>>(
         input, w, out, m, n);
   else if (m >= 3 && m <= 8)
     dense_batch_out_kernel<1>

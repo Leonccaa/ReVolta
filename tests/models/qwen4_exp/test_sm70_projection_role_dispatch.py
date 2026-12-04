@@ -174,6 +174,14 @@ def test_qwen4_router_uses_dense_batch_rows():
     assert gemv._dense_batch_rows(shared, (256, 2048)) == ()
 
 
+def test_qwen4_gdn_output_uses_dense_batch_rows():
+    role = "model.layers.0.linear_attn.out_proj"
+    assert gemv._dense_batch_rows(role, (2048, 1024)) == tuple(range(2, 17))
+    assert gemv._dense_batch_rows(role, (2560, 1536)) == (2, 3, 4, 5, 6, 7, 8, 12)
+    # QSA o_proj has the same TP4 shape but keeps its own admission.
+    assert gemv._dense_batch_rows("model.layers.3.self_attn.o_proj", (2048, 1024)) == ()
+
+
 @pytest.mark.parametrize(
     "shape,admitted",
     [((320, 2560), True), ((256, 2048), True), ((256, 2560), False)],

@@ -569,6 +569,9 @@ def _dense_batch_rows(role: str, shape: tuple[int, ...]) -> tuple[int, ...]:
         return tuple(range(2, 17))
     if role.endswith((_GDN_OUT_SUFFIX, _QSA_OUT_SUFFIX)) and shape == (2560, 1536):
         return (2, 3, 4, 5, 6, 7, 8, 12)
+    # Qwen4-35B-A3B GDN output projection: every verify width M2..16.
+    if role.endswith(_GDN_OUT_SUFFIX) and shape == (2048, 1024):
+        return tuple(range(2, 17))
     return ()
 
 

@@ -37,7 +37,7 @@ __device__ __forceinline__ float sigmoid(float x) {
 // PairRows shares the same 16-byte weight load across two independent M8
 // accumulators. The K sequence in each accumulator is unchanged.
 template <bool PairRows, int Warps, int Unroll, bool FuseMix,
-          bool FullOutput = false>
+          bool FullOutput = false, int Hidden = 2560, int Rank = 320>
 __device__ __forceinline__ void hc_up_batch_body(
     const half* __restrict__ lora, const half* __restrict__ packed,
     const half* __restrict__ branches, half* __restrict__ out, int rows,
@@ -50,10 +50,10 @@ __device__ __forceinline__ void hc_up_batch_body(
   const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
   const int branch = (lane >> 2) & 3;
   const int col = branch * 8 + r;
-  const half* w = packed + static_cast<size_t>(tile) * 320 * 32;
+  const half* w = packed + static_cast<size_t>(tile) * Rank * 32;
   float accum[PairRows ? 2 : 1][8] = {};
 #pragma unroll Unroll
-  for (int g = 0; g < 20; ++g) {
+  for (int g = 0; g < Rank / 16; ++g) {
     const uint4 lo = *reinterpret_cast<const uint4*>(w + (g * 64 + col) * 8);
     const uint4 hi =
         *reinterpret_cast<const uint4*>(w + (g * 64 + 32 + col) * 8);
@@ -62,7 +62,7 @@ __device__ __forceinline__ void hc_up_batch_body(
       const int row = (group + p) * 8 + r;
       uint4 a = make_uint4(0, 0, 0, 0), b = a;
       if (row < rows) {
-        const half* x = lora + row * 320 + g * 16;
+        const half* x = lora + row * Rank + g * 16;
         a = *reinterpret_cast<const uint4*>(x);
         b = *reinterpret_cast<const uint4*>(x + 8);
       }
@@ -85,8 +85,8 @@ __device__ __forceinline__ void hc_up_batch_body(
         const float gate_f = __half2float(gate);
         float v = 0.0f;
         if (row < rows) {
-          v = __half2float(
-              branches[row * 10240 + branch * 2560 + hidden_offset + h]);
+          v = __half2float(branches[row * (4 * Hidden) + branch * Hidden +
+                                    hidden_offset + h]);
         }
         const float s = sigmoid(gate_f);
         float mixed = 0.0f;
@@ -99,7 +99,7 @@ __device__ __forceinline__ void hc_up_batch_body(
         }
         if (branch == 0 && row < rows) {
           const int offset =
-              FullOutput ? row * 2560 + hidden_offset + h : row * hidden + h;
+              FullOutput ? row * Hidden + hidden_offset + h : row * hidden + h;
           out[offset] = __float2half_rn(div_full(mixed, 4.0f));
         }
       } else if (row < rows) {
@@ -110,17 +110,17 @@ __device__ __forceinline__ void hc_up_batch_body(
 }
 
 template <bool PairRows, int Warps, int Unroll, bool FuseMix,
-          bool FullOutput = false>
+          bool FullOutput = false, int Hidden = 2560, int Rank = 320>
 __global__ __launch_bounds__(32 * Warps, 4) void hc_up_batch(
     const half* lora, const half* packed, const half* branches, half* out,
     int rows, int hidden, int hidden_offset) {
-  hc_up_batch_body<PairRows, Warps, Unroll, FuseMix, FullOutput>(
+  hc_up_batch_body<PairRows, Warps, Unroll, FuseMix, FullOutput, Hidden, Rank>(
       lora, packed, branches, out, rows, hidden, hidden_offset, blockIdx.x,
       blockIdx.y);
 }
 
 template <bool PairRows, int Warps, bool WarpM16, int N = 352,
-          bool RoundPartials = false, int Unroll = 4>
+          bool RoundPartials = false, int Unroll = 4, int K = 10240>
 __device__ __forceinline__ void hc_down_partials_body(
     const half* __restrict__ x, const half* __restrict__ packed,
     float* __restrict__ partials, int rows, int block_x, int block_y,
@@ -136,7 +136,7 @@ __device__ __forceinline__ void hc_down_partials_body(
   const int output_quad = WarpM16 ? quad % 2 : quad;
   const int col = output_quad * 8 + r;
   const int row_base = WarpM16 ? (quad / 2) * 8 : group * 8;
-  const half* w = packed + static_cast<size_t>(tile) * 10240 * TileN;
+  const half* w = packed + static_cast<size_t>(tile) * K * TileN;
   float accum[PairRows ? 2 : 1][8] = {};
 #pragma unroll Unroll
   for (int g = 0; g < 32; ++g) {
@@ -150,7 +150,7 @@ __device__ __forceinline__ void hc_down_partials_body(
       const int row = row_base + p * 8 + r;
       uint4 a = make_uint4(0, 0, 0, 0), b = a;
       if (row < rows) {
-        const half* input = x + row * 10240 + kg * 16;
+        const half* input = x + row * K + kg * 16;
         a = *reinterpret_cast<const uint4*>(input);
         b = *reinterpret_cast<const uint4*>(input + 8);
       }
@@ -182,10 +182,10 @@ __device__ __forceinline__ void hc_down_partials_body(
 }
 
 template <bool PairRows, int Warps, bool WarpM16, int N = 352,
-          bool RoundPartials = false>
+          bool RoundPartials = false, int K = 10240>
 __global__ __launch_bounds__(32 * Warps, 4) void hc_down_partials(
     const half* x, const half* packed, float* partials, int rows) {
-  hc_down_partials_body<PairRows, Warps, WarpM16, N, RoundPartials>(
+  hc_down_partials_body<PairRows, Warps, WarpM16, N, RoundPartials, 4, K>(
       x, packed, partials, rows, blockIdx.x, blockIdx.y, blockIdx.z);
 }
 
@@ -214,21 +214,23 @@ __global__ void down_local_packet(const float* partials, half* output, int rank,
   output[index] = value;
 }
 
+template <int Rank, int Splits, int N>
 __global__ void down_replicated_reduce(const float* partials, half* lora,
                                        half* injection, int rows) {
+  constexpr int Columns = Rank + 4;
   const int index = blockIdx.x * blockDim.x + threadIdx.x;
-  if (index >= rows * 324) return;
-  const int row = index / 324, col = index % 324;
+  if (index >= rows * Columns) return;
+  const int row = index / Columns, col = index % Columns;
   float acc = 0.0f;
 #pragma unroll
-  for (int split = 0; split < 20; ++split)
-    acc = __fadd_rn(acc, partials[(split * rows + row) * 352 + col]);
+  for (int split = 0; split < Splits; ++split)
+    acc = __fadd_rn(acc, partials[(split * rows + row) * N + col]);
   const half value = __float2half_rn(acc);
-  if (col < 320) {
+  if (col < Rank) {
     const float x = div_full(__half2float(value), 4.0f);
-    lora[row * 320 + col] = __float2half_rn(__fmul_rn(x, sigmoid(x)));
+    lora[row * Rank + col] = __float2half_rn(__fmul_rn(x, sigmoid(x)));
   } else {
-    injection[row * 4 + col - 320] = value;
+    injection[row * 4 + col - Rank] = value;
   }
 }
 

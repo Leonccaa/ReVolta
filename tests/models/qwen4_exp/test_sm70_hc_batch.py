@@ -9,6 +9,7 @@ import torch
 from torch.nn import functional as F
 
 import vllm.envs as envs
+from vllm import _custom_ops as ops
 from vllm.distributed import parallel_state
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
 from vllm.models.qwen4_exp.nvidia import sm70_fp16_gemv as gemv
@@ -84,6 +85,33 @@ def test_up_pack_preserves_all_branch_bits(rank):
         restored.view(torch.int16),
         raw.view(4, 2560, 320)[:, rank * 640 : (rank + 1) * 640],
     )
+
+
+@pytest.mark.parametrize("dim,rank", [(2560, 320), (2048, 256)])
+def test_replicated_pack_matches_mma_weight_indices(dim, rank):
+    width = 4 * dim
+    for source_rows in (rank, rank + 16):
+        raw = torch.randint(-(2**15), 2**15, (source_rows, width), dtype=torch.int16)
+        packed = hc._pack_hc_batch_weight(raw.view(torch.float16), "down", None)
+        shape = (rank // 32 + 1, width // 16, 2, 32, 8)
+        assert packed.shape == shape and packed.is_contiguous()
+        tile, kg, half, col, element = torch.meshgrid(
+            *(torch.arange(n) for n in shape), indexing="ij"
+        )
+        n = tile * 32 + col
+        k = kg * 16 + half * 8 + element
+        expected = raw[n.clamp(max=source_rows - 1), k].masked_fill(n >= source_rows, 0)
+        assert torch.equal(packed.view(torch.int16), expected)
+
+    raw = torch.randint(-(2**15), 2**15, (width, rank), dtype=torch.int16)
+    packed = hc._pack_hc_batch_weight(raw.view(torch.float16), "up", None)
+    up_shape = (dim // 8, rank // 16, 2, 4, 8, 8)
+    assert packed.shape == up_shape and packed.is_contiguous()
+    tile, kg, half, branch, col, element = torch.meshgrid(
+        *(torch.arange(n) for n in up_shape), indexing="ij"
+    )
+    expected = raw[branch * dim + tile * 8 + col, kg * 16 + half * 8 + element]
+    assert torch.equal(packed.view(torch.int16), expected)
 
 
 @pytest.mark.parametrize(
@@ -214,6 +242,96 @@ def test_qwen4_hc_loader_keeps_full_unpacked_weights(config, monkeypatch):
     for layer in (down, up):
         assert type(layer.quant_method) is UnquantizedLinearMethod
         assert not hasattr(layer, "_sm70_qwen38_hc_batch_role")
+
+
+@pytest.fixture
+def replicated_hc_runtime(monkeypatch):
+    monkeypatch.setenv("VLLM_SM70_QWEN38_BATCH_FASTPATH", "1")
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
+    monkeypatch.setattr(
+        torch.backends.cuda,
+        "matmul",
+        SimpleNamespace(
+            allow_fp16_reduced_precision_reduction=False, allow_fp16_accumulation=False
+        ),
+    )
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+
+
+@pytest.mark.parametrize("dim,rank", [(2560, 320), (2048, 256)])
+@pytest.mark.parametrize("rows", [1, 2, 16, 17, 20, 32, 64])
+def test_replicated_hc_admission_and_fake(rows, dim, rank, replicated_hc_runtime):
+    x = torch.empty((rows, 4 * dim), device="meta", dtype=torch.float16)
+    down = x.new_empty((rank // 32 + 1, dim // 4, 2, 32, 8))
+    up = x.new_empty((dim // 8, rank // 16, 2, 4, 8, 8))
+    assert hc._replicated_runtime_ok(x, down, up, True) == (rows in (2, 16, 20))
+    assert not hc._replicated_runtime_ok(x, down, up, False)
+    assert not hc._replicated_runtime_ok(x, down[:3], up, True)
+    fake = torch.ops.vllm.qwen38_sm70_fp16_fused_hc(x, x, x, down, up, True)
+    assert tuple(t.shape for t in fake) == ((rows, dim), (rows, 4))
+    mixer = torch.ops.vllm.qwen38_sm70_fp16_fused_hc_no_combine(x, x, x, down, up)
+    assert mixer.shape == (rows, dim)
+
+
+@pytest.mark.parametrize(
+    "method,opt_in", [("mtp", False), ("mtp", True), ("dflash", True)]
+)
+def test_qwen4_replicated_hc_loader_and_dispatch(
+    config, monkeypatch, replicated_hc_runtime, method, opt_in
+):
+    config.speculative_config = SimpleNamespace(method=method)
+    group = SimpleNamespace(
+        rank_in_group=1, world_size=4, device_communicator=SimpleNamespace(ca_comm=None)
+    )
+    monkeypatch.setattr(parallel_state, "_TP", group)
+    monkeypatch.setattr(hc.current_platform, "is_device_capability", lambda _: True)
+    monkeypatch.setattr(hc.current_platform, "is_cpu", lambda: False)
+    monkeypatch.setattr(hc, "use_sm70_decode_graph_semantics", lambda: True)
+    monkeypatch.setenv("VLLM_SM70_QWEN38_FUSED_HC_FP16", "1")
+    monkeypatch.setenv("VLLM_SM70_MTP_HC_BATCH", "1")
+    monkeypatch.setenv("VLLM_SM70_QWEN38_HC_REPLICATED", str(int(opt_in)))
+    monkeypatch.setenv("VLLM_SM70_QWEN38_HC_PREFER_REPLICATED", "0")
+    monkeypatch.setenv("VLLM_SM70_QWEN4_EXP_ONLINE_QPN8", "0")
+    monkeypatch.setattr(ops, "supports_sm70_qwen38_hc_batch", lambda: True)
+    monkeypatch.setattr(ops, "supports_sm70_qwen38_hc_replicated", lambda: True)
+    calls = []
+
+    def run(x, down, up, partials, lora, block, injection):
+        m = x.shape[0]
+        calls.append((down, up))
+        assert (partials.shape, partials.dtype) == ((16, m, 288), torch.float32)
+        assert lora.shape == (m, 256)
+        block.fill_(1)
+        injection.fill_(2)
+
+    monkeypatch.setattr(ops, "sm70_qwen38_hc_replicated", run)
+    config_hc = HyperConnectionConfig(
+        hidden_size=2048, hc_lowrank=256, params_dtype=torch.half
+    )
+    rows = 4 if method == "mtp" else 8
+    for combined in (True, False):
+        module = GatedResidual(config_hc, use_combine=combined)
+        hc.enable_qwen38_sm70_fp16_fused_hc(module, torch.float16, config)
+        down = (
+            module.input_mix_weight_down_block_inject
+            if combined
+            else module.input_mix_weight_down
+        )
+        up = module.input_mix_weight_up
+        for layer in (down, up):
+            assert hasattr(layer, "_sm70_qwen38_hc_batch_role") == opt_in
+            layer.quant_method.process_weights_after_loading(layer)
+        x = torch.zeros(rows, 8192, dtype=torch.float16)
+        block, injection = module._project(x)
+        assert block.shape == (rows, 2048)
+        assert (injection is not None) == combined
+        if opt_in:
+            assert calls[-1][0] is down._sm70_qwen38_hc_batch_packed
+            assert calls[-1][1] is up._sm70_qwen38_hc_batch_packed
+            assert torch.all(block == 1)
+            if combined:
+                assert torch.all(injection == 2)
+    assert len(calls) == 2 * int(opt_in)
 
 
 def test_qwen4_hc_matches_dense(monkeypatch):

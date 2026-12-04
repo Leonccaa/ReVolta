@@ -36,6 +36,7 @@ _HC_HIDDEN = _HC_COUNT * _HC_DIM
 _QWEN4_HC_DIM = 2048
 _QWEN4_HC_RANK = 256
 _HC_GEOMETRIES = ((_HC_DIM, _HC_RANK), (_QWEN4_HC_DIM, _QWEN4_HC_RANK))
+_HC_RANK_BY_WIDTH = {dim * _HC_COUNT: rank for dim, rank in _HC_GEOMETRIES}
 
 
 def _mtp_batch_runtime_contract(vllm_config=None) -> bool:
@@ -58,28 +59,66 @@ def _pack_hc_batch_weight(
     if weight.dtype != torch.float16 or (rank is not None and not 0 <= rank < 4):
         raise ValueError("HC batch packing requires FP16 and a TP4 rank")
     weight = weight.detach()
+    if rank is None:
+        for dim, lora_rank in _HC_GEOMETRIES:
+            width = dim * _HC_COUNT
+            if role == "down" and weight.shape in (
+                (lora_rank, width),
+                (lora_rank + 16, width),
+            ):
+                # Final mixers have no injection rows. Their pack leaves those
+                # rows zero and uses the same N32 tiles as the combined down.
+                padded = weight.new_zeros((lora_rank + 32, width))
+                padded[: weight.shape[0]].copy_(weight)
+                return (
+                    padded.reshape(-1, 32, width // 16, 2, 8)
+                    .permute(0, 2, 3, 1, 4)
+                    .contiguous()
+                )
+            if role == "up" and weight.shape == (width, lora_rank):
+                return (
+                    weight.reshape(_HC_COUNT, dim // 8, 8, lora_rank // 16, 2, 8)
+                    .permute(1, 3, 4, 0, 2, 5)
+                    .contiguous()
+                )
+        raise ValueError("Unsupported HC batch weight role/geometry")
     if role == "down" and weight.shape == (_HC_RANK, _HC_HIDDEN):
         # Final mixers have no injection rows; zero rows keep the HC LL layout.
         weight = torch.nn.functional.pad(weight, (0, 0, 0, 16))
     if role == "down" and weight.shape == (336, 10240):
-        if rank is None:
-            padded = weight.new_zeros((352, 10240))
-            padded[:336].copy_(weight)
-            return padded.reshape(11, 32, 640, 2, 8).permute(0, 2, 3, 1, 4).contiguous()
         padded = weight.new_zeros((96, 10240))
         padded[:88].copy_(weight[rank * 80 : rank * 80 + 88])
         return padded.reshape(3, 32, 640, 2, 8).permute(0, 2, 3, 1, 4).contiguous()
     if role == "up" and weight.shape == (10240, 320):
         shard = weight.reshape(4, 2560, 320)
-        if rank is not None:
-            shard = shard[:, rank * 640 : (rank + 1) * 640]
+        shard = shard[:, rank * 640 : (rank + 1) * 640]
         return (
             shard.contiguous()
-            .reshape(4, 320 if rank is None else 80, 8, 20, 2, 8)
+            .reshape(4, 80, 8, 20, 2, 8)
             .permute(1, 3, 4, 0, 2, 5)
             .contiguous()
         )
     raise ValueError("Unsupported HC batch weight role/geometry")
+
+
+def _use_replicated_hc_batch() -> bool:
+    from vllm import _custom_ops as ops
+    from vllm.distributed.parallel_state import get_tp_group
+
+    # VLLM_SM70_QWEN38_HC_PREFER_REPLICATED selects the replicated packs even
+    # when custom all-reduce is (force-)enabled as fully connected.
+    # 1CatAI #900 is opt-in on this branch (VLLM_SM70_QWEN38_HC_REPLICATED=1).
+    prefer = envs.VLLM_SM70_QWEN38_HC_PREFER_REPLICATED
+    if (
+        get_tp_hc_ll() is not None
+        or not (prefer or envs.VLLM_SM70_QWEN38_HC_REPLICATED)
+        or torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
+    ):
+        return False
+    ca = getattr(get_tp_group().device_communicator, "ca_comm", None)
+    return (
+        prefer or not (ca is not None and not ca.disabled and ca.fully_connected)
+    ) and ops.supports_sm70_qwen38_hc_replicated()
 
 
 def _prepare_hc_batch_weight(layer: nn.Module) -> None:
@@ -92,21 +131,7 @@ def _prepare_hc_batch_weight(layer: nn.Module) -> None:
     if not ops.supports_sm70_qwen38_hc_batch():
         raise RuntimeError("Rebuild the SM70 extension for batched HC")
     rank: int | None = get_tp_group().rank_in_group
-    ca = getattr(get_tp_group().device_communicator, "ca_comm", None)
-    # VLLM_SM70_QWEN38_HC_PREFER_REPLICATED selects the replicated packs even
-    # when custom all-reduce is (force-)enabled as fully connected.
-    # 1CatAI #900 is opt-in on this branch (VLLM_SM70_QWEN38_HC_REPLICATED=1).
-    if get_tp_hc_ll() is None and (
-        (
-            envs.VLLM_SM70_QWEN38_HC_PREFER_REPLICATED
-            or (
-                envs.VLLM_SM70_QWEN38_HC_REPLICATED
-                and not (ca is not None and not ca.disabled and ca.fully_connected)
-            )
-        )
-        and not torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
-        and ops.supports_sm70_qwen38_hc_replicated()
-    ):
+    if _use_replicated_hc_batch():
         if envs.VLLM_SM70_QWEN38_HC_PREFER_REPLICATED:
             logger.info_once(
                 "SM70 batched HC: replicated FP32 packs preferred by "
@@ -163,23 +188,26 @@ def _batch_runtime_ok(x, packed_down, packed_up, concurrent_batch=False) -> bool
 
 
 def _replicated_runtime_ok(x, down, up, concurrent_batch):
+    if x.ndim != 2:
+        return False
+    rows, width = x.shape
+    rank = _HC_RANK_BY_WIDTH.get(width)
     return bool(
         concurrent_batch
         and envs.VLLM_SM70_QWEN38_BATCH_FASTPATH
         and not envs.VLLM_BATCH_INVARIANT
         and not torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
         and not torch.backends.cuda.matmul.allow_fp16_accumulation
-        and x.ndim == 2
-        and (2 <= x.shape[0] <= 16 or x.shape[0] == 20)
-        and x.shape[1] == _HC_HIDDEN
+        and (2 <= rows <= 16 or rows == 20)
+        and rank is not None
         and x.is_cuda
         and x.dtype == torch.float16
         and x.is_contiguous()
         and x.data_ptr() % 16 == 0
         and down is not None
         and up is not None
-        and down.shape == (11, 640, 2, 32, 8)
-        and up.shape == (320, 20, 2, 4, 8, 8)
+        and down.shape == (rank // 32 + 1, width // 16, 2, 32, 8)
+        and up.shape == (width // (_HC_COUNT * 8), rank // 16, 2, _HC_COUNT, 8, 8)
         and all(
             w.device == x.device
             and w.dtype == x.dtype
@@ -542,6 +570,31 @@ def maybe_apply_sm70_hc_prefill_down(
     return torch.ops.vllm.sm70_hc_prefill_down(x, weight)
 
 
+def _apply_replicated_hc_batch(
+    x: torch.Tensor,
+    packed_down: torch.Tensor | None,
+    packed_up: torch.Tensor | None,
+    concurrent_batch: bool,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    if not _replicated_runtime_ok(x, packed_down, packed_up, concurrent_batch):
+        return None
+    from vllm import _custom_ops as ops
+
+    if not ops.supports_sm70_qwen38_hc_replicated():
+        return None
+    m, width = x.shape
+    rank = _HC_RANK_BY_WIDTH[width]
+    partials = x.new_empty((width // 512, m, rank + 32), dtype=torch.float32)
+    lora, block, injection = (
+        x.new_empty((m, n)) for n in (rank, width // _HC_COUNT, _HC_COUNT)
+    )
+    ops.sm70_qwen38_hc_replicated(
+        x, packed_down, packed_up, partials, lora, block, injection
+    )
+    logger.info_once("SM70 batched HC uses replicated FP32 MMA without TP transport.")
+    return block, injection
+
+
 def _qwen38_sm70_fp16_fused_hc(
     x: torch.Tensor,
     down_weight: torch.Tensor,
@@ -563,20 +616,9 @@ def _qwen38_sm70_fp16_fused_hc(
     ):
         return ll.project(x.contiguous(), packed_down, packed_up)
 
-    if _replicated_runtime_ok(x, packed_down, packed_up, concurrent_batch):
-        from vllm import _custom_ops as ops
-
-        if ops.supports_sm70_qwen38_hc_replicated():
-            m = x.shape[0]
-            partials = x.new_empty((20, m, 352), dtype=torch.float32)
-            lora, block, injection = (x.new_empty((m, n)) for n in (320, 2560, 4))
-            ops.sm70_qwen38_hc_replicated(
-                x, packed_down, packed_up, partials, lora, block, injection
-            )
-            logger.info_once(
-                "SM70 batched HC uses replicated FP32 MMA without TP transport."
-            )
-            return block, injection
+    replicated = _apply_replicated_hc_batch(x, packed_down, packed_up, concurrent_batch)
+    if replicated is not None:
+        return replicated
     if _batch_runtime_ok(x, packed_down, packed_up, concurrent_batch):
         from vllm.distributed.parallel_state import get_tp_group
 
@@ -849,7 +891,7 @@ def maybe_apply_qwen38_sm70_fp16_fused_hc(
 def enable_qwen38_sm70_fp16_fused_hc(
     module: nn.Module, dtype: torch.dtype, vllm_config=None
 ) -> None:
-    """Mark exact base-model HC modules for the fused M=1 route."""
+    """Mark exact base-model HC modules for the fused projection routes."""
     ll_enabled = get_tp_hc_ll() is not None
     fused_enabled = envs.VLLM_SM70_QWEN38_FUSED_HC_FP16
     if (
@@ -862,9 +904,18 @@ def enable_qwen38_sm70_fp16_fused_hc(
         return
 
     enabled_count = 0
-    tp4 = (
-        vllm_config or get_current_vllm_config()
-    ).parallel_config.tensor_parallel_size == 4
+    config = vllm_config or get_current_vllm_config()
+    tp4 = config.parallel_config.tensor_parallel_size == 4
+    mtp_batch = _mtp_batch_runtime_contract(config)
+    matmul = torch.backends.cuda.matmul
+    fp32_partials = not matmul.allow_fp16_reduced_precision_reduction
+    concurrent_batch = bool(
+        envs.VLLM_SM70_QWEN38_BATCH_FASTPATH
+        and _batch_runtime_contract(config)
+        and tp4
+        # MTP uses the concurrent schedule when its partials are FP32.
+        and (not mtp_batch or (envs.VLLM_SM70_MTP_HC_BATCH and fp32_partials))
+    )
     qwen4_count = 0
     for child in module.modules():
         dim = getattr(child, "hidden_size", None)
@@ -889,68 +940,59 @@ def enable_qwen38_sm70_fp16_fused_hc(
             child._sm70_qwen38_fp16_fused_hc_no_combine = True
             enabled_count += 1
             continue
-        if not (
-            getattr(child, "use_combine", False)
-            and (dim, rank) in _HC_GEOMETRIES
-            and getattr(child, "hc_count", None) == _HC_COUNT
-            and hasattr(child, "input_mix_weight_down_block_inject")
-            and hasattr(child, "input_mix_weight_up")
+        if (dim, rank) not in _HC_GEOMETRIES or (
+            getattr(child, "hc_count", None) != _HC_COUNT
+            or not hasattr(child, "input_mix_weight_up")
         ):
             continue
+        down = getattr(child, "input_mix_weight_down_block_inject", None)
+        combined = getattr(child, "use_combine", True)
         if dim == _QWEN4_HC_DIM:
-            if fused_enabled:
+            if not fused_enabled:
+                continue
+            if combined and down is not None:
                 child._sm70_qwen38_fp16_fused_hc = True
                 qwen4_count += 1
-            continue
-        child._sm70_qwen38_fp16_fused_hc = True
-        if ll_enabled:
-            child.input_mix_weight_down_block_inject._sm70_hc_ll_enabled = True
-        # The generic operator changes FP32 reduction association. Enable it
-        # for the quality-equivalent no-speculative policy; verifier/draft and
-        # batch-invariant execution retain their existing reductions.
-        config = vllm_config or get_current_vllm_config()
-        child.input_mix_weight_down_block_inject._sm70_fp16_gemv_silu_ranges = (
-            config.speculative_config is None and not envs.VLLM_BATCH_INVARIANT
-        )
-        child.input_mix_weight_down_block_inject._sm70_hc_down_fixed_order = (
-            config.kernel_config.sm70_hc_down_fixed_order
-        )
-        fp32_partials = (
-            not torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
-        )
-        concurrent_batch = bool(
-            envs.VLLM_SM70_QWEN38_BATCH_FASTPATH
-            and _batch_runtime_contract(vllm_config)
-            and tp4
-            # The default worker disables FP16 partial reductions. Reuse the
-            # batch operator's FP32-partial schedule for that MTP policy rather
-            # than falling back to two full, replicated projections. The
-            # legacy FP16-partial policy retains its own qualified schedule.
-            and (
-                not _mtp_batch_runtime_contract(vllm_config)
-                or (envs.VLLM_SM70_MTP_HC_BATCH and fp32_partials)
-            )
-        )
-        # Only HC's packed collective owns exactly four TP shards. Local router
-        # and shared-expert kernels use the independent MTP admission above.
-        if tp4 and (
-            ll_enabled
-            or concurrent_batch
-            or (
-                envs.VLLM_SM70_MTP_HC_BATCH and _mtp_batch_runtime_contract(vllm_config)
-            )
-        ):
-            for role, layer in (
-                ("down", child.input_mix_weight_down_block_inject),
-                ("up", child.input_mix_weight_up),
+                if not (concurrent_batch and _use_replicated_hc_batch()):
+                    continue
+            elif (
+                not combined
+                and hasattr(child, "input_mix_weight_down")
+                and concurrent_batch
+                and _use_replicated_hc_batch()
             ):
-                if type(layer.quant_method) is UnquantizedLinearMethod:
-                    layer.quant_method = Qwen38SM70FP16LinearMethod()
-                if not isinstance(layer.quant_method, Qwen38SM70FP16LinearMethod):
-                    raise RuntimeError("Batched HC requires checkpoint-FP16 linears")
-                layer._sm70_qwen38_hc_batch_role = role
-                layer._sm70_qwen38_hc_batch_concurrent = concurrent_batch
-        enabled_count += 1
+                down = child.input_mix_weight_down
+                child._sm70_qwen38_fp16_fused_hc_no_combine = True
+                qwen4_count += 1
+            else:
+                continue
+        else:
+            if not combined or down is None:
+                continue
+            child._sm70_qwen38_fp16_fused_hc = True
+            if ll_enabled:
+                down._sm70_hc_ll_enabled = True
+            # Use the reassociated GEMV only for the established no-spec policy.
+            down._sm70_fp16_gemv_silu_ranges = (
+                config.speculative_config is None and not envs.VLLM_BATCH_INVARIANT
+            )
+            down._sm70_hc_down_fixed_order = (
+                config.kernel_config.sm70_hc_down_fixed_order
+            )
+            enabled_count += 1
+            if not tp4 or not (
+                ll_enabled
+                or concurrent_batch
+                or (envs.VLLM_SM70_MTP_HC_BATCH and mtp_batch)
+            ):
+                continue
+        for role, layer in (("down", down), ("up", child.input_mix_weight_up)):
+            if type(layer.quant_method) is UnquantizedLinearMethod:
+                layer.quant_method = Qwen38SM70FP16LinearMethod()
+            if not isinstance(layer.quant_method, Qwen38SM70FP16LinearMethod):
+                raise RuntimeError("Batched HC requires checkpoint-FP16 linears")
+            layer._sm70_qwen38_hc_batch_role = role
+            layer._sm70_qwen38_hc_batch_concurrent = concurrent_batch
 
     if enabled_count:
         logger.info_once(
@@ -987,9 +1029,14 @@ def _qwen38_sm70_fp16_fused_hc_no_combine(
     packed_down: torch.Tensor,
     packed_up: torch.Tensor,
 ) -> torch.Tensor:
-    ll = get_tp_hc_ll()
-    if ll is not None and x.shape[0] <= MAX_ROWS:
-        return ll.project(x.contiguous(), packed_down, packed_up)[0]
+    if x.shape[-1] == _HC_HIDDEN:
+        ll = get_tp_hc_ll()
+        if ll is not None and x.shape[0] <= MAX_ROWS:
+            return ll.project(x.contiguous(), packed_down, packed_up)[0]
+    else:
+        replicated = _apply_replicated_hc_batch(x, packed_down, packed_up, True)
+        if replicated is not None:
+            return replicated[0]
     lora = torch.ops.vllm.qwen4_exp_hc_silu(
         torch.nn.functional.linear(x, down_weight), _HC_COUNT
     )
@@ -1004,7 +1051,7 @@ def _qwen38_sm70_fp16_fused_hc_no_combine_fake(
     packed_down: torch.Tensor,
     packed_up: torch.Tensor,
 ) -> torch.Tensor:
-    return x.new_empty((*x.shape[:-1], _HC_DIM))
+    return x.new_empty((*x.shape[:-1], x.shape[-1] // _HC_COUNT))
 
 
 direct_register_custom_op(

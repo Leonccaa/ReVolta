@@ -893,6 +893,50 @@ void sm70_qwen38_hc_up_local(torch::Tensor lora, torch::Tensor packed,
 #endif
 }
 
+#if !defined(USE_ROCM)
+template <int Hidden, int Rank>
+static void launch_sm70_hc_replicated(const torch::Tensor& input,
+                                      const torch::Tensor& packed_down,
+                                      const torch::Tensor& packed_up,
+                                      const torch::Tensor& partials,
+                                      const torch::Tensor& lora,
+                                      const torch::Tensor& output,
+                                      const torch::Tensor& injection) {
+  constexpr int K = 4 * Hidden;
+  constexpr int Splits = K / 512;
+  constexpr int N = ((Rank + 4 + 31) / 32) * 32;
+  const int m = input.size(0);
+  TORCH_CHECK(
+      packed_down.sizes() == at::IntArrayRef({N / 32, K / 16, 2, 32, 8}) &&
+          packed_up.sizes() ==
+              at::IntArrayRef({Hidden / 8, Rank / 16, 2, 4, 8, 8}) &&
+          lora.sizes() == at::IntArrayRef({m, Rank}) &&
+          output.sizes() == at::IntArrayRef({m, Hidden}) &&
+          injection.sizes() == at::IntArrayRef({m, 4}) && partials.is_cuda() &&
+          partials.device() == input.device() &&
+          partials.scalar_type() == at::kFloat && partials.is_contiguous() &&
+          partials.sizes() == at::IntArrayRef({Splits, m, N}),
+      "Invalid replicated batch HC geometry");
+  const auto stream = c10::cuda::getCurrentCUDAStream().stream();
+  vllm::qwen38_hc_batch::hc_down_partials<false, 1, false, N, false, K>
+      <<<dim3(N / 32, (m + 7) / 8, Splits), 32, 0, stream>>>(
+          reinterpret_cast<const half*>(input.data_ptr()),
+          reinterpret_cast<const half*>(packed_down.data_ptr()),
+          partials.data_ptr<float>(), m);
+  vllm::qwen38_hc_batch::down_replicated_reduce<Rank, Splits, N>
+      <<<(m * (Rank + 4) + 127) / 128, 128, 0, stream>>>(
+          partials.data_ptr<float>(), reinterpret_cast<half*>(lora.data_ptr()),
+          reinterpret_cast<half*>(injection.data_ptr()), m);
+  vllm::qwen38_hc_batch::hc_up_batch<false, 1, 4, true, false, Hidden, Rank>
+      <<<dim3(Hidden / 8, (m + 7) / 8), 32, 0, stream>>>(
+          reinterpret_cast<const half*>(lora.data_ptr()),
+          reinterpret_cast<const half*>(packed_up.data_ptr()),
+          reinterpret_cast<const half*>(input.data_ptr()),
+          reinterpret_cast<half*>(output.data_ptr()), m, Hidden, 0);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+#endif
+
 void sm70_qwen38_hc_replicated(torch::Tensor input, torch::Tensor packed_down,
                                torch::Tensor packed_up, torch::Tensor partials,
                                torch::Tensor lora, torch::Tensor output,
@@ -904,9 +948,9 @@ void sm70_qwen38_hc_replicated(torch::Tensor input, torch::Tensor packed_down,
   const at::cuda::OptionalCUDAGuard guard(device_of(input));
   TORCH_CHECK(vllm::custom_allreduce_current_device_is_sm70() &&
                   input.dim() == 2 && input.size(0) >= 2 &&
-                  input.size(0) <= 20 && input.size(1) == 10240,
-              "Replicated batch HC requires SM70 [2..20, 10240] input");
-  const int m = input.size(0);
+                  input.size(0) <= 20 &&
+                  (input.size(1) == 10240 || input.size(1) == 8192),
+              "Replicated batch HC requires SM70 [2..20, 10240 or 8192] input");
   for (const auto& tensor :
        {input, packed_down, packed_up, lora, output, injection})
     TORCH_CHECK(tensor.is_cuda() && tensor.device() == input.device() &&
@@ -914,33 +958,13 @@ void sm70_qwen38_hc_replicated(torch::Tensor input, torch::Tensor packed_down,
                     tensor.is_contiguous() &&
                     reinterpret_cast<uintptr_t>(tensor.data_ptr()) % 16 == 0,
                 "Replicated batch HC requires aligned contiguous FP16 tensors");
-  TORCH_CHECK(packed_down.sizes() == at::IntArrayRef({11, 640, 2, 32, 8}) &&
-                  packed_up.sizes() == at::IntArrayRef({320, 20, 2, 4, 8, 8}) &&
-                  lora.sizes() == at::IntArrayRef({m, 320}) &&
-                  output.sizes() == at::IntArrayRef({m, 2560}) &&
-                  injection.sizes() == at::IntArrayRef({m, 4}) &&
-                  partials.is_cuda() && partials.device() == input.device() &&
-                  partials.scalar_type() == at::kFloat &&
-                  partials.is_contiguous() &&
-                  partials.sizes() == at::IntArrayRef({20, m, 352}),
-              "Invalid replicated batch HC geometry");
-  const auto stream = c10::cuda::getCurrentCUDAStream().stream();
-  vllm::qwen38_hc_batch::hc_down_partials<false, 1, false, 352>
-      <<<dim3(11, (m + 7) / 8, 20), 32, 0, stream>>>(
-          reinterpret_cast<const half*>(input.data_ptr()),
-          reinterpret_cast<const half*>(packed_down.data_ptr()),
-          partials.data_ptr<float>(), m);
-  vllm::qwen38_hc_batch::
-      down_replicated_reduce<<<(m * 324 + 127) / 128, 128, 0, stream>>>(
-          partials.data_ptr<float>(), reinterpret_cast<half*>(lora.data_ptr()),
-          reinterpret_cast<half*>(injection.data_ptr()), m);
-  vllm::qwen38_hc_batch::hc_up_batch<false, 1, 4, true>
-      <<<dim3(320, (m + 7) / 8), 32, 0, stream>>>(
-          reinterpret_cast<const half*>(lora.data_ptr()),
-          reinterpret_cast<const half*>(packed_up.data_ptr()),
-          reinterpret_cast<const half*>(input.data_ptr()),
-          reinterpret_cast<half*>(output.data_ptr()), m, 2560, 0);
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  if (input.size(1) == 10240) {
+    launch_sm70_hc_replicated<2560, 320>(input, packed_down, packed_up,
+                                         partials, lora, output, injection);
+  } else {
+    launch_sm70_hc_replicated<2048, 256>(input, packed_down, packed_up,
+                                         partials, lora, output, injection);
+  }
 #endif
 }
 

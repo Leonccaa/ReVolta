@@ -93,18 +93,23 @@ def test_local_hc_fp32_arithmetic_and_disjoint_tp_packets(m):
 
 
 @torch.inference_mode()
-def test_replicated_hc_m20_fp32_reference_and_changed_input_graph():
-    m = 20
+@pytest.mark.parametrize(
+    "m,dim,rank", [(20, 2560, 320), (4, 2048, 256), (16, 2048, 256)]
+)
+def test_replicated_hc_fp32_reference_and_changed_input_graph(m, dim, rank):
+    width = 4 * dim
     torch.manual_seed(20261005)
-    x = (torch.randn(m, 10240, device="cuda") * 0.125).half()
-    down = (torch.randn(336, 10240, device="cuda") * 0.005).half()
-    up = (torch.randn(10240, 320, device="cuda") * 0.005).half()
-    down[324:] = 0
+    x = (torch.randn(m, width, device="cuda") * 0.125).half()
+    down = (torch.randn(rank + 16, width, device="cuda") * 0.005).half()
+    up = (torch.randn(width, rank, device="cuda") * 0.005).half()
+    down[rank + 4 :] = 0
     packed_down = _pack_hc_batch_weight(down, "down", None)
     packed_up = _pack_hc_batch_weight(up, "up", None)
-    partials = torch.empty(20, m, 352, dtype=torch.float32, device="cuda")
-    lora = torch.empty(m, 320, dtype=torch.float16, device="cuda")
-    block = torch.empty(m, 2560, dtype=torch.float16, device="cuda")
+    partials = torch.empty(
+        width // 512, m, rank + 32, dtype=torch.float32, device="cuda"
+    )
+    lora = torch.empty(m, rank, dtype=torch.float16, device="cuda")
+    block = torch.empty(m, dim, dtype=torch.float16, device="cuda")
     injection = torch.empty(m, 4, dtype=torch.float16, device="cuda")
 
     def run():
@@ -114,12 +119,12 @@ def test_replicated_hc_m20_fp32_reference_and_changed_input_graph():
 
     def check():
         projected = (x.float() @ down.float().T).half()
-        expected_lora = hc_silu(projected[:, :320], 4)
+        expected_lora = hc_silu(projected[:, :rank], 4)
         gates = (expected_lora.float() @ up.float().T).half()
         expected = hc_gate_mix(x, gates, 4)
         torch.testing.assert_close(block, expected, rtol=0.003, atol=0.003)
         torch.testing.assert_close(
-            injection, projected[:, 320:324], rtol=0.003, atol=0.003
+            injection, projected[:, rank : rank + 4], rtol=0.003, atol=0.003
         )
         assert torch.isfinite(block).all()
 

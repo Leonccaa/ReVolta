@@ -155,8 +155,12 @@ class ReasoningParser:
         model_output: str,
         token_ids: Sequence[int],
         request: "ChatCompletionRequest | ResponsesRequest",
+        prompt_token_ids: Sequence[int] | None = None,
     ) -> tuple[str | None, str | None]:
-        """Token-aware entry point; legacy parsers keep their existing split."""
+        """Token-aware entry point; legacy parsers keep their existing split.
+
+        Callers pass the prompt token IDs when they have them, for parsers
+        whose chat template can close reasoning in the prompt."""
         return self.extract_reasoning(model_output, request)
 
     def is_reasoning_output_end(

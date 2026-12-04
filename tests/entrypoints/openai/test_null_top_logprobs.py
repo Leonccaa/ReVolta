@@ -76,7 +76,7 @@ def test_logprobs_rendered_when_top_is_null(mode, top):
             assert single.to_sampling_params(10, {}).logprobs == (top or 0)
             response = asyncio.run(
                 batch.chat_completion_full_generator_batch(
-                    batch_request,
+                    [single],
                     [_generate([output])],
                     "test",
                     "test",

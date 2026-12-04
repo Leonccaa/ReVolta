@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import json
 from types import SimpleNamespace
 
+import gguf
 import pytest
 import torch
-from safetensors.torch import load_file
+from safetensors.torch import load_file, save_file
 
 from vllm.config import ECTransferConfig
 from vllm.config.multimodal import MultiModalConfig
@@ -22,12 +24,21 @@ from vllm.multimodal.inputs import (
     PlaceholderRange,
 )
 from vllm.v1.worker.cpu import encoder_worker
-from vllm.v1.worker.cpu.mtmd import encoder, native
+from vllm.v1.worker.cpu.mtmd import convert, encoder, native
 from vllm.v1.worker.gpu import ec_connector
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 
 
-def test_mtmd_uses_server_image_budget(monkeypatch):
+@pytest.mark.parametrize(
+    "architecture",
+    ["Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration"],
+)
+def test_mtmd_uses_server_image_budget(monkeypatch, architecture):
+    monkeypatch.setattr(encoder.sys, "platform", "linux")
+    monkeypatch.setattr(encoder.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(
+        encoder, "current_platform", SimpleNamespace(is_cpu=lambda: True)
+    )
     image = {"image_mean": [0.5] * 3, "image_std": [0.5] * 3}
     monkeypatch.setattr(encoder, "MtmdLibrary", lambda: None)
     monkeypatch.setattr(encoder, "processor_configs", lambda *args: (image, image))
@@ -52,13 +63,61 @@ def test_mtmd_uses_server_image_budget(monkeypatch):
     )
     model = SimpleNamespace(
         model="test",
-        architecture=encoder._QWEN,
+        architecture=architecture,
+        get_multimodal_config=MultiModalConfig,
         hf_config=SimpleNamespace(vision_config=vision),
         dtype=torch.float32,
     )
-    instance = encoder.MtmdEncoder(SimpleNamespace(model_config=model))
+    config = SimpleNamespace(
+        model_config=model,
+        ec_transfer_config=ECTransferConfig(
+            ec_connector="ECExampleConnector", ec_role="ec_producer"
+        ),
+    )
+    encoder.validate_mtmd_config(config)
+    instance = encoder.MtmdEncoder(config)
     assert instance.context.max_tokens == 256
     assert instance.context.max_tokens != 64
+
+
+def test_mtmd_converts_qwen4_moe_projector(tmp_path, monkeypatch):
+    monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path / "cache"))
+    config = {
+        "model_type": "qwen4_moe",
+        "vision_config": {
+            "depth": 1,
+            "out_hidden_size": 2048,
+            "patch_size": 16,
+            "spatial_merge_size": 2,
+            "hidden_size": 2,
+            "intermediate_size": 4,
+            "num_heads": 1,
+            "num_position_embeddings": 4,
+            "deepstack_visual_indexes": [],
+        },
+    }
+    processor = {
+        "image_mean": [0.5] * 3,
+        "image_std": [0.5] * 3,
+        "size": {"longest_edge": 1024},
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    (tmp_path / "tokenizer.json").write_text('{"added_tokens": []}')
+    (tmp_path / "preprocessor_config.json").write_text(json.dumps(processor))
+    (tmp_path / "video_preprocessor_config.json").write_text(json.dumps(processor))
+    save_file(
+        {
+            "model.visual.merger.linear_fc2.bias": torch.ones(2048),
+            "model.language_model.embed_tokens.weight": torch.ones(1, 2048),
+        },
+        tmp_path / "model.safetensors",
+    )
+
+    _, projector = convert.prepare_gguf(tmp_path, processor, processor)
+
+    reader = gguf.GGUFReader(projector)
+    assert [tensor.name for tensor in reader.tensors] == ["mm.2.bias"]
+    assert reader.fields["clip.vision.projection_dim"].contents() == 2048
 
 
 @pytest.mark.parametrize(

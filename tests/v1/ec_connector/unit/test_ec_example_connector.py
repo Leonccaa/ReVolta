@@ -841,3 +841,21 @@ def test_consumer_without_encoder_rejects_wrong_row_count(
 
     assert consumer.ensure_cache_available(request, 0) is admitted
     assert consumer.take_unavailable_requests() == (set() if admitted else {"req"})
+
+
+def test_qwen4_moe_consumer_requires_remote_encoding(
+    mock_vllm_config_producer, mock_vllm_config_consumer
+):
+    mock_vllm_config_consumer.is_ec_consumer_only = True
+    mock_vllm_config_consumer.model_config.architecture = (
+        "Qwen4MoeForConditionalGeneration"
+    )
+    consumer = ECExampleConnector(mock_vllm_config_consumer, ECConnectorRole.SCHEDULER)
+    request = MockRequest("req", ["h"], [2])
+
+    assert not consumer.ensure_cache_available(request, 0)
+    assert consumer.take_unavailable_requests() == {"req"}
+
+    producer = ECExampleConnector(mock_vllm_config_producer, ECConnectorRole.WORKER)
+    producer.save_caches({"h": torch.ones(2, 4)}, "h")
+    assert consumer.ensure_cache_available(request, 0)

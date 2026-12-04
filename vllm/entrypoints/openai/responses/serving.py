@@ -852,7 +852,9 @@ class OpenAIServingResponses(OpenAIServing):
             if final_output.finish_reason == "length":
                 status = "incomplete"
 
-            output = self._make_response_output_items(request, final_output, tokenizer)
+            output = self._make_response_output_items(
+                request, final_output, tokenizer, final_res.prompt_token_ids
+            )
 
             if request.enable_response_messages:
                 input_messages = context.input_messages
@@ -1025,6 +1027,7 @@ class OpenAIServingResponses(OpenAIServing):
         request: ResponsesRequest,
         final_output: CompletionOutput,
         tokenizer: TokenizerLike,
+        prompt_token_ids: Sequence[int] | None,
     ) -> list[ResponseOutputItem]:
         # Log complete response if output logging is enabled
         if self.enable_log_outputs and self.request_logger:
@@ -1060,6 +1063,7 @@ class OpenAIServingResponses(OpenAIServing):
                 enable_auto_tools=self.enable_auto_tools,
                 tool_call_id_type=self.tool_call_id_type,
                 logprobs=logprobs,
+                prompt_token_ids=prompt_token_ids,
             )
 
         # Fallback when no parser is configured

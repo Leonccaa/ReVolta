@@ -8,7 +8,6 @@ import errno
 import mmap
 import multiprocessing
 import os
-import signal
 import time
 import uuid
 from unittest.mock import MagicMock, patch
@@ -404,47 +403,38 @@ def test_cleanup_is_idempotent(region):
 # ── orphan reaping ───────────────────────────────────────────────────────────
 
 
-def _hold_region(engine_id: str, ready) -> None:
-    """Create a region and hold it, without cleanup, until killed."""
-    ECSharedRegion(engine_id=engine_id, num_blocks=4, block_size_bytes=64)
+def _hold_region(engine_id: str, ready, current: bool) -> None:
+    """Map a region and hold it, without cleanup, until killed. Without
+    `current`, map it as releases before orphan reaping did."""
+    if current:
+        ECSharedRegion(engine_id=engine_id, num_blocks=4, block_size_bytes=64)
+    else:
+        fd = os.open(f"/dev/shm/vllm_ec_{engine_id}.mmap", os.O_CREAT | os.O_RDWR)
+        os.ftruncate(fd, 256)
+        mmap.mmap(fd, 256, flags=mmap.MAP_SHARED)
     ready.set()
     while True:
         time.sleep(1)
 
 
-def _start_holder(engine_id: str):
+@pytest.mark.parametrize("current", [True, False], ids=["current", "older"])
+def test_only_regions_no_process_holds_are_reaped(current):
+    """A region a live process maps, from this release or an older one that
+    takes no lock, survives another engine's start; once SIGKILL skips its
+    cleanup, the next start removes it."""
+    engine_id = str(uuid.uuid4())
+    path = f"/dev/shm/vllm_ec_{engine_id}.mmap"
     ctx = multiprocessing.get_context("fork")
     ready = ctx.Event()
-    proc = ctx.Process(target=_hold_region, args=(engine_id, ready))
+    proc = ctx.Process(target=_hold_region, args=(engine_id, ready, current))
     proc.start()
-    assert ready.wait(30)
-    return proc
-
-
-def test_sigkilled_region_is_reaped_on_next_start():
-    """A region left behind by a SIGKILLed process is removed when the next
-    region is created."""
-    engine_id = str(uuid.uuid4())
-    path = f"/dev/shm/vllm_ec_{engine_id}.mmap"
-    proc = _start_holder(engine_id)
-    os.kill(proc.pid, signal.SIGKILL)
-    proc.join(10)
-    assert os.path.exists(path), "SIGKILL skips cleanup, so the file remains"
-
-    with _region():
-        assert not os.path.exists(path)
-
-
-def test_region_in_use_is_not_reaped():
-    """A region held by a live process survives another engine's start."""
-    engine_id = str(uuid.uuid4())
-    path = f"/dev/shm/vllm_ec_{engine_id}.mmap"
-    proc = _start_holder(engine_id)
     try:
+        assert ready.wait(30)
         with _region():
             assert os.path.exists(path)
     finally:
         proc.kill()
         proc.join(10)
+    assert os.path.exists(path), "SIGKILL skips cleanup, so the file remains"
     with _region():
         assert not os.path.exists(path)

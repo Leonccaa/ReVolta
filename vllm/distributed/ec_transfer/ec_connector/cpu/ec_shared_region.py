@@ -68,13 +68,12 @@ def _wait_for_file_size(fd: int, expected_size: int, timeout: float = 30.0):
 
 
 def _reap_orphaned_regions() -> None:
-    """Unlink EC region files that no live process holds.
+    """Unlink EC region files that no process has open.
 
-    Every process that maps a region holds LOCK_SH on its fd, and the kernel
-    drops it however the process exits, SIGKILL included. A file whose
-    exclusive lock is free is therefore an orphan. An empty file is skipped:
-    its creator may be between O_EXCL and taking its lock, and it is sized
-    only after locking.
+    Every process that maps a region keeps its fd open, and the kernel closes
+    it however the process exits, SIGKILL included. The kernel grants a write
+    lease only while no other process has the file open, whatever its PID
+    namespace or version, so a file that takes one is an orphan.
     """
     for path in glob.glob("/dev/shm/vllm_ec_*.mmap"):
         try:
@@ -82,10 +81,9 @@ def _reap_orphaned_regions() -> None:
         except OSError:
             continue  # removed meanwhile, or another user's file
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if os.fstat(fd).st_size > 0:
-                os.unlink(path)
-                logger.info("Removed orphaned EC mmap file %s", path)
+            fcntl.fcntl(fd, fcntl.F_SETLEASE, fcntl.F_WRLCK)
+            os.unlink(path)
+            logger.info("Removed orphaned EC mmap file %s", path)
         except OSError:
             pass  # in use, or already removed by another starting engine
         finally:
@@ -123,15 +121,13 @@ class ECSharedRegion:
         # True after successful cudaHostRegister (cleanup must unregister).
         self._is_pinned = False
 
-        _reap_orphaned_regions()
-
-        # File descriptor for the shared memory backing file. Its LOCK_SH,
-        # held until the fd closes, marks the file as in use.
+        # File descriptor for the shared memory backing file. Open until
+        # cleanup, it marks the file as in use.
         try:
             self._fd: int | None = os.open(
                 self._mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
             )
-            fcntl.flock(self._fd, fcntl.LOCK_SH)
+            _reap_orphaned_regions()
             os.ftruncate(self._fd, total_size_bytes)
             self._is_creator = True
             logger.info(
@@ -141,7 +137,6 @@ class ECSharedRegion:
             )
         except FileExistsError:
             self._fd = os.open(self._mmap_path, os.O_RDWR)
-            fcntl.flock(self._fd, fcntl.LOCK_SH)
             try:
                 _wait_for_file_size(self._fd, total_size_bytes)
             except Exception:

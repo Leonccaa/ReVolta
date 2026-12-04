@@ -41,7 +41,7 @@ from .qsa_request_segments import (
 
 logger = init_logger(__name__)
 
-QSA_GPU_HISTORY_MAX_ROWS = 16
+QSA_GPU_HISTORY_MAX_ROWS = 64
 QSA_GPU_HISTORY_MAX_WIDTH = 4096
 
 _LOGITS_WORKSPACE_BYTES = 128 * 1024 * 1024

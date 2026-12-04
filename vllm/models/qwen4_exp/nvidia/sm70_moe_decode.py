@@ -48,8 +48,6 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 MAX_ROWS = 64
-FP8_MAX_ROWS = 64
-DECODE_MAX_ROWS = 64
 
 
 def is_candidate(block: "Qwen4ExpSparseMoeBlock", config: "VllmConfig") -> bool:
@@ -299,7 +297,7 @@ def reserve_capture_workspace(block: "Qwen4ExpSparseMoeBlock") -> None:
         shared = block.shared_expert
         assert shared is not None
         _packed_shared_up(block, shared)
-        _fp8_workspace(FP8_MAX_ROWS)
+        _fp8_workspace(MAX_ROWS)
         return
     if not _enabled():
         return
@@ -322,29 +320,9 @@ def _project(
     weights: torch.Tensor,
     inter: torch.Tensor,
 ) -> None:
-    rows = x.shape[0]
-    native = torch.ops._C
-    if rows <= DECODE_MAX_ROWS and hasattr(
-        native, "qwen38_router_shared_up_batch_fp32_sm70_out"
-    ):
-        native.qwen38_router_shared_up_batch_fp32_sm70_out(
-            logits, shared_act, x, router_w, packed
-        )
-        return
-    # The local H2048 dense-batch router only supports M2..16. The old
-    # qwen38_router_batch_sm70_out takes H2560 packed weights.
-    if 2 <= rows <= 16:
-        native.qwen38_dense_batch_sm70_out(logits, x, router_w)
-    else:
-        torch.mm(x, router_w.T, out=logits)
-    if rows == 1:
-        # The standalone shared-up kernel starts at M2. Borrow W13 scratch
-        # before W13 writes it.
-        gate_up = inter.view(-1)[:256].view(1, 256)
-        torch.mm(x, shared_up_w.T, out=gate_up)
-        native.silu_and_mul(shared_act, gate_up)
-    else:
-        native.qwen38_shared_up_batch_fp32_sm70_out(shared_act, weights[:0], x, packed)
+    torch.ops._C.qwen38_router_shared_up_batch_fp32_sm70_out(
+        logits, shared_act, x, router_w, packed
+    )
 
 
 def _local_output(
@@ -477,7 +455,7 @@ def _decode_batch(x: torch.Tensor) -> bool:
     ctx = get_forward_context()
     return (
         x.ndim == 2
-        and 1 <= x.shape[0] <= DECODE_MAX_ROWS
+        and 1 <= x.shape[0] <= MAX_ROWS
         and x.shape[1] == 2048
         and x.dtype == torch.float16
         and x.is_contiguous()

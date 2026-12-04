@@ -86,6 +86,7 @@ from ..common.qsa_cache import (
 from .indexer_qsa import QSAIndexer
 from .ops.qsa import (
     _SM70_INDEXER_CUBLAS,
+    QSA_GPU_HISTORY_MAX_ROWS,
     QSA_GPU_HISTORY_MAX_WIDTH,
     expand_qsa_block_indices_cuda,
     qsa_gpu_history,
@@ -125,8 +126,6 @@ if TYPE_CHECKING:
     from .host_kv.history import HostHistoryLayer
 
 logger = init_logger(__name__)
-
-QSA_GPU_HISTORY_MAX_ROWS = 64
 
 
 class Qwen4ExpQSAMetadataBuilder(FlashAttentionMetadataBuilder):

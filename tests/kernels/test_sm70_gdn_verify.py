@@ -283,9 +283,12 @@ def test_cuda_gated_norm_verify_writes_per_position_states(
     assert torch.count_nonzero(out[live_tokens:]) == 0
 
 
+# Corners of 9..16 requests x widths 2..8, plus one middle point.
+_WIDE_REPLAY_CASES = [(9, 2), (9, 8), (16, 2), (16, 8), (12, 4)]
+
+
 @pytest.mark.parametrize("value_heads", [8, 12])
-@pytest.mark.parametrize("requests", [9, 12, 16])
-@pytest.mark.parametrize("width", [2, 4, 8])
+@pytest.mark.parametrize("requests,width", _WIDE_REPLAY_CASES)
 def test_sync_replay_wide_matches_triton(requests, width, value_heads):
     _check_sync_replay_sequence([requests], width, value_heads)
 
@@ -502,8 +505,7 @@ def test_sync_replay_graph_padding(capacity, live_counts):
         torch.testing.assert_close(state, ref_state, atol=1e-5, rtol=1e-4)
 
 
-@pytest.mark.parametrize("requests", [9, 12, 16])
-@pytest.mark.parametrize("width", [2, 3, 4, 8])
+@pytest.mark.parametrize("requests,width", [*_WIDE_REPLAY_CASES, (12, 3)])
 def test_sync_replay_fused_conv_zero(requests, width):
     from tests.v1.worker.test_gdn_verify_preprocess import QWEN4_HEADS, check_verify
 

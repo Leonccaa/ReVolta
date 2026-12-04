@@ -50,8 +50,12 @@ def test_dense_batch_graph_bits_and_canaries(m, n, k):
         assert torch.all(storage[:8] == 17) and torch.all(storage[-8:] == 17)
 
 
-@pytest.mark.parametrize("n,k", ((256, 2048), (2048, 1024)))
-@pytest.mark.parametrize("m", (2, 4, 8, 12, 16, 17, 24, 32, 40, 41, 48, 64))
+@pytest.mark.parametrize(
+    "m,n,k",
+    [(m, 256, 2048) for m in (2, 4, 8, 12, 16, 17, 24, 32, 40, 41, 48, 64)]
+    # The GDN output projection takes this kernel only up to 16 rows.
+    + [(m, 2048, 1024) for m in (2, 4, 8, 12, 16)],
+)
 def test_qwen4_dense_batch_matches_linear(m, n, k):
     # Qwen4-35B-A3B router [256, 2048] and GDN output projection [2048, 1024].
     # cuBLAS's split-K order is not the kernel's four K partitions, so compare

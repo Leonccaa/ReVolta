@@ -320,6 +320,90 @@ def test_qwen4_35b_replicated_batch_hc_override_survives(profile, monkeypatch):
     assert os.environ[name] == "0"
 
 
+@pytest.mark.parametrize(
+    ("config", "method", "expected"),
+    [
+        (_qwen4_35b, "mtp", True),
+        (_qwen4_35b, "dflash", False),
+        (_qwen4_35b, None, False),
+        (model, "mtp", False),
+    ],
+)
+def test_qwen4_35b_mtp_decode_route_defaults(profile, config, method, expected):
+    assert profile.apply_revolta_profile(
+        config(), 4, is_sm70=True, speculative_method=method
+    )
+    for name, value in profile.QWEN4_35B_MTP_DEFAULTS.items():
+        other = profile.COMMON_DEFAULTS.get(name)
+        assert os.environ.get(name) == (value if expected else other)
+    # The expert defaults belong to their weight formats only.
+    assert "VLLM_SM70_NVFP4_QWEN38_MOE_FAST_PREFILL" not in os.environ
+    assert "VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE" not in os.environ
+
+
+def test_qwen4_35b_mtp_nvfp4_uses_the_m64_expert_prefill(profile):
+    assert profile.apply_revolta_profile(
+        _qwen4_35b("modelopt_fp4"), 4, is_sm70=True, speculative_method="mtp"
+    )
+    assert os.environ["VLLM_SM70_NVFP4_QWEN38_MOE_FAST_PREFILL"] == "1"
+
+
+def test_qwen4_35b_mtp_fp8_uses_the_block_level_expert_decode(profile):
+    assert profile.apply_revolta_profile(
+        _qwen4_35b("fp8"), 4, is_sm70=True, speculative_method="mtp"
+    )
+    for name, value in profile.QWEN4_35B_MTP_FP8_DEFAULTS.items():
+        assert os.environ[name] == value
+
+
+def test_qwen4_35b_mtp_nvfp4_takes_the_skinny_experts(profile):
+    from vllm.config.kernel import KernelConfig
+
+    def resolve(method):
+        config = SimpleNamespace(
+            kernel_config=KernelConfig(),
+            model_config=_qwen4_35b("modelopt_fp4"),
+            speculative_config=SimpleNamespace(method=method),
+        )
+        row = profile.apply_revolta_skinny_moe_profile(config, enabled=True)
+        return row, config.kernel_config.sm70_skinny_moe
+
+    assert resolve("mtp") == ({"value": True, "source": "profile"}, True)
+    assert resolve("dflash") == ({"value": False, "source": "profile"}, False)
+
+
+def test_qwen4_35b_mtp_decode_route_override_survives(profile, monkeypatch):
+    name = "VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING"
+    monkeypatch.setenv(name, "")
+    assert profile.apply_revolta_profile(
+        _qwen4_35b(), 4, is_sm70=True, speculative_method="mtp"
+    )
+    assert os.environ[name] == ""
+
+
+def test_qwen4_35b_mtp_kernel_defaults_keep_explicit_values():
+    from vllm import revolta_profile
+    from vllm.config.kernel import KernelConfig
+
+    def config(method, **kernel):
+        return SimpleNamespace(
+            kernel_config=KernelConfig(**kernel),
+            model_config=_qwen4_35b(),
+            speculative_config=SimpleNamespace(method=method),
+        )
+
+    assert not revolta_profile.has_qwen4_35b_mtp_profile(config("dflash"))
+    resolved = config("mtp", sm70_qsa_input_batch=False)
+    assert revolta_profile.has_qwen4_35b_mtp_profile(resolved)
+    values = revolta_profile.apply_revolta_qwen4_35b_mtp_kernel_profile(resolved)
+    kernel = resolved.kernel_config
+    assert kernel.sm70_qsa_device_history and kernel.sm70_mtp_bounded_target_head
+    assert kernel.sm70_hc_down_fixed_order
+    assert not kernel.sm70_qsa_input_batch
+    assert values["sm70_qsa_input_batch"] == {"value": False, "source": "explicit"}
+    assert values["sm70_qsa_device_history"] == {"value": True, "source": "profile"}
+
+
 @pytest.mark.parametrize("tp", [1, 2, 8])
 def test_other_tp_does_not_mutate_environment(profile, tp):
     assert not profile.apply_revolta_profile(model(), tp, is_sm70=True)
@@ -1848,6 +1932,7 @@ def test_nvfp4_profile_keeps_turbomind_experts(
     config = SimpleNamespace(
         kernel_config=KernelConfig(sm70_skinny_moe=explicit, moe_backend=backend),
         model_config=model(quantization),
+        speculative_config=None,
     )
     assert profile.apply_revolta_skinny_moe_profile(config, enabled=enabled) == expected
     # Only False turns the skinny kernels off; unset keeps the upstream default.

@@ -827,22 +827,26 @@ class KernelConfig:
     sm70_hcx_active: bool = Field(default=False, init=False)
     """HCX operator/weight preparation changed the target compiler graph."""
 
-    _nvlink_profile_fields: tuple[str, ...] = Field(default=(), init=False, repr=False)
-    """Explicit kernel inputs used when resolving NVLink profile defaults."""
+    _profile_fields: tuple[str, ...] = Field(default=(), init=False, repr=False)
+    """Explicit kernel inputs used when resolving profile defaults."""
 
     @model_validator(mode="wrap")
     @classmethod
-    def _record_nvlink_profile_fields(
+    def _record_profile_fields(
         cls, data: Any, handler: ModelWrapValidatorHandler["KernelConfig"]
     ) -> "KernelConfig":
         result = handler(data)
         raw = (data.kwargs or {}) if isinstance(data, ArgsKwargs) else data
         if isinstance(raw, dict):
-            result._nvlink_profile_fields = tuple(
+            result._profile_fields = tuple(
                 name
                 for name in (
                     "sm70_hc_ll_async",
                     "sm70_sparse_target_sampling",
+                    "sm70_qsa_device_history",
+                    "sm70_qsa_input_batch",
+                    "sm70_mtp_bounded_target_head",
+                    "sm70_hc_down_fixed_order",
                 )
                 if name in raw
             )
@@ -883,7 +887,7 @@ class KernelConfig:
         Any future fields that don't affect compilation should be excluded.
         """
         ignored_factors = {
-            "_nvlink_profile_fields",
+            "_profile_fields",
             "topology_all_reduce",  # Include enabled math policy below, not cache path.
             "enable_flashinfer_autotune",
             "ir_op_priority",  # handled separately below

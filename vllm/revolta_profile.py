@@ -71,6 +71,35 @@ QWEN4_35B_SPEC_DEFAULTS = {
     "VLLM_SM70_QWEN38_HC_PREFER_REPLICATED": "1",
     "VLLM_SM70_MTP_GDN_NATIVE_VERIFY": "1",
 }
+# Measured together on four PCIe V100s with NVFP4 weights, INT8 KV and MTP3:
+# single-request decode went from 17.2 to 10.8 ms per verification step. The
+# draft vocabulary ranking only narrows what the drafter can propose; the
+# target still verifies against the full vocabulary.
+QWEN4_35B_MTP_DEFAULTS = {
+    "VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING": "qwen4_bpe_special",
+    "VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH": "1",
+    "VLLM_SM70_QWEN4_HC_ALLREDUCE_COMBINE": "1",
+    # The split-K4 GDN input projection: 6 us less per GDN layer for a packed
+    # copy of the projection weights, about 364 MiB per rank.
+    "VLLM_SM70_QWEN38_GDN_NO_PACK": "0",
+}
+QWEN4_35B_MTP_KERNEL_DEFAULTS = {
+    "sm70_qsa_device_history": True,
+    "sm70_qsa_input_batch": True,
+    "sm70_mtp_bounded_target_head": True,
+    # Long-chunk HC kernels: with the NVFP4 M64 expert prefill below, 4K
+    # prompt processing went from 5,821 to 6,307 tokens per second.
+    "sm70_hc_down_fixed_order": True,
+}
+QWEN4_35B_MTP_NVFP4_DEFAULTS = {
+    "VLLM_SM70_NVFP4_QWEN38_MOE_FAST_PREFILL": "1",
+}
+# The block-level FP8 expert decode needs its own weight layout, which the
+# single-token compact route (on by default) would otherwise claim at load.
+QWEN4_35B_MTP_FP8_DEFAULTS = {
+    "VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE": "1",
+    "VLLM_SM70_FP8_MOE_LEGACY_SINGLE_TOKEN_COMPACT": "0",
+}
 NVFP4_DEFAULTS = {
     "VLLM_SM70_MTP_Q8_PREFILL_MMQ": "1",
     "VLLM_SM70_NVFP4_QWEN38_MOE_RAW_SCALE": "1",
@@ -605,6 +634,12 @@ def apply_revolta_profile(
         model_config
     ):
         defaults.update(QWEN4_35B_SPEC_DEFAULTS)
+        if speculative_method == "mtp":
+            defaults.update(QWEN4_35B_MTP_DEFAULTS)
+            if has_nvfp4_weights(model_config):
+                defaults.update(QWEN4_35B_MTP_NVFP4_DEFAULTS)
+            elif getattr(model_config, "quantization", None) == "fp8":
+                defaults.update(QWEN4_35B_MTP_FP8_DEFAULTS)
     if interconnect_mode != "no_p2p":
         defaults.update(CUSTOM_AR_DEFAULTS)
     if speculative_method in ("mtp", "dflash") and is_nvlink_auto_profile(
@@ -715,7 +750,11 @@ def apply_revolta_int8_qsa_profile(
 def apply_revolta_skinny_moe_profile(
     config: "VllmConfig", *, enabled: bool
 ) -> dict[str, Any]:
-    """Keep NVFP4 experts on TurboMind, which NVFP4_DEFAULTS tunes."""
+    """Keep NVFP4 experts on TurboMind, which NVFP4_DEFAULTS tunes.
+
+    Qwen4-35B-A3B MTP is the exception: its block-level Skinny decode needs
+    the option set, and its prompt processing matches TurboMind.
+    """
     kernel = config.kernel_config
     value = kernel.sm70_skinny_moe
     if value is not None:
@@ -726,26 +765,19 @@ def apply_revolta_skinny_moe_profile(
         and kernel.moe_backend == "auto"
         and has_nvfp4_weights(config.model_config)
     ):
-        kernel.sm70_skinny_moe = False
-        return {"value": False, "source": "profile"}
+        kernel.sm70_skinny_moe = has_qwen4_35b_mtp_profile(config)
+        return {"value": kernel.sm70_skinny_moe, "source": "profile"}
     return {"value": True, "source": "upstream_default"}
 
 
-def apply_revolta_nvlink_kernel_profile(
-    config: "VllmConfig",
+def _apply_kernel_defaults(
+    kernel: Any, defaults: dict[str, Any]
 ) -> dict[str, dict[str, Any]]:
-    spec = config.speculative_config
-    assert spec is not None
-    kernel = config.kernel_config
-    defaults: dict[str, Any] = {"sm70_hc_ll_async": True}
-    if spec.method == "mtp":
-        defaults["sm70_sparse_target_sampling"] = "device_top64"
-
     values = {}
     for name, default in defaults.items():
         value = getattr(kernel, name)
         # A set value also covers assignment after construction.
-        explicit = name in kernel._nvlink_profile_fields or bool(value)
+        explicit = name in kernel._profile_fields or bool(value)
         if not explicit:
             setattr(kernel, name, default)
         values[name] = {
@@ -755,6 +787,32 @@ def apply_revolta_nvlink_kernel_profile(
             ),
         }
     return values
+
+
+def apply_revolta_nvlink_kernel_profile(
+    config: "VllmConfig",
+) -> dict[str, dict[str, Any]]:
+    spec = config.speculative_config
+    assert spec is not None
+    defaults: dict[str, Any] = {"sm70_hc_ll_async": True}
+    if spec.method == "mtp":
+        defaults["sm70_sparse_target_sampling"] = "device_top64"
+    return _apply_kernel_defaults(config.kernel_config, defaults)
+
+
+def has_qwen4_35b_mtp_profile(config: "VllmConfig") -> bool:
+    spec = config.speculative_config
+    return (
+        spec is not None
+        and spec.method == "mtp"
+        and _has_qwen4_35b_gdn_shape(config.model_config)
+    )
+
+
+def apply_revolta_qwen4_35b_mtp_kernel_profile(
+    config: "VllmConfig",
+) -> dict[str, dict[str, Any]]:
+    return _apply_kernel_defaults(config.kernel_config, QWEN4_35B_MTP_KERNEL_DEFAULTS)
 
 
 def profile_audit(

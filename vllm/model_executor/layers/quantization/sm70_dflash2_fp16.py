@@ -9,21 +9,14 @@ from vllm.logger import init_logger
 
 logger = init_logger(__name__)
 
-# Local (N, K) shards of the Flash-Next and Qwen4-35B-A3B DFlash2 drafts at
-# TP4. All shapes admit the tile-32, eight-warp instantiation from the
-# imported kernel (N a multiple of 32, K a multiple of 128).
+# Local (N, K) shards of the Flash-Next DFlash2 draft. All five shapes
+# admit the tile-32, eight-warp instantiation from the imported kernel.
 _GEOMETRY = {
     (1536, 2560): (32, 8),  # QKV
     (2560, 1024): (32, 8),  # O
     (3840, 2560): (32, 8),  # gate/up
     (2560, 1920): (32, 8),  # down
     (640, 2560): (32, 8),  # replicated convolution coefficients
-    # Qwen4-35B-A3B: hidden 2048, 16 query heads, 2 KV heads (one per rank).
-    (768, 2048): (32, 8),  # QKV
-    (2048, 512): (32, 8),  # O
-    (3072, 2048): (32, 8),  # gate/up
-    (2048, 1536): (32, 8),  # down
-    (512, 2048): (32, 8),  # replicated convolution coefficients
 }
 
 

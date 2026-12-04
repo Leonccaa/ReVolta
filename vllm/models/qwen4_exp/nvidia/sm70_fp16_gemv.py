@@ -557,6 +557,10 @@ direct_register_custom_op(
 def _dense_batch_rows(role: str, shape: tuple[int, ...]) -> tuple[int, ...]:
     if role.endswith(_ROUTER_SUFFIX) and shape == (512, 2560):
         return (2, 3, 4)
+    # Qwen4-35B-A3B router: no packed M5/M10 router, so the dense kernel
+    # covers its whole M2..16 range (MTP verify 4/8/12/16, DFlash2 8/16).
+    if role.endswith(_ROUTER_SUFFIX) and shape == (256, 2048):
+        return tuple(range(2, 17))
     if role.endswith((_GDN_OUT_SUFFIX, _QSA_OUT_SUFFIX)) and shape == (2560, 1536):
         return (2, 3, 4, 5, 6, 7, 8, 12)
     return ()

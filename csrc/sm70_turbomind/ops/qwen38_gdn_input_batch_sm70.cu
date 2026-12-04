@@ -329,8 +329,10 @@ void dense_batch(torch::Tensor output, torch::Tensor x, torch::Tensor weight) {
               "Qwen3.8 dense batch shape mismatch");
   const int m = x.size(0), n = weight.size(0), k = x.size(1);
   const bool router = n == 512 && k == 2560;
+  // Qwen4-35B-A3B router: 256 experts over the full 2048 hidden width.
+  const bool router_2048 = n == 256 && k == 2048;
   const bool attention_output = n == 2560 && k == 1536;
-  TORCH_CHECK(router || attention_output,
+  TORCH_CHECK(router || router_2048 || attention_output,
               "Qwen3.8 dense batch supports only router/output projections");
   const auto* input = reinterpret_cast<const half*>(x.data_ptr());
   const auto* w = reinterpret_cast<const half*>(weight.data_ptr());
@@ -338,6 +340,9 @@ void dense_batch(torch::Tensor output, torch::Tensor x, torch::Tensor weight) {
   const dim3 grid(n / 8, (m + 7) / 8);
   if (router)
     dense_batch_kernel<2560><<<grid, 32, 0, at::cuda::getCurrentCUDAStream()>>>(
+        input, w, out, m, n);
+  else if (router_2048)
+    dense_batch_kernel<2048><<<grid, 32, 0, at::cuda::getCurrentCUDAStream()>>>(
         input, w, out, m, n);
   else if (m >= 3 && m <= 8)
     dense_batch_out_kernel<1>

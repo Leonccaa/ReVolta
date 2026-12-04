@@ -50,6 +50,18 @@ def test_dense_batch_graph_bits_and_canaries(m, n, k):
         assert torch.all(storage[:8] == 17) and torch.all(storage[-8:] == 17)
 
 
+@pytest.mark.parametrize("m", (2, 4, 8, 12, 16))
+def test_qwen4_router_dense_batch_matches_linear(m):
+    # Qwen4-35B-A3B router [256, 2048]. Its cuBLAS split-K order is not the
+    # kernel's four K512 partitions, so compare within FP16 tolerance.
+    torch.manual_seed(20929)
+    weight = torch.randn(256, 2048, dtype=torch.float16, device="cuda") * 0.02
+    x = torch.randn(m, 2048, dtype=torch.float16, device="cuda")
+    actual = torch.empty(m, 256, dtype=torch.float16, device="cuda")
+    torch.ops._C.qwen38_dense_batch_sm70_out(actual, x, weight)
+    torch.testing.assert_close(actual, F.linear(x, weight), rtol=2e-3, atol=2e-3)
+
+
 @pytest.mark.parametrize("m,n,k", ((1, 512, 2560), (17, 512, 2560), (2, 640, 2560)))
 def test_dense_batch_unsupported_geometry(m, n, k):
     x = torch.empty(m, k, dtype=torch.float16, device="cuda")

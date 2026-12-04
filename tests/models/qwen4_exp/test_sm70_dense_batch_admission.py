@@ -45,6 +45,7 @@ def tensor_descriptor(m, k):
     "role,n,k,limit",
     (
         ("mlp.gate", 512, 2560, 4),
+        ("mlp.gate", 256, 2048, 16),
         ("linear_attn.out_proj", 2560, 1536, 8),
         ("self_attn.o_proj", 2560, 1536, 8),
         ("self_attn.qkv_proj", 3584, 2560, 0),

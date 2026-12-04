@@ -77,6 +77,7 @@ from vllm.reasoning.qwen3_reasoning_parser import Qwen3ReasoningParser
 from vllm.renderers import ChatParams
 from vllm.sampling_params import BeamSearchParams, SamplingParams
 from vllm.tokenizers import TokenizerLike
+from vllm.tool_parsers import ToolParser
 from vllm.utils.collection_utils import as_list
 from vllm.utils.mistral import is_mistral_tokenizer, is_mistral_tool_parser
 
@@ -1232,6 +1233,20 @@ class OpenAIServingChat(OpenAIServing):
                 reasoning = None
                 content = output.text
 
+            # Only for a tool parser that reads them: the token IDs behind
+            # the content, cut where the reasoning parser cut the text.
+            content_token_ids = None
+            if (
+                self.tool_parser is not None
+                and self.tool_parser.extract_tool_calls_with_token_ids
+                is not ToolParser.extract_tool_calls_with_token_ids
+            ):
+                content_token_ids = (
+                    output.token_ids
+                    if reasoning_parser is None or content == output.text
+                    else reasoning_parser.extract_content_ids(list(output.token_ids))
+                )
+
             auto_tools_called = False
             # if auto tools are not enabled, and a named tool choice using
             #   outlines is not being used
@@ -1241,6 +1256,7 @@ class OpenAIServingChat(OpenAIServing):
                 content=content,
                 enable_auto_tools=self.enable_auto_tools,
                 tool_parser_cls=self.tool_parser,
+                content_token_ids=content_token_ids,
             )
             if is_mistral_tokenizer(tokenizer):
                 from vllm.tool_parsers.mistral_tool_parser import MistralToolCall

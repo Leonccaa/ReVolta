@@ -1145,107 +1145,6 @@ __global__ __launch_bounds__(64, 8) void gdn_input_splitk4_h2048_kernel(
   }
 }
 
-template <int Groups>
-__global__ __launch_bounds__(64, 8) void qsa_input_splitk4_h2048_kernel(
-    const half* __restrict__ x, const half* __restrict__ qw,
-    const half* __restrict__ iw, half* __restrict__ qkv,
-    half* __restrict__ idx_qk, int m) {
-  constexpr int K = 2048;
-  constexpr int kQkvTiles = 80;
-  constexpr int kQkvN = 2560;
-  constexpr int kIdxN = 640;
-  constexpr int kSplitGroups = 32;
-  constexpr int kWarpGroups = 16;
-  __shared__ float smem[2][8][33];
-  __shared__ bool is_last;
-  const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-  const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
-  const int quad = (lane >> 2) & 3;
-  const int tile = blockIdx.x;
-  const int k_split = blockIdx.y;
-  const bool is_idx = tile >= kQkvTiles;
-  const int local_tile = is_idx ? (tile - kQkvTiles) : tile;
-  const int col = quad * 8 + r;
-  const half* w = (is_idx ? iw : qw) + static_cast<size_t>(local_tile) * K * 32;
-  float acc[Groups][8] = {};
-  const int g0 = k_split * kSplitGroups + warp * kWarpGroups;
-  uint4 lo = __ldcs(reinterpret_cast<const uint4*>(w + (g0 * 64 + col) * 8));
-  uint4 hi =
-      __ldcs(reinterpret_cast<const uint4*>(w + (g0 * 64 + 32 + col) * 8));
-#pragma unroll 4
-  for (int ks = 0; ks < kWarpGroups; ++ks) {
-    const int g = g0 + ks;
-    uint4 lo_n = lo, hi_n = hi;
-    if (ks + 1 < kWarpGroups) {
-      lo_n =
-          __ldcs(reinterpret_cast<const uint4*>(w + ((g + 1) * 64 + col) * 8));
-      hi_n = __ldcs(
-          reinterpret_cast<const uint4*>(w + ((g + 1) * 64 + 32 + col) * 8));
-    }
-#pragma unroll
-    for (int p = 0; p < Groups; ++p) {
-      const int row = p * 8 + r;
-      uint4 a = make_uint4(0, 0, 0, 0), b = a;
-      if (row < m) {
-        const half* input = x + static_cast<size_t>(row) * K + g * 16;
-        a = __ldg(reinterpret_cast<const uint4*>(input));
-        b = __ldg(reinterpret_cast<const uint4*>(input + 8));
-      }
-      GDN_MMA(acc[p], a.x, a.y, lo.x, lo.y);
-      GDN_MMA(acc[p], a.z, a.w, lo.z, lo.w);
-      GDN_MMA(acc[p], b.x, b.y, hi.x, hi.y);
-      GDN_MMA(acc[p], b.z, b.w, hi.z, hi.w);
-    }
-    lo = lo_n;
-    hi = hi_n;
-  }
-  const int c_base = quad * 8 + (((lane >> 1) & 1) << 1);
-  const int rw_a = ((lane & 16) ? 4 : 0) | (lane & 1);
-  const int rw_b = rw_a | 2;
-  const int outcol = tile * 32 + lane;
-#pragma unroll
-  for (int p = 0; p < Groups; ++p) {
-    if (p > 0) __syncthreads();
-    smem[warp][rw_a][c_base] = acc[p][0];
-    smem[warp][rw_a][c_base + 1] = acc[p][1];
-    smem[warp][rw_b][c_base] = acc[p][2];
-    smem[warp][rw_b][c_base + 1] = acc[p][3];
-    smem[warp][rw_a][c_base + 4] = acc[p][4];
-    smem[warp][rw_a][c_base + 5] = acc[p][5];
-    smem[warp][rw_b][c_base + 4] = acc[p][6];
-    smem[warp][rw_b][c_base + 5] = acc[p][7];
-    __syncthreads();
-#pragma unroll
-    for (int rr_loc = warp; rr_loc < 8; rr_loc += 2) {
-      const int rr = p * 8 + rr_loc;
-      if (rr < m) {
-        g_in_splitk4_buf[k_split][rr][outcol] =
-            __fadd_rn(smem[0][rr_loc][lane], smem[1][rr_loc][lane]);
-      }
-    }
-  }
-  __threadfence();
-  __syncthreads();
-  if (threadIdx.x == 0) {
-    unsigned prev = atomicAdd(&g_in_splitk4_done[tile], 1u);
-    is_last = (prev == 3u);
-    if (is_last) g_in_splitk4_done[tile] = 0u;
-  }
-  __syncthreads();
-  if (!is_last) return;
-  half* dst = is_idx ? idx_qk : qkv;
-  const int out_stride = is_idx ? kIdxN : kQkvN;
-  const int local_outcol = local_tile * 32 + lane;
-  for (int rr = warp; rr < m; rr += 2) {
-    const float s0 = __ldcg(&g_in_splitk4_buf[0][rr][outcol]);
-    const float s1 = __ldcg(&g_in_splitk4_buf[1][rr][outcol]);
-    const float s2 = __ldcg(&g_in_splitk4_buf[2][rr][outcol]);
-    const float s3 = __ldcg(&g_in_splitk4_buf[3][rr][outcol]);
-    dst[static_cast<size_t>(rr) * out_stride + local_outcol] =
-        __float2half_rn(__fadd_rn(__fadd_rn(s0, s1), __fadd_rn(s2, s3)));
-  }
-}
-
 #undef GDN_MMA
 
 void dense_batch(torch::Tensor output, torch::Tensor x, torch::Tensor weight) {
@@ -1583,7 +1482,6 @@ void gdn_input_mtp_batch(torch::Tensor qkv, torch::Tensor z, torch::Tensor b,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-template <bool SplitK>
 void qsa_input_mtp_batch(torch::Tensor qkv, torch::Tensor idx_qk,
                          torch::Tensor x, torch::Tensor qw, torch::Tensor iw) {
   const int k = x.size(1);
@@ -1654,24 +1552,7 @@ void qsa_input_mtp_batch(torch::Tensor qkv, torch::Tensor idx_qk,
               reinterpret_cast<half*>(qkv.data_ptr()),
               reinterpret_cast<half*>(idx_qk.data_ptr()), m);
     };
-    auto launch_sk4 = [&](auto groups_tag) {
-      constexpr int G = decltype(groups_tag)::value;
-      qsa_input_splitk4_h2048_kernel<G><<<dim3(100, 4), 64, 0, stream>>>(
-          reinterpret_cast<const half*>(x.data_ptr()),
-          reinterpret_cast<const half*>(qw.data_ptr()),
-          reinterpret_cast<const half*>(iw.data_ptr()),
-          reinterpret_cast<half*>(qkv.data_ptr()),
-          reinterpret_cast<half*>(idx_qk.data_ptr()), m);
-    };
-    if (SplitK && m <= 8)
-      launch_sk4(std::integral_constant<int, 1>{});
-    else if (SplitK && m <= 16)
-      launch_sk4(std::integral_constant<int, 2>{});
-    else if (SplitK && m <= 24)
-      launch_sk4(std::integral_constant<int, 3>{});
-    else if (SplitK && m <= 32)
-      launch_sk4(std::integral_constant<int, 4>{});
-    else if (m <= 8)
+    if (m <= 8)
       launch4(std::integral_constant<int, 1>{}, 1);
     else if (m <= 16)
       launch4(std::integral_constant<int, 2>{}, 1);
@@ -1680,7 +1561,7 @@ void qsa_input_mtp_batch(torch::Tensor qkv, torch::Tensor idx_qk,
     else if (m <= 32)
       launch4(std::integral_constant<int, 4>{}, 1);
     else if (m <= 40)
-      launch4(std::integral_constant<int, SplitK ? 3 : 5>{}, SplitK ? 2 : 1);
+      launch4(std::integral_constant<int, 5>{}, 1);
     else
       launch4(std::integral_constant<int, 4>{}, 2);
   }
@@ -1789,9 +1670,6 @@ TORCH_LIBRARY_FRAGMENT(_C, m) {
       "qwen4_gdn_input_splitk4_sm70_out(Tensor(a!) qkv, Tensor(b!) z, "
       "Tensor(c!) b, Tensor(d!) a, Tensor x, Tensor qw, Tensor bw) -> ()");
   m.def(
-      "qwen4_qsa_input_splitk4_sm70_out(Tensor(a!) qkv, Tensor(b!) idx_qk, "
-      "Tensor x, Tensor qw, Tensor iw) -> ()");
-  m.def(
       "qwen4_qsa_input_packed_sm70_out(Tensor(a!) qkv, Tensor(b!) idx_qk, "
       "Tensor x, Tensor qw, Tensor iw) -> ()");
   m.def(
@@ -1819,8 +1697,7 @@ TORCH_LIBRARY_FRAGMENT(_C, m) {
 TORCH_LIBRARY_IMPL(_C, CUDA, m) {
   m.impl("qwen4_dense_batch_out_sm70_out", &dense_batch_out_2048);
   m.impl("qwen4_gdn_input_splitk4_sm70_out", &gdn_input_mtp_batch);
-  m.impl("qwen4_qsa_input_splitk4_sm70_out", &qsa_input_mtp_batch<true>);
-  m.impl("qwen4_qsa_input_packed_sm70_out", &qsa_input_mtp_batch<false>);
+  m.impl("qwen4_qsa_input_packed_sm70_out", &qsa_input_mtp_batch);
   m.impl("qwen38_router_shared_up_batch_sm70_out", &router_shared_up_batch);
   m.impl("qwen38_router_shared_up_batch_fp32_sm70_out",
          &router_shared_up_batch_fp32);

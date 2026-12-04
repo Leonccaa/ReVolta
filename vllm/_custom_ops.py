@@ -5776,16 +5776,6 @@ def qwen4_gdn_input_splitk4_sm70_out(
     torch.ops._C.qwen4_gdn_input_splitk4_sm70_out(qkv, z, b, a, x, qw, bw)
 
 
-def qwen4_qsa_input_splitk4_sm70_out(
-    qkv: torch.Tensor,
-    idx_qk: torch.Tensor,
-    x: torch.Tensor,
-    qw: torch.Tensor,
-    iw: torch.Tensor,
-) -> None:
-    torch.ops._C.qwen4_qsa_input_splitk4_sm70_out(qkv, idx_qk, x, qw, iw)
-
-
 def qwen4_qsa_input_packed_sm70_out(
     qkv: torch.Tensor,
     idx_qk: torch.Tensor,

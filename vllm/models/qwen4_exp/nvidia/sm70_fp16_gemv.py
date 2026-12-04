@@ -412,39 +412,6 @@ def _qwen4_sm70_router_shared_up_fake(
     return x.new_empty((x.shape[0], 256)), x.new_empty((x.shape[0], 128))
 
 
-direct_register_custom_op(
-    op_name="qwen4_sm70_router_shared_up",
-    op_func=_qwen4_sm70_router_shared_up,
-    fake_impl=_qwen4_sm70_router_shared_up_fake,
-)
-
-
-def try_qwen4_router_shared_up(
-    x: torch.Tensor, router: nn.Module, shared_up: nn.Module
-) -> tuple[torch.Tensor, torch.Tensor] | None:
-    """Return router logits and the activated shared intermediate."""
-    if not (
-        getattr(shared_up, "_sm70_qwen4_prepare_router_shared", False)
-        and use_sm70_decode_graph_semantics()
-        and isinstance(shared_up, LinearBase)
-        and isinstance(router, LinearBase)
-        and isinstance(router.quant_method, Qwen38SM70FP16LinearMethod)
-        and router.weight.shape == (256, 2048)
-        and x.ndim == 2
-        and 1 <= x.shape[0] <= 8
-        and x.shape[1] == 2048
-        and x.dtype == torch.float16
-        and x.is_cuda
-        and x.is_contiguous()
-        and not torch.backends.cuda.matmul.allow_fp16_accumulation
-    ):
-        return None
-    packed = getattr(shared_up, "_sm70_mtp_shared_packed", None)
-    if packed is None:
-        return None
-    return torch.ops.vllm.qwen4_sm70_router_shared_up(x, router.weight, packed)
-
-
 def _qwen38_sm70_shared_gate_mul(
     logits: torch.Tensor, source: torch.Tensor
 ) -> torch.Tensor:
@@ -613,11 +580,6 @@ def _qwen38_sm70_fp16_qsa_input(
                 qkv, index, x, packed_qkv, packed_index
             )
             logger.info_once("SM70 packed target QSA input projections enabled.")
-        elif _qwen4_batch_opt_in() and x.shape[0] <= 32:
-            ops.qwen4_qsa_input_splitk4_sm70_out(
-                qkv, index, x, packed_qkv, packed_index
-            )
-            logger.info_once("SM70 Qwen4 split-K4 QSA input projection enabled.")
         else:
             ops.qwen4_qsa_input_packed_sm70_out(qkv, index, x, packed_qkv, packed_index)
             logger.info_once("SM70 Qwen4 four-warp packed QSA input enabled.")
@@ -648,19 +610,8 @@ direct_register_custom_op(
 )
 
 
-def _qwen4_batch_opt_in() -> bool:
-    # The implicit enable still selects the existing batch routes.
-    return envs.VLLM_SM70_QWEN38_BATCH_FASTPATH and envs.is_set(
-        "VLLM_SM70_QWEN38_BATCH_FASTPATH"
-    )
-
-
 def _qwen4_dense_output_enabled(role: str, shape: tuple[int, ...]) -> bool:
-    return (
-        shape == (2048, 1024)
-        and role.endswith(_OUTPUT_SUFFIXES)
-        and (role.endswith(_QSA_OUT_SUFFIX) or _qwen4_batch_opt_in())
-    )
+    return shape == (2048, 1024) and role.endswith(_QSA_OUT_SUFFIX)
 
 
 def _dense_batch_rows(role: str, shape: tuple[int, ...]) -> tuple[int, ...]:
@@ -1144,7 +1095,7 @@ def enable_qwen38_sm70_fp16_gemv(
                 _dense_batch_rows(prefix, shape)
                 or (
                     _qwen4_dense_output_enabled(prefix, shape)
-                    and (_qwen4_batch_opt_in() or child in qsa_history_outputs)
+                    and child in qsa_history_outputs
                 )
             )
         )
@@ -1280,5 +1231,4 @@ __all__ = [
     "Qwen38SM70FP16LinearMethod",
     "_qwen38_fp16_gdn_input_kernel",
     "enable_qwen38_sm70_fp16_gemv",
-    "try_qwen4_router_shared_up",
 ]

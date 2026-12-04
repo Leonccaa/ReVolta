@@ -79,6 +79,7 @@ def test_target_projection_loader_admits_both_checkpoint_formats(
         target.in_proj_ba = _Linear(gemv._GDN_BA_SUFFIX, (16, 2048))
         target.gqa_interleaved_layout = target.disable_tp_for_ba_proj = False
         target.o_proj = _Linear(gemv._QSA_OUT_SUFFIX, (2048, 1024))
+        target.sm70_qsa_device_history = True
         target.shared_up = _Linear(gemv._SHARED_UP_SUFFIX, (256, 2048))
         target.quantized_qsa = TargetQSA()
         target.quantized_qsa.qkv_proj = NS(quant_method=object())
@@ -167,29 +168,20 @@ def test_gdn_qwen4_pack_and_dispatch(sm70, monkeypatch):
         native.assert_not_called()
 
 
-def test_qsa_qwen4_splitk_and_packed_dispatch(sm70, monkeypatch):
+def test_qsa_qwen4_packed_dispatch(sm70, monkeypatch):
     qkv = torch.empty(2560, 2048, dtype=torch.float16)
     index = torch.empty(640, 2048, dtype=torch.float16)
     packed = tuple(gemv._pack_qsa_input_weight(weight) for weight in (qkv, index))
     assert [p.shape for p in packed] == [(80, 128, 2, 32, 8), (20, 128, 2, 32, 8)]
-    native, four_warp = Mock(), Mock()
-    monkeypatch.setattr(gemv.ops, "qwen4_qsa_input_splitk4_sm70_out", native)
+    four_warp = Mock()
     monkeypatch.setattr(gemv.ops, "qwen4_qsa_input_packed_sm70_out", four_warp)
+    monkeypatch.delenv(_BATCH)
     for m in (*_VERIFY_ROWS, 32, 33, 40, 64):
         x = torch.empty(m, 2048, dtype=torch.float16)
-        native.reset_mock()
         four_warp.reset_mock()
         out = gemv._qwen38_sm70_fp16_qsa_input(x, qkv, index, *packed)
         assert [t.shape for t in out] == [(m, 2560), (m, 640)]
-        expected = native if m <= 32 else four_warp
-        expected.assert_called_once_with(*out, x, *packed)
-    monkeypatch.delenv(_BATCH)
-    native.reset_mock()
-    four_warp.reset_mock()
-    x = torch.empty(4, 2048, dtype=torch.float16)
-    out = gemv._qwen38_sm70_fp16_qsa_input(x, qkv, index, *packed)
-    four_warp.assert_called_once_with(*out, x, *packed)
-    native.assert_not_called()
+        four_warp.assert_called_once_with(*out, x, *packed)
 
 
 def test_output_projection_candidate_and_gdn_fallback(sm70, monkeypatch):
@@ -199,15 +191,15 @@ def test_output_projection_candidate_and_gdn_fallback(sm70, monkeypatch):
     monkeypatch.setattr(
         torch.ops._C, "qwen38_dense_batch_sm70_out", legacy, raising=False
     )
-    for role in (gemv._GDN_OUT_SUFFIX, gemv._QSA_OUT_SUFFIX):
-        for m in (2, *_VERIFY_ROWS, 40):
-            native.reset_mock()
-            x = torch.empty(m, 1024, dtype=torch.float16)
-            out = gemv._qwen38_sm70_fp16_gemv(x, weight, role, dense_batch=True)
-            native.assert_called_once_with(out, x, weight)
-            assert out.shape == (m, 2048)
+    for m in (2, *_VERIFY_ROWS, 40):
+        native.reset_mock()
+        x = torch.empty(m, 1024, dtype=torch.float16)
+        out = gemv._qwen38_sm70_fp16_gemv(
+            x, weight, gemv._QSA_OUT_SUFFIX, dense_batch=True
+        )
+        native.assert_called_once_with(out, x, weight)
+        assert out.shape == (m, 2048)
     legacy.assert_not_called()
-    monkeypatch.delenv(_BATCH)
     native.reset_mock()
     x = torch.empty(4, 1024, dtype=torch.float16)
     out = gemv._qwen38_sm70_fp16_gemv(x, weight, gemv._GDN_OUT_SUFFIX, dense_batch=True)
@@ -244,32 +236,3 @@ def test_h4_qsa_output_uses_device_history_opt_in(sm70, monkeypatch, history):
             native.assert_called_once_with(out, x, owner.o_proj.weight)
         else:
             native.assert_not_called()
-
-
-def test_router_shared_joint_projection_uses_m1_to_m8(sm70, monkeypatch):
-    router = _Linear(gemv._ROUTER_SUFFIX, (256, 2048))
-    router.quant_method = gemv.Qwen38SM70FP16LinearMethod()
-    shared_up = _Linear(gemv._SHARED_UP_SUFFIX, (256, 2048))
-    shared_up._sm70_qwen4_prepare_router_shared = True
-    shared_up._sm70_mtp_shared_packed = gemv._pack_shared_up_weight(
-        shared_up.weight
-    ).contiguous()
-    native = Mock()
-    monkeypatch.setattr(gemv.ops, "qwen38_router_shared_up_batch_fp32_sm70_out", native)
-    monkeypatch.setattr(gemv, "use_sm70_decode_graph_semantics", lambda: True)
-    for m in (1, 4, 5, 8):
-        native.reset_mock()
-        x = torch.empty(m, 2048, dtype=torch.float16)
-        out = gemv.try_qwen4_router_shared_up(x, router, shared_up)
-        assert [t.shape for t in out] == [(m, 256), (m, 128)]
-        native.assert_called_once_with(
-            *out, x, router.weight, shared_up._sm70_mtp_shared_packed
-        )
-    native.reset_mock()
-    assert (
-        gemv.try_qwen4_router_shared_up(
-            torch.empty(9, 2048, dtype=torch.float16), router, shared_up
-        )
-        is None
-    )
-    native.assert_not_called()

@@ -2694,6 +2694,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 )
             else:
                 self._init_spec_state_replay(vllm_config)
+        elif is_sm70:
+            # The ordinary state table is shared by both schedulers.
+            self._init_sm70_direct_verify_norm(vllm_config)
         self.enable_sm70_dflash2_fused_gdn_verify = bool(
             sm70_dflash2_enabled(
                 "fused_gdn_verify", capture_sm70_dflash2_config(vllm_config)
@@ -4437,9 +4440,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         """
         num_tokens = hidden_states.size(0)
         layer_name = _encode_layer_name(self.prefix)
-        # Replay is restricted to the MRv2 SM70 mixed-QKV verifier. Its core
-        # initializes this buffer after checking the per-batch metadata.
-        allocate_core_out = torch.empty if self.spec_state_replay else torch.zeros
+        # The SM70 verifier initializes this buffer after checking the batch.
+        allocate_core_out = (
+            torch.empty
+            if self.spec_state_replay or self._sm70_direct_verify_norm
+            else torch.zeros
+        )
         core_shape = (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim)
         if _sm70_qwen_gdn_input_core_boundary_enabled():
             z = torch.empty(
@@ -5586,6 +5592,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
     # Native MTP verifier with the gated RMSNorm epilogue: the recurrent core
     # returns normed rows for every batch (see qwen_gdn_attention_core_fused_norm).
     _sm70_fused_verify_norm = False
+    _sm70_direct_verify_norm = False
     _sm70_fused_norm_z: torch.Tensor | None = None
     _sm70_norm_fused_done = False
 
@@ -5719,8 +5726,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         )
         self._sm70_fused_verify_norm = bool(
             self._native_gdn_verify
-            and hasattr(torch.ops._C, "sm70_gdn_verify_gated_norm_out")
             and spec_config.use_qwen4_exp_mtp()
+            and self._supports_sm70_fused_verify_norm()
+        )
+
+    def _supports_sm70_fused_verify_norm(self) -> bool:
+        return (
+            hasattr(torch.ops._C, "sm70_gdn_verify_gated_norm_out")
             and not _sm70_qwen_gdn_input_core_boundary_enabled()
             and not envs.VLLM_SM70_QWEN_GDN_INPUT_PROJECTION_OP
             and not envs.VLLM_SM70_QWEN_GDN_CONTEXT_CORE
@@ -5730,6 +5742,25 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and self.norm.norm_before_gate
             and self.norm.activation in ("silu", "swish", "sigmoid")
         )
+
+    def _init_sm70_direct_verify_norm(self, config: VllmConfig) -> None:
+        spec = config.speculative_config
+        self._sm70_direct_verify_norm = bool(
+            envs.VLLM_SM70_MTP_GDN_NATIVE_VERIFY
+            and spec is not None
+            and spec.use_qwen4_exp_mtp()
+            and config.use_v2_model_runner
+            and config.model_config.dtype == torch.float16
+            and not envs.VLLM_BATCH_INVARIANT
+            and not envs.VLLM_SM70_QWEN_GDN_003_SPEC_CORE_OP
+            and not envs.VLLM_SM70_QWEN_GDN_SPEC_CORE_OP
+            and self.hidden_size == 2048
+            and self.tp_size == 4
+            and (self.num_k_heads, self.num_v_heads) == (16, 32)
+            and self.head_k_dim == self.head_v_dim == 128
+            and self._supports_sm70_fused_verify_norm()
+        )
+        self._sm70_fused_verify_norm = self._sm70_direct_verify_norm
 
     def native_gdn_verify_width(
         self, metadata: GDNAttentionMetadata, num_reqs: int, num_tokens: int
@@ -5765,34 +5796,17 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
     ) -> None:
         num_tokens = out.shape[0]
         if z is not None:
-            ops.sm70_gdn_verify_gated_norm_out(
+            self._launch_native_gdn_verify_gated_norm(
                 self._replay_qkv[:num_tokens],
                 self._replay_a[:num_tokens],
                 self._replay_b[:num_tokens],
-                self.A_log,
-                self.dt_bias,
                 state,
                 out,
                 cu_seqlens,
                 state_indices,
                 selectors,
-                self.num_k_heads // self.tp_size,
-                self.num_v_heads // self.tp_size,
-                128**-0.5,
-                1,
-                None,
-                None,
-                None,
                 width,
-                None,
-                None,
-                None,
                 z[:num_tokens],
-                self.norm.weight,
-                # A negative epsilon selects the sigmoid gate in the kernel.
-                -float(self.norm.eps)
-                if self.norm.activation == "sigmoid"
-                else float(self.norm.eps),
             )
             return
         ops.sm70_gdn_verify_out(
@@ -5815,6 +5829,121 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             None,
             width,
         )
+
+    def _launch_native_gdn_verify_gated_norm(
+        self,
+        qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        state: torch.Tensor,
+        out: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        state_indices: torch.Tensor,
+        selectors: torch.Tensor,
+        width: int,
+        z: torch.Tensor,
+    ) -> None:
+        ops.sm70_gdn_verify_gated_norm_out(
+            qkv,
+            a,
+            b,
+            self.A_log,
+            self.dt_bias,
+            state,
+            out,
+            cu_seqlens,
+            state_indices,
+            selectors,
+            self.num_k_heads // self.tp_size,
+            self.num_v_heads // self.tp_size,
+            128**-0.5,
+            1,
+            None,
+            None,
+            None,
+            width,
+            None,
+            None,
+            None,
+            z,
+            self.norm.weight,
+            # A negative epsilon selects the sigmoid gate in the kernel.
+            -float(self.norm.eps)
+            if self.norm.activation == "sigmoid"
+            else float(self.norm.eps),
+        )
+
+    def _forward_sm70_direct_verify_norm(
+        self,
+        metadata: GDNAttentionMetadata,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        z: torch.Tensor,
+        out: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, torch.Tensor],
+    ) -> bool:
+        """Verify linear MTP rows and write each speculative state slot."""
+        requests = metadata.num_spec_decodes
+        tokens = metadata.num_actual_tokens
+        indices = metadata.spec_state_indices_tensor
+        starts = metadata.spec_query_start_loc
+        selectors = metadata.spec_state_slot_selectors
+        if selectors is None:
+            selectors = metadata.num_accepted_tokens
+        conv_state, state = kv_cache
+        if (
+            metadata.num_prefills
+            or metadata.num_decodes
+            or not 1 <= requests <= 8
+            or indices is None
+            or starts is None
+            or selectors is None
+            or not 1 <= indices.shape[1] <= TMAX
+            or not 1 <= tokens <= requests * indices.shape[1]
+            or state.dtype != torch.float32
+            or state.stride()[-3:] != (128 * 128, 128, 1)
+            or mixed_qkv.dtype != torch.float16
+            or mixed_qkv.stride(1) != 1
+            or mixed_qkv.stride(0) % 4 != 0
+            or z.stride(0) % 4 != 0
+        ):
+            return False
+
+        indices = indices[:requests]
+        starts = starts[: requests + 1]
+        selectors = selectors[:requests]
+        width = indices.shape[1]
+        if not is_conv_state_dim_first():
+            conv_state = conv_state.transpose(-1, -2)
+        # Keep the ordinary verifier's convolution window. Also clear the
+        # full output allocation here, including rows skipped by a graph replay.
+        mixed_qkv = causal_conv1d_update(
+            mixed_qkv[:tokens],
+            conv_state,
+            self.conv1d.weight.squeeze(1),
+            self.conv1d.bias,
+            self.activation,
+            conv_state_indices=indices[:, 0],
+            num_accepted_tokens=selectors,
+            query_start_loc=starts,
+            max_query_len=width,
+            zero_core_out=out,
+        )
+        self._launch_native_gdn_verify_gated_norm(
+            mixed_qkv,
+            a[:tokens],
+            b[:tokens],
+            state,
+            out[:tokens],
+            starts,
+            indices,
+            selectors,
+            width,
+            z[:tokens],
+        )
+        _log_runtime_route_once("SM70 native MTP GDN per-position verifier hit.")
+        return True
 
     def _mixed_qkv_verify_admits(self, num_tokens: int) -> bool:
         """Token counts the mixed-QKV verifier takes for this layer.
@@ -7373,7 +7502,26 @@ def qwen_gdn_attention_core_fused_norm(
     (prefill, warmup, other verifiers) take the projection's norm here.
     """
     layer_name = _resolve_layer_name(layer_name)
-    self = get_forward_context().no_compile_layers[layer_name]
+    forward_context = get_forward_context()
+    self = forward_context.no_compile_layers[layer_name]
+    if self._sm70_direct_verify_norm:
+        attn_metadata = forward_context.attn_metadata
+        metadata = (
+            attn_metadata.get(layer_name) if isinstance(attn_metadata, dict) else None
+        )
+        if isinstance(metadata, GDNAttentionMetadata) and (
+            self._forward_sm70_direct_verify_norm(
+                metadata,
+                mixed_qkv,
+                a,
+                b,
+                z,
+                core_attn_out,
+                (conv_state_cache, ssm_state_cache),
+            )
+        ):
+            return core_attn_out
+        core_attn_out.zero_()
     self._sm70_fused_norm_z = z
     self._sm70_norm_fused_done = False
     try:

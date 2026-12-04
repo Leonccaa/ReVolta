@@ -442,13 +442,150 @@ def test_native_verify_fuses_gated_norm(monkeypatch, value_heads, activation):
     assert calls == [("plain",)]
 
 
-def test_fused_norm_core_norms_other_batches(monkeypatch):
+@pytest.mark.parametrize(
+    ("hidden_size", "heads", "async_scheduling", "is_mtp", "enabled"),
+    [
+        (2048, QWEN4_HEADS, True, True, True),
+        (2048, QWEN4_HEADS, True, True, False),
+        (2048, QWEN4_HEADS, False, True, True),
+        (2048, QWEN4_HEADS, True, False, True),
+        (2560, FLASH_NEXT_HEADS, True, True, True),
+    ],
+)
+def test_direct_native_verify_norm_policy(
+    monkeypatch, hidden_size, heads, async_scheduling, is_mtp, enabled
+):
+    layer = object.__new__(gdn.QwenGatedDeltaNetAttention)
+    torch.nn.Module.__init__(layer)
+    layer.hidden_size = hidden_size
+    layer.num_k_heads, layer.num_v_heads = heads
+    layer.tp_size = 4
+    layer.head_k_dim = layer.head_v_dim = 128
+    layer.norm = SimpleNamespace(
+        weight=torch.ones(128, dtype=torch.float16),
+        group_size=None,
+        norm_before_gate=True,
+        activation="sigmoid",
+    )
+    config = SimpleNamespace(
+        speculative_config=SimpleNamespace(use_qwen4_exp_mtp=lambda: is_mtp),
+        model_config=SimpleNamespace(dtype=torch.float16),
+        scheduler_config=SimpleNamespace(async_scheduling=async_scheduling),
+        use_v2_model_runner=True,
+    )
+    monkeypatch.setattr(
+        torch.ops._C, "sm70_gdn_verify_gated_norm_out", object(), raising=False
+    )
+    monkeypatch.setenv("VLLM_SM70_MTP_GDN_NATIVE_VERIFY", str(int(enabled)))
+    layer._init_sm70_direct_verify_norm(config)
+    expected = enabled and is_mtp and heads == QWEN4_HEADS
+    assert layer._sm70_direct_verify_norm is expected
+    assert layer._sm70_fused_verify_norm is expected
+
+
+@pytest.mark.parametrize(("requests", "query_len"), [(1, 4), (3, 4), (8, 2)])
+def test_direct_native_verify_uses_per_position_slots(monkeypatch, requests, query_len):
+    tokens = requests * query_len
+    conv = torch.zeros(requests, 2048, 6, dtype=torch.float16)
+    ssm = torch.zeros(requests * 4, 8, 128, 128)
+    layer = _make_layer(
+        requests, tokens, 4, conv, ssm, torch.zeros(2048, 4), heads=QWEN4_HEADS
+    )
+    layer.spec_state_replay = False
+    layer._sm70_direct_verify_norm = True
+    layer.norm = SimpleNamespace(
+        weight=torch.ones(128, dtype=torch.float16), activation="sigmoid", eps=1e-6
+    )
+    table = torch.arange(requests * 4, dtype=torch.int32).view(requests, 4)
+    cu = torch.arange(0, tokens + 1, query_len, dtype=torch.int32)
+    # Align-mode metadata can set a different slot selector from the count.
+    selectors = torch.full((requests,), 3, dtype=torch.int32)
+    metadata = GDNAttentionMetadata(
+        0,
+        0,
+        0,
+        0,
+        requests,
+        tokens,
+        tokens,
+        spec_state_indices_tensor=table,
+        spec_query_start_loc=cu,
+        spec_state_slot_selectors=selectors,
+        num_accepted_tokens=torch.ones_like(selectors),
+    )
+    qkv = torch.ones(tokens + 2, 3072, dtype=torch.float16)[:, :2048]
+    out = torch.full((tokens + 2, 8, 128), float("nan"), dtype=torch.float16)
+    z = torch.ones_like(out)
+    a = torch.ones(tokens + 2, 8, dtype=torch.float16)
+    b = -a
+    calls = []
+
+    def conv_update(qkv_in, state, weight, bias, activation, **kwargs):
+        assert qkv_in.shape == (tokens, 2048) and qkv_in.stride(0) == 3072
+        assert state is conv
+        assert torch.equal(kwargs["conv_state_indices"], table[:, 0])
+        assert torch.equal(kwargs["num_accepted_tokens"], selectors)
+        assert torch.equal(kwargs["query_start_loc"], cu)
+        assert kwargs["max_query_len"] == 4
+        assert kwargs["zero_core_out"] is out
+        out.zero_()
+        return qkv_in
+
+    monkeypatch.setattr(gdn, "is_conv_state_dim_first", lambda: True)
+    monkeypatch.setattr(gdn, "causal_conv1d_update", conv_update)
+    monkeypatch.setattr(
+        gdn.ops, "sm70_gdn_verify_gated_norm_out", lambda *args: calls.append(args)
+    )
+    monkeypatch.setattr(
+        gdn,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            no_compile_layers={"gdn": layer}, attn_metadata={"gdn": metadata}
+        ),
+    )
+    assert (
+        gdn.qwen_gdn_attention_core_fused_norm(qkv, b, a, z, out, conv, ssm, "gdn")
+        is out
+    )
+    (args,) = calls
+    assert [arg.data_ptr() for arg in args[:3]] == [t.data_ptr() for t in (qkv, a, b)]
+    assert args[5] is ssm and args[6].shape == (tokens, 8, 128)
+    assert torch.equal(args[7], cu)
+    assert torch.equal(args[8], table)
+    assert torch.equal(args[9], selectors)
+    assert args[10:12] == (4, 8) and args[14:21] == (
+        None,
+        None,
+        None,
+        4,
+        None,
+        None,
+        None,
+    )
+    assert not layer._forward_sm70_direct_verify_norm(
+        GDNAttentionMetadata(1, 1, 0, 0, requests, tokens, tokens + 1),
+        qkv,
+        a,
+        b,
+        z,
+        out,
+        (conv, ssm),
+    )
+
+
+@pytest.mark.parametrize("direct", [False, True])
+def test_fused_norm_core_norms_other_batches(monkeypatch, direct):
     """Batches the native verifier does not take get the norm in the core op."""
-    layer = SimpleNamespace(_sm70_fused_norm_z=None, _sm70_norm_fused_done=False)
+    layer = SimpleNamespace(
+        _sm70_fused_norm_z=None,
+        _sm70_norm_fused_done=False,
+        _sm70_direct_verify_norm=direct,
+    )
     seen = []
 
     def core(self, **kwargs):
         seen.append(self._sm70_fused_norm_z)
+        assert (kwargs["core_attn_out"] == 0).all()
         kwargs["core_attn_out"].fill_(2)
 
     def norm(rows, z, num_tokens, layer_name):
@@ -460,10 +597,10 @@ def test_fused_norm_core_norms_other_batches(monkeypatch):
     monkeypatch.setattr(
         gdn,
         "get_forward_context",
-        lambda: SimpleNamespace(no_compile_layers={"gdn": layer}),
+        lambda: SimpleNamespace(no_compile_layers={"gdn": layer}, attn_metadata=None),
     )
     z = torch.ones(3, 2, 128)
-    out = torch.zeros(3, 2, 128)
+    out = torch.full((3, 2, 128), float("nan") if direct else 0.0)
     empty = torch.empty(0)
     res = gdn.qwen_gdn_attention_core_fused_norm(
         empty, empty, empty, z, out, empty, empty, "gdn"

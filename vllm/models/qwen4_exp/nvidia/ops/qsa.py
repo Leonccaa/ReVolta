@@ -41,6 +41,9 @@ from .qsa_request_segments import (
 
 logger = init_logger(__name__)
 
+QSA_GPU_HISTORY_MAX_ROWS = 16
+QSA_GPU_HISTORY_MAX_WIDTH = 4096
+
 _LOGITS_WORKSPACE_BYTES = 128 * 1024 * 1024
 _TOPK_WORKSPACE_BYTES = 1024 * 1024
 _SM70_QSA_TOPK_LIBRARY = os.getenv("VLLM_SM70_QSA_TOPK_LIBRARY")
@@ -2794,6 +2797,43 @@ def _merge_sharded_index_blocks(
         merged = torch.gather(sorted_groups, 1, positions.clamp_min(0).long())
         merged = torch.where(positions >= 0, merged, torch.full_like(merged, -1))
     return all_gather(merged)[:total_rows] if owner_merge else merged
+
+
+def qsa_gpu_history_workspace(rows: int, width: int) -> list[torch.Tensor]:
+    from vllm.v1.worker.workspace import current_workspace_manager
+
+    splits = rows * 4 * triton.cdiv(width, 64)
+    return current_workspace_manager().get_simultaneous(
+        ((splits, 256), torch.float32), ((splits, 2), torch.float32)
+    )
+
+
+def qsa_gpu_history(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    indices: torch.Tensor,
+    table: torch.Tensor,
+    requests: torch.Tensor,
+    positions: torch.Tensor,
+    lengths: torch.Tensor,
+    out: torch.Tensor,
+    gate: torch.Tensor | None,
+    *,
+    k_scale_cache: torch.Tensor | None = None,
+    v_scale_cache: torch.Tensor | None = None,
+) -> None:
+    # 1Cat #1701 reads the original GPU cache table inside the split-K kernel.
+    # Reuse the runner workspace for FP32 partial outputs and softmax state.
+    partial, state = qsa_gpu_history_workspace(q.shape[0], indices.shape[1])
+    gate = gate.view_as(q) if gate is not None else None
+    tail = (indices, table, requests, positions, lengths, out, gate, partial, state)
+    native = torch.ops.vllm_sm70_qsa_device
+    if k.dtype == torch.int8:
+        native.run_gpu_kv_int8(q, k, v, k_scale_cache, v_scale_cache, *tail)
+    else:
+        native.run_gpu_kv_fp16(q, k, v, *tail)
+    logger.info_once("Using SM70 native H4 QSA GPU history (%s).", k.dtype)
 
 
 def _qsa_xqa_page4_shape_supported(

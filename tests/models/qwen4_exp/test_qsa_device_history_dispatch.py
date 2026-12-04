@@ -4,6 +4,7 @@
 import math
 import os
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -12,6 +13,7 @@ import torch
 import vllm.distributed
 from vllm.config import KernelConfig, VllmConfig
 from vllm.forward_context import set_forward_context
+from vllm.models.qwen4_exp.nvidia import qsa as qsa_owner
 from vllm.models.qwen4_exp.nvidia.ops import qsa, qsa_dcp
 from vllm.models.qwen4_exp.nvidia.ops.qsa_device_history import (
     load_qsa_device_history,
@@ -19,8 +21,12 @@ from vllm.models.qwen4_exp.nvidia.ops.qsa_device_history import (
 )
 from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAFlashAttentionImpl
 from vllm.triton_utils import triton
-from vllm.v1.attention.kv_cache_view import KVCacheView, bind_attention_cache
-from vllm.v1.attention.kv_codecs import FP8_E4M3
+from vllm.v1.attention.kv_cache_view import (
+    KVCacheView,
+    bind_attention_cache,
+    bind_planar_kv_cache,
+)
+from vllm.v1.attention.kv_codecs import FP8_E4M3, resolve_kv_codec
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.workspace import (
     init_workspace_manager,
@@ -278,6 +284,209 @@ def test_mrv2_phase_and_native_dispatch(
     finally:
         reset_workspace_manager()
     assert dispatches == (["native"] if hits else ["triton"])
+
+
+def test_h4_gpu_history_admission(monkeypatch):
+    monkeypatch.setattr(
+        qsa_owner.current_platform, "is_device_capability", lambda cap: cap == 70
+    )
+    config = SimpleNamespace(
+        kernel_config=KernelConfig(),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=4, decode_context_parallel_size=1
+        ),
+        model_config=SimpleNamespace(dtype=torch.float16),
+        is_speculative_draft=False,
+        use_v2_model_runner=True,
+    )
+    admit = qsa_owner._sm70_qsa_gpu_history_admitted
+    assert not admit(config, "int8", (4, 1, 256))
+    config.kernel_config.sm70_qsa_device_history = True
+    assert admit(config, "int8", (4, 1, 256))
+    assert admit(config, "float16", (4, 1, 256))
+    assert not admit(config, "int8", (6, 1, 256))
+    config.use_v2_model_runner = False
+    config.is_speculative_draft = True
+    assert admit(config, "int8", (4, 1, 256))
+    config.parallel_config.decode_context_parallel_size = 2
+    assert not admit(config, "int8", (4, 1, 256))
+    config.parallel_config.decode_context_parallel_size = 1
+    config.kernel_config.long_context_kv = SimpleNamespace(enabled=True)
+    assert not admit(config, "int8", (4, 1, 256))
+
+
+@pytest.mark.parametrize(
+    ("rows", "dtype", "enabled", "prefill", "hits"),
+    [
+        *(
+            (rows, dtype, True, False, True)
+            for rows in (1, 4, 5, 8, 10, 12, 15, 16)
+            for dtype in ("int8", "float16")
+        ),
+        (4, "int8", False, False, False),
+        (4, "float16", True, True, False),
+        (17, "float16", True, False, False),
+    ],
+)
+def test_h4_gpu_history_dispatch(rows, dtype, enabled, prefill, hits, monkeypatch):
+    codec = resolve_kv_codec(dtype)
+    assert codec is not None
+    if dtype == "int8":
+        page_bytes = 32 * 2 * (256 + 4)
+        carrier = bind_planar_kv_cache(
+            torch.empty(4 * page_bytes, dtype=torch.uint8),
+            num_blocks=2,
+            scheduler_block_size=32,
+            kernel_block_size=32,
+            num_heads=1,
+            head_size=256,
+            page_size_bytes=page_bytes,
+            member_index=1,
+            member_count=2,
+        )
+    else:
+        carrier = torch.empty(4, 2, 32, 1, 256, dtype=torch.float16)[::2]
+    view = KVCacheView.bind(carrier, codec, 256)
+    q = torch.empty(rows + 1, 4, 512, dtype=torch.float16)[..., :256]
+    gate = torch.zeros(rows + 1, 1024, dtype=torch.float16)
+    out = torch.empty(rows + 1, 4, 256, dtype=torch.float16)
+    indices = torch.full((rows + 1, WIDTH), -1, dtype=torch.int32)
+    # Full logical pages may arrive out of order, before the retained tail.
+    indices[:, :11] = torch.tensor(
+        [32, 33, 34, 35, 0, 1, 2, 3, 36, 37, 38], dtype=torch.int32
+    )
+    table = torch.tensor([[1, 0]], dtype=torch.int32)
+    requests = torch.zeros(rows + 1, dtype=torch.int32)
+    positions = torch.full((rows + 1,), 38, dtype=torch.int64)
+    lengths = torch.tensor([39], dtype=torch.int32)
+    layer = SimpleNamespace(
+        topk_indices_buffer=indices,
+        sm70_qsa_device_history=enabled,
+        qsa_draft_native_scales=None,
+        sm70_qsa_paged_int8_h6=False,
+        _k_scale_float=1.0,
+        _v_scale_float=1.0,
+    )
+    impl = SimpleNamespace(
+        head_size=256,
+        kv_cache_dtype=dtype,
+        alibi_slopes=None,
+        sinks=None,
+        sliding_window=(-1, -1),
+    )
+    calls = []
+
+    def native(query, k, v, *args):
+        if dtype == "int8":
+            ks, vs = args[:2]
+            args = args[2:]
+            assert ks.data_ptr() == view.key_scale.data_ptr()
+            assert vs.data_ptr() == view.value_scale.data_ptr()
+        selected, blocks, reqs, pos, lens, output, g, partial, state = args
+        assert query.shape == (rows, 4, 256) and query.stride() == q.stride()
+        assert k.data_ptr() == view.key.data_ptr()
+        assert k.stride(0) == view.key.stride(0)
+        assert v.data_ptr() == view.value.data_ptr()
+        assert v.stride(0) == view.value.stride(0)
+        assert torch.equal(selected, indices[:rows])
+        assert blocks is table and lens is lengths
+        assert reqs.data_ptr() == requests.data_ptr()
+        assert pos.data_ptr() == positions.data_ptr()
+        assert g.shape == query.shape and g.data_ptr() == gate.data_ptr()
+        assert partial.shape == (rows * 4 * 33, 256)
+        assert partial.data_ptr() == reserved_partial.data_ptr()
+        assert state.shape == (rows * 4 * 33, 2)
+        output.fill_(2)
+        calls.append("native")
+
+    def fallback(query, k, v, selection, table, requests, output, **kwargs):
+        output.fill_(2)
+        calls.append("page4")
+
+    monkeypatch.setattr(
+        torch.ops.vllm_sm70_qsa_device,
+        "run_gpu_kv_int8" if dtype == "int8" else "run_gpu_kv_fp16",
+        native,
+        raising=False,
+    )
+    monkeypatch.setattr(qsa, "qsa_sparse_paged_attention", fallback)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    init_workspace_manager(torch.device("cpu"))
+    try:
+        reserved_partial, _ = qsa.qsa_gpu_history_workspace(16, WIDTH)
+        lock_workspace()
+        with set_forward_context(None, VllmConfig()):
+            ctx = qsa_owner.get_forward_context()
+            ctx.additional_kwargs["qsa_has_prefill"] = prefill
+            ctx.additional_kwargs["sm70_qsa_draft_decode"] = rows == 1
+            ctx.additional_kwargs["qsa_reuses_mtp_selection"] = rows == 1
+            Qwen4ExpQSAFlashAttentionImpl.forward_qsa(
+                impl,
+                layer,
+                q,
+                q,
+                q,
+                carrier,
+                SimpleNamespace(num_actual_tokens=rows, block_table=table),
+                out,
+                requests,
+                gate,
+                positions,
+                lengths,
+            )
+    finally:
+        reset_workspace_manager()
+    assert calls == (["native"] if hits else ["page4"])
+    assert torch.all(out[:rows] == 2) and not out[rows:].count_nonzero()
+
+
+@pytest.mark.parametrize(
+    ("history", "skip_topk", "calls_indexer"),
+    [(True, True, False), (True, False, True), (False, True, True)],
+)
+def test_h4_mtp_retained_selection_keeps_main_kv_write(
+    history, skip_topk, calls_indexer
+):
+    indexer = Mock(side_effect=lambda hidden, pos, out, **kw: out)
+    indexer.skip_topk = skip_topk
+    indexer.output_width = WIDTH
+    indexer.raw_key_cache.prefix = "raw"
+    q = torch.empty(1, 4, 256, dtype=torch.float16)
+    key = torch.empty(1, 1, 256, dtype=torch.float16)
+    value = torch.empty_like(key)
+    positions = torch.tensor([39], dtype=torch.int64)
+    slot_mapping = torch.tensor([39], dtype=torch.int64)
+    selection = torch.full((1, WIDTH), -1, dtype=torch.int32)
+    selection[0, :3] = torch.tensor([36, 37, 38], dtype=torch.int32)
+    owner = SimpleNamespace(
+        layer_name="qsa",
+        indexer=indexer,
+        kv_cache=torch.empty(1),
+        _qsa_kv_scales_finalized=True,
+        topk_indices_buffer=selection,
+        sm70_qsa_device_history=history,
+        qsa_dcp_sharded=False,
+        _write_main_kv=Mock(),
+        impl=SimpleNamespace(forward_qsa=Mock()),
+    )
+    metadata = {
+        "qsa": SimpleNamespace(num_actual_tokens=1, slot_mapping=slot_mapping),
+        "raw": SimpleNamespace(
+            num_actual_tokens=1,
+            token_to_req=torch.zeros(1, dtype=torch.int32),
+            logical_positions=positions,
+            seq_lens=torch.tensor([40], dtype=torch.int32),
+        ),
+    }
+    saved = selection.clone()
+    with set_forward_context(metadata, VllmConfig()):
+        qsa_owner.Qwen4ExpQSAAttention._run_qsa(
+            owner, torch.empty(1, 2048), positions, q, key, value, torch.empty_like(q)
+        )
+    assert indexer.call_count == int(calls_indexer)
+    assert torch.equal(selection, saved)
+    owner._write_main_kv.assert_called_once_with(key, value, slot_mapping)
+    owner.impl.forward_qsa.assert_called_once()
 
 
 def _require_cuda_reader():

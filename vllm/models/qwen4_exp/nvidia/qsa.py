@@ -1014,11 +1014,19 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         from .ops.qsa import _qsa_output_gate
 
         if self.dcp_combine is dcp_a2a_lse_reduce:
+
+            def exchange(send: torch.Tensor, recv: torch.Tensor) -> None:
+                # ProcessGroupNCCL uses the current stream with async_op=False.
+                torch.distributed.all_to_all_single(
+                    recv.view(-1), send.view(-1), group=group.device_group
+                )
+
             dcp_a2a_lse_reduce(
                 partial_output,
                 partial_lse,
                 group,
                 is_lse_base_on_e=False,
+                exchange=exchange,
                 output_gate=(output, gate),
             )
             return

@@ -14,6 +14,7 @@ from vllm.config import CUDAGraphMode
 from vllm.distributed.device_communicators import custom_all_reduce as car
 from vllm.models.qwen4_exp.nvidia.ops import sm70_dcp2
 from vllm.models.qwen4_exp.nvidia.ops.qsa import _qsa_output_gate
+from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAFlashAttentionImpl
 from vllm.platforms.interface import DeviceCapability
 from vllm.v1.attention.ops import dcp_alltoall
 
@@ -163,13 +164,13 @@ def test_pex_packed_a2a_matches_nccl_layout(monkeypatch, rows, heads, rank):
     packed = packed.view(2, rows, 2, heads, 257).transpose(1, 2)
     expected_recv = packed[:, rank].contiguous()
 
-    def nccl(recv, send, *, group, async_op):
-        assert async_op
+    def nccl(recv, send, *, group, async_op=False):
         assert torch.equal(send.view_as(packed[rank]), packed[rank])
         recv.copy_(expected_recv.view(-1))
-        return Mock()
+        return Mock() if async_op else None
 
-    monkeypatch.setattr(dcp_alltoall.dist, "all_to_all_single", nccl)
+    collective = Mock(side_effect=nccl)
+    monkeypatch.setattr(dcp_alltoall.dist, "all_to_all_single", collective)
     baseline = dcp_alltoall.dcp_a2a_lse_reduce(
         partial[rank], lse[rank], group, is_lse_base_on_e=False
     )
@@ -180,13 +181,18 @@ def test_pex_packed_a2a_matches_nccl_layout(monkeypatch, rows, heads, rank):
     _qsa_output_gate(expected_out, gate, merged=baseline)
 
     nccl_out = torch.empty_like(gate)
-    dcp_alltoall.dcp_a2a_lse_reduce(
+    Qwen4ExpQSAFlashAttentionImpl._dcp_combine_gate(
+        SimpleNamespace(dcp_combine=dcp_alltoall.dcp_a2a_lse_reduce),
         partial[rank],
         lse[rank],
         group,
-        is_lse_base_on_e=False,
-        output_gate=(nccl_out, gate),
+        gate,
+        nccl_out,
     )
+    assert [c.kwargs.get("async_op", False) for c in collective.call_args_list] == [
+        True,
+        False,
+    ]
     assert torch.equal(nccl_out.view(torch.int16), expected_out.view(torch.int16))
 
     def exchange(handle, peer_rank, local, outbound, local_out, peer_out):

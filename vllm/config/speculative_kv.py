@@ -20,7 +20,7 @@ def dflash_draft_cache_dtype(config: "VllmConfig") -> "CacheDType":
     planar INT8 targets.
     """
     from vllm.platforms import current_platform
-    from vllm.revolta_profile import has_qwen_qsa_capability
+    from vllm.revolta_profiles.qwen_qsa import has_qwen_qsa_capability
 
     spec = config.speculative_config
     assert spec is not None

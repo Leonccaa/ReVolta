@@ -47,7 +47,22 @@ def test_cascade_provenance_does_not_change_kernel_hash():
 
 
 def test_vllmconfig_applies_kernel_defaults_at_profile_entry(monkeypatch):
-    monkeypatch.setattr(profile, "apply_revolta_profile", lambda *a, **k: True)
+    from vllm import revolta_profiles
+    from vllm.revolta_profiles import RevoltaModelProfile, RevoltaProfileContext
+
+    class AdmittedQwenQsa(RevoltaModelProfile):
+        QWEN_QSA_POLICY = True
+
+    monkeypatch.setattr(
+        revolta_profiles, "get_revolta_model_profile", lambda _: AdmittedQwenQsa
+    )
+    monkeypatch.setattr(
+        revolta_profiles,
+        "revolta_profile_context",
+        lambda *a, **k: RevoltaProfileContext(
+            is_sm70=True, admitted=True, interconnect_mode="pex_p2p", serving=False
+        ),
+    )
     config = VllmConfig(device_config=DeviceConfig(device="cpu"))
     assert config.kernel_config.ple_disk_cascade is False
     assert config.kernel_config.ple_disk_cascade_source == "profile"

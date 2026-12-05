@@ -42,6 +42,7 @@ def model(algo, nested=False):
     if nested:
         quant = {"quantization": quant}
     return NS(
+        architectures=["Qwen4ExpForConditionalGeneration"],
         quantization="modelopt_mixed",
         dtype=torch.float16,
         hf_config=NS(quantization_config=quant),
@@ -56,6 +57,23 @@ def model(algo, nested=False):
     )
 
 
+def apply_profile(module, config, tp, *, is_sm70, **kwargs):
+    """The common gate, then the model class's environment defaults."""
+    from vllm.revolta_profiles import get_revolta_model_profile
+
+    profile = get_revolta_model_profile(config)
+    if not (
+        is_sm70
+        and tp == 4
+        and profile is not None
+        and profile.has_qsa_capability(config)
+        and config.dtype == torch.float16
+    ):
+        return False
+    module._apply_profile_defaults(profile.env_defaults(config, tp, **kwargs))
+    return True
+
+
 @pytest.fixture
 def profile(monkeypatch):
     monkeypatch.setattr(os, "environ", {})
@@ -68,7 +86,7 @@ def profile(monkeypatch):
 @pytest.mark.parametrize("nested", [False, True])
 def test_clean_nvfp4_defaults_and_worker_sources(profile, algo, nested):
     config = model(algo, nested)
-    assert profile.apply_revolta_profile(config, 4, is_sm70=True)
+    assert apply_profile(profile, config, 4, is_sm70=True)
     for module in (profile, load_profile()):
         audit = json.loads(
             module.profile_audit(enabled=True, quantization="modelopt_mixed")
@@ -83,7 +101,7 @@ def test_clean_nvfp4_defaults_and_worker_sources(profile, algo, nested):
 def test_nvfp4_explicit_settings_win(profile, monkeypatch, algo, name, value):
     override = "0" if value == "1" else "1"
     monkeypatch.setenv(name, override)
-    assert profile.apply_revolta_profile(model(algo), 4, is_sm70=True)
+    assert apply_profile(profile, model(algo), 4, is_sm70=True)
     for module in (profile, load_profile()):
         audit = json.loads(
             module.profile_audit(enabled=True, quantization="modelopt_mixed")
@@ -95,7 +113,7 @@ def test_nvfp4_explicit_settings_win(profile, monkeypatch, algo, name, value):
 def test_nvfp4_profile_leaves_deprecated_fp8_alias_unset(profile, algo):
     # kernel_config.sm70_fp8.enabled replaces the alias; its unset default is
     # already enabled, so the profile must not write the deprecated name.
-    assert profile.apply_revolta_profile(model(algo), 4, is_sm70=True)
+    assert apply_profile(profile, model(algo), 4, is_sm70=True)
     assert "VLLM_SM70_FP8_TURBOMIND" not in os.environ
     assert envs.VLLM_SM70_FP8_TURBOMIND is True
     audit = json.loads(
@@ -106,13 +124,13 @@ def test_nvfp4_profile_leaves_deprecated_fp8_alias_unset(profile, algo):
 
 
 def test_mixed_fp8_does_not_enable_nvfp4(profile):
-    assert profile.apply_revolta_profile(model("MXFP8"), 4, is_sm70=True)
+    assert apply_profile(profile, model("MXFP8"), 4, is_sm70=True)
     assert not set(NVFP4) & set(os.environ)
 
 
 @pytest.mark.parametrize("tp,sm70", [(1, True), (4, False)])
 def test_nvfp4_respects_profile_scope(profile, tp, sm70):
-    assert not profile.apply_revolta_profile(model("NVFP4"), tp, is_sm70=sm70)
+    assert not apply_profile(profile, model("NVFP4"), tp, is_sm70=sm70)
     assert not set(NVFP4) & set(os.environ)
 
 
@@ -120,7 +138,7 @@ def test_resolved_modelopt_fp4(profile):
     config = model("NVFP4")
     config.quantization = "modelopt_fp4"
     config.hf_config = NS()
-    assert profile.apply_revolta_profile(config, 4, is_sm70=True)
+    assert apply_profile(profile, config, 4, is_sm70=True)
     assert all(os.environ.get(name) == value for name, value in NVFP4.items())
 
 
@@ -128,8 +146,8 @@ def test_resolved_modelopt_fp4(profile):
 def test_nvfp4_dflash_reserves_the_dflash_graph_pool(profile, algo):
     # Same graph set as AWQ DFlash2; with the MTP figure the extra graph memory
     # is counted as KV and a large mixed step can run out of GPU memory.
-    assert profile.apply_revolta_profile(
-        model(algo), 4, is_sm70=True, speculative_method="dflash"
+    assert apply_profile(
+        profile, model(algo), 4, is_sm70=True, speculative_method="dflash"
     )
     assert os.environ["VLLM_V2_CUDAGRAPH_MEM_MIB"] == "1200"
     assert os.environ["VLLM_SM70_DFLASH2_TAIL_CUDAGRAPHS"] == "0"

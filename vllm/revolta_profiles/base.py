@@ -69,6 +69,10 @@ class RevoltaModelProfile:
     context. Explicit environment values and arguments always win.
     """
 
+    # Takes the Qwen QSA serving policy that EngineArgs and VllmConfig apply
+    # (hybrid serving, kernel config and NVLink defaults) and its hooks below.
+    QWEN_QSA_POLICY = False
+
     @classmethod
     def has_qsa_capability(cls, model_config: Any) -> bool:
         """The structure check of the common gate."""
@@ -85,6 +89,46 @@ class RevoltaModelProfile:
         cls, vllm_config: "VllmConfig", ctx: RevoltaProfileContext
     ) -> None:
         """In VllmConfig, with the device-specific context."""
+
+    @classmethod
+    def refine_resolved_config(
+        cls, vllm_config: "VllmConfig", ctx: RevoltaProfileContext
+    ) -> None:
+        """In VllmConfig, once the KV dtype and draft schedule are resolved."""
+
+    @classmethod
+    def speculative_config_defaults(
+        cls, engine_args: "EngineArgs", spec: Any, lookup_source: Any
+    ) -> dict[str, Any]:
+        """Unset --speculative-config keys for Qwen QSA hybrid serving."""
+        return {}
+
+    @classmethod
+    def nvlink_auto_profile(cls, model_config: Any, mode: "InterconnectMode") -> bool:
+        """Whether the automatic NVLink profile covers this checkpoint."""
+        return False
+
+    @classmethod
+    def skinny_moe_default(cls, vllm_config: "VllmConfig") -> bool:
+        """kernel_config.sm70_skinny_moe for NVFP4 experts on the auto backend."""
+        return False
+
+    @classmethod
+    def kernel_config_defaults(cls, vllm_config: "VllmConfig") -> dict[str, Any]:
+        """Kernel config fields the profile fills when unset."""
+        return {}
+
+    @classmethod
+    def apply_late_defaults(
+        cls, vllm_config: "VllmConfig", device_ids: tuple[int, ...]
+    ) -> bool:
+        """Once the KV connector is known; reports whether it applied."""
+        return False
+
+    @classmethod
+    def audited_names(cls, model_config: Any) -> tuple[str, ...]:
+        """Environment names audited for this model besides the common ones."""
+        return ()
 
     @classmethod
     def kv_cache_dtype_default(cls, vllm_config: "VllmConfig") -> "CacheDType | None":

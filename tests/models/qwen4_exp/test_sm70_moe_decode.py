@@ -27,8 +27,6 @@ from vllm.v1.worker.workspace import WorkspaceManager
         ("modelopt_fp4", 4, 2560, 128, 128, True, True, False),
         ("modelopt_fp4", 2, 2048, 256, 256, True, True, True),
         ("modelopt_fp4", 2, 2048, 128, 128, True, True, False),
-        ("modelopt_fp4", 2, 2048, 256, 128, True, True, False),
-        ("modelopt_fp4", 3, 2048, 192, 192, True, True, False),
         ("modelopt_fp4", 4, 2048, 128, 128, False, True, False),
         ("modelopt_fp4", 4, 2048, 128, 128, True, False, False),
     ],

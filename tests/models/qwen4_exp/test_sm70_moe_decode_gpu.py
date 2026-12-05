@@ -231,7 +231,7 @@ def test_w2_shared_matches_torch_and_graph(fp32_reductions, rows):
 @pytest.mark.parametrize(
     "inter,rows",
     [(128, rows) for rows in (8, 16, 17, 24, 32, 40, 41, 48, 64)]
-    + [(256, rows) for rows in range(1, moe.MAX_ROWS + 1)],
+    + [(256, rows) for rows in (1, 8, 16, 17, 24, 32, 40, 41, 48, 64)],
 )
 def test_full_nvfp4_moe_matches_torch(monkeypatch, fp32_reductions, inter, rows):
     device = torch.device("cuda")

@@ -595,7 +595,7 @@ __device__ __forceinline__ float skinny_warp_sum_down(float val) {
 
 // Four warps split K_DOWN for each 8-row, 32-column tile.
 template <bool AddZeroF32 = false, int K_DOWN = 128>
-__global__ __launch_bounds__(128, 6) void shared_down_gated_m8_kernel(
+__global__ __launch_bounds__(128, 6) void shared_down_gated_k128_m8_kernel(
     const half* __restrict__ hidden_x, const half* __restrict__ act_out,
     const half* __restrict__ down_w, const half* __restrict__ gate_w,
     half* __restrict__ out, float* __restrict__ routed_f32, int m) {
@@ -1471,7 +1471,7 @@ void shared_down_gated_add_f32(torch::Tensor out, torch::Tensor hidden_x,
   const auto stream = at::cuda::getCurrentCUDAStream();
   auto launch = [&](auto k_tag) {
     constexpr int K_DOWN = decltype(k_tag)::value;
-    shared_down_gated_m8_kernel<true, K_DOWN>
+    shared_down_gated_k128_m8_kernel<true, K_DOWN>
         <<<dim3(64, (m + 7) / 8), 128, 0, stream>>>(
             reinterpret_cast<const half*>(hidden_x.data_ptr()),
             reinterpret_cast<const half*>(act_out.data_ptr()),

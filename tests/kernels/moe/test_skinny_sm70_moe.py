@@ -320,6 +320,7 @@ def test_qwen4_skinny_prefill_plan(monkeypatch):
     "rows,hidden,intermediate,experts_count,topk,prefill,expected",
     [
         (2144, 2048, 128, 256, 8, True, True),
+        (2144, 2048, 256, 256, 8, True, True),  # TP2 shard
         (2144, 2048, 128, 256, 8, False, False),
         (16, 2048, 128, 256, 8, True, False),
         (2144, 2560, 160, 512, 10, True, False),
@@ -1000,3 +1001,129 @@ def test_qpn_prefill_dispatch(monkeypatch, rows, enabled, capturing):
         False,
     )
     assert called == (["qpn"] if enabled and not capturing else ["m64"])
+
+
+@pytest.mark.parametrize("rows,capturing", [(65, False), (4096, False), (4096, True)])
+def test_qpn_prefill_dispatch_tp2(monkeypatch, rows, capturing):
+    # The M64 kernel is built for the TP4 shard: TP2 prefill takes the QPN
+    # prefill without the opt-in, and never the M64 kernel.
+    device = torch.device("meta")
+    x = torch.empty(rows, 2048, dtype=torch.float16, device=device)
+    w13 = torch.empty(256, 512, 1024, dtype=torch.uint8, device=device)
+    w2 = torch.empty(256, 2048, 128, dtype=torch.uint8, device=device)
+    ids = torch.empty(rows, 8, dtype=torch.int32, device=device)
+    weights = torch.empty(rows, 8, device=device)
+    scales = torch.ones(256)
+    experts = _skinny_experts(device, w13, w13, w2, w2, scales, scales)
+    called = []
+    native_ops = SimpleNamespace(
+        skinny_moe_qpn_prefill_sm70=lambda *args: None,
+        qwen4_skinny_m64_prefill_sm70_out=lambda *args: called.append("m64"),
+    )
+    monkeypatch.setattr(torch.ops, "_C", native_ops, raising=False)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    monkeypatch.setattr(current_platform, "is_device_capability", lambda _: True)
+    monkeypatch.setattr(skinny, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(
+        skinny,
+        "get_forward_context",
+        lambda: SimpleNamespace(additional_kwargs={"qsa_has_prefill": True}),
+    )
+    monkeypatch.setattr(experts, "_apply_prefill", lambda *args: called.append("qpn"))
+    monkeypatch.setattr(
+        experts, "_apply_grouped", lambda *args: called.append("grouped")
+    )
+    experts.apply(
+        torch.empty_like(x),
+        x,
+        w13,
+        w2,
+        weights,
+        ids,
+        MoEActivation.SILU,
+        256,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        False,
+    )
+    if capturing:
+        # The grouped path chunks the rows itself.
+        assert called and set(called) == {"grouped"}
+    else:
+        assert called == ["qpn"]
+
+
+@pytest.mark.parametrize("rows", [65, 1024, 2893])
+def test_qpn_prefill_tp2_matches_grouped_and_torch(rows):
+    # TP2 shard (intermediate 256 per rank): the QPN prefill against the
+    # grouped decode kernels it replaces, and against a dequantized reference.
+    devices = _devices((7, 0))
+    if not devices:
+        pytest.skip("requires SM70")
+    device = torch.device("cuda", devices[0])
+    generator = torch.Generator(device=device).manual_seed(29)
+
+    def weights(n, k):
+        codes = torch.randint(
+            0,
+            256,
+            (256, n, k // 2),
+            dtype=torch.uint8,
+            device=device,
+            generator=generator,
+        )
+        scales = torch.randint(
+            32,
+            64,
+            (256, n, k // 16),
+            dtype=torch.uint8,
+            device=device,
+            generator=generator,
+        )
+        packed, packed_scales = qpn_prepack(
+            codes.view(256 * n, k // 2), scales.view(256 * n, k // 16), 16
+        )
+        return (packed.view_as(codes), packed_scales.view_as(scales), codes, scales)
+
+    w13, s13, raw13, raw_s13 = weights(512, 2048)
+    w2, s2, raw2, raw_s2 = weights(2048, 256)
+    g1 = torch.full((256,), 0.04, device=device)
+    g2 = torch.full((256,), 0.06, device=device)
+    experts = _skinny_experts(device, w13, s13, w2, s2, g1, g2)
+    x = (
+        torch.randn(rows, 2048, device=device, dtype=torch.float16, generator=generator)
+        * 0.1
+    )
+    ids = (
+        torch.arange(rows, device=device, dtype=torch.int32)[:, None] * 3
+        + torch.arange(8, device=device, dtype=torch.int32)
+    ) % 256
+    scores = torch.rand(rows, 8, device=device, generator=generator)
+    scores /= scores.sum(dim=1, keepdim=True)
+    expected = torch.empty_like(x)
+    experts._apply_grouped(
+        expected, x, w13, w2, scores, ids, MoEActivation.SILU, None, False
+    )
+    result = torch.empty_like(x)
+    experts._apply_prefill(result, x, w13, w2, scores, ids, 256)
+    tolerance = max(3e-3 * expected.abs().max().item(), 2 * 2.0**-24)
+    torch.testing.assert_close(result, expected, rtol=0, atol=tolerance)
+
+    first = torch.zeros(2048)
+    for j in range(8):
+        w1_ref = _nvfp4_weight(raw13[j].cpu(), raw_s13[j].cpu(), 0.04)
+        w2_ref = _nvfp4_weight(raw2[j].cpu(), raw_s2[j].cpu(), 0.06)
+        gate, up = (x[0].float().cpu() @ w1_ref.T).chunk(2)
+        first += scores[0, j].item() * (
+            (torch.nn.functional.silu(gate) * up) @ w2_ref.T
+        )
+    torch.testing.assert_close(
+        result[0].float().cpu(),
+        first,
+        rtol=0,
+        atol=max(3e-3 * first.abs().max().item(), 2 * 2.0**-24),
+    )

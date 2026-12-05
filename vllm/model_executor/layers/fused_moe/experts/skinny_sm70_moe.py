@@ -44,6 +44,9 @@ logger = init_logger(__name__)
 # The grouped operator uses slots as its grid-y dimension.
 _CUDA_GRID_Y_LIMIT = 65535
 _QPN_MAX_M = 16
+# Qwen4-35B-A3B routed-expert W13 rows per rank: 2 x 128 at TP4, 2 x 256 at TP2.
+_QWEN4_W13_ROWS_TP4 = 256
+_QWEN4_W13_ROWS_TP2 = 512
 
 _SKINNY_PREFILL_WS: dict[torch.device, dict[str, torch.Tensor]] = {}
 
@@ -646,8 +649,10 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
         expert_tokens_meta,
         apply_router_weight_on_input,
     ):
+        # The M64 kernel is built for the TP4 shard only, so TP2 prefill always
+        # takes the shape-generic QPN prefill (1CatAI/1Cat-vLLM#1705).
         if (
-            self._sm70_skinny_pf_prefill
+            (self._sm70_skinny_pf_prefill or w1.size(1) == _QWEN4_W13_ROWS_TP2)
             and self._use_qwen4_prefill(hidden_states, w1, topk_ids, activation)
             and not torch.cuda.is_current_stream_capturing()
         ):
@@ -671,6 +676,7 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
         # reaches one warp group, and plan the whole prefill chunk at once.
         if (
             hidden_states.size(0) >= 1024
+            and w1.size(1) == _QWEN4_W13_ROWS_TP4
             and self._use_qwen4_prefill(hidden_states, w1, topk_ids, activation)
             and hasattr(torch.ops._C, "qwen4_skinny_m64_prefill_sm70_out")
         ):
@@ -904,8 +910,8 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
     ) -> bool:
         return (
             x.size(0) > 64
-            and (x.size(1), w1.size(0), w1.size(1), topk_ids.size(1))
-            == (2048, 256, 256, 8)
+            and (x.size(1), w1.size(0), topk_ids.size(1)) == (2048, 256, 8)
+            and w1.size(1) in (_QWEN4_W13_ROWS_TP4, _QWEN4_W13_ROWS_TP2)
             and type(self) is Nvfp4SkinnySm70Experts
             and activation == MoEActivation.SILU
             and self.quant_config.gemm1_clamp_limit is None

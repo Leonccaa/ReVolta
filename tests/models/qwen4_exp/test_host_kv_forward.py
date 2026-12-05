@@ -41,8 +41,7 @@ KBS, DIM, QHEADS, REQS = 16, 16, 2, 2
 SCALES = LayerScales(0.375, 1.75)
 
 
-@pytest.fixture(autouse=True)
-def _cpu_kernels(monkeypatch):
+def _install_cpu_kernels(monkeypatch):
     from triton.runtime.interpreter import InterpreterBuilder, TensorHandle
 
     from vllm.models.qwen4_exp.nvidia.ops import qsa as ops
@@ -96,6 +95,11 @@ def _cpu_kernels(monkeypatch):
     )
     monkeypatch.setattr(qsa_dcp, "qsa_localize_dcp_indices", localize)
     monkeypatch.setattr("vllm.distributed.get_dcp_group", lambda: group)
+
+
+@pytest.fixture(autouse=True)
+def _cpu_kernels(monkeypatch):
+    _install_cpu_kernels(monkeypatch)
 
 
 class Arms:

@@ -14,6 +14,9 @@ import dataclasses
 import functools
 import os
 import random
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -97,17 +100,54 @@ def test_forward_union_matches_gpu_arm_for_every_window_split(
     assert stats["windows"] + stats["l3_groups"] >= 2
 
 
-@pytest.mark.parametrize("dcp", [(1, 0), (2, 1)])
-@pytest.mark.parametrize("groups", [None, 1, 2])
-def test_forward_union_split_k_with_windows(monkeypatch, dcp, groups):
+@pytest.mark.parametrize(
+    "dcp,groups,heads,dim",
+    [(dcp, groups, 2, 16) for dcp in ((1, 0), (2, 1)) for groups in (None, 1, 2)],
+)
+def test_forward_union_split_k_with_windows(monkeypatch, dcp, groups, heads, dim):
     # top-k 32: split-K + merge depend on the row count. The passes arm
     # needs one pass to match; the union arm keeps the full shape, so any
     # window split matches as long as no eight-row group falls back (L3).
     if groups is not None:
         _sweep(monkeypatch, groups)
-    arms = UnionArms(e4m3=True, topk=32, rows_per_pass=9, dcp=dcp)
+    arms = UnionArms(e4m3=True, topk=32, rows_per_pass=9, dcp=dcp, heads=heads, dim=dim)
     _trace(arms)
     assert arms.store.union_stats["l3_groups"] == 0
+
+
+@pytest.mark.parametrize("dtype", ["float16", "fp8_per_token_head"])
+def test_dcp2_eight_heads_skip_grouped_prefill(monkeypatch, dtype):
+    from vllm.models.qwen4_exp.nvidia.ops import qsa as ops
+    from vllm.models.qwen4_exp.nvidia.ops import qsa_int8
+
+    sm70 = SimpleNamespace(is_device_capability=(70).__eq__)
+    monkeypatch.setattr(ops, "current_platform", sm70)
+    monkeypatch.setattr(ops, "_SM70_QSA_XQA_PAGE4", True)
+    monkeypatch.setattr(ops, "_SM70_QSA_GROUPED_PAGE4", True)
+    monkeypatch.setitem(
+        sys.modules,
+        "flash_attn_v100.flash_attn_interface",
+        SimpleNamespace(flash_attn_v100_cuda=object()),
+    )
+    wrong = Mock(side_effect=AssertionError("six-head grouped prefill"))
+    monkeypatch.setattr(ops, "_qsa_grouped_page4_supported", wrong)
+    monkeypatch.setattr(qsa_int8, "native_grouped", wrong)
+    rows = ops._SM70_QSA_DCP_GROUPED_PAGE4_MIN_ROWS
+    query = torch.empty(rows, 8, 256, dtype=torch.float16)
+    ids = torch.empty(rows, 2051, dtype=torch.int32)
+    table = torch.zeros(1, 1, dtype=torch.int32)
+    reqs = torch.zeros(rows, dtype=torch.int32)
+    kv_dtype = torch.float16 if dtype == "float16" else torch.uint8
+    kv = torch.empty(1, 4, 1, 256, dtype=kv_dtype)
+    scales = torch.ones(kv.shape[:-1]) if dtype == "fp8_per_token_head" else None
+    out, lse = torch.empty_like(query, dtype=torch.float32), torch.empty(rows, 8)
+    assert (
+        ops.qsa_dcp_sparse_paged_attention_sm70_grouped_page4(
+            query, kv, kv, ids, table, reqs, out, lse, dtype, 1.0, 1.0, scales, scales
+        )
+        == 0
+    )
+    wrong.assert_not_called()
 
 
 @pytest.mark.parametrize("dcp", [(1, 0), (2, 1)])

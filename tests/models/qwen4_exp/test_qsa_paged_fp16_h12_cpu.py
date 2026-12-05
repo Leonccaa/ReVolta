@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
+import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -213,6 +215,8 @@ def test_qsa_h12_dcp_reader(
     ops = torch.ops.vllm_sm70_qsa_indexer
     monkeypatch.setattr(ops, "paged_fp16_h12", fp16_op, raising=False)
     monkeypatch.setattr(ops, "paged_int8_h12", int8_op, raising=False)
+    for op in ("paged_fp16_h8", "paged_int8_h8"):
+        monkeypatch.setattr(ops, op, Mock(side_effect=AssertionError), raising=False)
     monkeypatch.setattr(qsa_ops, "qsa_sparse_paged_attention", triton_reader)
     monkeypatch.setattr(
         qsa_ops, "_qsa_output_gate", lambda out, gate, *, merged: out.copy_(merged)
@@ -362,6 +366,51 @@ def h12_late_scale(q, k, v, sk, sv, valid):
     return out, maximum.squeeze(-1) + denominator.log2()
 
 
+def test_paged_dcp_wrapper(monkeypatch):
+    manager = workspace.WorkspaceManager(torch.device("cpu"))
+    monkeypatch.setattr(workspace, "_manager", manager)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    monkeypatch.setitem(sys.modules, "vllm._sm70_qsa_indexer_C", SimpleNamespace())
+
+    q = torch.empty(2, 8, 256, dtype=torch.float16)
+    k = torch.empty(2, 64, 1, 256, dtype=torch.int8)
+    v = torch.empty_like(k)
+    sk, sv = torch.empty(k.shape[:-1]), torch.empty(k.shape[:-1])
+    indices = torch.empty(2, 67, dtype=torch.int32)
+    table = torch.tensor([[0, 1]], dtype=torch.int32)
+    requests = torch.zeros(2, dtype=torch.int32)
+    out, lse = torch.empty(q.shape), torch.empty(q.shape[:2])
+
+    def native(*args):
+        expected = (q, k, v, sk, sv, indices, table, requests, out, lse)
+        assert all(a is b for a, b in zip(args[:-2], expected, strict=True))
+        partial, state = args[-2:]
+        assert partial.shape == (2, 8, 2, 256)
+        assert state.shape == (2, 8, 2, 2)
+        assert partial.dtype == state.dtype == torch.float32
+
+    ns = torch.ops.vllm_sm70_qsa_indexer
+    h8 = Mock(side_effect=native)
+    monkeypatch.setattr(ns, "paged_int8_h8", h8, raising=False)
+    monkeypatch.setattr(
+        ns, "paged_int8_h12", Mock(side_effect=AssertionError), raising=False
+    )
+    qsa_paged_fp16_h12.load_qsa_paged_h12("int8", 8)
+    qsa_paged_fp16_h12.qsa_paged_h12(
+        q,
+        k,
+        v,
+        indices,
+        table,
+        requests,
+        out,
+        lse,
+        k_scale_cache=sk,
+        v_scale_cache=sv,
+    )
+    assert h8.call_count == 1
+
+
 def test_qsa_h12_workspace_survives_capture_lock(monkeypatch):
     default = KernelConfig()
     assert not default.sm70_qsa_paged_int8_h12
@@ -377,6 +426,7 @@ def test_qsa_h12_workspace_survives_capture_lock(monkeypatch):
         dcp_partial_output_buffer=torch.empty(128, 12, 256),
         dcp_local_indices_buffer=torch.empty(128, 2051, dtype=torch.int32),
         sm70_qsa_paged_h12=True,
+        sm70_qsa_paged_heads=12,
         sm70_qsa_device_history=False,
         indexer=SimpleNamespace(token_topk=2048, compress_ratio=4),
         cp_kv_cache_interleave_size=1,

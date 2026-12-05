@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
+import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -11,6 +13,7 @@ from vllm.compilation.sm70_decode_graph import sm70_decode_graph_compilation
 from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.models.qwen4_exp.nvidia import qsa
 from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
+from vllm.models.qwen4_exp.nvidia.ops import qsa_int8
 from vllm.v1.worker import workspace
 
 from .test_qsa_paged_fp16_h12_cpu import (
@@ -167,3 +170,53 @@ def test_int8_h6_dispatch(monkeypatch, enabled, phase, marker, rows, width, nati
             ).half()
             torch.testing.assert_close(output[row], expected, rtol=0, atol=0.001)
         assert not output[2:].count_nonzero()
+
+
+def test_int8_rows_wrapper(monkeypatch):
+    rows = qsa_ops._SM70_QSA_DCP_GROUPED_PAGE4_MIN_ROWS + 1
+    _, _, view = _planar_cache()
+    indices = torch.full((rows, 2051), -1, dtype=torch.int32)
+    table = torch.tensor([[1, 0]], dtype=torch.int32)
+    requests = torch.zeros(rows, dtype=torch.int32)
+
+    def native(q, k, v, sk, sv, ids, blocks, reqs, out, lse):
+        assert q.shape == out.shape == (rows, 8, 256)
+        assert lse.shape == (rows, 8)
+        assert out.dtype == lse.dtype == torch.float32
+        assert ids.shape == (rows, 1026) and ids.data_ptr() == indices.data_ptr()
+        assert blocks is table and reqs is requests
+        assert k is view.key and v is view.value
+        assert sk is view.key_scale and sv is view.value_scale
+
+    h8 = Mock(side_effect=native)
+    wrong = Mock(side_effect=AssertionError("selected a six-head reader"))
+    monkeypatch.setitem(sys.modules, "vllm._sm70_qsa_device_C", SimpleNamespace())
+    monkeypatch.setattr(qsa_int8.current_platform, "is_device_capability", (70).__eq__)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    ops = torch.ops.vllm_sm70_qsa_device
+    monkeypatch.setattr(ops, "rows_int8_planar_h8", h8, raising=False)
+    monkeypatch.setattr(ops, "rows_int8_planar", wrong, raising=False)
+    monkeypatch.setattr(qsa_int8, "native_grouped", wrong)
+
+    def run(heads):
+        q = torch.empty(rows, heads, 256, dtype=torch.float16)
+        return qsa_int8.dcp_grouped(
+            q,
+            view.key,
+            view.value,
+            indices,
+            table,
+            requests,
+            torch.empty(q.shape),
+            torch.empty(q.shape[:2]),
+            view.key_scale,
+            view.value_scale,
+            local_width=1026,
+        )
+
+    with set_forward_context(None, _forward_config()):
+        assert run(8) == 0  # A batch without prefill does not use the rows reader.
+        get_forward_context().additional_kwargs["qsa_has_prefill"] = True
+        assert run(8) == rows
+    assert h8.call_count == 1
+    wrong.assert_not_called()

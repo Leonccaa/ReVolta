@@ -91,6 +91,7 @@ def test_int8_h6_dispatch(monkeypatch, enabled, phase, marker, rows, width, nati
         sm70_qsa_prefill_page4=False,
         qsa_draft_native_scales=None,
         sm70_qsa_paged_int8_h6=enabled,
+        sm70_qsa_host_history=False,
         indexer=SimpleNamespace(output_width=width),
         _k_scale_float=1.0,
         _v_scale_float=1.0,

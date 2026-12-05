@@ -321,6 +321,23 @@ def warmup_kernels(
     profiles: list[tuple[int, int]] = [(length, 1) for length in prompt_lengths]
     if host_store is not None:
         profiles += _host_kv_warmup_profiles(model_runner, prompt_lengths)
+        h4_layers = [
+            layer
+            for layer in model_runner.compilation_config.static_forward_context.values()
+            if getattr(layer, "sm70_qsa_host_history", False)
+            and layer.host_history is not None
+        ]
+        if h4_layers:
+            from vllm.models.qwen4_exp.nvidia.ops.qsa import QSA_GPU_HISTORY_MAX_ROWS
+
+            for layer in h4_layers:
+                layer.reserve_capture_workspace()
+            if (
+                model_runner.scheduler_config.max_num_seqs * (1 + num_spec_steps)
+                > QSA_GPU_HISTORY_MAX_ROWS
+            ):
+                # The first (largest) decode profile can take the Triton route.
+                profiles.append((default_prompt_len, 1))
     profiles += _dflash_warmup_profiles(
         model_runner, [length for length, _ in profiles] + [1 + num_spec_steps]
     )

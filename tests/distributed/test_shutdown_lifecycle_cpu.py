@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import torch
 
 from vllm.compilation.cuda_graph import CUDAGraphWrapper
 from vllm.distributed import parallel_state as ps
@@ -713,6 +714,7 @@ def test_peer_banks_are_freed_after_every_rank_unmaps(monkeypatch):
     comm.sm70_hc_prefill_peer = _peer_bank_owner("prefill", order)
     comm.sm70_hc_ll = _peer_bank_owner("hc_ll", order)
     comm.sm70_dcp2 = None
+    comm.sm70_tp2_push = _peer_bank_owner("tp2_push", order)
     monkeypatch.setattr(
         ps.torch.distributed,
         "monitored_barrier",
@@ -723,12 +725,33 @@ def test_peer_banks_are_freed_after_every_rank_unmaps(monkeypatch):
     assert order == [
         "prefill.unmap",
         "hc_ll.unmap",
+        "tp2_push.unmap",
         "barrier:tp.gloo",
         "prefill.free",
         "hc_ll.free",
+        "tp2_push.free",
         "pynccl",
     ]
     assert comm.sm70_hc_prefill_peer is None and comm.sm70_hc_ll is None
+    assert comm.sm70_tp2_push is None
+
+
+def test_tp2_push_bank_unmaps_the_peer_and_frees_its_own(monkeypatch):
+    from vllm.distributed.device_communicators import custom_all_reduce
+
+    order: list[str] = []
+    monkeypatch.setattr(
+        custom_all_reduce,
+        "ops",
+        SimpleNamespace(
+            sm70_ring_close_mem_handle=lambda ptr: order.append(f"close:{ptr}"),
+            free_shared_buffer=lambda ptr: order.append(f"free:{ptr}"),
+        ),
+    )
+    bank = custom_all_reduce.Sm70Tp2PushBank([11, 22], 1, torch.device("cpu"))
+    bank.unmap_peers()
+    bank.free_own()
+    assert order == ["close:11", "free:22"]
 
 
 def test_peer_banks_stay_allocated_when_a_rank_misses_the_barrier(monkeypatch):

@@ -69,6 +69,11 @@ def forward_context(layer, tokens, prefills):
     )
 
 
+@pytest.mark.skipif(
+    torch.cuda.is_available(),
+    reason="drives the dispatch with CPU tensors; on a CUDA host the custom "
+    "operators register for CUDA only",
+)
 @pytest.mark.parametrize(
     "tokens,wide,prefills,method,exact,batch_invariant,expected",
     [

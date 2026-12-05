@@ -9,8 +9,8 @@ launched on that stream, stay on those SMs. The main runner is not confined.
 Green contexts need a driver with CUDA 12.5 or later (cuGreenCtxStreamCreate).
 Partition sizes follow the per-architecture granularity of
 cuDevSmResourceSplitByCount (CUDA 12.4 driver API docs). Only architectures
-listed in VERIFIED_CAPABILITIES are enabled by default; the module itself
-does not depend on V100.
+listed in VERIFIED_CAPABILITIES are enabled; the module itself does not
+depend on V100.
 """
 
 from __future__ import annotations
@@ -42,8 +42,6 @@ class SmGranularity:
 
 def sm_granularity(major: int) -> SmGranularity:
     """Partition granularity per compute capability (driver API docs)."""
-    if major <= 6:
-        return SmGranularity(1, 1)
     if major == 7:
         return SmGranularity(2, 2)
     if major == 8:
@@ -52,9 +50,7 @@ def sm_granularity(major: int) -> SmGranularity:
 
 
 def partition_status(
-    capability: tuple[int, int],
-    driver_version: int,
-    allow_unverified: bool = False,
+    capability: tuple[int, int], driver_version: int
 ) -> tuple[bool, str]:
     """Whether a lane partition may be created, and why not."""
     if driver_version < MIN_DRIVER_VERSION:
@@ -62,7 +58,7 @@ def partition_status(
             f"driver API {driver_version} < {MIN_DRIVER_VERSION} "
             "(green context streams need CUDA 12.5+)"
         )
-    if capability not in VERIFIED_CAPABILITIES and not allow_unverified:
+    if capability not in VERIFIED_CAPABILITIES:
         return False, (
             f"compute capability {capability[0]}.{capability[1]} is not verified "
             "for lane partitions"
@@ -74,7 +70,6 @@ def partition_status(
 class SmPartition:
     """A green context with ``sms`` SMs and one non-blocking stream in it."""
 
-    device: torch.device
     sms: int
     total_sms: int
     stream: torch.cuda.Stream
@@ -99,9 +94,7 @@ def driver_version() -> int:
     return int(_check(drv.cuDriverGetVersion()))
 
 
-def create_partition(
-    device: torch.device, sms: int, allow_unverified: bool = False
-) -> SmPartition:
+def create_partition(device: torch.device, sms: int) -> SmPartition:
     """Create a lane partition of at least ``sms`` SMs on ``device``.
 
     Raises RuntimeError when the platform does not support it; callers turn
@@ -116,7 +109,7 @@ def create_partition(
     )
     props = torch.cuda.get_device_properties(index)
     capability = (props.major, props.minor)
-    ok, reason = partition_status(capability, driver_version(), allow_unverified)
+    ok, reason = partition_status(capability, driver_version())
     if not ok:
         raise RuntimeError(f"lane SM partition unavailable: {reason}")
     total = props.multi_processor_count
@@ -156,7 +149,6 @@ def create_partition(
         *capability,
     )
     return SmPartition(
-        device=torch.device("cuda", index),
         sms=got,
         total_sms=total,
         stream=stream,

@@ -1880,18 +1880,6 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
         num_tokens = x.shape[0]
         if num_tokens == 0:
             return x.new_empty((0, hidden))
-        if (
-            num_tokens <= _GROUPED_DECODE_MAX_TOKENS
-            and in_lane()
-            and getattr(layer, "sm70_nvfp4_qwen38_raw_scale", False)
-        ):
-            # Only the dense stage below has lane-private raw-scale tables;
-            # the small-row paths expand into the shared workspace.
-            raise RuntimeError(
-                "Prefill lane reached the small-row NVFP4 raw-scale MoE path "
-                f"({num_tokens} rows); lane chunks must exceed "
-                f"{_GROUPED_DECODE_MAX_TOKENS} rows."
-            )
         plan = None
         if _RAW_GROUPED_WIDE_MIN_TOKENS <= num_tokens <= _GROUPED_DECODE_MAX_TOKENS:
             plan = layer._nvfp4_raw_grouped_m48_plan

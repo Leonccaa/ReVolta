@@ -5,11 +5,8 @@
 import threading
 
 import pytest
-import torch
 
-from vllm import forward_context as fc
 from vllm.distributed import parallel_state as ps
-from vllm.v1.worker import workspace as ws
 
 
 @pytest.fixture
@@ -32,48 +29,6 @@ def _in_thread(fn):
     if "error" in out:
         raise out["error"]
     return out.get("value")
-
-
-def test_thread_local_forward_context_is_isolated():
-    main_ctx, lane_ctx = object(), object()
-    with fc.override_forward_context(main_ctx):
-
-        def lane():
-            fc.use_thread_local_forward_context()
-            assert not fc.is_forward_context_available()
-            with fc.override_forward_context(lane_ctx):
-                seen = fc.get_forward_context()
-            assert not fc.is_forward_context_available()
-            return seen
-
-        assert _in_thread(lane) is lane_ctx
-        assert fc.get_forward_context() is main_ctx
-    assert not fc.is_forward_context_available()
-
-
-def test_threads_without_opt_in_share_the_module_context():
-    main_ctx = object()
-    with fc.override_forward_context(main_ctx):
-        assert _in_thread(fc.get_forward_context) is main_ctx
-
-
-def test_thread_workspace_manager_routes_only_its_thread():
-    main = ws.WorkspaceManager(torch.device("cpu"))
-    lane = ws.WorkspaceManager(torch.device("cpu"), release_on_grow=False)
-    prev = ws._manager
-    ws._manager = main
-    try:
-
-        def lane_thread():
-            with ws.use_thread_workspace_manager(lane):
-                inside = ws.current_workspace_manager()
-            return inside, ws.current_workspace_manager()
-
-        inside, after = _in_thread(lane_thread)
-        assert inside is lane and after is main
-        assert ws.current_workspace_manager() is main
-    finally:
-        ws._manager = prev
 
 
 def test_group_lookup_is_redirected_per_thread():

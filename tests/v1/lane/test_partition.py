@@ -35,7 +35,6 @@ def test_partition_status():
     assert not ok and "12.5" in reason
     ok, reason = lp.partition_status((8, 6), 13000)
     assert not ok and "not verified" in reason
-    assert lp.partition_status((8, 6), 13000, allow_unverified=True)[0]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")

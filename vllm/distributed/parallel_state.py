@@ -1638,11 +1638,9 @@ _TP: GroupCoordinator | None = None
 
 
 def get_tp_group() -> GroupCoordinator:
-    lane = _tp_lane.__dict__.get("tp")
-    if lane is not None:
-        return lane
     assert _TP is not None, "tensor model parallel group is not initialized"
-    return _TP
+    lane = _tp_lane.__dict__.get("groups")
+    return _TP if lane is None else lane[_TP.unique_name]
 
 
 _TP_LANE: GroupCoordinator | None = None
@@ -1695,28 +1693,23 @@ def use_tp_lane():
     """Route this thread's TP collectives through the lane communicator."""
     assert _TP is not None and _TP_LANE is not None
     groups = {_TP.unique_name: _TP_LANE}
-    _tp_lane.tp = _TP_LANE
     if _DCP is not None and _DCP.world_size > 1:
         assert _DCP_LANE is not None, "init_tp_lane_group() creates the DCP lane"
         groups[_DCP.unique_name] = _DCP_LANE
-        _tp_lane.dcp = _DCP_LANE
     _tp_lane.groups = groups
     try:
         yield
     finally:
-        _tp_lane.__dict__.pop("dcp", None)
-        del _tp_lane.tp, _tp_lane.groups
+        del _tp_lane.groups
 
 
 _DCP: GroupCoordinator | None = None
 
 
 def get_dcp_group() -> GroupCoordinator:
-    lane = _tp_lane.__dict__.get("dcp")
-    if lane is not None:
-        return lane
     assert _DCP is not None, "decode context model parallel group is not initialized"
-    return _DCP
+    lane = _tp_lane.__dict__.get("groups")
+    return _DCP if lane is None else lane.get(_DCP.unique_name, _DCP)
 
 
 _DCP_LANE: GroupCoordinator | None = None

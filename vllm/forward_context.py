@@ -231,10 +231,6 @@ def drop_thread_local_forward_context() -> None:
     _thread_state.__dict__.pop("ctx", None)
 
 
-def has_thread_local_forward_context() -> bool:
-    return "ctx" in _thread_state.__dict__
-
-
 def _current_forward_context() -> ForwardContext | None:
     return _thread_state.__dict__.get("ctx", _forward_context)
 

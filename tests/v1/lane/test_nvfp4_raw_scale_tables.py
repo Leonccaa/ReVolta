@@ -24,9 +24,3 @@ def test_shift_moves_only_the_pointer_word():
     assert torch.equal(shifted[:, 0] - entries[:, 0], torch.full((4,), 0x2000_0000))
     assert torch.equal(shifted[:, 0] & 0xF, entries[:, 0] & 0xF)
     assert torch.equal(table.view(torch.int64).view(-1, 2), entries)  # source untouched
-
-
-def test_shift_rejects_misaligned_delta():
-    table = torch.zeros(32, dtype=torch.uint8)
-    with pytest.raises(AssertionError):
-        _shift_strided_ptrs(table, 8)

@@ -648,16 +648,31 @@ def sparse_attention(
     codec=INT8,
     compacted_indices=False,
 ):
-    from .qsa import _SM70_QSA_GROUPED_PAGE4, _SM70_QSA_XQA_PAGE4, _qsa_output_gate
+    from .qsa import (
+        _SM70_QSA_GROUPED_PAGE4,
+        _SM70_QSA_GROUPED_PAGE4_QUERIES,
+        _SM70_QSA_XQA_PAGE4,
+        _qsa_is_page4_prefill,
+        _qsa_output_gate,
+        _qsa_page4_h8_pseudo_rows,
+    )
 
     if out is None:
         out = torch.empty_like(q)
     if q.shape[0] == 0:
         return out
     heads = q.shape[1]
+    fold_h8 = (
+        heads == 8
+        and codec is INT8
+        and 2 * q.shape[0] >= _SM70_QSA_GROUPED_PAGE4_QUERIES
+        and out.is_contiguous()
+        and current_platform.is_device_capability(70)
+        and _qsa_is_page4_prefill()
+    )
     native_shape = (
         q.dtype == torch.float16
-        and (heads % 6 == 0 or (heads == 4 and codec is INT8))
+        and (heads % 6 == 0 or (heads == 4 and codec is INT8) or fold_h8)
         and q.shape[2] == 256
         and indices.shape[1] == 2051
         and k.shape[2:] == (1, 256)
@@ -673,14 +688,20 @@ def sparse_attention(
             use_native = heads == 6 or _SM70_QSA_XQA_PAGE4
         else:
             use_native = (
-                heads != 4 or _SM70_QSA_GROUPED_PAGE4
+                heads not in (4, 8) or _SM70_QSA_GROUPED_PAGE4
             ) and not get_forward_context().additional_kwargs.get(
                 "qsa_reuses_mtp_selection"
             )
         if use_native:
             read = native_decode if use_decode else native_grouped
+            if fold_h8:
+                q_read, indices, requests, positions, out_read = (
+                    _qsa_page4_h8_pseudo_rows(q, indices, requests, positions, out)
+                )
+            else:
+                q_read, out_read = q, out
             read(
-                q,
+                q_read,
                 k,
                 v,
                 indices,
@@ -688,7 +709,7 @@ def sparse_attention(
                 requests,
                 positions,
                 seq_lens,
-                out,
+                out_read,
                 sk,
                 sv,
                 codec=codec,

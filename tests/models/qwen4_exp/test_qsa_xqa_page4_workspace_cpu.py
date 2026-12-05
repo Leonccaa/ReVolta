@@ -35,6 +35,126 @@ def _query(rows=3, heads=6):
     return torch.zeros(rows, heads, 256, dtype=torch.float16)
 
 
+@pytest.mark.parametrize(
+    "rows,heads,prefill,expected",
+    [
+        (5, 8, True, [("grouped", 8), ("xqa", 2)]),
+        (65, 8, False, []),
+        (5, 4, True, [("xqa", 5)]),
+        (63, 6, True, []),
+        (64, 6, True, [("grouped", 64)]),
+    ],
+)
+def test_fp16_page4_prefill_admission(rows, heads, prefill, expected, monkeypatch):
+    monkeypatch.setattr(ops.current_platform, "is_device_capability", lambda _: True)
+    monkeypatch.setattr(ops, "_SM70_QSA_XQA_PAGE4", True)
+    monkeypatch.setattr(ops, "_SM70_QSA_XQA_PAGE4_MIN_ROWS", 64)
+    monkeypatch.setattr(ops, "_SM70_QSA_GROUPED_PAGE4", True)
+    monkeypatch.setattr(ops, "_qsa_grouped_page4_supported", lambda *_: True)
+    monkeypatch.setitem(
+        sys.modules,
+        "flash_attn_v100.flash_attn_interface",
+        SimpleNamespace(
+            flash_attn_v100_cuda=SimpleNamespace(decode_paged_xqa_fwd=None)
+        ),
+    )
+    q = torch.arange(rows * heads * 256).remainder(127).half().view(rows, heads, 256)
+    out = torch.empty_like(q)
+    cache = torch.zeros(2, 4, 1, 256, dtype=q.dtype)
+    positions = torch.arange(rows)
+    indices = positions.to(torch.int32)[:, None].expand(-1, 2051).contiguous()
+    requests = (positions % 2).to(torch.int32)
+    table = torch.arange(2, dtype=torch.int32).view(2, 1)
+    lengths = torch.full((2,), rows, dtype=torch.int32)
+    calls = []
+    recorded_positions: list[torch.Tensor] = []
+
+    def record(route, query, k, v, ids, bt, req, pos, lens, output, *_):
+        assert k is v is cache and bt is table and lens is lengths
+        calls.append((route, query.shape[0]))
+        assert query.shape[1:] == (4 if heads == 8 else heads, 256)
+        torch.testing.assert_close(ids[:, 0], pos.to(torch.int32))
+        torch.testing.assert_close(req, (pos % 2).to(torch.int32))
+        recorded_positions.append(pos)
+        output.copy_(query)
+
+    monkeypatch.setattr(
+        ops,
+        "_qsa_sparse_paged_attention_sm70_grouped_page4",
+        lambda *args: record("grouped", *args),
+    )
+    monkeypatch.setattr(
+        ops,
+        "_qsa_sparse_paged_attention_sm70_xqa_page4_batch",
+        lambda *args: record("xqa", *args),
+    )
+    context = ForwardContext({}, None, {})
+    context.additional_kwargs["qsa_has_prefill"] = prefill
+    args = (q, cache, cache, indices, table, requests, positions, lengths)
+    with override_forward_context(context):
+        if ops._use_sm70_qsa_xqa_page4(*args):
+            assert (
+                ops._qsa_sparse_paged_attention_sm70_xqa_page4(
+                    *args, out, "auto", 1.0, 1.0
+                )
+                is out
+            )
+    assert calls == expected
+    if expected:
+        expected_positions = positions.repeat_interleave(2 if heads == 8 else 1)
+        torch.testing.assert_close(torch.cat(recorded_positions), expected_positions)
+        torch.testing.assert_close(out, q)
+
+
+@pytest.mark.parametrize("rows,prefill,grouped", [(4, True, True), (8, False, False)])
+def test_int8_h8_prefill_admission(rows, prefill, grouped, monkeypatch):
+    monkeypatch.setattr(ops.current_platform, "is_device_capability", lambda _: True)
+    monkeypatch.setattr(ops, "_SM70_QSA_GROUPED_PAGE4", True)
+    q = _query(rows, 8)
+    out = torch.empty_like(q)
+    cache = torch.zeros(2, 4, 1, 256, dtype=torch.int8)
+    scales = torch.ones(cache.shape[:3], dtype=torch.float32)
+    positions = torch.arange(rows)
+    requests = (positions % 2).int()
+    indices = positions.int()[:, None].expand(-1, 2051).contiguous()
+    table = torch.arange(2, dtype=torch.int32).view(2, 1)
+    lengths = torch.full((2,), rows, dtype=torch.int32)
+    calls = []
+
+    def native(query, k, v, ids, bt, req, pos, lens, output, sk, sv, *, codec):
+        calls.append("grouped")
+        assert query.shape == output.shape == (2 * rows, 4, 256)
+        assert output.data_ptr() == out.data_ptr()
+        assert k is v is cache and sk is sv is scales and codec is INT8
+        assert bt is table and lens is lengths
+        torch.testing.assert_close(pos, positions.repeat_interleave(2))
+        torch.testing.assert_close(req, requests.repeat_interleave(2))
+        torch.testing.assert_close(ids, indices.repeat_interleave(2, dim=0))
+
+    monkeypatch.setattr(reader, "native_grouped", native)
+    monkeypatch.setattr(
+        reader, "triton_attention", lambda *_a, **_kw: calls.append("triton")
+    )
+    context = ForwardContext({}, None, {})
+    context.additional_kwargs["qsa_has_prefill"] = prefill
+    with override_forward_context(context):
+        ops.qsa_sparse_paged_attention(
+            q,
+            cache,
+            cache,
+            indices,
+            table,
+            requests,
+            out,
+            query_positions=positions,
+            sequence_lengths=lengths,
+            kv_cache_dtype=INT8.name,
+            k_scale_cache=scales,
+            v_scale_cache=scales,
+        )
+    assert calls == (["grouped"] if grouped else ["triton"])
+
+
 @pytest.mark.parametrize("partial_dtype", [torch.float16, torch.float32])
 def test_workspace_matches_native_output_contract_on_cpu(partial_dtype):
     temporary, maximum, sums, active = ops._qsa_xqa_page4_workspace(

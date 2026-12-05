@@ -1,0 +1,317 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Scheduler side of the prefill lane.
+
+A request the lane takes gets its blocks on the normal allocation path
+(caching delayed) and waits in ``WAITING_FOR_LANE`` outside the main batch.
+The job goes to the workers in ``SchedulerOutput.lane_jobs``. Once every rank
+has reported the job, the request is promoted back to ``WAITING``:
+
+* finished: its blocks up to the job's end are cached and it continues from
+  there on the main path, which computes the rest and samples;
+* failed: it continues from its prefix cache hit on the main path, and the
+  lane takes no more requests.
+
+An aborted request keeps its blocks until every rank has reported its job.
+Requests waiting for the lane are not in ``running`` and are never preempted.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from vllm import envs
+from vllm.logger import init_logger
+from vllm.v1.core.sched.output import NewRequestData
+from vllm.v1.lane.jobs import LaneJob, LaneReport
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.outputs import ModelRunnerOutput
+    from vllm.v1.request import Request
+
+logger = init_logger(__name__)
+
+
+@dataclass
+class _LaneJobState:
+    job: LaneJob
+    request: Request
+    # The prefix cache hit the job starts from.
+    start: int
+    issued_at: float
+    # None while any rank still runs the job.
+    failed: bool | None = None
+    aborted: bool = False
+    settled_at: float = 0.0
+    # Main-path steps that ran while the job was in flight.
+    decode_steps: int = 0
+    decode_time: float = 0.0
+
+
+@dataclass
+class LaneStats:
+    jobs: int = 0
+    finished: int = 0
+    # Failed jobs; each one falls back to the normal path.
+    failed: int = 0
+    aborted: int = 0
+    lane_tokens: int = 0
+    lane_time: float = 0.0
+
+
+class PrefillLaneScheduler:
+    def __init__(
+        self,
+        vllm_config: VllmConfig,
+        *,
+        mamba_align: bool,
+        mamba_state_block_size: int,
+        use_eagle: bool,
+    ) -> None:
+        self.config = vllm_config.prefill_lane_config
+        assert self.config.min_prompt_tokens is not None
+        self.min_prompt_tokens = self.config.min_prompt_tokens
+        self.mamba_align = mamba_align
+        self.mamba_state_block_size = mamba_state_block_size
+        self.use_eagle = use_eagle
+        self.jobs: dict[int, _LaneJobState] = {}
+        self.job_of_request: dict[str, int] = {}
+        self.stats = LaneStats()
+        self._next_job_id = 0
+        self._pending: list[LaneJob] = []
+        self._last_step_at: float | None = None
+        # Hook: lanes do not combine with these yet. Replace each entry when
+        # its support lands.
+        self.unsupported_reason: str | None = None
+        if vllm_config.kv_transfer_config is not None:
+            self.unsupported_reason = "a KV connector (Host KV, KV offload) is set"
+        elif envs.VLLM_PLE_CPU_OFFLOAD:
+            self.unsupported_reason = "PLE offload is enabled"
+        if self.unsupported_reason is not None:
+            logger.warning(
+                "Prefill lane is enabled but %s; every request takes the normal path.",
+                self.unsupported_reason,
+            )
+
+    def lane_end(self, request: Request) -> int:
+        """Exclusive end of the lane's tokens. The last prompt token is left
+        to the main path, which samples. With Mamba align caching the lane
+        stops at the last state checkpoint the normal path would cache."""
+        end = request.num_tokens - 1
+        if self.mamba_align:
+            block_size = self.mamba_state_block_size
+            checkpoint = end - end % block_size
+            if self.use_eagle:
+                checkpoint = max(checkpoint - block_size, 0)
+            end = min(end, checkpoint)
+        return end
+
+    def admit(
+        self, request: Request, num_computed_tokens: int, has_decode: bool
+    ) -> int | None:
+        """The lane's end for a plain WAITING request, or None to keep it on
+        the normal path."""
+        if (
+            self.unsupported_reason is not None
+            or not has_decode
+            or len(self.jobs) >= self.config.max_jobs
+            # Not supported in the lane yet: multimodal inputs (deepstack),
+            # prompt embeddings, pooling, prompt logprobs.
+            or request.mm_features
+            or request.prompt_embeds is not None
+            or request.sampling_params is None
+            or request.sampling_params.prompt_logprobs is not None
+        ):
+            return None
+        end = self.lane_end(request)
+        if end - num_computed_tokens < self.min_prompt_tokens:
+            return None
+        if self.mamba_align:
+            # The normal path checkpoints the state at the shared prefix; the
+            # lane only leaves the state at its end.
+            block_size = self.mamba_state_block_size
+            junction = request.shared_prefix_boundary // block_size * block_size
+            if num_computed_tokens < junction < end:
+                return None
+        return end
+
+    def issue(
+        self, request: Request, block_ids: tuple[list[int], ...], end: int
+    ) -> None:
+        """Queue the job for the step being scheduled. The request's blocks
+        are allocated and its num_computed_tokens is its prefix cache hit."""
+        new_req = NewRequestData.from_request(
+            request, block_ids, request._all_token_ids
+        )
+        job = LaneJob(job_id=self._next_job_id, new_req=new_req, end=end)
+        self._next_job_id += 1
+        self.jobs[job.job_id] = _LaneJobState(
+            job=job,
+            request=request,
+            start=request.num_computed_tokens,
+            issued_at=time.monotonic(),
+        )
+        self.job_of_request[request.request_id] = job.job_id
+        self._pending.append(job)
+        self.stats.jobs += 1
+
+    def take_jobs(self, new_block_ids_to_zero: list[int] | None) -> list[LaneJob]:
+        """Jobs issued in this step. Their new blocks are zeroed by the main
+        runner at the head of the step."""
+        jobs, self._pending = self._pending, []
+        if new_block_ids_to_zero:
+            zeroed = set(new_block_ids_to_zero)
+            for job in jobs:
+                job.zero_block_ids = [
+                    block_id
+                    for ids in job.new_req.block_ids
+                    for block_id in ids
+                    if block_id in zeroed
+                ]
+        return jobs
+
+    def update(self, report: LaneReport | None) -> list[Request]:
+        """Apply the reports every rank has made. Returns the aborted requests
+        whose blocks can be freed now."""
+        now = time.monotonic()
+        if self._last_step_at is not None:
+            step_time = now - self._last_step_at
+            for state in self.jobs.values():
+                if state.failed is None:
+                    state.decode_steps += 1
+                    state.decode_time += step_time
+        self._last_step_at = now if self.jobs else None
+        if not report:
+            return []
+        to_free = []
+        for job_id in sorted(report.finished | report.failed):
+            state = self.jobs[job_id]
+            state.failed = job_id in report.failed
+            state.settled_at = now
+            self._log_settled(state)
+            if state.aborted:
+                del self.jobs[job_id]
+                to_free.append(state.request)
+        return to_free
+
+    def promote(self, request: Request, kv_cache_manager: KVCacheManager) -> bool:
+        """Return a request whose job every rank has reported to the main
+        path. False while the job is still running."""
+        state = self.jobs[self.job_of_request[request.request_id]]
+        if state.failed is None:
+            return False
+        del self.jobs[state.job.job_id]
+        del self.job_of_request[request.request_id]
+        if not state.failed:
+            kv_cache_manager.cache_blocks(request, state.job.end)
+            request.num_computed_tokens = state.job.end
+            return True
+        request.num_computed_tokens = state.start
+        if state.start == 0:
+            # As for a failed KV load: the retry looks up the prefix cache.
+            kv_cache_manager.free(request)
+        return True
+
+    def abort(self, request: Request) -> bool:
+        """Drop an aborted request's job. True when its blocks must wait for
+        the ranks' reports."""
+        job_id = self.job_of_request.pop(request.request_id)
+        state = self.jobs[job_id]
+        self.stats.aborted += 1
+        if state.failed is None:
+            state.aborted = True
+            return True
+        del self.jobs[job_id]
+        return False
+
+    def _log_settled(self, state: _LaneJobState) -> None:
+        stats = self.stats
+        num_tokens = state.job.end - state.start
+        duration = state.settled_at - state.issued_at
+        step_ms = (
+            state.decode_time / state.decode_steps * 1000 if state.decode_steps else 0
+        )
+        if state.failed:
+            stats.failed += 1
+            if self.unsupported_reason is None:
+                self.unsupported_reason = "a lane job failed"
+            logger.warning(
+                "Prefill lane job %d (request %s, %d tokens) failed after "
+                "%.2f s; the request is recomputed on the normal path and the "
+                "lane takes no more requests.",
+                state.job.job_id,
+                state.request.request_id,
+                num_tokens,
+                duration,
+            )
+            return
+        stats.finished += 1
+        stats.lane_tokens += num_tokens
+        stats.lane_time += duration
+        logger.info(
+            "Prefill lane job %d: %d tokens in %.2f s (%.0f tok/s); "
+            "%d main-path steps meanwhile, %.1f ms/step. Totals: jobs=%d "
+            "finished=%d failed=%d aborted=%d.",
+            state.job.job_id,
+            num_tokens,
+            duration,
+            num_tokens / duration if duration > 0 else 0.0,
+            state.decode_steps,
+            step_ms,
+            stats.jobs,
+            stats.finished,
+            stats.failed,
+            stats.aborted,
+        )
+
+
+class LaneReportAggregator:
+    """Merges the workers' lane reports onto the output the scheduler gets.
+
+    A job is reported to the scheduler once every rank has reported it, as
+    failed if any rank failed it. Reports that arrive with an output the
+    scheduler does not get are kept for the next one.
+    """
+
+    def __init__(self, world_size: int):
+        self.world_size = world_size
+        self._remaining: dict[int, int] = {}
+        self._failed: set[int] = set()
+        self._ready = LaneReport()
+
+    def aggregate(
+        self, outputs: list[ModelRunnerOutput | None], output_rank: int = 0
+    ) -> ModelRunnerOutput | None:
+        for output in outputs:
+            report = output.lane_report if output is not None else None
+            if not report:
+                continue
+            for job_id in report.finished:
+                self._count(job_id, failed=False)
+            for job_id in report.failed:
+                self._count(job_id, failed=True)
+        output = outputs[output_rank]
+        if output is None:
+            return None
+        output.lane_report = self._ready or None
+        if self._ready:
+            self._ready = LaneReport()
+        return output
+
+    def _count(self, job_id: int, failed: bool) -> None:
+        remaining = self._remaining.get(job_id, self.world_size) - 1
+        if failed:
+            self._failed.add(job_id)
+        if remaining:
+            self._remaining[job_id] = remaining
+            return
+        self._remaining.pop(job_id, None)
+        if job_id in self._failed:
+            self._failed.discard(job_id)
+            self._ready.failed.add(job_id)
+        else:
+            self._ready.finished.add(job_id)

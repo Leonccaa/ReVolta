@@ -1,0 +1,302 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Scheduler side of the prefill lane: admission, completion, failure,
+abort, the per-rank report merge, and an unchanged schedule when off."""
+
+import pytest
+
+from tests.v1.core.utils import create_requests, create_scheduler
+from vllm.config import PrefillLaneConfig
+from vllm.v1.core.sched.lane import LaneReportAggregator, PrefillLaneScheduler
+from vllm.v1.lane.jobs import LaneReport
+from vllm.v1.outputs import ModelRunnerOutput
+from vllm.v1.request import RequestStatus
+
+BLOCK = 16
+LONG = 1000
+MIN_TOKENS = 300
+
+
+def _scheduler(lane: bool = True, **kwargs):
+    scheduler = create_scheduler(
+        max_num_batched_tokens=8192,
+        enable_prefix_caching=True,
+        block_size=BLOCK,
+        **kwargs,
+    )
+    if lane:
+        config = PrefillLaneConfig(enabled=True, min_prompt_tokens=MIN_TOKENS)
+        config.resolve({})
+        scheduler.vllm_config.prefill_lane_config = config
+        scheduler.lane = PrefillLaneScheduler(
+            scheduler.vllm_config,
+            mamba_align=False,
+            mamba_state_block_size=BLOCK,
+            use_eagle=False,
+        )
+    return scheduler
+
+
+def _output(scheduler_output, report=None):
+    req_ids = list(scheduler_output.num_scheduled_tokens)
+    return ModelRunnerOutput(
+        req_ids=req_ids,
+        req_id_to_index={req_id: i for i, req_id in enumerate(req_ids)},
+        sampled_token_ids=[[7] for _ in req_ids],
+        lane_report=report,
+    )
+
+
+def _step(scheduler, report=None):
+    out = scheduler.schedule()
+    scheduler.update_from_output(out, _output(out, report))
+    return out
+
+
+def _decoding(scheduler):
+    """One short request that has finished its prefill."""
+    (decode,) = create_requests(1, num_tokens=10, max_tokens=100, req_ids=["d"])
+    scheduler.add_request(decode)
+    _step(scheduler)
+    assert decode.num_output_tokens == 1
+    return decode
+
+
+def _long(req_id="L", num_tokens=LONG):
+    (request,) = create_requests(
+        1, num_tokens=num_tokens, max_tokens=100, req_ids=[req_id]
+    )
+    return request
+
+
+def _issue(scheduler):
+    _decoding(scheduler)
+    request = _long()
+    scheduler.add_request(request)
+    out = _step(scheduler)
+    return request, out
+
+
+def test_admission_issues_job_outside_main_batch():
+    scheduler = _scheduler()
+    request, out = _issue(scheduler)
+
+    assert request.request_id not in out.num_scheduled_tokens
+    assert "d" in out.num_scheduled_tokens
+    assert request.status == RequestStatus.WAITING_FOR_LANE
+    (job,) = out.lane_jobs
+    assert job.end == LONG - 1
+    assert job.new_req.req_id == request.request_id
+    assert job.new_req.num_computed_tokens == 0
+    (block_ids,) = job.new_req.block_ids
+    assert len(block_ids) == -(-(LONG - 1) // BLOCK)
+    assert request in scheduler._inflight_prefills
+    # Still waiting while no rank has reported.
+    out = _step(scheduler)
+    assert request.request_id not in out.num_scheduled_tokens
+    assert not out.lane_jobs
+
+
+@pytest.mark.parametrize("case", ["no_decode", "short", "busy", "prompt_logprobs"])
+def test_admission_keeps_normal_path(case):
+    scheduler = _scheduler()
+    if case != "no_decode":
+        _decoding(scheduler)
+    if case == "busy":
+        scheduler.add_request(_long("first"))
+        assert _step(scheduler).lane_jobs
+    if case == "prompt_logprobs":
+        (request,) = create_requests(
+            1, num_tokens=LONG, prompt_logprobs=1, req_ids=["L"]
+        )
+    else:
+        request = _long(num_tokens=MIN_TOKENS if case == "short" else LONG)
+    scheduler.add_request(request)
+
+    out = _step(scheduler)
+
+    assert not out.lane_jobs
+    assert out.num_scheduled_tokens[request.request_id] == request.num_prompt_tokens
+    assert request.status == RequestStatus.RUNNING
+
+
+def test_unsupported_hook_rejects():
+    scheduler = _scheduler()
+    scheduler.lane.unsupported_reason = "PLE offload is enabled"
+    _decoding(scheduler)
+    request = _long()
+    scheduler.add_request(request)
+    out = _step(scheduler)
+    assert not out.lane_jobs
+    assert request.status == RequestStatus.RUNNING
+
+
+def test_finished_job_returns_to_main_path():
+    scheduler = _scheduler()
+    request, out = _issue(scheduler)
+    (job,) = out.lane_jobs
+
+    _step(scheduler, LaneReport(finished={job.job_id}))
+    out = _step(scheduler)
+
+    assert out.num_scheduled_tokens[request.request_id] == 1
+    (new_req,) = [r for r in out.scheduled_new_reqs if r.req_id == request.request_id]
+    assert new_req.num_computed_tokens == LONG - 1
+    assert request.num_output_tokens == 1
+    assert not scheduler.lane.jobs and not scheduler.lane.job_of_request
+    assert scheduler.lane.stats.finished == 1
+    # The lane's blocks were cached: the same prompt hits them.
+    twin = _long("twin")
+    blocks, num_hit = scheduler.kv_cache_manager.get_computed_blocks(twin)
+    assert num_hit == (LONG - 1) // BLOCK * BLOCK
+
+
+def test_failed_job_recomputes_from_prefix_hit():
+    scheduler = _scheduler()
+    request, out = _issue(scheduler)
+    (job,) = out.lane_jobs
+
+    _step(scheduler, LaneReport(failed={job.job_id}))
+    # Nothing the lane wrote was cached.
+    _, num_hit = scheduler.kv_cache_manager.get_computed_blocks(_long("twin"))
+    assert num_hit == 0
+    out = _step(scheduler)
+
+    assert out.num_scheduled_tokens[request.request_id] == LONG
+    assert request.status == RequestStatus.RUNNING
+    assert scheduler.lane.stats.failed == 1
+    # The lane takes no more requests after a failure.
+    other = _long("other")
+    scheduler.add_request(other)
+    out = _step(scheduler)
+    assert not out.lane_jobs
+    assert other.status == RequestStatus.RUNNING
+
+
+def test_failed_job_keeps_blocks_after_prefix_hit():
+    scheduler = _scheduler()
+    _decoding(scheduler)
+    # A first turn on the normal path caches 600 shared tokens.
+    (first,) = create_requests(1, num_tokens=600, max_tokens=1, req_ids=["first"])
+    scheduler.lane.unsupported_reason = "off for the first turn"
+    scheduler.add_request(first)
+    _step(scheduler)
+    scheduler.lane.unsupported_reason = None
+    request = _long(num_tokens=1400)
+    scheduler.add_request(request)
+
+    out = _step(scheduler)
+
+    (job,) = out.lane_jobs
+    start = job.new_req.num_computed_tokens
+    assert start == 600 // BLOCK * BLOCK
+    (blocks_in_lane,) = scheduler.kv_cache_manager.get_block_ids(request.request_id)
+
+    _step(scheduler, LaneReport(failed={job.job_id}))
+    out = _step(scheduler)
+
+    assert request.num_computed_tokens == 1400
+    assert out.num_scheduled_tokens[request.request_id] == 1400 - start
+    (blocks,) = scheduler.kv_cache_manager.get_block_ids(request.request_id)
+    assert blocks[: len(blocks_in_lane)] == blocks_in_lane
+
+
+def test_abort_frees_blocks_after_all_ranks_report():
+    scheduler = _scheduler()
+    request, out = _issue(scheduler)
+    (job,) = out.lane_jobs
+    pool = scheduler.kv_cache_manager.block_pool
+    free_in_lane = pool.get_num_free_blocks()
+
+    scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+
+    assert request.request_id in scheduler.requests
+    assert pool.get_num_free_blocks() == free_in_lane
+    assert scheduler.has_finished_requests()
+    _step(scheduler)
+    assert request.request_id in scheduler.requests
+
+    _step(scheduler, LaneReport(finished={job.job_id}))
+
+    assert request.request_id not in scheduler.requests
+    assert pool.get_num_free_blocks() > free_in_lane
+    assert not scheduler.lane.jobs and not scheduler.lane.job_of_request
+
+
+def test_abort_after_report_frees_at_once():
+    scheduler = _scheduler()
+    request, out = _issue(scheduler)
+    (job,) = out.lane_jobs
+    scheduler.lane.update(LaneReport(finished={job.job_id}))
+
+    scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+
+    assert request.request_id not in scheduler.requests
+    assert not scheduler.lane.jobs
+
+
+def test_lane_off_schedule_unchanged():
+    def run(scheduler):
+        trace = []
+        for i, n in enumerate((10, LONG, 40, LONG)):
+            (request,) = create_requests(1, num_tokens=n, req_ids=[f"r{i}"])
+            scheduler.add_request(request)
+            out = _step(scheduler)
+            trace.append((dict(out.num_scheduled_tokens), out.lane_jobs))
+        return trace
+
+    assert PrefillLaneConfig().enabled is False
+    baseline = _scheduler(lane=False)
+    assert baseline.lane is None
+    trace = run(baseline)
+    assert all(jobs == [] for _, jobs in trace)
+    # Lane on, but never admitted (prompts below the threshold): same schedule.
+    gated = _scheduler()
+    gated.lane.min_prompt_tokens = 10 * LONG
+    assert run(gated) == trace
+
+
+def test_lane_end_mamba_align():
+    scheduler = _scheduler()
+    lane = scheduler.lane
+    lane.mamba_align = True
+    lane.mamba_state_block_size = 256
+    assert lane.lane_end(_long(num_tokens=1000)) == 768
+    assert lane.lane_end(_long(num_tokens=1025)) == 1024
+    lane.use_eagle = True
+    assert lane.lane_end(_long(num_tokens=1025)) == 768
+
+
+def _rank_output(report=None):
+    return ModelRunnerOutput(req_ids=[], req_id_to_index={}, lane_report=report)
+
+
+def test_aggregator_waits_for_every_rank():
+    aggregator = LaneReportAggregator(world_size=2)
+
+    out = aggregator.aggregate([_rank_output(LaneReport(finished={1})), _rank_output()])
+    assert out.lane_report is None
+
+    out = aggregator.aggregate(
+        [_rank_output(LaneReport(failed={2})), _rank_output(LaneReport(finished={1}))]
+    )
+    assert out.lane_report.finished == {1}
+    assert not out.lane_report.failed
+
+    # A job is failed if any rank failed it.
+    out = aggregator.aggregate([_rank_output(), _rank_output(LaneReport(finished={2}))])
+    assert out.lane_report.failed == {2}
+    assert not out.lane_report.finished
+
+
+def test_aggregator_keeps_reports_without_output():
+    aggregator = LaneReportAggregator(world_size=2)
+    assert (
+        aggregator.aggregate(
+            [None, _rank_output(LaneReport(finished={3}))], output_rank=0
+        )
+        is None
+    )
+    out = aggregator.aggregate([_rank_output(LaneReport(finished={3})), _rank_output()])
+    assert out.lane_report.finished == {3}
+    assert aggregator.aggregate([_rank_output(), _rank_output()]).lane_report is None

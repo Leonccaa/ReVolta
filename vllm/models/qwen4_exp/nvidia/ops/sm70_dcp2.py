@@ -188,19 +188,14 @@ class Sm70Dcp2Pex:
         from vllm.distributed import get_dcp_group
         from vllm.v1.attention.ops.dcp_alltoall import dcp_a2a_lse_reduce
 
-        from .qsa import _qsa_output_gate
-
-        merged = cast(
-            torch.Tensor,
-            dcp_a2a_lse_reduce(
-                partial,
-                lse,
-                get_dcp_group(),
-                is_lse_base_on_e=False,
-                exchange=self.exchange_packed,
-            ),
+        dcp_a2a_lse_reduce(
+            partial,
+            lse,
+            get_dcp_group(),
+            is_lse_base_on_e=False,
+            exchange=self.exchange_packed,
+            output_gate=(output, gate),
         )
-        _qsa_output_gate(output, gate, merged=merged)
 
 
 def get_sm70_dcp2_for_batch(

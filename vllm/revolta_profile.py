@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Process-wide defaults for the FP16 QSA SM70 TP4 serving profile.
+"""Common tools of the FP16 QSA SM70 TP4 serving profiles.
 
-Imported before env_override imports torch, solely to remember environment
-provenance. apply_revolta_allocator_default() sets the allocator later, once the
-KV connector is known and before workers start. Operator admission remains
+Audit and provenance, the interconnect query and the shared writers; the
+per-model defaults live in vllm.revolta_profiles. Imported before
+env_override imports torch, solely to remember environment provenance.
+apply_revolta_allocator_default() sets the allocator later, once the KV
+connector is known and before workers start. Operator admission remains
 upstream.
 """
 
@@ -14,6 +16,10 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from vllm import envs
 from vllm.logger import init_logger
+from vllm.revolta_profiles import get_revolta_model_profile, qwen_qsa
+from vllm.revolta_profiles.hy4_flash import Hy4FlashProfile
+from vllm.revolta_profiles.qwen4_35b_a3b import Qwen4_35BA3BProfile
+from vllm.revolta_profiles.qwen38_flash_next import Qwen38FlashNextProfile
 
 if TYPE_CHECKING:
     from vllm.config.parallel import ParallelConfig
@@ -24,144 +30,7 @@ logger = init_logger(__name__)
 
 InterconnectMode = Literal["pex_p2p", "no_p2p", "nvlink"]
 
-COMMON_DEFAULTS = {
-    "VLLM_SM70_QWEN38_WIDE_M": "1",
-    "VLLM_SM70_PLE_PREFILL_CONV_CHUNK": "1",
-    "VLLM_SM70_QWEN38_GDN_NO_PACK": "1",
-    "VLLM_SM70_GREEDY_VERIFY": "1",
-    "VLLM_SM70_SKIP_REJECTED_BATCH_PACKS": "1",
-    "VLLM_SM70_QSA_SHARED_KEY": "1",
-    "VLLM_SM70_QSA_REQUEST_SEGMENTS": "1",
-    "VLLM_SM70_QSA_COMPACT_TOPK": "1",
-    "VLLM_SM70_PLE_NGRAM_BATCH": "1",
-    "VLLM_SM70_PLE_INPUT_PREPARE": "1",
-    "VLLM_PLE_ASYNC_REQUEST_INDICES": "1",
-    "VLLM_EARLY_MODEL_INPUTS": "1",
-    "VLLM_SM70_QWEN38_HYBRID_PLE": "0",
-    "VLLM_USE_AOT_COMPILE": "0",
-    "VLLM_1CAT_DISABLE_SM70_MTP_DEFAULTS": "1",
-    "VLLM_QWEN3NEXT_ENABLE_SHARED_MOE_OVERLAP": "0",
-}
-AWQ_DEFAULTS = {
-    # Writing QPN_M1 into environ preserves its explicit, fail-closed admission.
-    "VLLM_SM70_AWQ_QWEN38_QPN_M1": "1",
-    "VLLM_SM70_AWQ_QWEN38_GROUPED_QPN": "1",
-    "VLLM_SM70_AWQ_QWEN38_GROUPED_QPN_MAX_TOKENS": "40",
-    "VLLM_SM70_AWQ_QWEN38_GROUPED_QPN_SPLIT": "8",
-    "VLLM_SM70_AWQ_QWEN38_GROUPED_QPN_PACK_ROWS": "24",
-    "VLLM_SM70_AWQ_TUNE_SMALL_SHAPES": "1",
-    # Measured for the AWQ TP4 graph pool.
-    "VLLM_V2_CUDAGRAPH_MEM_MIB": "700",
-}
-AWQ_MTP_WIDE_VERIFY_DEFAULTS = {
-    "VLLM_SM70_MTP_GDN_NATIVE_VERIFY": "1",
-    "VLLM_SM70_QWEN38_NATIVE_ROUTER_TOPK": "1",
-    "VLLM_SM70_AWQ_QWEN38_GROUPED_QPN_MAX_TOKENS": "48",
-}
-# The Flash-Next TP4 batched-HC chain is built for hidden 2560 only, so the
-# Qwen4-35B-A3B MTP and DFlash2 verify batches (2..64 rows) reach a fused HC
-# only through the replicated packs. Custom all-reduce reports PCIe TP4 as
-# fully connected, which would otherwise skip them. About 688.5 MiB more per
-# rank for the target model; an admitted NVLink HC LL takes its own shard
-# packs instead.
-# Qwen4-35B-A3B at TP4 has 4 key and 8 value GDN heads per rank. With FP8
-# weights and MTP3 on four PCIe V100s the native verifier raised single-request
-# decode from 50.8 to 51.9 verification steps per second. DFlash2 replays
-# states through the same verifier launch (width 8), so it takes it as well.
-# The remaining routes were measured together on four PCIe V100s with NVFP4
-# weights and INT8 KV: single-request decode went from 17.2 to 10.8 ms per
-# verification step with MTP3, and from 21.6 to 13.4 ms with DFlash2 and
-# seven drafts.
-QWEN4_35B_SPEC_DEFAULTS = {
-    "VLLM_SM70_QWEN38_HC_PREFER_REPLICATED": "1",
-    "VLLM_SM70_MTP_GDN_NATIVE_VERIFY": "1",
-    "VLLM_SM70_QWEN4_HC_ALLREDUCE_COMBINE": "1",
-    # The split-K4 GDN input projection: 6 us less per GDN layer for a packed
-    # copy of the projection weights, about 364 MiB per rank.
-    "VLLM_SM70_QWEN38_GDN_NO_PACK": "0",
-}
-# The draft vocabulary ranking only narrows what the drafter can propose; the
-# target still verifies against the full vocabulary.
-QWEN4_35B_MTP_DEFAULTS = {
-    "VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING": "qwen4_bpe_special",
-    "VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH": "1",
-}
-QWEN4_35B_SPEC_KERNEL_DEFAULTS = {
-    "sm70_qsa_device_history": True,
-    "sm70_qsa_input_batch": True,
-    # Long-chunk HC kernels: with the NVFP4 M64 expert prefill, 4K
-    # prompt processing went from 5,821 to 6,307 tokens per second.
-    "sm70_hc_down_fixed_order": True,
-}
-# The block-level FP8 expert decode needs its own weight layout, which the
-# single-token compact route (on by default) would otherwise claim at load.
-QWEN4_35B_SPEC_FP8_DEFAULTS = {
-    "VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE": "1",
-    "VLLM_SM70_FP8_MOE_LEGACY_SINGLE_TOKEN_COMPACT": "0",
-}
-NVFP4_DEFAULTS = {
-    "VLLM_SM70_MTP_Q8_PREFILL_MMQ": "1",
-    "VLLM_SM70_NVFP4_QWEN38_MOE_RAW_SCALE": "1",
-    "VLLM_SM70_NVFP4_QWEN38_MOE_RAW_GROUPED_DECODE": "1",
-    "VLLM_SM70_NVFP4_QWEN38_MOE_QPN_DYNAMIC_DECODE": "1",
-    "VLLM_SM70_NVFP4_MOE_GROUPED_DECODE": "0",
-    "VLLM_SM70_NVFP4_TURBOMIND": "1",
-    "VLLM_SM70_NVFP4_MOE_GROUPED_PREFILL": "1",
-    "VLLM_SM70_NVFP4_TUNE_SMALL_SHAPES": "1",
-    "VLLM_V2_CUDAGRAPH_MEM_MIB": "700",
-}
-# DFlash2 also captures the eight-row verify graphs with their width shapes and
-# the drafter's graphs. The single-request verifier tail graphs add about
-# 0.3 GiB without a measured speed gain on the AWQ TP4 profile (greedy tokens
-# identical, 256K decode unchanged), so DFlash2 leaves them off; the remaining
-# pool is about 1.1 GiB. With the MTP figure the excess goes to the KV cache
-# and a large mixed step can OOM. The graphs depend on the speculative method,
-# not on the weight format, so AWQ and NVFP4 both use these values.
-DFLASH_DEFAULTS = {
-    "VLLM_V2_CUDAGRAPH_MEM_MIB": "1200",
-    "VLLM_SM70_DFLASH2_TAIL_CUDAGRAPHS": "0",
-}
-HYBRID_SERVING_DEFAULTS = {
-    "VLLM_SM70_QSA_GROUPED_LPT": "1",
-    "VLLM_SM70_GDN_SKINNY_MPLAN": "1",
-}
-DFLASH_SERVING_DEFAULTS = {"VLLM_SM70_DFLASH2_FUSED_QKV_PACK": "1"}
-AWQ_DFLASH_DEFAULTS = {"VLLM_QWEN3NEXT_ENABLE_SHARED_MOE_OVERLAP": "1"}
-# With a planar KV cache (fp8_per_token_head, the QSA auto choice, or int8) the
-# graphs are smaller than with the scalar FP8 cache. Measured per GPU on TP4:
-# DFlash2 0.92 GiB (AWQ; 1.13 GiB with fp8_e4m3) and 0.95 GiB (NVFP4); MTP4
-# 0.53 GiB (AWQ) and 0.51 GiB (NVFP4). The reserves keep about 50 MiB of
-# headroom; GPU memory is the limit, so they stay tight. Other KV dtypes keep
-# the values above.
-AWQ_DFLASH_PLANAR_KV_DEFAULTS = {"VLLM_V2_CUDAGRAPH_MEM_MIB": "1000"}
-# The same AWQ profile with the mixed-prefill latency target enabled measured
-# 1094/1094/1074/1094 MiB per GPU, above that reserve (800 MiB when the target
-# is 0). The serving profile resolves the target to 0, so this tier applies
-# only when a positive target is set explicitly.
-AWQ_DFLASH_PLANAR_KV_MIXED_PREFILL_DEFAULTS = {"VLLM_V2_CUDAGRAPH_MEM_MIB": "1150"}
-NVFP4_DFLASH_PLANAR_KV_DEFAULTS = {"VLLM_V2_CUDAGRAPH_MEM_MIB": "1024"}
-MTP_PLANAR_KV_DEFAULTS = {"VLLM_V2_CUDAGRAPH_MEM_MIB": "600"}
-# Dynamic MTP captured 0.64 GiB per rank on AWQ TP4 with planar KV.
-MTP_DSD_PLANAR_KV_DEFAULTS = {"VLLM_V2_CUDAGRAPH_MEM_MIB": "705"}
-# NVFP4 + MTP5 planar DSD captured 0.73 GiB per rank on TP4, above that
-# reserve; the width-5 verify graphs need 800 MiB. Widths below 5 measured
-# within 705, so only a schedule whose widest captured graph reaches 5 moves.
-MTP_DSD_PLANAR_KV_WIDE_DEFAULTS = {"VLLM_V2_CUDAGRAPH_MEM_MIB": "800"}
-MTP_DSD_WIDE_MIN_K = 5
-PLANAR_KV_DTYPES = ("fp8_per_token_head", "int8")
 CUSTOM_AR_DEFAULTS = {"VLLM_SM70_CAR_VMM_SAFE": "1"}
-# Hy4 TP4 serving environment of the AWQ and NVFP4 acceptance runs, including
-# the release image values that Hy4 reads and whose unset default differs.
-# Applied to the OpenAI API server only, independent of the interconnect. The
-# allocator is set separately by apply_revolta_allocator_default() once the
-# KV connector is known.
-HY4_DEFAULTS = {
-    "VLLM_SM70_QUANT_BACKEND": "turbomind",
-    "VLLM_V2_CUDAGRAPH_MEM_MIB": "384",
-    # Without it the multiprocessing executor reduces Torch threads to 1.
-    "OMP_NUM_THREADS": "4",
-    "TOKENIZERS_PARALLELISM": "false",
-}
 
 # Config defaults have their own audit namespace; never add them to the W9
 # environment inventory or use environment provenance to resolve them.
@@ -196,12 +65,12 @@ UPSTREAM_AND_DEPLOYMENT = (
 )
 AUDITED_NAMES = tuple(
     sorted(
-        set(COMMON_DEFAULTS)
-        | set(AWQ_DEFAULTS)
+        set(qwen_qsa.COMMON_DEFAULTS)
+        | set(Qwen38FlashNextProfile.AWQ_DEFAULTS)
         | set(CUSTOM_AR_DEFAULTS)
-        | set(HYBRID_SERVING_DEFAULTS)
-        | set(DFLASH_SERVING_DEFAULTS)
-        | set(HY4_DEFAULTS)
+        | set(qwen_qsa.HYBRID_SERVING_DEFAULTS)
+        | set(qwen_qsa.DFLASH_SERVING_DEFAULTS)
+        | set(Hy4FlashProfile.SERVING_ENV_DEFAULTS)
         | set(UPSTREAM_AND_DEPLOYMENT)
     )
 )
@@ -210,18 +79,12 @@ AUDITED_NAMES = tuple(
 # kernel_config.sm70_fp8.enabled replaces it for FP8 linear layers) but stays
 # audited for NVFP4 mixed checkpoints, whose MoE consumers still read it.
 _ALL_AUDITED_NAMES = tuple(
-    sorted(set(AUDITED_NAMES) | set(NVFP4_DEFAULTS) | {"VLLM_SM70_FP8_TURBOMIND"})
-)
-# Audited for Qwen4-35B-A3B only, so other models keep their audit line.
-QWEN4_35B_AUDITED_NAMES = tuple(
     sorted(
-        set(QWEN4_35B_SPEC_DEFAULTS)
-        | set(QWEN4_35B_MTP_DEFAULTS)
-        | set(QWEN4_35B_SPEC_FP8_DEFAULTS)
+        set(AUDITED_NAMES) | set(qwen_qsa.NVFP4_DEFAULTS) | {"VLLM_SM70_FP8_TURBOMIND"}
     )
 )
 _TRANSPORTED_NAMES = tuple(
-    sorted(set(_ALL_AUDITED_NAMES) | set(QWEN4_35B_AUDITED_NAMES))
+    sorted(set(_ALL_AUDITED_NAMES) | set(Qwen4_35BA3BProfile.QWEN4_35B_AUDITED_NAMES))
 )
 # Diagnostic transport only: never use it to resolve an operator setting.
 # The VLLM_ prefix also carries it through worker environment propagation.
@@ -293,67 +156,10 @@ def _export_provenance() -> None:
     )
 
 
-def is_hy4_flash(model_config: Any) -> bool:
-    text = getattr(model_config, "hf_text_config", None)
-    return getattr(text, "model_type", None) == "hy_v4_flash"
-
-
 def has_qsa_capability(model_config: Any) -> bool:
-    """Recognize both Qwen and Hy4 sparse selector metadata."""
-    if is_hy4_flash(model_config):
-        text = model_config.hf_text_config
-        fields = ("index_n_heads", "index_head_dim", "index_topk")
-        values = [getattr(text, field, None) for field in fields]
-        return all(isinstance(v, int) and v > 0 for v in values) and any(
-            kind in ("indexed_attention", "deepseek_sparse_attention")
-            for kind in (getattr(text, "layer_types", None) or ())
-        )
-    return has_qwen_qsa_capability(model_config)
-
-
-def has_qwen_qsa_capability(model_config: Any) -> bool:
-    """Recognize the selector metadata used by Qwen's QSA kernels."""
-    text = getattr(model_config, "hf_text_config", None)
-    fields = (
-        "indexer_n_heads",
-        "indexer_kv_heads",
-        "indexer_head_dim",
-        "indexer_budget",
-        "indexer_compress_ratio",
-    )
-    values = [getattr(text, field, None) for field in fields]
-    return all(isinstance(v, int) and v > 0 for v in values) and any(
-        kind in ("full_attention", "qwen_sparse_attention", "indexed_attention")
-        for kind in (getattr(text, "layer_types", None) or ())
-    )
-
-
-def _has_awq_qpn_shape(model_config: Any, tensor_parallel_size: int) -> bool:
-    """The measured native-g32 QPN banks are E512, K=2560, TP shard N=160.
-
-    Missing metadata keeps AWQ's generic admission. Do not turn its implicit
-    fallback into an explicit fail-closed QPN request for an unknown shape.
-    """
-    text = getattr(model_config, "hf_text_config", None)
-    if tensor_parallel_size != 4 or any(
-        getattr(text, name, None) != value
-        for name, value in (
-            ("hidden_size", 2560),
-            ("moe_intermediate_size", 640),
-            ("num_experts", 512),
-            ("num_experts_per_tok", 10),
-        )
-    ):
-        return False
-    for owner in ("hf_config", "hf_text_config", "model_arch_config"):
-        quant = getattr(getattr(model_config, owner, None), "quantization_config", None)
-        if quant is not None:
-            return (
-                isinstance(quant, dict)
-                and quant.get("q_group_size", quant.get("group_size")) == 32
-                and quant.get("w_bit", quant.get("bits")) == 4
-            )
-    return False
+    """The structure check of the registered model class, if any."""
+    profile = get_revolta_model_profile(model_config)
+    return profile is not None and profile.has_qsa_capability(model_config)
 
 
 def all_visible_devices_sm70() -> bool:
@@ -465,21 +271,6 @@ def _select_sm70_interconnect(
     )
 
 
-def is_nvlink_auto_profile(model_config: Any, mode: InterconnectMode) -> bool:
-    quantization = getattr(model_config, "quantization", None)
-    return (
-        mode == "nvlink"
-        and envs.VLLM_SM70_INTERCONNECT == "auto"
-        and (
-            quantization == "awq"
-            or has_nvfp4_weights(model_config)
-            # Qwen4-35B-A3B HC and NVLink paths do not depend on the expert
-            # weight format, and its official checkpoint is FP8.
-            or (quantization == "fp8" and _has_qwen4_35b_gdn_shape(model_config))
-        )
-    )
-
-
 def _logged_interconnect_mode(mode: InterconnectMode, policy: str) -> str:
     """Distinguish the frontend NVLink candidate from worker admission."""
     if mode == "nvlink" and policy.strip().lower() == "auto":
@@ -520,183 +311,6 @@ def has_nvfp4_weights(model_config: Any) -> bool:
         ):
             return True
     return False
-
-
-def _has_qwen4_35b_gdn_shape(model_config: Any) -> bool:
-    text = getattr(model_config, "hf_text_config", None)
-    return all(
-        getattr(text, name, None) == value
-        for name, value in (
-            ("hidden_size", 2048),
-            ("linear_num_key_heads", 16),
-            ("linear_num_value_heads", 32),
-            ("linear_key_head_dim", 128),
-            ("linear_value_head_dim", 128),
-        )
-    )
-
-
-def mtp_defaults_to_async_scheduling(model_config: Any, mode: InterconnectMode) -> bool:
-    """MTP configurations that keep one GDN state per draft position.
-
-    GDN state replay needs synchronous scheduling, which puts the scheduling
-    and input preparation of the next step on the path between two verifier
-    launches. On NVLink, and for Qwen4-35B-A3B on any interconnect, that host
-    time is a larger share of the step than the replay saves in KV memory.
-    """
-    return is_nvlink_auto_profile(model_config, mode) or _has_qwen4_35b_gdn_shape(
-        model_config
-    )
-
-
-def apply_revolta_profile(
-    model_config: Any,
-    tensor_parallel_size: int,
-    *,
-    is_sm70: bool,
-    interconnect_mode: InterconnectMode = "pex_p2p",
-    speculative_method: str | None = None,
-    hybrid_serving: bool = False,
-    allow_shared_expert_overlap: bool = True,
-    kv_cache_dtype: str | None = None,
-    num_speculative_tokens_per_batch_size: list[tuple[int, int, int]] | None = None,
-    num_speculative_tokens: int | None = None,
-    mixed_prefill_step_latency_ms: float = 0,
-) -> bool:
-    """Apply before config defaults and before model/native module imports.
-
-    Pass frontend_interconnect_mode(); this does not select an AR backend.
-    Explicit environment overrides always win, including in no_p2p. A later
-    call may refine a value this profile wrote (EngineArgs may not know the
-    speculative method or the KV dtype that VllmConfig resolves).
-    Pass the resolved scheduler mixed-prefill step latency target only when it
-    is actually resolved; the default 0 selects the target-disabled graph tier
-    until the refining call.
-    """
-    import torch
-
-    if interconnect_mode not in ("pex_p2p", "no_p2p", "nvlink"):
-        raise ValueError(f"Unknown ReVolta interconnect mode: {interconnect_mode}")
-    enabled = (
-        is_sm70
-        and tensor_parallel_size == 4
-        and has_qsa_capability(model_config)
-        and getattr(model_config, "dtype", None) == torch.float16
-    )
-    if not enabled:
-        return False
-    if is_hy4_flash(model_config):
-        # Hy4 uses the common all-reduce allocator, not the Qwen kernels,
-        # speculation policy or measured graph sizes below.
-        if hybrid_serving:
-            hy4_defaults = dict(HY4_DEFAULTS)
-            # The backend overrides the format switch; an explicit switch wins.
-            switch = (
-                "VLLM_SM70_NVFP4_TURBOMIND"
-                if has_nvfp4_weights(model_config)
-                else "VLLM_SM70_AWQ_TURBOMIND"
-            )
-            if switch in os.environ:
-                del hy4_defaults["VLLM_SM70_QUANT_BACKEND"]
-            _apply_profile_defaults(hy4_defaults)
-        if interconnect_mode != "no_p2p":
-            _apply_profile_defaults(CUSTOM_AR_DEFAULTS)
-        return True
-    defaults = dict(COMMON_DEFAULTS)
-    mtp_planar_kv_defaults = MTP_PLANAR_KV_DEFAULTS
-    if num_speculative_tokens_per_batch_size is not None:
-        # The verify graphs are captured up to the global draft count; schedule
-        # entries only add narrower widths, so the global count sets the tier.
-        mtp_planar_kv_defaults = (
-            MTP_DSD_PLANAR_KV_WIDE_DEFAULTS
-            if (num_speculative_tokens or 0) >= MTP_DSD_WIDE_MIN_K
-            else MTP_DSD_PLANAR_KV_DEFAULTS
-        )
-    if getattr(model_config, "quantization", None) == "awq":
-        if _has_awq_qpn_shape(model_config, tensor_parallel_size):
-            defaults.update(AWQ_DEFAULTS)
-            if hybrid_serving and envs.VLLM_SM70_AWQ_MOE_COMPACT_METADATA:
-                defaults["VLLM_SM70_AWQ_MOE_INT4_ZERO"] = "1"
-            if speculative_method == "dflash":
-                defaults.update(DFLASH_DEFAULTS)
-                if allow_shared_expert_overlap:
-                    defaults.update(AWQ_DFLASH_DEFAULTS)
-                if kv_cache_dtype in PLANAR_KV_DTYPES:
-                    defaults.update(AWQ_DFLASH_PLANAR_KV_DEFAULTS)
-                    if mixed_prefill_step_latency_ms > 0:
-                        defaults.update(AWQ_DFLASH_PLANAR_KV_MIXED_PREFILL_DEFAULTS)
-            elif speculative_method == "mtp" and kv_cache_dtype in PLANAR_KV_DTYPES:
-                defaults.update(mtp_planar_kv_defaults)
-    elif has_nvfp4_weights(model_config):
-        defaults.update(NVFP4_DEFAULTS)
-        if speculative_method == "dflash":
-            defaults.update(DFLASH_DEFAULTS)
-            if kv_cache_dtype in PLANAR_KV_DTYPES:
-                defaults.update(NVFP4_DFLASH_PLANAR_KV_DEFAULTS)
-        elif speculative_method == "mtp" and kv_cache_dtype in PLANAR_KV_DTYPES:
-            defaults.update(mtp_planar_kv_defaults)
-    elif (
-        getattr(model_config, "quantization", None) == "fp8"
-        and speculative_method == "dflash"
-    ):
-        # Not measured with FP8 weights: the NVFP4 values, since the graphs
-        # follow the speculative method rather than the weight format.
-        defaults.update(DFLASH_DEFAULTS)
-        if kv_cache_dtype in PLANAR_KV_DTYPES:
-            defaults.update(NVFP4_DFLASH_PLANAR_KV_DEFAULTS)
-    if speculative_method in ("mtp", "dflash") and _has_qwen4_35b_gdn_shape(
-        model_config
-    ):
-        defaults.update(QWEN4_35B_SPEC_DEFAULTS)
-        if speculative_method == "mtp":
-            defaults.update(QWEN4_35B_MTP_DEFAULTS)
-        if getattr(model_config, "quantization", None) == "fp8":
-            defaults.update(QWEN4_35B_SPEC_FP8_DEFAULTS)
-    if interconnect_mode != "no_p2p":
-        defaults.update(CUSTOM_AR_DEFAULTS)
-    if speculative_method in ("mtp", "dflash") and is_nvlink_auto_profile(
-        model_config, interconnect_mode
-    ):
-        defaults["VLLM_SM70_NVLINK_HC"] = "1"
-    if hybrid_serving:
-        defaults.update(HYBRID_SERVING_DEFAULTS)
-        if speculative_method == "dflash":
-            defaults.update(DFLASH_SERVING_DEFAULTS)
-        for alias, name in envs.PROMOTED_RESEARCH_ENVS.items():
-            if alias in os.environ:
-                defaults.pop(name, None)
-
-    _apply_profile_defaults(defaults)
-    return True
-
-
-def apply_awq_mtp_wide_verify_defaults(
-    config: "VllmConfig", device_ids: tuple[int, ...]
-) -> bool:
-    """Apply the wide verifier settings within the qualified ReVolta profile."""
-    model = config.model_config
-    spec = config.speculative_config
-    parallel = config.parallel_config
-    if (
-        spec is None
-        or not spec.use_qwen4_exp_mtp()
-        or spec.num_speculative_tokens != 4
-        or not spec.gdn_spec_state_replay
-        or model.quantization != "awq"
-        or parallel.data_parallel_size != 1
-        or parallel.decode_context_parallel_size != 2
-        or config.scheduler_config.async_scheduling
-        or config.kernel_config.long_context_kv.enabled
-        or not _has_awq_qpn_shape(model, parallel.tensor_parallel_size)
-    ):
-        return False
-
-    decision = _select_sm70_interconnect(device_ids, parallel.disable_custom_all_reduce)
-    if decision.mode != "pex_p2p":
-        return False
-
-    _apply_profile_defaults(AWQ_MTP_WIDE_VERIFY_DEFAULTS)
-    return True
 
 
 def _apply_profile_defaults(defaults: dict[str, str]) -> None:
@@ -760,14 +374,10 @@ def apply_revolta_int8_qsa_profile(
 
 
 def apply_revolta_skinny_moe_profile(
-    config: "VllmConfig", *, enabled: bool
+    config: "VllmConfig", *, enabled: bool, skinny_moe: bool = False
 ) -> dict[str, Any]:
-    """Keep NVFP4 experts on TurboMind, which NVFP4_DEFAULTS tunes.
-
-    Qwen4-35B-A3B with MTP or DFlash2 is the exception: its block-level
-    Skinny decode needs the option set, and its prompt processing matches
-    TurboMind.
-    """
+    """Keep NVFP4 experts on TurboMind, which NVFP4_DEFAULTS tunes, unless
+    the model class asks for Skinny (skinny_moe)."""
     kernel = config.kernel_config
     value = kernel.sm70_skinny_moe
     if value is not None and "sm70_skinny_moe" not in kernel._profile_applied:
@@ -778,7 +388,7 @@ def apply_revolta_skinny_moe_profile(
         and kernel.moe_backend == "auto"
         and has_nvfp4_weights(config.model_config)
     ):
-        kernel.sm70_skinny_moe = has_qwen4_35b_spec_profile(config)
+        kernel.sm70_skinny_moe = skinny_moe
         kernel._profile_applied = tuple(
             sorted({*kernel._profile_applied, "sm70_skinny_moe"})
         )
@@ -786,7 +396,7 @@ def apply_revolta_skinny_moe_profile(
     return {"value": True, "source": "upstream_default"}
 
 
-def _apply_kernel_defaults(
+def apply_kernel_defaults(
     kernel: Any, defaults: dict[str, Any]
 ) -> dict[str, dict[str, Any]]:
     values = {}
@@ -819,22 +429,7 @@ def apply_revolta_nvlink_kernel_profile(
     defaults: dict[str, Any] = {"sm70_hc_ll_async": True}
     if spec.method == "mtp":
         defaults["sm70_sparse_target_sampling"] = "device_top64"
-    return _apply_kernel_defaults(config.kernel_config, defaults)
-
-
-def has_qwen4_35b_spec_profile(config: "VllmConfig") -> bool:
-    spec = config.speculative_config
-    return (
-        spec is not None
-        and spec.method in ("mtp", "dflash")
-        and _has_qwen4_35b_gdn_shape(config.model_config)
-    )
-
-
-def apply_revolta_qwen4_35b_spec_kernel_profile(
-    config: "VllmConfig",
-) -> dict[str, dict[str, Any]]:
-    return _apply_kernel_defaults(config.kernel_config, QWEN4_35B_SPEC_KERNEL_DEFAULTS)
+    return apply_kernel_defaults(config.kernel_config, defaults)
 
 
 def profile_audit(
@@ -847,7 +442,6 @@ def profile_audit(
     model_config: Any = None,
 ) -> str:
     """One JSON line, after upstream config policy has resolved its defaults."""
-    from vllm import envs
 
     values = {}
     names = (
@@ -855,8 +449,9 @@ def profile_audit(
         if quantization in ("modelopt_fp4", "modelopt_mixed")
         else AUDITED_NAMES
     )
-    if _has_qwen4_35b_gdn_shape(model_config):
-        names = tuple(sorted(set(names) | set(QWEN4_35B_AUDITED_NAMES)))
+    profile = get_revolta_model_profile(model_config)
+    if profile is not None and profile.audited_names(model_config):
+        names = tuple(sorted(set(names) | set(profile.audited_names(model_config))))
     for name in names:
         value: str | None
         if name in os.environ:

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import torch
@@ -752,10 +753,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
         # Publish the live error list before a later stage can interrupt
         # teardown. A no-op retry must not erase a partial close failure.
         self._destroy_errors = cleanup.errors
+        self._release_peer_banks(cleanup)
         for name, method in (
-            ("sm70_hc_prefill_peer", "close"),
-            ("sm70_hc_ll", "close"),
-            ("sm70_dcp2", "close"),
             ("pynccl_comm", "destroy"),
             ("ca_comm", "close"),
             ("fi_ar_comm", "destroy"),
@@ -767,6 +766,36 @@ class CudaCommunicator(DeviceCommunicatorBase):
             if resource is not None and cleanup.run(name, getattr(resource, method)):
                 setattr(self, name, None)
         cleanup.finish()
+
+    def _release_peer_banks(self, cleanup) -> None:
+        """Free the SM70 IPC banks only after every rank has unmapped its peers'.
+
+        A rank that frees its exported bank while a slower peer still maps it
+        breaks the CUDA IPC release order, so all owners unmap first, the
+        group meets once, and only then each rank frees its own banks. A rank
+        that fails to unmap or never reaches the barrier keeps its banks
+        allocated until the process exits.
+        """
+        owners = [
+            (name, owner)
+            for name in ("sm70_hc_prefill_peer", "sm70_hc_ll", "sm70_dcp2")
+            if (owner := getattr(self, name, None)) is not None
+        ]
+        if not owners:
+            return
+        unmapped = [
+            cleanup.run(name + ".unmap", owner.unmap_peers) for name, owner in owners
+        ]
+        if not all(unmapped) or not cleanup.run(
+            "peer_banks.barrier",
+            lambda: torch.distributed.monitored_barrier(
+                group=self.cpu_group, timeout=timedelta(seconds=60)
+            ),
+        ):
+            return
+        for name, owner in owners:
+            if cleanup.run(name + ".free", owner.free_own):
+                setattr(self, name, None)
 
     def all_gatherv(
         self,

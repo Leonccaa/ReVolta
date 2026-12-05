@@ -156,6 +156,27 @@ Without `--tokenizer-mode`, this architecture selects `qwen4` automatically, so 
 - **KV cache.** On V100 the engine stores the main KV cache as INT8 by default for this architecture. Pass `--kv-cache-dtype float16` to keep it in FP16; the pool then holds about 0.56 times the tokens (table above). FP16 KV was not measured on the final build of 0.2.2rc2. `auto` resolves to INT8.
 - **What the profile turns on.** With MTP the startup line `ReVolta profile {...}` lists every route the profile selected for this model and its source. A value you give explicitly always wins; see [the configuration reference](configuration.md).
 
+### Settings to keep
+
+The speeds on this page were measured with the command above, and most of its options decide which kernels run. A deployment that changes them is usually slower and is not comparable with these figures. Keep the following as shown unless you are measuring the difference:
+
+- **Scheduling.** No `--no-async-scheduling` with MTP: MTP schedules asynchronously by default, and synchronous scheduling was about 6% slower at one request on PCIe (an earlier build of 0.2.2rc2). DFlash2 is the exception and needs it (see DFlash2).
+- **Speculative decoding.** `--speculative-config` as shown: MTP, `"num_speculative_tokens": 3`, greedy drafts, the `FLASH_ATTN_V100` draft backend and the schedule. With `--max-num-seqs 8`, use the schedule given under MTP.
+- **Kernels and graphs.** `--dtype half`, `--tensor-parallel-size 4`, `--attention-backend FLASH_ATTN_V100`, `--compilation-config '{"mode": 3, "cudagraph_mode": "FULL_AND_PIECEWISE"}'` and `--kernel-config '{"ple_disk_cascade": false}'` without further keys.
+- **Prompt scheduling.** `--max-num-batched-tokens 8192`, `--enable-chunked-prefill`, `--prefill-pressure-token-budget 1024`, `--prefill-pressure-threshold 1`, `--long-prefill-token-threshold 0` and `--mixed-prefill-step-latency-ms 0`.
+- **Checkpoint.** The view prepared above. The FP8 release as published quantizes the MTP experts twice (see Prepare the checkpoint).
+- **Environment.** No `VLLM_SM70_*` or `VLLM_1CAT_*` variables beyond those the image sets. In particular, leave `VLLM_SM70_INTERCONNECT` unset: the automatic detection selects the NVLink paths.
+
+These can be changed for the deployment: `--max-model-len` (up to 131072), `--gpu-memory-utilization` (it sets the KV pool), `--max-num-seqs` 8 or 16 with the matching schedule, the model name, host, port and API key, `--limit-mm-per-prompt`, `--enable-prefix-caching`, the tool and reasoning parsers, and `--default-chat-template-kwargs` (thinking changes which schedule is fastest, see MTP). `--kv-cache-dtype float16` holds about 0.56 times the tokens and was not measured on the final build of 0.2.2rc2.
+
+After startup, check the log for:
+
+- `ReVolta profile {...}`: the routes the profile selected, each with its source. A value you set explicitly shows `"source": "explicit"`.
+- `Asynchronous scheduling is enabled.` (MTP).
+- `Prepared N Qwen4 SM70 fused checkpoint-FP16 HC modules`.
+- `GPU KV cache size`: about the pool in the checkpoint table for 32 GB cards at `--gpu-memory-utilization 0.90`.
+- On NVLink machines: `SM70 interconnect=nvlink source=auto; NVML: NVLink=True; P2P: driver all peers=passed; group consensus passed` and `SM70 HC LL enabled: six direct NVLink pairs and peer atomics`.
+
 ### Thinking
 
 - Qwen4 is meant to think by default (`reasoning_effort="high"`), while ReVolta's server default turns thinking off. Start the server with `--default-chat-template-kwargs '{}'` as above: the empty object removes that default and leaves the decision to the chat template, which thinks when the request says nothing. Do not use `'{"enable_thinking": true}'` as the server default (the 0.2.2rc1 notes recommended it): a request that turns thinking off with `chat_template_kwargs: {"reasoning_effort": "off"}`, as the model card shows, is then rejected with HTTP 400, because the template refuses `enable_thinking=true` together with `reasoning_effort=off`. With thinking off, tool calling was unreliable in our tests: on a Chinese prompt the model wrote a made-up tool result instead of calling the tool in 2 of 5 runs.
@@ -188,6 +209,10 @@ Without a schedule, the profile drafts 7 tokens for one request and 3 from 2 req
 ## Speed
 
 4 × Tesla V100-PCIE-32GB, TP4, 128K context, the command above with no further option (0.2.2rc2 as deployed). Throughput is greedy 512-token outputs without thinking, the decode rate summed over the requests.
+
+How the decode figures were measured: N concurrent streamed chat requests, each a short essay prompt of about 38 tokens, thinking off (`"chat_template_kwargs": {"enable_thinking": false}`), `"temperature": 0`, `"max_tokens": 512` and `"ignore_eos": true`. Each request's decode rate is its completion tokens divided by the time between its first and last streamed chunk, and the table sums the rates over the requests. It does not include prompt processing or the wait for the first token. Requests that sample (the checkpoint default is `temperature=1.0`), think or have long prompts take other paths and were not measured this way.
+
+`vllm bench serve` no longer sends `temperature` 0 unless asked to, so without `--temperature 0` its requests use the checkpoint's sampling defaults. Its output throughput also includes prompt processing. For a run closer to the table, pass `--temperature 0 --extra-body '{"chat_template_kwargs": {"enable_thinking": false}}' --ignore-eos --random-output-len 512` with a short `--random-input-len`, and divide the concurrency by the mean TPOT. Random-token prompts can accept a different number of drafts than an essay, so the result is not identical to the table.
 
 | | 1 | 4 | 8 | 12 | 16 requests |
 |---|---|---|---|---|---|

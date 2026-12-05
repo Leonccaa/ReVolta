@@ -110,6 +110,11 @@ def _project(down, up, x):
     return GatedResidual._project(me, x)
 
 
+@pytest.mark.skipif(
+    torch.cuda.is_available(),
+    reason="drives the dispatch with CPU tensors; on a CUDA host the custom "
+    "operators register for CUDA only",
+)
 def test_dual_compile_prefill_reaches_kernel(env, monkeypatch):
     """Dual compile: the fused entry is None; _project reaches the kernel."""
     monkeypatch.setenv("VLLM_SM70_QWEN38_DUAL_COMPILE", "1")
@@ -121,6 +126,11 @@ def test_dual_compile_prefill_reaches_kernel(env, monkeypatch):
     torch.testing.assert_close(inj, _reference(x, down.weight)[1], rtol=0, atol=0)
 
 
+@pytest.mark.skipif(
+    torch.cuda.is_available(),
+    reason="drives the dispatch with CPU tensors; on a CUDA host the custom "
+    "operators register for CUDA only",
+)
 def test_decode_batch_keeps_cublas(env, monkeypatch):
     """No prefill rows in the batch, or flag off: no fixed-order kernel."""
     monkeypatch.setenv("VLLM_SM70_QWEN38_DUAL_COMPILE", "1")
@@ -207,6 +217,11 @@ def test_qwen4_prefill_project_selects_large_batch_up_gate(
     assert len(calls) == int(rows >= 1536 and has_prefill and enabled)
 
 
+@pytest.mark.skipif(
+    torch.cuda.is_available(),
+    reason="drives the dispatch with CPU tensors; on a CUDA host the custom "
+    "operators register for CUDA only",
+)
 def test_fallback_under_inductor_size_asserts(env, monkeypatch):
     """The fallback output must satisfy Inductor's stride asserts."""
     import torch._inductor.config as ind
@@ -240,6 +255,11 @@ def test_fallback_under_inductor_size_asserts(env, monkeypatch):
     torch.testing.assert_close(injection, proj[:, 320:324] + 1, rtol=0, atol=0)
 
 
+@pytest.mark.skipif(
+    torch.cuda.is_available(),
+    reason="drives the dispatch with CPU tensors; on a CUDA host the custom "
+    "operators register for CUDA only",
+)
 def test_fused_dense_fallback_matches_registered_fake(env):
     down, up = _layers(flag=False)
     x = _x(96)

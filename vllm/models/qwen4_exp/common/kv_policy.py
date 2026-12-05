@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """QSA cache format selection without loading model weights."""
 
-from vllm.revolta_profile import has_qwen_qsa_capability
+from vllm.revolta_profiles.qwen_qsa import has_qwen_qsa_capability
 from vllm.v1.attention.kv_codecs import (
     FP8_E4M3_PER_TOKEN_HEAD,
     INT8,

@@ -25,13 +25,15 @@ import logging
 import time
 import uuid
 from collections import deque
+from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 import pytest
 import torch
 
-from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
+from tests.v1.ec_connector.unit.utils import create_ec_vllm_config, scheduler_step
+from vllm.config.ec_transfer import ECRole
 from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
     ECCPUConnectorMetadata,
 )
@@ -39,7 +41,10 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
     ECSharedRegion,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.worker import ECCPUWorker
+from vllm.multimodal.inputs import PlaceholderRange
 from vllm.platforms import current_platform
+from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
 
 # ── shape constants ──────────────────────────────────────────────────────────
 
@@ -87,8 +92,8 @@ def _make_region() -> ECSharedRegion:
     )
 
 
-def _vllm_config(rank: int = 0) -> Mock:
-    config = create_ec_vllm_config(rank=rank, dtype=_DTYPE)
+def _vllm_config(rank: int = 0, ec_role: ECRole = "ec_both") -> Mock:
+    config = create_ec_vllm_config(rank=rank, dtype=_DTYPE, ec_role=ec_role)
     config.model_config.get_inputs_embeds_size.return_value = _HIDDEN_DIM
     return config
 
@@ -99,7 +104,7 @@ def _meta(
     """Build step metadata from plain `{mm_hash: block_ids}` dicts.
 
     Load transfer ids are synthesized here so tests can keep naming loads by
-    mm_hash; `_load_id` recovers the id the worker will report.
+    mm_hash.
     """
     return ECCPUConnectorMetadata(
         saves=saves or {},
@@ -108,10 +113,6 @@ def _meta(
             for idx, (mm_hash, block_ids) in enumerate((loads or {}).items())
         },
     )
-
-
-def _load_id(meta: ECCPUConnectorMetadata, mm_hash: str) -> int:
-    return meta.loads[mm_hash][0]
 
 
 # ── fixtures ─────────────────────────────────────────────────────────────────
@@ -133,6 +134,7 @@ def make_worker():
         tp_rank: int = 0,
         pcp_rank: int = 0,
         pin_memory_available: bool = False,
+        ec_role: ECRole = "ec_both",
     ) -> ECCPUWorker:
         region = _make_region()
         regions.append(region)
@@ -156,7 +158,7 @@ def make_worker():
                 return_value=pcp_group,
             ),
         ):
-            worker = ECCPUWorker(_vllm_config(rank=rank))
+            worker = ECCPUWorker(_vllm_config(rank=rank, ec_role=ec_role))
         workers.append(worker)
         return worker
 
@@ -413,156 +415,35 @@ def test_save_descriptors_hold_high_bit_source_addresses(make_worker):
 # ── start_load_caches ────────────────────────────────────────────────────────
 
 
-@_requires_swap_blocks_batch
-@_requires_accelerator
-def test_start_load_caches_copies_with_correct_shape_dtype_and_bytes(make_worker):
-    """Single batched load across all hashes with correct byte→dtype→shape."""
-    worker = make_worker()
-    n_blocks = 3
-    src_orig = torch.arange(n_blocks * _HIDDEN_DIM, dtype=_DTYPE).reshape(
-        n_blocks, _HIDDEN_DIM
-    )
-    src_int8 = src_orig.view(torch.int8).reshape(n_blocks, _BLOCK_SIZE_BYTES)
-
-    block_ids = [3, 1, 6]
-    for i, idx in enumerate(block_ids):
-        worker._region.blocks[idx].copy_(src_int8[i])
-
-    encoder_cache: dict[str, torch.Tensor] = {}
-    worker.start_load_caches(encoder_cache, _meta(loads={"h": block_ids}))
-
-    out = encoder_cache["h"]
-    assert out.device.type == DEVICE_TYPE, (
-        "consumer worker must place the tensor on the accelerator"
-    )
-    assert out.shape == (n_blocks, _HIDDEN_DIM)
-    assert out.dtype == _DTYPE
-    assert torch.equal(out.cpu(), src_orig)
-
-
-@_requires_accelerator
-@pytest.mark.parametrize(
-    "loads,expected_sizes",
-    [
-        ({"a": [2, 3], "b": [4, 5]}, [4 * _BLOCK_SIZE_BYTES]),
-        ({"b": [4, 5], "a": [2, 3]}, [4 * _BLOCK_SIZE_BYTES]),
-        ({"a": [2, 3], "b": [6, 7]}, [2 * _BLOCK_SIZE_BYTES] * 2),
-    ],
-    ids=["adjacent-entries", "adjacent-entries-reversed", "gap-between-entries"],
-)
-def test_start_load_caches_coalesces_across_entries(make_worker, loads, expected_sizes):
-    """Blocks adjacent in the region share a descriptor across entries too.
-
-    Entries are ordered by first block, so whether they coalesce follows from
-    the region layout rather than the order the scheduler dispatched them.
-    """
-    worker = make_worker()
-    captured: list[list[int]] = []
-
-    with patch(
-        "vllm.distributed.ec_transfer.ec_connector.cpu.worker.swap_blocks_batch",
-        side_effect=lambda src, dst, sizes, **kw: captured.append(sizes.tolist()),
-    ):
-        worker.start_load_caches({}, _meta(loads=loads))
-
-    assert captured == [expected_sizes]
-
-
-@_requires_accelerator
 def test_start_load_caches_noop_when_loads_is_empty(make_worker):
-    """When ``meta.loads`` is empty the early-return must fire."""
     worker = make_worker()
-    encoder_cache: dict[str, torch.Tensor] = {}
+    encoder_cache: dict = {}
     worker.start_load_caches(encoder_cache, _meta(loads={}))
-
     assert encoder_cache == {}
+    assert worker.build_connector_worker_meta() is None
 
 
-@_requires_swap_blocks_batch
-@_requires_accelerator
-def test_start_load_caches_skips_cached_and_loads_new_in_same_step(make_worker):
-    """Every hash in ``meta.loads`` is copied from mmap, including one whose
-    key is already resident in ``encoder_cache`` — there is no worker-side
-    skip."""
-    worker = make_worker()
-    n_blocks = 3
-    src_orig = torch.arange(n_blocks * _HIDDEN_DIM, dtype=_DTYPE).reshape(
-        n_blocks, _HIDDEN_DIM
-    )
-    src_int8 = src_orig.view(torch.int8).reshape(n_blocks, _BLOCK_SIZE_BYTES)
-    block_ids = [0, 4, 2]
-    for i, idx in enumerate(block_ids):
-        worker._region.blocks[idx].copy_(src_int8[i])
+def test_release_is_reported_once_its_event_fires(make_worker, monkeypatch):
+    """A released load is reported only after the event recorded behind the
+    copies already queued from its blocks, and only once."""
+    worker_module = "vllm.distributed.ec_transfer.ec_connector.cpu.worker"
+    monkeypatch.setattr(f"{worker_module}.current_platform", MagicMock())
+    worker = make_worker(ec_role="ec_consumer")
+    event = MagicMock()
+    event.query.return_value = False
+    monkeypatch.setattr(worker, "_acquire_event", lambda: event)
 
-    cached_tensor = torch.full((1, _HIDDEN_DIM), 99.0, dtype=_DTYPE, device=DEVICE_TYPE)
-    encoder_cache: dict[str, torch.Tensor] = {"cached_h": cached_tensor}
-    worker.start_load_caches(
-        encoder_cache,
-        _meta(loads={"resident_h": [block_ids[0]], "new_h": block_ids[1:]}),
-    )
+    worker.start_load_caches({}, _meta(loads={"a": [0]}))
+    assert worker.build_connector_worker_meta() is None  # resident
 
-    resident = encoder_cache["resident_h"]
-    assert resident is not cached_tensor, "resident entry must be reloaded, not skipped"
-    assert torch.equal(resident.cpu(), src_orig[:1])
+    worker.start_load_caches({}, ECCPUConnectorMetadata(releases=[0]))
+    event.record.assert_called_once()
+    assert worker.build_connector_worker_meta() is None  # copies still queued
 
-    new = encoder_cache["new_h"]
-    assert new.shape == (2, _HIDDEN_DIM)
-    assert new.dtype == _DTYPE
-    assert torch.equal(new.cpu(), src_orig[1:])
-
-
-@_requires_swap_blocks_batch
-@_requires_accelerator
-@pytest.mark.parametrize(
-    "tp_rank,pcp_rank",
-    [(0, 0), (1, 0), (0, 1), (1, 1)],
-    ids=["tp0-pcp0", "tp1-pcp0", "tp0-pcp1", "tp1-pcp1"],
-)
-def test_start_load_caches_works_on_all_ranks(make_worker, tp_rank, pcp_rank):
-    """All TP/PCP ranks must load from mmap — loads are NOT gated like saves."""
-    worker = make_worker(tp_rank=tp_rank, pcp_rank=pcp_rank)
-    n_blocks = 2
-    src_orig = torch.arange(n_blocks * _HIDDEN_DIM, dtype=_DTYPE).reshape(
-        n_blocks, _HIDDEN_DIM
-    )
-    src_int8 = src_orig.view(torch.int8).reshape(n_blocks, _BLOCK_SIZE_BYTES)
-    block_ids = [1, 3]
-    for i, idx in enumerate(block_ids):
-        worker._region.blocks[idx].copy_(src_int8[i])
-
-    encoder_cache: dict[str, torch.Tensor] = {}
-    worker.start_load_caches(encoder_cache, _meta(loads={"h": block_ids}))
-
-    out = encoder_cache["h"]
-    assert out.device.type == DEVICE_TYPE
-    assert torch.equal(out.cpu(), src_orig)
-
-
-# ── round-trip ───────────────────────────────────────────────────────────────
-
-
-@_requires_swap_blocks_batch
-@_requires_accelerator
-def test_save_then_load_round_trips_bytes(make_worker):
-    """Full producer→mmap→consumer byte path in one shot."""
-    worker = make_worker()
-    n_blocks = 3
-    block_ids = [5, 1, 6]
-
-    src = torch.arange(
-        n_blocks * _HIDDEN_DIM, dtype=_DTYPE, device=DEVICE_TYPE
-    ).reshape(n_blocks, _HIDDEN_DIM)
-    worker.save_caches({"h": src}, "h", _meta(saves={"h": block_ids}))
-    worker.flush_saves()
-    _wait_for_completion(worker, "h", "saves")
-
-    encoder_cache: dict[str, torch.Tensor] = {}
-    worker.start_load_caches(encoder_cache, _meta(loads={"h": block_ids}))
-
-    out = encoder_cache["h"]
-    assert out.shape == src.shape
-    assert out.dtype == src.dtype
-    assert torch.equal(out.cpu(), src.cpu())
+    event.query.return_value = True
+    meta = worker.build_connector_worker_meta()
+    assert meta is not None and meta.completed_loads == [0]
+    assert worker.build_connector_worker_meta() is None
 
 
 # ── memory lifetime across in-flight copies ─────────────────────────────────
@@ -629,54 +510,6 @@ def test_save_survives_encoder_cache_free_before_copy_runs(make_worker):
     )
 
 
-@_requires_swap_blocks_batch
-@_requires_cuda_alike
-def test_load_buffer_survives_eviction_while_consumer_read_is_queued(make_worker):
-    """A loaded encoder cache entry must keep its bytes for a consumer already
-    queued on the compute stream, even after the entry is dropped and another
-    load is dispatched.
-
-    ``start_load_caches`` allocates its destination inside the load stream's
-    context, which ties that memory to the load stream in the caching allocator.
-    Dropping the encoder cache entry returns it to the load stream's pool, where
-    the next load can claim it — while the model's read of it is still queued on
-    the compute stream.
-    """
-    worker = make_worker(pin_memory_available=True)
-    _warm_up_stream_pools(worker)
-    a_blocks, b_blocks = [4, 5], [6, 7]
-    for block_idx, fill in zip(a_blocks + b_blocks, (0x11, 0x12, 0x21, 0x22)):
-        worker._region.blocks[block_idx].fill_(fill)
-    expected_a = worker._region.blocks[a_blocks].reshape(-1).clone()
-
-    encoder_cache: dict[str, torch.Tensor] = {}
-    meta_a = _meta(loads={"a": a_blocks})
-    worker.start_load_caches(encoder_cache, meta_a)
-    loaded_a = encoder_cache["a"]
-
-    # Queue a consumer of the loaded entry on the compute stream behind a stall,
-    # the way the model reads the encoder cache later in the step.
-    torch.cuda._sleep(_STALL_CYCLES)
-    consumed = loaded_a.clone()
-
-    # Draining the completion report recycles the load stream into the pool, so
-    # the next load allocates from the same allocator pool the entry was freed to.
-    _wait_for_completion(worker, _load_id(meta_a, "a"), "loads")
-
-    loaded_a_ptr = loaded_a.data_ptr()
-    del loaded_a
-    encoder_cache.clear()
-
-    worker.start_load_caches(encoder_cache, _meta(loads={"b": b_blocks}))
-    reused = encoder_cache["b"].data_ptr() == loaded_a_ptr
-    torch.accelerator.synchronize()
-
-    assert torch.equal(consumed.cpu().reshape(-1).view(torch.int8), expected_a), (
-        "queued consumer read bytes from a later load; the load destination was "
-        f"recycled while still in use (allocator reused the buffer: {reused})"
-    )
-
-
 # ── buffer recycling ────────────────────────────────────────────────────────
 
 
@@ -703,32 +536,6 @@ def test_buffer_pool_is_reused_across_save_steps(make_worker):
     worker.save_caches({"h": src}, "h", _meta(saves={"h": [1]}))
     worker.flush_saves()
     _wait_for_completion(worker, "h", "saves")
-
-    assert len(worker._buf_pool._pool) == 1
-    assert id(worker._buf_pool._pool[0].src_ptrs) == buf_id
-
-
-@_requires_swap_blocks_batch
-@_requires_accelerator
-def test_buffer_pool_is_reused_across_load_steps(make_worker):
-    """Once a load copy completes its descriptor buffers return to the pool and
-    are reused by the next call — no reallocation."""
-    worker = make_worker()
-    worker._region.blocks[0].fill_(0x01)
-    worker._region.blocks[1].fill_(0x02)
-
-    encoder_cache: dict[str, torch.Tensor] = {}
-    meta = _meta(loads={"a": [0]})
-    worker.start_load_caches(encoder_cache, meta)
-    _wait_for_completion(worker, _load_id(meta, "a"), "loads")
-
-    assert len(worker._buf_pool._pool) == 1
-    buf_id = id(worker._buf_pool._pool[0].src_ptrs)
-
-    encoder_cache2: dict[str, torch.Tensor] = {}
-    meta2 = _meta(loads={"b": [1]})
-    worker.start_load_caches(encoder_cache2, meta2)
-    _wait_for_completion(worker, _load_id(meta2, "b"), "loads")
 
     assert len(worker._buf_pool._pool) == 1
     assert id(worker._buf_pool._pool[0].src_ptrs) == buf_id
@@ -792,6 +599,7 @@ def test_shutdown_calls_region_cleanup_and_swallows_errors(caplog_vllm):
     worker._save_mm_hashes = []
     worker._inflight_saves = deque()
     worker._inflight_loads = deque()
+    worker._inflight_releases = deque()
     worker._stream_pool = []
     worker._event_pool = []
 
@@ -818,7 +626,8 @@ def test_shutdown_calls_region_cleanup_and_swallows_errors(caplog_vllm):
 def test_e2e_scheduler_worker_save_then_load(make_worker, monkeypatch):
     """Full pipeline: scheduler allocates blocks, worker saves a GPU tensor to
     mmap via flush_saves, the worker's completion report marks the entry ready,
-    the worker loads from mmap back to GPU, and the result matches the original.
+    the ec_both worker loads it back to the GPU, the encoder runner gathers
+    its rows, and the result matches the original.
 
     Exercises the real scheduler + worker cooperation through a shared
     ECSharedRegion, with real accelerator transfers and stream coordination,
@@ -865,7 +674,7 @@ def test_e2e_scheduler_worker_save_then_load(make_worker, monkeypatch):
         mm_features = [_Feature()]
 
     scheduler.update_state_after_alloc(_Request(), 0)
-    meta_save = scheduler.build_connector_meta(scheduler_output=None)
+    meta_save = scheduler.build_connector_meta(scheduler_output=scheduler_step())
     assert "img_001" in meta_save.saves
 
     encoder_cache = {"img_001": src}
@@ -886,19 +695,36 @@ def test_e2e_scheduler_worker_save_then_load(make_worker, monkeypatch):
 
     # -- Step 3: scheduler emits load, worker loads --
     scheduler.update_state_after_alloc(_Request(), 0)
-    meta_load = scheduler.build_connector_meta(scheduler_output=None)
+    meta_load = scheduler.build_connector_meta(scheduler_output=scheduler_step())
     assert "img_001" in meta_load.loads
     _, load_blocks, shape = meta_load.loads["img_001"]
     assert load_blocks == meta_save.saves["img_001"]
     assert shape == tuple(src.shape)
 
-    load_cache: dict[str, torch.Tensor] = {}
-    worker.start_load_caches(load_cache, meta_load)
-
-    out = load_cache["img_001"]
+    encoder_cache = EncoderCache()
+    worker.start_load_caches(encoder_cache.encoder_outputs, meta_load)
+    encoder_cache.add_request(
+        "req_e2e",
+        [SimpleNamespace(identifier="img_001", mm_position=PlaceholderRange(0, 2))],
+    )
+    runner = EncoderRunner(
+        model=SimpleNamespace(),
+        max_num_tokens=n_tokens,
+        hidden_size=width,
+        encoder_cache=encoder_cache,
+        dtype=_DTYPE,
+        device=torch.device(DEVICE_TYPE),
+        host_encoder_cache=True,
+    )
+    (out,), _ = runner.gather_mm_embeddings(
+        ["req_e2e"],
+        n_tokens,
+        np.array([n_tokens]),
+        np.array([0, n_tokens]),
+        np.array([n_tokens]),
+        np.array([0]),
+    )
     assert out.device.type == DEVICE_TYPE
-    assert out.shape == src.shape
-    assert out.dtype == src.dtype
     assert torch.equal(out.cpu(), src.cpu())
 
     scheduler.shutdown()

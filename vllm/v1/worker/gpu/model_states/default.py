@@ -12,7 +12,10 @@ from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
 from vllm.v1.worker.gpu.input_batch import InputBatch
-from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+from vllm.v1.worker.gpu.mm.encoder_cache import (
+    EncoderCache,
+    uses_host_encoder_cache,
+)
 from vllm.v1.worker.gpu.mm.encoder_runner import EncoderRunner
 from vllm.v1.worker.gpu.mm.rope import get_rope_state
 from vllm.v1.worker.gpu.model_states.interface import ModelState
@@ -55,6 +58,7 @@ class DefaultModelState(ModelState):
                 encoder_cache=encoder_cache,
                 dtype=self.dtype,
                 device=self.device,
+                host_encoder_cache=uses_host_encoder_cache(vllm_config),
             )
 
         self.rope_state = get_rope_state(

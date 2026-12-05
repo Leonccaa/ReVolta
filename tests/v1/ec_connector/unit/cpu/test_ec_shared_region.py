@@ -6,7 +6,9 @@ import contextlib
 import ctypes
 import errno
 import mmap
+import multiprocessing
 import os
+import time
 import uuid
 from unittest.mock import MagicMock, patch
 
@@ -17,6 +19,7 @@ from vllm.config import ParallelConfig
 from vllm.distributed.ec_transfer.ec_connector.cpu import common
 from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
     ECSharedRegion,
+    _reap_orphaned_regions,
     _wait_for_file_size,
 )
 
@@ -396,3 +399,89 @@ def test_pin_memory_noop_without_cuda(region):
 def test_cleanup_is_idempotent(region):
     region.cleanup()
     region.cleanup()  # fixture calls a third time — must not raise
+
+
+# ── orphan reaping ───────────────────────────────────────────────────────────
+
+
+def _hold_region(engine_id: str, ready, current: bool) -> None:
+    """Map a region and hold it, without cleanup, until killed. Without
+    `current`, map it as releases before orphan reaping did."""
+    if current:
+        ECSharedRegion(engine_id=engine_id, num_blocks=4, block_size_bytes=64)
+    else:
+        fd = os.open(f"/dev/shm/vllm_ec_{engine_id}.mmap", os.O_CREAT | os.O_RDWR)
+        os.ftruncate(fd, 256)
+        mmap.mmap(fd, 256, flags=mmap.MAP_SHARED)
+    ready.set()
+    while True:
+        time.sleep(1)
+
+
+@pytest.mark.parametrize("current", [True, False], ids=["current", "older"])
+def test_only_regions_no_process_holds_are_reaped(current):
+    """A region a live process maps, from this release or an older one that
+    takes no lock, survives another engine's start; once SIGKILL skips its
+    cleanup, the next start removes it."""
+    engine_id = str(uuid.uuid4())
+    path = f"/dev/shm/vllm_ec_{engine_id}.mmap"
+    ctx = multiprocessing.get_context("fork")
+    ready = ctx.Event()
+    proc = ctx.Process(target=_hold_region, args=(engine_id, ready, current))
+    proc.start()
+    try:
+        assert ready.wait(30)
+        with _region():
+            assert os.path.exists(path)
+    finally:
+        proc.kill()
+        proc.join(10)
+    assert os.path.exists(path), "SIGKILL skips cleanup, so the file remains"
+    with _region():
+        assert not os.path.exists(path)
+
+
+def _scan(path: str, leased, scanned, hold: bool) -> None:
+    """Scan /dev/shm; with `hold`, keep the lease on `path` until the other
+    scanner has opened the file too."""
+    unlink = os.unlink
+
+    def held_unlink(target):
+        if target == path:
+            leased.set()
+            scanned.wait(30)
+        unlink(target)
+
+    if hold:
+        os.unlink = held_unlink  # type: ignore[assignment]
+    else:
+        leased.wait(30)
+    _reap_orphaned_regions()
+    if not hold:
+        scanned.set()
+
+
+def test_parallel_scans_of_one_orphan_do_not_signal_each_other():
+    """Engines starting together scan the same leftover file. A scanner's
+    lease must not be broken by another scanner opening that file: the
+    break raises SIGIO, which kills the starting worker."""
+    path = f"/dev/shm/vllm_ec_{uuid.uuid4()}.mmap"
+    os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))
+    ctx = multiprocessing.get_context("fork")
+    leased, scanned = ctx.Event(), ctx.Event()
+    procs = [
+        ctx.Process(target=_scan, args=(path, leased, scanned, hold))
+        for hold in (True, False)
+    ]
+    try:
+        for proc in procs:
+            proc.start()
+        for proc in procs:
+            proc.join(60)
+        assert [proc.exitcode for proc in procs] == [0, 0]
+        assert not os.path.exists(path)
+    finally:
+        for proc in procs:
+            proc.kill()
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)

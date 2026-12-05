@@ -15,6 +15,11 @@ requires_sm70 = pytest.mark.skipif(
 )
 
 
+@pytest.mark.skipif(
+    torch.cuda.is_available(),
+    reason="drives the dispatch with CPU tensors; on a CUDA host the custom "
+    "operators register for CUDA only",
+)
 @pytest.mark.parametrize("int8", [False, True])
 def test_shared_key_dispatch_keeps_single_request_shape(monkeypatch, int8):
     calls = []

@@ -122,6 +122,11 @@ def test_no_ipc_without_mesh_or_full_decode_graph(monkeypatch, seam, case):
     seam.native.assert_not_called()
 
 
+@pytest.mark.skipif(
+    torch.cuda.is_available(),
+    reason="drives the dispatch with CPU tensors; on a CUDA host the custom "
+    "operators register for CUDA only",
+)
 @pytest.mark.parametrize("enabled", [False, True])
 def test_mrv2_mtp_decoder_load_and_dispatch(monkeypatch, seam, enabled):
     """Use the normal checkpoint hook and the decoder's actual partial producer."""
@@ -244,6 +249,11 @@ def test_native_pack_indices_and_padding():
         )
 
 
+@pytest.mark.skipif(
+    torch.cuda.is_available(),
+    reason="drives the dispatch with CPU tensors; on a CUDA host the custom "
+    "operators register for CUDA only",
+)
 def test_attention_partial_dispatch_and_dynamic_compile(monkeypatch, seam):
     model._prepare_sm70_hcx(seam.config, [seam.layer])
     assert seam.config.kernel_config.sm70_hcx_active
@@ -404,6 +414,11 @@ def test_top1x_switch_does_not_change_compile_hash():
     assert KernelConfig().compute_hash() == KernelConfig(sm70_top1x=True).compute_hash()
 
 
+@pytest.mark.skipif(
+    torch.cuda.is_available(),
+    reason="drives the dispatch with CPU tensors; on a CUDA host the custom "
+    "operators register for CUDA only",
+)
 def test_dual_moe_partials_reach_hc_or_are_summed(monkeypatch, seam):
     routed = torch.randn(3, 2560, dtype=torch.float16)
     shared = torch.randn(3, 2560, dtype=torch.float16)

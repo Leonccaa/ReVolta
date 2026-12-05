@@ -349,7 +349,7 @@ Every variable below is read once per process (deployment scope). Columns: type 
 
 ### Values applied by the ReVolta profile
 
-The ReVolta profile (`vllm/revolta_profile.py`) sets these on SM70 + TP4 + FP16 + QSA models when they are unset; explicit values win. The profile column shows the value it applies (AWQ-only and NVFP4-only entries apply to that checkpoint family only).
+The ReVolta profiles (`vllm/revolta_profiles/`) set these on SM70 + TP4 + FP16 + QSA models when they are unset; explicit values win. The profile column shows the value it applies (AWQ-only and NVFP4-only entries apply to that checkpoint family only).
 
 | Name | Type | Default | Profile | Range | Category | Since | Effect and trade-off |
 |---|---|---|---|---|---|---|---|

@@ -505,26 +505,28 @@ def _apply_default_mm_limits(
     server it encodes for, so it accepts the same requests.
     """
     from vllm.platforms import current_platform
+    from vllm.revolta_profiles import get_revolta_model_profile
 
     if not (
         (current_platform.is_cuda() or cpu_encoder_only)
         and model_config is not None
         and model_config.multimodal_config is not None
-        and {
-            "Qwen4ExpForConditionalGeneration",
-            "Qwen4MoeForConditionalGeneration",
-            "HYV4FlashVLForConditionalGeneration",
-        }.intersection(model_config.architectures or ())
     ):
+        return
+    model_profile = get_revolta_model_profile(model_config)
+    counts = model_profile.mm_limits_default() if model_profile else None
+    if counts is None:
         return
     from .multimodal import ImageDummyOptions, VideoDummyOptions
 
     limit_per_prompt = model_config.multimodal_config.limit_per_prompt
     for modality, options in (
-        ("image", ImageDummyOptions(count=16, width=None, height=None)),
+        ("image", ImageDummyOptions(count=counts["image"], width=None, height=None)),
         (
             "video",
-            VideoDummyOptions(count=1, num_frames=None, width=None, height=None),
+            VideoDummyOptions(
+                count=counts["video"], num_frames=None, width=None, height=None
+            ),
         ),
     ):
         source = "operator"
@@ -1365,8 +1367,9 @@ class VllmConfig:
     revolta_hybrid_serving: InitVar[bool] = False
     """Resolve serving-only ReVolta defaults for this EngineArgs invocation."""
 
-    revolta_hy4_serving: InitVar[bool] = False
-    """Hy4 serving under the ReVolta profile; selects the allocator default."""
+    revolta_profile_serving: InitVar[bool] = False
+    """API serving of a model with a vllm.revolta_profiles class, under the
+    ReVolta profile; selects the allocator default."""
 
     def compute_hash(self) -> str:
         """
@@ -2045,7 +2048,9 @@ class VllmConfig:
             return False
 
     def __post_init__(
-        self, revolta_hybrid_serving: bool = False, revolta_hy4_serving: bool = False
+        self,
+        revolta_hybrid_serving: bool = False,
+        revolta_profile_serving: bool = False,
     ):
         """Verify configs are valid & consistent with each other."""
 
@@ -2061,55 +2066,49 @@ class VllmConfig:
         from vllm.revolta_profile import (
             InterconnectMode,
             all_visible_devices_sm70,
-            apply_awq_mtp_wide_verify_defaults,
+            apply_kernel_defaults,
             apply_revolta_allocator_default,
             apply_revolta_int8_qsa_profile,
             apply_revolta_kernel_profile,
             apply_revolta_nvlink_kernel_profile,
-            apply_revolta_profile,
-            apply_revolta_qwen4_35b_spec_kernel_profile,
             apply_revolta_skinny_moe_profile,
-            frontend_interconnect_mode,
             has_nvfp4_weights,
-            has_qwen4_35b_spec_profile,
-            is_hy4_flash,
-            is_nvlink_auto_profile,
             local_tp4_device_ids,
+        )
+        from vllm.revolta_profiles import (
+            RevoltaModelProfile,
+            get_revolta_model_profile,
+            revolta_profile_context,
         )
 
         # Apply engine defaults before overlap, hybrid-PLE and compilation.
         # Derived draft configs inherit the target's process-wide defaults.
-        allow_shared_expert_overlap = not (
-            self.parallel_config.enable_expert_parallel
-            or self.parallel_config.enable_dbo
-        )
         revolta_profile_enabled = False
         qwen_qsa_profile = False
         interconnect_mode: InterconnectMode = "pex_p2p"
+        # Unregistered models are never admitted and take the no-op hooks.
+        model_profile = (
+            get_revolta_model_profile(self.model_config) or RevoltaModelProfile
+        )
         if not self.is_speculative_draft:
-            device_ids = local_tp4_device_ids(self.parallel_config)
-            interconnect_mode = frontend_interconnect_mode(
-                disable_custom_all_reduce=self.parallel_config.disable_custom_all_reduce,
-                device_ids=device_ids,
-            )
-            revolta_profile_enabled = apply_revolta_profile(
+            ctx = revolta_profile_context(
                 self.model_config,
                 self.parallel_config.tensor_parallel_size,
-                is_sm70=all_visible_devices_sm70(),
-                interconnect_mode=interconnect_mode,
-                speculative_method=getattr(self.speculative_config, "method", None),
-                allow_shared_expert_overlap=allow_shared_expert_overlap,
-                hybrid_serving=revolta_hybrid_serving or revolta_hy4_serving,
+                disable_custom_all_reduce=self.parallel_config.disable_custom_all_reduce,
+                serving=revolta_hybrid_serving or revolta_profile_serving,
+                device_ids=local_tp4_device_ids(self.parallel_config),
             )
-            qwen_qsa_profile = revolta_profile_enabled and not is_hy4_flash(
-                self.model_config
-            )
+            interconnect_mode = ctx.interconnect_mode
+            if ctx.admitted:
+                revolta_profile_enabled = True
+                model_profile.refine_config(self, ctx)
+                qwen_qsa_profile = model_profile.QWEN_QSA_POLICY
             apply_revolta_kernel_profile(self.kernel_config, enabled=qwen_qsa_profile)
         nvlink_profile = (
             qwen_qsa_profile
             and self.speculative_config is not None
             and self.speculative_config.method in ("mtp", "dflash")
-            and is_nvlink_auto_profile(self.model_config, interconnect_mode)
+            and model_profile.nvlink_auto_profile(self.model_config, interconnect_mode)
         )
         hc_sp_explicit = self.parallel_config.enable_hc_sp is not None
         if not hc_sp_explicit:
@@ -2158,16 +2157,10 @@ class VllmConfig:
             self.cache_config.cache_dtype = "auto"
             self.cache_config.cache_dtype_from_checkpoint = False
 
-        if (
-            revolta_profile_enabled
-            and is_hy4_flash(self.model_config)
-            and self.cache_config.cache_dtype == "auto"
-        ):
-            logger.info_once(
-                "Hy4-flash defaults to int8_ds_mla KV cache under the ReVolta "
-                "SM70 profile. Pass --kv-cache-dtype float16 for FP16 KV."
-            )
-            self.cache_config.cache_dtype = "int8_ds_mla"
+        if revolta_profile_enabled:
+            kv_cache_dtype = model_profile.kv_cache_dtype_default(self)
+            if kv_cache_dtype is not None:
+                self.cache_config.cache_dtype = kv_cache_dtype
 
         from vllm.models.qwen4_exp.common.kv_policy import (
             resolve_qsa_auto_cache_dtype,
@@ -2181,28 +2174,9 @@ class VllmConfig:
                 "activations and recurrent states retain their precision.",
                 self.cache_config.cache_dtype,
             )
-        if qwen_qsa_profile:
+        if revolta_profile_enabled:
             # The graph reserve depends on the resolved KV dtype and draft schedule.
-            apply_revolta_profile(
-                self.model_config,
-                self.parallel_config.tensor_parallel_size,
-                is_sm70=True,
-                interconnect_mode=interconnect_mode,
-                speculative_method=getattr(self.speculative_config, "method", None),
-                allow_shared_expert_overlap=allow_shared_expert_overlap,
-                kv_cache_dtype=self.cache_config.cache_dtype,
-                num_speculative_tokens_per_batch_size=getattr(
-                    self.speculative_config,
-                    "num_speculative_tokens_per_batch_size",
-                    None,
-                ),
-                num_speculative_tokens=getattr(
-                    self.speculative_config, "num_speculative_tokens", None
-                ),
-                mixed_prefill_step_latency_ms=(
-                    self.scheduler_config.mixed_prefill_step_latency_ms
-                ),
-            )
+            model_profile.refine_resolved_config(self, ctx)
 
         # Encoder-only instances have no KV groups. Disable prefix caching
         # before model hooks derive the Mamba cache configuration from it.
@@ -2473,10 +2447,16 @@ class VllmConfig:
                 self, enabled=qwen_qsa_profile
             )
             config_values["sm70_skinny_moe"] = apply_revolta_skinny_moe_profile(
-                self, enabled=qwen_qsa_profile
+                self,
+                enabled=qwen_qsa_profile,
+                skinny_moe=qwen_qsa_profile and model_profile.skinny_moe_default(self),
             )
-            if qwen_qsa_profile and has_qwen4_35b_spec_profile(self):
-                config_values.update(apply_revolta_qwen4_35b_spec_kernel_profile(self))
+            if qwen_qsa_profile and (
+                kernel_defaults := model_profile.kernel_config_defaults(self)
+            ):
+                config_values.update(
+                    apply_kernel_defaults(self.kernel_config, kernel_defaults)
+                )
         if nvlink_profile:
             config_values.update(apply_revolta_nvlink_kernel_profile(self))
             config_values["enable_hc_sp"] = {
@@ -3639,12 +3619,12 @@ class VllmConfig:
         # Resolve kv_offloading-derived connector name into kv_transfer_config
         # before the HMA check below, which inspects the connector class.
         self._post_init_kv_transfer_config()
-        wide_verify = qwen_qsa_profile and apply_awq_mtp_wide_verify_defaults(
+        wide_verify = qwen_qsa_profile and model_profile.apply_late_defaults(
             self, _participating_cuda_device_ids(self)
         )
         if self.kernel_config.sm70_gdn_input_v154 is None:
             self.kernel_config.sm70_gdn_input_v154 = wide_verify
-        if (revolta_hybrid_serving or revolta_hy4_serving) and (
+        if (revolta_hybrid_serving or revolta_profile_serving) and (
             self.kv_transfer_config is None
             or self.kv_transfer_config.kv_connector is None
             or self._connector_supports_vmm_safe_transfers()

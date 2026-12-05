@@ -67,6 +67,9 @@ _SHARED_UP_SUFFIX = ".mlp.shared_expert.gate_up_proj"
 _SHARED_BATCH_ANY_VERIFY_SHAPES = ((256, 2048),)
 _OUTPUT_SUFFIXES = (_GDN_OUT_SUFFIX, _QSA_OUT_SUFFIX)
 _QWEN4_QSA_INPUT_SHAPES = ((2560, 2048), (640, 2048))
+# TP2: 8 query heads (+gate) and one KV head per rank; the index projection
+# is the same 640 rows.
+_QWEN4_QSA_INPUT_SHAPES_TP2 = ((4608, 2048), (640, 2048))
 # Per role: FP16 weight data_ptr -> (QPN8 codes, K=128 row-group scales).
 # Filled only by prepare_qwen4_sm70_qpn8_inputs(); the FP16 weights and their
 # packed copies stay. The QSA entry holds the merged qkv + index projection.
@@ -1207,7 +1210,7 @@ def enable_qwen38_sm70_fp16_gemv(
         and vllm_config.kernel_config.sm70_qsa_input_batch
         and batch_allowed
         and envs.VLLM_SM70_QWEN38_DUAL_COMPILE
-        and vllm_config.parallel_config.tensor_parallel_size == 4
+        and vllm_config.parallel_config.tensor_parallel_size in (2, 4)
         and vllm_config.speculative_config is not None
         and not torch.backends.cuda.matmul.allow_fp16_accumulation
         and not torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
@@ -1224,8 +1227,9 @@ def enable_qwen38_sm70_fp16_gemv(
             ):
                 continue
             shapes = (qkv.weight.shape, index.weight.shape)
-            if shapes == _QWEN4_QSA_INPUT_SHAPES or (
-                shapes == ((3584, 2560), (640, 2560))
+            if shapes in (_QWEN4_QSA_INPUT_SHAPES, _QWEN4_QSA_INPUT_SHAPES_TP2) or (
+                vllm_config.parallel_config.tensor_parallel_size == 4
+                and shapes == ((3584, 2560), (640, 2560))
                 and vllm_config.model_config.quantization == "modelopt_fp4"
                 and vllm_config.speculative_config.use_qwen4_exp_mtp()
             ):

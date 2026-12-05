@@ -493,7 +493,8 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             envs.VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH
             and not envs.VLLM_BATCH_INVARIANT
             and (self.hc_count, self.hidden_size) == (4, 2048)
-            and vllm_config.parallel_config.tensor_parallel_size == 4
+            # The fused norms are replicated per rank: TP2 and TP4 match.
+            and vllm_config.parallel_config.tensor_parallel_size in (2, 4)
             and model_config.dtype == torch.float16
             and current_platform.is_device_capability(70)
         )

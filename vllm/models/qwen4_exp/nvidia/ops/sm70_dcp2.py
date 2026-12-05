@@ -124,13 +124,16 @@ class Sm70Dcp2Runtime:
             self.rank,
         )
 
-    def close(self) -> None:
+    def unmap_peers(self) -> None:
+        with torch.accelerator.device_index(self.device.index):
+            ops.sm70_ring_close_mem_handle(self.pointers[1 - self.rank])
+
+    def free_own(self) -> None:
         from vllm.distributed.device_communicators.custom_all_reduce import (
             CustomAllreduce,
         )
 
         with torch.accelerator.device_index(self.device.index):
-            ops.sm70_ring_close_mem_handle(self.pointers[1 - self.rank])
             CustomAllreduce.free_shared_buffer(self.pointers, rank=self.rank)
 
 

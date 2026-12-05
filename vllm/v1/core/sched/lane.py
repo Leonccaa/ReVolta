@@ -14,6 +14,11 @@ has reported the job, the request is promoted back to ``WAITING``:
 
 An aborted request keeps its blocks until every rank has reported its job.
 Requests waiting for the lane are not in ``running`` and are never preempted.
+
+With host KV, admission lends the job DONATED history IDs of the shared hot
+region (``HistoryBlockPool.lend_lane``) as its hot slots, before the
+request's blocks are allocated; they go back once every rank has reported
+the job, whether it finished, failed or was aborted.
 """
 
 from __future__ import annotations
@@ -30,7 +35,9 @@ from vllm.v1.lane.jobs import LaneJob, LaneReport, plan_chunks
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.v1.core.history_block_pool import HistoryBlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+    from vllm.v1.core.long_context_kv import LongContextGeometry
     from vllm.v1.kv_cache_interface import KVCacheGroupSpec
     from vllm.v1.outputs import ModelRunnerOutput
     from vllm.v1.request import Request
@@ -109,6 +116,8 @@ class PrefillLaneScheduler:
         mamba_align: bool,
         mamba_state_block_size: int,
         use_eagle: bool,
+        host_pool: HistoryBlockPool | None = None,
+        host_geometry: LongContextGeometry | None = None,
     ) -> None:
         self.config = vllm_config.prefill_lane_config
         assert self.config.min_prompt_tokens is not None
@@ -118,6 +127,10 @@ class PrefillLaneScheduler:
         self.mamba_align = mamba_align
         self.mamba_state_block_size = mamba_state_block_size
         self.use_eagle = use_eagle
+        # Host KV with the shared hot region: jobs borrow their hot slots.
+        self.host_pool = host_pool
+        self.host_geometry = host_geometry
+        self._hot_ids: list[int] = []
         self.jobs: dict[int, _LaneJobState] = {}
         self.job_of_request: dict[str, int] = {}
         self.stats = LaneStats()
@@ -180,7 +193,36 @@ class PrefillLaneScheduler:
             is None
         ):
             return None
+        if self.host_pool is not None:
+            num_blocks = self._hot_blocks(end)
+            if num_blocks is None:
+                return None
+            self._hot_ids = self.host_pool.lend_lane(self._next_job_id, num_blocks)
         return end
+
+    def _hot_blocks(self, end: int) -> int | None:
+        """Shared-region IDs to lend a job ending at ``end``: enough for all
+        its local groups when the region above the floor has them, else what
+        it has; None when that cannot hold one row's working set."""
+        from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
+
+        pool, geo = self.host_pool, self.host_geometry
+        assert pool is not None and geo is not None
+        k = pool.slots_per_block
+        groups = history_groups(
+            end, geo.dcp_world_size, geo.dcp_interleave, geo.hot_group_tokens
+        )
+        num_blocks = min(pool.num_donated() - pool.floor_blocks(), -(-groups // k))
+        if num_blocks * k < min(groups, geo.hot_row_groups + geo.hot_tail_groups):
+            return None
+        return num_blocks
+
+    def withdraw(self) -> None:
+        """The request ``admit`` accepted could not be allocated: return the
+        IDs it lent."""
+        if self.host_pool is not None:
+            self.host_pool.return_lane(self._next_job_id)
+            self._hot_ids = []
 
     def issue(
         self, request: Request, block_ids: tuple[list[int], ...], end: int
@@ -190,7 +232,13 @@ class PrefillLaneScheduler:
         new_req = NewRequestData.from_request(
             request, block_ids, request._all_token_ids
         )
-        job = LaneJob(job_id=self._next_job_id, new_req=new_req, end=end)
+        job = LaneJob(
+            job_id=self._next_job_id,
+            new_req=new_req,
+            end=end,
+            host_hot_ids=self._hot_ids,
+        )
+        self._hot_ids = []
         self._next_job_id += 1
         self.jobs[job.job_id] = _LaneJobState(
             job=job,
@@ -247,6 +295,9 @@ class PrefillLaneScheduler:
             state = self.jobs[job_id]
             state.failed = job_id in report.failed
             state.settled_at = now
+            if self.host_pool is not None:
+                # Every rank's lane is done with the job's hot slots.
+                self.host_pool.return_lane(job_id)
             self._log_settled(state)
             if state.aborted:
                 del self.jobs[job_id]

@@ -502,6 +502,8 @@ class Worker(WorkerBase):
             self.model_runner: GPUModelRunner = GPUModelRunnerV2(  # type: ignore
                 self.vllm_config, self.device
             )
+            # Lane jobs are queued at the runner's step head.
+            cast(Any, self.model_runner).submit_lane_jobs = self._submit_lane_jobs
         else:
             from vllm.v1.worker.gpu_model_runner import (
                 GPUModelRunner as GPUModelRunnerV1,
@@ -1326,8 +1328,6 @@ class Worker(WorkerBase):
         if self._prefill_lane is not None:
             # The lane picks the SM tier of its next chunk from this.
             self._prefill_lane.main_load = len(scheduler_output.num_scheduled_tokens)
-        if scheduler_output.lane_jobs:
-            self._submit_lane_jobs(scheduler_output.lane_jobs)
         # ensure any previous non-blocking PP sends are complete
         if self._pp_send_work:
             for handle in self._pp_send_work:

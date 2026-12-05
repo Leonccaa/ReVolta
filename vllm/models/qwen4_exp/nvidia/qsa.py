@@ -74,7 +74,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     get_kv_quant_mode,
 )
-from vllm.v1.lane.scope import in_lane, scoped_buffer
+from vllm.v1.lane.scope import in_lane, scoped_buffer, scoped_get
 
 from ..common.qsa_cache import (
     QSAForwardMetadata,
@@ -1753,7 +1753,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         main_metadata = cast(FlashAttentionMetadata, metadata[self.layer_name])
         # Long-context mode: main K/V in the host history store, by history
         # block ID (no GPU tensor is bound then).
-        host = getattr(self, "host_history", None)
+        host = scoped_get(self, "host_history")
         if host is None and self.kv_cache.numel() == 0:
             raise RuntimeError("QSA main K/V cache is not bound")
 
@@ -1896,7 +1896,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
     def _write_main_kv(
         self, key: torch.Tensor, value: torch.Tensor, slot_mapping: torch.Tensor
     ) -> None:
-        host = self.host_history
+        host = scoped_get(self, "host_history")
         if host is not None:
             host.write(
                 key,

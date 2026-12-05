@@ -360,6 +360,10 @@ class LongContextCapacityPlan:
     """value arbitration value arbitration with the shared region: every worker
     allocates
     the layer-0 shadow records, billed per history ID."""
+    lane_view: bool = False
+    """The prefill lane's host-history view (``HostHistoryRunnerView``) is
+    allocated beside the main store: ``lane_view_bytes`` is billed per
+    history ID and in ``hot_pool_bytes``. Only with the shared region."""
     hot_pool_min_groups: int = 0
     """Guaranteed slot floor. The static static host allocation pool may exceed this
     floor; shared hot region
@@ -400,6 +404,7 @@ class LongContextCapacityPlan:
                 if self.value_shadow
                 else 0
             )
+            + (lane_view_bytes(geo, self.max_num_seqs)[0] if self.lane_view else 0)
         )
 
     @property
@@ -719,12 +724,14 @@ def plan_long_context_capacity(
     max_num_seqs: int,
     *,
     main_kv_on_gpu: bool | None = None,
+    lane_view: bool = False,
 ) -> LongContextCapacityPlan:
     """Split one worker's KV budget and the configured pools into domains.
 
     ``main_kv_on_gpu`` keeps the main K/V pages in the GPU history segment
     (see ``LongContextCapacityPlan.main_kv_on_gpu``); None follows
-    ``settings.main_kv_placement``."""
+    ``settings.main_kv_placement``. ``lane_view`` bills the prefill lane's
+    host-history view (shared region only)."""
     if main_kv_on_gpu is None:
         main_kv_on_gpu = settings.main_kv_placement == "gpu"
     hot_pool_unused = main_kv_on_gpu and geometry.hot_selection_width is not None
@@ -859,7 +866,9 @@ def plan_long_context_capacity(
         hot_pool_min_groups=floor,
     )
     if not main_kv_on_gpu and _shared_region_enabled(geometry):
-        return _shared_region_plan(plan, auto, settings.value_arbitration)
+        return _shared_region_plan(
+            plan, auto, settings.value_arbitration, lane_view=lane_view
+        )
     if auto and not main_kv_on_gpu:
         return replace(plan, gpu_history_blocks=history_blocks)
     # GPU placement retains the existing physical history allocation. Its
@@ -892,6 +901,12 @@ def _shared_region_enabled(geometry: LongContextGeometry) -> bool:
 def shared_region_fixed_bytes(geometry: LongContextGeometry, max_num_seqs: int) -> int:
     """Fixed device bytes of the shared region: everything of the static
     store that is neither slot payload nor per-slot metadata."""
+    return sum(_shared_region_fixed_parts(geometry, max_num_seqs).values())
+
+
+def _shared_region_fixed_parts(
+    geometry: LongContextGeometry, max_num_seqs: int
+) -> dict[str, int]:
     from vllm.models.qwen4_exp.nvidia.host_kv.budget import (
         SHARED_PER_SLOT,
         history_fixed_memory_bytes,
@@ -912,11 +927,43 @@ def shared_region_fixed_bytes(geometry: LongContextGeometry, max_num_seqs: int) 
         page_layout=geometry.hot_page_layout,
         group_tokens=geometry.hot_group_tokens,
     )
-    return sum(size for name, size in parts.items() if name not in SHARED_PER_SLOT)
+    return {name: size for name, size in parts.items() if name not in SHARED_PER_SLOT}
+
+
+def lane_view_bytes(
+    geometry: LongContextGeometry, max_num_seqs: int
+) -> tuple[int, int]:
+    """Device bytes of the prefill lane's host-history view with the shared
+    region, per history ID and fixed.
+
+    The view (``HostHistoryRunnerView``) has its own hot map, wanted map,
+    per-slot LRU arrays and per-call scratch, sized like the main store's;
+    host pages, readiness, hot payload, the identity hot table and the
+    staging slot indices are the main store's.
+    """
+    # DCP1 deduplication changes the per-ID capacity formula here as well.
+    from vllm.models.qwen4_exp.nvidia.host_kv.budget import history_metadata_bytes
+
+    meta = history_metadata_bytes(
+        geometry.local_block_tokens, geometry.hot_layers, geometry.hot_group_tokens
+    )
+    # Per slot: the shared-region metadata without the shared hot table.
+    per_block = (
+        meta["group_to_slot"]
+        + meta["wanted"]
+        + geometry.shared_slots_per_block * geometry.shared_slot_metadata_bytes(0)
+    )
+    fixed = _shared_region_fixed_parts(geometry, max_num_seqs)
+    fixed.pop("staging_slots")
+    return per_block, sum(fixed.values())
 
 
 def _shared_region_plan(
-    plan: LongContextCapacityPlan, auto: bool, value_arbitration: bool = False
+    plan: LongContextCapacityPlan,
+    auto: bool,
+    value_arbitration: bool = False,
+    *,
+    lane_view: bool = False,
 ) -> LongContextCapacityPlan:
     """Give the whole remaining budget to history IDs; the hot region is the
     DONATED part of their index pages, above a guaranteed floor (slots).
@@ -929,9 +976,11 @@ def _shared_region_plan(
     plan = replace(
         plan,
         hot_slots_per_block=k,
-        hot_pool_bytes=shared_region_fixed_bytes(geo, plan.max_num_seqs),
+        hot_pool_bytes=shared_region_fixed_bytes(geo, plan.max_num_seqs)
+        + (lane_view_bytes(geo, plan.max_num_seqs)[1] if lane_view else 0),
         hot_pool_min_groups=0 if auto else plan.hot_pool_min_groups,
         value_shadow=value_arbitration,
+        lane_view=lane_view,
     )
     blocks = plan.gpu_history_budget_blocks
     return replace(plan, gpu_history_blocks=blocks, hot_pool_groups=blocks * k)

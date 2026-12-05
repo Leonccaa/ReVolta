@@ -440,352 +440,98 @@ def _unregister_host(host: torch.Tensor) -> None:
     torch.cuda.cudart().cudaHostUnregister(host.data_ptr())
 
 
-class HostHistoryStore:
-    """One worker's host pages and per-layer hot pools for the main K/V."""
+class _RunnerState:
+    """One runner's hot-pool map and LRU, step plan, write plan and scratch.
 
-    def __init__(
-        self,
-        shape: HostHistoryShape,
-        layer_names: list[str],
-        *,
-        device: torch.device | str,
-        debug: bool = False,
-        region_layout: HostRegionLayout | None = None,
-        rank: int = 0,
-        value_shadow: bool = False,
-        store_metrics: bool = False,
-        hot_views: Sequence[torch.Tensor] | None = None,
-    ) -> None:
-        shape.validate()
-        if (hot_views is None) != (shape.slots_per_block == 0):
-            raise ValueError("Shared hot region needs one aliased view per layer")
-        if len(layer_names) != shape.num_layers or len(set(layer_names)) != len(
-            layer_names
-        ):
-            raise ValueError("Host history needs one distinct name per layer")
-        device = torch.device(device)
-        if device.type not in ("cpu", "cuda"):
-            raise ValueError("Host history supports CUDA or the CPU interpreter")
-        if device.type == "cpu" and os.environ.get("TRITON_INTERPRET") != "1":
-            raise ValueError("CPU host history fixtures require TRITON_INTERPRET=1")
-        self.shape, self.device, self.debug = shape, device, debug
-        # Long-context host KV decode fast path; read once per process, like
-        # the interpreter gates around this store.
-        self.decode_fast = envs.VLLM_SM70_HOST_DECODE_FAST
-        s = shape
-        kb, kbs, layers = s.num_kernel_blocks, s.kernel_block_tokens, s.num_layers
+    ``HostHistoryStore`` holds the main runner's, ``HostHistoryRunnerView``
+    the prefill lane's. Both share the store's host pages, page bindings,
+    readiness, generations and hot payload. Subclasses set ``shape``,
+    ``device``, ``page_of_cpu``, ``write_target_ramp`` (staged writes) and
+    ``layers`` (``layers`` after ``_init_runner_state``).
+    """
+
+    shape: HostHistoryShape
+    device: torch.device
+    page_of_cpu: NDArray[np.int32]
+    write_target_ramp: NDArray[np.int64]
+    layers: list[HostHistoryLayer]
+    layer_index: dict[str, int]
+
+    def _init_runner_state(self) -> None:
+        s, device = self.shape, self.device
+        layers, slots = s.num_layers, s.hot_slots
         h, d = s.kv_heads, s.head_dim
-        dims: tuple[int, ...] = (
-            s.num_blocks,
-            s.kernel_blocks_per_block,
-            layers,
-            2,
-            kbs,
-            h,
-            d,
-        )
+        i32 = dict(dtype=torch.int32, device=device)
+        self.group_to_slot = torch.full((layers, s.num_groups), -1, **i32)
+        self.slot_owner = torch.full((layers, slots), -1, **i32)
+        # Shared region: the null ID's slots are never hot. Every other ID
+        # starts DONATED, matching the scheduler's initial roles.
+        self.slot_owner[:, : s.slots_per_block] = -2
+        self.available_slots = slots - s.slots_per_block if s.slots_per_block else slots
+        self.step_passes: list[tuple[int, int]] | None = None
+        self.age = torch.zeros((layers, slots), dtype=torch.int64, device=device)
+        self.clock = torch.zeros(layers, dtype=torch.int64, device=device)
+        self.eviction_hand = torch.zeros(layers, **i32)
+        # Per-call scratch, shared by the layers (one stream, one call at
+        # a time). The touched list bounds every count by the hot slots.
+        self.max_misses = slots
+        self.wanted = torch.zeros(s.num_groups, **i32)
+        self.wanted_groups = torch.empty(slots, **i32)
+        self.wanted_count = torch.zeros((), **i32)
+        self.miss_groups = torch.empty(slots, **i32)
+        self.miss_slots = torch.empty(slots, **i32)
+        self.miss_count = torch.zeros((), **i32)
+        self.victim_slots = torch.empty(slots, **i32)
+        self.victim_tiles = min(triton.cdiv(slots, 512), 256)
+        self.victim_counts = torch.empty((3, self.victim_tiles), **i32)
+        self.gather_workers = min(slots, 256)
+        self.indices = torch.empty((s.read_rows, s.selection_width), **i32)
+        staging_shape: tuple[int, ...]
         if s.planes == 1:
-            dims = (s.num_blocks, s.kernel_blocks_per_block, layers, kbs, d)
+            staging_shape = (s.max_write_rows, 1, d)
         elif s.planar_scales:
-            dims = (
-                s.num_blocks,
-                s.kernel_blocks_per_block,
-                layers,
-                s.page_size_bytes(kbs),
+            staging_shape = (s.max_write_rows, s.page_size_bytes(1))
+        else:
+            staging_shape = (s.max_write_rows, 2, 1, h, d)
+        self.staging = torch.empty(staging_shape, dtype=s.dtype, device=device)
+        self.write_plan: WritePlan | None = None
+        self.write_plan_all_prefill = False
+        self.write_plan_kind = "none"
+        self.write_stage = self.write_targets = None
+        if s.staged_writethrough:
+            self.write_stage = torch.empty(
+                (s._static_fixed_bytes()["write_stage"],)
+                if s.planar_scales
+                else (2 * s.max_write_rows, h, d),
+                dtype=s.dtype,
+                device=device,
             )
-        self.region = None
-        self._registration_finalizer = None
-        self.layers: list[HostHistoryLayer] = []
-        self.layer_index: dict[str, int] = {}
-        self.index_payloads: list[torch.Tensor] = []
-        self._seal_sources: list[torch.Tensor] = []
-        flat = raw = None
-        try:
-            if region_layout is None:
-                flat = _allocate_host(math.prod(dims), s.dtype)
-                self.host = flat.view(dims)
-            else:
-                self.region = region_layout.open(rank)
-                raw = self.region.create_next_view(region_layout.main_bytes)
-                # Unflatten preserves the row stride across other workers and
-                # this rank's logical index payload. No reshape may copy here.
-                self.host = raw.view(s.dtype).unflatten(1, dims[1:])
-                self.index_payloads = [
-                    self.region.create_next_view(n).view(torch.uint8)
-                    for n in region_layout.index_bytes
-                ]
-                flat = self.region._base
-            if device.type == "cuda" and self.region is None:
-                _register_host(flat)
-                self._registration_finalizer = weakref.finalize(
-                    self, _unregister_host, flat
-                )
-            elif device.type == "cuda":
-                from vllm.v1.kv_offload.cpu.gpu_worker import pin_mmap_region
-
-                assert self.region is not None
-                pin_mmap_region(self.region, flags=3)
-            if device.type == "cuda":
-                with torch.accelerator.device_index(device.index):
-                    self.host_device = get_accelerator_view_from_cpu_tensor(self.host)
-            else:
-                self.host_device = self.host
-            i32 = dict(dtype=torch.int32, device=device)
-            self.page_of = (
-                torch.arange(s.num_blocks, **i32)
-                if region_layout is None
-                else torch.full((s.num_blocks,), -1, **i32)
+            self.write_targets = torch.empty(
+                (s.max_write_rows, 2), dtype=torch.int64, device=device
             )
-            self.page_of[0] = 0
-            # Control-plane binding checks for seal and diagnostic host views.
-            # ReceiveTxn addresses its sources directly by physical handle.
-            self.page_of_cpu = self.page_of.cpu().numpy().copy()
-            self.ready = torch.zeros(kb * kbs, dtype=torch.uint8, device=device)
-            # The null block is never written; reading it yields zeros.
-            self.ready[: s.kernel_blocks_per_block * kbs] = 1
-            self.generation = torch.zeros(s.num_blocks, **i32)
-            slots = s.hot_slots
-            self.hot: torch.Tensor | list[torch.Tensor]
-            if hot_views is None:
-                self.hot = torch.zeros(
-                    (layers, *s.hot_shape()),
-                    dtype=s.dtype,
-                    device=device,
+            self.write_target_buffers = [
+                torch.empty(
+                    (s.max_write_rows, 2),
+                    dtype=torch.int64,
+                    pin_memory=device.type == "cuda",
                 )
-            else:
-                self.hot = [_check_hot_alias(view, s, device) for view in hot_views]
-                if len(self.hot) != layers:
-                    raise ValueError("Shared hot region needs one view per layer")
-            self.group_to_slot = torch.full((layers, s.num_groups), -1, **i32)
-            self.slot_owner = torch.full((layers, slots), -1, **i32)
-            # Shared region: the null ID's slots are never hot. Every other ID
-            # starts DONATED, matching the scheduler's initial roles.
-            self.slot_owner[:, : s.slots_per_block] = -2
-            self.available_slots = (
-                slots - s.slots_per_block if s.slots_per_block else slots
-            )
-            self.step_passes: list[tuple[int, int]] | None = None
-            self.age = torch.zeros((layers, slots), dtype=torch.int64, device=device)
-            self.clock = torch.zeros(layers, dtype=torch.int64, device=device)
-            self.eviction_hand = torch.zeros(layers, **i32)
-            # Per-call scratch, shared by the layers (one stream, one call at
-            # a time). The touched list bounds every count by the hot slots.
-            self.max_misses = slots
-            self.wanted = torch.zeros(s.num_groups, **i32)
-            self.wanted_groups = torch.empty(slots, **i32)
-            self.wanted_count = torch.zeros((), **i32)
-            self.miss_groups = torch.empty(slots, **i32)
-            self.miss_slots = torch.empty(slots, **i32)
-            self.miss_count = torch.zeros((), **i32)
-            self.victim_slots = torch.empty(slots, **i32)
-            self.victim_tiles = min(triton.cdiv(slots, 512), 256)
-            self.victim_counts = torch.empty((3, self.victim_tiles), **i32)
-            self.gather_workers = min(slots, 256)
-            self.indices = torch.empty((s.read_rows, s.selection_width), **i32)
-            # Hot token IDs are global slot coordinates; every request row of
-            # the identity table maps page p to hot slot p.
-            self.hot_block_table = (
-                torch.arange(slots, **i32).unsqueeze(0).repeat(s.max_requests, 1)
-            )
-            staging_shape: tuple[int, ...]
-            if s.planes == 1:
-                staging_shape = (s.max_write_rows, 1, d)
-            elif s.planar_scales:
-                staging_shape = (s.max_write_rows, s.page_size_bytes(1))
-            else:
-                staging_shape = (s.max_write_rows, 2, 1, h, d)
-            self.staging = torch.empty(staging_shape, dtype=s.dtype, device=device)
-            self.write_plan: WritePlan | None = None
-            self.write_plan_all_prefill = False
-            self.write_plan_kind = "none"
-            self.write_stage = self.write_targets = None
-            if s.staged_writethrough:
-                self.write_stage = torch.empty(
-                    (s._static_fixed_bytes()["write_stage"],)
-                    if s.planar_scales
-                    else (2 * s.max_write_rows, h, d),
-                    dtype=s.dtype,
-                    device=device,
-                )
-                self.write_targets = torch.empty(
-                    (s.max_write_rows, 2), dtype=torch.int64, device=device
-                )
-                self.write_target_buffers = [
-                    torch.empty(
-                        (s.max_write_rows, 2),
-                        dtype=torch.int64,
-                        pin_memory=device.type == "cuda",
-                    )
-                    for _ in range(2)
-                ]
-                self.write_target_arrays = [
-                    t.numpy() for t in self.write_target_buffers
-                ]
-                self.write_target_events: list[torch.cuda.Event | None] = [None, None]
-                self.write_target_index = 0
-                self.write_target_ramp = np.arange(
-                    max(s.max_write_rows, s.kernel_block_tokens), dtype=np.int64
-                )
-            self.staging_slots = torch.arange(
-                s.max_write_rows, dtype=torch.int64, device=device
-            )
-            # selection-union gather union scratch is allocated on first use of a mixed
-            # union
-            # step and billed by ``union_gather_memory_bytes``, so the
-            # ``passes`` arm allocates exactly what it did before.
-            self.union_scratch: dict[str, torch.Tensor] = {}
-            self.union_stats: dict[str, int] = dict.fromkeys(UNION_STAT_NAMES, 0)
-            # This step's CPU batch metadata for the union path (shared hot region
-            # runner).
-            self.union_step: UnionStepInfo | None = None
-            # value arbitration value arbitration: layer-0 shadow records and counters.
-            # None
-            # (arbitration off) launches nothing extra.
-            self.shadow = None
-            self.hot_metrics = None
-            if store_metrics:
-                from .shadow import HotCacheMetrics
-
-                self.hot_metrics = HotCacheMetrics(device)
-            if value_shadow:
-                from .shadow import HotShadowTable
-
-                self.shadow = HotShadowTable(s.num_groups, s.groups_per_block, device)
-            self.layers = [
-                HostHistoryLayer(self, index, name)
-                for index, name in enumerate(layer_names)
+                for _ in range(2)
             ]
-            self.layer_index = {name: index for index, name in enumerate(layer_names)}
-        except BaseException as error:
-            # Drop constructor aliases before releasing the mmap buffer export.
-            flat = raw = None
-            self.close()
-            if isinstance(error, (RuntimeError, MemoryError)):
-                raise HostKVResourceError(
-                    "Host history registration, metadata or UVA allocation failed"
-                ) from error
-            raise
-
-    def fixed_device_memory_bytes(self) -> dict[str, int]:
-        """Actual fixed tensor bytes, excluding host pages and history metadata.
-
-        The shared region's aliased payload and per-slot arrays are billed per
-        history ID and are excluded here."""
-        shape = getattr(self, "shape", None)
-        shared = (
-            SHARED_PER_SLOT
-            if shape is not None and shape.slots_per_block
-            else frozenset()
-        )
-        return tensor_storage_bytes(
-            {
-                name: value
-                for name, value in vars(self).items()
-                if name
-                not in HISTORY_METADATA
-                | shared
-                | {
-                    "host",
-                    "host_device",
-                    "layers",
-                    "layer_index",
-                    "page_of",
-                    "index_payloads",
-                    "_seal_sources",
-                    "union_scratch",
-                    "union_stats",
-                    "write_target_buffers",
-                    "write_target_arrays",
-                    "write_target_events",
-                }
-            }
-        )
-
-    # ----- interface for the scheduler-facing tiers (host prefix adapter)
-    # -----------------
-
-    def host_page(self, block_id: int) -> torch.Tensor:
-        """Pinned CPU bytes of one history block, all layers:
-        ``[ratio, layers, 2, kernel_block_tokens, H, D]`` for legacy formats,
-        ``[ratio, layers, member_bytes]`` for planar pages, or
-        ``[ratio, layers, kernel_block_tokens, row_bytes]`` for MLA."""
-        if not 0 <= block_id < self.shape.num_blocks:
-            raise IndexError(f"history block {block_id} is out of range")
-        page = int(self.page_of_cpu[block_id])
-        if page < 0:
-            raise ValueError("History block has no host page binding")
-        return self.host[page]
-
-    def bind_pages(self, bindings: list[tuple[int, int]]) -> None:
-        """Apply ordered hid/page updates on the forward stream, outside graphs."""
-        if not bindings:
-            return
-        ids = self._block_ids([hid for hid, _ in bindings])
-        values = async_tensor_h2d(
-            [page for _, page in bindings],
-            dtype=torch.int32,
-            device=self.device,
-            pin_memory=self.device.type == "cuda",
-        )
-        self.page_of[ids] = values
-        for hid, page in bindings:
-            self.page_of_cpu[hid] = page
-
-    def seal(self, tickets: list[SealTicket], index_views: list[torch.Tensor]) -> None:
-        """Queue logical index D2H before the output stream's dependency.
-
-        Keep packed device sources alive until that step's output has retired.
-        The temporary sources belong to this stream, and their allocator reuse
-        is stream ordered. Host destinations remain owned by the tickets.
-        """
-        from vllm.v1.attention.kv_cache_view import pack_page_payload
-
-        self._seal_sources.clear()
-        for ticket in tickets:
-            if int(self.page_of_cpu[ticket.hid]) != ticket.handle.page_id:
-                raise ValueError("Seal refers to a stale history binding")
-            if len(index_views) != len(self.index_payloads):
-                raise ValueError("Seal index members differ from host ABI")
-            for view, target in zip(index_views, self.index_payloads):
-                if view.shape[0] % self.shape.num_blocks:
-                    raise ValueError("Index kernel pages do not divide history IDs")
-                packed = pack_page_payload(
-                    view,
-                    ticket.hid,
-                    subdivisions=view.shape[0] // self.shape.num_blocks,
-                )
-                if packed.numel() != target.shape[1]:
-                    raise ValueError("Seal payload size differs from logical ABI")
-                self._seal_sources.append(packed)
-                target[ticket.handle.page_id].copy_(packed, non_blocking=True)
-
-    def close(self) -> None:
-        """Called only after all workers' drain acknowledgements were collected."""
-        self.layers.clear()
-        self.layer_index.clear()
-        self.index_payloads.clear()
-        self._seal_sources.clear()
-        self.host = self.host_device = None
-        if self._registration_finalizer is not None:
-            self._registration_finalizer()
-            self._registration_finalizer = None
-        if self.region is not None:
-            self.region.cleanup()
-            self.region = None
+            self.write_target_arrays = [t.numpy() for t in self.write_target_buffers]
+            self.write_target_events: list[torch.cuda.Event | None] = [None, None]
+            self.write_target_index = 0
+        # selection-union gather union scratch is allocated on first use of a mixed
+        # union
+        # step and billed by ``union_gather_memory_bytes``, so the
+        # ``passes`` arm allocates exactly what it did before.
+        self.union_scratch: dict[str, torch.Tensor] = {}
+        self.union_stats: dict[str, int] = dict.fromkeys(UNION_STAT_NAMES, 0)
+        # This step's CPU batch metadata for the union path (shared hot region
+        # runner).
+        self.union_step: UnionStepInfo | None = None
 
     def layer(self, name: str) -> HostHistoryLayer:
         return self.layers[self.layer_index[name]]
-
-    def fence(self) -> torch.cuda.Event | None:
-        """Event after every write queued so far on the current stream.
-
-        Host pages written before it are host-visible once it completes. The
-        CPU interpreter runs synchronously and returns None."""
-        if self.device.type != "cuda":
-            return None
-        event = torch.cuda.Event()
-        event.record()
-        return event
 
     def _block_ids(self, block_ids: list[int] | torch.Tensor) -> torch.Tensor:
         if isinstance(block_ids, torch.Tensor):
@@ -807,76 +553,6 @@ class HostHistoryStore:
         ):
             raise ValueError("Host history needs distinct in-range block IDs")
         return ids
-
-    def _set_ready(self, ids: torch.Tensor, value: int, bump: bool) -> None:
-        s = self.shape
-        span = s.kernel_blocks_per_block * s.kernel_block_tokens
-        hk.set_block_ready[(ids.numel(), triton.cdiv(span, 1024))](
-            ids, self.ready, self.generation, s.kernel_blocks_per_block,
-            s.kernel_block_tokens, 1024, value, bump,
-        )  # fmt: skip
-
-    def begin_blocks(self, block_ids: list[int] | torch.Tensor) -> None:
-        """New allocations of history IDs: clear readiness, retire every
-        layer's hot groups of those blocks and bump their generation.
-
-        Called with the scheduler's ``new_block_ids_to_zero`` before the
-        forward pass, on the forward stream. A prefix-cache hit does not
-        reallocate a block and keeps its page."""
-        if len(block_ids) == 0:
-            return
-        ids = self._block_ids(block_ids)
-        s = self.shape
-        self._set_ready(ids, 0, True)
-        grid = (ids.numel(), triton.cdiv(s.groups_per_block, 256), s.num_layers)
-        hk.retire_blocks[grid](
-            ids, self.group_to_slot, self.slot_owner, self.age, s.num_groups,
-            s.hot_slots, s.groups_per_block, 256,
-        )  # fmt: skip
-        if self.shadow is not None:
-            self.shadow.clear_blocks(ids)
-
-    # ----- shared hot region shared region
-    # --------------------------------------------------
-
-    def apply_roles(self, donate: Sequence[int], claim: Sequence[int]) -> None:
-        """Step-head role changes, on the forward stream, outside graphs.
-
-        Order (frozen design 4.4): donate (retire the ID's own groups, then
-        free its slots), claim (unmap residents, reserve), then the caller
-        zeroes and begins the new IDs. The forward stream orders these after
-        the previous step's reads of those slots."""
-        s = self.shape
-        if not s.slots_per_block:
-            if donate or claim:
-                raise ValueError("Static hot pool has no shared-region roles")
-            return
-        if set(donate) & set(claim) or 0 in donate or 0 in claim:
-            raise ValueError("Invalid shared-region role update")
-        kp = triton.next_power_of_2(s.slots_per_block)
-        if donate:
-            ids = self._block_ids(list(donate))
-            grid = (ids.numel(), triton.cdiv(s.groups_per_block, 256), s.num_layers)
-            hk.retire_blocks[grid](
-                ids, self.group_to_slot, self.slot_owner, self.age, s.num_groups,
-                s.hot_slots, s.groups_per_block, 256,
-            )  # fmt: skip
-            hk.set_block_slots[(ids.numel(), s.num_layers)](
-                ids, self.group_to_slot, self.slot_owner, self.age, s.num_groups,
-                s.hot_slots, s.slots_per_block, kp, False,
-            )  # fmt: skip
-        if claim:
-            ids = self._block_ids(list(claim))
-            if self.shadow is not None:
-                # value arbitration: residents a claim unmaps are forced evictions,
-                # counted
-                # apart from value-driven ones; the ID's own records go.
-                self.shadow.count_claims(ids, self.slot_owner[0], s.slots_per_block)
-                self.shadow.clear_blocks(ids)
-            hk.set_block_slots[(ids.numel(), s.num_layers)](
-                ids, self.group_to_slot, self.slot_owner, self.age, s.num_groups,
-                s.hot_slots, s.slots_per_block, kp, True,
-            )  # fmt: skip
 
     def _write_plan_kwargs(self) -> dict:
         s = self.shape
@@ -1016,6 +692,355 @@ class HostHistoryStore:
         self.step_passes = passes
         self.union_step = union
 
+
+class HostHistoryStore(_RunnerState):
+    """One worker's host pages and per-layer hot pools for the main K/V."""
+
+    def __init__(
+        self,
+        shape: HostHistoryShape,
+        layer_names: list[str],
+        *,
+        device: torch.device | str,
+        debug: bool = False,
+        region_layout: HostRegionLayout | None = None,
+        rank: int = 0,
+        value_shadow: bool = False,
+        store_metrics: bool = False,
+        hot_views: Sequence[torch.Tensor] | None = None,
+    ) -> None:
+        shape.validate()
+        if (hot_views is None) != (shape.slots_per_block == 0):
+            raise ValueError("Shared hot region needs one aliased view per layer")
+        if len(layer_names) != shape.num_layers or len(set(layer_names)) != len(
+            layer_names
+        ):
+            raise ValueError("Host history needs one distinct name per layer")
+        device = torch.device(device)
+        if device.type not in ("cpu", "cuda"):
+            raise ValueError("Host history supports CUDA or the CPU interpreter")
+        if device.type == "cpu" and os.environ.get("TRITON_INTERPRET") != "1":
+            raise ValueError("CPU host history fixtures require TRITON_INTERPRET=1")
+        self.shape, self.device, self.debug = shape, device, debug
+        # Long-context host KV decode fast path; read once per process, like
+        # the interpreter gates around this store.
+        self.decode_fast = envs.VLLM_SM70_HOST_DECODE_FAST
+        s = shape
+        kb, kbs, layers = s.num_kernel_blocks, s.kernel_block_tokens, s.num_layers
+        h, d = s.kv_heads, s.head_dim
+        dims: tuple[int, ...] = (
+            s.num_blocks,
+            s.kernel_blocks_per_block,
+            layers,
+            2,
+            kbs,
+            h,
+            d,
+        )
+        if s.planes == 1:
+            dims = (s.num_blocks, s.kernel_blocks_per_block, layers, kbs, d)
+        elif s.planar_scales:
+            dims = (
+                s.num_blocks,
+                s.kernel_blocks_per_block,
+                layers,
+                s.page_size_bytes(kbs),
+            )
+        self.region = None
+        self._registration_finalizer = None
+        self.layers: list[HostHistoryLayer] = []
+        self.layer_index: dict[str, int] = {}
+        self.index_payloads: list[torch.Tensor] = []
+        self._seal_sources: list[torch.Tensor] = []
+        flat = raw = None
+        try:
+            if region_layout is None:
+                flat = _allocate_host(math.prod(dims), s.dtype)
+                self.host = flat.view(dims)
+            else:
+                self.region = region_layout.open(rank)
+                raw = self.region.create_next_view(region_layout.main_bytes)
+                # Unflatten preserves the row stride across other workers and
+                # this rank's logical index payload. No reshape may copy here.
+                self.host = raw.view(s.dtype).unflatten(1, dims[1:])
+                self.index_payloads = [
+                    self.region.create_next_view(n).view(torch.uint8)
+                    for n in region_layout.index_bytes
+                ]
+                flat = self.region._base
+            if device.type == "cuda" and self.region is None:
+                _register_host(flat)
+                self._registration_finalizer = weakref.finalize(
+                    self, _unregister_host, flat
+                )
+            elif device.type == "cuda":
+                from vllm.v1.kv_offload.cpu.gpu_worker import pin_mmap_region
+
+                assert self.region is not None
+                pin_mmap_region(self.region, flags=3)
+            if device.type == "cuda":
+                with torch.accelerator.device_index(device.index):
+                    self.host_device = get_accelerator_view_from_cpu_tensor(self.host)
+            else:
+                self.host_device = self.host
+            i32 = dict(dtype=torch.int32, device=device)
+            self.page_of = (
+                torch.arange(s.num_blocks, **i32)
+                if region_layout is None
+                else torch.full((s.num_blocks,), -1, **i32)
+            )
+            self.page_of[0] = 0
+            # Control-plane binding checks for seal and diagnostic host views.
+            # ReceiveTxn addresses its sources directly by physical handle.
+            self.page_of_cpu = self.page_of.cpu().numpy().copy()
+            self.ready = torch.zeros(kb * kbs, dtype=torch.uint8, device=device)
+            # The null block is never written; reading it yields zeros.
+            self.ready[: s.kernel_blocks_per_block * kbs] = 1
+            self.generation = torch.zeros(s.num_blocks, **i32)
+            slots = s.hot_slots
+            self.hot: torch.Tensor | list[torch.Tensor]
+            if hot_views is None:
+                self.hot = torch.zeros(
+                    (layers, *s.hot_shape()),
+                    dtype=s.dtype,
+                    device=device,
+                )
+            else:
+                self.hot = [_check_hot_alias(view, s, device) for view in hot_views]
+                if len(self.hot) != layers:
+                    raise ValueError("Shared hot region needs one view per layer")
+            self._init_runner_state()
+            # Hot token IDs are global slot coordinates; every request row of
+            # the identity table maps page p to hot slot p.
+            self.hot_block_table = (
+                torch.arange(slots, **i32).unsqueeze(0).repeat(s.max_requests, 1)
+            )
+            if s.staged_writethrough:
+                self.write_target_ramp = np.arange(
+                    max(s.max_write_rows, s.kernel_block_tokens), dtype=np.int64
+                )
+            self.staging_slots = torch.arange(
+                s.max_write_rows, dtype=torch.int64, device=device
+            )
+            # value arbitration value arbitration: layer-0 shadow records and counters.
+            # None
+            # (arbitration off) launches nothing extra.
+            self.shadow = None
+            self.hot_metrics = None
+            # The prefill lane's runner state; build_host_history_store sets
+            # it while the lane is enabled.
+            self.lane_view: HostHistoryRunnerView | None = None
+            if store_metrics:
+                from .shadow import HotCacheMetrics
+
+                self.hot_metrics = HotCacheMetrics(device)
+            if value_shadow:
+                from .shadow import HotShadowTable
+
+                self.shadow = HotShadowTable(s.num_groups, s.groups_per_block, device)
+            self.layers = [
+                HostHistoryLayer(self, index, name)
+                for index, name in enumerate(layer_names)
+            ]
+            self.layer_index = {name: index for index, name in enumerate(layer_names)}
+        except BaseException as error:
+            # Drop constructor aliases before releasing the mmap buffer export.
+            flat = raw = None
+            self.close()
+            if isinstance(error, (RuntimeError, MemoryError)):
+                raise HostKVResourceError(
+                    "Host history registration, metadata or UVA allocation failed"
+                ) from error
+            raise
+
+    def fixed_device_memory_bytes(self) -> dict[str, int]:
+        """Actual fixed tensor bytes, excluding host pages and history metadata.
+
+        The shared region's aliased payload and per-slot arrays are billed per
+        history ID and are excluded here."""
+        shape = getattr(self, "shape", None)
+        shared = (
+            SHARED_PER_SLOT
+            if shape is not None and shape.slots_per_block
+            else frozenset()
+        )
+        return tensor_storage_bytes(
+            {
+                name: value
+                for name, value in vars(self).items()
+                if name
+                not in HISTORY_METADATA
+                | shared
+                | {
+                    "host",
+                    "host_device",
+                    "layers",
+                    "layer_index",
+                    "page_of",
+                    "index_payloads",
+                    "_seal_sources",
+                    "union_scratch",
+                    "union_stats",
+                    "write_target_buffers",
+                    "write_target_arrays",
+                    "write_target_events",
+                }
+            }
+        )
+
+    # ----- interface for the scheduler-facing tiers (host prefix adapter)
+    # -----------------
+
+    def host_page(self, block_id: int) -> torch.Tensor:
+        """Pinned CPU bytes of one history block, all layers:
+        ``[ratio, layers, 2, kernel_block_tokens, H, D]`` for legacy formats,
+        ``[ratio, layers, member_bytes]`` for planar pages, or
+        ``[ratio, layers, kernel_block_tokens, row_bytes]`` for MLA."""
+        if not 0 <= block_id < self.shape.num_blocks:
+            raise IndexError(f"history block {block_id} is out of range")
+        page = int(self.page_of_cpu[block_id])
+        if page < 0:
+            raise ValueError("History block has no host page binding")
+        return self.host[page]
+
+    def bind_pages(self, bindings: list[tuple[int, int]]) -> None:
+        """Apply ordered hid/page updates on the forward stream, outside graphs."""
+        if not bindings:
+            return
+        ids = self._block_ids([hid for hid, _ in bindings])
+        values = async_tensor_h2d(
+            [page for _, page in bindings],
+            dtype=torch.int32,
+            device=self.device,
+            pin_memory=self.device.type == "cuda",
+        )
+        self.page_of[ids] = values
+        for hid, page in bindings:
+            self.page_of_cpu[hid] = page
+
+    def seal(self, tickets: list[SealTicket], index_views: list[torch.Tensor]) -> None:
+        """Queue logical index D2H before the output stream's dependency.
+
+        Keep packed device sources alive until that step's output has retired.
+        The temporary sources belong to this stream, and their allocator reuse
+        is stream ordered. Host destinations remain owned by the tickets.
+        """
+        from vllm.v1.attention.kv_cache_view import pack_page_payload
+
+        self._seal_sources.clear()
+        for ticket in tickets:
+            if int(self.page_of_cpu[ticket.hid]) != ticket.handle.page_id:
+                raise ValueError("Seal refers to a stale history binding")
+            if len(index_views) != len(self.index_payloads):
+                raise ValueError("Seal index members differ from host ABI")
+            for view, target in zip(index_views, self.index_payloads):
+                if view.shape[0] % self.shape.num_blocks:
+                    raise ValueError("Index kernel pages do not divide history IDs")
+                packed = pack_page_payload(
+                    view,
+                    ticket.hid,
+                    subdivisions=view.shape[0] // self.shape.num_blocks,
+                )
+                if packed.numel() != target.shape[1]:
+                    raise ValueError("Seal payload size differs from logical ABI")
+                self._seal_sources.append(packed)
+                target[ticket.handle.page_id].copy_(packed, non_blocking=True)
+
+    def close(self) -> None:
+        """Called only after all workers' drain acknowledgements were collected."""
+        self.layers.clear()
+        self.layer_index.clear()
+        self.index_payloads.clear()
+        self._seal_sources.clear()
+        self.host = self.host_device = None
+        if self._registration_finalizer is not None:
+            self._registration_finalizer()
+            self._registration_finalizer = None
+        if self.region is not None:
+            self.region.cleanup()
+            self.region = None
+
+    def fence(self) -> torch.cuda.Event | None:
+        """Event after every write queued so far on the current stream.
+
+        Host pages written before it are host-visible once it completes. The
+        CPU interpreter runs synchronously and returns None."""
+        if self.device.type != "cuda":
+            return None
+        event = torch.cuda.Event()
+        event.record()
+        return event
+
+    def _set_ready(self, ids: torch.Tensor, value: int, bump: bool) -> None:
+        s = self.shape
+        span = s.kernel_blocks_per_block * s.kernel_block_tokens
+        hk.set_block_ready[(ids.numel(), triton.cdiv(span, 1024))](
+            ids, self.ready, self.generation, s.kernel_blocks_per_block,
+            s.kernel_block_tokens, 1024, value, bump,
+        )  # fmt: skip
+
+    def begin_blocks(self, block_ids: list[int] | torch.Tensor) -> None:
+        """New allocations of history IDs: clear readiness, retire every
+        layer's hot groups of those blocks and bump their generation.
+
+        Called with the scheduler's ``new_block_ids_to_zero`` before the
+        forward pass, on the forward stream. A prefix-cache hit does not
+        reallocate a block and keeps its page."""
+        if len(block_ids) == 0:
+            return
+        ids = self._block_ids(block_ids)
+        s = self.shape
+        self._set_ready(ids, 0, True)
+        grid = (ids.numel(), triton.cdiv(s.groups_per_block, 256), s.num_layers)
+        hk.retire_blocks[grid](
+            ids, self.group_to_slot, self.slot_owner, self.age, s.num_groups,
+            s.hot_slots, s.groups_per_block, 256,
+        )  # fmt: skip
+        if self.shadow is not None:
+            self.shadow.clear_blocks(ids)
+
+    # ----- shared hot region shared region
+    # --------------------------------------------------
+
+    def apply_roles(self, donate: Sequence[int], claim: Sequence[int]) -> None:
+        """Step-head role changes, on the forward stream, outside graphs.
+
+        Order (frozen design 4.4): donate (retire the ID's own groups, then
+        free its slots), claim (unmap residents, reserve), then the caller
+        zeroes and begins the new IDs. The forward stream orders these after
+        the previous step's reads of those slots."""
+        s = self.shape
+        if not s.slots_per_block:
+            if donate or claim:
+                raise ValueError("Static hot pool has no shared-region roles")
+            return
+        if set(donate) & set(claim) or 0 in donate or 0 in claim:
+            raise ValueError("Invalid shared-region role update")
+        kp = triton.next_power_of_2(s.slots_per_block)
+        if donate:
+            ids = self._block_ids(list(donate))
+            grid = (ids.numel(), triton.cdiv(s.groups_per_block, 256), s.num_layers)
+            hk.retire_blocks[grid](
+                ids, self.group_to_slot, self.slot_owner, self.age, s.num_groups,
+                s.hot_slots, s.groups_per_block, 256,
+            )  # fmt: skip
+            hk.set_block_slots[(ids.numel(), s.num_layers)](
+                ids, self.group_to_slot, self.slot_owner, self.age, s.num_groups,
+                s.hot_slots, s.slots_per_block, kp, False,
+            )  # fmt: skip
+        if claim:
+            ids = self._block_ids(list(claim))
+            if self.shadow is not None:
+                # value arbitration: residents a claim unmaps are forced evictions,
+                # counted
+                # apart from value-driven ones; the ID's own records go.
+                self.shadow.count_claims(ids, self.slot_owner[0], s.slots_per_block)
+                self.shadow.clear_blocks(ids)
+            hk.set_block_slots[(ids.numel(), s.num_layers)](
+                ids, self.group_to_slot, self.slot_owner, self.age, s.num_groups,
+                s.hot_slots, s.slots_per_block, kp, True,
+            )  # fmt: skip
+
     def reset_hot_state(self) -> None:
         """After profiling/capture: every non-null ID DONATED, no residency,
         no binding. Dummy runs may have written any index page or slot."""
@@ -1054,10 +1079,65 @@ class HostHistoryStore:
         self._set_ready(self._block_ids(block_ids), 1, False)
 
 
+class HostHistoryRunnerView(_RunnerState):
+    """The prefill lane's runner state over a ``HostHistoryStore``.
+
+    Shares the store's host pages, page bindings, readiness, generations and
+    hot payload; owns its hot map, LRU, step and write plans and scratch,
+    sized like the main store's (so the main warm-up's kernel
+    specializations serve it too). Its hot slots are the shared-region IDs
+    the scheduler lends each lane job (``begin_job``). Page bindings, seals,
+    roles and new IDs (``begin_blocks``) stay with the main store.
+    """
+
+    def __init__(self, store: HostHistoryStore) -> None:
+        self.shape, self.device, self.debug = store.shape, store.device, store.debug
+        self.decode_fast = store.decode_fast
+        self.host, self.host_device, self.hot = store.host, store.host_device, store.hot
+        self.page_of, self.page_of_cpu = store.page_of, store.page_of_cpu
+        self.ready, self.generation = store.ready, store.generation
+        self.hot_block_table = store.hot_block_table
+        self.staging_slots = store.staging_slots
+        if self.shape.staged_writethrough:
+            self.write_target_ramp = store.write_target_ramp
+        # Value arbitration and hot metrics count the main hot pool only.
+        self.shadow = self.hot_metrics = None
+        self._init_runner_state()
+        self.layer_index = store.layer_index
+        self.layers = [
+            HostHistoryLayer(self, layer.index, layer.name) for layer in store.layers
+        ]
+
+    def begin_job(self, hot_ids: Sequence[int]) -> None:
+        """Start a lane job whose hot slots are those of ``hot_ids``, the IDs
+        the scheduler lent it: those slots free, every other slot reserved,
+        no group resident. On the lane stream, after the main stream applied
+        the step head that claimed ``hot_ids``."""
+        s = self.shape
+        self.group_to_slot.fill_(-1)
+        self.slot_owner.fill_(-2)
+        self.age.zero_()
+        self.clock.zero_()
+        self.eviction_hand.zero_()
+        self.wanted.zero_()
+        ids = self._block_ids(list(hot_ids))
+        hk.set_block_slots[(ids.numel(), s.num_layers)](
+            ids, self.group_to_slot, self.slot_owner, self.age, s.num_groups,
+            s.hot_slots, s.slots_per_block,
+            triton.next_power_of_2(s.slots_per_block), False,
+        )  # fmt: skip
+        self.available_slots = len(hot_ids) * s.slots_per_block
+
+
 class HostHistoryLayer:
     """One attention layer's view of the store and its hot cache."""
 
-    def __init__(self, store: HostHistoryStore, index: int, name: str) -> None:
+    def __init__(
+        self,
+        store: HostHistoryStore | HostHistoryRunnerView,
+        index: int,
+        name: str,
+    ) -> None:
         self.store, self.index, self.name = store, index, name
         s = store.shape
         self.host_device = store.host_device[:, :, index]

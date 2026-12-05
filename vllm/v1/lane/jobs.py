@@ -89,6 +89,9 @@ class LaneJob:
     end: int
     # New blocks the main runner zeroes at the head of the issuing step.
     zero_block_ids: list[int] = field(default_factory=list)
+    # Host KV: history IDs whose shared-region hot slots the scheduler lent
+    # the job (claimed from the main hot region at the issuing step's head).
+    host_hot_ids: list[int] = field(default_factory=list)
 
 
 @dataclass

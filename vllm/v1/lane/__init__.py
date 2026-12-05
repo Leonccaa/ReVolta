@@ -17,9 +17,18 @@ def lane_unsupported_reason(vllm_config) -> str | None:
     lane channel and the worker all use this; the worker adds the checks that
     need the loaded model and the device (model declaration, SM partition).
     """
-    if vllm_config.kernel_config.long_context_kv.enabled:
-        return "host KV (long_context_kv) is not supported by the lane yet"
-    if vllm_config.kv_transfer_config is not None:
+    long_context = vllm_config.kernel_config.long_context_kv
+    host_kv = long_context.enabled and long_context.main_kv_placement == "host"
+    if long_context.enabled and not host_kv:
+        return "long_context_kv with GPU main K/V is not supported by the lane"
+    from vllm.v1.core.long_context_kv import SHARED_HOT_REGION
+
+    if host_kv and (not SHARED_HOT_REGION or envs.VLLM_SM70_HOST_KV_STATIC_HOT_POOL):
+        # The lane borrows each job's hot slots from the shared hot region.
+        return "the host KV static hot pool is not supported by the lane"
+    # Host KV requires the OffloadingConnector (state and draft transfers);
+    # the lane takes only requests without external hits.
+    if vllm_config.kv_transfer_config is not None and not host_kv:
         return "KV connectors are not supported by the lane"
     if prefill_lane_chunk_limits(vllm_config)[0] < MIN_LANE_CHUNK_TOKENS:
         return (

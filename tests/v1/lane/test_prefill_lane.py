@@ -266,6 +266,7 @@ def _tier_lane(monkeypatch, loads, end=20000):
     lane.runner = SimpleNamespace(
         state_block_size=None,
         run_chunk=run_chunk,
+        begin_job=lambda hot_ids: None,
         _remove_request=lambda req_id: None,
     )
 
@@ -325,7 +326,7 @@ def test_lane_off_without_warmup_when_memory_is_short(monkeypatch):
 
     monkeypatch.setattr(prefill, "_any_rank", any_rank)
     lane = object.__new__(PrefillLane)
-    lane.main = SimpleNamespace(device=torch.device("cpu"))
+    lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
     lane.post_kv_reserve = 1024
     lane._post_kv_placeholder = torch.empty(1)
     calls = []
@@ -349,7 +350,7 @@ def _fake_main(model, enabled=True):
             chunk_tokens_full=6144,
         ),
         kernel_config=SimpleNamespace(
-            long_context_kv=SimpleNamespace(enabled=False),
+            long_context_kv=SimpleNamespace(enabled=False, main_kv_placement="host"),
             ple_disk_cascade_active=False,
         ),
         kv_transfer_config=None,
@@ -372,14 +373,41 @@ def test_lane_stays_off_for_undeclared_models(monkeypatch):
     assert PrefillLane.create(*_fake_main(_UndeclaredModel(), enabled=False)) is None
 
 
-def test_lane_stays_off_with_host_kv(monkeypatch):
+@pytest.mark.parametrize("case", ["static_hot_pool", "gpu_main_kv"])
+def test_lane_stays_off_with_host_kv_static_pool_or_gpu_main_kv(monkeypatch, case):
     class Declared:
         pass
 
     monkeypatch.setitem(ls._LANE_SUPPORT, Declared, (("x",), None))
+    monkeypatch.setenv(
+        "VLLM_SM70_HOST_KV_STATIC_HOT_POOL", "1" if case == "static_hot_pool" else "0"
+    )
     main, vllm_config = _fake_main(Declared())
-    vllm_config.kernel_config.long_context_kv.enabled = True
+    long_context = vllm_config.kernel_config.long_context_kv
+    long_context.enabled = True
+    if case == "gpu_main_kv":
+        long_context.main_kv_placement = "gpu"
+    from vllm.v1.lane import lane_unsupported_reason
+
+    reason = lane_unsupported_reason(vllm_config)
+    assert ("static hot pool" if case == "static_hot_pool" else "GPU main K/V") in (
+        reason or ""
+    )
     assert PrefillLane.create(main, vllm_config) is None
+
+
+def test_lane_off_when_host_kv_has_no_lane_view(monkeypatch):
+    # The geometry fell back to the static hot pool: no rank warms up.
+    lane = object.__new__(PrefillLane)
+    lane.main = SimpleNamespace(
+        device=torch.device("cpu"), host_history=SimpleNamespace(lane_view=None)
+    )
+    lane._post_kv_placeholder = torch.empty(1)
+    calls = []
+    lane.runtime = SimpleNamespace(call=lambda fn: calls.append(fn))
+    lane.shutdown = lambda: calls.append("shutdown")
+    assert lane.finish_setup() is False
+    assert calls == ["shutdown"]
 
 
 @pytest.mark.parametrize(
@@ -387,6 +415,7 @@ def test_lane_stays_off_with_host_kv(monkeypatch):
     [
         ("plain", None),
         ("mtp", None),
+        ("host_kv", None),
         ("kv_connector", "KV connectors"),
         ("dflash", "'dflash'"),
         ("no_kv_only", "KV-only"),
@@ -404,8 +433,11 @@ def test_lane_unsupported_reason(monkeypatch, case, reason):
     monkeypatch.setenv(
         "VLLM_SM70_MTP_GDN_NATIVE_VERIFY", "1" if case == "native_verify" else "0"
     )
-    if case == "kv_connector":
+    if case in ("kv_connector", "host_kv"):
         vllm_config.kv_transfer_config = object()
+    # Host KV comes with the OffloadingConnector it requires.
+    vllm_config.kernel_config.long_context_kv.enabled = case == "host_kv"
+    monkeypatch.setenv("VLLM_SM70_HOST_KV_STATIC_HOT_POOL", "0")
     if case != "plain":
         vllm_config.speculative_config = SimpleNamespace(
             method="dflash" if case == "dflash" else "mtp",

@@ -172,6 +172,8 @@ class HistoryBlockPool(BlockPool):
         """Referenced IDs that must drain when freed: hid -> retire_after."""
         self._io_hids: dict[int, int] = {}
         self._dirty: set[int] = set()
+        self._lane_lent: dict[int, list[KVCacheBlock]] = {}
+        """Prefill lane job -> DONATED IDs lent as its hot slots."""
         self.keep_hids: frozenset[int] = frozenset()
         self.stats = {
             "cached_evicted_for_value": 0,
@@ -404,6 +406,23 @@ class HistoryBlockPool(BlockPool):
         )
         self._dirty.update(b.block_id for b in blocks)
         return blocks
+
+    def lend_lane(self, job_id: int, num_blocks: int) -> list[int]:
+        """Lend DONATED IDs above the floor to a prefill lane job: their
+        slots become the job's hot slots. They leave the donated queue, so
+        this step's roles claim them on every rank, and stay out of every
+        queue until ``return_lane``. Call before the request's allocation."""
+        blocks = self.donated_queue.popleft_n(num_blocks)
+        self._lane_lent[job_id] = blocks
+        self._dirty.update(b.block_id for b in blocks)
+        return [b.block_id for b in blocks]
+
+    def return_lane(self, job_id: int) -> None:
+        """Return a job's lent IDs once every rank has reported the job;
+        the next roles donate them back to the main hot region."""
+        blocks = self._lane_lent.pop(job_id)
+        self.donated_queue.append_n(blocks)
+        self._dirty.update(b.block_id for b in blocks)
 
     def finish_roles(self) -> SharedRegionStep:
         """Net role changes against the worker's view, after the final

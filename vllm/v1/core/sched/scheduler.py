@@ -487,6 +487,12 @@ class Scheduler(SchedulerInterface):
         )
         self.lane: PrefillLaneScheduler | None = None
         if vllm_config.prefill_lane_config.enabled:
+            # Host KV: lane jobs borrow hot slots from the shared hot region.
+            # Without it no worker starts a lane (no lane host-history view).
+            host_pool = self.host_history_pool
+            if host_pool is not None and not host_pool.elastic:
+                host_pool = None
+            ledger = self.kv_cache_manager.admission_ledger
             self.lane = PrefillLaneScheduler(
                 vllm_config,
                 mamba_align=self.need_mamba_block_aligned_split,
@@ -494,6 +500,12 @@ class Scheduler(SchedulerInterface):
                     self.mamba_state_block_size or self.cache_config.block_size
                 ),
                 use_eagle=self.use_eagle,
+                host_pool=host_pool,
+                host_geometry=(
+                    ledger.plan.geometry
+                    if host_pool is not None and ledger is not None
+                    else None
+                ),
             )
         # Sparse admission only retains replay/shared-prefix and periodic
         # boundaries. Materializing discarded states must not split the whole
@@ -1666,6 +1678,9 @@ class Scheduler(SchedulerInterface):
                 if new_blocks is None:
                     self._store_retry(request, "capacity", scheduled_timestamp)
                     # The request cannot be scheduled.
+                    if lane_end is not None:
+                        assert self.lane is not None
+                        self.lane.withdraw()
 
                     # NOTE: we need to untouch the request from the encode cache
                     # manager

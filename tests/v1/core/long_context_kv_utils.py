@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import torch
 
+from vllm.config import PrefillLaneConfig
 from vllm.config.kernel import LongContextKVConfig
 from vllm.v1.kv_cache_interface import (
     CircularBufferSpec,
@@ -104,6 +105,7 @@ def production_config(
             and long_context.main_kv_placement == "host"
             else None
         ),
+        prefill_lane_config=PrefillLaneConfig(),
     )
 
 

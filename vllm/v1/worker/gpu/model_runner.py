@@ -147,7 +147,10 @@ from vllm.v1.worker.mamba_utils import pad_mamba_block_table_widths
 from vllm.v1.worker.utils import KVBlockZeroer, clear_layer_kv_caches
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryStore
+    from vllm.v1.lane.jobs import LaneJob
 
 from vllm.v1.worker.workspace import lock_workspace
 
@@ -208,6 +211,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     # None from construction: shutdown reads it even when startup failed
     # before the KV cache was initialized.
     host_history: "HostHistoryStore | None" = None
+    # Set by the worker while it runs a prefill lane: queues the step's lane
+    # jobs after the step head below (host KV bindings, roles, zeroing).
+    submit_lane_jobs: "Callable[[list[LaneJob]], None] | None" = None
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         require_reusable_context()
@@ -2057,6 +2063,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
             if scheduler_output.new_block_ids_to_zero:
                 self._zero_block_ids(scheduler_output.new_block_ids_to_zero)
+            if scheduler_output.lane_jobs:
+                assert self.submit_lane_jobs is not None
+                self.submit_lane_jobs(scheduler_output.lane_jobs)
             if scheduler_output.total_num_scheduled_tokens == 0:
                 # No need to run the model.
                 empty_output = self.kv_connector.no_forward(scheduler_output)

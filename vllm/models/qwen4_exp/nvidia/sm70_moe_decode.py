@@ -326,8 +326,8 @@ def _tune_fp8_indexed_w13(block: "Qwen4ExpSparseMoeBlock") -> None:
     measure independently, can pick different launches, and every step waits
     for the slowest one. Rank 0 therefore runs W13 once per row count, with
     each token routed to eight distinct experts, and the other ranks import
-    its dispatch cache before capture. All layers share the shape, so the
-    first layer on a device is enough.
+    its dispatch cache before capture, as the coordinated dense warmup does.
+    All layers share the shape, so the first layer on a device is enough.
     """
     layer = block.experts
     device = block.gate.weight.device
@@ -354,28 +354,13 @@ def _tune_fp8_indexed_w13(block: "Qwen4ExpSparseMoeBlock") -> None:
             )
         torch.accelerator.synchronize(device)
 
-    from vllm.distributed.parallel_state import get_tp_group
     from vllm.model_executor.warmup.awq_sm70_warmup import (
-        _export_lut_bytes,
-        _import_lut_bytes,
+        _run_coordinated_dense_warmup,
     )
 
-    tp_group = get_tp_group()
-    if tp_group.world_size <= 1:
-        measure()
-        return
-    payload = None
-    if tp_group.rank_in_group == 0:
-        measure()
-        payload, _ = _export_lut_bytes(device)
-    payload = tp_group.broadcast_object(payload, src=0)
-    if tp_group.rank_in_group != 0:
-        # Without a cache to import a rank keeps its own measurement.
-        if payload is None:
-            measure()
-        else:
-            _import_lut_bytes(device, payload)
-    tp_group.barrier()
+    # Rank 0 measures and the other ranks import its dispatch cache; the
+    # replay that follows on every rank is an exact cache hit.
+    _run_coordinated_dense_warmup(measure, device, "Qwen4 FP8 MoE W13")
 
 
 def _project(

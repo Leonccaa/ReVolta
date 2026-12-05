@@ -7,7 +7,6 @@ import pytest
 import torch
 
 from vllm.config.compilation import CUDAGraphMode
-from vllm.distributed import parallel_state
 from vllm.model_executor.layers.fused_moe.experts.skinny_sm70_moe import (
     Nvfp4SkinnySm70Experts,
     _ScaleCaches,
@@ -536,62 +535,19 @@ def test_qwen4_fp8_w13_is_measured_for_every_decode_width(monkeypatch, fp8_block
 
     native = SimpleNamespace(fp8_moe_indexed_gated_w13_sm70_out=w13)
     monkeypatch.setattr(torch.ops, "_C", native, raising=False)
-    monkeypatch.setattr(
-        parallel_state, "get_tp_group", lambda: SimpleNamespace(world_size=1)
-    )
+    from vllm.model_executor.warmup import awq_sm70_warmup as warmup
+
+    coordinated = []
+
+    def run(measure, device, label):
+        coordinated.append((device, label))
+        measure()
+
+    monkeypatch.setattr(warmup, "_run_coordinated_dense_warmup", run)
     moe._tune_fp8_indexed_w13(fp8_block)
     moe._tune_fp8_indexed_w13(fp8_block)  # once per device
     assert seen == list(range(1, moe.MAX_ROWS + 1))
-
-
-@pytest.mark.parametrize("rank,payload", [(0, b"lut"), (1, b"lut"), (1, None)])
-def test_qwen4_fp8_w13_followers_import_the_leader_plan(
-    monkeypatch, fp8_block, rank, payload
-):
-    from vllm.model_executor.warmup import awq_sm70_warmup as warmup
-
-    fp8_block.gate = SimpleNamespace(weight=torch.empty(256, 2048))
-    monkeypatch.setattr(moe, "_fp8_w13_tuned_devices", set())
-    monkeypatch.setattr(torch.accelerator, "synchronize", lambda *args: None)
-    events: list[object] = []
-
-    def export(device):
-        events.append("export")
-        return payload, 1
-
-    native = SimpleNamespace(
-        fp8_moe_indexed_gated_w13_sm70_out=lambda *args: events.append("measure")
-    )
-    monkeypatch.setattr(torch.ops, "_C", native, raising=False)
-    monkeypatch.setattr(warmup, "_export_lut_bytes", export)
-    monkeypatch.setattr(
-        warmup,
-        "_import_lut_bytes",
-        lambda device, data: events.append(("import", data)),
-    )
-
-    def broadcast(obj, src):
-        assert src == 0
-        events.append("broadcast")
-        return payload
-
-    group = SimpleNamespace(
-        world_size=4,
-        rank_in_group=rank,
-        broadcast_object=broadcast,
-        barrier=lambda: events.append("barrier"),
-    )
-    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: group)
-    moe._tune_fp8_indexed_w13(fp8_block)
-    measured: list[object] = ["measure"] * moe.MAX_ROWS
-    expected: list[object]
-    if rank == 0:
-        expected = [*measured, "export", "broadcast", "barrier"]
-    elif payload is None:
-        expected = ["broadcast", *measured, "barrier"]
-    else:
-        expected = ["broadcast", ("import", payload), "barrier"]
-    assert events == expected
+    assert coordinated == [(torch.device("cpu"), "Qwen4 FP8 MoE W13")]
 
 
 @pytest.mark.parametrize(

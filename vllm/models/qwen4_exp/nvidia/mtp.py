@@ -980,6 +980,8 @@ class Qwen4ExpMTP(nn.Module, SupportsPP, Qwen4ExpMixtureOfExperts):
             backbone = self._sm70_decode_graph_model
             if backbone is None:
                 raise RuntimeError("SM70 Qwen3.8 MTP decode compiler was not prepared")
+        # Pass row_indices explicitly: an AOT-compiled backbone does not keep
+        # the default of a keyword-only parameter.
         return backbone(
             input_ids,
             positions,
@@ -987,6 +989,7 @@ class Qwen4ExpMTP(nn.Module, SupportsPP, Qwen4ExpMixtureOfExperts):
             intermediate_tensors,
             inputs_embeds,
             spec_step_idx=spec_step_idx,
+            row_indices=None,
         )
 
     def compute_logits(

@@ -67,7 +67,7 @@ vllm serve-epd /data/revolta/views/target-512k --encoder-device cpu --dtype half
 2. **Install on the encoder host.** On a host without an NVIDIA GPU, install `revolta-encoder`, the pure-Python package of the same release, preferably at the same version as `revolta` on the inference server (another release works if it has the same EC protocol version). `revolta-encoder` is not on PyPI yet: until the 0.2.2 release publishes it there, build and install it from a checkout of the release tag. On Linux, install the CPU build of PyTorch first so that pip does not fetch the CUDA build, then the build tools, so that the build uses that PyTorch:
 
    ```bash
-   version=0.2.2rc3   # the release tag of the inference server, without the leading v
+   version=0.2.2rc2   # the release tag of the inference server, without the leading v
    pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu   # Linux only
    pip install "setuptools>=77.0.3,<81" setuptools-scm setuptools-rust packaging wheel jinja2 cmake ninja "patchelf>=0.19.1.0"
    git clone --depth 1 --branch "v$version" https://github.com/Leonccaa/ReVolta.git

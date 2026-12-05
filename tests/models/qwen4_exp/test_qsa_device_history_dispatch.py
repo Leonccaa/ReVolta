@@ -323,12 +323,20 @@ def test_h4_reserves_configured_capture_width(monkeypatch, rows, host):
         indexer=SimpleNamespace(output_width=WIDTH),
         sm70_qsa_device_history=not host,
         sm70_qsa_host_history=host,
+        host_history=object() if host else None,
         _qsa_gpu_history_reserve_rows=rows,
         sm70_qsa_paged_int8_h6=False,
         qsa_draft_native_scales=None,
     )
     qsa_owner.Qwen4ExpQSAAttention.reserve_capture_workspace(layer)
     reserve.assert_called_once_with(rows, WIDTH)
+    # A host-admitted layer without host history (e.g. a GPU-placed draft)
+    # takes no H4 workspace.
+    if host:
+        reserve.reset_mock()
+        layer.host_history = None
+        qsa_owner.Qwen4ExpQSAAttention.reserve_capture_workspace(layer)
+        reserve.assert_not_called()
 
 
 @pytest.mark.parametrize(

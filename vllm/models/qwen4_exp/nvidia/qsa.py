@@ -1600,7 +1600,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         if not self.qsa_dcp_sharded:
             width = self.indexer.output_width
             if (
-                self.sm70_qsa_device_history or self.sm70_qsa_host_history
+                self.sm70_qsa_device_history
+                or (self.sm70_qsa_host_history and self.host_history is not None)
             ) and 0 < width <= QSA_GPU_HISTORY_MAX_WIDTH:
                 qsa_gpu_history_workspace(self._qsa_gpu_history_reserve_rows, width)
             if 0 < width <= DEVICE_HISTORY_MAX_WIDTH and (

@@ -293,8 +293,15 @@ def test_qfn_declares_lane_support():
     model_mod = pytest.importorskip("vllm.models.qwen4_exp.nvidia.model")
     ok, why = ls.lane_support(object.__new__(model_mod.Qwen4ExpForCausalLM))
     assert ok, why
-    ok, _ = ls.lane_support(object.__new__(model_mod.Qwen4ExpForConditionalGeneration))
-    assert not ok
+    # QFN checkpoints load the multimodal wrapper; it runs in a lane unless it
+    # has deepstack layers (per-step buffers).
+    wrapper = object.__new__(model_mod.Qwen4ExpForConditionalGeneration)
+    object.__setattr__(wrapper, "use_deepstack", False)
+    ok, why = ls.lane_support(wrapper)
+    assert ok, why
+    object.__setattr__(wrapper, "use_deepstack", True)
+    ok, why = ls.lane_support(wrapper)
+    assert not ok and "deepstack" in why
 
 
 def test_worker_reports_jobs_it_cannot_run():

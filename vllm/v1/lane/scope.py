@@ -142,21 +142,31 @@ def scoped_set(owner: object, name: str, value: Any) -> None:
         scope.state[(id(owner), name)] = value
 
 
-_LANE_SUPPORT: dict[type, tuple[tuple[str, ...], Callable[[Any], None] | None]] = {}
+_LANE_SUPPORT: dict[
+    type,
+    tuple[
+        tuple[str, ...],
+        Callable[[Any], None] | None,
+        Callable[[Any], str | None] | None,
+    ],
+] = {}
 
 
 def register_lane_support(
     model_cls: type,
     scoped: Iterable[str],
     reserve: Callable[[Any], None] | None = None,
+    unsupported: Callable[[Any], str | None] | None = None,
 ) -> None:
     """Declare that ``model_cls`` routes all its shared state through scopes.
 
     ``scoped`` lists what was moved (for logs and reviews). ``reserve(model)``
     runs inside the lane scope before memory profiling and creates the scoped
     buffers the profile warm-up does not reach (attention-only scratch).
+    ``unsupported(model)`` returns why a particular instance cannot run in a
+    lane (e.g. a variant with extra per-step state), or None.
     """
-    _LANE_SUPPORT[model_cls] = (tuple(scoped), reserve)
+    _LANE_SUPPORT[model_cls] = (tuple(scoped), reserve, unsupported)
 
 
 def _registration(model: object) -> tuple[type, tuple] | None:
@@ -171,7 +181,10 @@ def lane_support(model: object) -> tuple[bool, str]:
     found = _registration(model)
     if found is None:
         return False, f"{type(model).__name__} has not declared lane support"
-    cls, (scoped, _) = found
+    cls, (scoped, _, unsupported) = found
+    reason = unsupported(model) if unsupported is not None else None
+    if reason is not None:
+        return False, f"{type(model).__name__}: {reason}"
     return True, f"{cls.__name__}: {len(scoped)} scoped items"
 
 

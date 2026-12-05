@@ -2204,21 +2204,31 @@ def _reserve_lane_buffers(model: nn.Module) -> None:
 
 
 # Shared state moved behind vllm.v1.lane.scope, so a prefill lane may run this
-# model beside the main runner. The vision model (deepstack buffers) is not
-# declared.
+# model beside the main runner. QFN checkpoints load the multimodal wrapper;
+# multimodal requests never go to the lane (scheduler), and a variant with
+# deepstack layers is refused because they keep per-step buffers.
+_QWEN4EXP_LANE_SCOPED = (
+    "Qwen4ExpQSAAttention.topk_indices_buffer",
+    "Qwen4ExpQSAAttention DCP2 workspaces",
+    "nvfp4_sm70_moe raw-scale workspace and scale pointer tables",
+    "Qwen4ExpModel._mtp_hidden_buffer (qwen4exp_store_mtp_hidden)",
+    "Qwen4ExpNGramEmbedding.padded_buffer",
+    "QSAIndexer.skip_topk",
+    "flash_attn_v100 cu_seqlens cache key",
+    "SharedExperts output slots",
+)
 register_lane_support(
-    Qwen4ExpForCausalLM,
-    (
-        "Qwen4ExpQSAAttention.topk_indices_buffer",
-        "Qwen4ExpQSAAttention DCP2 workspaces",
-        "nvfp4_sm70_moe raw-scale workspace and scale pointer tables",
-        "Qwen4ExpModel._mtp_hidden_buffer (qwen4exp_store_mtp_hidden)",
-        "Qwen4ExpNGramEmbedding.padded_buffer",
-        "QSAIndexer.skip_topk",
-        "flash_attn_v100 cu_seqlens cache key",
-        "SharedExperts output slots",
-    ),
+    Qwen4ExpForCausalLM, _QWEN4EXP_LANE_SCOPED, reserve=_reserve_lane_buffers
+)
+register_lane_support(
+    Qwen4ExpForConditionalGeneration,
+    _QWEN4EXP_LANE_SCOPED,
     reserve=_reserve_lane_buffers,
+    unsupported=lambda model: (
+        "deepstack visual layers keep per-step buffers"
+        if getattr(model, "use_deepstack", False)
+        else None
+    ),
 )
 
 

@@ -14,33 +14,45 @@ from pathlib import Path
 from tools.pre_commit.check_env_metadata import read_metadata
 
 ROOT = Path(__file__).resolve().parents[1]
-POLICY = "vllm/revolta_profile.py:apply_revolta_profile"
+POLICY = "vllm/revolta_profiles"
+# The common tools and the model classes that hold the default tables.
+PROFILE_SOURCES = (
+    "vllm/revolta_profile.py",
+    "vllm/revolta_profiles/qwen_qsa.py",
+    "vllm/revolta_profiles/qwen38_flash_next.py",
+    "vllm/revolta_profiles/qwen4_35b_a3b.py",
+)
+
+
+def profile_tables(root: Path) -> dict[str, dict]:
+    """Literal *_DEFAULTS tables, at module or class level, by name."""
+    tables = {}
+    for source in PROFILE_SOURCES:
+        for node in ast.walk(ast.parse((root / source).read_text())):
+            if (
+                isinstance(node, ast.Assign)
+                and isinstance(node.targets[0], ast.Name)
+                and node.targets[0].id.endswith("_DEFAULTS")
+                and isinstance(node.value, ast.Dict)
+            ):
+                tables[node.targets[0].id] = ast.literal_eval(node.value)
+    return tables
 
 
 def collect(root: Path) -> tuple[dict, list[str]]:
     metadata, errors = read_metadata((root / "vllm/envs.py").read_text())
-    profile = root / "vllm/revolta_profile.py"
-    tables = {}
-    kernel_defaults = {}
-    for node in ast.parse(profile.read_text()).body:
-        if (
-            isinstance(node, ast.Assign)
-            and isinstance(node.targets[0], ast.Name)
-            and node.targets[0].id
-            in (
-                "COMMON_DEFAULTS",
-                "AWQ_DEFAULTS",
-                "NVFP4_DEFAULTS",
-                "CUSTOM_AR_DEFAULTS",
-            )
-        ):
-            tables[node.targets[0].id] = ast.literal_eval(node.value)
-        elif (
-            isinstance(node, ast.Assign)
-            and isinstance(node.targets[0], ast.Name)
-            and node.targets[0].id == "KERNEL_DEFAULTS"
-        ):
-            kernel_defaults = ast.literal_eval(node.value)
+    all_tables = profile_tables(root)
+    tables = {
+        name: all_tables[name]
+        for name in (
+            "COMMON_DEFAULTS",
+            "AWQ_DEFAULTS",
+            "NVFP4_DEFAULTS",
+            "CUSTOM_AR_DEFAULTS",
+        )
+        if name in all_tables
+    }
+    kernel_defaults = all_tables.get("KERNEL_DEFAULTS", {})
     for group, defaults in tables.items():
         for name, value in defaults.items():
             row = metadata.get(name)

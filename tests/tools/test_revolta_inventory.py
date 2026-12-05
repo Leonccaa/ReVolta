@@ -32,9 +32,7 @@ def test_missing_metadata_is_rejected(inventory, tmp_path, broken):
             '"VLLM_SM70_GREEDY_VERIFY": env_var(', '"VLLM_MISSING": env_var('
         )
     elif broken == "condition":
-        source = source.replace(
-            "vllm/revolta_profile.py:apply_revolta_profile", "missing_policy"
-        )
+        source = source.replace(inventory.POLICY, "missing_policy")
     elif broken == "format":
         source = source.replace("Only AWQ checkpoints", "missing_format")
     elif broken == "nvfp4_format":
@@ -43,9 +41,11 @@ def test_missing_metadata_is_rejected(inventory, tmp_path, broken):
         source = source.replace("no_p2p", "missing_interconnect")
     (tmp_path / "vllm").mkdir()
     (tmp_path / "vllm/envs.py").write_text(source)
-    (tmp_path / "vllm/revolta_profile.py").write_text(
-        (inventory.ROOT / "vllm/revolta_profile.py").read_text()
-    )
+    for profile_source in inventory.PROFILE_SOURCES:
+        (tmp_path / profile_source).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / profile_source).write_text(
+            (inventory.ROOT / profile_source).read_text()
+        )
     (tmp_path / "vllm/config").mkdir()
     (tmp_path / "vllm/config/kernel.py").write_text(
         (inventory.ROOT / "vllm/config/kernel.py").read_text()

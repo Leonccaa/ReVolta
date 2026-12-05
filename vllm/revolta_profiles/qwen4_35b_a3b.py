@@ -1,0 +1,295 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Qwen4-35B-A3B defaults: Qwen4MoeForConditionalGeneration.
+
+Takes the shared Qwen QSA tables in qwen_qsa.py; the speculative tables
+below are this model's alone. Measurement notes sit next to each value.
+"""
+
+from typing import TYPE_CHECKING, Any
+
+from vllm.logger import init_logger
+from vllm.revolta_profiles import qwen_qsa
+from vllm.revolta_profiles.base import RevoltaModelProfile, RevoltaProfileContext
+
+if TYPE_CHECKING:
+    from vllm.config.vllm import VllmConfig
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.revolta_profile import InterconnectMode
+
+logger = init_logger(__name__)
+
+
+class Qwen4_35BA3BProfile(RevoltaModelProfile):
+    QWEN_QSA_POLICY = True
+
+    # The GDN geometry the values below were measured with; another shape
+    # under this architecture name takes no defaults.
+    GDN_SHAPE = (
+        ("hidden_size", 2048),
+        ("linear_num_key_heads", 16),
+        ("linear_num_value_heads", 32),
+        ("linear_key_head_dim", 128),
+        ("linear_value_head_dim", 128),
+    )
+    # The Flash-Next TP4 batched-HC chain is built for hidden 2560 only, so
+    # the MTP and DFlash2 verify batches (2..64 rows) reach a fused HC only
+    # through the replicated packs. Custom all-reduce reports PCIe TP4 as
+    # fully connected, which would otherwise skip them. About 688.5 MiB more
+    # per rank for the target model; an admitted NVLink HC LL takes its own
+    # shard packs instead.
+    # At TP4 the model has 4 key and 8 value GDN heads per rank. With FP8
+    # weights and MTP3 on four PCIe V100s the native verifier raised
+    # single-request decode from 50.8 to 51.9 verification steps per second.
+    # DFlash2 replays states through the same verifier launch (width 8), so
+    # it takes it as well.
+    # The remaining routes were measured together on four PCIe V100s with
+    # NVFP4 weights and INT8 KV: single-request decode went from 17.2 to
+    # 10.8 ms per verification step with MTP3, and from 21.6 to 13.4 ms with
+    # DFlash2 and seven drafts.
+    QWEN4_35B_SPEC_DEFAULTS = {
+        "VLLM_SM70_QWEN38_HC_PREFER_REPLICATED": "1",
+        "VLLM_SM70_MTP_GDN_NATIVE_VERIFY": "1",
+        "VLLM_SM70_QWEN4_HC_ALLREDUCE_COMBINE": "1",
+        # The split-K4 GDN input projection: 6 us less per GDN layer for a
+        # packed copy of the projection weights, about 364 MiB per rank.
+        "VLLM_SM70_QWEN38_GDN_NO_PACK": "0",
+    }
+    # The draft vocabulary ranking only narrows what the drafter can propose;
+    # the target still verifies against the full vocabulary.
+    QWEN4_35B_MTP_DEFAULTS = {
+        "VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING": "qwen4_bpe_special",
+        "VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH": "1",
+    }
+    QWEN4_35B_SPEC_KERNEL_DEFAULTS = {
+        "sm70_qsa_device_history": True,
+        "sm70_qsa_input_batch": True,
+        # Long-chunk HC kernels: with the NVFP4 M64 expert prefill, 4K
+        # prompt processing went from 5,821 to 6,307 tokens per second.
+        "sm70_hc_down_fixed_order": True,
+    }
+    # The block-level FP8 expert decode needs its own weight layout, which
+    # the single-token compact route (on by default) would otherwise claim at
+    # load.
+    QWEN4_35B_SPEC_FP8_DEFAULTS = {
+        "VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE": "1",
+        "VLLM_SM70_FP8_MOE_LEGACY_SINGLE_TOKEN_COMPACT": "0",
+    }
+    # Audited for this model only, so other models keep their audit line.
+    QWEN4_35B_AUDITED_NAMES = tuple(
+        sorted(
+            set(QWEN4_35B_SPEC_DEFAULTS)
+            | set(QWEN4_35B_MTP_DEFAULTS)
+            | set(QWEN4_35B_SPEC_FP8_DEFAULTS)
+        )
+    )
+    # Measured fastest for thinking requests (four PCIe V100s); without
+    # thinking, 1 draft is faster from 3 requests up.
+    DFLASH2_K7_SCHEDULE = [(1, 1, 7), (2, 16, 3)]
+    # Images default to 1 MP each (see the ProcessingInfo).
+    MM_LIMITS = {"image": 16, "video": 1}
+
+    @classmethod
+    def has_gdn_shape(cls, model_config: Any) -> bool:
+        text = getattr(model_config, "hf_text_config", None)
+        return all(getattr(text, name, None) == value for name, value in cls.GDN_SHAPE)
+
+    @classmethod
+    def has_qsa_capability(cls, model_config: Any) -> bool:
+        if not qwen_qsa.has_qwen_qsa_capability(model_config):
+            logger.info_once(
+                "Qwen4-35B-A3B without QSA selector metadata; "
+                "ReVolta Qwen4-35B-A3B defaults are not applied."
+            )
+            return False
+        if not cls.has_gdn_shape(model_config):
+            logger.info_once(
+                "Qwen4MoeForConditionalGeneration with a GDN shape other than "
+                "Qwen4-35B-A3B's; ReVolta Qwen4-35B-A3B defaults are not applied."
+            )
+            return False
+        return True
+
+    @classmethod
+    def nvlink_auto_profile(cls, model_config: Any, mode: "InterconnectMode") -> bool:
+        from vllm import envs, revolta_profile
+
+        quantization = getattr(model_config, "quantization", None)
+        return (
+            mode == "nvlink"
+            and envs.VLLM_SM70_INTERCONNECT == "auto"
+            and (
+                quantization == "awq"
+                or revolta_profile.has_nvfp4_weights(model_config)
+                # The HC and NVLink paths do not depend on the expert weight
+                # format, and the official checkpoint is FP8.
+                or quantization == "fp8"
+            )
+        )
+
+    @classmethod
+    def mtp_defaults_to_async_scheduling(
+        cls, model_config: Any, mode: "InterconnectMode"
+    ) -> bool:
+        """GDN state replay needs synchronous scheduling, which puts the
+        scheduling and input preparation of the next step between two
+        verifier launches. For this model that host time is a larger share of
+        the step than the replay saves in KV memory, on any interconnect."""
+        return True
+
+    @classmethod
+    def env_defaults(
+        cls,
+        model_config: Any,
+        tensor_parallel_size: int,
+        *,
+        interconnect_mode: "InterconnectMode" = "pex_p2p",
+        speculative_method: str | None = None,
+        hybrid_serving: bool = False,
+        allow_shared_expert_overlap: bool = True,
+        kv_cache_dtype: str | None = None,
+        num_speculative_tokens_per_batch_size: list[tuple[int, int, int]] | None = None,
+        num_speculative_tokens: int | None = None,
+        mixed_prefill_step_latency_ms: float = 0,
+    ) -> dict[str, str]:
+        """Environment defaults of an admitted model, before native imports.
+
+        A later call may refine a value written here (EngineArgs may not
+        know the speculative method or the KV dtype that VllmConfig
+        resolves). Explicit environment values always win. AWQ takes no
+        format tier: the QPN banks need hidden 2560.
+        """
+        from vllm import revolta_profile
+
+        defaults = dict(qwen_qsa.COMMON_DEFAULTS)
+        planar_kv = kv_cache_dtype in qwen_qsa.PLANAR_KV_DTYPES
+        quantization = getattr(model_config, "quantization", None)
+        if revolta_profile.has_nvfp4_weights(model_config):
+            defaults.update(qwen_qsa.NVFP4_DEFAULTS)
+            if speculative_method == "dflash":
+                defaults.update(qwen_qsa.DFLASH_DEFAULTS)
+                if planar_kv:
+                    defaults.update(qwen_qsa.NVFP4_DFLASH_PLANAR_KV_DEFAULTS)
+            elif speculative_method == "mtp" and planar_kv:
+                defaults.update(
+                    qwen_qsa.mtp_planar_kv_defaults(
+                        num_speculative_tokens_per_batch_size, num_speculative_tokens
+                    )
+                )
+        elif quantization == "fp8" and speculative_method == "dflash":
+            # Not measured with FP8 weights: the NVFP4 values, since the
+            # graphs follow the speculative method rather than the format.
+            defaults.update(qwen_qsa.DFLASH_DEFAULTS)
+            if planar_kv:
+                defaults.update(qwen_qsa.NVFP4_DFLASH_PLANAR_KV_DEFAULTS)
+        if speculative_method in ("mtp", "dflash"):
+            defaults.update(cls.QWEN4_35B_SPEC_DEFAULTS)
+            if speculative_method == "mtp":
+                defaults.update(cls.QWEN4_35B_MTP_DEFAULTS)
+            if quantization == "fp8":
+                defaults.update(cls.QWEN4_35B_SPEC_FP8_DEFAULTS)
+        qwen_qsa.add_interconnect_and_serving_defaults(
+            defaults,
+            interconnect_mode=interconnect_mode,
+            speculative_method=speculative_method,
+            nvlink_auto=cls.nvlink_auto_profile(model_config, interconnect_mode),
+            hybrid_serving=hybrid_serving,
+        )
+        return defaults
+
+    @classmethod
+    def apply_env_defaults(cls, model_config: Any, *args: Any, **kwargs: Any) -> None:
+        from vllm import revolta_profile
+
+        revolta_profile._apply_profile_defaults(
+            cls.env_defaults(model_config, *args, **kwargs)
+        )
+
+    @classmethod
+    def apply_engine_defaults(
+        cls, engine_args: "EngineArgs", model_config: Any, ctx: RevoltaProfileContext
+    ) -> None:
+        cls.apply_env_defaults(
+            model_config,
+            engine_args.tensor_parallel_size,
+            interconnect_mode=ctx.interconnect_mode,
+            speculative_method=(engine_args.speculative_config or {}).get("method"),
+            hybrid_serving=qwen_qsa.is_hybrid_serving(model_config, ctx),
+            allow_shared_expert_overlap=not (
+                engine_args.enable_expert_parallel or engine_args.enable_dbo
+            ),
+        )
+        qwen_qsa.apply_serving_arguments(engine_args, model_config, ctx)
+
+    @classmethod
+    def speculative_config_defaults(
+        cls, engine_args: "EngineArgs", spec: Any, lookup_source: Any
+    ) -> dict[str, Any]:
+        model_config = spec.target_model_config
+        return qwen_qsa.speculative_config_defaults(
+            engine_args,
+            spec,
+            lookup_source,
+            nvlink_auto=lambda mode: cls.nvlink_auto_profile(model_config, mode),
+            async_mtp=lambda mode: cls.mtp_defaults_to_async_scheduling(
+                model_config, mode
+            ),
+            dflash2_k7_schedule=cls.DFLASH2_K7_SCHEDULE,
+        )
+
+    @classmethod
+    def refine_config(
+        cls, vllm_config: "VllmConfig", ctx: RevoltaProfileContext
+    ) -> None:
+        parallel = vllm_config.parallel_config
+        cls.apply_env_defaults(
+            vllm_config.model_config,
+            parallel.tensor_parallel_size,
+            interconnect_mode=ctx.interconnect_mode,
+            speculative_method=getattr(vllm_config.speculative_config, "method", None),
+            allow_shared_expert_overlap=not (
+                parallel.enable_expert_parallel or parallel.enable_dbo
+            ),
+            hybrid_serving=ctx.serving,
+        )
+
+    @classmethod
+    def refine_resolved_config(
+        cls, vllm_config: "VllmConfig", ctx: RevoltaProfileContext
+    ) -> None:
+        parallel = vllm_config.parallel_config
+        cls.apply_env_defaults(
+            vllm_config.model_config,
+            parallel.tensor_parallel_size,
+            interconnect_mode=ctx.interconnect_mode,
+            speculative_method=getattr(vllm_config.speculative_config, "method", None),
+            allow_shared_expert_overlap=not (
+                parallel.enable_expert_parallel or parallel.enable_dbo
+            ),
+            **qwen_qsa.refine_resolved_args(vllm_config),
+        )
+
+    @classmethod
+    def has_spec_profile(cls, vllm_config: "VllmConfig") -> bool:
+        spec = vllm_config.speculative_config
+        return spec is not None and spec.method in ("mtp", "dflash")
+
+    @classmethod
+    def skinny_moe_default(cls, vllm_config: "VllmConfig") -> bool:
+        """The block-level Skinny decode of MTP and DFlash2 needs the option;
+        its prompt processing matches TurboMind."""
+        return cls.has_spec_profile(vllm_config)
+
+    @classmethod
+    def kernel_config_defaults(cls, vllm_config: "VllmConfig") -> dict[str, Any]:
+        if cls.has_spec_profile(vllm_config):
+            return cls.QWEN4_35B_SPEC_KERNEL_DEFAULTS
+        return {}
+
+    @classmethod
+    def audited_names(cls, model_config: Any) -> tuple[str, ...]:
+        return cls.QWEN4_35B_AUDITED_NAMES if cls.has_gdn_shape(model_config) else ()
+
+    @classmethod
+    def mm_limits_default(cls) -> dict[str, int] | None:
+        return cls.MM_LIMITS

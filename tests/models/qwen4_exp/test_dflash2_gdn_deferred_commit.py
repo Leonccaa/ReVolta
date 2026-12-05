@@ -28,6 +28,7 @@ def _make_vllm_config(
     explicit_fused: bool = False,
     spec_state_replay: bool | None = None,
     tp_size: int = 4,
+    value_heads: int = 32,
     dtype: torch.dtype = torch.float16,
     ssm_dtype: str = "float32",
     quantization: str = "awq",
@@ -60,7 +61,12 @@ def _make_vllm_config(
             dtype=dtype,
             quantization=quantization,
             architecture="Qwen4ExpForConditionalGeneration",
-            hf_text_config=NS(linear_key_head_dim=128, linear_value_head_dim=128),
+            hf_text_config=NS(
+                linear_num_key_heads=16,
+                linear_num_value_heads=value_heads,
+                linear_key_head_dim=128,
+                linear_value_head_dim=128,
+            ),
         ),
         cache_config=NS(
             mamba_cache_mode="align",
@@ -87,6 +93,8 @@ def _patch_sm70(monkeypatch):
     ("overrides", "expected"),
     [
         pytest.param({}, True, id="async-awq"),
+        pytest.param({"tp_size": 2}, True, id="async-awq-tp2"),
+        pytest.param({"tp_size": 2, "value_heads": 48}, False, id="other-tp2-shape"),
         pytest.param({"quantization": "modelopt_fp4"}, False, id="nvfp4"),
         pytest.param({"method": "mtp"}, False, id="mtp"),
         pytest.param({"method": "dflash_ddtree"}, False, id="ddtree"),
@@ -247,14 +255,16 @@ def _ref_gdn_step(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0),
     reason="requires SM70",
 )
-@pytest.mark.parametrize("num_reqs", [1, 2, 4, 8])
+@pytest.mark.parametrize(
+    "num_reqs,h,hv", [(n, 4, 12) for n in (1, 2, 4, 8)] + [(4, 8, 16)]
+)
 @torch.inference_mode()
-def test_sm70_gdn_verify_deferred_q8_matches_reference_and_graph(num_reqs):
+def test_sm70_gdn_verify_deferred_q8_matches_reference_and_graph(num_reqs, h, hv):
     if not hasattr(torch.ops._C, "sm70_gdn_verify_out"):
         pytest.skip("requires sm70_gdn_verify_out")
 
     torch.manual_seed(2026 + num_reqs)
-    h, hv, kd = 4, 12, 128
+    kd = 128
     width = 8  # DFlash2 q=8 (7 drafts + 1 anchor)
     scale = kd**-0.5
     device = torch.device("cuda")

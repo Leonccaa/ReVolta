@@ -67,9 +67,9 @@ def native_gdn_workspace(monkeypatch):
     return manager
 
 
-@pytest.mark.parametrize("runner_v2", [True, False], ids=["v2", "v1"])
+@pytest.mark.parametrize("runner_v2,tp", [(True, 1), (False, 1), (True, 2)])
 def test_native_gdn_prefill_workspace_reuse(
-    monkeypatch, local_gdn_model, native_gdn_workspace, runner_v2
+    monkeypatch, local_gdn_model, native_gdn_workspace, runner_v2, tp
 ):
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", str(int(runner_v2)))
     config = create_vllm_config(
@@ -80,8 +80,8 @@ def test_native_gdn_prefill_workspace_reuse(
         hidden_size=256,
         hidden_act="silu",
         rms_norm_eps=1e-6,
-        linear_num_key_heads=4,
-        linear_num_value_heads=12,
+        linear_num_key_heads=4 if tp == 1 else 16,
+        linear_num_value_heads=12 if tp == 1 else 32,
         linear_key_head_dim=128,
         linear_value_head_dim=128,
         linear_conv_kernel_dim=4,
@@ -97,7 +97,7 @@ def test_native_gdn_prefill_workspace_reuse(
     with monkeypatch.context() as patch:
         for source in (base, linear, parameter):
             patch.setattr(source, "get_tensor_model_parallel_rank", lambda: 0)
-            patch.setattr(source, "get_tensor_model_parallel_world_size", lambda: 1)
+            patch.setattr(source, "get_tensor_model_parallel_world_size", lambda: tp)
         patch.delenv("VLLM_SM70_GDN_NATIVE_PREFILL", raising=False)
         patch.setattr(
             qwen_gdn.current_platform, "is_device_capability", lambda c: c == 70
@@ -121,12 +121,13 @@ def test_native_gdn_prefill_workspace_reuse(
 
     manager.lock()
     max_tokens = config.scheduler_config.max_num_batched_tokens
-    full = qwen_gdn._sm70_native_gdn_prefill_workspace(max_tokens)
+    heads = 12 if tp == 1 else 16
+    full = qwen_gdn._sm70_native_gdn_prefill_workspace(max_tokens, heads)
     storage = full[0].untyped_storage().data_ptr()
     for tokens in (1, 255, max_tokens):
         assert all(
             buf.untyped_storage().data_ptr() == storage
-            for buf in qwen_gdn._sm70_native_gdn_prefill_workspace(tokens)
+            for buf in qwen_gdn._sm70_native_gdn_prefill_workspace(tokens, heads)
         )
 
 
@@ -795,6 +796,8 @@ def test_native_gdn_prefill_mrv2_mixed_batch(
         ("qwen4", "native"),
         ("qwen4_wide", "wide"),
         ("qwen4_wide_disabled", "native"),
+        ("qwen4_wide_tp2", "native"),
+        ("qwen4_wrong_k_tp2", "tilelang"),
         ("disabled", "tilelang"),
         ("v1", "tilelang"),
         ("q_shape", "tilelang"),
@@ -832,7 +835,12 @@ def test_native_gdn_prefill_dispatch(monkeypatch, case, expected):
     )
     calls: list[tuple[str, Any]] = []
     tokens = {"1": 1, "qwen4": 3344}.get(case, 256)
-    num_v_heads = 8 if case.startswith("qwen4") else 11 if case == "v_shape" else 12
+    if case.endswith("tp2"):
+        num_v_heads = 16
+    elif case.startswith("qwen4"):
+        num_v_heads = 8
+    else:
+        num_v_heads = 11 if case == "v_shape" else 12
     wide_case = case.startswith("qwen4_wide")
     batch = 2 if wide_case else 1
     chunks = (tokens + 63) // 64
@@ -884,12 +892,12 @@ def test_native_gdn_prefill_dispatch(monkeypatch, case, expected):
         ),
         raising=False,
     )
+    num_k_heads = 8 if case == "qwen4_wide_tp2" else 4
     q = torch.zeros(
-        (1, tokens, 3 if case == "q_shape" else 4, 128),
-        dtype=torch.float16,
+        (1, tokens, 3 if case == "q_shape" else num_k_heads, 128), dtype=torch.float16
     )
     k = torch.zeros(
-        (1, tokens, 3 if case == "k_shape" else 4, 128), dtype=torch.float16
+        (1, tokens, 3 if case == "k_shape" else num_k_heads, 128), dtype=torch.float16
     )
     v = torch.zeros((1, tokens, num_v_heads, 128), dtype=torch.float16)
     operand_heads = 12 if case == "v_shape" else num_v_heads
@@ -913,7 +921,7 @@ def test_native_gdn_prefill_dispatch(monkeypatch, case, expected):
     offsets = torch.arange(batch + 1, dtype=torch.int32) * (chunks // batch)
     with set_current_vllm_config(VllmConfig()):
         op = qwen_gdn.ChunkGatedDeltaRule()
-    op._sm70_gdn_prefill_roofline = case == "qwen4_wide"
+    op._sm70_gdn_prefill_roofline = case in ("qwen4_wide", "qwen4_wide_tp2")
     out, final_state = op(
         q=q,
         k=k,
@@ -2888,8 +2896,10 @@ def test_sm70_qwen_gdn_spec_commit_route_is_compile_stable(
     assert calls == ["layer.0"]
 
 
-@pytest.mark.parametrize("tokens", [128, 1024, 1536, 4096, 8192])
-def test_sm70_native_gdn_prefill_wide_recurrence_cuda(tokens):
+@pytest.mark.parametrize(
+    "tokens,tp", [(t, 4) for t in (128, 1024, 1536, 4096, 8192)] + [(1024, 2)]
+)
+def test_sm70_native_gdn_prefill_wide_recurrence_cuda(tokens, tp):
     from vllm.platforms import current_platform
 
     if not (
@@ -2902,12 +2912,13 @@ def test_sm70_native_gdn_prefill_wide_recurrence_cuda(tokens):
     def operand(heads):
         return torch.randn(1, tokens, heads, 128, dtype=torch.float16, device="cuda")
 
-    q = torch.nn.functional.normalize(operand(4).float(), dim=-1).half()
-    k = torch.nn.functional.normalize(operand(4).float(), dim=-1).half()
-    v = operand(8)
-    gate = -torch.rand(1, tokens, 8, device="cuda")
+    h, hv = 16 // tp, 32 // tp
+    q = torch.nn.functional.normalize(operand(h).float(), dim=-1).half()
+    k = torch.nn.functional.normalize(operand(h).float(), dim=-1).half()
+    v = operand(hv)
+    gate = -torch.rand(1, tokens, hv, device="cuda")
     beta = torch.rand_like(gate)
-    state = torch.randn(2, 8, 128, 128, device="cuda") * 0.05
+    state = torch.randn(2, hv, 128, 128, device="cuda") * 0.05
     op = torch.ops.vllm_sm70_fn_prefill.gdn_chunk_fwd_fused_sm70
     split = tokens // 2 - 1
     cu = torch.tensor([0, split, tokens], dtype=torch.int32, device="cuda")
@@ -2921,8 +2932,8 @@ def test_sm70_native_gdn_prefill_wide_recurrence_cuda(tokens):
         device="cuda",
     )
 
-    def setup(launch_op):
-        a = torch.empty(1, tokens, 8, 64, device="cuda", dtype=torch.float16)
+    def setup(launch_op, q, k, v, gate, beta, state):
+        a = torch.empty(1, tokens, v.shape[2], 64, device="cuda", dtype=torch.float16)
         p = torch.empty_like(a)
         g = torch.empty_like(gate)
         out = torch.empty_like(v)
@@ -2954,9 +2965,24 @@ def test_sm70_native_gdn_prefill_wide_recurrence_cuda(tokens):
 
         return launch, out, final
 
-    wide = setup(torch.ops.vllm_sm70_fn_prefill.gdn_chunk_fwd_fused_wide_sm70)
-    baseline = setup(op)
-    for launch, _, _ in (wide, baseline):
+    operands = (q, k, v, gate, beta, state)
+    if tp == 2:
+        # The two K4/V8 groups are independent. Compare both output and state
+        # to two launches of the existing TP4 instance with 16-column tiles.
+        baseline = [
+            setup(op, *(part.contiguous() for part in parts))
+            for parts in zip(
+                *(t.chunk(2, dim=2) for t in operands[:-1]),
+                state.chunk(2, dim=1),
+                strict=True,
+            )
+        ]
+        target_op = op
+    else:
+        baseline = [setup(op, *operands)]
+        target_op = torch.ops.vllm_sm70_fn_prefill.gdn_chunk_fwd_fused_wide_sm70
+    wide = setup(target_op, *operands)
+    for launch, _, _ in (wide, *baseline):
         launch()
     if tokens == 1024:
         graph = torch.cuda.CUDAGraph()
@@ -2964,5 +2990,7 @@ def test_sm70_native_gdn_prefill_wide_recurrence_cuda(tokens):
             wide[0]()
         wide[1].zero_()
         graph.replay()
-    torch.testing.assert_close(wide[1], baseline[1], atol=2e-3, rtol=2e-3)
-    torch.testing.assert_close(wide[2], baseline[2], atol=2e-3, rtol=2e-3)
+    ref_out = torch.cat([out for _, out, _ in baseline], dim=2)
+    ref_state = torch.cat([final for _, _, final in baseline], dim=1)
+    torch.testing.assert_close(wide[1], ref_out, atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(wide[2], ref_state, atol=2e-3, rtol=2e-3)

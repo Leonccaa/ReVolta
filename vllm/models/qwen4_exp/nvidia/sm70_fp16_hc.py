@@ -1038,14 +1038,17 @@ def enable_qwen38_sm70_fp16_fused_hc(
 
     enabled_count = 0
     config = vllm_config or get_current_vllm_config()
-    tp4 = config.parallel_config.tensor_parallel_size == 4
+    tp_size = config.parallel_config.tensor_parallel_size
+    tp4 = tp_size == 4
     mtp_batch = _mtp_batch_runtime_contract(config)
     matmul = torch.backends.cuda.matmul
     fp32_partials = not matmul.allow_fp16_reduced_precision_reduction
+    # TP2 admits only the Qwen4 replicated packs, which need no TP transport;
+    # the TP4 shard packs, HC LL and the Qwen3.8 chain stay TP4-only below.
     concurrent_batch = bool(
         envs.VLLM_SM70_QWEN38_BATCH_FASTPATH
         and _batch_runtime_contract(config)
-        and tp4
+        and tp_size in (2, 4)
         # MTP uses the concurrent schedule when its partials are FP32.
         and (not mtp_batch or (envs.VLLM_SM70_MTP_HC_BATCH and fp32_partials))
     )

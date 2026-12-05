@@ -64,18 +64,18 @@ vllm serve-epd /data/revolta/views/target-512k --encoder-device cpu --dtype half
 
    Add `--video-pruning` if a Flash-Next encoder will run with `--video-pruning-rate` above 0; only the PyTorch backend supports that. Copy the directory to the encoder host and **serve it under the same path string** that the inference server uses as `--model` (here `/data/revolta/views/target-512k`), for example by mounting it at that path in a container.
 
-2. **Install on the encoder host.** On a host without an NVIDIA GPU, install `revolta-encoder`, the pure-Python package of the same release, preferably at the same version as `revolta` on the inference server (another release works if it has the same EC protocol version). `revolta-encoder` is not on PyPI yet: until the 0.2.2 release publishes it there, build and install it from a checkout of the release tag. On Linux, install the CPU build of PyTorch first so that pip does not fetch the CUDA build, then the build tools, so that the build uses that PyTorch:
+2. **Install on the encoder host.** On a host without an NVIDIA GPU, install `revolta-encoder`, the pure-Python package of the same release, preferably at the same version as `revolta` on the inference server (another release works if it has the same EC protocol version). `revolta-encoder` is not on PyPI yet: until the 0.2.2 release publishes it there, build it from a checkout of the release tag. The source build below works on Linux only; for macOS, see the end of this step. On Linux, install the CPU build of PyTorch first so that pip does not fetch the CUDA build, then the build tools, so that the build uses that PyTorch:
 
    ```bash
    version=0.2.2rc2   # the release tag of the inference server, without the leading v
-   pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu   # Linux only
-   pip install "setuptools>=77.0.3,<81" setuptools-scm setuptools-rust packaging wheel jinja2 cmake ninja "patchelf>=0.19.1.0"
+   pip install torch==2.10.0 torchvision==0.25.0 --index-url https://download.pytorch.org/whl/cpu
+   pip install "setuptools>=77.0.3,<81" "setuptools-scm>=8.0" "setuptools-rust>=1.9.0" "packaging>=24.2" wheel jinja2 "cmake>=3.26.1" ninja "patchelf>=0.19.1.0"
    git clone --depth 1 --branch "v$version" https://github.com/Leonccaa/ReVolta.git
    cd ReVolta
    VLLM_TARGET_DEVICE=empty SETUPTOOLS_SCM_PRETEND_VERSION=$version pip install . --no-build-isolation
    ```
 
-   `VLLM_TARGET_DEVICE=empty` makes the build produce the `revolta-encoder` package instead of `revolta`; it compiles nothing and needs no CUDA Toolkit. The pip installation from PyPI (`pip install revolta-encoder==0.2.2`) will be available with the 0.2.2 release.
+   `VLLM_TARGET_DEVICE=empty` makes the build produce the `revolta-encoder` package instead of `revolta`; it compiles nothing and needs no CUDA Toolkit. **Do not run this on macOS:** `setup.py` replaces `empty` with `cpu` there and then fails on a requirements file that the release does not contain. Build the wheel on a Linux machine instead, with the same commands but `pip wheel . --no-build-isolation --no-deps -w dist` as the last one, copy the `revolta_encoder-<version>-py3-none-any.whl` file from `dist` (the package is pure Python) to the Mac, and install it there with `pip install revolta_encoder-<version>-py3-none-any.whl`. The pip installation from PyPI (`pip install revolta-encoder==0.2.2`) will be available with the 0.2.2 release.
 
    `revolta-encoder` selects the CPU platform when no accelerator is present. To run a CPU encoder on a host that has NVIDIA GPUs and the full `revolta` package, start it with `VLLM_TARGET_DEVICE=cpu`.
 
@@ -117,7 +117,7 @@ The encoder hands its embeddings to the inference server through one of two conn
 - **A pause on the first connection.** The first transfer, and the first one after the encoder restarts, waits while the two sides exchange their memory descriptors.
 - **A larger encoder cache on the encoder.** With NIXL the encoder does not look up its own `ec_cpu_bytes` region to skip an image it has already encoded; it reuses an image only while the image is in its GPU encoder cache, whose size follows the encoder's `--max-num-batched-tokens`. At 8,192 tokens that cache holds about one large image, so the images of a multi-image request push each other out and are all encoded again on every request: in our tests with 16 MP images, a six-image request took 72–79 s, against 22 s with the shared directory. Start the encoder with `--max-num-batched-tokens 131072` or another value large enough for a request's images; the same request then took 21.9 s, with already-seen images encoded in about 0.2 s, for about 5 GB more GPU memory on an RTX 3090. The shared directory does not need this, since its encoder skips an image whose file already exists, and `serve-epd` always uses the shared directory.
 
-**NIXL is not installed with ReVolta.** The public image and the `revolta` and `revolta-encoder` wheels do not include it. To use `ec_enable_nixl`, install a NIXL release that matches the PyTorch version in your environment (`nixl` or, for CUDA hosts, `nixl-cu12`, from PyPI) on both hosts yourself.
+**NIXL is not installed with ReVolta.** The public image and the `revolta` and `revolta-encoder` wheels do not include it. To use `ec_enable_nixl`, install it on both hosts yourself with `pip install nixl`. ReVolta imports `nixl._api`, which the `nixl` package provides; it picks the matching backend package (`nixl-cu12` or `nixl-cu13`) from the CUDA major version of the PyTorch in your environment. Installing `nixl-cu12` alone does not provide that module, and the connector then fails at startup.
 
 The [proxy README](../examples/disaggregated/disaggregated_encoder/README.md) has the sizing rules and NIXL's open issues.
 

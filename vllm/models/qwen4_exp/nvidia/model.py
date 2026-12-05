@@ -96,9 +96,10 @@ from vllm.transformers_utils.configs.qwen4_exp import (
     Qwen4ExpTextConfig,
 )
 from vllm.utils.math_utils import cdiv
-from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
+from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, direct_register_custom_op
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, get_kv_quant_mode
+from vllm.v1.lane.scope import scoped_buffer
 
 from ..config import Qwen4ExpConfig
 from . import sm70_moe_decode
@@ -1207,7 +1208,11 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                     (sample_hidden_states.shape[-1], multi_hidden.shape[-1]), dim=-1
                 )
                 sample_hidden_states = sample_hidden_states.contiguous()
-            self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
+            # Through an opaque op: the compiled graph would otherwise bake
+            # in the main runner's buffer, which a prefill lane must not write.
+            torch.ops.vllm.qwen4exp_store_mtp_hidden(
+                self._mtp_hidden_buffer, multi_hidden
+            )
         elif hc_sp:
             sample_hidden_states = sp_all_gather(sample_hidden_states)[:num_tokens]
         if aux_hidden_states is not None:
@@ -1772,7 +1777,10 @@ class Qwen4ExpForCausalLM(
         return self.get_topk_tokens_and_logits_with_fallback(hidden_states, top_k)
 
     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
-        return self.model._mtp_hidden_buffer
+        buf = self.model._mtp_hidden_buffer
+        if buf is None:
+            return None
+        return scoped_buffer(buf, "mtp_hidden", buf)
 
     def get_mrope_input_positions(
         self,
@@ -2179,3 +2187,24 @@ __all__ = [
     "Qwen4ExpModel",
     "Qwen4ExpSparseMoeBlock",
 ]
+
+
+def qwen4exp_store_mtp_hidden(buf: torch.Tensor, hidden: torch.Tensor) -> None:
+    """Copy the pre-mixer multi-stream hidden state for the MTP drafter.
+
+    The main runner writes ``buf``; a prefill lane writes its own copy
+    (vllm.v1.lane.scope), which get_mtp_target_hidden_states() returns there.
+    """
+    scoped_buffer(buf, "mtp_hidden", buf)[: hidden.shape[0]].copy_(hidden)
+
+
+def qwen4exp_store_mtp_hidden_fake(buf: torch.Tensor, hidden: torch.Tensor) -> None:
+    return None
+
+
+direct_register_custom_op(
+    op_name="qwen4exp_store_mtp_hidden",
+    op_func=qwen4exp_store_mtp_hidden,
+    mutates_args=["buf"],
+    fake_impl=qwen4exp_store_mtp_hidden_fake,
+)

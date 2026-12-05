@@ -666,8 +666,6 @@ def sparse_attention(
         heads == 8
         and codec is INT8
         and 2 * q.shape[0] >= _SM70_QSA_GROUPED_PAGE4_QUERIES
-        and out.is_contiguous()
-        and current_platform.is_device_capability(70)
         and _qsa_is_page4_prefill()
     )
     native_shape = (

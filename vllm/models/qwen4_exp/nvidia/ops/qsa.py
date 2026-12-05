@@ -2974,7 +2974,7 @@ def _qsa_page4_h8_pseudo_rows(
     # Both groups of four Q heads read the same KV head and selection.
     shape = (2 * q.shape[0], 4, 256)
     return (
-        q.reshape(shape).contiguous(),
+        q.reshape(shape),
         indices.repeat_interleave(2, dim=0),
         requests.repeat_interleave(2, dim=0),
         positions.repeat_interleave(2, dim=0),
@@ -3727,8 +3727,6 @@ def _qsa_sparse_paged_attention_sm70_xqa_page4(
     v_scale: float,
 ) -> torch.Tensor | None:
     if q.shape[1] == 8:
-        if not out.is_contiguous():
-            return None
         q4, indices, requests, positions, out4 = _qsa_page4_h8_pseudo_rows(
             q, logical_indices, token_to_req, query_positions, out
         )

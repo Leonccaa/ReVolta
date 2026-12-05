@@ -226,6 +226,11 @@ def use_thread_local_forward_context() -> None:
     _thread_state.ctx = None
 
 
+def drop_thread_local_forward_context() -> None:
+    """Undo use_thread_local_forward_context for the calling thread."""
+    _thread_state.__dict__.pop("ctx", None)
+
+
 def has_thread_local_forward_context() -> bool:
     return "ctx" in _thread_state.__dict__
 

@@ -19,18 +19,23 @@ from vllm.v1.worker.workspace import WorkspaceManager
 
 
 @pytest.mark.parametrize(
-    "quant,tp,hidden,skinny,sm70,expected",
+    "quant,tp,hidden,inter,shared_inter,skinny,sm70,expected",
     [
-        ("modelopt_fp4", 4, 2048, True, True, True),
-        ("modelopt_mixed", 4, 2048, True, True, True),
-        ("fp8", 4, 2048, True, True, False),
-        ("modelopt_fp4", 4, 2560, True, True, False),
-        ("modelopt_fp4", 2, 2048, True, True, False),
-        ("modelopt_fp4", 4, 2048, False, True, False),
-        ("modelopt_fp4", 4, 2048, True, False, False),
+        ("modelopt_fp4", 4, 2048, 128, 128, True, True, True),
+        ("modelopt_mixed", 4, 2048, 128, 128, True, True, True),
+        ("fp8", 4, 2048, 128, 128, True, True, False),
+        ("modelopt_fp4", 4, 2560, 128, 128, True, True, False),
+        ("modelopt_fp4", 2, 2048, 256, 256, True, True, True),
+        ("modelopt_fp4", 2, 2048, 128, 128, True, True, False),
+        ("modelopt_fp4", 2, 2048, 256, 128, True, True, False),
+        ("modelopt_fp4", 3, 2048, 192, 192, True, True, False),
+        ("modelopt_fp4", 4, 2048, 128, 128, False, True, False),
+        ("modelopt_fp4", 4, 2048, 128, 128, True, False, False),
     ],
 )
-def test_qwen4_block_candidate(monkeypatch, quant, tp, hidden, skinny, sm70, expected):
+def test_qwen4_block_candidate(
+    monkeypatch, quant, tp, hidden, inter, shared_inter, skinny, sm70, expected
+):
     monkeypatch.setattr(moe.current_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(moe.current_platform, "is_device_capability", lambda _: sm70)
     method = ModelOptNvFp4FusedMoE.__new__(ModelOptNvFp4FusedMoE)
@@ -45,17 +50,17 @@ def test_qwen4_block_candidate(monkeypatch, quant, tp, hidden, skinny, sm70, exp
                 ep_size=1,
                 pcp_size=1,
                 hidden_dim=hidden,
-                intermediate_size_per_partition=128,
+                intermediate_size_per_partition=inter,
                 experts_per_token=8,
             ),
         ),
         shared_expert=SimpleNamespace(
             gate_up_proj=SimpleNamespace(
-                weight=torch.empty(256, 2048, device="meta"),
+                weight=torch.empty(2 * shared_inter, 2048, device="meta"),
                 quant_method=UnquantizedLinearMethod(),
             ),
             down_proj=SimpleNamespace(
-                weight=torch.empty(2048, 128, device="meta"),
+                weight=torch.empty(2048, shared_inter, device="meta"),
                 quant_method=UnquantizedLinearMethod(),
             ),
         ),
@@ -143,13 +148,24 @@ def test_qwen4_q8_draft_opt_in_preserves_qpn8_fallback(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "clamp,corrected,expected",
-    [(None, False, True), (7.0, False, False), (None, True, False)],
+    "tp,inter,clamp,corrected,expected",
+    [
+        (4, 128, None, False, True),
+        (4, 128, 7.0, False, False),
+        (4, 128, None, True, False),
+        (2, 256, None, False, True),
+    ],
 )
-def test_loaded_experts_admission(clamp, corrected, expected):
+def test_loaded_experts_admission(tp, inter, clamp, corrected, expected):
     runner = moe.MoERunner.__new__(moe.MoERunner)
     torch.nn.Module.__init__(runner)
-    runner.can_defer_tp_reduce = lambda: True
+    runner.moe_config = SimpleNamespace(
+        tp_size=tp,
+        ep_size=1,
+        pcp_size=1,
+        is_sequence_parallel=False,
+        intermediate_size_per_partition=inter,
+    )
     runner.routed_scaling_factor = 1.0
     runner.router = (
         SimpleNamespace(e_score_correction_bias=torch.ones(256))
@@ -158,16 +174,23 @@ def test_loaded_experts_admission(clamp, corrected, expected):
     )
     experts = Nvfp4SkinnySm70Experts.__new__(Nvfp4SkinnySm70Experts)
     experts.quant_config = SimpleNamespace(gemm1_clamp_limit=clamp)
+    runner._quant_method = SimpleNamespace(
+        moe_kernel=SimpleNamespace(
+            fused_experts=experts, output_is_reduced=lambda: False
+        ),
+    )
     layer = SimpleNamespace(
         runner=runner,
-        quant_method=SimpleNamespace(moe_kernel=SimpleNamespace(fused_experts=experts)),
+        moe_config=runner.moe_config,
+        quant_method=runner._quant_method,
         activation=moe.MoEActivation.SILU,
-        w13_weight=torch.empty(256, 256, 1024, dtype=torch.uint8, device="meta"),
-        w2_weight=torch.empty(256, 2048, 64, dtype=torch.uint8, device="meta"),
+        w13_weight=torch.empty(256, 2 * inter, 1024, dtype=torch.uint8, device="meta"),
+        w2_weight=torch.empty(256, 2048, inter // 2, dtype=torch.uint8, device="meta"),
     )
     assert moe._loaded_experts(SimpleNamespace(experts=layer)) is (
         experts if expected else None
     )
+    assert runner.can_defer_tp_reduce() is (tp == 4)
 
 
 @pytest.mark.parametrize(
@@ -232,30 +255,14 @@ def test_qwen4_forward_or_original(
 
 
 @pytest.mark.parametrize(
-    "rows,fused_projection,first",
-    [
-        (1, True, ["joint"]),
-        (4, True, ["joint"]),
-        (5, True, ["joint"]),
-        (8, True, ["joint"]),
-        (10, True, ["joint"]),
-        (12, True, ["joint"]),
-        (15, True, ["joint"]),
-        (16, True, ["joint"]),
-        (17, True, ["joint"]),
-        (24, True, ["joint"]),
-        (32, True, ["joint"]),
-        (40, True, ["joint"]),
-        (48, True, ["joint"]),
-        (64, True, ["joint"]),
-    ],
+    "rows,inter",
+    [(rows, 128) for rows in (1, 4, 5, 8, 10, 12, 15, 16, 17, 24, 32, 40, 48, 64)]
+    + [(40, 256), (64, 256)],
 )
-def test_qwen4_native_stage_order(monkeypatch, rows, fused_projection, first):
+def test_qwen4_native_stage_order(monkeypatch, rows, inter):
     manager = WorkspaceManager(torch.device("cpu"))
     monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
     monkeypatch.setattr(moe, "current_workspace_manager", lambda: manager)
-    reserved = moe._workspace(moe.MAX_ROWS)
-    manager.lock()
     calls = []
     # A stand-in namespace: on a host with the built extension the real
     # operators would otherwise answer for the ones this test leaves out.
@@ -270,10 +277,9 @@ def test_qwen4_native_stage_order(monkeypatch, rows, fused_projection, first):
             native, name, lambda *args, label=label: calls.append(label), raising=False
         )
     joint = "qwen38_router_shared_up_batch_fp32_sm70_out"
-    if fused_projection:
-        monkeypatch.setattr(
-            native, joint, lambda *args: calls.append("joint"), raising=False
-        )
+    monkeypatch.setattr(
+        native, joint, lambda *args: calls.append("joint"), raising=False
+    )
 
     def plan(weights, perm, gids, goff, logits):
         assert logits.shape == (rows, 256)
@@ -288,7 +294,7 @@ def test_qwen4_native_stage_order(monkeypatch, rows, fused_projection, first):
         calls.append("plan")
 
     def w13(*args):
-        assert args[7] == 8 and args[8].shape == (8 * rows, 128)
+        assert args[7] == 8 and args[8].shape == (8 * rows, inter)
         assert args[9:] == (
             rows,
             4
@@ -300,18 +306,20 @@ def test_qwen4_native_stage_order(monkeypatch, rows, fused_projection, first):
         )
         calls.append("w13_silu")
 
-    def w2(out, inter, *args):
-        assert out.shape == (rows, 2048) and inter.shape == (8 * rows, 128)
-        assert args[-4].shape == (rows, 128)
-        assert args[-3].shape == (2048, 128) and args[-2].shape == (1, 2048)
+    def w2(out, inter_slots, *args):
+        assert out.shape == (rows, 2048) and inter_slots.shape == (8 * rows, inter)
+        assert args[-4].shape == (rows, inter)
+        assert args[-3].shape == (2048, inter) and args[-2].shape == (1, 2048)
         calls.append("w2_reduce_shared")
 
     def w2_f32(*args):
+        assert args[0].shape == (8 * rows, inter)
         assert args[9].shape == (rows, 2048)
         assert args[9].data_ptr() == reserved[7].data_ptr()
         calls.append("w2_reduce_f32")
 
     def shared_f32(out, x, act, down, gate, scratch):
+        assert act.shape == (rows, inter) and down.shape == (2048, inter)
         assert scratch.data_ptr() == reserved[7].data_ptr()
         calls.append("shared_add")
 
@@ -334,8 +342,8 @@ def test_qwen4_native_stage_order(monkeypatch, rows, fused_projection, first):
         gate=SimpleNamespace(weight=torch.zeros((256, 2048), **fp16)),
         shared_expert_gate=SimpleNamespace(weight=torch.empty((1, 2048), **fp16)),
         shared_expert=SimpleNamespace(
-            gate_up_proj=SimpleNamespace(weight=torch.zeros((256, 2048), **fp16)),
-            down_proj=SimpleNamespace(weight=torch.empty((2048, 128), **fp16)),
+            gate_up_proj=SimpleNamespace(weight=torch.zeros((2 * inter, 2048), **fp16)),
+            down_proj=SimpleNamespace(weight=torch.empty((2048, inter), **fp16)),
         ),
         experts=SimpleNamespace(w13_weight=None, w2_weight=None),
         _sm70_moe_shared_up=None,
@@ -345,11 +353,19 @@ def test_qwen4_native_stage_order(monkeypatch, rows, fused_projection, first):
     experts._scale_caches = _ScaleCaches(
         [], [], torch.empty(0), torch.empty(0), torch.empty(0), torch.empty(0)
     )
+    monkeypatch.setattr(moe, "_fp8_enabled", lambda: False)
+    monkeypatch.setattr(moe, "_enabled", lambda: True)
+    monkeypatch.setattr(moe, "_loaded_experts", lambda _: experts)
+    moe.reserve_capture_workspace(block)
+    manager.lock()
+    reserved = moe._workspace(moe.MAX_ROWS, inter)
+    assert reserved[1].shape == (moe.MAX_ROWS, inter)
+    assert reserved[6].shape == (moe.MAX_ROWS * 8, inter)
     assert moe._local_output(x, block, experts).shape == x.shape
     final = ["w2_reduce_shared"] if rows <= 40 else ["w2_reduce_f32", "shared_add"]
-    assert calls == [*first, "plan", "w13_silu", *final]
+    assert calls == ["joint", "plan", "w13_silu", *final]
     packed = block._sm70_moe_shared_up
-    assert packed.shape == (8, 128, 2, 32, 8)
+    assert packed.shape == (inter // 16, 128, 2, 32, 8)
     block.shared_expert.gate_up_proj.weight.fill_(1)
     moe.refresh_shared_up(block)
     assert block._sm70_moe_shared_up is packed

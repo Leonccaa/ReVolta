@@ -14,7 +14,6 @@ from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.experts.skinny_sm70_moe import (
     Nvfp4SkinnySm70Experts,
     skinny_w1_splitk,
-    use_qwen4_skinny_decode,
 )
 from vllm.model_executor.layers.fused_moe.router.fused_topk_router import (
     FusedTopKRouter,
@@ -52,6 +51,7 @@ MAX_ROWS = 64
 
 def is_candidate(block: "Qwen4ExpSparseMoeBlock", config: "VllmConfig") -> bool:
     moe = block.experts.moe_config
+    intermediate = moe.intermediate_size_per_partition
     shared = block.shared_expert
     method = block.experts.quant_method
     return (
@@ -61,19 +61,15 @@ def is_candidate(block: "Qwen4ExpSparseMoeBlock", config: "VllmConfig") -> bool:
         and config.lora_config is None
         and isinstance(method, ModelOptNvFp4FusedMoE)
         and method.experts_cls is Nvfp4SkinnySm70Experts
-        and (block.tp_size, moe.dp_size, moe.ep_size, moe.pcp_size) == (4, 1, 1, 1)
-        and use_qwen4_skinny_decode(
-            1,
-            moe.hidden_dim,
-            moe.intermediate_size_per_partition,
-            block.n_routed_experts,
-            moe.experts_per_token,
-        )
+        and (block.tp_size, intermediate) in ((4, 128), (2, 256))
+        and (moe.dp_size, moe.ep_size, moe.pcp_size) == (1, 1, 1)
+        and (moe.hidden_dim, block.n_routed_experts, moe.experts_per_token)
+        == (2048, 256, 8)
         and shared is not None
         and isinstance(shared.gate_up_proj.quant_method, UnquantizedLinearMethod)
         and isinstance(shared.down_proj.quant_method, UnquantizedLinearMethod)
-        and shared.gate_up_proj.weight.shape == (256, 2048)
-        and shared.down_proj.weight.shape == (2048, 128)
+        and shared.gate_up_proj.weight.shape == (2 * intermediate, 2048)
+        and shared.down_proj.weight.shape == (2048, intermediate)
         and current_platform.is_cuda()
         and current_platform.is_device_capability(70)
     )
@@ -83,13 +79,14 @@ def _loaded_experts(
     block: "Qwen4ExpSparseMoeBlock",
 ) -> Nvfp4SkinnySm70Experts | None:
     layer = block.experts
+    intermediate = layer.moe_config.intermediate_size_per_partition
     kernel = layer.quant_method.moe_kernel
     experts = kernel.fused_experts if kernel is not None else None
     runner = layer.runner
     if (
         type(experts) is Nvfp4SkinnySm70Experts
         and isinstance(runner, MoERunner)
-        and runner.can_defer_tp_reduce()
+        and runner.has_local_tp_output()
         and type(runner.router) is FusedTopKRouter
         and runner.router.top_k == 8
         and runner.router.renormalize
@@ -97,8 +94,8 @@ def _loaded_experts(
         and runner.routed_scaling_factor == 1.0
         and layer.activation == MoEActivation.SILU
         and experts.quant_config.gemm1_clamp_limit is None
-        and layer.w13_weight.shape == (256, 256, 1024)
-        and layer.w2_weight.shape == (256, 2048, 64)
+        and layer.w13_weight.shape == (256, 2 * intermediate, 1024)
+        and layer.w2_weight.shape == (256, 2048, intermediate // 2)
     ):
         return experts
     return None
@@ -239,16 +236,16 @@ def _fp8_runner(block: "Qwen4ExpSparseMoeBlock") -> MoERunner | None:
 _ROUTED_F32_SCRATCH: dict[torch.device, torch.Tensor] = {}
 
 
-def _workspace(rows: int) -> list[torch.Tensor]:
+def _workspace(rows: int, intermediate: int) -> list[torch.Tensor]:
     slots = rows * 8
     workspace = current_workspace_manager().get_simultaneous(
         ((rows, 256), torch.float16),
-        ((rows, 128), torch.float16),
+        ((rows, intermediate), torch.float16),
         ((rows, 8), torch.float32),
         ((slots,), torch.int32),
         ((slots,), torch.int32),
         ((slots + 1,), torch.int32),
-        ((slots, 128), torch.float16),
+        ((slots, intermediate), torch.float16),
     )
     device = workspace[0].device
     if device not in _ROUTED_F32_SCRATCH:
@@ -308,7 +305,7 @@ def reserve_capture_workspace(block: "Qwen4ExpSparseMoeBlock") -> None:
         assert shared is not None
         _packed_shared_up(block, shared)
         experts._get_scale_caches()
-        _workspace(MAX_ROWS)
+        _workspace(MAX_ROWS, shared.down_proj.weight.shape[1])
 
 
 _fp8_w13_tuned_devices: set[torch.device] = set()
@@ -386,7 +383,9 @@ def _local_output(
     assert shared is not None
     layer = block.experts
     scales = experts._get_scale_caches()
-    logits, shared_act, weights, perm, gids, goff, inter, routed_f32 = _workspace(rows)
+    logits, shared_act, weights, perm, gids, goff, inter, routed_f32 = _workspace(
+        rows, shared.down_proj.weight.shape[1]
+    )
     _project(
         x,
         block.gate.weight,

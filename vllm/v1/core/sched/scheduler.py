@@ -49,7 +49,7 @@ from vllm.v1.core.kv_cache_hit_contract import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
-from vllm.v1.core.sched.lane import PrefillLaneScheduler
+from vllm.v1.core.sched.lane import PrefillLaneScheduler, lane_block_ids
 from vllm.v1.core.sched.mixed_prefill import MixedPrefillBudget
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -1761,7 +1761,12 @@ class Scheduler(SchedulerInterface):
                     request.num_computed_tokens = num_computed_tokens
                     self.lane.issue(
                         request,
-                        self.kv_cache_manager.get_block_ids(request_id),
+                        lane_block_ids(
+                            self.kv_cache_manager.get_blocks(request_id),
+                            self.kv_cache_config.kv_cache_groups,
+                            lane_end,
+                            self.lane.mamba_align,
+                        ),
                         lane_end,
                     )
                     self._inflight_prefills.add(request)
@@ -1972,7 +1977,10 @@ class Scheduler(SchedulerInterface):
             ),
         )
         if self.lane is not None:
-            scheduler_output.lane_jobs = self.lane.take_jobs(new_block_ids_to_zero)
+            (
+                scheduler_output.lane_jobs,
+                scheduler_output.new_block_ids_to_zero,
+            ) = self.lane.take_jobs(new_block_ids_to_zero)
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
         # 1. Plan the KV cache store

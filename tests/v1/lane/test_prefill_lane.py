@@ -260,7 +260,7 @@ def test_worker_reports_jobs_it_cannot_run():
     out = Worker._attach_lane_report(worker, EMPTY_MODEL_RUNNER_OUTPUT, idle=True)
     assert out is not EMPTY_MODEL_RUNNER_OUTPUT
     assert out.lane_report.failed == {4, 5} and not out.lane_report.finished
-    assert not hasattr(EMPTY_MODEL_RUNNER_OUTPUT, "lane_report")
+    assert EMPTY_MODEL_RUNNER_OUTPUT.lane_report is None  # shared object untouched
     # Reported once.
     again = Worker._attach_lane_report(worker, EMPTY_MODEL_RUNNER_OUTPUT, idle=True)
     assert again is EMPTY_MODEL_RUNNER_OUTPUT

@@ -25,11 +25,13 @@ from typing import TYPE_CHECKING
 from vllm import envs
 from vllm.logger import init_logger
 from vllm.v1.core.sched.output import NewRequestData
+from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.lane.jobs import LaneJob, LaneReport
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
+    from vllm.v1.kv_cache_interface import KVCacheGroupSpec
     from vllm.v1.outputs import ModelRunnerOutput
     from vllm.v1.request import Request
 
@@ -61,6 +63,42 @@ class LaneStats:
     aborted: int = 0
     lane_tokens: int = 0
     lane_time: float = 0.0
+
+
+def lane_block_ids(
+    blocks: KVCacheBlocks,
+    kv_cache_groups: list[KVCacheGroupSpec],
+    end: int,
+    mamba_align: bool,
+) -> tuple[list[int], ...]:
+    """Block IDs for a lane job.
+
+    In align mode a request allocated in one go up to ``end`` has a real
+    Mamba state block only where it ends; the slots before it are null. The
+    main path advances such state chunk by chunk in its last block, and so
+    does the lane: null state slots before the last one point at that block,
+    which holds the running state between lane chunks.
+    """
+    block_ids = blocks.get_block_ids()
+    if not mamba_align:
+        return block_ids
+    lane_ids: list[list[int]] = []
+    for group, group_blocks, ids in zip(
+        kv_cache_groups, blocks.blocks, block_ids, strict=True
+    ):
+        if not isinstance(group.kv_cache_spec, MambaSpec):
+            lane_ids.append(ids)
+            continue
+        last = (end - 1) // group.kv_cache_spec.block_size
+        running = group_blocks[last]
+        assert not running.is_null, "align mode allocates the end state block"
+        lane_ids.append(
+            [
+                running.block_id if i < last and block.is_null else block.block_id
+                for i, block in enumerate(group_blocks)
+            ]
+        )
+    return tuple(lane_ids)
 
 
 class PrefillLaneScheduler:
@@ -159,20 +197,32 @@ class PrefillLaneScheduler:
         self._pending.append(job)
         self.stats.jobs += 1
 
-    def take_jobs(self, new_block_ids_to_zero: list[int] | None) -> list[LaneJob]:
-        """Jobs issued in this step. Their new blocks are zeroed by the main
-        runner at the head of the step."""
+    def take_jobs(
+        self, new_block_ids_to_zero: list[int] | None
+    ) -> tuple[list[LaneJob], list[int] | None]:
+        """Jobs issued in this step, and the step's remaining blocks to zero.
+
+        A job's new blocks move from ``new_block_ids_to_zero`` into
+        ``job.zero_block_ids``: the worker zeroes them on the main stream
+        before it hands the job to the lane. Leaving them in the step's list
+        as well would zero them a second time at the head of the main
+        forward, after the lane may already have written them.
+        """
         jobs, self._pending = self._pending, []
-        if new_block_ids_to_zero:
-            zeroed = set(new_block_ids_to_zero)
-            for job in jobs:
-                job.zero_block_ids = [
-                    block_id
-                    for ids in job.new_req.block_ids
-                    for block_id in ids
-                    if block_id in zeroed
-                ]
-        return jobs
+        if not jobs or not new_block_ids_to_zero:
+            return jobs, new_block_ids_to_zero
+        zeroed = set(new_block_ids_to_zero)
+        taken: set[int] = set()
+        for job in jobs:
+            job.zero_block_ids = [
+                block_id
+                for ids in job.new_req.block_ids
+                for block_id in ids
+                if block_id in zeroed
+            ]
+            taken.update(job.zero_block_ids)
+        remaining = [b for b in new_block_ids_to_zero if b not in taken]
+        return jobs, remaining
 
     def update(self, report: LaneReport | None) -> list[Request]:
         """Apply the reports every rank has made. Returns the aborted requests

@@ -300,3 +300,52 @@ def test_aggregator_keeps_reports_without_output():
     out = aggregator.aggregate([_rank_output(LaneReport(finished={3})), _rank_output()])
     assert out.lane_report.finished == {3}
     assert aggregator.aggregate([_rank_output(), _rank_output()]).lane_report is None
+
+
+def test_take_jobs_moves_job_blocks_out_of_the_step_zero_list():
+    from types import SimpleNamespace
+
+    from vllm.v1.core.sched.lane import PrefillLaneScheduler
+    from vllm.v1.lane.jobs import LaneJob
+
+    job = LaneJob(
+        job_id=1,
+        new_req=SimpleNamespace(block_ids=([3, 4, 5],)),  # type: ignore[arg-type]
+        end=100,
+    )
+    holder = SimpleNamespace(_pending=[job])
+    jobs, remaining = PrefillLaneScheduler.take_jobs(holder, [1, 4, 5, 9])  # type: ignore[arg-type]
+    assert jobs == [job] and holder._pending == []
+    assert job.zero_block_ids == [4, 5]
+    # Zeroed once, by the worker before the lane starts; never again by the
+    # main forward of the same step.
+    assert remaining == [1, 9]
+    holder._pending = []
+    assert PrefillLaneScheduler.take_jobs(holder, [7]) == ([], [7])  # type: ignore[arg-type]
+
+
+def test_lane_block_ids_point_null_state_slots_at_the_running_block():
+    from types import SimpleNamespace
+
+    from vllm.v1.core.sched.lane import lane_block_ids
+    from vllm.v1.kv_cache_interface import MambaSpec
+
+    def blk(i, null=False):
+        return SimpleNamespace(block_id=i, is_null=null)
+
+    attn = SimpleNamespace(kv_cache_spec=object())
+    mamba = SimpleNamespace(kv_cache_spec=MambaSpec.__new__(MambaSpec))
+    object.__setattr__(mamba.kv_cache_spec, "block_size", 100)
+    attn_blocks = [blk(10), blk(11), blk(12), blk(13)]
+    # Hit at 0, end 350: state blocks 0..2 null, the end block (index 3) real.
+    state_blocks = [blk(0, True), blk(0, True), blk(0, True), blk(42)]
+    blocks = SimpleNamespace(
+        blocks=(attn_blocks, state_blocks),
+        get_block_ids=lambda: ([10, 11, 12, 13], [0, 0, 0, 42]),
+    )
+    ids = lane_block_ids(blocks, [attn, mamba], end=350, mamba_align=True)  # type: ignore[arg-type]
+    assert ids == ([10, 11, 12, 13], [42, 42, 42, 42])
+    assert lane_block_ids(blocks, [attn, mamba], 350, mamba_align=False) == (  # type: ignore[arg-type]
+        [10, 11, 12, 13],
+        [0, 0, 0, 42],
+    )

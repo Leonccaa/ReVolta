@@ -66,7 +66,7 @@ def make_ple_lookup(monkeypatch, x, placement, qsl, context):
     lookup.ngram_heads = 1
     lookup.layer_name = "test_lookup"
     lookup.ngram_embedding = lambda ids, **_: x[ids]
-    lookup.wait_offloaded_output = lambda hidden, count: x[:count]
+    lookup.wait_offloaded_output = lambda hidden, count, io=None: x[:count]
     monkeypatch.setattr(ple_layer, "is_offload_process", lambda: False)
 
     def write_ids(ids, starts, ngram, out, prefix):

@@ -584,6 +584,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         ngram_context: torch.Tensor | None,
         aux_hidden_states: list[torch.Tensor] | None = None,
         hc_sp: bool = False,
+        ple_offload_io: tuple | None = None,
         dual_moe_partials: bool = False,
         row_indices: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | HCTensorParallelPartial, torch.Tensor]:
@@ -614,6 +615,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 input_ids,
                 query_start_loc,
                 ngram_context,
+                ple_offload_io=ple_offload_io,
                 **hc_kwargs,
             )
 
@@ -1076,6 +1078,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
         query_start_loc: torch.Tensor | None = None,
         ngram_context: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
+        ple_offload_io: tuple | None = None,
     ) -> torch.Tensor | IntermediateTensors:
         # Keep the compiled signature unchanged: AOT compilation binds
         # keyword-only parameters without their defaults.
@@ -1087,6 +1090,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
             query_start_loc,
             ngram_context,
             deepstack_input_embeds,
+            ple_offload_io,
             hc_sp=False,
         )
 
@@ -1099,6 +1103,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
         query_start_loc: torch.Tensor | None = None,
         ngram_context: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
+        ple_offload_io: tuple | None = None,
         *,
         hc_sp: bool,
     ) -> torch.Tensor | IntermediateTensors:
@@ -1148,6 +1153,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                 input_ids=input_ids,
                 query_start_loc=query_start_loc,
                 ngram_context=ngram_context,
+                ple_offload_io=ple_offload_io,
                 **aux_kwargs,
                 **hc_kwargs,
                 **moe_kwargs,
@@ -1299,6 +1305,7 @@ class _Qwen4ExpDecodeGraphModel(nn.Module):
         query_start_loc: torch.Tensor | None = None,
         ngram_context: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
+        ple_offload_io: tuple | None = None,
     ) -> torch.Tensor | IntermediateTensors:
         return self._target_model.forward(
             input_ids,
@@ -1308,6 +1315,7 @@ class _Qwen4ExpDecodeGraphModel(nn.Module):
             query_start_loc,
             ngram_context,
             deepstack_input_embeds,
+            ple_offload_io,
         )
 
 
@@ -1337,6 +1345,7 @@ class _Qwen4ExpHcSpModel(nn.Module):
         query_start_loc: torch.Tensor | None = None,
         ngram_context: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
+        ple_offload_io: tuple | None = None,
     ) -> torch.Tensor | IntermediateTensors:
         return self._target_model._forward_layout(
             input_ids,
@@ -1346,6 +1355,7 @@ class _Qwen4ExpHcSpModel(nn.Module):
             query_start_loc,
             ngram_context,
             deepstack_input_embeds,
+            ple_offload_io,
             hc_sp=True,
         )
 
@@ -2089,6 +2099,7 @@ class Qwen4ExpForConditionalGeneration(
             query_start_loc=kwargs.get("query_start_loc"),
             ngram_context=kwargs.get("ngram_context"),
             deepstack_input_embeds=deepstack_input_embeds,
+            ple_offload_io=kwargs.get("ple_offload_io"),
             hc_sp=kwargs.get("hc_sp") is True,
         )
         if inputs_embeds is not None and get_pp_group().is_first_rank:

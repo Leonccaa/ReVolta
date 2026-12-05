@@ -2149,12 +2149,10 @@ class EngineArgs:
         self.tokenizer = model_config.tokenizer
 
         self._check_feature_supported()
-        from vllm.revolta_profile import (
-            all_visible_devices_sm70,
-            apply_revolta_profile,
-            frontend_interconnect_mode,
-            has_nvfp4_weights,
-            is_hy4_flash,
+        from vllm.revolta_profile import apply_revolta_profile, has_nvfp4_weights
+        from vllm.revolta_profiles import (
+            get_revolta_model_profile,
+            revolta_profile_context,
         )
 
         api_server = getattr(usage_context, "name", None) == "OPENAI_API_SERVER"
@@ -2163,29 +2161,39 @@ class EngineArgs:
             and model_config.is_hybrid
             and model_config.runner_type == "generate"
         )
-        hy4_serving = api_server and is_hy4_flash(model_config)
-        # The profile controls whether the 1Cat MTP defaults apply.
-        revolta_profile_enabled = apply_revolta_profile(
+        model_profile = get_revolta_model_profile(model_config)
+        ctx = revolta_profile_context(
             model_config,
             self.tensor_parallel_size,
-            is_sm70=all_visible_devices_sm70(),
-            interconnect_mode=frontend_interconnect_mode(
-                disable_custom_all_reduce=self.disable_custom_all_reduce
-            ),
-            speculative_method=(self.speculative_config or {}).get("method"),
-            # Hy4 serving environment defaults use the serving-only path.
-            hybrid_serving=hybrid_serving or hy4_serving,
-            allow_shared_expert_overlap=not (
-                self.enable_expert_parallel or self.enable_dbo
-            ),
+            disable_custom_all_reduce=self.disable_custom_all_reduce,
+            serving=api_server,
         )
+        # The profile controls whether the 1Cat MTP defaults apply.
+        if model_profile is not None:
+            revolta_profile_enabled = ctx.admitted
+            if revolta_profile_enabled:
+                model_profile.apply_engine_defaults(self, model_config, ctx)
+        else:
+            revolta_profile_enabled = apply_revolta_profile(
+                model_config,
+                self.tensor_parallel_size,
+                is_sm70=ctx.is_sm70,
+                interconnect_mode=ctx.interconnect_mode,
+                speculative_method=(self.speculative_config or {}).get("method"),
+                hybrid_serving=hybrid_serving,
+                allow_shared_expert_overlap=not (
+                    self.enable_expert_parallel or self.enable_dbo
+                ),
+            )
         use_sm70_mtp_graph_defaults = self._maybe_apply_sm70_mtp_defaults(
             usage_context, model_config
         )
-        qwen_qsa_profile = revolta_profile_enabled and not is_hy4_flash(model_config)
+        qwen_qsa_profile = revolta_profile_enabled and model_profile is None
         revolta_hybrid_serving = qwen_qsa_profile and hybrid_serving
-        revolta_hy4_serving = revolta_profile_enabled and hy4_serving
-        if revolta_hybrid_serving or revolta_hy4_serving:
+        revolta_profile_serving = (
+            revolta_profile_enabled and model_profile is not None and api_server
+        )
+        if revolta_hybrid_serving:
             if self.enable_prefix_caching is None:
                 self.enable_prefix_caching = True
             if self.max_num_seqs is None:
@@ -2194,7 +2202,7 @@ class EngineArgs:
                 self.max_num_batched_tokens is None
                 and self.enable_chunked_prefill is not False
             ):
-                self.max_num_batched_tokens = 8192 if revolta_hybrid_serving else 2048
+                self.max_num_batched_tokens = 8192
         self._set_default_chunked_prefill_and_prefix_caching_args(model_config)
         self._set_default_reasoning_config_args()
         sliding_window: int | None = None
@@ -2755,7 +2763,7 @@ class EngineArgs:
             optimization_level=self.optimization_level,
             performance_mode=self.performance_mode,
             revolta_hybrid_serving=revolta_hybrid_serving,
-            revolta_hy4_serving=revolta_hy4_serving,
+            revolta_profile_serving=revolta_profile_serving,
             weight_transfer_config=self.weight_transfer_config,
             shutdown_timeout=self.shutdown_timeout,
             shutdown_reap_timeout=self.shutdown_reap_timeout,

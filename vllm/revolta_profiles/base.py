@@ -1,0 +1,97 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Base class for the per-model ReVolta defaults and the facts they read.
+
+Imported by vllm.revolta_profile before torch; keep module imports light.
+"""
+
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from vllm.config.cache import CacheDType
+    from vllm.config.vllm import VllmConfig
+    from vllm.engine.arg_utils import EngineArgs
+    from vllm.revolta_profile import InterconnectMode
+
+
+@dataclass(frozen=True)
+class RevoltaProfileContext:
+    """What a profile class may read; built by revolta_profile_context().
+
+    EngineArgs builds one before VllmConfig exists, without device IDs for
+    the interconnect query. VllmConfig builds its own with the local TP4
+    device IDs. Profile classes read these fields and never probe again.
+    """
+
+    is_sm70: bool
+    # The common gate: SM70, TP4, FP16 and the model's QSA metadata.
+    admitted: bool
+    interconnect_mode: "InterconnectMode"
+    # EngineArgs: the OpenAI API server. VllmConfig only knows serving from
+    # the flags EngineArgs passes, which already include admission.
+    serving: bool
+
+
+def revolta_profile_context(
+    model_config: Any,
+    tensor_parallel_size: int,
+    *,
+    disable_custom_all_reduce: bool,
+    serving: bool,
+    device_ids: tuple[int, ...] = (),
+) -> RevoltaProfileContext:
+    import torch
+
+    from vllm import revolta_profile
+
+    is_sm70 = revolta_profile.all_visible_devices_sm70()
+    return RevoltaProfileContext(
+        is_sm70=is_sm70,
+        admitted=(
+            is_sm70
+            and tensor_parallel_size == 4
+            and revolta_profile.has_qsa_capability(model_config)
+            and getattr(model_config, "dtype", None) == torch.float16
+        ),
+        interconnect_mode=revolta_profile.frontend_interconnect_mode(
+            disable_custom_all_reduce=disable_custom_all_reduce,
+            device_ids=device_ids,
+        ),
+        serving=serving,
+    )
+
+
+class RevoltaModelProfile:
+    """Out-of-the-box defaults of one model, registered by architecture name.
+
+    apply_engine_defaults() and refine_config() run only for an admitted
+    context. Explicit environment values and arguments always win.
+    """
+
+    @classmethod
+    def has_qsa_capability(cls, model_config: Any) -> bool:
+        """The structure check of the common gate."""
+        raise NotImplementedError
+
+    @classmethod
+    def apply_engine_defaults(
+        cls, engine_args: "EngineArgs", model_config: Any, ctx: RevoltaProfileContext
+    ) -> None:
+        """In EngineArgs, before VllmConfig and the native module imports."""
+
+    @classmethod
+    def refine_config(
+        cls, vllm_config: "VllmConfig", ctx: RevoltaProfileContext
+    ) -> None:
+        """In VllmConfig, with the device-specific context."""
+
+    @classmethod
+    def kv_cache_dtype_default(cls, vllm_config: "VllmConfig") -> "CacheDType | None":
+        """KV cache dtype for an admitted config; None keeps the resolved one."""
+        return None
+
+    @classmethod
+    def mm_limits_default(cls) -> dict[str, int] | None:
+        """Per-prompt counts for omitted modalities; None leaves them unset."""
+        return None

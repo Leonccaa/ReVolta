@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from vllm import envs
 from vllm.logger import init_logger
+from vllm.revolta_profiles import get_revolta_model_profile
+from vllm.revolta_profiles.hy4_flash import Hy4FlashProfile
 
 if TYPE_CHECKING:
     from vllm.config.parallel import ParallelConfig
@@ -150,18 +152,6 @@ MTP_DSD_PLANAR_KV_WIDE_DEFAULTS = {"VLLM_V2_CUDAGRAPH_MEM_MIB": "800"}
 MTP_DSD_WIDE_MIN_K = 5
 PLANAR_KV_DTYPES = ("fp8_per_token_head", "int8")
 CUSTOM_AR_DEFAULTS = {"VLLM_SM70_CAR_VMM_SAFE": "1"}
-# Hy4 TP4 serving environment of the AWQ and NVFP4 acceptance runs, including
-# the release image values that Hy4 reads and whose unset default differs.
-# Applied to the OpenAI API server only, independent of the interconnect. The
-# allocator is set separately by apply_revolta_allocator_default() once the
-# KV connector is known.
-HY4_DEFAULTS = {
-    "VLLM_SM70_QUANT_BACKEND": "turbomind",
-    "VLLM_V2_CUDAGRAPH_MEM_MIB": "384",
-    # Without it the multiprocessing executor reduces Torch threads to 1.
-    "OMP_NUM_THREADS": "4",
-    "TOKENIZERS_PARALLELISM": "false",
-}
 
 # Config defaults have their own audit namespace; never add them to the W9
 # environment inventory or use environment provenance to resolve them.
@@ -201,7 +191,7 @@ AUDITED_NAMES = tuple(
         | set(CUSTOM_AR_DEFAULTS)
         | set(HYBRID_SERVING_DEFAULTS)
         | set(DFLASH_SERVING_DEFAULTS)
-        | set(HY4_DEFAULTS)
+        | set(Hy4FlashProfile.SERVING_ENV_DEFAULTS)
         | set(UPSTREAM_AND_DEPLOYMENT)
     )
 )
@@ -293,21 +283,12 @@ def _export_provenance() -> None:
     )
 
 
-def is_hy4_flash(model_config: Any) -> bool:
-    text = getattr(model_config, "hf_text_config", None)
-    return getattr(text, "model_type", None) == "hy_v4_flash"
-
-
 def has_qsa_capability(model_config: Any) -> bool:
-    """Recognize both Qwen and Hy4 sparse selector metadata."""
-    if is_hy4_flash(model_config):
-        text = model_config.hf_text_config
-        fields = ("index_n_heads", "index_head_dim", "index_topk")
-        values = [getattr(text, field, None) for field in fields]
-        return all(isinstance(v, int) and v > 0 for v in values) and any(
-            kind in ("indexed_attention", "deepseek_sparse_attention")
-            for kind in (getattr(text, "layer_types", None) or ())
-        )
+    """Recognize the sparse selector metadata of a registered model class,
+    otherwise Qwen's."""
+    profile = get_revolta_model_profile(model_config)
+    if profile is not None:
+        return profile.has_qsa_capability(model_config)
     return has_qwen_qsa_capability(model_config)
 
 
@@ -572,6 +553,7 @@ def apply_revolta_profile(
     Pass the resolved scheduler mixed-prefill step latency target only when it
     is actually resolved; the default 0 selects the target-disabled graph tier
     until the refining call.
+    Models registered in vllm.revolta_profiles take their class instead.
     """
     import torch
 
@@ -585,23 +567,6 @@ def apply_revolta_profile(
     )
     if not enabled:
         return False
-    if is_hy4_flash(model_config):
-        # Hy4 uses the common all-reduce allocator, not the Qwen kernels,
-        # speculation policy or measured graph sizes below.
-        if hybrid_serving:
-            hy4_defaults = dict(HY4_DEFAULTS)
-            # The backend overrides the format switch; an explicit switch wins.
-            switch = (
-                "VLLM_SM70_NVFP4_TURBOMIND"
-                if has_nvfp4_weights(model_config)
-                else "VLLM_SM70_AWQ_TURBOMIND"
-            )
-            if switch in os.environ:
-                del hy4_defaults["VLLM_SM70_QUANT_BACKEND"]
-            _apply_profile_defaults(hy4_defaults)
-        if interconnect_mode != "no_p2p":
-            _apply_profile_defaults(CUSTOM_AR_DEFAULTS)
-        return True
     defaults = dict(COMMON_DEFAULTS)
     mtp_planar_kv_defaults = MTP_PLANAR_KV_DEFAULTS
     if num_speculative_tokens_per_batch_size is not None:

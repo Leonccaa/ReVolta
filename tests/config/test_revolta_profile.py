@@ -139,25 +139,57 @@ def test_defaults_by_format_and_interconnect(profile, quantization, mode):
     assert not any(name.startswith("PYTORCH_") for name in os.environ)
 
 
-@pytest.mark.parametrize("serving", [True, False])
-@pytest.mark.parametrize("quantization", ["awq", "modelopt_fp4"])
-@pytest.mark.parametrize("mode", ["pex_p2p", "nvlink", "no_p2p"])
-def test_hy4_only_gets_shared_profile_defaults(profile, quantization, mode, serving):
+def hy4_model(quantization="awq"):
     from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
 
     config = model(quantization)
+    config.architectures = ["HYV4FlashForCausalLM"]
     config.hf_text_config = HYV4FlashConfig()
-    assert profile.has_qsa_capability(config)
-    assert not profile.has_qwen_qsa_capability(config)
-    assert profile.apply_revolta_profile(
-        config,
-        4,
+    return config
+
+
+def as_hy4(target):
+    from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
+
+    target.model_arch_config.architectures = ["HYV4FlashForCausalLM"]
+    target.hf_text_config = HYV4FlashConfig()
+
+
+@pytest.fixture
+def hy4_profile(profile, monkeypatch):
+    # The Hy4 class writes through the installed module; give it the empty
+    # provenance state of the isolated profile fixture.
+    from vllm import revolta_profile
+
+    for name in ("_PROFILE_VALUES", "_INITIAL_ENV", "_INHERITED_PROVENANCE"):
+        monkeypatch.setattr(revolta_profile, name, {})
+    return revolta_profile
+
+
+def apply_hy4(config, *, serving=True, mode="pex_p2p"):
+    from vllm.revolta_profiles import RevoltaProfileContext, get_revolta_model_profile
+
+    ctx = RevoltaProfileContext(
         is_sm70=True,
+        admitted=True,
         interconnect_mode=mode,
-        speculative_method="dfly",
-        hybrid_serving=serving,
-        kv_cache_dtype="int8",
+        serving=serving,
     )
+    get_revolta_model_profile(config).refine_config(
+        SimpleNamespace(model_config=config), ctx
+    )
+
+
+@pytest.mark.parametrize("serving", [True, False])
+@pytest.mark.parametrize("quantization", ["awq", "modelopt_fp4"])
+@pytest.mark.parametrize("mode", ["pex_p2p", "nvlink", "no_p2p"])
+def test_hy4_only_gets_shared_profile_defaults(
+    hy4_profile, quantization, mode, serving
+):
+    config = hy4_model(quantization)
+    assert hy4_profile.has_qsa_capability(config)
+    assert not hy4_profile.has_qwen_qsa_capability(config)
+    apply_hy4(config, serving=serving, mode=mode)
     applied = {
         k: v
         for k, v in os.environ.items()
@@ -167,27 +199,19 @@ def test_hy4_only_gets_shared_profile_defaults(profile, quantization, mode, serv
     if mode != "no_p2p":
         expected["VLLM_SM70_CAR_VMM_SAFE"] = "1"
     assert applied == expected
-    audit = json.loads(profile.profile_audit(enabled=True, quantization=quantization))
+    audit = json.loads(
+        hy4_profile.profile_audit(enabled=True, quantization=quantization)
+    )
     for name, value in expected.items():
         assert audit["values"][name] == {"value": value, "source": "profile"}
 
 
-def hy4_model(quantization="awq"):
-    from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
-
-    config = model(quantization)
-    config.hf_text_config = HYV4FlashConfig()
-    return config
-
-
 @pytest.mark.parametrize("name", list(HY4))
-def test_hy4_explicit_override_survives(profile, monkeypatch, name):
+def test_hy4_explicit_override_survives(hy4_profile, monkeypatch, name):
     monkeypatch.setenv(name, "7")
-    assert profile.apply_revolta_profile(
-        hy4_model(), 4, is_sm70=True, hybrid_serving=True
-    )
+    apply_hy4(hy4_model())
     assert os.environ[name] == "7"
-    values = json.loads(profile.profile_audit(enabled=True, quantization="awq"))[
+    values = json.loads(hy4_profile.profile_audit(enabled=True, quantization="awq"))[
         "values"
     ]
     assert values[name] == {"value": "7", "source": "environment"}
@@ -206,16 +230,14 @@ def test_hy4_explicit_override_survives(profile, monkeypatch, name):
     ],
 )
 def test_hy4_quant_switch_selects_backend(
-    profile, monkeypatch, quantization, switch, value, backend, capability
+    hy4_profile, monkeypatch, quantization, switch, value, backend, capability
 ):
     from vllm.model_executor.layers.quantization.awq import AWQConfig
     from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4Config
 
     if value is not None:
         monkeypatch.setenv(switch, value)
-    assert profile.apply_revolta_profile(
-        hy4_model(quantization), 4, is_sm70=True, hybrid_serving=True
-    )
+    apply_hy4(hy4_model(quantization))
     assert os.environ.get("VLLM_SM70_QUANT_BACKEND") == backend
     config = AWQConfig if quantization == "awq" else ModelOptNvFp4Config
     # SM70 admission follows the effective TurboMind selection.
@@ -1151,12 +1173,11 @@ def test_engineargs_hy4_serving_defaults(
     profile, monkeypatch, tmp_path, flags, serving, expected
 ):
     from vllm.engine import arg_utils
-    from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
 
     args, context = hybrid_serving_args(
         profile, monkeypatch, tmp_path, None, flags, {}, serving=serving
     )
-    args.create_model_config().hf_text_config = HYV4FlashConfig()
+    as_hy4(args.create_model_config())
     monkeypatch.setattr(arg_utils, "VllmConfig", SimpleNamespace)
     config = args.create_engine_config(usage_context=context)
     scheduler = config.scheduler_config
@@ -1450,8 +1471,6 @@ def test_hy4_serving_allocator(
     serving,
     expected,
 ):
-    from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
-
     flags: list[str] = []
     if connector:
         config = {"kv_connector": connector, "kv_role": "kv_both"}
@@ -1459,7 +1478,7 @@ def test_hy4_serving_allocator(
     args, context = hybrid_serving_args(
         profile, monkeypatch, tmp_path, None, flags, {}, serving=serving
     )
-    args.create_model_config().hf_text_config = HYV4FlashConfig()
+    as_hy4(args.create_model_config())
     vllm_config = args.create_engine_config(usage_context=context)
     # Offline use keeps the process environment through both profile calls.
     assert {name: os.environ.get(name) for name in HY4} == (
@@ -1483,8 +1502,6 @@ def test_hy4_serving_allocator(
 def hy4_kv_config(
     profile, monkeypatch, tmp_path, kv_flags, *, active=True, hy4=True, quant=None
 ):
-    from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
-
     args, context = hybrid_serving_args(
         profile,
         monkeypatch,
@@ -1497,7 +1514,7 @@ def hy4_kv_config(
     )
     target = args.create_model_config()
     if hy4:
-        target.hf_text_config = HYV4FlashConfig()
+        as_hy4(target)
     if quant is not None:
         target.hf_config.quantization_config = quant
     return args.create_engine_config(usage_context=context)
@@ -2376,13 +2393,16 @@ def test_vllmconfig_profile_receives_the_speculative_method():
 
     assert config_module.__file__ is not None
     tree = ast.parse(Path(config_module.__file__).read_text())
-    first, refine = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "apply_revolta_profile"
-    ]
+    first, refine = sorted(
+        (
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "apply_revolta_profile"
+        ),
+        key=lambda node: node.lineno,
+    )
     for call in (first, refine):
         value = next(k.value for k in call.keywords if k.arg == "speculative_method")
         assert ast.unparse(value) == (

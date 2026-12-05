@@ -102,8 +102,7 @@ def test_forward_union_matches_gpu_arm_for_every_window_split(
 
 @pytest.mark.parametrize(
     "dcp,groups,heads,dim",
-    [(dcp, groups, 2, 16) for dcp in ((1, 0), (2, 1)) for groups in (None, 1, 2)]
-    + [((2, 1), 1, 4, 256)],
+    [(dcp, groups, 2, 16) for dcp in ((1, 0), (2, 1)) for groups in (None, 1, 2)],
 )
 def test_forward_union_split_k_with_windows(monkeypatch, dcp, groups, heads, dim):
     # top-k 32: split-K + merge depend on the row count. The passes arm

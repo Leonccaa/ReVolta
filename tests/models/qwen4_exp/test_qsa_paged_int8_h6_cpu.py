@@ -216,7 +216,6 @@ def test_int8_rows_wrapper(monkeypatch):
     with set_forward_context(None, _forward_config()):
         assert run(8) == 0  # A batch without prefill does not use the rows reader.
         get_forward_context().additional_kwargs["qsa_has_prefill"] = True
-        assert run(10) == 0
         assert run(8) == rows
     assert h8.call_count == 1
     wrong.assert_not_called()

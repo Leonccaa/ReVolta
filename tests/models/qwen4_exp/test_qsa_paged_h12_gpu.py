@@ -131,7 +131,8 @@ def test_h12_rejects_65_rows():
 )
 def test_h8_reader_matches_triton(reader, dtype):
     # Exercise a partial last tile and a row with no valid hot IDs.
-    rows = 256 if reader == "rows" else 64
+    # 257 rows: the rows reader must also write a partial last CTA.
+    rows = 257 if reader == "rows" else 64
     case = tuple(tensor.cuda() for tensor in _case(rows, 1026, dtype, "host", heads=8))
     q, kv, scales, ids, table, req = case
     ids[0].fill_(-1)

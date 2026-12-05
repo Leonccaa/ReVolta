@@ -228,6 +228,12 @@ class PrefillLane:
         self.activation_peak: int = self.runtime.call(
             self.runner.warmup, chunk_limit, True
         )
+        # Held through memory profiling so the KV cache leaves room for what
+        # the lane allocates after it (released in finish_setup).
+        self.post_kv_reserve = main.vllm_config.prefill_lane_config.post_kv_reserve_mib
+        self._post_kv_placeholder: torch.Tensor | None = torch.empty(
+            self.post_kv_reserve << 20, dtype=torch.uint8, device=main.device
+        )
 
     @classmethod
     def create(
@@ -283,27 +289,52 @@ class PrefillLane:
         )
         return lane
 
-    def finish_setup(self) -> None:
-        """After the KV cache exists: bind to it, warm up, freeze."""
+    def finish_setup(self) -> bool:
+        """After the KV cache exists: bind to it, warm up, freeze.
+
+        Returns False, on every rank alike, when the lane needed more than
+        ``post_kv_reserve_mib``; the lane is then shut down.
+        """
         device = self.main.device
+        self._post_kv_placeholder = None  # its memory goes back to the allocator
 
         def setup() -> int:
             before = torch.accelerator.memory_allocated(device)
+            torch.accelerator.reset_peak_memory_stats(device)
             self.runner.init_kv_cache_from_main()
             self.runner.warmup(self.chunk_limit, False)
             self.scope.freeze()
             self.workspace.lock()
-            return torch.accelerator.memory_allocated(device) - before
+            return torch.accelerator.max_memory_allocated(device) - before
 
-        after_kv = self.runtime.call(setup)
+        need = self.runtime.call(setup)
+        budget = self.post_kv_reserve << 20
+        # All ranks must agree, or a lane job would wait on a rank without one.
+        over = torch.tensor([int(need > budget)], dtype=torch.int32)
+        from vllm.distributed.parallel_state import get_world_group
+
+        torch.distributed.all_reduce(
+            over, op=torch.distributed.ReduceOp.MAX, group=get_world_group().cpu_group
+        )
+        if over.item():
+            logger.warning(
+                "Prefill lane disabled: it needs %s GiB after the KV cache on this "
+                "rank, more than prefill_lane_config.post_kv_reserve_mib (%d MiB) "
+                "on at least one rank. Raise it to at least %d to use the lane.",
+                format_gib(need),
+                self.post_kv_reserve,
+                -(-need >> 20),
+            )
+            self.shutdown()
+            return False
         logger.info(
-            "Prefill lane ready: %s GiB allocated after the KV cache (attention "
-            "metadata builders and block tables, taken from the GPU memory "
-            "utilization headroom as for the main runner's); %s GiB of lane "
-            "buffers in all (frozen).",
-            format_gib(after_kv),
+            "Prefill lane ready: %s GiB used after the KV cache (of %d MiB set "
+            "aside); %s GiB of lane buffers in all (frozen).",
+            format_gib(need),
+            self.post_kv_reserve,
             format_gib(self.scope.reserved_bytes()),
         )
+        return True
 
     def submit(self, jobs: Iterable[LaneJob]) -> None:
         """Queue the step's jobs; call on the main thread at the step head."""

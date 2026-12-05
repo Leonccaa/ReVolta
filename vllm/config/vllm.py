@@ -1456,6 +1456,13 @@ class VllmConfig:
             vllm_factors.append(self.kernel_config.compute_hash())
         else:
             vllm_factors.append(None)
+        from vllm.v1.lane import prefill_lane_chunk_tokens
+
+        if prefill_lane_chunk_tokens(self) > 0:
+            # The prefill lane changes compiled graphs (MTP hidden-state op,
+            # PLE offload io inputs). Added only when on, so the key with the
+            # lane off stays what it was.
+            vllm_factors.append("prefill_lane")
         if self.kv_transfer_config:
             vllm_factors.append(self.kv_transfer_config.compute_hash())
         else:

@@ -7,6 +7,7 @@ Everything that must behave differently inside a lane goes through
 """
 
 import vllm.envs as envs
+from vllm.v1.lane.jobs import MIN_LANE_CHUNK_TOKENS
 
 
 def lane_unsupported_reason(vllm_config) -> str | None:
@@ -20,6 +21,11 @@ def lane_unsupported_reason(vllm_config) -> str | None:
         return "host KV (long_context_kv) is not supported by the lane yet"
     if vllm_config.kv_transfer_config is not None:
         return "KV connectors are not supported by the lane"
+    if _chunk_limit(vllm_config) < MIN_LANE_CHUNK_TOKENS:
+        return (
+            f"lane chunks would be under {MIN_LANE_CHUNK_TOKENS} tokens "
+            "(max_num_batched_tokens or prefill_lane_config.chunk_tokens too small)"
+        )
     spec = vllm_config.speculative_config
     if spec is None:
         return None
@@ -46,5 +52,10 @@ def prefill_lane_chunk_tokens(vllm_config) -> int:
     config = vllm_config.prefill_lane_config
     if not config.enabled or lane_unsupported_reason(vllm_config) is not None:
         return 0
+    return _chunk_limit(vllm_config)
+
+
+def _chunk_limit(vllm_config) -> int:
     max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-    return min(config.chunk_tokens or max_tokens, max_tokens)
+    chunk = vllm_config.prefill_lane_config.chunk_tokens
+    return min(chunk or max_tokens, max_tokens)

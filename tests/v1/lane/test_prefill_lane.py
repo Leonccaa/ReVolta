@@ -311,3 +311,22 @@ def test_worker_reports_jobs_it_cannot_run():
     # Reported once.
     again = Worker._attach_lane_report(worker, EMPTY_MODEL_RUNNER_OUTPUT, idle=True)
     assert again is EMPTY_MODEL_RUNNER_OUTPUT
+
+
+def test_small_chunk_limit_turns_the_lane_off():
+    from types import SimpleNamespace
+
+    from vllm.v1.lane import lane_unsupported_reason, prefill_lane_chunk_tokens
+
+    cfg = SimpleNamespace(
+        kernel_config=SimpleNamespace(long_context_kv=SimpleNamespace(enabled=False)),
+        kv_transfer_config=None,
+        speculative_config=None,
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=256),
+        prefill_lane_config=SimpleNamespace(enabled=True, chunk_tokens=2048),
+    )
+    assert "under 257" in lane_unsupported_reason(cfg)
+    assert prefill_lane_chunk_tokens(cfg) == 0
+    cfg.scheduler_config.max_num_batched_tokens = 8192
+    assert lane_unsupported_reason(cfg) is None
+    assert prefill_lane_chunk_tokens(cfg) == 2048

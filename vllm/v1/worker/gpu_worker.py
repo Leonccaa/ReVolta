@@ -873,8 +873,8 @@ class Worker(WorkerBase):
         ):
             self.model_runner._init_kv_zero_meta()
 
-        if self._prefill_lane is not None:
-            self._prefill_lane.finish_setup()
+        if self._prefill_lane is not None and not self._prefill_lane.finish_setup():
+            self._prefill_lane = None
 
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:

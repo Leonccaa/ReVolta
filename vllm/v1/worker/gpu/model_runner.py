@@ -512,6 +512,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def _setup_ple_offload(self, ipc_addr: str) -> None:
         """Attach the shared CPU PLE worker to address-stable MRV2 inputs."""
         from vllm.model_executor.layers.ple_offload_layer import PleOffloadLayer
+        from vllm.v1.lane import prefill_lane_chunk_tokens
         from vllm.v1.ple_offload.connector import PleOffloadConnector
 
         if not any(
@@ -538,6 +539,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             query_start_loc_source=query_start_loc_source,
             ngram_context_source=ngram_context_source,
         )
+        if prefill_lane_chunk_tokens(self.vllm_config) > 0:
+            # With a lane, each runner hands its own PLE results to the model
+            # (the lane runner binds its channel the same way).
+            self.model_state.ple_offload_io = self._ple_offload_connector.io
 
     def load_model(self, load_dummy_weights: bool = False, *args, **kwargs) -> None:
         time_before_load = time.perf_counter()

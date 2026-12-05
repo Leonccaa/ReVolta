@@ -50,7 +50,7 @@ def test_worker_publishes_exact_rows_without_cuda_submission(monkeypatch):
     runner._clamp_input_ids = False
     runner._layers = {"layer": Layer()}
     runner._worker_targets = {
-        0: {
+        (0, 0): {
             "layer": [
                 PleOffloadOutputTarget(
                     tp_rank=i,
@@ -64,13 +64,13 @@ def test_worker_publishes_exact_rows_without_cuda_submission(monkeypatch):
         }
     }
     runner._input_bufs = {
-        0: PleOffloadInputBuffers(
+        (0, 0): PleOffloadInputBuffers(
             input_ids_buf=torch.tensor([11, 12, 13], dtype=torch.int32),
             query_start_loc_buf=torch.tensor([0, 3], dtype=torch.int32),
             ngram_context_buf=torch.tensor([[9, 10]], dtype=torch.int32),
         )
     }
-    runner._pinned_bufs = {0: {"layer": buffers[0]}}
+    runner._pinned_bufs = {(0, 0): {"layer": buffers[0]}}
     runner._handle_requests([PleOffloadRequest(0, 3, 1)])
     for buffer, flag in zip(buffers, flags):
         assert torch.equal(buffer[:3], torch.tensor([11, 12, 13])[:, None].expand(3, 7))

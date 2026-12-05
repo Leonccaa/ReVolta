@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-import importlib
 import os
 import sys
 from contextlib import nullcontext
@@ -14,7 +13,7 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 
 import vllm.distributed
-from vllm import _custom_ops as ops
+from vllm.distributed.device_communicators.cuda_wrapper import CudaRTLibrary
 from vllm.distributed.device_communicators.custom_all_reduce import CustomAllreduce
 from vllm.models.qwen4_exp.nvidia.ops import sm70_dcp2 as dcp2
 from vllm.models.qwen4_exp.nvidia.ops.qsa import _qsa_output_gate
@@ -54,7 +53,7 @@ def test_dcp2_startup_reuses_tp_decision(monkeypatch, case):
         barrier.assert_not_called()
         return
     assert runtime is not None and runtime.rank == 1
-    allocate.assert_called_once_with(dcp2.Q_BYTES + dcp2.O_BYTES, group=group)
+    allocate.assert_called_once_with(786432 + 1579008, group=group)
     barrier.assert_called_once_with(group=group)
     runtime.unmap_peers()
     close_peer.assert_called_once_with(128)
@@ -64,36 +63,42 @@ def test_dcp2_startup_reuses_tp_decision(monkeypatch, case):
 
 
 @pytest.mark.parametrize(
-    "rows,has_runtime,qualifies",
+    "rows,heads,has_runtime,qualifies",
     [
-        (0, True, False),
-        (8, False, False),
-        (5, True, True),
-        (8, True, True),
-        (16, True, True),
-        (24, True, True),
-        (40, True, True),
-        (64, True, True),
-        (65, True, False),
+        (0, 6, True, False),
+        (8, 6, False, False),
+        (5, 6, True, True),
+        (8, 6, True, True),
+        (16, 6, True, True),
+        (24, 6, True, True),
+        (40, 6, True, True),
+        (64, 6, True, True),
+        (65, 6, True, False),
+        (64, 4, True, True),
+        (8, 5, True, False),
     ],
 )
-def test_dcp2_dispatch_rows(rows, has_runtime, qualifies):
-    query = torch.empty((rows, 6, 256), dtype=torch.float16)
+def test_dcp2_dispatch_rows(rows, heads, has_runtime, qualifies):
+    query = torch.empty((rows, heads, 256), dtype=torch.float16)
     runtime = SimpleNamespace(device=query.device) if has_runtime else None
     group = SimpleNamespace(device_communicator=SimpleNamespace(sm70_dcp2=runtime))
-    partial = torch.empty((rows, 12, 256))
-    lse = torch.empty((rows, 12))
+    partial = torch.empty((rows, 2 * heads, 256))
+    lse = torch.empty((rows, 2 * heads))
     assert dcp2.get_sm70_dcp2_for_batch(group, query, partial, lse, query, query) is (
         runtime if qualifies else None
     )
 
 
 @pytest.mark.skipif(os.environ.get("TRITON_INTERPRET") != "1", reason="CPU Triton")
-@pytest.mark.parametrize("method,rank", [("dflash", 0), ("mtp", 1)])
-def test_dcp2_qsa_gpu_and_host_entrypoints(monkeypatch, method, rank):
+@pytest.mark.parametrize(
+    "method,rank,local_heads", [("dflash", 0, 6), ("mtp", 1, 6), ("mtp", 1, 4)]
+)
+def test_dcp2_qsa_gpu_and_host_entrypoints(monkeypatch, method, rank, local_heads):
     width = 8 if method == "dflash" else 5
     arm_type = Arms if method == "dflash" else UnionArms
-    arms = arm_type(e4m3=True, topk=8, rows_per_pass=2, dcp=(2, rank), dim=256, heads=6)
+    arms = arm_type(
+        e4m3=True, topk=8, rows_per_pass=2, dcp=(2, rank), dim=256, heads=local_heads
+    )
     arms.write(0, list(range(40)))
     arms.write(1, list(range(4)))
     rows = [(0, pos) for pos in range(40 - width, 40)]
@@ -112,7 +117,8 @@ def test_dcp2_qsa_gpu_and_host_entrypoints(monkeypatch, method, rank):
     events = []
     runtime = dcp2.Sm70Dcp2Runtime(torch.device("cpu"), rank, [128, 256])
     native = torch.ops.vllm_sm70_qsa_device
-    heads = slice(rank * 6, (rank + 1) * 6)
+    heads = slice(rank * local_heads, (rank + 1) * local_heads)
+    peer_heads = slice((1 - rank) * local_heads, (2 - rank) * local_heads)
 
     def gather(query, out, positions, lengths, lp, ll, mine, peer, seq, who, stride):
         events.append("Q")
@@ -120,19 +126,22 @@ def test_dcp2_qsa_gpu_and_host_entrypoints(monkeypatch, method, rank):
             runtime.pointers[rank],
             runtime.pointers[1 - rank],
         )
+        assert out.shape == (width, 2 * local_heads, 256) and out.is_contiguous()
         assert positions.dtype == torch.int64 and lengths.tolist() == [0]
         assert seq is runtime.q_seq and stride == 1
         # Emulate the native local and peer writes at DCP head offsets.
         out[:, heads].copy_(query)
-        out[:, (1 - rank) * 6 : (2 - rank) * 6].copy_((query * 0.5).flip(0))
+        out[:, peer_heads].copy_((query * 0.5).flip(0))
 
     def combine(partial, lse, gate, out, mine, peer, seq, who):
         events.append("O")
         assert who == rank and seq is runtime.o_seq
+        q_bytes = 524288 if local_heads == 4 else 786432
         assert (mine, peer) == tuple(
-            runtime.pointers[i] + dcp2.Q_BYTES for i in (rank, 1 - rank)
+            runtime.pointers[i] + q_bytes for i in (rank, 1 - rank)
         )
-        assert partial.shape == (width, 12, 256) and partial.dtype == torch.float32
+        assert partial.shape == (width, 2 * local_heads, 256)
+        assert partial.dtype == torch.float32
         assert lse.isfinite().all()
         out.copy_(reference(partial, lse, None, False))
         _qsa_output_gate(out, gate)
@@ -151,8 +160,14 @@ def test_dcp2_qsa_gpu_and_host_entrypoints(monkeypatch, method, rank):
     arms.impl.dcp_combine = old_combine
     extension = "vllm._sm70_qsa_device_C"
     monkeypatch.setitem(sys.modules, extension, ModuleType(extension))
-    monkeypatch.setattr(native, "dcp2_q_prep", gather, raising=False)
-    monkeypatch.setattr(native, "dcp2_combine_gate", combine, raising=False)
+    for name, op in (("dcp2_q_prep", gather), ("dcp2_combine_gate", combine)):
+        wrong = Mock(side_effect=AssertionError("wrong local head count"))
+        monkeypatch.setattr(
+            native, name, op if local_heads == 6 else wrong, raising=False
+        )
+        monkeypatch.setattr(
+            native, name + "_h4", op if local_heads == 4 else wrong, raising=False
+        )
     rng, gen = arms.rng.getstate(), arms.gen.get_state()
     old = arms.step(rows)
     assert old_gather.call_count == old_combine.call_count == 2
@@ -197,42 +212,21 @@ def test_base2_merge_empty_shards_and_half_rounding():
     assert output.flatten()[0] != (expected * weights).half()[0]
 
 
-def _check_dcp2_h4(rank, rendezvous):
+def _check_dcp2_peer_epochs(rank, rendezvous, heads):
     torch.accelerator.set_device_index(rank)
     dist.init_process_group("nccl", rank=rank, world_size=2, init_method=rendezvous)
-    importlib.import_module("vllm._sm70_qsa_device_C")
-    native = torch.ops.vllm_sm70_qsa_device
     group = SimpleNamespace(world_size=2, device_group=dist.group.WORLD)
-    rows, heads, dim = dcp2.MAX_ROWS, 4, dcp2.HEAD_DIM
+    rows, dim = dcp2.MAX_ROWS, dcp2.HEAD_DIM
     q_bytes = 2 * rows * heads * (dim // 2) * 8
     o_bytes = 2 * rows * heads * (dim + 1) * 8
-    pointers = CustomAllreduce.create_shared_buffer(q_bytes + o_bytes)
-    mine, peer = pointers[rank], pointers[1 - rank]
-    q_seq = torch.zeros(2, dtype=torch.int32, device="cuda")
-    o_seq = torch.zeros_like(q_seq)
-    positions = torch.arange(rows, dtype=torch.int64, device="cuda")
-    lengths = torch.tensor([rows], dtype=torch.int32, device="cuda")
-    local_positions = torch.empty_like(positions)
-    local_lengths = torch.empty_like(lengths)
+    pointers = CustomAllreduce.create_shared_buffer(786432 + 1579008)
+    runtime = dcp2.Sm70Dcp2Runtime(torch.device("cuda", rank), rank, pointers)
     torch.accelerator.synchronize()
     dist.barrier()
     torch.manual_seed(70 + rank)
     for _ in range(2):  # Both slots of the peer buffers.
         query = torch.randn(rows, heads, dim, dtype=torch.float16, device="cuda")
-        gathered = query.new_empty((rows, 2 * heads, dim))
-        native.dcp2_q_prep_h4(
-            query,
-            gathered,
-            positions,
-            lengths,
-            local_positions,
-            local_lengths,
-            mine,
-            peer,
-            q_seq,
-            rank,
-            1,
-        )
+        gathered = runtime.gather_query(query)
         shards = [torch.empty_like(query) for _ in range(2)]
         dist.all_gather(shards, query)
         torch.testing.assert_close(gathered, torch.cat(shards, dim=1), rtol=0, atol=0)
@@ -243,9 +237,7 @@ def _check_dcp2_h4(rank, rendezvous):
         partial[rank].zero_()
         gate = torch.randn_like(query)
         out = torch.empty_like(query)
-        native.dcp2_combine_gate_h4(
-            partial, lse, gate, out, mine + q_bytes, peer + q_bytes, o_seq, rank
-        )
+        runtime.combine_gate(partial, lse, gate, out)
         merged = dcp_a2a_lse_reduce(partial, lse, group, is_lse_base_on_e=False)
         expected = torch.empty_like(out)
         _qsa_output_gate(expected, gate, merged=merged)
@@ -253,13 +245,20 @@ def _check_dcp2_h4(rank, rendezvous):
 
     torch.accelerator.synchronize()
     dist.barrier()
-    ops.sm70_ring_close_mem_handle(peer)
+    mailbox = torch.empty((q_bytes + o_bytes) // 4, dtype=torch.int32, device="cpu")
+    CudaRTLibrary().cudaMemcpy(mailbox.data_ptr(), pointers[rank], q_bytes + o_bytes)
+    q_slots, o_slots = mailbox.split([q_bytes // 4, o_bytes // 4])
+    for slots in (q_slots, o_slots):
+        tags = slots.view(2, -1, 2)[:, :, 1]
+        assert tags[:, [0, -1]].tolist() == [[1, 1], [2, 2]]
+    runtime.unmap_peers()
     dist.barrier()
-    CustomAllreduce.free_shared_buffer(pointers)
+    runtime.free_own()
     dist.destroy_process_group()
 
 
-def test_dcp2_h4_matches_nccl(tmp_path):
+@pytest.mark.parametrize("heads", [4, 6], ids=["h4", "h6"])
+def test_dcp2_h4_matches_nccl(tmp_path, heads):
     if (
         torch.accelerator.device_count() < 2
         or any(torch.cuda.get_device_capability(i) != (7, 0) for i in range(2))
@@ -267,4 +266,4 @@ def test_dcp2_h4_matches_nccl(tmp_path):
     ):
         pytest.skip("requires two peer-accessible V100 GPUs")
     rendezvous = (tmp_path / "dcp2-rendezvous").as_uri()
-    mp.spawn(_check_dcp2_h4, args=(rendezvous,), nprocs=2, join=True)
+    mp.spawn(_check_dcp2_peer_epochs, args=(rendezvous, heads), nprocs=2, join=True)

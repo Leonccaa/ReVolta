@@ -19,19 +19,18 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 MAX_ROWS = 64
-LOCAL_HEADS = 6
+MAX_LOCAL_HEADS = 6
 HEAD_DIM = 256
 
 # Two epochs of 8-byte (payload, tag) entries. Q packs two FP16 values
 # per entry. Combine sends one FP32 value per entry, plus one entry for LSE.
-Q_BYTES = 2 * MAX_ROWS * LOCAL_HEADS * (HEAD_DIM // 2) * 8
-O_BYTES = 2 * MAX_ROWS * LOCAL_HEADS * (HEAD_DIM + 1) * 8
+Q_BYTES_PER_HEAD = 2 * MAX_ROWS * (HEAD_DIM // 2) * 8
+O_BYTES_PER_HEAD = 2 * MAX_ROWS * (HEAD_DIM + 1) * 8
 
 # One destination's packed FP32 attention output and LSE, per row. Q is
 # smaller and uses the same mailbox, with one tile per row.
 PEX_SLOT_BYTES = 320 * 1024
-PACKED_ROW_BYTES = LOCAL_HEADS * (HEAD_DIM + 1) * torch.float32.itemsize
-MAX_PEX_ROWS = PEX_SLOT_BYTES // PACKED_ROW_BYTES
+PACKED_HEAD_BYTES = (HEAD_DIM + 1) * torch.float32.itemsize
 
 
 class Sm70Dcp2Runtime:
@@ -55,7 +54,7 @@ class Sm70Dcp2Runtime:
 
         with torch.accelerator.device_index(device.index):
             pointers = CustomAllreduce.create_shared_buffer(
-                Q_BYTES + O_BYTES, group=group
+                MAX_LOCAL_HEADS * (Q_BYTES_PER_HEAD + O_BYTES_PER_HEAD), group=group
             )
             runtime = cls(device, rank, pointers)
             torch.accelerator.synchronize()
@@ -72,8 +71,9 @@ class Sm70Dcp2Runtime:
         self.pointers = pointers
         self.q_seq = torch.zeros(2, dtype=torch.int32, device=device)
         self.o_seq = torch.zeros_like(self.q_seq)
+        # A flat buffer gives both head geometries contiguous capture-time views.
         self.gathered = torch.empty(
-            (MAX_ROWS, 2 * LOCAL_HEADS, HEAD_DIM),
+            MAX_ROWS * 2 * MAX_LOCAL_HEADS * HEAD_DIM,
             dtype=torch.float16,
             device=device,
         )
@@ -89,8 +89,8 @@ class Sm70Dcp2Runtime:
         query = query.contiguous()
         if query.storage_offset() % 2:
             query = query.clone()  # The native kernel loads pairs of half values.
-        rows = query.shape[0]
-        gathered = self.gathered[:rows]
+        rows, heads, dim = query.shape
+        gathered = self.gathered[: 2 * query.numel()].view(rows, 2 * heads, dim)
         ops.sm70_qsa_device_dcp2_q_prep(
             query,
             gathered,
@@ -113,13 +113,14 @@ class Sm70Dcp2Runtime:
         gate: torch.Tensor,
         output: torch.Tensor,
     ) -> None:
+        q_bytes = gate.shape[1] * Q_BYTES_PER_HEAD
         ops.sm70_qsa_device_dcp2_combine_gate(
             partial,
             lse,
             gate,
             output,
-            self.pointers[self.rank] + Q_BYTES,
-            self.pointers[1 - self.rank] + Q_BYTES,
+            self.pointers[self.rank] + q_bytes,
+            self.pointers[1 - self.rank] + q_bytes,
             self.o_seq,
             self.rank,
         )
@@ -216,24 +217,25 @@ def get_sm70_dcp2_for_batch(
     pex = cast(
         Sm70Dcp2Pex | None, getattr(group.device_communicator, "sm70_dcp2_pex", None)
     )
-    if runtime is None and pex is None:
+    if (runtime is None and pex is None) or query.ndim != 3:
         return None
-    rows = query.shape[0]
-    local_shape = (rows, LOCAL_HEADS, HEAD_DIM)
+    rows, heads, _ = query.shape
+    local_shape = (rows, heads, HEAD_DIM)
     if (
         rows > 0
+        and heads in (4, 6)
         and query.shape == gate.shape == output.shape == local_shape
         and query.dtype == gate.dtype == output.dtype == torch.float16
         and gate.stride(-1) == output.stride(-1) == 1
-        and partial.shape == (rows, 2 * LOCAL_HEADS, HEAD_DIM)
-        and lse.shape == (rows, 2 * LOCAL_HEADS)
+        and partial.shape == (rows, 2 * heads, HEAD_DIM)
+        and lse.shape == (rows, 2 * heads)
         and partial.dtype == lse.dtype == torch.float32
         and partial.is_contiguous()
         and lse.is_contiguous()
     ):
         if runtime is not None and rows <= MAX_ROWS:
             return runtime
-        if pex is not None and rows <= MAX_PEX_ROWS:
+        if pex is not None and rows * heads * PACKED_HEAD_BYTES <= PEX_SLOT_BYTES:
             # The MTP drafter can mark a PIECEWISE batch as uniform decode,
             # but its shared graph can also replay prefill.
             ctx = get_forward_context()

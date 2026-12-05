@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
+import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -169,46 +171,52 @@ def test_int8_h6_dispatch(monkeypatch, enabled, phase, marker, rows, width, nati
         assert not output[2:].count_nonzero()
 
 
-@pytest.mark.parametrize("heads", [8, 12])
-def test_int8_rows_wrapper(monkeypatch, heads):
-    q = torch.ones(1, heads, 256, dtype=torch.float16)
+def test_int8_rows_wrapper(monkeypatch):
+    rows = qsa_ops._SM70_QSA_DCP_GROUPED_PAGE4_MIN_ROWS + 1
     _, _, view = _planar_cache()
-    k, v, sk, sv = view.key, view.value, view.key_scale, view.value_scale
-    k.fill_(1)
-    v.fill_(3)
-    sk.fill_(0.5)
-    sv.fill_(0.25)
-    ids = torch.tensor([[17, 832]], dtype=torch.int32)
+    indices = torch.full((rows, 2051), -1, dtype=torch.int32)
     table = torch.tensor([[1, 0]], dtype=torch.int32)
-    reqs = torch.zeros(1, dtype=torch.int32)
-    out, lse = torch.empty(q.shape), torch.empty(q.shape[:2])
-    args = (q, k, v, sk, sv, ids, table, reqs, out, lse)
+    requests = torch.zeros(rows, dtype=torch.int32)
 
-    def native(*actual):
-        assert all(a is b for a, b in zip(actual, args, strict=True))
-        page, offset = table[0, ids.long() // 832].long(), ids.long() % 832
-        keys, values, key_scales, value_scales = (
-            p[page, offset, 0].float() for p in (k, v, sk, sv)
-        )
-        expected_out, expected_lse = h12_late_scale(
-            q, keys, values, key_scales, value_scales, ids >= 0
-        )
-        out.copy_(expected_out)
-        lse.copy_(expected_lse)
+    def native(q, k, v, sk, sv, ids, blocks, reqs, out, lse):
+        assert q.shape == out.shape == (rows, 8, 256)
+        assert lse.shape == (rows, 8)
+        assert out.dtype == lse.dtype == torch.float32
+        assert ids.shape == (rows, 1026) and ids.data_ptr() == indices.data_ptr()
+        assert blocks is table and reqs is requests
+        assert k is view.key and v is view.value
+        assert sk is view.key_scale and sv is view.value_scale
 
-    def wrong_op(*args):
-        pytest.fail("selected the planar reader for the other head count")
-
-    monkeypatch.setattr(
-        qsa_int8, "importlib", SimpleNamespace(import_module=lambda _: None)
-    )
+    h8 = Mock(side_effect=native)
+    wrong = Mock(side_effect=AssertionError("selected a six-head reader"))
+    monkeypatch.setitem(sys.modules, "vllm._sm70_qsa_device_C", SimpleNamespace())
+    monkeypatch.setattr(qsa_int8.current_platform, "is_device_capability", (70).__eq__)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     ops = torch.ops.vllm_sm70_qsa_device
-    monkeypatch.setattr(
-        ops, "rows_int8_planar_h8", native if heads == 8 else wrong_op, raising=False
-    )
-    monkeypatch.setattr(
-        ops, "rows_int8_planar", native if heads == 12 else wrong_op, raising=False
-    )
-    qsa_int8.native_rows(*args)
-    torch.testing.assert_close(out, torch.full_like(out, 0.75))
-    torch.testing.assert_close(lse, torch.full_like(lse, 1 + 8 / math.log(2)))
+    monkeypatch.setattr(ops, "rows_int8_planar_h8", h8, raising=False)
+    monkeypatch.setattr(ops, "rows_int8_planar", wrong, raising=False)
+    monkeypatch.setattr(qsa_int8, "native_grouped", wrong)
+
+    def run(heads):
+        q = torch.empty(rows, heads, 256, dtype=torch.float16)
+        return qsa_int8.dcp_grouped(
+            q,
+            view.key,
+            view.value,
+            indices,
+            table,
+            requests,
+            torch.empty(q.shape),
+            torch.empty(q.shape[:2]),
+            view.key_scale,
+            view.value_scale,
+            local_width=1026,
+        )
+
+    with set_forward_context(None, _forward_config()):
+        assert run(8) == 0  # A batch without prefill does not use the rows reader.
+        get_forward_context().additional_kwargs["qsa_has_prefill"] = True
+        assert run(10) == 0
+        assert run(8) == rows
+    assert h8.call_count == 1
+    wrong.assert_not_called()

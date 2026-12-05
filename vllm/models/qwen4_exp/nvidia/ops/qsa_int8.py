@@ -750,7 +750,8 @@ def dcp_grouped(
     rows = q.shape[0]
     if q.dtype != torch.float16 or rows < _SM70_QSA_DCP_GROUPED_PAGE4_MIN_ROWS:
         return 0
-    if q.shape[1] % 6 or indices.shape[1] != 2051:
+    heads = q.shape[1]
+    if heads not in (6, 8, 12) or indices.shape[1] != 2051:
         return 0
     use_rows = (
         codec is INT8
@@ -773,6 +774,8 @@ def dcp_grouped(
             lse,
         )
         return rows
+    if heads == 8:
+        return 0
     rows = rows // 8 * 8
     capacity = table.shape[1] * k.shape[1]
     positions = torch.full((rows,), capacity - 1, device=q.device, dtype=torch.int64)

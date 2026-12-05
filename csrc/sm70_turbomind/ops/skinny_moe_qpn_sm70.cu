@@ -20,6 +20,7 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <cuda_fp16.h>
 #include <cstdlib>
+#include <type_traits>
 
 namespace {
 
@@ -487,11 +488,11 @@ __global__ void __launch_bounds__(128, 8) skinny_nvfp4_moe_qpn_w2_nt4(
   }
 }
 
-// Fused 4-N-tile (128-col) SPLITK=1 w2 + FP32 weighted scatter-add for K=128.
+// Fused 4-N-tile (128-col) SPLITK=1 w2 + FP32 weighted scatter-add.
 // Eliminates y_slots[S, N] allocation/round-trip and skinny_weighted_reduce_add
 // while preserving full FP32 accumulation precision into a tiny L2-resident
 // out_f32[M, N] buffer (zeroed on consume by shared_down_gated_add_f32).
-template <int SCALE_MODE = SCALE_NVFP4_FP8_16>
+template <int SCALE_MODE = SCALE_NVFP4_FP8_16, int K = 128>
 __global__ void __launch_bounds__(128, 8)
     skinny_nvfp4_moe_qpn_w2_nt4_reduce_f32(
         const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
@@ -501,7 +502,7 @@ __global__ void __launch_bounds__(128, 8)
         const int* __restrict__ goff, int N, int topk) {
   __shared__ int slots[8];
   __shared__ float sw[8];
-  __shared__ __align__(16) half xs[8][136];
+  __shared__ __align__(16) half xs[8][K + 8];
   __shared__ __align__(16) float ys_f32[4][8][32];
 
   const int grp = blockIdx.y;
@@ -516,10 +517,10 @@ __global__ void __launch_bounds__(128, 8)
   const int ntiles = N >> 5;
   const int qp = (lane >> 2) & 3;
   const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
-  constexpr int G = 8;
+  constexpr int G = K / 16;
   const uint2* cb = reinterpret_cast<const uint2*>(qcodes) +
                     ((size_t)e * ntiles + tile) * G * 32 + lane;
-  const int SG = (SCALE_MODE == SCALE_MXFP4_E8M0_32) ? 4 : 8;
+  constexpr int SG = (SCALE_MODE == SCALE_MXFP4_E8M0_32) ? G / 2 : G;
   const uint8_t* sb = qscales + ((size_t)e * ntiles + tile) * SG * 32 + lane;
   const half2 gm2 = __float2half2_rn(gscales[e] * 16384.f);
 
@@ -533,22 +534,24 @@ __global__ void __launch_bounds__(128, 8)
     }
     __syncthreads();
 
-    const int sr = tid >> 4;
-    const int sc = (tid & 15) * 8;
-    *reinterpret_cast<uint4*>(&xs[sr][sc]) =
-        sr < rows ? __ldg(reinterpret_cast<const uint4*>(
-                        x + (size_t)slots[sr] * 128 + sc))
-                  : make_uint4(0, 0, 0, 0);
+#pragma unroll
+    for (int idx = tid * 8; idx < 8 * K; idx += 128 * 8) {
+      const int sr = idx / K, sc = idx % K;
+      *reinterpret_cast<uint4*>(&xs[sr][sc]) =
+          sr < rows ? __ldg(reinterpret_cast<const uint4*>(
+                          x + (size_t)slots[sr] * K + sc))
+                    : make_uint4(0, 0, 0, 0);
+    }
     __syncthreads();
 
     float c[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     uint2 q_next = __ldcs(cb);
     uint8_t s_next = group_scale_byte<SCALE_MODE>(sb, 0);
 #pragma unroll
-    for (int g = 0; g < 8; g++) {
+    for (int g = 0; g < G; g++) {
       const uint2 q2 = q_next;
       const uint8_t sb_val = s_next;
-      if (g + 1 < 8) {
+      if (g + 1 < G) {
         q_next = __ldcs(cb + (size_t)(g + 1) * 32);
         s_next = group_scale_byte<SCALE_MODE>(sb, g + 1);
       }
@@ -590,9 +593,8 @@ __device__ __forceinline__ float skinny_warp_sum_down(float val) {
   return val;
 }
 
-// Specialized 4-warp (128-thread) shared down+gate kernel for H=2048,
-// K_DOWN=128, tiled over 8-row blocks via blockIdx.y: (64, ceil(m/8)) CTAs.
-template <bool AddZeroF32 = false>
+// Four warps split K_DOWN for each 8-row, 32-column tile.
+template <bool AddZeroF32 = false, int K_DOWN = 128>
 __global__ __launch_bounds__(128, 6) void shared_down_gated_k128_m8_kernel(
     const half* __restrict__ hidden_x, const half* __restrict__ act_out,
     const half* __restrict__ down_w, const half* __restrict__ gate_w,
@@ -604,7 +606,7 @@ __global__ __launch_bounds__(128, 6) void shared_down_gated_k128_m8_kernel(
   const int gm = min(8, m - row_base);
 
   __shared__ half gate_s[8];
-  __shared__ __align__(16) half act_s[8][128 + 8];
+  __shared__ __align__(16) half act_s[8][K_DOWN + 8];
   __shared__ float red[3][8][32];
 
   for (int rr = warp; rr < gm; rr += 4) {
@@ -629,22 +631,23 @@ __global__ __launch_bounds__(128, 6) void shared_down_gated_k128_m8_kernel(
     }
   }
 
-  for (int idx = tid * 8; idx < gm * 128; idx += 128 * 8) {
-    const int rr = idx / 128, kk = idx % 128;
+  for (int idx = tid * 8; idx < gm * K_DOWN; idx += 128 * 8) {
+    const int rr = idx / K_DOWN, kk = idx % K_DOWN;
     *reinterpret_cast<uint4*>(&act_s[rr][kk]) =
         __ldg(reinterpret_cast<const uint4*>(
-            act_out + static_cast<size_t>(row_base + rr) * 128 + kk));
+            act_out + static_cast<size_t>(row_base + rr) * K_DOWN + kk));
   }
   __syncthreads();
 
   const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
   const int quad = (lane >> 2) & 3;
   const int col = col_base + quad * 8 + r;
-  const half* wrow = down_w + static_cast<size_t>(col) * 128;
+  const half* wrow = down_w + static_cast<size_t>(col) * K_DOWN;
+  constexpr int kGroupsPerWarp = K_DOWN / 4 / 16;
   float acc[8] = {};
 #pragma unroll
-  for (int s = 0; s < 2; ++s) {
-    const int g = warp * 2 + s;
+  for (int s = 0; s < kGroupsPerWarp; ++s) {
+    const int g = warp * kGroupsPerWarp + s;
     const uint4 lo = __ldg(reinterpret_cast<const uint4*>(wrow + g * 16));
     const uint4 hi = __ldg(reinterpret_cast<const uint4*>(wrow + g * 16 + 8));
     uint4 a = make_uint4(0, 0, 0, 0), b = a;
@@ -860,8 +863,8 @@ __global__ void __launch_bounds__(32 * SPLITK) skinny_nvfp4_moe_qpn_w13_silu(
   }
 }
 
-// 3-in-1 fused W2 + shared_down_gated + weighted_reduce for Qwen4-35B TP4
-// decode (K=128, N=2048, topk=8, 1 <= M <= 64).
+// 3-in-1 fused W2 + shared_down_gated + weighted_reduce for Qwen4-35B decode
+// (K=128 or 256, N=2048, topk=8, 1 <= M <= 64).
 // Grid = <<<64, 1024>>> (32 warps/CTA):
 //   - Warps 0..27 (28 warps): grouped NVFP4 W2 directly into smem
 //     `values[MaxM*8][32]` (ZERO y2 HBM write/read!).
@@ -869,7 +872,7 @@ __global__ void __launch_bounds__(32 * SPLITK) skinny_nvfp4_moe_qpn_w13_silu(
 //     `bar.sync 1, 128`, writing `s_shared[MaxM][32]`.
 //   - Single `__syncthreads()` joins both halves; epilogue outputs
 //     `half(weighted_routed) + shared_h` directly into `out[M, 2048]`.
-template <int MaxM, int SCALE_MODE = SCALE_NVFP4_FP8_16>
+template <int MaxM, int SCALE_MODE = SCALE_NVFP4_FP8_16, int kInter = 128>
 __global__ void __launch_bounds__(1024, 1)
     skinny_nvfp4_moe_qpn_w2_reduce_shared(
         const uint8_t* __restrict__ qcodes, const uint8_t* __restrict__ qscales,
@@ -881,11 +884,13 @@ __global__ void __launch_bounds__(1024, 1)
         const half* __restrict__ shared_gate_w, half* __restrict__ out,
         int tokens) {
   constexpr int kHidden = 2048;
-  constexpr int kInter = 128;
   constexpr int kTopK = 8;
   constexpr int kNTiles = kHidden / 32;  // 64
   constexpr int kW2Warps = 28;
-  constexpr int kSG = (SCALE_MODE == SCALE_MXFP4_E8M0_32) ? 4 : 8;
+  constexpr int kGroups = kInter / 16;
+  constexpr int kSG =
+      (SCALE_MODE == SCALE_MXFP4_E8M0_32) ? kGroups / 2 : kGroups;
+  constexpr int kSharedGroupsPerWarp = kGroups / 4;
 
   __shared__ __align__(16) half values[MaxM * kTopK][32];
   __shared__ half s_gate[MaxM];
@@ -908,7 +913,7 @@ __global__ void __launch_bounds__(1024, 1)
       if (cnt <= 0) break;
       const int e = gids[grp];
       const uint2* cb = reinterpret_cast<const uint2*>(qcodes) +
-                        ((size_t)e * kNTiles + tile) * 8 * 32 + lane;
+                        ((size_t)e * kNTiles + tile) * kGroups * 32 + lane;
       const uint8_t* sb =
           qscales + ((size_t)e * kNTiles + tile) * kSG * 32 + lane;
       const half2 gm2 = __float2half2_rn(gscales[e] * 16384.f);
@@ -923,10 +928,10 @@ __global__ void __launch_bounds__(1024, 1)
         uint2 q_next = __ldcs(cb);
         uint8_t s_next = group_scale_byte<SCALE_MODE>(sb, 0);
 #pragma unroll
-        for (int g = 0; g < 8; g++) {
+        for (int g = 0; g < kGroups; g++) {
           const uint2 q2 = q_next;
           const uint8_t sb_val = s_next;
-          if (g + 1 < 8) {
+          if (g + 1 < kGroups) {
             q_next = __ldcs(cb + (size_t)(g + 1) * 32);
             s_next = group_scale_byte<SCALE_MODE>(sb, g + 1);
           }
@@ -999,10 +1004,10 @@ __global__ void __launch_bounds__(1024, 1)
     }
     // Load shared_down_w once into registers and reuse across all 8-row groups.
     const half* wrow = shared_down_w + (size_t)(tile * 32 + col) * kInter;
-    uint4 wlo[2], whi[2];
+    uint4 wlo[kSharedGroupsPerWarp], whi[kSharedGroupsPerWarp];
 #pragma unroll
-    for (int s = 0; s < 2; ++s) {
-      const int g = sw * 2 + s;
+    for (int s = 0; s < kSharedGroupsPerWarp; ++s) {
+      const int g = sw * kSharedGroupsPerWarp + s;
       wlo[s] = __ldcs(reinterpret_cast<const uint4*>(wrow + g * 16));
       whi[s] = __ldcs(reinterpret_cast<const uint4*>(wrow + g * 16 + 8));
     }
@@ -1012,8 +1017,8 @@ __global__ void __launch_bounds__(1024, 1)
       const int gm = min(8, tokens - first_row);
       float sh_acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-      for (int s = 0; s < 2; ++s) {
-        const int g = sw * 2 + s;
+      for (int s = 0; s < kSharedGroupsPerWarp; ++s) {
+        const int g = sw * kSharedGroupsPerWarp + s;
         uint4 a = make_uint4(0, 0, 0, 0), b = a;
         if (r < gm) {
           if constexpr (MaxM <= 40) {
@@ -1341,47 +1346,55 @@ void skinny_moe_qpn_w2_reduce_shared_sm70(
   const c10::cuda::CUDAGuard device_guard(out.device());
   const int64_t T = out.size(0);
   TORCH_CHECK(T >= 1 && T <= 64, "w2_reduce_shared supports M 1..64, got ", T);
-  const int64_t S = T * 8;
-  TORCH_CHECK(inter.size(0) == S && inter.size(1) == 128 &&
+  const int64_t S = T * 8, I = inter.size(1);
+  TORCH_CHECK(inter.size(0) == S && (I == 128 || I == 256) &&
               inter.is_contiguous() && hidden_x.size(0) == T &&
               hidden_x.size(1) == 2048 && hidden_x.is_contiguous() &&
-              shared_act.size(0) == T && shared_act.size(1) == 128 &&
+              shared_act.size(0) == T && shared_act.size(1) == I &&
               shared_act.is_contiguous() && shared_down_w.size(0) == 2048 &&
-              shared_down_w.size(1) == 128 && shared_down_w.is_contiguous() &&
+              shared_down_w.size(1) == I && shared_down_w.is_contiguous() &&
               shared_gate_w.numel() == 2048 && shared_gate_w.is_contiguous() &&
               topk_weights.numel() == S && topk_weights.is_contiguous());
   auto stream = at::cuda::getCurrentCUDAStream();
 
-#define LAUNCH_W2_RS(MAXM, SMv)                                              \
-  skinny_nvfp4_moe_qpn_w2_reduce_shared<MAXM, SMv><<<64, 1024, 0, stream>>>( \
-      qcodes.data_ptr<uint8_t>(), qscales.data_ptr<uint8_t>(),               \
-      gscales.data_ptr<float>(),                                             \
-      reinterpret_cast<const half*>(inter.data_ptr<at::Half>()),             \
-      topk_weights.data_ptr<float>(), perm.data_ptr<int>(),                  \
-      gids.data_ptr<int>(), goff.data_ptr<int>(),                            \
-      reinterpret_cast<const half*>(hidden_x.data_ptr<at::Half>()),          \
-      reinterpret_cast<const half*>(shared_act.data_ptr<at::Half>()),        \
-      reinterpret_cast<const half*>(shared_down_w.data_ptr<at::Half>()),     \
-      reinterpret_cast<const half*>(shared_gate_w.data_ptr<at::Half>()),     \
-      reinterpret_cast<half*>(out.data_ptr<at::Half>()), (int)T)
+#define LAUNCH_W2_RS(MAXM, SMv, INTER)                                       \
+  skinny_nvfp4_moe_qpn_w2_reduce_shared<MAXM, SMv, INTER>                    \
+      <<<64, 1024, 0, stream>>>(                                             \
+          qcodes.data_ptr<uint8_t>(), qscales.data_ptr<uint8_t>(),           \
+          gscales.data_ptr<float>(),                                         \
+          reinterpret_cast<const half*>(inter.data_ptr<at::Half>()),         \
+          topk_weights.data_ptr<float>(), perm.data_ptr<int>(),              \
+          gids.data_ptr<int>(), goff.data_ptr<int>(),                        \
+          reinterpret_cast<const half*>(hidden_x.data_ptr<at::Half>()),      \
+          reinterpret_cast<const half*>(shared_act.data_ptr<at::Half>()),    \
+          reinterpret_cast<const half*>(shared_down_w.data_ptr<at::Half>()), \
+          reinterpret_cast<const half*>(shared_gate_w.data_ptr<at::Half>()), \
+          reinterpret_cast<half*>(out.data_ptr<at::Half>()), (int)T)
 
-#define LAUNCH_W2_RS_M(MAXM)                   \
-  do {                                         \
-    if (scale_mode == SCALE_MXFP4_E8M0_32)     \
-      LAUNCH_W2_RS(MAXM, SCALE_MXFP4_E8M0_32); \
-    else                                       \
-      LAUNCH_W2_RS(MAXM, SCALE_NVFP4_FP8_16);  \
+#define LAUNCH_W2_RS_M(MAXM, INTER)                   \
+  do {                                                \
+    if (scale_mode == SCALE_MXFP4_E8M0_32)            \
+      LAUNCH_W2_RS(MAXM, SCALE_MXFP4_E8M0_32, INTER); \
+    else                                              \
+      LAUNCH_W2_RS(MAXM, SCALE_NVFP4_FP8_16, INTER);  \
   } while (0)
 
-  if (T <= 8) {
-    LAUNCH_W2_RS_M(8);
-  } else if (T <= 24) {
-    LAUNCH_W2_RS_M(24);
-  } else if (T <= 40) {
-    LAUNCH_W2_RS_M(40);
-  } else {
-    LAUNCH_W2_RS_M(64);
-  }
+  auto launch = [&](auto inter_tag) {
+    constexpr int Inter = decltype(inter_tag)::value;
+    if (T <= 8) {
+      LAUNCH_W2_RS_M(8, Inter);
+    } else if (T <= 24) {
+      LAUNCH_W2_RS_M(24, Inter);
+    } else if (T <= 40) {
+      LAUNCH_W2_RS_M(40, Inter);
+    } else {
+      LAUNCH_W2_RS_M(64, Inter);
+    }
+  };
+  if (I == 128)
+    launch(std::integral_constant<int, 128>{});
+  else
+    launch(std::integral_constant<int, 256>{});
 #undef LAUNCH_W2_RS_M
 #undef LAUNCH_W2_RS
   C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -1400,15 +1413,17 @@ void skinny_moe_qpn_w2_reduce_f32_sm70(
   const c10::cuda::CUDAGuard device_guard(x.device());
   const int64_t T = num_tokens, K = x.size(1), N = out_f32.size(1);
   const int64_t S = T * topk;
-  TORCH_CHECK(K == 128 && N % 128 == 0 && x.size(0) == S &&
+  TORCH_CHECK((K == 128 || K == 256) && N % 128 == 0 && x.size(0) == S &&
               out_f32.size(0) == T && topk_weights.numel() == S &&
               gids.size(0) == S && goff.size(0) == S + 1 && perm.size(0) == S);
   TORCH_CHECK(reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0);
   const int64_t E = gscales.size(0);
   const dim3 grid_nt4((unsigned)(N / 128), (unsigned)std::min(S, E));
   auto stream = at::cuda::getCurrentCUDAStream();
-  if (scale_mode == SCALE_MXFP4_E8M0_32) {
-    skinny_nvfp4_moe_qpn_w2_nt4_reduce_f32<SCALE_MXFP4_E8M0_32>
+  auto launch = [&](auto scale_tag, auto k_tag) {
+    constexpr int Scale = decltype(scale_tag)::value;
+    constexpr int Width = decltype(k_tag)::value;
+    skinny_nvfp4_moe_qpn_w2_nt4_reduce_f32<Scale, Width>
         <<<grid_nt4, dim3(128), 0, stream>>>(
             qcodes.data_ptr<uint8_t>(), qscales.data_ptr<uint8_t>(),
             gscales.data_ptr<float>(),
@@ -1416,16 +1431,17 @@ void skinny_moe_qpn_w2_reduce_f32_sm70(
             out_f32.data_ptr<float>(), topk_weights.data_ptr<float>(),
             perm.data_ptr<int>(), gids.data_ptr<int>(), goff.data_ptr<int>(),
             (int)N, (int)topk);
-  } else {
-    skinny_nvfp4_moe_qpn_w2_nt4_reduce_f32<SCALE_NVFP4_FP8_16>
-        <<<grid_nt4, dim3(128), 0, stream>>>(
-            qcodes.data_ptr<uint8_t>(), qscales.data_ptr<uint8_t>(),
-            gscales.data_ptr<float>(),
-            reinterpret_cast<const half*>(x.data_ptr<at::Half>()),
-            out_f32.data_ptr<float>(), topk_weights.data_ptr<float>(),
-            perm.data_ptr<int>(), gids.data_ptr<int>(), goff.data_ptr<int>(),
-            (int)N, (int)topk);
-  }
+  };
+  auto launch_width = [&](auto scale_tag) {
+    if (K == 128)
+      launch(scale_tag, std::integral_constant<int, 128>{});
+    else
+      launch(scale_tag, std::integral_constant<int, 256>{});
+  };
+  if (scale_mode == SCALE_MXFP4_E8M0_32)
+    launch_width(std::integral_constant<int, SCALE_MXFP4_E8M0_32>{});
+  else
+    launch_width(std::integral_constant<int, SCALE_NVFP4_FP8_16>{});
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -1438,8 +1454,10 @@ void shared_down_gated_add_f32(torch::Tensor out, torch::Tensor hidden_x,
               "Qwen4 shared_down_gated_add_f32 requires CUDA [1..64, 2048]");
   const c10::cuda::CUDAGuard guard(hidden_x.device());
   const int m = static_cast<int>(hidden_x.size(0));
-  TORCH_CHECK(act_out.sizes() == at::IntArrayRef({m, 128}) &&
-              down_w.sizes() == at::IntArrayRef({2048, 128}) &&
+  const int64_t k_down = down_w.size(1);
+  TORCH_CHECK((k_down == 128 || k_down == 256) &&
+              act_out.sizes() == at::IntArrayRef({m, k_down}) &&
+              down_w.sizes() == at::IntArrayRef({2048, k_down}) &&
               gate_w.sizes() == at::IntArrayRef({1, 2048}) &&
               out.sizes() == at::IntArrayRef({m, 2048}) &&
               routed_f32.sizes() == at::IntArrayRef({m, 2048}));
@@ -1451,14 +1469,21 @@ void shared_down_gated_add_f32(torch::Tensor out, torch::Tensor hidden_x,
                 reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0);
   }
   const auto stream = at::cuda::getCurrentCUDAStream();
-  shared_down_gated_k128_m8_kernel<true>
-      <<<dim3(64, (m + 7) / 8), 128, 0, stream>>>(
-          reinterpret_cast<const half*>(hidden_x.data_ptr()),
-          reinterpret_cast<const half*>(act_out.data_ptr()),
-          reinterpret_cast<const half*>(down_w.data_ptr()),
-          reinterpret_cast<const half*>(gate_w.data_ptr()),
-          reinterpret_cast<half*>(out.data_ptr()), routed_f32.data_ptr<float>(),
-          m);
+  auto launch = [&](auto k_tag) {
+    constexpr int K_DOWN = decltype(k_tag)::value;
+    shared_down_gated_k128_m8_kernel<true, K_DOWN>
+        <<<dim3(64, (m + 7) / 8), 128, 0, stream>>>(
+            reinterpret_cast<const half*>(hidden_x.data_ptr()),
+            reinterpret_cast<const half*>(act_out.data_ptr()),
+            reinterpret_cast<const half*>(down_w.data_ptr()),
+            reinterpret_cast<const half*>(gate_w.data_ptr()),
+            reinterpret_cast<half*>(out.data_ptr()),
+            routed_f32.data_ptr<float>(), m);
+  };
+  if (k_down == 128)
+    launch(std::integral_constant<int, 128>{});
+  else
+    launch(std::integral_constant<int, 256>{});
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 

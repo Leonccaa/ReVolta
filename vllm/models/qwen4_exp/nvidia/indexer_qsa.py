@@ -156,9 +156,9 @@ class QSAIndexer(nn.Module):
         self.prefill_tp_group = None
         if (
             nvfp4
-            and parallel.tensor_parallel_size == 4
             and parallel.pipeline_parallel_size == 1
-            and parallel.decode_context_parallel_size in (1, 2)
+            and (parallel.tensor_parallel_size, parallel.decode_context_parallel_size)
+            in ((4, 1), (4, 2), (2, 1))
             and parallel.prefill_context_parallel_size == 1
         ):
             from vllm.distributed.parallel_state import get_tp_group

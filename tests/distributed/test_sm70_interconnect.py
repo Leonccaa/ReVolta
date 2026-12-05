@@ -365,8 +365,8 @@ def test_new_override_is_scoped_to_sm70_tp4(
     topology, monkeypatch, requested, size, cap
 ):
     monkeypatch.setenv("VLLM_SM70_INTERCONNECT", requested)
-    expected = "upstream" if size == 2 else "no_p2p"
-    assert resolve(size=size, cap=cap).mode == expected
+    # Two PCIe-only SM70 GPUs no longer use custom all-reduce either.
+    assert resolve(size=size, cap=cap).mode == "no_p2p"
     topology.fresh.assert_not_called()
 
 

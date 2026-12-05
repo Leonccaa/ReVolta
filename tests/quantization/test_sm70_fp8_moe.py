@@ -461,6 +461,13 @@ def test_qwen4_35b_fp8_fused_decode_matches_turbomind(monkeypatch):
     monkeypatch.setattr(block_moe, "_enabled", lambda: False)
     monkeypatch.setattr(block_moe, "_fp8_enabled", lambda: True)
     monkeypatch.setattr(block_moe, "_fp8_runner", lambda _: runner)
+    import vllm.distributed.parallel_state as parallel_state
+
+    # No TP group in this single-process test: the coordinated W13 tuning in
+    # reserve_capture_workspace then measures on this device alone.
+    monkeypatch.setattr(
+        parallel_state, "get_tp_group", lambda: SimpleNamespace(world_size=1)
+    )
     block_moe.reserve_capture_workspace(block)
     manager.lock()
     monkeypatch.setattr(block_moe, "get_layer_from_name", lambda _: None)

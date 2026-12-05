@@ -113,6 +113,8 @@ def test_qwen4_wide_gdn_input_matches_linear(rows, tp):
     q = torch.randn(qkv_cols + z_cols, 2048, device="cuda", dtype=torch.float16) * 0.02
     ba = torch.randn(2 * heads, 2048, device="cuda", dtype=torch.float16) * 0.02
     packed_q, packed_ba = _pack_gdn_input_weight(q), _pack_gdn_input_weight(ba)
+    # The forward pass reaches this kernel only through the admission check.
+    assert _can_use_packed_gdn_input(x, packed_q, packed_ba, 64)
     outputs = tuple(
         torch.empty(rows, width, device="cuda", dtype=torch.float16)
         for width in (qkv_cols, z_cols, heads, heads)

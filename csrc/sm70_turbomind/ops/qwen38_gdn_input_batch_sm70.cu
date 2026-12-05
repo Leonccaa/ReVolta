@@ -1467,8 +1467,8 @@ void gdn_input_mtp_batch(torch::Tensor qkv, torch::Tensor z, torch::Tensor b,
                     b.sizes() == at::IntArrayRef({m, 16}) &&
                     a.sizes() == at::IntArrayRef({m, 16}),
                 "Invalid Qwen4 TP2 GDN output geometry");
-    // 1CatAI/1Cat-vLLM#1701: split K within a CTA. Keep the TP4
-    // cross-CTA scratch sized for the narrower shard.
+    // 1CatAI/1Cat-vLLM#1701: split K within each CTA. This shard does not
+    // use the TP4 cross-CTA Split-K scratch, which stays sized for TP4.
     auto launch = [&](auto groups_tag, int row_blocks) {
       constexpr int G = decltype(groups_tag)::value;
       gdn_input_split4_packed_kernel<G, 2048, 192, 128, 4096, 2048, 4, 16>

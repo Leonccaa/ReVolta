@@ -755,8 +755,13 @@ def _can_use_packed_gdn_input(x, packed_qkvz, packed_ba, max_rows=16) -> bool:
         and x.data_ptr() % 16 == 0
         and packed_qkvz is not None
         and packed_ba is not None
+        # Qwen4 TP4 and TP2 pack 96 and 192 column blocks; QFN packs 128.
         and packed_qkvz.shape
-        == ((96, 128, 2, 32, 8) if x.shape[1] == 2048 else (128, 160, 2, 32, 8))
+        in (
+            ((96, 128, 2, 32, 8), (192, 128, 2, 32, 8))
+            if x.shape[1] == 2048
+            else ((128, 160, 2, 32, 8),)
+        )
         and packed_ba.shape == (1, x.shape[1] // 16, 2, 32, 8)
         and all(
             w.device == x.device

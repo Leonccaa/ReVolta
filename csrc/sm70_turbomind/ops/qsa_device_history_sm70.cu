@@ -347,8 +347,8 @@ __device__ __forceinline__ void merge_head(const Args& a, int row, int head,
   float numerator = 0.f;
   for (int s = 0; s < a.splits; ++s) {
     const float weight = weights[s];
-    // The H4 FP16 reader stores only the state for an empty split.
-    if constexpr (NH == 4) {
+    // GPU KV readers store only the state for an empty split.
+    if constexpr (NH == 4 || NH == 8) {
       if (weight == 0.f) continue;
     }
     numerator =
@@ -718,18 +718,16 @@ __global__ void merge_n(Args a) {
                                weights, denom_parts, scalars);
 }
 
-// GPU-resident K/V uses the engine's block table directly. The H4 path
-// shares the same workspace and merge for both cache formats.
-template <bool INT8_KV>
+// GPU-resident K/V uses the engine's block table directly. H4 and H8
+// each load the tile once for all local query heads.
+template <bool INT8_KV, int NH>
 void gpu_kv_out(torch::Tensor q, torch::Tensor k, torch::Tensor v,
                 torch::Tensor indices, torch::Tensor table,
                 torch::Tensor requests, torch::Tensor positions,
                 torch::Tensor lengths, torch::Tensor out,
                 std::optional<torch::Tensor> gate, torch::Tensor partial,
-                torch::Tensor state,
-                std::optional<torch::Tensor> k_scales = std::nullopt,
-                std::optional<torch::Tensor> v_scales = std::nullopt) {
-  constexpr int NH = 4;
+                torch::Tensor state, std::optional<torch::Tensor> k_scales,
+                std::optional<torch::Tensor> v_scales) {
   constexpr auto kv_type = INT8_KV ? at::kChar : at::kHalf;
   const c10::cuda::CUDAGuard guard(q.device());
   TORCH_CHECK(q.dim() == 3 && q.size(0) > 0 && q.size(1) == NH &&
@@ -2339,9 +2337,10 @@ TORCH_LIBRARY(vllm_sm70_qsa_device, m) {
             torch::Tensor positions, torch::Tensor lengths, torch::Tensor out,
             std::optional<torch::Tensor> gate, torch::Tensor partial,
             torch::Tensor state) {
-           device_qsa::gpu_kv_out<false>(q, k, v, indices, table, requests,
-                                         positions, lengths, out, gate, partial,
-                                         state);
+           auto run = q.size(1) == 8 ? device_qsa::gpu_kv_out<false, 8>
+                                     : device_qsa::gpu_kv_out<false, 4>;
+           run(q, k, v, indices, table, requests, positions, lengths, out, gate,
+               partial, state, std::nullopt, std::nullopt);
          });
   m.def(
       "run_gpu_kv_int8(Tensor q, Tensor k, Tensor v, Tensor k_scales, "
@@ -2355,9 +2354,10 @@ TORCH_LIBRARY(vllm_sm70_qsa_device, m) {
             torch::Tensor positions, torch::Tensor lengths, torch::Tensor out,
             std::optional<torch::Tensor> gate, torch::Tensor partial,
             torch::Tensor state) {
-           device_qsa::gpu_kv_out<true>(q, k, v, indices, table, requests,
-                                        positions, lengths, out, gate, partial,
-                                        state, k_scales, v_scales);
+           auto run = q.size(1) == 8 ? device_qsa::gpu_kv_out<true, 8>
+                                     : device_qsa::gpu_kv_out<true, 4>;
+           run(q, k, v, indices, table, requests, positions, lengths, out, gate,
+               partial, state, k_scales, v_scales);
          });
 }
 

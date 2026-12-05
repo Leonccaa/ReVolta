@@ -501,7 +501,7 @@ def _expand_qsa_indices_kernel(
     TOKEN_TOPK: tl.constexpr,
     OUTPUT_WIDTH: tl.constexpr,
     COLUMN_BLOCK: tl.constexpr,
-    FOLDED8: tl.constexpr = False,
+    FOLD_COUNT: tl.constexpr = 1,
 ) -> None:
     row = tl.program_id(0)
     columns = tl.program_id(1) * COLUMN_BLOCK + tl.arange(0, COLUMN_BLOCK)
@@ -528,11 +528,14 @@ def _expand_qsa_indices_kernel(
     block_rank = columns // COMPRESS_RATIO
     offset = columns % COMPRESS_RATIO
     safe_rank = tl.minimum(block_rank, BLOCK_TOPK - 1)
-    if FOLDED8:
-        h_step = rows >> 3
+    if FOLD_COUNT != 1:
+        # Gathered rank r owns logical segments r and FOLD_COUNT - 1 - r.
+        h_step = rows >> (3 if FOLD_COUNT == 8 else 2)
         seg = row // h_step
         seg_off = row - seg * h_step
-        folded_seg = tl.where(seg < 4, seg * 2, (7 - seg) * 2 + 1)
+        folded_seg = tl.where(
+            seg < FOLD_COUNT // 2, seg * 2, (FOLD_COUNT - 1 - seg) * 2 + 1
+        )
         src_row = folded_seg * h_step + seg_off
     else:
         src_row = row
@@ -1775,6 +1778,7 @@ def expand_qsa_block_indices_cuda(
     out: torch.Tensor | None = None,
     *,
     folded8: bool = False,
+    folded4: bool = False,
 ) -> torch.Tensor:
     """Expand compressed blocks and compact the causal tail of the open group."""
 
@@ -1820,7 +1824,7 @@ def expand_qsa_block_indices_cuda(
         TOKEN_TOPK=token_topk,
         OUTPUT_WIDTH=output_width,
         COLUMN_BLOCK=column_block,
-        FOLDED8=folded8,
+        FOLD_COUNT=8 if folded8 else 4 if folded4 else 1,
         num_warps=4,
     )
     return out
@@ -2100,9 +2104,10 @@ def qsa_select_paged_tokens(
     # Replicated index keys only: DCP column shards use their existing merge.
     tp_step = 0
     tp_folded8 = False
+    tp_folded4 = False
     if (
         tp_group is not None
-        and tp_group.world_size == 4
+        and tp_group.world_size in (2, 4)
         and world == 1
         and 1024 <= rows <= 16384
         and q.shape[1:] == (4, 128)
@@ -2119,7 +2124,7 @@ def qsa_select_paged_tokens(
         ):
             tp_step = step
             assert all_visible is not None
-            if (rows & 7) == 0 and rows >= 2048:
+            if tp_group.world_size == 4 and (rows & 7) == 0 and rows >= 2048:
                 tp_folded8 = True
                 h_step = rows >> 3
                 rank = tp_group.rank_in_group
@@ -2129,6 +2134,15 @@ def qsa_select_paged_tokens(
                     q = torch.cat((q[s0], q[s1]), dim=0)
                 all_visible = torch.cat((all_visible[s0], all_visible[s1]), dim=0)
                 rows = 2 * h_step
+            elif tp_group.world_size == 2 and (rows & 3) == 0 and rows >= 2048:
+                tp_folded4 = True
+                h_step = rows >> 2
+                rank = tp_group.rank_in_group
+                s0 = slice(rank * h_step, (rank + 1) * h_step)
+                s1 = slice((3 - rank) * h_step, (4 - rank) * h_step)
+                q = torch.cat((q[s0], q[s1]), dim=0)
+                all_visible = torch.cat((all_visible[s0], all_visible[s1]), dim=0)
+                rows = 2 * h_step
             else:
                 first = tp_group.rank_in_group * step
                 last = min(first + step, rows)
@@ -2136,7 +2150,8 @@ def qsa_select_paged_tokens(
                 all_visible = all_visible[first:last]
                 rows = last - first
             logger.info_once(
-                "Using SM70 QSA TP4 prefill row partition with block-index AllGather."
+                "Using SM70 QSA TP%d prefill row partition with block-index AllGather.",
+                tp_group.world_size,
             )
     rows_per_chunk = max(1, _LOGITS_WORKSPACE_BYTES // max(score_columns * 4, 1))
     # Preserve the existing chunk boundaries and DCP collective sequence.
@@ -2400,6 +2415,7 @@ def qsa_select_paged_tokens(
             token_topk,
             out,
             folded8=tp_folded8,
+            folded4=tp_folded4,
         )
     return out
 
@@ -2853,10 +2869,12 @@ def _merge_sharded_index_blocks(
     return all_gather(merged)[:total_rows] if owner_merge else merged
 
 
-def qsa_gpu_history_workspace(rows: int, width: int) -> list[torch.Tensor]:
+def qsa_gpu_history_workspace(
+    rows: int, width: int, num_heads: int
+) -> list[torch.Tensor]:
     from vllm.v1.worker.workspace import current_workspace_manager
 
-    splits = rows * 4 * triton.cdiv(width, 64)
+    splits = rows * num_heads * triton.cdiv(width, 64)
     return current_workspace_manager().get_simultaneous(
         ((splits, 256), torch.float32), ((splits, 2), torch.float32)
     )
@@ -2879,7 +2897,7 @@ def qsa_gpu_history(
 ) -> None:
     # 1Cat #1701 reads the original GPU cache table inside the split-K kernel.
     # Reuse the runner workspace for FP32 partial outputs and softmax state.
-    partial, state = qsa_gpu_history_workspace(q.shape[0], indices.shape[1])
+    partial, state = qsa_gpu_history_workspace(q.shape[0], indices.shape[1], q.shape[1])
     gate = gate.view_as(q) if gate is not None else None
     tail = (indices, table, requests, positions, lengths, out, gate, partial, state)
     native = torch.ops.vllm_sm70_qsa_device
@@ -2887,7 +2905,7 @@ def qsa_gpu_history(
         native.run_gpu_kv_int8(q, k, v, k_scale_cache, v_scale_cache, *tail)
     else:
         native.run_gpu_kv_fp16(q, k, v, *tail)
-    logger.info_once("Using SM70 native H4 QSA GPU history (%s).", k.dtype)
+    logger.info_once("Using SM70 native H%d QSA GPU history (%s).", q.shape[1], k.dtype)
 
 
 def _qsa_xqa_page4_shape_supported(

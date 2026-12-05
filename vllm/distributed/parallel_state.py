@@ -1651,8 +1651,8 @@ _TP_LANE: GroupCoordinator | None = None
 def init_tp_lane_group() -> GroupCoordinator:
     """Create a second TP communicator for a concurrent forward thread.
 
-    Collective over the world group. The name has no "tp" in it, so the
-    custom all-reduce backends stay off (see CudaCommunicator): the lane only
+    Collective over the world group. CudaCommunicator enables the custom
+    all-reduce backends only for the group named exactly "tp", so the lane only
     talks NCCL and shares no buffers with the TP group.
     """
     global _TP_LANE
@@ -1668,7 +1668,7 @@ def init_tp_lane_group() -> GroupCoordinator:
             group_ranks,
             get_world_group().local_rank,
             torch.distributed.get_backend(tp.device_group),
-            group_name="prefill_lane",
+            group_name="tp_lane",
         )
     return _TP_LANE
 

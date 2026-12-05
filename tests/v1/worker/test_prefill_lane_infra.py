@@ -99,5 +99,12 @@ def test_group_lookup_is_redirected_per_thread():
 
 
 def test_lane_group_name_keeps_custom_allreduce_off():
-    # CudaCommunicator enables custom all-reduce for any name containing "tp".
-    assert "tp" not in "prefill_lane"
+    # CudaCommunicator enables TP-only backends for the group named exactly "tp".
+    import inspect
+
+    from vllm.distributed.device_communicators import cuda_communicator as cc
+
+    src = inspect.getsource(cc)
+    assert '"tp" in unique_name' not in src and '"tp" not in unique_name' not in src
+    assert 'unique_name.split(":")[0] != "tp"' in src
+    assert ["tp_lane", "0"][0] != "tp"

@@ -86,7 +86,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
             global_ranks,
             global_world_size,
         )
-        if "tp" not in unique_name:
+        # Match the group name exactly (as upstream vLLM does) so other groups
+        # whose names contain "tp", such as the prefill lane's "tp_lane", do
+        # not enable TP-only backends.
+        if unique_name.split(":")[0] != "tp":
             # custom allreduce or torch symm mem can be used only by tp
             use_custom_allreduce = False
             use_top1_custom_ar = False
@@ -254,7 +257,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             )
 
         if (
-            "tp" in unique_name
+            unique_name.split(":")[0] == "tp"
             and self.ca_comm is None
             and not use_custom_allreduce
             and self.world_size == 4

@@ -711,6 +711,7 @@ def build_attn_metadata(
     causal: bool | torch.Tensor | Mapping[int, bool] = True,
     prefix_anchor_lens: torch.Tensor | None = None,
     is_dummy_batch: bool = False,
+    is_prefilling: torch.Tensor | None = None,
 ) -> dict[str, Any]:
     seq_lens = seq_lens[:num_reqs]
     if dcp_local_seq_lens is not None:
@@ -735,6 +736,9 @@ def build_attn_metadata(
             if model_specific_attn_metadata is not None
             else {}
         )
+        group_is_prefilling = common_attn_metadata_extra_kwargs.pop(
+            "is_prefilling", is_prefilling
+        )
         common_attn_metadata = CommonAttentionMetadata(
             query_start_loc=query_start_loc_gpu,
             query_start_loc_cpu=query_start_loc_cpu,
@@ -751,6 +755,7 @@ def build_attn_metadata(
             dcp_local_seq_lens=dcp_local_seq_lens,
             positions=positions,
             prefix_anchor_lens=prefix_anchor_lens,
+            is_prefilling=group_is_prefilling,
             **common_attn_metadata_extra_kwargs,
         )
 

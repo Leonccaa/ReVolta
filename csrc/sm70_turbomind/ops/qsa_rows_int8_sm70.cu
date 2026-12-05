@@ -306,27 +306,28 @@ __global__ __launch_bounds__(256, 2) void rows_int8_planar(Args a) {
   }
 }
 
-// Twelve heads per launch: each 64-token K/V tile is read and decoded once.
+// Two head groups share one read and decode of each 64-token K/V tile.
 // Adapted from 1Cat-vLLM qsa_h12::rows_fp8_h12_kernel<true> (44708bdb95),
 // addressing the four K/V/scale views as above and keeping the residual
-// PV math of rows_int8_planar. Heads 0-5 form group 0 and heads 6-11 group 1.
-__global__ __launch_bounds__(256, 2) void rows_int8_planar_h12(Args a) {
-  constexpr int G = 2;  // head groups of six
+// PV math of rows_int8_planar.
+template <int HG>
+__global__ __launch_bounds__(256, 2) void rows_int8_planar_grouped(Args a) {
+  constexpr int G = 2;
   const int row = blockIdx.x;
   const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
   const int hlane = lane & 15, c4 = hlane * 4;
   __shared__ __align__(16) half query[G][8][PAD];
   constexpr int RKP = 296, SP = C + 4;
   __shared__ __align__(16) unsigned char tile[C][RKP];
-  __shared__ __align__(16) float scores[4][G * H][SP];
+  __shared__ __align__(16) float scores[4][G * HG][SP];
   // Probabilities (with V scale) as FP16 and their residual times 2048,
-  // four keys per uint2; head rows 6 and 7 of each group stay zero.
+  // four keys per uint2; padded head rows of each group stay zero.
   __shared__ __align__(8) uint2 sp_hi[G][8][C / 4];
   __shared__ __align__(8) uint2 sp_lo[G][8][C / 4];
   __shared__ int64_t slots[3][C];
   __shared__ __align__(16) float kscale[3][C];
   __shared__ __align__(16) float vscale[3][C];
-  __shared__ float alpha[G * H], denom[G * H];
+  __shared__ float alpha[G * HG], denom[G * HG];
   const int req = a.requests[row];
   const int ntiles = (a.width + C - 1) / C;
   int logical = -1;
@@ -388,14 +389,17 @@ __global__ __launch_bounds__(256, 2) void rows_int8_planar_h12(Args a) {
     const int head = warp, d8 = lane * 8;
     for (int g = 0; g < G; ++g) {
       const uint4 qv =
-          head < H ? __ldg(reinterpret_cast<const uint4*>(
-                         a.q + row * a.qs0 + (g * H + head) * a.qs1 + d8))
-                   : make_uint4(0, 0, 0, 0);
+          head < HG ? __ldg(reinterpret_cast<const uint4*>(
+                          a.q + row * a.qs0 + (g * HG + head) * a.qs1 + d8))
+                    : make_uint4(0, 0, 0, 0);
       *reinterpret_cast<uint4*>(&query[g][head][d8]) = qv;
     }
-    if (warp >= H) {
-      sp_hi[warp - H][6 + (lane >> 4)][hlane] = make_uint2(0, 0);
-      sp_lo[warp - H][6 + (lane >> 4)][hlane] = make_uint2(0, 0);
+    if (warp >= HG) {
+      constexpr int pad_warps = (8 - HG) / 2;
+      const int group = (warp - HG) / pad_warps;
+      const int head = HG + (warp - HG) % pad_warps * 2 + (lane >> 4);
+      sp_hi[group][head][hlane] = make_uint2(0, 0);
+      sp_lo[group][head][hlane] = make_uint2(0, 0);
     }
   }
   stage_index(0);
@@ -421,7 +425,7 @@ __global__ __launch_bounds__(256, 2) void rows_int8_planar_h12(Args a) {
   auto pv_dim = [&](int e) {
     return pv_base + ((e & 1) | (((lane >> 1) & 1) << 1) | ((e >> 2) << 2));
   };
-  // Warps 0-5 own two heads each (one per half-warp) for the softmax.
+  // Each active warp owns two heads (one per half-warp) for softmax.
   const int sm_head = warp * 2 + (lane >> 4);
   float running_max = -1e20f, running_sum = 0.f;
   float pv0[8] = {}, pv1[8] = {};
@@ -457,12 +461,12 @@ __global__ __launch_bounds__(256, 2) void rows_int8_planar_h12(Args a) {
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
         const int h = pv_head(e);
-        if (h < H) {
+        if (h < HG) {
           const int col =
               nt * 32 + ((lane >> 2) & 3) * 8 +
               ((e & 1) | (((lane >> 1) & 1) << 1) | ((e >> 2) << 2));
           scores[kw][h][col] = acc0[e];
-          scores[kw][H + h][col] = acc1[e];
+          scores[kw][HG + h][col] = acc1[e];
         }
       }
     }
@@ -470,7 +474,7 @@ __global__ __launch_bounds__(256, 2) void rows_int8_planar_h12(Args a) {
     __syncthreads();  // QK partials published, K tile retired
     if (current) {
       store(vraw);
-      if (warp < H) {
+      if (warp < HG) {
         const float4 sc0 =
             *reinterpret_cast<const float4*>(&scores[0][sm_head][c4]);
         const float4 sc1 =
@@ -516,8 +520,9 @@ __global__ __launch_bounds__(256, 2) void rows_int8_planar_h12(Args a) {
             __floats2half2_rn((w0 - f01.x) * 2048.f, (w1 - f01.y) * 2048.f);
         const half2 r23 =
             __floats2half2_rn((w2 - f23.x) * 2048.f, (w3 - f23.y) * 2048.f);
-        const int hg = warp >= 3 ? 1 : 0;
-        const int hl = (warp >= 3 ? warp - 3 : warp) * 2 + (lane >> 4);
+        const int hg = warp >= HG / 2 ? 1 : 0;
+        const int hl =
+            (warp >= HG / 2 ? warp - HG / 2 : warp) * 2 + (lane >> 4);
         sp_hi[hg][hl][hlane] =
             make_uint2(*reinterpret_cast<const uint32_t*>(&h01),
                        *reinterpret_cast<const uint32_t*>(&h23));
@@ -540,9 +545,9 @@ __global__ __launch_bounds__(256, 2) void rows_int8_planar_h12(Args a) {
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
         const int ph = pv_head(e);
-        if (ph < H) {
+        if (ph < HG) {
           pv0[e] *= alpha[ph];
-          pv1[e] *= alpha[H + ph];
+          pv1[e] *= alpha[HG + ph];
         }
       }
       const int vk = lane & 3, vn = pv_base + ((lane & 16) ? 4 : 0);
@@ -577,7 +582,7 @@ __global__ __launch_bounds__(256, 2) void rows_int8_planar_h12(Args a) {
     count0 = count1;
     count1 = count2;
   }
-  if (warp < H && hlane == 0) {
+  if (warp < HG && hlane == 0) {
     denom[sm_head] = running_sum;
     a.lse[row * a.ls0 + sm_head] =
         running_sum > 0.f ? (running_max + log2f(running_sum)) : -CUDART_INF_F;
@@ -586,17 +591,18 @@ __global__ __launch_bounds__(256, 2) void rows_int8_planar_h12(Args a) {
 #pragma unroll
   for (int e = 0; e < 8; ++e) {
     const int ph = pv_head(e);
-    if (ph < H) {
+    if (ph < HG) {
       const int dim = pv_dim(e);
-      const float d0 = denom[ph], d1 = denom[H + ph];
+      const float d0 = denom[ph], d1 = denom[HG + ph];
       a.out[row * a.os0 + ph * a.os1 + dim] =
           d0 > 0.f ? __fdiv_rn(pv0[e], d0) : 0.f;
-      a.out[row * a.os0 + (H + ph) * a.os1 + dim] =
+      a.out[row * a.os0 + (HG + ph) * a.os1 + dim] =
           d1 > 0.f ? __fdiv_rn(pv1[e], d1) : 0.f;
     }
   }
 }
 
+template <int HG>
 void rows_int8_planar_out(const torch::Tensor& q, const torch::Tensor& k,
                           const torch::Tensor& v, const torch::Tensor& sk,
                           const torch::Tensor& sv, const torch::Tensor& indices,
@@ -634,20 +640,22 @@ void rows_int8_planar_out(const torch::Tensor& q, const torch::Tensor& k,
   a.os0 = out.stride(0);
   a.os1 = out.stride(1);
   a.ls0 = lse.stride(0);
-  if (q.size(1) == 2 * H) {
-    rows_int8_planar_h12<<<q.size(0), 256, 0, stream>>>(a);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    return;
+  if constexpr (HG == H) {
+    if (q.size(1) != 2 * HG) {
+      // As in the upstream host path, each launch reads six heads with the
+      // original row strides and writes its slice of the output and LSE.
+      for (int head = 0; head < q.size(1); head += H) {
+        rows_int8_planar<<<q.size(0), 256, 0, stream>>>(a);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        a.q += H * a.qs1;
+        a.out += H * a.os1;
+        a.lse += H;
+      }
+      return;
+    }
   }
-  // As in the upstream host path, each launch reads six heads with the
-  // original row strides and writes its slice of the output and LSE.
-  for (int head = 0; head < q.size(1); head += H) {
-    rows_int8_planar<<<q.size(0), 256, 0, stream>>>(a);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    a.q += H * a.qs1;
-    a.out += H * a.os1;
-    a.lse += H;
-  }
+  rows_int8_planar_grouped<HG><<<q.size(0), 256, 0, stream>>>(a);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 }  // namespace
 
@@ -656,5 +664,10 @@ TORCH_LIBRARY_FRAGMENT(vllm_sm70_qsa_device, m) {
       "rows_int8_planar(Tensor q, Tensor k, Tensor v, Tensor sk, Tensor sv, "
       "Tensor indices, Tensor table, Tensor requests, Tensor(a!) out, "
       "Tensor(b!) lse) -> ()");
-  m.impl("rows_int8_planar", torch::kCUDA, &rows_int8_planar_out);
+  m.impl("rows_int8_planar", torch::kCUDA, &rows_int8_planar_out<6>);
+  m.def(
+      "rows_int8_planar_h8(Tensor q, Tensor k, Tensor v, Tensor sk, Tensor sv, "
+      "Tensor indices, Tensor table, Tensor requests, Tensor(a!) out, "
+      "Tensor(b!) lse) -> ()");
+  m.impl("rows_int8_planar_h8", torch::kCUDA, &rows_int8_planar_out<4>);
 }

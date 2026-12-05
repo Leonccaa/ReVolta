@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""SM70 paged H12 QSA reader against the Python reference, up to 64 rows.
+"""SM70 paged QSA readers against the Python and Triton references.
 
 Covers FP16 and INT8 main K/V, read either through a GPU-style block table or
 a host hot-pool table with unmapped pages. SM70-only; skips elsewhere.
@@ -11,14 +11,17 @@ import importlib
 import pytest
 import torch
 
+from vllm.models.qwen4_exp.nvidia.ops import qsa_int8
+from vllm.models.qwen4_exp.nvidia.ops.qsa import qsa_sparse_paged_attention
+
 from .test_qsa_paged_fp16_h12_cpu import h12_late_scale
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0),
-    reason="SM70 paged H12 QSA reader",
+    reason="SM70 paged QSA reader",
 )
 
-D, HEADS, PAGE, BLOCKS = 256, 12, 832, 6
+D, PAGE, BLOCKS = 256, 832, 6
 
 
 def _ops():
@@ -26,7 +29,7 @@ def _ops():
     return torch.ops.vllm_sm70_qsa_indexer
 
 
-def _case(rows, width, dtype, pool, seed=0):
+def _case(rows, width, dtype, pool, seed=0, heads=12):
     gen = torch.Generator().manual_seed(seed)
     requests = 4
     # Second layer interleaved between pages, as in the shared KV carrier.
@@ -49,7 +52,7 @@ def _case(rows, width, dtype, pool, seed=0):
     ids[torch.rand(rows, width, generator=gen) < 0.1] = -1
     ids = ids.int()
     req = (torch.arange(rows) % requests).int()
-    q = (torch.randn(rows, HEADS, D, generator=gen) * 0.5).half()
+    q = (torch.randn(rows, heads, D, generator=gen) * 0.5).half()
     return q, kv, scales, ids, table, req
 
 
@@ -72,21 +75,24 @@ def _reference(q, kv, scales, ids, table, req):
 
 def _run(case, dtype):
     q, kv, scales, ids, table, req = case
+    heads = q.shape[1]
     rows, width = ids.shape
     splits = -(-width // 64)
     dev = torch.device("cuda")
     kv, scales = kv.to(dev), scales.to(dev)
     k, v = kv[:, 1, 0], kv[:, 1, 1]
-    out = torch.empty(rows, HEADS, D, device=dev)
-    lse = torch.empty(rows, HEADS, device=dev)
-    partial = torch.empty(rows, HEADS, splits, D, device=dev)
-    state = torch.empty(rows, HEADS, splits, 2, device=dev)
+    out = torch.empty(rows, heads, D, device=dev)
+    lse = torch.empty(rows, heads, device=dev)
+    partial = torch.empty(rows, heads, splits, D, device=dev)
+    state = torch.empty(rows, heads, splits, 2, device=dev)
     args = (q.to(dev), k, v)
     tail = (ids.to(dev), table.to(dev), req.to(dev), out, lse, partial, state)
     if dtype == "int8":
-        _ops().paged_int8_h12(*args, scales[:, 1, 0], scales[:, 1, 1], *tail)
+        getattr(_ops(), f"paged_int8_h{heads}")(
+            *args, scales[:, 1, 0], scales[:, 1, 1], *tail
+        )
     else:
-        _ops().paged_fp16_h12(*args, *tail)
+        getattr(_ops(), f"paged_fp16_h{heads}")(*args, *tail)
     torch.accelerator.synchronize()
     return out.cpu(), lse.cpu()
 
@@ -118,3 +124,31 @@ def test_h12_64_rows_match_split_launches(dtype):
 def test_h12_rejects_65_rows():
     with pytest.raises(RuntimeError):
         _run(_case(65, 1026, "float16", "gpu"), "float16")
+
+
+@pytest.mark.parametrize(
+    "reader,dtype", [("paged", "float16"), ("paged", "int8"), ("rows", "int8")]
+)
+def test_h8_reader_matches_triton(reader, dtype):
+    # Exercise a partial last tile and a row with no valid hot IDs.
+    rows = 256 if reader == "rows" else 64
+    case = tuple(tensor.cuda() for tensor in _case(rows, 1026, dtype, "host", heads=8))
+    q, kv, scales, ids, table, req = case
+    ids[0].fill_(-1)
+    k, v = kv[:, 1, 0, :, None], kv[:, 1, 1, :, None]
+    sk, sv = scales[:, 1, 0, :, None], scales[:, 1, 1, :, None]
+    ref_out = torch.empty_like(q, dtype=torch.float32)
+    ref_lse = ref_out.new_empty(q.shape[:2])
+    if dtype == "int8":
+        qsa_int8.triton_attention(q, k, v, ids, table, req, ref_out, sk, sv, ref_lse)
+    else:
+        qsa_sparse_paged_attention(q, k, v, ids, table, req, ref_out, lse=ref_lse)
+    if reader == "rows":
+        out, lse = torch.empty_like(ref_out), torch.empty_like(ref_lse)
+        qsa_int8.native_rows(q, k, v, sk, sv, ids, table, req, out, lse)
+        out, lse = out.cpu(), lse.cpu()
+    else:
+        out, lse = _run(case, dtype)
+    tol = 2e-3 if dtype == "float16" else 1e-4
+    torch.testing.assert_close(out, ref_out.cpu(), atol=tol, rtol=1e-2)
+    torch.testing.assert_close(lse, ref_lse.cpu(), atol=1e-3, rtol=1e-4)

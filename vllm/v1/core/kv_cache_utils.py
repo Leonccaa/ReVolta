@@ -3602,6 +3602,16 @@ def get_long_context_geometry(
     workers = getattr(parallel, "tensor_parallel_size", 1) * (
         parallel.pipeline_parallel_size
     )
+    host_kv_replicas = (
+        2
+        if settings is not None
+        and settings.host_kv_dedup_replicas
+        and settings.main_kv_placement == "host"
+        and not is_mla
+        and dcp == 1
+        and workers == 2 * vllm_config.model_config.get_total_num_kv_heads()
+        else 1
+    )
     # MTP draft pages live on the GPU for every history ID and travel in the
     # host row with the target's index pages (host_region_layout).
     mtp_bytes = sum(page for _, page in layout.mtp_tensors)
@@ -3632,6 +3642,7 @@ def get_long_context_geometry(
         hot_kv_heads=hot_kv_heads,
         hot_layout_cache_dtype=hot_layout_cache_dtype,
         dcp_interleave=getattr(parallel, "cp_kv_cache_interleave_size", 1),
+        host_kv_replicas=host_kv_replicas,
     )
     settings = _long_context_settings(vllm_config)
     if settings is not None and settings.main_kv_placement == "host":

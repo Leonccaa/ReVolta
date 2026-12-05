@@ -24,6 +24,7 @@ class HostRegionLayout:
     main_bytes: int
     index_bytes: tuple[int, ...]
     component_bytes: int = 0
+    replicas: int = 1
 
     @property
     def worker_bytes(self) -> int:
@@ -31,15 +32,21 @@ class HostRegionLayout:
             self.main_bytes + sum(self.index_bytes), self.component_bytes
         )
 
+    @property
+    def row_bytes(self) -> int:
+        """Bytes per page ID (one half row in the replicated MAIN layout)."""
+        return self.num_workers * self.worker_bytes // self.replicas
+
     def open(self, rank: int | None) -> SharedOffloadRegion:
         return SharedOffloadRegion(
             f"host_v2_{self.instance_id}",
-            self.num_pages * self.num_workers * self.worker_bytes,
+            self.num_pages * self.row_bytes,
             self.num_pages,
             rank,
             self.num_workers,
             self.worker_bytes,
             scheduler_only_unlink=True,
+            replicas=self.replicas,
         )
 
 
@@ -85,7 +92,10 @@ def host_region_layout(config: KVCacheConfig, instance_id: str) -> HostRegionLay
     worker_bytes = host_worker_page_bytes(
         config.host_kv_page_size_bytes + sum(sizes), component_bytes
     )
-    num_pages = plan.host_pool_bytes // (worker_bytes * plan.geometry.num_workers)
+    replicas = plan.geometry.host_kv_replicas
+    num_pages = plan.host_pool_bytes // (
+        worker_bytes * plan.geometry.num_workers // replicas
+    )
     if num_pages < 2:
         raise ValueError("Host pool needs ZERO_PAGE and at least one data page")
     return HostRegionLayout(
@@ -95,4 +105,5 @@ def host_region_layout(config: KVCacheConfig, instance_id: str) -> HostRegionLay
         config.host_kv_page_size_bytes,
         sizes,
         component_bytes,
+        replicas,
     )

@@ -374,6 +374,7 @@ if TYPE_CHECKING:
     VLLM_SM70_GDN_CPU_SPEC_QSL_CHECK_FILE: str = ""
     VLLM_SM70_GDN_SKINNY_MPLAN: bool = False
     VLLM_SM70_HOST_DECODE_FAST: bool = True
+    VLLM_SM70_HOST_KV_COMPARE_REPLICAS: bool = False
     VLLM_SM70_QSA_LOCAL_INPUTS_FUSED: bool = True
     REVOLTA_QSA_GROUPED_LPT: bool = False
     REVOLTA_SKINNY_MPLAN: bool = False
@@ -4727,6 +4728,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=("Host-history decode (host KV)",),
         user_visible=True,
+    ),
+    "VLLM_SM70_HOST_KV_COMPARE_REPLICAS": env_var(
+        lambda: bool(int(os.getenv("VLLM_SM70_HOST_KV_COMPARE_REPLICAS", "0"))),
+        description=(
+            "Compare encoded host K/V and scales between same-head DCP1 "
+            "replicas in the scheduler, independently of host deduplication."
+        ),
+        category="debug",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
     ),
     "VLLM_SM70_QSA_LOCAL_INPUTS_FUSED": env_var(
         _promoted_flag("VLLM_SM70_QSA_LOCAL_INPUTS_FUSED", "1"),
@@ -20599,6 +20613,7 @@ def compile_factors(speculative_config: Any = None) -> dict[str, object]:
         # Runtime branches inside opaque QSA ops; no traced graph change.
         "VLLM_SM70_DCP2_P2P",
         "VLLM_SM70_HOST_DECODE_FAST",
+        "VLLM_SM70_HOST_KV_COMPARE_REPLICAS",
         "VLLM_SM70_QSA_LOCAL_INPUTS_FUSED",
         "REVOLTA_RESEARCH_HOST_DECODE_FAST",
         "REVOLTA_RESEARCH_QSA_LOCAL_INPUTS_FUSED",

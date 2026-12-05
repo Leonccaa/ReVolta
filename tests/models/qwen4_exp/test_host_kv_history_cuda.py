@@ -51,6 +51,12 @@ def test_planar_source_final_host_hot_and_recycle(rank):
     _planar_history_roundtrip("cuda", rank)
 
 
+def test_half_row_staged_uva_and_gather():
+    from .test_host_kv_history import _planar_history_roundtrip
+
+    _planar_history_roundtrip("cuda", rank=3, replicas=2)
+
+
 class Arms:
     def __init__(self, e4m3: bool, *, rows_per_pass: int, requests: int = 2):
         self.dtype = torch.uint8 if e4m3 else torch.float16

@@ -100,7 +100,12 @@ class KVCacheCoordinator(ABC):
                         group.layer_names
                     )
                 )
-                pool.configure_host(layout.num_pages, layout.num_workers, group_id)
+                pool.configure_host(
+                    layout.num_pages,
+                    layout.num_workers,
+                    group_id,
+                    half_rows=layout.replicas == 2,
+                )
                 plan = kv_cache_config.long_context_plan
                 if plan is not None and plan.hot_slots_per_block:
                     pool.configure_elastic(

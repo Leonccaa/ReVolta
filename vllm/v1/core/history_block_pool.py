@@ -107,8 +107,15 @@ class HistoryBlockPool(BlockPool):
     (value, allocation, floor or host reclaim), as the offload key of its
     bound host page (the key a later NEW_LOAD restores), else its GPU hash."""
 
-    def configure_host(self, num_pages: int, num_workers: int, group_id: int) -> None:
-        self.host_pages = HostPageTable(num_pages, num_workers)
+    def configure_host(
+        self,
+        num_pages: int,
+        num_workers: int,
+        group_id: int,
+        *,
+        half_rows: bool = False,
+    ) -> None:
+        self.host_pages = HostPageTable(num_pages, num_workers, half_rows=half_rows)
         self.host_group_id = group_id
         self.hgen = [0] * self.num_gpu_blocks
         self.bindings: dict[int, PageHandle] = {}

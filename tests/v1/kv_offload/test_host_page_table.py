@@ -4,11 +4,21 @@
 
 from collections import Counter
 from dataclasses import replace
+from random import Random
 
 import pytest
 
 from vllm.v1.kv_offload.base import make_offload_key
-from vllm.v1.kv_offload.host.page_table import HostPageTable, PageState, Result
+from vllm.v1.kv_offload.host.page_table import (
+    HostPageTable,
+    PageHandle,
+    PageKind,
+    PageState,
+    Result,
+)
+from vllm.v1.kv_offload.unified.ledger import HostReservationLedger
+from vllm.v1.kv_offload.unified.units import UnitIndex
+from vllm.v1.kv_offload.unified.value import UnitValuePolicy
 
 
 def key(n):
@@ -45,6 +55,98 @@ def test_rank_dedup_and_gap_free_watermark():
     table.complete_step(2, 3)
     assert table.watermark == 3
     assert table.lookup(key(1)) == handle
+
+
+def test_half_rows_require_both_main_owners_to_retire():
+    table = HostPageTable(4, 2, half_rows=True)
+    first = private(table, hid=1)
+    left = private(table, hid=2)
+    right = private(table, hid=3)
+    assert (first.page_id, left.page_id, right.page_id) == (1, 2, 3)
+
+    table.unbind(left, 2, 1, last_use=1)
+    table.unbind(right, 3, 1, last_use=2)
+    table.complete_step(1, 0b11)
+    table.complete_step(2, 0b01)
+    assert table.num_free() == 1
+    assert table.reserve(kind=PageKind.STATE) is None
+    table.complete_step(2, 0b10)
+    component = table.reserve(kind=PageKind.STATE)
+    assert component is not None and component.page_id == left.page_id
+    table.start_io(component, 1)
+    table.touch(component, 3)
+    table.finish_io(component, 1)
+    assert table.reserve() is None
+    table.complete_step(3, 0b11)
+    assert table.available() == 2
+    assert {private(table, hid=i).page_id for i in (2, 3)} == {2, 3}
+
+
+def test_half_rows_pack_main_into_singles_and_reuse_pairs_across_kinds():
+    table = HostPageTable(6, half_rows=True)
+    main = [private(table, hid=i) for i in range(1, 6)]
+    assert [h.page_id for h in main] == [1, 2, 3, 4, 5]
+    table.unbind(main[1], 2, 1, 0)
+    table.unbind(main[3], 4, 1, 0)
+    assert table.available() == 2
+    assert table.reserve(kind=PageKind.STATE) is None
+    packed = private(table, hid=6)
+    assert packed.page_id in (2, 4)
+    table.unbind(packed, 6, 1, 0)
+    table.unbind(main[2], 3, 1, 0)
+    ledger = HostReservationLedger(table, lambda: False)
+    hands = ledger.reserve_frames(2, "prefetch", kinds=[PageKind.DRAFT, PageKind.MAIN])
+    assert hands is not None
+    draft, half = hands
+    assert (draft.page_id, half.page_id) == (2, 4)
+    assert table.num_free() == table.available() == 0
+    ledger.release_temporary(hands)
+    state = table.reserve(kind=PageKind.STATE)
+    assert state is not None and state.page_id == 2
+
+
+@pytest.mark.parametrize("use_unit_cache", [False, True])
+def test_half_rows_reclaim_both_ready_halves_for_component(use_unit_cache):
+    table = HostPageTable(4, half_rows=True)
+    if use_unit_cache:
+        UnitValuePolicy(table, UnitIndex(table.refresh_value))
+    private(table, hid=1)
+    left = private(table, hid=2)
+    right = private(table, hid=3)
+    ready(table, left, hid=2, k=key(2))
+    ready(table, right, hid=3, k=key(3))
+    table.complete_step(1, 1)
+    table.unbind(left, 2, 1, 1)
+    assert table.reserve(kind=PageKind.STATE) is None
+    assert table.lookup(key(2)) == left
+    table.unbind(right, 3, 1, 1)
+    state = table.reserve(kind=PageKind.STATE)
+    assert state is not None and state.page_id == left.page_id
+    assert table.lookup(key(2)) is table.lookup(key(3)) is None
+
+
+def test_half_rows_random_active_ranges_do_not_overlap():
+    table = HostPageTable(30, half_rows=True)
+    rng = Random(1234)
+    active: dict[PageHandle, set[int]] = {}
+    for _ in range(1000):
+        if active and rng.randrange(2):
+            handle = rng.choice(tuple(active))
+            del active[handle]
+            table.finish_io(handle, 0)
+        else:
+            kind = rng.choice(tuple(PageKind))
+            handle = table.reserve(kind=kind)
+            if handle is not None:
+                span = table.page_slots(kind)
+                assert handle.page_id % span == 0
+                active[handle] = set(range(handle.page_id, handle.page_id + span))
+                table.start_io(handle, 0)
+        used: set[int] = {0}
+        for slots in active.values():
+            assert used.isdisjoint(slots)
+            used.update(slots)
+        assert len(used) + table.num_free() == len(table.pages)
 
 
 @pytest.mark.parametrize(

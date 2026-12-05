@@ -37,9 +37,10 @@ class UnitEnv(Env):
         latest_only=False,
         keep_ssd=False,
         evidence=False,
+        half_rows=False,
         **overrides,
     ):
-        self.table = HostPageTable(pages, num_workers=1)
+        self.table = HostPageTable(pages, num_workers=1, half_rows=half_rows)
         self.backing = bytearray(pages * ROW)
         self.manager = manager(pages=pages, workers=1)
         self.manager.attached = False
@@ -67,8 +68,13 @@ class UnitEnv(Env):
         keys = states + drafts + main
         for n, k in enumerate(keys):
             if self.table.lookup(k) is None:
-                h = publish(self.table, k, self.table.kind_for_key(k))
-                self.backing[h.page_id * ROW : (h.page_id + 1) * ROW] = payload(n)
+                kind = self.table.kind_for_key(k)
+                h = publish(self.table, k, kind)
+                start = h.page_id * ROW
+                data = payload(n)
+                if self.table.half_rows and kind != PageKind.MAIN:
+                    data += payload(n + 37)
+                self.backing[start : start + len(data)] = data
         b = self.manager.units.begin(sha256(boundary), states + drafts)
         assert self.manager.units.finish(b.uid, b.gen)
         unit = self.manager.units.register(
@@ -160,6 +166,59 @@ def test_whole_inventory_protected_and_batched_write_and_prefetch(tmp_path):
         assert not env.store.prefetches and not env.store.cache._pins
         assert env.manager.units.cold_recoverable(unit.uid)
         assert_conserved(env.manager)
+    finally:
+        env.ssd.close(io_grace_s=5)
+
+
+def test_half_row_unit_ssd_round_trip(tmp_path):
+    legacy = Env(tmp_path)
+    legacy_page = legacy.publish(1)
+    assert legacy.settle(
+        lambda: legacy.table.is_persisted(legacy.table.get(legacy_page))
+    )
+    legacy_identity = legacy.ssd._tier._identity_digest
+    legacy.ssd.close(io_grace_s=5)
+    limits = dict(
+        max_pending_blocks=2, prefetch_max_per_request=1, prefetch_max_inflight=2
+    )
+    env = UnitEnv(tmp_path, half_rows=True, **limits)
+    try:
+        assert env.ssd.prefetch("legacy", [key(1)]) == []
+        unit = env.variant(ahead=6)
+        assert env.ssd._tier._identity_digest != legacy_identity
+        expected = {}
+        for k in unit.keys:
+            h = env.table.lookup(k)
+            start = h.page_id * ROW
+            is_main = env.table.kind_for_key(k) == PageKind.MAIN
+            assert is_main or h.page_id % 2 == 0
+            width = ROW if is_main else 2 * ROW
+            expected[k] = bytes(env.backing[start : start + width])
+            assert env.store.obligations(unit)["component", k] == width
+        assert env.store.start_write(unit)
+        assert env.settle(lambda: env.store.manifest_ok(unit))
+        record = env.store.manifests[unit.uid]
+        for desc in record["components"]:
+            k = next(k for k in unit.keys if k.hex() == desc["key"])
+            assert desc["length"] == len(expected[k])
+            assert Path(env.store.path(k)).read_bytes() == expected[k]
+        env.ssd.close(io_grace_s=5)
+        env = UnitEnv(tmp_path, half_rows=True, **limits)
+        assert env.store.manifests[unit.uid] == record
+        env.backing[:] = b"\xff" * len(env.backing)
+        assert env.ssd.prefetch("half-row", unit.keys)
+        assert env.settle(lambda: not env.ssd.waiting("half-row"))
+        restored = bytearray(b"\xff" * len(env.backing))
+        for k, data in expected.items():
+            h = env.table.lookup(k)
+            assert env.table.is_ready(h)
+            start = h.page_id * ROW
+            restored[start : start + len(data)] = data
+        assert env.backing == restored
+        assert env.ssd.stats_counter["verified_load_bytes"] == sum(
+            map(len, expected.values())
+        )
+        env.ssd.cancel("half-row")
     finally:
         env.ssd.close(io_grace_s=5)
 

@@ -160,6 +160,8 @@ class LongContextGeometry:
     state_sliding_prefill_blocks: int = 0
     state_sliding_groups: int = 0
     """In-flight prefill block budget and group count for request rounding."""
+    host_kv_replicas: int = 1
+    """Ranks sharing a MAIN slot. Component slots are always rank-local."""
 
     @property
     def hot_page_layout(self) -> KVPageLayout | None:
@@ -339,6 +341,7 @@ class LongContextCapacityPlan:
     gpu_history_blocks: int
     """Usable GPU history block IDs (after the null block)."""
     host_history_blocks: int
+    """MAIN capacity including ZERO_PAGE, after budgeting component pages."""
     hot_pool_groups: int
     prewarm_hot_pool: bool = True
     main_kv_on_gpu: bool = False
@@ -414,6 +417,11 @@ class LongContextCapacityPlan:
         return max(self.host_history_blocks - 1, 0)
 
     @property
+    def host_component_pages(self) -> int:
+        """Whole rows budgeted for STATE/DRAFT in the shared half-row pool."""
+        return self.state_blocks if self.geometry.host_kv_replicas == 2 else 0
+
+    @property
     def gpu_hot_pool_bytes(self) -> int:
         """GPU memory the hot-page pool takes (none while main K/V is on GPU)."""
         return 0 if self.main_kv_on_gpu else self.hot_pool_bytes
@@ -474,7 +482,12 @@ class LongContextCapacityPlan:
             // (history + geo.ring_blocks_per_request),
         }
         if not self.hot_pool_unused:
-            bounds[DOMAIN_NAMES[HOST]] = self.host_history_blocks // history
+            host_blocks = (
+                self.host_page_blocks
+                if geo.host_kv_replicas == 2
+                else self.host_history_blocks
+            )
+            bounds[DOMAIN_NAMES[HOST]] = host_blocks // history
             bounds[HOT_POOL_NAME] = (
                 self.gpu_history_blocks
                 // (
@@ -515,14 +528,20 @@ class LongContextCapacityPlan:
         problems: list[str] = []
         ring = geo.ring_blocks_per_request
         if not self.main_kv_on_gpu and self.host_page_blocks < history + ring:
+            needed = history + ring + 1
+            host_bytes = needed * geo.host_bytes_per_block
+            if geo.host_kv_replicas == 2:
+                host_bytes = (
+                    cdiv(needed, 2) + self.host_component_pages
+                ) * geo.host_bytes_per_block
             problems.append(
                 f"{DOMAIN_NAMES[HOST]} holds {self.host_history_blocks} pages "
                 f"(one per history block ID, the null block included) but one "
                 f"{max_len:,}-token request needs {history + ring} IDs "
                 f"({history} history + {ring} ring, {geo.block_tokens} tokens "
                 f"each) plus the null page; set host_pool_gib >= "
-                f"{_ceil_gib((history + ring + 1) * geo.host_bytes_per_block):.2f} "
-                f"(or host_pool_tokens >= {(history + ring + 1) * geo.block_tokens})."
+                f"{_ceil_gib(host_bytes):.2f} "
+                f"(or host_pool_tokens >= {needed * geo.block_tokens})."
             )
         elif not self.hot_pool_unused and self.host_history_blocks < history:
             problems.append(
@@ -658,6 +677,15 @@ class LongContextCapacityPlan:
             f"{_fmt_gib(self.host_history_blocks * geo.host_bytes_per_block)} "
             f"over {geo.num_workers} workers)"
         )
+        if geo.host_kv_replicas == 2:
+            host = (
+                f"; host pool {_fmt_gib(self.host_pool_bytes)} over "
+                f"{geo.num_workers} workers, MAIN {self.host_page_blocks:,} pages "
+                f"({geo.block_tokens:,} tokens/page, "
+                f"{self.host_page_blocks * geo.block_tokens:,} tokens), "
+                f"STATE/DRAFT budget {self.host_component_pages:,} full rows "
+                f"({_fmt_gib(self.host_component_pages * geo.host_bytes_per_block)})"
+            )
         hot_details = (
             ""
             if self.hot_pool_unused
@@ -733,6 +761,13 @@ def plan_long_context_capacity(
     geometry = replace(
         geometry,
         hot_staged_writethrough=not main_kv_on_gpu and settings.staged_writethrough,
+        host_kv_replicas=(
+            geometry.host_kv_replicas
+            if settings.host_kv_dedup_replicas
+            and not main_kv_on_gpu
+            and geometry.dcp_world_size == 1
+            else 1
+        ),
     )
     if main_kv_on_gpu:
         # The reference arm retains its original admission sizing and never
@@ -769,6 +804,18 @@ def plan_long_context_capacity(
             geometry.state_blocks_per_request + geometry.state_inflight_blocks,
         )
     )
+    if geometry.host_kv_replicas == 2:
+        # The physical pool lends whole rows to components and half rows to
+        # MAIN. Budget one whole row per state-segment ID (excluding its null
+        # block) for STATE and DRAFT without partitioning the physical pool.
+        row_bytes = geometry.host_bytes_per_block
+        if settings.host_pool_tokens is None:
+            half_rows = 2 * (host_bytes // row_bytes)
+            host_blocks = max(half_rows - 2 * state_blocks, 0)
+        else:
+            # A token-sized pool specifies the MAIN budget, as before.
+            half_rows = 2 * (cdiv(host_blocks, 2) + state_blocks)
+        host_bytes = half_rows * (row_bytes // 2)
     plan = LongContextCapacityPlan(
         geometry=geometry,
         max_num_seqs=max_num_seqs,

@@ -136,6 +136,10 @@ class ECCPUConnector(ECConnectorBase):
         assert self.connector_scheduler is not None
         self.connector_scheduler.update_state_after_alloc(request, index)
 
+    def reset_encoder_cache(self) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.reset_encoder_cache()
+
     def build_connector_meta(
         self, scheduler_output: "SchedulerOutput"
     ) -> ECCPUConnectorMetadata:

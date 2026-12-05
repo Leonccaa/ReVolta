@@ -92,6 +92,7 @@ For another checkpoint, follow its [preparation guide](https://github.com/Leoncc
 | Watch one running service in a browser | [Dashboard](https://github.com/Leonccaa/ReVolta/blob/main/docs/dashboard.md) |
 | See what the anonymous usage report contains, or turn it off | [Usage statistics](https://github.com/Leonccaa/ReVolta/blob/main/docs/usage-stats.md) |
 | Run Hy4-flash | [Hy4-flash](https://github.com/Leonccaa/ReVolta/blob/main/docs/hy4-flash.md) |
+| Run Qwen4-35B-A3B (experimental) | [Qwen4-35B-A3B](https://github.com/Leonccaa/ReVolta/blob/main/docs/qwen4-35b-a3b.md) |
 
 ## Known limits
 

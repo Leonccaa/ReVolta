@@ -335,6 +335,11 @@ class ECConnectorBase(ABC):
         """
         return False, None
 
+    def reset_encoder_cache(self) -> None:
+        """Called when the scheduler's encoder cache drops every entry without
+        reporting them freed."""
+        return
+
     def has_pending_push_work(self) -> bool:
         """Return True if the connector has push-mode work that requires
         the engine main loop to keep stepping (e.g. for EPD,

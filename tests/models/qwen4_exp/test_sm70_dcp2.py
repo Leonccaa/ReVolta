@@ -51,8 +51,10 @@ def test_dcp2_startup_reuses_tp_decision(monkeypatch, case):
     assert runtime is not None and runtime.rank == 1
     allocate.assert_called_once_with(dcp2.Q_BYTES + dcp2.O_BYTES, group=group)
     barrier.assert_called_once_with(group=group)
-    runtime.close()
+    runtime.unmap_peers()
     close_peer.assert_called_once_with(128)
+    free_local.assert_not_called()
+    runtime.free_own()
     free_local.assert_called_once_with([128, 256], rank=1)
 
 

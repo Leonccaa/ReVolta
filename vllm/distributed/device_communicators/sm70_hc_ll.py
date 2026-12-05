@@ -185,16 +185,21 @@ class Sm70HcLLCommunicator:
         )
         return out, norm
 
-    def close(self) -> None:
-        from .custom_all_reduce import CustomAllreduce
-
+    def unmap_peers(self) -> None:
         if self.hcx is not None:
-            self.hcx.close()
-            self.hcx = None
+            self.hcx.unmap_peers()
         with torch.accelerator.device_index(self.device.index):
             for rank, pointer in enumerate(self.pointers):
                 if rank != self.rank:
                     ops.sm70_ring_close_mem_handle(pointer)
+
+    def free_own(self) -> None:
+        from .custom_all_reduce import CustomAllreduce
+
+        if self.hcx is not None:
+            self.hcx.free_own()
+            self.hcx = None
+        with torch.accelerator.device_index(self.device.index):
             CustomAllreduce.free_shared_buffer(self.pointers, rank=self.rank)
 
 

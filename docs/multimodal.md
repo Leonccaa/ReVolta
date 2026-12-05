@@ -155,7 +155,7 @@ The budgets limit admitted and retained media data; they are not a hard ceiling 
 
 ## libmtmd for CPU encoder-only instances
 
-Install `revolta-encoder[mtmd]` and use a local encoder checkpoint directory:
+Install `revolta-encoder` and `revolta-mtmd-libs` (see [Installing libmtmd](encoder-disaggregation.md#installing-libmtmd); neither is on PyPI before the 0.2.2 release) and use a local encoder checkpoint directory:
 
 ```bash
 vllm serve ./encoder-checkpoint --mm-encoder-only --mm-encoder-backend mtmd \

@@ -22,6 +22,11 @@ def assert_bits(actual, expected):
     )
 
 
+@pytest.mark.skipif(
+    torch.cuda.is_available(),
+    reason="drives the dispatch with CPU tensors; on a CUDA host the custom "
+    "operators register for CUDA only",
+)
 @torch.inference_mode()
 @pytest.mark.parametrize("rows", [1, 64, 65])
 def test_mtp_fc_peer_runtime_rows_and_fallback(rows, monkeypatch):

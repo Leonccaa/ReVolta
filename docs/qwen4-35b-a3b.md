@@ -1,0 +1,235 @@
+# Qwen4-35B-A3B
+
+This page shows how to serve [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) on four V100 32 GB GPUs, with text and image input.
+
+**Status.** Experimental from 0.2.2rc1. The model uses the architecture Qwen3.8 Flash-Next introduced, at smaller dimensions, and runs on the same implementation with Model Runner V2. From 0.2.2rc2 it has its own SM70 kernels for decode and prompt processing, covering verification batches of up to 64 rows (16 concurrent requests), and with MTP or DFlash2 the ReVolta profile selects them without any extra option. The configuration on this page (FP8 checkpoint with the BF16 MTP layer, MTP) was validated on 4 × Tesla V100-PCIE-32GB at TP4 with a functional smoke test (text, reasoning split and every way of turning thinking off, streamed and non-streamed tool calls on Chat Completions and Responses, one and several images, 4, 8 and 16 concurrent requests, retrieval from a long prompt, prefix caching), 30 GSM8K problems at 1, 8 and 16 requests and three log-likelihood texts, and on four V100-SXM2 cards with NVLink. There is no quality benchmark against a BF16 reference yet, and video input was not tested.
+
+## Checkpoints
+
+| Checkpoint | Weights per GPU (TP4), as loaded | KV pool, INT8 / FP16 | Notes |
+|---|---|---|---|
+| [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | 8.9 GiB | 2.70 / 1.52 million tokens | Third-party quantization with the Skinny NVFP4 expert kernels; the only one that leaves room on 16 GB cards. Not measured on the final build of 0.2.2rc2. |
+| [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) with the BF16 MTP layer (below) | 12.3 GiB | 2.10 million tokens (INT8) | The configuration on this page. The routed experts and the n-gram table are FP8; the rest is BF16 and runs as FP16; the MTP experts are quantized to Q8_0 at load (204 MiB per GPU). |
+| [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) | 17.7 GiB | not measured in this release | BF16, served as FP16. It has no SM70 expert kernels of its own and is much slower. |
+
+V100 has no FP8 or FP4 units, so FP8 and NVFP4 weights run with FP16 activations. The sizes include the packed copies the SM70 kernels keep next to the weights. The n-gram table stays in pinned host memory (about 19 GiB for the quantized checkpoints).
+
+## Prepare the checkpoint
+
+The validated configuration serves the FP8 checkpoint with the MTP layer of the BF16 release. The FP8 release stores the MTP routed experts as block FP8, and the engine quantizes MTP experts to Q8_0 on V100, so they would be quantized twice; with the BF16 MTP tensors and the MTP experts marked as not converted, they are quantized once. The same view carries the compatibility tokenizer (`tokenizer-compat/`, a regular Hugging Face tokenizer with a Jinja template) with the reasoning and tool-call tags not flagged as special, so that the existing Qwen3 parsers see them, and a two-line addition to its template that maps the OpenAI effort names. Weights are hard links, so the view costs no extra disk.
+
+Download the whole FP8 release, and from the BF16 release only the index, the shards that hold the `mtp.*` tensors (three at the tested revision; the script checks the index), the compatibility tokenizer and the two processor configs:
+
+```bash
+hf download Qwen/Qwen4-35B-A3B-FP8 --local-dir fp8
+hf download Qwen/Qwen4-35B-A3B --local-dir bf16 \
+  --include "model.safetensors.index.json" --include "tokenizer-compat/*" \
+  --include "preprocessor_config.json" --include "video_preprocessor_config.json" \
+  --include "model-00031-of-00033.safetensors" \
+  --include "model-00032-of-00033.safetensors" \
+  --include "model-00033-of-00033.safetensors"
+```
+
+Then build the view in a new directory on the same file system:
+
+```python
+import json, os, shutil, struct
+
+fp8, bf16, out = "fp8", "bf16", "qwen4-fp8-mtpbf16"
+TAG_IDS = ("248058", "248059", "248066", "248067", "248068", "248069")
+
+def tensors(path):
+    with open(path, "rb") as fh:
+        h = json.loads(fh.read(struct.unpack("<Q", fh.read(8))[0]))
+    h.pop("__metadata__", None)
+    return h
+
+fidx = json.load(open(f"{fp8}/model.safetensors.index.json"))["weight_map"]
+bidx = json.load(open(f"{bf16}/model.safetensors.index.json"))["weight_map"]
+missing = sorted({f for n, f in bidx.items() if n.startswith("mtp.")
+                  and not os.path.exists(f"{bf16}/{f}")})
+assert not missing, f"download these BF16 shards first: {missing}"
+os.makedirs(out)
+weight_map, linked, total = {}, {}, 0
+for src, idx, keep, prefix in ((fp8, fidx, False, ""), (bf16, bidx, True, "bf16mtp-")):
+    for name, f in sorted(idx.items()):
+        if name.startswith("mtp.") != keep:
+            continue
+        if (src, f) not in linked:
+            dst = prefix + f
+            os.link(f"{src}/{f}", f"{out}/{dst}")
+            linked[(src, f)] = (dst, tensors(f"{src}/{f}"))
+        dst, hdr = linked[(src, f)]
+        b, e = hdr[name]["data_offsets"]
+        weight_map[name], total = dst, total + e - b
+json.dump({"metadata": {"total_size": total}, "weight_map": weight_map},
+          open(f"{out}/model.safetensors.index.json", "w"), indent=1)
+
+cfg = json.load(open(f"{fp8}/config.json"))
+cfg["quantization_config"]["modules_to_not_convert"].append("mtp.layers.0.mlp.experts")
+json.dump(cfg, open(f"{out}/config.json", "w"), indent=2)
+shutil.copy(f"{fp8}/generation_config.json", out)
+
+tok = f"{bf16}/tokenizer-compat"
+for f in ("vocab.json", "merges.txt"):
+    shutil.copy(f"{tok}/{f}", out)
+anchor = "{%- set reasoning_effort = reasoning_effort | default(none) -%}\n"
+add = ("{%- set reasoning_effort = {'none': 'off', 'minimal': 'low', 'medium': 'high', "
+       "'max': 'xhigh'}.get(reasoning_effort, reasoning_effort) -%}\n")
+template = open(f"{tok}/chat_template.jinja").read()
+assert template.count(anchor) == 1, "template revision changed"
+open(f"{out}/chat_template.jinja", "w").write(template.replace(anchor, anchor + add))
+tj = json.load(open(f"{tok}/tokenizer.json"))
+for t in tj["added_tokens"]:
+    if str(t["id"]) in TAG_IDS:
+        t["special"] = False
+json.dump(tj, open(f"{out}/tokenizer.json", "w"), ensure_ascii=False)
+tc = json.load(open(f"{tok}/tokenizer_config.json"))
+tags = {tc["added_tokens_decoder"][i]["content"] for i in TAG_IDS}
+for i in TAG_IDS:
+    tc["added_tokens_decoder"][i]["special"] = False
+tc["additional_special_tokens"] = [t for t in tc["additional_special_tokens"] if t not in tags]
+json.dump(tc, open(f"{out}/tokenizer_config.json", "w"), ensure_ascii=False, indent=2)
+for f in ("preprocessor_config.json", "video_preprocessor_config.json"):
+    p = json.load(open(f"{bf16}/{f}"))
+    p.pop("auto_map", None)
+    p["processor_class"] = "Qwen3VLProcessor"
+    json.dump(p, open(f"{out}/{f}", "w"), indent=2)
+```
+
+The view holds 62,796 FP8-checkpoint tensors and 31 BF16 MTP tensors (56.8 GiB indexed). The startup log reports `Defaulting SM70 Qwen4Exp MTP routed experts to Q8_0`.
+
+## Launch
+
+```bash
+vllm serve /path/to/qwen4-fp8-mtpbf16 \
+  --tokenizer-mode hf \
+  --served-model-name Qwen4-35B-A3B \
+  --dtype half \
+  --tensor-parallel-size 4 \
+  --gpu-memory-utilization 0.90 \
+  --max-model-len 131072 \
+  --max-num-seqs 16 \
+  --max-num-batched-tokens 8192 \
+  --enable-chunked-prefill \
+  --enable-prefix-caching \
+  --prefix-cache-retention-interval 0 \
+  --mamba-cache-mode align \
+  --no-language-model-only \
+  --limit-mm-per-prompt '{"image": 16, "video": 1}' \
+  --media-io-kwargs '{"video": {"num_frames": 16}}' \
+  --compilation-config '{"mode": 3, "cudagraph_mode": "FULL_AND_PIECEWISE"}' \
+  --structured-outputs-config '{"backend": "xgrammar"}' \
+  --seed 0 \
+  --attention-backend FLASH_ATTN_V100 \
+  --prefill-pressure-token-budget 1024 \
+  --prefill-pressure-threshold 1 \
+  --long-prefill-token-threshold 0 \
+  --mixed-prefill-step-latency-ms 0 \
+  --kernel-config '{"ple_disk_cascade": false}' \
+  --shutdown-timeout 30 \
+  --sanitize-control-tokens \
+  --enable-auto-tool-choice \
+  --tool-call-parser qwen3_coder \
+  --reasoning-parser qwen3 \
+  --default-chat-template-kwargs '{}' \
+  --enable-prompt-tokens-details \
+  --sse-keep-alive-interval 15 \
+  --speculative-config '{"method": "mtp", "num_speculative_tokens": 3, "draft_sample_method": "greedy", "attention_backend": "FLASH_ATTN_V100", "num_speculative_tokens_per_batch_size": [[1, 1, 3], [2, 4, 2], [5, 16, 1]]}' \
+  --host 0.0.0.0 --port 8000
+```
+
+The other checkpoints run with the same command. With the NVFP4 checkpoint, the FP8 checkpoint as released or the BF16 checkpoint, add `--tokenizer /path/to/checkpoint/tokenizer-compat --trust-remote-code`. `--tokenizer` selects the compatibility tokenizer and its Jinja template for chat; the image processor the engine builds at startup still loads the tokenizer at the checkpoint root, which in these releases is the native `Qwen4Tokenizer`, remote code that needs `--trust-remote-code` and `tiktoken` (installed with ReVolta). Startup and an image request were checked this way with the BF16 checkpoint on a CPU; the unmodified tokenizer is covered by CPU tests only, and its template rejects the OpenAI effort names (see Thinking). The view prepared above needs neither option.
+
+The native entry uses the checkpoint's own tokenizer and chat encoder, which Qwen recommends. It needs `tiktoken` and `--trust-remote-code`. In this release candidate it is covered by CPU tests only (token IDs equal to the checkpoint's reference encoder for text, tools and images); it has not been run on GPUs yet. To try it, replace the `--tokenizer-mode`, `--tool-call-parser` and `--reasoning-parser` lines with the lines below; `--tokenizer` must point to a download of a Qwen4-35B-A3B release that includes its root tokenizer and encoder files, since the view above carries only the compatibility tokenizer (otherwise chat requests fail with "requires native chat encoding"):
+
+```bash
+  --trust-remote-code --tokenizer /path/to/Qwen4-35B-A3B --tokenizer-mode qwen4 \
+  --tool-call-parser qwen4 \
+  --reasoning-parser qwen4 \
+```
+
+Without `--tokenizer-mode`, this architecture selects `qwen4` automatically, so the compatibility tokenizer needs `--tokenizer-mode hf` as shown.
+
+- **Sampling.** The server reads `temperature=1.0, top_p=0.95, top_k=20` from the checkpoint's `generation_config.json`; requests that do not set them use them.
+- **Model runner and scheduling.** Qwen4-35B-A3B runs on Model Runner V2, which is selected automatically. With MTP it schedules asynchronously by default; pass `--no-async-scheduling` to compare.
+- **KV cache.** On V100 the engine stores the main KV cache as INT8 by default for this architecture. Pass `--kv-cache-dtype float16` to keep it in FP16; the pool then holds about 0.56 times the tokens (table above). FP16 KV was not measured on the final build of 0.2.2rc2. `auto` resolves to INT8.
+- **What the profile turns on.** With MTP the startup line `ReVolta profile {...}` lists every route the profile selected for this model and its source. A value you give explicitly always wins; see [the configuration reference](configuration.md).
+
+### Thinking
+
+- Qwen4 is meant to think by default (`reasoning_effort="high"`), while ReVolta's server default turns thinking off. Start the server with `--default-chat-template-kwargs '{}'` as above: the empty object removes that default and leaves the decision to the chat template, which thinks when the request says nothing. Do not use `'{"enable_thinking": true}'` as the server default (the 0.2.2rc1 notes recommended it): a request that turns thinking off with `chat_template_kwargs: {"reasoning_effort": "off"}`, as the model card shows, is then rejected with HTTP 400, because the template refuses `enable_thinking=true` together with `reasoning_effort=off`. With thinking off, tool calling was unreliable in our tests: on a Chinese prompt the model wrote a made-up tool result instead of calling the tool in 2 of 5 runs.
+- The model supports the effort levels `xhigh`, `high`, `low` and `off`. The native entry also accepts the OpenAI names and maps `none` to `off`, `minimal` to `low`, `medium` to `high` and `max` to `xhigh`. So does the view prepared above. The checkpoint's unmodified compatibility template does not: with it, `reasoning_effort` set to `none`, `minimal`, `medium` or `max` is rejected with HTTP 400; use `chat_template_kwargs: {"enable_thinking": false}` to turn thinking off there.
+- Qwen recommends `temperature=1.0, top_p=0.95, top_k=20` with thinking (the checkpoint's defaults, which the server applies) and `temperature=0.7, top_p=0.8, top_k=20, presence_penalty=1.5` without.
+
+### MTP
+
+The checkpoints include an MTP layer; no separate draft model is needed. The best number of drafts depends on the concurrency and on whether the requests think. The schedule in the command above is the one measured best for thinking requests (the server default with `--default-chat-template-kwargs '{}'`): 3 drafts for one running request, 2 for 2 to 4 and 1 for 5 to 16. For a deployment that turns thinking off for every request, use 1 draft at every concurrency: `"num_speculative_tokens": 1` without a schedule.
+
+Keep `num_speculative_tokens` at 3 with this schedule. A round that uses the maximum runs all its draft steps as one CUDA graph (the ReVolta profile turns this on for this model), and on a coding request with a 3,858-token prompt that round decodes at about 305 tokens per second, against about 270 when the same rounds replay one graph per draft step (measured with `VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH=0`; a larger maximum makes 3-draft rounds narrower, which also replays one graph per step).
+
+How the schedule was chosen: FP8 weights, a sweep of 1 to 4 drafts at 1, 2, 3, 4, 6, 8, 12 and 16 concurrent requests on thinking coding requests with a 4K-token repository context, thinking GSM8K problems and short non-thinking essays, then normal starts of the candidate schedules. With thinking, 2 drafts beat 1 by 3 to 13% at 1 to 4 requests and above 4 requests 1 draft was best. At one request, 3 drafts in one graph per round decoded thinking GSM8K problems at 300.5 tokens per second and the coding request at 305, against 292.6 and 266 with 2 drafts; at four requests, 2 drafts decoded at 548 against 492 with 3. Without thinking, 1 draft was best at every concurrency. Turning drafting off (0 drafts) at 12 and 16 requests was slower than 1 draft.
+
+The schedule's ranges count running requests; widths without a captured CUDA graph (5, 7, 9 to 11 and 13 to 15 requests with `--max-num-seqs 16`) run in the next captured graph, so their best setting is that of the next measured width.
+
+With `--max-num-seqs 8`, use `[[1, 1, 3], [2, 4, 2], [5, 8, 1]]`.
+
+### DFlash2
+
+[`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) is a separate draft model with blocks of 7 drafts. Replace the `--speculative-config` line with:
+
+```bash
+  --speculative-config '{"method": "dflash", "model": "/path/to/Qwen4-35B-A3B-Dflash2", "num_speculative_tokens": 7}' \
+  --no-async-scheduling \
+```
+
+Without a schedule, the profile drafts 7 tokens for one request and 3 from 2 requests up (`[[1,1,7],[2,16,3]]`), the fastest for thinking requests in a sweep of 1, 3, 5 and 7 drafts at 1 to 16 requests; see [Dynamic speculative decoding](dynamic-speculative-decoding.md#default-schedules). For a deployment that turns thinking off for every request, pass `"num_speculative_tokens_per_batch_size": [[1, 2, 3], [3, 16, 1]]`: without thinking, 1 draft is faster from 3 requests up. DFlash2 keeps its GDN states by replaying the accepted tokens and needs synchronous scheduling. DFlash2 and MTP were not compared on the same checkpoint in this release; DFlash2 was measured with the NVFP4 checkpoint.
+
+## Speed
+
+4 × Tesla V100-PCIE-32GB, TP4, 128K context, the command above with no further option (0.2.2rc2 as deployed). Throughput is greedy 512-token outputs without thinking, the decode rate summed over the requests.
+
+| | 1 | 4 | 8 | 12 | 16 requests |
+|---|---|---|---|---|---|
+| Greedy 512-token decode, tokens per second | 183 | 563 | 866 | 1,039 | 1,234 |
+| Thinking GSM8K problems, tokens per second | 301 | 541 | 716 | | 859 |
+
+- A coding request with a 3,858-token prompt decodes at 305 tokens per second (3.1 tokens per verification step, 10.2 ms per step).
+- Prompt processing: 6,170 tokens per second for a 4K-token prompt and 6,750 for a 16K-token prompt (3,344 and 13,246 tokens on average; measured on an earlier build of 0.2.2rc2 with the same kernels).
+- Compared with 0.2.2rc1: with the same tool on the same machine (greedy 512-token outputs without thinking, total tokens per second over the wave), the deployed configuration serves 172.3 / 501.1 / 799.1 tokens per second at 1 / 4 / 8 requests, against 83.2 / 248.8 / 430.6 for the rc1 deployment (`--max-num-seqs 8`, MTP schedule `[[1,4,3],[5,8,1]]`).
+
+Prompt processing on PCIe is bounded by the two full-width all-reduces per layer: they already run at about the rate of the links and take about 30% of a 4K prefill.
+
+### NVLink
+
+On four V100s with direct NVLink between all six GPU pairs, the profile also takes the NVLink paths for this model with NVFP4 and FP8 weights: the low-latency hyper-connection projection for 1 to 64 rows (with smaller shard packs instead of the replicated packs) and, for long prompts, a TP4 peer reduction with an overlapped all-gather. The startup lines `SM70 HC LL enabled: six direct NVLink pairs and peer atomics` and `HC prefill TP4 peer reduction enabled` show that the paths were admitted.
+
+Measured on 4 × Tesla V100-SXM2-32GB with the command above:
+
+| | 1 | 4 | 8 | 12 | 16 requests |
+|---|---|---|---|---|---|
+| Greedy 512-token decode, tokens per second | 228.9 | 703.1 | 1,117.2 | 1,405.3 | 1,726.5 |
+| Same, with `VLLM_SM70_NVLINK_HC=0` | 228.5 | 685.4 | 1,089.6 | 1,380.4 | 1,672.5 |
+
+The low-latency path also leaves 61,353 more tokens of KV pool (2,142,701). With `sm70_skinny_pf_prefill`, the peer reduction processed prompts of 6.7K and 13.2K tokens about 15% faster than without it (`--no-enable-hc-sp`) but prompts of 3.3K tokens slower ([#456](https://github.com/Leonccaa/ReVolta/issues/456)); for short prompts, `--no-enable-hc-sp` may be faster. Other NVLink topologies, such as rings, do not take these paths and were not measured.
+
+### 16 GB cards
+
+Not run. From the pool sizes measured on 32 GB cards, the NVFP4 checkpoint needs about 10.9 GiB per card outside the KV cache, which leaves about 3.3 GiB of a 16 GB card at `--gpu-memory-utilization 0.90`: about 0.50 million tokens with INT8 KV and 0.28 million with FP16, that is, about 3.8 and 2.2 requests at the full 131K context. `VLLM_SM70_QWEN38_GDN_NO_PACK=1` gives back about 0.36 GiB per card for under 2% of decode speed. The FP8 checkpoint does not fit.
+
+## Known limits
+
+- Greedy output for a long prompt can differ between the first request and later requests that hit the prefix cache. The part of the prompt that is not cached is recomputed in a smaller chunk, which takes different kernels with a different accumulation order.
+- Greedy output with several concurrent requests is not identical from run to run or between batch sizes: the kernels are chosen by batch shape, so the accumulation order depends on which requests share a step, and near-ties can flip. Answers agree within the usual tolerance (28 to 30 of 30 GSM8K answers between 1, 8 and 16 requests).
+- With the recommended MTP schedule, 8 requests decode slower than with a maximum of 2 drafts, although both draft one token there: 3.6% on PCIe with thinking, 7.6% on PCIe without thinking and 8.7% on NVLink without thinking ([#454](https://github.com/Leonccaa/ReVolta/issues/454)).
+- Switching between DFlash2 at low concurrency and MTP at high concurrency within one server is not supported; choose one per deployment.
+- A separate vision-encoder instance (encoder disaggregation) recognizes this architecture, covered by CPU tests only; it has not been run with this model. With a separate encoder, an image request that has no embedding from the encoder stops the engine ([#450](https://github.com/Leonccaa/ReVolta/issues/450), seen with Qwen3.8 Flash-Next).
+- Validated with the GPU KV cache and up to 128K context. Host KV does not support this model yet; KV offloading to CPU memory through the OffloadingConnector works. Decode context parallelism and longer contexts have not been tried with this model.
+
+## See also
+
+- [Checkpoints and KV formats](checkpoints.md)
+- [Speculative decoding](speculative-decoding.md)
+- [Dynamic speculative decoding](dynamic-speculative-decoding.md)
+- [Support and known limits](known-limits.md)
+- [Configuration reference](configuration.md)

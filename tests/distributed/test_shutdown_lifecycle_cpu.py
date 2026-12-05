@@ -695,3 +695,58 @@ def test_partial_close_error_survives_later_interruption(monkeypatch, interrupt)
     assert comm.ca_comm is ar and ar._ptr == 0
     assert comm._destroy_errors and calls == before_retry
     assert comm.all2all_manager is (manager if interrupt else None)
+
+
+def _peer_bank_owner(name, order):
+    return SimpleNamespace(
+        unmap_peers=lambda: order.append(name + ".unmap"),
+        free_own=lambda: order.append(name + ".free"),
+    )
+
+
+def test_peer_banks_are_freed_after_every_rank_unmaps(monkeypatch):
+    order: list[str] = []
+    comm = cuda_communicator(
+        pynccl_comm=SimpleNamespace(destroy=lambda: order.append("pynccl"))
+    )
+    comm.cpu_group = "tp.gloo"
+    comm.sm70_hc_prefill_peer = _peer_bank_owner("prefill", order)
+    comm.sm70_hc_ll = _peer_bank_owner("hc_ll", order)
+    comm.sm70_dcp2 = None
+    monkeypatch.setattr(
+        ps.torch.distributed,
+        "monitored_barrier",
+        lambda group, timeout: order.append("barrier:" + group),
+        raising=False,
+    )
+    comm.destroy()
+    assert order == [
+        "prefill.unmap",
+        "hc_ll.unmap",
+        "barrier:tp.gloo",
+        "prefill.free",
+        "hc_ll.free",
+        "pynccl",
+    ]
+    assert comm.sm70_hc_prefill_peer is None and comm.sm70_hc_ll is None
+
+
+def test_peer_banks_stay_allocated_when_a_rank_misses_the_barrier(monkeypatch):
+    order: list[str] = []
+    comm = cuda_communicator()
+    comm.cpu_group = "tp.gloo"
+    owner = _peer_bank_owner("hc_ll", order)
+    comm.sm70_hc_prefill_peer = None
+    comm.sm70_hc_ll = owner
+    comm.sm70_dcp2 = None
+
+    def barrier(group, timeout):
+        raise RuntimeError("rank 2 did not reach the barrier")
+
+    monkeypatch.setattr(
+        ps.torch.distributed, "monitored_barrier", barrier, raising=False
+    )
+    with pytest.raises(RuntimeError, match="did not reach"):
+        comm.destroy()
+    assert order == ["hc_ll.unmap"]
+    assert comm.sm70_hc_ll is owner

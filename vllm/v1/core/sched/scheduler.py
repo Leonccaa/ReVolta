@@ -3099,7 +3099,8 @@ class Scheduler(SchedulerInterface):
                         finish_reason=request.get_finished_reason(),
                         stop_reason=(
                             "Required multimodal encoder embeddings are unavailable."
-                            if request.request_id in encoder_error_req_ids
+                            if self.vllm_config.is_ec_consumer_only
+                            and request.request_id in encoder_error_req_ids
                             else None
                         ),
                         events=request.take_events(),

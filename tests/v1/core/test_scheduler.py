@@ -5413,8 +5413,9 @@ def test_ec_post_read_failure_finishes_only_that_request(make_ec_cpu_scheduler):
 
 def test_ec_missing_address_after_runner_eviction_fails_request(make_ec_cpu_scheduler):
     scheduler, delegate = make_ec_cpu_scheduler(
-        "ec_consumer", 2, nixl=True, runner_slots=2
+        "ec_consumer", 2, nixl=True, runner_slots=2, async_scheduling=True
     )
+    free_kv_blocks = scheduler.kv_cache_manager.block_pool.get_num_free_blocks()
     delegate._requires_remote = True
     request = _ec_media_request("read", "from-cpu", "runner-hit")
     request.ec_transfer_params = None
@@ -5432,13 +5433,22 @@ def test_ec_missing_address_after_runner_eviction_fails_request(make_ec_cpu_sche
     assert not first.scheduled_encoder_inputs
     assert first.ec_connector_metadata.loads.keys() == {"from-cpu"}
     assert first.num_scheduled_tokens == {"read": 1}
-    _ec_update(scheduler, first)
+    # Async scheduling queues the next step before collecting the previous one.
     second = scheduler.schedule()
     assert not second.scheduled_encoder_inputs
     assert not second.num_scheduled_tokens
-    assert (
-        _ec_update(scheduler, second)[0].outputs[0].finish_reason == FinishReason.ERROR
+    results = [
+        result
+        for output in (first, second)
+        for engine_outputs in _ec_update(scheduler, output).values()
+        for result in engine_outputs.outputs
+    ]
+    assert [result.finish_reason for result in results] == [FinishReason.ERROR]
+    assert not scheduler.requests
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == (
+        free_kv_blocks
     )
+    assert not any(manager.cached.values())
 
 
 def test_ec_late_nack_does_not_fail_another_peers_request(make_ec_cpu_scheduler):
@@ -5464,8 +5474,9 @@ def test_ec_late_nack_does_not_fail_another_peers_request(make_ec_cpu_scheduler)
     assert third.ec_connector_metadata.loads.keys() == {"image"}
 
 
-def test_ec_oversized_producer_item_fails_request(make_ec_cpu_scheduler):
-    scheduler, delegate = make_ec_cpu_scheduler("ec_producer", 1, nixl=True)
+@pytest.mark.parametrize("ec_role", ["ec_producer", "ec_both"])
+def test_ec_oversized_producer_item_fails_request(make_ec_cpu_scheduler, ec_role):
+    scheduler, delegate = make_ec_cpu_scheduler(ec_role, 1, nixl=True)
     scheduler.vllm_config.ec_transfer_config.mm_encoder_output_widths["image"] = 1536
     (request,) = create_requests(
         num_requests=1,
@@ -5476,9 +5487,10 @@ def test_ec_oversized_producer_item_fails_request(make_ec_cpu_scheduler):
     scheduler.add_request(request)
     output = scheduler.schedule()
     assert not output.scheduled_encoder_inputs
-    assert (
-        _ec_update(scheduler, output)[0].outputs[0].finish_reason == FinishReason.ERROR
-    )
+    (result,) = _ec_update(scheduler, output)[0].outputs
+    assert result.finish_reason == FinishReason.ERROR
+    # Only consumer-only instances report missing embeddings.
+    assert result.stop_reason is None
     assert not delegate._cache.has_held_entries()
 
 

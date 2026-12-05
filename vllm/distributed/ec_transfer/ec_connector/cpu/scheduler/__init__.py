@@ -226,16 +226,14 @@ class ECCPUScheduler:
     ) -> bool:
         identifier = request.mm_features[input_id].identifier
         return (
-            self._is_consumer
+            self._nixl_enabled
+            and self._is_consumer
             and (
                 self._requires_remote
-                or (
-                    self._nixl_enabled
-                    and self._remote_announcement(
-                        request.ec_transfer_params or {}, identifier
-                    )
-                    is not None
+                or self._remote_announcement(
+                    request.ec_transfer_params or {}, identifier
                 )
+                is not None
             )
             and not self.has_cache_item(identifier)
         )

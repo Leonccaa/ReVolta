@@ -1539,6 +1539,12 @@ def test_hy4_profile_checkpoint_kv_directive_defaults_to_int8(
 def test_auto_kv_cache_dtype_outside_hy4_profile(
     profile, monkeypatch, tmp_path, sm70_serving_resolution, active, hy4
 ):
+    # The QSA policy that resolves "auto" to INT8 on an SM70 GPU is a separate
+    # rule; keep it out so the result does not depend on the host.
+    monkeypatch.setattr(
+        "vllm.models.qwen4_exp.nvidia.ops.qsa.qsa_e4m3_capability_reason",
+        lambda _dtype: "not under test",
+    )
     config = hy4_kv_config(profile, monkeypatch, tmp_path, [], active=active, hy4=hy4)
     assert config.cache_config.cache_dtype == "auto"
 

@@ -765,6 +765,7 @@ def test_dflash_loader_preserves_draft_rope_layout(monkeypatch, draft_style):
         attention_backend="FLASH_ATTN_V100",
     )
     vllm_config = SimpleNamespace(
+        model_config=None,
         speculative_config=speculative_config,
         attention_config=SimpleNamespace(use_non_causal=False, backend=None),
         cache_config=SimpleNamespace(cache_dtype="auto"),
@@ -1195,6 +1196,10 @@ def test_sharded_selector_codebook_is_on_by_default_and_can_be_turned_off():
     assert "sharded_selector_codebook" not in policy.graph_options()
 
 
+# The selector reads the speculative config before the stubbed base init.
+_NO_SPEC_CONFIG = SimpleNamespace(speculative_config=None)
+
+
 def _stub_base(monkeypatch: pytest.MonkeyPatch, draft_logits):
     def init_base(self, _vllm_config, device):
         self.device = device
@@ -1217,7 +1222,7 @@ def _stub_base(monkeypatch: pytest.MonkeyPatch, draft_logits):
 
 def test_selector_leaves_greedy_without_proposal_logits(monkeypatch):
     _stub_base(monkeypatch, None)
-    speculator = DFlash2Speculator(None, torch.device("cpu"))
+    speculator = DFlash2Speculator(_NO_SPEC_CONFIG, torch.device("cpu"))
     assert speculator.draft_logits is None
 
 
@@ -1226,7 +1231,7 @@ def test_selector_default_path_does_not_allocate_sparse_score_cache(monkeypatch)
     _stub_base(monkeypatch, allocated)
     monkeypatch.setattr(envs, "VLLM_SM70_DFLASH2_SPARSE_TARGET_REJECTION", False)
     monkeypatch.setattr(envs, "VLLM_SPEC_DUMP_ALIGNMENT", False)
-    speculator = DFlash2Speculator(None, torch.device("cpu"))
+    speculator = DFlash2Speculator(_NO_SPEC_CONFIG, torch.device("cpu"))
     assert speculator.draft_logits is allocated
     assert torch.isneginf(speculator.draft_logits).all()
     assert speculator.get_sparse_draft_logits() is None
@@ -1237,7 +1242,7 @@ def test_selector_opt_in_allocates_sparse_score_cache(monkeypatch):
     allocated = torch.full((2, 7, 31), -float("inf"), dtype=torch.float32)
     _stub_base(monkeypatch, allocated)
     monkeypatch.setattr(envs, "VLLM_SM70_DFLASH2_SPARSE_TARGET_REJECTION", True)
-    speculator = DFlash2Speculator(None, torch.device("cpu"))
+    speculator = DFlash2Speculator(_NO_SPEC_CONFIG, torch.device("cpu"))
     sparse_logits = speculator.get_sparse_draft_logits()
     assert sparse_logits is not None
     candidate_ids, candidate_scores = sparse_logits
@@ -1252,7 +1257,7 @@ def test_selector_alignment_shadow_is_explicit_and_keeps_full_lattice(monkeypatc
     monkeypatch.setattr(envs, "VLLM_SM70_DFLASH2_SPARSE_TARGET_REJECTION", True)
     monkeypatch.setattr(envs, "VLLM_SPEC_DUMP_ALIGNMENT", True)
 
-    speculator = DFlash2Speculator(None, torch.device("cpu"))
+    speculator = DFlash2Speculator(_NO_SPEC_CONFIG, torch.device("cpu"))
     shadow = speculator.get_selector_alignment_shadow()
 
     assert shadow is not None
@@ -1281,7 +1286,7 @@ def test_selector_alignment_step_filter(raw, expected):
 
 def test_selector_uses_checkpoint_top16_and_fp32_proposal_cache(monkeypatch):
     _stub_base(monkeypatch, None)
-    speculator = DFlash2Speculator(None, torch.device("cpu"))
+    speculator = DFlash2Speculator(_NO_SPEC_CONFIG, torch.device("cpu"))
     dtype, fill = DFlash2Speculator.draft_logits_spec(None, None)
     assert speculator.selector_top_k == 16
     assert dtype is torch.float32
@@ -1290,7 +1295,7 @@ def test_selector_uses_checkpoint_top16_and_fp32_proposal_cache(monkeypatch):
 
 def test_probabilistic_dense_fallback_is_allocated_after_initialization(monkeypatch):
     _stub_base(monkeypatch, None)
-    speculator = DFlash2Speculator(None, torch.device("cpu"))
+    speculator = DFlash2Speculator(_NO_SPEC_CONFIG, torch.device("cpu"))
     speculator._draft_logits_init = (torch.float32, -float("inf"))
 
     assert speculator.draft_logits is None
@@ -2399,6 +2404,11 @@ def _dflash_context_proposal(monkeypatch, speculator_cls, *, k, sampled, rejecte
     return speculator, dispatch, output
 
 
+@pytest.mark.skipif(
+    torch.cuda.is_available(),
+    reason="runs its Triton kernels on CPU tensors through the interpreter; "
+    "on a CUDA host Triton needs device tensors",
+)
 @pytest.mark.parametrize("intermediate_prefill", [True, False])
 def test_dflash_materializes_context_and_keeps_query_width(
     monkeypatch, intermediate_prefill
@@ -2422,6 +2432,11 @@ def test_dflash_materializes_context_and_keeps_query_width(
         assert output.shape == (1, 7)
 
 
+@pytest.mark.skipif(
+    torch.cuda.is_available(),
+    reason="runs its Triton kernels on CPU tensors through the interpreter; "
+    "on a CUDA host Triton needs device tensors",
+)
 def test_dflash2_zero_drafts_materializes_context_without_query(monkeypatch):
     speculator, dispatch, output = _dflash_context_proposal(
         monkeypatch, DFlash2Speculator, k=0, sampled=3, rejected=1

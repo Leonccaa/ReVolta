@@ -653,6 +653,10 @@ def test_mixed_w4a16_moe_requires_turbomind_on_sm70():
     with (
         patch.object(modelopt, "RoutedExperts", FakeRoutedExperts),
         patch.object(sm70_tm, "is_exact_sm70_cuda_platform", return_value=True),
+        # On an SM70 GPU the Skinny backend would admit this shape first.
+        patch.object(
+            modelopt, "_sm70_moe_backend_requested_explicitly", return_value=False
+        ),
         patch.object(sm70_tm, "should_use_nvfp4_moe_turbomind", return_value=False),
         pytest.raises(NotImplementedError, match="TurboMind"),
     ):
@@ -671,6 +675,9 @@ def test_pure_nvfp4_qwen4_moe_uses_turbomind_w4a16_on_sm70():
     with (
         patch.object(modelopt, "RoutedExperts", FakeRoutedExperts),
         patch.object(sm70_tm, "is_exact_sm70_cuda_platform", return_value=True),
+        patch.object(
+            modelopt, "_sm70_moe_backend_requested_explicitly", return_value=False
+        ),
         patch.object(sm70_tm, "should_use_nvfp4_moe_turbomind", return_value=True),
     ):
         method = config.get_quant_method(

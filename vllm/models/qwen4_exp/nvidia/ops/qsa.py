@@ -31,7 +31,12 @@ from vllm.models.qwen4_exp.nvidia.ops.sm70_qsa_tuning import (
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
-from vllm.v1.attention.kv_codecs import FP8_E4M3_PER_TOKEN_HEAD, INT8, resolve_kv_codec
+from vllm.v1.attention.kv_codecs import (
+    FP8_E4M3_PER_TOKEN_HEAD,
+    FP16,
+    INT8,
+    resolve_kv_codec,
+)
 
 from .qsa_index_codec import load_index_int8_scale, store_index_int8_row
 from .qsa_request_segments import (
@@ -3528,7 +3533,7 @@ def qsa_dcp_sparse_paged_attention_sm70_grouped_page4(
     ``q`` holds the gathered heads of every DCP rank and ``local_indices`` this
     rank's compacted selection at the full 2051-column width. INT8 row prefill
     reads only the first ``local_width`` columns and processes every row.
-    Grouped page4 shares one plan across the six-head slices. Localized IDs
+    Grouped page4 shares one plan across the head slices. Localized IDs
     already enforce causality, so both routes use the local capacity as the
     visibility bound.
 
@@ -3556,14 +3561,17 @@ def qsa_dcp_sparse_paged_attention_sm70_grouped_page4(
             local_width=local_width,
         )
 
+    if q.ndim != 3:
+        return 0
     heads = 6
+    if q.shape[1] % heads and codec is FP16 and k_cache.dtype == torch.float16:
+        heads = 4
     group = _SM70_QSA_GROUPED_PAGE4_QUERIES
     rows = q.shape[0] // group * group
     if not (
         _SM70_QSA_XQA_PAGE4
         and _SM70_QSA_GROUPED_PAGE4
         and rows >= _SM70_QSA_DCP_GROUPED_PAGE4_MIN_ROWS
-        and q.ndim == 3
         and q.shape[1] % heads == 0
         and out.shape == q.shape
         and out.dtype == torch.float32

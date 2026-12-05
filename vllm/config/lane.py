@@ -58,12 +58,13 @@ class PrefillLaneConfig:
     max_jobs: int = Field(default=1, ge=1)
     """Lane jobs in flight at the same time."""
 
-    post_kv_reserve_mib: int = Field(default=1024, ge=0)
+    post_kv_reserve_mib: int | None = Field(default=None, ge=0)
     """GPU memory set aside before the KV cache is sized, for what the lane
     needs only once the KV cache exists: its attention metadata builders and
-    block tables, and the peak of a full forward with attention. If the lane
-    needs more at startup, it is disabled on every rank and the log gives the
-    measured amount to set here."""
+    block tables, and the peak of a full forward with attention. None sets
+    aside the activation peak of the lane's start-up forward plus a quarter,
+    at least 256 MiB more. If the lane needs more at startup, it is disabled
+    on every rank and the log gives the measured amount to set here."""
 
     def resolve(self, profile_defaults: dict[str, Any]) -> None:
         """Fill the unset fields from the model profile, then the built-in

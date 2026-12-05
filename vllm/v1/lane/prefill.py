@@ -260,7 +260,13 @@ class PrefillLane:
         )
         # Held through memory profiling so the KV cache leaves room for what
         # the lane allocates after it (released in finish_setup).
-        self.post_kv_reserve = main.vllm_config.prefill_lane_config.post_kv_reserve_mib
+        reserve = main.vllm_config.prefill_lane_config.post_kv_reserve_mib
+        if reserve is None:
+            # Measured on V100 with 2048- and 4096-token chunks: the lane
+            # needed 0.02-0.16 GiB more after the KV cache than this peak.
+            peak_mib = -(-self.activation_peak >> 20)
+            reserve = peak_mib + max(256, peak_mib // 4)
+        self.post_kv_reserve: int = reserve
         self._post_kv_placeholder: torch.Tensor | None = torch.empty(
             self.post_kv_reserve << 20, dtype=torch.uint8, device=main.device
         )

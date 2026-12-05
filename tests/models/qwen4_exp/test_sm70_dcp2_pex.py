@@ -82,17 +82,19 @@ def test_pex_extends_existing_push_allocation(
 
 
 @pytest.mark.parametrize(
-    "rows,mode,decode,use_pex",
+    "rows,heads,mode,decode,use_pex",
     [
-        (0, CUDAGraphMode.NONE, True, False),
-        (5, CUDAGraphMode.NONE, False, False),
-        (53, CUDAGraphMode.NONE, True, True),
-        (54, CUDAGraphMode.NONE, True, False),
-        (5, CUDAGraphMode.FULL, True, True),
-        (5, CUDAGraphMode.PIECEWISE, True, False),  # First MTP draft forward.
+        (0, 6, CUDAGraphMode.NONE, True, False),
+        (5, 6, CUDAGraphMode.NONE, False, False),
+        (53, 6, CUDAGraphMode.NONE, True, True),
+        (54, 6, CUDAGraphMode.NONE, True, False),
+        (79, 4, CUDAGraphMode.NONE, True, True),
+        (80, 4, CUDAGraphMode.NONE, True, False),
+        (5, 6, CUDAGraphMode.FULL, True, True),
+        (5, 6, CUDAGraphMode.PIECEWISE, True, False),  # First MTP draft forward.
     ],
 )
-def test_pex_batch_route(monkeypatch, rows, mode, decode, use_pex):
+def test_pex_batch_route(monkeypatch, rows, heads, mode, decode, use_pex):
     pex = sm70_dcp2.Sm70Dcp2Pex(handle=123, peer=1, rank=0)
     group = SimpleNamespace(device_communicator=SimpleNamespace(sm70_dcp2_pex=pex))
     monkeypatch.setattr(
@@ -100,9 +102,14 @@ def test_pex_batch_route(monkeypatch, rows, mode, decode, use_pex):
         "get_forward_context",
         lambda: SimpleNamespace(is_uniform_decode=decode, cudagraph_runtime_mode=mode),
     )
-    query = torch.empty((rows, 6, 256), dtype=torch.float16)
+    query = torch.empty((rows, heads, 256), dtype=torch.float16)
     selected = sm70_dcp2.get_sm70_dcp2_for_batch(
-        group, query, torch.empty(rows, 12, 256), torch.empty(rows, 12), query, query
+        group,
+        query,
+        torch.empty(rows, 2 * heads, 256),
+        torch.empty(rows, 2 * heads),
+        query,
+        query,
     )
     assert selected is (pex if use_pex else None)
 

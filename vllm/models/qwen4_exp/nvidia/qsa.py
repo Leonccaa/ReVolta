@@ -516,7 +516,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         passed to the sparse kernel: the remapped IDs are not positions, and
         the selection is already causal (the remap also drops columns at or
         past each request's length). Under DCP2, small uniform decode steps
-        read the FP16 or planar INT8 hot pool with the native H12 reader
+        read the FP16 or planar INT8 hot pool with the native H8/H12 reader
         when the layer admits it, like the GPU arm.
 
         With ``prefill_gather="union"`` a mixed step (more query rows than a
@@ -904,7 +904,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
                 "k_scale_cache": k_scale_cache,
                 "v_scale_cache": v_scale_cache,
             }
-        # Small uniform decode batches may use the native H12 reader below.
+        # Small uniform decode batches may use the native H8/H12 reader below.
         grouped_rows = qsa_dcp_sparse_paged_attention_sm70_grouped_page4(
             gathered_query,
             key_cache,
@@ -1104,7 +1104,7 @@ def _sm70_qsa_paged_h12_admitted(
     tp_size: int,
     geometry: tuple[int, int, int],
 ) -> bool:
-    """Admit the native H12 reader for a TP4/DCP2 SM70 target layer."""
+    """Admit the native paged reader for a TP4/DCP2 SM70 target layer."""
     kernel_config = vllm_config.kernel_config
     if kv_cache_dtype == "int8":
         enabled = kernel_config.sm70_qsa_paged_int8_h12 is True
@@ -1120,7 +1120,7 @@ def _sm70_qsa_paged_h12_admitted(
         and dcp_sharded
         and vllm_config.parallel_config.decode_context_parallel_size == 2
         and tp_size == 4
-        and geometry == (6, 1, 256)
+        and geometry in ((4, 1, 256), (6, 1, 256))
         and vllm_config.model_config.dtype == torch.float16
         and current_platform.is_device_capability(70)
     )
@@ -1364,7 +1364,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             (self.num_heads, self.num_kv_heads, self.head_dim),
         )
         if self.sm70_qsa_paged_h12:
-            load_qsa_paged_h12(self.kv_cache_dtype)
+            self.sm70_qsa_paged_heads = 2 * self.num_heads
+            load_qsa_paged_h12(self.kv_cache_dtype, self.sm70_qsa_paged_heads)
         if self.kv_cache_dtype in ("fp8", "fp8_e4m3") and (
             cache_config.calculate_kv_scales
         ):
@@ -1602,7 +1603,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 self.dcp_local_indices_buffer.shape[1],
             )
             if self.sm70_qsa_paged_h12 and width <= H12_MAX_WIDTH:
-                qsa_paged_h12_workspace(min(partial.shape[0], H12_MAX_ROWS), width)
+                qsa_paged_h12_workspace(
+                    min(partial.shape[0], H12_MAX_ROWS),
+                    width,
+                    self.sm70_qsa_paged_heads,
+                )
             if self.sm70_qsa_device_history and width <= DEVICE_HISTORY_MAX_WIDTH:
                 qsa_device_history_workspace(
                     min(partial.shape[0], DEVICE_HISTORY_MAX_ROWS), width

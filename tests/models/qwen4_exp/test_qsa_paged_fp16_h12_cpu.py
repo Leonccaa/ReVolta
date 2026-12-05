@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
+import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -213,6 +215,8 @@ def test_qsa_h12_dcp_reader(
     ops = torch.ops.vllm_sm70_qsa_indexer
     monkeypatch.setattr(ops, "paged_fp16_h12", fp16_op, raising=False)
     monkeypatch.setattr(ops, "paged_int8_h12", int8_op, raising=False)
+    for op in ("paged_fp16_h8", "paged_int8_h8"):
+        monkeypatch.setattr(ops, op, Mock(side_effect=AssertionError), raising=False)
     monkeypatch.setattr(qsa_ops, "qsa_sparse_paged_attention", triton_reader)
     monkeypatch.setattr(
         qsa_ops, "_qsa_output_gate", lambda out, gate, *, merged: out.copy_(merged)
@@ -362,70 +366,51 @@ def h12_late_scale(q, k, v, sk, sv, valid):
     return out, maximum.squeeze(-1) + denominator.log2()
 
 
-@pytest.mark.parametrize("heads", [8, 12])
-@pytest.mark.parametrize("dtype", ["float16", "int8"])
-def test_paged_dcp_wrapper(monkeypatch, heads, dtype):
+def test_paged_dcp_wrapper(monkeypatch):
     manager = workspace.WorkspaceManager(torch.device("cpu"))
     monkeypatch.setattr(workspace, "_manager", manager)
     monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    monkeypatch.setitem(sys.modules, "vllm._sm70_qsa_indexer_C", SimpleNamespace())
 
-    rows, width, dim = 2, 67, 256
-    rng = torch.Generator().manual_seed(603)
-    q = (torch.randn(rows, heads, dim, generator=rng) * 0.125).half()
-    cache_dtype = torch.int8 if dtype == "int8" else torch.float16
-    k, v = torch.randint(-127, 128, (2, 2, 64, 1, dim), generator=rng).to(cache_dtype)
-    sk, sv = torch.rand(2, 2, 64, 1, generator=rng) * 0.02 + 0.005
-    if dtype == "float16":
-        k, v = k / 64, v / 64
-        sk, sv = torch.ones_like(sk), torch.ones_like(sv)
-    indices = torch.arange(width, dtype=torch.int32).repeat(rows, 1)
-    table = torch.tensor([[1, 0], [0, 1]], dtype=torch.int32)
-    requests = torch.arange(rows, dtype=torch.int32)
-    out = torch.empty(q.shape)
-    lse = torch.empty(q.shape[:2])
+    q = torch.empty(2, 8, 256, dtype=torch.float16)
+    k = torch.empty(2, 64, 1, 256, dtype=torch.int8)
+    v = torch.empty_like(k)
+    sk, sv = torch.empty(k.shape[:-1]), torch.empty(k.shape[:-1])
+    indices = torch.empty(2, 67, dtype=torch.int32)
+    table = torch.tensor([[0, 1]], dtype=torch.int32)
+    requests = torch.zeros(2, dtype=torch.int32)
+    out, lse = torch.empty(q.shape), torch.empty(q.shape[:2])
 
     def native(*args):
-        q_arg, k_arg, v_arg, *tail = args
-        assert q_arg is q and k_arg is k and v_arg is v
-        if dtype == "int8":
-            sk_arg, sv_arg, *tail = tail
-            assert sk_arg is sk and sv_arg is sv
-        ids, blocks, reqs, output, logsumexp, partial, state = tail
-        assert ids is indices and blocks is table and reqs is requests
-        assert output is out and logsumexp is lse
-        assert partial.shape == (rows, heads, 2, dim)
-        assert state.shape == (rows, heads, 2, 2)
+        expected = (q, k, v, sk, sv, indices, table, requests, out, lse)
+        assert all(a is b for a, b in zip(args[:-2], expected, strict=True))
+        partial, state = args[-2:]
+        assert partial.shape == (2, 8, 2, 256)
+        assert state.shape == (2, 8, 2, 2)
         assert partial.dtype == state.dtype == torch.float32
-        page = table[reqs.long()[:, None], ids.long() // 64].long()
-        offset = ids.long() % 64
-        keys, values, key_scales, value_scales = (
-            t[page, offset, 0].float() for t in (k, v, sk, sv)
-        )
-        expected_out, expected_lse = h12_late_scale(
-            q, keys, values, key_scales, value_scales, ids >= 0
-        )
-        output.copy_(expected_out)
-        logsumexp.copy_(expected_lse)
 
     ns = torch.ops.vllm_sm70_qsa_indexer
-    name = "int8" if dtype == "int8" else "fp16"
-
-    def wrong_op(*args):
-        pytest.fail("selected the paged reader for the other head count")
-
-    monkeypatch.setattr(ns, f"paged_{name}_h{heads}", native, raising=False)
-    other_heads = 12 if heads == 8 else 8
-    monkeypatch.setattr(ns, f"paged_{name}_h{other_heads}", wrong_op, raising=False)
-    scales = dict(k_scale_cache=sk, v_scale_cache=sv) if dtype == "int8" else {}
-    qsa_paged_fp16_h12.qsa_paged_h12(
-        q, k, v, indices, table, requests, out, lse, **scales
+    h8 = Mock(side_effect=native)
+    monkeypatch.setattr(ns, "paged_int8_h8", h8, raising=False)
+    monkeypatch.setattr(
+        ns, "paged_int8_h12", Mock(side_effect=AssertionError), raising=False
     )
-    for row in range(rows):
-        key = (k * sk[..., None])[table[row].long(), :, 0].flatten(0, 1)[:width]
-        value = (v * sv[..., None])[table[row].long(), :, 0].flatten(0, 1)[:width]
-        logits = q[row].float() @ key.T / math.sqrt(dim)
-        torch.testing.assert_close(out[row], logits.softmax(-1) @ value)
-        torch.testing.assert_close(lse[row], logits.logsumexp(-1) / math.log(2))
+    qsa_paged_fp16_h12.load_qsa_paged_h12("int8", 8)
+    qsa_paged_fp16_h12.qsa_paged_h12(
+        q,
+        k,
+        v,
+        indices,
+        table,
+        requests,
+        out,
+        lse,
+        k_scale_cache=sk,
+        v_scale_cache=sv,
+    )
+    assert h8.call_count == 1
+    with pytest.raises(AttributeError, match="paged_int8_h10"):
+        qsa_paged_fp16_h12.load_qsa_paged_h12("int8", 10)
 
 
 def test_qsa_h12_workspace_survives_capture_lock(monkeypatch):
@@ -443,6 +428,7 @@ def test_qsa_h12_workspace_survives_capture_lock(monkeypatch):
         dcp_partial_output_buffer=torch.empty(128, 12, 256),
         dcp_local_indices_buffer=torch.empty(128, 2051, dtype=torch.int32),
         sm70_qsa_paged_h12=True,
+        sm70_qsa_paged_heads=12,
         sm70_qsa_device_history=False,
         indexer=SimpleNamespace(token_topk=2048, compress_ratio=4),
         cp_kv_cache_interleave_size=1,

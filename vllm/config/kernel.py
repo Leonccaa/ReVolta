@@ -684,7 +684,7 @@ class KernelConfig:
 
     sm70_qsa_paged_int8_h12: bool | None = None
     """Use native planar INT8 paged QSA on SM70 for eligible TP4/DCP2 target
-    decode (H12) and replicated MTP draft decode graphs (H6). Both readers
+    decode (H8/H12) and replicated MTP draft decode graphs (H6). These readers
     can use the hot pool when main K/V is placed on the host. When unset,
     enable it in the ReVolta SM70 TP4/DCP2 profile with INT8 main KV and
     Model Runner V2. Explicit True/False overrides the profile default."""

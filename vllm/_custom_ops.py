@@ -5297,7 +5297,9 @@ def sm70_qsa_device_dcp2_combine_gate(
     from importlib import import_module
 
     import_module("vllm._sm70_qsa_device_C")
-    torch.ops.vllm_sm70_qsa_device.dcp2_combine_gate(
+    ops = torch.ops.vllm_sm70_qsa_device
+    combine = ops.dcp2_combine_gate_h4 if gate.shape[1] == 4 else ops.dcp2_combine_gate
+    combine(
         partial_out,
         partial_lse,
         gate,
@@ -5325,7 +5327,9 @@ def sm70_qsa_device_dcp2_q_prep(
     from importlib import import_module
 
     import_module("vllm._sm70_qsa_device_C")
-    torch.ops.vllm_sm70_qsa_device.dcp2_q_prep(
+    ops = torch.ops.vllm_sm70_qsa_device
+    prepare = ops.dcp2_q_prep_h4 if query.shape[1] == 4 else ops.dcp2_q_prep
+    prepare(
         query,
         gathered_q,
         positions,

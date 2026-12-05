@@ -455,7 +455,10 @@ def test_qwen4_fp8_stage_order_and_workspace(monkeypatch, fp8_block, rows):
     monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
     monkeypatch.setattr(moe, "current_workspace_manager", lambda: manager)
     monkeypatch.setattr(moe, "_fp8_enabled", lambda: True)
+    tuned: list[object] = []
+    monkeypatch.setattr(moe, "_tune_fp8_indexed_w13", tuned.append)
     moe.reserve_capture_workspace(fp8_block)
+    assert tuned == [fp8_block]
     manager.lock()
     moe._fp8_workspace(64)
 
@@ -509,6 +512,42 @@ def test_qwen4_fp8_stage_order_and_workspace(monkeypatch, fp8_block, rows):
     ).shape == (rows, 2048)
     first = ["joint"]
     assert calls == [*first, "plan", "w13", "w2_shared"]
+
+
+def test_qwen4_fp8_w13_is_measured_for_every_decode_width(monkeypatch, fp8_block):
+    fp8_block.gate = SimpleNamespace(weight=torch.empty(256, 2048))
+    monkeypatch.setattr(moe, "_fp8_w13_tuned_devices", set())
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda *args: None)
+    seen: list[int] = []
+
+    def w13(inter, x, input_rows, offsets, ptrs_w, ptrs_s, per_expert):
+        rows = x.shape[0]
+        slots = rows * 8
+        assert inter.shape == (slots, 128) and input_rows.shape == (slots,)
+        assert input_rows.dtype == offsets.dtype == torch.int32
+        assert offsets[0] == 0 and offsets[-1] == slots
+        # Grouped by expert; each token's eight slots go to distinct experts.
+        experts = torch.repeat_interleave(torch.arange(256), offsets.diff())
+        pairs = set(zip(input_rows.tolist(), experts.tolist()))
+        assert len(pairs) == slots and int(input_rows.max()) == rows - 1
+        assert ptrs_w is fp8_block.experts.w13_strided_ptrs_w and per_expert is False
+        seen.append(rows)
+
+    native = SimpleNamespace(fp8_moe_indexed_gated_w13_sm70_out=w13)
+    monkeypatch.setattr(torch.ops, "_C", native, raising=False)
+    from vllm.model_executor.warmup import awq_sm70_warmup as warmup
+
+    coordinated = []
+
+    def run(measure, device, label):
+        coordinated.append((device, label))
+        measure()
+
+    monkeypatch.setattr(warmup, "_run_coordinated_dense_warmup", run)
+    moe._tune_fp8_indexed_w13(fp8_block)
+    moe._tune_fp8_indexed_w13(fp8_block)  # once per device
+    assert seen == list(range(1, moe.MAX_ROWS + 1))
+    assert coordinated == [(torch.device("cpu"), "Qwen4 FP8 MoE W13")]
 
 
 @pytest.mark.parametrize(

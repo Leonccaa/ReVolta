@@ -128,6 +128,64 @@ def test_h12_rejects_65_rows():
 
 
 @pytest.mark.parametrize("dtype", ["float16", "int8"])
+@pytest.mark.parametrize("rows", [1, 4, 8, 64, 96])
+@pytest.mark.parametrize("width", [1024, 2048, 2051, 4096])
+@pytest.mark.parametrize("gated", [False, True])
+def test_h6_paged_matches_triton(dtype, rows, width, gated):
+    from vllm.models.qwen4_exp.nvidia.ops.qsa_device_history import (
+        load_qsa_paged_h6,
+        try_qsa_paged_h6,
+    )
+    from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
+
+    case = _case(rows, width, dtype, "host", seed=rows, heads=6)
+    q, kv, scales, indices, table, requests = (t.cuda() for t in case)
+    k, v = kv[:, 1, 0, :, None], kv[:, 1, 1, :, None]
+    scale_kwargs = {}
+    if dtype == "int8":
+        scale_kwargs = {
+            "k_scale_cache": scales[:, 1, 0, :, None],
+            "v_scale_cache": scales[:, 1, 1, :, None],
+        }
+    gate = q.flatten(1).mul(2) if gated else None
+    out = torch.empty_like(q)
+    # Hot IDs already encode causal visibility. Omitting logical positions
+    # selects the Triton reference for both dtypes, including width 2051.
+    ref = qsa_sparse_paged_attention(
+        q,
+        k,
+        v,
+        indices,
+        table,
+        requests,
+        output_gate=gate,
+        kv_cache_dtype=dtype,
+        **scale_kwargs,
+    )
+    load_qsa_paged_h6(dtype)
+    init_workspace_manager(q.device)
+    try:
+        assert try_qsa_paged_h6(
+            q,
+            k,
+            v,
+            indices,
+            table,
+            requests,
+            None,
+            None,
+            out,
+            gate,
+            **scale_kwargs,
+        )
+        torch.testing.assert_close(
+            out, ref, atol=2e-3 if dtype == "float16" else 1e-4, rtol=1e-2
+        )
+    finally:
+        reset_workspace_manager()
+
+
+@pytest.mark.parametrize("dtype", ["float16", "int8"])
 @pytest.mark.parametrize("rows", [1, 4, 16])
 def test_h4_hot_pool_matches_triton(dtype, rows):
     from vllm.models.qwen4_exp.nvidia.ops.qsa import (

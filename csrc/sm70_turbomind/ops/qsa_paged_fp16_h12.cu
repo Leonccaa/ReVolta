@@ -437,6 +437,20 @@ void paged_int8_h6_out(const torch::Tensor& q, const torch::Tensor& k,
                                partial, state, &sk, &sv, positions, lengths,
                                gate);
 }
+
+void paged_fp16_h6_out(const torch::Tensor& q, const torch::Tensor& k,
+                       const torch::Tensor& v, const torch::Tensor& indices,
+                       const torch::Tensor& table,
+                       const torch::Tensor& requests,
+                       const std::optional<torch::Tensor>& positions,
+                       const std::optional<torch::Tensor>& lengths,
+                       torch::Tensor& out,
+                       const std::optional<torch::Tensor>& gate,
+                       torch::Tensor& partial, torch::Tensor& state) {
+  launch_paged_qsa<false, 1, 6>(q, k, v, indices, table, requests, out, nullptr,
+                                partial, state, nullptr, nullptr, positions,
+                                lengths, gate);
+}
 }  // namespace
 
 TORCH_LIBRARY_FRAGMENT(vllm_sm70_qsa_indexer, m) {
@@ -466,4 +480,10 @@ TORCH_LIBRARY_FRAGMENT(vllm_sm70_qsa_indexer, m) {
       "Tensor? lengths, Tensor(a!) out, Tensor? gate, Tensor(b!) partial, "
       "Tensor(c!) state) -> ()");
   m.impl("paged_int8_h6", torch::kCUDA, &paged_int8_h6_out);
+  m.def(
+      "paged_fp16_h6(Tensor q, Tensor k, Tensor v, Tensor indices, "
+      "Tensor table, Tensor requests, Tensor? positions, Tensor? lengths, "
+      "Tensor(a!) out, Tensor? gate, Tensor(b!) partial, Tensor(c!) state) -> "
+      "()");
+  m.impl("paged_fp16_h6", torch::kCUDA, &paged_fp16_h6_out);
 }

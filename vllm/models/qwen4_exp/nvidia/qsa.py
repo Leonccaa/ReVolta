@@ -88,6 +88,7 @@ from .ops.qsa import (
     _SM70_INDEXER_CUBLAS,
     QSA_GPU_HISTORY_MAX_ROWS,
     QSA_GPU_HISTORY_MAX_WIDTH,
+    _use_sm70_qsa_xqa_page4,
     expand_qsa_block_indices_cuda,
     qsa_gpu_history,
     qsa_gpu_history_workspace,
@@ -98,11 +99,11 @@ from .ops.qsa_device_history import (
     H6_MAX_ROWS,
     load_qsa_device_history,
     load_qsa_paged_fp16_h6,
-    load_qsa_paged_int8_h6,
+    load_qsa_paged_h6,
     qsa_device_history,
     qsa_device_history_workspace,
     try_qsa_paged_fp16_h6,
-    try_qsa_paged_int8_h6,
+    try_qsa_paged_h6,
 )
 from .ops.qsa_device_history import (
     MAX_ROWS as DEVICE_HISTORY_MAX_ROWS,
@@ -416,16 +417,22 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
 
         output.zero_()
         draft_scales = layer.qsa_draft_native_scales
-        if (
+        legacy_draft = (
             draft_scales is not None or layer.sm70_qsa_paged_int8_h6
-        ) and _sm70_qsa_draft_decode():
+        ) and _sm70_qsa_draft_decode()
+        h6_decode = getattr(layer, "sm70_qsa_paged_h6_dcp1", False) and (
+            _sm70_qsa_h6_decode()
+        )
+        if legacy_draft or h6_decode:
             assert query_positions is not None and sequence_lengths is not None
             gate = output_gate[:num_tokens] if output_gate is not None else None
-            if layer.sm70_qsa_paged_int8_h6:
-                if try_qsa_paged_int8_h6(
+            if (
+                legacy_draft
+                and draft_scales is not None
+                and try_qsa_paged_fp16_h6(
                     query[:num_tokens],
-                    key_cache,
-                    value_cache,
+                    kv_cache,
+                    draft_scales,
                     logical_indices,
                     attn_metadata.block_table,
                     token_to_req,
@@ -433,13 +440,35 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
                     sequence_lengths,
                     output[:num_tokens],
                     gate,
-                    **view.scale_kwargs,
-                ):
-                    return output
-            elif try_qsa_paged_fp16_h6(
+                )
+            ):
+                return output
+
+            legacy_int8 = legacy_draft and layer.sm70_qsa_paged_int8_h6
+            # Preserve the existing GPU page4 readers for their admitted shapes.
+            if (
+                (legacy_int8 and num_tokens <= H6_MAX_ROWS)
+                or (
+                    h6_decode
+                    and not (
+                        key_cache.dtype == torch.int8
+                        and logical_indices.shape[1] == 2051
+                    )
+                    and not _use_sm70_qsa_xqa_page4(
+                        query[:num_tokens],
+                        key_cache,
+                        value_cache,
+                        logical_indices,
+                        attn_metadata.block_table,
+                        token_to_req,
+                        query_positions[:num_tokens],
+                        sequence_lengths,
+                    )
+                )
+            ) and try_qsa_paged_h6(
                 query[:num_tokens],
-                kv_cache,
-                draft_scales,
+                key_cache,
+                value_cache,
                 logical_indices,
                 attn_metadata.block_table,
                 token_to_req,
@@ -447,6 +476,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
                 sequence_lengths,
                 output[:num_tokens],
                 gate,
+                **view.scale_kwargs,
             ):
                 return output
 
@@ -565,10 +595,15 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             out = output[:num_tokens]
             gate = None if output_gate is None else output_gate[:num_tokens]
             single_pass = attn_metadata.max_query_len <= decode_rows
-            native_draft = (
+            legacy_draft = (
                 single_pass
                 and layer.sm70_qsa_paged_int8_h6
                 and _sm70_qsa_draft_decode()
+            )
+            h6_decode = (
+                single_pass
+                and getattr(layer, "sm70_qsa_paged_h6_dcp1", False)
+                and _sm70_qsa_h6_decode()
             )
 
             def attend(start: int, end: int, hot_ids: torch.Tensor) -> None:
@@ -599,7 +634,9 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
                         **scale_kwargs,
                     )
                     return
-                if native_draft and try_qsa_paged_int8_h6(
+                if (
+                    h6_decode or (legacy_draft and end - start <= H6_MAX_ROWS)
+                ) and try_qsa_paged_h6(
                     query[start:end],
                     key_cache,
                     value_cache,
@@ -1109,6 +1146,33 @@ def _sm70_qsa_draft_decode() -> bool:
     )
 
 
+def _sm70_qsa_h6_decode() -> bool:
+    ctx = get_forward_context()
+    has_prefill = ctx.additional_kwargs.get("qsa_has_prefill")
+    return not has_prefill and (
+        has_prefill is False
+        or ctx.is_uniform_decode
+        or bool(ctx.additional_kwargs.get("sm70_qsa_draft_decode"))
+    )
+
+
+def _sm70_qsa_paged_h6_dcp1_admitted(
+    vllm_config: VllmConfig,
+    kv_cache_dtype: str,
+    dcp_sharded: bool,
+    geometry: tuple[int, int, int],
+) -> bool:
+    return (
+        vllm_config.kernel_config.sm70_qsa_paged_h6_dcp1
+        and vllm_config.parallel_config.decode_context_parallel_size == 1
+        and not dcp_sharded
+        and geometry == (6, 1, 256)
+        and vllm_config.model_config.dtype == torch.float16
+        and kv_cache_dtype in ("auto", "float16", "int8")
+        and current_platform.is_device_capability(70)
+    )
+
+
 def _sm70_qsa_h4_admitted(
     vllm_config: VllmConfig,
     kv_cache_dtype: str,
@@ -1382,8 +1446,14 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             self.qsa_dcp_sharded,
             (self.num_heads, self.num_kv_heads, self.head_dim),
         )
-        if self.sm70_qsa_paged_int8_h6:
-            load_qsa_paged_int8_h6()
+        self.sm70_qsa_paged_h6_dcp1 = _sm70_qsa_paged_h6_dcp1_admitted(
+            vllm_config,
+            self.kv_cache_dtype,
+            self.qsa_dcp_sharded,
+            (self.num_heads, self.num_kv_heads, self.head_dim),
+        )
+        if self.sm70_qsa_paged_int8_h6 or self.sm70_qsa_paged_h6_dcp1:
+            load_qsa_paged_h6(self.kv_cache_dtype)
         h4_admitted = _sm70_qsa_h4_admitted(
             vllm_config,
             self.kv_cache_dtype,
@@ -1632,6 +1702,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 qsa_gpu_history_workspace(self._qsa_gpu_history_reserve_rows, width)
             if 0 < width <= DEVICE_HISTORY_MAX_WIDTH and (
                 self.sm70_qsa_paged_int8_h6
+                or getattr(self, "sm70_qsa_paged_h6_dcp1", False)
                 or (
                     self.qsa_draft_native_scales is not None
                     and self.kv_cache.is_contiguous()

@@ -694,6 +694,11 @@ class KernelConfig:
     on SM70. When unset, enable it in the SM70 TP4/DCP2 NVFP4 profile with
     async MTP and FP16 GPU KV. Its reduction and probability rounding differ."""
 
+    sm70_qsa_paged_h6_dcp1: bool = False
+    """Use the SM70 paged H6 reader for eligible DCP1 target and draft decode
+    with FP16 or INT8 GPU or host main K/V. This changes the local attention
+    arithmetic."""
+
     sm70_qsa_device_history: bool = False
     """Use native SM70 QSA GPU-cache reads for eligible TP4/DCP2 decode
     and verification batches. This changes the local attention arithmetic."""
@@ -939,6 +944,8 @@ class KernelConfig:
             ignored_factors.add("sm70_qsa_paged_int8_h12")
         if not self.sm70_qsa_paged_fp16_h6:
             ignored_factors.add("sm70_qsa_paged_fp16_h6")
+        if not self.sm70_qsa_paged_h6_dcp1:
+            ignored_factors.add("sm70_qsa_paged_h6_dcp1")
         if not self.sm70_gdn_input_skinny_k4:
             ignored_factors.add("sm70_gdn_input_skinny_k4")
         if not self.sm70_qwen4_qpn8_projections:

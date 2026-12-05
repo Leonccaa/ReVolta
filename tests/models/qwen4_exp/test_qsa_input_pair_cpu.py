@@ -21,7 +21,7 @@ def should_do_global_cleanup_after_test():
 
 
 @pytest.mark.parametrize(
-    ("k", "n", "verify_rows"), [(2560, 3584, 12), (2048, 2560, 16)]
+    ("k", "n", "verify_rows"), [(2560, 3584, 12), (2048, 2560, 16), (2048, 4608, 16)]
 )
 def test_target_pair_packing_and_dispatch(monkeypatch, k, n, verify_rows):
     assert not KernelConfig().sm70_qsa_input_batch
@@ -87,6 +87,26 @@ def test_target_pair_packing_and_dispatch(monkeypatch, k, n, verify_rows):
     ],
 )
 def test_target_pair_preparation_scope(monkeypatch, k, n, quant, dflash, admitted):
+    _check_pair_preparation_scope(monkeypatch, k, n, quant, dflash, admitted, tp=4)
+
+
+# Qwen4 per-rank QSA qkv rows: TP4 2560, TP2 4608. Other TP/shape pairs stay out.
+@pytest.mark.parametrize(
+    ("tp", "n", "admitted"),
+    [
+        (2, 4608, True),
+        (2, 2560, False),
+        (4, 4608, False),
+        (4, 2560, True),
+        (1, 9216, False),
+        (8, 1536, False),
+    ],
+)
+def test_qwen4_pair_preparation_tp_shapes(monkeypatch, tp, n, admitted):
+    _check_pair_preparation_scope(monkeypatch, 2048, n, "fp8", False, admitted, tp=tp)
+
+
+def _check_pair_preparation_scope(monkeypatch, k, n, quant, dflash, admitted, tp):
     class Linear(nn.Module):
         def __init__(self, prefix, rows):
             super().__init__()
@@ -113,7 +133,7 @@ def test_target_pair_preparation_scope(monkeypatch, k, n, quant, dflash, admitte
         monkeypatch.setenv(f"VLLM_SM70_QWEN38_{flag}", "1")
     config = NS(
         kernel_config=KernelConfig(),
-        parallel_config=NS(tensor_parallel_size=4),
+        parallel_config=NS(tensor_parallel_size=tp),
         model_config=NS(quantization=quant),
         speculative_config=NS(
             use_qwen4_exp_mtp=lambda: not dflash, use_dflash=lambda: dflash

@@ -46,3 +46,26 @@ def test_qsa_input_batch_cudagraph_parity(rows: int, row_major: bool):
     i_ref = (x.float() @ iw.float().T).half()
     torch.testing.assert_close(out_q, q_ref, rtol=1e-3, atol=1e-3)
     torch.testing.assert_close(out_i, i_ref, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.parametrize("rows", (2, 5, 8, 10, 16, 33, 40, 64))
+@pytest.mark.parametrize("qkv_rows", (2560, 4608), ids=("tp4", "tp2"))
+def test_qwen4_qsa_input_packed_per_rank_shapes(rows: int, qkv_rows: int):
+    from vllm.models.qwen4_exp.nvidia.sm70_fp16_gemv import _pack_qsa_input_weight
+
+    torch.manual_seed(6200 + rows + qkv_rows)
+    dev = torch.device("cuda")
+    qw = torch.randn(qkv_rows, 2048, device=dev, dtype=torch.float16) * 0.02
+    iw = torch.randn(640, 2048, device=dev, dtype=torch.float16) * 0.02
+    x = torch.randn(rows, 2048, device=dev, dtype=torch.float16)
+    out_q = torch.empty(rows, qkv_rows, device=dev, dtype=torch.float16)
+    out_i = torch.empty(rows, 640, device=dev, dtype=torch.float16)
+    ops.qwen4_qsa_input_packed_sm70_out(
+        out_q, out_i, x, _pack_qsa_input_weight(qw), _pack_qsa_input_weight(iw)
+    )
+    torch.testing.assert_close(
+        out_q, (x.float() @ qw.float().T).half(), rtol=1e-3, atol=1e-3
+    )
+    torch.testing.assert_close(
+        out_i, (x.float() @ iw.float().T).half(), rtol=1e-3, atol=1e-3
+    )

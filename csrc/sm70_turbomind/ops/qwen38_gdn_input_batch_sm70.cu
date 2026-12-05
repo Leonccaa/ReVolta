@@ -1572,21 +1572,33 @@ void qsa_input_mtp_batch(torch::Tensor qkv, torch::Tensor idx_qk,
     else
       launch(std::integral_constant<int, 4>{}, 2);
   } else {
-    TORCH_CHECK(qw.sizes() == at::IntArrayRef({80, 128, 2, 32, 8}) &&
+    // Qwen4 qkv tiles: 80 (TP4, N=2560) or 144 (TP2, N=4608); index is 20.
+    const int qkv_tiles = qw.size(0);
+    TORCH_CHECK((qkv_tiles == 80 || qkv_tiles == 144) &&
+                    qw.sizes() == at::IntArrayRef({qkv_tiles, 128, 2, 32, 8}) &&
                     iw.sizes() == at::IntArrayRef({20, 128, 2, 32, 8}),
                 "Invalid Qwen4 packed QSA weight geometry");
-    TORCH_CHECK(qkv.sizes() == at::IntArrayRef({m, 2560}) &&
+    TORCH_CHECK(qkv.sizes() == at::IntArrayRef({m, qkv_tiles * 32}) &&
                     idx_qk.sizes() == at::IntArrayRef({m, 640}),
                 "Invalid Qwen4 QSA output geometry");
     auto launch4 = [&](auto groups_tag, int row_blocks) {
       constexpr int G = decltype(groups_tag)::value;
-      qsa_input_split4_packed_kernel<G, 2048, 80, 20, 4>
-          <<<dim3(100, row_blocks), 128, 0, stream>>>(
-              reinterpret_cast<const half*>(x.data_ptr()),
-              reinterpret_cast<const half*>(qw.data_ptr()),
-              reinterpret_cast<const half*>(iw.data_ptr()),
-              reinterpret_cast<half*>(qkv.data_ptr()),
-              reinterpret_cast<half*>(idx_qk.data_ptr()), m);
+      if (qkv_tiles == 80)
+        qsa_input_split4_packed_kernel<G, 2048, 80, 20, 4>
+            <<<dim3(100, row_blocks), 128, 0, stream>>>(
+                reinterpret_cast<const half*>(x.data_ptr()),
+                reinterpret_cast<const half*>(qw.data_ptr()),
+                reinterpret_cast<const half*>(iw.data_ptr()),
+                reinterpret_cast<half*>(qkv.data_ptr()),
+                reinterpret_cast<half*>(idx_qk.data_ptr()), m);
+      else
+        qsa_input_split4_packed_kernel<G, 2048, 144, 20, 4>
+            <<<dim3(164, row_blocks), 128, 0, stream>>>(
+                reinterpret_cast<const half*>(x.data_ptr()),
+                reinterpret_cast<const half*>(qw.data_ptr()),
+                reinterpret_cast<const half*>(iw.data_ptr()),
+                reinterpret_cast<half*>(qkv.data_ptr()),
+                reinterpret_cast<half*>(idx_qk.data_ptr()), m);
     };
     if (m <= 8)
       launch4(std::integral_constant<int, 1>{}, 1);

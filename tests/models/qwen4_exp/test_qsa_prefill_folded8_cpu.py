@@ -548,8 +548,9 @@ def test_mixed_batch_request_split_keeps_replicated_scoring(monkeypatch):
     assert exc.value.visible.numel() == 2048
 
 
+@pytest.mark.parametrize("tp", [4, 2])
 @pytest.mark.parametrize("rows,folded", [(2048, True), (2049, False)])
-def test_real_selector_gathers_all_chunks(monkeypatch, rows, folded):
+def test_real_selector_gathers_all_chunks(monkeypatch, tp, rows, folded):
     _route_setup(monkeypatch, min_rows=256)
     monkeypatch.setattr(qsa, "_LOGITS_WORKSPACE_BYTES", 170 * 8192 * 4)
     monkeypatch.setattr(
@@ -565,40 +566,45 @@ def test_real_selector_gathers_all_chunks(monkeypatch, rows, folded):
         out[:, 0] = logits[:, 0]
 
     monkeypatch.setattr(qsa, "_sm70_qsa_lexicographic_topk_op", lambda: topk)
-    step = (rows + 3) // 4
+    monkeypatch.setattr(
+        torch.ops._C,
+        "qsa_lexicographic_topk",
+        lambda logits, visible, out, k, mtp: topk(logits, visible, out, k),
+        raising=False,
+    )
+    step = (rows + tp - 1) // tp
     expected = []
-    for rank in range(4):
+    for rank in range(tp):
         if folded:
-            h = rows // 8
-            indices = torch.cat(
-                (
-                    torch.arange(rank * h, (rank + 1) * h),
-                    torch.arange((7 - rank) * h, (8 - rank) * h),
-                )
-            )
+            segments = torch.arange(rows).chunk(2 * tp)
+            indices = torch.cat((segments[rank], segments[-1 - rank]))
         else:
             indices = torch.arange(rank * step, min((rank + 1) * step, rows))
         blocks = torch.full((step, 512), -1, dtype=torch.int32)
         blocks[: len(indices), 0] = indices.int()
         expected.append(blocks)
 
-    def expand(blocks, positions, lengths, requests, ratio, topk, out, *, folded8):
-        assert folded8 == folded
+    def expand(
+        blocks, positions, lengths, requests, ratio, topk, out, *, folded8, folded4
+    ):
+        assert folded8 == (folded and tp == 4)
+        assert folded4 == (folded and tp == 2)
         assert torch.equal(blocks, torch.cat(expected)[:rows])
         return out
 
     monkeypatch.setattr(qsa, "expand_qsa_block_indices_cuda", expand)
-    for rank in range(4):
+    for rank in range(tp):
 
         def gather(blocks, dim, rank=rank):
             assert dim == 0
             assert torch.equal(blocks, expected[rank])
             return torch.cat(expected)
 
-        _select(rows, NS(world_size=4, rank_in_group=rank, all_gather=gather))
+        _select(rows, NS(world_size=tp, rank_in_group=rank, all_gather=gather))
 
 
-def test_folded8_expansion_and_small_geometry_topk(monkeypatch):
+@pytest.mark.parametrize("tp", [4, 2])
+def test_folded_expansion_and_small_geometry_topk(monkeypatch, tp):
     # This Triton interpreter version incorrectly retains the integer operand
     # dtype for comparisons. Restore boolean comparison results for CPU only.
     import numpy as np
@@ -642,17 +648,10 @@ def test_folded8_expansion_and_small_geometry_topk(monkeypatch):
     whole = select(queries)
     assert whole[0].tolist() == list(range(k))
     assert bool(((whole == 0).any(dim=1) & (whole == 1).any(dim=1)).any())
-    contiguous = torch.cat([select(chunk) for chunk in queries.chunk(4)])
+    contiguous = torch.cat([select(chunk) for chunk in queries.chunk(tp)])
     assert torch.equal(contiguous, whole)
-    h = rows // 8
-    shards = [
-        select(
-            torch.cat(
-                (queries[r * h : (r + 1) * h], queries[(7 - r) * h : (8 - r) * h])
-            )
-        )
-        for r in range(4)
-    ]
+    segments = queries.chunk(2 * tp)
+    shards = [select(torch.cat((segments[r], segments[-1 - r]))) for r in range(tp)]
     gathered = torch.cat(shards)
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
     positions = torch.full((rows,), 4 * k - 1, dtype=torch.int64)
@@ -662,7 +661,7 @@ def test_folded8_expansion_and_small_geometry_topk(monkeypatch):
         whole, positions, lengths, req, 4, 4 * k
     )
     restored = qsa.expand_qsa_block_indices_cuda(
-        gathered, positions, lengths, req, 4, 4 * k, folded8=True
+        gathered, positions, lengths, req, 4, 4 * k, folded8=tp == 4, folded4=tp == 2
     )
     assert torch.equal(restored, baseline)
     assert torch.equal(restored[:, : 4 * k : 4] // 4, whole)

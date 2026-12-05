@@ -140,16 +140,12 @@ def plan_chunks(
 def unsupported_reason(vllm_config: VllmConfig) -> str | None:
     """Engine modes the lane does not run with yet.
 
-    Hook: host KV and PLE offload get lane support of their own later (design
-    doc, section 7); until then the lane stays off and the scheduler's jobs
-    are reported failed.
+    Hook: host KV gets lane support of its own later (design doc, section 7);
+    until then the lane stays off and the scheduler's jobs are reported
+    failed. PLE offload runs through its own lane channel.
     """
-    from vllm.model_executor.layers.ple_offload_layer import ple_offload_enabled
-
     if vllm_config.kernel_config.long_context_kv.enabled:
         return "host KV (long_context_kv) is not supported by the lane yet"
-    if ple_offload_enabled(vllm_config):
-        return "PLE offload is not supported by the lane yet"
     return None
 
 
@@ -187,6 +183,17 @@ class PrefillLaneRunner(GPUModelRunner):
         self.model_state = init_model_state(
             self.vllm_config, self.model, self.encoder_cache, self.device
         )
+        connector = getattr(self.main, "_ple_offload_connector", None)
+        if connector is not None:
+            # PLE offload: the lane has its own channel (results, ready
+            # flags, request thread), handed to the model as an input.
+            channel = connector.lane_channel(
+                self.input_buffers.input_ids,
+                self.model_state.ple_query_start_loc,
+                getattr(self.model_state, "ngram_context", None),
+            )
+            self._ple_offload_connector = channel
+            self.model_state.ple_offload_io = channel.io
 
     def init_kv_cache_from_main(self) -> None:
         """Use the main runner's KV cache with lane-owned metadata."""

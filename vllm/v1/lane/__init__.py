@@ -10,8 +10,11 @@ Everything that must behave differently inside a lane goes through
 def prefill_lane_chunk_tokens(vllm_config) -> int:
     """Tokens in one prefill-lane chunk, or 0 while the lane is off.
 
-    Lane buffers that must exist before memory profiling are sized from this
-    value. It is not wired to an option yet, so the lane stays off.
+    Lane buffers that must exist before memory profiling (e.g. the PLE
+    offload lane channel) are sized from this value.
     """
-    scheduler_config = vllm_config.scheduler_config
-    return int(getattr(scheduler_config, "prefill_lane_chunk_tokens", 0) or 0)
+    config = getattr(vllm_config, "prefill_lane_config", None)
+    if config is None or not config.enabled:
+        return 0
+    max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+    return min(config.chunk_tokens or max_tokens, max_tokens)

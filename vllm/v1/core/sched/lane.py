@@ -22,7 +22,6 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from vllm import envs
 from vllm.logger import init_logger
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import MambaSpec
@@ -127,8 +126,6 @@ class PrefillLaneScheduler:
         self.unsupported_reason: str | None = None
         if vllm_config.kv_transfer_config is not None:
             self.unsupported_reason = "a KV connector (Host KV, KV offload) is set"
-        elif envs.VLLM_PLE_CPU_OFFLOAD:
-            self.unsupported_reason = "PLE offload is enabled"
         if self.unsupported_reason is not None:
             logger.warning(
                 "Prefill lane is enabled but %s; every request takes the normal path.",

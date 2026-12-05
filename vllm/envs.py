@@ -2182,7 +2182,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
                 "override is absent."
             ),
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '0' when all "
+                "vllm/revolta_profiles sets '0' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win."
             ),
@@ -3435,7 +3435,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win."
             ),
@@ -3615,7 +3615,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win. "
                 "Only AWQ checkpoints; NVFP4 retains the upstream default for this "
@@ -3663,7 +3663,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win. "
                 "Only AWQ checkpoints; NVFP4 retains the upstream default for this "
@@ -3689,7 +3689,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '8' when all "
+                "vllm/revolta_profiles sets '8' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win. "
                 "Only AWQ checkpoints; NVFP4 retains the upstream default for this "
@@ -3716,13 +3716,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '40' when all "
+                "vllm/revolta_profiles sets '40' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win. "
                 "Only AWQ checkpoints; NVFP4 retains the upstream default for this "
                 "item."
             ),
-            "vllm/revolta_profile.py:apply_awq_mtp_wide_verify_defaults sets 48 "
+            "vllm/revolta_profiles (AWQ MTP4 wide verifier) sets 48 "
             "in the qualified AWQ MTP4 profile with DCP2, PCIe, GPU KV, "
             "synchronous scheduling and GDN state replay.",
         ),
@@ -3767,7 +3767,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '24' when all "
+                "vllm/revolta_profiles sets '24' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win. "
                 "Only AWQ checkpoints; NVFP4 retains the upstream default for this "
@@ -3813,7 +3813,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win."
             ),
@@ -4022,7 +4022,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         declared_default="False",
         effective_default="False",
         automatic_conditions=(
-            "vllm/revolta_profile.py:apply_revolta_profile sets '1'. "
+            "vllm/revolta_profiles sets '1'. "
             "Only AWQ checkpoints with the qualified shape and compact metadata "
             "in hybrid serving.",
         ),
@@ -4178,7 +4178,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win. "
                 "Only AWQ checkpoints; NVFP4 retains the upstream default for this "
@@ -4606,7 +4606,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win."
             ),
@@ -4631,7 +4631,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win."
             ),
@@ -4658,7 +4658,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win."
             ),
@@ -4776,7 +4776,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win."
             ),
@@ -4799,7 +4799,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "False; REVOLTA_QSA_GROUPED_LPT=1 also enables it until 0.3.0."
         ),
         automatic_conditions=(
-            "vllm/revolta_profile.py:apply_revolta_profile sets '1' for hybrid "
+            "vllm/revolta_profiles sets '1' for hybrid "
             "serving if neither spelling is supplied.",
         ),
         acceleration_paths=("SM70 QSA grouped page4 decode",),
@@ -4854,7 +4854,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "False; REVOLTA_SKINNY_MPLAN=1 also enables it until 0.3.0."
         ),
         automatic_conditions=(
-            "vllm/revolta_profile.py:apply_revolta_profile sets '1' for hybrid "
+            "vllm/revolta_profiles sets '1' for hybrid "
             "serving if neither spelling is supplied.",
         ),
         acceleration_paths=("SM70 Qwen3.8 GDN input projection",),
@@ -4953,7 +4953,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win."
             ),
@@ -4977,7 +4977,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win."
             ),
@@ -4999,7 +4999,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win."
             ),
@@ -5023,7 +5023,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win."
             ),
@@ -5046,7 +5046,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win."
             ),
@@ -5069,7 +5069,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win."
             ),
@@ -5097,7 +5097,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "False; the Qwen4-35B-A3B MTP and DFlash2 profile enables it."
         ),
         automatic_conditions=(
-            "vllm/revolta_profile.py:apply_revolta_profile enables this for MTP "
+            "vllm/revolta_profiles enables this for MTP "
             "and DFlash2 on the Qwen4-35B-A3B geometry (hidden 2048, 16 key and "
             "32 value GDN heads of dimension 128). Explicit values win.",
         ),
@@ -5208,7 +5208,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             "Only ModelOpt NVFP4 checkpoints (including mixed NVFP4 layers). "
-            "vllm/revolta_profile.py:apply_revolta_profile sets '1' for unset "
+            "vllm/revolta_profiles sets '1' for unset "
             "values on FP16 QSA SM70 TP4. Only Q8_0 MTP experts use it.",
         ),
         acceleration_paths=("Flash-Next MTP draft",),
@@ -5977,7 +5977,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(
             (
                 "Only ModelOpt NVFP4 checkpoints (including mixed NVFP4 layers); "
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' "
+                "vllm/revolta_profiles sets '1' "
                 "for unset values on FP16 QSA SM70 TP4."
             ),
         ),
@@ -6061,7 +6061,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(
             (
                 "Only ModelOpt NVFP4 checkpoints (including mixed NVFP4 layers); "
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' "
+                "vllm/revolta_profiles sets '1' "
                 "for unset values on FP16 QSA SM70 TP4."
             ),
         ),
@@ -6083,7 +6083,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(
             (
                 "Only ModelOpt NVFP4 checkpoints (including mixed NVFP4 layers); "
-                "vllm/revolta_profile.py:apply_revolta_profile sets '0' "
+                "vllm/revolta_profiles sets '0' "
                 "for unset values on FP16 QSA SM70 TP4."
             ),
         ),
@@ -6183,7 +6183,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(
             (
                 "Only ModelOpt NVFP4 checkpoints (including mixed NVFP4 layers); "
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' "
+                "vllm/revolta_profiles sets '1' "
                 "for unset values on FP16 QSA SM70 TP4."
             ),
         ),
@@ -6206,7 +6206,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(
             (
                 "Only ModelOpt NVFP4 checkpoints (including mixed NVFP4 layers); "
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' "
+                "vllm/revolta_profiles sets '1' "
                 "for unset values on FP16 QSA SM70 TP4."
             ),
         ),
@@ -6380,7 +6380,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         declared_default="False",
         effective_default="False; the AWQ MTP4 wide verifier profile enables it.",
         automatic_conditions=(
-            "vllm/revolta_profile.py:apply_awq_mtp_wide_verify_defaults enables "
+            "vllm/revolta_profiles (AWQ MTP4 wide verifier) enables "
             "this for the qualified AWQ MTP4 profile with DCP2, PCIe, GPU KV, "
             "synchronous scheduling and GDN state replay. Explicit values win.",
         ),
@@ -7212,8 +7212,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         declared_default="False",
         effective_default="False",
         automatic_conditions=(
-            "vllm/revolta_profile.py:apply_revolta_profile sets '1' for hybrid "
-            "DFlash2 serving.",
+            "vllm/revolta_profiles sets '1' for hybrid DFlash2 serving.",
         ),
         acceleration_paths=("DFlash2 verifier",),
         user_visible=False,
@@ -7837,7 +7836,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win. "
                 "Only interconnect_mode=pex_p2p or nvlink; no_p2p retains upstream."
@@ -8061,7 +8060,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win."
             ),
@@ -8490,7 +8489,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(
             (
                 "Only ModelOpt NVFP4 checkpoints (including mixed NVFP4 layers); "
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' "
+                "vllm/revolta_profiles sets '1' "
                 "for unset values on FP16 QSA SM70 TP4."
             ),
         ),
@@ -8514,7 +8513,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(
             (
                 "Only ModelOpt NVFP4 checkpoints (including mixed NVFP4 layers); "
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' "
+                "vllm/revolta_profiles sets '1' "
                 "for unset values on FP16 QSA SM70 TP4."
             ),
         ),
@@ -13212,10 +13211,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "MTP profile enable it."
         ),
         automatic_conditions=(
-            "vllm/revolta_profile.py:apply_awq_mtp_wide_verify_defaults enables "
+            "vllm/revolta_profiles (AWQ MTP4 wide verifier) enables "
             "this for the qualified AWQ MTP4 profile with DCP2, PCIe, GPU KV, "
             "synchronous scheduling and GDN state replay. Explicit values win.",
-            "vllm/revolta_profile.py:apply_revolta_profile enables this for MTP "
+            "vllm/revolta_profiles enables this for MTP "
             "on the Qwen4-35B-A3B GDN geometry (16 key and 32 value heads of "
             "dimension 128). Explicit values win.",
         ),
@@ -13268,7 +13267,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "An explicit environment value takes precedence."
         ),
         automatic_conditions=(
-            "vllm/revolta_profile.py:apply_revolta_profile enables the AWQ+DFlash2 "
+            "vllm/revolta_profiles enables the AWQ+DFlash2 "
             "profile setting under the conditions above. Other TP4 profile "
             "configurations receive '0'.",
             "vllm/config/vllm.py:_apply_sm70_qwen38_decode_defaults can enable "
@@ -13491,7 +13490,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
                 "environment override is absent."
             ),
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '0' when all "
+                "vllm/revolta_profiles sets '0' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win."
             ),
@@ -16694,11 +16693,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(
             (
                 "Only ModelOpt NVFP4 checkpoints (including mixed NVFP4 layers); "
-                "vllm/revolta_profile.py:apply_revolta_profile sets '700' "
+                "vllm/revolta_profiles sets '700' "
                 "for unset values on FP16 QSA SM70 TP4."
             ),
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '700' when all "
+                "vllm/revolta_profiles sets '700' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win. "
                 "Only AWQ checkpoints in this condition."

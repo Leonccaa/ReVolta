@@ -1863,85 +1863,12 @@ class EngineArgs:
         if not revolta_hybrid_serving:
             return spec
 
-        defaults: dict[str, Any] = {}
-        k = spec.num_speculative_tokens
-        dflash2_k7 = (
-            k == spec.resolved_dflash2_lookup.draft_tokens == 7
-            and not spec.ngram_assist
-        )
-        mtp_with_prefix_cache = spec.method == "mtp" and self.enable_prefix_caching
-        nvlink_mtp = False
-        async_mtp = False
-        if mtp_with_prefix_cache:
-            from vllm.revolta_profile import (
-                frontend_interconnect_mode,
-                is_nvlink_auto_profile,
-                local_tp4_device_ids,
-                mtp_defaults_to_async_scheduling,
-            )
+        from vllm.revolta_profiles import get_revolta_model_profile
 
-            mode = frontend_interconnect_mode(
-                disable_custom_all_reduce=target_parallel_config.disable_custom_all_reduce,
-                device_ids=local_tp4_device_ids(target_parallel_config),
-            )
-            nvlink_mtp = is_nvlink_auto_profile(target_model_config, mode)
-            async_mtp = mtp_defaults_to_async_scheduling(target_model_config, mode)
-        if (
-            mtp_with_prefix_cache
-            and "gdn_state_replay" not in self.speculative_config
-            and (not async_mtp or self.async_scheduling is False)
-        ):
-            defaults["gdn_state_replay"] = True
-
-        schedule_key = "num_speculative_tokens_per_batch_size"
-        nvlink_dsd = nvlink_mtp and k in (4, 5)
-        if (
-            schedule_key not in self.speculative_config
-            and "dflash_concurrency_drafts" not in self.speculative_config
-            and target_parallel_config.pipeline_parallel_size == 1
-        ):
-            if dflash2_k7:
-                from vllm.revolta_profile import _has_qwen4_35b_gdn_shape
-
-                # Measured fastest for thinking requests on Qwen4-35B-A3B
-                # (four PCIe V100s); without thinking, 1 draft is faster from
-                # 3 requests up.
-                defaults[schedule_key] = (
-                    [(1, 1, 7), (2, 16, 3)]
-                    if _has_qwen4_35b_gdn_shape(target_model_config)
-                    else [(1, 3, 7), (4, 4, 3), (5, 8, 4)]
-                )
-            elif nvlink_dsd:
-                defaults[schedule_key] = [(1, 8, 3)]
-            elif k == 4 and mtp_with_prefix_cache:
-                defaults[schedule_key] = [
-                    (1, 3, 4),
-                    (4, 8, 3),
-                ]
-        if (
-            dflash2_k7
-            and lookup_source.root == "absent"
-            and not (lookup_source.prompt_fields or lookup_source.environment)
-        ):
-            defaults["dflash2_lookup"] = {
-                "enabled": True,
-                "policy": "longest",
-                "nmin": 5,
-                "nmax": 16,
-                "search_window": 65536,
-                "gate": "first_token",
-                "collect_stats": True,
-                "max_requests": 1,
-            }
-        spec = replace(spec, **defaults) if defaults else spec
-        if nvlink_dsd:
-            logger.info_once(
-                "ReVolta %s=%s value_source=%s",
-                schedule_key,
-                str(spec.num_speculative_tokens_per_batch_size),
-                "profile" if schedule_key in defaults else "explicit",
-            )
-        return spec
+        model_profile = get_revolta_model_profile(target_model_config)
+        assert model_profile is not None
+        defaults = model_profile.speculative_config_defaults(self, spec, lookup_source)
+        return replace(spec, **defaults) if defaults else spec
 
     def _maybe_apply_sm70_mtp_defaults(
         self,
@@ -2149,52 +2076,43 @@ class EngineArgs:
         self.tokenizer = model_config.tokenizer
 
         self._check_feature_supported()
-        from vllm.revolta_profile import (
-            all_visible_devices_sm70,
-            apply_revolta_profile,
-            frontend_interconnect_mode,
-            has_nvfp4_weights,
-            is_hy4_flash,
+        from vllm.revolta_profile import has_nvfp4_weights
+        from vllm.revolta_profiles import (
+            get_revolta_model_profile,
+            revolta_profile_context,
         )
 
         api_server = getattr(usage_context, "name", None) == "OPENAI_API_SERVER"
-        hybrid_serving = (
-            api_server
-            and model_config.is_hybrid
-            and model_config.runner_type == "generate"
-        )
-        hy4_serving = api_server and is_hy4_flash(model_config)
-        # The profile controls whether the 1Cat MTP defaults apply.
-        revolta_profile_enabled = apply_revolta_profile(
+        model_profile = get_revolta_model_profile(model_config)
+        ctx = revolta_profile_context(
             model_config,
             self.tensor_parallel_size,
-            is_sm70=all_visible_devices_sm70(),
-            interconnect_mode=frontend_interconnect_mode(
-                disable_custom_all_reduce=self.disable_custom_all_reduce
-            ),
-            speculative_method=(self.speculative_config or {}).get("method"),
-            # Hy4 serving environment defaults use the serving-only path.
-            hybrid_serving=hybrid_serving or hy4_serving,
-            allow_shared_expert_overlap=not (
-                self.enable_expert_parallel or self.enable_dbo
-            ),
+            disable_custom_all_reduce=self.disable_custom_all_reduce,
+            serving=api_server,
         )
+        # The profile controls whether the 1Cat MTP defaults apply.
+        revolta_profile_enabled = model_profile is not None and ctx.admitted
+        if model_profile is not None and revolta_profile_enabled:
+            model_profile.apply_engine_defaults(self, model_config, ctx)
         use_sm70_mtp_graph_defaults = self._maybe_apply_sm70_mtp_defaults(
             usage_context, model_config
         )
-        qwen_qsa_profile = revolta_profile_enabled and not is_hy4_flash(model_config)
-        revolta_hybrid_serving = qwen_qsa_profile and hybrid_serving
-        revolta_hy4_serving = revolta_profile_enabled and hy4_serving
-        if revolta_hybrid_serving or revolta_hy4_serving:
-            if self.enable_prefix_caching is None:
-                self.enable_prefix_caching = True
-            if self.max_num_seqs is None:
-                self.max_num_seqs = 8
-            if (
-                self.max_num_batched_tokens is None
-                and self.enable_chunked_prefill is not False
-            ):
-                self.max_num_batched_tokens = 8192 if revolta_hybrid_serving else 2048
+        qwen_qsa_profile = (
+            model_profile is not None
+            and revolta_profile_enabled
+            and model_profile.QWEN_QSA_POLICY
+        )
+        # API serving of a hybrid generative model, with the Qwen QSA policy.
+        revolta_hybrid_serving = (
+            qwen_qsa_profile
+            and api_server
+            and model_config.is_hybrid
+            and model_config.runner_type == "generate"
+        )
+        # API serving of another admitted model.
+        revolta_profile_serving = (
+            revolta_profile_enabled and not qwen_qsa_profile and api_server
+        )
         self._set_default_chunked_prefill_and_prefix_caching_args(model_config)
         self._set_default_reasoning_config_args()
         sliding_window: int | None = None
@@ -2755,7 +2673,7 @@ class EngineArgs:
             optimization_level=self.optimization_level,
             performance_mode=self.performance_mode,
             revolta_hybrid_serving=revolta_hybrid_serving,
-            revolta_hy4_serving=revolta_hy4_serving,
+            revolta_profile_serving=revolta_profile_serving,
             weight_transfer_config=self.weight_transfer_config,
             shutdown_timeout=self.shutdown_timeout,
             shutdown_reap_timeout=self.shutdown_reap_timeout,

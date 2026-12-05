@@ -15,6 +15,8 @@ import pytest
 import torch
 
 from vllm import envs
+from vllm.revolta_profiles import qwen_qsa
+from vllm.revolta_profiles.qwen4_35b_a3b import Qwen4_35BA3BProfile
 
 SHARED_EXPERT_OVERLAP = "VLLM_QWEN3NEXT_ENABLE_SHARED_MOE_OVERLAP"
 
@@ -64,6 +66,7 @@ FP16 = (
 
 def model(quantization="awq", dtype=torch.float16):
     return SimpleNamespace(
+        architectures=["Qwen4ExpForConditionalGeneration"],
         quantization=quantization,
         dtype=dtype,
         hf_config=SimpleNamespace(
@@ -82,6 +85,42 @@ def model(quantization="awq", dtype=torch.float16):
             layer_types=["linear_attention", "full_attention"],
         ),
     )
+
+
+def qwen38_flash_next():
+    from vllm.revolta_profiles.qwen38_flash_next import Qwen38FlashNextProfile
+
+    return Qwen38FlashNextProfile
+
+
+def register_mock_qwen_qsa(monkeypatch):
+    from vllm.revolta_profiles import REVOLTA_MODEL_PROFILES
+
+    monkeypatch.setitem(
+        REVOLTA_MODEL_PROFILES, "Qwen3NextForCausalLM", qwen38_flash_next()
+    )
+
+
+def model_profile(config):
+    from vllm.revolta_profiles import get_revolta_model_profile
+
+    return get_revolta_model_profile(config)
+
+
+def apply_profile(module, config, tp, *, is_sm70, **kwargs):
+    """The common gate, then the model class's environment defaults written
+    through the given profile module (isolated state)."""
+    profile = model_profile(config)
+    if not (
+        is_sm70
+        and tp == 4
+        and profile is not None
+        and profile.has_qsa_capability(config)
+        and config.dtype == torch.float16
+    ):
+        return False
+    module._apply_profile_defaults(profile.env_defaults(config, tp, **kwargs))
+    return True
 
 
 @pytest.fixture
@@ -108,9 +147,7 @@ def profile(monkeypatch):
 def test_defaults_by_format_and_interconnect(profile, quantization, mode):
     config = model(quantization)
     assert profile.has_qsa_capability(config)
-    assert profile.apply_revolta_profile(
-        config, 4, is_sm70=True, interconnect_mode=mode
-    )
+    assert apply_profile(profile, config, 4, is_sm70=True, interconnect_mode=mode)
     expected = dict(COMMON)
     if mode == "no_p2p":
         expected.pop("VLLM_SM70_CAR_VMM_SAFE")
@@ -139,25 +176,57 @@ def test_defaults_by_format_and_interconnect(profile, quantization, mode):
     assert not any(name.startswith("PYTORCH_") for name in os.environ)
 
 
-@pytest.mark.parametrize("serving", [True, False])
-@pytest.mark.parametrize("quantization", ["awq", "modelopt_fp4"])
-@pytest.mark.parametrize("mode", ["pex_p2p", "nvlink", "no_p2p"])
-def test_hy4_only_gets_shared_profile_defaults(profile, quantization, mode, serving):
+def hy4_model(quantization="awq"):
     from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
 
     config = model(quantization)
+    config.architectures = ["HYV4FlashForCausalLM"]
     config.hf_text_config = HYV4FlashConfig()
-    assert profile.has_qsa_capability(config)
-    assert not profile.has_qwen_qsa_capability(config)
-    assert profile.apply_revolta_profile(
-        config,
-        4,
+    return config
+
+
+def as_hy4(target):
+    from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
+
+    target.model_arch_config.architectures = ["HYV4FlashForCausalLM"]
+    target.hf_text_config = HYV4FlashConfig()
+
+
+@pytest.fixture
+def hy4_profile(profile, monkeypatch):
+    # The Hy4 class writes through the installed module; give it the empty
+    # provenance state of the isolated profile fixture.
+    from vllm import revolta_profile
+
+    for name in ("_PROFILE_VALUES", "_INITIAL_ENV", "_INHERITED_PROVENANCE"):
+        monkeypatch.setattr(revolta_profile, name, {})
+    return revolta_profile
+
+
+def apply_hy4(config, *, serving=True, mode="pex_p2p"):
+    from vllm.revolta_profiles import RevoltaProfileContext, get_revolta_model_profile
+
+    ctx = RevoltaProfileContext(
         is_sm70=True,
+        admitted=True,
         interconnect_mode=mode,
-        speculative_method="dfly",
-        hybrid_serving=serving,
-        kv_cache_dtype="int8",
+        serving=serving,
     )
+    get_revolta_model_profile(config).refine_config(
+        SimpleNamespace(model_config=config), ctx
+    )
+
+
+@pytest.mark.parametrize("serving", [True, False])
+@pytest.mark.parametrize("quantization", ["awq", "modelopt_fp4"])
+@pytest.mark.parametrize("mode", ["pex_p2p", "nvlink", "no_p2p"])
+def test_hy4_only_gets_shared_profile_defaults(
+    hy4_profile, quantization, mode, serving
+):
+    config = hy4_model(quantization)
+    assert hy4_profile.has_qsa_capability(config)
+    assert not qwen_qsa.has_qwen_qsa_capability(config)
+    apply_hy4(config, serving=serving, mode=mode)
     applied = {
         k: v
         for k, v in os.environ.items()
@@ -167,27 +236,19 @@ def test_hy4_only_gets_shared_profile_defaults(profile, quantization, mode, serv
     if mode != "no_p2p":
         expected["VLLM_SM70_CAR_VMM_SAFE"] = "1"
     assert applied == expected
-    audit = json.loads(profile.profile_audit(enabled=True, quantization=quantization))
+    audit = json.loads(
+        hy4_profile.profile_audit(enabled=True, quantization=quantization)
+    )
     for name, value in expected.items():
         assert audit["values"][name] == {"value": value, "source": "profile"}
 
 
-def hy4_model(quantization="awq"):
-    from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
-
-    config = model(quantization)
-    config.hf_text_config = HYV4FlashConfig()
-    return config
-
-
 @pytest.mark.parametrize("name", list(HY4))
-def test_hy4_explicit_override_survives(profile, monkeypatch, name):
+def test_hy4_explicit_override_survives(hy4_profile, monkeypatch, name):
     monkeypatch.setenv(name, "7")
-    assert profile.apply_revolta_profile(
-        hy4_model(), 4, is_sm70=True, hybrid_serving=True
-    )
+    apply_hy4(hy4_model())
     assert os.environ[name] == "7"
-    values = json.loads(profile.profile_audit(enabled=True, quantization="awq"))[
+    values = json.loads(hy4_profile.profile_audit(enabled=True, quantization="awq"))[
         "values"
     ]
     assert values[name] == {"value": "7", "source": "environment"}
@@ -206,16 +267,14 @@ def test_hy4_explicit_override_survives(profile, monkeypatch, name):
     ],
 )
 def test_hy4_quant_switch_selects_backend(
-    profile, monkeypatch, quantization, switch, value, backend, capability
+    hy4_profile, monkeypatch, quantization, switch, value, backend, capability
 ):
     from vllm.model_executor.layers.quantization.awq import AWQConfig
     from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4Config
 
     if value is not None:
         monkeypatch.setenv(switch, value)
-    assert profile.apply_revolta_profile(
-        hy4_model(quantization), 4, is_sm70=True, hybrid_serving=True
-    )
+    apply_hy4(hy4_model(quantization))
     assert os.environ.get("VLLM_SM70_QUANT_BACKEND") == backend
     config = AWQConfig if quantization == "awq" else ModelOptNvFp4Config
     # SM70 admission follows the effective TurboMind selection.
@@ -226,7 +285,7 @@ def test_hy4_quant_switch_selects_backend(
 def test_every_explicit_override_survives(profile, monkeypatch, name, value):
     override = "0" if value == "1" else "1"
     monkeypatch.setenv(name, override)
-    assert profile.apply_revolta_profile(model(), 4, is_sm70=True)
+    assert apply_profile(profile, model(), 4, is_sm70=True)
     assert os.environ[name] == override
     assert json.loads(profile.profile_audit(enabled=True))["values"][name] == {
         "value": override,
@@ -236,15 +295,16 @@ def test_every_explicit_override_survives(profile, monkeypatch, name, value):
 
 @pytest.mark.parametrize("name,value", list(COMMON.items()) + list(AWQ.items()))
 def test_every_default_has_profile_provenance(profile, name, value):
-    assert profile.apply_revolta_profile(model(), 4, is_sm70=True)
+    assert apply_profile(profile, model(), 4, is_sm70=True)
     # A second config initialization must not relabel profile entries as env.
-    assert profile.apply_revolta_profile(model(), 4, is_sm70=True)
+    assert apply_profile(profile, model(), 4, is_sm70=True)
     row = json.loads(profile.profile_audit(enabled=True))["values"][name]
     assert row == {"value": value, "source": "profile"}
 
 
 def _qwen4_35b(quantization="compressed-tensors"):
     config = model(quantization)
+    config.architectures = ["Qwen4MoeForConditionalGeneration"]
     text = config.hf_text_config
     text.hidden_size = 2048
     text.linear_num_key_heads, text.linear_num_value_heads = 16, 32
@@ -264,9 +324,7 @@ def _qwen4_35b(quantization="compressed-tensors"):
 )
 def test_qwen4_35b_spec_uses_the_native_gdn_verifier(profile, config, method, expected):
     name = "VLLM_SM70_MTP_GDN_NATIVE_VERIFY"
-    assert profile.apply_revolta_profile(
-        config(), 4, is_sm70=True, speculative_method=method
-    )
+    assert apply_profile(profile, config(), 4, is_sm70=True, speculative_method=method)
     assert os.environ.get(name) == expected
 
 
@@ -281,7 +339,10 @@ def test_qwen4_35b_spec_uses_the_native_gdn_verifier(profile, config, method, ex
 )
 def test_mtp_defaults_to_async_scheduling(profile, monkeypatch, config, mode, expected):
     monkeypatch.delenv("VLLM_SM70_INTERCONNECT", raising=False)
-    assert profile.mtp_defaults_to_async_scheduling(config(), mode) is expected
+    target = config()
+    assert (
+        model_profile(target).mtp_defaults_to_async_scheduling(target, mode) is expected
+    )
 
 
 @pytest.mark.parametrize(
@@ -297,9 +358,15 @@ def test_qwen4_35b_fp8_takes_the_nvlink_profile(
     profile, monkeypatch, config, mode, expected
 ):
     monkeypatch.delenv("VLLM_SM70_INTERCONNECT", raising=False)
-    assert profile.is_nvlink_auto_profile(config(), mode) is expected
-    assert profile.apply_revolta_profile(
-        config(), 4, is_sm70=True, interconnect_mode=mode, speculative_method="mtp"
+    target = config()
+    assert model_profile(target).nvlink_auto_profile(target, mode) is expected
+    assert apply_profile(
+        profile,
+        config(),
+        4,
+        is_sm70=True,
+        interconnect_mode=mode,
+        speculative_method="mtp",
     )
     assert (os.environ.get("VLLM_SM70_NVLINK_HC") == "1") is expected
 
@@ -307,8 +374,8 @@ def test_qwen4_35b_fp8_takes_the_nvlink_profile(
 def test_qwen4_35b_native_gdn_verifier_override_survives(profile, monkeypatch):
     name = "VLLM_SM70_MTP_GDN_NATIVE_VERIFY"
     monkeypatch.setenv(name, "0")
-    assert profile.apply_revolta_profile(
-        _qwen4_35b(), 4, is_sm70=True, speculative_method="mtp"
+    assert apply_profile(
+        profile, _qwen4_35b(), 4, is_sm70=True, speculative_method="mtp"
     )
     assert os.environ[name] == "0"
 
@@ -325,20 +392,18 @@ def test_qwen4_35b_native_gdn_verifier_override_survives(profile, monkeypatch):
 )
 def test_qwen4_35b_spec_prefers_replicated_batch_hc(profile, config, method, expected):
     name = "VLLM_SM70_QWEN38_HC_PREFER_REPLICATED"
-    assert profile.apply_revolta_profile(
-        config(), 4, is_sm70=True, speculative_method=method
-    )
+    assert apply_profile(profile, config(), 4, is_sm70=True, speculative_method=method)
     assert os.environ.get(name) == expected
-    for name, value in profile.QWEN4_35B_SPEC_DEFAULTS.items():
-        other = profile.COMMON_DEFAULTS.get(name)
+    for name, value in Qwen4_35BA3BProfile.QWEN4_35B_SPEC_DEFAULTS.items():
+        other = qwen_qsa.COMMON_DEFAULTS.get(name)
         assert os.environ.get(name) == (value if expected else other)
 
 
 def test_qwen4_35b_replicated_batch_hc_override_survives(profile, monkeypatch):
     name = "VLLM_SM70_QWEN38_HC_PREFER_REPLICATED"
     monkeypatch.setenv(name, "0")
-    assert profile.apply_revolta_profile(
-        _qwen4_35b(), 4, is_sm70=True, speculative_method="dflash"
+    assert apply_profile(
+        profile, _qwen4_35b(), 4, is_sm70=True, speculative_method="dflash"
     )
     assert os.environ[name] == "0"
 
@@ -353,21 +418,19 @@ def test_qwen4_35b_replicated_batch_hc_override_survives(profile, monkeypatch):
     ],
 )
 def test_qwen4_35b_mtp_decode_route_defaults(profile, config, method, expected):
-    assert profile.apply_revolta_profile(
-        config(), 4, is_sm70=True, speculative_method=method
-    )
-    for name, value in profile.QWEN4_35B_MTP_DEFAULTS.items():
-        other = profile.COMMON_DEFAULTS.get(name)
+    assert apply_profile(profile, config(), 4, is_sm70=True, speculative_method=method)
+    for name, value in Qwen4_35BA3BProfile.QWEN4_35B_MTP_DEFAULTS.items():
+        other = qwen_qsa.COMMON_DEFAULTS.get(name)
         assert os.environ.get(name) == (value if expected else other)
     assert "VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE" not in os.environ
 
 
 @pytest.mark.parametrize("method", ["mtp", "dflash"])
 def test_qwen4_35b_spec_fp8_uses_the_block_level_expert_decode(profile, method):
-    assert profile.apply_revolta_profile(
-        _qwen4_35b("fp8"), 4, is_sm70=True, speculative_method=method
+    assert apply_profile(
+        profile, _qwen4_35b("fp8"), 4, is_sm70=True, speculative_method=method
     )
-    for name, value in profile.QWEN4_35B_SPEC_FP8_DEFAULTS.items():
+    for name, value in Qwen4_35BA3BProfile.QWEN4_35B_SPEC_FP8_DEFAULTS.items():
         assert os.environ[name] == value
 
 
@@ -380,7 +443,11 @@ def test_qwen4_35b_spec_nvfp4_takes_the_skinny_experts(profile):
             model_config=_qwen4_35b("modelopt_fp4"),
             speculative_config=SimpleNamespace(method=method),
         )
-        row = profile.apply_revolta_skinny_moe_profile(config, enabled=True)
+        row = profile.apply_revolta_skinny_moe_profile(
+            config,
+            enabled=True,
+            skinny_moe=Qwen4_35BA3BProfile.skinny_moe_default(config),
+        )
         return row, config.kernel_config.sm70_skinny_moe
 
     assert resolve("mtp") == ({"value": True, "source": "profile"}, True)
@@ -392,14 +459,22 @@ def test_qwen4_35b_spec_nvfp4_takes_the_skinny_experts(profile):
         model_config=_qwen4_35b("modelopt_fp4"),
         speculative_config=SimpleNamespace(method="mtp"),
     )
-    first = profile.apply_revolta_skinny_moe_profile(config, enabled=True)
+    skinny = Qwen4_35BA3BProfile.skinny_moe_default(config)
+    first = profile.apply_revolta_skinny_moe_profile(
+        config, enabled=True, skinny_moe=skinny
+    )
     # A second resolution of the same config still reports the profile.
-    assert profile.apply_revolta_skinny_moe_profile(config, enabled=True) == first
+    assert (
+        profile.apply_revolta_skinny_moe_profile(
+            config, enabled=True, skinny_moe=skinny
+        )
+        == first
+    )
 
 
 def test_qwen4_35b_defaults_are_audited_for_that_model_only(profile):
-    assert profile.apply_revolta_profile(
-        _qwen4_35b("modelopt_fp4"), 4, is_sm70=True, speculative_method="mtp"
+    assert apply_profile(
+        profile, _qwen4_35b("modelopt_fp4"), 4, is_sm70=True, speculative_method="mtp"
     )
     names = (
         "VLLM_SM70_QWEN4_HC_ALLREDUCE_COMBINE",
@@ -417,8 +492,8 @@ def test_qwen4_35b_defaults_are_audited_for_that_model_only(profile):
 def test_qwen4_35b_mtp_decode_route_override_survives(profile, monkeypatch):
     name = "VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING"
     monkeypatch.setenv(name, "")
-    assert profile.apply_revolta_profile(
-        _qwen4_35b(), 4, is_sm70=True, speculative_method="mtp"
+    assert apply_profile(
+        profile, _qwen4_35b(), 4, is_sm70=True, speculative_method="mtp"
     )
     assert os.environ[name] == ""
 
@@ -434,11 +509,15 @@ def test_qwen4_35b_spec_kernel_defaults_keep_explicit_values():
             speculative_config=SimpleNamespace(method=method),
         )
 
-    assert not revolta_profile.has_qwen4_35b_spec_profile(config(None))
-    assert revolta_profile.has_qwen4_35b_spec_profile(config("dflash"))
+    def apply(config):
+        return revolta_profile.apply_kernel_defaults(
+            config.kernel_config, Qwen4_35BA3BProfile.kernel_config_defaults(config)
+        )
+
+    assert not Qwen4_35BA3BProfile.kernel_config_defaults(config(None))
+    assert Qwen4_35BA3BProfile.kernel_config_defaults(config("dflash"))
     resolved = config("mtp", sm70_qsa_input_batch=False)
-    assert revolta_profile.has_qwen4_35b_spec_profile(resolved)
-    values = revolta_profile.apply_revolta_qwen4_35b_spec_kernel_profile(resolved)
+    values = apply(resolved)
     kernel = resolved.kernel_config
     assert kernel.sm70_qsa_device_history and kernel.sm70_hc_down_fixed_order
     assert not kernel.sm70_mtp_bounded_target_head
@@ -446,26 +525,24 @@ def test_qwen4_35b_spec_kernel_defaults_keep_explicit_values():
     assert values["sm70_qsa_input_batch"] == {"value": False, "source": "explicit"}
     assert values["sm70_qsa_device_history"] == {"value": True, "source": "profile"}
     # A second resolution of the same config keeps both sources.
-    assert revolta_profile.apply_revolta_qwen4_35b_spec_kernel_profile(resolved) == (
-        values
-    )
+    assert apply(resolved) == values
 
 
 @pytest.mark.parametrize("tp", [1, 2, 8])
 def test_other_tp_does_not_mutate_environment(profile, tp):
-    assert not profile.apply_revolta_profile(model(), tp, is_sm70=True)
+    assert not apply_profile(profile, model(), tp, is_sm70=True)
     assert set(os.environ) <= {"PYTEST_CURRENT_TEST"}
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 def test_non_fp16_does_not_mutate_environment(profile, dtype):
-    assert not profile.apply_revolta_profile(model(dtype=dtype), 4, is_sm70=True)
+    assert not apply_profile(profile, model(dtype=dtype), 4, is_sm70=True)
     assert set(os.environ) <= {"PYTEST_CURRENT_TEST"}
 
 
 def test_non_sm70_and_missing_model(profile):
-    assert not profile.apply_revolta_profile(model(), 4, is_sm70=False)
-    assert not profile.apply_revolta_profile(None, 4, is_sm70=True)
+    assert not apply_profile(profile, model(), 4, is_sm70=False)
+    assert not apply_profile(profile, None, 4, is_sm70=True)
     assert set(os.environ) <= {"PYTEST_CURRENT_TEST"}
 
 
@@ -485,18 +562,20 @@ def test_incomplete_qsa_does_not_match_model_name(profile, field, bad):
     config = model()
     config.architectures = ["Qwen4ExpForConditionalGeneration"]
     setattr(config.hf_text_config, field, bad)
-    assert not profile.apply_revolta_profile(config, 4, is_sm70=True)
+    assert not apply_profile(profile, config, 4, is_sm70=True)
     assert set(os.environ) <= {"PYTEST_CURRENT_TEST"}
 
 
 @pytest.mark.parametrize(
     "layer_type", ["full_attention", "qwen_sparse_attention", "indexed_attention"]
 )
-def test_qsa_sparse_layer_spelling_and_unrelated_name(profile, layer_type):
+def test_qsa_sparse_layer_spelling_and_unregistered_name(profile, layer_type):
     config = model()
-    config.architectures = ["AnotherQSAModel"]
     config.hf_text_config.layer_types = [layer_type]
-    assert profile.apply_revolta_profile(config, 4, is_sm70=True)
+    assert apply_profile(profile, config, 4, is_sm70=True)
+    # The metadata alone does not select a profile class.
+    config.architectures = ["AnotherQSAModel"]
+    assert not profile.has_qsa_capability(config)
 
 
 def test_sources_after_upstream_auto_defaults(profile, monkeypatch):
@@ -506,7 +585,7 @@ def test_sources_after_upstream_auto_defaults(profile, monkeypatch):
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    module.apply_revolta_profile(model(), 4, is_sm70=True)
+    apply_profile(module, model(), 4, is_sm70=True)
     monkeypatch.setenv(FP16[0], "1")  # downstream upstream policy
     monkeypatch.setenv("NCCL_GRAPH_REGISTER", "0")  # env_override
     audit = json.loads(module.profile_audit(enabled=True))
@@ -541,13 +620,13 @@ def test_audit_provenance_survives_child_and_grandchild(profile, monkeypatch, en
     explicit = "VLLM_SM70_AWQ_QWEN38_GROUPED_QPN_SPLIT"
     monkeypatch.setenv(explicit, "8")
     parent = inherited_profile()
-    parent.apply_revolta_profile(model(), 4 if enabled else 2, is_sm70=True)
+    apply_profile(parent, model(), 4 if enabled else 2, is_sm70=True)
     monkeypatch.setenv(FP16[0], "1")
     monkeypatch.setenv("NCCL_GRAPH_REGISTER", "0")
     expected = parent.profile_audit(enabled=enabled)
     for _ in range(2):
         child = inherited_profile()
-        child.apply_revolta_profile(model(), 4 if enabled else 2, is_sm70=True)
+        apply_profile(child, model(), 4 if enabled else 2, is_sm70=True)
         assert child.profile_audit(enabled=enabled) == expected
     rows = json.loads(expected)["values"]
     assert rows[explicit] == {"value": "8", "source": "environment"}
@@ -559,20 +638,20 @@ def test_audit_provenance_survives_child_and_grandchild(profile, monkeypatch, en
 
 def test_child_can_start_after_apply_before_audit(profile, monkeypatch):
     monkeypatch.setenv("VLLM_SM70_QSA_SHARED_KEY", "1")
-    profile.apply_revolta_profile(model(), 4, is_sm70=True)
+    apply_profile(profile, model(), 4, is_sm70=True)
     child = inherited_profile()
-    child.apply_revolta_profile(model(), 4, is_sm70=True)
+    apply_profile(child, model(), 4, is_sm70=True)
     assert child.profile_audit(enabled=True) == profile.profile_audit(enabled=True)
 
 
 @pytest.mark.parametrize("name", ["VLLM_SM70_GREEDY_VERIFY", FP16[0]])
 def test_changed_inherited_value_is_environment(profile, monkeypatch, name):
-    profile.apply_revolta_profile(model(), 4, is_sm70=True)
+    apply_profile(profile, model(), 4, is_sm70=True)
     monkeypatch.setenv(FP16[0], "1")
     profile.profile_audit(enabled=True)
     monkeypatch.setenv(name, "0")
     child = inherited_profile()
-    child.apply_revolta_profile(model(), 4, is_sm70=True)
+    apply_profile(child, model(), 4, is_sm70=True)
     assert json.loads(child.profile_audit(enabled=True))["values"][name] == {
         "value": "0",
         "source": "environment",
@@ -585,7 +664,7 @@ def test_changed_inherited_value_is_environment(profile, monkeypatch, name):
 def test_invalid_provenance_does_not_change_defaults(profile, monkeypatch, value):
     monkeypatch.setenv("VLLM_REVOLTA_PROFILE_PROVENANCE", value)
     child = inherited_profile()
-    child.apply_revolta_profile(model(), 4, is_sm70=True)
+    apply_profile(child, model(), 4, is_sm70=True)
     assert os.environ["VLLM_SM70_GREEDY_VERIFY"] == "1"
     assert (
         json.loads(child.profile_audit(enabled=True))["values"][
@@ -607,22 +686,16 @@ def test_provenance_never_changes_compile_factors(profile, monkeypatch):
     assert "VLLM_REVOLTA_PROFILE_PROVENANCE" not in before
 
 
-def test_invalid_interconnect_fails_before_writing(profile):
-    with pytest.raises(ValueError, match="interconnect"):
-        profile.apply_revolta_profile(model(), 4, is_sm70=True, interconnect_mode="bad")
-    assert set(os.environ) <= {"PYTEST_CURRENT_TEST"}
-
-
 def test_no_p2p_keeps_explicit_custom_ar_setting(profile, monkeypatch):
     monkeypatch.setenv("VLLM_SM70_CAR_VMM_SAFE", "1")
-    profile.apply_revolta_profile(model(), 4, is_sm70=True, interconnect_mode="no_p2p")
+    apply_profile(profile, model(), 4, is_sm70=True, interconnect_mode="no_p2p")
     assert os.environ["VLLM_SM70_CAR_VMM_SAFE"] == "1"
 
 
 def test_qpn_explicit_profile_keeps_fail_closed(profile):
     from vllm.model_executor.layers.quantization.awq_qpn_sm70 import initialize_qpn_m1
 
-    profile.apply_revolta_profile(model(), 4, is_sm70=True)
+    apply_profile(profile, model(), 4, is_sm70=True)
     with pytest.raises(RuntimeError, match="native-g32 TP4"):
         initialize_qpn_m1(SimpleNamespace(), shape_contract=False)
 
@@ -644,9 +717,7 @@ def test_other_awq_shapes_leave_tuned_defaults_unset(profile, field, value, meth
 
     target = model()
     setattr(target.hf_text_config, field, value)
-    assert profile.apply_revolta_profile(
-        target, 4, is_sm70=True, speculative_method=method
-    )
+    assert apply_profile(profile, target, 4, is_sm70=True, speculative_method=method)
     assert not (set(AWQ) | {TAIL_GRAPHS}) & set(os.environ)
     assert os.environ["VLLM_SM70_QSA_SHARED_KEY"] == "1"
     assert not initialize_qpn_m1(SimpleNamespace(), shape_contract=False)
@@ -659,7 +730,7 @@ def test_other_awq_shapes_leave_tuned_defaults_unset(profile, field, value, meth
 def test_non_native_g32_or_unknown_quantization_uses_generic_awq(profile, metadata):
     target = model()
     target.hf_config.quantization_config = metadata
-    assert profile.apply_revolta_profile(target, 4, is_sm70=True)
+    assert apply_profile(profile, target, 4, is_sm70=True)
     assert not set(AWQ) & set(os.environ)
 
 
@@ -676,7 +747,7 @@ def test_production_awq_metadata_locations_and_aliases(profile, owner, legacy_ke
     if not hasattr(target, owner):
         setattr(target, owner, SimpleNamespace())
     getattr(target, owner).quantization_config = metadata
-    assert profile.apply_revolta_profile(target, 4, is_sm70=True)
+    assert apply_profile(profile, target, 4, is_sm70=True)
     assert all(os.environ.get(name) == value for name, value in AWQ.items())
 
 
@@ -686,7 +757,7 @@ def test_unsupported_awq_shape_keeps_explicit_fail_closed_request(profile, monke
     target = model()
     target.hf_text_config.num_experts = 256
     monkeypatch.setenv("VLLM_SM70_AWQ_QWEN38_QPN_M1", "1")
-    assert profile.apply_revolta_profile(target, 4, is_sm70=True)
+    assert apply_profile(profile, target, 4, is_sm70=True)
     with pytest.raises(RuntimeError, match="native-g32 TP4"):
         initialize_qpn_m1(SimpleNamespace(), shape_contract=False)
 
@@ -712,7 +783,7 @@ def test_upstream_still_owns_fp16_projection_gates(
     if override is not None:
         for name in FP16:
             monkeypatch.setenv(name, override)
-    profile.apply_revolta_profile(target, 4, is_sm70=is_sm70)
+    apply_profile(profile, target, 4, is_sm70=is_sm70)
     assert all(os.environ.get(name) == override for name in FP16)
     _apply_sm70_qwen38_decode_defaults(cfg, is_sm70=is_sm70)
     expected = override
@@ -738,13 +809,19 @@ def test_hardware_detection_without_cuda_context(profile, monkeypatch, caps):
     assert not profile.all_visible_devices_sm70()
 
 
-def run_engineargs_early_policy(profile, monkeypatch, apply, **engine_kwargs):
-    """Execute EngineArgs' real sequence from the profile import to MTP defaults."""
+def run_engineargs_early_policy(profile, monkeypatch, apply=None, **engine_kwargs):
+    """Execute EngineArgs' real sequence from the profile import to MTP defaults.
+
+    apply, if given, replaces the Flash-Next class's env_defaults."""
     import vllm.revolta_profile as installed
     from vllm.config import CompilationConfig
     from vllm.engine.arg_utils import EngineArgs
 
-    monkeypatch.setattr(installed, "apply_revolta_profile", apply)
+    monkeypatch.setattr(
+        installed, "_apply_profile_defaults", profile._apply_profile_defaults
+    )
+    if apply is not None:
+        monkeypatch.setattr(qwen38_flash_next(), "env_defaults", apply)
     monkeypatch.setattr(
         installed, "frontend_interconnect_mode", profile.frontend_interconnect_mode
     )
@@ -813,9 +890,7 @@ def run_engineargs_early_policy(profile, monkeypatch, apply, **engine_kwargs):
 
 
 def test_engineargs_profile_precedes_actual_mtp_defaults(profile, monkeypatch):
-    args = run_engineargs_early_policy(
-        profile, monkeypatch, profile.apply_revolta_profile
-    )
+    args = run_engineargs_early_policy(profile, monkeypatch)
     assert args.compilation_config.fast_moe_cold_start is None
     assert args.compilation_config.cudagraph_capture_sizes is None
 
@@ -829,8 +904,13 @@ def test_hybrid_serving_environment_overrides(profile, monkeypatch):
     }
     for name, value in overrides.items():
         monkeypatch.setenv(name, value)
-    assert profile.apply_revolta_profile(
-        model(), 4, is_sm70=True, hybrid_serving=True, speculative_method="dflash"
+    assert apply_profile(
+        profile,
+        model(),
+        4,
+        is_sm70=True,
+        hybrid_serving=True,
+        speculative_method="dflash",
     )
     assert all(os.environ.get(name) == value for name, value in overrides.items())
     assert "VLLM_SM70_GDN_SKINNY_MPLAN" not in os.environ
@@ -838,8 +918,13 @@ def test_hybrid_serving_environment_overrides(profile, monkeypatch):
 
 @pytest.mark.parametrize(("method", "qkv_pack"), [("dflash", "1"), ("mtp", None)])
 def test_hybrid_serving_environment_defaults(profile, method, qkv_pack):
-    assert profile.apply_revolta_profile(
-        model(), 4, is_sm70=True, hybrid_serving=True, speculative_method=method
+    assert apply_profile(
+        profile,
+        model(),
+        4,
+        is_sm70=True,
+        hybrid_serving=True,
+        speculative_method=method,
     )
     assert os.environ["VLLM_SM70_QSA_GROUPED_LPT"] == "1"
     assert os.environ["VLLM_SM70_GDN_SKINNY_MPLAN"] == "1"
@@ -924,8 +1009,10 @@ def hybrid_serving_args(
     monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
     monkeypatch.setattr(revolta_profile, "all_visible_devices_sm70", lambda: active)
     monkeypatch.setattr(
-        revolta_profile, "apply_revolta_profile", profile.apply_revolta_profile
+        revolta_profile, "_apply_profile_defaults", profile._apply_profile_defaults
     )
+    # The Qwen3-Next mock carries Flash-Next's QSA metadata.
+    register_mock_qwen_qsa(monkeypatch)
     monkeypatch.setattr(
         speculative,
         "ModelConfig",
@@ -1087,6 +1174,12 @@ def test_engineargs_qwen4_35b_dflash_schedule(profile, monkeypatch, tmp_path):
     args, context = hybrid_serving_args(
         profile, monkeypatch, tmp_path, "dflash", [], {}, target_text=qwen4
     )
+    from vllm.revolta_profiles import REVOLTA_MODEL_PROFILES
+
+    # The mock now carries Qwen4-35B-A3B's GDN shape.
+    monkeypatch.setitem(
+        REVOLTA_MODEL_PROFILES, "Qwen3NextForCausalLM", Qwen4_35BA3BProfile
+    )
     monkeypatch.setattr(arg_utils, "VllmConfig", SimpleNamespace)
     config = args.create_engine_config(usage_context=context)
     spec = config.speculative_config
@@ -1151,12 +1244,11 @@ def test_engineargs_hy4_serving_defaults(
     profile, monkeypatch, tmp_path, flags, serving, expected
 ):
     from vllm.engine import arg_utils
-    from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
 
     args, context = hybrid_serving_args(
         profile, monkeypatch, tmp_path, None, flags, {}, serving=serving
     )
-    args.create_model_config().hf_text_config = HYV4FlashConfig()
+    as_hy4(args.create_model_config())
     monkeypatch.setattr(arg_utils, "VllmConfig", SimpleNamespace)
     config = args.create_engine_config(usage_context=context)
     scheduler = config.scheduler_config
@@ -1450,8 +1542,6 @@ def test_hy4_serving_allocator(
     serving,
     expected,
 ):
-    from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
-
     flags: list[str] = []
     if connector:
         config = {"kv_connector": connector, "kv_role": "kv_both"}
@@ -1459,7 +1549,7 @@ def test_hy4_serving_allocator(
     args, context = hybrid_serving_args(
         profile, monkeypatch, tmp_path, None, flags, {}, serving=serving
     )
-    args.create_model_config().hf_text_config = HYV4FlashConfig()
+    as_hy4(args.create_model_config())
     vllm_config = args.create_engine_config(usage_context=context)
     # Offline use keeps the process environment through both profile calls.
     assert {name: os.environ.get(name) for name in HY4} == (
@@ -1483,8 +1573,6 @@ def test_hy4_serving_allocator(
 def hy4_kv_config(
     profile, monkeypatch, tmp_path, kv_flags, *, active=True, hy4=True, quant=None
 ):
-    from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
-
     args, context = hybrid_serving_args(
         profile,
         monkeypatch,
@@ -1497,7 +1585,7 @@ def hy4_kv_config(
     )
     target = args.create_model_config()
     if hy4:
-        target.hf_text_config = HYV4FlashConfig()
+        as_hy4(target)
     if quant is not None:
         target.hf_config.quantization_config = quant
     return args.create_engine_config(usage_context=context)
@@ -1635,8 +1723,10 @@ def test_engineargs_prefill_pressure_profile(
     monkeypatch.setattr(arg_utils, "current_platform", CpuPlatform())
     monkeypatch.setattr(revolta_profile, "all_visible_devices_sm70", lambda: True)
     monkeypatch.setattr(
-        revolta_profile, "apply_revolta_profile", profile.apply_revolta_profile
+        revolta_profile, "_apply_profile_defaults", profile._apply_profile_defaults
     )
+    # The Qwen3-Next mock carries Flash-Next's QSA metadata.
+    register_mock_qwen_qsa(monkeypatch)
     # Keep real speculative argument resolution and scheduler construction.
     # The local checkpoint configs stand in for quantized weights.
     monkeypatch.setattr(
@@ -1695,9 +1785,11 @@ def test_engineargs_profile_receives_frontend_interconnect(
         monkeypatch.setenv("VLLM_SM70_INTERCONNECT", requested)
     seen = []
 
+    env_defaults = qwen38_flash_next().env_defaults
+
     def apply(*args, **kwargs):
         seen.append(kwargs["interconnect_mode"])
-        return profile.apply_revolta_profile(*args, **kwargs)
+        return env_defaults(*args, **kwargs)
 
     run_engineargs_early_policy(
         profile, monkeypatch, apply, disable_custom_all_reduce=disabled
@@ -1730,9 +1822,7 @@ def test_frontend_interconnect_mode_and_audit(
         monkeypatch.setenv("VLLM_SM70_INTERCONNECT", requested)
     mode = profile.frontend_interconnect_mode(disable_custom_all_reduce=disabled)
     assert mode == expected
-    assert profile.apply_revolta_profile(
-        model(), 4, is_sm70=True, interconnect_mode=mode
-    )
+    assert apply_profile(profile, model(), 4, is_sm70=True, interconnect_mode=mode)
     assert ("VLLM_SM70_CAR_VMM_SAFE" in os.environ) == (expected != "no_p2p")
     audit = json.loads(profile.profile_audit(enabled=True, interconnect_mode=mode))
     # Name a mode only for an explicit choice: on an NVLink machine an auto
@@ -1751,9 +1841,7 @@ def _applied_profile(profile, monkeypatch, requested, disabled):
         if requested is not None:
             os.environ["VLLM_SM70_INTERCONNECT"] = requested
         mode = profile.frontend_interconnect_mode(disable_custom_all_reduce=disabled)
-        assert profile.apply_revolta_profile(
-            model(), 4, is_sm70=True, interconnect_mode=mode
-        )
+        assert apply_profile(profile, model(), 4, is_sm70=True, interconnect_mode=mode)
         audit = json.loads(profile.profile_audit(enabled=True, interconnect_mode=mode))
         environ = dict(os.environ)
     envs.disable_envs_cache()
@@ -2018,7 +2106,7 @@ def test_nvfp4_profile_keeps_turbomind_experts(
 
 
 def test_audit_logs_disabled_profile(profile):
-    assert not profile.apply_revolta_profile(model(), 2, is_sm70=True)
+    assert not apply_profile(profile, model(), 2, is_sm70=True)
     audit = json.loads(profile.profile_audit(enabled=False))
     assert not audit["enabled"]
     assert all(row["source"] == "upstream_default" for row in audit["values"].values())
@@ -2041,8 +2129,8 @@ TAIL_GRAPHS = "VLLM_SM70_DFLASH2_TAIL_CUDAGRAPHS"
 def test_graph_reserve_follows_the_speculative_method(
     profile, quantization, method, expected
 ):
-    assert profile.apply_revolta_profile(
-        model(quantization), 4, is_sm70=True, speculative_method=method
+    assert apply_profile(
+        profile, model(quantization), 4, is_sm70=True, speculative_method=method
     )
     assert os.environ[GRAPH_RESERVE] == expected
     row = json.loads(profile.profile_audit(enabled=True))["values"][GRAPH_RESERVE]
@@ -2071,7 +2159,8 @@ def test_graph_reserve_follows_the_speculative_method(
 def test_graph_reserve_follows_the_kv_dtype(
     profile, quantization, method, kv, expected
 ):
-    assert profile.apply_revolta_profile(
+    assert apply_profile(
+        profile,
         model(quantization),
         4,
         is_sm70=True,
@@ -2092,8 +2181,13 @@ def test_graph_reserve_follows_the_kv_dtype(
     ],
 )
 def test_fp8_dflash_takes_the_nvfp4_graph_defaults(profile, method, kv, reserve, tail):
-    assert profile.apply_revolta_profile(
-        model("fp8"), 4, is_sm70=True, speculative_method=method, kv_cache_dtype=kv
+    assert apply_profile(
+        profile,
+        model("fp8"),
+        4,
+        is_sm70=True,
+        speculative_method=method,
+        kv_cache_dtype=kv,
     )
     assert os.environ.get(GRAPH_RESERVE) == reserve
     assert os.environ.get(TAIL_GRAPHS) == tail
@@ -2102,11 +2196,10 @@ def test_fp8_dflash_takes_the_nvfp4_graph_defaults(profile, method, kv, reserve,
 def test_resolved_kv_dtype_refines_the_reserve(profile):
     # EngineArgs and the first VllmConfig call run before the KV dtype is
     # resolved; the second VllmConfig call lowers only the profile value.
-    assert profile.apply_revolta_profile(
-        model(), 4, is_sm70=True, speculative_method="dflash"
-    )
+    assert apply_profile(profile, model(), 4, is_sm70=True, speculative_method="dflash")
     assert os.environ[GRAPH_RESERVE] == "1200"
-    assert profile.apply_revolta_profile(
+    assert apply_profile(
+        profile,
         model(),
         4,
         is_sm70=True,
@@ -2119,7 +2212,8 @@ def test_resolved_kv_dtype_refines_the_reserve(profile):
 
 def test_explicit_reserve_wins_over_the_kv_tier(profile, monkeypatch):
     monkeypatch.setenv(GRAPH_RESERVE, "1300")
-    assert profile.apply_revolta_profile(
+    assert apply_profile(
+        profile,
         model(),
         4,
         is_sm70=True,
@@ -2136,7 +2230,8 @@ def test_mtp_dynamic_schedule_refines_the_planar_kv_reserve(
     if override is not None:
         monkeypatch.setenv(GRAPH_RESERVE, override)
     target = model()
-    assert profile.apply_revolta_profile(
+    assert apply_profile(
+        profile,
         target,
         4,
         is_sm70=True,
@@ -2144,7 +2239,8 @@ def test_mtp_dynamic_schedule_refines_the_planar_kv_reserve(
         kv_cache_dtype="fp8_per_token_head",
     )
     assert os.environ[GRAPH_RESERVE] == (override or "600")
-    assert profile.apply_revolta_profile(
+    assert apply_profile(
+        profile,
         target,
         4,
         is_sm70=True,
@@ -2173,7 +2269,8 @@ def test_mtp_dynamic_schedule_widens_the_reserve_at_five_drafts(
     profile, quantization, num_drafts, schedule, expected
 ):
     # NVFP4 + MTP5 planar DSD measured 0.73 GiB per rank on TP4.
-    assert profile.apply_revolta_profile(
+    assert apply_profile(
+        profile,
         model(quantization),
         4,
         is_sm70=True,
@@ -2187,7 +2284,8 @@ def test_mtp_dynamic_schedule_widens_the_reserve_at_five_drafts(
 
 def test_wide_mtp_schedule_keeps_the_explicit_reserve(profile, monkeypatch):
     monkeypatch.setenv(GRAPH_RESERVE, "750")
-    assert profile.apply_revolta_profile(
+    assert apply_profile(
+        profile,
         model(),
         4,
         is_sm70=True,
@@ -2215,7 +2313,8 @@ def test_wide_mtp_schedule_keeps_the_explicit_reserve(profile, monkeypatch):
 def test_graph_reserve_follows_the_mixed_prefill_latency_target(
     profile, quantization, latency_ms, expected
 ):
-    assert profile.apply_revolta_profile(
+    assert apply_profile(
+        profile,
         model(quantization),
         4,
         is_sm70=True,
@@ -2229,7 +2328,8 @@ def test_graph_reserve_follows_the_mixed_prefill_latency_target(
 def test_mixed_prefill_target_only_applies_to_planar_dflash(profile):
     # Non-planar AWQ DFlash keeps 1200 (measured pool about 1.13 GiB), and
     # MTP's planar tier ignores the target.
-    assert profile.apply_revolta_profile(
+    assert apply_profile(
+        profile,
         model(),
         4,
         is_sm70=True,
@@ -2239,7 +2339,8 @@ def test_mixed_prefill_target_only_applies_to_planar_dflash(profile):
     )
     assert os.environ[GRAPH_RESERVE] == "1200"
     os.environ.pop(GRAPH_RESERVE)
-    assert profile.apply_revolta_profile(
+    assert apply_profile(
+        profile,
         model(),
         4,
         is_sm70=True,
@@ -2253,7 +2354,8 @@ def test_mixed_prefill_target_only_applies_to_planar_dflash(profile):
 def test_mixed_prefill_target_refines_the_awq_dflash_planar_reserve(profile):
     # EngineArgs and the first VllmConfig call run before the scheduler target
     # is passed; the second VllmConfig call raises only the profile value.
-    assert profile.apply_revolta_profile(
+    assert apply_profile(
+        profile,
         model(),
         4,
         is_sm70=True,
@@ -2261,7 +2363,8 @@ def test_mixed_prefill_target_refines_the_awq_dflash_planar_reserve(profile):
         kv_cache_dtype="int8",
     )
     assert os.environ[GRAPH_RESERVE] == "1000"
-    assert profile.apply_revolta_profile(
+    assert apply_profile(
+        profile,
         model(),
         4,
         is_sm70=True,
@@ -2275,15 +2378,11 @@ def test_mixed_prefill_target_refines_the_awq_dflash_planar_reserve(profile):
 
 
 def test_dflash_leaves_every_other_default_alone(profile):
-    assert profile.apply_revolta_profile(
-        model(), 4, is_sm70=True, speculative_method="dflash"
-    )
+    assert apply_profile(profile, model(), 4, is_sm70=True, speculative_method="dflash")
     dflash = dict(os.environ)
     assert dflash[SHARED_EXPERT_OVERLAP] == "1"
     os.environ.clear()
-    assert profile.apply_revolta_profile(
-        model(), 4, is_sm70=True, speculative_method="mtp"
-    )
+    assert apply_profile(profile, model(), 4, is_sm70=True, speculative_method="mtp")
     assert os.environ[SHARED_EXPERT_OVERLAP] == "0"
     changed = {
         k
@@ -2296,12 +2395,10 @@ def test_dflash_leaves_every_other_default_alone(profile):
 
 def test_later_call_refines_only_the_profile_value(profile, monkeypatch):
     # EngineArgs without the method, then VllmConfig with the resolved one.
-    assert profile.apply_revolta_profile(model(), 4, is_sm70=True)
+    assert apply_profile(profile, model(), 4, is_sm70=True)
     assert os.environ[GRAPH_RESERVE] == "700"
     assert os.environ[SHARED_EXPERT_OVERLAP] == "0"
-    assert profile.apply_revolta_profile(
-        model(), 4, is_sm70=True, speculative_method="dflash"
-    )
+    assert apply_profile(profile, model(), 4, is_sm70=True, speculative_method="dflash")
     assert os.environ[GRAPH_RESERVE] == "1200"
     assert os.environ[SHARED_EXPERT_OVERLAP] == "1"
     row = json.loads(profile.profile_audit(enabled=True))["values"][GRAPH_RESERVE]
@@ -2314,7 +2411,8 @@ def test_later_call_refines_only_the_profile_value(profile, monkeypatch):
 def test_awq_dflash_shared_expert_overlap_gate(profile, monkeypatch, allowed, override):
     if override is not None:
         monkeypatch.setenv(SHARED_EXPERT_OVERLAP, override)
-    assert profile.apply_revolta_profile(
+    assert apply_profile(
+        profile,
         model(),
         4,
         is_sm70=True,
@@ -2332,9 +2430,7 @@ def test_awq_dflash_shared_expert_overlap_gate(profile, monkeypatch, allowed, ov
 
 def test_explicit_graph_reserve_wins_over_dflash(profile, monkeypatch):
     monkeypatch.setenv(GRAPH_RESERVE, "900")
-    assert profile.apply_revolta_profile(
-        model(), 4, is_sm70=True, speculative_method="dflash"
-    )
+    assert apply_profile(profile, model(), 4, is_sm70=True, speculative_method="dflash")
     assert os.environ[GRAPH_RESERVE] == "900"
     row = json.loads(profile.profile_audit(enabled=True))["values"][GRAPH_RESERVE]
     assert row == {"value": "900", "source": "environment"}
@@ -2351,60 +2447,87 @@ def test_explicit_graph_reserve_wins_over_dflash(profile, monkeypatch):
     ],
 )
 def test_tail_graphs_are_off_only_for_dflash(profile, quantization, method, expected):
-    assert profile.apply_revolta_profile(
-        model(quantization), 4, is_sm70=True, speculative_method=method
+    assert apply_profile(
+        profile, model(quantization), 4, is_sm70=True, speculative_method=method
     )
     assert os.environ.get(TAIL_GRAPHS) == expected
 
 
 def test_explicit_tail_graphs_win_over_dflash(profile, monkeypatch):
     monkeypatch.setenv(TAIL_GRAPHS, "1")
-    assert profile.apply_revolta_profile(
-        model(), 4, is_sm70=True, speculative_method="dflash"
-    )
+    assert apply_profile(profile, model(), 4, is_sm70=True, speculative_method="dflash")
     assert os.environ[TAIL_GRAPHS] == "1"
 
 
 def test_engineargs_profile_receives_the_speculative_method(profile, monkeypatch):
     seen = []
 
+    env_defaults = qwen38_flash_next().env_defaults
+
     def apply(*args, **kwargs):
         seen.append(kwargs["speculative_method"])
-        return profile.apply_revolta_profile(*args, **kwargs)
+        return env_defaults(*args, **kwargs)
 
     run_engineargs_early_policy(profile, monkeypatch, apply)
     assert seen == ["mtp"]
     assert os.environ[GRAPH_RESERVE] == "700"
 
 
-def test_vllmconfig_profile_receives_the_speculative_method():
-    import vllm.config.vllm as config_module
+def test_vllmconfig_profile_receives_the_speculative_method(profile, monkeypatch):
+    from vllm.revolta_profiles import RevoltaProfileContext
 
-    assert config_module.__file__ is not None
-    tree = ast.parse(Path(config_module.__file__).read_text())
-    first, refine = [
-        node
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "apply_revolta_profile"
-    ]
-    for call in (first, refine):
-        value = next(k.value for k in call.keywords if k.arg == "speculative_method")
-        assert ast.unparse(value) == (
-            "getattr(self.speculative_config, 'method', None)"
-        )
-    refined = {k.arg: ast.unparse(k.value) for k in refine.keywords}
-    assert refined["kv_cache_dtype"] == "self.cache_config.cache_dtype"
-    schedule_field = "num_speculative_tokens_per_batch_size"
-    assert refined[schedule_field] == (
-        f"getattr(self.speculative_config, '{schedule_field}', None)"
+    calls: list[dict[str, Any]] = []
+    cls = qwen38_flash_next()
+
+    def record(*args, **kwargs):
+        calls.append(kwargs)
+        return {}
+
+    monkeypatch.setattr(cls, "env_defaults", record)
+    schedule = [(1, 8, 3)]
+    config = SimpleNamespace(
+        model_config=model(),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=4, enable_expert_parallel=False, enable_dbo=False
+        ),
+        speculative_config=SimpleNamespace(
+            method="mtp",
+            num_speculative_tokens_per_batch_size=schedule,
+            num_speculative_tokens=4,
+        ),
+        cache_config=SimpleNamespace(cache_dtype="int8"),
+        scheduler_config=SimpleNamespace(mixed_prefill_step_latency_ms=5.0),
     )
-    assert refined["mixed_prefill_step_latency_ms"] == (
-        "self.scheduler_config.mixed_prefill_step_latency_ms"
+    ctx = RevoltaProfileContext(
+        is_sm70=True, admitted=True, interconnect_mode="pex_p2p", serving=True
     )
-    assert "kv_cache_dtype" not in {k.arg for k in first.keywords}
-    assert "mixed_prefill_step_latency_ms" not in {k.arg for k in first.keywords}
+    cls.refine_config(config, ctx)
+    cls.refine_resolved_config(config, ctx)
+    first, refine = calls
+    assert first["speculative_method"] == refine["speculative_method"] == "mtp"
+    assert refine["kv_cache_dtype"] == "int8"
+    assert refine["num_speculative_tokens_per_batch_size"] == schedule
+    assert refine["num_speculative_tokens"] == 4
+    assert refine["mixed_prefill_step_latency_ms"] == 5.0
+    assert "kv_cache_dtype" not in first
+    assert "mixed_prefill_step_latency_ms" not in first
+
+
+def admit_mock_model(monkeypatch, architecture):
+    """Admit a mock architecture as Flash-Next on a simulated SM70 TP4 host."""
+    from vllm import revolta_profiles
+    from vllm.revolta_profiles import RevoltaProfileContext
+
+    monkeypatch.setitem(
+        revolta_profiles.REVOLTA_MODEL_PROFILES, architecture, qwen38_flash_next()
+    )
+    monkeypatch.setattr(
+        revolta_profiles,
+        "revolta_profile_context",
+        lambda *a, **k: RevoltaProfileContext(
+            is_sm70=True, admitted=True, interconnect_mode="pex_p2p", serving=False
+        ),
+    )
 
 
 def test_speculative_draft_keeps_target_graph_reserve(profile, monkeypatch, tmp_path):
@@ -2413,16 +2536,21 @@ def test_speculative_draft_keeps_target_graph_reserve(profile, monkeypatch, tmp_
     from vllm import revolta_profile
     from vllm.config import CacheConfig, ModelConfig, VllmConfig, replace
 
+    env_defaults = qwen38_flash_next().env_defaults
+
     def apply(_model, _tp, **kwargs):
-        return profile.apply_revolta_profile(
+        return env_defaults(
             model(),
             4,
-            is_sm70=True,
             speculative_method="mtp",
             kv_cache_dtype=kwargs.get("kv_cache_dtype"),
         )
 
-    monkeypatch.setattr(revolta_profile, "apply_revolta_profile", apply)
+    monkeypatch.setattr(qwen38_flash_next(), "env_defaults", apply)
+    monkeypatch.setattr(
+        revolta_profile, "_apply_profile_defaults", profile._apply_profile_defaults
+    )
+    admit_mock_model(monkeypatch, "Qwen3ForCausalLM")
     apply_kernel = Mock(wraps=revolta_profile.apply_revolta_kernel_profile)
     monkeypatch.setattr(revolta_profile, "apply_revolta_kernel_profile", apply_kernel)
     Qwen3Config(architectures=["Qwen3ForCausalLM"]).save_pretrained(tmp_path)

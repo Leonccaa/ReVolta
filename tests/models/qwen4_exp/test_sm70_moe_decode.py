@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed import parallel_state
 from vllm.model_executor.layers.fused_moe.experts.skinny_sm70_moe import (
     Nvfp4SkinnySm70Experts,
     _ScaleCaches,
@@ -455,7 +456,10 @@ def test_qwen4_fp8_stage_order_and_workspace(monkeypatch, fp8_block, rows):
     monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
     monkeypatch.setattr(moe, "current_workspace_manager", lambda: manager)
     monkeypatch.setattr(moe, "_fp8_enabled", lambda: True)
+    tuned: list[object] = []
+    monkeypatch.setattr(moe, "_tune_fp8_indexed_w13", tuned.append)
     moe.reserve_capture_workspace(fp8_block)
+    assert tuned == [fp8_block]
     manager.lock()
     moe._fp8_workspace(64)
 
@@ -509,6 +513,85 @@ def test_qwen4_fp8_stage_order_and_workspace(monkeypatch, fp8_block, rows):
     ).shape == (rows, 2048)
     first = ["joint"]
     assert calls == [*first, "plan", "w13", "w2_shared"]
+
+
+def test_qwen4_fp8_w13_is_measured_for_every_decode_width(monkeypatch, fp8_block):
+    fp8_block.gate = SimpleNamespace(weight=torch.empty(256, 2048))
+    monkeypatch.setattr(moe, "_fp8_w13_tuned_devices", set())
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda *args: None)
+    seen: list[int] = []
+
+    def w13(inter, x, input_rows, offsets, ptrs_w, ptrs_s, per_expert):
+        rows = x.shape[0]
+        slots = rows * 8
+        assert inter.shape == (slots, 128) and input_rows.shape == (slots,)
+        assert input_rows.dtype == offsets.dtype == torch.int32
+        assert offsets[0] == 0 and offsets[-1] == slots
+        # Grouped by expert; each token's eight slots go to distinct experts.
+        experts = torch.repeat_interleave(torch.arange(256), offsets.diff())
+        pairs = set(zip(input_rows.tolist(), experts.tolist()))
+        assert len(pairs) == slots and int(input_rows.max()) == rows - 1
+        assert ptrs_w is fp8_block.experts.w13_strided_ptrs_w and per_expert is False
+        seen.append(rows)
+
+    native = SimpleNamespace(fp8_moe_indexed_gated_w13_sm70_out=w13)
+    monkeypatch.setattr(torch.ops, "_C", native, raising=False)
+    monkeypatch.setattr(
+        parallel_state, "get_tp_group", lambda: SimpleNamespace(world_size=1)
+    )
+    moe._tune_fp8_indexed_w13(fp8_block)
+    moe._tune_fp8_indexed_w13(fp8_block)  # once per device
+    assert seen == list(range(1, moe.MAX_ROWS + 1))
+
+
+@pytest.mark.parametrize("rank,payload", [(0, b"lut"), (1, b"lut"), (1, None)])
+def test_qwen4_fp8_w13_followers_import_the_leader_plan(
+    monkeypatch, fp8_block, rank, payload
+):
+    from vllm.model_executor.warmup import awq_sm70_warmup as warmup
+
+    fp8_block.gate = SimpleNamespace(weight=torch.empty(256, 2048))
+    monkeypatch.setattr(moe, "_fp8_w13_tuned_devices", set())
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda *args: None)
+    events: list[object] = []
+
+    def export(device):
+        events.append("export")
+        return payload, 1
+
+    native = SimpleNamespace(
+        fp8_moe_indexed_gated_w13_sm70_out=lambda *args: events.append("measure")
+    )
+    monkeypatch.setattr(torch.ops, "_C", native, raising=False)
+    monkeypatch.setattr(warmup, "_export_lut_bytes", export)
+    monkeypatch.setattr(
+        warmup,
+        "_import_lut_bytes",
+        lambda device, data: events.append(("import", data)),
+    )
+
+    def broadcast(obj, src):
+        assert src == 0
+        events.append("broadcast")
+        return payload
+
+    group = SimpleNamespace(
+        world_size=4,
+        rank_in_group=rank,
+        broadcast_object=broadcast,
+        barrier=lambda: events.append("barrier"),
+    )
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: group)
+    moe._tune_fp8_indexed_w13(fp8_block)
+    measured: list[object] = ["measure"] * moe.MAX_ROWS
+    expected: list[object]
+    if rank == 0:
+        expected = [*measured, "export", "broadcast", "barrier"]
+    elif payload is None:
+        expected = ["broadcast", *measured, "barrier"]
+    else:
+        expected = ["broadcast", ("import", payload), "barrier"]
+    assert events == expected
 
 
 @pytest.mark.parametrize(

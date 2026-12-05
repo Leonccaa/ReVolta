@@ -298,6 +298,7 @@ def reserve_capture_workspace(block: "Qwen4ExpSparseMoeBlock") -> None:
         assert shared is not None
         _packed_shared_up(block, shared)
         _fp8_workspace(MAX_ROWS)
+        _tune_fp8_indexed_w13(block)
         return
     if not _enabled():
         return
@@ -308,6 +309,73 @@ def reserve_capture_workspace(block: "Qwen4ExpSparseMoeBlock") -> None:
         _packed_shared_up(block, shared)
         experts._get_scale_caches()
         _workspace(MAX_ROWS)
+
+
+_fp8_w13_tuned_devices: set[torch.device] = set()
+
+
+def _tune_fp8_indexed_w13(block: "Qwen4ExpSparseMoeBlock") -> None:
+    """Give every TP rank one measured indexed-W13 launch per decode width.
+
+    TurboMind measures a MoE GEMM shape the first time it runs outside a
+    capture; a row count first met inside a capture reuses a neighbouring
+    cached launch instead. Which widths the eager warmups reached therefore
+    decided the launch a graph baked in: with 8 requests drafting one token
+    each, W13 took 80 or 46 us per layer depending on the draft schedule.
+    Measuring each width on every rank is not enough either, because ranks
+    measure independently, can pick different launches, and every step waits
+    for the slowest one. Rank 0 therefore runs W13 once per row count, with
+    each token routed to eight distinct experts, and the other ranks import
+    its dispatch cache before capture. All layers share the shape, so the
+    first layer on a device is enough.
+    """
+    layer = block.experts
+    device = block.gate.weight.device
+    if device in _fp8_w13_tuned_devices:
+        return
+    _fp8_w13_tuned_devices.add(device)
+
+    def measure() -> None:
+        x = torch.zeros((MAX_ROWS, 2048), dtype=torch.float16, device=device)
+        for rows in range(1, MAX_ROWS + 1):
+            slots = rows * 8
+            experts = torch.arange(slots, device=device) % 256
+            order = torch.argsort(experts, stable=True)
+            offsets = torch.zeros(257, dtype=torch.int32, device=device)
+            offsets[1:] = torch.cumsum(torch.bincount(experts, minlength=256), 0)
+            torch.ops._C.fp8_moe_indexed_gated_w13_sm70_out(
+                torch.empty((slots, 128), dtype=torch.float16, device=device),
+                x[:rows],
+                (order // 8).to(torch.int32),
+                offsets,
+                layer.w13_strided_ptrs_w,
+                layer.w13_strided_ptrs_s,
+                layer.sm70_fp8_moe_batched_w13_per_expert_dispatch,
+            )
+        torch.accelerator.synchronize(device)
+
+    from vllm.distributed.parallel_state import get_tp_group
+    from vllm.model_executor.warmup.awq_sm70_warmup import (
+        _export_lut_bytes,
+        _import_lut_bytes,
+    )
+
+    tp_group = get_tp_group()
+    if tp_group.world_size <= 1:
+        measure()
+        return
+    payload = None
+    if tp_group.rank_in_group == 0:
+        measure()
+        payload, _ = _export_lut_bytes(device)
+    payload = tp_group.broadcast_object(payload, src=0)
+    if tp_group.rank_in_group != 0:
+        # Without a cache to import a rank keeps its own measurement.
+        if payload is None:
+            measure()
+        else:
+            _import_lut_bytes(device, payload)
+    tp_group.barrier()
 
 
 def _project(

@@ -167,3 +167,103 @@ def test_close_that_ends_the_stream_is_completed_at_finish(chunk_size):
         "file_path": "/tmp/a.py",
         "content": "body",
     }
+
+
+def _calls(parser, text, chunk_size, request):
+    """Return the streamed and the non-streamed calls as (name, arguments)."""
+    extracted = Qwen3CoderToolParser(_DummyTokenizer(), request.tools)
+    extracted = extracted.extract_tool_calls(text, request)
+    final = [
+        (call.function.name, json.loads(call.function.arguments))
+        for call in extracted.tool_calls
+    ]
+    calls, content = _stream(parser, text, chunk_size, request)
+    streamed = [
+        (calls[i]["name"], json.loads(calls[i]["arguments"])) for i in sorted(calls)
+    ]
+    return final, streamed, content
+
+
+@pytest.mark.parametrize("chunk_size", [1, 7, 1000])
+def test_example_call_in_string_argument(chunk_size):
+    # A whole example call, here in a fence, is argument text.
+    request = _write_request()
+    example = (
+        "Example:\n```\n<tool_call>\n<function=Write>\n"
+        "<parameter=file_path>\nx\n</parameter>\n</function>\n</tool_call>\n```\n"
+        "done"
+    )
+    text = (
+        "<tool_call>\n<function=Write>\n"
+        "<parameter=file_path>\n/tmp/a.md\n</parameter>\n"
+        f"<parameter=content>\n{example}\n</parameter>\n</function>\n</tool_call>"
+    )
+    parser = Qwen3CoderToolParser(_DummyTokenizer(), request.tools)
+    final, streamed, content = _calls(parser, text, chunk_size, request)
+    expected = [("Write", {"file_path": "/tmp/a.md", "content": example})]
+    assert final == streamed == expected
+    assert content == ""
+
+
+@pytest.mark.parametrize("chunk_size", [1, 7, 1000])
+def test_json_call_with_tags_in_a_string(chunk_size):
+    request = _write_request()
+    arguments = {
+        "file_path": "/tmp/a",
+        "content": "<function=example><parameter=content>raw text",
+    }
+    text = (
+        "<tool_call>\n"
+        + json.dumps({"name": "Write", "arguments": arguments})
+        + "\n</tool_call>"
+    )
+    parser = Qwen3CoderToolParser(_DummyTokenizer(), request.tools)
+    final, streamed, content = _calls(parser, text, chunk_size, request)
+    assert final == streamed == [("Write", arguments)]
+    assert content == ""
+
+
+def _tool(name, properties, **schema):
+    parameters = {
+        "type": "object",
+        "properties": {key: {"type": "string"} for key in properties},
+        **schema,
+    }
+    return {"type": "function", "function": {"name": name, "parameters": parameters}}
+
+
+@pytest.mark.parametrize("chunk_size", [1, 7, 1000])
+def test_undeclared_sibling_does_not_drop_the_next_one(chunk_size):
+    request = ChatCompletionRequest(
+        model="qwen3-coder",
+        messages=[],
+        tools=[_tool("Edit", ["a"]), _tool("Write", ["b"])],
+    )
+    unknown = "<function=X>\n<parameter=c>\n3\n</parameter>\n</function>\n"
+    text = (
+        "<tool_call>\n<function=Edit>\n<parameter=a>\n1\n</parameter>\n</function>\n"
+        + unknown
+        + "<function=Write>\n<parameter=b>\n2\n</parameter>\n</function>\n"
+        "</tool_call>"
+    )
+    parser = Qwen3CoderToolParser(_DummyTokenizer(), request.tools)
+    final, streamed, content = _calls(parser, text, chunk_size, request)
+    assert final == streamed == [("Edit", {"a": "1"}), ("Write", {"b": "2"})]
+    assert content == unknown
+
+
+@pytest.mark.parametrize("chunk_size", [1, 7, 1000])
+def test_additional_property_after_a_close(chunk_size):
+    request = ChatCompletionRequest(
+        model="qwen3-coder",
+        messages=[],
+        tools=[_tool("T", ["name"], additionalProperties={"type": "string"})],
+    )
+    text = (
+        "<tool_call>\n<function=T>\n<parameter=name>\nreport\n</parameter>\n"
+        "<parameter=color>\nblue\n</parameter>\n</function>\n</tool_call>"
+    )
+    parser = Qwen3CoderToolParser(_DummyTokenizer(), request.tools)
+    final, streamed, content = _calls(parser, text, chunk_size, request)
+    assert final == streamed == [("T", {"name": "report", "color": "blue"})]
+    assert content == ""

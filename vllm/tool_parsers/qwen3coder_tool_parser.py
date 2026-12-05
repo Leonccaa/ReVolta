@@ -128,6 +128,8 @@ class Qwen3CoderToolParser(ToolParser):
             re.MULTILINE,
         )
 
+        # An example call written inside an argument value.
+        self._nested_call_re = re.compile(r"\s*" + re.escape(self.tool_call_prefix))
         # A sibling function right after a closed one in the same block.
         self._sibling_function_re = re.compile(
             re.escape(self.function_end_token)
@@ -233,7 +235,10 @@ class Qwen3CoderToolParser(ToolParser):
         header_end = text.find(">", header_start)
         if header_end == -1:
             return None
-        start = header_end + 1
+        return self._json_range(text, header_end + 1)
+
+    def _json_range(self, text: str, start: int) -> tuple[int, int] | None:
+        """Return the span of a JSON object at ``start``, after whitespace."""
         while start < len(text) and text[start].isspace():
             start += 1
         if not text.startswith("{", start):
@@ -329,8 +334,17 @@ class Qwen3CoderToolParser(ToolParser):
                 if depth == 0 and not in_function and "`" not in rest:
                     opened = (match.start(), ticks)
             elif in_wrapped_function and token == self.tool_call_start_token:
-                # A call cannot open inside an argument value.
-                ranges.append(match.span())
+                # A call cannot open inside an argument value. A whole example
+                # call written there is argument text up to its own close.
+                end = match.end()
+                if self._nested_call_re.match(text, end):
+                    close = text.find(self.tool_call_end_token, end)
+                    if close != -1:
+                        end = close + len(self.tool_call_end_token)
+                    elif not complete:
+                        end = len(text)
+                ranges.append((match.start(), end))
+                skip_until = end
             elif in_wrapped_function and token == self.tool_call_end_token:
                 # For a function whose </function> is missing, the wrapper
                 # closes the call after a complete argument, or when no
@@ -355,6 +369,11 @@ class Qwen3CoderToolParser(ToolParser):
                     in_wrapped_function = False
             elif token == self.tool_call_start_token:
                 depth += 1
+                # A JSON call body may hold any tag in its strings.
+                json_range = self._json_range(text, match.end())
+                if json_range is not None:
+                    ranges.append(json_range)
+                    skip_until = json_range[1]
             elif token == self.tool_call_end_token:
                 depth = max(0, depth - 1)
             elif token == self.function_end_token:
@@ -374,7 +393,7 @@ class Qwen3CoderToolParser(ToolParser):
                     skip_until = json_range[1]
         if opened is not None:
             ranges.append((opened[0], len(text)))
-        return sorted(ranges)
+        return ranges
 
     def _mask_protected(self, text: str, *, complete: bool = True) -> str:
         """Blank out the protected ranges, keeping every other index in place.
@@ -398,6 +417,7 @@ class Qwen3CoderToolParser(ToolParser):
         self,
         text: str,
         param_config: dict,
+        function_name: str,
     ) -> list[int]:
         """Find parameter tags without treating inline code as markup.
 
@@ -409,8 +429,10 @@ class Qwen3CoderToolParser(ToolParser):
         Unknown names are ignored when a schema is available, and so is a name
         already seen right after a mid-line close: both are written inside a
         string value, as in ``</parameter><parameter=x>``. Ported from
-        1CatAI/1Cat-vLLM#1684.
+        1CatAI/1Cat-vLLM#1684. A schema that sets ``additionalProperties``
+        still accepts an unknown name after a close.
         """
+        extra_after_close = self._allows_extra_params(function_name)
         positions: list[int] = []
         seen_names: set[str] = set()
         search_idx = 0
@@ -443,7 +465,12 @@ class Qwen3CoderToolParser(ToolParser):
             is_structural = at_line_boundary or after_close or after_function_header
             if not is_structural:
                 continue
-            if param_config and name not in param_config and not after_function_header:
+            if (
+                param_config
+                and name not in param_config
+                and not after_function_header
+                and not (extra_after_close and after_close)
+            ):
                 continue
             if not at_line_boundary and after_close and name in seen_names:
                 continue
@@ -490,6 +517,13 @@ class Qwen3CoderToolParser(ToolParser):
                 return position
             search_idx = position + len(self.parameter_end_token)
 
+    def _allows_extra_params(self, function_name: str) -> bool:
+        for tool in self.tools or []:
+            name, params = _extract_tool_info(tool)
+            if name == function_name:
+                return (params or {}).get("additionalProperties", False) is not False
+        return False
+
     def _is_declared_tool(self, name: str) -> bool:
         tools = self.streaming_request.tools if self.streaming_request else self.tools
         return not tools or any(
@@ -520,7 +554,14 @@ class Qwen3CoderToolParser(ToolParser):
                 function=FunctionCall(name=function_name, arguments=bare_arguments),
             )
         param_dict = {}
-        param_starts = self._parameter_start_positions(parameters, param_config)
+        # Find the tags in the masked body, as the stream does: tags in an
+        # example call written in an argument value are argument text.
+        wrapper = self.tool_call_start_token + self.tool_call_prefix
+        masked = self._mask_protected(wrapper + function_call_str)
+        masked = masked[len(wrapper) + end_index + 1 :]
+        param_starts = self._parameter_start_positions(
+            masked, param_config, function_name
+        )
         for param_index, position in enumerate(param_starts):
             name_start = position + len(self.parameter_prefix)
             name_end = parameters.find(">", name_start)
@@ -541,7 +582,7 @@ class Qwen3CoderToolParser(ToolParser):
                 else None
             )
             value_end = self._find_structural_parameter_end(
-                parameters,
+                masked,
                 value_start=value_start,
                 next_parameter_start=next_start,
                 container_end=len(parameters),
@@ -983,7 +1024,9 @@ class Qwen3CoderToolParser(ToolParser):
                 config = find_tool_properties(
                     self.tools, self.current_function_name or ""
                 )
-                if position in self._parameter_start_positions(text, config):
+                if position in self._parameter_start_positions(
+                    text, config, self.current_function_name or ""
+                ):
                     return position, True
                 # A literal prefix is ordinary value text. Keep scanning right
                 # after it: the next ">" may belong to the real close tag.
@@ -1189,8 +1232,6 @@ class Qwen3CoderToolParser(ToolParser):
         """
         masked = self._mask_protected(self._fallback_text)
         starts = self._tool_start_positions(masked)
-        if self.current_tool_index >= len(starts):
-            return None
         start = starts[self.current_tool_index]
         end = (
             starts[self.current_tool_index + 1]
@@ -1211,9 +1252,6 @@ class Qwen3CoderToolParser(ToolParser):
         index = self._current_call_index()
         arguments = parsed.function.arguments
         sent = self.streamed_args_for_tool[index]
-        if not arguments.startswith(sent):
-            logger.warning("Streamed tool arguments diverge from the final parse.")
-            return None
         self.json_started = True
         self.json_closed = True
         self.in_function = False
@@ -1496,21 +1534,25 @@ class Qwen3CoderToolParser(ToolParser):
 
         # Looking for function header
         if not self.header_sent:
-            if self.tool_call_prefix in tool_text:
-                func_start = tool_text.find(self.tool_call_prefix) + len(
+            if self.tool_call_prefix in tool_mask:
+                func_start = tool_mask.find(self.tool_call_prefix) + len(
                     self.tool_call_prefix
                 )
-                func_end = tool_text.find(">", func_start)
+                func_end = tool_mask.find(">", func_start)
 
                 if func_end != -1:
                     # Found complete function name
                     self.current_function_name = tool_text[func_start:func_end]
                     if not self._is_declared_tool(self.current_function_name):
-                        self.content_search_start = (
-                            tool_end_idx + len(self.tool_call_end_token)
-                            if tool_end_idx != -1
-                            else len(current_text)
-                        )
+                        if tool_start_idx + len(tool_text) == next_start:
+                            # Only this function is skipped, not its siblings.
+                            self.content_search_start = next_start
+                        elif tool_end_idx != -1:
+                            self.content_search_start = tool_end_idx + len(
+                                self.tool_call_end_token
+                            )
+                        else:
+                            self.content_search_start = len(current_text)
                         next_tool_index = sum(
                             pos < self.content_search_start
                             for pos in tool_start_positions
@@ -1660,7 +1702,9 @@ class Qwen3CoderToolParser(ToolParser):
             param_config = find_tool_properties(
                 self.tools, self.current_function_name or ""
             )
-            param_starts = self._parameter_start_positions(tool_text, param_config)
+            param_starts = self._parameter_start_positions(
+                tool_mask, param_config, self.current_function_name or ""
+            )
 
             # Process ALL complete params in a loop (spec decode fix).
             # With speculative decoding a single delta can deliver
@@ -1703,7 +1747,7 @@ class Qwen3CoderToolParser(ToolParser):
                 ]
                 container_end = min(boundaries) if boundaries else None
                 value_end = self._find_structural_parameter_end(
-                    tool_text,
+                    tool_mask,
                     value_start=value_start,
                     next_parameter_start=next_param_idx,
                     container_end=container_end,

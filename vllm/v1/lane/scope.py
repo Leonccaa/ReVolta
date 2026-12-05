@@ -38,6 +38,7 @@ from typing import Any
 import torch
 
 __all__ = [
+    "LaneBufferNotReserved",
     "RunnerScope",
     "current_scope",
     "in_lane",
@@ -60,6 +61,20 @@ class RunnerScope:
     stream: torch.cuda.Stream | None = None
     buffers: dict[tuple[int, str], torch.Tensor] = field(default_factory=dict)
     state: dict[tuple[int, str], Any] = field(default_factory=dict)
+    # Set after the lane's warm-up: memory is tight (PLE and host KV offload
+    # exist because the model barely fits), so every lane buffer must be
+    # allocated before memory profiling. A frozen scope never allocates.
+    frozen: bool = False
+
+    def freeze(self) -> None:
+        self.frozen = True
+
+    def reserved_bytes(self) -> int:
+        return sum(b.numel() * b.element_size() for b in self.buffers.values())
+
+
+class LaneBufferNotReserved(RuntimeError):
+    """A lane needed a scratch buffer its warm-up did not allocate."""
 
 
 MAIN_SCOPE = RunnerScope(name="main", is_lane=False)
@@ -138,6 +153,11 @@ def scoped_buffer(
     key = (id(owner), name)
     buf = scope.buffers.get(key)
     if buf is None or buf.shape != persistent.shape or buf.dtype != persistent.dtype:
+        if scope.frozen:
+            raise LaneBufferNotReserved(
+                f"lane '{scope.name}' has no reserved buffer {name!r} "
+                f"for {type(owner).__name__}; extend the lane warm-up"
+            )
         buf = alloc(persistent)
         scope.buffers[key] = buf
     return buf

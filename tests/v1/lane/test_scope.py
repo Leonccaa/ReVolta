@@ -153,3 +153,21 @@ def test_lane_support_registry():
         assert ok and "1 scoped" in reason
     finally:
         ls._LANE_SUPPORT.pop(Base)
+
+
+def test_frozen_scope_never_allocates():
+    owner, persistent = Owner(), torch.zeros(8, 2)
+    lane = ls.RunnerScope(name="prefill_lane")
+
+    def body():
+        with ls.lane_scope(lane, lane_collectives=False):
+            warm = ls.scoped_buffer(owner, "buf", persistent)  # warm-up allocates
+            lane.freeze()
+            again = ls.scoped_buffer(owner, "buf", persistent)
+            with pytest.raises(ls.LaneBufferNotReserved):
+                ls.scoped_buffer(owner, "other", persistent)
+            return warm, again
+
+    warm, again = _in_thread(body)
+    assert warm is again
+    assert lane.reserved_bytes() == persistent.numel() * persistent.element_size()

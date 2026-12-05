@@ -11,6 +11,7 @@ from vllm.compilation.sm70_decode_graph import sm70_decode_graph_compilation
 from vllm.forward_context import get_forward_context, set_forward_context
 from vllm.models.qwen4_exp.nvidia import qsa
 from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
+from vllm.models.qwen4_exp.nvidia.ops import qsa_int8
 from vllm.v1.worker import workspace
 
 from .test_qsa_paged_fp16_h12_cpu import (
@@ -84,6 +85,8 @@ def test_int8_h6_dispatch(monkeypatch, enabled, phase, marker, rows, width, nati
     layer = SimpleNamespace(
         topk_indices_buffer=selection,
         qsa_dcp_sharded=False,
+        sm70_qsa_device_history=False,
+        sm70_qsa_prefill_page4=False,
         qsa_draft_native_scales=None,
         sm70_qsa_paged_int8_h6=enabled,
         indexer=SimpleNamespace(output_width=width),
@@ -164,3 +167,48 @@ def test_int8_h6_dispatch(monkeypatch, enabled, phase, marker, rows, width, nati
             ).half()
             torch.testing.assert_close(output[row], expected, rtol=0, atol=0.001)
         assert not output[2:].count_nonzero()
+
+
+@pytest.mark.parametrize("heads", [8, 12])
+def test_int8_rows_wrapper(monkeypatch, heads):
+    q = torch.ones(1, heads, 256, dtype=torch.float16)
+    _, _, view = _planar_cache()
+    k, v, sk, sv = view.key, view.value, view.key_scale, view.value_scale
+    k.fill_(1)
+    v.fill_(3)
+    sk.fill_(0.5)
+    sv.fill_(0.25)
+    ids = torch.tensor([[17, 832]], dtype=torch.int32)
+    table = torch.tensor([[1, 0]], dtype=torch.int32)
+    reqs = torch.zeros(1, dtype=torch.int32)
+    out, lse = torch.empty(q.shape), torch.empty(q.shape[:2])
+    args = (q, k, v, sk, sv, ids, table, reqs, out, lse)
+
+    def native(*actual):
+        assert all(a is b for a, b in zip(actual, args, strict=True))
+        page, offset = table[0, ids.long() // 832].long(), ids.long() % 832
+        keys, values, key_scales, value_scales = (
+            p[page, offset, 0].float() for p in (k, v, sk, sv)
+        )
+        expected_out, expected_lse = h12_late_scale(
+            q, keys, values, key_scales, value_scales, ids >= 0
+        )
+        out.copy_(expected_out)
+        lse.copy_(expected_lse)
+
+    def wrong_op(*args):
+        pytest.fail("selected the planar reader for the other head count")
+
+    monkeypatch.setattr(
+        qsa_int8, "importlib", SimpleNamespace(import_module=lambda _: None)
+    )
+    ops = torch.ops.vllm_sm70_qsa_device
+    monkeypatch.setattr(
+        ops, "rows_int8_planar_h8", native if heads == 8 else wrong_op, raising=False
+    )
+    monkeypatch.setattr(
+        ops, "rows_int8_planar", native if heads == 12 else wrong_op, raising=False
+    )
+    qsa_int8.native_rows(*args)
+    torch.testing.assert_close(out, torch.full_like(out, 0.75))
+    torch.testing.assert_close(lse, torch.full_like(lse, 1 + 8 / math.log(2)))

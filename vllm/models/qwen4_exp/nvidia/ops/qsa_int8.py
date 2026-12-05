@@ -713,6 +713,13 @@ def sparse_attention(
     )
 
 
+def native_rows(q, k, v, sk, sv, indices, table, requests, out, lse):
+    importlib.import_module("vllm._sm70_qsa_device_C")
+    ops = torch.ops.vllm_sm70_qsa_device
+    op = ops.rows_int8_planar_h8 if q.shape[1] == 8 else ops.rows_int8_planar
+    op(q, k, v, sk, sv, indices, table, requests, out, lse)
+
+
 def dcp_grouped(
     q, k, v, indices, table, requests, out, lse, sk, sv, *, codec=INT8, local_width=None
 ):
@@ -734,8 +741,7 @@ def dcp_grouped(
         and get_forward_context().additional_kwargs.get("qsa_has_prefill", False)
     )
     if use_rows:
-        importlib.import_module("vllm._sm70_qsa_device_C")
-        torch.ops.vllm_sm70_qsa_device.rows_int8_planar(
+        native_rows(
             q,
             k,
             v,

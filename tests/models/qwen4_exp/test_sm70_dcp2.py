@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import importlib
 import os
 import sys
 from contextlib import nullcontext
@@ -9,8 +10,11 @@ from unittest.mock import Mock
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 
 import vllm.distributed
+from vllm import _custom_ops as ops
 from vllm.distributed.device_communicators.custom_all_reduce import CustomAllreduce
 from vllm.models.qwen4_exp.nvidia.ops import sm70_dcp2 as dcp2
 from vllm.models.qwen4_exp.nvidia.ops.qsa import _qsa_output_gate
@@ -18,6 +22,7 @@ from vllm.v1.attention.ops.dcp_alltoall import (
     _dcp_a2a_pack_send,
     _dcp_a2a_unpack_combine,
     _lse_weighted_combine,
+    dcp_a2a_lse_reduce,
 )
 
 from .test_host_kv_forward import Arms
@@ -190,3 +195,76 @@ def test_base2_merge_empty_shards_and_half_rounding():
     expected_gate = (expected.half().float() * weights).half()
     assert torch.equal(output.flatten(), expected_gate)
     assert output.flatten()[0] != (expected * weights).half()[0]
+
+
+def _check_dcp2_h4(rank, rendezvous):
+    torch.accelerator.set_device_index(rank)
+    dist.init_process_group("nccl", rank=rank, world_size=2, init_method=rendezvous)
+    importlib.import_module("vllm._sm70_qsa_device_C")
+    native = torch.ops.vllm_sm70_qsa_device
+    group = SimpleNamespace(world_size=2, device_group=dist.group.WORLD)
+    rows, heads, dim = dcp2.MAX_ROWS, 4, dcp2.HEAD_DIM
+    q_bytes = 2 * rows * heads * (dim // 2) * 8
+    o_bytes = 2 * rows * heads * (dim + 1) * 8
+    pointers = CustomAllreduce.create_shared_buffer(q_bytes + o_bytes)
+    mine, peer = pointers[rank], pointers[1 - rank]
+    q_seq = torch.zeros(2, dtype=torch.int32, device="cuda")
+    o_seq = torch.zeros_like(q_seq)
+    positions = torch.arange(rows, dtype=torch.int64, device="cuda")
+    lengths = torch.tensor([rows], dtype=torch.int32, device="cuda")
+    local_positions = torch.empty_like(positions)
+    local_lengths = torch.empty_like(lengths)
+    torch.accelerator.synchronize()
+    dist.barrier()
+    torch.manual_seed(70 + rank)
+    for _ in range(2):  # Both slots of the peer buffers.
+        query = torch.randn(rows, heads, dim, dtype=torch.float16, device="cuda")
+        gathered = query.new_empty((rows, 2 * heads, dim))
+        native.dcp2_q_prep_h4(
+            query,
+            gathered,
+            positions,
+            lengths,
+            local_positions,
+            local_lengths,
+            mine,
+            peer,
+            q_seq,
+            rank,
+            1,
+        )
+        shards = [torch.empty_like(query) for _ in range(2)]
+        dist.all_gather(shards, query)
+        torch.testing.assert_close(gathered, torch.cat(shards, dim=1), rtol=0, atol=0)
+
+        partial = torch.randn(gathered.shape, dtype=torch.float32, device="cuda")
+        lse = torch.randn(gathered.shape[:2], dtype=torch.float32, device="cuda")
+        lse[rank] = -torch.inf
+        partial[rank].zero_()
+        gate = torch.randn_like(query)
+        out = torch.empty_like(query)
+        native.dcp2_combine_gate_h4(
+            partial, lse, gate, out, mine + q_bytes, peer + q_bytes, o_seq, rank
+        )
+        merged = dcp_a2a_lse_reduce(partial, lse, group, is_lse_base_on_e=False)
+        expected = torch.empty_like(out)
+        _qsa_output_gate(expected, gate, merged=merged)
+        torch.testing.assert_close(out, expected, rtol=1e-3, atol=1e-4)
+
+    torch.accelerator.synchronize()
+    dist.barrier()
+    ops.sm70_ring_close_mem_handle(peer)
+    dist.barrier()
+    CustomAllreduce.free_shared_buffer(pointers)
+    dist.destroy_process_group()
+
+
+def test_dcp2_h4_matches_nccl(tmp_path):
+    if (
+        torch.accelerator.device_count() < 2
+        or any(torch.cuda.get_device_capability(i) != (7, 0) for i in range(2))
+        or not torch.cuda.can_device_access_peer(0, 1)
+    ):
+        pytest.skip("requires two peer-accessible V100 GPUs")
+    rendezvous = (tmp_path / "dcp2-rendezvous").as_uri()
+    mp.spawn(_check_dcp2_h4, args=(rendezvous,), nprocs=2, join=True)

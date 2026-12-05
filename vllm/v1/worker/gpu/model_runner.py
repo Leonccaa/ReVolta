@@ -205,6 +205,10 @@ def _should_use_hc_sp(
 
 
 class GPUModelRunner(LoRAModelRunnerMixin):
+    # None from construction: shutdown reads it even when startup failed
+    # before the KV cache was initialized.
+    host_history: "HostHistoryStore | None" = None
+
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         require_reusable_context()
         self.vllm_config = vllm_config
@@ -781,7 +785,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             kernel_block_sizes,
             self.vllm_config,
         )
-        self.host_history: HostHistoryStore | None = None
+        self.host_history = None
         if getattr(self.kv_cache_config, "host_kv_layers", None):
             # Long-context mode with the main QSA K/V in host memory: one page
             # per history block ID, bound to the QSA layers before any capture.
@@ -1182,20 +1186,22 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
     @torch.inference_mode()
     def profile_run(self) -> None:
+        self.encoder_profile_peak = 0
+        self.decoder_activation_peak = 0
         if self.is_encoder_only:
             return
-        encoder_cache = None
-        mm_config = self.model_config.multimodal_config
-        if (
-            self.supports_mm_inputs
-            and self.is_first_pp_rank
-            and mm_config is not None
-            and mm_config.mm_encoder_tp_mode == "data"
-            and not self.vllm_config.is_ec_consumer_only
-        ):
-            encoder_cache = self.model_state.encoder_runner.profile(
-                self.vllm_config, MULTIMODAL_REGISTRY
-            )
+        if self.supports_mm_inputs and self.is_first_pp_rank:
+            mm_config = self.model_config.multimodal_config
+            if mm_config is not None and not mm_config.skip_mm_profiling:
+                self.model_state.encoder_runner.profile_encoder_cache(
+                    self.vllm_config, MULTIMODAL_REGISTRY
+                )
+        # SM70 graph pools hold decoder activations only, so measure them
+        # apart from the encoder profile's peak and the encoder cache it
+        # leaves allocated. The KV budget still takes the larger peak.
+        self.encoder_profile_peak = torch.accelerator.max_memory_allocated(self.device)
+        torch.accelerator.reset_peak_memory_stats(self.device)
+        decoder_base = torch.accelerator.memory_allocated(self.device)
         hc_sp_min_tokens = self.hc_sp_min_tokens
         if hc_sp_min_tokens is not None and self.max_num_tokens >= hc_sp_min_tokens:
             self._dummy_run(
@@ -1214,7 +1220,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self._dummy_pooler_run(hidden_states)
 
         torch.accelerator.synchronize()
-        del hidden_states, sample_hidden_states, encoder_cache
+        self.decoder_activation_peak = (
+            torch.accelerator.max_memory_allocated(self.device) - decoder_base
+        )
+        del hidden_states, sample_hidden_states
+        self.reset_encoder_cache()
         gc.collect()
 
     def post_kv_cache_wake_up(self) -> None:

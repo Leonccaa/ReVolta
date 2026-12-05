@@ -30,6 +30,7 @@ from vllm.distributed.ec_transfer.ec_connector.utils import (
     consumer_cannot_encode_locally,
 )
 from vllm.logger import init_logger
+from vllm.v1.worker.gpu.mm.encoder_cache import uses_host_encoder_cache
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -59,6 +60,9 @@ class ECCPUScheduler:
         assert ec_config is not None
         self._is_producer: bool = ec_config.is_ec_producer
         self._is_consumer: bool = ec_config.is_ec_consumer
+        # Loads stay pinned while the GPU encoder cache holds them only when
+        # the workers copy each step's rows from the host blocks.
+        self._host_resident = uses_host_encoder_cache(vllm_config)
 
         self._region = create_ec_shared_region(vllm_config)
         # Block allocator + LRU eviction policy for the shared region.
@@ -71,11 +75,17 @@ class ECCPUScheduler:
         # mm_hash → (transfer_id, block IDs, shape) to load from mmap→GPU.
         self._pending_loads: dict[str, tuple[int, list[int], tuple[int, int]]] = {}
 
-        # Dispatched loads awaiting completion reports, keyed by transfer id:
-        # transfer_id → (mm_hash, reports still outstanding). The pin taken at
-        # dispatch is released only once the count reaches zero.
+        # Loads awaiting completion reports, keyed by transfer id: transfer_id
+        # → (mm_hash, reports still outstanding). A load is reported once its
+        # copy lands or, when host resident, once it is released. The pin taken
+        # at dispatch is released only once the count reaches zero.
         self._load_acks: dict[int, tuple[str, int]] = {}
         self._next_transfer_id = 0
+        # mm_hash → transfer id of the load the GPU encoder cache still holds.
+        # Workers copy rows from its blocks until the entry is freed.
+        self._resident: dict[str, int] = {}
+        # Transfer ids to release in the next connector metadata.
+        self._pending_releases: list[int] = []
 
         pc = vllm_config.parallel_config
         # Reports to expect per load. Only pipeline stage 0 runs the EC
@@ -634,7 +644,13 @@ class ECCPUScheduler:
         feature = request.mm_features[index]
         self._prepare_save(feature)
         mm_hash = feature.identifier
-        if self._is_consumer and mm_hash not in self._pending_loads:
+        # An entry evicted and allocated again in one scheduling pass is never
+        # freed on the worker, which still holds the load.
+        if (
+            self._is_consumer
+            and mm_hash not in self._pending_loads
+            and mm_hash not in self._resident
+        ):
             entry = self._cache.get(mm_hash)
             if entry is not None and entry.ready:
                 assert entry.shape is not None
@@ -646,7 +662,23 @@ class ECCPUScheduler:
                     list(entry.block_ids),
                     entry.shape,
                 )
-                self._load_acks[transfer_id] = (mm_hash, self._expected_load_reports)
+                if self._host_resident:
+                    self._resident[mm_hash] = transfer_id
+                else:
+                    self._load_acks[transfer_id] = (
+                        mm_hash,
+                        self._expected_load_reports,
+                    )
+
+    def _release(self, mm_hash: str) -> None:
+        transfer_id = self._resident.pop(mm_hash)
+        self._load_acks[transfer_id] = (mm_hash, self._expected_load_reports)
+        self._pending_releases.append(transfer_id)
+
+    def reset_encoder_cache(self) -> None:
+        """The GPU encoder cache dropped every entry without freeing them."""
+        for mm_hash in list(self._resident):
+            self._release(mm_hash)
 
     def _prepare_republishes(self, scheduler_output: "SchedulerOutput") -> None:
         freed_hashes = set(scheduler_output.free_encoder_mm_hashes)
@@ -686,11 +718,16 @@ class ECCPUScheduler:
         if self._is_consumer:
             if self._nixl_enabled:
                 # Without another admission, held READs still need polling.
-                if self._first_in_batch and self._cache.has_held_entries():
+                if self._first_in_batch and self._has_transfers():
                     self._poll_step()
                 self._promote_completed_reads()
             meta.loads = self._pending_loads
             self._pending_loads = {}
+            for mm_hash in scheduler_output.free_encoder_mm_hashes:
+                if mm_hash in self._resident:
+                    self._release(mm_hash)
+            meta.releases = self._pending_releases
+            self._pending_releases = []
         if self._nixl_enabled:
             self._first_in_batch = True
         return meta
@@ -731,8 +768,12 @@ class ECCPUScheduler:
             self._cache.unpin(mm_hash)
             logger.debug("EC consumer: mm_hash=%s unpinned after load", mm_hash)
 
+    def _has_transfers(self) -> bool:
+        # Loads the GPU encoder cache holds stay pinned while idle.
+        return self._cache.num_held_entries() > len(self._resident)
+
     def has_pending_push_work(self) -> bool:
-        return self._cache.has_held_entries()
+        return bool(self._load_acks) or self._has_transfers()
 
     def needs_idle_poll(self) -> bool:
         # Only an engine tick drains new requests from remote consumers.
@@ -792,6 +833,8 @@ class ECCPUScheduler:
         self._republish_candidates.clear()
         self._pending_loads.clear()
         self._load_acks.clear()
+        self._resident.clear()
+        self._pending_releases.clear()
         self._deferred_since.clear()
 
         self._is_producer = False

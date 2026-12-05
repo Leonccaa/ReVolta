@@ -696,33 +696,38 @@ def test_fp8_coordinated_warmup_follower_imports_rank0_lut(monkeypatch):
     assert barriers == [True]
 
 
-def _coordinated_group(monkeypatch, rank, broadcast_object):
+def _coordinated_group(monkeypatch, rank, payload, events):
     import vllm.distributed.parallel_state as parallel_state
 
-    barriers = []
+    def broadcast_object(obj, src):
+        events.append(("broadcast", obj, src))
+        return obj if rank == 0 else payload
+
     tp_group = SimpleNamespace(
         world_size=4,
         rank_in_group=rank,
         broadcast_object=broadcast_object,
-        barrier=lambda: barriers.append(True),
+        barrier=lambda: events.append("barrier"),
     )
     monkeypatch.setattr(parallel_state, "get_tp_group", lambda: tp_group)
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda device: None)
-    return barriers
+
+
+def _coordinated_warmup(events):
+    def run() -> int:
+        events.append("warmup")
+        return 3
+
+    return run
 
 
 def test_coordinated_warmup_leader_export_failure_broadcasts_no_lut(monkeypatch):
-    broadcasts = []
-    calls = []
-
-    def broadcast_object(payload, src):
-        broadcasts.append(payload)
-        return payload
+    events: list = []
 
     def export_fails(device):
         raise OSError("no space left on device")
 
-    barriers = _coordinated_group(monkeypatch, 0, broadcast_object)
+    _coordinated_group(monkeypatch, 0, None, events)
     monkeypatch.setattr(warmup, "_export_lut_bytes", export_fails)
     monkeypatch.setattr(
         warmup,
@@ -730,26 +735,24 @@ def test_coordinated_warmup_leader_export_failure_broadcasts_no_lut(monkeypatch)
         lambda device, payload: (_ for _ in ()).throw(AssertionError()),
     )
 
-    def run() -> int:
-        calls.append(True)
-        return 3
+    result = warmup._run_coordinated_dense_warmup(
+        _coordinated_warmup(events), torch.device("cuda:0"), "test"
+    )
 
-    result = warmup._run_coordinated_dense_warmup(run, torch.device("cuda:0"), "test")
-
-    # The followers waiting in the broadcast get None and tune locally.
-    assert broadcasts == [None]
-    assert barriers == [True]
-    assert calls == [True, True]
+    # The followers waiting in the broadcast get None, and every rank tunes
+    # locally after the barrier.
+    assert events == ["warmup", ("broadcast", None, 0), "barrier", "warmup"]
     assert result == 3
 
 
 def test_coordinated_warmup_follower_import_failure_reaches_barrier(monkeypatch):
-    calls = []
+    events: list = []
 
     def import_fails(device, payload):
+        events.append(("import", payload))
         raise RuntimeError("sm70_gemm_import_cache failed")
 
-    barriers = _coordinated_group(monkeypatch, 2, lambda payload, src: b"lut")
+    _coordinated_group(monkeypatch, 2, b"lut", events)
     monkeypatch.setattr(
         warmup,
         "_export_lut_bytes",
@@ -757,16 +760,18 @@ def test_coordinated_warmup_follower_import_failure_reaches_barrier(monkeypatch)
     )
     monkeypatch.setattr(warmup, "_import_lut_bytes", import_fails)
 
-    def run() -> int:
-        calls.append(True)
-        return 3
-
-    result = warmup._run_coordinated_dense_warmup(run, torch.device("cuda:2"), "test")
+    result = warmup._run_coordinated_dense_warmup(
+        _coordinated_warmup(events), torch.device("cuda:2"), "test"
+    )
 
     # The other ranks waiting in the barrier are released; this rank tunes
     # locally in its replay.
-    assert barriers == [True]
-    assert calls == [True]
+    assert events == [
+        ("broadcast", None, 0),
+        ("import", b"lut"),
+        "barrier",
+        "warmup",
+    ]
     assert result == 3
 
 

@@ -748,10 +748,41 @@ def test_tp2_push_bank_unmaps_the_peer_and_frees_its_own(monkeypatch):
             free_shared_buffer=lambda ptr: order.append(f"free:{ptr}"),
         ),
     )
-    bank = custom_all_reduce.Sm70Tp2PushBank([11, 22], 1, torch.device("cpu"))
+    bank = custom_all_reduce.Sm70Tp2PushBank(
+        [[11, 22], [33, 44]], 1, torch.device("cpu")
+    )
     bank.unmap_peers()
     bank.free_own()
-    assert order == ["close:11", "free:22"]
+    assert order == ["close:11", "close:33", "free:22", "free:44"]
+
+
+@pytest.mark.parametrize("mode", ["tp2_pex_p2p", "nvlink"])
+def test_pcie_push_mode_hands_meta_and_buffer_to_the_peer_banks(monkeypatch, mode):
+    from vllm.distributed.device_communicators import custom_all_reduce
+
+    freed: list[int] = []
+    monkeypatch.setattr(
+        custom_all_reduce,
+        "ops",
+        SimpleNamespace(
+            dispose=lambda ptr: None,
+            free_shared_buffer=lambda ptr: freed.append(ptr),
+        ),
+    )
+    comm = custom_all_reduce.CustomAllreduce.__new__(custom_all_reduce.CustomAllreduce)
+    comm.disabled, comm._ptr, comm.rank = False, 1, 0
+    comm.interconnect_mode = mode
+    comm.meta_ptrs, comm.buffer_ptrs = [1, 2], [3, 4]
+    comm.tp2_push_buffer_ptrs = [5, 6]
+    comm.long_prefill_output_ptrs = None
+    comm.sm70_tp4_push_buffer_ptrs = None
+    comm.sm70_tp8_hierarchical_push_buffer_ptrs = None
+    pex = mode == "tp2_pex_p2p"
+    assert comm.tp2_peer_banks() == ([[5, 6], [1, 2], [3, 4]] if pex else [[5, 6]])
+    comm.close()
+    # In the PCIe push mode the communicator frees meta and buffer after
+    # every rank has unmapped them; NVLink keeps its existing close().
+    assert freed == ([] if pex else [1, 3])
 
 
 def test_peer_banks_stay_allocated_when_a_rank_misses_the_barrier(monkeypatch):

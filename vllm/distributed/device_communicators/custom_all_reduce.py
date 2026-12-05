@@ -61,26 +61,29 @@ _SM70_TP2_PUSH_MAX_BYTES = 64 * 5120 * 2
 
 
 class Sm70Tp2PushBank:
-    """The TP2 push IPC bank, released in the communicator's peer-bank order.
+    """The TP2 IPC banks, released in the communicator's peer-bank order.
 
-    Every rank unmaps its peer's bank, the group meets once, and only then
-    does each rank free its own (CudaCommunicator._release_peer_banks).
+    Every rank unmaps its peer's banks, the group meets once, and only then
+    does each rank free its own (CudaCommunicator._release_peer_banks). Each
+    bank is one list of per-rank pointers (CustomAllreduce.tp2_peer_banks).
     """
 
-    def __init__(self, pointers: list[int], rank: int, device: torch.device):
-        self.pointers = pointers
+    def __init__(self, banks: list[list[int]], rank: int, device: torch.device):
+        self.banks = banks
         self.rank = rank
         self.device = device
 
     def unmap_peers(self) -> None:
         with torch.accelerator.device_index(self.device.index):
-            for rank, pointer in enumerate(self.pointers):
-                if rank != self.rank:
-                    ops.sm70_ring_close_mem_handle(pointer)
+            for pointers in self.banks:
+                for rank, pointer in enumerate(pointers):
+                    if rank != self.rank:
+                        ops.sm70_ring_close_mem_handle(pointer)
 
     def free_own(self) -> None:
         with torch.accelerator.device_index(self.device.index):
-            CustomAllreduce.free_shared_buffer(self.pointers, rank=self.rank)
+            for pointers in self.banks:
+                CustomAllreduce.free_shared_buffer(pointers, rank=self.rank)
 
 
 def _sm70_pex_tp4_push_size(nbytes: int, max_bytes: int) -> bool:
@@ -1677,13 +1680,29 @@ class CustomAllreduce:
             return self.all_reduce(input_a + input_b, registered=False)
         return None
 
+    def tp2_peer_banks(self) -> list[list[int]]:
+        """The banks the communicator releases in its peer-bank order.
+
+        The TP2 push bank, and in the PCIe push mode also the meta and buffer
+        banks, which there are the only other banks the peer maps.
+        """
+        if self.tp2_push_buffer_ptrs is None:
+            return []
+        banks = [self.tp2_push_buffer_ptrs]
+        if self.interconnect_mode == "tp2_pex_p2p":
+            banks += [self.meta_ptrs, self.buffer_ptrs]
+        return banks
+
     def close(self):
         if not self.disabled and self._ptr:
             if ops is not None:
                 ops.dispose(self._ptr)
             self._ptr = 0
-            self.free_shared_buffer(self.meta_ptrs, rank=self.rank)
-            self.free_shared_buffer(self.buffer_ptrs, rank=self.rank)
+            if self.interconnect_mode != "tp2_pex_p2p":
+                # In the PCIe push mode the communicator frees these with the
+                # TP2 push bank (tp2_peer_banks).
+                self.free_shared_buffer(self.meta_ptrs, rank=self.rank)
+                self.free_shared_buffer(self.buffer_ptrs, rank=self.rank)
             if self.long_prefill_output_ptrs is not None:
                 self.free_shared_buffer(
                     self.long_prefill_output_ptrs,

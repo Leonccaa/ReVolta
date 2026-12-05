@@ -191,9 +191,9 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 long_prefill_fusion_enabled=use_sm70_tp4_long_prefill_fused_norm,
                 disable_custom_all_reduce=not use_custom_allreduce,
             )
-            if self.ca_comm.tp2_push_buffer_ptrs is not None:
+            if banks := self.ca_comm.tp2_peer_banks():
                 self.sm70_tp2_push = Sm70Tp2PushBank(
-                    self.ca_comm.tp2_push_buffer_ptrs, self.rank_in_group, self.device
+                    banks, self.rank_in_group, self.device
                 )
 
             if current_platform.is_rocm():

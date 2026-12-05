@@ -90,6 +90,18 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
     MM_LIMITS = {"image": 16, "video": 1}
 
     @classmethod
+    def admits_parallel(
+        cls, tensor_parallel_size: int, decode_context_parallel_size: int
+    ) -> bool:
+        # TP2 takes the TP4 env, kernel config, INT8 KV, async MTP and MTP
+        # schedule tables unchanged (the native paths check their own
+        # per-rank shapes). The schedule is to be adjusted after TP2
+        # measurements. TP2 needs DCP 1.
+        return tensor_parallel_size == 4 or (
+            tensor_parallel_size == 2 and decode_context_parallel_size == 1
+        )
+
+    @classmethod
     def has_gdn_shape(cls, model_config: Any) -> bool:
         text = getattr(model_config, "hf_text_config", None)
         return all(getattr(text, name, None) == value for name, value in cls.GDN_SHAPE)

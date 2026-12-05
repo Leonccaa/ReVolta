@@ -634,6 +634,10 @@ class Worker(WorkerBase):
                 "correspondingly."
             )
             logger.info(msg)
+            if self._prefill_lane is not None:
+                # No profile deducts it here: the lane uses what the fixed KV
+                # cache leaves, which finish_setup checks on every rank.
+                self._prefill_lane.release_reserve()
             return kv_cache_memory_bytes
 
         # The first forward triggers torch.compile, and a cold compile (cache
@@ -1440,6 +1444,10 @@ class Worker(WorkerBase):
             )
 
         return None
+
+    def prefill_lane_running(self) -> bool:
+        """Whether this worker's prefill lane started (engine start-up RPC)."""
+        return self._prefill_lane is not None
 
     def _submit_lane_jobs(self, jobs) -> None:
         if self._prefill_lane is None:

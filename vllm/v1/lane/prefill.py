@@ -66,6 +66,18 @@ __all__ = ["PrefillLane", "PrefillLaneRunner"]
 IDLE_WAIT_S = 0.005
 
 
+def _any_rank(flag: bool) -> bool:
+    """Whether ``flag`` holds on any rank. Every rank takes the same lane
+    decision, or a lane job would wait on a rank without a lane."""
+    from vllm.distributed.parallel_state import get_world_group
+
+    value = torch.tensor([int(flag)], dtype=torch.int32)
+    torch.distributed.all_reduce(
+        value, op=torch.distributed.ReduceOp.MAX, group=get_world_group().cpu_group
+    )
+    return bool(value.item())
+
+
 class PrefillLaneRunner(GPUModelRunner):
     """Model runner for the prefill lane; runs only on the lane thread."""
 
@@ -312,14 +324,36 @@ class PrefillLane:
         )
         return lane
 
+    def release_reserve(self) -> None:
+        """Give the memory held for after the KV cache back to the allocator."""
+        self._post_kv_placeholder = None
+
     def finish_setup(self) -> bool:
         """After the KV cache exists: bind to it, warm up, freeze.
 
-        Returns False, on every rank alike, when the lane needed more than
-        ``post_kv_reserve_mib``; the lane is then shut down.
+        Returns False, on every rank alike, when less than
+        ``post_kv_reserve_mib`` is free after the KV cache (checked before
+        the warm-up, so no rank runs out of memory inside a collective) or
+        the lane needed more than that; the lane is then shut down.
         """
         device = self.main.device
-        self._post_kv_placeholder = None  # its memory goes back to the allocator
+        self.release_reserve()
+        budget = self.post_kv_reserve << 20
+        # Free on the device plus what the allocator caches (the placeholder).
+        free = torch.accelerator.get_memory_info(device)[0]
+        free += torch.accelerator.memory_reserved(
+            device
+        ) - torch.accelerator.memory_allocated(device)
+        if _any_rank(free < budget):
+            logger.warning(
+                "Prefill lane disabled: less than "
+                "prefill_lane_config.post_kv_reserve_mib (%d MiB) is free after "
+                "the KV cache on at least one rank (%s GiB here).",
+                self.post_kv_reserve,
+                format_gib(free),
+            )
+            self.shutdown()
+            return False
 
         def setup() -> int:
             before = torch.accelerator.memory_allocated(device)
@@ -336,15 +370,7 @@ class PrefillLane:
             return torch.accelerator.memory_allocated(device) - before + peak
 
         need = self.runtime.call(setup)
-        budget = self.post_kv_reserve << 20
-        # All ranks must agree, or a lane job would wait on a rank without one.
-        over = torch.tensor([int(need > budget)], dtype=torch.int32)
-        from vllm.distributed.parallel_state import get_world_group
-
-        torch.distributed.all_reduce(
-            over, op=torch.distributed.ReduceOp.MAX, group=get_world_group().cpu_group
-        )
-        if over.item():
+        if _any_rank(need > budget):
             logger.warning(
                 "Prefill lane disabled: it needs %s GiB after the KV cache on this "
                 "rank, more than prefill_lane_config.post_kv_reserve_mib (%d MiB) "

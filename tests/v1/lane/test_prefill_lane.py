@@ -308,6 +308,35 @@ def test_lane_runner_follows_the_tier_stream(monkeypatch):
     assert runner.main_stream == "green"
 
 
+def test_lane_off_without_warmup_when_memory_is_short(monkeypatch):
+    # Less than post_kv_reserve_mib free after the KV cache on some rank: no
+    # rank starts the warm-up (it runs collectives), all report False.
+    from vllm.v1.lane import prefill
+
+    MiB = 1 << 20
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda d: (300 * MiB, 0))
+    monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda d: 600 * MiB)
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 400 * MiB)
+    votes: list[bool] = []
+
+    def any_rank(flag):
+        votes.append(flag)
+        return flag
+
+    monkeypatch.setattr(prefill, "_any_rank", any_rank)
+    lane = object.__new__(PrefillLane)
+    lane.main = SimpleNamespace(device=torch.device("cpu"))
+    lane.post_kv_reserve = 1024
+    lane._post_kv_placeholder = torch.empty(1)
+    calls = []
+    lane.runtime = SimpleNamespace(call=lambda fn: calls.append(fn))
+    lane.shutdown = lambda: calls.append("shutdown")
+    # 300 MiB free + 200 MiB cached < 1024 MiB.
+    assert lane.finish_setup() is False
+    assert votes == [True] and calls == ["shutdown"]
+    assert lane._post_kv_placeholder is None
+
+
 # -- start-up checks --------------------------------------------------------
 
 

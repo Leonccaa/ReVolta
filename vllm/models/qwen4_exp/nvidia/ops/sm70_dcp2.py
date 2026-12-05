@@ -217,9 +217,9 @@ def get_sm70_dcp2_for_batch(
     pex = cast(
         Sm70Dcp2Pex | None, getattr(group.device_communicator, "sm70_dcp2_pex", None)
     )
-    if (runtime is None and pex is None) or query.ndim != 3:
+    if runtime is None and pex is None:
         return None
-    rows, heads, _ = query.shape
+    rows, heads = query.shape[:2]
     local_shape = (rows, heads, HEAD_DIM)
     if (
         rows > 0

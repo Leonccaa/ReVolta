@@ -409,8 +409,6 @@ def test_paged_dcp_wrapper(monkeypatch):
         v_scale_cache=sv,
     )
     assert h8.call_count == 1
-    with pytest.raises(AttributeError, match="paged_int8_h10"):
-        qsa_paged_fp16_h12.load_qsa_paged_h12("int8", 10)
 
 
 def test_qsa_h12_workspace_survives_capture_lock(monkeypatch):

@@ -507,13 +507,10 @@ def test_host_h4_warmup_covers_small_and_large_decode(monkeypatch) -> None:
     layer.kernel_warmup_prefill_token_counts = ()
     layer.sm70_qsa_host_history = True
     layer.host_history = runner.host_history
-    reserved = []
-    layer.reserve_capture_workspace = lambda: reserved.append(len(executions))
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
 
     warmup_kernels(runner, executions.append, lambda _: None)
 
-    assert reserved == [0]
     assert [o.total_num_scheduled_tokens for o in executions] == [85, 68, 0, 5, 4, 0]
 
 

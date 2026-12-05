@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Prefill lane: chunk planning, the lane thread, start-up checks."""
+"""Prefill lane: chunk planning, SM tiers, the lane thread, start-up checks."""
 
+import contextlib
 import threading
 from types import SimpleNamespace
 
@@ -10,8 +11,14 @@ import torch
 
 from vllm.distributed import parallel_state as ps
 from vllm.v1.lane import scope as ls
-from vllm.v1.lane.jobs import MIN_LANE_CHUNK_TOKENS, LaneReport, plan_chunks
-from vllm.v1.lane.prefill import PrefillLane
+from vllm.v1.lane.jobs import (
+    MIN_LANE_CHUNK_TOKENS,
+    LaneJob,
+    LaneReport,
+    next_chunk_end,
+    plan_chunks,
+)
+from vllm.v1.lane.prefill import PrefillLane, select_tier
 from vllm.v1.lane.runtime import LaneRuntime
 from vllm.v1.worker.workspace import WorkspaceManager
 
@@ -212,13 +219,127 @@ def test_lane_waits_for_the_main_stream_event():
     assert bool((out == 3.0).all())
 
 
+# -- SM tiers ---------------------------------------------------------------
+
+
+def test_select_tier():
+    # Full GPU, then restricted tiers from the largest down.
+    assert select_tier(0, 3) == 0
+    assert select_tier(1, 3) == 1
+    assert select_tier(2, 3) == 2
+    assert select_tier(9, 3) == 2
+    assert select_tier(0, 2) == 0 and select_tier(5, 2) == 1
+
+
+def test_next_chunk_end_takes_whole_planned_chunks():
+    chunks = plan_chunks(0, 20000, limit=2048)
+    assert next_chunk_end(chunks, 0, 2048) == 1
+    assert next_chunk_end(chunks, 0, 8192) == 4
+    assert next_chunk_end(chunks, 0, 8191) == 3
+    # Up to the job's end, whatever the limit.
+    assert next_chunk_end(chunks, 8, 8192) == len(chunks)
+    # GDN alignment: forwards end on planned (state-aligned) boundaries.
+    aligned = plan_chunks(0, 24 * 816, limit=2048, state_block_size=816)
+    j = next_chunk_end(aligned, 0, 8192)
+    assert aligned[j - 1][1] == 8160 and aligned[j][0] == 8160
+
+
+class _FakeStream:
+    def wait_stream(self, other):
+        pass
+
+    def synchronize(self):
+        pass
+
+
+def _tier_lane(monkeypatch, loads, end=20000, rank_loads=None):
+    """A lane with a full-GPU tier and one 48-SM tier whose fake runner
+    records each forward. ``loads[k]`` is this rank's main-path load seen
+    before forward k; ``rank_loads`` the other TP rank's, if any."""
+    tiers = [
+        SimpleNamespace(sms=80, stream=_FakeStream()),
+        SimpleNamespace(sms=48, stream=_FakeStream()),
+    ]
+    lane = object.__new__(PrefillLane)
+    lane.tiers = tiers
+    lane.scope = ls.RunnerScope(name="test_lane", stream=tiers[0].stream)
+    lane.chunk_limit, lane.full_chunk_limit = 2048, 8192
+    lane.main_load = loads[0]
+    current: list[int] = []
+    forwards = []
+
+    def run_chunk(new_req, lo, hi):
+        forwards.append((lo, hi, current[-1]))
+        lane.main_load = loads[min(len(forwards), len(loads) - 1)]
+
+    lane.runner = SimpleNamespace(
+        state_block_size=None,
+        run_chunk=run_chunk,
+        _remove_request=lambda req_id: None,
+    )
+
+    @contextlib.contextmanager
+    def on(stream):
+        current.append(next(t.sms for t in tiers if t.stream is stream))
+        yield
+
+    monkeypatch.setattr(torch.cuda, "stream", on)
+    if rank_loads is not None:
+        calls: list[int] = []
+        monkeypatch.setattr(
+            ps, "get_tp_group", lambda: SimpleNamespace(world_size=2, cpu_group=None)
+        )
+
+        def all_reduce(value, op, group):
+            other = rank_loads[min(len(calls), len(rank_loads) - 1)]
+            calls.append(other)
+            value[0] = max(int(value[0]), other)
+
+        monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
+    else:
+        monkeypatch.setattr(ps, "get_tp_group", lambda: SimpleNamespace(world_size=1))
+    job = LaneJob(
+        job_id=0,
+        new_req=SimpleNamespace(req_id="L", num_computed_tokens=0),
+        end=end,
+    )
+    lane._run_job(job)
+    return forwards
+
+
+def test_chunks_follow_the_tier_chosen_before_each_one(monkeypatch):
+    # Idle, then a decode arrives, then it is gone.
+    forwards = _tier_lane(monkeypatch, [0, 1, 0, 0])
+    assert forwards == [
+        (0, 8192, 80),
+        (8192, 10240, 48),
+        (10240, 18432, 80),
+        (18432, 20000, 80),
+    ]
+
+
+def test_ranks_agree_on_tiers_from_different_readings(monkeypatch):
+    # Each rank reads the shared signal at its own time; they agree on the
+    # largest reading, so both run the same chunks on the same tiers.
+    a, b = [0, 0, 2, 0, 0], [0, 1, 0, 0, 0]
+    on_a = _tier_lane(monkeypatch, a, rank_loads=b)
+    on_b = _tier_lane(monkeypatch, b, rank_loads=a)
+    assert on_a == on_b
+    assert on_a == _tier_lane(monkeypatch, [max(x, y) for x, y in zip(a, b)])
+    assert [tier for _, _, tier in on_a] == [80, 48, 48, 80]
+
+
 # -- start-up checks --------------------------------------------------------
 
 
 def _fake_main(model, enabled=True):
     vllm_config = SimpleNamespace(
         prefill_lane_config=SimpleNamespace(
-            enabled=enabled, lane_sms=56, chunk_tokens=4096
+            enabled=enabled,
+            lane_sms=56,
+            sm_tiers=[56],
+            chunk_tokens=4096,
+            chunk_tokens_full=6144,
         ),
         kernel_config=SimpleNamespace(
             long_context_kv=SimpleNamespace(enabled=False),
@@ -286,7 +407,8 @@ def test_lane_unsupported_reason(monkeypatch, case, reason):
     got = lane_unsupported_reason(vllm_config)
     assert got is None if reason is None else reason in got
     # A lane that cannot run reserves no PLE lane channel.
-    assert prefill_lane_chunk_tokens(vllm_config) == (4096 if reason is None else 0)
+    # Sized for the full-GPU tier's chunks.
+    assert prefill_lane_chunk_tokens(vllm_config) == (6144 if reason is None else 0)
 
 
 def test_qfn_declares_lane_support():
@@ -323,17 +445,36 @@ def test_worker_reports_jobs_it_cannot_run():
 def test_small_chunk_limit_turns_the_lane_off():
     from types import SimpleNamespace
 
-    from vllm.v1.lane import lane_unsupported_reason, prefill_lane_chunk_tokens
+    from vllm.v1.lane import (
+        lane_unsupported_reason,
+        prefill_lane_chunk_limits,
+        prefill_lane_chunk_tokens,
+    )
 
     cfg = SimpleNamespace(
         kernel_config=SimpleNamespace(long_context_kv=SimpleNamespace(enabled=False)),
         kv_transfer_config=None,
         speculative_config=None,
         scheduler_config=SimpleNamespace(max_num_batched_tokens=256),
-        prefill_lane_config=SimpleNamespace(enabled=True, chunk_tokens=2048),
+        prefill_lane_config=SimpleNamespace(
+            enabled=True, chunk_tokens=2048, chunk_tokens_full=None
+        ),
     )
     assert "under 257" in lane_unsupported_reason(cfg)
     assert prefill_lane_chunk_tokens(cfg) == 0
     cfg.scheduler_config.max_num_batched_tokens = 8192
     assert lane_unsupported_reason(cfg) is None
-    assert prefill_lane_chunk_tokens(cfg) == 2048
+    # Full-GPU chunks default to max_num_batched_tokens.
+    assert prefill_lane_chunk_limits(cfg) == (2048, 8192)
+    assert prefill_lane_chunk_tokens(cfg) == 8192
+
+
+def test_tier_defaults():
+    from vllm.config import PrefillLaneConfig
+
+    config = PrefillLaneConfig(enabled=True)
+    config.resolve({})
+    assert config.sm_tiers == [48] and config.chunk_tokens_full is None
+    config = PrefillLaneConfig(enabled=True, lane_sms=40)
+    config.resolve({"sm_tiers": [64, 32], "chunk_tokens_full": 6144})
+    assert config.sm_tiers == [64, 32] and config.chunk_tokens_full == 6144

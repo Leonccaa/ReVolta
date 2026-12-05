@@ -99,14 +99,26 @@ def test_admission_issues_job_outside_main_batch():
     assert not out.lane_jobs
 
 
+def test_admission_without_decode():
+    """A long prompt takes the lane even when the main path is idle."""
+    scheduler = _scheduler()
+    request = _long()
+    scheduler.add_request(request)
+    out = _step(scheduler)
+
+    assert not out.num_scheduled_tokens
+    assert request.status == RequestStatus.WAITING_FOR_LANE
+    (job,) = out.lane_jobs
+    assert job.end == LONG - 1
+
+
 @pytest.mark.parametrize(
     "case",
-    ["no_decode", "short", "busy", "prompt_logprobs", "unsplittable", "exact_end"],
+    ["short", "busy", "prompt_logprobs", "unsplittable", "exact_end"],
 )
 def test_admission_keeps_normal_path(case):
     scheduler = _scheduler()
-    if case != "no_decode":
-        _decoding(scheduler)
+    _decoding(scheduler)
     if case == "unsplittable":
         # 999 lane tokens cannot be cut into chunks of exactly 257 tokens.
         scheduler.lane.chunk_limit = MIN_LANE_CHUNK_TOKENS

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Prefill lane: long prompts prefill on a side thread while decode goes on.
+"""Prefill lane: long prompts prefill on a side thread beside the main path.
 
 ``PrefillLaneRunner`` shares the main runner's model, draft model and KV
 cache, keeps its own request state, inputs, metadata builders and block
@@ -8,13 +8,22 @@ tables, runs eager, and reruns none of the load-time preparation of shared
 modules. Start-up: ``PrefillLane.create`` (after the main compile warm-up,
 before memory profiling) reserves the lane buffers and runs one forward
 without attention, so the profile counts both; ``finish_setup`` (after the KV
-cache exists) binds the KV cache, runs one full forward and freezes the scope.
+cache exists) binds the KV cache, runs one full forward per SM tier and
+freezes the scope.
+
+Before each chunk the lane picks an SM tier from the main path's load (see
+``select_tier``): the whole GPU, with chunks up to ``chunk_tokens_full``, while
+the main path is idle; a green-context partition, with chunks up to
+``chunk_tokens``, while it runs requests. The load is the number of requests
+in the main path's latest step; the TP ranks take its maximum before each
+chunk, so all of them run the same chunks on the same tier.
 """
 
 from __future__ import annotations
 
 import functools
-from collections.abc import Iterable
+import time
+from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING
 
 import torch
@@ -23,10 +32,14 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.model_executor.offloader import get_offloader, set_offloader
 from vllm.utils.mem_utils import format_gib
-from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
+from vllm.v1.core.sched.output import (
+    CachedRequestData,
+    NewRequestData,
+    SchedulerOutput,
+)
 from vllm.v1.kv_cache_interface import MambaSpec
-from vllm.v1.lane import lane_unsupported_reason, prefill_lane_chunk_tokens
-from vllm.v1.lane.jobs import LaneJob, LaneReport, plan_chunks
+from vllm.v1.lane import lane_unsupported_reason, prefill_lane_chunk_limits
+from vllm.v1.lane.jobs import LaneJob, LaneReport, next_chunk_end, plan_chunks
 from vllm.v1.lane.runtime import LaneRuntime
 from vllm.v1.lane.scope import RunnerScope, lane_reserve, lane_support
 from vllm.v1.worker.gpu.attn_utils import init_attn_backend
@@ -46,19 +59,26 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-__all__ = ["PrefillLane", "PrefillLaneRunner"]
+__all__ = ["PrefillLane", "PrefillLaneRunner", "select_tier"]
 
 # How long an idle step waits for the lane before returning, so an engine with
 # only lane work does not spin (as in PR #71544).
 IDLE_WAIT_S = 0.005
 
 
+def select_tier(main_load: int, num_tiers: int) -> int:
+    """Tier for the next lane chunk, given the requests in the main path's
+    latest step. Tier 0 is the whole GPU, then the restricted tiers from the
+    largest down: no request takes the whole GPU, n requests the n-th
+    restricted tier, the smallest once n exceeds them."""
+    return min(main_load, num_tiers - 1)
+
+
 class PrefillLaneRunner(GPUModelRunner):
     """Model runner for the prefill lane; runs only on the lane thread."""
 
-    def __init__(self, main: GPUModelRunner, chunk_limit: int):
+    def __init__(self, main: GPUModelRunner):
         self.main = main
-        self.chunk_limit = chunk_limit
         self.state_block_size: int | None = None
         # GPUModelRunner.__init__ installs a fresh process-wide offloader; the
         # main runner's stays in place.
@@ -171,62 +191,62 @@ class PrefillLaneRunner(GPUModelRunner):
         after = torch.accelerator.memory_allocated(self.device)
         return torch.accelerator.max_memory_allocated(self.device) - after
 
-    def run_job(self, job: LaneJob) -> None:
-        """Prefill the job's tokens chunk by chunk, then forget the request."""
-        new_req = job.new_req
+    def run_chunk(self, new_req: NewRequestData, lo: int, hi: int) -> None:
+        """Prefill prompt tokens [lo, hi) of the job's request; the first
+        chunk (lo at the job's start) adds the request."""
         req_id = new_req.req_id
-        chunks = plan_chunks(
-            new_req.num_computed_tokens,
-            job.end,
-            limit=self.chunk_limit,
-            state_block_size=self.state_block_size,
-        )
-        assert chunks is not None, "the scheduler admits only plannable jobs"
-        try:
-            for i, (lo, hi) in enumerate(chunks):
-                out = SchedulerOutput.make_empty()
-                if i == 0:
-                    out.scheduled_new_reqs = [new_req]
-                else:
-                    out.scheduled_cached_reqs = CachedRequestData(
-                        req_ids=[req_id],
-                        resumed_req_ids=set(),
-                        new_token_ids=[[]],
-                        all_token_ids={},
-                        new_block_ids=[None],
-                        num_computed_tokens=[lo],
-                        num_output_tokens=[0],
-                    )
-                out.num_scheduled_tokens = {req_id: hi - lo}
-                out.total_num_scheduled_tokens = hi - lo
-                self.execute_model(out)
-                self.sample_tokens(None)
-        finally:
-            self._remove_request(req_id)
+        out = SchedulerOutput.make_empty()
+        if lo == new_req.num_computed_tokens:
+            out.scheduled_new_reqs = [new_req]
+        else:
+            out.scheduled_cached_reqs = CachedRequestData(
+                req_ids=[req_id],
+                resumed_req_ids=set(),
+                new_token_ids=[[]],
+                all_token_ids={},
+                new_block_ids=[None],
+                num_computed_tokens=[lo],
+                num_output_tokens=[0],
+            )
+        out.num_scheduled_tokens = {req_id: hi - lo}
+        out.total_num_scheduled_tokens = hi - lo
+        self.execute_model(out)
+        self.sample_tokens(None)
 
 
 class PrefillLane:
     """The prefill lane of one worker: its thread, scope and runner."""
 
-    def __init__(self, main: GPUModelRunner, partition: SmPartition, chunk_limit: int):
+    def __init__(
+        self,
+        main: GPUModelRunner,
+        tiers: list[SmPartition],
+        chunk_limits: tuple[int, int],
+    ):
         from vllm.v1.worker.workspace import WorkspaceManager
 
         self.main = main
-        self.partition = partition
-        self.scope = RunnerScope(name="prefill_lane", stream=partition.stream)
-        self.chunk_limit = chunk_limit
+        # tiers[0] is the whole GPU, then the restricted tiers, largest first.
+        self.tiers = tiers
+        # The lane thread starts on the full-GPU stream; a job's ready event
+        # is recorded for it.
+        self.scope = RunnerScope(name="prefill_lane", stream=tiers[0].stream)
+        # Largest chunk on a restricted tier and on the full-GPU tier.
+        self.chunk_limit, self.full_chunk_limit = chunk_limits
+        # Requests in the main path's latest step. Written by the worker's
+        # main thread at each step head, read by the lane thread.
+        self.main_load = 0
         # The lane runs eager, so its workspace may grow during the warm-ups,
         # without the device-wide sync of releasing the old buffer.
         self.workspace = WorkspaceManager(main.device, release_on_grow=False)
         self.runtime = LaneRuntime(
             self.scope, workspace_manager=self.workspace, name="prefill-lane"
         )
-        self.runner: PrefillLaneRunner = self.runtime.call(
-            PrefillLaneRunner, main, chunk_limit
-        )
+        self.runner: PrefillLaneRunner = self.runtime.call(PrefillLaneRunner, main)
         self.runtime.call(self.runner.reserve_buffers)
+        # The largest chunk, on the full-GPU stream.
         self.activation_peak: int = self.runtime.call(
-            self.runner.warmup, chunk_limit, True
+            self.runner.warmup, self.full_chunk_limit, True
         )
         # Held through memory profiling so the KV cache leaves room for what
         # the lane allocates after it (released in finish_setup).
@@ -261,11 +281,14 @@ class PrefillLane:
         ):
             reason = "the draft model has no KV-only prefill"
         if reason is None:
-            from vllm.v1.lane.partition import create_partition
+            from vllm.v1.lane.partition import create_partition, full_partition
 
-            assert config.lane_sms is not None  # PrefillLaneConfig.resolve
+            assert config.sm_tiers  # PrefillLaneConfig.resolve
             try:
-                partition = create_partition(main.device, config.lane_sms)
+                tiers = [full_partition(main.device)] + [
+                    create_partition(main.device, sms)
+                    for sms in sorted(config.sm_tiers, reverse=True)
+                ]
             except RuntimeError as e:
                 reason = str(e)
         if reason is not None:
@@ -276,14 +299,16 @@ class PrefillLane:
 
         tp_lane = init_tp_lane_group()
         logger.info("Prefill lane communicator: %s", tp_lane.unique_name)
-        chunk_limit = prefill_lane_chunk_tokens(vllm_config)
-        lane = cls(main, partition, chunk_limit)
+        chunk_limits = prefill_lane_chunk_limits(vllm_config)
+        lane = cls(main, tiers, chunk_limits)
         logger.info(
-            "Prefill lane started: %d of %d SMs, chunks up to %d tokens. Counted "
-            "by memory profiling: %s GiB of lane buffers, %s GiB activation peak.",
-            partition.sms,
-            partition.total_sms,
-            chunk_limit,
+            "Prefill lane started: SM tiers %s of %d, chunks up to %d tokens on "
+            "the full GPU and %d on the others. Counted by memory profiling: "
+            "%s GiB of lane buffers, %s GiB activation peak.",
+            [tier.sms for tier in tiers],
+            tiers[0].total_sms,
+            chunk_limits[1],
+            chunk_limits[0],
             format_gib(lane.scope.reserved_bytes()),
             format_gib(lane.activation_peak),
         )
@@ -300,12 +325,17 @@ class PrefillLane:
 
         def setup() -> int:
             before = torch.accelerator.memory_allocated(device)
-            torch.accelerator.reset_peak_memory_stats(device)
             self.runner.init_kv_cache_from_main()
-            self.runner.warmup(self.chunk_limit, False)
+            peak = self.runner.warmup(self.full_chunk_limit, False)
+            # Each restricted tier's stream once, so what it allocates on
+            # first use (e.g. per-stream library workspaces) is counted here.
+            for tier in self.tiers[1:]:
+                with torch.cuda.stream(tier.stream):
+                    tier.stream.wait_stream(self.scope.stream)
+                    peak = max(peak, self.runner.warmup(self.chunk_limit, False))
             self.scope.freeze()
             self.workspace.lock()
-            return torch.accelerator.max_memory_allocated(device) - before
+            return torch.accelerator.memory_allocated(device) - before + peak
 
         need = self.runtime.call(setup)
         budget = self.post_kv_reserve << 20
@@ -344,7 +374,80 @@ class PrefillLane:
             # event is recorded.
             if job.zero_block_ids:
                 self.main._zero_block_ids(job.zero_block_ids)
-            self.runtime.submit(job.job_id, functools.partial(self.runner.run_job, job))
+            self.runtime.submit(job.job_id, functools.partial(self._run_job, job))
+
+    def _run_job(self, job: LaneJob) -> None:
+        """Prefill the job chunk by chunk, each on the tier the main path's
+        load gives at its start, then forget the request."""
+        runner = self.runner
+        new_req = job.new_req
+        chunks = plan_chunks(
+            new_req.num_computed_tokens,
+            job.end,
+            limit=self.chunk_limit,
+            state_block_size=runner.state_block_size,
+        )
+        assert chunks is not None, "the scheduler admits only plannable jobs"
+        used = [[0, 0.0] for _ in self.tiers]
+        i = 0
+        try:
+            while i < len(chunks):
+                tier = select_tier(self._agreed_main_load(), len(self.tiers))
+                limit = self.full_chunk_limit if tier == 0 else self.chunk_limit
+                j = next_chunk_end(chunks, i, limit)
+                start = time.perf_counter()
+                self._on_stream(
+                    self.tiers[tier].stream,
+                    i == 0,
+                    functools.partial(
+                        runner.run_chunk, new_req, chunks[i][0], chunks[j - 1][1]
+                    ),
+                )
+                used[tier][0] += 1
+                used[tier][1] += time.perf_counter() - start
+                i = j
+        finally:
+            runner._remove_request(new_req.req_id)
+        logger.info(
+            "Prefill lane job %d: %s.",
+            job.job_id,
+            ", ".join(
+                f"{t.sms} SMs {n} chunks {s:.2f} s"
+                for t, (n, s) in zip(self.tiers, used)
+                if n
+            ),
+        )
+
+    def _on_stream(
+        self, stream: torch.cuda.Stream, first: bool, run: Callable[[], None]
+    ) -> None:
+        """Run one chunk on ``stream`` and wait for it, so the next chunk's
+        tier follows the current load and its stream needs no ordering with
+        this one. The first chunk waits for the lane thread's stream, where
+        the job's ready event was waited for."""
+        with torch.cuda.stream(stream):
+            if first and stream is not self.scope.stream:
+                stream.wait_stream(self.scope.stream)
+            try:
+                run()
+            finally:
+                stream.synchronize()
+
+    def _agreed_main_load(self) -> int:
+        """The largest main-path load any TP rank has seen, so all ranks pick
+        the same tier and chunk (each rank reads its own at a different
+        time). Inside the lane scope this is the lane's TP group."""
+        from vllm.distributed.parallel_state import get_tp_group
+
+        load = self.main_load
+        group = get_tp_group()
+        if group.world_size == 1:
+            return load
+        value = torch.tensor([load], dtype=torch.int64)
+        torch.distributed.all_reduce(
+            value, op=torch.distributed.ReduceOp.MAX, group=group.cpu_group
+        )
+        return int(value.item())
 
     def take_report(self, idle: bool) -> LaneReport:
         return self.runtime.take_report(IDLE_WAIT_S if idle else 0.0)

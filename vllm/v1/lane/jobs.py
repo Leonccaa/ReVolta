@@ -61,6 +61,23 @@ def plan_chunks(
     return chunks
 
 
+def next_chunk_end(chunks: list[tuple[int, int]], i: int, limit: int) -> int:
+    """Index after the last of the planned chunks, from ``chunks[i]`` on,
+    that one forward of at most ``limit`` tokens runs.
+
+    The lane plans a job once with its smallest chunk limit and decides,
+    chunk by chunk, how many of the planned chunks the next forward takes:
+    one on a restricted tier, as many as fit in the full-GPU tier's limit
+    there. Every forward thus starts and ends on a planned boundary and keeps
+    the planned rules (minimum size, state alignment, the job's end).
+    """
+    lo = chunks[i][0]
+    j = i + 1
+    while j < len(chunks) and chunks[j][1] - lo <= limit:
+        j += 1
+    return j
+
+
 @dataclass
 class LaneJob:
     """Prefill tokens [new_req.num_computed_tokens, end) of one request."""

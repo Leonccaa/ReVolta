@@ -2,9 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """SM partitions for execution lanes (CUDA green contexts).
 
-A lane's stream is created inside a green context that owns a subset of the
-GPU's SMs, so the lane's kernels, including its NCCL kernels when they are
-launched on that stream, stay on those SMs. The main runner is not confined.
+A restricted lane stream is created inside a green context that owns a subset
+of the GPU's SMs, so the lane's kernels, including its NCCL kernels when they
+are launched on that stream, stay on those SMs. A full-GPU partition is a
+plain non-blocking stream. The main runner is not confined.
 
 Green contexts need a driver with CUDA 12.5 or later (cuGreenCtxStreamCreate).
 Partition sizes follow the per-architecture granularity of
@@ -68,7 +69,8 @@ def partition_status(
 
 @dataclass(eq=False)
 class SmPartition:
-    """A green context with ``sms`` SMs and one non-blocking stream in it."""
+    """A green context with ``sms`` SMs and one non-blocking stream in it, or
+    (``sms == total_sms``) a plain stream on the whole GPU."""
 
     sms: int
     total_sms: int
@@ -92,6 +94,12 @@ def driver_version() -> int:
 
     _check(drv.cuInit(0))
     return int(_check(drv.cuDriverGetVersion()))
+
+
+def full_partition(device: torch.device) -> SmPartition:
+    """The whole GPU: a plain non-blocking stream, not confined."""
+    total = torch.cuda.get_device_properties(device).multi_processor_count
+    return SmPartition(sms=total, total_sms=total, stream=torch.cuda.Stream(device))
 
 
 def create_partition(device: torch.device, sms: int) -> SmPartition:

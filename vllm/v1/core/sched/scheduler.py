@@ -1276,9 +1276,6 @@ class Scheduler(SchedulerInterface):
             # waiting requests that already hold KV (completed async loads,
             # re-queued sessions) go first, so they finish and release it.
             holders_only = False
-            lane_has_decode = self.lane is not None and any(
-                req.num_computed_tokens >= req.num_prompt_tokens for req in self.running
-            )
 
             while (self.waiting or self.skipped_waiting) and token_budget > 0:
                 if len(self.running) == self.max_num_running_reqs:
@@ -1496,9 +1493,7 @@ class Scheduler(SchedulerInterface):
                     and request.request_id
                     not in self.kv_cache_manager.coordinator.exact_end.hits
                 ):
-                    lane_end = self.lane.admit(
-                        request, num_computed_tokens, lane_has_decode
-                    )
+                    lane_end = self.lane.admit(request, num_computed_tokens)
                 # Blocks are allocated now; their tokens are computed later.
                 parked = load_kv_async or lane_end is not None
 

@@ -144,14 +144,11 @@ class PrefillLaneScheduler:
             end = min(end, checkpoint)
         return end
 
-    def admit(
-        self, request: Request, num_computed_tokens: int, has_decode: bool
-    ) -> int | None:
+    def admit(self, request: Request, num_computed_tokens: int) -> int | None:
         """The lane's end for a plain WAITING request, or None to keep it on
         the normal path."""
         if (
             self.unsupported_reason is not None
-            or not has_decode
             or len(self.jobs) >= self.config.max_jobs
             # Not supported in the lane yet: multimodal inputs (deepstack),
             # prompt embeddings, pooling, prompt logprobs.

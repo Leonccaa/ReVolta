@@ -1319,6 +1319,9 @@ class Worker(WorkerBase):
         from vllm.v1.worker.gpu.spec_decode.dflash2.stats import begin_worker_activity
 
         begin_worker_activity(self)
+        if self._prefill_lane is not None:
+            # The lane picks the SM tier of its next chunk from this.
+            self._prefill_lane.main_load = len(scheduler_output.num_scheduled_tokens)
         if scheduler_output.lane_jobs:
             self._submit_lane_jobs(scheduler_output.lane_jobs)
         # ensure any previous non-blocking PP sends are complete

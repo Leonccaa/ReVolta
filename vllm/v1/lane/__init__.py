@@ -44,7 +44,8 @@ def lane_unsupported_reason(vllm_config) -> str | None:
 
 
 def prefill_lane_chunk_tokens(vllm_config) -> int:
-    """Tokens in one prefill-lane chunk, or 0 while the lane cannot run.
+    """Tokens in the largest prefill-lane chunk (the full-GPU tier's), or 0
+    while the lane cannot run.
 
     Lane buffers that must exist before memory profiling (e.g. the PLE
     offload lane channel) are sized from this value.
@@ -52,7 +53,15 @@ def prefill_lane_chunk_tokens(vllm_config) -> int:
     config = vllm_config.prefill_lane_config
     if not config.enabled or lane_unsupported_reason(vllm_config) is not None:
         return 0
-    return _chunk_limit(vllm_config)
+    return prefill_lane_chunk_limits(vllm_config)[1]
+
+
+def prefill_lane_chunk_limits(vllm_config) -> tuple[int, int]:
+    """Largest lane chunk on a restricted tier and on the full-GPU tier."""
+    max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+    full = vllm_config.prefill_lane_config.chunk_tokens_full
+    chunk = _chunk_limit(vllm_config)
+    return chunk, max(min(full or max_tokens, max_tokens), chunk)
 
 
 def _chunk_limit(vllm_config) -> int:

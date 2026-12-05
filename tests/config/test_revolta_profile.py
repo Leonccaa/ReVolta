@@ -2578,6 +2578,24 @@ def test_qwen4_35b_admits_tp2_with_the_tp4_defaults(profile):
         tp4 = Qwen4_35BA3BProfile.env_defaults(config, 4, speculative_method=method)
         tp2 = Qwen4_35BA3BProfile.env_defaults(config, 2, speculative_method=method)
         assert tp2 == tp4
+    # Only the graph reserve of NVFP4 + MTP with a planar cache differs.
+    nvfp4 = _qwen4_35b("modelopt_fp4")
+    for kv in ("int8", "float16"):
+        tp4, tp2 = (
+            Qwen4_35BA3BProfile.env_defaults(
+                nvfp4,
+                tp,
+                speculative_method="mtp",
+                kv_cache_dtype=kv,
+                num_speculative_tokens_per_batch_size=[(1, 1, 3), (2, 4, 2)],
+                num_speculative_tokens=3,
+            )
+            for tp in (4, 2)
+        )
+        if kv == "int8":
+            assert tp4[GRAPH_RESERVE] == "705" and tp2[GRAPH_RESERVE] == "1500"
+            tp2[GRAPH_RESERVE] = tp4[GRAPH_RESERVE]
+        assert tp2 == tp4
     assert Qwen4_35BA3BProfile.admits_parallel(2, 1)
     assert Qwen4_35BA3BProfile.admits_parallel(4, 1)
     assert apply_profile(profile, config, 2, is_sm70=True)

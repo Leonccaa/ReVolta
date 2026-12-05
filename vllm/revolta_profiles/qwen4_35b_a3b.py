@@ -89,14 +89,19 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
     # Images default to 1 MP each (see the ProcessingInfo).
     MM_LIMITS = {"image": 16, "video": 1}
 
+    # A TP2 rank carries twice the TP4 width, and so do its decode graphs:
+    # NVFP4 + MTP with the INT8 cache captured 1.34-1.39 GiB per rank on two
+    # V100s, against the 705 MiB TP4 reserve.
+    TP2_MTP_PLANAR_KV_DEFAULTS = {"VLLM_V2_CUDAGRAPH_MEM_MIB": "1500"}
+
     @classmethod
     def admits_parallel(
         cls, tensor_parallel_size: int, decode_context_parallel_size: int
     ) -> bool:
         # TP2 takes the TP4 env, kernel config, INT8 KV, async MTP and MTP
-        # schedule tables unchanged (the native paths check their own
-        # per-rank shapes). The schedule is to be adjusted after TP2
-        # measurements. TP2 needs DCP 1.
+        # schedule tables (the native paths check their own per-rank
+        # shapes); only the measured graph reserve differs. The schedule is
+        # to be adjusted after TP2 measurements. TP2 needs DCP 1.
         return tensor_parallel_size == 4 or (
             tensor_parallel_size == 2 and decode_context_parallel_size == 1
         )
@@ -188,6 +193,8 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
                         num_speculative_tokens_per_batch_size, num_speculative_tokens
                     )
                 )
+                if tensor_parallel_size == 2:
+                    defaults.update(cls.TP2_MTP_PLANAR_KV_DEFAULTS)
         elif quantization == "fp8" and speculative_method == "dflash":
             # Not measured with FP8 weights: the NVFP4 values, since the
             # graphs follow the speculative method rather than the format.

@@ -912,7 +912,6 @@ class CustomAllreduce:
                     not self.sm70_pcie_switch_max_bytes
                     or inp_size <= self.sm70_pcie_switch_max_bytes
                 )
-                and inp_size < self.dispatch_max_size
                 and self._tp2_push_ar_active(inp)
                 and is_weak_contiguous(inp)
             )

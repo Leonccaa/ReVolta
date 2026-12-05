@@ -1499,8 +1499,10 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         ):
             return False
 
-        # Eight rows exercise the folded layout. The expansion kernel's key
-        # is independent of row count, so no long model prefill is needed.
+        # Eight rows exercise the folded layout the runtime uses for this TP
+        # size (folded8 at TP4, folded4 at TP2). The expansion kernel's key is
+        # independent of row count, so no long model prefill is needed.
+        folded8 = indexer.prefill_tp_group.world_size == 4
         rows = 8
         out = self.topk_indices_buffer[:rows]
         blocks = out.new_zeros((rows, indexer.token_topk // indexer.compress_ratio))
@@ -1513,7 +1515,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             indexer.compress_ratio,
             indexer.token_topk,
             out,
-            folded8=True,
+            folded8=folded8,
+            folded4=not folded8,
         )
         return True
 

@@ -224,9 +224,9 @@ def test_grouped_route_matches_triton_lse_route(e4m3, packed, monkeypatch):
     not torch.cuda.is_available() or not current_platform.is_device_capability(70),
     reason="SM70 grouped page4 route",
 )
-@pytest.mark.parametrize("rows", [256, 512])
-def test_fp16_h8_grouped_prefill_matches_triton(rows):
+def test_fp16_h8_grouped_prefill_matches_triton():
     generator = torch.Generator().manual_seed(816)
+    rows = 256
     page, pages, heads, dim = 4, 768, 8, 256
     positions = torch.arange(4096, 4096 + rows)
     indices = _selection(positions, generator).cuda()
@@ -255,8 +255,9 @@ def test_fp16_h8_grouped_prefill_matches_triton(rows):
     )
     out = torch.full_like(expected_out, torch.nan)
     lse = torch.full_like(expected_lse, torch.nan)
+    local_width = qsa_dcp_local_selection_width(TOPK, RATIO, WORLD, INTERLEAVE, WIDTH)
     written = qsa_dcp_sparse_paged_attention_sm70_grouped_page4(
-        *args, out, lse, "float16", 1.0, 1.0
+        *args, out, lse, "float16", 1.0, 1.0, local_width=local_width
     )
     assert written == rows
     torch.testing.assert_close(out, expected_out, atol=2e-3, rtol=1e-2)

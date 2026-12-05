@@ -4,7 +4,9 @@
 
 from dataclasses import replace
 from types import SimpleNamespace
+from uuid import uuid4
 
+import numpy as np
 import pydantic
 import pytest
 import torch
@@ -26,6 +28,8 @@ from vllm.v1.core.long_context_kv import (
     validate_long_context_plan,
 )
 from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.kv_offload.cpu.gpu_worker import compute_sub_block_ptrs
+from vllm.v1.kv_offload.host.region import host_region_layout
 
 from .long_context_kv_utils import (
     INDEX_BLOCK_BYTES,
@@ -62,6 +66,137 @@ def geometry(*, max_model_len=MI, speculative_blocks=7, num_spec=7):
     return replace(
         get_long_context_geometry(config, groups), hot_staged_writethrough=True
     )
+
+
+@pytest.mark.parametrize("dedup", [False, True])
+@pytest.mark.parametrize("dcp", [1, 2])
+@pytest.mark.parametrize("replicas", [1, 2])
+def test_host_replica_addresses(dedup, dcp, replicas):
+    settings = LongContextKVConfig(
+        enabled=True,
+        host_kv_dedup_replicas=dedup,
+        host_pool_tokens=17 * SPAN,
+        hot_pool_gib=0.3,
+    )
+    config = production_config(
+        long_context=settings, max_model_len=2 * SPAN, max_num_seqs=1
+    )
+    config.model_config.original_max_model_len = config.model_config.max_model_len
+    config.parallel_config.decode_context_parallel_size = dcp
+    config.model_config.get_total_num_kv_heads = lambda: WORKERS // replicas
+    specs = production_specs(drafter=False, speculative_blocks=0)
+    specs = {
+        name: replace(spec, block_size=SPAN // dcp)
+        if type(spec) is FullAttentionSpec
+        else spec
+        for name, spec in specs.items()
+    }
+    (cfg,) = get_kv_cache_configs(config, [specs], [GPU_BUDGET])
+    plan = cfg.long_context_plan
+    layout = host_region_layout(cfg, uuid4().hex)
+    effective = 2 if dedup and dcp == 1 and replicas == 2 else 1
+    assert layout.replicas == effective
+    assert plan.host_history_blocks == 17
+    if effective == 1:
+        assert layout.num_pages == 17
+        assert plan.host_pool_bytes == 17 * WORKERS * layout.worker_bytes
+        config.kernel_config.long_context_kv = replace(
+            settings, host_kv_dedup_replicas=False
+        )
+        (baseline,) = get_kv_cache_configs(config, [specs], [GPU_BUDGET])
+        assert plan == baseline.long_context_plan
+        assert plan.describe() == baseline.long_context_plan.describe()
+    else:
+        assert layout.num_pages == 18 + 2 * plan.host_component_pages
+    # Keep the fixture's actual strides and payloads with a small mmap.
+    layout = replace(layout, num_pages=8)
+    width = layout.worker_bytes
+    stride = WORKERS * width // effective
+    offsets: dict[int, list[int]] = {p: [] for p in (2, 3, 4, 6)}
+    owner = layout.open(None)
+    try:
+        for rank in range(WORKERS):
+            region = layout.open(rank)
+            try:
+                base = region._base.data_ptr()
+                main = region.create_next_view(layout.main_bytes)
+                index = region.create_next_view(layout.index_bytes[0])
+                component = region.create_view_at(0, layout.component_bytes)
+                # MAIN pages at 2,3, STATE at 4 and DRAFT at 6. Use the
+                # component transport's actual pointer computation.
+                for page_id in (2, 3):
+                    offset = page_id * stride + (rank // effective) * width
+                    assert main[page_id].data_ptr() - base == offset
+                    assert (
+                        index[page_id].data_ptr() - base == offset + layout.main_bytes
+                    )
+                    offsets[page_id].append(offset)
+                ptrs = np.empty(2, dtype=np.int64)
+                compute_sub_block_ptrs(np.array([4, 6]), 1, ptrs, component)
+                for page_id, ptr in zip((4, 6), ptrs.tolist()):
+                    offset = page_id * stride + rank * width
+                    assert ptr - base == offset
+                    offsets[page_id].append(offset)
+            finally:
+                del main, index, component
+                region.cleanup()
+        for page_id, slots in offsets.items():
+            expected = WORKERS // effective if page_id in (2, 3) else WORKERS
+            assert len(set(slots)) == expected
+        occupied = sorted((offsets[p][0], offsets[p][-1] + width) for p in offsets)
+        assert all(a[1] <= b[0] for a, b in zip(occupied, occupied[1:]))
+    finally:
+        owner.cleanup()
+
+
+def test_host_replica_switch_inert_on_gpu():
+    settings = LongContextKVConfig(
+        enabled=True, main_kv_placement="gpu", host_store_gib=64, hot_pool_gib=0.5
+    )
+    geo = replace(geometry(), dcp_world_size=1, host_kv_replicas=2)
+    baseline = plan_long_context_capacity(settings, geo, GPU_BUDGET, 16)
+    enabled = plan_long_context_capacity(
+        replace(settings, host_kv_dedup_replicas=True), geo, GPU_BUDGET, 16
+    )
+    assert enabled == baseline
+    assert enabled.geometry.host_kv_replicas == 1
+
+
+@pytest.mark.parametrize(
+    "pool_gib,span,layers,state_pages,legacy_pages,main_pages",
+    [(64, 1072, 11, 272, 2634, 4723), (107, 1616, 13, 128, 2472, 4687)],
+)
+def test_host_replica_capacity(
+    pool_gib, span, layers, state_pages, legacy_pages, main_pages
+):
+    # INT8 planar K/V uses 520 B per rank-local token and layer. The INT8
+    # index stores 132 B per compressed group of four. One layer is MTP.
+    geo = replace(
+        geometry(),
+        block_tokens=span,
+        dcp_world_size=1,
+        hot_kv_heads=1,
+        hot_layers=layers,
+        main_kv_bytes_per_block=layers * span * 520,
+        logical_index_bytes_per_block=layers * (span // 4) * 132,
+        state_bytes_per_block=(layers - 1) * span * 520,
+        host_component_bytes_per_block=(layers - 1) * span * 520,
+        host_kv_replicas=2,
+    )
+    settings = LongContextKVConfig(
+        enabled=True, host_store_gib=pool_gib, state_blocks=state_pages
+    )
+    before = plan_long_context_capacity(settings, geo, GPU_BUDGET, 16)
+    after = plan_long_context_capacity(
+        replace(settings, host_kv_dedup_replicas=True), geo, GPU_BUDGET, 16
+    )
+    assert before.host_history_blocks == legacy_pages
+    assert after.host_page_blocks == main_pages
+    assert after.host_component_pages == state_pages
+    assert after.host_pool_bytes == before.host_pool_bytes <= pool_gib * GiB
+    assert f"MAIN {main_pages:,} pages" in after.describe()
+    assert f"{span:,} tokens/page, {main_pages * span:,} tokens" in after.describe()
+    assert f"STATE/DRAFT budget {state_pages:,} full rows" in after.describe()
 
 
 def test_production_geometry_reproduces_the_m0_ledger():

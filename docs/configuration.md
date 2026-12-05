@@ -432,6 +432,7 @@ These variables log, dump or switch internal paths for development. Leave them u
 - `VLLM_DFLASH_DEBUG_CORRUPTION`, `VLLM_DFLASH_DISABLE_AUX_OUTPUTS`, `VLLM_DFLASH_DUMP_DRAFT_LOGITS`, `VLLM_DFLASH_DUMP_FIRST_PASS`: DFlash diagnostics for Model Runner V1 only; no effect on Qwen3.8 Flash-Next, which runs Model Runner V2
 - `VLLM_DFLASH_PROFILE`, `VLLM_DFLASH_PROFILE_LOG_INTERVAL`: DFlash and DFlash2 proposal timing log and its interval
 - `VLLM_SM70_GDN_CPU_SPEC_QSL_CHECK_FILE`: validation file for `VLLM_SM70_GDN_CPU_SPEC_QSL`; do not set it for timing runs
+- `VLLM_SM70_HOST_KV_COMPARE_REPLICAS`: Set 1 to log mismatches between encoded K/V and scale rows from same-head DCP1 Host KV replicas. Works with either host layout. The readback adds latency.
 - `VLLM_SM70_MTP_DYNAMIC_DRAFT_VOCAB_FULL_REFRESH_INTERVAL`, `VLLM_SM70_MTP_DYNAMIC_DRAFT_VOCAB_FUSED_PROPOSAL`, `VLLM_SM70_MTP_DYNAMIC_DRAFT_VOCAB_GPU_LRU`, `VLLM_SM70_MTP_DYNAMIC_DRAFT_VOCAB_PREFILL_TOPK`: Model Runner V1 only; setting one with Model Runner V2 is an error
 - `VLLM_SM70_MTP_DYNAMIC_DRAFT_VOCAB_TAIL_SIZE`, `VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING`, `VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_SIZE`: experimental MTP draft vocabulary shortlist, outside release acceptance; it needs a ranking file that ReVolta does not provide
 - `VLLM_SM70_QWEN_GDN_DISABLE_FULL_FORWARD`, `VLLM_SM70_QWEN_GDN_FULL_FORWARD`, `VLLM_SM70_QWEN_GDN_SPEC_CORE_OP`: GDN compile-boundary diagnostics; the image sets 0

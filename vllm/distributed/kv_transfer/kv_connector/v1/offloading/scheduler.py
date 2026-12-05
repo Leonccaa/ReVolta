@@ -13,6 +13,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadat
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
+    ReplicaWriteHashes,
     ReqId,
     TransferJob,
 )
@@ -63,6 +64,31 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request
 
 logger = init_logger(__name__)
+
+
+def _log_replica_write_differences(reports: ReplicaWriteHashes) -> None:
+    for (step, rank), first in reports.items():
+        # TP is the innermost worker dimension and R=2 pairs adjacent ranks.
+        if rank % 2 or (step, rank + 1) not in reports:
+            continue
+        second = reports[step, rank + 1]
+        mismatches: dict[tuple[str, int], int] = {}
+        for row_key in first.keys() | second.keys():
+            if first.get(row_key) != second.get(row_key):
+                layer, page, _ = row_key
+                mismatches[layer, page] = mismatches.get((layer, page), 0) + 1
+        for (layer, page), rows in sorted(mismatches.items()):
+            logger.warning(
+                "Host KV replica write mismatch: step=%d ranks=%d/%d "
+                "page=%d layer=%s rows=%d",
+                step,
+                rank,
+                rank + 1,
+                page,
+                layer,
+                rows,
+            )
+
 
 # Unified pools retain their existing integer identity. Split pools must carry
 # the segment through every store fence, including destinations and zeroing.
@@ -2988,6 +3014,8 @@ class OffloadingConnectorScheduler:
         if not isinstance(meta, OffloadingWorkerMetadata):
             assert meta is None
             meta = OffloadingWorkerMetadata()
+        if meta.replica_write_hashes is not None:
+            _log_replica_write_differences(meta.replica_write_hashes)
         completed_receive_reqs = set()
         completed_jobs = dict(meta.completed_jobs)
         receive_candidates = self._receive_waiting.copy()

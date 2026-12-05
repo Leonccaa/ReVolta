@@ -437,7 +437,7 @@ def test_m6b_leased_pages_restore_into_history_ids_without_transferring_ownershi
     assert not pool._leases
 
 
-def _planar_history_roundtrip(device, rank):
+def _planar_history_roundtrip(device, rank, replicas=1):
     from uuid import uuid4
 
     from vllm.v1.attention.kv_codecs import INT8 as codec
@@ -451,12 +451,15 @@ def _planar_history_roundtrip(device, rank):
         kv_heads=2,
         head_dim=256,
         dtype=codec.storage_dtype,
-        dcp_world_size=2,
-        dcp_rank=rank,
+        dcp_world_size=2 if replicas == 1 else 1,
+        dcp_rank=rank if replicas == 1 else 0,
         interleave=2,
         layout_cache_dtype=codec.name,
+        staged_writethrough=replicas == 2,
     )
-    layout = HostRegionLayout(uuid4().hex, 8, 2, shape.page_bytes, (96,))
+    layout = HostRegionLayout(
+        uuid4().hex, 8, 2 * replicas, shape.page_bytes, (96,), replicas=replicas
+    )
     owner = layout.open(None)
     store = HostHistoryStore(
         shape,
@@ -482,7 +485,8 @@ def _planar_history_roundtrip(device, rank):
         store.bind_pages([(1, 4)])
         store.begin_blocks([1])
         expected_rows: dict[int, tuple[torch.Tensor, ...]] = {}
-        for step, length in enumerate((39, 39, 7)):
+        long_length = 39 if replicas == 1 else 19
+        for step, length in enumerate((long_length, long_length, 7)):
             store.decode_fast = step > 0
             if step == 2:
                 # Cancel/reuse: retire residency and readiness before a short tail.
@@ -491,19 +495,27 @@ def _planar_history_roundtrip(device, rank):
                 assert not store.ready[24:48].any()
                 assert (layer.group_to_slot[6:12] == -1).all()
                 expected_rows.clear()
-            positions = range(35, 39) if step == 1 else range(length)
+            positions = range(length - 4, length) if step == 1 else range(length)
             source = torch.arange(len(positions) * 512).reshape(-1, 2, 256)
             key = ((source % 997 - 498).float() * (step + 1) / 17).half().to(device)
             value = (key.float() * -0.375 + step).half()
             key[0].zero_()
-            slots = torch.tensor(
-                [
-                    24 + t // 4 * 2 + t % 2 if t % 4 // 2 == rank else -1
-                    for t in positions
-                ],
-                dtype=torch.int64,
-                device=device,
-            )
+            slot_ids = [
+                (24 + t // 4 * 2 + t % 2 if t % 4 // 2 == rank else -1)
+                if replicas == 1
+                else 24 + t
+                for t in positions
+            ]
+            slots = torch.tensor(slot_ids, dtype=torch.int64, device=device)
+            if replicas == 2 and step == 0:
+                store.prepare_write(slot_ids)
+                assert store.write_plan is not None
+                assert all(
+                    copy.destination // layout.row_bytes == 4
+                    for copy in store.write_plan.copies
+                )
+            else:
+                store.write_plan = None
             encoded = [*codec.encode(key.cpu()), *codec.encode(value.cpu())]
             layer.write(
                 key,
@@ -519,6 +531,12 @@ def _planar_history_roundtrip(device, rank):
                 event.synchronize()
             page = 2 if step == 2 else 4
             page_layout = shape.page_layout(8)
+            assert layer.host_view[page, 0].data_ptr() == (
+                store.region._base.data_ptr()
+                + page * layout.row_bytes
+                + rank // replicas * layout.worker_bytes
+                + page_layout.page_size_bytes
+            )
             for row, slot in enumerate(slots.tolist()):
                 if slot < 0:
                     continue
@@ -588,3 +606,7 @@ def _planar_history_roundtrip(device, rank):
 @pytest.mark.parametrize("rank", [0, 1])
 def test_planar_write_gather_tail_and_recycle(rank):
     _planar_history_roundtrip("cpu", rank)
+
+
+def test_half_row_staged_uva_and_gather():
+    _planar_history_roundtrip("cpu", rank=3, replicas=2)

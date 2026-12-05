@@ -40,6 +40,7 @@ import os
 import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -68,6 +69,9 @@ from .budget import (
 )
 from .pool import HostKVResourceError, UnsupportedHostKVConfig, _check_product
 from .staged_write import WritePlan
+
+if TYPE_CHECKING:
+    from .replica_debug import ReplicaWriteDebug
 
 # Row-group size of union windows and the masking of other windows' rows.
 # Module constants only so mutation tests can show the tests depend on them.
@@ -469,6 +473,7 @@ class HostHistoryStore:
         if device.type == "cpu" and os.environ.get("TRITON_INTERPRET") != "1":
             raise ValueError("CPU host history fixtures require TRITON_INTERPRET=1")
         self.shape, self.device, self.debug = shape, device, debug
+        self.replica_debug: ReplicaWriteDebug | None = None
         # Long-context host KV decode fast path; read once per process, like
         # the interpreter gates around this store.
         self.decode_fast = envs.VLLM_SM70_HOST_DECODE_FAST
@@ -1316,6 +1321,16 @@ class HostHistoryLayer:
             if active.unique().numel() != active.numel():
                 raise ValueError("duplicate host history write slot")
         store = self.store
+        if store.replica_debug is not None:
+            store.replica_debug.record(
+                self.index,
+                key,
+                value,
+                key_scale,
+                value_scale,
+                slot_mapping,
+                store.page_of,
+            )
         plan = store.write_plan if s.staged_writethrough else None
         if (
             plan is not None

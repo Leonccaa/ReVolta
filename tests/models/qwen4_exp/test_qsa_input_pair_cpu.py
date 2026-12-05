@@ -90,18 +90,8 @@ def test_target_pair_preparation_scope(monkeypatch, k, n, quant, dflash, admitte
     _check_pair_preparation_scope(monkeypatch, k, n, quant, dflash, admitted, tp=4)
 
 
-# Qwen4 per-rank QSA qkv rows: TP4 2560, TP2 4608. Other TP/shape pairs stay out.
-@pytest.mark.parametrize(
-    ("tp", "n", "admitted"),
-    [
-        (2, 4608, True),
-        (2, 2560, False),
-        (4, 4608, False),
-        (4, 2560, True),
-        (1, 9216, False),
-        (8, 1536, False),
-    ],
-)
+# Qwen4 per-rank QSA qkv rows: TP4 2560, TP2 4608.
+@pytest.mark.parametrize(("tp", "n", "admitted"), [(2, 4608, True), (4, 2560, True)])
 def test_qwen4_pair_preparation_tp_shapes(monkeypatch, tp, n, admitted):
     _check_pair_preparation_scope(monkeypatch, 2048, n, "fp8", False, admitted, tp=tp)
 

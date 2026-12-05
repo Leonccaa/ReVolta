@@ -1219,12 +1219,9 @@ def enable_qwen38_sm70_fp16_gemv(
             ):
                 continue
             shapes = (qkv.weight.shape, index.weight.shape)
-            tp = vllm_config.parallel_config.tensor_parallel_size
-            if (
-                (tp == 4 and shapes == _QWEN4_QSA_INPUT_SHAPES)
-                or (tp == 2 and shapes == _QWEN4_QSA_INPUT_SHAPES_TP2)
-            ) or (
-                shapes == ((3584, 2560), (640, 2560))
+            if shapes in (_QWEN4_QSA_INPUT_SHAPES, _QWEN4_QSA_INPUT_SHAPES_TP2) or (
+                vllm_config.parallel_config.tensor_parallel_size == 4
+                and shapes == ((3584, 2560), (640, 2560))
                 and vllm_config.model_config.quantization == "modelopt_fp4"
                 and vllm_config.speculative_config.use_qwen4_exp_mtp()
             ):

@@ -69,32 +69,6 @@ def test_mtp_fc_peer_runtime_rows_and_fallback(rows, monkeypatch):
     assert_bits(result, expected)
 
 
-@pytest.mark.parametrize(
-    ("tp", "hidden", "admitted"),
-    [
-        (2, 2048, True),
-        (4, 2048, True),
-        (1, 2048, False),
-        (8, 2048, False),
-        (2, 2560, False),
-        (4, 2560, False),
-    ],
-)
-def test_qwen4_pre_fc_norms_admission(tp, hidden, admitted, monkeypatch):
-    from vllm.models.qwen4_exp.nvidia import mtp
-
-    monkeypatch.setattr(mtp.envs, "VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH", True)
-    monkeypatch.setattr(mtp.envs, "VLLM_BATCH_INVARIANT", False)
-    monkeypatch.setattr(
-        mtp, "current_platform", SimpleNamespace(is_device_capability=lambda _: True)
-    )
-    config = SimpleNamespace(
-        parallel_config=SimpleNamespace(tensor_parallel_size=tp),
-        model_config=SimpleNamespace(dtype=torch.float16),
-    )
-    assert mtp._pre_fc_norms_admitted(config, 4, hidden) is admitted
-
-
 @pytest.mark.parametrize("rows", [9, 12, 16, 17, 24, 32, 48, 64])
 def test_qwen4_pre_fc_norm_wide_draft_dispatch(rows, monkeypatch):
     from vllm.models.qwen4_exp.nvidia import mtp

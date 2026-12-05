@@ -458,18 +458,6 @@ def _make_draft_vllm_config(
     return draft_vllm_config
 
 
-def _pre_fc_norms_admitted(vllm_config: VllmConfig, hc_count: int, hidden: int) -> bool:
-    # The fused norms are replicated per rank; TP2 and TP4 share the geometry.
-    return (
-        envs.VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH
-        and not envs.VLLM_BATCH_INVARIANT
-        and (hc_count, hidden) == (4, 2048)
-        and vllm_config.parallel_config.tensor_parallel_size in (2, 4)
-        and vllm_config.model_config.dtype == torch.float16
-        and current_platform.is_device_capability(70)
-    )
-
-
 @support_torch_compile(
     dynamic_arg_dims={
         "input_ids": 0,
@@ -501,8 +489,14 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             and (self.hc_count, self.hidden_size) == (4, 2560)
             and get_tp_hc_ll() is not None
         )
-        self._sm70_mtp_pre_fc_norms = _pre_fc_norms_admitted(
-            vllm_config, self.hc_count, self.hidden_size
+        self._sm70_mtp_pre_fc_norms = (
+            envs.VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH
+            and not envs.VLLM_BATCH_INVARIANT
+            and (self.hc_count, self.hidden_size) == (4, 2048)
+            # The fused norms are replicated per rank: TP2 and TP4 match.
+            and vllm_config.parallel_config.tensor_parallel_size in (2, 4)
+            and model_config.dtype == torch.float16
+            and current_platform.is_device_capability(70)
         )
 
         self.embed_tokens = VocabParallelEmbedding(self.vocab_size, self.hidden_size)

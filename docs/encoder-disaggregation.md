@@ -64,12 +64,18 @@ vllm serve-epd /data/revolta/views/target-512k --encoder-device cpu --dtype half
 
    Add `--video-pruning` if a Flash-Next encoder will run with `--video-pruning-rate` above 0; only the PyTorch backend supports that. Copy the directory to the encoder host and **serve it under the same path string** that the inference server uses as `--model` (here `/data/revolta/views/target-512k`), for example by mounting it at that path in a container.
 
-2. **Install on the encoder host.** On a host without an NVIDIA GPU, install `revolta-encoder`, the pure-Python package of the same release, preferably at the same version as `revolta` on the inference server (another release works if it has the same EC protocol version). On Linux, install the CPU build of PyTorch first so that pip does not fetch the CUDA build:
+2. **Install on the encoder host.** On a host without an NVIDIA GPU, install `revolta-encoder`, the pure-Python package of the same release, preferably at the same version as `revolta` on the inference server (another release works if it has the same EC protocol version). `revolta-encoder` is not on PyPI yet: until the 0.2.2 release publishes it there, build and install it from a checkout of the release tag. On Linux, install the CPU build of PyTorch first so that pip does not fetch the CUDA build, then the build tools, so that the build uses that PyTorch:
 
    ```bash
+   version=0.2.2rc3   # the release tag of the inference server, without the leading v
    pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu   # Linux only
-   pip install revolta-encoder==0.2.2
+   pip install "setuptools>=77.0.3,<81" setuptools-scm setuptools-rust packaging wheel jinja2 cmake ninja "patchelf>=0.19.1.0"
+   git clone --depth 1 --branch "v$version" https://github.com/Leonccaa/ReVolta.git
+   cd ReVolta
+   VLLM_TARGET_DEVICE=empty SETUPTOOLS_SCM_PRETEND_VERSION=$version pip install . --no-build-isolation
    ```
+
+   `VLLM_TARGET_DEVICE=empty` makes the build produce the `revolta-encoder` package instead of `revolta`; it compiles nothing and needs no CUDA Toolkit. The pip installation from PyPI (`pip install revolta-encoder==0.2.2`) will be available with the 0.2.2 release.
 
    `revolta-encoder` selects the CPU platform when no accelerator is present. To run a CPU encoder on a host that has NVIDIA GPUs and the full `revolta` package, start it with `VLLM_TARGET_DEVICE=cpu`.
 
@@ -111,6 +117,8 @@ The encoder hands its embeddings to the inference server through one of two conn
 - **A pause on the first connection.** The first transfer, and the first one after the encoder restarts, waits while the two sides exchange their memory descriptors.
 - **A larger encoder cache on the encoder.** With NIXL the encoder does not look up its own `ec_cpu_bytes` region to skip an image it has already encoded; it reuses an image only while the image is in its GPU encoder cache, whose size follows the encoder's `--max-num-batched-tokens`. At 8,192 tokens that cache holds about one large image, so the images of a multi-image request push each other out and are all encoded again on every request: in our tests with 16 MP images, a six-image request took 72–79 s, against 22 s with the shared directory. Start the encoder with `--max-num-batched-tokens 131072` or another value large enough for a request's images; the same request then took 21.9 s, with already-seen images encoded in about 0.2 s, for about 5 GB more GPU memory on an RTX 3090. The shared directory does not need this, since its encoder skips an image whose file already exists, and `serve-epd` always uses the shared directory.
 
+**NIXL is not installed with ReVolta.** The public image and the `revolta` and `revolta-encoder` wheels do not include it. To use `ec_enable_nixl`, install a NIXL release that matches the PyTorch version in your environment (`nixl` or, for CUDA hosts, `nixl-cu12`, from PyPI) on both hosts yourself.
+
 The [proxy README](../examples/disaggregated/disaggregated_encoder/README.md) has the sizing rules and NIXL's open issues.
 
 **The shared directory's costs**:
@@ -124,7 +132,7 @@ The encoder instance has two ways to run the vision encoder. Both are selected o
 
 | | PyTorch (default) | libmtmd |
 | --- | --- | --- |
-| Install | nothing extra | with `revolta-encoder`: `pip install "revolta-encoder[mtmd]==0.2.2"`; in an environment with `revolta`: `pip install revolta-mtmd-libs==0.12931.0` |
+| Install | nothing extra | the `revolta-mtmd-libs` package, built from source for now: see [Installing libmtmd](#installing-libmtmd) |
 | Select | nothing to set | `--mm-encoder-backend mtmd` on the encoder (with `serve-epd`: `--encoder-args='--mm-encoder-backend mtmd'`) |
 | Runs on | NVIDIA GPUs with `revolta`; the CPU on Linux x86_64 and macOS arm64, computing in FP32 | Linux x86_64 with glibc 2.34 or later (CPU), macOS 14 or later on Apple Silicon (Metal) |
 | Extra files | none | none to download: the first start writes a small vocabulary file and an F16 projector file from your checkpoint to `VLLM_CACHE_ROOT` |
@@ -134,6 +142,19 @@ The encoder instance has two ways to run the vision encoder. Both are selected o
 libmtmd is the multimodal library of [llama.cpp](https://github.com/ggml-org/llama.cpp). The optional `revolta-mtmd-libs` package carries its official prebuilt b12931 libraries unchanged (MIT license). Do not install `revolta-encoder` into the same environment as `revolta`: both provide the `vllm` package. On Debian and Ubuntu libmtmd also needs the system package `libgomp1`; the encoder names a missing system library at startup. Its precision, its limits and how to raise the image budget for it are in [Multimodal input limits](multimodal.md#libmtmd-for-cpu-encoder-only-instances).
 
 The two backends produce embeddings that differ by a few percent, a difference of the same order as FP16 against FP32 encoding. On one of our test images, FP16 rounding of the input alone changes a single image token strongly, in V100 PyTorch FP16 as much as in libmtmd. For Hy4-flash, libmtmd uses the tanh approximation of GELU in the vision MLP, where the reference uses the exact function ([llama.cpp #33573](https://github.com/ggml-org/llama.cpp/issues/33573)).
+
+### Installing libmtmd
+
+`revolta-mtmd-libs` is not on PyPI yet either; until the 0.2.2 release publishes it, build the wheel from the official llama.cpp archive with the script in the source checkout (the `ReVolta` directory of [Separate hosts](#separate-hosts); on a host with `revolta`, clone the same tag). The script checks the archive's SHA-256 against the pinned value. It works in an environment with `revolta-encoder` or with `revolta`:
+
+```bash
+mkdir llama-archive
+curl -L -o llama-archive/llama-b12931-bin-ubuntu-x64.tar.gz https://github.com/ggml-org/llama.cpp/releases/download/b12931/llama-b12931-bin-ubuntu-x64.tar.gz
+python tools/mtmd_libs/build.py llama-archive mtmd-wheels linux
+pip install mtmd-wheels/revolta_mtmd_libs-0.12931.0-*.whl
+```
+
+On macOS arm64, download `llama-b12931-bin-macos-arm64.tar.gz` instead (same URL pattern) and pass `macos` as the last argument.
 
 ## How fast is a CPU or Mac encoder
 

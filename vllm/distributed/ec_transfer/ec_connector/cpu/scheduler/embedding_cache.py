@@ -83,6 +83,11 @@ class EmbeddingCache:
         with self._lock:
             return len(self._entries) != len(self._entries_free_list)
 
+    def num_held_entries(self) -> int:
+        """Number of entries that are not-ready or pinned."""
+        with self._lock:
+            return len(self._entries) - len(self._entries_free_list)
+
     def alloc(
         self, key: str, n_blocks: int, shape: tuple[int, int] | None = None
     ) -> CacheEntry | None:

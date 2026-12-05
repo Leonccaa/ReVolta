@@ -619,6 +619,12 @@ async def fanout_encoder_primer(
             e_urls, encoder_rr_idx, len(mm_items)
         )
 
+    video_ordinals = {
+        idx: ordinal
+        for ordinal, idx in enumerate(
+            i for i, item in enumerate(mm_items) if item["type"] == "video_url"
+        )
+    }
     groups: list[tuple[str, list[int]]] = []
     image_groups: dict[str, list[int]] = {}
     for idx, (item, target_url) in enumerate(zip(mm_items, url_cycle)):
@@ -693,6 +699,15 @@ async def fanout_encoder_primer(
         ):
             if key in orig_request:
                 encoder_req[key] = orig_request[key]
+        mm_kwargs = encoder_req.get("mm_processor_kwargs")
+        if mm_kwargs and mm_kwargs.get("second_per_grid_ts") is not None:
+            # One value per video of the whole request: a child carries only
+            # its own video's, and an image child none.
+            mm_kwargs = dict(mm_kwargs)
+            seconds = mm_kwargs.pop("second_per_grid_ts")
+            if indices[0] in video_ordinals:
+                mm_kwargs["second_per_grid_ts"] = [seconds[video_ordinals[indices[0]]]]
+            encoder_req["mm_processor_kwargs"] = mm_kwargs
         if consumer_zmq is not None:
             # Feature positions, not source UUIDs: processing options rehash
             # UUIDs and a video with audio produces two features.

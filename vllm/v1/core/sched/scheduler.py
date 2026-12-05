@@ -3732,6 +3732,8 @@ class Scheduler(SchedulerInterface):
         stale vision embeddings are not reused.
         """
         self.encoder_cache_manager.reset()
+        if self.ec_connector is not None:
+            self.ec_connector.reset_encoder_cache()
 
     def _collect_kv_connector_stats(
         self, kv_connector_output: KVConnectorOutput | None

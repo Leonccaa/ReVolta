@@ -3,6 +3,7 @@
 """Shared config builders for EC connector unit tests."""
 
 import uuid
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import torch
@@ -78,3 +79,9 @@ def create_ec_vllm_config(
     vllm_config.model_config = model_config
     vllm_config.instance_id = f"ec-test-{uuid.uuid4()}"
     return vllm_config
+
+
+def scheduler_step(freed: tuple[str, ...] = ()) -> SimpleNamespace:
+    """The SchedulerOutput fields the ECCPU scheduler reads: the mm_hashes
+    the encoder cache freed this step."""
+    return SimpleNamespace(free_encoder_mm_hashes=list(freed))

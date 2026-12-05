@@ -641,6 +641,12 @@ class Worker(WorkerBase):
             profile_torch_peak = torch.accelerator.memory_stats(self.device).get(
                 "allocated_bytes.all.peak", 0
             )
+            if self.use_v2_model_runner:
+                # MRV2 restarts the peak after profiling the encoder.
+                profile_torch_peak = max(
+                    profile_torch_peak,
+                    cast(Any, self.model_runner).encoder_profile_peak,
+                )
 
             # Profile CUDA graph memory if graphs will be captured and the
             # estimator is enabled. 0.0.3-style SM70 runs disable this startup
@@ -662,7 +668,7 @@ class Worker(WorkerBase):
 
                     cudagraph_memory_estimate = get_sm70_cudagraph_memory_reserve(
                         self.vllm_config.compilation_config.cudagraph_mode,
-                        profile_torch_peak - profile_result.before_profile.torch_peak,
+                        cast(Any, self.model_runner).decoder_activation_peak,
                     )
                     logger.info(
                         "SM70 graph memory reserve before KV allocation: %.2f GiB",
@@ -1692,8 +1698,6 @@ class Worker(WorkerBase):
         # has_kv_transfer_group can be None during interpreter shutdown.
         if ensure_kv_transfer_shutdown is not None:
             ensure_kv_transfer_shutdown()
-        if ensure_ec_transfer_shutdown is not None:
-            ensure_ec_transfer_shutdown()
         if self.profiler is not None:
             self.profiler.shutdown()
 
@@ -1708,6 +1712,10 @@ class Worker(WorkerBase):
         # can be reclaimed when running in-process
         if model_runner := getattr(self, "model_runner", None):
             model_runner.shutdown()
+        # After the runner has synchronized the GPU: queued encoder gathers
+        # still read the EC host region.
+        if ensure_ec_transfer_shutdown is not None:
+            ensure_ec_transfer_shutdown()
 
     def elastic_ep_execute(self, execute_method: str, *args, **kwargs):
         return self.elastic_ep_executor.execute(execute_method, *args, **kwargs)

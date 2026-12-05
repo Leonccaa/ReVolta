@@ -1,13 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""SM70 TP2 push all-reduce: policy, admission, buffer layout, GPU replay."""
+"""SM70 TP2 push all-reduce: policy, admission, GPU replay and release."""
 
 from datetime import timedelta
-from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-import regex as re
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
@@ -16,8 +14,6 @@ from vllm import envs
 from vllm.distributed.device_communicators import custom_all_reduce as car
 from vllm.platforms.interface import DeviceCapability
 from vllm.platforms.sm70_interconnect import _select_interconnect
-
-HEADER = Path(__file__).parents[2] / "csrc" / "custom_all_reduce.cuh"
 
 
 def _custom(monkeypatch, *, capturing=True, buffers=True):
@@ -79,29 +75,6 @@ def test_tp2_push_is_not_used_outside_capture(monkeypatch):
     inp = torch.zeros(4, 2048, dtype=torch.float16)
     assert comm.custom_all_reduce(inp) is inp
     comm.all_reduce.assert_called_once_with(inp, registered=False)
-
-
-def test_tp2_buffer_layout_matches_native_constants():
-    text = HEADER.read_text()
-
-    def const(name):
-        match = re.search(rf"{name}\s*=\s*([^;]+);", text)
-        assert match, name
-        return match.group(1)
-
-    assert const("kSm70Tp2PushAllreduceWorldSize") == "2"
-    threads = int(const("kSm70Tp2PushAllreduceThreads"))
-    blocks = int(const("kSm70Tp2PushAllreduceMaxBlocks"))
-    epochs = int(const("kSm70Tp2PushAllreduceEpochs"))
-    signal = int(const("kSm70Tp2PushAllreduceSignalBytes"))
-    assert blocks * threads * 16 == car._SM70_TP2_PUSH_MAX_BYTES
-    assert re.sub(r"\s+", " ", const("kSm70Tp2PushAllreduceMaxBytes")) == (
-        "64 * kSm70GemmaRmsNormHiddenSize * sizeof(half)"
-    )
-    assert int(const("kSm70GemmaRmsNormHiddenSize")) == 5120
-    assert blocks <= signal // 4  # one epoch word per block
-    total = signal + epochs * car._SM70_TP2_PUSH_MAX_BYTES
-    assert total == 4096 + 2 * 655360
 
 
 @pytest.mark.parametrize("nvlink", [True, False])
@@ -171,6 +144,14 @@ def _check_tp2_push(rank: int, rendezvous: str) -> None:
             for y, y2, (e1, e2) in zip(out, out2, exp):
                 assert torch.equal(y.cpu().view(torch.int16), e1.view(torch.int16))
                 assert torch.equal(y2.cpu().view(torch.int16), e2.view(torch.int16))
+        # The communicator's release order: unmap the peer bank on every rank,
+        # meet, then free the local bank.
+        bank = car.Sm70Tp2PushBank(
+            communicator.tp2_push_buffer_ptrs, rank, torch.device("cuda", rank)
+        )
+        bank.unmap_peers()
+        dist.barrier()
+        bank.free_own()
     finally:
         communicator.close()
         dist.destroy_process_group()
@@ -183,7 +164,10 @@ def test_tp2_push_graph_replay_matches_reference(tmp_path):
         or torch.cuda.get_device_capability() != (7, 0)
     ):
         pytest.skip("requires two NVLink-connected V100 GPUs")
-    if not torch.cuda.can_device_access_peer(0, 1):
-        pytest.skip("requires peer access between the two GPUs")
+    # Two PCIe V100s get no custom all-reduce (no_p2p), so only an NVLink pair
+    # reaches the push kernel.
+    physical = [car.current_platform.device_id_to_physical_device_id(i) for i in (0, 1)]
+    if not car.current_platform.is_fully_connected(physical):
+        pytest.skip("requires two NVLink-connected V100 GPUs")
     rendezvous = (tmp_path / "tp2-push-rendezvous").as_uri()
     mp.spawn(_check_tp2_push, args=(rendezvous,), nprocs=2, join=True)

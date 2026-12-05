@@ -60,6 +60,29 @@ _SM70_TP4_PUSH_ALLGATHER_BYTES = frozenset(
 _SM70_TP2_PUSH_MAX_BYTES = 64 * 5120 * 2
 
 
+class Sm70Tp2PushBank:
+    """The TP2 push IPC bank, released in the communicator's peer-bank order.
+
+    Every rank unmaps its peer's bank, the group meets once, and only then
+    does each rank free its own (CudaCommunicator._release_peer_banks).
+    """
+
+    def __init__(self, pointers: list[int], rank: int, device: torch.device):
+        self.pointers = pointers
+        self.rank = rank
+        self.device = device
+
+    def unmap_peers(self) -> None:
+        with torch.accelerator.device_index(self.device.index):
+            for rank, pointer in enumerate(self.pointers):
+                if rank != self.rank:
+                    ops.sm70_ring_close_mem_handle(pointer)
+
+    def free_own(self) -> None:
+        with torch.accelerator.device_index(self.device.index):
+            CustomAllreduce.free_shared_buffer(self.pointers, rank=self.rank)
+
+
 def _sm70_pex_tp4_push_size(nbytes: int, max_bytes: int) -> bool:
     return nbytes in _SM70_PEX_TP4_PUSH_BYTES or (
         max_bytes > _SM70_PEX_TP4_PUSH_MID_MAX_BYTES
@@ -692,6 +715,7 @@ class CustomAllreduce:
             ops.register_buffer(self._ptr, self.long_prefill_output_ptrs)
         if (
             envs.VLLM_SM70_TP4_PUSH_ALLREDUCE
+            and not disable_custom_all_reduce
             and world_size == 2
             and fully_connected
             and current_platform.is_cuda()
@@ -1640,9 +1664,9 @@ class CustomAllreduce:
                     rank=self.rank,
                 )
                 self.long_prefill_output_ptrs = None
-            if self.tp2_push_buffer_ptrs is not None:
-                self.free_shared_buffer(self.tp2_push_buffer_ptrs, rank=self.rank)
-                self.tp2_push_buffer_ptrs = None
+            # The TP2 push bank is freed by the communicator after every rank
+            # has unmapped it (Sm70Tp2PushBank).
+            self.tp2_push_buffer_ptrs = None
             if self.sm70_tp4_push_buffer_ptrs is not None:
                 self.free_shared_buffer(self.sm70_tp4_push_buffer_ptrs, rank=self.rank)
                 self.sm70_tp4_push_buffer_ptrs = None

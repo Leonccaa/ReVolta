@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Lane SM partitions: platform rules (CPU) and confinement (GPU, optional)."""
+
+import pytest
+import torch
+
+from vllm.v1.lane import partition as lp
+
+
+@pytest.fixture
+def should_do_global_cleanup_after_test() -> bool:
+    return False
+
+
+@pytest.mark.parametrize(
+    "major,sms,expected",
+    [
+        (7, 1, 2),
+        (7, 55, 56),
+        (7, 56, 56),
+        (8, 3, 4),
+        (8, 41, 42),
+        (12, 20, 24),
+        (9, 8, 8),
+    ],
+)
+def test_granularity_rounds_up(major, sms, expected):
+    assert lp.sm_granularity(major).round_up(sms) == expected
+
+
+def test_partition_status():
+    assert lp.partition_status((7, 0), 13000) == (True, "ok")
+    ok, reason = lp.partition_status((7, 0), 12040)
+    assert not ok and "12.5" in reason
+    ok, reason = lp.partition_status((8, 6), 13000)
+    assert not ok and "not verified" in reason
+    assert lp.partition_status((8, 6), 13000, allow_unverified=True)[0]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
+def test_partition_confines_kernels():  # pragma: no cover - GPU only
+    triton = pytest.importorskip("triton")
+    tl = pytest.importorskip("triton.language")
+
+    @triton.jit
+    def smid(out):
+        pid = tl.program_id(0)
+        sm = tl.inline_asm_elementwise(
+            "mov.u32 $0, %smid;", "=r", [], dtype=tl.int32, is_pure=False, pack=1
+        )
+        acc = pid.to(tl.float32)
+        for _ in range(2000):
+            acc = acc * 1.0000001 + 1.0
+        tl.store(out + pid, sm + (acc * 0).to(tl.int32))
+
+    props = torch.cuda.get_device_properties(0)
+    ok, reason = lp.partition_status((props.major, props.minor), lp.driver_version())
+    if not ok:
+        pytest.skip(reason)
+    part = lp.create_partition(torch.device("cuda", 0), 24)
+    out = torch.full((4000,), -1, dtype=torch.int32, device="cuda")
+    torch.accelerator.synchronize()
+    with torch.cuda.stream(part.stream):
+        smid[(4000,)](out)
+    part.stream.synchronize()
+    assert len(set(out.tolist())) == part.sms

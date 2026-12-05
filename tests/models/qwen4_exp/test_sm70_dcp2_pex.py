@@ -138,21 +138,29 @@ def test_pex_query_rank_mapping_and_layout(monkeypatch, dcp_ranks, rank, peer):
 
 
 @pytest.mark.skipif(os.environ.get("TRITON_INTERPRET") != "1", reason="CPU Triton")
-@pytest.mark.parametrize("rows,rank", [(5, 0), (20, 1)])
-def test_pex_packed_a2a_matches_nccl_layout(monkeypatch, rows, rank):
+@pytest.mark.parametrize("rows,heads,rank", [(5, 4, 0), (20, 6, 1)])
+def test_pex_packed_a2a_matches_nccl_layout(monkeypatch, rows, heads, rank):
     peer = 1 - rank
     group = SimpleNamespace(world_size=2, device_group=object())
     monkeypatch.setattr(vllm.distributed, "get_dcp_group", lambda: group)
     runtime = sm70_dcp2.Sm70Dcp2Pex(handle=123, peer=peer, rank=rank)
     partial = (
-        torch.arange(2 * rows * 12 * 256, dtype=torch.float32).reshape(2, rows, 12, 256)
+        torch.arange(2 * rows * 2 * heads * 256, dtype=torch.float32).reshape(
+            2, rows, 2 * heads, 256
+        )
         / 16384
     )
-    lse = torch.arange(2 * rows * 12, dtype=torch.float32).reshape(2, rows, 12) / 32
-    lse[peer, 0, rank * 6] = -torch.inf
+    lse = (
+        torch.arange(2 * rows * 2 * heads, dtype=torch.float32).reshape(
+            2, rows, 2 * heads
+        )
+        / 32
+    )
+    lse[peer, 0, rank * heads] = -torch.inf
+    lse[:, 1, rank * heads] = -torch.inf
     # Independent rank-major reference, indexed [source, destination].
     packed = torch.cat([partial, lse.unsqueeze(-1)], dim=-1)
-    packed = packed.view(2, rows, 2, 6, 257).transpose(1, 2)
+    packed = packed.view(2, rows, 2, heads, 257).transpose(1, 2)
     expected_recv = packed[:, rank].contiguous()
 
     def nccl(recv, send, *, group, async_op):
@@ -165,13 +173,25 @@ def test_pex_packed_a2a_matches_nccl_layout(monkeypatch, rows, rank):
     baseline = dcp_alltoall.dcp_a2a_lse_reduce(
         partial[rank], lse[rank], group, is_lse_base_on_e=False
     )
-    gate = torch.full((rows, 6, 256), 0.5, dtype=torch.float16)
+    gate = torch.linspace(-2, 2, rows * heads * 256, dtype=torch.float16).reshape(
+        rows, heads, 256
+    )
     expected_out = torch.empty_like(gate)
     _qsa_output_gate(expected_out, gate, merged=baseline)
 
+    nccl_out = torch.empty_like(gate)
+    dcp_alltoall.dcp_a2a_lse_reduce(
+        partial[rank],
+        lse[rank],
+        group,
+        is_lse_base_on_e=False,
+        output_gate=(nccl_out, gate),
+    )
+    assert torch.equal(nccl_out.view(torch.int16), expected_out.view(torch.int16))
+
     def exchange(handle, peer_rank, local, outbound, local_out, peer_out):
         assert (handle, peer_rank) == (123, peer)
-        delta = (2 * rank - 1) * rows * 6168
+        delta = (2 * rank - 1) * rows * heads * 257 * partial.element_size()
         assert local.data_ptr() - outbound.data_ptr() == delta
         assert local_out.data_ptr() - peer_out.data_ptr() == delta
         assert torch.equal(local, packed[rank, rank])

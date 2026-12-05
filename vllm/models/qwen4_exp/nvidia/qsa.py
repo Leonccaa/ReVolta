@@ -123,6 +123,8 @@ from .ops.sm70_dcp2 import get_sm70_dcp2_for_batch
 from .sm70_hc_prefill_peer import hc_prefill_peer_active
 
 if TYPE_CHECKING:
+    from vllm.distributed.parallel_state import GroupCoordinator
+
     from .host_kv.history import HostHistoryLayer
 
 logger = init_logger(__name__)
@@ -682,7 +684,6 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         from vllm.distributed import get_dcp_group
 
         from .ops.qsa import (
-            _qsa_output_gate,
             qsa_dcp_sparse_paged_attention_sm70_grouped_page4,
         )
         from .ops.qsa_dcp import (
@@ -845,13 +846,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         if dcp2 is not None:
             dcp2.combine_gate(partial_output, partial_lse, gate, out)
             return output
-        merged = cast(
-            torch.Tensor,
-            self.dcp_combine(
-                partial_output, partial_lse, group, is_lse_base_on_e=False
-            ),
-        )
-        _qsa_output_gate(out, gate, merged=merged)
+        self._dcp_combine_gate(partial_output, partial_lse, group, gate, out)
         return output
 
     def _forward_qsa_dcp(
@@ -871,7 +866,6 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         from vllm.distributed import get_dcp_group
 
         from .ops.qsa import (
-            _qsa_output_gate,
             qsa_dcp_sparse_paged_attention_sm70_grouped_page4,
             qsa_sparse_paged_attention,
         )
@@ -1004,6 +998,29 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             )
         if dcp2 is not None:
             dcp2.combine_gate(partial_output, partial_lse, gate, output)
+            return
+        self._dcp_combine_gate(partial_output, partial_lse, group, gate, output)
+
+    def _dcp_combine_gate(
+        self,
+        partial_output: torch.Tensor,
+        partial_lse: torch.Tensor,
+        group: GroupCoordinator,
+        gate: torch.Tensor,
+        output: torch.Tensor,
+    ) -> None:
+        from vllm.v1.attention.ops.dcp_alltoall import dcp_a2a_lse_reduce
+
+        from .ops.qsa import _qsa_output_gate
+
+        if self.dcp_combine is dcp_a2a_lse_reduce:
+            dcp_a2a_lse_reduce(
+                partial_output,
+                partial_lse,
+                group,
+                is_lse_base_on_e=False,
+                output_gate=(output, gate),
+            )
             return
         merged = cast(
             torch.Tensor,

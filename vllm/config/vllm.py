@@ -37,6 +37,7 @@ from .ec_transfer import ECTransferConfig
 from .kernel import KernelConfig
 from .kv_events import KVEventsConfig
 from .kv_transfer import KVTransferConfig
+from .lane import PrefillLaneConfig
 from .load import LoadConfig
 from .lora import LoRAConfig
 from .mamba import MambaConfig
@@ -1274,6 +1275,8 @@ class VllmConfig:
     """Mamba configuration."""
     kernel_config: KernelConfig = Field(default_factory=KernelConfig)
     """Kernel configuration."""
+    prefill_lane_config: PrefillLaneConfig = Field(default_factory=PrefillLaneConfig)
+    """Same-GPU prefill lane configuration."""
     lora_config: LoRAConfig | None = None
     """LoRA configuration."""
     speculative_config: SpeculativeConfig | None = None
@@ -2103,6 +2106,9 @@ class VllmConfig:
                 revolta_profile_enabled = True
                 model_profile.refine_config(self, ctx)
                 qwen_qsa_profile = model_profile.QWEN_QSA_POLICY
+            self.prefill_lane_config.resolve(
+                model_profile.prefill_lane_defaults(ctx) if ctx.admitted else {}
+            )
             apply_revolta_kernel_profile(self.kernel_config, enabled=qwen_qsa_profile)
         nvlink_profile = (
             qwen_qsa_profile

@@ -114,6 +114,12 @@ class RevoltaModelProfile:
         return False
 
     @classmethod
+    def prefill_lane_defaults(cls, ctx: RevoltaProfileContext) -> dict[str, Any]:
+        """PrefillLaneConfig fields the profile fills when unset, by
+        ctx.interconnect_mode (min_prompt_tokens, lane_sms, chunk_tokens)."""
+        return {}
+
+    @classmethod
     def kernel_config_defaults(cls, vllm_config: "VllmConfig") -> dict[str, Any]:
         """Kernel config fields the profile fills when unset."""
         return {}

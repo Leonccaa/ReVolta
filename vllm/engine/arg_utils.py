@@ -53,6 +53,7 @@ from vllm.config import (
     ParallelConfig,
     PoolerConfig,
     PrefetchOffloadConfig,
+    PrefillLaneConfig,
     ProfilerConfig,
     ReasoningConfig,
     SchedulerConfig,
@@ -701,6 +702,9 @@ class EngineArgs:
     attention_config: AttentionConfig = get_field(VllmConfig, "attention_config")
     mamba_config: MambaConfig = get_field(VllmConfig, "mamba_config")
     kernel_config: KernelConfig = get_field(VllmConfig, "kernel_config")
+    prefill_lane_config: PrefillLaneConfig = get_field(
+        VllmConfig, "prefill_lane_config"
+    )
     enable_flashinfer_autotune: bool = get_field(
         KernelConfig, "enable_flashinfer_autotune"
     )
@@ -807,6 +811,8 @@ class EngineArgs:
             self.mamba_config = MambaConfig(**self.mamba_config)
         if isinstance(self.kernel_config, dict):
             self.kernel_config = KernelConfig(**self.kernel_config)
+        if isinstance(self.prefill_lane_config, dict):
+            self.prefill_lane_config = PrefillLaneConfig(**self.prefill_lane_config)
         if isinstance(self.eplb_config, dict):
             self.eplb_config = EPLBConfig(**self.eplb_config)
         if isinstance(self.weight_transfer_config, dict):
@@ -1630,6 +1636,9 @@ class EngineArgs:
         )
         vllm_group.add_argument("--reasoning-config", **vllm_kwargs["reasoning_config"])
         vllm_group.add_argument("--kernel-config", **vllm_kwargs["kernel_config"])
+        vllm_group.add_argument(
+            "--prefill-lane-config", **vllm_kwargs["prefill_lane_config"]
+        )
         vllm_group.add_argument(
             "--additional-config", **vllm_kwargs["additional_config"]
         )
@@ -2664,6 +2673,7 @@ class EngineArgs:
             attention_config=attention_config,
             mamba_config=mamba_config,
             kernel_config=kernel_config,
+            prefill_lane_config=self.prefill_lane_config,
             lora_config=lora_config,
             speculative_config=speculative_config,
             structured_outputs_config=self.structured_outputs_config,

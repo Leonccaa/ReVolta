@@ -25,7 +25,8 @@ from typing import TYPE_CHECKING
 from vllm.logger import init_logger
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import MambaSpec
-from vllm.v1.lane.jobs import LaneJob, LaneReport
+from vllm.v1.lane import lane_unsupported_reason, prefill_lane_chunk_tokens
+from vllm.v1.lane.jobs import LaneJob, LaneReport, plan_chunks
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -112,6 +113,7 @@ class PrefillLaneScheduler:
         self.config = vllm_config.prefill_lane_config
         assert self.config.min_prompt_tokens is not None
         self.min_prompt_tokens = self.config.min_prompt_tokens
+        self.chunk_limit = prefill_lane_chunk_tokens(vllm_config)
         self.mamba_align = mamba_align
         self.mamba_state_block_size = mamba_state_block_size
         self.use_eagle = use_eagle
@@ -121,11 +123,8 @@ class PrefillLaneScheduler:
         self._next_job_id = 0
         self._pending: list[LaneJob] = []
         self._last_step_at: float | None = None
-        # Hook: lanes do not combine with these yet. Replace each entry when
-        # its support lands.
-        self.unsupported_reason: str | None = None
-        if vllm_config.kv_transfer_config is not None:
-            self.unsupported_reason = "a KV connector (Host KV, KV offload) is set"
+        # Also set after a failed job: the lane takes no more requests.
+        self.unsupported_reason = lane_unsupported_reason(vllm_config)
         if self.unsupported_reason is not None:
             logger.warning(
                 "Prefill lane is enabled but %s; every request takes the normal path.",
@@ -172,6 +171,17 @@ class PrefillLaneScheduler:
             junction = request.shared_prefix_boundary // block_size * block_size
             if num_computed_tokens < junction < end:
                 return None
+        state_block_size = self.mamba_state_block_size if self.mamba_align else None
+        if (
+            plan_chunks(
+                num_computed_tokens,
+                end,
+                limit=self.chunk_limit,
+                state_block_size=state_block_size,
+            )
+            is None
+        ):
+            return None
         return end
 
     def issue(

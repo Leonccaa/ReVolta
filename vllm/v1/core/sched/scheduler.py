@@ -1491,6 +1491,10 @@ class Scheduler(SchedulerInterface):
                     and request.num_computed_tokens == 0
                     and not load_kv_async
                     and not num_external_computed_tokens
+                    # An exact-end hit may need a state gather in this step,
+                    # which the main runner does after the lane has started.
+                    and request.request_id
+                    not in self.kv_cache_manager.coordinator.exact_end.hits
                 ):
                     lane_end = self.lane.admit(
                         request, num_computed_tokens, lane_has_decode

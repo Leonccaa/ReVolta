@@ -2,23 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Messages between the scheduler and the lanes on the workers.
 
-The scheduler hands a request's prompt prefill to the prefill lane as a
-``LaneJob`` carried in ``SchedulerOutput.lane_jobs``. Every worker of the TP
-group receives the same jobs in the same order and runs them on its lane
-thread. Workers report back with ``LaneReport`` in
-``ModelRunnerOutput.lane_report``; the scheduler acts on a job only once every
-rank has reported it (finished or failed).
-
-Invariants (see the design doc, sections 3 and 7):
-
-* The request's KV blocks (and GDN state slots) are allocated by the
-  scheduler on the normal path before the job is issued; the main runner
-  zeroes new blocks at the head of that step, and the lane waits for that.
-* While a job runs, the request is not scheduled on the main path.
-* Lane chunks never go below ``MIN_LANE_CHUNK_TOKENS`` rows: smaller batches
-  take decode-style kernels whose scratch is shared with the main runner.
-* On failure the scheduler returns the request to the normal path and
-  recomputes from its prefix-cache hit; nothing the lane wrote is relied on.
+A ``LaneJob`` in ``SchedulerOutput.lane_jobs`` reaches every TP rank in the
+same order; ranks answer with ``LaneReport`` in ``ModelRunnerOutput``.
+Invariants: the scheduler allocates the job's blocks on the normal path and
+keeps the request out of the main batch while the job runs; the main runner
+zeroes the job's new blocks before the lane starts; lane forwards have at
+least ``MIN_LANE_CHUNK_TOKENS`` rows; after a failure the request recomputes
+from its prefix-cache hit and relies on nothing the lane wrote.
 """
 
 from __future__ import annotations
@@ -32,6 +22,45 @@ from vllm.v1.core.sched.output import NewRequestData
 MIN_LANE_CHUNK_TOKENS = 257
 
 
+def plan_chunks(
+    start: int, end: int, *, limit: int, state_block_size: int | None = None
+) -> list[tuple[int, int]] | None:
+    """Split prompt tokens [start, end) into lane chunks, or None if they
+    cannot be split into chunks of MIN_LANE_CHUNK_TOKENS to ``limit`` tokens.
+
+    Chunk ends sit on multiples of the largest multiple of
+    ``state_block_size`` that fits in ``limit`` (a GDN state is materialized
+    at every chunk end; the scheduler puts ``end`` on a state checkpoint). A
+    piece shorter than MIN_LANE_CHUNK_TOKENS joins a neighbour, and a piece
+    longer than ``limit`` is cut into equal chunks, which then are not block
+    aligned. The scheduler admits a job only when this returns chunks.
+    """
+    align = state_block_size or 1
+    step = max(limit // align * align, align)
+    bounds = [start, *range((start // step + 1) * step, end, step), end]
+    while len(bounds) > 2:
+        short = next(
+            (
+                i
+                for i in range(len(bounds) - 1)
+                if bounds[i + 1] - bounds[i] < MIN_LANE_CHUNK_TOKENS
+            ),
+            None,
+        )
+        if short is None:
+            break
+        # Join the next piece; the last piece joins the previous one.
+        del bounds[short + 1 if short + 2 < len(bounds) else short]
+    chunks: list[tuple[int, int]] = []
+    for lo, hi in zip(bounds[:-1], bounds[1:]):
+        n = -(-(hi - lo) // limit)
+        edges = [lo + (hi - lo) * k // n for k in range(n + 1)]
+        chunks.extend(zip(edges[:-1], edges[1:]))
+    if any(hi - lo < MIN_LANE_CHUNK_TOKENS for lo, hi in chunks):
+        return None
+    return chunks
+
+
 @dataclass
 class LaneJob:
     """Prefill tokens [new_req.num_computed_tokens, end) of one request."""
@@ -43,8 +72,6 @@ class LaneJob:
     end: int
     # New blocks the main runner zeroes at the head of the issuing step.
     zero_block_ids: list[int] = field(default_factory=list)
-    # Host KV: history IDs lent to this job for its hot slots (design doc 7).
-    host_hot_ids: list[int] | None = None
 
 
 @dataclass

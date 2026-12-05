@@ -3,12 +3,14 @@
 """Scheduler side of the prefill lane: admission, completion, failure,
 abort, the per-rank report merge, and an unchanged schedule when off."""
 
+from types import SimpleNamespace
+
 import pytest
 
 from tests.v1.core.utils import create_requests, create_scheduler
 from vllm.config import PrefillLaneConfig
 from vllm.v1.core.sched.lane import LaneReportAggregator, PrefillLaneScheduler
-from vllm.v1.lane.jobs import LaneReport
+from vllm.v1.lane.jobs import MIN_LANE_CHUNK_TOKENS, LaneReport
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
@@ -97,11 +99,31 @@ def test_admission_issues_job_outside_main_batch():
     assert not out.lane_jobs
 
 
-@pytest.mark.parametrize("case", ["no_decode", "short", "busy", "prompt_logprobs"])
+@pytest.mark.parametrize(
+    "case",
+    ["no_decode", "short", "busy", "prompt_logprobs", "unsplittable", "exact_end"],
+)
 def test_admission_keeps_normal_path(case):
     scheduler = _scheduler()
     if case != "no_decode":
         _decoding(scheduler)
+    if case == "unsplittable":
+        # 999 lane tokens cannot be cut into chunks of exactly 257 tokens.
+        scheduler.lane.chunk_limit = MIN_LANE_CHUNK_TOKENS
+    if case == "exact_end":
+        # The prefix hit was extended by an exact end, whose state may still
+        # be gathered by the main runner in this step.
+        manager = scheduler.kv_cache_manager
+        exact_end = manager.coordinator.exact_end
+        extend = manager.extend_exact_end
+
+        def extend_with_hit(request, blocks, hit):
+            out = extend(request, blocks, hit)
+            exact_end.hits[request.request_id] = SimpleNamespace(hit_requests=set())
+            return out
+
+        manager.extend_exact_end = extend_with_hit
+        exact_end.consume = lambda request: exact_end.hits.pop(request.request_id, None)
     if case == "busy":
         scheduler.add_request(_long("first"))
         assert _step(scheduler).lane_jobs
@@ -303,8 +325,6 @@ def test_aggregator_keeps_reports_without_output():
 
 
 def test_take_jobs_moves_job_blocks_out_of_the_step_zero_list():
-    from types import SimpleNamespace
-
     from vllm.v1.core.sched.lane import PrefillLaneScheduler
     from vllm.v1.lane.jobs import LaneJob
 
@@ -325,8 +345,6 @@ def test_take_jobs_moves_job_blocks_out_of_the_step_zero_list():
 
 
 def test_lane_block_ids_point_null_state_slots_at_the_running_block():
-    from types import SimpleNamespace
-
     from vllm.v1.core.sched.lane import lane_block_ids
     from vllm.v1.kv_cache_interface import MambaSpec
 

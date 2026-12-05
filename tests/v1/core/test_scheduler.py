@@ -5349,6 +5349,46 @@ def _ec_update(scheduler, output):
     )
 
 
+@pytest.mark.parametrize("nixl", [False, True], ids=["mmap", "nixl"])
+def test_ec_consumer_missing_embedding_fails_only_that_request(
+    make_ec_cpu_scheduler, monkeypatch, nixl
+):
+    # The scheduler fixture uses OPT. Model a consumer without a vision tower.
+    monkeypatch.setattr(
+        "vllm.distributed.ec_transfer.ec_connector.cpu.scheduler."
+        "consumer_cannot_encode_locally",
+        lambda config: True,
+    )
+    scheduler, _ = make_ec_cpu_scheduler(
+        "ec_consumer", 2, nixl=nixl, async_scheduling=True
+    )
+    image_request = _ec_media_request("missing", "image")
+    image_request.ec_transfer_params = None
+    (text_request,) = create_requests(1, num_tokens=4, max_tokens=1, req_ids=["text"])
+    scheduler.add_request(image_request)
+    scheduler.add_request(text_request)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"text": 4}
+    assert not output.scheduled_encoder_inputs
+    assert not output.ec_connector_metadata.loads
+
+    outputs = scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=["text"], req_id_to_index={"text": 0}, sampled_token_ids=[[42]]
+        ),
+    )
+    by_request = {result.request_id: result for result in outputs[0].outputs}
+    assert by_request["missing"].finish_reason == FinishReason.ERROR
+    assert by_request["missing"].stop_reason == (
+        "Required multimodal encoder embeddings are unavailable."
+    )
+    assert by_request["text"].finish_reason == FinishReason.LENGTH
+    assert by_request["text"].new_token_ids == [42]
+    assert not scheduler.requests
+
+
 def test_ec_post_read_failure_finishes_only_that_request(make_ec_cpu_scheduler):
     scheduler, delegate = make_ec_cpu_scheduler("ec_consumer", 2, nixl=True)
     _ec_test_sessions(delegate, "encoder")

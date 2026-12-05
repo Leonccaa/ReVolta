@@ -3,7 +3,10 @@
 """PLE offload with one channel per execution lane (CPU only)."""
 
 import queue
-from types import SimpleNamespace
+import sys
+import threading
+import time
+from types import ModuleType, SimpleNamespace
 
 import msgspec
 import pytest
@@ -247,14 +250,70 @@ def test_wait_reads_the_runner_io_slot(monkeypatch):
     assert result.data_ptr() == lane_outs[1].data_ptr() and result.shape[0] == 2
 
 
-def test_lane_channel_requests_carry_its_channel():
-    pytest.importorskip("cuda.bindings")
+def _channel(monkeypatch, index: int):
+    """A bare connector channel. The CPU test environment may lack the CUDA
+    driver bindings, which the channel paths tested here do not call."""
+    try:
+        import cuda.bindings  # noqa: F401
+    except ImportError:
+        bindings = ModuleType("cuda.bindings")
+        bindings.driver = ModuleType("cuda.bindings.driver")  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "cuda", ModuleType("cuda"))
+        monkeypatch.setitem(sys.modules, "cuda.bindings", bindings)
+        monkeypatch.setitem(sys.modules, "cuda.bindings.driver", bindings.driver)
     from vllm.v1.ple_offload.connector import _Channel
 
     channel = _Channel.__new__(_Channel)
-    channel.index, channel.dp_rank, channel.tp_rank = LANE_CHANNEL, 0, 0
+    channel.index, channel.dp_rank, channel.tp_rank = index, 0, 0
+    return channel
+
+
+def test_lane_channel_requests_carry_its_channel(monkeypatch):
+    channel = _channel(monkeypatch, LANE_CHANNEL)
     channel._uses_cuda_inputs = False
     channel._request_queue = queue.Queue(maxsize=1)
     channel._launch(num_reqs=1, num_tokens=3)
     pending = channel._request_queue.get_nowait()
     assert pending.request == PleOffloadRequest(0, 3, 1, channel=LANE_CHANNEL)
+
+
+def _async_channel(monkeypatch, index: int, depth: int):
+    """A channel with MRV2 (CUDA-input) staging and ``depth`` D2H events."""
+    channel = _channel(monkeypatch, index)
+    channel._uses_cuda_inputs = True
+    channel._request_queue = queue.Queue(maxsize=depth)
+    channel._d2h_event_pool = queue.Queue(maxsize=depth)
+    for i in range(depth):
+        channel._d2h_event_pool.put_nowait(f"event{i}")
+    monkeypatch.setattr(channel, "_enqueue_cuda_inputs", lambda request, event: None)
+    return channel
+
+
+def test_lane_chunks_beyond_the_event_pool_wait_for_a_returned_event(monkeypatch):
+    depth, num_chunks = 2, 7
+    channel = _async_channel(monkeypatch, LANE_CHANNEL, depth)
+    sent: list[int] = []
+
+    def request_thread():
+        # As _process_request: send the request, then return its event.
+        for _ in range(num_chunks):
+            pending = channel._request_queue.get()
+            time.sleep(0.01)
+            sent.append(pending.request.num_tokens)
+            channel._d2h_event_pool.put_nowait(pending.d2h_done_event)
+
+    thread = threading.Thread(target=request_thread, daemon=True)
+    thread.start()
+    for i in range(num_chunks):
+        channel._launch(num_reqs=1, num_tokens=300 + i)
+    thread.join(timeout=10)
+    assert not thread.is_alive()
+    assert sent == [300 + i for i in range(num_chunks)]
+    assert channel._d2h_event_pool.qsize() == depth
+
+
+def test_main_channel_still_refuses_more_batches_than_events(monkeypatch):
+    channel = _async_channel(monkeypatch, MAIN_CHANNEL, depth=1)
+    channel._launch(num_reqs=1, num_tokens=4)
+    with pytest.raises(RuntimeError, match="concurrent batches"):
+        channel._launch(num_reqs=1, num_tokens=4)

@@ -62,6 +62,8 @@ class PleOffloadRequest:
     dp_rank: int
     num_tokens: int
     num_reqs: int
+    # Main-channel requests also carry it (as 0); a request encoded without
+    # the field still decodes, as the main channel.
     channel: int = MAIN_CHANNEL
 
 

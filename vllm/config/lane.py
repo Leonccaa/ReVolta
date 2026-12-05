@@ -46,10 +46,6 @@ class PrefillLaneConfig:
     max_jobs: int = Field(default=1, ge=1)
     """Lane jobs in flight at the same time."""
 
-    memory_limit_gib: float = Field(default=1.0, gt=0)
-    """Device memory, per GPU, that the lane reserves at startup for its
-    private buffers and prefill activations. It is taken from the KV cache."""
-
     def resolve(self, profile_defaults: dict[str, Any]) -> None:
         """Fill the unset fields from the model profile, then the built-in
         defaults. Explicit values are kept."""

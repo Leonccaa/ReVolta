@@ -1127,6 +1127,11 @@ def _sm70_qsa_paged_h12_admitted(
     )
 
 
+def _scoped_dcp(buf: torch.Tensor | None, name: str) -> torch.Tensor | None:
+    """The running forward's copy of a shared DCP workspace (None without DCP)."""
+    return None if buf is None else scoped_buffer(buf, name, buf)
+
+
 class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
     """Merged Qwen full-attention owner with a QSA index side branch."""
 
@@ -1499,6 +1504,43 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         # Load-time sharing (e.g. the draft model adopts the target's buffer).
         assert not in_lane(), "the shared top-k buffer is set at load time only"
         self._topk_indices_buffer = buf
+
+    # DCP2 workspaces, shared by the layers of one model (target and MTP draft
+    # each have a set): per running forward, as for the top-k scratch above.
+    @property
+    def dcp_local_indices_buffer(self) -> torch.Tensor | None:
+        return _scoped_dcp(self._dcp_local_indices_buffer, "qsa_dcp_local_indices")
+
+    @dcp_local_indices_buffer.setter
+    def dcp_local_indices_buffer(self, buf: torch.Tensor | None) -> None:
+        self._dcp_local_indices_buffer = buf
+
+    @property
+    def dcp_partial_output_buffer(self) -> torch.Tensor | None:
+        return _scoped_dcp(self._dcp_partial_output_buffer, "qsa_dcp_partial_output")
+
+    @dcp_partial_output_buffer.setter
+    def dcp_partial_output_buffer(self, buf: torch.Tensor | None) -> None:
+        self._dcp_partial_output_buffer = buf
+
+    @property
+    def dcp_partial_lse_buffer(self) -> torch.Tensor | None:
+        return _scoped_dcp(self._dcp_partial_lse_buffer, "qsa_dcp_partial_lse")
+
+    @dcp_partial_lse_buffer.setter
+    def dcp_partial_lse_buffer(self, buf: torch.Tensor | None) -> None:
+        self._dcp_partial_lse_buffer = buf
+
+    def reserve_lane_buffers(self) -> None:
+        """Create the running lane's copies of this layer's attention scratch
+        (the lane's profile warm-up skips attention). Reading a scoped
+        buffer inside a lane allocates its copy."""
+        _ = (
+            self.topk_indices_buffer,
+            self.dcp_local_indices_buffer,
+            self.dcp_partial_output_buffer,
+            self.dcp_partial_lse_buffer,
+        )
 
     def _warmup_sm70_qsa_folded8(self, vllm_config: VllmConfig) -> bool:
         indexer = self.indexer

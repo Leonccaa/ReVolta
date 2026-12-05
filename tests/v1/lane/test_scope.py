@@ -39,6 +39,24 @@ class Owner:
     flag: bool = False
 
 
+class FakeGroup:
+    unique_name = "tp:0"
+
+
+@pytest.fixture
+def tp_groups():
+    """Fake main and lane TP groups, as lane_scope always switches them."""
+    main_group, lane_group = FakeGroup(), FakeGroup()
+    prev = ps._TP, ps._TP_LANE
+    ps._TP, ps._TP_LANE = main_group, lane_group
+    yield main_group, lane_group
+    ps._TP, ps._TP_LANE = prev
+
+
+def _lane_ws() -> ws.WorkspaceManager:
+    return ws.WorkspaceManager(torch.device("cpu"), release_on_grow=False)
+
+
 def test_main_path_is_unchanged():
     owner, persistent = Owner(), torch.zeros(4, 3)
     assert not ls.in_lane() and ls.current_scope() is ls.MAIN_SCOPE
@@ -49,13 +67,13 @@ def test_main_path_is_unchanged():
     assert ls.scope_key() == "main"
 
 
-def test_lane_gets_its_own_buffer_and_state():
+def test_lane_gets_its_own_buffer_and_state(tp_groups):
     owner, persistent = Owner(), torch.zeros(4, 3, dtype=torch.int32)
     owner.flag = True
     lane = ls.RunnerScope(name="prefill_lane")
 
     def body():
-        with ls.lane_scope(lane, lane_collectives=False):
+        with ls.lane_scope(lane, workspace_manager=_lane_ws()):
             a = ls.scoped_buffer(owner, "buf", persistent)
             b = ls.scoped_buffer(owner, "buf", persistent)
             ls.scoped_set(owner, "flag", False)
@@ -69,7 +87,7 @@ def test_lane_gets_its_own_buffer_and_state():
     assert not ls.in_lane()
 
 
-def test_lane_scope_switches_and_restores_thread_state():
+def test_lane_scope_switches_and_restores_thread_state(tp_groups):
     main_ctx, lane_ctx = object(), object()
     main_ws = ws.WorkspaceManager(torch.device("cpu"))
     lane_ws = ws.WorkspaceManager(torch.device("cpu"), release_on_grow=False)
@@ -80,9 +98,7 @@ def test_lane_scope_switches_and_restores_thread_state():
         with fc.override_forward_context(main_ctx):
 
             def body():
-                with ls.lane_scope(
-                    lane, workspace_manager=lane_ws, lane_collectives=False
-                ):
+                with ls.lane_scope(lane, workspace_manager=lane_ws):
                     assert not fc.is_forward_context_available()
                     with fc.override_forward_context(lane_ctx):
                         seen = fc.get_forward_context()
@@ -103,39 +119,17 @@ def test_lane_scope_switches_and_restores_thread_state():
         ws._manager = prev
 
 
-def test_lane_scope_routes_collectives():
-    class FakeGroup:
-        unique_name = "tp:0"
+def test_lane_scope_routes_collectives(tp_groups):
+    main_group, lane_group = tp_groups
 
-    main_group, lane_group = FakeGroup(), FakeGroup()
-    prev = ps._TP, ps._TP_LANE
-    ps._TP, ps._TP_LANE = main_group, lane_group
-    try:
+    def body():
+        with ls.lane_scope(
+            ls.RunnerScope(name="prefill_lane"), workspace_manager=_lane_ws()
+        ):
+            return ps.get_tp_group()
 
-        def body():
-            with ls.lane_scope(ls.RunnerScope(name="prefill_lane")):
-                return ps.get_tp_group()
-
-        assert _in_thread(body) is lane_group
-        assert ps.get_tp_group() is main_group
-    finally:
-        ps._TP, ps._TP_LANE = prev
-
-
-def test_lane_scopes_do_not_nest_and_main_scope_is_rejected():
-    lane = ls.RunnerScope(name="prefill_lane")
-    with (
-        pytest.raises(AssertionError),
-        ls.lane_scope(ls.MAIN_SCOPE, lane_collectives=False),
-    ):
-        pass
-    with (
-        ls.lane_scope(lane, lane_collectives=False),
-        pytest.raises(AssertionError),
-        ls.lane_scope(lane, lane_collectives=False),
-    ):
-        pass
-    assert not ls.in_lane()
+    assert _in_thread(body) is lane_group
+    assert ps.get_tp_group() is main_group
 
 
 def test_lane_support_registry():
@@ -145,29 +139,16 @@ def test_lane_support_registry():
     class Model(Base):
         pass
 
+    def reserve(model):
+        pass
+
     ok, reason = ls.lane_support(Model())
     assert not ok and "has not declared" in reason
-    ls.register_lane_support(Base, ["Base.buf"])
+    assert ls.lane_reserve(Model()) is None
+    ls.register_lane_support(Base, ["Base.buf"], reserve=reserve)
     try:
         ok, reason = ls.lane_support(Model())
         assert ok and "1 scoped" in reason
+        assert ls.lane_reserve(Model()) is reserve
     finally:
         ls._LANE_SUPPORT.pop(Base)
-
-
-def test_frozen_scope_never_allocates():
-    owner, persistent = Owner(), torch.zeros(8, 2)
-    lane = ls.RunnerScope(name="prefill_lane")
-
-    def body():
-        with ls.lane_scope(lane, lane_collectives=False):
-            warm = ls.scoped_buffer(owner, "buf", persistent)  # warm-up allocates
-            lane.freeze()
-            again = ls.scoped_buffer(owner, "buf", persistent)
-            with pytest.raises(ls.LaneBufferNotReserved):
-                ls.scoped_buffer(owner, "other", persistent)
-            return warm, again
-
-    warm, again = _in_thread(body)
-    assert warm is again
-    assert lane.reserved_bytes() == persistent.numel() * persistent.element_size()

@@ -8,10 +8,12 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.distributed import parallel_state as ps
 from vllm.v1.lane import scope as ls
-from vllm.v1.lane.jobs import MIN_LANE_CHUNK_TOKENS, LaneReport
-from vllm.v1.lane.prefill import PrefillLane, plan_chunks
+from vllm.v1.lane.jobs import MIN_LANE_CHUNK_TOKENS, LaneReport, plan_chunks
+from vllm.v1.lane.prefill import PrefillLane
 from vllm.v1.lane.runtime import LaneRuntime
+from vllm.v1.worker.workspace import WorkspaceManager
 
 MIN = MIN_LANE_CHUNK_TOKENS
 
@@ -19,6 +21,19 @@ MIN = MIN_LANE_CHUNK_TOKENS
 @pytest.fixture
 def should_do_global_cleanup_after_test() -> bool:
     return False  # CPU-only tests
+
+
+@pytest.fixture(autouse=True)
+def tp_groups():
+    """Fake TP groups: the lane scope always switches to the lane's."""
+
+    class FakeGroup:
+        unique_name = "tp:0"
+
+    prev = ps._TP, ps._TP_LANE
+    ps._TP, ps._TP_LANE = FakeGroup(), FakeGroup()
+    yield
+    ps._TP, ps._TP_LANE = prev
 
 
 def _contiguous(chunks, start, end):
@@ -29,37 +44,21 @@ def _contiguous(chunks, start, end):
 # -- chunk planning ---------------------------------------------------------
 
 
-def test_chunks_on_state_blocks_with_checkpoint():
-    # 816-token state blocks, 4096-token chunks: stride 4080 (5 blocks).
-    end = 10000 - 1
+def test_chunks_on_state_blocks():
+    # 816-token state blocks, 4096-token chunks: stride 4080 (5 blocks). The
+    # scheduler's end is a state checkpoint (12 blocks).
+    end = 12 * 816
     chunks = plan_chunks(0, end, limit=4096, state_block_size=816)
-    _contiguous(chunks, 0, end)
-    # The checkpoint (9792) is dropped: the tail after it (207) is too short
-    # to stand alone.
     assert [hi for _, hi in chunks] == [4080, 8160, end]
-    end = 10300 - 1
-    chunks = plan_chunks(0, end, limit=4096, state_block_size=816)
-    assert [hi for _, hi in chunks] == [4080, 8160, end - end % 816, end]
-
-
-def test_eagle_checkpoint_is_one_block_earlier():
-    end = 10000 - 1
-    chunks = plan_chunks(0, end, limit=4096, state_block_size=816, use_eagle=True)
     _contiguous(chunks, 0, end)
-    ckpt = end - end % 816 - 816  # 8976
-    assert [hi for _, hi in chunks] == [4080, 8160, ckpt, end]
-    assert all(hi - lo <= 4096 for lo, hi in chunks)
 
 
-def test_all_chunks_within_bounds_and_aligned_where_possible():
+def test_all_chunks_within_bounds():
     for start in (0, 816, 1632):
         for end in range(start + MIN, start + 30000, 997):
-            for eagle in (False, True):
-                chunks = plan_chunks(
-                    start, end, limit=8192, state_block_size=816, use_eagle=eagle
-                )
-                _contiguous(chunks, start, end)
-                assert all(MIN <= hi - lo <= 8192 for lo, hi in chunks)
+            chunks = plan_chunks(start, end, limit=8192, state_block_size=816)
+            _contiguous(chunks, start, end)
+            assert all(MIN <= hi - lo <= 8192 for lo, hi in chunks)
 
 
 def test_short_head_and_tail_merge_into_neighbours():
@@ -87,12 +86,22 @@ def test_single_chunk():
     assert plan_chunks(0, MIN, limit=4096) == [(0, MIN)]
 
 
+def test_ranges_that_cannot_be_split_are_refused():
+    # Chunks of exactly 257 tokens: 514 splits, 600 does not.
+    assert plan_chunks(0, 2 * MIN, limit=MIN) == [(0, MIN), (MIN, 2 * MIN)]
+    assert plan_chunks(0, 600, limit=MIN) is None
+    # 816-token state blocks with 257-token chunks (would give 204-row chunks).
+    assert plan_chunks(0, 4896, limit=MIN, state_block_size=816) is None
+    assert plan_chunks(0, MIN - 1, limit=4096) is None
+
+
 # -- the lane thread --------------------------------------------------------
 
 
 def _runtime(scope=None):
     return LaneRuntime(
-        scope or ls.RunnerScope(name="test_lane"), lane_collectives=False
+        scope or ls.RunnerScope(name="test_lane"),
+        workspace_manager=WorkspaceManager(torch.device("cpu")),
     )
 
 
@@ -215,6 +224,9 @@ def _fake_main(model, enabled=True):
             long_context_kv=SimpleNamespace(enabled=False),
             ple_disk_cascade_active=False,
         ),
+        kv_transfer_config=None,
+        speculative_config=None,
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8192),
     )
     return SimpleNamespace(model=model, speculator=None), vllm_config
 
@@ -236,10 +248,45 @@ def test_lane_stays_off_with_host_kv(monkeypatch):
     class Declared:
         pass
 
-    monkeypatch.setitem(ls._LANE_SUPPORT, Declared, ("x",))
+    monkeypatch.setitem(ls._LANE_SUPPORT, Declared, (("x",), None))
     main, vllm_config = _fake_main(Declared())
     vllm_config.kernel_config.long_context_kv.enabled = True
     assert PrefillLane.create(main, vllm_config) is None
+
+
+@pytest.mark.parametrize(
+    "case, reason",
+    [
+        ("plain", None),
+        ("mtp", None),
+        ("kv_connector", "KV connectors"),
+        ("dflash", "'dflash'"),
+        ("no_kv_only", "KV-only"),
+        ("deferred_commit", "deferred commit"),
+        ("native_verify", "native MTP verifier"),
+    ],
+)
+def test_lane_unsupported_reason(monkeypatch, case, reason):
+    from vllm.v1.lane import lane_unsupported_reason, prefill_lane_chunk_tokens
+
+    _, vllm_config = _fake_main(None)
+    monkeypatch.setenv(
+        "VLLM_SM70_MTP_KV_ONLY_PREFILL", "0" if case == "no_kv_only" else "1"
+    )
+    monkeypatch.setenv(
+        "VLLM_SM70_MTP_GDN_NATIVE_VERIFY", "1" if case == "native_verify" else "0"
+    )
+    if case == "kv_connector":
+        vllm_config.kv_transfer_config = object()
+    if case != "plain":
+        vllm_config.speculative_config = SimpleNamespace(
+            method="dflash" if case == "dflash" else "mtp",
+            gdn_deferred_commit_metadata=case == "deferred_commit",
+        )
+    got = lane_unsupported_reason(vllm_config)
+    assert got is None if reason is None else reason in got
+    # A lane that cannot run reserves no PLE lane channel.
+    assert prefill_lane_chunk_tokens(vllm_config) == (4096 if reason is None else 0)
 
 
 def test_qfn_declares_lane_support():

@@ -2,32 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Prefill lane: long prompts prefill on a side thread while decode goes on.
 
-A step that carries a prefill chunk takes as long as the chunk, so every
-running request stalls behind a long prompt. The lane runs the bulk of such a
-prompt through a second model runner on its own thread, SM partition and lane
-communicators, while the main runner keeps stepping and replaying its decode
-graphs. Adapted from the prefill lane of vLLM PR #71544; this tree keeps the
-scheduler side separate from KV connectors (see vllm.v1.lane.jobs).
-
-The lane runner shares the main runner's model, draft model and KV cache. It
-keeps its own request state, input buffers, attention metadata builders and
-block tables, never captures CUDA graphs, and reruns none of the load-time
-preparation that rewrites shared modules (QPN8 code registration, the SM70
-bounded target head, HCX, communication buffers, the hc-sp model): the main
-runner's captured graphs point at what those created.
-
-Start-up (``PrefillLane.create`` / ``finish_setup``), see the worker:
-
-1. after the main runner's first (compile warm-up) profile run, before memory
-   profiling: create the partition, the lane groups and the lane runner, and
-   run one forward of the largest lane chunk without attention. What it
-   leaves allocated (lane buffers, the lane runner's own buffers) counts as
-   warm-up residual and its transient peak is added to the profile, so the KV
-   cache is sized with the lane in it;
-2. after the KV cache is allocated: bind the lane runner to it, run one full
-   forward of the largest chunk (attention scratch, metadata builders), then
-   freeze the scope and lock the lane workspace: from then on the lane never
-   allocates a scoped buffer or grows its workspace.
+``PrefillLaneRunner`` shares the main runner's model, draft model and KV
+cache, keeps its own request state, inputs, metadata builders and block
+tables, runs eager, and reruns none of the load-time preparation of shared
+modules. Start-up: ``PrefillLane.create`` (after the main compile warm-up,
+before memory profiling) reserves the lane buffers and runs one forward
+without attention, so the profile counts both; ``finish_setup`` (after the KV
+cache exists) binds the KV cache, runs one full forward and freezes the scope.
 """
 
 from __future__ import annotations
@@ -38,16 +19,16 @@ from typing import TYPE_CHECKING
 
 import torch
 
-import vllm.envs as envs
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.model_executor.offloader import get_offloader, set_offloader
 from vllm.utils.mem_utils import format_gib
 from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.kv_cache_interface import MambaSpec
-from vllm.v1.lane.jobs import MIN_LANE_CHUNK_TOKENS, LaneJob, LaneReport
+from vllm.v1.lane import lane_unsupported_reason, prefill_lane_chunk_tokens
+from vllm.v1.lane.jobs import LaneJob, LaneReport, plan_chunks
 from vllm.v1.lane.runtime import LaneRuntime
-from vllm.v1.lane.scope import RunnerScope, lane_support
+from vllm.v1.lane.scope import RunnerScope, lane_reserve, lane_support
 from vllm.v1.worker.gpu.attn_utils import init_attn_backend
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import ModelCudaGraphManager
@@ -65,88 +46,11 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-__all__ = ["PrefillLane", "PrefillLaneRunner", "plan_chunks", "unsupported_reason"]
+__all__ = ["PrefillLane", "PrefillLaneRunner"]
 
 # How long an idle step waits for the lane before returning, so an engine with
 # only lane work does not spin (as in PR #71544).
 IDLE_WAIT_S = 0.005
-
-
-def plan_chunks(
-    start: int,
-    end: int,
-    *,
-    limit: int,
-    state_block_size: int | None = None,
-    use_eagle: bool = False,
-) -> list[tuple[int, int]]:
-    """Split prompt tokens [start, end) into lane chunks.
-
-    ``end`` is the job's end, the prompt length minus one (the last prompt
-    token goes through the main path). Chunk ends sit on multiples of the
-    largest multiple of ``state_block_size`` that fits in ``limit``, plus the
-    recurrent-state checkpoint the main path keeps for this prompt (the last
-    state block boundary before the last token, one block earlier with Eagle,
-    as in Scheduler._mamba_block_aligned_split). A GDN state is materialized
-    at every chunk end. A piece shorter than MIN_LANE_CHUNK_TOKENS is merged
-    into a neighbour, and a piece longer than ``limit`` is cut into equal
-    pieces, which then are not block aligned.
-    """
-    assert end - start >= MIN_LANE_CHUNK_TOKENS, (start, end)
-    align = state_block_size or 1
-    step = max(limit // align * align, align)
-    bounds = [start]
-    nxt = (start // step + 1) * step
-    while nxt < end:
-        bounds.append(nxt)
-        nxt += step
-    bounds.append(end)
-    protected = {start, end}
-    if state_block_size:
-        ckpt = end - end % align
-        if use_eagle:
-            ckpt = max(ckpt - align, 0)
-        if start < ckpt < end:
-            protected.add(ckpt)
-            if ckpt not in bounds:
-                bounds.append(ckpt)
-                bounds.sort()
-    while True:
-        i = next(
-            (
-                i
-                for i in range(len(bounds) - 1)
-                if bounds[i + 1] - bounds[i] < MIN_LANE_CHUNK_TOKENS
-            ),
-            -1,
-        )
-        if i < 0:
-            break
-        if bounds[i + 1] not in protected:
-            del bounds[i + 1]  # merge into the next piece
-        elif bounds[i] not in protected:
-            del bounds[i]  # merge into the previous piece
-        else:  # between start/end and the checkpoint: drop the checkpoint
-            del bounds[i if bounds[i + 1] == end else i + 1]
-    chunks: list[tuple[int, int]] = []
-    for lo, hi in zip(bounds[:-1], bounds[1:]):
-        n = -(-(hi - lo) // limit)
-        edges = [lo + (hi - lo) * k // n for k in range(n + 1)]
-        chunks.extend(zip(edges[:-1], edges[1:]))
-    assert all(hi - lo >= MIN_LANE_CHUNK_TOKENS for lo, hi in chunks), chunks
-    return chunks
-
-
-def unsupported_reason(vllm_config: VllmConfig) -> str | None:
-    """Engine modes the lane does not run with yet.
-
-    Hook: host KV gets lane support of its own later (design doc, section 7);
-    until then the lane stays off and the scheduler's jobs are reported
-    failed. PLE offload runs through its own lane channel.
-    """
-    if vllm_config.kernel_config.long_context_kv.enabled:
-        return "host KV (long_context_kv) is not supported by the lane yet"
-    return None
 
 
 class PrefillLaneRunner(GPUModelRunner):
@@ -183,7 +87,7 @@ class PrefillLaneRunner(GPUModelRunner):
         self.model_state = init_model_state(
             self.vllm_config, self.model, self.encoder_cache, self.device
         )
-        connector = getattr(self.main, "_ple_offload_connector", None)
+        connector = self.main._ple_offload_connector
         if connector is not None:
             # PLE offload: the lane has its own channel (results, ready
             # flags, request thread), handed to the model as an input.
@@ -232,6 +136,14 @@ class PrefillLaneRunner(GPUModelRunner):
             }
             self.state_block_size = next(iter(sizes), None)
 
+    def reserve_buffers(self) -> None:
+        """Create the model's lane buffers that the profile warm-up does not
+        reach (the draft model runs KV-only prefill in the lane, which uses
+        no attention scratch)."""
+        reserve = lane_reserve(self.model)
+        if reserve is not None:
+            reserve(self.model)
+
     def warmup(self, num_tokens: int, profile: bool) -> int:
         """One dummy chunk of ``num_tokens``; returns its transient peak.
 
@@ -263,15 +175,13 @@ class PrefillLaneRunner(GPUModelRunner):
         """Prefill the job's tokens chunk by chunk, then forget the request."""
         new_req = job.new_req
         req_id = new_req.req_id
-        speculative_config = self.speculative_config
         chunks = plan_chunks(
             new_req.num_computed_tokens,
             job.end,
             limit=self.chunk_limit,
             state_block_size=self.state_block_size,
-            use_eagle=speculative_config is not None
-            and speculative_config.use_eagle_kv_cache(),
         )
+        assert chunks is not None, "the scheduler admits only plannable jobs"
         try:
             for i, (lo, hi) in enumerate(chunks):
                 out = SchedulerOutput.make_empty()
@@ -314,6 +224,7 @@ class PrefillLane:
         self.runner: PrefillLaneRunner = self.runtime.call(
             PrefillLaneRunner, main, chunk_limit
         )
+        self.runtime.call(self.runner.reserve_buffers)
         self.activation_peak: int = self.runtime.call(
             self.runner.warmup, chunk_limit, True
         )
@@ -328,26 +239,25 @@ class PrefillLane:
         collectively. The checks depend only on the configuration, the model
         and the platform, so all ranks of a deployment decide alike.
         """
-        config = getattr(vllm_config, "prefill_lane_config", None)
-        if config is None or not config.enabled:
+        config = vllm_config.prefill_lane_config
+        if not config.enabled:
             return None
-        reason = unsupported_reason(vllm_config)
+        reason = lane_unsupported_reason(vllm_config)
         if reason is None:
             ok, why = lane_support(main.model)
             reason = None if ok else why
             logger.info("Prefill lane model support: %s", why)
         spec = main.speculator
-        if reason is None and spec is not None:
-            if not isinstance(spec, EagleSpeculator):
-                reason = f"draft method {type(spec).__name__} is not supported"
-            elif not (
-                envs.VLLM_SM70_MTP_KV_ONLY_PREFILL
-                and getattr(spec.model, "supports_last_row_prefill", False)
-            ):
-                reason = "the lane needs KV-only draft prefill"
+        if (
+            reason is None
+            and spec is not None
+            and not getattr(spec.model, "supports_last_row_prefill", False)
+        ):
+            reason = "the draft model has no KV-only prefill"
         if reason is None:
             from vllm.v1.lane.partition import create_partition
 
+            assert config.lane_sms is not None  # PrefillLaneConfig.resolve
             try:
                 partition = create_partition(main.device, config.lane_sms)
             except RuntimeError as e:
@@ -360,33 +270,38 @@ class PrefillLane:
 
         tp_lane = init_tp_lane_group()
         logger.info("Prefill lane communicator: %s", tp_lane.unique_name)
-        chunk_limit = min(
-            config.chunk_tokens or main.max_num_tokens, main.max_num_tokens
-        )
+        chunk_limit = prefill_lane_chunk_tokens(vllm_config)
         lane = cls(main, partition, chunk_limit)
         logger.info(
-            "Prefill lane started: %d of %d SMs, chunks up to %d tokens, "
-            "activation peak %s GiB, %s GiB reserved before profiling.",
+            "Prefill lane started: %d of %d SMs, chunks up to %d tokens. Counted "
+            "by memory profiling: %s GiB of lane buffers, %s GiB activation peak.",
             partition.sms,
             partition.total_sms,
             chunk_limit,
-            format_gib(lane.activation_peak),
             format_gib(lane.scope.reserved_bytes()),
+            format_gib(lane.activation_peak),
         )
         return lane
 
     def finish_setup(self) -> None:
         """After the KV cache exists: bind to it, warm up, freeze."""
+        device = self.main.device
 
-        def setup() -> None:
+        def setup() -> int:
+            before = torch.accelerator.memory_allocated(device)
             self.runner.init_kv_cache_from_main()
             self.runner.warmup(self.chunk_limit, False)
             self.scope.freeze()
             self.workspace.lock()
+            return torch.accelerator.memory_allocated(device) - before
 
-        self.runtime.call(setup)
+        after_kv = self.runtime.call(setup)
         logger.info(
-            "Prefill lane ready: %s GiB of lane buffers reserved (frozen).",
+            "Prefill lane ready: %s GiB allocated after the KV cache (attention "
+            "metadata builders and block tables, taken from the GPU memory "
+            "utilization headroom as for the main runner's); %s GiB of lane "
+            "buffers in all (frozen).",
+            format_gib(after_kv),
             format_gib(self.scope.reserved_bytes()),
         )
 

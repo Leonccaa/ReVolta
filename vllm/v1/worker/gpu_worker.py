@@ -1319,9 +1319,8 @@ class Worker(WorkerBase):
         from vllm.v1.worker.gpu.spec_decode.dflash2.stats import begin_worker_activity
 
         begin_worker_activity(self)
-        lane_jobs = getattr(scheduler_output, "lane_jobs", ())
-        if lane_jobs:
-            self._submit_lane_jobs(lane_jobs)
+        if scheduler_output.lane_jobs:
+            self._submit_lane_jobs(scheduler_output.lane_jobs)
         # ensure any previous non-blocking PP sends are complete
         if self._pp_send_work:
             for handle in self._pp_send_work:
@@ -1766,13 +1765,14 @@ class Worker(WorkerBase):
         if weight_transfer_engine := getattr(self, "weight_transfer_engine", None):
             weight_transfer_engine.shutdown()
 
-        if self._ple_offload_worker_handle is not None:
-            self._ple_offload_worker_handle.close()
-            self._ple_offload_worker_handle = None
-
+        # The lane finishes its queued jobs first: they wait on PLE results.
         if self._prefill_lane is not None:
             self._prefill_lane.shutdown()
             self._prefill_lane = None
+
+        if self._ple_offload_worker_handle is not None:
+            self._ple_offload_worker_handle.close()
+            self._ple_offload_worker_handle = None
 
         # Release GPU resources held by the model runner so that memory
         # can be reclaimed when running in-process

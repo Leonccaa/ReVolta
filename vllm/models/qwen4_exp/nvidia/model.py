@@ -99,6 +99,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, direct_register_custom_op
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, get_kv_quant_mode
+from vllm.v1.lane import prefill_lane_chunk_tokens
 from vllm.v1.lane.scope import register_lane_support, scoped_buffer
 
 from ..config import Qwen4ExpConfig
@@ -1015,6 +1016,10 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
             )
         else:
             self._mtp_hidden_buffer = None
+        # With a prefill lane the store goes through an opaque op (fixed at
+        # trace time): the compiled graph would otherwise bake in the main
+        # runner's buffer, which the lane must not write.
+        self._mtp_hidden_store_op = prefill_lane_chunk_tokens(vllm_config) > 0
         self._aux_hidden_state_final = False
         self._aux_hidden_state_block_input = (
             qwen4_exp_dflash_feature_contract(vllm_config.speculative_config)
@@ -1214,11 +1219,12 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                     (sample_hidden_states.shape[-1], multi_hidden.shape[-1]), dim=-1
                 )
                 sample_hidden_states = sample_hidden_states.contiguous()
-            # Through an opaque op: the compiled graph would otherwise bake
-            # in the main runner's buffer, which a prefill lane must not write.
-            torch.ops.vllm.qwen4exp_store_mtp_hidden(
-                self._mtp_hidden_buffer, multi_hidden
-            )
+            if self._mtp_hidden_store_op:
+                torch.ops.vllm.qwen4exp_store_mtp_hidden(
+                    self._mtp_hidden_buffer, multi_hidden
+                )
+            else:
+                self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
         elif hc_sp:
             sample_hidden_states = sp_all_gather(sample_hidden_states)[:num_tokens]
         if aux_hidden_states is not None:
@@ -2190,6 +2196,13 @@ class Qwen4ExpForConditionalGeneration(
         return Qwen4ExpForCausalLM.get_kv_block_size_alignment(vllm_config)
 
 
+def _reserve_lane_buffers(model: nn.Module) -> None:
+    """The lane's QSA attention scratch, created before memory profiling."""
+    for module in model.modules():
+        if isinstance(module, Qwen4ExpQSAAttention):
+            module.reserve_lane_buffers()
+
+
 # Shared state moved behind vllm.v1.lane.scope, so a prefill lane may run this
 # model beside the main runner. The vision model (deepstack buffers) is not
 # declared.
@@ -2197,6 +2210,7 @@ register_lane_support(
     Qwen4ExpForCausalLM,
     (
         "Qwen4ExpQSAAttention.topk_indices_buffer",
+        "Qwen4ExpQSAAttention DCP2 workspaces",
         "nvfp4_sm70_moe raw-scale workspace and scale pointer tables",
         "Qwen4ExpModel._mtp_hidden_buffer (qwen4exp_store_mtp_hidden)",
         "Qwen4ExpNGramEmbedding.padded_buffer",
@@ -2204,6 +2218,7 @@ register_lane_support(
         "flash_attn_v100 cu_seqlens cache key",
         "SharedExperts output slots",
     ),
+    reserve=_reserve_lane_buffers,
 )
 
 

@@ -2,33 +2,12 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The lane thread: runs a lane's work in submission order.
 
-A lane runs on its own thread inside one ``lane_scope`` for the thread's whole
-life, so everything it executes sees the lane's forward context, workspace
-manager, lane collectives (TP, and DCP when DCP > 1) and SM-partition stream.
-The runtime knows nothing about prefill; ``vllm.v1.lane.prefill`` builds on it.
-
-Ordering. Every TP rank receives the same jobs in the same order (they arrive
-in the same ``SchedulerOutput``) and this thread runs them strictly in that
-order, one at a time, so the lane's collectives line up across ranks without
-any extra coordination.
-
-Stream ordering. ``submit`` records an event on the caller's current stream
-(the main stream, right after the main thread zeroed the job's new blocks);
-the lane stream waits for it before the job starts. A job is reported only
-after ``stream.synchronize()``: everything it wrote is on the device before
-the scheduler hands the request back to the main path.
-
-Failures. A job that raises is logged and reported as failed, and the thread
-goes on with the next job, so the failing rank never stalls the queue. The
-scheduler returns the request to the normal path once every rank has
-reported. Exceptions that come from the job itself (shapes, a buffer the
-warm-up did not reserve, ...) are raised by every rank at the same point,
-before the same collective, so the ranks stay in step. If one rank raised
-alone in the middle of a job, its peers would wait in the lane's NCCL
-collective: lane collectives use pynccl, which has no timeout, so they wait
-until the process is restarted, that job is never reported by them, and the
-request stays waiting for the lane. That only happens through a bug in our
-own code; the failing rank's log names the job.
+The thread lives inside one ``lane_scope``. Every TP rank gets the same jobs
+in the same order and runs them one at a time, so lane collectives line up
+across ranks. ``submit`` records an event on the caller's (main) stream that
+the lane stream waits for; a job is reported only after its stream has
+synchronized. A job that raises is reported failed and the queue goes on
+(see ``vllm.v1.lane.jobs`` for what the scheduler then does).
 """
 
 from __future__ import annotations
@@ -57,14 +36,12 @@ class LaneRuntime:
         self,
         scope: RunnerScope,
         *,
-        workspace_manager: Any | None = None,
-        lane_collectives: bool = True,
+        workspace_manager: Any,
         name: str = "lane",
     ):
         self.scope = scope
         self.stream = scope.stream
         self._workspace_manager = workspace_manager
-        self._lane_collectives = lane_collectives
         self._queue: queue.SimpleQueue[tuple[Any, ...] | None] = queue.SimpleQueue()
         self._cond = threading.Condition()
         self._num_pending = 0
@@ -117,11 +94,7 @@ class LaneRuntime:
         if stream is not None:
             torch.accelerator.set_device_index(stream.device)
         with (
-            lane_scope(
-                self.scope,
-                workspace_manager=self._workspace_manager,
-                lane_collectives=self._lane_collectives,
-            ),
+            lane_scope(self.scope, workspace_manager=self._workspace_manager),
             torch.inference_mode(),
         ):
             while (item := self._queue.get()) is not None:

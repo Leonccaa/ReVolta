@@ -416,12 +416,17 @@ class _Channel:
         if self._uses_cuda_inputs:
             if self._d2h_event_pool is None:
                 raise RuntimeError("PLE D2H event pool is not initialized")
-            try:
-                d2h_done_event = self._d2h_event_pool.get_nowait()
-            except queue.Empty as exc:
-                raise RuntimeError(
-                    "PLE has more MRV2 requests than configured concurrent batches"
-                ) from exc
+            if self.index != MAIN_CHANNEL:
+                # The lane queues its chunks back to back: wait until the
+                # request thread has sent an earlier chunk's request.
+                d2h_done_event = self._d2h_event_pool.get()
+            else:
+                try:
+                    d2h_done_event = self._d2h_event_pool.get_nowait()
+                except queue.Empty as exc:
+                    raise RuntimeError(
+                        "PLE has more MRV2 requests than configured concurrent batches"
+                    ) from exc
             self._enqueue_cuda_inputs(request, d2h_done_event)
         self._request_queue.put_nowait(
             _PendingPleOffloadRequest(request, d2h_done_event)

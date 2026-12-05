@@ -2,29 +2,14 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Runner scopes: the single interface between lanes and shared model state.
 
-A lane runs a forward pass on its own thread while the main runner keeps
-stepping. Both use the same model objects, so any state those objects keep
-between calls is shared. Every place that must differ inside a lane goes
-through this module, and only this module:
-
-* ``lane_scope(...)`` is the one entry point. It switches, for the calling
-  thread, the forward context, the workspace manager, the lane collectives
-  and the CUDA stream, and restores them on exit.
-* ``current_scope()`` / ``in_lane()`` are the only checks other code uses.
-* ``scoped_buffer(owner, name, persistent)`` replaces scratch tensors kept on
-  modules: the main runner gets ``persistent`` (same address, so captured
-  CUDA graphs stay valid); a lane gets its own tensor of the same shape.
-* ``scoped_get`` / ``scoped_set`` do the same for small Python-side state.
-* ``scope_key()`` distinguishes cache entries per runner.
-* ``register_lane_support`` / ``lane_support`` record which models have had
-  their shared state moved behind this interface; a lane is only allowed for
-  those.
-
-Outside a lane every function returns exactly what the code did before, so the
-main path is unchanged when no lane runs. Inside code compiled by
-torch.compile, module attributes are baked in at trace time: look scoped
-buffers up from an opaque custom op (or the forward context), not from the
-traced module body.
+A lane runs a forward on its own thread with the main runner's model objects.
+``lane_scope`` is the one entry point: it switches the thread's forward
+context, workspace manager, TP/DCP collectives and stream. Other code only
+calls ``in_lane`` / ``scope_key`` and keeps per-runner state with
+``scoped_buffer`` / ``scoped_get`` / ``scoped_set``; outside a lane they
+return what the code did before. In torch.compile'd code, read scoped buffers
+from an opaque custom op, never from the traced module body. Models declare
+lane support with ``register_lane_support``.
 """
 
 from __future__ import annotations
@@ -38,11 +23,11 @@ from typing import Any
 import torch
 
 __all__ = [
-    "LaneBufferNotReserved",
     "RunnerScope",
     "current_scope",
     "in_lane",
     "lane_scope",
+    "lane_reserve",
     "lane_support",
     "register_lane_support",
     "scope_key",
@@ -57,7 +42,6 @@ class RunnerScope:
     """Per-runner state for one execution lane."""
 
     name: str
-    is_lane: bool = True
     stream: torch.cuda.Stream | None = None
     buffers: dict[tuple[int, str], torch.Tensor] = field(default_factory=dict)
     state: dict[tuple[int, str], Any] = field(default_factory=dict)
@@ -73,11 +57,7 @@ class RunnerScope:
         return sum(b.numel() * b.element_size() for b in self.buffers.values())
 
 
-class LaneBufferNotReserved(RuntimeError):
-    """A lane needed a scratch buffer its warm-up did not allocate."""
-
-
-MAIN_SCOPE = RunnerScope(name="main", is_lane=False)
+MAIN_SCOPE = RunnerScope(name="main")
 
 _local = threading.local()
 
@@ -87,7 +67,7 @@ def current_scope() -> RunnerScope:
 
 
 def in_lane() -> bool:
-    return current_scope().is_lane
+    return "scope" in _local.__dict__
 
 
 def scope_key() -> str:
@@ -96,38 +76,23 @@ def scope_key() -> str:
 
 
 @contextlib.contextmanager
-def lane_scope(
-    scope: RunnerScope,
-    *,
-    workspace_manager: Any | None = None,
-    lane_collectives: bool = True,
-) -> Iterator[RunnerScope]:
-    """Run the body as ``scope`` on the calling thread.
-
-    Sets up everything a concurrent forward needs on this thread in one place:
-    a thread-local forward context, the lane's workspace manager, the lane
-    collectives (TP, and DCP where present) and the lane's stream.
-    """
-    assert scope.is_lane, "lane_scope is for lanes; the main runner needs none"
-    assert "scope" not in _local.__dict__, "lane scopes do not nest"
+def lane_scope(scope: RunnerScope, *, workspace_manager: Any) -> Iterator[RunnerScope]:
+    """Run the body as lane ``scope`` on the calling thread."""
+    assert not in_lane(), "lane scopes do not nest"
+    from vllm.distributed.parallel_state import use_tp_lane
     from vllm.forward_context import (
         drop_thread_local_forward_context,
         use_thread_local_forward_context,
     )
+    from vllm.v1.worker.workspace import use_thread_workspace_manager
 
     _local.scope = scope
     use_thread_local_forward_context()
     try:
         with contextlib.ExitStack() as stack:
-            if workspace_manager is not None:
-                from vllm.v1.worker.workspace import use_thread_workspace_manager
-
-                stack.enter_context(use_thread_workspace_manager(workspace_manager))
-            if lane_collectives:
-                from vllm.distributed.parallel_state import use_tp_lane
-
-                stack.enter_context(use_tp_lane())
-            if scope.stream is not None:
+            stack.enter_context(use_thread_workspace_manager(workspace_manager))
+            stack.enter_context(use_tp_lane())
+            if scope.stream is not None:  # None only in CPU tests
                 stack.enter_context(torch.cuda.stream(scope.stream))
             yield scope
     finally:
@@ -135,31 +100,24 @@ def lane_scope(
         del _local.scope
 
 
-def scoped_buffer(
-    owner: object,
-    name: str,
-    persistent: torch.Tensor,
-    alloc: Callable[[torch.Tensor], torch.Tensor] = torch.empty_like,
-) -> torch.Tensor:
+def scoped_buffer(owner: object, name: str, persistent: torch.Tensor) -> torch.Tensor:
     """The runner's own copy of a scratch tensor kept on ``owner``.
 
-    The main runner gets ``persistent`` itself. A lane gets a tensor made by
-    ``alloc(persistent)`` once per scope (same shape, dtype and device by
-    default) and reused for the lifetime of the scope.
+    The main runner gets ``persistent`` itself. A lane gets a tensor like it,
+    made once per scope (before the scope is frozen) and then reused.
     """
-    scope = current_scope()
-    if not scope.is_lane:
+    scope = _local.__dict__.get("scope")
+    if scope is None:
         return persistent
     key = (id(owner), name)
     buf = scope.buffers.get(key)
-    if buf is None or buf.shape != persistent.shape or buf.dtype != persistent.dtype:
+    if buf is None:
         if scope.frozen:
-            raise LaneBufferNotReserved(
+            raise RuntimeError(
                 f"lane '{scope.name}' has no reserved buffer {name!r} "
                 f"for {type(owner).__name__}; extend the lane warm-up"
             )
-        buf = alloc(persistent)
-        scope.buffers[key] = buf
+        buf = scope.buffers[key] = torch.empty_like(persistent)
     return buf
 
 
@@ -168,8 +126,8 @@ _MISSING = object()
 
 def scoped_get(owner: object, name: str, default: Any = None) -> Any:
     """Read small per-runner state; the main runner reads ``owner.name``."""
-    scope = current_scope()
-    if not scope.is_lane:
+    scope = _local.__dict__.get("scope")
+    if scope is None:
         return getattr(owner, name, default)
     value = scope.state.get((id(owner), name), _MISSING)
     return default if value is _MISSING else value
@@ -177,28 +135,47 @@ def scoped_get(owner: object, name: str, default: Any = None) -> Any:
 
 def scoped_set(owner: object, name: str, value: Any) -> None:
     """Write small per-runner state; the main runner writes ``owner.name``."""
-    scope = current_scope()
-    if not scope.is_lane:
+    scope = _local.__dict__.get("scope")
+    if scope is None:
         setattr(owner, name, value)
     else:
         scope.state[(id(owner), name)] = value
 
 
-_LANE_SUPPORT: dict[type, tuple[str, ...]] = {}
+_LANE_SUPPORT: dict[type, tuple[tuple[str, ...], Callable[[Any], None] | None]] = {}
 
 
-def register_lane_support(model_cls: type, scoped: Iterable[str]) -> None:
+def register_lane_support(
+    model_cls: type,
+    scoped: Iterable[str],
+    reserve: Callable[[Any], None] | None = None,
+) -> None:
     """Declare that ``model_cls`` routes all its shared state through scopes.
 
-    ``scoped`` lists what was moved (for logs and reviews), e.g.
-    ``("Qwen4ExpModel.topk_indices_buffer", ...)``.
+    ``scoped`` lists what was moved (for logs and reviews). ``reserve(model)``
+    runs inside the lane scope before memory profiling and creates the scoped
+    buffers the profile warm-up does not reach (attention-only scratch).
     """
-    _LANE_SUPPORT[model_cls] = tuple(scoped)
+    _LANE_SUPPORT[model_cls] = (tuple(scoped), reserve)
+
+
+def _registration(model: object) -> tuple[type, tuple] | None:
+    for cls in type(model).__mro__:
+        if cls in _LANE_SUPPORT:
+            return cls, _LANE_SUPPORT[cls]
+    return None
 
 
 def lane_support(model: object) -> tuple[bool, str]:
     """Whether a lane may run ``model``, with the reason when it may not."""
-    for cls in type(model).__mro__:
-        if cls in _LANE_SUPPORT:
-            return True, f"{cls.__name__}: {len(_LANE_SUPPORT[cls])} scoped items"
-    return False, f"{type(model).__name__} has not declared lane support"
+    found = _registration(model)
+    if found is None:
+        return False, f"{type(model).__name__} has not declared lane support"
+    cls, (scoped, _) = found
+    return True, f"{cls.__name__}: {len(scoped)} scoped items"
+
+
+def lane_reserve(model: object) -> Callable[[Any], None] | None:
+    """The model's ``reserve`` callback, if it declared one."""
+    found = _registration(model)
+    return None if found is None else found[1][1]

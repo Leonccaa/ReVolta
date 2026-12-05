@@ -1649,7 +1649,7 @@ _TP_LANE: GroupCoordinator | None = None
 
 
 def init_tp_lane_group() -> GroupCoordinator:
-    """Create a second TP communicator for a concurrent forward thread.
+    """Create the lane communicators (TP, and DCP when DCP > 1).
 
     Collective over the world group. CudaCommunicator enables the custom
     all-reduce backends only for the group named exactly "tp", so the lane only
@@ -1670,6 +1670,23 @@ def init_tp_lane_group() -> GroupCoordinator:
             torch.distributed.get_backend(tp.device_group),
             group_name="tp_lane",
         )
+    global _DCP_LANE
+    if _DCP_LANE is None and _DCP is not None and _DCP.world_size > 1:
+        # Same layout as the DCP groups (contiguous blocks of dcp_size). The
+        # name does not start with "dcp:", so CudaCommunicator builds no SM70
+        # DCP2 IPC for it: the lane's DCP collectives only talk NCCL.
+        world_size = torch.distributed.get_world_size()
+        dcp_ranks = [
+            list(range(start, start + _DCP.world_size))
+            for start in range(0, world_size, _DCP.world_size)
+        ]
+        assert _DCP.ranks in dcp_ranks, "DCP groups must be contiguous rank blocks"
+        _DCP_LANE = init_model_parallel_group(
+            dcp_ranks,
+            get_world_group().local_rank,
+            torch.distributed.get_backend(_DCP.device_group),
+            group_name="dcp_lane",
+        )
     return _TP_LANE
 
 
@@ -1677,11 +1694,17 @@ def init_tp_lane_group() -> GroupCoordinator:
 def use_tp_lane():
     """Route this thread's TP collectives through the lane communicator."""
     assert _TP is not None and _TP_LANE is not None
+    groups = {_TP.unique_name: _TP_LANE}
     _tp_lane.tp = _TP_LANE
-    _tp_lane.groups = {_TP.unique_name: _TP_LANE}
+    if _DCP is not None and _DCP.world_size > 1:
+        assert _DCP_LANE is not None, "init_tp_lane_group() creates the DCP lane"
+        groups[_DCP.unique_name] = _DCP_LANE
+        _tp_lane.dcp = _DCP_LANE
+    _tp_lane.groups = groups
     try:
         yield
     finally:
+        _tp_lane.__dict__.pop("dcp", None)
         del _tp_lane.tp, _tp_lane.groups
 
 
@@ -1689,8 +1712,14 @@ _DCP: GroupCoordinator | None = None
 
 
 def get_dcp_group() -> GroupCoordinator:
+    lane = _tp_lane.__dict__.get("dcp")
+    if lane is not None:
+        return lane
     assert _DCP is not None, "decode context model parallel group is not initialized"
     return _DCP
+
+
+_DCP_LANE: GroupCoordinator | None = None
 
 
 # kept for backward compatibility
@@ -2322,7 +2351,17 @@ def destroy_model_parallel():
     from vllm.distributed.shutdown import Cleanup
 
     cleanup = Cleanup()
-    names = ("_TP", "_TP_LANE", "_DCP", "_PCP", "_PP", "_DP", "_EP", "_EPLB")
+    names = (
+        "_TP",
+        "_TP_LANE",
+        "_DCP",
+        "_DCP_LANE",
+        "_PCP",
+        "_PP",
+        "_DP",
+        "_EP",
+        "_EPLB",
+    )
     # All GPU work and graphs have retired before this entrypoint. Start
     # independent native aborts together, then retain the established group
     # release order.

@@ -528,7 +528,7 @@ def test_qwen4_35b_spec_kernel_defaults_keep_explicit_values():
     assert apply(resolved) == values
 
 
-@pytest.mark.parametrize("tp", [1, 3, 8])
+@pytest.mark.parametrize("tp", [1, 2, 3, 8])
 def test_other_tp_does_not_mutate_environment(profile, tp):
     assert not apply_profile(profile, model(), tp, is_sm70=True)
     assert set(os.environ) <= {"PYTEST_CURRENT_TEST"}

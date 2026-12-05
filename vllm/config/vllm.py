@@ -2097,6 +2097,9 @@ class VllmConfig:
                 disable_custom_all_reduce=self.parallel_config.disable_custom_all_reduce,
                 serving=revolta_hybrid_serving or revolta_profile_serving,
                 device_ids=local_tp4_device_ids(self.parallel_config),
+                decode_context_parallel_size=(
+                    self.parallel_config.decode_context_parallel_size
+                ),
             )
             interconnect_mode = ctx.interconnect_mode
             if ctx.admitted:

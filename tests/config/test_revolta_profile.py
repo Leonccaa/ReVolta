@@ -107,14 +107,14 @@ def model_profile(config):
     return get_revolta_model_profile(config)
 
 
-def apply_profile(module, config, tp, *, is_sm70, **kwargs):
+def apply_profile(module, config, tp, *, is_sm70, dcp=1, **kwargs):
     """The common gate, then the model class's environment defaults written
     through the given profile module (isolated state)."""
     profile = model_profile(config)
     if not (
         is_sm70
-        and tp == 4
         and profile is not None
+        and profile.admits_parallel(tp, dcp)
         and profile.has_qsa_capability(config)
         and config.dtype == torch.float16
     ):
@@ -528,7 +528,7 @@ def test_qwen4_35b_spec_kernel_defaults_keep_explicit_values():
     assert apply(resolved) == values
 
 
-@pytest.mark.parametrize("tp", [1, 2, 8])
+@pytest.mark.parametrize("tp", [1, 3, 8])
 def test_other_tp_does_not_mutate_environment(profile, tp):
     assert not apply_profile(profile, model(), tp, is_sm70=True)
     assert set(os.environ) <= {"PYTEST_CURRENT_TEST"}
@@ -2570,3 +2570,29 @@ def test_speculative_draft_keeps_target_graph_reserve(profile, monkeypatch, tmp_
     assert draft.cache_config.cache_dtype == "float16"
     assert os.environ[GRAPH_RESERVE] == "600"
     apply_kernel.assert_called_once()
+
+
+def test_qwen4_35b_admits_tp2_with_the_tp4_defaults(profile):
+    config = _qwen4_35b()
+    for method in (None, "mtp", "dflash"):
+        tp4 = Qwen4_35BA3BProfile.env_defaults(config, 4, speculative_method=method)
+        tp2 = Qwen4_35BA3BProfile.env_defaults(config, 2, speculative_method=method)
+        assert tp2 == tp4
+    assert Qwen4_35BA3BProfile.admits_parallel(2, 1)
+    assert Qwen4_35BA3BProfile.admits_parallel(4, 1)
+    assert apply_profile(profile, config, 2, is_sm70=True)
+    assert os.environ
+
+
+@pytest.mark.parametrize("tp", [1, 2, 3, 8])
+def test_qwen4_35b_tp2_needs_dcp1(profile, tp):
+    assert not Qwen4_35BA3BProfile.admits_parallel(tp, 2)
+    assert not apply_profile(profile, _qwen4_35b(), tp, is_sm70=True, dcp=2)
+    assert set(os.environ) <= {"PYTEST_CURRENT_TEST"}
+
+
+@pytest.mark.parametrize("which", ["qfn", "hy4"])
+def test_other_models_still_admit_tp4_only(profile, which):
+    cls = qwen38_flash_next() if which == "qfn" else model_profile(hy4_model())
+    assert cls is not None and cls is not Qwen4_35BA3BProfile
+    assert cls.admits_parallel(4, 1) and not cls.admits_parallel(2, 1)

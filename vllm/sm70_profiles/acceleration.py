@@ -569,11 +569,20 @@ def build_report(cfg: VllmConfig) -> dict[str, Any]:
         return report
 
     tp = cfg.parallel_config.tensor_parallel_size
+    from vllm.revolta_profiles import get_revolta_model_profile
+
+    model_profile = get_revolta_model_profile(cfg.model_config)
+    tp_admitted = tp == 4 or (
+        model_profile is not None
+        and model_profile.admits_parallel(
+            tp, cfg.parallel_config.decode_context_parallel_size
+        )
+    )
     paths["profile_hardware"] = _row(
         "not_applicable"
         if not release_profile
         else None
-        if tp == 4
+        if tp_admitted
         else f"contract_mismatch:tensor_parallel_size={tp}≠4",
         tp=tp,
     )

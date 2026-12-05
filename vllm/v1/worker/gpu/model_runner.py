@@ -717,12 +717,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         max_num_blocks_per_group = pad_mamba_block_table_widths(
             self.kv_cache_config, max_num_blocks_per_group
         )
-        self.block_tables = BlockTables(
+        self.block_table_kwargs: dict[str, Any] = dict(
             block_sizes=block_sizes,
             max_num_reqs=self.max_num_reqs,
             max_num_batched_tokens=self.max_num_tokens,
             max_num_blocks_per_group=max_num_blocks_per_group,
-            device=self.device,
             kernel_block_sizes=kernel_block_sizes,
             cp_size=self.dcp_size,
             cp_rank=self.dcp_rank,
@@ -730,6 +729,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             slot_mapping_enabled=slot_mapping_enabled,
             dcp_sharded=dcp_sharded,
         )
+        self.block_tables = BlockTables(device=self.device, **self.block_table_kwargs)
         initialize_mamba_ssu_backend(
             self.vllm_config.mamba_config, self.kv_cache_config
         )

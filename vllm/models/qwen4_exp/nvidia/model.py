@@ -99,7 +99,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, direct_register_custom_op
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, get_kv_quant_mode
-from vllm.v1.lane.scope import scoped_buffer
+from vllm.v1.lane.scope import register_lane_support, scoped_buffer
 
 from ..config import Qwen4ExpConfig
 from . import sm70_moe_decode
@@ -2177,6 +2177,23 @@ class Qwen4ExpForConditionalGeneration(
     @classmethod
     def get_kv_block_size_alignment(cls, vllm_config: VllmConfig) -> int | None:
         return Qwen4ExpForCausalLM.get_kv_block_size_alignment(vllm_config)
+
+
+# Shared state moved behind vllm.v1.lane.scope, so a prefill lane may run this
+# model beside the main runner. The vision model (deepstack buffers) is not
+# declared.
+register_lane_support(
+    Qwen4ExpForCausalLM,
+    (
+        "Qwen4ExpQSAAttention.topk_indices_buffer",
+        "nvfp4_sm70_moe raw-scale workspace and scale pointer tables",
+        "Qwen4ExpModel._mtp_hidden_buffer (qwen4exp_store_mtp_hidden)",
+        "Qwen4ExpNGramEmbedding.padded_buffer",
+        "QSAIndexer.skip_topk",
+        "flash_attn_v100 cu_seqlens cache key",
+        "SharedExperts output slots",
+    ),
+)
 
 
 __all__ = [

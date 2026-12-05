@@ -2602,6 +2602,41 @@ def test_qwen4_35b_admits_tp2_with_the_tp4_defaults(profile):
     assert os.environ
 
 
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize("explicit", [None, "800"])
+def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(
+    profile, monkeypatch, tmp_path, explicit
+):
+    # Both profile calls (EngineArgs, then VllmConfig with the resolved KV
+    # dtype and speculative method) leave the TP2 reserve in the environment;
+    # an explicit value still wins.
+    if explicit is not None:
+        monkeypatch.setenv(GRAPH_RESERVE, explicit)
+    args, context = hybrid_serving_args(
+        profile,
+        monkeypatch,
+        tmp_path,
+        "mtp",
+        ["--tensor-parallel-size", "2", "--kv-cache-dtype", "int8"],
+        {"num_speculative_tokens": 3},
+        serving=False,
+    )
+    target = args.create_model_config()
+    target.model_arch_config.architectures = ["Qwen4MoeForConditionalGeneration"]
+    target.quantization = "modelopt_fp4"
+    target.hf_config.quantization_config = {
+        "quant_method": "modelopt",
+        "quant_algo": "NVFP4",
+        "group_size": 16,
+    }
+    target.hf_text_config.update(dict(Qwen4_35BA3BProfile.GDN_SHAPE))
+    config = args.create_engine_config(usage_context=context)
+    assert config.parallel_config.tensor_parallel_size == 2
+    assert config.cache_config.cache_dtype == "int8"
+    assert config.speculative_config.method == "mtp"
+    assert os.environ[GRAPH_RESERVE] == (explicit or "1500")
+
+
 @pytest.mark.parametrize("tp", [1, 2, 3, 8])
 def test_qwen4_35b_tp2_needs_dcp1(profile, tp):
     assert not Qwen4_35BA3BProfile.admits_parallel(tp, 2)

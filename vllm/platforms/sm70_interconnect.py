@@ -134,6 +134,13 @@ def _select_interconnect(
         and envs.VLLM_SM70_TP8_HIERARCHICAL_CUSTOM_AR
     ):
         return _InterconnectDecision("tp8_hierarchical", False, "upstream", nvml)
+    if world_size == 2 and capability is not None and capability.major == 7:
+        return _InterconnectDecision(
+            "no_p2p",
+            source=source,
+            nvml=nvml,
+            reason="custom AR is not used on two PCIe-only SM70 GPUs",
+        )
     if world_size <= 2:
         return _InterconnectDecision("upstream", False, "upstream", nvml)
     return _InterconnectDecision(

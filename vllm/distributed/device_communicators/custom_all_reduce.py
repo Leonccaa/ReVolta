@@ -55,6 +55,11 @@ _SM70_TP4_PUSH_ALLGATHER_BYTES = frozenset(
 )
 
 
+# Mirror kSm70Tp2PushAllreduceMaxBytes in custom_all_reduce.cuh: 64 rows of the
+# 5120-wide hidden size in FP16.
+_SM70_TP2_PUSH_MAX_BYTES = 64 * 5120 * 2
+
+
 def _sm70_pex_tp4_push_size(nbytes: int, max_bytes: int) -> bool:
     return nbytes in _SM70_PEX_TP4_PUSH_BYTES or (
         max_bytes > _SM70_PEX_TP4_PUSH_MID_MAX_BYTES
@@ -468,6 +473,9 @@ class CustomAllreduce:
     # the push-or-local-sum route. The class default keeps every other mode, and
     # instances made without __init__ (tests), on the unchanged path.
     sm70_nvlink_tp4 = False
+    # TP2 push buffers; None keeps instances made without __init__ (tests) on
+    # the ordinary route.
+    tp2_push_buffer_ptrs: list[int] | None = None
     sm70_hc_ll_requested = False
 
     # max_size: max supported allreduce size
@@ -494,6 +502,7 @@ class CustomAllreduce:
         self.disabled = True
         self._vmm_safe = _sm70_car_vmm_safe_enabled()
         self.long_prefill_output_ptrs: list[int] | None = None
+        self.tp2_push_buffer_ptrs: list[int] | None = None
         self.sm70_tp4_push_buffer_ptrs: list[int] | None = None
         self.sm70_dcp2_pex_enabled = False
         self.sm70_tp8_hierarchical_push_buffer_ptrs: list[int] | None = None
@@ -683,6 +692,27 @@ class CustomAllreduce:
             ops.register_buffer(self._ptr, self.long_prefill_output_ptrs)
         if (
             envs.VLLM_SM70_TP4_PUSH_ALLREDUCE
+            and world_size == 2
+            and fully_connected
+            and current_platform.is_cuda()
+            and device_capability is not None
+            and device_capability.major == 7
+            and device_capability.minor == 0
+        ):
+            self.tp2_push_buffer_ptrs = self.create_shared_buffer(
+                ops.sm70_tp2_push_allreduce_buffer_size(),
+                group=group,
+            )
+            ops.register_sm70_tp2_push_allreduce_buffer(
+                self._ptr, self.tp2_push_buffer_ptrs
+            )
+            logger.info(
+                "SM70 TP2 1-stage push all-reduce enabled for captured FP16 "
+                "payloads through %d KiB.",
+                _SM70_TP2_PUSH_MAX_BYTES // 1024,
+            )
+        if (
+            envs.VLLM_SM70_TP4_PUSH_ALLREDUCE
             and world_size == 4
             and fully_connected
             and current_platform.is_cuda()
@@ -817,6 +847,22 @@ class CustomAllreduce:
         self._vmm_safe_copies -= 1
         self._vmm_safe_fallbacks += 1
         return None
+
+    def _tp2_push_ar_active(self, inp: torch.Tensor) -> bool:
+        """Whether the captured TP2 push kernel handles ``inp``.
+
+        Mirrors the dispatch condition in CustomAllreduce::allreduce; the push
+        kernel never reads a registered peer pointer, so no staging copy is
+        needed.
+        """
+        nbytes = inp.numel() * inp.element_size()
+        return bool(
+            self.tp2_push_buffer_ptrs is not None
+            and envs.VLLM_CUSTOM_ALLREDUCE_ALGO is None
+            and inp.dtype == torch.float16
+            and 0 < nbytes <= _SM70_TP2_PUSH_MAX_BYTES
+            and nbytes % 16 == 0
+        )
 
     def should_custom_ar(self, inp: torch.Tensor):
         if self.disabled:
@@ -1506,6 +1552,8 @@ class CustomAllreduce:
             return None
         if self._IS_CAPTURING:
             if torch.cuda.is_current_stream_capturing():
+                if self._tp2_push_ar_active(input):
+                    return self.all_reduce(input, registered=True)
                 if self._vmm_safe:
                     safe_input = self._vmm_safe_graph_input(input)
                     if safe_input is None:
@@ -1564,6 +1612,8 @@ class CustomAllreduce:
             return None
         if self._IS_CAPTURING:
             if torch.cuda.is_current_stream_capturing():
+                if self._tp2_push_ar_active(input_a):
+                    return self.all_reduce_sum2(input_a, input_b)
                 if self._vmm_safe:
                     safe_a = self._vmm_safe_graph_input(input_a)
                     safe_b = (
@@ -1590,6 +1640,9 @@ class CustomAllreduce:
                     rank=self.rank,
                 )
                 self.long_prefill_output_ptrs = None
+            if self.tp2_push_buffer_ptrs is not None:
+                self.free_shared_buffer(self.tp2_push_buffer_ptrs, rank=self.rank)
+                self.tp2_push_buffer_ptrs = None
             if self.sm70_tp4_push_buffer_ptrs is not None:
                 self.free_shared_buffer(self.sm70_tp4_push_buffer_ptrs, rank=self.rank)
                 self.sm70_tp4_push_buffer_ptrs = None

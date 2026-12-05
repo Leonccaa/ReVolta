@@ -74,6 +74,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     get_kv_quant_mode,
 )
+from vllm.v1.lane.scope import in_lane, scoped_buffer
 
 from ..common.qsa_cache import (
     QSAForwardMetadata,
@@ -1456,7 +1457,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
     ) -> None:
         if topk_indices_buffer is None:
             self.register_buffer(
-                "topk_indices_buffer",
+                "_topk_indices_buffer",
                 torch.empty(
                     max_tokens,
                     self.indexer.output_width,
@@ -1479,7 +1480,25 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 f"dtype={topk_indices_buffer.dtype}, "
                 f"shape={tuple(topk_indices_buffer.shape)}"
             )
-        self.topk_indices_buffer = topk_indices_buffer
+        self._topk_indices_buffer = topk_indices_buffer
+
+    @property
+    def topk_indices_buffer(self) -> torch.Tensor:
+        """Top-k scratch of the running forward.
+
+        The QSA layers of a model share one tensor; a prefill lane gets one
+        copy of it (vllm.v1.lane.scope), keyed by that shared tensor. Read it
+        only from code that runs per call (the opaque QSA op, eager draft
+        paths), never from a traced module body.
+        """
+        buf = self._topk_indices_buffer
+        return scoped_buffer(buf, "qsa_topk_indices", buf)
+
+    @topk_indices_buffer.setter
+    def topk_indices_buffer(self, buf: torch.Tensor) -> None:
+        # Load-time sharing (e.g. the draft model adopts the target's buffer).
+        assert not in_lane(), "the shared top-k buffer is set at load time only"
+        self._topk_indices_buffer = buf
 
     def _warmup_sm70_qsa_folded8(self, vllm_config: VllmConfig) -> bool:
         indexer = self.indexer

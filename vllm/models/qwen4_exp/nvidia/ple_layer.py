@@ -90,6 +90,7 @@ from vllm.v1.attention.backends.short_conv_attn import (
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.lane.scope import scoped_buffer
 
 from ..common.ple import (
     PLE_SHARD_PREFIX,
@@ -1707,7 +1708,9 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
             num_valid_tokens = num_tokens
 
         positions = self.positions_buffer[:num_tokens]
-        packed = self.padded_buffer[:num_reqs, :max_seq_len]
+        # A prefill lane gets its own copy (vllm.v1.lane.scope).
+        padded = scoped_buffer(self, "padded_buffer", self.padded_buffer)
+        packed = padded[:num_reqs, :max_seq_len]
         packed.fill_(self.eos_token_id)
         request_indices = torch.searchsorted(query_start_loc, positions, right=True) - 1
         request_indices.clamp_(max=num_reqs - 1)

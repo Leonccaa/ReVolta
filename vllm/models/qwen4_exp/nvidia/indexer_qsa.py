@@ -23,6 +23,7 @@ from vllm.model_executor.layers.rotary_embedding.mrope import triton_mrope
 from vllm.transformers_utils.configs.qwen4_exp import (
     Qwen4ExpTextConfig,
 )
+from vllm.v1.lane.scope import scoped_get, scoped_set
 
 from ..common.qsa_cache import (
     QSACompressedKeyCache,
@@ -136,7 +137,7 @@ class QSAIndexer(nn.Module):
         self.prefix = prefix
         # MTP step 0 selects the target-aligned rows; later steps reuse them
         # while continuing to update the QSA side cache.
-        self.skip_topk = False
+        self._skip_topk = False
         self.shared_key_scoring = (
             vllm_config.kernel_config.sm70_qsa_shared_key
             or envs.VLLM_SM70_QSA_SHARED_KEY
@@ -213,6 +214,15 @@ class QSAIndexer(nn.Module):
             from .ops.qsa import validate_qsa_index_dcp_shard_runtime
 
             validate_qsa_index_dcp_shard_runtime(self.token_topk // self.compress_ratio)
+
+    @property
+    def skip_topk(self) -> bool:
+        """Reuse step-0 selections in later draft steps (per running forward)."""
+        return bool(scoped_get(self, "_skip_topk", False))
+
+    @skip_topk.setter
+    def skip_topk(self, skip: bool) -> None:
+        scoped_set(self, "_skip_topk", skip)
 
     @property
     def output_width(self) -> int:

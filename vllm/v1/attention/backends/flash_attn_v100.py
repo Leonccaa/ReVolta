@@ -47,6 +47,7 @@ from vllm.v1.attention.ops.sm70_e4m3_grouped import (
     load_grouped_e4m3_fp32,
 )
 from vllm.v1.kv_cache_interface import PrefixAnchoredSWASpec
+from vllm.v1.lane.scope import scope_key
 from vllm.v1.worker.gpu.spec_decode import uses_dflash_selector_engine
 
 logger = init_logger(__name__)
@@ -536,7 +537,7 @@ _sm70_d256_gqa_architecture_op_checked = False
 _sm70_d256_gqa_architecture_q8192_op = None
 _sm70_d256_gqa_architecture_q8192_op_checked = False
 _sm70_fa2_cu_seqlens_cache: dict[
-    tuple[int, int, int, int], tuple[torch.Tensor, torch.Tensor]
+    tuple[str, int, int, int, int], tuple[torch.Tensor, torch.Tensor]
 ] = {}
 _fp8_e5m2_paged_kv_to_fp16 = None
 _fp8_e5m2_paged_kv_to_fp16_checked = False
@@ -1548,7 +1549,8 @@ def _uniform_cu_seqlens(
     device_index = tensor.device.index
     if device_index is None:
         device_index = torch.accelerator.current_device_index()
-    cache_key = (device_index, batch_size, query_len, kv_len)
+    # Filled asynchronously on the caller's stream: keep runners apart.
+    cache_key = (scope_key(), device_index, batch_size, query_len, kv_len)
     cached = _sm70_fa2_cu_seqlens_cache.get(cache_key)
     if cached is not None:
         return cached

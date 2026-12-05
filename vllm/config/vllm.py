@@ -468,18 +468,29 @@ def _gdn_spec_state_replay_reasons(
             or getattr(text_config, "linear_value_head_dim", None) != 128
         ):
             reasons.append("linear DFlash requires Qwen GDN with 128 by 128 state")
-    if deferred and (
-        not valid_deferred_spec
-        or not 0 < spec.num_speculative_state_tokens() < 8
-        or model is None
-        or model.dtype != torch.float16
-        or vllm_config.cache_config.mamba_ssm_cache_dtype not in ("auto", "float32")
-        or vllm_config.parallel_config.tensor_parallel_size != 4
-    ):
-        reasons.append(
-            "native deferred replay requires FP16 TP4 Qwen4Exp MTP or linear "
-            "DFlash with <=7 speculative state tokens and FP32 SSM"
+    if deferred:
+        tp_size = vllm_config.parallel_config.tensor_parallel_size
+        text_config = getattr(model, "hf_text_config", None)
+        tp2_gdn = (
+            tp_size == 2
+            and getattr(text_config, "linear_num_key_heads", 0) == 16
+            and getattr(text_config, "linear_num_value_heads", 0) == 32
+            and getattr(text_config, "linear_key_head_dim", 0) == 128
+            and getattr(text_config, "linear_value_head_dim", 0) == 128
         )
+        if (
+            not valid_deferred_spec
+            or not 0 < spec.num_speculative_state_tokens() < 8
+            or model is None
+            or model.dtype != torch.float16
+            or vllm_config.cache_config.mamba_ssm_cache_dtype not in ("auto", "float32")
+            or (tp_size != 4 and not tp2_gdn)
+        ):
+            reasons.append(
+                "native deferred replay requires FP16 Qwen4Exp MTP or linear "
+                "DFlash with <=7 speculative state tokens and FP32 SSM, and "
+                "either TP4 or TP2 with local GDN heads (8, 16, 128)"
+            )
     return reasons
 
 

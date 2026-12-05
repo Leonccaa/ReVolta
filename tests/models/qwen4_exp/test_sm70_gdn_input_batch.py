@@ -100,25 +100,28 @@ def cuda_weights():
     return q, b, _pack_gdn_input_weight(q), _pack_gdn_input_weight(b)
 
 
-@pytest.mark.parametrize("rows", (17, 24, 32, 48, 64))
-def test_qwen4_wide_gdn_input_matches_linear(rows):
+@pytest.mark.parametrize(
+    "rows,tp", [(m, 4) for m in (17, 24, 32, 48, 64)] + [(5, 2), (48, 2)]
+)
+def test_qwen4_wide_gdn_input_matches_linear(rows, tp):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0):
         pytest.skip("SM70 required")
     from vllm import _custom_ops
 
     x = torch.randn(rows, 2048, device="cuda", dtype=torch.float16)
-    q = torch.randn(3072, 2048, device="cuda", dtype=torch.float16) * 0.02
-    ba = torch.randn(16, 2048, device="cuda", dtype=torch.float16) * 0.02
+    qkv_cols, z_cols, heads = 8192 // tp, 4096 // tp, 32 // tp
+    q = torch.randn(qkv_cols + z_cols, 2048, device="cuda", dtype=torch.float16) * 0.02
+    ba = torch.randn(2 * heads, 2048, device="cuda", dtype=torch.float16) * 0.02
     packed_q, packed_ba = _pack_gdn_input_weight(q), _pack_gdn_input_weight(ba)
     outputs = tuple(
         torch.empty(rows, width, device="cuda", dtype=torch.float16)
-        for width in (2048, 1024, 8, 8)
+        for width in (qkv_cols, z_cols, heads, heads)
     )
     _custom_ops.qwen4_gdn_input_splitk4_sm70_out(*outputs, x, packed_q, packed_ba)
     qz = torch.nn.functional.linear(x, q)
     ba_out = torch.nn.functional.linear(x, ba)
     for actual, expected in zip(
-        outputs, (*qz.split((2048, 1024), -1), *ba_out.chunk(2, -1))
+        outputs, (*qz.split((qkv_cols, z_cols), -1), *ba_out.chunk(2, -1))
     ):
         torch.testing.assert_close(actual, expected, rtol=2e-3, atol=2e-3)
 

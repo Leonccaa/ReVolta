@@ -220,16 +220,16 @@ def test_row_group_int8_qpn8_projections(rows):
     _check_row_group(out, y, dense, out_w)
 
 
-@pytest.mark.parametrize("rows", [8, 40])
-def test_row_group_int8_qpn8_graph_replay(rows):
+@pytest.mark.parametrize("rows,tp", [(8, 4), (40, 4), (8, 2), (40, 2)])
+def test_row_group_int8_qpn8_graph_replay(rows, tp):
     if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0):
         pytest.skip("requires SM70")
     torch.manual_seed(rows)
-    qkvz_w = torch.randn(3072, 2048, **_half_cuda()) * 0.02
-    ba_w = torch.randn(16, 2048, **_half_cuda()) * 0.02
-    codes, scales, _ = _row_group_qpn8(qkvz_w)
+    qkvz_w = torch.randn(12288 // tp, 2048, **_half_cuda()) * 0.02
+    ba_w = torch.randn(64 // tp, 2048, **_half_cuda()) * 0.02
+    codes, scales, dense = _row_group_qpn8(qkvz_w)
     x = torch.randn(rows, 2048, **_half_cuda())
-    outs = [torch.empty(rows, n, **_half_cuda()) for n in (2048, 1024, 8, 8)]
+    outs = [torch.empty(rows, n // tp, **_half_cuda()) for n in (8192, 4096, 32, 32)]
     empty = torch.empty(0, **_half_cuda())
 
     def dispatch():
@@ -247,3 +247,9 @@ def test_row_group_int8_qpn8_graph_replay(rows):
     dispatch()
     for got, eager in zip(replayed, outs):
         torch.testing.assert_close(got, eager, rtol=0, atol=0)
+    if tp == 2:
+        _check_row_group(torch.cat(replayed[:2], dim=1), x, dense, qkvz_w)
+        ba = (x.float() @ ba_w.float().t()).half()
+        torch.testing.assert_close(
+            torch.cat(replayed[2:], dim=1), ba, atol=2e-3, rtol=1e-2
+        )

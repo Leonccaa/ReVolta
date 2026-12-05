@@ -36,6 +36,7 @@ from .sm70_gdn_input_rowmajor import (
     GDN_INPUT_OUTPUT_COLS,
     QFN_GDN_INPUT_SHAPES,
     QWEN4_GDN_INPUT_SHAPES,
+    QWEN4_TP2_GDN_INPUT_SHAPES,
     gdn_input_rowmajor,
 )
 
@@ -723,7 +724,7 @@ def _can_use_dense_batch(x: torch.Tensor, weight: torch.Tensor, role: str) -> bo
 def _pack_gdn_input_weight(weight: torch.Tensor) -> torch.Tensor:
     """Copy FP16 bits into N32/K16 tiles; keep originals for M1/prefill."""
     if weight.dtype != torch.float16 or weight.shape not in (
-        QFN_GDN_INPUT_SHAPES + QWEN4_GDN_INPUT_SHAPES
+        QFN_GDN_INPUT_SHAPES + QWEN4_GDN_INPUT_SHAPES + QWEN4_TP2_GDN_INPUT_SHAPES
     ):
         raise ValueError("Unsupported packed GDN input weight")
     weight = weight.detach()
@@ -787,8 +788,9 @@ def _qwen38_sm70_fp16_gdn_input(
         and is_sm70_decode_graph_compiling()
     ):
         # qkvz from INT8 QPN8; b/a stay exact FP16 in appended CTAs.
-        qwen4_cols = GDN_INPUT_OUTPUT_COLS[QWEN4_GDN_INPUT_SHAPES]
-        qkv, z, b, a = (x.new_empty((x.shape[0], n)) for n in qwen4_cols)
+        qkv, z, b, a = (
+            x.new_empty((x.shape[0], n)) for n in GDN_INPUT_OUTPUT_COLS[shapes]
+        )
         empty = x.new_empty((0,))
         torch.ops._C.fp8_qpn8_dispatch_ba_split_sm70_out(
             qkv, z, b, a, empty, empty, 0, x, qpn8[0], qpn8[1], ba_weight
@@ -798,14 +800,15 @@ def _qwen38_sm70_fp16_gdn_input(
         )
         return qkv, z, b, a
     if (
-        shapes == QWEN4_GDN_INPUT_SHAPES
+        shapes in (QWEN4_GDN_INPUT_SHAPES, QWEN4_TP2_GDN_INPUT_SHAPES)
         and not envs.VLLM_SM70_QWEN38_GDN_NO_PACK
         and packed_qkvz is not None
         and packed_ba is not None
         and _can_use_packed_gdn_input(x, packed_qkvz, packed_ba, 64)
     ):
-        qwen4_cols = GDN_INPUT_OUTPUT_COLS[QWEN4_GDN_INPUT_SHAPES]
-        qkv, z, b, a = (x.new_empty((x.shape[0], n)) for n in qwen4_cols)
+        qkv, z, b, a = (
+            x.new_empty((x.shape[0], n)) for n in GDN_INPUT_OUTPUT_COLS[shapes]
+        )
         ops.qwen4_gdn_input_splitk4_sm70_out(qkv, z, b, a, x, packed_qkvz, packed_ba)
         logger.info_once("SM70 Qwen4 split-K4 GDN input projection enabled.")
         return qkv, z, b, a
@@ -1335,7 +1338,7 @@ def prepare_qwen4_sm70_qpn8_inputs(module: nn.Module, vllm_config) -> int:
             qkvz, ba = child.in_proj_qkvz, child.in_proj_ba
             if (
                 (tuple(qkvz.weight.shape), tuple(ba.weight.shape))
-                == QWEN4_GDN_INPUT_SHAPES
+                in (QWEN4_GDN_INPUT_SHAPES, QWEN4_TP2_GDN_INPUT_SHAPES)
                 and qkvz.weight.is_cuda
                 and qkvz.weight.dtype == torch.float16
             ):

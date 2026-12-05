@@ -1458,6 +1458,37 @@ void gdn_input_mtp_batch(torch::Tensor qkv, torch::Tensor z, torch::Tensor b,
       launch(std::integral_constant<int, 5>{}, 1);
     else
       launch(std::integral_constant<int, 4>{}, 2);
+  } else if (qkv.size(1) == 4096) {
+    TORCH_CHECK(qw.sizes() == at::IntArrayRef({192, 128, 2, 32, 8}) &&
+                    bw.sizes() == at::IntArrayRef({1, 128, 2, 32, 8}),
+                "Invalid Qwen4 TP2 packed GDN weight geometry");
+    TORCH_CHECK(qkv.sizes() == at::IntArrayRef({m, 4096}) &&
+                    z.sizes() == at::IntArrayRef({m, 2048}) &&
+                    b.sizes() == at::IntArrayRef({m, 16}) &&
+                    a.sizes() == at::IntArrayRef({m, 16}),
+                "Invalid Qwen4 TP2 GDN output geometry");
+    // 1CatAI/1Cat-vLLM#1701: split K within a CTA. Keep the TP4
+    // cross-CTA scratch sized for the narrower shard.
+    auto launch = [&](auto groups_tag, int row_blocks) {
+      constexpr int G = decltype(groups_tag)::value;
+      gdn_input_split4_packed_kernel<G, 2048, 192, 128, 4096, 2048, 4, 16>
+          <<<dim3(193, row_blocks), 128, 0, stream>>>(
+              reinterpret_cast<const half*>(x.data_ptr()),
+              reinterpret_cast<const half*>(qw.data_ptr()),
+              reinterpret_cast<const half*>(bw.data_ptr()),
+              reinterpret_cast<half*>(qkv.data_ptr()),
+              reinterpret_cast<half*>(z.data_ptr()),
+              reinterpret_cast<half*>(b.data_ptr()),
+              reinterpret_cast<half*>(a.data_ptr()), m);
+    };
+    if (m <= 8)
+      launch(std::integral_constant<int, 1>{}, 1);
+    else if (m <= 16)
+      launch(std::integral_constant<int, 2>{}, 1);
+    else if (m <= 24)
+      launch(std::integral_constant<int, 3>{}, 1);
+    else
+      launch(std::integral_constant<int, 4>{}, (m + 31) / 32);
   } else {
     TORCH_CHECK(qw.sizes() == at::IntArrayRef({96, 128, 2, 32, 8}) &&
                     bw.sizes() == at::IntArrayRef({1, 128, 2, 32, 8}),

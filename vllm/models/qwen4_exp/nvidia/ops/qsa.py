@@ -2927,7 +2927,7 @@ def _qsa_xqa_page4_shape_supported(
         and q.ndim == 3
         and (
             q.shape[1:] == (6, 256)
-            or (q.shape[1:] == (4, 256) and k_cache.dtype == torch.float16)
+            or (q.shape[1:] in ((4, 256), (8, 256)) and k_cache.dtype == torch.float16)
         )
         and q.stride(2) == 1
         and k_cache.ndim == 4
@@ -2958,6 +2958,30 @@ def _qsa_xqa_page4_shape_supported(
     )
 
 
+def _qsa_is_page4_prefill() -> bool:
+    return is_forward_context_available() and bool(
+        get_forward_context().additional_kwargs.get("qsa_has_prefill")
+    )
+
+
+def _qsa_page4_h8_pseudo_rows(
+    q: torch.Tensor,
+    indices: torch.Tensor,
+    requests: torch.Tensor,
+    positions: torch.Tensor,
+    out: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    # Both groups of four Q heads read the same KV head and selection.
+    shape = (2 * q.shape[0], 4, 256)
+    return (
+        q.reshape(shape),
+        indices.repeat_interleave(2, dim=0),
+        requests.repeat_interleave(2, dim=0),
+        positions.repeat_interleave(2, dim=0),
+        out.view(shape),
+    )
+
+
 def _use_sm70_qsa_xqa_page4(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -2971,10 +2995,12 @@ def _use_sm70_qsa_xqa_page4(
     return (
         _SM70_QSA_XQA_PAGE4
         and current_platform.is_device_capability(70)
+        and (q.shape[1] != 8 or _qsa_is_page4_prefill())
         and (
             # H4 at any row count: whole groups of eight rows take the grouped
-            # reader and the remaining rows the XQA reader.
-            q.shape[1] == 4
+            # reader and the remaining rows the XQA reader. H8 prefill folds
+            # to H4 and uses the same policy.
+            q.shape[1] in (4, 8)
             or q.shape[0] >= _SM70_QSA_XQA_PAGE4_MIN_ROWS
             or (k_cache.dtype == torch.uint8 and q.shape[0] > 16)
         )
@@ -3700,6 +3726,26 @@ def _qsa_sparse_paged_attention_sm70_xqa_page4(
     k_scale: float,
     v_scale: float,
 ) -> torch.Tensor | None:
+    if q.shape[1] == 8:
+        q4, indices, requests, positions, out4 = _qsa_page4_h8_pseudo_rows(
+            q, logical_indices, token_to_req, query_positions, out
+        )
+        result = _qsa_sparse_paged_attention_sm70_xqa_page4(
+            q4,
+            k_cache,
+            v_cache,
+            indices,
+            block_table,
+            requests,
+            positions,
+            sequence_lengths,
+            out4,
+            kv_cache_dtype,
+            k_scale,
+            v_scale,
+        )
+        return out if result is not None else None
+
     try:
         from flash_attn_v100.flash_attn_interface import flash_attn_v100_cuda
     except ImportError:

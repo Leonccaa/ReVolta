@@ -1630,7 +1630,7 @@ def test_probabilistic_cache_keeps_ids_and_scores_in_request_slot_order(monkeypa
     dense_cache = torch.zeros((2, 7, 31), dtype=torch.float32, device=device)
     _stub_base(monkeypatch, dense_cache)
     monkeypatch.setattr(envs, "VLLM_SM70_DFLASH2_SPARSE_TARGET_REJECTION", True)
-    speculator = DFlash2Speculator(None, device)
+    speculator = DFlash2Speculator(_NO_SPEC_CONFIG, device)
     speculator.sample_idx_mapping = torch.tensor(
         [1] * 7 + [0] * 7,
         dtype=torch.int32,

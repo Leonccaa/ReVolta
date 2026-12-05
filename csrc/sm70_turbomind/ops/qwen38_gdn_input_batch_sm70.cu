@@ -310,12 +310,15 @@ __global__ void shared_gate_mul_kernel(const half* logits, const half* source,
   out[index] = __hmul(source[index], factor);
 }
 
-__device__ unsigned g_shared_up_80cta_done[5];
-__device__ float g_shared_up_80cta_buf[8 * 64 * 320];
+constexpr int kSharedUpMaxHalfTiles = 8;
+constexpr int kSharedUpPartials = 8 * 64 * 2 * kSharedUpMaxHalfTiles * 32;
+__device__ unsigned g_shared_up_80cta_done[kSharedUpMaxHalfTiles];
+__device__ float g_shared_up_80cta_buf[kSharedUpPartials];
 
 // Fused shared_up + SiLU*up + router in one launch for M <= 8:
 //   - H=2560: 144 CTAs (80 shared_up + 64 router)
-//   - H=2048:  96 CTAs (64 shared_up + 32 router)
+//   - H=2048, I=128:  96 CTAs (64 shared_up + 32 router)
+//   - H=2048, I=256: 160 CTAs (128 shared_up + 32 router)
 // Both halves share x[M, K] in L2 and eliminate 40-48 kernel launches/round.
 // Groups > 1 (Qwen4 M9..64) loops over 8-row groups inside each CTA, reusing
 // every weight load; each row keeps the M <= 8 arithmetic.
@@ -336,7 +339,9 @@ __global__ __launch_bounds__(128, 4) void router_shared_up_144cta_m8_kernel(
   constexpr int kQuadGroups = kQuadK / 16;
   constexpr int kRouterWarpGroups = kQuadGroups / 4;
   constexpr int kRows = Groups * 8;
-  static_assert(8 * kRows * kWide <= 8 * 64 * 320, "partial buffer too small");
+  static_assert(HALF_TILES <= kSharedUpMaxHalfTiles &&
+                    8 * kRows * kWide <= kSharedUpPartials,
+                "partial buffer too small");
   __shared__ float smem[4][8][32];
   __shared__ bool is_last;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -1604,22 +1609,27 @@ void qsa_input_mtp_batch(torch::Tensor qkv, torch::Tensor idx_qk,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-template <bool RowMajor, typename Partial>
+template <bool RowMajor, typename Partial, int HalfTiles = 4>
 void launch_router_shared_up_2048(const half* xp, const half* rwp,
                                   const half* swp, half* rop, half* sop, int m,
                                   cudaStream_t stream) {
+  constexpr int kCtas = HalfTiles * 16 + 32;
   if (m <= 8)
-    router_shared_up_144cta_m8_kernel<RowMajor, Partial, 2048, 4, 256, 1>
-        <<<96, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
+    router_shared_up_144cta_m8_kernel<RowMajor, Partial, 2048, HalfTiles, 256,
+                                      1>
+        <<<kCtas, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
   else if (m <= 16)
-    router_shared_up_144cta_m8_kernel<RowMajor, Partial, 2048, 4, 256, 2>
-        <<<96, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
+    router_shared_up_144cta_m8_kernel<RowMajor, Partial, 2048, HalfTiles, 256,
+                                      2>
+        <<<kCtas, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
   else if (m <= 32)
-    router_shared_up_144cta_m8_kernel<RowMajor, Partial, 2048, 4, 256, 4>
-        <<<96, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
+    router_shared_up_144cta_m8_kernel<RowMajor, Partial, 2048, HalfTiles, 256,
+                                      4>
+        <<<kCtas, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
   else
-    router_shared_up_144cta_m8_kernel<RowMajor, Partial, 2048, 4, 256, 8>
-        <<<96, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
+    router_shared_up_144cta_m8_kernel<RowMajor, Partial, 2048, HalfTiles, 256,
+                                      8>
+        <<<kCtas, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
 }
 
 void router_shared_up_batch_impl(torch::Tensor router_out,
@@ -1678,12 +1688,21 @@ void router_shared_up_batch_impl(torch::Tensor router_out,
     TORCH_CHECK(
         row_major || rw.sizes() == at::IntArrayRef({32, 32, 2, 4, 8, 8}),
         "Invalid Qwen4 router weight geometry");
-    TORCH_CHECK(sw.sizes() == at::IntArrayRef({8, 128, 2, 32, 8}),
+    const int inter = shared_out.size(1);
+    TORCH_CHECK((inter == 128 || (fp32_partials && inter == 256)) &&
+                    sw.sizes() == at::IntArrayRef({inter / 16, 128, 2, 32, 8}),
                 "Invalid Qwen4 packed shared-up weight geometry");
     TORCH_CHECK(router_out.sizes() == at::IntArrayRef({m, 256}) &&
-                    shared_out.sizes() == at::IntArrayRef({m, 128}),
+                    shared_out.sizes() == at::IntArrayRef({m, inter}),
                 "Invalid Qwen4 fused router+shared_up output geometry");
-    if (fp32_partials) {
+    if (inter == 256) {
+      if (row_major)
+        launch_router_shared_up_2048<true, float, 8>(xp, rwp, swp, rop, sop, m,
+                                                     stream);
+      else
+        launch_router_shared_up_2048<false, float, 8>(xp, rwp, swp, rop, sop, m,
+                                                      stream);
+    } else if (fp32_partials) {
       if (row_major)
         launch_router_shared_up_2048<true, float>(xp, rwp, swp, rop, sop, m,
                                                   stream);

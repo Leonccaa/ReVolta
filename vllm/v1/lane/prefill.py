@@ -11,8 +11,8 @@ without attention, so the profile counts both; ``finish_setup`` (after the KV
 cache exists) binds the KV cache, runs one full forward per SM tier and
 freezes the scope.
 
-Before each chunk the lane picks an SM tier from the main path's load (see
-``select_tier``): the whole GPU, with chunks up to ``chunk_tokens_full``, while
+Before each chunk the lane picks an SM tier from the main path's load: the
+whole GPU, with chunks up to ``chunk_tokens_full``, while
 the main path is idle; a green-context partition, with chunks up to
 ``chunk_tokens``, while it runs requests. The load is the number of requests
 in the main path's latest step; the TP ranks take its maximum before each
@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import functools
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable
 from typing import TYPE_CHECKING
 
 import torch
@@ -59,19 +59,11 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-__all__ = ["PrefillLane", "PrefillLaneRunner", "select_tier"]
+__all__ = ["PrefillLane", "PrefillLaneRunner"]
 
 # How long an idle step waits for the lane before returning, so an engine with
 # only lane work does not spin (as in PR #71544).
 IDLE_WAIT_S = 0.005
-
-
-def select_tier(main_load: int, num_tiers: int) -> int:
-    """Tier for the next lane chunk, given the requests in the main path's
-    latest step. Tier 0 is the whole GPU, then the restricted tiers from the
-    largest down: no request takes the whole GPU, n requests the n-th
-    restricted tier, the smallest once n exceeds them."""
-    return min(main_load, num_tiers - 1)
 
 
 class PrefillLaneRunner(GPUModelRunner):
@@ -86,6 +78,12 @@ class PrefillLaneRunner(GPUModelRunner):
         super().__init__(main.vllm_config, main.device)
         set_offloader(offloader)
         self.load_model()
+
+    @property
+    def main_stream(self) -> torch.cuda.Stream:
+        # Each chunk runs on its tier's stream; sampling and output copies
+        # must follow it (the base class caches the first one).
+        return torch.cuda.current_stream(self.device)
 
     def load_model(self, *args, **kwargs) -> None:
         """Adopt the main runner's model as is (nothing is loaded or prepared)."""
@@ -392,17 +390,24 @@ class PrefillLane:
         i = 0
         try:
             while i < len(chunks):
-                tier = select_tier(self._agreed_main_load(), len(self.tiers))
+                # Tier 0 is the whole GPU, then the restricted tiers from the
+                # largest down: n requests on the main path take the n-th.
+                tier = min(self._agreed_main_load(), len(self.tiers) - 1)
                 limit = self.full_chunk_limit if tier == 0 else self.chunk_limit
                 j = next_chunk_end(chunks, i, limit)
                 start = time.perf_counter()
-                self._on_stream(
-                    self.tiers[tier].stream,
-                    i == 0,
-                    functools.partial(
-                        runner.run_chunk, new_req, chunks[i][0], chunks[j - 1][1]
-                    ),
-                )
+                # Wait for each chunk, so the next one's tier follows the
+                # current load and the tier streams need no ordering. The
+                # first chunk waits for the lane thread's stream, where the
+                # job's ready event was waited for.
+                stream = self.tiers[tier].stream
+                with torch.cuda.stream(stream):
+                    if i == 0 and stream is not self.scope.stream:
+                        stream.wait_stream(self.scope.stream)
+                    try:
+                        runner.run_chunk(new_req, chunks[i][0], chunks[j - 1][1])
+                    finally:
+                        stream.synchronize()
                 used[tier][0] += 1
                 used[tier][1] += time.perf_counter() - start
                 i = j
@@ -417,21 +422,6 @@ class PrefillLane:
                 if n
             ),
         )
-
-    def _on_stream(
-        self, stream: torch.cuda.Stream, first: bool, run: Callable[[], None]
-    ) -> None:
-        """Run one chunk on ``stream`` and wait for it, so the next chunk's
-        tier follows the current load and its stream needs no ordering with
-        this one. The first chunk waits for the lane thread's stream, where
-        the job's ready event was waited for."""
-        with torch.cuda.stream(stream):
-            if first and stream is not self.scope.stream:
-                stream.wait_stream(self.scope.stream)
-            try:
-                run()
-            finally:
-                stream.synchronize()
 
     def _agreed_main_load(self) -> int:
         """The largest main-path load any TP rank has seen, so all ranks pick

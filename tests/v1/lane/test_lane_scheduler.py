@@ -19,7 +19,7 @@ LONG = 1000
 MIN_TOKENS = 300
 
 
-def _scheduler(lane: bool = True, **kwargs):
+def _scheduler(lane: bool = True, lane_kwargs=None, **kwargs):
     scheduler = create_scheduler(
         max_num_batched_tokens=8192,
         enable_prefix_caching=True,
@@ -27,7 +27,9 @@ def _scheduler(lane: bool = True, **kwargs):
         **kwargs,
     )
     if lane:
-        config = PrefillLaneConfig(enabled=True, min_prompt_tokens=MIN_TOKENS)
+        config = PrefillLaneConfig(
+            enabled=True, min_prompt_tokens=MIN_TOKENS, **(lane_kwargs or {})
+        )
         config.resolve({})
         scheduler.vllm_config.prefill_lane_config = config
         scheduler.lane = PrefillLaneScheduler(
@@ -117,11 +119,13 @@ def test_admission_without_decode():
     ["short", "busy", "prompt_logprobs", "unsplittable", "exact_end"],
 )
 def test_admission_keeps_normal_path(case):
-    scheduler = _scheduler()
+    # 999 lane tokens cannot be cut into chunks of exactly 257 tokens. The
+    # full-GPU tier's larger chunks do not count: the worker plans with 257.
+    lane_kwargs = (
+        {"chunk_tokens": MIN_LANE_CHUNK_TOKENS} if case == "unsplittable" else None
+    )
+    scheduler = _scheduler(lane_kwargs=lane_kwargs)
     _decoding(scheduler)
-    if case == "unsplittable":
-        # 999 lane tokens cannot be cut into chunks of exactly 257 tokens.
-        scheduler.lane.chunk_limit = MIN_LANE_CHUNK_TOKENS
     if case == "exact_end":
         # The prefix hit was extended by an exact end, whose state may still
         # be gathered by the main runner in this step.

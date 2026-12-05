@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING
 from vllm.logger import init_logger
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import MambaSpec
-from vllm.v1.lane import lane_unsupported_reason, prefill_lane_chunk_tokens
+from vllm.v1.lane import lane_unsupported_reason, prefill_lane_chunk_limits
 from vllm.v1.lane.jobs import LaneJob, LaneReport, plan_chunks
 
 if TYPE_CHECKING:
@@ -113,7 +113,8 @@ class PrefillLaneScheduler:
         self.config = vllm_config.prefill_lane_config
         assert self.config.min_prompt_tokens is not None
         self.min_prompt_tokens = self.config.min_prompt_tokens
-        self.chunk_limit = prefill_lane_chunk_tokens(vllm_config)
+        # The worker plans jobs with the restricted tier's chunk limit.
+        self.chunk_limit = prefill_lane_chunk_limits(vllm_config)[0]
         self.mamba_align = mamba_align
         self.mamba_state_block_size = mamba_state_block_size
         self.use_eagle = use_eagle

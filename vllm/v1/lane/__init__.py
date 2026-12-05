@@ -21,7 +21,7 @@ def lane_unsupported_reason(vllm_config) -> str | None:
         return "host KV (long_context_kv) is not supported by the lane yet"
     if vllm_config.kv_transfer_config is not None:
         return "KV connectors are not supported by the lane"
-    if _chunk_limit(vllm_config) < MIN_LANE_CHUNK_TOKENS:
+    if prefill_lane_chunk_limits(vllm_config)[0] < MIN_LANE_CHUNK_TOKENS:
         return (
             f"lane chunks would be under {MIN_LANE_CHUNK_TOKENS} tokens "
             "(max_num_batched_tokens or prefill_lane_config.chunk_tokens too small)"
@@ -57,14 +57,11 @@ def prefill_lane_chunk_tokens(vllm_config) -> int:
 
 
 def prefill_lane_chunk_limits(vllm_config) -> tuple[int, int]:
-    """Largest lane chunk on a restricted tier and on the full-GPU tier."""
-    max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-    full = vllm_config.prefill_lane_config.chunk_tokens_full
-    chunk = _chunk_limit(vllm_config)
-    return chunk, max(min(full or max_tokens, max_tokens), chunk)
+    """Largest lane chunk on a restricted tier and on the full-GPU tier.
 
-
-def _chunk_limit(vllm_config) -> int:
+    Jobs are planned with the restricted one: the full-GPU tier only merges
+    planned chunks, so the scheduler and the worker must both use it."""
     max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
-    chunk = vllm_config.prefill_lane_config.chunk_tokens
-    return min(chunk or max_tokens, max_tokens)
+    config = vllm_config.prefill_lane_config
+    chunk = min(config.chunk_tokens or max_tokens, max_tokens)
+    return chunk, max(min(config.chunk_tokens_full or max_tokens, max_tokens), chunk)

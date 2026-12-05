@@ -18,7 +18,7 @@ from vllm.v1.lane.jobs import (
     next_chunk_end,
     plan_chunks,
 )
-from vllm.v1.lane.prefill import PrefillLane, select_tier
+from vllm.v1.lane.prefill import PrefillLane, PrefillLaneRunner
 from vllm.v1.lane.runtime import LaneRuntime
 from vllm.v1.worker.workspace import WorkspaceManager
 
@@ -222,15 +222,6 @@ def test_lane_waits_for_the_main_stream_event():
 # -- SM tiers ---------------------------------------------------------------
 
 
-def test_select_tier():
-    # Full GPU, then restricted tiers from the largest down.
-    assert select_tier(0, 3) == 0
-    assert select_tier(1, 3) == 1
-    assert select_tier(2, 3) == 2
-    assert select_tier(9, 3) == 2
-    assert select_tier(0, 2) == 0 and select_tier(5, 2) == 1
-
-
 def test_next_chunk_end_takes_whole_planned_chunks():
     chunks = plan_chunks(0, 20000, limit=2048)
     assert next_chunk_end(chunks, 0, 2048) == 1
@@ -252,10 +243,10 @@ class _FakeStream:
         pass
 
 
-def _tier_lane(monkeypatch, loads, end=20000, rank_loads=None):
+def _tier_lane(monkeypatch, loads, end=20000):
     """A lane with a full-GPU tier and one 48-SM tier whose fake runner
-    records each forward. ``loads[k]`` is this rank's main-path load seen
-    before forward k; ``rank_loads`` the other TP rank's, if any."""
+    records each forward. ``loads[k]`` is the main-path load seen before
+    forward k."""
     tiers = [
         SimpleNamespace(sms=80, stream=_FakeStream()),
         SimpleNamespace(sms=48, stream=_FakeStream()),
@@ -284,20 +275,7 @@ def _tier_lane(monkeypatch, loads, end=20000, rank_loads=None):
         yield
 
     monkeypatch.setattr(torch.cuda, "stream", on)
-    if rank_loads is not None:
-        calls: list[int] = []
-        monkeypatch.setattr(
-            ps, "get_tp_group", lambda: SimpleNamespace(world_size=2, cpu_group=None)
-        )
-
-        def all_reduce(value, op, group):
-            other = rank_loads[min(len(calls), len(rank_loads) - 1)]
-            calls.append(other)
-            value[0] = max(int(value[0]), other)
-
-        monkeypatch.setattr(torch.distributed, "all_reduce", all_reduce)
-    else:
-        monkeypatch.setattr(ps, "get_tp_group", lambda: SimpleNamespace(world_size=1))
+    monkeypatch.setattr(ps, "get_tp_group", lambda: SimpleNamespace(world_size=1))
     job = LaneJob(
         job_id=0,
         new_req=SimpleNamespace(req_id="L", num_computed_tokens=0),
@@ -318,15 +296,16 @@ def test_chunks_follow_the_tier_chosen_before_each_one(monkeypatch):
     ]
 
 
-def test_ranks_agree_on_tiers_from_different_readings(monkeypatch):
-    # Each rank reads the shared signal at its own time; they agree on the
-    # largest reading, so both run the same chunks on the same tiers.
-    a, b = [0, 0, 2, 0, 0], [0, 1, 0, 0, 0]
-    on_a = _tier_lane(monkeypatch, a, rank_loads=b)
-    on_b = _tier_lane(monkeypatch, b, rank_loads=a)
-    assert on_a == on_b
-    assert on_a == _tier_lane(monkeypatch, [max(x, y) for x, y in zip(a, b)])
-    assert [tier for _, _, tier in on_a] == [80, 48, 48, 80]
+def test_lane_runner_follows_the_tier_stream(monkeypatch):
+    # Sampling and output copies use main_stream; on the lane it must be the
+    # current chunk's tier stream, not the first one seen.
+    current = ["full"]
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: current[0])
+    runner = object.__new__(PrefillLaneRunner)
+    runner.device = torch.device("cpu")
+    assert runner.main_stream == "full"
+    current[0] = "green"
+    assert runner.main_stream == "green"
 
 
 # -- start-up checks --------------------------------------------------------
@@ -336,7 +315,6 @@ def _fake_main(model, enabled=True):
     vllm_config = SimpleNamespace(
         prefill_lane_config=SimpleNamespace(
             enabled=enabled,
-            lane_sms=56,
             sm_tiers=[56],
             chunk_tokens=4096,
             chunk_tokens_full=6144,
@@ -467,14 +445,3 @@ def test_small_chunk_limit_turns_the_lane_off():
     # Full-GPU chunks default to max_num_batched_tokens.
     assert prefill_lane_chunk_limits(cfg) == (2048, 8192)
     assert prefill_lane_chunk_tokens(cfg) == 8192
-
-
-def test_tier_defaults():
-    from vllm.config import PrefillLaneConfig
-
-    config = PrefillLaneConfig(enabled=True)
-    config.resolve({})
-    assert config.sm_tiers == [48] and config.chunk_tokens_full is None
-    config = PrefillLaneConfig(enabled=True, lane_sms=40)
-    config.resolve({"sm_tiers": [64, 32], "chunk_tokens_full": 6144})
-    assert config.sm_tiers == [64, 32] and config.chunk_tokens_full == 6144

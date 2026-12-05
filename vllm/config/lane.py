@@ -11,7 +11,7 @@ from vllm.v1.lane.jobs import MIN_LANE_CHUNK_TOKENS
 # Used where neither the user nor the model profile sets a value.
 _BUILTIN_DEFAULTS = {
     "min_prompt_tokens": 4096,
-    "lane_sms": 48,
+    "sm_tiers": [48],
     "chunk_tokens": 2048,
     # None: max_num_batched_tokens.
     "chunk_tokens_full": None,
@@ -38,17 +38,13 @@ class PrefillLaneConfig:
     cache hit, for which a request takes the lane. None takes the model
     profile's value, else 4096."""
 
-    lane_sms: int | None = Field(default=None, ge=1)
-    """Streaming multiprocessors of the default restricted tier (see
-    ``sm_tiers``). None takes the model profile's value, else 48."""
-
     sm_tiers: list[int] | None = None
     """SM counts of the restricted tiers, used while the main path runs
     requests; each is rounded to the device's partition granularity. With n
     requests on the main path the lane uses the n-th largest tier (the
     smallest once n exceeds the number of tiers). The full-GPU tier, used
     while the main path is idle, always exists. None takes the model
-    profile's value, else ``[lane_sms]``."""
+    profile's value, else ``[48]``."""
 
     chunk_tokens: int | None = Field(default=None, ge=MIN_LANE_CHUNK_TOKENS)
     """Largest number of tokens the lane runs in one forward on a restricted
@@ -75,5 +71,3 @@ class PrefillLaneConfig:
         for name, default in _BUILTIN_DEFAULTS.items():
             if getattr(self, name) is None:
                 setattr(self, name, profile_defaults.get(name, default))
-        if self.sm_tiers is None:
-            self.sm_tiers = profile_defaults.get("sm_tiers", [self.lane_sms])

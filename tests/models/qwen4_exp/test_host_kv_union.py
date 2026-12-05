@@ -120,19 +120,23 @@ def test_forward_union_split_k_with_windows(monkeypatch, dcp, groups, heads, dim
 
 
 @pytest.mark.parametrize(
-    "rows,heads,dtype,slice_heads",
+    "rows,heads,dtype,slice_heads,width",
     [
-        (256, 8, "float16", 4),
-        (256, 8, "fp8_e4m3", 0),
-        (256, 8, "fp8_per_token_head", 0),
-        (255, 8, "float16", 0),
-        (256, 6, "auto", 6),
-        (256, 6, "fp8_e4m3", 6),
-        (256, 12, "float16", 6),
-        (256, 12, "fp8_e4m3", 6),
+        (256, 8, "float16", 4, 1026),
+        # Interleave 4 leaves all 2051 columns live; the planner reads 2048.
+        (256, 8, "float16", 0, 2051),
+        (256, 8, "fp8_e4m3", 0, 1026),
+        (256, 8, "fp8_per_token_head", 0, 1026),
+        (255, 8, "float16", 0, 1026),
+        (256, 6, "auto", 6, 1026),
+        (256, 6, "fp8_e4m3", 6, 1026),
+        (256, 12, "float16", 6, 1026),
+        (256, 12, "fp8_e4m3", 6, 1026),
     ],
 )
-def test_dcp_grouped_prefill_head_slices(monkeypatch, rows, heads, dtype, slice_heads):
+def test_dcp_grouped_prefill_head_slices(
+    monkeypatch, rows, heads, dtype, slice_heads, width
+):
     from vllm.models.qwen4_exp.nvidia.ops import qsa as ops
     from vllm.models.qwen4_exp.nvidia.ops import qsa_int8
 
@@ -182,7 +186,20 @@ def test_dcp_grouped_prefill_head_slices(monkeypatch, rows, heads, dtype, slice_
     lse = torch.full((rows, heads), torch.nan, dtype=torch.float32)
     # The forward fixture replaces the module's grouped entry point.
     written = qsa_dcp_sparse_paged_attention_sm70_grouped_page4(
-        query, kv, kv, ids, table, reqs, out, lse, dtype, 1.0, 1.0, scales, scales
+        query,
+        kv,
+        kv,
+        ids,
+        table,
+        reqs,
+        out,
+        lse,
+        dtype,
+        1.0,
+        1.0,
+        scales,
+        scales,
+        local_width=width,
     )
     planar_grouped.assert_not_called()
     if not slice_heads:

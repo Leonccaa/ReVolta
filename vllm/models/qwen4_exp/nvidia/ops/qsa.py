@@ -3564,7 +3564,15 @@ def qsa_dcp_sparse_paged_attention_sm70_grouped_page4(
     if q.ndim != 3:
         return 0
     heads = 6
-    if q.shape[1] % heads and codec is FP16 and k_cache.dtype == torch.float16:
+    # The planner reads whole four-column groups only, so the four-head route
+    # needs every selected column inside them (interleave 4 keeps all 2051).
+    if (
+        q.shape[1] % heads
+        and codec is FP16
+        and k_cache.dtype == torch.float16
+        and local_width is not None
+        and local_width <= local_indices.shape[1] // 4 * 4
+    ):
         heads = 4
     group = _SM70_QSA_GROUPED_PAGE4_QUERIES
     rows = q.shape[0] // group * group

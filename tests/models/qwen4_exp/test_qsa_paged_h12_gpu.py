@@ -7,6 +7,7 @@ a host hot-pool table with unmapped pages. SM70-only; skips elsewhere.
 """
 
 import importlib
+import math
 
 import pytest
 import torch
@@ -118,3 +119,87 @@ def test_h12_64_rows_match_split_launches(dtype):
 def test_h12_rejects_65_rows():
     with pytest.raises(RuntimeError):
         _run(_case(65, 1026, "float16", "gpu"), "float16")
+
+
+@pytest.mark.parametrize("dtype", ["float16", "int8"])
+@pytest.mark.parametrize("rows", [1, 4, 16])
+def test_h4_hot_pool_matches_triton(dtype, rows):
+    from vllm.models.qwen4_exp.nvidia.ops.qsa import (
+        qsa_gpu_history,
+        qsa_gpu_history_workspace,
+        qsa_sparse_paged_attention,
+    )
+    from vllm.v1.attention.kv_cache_view import KVCacheView, bind_planar_kv_cache
+    from vllm.v1.attention.kv_codecs import INT8
+    from vllm.v1.worker.workspace import init_workspace_manager, reset_workspace_manager
+
+    importlib.import_module("vllm._sm70_qsa_device_C")
+    dev = torch.device("cuda")
+    rng = torch.Generator(device=dev).manual_seed(705)
+    pages, page_tokens, width = 576, 4, 2051
+    capacity = pages * page_tokens
+    scale_kwargs = {}
+    if dtype == "int8":
+        page_bytes = page_tokens * 2 * (D + 4)
+        raw = torch.empty(pages * page_bytes, dtype=torch.int8, device=dev)
+        carrier = bind_planar_kv_cache(
+            raw,
+            num_blocks=pages,
+            scheduler_block_size=page_tokens,
+            kernel_block_size=page_tokens,
+            num_heads=1,
+            head_size=D,
+            page_size_bytes=page_bytes,
+            dtype=torch.int8,
+        )
+        view = KVCacheView.bind(carrier, INT8, D)
+        k, v = view.key, view.value
+        k.random_(-127, 128, generator=rng)
+        v.random_(-127, 128, generator=rng)
+        view.key_scale.uniform_(0.005, 0.02, generator=rng)
+        view.value_scale.uniform_(0.005, 0.02, generator=rng)
+        scale_kwargs = view.scale_kwargs
+    else:
+        hot = torch.randn(
+            (pages, 2, page_tokens, 1, D),
+            generator=rng,
+            device=dev,
+            dtype=torch.float16,
+        )
+        k, v = hot.unbind(1)
+
+    q = torch.randn((rows, 4, D), generator=rng, device=dev, dtype=torch.float16)
+    table = torch.arange(pages, device=dev, dtype=torch.int32).repeat(rows, 1)
+    req = torch.arange(rows, device=dev, dtype=torch.int32)
+    indices = torch.stack(
+        [
+            torch.randperm(capacity, device=dev, generator=rng)[:width]
+            for _ in range(rows)
+        ]
+    ).int()
+    indices[1::2, 1537:] = -1
+    pos = torch.full((rows,), capacity - 1, device=dev, dtype=torch.int64)
+    lengths = torch.full((rows,), capacity, device=dev, dtype=torch.int32)
+    out = torch.empty_like(q)
+    ref_out = torch.empty_like(q)
+    ref_lse = torch.empty((rows, 4), dtype=torch.float32, device=dev)
+
+    init_workspace_manager(dev)
+    try:
+        _, state = qsa_gpu_history_workspace(rows, width)
+        qsa_gpu_history(
+            q, k, v, indices, table, req, pos, lengths, out, None, **scale_kwargs
+        )
+        # H4 exposes its split maxima (base 2) and sums through the workspace.
+        maxima, sums = state.view(rows, 4, -1, 2).unbind(-1)
+        split_lse = (maxima + sums.log2()).masked_fill(sums == 0, -torch.inf)
+        log2 = math.log(2)
+        lse = torch.logsumexp(split_lse * log2, dim=-1) / log2
+        qsa_sparse_paged_attention(
+            q, k, v, indices, table, req, ref_out,
+            kv_cache_dtype=dtype, lse=ref_lse, **scale_kwargs,
+        )  # fmt: skip
+        torch.testing.assert_close(out, ref_out, rtol=1e-2, atol=2e-3)
+        torch.testing.assert_close(lse, ref_lse, rtol=1e-4, atol=1e-3)
+    finally:
+        reset_workspace_manager()

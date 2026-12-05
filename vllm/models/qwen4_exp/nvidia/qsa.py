@@ -515,9 +515,9 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         passes that fit the hot pool. Positions and sequence lengths are not
         passed to the sparse kernel: the remapped IDs are not positions, and
         the selection is already causal (the remap also drops columns at or
-        past each request's length). Under DCP2, small uniform decode steps
-        read the FP16 or planar INT8 hot pool with the native H12 reader
-        when the layer admits it, like the GPU arm.
+        past each request's length). Native readers that take positions use
+        the hot-pool capacity as their visibility bound. Small decode steps
+        can use H4 under DCP1 or H12 under DCP2.
 
         With ``prefill_gather="union"`` a mixed step (more query rows than a
         decode step) instead fills the union of its selections into the hot
@@ -571,6 +571,32 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
 
             def attend(start: int, end: int, hot_ids: torch.Tensor) -> None:
                 rows_gate = None if gate is None else gate[start:end]
+                if (
+                    single_pass
+                    and layer.sm70_qsa_host_history
+                    and end - start <= QSA_GPU_HISTORY_MAX_ROWS
+                    and hot_ids.shape[1] <= QSA_GPU_HISTORY_MAX_WIDTH
+                ):
+                    # Selection and remap already enforce causal visibility.
+                    capacity = hot_table.shape[1] * key_cache.shape[1]
+                    positions = query.new_full(
+                        (end - start,), capacity - 1, dtype=torch.int64
+                    )
+                    lengths = hot_table.new_full((hot_table.shape[0],), capacity)
+                    qsa_gpu_history(
+                        query[start:end],
+                        key_cache,
+                        value_cache,
+                        hot_ids,
+                        hot_table,
+                        token_to_req[start:end],
+                        positions,
+                        lengths,
+                        out[start:end],
+                        rows_gate,
+                        **scale_kwargs,
+                    )
+                    return
                 if native_draft and try_qsa_paged_int8_h6(
                     query[start:end],
                     key_cache,
@@ -1058,7 +1084,7 @@ def _sm70_qsa_draft_decode() -> bool:
     )
 
 
-def _sm70_qsa_gpu_history_admitted(
+def _sm70_qsa_h4_admitted(
     vllm_config: VllmConfig,
     kv_cache_dtype: str,
     geometry: tuple[int, int, int],
@@ -1070,7 +1096,6 @@ def _sm70_qsa_gpu_history_admitted(
         # Qwen4ExpMTP is loaded by the V2 target's speculator. Its own
         # draft architecture does not participate in runner selection.
         and (vllm_config.is_speculative_draft or vllm_config.use_v2_model_runner)
-        and not kernel_config.long_context_kv.enabled
         and parallel_config.tensor_parallel_size == 4
         and parallel_config.decode_context_parallel_size == 1
         and geometry == (4, 1, 256)
@@ -1334,6 +1359,14 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         if self.sm70_qsa_paged_int8_h6:
             load_qsa_paged_int8_h6()
+        h4_admitted = _sm70_qsa_h4_admitted(
+            vllm_config,
+            self.kv_cache_dtype,
+            (self.num_heads, self.num_kv_heads, self.head_dim),
+        )
+        self.sm70_qsa_host_history = (
+            h4_admitted and host_kv.enabled and host_kv.main_kv_placement == "host"
+        )
         self.sm70_qsa_device_history = (
             kernel_config.sm70_qsa_device_history
             and vllm_config.use_v2_model_runner
@@ -1349,13 +1382,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         if self.sm70_qsa_device_history:
             load_qsa_device_history()
-        elif _sm70_qsa_gpu_history_admitted(
-            vllm_config,
-            self.kv_cache_dtype,
-            (self.num_heads, self.num_kv_heads, self.head_dim),
-        ):
+        elif self.sm70_qsa_host_history or (h4_admitted and not host_kv.enabled):
             importlib.import_module("vllm._sm70_qsa_device_C")
-            self.sm70_qsa_device_history = True
+            self.sm70_qsa_device_history = not host_kv.enabled
         self.sm70_qsa_paged_h12 = _sm70_qsa_paged_h12_admitted(
             vllm_config,
             self.kv_cache_dtype,
@@ -1570,7 +1599,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         """Reserve reader and DCP combine workspaces before capture."""
         if not self.qsa_dcp_sharded:
             width = self.indexer.output_width
-            if self.sm70_qsa_device_history and 0 < width <= QSA_GPU_HISTORY_MAX_WIDTH:
+            if (
+                self.sm70_qsa_device_history or self.sm70_qsa_host_history
+            ) and 0 < width <= QSA_GPU_HISTORY_MAX_WIDTH:
                 qsa_gpu_history_workspace(self._qsa_gpu_history_reserve_rows, width)
             if 0 < width <= DEVICE_HISTORY_MAX_WIDTH and (
                 self.sm70_qsa_paged_int8_h6

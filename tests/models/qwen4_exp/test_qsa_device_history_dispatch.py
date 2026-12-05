@@ -300,7 +300,7 @@ def test_h4_gpu_history_admission(monkeypatch):
         is_speculative_draft=False,
         use_v2_model_runner=True,
     )
-    admit = qsa_owner._sm70_qsa_gpu_history_admitted
+    admit = qsa_owner._sm70_qsa_h4_admitted
     assert not admit(config, "int8", (4, 1, 256))
     config.kernel_config.sm70_qsa_device_history = True
     assert admit(config, "int8", (4, 1, 256))
@@ -311,19 +311,18 @@ def test_h4_gpu_history_admission(monkeypatch):
     assert admit(config, "int8", (4, 1, 256))
     config.parallel_config.decode_context_parallel_size = 2
     assert not admit(config, "int8", (4, 1, 256))
-    config.parallel_config.decode_context_parallel_size = 1
-    config.kernel_config.long_context_kv = SimpleNamespace(enabled=True)
-    assert not admit(config, "int8", (4, 1, 256))
 
 
 @pytest.mark.parametrize("rows", (16, 32, 64))
-def test_h4_gpu_history_reserves_configured_capture_width(monkeypatch, rows):
+@pytest.mark.parametrize("host", (False, True))
+def test_h4_reserves_configured_capture_width(monkeypatch, rows, host):
     reserve = Mock()
     monkeypatch.setattr(qsa_owner, "qsa_gpu_history_workspace", reserve)
     layer = SimpleNamespace(
         qsa_dcp_sharded=False,
         indexer=SimpleNamespace(output_width=WIDTH),
-        sm70_qsa_device_history=True,
+        sm70_qsa_device_history=not host,
+        sm70_qsa_host_history=host,
         _qsa_gpu_history_reserve_rows=rows,
         sm70_qsa_paged_int8_h6=False,
         qsa_draft_native_scales=None,

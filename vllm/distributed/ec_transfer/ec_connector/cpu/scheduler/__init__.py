@@ -116,7 +116,7 @@ class ECCPUScheduler:
         # Per-request clocks survive retries and are cleared on completion.
         self._deferred_since: dict[tuple[str, str], float] = {}
         self._unrecoverable: set[str] = set()
-        self._requires_remote = False
+        self._requires_remote = consumer_cannot_encode_locally(vllm_config)
         self._peer_host: str | None = None
         self._peer_port: int | None = None
         dtype = vllm_config.model_config.dtype
@@ -159,7 +159,6 @@ class ECCPUScheduler:
         engine_id = self._ec_config.engine_id
         assert engine_id is not None
         dp_index = vllm_config.parallel_config.data_parallel_index
-        self._requires_remote = consumer_cannot_encode_locally(vllm_config)
         # Producer scheduler steps can delay the reply to an XferReq.
         self._ack_timeout_s = float(
             self._ec_config.get_from_extra_config(
@@ -273,7 +272,18 @@ class ECCPUScheduler:
                 self._republish_candidates[request] = candidates
 
         if not self._nixl_enabled:
-            return True  # CPU offload never blocks.
+            if self._requires_remote:
+                for i, feature in enumerate(request.mm_features):
+                    pos = feature.mm_position
+                    if (
+                        pos.offset + pos.length > num_computed_tokens
+                        and not self._has_runner_hit(request, i)
+                        and not self.has_cache_item(feature.identifier)
+                    ):
+                        return self._fail_or_fallback(
+                            request, feature, "it is missing from the CPU cache"
+                        )
+            return True
         first = self._first_in_batch
         self._first_in_batch = False
         if not self._is_consumer:

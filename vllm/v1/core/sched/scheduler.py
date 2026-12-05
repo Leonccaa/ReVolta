@@ -3077,14 +3077,15 @@ class Scheduler(SchedulerInterface):
 
         error_req_ids = set(self.grammar_compile_error_reqs)
         self.grammar_compile_error_reqs.clear()
-        error_req_ids.update(self.missing_encoder_input_reqs)
-        self.missing_encoder_input_reqs.clear()
+        encoder_error_req_ids = self.missing_encoder_input_reqs
+        self.missing_encoder_input_reqs = set()
         if failed_kv_load_req_ids and not self.recompute_kv_load_failures:
             error_req_ids.update(failed_kv_load_req_ids)
         if self.ec_connector is not None:
             # An encoder input the connector can no longer obtain. Failing is
             # retryable: re-issuing the request re-runs the encode.
-            error_req_ids.update(self.ec_connector.take_unavailable_requests())
+            encoder_error_req_ids.update(self.ec_connector.take_unavailable_requests())
+        error_req_ids.update(encoder_error_req_ids)
 
         if error_req_ids:
             error_reqs = self.finish_requests(
@@ -3096,6 +3097,12 @@ class Scheduler(SchedulerInterface):
                         request_id=request.request_id,
                         new_token_ids=[],
                         finish_reason=request.get_finished_reason(),
+                        stop_reason=(
+                            "Required multimodal encoder embeddings are unavailable."
+                            if self.vllm_config.is_ec_consumer_only
+                            and request.request_id in encoder_error_req_ids
+                            else None
+                        ),
                         events=request.take_events(),
                         trace_headers=request.trace_headers,
                     )

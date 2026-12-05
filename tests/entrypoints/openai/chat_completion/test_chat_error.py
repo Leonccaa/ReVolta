@@ -26,6 +26,7 @@ BASE_MODEL_PATHS = [
     BaseModelPath(name=MODEL_NAME, model_path=MODEL_NAME),
     BaseModelPath(name=MODEL_NAME_SHORT, model_path=MODEL_NAME_SHORT),
 ]
+MISSING_ENCODER_EMBEDDINGS = "Required multimodal encoder embeddings are unavailable."
 
 
 @pytest.mark.asyncio
@@ -158,7 +159,8 @@ def _build_serving_chat(engine: AsyncLLM) -> OpenAIServingChat:
 
 
 @pytest.mark.asyncio
-async def test_chat_error_non_stream():
+@pytest.mark.parametrize("stop_reason", [None, MISSING_ENCODER_EMBEDDINGS])
+async def test_chat_error_non_stream(stop_reason):
     """test finish_reason='error' returns 500 InternalServerError (non-streaming)"""
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
@@ -175,6 +177,7 @@ async def test_chat_error_non_stream():
         cumulative_logprob=None,
         logprobs=None,
         finish_reason="error",
+        stop_reason=stop_reason,
     )
 
     request_output = RequestOutput(
@@ -202,8 +205,9 @@ async def test_chat_error_non_stream():
         stream=False,
     )
 
-    with pytest.raises(GenerationError):
+    with pytest.raises(GenerationError) as exc:
         await serving_chat.create_chat_completion(request)
+    assert str(exc.value) == (stop_reason or "Internal server error")
 
 
 @pytest.mark.asyncio
@@ -259,7 +263,8 @@ async def test_renderer_only_chat_request_skips_mm_cache():
 
 
 @pytest.mark.asyncio
-async def test_chat_error_stream():
+@pytest.mark.parametrize("stop_reason", [None, MISSING_ENCODER_EMBEDDINGS])
+async def test_chat_error_stream(stop_reason):
     """test finish_reason='error' returns 500 InternalServerError (streaming)"""
     mock_engine = MagicMock(spec=AsyncLLM)
     mock_engine.errored = False
@@ -298,6 +303,7 @@ async def test_chat_error_stream():
         cumulative_logprob=None,
         logprobs=None,
         finish_reason="error",
+        stop_reason=stop_reason,
     )
 
     request_output_2 = RequestOutput(
@@ -333,7 +339,7 @@ async def test_chat_error_stream():
         chunks.append(chunk)
 
     assert len(chunks) >= 2
-    assert any("Internal server error" in chunk for chunk in chunks), (
+    assert any((stop_reason or "Internal server error") in chunk for chunk in chunks), (
         f"Expected error message in chunks: {chunks}"
     )
     assert chunks[-1] == "data: [DONE]\n\n"

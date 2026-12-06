@@ -101,7 +101,9 @@ class PrefillLaneConfig:
     collectives. A lane collective that makes no progress for half of
     ``hang_timeout_s`` (at most 60 s; 60 s with the hang check off) fails the
     lane job on every rank, and the request returns to the main path. Not
-    available with PLE CPU offload: the lane then stays off."""
+    available with the PLE CPU offload worker (``VLLM_PLE_CPU_OFFLOAD=1``):
+    the lane then stays off. PLE tables read from pinned host memory are
+    unaffected."""
 
     peer_copy_staging_mib: int = Field(default=64, ge=1)
     """With ``comm_backend="peer_copy"``: the size of one staging slot. Each

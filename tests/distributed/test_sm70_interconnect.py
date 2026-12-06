@@ -361,13 +361,16 @@ def test_force_pex_bypasses_topology_but_not_fresh_probe(topology, monkeypatch):
 
 @pytest.mark.parametrize("requested", ["pex", "nccl", "nvlink"])
 @pytest.mark.parametrize("size,cap", [(2, (7, 0)), (8, (7, 0)), (4, (8, 0))])
-def test_new_override_is_scoped_to_sm70_tp4(
-    topology, monkeypatch, requested, size, cap
-):
+def test_override_scope_outside_sm70_tp4(topology, monkeypatch, requested, size, cap):
     monkeypatch.setenv("VLLM_SM70_INTERCONNECT", requested)
-    expected = "upstream" if size == 2 else "no_p2p"
-    assert resolve(size=size, cap=cap).mode == expected
-    topology.fresh.assert_not_called()
+    decision = resolve(size=size, cap=cap)
+    if size == 2 and requested == "pex":
+        assert decision.mode == "tp2_pex_p2p"
+        assert decision.graph_only
+        topology.fresh.assert_called_once_with([0, 1])
+    else:
+        assert decision.mode == "no_p2p"
+        topology.fresh.assert_not_called()
 
 
 @pytest.mark.parametrize("requested", ["", "pcie", "1", "yes"])

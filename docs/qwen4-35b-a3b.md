@@ -103,7 +103,9 @@ The view holds 62,796 FP8-checkpoint tensors and 31 BF16 MTP tensors (56.8 GiB i
 
 ```bash
 vllm serve /path/to/qwen4-fp8-mtpbf16 \
-  --tokenizer-mode hf \
+  --trust-remote-code \
+  --tokenizer /path/to/fp8 \
+  --tokenizer-mode qwen4 \
   --served-model-name Qwen4-35B-A3B \
   --dtype half \
   --tensor-parallel-size 4 \
@@ -130,8 +132,8 @@ vllm serve /path/to/qwen4-fp8-mtpbf16 \
   --shutdown-timeout 30 \
   --sanitize-control-tokens \
   --enable-auto-tool-choice \
-  --tool-call-parser qwen3_coder \
-  --reasoning-parser qwen3 \
+  --tool-call-parser qwen4 \
+  --reasoning-parser qwen4 \
   --default-chat-template-kwargs '{}' \
   --enable-prompt-tokens-details \
   --sse-keep-alive-interval 15 \
@@ -139,17 +141,19 @@ vllm serve /path/to/qwen4-fp8-mtpbf16 \
   --host 0.0.0.0 --port 8000
 ```
 
-The other checkpoints run with the same command. With the NVFP4 checkpoint, the FP8 checkpoint as released or the BF16 checkpoint, add `--tokenizer /path/to/checkpoint/tokenizer-compat --trust-remote-code`. `--tokenizer` selects the compatibility tokenizer and its Jinja template for chat; the image processor the engine builds at startup still loads the tokenizer at the checkpoint root, which in these releases is the native `Qwen4Tokenizer`, remote code that needs `--trust-remote-code` and `tiktoken` (installed with ReVolta). Startup and an image request were checked this way with the BF16 checkpoint on a CPU; the unmodified tokenizer is covered by CPU tests only, and its template rejects the OpenAI effort names (see Thinking). The view prepared above needs neither option.
+The command uses the native entry: the checkpoint's own tokenizer and chat encoder, which Qwen recommends. `--tokenizer` points to the FP8 release downloaded above (`fp8`), whose root holds the native tokenizer and encoder files; the view carries only the compatibility tokenizer, and without `--tokenizer` chat requests fail with "requires native chat encoding". The native tokenizer is remote code and needs `--trust-remote-code` and `tiktoken` (installed with ReVolta). Without `--tokenizer-mode`, this architecture selects `qwen4` automatically. The other checkpoints run with the same command; point `--tokenizer` at a Qwen4-35B-A3B release whose root holds the native tokenizer files.
 
-The native entry uses the checkpoint's own tokenizer and chat encoder, which Qwen recommends. It needs `tiktoken` and `--trust-remote-code`. In this release candidate it is covered by CPU tests only (token IDs equal to the checkpoint's reference encoder for text, tools and images); it has not been run on GPUs yet. To try it, replace the `--tokenizer-mode`, `--tool-call-parser` and `--reasoning-parser` lines with the lines below; `--tokenizer` must point to a download of a Qwen4-35B-A3B release that includes its root tokenizer and encoder files, since the view above carries only the compatibility tokenizer (otherwise chat requests fail with "requires native chat encoding"):
+Earlier release candidates recommended the Hugging Face entry, the compatibility tokenizer with the Qwen3 parsers, because until 0.2.2rc3 the native entry was covered by CPU tests only. On the 0.2.2rc3 image (TP4, the FP8 view above, MTP, INT8 KV, four PCIe V100 32GB) the two entries gave the same token IDs for seven prompts (Chinese, English with a system message, multi-turn, thinking off, tool definitions, a tool result and code), the same greedy outputs and the same parsed tool calls. With the native entry, the functional smoke test passed 19 of 19, GSM8K gave 29 of 30 at 1, 8 and 16 requests, and decode ran at the same speed (183 / 938 / 1,236 tokens per second at 1 / 8 / 16 requests).
+
+The Hugging Face entry remains an alternative. Replace the three tokenizer lines and the two parser lines with:
 
 ```bash
-  --trust-remote-code --tokenizer /path/to/Qwen4-35B-A3B --tokenizer-mode qwen4 \
-  --tool-call-parser qwen4 \
-  --reasoning-parser qwen4 \
+  --tokenizer-mode hf \
+  --tool-call-parser qwen3_coder \
+  --reasoning-parser qwen3 \
 ```
 
-Without `--tokenizer-mode`, this architecture selects `qwen4` automatically, so the compatibility tokenizer needs `--tokenizer-mode hf` as shown.
+With the view prepared above it needs neither `--tokenizer` nor `--trust-remote-code`; the speeds on this page were measured with it. With the NVFP4 checkpoint, the FP8 checkpoint as released or the BF16 checkpoint, add `--tokenizer /path/to/checkpoint/tokenizer-compat --trust-remote-code`. `--tokenizer` selects the compatibility tokenizer and its Jinja template for chat; the image processor the engine builds at startup still loads the tokenizer at the checkpoint root, which in these releases is the native `Qwen4Tokenizer` and needs `--trust-remote-code`. The checkpoint's unmodified compatibility template rejects the OpenAI effort names (see Thinking).
 
 - **Sampling.** The server reads `temperature=1.0, top_p=0.95, top_k=20` from the checkpoint's `generation_config.json`; requests that do not set them use them.
 - **Model runner and scheduling.** Qwen4-35B-A3B runs on Model Runner V2, which is selected automatically. With MTP it schedules asynchronously by default; pass `--no-async-scheduling` to compare.
@@ -240,7 +244,39 @@ The low-latency path also leaves 61,353 more tokens of KV pool (2,142,701). With
 
 ### 16 GB cards
 
-Not run. From the pool sizes measured on 32 GB cards, the NVFP4 checkpoint needs about 10.9 GiB per card outside the KV cache, which leaves about 3.3 GiB of a 16 GB card at `--gpu-memory-utilization 0.90`: about 0.50 million tokens with INT8 KV and 0.28 million with FP16, that is, about 3.8 and 2.2 requests at the full 131K context. `VLLM_SM70_QWEN38_GDN_NO_PACK=1` gives back about 0.36 GiB per card for under 2% of decode speed. The FP8 checkpoint does not fit.
+**Two cards (TP2).** With the NVFP4 checkpoint, MTP and image input, two 16 GB cards hold one request at 131,072 tokens. This was measured on two V100 32 GB cards limited to the budget of a 16 GB card (`--gpu-memory-utilization 0.473` of 32 GB, the same as 0.95 of 16 GB), not on 16 GB cards. Start from the command above with the NVFP4 checkpoint and change:
+
+```bash
+  --tensor-parallel-size 2 \
+  --gpu-memory-utilization 0.95 \
+  --max-model-len 131072 \
+  --max-num-seqs 1 \
+  --max-num-batched-tokens 1024 \
+  --limit-mm-per-prompt '{"image": 1, "video": 0}' \
+  --compilation-config '{"mode": 3, "cudagraph_mode": "FULL_AND_PIECEWISE", "cudagraph_capture_sizes": [4, 8, 16], "max_cudagraph_capture_size": 16}' \
+```
+
+with these environment variables:
+
+```bash
+VLLM_V2_CUDAGRAPH_MEM_MIB=200
+VLLM_SM70_QWEN38_BATCH_FASTPATH=0
+VLLM_SM70_QWEN38_GDN_INPUT_BATCH=0
+VLLM_SM70_MTP_HC_BATCH=0
+VLLM_SM70_MTP_ROUTER_BATCH=0
+VLLM_SM70_MTP_SHARED_BATCH=0
+VLLM_SM70_INTERCONNECT=nccl
+```
+
+`VLLM_V2_CUDAGRAPH_MEM_MIB` sets the memory reserved for CUDA graphs before the KV cache is sized; the five `=0` variables leave out packed weight copies of the batch kernels, without which the configuration does not fit (with them, the KV cache budget was negative); `VLLM_SM70_INTERCONNECT=nccl` keeps the all-reduce on NCCL, the path these figures were measured with. The KV cache stays INT8 (the default) and prefix caching stays on. These figures were measured with the Hugging Face entry; the tokenizer entry does not change GPU memory.
+
+Measured per card: 13.14 GiB of weights, a KV cache of 1.38 GiB (181,862 tokens), 0.15 GiB of CUDA graphs; a retrieval prompt of 128,318 tokens was answered correctly. Memory in use peaked at 16,068 MiB during startup, about 300 MiB below the 16,384 MiB of a 16 GB V100. One request decoded a 512-token essay at 97 tokens per second greedy and 90 with the checkpoint's sampling defaults (measured as in Speed, thinking off).
+
+- The margin is small. Some 16 GB cards report about 16,160 MiB in total, which leaves less.
+- A first start with an empty compile cache needed more memory for a few seconds (up to about 17.5 GB in our runs) and may run out of memory on a 16 GB card; start it again.
+- Longer contexts or more requests need Host KV, which this model does not support yet (see Known limits).
+
+**Four cards (TP4).** Not run. From the pool sizes measured on 32 GB cards, the NVFP4 checkpoint needs about 10.9 GiB per card outside the KV cache, which leaves about 3.3 GiB of a 16 GB card at `--gpu-memory-utilization 0.90`: about 0.50 million tokens with INT8 KV and 0.28 million with FP16, that is, about 3.8 and 2.2 requests at the full 131K context. `VLLM_SM70_QWEN38_GDN_NO_PACK=1` gives back about 0.36 GiB per card for under 2% of decode speed. The FP8 checkpoint does not fit.
 
 ## Known limits
 

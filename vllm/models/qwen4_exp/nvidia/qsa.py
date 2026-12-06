@@ -1066,15 +1066,15 @@ def _sm70_qsa_gpu_history_admitted(
 ) -> bool:
     kernel_config = vllm_config.kernel_config
     parallel_config = vllm_config.parallel_config
+    tp_size = parallel_config.tensor_parallel_size
     return (
         kernel_config.sm70_qsa_device_history
         # Qwen4ExpMTP is loaded by the V2 target's speculator. Its own
         # draft architecture does not participate in runner selection.
         and (vllm_config.is_speculative_draft or vllm_config.use_v2_model_runner)
         and not kernel_config.long_context_kv.enabled
-        and parallel_config.tensor_parallel_size == 4
         and parallel_config.decode_context_parallel_size == 1
-        and geometry == (4, 1, 256)
+        and (tp_size, *geometry) in ((4, 4, 1, 256), (2, 8, 1, 256))
         and vllm_config.model_config.dtype == torch.float16
         and kv_cache_dtype in ("auto", "float16", "int8")
         and current_platform.is_device_capability(70)
@@ -1560,8 +1560,10 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         ):
             return False
 
-        # Eight rows exercise the folded layout. The expansion kernel's key
-        # is independent of row count, so no long model prefill is needed.
+        # Eight rows exercise the folded layout the runtime uses for this TP
+        # size (folded8 at TP4, folded4 at TP2). The expansion kernel's key is
+        # independent of row count, so no long model prefill is needed.
+        folded8 = indexer.prefill_tp_group.world_size == 4
         rows = 8
         out = self.topk_indices_buffer[:rows]
         blocks = out.new_zeros((rows, indexer.token_topk // indexer.compress_ratio))
@@ -1574,7 +1576,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             indexer.compress_ratio,
             indexer.token_topk,
             out,
-            folded8=True,
+            folded8=folded8,
+            folded4=not folded8,
         )
         return True
 
@@ -1632,7 +1635,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         if not self.qsa_dcp_sharded:
             width = self.indexer.output_width
             if self.sm70_qsa_device_history and 0 < width <= QSA_GPU_HISTORY_MAX_WIDTH:
-                qsa_gpu_history_workspace(self._qsa_gpu_history_reserve_rows, width)
+                qsa_gpu_history_workspace(
+                    self._qsa_gpu_history_reserve_rows, width, self.num_heads
+                )
             if 0 < width <= DEVICE_HISTORY_MAX_WIDTH and (
                 self.sm70_qsa_paged_int8_h6
                 or (

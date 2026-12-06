@@ -310,12 +310,15 @@ __global__ void shared_gate_mul_kernel(const half* logits, const half* source,
   out[index] = __hmul(source[index], factor);
 }
 
-__device__ unsigned g_shared_up_80cta_done[5];
-__device__ float g_shared_up_80cta_buf[8 * 64 * 320];
+constexpr int kSharedUpMaxHalfTiles = 8;
+constexpr int kSharedUpPartials = 8 * 64 * 2 * kSharedUpMaxHalfTiles * 32;
+__device__ unsigned g_shared_up_80cta_done[kSharedUpMaxHalfTiles];
+__device__ float g_shared_up_80cta_buf[kSharedUpPartials];
 
 // Fused shared_up + SiLU*up + router in one launch for M <= 8:
 //   - H=2560: 144 CTAs (80 shared_up + 64 router)
-//   - H=2048:  96 CTAs (64 shared_up + 32 router)
+//   - H=2048, I=128:  96 CTAs (64 shared_up + 32 router)
+//   - H=2048, I=256: 160 CTAs (128 shared_up + 32 router)
 // Both halves share x[M, K] in L2 and eliminate 40-48 kernel launches/round.
 // Groups > 1 (Qwen4 M9..64) loops over 8-row groups inside each CTA, reusing
 // every weight load; each row keeps the M <= 8 arithmetic.
@@ -336,7 +339,9 @@ __global__ __launch_bounds__(128, 4) void router_shared_up_144cta_m8_kernel(
   constexpr int kQuadGroups = kQuadK / 16;
   constexpr int kRouterWarpGroups = kQuadGroups / 4;
   constexpr int kRows = Groups * 8;
-  static_assert(8 * kRows * kWide <= 8 * 64 * 320, "partial buffer too small");
+  static_assert(HALF_TILES <= kSharedUpMaxHalfTiles &&
+                    8 * kRows * kWide <= kSharedUpPartials,
+                "partial buffer too small");
   __shared__ float smem[4][8][32];
   __shared__ bool is_last;
   const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -1458,6 +1463,37 @@ void gdn_input_mtp_batch(torch::Tensor qkv, torch::Tensor z, torch::Tensor b,
       launch(std::integral_constant<int, 5>{}, 1);
     else
       launch(std::integral_constant<int, 4>{}, 2);
+  } else if (qkv.size(1) == 4096) {
+    TORCH_CHECK(qw.sizes() == at::IntArrayRef({192, 128, 2, 32, 8}) &&
+                    bw.sizes() == at::IntArrayRef({1, 128, 2, 32, 8}),
+                "Invalid Qwen4 TP2 packed GDN weight geometry");
+    TORCH_CHECK(qkv.sizes() == at::IntArrayRef({m, 4096}) &&
+                    z.sizes() == at::IntArrayRef({m, 2048}) &&
+                    b.sizes() == at::IntArrayRef({m, 16}) &&
+                    a.sizes() == at::IntArrayRef({m, 16}),
+                "Invalid Qwen4 TP2 GDN output geometry");
+    // 1CatAI/1Cat-vLLM#1701: split K within each CTA. This shard does not
+    // use the TP4 cross-CTA Split-K scratch, which stays sized for TP4.
+    auto launch = [&](auto groups_tag, int row_blocks) {
+      constexpr int G = decltype(groups_tag)::value;
+      gdn_input_split4_packed_kernel<G, 2048, 192, 128, 4096, 2048, 4, 16>
+          <<<dim3(193, row_blocks), 128, 0, stream>>>(
+              reinterpret_cast<const half*>(x.data_ptr()),
+              reinterpret_cast<const half*>(qw.data_ptr()),
+              reinterpret_cast<const half*>(bw.data_ptr()),
+              reinterpret_cast<half*>(qkv.data_ptr()),
+              reinterpret_cast<half*>(z.data_ptr()),
+              reinterpret_cast<half*>(b.data_ptr()),
+              reinterpret_cast<half*>(a.data_ptr()), m);
+    };
+    if (m <= 8)
+      launch(std::integral_constant<int, 1>{}, 1);
+    else if (m <= 16)
+      launch(std::integral_constant<int, 2>{}, 1);
+    else if (m <= 24)
+      launch(std::integral_constant<int, 3>{}, 1);
+    else
+      launch(std::integral_constant<int, 4>{}, (m + 31) / 32);
   } else {
     TORCH_CHECK(qw.sizes() == at::IntArrayRef({96, 128, 2, 32, 8}) &&
                     bw.sizes() == at::IntArrayRef({1, 128, 2, 32, 8}),
@@ -1572,21 +1608,33 @@ void qsa_input_mtp_batch(torch::Tensor qkv, torch::Tensor idx_qk,
     else
       launch(std::integral_constant<int, 4>{}, 2);
   } else {
-    TORCH_CHECK(qw.sizes() == at::IntArrayRef({80, 128, 2, 32, 8}) &&
+    // Qwen4 qkv tiles: 80 (TP4, N=2560) or 144 (TP2, N=4608); index is 20.
+    const int qkv_tiles = qw.size(0);
+    TORCH_CHECK((qkv_tiles == 80 || qkv_tiles == 144) &&
+                    qw.sizes() == at::IntArrayRef({qkv_tiles, 128, 2, 32, 8}) &&
                     iw.sizes() == at::IntArrayRef({20, 128, 2, 32, 8}),
                 "Invalid Qwen4 packed QSA weight geometry");
-    TORCH_CHECK(qkv.sizes() == at::IntArrayRef({m, 2560}) &&
+    TORCH_CHECK(qkv.sizes() == at::IntArrayRef({m, qkv_tiles * 32}) &&
                     idx_qk.sizes() == at::IntArrayRef({m, 640}),
                 "Invalid Qwen4 QSA output geometry");
     auto launch4 = [&](auto groups_tag, int row_blocks) {
       constexpr int G = decltype(groups_tag)::value;
-      qsa_input_split4_packed_kernel<G, 2048, 80, 20, 4>
-          <<<dim3(100, row_blocks), 128, 0, stream>>>(
-              reinterpret_cast<const half*>(x.data_ptr()),
-              reinterpret_cast<const half*>(qw.data_ptr()),
-              reinterpret_cast<const half*>(iw.data_ptr()),
-              reinterpret_cast<half*>(qkv.data_ptr()),
-              reinterpret_cast<half*>(idx_qk.data_ptr()), m);
+      if (qkv_tiles == 80)
+        qsa_input_split4_packed_kernel<G, 2048, 80, 20, 4>
+            <<<dim3(100, row_blocks), 128, 0, stream>>>(
+                reinterpret_cast<const half*>(x.data_ptr()),
+                reinterpret_cast<const half*>(qw.data_ptr()),
+                reinterpret_cast<const half*>(iw.data_ptr()),
+                reinterpret_cast<half*>(qkv.data_ptr()),
+                reinterpret_cast<half*>(idx_qk.data_ptr()), m);
+      else
+        qsa_input_split4_packed_kernel<G, 2048, 144, 20, 4>
+            <<<dim3(164, row_blocks), 128, 0, stream>>>(
+                reinterpret_cast<const half*>(x.data_ptr()),
+                reinterpret_cast<const half*>(qw.data_ptr()),
+                reinterpret_cast<const half*>(iw.data_ptr()),
+                reinterpret_cast<half*>(qkv.data_ptr()),
+                reinterpret_cast<half*>(idx_qk.data_ptr()), m);
     };
     if (m <= 8)
       launch4(std::integral_constant<int, 1>{}, 1);
@@ -1604,22 +1652,27 @@ void qsa_input_mtp_batch(torch::Tensor qkv, torch::Tensor idx_qk,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-template <bool RowMajor, typename Partial>
+template <bool RowMajor, typename Partial, int HalfTiles = 4>
 void launch_router_shared_up_2048(const half* xp, const half* rwp,
                                   const half* swp, half* rop, half* sop, int m,
                                   cudaStream_t stream) {
+  constexpr int kCtas = HalfTiles * 16 + 32;
   if (m <= 8)
-    router_shared_up_144cta_m8_kernel<RowMajor, Partial, 2048, 4, 256, 1>
-        <<<96, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
+    router_shared_up_144cta_m8_kernel<RowMajor, Partial, 2048, HalfTiles, 256,
+                                      1>
+        <<<kCtas, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
   else if (m <= 16)
-    router_shared_up_144cta_m8_kernel<RowMajor, Partial, 2048, 4, 256, 2>
-        <<<96, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
+    router_shared_up_144cta_m8_kernel<RowMajor, Partial, 2048, HalfTiles, 256,
+                                      2>
+        <<<kCtas, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
   else if (m <= 32)
-    router_shared_up_144cta_m8_kernel<RowMajor, Partial, 2048, 4, 256, 4>
-        <<<96, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
+    router_shared_up_144cta_m8_kernel<RowMajor, Partial, 2048, HalfTiles, 256,
+                                      4>
+        <<<kCtas, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
   else
-    router_shared_up_144cta_m8_kernel<RowMajor, Partial, 2048, 4, 256, 8>
-        <<<96, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
+    router_shared_up_144cta_m8_kernel<RowMajor, Partial, 2048, HalfTiles, 256,
+                                      8>
+        <<<kCtas, 128, 0, stream>>>(xp, rwp, swp, rop, sop, m);
 }
 
 void router_shared_up_batch_impl(torch::Tensor router_out,
@@ -1678,12 +1731,21 @@ void router_shared_up_batch_impl(torch::Tensor router_out,
     TORCH_CHECK(
         row_major || rw.sizes() == at::IntArrayRef({32, 32, 2, 4, 8, 8}),
         "Invalid Qwen4 router weight geometry");
-    TORCH_CHECK(sw.sizes() == at::IntArrayRef({8, 128, 2, 32, 8}),
+    const int inter = shared_out.size(1);
+    TORCH_CHECK((inter == 128 || (fp32_partials && inter == 256)) &&
+                    sw.sizes() == at::IntArrayRef({inter / 16, 128, 2, 32, 8}),
                 "Invalid Qwen4 packed shared-up weight geometry");
     TORCH_CHECK(router_out.sizes() == at::IntArrayRef({m, 256}) &&
-                    shared_out.sizes() == at::IntArrayRef({m, 128}),
+                    shared_out.sizes() == at::IntArrayRef({m, inter}),
                 "Invalid Qwen4 fused router+shared_up output geometry");
-    if (fp32_partials) {
+    if (inter == 256) {
+      if (row_major)
+        launch_router_shared_up_2048<true, float, 8>(xp, rwp, swp, rop, sop, m,
+                                                     stream);
+      else
+        launch_router_shared_up_2048<false, float, 8>(xp, rwp, swp, rop, sop, m,
+                                                      stream);
+    } else if (fp32_partials) {
       if (row_major)
         launch_router_shared_up_2048<true, float>(xp, rwp, swp, rop, sop, m,
                                                   stream);

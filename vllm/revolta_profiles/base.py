@@ -25,7 +25,7 @@ class RevoltaProfileContext:
     """
 
     is_sm70: bool
-    # The common gate: SM70, TP4, FP16 and the model's QSA metadata.
+    # The common gate: SM70, a TP the model class admits, FP16 and QSA metadata.
     admitted: bool
     interconnect_mode: "InterconnectMode"
     # EngineArgs: the OpenAI API server. VllmConfig only knows serving from
@@ -40,17 +40,22 @@ def revolta_profile_context(
     disable_custom_all_reduce: bool,
     serving: bool,
     device_ids: tuple[int, ...] = (),
+    decode_context_parallel_size: int = 1,
 ) -> RevoltaProfileContext:
     import torch
 
     from vllm import revolta_profile
+    from vllm.revolta_profiles import get_revolta_model_profile
 
     is_sm70 = revolta_profile.all_visible_devices_sm70()
+    model_profile = get_revolta_model_profile(model_config) or RevoltaModelProfile
     return RevoltaProfileContext(
         is_sm70=is_sm70,
         admitted=(
             is_sm70
-            and tensor_parallel_size == 4
+            and model_profile.admits_parallel(
+                tensor_parallel_size, decode_context_parallel_size
+            )
             and revolta_profile.has_qsa_capability(model_config)
             and getattr(model_config, "dtype", None) == torch.float16
         ),
@@ -72,6 +77,14 @@ class RevoltaModelProfile:
     # Takes the Qwen QSA serving policy that EngineArgs and VllmConfig apply
     # (hybrid serving, kernel config and NVLink defaults) and its hooks below.
     QWEN_QSA_POLICY = False
+
+    @classmethod
+    def admits_parallel(
+        cls, tensor_parallel_size: int, decode_context_parallel_size: int
+    ) -> bool:
+        """The TP part of the common gate; a model class that supports
+        another TP size overrides it."""
+        return tensor_parallel_size == 4
 
     @classmethod
     def has_qsa_capability(cls, model_config: Any) -> bool:

@@ -24,6 +24,42 @@ pytestmark = pytest.mark.skipif(
 H, HV, K = 4, 8, 128  # TP4 shard of Qwen4-35B-A3B GDN
 
 
+def test_cuda_qwen4_tp2_flashqla_decode_matches_triton():
+    from flash_qla.ops.gated_delta_rule.chunk.sm70.fused_fwd import (
+        gdn_decode_mixed_qkv_global_state_sm70,
+    )
+
+    torch.manual_seed(123)
+    h, hv, tokens = 8, 16, 2
+    qkv = torch.randn(tokens, 6144, device="cuda", dtype=torch.float16)[:, :4096]
+    a, b = torch.randn(2, tokens, hv, device="cuda", dtype=torch.float16)
+    a_log = torch.randn(hv, device="cuda") * 0.5
+    dt_bias = torch.randn(hv, device="cuda") * 0.5
+    state = torch.randn(3, hv, K, K, device="cuda") * 0.1
+    ref_state = state.clone()
+    slots = torch.tensor([2, 1], device="cuda", dtype=torch.int32)
+    out = qkv.new_empty((tokens, hv, K))
+    gdn_decode_mixed_qkv_global_state_sm70(qkv, a, b, a_log, dt_bias, state, slots, out)
+    ref, _ = fused_sigmoid_gating_delta_rule_update_mixed_qkv(
+        A_log=a_log,
+        a=a,
+        b=b,
+        dt_bias=dt_bias,
+        mixed_qkv=qkv,
+        num_q_heads=h,
+        num_v_heads=hv,
+        head_k_dim=K,
+        head_v_dim=K,
+        initial_state=ref_state,
+        inplace_final_state=True,
+        cu_seqlens=torch.arange(tokens + 1, device="cuda", dtype=torch.int32),
+        ssm_state_indices=slots,
+        use_qk_l2norm_in_kernel=True,
+    )
+    torch.testing.assert_close(out.float(), ref[0].float(), atol=2e-3, rtol=2e-3)
+    torch.testing.assert_close(state, ref_state, atol=1e-5, rtol=1e-4)
+
+
 @pytest.mark.parametrize("tokens", [1, 5, 8])
 @pytest.mark.parametrize("accepted", [1, 3])
 def test_cuda_verify_matches_triton(tokens, accepted):
@@ -85,10 +121,11 @@ def test_cuda_verify_matches_triton(tokens, accepted):
     torch.testing.assert_close(new_state, ref_state, atol=1e-5, rtol=1e-4)
 
 
-@pytest.mark.parametrize("requests", [1, 2, 4, 8])
-@pytest.mark.parametrize("hv", [12, 24])
-def test_cuda_verify_qwen4_hv12_and_batches(requests, hv):
-    """Exercise HV=12 (TP4 96-CTA launch) and HV=24 (TP2) across N=1..8."""
+@pytest.mark.parametrize(
+    "requests,hv",
+    [(n, hv) for hv in (12, 24) for n in (1, 2, 4, 8)] + [(1, 16), (8, 16)],
+)
+def test_cuda_verify_head_groups_and_batches(requests, hv):
     torch.manual_seed(100 + requests * 13 + hv)
     dev = "cuda"
     h = 4 if hv == 12 else 8
@@ -157,21 +194,33 @@ def test_cuda_verify_qwen4_hv12_and_batches(requests, hv):
 
 
 @pytest.mark.parametrize(
-    ("requests", "query_len"),
-    [(1, 4), (3, 4), (8, 2), (9, 2), (12, 2), (16, 2), (12, 4), (16, 4)],
+    ("tp", "requests", "query_len"),
+    [
+        (4, 1, 4),
+        (4, 3, 4),
+        (4, 8, 2),
+        (4, 9, 2),
+        (4, 12, 2),
+        (4, 16, 2),
+        (4, 12, 4),
+        (4, 16, 4),
+        (2, 1, 4),
+        (2, 9, 2),
+    ],
 )
 def test_cuda_gated_norm_verify_writes_per_position_states(
-    monkeypatch, requests, query_len
+    monkeypatch, tp, requests, query_len
 ):
     torch.manual_seed(123)
     device = "cuda"
     width = 4  # The state table keeps the MTP3 capacity when DSD selects q2.
-    qkv_width = (2 * H + HV) * K
+    h, hv = (16 // tp, 32 // tp)
+    qkv_width = (2 * h + hv) * K
     tokens = requests * query_len
-    proj = 0.25 * torch.randn(tokens, qkv_width + HV * K, device=device).half()
+    proj = 0.25 * torch.randn(tokens, qkv_width + hv * K, device=device).half()
     qkv = proj[:, :qkv_width]
-    z = proj[:, qkv_width:].view(tokens, HV, K)
-    a, b = torch.randn(2, tokens, HV, device=device, dtype=torch.float16)
+    z = proj[:, qkv_width:].view(tokens, hv, K)
+    a, b = torch.randn(2, tokens, hv, device=device, dtype=torch.float16)
     indices = torch.arange(requests * width, device=device, dtype=torch.int32).view(
         requests, width
     )
@@ -180,17 +229,17 @@ def test_cuda_gated_norm_verify_writes_per_position_states(
         torch.arange(requests, device=device, dtype=torch.int32) + 2
     ) % width + 1
     conv = 0.25 * torch.randn(requests * width, qkv_width, 6, device=device).half()
-    ssm = 0.1 * torch.randn(requests * width, HV, K, K, device=device)
+    ssm = 0.1 * torch.randn(requests * width, hv, K, K, device=device)
     ref_conv, ref_ssm = conv.clone(), ssm.clone()
-    out = torch.full((tokens, HV, K), float("nan"), device=device, dtype=torch.half)
+    out = torch.full((tokens, hv, K), float("nan"), device=device, dtype=torch.half)
     weight = 0.1 * torch.randn(qkv_width, 4, device=device).half()
     layer = object.__new__(gdn.QwenGatedDeltaNetAttention)
     torch.nn.Module.__init__(layer)
-    layer.tp_size, layer.num_k_heads, layer.num_v_heads = 4, 4 * H, 4 * HV
+    layer.tp_size, layer.num_k_heads, layer.num_v_heads = tp, 16, 32
     layer.conv1d = SimpleNamespace(weight=weight.unsqueeze(1), bias=None)
     layer.activation = "silu"
-    layer.A_log = torch.randn(HV, device=device) * 0.5
-    layer.dt_bias = torch.randn(HV, device=device, dtype=torch.half) * 0.5
+    layer.A_log = torch.randn(hv, device=device) * 0.5
+    layer.dt_bias = torch.randn(hv, device=device, dtype=torch.half) * 0.5
     layer.norm = SimpleNamespace(
         weight=torch.randn(K, device=device, dtype=torch.half),
         eps=1e-6,
@@ -250,7 +299,7 @@ def test_cuda_gated_norm_verify_writes_per_position_states(
     q, k, v = [
         part.contiguous().view(1, tokens, heads, K)
         for part, heads in zip(
-            ref_qkv.split((H * K, H * K, HV * K), dim=-1), (H, H, HV)
+            ref_qkv.split((h * K, h * K, hv * K), dim=-1), (h, h, hv)
         )
     ]
     ref, _ = fused_sigmoid_gating_delta_rule_update(
@@ -287,8 +336,10 @@ def test_cuda_gated_norm_verify_writes_per_position_states(
 _WIDE_REPLAY_CASES = [(9, 2), (9, 8), (16, 2), (16, 8), (12, 4)]
 
 
-@pytest.mark.parametrize("value_heads", [8, 12])
-@pytest.mark.parametrize("requests,width", _WIDE_REPLAY_CASES)
+@pytest.mark.parametrize(
+    "requests,width,value_heads",
+    [(*case, hv) for hv in (8, 12) for case in _WIDE_REPLAY_CASES] + [(16, 8, 16)],
+)
 def test_sync_replay_wide_matches_triton(requests, width, value_heads):
     _check_sync_replay_sequence([requests], width, value_heads)
 
@@ -300,13 +351,14 @@ def test_sync_replay_request_count_changes():
 def _check_sync_replay_sequence(counts, width, value_heads=HV):
     torch.manual_seed(818)
     device = "cuda"
+    h = 8 if value_heads == 16 else H
     state = torch.randn(17, value_heads, K, K, device=device) * 0.1
     ref_state = state.clone()
     A_log = torch.randn(value_heads, device=device) * 0.5
     dt_bias = torch.randn(value_heads, device=device) * 0.5
     for requests in counts:
         tokens = requests * width
-        qkv = torch.randn(tokens, (2 * H + value_heads) * K, device=device).half() * 0.1
+        qkv = torch.randn(tokens, (2 * h + value_heads) * K, device=device).half() * 0.1
         a = torch.randn(tokens, value_heads, device=device).half()
         b = torch.randn_like(a)
         cu = torch.arange(0, tokens + 1, width, device=device, dtype=torch.int32)
@@ -320,7 +372,7 @@ def _check_sync_replay_sequence(counts, width, value_heads=HV):
             b=b,
             dt_bias=dt_bias,
             mixed_qkv=qkv,
-            num_q_heads=H,
+            num_q_heads=h,
             num_v_heads=value_heads,
             head_k_dim=K,
             head_v_dim=K,
@@ -342,7 +394,7 @@ def _check_sync_replay_sequence(counts, width, value_heads=HV):
             cu,
             table,
             selectors,
-            H,
+            h,
             value_heads,
             K**-0.5,
             1,
@@ -373,7 +425,7 @@ def _check_sync_replay_sequence(counts, width, value_heads=HV):
             b=b,
             dt_bias=dt_bias,
             mixed_qkv=qkv,
-            num_q_heads=H,
+            num_q_heads=h,
             num_v_heads=value_heads,
             head_k_dim=K,
             head_v_dim=K,
@@ -395,7 +447,7 @@ def _check_sync_replay_sequence(counts, width, value_heads=HV):
             split_cu,
             split_table,
             split_selectors,
-            H,
+            h,
             value_heads,
             K**-0.5,
             1,
@@ -505,16 +557,20 @@ def test_sync_replay_graph_padding(capacity, live_counts):
         torch.testing.assert_close(state, ref_state, atol=1e-5, rtol=1e-4)
 
 
-@pytest.mark.parametrize("requests,width", [*_WIDE_REPLAY_CASES, (12, 3)])
-def test_sync_replay_fused_conv_zero(requests, width):
+@pytest.mark.parametrize(
+    "requests,width,tp",
+    [(*case, 4) for case in [*_WIDE_REPLAY_CASES, (12, 3)]] + [(9, 8, 2)],
+)
+def test_sync_replay_fused_conv_zero(requests, width, tp):
     from tests.v1.worker.test_gdn_verify_preprocess import QWEN4_HEADS, check_verify
 
     check_verify(
         requests,
         width,
-        3072,
+        3072 * (4 // tp),
         10,
         torch.device("cuda"),
         graph=requests in (12, 16),
         heads=QWEN4_HEADS,
+        tp=tp,
     )

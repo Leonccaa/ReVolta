@@ -1977,6 +1977,10 @@ def fi_chunk_gated_delta_rule(
         return result.unsqueeze(0), None
 
 
+_QWEN4_SM70_GDN_HEADS = ((4, 8), (8, 16))
+_SM70_NATIVE_GDN_HEADS = (*_QWEN4_SM70_GDN_HEADS, (4, 12))
+
+
 def _sm70_native_gdn_prefill_workspace(
     tokens: int, num_v_heads: int = 12
 ) -> list[torch.Tensor]:
@@ -2090,15 +2094,15 @@ def flashqla_sm70_chunk_gated_delta_rule(
         # The native kernel consumes chunk_indices but not chunk_offsets; this
         # call requests only the final state, not intermediate chunk states.
         # This also covers single-token rows already routed through the chunk path.
-        num_v_heads = v_arg.shape[2]
+        num_k_heads, num_v_heads = q_arg.shape[2], v_arg.shape[2]
         use_native = (
             allow_native
             and envs.VLLM_SM70_GDN_NATIVE_PREFILL
             and flashnext_prefill_ops.has_sm70_flashnext_prefill_ops()
             and q_arg.shape[0] == 1
-            and q_arg.shape[2:] == (4, 128)
+            and q_arg.shape[2:] == (num_k_heads, 128)
             and k_arg.shape == q_arg.shape
-            and num_v_heads in (8, 12)
+            and (num_k_heads, num_v_heads) in _SM70_NATIVE_GDN_HEADS
             and v_arg.shape == (1, q_arg.shape[1], num_v_heads, 128)
             and g_arg.dtype == torch.float32
             and beta_arg.dtype in (torch.float16, torch.float32)
@@ -2170,7 +2174,7 @@ def flashqla_sm70_chunk_gated_delta_rule(
             )
             _log_runtime_route_once(
                 "Using native SM70 %d-CTA HMMA GDN chunk prefill path.",
-                32 if use_wide else (64 if num_v_heads == 8 else 80),
+                32 if use_wide else (80 if num_v_heads == 12 else 64),
             )
         else:
             _, _, out, _, final_state = chunk_gated_delta_rule_fwd_sm70_tilelang(
@@ -2646,13 +2650,20 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self._prefill_kernels_warmed_up = False
         builds_on_accelerator = self.dt_bias.device.type not in ("cpu", "meta")
         is_sm70 = builds_on_accelerator and current_platform.is_device_capability(70)
+        local_heads = (
+            self.num_k_heads // self.tp_size,
+            self.num_v_heads // self.tp_size,
+        )
+        qwen4_head_geometry = (
+            local_heads in _QWEN4_SM70_GDN_HEADS
+            and self.head_k_dim == self.head_v_dim == 128
+        )
         self._sm70_prefill_sigmoid_norm = (
             is_sm70
             and vllm_config.use_v2_model_runner
             and vllm_config.kernel_config.sm70_gdn_prefill_roofline
             and self.hidden_size == 2048
-            and self.num_v_heads // self.tp_size == 8
-            and self.head_v_dim == 128
+            and qwen4_head_geometry
             and self.norm.activation == "sigmoid"
             and self.norm.weight.dtype in (torch.float16, torch.float32)
             and envs.VLLM_SM70_GDN_NATIVE_PREFILL
@@ -2667,7 +2678,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             # Reserve before memory profiling and graph capture. Each layer
             # requests the same capacity from the worker's shared workspace.
             _sm70_native_gdn_prefill_workspace(
-                vllm_config.scheduler_config.max_num_batched_tokens
+                vllm_config.scheduler_config.max_num_batched_tokens,
+                max(12, local_heads[1]) if qwen4_head_geometry else 12,
             )
         self._sm70_spec_cache_stride = 1
         if vllm_config.speculative_config is not None:
@@ -5784,8 +5796,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and (spec_config.use_qwen4_exp_mtp() or spec_config.use_dflash())
             and not envs.VLLM_BATCH_INVARIANT
             and dtype == torch.float16
-            and self.tp_size == 4
-            and num_v_heads % num_k_heads == 0
+            and (num_k_heads, num_v_heads) in _SM70_NATIVE_GDN_HEADS
             and self.head_k_dim == self.head_v_dim == 128
             and hasattr(torch.ops._C, "sm70_gdn_verify_out")
         )
@@ -5820,8 +5831,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and not envs.VLLM_SM70_QWEN_GDN_003_SPEC_CORE_OP
             and not envs.VLLM_SM70_QWEN_GDN_SPEC_CORE_OP
             and self.hidden_size == 2048
-            and self.tp_size == 4
-            and (self.num_k_heads, self.num_v_heads) == (16, 32)
+            and (
+                self.num_k_heads // self.tp_size,
+                self.num_v_heads // self.tp_size,
+            )
+            in _QWEN4_SM70_GDN_HEADS
             and self.head_k_dim == self.head_v_dim == 128
             and self._supports_sm70_fused_verify_norm()
         )

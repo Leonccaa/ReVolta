@@ -865,8 +865,12 @@ class MoERunner(MoERunnerInterface):
 
     def can_defer_tp_reduce(self) -> bool:
         """Whether the HC consumer can perform this MoE's remaining TP sum."""
+        return self.moe_config.tp_size == 4 and self.has_local_tp_output()
+
+    def has_local_tp_output(self) -> bool:
+        """Whether the MoE runner produces a rank-local result before TP sum."""
         return (
-            self.moe_config.tp_size == 4
+            self.moe_config.tp_size > 1
             and self.moe_config.ep_size == 1
             and self.moe_config.pcp_size == 1
             and not self.moe_config.is_sequence_parallel

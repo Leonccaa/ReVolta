@@ -7906,37 +7906,39 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "still checks P2P. Auto preserves the legacy PCIe-switch switch; "
             "explicit modes override it. disable-custom-all-reduce wins. "
             "Use an explicit mode for diagnostics or unavailable NVML; auto "
-            "is the safe default. Other architectures and TP sizes retain "
-            "the upstream policy."
+            "is the safe default. On PCIe-only SM70 TP2, auto and pex require "
+            "PIX/PXB and fresh IPC and enable only captured FP16 push. "
+            "The nccl mode also disables PCIe push on SM70 TP2."
         ),
         category="configuration",
         declared_default="auto",
         effective_default="auto",
         automatic_conditions=(
             "CUDA SM70",
-            "tensor parallel size 4",
+            "tensor parallel size 2 or 4",
             "CPU group agrees on topology and P2P",
         ),
         acceleration_paths=("SM70 collectives",),
         user_visible=True,
     ),
-    # Legacy PEX admission: auto requires PIX/PXB; 1 bypasses NVML topology;
-    # 0 excludes only PEX. All PEX paths now require fresh all-peer IPC access.
+    # Legacy PEX admission: 1 bypasses the TP4 topology query; 0 excludes PEX.
     "VLLM_SM70_PCIE_SWITCH_CUSTOM_AR": env_var(
         lambda: os.getenv("VLLM_SM70_PCIE_SWITCH_CUSTOM_AR", "auto").strip().lower(),
         description=(
             "Custom all-reduce for four SM70 GPUs under one PCIe switch "
             "(nvidia-smi PIX/PXB, no NVLink): auto enables it when SM70, "
             "TP4 and the topology hold; 1 skips the topology query (the P2P "
-            "test still runs); 0 disables it. Explicit pex/nccl/nvlink values "
+            "test still runs); 0 disables it. On SM70 TP2, auto and 1 both "
+            "require PIX/PXB and allow only captured FP16 push. "
+            "Explicit pex/nccl/nvlink values "
             "of VLLM_SM70_INTERCONNECT take precedence. PEX always performs "
             "fresh all-peer IPC validation, ignoring VLLM_SKIP_P2P_CHECK and "
-            "the persistent P2P cache. Other topologies keep the upstream rule."
+            "the persistent P2P cache."
         ),
         category="experimental",
         declared_default="auto",
         effective_default="auto",
-        automatic_conditions=("SM70", "tensor parallel size 4", "PCIe switch"),
+        automatic_conditions=("SM70", "tensor parallel size 2 or 4", "PCIe switch"),
         acceleration_paths=("SM70 collectives",),
         user_visible=False,
     ),
@@ -7960,8 +7962,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SM70_PCIE_SWITCH_CAR_GRAPH_ONLY": env_var(
         lambda: bool(int(os.getenv("VLLM_SM70_PCIE_SWITCH_CAR_GRAPH_ONLY", "1"))),
         description=(
-            "In the SM70 PCIe-switch custom all-reduce mode, use custom "
-            "all-reduce only inside CUDA graph capture; eager calls use NCCL."
+            "In the SM70 TP4 PCIe-switch mode, use custom all-reduce only "
+            "inside CUDA graph capture; eager calls use NCCL. The SM70 TP2 "
+            "PCIe push mode always requires graph capture."
         ),
         category="tuning",
         declared_default="True",

@@ -2102,6 +2102,7 @@ class EngineArgs:
             self.tensor_parallel_size,
             disable_custom_all_reduce=self.disable_custom_all_reduce,
             serving=api_server,
+            decode_context_parallel_size=self.decode_context_parallel_size,
         )
         # The profile controls whether the 1Cat MTP defaults apply.
         revolta_profile_enabled = model_profile is not None and ctx.admitted

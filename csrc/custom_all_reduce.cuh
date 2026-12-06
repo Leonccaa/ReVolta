@@ -178,9 +178,11 @@ static_assert(kSm70Tp4PushAllreduceAndHcBytes % alignof(Sm70Tp4GatherMailbox) ==
 constexpr size_t kSm70Tp4PushAllreduceBufferBytes =
     kSm70Tp4PushAllreduceAndHcBytes + sizeof(Sm70Tp4GatherMailbox);
 
-// SM70 TP2 1-stage direct push buffer: one incoming peer slot per epoch,
-// covering captured FP16 payloads through 64 rows of the 5120-wide hidden
-// size (640 KiB).
+// SM70 TP2 1-stage direct push buffer: one incoming peer slot per epoch.
+// The kernel moves one 16-byte vector per thread in at most 80 blocks of 512
+// threads, each block with its own signal slot, so a message is at most
+// 640 KiB (64 rows of a 5120-wide FP16 hidden state); larger messages take
+// the other paths.
 constexpr int kSm70Tp2PushAllreduceWorldSize = 2;
 constexpr int kSm70Tp2PushAllreduceEpochs = 2;
 constexpr int kSm70Tp2PushAllreduceThreads = 512;

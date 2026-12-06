@@ -55,9 +55,11 @@ _SM70_TP4_PUSH_ALLGATHER_BYTES = frozenset(
 )
 
 
-# Mirror kSm70Tp2PushAllreduceMaxBytes in custom_all_reduce.cuh: 64 rows of the
-# 5120-wide hidden size in FP16.
-_SM70_TP2_PUSH_MAX_BYTES = 64 * 5120 * 2
+# Mirror kSm70Tp2PushAllreduceMaxBytes in custom_all_reduce.cuh. A kernel
+# limit, not a batch policy: the 1-stage push moves one 16-byte vector per
+# thread in at most 80 blocks of 512 threads (one signal slot per block), and
+# larger messages take NCCL.
+_SM70_TP2_PUSH_MAX_BYTES = 80 * 512 * 16
 
 
 class Sm70Tp2PushBank:

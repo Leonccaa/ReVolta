@@ -622,7 +622,8 @@ class Worker(WorkerBase):
                 cast(Any, self.model_runner), self.vllm_config
             )
 
-        if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
+        kv_cache_memory_bytes = self.cache_config.kv_cache_memory_bytes
+        if kv_cache_memory_bytes:
             msg = (
                 f"Initial free memory {format_gib(self.init_snapshot.free_memory)} "
                 f"GiB, reserved {format_gib(kv_cache_memory_bytes)} GiB memory for "
@@ -635,26 +636,18 @@ class Worker(WorkerBase):
                 "where kv_cache_memory_bytes is suggested and update it "
                 "correspondingly."
             )
-            logger.info(msg)
-            if self._prefill_lane is not None:
-                # No profile deducts it here: the lane uses what the fixed KV
-                # cache leaves beyond the main path's forward scratch and
-                # graph pools, captured after the lane's warm-up (the same
-                # estimates the profiled path deducts). finish_setup checks
-                # it on every rank.
-                from vllm.v1.worker.gpu.cudagraph_utils import (
-                    get_sm70_cudagraph_memory_reserve,
-                )
-
-                peak = cast(Any, self.model_runner).decoder_activation_peak
-                self._prefill_lane.main_headroom = (
-                    peak
-                    + get_sm70_cudagraph_memory_reserve(
-                        self.vllm_config.compilation_config.cudagraph_mode, peak
-                    )
-                )
-                self._prefill_lane.release_reserve()
-            return kv_cache_memory_bytes
+            if self._prefill_lane is None:
+                logger.info(msg)
+                return kv_cache_memory_bytes
+            # With the lane the profile below still runs: the lane may only
+            # use what the fixed KV cache leaves beyond the main path's
+            # forward scratch and graph pools, captured after its warm-up.
+            logger.info(
+                "KV cache fixed at %s GiB by kv_cache_memory_bytes; profiling "
+                "the main path anyway so the prefill lane leaves its scratch "
+                "and graph pools free.",
+                format_gib(kv_cache_memory_bytes),
+            )
 
         # The first forward triggers torch.compile, and a cold compile (cache
         # miss) is not steady-state serving: on a 27B NVFP4 model on a 48 GB
@@ -738,6 +731,16 @@ class Worker(WorkerBase):
             if envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS
             else 0
         )
+        if kv_cache_memory_bytes:
+            # Fixed KV cache with the lane: the estimates the profiled path
+            # deducts, checked against what is free in finish_setup.
+            lane = self._prefill_lane
+            assert lane is not None
+            lane.main_headroom = (
+                profile_result.torch_peak_increase + cudagraph_memory_estimate_applied
+            )
+            lane.release_reserve()
+            return kv_cache_memory_bytes
 
         self.non_torch_memory = profile_result.non_torch_increase
         self.peak_activation_memory = profile_result.torch_peak_increase

@@ -139,8 +139,10 @@ def test_lane_support_registry():
     class Model(Base):
         pass
 
-    def reserve(model):
-        pass
+    reserved = []
+
+    def reserve(model, max_tokens):
+        reserved.append(max_tokens)
 
     ok, reason = ls.lane_support(Model())
     assert not ok and "has not declared" in reason
@@ -150,5 +152,7 @@ def test_lane_support_registry():
         ok, reason = ls.lane_support(Model())
         assert ok and "1 scoped" in reason
         assert ls.lane_reserve(Model()) is reserve
+        ls.lane_reserve(Model())(Model(), 4096)
+        assert reserved == [4096]
     finally:
         ls._LANE_SUPPORT.pop(Base)

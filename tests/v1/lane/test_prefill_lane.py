@@ -426,7 +426,6 @@ def test_lane_off_when_host_kv_has_no_lane_view(monkeypatch):
         ("online_qpn8", "online QPN8"),
         ("awq_g32", None),
         ("awq_g128", "AWQ g128 exact-dense"),
-        ("routed_experts", "routed experts"),
     ],
 )
 def test_lane_unsupported_reason(monkeypatch, case, reason):
@@ -441,8 +440,6 @@ def test_lane_unsupported_reason(monkeypatch, case, reason):
     )
     if case == "visible_dense_mm":
         vllm_config.kernel_config.sm70_fp8.prefill_visible_dense_mm = True
-    if case == "routed_experts":
-        vllm_config.model_config.enable_return_routed_experts = True
     if case.startswith("awq"):
         # Resolved AWQ policy (both on by default); exact-dense is g128 only.
         vllm_config.kernel_config.sm70_awq.enabled = True

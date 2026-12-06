@@ -14,7 +14,7 @@ primitive:
 1. publish: copy the payload into this rank's staging buffer, which every
    peer has mapped;
 2. confirm: once that copy has finished on this device, store the round
-   number in a host shared-memory page and wait, on the CPU and without the
+   number in a host shared-memory page and sleep, on the CPU and without the
    GIL, until every rank has stored it;
 3. pull: read the slices this rank needs straight out of the peers' buffers.
 
@@ -35,7 +35,7 @@ import mmap
 import os
 import tempfile
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 
 import numpy as np
 import torch
@@ -49,11 +49,23 @@ from .base_device_communicator import DeviceCommunicatorBase
 logger = init_logger(__name__)
 
 _HEADER_BYTES = 4096
-# Waits shorter than this stay on the CPU core; longer ones sleep.
-_SPIN_S = 2e-3
-# Through ctypes the call releases the GIL. time.sleep(0) does too, but takes
-# tens of microseconds (timer slack), several times per round.
-_yield = ctypes.CDLL(None).sched_yield
+# Each rank sleeps on a process-shared semaphore of its own in the header.
+_SEMAPHORES_AT = 2048
+_SEMAPHORE_BYTES = 64
+# A sleeping rank looks at the abort flag and the clock this often at least.
+_WAIT_SLICE_S = 0.05
+# Giving up the GIL can cost a whole switch interval when another thread is
+# busy, so a wait is one blocking call, not a polling loop: only that call
+# releases the GIL, the other semaphore calls keep it.
+# Peers that run in step arrive within tens of microseconds: look for them
+# this long, keeping the GIL, before going to sleep.
+_SPIN_S = 5e-5
+_libc_blocking = ctypes.CDLL(None, use_errno=True)
+_libc = ctypes.PyDLL(None)
+
+
+class _Timespec(ctypes.Structure):
+    _fields_ = [("tv_sec", ctypes.c_long), ("tv_nsec", ctypes.c_long)]
 
 
 class PeerCopyError(RuntimeError):
@@ -111,6 +123,17 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         # Per rank: its round counter, then its two agree_max() values. Last:
         # the abort flag.
         self._seq = np.frombuffer(self._shm, dtype=np.int64, count=3 * world + 1)
+        if self._seq.nbytes > _SEMAPHORES_AT or world > (
+            (_HEADER_BYTES - _SEMAPHORES_AT) // _SEMAPHORE_BYTES
+        ):
+            raise ValueError(f"peer-copy supports fewer ranks than {world}")
+        base = np.frombuffer(self._shm, dtype=np.uint8).ctypes.data
+        self._semaphores = [
+            ctypes.c_void_p(base + _SEMAPHORES_AT + rank * _SEMAPHORE_BYTES)
+            for rank in range(world)
+        ]
+        _libc.sem_init(self._semaphores[self.rank], 1, 0)
+        dist.barrier(group=cpu_group)
 
         if on_cuda:
             from .custom_all_reduce import CustomAllreduce
@@ -175,35 +198,45 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         Safe to call from any thread, for example from a watchdog.
         """
         self._seq[-1] = 1
+        for semaphore in self._semaphores:
+            _libc.sem_post(semaphore)
 
-    def _wait(self, done: Callable[[], bool], what: str) -> None:
+    def _confirm(self) -> None:
+        """Announce this rank's round and sleep until every rank has."""
+        world = self.world_size
+        mine = self._semaphores[self.rank]
+        # Wake-ups left over from rounds this rank did not have to sleep in.
+        while _libc.sem_trywait(mine) == 0:
+            pass
+        self._seq[self.rank] = self._round
+        for rank in range(world):
+            if rank != self.rank:
+                _libc.sem_post(self._semaphores[rank])
         start = time.monotonic()
         while True:
-            finished = done()
-            # Checked after done(): a rank must not carry on with a round
+            finished = self._seq[:world].min() >= self._round
+            # Checked after the round: a rank must not carry on with a round
             # that a peer has already given up on.
             if self.aborted:
                 raise PeerCopyError(f"peer-copy group {self.unique_name!r} was aborted")
             if finished:
                 return
             waited = time.monotonic() - start
-            if waited > self.timeout_s:
+            if waited < _SPIN_S:
+                continue
+            left = self.timeout_s - waited
+            if left <= 0:
                 self.abort()
                 raise PeerCopyError(
                     f"peer-copy group {self.unique_name!r} timed out after "
-                    f"{self.timeout_s:.0f}s waiting for {what} in round "
+                    f"{self.timeout_s:.0f}s waiting for its peers in round "
                     f"{self._round}"
                 )
-            # Both release the GIL.
-            if waited < _SPIN_S:
-                _yield()
-            else:
-                time.sleep(1e-4)
-
-    def _confirm(self) -> None:
-        """Announce this rank's round and wait until every rank has."""
-        self._seq[self.rank] = self._round
-        self._wait(lambda: self._seq[: self.world_size].min() >= self._round, "peers")
+            until = time.time() + min(left, _WAIT_SLICE_S)
+            _libc_blocking.sem_timedwait(
+                mine,
+                ctypes.byref(_Timespec(int(until), int(until % 1 * 1e9))),
+            )
 
     def _mark(self, tensor: torch.Tensor) -> None:
         """Remember that work touching the staging buffers was just queued."""
@@ -230,8 +263,11 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         slot.view(payload.shape).copy_(payload)
         self._mark(payload)
         # Covers this publish and the pulls of the previous round.
-        pending, self._pending = self._pending, []
-        self._wait(lambda: all(event.query() for event in pending), "local copies")
+        # They depend on this device only, so the wait needs no timeout.
+        for event in self._pending:
+            if not event.query():
+                event.synchronize()
+        self._pending.clear()
         self._confirm()
         return offset
 

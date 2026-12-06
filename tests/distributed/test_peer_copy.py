@@ -3,6 +3,7 @@
 """CPU tests for the peer-copy collectives (host transport)."""
 
 import multiprocessing
+import time
 
 import pytest
 import torch
@@ -124,9 +125,9 @@ def _timeout_worker(comm: PeerCopyCommunicator) -> None:
             comm.all_reduce(torch.ones(4))
     else:
         # Rank 0's timeout aborts the group for everyone.
-        comm.timeout_s = 30.0
-        with pytest.raises(PeerCopyError, match="aborted"):
-            comm._wait(lambda: False, "abort")
+        deadline = time.monotonic() + 30.0
+        while not comm.aborted and time.monotonic() < deadline:
+            time.sleep(0.01)
     with pytest.raises(PeerCopyError, match="aborted"):
         comm.all_reduce(torch.ones(4))
 

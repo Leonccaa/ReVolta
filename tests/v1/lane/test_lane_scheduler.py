@@ -305,6 +305,20 @@ def test_lane_end_mamba_align():
     assert lane.lane_end(_long(num_tokens=1025)) == 768
 
 
+@pytest.mark.parametrize(
+    "interval, admitted", [(None, True), (0, True), (256, False), (2048, True)]
+)
+def test_lane_declines_a_job_across_a_retained_state_boundary(interval, admitted):
+    # The main path keeps a state every prefix_cache_retention_interval tokens
+    # in align mode; the lane keeps one only at its end (992 here).
+    scheduler = _scheduler()
+    lane = scheduler.lane
+    lane.mamba_align = True
+    lane.retention_interval = interval
+    request = _long(num_tokens=1000)
+    assert (lane.admit(request, 0) is not None) is admitted
+
+
 def _rank_output(report=None):
     return ModelRunnerOutput(req_ids=[], req_id_to_index={}, lane_report=report)
 

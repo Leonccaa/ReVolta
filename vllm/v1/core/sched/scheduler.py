@@ -514,6 +514,15 @@ class Scheduler(SchedulerInterface):
             == self.mamba_state_block_size
             else None
         )
+        if self.lane is not None:
+            self.lane.retention_interval = self.mamba_state_retention_interval
+            if self.mamba_state_retention_interval:
+                logger.info(
+                    "Prefill lane: prompts that cross a "
+                    "prefix_cache_retention_interval boundary (every %d tokens) "
+                    "stay on the normal path, which keeps those states.",
+                    self.mamba_state_retention_interval,
+                )
         # Full-chunk recurrent states need dense boundaries under contention
         # to preserve concurrent decode throughput. A lone request still uses
         # sparse replay boundaries: forcing dense admission there changes its

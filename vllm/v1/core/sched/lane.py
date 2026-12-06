@@ -146,6 +146,10 @@ class PrefillLaneScheduler:
         self._next_job_id = 0
         self._pending: list[LaneJob] = []
         self._last_step_at: float | None = None
+        # The main path's periodic state checkpoint interval in align mode
+        # (prefix_cache_retention_interval; set by the scheduler). The lane
+        # keeps a state only at its end, so it declines a job that spans one.
+        self.retention_interval: int | None = None
         # Also set after a failed job: the lane takes no more requests.
         self.unsupported_reason = lane_unsupported_reason(vllm_config)
         if self.unsupported_reason is not None:
@@ -190,6 +194,9 @@ class PrefillLaneScheduler:
             block_size = self.mamba_state_block_size
             junction = request.shared_prefix_boundary // block_size * block_size
             if num_computed_tokens < junction < end:
+                return None
+            interval = self.retention_interval
+            if interval and (num_computed_tokens // interval + 1) * interval < end:
                 return None
         state_block_size = self.mamba_state_block_size if self.mamba_align else None
         if (

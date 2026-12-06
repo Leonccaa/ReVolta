@@ -30,6 +30,7 @@ The CPU round trip makes this unsuitable for code that is captured into CUDA
 graphs. One communicator must be driven by one thread at a time.
 """
 
+import ctypes
 import mmap
 import os
 import tempfile
@@ -48,8 +49,11 @@ from .base_device_communicator import DeviceCommunicatorBase
 logger = init_logger(__name__)
 
 _HEADER_BYTES = 4096
-# Waits shorter than this many polls stay on the CPU core; longer ones sleep.
-_SPIN_POLLS = 1000
+# Waits shorter than this stay on the CPU core; longer ones sleep.
+_SPIN_S = 2e-3
+# Through ctypes the call releases the GIL. time.sleep(0) does too, but takes
+# tens of microseconds (timer slack), several times per round.
+_yield = ctypes.CDLL(None).sched_yield
 
 
 class PeerCopyError(RuntimeError):
@@ -173,8 +177,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         self._seq[-1] = 1
 
     def _wait(self, done: Callable[[], bool], what: str) -> None:
-        deadline = time.monotonic() + self.timeout_s
-        polls = 0
+        start = time.monotonic()
         while True:
             finished = done()
             # Checked after done(): a rank must not carry on with a round
@@ -183,16 +186,19 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 raise PeerCopyError(f"peer-copy group {self.unique_name!r} was aborted")
             if finished:
                 return
-            if time.monotonic() > deadline:
+            waited = time.monotonic() - start
+            if waited > self.timeout_s:
                 self.abort()
                 raise PeerCopyError(
                     f"peer-copy group {self.unique_name!r} timed out after "
                     f"{self.timeout_s:.0f}s waiting for {what} in round "
                     f"{self._round}"
                 )
-            polls += 1
-            # Both forms release the GIL.
-            time.sleep(0 if polls < _SPIN_POLLS else 1e-4)
+            # Both release the GIL.
+            if waited < _SPIN_S:
+                _yield()
+            else:
+                time.sleep(1e-4)
 
     def _confirm(self) -> None:
         """Announce this rank's round and wait until every rank has."""

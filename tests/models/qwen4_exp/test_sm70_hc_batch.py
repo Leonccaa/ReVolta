@@ -187,10 +187,11 @@ def test_nomtp_policy_does_not_overwrite_explicit_mtp_policy(
     assert backend.allow_fp16_accumulation == enabled
 
 
-@pytest.mark.parametrize("tp", [2, 4])
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_hc_loader_tags_only_when_admitted(config, monkeypatch, enabled, tp):
-    # The Qwen3.8 batch chain carries TP4 shard packs; TP2 keeps dense HC.
+    # The Qwen3.8 batch chain carries four shard packs; other TP sizes keep
+    # dense HC.
     config.parallel_config.tensor_parallel_size = tp
     monkeypatch.setenv("VLLM_SM70_QWEN38_FUSED_HC_FP16", "1")
     monkeypatch.setenv("VLLM_SM70_QWEN38_BATCH_FASTPATH", str(int(enabled)))
@@ -311,15 +312,16 @@ def test_replicated_hc_admission_and_fake(rows, dim, rank, replicated_hc_runtime
         ("mtp", True, 64),
     ],
 )
-@pytest.mark.parametrize("tp", [2, 4])
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
 def test_qwen4_replicated_hc_loader_and_dispatch(
     config, monkeypatch, replicated_hc_runtime, method, opt_in, rows, tp
 ):
-    # TP2 admits the replicated packs only; without them HC stays dense.
+    # The replicated packs need no TP transport, so every TP size admits them;
+    # without them HC stays dense.
     config.speculative_config = SimpleNamespace(method=method)
     config.parallel_config.tensor_parallel_size = tp
     group = SimpleNamespace(
-        rank_in_group=1,
+        rank_in_group=tp - 1,
         world_size=tp,
         device_communicator=SimpleNamespace(ca_comm=None),
     )

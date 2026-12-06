@@ -494,6 +494,8 @@ def _fake_main(model, enabled=True):
             chunk_tokens_full=6144,
             comm_backend="nccl",
             peer_copy_staging_mib=64,
+            peer_copy_one_step_kib=None,
+            gil_switch_interval_s=None,
             hang_timeout_s=120.0,
         ),
         kernel_config=SimpleNamespace(
@@ -663,6 +665,35 @@ def test_peer_copy_lane_groups_take_no_nccl_cap(monkeypatch):
     with pytest.raises(Stop):
         PrefillLane.create(main, vllm_config)
     assert calls == [(None, {"capacity_bytes": 64 << 20, "timeout_s": 20.0})]
+
+
+def test_lane_sets_switch_interval_and_one_step(monkeypatch):
+    import sys
+
+    from vllm.distributed import parallel_state
+
+    class Stop(Exception):
+        pass
+
+    calls: list[dict] = []
+
+    def init_lane(nccl_max_ctas=None, peer_copy=None):
+        calls.append(peer_copy)
+        raise Stop
+
+    intervals: list[float] = []
+    monkeypatch.setattr(sys, "setswitchinterval", intervals.append)
+    _stub_partitions(monkeypatch, [])
+    main, vllm_config, _ = _declared_main(monkeypatch, lambda flag: flag)
+    config = vllm_config.prefill_lane_config
+    config.comm_backend = "peer_copy"
+    config.peer_copy_one_step_kib = 16 << 10
+    config.gil_switch_interval_s = 1e-4
+    monkeypatch.setattr(parallel_state, "init_tp_lane_group", init_lane)
+    with pytest.raises(Stop):
+        PrefillLane.create(main, vllm_config)
+    assert intervals == [1e-4]
+    assert calls[0]["one_step_bytes"] == 16 << 20
 
 
 def test_peer_copy_lane_off_with_ple_cpu_offload(monkeypatch):

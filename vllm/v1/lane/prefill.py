@@ -457,18 +457,27 @@ class PrefillLane:
             )
             return None
 
+        if config.gil_switch_interval_s is not None:
+            logger.info(
+                "Prefill lane: Python thread switch interval %.6f s (was %.6f s).",
+                config.gil_switch_interval_s,
+                sys.getswitchinterval(),
+            )
+            sys.setswitchinterval(config.gil_switch_interval_s)
+
         from vllm.distributed.parallel_state import init_tp_lane_group
 
         if config.comm_backend == "peer_copy":
             # A stuck collective must fail the job on every rank before the
             # hang check ends the worker.
             hang_timeout_s = config.hang_timeout_s or 120.0
-            tp_lane = init_tp_lane_group(
-                peer_copy={
-                    "capacity_bytes": config.peer_copy_staging_mib << 20,
-                    "timeout_s": min(60.0, hang_timeout_s / 2),
-                }
-            )
+            peer_copy = {
+                "capacity_bytes": config.peer_copy_staging_mib << 20,
+                "timeout_s": min(60.0, hang_timeout_s / 2),
+            }
+            if config.peer_copy_one_step_kib is not None:
+                peer_copy["one_step_bytes"] = config.peer_copy_one_step_kib << 10
+            tp_lane = init_tp_lane_group(peer_copy=peer_copy)
             logger.info(
                 "Prefill lane communicator: %s (peer-copy).", tp_lane.unique_name
             )

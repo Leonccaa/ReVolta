@@ -106,6 +106,18 @@ class PrefillLaneConfig:
     the lane then stays off. PLE tables read from pinned host memory are
     unaffected."""
 
+    peer_copy_one_step_kib: int | None = Field(default=None, ge=0)
+    """With ``comm_backend="peer_copy"``: all-reduces up to this size take one
+    step (each GPU pulls every peer's whole payload and adds locally: half the
+    rounds, more bytes moved). None keeps the backend's default."""
+
+    gil_switch_interval_s: float | None = Field(default=None, gt=0)
+    """Python thread switch interval (``sys.setswitchinterval``) the worker
+    sets when the lane starts. The lane thread and the main thread share the
+    GIL, and each waits up to this long to get it back; with the default
+    5 ms a lane collective that hands the GIL over several times can wait
+    milliseconds. None keeps the interpreter's value."""
+
     peer_copy_staging_mib: int = Field(default=64, ge=1)
     """With ``comm_backend="peer_copy"``: the size of one staging slot. Each
     GPU holds two slots for each lane communicator (TP, and DCP when DCP > 1),

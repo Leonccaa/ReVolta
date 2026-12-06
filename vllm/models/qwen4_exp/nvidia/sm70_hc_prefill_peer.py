@@ -18,6 +18,7 @@ from vllm.utils.math_utils import round_up
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from .ops.hc import hc_combine, hc_combine_norm
+from .sm70_fp16_hc import restore_qwen4_hc_weight
 
 logger = init_logger(__name__)
 
@@ -342,10 +343,12 @@ def _project_allgather(
     if fixed_order:
         lora, injection = torch.ops.vllm.sm70_hc_prefill_down(x, down_weight)
     else:
+        down_weight = restore_qwen4_hc_weight(down_weight, 272)
         projected = torch.nn.functional.linear(x, down_weight)
         lora = x.new_empty((rows, 256))
         injection = x.new_empty((rows, _TP_SIZE))
         native.hc_split_silu_h256(lora, injection, projected)
+    up_weight = restore_qwen4_hc_weight(up_weight, _TP_SIZE * _HIDDEN_SIZE)
     owner = get_active_hc_prefill_peer()
     if (
         owner is not None

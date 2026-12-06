@@ -69,10 +69,17 @@ def get_layerwise_info(layer: torch.nn.Module) -> LayerReloadingInfo:
 
 
 def validate_weight_reload(model: torch.nn.Module) -> None:
-    """Reject SM70 AWQ updates before restoring or replacing any tensors."""
+    """Reject unsupported updates before restoring or replacing any tensors."""
     from vllm.model_executor.layers.quantization.awq_sm70_moe import AWQSM70MoEMethod
 
     for name, layer in model.named_modules():
+        if getattr(layer, "_sm70_hc_weight_released", False):
+            raise NotImplementedError(
+                "Weight reload and updates are not supported with single-copy "
+                f"SM70 Qwen4 HC (layer {name!r}). Start with "
+                "--kernel-config '{\"sm70_hc_single_copy\": false}' to reload "
+                "weights in place, or load the new weights cold."
+            )
         if getattr(layer, "_awq_sm70_prepared", False) or any(
             isinstance(getattr(layer, attr, None), AWQSM70MoEMethod)
             for attr in ("quant_method", "base_quant_method")

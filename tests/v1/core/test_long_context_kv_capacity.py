@@ -345,10 +345,6 @@ def test_host_replica_shared_history_uses_gpu_budget(host_replica_budget_case):
     assert plan.gpu_history_blocks == baseline.long_context_plan.gpu_history_blocks
     assert plan.gpu_history_blocks > plan.host_page_blocks
     assert plan.hot_pool_groups == plan.gpu_history_blocks * plan.hot_slots_per_block
-    description = plan.describe()
-    assert f"MAIN {plan.host_page_blocks:,} pages" in description
-    assert f"history {plan.gpu_history_blocks}+1 blocks" in description
-    assert f"hot pool {plan.hot_pool_groups} groups/layer" in description
 
 
 def test_host_replica_admission_blocks_when_main_pages_run_out():

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from vllm.models.qwen4_exp.common.qsa_cache import is_mtp_draft_prefix
 from vllm.triton_utils import tl, triton
 
 if TYPE_CHECKING:
@@ -104,7 +105,7 @@ class ReplicaWriteDebug:
             torch.empty(
                 (
                     shape.max_write_rows
-                    + (draft_rows if "mtp" in name.split(".") else 0),
+                    + (draft_rows if is_mtp_draft_prefix(name) else 0),
                     3,
                 ),
                 dtype=torch.int64,

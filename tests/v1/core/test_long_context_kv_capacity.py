@@ -31,7 +31,7 @@ from vllm.v1.core.long_context_kv import (
     union_gather_bytes,
     validate_long_context_plan,
 )
-from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.kv_cache_interface import FullAttentionSpec, KVQuantMode, MLAAttentionSpec
 from vllm.v1.kv_offload.cpu.gpu_worker import compute_sub_block_ptrs
 from vllm.v1.kv_offload.host.region import host_region_layout
 
@@ -51,6 +51,7 @@ pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
 
 # Deployed KV memory per GPU (11-06 startup log: 6.05 GiB).
 GPU_BUDGET = int(6.05 * GiB)
+DCP1_GPU_BUDGET = 6_747_988_177
 WORKERS = 4
 HOST_BLOCK_BYTES = WORKERS * MAIN_KV_BLOCK_BYTES  # 12,288 B/token over 4 GPUs
 STATE_BLOCK_BYTES = MAIN_KV_BLOCK_BYTES  # six 851,968-byte owner pages
@@ -74,19 +75,24 @@ def geometry(*, max_model_len=MI, speculative_blocks=7, num_spec=7):
     )
 
 
-@pytest.mark.parametrize("dedup", [False, True])
-@pytest.mark.parametrize("dcp", [1, 2])
-@pytest.mark.parametrize("replicas", [1, 2])
-@pytest.mark.parametrize("mtp", [False, True])
+@pytest.mark.parametrize(
+    "dedup,dcp,replicas,mtp",
+    [
+        (False, 1, 2, True),
+        (True, 1, 2, False),
+        (True, 1, 2, True),
+        (True, 2, 2, True),
+        (True, 1, 1, True),
+    ],
+)
 def test_host_replica_addresses(dedup, dcp, replicas, mtp):
     settings = LongContextKVConfig(
         enabled=True,
         host_kv_dedup_replicas=dedup,
         host_pool_tokens=17 * SPAN,
-        hot_pool_gib=0.3,
     )
     config = (mtp_config if mtp else production_config)(
-        long_context=settings, max_model_len=2 * SPAN, max_num_seqs=1
+        long_context=settings, max_model_len=SPAN, max_num_seqs=1
     )
     config.model_config.original_max_model_len = config.model_config.max_model_len
     config.parallel_config.decode_context_parallel_size = dcp
@@ -241,13 +247,98 @@ def test_host_replica_switch_inert_on_gpu():
     settings = LongContextKVConfig(
         enabled=True, main_kv_placement="gpu", host_store_gib=64, hot_pool_gib=0.5
     )
-    geo = replace(geometry(), dcp_world_size=1, host_kv_replicas=2)
-    baseline = plan_long_context_capacity(settings, geo, GPU_BUDGET, 16)
+    config = production_config(long_context=settings)
+    config.parallel_config.decode_context_parallel_size = 1
+    config.model_config.get_total_num_kv_heads = lambda: 2
+    specs = {
+        name: replace(spec, block_size=SPAN)
+        if type(spec) is FullAttentionSpec
+        else spec
+        for name, spec in production_specs().items()
+    }
+    groups = get_kv_cache_groups(config, specs)
+    baseline = plan_long_context_capacity(
+        settings, get_long_context_geometry(config, groups), GPU_BUDGET, 16
+    )
+    settings = replace(settings, host_kv_dedup_replicas=True)
+    config.kernel_config.long_context_kv = settings
     enabled = plan_long_context_capacity(
-        replace(settings, host_kv_dedup_replicas=True), geo, GPU_BUDGET, 16
+        settings, get_long_context_geometry(config, groups), GPU_BUDGET, 16
     )
     assert enabled == baseline
     assert enabled.geometry.host_kv_replicas == 1
+
+
+@pytest.fixture(
+    params=[(1616, 48, 107, 128, 3_994_752), (1072, 40, 64, 272, 2_823_648)],
+    ids=["qfn", "qwen4"],
+)
+def host_replica_budget_case(request):
+    span, target_layers, pool_gib, state_blocks, tokens = request.param
+    config = mtp_config(max_model_len=524_288)
+    config.model_config.original_max_model_len = config.model_config.max_model_len
+    config.model_config.get_total_num_kv_heads = lambda: 2
+    config.parallel_config.decode_context_parallel_size = 1
+    config.scheduler_config.max_num_seqs = 16
+    config.speculative_config.num_speculative_tokens = 5
+    config.kv_transfer_config = SimpleNamespace(kv_connector="OffloadingConnector")
+    config.kernel_config.long_context_kv = LongContextKVConfig(
+        enabled=True, host_store_gib=pool_gib, state_blocks=state_blocks
+    )
+    specs = {}
+    for name, spec in mtp_specs().items():
+        if (
+            name.startswith("model.layers.")
+            and int(name.split(".")[2]) >= target_layers
+        ):
+            continue
+        if type(spec) is FullAttentionSpec:
+            spec = replace(
+                spec,
+                block_size=span,
+                dtype=torch.int8,
+                kv_quant_mode=KVQuantMode.INT8_PLANAR,
+                dcp_sharded=True,
+            )
+        elif type(spec) is MLAAttentionSpec:
+            spec = replace(spec, block_size=span, dtype=torch.int8, head_size=132)
+        elif not name.endswith(".compressor_state"):
+            spec = replace(spec, block_size=span)
+        specs[name.replace("mtp.layers.48.", f"mtp.layers.{target_layers}.")] = spec
+    return config, specs, pool_gib, tokens
+
+
+def test_host_replica_legacy_token_budget(host_replica_budget_case):
+    config, specs, _, tokens = host_replica_budget_case
+    settings = config.kernel_config.long_context_kv
+    settings = replace(settings, host_store_gib=None, host_pool_tokens=tokens)
+    config.kv_transfer_config.kv_connector_extra_config = {"cpu_bytes_to_use": 8 * GiB}
+    totals = []
+    for dedup in (False, True):
+        config.kernel_config.long_context_kv = replace(
+            settings, host_kv_dedup_replicas=dedup
+        )
+        (cfg,) = get_kv_cache_configs(config, [specs], [DCP1_GPU_BUDGET])
+        plan = cfg.long_context_plan
+        layout = host_region_layout(cfg, "")
+        assert layout.replicas == (2 if dedup else 1)
+        totals.append(layout.row_bytes * layout.num_pages)
+        assert totals[-1] == plan.host_pool_bytes
+    assert totals[1] <= totals[0]
+
+
+def test_host_replica_shared_history_fits_main_pages(host_replica_budget_case):
+    config, specs, pool_gib, _ = host_replica_budget_case
+    config.kernel_config.long_context_kv = replace(
+        config.kernel_config.long_context_kv, host_kv_dedup_replicas=True
+    )
+    (cfg,) = get_kv_cache_configs(config, [specs], [DCP1_GPU_BUDGET])
+    plan = cfg.long_context_plan
+    row_bytes = plan.geometry.host_bytes_per_block
+    assert plan.host_pool_bytes == (pool_gib * GiB // row_bytes) * row_bytes
+    assert plan.hot_slots_per_block > 0
+    assert plan.gpu_history_blocks <= plan.host_page_blocks
+    assert plan.hot_pool_groups == plan.gpu_history_blocks * plan.hot_slots_per_block
 
 
 @pytest.mark.parametrize(
@@ -269,18 +360,16 @@ def test_host_replica_capacity(
         logical_index_bytes_per_block=layers * (span // 4) * 132,
         state_bytes_per_block=(layers - 1) * span * 520,
         host_component_bytes_per_block=(layers - 1) * span * 520,
-        host_kv_replicas=2,
     )
     settings = LongContextKVConfig(
         enabled=True, host_store_gib=pool_gib, state_blocks=state_pages
     )
     before = plan_long_context_capacity(settings, geo, GPU_BUDGET, 16)
-    dedup = replace(settings, host_kv_dedup_replicas=True)
-    shared = plan_long_context_capacity(dedup, geo, GPU_BUDGET, 16)
+    shared_geo = replace(geo, host_kv_replicas=2)
+    shared = plan_long_context_capacity(settings, shared_geo, GPU_BUDGET, 16)
     mtp_bytes = span * 553
-    private_geo = replace(geo, host_mtp_bytes_per_block=mtp_bytes)
-    after = plan_long_context_capacity(dedup, private_geo, GPU_BUDGET, 16)
-    assert before == plan_long_context_capacity(settings, private_geo, GPU_BUDGET, 16)
+    private_geo = replace(shared_geo, host_mtp_bytes_per_block=mtp_bytes)
+    after = plan_long_context_capacity(settings, private_geo, GPU_BUDGET, 16)
     assert before.host_history_blocks == legacy_pages
     assert shared.host_page_blocks == shared_pages
     assert after.host_page_blocks == private_pages

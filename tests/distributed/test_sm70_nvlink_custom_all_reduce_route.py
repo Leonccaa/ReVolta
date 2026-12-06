@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """SM70 TP4 NVLink push and ordinary custom AR routing (CPU-only)."""
 
+from dataclasses import replace
 from unittest.mock import Mock
 
 import pytest
@@ -16,8 +17,9 @@ from .test_sm70_pcie_sum2_route import _cuda, _custom
 
 # The reference decode payload is [tokens, 2560] FP16, i.e. 5120 bytes per token.
 TOKEN_BYTES = 2560 * torch.float16.itemsize
-# 80 KiB cap at QFN M16. QFN M2 still requires the explicit FASTPATH opt-in.
-SUM2_PUSH_TOKENS = frozenset(range(1, 17)) - {2}
+# 320 KiB cap (the whole slot) at QFN M64. QFN M2 still requires the explicit
+# FASTPATH opt-in.
+SUM2_PUSH_TOKENS = frozenset(range(1, 65)) - {2}
 DISPATCH_MAX_BYTES = 8 * 1024 * 1024
 # csrc/custom_all_reduce.cuh:73,99-100 (MTP4 verifies five rows per request) and
 # csrc/custom_all_reduce.cuh:80-81 (DFlash2 verifies eight positions at once).
@@ -77,6 +79,11 @@ def test_flag_defaults_off_for_instances_built_without_init() -> None:
 @pytest.mark.parametrize("rows", [9, 11, 13, 15, 20, 24, 32, 80, 81])
 def test_qwen4_nvlink_uses_independent_caps(monkeypatch, rows):
     custom = _nvlink_custom(monkeypatch, capturing=True, hidden=2048)
+    # The NVLink defaults are both the slot size; set different caps so the
+    # ordinary and sum2 decisions are shown to read their own limit.
+    custom.sm70_tp4_push_policy = replace(
+        custom.sm70_tp4_push_policy, max_bytes=320 * 1024, sum2_max_bytes=80 * 1024
+    )
     del custom.custom_all_reduce, custom.all_reduce_sum2
     ordinary = Mock()
     sum2 = Mock()
@@ -224,8 +231,8 @@ def test_nvlink_step_sum2_routes_for_mtp4_and_dflash2(
     comm = _cuda(custom)
     input_a = torch.ones(tokens, 2560, dtype=torch.float16)
     comm.all_reduce_sum2(input_a, input_a)
-    # Three MTP4 requests fit the cap, as do the first two DFlash2 sizes.
-    fused = tokens in (5, 8, 10, 15, 16)
+    # Every MTP4 and DFlash2 step of up to eight requests fits the 320 KiB cap.
+    fused = tokens in SUM2_PUSH_TOKENS
     assert custom.all_reduce_sum2.called is fused
     assert comm.all_reduce.called is not fused
 

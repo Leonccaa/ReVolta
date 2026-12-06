@@ -42,9 +42,10 @@ def sm70_tp4_push_defaults(interconnect: str) -> tuple[int, int]:
     if interconnect == "pex_p2p":
         # Four PCIe V100s crossed over between 240 and 260 KiB on 12-06.
         return 240 * 1024, 240 * 1024
-    # Preserve the upper bounds in effect before 12-06. The NVLink
-    # crossover is still unmeasured.
-    return 320 * 1024, 80 * 1024
+    # Four NVLink V100s (all six pairs NV2) on 12-06: push beat custom pull
+    # and NCCL, and fused sum2 beat a local add plus push, at every size up
+    # to the 320 KiB slot. The limit is the slot, not a measured crossover.
+    return 320 * 1024, 320 * 1024
 
 
 # Include the entire deployment inventory in the audit, even entries whose

@@ -349,10 +349,14 @@ class PrefillLane:
         self.activation_peak: int = self.runtime.call(
             self.runner.warmup, self.full_chunk_limit, True
         )
-        # Measured on V100 with 2048- and 4096-token chunks: the lane needed
-        # 0.02-0.16 GiB more after the KV cache than this peak.
+        # Memory profiling counts this peak (the lane's activations coexist
+        # with the main forward's), so the KV cache leaves it free. What the
+        # lane needs on top only appears once the KV cache exists: buffers
+        # bound to it and a larger peak of a forward with attention. Measured
+        # on V100 TP4/DCP2 Host KV (QFN NVFP4, 8192-token full-GPU chunks):
+        # 0.82 GiB peak here, 0.53 GiB more after the KV cache.
         peak_mib = -(-self.activation_peak >> 20)
-        self.estimated_need_mib = peak_mib + max(256, peak_mib // 4)
+        self.estimated_need_mib = max(512, peak_mib * 3 // 4)
         reserve = main.vllm_config.prefill_lane_config.post_kv_reserve_mib
         self.post_kv_reserve: int = (
             self.estimated_need_mib if reserve is None else reserve
@@ -454,21 +458,23 @@ class PrefillLane:
         free += torch.accelerator.memory_reserved(
             device
         ) - torch.accelerator.memory_allocated(device)
-        # A smaller explicit reserve does not make the warm-up need less.
-        required_mib = max(self.post_kv_reserve, self.estimated_need_mib)
+        # The warm-up needs the profiled activation peak plus what comes on
+        # top of it; a smaller explicit reserve does not make that less.
+        peak_mib = -(-self.activation_peak >> 20)
+        required_mib = peak_mib + max(self.post_kv_reserve, self.estimated_need_mib)
         if _any_rank(free < required_mib << 20):
             logger.warning(
-                "Prefill lane disabled: less than %d MiB (the larger of "
-                "prefill_lane_config.post_kv_reserve_mib and the lane's "
-                "estimated need) is free after the KV cache on at least one "
-                "rank (%s GiB here).",
+                "Prefill lane disabled: less than %d MiB (the lane's activation "
+                "peak plus the larger of prefill_lane_config.post_kv_reserve_mib "
+                "and the lane's estimate) is free after the KV cache on at least "
+                "one rank (%s GiB here).",
                 required_mib,
                 format_gib(free),
             )
             self.shutdown()
             return False
 
-        def setup() -> int:
+        def setup() -> tuple[int, int]:
             before = torch.accelerator.memory_allocated(device)
             self.runner.init_kv_cache_from_main(self.full_chunk_limit)
             peak = self.runner.warmup(self.full_chunk_limit, False)
@@ -480,15 +486,20 @@ class PrefillLane:
                     peak = max(peak, self.runner.warmup(self.chunk_limit, False))
             self.scope.freeze()
             self.workspace.lock()
-            return torch.accelerator.memory_allocated(device) - before + peak
+            return torch.accelerator.memory_allocated(device) - before, peak
 
-        need = self.runtime.call(setup)
+        kept, peak = self.runtime.call(setup)
+        # Beyond the activation peak memory profiling already left free.
+        need = kept + max(0, peak - self.activation_peak)
         if _any_rank(need > budget):
             logger.warning(
                 "Prefill lane disabled: it needs %s GiB after the KV cache on this "
-                "rank, more than prefill_lane_config.post_kv_reserve_mib (%d MiB) "
+                "rank beyond its profiled activation peak (%s GiB kept, %s GiB "
+                "peak), more than prefill_lane_config.post_kv_reserve_mib (%d MiB) "
                 "on at least one rank. Raise it to at least %d to use the lane.",
                 format_gib(need),
+                format_gib(kept),
+                format_gib(peak),
                 self.post_kv_reserve,
                 -(-need >> 20),
             )
@@ -498,8 +509,11 @@ class PrefillLane:
             self._replica_hashes = {}
             self._replica_dropped = {}
         logger.info(
-            "Prefill lane ready: %s GiB used after the KV cache (of %d MiB set "
-            "aside); %s GiB of lane buffers in all (frozen).",
+            "Prefill lane ready: %s GiB kept and %s GiB activation peak after the "
+            "KV cache; %s GiB beyond the profiled peak (of %d MiB set aside); %s "
+            "GiB of lane buffers in all (frozen).",
+            format_gib(kept),
+            format_gib(peak),
             format_gib(need),
             self.post_kv_reserve,
             format_gib(self.scope.reserved_bytes()),

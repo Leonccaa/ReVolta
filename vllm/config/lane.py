@@ -15,6 +15,8 @@ _BUILTIN_DEFAULTS = {
     "chunk_tokens": 2048,
     # None: max_num_batched_tokens.
     "chunk_tokens_full": None,
+    # None: estimated from the lane's start-up activation peak.
+    "post_kv_reserve_mib": None,
 }
 
 
@@ -60,13 +62,16 @@ class PrefillLaneConfig:
 
     post_kv_reserve_mib: int | None = Field(default=None, ge=0)
     """GPU memory set aside before the KV cache is sized, for what the lane
-    needs only once the KV cache exists: its attention metadata builders and
-    block tables, and the peak of a full forward with attention. None sets
-    aside the activation peak of the lane's start-up forward plus a quarter,
-    at least 256 MiB more. Startup needs that estimate free after the KV
-    cache even when this is set lower. If the lane needs more at startup, it
-    is disabled on every rank and the log gives the measured amount to set
-    here."""
+    needs only once the KV cache exists, beyond the activation peak memory
+    profiling already counts: its attention metadata builders, block tables
+    and buffers bound to the KV cache, and how much a full forward with
+    attention peaks above the start-up forward. Every MiB here is taken from
+    the KV cache (with host KV, from the GPU-resident history and hot pool).
+    None takes the model profile's value, else three quarters of the start-up
+    activation peak, at least 512 MiB. Startup needs that estimate free after
+    the KV cache even when this is set lower. If the lane needs more at
+    startup, it is disabled on every rank and the log gives the measured
+    amount to set here."""
 
     def resolve(self, profile_defaults: dict[str, Any]) -> None:
         """Fill the unset fields from the model profile, then the built-in

@@ -332,6 +332,7 @@ def test_lane_off_without_warmup_when_memory_is_short(monkeypatch, reserve, esti
     lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
     lane.post_kv_reserve = reserve
     lane.estimated_need_mib = estimate
+    lane.activation_peak = 0
     lane._post_kv_placeholder = torch.empty(1)
     calls = []
     lane.runtime = SimpleNamespace(call=lambda fn: calls.append(fn))
@@ -340,6 +341,43 @@ def test_lane_off_without_warmup_when_memory_is_short(monkeypatch, reserve, esti
     assert lane.finish_setup() is False
     assert votes == [True] and calls == ["shutdown"]
     assert lane._post_kv_placeholder is None
+
+
+@pytest.mark.parametrize(
+    "kept, peak, ready",
+    [
+        # 300 MiB kept + the peak 200 MiB above the profiled 800: 500 <= 512.
+        (300, 1000, True),
+        # A post-KV peak below the profiled one adds nothing: 500 <= 512.
+        (500, 600, True),
+        # 400 + 200 > 512: off on every rank, with the measured amount.
+        (400, 1000, False),
+    ],
+)
+def test_lane_reserve_covers_only_what_profiling_did_not(
+    monkeypatch, kept, peak, ready
+):
+    # Memory profiling already leaves the lane's start-up activation peak free
+    # after the KV cache; post_kv_reserve_mib covers only the rest.
+    from vllm.v1.lane import prefill
+
+    MiB = 1 << 20
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda d: (4096 * MiB, 0))
+    monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda d: 0)
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
+    monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
+    lane = object.__new__(PrefillLane)
+    lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
+    lane.post_kv_reserve = 512
+    lane.estimated_need_mib = 512
+    lane.activation_peak = 800 * MiB
+    lane._post_kv_placeholder = torch.empty(1)
+    lane.scope = SimpleNamespace(reserved_bytes=lambda: 0)
+    lane.runtime = SimpleNamespace(call=lambda fn: (kept * MiB, peak * MiB))
+    shut = []
+    lane.shutdown = lambda: shut.append(True)
+    assert lane.finish_setup() is ready
+    assert shut == ([] if ready else [True])
 
 
 # -- start-up checks --------------------------------------------------------

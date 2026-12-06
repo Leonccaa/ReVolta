@@ -55,32 +55,37 @@ _SM70_TP4_PUSH_ALLGATHER_BYTES = frozenset(
 )
 
 
-# Mirror kSm70Tp2PushAllreduceMaxBytes in custom_all_reduce.cuh: 64 rows of the
-# 5120-wide hidden size in FP16.
-_SM70_TP2_PUSH_MAX_BYTES = 64 * 5120 * 2
+# Mirror kSm70Tp2PushAllreduceMaxBytes in custom_all_reduce.cuh. A kernel
+# limit, not a batch policy: the 1-stage push moves one 16-byte vector per
+# thread in at most 80 blocks of 512 threads (one signal slot per block), and
+# larger messages take NCCL.
+_SM70_TP2_PUSH_MAX_BYTES = 80 * 512 * 16
 
 
 class Sm70Tp2PushBank:
-    """The TP2 push IPC bank, released in the communicator's peer-bank order.
+    """The TP2 IPC banks, released in the communicator's peer-bank order.
 
-    Every rank unmaps its peer's bank, the group meets once, and only then
-    does each rank free its own (CudaCommunicator._release_peer_banks).
+    Every rank unmaps its peer's banks, the group meets once, and only then
+    does each rank free its own (CudaCommunicator._release_peer_banks). Each
+    bank is one list of per-rank pointers (CustomAllreduce.tp2_peer_banks).
     """
 
-    def __init__(self, pointers: list[int], rank: int, device: torch.device):
-        self.pointers = pointers
+    def __init__(self, banks: list[list[int]], rank: int, device: torch.device):
+        self.banks = banks
         self.rank = rank
         self.device = device
 
     def unmap_peers(self) -> None:
         with torch.accelerator.device_index(self.device.index):
-            for rank, pointer in enumerate(self.pointers):
-                if rank != self.rank:
-                    ops.sm70_ring_close_mem_handle(pointer)
+            for pointers in self.banks:
+                for rank, pointer in enumerate(pointers):
+                    if rank != self.rank:
+                        ops.sm70_ring_close_mem_handle(pointer)
 
     def free_own(self) -> None:
         with torch.accelerator.device_index(self.device.index):
-            CustomAllreduce.free_shared_buffer(self.pointers, rank=self.rank)
+            for pointers in self.banks:
+                CustomAllreduce.free_shared_buffer(pointers, rank=self.rank)
 
 
 def _sm70_pex_tp4_push_size(nbytes: int, max_bytes: int) -> bool:
@@ -361,7 +366,8 @@ def _resolve_interconnect(
         candidate = _InterconnectDecision(
             "no_p2p", reason=f"topology query failed: {type(error).__name__}"
         )
-    if candidate.mode not in ("no_p2p", "pex_p2p", "tp8_hierarchical"):
+    pex = candidate.mode in ("pex_p2p", "tp2_pex_p2p")
+    if not pex and candidate.mode not in ("no_p2p", "tp8_hierarchical"):
         candidate = replace(
             candidate,
             p2p="driver" if envs.VLLM_SKIP_P2P_CHECK else "cached IPC",
@@ -405,7 +411,7 @@ def _resolve_interconnect(
                 rank,
                 world_size,
                 indices,
-                driver_only=candidate.mode == "pex_p2p",
+                driver_only=pex,
             )
     except Exception as error:
         local_ok = False
@@ -413,7 +419,7 @@ def _resolve_interconnect(
     statuses = [None] * world_size
     dist.all_gather_object(statuses, local_ok, group=group)
     p2p = "driver all peers" if envs.VLLM_SKIP_P2P_CHECK else "cached IPC all peers"
-    if candidate.mode in ("pex_p2p", "tp8_hierarchical"):
+    if pex or candidate.mode == "tp8_hierarchical":
         p2p = "driver all required peers"
     if not all(value is True for value in statuses):
         return replace(
@@ -423,7 +429,7 @@ def _resolve_interconnect(
             p2p=p2p + "=failed",
             reason="P2P unavailable on at least one rank; entire group uses NCCL",
         )
-    if candidate.mode == "pex_p2p":
+    if pex:
         fresh_ok = None
         if rank == 0:
             try:
@@ -631,12 +637,14 @@ class CustomAllreduce:
             return
         fully_connected = decision.fully_connected
         self.sm70_pcie_switch = decision.mode == "pex_p2p"
-        if self.sm70_pcie_switch:
+        tp2_pex = decision.mode == "tp2_pex_p2p"
+        if self.sm70_pcie_switch or tp2_pex:
             self.sm70_pcie_switch_max_bytes = decision.max_bytes
             self.sm70_pcie_switch_graph_only = decision.graph_only
             logger.info(
-                "SM70 PCIe-switch custom allreduce enabled for TP4 "
+                "SM70 PCIe-switch custom allreduce enabled for TP%d "
                 "(payload <= %d bytes, graph capture only: %s).",
+                world_size,
                 self.sm70_pcie_switch_max_bytes,
                 self.sm70_pcie_switch_graph_only,
             )
@@ -703,8 +711,11 @@ class CustomAllreduce:
         self.world_size = world_size
         self.fully_connected = fully_connected
         self.tp8_hierarchical = tp8_hierarchical
+        # The native PCIe mode supplies the fully-connected peer pointers.
+        # The TP2 push-only dispatch policy lives in Python.
+        native_mode = "pex_p2p" if tp2_pex else decision.mode
         self._ptr = ops.init_custom_ar(
-            self.meta_ptrs, self.rank_data, rank, decision.mode
+            self.meta_ptrs, self.rank_data, rank, native_mode
         )
         ops.register_buffer(self._ptr, self.buffer_ptrs)
         if long_prefill_fusion_enabled:
@@ -805,7 +816,10 @@ class CustomAllreduce:
         `register_graph_buffers` call at the end of the context.
         It records all the buffer addresses used in the CUDA graph.
         """
-        with _disable_expandable_segments_for_cuda_ipc(not self.disabled):
+        export_inputs = self.interconnect_mode != "tp2_pex_p2p"
+        with _disable_expandable_segments_for_cuda_ipc(
+            export_inputs and not self.disabled
+        ):
             self._IS_CAPTURING = True
             try:
                 yield
@@ -814,7 +828,7 @@ class CustomAllreduce:
             # Register only after successful capture. On failure a peer can
             # still be inside CUDA work: a CPU collective here hides the error
             # and prevents the executor from terminating the failed worker.
-            if not self.disabled:
+            if export_inputs and not self.disabled:
                 self.register_graph_buffers()
 
     def register_graph_buffers(self):
@@ -892,6 +906,17 @@ class CustomAllreduce:
         if self.disabled:
             return False
         inp_size = inp.numel() * inp.element_size()
+        if self.interconnect_mode == "tp2_pex_p2p":
+            return (
+                self._IS_CAPTURING
+                and torch.cuda.is_current_stream_capturing()
+                and (
+                    not self.sm70_pcie_switch_max_bytes
+                    or inp_size <= self.sm70_pcie_switch_max_bytes
+                )
+                and self._tp2_push_ar_active(inp)
+                and is_weak_contiguous(inp)
+            )
         if self.sm70_pcie_switch:
             if (
                 self.sm70_pcie_switch_max_bytes
@@ -1186,6 +1211,7 @@ class CustomAllreduce:
         return (
             not self.disabled
             and self.world_size == 2
+            and self.interconnect_mode != "tp2_pex_p2p"
             and self.should_custom_ar(inp)
             and inp.is_cuda
             and inp.dtype == torch.float16
@@ -1445,7 +1471,11 @@ class CustomAllreduce:
         we can compare the tile-runtime substrate against the production AR
         path without changing global dispatch behavior.
         """
-        if self.disabled or not self.should_custom_ar(input):
+        if (
+            self.disabled
+            or self.interconnect_mode == "tp2_pex_p2p"
+            or not self.should_custom_ar(input)
+        ):
             return None
         if self.world_size != 2:
             return None
@@ -1493,7 +1523,7 @@ class CustomAllreduce:
         kernel_reducer_blocks: int,
         overlap: bool,
     ) -> torch.Tensor | None:
-        if self.disabled:
+        if self.disabled or self.interconnect_mode == "tp2_pex_p2p":
             return None
         if self.world_size != 2:
             return None
@@ -1546,7 +1576,7 @@ class CustomAllreduce:
         return self.all_reduce(staging, registered=False)
 
     def custom_top1_argmax(self, input_pair: torch.Tensor) -> torch.Tensor | None:
-        if self.disabled:
+        if self.disabled or self.interconnect_mode == "tp2_pex_p2p":
             return None
         if input_pair.dtype != torch.float32 or input_pair.numel() != 2:
             return None
@@ -1651,13 +1681,29 @@ class CustomAllreduce:
             return self.all_reduce(input_a + input_b, registered=False)
         return None
 
+    def tp2_peer_banks(self) -> list[list[int]]:
+        """The banks the communicator releases in its peer-bank order.
+
+        The TP2 push bank, and in the PCIe push mode also the meta and buffer
+        banks, which there are the only other banks the peer maps.
+        """
+        if self.tp2_push_buffer_ptrs is None:
+            return []
+        banks = [self.tp2_push_buffer_ptrs]
+        if self.interconnect_mode == "tp2_pex_p2p":
+            banks += [self.meta_ptrs, self.buffer_ptrs]
+        return banks
+
     def close(self):
         if not self.disabled and self._ptr:
             if ops is not None:
                 ops.dispose(self._ptr)
             self._ptr = 0
-            self.free_shared_buffer(self.meta_ptrs, rank=self.rank)
-            self.free_shared_buffer(self.buffer_ptrs, rank=self.rank)
+            if self.interconnect_mode != "tp2_pex_p2p":
+                # In the PCIe push mode the communicator frees these with the
+                # TP2 push bank (tp2_peer_banks).
+                self.free_shared_buffer(self.meta_ptrs, rank=self.rank)
+                self.free_shared_buffer(self.buffer_ptrs, rank=self.rank)
             if self.long_prefill_output_ptrs is not None:
                 self.free_shared_buffer(
                     self.long_prefill_output_ptrs,

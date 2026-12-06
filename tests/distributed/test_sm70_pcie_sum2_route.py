@@ -332,8 +332,9 @@ def test_pex_push_checks_length_and_both_addresses(monkeypatch):
     length = torch.empty(7, dtype=torch.float16)
     aligned = torch.ones(16, dtype=torch.float16)
     unaligned = torch.ones(17, dtype=torch.float16)[1:]
+    assert not custom.should_custom_ar(length)
     for inp in (length, unaligned):
-        assert not custom.should_custom_ar(inp)
+        assert not custom._sm70_tp4_push_min_blocks(inp)
         assert not custom.can_sm70_tp4_push_sum2(inp)
     assert custom.can_sm70_tp4_push_sum2(aligned)
     assert custom.custom_all_reduce_sum2(aligned, unaligned) is None

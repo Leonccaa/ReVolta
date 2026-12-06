@@ -2198,8 +2198,8 @@ class CustomAllreduce {
    */
   template <typename T>
   void allreduce(cudaStream_t stream, T* input, T* output, int size,
-                 int64_t tp4_push_min_blocks = 0, int threads = 512,
-                 int block_limit = defaultBlockLimit) {
+                 int threads = 512, int block_limit = defaultBlockLimit,
+                 int64_t tp4_push_min_blocks = 0) {
     block_limit = custom_allreduce_block_limit(
         block_limit, world_size_, fully_connected_,
         static_cast<size_t>(size) * sizeof(T), true);
@@ -2501,8 +2501,9 @@ class CustomAllreduce {
 
   template <typename T>
   void allreduce_sum2(cudaStream_t stream, T* input_a, T* input_b, T* output,
-                      int size, int64_t tp4_push_min_blocks = 0,
-                      int threads = 512, int block_limit = defaultBlockLimit) {
+                      int size, int threads = 512,
+                      int block_limit = defaultBlockLimit,
+                      int64_t tp4_push_min_blocks = 0) {
     block_limit = custom_allreduce_block_limit(
         block_limit, world_size_, fully_connected_,
         static_cast<size_t>(size) * sizeof(T), false);

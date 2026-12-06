@@ -723,6 +723,17 @@ class CustomAllreduce:
                 decision.mode,
                 None if model is None else model.get_hidden_size(),
             )
+            # Every rank must route each captured payload the same way, or the
+            # collective hangs; the interconnect consensus above does not see
+            # the push limits and switches.
+            policies: list[Sm70Tp4PushPolicy | None] = [None] * world_size
+            dist.all_gather_object(policies, policy, group=group)
+            if any(other != policy for other in policies):
+                raise RuntimeError(
+                    "SM70 TP4 push all-reduce settings differ across ranks: "
+                    f"{policies}. Give every rank the same kernel config and "
+                    "VLLM_SM70_* environment."
+                )
             self.sm70_tp4_push_policy = policy
             push_buffer_size = ops.sm70_tp4_push_allreduce_buffer_size()
             if (
@@ -964,12 +975,6 @@ class CustomAllreduce:
                 <= _SM70_PEX_GENERIC_AR_MID_MAX_BYTES
             ):
                 return False
-        if (
-            (self.sm70_pcie_switch or self.sm70_nvlink_tp4)
-            and inp.dtype == torch.float16
-            and (inp_size == 0 or inp.data_ptr() % 16)
-        ):
-            return False
         if inp.dtype not in (torch.float32, torch.float16, torch.bfloat16):
             return False
         # custom allreduce requires input byte size to be multiples of 16

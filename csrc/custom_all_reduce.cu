@@ -526,7 +526,7 @@ void all_reduce(fptr_t _fa, torch::Tensor& inp, torch::Tensor& out,
     case at::ScalarType::Half: {
       fa->allreduce<half>(stream, reinterpret_cast<half*>(reg_buffer),
                           reinterpret_cast<half*>(out.data_ptr()), out.numel(),
-                          tp4_push_min_blocks);
+                          512, vllm::defaultBlockLimit, tp4_push_min_blocks);
       break;
     }
 #if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
@@ -795,11 +795,11 @@ void all_reduce_sum2(fptr_t _fa, torch::Tensor& inp_a, torch::Tensor& inp_b,
       break;
     }
     case at::ScalarType::Half: {
-      fa->allreduce_sum2<half>(stream,
-                               reinterpret_cast<half*>(inp_a.data_ptr()),
-                               reinterpret_cast<half*>(inp_b.data_ptr()),
-                               reinterpret_cast<half*>(out.data_ptr()),
-                               out.numel(), tp4_push_min_blocks);
+      fa->allreduce_sum2<half>(
+          stream, reinterpret_cast<half*>(inp_a.data_ptr()),
+          reinterpret_cast<half*>(inp_b.data_ptr()),
+          reinterpret_cast<half*>(out.data_ptr()), out.numel(), 512,
+          vllm::defaultBlockLimit, tp4_push_min_blocks);
       break;
     }
 #if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))

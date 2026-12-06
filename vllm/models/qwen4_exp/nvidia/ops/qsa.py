@@ -12,7 +12,6 @@ from typing import Any
 
 import regex as re
 import torch
-import torch.distributed as dist
 import torch.nn.functional as F
 
 import vllm._custom_ops as ops
@@ -2803,7 +2802,7 @@ def _merge_sharded_index_blocks(
         send = packed.view(world, rows, 2 * block_topk)
         gathered = torch.empty_like(send)
         # Equal splits by destination on send, source rank order on receive.
-        dist.all_to_all_single(gathered, send, group=get_tp_group().device_group)
+        get_tp_group().all_to_all(gathered, send)
     else:
         gathered = None
         if (

@@ -411,6 +411,15 @@ class PrefillLane:
             # Its grid barrier needs a CTA on (nearly) every SM at once; a
             # lane NCCL CTA holding one SM could keep it from ever starting.
             reason = "the SM70 HCX decode kernels need every SM at once"
+        if (
+            reason is None
+            and config.comm_backend == "peer_copy"
+            and main._ple_offload_connector is not None
+        ):
+            # The lane waits for PLE results with a stream-level wait that a
+            # peer's lane satisfies; on a shared hardware queue that wait
+            # holds back the main path, which peer_copy exists to rule out.
+            reason = "comm_backend=peer_copy does not cover PLE CPU offload yet"
         tiers: list[SmPartition] = []
         if reason is None:
             from vllm.v1.lane.partition import create_partition, full_partition
@@ -446,22 +455,37 @@ class PrefillLane:
 
         from vllm.distributed.parallel_state import init_tp_lane_group
 
-        # Lane NCCL kernels hold their SMs (one CTA each on V100) while they
-        # wait for the other ranks. Each lane communicator gets at most half of
-        # the SMs the main path's largest all-at-once kernel leaves, so two
-        # lane kernels at once still leave that kernel room to start; a power
-        # of two, as NCCL rounds its send/recv channels up to one.
-        assert config.main_coresident_sms is not None
-        spare = (tiers[0].total_sms - config.main_coresident_sms) // 2
-        max_ctas = 1 << max(0, spare.bit_length() - 1)
-        tp_lane = init_tp_lane_group(nccl_max_ctas=max_ctas)
-        logger.info(
-            "Prefill lane communicator: %s, at most %d CTAs per NCCL kernel "
-            "(main_coresident_sms %d).",
-            tp_lane.unique_name,
-            max_ctas,
-            config.main_coresident_sms,
-        )
+        if config.comm_backend == "peer_copy":
+            # A stuck collective must fail the job on every rank before the
+            # hang check ends the worker.
+            hang_timeout_s = config.hang_timeout_s or 120.0
+            tp_lane = init_tp_lane_group(
+                peer_copy={
+                    "capacity_bytes": config.peer_copy_staging_mib << 20,
+                    "timeout_s": min(60.0, hang_timeout_s / 2),
+                }
+            )
+            logger.info(
+                "Prefill lane communicator: %s (peer-copy).", tp_lane.unique_name
+            )
+        else:
+            # Lane NCCL kernels hold their SMs (one CTA each on V100) while
+            # they wait for the other ranks. Each lane communicator gets at
+            # most half of the SMs the main path's largest all-at-once kernel
+            # leaves, so two lane kernels at once still leave that kernel room
+            # to start; a power of two, as NCCL rounds its send/recv channels
+            # up to one.
+            assert config.main_coresident_sms is not None
+            spare = (tiers[0].total_sms - config.main_coresident_sms) // 2
+            max_ctas = 1 << max(0, spare.bit_length() - 1)
+            tp_lane = init_tp_lane_group(nccl_max_ctas=max_ctas)
+            logger.info(
+                "Prefill lane communicator: %s, at most %d CTAs per NCCL kernel "
+                "(main_coresident_sms %d).",
+                tp_lane.unique_name,
+                max_ctas,
+                config.main_coresident_sms,
+            )
         chunk_limits = prefill_lane_chunk_limits(vllm_config)
         lane = cls(main, tiers, chunk_limits)
         logger.info(
@@ -657,6 +681,13 @@ class PrefillLane:
                 used[tier][0] += 1
                 used[tier][1] += time.perf_counter() - start
                 i = j
+        except BaseException:
+            # The other ranks are in, or about to enter, a collective this
+            # rank will not join.
+            from vllm.distributed.parallel_state import abort_tp_lane_collectives
+
+            abort_tp_lane_collectives()
+            raise
         finally:
             runner._remove_request(new_req.req_id)
         logger.info(
@@ -679,6 +710,11 @@ class PrefillLane:
         group = get_tp_group()
         if group.world_size == 1:
             return load
+        agree_max = getattr(group.device_communicator, "agree_max", None)
+        if agree_max is not None:
+            # Peer-copy: fails with the group instead of waiting in Gloo for
+            # a rank that has left the job.
+            return agree_max(load)
         value = torch.tensor([load], dtype=torch.int64)
         torch.distributed.all_reduce(
             value, op=torch.distributed.ReduceOp.MAX, group=group.cpu_group
@@ -730,6 +766,9 @@ class PrefillLane:
         # The watchdog keeps watching while the lane drains: a chunk hung here
         # would otherwise block runtime.shutdown()'s join with nothing to
         # report it.
+        from vllm.distributed.parallel_state import abort_tp_lane_collectives
+
+        abort_tp_lane_collectives()
         self.runtime.shutdown()
         self._watchdog_stop.set()
         view = self.runner.host_history

@@ -1053,10 +1053,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         if self.dcp_combine is dcp_a2a_lse_reduce:
 
             def exchange(send: torch.Tensor, recv: torch.Tensor) -> None:
-                # ProcessGroupNCCL uses the current stream with async_op=False.
-                torch.distributed.all_to_all_single(
-                    recv.view(-1), send.view(-1), group=group.device_group
-                )
+                group.all_to_all(recv.view(-1), send.view(-1))
 
             dcp_a2a_lse_reduce(
                 partial_output,

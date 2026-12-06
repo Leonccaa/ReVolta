@@ -490,6 +490,9 @@ def _fake_main(model, enabled=True):
             sm_tiers=[56],
             main_reserved_sms=2,
             main_coresident_sms=0,
+            comm_backend="nccl",
+            peer_copy_staging_mib=64,
+            hang_timeout_s=120.0,
             chunk_tokens=4096,
             chunk_tokens_full=6144,
         ),
@@ -625,6 +628,38 @@ def test_lane_caps_its_nccl_ctas(monkeypatch, coresident, cap):
     with pytest.raises(Stop):
         PrefillLane.create(main, vllm_config)
     assert caps == [cap]
+
+
+def test_lane_peer_copy_groups_have_no_nccl_cap(monkeypatch):
+    from vllm.distributed import parallel_state
+
+    class Stop(Exception):
+        pass
+
+    calls: list[dict] = []
+
+    def init_lane(**kwargs):
+        calls.append(kwargs)
+        raise Stop
+
+    _stub_partitions(monkeypatch, [])
+    main, vllm_config, _ = _declared_main(monkeypatch, lambda flag: flag)
+    main._ple_offload_connector = None
+    vllm_config.prefill_lane_config.comm_backend = "peer_copy"
+    monkeypatch.setattr(parallel_state, "init_tp_lane_group", init_lane)
+    with pytest.raises(Stop):
+        PrefillLane.create(main, vllm_config)
+    assert calls == [{"peer_copy": {"capacity_bytes": 64 << 20, "timeout_s": 60.0}}]
+
+
+def test_lane_peer_copy_refuses_ple_cpu_offload(monkeypatch):
+    released: list[int] = []
+    _stub_partitions(monkeypatch, released)
+    main, vllm_config, warnings = _declared_main(monkeypatch, lambda flag: flag)
+    main._ple_offload_connector = object()
+    vllm_config.prefill_lane_config.comm_backend = "peer_copy"
+    assert PrefillLane.create(main, vllm_config) is None
+    assert "PLE CPU offload" in warnings[-1] and released == []
 
 
 def test_lane_off_with_hcx(monkeypatch):

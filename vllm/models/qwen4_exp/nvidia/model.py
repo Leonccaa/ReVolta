@@ -23,7 +23,11 @@ from vllm.distributed.device_communicators.cuda_communicator import CudaCommunic
 from vllm.distributed.device_communicators.sm70_hc_ll import get_tp_hc_ll
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
+    FusedMoE,
     fused_moe_make_expert_params_mapping,
+)
+from vllm.model_executor.layers.fused_moe.experts.skinny_sm70_moe import (
+    Nvfp4SkinnySm70Experts,
 )
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -2196,11 +2200,24 @@ class Qwen4ExpForConditionalGeneration(
         return Qwen4ExpForCausalLM.get_kv_block_size_alignment(vllm_config)
 
 
-def _reserve_lane_buffers(model: nn.Module) -> None:
-    """The lane's QSA attention scratch, created before memory profiling."""
+def _reserve_lane_buffers(model: nn.Module, max_tokens: int) -> None:
+    """The lane's scratch its profile warm-up does not reach, created before
+    memory profiling: QSA attention scratch and the skinny NVFP4 MoE prefill
+    workspace for chunks of up to ``max_tokens``."""
     for module in model.modules():
         if isinstance(module, Qwen4ExpQSAAttention):
             module.reserve_lane_buffers()
+        elif isinstance(module, FusedMoE):
+            kernel = module.quant_method.moe_kernel
+            experts = kernel.fused_experts if kernel is not None else None
+            if isinstance(experts, Nvfp4SkinnySm70Experts):
+                experts.reserve_lane_prefill_workspace(
+                    module.moe_config.hidden_dim,
+                    module.w13_weight,
+                    module.moe_config.experts_per_token,
+                    module.activation,
+                    max_tokens,
+                )
 
 
 # Shared state moved behind vllm.v1.lane.scope, so a prefill lane may run this
@@ -2219,6 +2236,7 @@ _QWEN4EXP_LANE_SCOPED = (
     "QwenGatedDeltaNetAttention fused-norm z (_sm70_fused_norm_z)",
     "QwenGatedDeltaNetAttention deferred replay binding (_native_spec_replay)",
     "sm70_fp8 exact-dense and QPN8 FP8 dequant workspaces",
+    "skinny NVFP4 MoE QPN prefill workspace (_SKINNY_PREFILL_WS)",
 )
 register_lane_support(
     Qwen4ExpForCausalLM, _QWEN4EXP_LANE_SCOPED, reserve=_reserve_lane_buffers

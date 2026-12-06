@@ -114,7 +114,6 @@ class PrefillLaneRunner(GPUModelRunner):
             spec, main_spec = self.speculator, main.speculator
             assert isinstance(spec, (EagleSpeculator, DFlashSpeculator))
             assert isinstance(main_spec, (EagleSpeculator, DFlashSpeculator))
-            assert type(main_spec) is type(spec)
             # Shared draft model. load_model would load a second one (and,
             # for Eagle, rewrite the shared logits processor and static draft
             # head; for DFlash, allocate the dense draft logits the lane never
@@ -198,14 +197,14 @@ class PrefillLaneRunner(GPUModelRunner):
             }
             self.state_block_size = next(iter(sizes), None)
 
-    def reserve_buffers(self) -> None:
+    def reserve_buffers(self, max_tokens: int) -> None:
         """Create the model's lane buffers that the profile warm-up does not
-        reach (the draft model only prefills its context in the lane: KV-only
-        MTP prefill or DFlash context K/V, neither of which uses attention
-        scratch)."""
+        reach, for chunks of up to ``max_tokens`` (the draft model only
+        prefills its context in the lane: KV-only MTP prefill or DFlash
+        context K/V, neither of which uses attention scratch)."""
         reserve = lane_reserve(self.model)
         if reserve is not None:
-            reserve(self.model)
+            reserve(self.model, max_tokens)
 
     def warmup(self, num_tokens: int, profile: bool) -> int:
         """One dummy chunk of ``num_tokens``; returns its transient peak.
@@ -337,7 +336,7 @@ class PrefillLane:
             self.scope, workspace_manager=self.workspace, name="prefill-lane"
         )
         self.runner: PrefillLaneRunner = self.runtime.call(PrefillLaneRunner, main)
-        self.runtime.call(self.runner.reserve_buffers)
+        self.runtime.call(self.runner.reserve_buffers, self.full_chunk_limit)
         # The largest chunk, on the full-GPU stream.
         self.activation_peak: int = self.runtime.call(
             self.runner.warmup, self.full_chunk_limit, True

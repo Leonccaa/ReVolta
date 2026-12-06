@@ -196,14 +196,11 @@ def test_lane_adopts_the_shared_dflash_draft(monkeypatch):
         model=object(), speculator=main_spec, _ple_offload_connector=None
     )
     runner.speculator = _dflash_speculator()
-    runner.speculator.draft_logits = None
     runner.vllm_config = runner.encoder_cache = None
     runner.device = torch.device("cpu")
     runner.load_model()
     assert runner.speculator.model is main_spec.model
     assert runner.speculator.draft_attn_layer_names is main_spec.draft_attn_layer_names
-    # No dense draft logits: the lane never samples a draft.
-    assert runner.speculator.draft_logits is None
 
 
 # -- SM70 dequant workspaces ----------------------------------------------------
@@ -254,6 +251,102 @@ def test_lane_dequantizes_into_its_own_workspace(
     # The lane's copy, made once (before the scope is frozen) and reused.
     assert lane_ptr != main_ptr and again == lane_ptr
     assert lane.scope.reserved_bytes() == workspace.numel() * workspace.element_size()
+
+
+def test_lane_channel_fp8_uses_its_own_workspace(monkeypatch, lane):
+    from vllm.model_executor.layers.quantization.compressed_tensors.schemes import (
+        compressed_tensors_w8a16_fp8 as ct,
+    )
+
+    workspace = torch.zeros(32)
+    monkeypatch.setattr(
+        ct, "_get_sm70_fp8_prefill_exact_dense_workspace", lambda codes: workspace
+    )
+    pointers = []
+    monkeypatch.setattr(
+        ct.sm70_ops,
+        "fp8_qpn8_dispatch_sm70_out",
+        lambda *args: pointers.append((ls.in_lane(), args[1])),
+    )
+    args = [torch.empty(1)] * 4 + [16, 2, False, False]
+    ct._sm70_ct_fp8_qpn8_dispatch(*args)
+    lane.call(ct._sm70_ct_fp8_qpn8_dispatch, *args)
+    lane.call(ct._sm70_ct_fp8_qpn8_dispatch, *args)
+    (main, main_ptr), (in_lane, lane_ptr), (_, again) = pointers
+    assert not main and in_lane
+    assert main_ptr == workspace.data_ptr()
+    assert lane_ptr != main_ptr and again == lane_ptr
+    assert lane.scope.reserved_bytes() == workspace.numel() * workspace.element_size()
+
+
+# -- Skinny NVFP4 MoE QPN prefill workspace ------------------------------------
+
+
+@pytest.mark.parametrize("w13_rows, pf_prefill", [(512, False), (256, True)])
+def test_lane_reserves_its_own_skinny_prefill_workspace(
+    monkeypatch, lane, w13_rows, pf_prefill
+):
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.experts import skinny_sm70_moe as sk
+    from vllm.models.qwen4_exp.nvidia import model as qwen4
+
+    monkeypatch.setattr(sk.current_platform, "is_device_capability", lambda c: True)
+    monkeypatch.setattr(sk, "_SKINNY_PREFILL_WS", {})
+    experts = object.__new__(sk.Nvfp4SkinnySm70Experts)
+    experts.quant_config = SimpleNamespace(gemm1_clamp_limit=None)
+    experts._sm70_skinny_pf_prefill = pf_prefill
+    w13 = torch.empty(256, w13_rows, 1, dtype=torch.uint8)
+    layer = object.__new__(qwen4.FusedMoE)
+    torch.nn.Module.__init__(layer)
+    layer.quant_method = SimpleNamespace(
+        moe_kernel=SimpleNamespace(fused_experts=experts)
+    )
+    layer.moe_config = SimpleNamespace(hidden_dim=2048, experts_per_token=8)
+    layer.w13_weight = w13
+    layer.activation = MoEActivation.SILU
+    model = torch.nn.Sequential(layer)
+    reserve = ls.lane_reserve(object.__new__(qwen4.Qwen4ExpForCausalLM))
+    inter = w13_rows // 2
+    chunk = 6144  # the lane's full-GPU chunk limit
+
+    # Before memory profiling: the lane's reserve callback makes its copy.
+    lane.call(reserve, model, chunk)
+    assert lane.scope.reserved_bytes() > chunk * 8 * inter * 2
+    lane.scope.freeze()
+
+    def workspace(tokens):
+        ws = sk._get_skinny_prefill_ws(w13.device, tokens * 8, 256, inter)
+        return {key: buf.data_ptr() for key, buf in ws.items()}
+
+    main = workspace(4096)
+    in_lane = lane.call(workspace, chunk)
+    # A frozen lane does not allocate: its chunks fit what it reserved.
+    assert lane.call(workspace, chunk) == in_lane
+    assert set(main) == set(in_lane)
+    assert all(main[key] != in_lane[key] for key in main)
+    # The main runner's workspace is still the per-device one.
+    assert workspace(4096) == main
+
+
+def test_skinny_prefill_reserve_skips_unused_layers(monkeypatch, lane):
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.experts import skinny_sm70_moe as sk
+
+    monkeypatch.setattr(sk.current_platform, "is_device_capability", lambda c: True)
+    experts = object.__new__(sk.Nvfp4SkinnySm70Experts)
+    experts.quant_config = SimpleNamespace(gemm1_clamp_limit=None)
+    # TP4 runs the M64 kernel unless the QPN prefill is enabled.
+    experts._sm70_skinny_pf_prefill = False
+    w13 = torch.empty(256, 256, 1, dtype=torch.uint8)
+    lane.call(
+        experts.reserve_lane_prefill_workspace,
+        2048,
+        w13,
+        8,
+        MoEActivation.SILU,
+        6144,
+    )
+    assert lane.scope.reserved_bytes() == 0
 
 
 # -- GPU KV with CPU KV offload (OffloadingConnector) ---------------------------

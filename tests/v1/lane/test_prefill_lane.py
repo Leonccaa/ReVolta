@@ -356,7 +356,10 @@ def _fake_main(model, enabled=True):
             long_context_kv=SimpleNamespace(enabled=False, main_kv_placement="host"),
             ple_disk_cascade_active=False,
             sm70_fp8=SimpleNamespace(prefill_visible_dense_mm=None),
+            sm70_awq=SimpleNamespace(enabled=None, prefill_exact_dense=None),
         ),
+        quant_config=None,
+        model_config=SimpleNamespace(enable_return_routed_experts=False),
         kv_transfer_config=None,
         speculative_config=None,
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8192),
@@ -421,6 +424,9 @@ def test_lane_off_when_host_kv_has_no_lane_view(monkeypatch):
         ("native_verify", None),
         ("visible_dense_mm", "visible dense"),
         ("online_qpn8", "online QPN8"),
+        ("awq_g32", None),
+        ("awq_g128", "AWQ g128 exact-dense"),
+        ("routed_experts", "routed experts"),
     ],
 )
 def test_lane_unsupported_reason(monkeypatch, case, reason):
@@ -435,6 +441,13 @@ def test_lane_unsupported_reason(monkeypatch, case, reason):
     )
     if case == "visible_dense_mm":
         vllm_config.kernel_config.sm70_fp8.prefill_visible_dense_mm = True
+    if case == "routed_experts":
+        vllm_config.model_config.enable_return_routed_experts = True
+    if case.startswith("awq"):
+        # Resolved AWQ policy (both on by default); exact-dense is g128 only.
+        vllm_config.kernel_config.sm70_awq.enabled = True
+        vllm_config.kernel_config.sm70_awq.prefill_exact_dense = True
+        vllm_config.quant_config = SimpleNamespace(group_size=int(case[5:]))
     monkeypatch.setenv(
         "VLLM_SM70_MTP_GDN_NATIVE_VERIFY", "1" if case == "native_verify" else "0"
     )
@@ -517,7 +530,10 @@ def test_small_chunk_limit_turns_the_lane_off():
         kernel_config=SimpleNamespace(
             long_context_kv=SimpleNamespace(enabled=False),
             sm70_fp8=SimpleNamespace(prefill_visible_dense_mm=None),
+            sm70_awq=SimpleNamespace(enabled=None, prefill_exact_dense=None),
         ),
+        quant_config=None,
+        model_config=SimpleNamespace(enable_return_routed_experts=False),
         kv_transfer_config=None,
         speculative_config=None,
         scheduler_config=SimpleNamespace(max_num_batched_tokens=256),

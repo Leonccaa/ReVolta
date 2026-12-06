@@ -41,8 +41,22 @@ def lane_unsupported_reason(vllm_config) -> str | None:
         visible_dense_mm = envs.VLLM_SM70_FP8_PREFILL_VISIBLE_DENSE_MM
     if visible_dense_mm:
         return "the SM70 FP8 visible dense prefill MM is not supported by the lane"
+    if vllm_config.model_config.enable_return_routed_experts:
+        # The routers write each step's expert ids into one capture buffer,
+        # by row; a lane chunk would overwrite the main step's rows.
+        return "returning routed experts is not supported by the lane"
     if envs.VLLM_SM70_QWEN4_EXP_ONLINE_QPN8:
         return "SM70 Qwen4Exp online QPN8 is not supported by the lane"
+    # AWQ g128 exact-dense prefill dequantizes into the per-device workspace
+    # held on the layer and multiplies it in traced code (the GEMM stays in
+    # the graph), so the lane cannot get its own copy. Resolved for AWQ only.
+    awq = vllm_config.kernel_config.sm70_awq
+    if (
+        awq.enabled
+        and awq.prefill_exact_dense
+        and getattr(vllm_config.quant_config, "group_size", None) == 128
+    ):
+        return "SM70 AWQ g128 exact-dense prefill is not supported by the lane"
     if prefill_lane_chunk_limits(vllm_config)[0] < MIN_LANE_CHUNK_TOKENS:
         return (
             f"lane chunks would be under {MIN_LANE_CHUNK_TOKENS} tokens "

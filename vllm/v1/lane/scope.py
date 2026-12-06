@@ -146,7 +146,7 @@ _LANE_SUPPORT: dict[
     type,
     tuple[
         tuple[str, ...],
-        Callable[[Any], None] | None,
+        Callable[[Any, int], None] | None,
         Callable[[Any], str | None] | None,
     ],
 ] = {}
@@ -155,14 +155,16 @@ _LANE_SUPPORT: dict[
 def register_lane_support(
     model_cls: type,
     scoped: Iterable[str],
-    reserve: Callable[[Any], None] | None = None,
+    reserve: Callable[[Any, int], None] | None = None,
     unsupported: Callable[[Any], str | None] | None = None,
 ) -> None:
     """Declare that ``model_cls`` routes all its shared state through scopes.
 
-    ``scoped`` lists what was moved (for logs and reviews). ``reserve(model)``
-    runs inside the lane scope before memory profiling and creates the scoped
-    buffers the profile warm-up does not reach (attention-only scratch).
+    ``scoped`` lists what was moved (for logs and reviews).
+    ``reserve(model, max_tokens)`` runs inside the lane scope before memory
+    profiling and creates the scoped buffers the profile warm-up does not
+    reach (attention-only scratch, prefill-only kernels), sized for lane
+    chunks of up to ``max_tokens``.
     ``unsupported(model)`` returns why a particular instance cannot run in a
     lane (e.g. a variant with extra per-step state), or None.
     """
@@ -188,7 +190,7 @@ def lane_support(model: object) -> tuple[bool, str]:
     return True, f"{cls.__name__}: {len(scoped)} scoped items"
 
 
-def lane_reserve(model: object) -> Callable[[Any], None] | None:
+def lane_reserve(model: object) -> Callable[[Any, int], None] | None:
     """The model's ``reserve`` callback, if it declared one."""
     found = _registration(model)
     return None if found is None else found[1][1]

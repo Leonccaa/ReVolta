@@ -201,20 +201,17 @@ def _prepare_hc_batch_weight(layer: nn.Module) -> None:
     from vllm.distributed.parallel_state import get_tp_group
 
     weight = layer.weight
+    # Staging is decided at construction from inputs fixed before the model
+    # is built, so a staged layer always takes the replicated route here.
     staging_device = getattr(layer, "_hc_cpu_staging", None)
     if staging_device is not None:
         del layer._hc_cpu_staging
-        if not _use_replicated_hc_batch():
-            # Resume the regular quant-method preparation on the load device.
-            weight.data = weight.data.to(staging_device)
-            del weight._vllm_keep_on_cpu
-            return
     elif not weight.is_cuda or weight.dtype != torch.float16:
         return
     if not ops.supports_sm70_qwen38_hc_batch():
         raise RuntimeError("Rebuild the SM70 extension for batched HC")
     rank: int | None = get_tp_group().rank_in_group
-    if staging_device is not None or _use_replicated_hc_batch():
+    if _use_replicated_hc_batch():
         if envs.VLLM_SM70_QWEN38_HC_PREFER_REPLICATED:
             logger.info_once(
                 "SM70 batched HC: replicated FP32 packs preferred by "

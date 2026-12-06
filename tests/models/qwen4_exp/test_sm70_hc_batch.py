@@ -1017,22 +1017,6 @@ def test_qwen4_hc_single_copy_load_device(qwen4_single_copy, cpu_hc_single_copy)
 
 
 @torch.inference_mode()
-def test_qwen4_hc_single_copy_late_fallback(
-    qwen4_single_copy, cpu_hc_single_copy, monkeypatch
-):
-    config, _ = qwen4_single_copy
-    module, layers = _build_hc_for_single_copy(config, "cpu", True)
-    assert all(layer.weight._vllm_keep_on_cpu for layer in layers)
-    monkeypatch.setenv("VLLM_SM70_QWEN38_HC_PREFER_REPLICATED", "0")
-    weights = [torch.randn_like(layer.weight) for layer in layers]
-    _load_hc_for_single_copy(module, layers, "cpu", weights)
-    validate_weight_reload(module)
-    for layer, weight in zip(layers, weights):
-        assert not hasattr(layer.weight, "_vllm_keep_on_cpu")
-        assert torch.equal(layer.weight.view(torch.int16), weight.view(torch.int16))
-
-
-@torch.inference_mode()
 @pytest.mark.parametrize("dim", [2048, 2560])
 def test_hc_single_copy_leaves_other_packs(
     qwen4_single_copy, cpu_hc_single_copy, monkeypatch, dim

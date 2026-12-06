@@ -108,7 +108,7 @@ from .hyperconnection import (
     HyperConnectionConfig,
 )
 from .sm70_fp16_gemv import enable_qwen38_sm70_fp16_gemv
-from .sm70_fp16_hc import enable_qwen38_sm70_fp16_fused_hc, release_qwen4_hc_weights
+from .sm70_fp16_hc import enable_qwen38_sm70_fp16_fused_hc
 from .sm70_hc_prefill_peer import get_tp_hc_prefill_peer, hc_prefill_peer_context
 
 try:
@@ -1433,8 +1433,6 @@ class Qwen4ExpForCausalLM(
         from .sm70_fp16_gemv import prepare_qwen4_sm70_qpn8_inputs
 
         prepare_qwen4_sm70_qpn8_inputs(self, self.vllm_config)
-        if self.vllm_config.kernel_config.sm70_hc_single_copy:
-            release_qwen4_hc_weights(self.model)
         if not self.vllm_config.kernel_config.sm70_mtp_bounded_target_head:
             return
         from .sm70_bounded_target_head import prepare_mtp_bounded_target_head

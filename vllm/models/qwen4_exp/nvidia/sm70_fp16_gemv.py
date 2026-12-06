@@ -974,6 +974,12 @@ class Qwen38SM70FP16LinearMethod(UnquantizedLinearMethod):
     """Prepare admitted FP16 projections; use row GEMV for single tokens."""
 
     def process_weights_after_loading(self, layer: nn.Module) -> None:
+        if getattr(layer, "_hc_cpu_staging", None) is not None:
+            from .sm70_fp16_hc import _prepare_hc_batch_weight
+
+            _prepare_hc_batch_weight(layer)
+            if getattr(layer, "_sm70_hc_weight_released", False):
+                return
         super().process_weights_after_loading(layer)
         if getattr(layer, "_sm70_prepare_qsa_input_batch", False):
             weight = layer.weight

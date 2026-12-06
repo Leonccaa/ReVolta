@@ -66,6 +66,41 @@ def _mtp_batch_runtime_contract(vllm_config=None) -> bool:
     )
 
 
+def _fused_hc_enabled(vllm_config, dtype: torch.dtype, ll_enabled: bool) -> bool:
+    return (
+        (ll_enabled or envs.VLLM_SM70_QWEN38_FUSED_HC_FP16)
+        and not envs.VLLM_SM70_QWEN4_EXP_ONLINE_QPN8
+        and dtype == torch.float16
+        and current_platform.is_device_capability((7, 0))
+        and _exact_runtime_contract(vllm_config)
+    )
+
+
+def _concurrent_hc_batch_enabled(vllm_config, mtp_batch: bool) -> bool:
+    matmul = torch.backends.cuda.matmul
+    return (
+        envs.VLLM_SM70_QWEN38_BATCH_FASTPATH
+        and _batch_runtime_contract(vllm_config)
+        and (
+            not mtp_batch
+            or (
+                envs.VLLM_SM70_MTP_HC_BATCH
+                and not matmul.allow_fp16_reduced_precision_reduction
+            )
+        )
+    )
+
+
+def use_qwen4_hc_cpu_staging(vllm_config, dtype: torch.dtype) -> bool:
+    return (
+        _fused_hc_enabled(vllm_config, dtype, ll_enabled=False)
+        and _concurrent_hc_batch_enabled(
+            vllm_config, _mtp_batch_runtime_contract(vllm_config)
+        )
+        and _use_replicated_hc_batch()
+    )
+
+
 def _pack_hc_batch_weight(
     weight: torch.Tensor, role: str, rank: int | None
 ) -> torch.Tensor:
@@ -166,12 +201,20 @@ def _prepare_hc_batch_weight(layer: nn.Module) -> None:
     from vllm.distributed.parallel_state import get_tp_group
 
     weight = layer.weight
-    if not weight.is_cuda or weight.dtype != torch.float16:
+    staging_device = getattr(layer, "_hc_cpu_staging", None)
+    if staging_device is not None:
+        del layer._hc_cpu_staging
+        if not _use_replicated_hc_batch():
+            # Resume the regular quant-method preparation on the load device.
+            weight.data = weight.data.to(staging_device)
+            del weight._vllm_keep_on_cpu
+            return
+    elif not weight.is_cuda or weight.dtype != torch.float16:
         return
     if not ops.supports_sm70_qwen38_hc_batch():
         raise RuntimeError("Rebuild the SM70 extension for batched HC")
     rank: int | None = get_tp_group().rank_in_group
-    if _use_replicated_hc_batch():
+    if staging_device is not None or _use_replicated_hc_batch():
         if envs.VLLM_SM70_QWEN38_HC_PREFER_REPLICATED:
             logger.info_once(
                 "SM70 batched HC: replicated FP32 packs preferred by "
@@ -183,6 +226,15 @@ def _prepare_hc_batch_weight(layer: nn.Module) -> None:
         packed = _pack_qwen4_hc_ll_weight(weight, role, rank)
     else:
         packed = _pack_hc_batch_weight(weight, role, rank)
+    if staging_device is not None:
+        packed = packed.to(staging_device)
+        # Linear dispatch still needs the output size, dtype and device.
+        layer.weight = nn.Parameter(
+            weight.new_empty((weight.shape[0], 0), device=staging_device),
+            requires_grad=False,
+        )
+        layer._sm70_hc_weight_released = True
+        _qwen4_hc_weight_workspace()
     layer.register_buffer("_sm70_qwen38_hc_batch_packed", packed, persistent=False)
     layer.refresh_derived_weights = MethodType(refresh_hc_batch_weight, layer)
 
@@ -207,27 +259,6 @@ def _qwen4_hc_weight_workspace() -> list[torch.Tensor]:
         ((_QWEN4_HC_DOWN_ROWS, _QWEN4_HC_WIDTH), torch.float16),
         ((_QWEN4_HC_WIDTH, _QWEN4_HC_RANK), torch.float16),
     )
-
-
-def release_qwen4_hc_weights(model: nn.Module) -> None:
-    """Drop checkpoint storage after the target's post-load processing."""
-    released = False
-    for layer in model.modules():
-        packed = getattr(layer, "_sm70_qwen38_hc_batch_packed", None)
-        if packed is None:
-            continue
-        weight = layer.weight
-        # The replicated pack covers the entire matrix, plus padding for down.
-        if _QWEN4_HC_WIDTH not in weight.shape or packed.numel() < weight.numel():
-            continue
-        # Linear dispatch still needs the output size, dtype and device.
-        layer.weight = nn.Parameter(
-            weight.new_empty((weight.shape[0], 0)), requires_grad=False
-        )
-        layer._sm70_hc_weight_released = True
-        released = True
-    if released:
-        _qwen4_hc_weight_workspace()
 
 
 def hc_weight_source(layer: nn.Module) -> torch.Tensor:
@@ -1104,14 +1135,7 @@ def enable_qwen38_sm70_fp16_fused_hc(
 ) -> None:
     """Mark exact base-model HC modules for the fused projection routes."""
     ll_enabled = get_tp_hc_ll() is not None
-    fused_enabled = envs.VLLM_SM70_QWEN38_FUSED_HC_FP16
-    if (
-        not (ll_enabled or fused_enabled)
-        or envs.VLLM_SM70_QWEN4_EXP_ONLINE_QPN8
-        or dtype != torch.float16
-        or not current_platform.is_device_capability((7, 0))
-        or not _exact_runtime_contract(vllm_config)
-    ):
+    if not _fused_hc_enabled(vllm_config, dtype, ll_enabled):
         return
 
     enabled_count = 0
@@ -1119,17 +1143,10 @@ def enable_qwen38_sm70_fp16_fused_hc(
     tp_size = config.parallel_config.tensor_parallel_size
     tp4 = tp_size == 4
     mtp_batch = _mtp_batch_runtime_contract(config)
-    matmul = torch.backends.cuda.matmul
-    fp32_partials = not matmul.allow_fp16_reduced_precision_reduction
     # The concurrent schedule does not depend on the TP size: the Qwen4
     # replicated packs need no TP transport. The TP4 shard packs, HC LL and the
     # Qwen3.8 chain are built as four shards and stay TP4-only below.
-    concurrent_batch = bool(
-        envs.VLLM_SM70_QWEN38_BATCH_FASTPATH
-        and _batch_runtime_contract(config)
-        # MTP uses the concurrent schedule when its partials are FP32.
-        and (not mtp_batch or (envs.VLLM_SM70_MTP_HC_BATCH and fp32_partials))
-    )
+    concurrent_batch = _concurrent_hc_batch_enabled(config, mtp_batch)
     qwen4_count = 0
     qwen4_batch = False
     qwen38_batch = False
@@ -1164,8 +1181,6 @@ def enable_qwen38_sm70_fp16_fused_hc(
         down = getattr(child, "input_mix_weight_down_block_inject", None)
         combined = getattr(child, "use_combine", True)
         if dim == _QWEN4_HC_DIM:
-            if not (fused_enabled or ll_enabled):
-                continue
             # HC LL shard packs replace the replicated packs (1Cat #1701).
             packed = ll_enabled or (concurrent_batch and _use_replicated_hc_batch())
             if combined and down is not None:

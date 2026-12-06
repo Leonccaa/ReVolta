@@ -26,7 +26,11 @@ chunk, so all of them run the same chunks on the same tier.
 
 from __future__ import annotations
 
+import faulthandler
 import functools
+import os
+import sys
+import threading
 import time
 from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING
@@ -343,6 +347,12 @@ class PrefillLane:
         self.runtime = LaneRuntime(
             self.scope, workspace_manager=self.workspace, name="prefill-lane"
         )
+        # The chunk in flight (start, job, first token, end, tier, main load),
+        # read by the hang watchdog started in finish_setup.
+        self._chunk_in_flight: tuple[float, int, int, int, int, int] | None = None
+        self._watchdog_stop = threading.Event()
+        self._watchdog: threading.Thread | None = None
+        self.hang_timeout_s = main.vllm_config.prefill_lane_config.hang_timeout_s
         self.runner: PrefillLaneRunner = self.runtime.call(PrefillLaneRunner, main)
         self.runtime.call(self.runner.reserve_buffers, self.full_chunk_limit)
         # The largest chunk, on the full-GPU stream.
@@ -513,6 +523,14 @@ class PrefillLane:
         if store is not None and store.replica_debug is not None:
             self._replica_hashes = {}
             self._replica_dropped = {}
+        if self.hang_timeout_s > 0:
+            self._watchdog = threading.Thread(
+                target=self._watch_hangs,
+                args=(self.hang_timeout_s,),
+                daemon=True,
+                name="prefill-lane-watchdog",
+            )
+            self._watchdog.start()
         logger.info(
             "Prefill lane ready: %s GiB kept and %s GiB activation peak after the "
             "KV cache; %s GiB beyond the profiled peak (of %d MiB set aside); %s "
@@ -576,10 +594,19 @@ class PrefillLane:
                     lo = chunks[i][0]
                     if debug is not None:
                         debug.begin_step()
+                    self._chunk_in_flight = (
+                        time.monotonic(),
+                        job.job_id,
+                        lo,
+                        chunks[j - 1][1],
+                        tier,
+                        self.main_load,
+                    )
                     try:
                         runner.run_chunk(new_req, lo, chunks[j - 1][1])
                     finally:
                         stream.synchronize()
+                        self._chunk_in_flight = None
                         if debug is not None:
                             hashes[lo, rank] = debug.finish_step()
                             if debug.dropped:
@@ -632,7 +659,31 @@ class PrefillLane:
             )
         return report
 
+    def _watch_hangs(self, timeout: float) -> None:
+        """Exit the worker with an error when a chunk outlives ``timeout``."""
+        while not self._watchdog_stop.wait(min(5.0, timeout / 4)):
+            chunk = self._chunk_in_flight
+            if chunk is None or time.monotonic() - chunk[0] < timeout:
+                continue
+            start, job_id, lo, hi, tier, main_load = chunk
+            logger.critical(
+                "Prefill lane hang: job %d chunk [%d, %d) on the %d-SM tier has "
+                "run %.0f s (hang_timeout_s %.0f; main-path load %d at its start). "
+                "Dumping every thread's stack and exiting this worker.",
+                job_id,
+                lo,
+                hi,
+                self.tiers[tier].sms,
+                time.monotonic() - start,
+                timeout,
+                main_load,
+            )
+            faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
+            sys.stderr.flush()
+            os._exit(70)
+
     def shutdown(self) -> None:
+        self._watchdog_stop.set()
         self.runtime.shutdown()
         view = self.runner.host_history
         if view is not None:

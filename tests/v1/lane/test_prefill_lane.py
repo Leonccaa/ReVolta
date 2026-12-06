@@ -373,6 +373,7 @@ def test_lane_reserve_covers_only_what_profiling_did_not(
     lane.estimated_need_mib = 512
     lane.activation_peak = 800 * MiB
     lane.main_headroom = 0
+    lane.hang_timeout_s = 0
     lane._post_kv_placeholder = torch.empty(1)
     lane.scope = SimpleNamespace(reserved_bytes=lambda: 0)
     lane.runtime = SimpleNamespace(call=lambda fn: (kept * MiB, peak * MiB))
@@ -412,6 +413,7 @@ def test_lane_precheck_counts_peak_and_main_headroom(
     lane.estimated_need_mib = 512
     lane.activation_peak = 800 * MiB
     lane.main_headroom = headroom_mib * MiB
+    lane.hang_timeout_s = 0
     lane._post_kv_placeholder = torch.empty(1)
     lane.scope = SimpleNamespace(reserved_bytes=lambda: 0)
     lane.runtime = SimpleNamespace(call=lambda fn: (100 * MiB, 800 * MiB))
@@ -419,6 +421,55 @@ def test_lane_precheck_counts_peak_and_main_headroom(
     lane.shutdown = lambda: shut.append(True)
     assert lane.finish_setup() is ready
     assert shut == ([] if ready else [True])
+
+
+class _Exited(Exception):
+    pass
+
+
+def _watchdog_lane(chunk):
+    import threading
+
+    lane = object.__new__(PrefillLane)
+    lane.tiers = [SimpleNamespace(sms=80), SimpleNamespace(sms=48)]
+    lane._chunk_in_flight = chunk
+    lane._watchdog_stop = threading.Event()
+    return lane
+
+
+def test_lane_watchdog_exits_on_a_hung_chunk(monkeypatch):
+    import time
+
+    from vllm.v1.lane import prefill
+
+    def exit_(code):
+        raise _Exited(code)
+
+    monkeypatch.setattr(prefill.os, "_exit", exit_)
+    monkeypatch.setattr(prefill.faulthandler, "dump_traceback", lambda **kw: None)
+    lane = _watchdog_lane((time.monotonic() - 10.0, 3, 0, 2048, 1, 2))
+    with pytest.raises(_Exited) as e:
+        lane._watch_hangs(0.04)
+    assert e.value.args == (70,)
+
+
+def test_lane_watchdog_leaves_running_chunks_alone(monkeypatch):
+    import threading
+    import time
+
+    from vllm.v1.lane import prefill
+
+    monkeypatch.setattr(prefill.os, "_exit", lambda code: pytest.fail("watchdog fired"))
+    lane = _watchdog_lane(None)
+    t = threading.Thread(target=lane._watch_hangs, args=(0.04,))
+    t.start()
+    time.sleep(0.05)
+    lane._chunk_in_flight = (time.monotonic(), 3, 0, 2048, 0, 0)
+    time.sleep(0.02)
+    lane._chunk_in_flight = None
+    lane._watchdog_stop.set()
+    t.join(1)
+    assert not t.is_alive()
 
 
 # -- start-up checks --------------------------------------------------------

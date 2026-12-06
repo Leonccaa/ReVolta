@@ -187,10 +187,15 @@ def test_nomtp_policy_does_not_overwrite_explicit_mtp_policy(
     assert backend.allow_fp16_accumulation == enabled
 
 
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
 @pytest.mark.parametrize("enabled", [False, True])
-def test_hc_loader_tags_only_when_admitted(config, monkeypatch, enabled):
+def test_hc_loader_tags_only_when_admitted(config, monkeypatch, enabled, tp):
+    # The Qwen3.8 batch chain carries four shard packs; other TP sizes keep
+    # dense HC.
+    config.parallel_config.tensor_parallel_size = tp
     monkeypatch.setenv("VLLM_SM70_QWEN38_FUSED_HC_FP16", "1")
     monkeypatch.setenv("VLLM_SM70_QWEN38_BATCH_FASTPATH", str(int(enabled)))
+    enabled = enabled and tp == 4
     monkeypatch.setenv("VLLM_SM70_QWEN4_EXP_ONLINE_QPN8", "0")
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
     monkeypatch.setattr(hc.current_platform, "is_device_capability", lambda _: True)
@@ -307,12 +312,18 @@ def test_replicated_hc_admission_and_fake(rows, dim, rank, replicated_hc_runtime
         ("mtp", True, 64),
     ],
 )
+@pytest.mark.parametrize("tp", [1, 2, 4, 8])
 def test_qwen4_replicated_hc_loader_and_dispatch(
-    config, monkeypatch, replicated_hc_runtime, method, opt_in, rows
+    config, monkeypatch, replicated_hc_runtime, method, opt_in, rows, tp
 ):
+    # The replicated packs need no TP transport, so every TP size admits them;
+    # without them HC stays dense.
     config.speculative_config = SimpleNamespace(method=method)
+    config.parallel_config.tensor_parallel_size = tp
     group = SimpleNamespace(
-        rank_in_group=1, world_size=4, device_communicator=SimpleNamespace(ca_comm=None)
+        rank_in_group=tp - 1,
+        world_size=tp,
+        device_communicator=SimpleNamespace(ca_comm=None),
     )
     monkeypatch.setattr(parallel_state, "_TP", group)
     monkeypatch.setattr(hc.current_platform, "is_device_capability", lambda _: True)
@@ -374,6 +385,105 @@ def test_qwen4_replicated_hc_loader_and_dispatch(
             if combined:
                 assert torch.all(injection == 2)
     assert len(calls) == 2 * int(opt_in)
+
+
+@pytest.mark.skipif(
+    not (
+        torch.cuda.is_available() and hc.current_platform.is_device_capability((7, 0))
+    ),
+    reason="CUDA SM70 required",
+)
+@torch.inference_mode()
+@pytest.mark.parametrize("rows", [1, 2, 5, 8, 10, 16, 20, 40])
+def test_qwen4_tp2_replicated_hc_matches_dense(config, monkeypatch, rows):
+    # TP2 per-rank HC weights equal TP4's (fully replicated), so one GPU runs
+    # the TP2 loader and dispatch; 5, 10, 20 and 40 are MTP4 verify batches.
+    # One row (MTP follow-up drafts) is not a batch: the combined HC and the
+    # final mixer take the single-row Triton kernels, as at TP4.
+    config.speculative_config = SimpleNamespace(method="mtp")
+    config.parallel_config.tensor_parallel_size = 2
+    group = SimpleNamespace(
+        rank_in_group=1,
+        world_size=2,
+        device_communicator=SimpleNamespace(ca_comm=None),
+    )
+    monkeypatch.setattr(parallel_state, "_TP", group)
+    monkeypatch.setattr(hc, "use_sm70_decode_graph_semantics", lambda: True)
+    ctx = SimpleNamespace(is_uniform_decode=True)
+    monkeypatch.setattr(hc, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(hc, "get_forward_context", lambda: ctx)
+    for name, value in (
+        ("VLLM_SM70_QWEN38_FUSED_HC_FP16", "1"),
+        ("VLLM_SM70_QWEN38_BATCH_FASTPATH", "1"),
+        ("VLLM_SM70_QWEN38_HC_PREFER_REPLICATED", "1"),
+        ("VLLM_SM70_MTP_HC_BATCH", "1"),
+        ("VLLM_SM70_QWEN4_EXP_ONLINE_QPN8", "0"),
+        ("VLLM_BATCH_INVARIANT", "0"),
+    ):
+        monkeypatch.setenv(name, value)
+    torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
+    torch.backends.cuda.matmul.allow_fp16_accumulation = False
+    workspace = WorkspaceManager(torch.device("cuda"))
+    monkeypatch.setattr(hc, "current_workspace_manager", lambda: workspace)
+    calls = []
+    native = ops.sm70_qwen38_hc_replicated
+
+    def spy(*args):
+        calls.append(args[0].shape[0])
+        native(*args)
+
+    monkeypatch.setattr(ops, "sm70_qwen38_hc_replicated", spy)
+    torch.manual_seed(20261205 + rows)
+    # The magnitudes of the single-row test, so a broken projection shows.
+    x = (torch.randn(rows, 8192, device="cuda") * 0.5).half()
+    config_hc = HyperConnectionConfig(
+        hidden_size=2048, hc_lowrank=256, params_dtype=torch.half
+    )
+    # At one row only the final mixer (no combine) changes route at TP2.
+    for combined in (False,) if rows == 1 else (True, False):
+        module = GatedResidual(config_hc, use_combine=combined).cuda()
+        down = (
+            module.input_mix_weight_down_block_inject
+            if combined
+            else module.input_mix_weight_down
+        )
+        up = module.input_mix_weight_up
+        down.weight.copy_(torch.randn_like(down.weight).mul_(0.02))
+        down.weight[260:] = 0
+        up.weight.copy_(torch.randn_like(up.weight).mul_(0.02))
+        hc.enable_qwen38_sm70_fp16_fused_hc(module, torch.float16, config)
+        for layer in (down, up):
+            assert layer._sm70_qwen38_hc_batch_concurrent
+            layer.quant_method.process_weights_after_loading(layer)
+        # Replicated packs, not the TP4 shard packs.
+        assert down._sm70_qwen38_hc_batch_packed.shape == (9, 512, 2, 32, 8)
+        assert up._sm70_qwen38_hc_batch_packed.shape == (256, 16, 2, 4, 8, 8)
+        before = len(calls)
+        actual = module._project(x)
+        assert calls[before:] == ([] if rows == 1 else [rows])
+        if rows == 1:
+            dense_lora = hc_silu(F.linear(x, down.weight), 4)
+            expected = (hc_gate_mix(x, F.linear(dense_lora, up.weight), 4), None)
+        elif combined:
+            expected = hc._qwen38_sm70_fp16_fused_hc(x, down.weight, up.weight)
+        else:
+            expected = (
+                hc._qwen38_sm70_fp16_fused_hc_no_combine(
+                    x, down.weight, up.weight, None, None
+                ),
+                None,
+            )
+        assert len(calls) == before + (0 if rows == 1 else 1)
+        for output, reference in zip(actual, expected):
+            if reference is None:
+                assert output is None
+                continue
+            torch.testing.assert_close(output, reference, rtol=0.003, atol=0.003)
+        if rows > 1:
+            # The comparison catches a broken up projection.
+            up._sm70_qwen38_hc_batch_packed.zero_()
+            broken = module._project(x)[0]
+            assert not torch.allclose(broken, expected[0], rtol=0.003, atol=0.003)
 
 
 def test_qwen4_hc_matches_dense(monkeypatch):

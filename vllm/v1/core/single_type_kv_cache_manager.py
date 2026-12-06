@@ -7,6 +7,7 @@ from collections.abc import Sequence
 
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.history_block_pool import HistoryBlockPool
 from vllm.v1.core.kv_cache_utils import (
     BlockHashList,
     BlockHashWithGroupId,
@@ -266,6 +267,8 @@ class SingleTypeKVCacheManager(ABC):
         request_id: str,
         num_local_computed_tokens: int,
         num_external_computed_tokens: int,
+        *,
+        later_main_pages: int = 0,
     ) -> None:
         """
         Allocate new blocks for external (KV-connector) computed tokens.
@@ -278,6 +281,7 @@ class SingleTypeKVCacheManager(ABC):
             request_id: The request ID.
             num_local_computed_tokens: The number of local computed tokens.
             num_external_computed_tokens: The number of external computed tokens.
+            later_main_pages: Admitted host MAIN pages allocated after the receive.
         """
         num_total_computed_tokens = (
             num_local_computed_tokens + num_external_computed_tokens
@@ -293,9 +297,13 @@ class SingleTypeKVCacheManager(ABC):
             return
 
         req_blocks = self.req_to_blocks[request_id]
-        allocated_blocks = self.block_pool.get_new_blocks(
-            cdiv(num_total_computed_tokens, self.block_size) - len(req_blocks)
-        )
+        num_blocks = cdiv(num_total_computed_tokens, self.block_size) - len(req_blocks)
+        if later_main_pages and isinstance(self.block_pool, HistoryBlockPool):
+            allocated_blocks = self.block_pool.get_new_blocks(
+                num_blocks, later_main_pages=later_main_pages
+            )
+        else:
+            allocated_blocks = self.block_pool.get_new_blocks(num_blocks)
         req_blocks.extend(allocated_blocks)
         if type(self.kv_cache_spec) in (
             FullAttentionSpec,
@@ -780,6 +788,8 @@ class CircularBufferManager(FullAttentionManager):
         request_id: str,
         num_local_computed_tokens: int,
         num_external_computed_tokens: int,
+        *,
+        later_main_pages: int = 0,
     ) -> None:
         # The ring is not a prefix and is never loaded; allocate_new_blocks
         # claims it.
@@ -1161,6 +1171,8 @@ class KpoolTailManager(FullAttentionManager):
         request_id: str,
         num_local_computed_tokens: int,
         num_external_computed_tokens: int,
+        *,
+        later_main_pages: int = 0,
     ) -> None:
         # The tail block is never loaded; allocate_new_blocks claims it.
         del request_id, num_local_computed_tokens, num_external_computed_tokens
@@ -1753,6 +1765,8 @@ class CrossAttentionManager(SingleTypeKVCacheManager):
         request_id: str,
         num_local_computed_tokens: int,
         num_external_computed_tokens: int,
+        *,
+        later_main_pages: int = 0,
     ) -> None:
         # Cross-attention does not use prefix caching / external KV loads.
         return

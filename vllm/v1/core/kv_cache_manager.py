@@ -667,6 +667,21 @@ class KVCacheManager:
             new_computed_block_list is not self.empty_kv_cache_blocks.blocks
             or num_external_computed_tokens > 0
         ):
+            later_main_pages = 0
+            pool = self.block_pool
+            if (
+                delay_cache_blocks
+                and num_lookahead_tokens > 0
+                and isinstance(pool, HistoryBlockPool)
+            ):
+                width = self.coordinator.single_type_managers[
+                    pool.host_group_id
+                ].block_size
+                # SSD writeback during the receive must leave room for the
+                # lookahead pages admitted in the same allocation.
+                later_main_pages = cdiv(num_tokens_need_slot, width) - cdiv(
+                    total_computed_tokens, width
+                )
             # Append the new computed blocks to the request blocks until now to
             # avoid the case where the new blocks cannot be allocated.
             self.coordinator.allocate_new_computed_blocks(
@@ -674,6 +689,7 @@ class KVCacheManager:
                 new_computed_blocks=new_computed_block_list,
                 num_local_computed_tokens=num_local_computed_tokens,
                 num_external_computed_tokens=num_external_computed_tokens,
+                later_main_pages=later_main_pages,
             )
 
         # All hit blocks are touched and every capacity check passed. Transfer

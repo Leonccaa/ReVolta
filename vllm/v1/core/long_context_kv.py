@@ -28,14 +28,10 @@ history pool and the hot-page pool.
 
 Main K/V placement (``LongContextKVConfig.main_kv_placement``):
 
-* ``host`` (default): every history block ID owns one host page per QSA layer
-  on each worker (``HostHistoryStore``), addressed by the same ID as the
-  block's index pages; a history block costs index pages plus the host
-  store's per-block GPU metadata, and the hot-page pool is real GPU memory.
-  Because pages are addressed directly, the history segment can never hold
-  more IDs than the host pool has pages: its usable blocks are capped at
-  ``host_history_blocks - 1`` (one page backs the null block), and ring
-  blocks take a page too.
+* ``host`` (default): MAIN K/V lives in the host store
+  (``HostHistoryStore``). A history block costs GPU index pages and per-block
+  metadata. The GPU budget determines the history ID count, and page-table
+  admission limits the MAIN page bindings. The hot-page pool uses GPU memory.
 * ``gpu``: the main K/V pages stay in the GPU history segment next to the
   index (the host-history integration split before the host store existed, kept as the
   same-plan
@@ -421,8 +417,7 @@ class LongContextCapacityPlan:
 
     @property
     def host_page_blocks(self) -> int:
-        """Usable history IDs the host pool backs with a page (host
-        placement: every ID, the null block included, owns one page)."""
+        """Planned MAIN page budget, excluding the null page."""
         return max(self.host_history_blocks - 1, 0)
 
     @property
@@ -1039,8 +1034,6 @@ def _shared_region_plan(
         lane_view=lane_view,
     )
     blocks = plan.gpu_history_budget_blocks
-    if geo.host_kv_replicas == 2:
-        blocks = min(blocks, plan.host_page_blocks)
     return replace(plan, gpu_history_blocks=blocks, hot_pool_groups=blocks * k)
 
 

@@ -95,7 +95,8 @@ def test_local_hc_fp32_arithmetic_and_disjoint_tp_packets(m):
 @torch.inference_mode()
 @pytest.mark.parametrize(
     "m,dim,rank",
-    [(20, 2560, 320)] + [(m, 2048, 256) for m in (4, 16, 17, 20, 24, 32, 48, 64)],
+    [(m, 2560, 320) for m in (17, 19, 20)]
+    + [(m, 2048, 256) for m in (4, 16, 17, 20, 24, 32, 48, 64)],
 )
 def test_replicated_hc_fp32_reference_and_changed_input_graph(m, dim, rank):
     width = 4 * dim

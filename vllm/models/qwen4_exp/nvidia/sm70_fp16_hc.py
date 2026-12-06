@@ -38,14 +38,14 @@ _QWEN4_HC_DIM = 2048
 _QWEN4_HC_RANK = 256
 _QWEN4_HC_WIDTH = _QWEN4_HC_DIM * _HC_COUNT
 _QWEN4_HC_DOWN_ROWS = _QWEN4_HC_RANK + 16
-# Batched HC (Qwen4 and the Flash-Next TP4 FP32 concurrent chain) takes up
-# to 64 uniform decode rows.
+# Row capacity of the batched HC kernels (csrc/custom_all_reduce.cu): the
+# Qwen4 replicated packs and the Flash-Next TP4 FP32 concurrent chain take up
+# to 64 rows, the Flash-Next replicated packs up to 20.
 _HC_BATCH_MAX_ROWS = 64
-# The Flash-Next chain pushes every row's output over the TP links. On four
-# PCIe V100s with MTP5 it was faster than the dense route at 32 and 48 rows
-# (8 and 12 requests: 367 against 359, 418 against 412 tokens per second) and
-# slower at 64 (16 requests: 458 against 472).
-_QWEN38_HC_BATCH_MAX_ROWS = 48
+_QWEN38_HC_REPLICATED_MAX_ROWS = 20
+# Largest batch the Flash-Next chain takes, from
+# KernelConfig.sm70_hc_chain_max_rows when the HC modules are prepared.
+_qwen38_chain_max_rows = 48
 _HC_GEOMETRIES = ((_HC_DIM, _HC_RANK), (_QWEN4_HC_DIM, _QWEN4_HC_RANK))
 _HC_RANK_BY_WIDTH = {dim * _HC_COUNT: rank for dim, rank in _HC_GEOMETRIES}
 _HC_PREFILL_DOWN_SHAPES = {
@@ -287,22 +287,25 @@ def restore_qwen4_hc_weight(source: torch.Tensor, rows: int) -> torch.Tensor:
     return down[:rows]
 
 
+def _batch_rows_ok(rows: int, max_rows: int) -> bool:
+    """Batch HC takes 2..max_rows rows, except an eager batch with prefill.
+
+    Prefill rows outside a CUDA graph keep the prefill projection, whose
+    fixed-order down result does not depend on the chunk size
+    (sm70_hc_down_fixed_order). _batch_has_prefill() is false while a graph is
+    captured, so the graphs of every admitted size take the batch kernels.
+    """
+    return 2 <= rows <= max_rows and not _batch_has_prefill()
+
+
 def _batch_runtime_ok(x, packed_down, packed_up, concurrent_batch=False) -> bool:
     if x.ndim != 2:
         return False
     reduced = torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
-    rows = x.shape[0]
     admitted = (
         envs.VLLM_SM70_QWEN38_BATCH_FASTPATH
         and not reduced
-        and (
-            2 <= rows <= 16
-            or (
-                17 <= rows <= _QWEN38_HC_BATCH_MAX_ROWS
-                and is_forward_context_available()
-                and get_forward_context().is_uniform_decode
-            )
-        )
+        and _batch_rows_ok(x.shape[0], _qwen38_chain_max_rows)
         if concurrent_batch
         else envs.VLLM_SM70_MTP_HC_BATCH and reduced and x.shape[0] in (5, 10)
     )
@@ -342,15 +345,11 @@ def _replicated_runtime_ok(x, down, up, concurrent_batch):
         and not torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
         and not torch.backends.cuda.matmul.allow_fp16_accumulation
         and x.is_cuda
-        and (
-            2 <= rows <= 16
-            or rows == 20
-            or (
-                width == _QWEN4_HC_DIM * _HC_COUNT
-                and 17 <= rows <= _HC_BATCH_MAX_ROWS
-                and is_forward_context_available()
-                and get_forward_context().is_uniform_decode
-            )
+        and _batch_rows_ok(
+            rows,
+            _HC_BATCH_MAX_ROWS
+            if width == _QWEN4_HC_DIM * _HC_COUNT
+            else _QWEN38_HC_REPLICATED_MAX_ROWS,
         )
         and rank is not None
         and x.dtype == torch.float16
@@ -648,9 +647,9 @@ def _fixed_order_down_ok(x: torch.Tensor, down_weight: torch.Tensor) -> bool:
 def _batch_has_prefill() -> bool:
     """Live MRv2 batch phase; false while a CUDA graph is being captured."""
     return (
-        not torch.cuda.is_current_stream_capturing()
-        and is_forward_context_available()
+        is_forward_context_available()
         and get_forward_context().additional_kwargs.get("qsa_has_prefill", False)
+        and not torch.cuda.is_current_stream_capturing()
     )
 
 
@@ -1137,6 +1136,8 @@ def enable_qwen38_sm70_fp16_fused_hc(
 
     enabled_count = 0
     config = vllm_config or get_current_vllm_config()
+    global _qwen38_chain_max_rows
+    _qwen38_chain_max_rows = config.kernel_config.sm70_hc_chain_max_rows
     tp_size = config.parallel_config.tensor_parallel_size
     tp4 = tp_size == 4
     mtp_batch = _mtp_batch_runtime_contract(config)
@@ -1228,7 +1229,7 @@ def enable_qwen38_sm70_fp16_fused_hc(
     if qwen4_batch:
         _qwen4_replicated_hc_workspace(_HC_BATCH_MAX_ROWS)
     if qwen38_batch:
-        _qwen38_batch_hc_workspace(_QWEN38_HC_BATCH_MAX_ROWS)
+        _qwen38_batch_hc_workspace(_qwen38_chain_max_rows)
 
     if enabled_count:
         logger.info_once(

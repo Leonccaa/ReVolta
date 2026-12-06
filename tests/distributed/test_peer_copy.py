@@ -1,0 +1,141 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""CPU tests for the peer-copy collectives (host transport)."""
+
+import multiprocessing
+
+import pytest
+import torch
+import torch.distributed as dist
+
+from vllm.distributed.device_communicators.peer_copy import (
+    PeerCopyCommunicator,
+    PeerCopyError,
+)
+from vllm.utils.network_utils import get_open_port
+
+mp = multiprocessing.get_context("spawn")
+pytestmark = pytest.mark.skip_global_cleanup
+
+
+def _payload(rank: int, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+    """What ``rank`` contributes; every rank can recompute every other's."""
+    generator = torch.Generator().manual_seed(1000 + rank)
+    if dtype.is_floating_point:
+        return torch.randn(shape, generator=generator).to(dtype)
+    return torch.randint(-1000, 1000, shape, generator=generator, dtype=dtype)
+
+
+def _run(worker, world_size: int, **kwargs) -> None:
+    port = get_open_port()
+    processes = [
+        mp.Process(target=_entry, args=(worker, rank, world_size, port, kwargs))
+        for rank in range(world_size)
+    ]
+    for process in processes:
+        process.start()
+    for process in processes:
+        process.join(120)
+    assert [process.exitcode for process in processes] == [0] * world_size
+
+
+def _entry(worker, rank: int, world_size: int, port: int, kwargs: dict) -> None:
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+    )
+    options = {"capacity_bytes": 1 << 20, "timeout_s": 30.0}
+    options.update(kwargs)
+    comm = PeerCopyCommunicator(dist.group.WORLD, unique_name="test", **options)
+    worker(comm)
+
+
+def _collectives_worker(comm: PeerCopyCommunicator) -> None:
+    world = comm.world_size
+    # Several rounds in a row exercise both staging slots.
+    for _ in range(3):
+        for dtype in (torch.float16, torch.float32, torch.int32):
+            # 7 elements leaves some ranks an uneven share; (3, 5) is the
+            # one-step path when one_step_bytes is large.
+            for shape in ((7,), (3, 5), (64, 33)):
+                inputs = [_payload(rank, shape, dtype) for rank in range(world)]
+                expected = inputs[0].clone()
+                for other in inputs[1:]:
+                    expected += other
+                got = comm.all_reduce(inputs[comm.rank].clone())
+                assert got.shape == expected.shape
+                assert torch.equal(got, expected)
+
+            for dim in (0, 1, -1):
+                inputs = [_payload(rank, (4, 6), dtype) for rank in range(world)]
+                got = comm.all_gather(inputs[comm.rank], dim=dim)
+                assert torch.equal(got, torch.cat(inputs, dim=dim))
+
+            part = 5
+            sends = [_payload(rank, (world * part,), dtype) for rank in range(world)]
+            recv = torch.empty_like(sends[comm.rank])
+            comm.all_to_all(recv, sends[comm.rank])
+            expected = torch.cat(
+                [send[comm.rank * part : (comm.rank + 1) * part] for send in sends]
+            )
+            assert torch.equal(recv, expected)
+
+    a = _payload(comm.rank, (9, 9), torch.float32)
+    b = _payload(comm.rank + 50, (9, 9), torch.float32)
+    expected = sum(
+        _payload(rank, (9, 9), torch.float32)
+        + _payload(rank + 50, (9, 9), torch.float32)
+        for rank in range(world)
+    )
+    assert torch.allclose(comm.all_reduce_sum2(a, b), expected)
+
+    with pytest.raises(NotImplementedError):
+        comm.broadcast(torch.zeros(1))
+    with pytest.raises(NotImplementedError):
+        comm.reduce_scatter(torch.zeros(world))
+    with pytest.raises(ValueError, match="exceeds the staging capacity"):
+        comm.all_gather(torch.zeros(comm.capacity + 1, dtype=torch.uint8))
+    # A rejected call must not disturb the round sequence.
+    got = comm.all_reduce(torch.ones(100000))
+    assert torch.equal(got, torch.full((100000,), float(world)))
+    comm.destroy()
+
+
+@pytest.mark.parametrize("world_size", [2, 4])
+@pytest.mark.parametrize("one_step_bytes", [0, 1 << 30])
+def test_collectives_match_direct_computation(world_size, one_step_bytes):
+    _run(_collectives_worker, world_size, one_step_bytes=one_step_bytes)
+
+
+def _timeout_worker(comm: PeerCopyCommunicator) -> None:
+    assert torch.equal(comm.all_reduce(torch.ones(4)), torch.full((4,), 2.0))
+    if comm.rank == 0:
+        # Rank 1 never joins this round.
+        with pytest.raises(PeerCopyError, match="timed out"):
+            comm.all_reduce(torch.ones(4))
+    else:
+        # Rank 0's timeout aborts the group for everyone.
+        comm.timeout_s = 30.0
+        with pytest.raises(PeerCopyError, match="aborted"):
+            comm._wait(lambda: False, "abort")
+    with pytest.raises(PeerCopyError, match="aborted"):
+        comm.all_reduce(torch.ones(4))
+
+
+def test_timeout_aborts_every_rank():
+    _run(_timeout_worker, 2, timeout_s=1.0)
+
+
+def _abort_worker(comm: PeerCopyCommunicator) -> None:
+    if comm.rank == 1:
+        comm.abort()
+        return
+    # Rank 1 aborts instead of joining; the long timeout must not be reached.
+    with pytest.raises(PeerCopyError, match="aborted"):
+        comm.all_gather(torch.ones(4))
+
+
+def test_abort_releases_waiting_peers():
+    _run(_abort_worker, 2, timeout_s=100.0)

@@ -459,7 +459,8 @@ def test_lane_watchdog_leaves_running_chunks_alone(monkeypatch):
 
     from vllm.v1.lane import prefill
 
-    monkeypatch.setattr(prefill.os, "_exit", lambda code: pytest.fail("watchdog fired"))
+    exits: list[int] = []
+    monkeypatch.setattr(prefill.os, "_exit", exits.append)
     lane = _watchdog_lane(None)
     t = threading.Thread(target=lane._watch_hangs, args=(0.04,))
     t.start()
@@ -470,6 +471,7 @@ def test_lane_watchdog_leaves_running_chunks_alone(monkeypatch):
     lane._watchdog_stop.set()
     t.join(1)
     assert not t.is_alive()
+    assert exits == []
 
 
 # -- start-up checks --------------------------------------------------------

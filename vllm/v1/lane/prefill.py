@@ -680,12 +680,13 @@ class PrefillLane:
                 main_load,
             )
             faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
-            sys.stderr.flush()
             os._exit(70)
 
     def shutdown(self) -> None:
-        self._watchdog_stop.set()
+        # The watchdog keeps watching while the lane drains: a chunk hung
+        # here would otherwise block the join below with nothing to report it.
         self.runtime.shutdown()
+        self._watchdog_stop.set()
         view = self.runner.host_history
         if view is not None:
             view.replica_debug = None

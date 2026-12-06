@@ -305,6 +305,14 @@ class MultiprocExecutor(Executor):
                 return
             _self.is_failed = True
             proc_name = next(h.proc.name for h in workers if h.proc.sentinel == died[0])
+            # Wake an RPC waiting on the workers' responses before reaping:
+            # a peer stuck in a collective may need a kill, and if the reap
+            # fails the queues are never shut down, so the wait would run to
+            # the RPC timeout.
+            for h in workers:
+                if h.worker_response_mq is not None:
+                    h.worker_response_mq.shutdown()
+                    h.worker_response_mq = None
             try:
                 _self.shutdown()
             finally:

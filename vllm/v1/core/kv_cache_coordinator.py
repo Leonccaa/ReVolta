@@ -100,7 +100,12 @@ class KVCacheCoordinator(ABC):
                         group.layer_names
                     )
                 )
-                pool.configure_host(layout.num_pages, layout.num_workers, group_id)
+                pool.configure_host(
+                    layout.num_pages,
+                    layout.num_workers,
+                    group_id,
+                    half_rows=layout.replicas == 2,
+                )
                 plan = kv_cache_config.long_context_plan
                 if plan is not None and plan.hot_slots_per_block:
                     pool.configure_elastic(
@@ -388,6 +393,8 @@ class KVCacheCoordinator(ABC):
         new_computed_blocks: tuple[Sequence[KVCacheBlock], ...],
         num_local_computed_tokens: int,
         num_external_computed_tokens: int,
+        *,
+        later_main_pages: int = 0,
     ) -> None:
         """
         Add the new computed blocks to the request. Optionally allocate new
@@ -399,6 +406,7 @@ class KVCacheCoordinator(ABC):
                 prefix cache.
             num_local_computed_tokens: The number of local computed tokens.
             num_external_computed_tokens: The number of external computed tokens.
+            later_main_pages: Admitted host MAIN pages allocated after the receive.
         """
         # A running request is already tracked in num_cached_block and won't
         # have new prefix-cache hits, so this is a no-op for it.
@@ -432,6 +440,7 @@ class KVCacheCoordinator(ABC):
                     request_id,
                     num_local_computed_tokens,
                     num_external_computed_tokens,
+                    later_main_pages=later_main_pages,
                 )
         if ledger is not None:
             ledger.enter_group(None)

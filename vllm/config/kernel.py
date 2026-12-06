@@ -454,6 +454,13 @@ class LongContextKVConfig:
     hot-page pool. ``gpu``: in the GPU history segment next to the
     compressed index (the same-plan reference arm); the host and hot pools
     then only budget admission."""
+    host_kv_dedup_replicas: bool = False
+    """Share target MAIN host layers between same-head DCP1 replicas.
+    Both ranks must write bitwise-identical target bytes. A four-rank
+    Flash-Next run on 2026-12-05 observed this for the target layers. MTP data
+    stays rank-private. Do not enable in production before four-rank
+    acceptance of this layout. Qwen4 on NVLink (HC peer prefill) is
+    unverified and should stay disabled until validated."""
     draft_main_placement: Literal["gpu", "host"] = "host"
     """Where an MTP draft's main K/V lives when it has the target's sharded
     geometry (``qsa_dcp_index_shard`` with DCP). ``host`` (default): one more
@@ -1012,6 +1019,10 @@ class KernelConfig:
                     and not (
                         item[0] == "host_store_gib"
                         and self.long_context_kv.host_store_gib is None
+                    )
+                    and not (
+                        item[0] == "host_kv_dedup_replicas"
+                        and not self.long_context_kv.host_kv_dedup_replicas
                     )
                 ),
             )

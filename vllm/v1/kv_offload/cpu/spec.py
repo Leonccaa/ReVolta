@@ -281,7 +281,7 @@ class CPUOffloadingSpec(OffloadingSpec):
                 ):
                     raise ValueError("Conflicting write_delay_s for unified host SSD")
             self.num_blocks = layout.num_pages
-            self.unified_frame_bytes = layout.worker_bytes * layout.num_workers
+            self.unified_frame_bytes = layout.row_bytes
 
     def _get_unified_manager(self) -> OffloadingManager:
         if self._manager is None:

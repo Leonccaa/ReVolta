@@ -52,6 +52,9 @@ logger = init_logger(__name__)
 # Bump whenever the persisted row format changes. Old files then never hit
 # (no cross-version migration, Leon 2026-11-07).
 HOST_PAGE_ABI = "host-page-v2.2:row=workers*[main_kv|logical_index]:key=sha256"
+HOST_HALF_ROW_ABI = (
+    "host-page-v2.3:half-row=kv_heads*[main_kv|logical_index]:key=sha256"
+)
 # The engine-core process is SIGKILLed --shutdown-timeout after SIGTERM.
 # Every shutdown step must finish this long before that point.
 SHUTDOWN_MARGIN_S = 5.0
@@ -147,6 +150,7 @@ class _Job:
     handle: PageHandle
     tier_key: OffloadKey
     loading: bool
+    page_bytes: int
     submitted: bool = False
     flush: bool = False
 
@@ -178,6 +182,7 @@ class HostPageSsd:
         self.options = options
         self.clock = clock
         self.page_bytes = view.nbytes // view.shape[0]
+        self.component_page_bytes = self.page_bytes * table.page_slots(PageKind.STATE)
         self._window = options["write_threads"]
         self._max_pending = options["max_pending_blocks"]
         self._jobs: dict[int, _Job] = {}
@@ -187,6 +192,9 @@ class HostPageSsd:
         self._deferred: OrderedDict[PageHandle, None] = OrderedDict()
         self._inflight_stores = 0
         self._inflight_loads = 0
+        self._inflight_write_bytes = 0
+        self._inflight_read_bytes = 0
+        self._pending_write_bytes = 0
         self._next_job = 0
         self._next_lease = 0
         self._salts: dict[int, bytes] = {}
@@ -207,7 +215,7 @@ class HostPageSsd:
             {
                 **(getattr(spec, "persistent_layout", None) or {}),
                 "host_kv_v2": {
-                    "abi": HOST_PAGE_ABI,
+                    "abi": HOST_HALF_ROW_ABI if table.half_rows else HOST_PAGE_ABI,
                     "layout": layout_dict,
                     "page_bytes": self.page_bytes,
                     "io": "buffered-host-page-v2",
@@ -266,7 +274,7 @@ class HostPageSsd:
         """unified host budgeting versioned component namespace; MAIN serialization
         stays unchanged.
 
-        One controller, queue, IO limit, row export and root budget. The two
+        One controller, queue, IO limit, backing buffer and root budget. The two
         file mappers isolate the new component ABI from legacy MAIN files.
         unit SSD transactions will replace the shared cache's file-level eviction
         authority.
@@ -276,6 +284,12 @@ class HostPageSsd:
         options = self.options
         if self.enabled:
             self._tier._cache.external_eviction = True
+        view = self._tier._primary_kv_view
+        if self.table.half_rows:
+            view = view.cast("B").cast(
+                "B",
+                shape=[len(view) // 2, self.component_page_bytes],
+            )
         spec = _HostSpec(
             self._spec.vllm_config,
             self._spec.kv_cache_config,
@@ -287,7 +301,7 @@ class HostPageSsd:
         self._component_tier = _HostTier(
             self._limiter,
             offloading_spec=spec,
-            primary_kv_view=self._tier._primary_kv_view,
+            primary_kv_view=view,
             tier_type="revolta_fs",
             root_dir=options["root_dir"],
             max_size_bytes=options["max_size_bytes"],
@@ -319,6 +333,12 @@ class HostPageSsd:
         ):
             return self._component_tier
         return self._tier
+
+    def bytes_for_kind(self, kind: PageKind) -> int:
+        return self.page_bytes if kind == PageKind.MAIN else self.component_page_bytes
+
+    def bytes_for_key(self, key: OffloadKey) -> int:
+        return self.bytes_for_kind(self.table.kind_for_key(key))
 
     def _poll_losses(self) -> None:
         while True:
@@ -430,7 +450,13 @@ class HostPageSsd:
     def _new_job(self, page: HostPage, loading: bool, front: bool = False) -> _Job:
         assert page.key is not None
         self._next_job -= 1
-        job = _Job(self._next_job, page.handle, self._tier_key(page.key), loading)
+        job = _Job(
+            self._next_job,
+            page.handle,
+            self._tier_key(page.key),
+            loading,
+            self.bytes_for_kind(page.kind),
+        )
         if self._report is not None and not loading:
             job.flush = True
             self._report.candidates += 1
@@ -439,20 +465,24 @@ class HostPageSsd:
         self._page_jobs[page.handle.page_id] = job.job_id
         if loading:
             self._submit_to_tier(job)
-        elif front:
-            self._submit.appendleft(job.job_id)
         else:
-            self._submit.append(job.job_id)
+            self._pending_write_bytes += job.page_bytes
+            if front:
+                self._submit.appendleft(job.job_id)
+            else:
+                self._submit.append(job.job_id)
         return job
 
     def _submit_to_tier(self, job: _Job) -> None:
         if self.unit_store is not None and not self.unit_store.prepare_job(job):
             self._finish(job, False)
             return
+        # Component IDs are even half-row IDs. Their tier indexes full rows.
+        block_id = job.handle.page_id // (job.page_bytes // self.page_bytes)
         meta = JobMetadata(
             job_id=job.job_id,
             keys=[job.tier_key],
-            block_ids=np.array([job.handle.page_id], dtype=np.int64),
+            block_ids=np.array([block_id], dtype=np.int64),
             is_promotion=job.loading,
             req_context=self._ctx,
         )
@@ -462,9 +492,11 @@ class HostPageSsd:
             if job.loading:
                 self._tier_for_key(key).submit_load(meta)
                 self._inflight_loads += 1
+                self._inflight_read_bytes += job.page_bytes
             else:
                 self._tier_for_key(key).submit_store(meta)
                 self._inflight_stores += 1
+                self._inflight_write_bytes += job.page_bytes
         except Exception:
             logger.exception("Host KV SSD job %d submission failed", job.job_id)
             self.stats_counter["submit_failures"] += 1
@@ -473,26 +505,34 @@ class HostPageSsd:
         job.submitted = True
 
     def _pump(self) -> None:
-        limit = self._window
-        if self.unit_store is not None:
-            limit = min(limit, self.unit_store.credit.q_eff // self.page_bytes)
-            if limit == 0:
-                while self._submit:
-                    self._finish(self._jobs[self._submit.popleft()], False)
-                return
-        while self._submit and self._inflight_stores < limit:
-            job = self._jobs[self._submit.popleft()]
+        budget = None if self.unit_store is None else self.unit_store.credit.q_eff
+        while self._submit:
+            job = self._jobs[self._submit[0]]
+            if budget is not None and job.page_bytes > budget:
+                self._submit.popleft()
+                self._finish(job, False)
+                continue
+            if self._inflight_stores >= self._window or (
+                budget is not None
+                and self._inflight_write_bytes + job.page_bytes > budget
+            ):
+                break
+            self._submit.popleft()
             self._submit_to_tier(job)
 
     def _finish(self, job: _Job, success: bool) -> None:
         self._jobs.pop(job.job_id, None)
         if self._page_jobs.get(job.handle.page_id) == job.job_id:
             del self._page_jobs[job.handle.page_id]
+        if not job.loading:
+            self._pending_write_bytes -= job.page_bytes
         if job.submitted:
             if job.loading:
                 self._inflight_loads -= 1
+                self._inflight_read_bytes -= job.page_bytes
             else:
                 self._inflight_stores -= 1
+                self._inflight_write_bytes -= job.page_bytes
         file_present = success
         if success and self._component_tier is not None:
             page = self._page(job.handle)
@@ -531,7 +571,7 @@ class HostPageSsd:
             if ok:
                 # Ordinary and unit prefetches retire through this same point.
                 self.stats_counter["verified_load_pages"] += 1
-                self.stats_counter["verified_load_bytes"] += self.page_bytes
+                self.stats_counter["verified_load_bytes"] += job.page_bytes
             for req_id in self._waiters.pop(job.handle, set()):
                 round_ = self._rounds.get(req_id)
                 if round_ is None or job.handle not in round_.loading:
@@ -547,7 +587,7 @@ class HostPageSsd:
             # Charge completed stores only (delayed_written and the shared
             # 24 h volume). A store of a page invalidated meanwhile still
             # wrote its file: charged, not recorded as persisted.
-            self._queue.account([job.tier_key])
+            self._queue.account([job.tier_key], nbytes=job.page_bytes)
             if file_present and self.table.mark_persisted(job.handle):
                 self.stats_counter["pages_written"] += 1
             else:
@@ -621,7 +661,7 @@ class HostPageSsd:
             self.stats_counter["writeback_queue_full"] += 1
             return False
         # The page is reclaimable now; the write makes it non-reclaimable.
-        if headroom_before < 1:
+        if headroom_before < self.table.page_slots(page.kind):
             self.stats_counter["writeback_no_headroom"] += 1
             return False
         self._new_job(page, False, front=True)
@@ -710,7 +750,7 @@ class HostPageSsd:
                     for unit in variants:
                         self.unit_store.start_write(unit)
                     continue
-            cost = int(self.table.reclaimable(page))
+            cost = self.table.reclaimable_slots(page)
             if headroom is None:
                 headroom = self.table.net_headroom()
             if headroom < cost:
@@ -801,7 +841,8 @@ class HostPageSsd:
                 break
             if headroom is None:
                 headroom = self.table.net_headroom()
-            if headroom < 1 and self.table.reservation_ledger is None:
+            slots = self.table.page_slots(self.table.kind_for_key(key))
+            if headroom < slots and self.table.reservation_ledger is None:
                 self.stats_counter["prefetch_no_headroom"] += 1
                 break
             ledger = self.table.reservation_ledger
@@ -815,7 +856,7 @@ class HostPageSsd:
                 handle = temporary[0] if temporary else None
             if handle is None:
                 break
-            headroom -= 1
+            headroom -= slots
             self._new_job(self.table.get(handle), loading=True)
             if temporary is not None:
                 assert ledger is not None

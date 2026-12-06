@@ -47,6 +47,7 @@ class SharedOffloadRegion:
         cpu_page_size: int,
         *,
         scheduler_only_unlink: bool = False,
+        replicas: int = 1,
     ) -> None:
         self.page_size = mmap.PAGESIZE
 
@@ -57,14 +58,16 @@ class SharedOffloadRegion:
         self.rank = rank
         self._scheduler_unlink = rank is None
         self._scheduler_only_unlink = scheduler_only_unlink
+        self.replicas = replicas
         # interleaved-layout stride: one row = all workers' data for one block
         self.worker_bytes = cpu_page_size
-        self._row_stride = cpu_page_size * num_workers
+        self._row_stride = cpu_page_size * num_workers // replicas
         if rank is not None:
             # byte offset to this worker's first slot within each block row
-            self._worker_offset = rank * cpu_page_size
+            slot = rank // replicas
+            self._worker_offset = slot * cpu_page_size
             # exclusive upper bound for this worker's area within each row
-            self._worker_area_end = (rank + 1) * cpu_page_size
+            self._worker_area_end = (slot + 1) * cpu_page_size
         self.fd: int | None = None
         self.mmap_obj: mmap.mmap | None = None
         self._base: torch.Tensor | None = None
@@ -115,11 +118,12 @@ class SharedOffloadRegion:
         # MADV_POPULATE_WRITE was added in Linux 5.14 (value 23).
         _MADV_POPULATE_WRITE = getattr(mmap, "MADV_POPULATE_WRITE", 23)
         if rank is not None:
-            # Populate only this worker's pages (one slot per block row).
+            # Populate this worker's component slot in every full row. Taken
+            # over all ranks, these slots also populate all MAIN half rows.
             worker_offset = rank * cpu_page_size
             _t0 = time.perf_counter()
             page_size = self.page_size
-            for block in range(num_blocks):
+            for block in range(0, num_blocks, self.replicas):
                 raw_offset = block * self._row_stride + worker_offset
                 aligned_offset = (raw_offset // page_size) * page_size
                 end = raw_offset + cpu_page_size
@@ -186,18 +190,17 @@ class SharedOffloadRegion:
         """Overlapping kind view at an explicit offset in this rank's frame.
 
         Does not advance the MAIN/index view cursor and owns no registration.
-        Every component ID indexes the same physical row on every rank.
+        Component IDs are aligned to full rows. With half-row MAIN addresses,
+        only even indices are used and the last half row belongs to its pair.
         """
         if self.rank is None or self._base is None:
             raise ValueError("Kind views require a worker mapping")
-        # _worker_area_end is fixed even after create_next_view advanced the
-        # cursor. Derive the frame width from rank, not that cursor.
         worker_bytes = self.worker_bytes
         if offset < 0 or length <= 0 or offset + length > worker_bytes:
             raise ValueError("Kind view exceeds its unified frame")
         view = torch.as_strided(
             self._base,
-            size=(self.num_blocks, length),
+            size=(self.num_blocks - self.replicas + 1, length),
             stride=(self._row_stride, 1),
             storage_offset=self.rank * worker_bytes + offset,
         )

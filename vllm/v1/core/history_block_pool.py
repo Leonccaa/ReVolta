@@ -107,8 +107,15 @@ class HistoryBlockPool(BlockPool):
     (value, allocation, floor or host reclaim), as the offload key of its
     bound host page (the key a later NEW_LOAD restores), else its GPU hash."""
 
-    def configure_host(self, num_pages: int, num_workers: int, group_id: int) -> None:
-        self.host_pages = HostPageTable(num_pages, num_workers)
+    def configure_host(
+        self,
+        num_pages: int,
+        num_workers: int,
+        group_id: int,
+        *,
+        half_rows: bool = False,
+    ) -> None:
+        self.host_pages = HostPageTable(num_pages, num_workers, half_rows=half_rows)
         self.host_group_id = group_id
         self.hgen = [0] * self.num_gpu_blocks
         self.bindings: dict[int, PageHandle] = {}
@@ -482,7 +489,9 @@ class HistoryBlockPool(BlockPool):
             self.host_pages.unbind(handle, hid, hgen, self.last_use.pop((hid, hgen), 0))
             self.binding_updates[hid] = -1
 
-    def get_new_blocks(self, num_blocks: int) -> list[KVCacheBlock]:
+    def get_new_blocks(
+        self, num_blocks: int, *, later_main_pages: int = 0
+    ) -> list[KVCacheBlock]:
         if self.elastic:
             blocks = self._pop_elastic(num_blocks)
             for block in blocks:
@@ -501,10 +510,11 @@ class HistoryBlockPool(BlockPool):
             self.unbind(hid)
             self.hgen[hid] += 1
             if scope is not None and HOST in scope:
-                # host SSD persistence: a pre-eviction SSD write may only take pages
-                # beyond the
-                # rest of this admitted batch.
-                handle = self._reserve_page(pending=len(blocks) - index)
+                # Pre-eviction SSD writes can use only pages beyond this
+                # allocation's remaining demand, including the later batch.
+                handle = self._reserve_page(
+                    pending=len(blocks) - index + later_main_pages
+                )
                 assert handle is not None, "Host admission did not reserve enough pages"
                 self.host_pages.bind(handle, hid, self.hgen[hid], self.step)
                 self.bindings[hid] = handle

@@ -17,6 +17,7 @@ from typing import Any
 
 import torch
 
+from vllm import envs
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
 from vllm.v1.kv_cache_interface import (
@@ -211,6 +212,18 @@ def build_host_history_store(
         raise ValueError(
             "Host history fixed allocation accounting differs from its shape"
         )
+    if (
+        envs.VLLM_SM70_HOST_KV_COMPARE_REPLICAS
+        and not mla
+        and parallel.decode_context_parallel_size == 1
+        and parallel.tensor_parallel_size
+        == 2 * vllm_config.model_config.get_total_num_kv_heads()
+    ):
+        from .replica_debug import ReplicaWriteDebug
+
+        speculative = vllm_config.speculative_config
+        draft_steps = (speculative.num_speculative_tokens or 0) if speculative else 0
+        store.replica_debug = ReplicaWriteDebug(shape, names, device, draft_steps)
     for name, layer in zip(names, layers):
         layer.host_history = store.layer(name)
     logger.info(
@@ -222,7 +235,7 @@ def build_host_history_store(
         shape.num_blocks,
         shape.num_layers,
         layout.num_pages * layout.worker_bytes / (1 << 30),
-        layout.num_pages * layout.worker_bytes * layout.num_workers / (1 << 30),
+        layout.num_pages * layout.row_bytes / (1 << 30),
         shape.hot_slots,
         shape.rows_per_pass,
         shape.prefill_gather,

@@ -811,7 +811,8 @@ fptr_t init_custom_ar(const std::vector<int64_t>& fake_ipc_ptrs,
                       torch::Tensor& rank_data, int64_t rank,
                       const std::string& interconnect_mode);
 void all_reduce(fptr_t _fa, torch::Tensor& inp, torch::Tensor& out,
-                fptr_t reg_buffer, int64_t reg_buffer_sz_bytes);
+                fptr_t reg_buffer, int64_t reg_buffer_sz_bytes,
+                int64_t tp4_push_min_blocks);
 void sm70_tp2_all_reduce_gemma_rms_norm(
     fptr_t _fa, torch::Tensor& inp, torch::Tensor& residual,
     torch::Tensor& weight, torch::Tensor& normalized_out,
@@ -828,7 +829,7 @@ void sm70_tp4_reduce_scatter_gemma_rms_norm_all_gather(
     torch::Tensor& residual_out, fptr_t reg_input_buffer,
     fptr_t reg_output_buffer, int64_t reg_buffer_sz_bytes, double epsilon);
 void all_reduce_sum2(fptr_t _fa, torch::Tensor& inp_a, torch::Tensor& inp_b,
-                     torch::Tensor& out);
+                     torch::Tensor& out, int64_t tp4_push_min_blocks);
 void sm70_push_allreduce_hc_combine_norm(
     fptr_t _fa, torch::Tensor& inp_a, const std::optional<torch::Tensor>& inp_b,
     torch::Tensor& residual, torch::Tensor& injection, torch::Tensor& weight,

@@ -68,7 +68,6 @@ fptr_t init_custom_ar(const std::vector<fptr_t>& fake_ipc_ptrs,
   auto* fa = new vllm::CustomAllreduce(
       ipc_ptrs, rank_data.data_ptr(), rank_data.numel(), rank, world_size,
       pcie_switch || interconnect_mode == "nvlink");
-  fa->sm70_pcie_switch_ = pcie_switch;
   return reinterpret_cast<fptr_t>(fa);
 }
 
@@ -497,7 +496,8 @@ __global__ void __launch_bounds__(512, 1)
  * copied into _reg_buffer.
  */
 void all_reduce(fptr_t _fa, torch::Tensor& inp, torch::Tensor& out,
-                fptr_t _reg_buffer, int64_t reg_buffer_sz_bytes) {
+                fptr_t _reg_buffer, int64_t reg_buffer_sz_bytes,
+                int64_t tp4_push_min_blocks) {
   auto fa = reinterpret_cast<vllm::CustomAllreduce*>(_fa);
   const at::cuda::OptionalCUDAGuard device_guard(device_of(inp));
   auto stream = c10::cuda::getCurrentCUDAStream().stream();
@@ -525,7 +525,8 @@ void all_reduce(fptr_t _fa, torch::Tensor& inp, torch::Tensor& out,
     }
     case at::ScalarType::Half: {
       fa->allreduce<half>(stream, reinterpret_cast<half*>(reg_buffer),
-                          reinterpret_cast<half*>(out.data_ptr()), out.numel());
+                          reinterpret_cast<half*>(out.data_ptr()), out.numel(),
+                          tp4_push_min_blocks);
       break;
     }
 #if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
@@ -758,7 +759,7 @@ void sm70_tp4_reduce_scatter_gemma_rms_norm_all_gather(
 }
 
 void all_reduce_sum2(fptr_t _fa, torch::Tensor& inp_a, torch::Tensor& inp_b,
-                     torch::Tensor& out) {
+                     torch::Tensor& out, int64_t tp4_push_min_blocks) {
   auto fa = reinterpret_cast<vllm::CustomAllreduce*>(_fa);
   const at::cuda::OptionalCUDAGuard device_guard(device_of(inp_a));
   auto stream = c10::cuda::getCurrentCUDAStream().stream();
@@ -794,10 +795,11 @@ void all_reduce_sum2(fptr_t _fa, torch::Tensor& inp_a, torch::Tensor& inp_b,
       break;
     }
     case at::ScalarType::Half: {
-      fa->allreduce_sum2<half>(
-          stream, reinterpret_cast<half*>(inp_a.data_ptr()),
-          reinterpret_cast<half*>(inp_b.data_ptr()),
-          reinterpret_cast<half*>(out.data_ptr()), out.numel());
+      fa->allreduce_sum2<half>(stream,
+                               reinterpret_cast<half*>(inp_a.data_ptr()),
+                               reinterpret_cast<half*>(inp_b.data_ptr()),
+                               reinterpret_cast<half*>(out.data_ptr()),
+                               out.numel(), tp4_push_min_blocks);
       break;
     }
 #if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
@@ -1752,7 +1754,7 @@ void sm70_tp4_push_m64_out(torch::Tensor out, torch::Tensor input,
                   out.is_contiguous() && out.sizes() == input.sizes(),
               "Expected same-device contiguous CUDA FP16 input and output");
   const auto bytes = input.nbytes();
-  TORCH_CHECK(bytes > kSm70Tp4PushAllreduceM32Bytes &&
+  TORCH_CHECK(bytes > kSm70Tp4PushAllreduceMaxBytes &&
                   bytes <= kSm70Tp4PushAllreduceM64Bytes &&
                   bytes % (kSm70GemmaRmsNormHiddenSize * sizeof(half)) == 0,
               "Expected a payload of 33..64 rows of 5120 FP16 elements");

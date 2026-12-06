@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
+import os
 from collections.abc import Callable
-from dataclasses import asdict, fields
+from dataclasses import asdict, dataclass, fields
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import Field, ModelWrapValidatorHandler, field_validator, model_validator
 from pydantic_core import ArgsKwargs
 
+from vllm import envs
 from vllm.config.utils import config, get_hash_factors, hash_factors
 from vllm.logger import init_logger
 
@@ -15,6 +17,68 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 logger = init_logger(__name__)
+
+
+def sm70_pcie_custom_ar_limits() -> tuple[int, bool]:
+    """Legacy outer limit for PCIe custom AR, also used by TP2."""
+    return (
+        envs.VLLM_SM70_PCIE_SWITCH_CAR_MAX_BYTES,
+        envs.VLLM_SM70_PCIE_SWITCH_CAR_GRAPH_ONLY,
+    )
+
+
+@dataclass(frozen=True)
+class Sm70Tp4PushPolicy:
+    """Per-group configuration after the TP4 interconnect is confirmed."""
+
+    max_bytes: int
+    sum2_max_bytes: int
+    hidden_size: int | None
+    small_messages: bool
+    concurrency: bool
+    sum2_m1: bool
+    mtp5: bool
+    batch: bool
+    batch_fastpath: bool
+    batch_blocks: int
+
+    @classmethod
+    def resolve(
+        cls,
+        kernel: "KernelConfig | None",
+        interconnect: str,
+        hidden_size: int | None,
+    ) -> "Sm70Tp4PushPolicy":
+        from vllm.revolta_profile import sm70_tp4_push_defaults
+
+        max_bytes, sum2_max_bytes = sm70_tp4_push_defaults(interconnect)
+        if kernel is not None:
+            if kernel.sm70_tp4_push_max_bytes is not None:
+                max_bytes = kernel.sm70_tp4_push_max_bytes
+            if kernel.sm70_tp4_push_sum2_max_bytes is not None:
+                sum2_max_bytes = kernel.sm70_tp4_push_sum2_max_bytes
+        if (
+            interconnect == "pex_p2p"
+            and "VLLM_SM70_PCIE_SWITCH_CAR_MAX_BYTES" in os.environ
+        ):
+            max_bytes, _ = sm70_pcie_custom_ar_limits()
+            sum2_max_bytes = max_bytes
+        blocks = envs.VLLM_SM70_TP4_PUSH_ALLREDUCE_QWEN38_BATCH_BLOCKS
+        return cls(
+            max_bytes=max_bytes,
+            sum2_max_bytes=sum2_max_bytes,
+            hidden_size=hidden_size,
+            small_messages=envs.VLLM_SM70_TP4_PUSH_ALLREDUCE_SMALL_MESSAGES,
+            concurrency=interconnect == "pex_p2p"
+            or envs.VLLM_SM70_TP4_PUSH_ALLREDUCE_CONCURRENCY,
+            sum2_m1=os.getenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_SUM2_M1", "1") == "1",
+            mtp5=os.getenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_MTP5", "1") == "1",
+            batch=os.getenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_QWEN38_BATCH", "1") == "1",
+            # This path historically requires the raw opt-in, even though
+            # the Python model fastpath has a separate enabled default.
+            batch_fastpath=os.getenv("VLLM_SM70_QWEN38_BATCH_FASTPATH") == "1",
+            batch_blocks=int(blocks) if blocks else 0,
+        )
 
 
 @config
@@ -538,6 +602,15 @@ class TopologyAllReduceConfig:
 class KernelConfig:
     """Configuration for kernel selection and warmup behavior."""
 
+    sm70_tp4_push_max_bytes: int | None = Field(default=None, ge=0)
+    """SM70 TP4 ordinary push cap. Unset uses the confirmed topology's
+    ReVolta profile. Zero allows the entire IPC slot. On PCIe an explicit
+    VLLM_SM70_PCIE_SWITCH_CAR_MAX_BYTES overrides both push caps."""
+
+    sm70_tp4_push_sum2_max_bytes: int | None = Field(default=None, ge=0)
+    """SM70 TP4 fused sum2 push cap. Unset uses the confirmed topology's
+    ReVolta profile. Zero allows the entire IPC slot."""
+
     topology_all_reduce: TopologyAllReduceConfig = Field(
         default_factory=TopologyAllReduceConfig
     )
@@ -910,6 +983,9 @@ class KernelConfig:
             "_profile_applied",
             "topology_all_reduce",  # Include enabled math policy below, not cache path.
             "enable_flashinfer_autotune",
+            # These caps select the collective at CUDA graph capture time.
+            "sm70_tp4_push_max_bytes",
+            "sm70_tp4_push_sum2_max_bytes",
             "ir_op_priority",  # handled separately below
             "linear_kernel_selections",
             "moe_kernel_selections",

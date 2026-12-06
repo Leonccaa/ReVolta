@@ -36,6 +36,17 @@ CUSTOM_AR_DEFAULTS = {"VLLM_SM70_CAR_VMM_SAFE": "1"}
 # environment inventory or use environment provenance to resolve them.
 KERNEL_DEFAULTS = {"ple_disk_cascade": False}
 
+
+def sm70_tp4_push_defaults(interconnect: str) -> tuple[int, int]:
+    """Return the ordinary and sum2 caps for an admitted SM70 TP4 group."""
+    if interconnect == "pex_p2p":
+        # Four PCIe V100s crossed over between 240 and 260 KiB on 12-06.
+        return 240 * 1024, 240 * 1024
+    # Preserve the upper bounds in effect before 12-06. The NVLink
+    # crossover is still unmeasured.
+    return 320 * 1024, 80 * 1024
+
+
 # Include the entire deployment inventory in the audit, even entries whose
 # defaults remain upstream. In particular, never write the three FP16 flags.
 UPSTREAM_AND_DEPLOYMENT = (

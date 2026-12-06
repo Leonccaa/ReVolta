@@ -30,12 +30,69 @@ from tools.host_kv_dcp2 import (
 )
 from vllm.v1.attention.ops.dcp_alltoall import _lse_weighted_combine
 
+from .test_host_kv_forward import Arms, _install_cpu_kernels
+from .test_qsa_paged_fp16_h12_cpu import _forward_config, _h12_config
+
 pytestmark = [
     pytest.mark.skip_global_cleanup,
     pytest.mark.skipif(
         os.environ.get("TRITON_INTERPRET") != "1", reason="CPU interpreter required"
     ),
 ]
+
+
+def test_dcp2_four_head_paged_decode(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from vllm.forward_context import set_forward_context
+    from vllm.models.qwen4_exp.nvidia import qsa
+    from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
+    from vllm.v1.worker import workspace
+
+    _install_cpu_kernels(monkeypatch)
+    arms = Arms(e4m3=False, topk=8, rows_per_pass=2, dcp=(2, 1), heads=4, dim=256)
+    layer = arms.layer
+    monkeypatch.setattr(
+        qsa, "current_platform", SimpleNamespace(is_device_capability=(70).__eq__)
+    )
+    config = _h12_config("host", int8=False, fp16=True)
+    layer.sm70_qsa_paged_h12 = qsa._sm70_qsa_paged_h12_admitted(
+        config, "float16", True, 4, (4, 1, 256)
+    )
+    assert layer.sm70_qsa_paged_h12
+    layer.sm70_qsa_paged_heads = 8
+    layer.impl = arms.impl
+
+    manager = workspace.WorkspaceManager(torch.device("cpu"))
+    monkeypatch.setattr(workspace, "_manager", manager)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    reserve = Mock(wraps=qsa.qsa_paged_h12_workspace)
+    monkeypatch.setattr(qsa, "qsa_paged_h12_workspace", reserve)
+    qsa.Qwen4ExpQSAAttention.reserve_capture_workspace(layer)
+    reserve.assert_called_once_with(64, 6, 8)
+    manager.lock()
+    sparse = qsa_ops.qsa_sparse_paged_attention
+    cache_reads = []
+
+    def paged(query, k, v, ids, table, requests, out, lse, partial, state):
+        assert query.shape == out.shape == (2, 8, 256)
+        assert lse.shape == (2, 8)
+        assert partial.shape == (2, 8, 1, 256)
+        assert state.shape == (2, 8, 1, 2)
+        cache_reads.append(k.data_ptr())
+        sparse(query, k, v, ids, table, requests, out, lse=lse)
+
+    readers = torch.ops.vllm_sm70_qsa_indexer
+    monkeypatch.setattr(readers, "paged_fp16_h8", paged, raising=False)
+    monkeypatch.setattr(
+        readers, "paged_fp16_h12", Mock(side_effect=AssertionError), raising=False
+    )
+    arms.write(0, list(range(33)))
+    arms.write(1, list(range(5)))
+    with set_forward_context(None, _forward_config(), is_uniform_decode=True):
+        arms.step([(0, 32), (1, 4)])
+    assert cache_reads == [arms.paged[:, 0].data_ptr(), arms.host.key_cache.data_ptr()]
 
 
 def _worker(rank, root, options):

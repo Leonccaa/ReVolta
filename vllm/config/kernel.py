@@ -684,7 +684,7 @@ class KernelConfig:
 
     sm70_qsa_paged_int8_h12: bool | None = None
     """Use native planar INT8 paged QSA on SM70 for eligible TP4/DCP2 target
-    decode (H12) and replicated MTP draft decode graphs (H6). Both readers
+    decode (H8/H12) and replicated MTP draft decode graphs (H6). These readers
     can use the hot pool when main K/V is placed on the host. When unset,
     enable it in the ReVolta SM70 TP4/DCP2 profile with INT8 main KV and
     Model Runner V2. Explicit True/False overrides the profile default."""
@@ -693,6 +693,11 @@ class KernelConfig:
     """Use the native FP16 paged QSA reader in replicated MTP decode graphs
     on SM70. When unset, enable it in the SM70 TP4/DCP2 NVFP4 profile with
     async MTP and FP16 GPU KV. Its reduction and probability rounding differ."""
+
+    sm70_qsa_paged_h6_dcp1: bool = False
+    """Use the SM70 paged H6 reader for eligible DCP1 target and draft decode
+    with FP16 or INT8 GPU or host main K/V. This changes the local attention
+    arithmetic."""
 
     sm70_qsa_device_history: bool = False
     """Use native SM70 QSA GPU-cache reads for eligible TP4/DCP2 decode
@@ -939,6 +944,8 @@ class KernelConfig:
             ignored_factors.add("sm70_qsa_paged_int8_h12")
         if not self.sm70_qsa_paged_fp16_h6:
             ignored_factors.add("sm70_qsa_paged_fp16_h6")
+        if not self.sm70_qsa_paged_h6_dcp1:
+            ignored_factors.add("sm70_qsa_paged_h6_dcp1")
         if not self.sm70_gdn_input_skinny_k4:
             ignored_factors.add("sm70_gdn_input_skinny_k4")
         if not self.sm70_qwen4_qpn8_projections:

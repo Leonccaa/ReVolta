@@ -12,8 +12,12 @@ window split.
 
 import dataclasses
 import functools
+import math
 import os
 import random
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -32,6 +36,9 @@ from vllm.models.qwen4_exp.nvidia.host_kv.planning import (
     union_bound,
     union_fast_path,
     union_window_groups,
+)
+from vllm.models.qwen4_exp.nvidia.ops.qsa import (
+    qsa_dcp_sparse_paged_attention_sm70_grouped_page4,
 )
 
 from .test_host_kv_forward import Arms, _trace
@@ -97,17 +104,115 @@ def test_forward_union_matches_gpu_arm_for_every_window_split(
     assert stats["windows"] + stats["l3_groups"] >= 2
 
 
-@pytest.mark.parametrize("dcp", [(1, 0), (2, 1)])
-@pytest.mark.parametrize("groups", [None, 1, 2])
-def test_forward_union_split_k_with_windows(monkeypatch, dcp, groups):
+@pytest.mark.parametrize(
+    "dcp,groups,heads,dim",
+    [(dcp, groups, 2, 16) for dcp in ((1, 0), (2, 1)) for groups in (None, 1, 2)],
+)
+def test_forward_union_split_k_with_windows(monkeypatch, dcp, groups, heads, dim):
     # top-k 32: split-K + merge depend on the row count. The passes arm
     # needs one pass to match; the union arm keeps the full shape, so any
     # window split matches as long as no eight-row group falls back (L3).
     if groups is not None:
         _sweep(monkeypatch, groups)
-    arms = UnionArms(e4m3=True, topk=32, rows_per_pass=9, dcp=dcp)
+    arms = UnionArms(e4m3=True, topk=32, rows_per_pass=9, dcp=dcp, heads=heads, dim=dim)
     _trace(arms)
     assert arms.store.union_stats["l3_groups"] == 0
+
+
+@pytest.mark.parametrize(
+    "rows,heads,dtype,slice_heads,width",
+    [
+        (256, 8, "float16", 4, 1026),
+        # Interleave 4 leaves all 2051 columns live; the planner reads 2048.
+        (256, 8, "float16", 0, 2051),
+        (256, 8, "fp8_e4m3", 0, 1026),
+        (256, 8, "fp8_per_token_head", 0, 1026),
+        (255, 8, "float16", 0, 1026),
+        (256, 6, "auto", 6, 1026),
+        (256, 6, "fp8_e4m3", 6, 1026),
+        (256, 12, "float16", 6, 1026),
+        (256, 12, "fp8_e4m3", 6, 1026),
+    ],
+)
+def test_dcp_grouped_prefill_head_slices(
+    monkeypatch, rows, heads, dtype, slice_heads, width
+):
+    from vllm.models.qwen4_exp.nvidia.ops import qsa as ops
+    from vllm.models.qwen4_exp.nvidia.ops import qsa_int8
+
+    calls: list[str | tuple[torch.Size, str]] = []
+
+    def plan(_ids, _table, _reqs, _pos, _seq_lens, pages, masks, lengths, *args):
+        calls.append("plan")
+        pages.fill_(1)
+        masks.fill_(1)
+        lengths.fill_(1)
+
+    def forward(q, _k, _v, out, _pages, _masks, _lengths, lse, _scale, cache, *args):
+        calls.append((q.shape, cache))
+        out.copy_(q)
+        lse.copy_(q[..., 0])
+
+    native = SimpleNamespace(
+        grouped_sparse_page4_abi_version=lambda: 2,
+        grouped_sparse_page4_plan_fwd=plan,
+        grouped_sparse_page4_fwd=forward,
+    )
+    sm70 = SimpleNamespace(is_device_capability=(70).__eq__)
+    monkeypatch.setattr(ops, "current_platform", sm70)
+    monkeypatch.setattr(ops, "_SM70_QSA_XQA_PAGE4", True)
+    monkeypatch.setattr(ops, "_SM70_QSA_GROUPED_PAGE4", True)
+    monkeypatch.setattr(ops, "_SM70_QSA_GROUPED_PAGE4_WORKSPACES", {})
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda device: SimpleNamespace(cuda_stream=0)
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "flash_attn_v100.flash_attn_interface",
+        SimpleNamespace(flash_attn_v100_cuda=native),
+    )
+    planar_grouped = Mock(side_effect=AssertionError("unexpected planar grouped route"))
+    monkeypatch.setattr(qsa_int8, "native_grouped", planar_grouped)
+    query = torch.arange(heads, dtype=torch.float16)[None, :, None]
+    query = query.expand(rows, heads, 256).contiguous()
+    ids = torch.full((rows, 2051), -1, dtype=torch.int32)
+    ids[:, 0] = 0
+    table = torch.ones(1, 1, dtype=torch.int32)
+    reqs = torch.zeros(rows, dtype=torch.int32)
+    fp16 = dtype in ("auto", "float16")
+    kv = torch.zeros(2, 4, 1, 256, dtype=torch.float16 if fp16 else torch.uint8)
+    scales = torch.ones(kv.shape[:-1]) if dtype == "fp8_per_token_head" else None
+    out = torch.full_like(query, torch.nan, dtype=torch.float32)
+    lse = torch.full((rows, heads), torch.nan, dtype=torch.float32)
+    # The forward fixture replaces the module's grouped entry point.
+    written = qsa_dcp_sparse_paged_attention_sm70_grouped_page4(
+        query,
+        kv,
+        kv,
+        ids,
+        table,
+        reqs,
+        out,
+        lse,
+        dtype,
+        1.0,
+        1.0,
+        scales,
+        scales,
+        local_width=width,
+    )
+    planar_grouped.assert_not_called()
+    if not slice_heads:
+        assert written == 0 and not calls
+        return
+
+    assert written == rows
+    native_dtype = "auto" if fp16 else dtype
+    assert calls == ["plan"] + [((rows, slice_heads, 256), native_dtype)] * (
+        heads // slice_heads
+    )
+    torch.testing.assert_close(out, query.float())
+    torch.testing.assert_close(lse, query[..., 0].float() * math.log2(math.e))
 
 
 @pytest.mark.parametrize("dcp", [(1, 0), (2, 1)])

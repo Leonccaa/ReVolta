@@ -232,6 +232,7 @@ def _dcp_a2a_unpack_combine_kernel(
     recv_ptr,
     out_ptr,
     out_lse_ptr,
+    gate_ptr,
     recv_stride_N,
     recv_stride_B,
     recv_stride_H,
@@ -241,6 +242,8 @@ def _dcp_a2a_unpack_combine_kernel(
     out_stride_D,
     out_lse_stride_B,
     out_lse_stride_H,
+    gate_stride_B,
+    gate_stride_H,
     N: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     IS_BASE_E: tl.constexpr,
@@ -344,6 +347,12 @@ def _dcp_a2a_unpack_combine_kernel(
     final_offsets = (
         batch_idx * out_stride_B + head_idx * out_stride_H + d_offsets * out_stride_D
     )
+    if gate_ptr is not None:
+        gate = tl.load(
+            gate_ptr + batch_idx * gate_stride_B + head_idx * gate_stride_H + d_offsets
+        ).to(tl.float32)
+        # QSA rounds the merged output before applying the gate.
+        acc = acc.to(out_ptr.dtype.element_ty).to(tl.float32) * tl.sigmoid(gate)
     tl.store(out_ptr + final_offsets, acc)
 
     if RETURN_LSE:
@@ -387,13 +396,18 @@ def _dcp_a2a_unpack_combine(
     lse_pack_dim: int,
     return_lse: bool,
     is_lse_base_on_e: bool,
+    output_gate: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     world_size, num_tokens, h_per_rank, _ = recv_buffer.shape
-    out = torch.empty(
-        (num_tokens, h_per_rank, head_dim),
-        device=recv_buffer.device,
-        dtype=recv_buffer.dtype,
-    )
+    if output_gate is None:
+        out = torch.empty(
+            (num_tokens, h_per_rank, head_dim),
+            device=recv_buffer.device,
+            dtype=recv_buffer.dtype,
+        )
+        gate = None
+    else:
+        out, gate = output_gate
     out_lse = torch.empty(
         (num_tokens, h_per_rank) if return_lse else (1, 1),
         device=recv_buffer.device,
@@ -404,6 +418,7 @@ def _dcp_a2a_unpack_combine(
         recv_buffer,
         out,
         out_lse,
+        gate,
         recv_buffer.stride(0),
         recv_buffer.stride(1),
         recv_buffer.stride(2),
@@ -413,6 +428,8 @@ def _dcp_a2a_unpack_combine(
         out.stride(2),
         out_lse.stride(0),
         out_lse.stride(1),
+        gate.stride(0) if gate is not None else 0,
+        gate.stride(1) if gate is not None else 0,
         N=world_size,
         HEAD_DIM=head_dim,
         IS_BASE_E=is_lse_base_on_e,
@@ -433,6 +450,7 @@ def dcp_a2a_lse_reduce(
     is_lse_base_on_e: bool = True,
     *,
     exchange: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
+    output_gate: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """
     Combine partial attention outputs across DCP ranks using All-to-All.
@@ -448,6 +466,8 @@ def dcp_a2a_lse_reduce(
         return_lse: If True, also return the combined global LSE
         is_lse_base_on_e: If True, LSE is base e; if False, base 2
         exchange: Optional transport for the existing send and receive buffers
+        output_gate: Optional QSA (output, gate) tensors with contiguous heads'
+            last dimension. Store the gated result directly in output.
 
     Returns:
         Combined output [B, H/N, D] (head-scattered)
@@ -494,5 +514,5 @@ def dcp_a2a_lse_reduce(
         exchange(send_buffer, recv_buffer)
 
     return _dcp_a2a_unpack_combine(
-        recv_buffer, D, lse_pack_dim, return_lse, is_lse_base_on_e
+        recv_buffer, D, lse_pack_dim, return_lse, is_lse_base_on_e, output_gate
     )

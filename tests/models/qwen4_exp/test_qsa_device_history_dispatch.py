@@ -288,7 +288,7 @@ def test_mrv2_phase_and_native_dispatch(
 
 
 @pytest.mark.parametrize(("tp", "heads"), [(4, 4), (2, 8)])
-def test_gpu_history_admission(monkeypatch, tp, heads):
+def test_history_admission(monkeypatch, tp, heads):
     monkeypatch.setattr(
         qsa_owner.current_platform, "is_device_capability", lambda cap: cap == 70
     )
@@ -301,7 +301,7 @@ def test_gpu_history_admission(monkeypatch, tp, heads):
         is_speculative_draft=False,
         use_v2_model_runner=True,
     )
-    admit = qsa_owner._sm70_qsa_gpu_history_admitted
+    admit = qsa_owner._sm70_qsa_history_admitted
     geometry = (heads, 1, 256)
     assert not admit(config, "int8", geometry)
     config.kernel_config.sm70_qsa_device_history = True
@@ -315,18 +315,28 @@ def test_gpu_history_admission(monkeypatch, tp, heads):
     config.parallel_config.decode_context_parallel_size = 2
     assert not admit(config, "int8", geometry)
     config.parallel_config.decode_context_parallel_size = 1
-    config.kernel_config.long_context_kv = SimpleNamespace(enabled=True)
+    config.kernel_config.long_context_kv = SimpleNamespace(
+        enabled=True, main_kv_placement="gpu"
+    )
     assert not admit(config, "int8", geometry)
+    config.kernel_config.long_context_kv.main_kv_placement = "host"
+    assert admit(config, "int8", geometry) == (tp == 4)
 
 
-@pytest.mark.parametrize(("rows", "heads"), [(16, 4), (32, 4), (64, 4), (64, 8)])
-def test_gpu_history_reserves_configured_capture_width(monkeypatch, rows, heads):
+@pytest.mark.parametrize(
+    ("rows", "heads", "host"),
+    [(rows, 4, host) for rows in (16, 32, 64) for host in (False, True)]
+    + [(64, 8, False)],
+)
+def test_history_reserves_configured_capture_width(monkeypatch, rows, heads, host):
     reserve = Mock()
     monkeypatch.setattr(qsa_owner, "qsa_gpu_history_workspace", reserve)
     layer = SimpleNamespace(
         qsa_dcp_sharded=False,
         indexer=SimpleNamespace(output_width=WIDTH),
-        sm70_qsa_device_history=True,
+        sm70_qsa_device_history=not host,
+        sm70_qsa_host_history=host,
+        host_history=object() if host else None,
         _qsa_gpu_history_reserve_rows=rows,
         num_heads=heads,
         sm70_qsa_paged_int8_h6=False,
@@ -334,6 +344,13 @@ def test_gpu_history_reserves_configured_capture_width(monkeypatch, rows, heads)
     )
     qsa_owner.Qwen4ExpQSAAttention.reserve_capture_workspace(layer)
     reserve.assert_called_once_with(rows, WIDTH, heads)
+    # A host-admitted layer without host history (e.g. a GPU-placed draft)
+    # takes no H4 workspace.
+    if host:
+        reserve.reset_mock()
+        layer.host_history = None
+        qsa_owner.Qwen4ExpQSAAttention.reserve_capture_workspace(layer)
+        reserve.assert_not_called()
 
 
 @pytest.mark.parametrize(

@@ -285,19 +285,17 @@ class HostPageSsd:
         if self.enabled:
             self._tier._cache.external_eviction = True
         view = self._tier._primary_kv_view
-        component_abi = "state-draft-row-v1"
         if self.table.half_rows:
             view = view.cast("B").cast(
                 "B",
                 shape=[len(view) // 2, self.component_page_bytes],
             )
-            component_abi = "state-draft-full-row-v2"
         spec = _HostSpec(
             self._spec.vllm_config,
             self._spec.kv_cache_config,
             {
                 **self._spec.persistent_layout,
-                "unified_components": {"abi": component_abi, "layout": layout},
+                "unified_components": {"abi": "state-draft-row-v1", "layout": layout},
             },
         )
         self._component_tier = _HostTier(
@@ -1149,11 +1147,6 @@ def create_host_page_ssd(
         "main_bytes": layout.main_bytes,
         "index_bytes": list(layout.index_bytes),
     }
-    if layout.private_main_layers or layout.private_index_members:
-        identity["mtp_private"] = {
-            "main_layers": list(layout.private_main_layers),
-            "index_members": list(layout.private_index_members),
-        }
     from vllm.v1.attention.kv_cache_view import (
         has_planar_kv_cache,
         kv_storage_metadata,

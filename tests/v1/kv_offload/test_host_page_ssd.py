@@ -740,7 +740,7 @@ def test_reset_epoch_and_layout_change_never_hit_old_files(tmp_path, envs):
     assert bytes(same.backing[row : row + ROW]) == payload(1)
 
 
-def test_half_row_private_mtp_ssd_identity_and_restore(tmp_path):
+def test_half_row_private_mtp_ssd_restore(tmp_path):
     spec, _ = options(tmp_path)
     layout = HostRegionLayout(
         uuid4().hex,
@@ -752,39 +752,37 @@ def test_half_row_private_mtp_ssd_identity_and_restore(tmp_path):
         replicas=2,
         private_index_members=(1,),
     )
-    legacy = replace(layout, private_index_members=())
-    # Component padding makes both layouts the same width.
-    assert legacy.row_bytes == layout.row_bytes
-    region = layout.open(None)
-    try:
-        rows = region._base.view(layout.num_pages, layout.row_bytes)
-        for arm in ("write", "legacy", "read"):
-            table = HostPageTable(layout.num_pages, half_rows=True)
+    legacy = replace(layout, num_pages=3, replicas=1, private_index_members=())
+    for arm, active_layout in (("legacy", legacy), ("write", layout), ("read", layout)):
+        region = active_layout.open(None)
+        try:
+            rows = region._base.view(active_layout.num_pages, active_layout.row_bytes)
+            table = HostPageTable(
+                active_layout.num_pages, half_rows=active_layout.replicas == 2
+            )
             ssd = persist.create_host_page_ssd(
                 spec.vllm_config,
                 spec.kv_cache_config,
                 table,
                 region,
-                legacy if arm == "legacy" else layout,
+                active_layout,
             )
             assert ssd is not None
             try:
-                if arm == "write":
+                if arm != "read":
+                    if arm == "write":
+                        assert ssd.prefetch("r", [key(2)]) == []
                     handle = table.reserve()
                     assert handle is not None
                     page_id = handle.page_id
-                    rows[page_id].copy_(torch.arange(layout.row_bytes) // 7)
+                    rows[page_id].copy_(torch.arange(active_layout.row_bytes) // 7)
                     source = rows[page_id].clone()
                     table.producer_result(handle, compute=Result.OK, seal=Result.OK)
-                    assert table.publish(handle, key(1))
+                    assert table.publish(handle, key(2) if arm == "legacy" else key(1))
                     page = table.get(handle)
                     assert settle_ssd(
                         ssd, lambda table=table, page=page: table.is_persisted(page)
                     )
-                    rows.zero_()
-                elif arm == "legacy":
-                    assert ssd.prefetch("r", [key(1)]) == []
-                    assert not rows.any()
                 else:
                     assert ssd.prefetch("r", [key(1)]) == [key(1)]
                     assert settle_ssd(ssd, lambda ssd=ssd: not ssd.waiting("r"))
@@ -795,9 +793,9 @@ def test_half_row_private_mtp_ssd_identity_and_restore(tmp_path):
                     assert not rows[:page_id].any() and not rows[page_id + 1 :].any()
             finally:
                 ssd.close(io_grace_s=5)
-        del rows
-    finally:
-        region.cleanup()
+            del rows
+        finally:
+            region.cleanup()
 
 
 def test_full_length_host_page_key_is_written_and_hits_after_restart(tmp_path, envs):

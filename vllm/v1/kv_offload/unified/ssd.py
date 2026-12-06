@@ -141,7 +141,7 @@ class UnitSsdStore:
         self.uncommitted_bytes: dict[str, int] = {}
         self._over_budget_since: float | None = None
         self._over_budget_s = 0.0
-        # Size the byte budgets for the widest page under the existing job quotas.
+        # Express the read quotas in full rows, charging half rows by actual size.
         self.read_budget_bytes = (
             ssd.component_page_bytes * ssd.options["prefetch_max_inflight"]
         )
@@ -1287,11 +1287,10 @@ class UnitSsdStore:
 
     def advance_prefetches(self) -> None:
         inflight_by_request: Counter[str] = Counter()
-        max_inflight = self.ssd.options["prefetch_max_inflight"]
-        max_per_request = self.ssd.options["prefetch_max_per_request"]
         for current in self.prefetches.values():
+            active_bytes = sum(self.ssd.bytes_for_key(key) for key in current.active)
             for req_id in current.waiters:
-                inflight_by_request[req_id] += len(current.active)
+                inflight_by_request[req_id] += active_bytes
         share = max(
             self.ssd.component_page_bytes,
             min(
@@ -1331,12 +1330,16 @@ class UnitSsdStore:
                 txn.failed = True
             if not txn.failed:
                 active_bytes = sum(self.ssd.bytes_for_key(key) for key in txn.active)
-                while txn.pending and self.ssd._inflight_loads < max_inflight:
+                while txn.pending:
                     key = txn.pending[0]
                     size = self.ssd.bytes_for_key(key)
-                    if active_bytes + size > share or any(
-                        inflight_by_request[req_id] >= max_per_request
-                        for req_id in txn.waiters
+                    if (
+                        active_bytes + size > share
+                        or self.ssd._inflight_read_bytes + size > self.read_budget_bytes
+                        or any(
+                            inflight_by_request[req_id] + size > self.request_read_bytes
+                            for req_id in txn.waiters
+                        )
                     ):
                         break
                     txn.pending.pop(0)
@@ -1344,7 +1347,7 @@ class UnitSsdStore:
                     txn.active[key] = job.job_id
                     active_bytes += size
                     for req_id in txn.waiters:
-                        inflight_by_request[req_id] += 1
+                        inflight_by_request[req_id] += size
                     # The next admission starts with another pending unit.
                     self.prefetches.pop(txn.uid)
                     self.prefetches[txn.uid] = txn

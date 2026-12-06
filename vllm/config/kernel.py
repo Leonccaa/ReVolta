@@ -459,7 +459,8 @@ class LongContextKVConfig:
     Both ranks must write bitwise-identical target bytes. A four-rank
     Flash-Next run on 2026-12-05 observed this for the target layers. MTP data
     stays rank-private. Do not enable in production before four-rank
-    acceptance of this layout."""
+    acceptance of this layout. Qwen4 on NVLink (HC peer prefill) is
+    unverified and should stay disabled until validated."""
     draft_main_placement: Literal["gpu", "host"] = "host"
     """Where an MTP draft's main K/V lives when it has the target's sharded
     geometry (``qsa_dcp_index_shard`` with DCP). ``host`` (default): one more

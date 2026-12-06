@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, NewType, TypeAlias, cast, ove
 from vllm import envs
 from vllm.config import KVTransferConfig, VllmConfig
 from vllm.logger import init_logger
+from vllm.models.qwen4_exp.common.qsa_cache import is_mtp_draft_prefix
 from vllm.utils.hashing import sha256_cbor, xxhash_cbor
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.utils.mem_utils import format_gib
@@ -2417,7 +2418,7 @@ def _get_kv_cache_groups_csa_linear(
     # The long-context mode allocates MTP draft caches as separate GPU history
     # tensors, so only the target's main K/V shapes the state segment owners.
     owner_tuples = (
-        [cache for cache in tuples if not _is_mtp_layer(cache.main_kv[0])]
+        [cache for cache in tuples if not is_mtp_draft_prefix(cache.main_kv[0])]
         if _long_context_settings(vllm_config) is not None
         else tuples
     )
@@ -2621,10 +2622,6 @@ def _fit_csa_linear_auxiliary_specs(
     }
 
 
-def _is_mtp_layer(name: str) -> bool:
-    return "mtp" in name.split(".")
-
-
 def _get_csa_linear_tensor_layout(
     kv_cache_groups: list[KVCacheGroupSpec],
     *,
@@ -2681,7 +2678,7 @@ def _get_csa_linear_tensor_layout(
             (
                 s
                 for n, s in compressed_sparse.items()
-                if not _is_mtp_layer(n) and type(s) is FullAttentionSpec
+                if not is_mtp_draft_prefix(n) and type(s) is FullAttentionSpec
             ),
             None,
         )
@@ -2690,17 +2687,17 @@ def _get_csa_linear_tensor_layout(
                 main_kv={
                     n: cast(FullAttentionSpec, s)
                     for n, s in compressed_sparse.items()
-                    if _is_mtp_layer(n) and type(s) is FullAttentionSpec
+                    if is_mtp_draft_prefix(n) and type(s) is FullAttentionSpec
                 },
                 compressed={
                     n: cast(MLAAttentionSpec, s)
                     for n, s in compressed_sparse.items()
-                    if _is_mtp_layer(n) and type(s) is MLAAttentionSpec
+                    if is_mtp_draft_prefix(n) and type(s) is MLAAttentionSpec
                 },
                 compressor_state={
                     n: cast(CircularBufferSpec, s)
                     for n, s in compressor_state.items()
-                    if _is_mtp_layer(n)
+                    if is_mtp_draft_prefix(n)
                 },
                 mamba={},
                 auxiliary={},
@@ -2718,10 +2715,10 @@ def _get_csa_linear_tensor_layout(
                 )
             )
         compressed_sparse = {
-            n: s for n, s in compressed_sparse.items() if not _is_mtp_layer(n)
+            n: s for n, s in compressed_sparse.items() if not is_mtp_draft_prefix(n)
         }
         compressor_state = {
-            n: s for n, s in compressor_state.items() if not _is_mtp_layer(n)
+            n: s for n, s in compressor_state.items() if not is_mtp_draft_prefix(n)
         }
 
     # QSA's main K/V is full attention; Hy4's is its uncompressed MLA layer.
@@ -3622,14 +3619,14 @@ def get_long_context_geometry(
             + sum(
                 page
                 for name, page in zip(layout.main_kv_names, layout.main_kv_page_sizes)
-                if _is_mtp_layer(name)
+                if is_mtp_draft_prefix(name)
             )
             + sum(
                 page
                 for name, page in zip(
                     layout.compressed_names, layout.compressed_page_sizes
                 )
-                if _is_mtp_layer(name)
+                if is_mtp_draft_prefix(name)
             )
         )
     geometry = LongContextGeometry(
@@ -3733,11 +3730,12 @@ def _plan_long_context_kv(
             if legacy_cpu is not None:
                 raise ValueError("host_store_gib conflicts with cpu_bytes_to_use")
         elif legacy_cpu is not None:
-            # legacy-budget conversion: only host placement has two physical legacy
-            # budgets.
-            # Do not mutate configuration or compound this conversion across
-            # worker planning calls. Token-sized legacy pools use the same ABI.
+            # Preserve the allocation of the two legacy pools in full rows,
+            # then let the planner divide those bytes using the active layout.
             geometry = next(iter(geometries))
+            legacy_row_bytes = replace(
+                geometry, host_kv_replicas=1
+            ).host_bytes_per_block
             assert (
                 settings.host_pool_gib is not None
                 or settings.host_pool_tokens is not None
@@ -3746,13 +3744,16 @@ def _plan_long_context_kv(
                 int(settings.host_pool_gib * (1 << 30))
                 if settings.host_pool_gib is not None
                 else ((settings.host_pool_tokens or 0) // geometry.block_tokens)
-                * geometry.host_bytes_per_block
+                * legacy_row_bytes
+            )
+            legacy_bytes = (
+                (legacy_host + legacy_cpu) // legacy_row_bytes * legacy_row_bytes
             )
             settings = replace(
                 settings,
                 host_pool_gib=None,
                 host_pool_tokens=None,
-                host_store_gib=(legacy_host + int(legacy_cpu)) / (1 << 30),
+                host_store_gib=legacy_bytes / (1 << 30),
             )
     plan = plan_long_context_capacity(
         settings,

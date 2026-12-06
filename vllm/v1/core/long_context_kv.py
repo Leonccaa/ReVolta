@@ -765,20 +765,9 @@ def plan_long_context_capacity(
     hot_pool_unused = main_kv_on_gpu and geometry.hot_selection_width is not None
     if not hot_pool_unused:
         settings.validate_settings()
-    replicas = (
-        geometry.host_kv_replicas
-        if settings.host_kv_dedup_replicas
-        and not main_kv_on_gpu
-        and geometry.dcp_world_size == 1
-        else 1
-    )
     geometry = replace(
         geometry,
         hot_staged_writethrough=not main_kv_on_gpu and settings.staged_writethrough,
-        host_kv_replicas=replicas,
-        host_mtp_bytes_per_block=geometry.host_mtp_bytes_per_block
-        if replicas > 1
-        else 0,
     )
     if main_kv_on_gpu:
         # The reference arm retains its original admission sizing and never
@@ -992,6 +981,8 @@ def _shared_region_plan(
         value_shadow=value_arbitration,
     )
     blocks = plan.gpu_history_budget_blocks
+    if geo.host_kv_replicas == 2:
+        blocks = min(blocks, plan.host_page_blocks)
     return replace(plan, gpu_history_blocks=blocks, hot_pool_groups=blocks * k)
 
 

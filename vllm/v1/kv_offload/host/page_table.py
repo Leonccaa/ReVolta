@@ -180,11 +180,12 @@ class HostPageTable:
         self._free_pairs = OrderedDict.fromkeys(
             range(first_pair, num_pages - 1, 2) if half_rows else ()
         )
-        self._free_singles = {
-            pid: None
-            for pid in range(self._first, num_pages if half_rows else self._first)
-            if not self._first <= (pid ^ 1) < num_pages
-        }
+        self._free_singles: dict[int, None] = {}
+        if half_rows:
+            if zero_page and num_pages > 1:
+                self._free_singles[1] = None
+            if num_pages % 2 and num_pages > self._first:
+                self._free_singles[num_pages - 1] = None
         self._next_ticket = 0
         self._steps: dict[int, int] = {}
         self.watermark = 0
@@ -491,11 +492,7 @@ class HostPageTable:
         self.collect()
         if self.value_policy is not None:
             while not self._has_free(slots):
-                victim = (
-                    self.value_policy.select(pending, writeback, eligible)
-                    if eligible is not None
-                    else self.value_policy.select(pending, writeback)
-                )
+                victim = self.value_policy.select(pending, writeback, eligible)
                 if victim is None:
                     return None
                 if self.persistence is not None:

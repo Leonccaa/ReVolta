@@ -572,6 +572,7 @@ class GroupCoordinator:
             self.device_communicator = PeerCopyCommunicator(
                 self.cpu_group,
                 device=self.device,
+                device_group=self.device_group,
                 unique_name=self.unique_name,
                 **peer_copy,
             )
@@ -929,9 +930,8 @@ class GroupCoordinator:
         """Equal-split all-to-all: part ``p`` of ``input_`` goes to rank ``p``,
         and part ``p`` of ``output`` is what rank ``p`` sent here."""
         if self.device_communicator is None:
-            torch.distributed.all_to_all_single(output, input_, group=self.device_group)
-        else:
-            self.device_communicator.all_to_all(output, input_)
+            raise ValueError("No device communicator found")
+        self.device_communicator.all_to_all(output, input_)
 
     def all_gatherv(
         self,
@@ -1744,6 +1744,15 @@ def init_tp_lane_group(
             peer_copy=peer_copy,
         )
     return _TP_LANE
+
+
+def abort_tp_lane_collectives() -> None:
+    """Make the lane's pending and future peer-copy collectives raise on every
+    rank. No effect on NCCL lane groups."""
+    for group in (_TP_LANE, _DCP_LANE):
+        abort = getattr(getattr(group, "device_communicator", None), "abort", None)
+        if abort is not None:
+            abort()
 
 
 @contextmanager

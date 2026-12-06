@@ -39,6 +39,7 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed.parallel_state import abort_tp_lane_collectives
 from vllm.logger import init_logger
 from vllm.model_executor.offloader import get_offloader, set_offloader
 from vllm.utils.mem_utils import format_gib
@@ -407,6 +408,15 @@ class PrefillLane:
             and not getattr(spec.model, "supports_last_row_prefill", False)
         ):
             reason = "the draft model has no KV-only prefill"
+        if (
+            reason is None
+            and config.comm_backend == "peer_copy"
+            and main._ple_offload_connector is not None
+        ):
+            # The lane waits for PLE results with a stream-level wait that a
+            # peer's lane satisfies; on a shared hardware queue that wait
+            # holds back the main path, which peer_copy exists to rule out.
+            reason = "comm_backend=peer_copy does not cover PLE CPU offload yet"
         tiers: list[SmPartition] = []
         if reason is None:
             from vllm.v1.lane.partition import create_partition, full_partition
@@ -443,8 +453,14 @@ class PrefillLane:
         from vllm.distributed.parallel_state import init_tp_lane_group
 
         if config.comm_backend == "peer_copy":
+            # A stuck collective must fail the job on every rank before the
+            # hang check ends the worker.
+            hang_timeout_s = config.hang_timeout_s or 120.0
             tp_lane = init_tp_lane_group(
-                peer_copy={"capacity_bytes": config.peer_copy_staging_mib << 20}
+                peer_copy={
+                    "capacity_bytes": config.peer_copy_staging_mib << 20,
+                    "timeout_s": min(60.0, hang_timeout_s / 2),
+                }
             )
             logger.info(
                 "Prefill lane communicator: %s (peer-copy).", tp_lane.unique_name
@@ -657,6 +673,11 @@ class PrefillLane:
                 used[tier][0] += 1
                 used[tier][1] += time.perf_counter() - start
                 i = j
+        except BaseException:
+            # The other ranks are in, or about to enter, a collective this
+            # rank will not join.
+            abort_tp_lane_collectives()
+            raise
         finally:
             runner._remove_request(new_req.req_id)
         logger.info(
@@ -679,6 +700,11 @@ class PrefillLane:
         group = get_tp_group()
         if group.world_size == 1:
             return load
+        agree_max = getattr(group.device_communicator, "agree_max", None)
+        if agree_max is not None:
+            # Peer-copy: fails with the group instead of waiting in Gloo for
+            # a rank that has left the job.
+            return agree_max(load)
         value = torch.tensor([load], dtype=torch.int64)
         torch.distributed.all_reduce(
             value, op=torch.distributed.ReduceOp.MAX, group=group.cpu_group
@@ -725,6 +751,7 @@ class PrefillLane:
         # The watchdog keeps watching while the lane drains: a chunk hung here
         # would otherwise block runtime.shutdown()'s join with nothing to
         # report it.
+        abort_tp_lane_collectives()
         self.runtime.shutdown()
         self._watchdog_stop.set()
         view = self.runner.host_history

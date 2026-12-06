@@ -54,33 +54,39 @@ def _entry(worker, rank: int, world_size: int, port: int, kwargs: dict) -> None:
 
 def _collectives_worker(comm: PeerCopyCommunicator) -> None:
     world = comm.world_size
-    # Several rounds in a row exercise both staging slots.
-    for _ in range(3):
-        for dtype in (torch.float16, torch.float32, torch.int32):
-            # 7 elements leaves some ranks an uneven share; (3, 5) is the
-            # one-step path when one_step_bytes is large.
-            for shape in ((7,), (3, 5), (64, 33)):
-                inputs = [_payload(rank, shape, dtype) for rank in range(world)]
-                expected = inputs[0].clone()
-                for other in inputs[1:]:
-                    expected += other
-                got = comm.all_reduce(inputs[comm.rank].clone())
-                assert got.shape == expected.shape
-                assert torch.equal(got, expected)
+    for dtype in (torch.float16, torch.float32, torch.int32):
+        # 7 elements leaves some ranks an uneven share. With the small
+        # capacity (64, 33) takes several rounds.
+        for shape in ((7,), (3, 5), (64, 33)):
+            inputs = [_payload(rank, shape, dtype) for rank in range(world)]
+            expected = inputs[0].clone()
+            for other in inputs[1:]:
+                expected += other
+            got = comm.all_reduce(inputs[comm.rank].clone())
+            assert got.shape == expected.shape
+            assert torch.equal(got, expected)
 
-            for dim in (0, 1, -1):
-                inputs = [_payload(rank, (4, 6), dtype) for rank in range(world)]
-                got = comm.all_gather(inputs[comm.rank], dim=dim)
-                assert torch.equal(got, torch.cat(inputs, dim=dim))
+        for dim in (0, 1, -1):
+            inputs = [_payload(rank, (40, 6), dtype) for rank in range(world)]
+            got = comm.all_gather(inputs[comm.rank], dim=dim)
+            assert torch.equal(got, torch.cat(inputs, dim=dim))
 
-            part = 5
-            sends = [_payload(rank, (world * part,), dtype) for rank in range(world)]
-            recv = torch.empty_like(sends[comm.rank])
-            comm.all_to_all(recv, sends[comm.rank])
-            expected = torch.cat(
-                [send[comm.rank * part : (comm.rank + 1) * part] for send in sends]
-            )
-            assert torch.equal(recv, expected)
+        part = 150
+        sends = [_payload(rank, (world * part,), dtype) for rank in range(world)]
+        recv = torch.empty_like(sends[comm.rank])
+        comm.all_to_all(recv, sends[comm.rank])
+        mine = slice(comm.rank * part, (comm.rank + 1) * part)
+        assert torch.equal(recv, torch.cat([send[mine] for send in sends]))
+
+        for dim in (0, 1):
+            inputs = [
+                _payload(rank, (world * 3, world * 5), dtype) for rank in range(world)
+            ]
+            total = inputs[0].clone()
+            for other in inputs[1:]:
+                total += other
+            got = comm.reduce_scatter(inputs[comm.rank], dim=dim)
+            assert torch.equal(got, total.chunk(world, dim=dim)[comm.rank])
 
     a = _payload(comm.rank, (9, 9), torch.float32)
     b = _payload(comm.rank + 50, (9, 9), torch.float32)
@@ -91,22 +97,23 @@ def _collectives_worker(comm: PeerCopyCommunicator) -> None:
     )
     assert torch.allclose(comm.all_reduce_sum2(a, b), expected)
 
-    with pytest.raises(NotImplementedError):
-        comm.broadcast(torch.zeros(1))
-    with pytest.raises(NotImplementedError):
-        comm.reduce_scatter(torch.zeros(world))
-    with pytest.raises(ValueError, match="exceeds the staging capacity"):
-        comm.all_gather(torch.zeros(comm.capacity + 1, dtype=torch.uint8))
-    # A rejected call must not disturb the round sequence.
-    got = comm.all_reduce(torch.ones(100000))
-    assert torch.equal(got, torch.full((100000,), float(world)))
+    for value in (3, 0, 7):
+        assert comm.agree_max(value + comm.rank) == value + world - 1
     comm.destroy()
 
 
 @pytest.mark.parametrize("world_size", [2, 4])
 @pytest.mark.parametrize("one_step_bytes", [0, 1 << 30])
-def test_collectives_match_direct_computation(world_size, one_step_bytes):
-    _run(_collectives_worker, world_size, one_step_bytes=one_step_bytes)
+@pytest.mark.parametrize("capacity_bytes", [256, 1 << 20])
+def test_collectives_match_direct_computation(
+    world_size, one_step_bytes, capacity_bytes
+):
+    _run(
+        _collectives_worker,
+        world_size,
+        one_step_bytes=one_step_bytes,
+        capacity_bytes=capacity_bytes,
+    )
 
 
 def _timeout_worker(comm: PeerCopyCommunicator) -> None:
@@ -171,11 +178,12 @@ def _group_coordinator_worker(rank: int, world_size: int, port: int) -> None:
     for source in range(world_size):
         assert torch.equal(recv[source], expected + 100 * source)
 
-    # No torch device group exists, so nothing can fall back to the world group.
-    with pytest.raises(ValueError, match="_NoDeviceGroup"):
-        dist.all_reduce(ones, group=group.device_group)
+    # No torch device group exists, so nothing can fall back to the world
+    # group: neither the coordinator's own calls nor the communicator's.
     with pytest.raises(ValueError, match="_NoDeviceGroup"):
         group.broadcast(ones)
+    with pytest.raises(ValueError, match="_NoDeviceGroup"):
+        group.device_communicator.broadcast(ones)
     group.destroy()
 
 

@@ -416,10 +416,14 @@ class PrefillLane:
             and config.comm_backend == "peer_copy"
             and main._ple_offload_connector is not None
         ):
-            # The lane waits for PLE results with a stream-level wait that a
-            # peer's lane satisfies; on a shared hardware queue that wait
-            # holds back the main path, which peer_copy exists to rule out.
-            reason = "comm_backend=peer_copy does not cover PLE CPU offload yet"
+            # The lane waits for the PLE worker's results with a stream-level
+            # wait that a peer's lane satisfies; on a shared hardware queue
+            # that wait holds back the main path, which peer_copy exists to
+            # rule out. PLE tables in pinned host memory have no such wait.
+            reason = (
+                "comm_backend=peer_copy does not cover the PLE CPU offload "
+                "worker (VLLM_PLE_CPU_OFFLOAD=1) yet"
+            )
         tiers: list[SmPartition] = []
         if reason is None:
             from vllm.v1.lane.partition import create_partition, full_partition

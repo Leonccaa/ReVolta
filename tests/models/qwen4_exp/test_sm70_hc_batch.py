@@ -10,11 +10,15 @@ from torch.nn import functional as F
 
 import vllm.envs as envs
 from vllm import _custom_ops as ops
+from vllm.compilation.sm70_decode_graph import sm70_decode_graph_compilation
 from vllm.config.kernel import KernelConfig
 from vllm.distributed import parallel_state
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+from vllm.model_executor.model_loader.reload import validate_weight_reload
+from vllm.model_executor.model_loader.weight_utils import refresh_derived_weights
 from vllm.models.qwen4_exp.nvidia import sm70_fp16_gemv as gemv
 from vllm.models.qwen4_exp.nvidia import sm70_fp16_hc as hc
+from vllm.models.qwen4_exp.nvidia import sm70_hc_prefill_peer as peer
 from vllm.models.qwen4_exp.nvidia.hyperconnection import (
     GatedResidual,
     HyperConnectionConfig,
@@ -364,7 +368,6 @@ def test_qwen4_replicated_hc_loader_and_dispatch(
     for combined in (True, False):
         module = GatedResidual(config_hc, use_combine=combined)
         hc.enable_qwen38_sm70_fp16_fused_hc(module, torch.float16, config)
-        workspace.lock()
         down = (
             module.input_mix_weight_down_block_inject
             if combined
@@ -374,6 +377,10 @@ def test_qwen4_replicated_hc_loader_and_dispatch(
         for layer in (down, up):
             assert hasattr(layer, "_sm70_qwen38_hc_batch_role") == opt_in
             layer.quant_method.process_weights_after_loading(layer)
+        hc.release_qwen4_hc_weights(module)
+        workspace.lock()
+        assert (down.weight.untyped_storage().nbytes() == 0) == opt_in
+        assert (up.weight.untyped_storage().nbytes() == 0) == opt_in
         x = torch.zeros(rows, 8192, dtype=torch.float16)
         block, injection = module._project(x)
         assert block.shape == (rows, 2048)
@@ -766,3 +773,266 @@ def test_hc_ll_blocks_replicated_packs(monkeypatch, hc_ll):
     )
     # An admitted HC LL owns the shard packs of both HC widths.
     assert hc._use_replicated_hc_batch() is not hc_ll
+
+
+@pytest.fixture
+def qwen4_single_copy(config, monkeypatch):
+    config.speculative_config = SimpleNamespace(method="mtp", num_speculative_tokens=4)
+    config.parallel_config.tensor_parallel_size = 2
+    config.kernel_config.sm70_hc_down_fixed_order = True
+    monkeypatch.setattr(
+        parallel_state,
+        "_TP",
+        SimpleNamespace(
+            rank_in_group=1,
+            world_size=2,
+            device_communicator=SimpleNamespace(ca_comm=None),
+        ),
+    )
+    for name, value in (
+        ("VLLM_SM70_QWEN38_FUSED_HC_FP16", "1"),
+        ("VLLM_SM70_QWEN38_BATCH_FASTPATH", "1"),
+        ("VLLM_SM70_QWEN38_HC_PREFER_REPLICATED", "1"),
+        ("VLLM_SM70_QWEN38_HC_REPLICATED", "0"),
+        ("VLLM_SM70_MTP_HC_BATCH", "1"),
+        ("VLLM_SM70_QWEN38_DUAL_COMPILE", "1"),
+        ("VLLM_SM70_QWEN4_EXP_ONLINE_QPN8", "0"),
+        ("VLLM_BATCH_INVARIANT", "0"),
+    ):
+        monkeypatch.setenv(name, value)
+    torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
+    torch.backends.cuda.matmul.allow_fp16_accumulation = False
+    ctx = SimpleNamespace(is_uniform_decode=True, additional_kwargs={})
+    monkeypatch.setattr(hc, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(hc, "get_forward_context", lambda: ctx)
+    return config, ctx
+
+
+def _load_hc_for_single_copy(config, device, combined, *, dim=2048):
+    module = GatedResidual(
+        HyperConnectionConfig(
+            hidden_size=dim, hc_lowrank=dim // 8, params_dtype=torch.half
+        ),
+        use_combine=combined,
+        prefix="test.hc",
+    ).to(device)
+    layers = (
+        module.input_mix_weight_down_block_inject
+        if combined
+        else module.input_mix_weight_down,
+        module.input_mix_weight_up,
+    )
+    hc.enable_qwen38_sm70_fp16_fused_hc(module, torch.float16, config)
+    for layer in layers:
+        layer.weight.normal_(std=0.02)
+        layer.quant_method.process_weights_after_loading(layer)
+    return module, layers
+
+
+def _assert_projection_bits(actual, expected):
+    for output, reference in zip(actual, expected):
+        if reference is None:
+            assert output is None
+        else:
+            assert torch.equal(output.view(torch.int16), reference.view(torch.int16))
+
+
+@pytest.fixture
+def cpu_hc_single_copy(monkeypatch):
+    if torch.cuda.is_available():
+        pytest.skip("CPU custom operators required")
+    monkeypatch.setattr(hc.current_platform, "is_device_capability", lambda _: True)
+    monkeypatch.setattr(hc.current_platform, "is_cpu", lambda: False)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    monkeypatch.setattr(ops, "supports_sm70_qwen38_hc_batch", lambda: True)
+    monkeypatch.setattr(ops, "supports_sm70_qwen38_hc_replicated", lambda: True)
+    workspace = WorkspaceManager(torch.device("cpu"))
+    monkeypatch.setattr(hc, "current_workspace_manager", lambda: workspace)
+    return workspace
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("combined", [True, False])
+def test_qwen4_hc_single_copy_fallbacks(
+    qwen4_single_copy, cpu_hc_single_copy, monkeypatch, combined
+):
+    config, ctx = qwen4_single_copy
+    ctx.is_uniform_decode = False
+    module, (down, up) = _load_hc_for_single_copy(config, "cpu", combined)
+    weights = {layer.weight.shape: layer.weight.clone() for layer in (down, up)}
+    x = torch.randn((65, 8192), dtype=torch.float16)
+    one = x[:1]
+    mixed = x[:64]
+
+    # Execute the allgather dispatch with a local implementation of its native
+    # projection and collective. Check the actual up weight at the consumer.
+    def up_mix(out, x, lora, weight):
+        assert torch.equal(
+            weight.view(torch.int16), weights[weight.shape].view(torch.int16)
+        )
+        out.copy_(hc_gate_mix(x, F.linear(lora, weight), 4))
+
+    def split(lora, injection, projected):
+        lora.copy_(hc_silu(projected[:, :256], 4))
+        injection.copy_(projected[:, 256:260])
+
+    monkeypatch.setattr(
+        torch.ops,
+        "vllm_sm70_fn_prefill",
+        SimpleNamespace(hc_up_gate_mix_h2048=up_mix, hc_split_silu_h256=split),
+    )
+    monkeypatch.setattr(peer, "sp_all_gather", lambda block: block.repeat(4, 1))
+
+    def projections():
+        module.prepare_sm70_hc_prefill_projection()
+        assert module._sm70_hc_prefill_gathers == combined
+        results = [module._project(x), module._project(x, hc_sp=True)]
+        if combined:
+            fixed = hc.maybe_apply_sm70_hc_prefill_down(down, x)
+            assert fixed is not None
+            results.append(fixed)
+            down._sm70_hc_down_fixed_order = False
+            results += [module._project(x), module._project(x, hc_sp=True)]
+            down._sm70_hc_down_fixed_order = True
+        with sm70_decode_graph_compilation():
+            results += [module._project(one), module._project(mixed)]
+            # Exercise the ordinary GEMV method even when the pair is fused.
+            results += [(down(one), None), (up(one[:, :256].contiguous()), None)]
+        return results
+
+    expected = projections()
+    hc.release_qwen4_hc_weights(module)
+    cpu_hc_single_copy.lock()
+    for layer in (down, up):
+        assert layer.weight.untyped_storage().nbytes() == 0
+        packed = layer._sm70_qwen38_hc_batch_packed
+        weight = hc.restore_qwen4_hc_weight(packed, layer.weight.shape[0])
+        assert weight.is_contiguous()
+        assert torch.equal(
+            weight.view(torch.int16), weights[weight.shape].view(torch.int16)
+        )
+    for actual, reference in zip(projections(), expected):
+        _assert_projection_bits(actual, reference)
+    with pytest.raises(NotImplementedError, match="single-copy SM70 Qwen4 HC"):
+        validate_weight_reload(module)
+    with pytest.raises(NotImplementedError, match="single-copy SM70 Qwen4 HC"):
+        refresh_derived_weights(module)
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize(
+    "disabled", ["QWEN38_HC_PREFER_REPLICATED", "QWEN38_BATCH_FASTPATH", "MTP_HC_BATCH"]
+)
+def test_qwen4_hc_single_copy_disabled(
+    qwen4_single_copy, cpu_hc_single_copy, monkeypatch, disabled
+):
+    config, _ = qwen4_single_copy
+    monkeypatch.setenv(f"VLLM_SM70_{disabled}", "0")
+    x = torch.randn((65, 8192), dtype=torch.float16)
+    for combined in (True, False):
+        module, layers = _load_hc_for_single_copy(config, "cpu", combined)
+        weights = [layer.weight for layer in layers]
+        with sm70_decode_graph_compilation():
+            decode = module._project(x[:1])
+            batch = module._project(x[:64])
+        prefill = module._project(x)
+        hc.release_qwen4_hc_weights(module)
+        for layer, weight in zip(layers, weights):
+            assert layer.weight is weight
+            assert weight.untyped_storage().nbytes() == weight.numel() * 2
+            assert not hasattr(layer, "_sm70_qwen38_hc_batch_packed")
+        _assert_projection_bits(module._project(x), prefill)
+        with sm70_decode_graph_compilation():
+            _assert_projection_bits(module._project(x[:1]), decode)
+            _assert_projection_bits(module._project(x[:64]), batch)
+    assert cpu_hc_single_copy._current_workspaces == [None]
+
+
+@torch.inference_mode()
+def test_qwen4_hc_single_copy_target_hook(
+    qwen4_single_copy, cpu_hc_single_copy, monkeypatch
+):
+    from vllm.models.qwen4_exp.nvidia.model import Qwen4ExpForCausalLM
+    from vllm.models.qwen4_exp.nvidia.mtp import Qwen4ExpMTP
+
+    config, _ = qwen4_single_copy
+    config.kernel_config.sm70_mtp_bounded_target_head = False
+    # Prep both target and draft packs via their shared loader. Only the
+    # target exposes the post-load hook used by MRv2.
+    target = Qwen4ExpForCausalLM.__new__(Qwen4ExpForCausalLM)
+    torch.nn.Module.__init__(target)
+    target.vllm_config = config
+    draft = Qwen4ExpMTP.__new__(Qwen4ExpMTP)
+    torch.nn.Module.__init__(draft)
+    target.model, target_layers = _load_hc_for_single_copy(config, "cpu", True)
+    draft.model, draft_layers = _load_hc_for_single_copy(config, "cpu", True)
+    monkeypatch.setattr(gemv, "prepare_qwen4_sm70_qpn8_inputs", lambda *_: None)
+    for model in (target, draft):
+        prepare = getattr(model, "prepare_sm70_bounded_target_head", None)
+        if prepare is not None:
+            prepare()
+    assert all(layer.weight.untyped_storage().nbytes() == 0 for layer in target_layers)
+    assert all(layer.weight.untyped_storage().nbytes() > 0 for layer in draft_layers)
+    assert all(hasattr(layer, "_sm70_qwen38_hc_batch_packed") for layer in draft_layers)
+
+
+@torch.inference_mode()
+@pytest.mark.parametrize("dim", [2048, 2560])
+def test_hc_single_copy_leaves_other_packs(
+    qwen4_single_copy, cpu_hc_single_copy, monkeypatch, dim
+):
+    config, _ = qwen4_single_copy
+    config.parallel_config.tensor_parallel_size = 4
+    if dim == 2048:
+        monkeypatch.setattr(hc, "get_tp_hc_ll", lambda: object())
+    module, layers = _load_hc_for_single_copy(config, "cpu", True, dim=dim)
+    weights = [layer.weight for layer in layers]
+    packs = [layer._sm70_qwen38_hc_batch_packed for layer in layers]
+    hc.release_qwen4_hc_weights(module)
+    validate_weight_reload(module)
+    for layer, weight, pack in zip(layers, weights, packs):
+        assert layer.weight is weight
+        assert layer._sm70_qwen38_hc_batch_packed is pack
+
+
+@pytest.mark.skipif(
+    not (
+        torch.cuda.is_available() and hc.current_platform.is_device_capability((7, 0))
+    ),
+    reason="CUDA SM70 required",
+)
+@torch.inference_mode()
+@pytest.mark.parametrize("combined", [True, False])
+def test_qwen4_tp2_hc_single_copy_bitwise(qwen4_single_copy, monkeypatch, combined):
+    config, ctx = qwen4_single_copy
+    workspace = WorkspaceManager(torch.device("cuda"))
+    monkeypatch.setattr(hc, "current_workspace_manager", lambda: workspace)
+    module, layers = _load_hc_for_single_copy(config, "cuda", combined)
+    x = torch.randn((2893, 8192), dtype=torch.float16, device="cuda").mul_(0.5)
+
+    def project(rows, decode):
+        ctx.is_uniform_decode = decode
+        ctx.additional_kwargs["qsa_has_prefill"] = not decode
+        with sm70_decode_graph_compilation(decode):
+            return module._project(x[:rows])
+
+    cases = [(m, True) for m in range(1, 65)] + [(m, False) for m in (65, 1024, 2893)]
+    expected = [project(*case) for case in cases]
+    hc.release_qwen4_hc_weights(module)
+    workspace.lock()
+    assert all(layer.weight.untyped_storage().nbytes() == 0 for layer in layers)
+    for case, reference in zip(cases, expected):
+        _assert_projection_bits(project(*case), reference)
+
+    # Capture both consumers of the shared workspace: M=1 unpacks, M=64
+    # uses the packed weights directly and borrows scratch for its partials.
+    torch.accelerator.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        one = project(1, True)
+        batch = project(64, True)
+    graph.replay()
+    _assert_projection_bits(one, expected[0])
+    _assert_projection_bits(batch, expected[63])

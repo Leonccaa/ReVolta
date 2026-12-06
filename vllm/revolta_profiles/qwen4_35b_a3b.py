@@ -35,9 +35,8 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
     # The Flash-Next TP4 batched-HC chain is built for hidden 2560 only, so
     # the MTP and DFlash2 verify batches (2..64 rows) reach a fused HC only
     # through the replicated packs. Custom all-reduce reports PCIe TP4 as
-    # fully connected, which would otherwise skip them. About 688.5 MiB more
-    # per rank for the target model; an admitted NVLink HC LL takes its own
-    # shard packs instead.
+    # fully connected, which would otherwise skip them. The target keeps the
+    # replicated packs resident. An admitted NVLink HC LL uses shard packs.
     # At TP4 the model has 4 key and 8 value GDN heads per rank. With FP8
     # weights and MTP3 on four PCIe V100s the native verifier raised
     # single-request decode from 50.8 to 51.9 verification steps per second.

@@ -36,6 +36,12 @@ _HC_RANK = 320
 _HC_HIDDEN = _HC_COUNT * _HC_DIM
 _QWEN4_HC_DIM = 2048
 _QWEN4_HC_RANK = 256
+_QWEN4_HC_WIDTH = _QWEN4_HC_DIM * _HC_COUNT
+_QWEN4_HC_DOWN_ROWS = _QWEN4_HC_RANK + 16
+_HC_RELOAD_ERROR = (
+    "Weight reload and updates are not supported with single-copy SM70 Qwen4 HC. "
+    "Use a cold model load with the new weights."
+)
 # Batched HC (Qwen4 and the Flash-Next TP4 FP32 concurrent chain) takes up
 # to 64 uniform decode rows.
 _HC_BATCH_MAX_ROWS = 64
@@ -67,7 +73,7 @@ def _mtp_batch_runtime_contract(vllm_config=None) -> bool:
 def _pack_hc_batch_weight(
     weight: torch.Tensor, role: str, rank: int | None
 ) -> torch.Tensor:
-    """Lossless batch packs; keep checkpoint layout for M1 and prefill."""
+    """Pack checkpoint FP16 weights for the batch kernels."""
     if weight.dtype != torch.float16 or (rank is not None and not 0 <= rank < 4):
         raise ValueError("HC batch packing requires FP16 and a TP4 rank")
     weight = weight.detach()
@@ -187,10 +193,71 @@ def _prepare_hc_batch_weight(layer: nn.Module) -> None:
 
 def refresh_hc_batch_weight(layer: nn.Module) -> None:
     """Repack after an in-place weight update, keeping the captured buffer."""
+    if getattr(layer, "_sm70_hc_weight_released", False):
+        raise NotImplementedError(_HC_RELOAD_ERROR)
     packed = layer._sm70_qwen38_hc_batch_packed
     _prepare_hc_batch_weight(layer)
     packed.copy_(layer._sm70_qwen38_hc_batch_packed)
     layer._sm70_qwen38_hc_batch_packed = packed
+
+
+def _qwen4_hc_weight_workspace() -> list[torch.Tensor]:
+    # Both matrices may be live in a fused projection. Their slots can be
+    # reused by the next op once the consumers on the current stream finish.
+    return current_workspace_manager().get_simultaneous(
+        ((_QWEN4_HC_DOWN_ROWS, _QWEN4_HC_WIDTH), torch.float16),
+        ((_QWEN4_HC_WIDTH, _QWEN4_HC_RANK), torch.float16),
+    )
+
+
+def release_qwen4_hc_weights(model: nn.Module) -> None:
+    """Drop checkpoint storage after the target's post-load processing."""
+    released = False
+    for layer in model.modules():
+        packed = getattr(layer, "_sm70_qwen38_hc_batch_packed", None)
+        if packed is None or getattr(layer, "_sm70_hc_weight_released", False):
+            continue
+        weight = layer.weight
+        # The replicated pack covers the entire matrix, plus padding for down.
+        if _QWEN4_HC_WIDTH not in weight.shape or packed.numel() < weight.numel():
+            continue
+        # Linear dispatch still needs the output size, dtype and device.
+        layer.weight = nn.Parameter(
+            weight.new_empty((weight.shape[0], 0)), requires_grad=False
+        )
+        layer._sm70_hc_weight_released = True
+        released = True
+    if released:
+        _qwen4_hc_weight_workspace()
+
+
+def hc_weight_source(layer: nn.Module) -> torch.Tensor:
+    if getattr(layer, "_sm70_hc_weight_released", False):
+        return layer._sm70_qwen38_hc_batch_packed
+    return layer.weight
+
+
+def restore_qwen4_hc_weight(source: torch.Tensor, rows: int) -> torch.Tensor:
+    """Use the row-major weight or unpack it into current-stream scratch."""
+    if source.ndim == 2:
+        return source
+    down, up = _qwen4_hc_weight_workspace()
+    if source.ndim == 6:
+        up.view(_HC_COUNT, _QWEN4_HC_DIM // 8, 8, _QWEN4_HC_RANK // 16, 2, 8).copy_(
+            source.permute(3, 0, 4, 1, 2, 5)
+        )
+        return up
+    tiles = source.permute(0, 3, 1, 2, 4)
+    full_tiles, tail_rows = divmod(rows, 32)
+    tiled_rows = full_tiles * 32
+    down[:tiled_rows].view(full_tiles, 32, _QWEN4_HC_WIDTH // 16, 2, 8).copy_(
+        tiles[:full_tiles]
+    )
+    if tail_rows:
+        down[tiled_rows:rows].view(tail_rows, _QWEN4_HC_WIDTH // 16, 2, 8).copy_(
+            tiles[full_tiles, :tail_rows]
+        )
+    return down[:rows]
 
 
 def _batch_runtime_ok(x, packed_down, packed_up, concurrent_batch=False) -> bool:
@@ -588,6 +655,7 @@ def _hc_down_silu_inject(
 def _sm70_hc_prefill_down(
     x: torch.Tensor, down_weight: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    down_weight = restore_qwen4_hc_weight(down_weight, _QWEN4_HC_DOWN_ROWS)
     rank = _HC_RANK_BY_WIDTH[down_weight.shape[1]]
     lora, injection = _hc_down_silu_inject(x, down_weight, True, rank)
     # The cuBLAS fallback returns a strided slice; the fake declares contiguous.
@@ -597,8 +665,9 @@ def _sm70_hc_prefill_down(
 def _sm70_hc_prefill_down_fake(
     x: torch.Tensor, down_weight: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    width = down_weight.shape[1] if down_weight.ndim == 2 else _QWEN4_HC_WIDTH
     return (
-        x.new_empty((*x.shape[:-1], _HC_RANK_BY_WIDTH[down_weight.shape[1]])),
+        x.new_empty((*x.shape[:-1], _HC_RANK_BY_WIDTH[width])),
         x.new_empty((*x.shape[:-1], _HC_COUNT)),
     )
 
@@ -614,6 +683,7 @@ def _sm70_hc_prefill_project(
     x: torch.Tensor, down_weight: torch.Tensor, up_weight: torch.Tensor
 ) -> tuple[torch.Tensor, torch.Tensor]:
     lora, injection = _sm70_hc_prefill_down(x, down_weight)
+    up_weight = restore_qwen4_hc_weight(up_weight, _QWEN4_HC_WIDTH)
     if (
         x.shape[0] >= 1536
         and x.dtype == torch.float16
@@ -660,12 +730,15 @@ def maybe_apply_sm70_hc_prefill_down(
     if (
         weight is None
         or weight.dtype != torch.float16
-        or weight.shape not in _HC_PREFILL_DOWN_SHAPES
+        or (
+            weight.shape not in _HC_PREFILL_DOWN_SHAPES
+            and not getattr(down_layer, "_sm70_hc_weight_released", False)
+        )
         or type(down_layer.quant_method)
         not in (UnquantizedLinearMethod, Qwen38SM70FP16LinearMethod)
     ):
         return None
-    return torch.ops.vllm.sm70_hc_prefill_down(x, weight)
+    return torch.ops.vllm.sm70_hc_prefill_down(x, hc_weight_source(down_layer))
 
 
 def _qwen4_replicated_hc_workspace(rows: int) -> list[torch.Tensor]:
@@ -813,6 +886,9 @@ def _qwen38_sm70_fp16_fused_hc(
     width = x.shape[-1]
     dim = width // _HC_COUNT
     rank = _QWEN4_HC_RANK if dim == _QWEN4_HC_DIM else _HC_RANK
+    if dim == _QWEN4_HC_DIM:
+        down_weight = restore_qwen4_hc_weight(down_weight, _QWEN4_HC_DOWN_ROWS)
+        up_weight = restore_qwen4_hc_weight(up_weight, _QWEN4_HC_WIDTH)
     if not _runtime_ok(x, down_weight, up_weight):
         # Preserve the ordinary projection and FP16 materialization boundaries
         # for prefill and any unsupported runtime shape. This fallback lives
@@ -1002,16 +1078,19 @@ def maybe_apply_qwen38_sm70_fp16_fused_hc(
         return None
     if down_weight.dtype != torch.float16 or up_weight.dtype != torch.float16:
         return None
-    if not _fused_hc_weights_match(down_weight, up_weight):
+    released = getattr(down_layer, "_sm70_hc_weight_released", False)
+    if not released and not _fused_hc_weights_match(down_weight, up_weight):
         return None
+    down_source = hc_weight_source(down_layer)
+    up_source = hc_weight_source(up_layer)
     if prefill_graph:
-        if down_weight.shape[1] != _QWEN4_HC_DIM * _HC_COUNT:
+        if not released and down_weight.shape[1] != _QWEN4_HC_WIDTH:
             return None
-        return torch.ops.vllm.sm70_hc_prefill_project(x, down_weight, up_weight)
+        return torch.ops.vllm.sm70_hc_prefill_project(x, down_source, up_source)
     return torch.ops.vllm.qwen38_sm70_fp16_fused_hc(
         x,
-        down_weight,
-        up_weight,
+        down_source,
+        up_source,
         getattr(down_layer, "_sm70_qwen38_hc_batch_packed", None),
         getattr(up_layer, "_sm70_qwen38_hc_batch_packed", None),
         getattr(down_layer, "_sm70_qwen38_hc_batch_concurrent", False),
@@ -1164,8 +1243,8 @@ def maybe_apply_qwen38_sm70_fp16_fused_hc_no_combine(
         return None
     return torch.ops.vllm.qwen38_sm70_fp16_fused_hc_no_combine(
         x,
-        down_layer.weight,
-        up_layer.weight,
+        hc_weight_source(down_layer),
+        hc_weight_source(up_layer),
         down_layer._sm70_qwen38_hc_batch_packed,
         up_layer._sm70_qwen38_hc_batch_packed,
     )
@@ -1185,6 +1264,8 @@ def _qwen38_sm70_fp16_fused_hc_no_combine(
         replicated = _apply_replicated_hc_batch(x, packed_down, packed_up, True)
         if replicated is not None:
             return replicated[0]
+        down_weight = restore_qwen4_hc_weight(down_weight, _QWEN4_HC_RANK)
+        up_weight = restore_qwen4_hc_weight(up_weight, _QWEN4_HC_WIDTH)
         if x.shape[0] == 1 and x.is_contiguous():
             # MTP follow-up drafts: the M=1 combine route's two Triton kernels.
             # Grid RANK leaves the injection store masked off.

@@ -55,6 +55,7 @@ from .ops.hc import (
     hc_silu,
 )
 from .sm70_fp16_hc import (
+    hc_weight_source,
     maybe_apply_qwen38_sm70_fp16_fused_hc,
     maybe_apply_qwen38_sm70_fp16_fused_hc_no_combine,
     maybe_apply_sm70_hc_prefill_down,
@@ -276,18 +277,15 @@ class GatedResidual(nn.Module):
             return
         down = self.input_mix_weight_down_block_inject
         up = self.input_mix_weight_up
-        # LL shard packs are derived decode buffers. The checkpoint linears
-        # retain the dense layout consumed by the sequence-parallel projection.
         self._sm70_hc_prefill_gathers = (
-            down.weight.shape == (272, 8192)
-            and up.weight.shape == (8192, 256)
-            and all(
-                type(layer.quant_method)
-                in (UnquantizedLinearMethod, Qwen38SM70FP16LinearMethod)
-                and layer.weight.dtype == torch.float16
-                and layer.weight.is_contiguous()
-                for layer in (down, up)
-            )
+            getattr(down, "_sm70_hc_weight_released", False)
+            or (down.weight.shape == (272, 8192) and up.weight.shape == (8192, 256))
+        ) and all(
+            type(layer.quant_method)
+            in (UnquantizedLinearMethod, Qwen38SM70FP16LinearMethod)
+            and layer.weight.dtype == torch.float16
+            and layer.weight.is_contiguous()
+            for layer in (down, up)
         )
 
     def _project(
@@ -298,8 +296,8 @@ class GatedResidual(nn.Module):
                 down = self.input_mix_weight_down_block_inject
                 return torch.ops.vllm.qwen4exp_sm70_hc_prefill_project_allgather(
                     xn,
-                    down.weight,
-                    self.input_mix_weight_up.weight,
+                    hc_weight_source(down),
+                    hc_weight_source(self.input_mix_weight_up),
                     getattr(down, "_sm70_hc_down_fixed_order", False),
                 )
             fused_fp16 = maybe_apply_qwen38_sm70_fp16_fused_hc(

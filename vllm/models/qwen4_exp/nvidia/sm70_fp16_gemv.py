@@ -577,6 +577,31 @@ direct_register_custom_op(
 )
 
 
+def _qwen4_sm70_hc_linear(
+    x: torch.Tensor, packed: torch.Tensor, rows: int, role: str, decode: bool
+) -> torch.Tensor:
+    from .sm70_fp16_hc import restore_qwen4_hc_weight
+
+    # Keep the shared weight view inside this op, through its last consumer.
+    weight = restore_qwen4_hc_weight(packed, rows)
+    if decode:
+        return _qwen38_sm70_fp16_gemv(x, weight, role)
+    return torch.nn.functional.linear(x, weight)
+
+
+def _qwen4_sm70_hc_linear_fake(
+    x: torch.Tensor, packed: torch.Tensor, rows: int, role: str, decode: bool
+) -> torch.Tensor:
+    return x.new_empty((*x.shape[:-1], rows))
+
+
+direct_register_custom_op(
+    op_name="qwen4_sm70_hc_linear",
+    op_func=_qwen4_sm70_hc_linear,
+    fake_impl=_qwen4_sm70_hc_linear_fake,
+)
+
+
 def _pack_qsa_input_weight(weight: torch.Tensor) -> torch.Tensor:
     return (
         weight.detach()
@@ -1028,6 +1053,14 @@ class Qwen38SM70FP16LinearMethod(UnquantizedLinearMethod):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if getattr(layer, "_sm70_hc_weight_released", False):
+            return torch.ops.vllm.qwen4_sm70_hc_linear(
+                x,
+                layer._sm70_qwen38_hc_batch_packed,
+                layer.weight.shape[0],
+                layer.prefix,
+                use_sm70_decode_graph_semantics(),
+            )
         # The first dynamic compile sees prefill (M > 1). Keep the M=1
         # decision inside the opaque op so decode does not inherit a baked-in
         # prefill branch.

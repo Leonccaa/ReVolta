@@ -39,7 +39,6 @@ from typing import TYPE_CHECKING
 import torch
 
 from vllm.config.compilation import CUDAGraphMode
-from vllm.distributed.parallel_state import abort_tp_lane_collectives
 from vllm.logger import init_logger
 from vllm.model_executor.offloader import get_offloader, set_offloader
 from vllm.utils.mem_utils import format_gib
@@ -676,6 +675,8 @@ class PrefillLane:
         except BaseException:
             # The other ranks are in, or about to enter, a collective this
             # rank will not join.
+            from vllm.distributed.parallel_state import abort_tp_lane_collectives
+
             abort_tp_lane_collectives()
             raise
         finally:
@@ -751,6 +752,8 @@ class PrefillLane:
         # The watchdog keeps watching while the lane drains: a chunk hung here
         # would otherwise block runtime.shutdown()'s join with nothing to
         # report it.
+        from vllm.distributed.parallel_state import abort_tp_lane_collectives
+
         abort_tp_lane_collectives()
         self.runtime.shutdown()
         self._watchdog_stop.set()

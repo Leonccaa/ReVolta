@@ -98,13 +98,17 @@ class PrefillLaneConfig:
     communicators of the lane's own. ``peer_copy`` copies through buffers the
     ranks share and synchronises the ranks on the CPU, so no lane kernel
     waits for another GPU and the lane cannot block the main path's
-    collectives; ``hang_timeout_s`` still applies."""
+    collectives. A lane collective that makes no progress for half of
+    ``hang_timeout_s`` (at most 60 s; 60 s with the hang check off) fails the
+    lane job on every rank, and the request returns to the main path. Not
+    available with PLE CPU offload: the lane then stays off."""
 
     peer_copy_staging_mib: int = Field(default=64, ge=1)
-    """With ``comm_backend="peer_copy"``: the largest payload of one lane
-    collective. Each GPU holds twice this much for each lane communicator (TP,
-    and DCP when DCP > 1), allocated when the lane starts. A larger payload
-    fails the lane request with the size it needed."""
+    """With ``comm_backend="peer_copy"``: the size of one staging slot. Each
+    GPU holds two slots for each lane communicator (TP, and DCP when DCP > 1),
+    allocated when the lane starts and kept until the worker exits, also when
+    the lane is given up during startup. A larger payload is sent in several
+    rounds."""
 
     post_kv_reserve_mib: int | None = Field(default=None, ge=0)
     """GPU memory set aside before the KV cache is sized, for what the lane

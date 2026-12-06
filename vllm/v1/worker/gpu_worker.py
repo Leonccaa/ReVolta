@@ -708,6 +708,26 @@ class Worker(WorkerBase):
         profile_result.torch_peak_increase = (
             profile_torch_peak - profile_result.before_profile.torch_peak
         )
+        if kv_cache_memory_bytes:
+            # Fixed KV cache with the lane: the main path's measured forward
+            # scratch plus the graph pools it captures later, from the warm
+            # decoder peak whether or not the profiler's graph estimate is on.
+            # finish_setup checks the lane against what is free beyond them.
+            from vllm.v1.worker.gpu.cudagraph_utils import (
+                get_sm70_cudagraph_memory_reserve,
+            )
+
+            lane = self._prefill_lane
+            assert lane is not None
+            lane.main_headroom = (
+                profile_result.torch_peak_increase
+                + get_sm70_cudagraph_memory_reserve(
+                    self.vllm_config.compilation_config.cudagraph_mode,
+                    cast(Any, self.model_runner).decoder_activation_peak,
+                )
+            )
+            lane.release_reserve()
+            return kv_cache_memory_bytes
         warmup_torch_residual = max(
             0,
             profile_result.before_profile.torch_memory
@@ -731,16 +751,6 @@ class Worker(WorkerBase):
             if envs.VLLM_MEMORY_PROFILER_ESTIMATE_CUDAGRAPHS
             else 0
         )
-        if kv_cache_memory_bytes:
-            # Fixed KV cache with the lane: the estimates the profiled path
-            # deducts, checked against what is free in finish_setup.
-            lane = self._prefill_lane
-            assert lane is not None
-            lane.main_headroom = (
-                profile_result.torch_peak_increase + cudagraph_memory_estimate_applied
-            )
-            lane.release_reserve()
-            return kv_cache_memory_bytes
 
         self.non_torch_memory = profile_result.non_torch_increase
         self.peak_activation_memory = profile_result.torch_peak_increase

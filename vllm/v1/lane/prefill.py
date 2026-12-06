@@ -61,7 +61,9 @@ from vllm.v1.worker.gpu.spec_decode.eagle.speculator import EagleSpeculator
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.v1.lane.jobs import LaneWriteHashes
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+        ReplicaWriteHashes,
+    )
     from vllm.v1.lane.partition import SmPartition
 
 logger = init_logger(__name__)
@@ -313,6 +315,9 @@ class PrefillLaneRunner(GPUModelRunner):
 class PrefillLane:
     """The prefill lane of one worker: its thread, scope and runner."""
 
+    _replica_hashes: dict[int, ReplicaWriteHashes]
+    _replica_dropped: dict[int, int]
+
     def __init__(
         self,
         main: GPUModelRunner,
@@ -489,6 +494,9 @@ class PrefillLane:
             )
             self.shutdown()
             return False
+        if store is not None and store.replica_debug is not None:
+            self._replica_hashes = {}
+            self._replica_dropped = {}
         logger.info(
             "Prefill lane ready: %s GiB used after the KV cache (of %d MiB set "
             "aside); %s GiB of lane buffers in all (frozen).",
@@ -503,23 +511,22 @@ class PrefillLane:
         store = self.runner.host_history
         compare_replicas = store is not None and store.replica_debug is not None
         for job in jobs:
-            hashes: LaneWriteHashes | None = {} if compare_replicas else None
-            self.runtime.submit(
-                job.job_id, functools.partial(self._run_job, job, hashes), hashes
-            )
+            if compare_replicas:
+                self._replica_hashes[job.job_id] = {}
+            self.runtime.submit(job.job_id, functools.partial(self._run_job, job))
 
-    def _run_job(self, job: LaneJob, hashes: LaneWriteHashes | None = None) -> None:
+    def _run_job(self, job: LaneJob) -> None:
         """Prefill the job chunk by chunk, each on the tier the main path's
         load gives at its start, then forget the request."""
         runner = self.runner
         new_req = job.new_req
-        debug = None
-        if hashes is not None:
+        store = runner.host_history
+        debug = store.replica_debug if store is not None else None
+        if debug is not None:
             from vllm.distributed import get_world_group
 
             rank = get_world_group().rank_in_group
-            assert runner.host_history is not None
-            debug = runner.host_history.replica_debug
+            hashes = self._replica_hashes[job.job_id]
         chunks = plan_chunks(
             new_req.num_computed_tokens,
             job.end,
@@ -555,9 +562,12 @@ class PrefillLane:
                     finally:
                         stream.synchronize()
                         if debug is not None:
-                            assert hashes is not None
-                            rows = debug.finish_step()
-                            hashes[lo, rank] = rows, debug.dropped
+                            hashes[lo, rank] = debug.finish_step()
+                            if debug.dropped:
+                                self._replica_dropped[job.job_id] = (
+                                    self._replica_dropped.get(job.job_id, 0)
+                                    + debug.dropped
+                                )
                 used[tier][0] += 1
                 used[tier][1] += time.perf_counter() - start
                 i = j
@@ -590,10 +600,24 @@ class PrefillLane:
         return int(value.item())
 
     def take_report(self, idle: bool) -> LaneReport:
-        return self.runtime.take_report(IDLE_WAIT_S if idle else 0.0)
+        report = self.runtime.take_report(IDLE_WAIT_S if idle else 0.0)
+        store = self.runner.host_history
+        if report and store is not None and store.replica_debug is not None:
+            # Runtime publishes completion after _run_job has stopped writing.
+            jobs = report.finished | report.failed
+            report.replica_write_hashes = {
+                job_id: self._replica_hashes.pop(job_id) for job_id in jobs
+            }
+            report.replica_write_dropped = sum(
+                self._replica_dropped.pop(job_id, 0) for job_id in jobs
+            )
+        return report
 
     def shutdown(self) -> None:
         self.runtime.shutdown()
+        view = self.runner.host_history
+        if view is not None:
+            view.replica_debug = None
         # The lane thread has exited; its layer bindings (host KV: views of
         # the host pages) go before the main runner closes the store.
         self.scope.state.clear()

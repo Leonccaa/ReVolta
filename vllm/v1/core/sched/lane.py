@@ -37,11 +37,13 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from vllm.config import VllmConfig
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+        ReplicaWriteHashes,
+    )
     from vllm.v1.core.history_block_pool import HistoryBlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.core.long_context_kv import LongContextGeometry
     from vllm.v1.kv_cache_interface import KVCacheGroupSpec
-    from vllm.v1.lane.jobs import LaneWriteHashes
     from vllm.v1.metrics.store import StoreMetrics
     from vllm.v1.outputs import ModelRunnerOutput
     from vllm.v1.request import Request
@@ -278,15 +280,18 @@ class PrefillLaneScheduler:
         self._last_step_at = now if self.jobs else None
         if not report:
             return []
+        metrics = self.store_metrics
+        if report.replica_write_hashes is not None and metrics is not None:
+            metrics.counters["host_kv_replica_dropped"] += report.replica_write_dropped
         to_free = []
         for job_id in sorted(report.finished | report.failed):
             state = self.jobs[job_id]
             state.failed = job_id in report.failed
             state.settled_at = now
             if report.replica_write_hashes is not None:
-                hashes = report.replica_write_hashes.pop(job_id, None)
-                if hashes is not None:
-                    self._settle_replica_writes(state, hashes)
+                self._settle_replica_writes(
+                    state, report.replica_write_hashes.pop(job_id)
+                )
             if self.host_pool is not None:
                 # Every rank's lane is done with the job's hot slots.
                 self.host_pool.return_lane(job_id)
@@ -297,30 +302,20 @@ class PrefillLaneScheduler:
         return to_free
 
     def _settle_replica_writes(
-        self, state: _LaneJobState, hashes: LaneWriteHashes
+        self, state: _LaneJobState, hashes: ReplicaWriteHashes
     ) -> None:
         metrics = self.store_metrics
-        if metrics is not None:
-            metrics.counters["host_kv_replica_dropped"] += sum(
-                dropped for _, dropped in hashes.values()
-            )
         if state.failed or state.aborted:
             if metrics is not None:
                 metrics.counters["host_kv_replica_unpaired"] += sum(
-                    len(writes)
-                    for rows, _ in hashes.values()
-                    for writes in rows.values()
+                    len(writes) for rows in hashes.values() for writes in rows.values()
                 )
             return
         from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
             _log_replica_write_differences,
         )
 
-        _log_replica_write_differences(
-            {key: rows for key, (rows, _) in hashes.items()},
-            metrics,
-            job_id=state.job.job_id,
-        )
+        _log_replica_write_differences(hashes, metrics, job_id=state.job.job_id)
 
     def promote(self, request: Request, kv_cache_manager: KVCacheManager) -> bool:
         """Return a request whose job every rank has reported to the main
@@ -408,7 +403,7 @@ class LaneReportAggregator:
         self._ready = LaneReport()
         # At most the scheduler's in-flight jobs, moved into _ready upon
         # the last rank's report and consumed at scheduler settlement.
-        self._hashes: dict[int, LaneWriteHashes] | None = None
+        self._hashes: dict[int, ReplicaWriteHashes] | None = None
 
     def aggregate(
         self, outputs: list[ModelRunnerOutput | None], output_rank: int = 0
@@ -422,6 +417,7 @@ class LaneReportAggregator:
                     self._hashes = {}
                 for job_id, hashes in report.replica_write_hashes.items():
                     self._hashes.setdefault(job_id, {}).update(hashes)
+                self._ready.replica_write_dropped += report.replica_write_dropped
             for job_id in report.finished:
                 self._count(job_id, failed=False)
             for job_id in report.failed:
@@ -443,11 +439,9 @@ class LaneReportAggregator:
             return
         self._remaining.pop(job_id, None)
         if self._hashes is not None:
-            hashes = self._hashes.pop(job_id, None)
-            if hashes is not None:
-                if self._ready.replica_write_hashes is None:
-                    self._ready.replica_write_hashes = {}
-                self._ready.replica_write_hashes[job_id] = hashes
+            if self._ready.replica_write_hashes is None:
+                self._ready.replica_write_hashes = {}
+            self._ready.replica_write_hashes[job_id] = self._hashes.pop(job_id)
         if job_id in self._failed:
             self._failed.discard(job_id)
             self._ready.failed.add(job_id)

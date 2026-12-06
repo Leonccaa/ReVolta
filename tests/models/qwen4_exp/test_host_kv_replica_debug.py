@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import gc
 import logging
 import os
+import weakref
 from collections import deque
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from queue import Queue
 from types import SimpleNamespace
 
@@ -130,6 +132,7 @@ def test_replica_hashes_compare_staged_and_uva_encoded_sources(caplog, private):
             store.close()
 
 
+@contextmanager
 def _lane_report(monkeypatch, job, rank, case):
     names = ["model.qsa", "mtp.qsa"]
     shape = HostHistoryShape(
@@ -163,6 +166,8 @@ def _lane_report(monkeypatch, job, rank, case):
         else:
             store.replica_debug = ReplicaWriteDebug(shape, names, store.device, 3)
             runtime.call(view.init_replica_debug, lane.full_chunk_limit)
+            lane._replica_hashes = {}
+            lane._replica_dropped = {}
             assert view.replica_debug is not store.replica_debug
             assert [len(r) for r in view.replica_debug.records] == [1024, 1024]
             assert [len(r) for r in store.replica_debug.records] == [3, 7]
@@ -215,15 +220,13 @@ def _lane_report(monkeypatch, job, rank, case):
         if case == "off":
             assert report.replica_write_hashes is None
         else:
-            [(window, (rows, dropped))] = report.replica_write_hashes[
-                job.job_id
-            ].items()
+            [(window, rows)] = report.replica_write_hashes[job.job_id].items()
             assert window == (job.new_req.num_computed_tokens, rank)
-            assert dropped == 0
+            assert report.replica_write_dropped == 0
             assert rows.keys() == {
                 (name, 3, row) for name in names for row in (11, 12, 13)
             }
-        return report
+        yield lane, report
     finally:
         runtime.shutdown()
         store.close()
@@ -235,7 +238,11 @@ def test_lane_replica_hashes(monkeypatch, caplog, case):
     scheduler.lane.store_metrics = metrics = StoreMetrics()
     _, issued = _issue(scheduler)
     (job,) = issued.lane_jobs
-    reports = [_lane_report(monkeypatch, job, rank, case) for rank in range(2)]
+    with (
+        _lane_report(monkeypatch, job, 0, case) as (_, first),
+        _lane_report(monkeypatch, job, 1, case) as (_, second),
+    ):
+        reports = [first, second]
     aggregator = LaneReportAggregator(world_size=2)
     out = aggregator.aggregate([_output(issued, reports[0]), _output(issued)])
     assert out.lane_report is None
@@ -281,7 +288,11 @@ def test_lane_unpaired_hashes_on_failure_or_same_step_abort(monkeypatch, caplog,
     scheduler.lane.store_metrics = metrics = StoreMetrics()
     request, issued = _issue(scheduler)
     (job,) = issued.lane_jobs
-    reports = [_lane_report(monkeypatch, job, rank, case) for rank in range(2)]
+    with (
+        _lane_report(monkeypatch, job, 0, case) as (_, first),
+        _lane_report(monkeypatch, job, 1, case) as (_, second),
+    ):
+        reports = [first, second]
     aggregator = LaneReportAggregator(world_size=2)
     engine = EngineCore.__new__(EngineCore)
     engine.scheduler = scheduler
@@ -320,3 +331,106 @@ def test_lane_unpaired_hashes_on_failure_or_same_step_abort(monkeypatch, caplog,
     assert metrics.counters["host_kv_replica_mismatched"] == 0
     assert metrics.counters["host_kv_replica_dropped"] == 0
     assert not any(r.message.startswith("Host KV") for r in caplog.records)
+
+
+def test_lane_releases_replica_hashes_after_settlement(monkeypatch):
+    scheduler = _scheduler()
+    scheduler.lane.store_metrics = metrics = StoreMetrics()
+    _, issued = _issue(scheduler)
+    (job,) = issued.lane_jobs
+    aggregator = LaneReportAggregator(world_size=2)
+
+    with (
+        _lane_report(monkeypatch, job, 0, "same") as (first_lane, first),
+        _lane_report(monkeypatch, job, 1, "same") as (second_lane, second),
+    ):
+        payload_ids = {
+            id(report.replica_write_hashes[job.job_id]) for report in (first, second)
+        }
+        out = aggregator.aggregate([_output(issued, first), _output(issued, second)])
+        scheduler.lane.update(out.lane_report)
+        assert metrics.counters["host_kv_replica_matched"] == 6
+        assert out.lane_report.replica_write_hashes == {}
+        # The context managers keep the worker reports alive. Drop their
+        # payloads while both lane threads are still waiting for work.
+        for lane, report in ((first_lane, first), (second_lane, second)):
+            report.replica_write_hashes.clear()
+            assert lane.runtime._thread.is_alive()
+            assert not lane.take_report(idle=False)
+        gc.collect()
+        assert not any(id(obj) in payload_ids for obj in gc.get_objects())
+
+
+def test_lane_releases_replica_debug_on_disable_and_shutdown(monkeypatch):
+    shape = HostHistoryShape(
+        num_blocks=4,
+        kernel_blocks_per_block=2,
+        kernel_block_tokens=8,
+        num_layers=2,
+        kv_heads=1,
+        head_dim=16,
+        dtype=torch.int8,
+        hot_slots=64,
+        max_requests=2,
+        selection_width=4,
+        max_write_rows=3,
+        row_groups=2,
+        layout_cache_dtype=INT8.name,
+        staged_writethrough=True,
+    )
+    names = ["model.qsa", "mtp.qsa"]
+    store = HostHistoryStore(shape, names, device="cpu")
+    store.replica_debug = ReplicaWriteDebug(shape, names, store.device, 3)
+    view = store.lane_view = HostHistoryRunnerView(store)
+
+    def allocated(_):
+        debug = view.replica_debug
+        return 0 if debug is None else sum(t.nbytes for t in debug.records)
+
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda _: (1 << 30, 0))
+    monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda _: 1 << 20)
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", allocated)
+    monkeypatch.setattr("vllm.v1.lane.prefill._any_rank", lambda flag: flag)
+
+    def check_shutdown(budget):
+        lane = object.__new__(PrefillLane)
+        lane.main = SimpleNamespace(device=store.device, host_history=store)
+        lane.runtime = _runtime()
+        lane.scope = lane.runtime.scope
+        lane.tiers = [None]
+        lane.workspace = SimpleNamespace(lock=lambda: None)
+        lane.full_chunk_limit = 1024
+        lane.post_kv_reserve = budget
+        lane.estimated_need_mib = 256
+        lane._post_kv_placeholder = None
+        refs = []
+
+        def bind_view(limit):
+            view.init_replica_debug(limit)
+            lane.runner.host_history = view
+            assert allocated(store.device) == 49_152
+            refs.append(weakref.ref(view.replica_debug))
+
+        lane.runner = SimpleNamespace(
+            host_history=None,
+            init_kv_cache_from_main=bind_view,
+            warmup=lambda tokens, profile: 0,
+        )
+        try:
+            assert lane.finish_setup() is bool(budget)
+            if budget:
+                assert view.replica_debug is not None
+                lane.shutdown()
+            assert not lane.runtime._thread.is_alive()
+            assert view.replica_debug is None
+            assert refs[0]() is None
+            assert store.replica_debug is not None
+        finally:
+            if lane.runtime._thread.is_alive():
+                lane.runtime.shutdown()
+
+    try:
+        check_shutdown(0)
+        check_shutdown(1)
+    finally:
+        store.close()

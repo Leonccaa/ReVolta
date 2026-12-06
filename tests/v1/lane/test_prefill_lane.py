@@ -264,6 +264,7 @@ def _tier_lane(monkeypatch, loads, end=20000):
         lane.main_load = loads[min(len(forwards), len(loads) - 1)]
 
     lane.runner = SimpleNamespace(
+        host_history=None,
         state_block_size=None,
         run_chunk=run_chunk,
         begin_job=lambda hot_ids: None,

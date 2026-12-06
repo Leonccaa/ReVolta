@@ -16,16 +16,13 @@ import queue
 import threading
 from collections.abc import Callable
 from concurrent.futures import Future
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import torch
 
 from vllm.logger import init_logger
 from vllm.v1.lane.jobs import LaneReport
 from vllm.v1.lane.scope import RunnerScope, lane_scope
-
-if TYPE_CHECKING:
-    from vllm.v1.lane.jobs import LaneWriteHashes
 
 logger = init_logger(__name__)
 
@@ -50,7 +47,6 @@ class LaneRuntime:
         self._num_pending = 0
         self._finished: set[int] = set()
         self._failed: set[int] = set()
-        self._replica_write_hashes: dict[int, LaneWriteHashes] | None = None
         self._thread = threading.Thread(target=self._loop, name=name, daemon=True)
         self._thread.start()
 
@@ -64,12 +60,7 @@ class LaneRuntime:
         self._queue.put(("call", fut, fn, args))
         return fut.result()
 
-    def submit(
-        self,
-        job_id: int,
-        run: Callable[[], None],
-        replica_write_hashes: LaneWriteHashes | None = None,
-    ) -> None:
+    def submit(self, job_id: int, run: Callable[[], None]) -> None:
         """Queue job ``job_id``; ``run()`` executes it on the lane thread."""
         ready = None
         if self.stream is not None:
@@ -77,7 +68,7 @@ class LaneRuntime:
             ready.record()
         with self._cond:
             self._num_pending += 1
-        self._queue.put(("job", job_id, run, ready, replica_write_hashes))
+        self._queue.put(("job", job_id, run, ready))
 
     def take_report(self, wait_s: float = 0.0) -> LaneReport:
         """Jobs completed since the last call.
@@ -89,13 +80,8 @@ class LaneRuntime:
         with self._cond:
             if wait_s and self._num_pending and not (self._finished or self._failed):
                 self._cond.wait(wait_s)
-            report = LaneReport(
-                finished=self._finished,
-                failed=self._failed,
-                replica_write_hashes=self._replica_write_hashes,
-            )
+            report = LaneReport(finished=self._finished, failed=self._failed)
             self._finished, self._failed = set(), set()
-            self._replica_write_hashes = None
         return report
 
     def shutdown(self) -> None:
@@ -119,7 +105,7 @@ class LaneRuntime:
                     except BaseException as e:  # noqa: BLE001
                         fut.set_exception(e)
                     continue
-                _, job_id, run, ready, replica_write_hashes = item
+                _, job_id, run, ready = item
                 failed = False
                 try:
                     if stream is not None:
@@ -135,8 +121,4 @@ class LaneRuntime:
                 with self._cond:
                     self._num_pending -= 1
                     (self._failed if failed else self._finished).add(job_id)
-                    if replica_write_hashes is not None:
-                        if self._replica_write_hashes is None:
-                            self._replica_write_hashes = {}
-                        self._replica_write_hashes[job_id] = replica_write_hashes
                     self._cond.notify_all()

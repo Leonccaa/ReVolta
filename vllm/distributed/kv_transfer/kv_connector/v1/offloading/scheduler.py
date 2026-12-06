@@ -80,8 +80,7 @@ def _log_replica_write_differences(
         peer = rank ^ 1
         second = reports.get((window, peer))
         if second is None:
-            if metrics is not None:
-                unpaired += sum(map(len, first.values()))
+            unpaired += sum(map(len, first.values()))
             continue
         if rank % 2:
             continue
@@ -92,13 +91,10 @@ def _log_replica_write_differences(
             if first_writes != second_writes:
                 layer, page, _ = row_key
                 mismatches[layer, page] = mismatches.get((layer, page), 0) + 1
-                if metrics is not None:
-                    differences = sum(
-                        x != y for x, y in zip(first_writes, second_writes)
-                    )
-                    mismatched += differences
-                    matched += min(len(first_writes), len(second_writes)) - differences
-                    unpaired += abs(len(first_writes) - len(second_writes))
+                differences = sum(x != y for x, y in zip(first_writes, second_writes))
+                mismatched += differences
+                matched += min(len(first_writes), len(second_writes)) - differences
+                unpaired += abs(len(first_writes) - len(second_writes))
             else:
                 matched += len(first_writes)
         for (layer, page), rows in sorted(mismatches.items()):

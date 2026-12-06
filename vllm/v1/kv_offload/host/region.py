@@ -22,14 +22,22 @@ class HostRegionLayout:
     num_pages: int
     num_workers: int
     main_bytes: int
+    """Physical K/V bytes per MAIN slot, including any extra MTP copies."""
     index_bytes: tuple[int, ...]
+    """Logical seal member sizes, one per view on each worker."""
     component_bytes: int = 0
     replicas: int = 1
+    private_main_layers: tuple[int, ...] = ()
+    private_index_members: tuple[int, ...] = ()
 
     @property
     def worker_bytes(self) -> int:
         return host_worker_page_bytes(
-            self.main_bytes + sum(self.index_bytes), self.component_bytes
+            self.main_bytes
+            + sum(self.index_bytes)
+            + (self.replicas - 1)
+            * sum(self.index_bytes[i] for i in self.private_index_members),
+            self.component_bytes,
         )
 
     @property
@@ -79,31 +87,47 @@ def host_region_layout(config: KVCacheConfig, instance_id: str) -> HostRegionLay
         raise ValueError("Host pages require one main KV group")
     group = groups[0]
     spec = group.kv_cache_spec
+    index_names = [name for name in group.layer_names if name not in names]
     sizes = tuple(
         (
             spec.kv_cache_specs[name]
             if isinstance(spec, UniformTypeKVCacheSpecs)
             else spec
         ).page_size_bytes
-        for name in group.layer_names
-        if name not in names
-    )
-    component_bytes = plan.geometry.host_component_bytes_per_block
-    worker_bytes = host_worker_page_bytes(
-        config.host_kv_page_size_bytes + sum(sizes), component_bytes
+        for name in index_names
     )
     replicas = plan.geometry.host_kv_replicas
-    num_pages = plan.host_pool_bytes // (
-        worker_bytes * plan.geometry.num_workers // replicas
+    private_main_layers: tuple[int, ...] = ()
+    private_index_members: tuple[int, ...] = ()
+    main_bytes = config.host_kv_page_size_bytes
+    if replicas > 1:
+        from vllm.models.qwen4_exp.common.qsa_cache import is_mtp_draft_prefix
+
+        private_main_layers = tuple(
+            i
+            for i, name in enumerate(config.host_kv_layers)
+            if is_mtp_draft_prefix(name)
+        )
+        private_index_members = tuple(
+            i for i, name in enumerate(index_names) if is_mtp_draft_prefix(name)
+        )
+        if private_main_layers:
+            # All layers bound by one HostHistoryStore have the same geometry.
+            main_bytes += (
+                (replicas - 1) * len(private_main_layers) * (main_bytes // len(names))
+            )
+    layout = HostRegionLayout(
+        instance_id,
+        0,
+        plan.geometry.num_workers,
+        main_bytes,
+        sizes,
+        plan.geometry.host_component_bytes_per_block,
+        replicas,
+        private_main_layers,
+        private_index_members,
     )
+    num_pages = plan.host_pool_bytes // layout.row_bytes
     if num_pages < 2:
         raise ValueError("Host pool needs ZERO_PAGE and at least one data page")
-    return HostRegionLayout(
-        instance_id,
-        num_pages,
-        plan.geometry.num_workers,
-        config.host_kv_page_size_bytes,
-        sizes,
-        component_bytes,
-        replicas,
-    )
+    return replace(layout, num_pages=num_pages)

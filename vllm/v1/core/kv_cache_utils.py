@@ -3615,6 +3615,23 @@ def get_long_context_geometry(
     # MTP draft pages live on the GPU for every history ID and travel in the
     # host row with the target's index pages (host_region_layout).
     mtp_bytes = sum(page for _, page in layout.mtp_tensors)
+    host_mtp_bytes = 0
+    if host_kv_replicas > 1:
+        host_mtp_bytes = (
+            mtp_bytes
+            + sum(
+                page
+                for name, page in zip(layout.main_kv_names, layout.main_kv_page_sizes)
+                if _is_mtp_layer(name)
+            )
+            + sum(
+                page
+                for name, page in zip(
+                    layout.compressed_names, layout.compressed_page_sizes
+                )
+                if _is_mtp_layer(name)
+            )
+        )
     geometry = LongContextGeometry(
         block_tokens=block_tokens,
         num_workers=workers,
@@ -3643,6 +3660,7 @@ def get_long_context_geometry(
         hot_layout_cache_dtype=hot_layout_cache_dtype,
         dcp_interleave=getattr(parallel, "cp_kv_cache_interleave_size", 1),
         host_kv_replicas=host_kv_replicas,
+        host_mtp_bytes_per_block=host_mtp_bytes,
     )
     settings = _long_context_settings(vllm_config)
     if settings is not None and settings.main_kv_placement == "host":

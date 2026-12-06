@@ -1149,6 +1149,11 @@ def create_host_page_ssd(
         "main_bytes": layout.main_bytes,
         "index_bytes": list(layout.index_bytes),
     }
+    if layout.private_main_layers or layout.private_index_members:
+        identity["mtp_private"] = {
+            "main_layers": list(layout.private_main_layers),
+            "index_members": list(layout.private_index_members),
+        }
     from vllm.v1.attention.kv_cache_view import (
         has_planar_kv_cache,
         kv_storage_metadata,

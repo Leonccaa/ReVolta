@@ -67,6 +67,8 @@ logger = init_logger(__name__)
 
 
 def _log_replica_write_differences(reports: ReplicaWriteHashes) -> None:
+    from vllm.models.qwen4_exp.common.qsa_cache import is_mtp_draft_prefix
+
     for (step, rank), first in reports.items():
         # TP is the innermost worker dimension and R=2 pairs adjacent ranks.
         if rank % 2 or (step, rank + 1) not in reports:
@@ -78,9 +80,15 @@ def _log_replica_write_differences(reports: ReplicaWriteHashes) -> None:
                 layer, page, _ = row_key
                 mismatches[layer, page] = mismatches.get((layer, page), 0) + 1
         for (layer, page), rows in sorted(mismatches.items()):
-            logger.warning(
-                "Host KV replica write mismatch: step=%d ranks=%d/%d "
-                "page=%d layer=%s rows=%d",
+            if is_mtp_draft_prefix(layer):
+                log = logger.info
+                message = "Host KV MTP private write differences"
+            else:
+                log = logger.warning
+                message = "Host KV replica write mismatch"
+            log(
+                "%s: step=%d ranks=%d/%d page=%d layer=%s rows=%d",
+                message,
                 step,
                 rank,
                 rank + 1,

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import logging
 import os
 
 import pytest
@@ -25,7 +26,8 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def test_replica_hashes_compare_staged_and_uva_encoded_sources(caplog):
+@pytest.mark.parametrize("private", [False, True], ids=["shared", "mtp"])
+def test_replica_hashes_compare_staged_and_uva_encoded_sources(caplog, private):
     shape = HostHistoryShape(
         num_blocks=4,
         kernel_blocks_per_block=2,
@@ -42,7 +44,7 @@ def test_replica_hashes_compare_staged_and_uva_encoded_sources(caplog):
         layout_cache_dtype=INT8.name,
         staged_writethrough=True,
     )
-    name = "mtp.qsa"
+    name = "mtp.qsa" if private else "model.qsa"
     names = [name]
     stores = [HostHistoryStore(shape, names, device="cpu") for _ in range(2)]
     try:
@@ -78,7 +80,8 @@ def test_replica_hashes_compare_staged_and_uva_encoded_sources(caplog):
                 # Recursive MTP writes use UVA and have at most one row per
                 # request, even when the decode replay is padded.
                 store.write_plan = None
-                for draft_slots in ([17, 27, -1], [18, 28, -1]):
+                draft_batches = ([17, 27, -1], [18, 28, -1]) if private else ()
+                for draft_slots in draft_batches:
                     store.layers[0].write_encoded(
                         key,
                         value,
@@ -88,21 +91,25 @@ def test_replica_hashes_compare_staged_and_uva_encoded_sources(caplog):
                         decode=True,
                     )
                 hashes = debug.finish_step()
-                assert hashes.keys() == {
-                    (name, 3, row) for row in (1, 2, 9, 10, 11, 12)
-                }
-                assert len(hashes[name, 3, 1]) == 2
-                assert hashes[name, 3, 1][-1] == hashes[name, 3, 2][0]
+                rows = (1, 2, 9, 10, 11, 12) if private else (1, 9, 10)
+                assert hashes.keys() == {(name, 3, row) for row in rows}
+                if private:
+                    assert len(hashes[name, 3, 1]) == 2
+                    assert hashes[name, 3, 1][-1] == hashes[name, 3, 2][0]
                 metadata = OffloadingWorkerMetadata()
                 metadata.replica_write_hashes = {(step, rank): hashes}
                 reports.append(metadata)
             merged = reports[0].aggregate(reports[1])
             assert isinstance(merged, OffloadingWorkerMetadata)
             assert merged.replica_write_hashes is not None
-            _log_replica_write_differences(merged.replica_write_hashes)
+            with caplog.at_level(logging.INFO):
+                _log_replica_write_differences(merged.replica_write_hashes)
             if step == 1:
-                assert "replica write mismatch" not in caplog.text
-        assert "step=2 ranks=0/1 page=3 layer=mtp.qsa rows=1" in caplog.text
+                assert not any("Host KV" in r.message for r in caplog.records)
+        logs = [r for r in caplog.records if "step=2 ranks=0/1" in r.message]
+        [record] = logs
+        assert record.levelno == (logging.INFO if private else logging.WARNING)
+        assert record.message.endswith(f"step=2 ranks=0/1 page=3 layer={name} rows=1")
     finally:
         for store in stores:
             store.close()

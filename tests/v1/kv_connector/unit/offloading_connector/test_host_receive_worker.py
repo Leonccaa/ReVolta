@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Real logical payload copies with CPU substitutes for CUDA streams/fences."""
 
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -26,7 +26,7 @@ from vllm.v1.attention.kv_cache_view import pack_page_payload
 from vllm.v1.kv_offload.base import GPULoadStoreSpec
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
 from vllm.v1.kv_offload.host import worker as receive_worker
-from vllm.v1.kv_offload.host.page_table import PageHandle
+from vllm.v1.kv_offload.host.page_table import PageHandle, SealTicket
 from vllm.v1.kv_offload.host.receive import (
     HostReceiveSpec,
     ReceiveEntry,
@@ -188,6 +188,66 @@ def test_mixed_restore_B_C_bitwise_and_padding_sentinels(receive):
     assert r.store.ready[8:16].all() and r.store.ready[40:48].all()
     assert not r.handler._copies
     assert r.worker.get_finished(set()) == (set(), set())
+
+
+def test_half_row_seal_and_restore_gpu_mtp_payloads(receive):
+    shape = receive.store.shape
+    size = 96
+    layout = HostRegionLayout(
+        uuid4().hex,
+        8,
+        4,
+        shape.page_bytes,
+        (size, size, size),
+        replicas=2,
+        private_index_members=(1, 2),
+    )
+    page = PageHandle(3, 0)
+    txn = ReceiveTxn(
+        1, "receiver", 1, (ReceiveEntry(0, ReceiveSource.NEW_LOAD, 1, 2, 1, page),)
+    )
+    owner = layout.open(None)
+    with ExitStack() as stack:
+        stack.callback(owner.cleanup)
+        source = {}
+        stores = {}
+        for rank in (2, 3):
+            store = HostHistoryStore(
+                shape, ["main"], device="cpu", region_layout=layout, rank=rank
+            )
+            stack.callback(store.close)
+            stores[rank] = store
+            store.bind_pages([(1, page.page_id)])
+            source[rank] = [
+                torch.arange(shape.num_blocks * size, dtype=torch.uint8).view(
+                    shape.num_blocks, size
+                )
+                + value
+                for value in (1, rank, rank + 4)
+            ]
+            store.seal([SealTicket(1, 1, 1, page, b"key", 1)], source[rank])
+
+        base = page.page_id * layout.row_bytes + layout.worker_bytes + layout.main_bytes
+        row = owner._base.view(torch.uint8)
+        for rank, store in stores.items():
+            restored = [torch.zeros_like(view) for view in source[rank]]
+            handler = HostReceiveHandler(MockOffloadingHandler(), store, restored)
+            assert handler.transfer_async(
+                1,
+                (
+                    HostReceiveSpec(CPULoadStoreSpec([]), txn),
+                    GPULoadStoreSpec([], [], []),
+                ),
+            )
+            handler.wait({1})
+            for i, offset in enumerate(
+                (0, (1 + rank % 2) * size, (3 + rank % 2) * size)
+            ):
+                assert torch.equal(
+                    row[base + offset : base + offset + size], source[rank][i][1]
+                )
+                assert torch.equal(restored[i][2], source[rank][i][1])
+        del row
 
 
 @pytest.mark.parametrize("failure", ["index-copy", "index-end", "state-submit"])

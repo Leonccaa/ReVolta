@@ -162,6 +162,8 @@ class LongContextGeometry:
     """In-flight prefill block budget and group count for request rounding."""
     host_kv_replicas: int = 1
     """Ranks sharing a MAIN slot. Component slots are always rank-local."""
+    host_mtp_bytes_per_block: int = 0
+    """Rank-private MTP bytes in a replicated MAIN page, per rank."""
 
     @property
     def hot_page_layout(self) -> KVPageLayout | None:
@@ -217,7 +219,9 @@ class LongContextGeometry:
         from vllm.v1.kv_offload.host.region import host_worker_page_bytes
 
         return self.num_workers * host_worker_page_bytes(
-            self.main_kv_bytes_per_block + self.logical_index_bytes_per_block,
+            self.main_kv_bytes_per_block
+            + self.logical_index_bytes_per_block
+            + (self.host_kv_replicas - 1) * self.host_mtp_bytes_per_block,
             self.host_component_bytes_per_block,
         )
 
@@ -686,6 +690,9 @@ class LongContextCapacityPlan:
                 f"STATE/DRAFT budget {self.host_component_pages:,} full rows "
                 f"({_fmt_gib(self.host_component_pages * geo.host_bytes_per_block)})"
             )
+            mtp_bytes = geo.num_workers * geo.host_mtp_bytes_per_block
+            if mtp_bytes:
+                host += f", MTP private {mtp_bytes:,} bytes/MAIN page"
         hot_details = (
             ""
             if self.hot_pool_unused
@@ -758,16 +765,20 @@ def plan_long_context_capacity(
     hot_pool_unused = main_kv_on_gpu and geometry.hot_selection_width is not None
     if not hot_pool_unused:
         settings.validate_settings()
+    replicas = (
+        geometry.host_kv_replicas
+        if settings.host_kv_dedup_replicas
+        and not main_kv_on_gpu
+        and geometry.dcp_world_size == 1
+        else 1
+    )
     geometry = replace(
         geometry,
         hot_staged_writethrough=not main_kv_on_gpu and settings.staged_writethrough,
-        host_kv_replicas=(
-            geometry.host_kv_replicas
-            if settings.host_kv_dedup_replicas
-            and not main_kv_on_gpu
-            and geometry.dcp_world_size == 1
-            else 1
-        ),
+        host_kv_replicas=replicas,
+        host_mtp_bytes_per_block=geometry.host_mtp_bytes_per_block
+        if replicas > 1
+        else 0,
     )
     if main_kv_on_gpu:
         # The reference arm retains its original admission sizing and never

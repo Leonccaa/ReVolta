@@ -58,7 +58,7 @@ def test_rank_dedup_and_gap_free_watermark():
 
 
 def test_half_rows_require_both_main_owners_to_retire():
-    table = HostPageTable(4, 2, half_rows=True)
+    table = HostPageTable(4, 4, half_rows=True)
     first = private(table, hid=1)
     left = private(table, hid=2)
     right = private(table, hid=3)
@@ -66,18 +66,19 @@ def test_half_rows_require_both_main_owners_to_retire():
 
     table.unbind(left, 2, 1, last_use=1)
     table.unbind(right, 3, 1, last_use=2)
-    table.complete_step(1, 0b11)
-    table.complete_step(2, 0b01)
+    table.complete_step(1, 0b1111)
+    # The last rank can still be reading its private MTP data on the right.
+    table.complete_step(2, 0b0111)
     assert table.num_free() == 1
     assert table.reserve(kind=PageKind.STATE) is None
-    table.complete_step(2, 0b10)
+    table.complete_step(2, 0b1000)
     component = table.reserve(kind=PageKind.STATE)
     assert component is not None and component.page_id == left.page_id
     table.start_io(component, 1)
     table.touch(component, 3)
     table.finish_io(component, 1)
     assert table.reserve() is None
-    table.complete_step(3, 0b11)
+    table.complete_step(3, 0b1111)
     assert table.available() == 2
     assert {private(table, hid=i).page_id for i in (2, 3)} == {2, 3}
 

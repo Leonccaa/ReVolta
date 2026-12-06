@@ -483,6 +483,7 @@ def _fake_main(model, enabled=True):
             enabled=enabled,
             sm_tiers=[56],
             main_reserved_sms=2,
+            main_coresident_sms=0,
             chunk_tokens=4096,
             chunk_tokens_full=6144,
         ),
@@ -537,6 +538,7 @@ def test_main_reserved_sms_default():
     config = PrefillLaneConfig(enabled=True)
     config.resolve({})
     assert config.main_reserved_sms == 2
+    assert config.main_coresident_sms == 0
     config = PrefillLaneConfig(enabled=True, main_reserved_sms=0)
     config.resolve({"main_reserved_sms": 4})
     assert config.main_reserved_sms == 0
@@ -592,6 +594,28 @@ def test_lane_off_when_a_tier_exceeds_the_full_tier(monkeypatch):
     assert PrefillLane.create(main, vllm_config) is None
     assert "larger than the full tier (76 of 80 SMs" in warnings[-1]
     assert released == [76, 78]
+
+
+def test_lane_caps_its_nccl_ctas(monkeypatch):
+    # 80 SMs, the main path needs 20 at once: each lane communicator gets 30.
+    from vllm.distributed import parallel_state
+
+    class Stop(Exception):
+        pass
+
+    caps: list[int] = []
+
+    def init_lane(nccl_max_ctas=None):
+        caps.append(nccl_max_ctas)
+        raise Stop
+
+    _stub_partitions(monkeypatch, [])
+    main, vllm_config, _ = _declared_main(monkeypatch, lambda flag: flag)
+    vllm_config.prefill_lane_config.main_coresident_sms = 20
+    monkeypatch.setattr(parallel_state, "init_tp_lane_group", init_lane)
+    with pytest.raises(Stop):
+        PrefillLane.create(main, vllm_config)
+    assert caps == [30]
 
 
 def test_lane_off_on_every_rank_when_one_rank_fails(monkeypatch):

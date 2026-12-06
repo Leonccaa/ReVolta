@@ -95,6 +95,12 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
     TP2_MTP_PLANAR_KV_DEFAULTS = {"VLLM_V2_CUDAGRAPH_MEM_MIB": "1500"}
 
     @classmethod
+    def prefill_lane_defaults(cls, ctx: RevoltaProfileContext) -> dict[str, Any]:
+        # The only main-path kernel that needs CTAs at once is the NVLink HC
+        # LL up kernel: 6 CTAs per 8-row group, 8 per V100 SM (cuobjdump).
+        return {"main_coresident_sms": 1}
+
+    @classmethod
     def admits_parallel(
         cls, tensor_parallel_size: int, decode_context_parallel_size: int
     ) -> bool:

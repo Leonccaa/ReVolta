@@ -442,8 +442,19 @@ class PrefillLane:
 
         from vllm.distributed.parallel_state import init_tp_lane_group
 
-        tp_lane = init_tp_lane_group()
-        logger.info("Prefill lane communicator: %s", tp_lane.unique_name)
+        # Lane NCCL kernels hold their SMs (one CTA each) while they wait for
+        # the other ranks; capping each lane communicator at half of what the
+        # main path's largest all-at-once kernel leaves keeps it startable.
+        assert config.main_coresident_sms is not None
+        max_ctas = max(1, (tiers[0].total_sms - config.main_coresident_sms) // 2)
+        tp_lane = init_tp_lane_group(nccl_max_ctas=max_ctas)
+        logger.info(
+            "Prefill lane communicator: %s, at most %d CTAs per NCCL kernel "
+            "(main_coresident_sms %d).",
+            tp_lane.unique_name,
+            max_ctas,
+            config.main_coresident_sms,
+        )
         chunk_limits = prefill_lane_chunk_limits(vllm_config)
         lane = cls(main, tiers, chunk_limits)
         logger.info(

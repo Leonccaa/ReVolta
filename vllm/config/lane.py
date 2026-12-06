@@ -19,6 +19,7 @@ _BUILTIN_DEFAULTS = {
     "post_kv_reserve_mib": None,
     "hang_timeout_s": 120.0,
     "main_reserved_sms": 2,
+    "main_coresident_sms": 0,
 }
 
 
@@ -70,6 +71,14 @@ class PrefillLaneConfig:
     needs room there for the blocks that must run at once, so a profile may
     raise this per interconnect. 0 runs the full tier as a plain stream on
     the whole GPU. None takes the model profile's value, else 2."""
+
+    main_coresident_sms: int | None = Field(default=None, ge=0)
+    """Most SMs one main-path kernel needs at once: a cooperative launch, or
+    CTAs that wait for each other. The lane's NCCL kernels wait for the other
+    ranks while they hold SMs, so each lane communicator is capped at half of
+    the SMs left over (ncclConfig_t maxCTAs, at most one CTA per SM), for the
+    lane's torch and PyNccl collectives together. None takes the model
+    profile's value, else 0."""
 
     max_jobs: int = Field(default=1, ge=1)
     """Lane jobs in flight at the same time."""

@@ -473,6 +473,7 @@ class GroupCoordinator:
         use_device_communicator: bool,  # whether to use device communicator
         use_message_queue_broadcaster: bool = False,
         group_name: str | None = None,
+        nccl_max_ctas: int | None = None,
     ):
         group_name = group_name or "anonymous"
         self.unique_name = _get_unique_name(group_name)
@@ -500,11 +501,18 @@ class GroupCoordinator:
         # unset keeps PyTorch's default.
         self._device_group_timeout = get_distributed_timeout_or_none()
 
+        # At most this many CTAs per NCCL kernel on this group's communicators
+        # (the torch process group's and PyNccl's); None leaves it to NCCL.
+        pg_options = None
+        if nccl_max_ctas is not None and str(torch_distributed_backend) == "nccl":
+            pg_options = torch.distributed.ProcessGroupNCCL.Options()
+            pg_options.config.max_ctas = nccl_max_ctas
         for ranks in group_ranks:
             device_group = torch.distributed.new_group(
                 ranks,
                 backend=torch_distributed_backend,
                 timeout=self._device_group_timeout,
+                pg_options=pg_options,
             )
             # a group with `gloo` backend, to allow direct coordination between
             # processes through the CPU.
@@ -544,11 +552,13 @@ class GroupCoordinator:
             device_comm_cls = resolve_obj_by_qualname(
                 current_platform.get_device_communicator_cls()
             )
+            extra = {} if nccl_max_ctas is None else {"nccl_max_ctas": nccl_max_ctas}
             self.device_communicator = device_comm_cls(
                 cpu_group=self.cpu_group,
                 device=self.device,
                 device_group=self.device_group,
                 unique_name=self.unique_name,
+                **extra,
             )
 
         from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
@@ -1574,6 +1584,7 @@ def init_model_parallel_group(
     use_message_queue_broadcaster: bool = False,
     group_name: str | None = None,
     use_device_communicator: bool = True,
+    nccl_max_ctas: int | None = None,
 ) -> GroupCoordinator:
     return GroupCoordinator(
         group_ranks=group_ranks,
@@ -1582,6 +1593,7 @@ def init_model_parallel_group(
         use_device_communicator=use_device_communicator,
         use_message_queue_broadcaster=use_message_queue_broadcaster,
         group_name=group_name,
+        nccl_max_ctas=nccl_max_ctas,
     )
 
 
@@ -1646,12 +1658,13 @@ def get_tp_group() -> GroupCoordinator:
 _TP_LANE: GroupCoordinator | None = None
 
 
-def init_tp_lane_group() -> GroupCoordinator:
+def init_tp_lane_group(nccl_max_ctas: int | None = None) -> GroupCoordinator:
     """Create the lane communicators (TP, and DCP when DCP > 1).
 
     Collective over the world group. CudaCommunicator enables the custom
     all-reduce backends only for the group named exactly "tp", so the lane only
-    talks NCCL and shares no buffers with the TP group.
+    talks NCCL and shares no buffers with the TP group. ``nccl_max_ctas`` caps
+    the CTAs of each lane NCCL kernel.
     """
     global _TP_LANE
     if _TP_LANE is None:
@@ -1667,6 +1680,7 @@ def init_tp_lane_group() -> GroupCoordinator:
             get_world_group().local_rank,
             torch.distributed.get_backend(tp.device_group),
             group_name="tp_lane",
+            nccl_max_ctas=nccl_max_ctas,
         )
     global _DCP_LANE
     if _DCP_LANE is None and _DCP is not None and _DCP.world_size > 1:
@@ -1684,6 +1698,7 @@ def init_tp_lane_group() -> GroupCoordinator:
             get_world_group().local_rank,
             torch.distributed.get_backend(_DCP.device_group),
             group_name="dcp_lane",
+            nccl_max_ctas=nccl_max_ctas,
         )
     return _TP_LANE
 

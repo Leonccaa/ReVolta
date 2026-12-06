@@ -77,6 +77,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         global_ranks: list[int] | None = None,
         global_world_size: int | None = None,
         tcp_store_group: StatelessProcessGroup | None = None,
+        nccl_max_ctas: int | None = None,
     ):
         super().__init__(
             cpu_group,
@@ -142,6 +143,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             self.pynccl_comm = PyNcclCommunicator(
                 group=self.cpu_group if tcp_store_group is None else tcp_store_group,
                 device=self.device,
+                max_ctas=nccl_max_ctas,
             )
             if is_symmetric_memory_enabled():
                 register_nccl_symmetric_ops(self.pynccl_comm)

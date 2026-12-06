@@ -131,7 +131,7 @@ class RevoltaModelProfile:
         """PrefillLaneConfig fields the profile fills when unset, by
         ctx.interconnect_mode (min_prompt_tokens, sm_tiers,
         chunk_tokens, chunk_tokens_full, post_kv_reserve_mib, hang_timeout_s,
-        main_reserved_sms)."""
+        main_reserved_sms, main_coresident_sms)."""
         return {}
 
     @classmethod

@@ -2649,3 +2649,18 @@ def test_other_models_still_admit_tp4_only(profile, which):
     cls = qwen38_flash_next() if which == "qfn" else model_profile(hy4_model())
     assert cls is not None and cls is not Qwen4_35BA3BProfile
     assert cls.admits_parallel(4, 1) and not cls.admits_parallel(2, 1)
+
+
+@pytest.mark.parametrize("profile_name,expected", [("flash_next", 20), ("qwen4", 1)])
+@pytest.mark.parametrize("mode", ["pex_p2p", "nvlink"])
+def test_lane_main_coresident_sms(profile_name, expected, mode):
+    from vllm.revolta_profiles import RevoltaProfileContext
+    from vllm.revolta_profiles.qwen38_flash_next import Qwen38FlashNextProfile
+
+    profile = {"flash_next": Qwen38FlashNextProfile, "qwen4": Qwen4_35BA3BProfile}
+    ctx = RevoltaProfileContext(
+        is_sm70=True, admitted=True, interconnect_mode=mode, serving=True
+    )
+    assert profile[profile_name].prefill_lane_defaults(ctx) == {
+        "main_coresident_sms": expected
+    }

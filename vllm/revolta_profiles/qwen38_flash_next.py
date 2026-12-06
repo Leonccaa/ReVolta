@@ -54,6 +54,14 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
     DFLASH2_K7_SCHEDULE = [(1, 3, 7), (4, 4, 3), (5, 8, 4)]
 
     @classmethod
+    def prefill_lane_defaults(cls, ctx: RevoltaProfileContext) -> dict[str, Any]:
+        # The largest main-path kernels that need all their CTAs at once, on
+        # V100 (cuobjdump of csrc): the cooperative HC kernels (MTP draft HC at
+        # 10 rows: 160 CTAs, 8 per SM; M = 1 up/mix push: 160 CTAs, 8 per SM)
+        # take 20 SMs; the NVLink HC LL up kernels take at most 13.
+        return {"main_coresident_sms": 20}
+
+    @classmethod
     def has_qsa_capability(cls, model_config: Any) -> bool:
         if qwen_qsa.has_qwen_qsa_capability(model_config):
             return True

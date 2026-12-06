@@ -355,6 +355,7 @@ def _fake_main(model, enabled=True):
         kernel_config=SimpleNamespace(
             long_context_kv=SimpleNamespace(enabled=False, main_kv_placement="host"),
             ple_disk_cascade_active=False,
+            sm70_fp8=SimpleNamespace(prefill_visible_dense_mm=None),
         ),
         kv_transfer_config=None,
         speculative_config=None,
@@ -410,11 +411,16 @@ def test_lane_off_when_host_kv_has_no_lane_view(monkeypatch):
         ("host_kv_other_connector", "KV connectors"),
         ("static_hot_pool", "static hot pool"),
         ("gpu_main_kv", "GPU main K/V"),
+        ("gpu_kv_offload", None),
         ("kv_connector", "KV connectors"),
-        ("dflash", "'dflash'"),
+        ("dflash", None),
+        ("dflash_no_kv_only", None),
+        ("eagle3", "'eagle3'"),
         ("no_kv_only", "KV-only"),
-        ("deferred_commit", "deferred commit"),
-        ("native_verify", "native MTP verifier"),
+        ("deferred_commit", None),
+        ("native_verify", None),
+        ("visible_dense_mm", "visible dense"),
+        ("online_qpn8", "online QPN8"),
     ],
 )
 def test_lane_unsupported_reason(monkeypatch, case, reason):
@@ -422,8 +428,13 @@ def test_lane_unsupported_reason(monkeypatch, case, reason):
 
     _, vllm_config = _fake_main(None)
     monkeypatch.setenv(
-        "VLLM_SM70_MTP_KV_ONLY_PREFILL", "0" if case == "no_kv_only" else "1"
+        "VLLM_SM70_MTP_KV_ONLY_PREFILL", "0" if case.endswith("no_kv_only") else "1"
     )
+    monkeypatch.setenv(
+        "VLLM_SM70_QWEN4_EXP_ONLINE_QPN8", "1" if case == "online_qpn8" else "0"
+    )
+    if case == "visible_dense_mm":
+        vllm_config.kernel_config.sm70_fp8.prefill_visible_dense_mm = True
     monkeypatch.setenv(
         "VLLM_SM70_MTP_GDN_NATIVE_VERIFY", "1" if case == "native_verify" else "0"
     )
@@ -432,8 +443,9 @@ def test_lane_unsupported_reason(monkeypatch, case, reason):
         "host_kv_other_connector": "LMCacheConnectorV1",
         "kv_connector": "LMCacheConnectorV1",
     }.get(case, "OffloadingConnector")
-    if host_kv or case == "kv_connector":
-        # Host KV comes with the OffloadingConnector it requires.
+    if host_kv or case in ("kv_connector", "gpu_kv_offload"):
+        # Host KV comes with the OffloadingConnector it requires; CPU KV
+        # offload (--kv-offloading-size) brings it with GPU KV.
         vllm_config.kv_transfer_config = SimpleNamespace(
             kv_connector=connector,
             kv_connector_extra_config={
@@ -449,7 +461,9 @@ def test_lane_unsupported_reason(monkeypatch, case, reason):
     )
     if case != "plain":
         vllm_config.speculative_config = SimpleNamespace(
-            method="dflash" if case == "dflash" else "mtp",
+            method=case.split("_")[0]
+            if case.startswith(("dflash", "eagle3"))
+            else "mtp",
             gdn_deferred_commit_metadata=case == "deferred_commit",
         )
     got = lane_unsupported_reason(vllm_config)
@@ -500,7 +514,10 @@ def test_small_chunk_limit_turns_the_lane_off():
     )
 
     cfg = SimpleNamespace(
-        kernel_config=SimpleNamespace(long_context_kv=SimpleNamespace(enabled=False)),
+        kernel_config=SimpleNamespace(
+            long_context_kv=SimpleNamespace(enabled=False),
+            sm70_fp8=SimpleNamespace(prefill_visible_dense_mm=None),
+        ),
         kv_transfer_config=None,
         speculative_config=None,
         scheduler_config=SimpleNamespace(max_num_batched_tokens=256),

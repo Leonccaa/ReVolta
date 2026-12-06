@@ -52,6 +52,7 @@ from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import ModelCudaGraphManager
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.model_states import init_model_state
+from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.eagle.cudagraph import (
     DecodeEagleCudaGraphManager,
     PrefillEagleCudaGraphManager,
@@ -111,11 +112,13 @@ class PrefillLaneRunner(GPUModelRunner):
         self._hc_sp_enabled = False
         if self.speculator is not None:
             spec, main_spec = self.speculator, main.speculator
-            assert isinstance(spec, EagleSpeculator)
-            assert isinstance(main_spec, EagleSpeculator)
-            # Shared draft model. EagleSpeculator.load_model would load a
-            # second one and rewrite the shared logits processor and static
-            # draft head, so none of it runs. share_mtp_topk_indices stays
+            assert isinstance(spec, (EagleSpeculator, DFlashSpeculator))
+            assert isinstance(main_spec, (EagleSpeculator, DFlashSpeculator))
+            assert type(main_spec) is type(spec)
+            # Shared draft model. load_model would load a second one (and,
+            # for Eagle, rewrite the shared logits processor and static draft
+            # head; for DFlash, allocate the dense draft logits the lane never
+            # samples), so none of it runs. share_mtp_topk_indices stays
             # False: the lane never flips the shared indexer's skip_topk.
             spec.model = main_spec.model
             spec.draft_attn_layer_names = main_spec.draft_attn_layer_names
@@ -149,7 +152,17 @@ class PrefillLaneRunner(GPUModelRunner):
             decode_query_len=self.decode_query_len,
         )
         spec = self.speculator
-        if spec is not None:
+        if isinstance(spec, DFlashSpeculator):
+            # As the main runner binds a draft-model speculator, without the
+            # query-pass graph manager: the lane only stores context K/V.
+            spec.set_attn(
+                self.model_state,
+                self.kv_cache_config,
+                self.block_tables,
+                self.input_buffers,
+                self.attn_groups,
+            )
+        elif spec is not None:
             assert isinstance(spec, EagleSpeculator)
             # EagleSpeculator.init_cudagraph_manager reads the global mode.
             spec.prefill_cudagraph_manager = PrefillEagleCudaGraphManager(
@@ -187,8 +200,9 @@ class PrefillLaneRunner(GPUModelRunner):
 
     def reserve_buffers(self) -> None:
         """Create the model's lane buffers that the profile warm-up does not
-        reach (the draft model runs KV-only prefill in the lane, which uses
-        no attention scratch)."""
+        reach (the draft model only prefills its context in the lane: KV-only
+        MTP prefill or DFlash context K/V, neither of which uses attention
+        scratch)."""
         reserve = lane_reserve(self.model)
         if reserve is not None:
             reserve(self.model)
@@ -210,9 +224,32 @@ class PrefillLaneRunner(GPUModelRunner):
         )
         state = self.execute_model_state
         self.execute_model_state = None
-        if self.speculator is not None and not profile:
-            assert isinstance(self.speculator, EagleSpeculator) and state is not None
-            self.speculator.run_kv_only_prefill(
+        spec = self.speculator
+        if isinstance(spec, DFlashSpeculator):
+            # The context K/V projection's peak belongs to the lane's, with
+            # and without attention (as the main runner's dummy run).
+            assert state is not None and self.sampler is not None
+            num_reqs = state.input_batch.num_reqs
+            spec.propose(
+                state.input_batch,
+                state.attn_metadata,
+                state.slot_mappings_by_layer,
+                state.hidden_states,
+                state.aux_hidden_states,
+                torch.ones(num_reqs, dtype=torch.int32, device=self.device),
+                torch.zeros(num_reqs, dtype=torch.int32, device=self.device),
+                self.req_states.last_sampled_tokens,
+                self.req_states.next_prefill_tokens,
+                self.sampler.sampling_states.temperature.gpu,
+                self.sampler.sampling_states.seeds.gpu,
+                dummy_run=True,
+                skip_attn_for_dummy_run=profile,
+                is_profile=profile,
+                num_speculative_tokens=0,
+            )
+        elif spec is not None and not profile:
+            assert isinstance(spec, EagleSpeculator) and state is not None
+            spec.run_kv_only_prefill(
                 num_tokens, state.attn_metadata, state.slot_mappings_by_layer, None
             )
         del state
@@ -340,7 +377,7 @@ class PrefillLane:
         spec = main.speculator
         if (
             reason is None
-            and spec is not None
+            and isinstance(spec, EagleSpeculator)
             and not getattr(spec.model, "supports_last_row_prefill", False)
         ):
             reason = "the draft model has no KV-only prefill"

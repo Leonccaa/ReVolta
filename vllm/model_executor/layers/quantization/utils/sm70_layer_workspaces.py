@@ -8,6 +8,9 @@ as a constant and the AOT artifact then carries the compiling process's
 address, so the next process writes through a stale pointer. Prepared layers
 register their workspace here under their prefix, which is the same in every
 process, and apply() calls the opaque ops below with the prefix.
+
+Layers share one workspace per device. A prefill lane dequantizes into its own
+copy (vllm.v1.lane.scope), made by its warm-up before memory profiling.
 """
 
 from collections.abc import MutableMapping
@@ -16,6 +19,7 @@ from typing import TypeVar
 import torch
 
 from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.v1.lane.scope import scoped_buffer
 
 # Layer prefix -> the workspace its kernels write through.
 _layer_workspaces: dict[str, torch.Tensor] = {}
@@ -57,6 +61,12 @@ def clear_layer_workspaces() -> None:
     _layer_workspaces.clear()
 
 
+def _workspace_ptr(layer_name: str) -> int:
+    """Address of the runner's copy of the workspace bound to ``layer_name``."""
+    workspace = _layer_workspaces[layer_name]
+    return scoped_buffer(workspace, "sm70_layer_workspace", workspace).data_ptr()
+
+
 def _sm70_fp8_qpn8_dispatch(
     out: torch.Tensor,
     layer_name: str,
@@ -72,7 +82,7 @@ def _sm70_fp8_qpn8_dispatch(
 
     sm70_ops.fp8_qpn8_dispatch_sm70_out(
         out,
-        _layer_workspaces[layer_name].data_ptr(),
+        _workspace_ptr(layer_name),
         x,
         codes,
         scales,
@@ -127,7 +137,7 @@ def _sm70_fp8_qpn8_dispatch_ba_split(
         a_out,
         qkvz_staging,
         ba_staging,
-        _layer_workspaces[layer_name].data_ptr(),
+        _workspace_ptr(layer_name),
         x,
         codes,
         scales,
@@ -175,7 +185,7 @@ def _sm70_fp8_prefill_dispatch(
 
     sm70_ops.fp8_gemm_sm70_prefill_dispatch_out(
         out,
-        _layer_workspaces[layer_name].data_ptr(),
+        _workspace_ptr(layer_name),
         x,
         weight,
         scales,
@@ -224,7 +234,7 @@ def _sm70_nvfp4_qpn4_dispatch(
 
     sm70_ops.nvfp4_qpn4_dispatch_sm70_out(
         out,
-        _layer_workspaces[layer_name].data_ptr(),
+        _workspace_ptr(layer_name),
         x,
         codes,
         scales,

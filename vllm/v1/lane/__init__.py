@@ -25,15 +25,24 @@ def lane_unsupported_reason(vllm_config) -> str | None:
         # The lane borrows each job's hot slots from the shared hot region.
         return "the host KV static hot pool is not supported by the lane"
     transfer = vllm_config.kv_transfer_config
-    # Host KV runs with the OffloadingConnector (state and draft transfers);
-    # the lane takes only requests without external hits.
-    if transfer is not None and not (
-        host_kv and transfer.kv_connector == "OffloadingConnector"
-    ):
+    # CPU KV offload (and host KV's state and draft transfers) use the
+    # OffloadingConnector. The lane takes only requests without external
+    # hits; the connector fences the job's blocks and stores them once the
+    # request is back on the main path.
+    if transfer is not None and transfer.kv_connector != "OffloadingConnector":
         return (
-            "KV connectors are not supported by the lane (with host KV, "
-            "only the OffloadingConnector)"
+            "KV connectors other than the OffloadingConnector are not "
+            "supported by the lane"
         )
+    # These pass the shared per-device dequant workspace from traced code, not
+    # through the opaque ops that give the lane its own copy.
+    visible_dense_mm = vllm_config.kernel_config.sm70_fp8.prefill_visible_dense_mm
+    if visible_dense_mm is None:
+        visible_dense_mm = envs.VLLM_SM70_FP8_PREFILL_VISIBLE_DENSE_MM
+    if visible_dense_mm:
+        return "the SM70 FP8 visible dense prefill MM is not supported by the lane"
+    if envs.VLLM_SM70_QWEN4_EXP_ONLINE_QPN8:
+        return "SM70 Qwen4Exp online QPN8 is not supported by the lane"
     if prefill_lane_chunk_limits(vllm_config)[0] < MIN_LANE_CHUNK_TOKENS:
         return (
             f"lane chunks would be under {MIN_LANE_CHUNK_TOKENS} tokens "
@@ -42,17 +51,16 @@ def lane_unsupported_reason(vllm_config) -> str | None:
     spec = vllm_config.speculative_config
     if spec is None:
         return None
-    if spec.method != "mtp":
-        return f"draft method {spec.method!r} is not supported by the lane (MTP only)"
-    if not envs.VLLM_SM70_MTP_KV_ONLY_PREFILL:
+    # The lane prefills only the draft's context: MTP writes its K/V without
+    # drafting (KV-only prefill); DFlash projects and stores its context K/V
+    # (propose with no speculative tokens).
+    if spec.method not in ("mtp", "dflash"):
+        return (
+            f"draft method {spec.method!r} is not supported by the lane "
+            "(MTP and DFlash only)"
+        )
+    if spec.method == "mtp" and not envs.VLLM_SM70_MTP_KV_ONLY_PREFILL:
         return "the lane needs KV-only MTP draft prefill"
-    if spec.gdn_deferred_commit_metadata:
-        # The GDN layers are bound to one runner's replay state at a time.
-        return "GDN deferred commit metadata is not supported by the lane"
-    if envs.VLLM_SM70_MTP_GDN_NATIVE_VERIFY:
-        # The fused-norm verify passes its gate input through attributes of
-        # the shared GDN layer (_sm70_fused_norm_z); design doc, section 7.
-        return "the GDN native MTP verifier is not supported by the lane"
     return None
 
 

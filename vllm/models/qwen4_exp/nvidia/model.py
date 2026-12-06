@@ -2216,6 +2216,9 @@ _QWEN4EXP_LANE_SCOPED = (
     "QSAIndexer.skip_topk",
     "flash_attn_v100 cu_seqlens cache key",
     "SharedExperts output slots",
+    "QwenGatedDeltaNetAttention fused-norm z (_sm70_fused_norm_z)",
+    "QwenGatedDeltaNetAttention deferred replay binding (_native_spec_replay)",
+    "sm70_fp8 exact-dense and QPN8 FP8 dequant workspaces",
 )
 register_lane_support(
     Qwen4ExpForCausalLM, _QWEN4EXP_LANE_SCOPED, reserve=_reserve_lane_buffers

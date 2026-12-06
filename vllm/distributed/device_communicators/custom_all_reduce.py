@@ -705,27 +705,30 @@ class CustomAllreduce:
                 "payloads through %d KiB.",
                 _SM70_TP2_PUSH_MAX_BYTES // 1024,
             )
-        if (
-            envs.VLLM_SM70_TP4_PUSH_ALLREDUCE
-            and world_size == 4
+        sm70_tp4_group = (
+            world_size == 4
             and fully_connected
             and current_platform.is_cuda()
             and device_capability is not None
             and device_capability.major == 7
             and device_capability.minor == 0
-        ):
+        )
+        policy = None
+        if sm70_tp4_group:
             from vllm.config import get_current_vllm_config_or_none
 
             config = get_current_vllm_config_or_none()
-            model = None if config is None else config.model_config
-            policy = Sm70Tp4PushPolicy.resolve(
-                None if config is None else config.kernel_config,
-                decision.mode,
-                None if model is None else model.get_hidden_size(),
-            )
+            if envs.VLLM_SM70_TP4_PUSH_ALLREDUCE:
+                model = None if config is None else config.model_config
+                policy = Sm70Tp4PushPolicy.resolve(
+                    None if config is None else config.kernel_config,
+                    decision.mode,
+                    None if model is None else model.get_hidden_size(),
+                )
             # Every rank must route each captured payload the same way, or the
             # collective hangs; the interconnect consensus above does not see
-            # the push limits and switches.
+            # the push switch and limits. Every rank of the group takes part,
+            # including a rank with push turned off.
             policies: list[Sm70Tp4PushPolicy | None] = [None] * world_size
             dist.all_gather_object(policies, policy, group=group)
             if any(other != policy for other in policies):
@@ -734,6 +737,7 @@ class CustomAllreduce:
                     f"{policies}. Give every rank the same kernel config and "
                     "VLLM_SM70_* environment."
                 )
+        if policy is not None:
             self.sm70_tp4_push_policy = policy
             push_buffer_size = ops.sm70_tp4_push_allreduce_buffer_size()
             if (

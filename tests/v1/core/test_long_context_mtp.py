@@ -18,6 +18,7 @@ import torch
 
 from vllm.config.kernel import LongContextKVConfig
 from vllm.v1.core.kv_cache_utils import (
+    generate_scheduler_kv_cache_config,
     get_kv_cache_configs,
     get_kv_cache_groups,
     get_long_context_geometry,
@@ -387,6 +388,52 @@ def test_sharded_draft_main_follows_draft_main_placement():
     assert (
         host.long_context_plan.gpu_history_blocks
         > gpu.long_context_plan.gpu_history_blocks
+    )
+
+
+def test_dcp1_gpu_draft_kv_and_index_are_private_main_seal_members():
+    baseline = settings(draft_main_placement="gpu", host_kv_dedup_replicas=False)
+    configs = []
+    specs = mtp_specs()
+    for dedup in (False, True):
+        config = mtp_config(
+            max_model_len=2 * SPAN,
+            long_context=replace(baseline, host_kv_dedup_replicas=dedup),
+        )
+        config.model_config.original_max_model_len = config.model_config.max_model_len
+        config.parallel_config.decode_context_parallel_size = 1
+        config.model_config.get_total_num_kv_heads = lambda: 2
+        local_specs = {
+            name: replace(spec, block_size=SPAN)
+            if type(spec) is FullAttentionSpec
+            else spec
+            for name, spec in specs.items()
+        }
+        (cfg,) = get_kv_cache_configs(config, [local_specs], [GPU_BUDGET])
+        configs.append(cfg)
+
+    legacy, cfg = configs
+    layout = host_region_layout(cfg, "gpu-draft")
+    old = host_region_layout(legacy, "gpu-draft")
+    names = [
+        n
+        for n in cfg.kv_cache_groups[cfg.host_kv_group_id].layer_names
+        if n not in cfg.host_kv_layers
+    ]
+    assert layout.main_bytes == old.main_bytes
+    assert layout.index_bytes == old.index_bytes
+    assert layout.private_main_layers == ()
+    assert {names[i] for i in layout.private_index_members} == {
+        DRAFT,
+        f"{DRAFT}.compressed",
+    }
+    assert cfg.long_context_plan.geometry.host_mtp_bytes_per_block == sum(
+        layout.index_bytes[i] for i in layout.private_index_members
+    )
+    assert layout.row_bytes * 2 == cfg.long_context_plan.geometry.host_bytes_per_block
+    assert (
+        host_region_layout(generate_scheduler_kv_cache_config([cfg]), "gpu-draft")
+        == layout
     )
 
 

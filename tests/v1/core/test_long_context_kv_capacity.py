@@ -12,6 +12,10 @@ import pytest
 import torch
 
 from vllm.config.kernel import KernelConfig, LongContextKVConfig
+from vllm.models.qwen4_exp.nvidia.host_kv.history import (
+    HostHistoryShape,
+    HostHistoryStore,
+)
 from vllm.v1.core.kv_cache_utils import (
     generate_scheduler_kv_cache_config,
     get_kv_cache_configs,
@@ -37,6 +41,8 @@ from .long_context_kv_utils import (
     MI,
     POOL_BLOCK_BYTES,
     SPAN,
+    mtp_config,
+    mtp_specs,
     production_config,
     production_specs,
 )
@@ -71,20 +77,25 @@ def geometry(*, max_model_len=MI, speculative_blocks=7, num_spec=7):
 @pytest.mark.parametrize("dedup", [False, True])
 @pytest.mark.parametrize("dcp", [1, 2])
 @pytest.mark.parametrize("replicas", [1, 2])
-def test_host_replica_addresses(dedup, dcp, replicas):
+@pytest.mark.parametrize("mtp", [False, True])
+def test_host_replica_addresses(dedup, dcp, replicas, mtp):
     settings = LongContextKVConfig(
         enabled=True,
         host_kv_dedup_replicas=dedup,
         host_pool_tokens=17 * SPAN,
         hot_pool_gib=0.3,
     )
-    config = production_config(
+    config = (mtp_config if mtp else production_config)(
         long_context=settings, max_model_len=2 * SPAN, max_num_seqs=1
     )
     config.model_config.original_max_model_len = config.model_config.max_model_len
     config.parallel_config.decode_context_parallel_size = dcp
     config.model_config.get_total_num_kv_heads = lambda: WORKERS // replicas
-    specs = production_specs(drafter=False, speculative_blocks=0)
+    specs = (
+        mtp_specs(shard_draft=True)
+        if mtp
+        else production_specs(drafter=False, speculative_blocks=0)
+    )
     specs = {
         name: replace(spec, block_size=SPAN // dcp)
         if type(spec) is FullAttentionSpec
@@ -108,42 +119,119 @@ def test_host_replica_addresses(dedup, dcp, replicas):
         assert plan.describe() == baseline.long_context_plan.describe()
     else:
         assert layout.num_pages == 18 + 2 * plan.host_component_pages
-    # Keep the fixture's actual strides and payloads with a small mmap.
+    # Keep the planned strides and payloads with a small mmap.
     layout = replace(layout, num_pages=8)
-    width = layout.worker_bytes
+    group = cfg.kv_cache_groups[cfg.host_kv_group_id]
+    names = cfg.host_kv_layers
+    index_names = [name for name in group.layer_names if name not in names]
+    sizes = [specs[name].page_size_bytes for name in index_names]
+    private_main = mtp and effective == 2
+    extra = (
+        sum(
+            specs[name].page_size_bytes
+            for name in (*names, *index_names)
+            if name.startswith("mtp.")
+        )
+        if private_main
+        else 0
+    )
+    width = (
+        (
+            max(
+                cfg.host_kv_page_size_bytes + sum(sizes) + extra, layout.component_bytes
+            )
+            + 15
+        )
+        // 16
+        * 16
+    )
     stride = WORKERS * width // effective
-    offsets: dict[int, list[int]] = {p: [] for p in (2, 3, 4, 6)}
+    assert stride == layout.row_bytes == plan.geometry.host_bytes_per_block // effective
+    assert layout.worker_bytes == width
+    assert plan.geometry.host_mtp_bytes_per_block == extra
+    shape = HostHistoryShape(
+        num_blocks=4,
+        kernel_blocks_per_block=SPAN // dcp // 16,
+        kernel_block_tokens=16,
+        num_layers=len(names),
+        kv_heads=1,
+        head_dim=256,
+        dtype=torch.uint8,
+        hot_slots=16,
+        max_requests=1,
+        selection_width=4,
+        max_write_rows=1,
+        row_groups=1,
+        tail_groups=0,
+        dcp_world_size=dcp,
+    )
+    layer_bytes = 16 * 2 * 256
+    physical_layers = len(names) + int(private_main)
+    intervals: dict[tuple, set[tuple[int, int]]] = {}
+
+    def check(view, base, expected, key):
+        start = view.data_ptr() - base
+        assert start == expected
+        intervals.setdefault(key, set()).add((start, start + view.nbytes))
+
     owner = layout.open(None)
     try:
         for rank in range(WORKERS):
-            region = layout.open(rank)
+            store = HostHistoryStore(
+                shape, names, device="cpu", region_layout=layout, rank=rank
+            )
             try:
+                region = store.region
                 base = region._base.data_ptr()
-                main = region.create_next_view(layout.main_bytes)
-                index = region.create_next_view(layout.index_bytes[0])
                 component = region.create_view_at(0, layout.component_bytes)
                 # MAIN pages at 2,3, STATE at 4 and DRAFT at 6. Use the
                 # component transport's actual pointer computation.
                 for page_id in (2, 3):
                     offset = page_id * stride + (rank // effective) * width
-                    assert main[page_id].data_ptr() - base == offset
-                    assert (
-                        index[page_id].data_ptr() - base == offset + layout.main_bytes
+                    for i, name in enumerate(names):
+                        private = private_main and name.startswith("mtp.")
+                        slot = len(names) if private and rank % 2 else i
+                        for subpage in range(shape.kernel_blocks_per_block):
+                            check(
+                                store.layer(name).host_view[page_id, subpage],
+                                base,
+                                offset
+                                + (subpage * physical_layers + slot) * layer_bytes,
+                                (page_id, name, subpage, private),
+                            )
+                    offset += (
+                        shape.kernel_blocks_per_block * physical_layers * layer_bytes
                     )
-                    offsets[page_id].append(offset)
+                    for name, size, index in zip(
+                        index_names, sizes, store.index_payloads
+                    ):
+                        private = private_main and name.startswith("mtp.")
+                        check(
+                            index[page_id],
+                            base,
+                            offset + (rank % 2) * size * int(private),
+                            (page_id, name, -1, private),
+                        )
+                        offset += size * (2 if private else 1)
                 ptrs = np.empty(2, dtype=np.int64)
                 compute_sub_block_ptrs(np.array([4, 6]), 1, ptrs, component)
                 for page_id, ptr in zip((4, 6), ptrs.tolist()):
                     offset = page_id * stride + rank * width
                     assert ptr - base == offset
-                    offsets[page_id].append(offset)
+                    check(
+                        component[page_id],
+                        base,
+                        offset,
+                        (page_id, "component", -1, True),
+                    )
             finally:
-                del main, index, component
-                region.cleanup()
-        for page_id, slots in offsets.items():
-            expected = WORKERS // effective if page_id in (2, 3) else WORKERS
-            assert len(set(slots)) == expected
-        occupied = sorted((offsets[p][0], offsets[p][-1] + width) for p in offsets)
+                del component
+                store.close()
+        for (_, _, _, private), ranges in intervals.items():
+            assert len(ranges) == (WORKERS if private else WORKERS // effective)
+        occupied = sorted(
+            interval for ranges in intervals.values() for interval in ranges
+        )
         assert all(a[1] <= b[0] for a, b in zip(occupied, occupied[1:]))
     finally:
         owner.cleanup()
@@ -163,11 +251,11 @@ def test_host_replica_switch_inert_on_gpu():
 
 
 @pytest.mark.parametrize(
-    "pool_gib,span,layers,state_pages,legacy_pages,main_pages",
-    [(64, 1072, 11, 272, 2634, 4723), (107, 1616, 13, 128, 2472, 4687)],
+    "pool_gib,span,layers,state_pages,legacy_pages,shared_pages,private_pages",
+    [(64, 1072, 11, 272, 2634, 4723, 4285), (107, 1616, 13, 128, 2472, 4687, 4333)],
 )
 def test_host_replica_capacity(
-    pool_gib, span, layers, state_pages, legacy_pages, main_pages
+    pool_gib, span, layers, state_pages, legacy_pages, shared_pages, private_pages
 ):
     # INT8 planar K/V uses 520 B per rank-local token and layer. The INT8
     # index stores 132 B per compressed group of four. One layer is MTP.
@@ -187,15 +275,21 @@ def test_host_replica_capacity(
         enabled=True, host_store_gib=pool_gib, state_blocks=state_pages
     )
     before = plan_long_context_capacity(settings, geo, GPU_BUDGET, 16)
-    after = plan_long_context_capacity(
-        replace(settings, host_kv_dedup_replicas=True), geo, GPU_BUDGET, 16
-    )
+    dedup = replace(settings, host_kv_dedup_replicas=True)
+    shared = plan_long_context_capacity(dedup, geo, GPU_BUDGET, 16)
+    mtp_bytes = span * 553
+    private_geo = replace(geo, host_mtp_bytes_per_block=mtp_bytes)
+    after = plan_long_context_capacity(dedup, private_geo, GPU_BUDGET, 16)
+    assert before == plan_long_context_capacity(settings, private_geo, GPU_BUDGET, 16)
     assert before.host_history_blocks == legacy_pages
-    assert after.host_page_blocks == main_pages
+    assert shared.host_page_blocks == shared_pages
+    assert after.host_page_blocks == private_pages
     assert after.host_component_pages == state_pages
-    assert after.host_pool_bytes == before.host_pool_bytes <= pool_gib * GiB
-    assert f"MAIN {main_pages:,} pages" in after.describe()
-    assert f"{span:,} tokens/page, {main_pages * span:,} tokens" in after.describe()
+    assert shared.host_pool_bytes == before.host_pool_bytes <= pool_gib * GiB
+    assert after.host_pool_bytes <= pool_gib * GiB
+    assert f"MAIN {private_pages:,} pages" in after.describe()
+    assert f"{span:,} tokens/page, {private_pages * span:,} tokens" in after.describe()
+    assert f"MTP private {WORKERS * mtp_bytes:,} bytes/MAIN page" in after.describe()
     assert f"STATE/DRAFT budget {state_pages:,} full rows" in after.describe()
 
 

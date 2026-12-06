@@ -696,6 +696,11 @@ class _RunnerState:
 class HostHistoryStore(_RunnerState):
     """One worker's host pages and per-layer hot pools for the main K/V."""
 
+    # The prefill lane's runner state; build_host_history_store sets it while
+    # the lane is enabled. A class default: close() also runs when __init__
+    # fails.
+    lane_view: HostHistoryRunnerView | None = None
+
     def __init__(
         self,
         shape: HostHistoryShape,
@@ -827,9 +832,6 @@ class HostHistoryStore(_RunnerState):
             # (arbitration off) launches nothing extra.
             self.shadow = None
             self.hot_metrics = None
-            # The prefill lane's runner state; build_host_history_store sets
-            # it while the lane is enabled.
-            self.lane_view: HostHistoryRunnerView | None = None
             if store_metrics:
                 from .shadow import HotCacheMetrics
 
@@ -948,6 +950,12 @@ class HostHistoryStore(_RunnerState):
 
     def close(self) -> None:
         """Called only after all workers' drain acknowledgements were collected."""
+        if self.lane_view is not None:
+            # The lane thread has exited: drop its views of the host pages
+            # before the mapping closes.
+            self.lane_view.layers.clear()
+            self.lane_view.host = self.lane_view.host_device = None
+            self.lane_view = None
         self.layers.clear()
         self.layer_index.clear()
         self.index_payloads.clear()
@@ -1082,8 +1090,8 @@ class HostHistoryStore(_RunnerState):
 class HostHistoryRunnerView(_RunnerState):
     """The prefill lane's runner state over a ``HostHistoryStore``.
 
-    Shares the store's host pages, page bindings, readiness, generations and
-    hot payload; owns its hot map, LRU, step and write plans and scratch,
+    Shares the store's host pages, page bindings, readiness and hot
+    payload; owns its hot map, LRU, step and write plans and scratch,
     sized like the main store's (so the main warm-up's kernel
     specializations serve it too). Its hot slots are the shared-region IDs
     the scheduler lends each lane job (``begin_job``). Page bindings, seals,
@@ -1095,7 +1103,7 @@ class HostHistoryRunnerView(_RunnerState):
         self.decode_fast = store.decode_fast
         self.host, self.host_device, self.hot = store.host, store.host_device, store.hot
         self.page_of, self.page_of_cpu = store.page_of, store.page_of_cpu
-        self.ready, self.generation = store.ready, store.generation
+        self.ready = store.ready
         self.hot_block_table = store.hot_block_table
         self.staging_slots = store.staging_slots
         if self.shape.staged_writethrough:

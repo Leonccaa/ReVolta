@@ -488,10 +488,6 @@ class Scheduler(SchedulerInterface):
         self.lane: PrefillLaneScheduler | None = None
         if vllm_config.prefill_lane_config.enabled:
             # Host KV: lane jobs borrow hot slots from the shared hot region.
-            # Without it no worker starts a lane (no lane host-history view).
-            host_pool = self.host_history_pool
-            if host_pool is not None and not host_pool.elastic:
-                host_pool = None
             ledger = self.kv_cache_manager.admission_ledger
             self.lane = PrefillLaneScheduler(
                 vllm_config,
@@ -500,12 +496,9 @@ class Scheduler(SchedulerInterface):
                     self.mamba_state_block_size or self.cache_config.block_size
                 ),
                 use_eagle=self.use_eagle,
-                host_pool=host_pool,
-                host_geometry=(
-                    ledger.plan.geometry
-                    if host_pool is not None and ledger is not None
-                    else None
-                ),
+                host_pool=self.host_history_pool,
+                host_geometry=ledger.plan.geometry if ledger is not None else None,
+                host_spare=self._lane_hot_spare,
             )
         # Sparse admission only retains replay/shared-prefix and periodic
         # boundaries. Materializing discarded states must not split the whole
@@ -1991,10 +1984,7 @@ class Scheduler(SchedulerInterface):
             ),
         )
         if self.lane is not None:
-            (
-                scheduler_output.lane_jobs,
-                scheduler_output.new_block_ids_to_zero,
-            ) = self.lane.take_jobs(new_block_ids_to_zero)
+            scheduler_output.lane_jobs = self.lane.take_jobs()
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
         # 1. Plan the KV cache store
@@ -4107,6 +4097,36 @@ class Scheduler(SchedulerInterface):
             total_computed_tokens=request.num_computed_tokens,
             num_tokens_main_model=full_num_tokens,
             apply_admission_cap=True,
+        )
+
+    def _lane_hot_spare(self, request: Request) -> int:
+        """DONATED history IDs above the floor that a lane job for
+        ``request`` may borrow and still leave the history pool room for the
+        request's blocks, the admitted prefills' and the floor after the
+        request's commit (``LongContextAdmissionLedger.blocking_domain``)."""
+        pool = self.host_history_pool
+        ledger = self.kv_cache_manager.admission_ledger
+        assert pool is not None and ledger is not None
+        coordinator = self.kv_cache_manager.coordinator
+        groups = [
+            group_id
+            for group_id in range(len(self.kv_cache_config.kv_cache_groups))
+            if coordinator.group_block_pool(group_id) is pool
+        ]
+        need = sum(
+            self._request_remaining_blocks_per_group(r)[group_id]
+            for r in (request, *self._inflight_prefills)
+            if not r.is_finished()
+            for group_id in groups
+        )
+        hot = ledger.plan.geometry.hot_reserve_groups(ledger.hot_tokens(request))
+        floor = max(
+            pool.floor_blocks(),
+            pool.floor_blocks(ledger.plan.hot_floor_groups(ledger.hot_used + hot)),
+        )
+        return min(
+            pool.num_donated() - pool.floor_blocks(),
+            pool.raw_free_blocks() - floor - need,
         )
 
     def _host_committed_reserve(self) -> int:

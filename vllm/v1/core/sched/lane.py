@@ -34,6 +34,8 @@ from vllm.v1.lane import lane_unsupported_reason, prefill_lane_chunk_limits
 from vllm.v1.lane.jobs import LaneJob, LaneReport, plan_chunks
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from vllm.config import VllmConfig
     from vllm.v1.core.history_block_pool import HistoryBlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
@@ -118,6 +120,7 @@ class PrefillLaneScheduler:
         use_eagle: bool,
         host_pool: HistoryBlockPool | None = None,
         host_geometry: LongContextGeometry | None = None,
+        host_spare: Callable[[Request], int] | None = None,
     ) -> None:
         self.config = vllm_config.prefill_lane_config
         assert self.config.min_prompt_tokens is not None
@@ -130,6 +133,7 @@ class PrefillLaneScheduler:
         # Host KV with the shared hot region: jobs borrow their hot slots.
         self.host_pool = host_pool
         self.host_geometry = host_geometry
+        self.host_spare = host_spare
         self._hot_ids: list[int] = []
         self.jobs: dict[int, _LaneJobState] = {}
         self.job_of_request: dict[str, int] = {}
@@ -194,25 +198,26 @@ class PrefillLaneScheduler:
         ):
             return None
         if self.host_pool is not None:
-            num_blocks = self._hot_blocks(end)
+            num_blocks = self._hot_blocks(request, end)
             if num_blocks is None:
                 return None
             self._hot_ids = self.host_pool.lend_lane(self._next_job_id, num_blocks)
         return end
 
-    def _hot_blocks(self, end: int) -> int | None:
+    def _hot_blocks(self, request: Request, end: int) -> int | None:
         """Shared-region IDs to lend a job ending at ``end``: enough for all
-        its local groups when the region above the floor has them, else what
-        it has; None when that cannot hold one row's working set."""
+        its local groups when the region has them to spare (``host_spare``:
+        after the request's own allocation and commit), else what it has;
+        None when that cannot hold one row's working set."""
         from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
 
         pool, geo = self.host_pool, self.host_geometry
-        assert pool is not None and geo is not None
+        assert pool is not None and geo is not None and self.host_spare is not None
         k = pool.slots_per_block
         groups = history_groups(
             end, geo.dcp_world_size, geo.dcp_interleave, geo.hot_group_tokens
         )
-        num_blocks = min(pool.num_donated() - pool.floor_blocks(), -(-groups // k))
+        num_blocks = min(self.host_spare(request), -(-groups // k))
         if num_blocks * k < min(groups, geo.hot_row_groups + geo.hot_tail_groups):
             return None
         return num_blocks
@@ -250,32 +255,12 @@ class PrefillLaneScheduler:
         self._pending.append(job)
         self.stats.jobs += 1
 
-    def take_jobs(
-        self, new_block_ids_to_zero: list[int] | None
-    ) -> tuple[list[LaneJob], list[int] | None]:
-        """Jobs issued in this step, and the step's remaining blocks to zero.
-
-        A job's new blocks move from ``new_block_ids_to_zero`` into
-        ``job.zero_block_ids``: the worker zeroes them on the main stream
-        before it hands the job to the lane. Leaving them in the step's list
-        as well would zero them a second time at the head of the main
-        forward, after the lane may already have written them.
-        """
+    def take_jobs(self) -> list[LaneJob]:
+        """Jobs issued in this step. Their new blocks stay in the step's
+        ``new_block_ids_to_zero``: the main runner zeroes them at the step
+        head, before it hands the jobs to the lane."""
         jobs, self._pending = self._pending, []
-        if not jobs or not new_block_ids_to_zero:
-            return jobs, new_block_ids_to_zero
-        zeroed = set(new_block_ids_to_zero)
-        taken: set[int] = set()
-        for job in jobs:
-            job.zero_block_ids = [
-                block_id
-                for ids in job.new_req.block_ids
-                for block_id in ids
-                if block_id in zeroed
-            ]
-            taken.update(job.zero_block_ids)
-        remaining = [b for b in new_block_ids_to_zero if b not in taken]
-        return jobs, remaining
+        return jobs
 
     def update(self, report: LaneReport | None) -> list[Request]:
         """Apply the reports every rank has made. Returns the aborted requests

@@ -2953,6 +2953,17 @@ class OffloadingConnectorScheduler:
                 self._current_batch_jobs_to_flush.update(
                     self._block_id_to_pending_jobs.get(identity, ())
                 )
+        # A prefill lane job starts writing its blocks of every group after
+        # this step head; no fence above covers its non-zeroed groups.
+        if self._block_id_to_pending_jobs:
+            for job in getattr(scheduler_output, "lane_jobs", ()):
+                for group_idx, block_ids in enumerate(job.new_req.block_ids):
+                    for block_id in block_ids:
+                        self._current_batch_jobs_to_flush.update(
+                            self._block_id_to_pending_jobs.get(
+                                self._block_identity(group_idx, block_id), ()
+                            )
+                        )
 
         boundary_store_jobs = self._build_boundary_state_store_jobs(scheduler_output)
         normal_store_jobs = self._build_store_jobs(scheduler_output)

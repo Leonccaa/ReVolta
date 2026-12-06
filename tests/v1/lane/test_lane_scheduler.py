@@ -340,26 +340,6 @@ def test_aggregator_keeps_reports_without_output():
     assert aggregator.aggregate([_rank_output(), _rank_output()]).lane_report is None
 
 
-def test_take_jobs_moves_job_blocks_out_of_the_step_zero_list():
-    from vllm.v1.core.sched.lane import PrefillLaneScheduler
-    from vllm.v1.lane.jobs import LaneJob
-
-    job = LaneJob(
-        job_id=1,
-        new_req=SimpleNamespace(block_ids=([3, 4, 5],)),  # type: ignore[arg-type]
-        end=100,
-    )
-    holder = SimpleNamespace(_pending=[job])
-    jobs, remaining = PrefillLaneScheduler.take_jobs(holder, [1, 4, 5, 9])  # type: ignore[arg-type]
-    assert jobs == [job] and holder._pending == []
-    assert job.zero_block_ids == [4, 5]
-    # Zeroed once, by the worker before the lane starts; never again by the
-    # main forward of the same step.
-    assert remaining == [1, 9]
-    holder._pending = []
-    assert PrefillLaneScheduler.take_jobs(holder, [7]) == ([], [7])  # type: ignore[arg-type]
-
-
 def test_lane_block_ids_point_null_state_slots_at_the_running_block():
     from vllm.v1.core.sched.lane import lane_block_ids
     from vllm.v1.kv_cache_interface import MambaSpec

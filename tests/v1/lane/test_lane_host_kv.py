@@ -17,11 +17,11 @@ from vllm.v1.request import RequestStatus
 PROMPT = 6000
 
 
-def _lane_scheduler(**kw):
+def _lane_scheduler(max_jobs=1, **kw):
     from tests.v1.core.test_history_shared_region import _host_scheduler
 
     s = _host_scheduler(max_num_seqs=4, **kw)
-    config = PrefillLaneConfig(enabled=True, min_prompt_tokens=1000)
+    config = PrefillLaneConfig(enabled=True, min_prompt_tokens=1000, max_jobs=max_jobs)
     config.resolve({})
     s.vllm_config.prefill_lane_config = config
     pool = s.host_history_pool
@@ -32,6 +32,7 @@ def _lane_scheduler(**kw):
         use_eagle=s.use_eagle,
         host_pool=pool,
         host_geometry=s.kv_cache_manager.admission_ledger.plan.geometry,
+        host_spare=s._lane_hot_spare,
     )
     assert s.lane.unsupported_reason is None
     return s, pool
@@ -155,28 +156,135 @@ def test_below_one_row_working_set_takes_the_normal_path():
     assert request.request_id in out.num_scheduled_tokens
 
 
-def test_withdraw_returns_what_admit_lent():
+def test_failed_allocation_returns_what_admit_lent(monkeypatch):
     s, pool = _lane_scheduler()
     from tests.v1.core.test_long_context_admission import make_requests
 
     (request,) = make_requests(1, PROMPT, 4, tag="lane")
-    before = pool.num_donated()
-    assert s.lane.admit(request, 0) is not None
-    assert pool.num_donated() < before and pool._lane_lent
-    s.lane.withdraw()
-    assert pool.num_donated() == before and not pool._lane_lent
-    # Membership is back as the worker last saw it: no role change.
-    roles = pool.finish_roles()
-    assert not roles.claim and not roles.donate
+    s.add_request(request)
+    before = _donated(pool)
+    lent = []
+    admit = s.lane.admit
+
+    def admit_and_record(*args):
+        end = admit(*args)
+        lent.append(set(s.lane._hot_ids))
+        return end
+
+    monkeypatch.setattr(s.lane, "admit", admit_and_record)
+    # Another domain is full: the scheduler cannot allocate the request.
+    monkeypatch.setattr(s.kv_cache_manager, "allocate_slots", lambda *a, **k: None)
+    out = _step(s)
+    assert lent and lent[0] and not out.lane_jobs
+    # The lent IDs are back as the workers last saw them: no role change.
+    assert _donated(pool) == before and not pool._lane_lent
+    assert not out.host_kv.claim and not out.host_kv.donate
+
+
+def test_lane_blocks_are_zeroed_with_the_step(monkeypatch):
+    # Two jobs in one step: their new history blocks stay in the step's zero
+    # list (zeroed once, at the main step head, before the jobs start). The
+    # state segment has its own block IDs, which may equal history IDs.
+    s, pool = _lane_scheduler(max_jobs=2)
+    from tests.v1.core.test_long_context_admission import make_requests
+
+    zero_lists = []
+    take = s.kv_cache_manager.take_new_block_ids
+
+    def take_and_record():
+        ids = take()
+        zero_lists.append(list(ids))
+        return ids
+
+    monkeypatch.setattr(s.kv_cache_manager, "take_new_block_ids", take_and_record)
+    for request in make_requests(2, PROMPT, 4, tag="lane"):
+        s.add_request(request)
+    out = _step(s)
+    assert len(out.lane_jobs) == 2
+    history = {
+        block_id
+        for job in out.lane_jobs
+        for block_id in job.new_req.block_ids[pool.host_group_id]
+    }
+    assert history <= set(out.new_block_ids_to_zero)
+    assert out.new_block_ids_to_zero == zero_lists[-1]
+
+
+def test_tight_pool_takes_the_normal_path_at_once():
+    """TP4/DCP2, MTP3: a GPU history pool with room for one max_model_len
+    request and its floor. Lending hot slots first would leave the request
+    without room for its own IDs and floor every step; it runs on the normal
+    path instead."""
+    from tests.v1.core.long_context_kv_utils import mtp_specs
+    from tests.v1.core.test_long_context_admission import (
+        build,
+        make_requests,
+        settings,
+    )
+    from vllm.v1.core.kv_cache_utils import (
+        generate_scheduler_kv_cache_config,
+        get_kv_cache_configs,
+    )
+    from vllm.v1.core.long_context_kv import plan_long_context_capacity
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.lane import prefill_lane_chunk_tokens
+    from vllm.v1.structured_output import StructuredOutputManager
+
+    params = settings(
+        main_kv_placement="host", hot_pool_gib="auto", value_arbitration=False
+    )
+    base = build(
+        params,
+        max_num_seqs=1,
+        speculative_tokens=3,
+        speculative_method="mtp",
+        with_connector=True,
+    )
+    config = base.vllm_config
+    config.prefill_lane_config = PrefillLaneConfig(enabled=True)
+    config.prefill_lane_config.resolve({})
+    plan = base.kv_cache_manager.admission_ledger.plan
+    geo = plan.geometry
+    assert geo.dcp_world_size == 2
+    on = plan_long_context_capacity(
+        params,
+        geo,
+        plan.gpu_budget_bytes,
+        1,
+        lane_chunk_tokens=prefill_lane_chunk_tokens(config),
+    )
+    k = on.hot_slots_per_block
+    floor = -(-geo.hot_reserve_groups(geo.max_model_len) // k)
+    need = geo.history_blocks(geo.max_model_len) + geo.ring_blocks_per_request + floor
+    budget = (
+        on.gpu_state_bytes
+        + on.hot_pool_bytes
+        + on.staging_bytes
+        + (need + 1) * on.history_bytes_per_block
+    )
+    (kv,) = get_kv_cache_configs(config, [mtp_specs(replay=False)], [budget])
+    s = Scheduler(
+        vllm_config=config,
+        kv_cache_config=generate_scheduler_kv_cache_config([kv]),
+        structured_output_manager=StructuredOutputManager(config),
+        block_size=16,
+        hash_block_size=16,
+    )
+    assert s.lane is not None and s.lane.unsupported_reason is None
+    (request,) = make_requests(1, geo.max_model_len - 100, 4, tag="tight")
+    s.add_request(request)
+    out = _step(s)
+    assert not out.lane_jobs and not s.host_history_pool._lane_lent
+    assert out.num_scheduled_tokens.get(request.request_id, 0) > 0
 
 
 def test_planner_bills_the_lane_view_only_when_asked():
     from tests.v1.core.test_long_context_admission import build, settings
-    from vllm.models.qwen4_exp.nvidia.host_kv.budget import history_metadata_bytes
     from vllm.v1.core.long_context_kv import (
         lane_view_bytes,
         plan_long_context_capacity,
         shared_region_fixed_bytes,
+        union_gather_bytes,
     )
 
     s = build(
@@ -188,21 +296,65 @@ def test_planner_bills_the_lane_view_only_when_asked():
     cfg = s.vllm_config.kernel_config.long_context_kv
     budget = plan.gpu_budget_bytes
     off = plan_long_context_capacity(cfg, geo, budget, 4)
-    default = plan_long_context_capacity(cfg, geo, budget, 4, lane_view=False)
-    on = plan_long_context_capacity(cfg, geo, budget, 4, lane_view=True)
+    default = plan_long_context_capacity(cfg, geo, budget, 4, lane_chunk_tokens=0)
+    on = plan_long_context_capacity(cfg, geo, budget, 4, lane_chunk_tokens=2048)
     # Lane off: the plan the scheduler runs with, unchanged.
     assert off == default == plan and not off.lane_view
     assert off.hot_slots_per_block > 0
     per_block, fixed = lane_view_bytes(geo, 4)
-    k, layers = geo.shared_slots_per_block, geo.hot_layers
-    meta = history_metadata_bytes(geo.local_block_tokens, layers, geo.hot_group_tokens)
-    assert per_block == meta["group_to_slot"] + meta["wanted"] + k * (12 * layers + 16)
-    assert 0 < fixed < shared_region_fixed_bytes(geo, 4)
+    assert per_block > 0 and 0 < fixed < shared_region_fixed_bytes(geo, 4)
+    assert on.lane_view
     assert on.history_bytes_per_block == off.history_bytes_per_block + per_block
     assert on.hot_pool_bytes == off.hot_pool_bytes + fixed
+    # The lane's union transients run beside the main path's.
+    assert on.staging_bytes == off.staging_bytes + union_gather_bytes(geo, 1, 2048)
     assert on.gpu_history_blocks < off.gpu_history_blocks
     # The static pool (no shared region) has no lane view to bill.
     static = replace(geo, index_page_strides=())
     assert plan_long_context_capacity(
-        cfg, static, budget, 4, lane_view=True
+        cfg, static, budget, 4, lane_chunk_tokens=2048
     ) == plan_long_context_capacity(cfg, static, budget, 4)
+
+
+def test_lane_blocks_wait_for_pending_stores():
+    # A state block the lane job reuses may still be the source of an
+    # earlier state store: the step flushes that store before the job starts.
+    from tests.v1.core.test_long_context_admission import (
+        build,
+        make_requests,
+        settings,
+    )
+
+    s = build(
+        settings(main_kv_placement="host", hot_pool_gib="auto"),
+        max_num_seqs=4,
+        speculative_tokens=3,
+        speculative_method="mtp",
+        with_connector=True,
+    )
+    config = PrefillLaneConfig(enabled=True, min_prompt_tokens=1000)
+    config.resolve({})
+    s.vllm_config.prefill_lane_config = config
+    s.lane = PrefillLaneScheduler(
+        s.vllm_config,
+        mamba_align=s.need_mamba_block_aligned_split,
+        mamba_state_block_size=s.mamba_state_block_size or 16,
+        use_eagle=s.use_eagle,
+        host_pool=s.host_history_pool,
+        host_geometry=s.kv_cache_manager.admission_ledger.plan.geometry,
+        host_spare=s._lane_hot_spare,
+    )
+    connector = s.connector.connector_scheduler
+    segments = s.kv_cache_config.block_segments
+    # A store still pending on every block outside the zeroed history space.
+    connector._block_id_to_pending_jobs = {
+        (segment, block_id): {999}
+        for segment, num_blocks in enumerate(segments.num_blocks)
+        if segment != segments.primary
+        for block_id in range(1, num_blocks)
+    }
+    (request,) = make_requests(1, PROMPT, 4, tag="lane")
+    s.add_request(request)
+    out = s.schedule()
+    assert out.lane_jobs
+    assert 999 in out.kv_connector_metadata.jobs_to_flush

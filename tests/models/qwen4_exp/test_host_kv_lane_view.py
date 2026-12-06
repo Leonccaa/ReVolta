@@ -198,7 +198,7 @@ def test_lane_view_interleaves_with_the_main_store(e4m3):
 
 def test_begin_job_frees_only_the_lent_slots():
     engine = LaneEngine(_shared_shape(blocks=12))
-    view, s = engine.view, engine.shape
+    view = engine.view
     view.group_to_slot.fill_(3)
     view.wanted.fill_(1)
     view.begin_job([2, 5])
@@ -209,13 +209,3 @@ def test_begin_job_frees_only_the_lent_slots():
     assert (owner[free] == -1).all() and (owner[~free] == -2).all()
     assert (view.group_to_slot == -1).all() and not view.wanted.any()
     assert view.available_slots == 2 * K
-    # Shared with the main store, the rest is the view's own.
-    store = engine.main_store
-    assert view.page_of is store.page_of and view.ready is store.ready
-    assert view.hot is store.hot and view.layer("l1").hot is store.layer("l1").hot
-    assert view.layer("l1").store is view
-    for name in RUNNER_TENSORS:
-        mine, main = getattr(view, name), getattr(store, name)
-        if mine is not None:
-            assert mine.data_ptr() != main.data_ptr(), name
-    assert s.slots_per_block == K

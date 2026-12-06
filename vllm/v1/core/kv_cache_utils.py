@@ -3732,7 +3732,7 @@ def _plan_long_context_kv(
         geometries.pop(),
         min(memory for _, memory in workers),
         vllm_config.scheduler_config.max_num_seqs,
-        lane_view=prefill_lane_chunk_tokens(vllm_config) > 0,
+        lane_chunk_tokens=prefill_lane_chunk_tokens(vllm_config),
     )
     validate_long_context_plan(plan)
     return plan

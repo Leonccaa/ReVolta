@@ -690,9 +690,12 @@ class LongContextCapacityPlan:
         )
 
 
-def union_gather_bytes(geometry: LongContextGeometry, max_num_seqs: int) -> int:
+def union_gather_bytes(
+    geometry: LongContextGeometry, max_num_seqs: int, max_tokens: int | None = None
+) -> int:
     """Per-worker device bytes of the selection-union gather union path (prefill
-    transients)."""
+    transients) for steps of up to ``max_tokens`` rows (None: the largest
+    write step)."""
     from vllm.models.qwen4_exp.nvidia.host_kv.budget import (
         union_gather_memory_bytes,
     )
@@ -708,7 +711,7 @@ def union_gather_bytes(geometry: LongContextGeometry, max_num_seqs: int) -> int:
         union_gather_memory_bytes(
             table_rows=max_num_seqs,
             table_tokens=table_tokens,
-            max_tokens=geometry.hot_max_write_rows,
+            max_tokens=max_tokens or geometry.hot_max_write_rows,
             max_requests=max_num_seqs,
             output_heads=heads,
             head_dim=geometry.hot_head_dim,
@@ -724,14 +727,16 @@ def plan_long_context_capacity(
     max_num_seqs: int,
     *,
     main_kv_on_gpu: bool | None = None,
-    lane_view: bool = False,
+    lane_chunk_tokens: int = 0,
 ) -> LongContextCapacityPlan:
     """Split one worker's KV budget and the configured pools into domains.
 
     ``main_kv_on_gpu`` keeps the main K/V pages in the GPU history segment
     (see ``LongContextCapacityPlan.main_kv_on_gpu``); None follows
-    ``settings.main_kv_placement``. ``lane_view`` bills the prefill lane's
-    host-history view (shared region only)."""
+    ``settings.main_kv_placement``. ``lane_chunk_tokens`` (the prefill
+    lane's largest chunk, 0 without the lane) bills the lane's host-history
+    view and its union-gather transients (shared region only)."""
+    lane_view = lane_chunk_tokens > 0 and _shared_region_enabled(geometry)
     if main_kv_on_gpu is None:
         main_kv_on_gpu = settings.main_kv_placement == "gpu"
     hot_pool_unused = main_kv_on_gpu and geometry.hot_selection_width is not None
@@ -761,6 +766,10 @@ def plan_long_context_capacity(
         # and the
         # grouped workspace growth are prefill transients next to staging.
         staging += union_gather_bytes(geometry, max_num_seqs)
+        if lane_view:
+            # The lane view's own transients, beside the main path's: one
+            # request of one lane chunk.
+            staging += union_gather_bytes(geometry, 1, lane_chunk_tokens)
 
     state_blocks = (
         settings.state_blocks

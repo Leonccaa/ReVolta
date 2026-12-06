@@ -29,7 +29,6 @@ from __future__ import annotations
 import functools
 import time
 from collections.abc import Iterable, Sequence
-from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import torch
@@ -61,8 +60,6 @@ from vllm.v1.worker.gpu.spec_decode.eagle.speculator import EagleSpeculator
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
-    from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryRunnerView
-    from vllm.v1.kv_offload.host.page_table import HostKVStep
     from vllm.v1.lane.partition import SmPartition
 
 logger = init_logger(__name__)
@@ -92,10 +89,6 @@ class PrefillLaneRunner(GPUModelRunner):
     def __init__(self, main: GPUModelRunner):
         self.main = main
         self.state_block_size: int | None = None
-        # Host KV: the lane's view of the store and the current chunk's plan
-        # input (the main runner's comes with the scheduler step).
-        self.host_view: HostHistoryRunnerView | None = None
-        self._chunk_host_step: HostKVStep | None = None
         # GPUModelRunner.__init__ installs a fresh process-wide offloader; the
         # main runner's stays in place.
         offloader = get_offloader()
@@ -174,7 +167,6 @@ class PrefillLaneRunner(GPUModelRunner):
         if store is not None:
             view = store.lane_view
             assert view is not None, "finish_setup checks the lane view"
-            self.host_view = view
             # The runner's host-history hooks (write and pass plans) take the
             # view, which has the store's runner-state interface.
             self.host_history = view  # type: ignore[assignment]
@@ -230,35 +222,36 @@ class PrefillLaneRunner(GPUModelRunner):
 
     def begin_job(self, hot_ids: Sequence[int]) -> None:
         """Start a job's host-history state on the hot slots lent to it."""
-        if self.host_view is not None:
-            self.host_view.begin_job(hot_ids)
+        if self.host_history is not None:
+            self.host_history.begin_job(hot_ids)  # type: ignore[attr-defined]
 
     def _set_host_kv_plan(self, scheduler_output, input_batch) -> None:
         """The chunk's passes over the job's hot slots, planned as the main
-        runner plans a scheduler step's (``run_chunk`` sets the input)."""
-        super()._set_host_kv_plan(
-            SimpleNamespace(host_kv=self._chunk_host_step), input_batch
+        runner plans a scheduler step's."""
+        view = self.host_history
+        if view is None:
+            return
+        from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
+        from vllm.v1.kv_offload.host.page_table import HostKVStep
+
+        s = view.shape
+        # One prefill request; G_q as the scheduler counts it for a step.
+        rows = int(input_batch.num_scheduled_tokens[0])
+        hi = int(input_batch.num_computed_tokens_np[0]) + rows
+        groups = history_groups(hi, s.dcp_world_size, s.interleave, s.group_tokens)
+        scheduler_output.host_kv = HostKVStep(
+            0,
+            [],
+            [],
+            hot_slots=view.available_slots,  # type: ignore[attr-defined]
+            requests={input_batch.req_ids[0]: (rows, groups, 1)},
         )
+        super()._set_host_kv_plan(scheduler_output, input_batch)
 
     def run_chunk(self, new_req: NewRequestData, lo: int, hi: int) -> None:
         """Prefill prompt tokens [lo, hi) of the job's request; the first
         chunk (lo at the job's start) adds the request."""
         req_id = new_req.req_id
-        view = self.host_view
-        if view is not None:
-            from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
-            from vllm.v1.kv_offload.host.page_table import HostKVStep
-
-            s = view.shape
-            # One prefill request; G_q as the scheduler counts it for a step.
-            groups = history_groups(hi, s.dcp_world_size, s.interleave, s.group_tokens)
-            self._chunk_host_step = HostKVStep(
-                0,
-                [],
-                [],
-                hot_slots=view.available_slots,
-                requests={req_id: (hi - lo, groups, 1)},
-            )
         out = SchedulerOutput.make_empty()
         if lo == new_req.num_computed_tokens:
             out.scheduled_new_reqs = [new_req]
@@ -312,15 +305,16 @@ class PrefillLane:
         self.activation_peak: int = self.runtime.call(
             self.runner.warmup, self.full_chunk_limit, True
         )
+        # Measured on V100 with 2048- and 4096-token chunks: the lane needed
+        # 0.02-0.16 GiB more after the KV cache than this peak.
+        peak_mib = -(-self.activation_peak >> 20)
+        self.estimated_need_mib = peak_mib + max(256, peak_mib // 4)
+        reserve = main.vllm_config.prefill_lane_config.post_kv_reserve_mib
+        self.post_kv_reserve: int = (
+            self.estimated_need_mib if reserve is None else reserve
+        )
         # Held through memory profiling so the KV cache leaves room for what
         # the lane allocates after it (released in finish_setup).
-        reserve = main.vllm_config.prefill_lane_config.post_kv_reserve_mib
-        if reserve is None:
-            # Measured on V100 with 2048- and 4096-token chunks: the lane
-            # needed 0.02-0.16 GiB more after the KV cache than this peak.
-            peak_mib = -(-self.activation_peak >> 20)
-            reserve = peak_mib + max(256, peak_mib // 4)
-        self.post_kv_reserve: int = reserve
         self._post_kv_placeholder: torch.Tensor | None = torch.empty(
             self.post_kv_reserve << 20, dtype=torch.uint8, device=main.device
         )
@@ -392,10 +386,11 @@ class PrefillLane:
         """After the KV cache exists: bind to it, warm up, freeze.
 
         Returns False, on every rank alike, when host KV has no lane view
-        (static hot pool), when less than
-        ``post_kv_reserve_mib`` is free after the KV cache (checked before
-        the warm-up, so no rank runs out of memory inside a collective) or
-        the lane needed more than that; the lane is then shut down.
+        (static hot pool), when less than ``post_kv_reserve_mib`` or the
+        lane's estimated need, whichever is larger, is free after the KV
+        cache (checked before the warm-up, so no rank runs out of memory
+        inside a collective) or the lane needed more than
+        ``post_kv_reserve_mib``; the lane is then shut down.
         """
         device = self.main.device
         self.release_reserve()
@@ -415,12 +410,15 @@ class PrefillLane:
         free += torch.accelerator.memory_reserved(
             device
         ) - torch.accelerator.memory_allocated(device)
-        if _any_rank(free < budget):
+        # A smaller explicit reserve does not make the warm-up need less.
+        required_mib = max(self.post_kv_reserve, self.estimated_need_mib)
+        if _any_rank(free < required_mib << 20):
             logger.warning(
-                "Prefill lane disabled: less than "
-                "prefill_lane_config.post_kv_reserve_mib (%d MiB) is free after "
-                "the KV cache on at least one rank (%s GiB here).",
-                self.post_kv_reserve,
+                "Prefill lane disabled: less than %d MiB (the larger of "
+                "prefill_lane_config.post_kv_reserve_mib and the lane's "
+                "estimated need) is free after the KV cache on at least one "
+                "rank (%s GiB here).",
+                required_mib,
                 format_gib(free),
             )
             self.shutdown()
@@ -464,11 +462,6 @@ class PrefillLane:
     def submit(self, jobs: Iterable[LaneJob]) -> None:
         """Queue the step's jobs; call on the main thread at the step head."""
         for job in jobs:
-            # The scheduler leaves these out of new_block_ids_to_zero: they
-            # are zeroed here, on the main stream, before the job's ready
-            # event is recorded.
-            if job.zero_block_ids:
-                self.main._zero_block_ids(job.zero_block_ids)
             self.runtime.submit(job.job_id, functools.partial(self._run_job, job))
 
     def _run_job(self, job: LaneJob) -> None:
@@ -543,3 +536,6 @@ class PrefillLane:
 
     def shutdown(self) -> None:
         self.runtime.shutdown()
+        # The lane thread has exited; its layer bindings (host KV: views of
+        # the host pages) go before the main runner closes the store.
+        self.scope.state.clear()

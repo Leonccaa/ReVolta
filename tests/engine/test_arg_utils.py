@@ -250,8 +250,9 @@ class _FakeSM75Platform(_FakeSM70Platform):
         return SimpleNamespace(major=7, minor=5)
 
 
-def _fake_qwen_hybrid_model_config():
+def _fake_qwen_hybrid_model_config(model_type="qwen3_5"):
     return SimpleNamespace(
+        hf_config=SimpleNamespace(model_type=model_type),
         hf_text_config=SimpleNamespace(
             mtp_num_hidden_layers=1,
             layer_types=["linear_attention", "full_attention"],
@@ -264,6 +265,7 @@ def _apply_sm70_defaults(
     monkeypatch,
     *,
     env=None,
+    model_type="qwen3_5",
     speculative_config=None,
     enable_prefix_caching=None,
     max_num_seqs=None,
@@ -297,7 +299,7 @@ def _apply_sm70_defaults(
     args.speculative_config = speculative_config
     if args._maybe_apply_sm70_mtp_defaults(
         UsageContext.OPENAI_API_SERVER,
-        _fake_qwen_hybrid_model_config(),
+        _fake_qwen_hybrid_model_config(model_type),
     ):
         args._set_sm70_mtp_cudagraph_defaults()
     return args
@@ -405,6 +407,23 @@ def test_sm70_explicit_mtp_still_gets_safe_defaults(monkeypatch):
     assert args.enable_prefix_caching is True
     assert args.mamba_cache_mode == "align"
     assert args.max_num_seqs is None
+
+
+@pytest.mark.parametrize("override", [{}, {"use_local_argmax_reduction": False}])
+def test_sm70_qwen4_exp_mtp_defers_local_argmax_default(monkeypatch, override):
+    args = _apply_sm70_defaults(
+        monkeypatch,
+        model_type="qwen4_exp",
+        speculative_config={"method": "mtp", "num_speculative_tokens": 3, **override},
+    )
+
+    assert args.speculative_config == {
+        "method": "mtp",
+        "num_speculative_tokens": 3,
+        "draft_sample_method": "greedy",
+        "attention_backend": "FLASH_ATTN_V100",
+        **override,
+    }
 
 
 def test_sm70_explicit_dflash_preserves_probabilistic_default(monkeypatch):

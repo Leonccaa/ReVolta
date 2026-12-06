@@ -311,8 +311,8 @@ class SpeculativeConfig:
     for draft token generation. Reduces communication from O(vocab_size) to
     O(2 * tp_size) per token. Only applies to greedy draft selection in
     non-tree speculation. ``None`` automatically enables the SM70
-    FP16 Qwen4Exp TP4 MTP route with greedy drafts. Explicit booleans override
-    automatic selection; other routes retain full-logits selection."""
+    FP16 Qwen4Exp MTP route with greedy drafts at any TP size above 1. Explicit booleans
+    override automatic selection; other routes retain full-logits selection."""
 
     # Ngram proposer configuration
     prompt_lookup_max: int | None = Field(default=None, ge=1)
@@ -1636,7 +1636,9 @@ class SpeculativeConfig:
             and draft_config is not None
             and draft_config.hf_config.architectures == ["Qwen4ExpMTP"]
             and draft_config.dtype == torch.float16
-            and self.draft_parallel_config.tensor_parallel_size == 4
+            # The cross-rank top-1 merge works for any TP size > 1; which TP
+            # sizes a model runs at is up to its ReVolta profile.
+            and self.draft_parallel_config.tensor_parallel_size > 1
             and current_platform.is_cuda()
             and current_platform.is_device_capability((7, 0))
         )

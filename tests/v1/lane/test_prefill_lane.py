@@ -407,7 +407,6 @@ def test_lane_off_when_host_kv_has_no_lane_view(monkeypatch):
         ("plain", None),
         ("mtp", None),
         ("host_kv", None),
-        ("host_kv_multi", None),
         ("host_kv_other_connector", "KV connectors"),
         ("static_hot_pool", "static hot pool"),
         ("gpu_main_kv", "GPU main K/V"),
@@ -430,7 +429,6 @@ def test_lane_unsupported_reason(monkeypatch, case, reason):
     )
     host_kv = case.startswith("host_kv") or case in ("static_hot_pool", "gpu_main_kv")
     connector = {
-        "host_kv_multi": "MultiConnector",
         "host_kv_other_connector": "LMCacheConnectorV1",
         "kv_connector": "LMCacheConnectorV1",
     }.get(case, "OffloadingConnector")

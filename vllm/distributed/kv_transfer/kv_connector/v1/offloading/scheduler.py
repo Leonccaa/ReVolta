@@ -2953,17 +2953,31 @@ class OffloadingConnectorScheduler:
                 self._current_batch_jobs_to_flush.update(
                     self._block_id_to_pending_jobs.get(identity, ())
                 )
-        # A prefill lane job starts writing its blocks of every group after
-        # this step head; no fence above covers its non-zeroed groups.
+        # A prefill lane job starts writing its blocks of every group, and the
+        # index pages of its lent host KV hot IDs, after this step head; no
+        # fence above covers them. Only stores can be pending on them: the
+        # lane takes requests without external hits or async loads. A request
+        # preempted outside schedule() (reset_prefix_cache) registers its
+        # stores only when it is reported, so its freed blocks are not fenced
+        # here if this step hands them to a lane job.
         if self._block_id_to_pending_jobs:
             for job in getattr(scheduler_output, "lane_jobs", ()):
-                for group_idx, block_ids in enumerate(job.new_req.block_ids):
-                    for block_id in block_ids:
-                        self._current_batch_jobs_to_flush.update(
-                            self._block_id_to_pending_jobs.get(
-                                self._block_identity(group_idx, block_id), ()
-                            )
-                        )
+                identities = [
+                    self._block_identity(group_idx, block_id)
+                    for group_idx, block_ids in enumerate(job.new_req.block_ids)
+                    for block_id in block_ids
+                ]
+                if job.host_hot_ids:
+                    host_group = self.kv_cache_config.host_kv_group_id
+                    assert host_group is not None  # lent only with host KV
+                    identities += [
+                        self._block_identity(host_group, block_id)
+                        for block_id in job.host_hot_ids
+                    ]
+                for identity in identities:
+                    self._current_batch_jobs_to_flush.update(
+                        self._block_id_to_pending_jobs.get(identity, ())
+                    )
 
         boundary_store_jobs = self._build_boundary_state_store_jobs(scheduler_output)
         normal_store_jobs = self._build_store_jobs(scheduler_output)

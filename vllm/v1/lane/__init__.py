@@ -25,20 +25,15 @@ def lane_unsupported_reason(vllm_config) -> str | None:
         # The lane borrows each job's hot slots from the shared hot region.
         return "the host KV static hot pool is not supported by the lane"
     transfer = vllm_config.kv_transfer_config
-    if transfer is not None:
-        connectors = [transfer.kv_connector]
-        if transfer.kv_connector == "MultiConnector":
-            connectors = [
-                c.get("kv_connector")
-                for c in transfer.kv_connector_extra_config.get("connectors", [])
-            ]
-        # Host KV runs with the OffloadingConnector (state and draft
-        # transfers); the lane takes only requests without external hits.
-        if not host_kv or any(c != "OffloadingConnector" for c in connectors):
-            return (
-                "KV connectors are not supported by the lane (with host KV, "
-                "only the OffloadingConnector)"
-            )
+    # Host KV runs with the OffloadingConnector (state and draft transfers);
+    # the lane takes only requests without external hits.
+    if transfer is not None and not (
+        host_kv and transfer.kv_connector == "OffloadingConnector"
+    ):
+        return (
+            "KV connectors are not supported by the lane (with host KV, "
+            "only the OffloadingConnector)"
+        )
     if prefill_lane_chunk_limits(vllm_config)[0] < MIN_LANE_CHUNK_TOKENS:
         return (
             f"lane chunks would be under {MIN_LANE_CHUNK_TOKENS} tokens "

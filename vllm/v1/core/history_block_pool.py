@@ -415,13 +415,9 @@ class HistoryBlockPool(BlockPool):
         blocks = self.donated_queue.popleft_n(num_blocks)
         self._lane_lent[job_id] = blocks
         self._dirty.update(b.block_id for b in blocks)
-        observer = self.admission_observer
-        if observer is not None:
-            # In use while lent, charged like the host group's allocations.
-            scope = observer._scope
-            observer.enter_group(self.host_group_id)
-            observer.on_allocated(blocks)
-            observer._scope = scope
+        # Not charged to the admission ledger: Host KV pools are always
+        # physically segmented, so admission reads this pool's queues, which
+        # already exclude the lent IDs.
         return [b.block_id for b in blocks]
 
     def return_lane(self, job_id: int) -> None:
@@ -430,8 +426,6 @@ class HistoryBlockPool(BlockPool):
         blocks = self._lane_lent.pop(job_id)
         self.donated_queue.append_n(blocks)
         self._dirty.update(b.block_id for b in blocks)
-        if self.admission_observer is not None:
-            self.admission_observer.on_released(blocks)
 
     def finish_roles(self) -> SharedRegionStep:
         """Net role changes against the worker's view, after the final

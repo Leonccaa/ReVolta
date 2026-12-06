@@ -358,3 +358,51 @@ def test_lane_blocks_wait_for_pending_stores():
     out = s.schedule()
     assert out.lane_jobs
     assert 999 in out.kv_connector_metadata.jobs_to_flush
+
+
+def test_lent_hot_ids_wait_for_pending_stores():
+    # The lane writes the index pages of its lent hot IDs too; a store still
+    # pending on one of them (another history-segment group offloads) is
+    # flushed before the job starts.
+    from tests.v1.core.test_long_context_admission import (
+        build,
+        make_requests,
+        settings,
+    )
+
+    s = build(
+        settings(main_kv_placement="host", hot_pool_gib="auto"),
+        max_num_seqs=4,
+        speculative_tokens=3,
+        speculative_method="mtp",
+        with_connector=True,
+    )
+    config = PrefillLaneConfig(enabled=True, min_prompt_tokens=1000)
+    config.resolve({})
+    s.vllm_config.prefill_lane_config = config
+    s.lane = PrefillLaneScheduler(
+        s.vllm_config,
+        mamba_align=s.need_mamba_block_aligned_split,
+        mamba_state_block_size=s.mamba_state_block_size or 16,
+        use_eagle=s.use_eagle,
+        host_pool=s.host_history_pool,
+        host_geometry=s.kv_cache_manager.admission_ledger.plan.geometry,
+        host_spare=s._lane_hot_spare,
+    )
+    connector = s.connector.connector_scheduler
+    host_group = s.kv_cache_config.host_kv_group_id
+    segments = s.kv_cache_config.block_segments
+    history = segments.group_segments[host_group]
+    # A store pending on every ID of the history segment, as the host group
+    # names it; the lane's own blocks are fenced by the test above.
+    connector._block_id_to_pending_jobs = {
+        connector._block_identity(host_group, block_id): {100_000 + block_id}
+        for block_id in range(1, segments.num_blocks[history])
+    }
+    (request,) = make_requests(1, PROMPT, 4, tag="lane")
+    s.add_request(request)
+    out = s.schedule()
+    (job,) = out.lane_jobs
+    assert job.host_hot_ids
+    flushed = out.kv_connector_metadata.jobs_to_flush
+    assert {100_000 + block_id for block_id in job.host_hot_ids} <= set(flushed)

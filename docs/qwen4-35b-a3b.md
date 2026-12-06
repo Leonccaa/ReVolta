@@ -270,7 +270,7 @@ VLLM_SM70_INTERCONNECT=nccl
 
 `VLLM_V2_CUDAGRAPH_MEM_MIB` sets the memory reserved for CUDA graphs before the KV cache is sized; the five `=0` variables leave out packed weight copies of the batch kernels, without which the configuration does not fit (with them, the KV cache budget was negative); `VLLM_SM70_INTERCONNECT=nccl` keeps the all-reduce on NCCL, the path these figures were measured with. The KV cache stays INT8 (the default) and prefix caching stays on. These figures were measured with the Hugging Face entry; the tokenizer entry does not change GPU memory.
 
-Measured per card: 13.14 GiB of weights, a KV cache of 1.38 GiB (181,862 tokens), 0.15 GiB of CUDA graphs; a retrieval prompt of 128,318 tokens was answered correctly. Memory in use peaked at 16,068 MiB during startup, about 300 MiB below the 16,384 MiB of a 16 GB V100.
+Measured per card: 13.14 GiB of weights, a KV cache of 1.38 GiB (181,862 tokens), 0.15 GiB of CUDA graphs; a retrieval prompt of 128,318 tokens was answered correctly. Memory in use peaked at 16,068 MiB during startup, about 300 MiB below the 16,384 MiB of a 16 GB V100. One request decoded a 512-token essay at 97 tokens per second greedy and 90 with the checkpoint's sampling defaults (measured as in Speed, thinking off).
 
 - The margin is small. Some 16 GB cards report about 16,160 MiB in total, which leaves less.
 - A first start with an empty compile cache needed more memory for a few seconds (up to about 17.5 GB in our runs) and may run out of memory on a 16 GB card; start it again.

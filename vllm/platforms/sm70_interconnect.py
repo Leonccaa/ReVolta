@@ -5,6 +5,7 @@
 from dataclasses import dataclass
 
 from vllm import envs
+from vllm.config.kernel import sm70_pcie_custom_ar_limits
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
@@ -128,7 +129,7 @@ def _select_interconnect(
                     True,
                     f"env:{requested}" if requested != "auto" else "auto",
                     nvml,
-                    max_bytes=envs.VLLM_SM70_PCIE_SWITCH_CAR_MAX_BYTES,
+                    max_bytes=sm70_pcie_custom_ar_limits()[0],
                     graph_only=True,
                 )
         return _InterconnectDecision(
@@ -148,13 +149,14 @@ def _select_interconnect(
         else:
             nvml += f"; PIX/PXB={pex}"
         if pex:
+            max_bytes, graph_only = sm70_pcie_custom_ar_limits()
             return _InterconnectDecision(
                 "pex_p2p",
                 True,
                 source,
                 nvml,
-                max_bytes=envs.VLLM_SM70_PCIE_SWITCH_CAR_MAX_BYTES,
-                graph_only=envs.VLLM_SM70_PCIE_SWITCH_CAR_GRAPH_ONLY,
+                max_bytes=max_bytes,
+                graph_only=graph_only,
             )
     if (
         world_size == 8

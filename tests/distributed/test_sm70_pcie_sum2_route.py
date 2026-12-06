@@ -1,14 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""SM70 PCIe sum2 must avoid generic pull and retain exact native push gates."""
+"""Exercise SM70 PCIe TP4 push dispatch through the communicator."""
 
-from itertools import product
 from unittest.mock import Mock
 
 import pytest
 import torch
 
-from vllm import envs
+from vllm.config.kernel import (
+    KernelConfig,
+    Sm70Tp4PushPolicy,
+    sm70_pcie_custom_ar_limits,
+)
 from vllm.distributed.device_communicators import cuda_communicator as cuda_comm
 from vllm.distributed.device_communicators import custom_all_reduce as car
 from vllm.distributed.device_communicators.cuda_communicator import CudaCommunicator
@@ -21,66 +24,7 @@ FLAGS = (
 )
 
 
-@pytest.mark.parametrize("values", list(product((None, "0", "1"), repeat=4)))
-def test_native_push_size_contract_all_tokens(monkeypatch, values):
-    for key, value in zip(FLAGS, values):
-        if value is None:
-            monkeypatch.delenv(key, raising=False)
-        else:
-            monkeypatch.setenv(key, value)
-    batch, fast, mtp5, m1 = values
-    admitted: set[int] = set()
-    if batch in (None, "1"):
-        admitted.update((4, 8, 16))
-        if fast == "1":
-            admitted.add(2)
-    if mtp5 in (None, "1"):
-        admitted.add(5)
-    if m1 in (None, "1"):
-        admitted.add(1)
-    for tokens in range(1, 65):
-        assert car._sm70_tp4_push_sum2_size(tokens * 5120) is (tokens in admitted)
-
-
-@pytest.mark.parametrize("value", ["", "01", "true", "2", "-1"])
-def test_native_flags_use_exact_strings(monkeypatch, value):
-    for key in FLAGS:
-        monkeypatch.setenv(key, value)
-    for tokens in range(1, 65):
-        assert not car._sm70_tp4_push_sum2_size(tokens * 5120)
-
-
-def test_fastpath_python_default_does_not_enable_native_m2(monkeypatch):
-    import vllm.envs as envs
-
-    for key in FLAGS:
-        monkeypatch.delenv(key, raising=False)
-    assert envs.environment_variables["VLLM_SM70_QWEN38_BATCH_FASTPATH"]()
-    assert not car._sm70_tp4_push_sum2_size(10240)
-
-
-@pytest.mark.parametrize("value", [None, "0", "1"])
-def test_ordinary_push_switches_do_not_widen_sum2(monkeypatch, value):
-    for key in (
-        "VLLM_SM70_TP4_PUSH_ALLREDUCE_SMALL_MESSAGES",
-        "VLLM_SM70_TP4_PUSH_ALLREDUCE_CONCURRENCY",
-        "VLLM_SM70_TP4_PUSH_ALLREDUCE_QWEN38_BATCH_BLOCKS",
-    ):
-        if value is None:
-            monkeypatch.delenv(key, raising=False)
-        else:
-            monkeypatch.setenv(key, value)
-    for key in FLAGS:
-        monkeypatch.delenv(key, raising=False)
-    for size in (0, 16, 163840, 327680):
-        assert not car._sm70_tp4_push_sum2_size(size)
-    assert car._sm70_tp4_push_sum2_size(8192)  # Qwen4-35B M2 draft.
-    assert car._sm70_tp4_push_sum2_size(81920)
-    monkeypatch.setenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_QWEN38_BATCH", "0")
-    assert not car._sm70_tp4_push_sum2_size(8192)
-
-
-def _custom(monkeypatch, *, switch=True, capturing=True):
+def _custom(monkeypatch, *, switch=True, capturing=True, hidden=2560, kernel=None):
     comm = object.__new__(car.CustomAllreduce)
     comm.disabled = False
     comm._ptr = 0
@@ -89,8 +33,11 @@ def _custom(monkeypatch, *, switch=True, capturing=True):
     comm.tp8_hierarchical = False
     comm._IS_CAPTURING = capturing
     comm.sm70_pcie_switch = switch
-    comm.sm70_pcie_switch_max_bytes = 81920
-    comm.sm70_pcie_switch_graph_only = True
+    comm.sm70_pcie_switch_max_bytes, comm.sm70_pcie_switch_graph_only = (
+        sm70_pcie_custom_ar_limits()
+    )
+    if switch:
+        comm.sm70_tp4_push_policy = Sm70Tp4PushPolicy.resolve(kernel, "pex_p2p", hidden)
     comm.sm70_tp4_push_buffer_ptrs = [1, 2, 3, 4]
     comm.dispatch_max_size = 8 * 1024 * 1024
     comm.all_reduce_sum2 = Mock(side_effect=lambda a, b: a)
@@ -99,9 +46,6 @@ def _custom(monkeypatch, *, switch=True, capturing=True):
     monkeypatch.setattr(
         cuda_comm, "should_nccl_symm_mem_allreduce", lambda *args: False
     )
-    monkeypatch.setenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_SMALL_MESSAGES", "1")
-    for key in FLAGS:
-        monkeypatch.delenv(key, raising=False)
     return comm
 
 
@@ -117,26 +61,63 @@ def _cuda(custom):
     return comm
 
 
-@pytest.mark.parametrize("value", [None, "0"])
-def test_qwen4_35b_sum2_push_covers_draft_and_verify(monkeypatch, value):
-    custom = _custom(monkeypatch)
+@pytest.mark.parametrize(
+    "hidden,rows", [(2048, 9), (2048, 15), (2048, 24), (2048, 32), (2560, 12)]
+)
+def test_pex_admits_qwen4_and_equal_byte_qfn_payload(monkeypatch, hidden, rows):
+    custom = _custom(monkeypatch, hidden=hidden)
+    del custom.custom_all_reduce, custom.all_reduce_sum2
+    inp = torch.empty(rows, hidden, dtype=torch.float16)
+    ordinary = Mock()
+    sum2 = Mock()
+    monkeypatch.setattr(car.ops, "all_reduce", ordinary)
+    monkeypatch.setattr(car.ops, "all_reduce_sum2", sum2)
     comm = _cuda(custom)
-    if value is not None:
-        monkeypatch.setenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_QWEN38_BATCH", value)
-        monkeypatch.setenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_SUM2_M1", value)
+    comm.all_reduce(inp)
+    comm.all_reduce_sum2(inp, inp)
+    assert ordinary.call_args.args[-1] == 1
+    assert sum2.call_args.args[-1] == 1
+    comm.pynccl_comm.all_reduce.assert_not_called()
 
-    for rows in (1, 2, 3, 4, 8, 10, 12, 14, 15, 16, 17):
-        inp = torch.zeros((rows, 2048), dtype=torch.float16)
-        out = comm.all_reduce_sum2(inp, inp)
-        if value is None and rows not in (15, 17):
-            assert out is inp
-            custom.all_reduce_sum2.assert_called_once_with(inp, inp)
-            comm.all_reduce.assert_not_called()
-        else:
-            custom.all_reduce_sum2.assert_not_called()
-            comm.all_reduce.assert_called_once()
-        custom.all_reduce_sum2.reset_mock()
-        comm.all_reduce.reset_mock()
+
+@pytest.mark.parametrize(
+    "hidden,rows,flag",
+    [
+        (2048, 1, FLAGS[3]),
+        (2560, 1, FLAGS[3]),
+        (2560, 5, FLAGS[2]),
+        (2048, 9, FLAGS[0]),
+        (2560, 4, FLAGS[0]),
+        (2560, 2, FLAGS[1]),
+    ],
+)
+def test_model_row_switches(monkeypatch, hidden, rows, flag):
+    inp = torch.empty(rows, hidden, dtype=torch.float16)
+    for value in ("0", "1"):
+        monkeypatch.setenv(flag, value)
+        custom = _custom(monkeypatch, hidden=hidden)
+        assert custom.can_sm70_tp4_push_sum2(inp) is (value == "1")
+
+
+def test_fastpath_still_requires_raw_opt_in(monkeypatch):
+    monkeypatch.delenv(FLAGS[1], raising=False)
+    custom = _custom(monkeypatch)
+    inp = torch.empty(2, 2560, dtype=torch.float16)
+    assert custom.should_custom_ar(inp)
+    assert not custom.can_sm70_tp4_push_sum2(inp)
+
+
+def test_small_message_switch_and_batch_grid_override(monkeypatch):
+    monkeypatch.setenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_SMALL_MESSAGES", "0")
+    monkeypatch.setenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_QWEN38_BATCH_BLOCKS", "32")
+    custom = _custom(monkeypatch)
+    qfn_m3 = torch.empty(3, 2560, dtype=torch.float16)
+    qfn_m4 = torch.empty(4, 2560, dtype=torch.float16)
+    assert custom.should_custom_ar(qfn_m3)
+    assert custom._sm70_tp4_push_min_blocks(qfn_m3) == 0
+    assert custom._sm70_tp4_push_min_blocks(qfn_m4) == 32
+    assert custom._sm70_tp4_push_min_blocks(qfn_m4, sum2=True) == 32
+    assert custom.can_sm70_tp4_push_sum2(qfn_m3)
 
 
 @pytest.mark.parametrize("tokens", range(1, 65))
@@ -147,7 +128,7 @@ def test_sum2_uses_complete_ordinary_route_or_sum2_push(monkeypatch, tokens, cap
     inp = torch.full((tokens, 2560), 0.1, dtype=torch.float16)
     other = torch.full_like(inp, 0.2)
     result = comm.all_reduce_sum2(inp, other)
-    if capturing and tokens in (1, 4, 5, 8, 16):
+    if capturing and tokens != 2 and tokens <= 48:
         assert result is inp
         custom.all_reduce_sum2.assert_called_once_with(inp, other)
         custom.custom_all_reduce.assert_not_called()
@@ -156,7 +137,7 @@ def test_sum2_uses_complete_ordinary_route_or_sum2_push(monkeypatch, tokens, cap
     else:
         custom.all_reduce_sum2.assert_not_called()
         comm.all_reduce.assert_called_once()
-        if capturing and tokens <= 16:
+        if capturing and tokens <= 48:
             custom.custom_all_reduce.assert_called_once()
             comm.pynccl_comm.all_reduce.assert_not_called()
         else:
@@ -219,7 +200,7 @@ def test_ordinary_all_reduce_keeps_its_policy(monkeypatch, tokens):
     )
     inp = torch.ones(tokens, 2560, dtype=torch.float16)
     assert CudaCommunicator.all_reduce(comm, inp) is inp
-    if tokens <= 16:
+    if tokens <= 48:
         custom.custom_all_reduce.assert_called_once_with(inp)
         comm.pynccl_comm.all_reduce.assert_not_called()
     else:
@@ -227,11 +208,10 @@ def test_ordinary_all_reduce_keeps_its_policy(monkeypatch, tokens):
         comm.pynccl_comm.all_reduce.assert_called_once_with(inp)
 
 
-@pytest.mark.parametrize("tokens", [20, 24, 25, 30, 32, 35, 40, 48, 56, 64])
+@pytest.mark.parametrize("tokens", [20, 21, 24, 25, 30, 32, 35, 40, 41, 48])
 def test_pex_default_dispatches_ordinary_and_sum2_to_push(monkeypatch, tokens):
     monkeypatch.delenv("VLLM_SM70_PCIE_SWITCH_CAR_MAX_BYTES", raising=False)
     custom = _custom(monkeypatch)
-    custom.sm70_pcie_switch_max_bytes = envs.VLLM_SM70_PCIE_SWITCH_CAR_MAX_BYTES
     custom._vmm_safe = False
     del custom.custom_all_reduce
     inp = torch.ones(tokens, 2560, dtype=torch.float16)
@@ -247,14 +227,13 @@ def test_pex_default_dispatches_ordinary_and_sum2_to_push(monkeypatch, tokens):
 
 @pytest.mark.parametrize(
     "tokens,capturing,push_registered",
-    [(21, True, True), (40, False, True), (40, True, False), (65, True, True)],
+    [(49, True, True), (40, False, True), (40, True, False), (65, True, True)],
 )
 def test_pex_outside_default_admission_uses_nccl(
     monkeypatch, tokens, capturing, push_registered
 ):
     monkeypatch.delenv("VLLM_SM70_PCIE_SWITCH_CAR_MAX_BYTES", raising=False)
     custom = _custom(monkeypatch, capturing=capturing)
-    custom.sm70_pcie_switch_max_bytes = envs.VLLM_SM70_PCIE_SWITCH_CAR_MAX_BYTES
     if not push_registered:
         custom.sm70_tp4_push_buffer_ptrs = None
     comm = _cuda(custom)
@@ -304,37 +283,58 @@ def test_sum2_pynccl_fallback_retains_torch_fallback(
     comm.all_reduce.assert_called_once()
 
 
-_WIDE_ROWS = {18, 28, 36, *range(42, 65)}
-_BASE_ROWS = {20, 24, 25, 30, 32, 35, 40}
-
-
-@pytest.mark.parametrize("override,max_bytes", [(None, 327680), ("204800", 204800)])
-def test_pex_push_selection_all_widths(monkeypatch, override, max_bytes):
-    """M1-M64: retain generic AR admission and honor the explicit old cap."""
-    if override is None:
-        monkeypatch.delenv("VLLM_SM70_PCIE_SWITCH_CAR_MAX_BYTES", raising=False)
-    else:
-        monkeypatch.setenv("VLLM_SM70_PCIE_SWITCH_CAR_MAX_BYTES", override)
+def test_pex_profile_cap_at_qfn_3d_layout(monkeypatch):
     custom = _custom(monkeypatch)
-    custom.sm70_pcie_switch_max_bytes = envs.VLLM_SM70_PCIE_SWITCH_CAR_MAX_BYTES
-    assert custom.sm70_pcie_switch_max_bytes == max_bytes
-    for tokens in range(1, 65):
-        inp = torch.ones(tokens, 2560, dtype=torch.float16)
-        nbytes = tokens * 5120
-        expect_push = tokens in _BASE_ROWS or (
-            max_bytes > 204800 and tokens in _WIDE_ROWS
-        )
-        if nbytes <= 80 * 1024:
-            assert custom.should_custom_ar(inp)
-        else:
-            expect_ar = nbytes <= max_bytes and (nbytes > 204800 or expect_push)
-            assert custom.should_custom_ar(inp) is expect_ar, tokens
-            assert custom.can_sm70_tp4_push_sum2(inp) is expect_push, tokens
+    comm = _cuda(custom)
+    inp = torch.empty(48, 16, 160, dtype=torch.float16)
+    assert inp.nbytes == 240 * 1024
+    assert custom.should_custom_ar(inp)
+    assert custom.can_sm70_tp4_push_sum2(inp)
+    larger = torch.ones(inp.numel() + 8, dtype=inp.dtype)
+    assert comm.all_reduce(larger) is larger
+    assert torch.equal(comm.all_reduce_sum2(larger, larger), larger + larger)
+    assert comm.pynccl_comm.all_reduce.call_count == 2
 
 
-def test_pex_explicit_zero_retains_uncapped_ordinary_ar(monkeypatch):
+def test_explicit_caps_are_independent_and_legacy_override_wins(monkeypatch):
+    kernel = KernelConfig(
+        sm70_tp4_push_max_bytes=64 * 1024,
+        sm70_tp4_push_sum2_max_bytes=128 * 1024,
+    )
+    inp = torch.empty(24, 2048, dtype=torch.float16)
+    custom = _custom(monkeypatch, kernel=kernel, hidden=2048)
+    assert not custom.should_custom_ar(inp)
+    assert custom.can_sm70_tp4_push_sum2(inp)
+    monkeypatch.setenv("VLLM_SM70_PCIE_SWITCH_CAR_MAX_BYTES", str(96 * 1024))
+    custom = _custom(monkeypatch, kernel=kernel, hidden=2048)
+    assert custom.should_custom_ar(inp)
+    assert custom.can_sm70_tp4_push_sum2(inp)
+    larger = torch.empty(inp.numel() + 8, dtype=inp.dtype)
+    assert not custom.should_custom_ar(larger)
+    assert not custom.can_sm70_tp4_push_sum2(larger)
+
+
+def test_pex_explicit_zero_keeps_generic_ar_past_full_slot(monkeypatch):
     monkeypatch.setenv("VLLM_SM70_PCIE_SWITCH_CAR_MAX_BYTES", "0")
     custom = _custom(monkeypatch)
-    custom.sm70_pcie_switch_max_bytes = envs.VLLM_SM70_PCIE_SWITCH_CAR_MAX_BYTES
-    assert custom.should_custom_ar(torch.empty(65, 2560, dtype=torch.float16))
-    assert not custom.can_sm70_tp4_push_sum2(torch.empty(48, 2560, dtype=torch.float16))
+    full = torch.empty(64, 2560, dtype=torch.float16)
+    assert full.nbytes == 320 * 1024
+    assert custom._sm70_tp4_push_min_blocks(full)
+    assert custom.can_sm70_tp4_push_sum2(full)
+    larger = torch.empty(full.numel() + 8, dtype=full.dtype)
+    assert custom.should_custom_ar(larger)
+    assert not custom._sm70_tp4_push_min_blocks(larger)
+    assert not custom.can_sm70_tp4_push_sum2(larger)
+
+
+def test_pex_push_checks_length_and_both_addresses(monkeypatch):
+    custom = _custom(monkeypatch)
+    length = torch.empty(7, dtype=torch.float16)
+    aligned = torch.ones(16, dtype=torch.float16)
+    unaligned = torch.ones(17, dtype=torch.float16)[1:]
+    assert not custom.should_custom_ar(length)
+    for inp in (length, unaligned):
+        assert not custom._sm70_tp4_push_min_blocks(inp)
+        assert not custom.can_sm70_tp4_push_sum2(inp)
+    assert custom.can_sm70_tp4_push_sum2(aligned)
+    assert custom.custom_all_reduce_sum2(aligned, unaligned) is None

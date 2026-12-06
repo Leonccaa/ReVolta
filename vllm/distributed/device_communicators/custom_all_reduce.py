@@ -13,6 +13,7 @@ from torch.distributed import ProcessGroup
 
 import vllm.envs as envs
 from vllm import _custom_ops as ops
+from vllm.config.kernel import Sm70Tp4PushPolicy
 from vllm.distributed.device_communicators.all_reduce_utils import (
     CUSTOM_ALL_REDUCE_MAX_SIZES,
     gpu_p2p_access_check,
@@ -35,17 +36,12 @@ logger = init_logger(__name__)
 
 _SM70_TP8_HIERARCHICAL_ELEMENTS = frozenset((4096, 8 * 4096))
 _SM70_TP8_HIERARCHICAL_SCRATCH_BYTES = 4 * 8 * 4096 * torch.float16.itemsize
-# Mirror sm70_pex_tp4_push_blocks in custom_all_reduce.cuh.
-_SM70_PEX_TP4_PUSH_BYTES = frozenset(
-    rows * 2560 * 2 for rows in (20, 24, 25, 30, 32, 35, 40)
-)
-# Additional widths for the wide cap. Keep the original set at caps up to
-# 200 KiB and for the zero-cap sum2 policy.
-_SM70_PEX_TP4_PUSH_WIDE_BYTES = frozenset(
-    rows * 2560 * 2 for rows in (18, 28, 36, *range(42, 65))
-)
-_SM70_PEX_TP4_PUSH_MID_MAX_BYTES = 200 * 1024
-_SM70_QWEN4_35B_ROW_BYTES = 2048 * torch.float16.itemsize
+# Each source rank has a 320 KiB payload slot in each of the two IPC epochs.
+# Match kSm70Tp4PushAllreduceMaxBytes in custom_all_reduce.cuh.
+_SM70_TP4_PUSH_SLOT_BYTES = 320 * 1024
+_SM70_TP4_PUSH_SMALL_BYTES = 80 * 1024
+# The legacy PCIe generic AR path excludes this band outside FP16 capture.
+_SM70_PEX_GENERIC_AR_MID_MAX_BYTES = 200 * 1024
 # Small TP4 all-gathers admitted to the push mailbox: the Qwen4-35B-A3B MTP
 # fc shard [rows, 4 HC streams, 512] FP16, and float32 (value, id) top-1
 # pairs [rows, 2] from the vocab-parallel heads.
@@ -88,39 +84,9 @@ class Sm70Tp2PushBank:
                 CustomAllreduce.free_shared_buffer(pointers, rank=self.rank)
 
 
-def _sm70_pex_tp4_push_size(nbytes: int, max_bytes: int) -> bool:
-    return nbytes in _SM70_PEX_TP4_PUSH_BYTES or (
-        max_bytes > _SM70_PEX_TP4_PUSH_MID_MAX_BYTES
-        and nbytes in _SM70_PEX_TP4_PUSH_WIDE_BYTES
-    )
-
-
 _EXPANDABLE_SEGMENTS_TRUE_PATTERN = re.compile(
     r"((?:^|,)\s*expandable_segments\s*:\s*)True(?=\s*(?:,|$))"
 )
-
-
-def _sm70_tp4_push_sum2_size(nbytes: int) -> bool:
-    """Mirror the FP16 sum2 push size gates in custom_all_reduce.cuh.
-
-    Native reads raw strings: unset M1/batch/MTP5 switches mean enabled, but
-    M2 requires an explicit FASTPATH=1. The Python FASTPATH default is not the
-    native default. SMALL_MESSAGES applies only to ordinary all-reduce.
-    """
-    batch = os.getenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_QWEN38_BATCH")
-    if batch in (None, "1"):
-        if nbytes in (20480, 40960, 81920):
-            return True
-        rows, remainder = divmod(nbytes, _SM70_QWEN4_35B_ROW_BYTES)
-        if remainder == 0 and 2 <= rows <= 16 and (rows <= 8 or rows % 2 == 0):
-            return True
-        if nbytes == 10240 and os.getenv("VLLM_SM70_QWEN38_BATCH_FASTPATH") == "1":
-            return True
-    if nbytes == 25600:
-        return os.getenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_MTP5") in (None, "1")
-    if nbytes in (5120, _SM70_QWEN4_35B_ROW_BYTES):
-        return os.getenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_SUM2_M1") in (None, "1")
-    return False
 
 
 def _get_effective_allocator_conf() -> str:
@@ -498,10 +464,8 @@ class CustomAllreduce:
     sm70_pcie_switch = False
     sm70_pcie_switch_max_bytes = 0
     sm70_pcie_switch_graph_only = False
-    # SM70 TP4 NVLink group: all-reduce admission is unchanged, only sum2 takes
-    # the push-or-local-sum route. The class default keeps every other mode, and
-    # instances made without __init__ (tests), on the unchanged path.
     sm70_nvlink_tp4 = False
+    sm70_tp4_push_policy: Sm70Tp4PushPolicy | None = None
     # TP2 push buffers; None keeps instances made without __init__ (tests) on
     # the ordinary route.
     tp2_push_buffer_ptrs: list[int] | None = None
@@ -657,11 +621,6 @@ class CustomAllreduce:
             and device_capability.major == 7
             and device_capability.minor == 0
         )
-        if self.sm70_nvlink_tp4:
-            logger.info(
-                "SM70 NVLink TP4: sum2 uses its push kernel at the push sizes and "
-                "otherwise the local sum plus the ordinary all-reduce."
-            )
         tp8_hierarchical = decision.mode == "tp8_hierarchical"
         hierarchical_peer_ranks = (
             _sm70_tp8_hierarchical_peer_ranks(rank) if tp8_hierarchical else None
@@ -746,26 +705,49 @@ class CustomAllreduce:
                 "payloads through %d KiB.",
                 _SM70_TP2_PUSH_MAX_BYTES // 1024,
             )
-        if (
-            envs.VLLM_SM70_TP4_PUSH_ALLREDUCE
-            and world_size == 4
+        sm70_tp4_group = (
+            world_size == 4
             and fully_connected
             and current_platform.is_cuda()
             and device_capability is not None
             and device_capability.major == 7
             and device_capability.minor == 0
-        ):
-            push_buffer_size = ops.sm70_tp4_push_allreduce_buffer_size()
-            if self.sm70_pcie_switch and envs.VLLM_SM70_DCP2_P2P:
-                from vllm.config import get_current_vllm_config_or_none
+        )
+        policy = None
+        if sm70_tp4_group:
+            from vllm.config import get_current_vllm_config_or_none
 
-                config = get_current_vllm_config_or_none()
-                if (
-                    config is not None
-                    and config.parallel_config.dcp_comm_backend == "a2a"
-                ):
-                    push_buffer_size += ops.sm70_dcp2_p2p_buffer_size()
-                    self.sm70_dcp2_pex_enabled = True
+            config = get_current_vllm_config_or_none()
+            if envs.VLLM_SM70_TP4_PUSH_ALLREDUCE:
+                model = None if config is None else config.model_config
+                policy = Sm70Tp4PushPolicy.resolve(
+                    None if config is None else config.kernel_config,
+                    decision.mode,
+                    None if model is None else model.get_hidden_size(),
+                )
+            # Every rank must route each captured payload the same way, or the
+            # collective hangs; the interconnect consensus above does not see
+            # the push switch and limits. Every rank of the group takes part,
+            # including a rank with push turned off.
+            policies: list[Sm70Tp4PushPolicy | None] = [None] * world_size
+            dist.all_gather_object(policies, policy, group=group)
+            if any(other != policy for other in policies):
+                raise RuntimeError(
+                    "SM70 TP4 push all-reduce settings differ across ranks: "
+                    f"{policies}. Give every rank the same kernel config and "
+                    "VLLM_SM70_* environment."
+                )
+        if policy is not None:
+            self.sm70_tp4_push_policy = policy
+            push_buffer_size = ops.sm70_tp4_push_allreduce_buffer_size()
+            if (
+                self.sm70_pcie_switch
+                and envs.VLLM_SM70_DCP2_P2P
+                and config is not None
+                and config.parallel_config.dcp_comm_backend == "a2a"
+            ):
+                push_buffer_size += ops.sm70_dcp2_p2p_buffer_size()
+                self.sm70_dcp2_pex_enabled = True
             self.sm70_tp4_push_buffer_ptrs = self.create_shared_buffer(
                 push_buffer_size,
                 group=group,
@@ -773,25 +755,11 @@ class CustomAllreduce:
             ops.register_sm70_tp4_push_allreduce_buffer(
                 self._ptr, self.sm70_tp4_push_buffer_ptrs
             )
-            mtp5_status = (
-                "enabled" if envs.VLLM_SM70_TP4_PUSH_ALLREDUCE_MTP5 else "disabled"
-            )
-            qwen38_batch_status = (
-                "enabled"
-                if envs.VLLM_SM70_TP4_PUSH_ALLREDUCE_QWEN38_BATCH
-                else "disabled"
-            )
-            sum2_m1_status = (
-                "enabled" if envs.VLLM_SM70_TP4_PUSH_ALLREDUCE_SUM2_M1 else "disabled"
-            )
             logger.info(
-                "SM70 TP4 SGLang-style push all-reduce enabled for the "
-                "FP16 80-KiB verifier, 8-KiB decode, and 5-KiB Qwen4Exp "
-                "payloads; batch payloads are %s, 5-KiB sum2 is %s, "
-                "and opt-in 25-KiB MTP4 is %s.",
-                qwen38_batch_status,
-                sum2_m1_status,
-                mtp5_status,
+                "SM70 TP4 push all-reduce enabled for captured FP16 payloads "
+                "(ordinary cap: %d bytes, sum2 cap: %d bytes).",
+                policy.max_bytes,
+                policy.sum2_max_bytes,
             )
         if tp8_hierarchical and envs.VLLM_SM70_TP8_HIERARCHICAL_PUSH_AR:
             assert hierarchical_peer_ranks is not None
@@ -902,6 +870,70 @@ class CustomAllreduce:
             and nbytes % 16 == 0
         )
 
+    def _sm70_tp4_push_min_blocks(
+        self, inp: torch.Tensor, *, sum2: bool = False
+    ) -> int:
+        """Return zero for pull/NCCL, or the minimum grid requested of CUDA."""
+        policy = self.sm70_tp4_push_policy
+        if (
+            policy is None
+            or not (self.sm70_pcie_switch or self.sm70_nvlink_tp4)
+            or self.world_size != 4
+            or not self.fully_connected
+            or self.sm70_tp4_push_buffer_ptrs is None
+            or inp.dtype != torch.float16
+            or not self._IS_CAPTURING
+            or not torch.cuda.is_current_stream_capturing()
+        ):
+            return 0
+        nbytes = inp.nbytes
+        cap = policy.sum2_max_bytes if sum2 else policy.max_bytes
+        if (
+            not 0 < nbytes <= _SM70_TP4_PUSH_SLOT_BYTES
+            or (cap and nbytes > cap)
+            or nbytes % 16
+            or inp.data_ptr() % 16
+            or not is_weak_contiguous(inp)
+        ):
+            return 0
+
+        small = nbytes <= _SM70_TP4_PUSH_SMALL_BYTES
+        if not sum2:
+            if small and policy.small_messages:
+                return 1
+            if not small:
+                return int(policy.concurrency)
+
+        # The legacy switches address model rows, so a different model's
+        # tensor with the same byte count does not inherit the override.
+        hidden = policy.hidden_size
+        rows = (
+            inp.shape[0]
+            if inp.ndim >= 2 and inp.numel() == inp.shape[0] * (hidden or 0)
+            else 0
+        )
+        qfn = hidden == 2560
+        qwen4 = hidden == 2048
+        if sum2 and rows == 1 and (qfn or qwen4):
+            return int(policy.sum2_m1)
+        if qfn and rows == 5:
+            return int(policy.mtp5)
+        if not sum2 and (
+            nbytes == _SM70_TP4_PUSH_SMALL_BYTES
+            or (qfn and rows == 1)
+            or (qwen4 and rows in (1, 2))
+        ):
+            return 1
+        qfn_batch = qfn and rows in (2, 4, 8, 16)
+        qwen4_batch = qwen4 and rows > 1 and small
+        if qfn_batch or qwen4_batch:
+            if not policy.batch or (qfn and rows == 2 and not policy.batch_fastpath):
+                return 0
+            if qfn_batch and rows != 16:
+                return max(1, policy.batch_blocks)
+            return 1
+        return int(sum2)
+
     def should_custom_ar(self, inp: torch.Tensor):
         if self.disabled:
             return False
@@ -923,17 +955,28 @@ class CustomAllreduce:
                 and inp_size > self.sm70_pcie_switch_max_bytes
             ):
                 return False
-            mid_size = 80 * 1024 < inp_size <= _SM70_PEX_TP4_PUSH_MID_MAX_BYTES
-            if (
-                self.sm70_pcie_switch_graph_only or mid_size
-            ) and not torch.cuda.is_current_stream_capturing():
+            captured = torch.cuda.is_current_stream_capturing()
+            if self.sm70_pcie_switch_graph_only and not captured:
                 return False
-            if mid_size and (
-                inp.dtype != torch.float16
-                or self.sm70_tp4_push_buffer_ptrs is None
-                or not _sm70_pex_tp4_push_size(
-                    inp_size, self.sm70_pcie_switch_max_bytes
-                )
+            policy = self.sm70_tp4_push_policy
+            if captured and inp.dtype == torch.float16:
+                if (
+                    policy is not None
+                    and policy.max_bytes
+                    and inp_size > policy.max_bytes
+                ):
+                    return False
+                if (
+                    policy is not None
+                    and _SM70_TP4_PUSH_SMALL_BYTES
+                    < inp_size
+                    <= _SM70_TP4_PUSH_SLOT_BYTES
+                ):
+                    return bool(self._sm70_tp4_push_min_blocks(inp))
+            if (
+                _SM70_TP4_PUSH_SMALL_BYTES
+                < inp_size
+                <= _SM70_PEX_GENERIC_AR_MID_MAX_BYTES
             ):
                 return False
         if inp.dtype not in (torch.float32, torch.float16, torch.bfloat16):
@@ -965,11 +1008,17 @@ class CustomAllreduce:
         """
         if out is None:
             out = torch.empty_like(inp)
+        push_min_blocks = self._sm70_tp4_push_min_blocks(inp)
         if registered:
-            ops.all_reduce(self._ptr, inp, out, 0, 0)
+            ops.all_reduce(self._ptr, inp, out, 0, 0, push_min_blocks)
         else:
             ops.all_reduce(
-                self._ptr, inp, out, self.buffer_ptrs[self.rank], self.max_size
+                self._ptr,
+                inp,
+                out,
+                self.buffer_ptrs[self.rank],
+                self.max_size,
+                push_min_blocks,
             )
         return out
 
@@ -982,7 +1031,8 @@ class CustomAllreduce:
     ) -> torch.Tensor:
         if out is None:
             out = torch.empty_like(inp_a)
-        ops.all_reduce_sum2(self._ptr, inp_a, inp_b, out)
+        push_min_blocks = self._sm70_tp4_push_min_blocks(inp_a, sum2=True)
+        ops.all_reduce_sum2(self._ptr, inp_a, inp_b, out, push_min_blocks)
         return out
 
     def _can_sm70_tp4_push_allgather(self, inp: torch.Tensor) -> bool:
@@ -1629,40 +1679,25 @@ class CustomAllreduce:
             return self.all_reduce(input, registered=False)
 
     def can_sm70_tp4_push_sum2(self, inp: torch.Tensor) -> bool:
-        nbytes = inp.numel() * inp.element_size()
-        return (
-            not self.disabled
-            and (self.sm70_pcie_switch or self.sm70_nvlink_tp4)
-            and self.world_size == 4
-            and self.fully_connected
-            and self.sm70_tp4_push_buffer_ptrs is not None
-            and inp.dtype == torch.float16
-            and self.should_custom_ar(inp)
-            and self._IS_CAPTURING
-            and torch.cuda.is_current_stream_capturing()
-            and (
-                (
-                    self.sm70_pcie_switch
-                    and _sm70_pex_tp4_push_size(nbytes, self.sm70_pcie_switch_max_bytes)
-                )
-                or _sm70_tp4_push_sum2_size(nbytes)
-            )
+        return bool(
+            not self.disabled and self._sm70_tp4_push_min_blocks(inp, sum2=True)
         )
 
     def custom_all_reduce_sum2(
         self, input_a: torch.Tensor, input_b: torch.Tensor
     ) -> torch.Tensor | None:
-        if self.disabled or not self.should_custom_ar(input_a):
-            return None
-        if (
-            (self.sm70_pcie_switch or self.sm70_nvlink_tp4)
-            and input_a.dtype == torch.float16
-            and not self.can_sm70_tp4_push_sum2(input_a)
-        ):
+        if self.disabled:
             return None
         if input_a.shape != input_b.shape or input_a.dtype != input_b.dtype:
             return None
         if not is_weak_contiguous(input_b):
+            return None
+        if (
+            self.sm70_pcie_switch or self.sm70_nvlink_tp4
+        ) and input_a.dtype == torch.float16:
+            if not self.can_sm70_tp4_push_sum2(input_a) or input_b.data_ptr() % 16:
+                return None
+        elif not self.should_custom_ar(input_a):
             return None
         if self._IS_CAPTURING:
             if torch.cuda.is_current_stream_capturing():

@@ -6,8 +6,11 @@ Without an upper bound, the value reached the sampler and the request failed
 with an empty 500 response.
 """
 
+import io
+
 import pydantic
 import pytest
+from fastapi import UploadFile
 
 from vllm.entrypoints.anthropic.protocol import AnthropicMessagesRequest
 from vllm.entrypoints.openai.chat_completion.protocol import (
@@ -16,6 +19,9 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
 )
 from vllm.entrypoints.openai.completion.protocol import CompletionRequest
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+from vllm.entrypoints.speech_to_text.transcription.protocol import (
+    TranscriptionRequest,
+)
 
 _INT64_MAX = 2**63 - 1
 _MESSAGES = [{"role": "user", "content": "hi"}]
@@ -26,6 +32,10 @@ _REQUESTS = [
     (CompletionRequest, {"model": "m", "prompt": "hi"}),
     (ResponsesRequest, {"model": "m", "input": "hi"}),
     (AnthropicMessagesRequest, {"model": "m", "max_tokens": 8, "messages": _MESSAGES}),
+    (
+        TranscriptionRequest,
+        {"model": "m", "file": UploadFile(io.BytesIO(b""), filename="a.wav")},
+    ),
 ]
 
 

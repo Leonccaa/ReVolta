@@ -30,17 +30,17 @@ def _ops():
     return torch.ops.vllm_sm70_qsa_indexer
 
 
-def _case(rows, width, dtype, pool, seed=0, heads=12):
+def _case(rows, width, dtype, pool, seed=0, heads=12, page=PAGE):
     gen = torch.Generator().manual_seed(seed)
     requests = 4
     # Second layer interleaved between pages, as in the shared KV carrier.
     if dtype == "int8":
-        kv = torch.randint(-127, 128, (BLOCKS, 2, 2, PAGE, D), generator=gen)
+        kv = torch.randint(-127, 128, (BLOCKS, 2, 2, page, D), generator=gen)
         kv = kv.to(torch.int8)
-        scales = torch.rand(BLOCKS, 2, 2, PAGE, generator=gen) * 0.02 + 0.005
+        scales = torch.rand(BLOCKS, 2, 2, page, generator=gen) * 0.02 + 0.005
     else:
-        kv = torch.randn(BLOCKS, 2, 2, PAGE, D, generator=gen).half()
-        scales = torch.ones(BLOCKS, 2, 2, PAGE)
+        kv = torch.randn(BLOCKS, 2, 2, page, D, generator=gen).half()
+        scales = torch.ones(BLOCKS, 2, 2, page)
     if pool == "gpu":
         table = torch.stack([torch.randperm(BLOCKS, generator=gen) for _ in range(4)])
     else:
@@ -48,7 +48,7 @@ def _case(rows, width, dtype, pool, seed=0, heads=12):
         table = torch.randint(0, BLOCKS, (requests, 3), generator=gen)
         table[:, 1] = -1
     table = table.int()
-    span = table.shape[1] * PAGE
+    span = table.shape[1] * page
     ids = torch.randint(0, span, (rows, width), generator=gen)
     ids[torch.rand(rows, width, generator=gen) < 0.1] = -1
     ids = ids.int()
@@ -270,13 +270,25 @@ def test_h4_hot_pool_matches_triton(dtype, rows):
 
 
 @pytest.mark.parametrize(
-    "reader,dtype", [("paged", "float16"), ("paged", "int8"), ("rows", "int8")]
+    "reader,dtype,width,page",
+    [("paged", "float16", 1026, PAGE), ("paged", "int8", 1026, PAGE)]
+    # DCP1 (e.g. Qwen4 TP2) gives each rank the full 2051-wide selection;
+    # hot pages follow the kernel block, a divisor of the attention block.
+    + [
+        ("paged", dtype, 2051, page)
+        for dtype in ("float16", "int8")
+        for page in (536, 832, 1072, 2144)
+    ]
+    + [("rows", "int8", 1026, PAGE), ("rows", "int8", 2051, 2144)],
 )
-def test_h8_reader_matches_triton(reader, dtype):
+def test_h8_reader_matches_triton(reader, dtype, width, page):
     # Exercise a partial last tile and a row with no valid hot IDs.
     # 257 rows: the rows reader must also write a partial last CTA.
     rows = 257 if reader == "rows" else 64
-    case = tuple(tensor.cuda() for tensor in _case(rows, 1026, dtype, "host", heads=8))
+    case = tuple(
+        tensor.cuda()
+        for tensor in _case(rows, width, dtype, "host", heads=8, page=page)
+    )
     q, kv, scales, ids, table, req = case
     ids[0].fill_(-1)
     k, v = kv[:, 1, 0, :, None], kv[:, 1, 1, :, None]

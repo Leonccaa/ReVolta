@@ -842,8 +842,8 @@ class MessageQueue:
         a writer that died after flagging the overflow cannot hold the reader
         until its timeout."""
         cond = self._spin_condition
-        if cond is None or not cond.is_reader:
-            return MessageQueue.recv(self.local_socket, timeout)
+        # Every local reader is built with the reader side of a SpinCondition.
+        assert cond is not None and cond.is_reader
         poller = zmq.Poller()
         poller.register(self.local_socket, zmq.POLLIN)
         poller.register(cond.read_cancel_socket, zmq.POLLIN)

@@ -36,6 +36,7 @@ def _hash_encoded_rows(
     Active,
     Count,
     Records,
+    Capacity,
     KS0: tl.constexpr,
     KS1: tl.constexpr,
     VS0: tl.constexpr,
@@ -78,10 +79,13 @@ def _hash_encoded_rows(
                 kw = _mix(kt | ks.to(tl.uint32, bitcast=True).to(tl.uint64))
                 vw = _mix(vt | vs.to(tl.uint32, bitcast=True).to(tl.uint64))
                 digest ^= tl.xor_sum(tl.where(x < H, kw ^ vw, 0), 0)
-            entry = tl.atomic_add(Count, 1, sem="relaxed").to(tl.int64) * 3
-            tl.store(Records + entry, page)
-            tl.store(Records + entry + 1, slot % PAGE_TOKENS)
-            tl.store(Records + entry + 2, digest.to(tl.int64, bitcast=True))
+            entry = tl.atomic_add(Count, 1, sem="relaxed").to(tl.int64)
+            # Prefill-lane writes share these records with the main step and
+            # can exceed one step's rows; drop the rows past the capacity.
+            if entry < Capacity:
+                tl.store(Records + entry * 3, page)
+                tl.store(Records + entry * 3 + 1, slot % PAGE_TOKENS)
+                tl.store(Records + entry * 3 + 2, digest.to(tl.int64, bitcast=True))
 
 
 class ReplicaWriteDebug:
@@ -132,6 +136,7 @@ class ReplicaWriteDebug:
         _hash_encoded_rows[(slots.numel(),)](
             key, value, key_scale, value_scale, slots, page_of,
             self.active, self.counts[layer_index:], self.records[layer_index],
+            self.records[layer_index].shape[0],
             key.stride(0), key.stride(1), value.stride(0), value.stride(1),
             *(key_scale.stride() if key_scale is not None else (0, 0)),
             *(value_scale.stride() if value_scale is not None else (0, 0)),

@@ -14,6 +14,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     _log_replica_write_differences,
 )
 from vllm.models.qwen4_exp.nvidia.host_kv.history import (
+    HostHistoryRunnerView,
     HostHistoryShape,
     HostHistoryStore,
 )
@@ -113,3 +114,54 @@ def test_replica_hashes_compare_staged_and_uva_encoded_sources(caplog, private):
     finally:
         for store in stores:
             store.close()
+
+
+def test_lane_view_writes_share_the_store_hashes():
+    shape = HostHistoryShape(
+        num_blocks=4,
+        kernel_blocks_per_block=2,
+        kernel_block_tokens=8,
+        num_layers=1,
+        kv_heads=1,
+        head_dim=16,
+        dtype=torch.int8,
+        hot_slots=64,
+        max_requests=2,
+        selection_width=4,
+        max_write_rows=3,
+        row_groups=2,
+        layout_cache_dtype=INT8.name,
+        staged_writethrough=True,
+    )
+    names = ["model.qsa"]
+    store = HostHistoryStore(shape, names, device="cpu")
+    try:
+        debug = store.replica_debug = ReplicaWriteDebug(shape, names, store.device, 3)
+        view = HostHistoryRunnerView(store)
+        assert view.replica_debug is debug
+        store.bind_pages([(1, 3)])
+        source = torch.arange(48, dtype=torch.float32).view(3, 1, 16) / 32
+        key, ks = INT8.encode(source)
+        value, vs = INT8.encode(source.flip(-1))
+
+        def write(runner, slots):
+            runner.layers[0].write_encoded(
+                key, value, torch.tensor(slots), key_scale=ks, value_scale=vs
+            )
+
+        debug.begin_step()
+        write(view, [27, 28, 29])
+        assert debug.finish_step().keys() == {
+            ("model.qsa", 3, row) for row in (11, 12, 13)
+        }
+        # A lane chunk beside a full main step: rows past the per-step
+        # capacity are dropped, not written past the records.
+        debug.begin_step()
+        write(store, [17, 25, 26])
+        write(view, [27, 28, 29])
+        assert int(debug.counts[0]) == 6
+        assert debug.finish_step().keys() == {
+            ("model.qsa", 3, row) for row in (1, 9, 10)
+        }
+    finally:
+        store.close()

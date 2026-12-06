@@ -25,6 +25,7 @@ import torch
 from vllm.models.qwen4_exp.nvidia.host_kv import LayerScales
 from vllm.models.qwen4_exp.nvidia.host_kv.attention import SparseAttentionPlan
 from vllm.models.qwen4_exp.nvidia.host_kv.history import (
+    HostHistoryRunnerView,
     HostHistoryShape,
     HostHistoryStore,
     for_each_pass,
@@ -438,7 +439,9 @@ def test_m6b_leased_pages_restore_into_history_ids_without_transferring_ownershi
     assert not pool._leases
 
 
-def _planar_history_roundtrip(device, rank, replicas=1, *, mtp=False, layer_id=1):
+def _planar_history_roundtrip(
+    device, rank, replicas=1, *, mtp=False, layer_id=1, lane=False
+):
     from uuid import uuid4
 
     from vllm.v1.attention.kv_codecs import INT8 as codec
@@ -478,7 +481,14 @@ def _planar_history_roundtrip(device, rank, replicas=1, *, mtp=False, layer_id=1
         region_layout=layout,
         rank=rank,
     )
-    layer = store.layers[layer_id]
+    # The prefill lane writes and gathers through its view of the store.
+    runner = HostHistoryRunnerView(store) if lane else store
+    layer = runner.layers[layer_id]
+    if lane:
+        main = store.layers[layer_id]
+        assert layer.host_slot == main.host_slot == layer_slot
+        assert layer.host_view.data_ptr() == main.host_view.data_ptr()
+        assert layer.host_view.stride() == main.host_view.stride()
 
     def compare(actual, expected):
         assert actual.shape == expected.shape, "INCOMPLETE"
@@ -496,8 +506,10 @@ def _planar_history_roundtrip(device, rank, replicas=1, *, mtp=False, layer_id=1
         store.begin_blocks([1])
         expected_rows: dict[int, tuple[torch.Tensor, ...]] = {}
         long_length = 39 if replicas == 1 else 19
-        for step, length in enumerate((long_length, long_length, 7)):
-            store.decode_fast = step > 0
+        # The lane's job stops before the main store recycles the block.
+        lengths = (long_length, long_length) if lane else (long_length, long_length, 7)
+        for step, length in enumerate(lengths):
+            runner.decode_fast = step > 0
             if step == 2:
                 # Cancel/reuse: retire residency and readiness before a short tail.
                 store.bind_pages([(1, 2)])
@@ -518,14 +530,14 @@ def _planar_history_roundtrip(device, rank, replicas=1, *, mtp=False, layer_id=1
             ]
             slots = torch.tensor(slot_ids, dtype=torch.int64, device=device)
             if replicas == 2 and step == 0:
-                store.prepare_write(slot_ids)
-                assert store.write_plan is not None
+                runner.prepare_write(slot_ids)
+                assert runner.write_plan is not None
                 assert all(
                     copy.destination // layout.row_bytes == 4
-                    for copy in store.write_plan.copies
+                    for copy in runner.write_plan.copies
                 )
             else:
-                store.write_plan = None
+                runner.write_plan = None
             encoded = [*codec.encode(key.cpu()), *codec.encode(value.cpu())]
             layer.write(
                 key,
@@ -636,3 +648,14 @@ def test_half_row_staged_uva_and_gather():
 @pytest.mark.parametrize("layer_id", [0, 1], ids=["target", "mtp"])
 def test_half_row_private_mtp_staged_uva_and_gather(layer_id):
     _planar_history_roundtrip("cpu", rank=3, replicas=2, mtp=True, layer_id=layer_id)
+
+
+@pytest.mark.parametrize(
+    ("rank", "replicas", "mtp", "layer_id"),
+    [(0, 1, False, 1), (3, 2, False, 1), (3, 2, True, 0), (3, 2, True, 1)],
+    ids=["dedup-off", "dedup", "dedup-target", "dedup-mtp"],
+)
+def test_lane_view_writes_the_store_physical_slot(rank, replicas, mtp, layer_id):
+    _planar_history_roundtrip(
+        "cpu", rank, replicas, mtp=mtp, layer_id=layer_id, lane=True
+    )

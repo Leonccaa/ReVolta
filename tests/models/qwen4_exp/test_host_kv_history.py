@@ -563,6 +563,7 @@ def _planar_history_roundtrip(
                 if slot < 0:
                     continue
                 kb, off = divmod(slot, 8)
+                last_written = (page, kb % 3, off)
                 expected_rows[slot] = (
                     encoded[0][row],
                     encoded[2][row],
@@ -622,13 +623,15 @@ def _planar_history_roundtrip(
                             actual,
                             expected[i] if expected else torch.zeros_like(actual),
                         )
-        # The same comparison must detect one changed final-host byte and missing data.
-        actual = layer.host_view[2, 0]
-        expected = expected_host[2, 0]
-        actual[0] ^= 1
+        # The same comparison must detect one changed byte of a row this run
+        # wrote, and missing scale data.
+        page, kernel_block, off = last_written
+        actual = layer.host_view[page, kernel_block]
+        expected = expected_host[page, kernel_block]
+        actual[off * 512] ^= 1
         with pytest.raises(AssertionError, match="FAIL"):
             compare(actual, expected)
-        actual[0] ^= 1
+        actual[off * 512] ^= 1
         with pytest.raises(AssertionError, match="INCOMPLETE"):
             compare(actual[: page_layout.value_scale_offset], expected)
     finally:

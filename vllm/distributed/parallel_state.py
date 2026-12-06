@@ -504,7 +504,7 @@ class GroupCoordinator:
         # At most this many CTAs per NCCL kernel on this group's communicators
         # (the torch process group's and PyNccl's); None leaves it to NCCL.
         pg_options = None
-        if nccl_max_ctas is not None and str(torch_distributed_backend) == "nccl":
+        if nccl_max_ctas is not None:
             pg_options = torch.distributed.ProcessGroupNCCL.Options()
             pg_options.config.max_ctas = nccl_max_ctas
         for ranks in group_ranks:

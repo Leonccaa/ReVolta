@@ -94,7 +94,6 @@ class SmPartition:
 
         green, cu_stream = self._handles
         self._handles = ()
-        self.stream.synchronize()
         _check(drv.cuStreamDestroy(cu_stream))
         _check(drv.cuGreenCtxDestroy(green))
 

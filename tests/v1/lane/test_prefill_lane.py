@@ -252,6 +252,7 @@ def _tier_lane(monkeypatch, loads, end=20000):
         SimpleNamespace(sms=48, stream=_FakeStream()),
     ]
     lane = object.__new__(PrefillLane)
+    lane.tiers = []
     lane.tiers = tiers
     lane.scope = ls.RunnerScope(name="test_lane", stream=tiers[0].stream)
     lane.chunk_limit, lane.full_chunk_limit = 2048, 8192
@@ -329,6 +330,7 @@ def test_lane_off_without_warmup_when_memory_is_short(monkeypatch, reserve, esti
 
     monkeypatch.setattr(prefill, "_any_rank", any_rank)
     lane = object.__new__(PrefillLane)
+    lane.tiers = []
     lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
     lane.post_kv_reserve = reserve
     lane.estimated_need_mib = estimate
@@ -368,6 +370,7 @@ def test_lane_reserve_covers_only_what_profiling_did_not(
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
     monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
     lane = object.__new__(PrefillLane)
+    lane.tiers = []
     lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
     lane.post_kv_reserve = 512
     lane.estimated_need_mib = 512
@@ -408,6 +411,7 @@ def test_lane_precheck_counts_peak_and_main_headroom(
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
     monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
     lane = object.__new__(PrefillLane)
+    lane.tiers = []
     lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
     lane.post_kv_reserve = 512
     lane.estimated_need_mib = 512
@@ -431,6 +435,8 @@ def _watchdog_lane(chunk):
     import threading
 
     lane = object.__new__(PrefillLane)
+
+    lane.tiers = []
     lane.tiers = [SimpleNamespace(sms=80), SimpleNamespace(sms=48)]
     lane._chunk_in_flight = chunk
     lane._watchdog_stop = threading.Event()
@@ -490,6 +496,7 @@ def _fake_main(model, enabled=True):
         kernel_config=SimpleNamespace(
             long_context_kv=SimpleNamespace(enabled=False, main_kv_placement="host"),
             ple_disk_cascade_active=False,
+            sm70_hcx_active=False,
             sm70_fp8=SimpleNamespace(prefill_visible_dense_mm=None),
             sm70_awq=SimpleNamespace(enabled=None, prefill_exact_dense=None),
         ),
@@ -596,8 +603,10 @@ def test_lane_off_when_a_tier_exceeds_the_full_tier(monkeypatch):
     assert released == [76, 78]
 
 
-def test_lane_caps_its_nccl_ctas(monkeypatch):
-    # 80 SMs, the main path needs 20 at once: each lane communicator gets 30.
+@pytest.mark.parametrize("coresident,cap", [(20, 16), (1, 32), (0, 32), (80, 1)])
+def test_lane_caps_its_nccl_ctas(monkeypatch, coresident, cap):
+    # 80 SMs: half of what the main path's all-at-once kernel leaves, rounded
+    # down to a power of two (Flash-Next 20 -> 30 -> 16, Qwen4 1 -> 39 -> 32).
     from vllm.distributed import parallel_state
 
     class Stop(Exception):
@@ -611,11 +620,20 @@ def test_lane_caps_its_nccl_ctas(monkeypatch):
 
     _stub_partitions(monkeypatch, [])
     main, vllm_config, _ = _declared_main(monkeypatch, lambda flag: flag)
-    vllm_config.prefill_lane_config.main_coresident_sms = 20
+    vllm_config.prefill_lane_config.main_coresident_sms = coresident
     monkeypatch.setattr(parallel_state, "init_tp_lane_group", init_lane)
     with pytest.raises(Stop):
         PrefillLane.create(main, vllm_config)
-    assert caps == [30]
+    assert caps == [cap]
+
+
+def test_lane_off_with_hcx(monkeypatch):
+    released: list[int] = []
+    _stub_partitions(monkeypatch, released)
+    main, vllm_config, warnings = _declared_main(monkeypatch, lambda flag: flag)
+    vllm_config.kernel_config.sm70_hcx_active = True
+    assert PrefillLane.create(main, vllm_config) is None
+    assert "HCX" in warnings[-1] and released == []
 
 
 def test_lane_off_on_every_rank_when_one_rank_fails(monkeypatch):
@@ -632,6 +650,7 @@ def test_lane_off_on_every_rank_when_one_rank_fails(monkeypatch):
 def test_lane_off_when_host_kv_has_no_lane_view(monkeypatch):
     # The geometry fell back to the static hot pool: no rank warms up.
     lane = object.__new__(PrefillLane)
+    lane.tiers = []
     lane.main = SimpleNamespace(
         device=torch.device("cpu"), host_history=SimpleNamespace(lane_view=None)
     )

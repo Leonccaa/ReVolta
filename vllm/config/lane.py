@@ -75,10 +75,11 @@ class PrefillLaneConfig:
     main_coresident_sms: int | None = Field(default=None, ge=0)
     """Most SMs one main-path kernel needs at once: a cooperative launch, or
     CTAs that wait for each other. The lane's NCCL kernels wait for the other
-    ranks while they hold SMs, so each lane communicator is capped at half of
-    the SMs left over (ncclConfig_t maxCTAs, at most one CTA per SM), for the
-    lane's torch and PyNccl collectives together. None takes the model
-    profile's value, else 0."""
+    ranks while they hold SMs (one CTA per SM on V100), so each lane
+    communicator is capped (ncclConfig_t maxCTAs) at half of the SMs left
+    over, rounded down to a power of two: two lane kernels at once still leave
+    the main path that kernel's SMs. None takes the model profile's value,
+    else 0."""
 
     max_jobs: int = Field(default=1, ge=1)
     """Lane jobs in flight at the same time."""

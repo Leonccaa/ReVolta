@@ -407,6 +407,10 @@ class PrefillLane:
             and not getattr(spec.model, "supports_last_row_prefill", False)
         ):
             reason = "the draft model has no KV-only prefill"
+        if reason is None and vllm_config.kernel_config.sm70_hcx_active:
+            # Its grid barrier needs a CTA on (nearly) every SM at once; a
+            # lane NCCL CTA holding one SM could keep it from ever starting.
+            reason = "the SM70 HCX decode kernels need every SM at once"
         tiers: list[SmPartition] = []
         if reason is None:
             from vllm.v1.lane.partition import create_partition, full_partition
@@ -442,11 +446,14 @@ class PrefillLane:
 
         from vllm.distributed.parallel_state import init_tp_lane_group
 
-        # Lane NCCL kernels hold their SMs (one CTA each) while they wait for
-        # the other ranks; capping each lane communicator at half of what the
-        # main path's largest all-at-once kernel leaves keeps it startable.
+        # Lane NCCL kernels hold their SMs (one CTA each on V100) while they
+        # wait for the other ranks. Each lane communicator gets at most half of
+        # the SMs the main path's largest all-at-once kernel leaves, so two
+        # lane kernels at once still leave that kernel room to start; a power
+        # of two, as NCCL rounds its send/recv channels up to one.
         assert config.main_coresident_sms is not None
-        max_ctas = max(1, (tiers[0].total_sms - config.main_coresident_sms) // 2)
+        spare = (tiers[0].total_sms - config.main_coresident_sms) // 2
+        max_ctas = 1 << max(0, spare.bit_length() - 1)
         tp_lane = init_tp_lane_group(nccl_max_ctas=max_ctas)
         logger.info(
             "Prefill lane communicator: %s, at most %d CTAs per NCCL kernel "
@@ -496,6 +503,7 @@ class PrefillLane:
                 "region (static hot pool)."
             )
             self.shutdown()
+            self._release_restricted_tiers()
             return False
         budget = self.post_kv_reserve << 20
         # Free on the device plus what the allocator caches (the placeholder).
@@ -518,6 +526,7 @@ class PrefillLane:
                 format_gib(free),
             )
             self.shutdown()
+            self._release_restricted_tiers()
             return False
 
         def setup() -> tuple[int, int]:
@@ -711,6 +720,11 @@ class PrefillLane:
             )
             faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
             os._exit(70)
+
+    def _release_restricted_tiers(self) -> None:
+        # Before setup() nothing has run on the restricted tiers' streams.
+        for tier in self.tiers[1:]:
+            tier.release()
 
     def shutdown(self) -> None:
         # The watchdog keeps watching while the lane drains: a chunk hung here

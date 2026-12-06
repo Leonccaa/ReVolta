@@ -638,7 +638,21 @@ class Worker(WorkerBase):
             logger.info(msg)
             if self._prefill_lane is not None:
                 # No profile deducts it here: the lane uses what the fixed KV
-                # cache leaves, which finish_setup checks on every rank.
+                # cache leaves beyond the main path's forward scratch and
+                # graph pools, captured after the lane's warm-up (the same
+                # estimates the profiled path deducts). finish_setup checks
+                # it on every rank.
+                from vllm.v1.worker.gpu.cudagraph_utils import (
+                    get_sm70_cudagraph_memory_reserve,
+                )
+
+                peak = cast(Any, self.model_runner).decoder_activation_peak
+                self._prefill_lane.main_headroom = (
+                    peak
+                    + get_sm70_cudagraph_memory_reserve(
+                        self.vllm_config.compilation_config.cudagraph_mode, peak
+                    )
+                )
                 self._prefill_lane.release_reserve()
             return kv_cache_memory_bytes
 

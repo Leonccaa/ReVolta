@@ -361,6 +361,9 @@ class PrefillLane:
         self.post_kv_reserve: int = (
             self.estimated_need_mib if reserve is None else reserve
         )
+        # What the main path still needs after the KV cache that no profile
+        # set aside (only with a fixed KV cache size; see gpu_worker).
+        self.main_headroom = 0
         # Held through memory profiling so the KV cache leaves room for what
         # the lane allocates after it (released in finish_setup).
         self._post_kv_placeholder: torch.Tensor | None = torch.empty(
@@ -434,11 +437,12 @@ class PrefillLane:
         """After the KV cache exists: bind to it, warm up, freeze.
 
         Returns False, on every rank alike, when host KV has no lane view
-        (static hot pool), when less than ``post_kv_reserve_mib`` or the
-        lane's estimated need, whichever is larger, is free after the KV
-        cache (checked before the warm-up, so no rank runs out of memory
-        inside a collective) or the lane needed more than
-        ``post_kv_reserve_mib``; the lane is then shut down.
+        (static hot pool), when less than the lane's activation peak plus the
+        larger of ``post_kv_reserve_mib`` and the lane's estimate is free
+        after the KV cache and ``main_headroom`` (checked before the warm-up,
+        so no rank runs out of memory inside a collective), or when the lane
+        needed more than ``post_kv_reserve_mib`` beyond its profiled
+        activation peak; the lane is then shut down.
         """
         device = self.main.device
         self.release_reserve()
@@ -458,6 +462,7 @@ class PrefillLane:
         free += torch.accelerator.memory_reserved(
             device
         ) - torch.accelerator.memory_allocated(device)
+        free -= self.main_headroom
         # The warm-up needs the profiled activation peak plus what comes on
         # top of it; a smaller explicit reserve does not make that less.
         peak_mib = -(-self.activation_peak >> 20)

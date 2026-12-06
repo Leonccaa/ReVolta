@@ -333,6 +333,7 @@ def test_lane_off_without_warmup_when_memory_is_short(monkeypatch, reserve, esti
     lane.post_kv_reserve = reserve
     lane.estimated_need_mib = estimate
     lane.activation_peak = 0
+    lane.main_headroom = 0
     lane._post_kv_placeholder = torch.empty(1)
     calls = []
     lane.runtime = SimpleNamespace(call=lambda fn: calls.append(fn))
@@ -371,9 +372,49 @@ def test_lane_reserve_covers_only_what_profiling_did_not(
     lane.post_kv_reserve = 512
     lane.estimated_need_mib = 512
     lane.activation_peak = 800 * MiB
+    lane.main_headroom = 0
     lane._post_kv_placeholder = torch.empty(1)
     lane.scope = SimpleNamespace(reserved_bytes=lambda: 0)
     lane.runtime = SimpleNamespace(call=lambda fn: (kept * MiB, peak * MiB))
+    shut = []
+    lane.shutdown = lambda: shut.append(True)
+    assert lane.finish_setup() is ready
+    assert shut == ([] if ready else [True])
+
+
+@pytest.mark.parametrize(
+    "free_mib, headroom_mib, ready",
+    [
+        # 800 MiB profiled peak + 512 MiB reserve = 1312 MiB needed.
+        (1400, 0, True),
+        # Enough for the reserve alone, not for the peak on top of it.
+        (1000, 0, False),
+        # A fixed KV cache: the main path's later scratch and graph pools
+        # come off what is free first.
+        (1400, 200, False),
+    ],
+)
+def test_lane_precheck_counts_peak_and_main_headroom(
+    monkeypatch, free_mib, headroom_mib, ready
+):
+    from vllm.v1.lane import prefill
+
+    MiB = 1 << 20
+    monkeypatch.setattr(
+        torch.accelerator, "get_memory_info", lambda d: (free_mib * MiB, 0)
+    )
+    monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda d: 0)
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
+    monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
+    lane = object.__new__(PrefillLane)
+    lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
+    lane.post_kv_reserve = 512
+    lane.estimated_need_mib = 512
+    lane.activation_peak = 800 * MiB
+    lane.main_headroom = headroom_mib * MiB
+    lane._post_kv_placeholder = torch.empty(1)
+    lane.scope = SimpleNamespace(reserved_bytes=lambda: 0)
+    lane.runtime = SimpleNamespace(call=lambda fn: (100 * MiB, 800 * MiB))
     shut = []
     lane.shutdown = lambda: shut.append(True)
     assert lane.finish_setup() is ready

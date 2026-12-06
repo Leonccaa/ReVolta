@@ -306,7 +306,9 @@ def test_lane_end_mamba_align():
 
 
 @pytest.mark.parametrize(
-    "interval, admitted", [(None, True), (0, True), (256, False), (2048, True)]
+    "interval, admitted",
+    # The job ends at 992: a boundary there is the lane's own end state.
+    [(None, True), (0, True), (256, False), (992, True), (2048, True)],
 )
 def test_lane_declines_a_job_across_a_retained_state_boundary(interval, admitted):
     # The main path keeps a state every prefix_cache_retention_interval tokens

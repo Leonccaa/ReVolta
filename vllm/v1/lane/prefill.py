@@ -683,8 +683,9 @@ class PrefillLane:
             os._exit(70)
 
     def shutdown(self) -> None:
-        # The watchdog keeps watching while the lane drains: a chunk hung
-        # here would otherwise block the join below with nothing to report it.
+        # The watchdog keeps watching while the lane drains: a chunk hung here
+        # would otherwise block runtime.shutdown()'s join with nothing to
+        # report it.
         self.runtime.shutdown()
         self._watchdog_stop.set()
         view = self.runner.host_history

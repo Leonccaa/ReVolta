@@ -310,8 +310,8 @@ class MultiprocExecutor(Executor):
             # fails the queues are never shut down, so the wait would run to
             # the RPC timeout.
             for h in workers:
-                if (mq := getattr(h, "worker_response_mq", None)) is not None:
-                    mq.shutdown()
+                if h.worker_response_mq is not None:
+                    h.worker_response_mq.shutdown()
             try:
                 _self.shutdown()
             finally:

@@ -66,6 +66,9 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         # Long-chunk HC kernels: with the NVFP4 M64 expert prefill, 4K
         # prompt processing went from 5,821 to 6,307 tokens per second.
         "sm70_hc_down_fixed_order": True,
+        # One resident copy of the replicated HC weights (about 0.65 GiB per
+        # GPU less); turn off to reload weights in place.
+        "sm70_hc_single_copy": True,
     }
     # The block-level FP8 expert decode needs its own weight layout, which
     # the single-token compact route (on by default) would otherwise claim at

@@ -1433,7 +1433,8 @@ class Qwen4ExpForCausalLM(
         from .sm70_fp16_gemv import prepare_qwen4_sm70_qpn8_inputs
 
         prepare_qwen4_sm70_qpn8_inputs(self, self.vllm_config)
-        release_qwen4_hc_weights(self.model)
+        if self.vllm_config.kernel_config.sm70_hc_single_copy:
+            release_qwen4_hc_weights(self.model)
         if not self.vllm_config.kernel_config.sm70_mtp_bounded_target_head:
             return
         from .sm70_bounded_target_head import prepare_mtp_bounded_target_head

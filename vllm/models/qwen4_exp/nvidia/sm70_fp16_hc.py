@@ -38,10 +38,6 @@ _QWEN4_HC_DIM = 2048
 _QWEN4_HC_RANK = 256
 _QWEN4_HC_WIDTH = _QWEN4_HC_DIM * _HC_COUNT
 _QWEN4_HC_DOWN_ROWS = _QWEN4_HC_RANK + 16
-_HC_RELOAD_ERROR = (
-    "Weight reload and updates are not supported with single-copy SM70 Qwen4 HC. "
-    "Use a cold model load with the new weights."
-)
 # Batched HC (Qwen4 and the Flash-Next TP4 FP32 concurrent chain) takes up
 # to 64 uniform decode rows.
 _HC_BATCH_MAX_ROWS = 64
@@ -194,7 +190,10 @@ def _prepare_hc_batch_weight(layer: nn.Module) -> None:
 def refresh_hc_batch_weight(layer: nn.Module) -> None:
     """Repack after an in-place weight update, keeping the captured buffer."""
     if getattr(layer, "_sm70_hc_weight_released", False):
-        raise NotImplementedError(_HC_RELOAD_ERROR)
+        raise NotImplementedError(
+            "Weight reload and updates are not supported with single-copy SM70 "
+            "Qwen4 HC; start with sm70_hc_single_copy off to reload in place."
+        )
     packed = layer._sm70_qwen38_hc_batch_packed
     _prepare_hc_batch_weight(layer)
     packed.copy_(layer._sm70_qwen38_hc_batch_packed)
@@ -215,7 +214,7 @@ def release_qwen4_hc_weights(model: nn.Module) -> None:
     released = False
     for layer in model.modules():
         packed = getattr(layer, "_sm70_qwen38_hc_batch_packed", None)
-        if packed is None or getattr(layer, "_sm70_hc_weight_released", False):
+        if packed is None:
             continue
         weight = layer.weight
         # The replicated pack covers the entire matrix, plus padding for down.

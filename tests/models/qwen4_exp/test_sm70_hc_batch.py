@@ -780,6 +780,7 @@ def qwen4_single_copy(config, monkeypatch):
     config.speculative_config = SimpleNamespace(method="mtp", num_speculative_tokens=4)
     config.parallel_config.tensor_parallel_size = 2
     config.kernel_config.sm70_hc_down_fixed_order = True
+    config.kernel_config.sm70_hc_single_copy = True
     monkeypatch.setattr(
         parallel_state,
         "_TP",
@@ -951,14 +952,17 @@ def test_qwen4_hc_single_copy_disabled(
 
 
 @torch.inference_mode()
+@pytest.mark.parametrize("single_copy", [True, False])
 def test_qwen4_hc_single_copy_target_hook(
-    qwen4_single_copy, cpu_hc_single_copy, monkeypatch
+    qwen4_single_copy, cpu_hc_single_copy, monkeypatch, single_copy
 ):
     from vllm.models.qwen4_exp.nvidia.model import Qwen4ExpForCausalLM
     from vllm.models.qwen4_exp.nvidia.mtp import Qwen4ExpMTP
 
     config, _ = qwen4_single_copy
     config.kernel_config.sm70_mtp_bounded_target_head = False
+    # sm70_hc_single_copy=False keeps both copies, as before single-copy.
+    config.kernel_config.sm70_hc_single_copy = single_copy
     # Prep both target and draft packs via their shared loader. Only the
     # target exposes the post-load hook used by MRv2.
     target = Qwen4ExpForCausalLM.__new__(Qwen4ExpForCausalLM)
@@ -973,7 +977,8 @@ def test_qwen4_hc_single_copy_target_hook(
         prepare = getattr(model, "prepare_sm70_bounded_target_head", None)
         if prepare is not None:
             prepare()
-    assert all(layer.weight.untyped_storage().nbytes() == 0 for layer in target_layers)
+    released = [layer.weight.untyped_storage().nbytes() == 0 for layer in target_layers]
+    assert all(released) if single_copy else not any(released)
     assert all(layer.weight.untyped_storage().nbytes() > 0 for layer in draft_layers)
     assert all(hasattr(layer, "_sm70_qwen38_hc_batch_packed") for layer in draft_layers)
 

@@ -76,8 +76,9 @@ def validate_weight_reload(model: torch.nn.Module) -> None:
         if getattr(layer, "_sm70_hc_weight_released", False):
             raise NotImplementedError(
                 "Weight reload and updates are not supported with single-copy "
-                f"SM70 Qwen4 HC (layer {name!r}). Use a cold model load with "
-                "the new weights."
+                f"SM70 Qwen4 HC (layer {name!r}). Start with "
+                "--kernel-config '{\"sm70_hc_single_copy\": false}' to reload "
+                "weights in place, or load the new weights cold."
             )
         if getattr(layer, "_awq_sm70_prepared", False) or any(
             isinstance(getattr(layer, attr, None), AWQSM70MoEMethod)

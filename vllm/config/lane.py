@@ -18,6 +18,7 @@ _BUILTIN_DEFAULTS = {
     # None: estimated from the lane's start-up activation peak.
     "post_kv_reserve_mib": None,
     "hang_timeout_s": 120.0,
+    "main_reserved_sms": 2,
 }
 
 
@@ -28,9 +29,9 @@ class PrefillLaneConfig:
     The scheduler hands the prefill of a long prompt to a second model runner
     on a side thread of the same worker. It shares the model, the drafter and
     the KV cache with the main runner. Before each chunk the lane picks an SM
-    tier from the main path's load: the whole GPU while the main path is
-    idle, a subset of the SMs while it runs requests, so the decodes keep
-    their full-GPU steps.
+    tier from the main path's load: all SMs but a few while the main path is
+    idle, a smaller subset while it runs requests, so the decodes keep their
+    full-GPU steps.
     """
 
     enabled: bool = False
@@ -45,18 +46,29 @@ class PrefillLaneConfig:
     """SM counts of the restricted tiers, used while the main path runs
     requests; each is rounded to the device's partition granularity. With n
     requests on the main path the lane uses the n-th largest tier (the
-    smallest once n exceeds the number of tiers). The full-GPU tier, used
-    while the main path is idle, always exists. None takes the model
-    profile's value, else ``[48]``."""
+    smallest once n exceeds the number of tiers). The full tier, used while
+    the main path is idle, always exists (see ``main_reserved_sms``); no
+    restricted tier may be larger. None takes the model profile's value,
+    else ``[48]``."""
 
     chunk_tokens: int | None = Field(default=None, ge=MIN_LANE_CHUNK_TOKENS)
     """Largest number of tokens the lane runs in one forward on a restricted
     tier. None takes the model profile's value, else 2048."""
 
     chunk_tokens_full: int | None = Field(default=None, ge=MIN_LANE_CHUNK_TOKENS)
-    """Largest number of tokens the lane runs in one forward on the full-GPU
+    """Largest number of tokens the lane runs in one forward on the full
     tier (at least ``chunk_tokens``); lane memory is reserved for it. None
     takes the model profile's value, else max_num_batched_tokens."""
+
+    main_reserved_sms: int | None = Field(default=None, ge=0)
+    """SMs the lane leaves to the main path on every tier, the full tier
+    included: the full tier is a partition of the other SMs, rounded down to
+    the device's granularity. Two collectives on different communicators that
+    each fill every SM open to them, on different ranks, wait for each other
+    forever; with SMs the lane's kernels cannot occupy, the main path's
+    collective always finishes and frees its SMs. 0 runs the full tier as a
+    plain stream on the whole GPU. None takes the model profile's value,
+    else 2."""
 
     max_jobs: int = Field(default=1, ge=1)
     """Lane jobs in flight at the same time."""

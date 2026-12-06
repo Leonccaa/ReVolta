@@ -482,6 +482,7 @@ def _fake_main(model, enabled=True):
         prefill_lane_config=SimpleNamespace(
             enabled=enabled,
             sm_tiers=[56],
+            main_reserved_sms=2,
             chunk_tokens=4096,
             chunk_tokens_full=6144,
         ),
@@ -522,6 +523,47 @@ def test_lane_stays_off_when_unsupported(monkeypatch):
     vllm_config.kernel_config.long_context_kv.enabled = True
     vllm_config.kernel_config.long_context_kv.main_kv_placement = "gpu"
     assert PrefillLane.create(main, vllm_config) is None
+
+
+def test_main_reserved_sms_default():
+    from vllm.config.lane import PrefillLaneConfig
+
+    config = PrefillLaneConfig(enabled=True)
+    config.resolve({})
+    assert config.main_reserved_sms == 2
+    config = PrefillLaneConfig(enabled=True)
+    config.resolve({"main_reserved_sms": 4})
+    assert config.main_reserved_sms == 4
+    config = PrefillLaneConfig(enabled=True, main_reserved_sms=0)
+    config.resolve({"main_reserved_sms": 4})
+    assert config.main_reserved_sms == 0
+
+
+def test_lane_off_when_a_tier_exceeds_the_full_tier(monkeypatch):
+    # Every tier must leave main_reserved_sms to the main path.
+    from vllm.v1.lane import partition as lp
+    from vllm.v1.lane import prefill as lane_prefill
+
+    class Declared:
+        pass
+
+    def part(sms):
+        return lp.SmPartition(sms=sms, total_sms=80, stream=None)
+
+    monkeypatch.setitem(ls._LANE_SUPPORT, Declared, (("x",), None, None))
+    monkeypatch.setattr(
+        lp, "full_partition", lambda device, reserved: part(80 - reserved)
+    )
+    monkeypatch.setattr(lp, "create_partition", lambda device, sms: part(sms))
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        lane_prefill.logger, "warning", lambda msg, *a: warnings.append(msg % a)
+    )
+    main, vllm_config = _fake_main(Declared())
+    main.device = torch.device("cpu")
+    vllm_config.prefill_lane_config.sm_tiers = [79]
+    assert PrefillLane.create(main, vllm_config) is None
+    assert warnings and "larger than the full tier (78 of 80 SMs" in warnings[-1]
 
 
 def test_lane_off_when_host_kv_has_no_lane_view(monkeypatch):

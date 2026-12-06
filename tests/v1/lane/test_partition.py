@@ -29,6 +29,14 @@ def test_granularity_rounds_up(major, sms, expected):
     assert lp.sm_granularity(major).round_up(sms) == expected
 
 
+@pytest.mark.parametrize(
+    "major,sms,expected",
+    [(7, 78, 78), (7, 79, 78), (7, 1, 0), (8, 3, 0), (8, 5, 4), (12, 130, 128)],
+)
+def test_granularity_rounds_down(major, sms, expected):
+    assert lp.sm_granularity(major).round_down(sms) == expected
+
+
 def test_partition_status():
     assert lp.partition_status((7, 0), 13000) == (True, "ok")
     ok, reason = lp.partition_status((7, 0), 12040)
@@ -64,3 +72,17 @@ def test_partition_confines_kernels():  # pragma: no cover - GPU only
         smid[(4000,)](out)
     part.stream.synchronize()
     assert len(set(out.tolist())) == part.sms
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
+def test_full_tier_leaves_sms_to_the_main_path():  # pragma: no cover - GPU only
+    props = torch.cuda.get_device_properties(0)
+    ok, reason = lp.partition_status((props.major, props.minor), lp.driver_version())
+    if not ok:
+        pytest.skip(reason)
+    total = props.multi_processor_count
+    whole = lp.full_partition(torch.device("cuda", 0), 0)
+    assert whole.sms == whole.total_sms == total
+    part = lp.full_partition(torch.device("cuda", 0), 2)
+    step = lp.sm_granularity(props.major).step
+    assert total - 2 - step < part.sms <= total - 2

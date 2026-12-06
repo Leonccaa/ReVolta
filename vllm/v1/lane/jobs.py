@@ -73,7 +73,7 @@ def next_chunk_end(chunks: list[tuple[int, int]], i: int, limit: int) -> int:
 
     The lane plans a job once with its smallest chunk limit and decides,
     chunk by chunk, how many of the planned chunks the next forward takes:
-    one on a restricted tier, as many as fit in the full-GPU tier's limit
+    one on a restricted tier, as many as fit in the full tier's limit
     there. Every forward thus starts and ends on a planned boundary and keeps
     the planned rules (minimum size, state alignment, the job's end).
     """

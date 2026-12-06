@@ -17,11 +17,12 @@ scheduler lent the job (``LaneJob.host_hot_ids``) and each chunk plans its
 passes and staged writes there, as the main runner does for a step.
 
 Before each chunk the lane picks an SM tier from the main path's load: the
-whole GPU, with chunks up to ``chunk_tokens_full``, while
-the main path is idle; a green-context partition, with chunks up to
-``chunk_tokens``, while it runs requests. The load is the number of requests
-in the main path's latest step; the TP ranks take its maximum before each
-chunk, so all of them run the same chunks on the same tier.
+full tier (every SM but ``main_reserved_sms``), with chunks up to
+``chunk_tokens_full``, while the main path is idle; a smaller green-context
+partition, with chunks up to ``chunk_tokens``, while it runs requests. The
+load is the number of requests in the main path's latest step; the TP ranks
+take its maximum before each chunk, so all of them run the same chunks on the
+same tier.
 """
 
 from __future__ import annotations
@@ -331,12 +332,12 @@ class PrefillLane:
         from vllm.v1.worker.workspace import WorkspaceManager
 
         self.main = main
-        # tiers[0] is the whole GPU, then the restricted tiers, largest first.
+        # tiers[0] is the full tier, then the restricted tiers, largest first.
         self.tiers = tiers
-        # The lane thread starts on the full-GPU stream; a job's ready event
+        # The lane thread starts on the full tier's stream; a job's ready event
         # is recorded for it.
         self.scope = RunnerScope(name="prefill_lane", stream=tiers[0].stream)
-        # Largest chunk on a restricted tier and on the full-GPU tier.
+        # Largest chunk on a restricted tier and on the full tier.
         self.chunk_limit, self.full_chunk_limit = chunk_limits
         # Requests in the main path's latest step. Written by the worker's
         # main thread at each step head, read by the lane thread.
@@ -356,7 +357,7 @@ class PrefillLane:
         self.hang_timeout_s = main.vllm_config.prefill_lane_config.hang_timeout_s or 0.0
         self.runner: PrefillLaneRunner = self.runtime.call(PrefillLaneRunner, main)
         self.runtime.call(self.runner.reserve_buffers, self.full_chunk_limit)
-        # The largest chunk, on the full-GPU stream.
+        # The largest chunk, on the full tier's stream.
         self.activation_peak: int = self.runtime.call(
             self.runner.warmup, self.full_chunk_limit, True
         )
@@ -410,13 +411,21 @@ class PrefillLane:
             from vllm.v1.lane.partition import create_partition, full_partition
 
             assert config.sm_tiers  # PrefillLaneConfig.resolve
+            assert config.main_reserved_sms is not None
             try:
-                tiers = [full_partition(main.device)] + [
+                tiers = [full_partition(main.device, config.main_reserved_sms)] + [
                     create_partition(main.device, sms)
                     for sms in sorted(config.sm_tiers, reverse=True)
                 ]
             except RuntimeError as e:
                 reason = str(e)
+            else:
+                if tiers[1].sms > tiers[0].sms:
+                    reason = (
+                        f"SM tier {tiers[1].sms} is larger than the full tier "
+                        f"({tiers[0].sms} of {tiers[0].total_sms} SMs with "
+                        f"main_reserved_sms {config.main_reserved_sms})"
+                    )
         if reason is not None:
             logger.warning("Prefill lane disabled: %s", reason)
             return None
@@ -429,7 +438,7 @@ class PrefillLane:
         lane = cls(main, tiers, chunk_limits)
         logger.info(
             "Prefill lane started: SM tiers %s of %d, chunks up to %d tokens on "
-            "the full GPU and %d on the others. Counted by memory profiling: "
+            "the full tier and %d on the others. Counted by memory profiling: "
             "%s GiB of lane buffers, %s GiB activation peak.",
             [tier.sms for tier in tiers],
             tiers[0].total_sms,
@@ -578,7 +587,7 @@ class PrefillLane:
         i = 0
         try:
             while i < len(chunks):
-                # Tier 0 is the whole GPU, then the restricted tiers from the
+                # Tier 0 is the full tier, then the restricted tiers from the
                 # largest down: n requests on the main path take the n-th.
                 tier = min(self._agreed_main_load(), len(self.tiers) - 1)
                 limit = self.full_chunk_limit if tier == 0 else self.chunk_limit

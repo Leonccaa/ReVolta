@@ -4,8 +4,9 @@
 
 A restricted lane stream is created inside a green context that owns a subset
 of the GPU's SMs, so the lane's kernels, including its NCCL kernels when they
-are launched on that stream, stay on those SMs. A full-GPU partition is a
-plain non-blocking stream. The main runner is not confined.
+are launched on that stream, stay on those SMs. The lane's full tier leaves a
+few SMs to the main path as well (a plain stream on the whole GPU when it
+leaves none). The main runner is not confined.
 
 Green contexts need a driver with CUDA 12.5 or later (cuGreenCtxStreamCreate).
 Partition sizes follow the per-architecture granularity of
@@ -39,6 +40,11 @@ class SmGranularity:
     def round_up(self, sms: int) -> int:
         sms = max(sms, self.min_count)
         return -(-sms // self.step) * self.step
+
+    def round_down(self, sms: int) -> int:
+        """Largest valid partition size not above ``sms`` (0 if none)."""
+        sms = sms // self.step * self.step
+        return sms if sms >= self.min_count else 0
 
 
 def sm_granularity(major: int) -> SmGranularity:
@@ -96,14 +102,20 @@ def driver_version() -> int:
     return int(_check(drv.cuDriverGetVersion()))
 
 
-def full_partition(device: torch.device) -> SmPartition:
-    """The whole GPU: a plain non-blocking stream, not confined."""
+def full_partition(device: torch.device, main_reserved_sms: int) -> SmPartition:
+    """The lane's full tier: every SM but at least ``main_reserved_sms``, or
+    (``main_reserved_sms == 0``) a plain non-blocking stream, not confined."""
     total = torch.cuda.get_device_properties(device).multi_processor_count
-    return SmPartition(sms=total, total_sms=total, stream=torch.cuda.Stream(device))
+    if main_reserved_sms == 0:
+        return SmPartition(sms=total, total_sms=total, stream=torch.cuda.Stream(device))
+    return create_partition(device, total - main_reserved_sms, round_down=True)
 
 
-def create_partition(device: torch.device, sms: int) -> SmPartition:
-    """Create a lane partition of at least ``sms`` SMs on ``device``.
+def create_partition(
+    device: torch.device, sms: int, round_down: bool = False
+) -> SmPartition:
+    """Create a lane partition of at least ``sms`` SMs on ``device`` (at most,
+    with ``round_down``).
 
     Raises RuntimeError when the platform does not support it; callers turn
     that into "lane disabled" with the message in the log.
@@ -121,7 +133,8 @@ def create_partition(device: torch.device, sms: int) -> SmPartition:
     if not ok:
         raise RuntimeError(f"lane SM partition unavailable: {reason}")
     total = props.multi_processor_count
-    want = sm_granularity(props.major).round_up(sms)
+    granularity = sm_granularity(props.major)
+    want = granularity.round_down(sms) if round_down else granularity.round_up(sms)
     if not 0 < want < total:
         raise RuntimeError(
             f"lane SM partition of {sms} SMs out of range (1..{total - 1})"

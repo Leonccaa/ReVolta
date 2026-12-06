@@ -81,13 +81,120 @@ def _update_min_larger_stats(data, above_mask, min_larger, num_min_larger, senti
       - tile min > running min  → keep running values
     """
     tile_min = tl.min(tl.where(above_mask, data, sentinel))
-    tile_eq = above_mask & (tl.abs(data - tile_min) < 1e-9)
+    tile_eq = above_mask & (data == tile_min)
     tile_cnt = tl.sum(tile_eq)
     is_new = tile_min < min_larger
-    is_same = tl.abs(tile_min - min_larger) < 1e-9
+    is_same = tile_min == min_larger
     num_min_larger = tl.where(is_new, tile_cnt, num_min_larger + tile_cnt * is_same)
     min_larger = tl.minimum(min_larger, tile_min)
     return min_larger, num_min_larger
+
+
+@triton.jit
+def _topp_tie_budget(mass, p, weight, count):
+    return tl.minimum(
+        tl.maximum(tl.ceil((p - (mass - weight * count)) / weight), 1.0),
+        count,
+    )
+
+
+@triton.jit
+def _keep_topk(values, cutoff, budget, preceding):
+    tied = values == cutoff
+    rank = preceding + tl.cumsum(tied.to(tl.int32))
+    keep = (values > cutoff) | (tied & (rank <= budget))
+    return keep, preceding + tl.sum(tied.to(tl.int32))
+
+
+@triton.jit
+def _topp_ordered_score(x):
+    # Unsigned radix order, adapted from vllm-project/vllm#66792.
+    # Both signs of zero have the same rank. Writeback uses the original x.
+    bits = tl.where(x == 0.0, 0.0, x).to(tl.uint32, bitcast=True)
+    return bits ^ tl.where(bits >= 0x80000000, 0xFFFFFFFF, 0x80000000)
+
+
+@triton.jit
+def _topp_radix_boundary(row, size, M, target, Z, lo, hi, USE_PROB_BAND: tl.constexpr):
+    # Small tiles limit the register footprint of the 16-way histogram on SM70.
+    offsets = tl.arange(0, 256)
+    bins = tl.arange(0, 16)
+    prefix = tl.full((), 0, tl.uint32)
+    for digit in range(8):
+        shift = 28 - 4 * digit
+        hist = tl.full((16,), 0.0, tl.float64)
+        for start in range(0, size, 256):
+            idx = start + offsets
+            x = tl.load(row + idx, idx < size, -float("inf"))
+            w = tl.exp(x - M)
+            key = _topp_ordered_score(x)
+            digits = key >> shift
+            active = (digits >> 4) == prefix
+            if USE_PROB_BAND:
+                prob = w / Z
+                active &= (prob > lo) & (prob <= hi)
+            bucket = digits & 15
+            match = active[None, :] & (bins[:, None] == bucket[None, :])
+            hist += tl.sum(tl.where(match, w[None, :].to(tl.float64), 0.0), 1)
+        from_top = tl.cumsum(hist, 0, reverse=True)
+        present = hist > 0.0
+        chosen = tl.max(tl.where(present & (from_top >= target), bins, -1))
+        # A boundary rounded above the bucket's mass keeps its last entry.
+        chosen = tl.maximum(chosen, tl.min(tl.where(present, bins, 16)))
+        target -= tl.sum(tl.where(bins > chosen, hist, 0.0))
+        prefix = (prefix << 4) | chosen.to(tl.uint32)
+
+    return prefix, target
+
+
+@triton.jit
+def _topp_pivot_boundary(row, size, row_max, row_min, target, BLOCK: tl.constexpr):
+    lo = _topp_ordered_score(row_min)
+    hi = _topp_ordered_score(row_max)
+    boundary = row_max
+    remaining = target
+    found = False
+    rounds = 0
+    offsets = tl.arange(0, BLOCK)
+    while (rounds < 18) and (lo <= hi) and not found:
+        key = lo + (hi - lo) // 2
+        bits = key ^ tl.where(key >= 0x80000000, 0x80000000, 0xFFFFFFFF)
+        pivot = bits.to(tl.float32, bitcast=True)
+        mass = tl.full((), 0.0, tl.float64)
+        boundary = float("inf")
+        next_lower = -float("inf")
+        count = tl.full((), 0, tl.uint32)
+        for start in range(0, size, BLOCK):
+            ids = start + offsets
+            values = tl.load(row + ids, ids < size, -float("inf"))
+            above = values >= pivot
+            next_lower = tl.maximum(
+                next_lower, tl.max(tl.where(above, -float("inf"), values))
+            )
+            weights = tl.exp(values - row_max).to(tl.float64)
+            mass += tl.sum(tl.where(above, weights, 0.0))
+            boundary, count = _update_min_larger_stats(
+                values, above, boundary, count, float("inf")
+            )
+        weight = tl.exp(boundary - row_max).to(tl.float64)
+        before = mass - weight * count
+        found = (mass >= target) & (before < target)
+        remaining = target - before
+        if mass < target:
+            hi = _topp_ordered_score(next_lower)
+        else:
+            lo = _topp_ordered_score(boundary) + 1
+        rounds += 1
+
+    if not found:
+        # Resolve the cutoff on the same support from which the mass was summed.
+        key, remaining = _topp_radix_boundary(
+            row, size, row_max, target, 0.0, 0.0, 0.0, False
+        )
+        bits = key ^ tl.where(key >= 0x80000000, 0x80000000, 0xFFFFFFFF)
+        boundary = bits.to(tl.float32, bitcast=True)
+    weight = tl.exp(boundary - row_max).to(tl.float64)
+    return boundary, remaining, weight
 
 
 @triton.jit(do_not_specialize_on_alignment=["BATCH_SIZE"])
@@ -115,16 +222,13 @@ def _topk_topp_kernel(
         LOGITS_ROW = LOGITS + row_id.to(tl.int64) * LOGITS_STRIDE_0
         BUFFER_ROW = BUFFER + pid * VOCAB_SIZE
 
-        final_pivot = -float("inf")
-        duplicate_logit = float("inf")
+        k_cutoff = -float("inf")
+        k_budget = tl.zeros((), dtype=tl.int32)
         use_topp_mask = False
-        p_pivot = 1.0
-        min_larger_prob = 1.0
-        prob_shift = 0.0
-        sum_exp_logits = 0.0
-        num_duplicate_logit = tl.zeros((), dtype=tl.uint32)
-        num_keep = tl.zeros((), dtype=tl.uint32)
-        num_kept = tl.zeros((), dtype=tl.uint32)
+        p_cutoff = -float("inf")
+        p_remaining = tl.full((), 0.0, tl.float64)
+        p_weight = tl.full((), 0.0, tl.float64)
+        k_preceding = tl.zeros((), dtype=tl.int32)
 
         max_logit = -float("inf")
         min_logit = float("inf")
@@ -189,18 +293,14 @@ def _topk_topp_kernel(
                     tl.store(BUFFER_ROW + write_pos, logits_blk, mask=outlier_mask)
 
                 # Second passes: Ternary search for pivot
-                num_iters = 0
-                k_pivot = float("inf")
                 k_pivots_num = tl.zeros((), dtype=tl.uint32)
                 min_larger = float("inf")
                 num_min_larger = tl.zeros((), dtype=tl.uint32)
 
-                # The whole-row search only probes pivots above min_logit.
-                # If the k-th largest logit is min_logit, top-k keeps every
-                # finite logit, including the entire tie at the minimum.
-                topk_masks_nothing = num_finite_total <= k
-                if not topk_masks_nothing and num_outliers <= k:
-                    num_min_logit = tl.zeros((), dtype=tl.uint32)
+                # The strict pivot search starts at the smallest finite
+                # score. Handle a cutoff in that tie directly.
+                num_min_logit = tl.zeros((), dtype=tl.uint32)
+                if num_finite_total > k and num_outliers <= k:
                     for i in range(0, NUM_TILES):
                         offs_n = i * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
                         logits_blk = tl.load(
@@ -209,10 +309,13 @@ def _topk_topp_kernel(
                             other=-float("inf"),
                         )
                         num_min_logit += tl.sum(logits_blk == min_logit)
-                    topk_masks_nothing = num_finite_total - num_min_logit < k
 
-                if topk_masks_nothing:
-                    k_pivot = -float("inf")
+                if num_finite_total <= k:
+                    k_pivots_num = tl.zeros((), dtype=tl.uint32)
+                elif num_finite_total - num_min_logit < k:
+                    k_pivots_num = num_finite_total
+                    min_larger = min_logit
+                    num_min_larger = num_min_logit
                 elif num_outliers > k:
                     max_range = max_logit
                     min_range = outlier_pivot
@@ -223,12 +326,22 @@ def _topk_topp_kernel(
                     )
                     found_pivot = 0
                     while found_pivot == 0:
-                        k_pivot_0 = (max_range - min_range) * 1.0 / 3.0 + min_range
+                        k_pivot_0 = max_range / 3.0 + (2.0 / 3.0) * min_range
+                        k_pivot_0 = tl.where(
+                            k_pivot_0 >= max_range,
+                            min_range,
+                            tl.maximum(k_pivot_0, min_range),
+                        )
                         k_pivots_num_0 = tl.zeros((), dtype=tl.uint32)
                         min_larger_0 = float("inf")
                         num_min_larger_0 = tl.zeros((), dtype=tl.uint32)
 
-                        k_pivot_1 = (max_range - min_range) * 2.0 / 3.0 + min_range
+                        k_pivot_1 = (2.0 / 3.0) * max_range + min_range / 3.0
+                        k_pivot_1 = tl.where(
+                            k_pivot_1 >= max_range,
+                            k_pivot_0,
+                            tl.maximum(k_pivot_1, k_pivot_0),
+                        )
                         k_pivots_num_1 = tl.zeros((), dtype=tl.uint32)
                         min_larger_1 = float("inf")
                         num_min_larger_1 = tl.zeros((), dtype=tl.uint32)
@@ -271,7 +384,6 @@ def _topk_topp_kernel(
                             k_pivots_num_0 >= k
                             and k_pivots_num_0 - num_min_larger_0 < k
                         ):
-                            k_pivot = k_pivot_0
                             k_pivots_num = k_pivots_num_0
                             min_larger = min_larger_0
                             num_min_larger = num_min_larger_0
@@ -280,41 +392,44 @@ def _topk_topp_kernel(
                             k_pivots_num_1 >= k
                             and k_pivots_num_1 - num_min_larger_1 < k
                         ):
-                            k_pivot = k_pivot_1
                             k_pivots_num = k_pivots_num_1
                             min_larger = min_larger_1
                             num_min_larger = num_min_larger_1
                             found_pivot = 1
 
-                        # Update range
+                        # Skip the minimum group when it is below rank k.
+                        # Clamp a rounded-up probe to the valid lower bound.
                         if k_pivots_num_1 > k:
-                            min_range = k_pivot_1
+                            min_range = min_larger_1
                         elif k_pivots_num_0 > k:
-                            min_range = k_pivot_0
+                            min_range = min_larger_0
 
                         if k_pivots_num_0 < k:
                             max_range = k_pivot_0
                         elif k_pivots_num_1 < k:
                             max_range = k_pivot_1
-
-                        num_iters += 1
-                        if num_iters >= 18 or tl.abs(min_range - max_range) < 1e-9:
-                            k_pivot = (max_range + min_range) / 2.0
-                            min_larger = min_larger_0
-                            num_min_larger = num_min_larger_0
-                            found_pivot = 1
                 else:
                     # If top-k outlier gathering failed, search whole logit space
                     max_range = max_logit
                     min_range = min_logit
                     found_pivot = 0
                     while found_pivot == 0:
-                        k_pivot_0 = (max_range - min_range) * 1.0 / 3.0 + min_range
+                        k_pivot_0 = max_range / 3.0 + (2.0 / 3.0) * min_range
+                        k_pivot_0 = tl.where(
+                            k_pivot_0 >= max_range,
+                            min_range,
+                            tl.maximum(k_pivot_0, min_range),
+                        )
                         k_pivots_num_0 = tl.zeros((), dtype=tl.uint32)
                         min_larger_0 = float("inf")
                         num_min_larger_0 = tl.zeros((), dtype=tl.uint32)
 
-                        k_pivot_1 = (max_range - min_range) * 2.0 / 3.0 + min_range
+                        k_pivot_1 = (2.0 / 3.0) * max_range + min_range / 3.0
+                        k_pivot_1 = tl.where(
+                            k_pivot_1 >= max_range,
+                            k_pivot_0,
+                            tl.maximum(k_pivot_1, k_pivot_0),
+                        )
                         k_pivots_num_1 = tl.zeros((), dtype=tl.uint32)
                         min_larger_1 = float("inf")
                         num_min_larger_1 = tl.zeros((), dtype=tl.uint32)
@@ -353,7 +468,6 @@ def _topk_topp_kernel(
                             k_pivots_num_0 >= k
                             and k_pivots_num_0 - num_min_larger_0 < k
                         ):
-                            k_pivot = k_pivot_0
                             k_pivots_num = k_pivots_num_0
                             min_larger = min_larger_0
                             num_min_larger = num_min_larger_0
@@ -362,505 +476,177 @@ def _topk_topp_kernel(
                             k_pivots_num_1 >= k
                             and k_pivots_num_1 - num_min_larger_1 < k
                         ):
-                            k_pivot = k_pivot_1
                             k_pivots_num = k_pivots_num_1
                             min_larger = min_larger_1
                             num_min_larger = num_min_larger_1
                             found_pivot = 1
 
-                        # Update range
+                        # Skip the minimum group when it is below rank k.
+                        # Clamp a rounded-up probe to the valid lower bound.
                         if k_pivots_num_1 > k:
-                            min_range = k_pivot_1
+                            min_range = min_larger_1
                         elif k_pivots_num_0 > k:
-                            min_range = k_pivot_0
+                            min_range = min_larger_0
 
                         if k_pivots_num_0 < k:
                             max_range = k_pivot_0
                         elif k_pivots_num_1 < k:
                             max_range = k_pivot_1
 
-                        num_iters += 1
-                        if num_iters >= 18 or tl.abs(min_range - max_range) < 1e-9:
-                            k_pivot = (max_range + min_range) / 2.0
-                            min_larger = min_larger_0
-                            num_min_larger = num_min_larger_0
-                            found_pivot = 1
+                if num_finite_total > k:
+                    k_cutoff = min_larger
+                    k_budget = (k - (k_pivots_num - num_min_larger)).to(tl.int32)
 
-                duplicate_logit = min_larger
-                num_duplicate_logit = num_min_larger
-                num_keep = num_duplicate_logit - (k_pivots_num - k)
-                num_kept = tl.zeros((), dtype=tl.uint32)
-
-                # Rows that top-k leaves intact take standalone top-p below.
-                final_pivot = k_pivot
-
-                if TOPP_ENABLED and not topk_masks_nothing:
-                    #### TOP-P SAMPLING AFTER TOP-K ####
+                if TOPP_ENABLED and k_cutoff != -float("inf"):
                     p = tl.load(P + row_id)
                     if p < 1.0:
-                        min_logit = k_pivot
-                        prob_shift = max_logit
-                        num_outliers_2 = tl.zeros((), dtype=tl.uint32)
-                        search_range = tl.cast(num_outliers, tl.int32)
-                        search_iters = tl.cast(
-                            (num_outliers + BLOCK_SIZE_TRUNC - 1) // BLOCK_SIZE_TRUNC,
-                            tl.int32,
-                        )
-
-                        # Third pass: Calculate exp logits and sum, gather outliers
+                        # Build the exact top-k support in ascending ID order.
+                        # Reuse the outlier buffer when it already covers top-k.
+                        support_size = tl.full((), 0, tl.int32)
+                        total = tl.full((), 0.0, tl.float64)
                         if num_outliers > k:
-                            for i in range(0, search_iters):
-                                offs_n = i * BLOCK_SIZE_TRUNC + tl.arange(
-                                    0, BLOCK_SIZE_TRUNC
+                            search_range = num_outliers.to(tl.int32)
+                            for start in range(0, search_range, BLOCK_SIZE_TRUNC):
+                                ids = start + tl.arange(0, BLOCK_SIZE_TRUNC)
+                                valid = ids < search_range
+                                values = tl.load(BUFFER_ROW + ids, valid, -float("inf"))
+                                keep, k_preceding = _keep_topk(
+                                    values, k_cutoff, k_budget, k_preceding
                                 )
-                                mask_n_2 = offs_n < search_range
-
-                                probs_blk = tl.load(
-                                    BUFFER_ROW + offs_n,
-                                    mask=mask_n_2,
-                                    other=-float("inf"),
+                                values = tl.where(keep, values, -float("inf"))
+                                total += tl.sum(
+                                    tl.exp(values - max_logit).to(tl.float64)
                                 )
-
-                                outlier_mask = (probs_blk > min_logit) & mask_n_2
-
-                                # Duplicate logit handling for Top-k
-                                if num_keep < num_duplicate_logit:
-                                    duplicate_mask = (
-                                        tl.abs(probs_blk - duplicate_logit) < 1e-9
-                                    )
-                                    duplicate_count = (
-                                        tl.cumsum(duplicate_mask) + num_kept
-                                    )
-                                    duplicate_keep_mask = (
-                                        duplicate_count <= num_keep
-                                    ) & duplicate_mask
-                                    duplicate_remove_mask = (
-                                        duplicate_mask & ~duplicate_keep_mask
-                                    )
-                                    outlier_mask = outlier_mask & (
-                                        ~duplicate_remove_mask
-                                    )
-                                    num_kept += tl.sum(duplicate_keep_mask)
-
-                                probs_blk = tl.where(
-                                    outlier_mask, probs_blk, -float("inf")
-                                )
-                                probs_blk = probs_blk - max_logit
-                                probs_blk = tl.exp(probs_blk)
-                                sum_exp_logits += tl.sum(probs_blk)
-
-                            # Fourth pass: Calculate BUFFER and get outliers
-                            for i in range(0, search_iters):
-                                offs_n = i * BLOCK_SIZE_TRUNC + tl.arange(
-                                    0, BLOCK_SIZE_TRUNC
-                                )
-                                mask_n_2 = offs_n < search_range
-
-                                probs_blk = tl.load(
-                                    BUFFER_ROW + offs_n,
-                                    mask=mask_n_2,
-                                    other=-float("inf"),
-                                )
-
-                                probs_blk = probs_blk - max_logit
-                                probs_blk = tl.exp(probs_blk)
-                                probs_blk = probs_blk / sum_exp_logits
-                                tl.store(BUFFER_ROW + offs_n, probs_blk, mask=mask_n_2)
+                                tl.store(BUFFER_ROW + ids, values, valid)
+                            support_size = search_range
                         else:
-                            # If top-k outlier gathering failed,
-                            # retry gathering using top-k pivot
-                            for i in range(0, NUM_TILES):
-                                offs_n = i * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-                                mask_n = offs_n < VOCAB_SIZE
-
-                                probs_blk = tl.load(
-                                    LOGITS_ROW + offs_n,
-                                    mask=mask_n,
-                                    other=-float("inf"),
+                            for i in range(NUM_TILES):
+                                ids = i * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+                                values = tl.load(
+                                    LOGITS_ROW + ids, ids < VOCAB_SIZE, -float("inf")
                                 )
-
-                                outlier_mask = (probs_blk > min_logit) & mask_n
-
-                                # Duplicate logit handling for Top-k
-                                duplicate_mask = (
-                                    tl.abs(probs_blk - duplicate_logit) < 1e-9
+                                keep, k_preceding = _keep_topk(
+                                    values, k_cutoff, k_budget, k_preceding
                                 )
-                                duplicate_count = tl.cumsum(duplicate_mask) + num_kept
-                                duplicate_keep_mask = (
-                                    duplicate_count <= num_keep
-                                ) & duplicate_mask
-                                duplicate_remove_mask = (
-                                    duplicate_mask & ~duplicate_keep_mask
-                                )
-                                outlier_mask = outlier_mask & (~duplicate_remove_mask)
-                                num_kept += tl.sum(duplicate_keep_mask)
-
-                                probs_blk = tl.where(
-                                    outlier_mask, probs_blk, -float("inf")
-                                )
-                                probs_blk = probs_blk - max_logit
-                                probs_blk = tl.exp(probs_blk)
-                                sum_exp_logits += tl.sum(probs_blk)
-
-                                cumulative_pos = tl.cast(
-                                    tl.cumsum(outlier_mask) - 1 + num_outliers_2,
-                                    tl.int32,
-                                )
-                                num_outliers_2 += tl.sum(outlier_mask)
-                                write_pos = tl.where(outlier_mask, cumulative_pos, -1)
-                                tl.store(
-                                    BUFFER_ROW + write_pos, probs_blk, mask=outlier_mask
-                                )
-
-                            search_range = tl.cast(num_outliers_2, tl.int32)
-                            search_iters = tl.cast(
-                                (num_outliers_2 + BLOCK_SIZE_TRUNC - 1)
-                                // BLOCK_SIZE_TRUNC,
-                                tl.int32,
-                            )
-
-                            # Fourth pass: Calculate BUFFER and get outliers
-                            for i in range(0, search_iters):
-                                offs_n = i * BLOCK_SIZE_TRUNC + tl.arange(
-                                    0, BLOCK_SIZE_TRUNC
-                                )
-                                mask_n_2 = offs_n < search_range
-
-                                probs_blk = tl.load(
-                                    BUFFER_ROW + offs_n, mask=mask_n_2, other=0.0
-                                )
-                                probs_blk = probs_blk / sum_exp_logits
-                                tl.store(BUFFER_ROW + offs_n, probs_blk, mask=mask_n_2)
-
-                        max_range = tl.exp(max_logit - max_logit) / sum_exp_logits
-                        min_range = tl.exp(min_logit - max_logit) / sum_exp_logits
-
-                        num_iters = 0
-                        num_min_larger = tl.zeros((), dtype=tl.uint32)
-                        p_pivots_sum = 0.0
-
-                        # Fifth passes: Search for p_pivot
-                        found_pivot = 0
-                        while found_pivot == 0:
-                            p_pivot_0 = (max_range - min_range) * 0.5 + min_range
-                            p_pivots_sum_0 = 0.0
-                            min_larger_0 = 1.0
-                            num_min_larger_0 = tl.zeros((), dtype=tl.uint32)
-
-                            # Single fused pass: compute p_pivots_sum,
-                            # min_larger, and num_min_larger together.
-                            # See _update_min_larger_stats for the
-                            # tile-level merge logic.
-                            for i in range(0, search_iters):
-                                offs_n = i * BLOCK_SIZE_TRUNC + tl.arange(
-                                    0, BLOCK_SIZE_TRUNC
-                                )
-                                mask_n_2 = offs_n < search_range
-                                probs_blk = tl.load(
-                                    BUFFER_ROW + offs_n, mask=mask_n_2, other=0.0
-                                )
-
-                                above_0 = probs_blk > p_pivot_0
-                                p_pivots_sum_0 += tl.sum(probs_blk * above_0)
-
-                                min_larger_0, num_min_larger_0 = (
-                                    _update_min_larger_stats(
-                                        probs_blk,
-                                        above_0,
-                                        min_larger_0,
-                                        num_min_larger_0,
-                                        1.0,
+                                total += tl.sum(
+                                    tl.where(keep, tl.exp(values - max_logit), 0.0).to(
+                                        tl.float64
                                     )
                                 )
+                                slots = support_size + tl.cumsum(keep.to(tl.int32)) - 1
+                                tl.store(BUFFER_ROW + slots, values, keep)
+                                support_size += tl.sum(keep.to(tl.int32))
 
-                            # Check if the pivot satisfies termination condition
-                            if p_pivots_sum_0 >= p and (
-                                p_pivots_sum_0 - (min_larger_0 * num_min_larger_0) < p
-                            ):
-                                p_pivot = p_pivot_0
-                                min_larger_prob = min_larger_0
-                                num_min_larger = num_min_larger_0
-                                p_pivots_sum = p_pivots_sum_0
-                                found_pivot = 1
-
-                            # Update range
-                            if p_pivots_sum_0 > p:
-                                min_range = p_pivot_0
-                            elif p_pivots_sum_0 < p:
-                                max_range = p_pivot_0
-
-                            num_iters += 1
-                            if (max_range - min_range) < 1e-9 or num_iters >= 18:
-                                p_pivot = (max_range + min_range) / 2.0
-                                min_larger_prob = min_larger_0
-                                num_min_larger = num_min_larger_0
-                                p_pivots_sum = p_pivots_sum_0
-                                found_pivot = 1
-
-                        num_duplicate_logit = num_min_larger
-                        num_keep = num_duplicate_logit - tl.cast(
-                            (p_pivots_sum - p) / min_larger_prob, tl.uint32
+                        target = p.to(tl.float64) * total
+                        p_cutoff, p_remaining, p_weight = _topp_pivot_boundary(
+                            BUFFER_ROW,
+                            support_size,
+                            max_logit,
+                            k_cutoff,
+                            tl.maximum(target, 1.0),
+                            BLOCK_SIZE_TRUNC,
                         )
-                        num_kept = tl.zeros((), dtype=tl.uint32)
-
+                        # The first token (weight 1) already reaches the
+                        # target, including a top-p stored as zero: keep only
+                        # the lowest ID at the row maximum.
+                        first_only = target <= 1.0
+                        p_cutoff = tl.where(first_only, max_logit, p_cutoff)
+                        p_remaining = tl.where(first_only, 1.0, p_remaining)
+                        p_weight = tl.where(first_only, 1.0, p_weight)
                         use_topp_mask = True
 
-        if TOPP_ENABLED and final_pivot == -float("inf"):
-            #### STANDALONE TOP-P SAMPLING ####
-            # When the split top-p pipeline co-runs (mixed top-k + top-p
-            # batches), it covers p-only rows (k >= VOCAB_SIZE); skip those
-            # here. Rows with k < VOCAB_SIZE whose top-k was a no-op
-            # still run standalone top-p here.
+        if TOPP_ENABLED and k_cutoff == -float("inf"):
+            # The split pipeline covers rows with no active top-k in small
+            # mixed batches, including rows with k set to the full vocabulary.
             run_standalone = True
             if SPLIT_COVERS_PONLY and TOPK_ENABLED:
                 run_standalone = tl.load(K + row_id) < VOCAB_SIZE
             p = tl.load(P + row_id)
             if run_standalone and p < 1.0:
-                # Zeroth pass: Compute avg and std from a sample block
                 offs = tl.arange(0, BLOCK_SIZE)
-                mask_n = offs < VOCAB_SIZE
-                logits_blk0 = tl.load(
-                    LOGITS_ROW + offs, mask=mask_n, other=-float("inf")
-                )
-                # Exclude -inf values (e.g. from grammar bitmasks) from
-                # statistics to avoid NaN in pivot computation.
-                finite_mask = (logits_blk0 > -float("inf")) & mask_n
-                num_finite = tl.sum(finite_mask)
-                finite_logits = tl.where(finite_mask, logits_blk0, 0.0)
-                avg_logit = tl.where(
-                    num_finite > 0, tl.sum(finite_logits) / num_finite, 0.0
-                )
-                sq_avg_logit = tl.where(
-                    num_finite > 0,
-                    tl.sum(finite_logits * finite_logits) / num_finite,
-                    0.0,
-                )
-                std_logit = tl.sqrt(
-                    tl.maximum(sq_avg_logit - avg_logit * avg_logit, 0.0)
-                )
-                prob_shift = avg_logit + std_logit * 10.0
-
-                # First pass: compute max logit and sum_exp_logits
-                for i in range(0, NUM_TILES):
-                    offs_n = i * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-                    mask_n = offs_n < VOCAB_SIZE
-                    logits_blk = tl.load(
-                        LOGITS_ROW + offs_n, mask=mask_n, other=-float("inf")
-                    )
-                    max_logit = tl.maximum(max_logit, tl.max(logits_blk))
-                    probs_blk = tl.exp(logits_blk - prob_shift)
-                    probs_blk = tl.where(mask_n, probs_blk, 0.0)
-                    sum_exp_logits += tl.sum(probs_blk)
-
+                sample = tl.load(LOGITS_ROW + offs, offs < VOCAB_SIZE, -float("inf"))
+                finite = sample > -float("inf")
+                count = tl.maximum(tl.sum(finite), 1)
+                sample = tl.where(finite, sample, 0.0)
+                avg = tl.sum(sample) / count
+                var = tl.sum(sample * sample) / count - avg * avg
+                std = tl.sqrt(tl.maximum(var, 0.0))
                 idx = tl.cast(p * 200, tl.int32)
                 idx = tl.maximum(0, tl.minimum(idx, 199))
                 sigma = tl.load(NORMAL_CDF_TO_SIGMA_TABLE + idx)
-                sigma = sigma + tl.abs(sigma) * -0.25
-                outlier_pivot = avg_logit + std_logit * sigma
+                outlier_pivot = avg + std * (sigma - tl.abs(sigma) * 0.25)
 
-                outlier_prob = tl.exp(outlier_pivot - prob_shift) / sum_exp_logits
-                sum_outlier_probs = 0.0
-                num_outliers = tl.zeros((), dtype=tl.uint32)
-
-                # Second pass: Calculate softmax and gather outliers
-                for i in range(0, NUM_TILES):
-                    offs_n = i * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-                    mask_n = offs_n < VOCAB_SIZE
-
-                    probs_blk = tl.load(
-                        LOGITS_ROW + offs_n, mask=mask_n, other=-float("inf")
-                    )
-                    probs_blk = tl.exp(probs_blk - prob_shift)
-                    probs_blk = probs_blk / sum_exp_logits
-
-                    outlier_mask = (probs_blk > outlier_prob) & mask_n
-                    sum_outlier_probs += tl.sum(outlier_mask * probs_blk)
-                    cumulative_pos = tl.cast(
-                        tl.cumsum(outlier_mask) - 1 + num_outliers, tl.int32
-                    )
-                    num_outliers += tl.sum(outlier_mask)
-                    write_pos = tl.where(outlier_mask, cumulative_pos, -1)
-                    tl.store(BUFFER_ROW + write_pos, probs_blk, mask=outlier_mask)
-
-                max_range = tl.exp(max_logit - prob_shift) / sum_exp_logits
-                # A nucleus that includes the smallest finite logit needs a
-                # pivot below its probability.
-                min_range = 0.0
-
-                num_iters = 0
-                num_min_larger = tl.zeros((), dtype=tl.uint32)
-                p_pivots_sum = 0.0
-
-                # Third pass: Search for p_pivot
-                if sum_outlier_probs > p:
-                    min_range = outlier_prob
-                    search_range = tl.cast(num_outliers, tl.int32)
-                    search_iters = tl.cast(
-                        (num_outliers + BLOCK_SIZE_TRUNC - 1) // BLOCK_SIZE_TRUNC,
-                        tl.int32,
+                for i in range(NUM_TILES):
+                    ids = i * BLOCK_SIZE + offs
+                    values = tl.load(LOGITS_ROW + ids, ids < VOCAB_SIZE, -float("inf"))
+                    max_logit = tl.maximum(max_logit, tl.max(values))
+                    min_logit = tl.minimum(
+                        min_logit,
+                        tl.min(tl.where(values > -float("inf"), values, float("inf"))),
                     )
 
-                    found_pivot = 0
-                    while found_pivot == 0:
-                        p_pivot_0 = (max_range - min_range) * 0.5 + min_range
-                        p_pivots_sum_0 = 0.0
-                        min_larger_0 = 1.0
-                        num_min_larger_0 = tl.zeros((), dtype=tl.uint32)
-
-                        # Single fused pass: compute p_pivots_sum,
-                        # min_larger, and num_min_larger together.
-                        # See _update_min_larger_stats for the
-                        # tile-level merge logic.
-                        for i in range(0, search_iters):
-                            offs_n = i * BLOCK_SIZE_TRUNC + tl.arange(
-                                0, BLOCK_SIZE_TRUNC
-                            )
-                            mask_n_2 = offs_n < search_range
-                            probs_blk = tl.load(
-                                BUFFER_ROW + offs_n, mask=mask_n_2, other=0.0
-                            )
-
-                            above_0 = probs_blk > p_pivot_0
-                            p_pivots_sum_0 += tl.sum(probs_blk * above_0)
-
-                            min_larger_0, num_min_larger_0 = _update_min_larger_stats(
-                                probs_blk,
-                                above_0,
-                                min_larger_0,
-                                num_min_larger_0,
-                                1.0,
-                            )
-
-                        # Check if the pivot satisfies termination condition
-                        if (
-                            p_pivots_sum_0 >= p
-                            and p_pivots_sum_0 - (min_larger_0 * num_min_larger_0) < p
-                        ):
-                            p_pivot = p_pivot_0
-                            min_larger_prob = min_larger_0
-                            num_min_larger = num_min_larger_0
-                            p_pivots_sum = p_pivots_sum_0
-                            found_pivot = 1
-
-                        # Update range
-                        if p_pivots_sum_0 > p:
-                            min_range = p_pivot_0
-                        elif p_pivots_sum_0 < p:
-                            max_range = p_pivot_0
-
-                        num_iters += 1
-                        if (max_range - min_range) < 1e-9 or num_iters >= 18:
-                            p_pivot = (max_range + min_range) / 2.0
-                            min_larger_prob = min_larger_0
-                            num_min_larger = num_min_larger_0
-                            p_pivots_sum = p_pivots_sum_0
-                            found_pivot = 1
-                else:
-                    # Re-populate the buffer with full softmax probabilities
-                    for i in range(0, NUM_TILES):
-                        offs_n = i * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-                        mask_n = offs_n < VOCAB_SIZE
-
-                        probs_blk = tl.load(
-                            LOGITS_ROW + offs_n, mask=mask_n, other=-float("inf")
+                if max_logit > -float("inf"):
+                    total = tl.full((), 0.0, tl.float64)
+                    outlier_mass = tl.full((), 0.0, tl.float64)
+                    num_outliers = tl.full((), 0, tl.int32)
+                    for i in range(NUM_TILES):
+                        ids = i * BLOCK_SIZE + offs
+                        values = tl.load(
+                            LOGITS_ROW + ids, ids < VOCAB_SIZE, -float("inf")
                         )
-                        probs_blk = tl.exp(probs_blk - prob_shift)
-                        probs_blk = probs_blk / sum_exp_logits
-                        tl.store(BUFFER_ROW + offs_n, probs_blk, mask=mask_n)
+                        weights = tl.exp(values - max_logit).to(tl.float64)
+                        total += tl.sum(weights)
+                        outliers = values > outlier_pivot
+                        outlier_mass += tl.sum(tl.where(outliers, weights, 0.0))
+                        slots = num_outliers + tl.cumsum(outliers.to(tl.int32)) - 1
+                        tl.store(BUFFER_ROW + slots, values, outliers)
+                        num_outliers += tl.sum(outliers.to(tl.int32))
 
-                    found_pivot = 0
-                    while found_pivot == 0:
-                        p_pivot_0 = (max_range - min_range) * 0.5 + min_range
-                        p_pivots_sum_0 = 0.0
-                        min_larger_0 = 1.0
-                        num_min_larger_0 = tl.zeros((), dtype=tl.uint32)
+                    target = p.to(tl.float64) * total
+                    search_target = tl.maximum(target, 1.0)
+                    use_outliers = outlier_mass >= search_target
+                    p_cutoff, p_remaining, p_weight = _topp_pivot_boundary(
+                        tl.where(use_outliers, BUFFER_ROW, LOGITS_ROW),
+                        tl.where(use_outliers, num_outliers, VOCAB_SIZE),
+                        max_logit,
+                        tl.where(use_outliers, outlier_pivot, min_logit),
+                        search_target,
+                        BLOCK_SIZE_TRUNC,
+                    )
+                    # The first token (weight 1) already reaches the target,
+                    # including a top-p stored as zero: keep only the lowest
+                    # ID at the row maximum.
+                    first_only = target <= 1.0
+                    p_cutoff = tl.where(first_only, max_logit, p_cutoff)
+                    p_remaining = tl.where(first_only, 1.0, p_remaining)
+                    p_weight = tl.where(first_only, 1.0, p_weight)
+                    use_topp_mask = True
 
-                        # Single fused pass: compute p_pivots_sum,
-                        # min_larger, and num_min_larger together.
-                        # See _update_min_larger_stats for the
-                        # tile-level merge logic.
-                        for i in range(0, NUM_TILES):
-                            offs_n = i * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-                            mask_n = offs_n < VOCAB_SIZE
-                            probs_blk = tl.load(
-                                BUFFER_ROW + offs_n, mask=mask_n, other=0.0
-                            )
-
-                            above_0 = probs_blk > p_pivot_0
-                            p_pivots_sum_0 += tl.sum(probs_blk * above_0)
-
-                            min_larger_0, num_min_larger_0 = _update_min_larger_stats(
-                                probs_blk,
-                                above_0,
-                                min_larger_0,
-                                num_min_larger_0,
-                                1.0,
-                            )
-
-                        # Check if the pivot satisfies termination condition
-                        if (
-                            p_pivots_sum_0 >= p
-                            and p_pivots_sum_0 - (min_larger_0 * num_min_larger_0) < p
-                        ):
-                            p_pivot = p_pivot_0
-                            min_larger_prob = min_larger_0
-                            num_min_larger = num_min_larger_0
-                            p_pivots_sum = p_pivots_sum_0
-                            found_pivot = 1
-
-                        # Update range
-                        if p_pivots_sum_0 > p:
-                            min_range = p_pivot_0
-                        elif p_pivots_sum_0 < p:
-                            max_range = p_pivot_0
-
-                        num_iters += 1
-                        if (max_range - min_range) < 1e-9 or num_iters >= 18:
-                            p_pivot = (max_range + min_range) / 2.0
-                            min_larger_prob = min_larger_0
-                            num_min_larger = num_min_larger_0
-                            p_pivots_sum = p_pivots_sum_0
-                            found_pivot = 1
-
-                num_duplicate_logit = num_min_larger
-                num_keep = num_duplicate_logit - tl.cast(
-                    (p_pivots_sum - p) / min_larger_prob, tl.uint32
-                )
-                num_kept = tl.zeros((), dtype=tl.uint32)
-
-                use_topp_mask = True
-
-        # Sixth pass: Apply mask and store final output.
-        apply_topk_mask = (final_pivot < max_logit) & (final_pivot != -float("inf"))
+        # Apply top-k before counting top-p ties in vocabulary order.
+        apply_topk_mask = k_cutoff != -float("inf")
         if use_topp_mask or apply_topk_mask:
+            k_preceding = tl.zeros((), dtype=tl.int32)
+            p_preceding = tl.zeros((), dtype=tl.int32)
             for i in range(0, NUM_TILES):
                 offs_n = i * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
                 mask_n = offs_n < VOCAB_SIZE
                 logits_blk = tl.load(
                     LOGITS_ROW + offs_n, mask=mask_n, other=-float("inf")
                 )
-                cutoff_values = logits_blk
+                keep_mask = (logits_blk > -float("inf")) & mask_n
+                if apply_topk_mask:
+                    keep_k, k_preceding = _keep_topk(
+                        logits_blk, k_cutoff, k_budget, k_preceding
+                    )
+                    keep_mask &= keep_k
                 if use_topp_mask:
-                    # Match the probabilities written to BUFFER during the search.
-                    cutoff_values = tl.exp(logits_blk - prob_shift) / sum_exp_logits
-                    keep_mask = (
-                        (cutoff_values > p_pivot) | (logits_blk == max_logit)
-                    ) & mask_n
-                else:
-                    keep_mask = (logits_blk > final_pivot) & mask_n
-
-                if num_keep < num_duplicate_logit:
-                    if use_topp_mask:
-                        duplicate_mask = (cutoff_values == min_larger_prob) & mask_n
-                    else:
-                        duplicate_mask = (
-                            tl.abs(logits_blk - duplicate_logit) < 1e-9
-                        ) & mask_n
-                    duplicate_count = tl.cumsum(duplicate_mask) + num_kept
-                    duplicate_keep_mask = (duplicate_count <= num_keep) & duplicate_mask
-                    duplicate_remove_mask = duplicate_mask & ~duplicate_keep_mask
-                    num_kept += tl.sum(duplicate_keep_mask)
-                    keep_mask = keep_mask & (~duplicate_remove_mask)
+                    tied = (logits_blk == p_cutoff) & keep_mask
+                    rank = p_preceding + tl.cumsum(tied.to(tl.int32))
+                    before = (rank - 1).to(tl.float64) * p_weight
+                    keep_mask &= (logits_blk > p_cutoff) | (
+                        tied & (before < p_remaining)
+                    )
+                    p_preceding += tl.sum(tied.to(tl.int32))
 
                 logits_blk = tl.where(keep_mask, logits_blk, MASK_VALUE)
                 tl.store(LOGITS_ROW + offs_n, logits_blk, mask=mask_n)
@@ -1055,33 +841,8 @@ def _topp_sb_ladder(lo, hi, F: tl.constexpr):
 
 
 @triton.jit
-def _topp_sb_combine(
-    PART_BASE,
-    Z,
-    p,
-    lo,
-    hi,
-    best,
-    best_mass,
-    best_minl,
-    best_nmin,
-    S: tl.constexpr,
-    F: tl.constexpr,
-    IS_LAST: tl.constexpr,
-):
-    """Combine one round's partials and advance the search state.
-
-    Returns (done, nomask, pivot, dup, numdup, numkeep, lo, hi, best,
-    best_mass, best_minl, best_nmin, sel_fidx, best_sel). `best*` tracks the
-    tightest fallback: the largest evaluated pivot whose above-mass is >= p,
-    which guarantees the top-p mass invariant if the search fails to
-    converge. Pivots are recomputed from (lo, hi) via the same ladder the
-    sweep used, so partials line up with pivots without storing them.
-    `sel_fidx` / `best_sel` report which ladder slot produced `dup` /
-    updated `best` this round (-1 if none), so callers can recover the
-    per-slice (minl, nmin) partials behind the boundary value for
-    deterministic duplicate handling.
-    """
+def _topp_sb_combine(PART_BASE, p, lo, hi, M, Z, S: tl.constexpr, F: tl.constexpr):
+    """Resolve the cutoff score or narrow the probability band for the next sweep."""
     fidx = tl.arange(0, F)
     sidx = tl.arange(0, S)
     offs2 = sidx[:, None] * (F * 3) + fidx[None, :] * 3
@@ -1090,84 +851,29 @@ def _topp_sb_combine(
     nmin_s = tl.load(PART_BASE + offs2 + 2)
     mass = tl.sum(mass_s, axis=0)
     gmin = tl.min(minl_s, axis=0)
-    nmin = tl.sum(tl.where(tl.abs(minl_s - gmin[None, :]) < 1e-9, nmin_s, 0.0), axis=0)
-    pivs = _topp_sb_ladder(lo, hi, F)
-
-    ok = (mass >= p) & (mass - gmin * nmin < p)
-    ok_idx = tl.max(tl.where(ok, fidx, -1).to(tl.float32))
-    ge = mass >= p
-    ge_idx = tl.max(tl.where(ge, fidx, -1).to(tl.float32))
-
-    best_sel = -1.0
-    if ge_idx >= 0:
-        bmask = fidx == ge_idx.to(tl.int32)
-        bp = tl.sum(tl.where(bmask, pivs, 0.0))
-        if bp > best:
-            best = bp
-            best_mass = tl.sum(tl.where(bmask, mass, 0.0))
-            best_minl = tl.sum(tl.where(bmask, gmin, 0.0))
-            best_nmin = tl.sum(tl.where(bmask, nmin, 0.0))
-            best_sel = ge_idx
-
-    done = 0.0
-    nomask = 0.0
-    pivot = 0.0
-    sel_mass = 0.0
-    dup = 1.0
-    numdup = 1.0
-    numkeep = 1.0
-    sel_fidx = -1.0
-    if ok_idx >= 0:
-        bmask = fidx == ok_idx.to(tl.int32)
-        pivot = tl.sum(tl.where(bmask, pivs, 0.0))
-        sel_mass = tl.sum(tl.where(bmask, mass, 0.0))
-        dup = tl.sum(tl.where(bmask, gmin, 0.0))
-        numdup = tl.sum(tl.where(bmask, nmin, 0.0))
-        sel_fidx = ok_idx
-        done = 1.0
-    else:
-        new_lo = tl.maximum(lo, tl.max(tl.where(ge, pivs, -float("inf"))))
-        new_hi = tl.minimum(hi, tl.min(tl.where(~ge, pivs, float("inf"))))
-        if IS_LAST or not (new_hi > new_lo * (1.0 + 1e-7)):
-            # Out of rounds or the range collapsed: fall back to the
-            # tightest pivot with mass >= p, or keep the whole row if no
-            # pivot qualified.
-            if best > 0.0:
-                pivot = best
-                sel_mass = best_mass
-                dup = best_minl
-                numdup = best_nmin
-            else:
-                nomask = 1.0
-            done = 1.0
-        lo = new_lo
-        hi = new_hi
-    if (done != 0.0) and (nomask == 0.0):
-        # Mirror the monolithic guard: a pivot at/above the max logit would
-        # mask everything under the strict `>` comparison.
-        nomask = tl.where(pivot * Z >= 1.0, 1.0, 0.0)
-        # Duplicate (boundary-value) handling, same formula as the
-        # monolithic kernel: keep only some of the boundary duplicates.
-        numkeep = numdup - tl.cast(tl.maximum(sel_mass - p, 0.0) / dup, tl.uint32).to(
-            tl.float32
+    nmin = tl.sum(tl.where(minl_s == gmin[None, :], nmin_s, 0.0), axis=0)
+    # Distinct scores can round to the same probability. Count only exact
+    # score ties so the writeback still orders those scores correctly.
+    weight = tl.where(nmin > 0.0, tl.exp(gmin - M) / Z, 0.0)
+    ok = (mass >= p) & (mass - weight * nmin < p)
+    slot = tl.max(tl.where(ok, fidx, -1))
+    select = fidx == slot
+    cutoff = tl.sum(tl.where(select, gmin, 0.0))
+    count = tl.sum(tl.where(select, nmin, 0.0))
+    keep = 0.0
+    if slot >= 0:
+        keep = _topp_tie_budget(
+            tl.sum(tl.where(select, mass, 0.0)),
+            p,
+            tl.sum(tl.where(select, weight, 0.0)),
+            count,
         )
-        numkeep = tl.minimum(tl.maximum(numkeep, 1.0), numdup)
-    return (
-        done,
-        nomask,
-        pivot,
-        dup,
-        numdup,
-        numkeep,
-        lo,
-        hi,
-        best,
-        best_mass,
-        best_minl,
-        best_nmin,
-        sel_fidx,
-        best_sel,
-    )
+    pivs = _topp_sb_ladder(lo, hi, F)
+    ge = mass >= p
+    new_lo = tl.maximum(lo, tl.max(tl.where(ge, pivs, -float("inf"))))
+    new_hi = tl.minimum(hi, tl.min(tl.where(~ge, pivs, float("inf"))))
+    stopped = (slot >= 0) | (new_hi <= new_lo * (1.0 + 1e-7))
+    return stopped, slot, cutoff, count, keep, new_lo, new_hi
 
 
 @triton.jit(do_not_specialize_on_alignment=["ROUND"])
@@ -1198,52 +904,26 @@ def _topp_sb_step_kernel(
     if (Z <= 0.0) or (num_finite < 1.0):
         return
     max_prob = 1.0 / Z
-    min_prob = tl.maximum(tl.exp(mn - M) / Z, 1e-30)
-    if max_prob <= min_prob * (1.0 + 1e-6):
-        # (Nearly) uniform row: no pivot can differentiate; keep everything.
-        return
+    min_prob = tl.maximum(tl.exp(mn - M) / Z * 0.5, 1e-30)
     # Replay the combine chain for rounds 0..ROUND-1 (deterministic; each
-    # is a tiny pure function of the stored partials). Partials from rounds
-    # past a row's convergence are stale, so the chain stops at `done`.
+    # is a tiny pure function of the stored partials). Stop when the row
+    # converged or its probability ladder ran out of resolution.
     lo = min_prob
     hi = max_prob
-    best = -1.0
-    best_mass = 0.0
-    best_minl = 1.0
-    best_nmin = 0.0
-    done = 0.0
+    stopped = False
     for j in range(ROUND):
-        if done == 0.0:
-            (
-                done,
-                nomask,
-                pivot,
-                dup,
-                numdup,
-                numkeep,
-                lo,
-                hi,
-                best,
-                best_mass,
-                best_minl,
-                best_nmin,
-                sel_fidx,
-                best_sel,
-            ) = _topp_sb_combine(
+        if not stopped:
+            stopped, _, _, _, _, lo, hi = _topp_sb_combine(
                 PARTS + (row * NUM_ROUNDS + j) * S * F * 3,
-                Z,
                 p,
                 lo,
                 hi,
-                best,
-                best_mass,
-                best_minl,
-                best_nmin,
-                S=S,
-                F=F,
-                IS_LAST=False,
+                M,
+                Z,
+                S,
+                F,
             )
-    if done != 0.0:
+    if stopped:
         return
     # Sweep this slice against the ladder pivots derived from (lo, hi).
     pivs = _topp_sb_ladder(lo, hi, F)
@@ -1254,7 +934,7 @@ def _topp_sb_step_kernel(
     offs = tl.arange(0, BLOCK)
     fidx = tl.arange(0, F)
     mass = tl.zeros([F], dtype=tl.float32)
-    minl = tl.full([F], 1.0, dtype=tl.float32)
+    minl = tl.full([F], float("inf"), dtype=tl.float32)
     nmin = tl.zeros([F], dtype=tl.float32)
     for i in range(start, end, BLOCK):
         x = tl.load(ROW + i + offs, mask=i + offs < end, other=-float("inf"))
@@ -1262,12 +942,12 @@ def _topp_sb_step_kernel(
         pr2 = tl.broadcast_to(pr[None, :], (F, BLOCK))
         above = pr2 > pivs[:, None]
         mass += tl.sum(tl.where(above, pr2, 0.0), axis=1)
-        cand = tl.where(above, pr2, float("inf"))
+        cand = tl.where(above, x[None, :], float("inf"))
         tmin = tl.min(cand, axis=1)
-        teq = above & (tl.abs(pr2 - tmin[:, None]) < 1e-9)
+        teq = above & (x[None, :] == tmin[:, None])
         tcnt = tl.sum(teq.to(tl.float32), axis=1)
         is_new = tmin < minl
-        is_same = tl.abs(tmin - minl) < 1e-9
+        is_same = tmin == minl
         nmin = tl.where(is_new, tcnt, nmin + tl.where(is_same, tcnt, 0.0))
         minl = tl.minimum(minl, tmin)
     pbase = PARTS + ((row * NUM_ROUNDS + ROUND) * S + slice_id) * F * 3
@@ -1305,6 +985,54 @@ def _topp_split_step(
     )
 
 
+@triton.jit(noinline=True)
+def _topp_sb_exact_cut(
+    row, M, Z, p, lo, hi, VOCAB_SIZE: tl.constexpr, MASK_VALUE: tl.constexpr
+):
+    """Resolve the remaining band's score by weighted radix selection."""
+    offsets = tl.arange(0, 256)
+    total = tl.full((), 0.0, tl.float64)
+    above_hi = tl.full((), 0.0, tl.float64)
+    above_lo = tl.full((), 0.0, tl.float64)
+    for start in range(0, VOCAB_SIZE, 256):
+        idx = start + offsets
+        x = tl.load(row + idx, idx < VOCAB_SIZE, -float("inf"))
+        w = tl.exp(x - M)
+        prob = w / Z
+        weight = w.to(tl.float64)
+        total += tl.sum(weight)
+        above_hi += tl.sum(tl.where(prob > hi, weight, 0.0))
+        above_lo += tl.sum(tl.where(prob > lo, weight, 0.0))
+
+    # Reestablish the band with the same FP64 accumulation used for selection.
+    # At a rounded ladder boundary the exact target can fall on either side.
+    target = p.to(tl.float64) * total
+    if target <= above_hi:
+        lo = hi
+        hi = float("inf")
+    else:
+        if target > above_lo:
+            hi = lo
+            lo = 0.0
+            target -= above_lo
+        else:
+            target -= above_hi
+
+    prefix, target = _topp_radix_boundary(row, VOCAB_SIZE, M, target, Z, lo, hi, True)
+
+    preceding = 0
+    for start in range(0, VOCAB_SIZE, 256):
+        idx = start + offsets
+        x = tl.load(row + idx, idx < VOCAB_SIZE, -float("inf"))
+        key = _topp_ordered_score(x)
+        ties = key == prefix
+        rank = preceding + tl.cumsum(ties.to(tl.int32))
+        weight = tl.exp(x - M).to(tl.float64)
+        keep = (key > prefix) | (ties & ((rank - 1).to(tl.float64) * weight < target))
+        tl.store(row + idx, tl.where(keep, x, MASK_VALUE), idx < VOCAB_SIZE)
+        preceding += tl.sum(ties.to(tl.int32))
+
+
 @triton.jit
 def _topp_sb_mask_kernel(
     LOGITS,
@@ -1333,66 +1061,35 @@ def _topp_sb_mask_kernel(
     if (Z <= 0.0) or (num_finite < 1.0):
         return
     max_prob = 1.0 / Z
-    min_prob = tl.maximum(tl.exp(mn - M) / Z, 1e-30)
-    if max_prob <= min_prob * (1.0 + 1e-6):
-        return  # (nearly) uniform row: keep everything
-    # Replay the full combine chain; the last round finalizes with fallback
-    # semantics. Rows that converged early stop the chain at that round.
-    # `fin` tracks the (round, ladder slot) whose per-slice partials define
-    # the boundary value, for deterministic duplicate handling below.
+    min_prob = tl.maximum(tl.exp(mn - M) / Z * 0.5, 1e-30)
+    # Replay the same combine chain as the split sweeps. If it could not
+    # resolve the boundary, only slice zero reads and masks the unresolved row.
     lo = min_prob
     hi = max_prob
-    best = -1.0
-    best_mass = 0.0
-    best_minl = 1.0
-    best_nmin = 0.0
-    done = 0.0
-    nomask = 0.0
-    pivot = 0.0
-    dup = 1.0
-    numdup = 1.0
-    numkeep = 1.0
-    fin = -1.0
-    best_fin = -1.0
+    stopped = False
+    dup = 0.0
+    numdup = 0.0
+    numkeep = 0.0
+    fin_round = 0
+    fin_slot = -1
     for j in range(NUM_ROUNDS):
-        if done == 0.0:
-            (
-                done,
-                nomask,
-                pivot,
-                dup,
-                numdup,
-                numkeep,
-                lo,
-                hi,
-                best,
-                best_mass,
-                best_minl,
-                best_nmin,
-                sel_fidx,
-                best_sel,
-            ) = _topp_sb_combine(
+        if not stopped:
+            stopped, fin_slot, dup, numdup, numkeep, lo, hi = _topp_sb_combine(
                 PARTS + (row * NUM_ROUNDS + j) * S * F * 3,
-                Z,
                 p,
                 lo,
                 hi,
-                best,
-                best_mass,
-                best_minl,
-                best_nmin,
-                S=S,
-                F=F,
-                IS_LAST=j == NUM_ROUNDS - 1,
+                M,
+                Z,
+                S,
+                F,
             )
-            if sel_fidx >= 0.0:
-                fin = j * F + sel_fidx
-            if best_sel >= 0.0:
-                best_fin = j * F + best_sel
-    if nomask != 0.0:
+            fin_round = j
+    ROW = LOGITS + row.to(tl.int64) * LOGITS_STRIDE_0
+    if fin_slot < 0:
+        if slice_id == 0:
+            _topp_sb_exact_cut(ROW, M, Z, p, lo, hi, VOCAB_SIZE, MASK_VALUE)
         return
-    if fin < 0.0:
-        fin = best_fin
     # numdup/numkeep are exact small integers held in fp32.
     ties = numkeep < numdup
     num_preceding = 0.0
@@ -1402,32 +1099,22 @@ def _topp_sb_mask_kernel(
         # slice holds copies of `dup` iff its minl matches `dup`, with the
         # count in nmin), so each slice knows exactly how many copies were
         # kept by lower-indexed slices.
-        fin_round = tl.cast(fin / F, tl.int32)
-        fin_slot = tl.cast(fin - tl.cast(fin_round, tl.float32) * F, tl.int32)
         pbase = PARTS + ((row * NUM_ROUNDS + fin_round) * S * F + fin_slot) * 3
         sidx = tl.arange(0, S)
         minl_s = tl.load(pbase + sidx * (F * 3) + 1)
         nmin_s = tl.load(pbase + sidx * (F * 3) + 2)
-        dupc_s = tl.where(tl.abs(minl_s - dup) < 1e-9, nmin_s, 0.0)
+        dupc_s = tl.where(minl_s == dup, nmin_s, 0.0)
         num_preceding = tl.sum(tl.where(sidx < slice_id, dupc_s, 0.0))
     slice_len = (VOCAB_SIZE + S - 1) // S
     start = slice_id * slice_len
     end = tl.minimum(start + slice_len, VOCAB_SIZE)
-    ROW = LOGITS + row.to(tl.int64) * LOGITS_STRIDE_0
     offs = tl.arange(0, BLOCK)
     for i in range(start, end, BLOCK):
         mask_n = i + offs < end
         x = tl.load(ROW + i + offs, mask=mask_n, other=-float("inf"))
-        # Mask in probability space (bitwise the step kernels' predicate);
-        # the logit-space pivot rounds to M for huge |M|.
-        prob = tl.exp(x - M) / Z
-        keep = (prob > pivot) | (x == M)
+        keep = x >= dup
         if ties:
-            dmask = prob == dup
-            cum = tl.cumsum(dmask.to(tl.int32)).to(tl.float32) + num_preceding
-            keep_dup = dmask & (cum <= numkeep)
-            keep = keep & (~dmask | keep_dup)
-            num_preceding += tl.sum(dmask.to(tl.float32))
+            keep, num_preceding = _keep_topk(x, dup, numkeep, num_preceding)
         tl.store(ROW + i + offs, tl.where(keep, x, MASK_VALUE), mask=mask_n)
 
 

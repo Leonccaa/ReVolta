@@ -1945,6 +1945,7 @@ def test_engineargs_nvlink_profile(
                     "sm70_qsa_paged_fp16_h6": False,
                     "sm70_qsa_paged_fp16_h12": False,
                     "sm70_sparse_target_sampling": True,
+                    "compact_window": 32,
                 }
             ),
         ]
@@ -2004,7 +2005,8 @@ def test_engineargs_nvlink_profile(
         ):
             assert audit["config_values"][name]["source"] == source
         assert "sm70_qsa_paged_fp16_h12" not in audit["config_values"]
-    elif case in ("pcie", "denied"):
+    assert kernel.compact_window == (32 if case == "explicit" else 64)
+    if case in ("pcie", "denied"):
         assert audit["config_values"] == {
             "sm70_qsa_paged_int8_h12": {"value": False, "source": "upstream_default"},
             "sm70_skinny_moe": {"value": True, "source": "upstream_default"},

@@ -10,7 +10,6 @@ import pytest
 import torch
 
 from vllm.config import KernelConfig
-from vllm.model_executor.layers import logits_processor
 from vllm.sampling_params import SamplingParams
 from vllm.triton_utils import tl, tldevice, triton
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
@@ -108,7 +107,7 @@ def make_batch(c, device, vocab, use_fp64=False, *, k=5, max_k=5, drafts=None):
         draft_sample_method="greedy",
         rejection_sample_method="standard",
     )
-    rejection = RejectionSampler(sampler, spec, torch.device(device))
+    rejection = RejectionSampler(sampler, spec, torch.device(device), compact_window=64)
 
     expanded = tensor(np.repeat(idx, widths))
     local = tensor(np.concatenate([np.arange(w, dtype=np.int32) for w in widths]))
@@ -150,8 +149,9 @@ def make_batch(c, device, vocab, use_fp64=False, *, k=5, max_k=5, drafts=None):
 
     def probe(x, width):
         torch.testing.assert_close(x, hidden[indices], atol=0, rtol=0)
-        values, top_ids = target.topk(width, dim=-1)
-        return top_ids, values, fallback
+        order = target.argsort(dim=-1, descending=True, stable=True)
+        top_ids = order[:, :width].contiguous()
+        return top_ids, target.float().gather(-1, top_ids), fallback
 
     runner = NS(
         model=NS(
@@ -178,54 +178,14 @@ def test_config_off_and_no_compile_hash_change():
     assert off.compute_hash() == on.compute_hash()
 
 
-@pytest.mark.parametrize(
-    "k,reference_requests",
-    [(5, [1, 5]), (4, [1, 5]), (3, [1, 5]), (5, []), (5, list(range(8)))],
-)
+@pytest.mark.parametrize("window", [20, 64])
 @torch.inference_mode()
-def test_partial_reference_gather_preserves_dense_result(
-    monkeypatch, device, k, reference_requests
-):
+def test_mtp_guarded_window_keeps_cross_window_ties_compact(device, window):
     vocab = 248320
-    width = k + 1
-    runner, batch, hidden, target, _ = make_batch(8, device, vocab, k=k, max_k=5)
-    # The mask is mounted by default, so an idle state must not widen this
-    # gather beyond the requests that actually need the full vocabulary.
-    reasoning = object.__new__(ReasoningEOSState)
-    reasoning.requests = set()
-    runner.sampler.reasoning_eos = reasoning
-    target[:, 31] = -20 + torch.arange(8 * width, device=device) / 32
-    for req in reference_requests:
-        # Force a strict top-20 tie spanning candidates 20/21 inside Top64.
-        offset = (req // 2) * (vocab // 4)
-        target[req * width, offset : offset + 24] = 24
-    runner.vllm_config.parallel_config = NS(distributed_executor_backend="mp")
-    processor = logits_processor.LogitsProcessor(vocab)
-    processor.use_all_gather = True
-    shards = target.chunk(4, dim=-1)
-    cache = logits_processor.CachedLogitsFallback(processor, shards[0].contiguous())
-    expected_rows = [
-        req * width + step for req in reference_requests for step in range(width)
-    ]
-    gathered_counts = []
-
-    def all_gather(local: torch.Tensor, dim: int = -1) -> torch.Tensor:
-        gathered_counts.append(local.shape[0])
-        parts = shards
-        if local.shape[0] != target.shape[0]:
-            parts = tuple(shard[expected_rows] for shard in shards)
-        assert torch.equal(parts[0], local)
-        return torch.cat(parts, dim=dim)
-
-    monkeypatch.setattr(
-        logits_processor, "tensor_model_parallel_all_gather", all_gather
-    )
-
-    def probe(_, top_k):
-        values, ids = target.topk(top_k, dim=-1)
-        return ids, values, cache
-
-    runner.model.get_mtp_target_topk_with_fallback.side_effect = probe
+    runner, batch, hidden, target, fallback = make_batch(2, device, vocab)
+    runner.rejection_sampler.compact_window = window
+    target[0, :1024] = 24
+    target[0, 4200:4218] = 24.125
     dense, dense_counts, dense_rejected = GPUModelRunner.sample(
         runner, hidden, batch, None
     )
@@ -233,12 +193,10 @@ def test_partial_reference_gather_preserves_dense_result(
     result, counts, rejected = GPUModelRunner.sample(runner, hidden, batch, None)
     assert torch.equal(counts, dense_counts)
     assert torch.equal(rejected, dense_rejected)
-    assert torch.all(counts + rejected == width)
-    assert result.sampled_token_ids.shape == (8, 6)
-    assert result.sampled_token_ids.stride() == (6, 1)
     valid = torch.arange(6, device=device) < counts[:, None]
     assert torch.equal(result.sampled_token_ids[valid], dense.sampled_token_ids[valid])
-    assert gathered_counts == ([len(expected_rows)] if expected_rows else [])
+    assert runner.model.get_mtp_target_topk_with_fallback.call_args.args[1] == window
+    fallback.assert_not_called()
     runner.model.compute_logits.assert_called_once()
 
 
@@ -251,21 +209,21 @@ def test_partial_reference_gather_preserves_dense_result(
         (4, "mixed_device", 5, 5),
         (4, "mixed_device_top64", 5, 5),
         (8, "hit", 5, 5),
-        (1, "all", 5, 5),
+        (1, "ties", 5, 5),
         (1, "hit", 2, 3),
         (1, "hit", 2, 4),
         (1, "hit", 2, 5),
         (1, "hit", 2, 6),
-        (1, "all", 2, 6),
+        (1, "ties", 2, 6),
         (1, "hit", 3, 3),
         (2, "hit", 3, 4),
         (2, "hit", 3, 5),
         (4, "mixed", 3, 5),
-        (1, "all", 3, 5),
+        (1, "ties", 3, 5),
         (2, "hit", 4, 4),
         (4, "mixed", 4, 4),
         (8, "mixed", 4, 5),
-        (1, "all", 4, 5),
+        (1, "ties", 4, 5),
     ],
 )
 @torch.inference_mode()
@@ -280,8 +238,7 @@ def test_mrv2_mtp_compact_vs_dense(caplog, device, monkeypatch, c, case, k, max_
         c, device, vocab, use_fp64=c == 8, k=k, max_k=max_k
     )
     if case != "hit":
-        # The tie straddles k=20 but not the last column of the wide probe.
-        target[(c - 1) * (k + 1), :24] = 24
+        target[(c - 1) * (k + 1), :65] = 24
     if case == "mixed":
         # Exercise original slot/position mapping in the dense subset, also
         # when a mask depends on the proposed tokens of a guarded request.
@@ -310,8 +267,8 @@ def test_mrv2_mtp_compact_vs_dense(caplog, device, monkeypatch, c, case, k, max_
     actual, counts, rejected = GPUModelRunner.sample(runner, hidden, batch, None)
     runner.model.compute_logits.assert_called_once()  # No reprojection on fallback.
     runner.model.get_mtp_target_topk_with_fallback.assert_called_once()
-    assert fallback.call_count == (case != "hit")
-    route = {"hit": "compact", "mixed": "mixed", "all": "dense reason=reference_all"}
+    assert fallback.call_count == (case == "mixed")
+    route = {"hit": "compact", "mixed": "mixed", "ties": "compact"}
     assert f"SM70 MTP compact target route={route[case]}" in caplog.text
     assert torch.equal(counts, dense_counts)
     assert torch.equal(rejected, dense_rejected)
@@ -328,8 +285,8 @@ def test_mrv2_mtp_compact_vs_dense(caplog, device, monkeypatch, c, case, k, max_
     )
     mask = torch.arange(max_k + 1, device=device) < counts[:, None]
     assert torch.equal(actual.sampled_token_ids[mask], dense.sampled_token_ids[mask])
-    if case != "all":
-        assert counts[0] == k + 1  # Bonus.
+    # The tied first row in the single-request case excludes the draft token.
+    assert counts[0] == (1 if case == "ties" else k + 1)
     if c > 1:
         assert torch.any(counts[1:] < k + 1)  # Residual.
 
@@ -481,6 +438,7 @@ def test_k2_mixed_or_multiple_requests_keep_dense(device, drafts, max_k):
         "synthetic",
         "reasoning_eos_all",
         "unsupported_target",
+        "window_too_small",
     ],
 )
 def test_unsupported_batch_does_not_project(monkeypatch, reason):
@@ -529,6 +487,8 @@ def test_unsupported_batch_does_not_project(monkeypatch, reason):
         sampler.reasoning_eos = NS(active_requests=lambda _: [0, 1])
     elif reason == "unsupported_target":
         del runner.model.get_mtp_target_topk_with_fallback
+    elif reason == "window_too_small":
+        runner.rejection_sampler.compact_window = 19
     assert (
         compact.try_mtp_compact_target_rejection(
             runner.model,
@@ -545,34 +505,18 @@ def test_unsupported_batch_does_not_project(monkeypatch, reason):
     probe.assert_not_called()
 
 
-@pytest.mark.parametrize("ties", [20, 21, 65])
+@pytest.mark.parametrize("ties", [20, 21, 1024])
 @torch.inference_mode()
 def test_device_top64_cutoff_ties(monkeypatch, device, ties):
     runner, batch, hidden, target, fallback = make_batch(1, device, 248320, k=3)
     target[3].fill_(-14)
     target[3, :ties] = 24
-    target[3, :19] = 24.125  # Keep top-p away from an FP32 rounding boundary.
-    # The existing selector defines the visible shortlist, including which
-    # 64 IDs survive a wider tie. Do not assume a full-vocabulary tie census.
-    values, ids = target.topk(64, dim=-1)
-    values, ids = compact.sort_topk_with_vocab_ties(
-        values.float(), ids, vocab_size=target.shape[1], descending=True
-    )
+    target[3, 4200:4218] = 24.125  # The nucleus also needs the lowest tied ID.
+    k = torch.full((target.shape[0],), 20, dtype=torch.int32, device=device)
+    p = torch.full_like(k, 0.95, dtype=torch.float32)
+    dense = apply_top_k_top_p_pytorch(target.float(), k, p)
+    assert dense[3].isfinite().nonzero().flatten().tolist() == [0, *range(4200, 4218)]
 
-    def filter_support(values):
-        values = values.float().masked_fill(values < values[..., 19:20], -float("inf"))
-        probabilities = values.softmax(-1)
-        keep = probabilities.cumsum(-1) - probabilities < np.float32(0.95)
-        return values.masked_fill(~keep, -float("inf"))
-
-    support = filter_support(values)
-    assert torch.isfinite(support[3]).sum().item() == {20: 19, 21: 20, 65: 61}[ties]
-    if ties == 65:
-        unbounded = filter_support(target[3].sort(descending=True).values)
-        assert torch.isfinite(unbounded).sum().item() == 62
-
-    bounded = torch.full_like(target, -float("inf"), dtype=torch.float32)
-    bounded.scatter_(1, ids, support)
     seeds = runner.sampler.sampling_states.seeds
     for seed in (3, 51):
         seeds.np[batch.idx_mapping_np[0]] = seed
@@ -581,9 +525,7 @@ def test_device_top64_cutoff_ties(monkeypatch, device, ties):
         # Independently filter in PyTorch, then use the dense rejection
         # verifier with the original request slot, seed and absolute positions.
         with monkeypatch.context() as patch:
-            patch.setattr(
-                runner.sampler, "apply_sampling_params", lambda *args: bounded
-            )
+            patch.setattr(runner.sampler, "apply_sampling_params", lambda *args: dense)
             reference, ref_counts, ref_rejected = GPUModelRunner.sample(
                 runner, hidden, batch, None
             )

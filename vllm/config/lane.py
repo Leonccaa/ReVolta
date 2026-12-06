@@ -17,6 +17,7 @@ _BUILTIN_DEFAULTS = {
     "chunk_tokens_full": None,
     # None: estimated from the lane's start-up activation peak.
     "post_kv_reserve_mib": None,
+    "hang_timeout_s": 120.0,
 }
 
 
@@ -60,14 +61,15 @@ class PrefillLaneConfig:
     max_jobs: int = Field(default=1, ge=1)
     """Lane jobs in flight at the same time."""
 
-    hang_timeout_s: float = Field(default=120.0, ge=0)
-    """A lane chunk still running after this many seconds is taken as a hang
-    (a chunk normally takes seconds): the worker logs where the lane stood and
-    every thread's stack, then exits with an error instead of waiting for the
-    engine's RPC timeout. The lane's collectives run beside the main path's on
-    their own communicators without a cross-rank order, which NCCL does not
-    guarantee to make progress; this measures how often that happens. 0 turns
-    the check off."""
+    hang_timeout_s: float | None = Field(default=None, ge=0)
+    """Debug check, on by default in release candidates: a lane chunk still
+    running after this many seconds is taken as a hang (a chunk normally
+    takes seconds), and the worker logs where the lane stood and every
+    thread's stack, then exits with an error instead of waiting for the
+    engine's RPC timeout. The lane's collectives run beside the main path's
+    on their own communicators without a cross-rank order, which NCCL does not
+    guarantee to make progress; this measures how often that happens. None
+    takes the model profile's value, else 120; 0 turns the check off."""
 
     post_kv_reserve_mib: int | None = Field(default=None, ge=0)
     """GPU memory set aside before the KV cache is sized, for what the lane

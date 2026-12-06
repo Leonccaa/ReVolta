@@ -130,7 +130,7 @@ class RevoltaModelProfile:
     def prefill_lane_defaults(cls, ctx: RevoltaProfileContext) -> dict[str, Any]:
         """PrefillLaneConfig fields the profile fills when unset, by
         ctx.interconnect_mode (min_prompt_tokens, sm_tiers,
-        chunk_tokens, chunk_tokens_full, post_kv_reserve_mib)."""
+        chunk_tokens, chunk_tokens_full, post_kv_reserve_mib, hang_timeout_s)."""
         return {}
 
     @classmethod

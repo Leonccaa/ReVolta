@@ -352,7 +352,8 @@ class PrefillLane:
         self._chunk_in_flight: tuple[float, int, int, int, int, int] | None = None
         self._watchdog_stop = threading.Event()
         self._watchdog: threading.Thread | None = None
-        self.hang_timeout_s = main.vllm_config.prefill_lane_config.hang_timeout_s
+        # Resolved from the profile or the built-in default (lane config).
+        self.hang_timeout_s = main.vllm_config.prefill_lane_config.hang_timeout_s or 0.0
         self.runner: PrefillLaneRunner = self.runtime.call(PrefillLaneRunner, main)
         self.runtime.call(self.runner.reserve_buffers, self.full_chunk_limit)
         # The largest chunk, on the full-GPU stream.

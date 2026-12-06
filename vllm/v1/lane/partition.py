@@ -85,8 +85,9 @@ class SmPartition:
     _handles: tuple[Any, ...] = field(default=(), repr=False)
 
     def release(self) -> None:
-        """Destroy the green context and its stream once the stream is idle
-        (a plain stream is left to torch). The partition is unusable after."""
+        """Destroy the green context and its stream (a plain stream is left to
+        torch). Only for a partition whose stream never ran: the caching
+        allocator keeps synchronizing the streams it allocated on."""
         if not self._handles:
             return
         from cuda.bindings import driver as drv
@@ -170,9 +171,15 @@ def create_partition(device: torch.device, sms: int) -> SmPartition:
             desc, cu_device, drv.CUgreenCtxCreate_flags.CU_GREEN_CTX_DEFAULT_STREAM
         )
     )
-    cu_stream = _check(
-        drv.cuGreenCtxStreamCreate(green, drv.CUstream_flags.CU_STREAM_NON_BLOCKING, 0)
-    )
+    try:
+        cu_stream = _check(
+            drv.cuGreenCtxStreamCreate(
+                green, drv.CUstream_flags.CU_STREAM_NON_BLOCKING, 0
+            )
+        )
+    except RuntimeError:
+        drv.cuGreenCtxDestroy(green)
+        raise
     stream = torch.cuda.ExternalStream(
         int(cu_stream), device=torch.device("cuda", index)
     )

@@ -94,3 +94,18 @@ def test_full_tier_leaves_sms_to_the_main_path():  # pragma: no cover - GPU only
     part = lp.full_partition(torch.device("cuda", 0), 2)
     step = lp.sm_granularity(props.major).step
     assert total - 2 - step < part.sms <= total - 2
+
+
+def test_full_partition_rounds_the_reserve(monkeypatch):
+    # V100: 80 SMs, 2-SM granularity. A reserve of 3 leaves 77, rounded down to
+    # 76 so at least 3 SMs stay with the main path; a reserve that leaves
+    # less than the smallest partition is an error.
+    props = type("Props", (), {"multi_processor_count": 80, "major": 7})()
+    monkeypatch.setattr(lp.torch.cuda, "get_device_properties", lambda d: props)
+    asked: list[int] = []
+    monkeypatch.setattr(lp, "create_partition", lambda d, sms: asked.append(sms))
+    lp.full_partition("cuda:0", 3)
+    lp.full_partition("cuda:0", 2)
+    assert asked == [76, 78]
+    with pytest.raises(RuntimeError, match="main_reserved_sms 79"):
+        lp.full_partition("cuda:0", 79)

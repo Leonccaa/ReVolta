@@ -429,6 +429,9 @@ class PrefillLane:
         # A partition can fail on one rank only (e.g. out of memory); the lane
         # groups below are created collectively, so all ranks decide alike.
         if _any_rank(reason is not None):
+            # Nothing has run on these streams yet. Once the lane has run, its
+            # partitions stay until the process exits: the caching allocator
+            # still synchronizes a segment's streams when it releases it.
             for tier in tiers:
                 tier.release()
             logger.warning(
@@ -710,5 +713,3 @@ class PrefillLane:
         # The lane thread has exited; its layer bindings (host KV: views of
         # the host pages) go before the main runner closes the store.
         self.scope.state.clear()
-        for tier in self.tiers:
-            tier.release()

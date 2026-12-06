@@ -531,6 +531,17 @@ def test_lane_stays_off_when_unsupported(monkeypatch):
     assert PrefillLane.create(main, vllm_config) is None
 
 
+def test_main_reserved_sms_default():
+    from vllm.config.lane import PrefillLaneConfig
+
+    config = PrefillLaneConfig(enabled=True)
+    config.resolve({})
+    assert config.main_reserved_sms == 2
+    config = PrefillLaneConfig(enabled=True, main_reserved_sms=0)
+    config.resolve({"main_reserved_sms": 4})
+    assert config.main_reserved_sms == 0
+
+
 def _stub_partitions(monkeypatch, released):
     # V100 sizes: 80 SMs, 2-SM granularity, as full_partition/create_partition.
     from vllm.v1.lane import partition as lp

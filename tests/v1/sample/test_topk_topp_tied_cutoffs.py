@@ -301,6 +301,29 @@ def test_monolithic_topp_keeps_only_first_id_when_it_reaches_p(pivot_device):
     _assert_pivot_support(logits, actual, expected)
 
 
+@pytest.mark.parametrize("top_k", [20, 0])
+@pytest.mark.parametrize("third,kept", [(-30.0, (0, 1)), (-float("inf"), (0,))])
+def test_topp_half_keeps_tied_leaders_below_p(pivot_device, top_k, third, kept):
+    # vllm-project/vllm#72022: for scores [0, 0, -30] each leader has mass
+    # 1 / (2 + exp(-30)) < 0.5, so the shortest prefix reaching top-p 0.5 holds
+    # both. With the third token masked the first leader has exactly 0.5.
+    logits = torch.full((1, 32768), -float("inf"), device=pivot_device)
+    logits[0, :2] = 0.0
+    logits[0, 2] = third
+    params = [SamplingParams(temperature=1.0, top_k=top_k, top_p=0.5)]
+    state = _sampling_states(logits.shape[1], pivot_device, params)
+    expected = torch.full_like(logits, -float("inf"))
+    expected[0, list(kept)] = 0.0
+    k, p = state.top_k.gpu[:1], state.top_p.gpu[:1]
+    single = apply_top_k_top_p_pytorch(logits.clone(), k, p)
+    _assert_pivot_support(logits, single, expected)
+    slots = np.arange(1)
+    actual = state.apply_top_k_top_p(
+        logits.clone(), torch.as_tensor(slots, device=pivot_device), slots
+    )
+    _assert_pivot_support(logits, actual, expected)
+
+
 @pytest.mark.parametrize(
     "vocab,rest,top_k,top_p",
     [

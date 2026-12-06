@@ -139,3 +139,54 @@ def _abort_worker(comm: PeerCopyCommunicator) -> None:
 
 def test_abort_releases_waiting_peers():
     _run(_abort_worker, 2, timeout_s=100.0)
+
+
+def _group_coordinator_worker(rank: int, world_size: int, port: int) -> None:
+    from vllm.distributed.parallel_state import GroupCoordinator
+
+    dist.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+    )
+    group = GroupCoordinator(
+        group_ranks=[list(range(world_size))],
+        local_rank=rank,
+        torch_distributed_backend="gloo",
+        use_device_communicator=True,
+        group_name="lane_test",
+        peer_copy={"capacity_bytes": 1 << 20},
+    )
+    assert isinstance(group.device_communicator, PeerCopyCommunicator)
+
+    ones = torch.ones(3, 4)
+    assert torch.equal(group.all_reduce(ones), ones * world_size)
+    assert torch.equal(group.all_reduce_sum2(ones, ones), ones * 2 * world_size)
+    assert group.all_gather(ones, dim=0).shape == (3 * world_size, 4)
+    send = torch.arange(world_size * 2, dtype=torch.int32) + 100 * rank
+    recv = torch.empty_like(send).view(world_size, 2)
+    group.all_to_all(recv, send.view(world_size, 2))
+    expected = torch.arange(rank * 2, rank * 2 + 2, dtype=torch.int32)
+    for source in range(world_size):
+        assert torch.equal(recv[source], expected + 100 * source)
+
+    # No torch device group exists, so nothing can fall back to the world group.
+    with pytest.raises(ValueError, match="_NoDeviceGroup"):
+        dist.all_reduce(ones, group=group.device_group)
+    with pytest.raises(ValueError, match="_NoDeviceGroup"):
+        group.broadcast(ones)
+    group.destroy()
+
+
+def test_group_coordinator_uses_peer_copy_only():
+    port = get_open_port()
+    processes = [
+        mp.Process(target=_group_coordinator_worker, args=(rank, 2, port))
+        for rank in range(2)
+    ]
+    for process in processes:
+        process.start()
+    for process in processes:
+        process.join(120)
+    assert [process.exitcode for process in processes] == [0, 0]

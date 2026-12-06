@@ -436,6 +436,14 @@ direct_register_custom_op(
 )
 
 
+class _NoDeviceGroup:
+    """Stands in for ``device_group`` in a group that has no torch device group.
+
+    ``torch.distributed`` treats ``group=None`` as the world group, but rejects
+    an object that is not one of its groups, so a stray use fails.
+    """
+
+
 class GroupCoordinator:
     """
     PyTorch ProcessGroup wrapper for a group of processes.
@@ -474,7 +482,11 @@ class GroupCoordinator:
         use_message_queue_broadcaster: bool = False,
         group_name: str | None = None,
         nccl_max_ctas: int | None = None,
+        peer_copy: dict[str, Any] | None = None,
     ):
+        """``peer_copy``: options for a ``PeerCopyCommunicator`` that then
+        carries the group's device collectives; no torch device group is made.
+        """
         group_name = group_name or "anonymous"
         self.unique_name = _get_unique_name(group_name)
         _register_group(self)
@@ -508,11 +520,15 @@ class GroupCoordinator:
             pg_options = torch.distributed.ProcessGroupNCCL.Options()
             pg_options.config.max_ctas = nccl_max_ctas
         for ranks in group_ranks:
-            device_group = torch.distributed.new_group(
-                ranks,
-                backend=torch_distributed_backend,
-                timeout=self._device_group_timeout,
-                pg_options=pg_options,
+            device_group: Any = (
+                torch.distributed.new_group(
+                    ranks,
+                    backend=torch_distributed_backend,
+                    timeout=self._device_group_timeout,
+                    pg_options=pg_options,
+                )
+                if peer_copy is None
+                else _NoDeviceGroup()
             )
             # a group with `gloo` backend, to allow direct coordination between
             # processes through the CPU.
@@ -548,7 +564,18 @@ class GroupCoordinator:
 
         self.use_device_communicator = use_device_communicator
         self.device_communicator = None
-        if use_device_communicator and self.world_size > 1:
+        if peer_copy is not None and self.world_size > 1:
+            from vllm.distributed.device_communicators.peer_copy import (
+                PeerCopyCommunicator,
+            )
+
+            self.device_communicator = PeerCopyCommunicator(
+                self.cpu_group,
+                device=self.device,
+                unique_name=self.unique_name,
+                **peer_copy,
+            )
+        elif use_device_communicator and self.world_size > 1:
             device_comm_cls = resolve_obj_by_qualname(
                 current_platform.get_device_communicator_cls()
             )
@@ -897,6 +924,14 @@ class GroupCoordinator:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
         return self.device_communicator.all_gather(input_, dim)
+
+    def all_to_all(self, output: torch.Tensor, input_: torch.Tensor) -> None:
+        """Equal-split all-to-all: part ``p`` of ``input_`` goes to rank ``p``,
+        and part ``p`` of ``output`` is what rank ``p`` sent here."""
+        if self.device_communicator is None:
+            torch.distributed.all_to_all_single(output, input_, group=self.device_group)
+        else:
+            self.device_communicator.all_to_all(output, input_)
 
     def all_gatherv(
         self,
@@ -1487,7 +1522,7 @@ class GroupCoordinator:
         ):
             self.device_communicator = None
         for attr in ("device_group", "cpu_group"):
-            if hasattr(self, attr) and cleanup.run(
+            if isinstance(getattr(self, attr, None), ProcessGroup) and cleanup.run(
                 name + "." + attr,
                 partial(torch.distributed.destroy_process_group, getattr(self, attr)),
             ):
@@ -1585,8 +1620,10 @@ def init_model_parallel_group(
     group_name: str | None = None,
     use_device_communicator: bool = True,
     nccl_max_ctas: int | None = None,
+    peer_copy: dict[str, Any] | None = None,
 ) -> GroupCoordinator:
     return GroupCoordinator(
+        peer_copy=peer_copy,
         group_ranks=group_ranks,
         local_rank=local_rank,
         torch_distributed_backend=backend,
@@ -1658,13 +1695,17 @@ def get_tp_group() -> GroupCoordinator:
 _TP_LANE: GroupCoordinator | None = None
 
 
-def init_tp_lane_group(nccl_max_ctas: int | None = None) -> GroupCoordinator:
+def init_tp_lane_group(
+    nccl_max_ctas: int | None = None, peer_copy: dict[str, Any] | None = None
+) -> GroupCoordinator:
     """Create the lane communicators (TP, and DCP when DCP > 1).
 
     Collective over the world group. CudaCommunicator enables the custom
     all-reduce backends only for the group named exactly "tp", so the lane only
     talks NCCL and shares no buffers with the TP group. ``nccl_max_ctas`` caps
-    the CTAs of each lane NCCL kernel.
+    the CTAs of each lane NCCL kernel. With ``peer_copy``
+    (PeerCopyCommunicator options) the lane groups use peer-copy collectives
+    and have no NCCL communicator at all.
     """
     global _TP_LANE
     if _TP_LANE is None:
@@ -1681,6 +1722,7 @@ def init_tp_lane_group(nccl_max_ctas: int | None = None) -> GroupCoordinator:
             torch.distributed.get_backend(tp.device_group),
             group_name="tp_lane",
             nccl_max_ctas=nccl_max_ctas,
+            peer_copy=peer_copy,
         )
     global _DCP_LANE
     if _DCP_LANE is None and _DCP is not None and _DCP.world_size > 1:
@@ -1699,6 +1741,7 @@ def init_tp_lane_group(nccl_max_ctas: int | None = None) -> GroupCoordinator:
             torch.distributed.get_backend(_DCP.device_group),
             group_name="dcp_lane",
             nccl_max_ctas=nccl_max_ctas,
+            peer_copy=peer_copy,
         )
     return _TP_LANE
 

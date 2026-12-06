@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import Field
 
@@ -92,6 +92,19 @@ class PrefillLaneConfig:
     on their own communicators without a cross-rank order, which NCCL does not
     guarantee to make progress; this measures how often that happens. None
     takes the model profile's value, else 120; 0 turns the check off."""
+
+    comm_backend: Literal["nccl", "peer_copy"] = "nccl"
+    """How the lane's cross-GPU collectives run. ``nccl`` uses NCCL
+    communicators of the lane's own. ``peer_copy`` copies through buffers the
+    ranks share and synchronises the ranks on the CPU, so no lane kernel
+    waits for another GPU and the lane cannot block the main path's
+    collectives; ``hang_timeout_s`` still applies."""
+
+    peer_copy_staging_mib: int = Field(default=64, ge=1)
+    """With ``comm_backend="peer_copy"``: the largest payload of one lane
+    collective. Each GPU holds twice this much for each lane communicator (TP,
+    and DCP when DCP > 1), allocated when the lane starts. A larger payload
+    fails the lane request with the size it needed."""
 
     post_kv_reserve_mib: int | None = Field(default=None, ge=0)
     """GPU memory set aside before the KV cache is sized, for what the lane

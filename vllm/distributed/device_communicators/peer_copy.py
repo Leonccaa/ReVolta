@@ -299,14 +299,15 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         )
 
     def all_to_all(self, output: torch.Tensor, input_: torch.Tensor) -> None:
-        """Equal-split all-to-all over flat tensors.
+        """Equal-split all-to-all over contiguous tensors, taken flat.
 
         Rank ``r`` sends the ``p``-th of ``world_size`` equal parts of
         ``input_`` to rank ``p``, and receives into the ``p``-th part of
         ``output`` what rank ``p`` sent to it.
         """
-        if output.dim() != 1 or input_.dim() != 1 or output.dtype != input_.dtype:
-            raise ValueError("all_to_all needs flat tensors of one dtype")
+        if output.dtype != input_.dtype:
+            raise ValueError("all_to_all needs tensors of one dtype")
+        output, input_ = output.view(-1), input_.view(-1)
         if input_.numel() % self.world_size or output.numel() != input_.numel():
             raise ValueError(
                 "all_to_all needs equal splits: input and output must have the "

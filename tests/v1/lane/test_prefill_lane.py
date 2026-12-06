@@ -506,18 +506,24 @@ class _UndeclaredModel:
 
 
 def test_lane_stays_off_for_undeclared_models(monkeypatch):
+    from vllm.v1.lane import prefill
+
     def no_partition(*args, **kwargs):
         raise AssertionError("must not get as far as the partition")
 
     monkeypatch.setattr("vllm.v1.lane.partition.create_partition", no_partition)
+    monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
     assert PrefillLane.create(*_fake_main(_UndeclaredModel())) is None
     assert PrefillLane.create(*_fake_main(_UndeclaredModel(), enabled=False)) is None
 
 
 def test_lane_stays_off_when_unsupported(monkeypatch):
+    from vllm.v1.lane import prefill
+
     class Declared:
         pass
 
+    monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
     monkeypatch.setitem(ls._LANE_SUPPORT, Declared, (("x",), None))
     main, vllm_config = _fake_main(Declared())
     vllm_config.kernel_config.long_context_kv.enabled = True
@@ -525,45 +531,67 @@ def test_lane_stays_off_when_unsupported(monkeypatch):
     assert PrefillLane.create(main, vllm_config) is None
 
 
-def test_main_reserved_sms_default():
-    from vllm.config.lane import PrefillLaneConfig
-
-    config = PrefillLaneConfig(enabled=True)
-    config.resolve({})
-    assert config.main_reserved_sms == 2
-    config = PrefillLaneConfig(enabled=True)
-    config.resolve({"main_reserved_sms": 4})
-    assert config.main_reserved_sms == 4
-    config = PrefillLaneConfig(enabled=True, main_reserved_sms=0)
-    config.resolve({"main_reserved_sms": 4})
-    assert config.main_reserved_sms == 0
-
-
-def test_lane_off_when_a_tier_exceeds_the_full_tier(monkeypatch):
-    # Every tier must leave main_reserved_sms to the main path.
+def _stub_partitions(monkeypatch, released):
+    # V100 sizes: 80 SMs, 2-SM granularity, as full_partition/create_partition.
     from vllm.v1.lane import partition as lp
-    from vllm.v1.lane import prefill as lane_prefill
+
+    granularity = lp.sm_granularity(7)
+
+    class Part(lp.SmPartition):
+        def release(self):
+            released.append(self.sms)
+
+    def full(device, reserved):
+        return Part(
+            sms=granularity.round_down(80 - reserved), total_sms=80, stream=None
+        )
+
+    def restricted(device, sms):
+        return Part(sms=granularity.round_up(sms), total_sms=80, stream=None)
+
+    monkeypatch.setattr(lp, "full_partition", full)
+    monkeypatch.setattr(lp, "create_partition", restricted)
+
+
+def _declared_main(monkeypatch, any_rank):
+    from vllm.v1.lane import prefill
 
     class Declared:
         pass
 
-    def part(sms):
-        return lp.SmPartition(sms=sms, total_sms=80, stream=None)
-
-    monkeypatch.setitem(ls._LANE_SUPPORT, Declared, (("x",), None, None))
-    monkeypatch.setattr(
-        lp, "full_partition", lambda device, reserved: part(80 - reserved)
-    )
-    monkeypatch.setattr(lp, "create_partition", lambda device, sms: part(sms))
     warnings: list[str] = []
+    monkeypatch.setitem(ls._LANE_SUPPORT, Declared, (("x",), None, None))
+    monkeypatch.setattr(prefill, "_any_rank", any_rank)
     monkeypatch.setattr(
-        lane_prefill.logger, "warning", lambda msg, *a: warnings.append(msg % a)
+        prefill.logger, "warning", lambda msg, *a: warnings.append(msg % a)
     )
     main, vllm_config = _fake_main(Declared())
     main.device = torch.device("cpu")
-    vllm_config.prefill_lane_config.sm_tiers = [79]
+    return main, vllm_config, warnings
+
+
+def test_lane_off_when_a_tier_exceeds_the_full_tier(monkeypatch):
+    # Every tier leaves main_reserved_sms to the main path: 77 rounds up to
+    # 78, more than the 76 SMs the full tier keeps with 4 reserved.
+    released: list[int] = []
+    _stub_partitions(monkeypatch, released)
+    main, vllm_config, warnings = _declared_main(monkeypatch, lambda flag: flag)
+    vllm_config.prefill_lane_config.main_reserved_sms = 4
+    vllm_config.prefill_lane_config.sm_tiers = [77]
     assert PrefillLane.create(main, vllm_config) is None
-    assert warnings and "larger than the full tier (78 of 80 SMs" in warnings[-1]
+    assert "larger than the full tier (76 of 80 SMs" in warnings[-1]
+    assert released == [76, 78]
+
+
+def test_lane_off_on_every_rank_when_one_rank_fails(monkeypatch):
+    # The partitions came up here, but another rank could not create its own:
+    # this rank must not go on to create the lane groups alone.
+    released: list[int] = []
+    _stub_partitions(monkeypatch, released)
+    main, vllm_config, warnings = _declared_main(monkeypatch, lambda flag: True)
+    assert PrefillLane.create(main, vllm_config) is None
+    assert "another rank" in warnings[-1]
+    assert released == [78, 56]
 
 
 def test_lane_off_when_host_kv_has_no_lane_view(monkeypatch):

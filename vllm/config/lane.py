@@ -63,12 +63,13 @@ class PrefillLaneConfig:
     main_reserved_sms: int | None = Field(default=None, ge=0)
     """SMs the lane leaves to the main path on every tier, the full tier
     included: the full tier is a partition of the other SMs, rounded down to
-    the device's granularity. Two collectives on different communicators that
-    each fill every SM open to them, on different ranks, wait for each other
-    forever; with SMs the lane's kernels cannot occupy, the main path's
-    collective always finishes and frees its SMs. 0 runs the full tier as a
-    plain stream on the whole GPU. None takes the model profile's value,
-    else 2."""
+    the device's granularity, and no restricted tier may be larger. The
+    lane's kernels never run there, so a main-path collective keeps SMs to
+    progress on even while lane collectives on another communicator occupy
+    every SM open to them. A main-path kernel whose blocks wait on each other
+    needs room there for the blocks that must run at once, so a profile may
+    raise this per interconnect. 0 runs the full tier as a plain stream on
+    the whole GPU. None takes the model profile's value, else 2."""
 
     max_jobs: int = Field(default=1, ge=1)
     """Lane jobs in flight at the same time."""

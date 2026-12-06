@@ -407,16 +407,16 @@ class PrefillLane:
             and not getattr(spec.model, "supports_last_row_prefill", False)
         ):
             reason = "the draft model has no KV-only prefill"
+        tiers: list[SmPartition] = []
         if reason is None:
             from vllm.v1.lane.partition import create_partition, full_partition
 
             assert config.sm_tiers  # PrefillLaneConfig.resolve
             assert config.main_reserved_sms is not None
             try:
-                tiers = [full_partition(main.device, config.main_reserved_sms)] + [
-                    create_partition(main.device, sms)
-                    for sms in sorted(config.sm_tiers, reverse=True)
-                ]
+                tiers.append(full_partition(main.device, config.main_reserved_sms))
+                for sms in sorted(config.sm_tiers, reverse=True):
+                    tiers.append(create_partition(main.device, sms))
             except RuntimeError as e:
                 reason = str(e)
             else:
@@ -426,8 +426,15 @@ class PrefillLane:
                         f"({tiers[0].sms} of {tiers[0].total_sms} SMs with "
                         f"main_reserved_sms {config.main_reserved_sms})"
                     )
-        if reason is not None:
-            logger.warning("Prefill lane disabled: %s", reason)
+        # A partition can fail on one rank only (e.g. out of memory); the lane
+        # groups below are created collectively, so all ranks decide alike.
+        if _any_rank(reason is not None):
+            for tier in tiers:
+                tier.release()
+            logger.warning(
+                "Prefill lane disabled: %s",
+                reason or "it could not start on another rank (see its log)",
+            )
             return None
 
         from vllm.distributed.parallel_state import init_tp_lane_group
@@ -703,3 +710,5 @@ class PrefillLane:
         # The lane thread has exited; its layer bindings (host KV: views of
         # the host pages) go before the main runner closes the store.
         self.scope.state.clear()
+        for tier in self.tiers:
+            tier.release()

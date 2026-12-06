@@ -84,6 +84,19 @@ class SmPartition:
     # Driver handles, kept alive for the lifetime of the stream.
     _handles: tuple[Any, ...] = field(default=(), repr=False)
 
+    def release(self) -> None:
+        """Destroy the green context and its stream once the stream is idle
+        (a plain stream is left to torch). The partition is unusable after."""
+        if not self._handles:
+            return
+        from cuda.bindings import driver as drv
+
+        green, cu_stream = self._handles
+        self._handles = ()
+        self.stream.synchronize()
+        _check(drv.cuStreamDestroy(cu_stream))
+        _check(drv.cuGreenCtxDestroy(green))
+
 
 def _check(result: tuple) -> Any:
     from cuda.bindings import driver as drv
@@ -105,17 +118,21 @@ def driver_version() -> int:
 def full_partition(device: torch.device, main_reserved_sms: int) -> SmPartition:
     """The lane's full tier: every SM but at least ``main_reserved_sms``, or
     (``main_reserved_sms == 0``) a plain non-blocking stream, not confined."""
-    total = torch.cuda.get_device_properties(device).multi_processor_count
+    props = torch.cuda.get_device_properties(device)
+    total = props.multi_processor_count
     if main_reserved_sms == 0:
         return SmPartition(sms=total, total_sms=total, stream=torch.cuda.Stream(device))
-    return create_partition(device, total - main_reserved_sms, round_down=True)
+    sms = sm_granularity(props.major).round_down(total - main_reserved_sms)
+    if sms == 0:
+        raise RuntimeError(
+            f"main_reserved_sms {main_reserved_sms} leaves no lane partition "
+            f"on a {total}-SM GPU"
+        )
+    return create_partition(device, sms)
 
 
-def create_partition(
-    device: torch.device, sms: int, round_down: bool = False
-) -> SmPartition:
-    """Create a lane partition of at least ``sms`` SMs on ``device`` (at most,
-    with ``round_down``).
+def create_partition(device: torch.device, sms: int) -> SmPartition:
+    """Create a lane partition of at least ``sms`` SMs on ``device``.
 
     Raises RuntimeError when the platform does not support it; callers turn
     that into "lane disabled" with the message in the log.
@@ -133,8 +150,7 @@ def create_partition(
     if not ok:
         raise RuntimeError(f"lane SM partition unavailable: {reason}")
     total = props.multi_processor_count
-    granularity = sm_granularity(props.major)
-    want = granularity.round_down(sms) if round_down else granularity.round_up(sms)
+    want = sm_granularity(props.major).round_up(sms)
     if not 0 < want < total:
         raise RuntimeError(
             f"lane SM partition of {sms} SMs out of range (1..{total - 1})"

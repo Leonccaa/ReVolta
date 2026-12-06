@@ -31,7 +31,15 @@ def test_granularity_rounds_up(major, sms, expected):
 
 @pytest.mark.parametrize(
     "major,sms,expected",
-    [(7, 78, 78), (7, 79, 78), (7, 1, 0), (8, 3, 0), (8, 5, 4), (12, 130, 128)],
+    [
+        (7, 78, 78),
+        (7, 79, 78),
+        (7, 1, 0),
+        (7, -2, 0),
+        (8, 3, 0),
+        (8, 5, 4),
+        (12, 130, 128),
+    ],
 )
 def test_granularity_rounds_down(major, sms, expected):
     assert lp.sm_granularity(major).round_down(sms) == expected

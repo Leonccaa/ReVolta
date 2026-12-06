@@ -90,6 +90,7 @@ from vllm.v1.attention.backends.short_conv_attn import (
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.lane.scope import scoped_buffer
 
 from ..common.ple import (
     PLE_SHARD_PREFIX,
@@ -1707,7 +1708,9 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
             num_valid_tokens = num_tokens
 
         positions = self.positions_buffer[:num_tokens]
-        packed = self.padded_buffer[:num_reqs, :max_seq_len]
+        # A prefill lane gets its own copy (vllm.v1.lane.scope).
+        padded = scoped_buffer(self, "padded_buffer", self.padded_buffer)
+        packed = padded[:num_reqs, :max_seq_len]
         packed.fill_(self.eos_token_id)
         request_indices = torch.searchsorted(query_start_loc, positions, right=True) - 1
         request_indices.clamp_(max=num_reqs - 1)
@@ -1888,6 +1891,7 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
         query_start_loc: torch.Tensor,
         ngram_context: torch.Tensor,
         output_buffer: torch.Tensor | None = None,
+        ple_offload_io: tuple | None = None,
     ) -> torch.Tensor:
         input_ids = input_ids.reshape(-1)
         num_tokens = input_ids.shape[0]
@@ -1935,7 +1939,9 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
             # Only cascade merges resident tiers with the worker's rows.
             # Hybrid decode uses the complete local table and submits no
             # remote request, so it must not capture a wait on that result.
-            remote_rows = self.wait_offloaded_output(hidden_states, num_tokens)
+            remote_rows = self.wait_offloaded_output(
+                hidden_states, num_tokens, ple_offload_io
+            )
             return self.ngram_embedding(ngram_ids, remote_rows=remote_rows).flatten(-2)
         return self.ngram_embedding(ngram_ids).flatten(-2)
 
@@ -3138,6 +3144,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         ngram_context: torch.Tensor,
         *,
         hc_sp: bool = False,
+        ple_offload_io: tuple | None = None,
     ) -> torch.Tensor:
         input_ids = input_ids.reshape(-1)
         if not hc_sp and input_ids.shape[0] != hidden_states.shape[0]:
@@ -3151,6 +3158,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             input_ids,
             query_start_loc,
             ngram_context,
+            ple_offload_io=ple_offload_io,
         )
         embeddings = self._dequantize_embeddings(embeddings, hidden_states.dtype)
         if hc_sp:

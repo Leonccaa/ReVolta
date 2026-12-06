@@ -27,6 +27,7 @@ If you only need to use the distributed environment without model/pipeline
 import contextlib
 import gc
 import pickle
+import threading
 import weakref
 from collections import namedtuple
 from collections.abc import Callable
@@ -130,11 +131,26 @@ def _register_group(group: "GroupCoordinator") -> None:
     _groups[group.unique_name] = weakref.ref(group)
 
 
-def all_reduce(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
+# A thread that runs a forward concurrently with the main one (the prefill lane)
+# talks to the other ranks over its own TP communicator (see use_tp_lane).
+# Collectives baked into compiled graphs name the TP group, so the lookup by
+# name is redirected too.
+_tp_lane = threading.local()
+
+
+def _lookup_group(group_name: str) -> "GroupCoordinator":
+    lane = _tp_lane.__dict__.get("groups")
+    if lane is not None and group_name in lane:
+        return lane[group_name]
     assert group_name in _groups, f"Group {group_name} is not found."
     group = _groups[group_name]()
     if group is None:
         raise ValueError(f"Group {group_name} is destroyed.")
+    return group
+
+
+def all_reduce(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
+    group = _lookup_group(group_name)
     return group._all_reduce_out_place(tensor)
 
 
@@ -145,10 +161,7 @@ def all_reduce_fake(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
 def all_reduce_sum2(
     tensor_a: torch.Tensor, tensor_b: torch.Tensor, group_name: str
 ) -> torch.Tensor:
-    assert group_name in _groups, f"Group {group_name} is not found."
-    group = _groups[group_name]()
-    if group is None:
-        raise ValueError(f"Group {group_name} is destroyed.")
+    group = _lookup_group(group_name)
     return group._all_reduce_sum2_out_place(tensor_a, tensor_b)
 
 
@@ -165,10 +178,7 @@ def sm70_tp2_all_reduce_gemma_rms_norm(
     epsilon: float,
     group_name: str,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    assert group_name in _groups, f"Group {group_name} is not found."
-    group = _groups[group_name]()
-    if group is None:
-        raise ValueError(f"Group {group_name} is destroyed.")
+    group = _lookup_group(group_name)
     return group._sm70_tp2_all_reduce_gemma_rms_norm_out_place(
         tensor, residual, weight, epsilon
     )
@@ -192,10 +202,7 @@ def sm70_tp4_reduce_scatter_gemma_rms_norm_all_gather(
     epsilon: float,
     group_name: str,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    assert group_name in _groups, f"Group {group_name} is not found."
-    group = _groups[group_name]()
-    if group is None:
-        raise ValueError(f"Group {group_name} is destroyed.")
+    group = _lookup_group(group_name)
     return group._sm70_tp4_reduce_scatter_gemma_rms_norm_all_gather_out_place(
         tensor, residual, weight, epsilon
     )
@@ -215,10 +222,7 @@ def sm70_tp4_reduce_scatter_gemma_rms_norm_all_gather_fake(
 def sm70_awq_mlp_down_tile_all_reduce(
     tensor: torch.Tensor, group_name: str
 ) -> torch.Tensor:
-    assert group_name in _groups, f"Group {group_name} is not found."
-    group = _groups[group_name]()
-    if group is None:
-        raise ValueError(f"Group {group_name} is destroyed.")
+    group = _lookup_group(group_name)
     return group._sm70_awq_mlp_down_tile_all_reduce_out_place(tensor)
 
 
@@ -237,10 +241,7 @@ def sm70_awq_mlp_down_tile_gemm_reduce(
     q_ld: int,
     group_name: str,
 ) -> torch.Tensor:
-    assert group_name in _groups, f"Group {group_name} is not found."
-    group = _groups[group_name]()
-    if group is None:
-        raise ValueError(f"Group {group_name} is destroyed.")
+    group = _lookup_group(group_name)
     return group._sm70_awq_mlp_down_tile_gemm_reduce_out_place(
         tensor, qweight, scales, group_size, k_ld, q_ld
     )
@@ -266,10 +267,7 @@ def sm70_awq_mlp_down_tile_gemm_reduce_fake(
 def reduce_scatter(
     tensor: torch.Tensor, dim: int, world_size: int, group_name: str
 ) -> torch.Tensor:
-    assert group_name in _groups, f"Group {group_name} is not found."
-    group = _groups[group_name]()
-    if group is None:
-        raise ValueError(f"Group {group_name} is destroyed.")
+    group = _lookup_group(group_name)
     return group._reduce_scatter_out_place(tensor, dim)
 
 
@@ -284,10 +282,7 @@ def reduce_scatter_fake(
 def all_gather(
     tensor: torch.Tensor, dim: int, world_size: int, group_name: str
 ) -> torch.Tensor:
-    assert group_name in _groups, f"Group {group_name} is not found."
-    group = _groups[group_name]()
-    if group is None:
-        raise ValueError(f"Group {group_name} is destroyed.")
+    group = _lookup_group(group_name)
     return group._all_gather_out_place(tensor, dim)
 
 
@@ -1644,7 +1639,68 @@ _TP: GroupCoordinator | None = None
 
 def get_tp_group() -> GroupCoordinator:
     assert _TP is not None, "tensor model parallel group is not initialized"
-    return _TP
+    lane = _tp_lane.__dict__.get("groups")
+    return _TP if lane is None else lane[_TP.unique_name]
+
+
+_TP_LANE: GroupCoordinator | None = None
+
+
+def init_tp_lane_group() -> GroupCoordinator:
+    """Create the lane communicators (TP, and DCP when DCP > 1).
+
+    Collective over the world group. CudaCommunicator enables the custom
+    all-reduce backends only for the group named exactly "tp", so the lane only
+    talks NCCL and shares no buffers with the TP group.
+    """
+    global _TP_LANE
+    if _TP_LANE is None:
+        tp = get_tp_group()
+        world_size = torch.distributed.get_world_size()
+        group_ranks = [
+            list(range(start, start + tp.world_size))
+            for start in range(0, world_size, tp.world_size)
+        ]
+        assert tp.ranks in group_ranks, "TP must be the innermost dimension"
+        _TP_LANE = init_model_parallel_group(
+            group_ranks,
+            get_world_group().local_rank,
+            torch.distributed.get_backend(tp.device_group),
+            group_name="tp_lane",
+        )
+    global _DCP_LANE
+    if _DCP_LANE is None and _DCP is not None and _DCP.world_size > 1:
+        # Same layout as the DCP groups (contiguous blocks of dcp_size). The
+        # name does not start with "dcp:", so CudaCommunicator builds no SM70
+        # DCP2 IPC for it: the lane's DCP collectives only talk NCCL.
+        world_size = torch.distributed.get_world_size()
+        dcp_ranks = [
+            list(range(start, start + _DCP.world_size))
+            for start in range(0, world_size, _DCP.world_size)
+        ]
+        assert _DCP.ranks in dcp_ranks, "DCP groups must be contiguous rank blocks"
+        _DCP_LANE = init_model_parallel_group(
+            dcp_ranks,
+            get_world_group().local_rank,
+            torch.distributed.get_backend(_DCP.device_group),
+            group_name="dcp_lane",
+        )
+    return _TP_LANE
+
+
+@contextmanager
+def use_tp_lane():
+    """Route this thread's TP collectives through the lane communicator."""
+    assert _TP is not None and _TP_LANE is not None
+    groups = {_TP.unique_name: _TP_LANE}
+    if _DCP is not None and _DCP.world_size > 1:
+        assert _DCP_LANE is not None, "init_tp_lane_group() creates the DCP lane"
+        groups[_DCP.unique_name] = _DCP_LANE
+    _tp_lane.groups = groups
+    try:
+        yield
+    finally:
+        del _tp_lane.groups
 
 
 _DCP: GroupCoordinator | None = None
@@ -1652,7 +1708,11 @@ _DCP: GroupCoordinator | None = None
 
 def get_dcp_group() -> GroupCoordinator:
     assert _DCP is not None, "decode context model parallel group is not initialized"
-    return _DCP
+    lane = _tp_lane.__dict__.get("groups")
+    return _DCP if lane is None else lane.get(_DCP.unique_name, _DCP)
+
+
+_DCP_LANE: GroupCoordinator | None = None
 
 
 # kept for backward compatibility
@@ -2284,7 +2344,17 @@ def destroy_model_parallel():
     from vllm.distributed.shutdown import Cleanup
 
     cleanup = Cleanup()
-    names = ("_TP", "_DCP", "_PCP", "_PP", "_DP", "_EP", "_EPLB")
+    names = (
+        "_TP",
+        "_TP_LANE",
+        "_DCP",
+        "_DCP_LANE",
+        "_PCP",
+        "_PP",
+        "_DP",
+        "_EP",
+        "_EPLB",
+    )
     # All GPU work and graphs have retired before this entrypoint. Start
     # independent native aborts together, then retain the established group
     # release order.

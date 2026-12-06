@@ -109,6 +109,34 @@ def _select_interconnect(
         return _InterconnectDecision("nvlink", True, source, nvml)
     if fully_connected and not (scoped and requested == "pex"):
         return _InterconnectDecision("nvlink", True, source, nvml)
+    if (
+        world_size == 2
+        and capability == DeviceCapability(7, 0)
+        and current_platform.is_cuda()
+    ):
+        if (
+            not disable_custom_all_reduce
+            and requested in ("auto", "pex")
+            and (requested == "pex" or envs.VLLM_SM70_PCIE_SWITCH_CUSTOM_AR != "0")
+            and envs.VLLM_SM70_TP4_PUSH_ALLREDUCE
+        ):
+            pex = current_platform.is_pcie_switch_connected(physical_device_ids)
+            nvml += f"; PIX/PXB={pex}"
+            if pex:
+                return _InterconnectDecision(
+                    "tp2_pex_p2p",
+                    True,
+                    f"env:{requested}" if requested != "auto" else "auto",
+                    nvml,
+                    max_bytes=envs.VLLM_SM70_PCIE_SWITCH_CAR_MAX_BYTES,
+                    graph_only=True,
+                )
+        return _InterconnectDecision(
+            "no_p2p",
+            source=source,
+            nvml=nvml,
+            reason="TP2 PCIe push requires an enabled SM70 PIX/PXB pair",
+        )
     if scoped:
         pex = requested == "pex" or _sm70_pcie_switch_tp4_mode(
             world_size, capability, physical_device_ids
@@ -134,6 +162,13 @@ def _select_interconnect(
         and envs.VLLM_SM70_TP8_HIERARCHICAL_CUSTOM_AR
     ):
         return _InterconnectDecision("tp8_hierarchical", False, "upstream", nvml)
+    if world_size == 2 and capability is not None and capability.major == 7:
+        return _InterconnectDecision(
+            "no_p2p",
+            source=source,
+            nvml=nvml,
+            reason="custom AR is not used on two PCIe-only SM70 GPUs",
+        )
     if world_size <= 2:
         return _InterconnectDecision("upstream", False, "upstream", nvml)
     return _InterconnectDecision(

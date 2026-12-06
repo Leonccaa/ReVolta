@@ -1,0 +1,577 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Prefill lane: long prompts prefill on a side thread beside the main path.
+
+``PrefillLaneRunner`` shares the main runner's model, draft model and KV
+cache, keeps its own request state, inputs, metadata builders and block
+tables, runs eager, and reruns none of the load-time preparation of shared
+modules. Start-up: ``PrefillLane.create`` (after the main compile warm-up,
+before memory profiling) reserves the lane buffers and runs one forward
+without attention, so the profile counts both; ``finish_setup`` (after the KV
+cache exists) binds the KV cache, runs one full forward per SM tier and
+freezes the scope.
+
+With host KV the lane runs on the store's ``HostHistoryRunnerView``: the QSA
+layers read it through the scope, each job starts it on the hot slots the
+scheduler lent the job (``LaneJob.host_hot_ids``) and each chunk plans its
+passes and staged writes there, as the main runner does for a step.
+
+Before each chunk the lane picks an SM tier from the main path's load: the
+whole GPU, with chunks up to ``chunk_tokens_full``, while
+the main path is idle; a green-context partition, with chunks up to
+``chunk_tokens``, while it runs requests. The load is the number of requests
+in the main path's latest step; the TP ranks take its maximum before each
+chunk, so all of them run the same chunks on the same tier.
+"""
+
+from __future__ import annotations
+
+import functools
+import time
+from collections.abc import Iterable, Sequence
+from typing import TYPE_CHECKING
+
+import torch
+
+from vllm.config.compilation import CUDAGraphMode
+from vllm.logger import init_logger
+from vllm.model_executor.offloader import get_offloader, set_offloader
+from vllm.utils.mem_utils import format_gib
+from vllm.v1.core.sched.output import (
+    CachedRequestData,
+    NewRequestData,
+    SchedulerOutput,
+)
+from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.lane import lane_unsupported_reason, prefill_lane_chunk_limits
+from vllm.v1.lane.jobs import LaneJob, LaneReport, next_chunk_end, plan_chunks
+from vllm.v1.lane.runtime import LaneRuntime
+from vllm.v1.lane.scope import RunnerScope, lane_reserve, lane_support, scoped_set
+from vllm.v1.worker.gpu.attn_utils import init_attn_backend
+from vllm.v1.worker.gpu.block_table import BlockTables
+from vllm.v1.worker.gpu.cudagraph_utils import ModelCudaGraphManager
+from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+from vllm.v1.worker.gpu.model_states import init_model_state
+from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
+from vllm.v1.worker.gpu.spec_decode.eagle.cudagraph import (
+    DecodeEagleCudaGraphManager,
+    PrefillEagleCudaGraphManager,
+)
+from vllm.v1.worker.gpu.spec_decode.eagle.speculator import EagleSpeculator
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.v1.lane.partition import SmPartition
+
+logger = init_logger(__name__)
+
+__all__ = ["PrefillLane", "PrefillLaneRunner"]
+
+# How long an idle step waits for the lane before returning, so an engine with
+# only lane work does not spin (as in PR #71544).
+IDLE_WAIT_S = 0.005
+
+
+def _any_rank(flag: bool) -> bool:
+    """Whether ``flag`` holds on any rank. Every rank takes the same lane
+    decision, or a lane job would wait on a rank without a lane."""
+    from vllm.distributed.parallel_state import get_world_group
+
+    value = torch.tensor([int(flag)], dtype=torch.int32)
+    torch.distributed.all_reduce(
+        value, op=torch.distributed.ReduceOp.MAX, group=get_world_group().cpu_group
+    )
+    return bool(value.item())
+
+
+class PrefillLaneRunner(GPUModelRunner):
+    """Model runner for the prefill lane; runs only on the lane thread."""
+
+    def __init__(self, main: GPUModelRunner):
+        self.main = main
+        self.state_block_size: int | None = None
+        # GPUModelRunner.__init__ installs a fresh process-wide offloader; the
+        # main runner's stays in place.
+        offloader = get_offloader()
+        super().__init__(main.vllm_config, main.device)
+        set_offloader(offloader)
+        self.load_model()
+
+    @property
+    def main_stream(self) -> torch.cuda.Stream:
+        # Each chunk runs on its tier's stream; sampling and output copies
+        # must follow it (the base class caches the first one).
+        return torch.cuda.current_stream(self.device)
+
+    def load_model(self, *args, **kwargs) -> None:
+        """Adopt the main runner's model as is (nothing is loaded or prepared)."""
+        main = self.main
+        self.model = main.model
+        self.model_memory_usage = 0
+        # The main runner's compiled hc-sp graph is fixed to its peer mode.
+        self._hc_sp_enabled = False
+        if self.speculator is not None:
+            spec, main_spec = self.speculator, main.speculator
+            assert isinstance(spec, (EagleSpeculator, DFlashSpeculator))
+            assert isinstance(main_spec, (EagleSpeculator, DFlashSpeculator))
+            # Shared draft model. load_model would load a second one (and,
+            # for Eagle, rewrite the shared logits processor and static draft
+            # head; for DFlash, allocate the dense draft logits the lane never
+            # samples), so none of it runs. share_mtp_topk_indices stays
+            # False: the lane never flips the shared indexer's skip_topk.
+            spec.model = main_spec.model
+            spec.draft_attn_layer_names = main_spec.draft_attn_layer_names
+        self.model_state = init_model_state(
+            self.vllm_config, self.model, self.encoder_cache, self.device
+        )
+        connector = self.main._ple_offload_connector
+        if connector is not None:
+            # PLE offload: the lane has its own channel (results, ready
+            # flags, request thread), handed to the model as an input.
+            channel = connector.lane_channel(
+                self.input_buffers.input_ids,
+                self.model_state.ple_query_start_loc,
+                getattr(self.model_state, "ngram_context", None),
+            )
+            self._ple_offload_connector = channel
+            self.model_state.ple_offload_io = channel.io
+
+    def init_kv_cache_from_main(self) -> None:
+        """Use the main runner's KV cache with lane-owned metadata."""
+        main = self.main
+        self.kv_cache_config = main.kv_cache_config
+        self.attn_groups, _, self._kernel_block_sizes = init_attn_backend(
+            self.kv_cache_config, self.vllm_config, self.device
+        )
+        self.block_tables = BlockTables(device=self.device, **main.block_table_kwargs)
+        self.cudagraph_manager = ModelCudaGraphManager(
+            self.vllm_config,
+            self.device,
+            CUDAGraphMode.NONE,
+            decode_query_len=self.decode_query_len,
+        )
+        spec = self.speculator
+        if isinstance(spec, DFlashSpeculator):
+            # As the main runner binds a draft-model speculator, without the
+            # query-pass graph manager: the lane only stores context K/V.
+            spec.set_attn(
+                self.model_state,
+                self.kv_cache_config,
+                self.block_tables,
+                self.input_buffers,
+                self.attn_groups,
+            )
+        elif spec is not None:
+            assert isinstance(spec, EagleSpeculator)
+            # EagleSpeculator.init_cudagraph_manager reads the global mode.
+            spec.prefill_cudagraph_manager = PrefillEagleCudaGraphManager(
+                self.vllm_config,
+                self.device,
+                CUDAGraphMode.NONE,
+                self.num_speculative_steps + 1,
+            )
+            spec.decode_cudagraph_manager = DecodeEagleCudaGraphManager(
+                self.vllm_config, self.device, CUDAGraphMode.NONE, decode_query_len=1
+            )
+            spec.set_attn(self.model_state, self.kv_cache_config, self.block_tables)
+        self.kv_caches = main.kv_caches
+        store = main.host_history
+        if store is not None:
+            view = store.lane_view
+            assert view is not None, "finish_setup checks the lane view"
+            # The runner's host-history hooks (write and pass plans) take the
+            # view, which has the store's runner-state interface.
+            self.host_history = view  # type: ignore[assignment]
+            # The layers read the view inside this scope (QSA scoped_get).
+            context = self.compilation_config.static_forward_context
+            for name in view.layer_index:
+                scoped_set(context[name], "host_history", view.layer(name))
+            if view.shape.staged_writethrough:
+                self._host_write_group = main._host_write_group
+                self.block_tables.cpu_mirrors[self._host_write_group] = {}
+        if self.cache_config.mamba_cache_mode == "align":
+            sizes = {
+                g.kv_cache_spec.block_size
+                for g in self.kv_cache_config.kv_cache_groups
+                if isinstance(g.kv_cache_spec, MambaSpec)
+            }
+            self.state_block_size = next(iter(sizes), None)
+
+    def reserve_buffers(self, max_tokens: int) -> None:
+        """Create the model's lane buffers that the profile warm-up does not
+        reach, for chunks of up to ``max_tokens`` (the draft model only
+        prefills its context in the lane: KV-only MTP prefill or DFlash
+        context K/V, neither of which uses attention scratch)."""
+        reserve = lane_reserve(self.model)
+        if reserve is not None:
+            reserve(self.model, max_tokens)
+
+    def warmup(self, num_tokens: int, profile: bool) -> int:
+        """One dummy chunk of ``num_tokens``; returns its transient peak.
+
+        Shaped like a lane job (one request), unlike ``_dummy_run``, which
+        splits the tokens over many requests and runs draft decode steps the
+        lane never runs. ``profile`` skips attention, as the main runner's
+        profile run does before the KV cache exists.
+        """
+        torch.accelerator.reset_peak_memory_stats(self.device)
+        out = SchedulerOutput.make_empty()
+        out.total_num_scheduled_tokens = num_tokens
+        out.num_scheduled_tokens = {"_lane_warmup": num_tokens}
+        self.execute_model(
+            out, dummy_run=True, skip_attn_for_dummy_run=profile, is_profile=profile
+        )
+        state = self.execute_model_state
+        self.execute_model_state = None
+        spec = self.speculator
+        if isinstance(spec, DFlashSpeculator):
+            # The context K/V projection's peak belongs to the lane's, with
+            # and without attention (as the main runner's dummy run).
+            assert state is not None and self.sampler is not None
+            num_reqs = state.input_batch.num_reqs
+            spec.propose(
+                state.input_batch,
+                state.attn_metadata,
+                state.slot_mappings_by_layer,
+                state.hidden_states,
+                state.aux_hidden_states,
+                torch.ones(num_reqs, dtype=torch.int32, device=self.device),
+                torch.zeros(num_reqs, dtype=torch.int32, device=self.device),
+                self.req_states.last_sampled_tokens,
+                self.req_states.next_prefill_tokens,
+                self.sampler.sampling_states.temperature.gpu,
+                self.sampler.sampling_states.seeds.gpu,
+                dummy_run=True,
+                skip_attn_for_dummy_run=profile,
+                is_profile=profile,
+                num_speculative_tokens=0,
+            )
+        elif spec is not None and not profile:
+            assert isinstance(spec, EagleSpeculator) and state is not None
+            spec.run_kv_only_prefill(
+                num_tokens, state.attn_metadata, state.slot_mappings_by_layer, None
+            )
+        del state
+        torch.cuda.current_stream().synchronize()
+        after = torch.accelerator.memory_allocated(self.device)
+        return torch.accelerator.max_memory_allocated(self.device) - after
+
+    def begin_job(self, hot_ids: Sequence[int]) -> None:
+        """Start a job's host-history state on the hot slots lent to it."""
+        if self.host_history is not None:
+            self.host_history.begin_job(hot_ids)  # type: ignore[attr-defined]
+
+    def _set_host_kv_plan(self, scheduler_output, input_batch) -> None:
+        """The chunk's passes over the job's hot slots, planned as the main
+        runner plans a scheduler step's."""
+        view = self.host_history
+        if view is None:
+            return
+        from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
+        from vllm.v1.kv_offload.host.page_table import HostKVStep
+
+        s = view.shape
+        # One prefill request; G_q as the scheduler counts it for a step.
+        rows = int(input_batch.num_scheduled_tokens[0])
+        hi = int(input_batch.num_computed_tokens_np[0]) + rows
+        groups = history_groups(hi, s.dcp_world_size, s.interleave, s.group_tokens)
+        scheduler_output.host_kv = HostKVStep(
+            0,
+            [],
+            [],
+            hot_slots=view.available_slots,  # type: ignore[attr-defined]
+            requests={input_batch.req_ids[0]: (rows, groups, 1)},
+        )
+        super()._set_host_kv_plan(scheduler_output, input_batch)
+
+    def run_chunk(self, new_req: NewRequestData, lo: int, hi: int) -> None:
+        """Prefill prompt tokens [lo, hi) of the job's request; the first
+        chunk (lo at the job's start) adds the request."""
+        req_id = new_req.req_id
+        out = SchedulerOutput.make_empty()
+        if lo == new_req.num_computed_tokens:
+            out.scheduled_new_reqs = [new_req]
+        else:
+            out.scheduled_cached_reqs = CachedRequestData(
+                req_ids=[req_id],
+                resumed_req_ids=set(),
+                new_token_ids=[[]],
+                all_token_ids={},
+                new_block_ids=[None],
+                num_computed_tokens=[lo],
+                num_output_tokens=[0],
+            )
+        out.num_scheduled_tokens = {req_id: hi - lo}
+        out.total_num_scheduled_tokens = hi - lo
+        self.execute_model(out)
+        self.sample_tokens(None)
+
+
+class PrefillLane:
+    """The prefill lane of one worker: its thread, scope and runner."""
+
+    def __init__(
+        self,
+        main: GPUModelRunner,
+        tiers: list[SmPartition],
+        chunk_limits: tuple[int, int],
+    ):
+        from vllm.v1.worker.workspace import WorkspaceManager
+
+        self.main = main
+        # tiers[0] is the whole GPU, then the restricted tiers, largest first.
+        self.tiers = tiers
+        # The lane thread starts on the full-GPU stream; a job's ready event
+        # is recorded for it.
+        self.scope = RunnerScope(name="prefill_lane", stream=tiers[0].stream)
+        # Largest chunk on a restricted tier and on the full-GPU tier.
+        self.chunk_limit, self.full_chunk_limit = chunk_limits
+        # Requests in the main path's latest step. Written by the worker's
+        # main thread at each step head, read by the lane thread.
+        self.main_load = 0
+        # The lane runs eager, so its workspace may grow during the warm-ups,
+        # without the device-wide sync of releasing the old buffer.
+        self.workspace = WorkspaceManager(main.device, release_on_grow=False)
+        self.runtime = LaneRuntime(
+            self.scope, workspace_manager=self.workspace, name="prefill-lane"
+        )
+        self.runner: PrefillLaneRunner = self.runtime.call(PrefillLaneRunner, main)
+        self.runtime.call(self.runner.reserve_buffers, self.full_chunk_limit)
+        # The largest chunk, on the full-GPU stream.
+        self.activation_peak: int = self.runtime.call(
+            self.runner.warmup, self.full_chunk_limit, True
+        )
+        # Measured on V100 with 2048- and 4096-token chunks: the lane needed
+        # 0.02-0.16 GiB more after the KV cache than this peak.
+        peak_mib = -(-self.activation_peak >> 20)
+        self.estimated_need_mib = peak_mib + max(256, peak_mib // 4)
+        reserve = main.vllm_config.prefill_lane_config.post_kv_reserve_mib
+        self.post_kv_reserve: int = (
+            self.estimated_need_mib if reserve is None else reserve
+        )
+        # Held through memory profiling so the KV cache leaves room for what
+        # the lane allocates after it (released in finish_setup).
+        self._post_kv_placeholder: torch.Tensor | None = torch.empty(
+            self.post_kv_reserve << 20, dtype=torch.uint8, device=main.device
+        )
+
+    @classmethod
+    def create(
+        cls, main: GPUModelRunner, vllm_config: VllmConfig
+    ) -> PrefillLane | None:
+        """Start the lane when it is enabled and possible; else log why not.
+
+        Call on every rank at the same point: the lane groups are created
+        collectively. The checks depend only on the configuration, the model
+        and the platform, so all ranks of a deployment decide alike.
+        """
+        config = vllm_config.prefill_lane_config
+        if not config.enabled:
+            return None
+        reason = lane_unsupported_reason(vllm_config)
+        if reason is None:
+            ok, why = lane_support(main.model)
+            reason = None if ok else why
+            logger.info("Prefill lane model support: %s", why)
+        spec = main.speculator
+        if (
+            reason is None
+            and isinstance(spec, EagleSpeculator)
+            and not getattr(spec.model, "supports_last_row_prefill", False)
+        ):
+            reason = "the draft model has no KV-only prefill"
+        if reason is None:
+            from vllm.v1.lane.partition import create_partition, full_partition
+
+            assert config.sm_tiers  # PrefillLaneConfig.resolve
+            try:
+                tiers = [full_partition(main.device)] + [
+                    create_partition(main.device, sms)
+                    for sms in sorted(config.sm_tiers, reverse=True)
+                ]
+            except RuntimeError as e:
+                reason = str(e)
+        if reason is not None:
+            logger.warning("Prefill lane disabled: %s", reason)
+            return None
+
+        from vllm.distributed.parallel_state import init_tp_lane_group
+
+        tp_lane = init_tp_lane_group()
+        logger.info("Prefill lane communicator: %s", tp_lane.unique_name)
+        chunk_limits = prefill_lane_chunk_limits(vllm_config)
+        lane = cls(main, tiers, chunk_limits)
+        logger.info(
+            "Prefill lane started: SM tiers %s of %d, chunks up to %d tokens on "
+            "the full GPU and %d on the others. Counted by memory profiling: "
+            "%s GiB of lane buffers, %s GiB activation peak.",
+            [tier.sms for tier in tiers],
+            tiers[0].total_sms,
+            chunk_limits[1],
+            chunk_limits[0],
+            format_gib(lane.scope.reserved_bytes()),
+            format_gib(lane.activation_peak),
+        )
+        return lane
+
+    def release_reserve(self) -> None:
+        """Give the memory held for after the KV cache back to the allocator."""
+        self._post_kv_placeholder = None
+
+    def finish_setup(self) -> bool:
+        """After the KV cache exists: bind to it, warm up, freeze.
+
+        Returns False, on every rank alike, when host KV has no lane view
+        (static hot pool), when less than ``post_kv_reserve_mib`` or the
+        lane's estimated need, whichever is larger, is free after the KV
+        cache (checked before the warm-up, so no rank runs out of memory
+        inside a collective) or the lane needed more than
+        ``post_kv_reserve_mib``; the lane is then shut down.
+        """
+        device = self.main.device
+        self.release_reserve()
+        store = self.main.host_history
+        if store is not None and store.lane_view is None:
+            # The host KV geometry fell back to the static hot pool, the same
+            # on every rank: the lane borrows hot slots from the shared region.
+            logger.warning(
+                "Prefill lane disabled: host KV runs without the shared hot "
+                "region (static hot pool)."
+            )
+            self.shutdown()
+            return False
+        budget = self.post_kv_reserve << 20
+        # Free on the device plus what the allocator caches (the placeholder).
+        free = torch.accelerator.get_memory_info(device)[0]
+        free += torch.accelerator.memory_reserved(
+            device
+        ) - torch.accelerator.memory_allocated(device)
+        # A smaller explicit reserve does not make the warm-up need less.
+        required_mib = max(self.post_kv_reserve, self.estimated_need_mib)
+        if _any_rank(free < required_mib << 20):
+            logger.warning(
+                "Prefill lane disabled: less than %d MiB (the larger of "
+                "prefill_lane_config.post_kv_reserve_mib and the lane's "
+                "estimated need) is free after the KV cache on at least one "
+                "rank (%s GiB here).",
+                required_mib,
+                format_gib(free),
+            )
+            self.shutdown()
+            return False
+
+        def setup() -> int:
+            before = torch.accelerator.memory_allocated(device)
+            self.runner.init_kv_cache_from_main()
+            peak = self.runner.warmup(self.full_chunk_limit, False)
+            # Each restricted tier's stream once, so what it allocates on
+            # first use (e.g. per-stream library workspaces) is counted here.
+            for tier in self.tiers[1:]:
+                with torch.cuda.stream(tier.stream):
+                    tier.stream.wait_stream(self.scope.stream)
+                    peak = max(peak, self.runner.warmup(self.chunk_limit, False))
+            self.scope.freeze()
+            self.workspace.lock()
+            return torch.accelerator.memory_allocated(device) - before + peak
+
+        need = self.runtime.call(setup)
+        if _any_rank(need > budget):
+            logger.warning(
+                "Prefill lane disabled: it needs %s GiB after the KV cache on this "
+                "rank, more than prefill_lane_config.post_kv_reserve_mib (%d MiB) "
+                "on at least one rank. Raise it to at least %d to use the lane.",
+                format_gib(need),
+                self.post_kv_reserve,
+                -(-need >> 20),
+            )
+            self.shutdown()
+            return False
+        logger.info(
+            "Prefill lane ready: %s GiB used after the KV cache (of %d MiB set "
+            "aside); %s GiB of lane buffers in all (frozen).",
+            format_gib(need),
+            self.post_kv_reserve,
+            format_gib(self.scope.reserved_bytes()),
+        )
+        return True
+
+    def submit(self, jobs: Iterable[LaneJob]) -> None:
+        """Queue the step's jobs; call on the main thread at the step head."""
+        for job in jobs:
+            self.runtime.submit(job.job_id, functools.partial(self._run_job, job))
+
+    def _run_job(self, job: LaneJob) -> None:
+        """Prefill the job chunk by chunk, each on the tier the main path's
+        load gives at its start, then forget the request."""
+        runner = self.runner
+        new_req = job.new_req
+        chunks = plan_chunks(
+            new_req.num_computed_tokens,
+            job.end,
+            limit=self.chunk_limit,
+            state_block_size=runner.state_block_size,
+        )
+        assert chunks is not None, "the scheduler admits only plannable jobs"
+        # On the lane thread's stream, after the job's ready event.
+        runner.begin_job(job.host_hot_ids)
+        used = [[0, 0.0] for _ in self.tiers]
+        i = 0
+        try:
+            while i < len(chunks):
+                # Tier 0 is the whole GPU, then the restricted tiers from the
+                # largest down: n requests on the main path take the n-th.
+                tier = min(self._agreed_main_load(), len(self.tiers) - 1)
+                limit = self.full_chunk_limit if tier == 0 else self.chunk_limit
+                j = next_chunk_end(chunks, i, limit)
+                start = time.perf_counter()
+                # Wait for each chunk, so the next one's tier follows the
+                # current load and the tier streams need no ordering. The
+                # first chunk waits for the lane thread's stream, where the
+                # job's ready event was waited for.
+                stream = self.tiers[tier].stream
+                with torch.cuda.stream(stream):
+                    if i == 0 and stream is not self.scope.stream:
+                        stream.wait_stream(self.scope.stream)
+                    try:
+                        runner.run_chunk(new_req, chunks[i][0], chunks[j - 1][1])
+                    finally:
+                        stream.synchronize()
+                used[tier][0] += 1
+                used[tier][1] += time.perf_counter() - start
+                i = j
+        finally:
+            runner._remove_request(new_req.req_id)
+        logger.info(
+            "Prefill lane job %d: %s.",
+            job.job_id,
+            ", ".join(
+                f"{t.sms} SMs {n} chunks {s:.2f} s"
+                for t, (n, s) in zip(self.tiers, used)
+                if n
+            ),
+        )
+
+    def _agreed_main_load(self) -> int:
+        """The largest main-path load any TP rank has seen, so all ranks pick
+        the same tier and chunk (each rank reads its own at a different
+        time). Inside the lane scope this is the lane's TP group."""
+        from vllm.distributed.parallel_state import get_tp_group
+
+        load = self.main_load
+        group = get_tp_group()
+        if group.world_size == 1:
+            return load
+        value = torch.tensor([load], dtype=torch.int64)
+        torch.distributed.all_reduce(
+            value, op=torch.distributed.ReduceOp.MAX, group=group.cpu_group
+        )
+        return int(value.item())
+
+    def take_report(self, idle: bool) -> LaneReport:
+        return self.runtime.take_report(IDLE_WAIT_S if idle else 0.0)
+
+    def shutdown(self) -> None:
+        self.runtime.shutdown()
+        # The lane thread has exited; its layer bindings (host KV: views of
+        # the host pages) go before the main runner closes the store.
+        self.scope.state.clear()

@@ -18,6 +18,7 @@ from vllm.utils.torch_utils import (
     aux_stream,
     current_stream,
 )
+from vllm.v1.lane.scope import in_lane
 from vllm.v1.worker.ubatching import (
     dbo_current_ubatch_id,
 )
@@ -60,7 +61,11 @@ class SharedExperts:
         # DBO ubatch id to handle this case.  If DBO is not enabled, the
         # index is always 0 and the second output list element is ignored.
         self.enable_dbo = enable_dbo
-        self._output: list[torch.Tensor | None] = [None, None]
+        # A prefill lane runs the same layers concurrently on another thread
+        # (vllm.v1.lane.scope), so it gets its own pair of slots. Lane chunks
+        # are above the aux-stream token threshold, so they never use the aux
+        # stream or its events.
+        self._output: list[torch.Tensor | None] = [None] * 4
         self._layer = layer
         self._moe_config = moe_config
         self._quant_method = quant_method
@@ -164,7 +169,8 @@ class SharedExperts:
 
     @property
     def _output_idx(self) -> int:
-        return dbo_current_ubatch_id() if self.enable_dbo else 0
+        ubatch = dbo_current_ubatch_id() if self.enable_dbo else 0
+        return ubatch + 2 * in_lane()
 
     @property
     def output(self) -> torch.Tensor:

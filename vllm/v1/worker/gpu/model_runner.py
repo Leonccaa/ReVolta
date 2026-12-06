@@ -147,7 +147,10 @@ from vllm.v1.worker.mamba_utils import pad_mamba_block_table_widths
 from vllm.v1.worker.utils import KVBlockZeroer, clear_layer_kv_caches
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryStore
+    from vllm.v1.lane.jobs import LaneJob
 
 from vllm.v1.worker.workspace import lock_workspace
 
@@ -208,6 +211,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     # None from construction: shutdown reads it even when startup failed
     # before the KV cache was initialized.
     host_history: "HostHistoryStore | None" = None
+    # Set by the worker while it runs a prefill lane: queues the step's lane
+    # jobs after the step head below (host KV bindings, roles, zeroing).
+    submit_lane_jobs: "Callable[[list[LaneJob]], None] | None" = None
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         require_reusable_context()
@@ -512,6 +518,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     def _setup_ple_offload(self, ipc_addr: str) -> None:
         """Attach the shared CPU PLE worker to address-stable MRV2 inputs."""
         from vllm.model_executor.layers.ple_offload_layer import PleOffloadLayer
+        from vllm.v1.lane import prefill_lane_chunk_tokens
         from vllm.v1.ple_offload.connector import PleOffloadConnector
 
         if not any(
@@ -538,6 +545,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             query_start_loc_source=query_start_loc_source,
             ngram_context_source=ngram_context_source,
         )
+        if prefill_lane_chunk_tokens(self.vllm_config) > 0:
+            # With a lane, each runner hands its own PLE results to the model
+            # (the lane runner binds its channel the same way).
+            self.model_state.ple_offload_io = self._ple_offload_connector.io
 
     def load_model(self, load_dummy_weights: bool = False, *args, **kwargs) -> None:
         time_before_load = time.perf_counter()
@@ -717,12 +728,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         max_num_blocks_per_group = pad_mamba_block_table_widths(
             self.kv_cache_config, max_num_blocks_per_group
         )
-        self.block_tables = BlockTables(
+        self.block_table_kwargs: dict[str, Any] = dict(
             block_sizes=block_sizes,
             max_num_reqs=self.max_num_reqs,
             max_num_batched_tokens=self.max_num_tokens,
             max_num_blocks_per_group=max_num_blocks_per_group,
-            device=self.device,
             kernel_block_sizes=kernel_block_sizes,
             cp_size=self.dcp_size,
             cp_rank=self.dcp_rank,
@@ -730,6 +740,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             slot_mapping_enabled=slot_mapping_enabled,
             dcp_sharded=dcp_sharded,
         )
+        self.block_tables = BlockTables(device=self.device, **self.block_table_kwargs)
         initialize_mamba_ssu_backend(
             self.vllm_config.mamba_config, self.kv_cache_config
         )
@@ -2052,6 +2063,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
             if scheduler_output.new_block_ids_to_zero:
                 self._zero_block_ids(scheduler_output.new_block_ids_to_zero)
+            if scheduler_output.lane_jobs:
+                assert self.submit_lane_jobs is not None
+                self.submit_lane_jobs(scheduler_output.lane_jobs)
             if scheduler_output.total_num_scheduled_tokens == 0:
                 # No need to run the model.
                 empty_output = self.kv_connector.no_forward(scheduler_output)

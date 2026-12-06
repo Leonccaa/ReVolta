@@ -74,6 +74,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     get_kv_quant_mode,
 )
+from vllm.v1.lane.scope import in_lane, scoped_buffer, scoped_get
 
 from ..common.qsa_cache import (
     QSAForwardMetadata,
@@ -1180,14 +1181,14 @@ def _sm70_qsa_h4_admitted(
 ) -> bool:
     kernel_config = vllm_config.kernel_config
     parallel_config = vllm_config.parallel_config
+    tp_size = parallel_config.tensor_parallel_size
     return (
         kernel_config.sm70_qsa_device_history
         # Qwen4ExpMTP is loaded by the V2 target's speculator. Its own
         # draft architecture does not participate in runner selection.
         and (vllm_config.is_speculative_draft or vllm_config.use_v2_model_runner)
-        and parallel_config.tensor_parallel_size == 4
         and parallel_config.decode_context_parallel_size == 1
-        and geometry == (4, 1, 256)
+        and (tp_size, *geometry) in ((4, 4, 1, 256), (2, 8, 1, 256))
         and vllm_config.model_config.dtype == torch.float16
         and kv_cache_dtype in ("auto", "float16", "int8")
         and current_platform.is_device_capability(70)
@@ -1238,6 +1239,11 @@ def _sm70_qsa_paged_h12_admitted(
         and vllm_config.model_config.dtype == torch.float16
         and current_platform.is_device_capability(70)
     )
+
+
+def _scoped_dcp(buf: torch.Tensor | None, name: str) -> torch.Tensor | None:
+    """The running forward's copy of a shared DCP workspace (None without DCP)."""
+    return None if buf is None else scoped_buffer(buf, name, buf)
 
 
 class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
@@ -1581,7 +1587,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
     ) -> None:
         if topk_indices_buffer is None:
             self.register_buffer(
-                "topk_indices_buffer",
+                "_topk_indices_buffer",
                 torch.empty(
                     max_tokens,
                     self.indexer.output_width,
@@ -1604,7 +1610,62 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 f"dtype={topk_indices_buffer.dtype}, "
                 f"shape={tuple(topk_indices_buffer.shape)}"
             )
-        self.topk_indices_buffer = topk_indices_buffer
+        self._topk_indices_buffer = topk_indices_buffer
+
+    @property
+    def topk_indices_buffer(self) -> torch.Tensor:
+        """Top-k scratch of the running forward.
+
+        The QSA layers of a model share one tensor; a prefill lane gets one
+        copy of it (vllm.v1.lane.scope), keyed by that shared tensor. Read it
+        only from code that runs per call (the opaque QSA op, eager draft
+        paths), never from a traced module body.
+        """
+        buf = self._topk_indices_buffer
+        return scoped_buffer(buf, "qsa_topk_indices", buf)
+
+    @topk_indices_buffer.setter
+    def topk_indices_buffer(self, buf: torch.Tensor) -> None:
+        # Load-time sharing (e.g. the draft model adopts the target's buffer).
+        assert not in_lane(), "the shared top-k buffer is set at load time only"
+        self._topk_indices_buffer = buf
+
+    # DCP2 workspaces, shared by the layers of one model (target and MTP draft
+    # each have a set): per running forward, as for the top-k scratch above.
+    @property
+    def dcp_local_indices_buffer(self) -> torch.Tensor | None:
+        return _scoped_dcp(self._dcp_local_indices_buffer, "qsa_dcp_local_indices")
+
+    @dcp_local_indices_buffer.setter
+    def dcp_local_indices_buffer(self, buf: torch.Tensor | None) -> None:
+        self._dcp_local_indices_buffer = buf
+
+    @property
+    def dcp_partial_output_buffer(self) -> torch.Tensor | None:
+        return _scoped_dcp(self._dcp_partial_output_buffer, "qsa_dcp_partial_output")
+
+    @dcp_partial_output_buffer.setter
+    def dcp_partial_output_buffer(self, buf: torch.Tensor | None) -> None:
+        self._dcp_partial_output_buffer = buf
+
+    @property
+    def dcp_partial_lse_buffer(self) -> torch.Tensor | None:
+        return _scoped_dcp(self._dcp_partial_lse_buffer, "qsa_dcp_partial_lse")
+
+    @dcp_partial_lse_buffer.setter
+    def dcp_partial_lse_buffer(self, buf: torch.Tensor | None) -> None:
+        self._dcp_partial_lse_buffer = buf
+
+    def reserve_lane_buffers(self) -> None:
+        """Create the running lane's copies of this layer's attention scratch
+        (the lane's profile warm-up skips attention). Reading a scoped
+        buffer inside a lane allocates its copy."""
+        _ = (
+            self.topk_indices_buffer,
+            self.dcp_local_indices_buffer,
+            self.dcp_partial_output_buffer,
+            self.dcp_partial_lse_buffer,
+        )
 
     def _warmup_sm70_qsa_folded8(self, vllm_config: VllmConfig) -> bool:
         indexer = self.indexer
@@ -1624,8 +1685,10 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         ):
             return False
 
-        # Eight rows exercise the folded layout. The expansion kernel's key
-        # is independent of row count, so no long model prefill is needed.
+        # Eight rows exercise the folded layout the runtime uses for this TP
+        # size (folded8 at TP4, folded4 at TP2). The expansion kernel's key is
+        # independent of row count, so no long model prefill is needed.
+        folded8 = indexer.prefill_tp_group.world_size == 4
         rows = 8
         out = self.topk_indices_buffer[:rows]
         blocks = out.new_zeros((rows, indexer.token_topk // indexer.compress_ratio))
@@ -1638,7 +1701,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             indexer.compress_ratio,
             indexer.token_topk,
             out,
-            folded8=True,
+            folded8=folded8,
+            folded4=not folded8,
         )
         return True
 
@@ -1699,7 +1763,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 self.sm70_qsa_device_history
                 or (self.sm70_qsa_host_history and self.host_history is not None)
             ) and 0 < width <= QSA_GPU_HISTORY_MAX_WIDTH:
-                qsa_gpu_history_workspace(self._qsa_gpu_history_reserve_rows, width)
+                qsa_gpu_history_workspace(
+                    self._qsa_gpu_history_reserve_rows, width, self.num_heads
+                )
             if 0 < width <= DEVICE_HISTORY_MAX_WIDTH and (
                 self.sm70_qsa_paged_int8_h6
                 or getattr(self, "sm70_qsa_paged_h6_dcp1", False)
@@ -1825,7 +1891,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         main_metadata = cast(FlashAttentionMetadata, metadata[self.layer_name])
         # Long-context mode: main K/V in the host history store, by history
         # block ID (no GPU tensor is bound then).
-        host = getattr(self, "host_history", None)
+        host = scoped_get(self, "host_history")
         if host is None and self.kv_cache.numel() == 0:
             raise RuntimeError("QSA main K/V cache is not bound")
 
@@ -1968,7 +2034,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
     def _write_main_kv(
         self, key: torch.Tensor, value: torch.Tensor, slot_mapping: torch.Tensor
     ) -> None:
-        host = self.host_history
+        host = scoped_get(self, "host_history")
         if host is not None:
             host.write(
                 key,

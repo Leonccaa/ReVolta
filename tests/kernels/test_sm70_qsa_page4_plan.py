@@ -349,3 +349,86 @@ def test_mixed_grouped_and_xqa_tail_is_allocation_invariant(
         )
     assert torch.equal(*outputs)
     assert calls == [("grouped", 184), ("tail", 1)] * 2
+
+
+@pytest.mark.parametrize("kv_dtype", ["auto", "int8"])
+@torch.no_grad()
+def test_tp2_h8_prefill_matches_triton(extension, monkeypatch, kv_dtype):
+    from unittest.mock import patch
+
+    from vllm.forward_context import ForwardContext, override_forward_context
+    from vllm.models.qwen4_exp.nvidia.ops import qsa, qsa_int8
+    from vllm.v1.attention.kv_cache_view import KVCacheView, bind_planar_kv_cache
+    from vllm.v1.attention.kv_codecs import INT8
+
+    monkeypatch.setattr(qsa, "_SM70_QSA_XQA_PAGE4", True)
+    monkeypatch.setattr(qsa, "_SM70_QSA_GROUPED_PAGE4", True)
+    generator = torch.Generator(device="cuda").manual_seed(149)
+    rows, page_size = 65, 16
+    query = torch.randn(
+        rows, 8, 256, device="cuda", dtype=torch.float16, generator=generator
+    )
+    lengths = torch.tensor([2106, 2073], dtype=torch.int32, device="cuda")
+    positions = torch.cat((torch.arange(2073, 2106), torch.arange(2041, 2073))).cuda()
+    requests = torch.tensor([0] * 33 + [1] * 32, dtype=torch.int32, device="cuda")
+    # Select the last 512 complete groups and the current partial group.
+    columns = torch.arange(WIDTH, device="cuda", dtype=torch.int32)
+    starts = ((positions + 1) // 4 - 512).clamp(min=0) * 4
+    tokens = starts[:, None] + columns
+    indices = tokens.masked_fill(tokens > positions[:, None], -1).int()
+    blocks = 2 * 132
+    table = torch.randperm(blocks, device="cuda", generator=generator).int().view(2, -1)
+    scale_kwargs = {}
+    if kv_dtype == "int8":
+        qsa_int8.require_row_scaled_page4_abi()
+        page_bytes = page_size * 520
+        raw = torch.empty(blocks * page_bytes, dtype=torch.int8, device="cuda")
+        carrier = bind_planar_kv_cache(
+            raw,
+            num_blocks=blocks,
+            scheduler_block_size=page_size,
+            kernel_block_size=page_size,
+            num_heads=1,
+            head_size=256,
+            page_size_bytes=page_bytes,
+        )
+        view = KVCacheView.bind(carrier, INT8, 256)
+        key, value = view.key, view.value
+        key.random_(-64, 65, generator=generator)
+        value.random_(-64, 65, generator=generator)
+        scale_kwargs = view.scale_kwargs
+        for scale in scale_kwargs.values():
+            scale.uniform_(1 / 128, 1 / 32, generator=generator)
+        route, binding = qsa_int8, "native_grouped"
+    else:
+        cache = torch.randn(
+            blocks,
+            2,
+            page_size,
+            1,
+            256,
+            device="cuda",
+            dtype=torch.float16,
+            generator=generator,
+        )
+        key, value = cache.unbind(dim=1)
+        route, binding = qsa, "_qsa_sparse_paged_attention_sm70_grouped_page4"
+    args = (query, key, value, indices, table, requests)
+    context = ForwardContext({}, None, {})
+    context.additional_kwargs["qsa_has_prefill"] = True
+    with override_forward_context(context):
+        reference = qsa.qsa_sparse_paged_attention(
+            *args, kv_cache_dtype=kv_dtype, **scale_kwargs
+        )
+        with patch.object(route, binding, wraps=getattr(route, binding)) as grouped:
+            actual = qsa.qsa_sparse_paged_attention(
+                *args,
+                query_positions=positions,
+                sequence_lengths=lengths,
+                kv_cache_dtype=kv_dtype,
+                **scale_kwargs,
+            )
+    grouped.assert_called_once()
+    grouped_rows = 2 * rows if kv_dtype == "int8" else 2 * rows // 8 * 8
+    assert grouped.call_args.args[0].shape == (grouped_rows, 4, 256)
+    torch.testing.assert_close(actual.float(), reference.float(), atol=2e-3, rtol=0)

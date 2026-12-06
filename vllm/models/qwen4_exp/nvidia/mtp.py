@@ -493,7 +493,8 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             envs.VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH
             and not envs.VLLM_BATCH_INVARIANT
             and (self.hc_count, self.hidden_size) == (4, 2048)
-            and vllm_config.parallel_config.tensor_parallel_size == 4
+            # The fused norms are replicated per rank: TP2 and TP4 match.
+            and vllm_config.parallel_config.tensor_parallel_size in (2, 4)
             and model_config.dtype == torch.float16
             and current_platform.is_device_capability(70)
         )
@@ -975,18 +976,29 @@ class Qwen4ExpMTP(nn.Module, SupportsPP, Qwen4ExpMixtureOfExperts):
         inputs_embeds: torch.Tensor | None = None,
         spec_step_idx: int = 0,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | IntermediateTensors:
-        backbone = self.model
         if envs.VLLM_SM70_QWEN38_DUAL_COMPILE and is_sm70_decode_graph_compiling():
             backbone = self._sm70_decode_graph_model
             if backbone is None:
                 raise RuntimeError("SM70 Qwen3.8 MTP decode compiler was not prepared")
-        return backbone(
+            return backbone(
+                input_ids,
+                positions,
+                hidden_states,
+                intermediate_tensors,
+                inputs_embeds,
+                spec_step_idx=spec_step_idx,
+            )
+        # Pass row_indices explicitly: an AOT-compiled backbone does not keep
+        # the default of a keyword-only parameter. The decode-graph wrapper
+        # above has no such parameter.
+        return self.model(
             input_ids,
             positions,
             hidden_states,
             intermediate_tensors,
             inputs_embeds,
             spec_step_idx=spec_step_idx,
+            row_indices=None,
         )
 
     def compute_logits(

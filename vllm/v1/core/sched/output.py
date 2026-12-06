@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import cached_property
 from typing import TYPE_CHECKING
 
@@ -18,6 +18,7 @@ if TYPE_CHECKING:
     from vllm.sampling_params import SamplingParams
     from vllm.v1.core.kv_cache_utils import MambaStateGather
     from vllm.v1.kv_offload.host.page_table import HostKVStep
+    from vllm.v1.lane.jobs import LaneJob
     from vllm.v1.request import Request
     from vllm.v1.spec_decode.ddtree_payload import DDTreeDraftPayload
 else:
@@ -31,6 +32,7 @@ else:
     Request = object
     HostKVStep = object
     MambaStateGather = object
+    LaneJob = object
 
 
 @dataclass
@@ -272,6 +274,9 @@ class SchedulerOutput:
 
     # Whether no scheduled request can use the drafts proposed after this step.
     skip_drafts: bool = False
+
+    # Prefill lane jobs issued in this step, in issue order (vllm.v1.lane).
+    lane_jobs: list[LaneJob] = field(default_factory=list)
 
     @classmethod
     def make_empty(cls) -> "SchedulerOutput":

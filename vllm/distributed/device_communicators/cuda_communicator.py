@@ -86,7 +86,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
             global_ranks,
             global_world_size,
         )
-        if "tp" not in unique_name:
+        # Match the group name exactly (as upstream vLLM does) so other groups
+        # whose names contain "tp", such as the prefill lane's "tp_lane", do
+        # not enable TP-only backends.
+        if unique_name.split(":")[0] != "tp":
             # custom allreduce or torch symm mem can be used only by tp
             use_custom_allreduce = False
             use_top1_custom_ar = False
@@ -123,6 +126,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         # lazy import to avoid documentation build error
         from vllm.distributed.device_communicators.custom_all_reduce import (
             CustomAllreduce,
+            Sm70Tp2PushBank,
         )
         from vllm.distributed.device_communicators.flashinfer_all_reduce import (
             FlashInferAllReduce,
@@ -147,6 +151,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.sm70_hc_prefill_peer: HcPrefillPeerRuntime | None = None
         self.sm70_dcp2 = None
         self.sm70_dcp2_pex = None
+        self.sm70_tp2_push: Sm70Tp2PushBank | None = None
         self.qr_comm: QuickAllReduce | None = None
         self.symm_mem_comm: SymmMemCommunicator | None = None
         self.fi_ar_comm: FlashInferAllReduce | None = None
@@ -189,6 +194,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 long_prefill_fusion_enabled=use_sm70_tp4_long_prefill_fused_norm,
                 disable_custom_all_reduce=not use_custom_allreduce,
             )
+            if banks := self.ca_comm.tp2_peer_banks():
+                self.sm70_tp2_push = Sm70Tp2PushBank(
+                    banks, self.rank_in_group, self.device
+                )
 
             if current_platform.is_rocm():
                 # Initialize a custom quick all-reduce implementation for AMD.
@@ -254,7 +263,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             )
 
         if (
-            "tp" in unique_name
+            unique_name.split(":")[0] == "tp"
             and self.ca_comm is None
             and not use_custom_allreduce
             and self.world_size == 4
@@ -778,7 +787,12 @@ class CudaCommunicator(DeviceCommunicatorBase):
         """
         owners = [
             (name, owner)
-            for name in ("sm70_hc_prefill_peer", "sm70_hc_ll", "sm70_dcp2")
+            for name in (
+                "sm70_hc_prefill_peer",
+                "sm70_hc_ll",
+                "sm70_dcp2",
+                "sm70_tp2_push",
+            )
             if (owner := getattr(self, name, None)) is not None
         ]
         if not owners:

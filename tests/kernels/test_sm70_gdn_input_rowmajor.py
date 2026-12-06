@@ -206,18 +206,18 @@ def test_graph_replay_of_route(weights, monkeypatch, m):
         assert _equal(captured, _native(new_x, wq, wb, rowmajor.PLAN)), seed
 
 
-@pytest.mark.parametrize("m", (4, 8, 16, 32, 64))
-def test_qwen4_graph_replay_against_linear(m):
+@pytest.mark.parametrize("m,tp", [(m, 4) for m in (4, 8, 16, 32, 64)] + [(5, 2)])
+def test_qwen4_graph_replay_against_linear(m, tp):
     rowmajor, _ = _modules()
     rng = torch.Generator(device="cuda").manual_seed(m)
     wq, wb = (
         (torch.randn(n, 2048, device="cuda", generator=rng) * 0.02).half()
-        for n in (3072, 16)
+        for n in (12288 // tp, 64 // tp)
     )
     x = torch.randn(m, 2048, device="cuda", dtype=torch.float16, generator=rng)
     eager = torch.ops.vllm.qwen38_sm70_fp16_gdn_input(x, wq, wb)
     assert _equal(eager, rowmajor.gdn_input_rowmajor(x, wq, wb))
-    assert [o.shape for o in eager] == [(m, n) for n in (2048, 1024, 8, 8)]
+    assert [o.shape for o in eager] == [(m, n // tp) for n in (8192, 4096, 32, 32)]
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):

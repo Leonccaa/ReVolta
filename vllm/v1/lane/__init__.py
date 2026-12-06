@@ -1,0 +1,98 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Execution lanes: a second forward pass running beside the main one.
+
+Everything that must behave differently inside a lane goes through
+``vllm.v1.lane.scope``; see that module for the rules.
+"""
+
+import vllm.envs as envs
+from vllm.v1.lane.jobs import MIN_LANE_CHUNK_TOKENS
+
+
+def lane_unsupported_reason(vllm_config) -> str | None:
+    """Why this configuration cannot run the prefill lane, or None.
+
+    Only conditions the configuration decides. The scheduler, the PLE offload
+    lane channel and the worker all use this; the worker adds the checks that
+    need the loaded model and the device (model declaration, SM partition).
+    """
+    long_context = vllm_config.kernel_config.long_context_kv
+    host_kv = long_context.enabled and long_context.main_kv_placement == "host"
+    if long_context.enabled and not host_kv:
+        return "long_context_kv with GPU main K/V is not supported by the lane"
+    if host_kv and envs.VLLM_SM70_HOST_KV_STATIC_HOT_POOL:
+        # The lane borrows each job's hot slots from the shared hot region.
+        return "the host KV static hot pool is not supported by the lane"
+    transfer = vllm_config.kv_transfer_config
+    # CPU KV offload (and host KV's state and draft transfers) use the
+    # OffloadingConnector. The lane takes only requests without external
+    # hits; the connector fences the job's blocks and stores them once the
+    # request is back on the main path.
+    if transfer is not None and transfer.kv_connector != "OffloadingConnector":
+        return (
+            "KV connectors other than the OffloadingConnector are not "
+            "supported by the lane"
+        )
+    # These pass the shared per-device dequant workspace from traced code, not
+    # through the opaque ops that give the lane its own copy.
+    visible_dense_mm = vllm_config.kernel_config.sm70_fp8.prefill_visible_dense_mm
+    if visible_dense_mm is None:
+        visible_dense_mm = envs.VLLM_SM70_FP8_PREFILL_VISIBLE_DENSE_MM
+    if visible_dense_mm:
+        return "the SM70 FP8 visible dense prefill MM is not supported by the lane"
+    if envs.VLLM_SM70_QWEN4_EXP_ONLINE_QPN8:
+        return "SM70 Qwen4Exp online QPN8 is not supported by the lane"
+    # AWQ g128 exact-dense prefill dequantizes into the per-device workspace
+    # held on the layer and multiplies it in traced code (the GEMM stays in
+    # the graph), so the lane cannot get its own copy. Resolved for AWQ only.
+    awq = vllm_config.kernel_config.sm70_awq
+    if (
+        awq.enabled
+        and awq.prefill_exact_dense
+        and getattr(vllm_config.quant_config, "group_size", None) == 128
+    ):
+        return "SM70 AWQ g128 exact-dense prefill is not supported by the lane"
+    if prefill_lane_chunk_limits(vllm_config)[0] < MIN_LANE_CHUNK_TOKENS:
+        return (
+            f"lane chunks would be under {MIN_LANE_CHUNK_TOKENS} tokens "
+            "(max_num_batched_tokens or prefill_lane_config.chunk_tokens too small)"
+        )
+    spec = vllm_config.speculative_config
+    if spec is None:
+        return None
+    # The lane prefills only the draft's context: MTP writes its K/V without
+    # drafting (KV-only prefill); DFlash projects and stores its context K/V
+    # (propose with no speculative tokens).
+    if spec.method not in ("mtp", "dflash"):
+        return (
+            f"draft method {spec.method!r} is not supported by the lane "
+            "(MTP and DFlash only)"
+        )
+    if spec.method == "mtp" and not envs.VLLM_SM70_MTP_KV_ONLY_PREFILL:
+        return "the lane needs KV-only MTP draft prefill"
+    return None
+
+
+def prefill_lane_chunk_tokens(vllm_config) -> int:
+    """Tokens in the largest prefill-lane chunk (the full-GPU tier's), or 0
+    while the lane cannot run.
+
+    Lane buffers that must exist before memory profiling (e.g. the PLE
+    offload lane channel) are sized from this value.
+    """
+    config = vllm_config.prefill_lane_config
+    if not config.enabled or lane_unsupported_reason(vllm_config) is not None:
+        return 0
+    return prefill_lane_chunk_limits(vllm_config)[1]
+
+
+def prefill_lane_chunk_limits(vllm_config) -> tuple[int, int]:
+    """Largest lane chunk on a restricted tier and on the full-GPU tier.
+
+    Jobs are planned with the restricted one: the full-GPU tier only merges
+    planned chunks, so the scheduler and the worker must both use it."""
+    max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+    config = vllm_config.prefill_lane_config
+    chunk = min(config.chunk_tokens or max_tokens, max_tokens)
+    return chunk, max(min(config.chunk_tokens_full or max_tokens, max_tokens), chunk)

@@ -67,15 +67,15 @@ def test_sync_replay_native_admission(requests, width, heads):
         assert layer.native_gdn_verify_width(ragged, requests, 17) == 0
 
 
-def _make_layer(batch, tokens, slots, conv, ssm, weight, heads=FLASH_NEXT_HEADS):
+def _make_layer(batch, tokens, slots, conv, ssm, weight, heads=FLASH_NEXT_HEADS, tp=4):
     layer = object.__new__(gdn.QwenGatedDeltaNetAttention)
     torch.nn.Module.__init__(layer)
     layer.prefix = "gdn"
-    layer.tp_size = 4
+    layer.tp_size = tp
     layer.num_k_heads, layer.num_v_heads = heads
     layer.head_k_dim = layer.head_v_dim = 128
-    v_heads = heads[1] // 4
-    qkv_width = (2 * heads[0] + heads[1]) // 4 * 128
+    v_heads = heads[1] // tp
+    qkv_width = (2 * heads[0] + heads[1]) // tp * 128
     layer.enable_packed_recurrent_decode = False
     layer.enable_sm70_dflash2_fused_gdn_verify = False
     layer.enable_sm70_fused_sigmoid_mixed_qkv = True
@@ -109,12 +109,13 @@ def check_verify(
     graph=False,
     fuse=True,
     heads=FLASH_NEXT_HEADS,
+    tp=4,
 ):
-    """Run the target's opaque recurrent op and accepted replay on one TP4 shard."""
+    """Run the target's opaque recurrent op and accepted replay on one shard."""
     slots = history - 2
     tokens = batch * q
-    v_heads = heads[1] // 4
-    qkv_width = (2 * heads[0] + heads[1]) // 4 * 128
+    v_heads = heads[1] // tp
+    qkv_width = (2 * heads[0] + heads[1]) // tp * 128
     gen = torch.Generator().manual_seed(17)
 
     def rand(*shape, dtype=torch.float16):
@@ -131,7 +132,7 @@ def check_verify(
     weight = rand(qkv_width, 4)
     a, b = rand(tokens, v_heads), rand(tokens, v_heads)
     layers = [
-        _make_layer(batch, tokens, slots, conv.clone(), ssm.clone(), weight, heads)
+        _make_layer(batch, tokens, slots, conv.clone(), ssm.clone(), weight, heads, tp)
         for _ in range(2)
     ]
     inputs = [raw.clone(), raw.clone()]
@@ -300,14 +301,19 @@ def test_gdn_verify_preprocess(monkeypatch, batch, q, row_stride, history):
     check_verify(batch, q, row_stride, history, torch.device("cpu"))
 
 
-@pytest.mark.parametrize("batch,q,row_stride,history", QWEN4_CASES)
+@pytest.mark.parametrize(
+    "batch,q,row_stride,history,tp",
+    [(*case, 4) for case in QWEN4_CASES] + [(2, 5, 6144, 7, 2)],
+)
 def test_gdn_verify_preprocess_qwen4_geometry(
-    monkeypatch, batch, q, row_stride, history
+    monkeypatch, batch, q, row_stride, history, tp
 ):
     monkeypatch.setattr(
         gdn.current_platform, "is_device_capability", lambda cap: cap == 70
     )
-    check_verify(batch, q, row_stride, history, torch.device("cpu"), heads=QWEN4_HEADS)
+    check_verify(
+        batch, q, row_stride, history, torch.device("cpu"), heads=QWEN4_HEADS, tp=tp
+    )
 
 
 def test_ragged_verify_uses_original_conv(monkeypatch):
@@ -317,23 +323,38 @@ def test_ragged_verify_uses_original_conv(monkeypatch):
     check_verify(2, 8, 4096, 10, torch.device("cpu"), fuse=False)
 
 
-@pytest.mark.parametrize("value_heads,width", [(48, 4), (32, 4), (36, 0)])
-def test_native_gdn_verify_admits_local_head_groups(monkeypatch, value_heads, width):
+@pytest.mark.parametrize(
+    "tp,value_heads,head_dim,mtp,width",
+    [
+        (4, 48, 128, True, 4),
+        (4, 32, 128, True, 4),
+        (4, 36, 128, True, 0),
+        (2, 32, 128, True, 4),
+        (2, 32, 128, False, 4),
+        (2, 32, 64, True, 0),
+        (2, 48, 128, False, 0),
+        (1, 32, 128, False, 0),
+    ],
+)
+def test_native_gdn_verify_admits_local_head_groups(
+    monkeypatch, tp, value_heads, head_dim, mtp, width
+):
     layer = object.__new__(gdn.QwenGatedDeltaNetAttention)
     torch.nn.Module.__init__(layer)
-    layer.tp_size = 4
+    layer.tp_size = tp
     layer.num_k_heads, layer.num_v_heads = 16, value_heads
-    layer.head_k_dim = layer.head_v_dim = 128
-    layer.key_dim, layer.value_dim = 16 * 128, value_heads * 128
-    hv = value_heads // 4
-    state = torch.zeros(2, hv, 128, 128)
+    layer.head_k_dim = layer.head_v_dim = head_dim
+    layer.key_dim, layer.value_dim = 16 * head_dim, value_heads * head_dim
+    h, hv = 16 // tp, value_heads // tp
+    state = torch.zeros(2, hv, head_dim, head_dim)
     layer.kv_cache = (None, state)
     layer.A_log = torch.zeros(hv)
     layer.dt_bias = torch.zeros(hv, dtype=torch.float16)
     config = SimpleNamespace(
         speculative_config=SimpleNamespace(
             num_speculative_state_tokens=lambda: 3,
-            use_qwen4_exp_mtp=lambda: True,
+            use_qwen4_exp_mtp=lambda: mtp,
+            use_dflash=lambda: not mtp,
         ),
         model_config=SimpleNamespace(dtype=torch.float16),
         scheduler_config=SimpleNamespace(max_num_seqs=2),
@@ -346,7 +367,7 @@ def test_native_gdn_verify_admits_local_head_groups(monkeypatch, value_heads, wi
     assert layer.native_gdn_verify_width(metadata, 1, 4) == width
 
     if width:
-        assert layer._replay_qkv.shape == (8, (8 + hv) * 128)
+        assert layer._replay_qkv.shape == (8, (2 * h + hv) * 128)
         assert layer._replay_out.shape == (1, 8, hv, 128)
         calls = []
         monkeypatch.setattr(
@@ -354,7 +375,7 @@ def test_native_gdn_verify_admits_local_head_groups(monkeypatch, value_heads, wi
         )
         cu = torch.tensor([0, 4], dtype=torch.int32)
         layer.replay_spec_states(layer._replay_table[:1], cu, 4, native_width=width)
-        assert calls == [(4, hv)]
+        assert calls == [(h, hv)]
 
 
 @pytest.mark.parametrize(
@@ -408,17 +429,19 @@ def test_replay_record_kernel_matches_copies(reqs, width, proj_width, qkv_width,
     assert (table[:, :slots] == PAD_SLOT_ID).all() and table[reqs, slots] == PAD_SLOT_ID
 
 
-@pytest.mark.parametrize("value_heads", [32, 48])
-@pytest.mark.parametrize("activation", ["silu", "sigmoid"])
-def test_native_verify_fuses_gated_norm(monkeypatch, value_heads, activation):
-    """Qwen4 (4K/8V) and Flash-Next (4K/12V) take the fused-norm verifier."""
+@pytest.mark.parametrize(
+    "tp,value_heads,activation",
+    [(4, hv, act) for hv in (32, 48) for act in ("silu", "sigmoid")]
+    + [(2, 32, "sigmoid")],
+)
+def test_native_verify_fuses_gated_norm(monkeypatch, tp, value_heads, activation):
     layer = object.__new__(gdn.QwenGatedDeltaNetAttention)
     torch.nn.Module.__init__(layer)
-    layer.tp_size = 4
+    layer.tp_size = tp
     layer.num_k_heads, layer.num_v_heads = 16, value_heads
     layer.head_k_dim = layer.head_v_dim = 128
     layer.key_dim, layer.value_dim = 16 * 128, value_heads * 128
-    hv = value_heads // 4
+    h, hv = 16 // tp, value_heads // tp
     layer.kv_cache = (None, torch.zeros(2, hv, 128, 128))
     layer.A_log = torch.zeros(hv)
     layer.dt_bias = torch.zeros(hv, dtype=torch.float16)
@@ -458,7 +481,7 @@ def test_native_verify_fuses_gated_norm(monkeypatch, value_heads, activation):
     sel = layer._replay_selectors[:2]
     layer._launch_native_gdn_verify(out, layer.kv_cache[1], table, cu, sel, 4, z)
     (args,) = calls
-    assert args[10:12] == (4, hv) and args[17] == 4
+    assert args[10:12] == (h, hv) and args[17] == 4
     assert torch.equal(args[21], z[:8]) and args[22] is layer.norm.weight
     assert args[23] == (-1e-6 if activation == "sigmoid" else 1e-6)
     calls.clear()
@@ -467,23 +490,25 @@ def test_native_verify_fuses_gated_norm(monkeypatch, value_heads, activation):
 
 
 @pytest.mark.parametrize(
-    ("hidden_size", "heads", "async_scheduling", "is_mtp", "enabled"),
+    ("hidden_size", "heads", "tp", "async_scheduling", "is_mtp", "enabled"),
     [
-        (2048, QWEN4_HEADS, True, True, True),
-        (2048, QWEN4_HEADS, True, True, False),
-        (2048, QWEN4_HEADS, False, True, True),
-        (2048, QWEN4_HEADS, True, False, True),
-        (2560, FLASH_NEXT_HEADS, True, True, True),
+        (2048, QWEN4_HEADS, 4, True, True, True),
+        (2048, QWEN4_HEADS, 4, True, True, False),
+        (2048, QWEN4_HEADS, 4, False, True, True),
+        (2048, QWEN4_HEADS, 4, True, False, True),
+        (2560, FLASH_NEXT_HEADS, 4, True, True, True),
+        (2048, QWEN4_HEADS, 2, True, True, True),
+        (2048, QWEN4_HEADS, 1, True, True, True),
     ],
 )
 def test_direct_native_verify_norm_policy(
-    monkeypatch, hidden_size, heads, async_scheduling, is_mtp, enabled
+    monkeypatch, hidden_size, heads, tp, async_scheduling, is_mtp, enabled
 ):
     layer = object.__new__(gdn.QwenGatedDeltaNetAttention)
     torch.nn.Module.__init__(layer)
     layer.hidden_size = hidden_size
     layer.num_k_heads, layer.num_v_heads = heads
-    layer.tp_size = 4
+    layer.tp_size = tp
     layer.head_k_dim = layer.head_v_dim = 128
     layer.norm = SimpleNamespace(
         weight=torch.ones(128, dtype=torch.float16),
@@ -502,7 +527,7 @@ def test_direct_native_verify_norm_policy(
     )
     monkeypatch.setenv("VLLM_SM70_MTP_GDN_NATIVE_VERIFY", str(int(enabled)))
     layer._init_sm70_direct_verify_norm(config)
-    expected = enabled and is_mtp and heads == QWEN4_HEADS
+    expected = enabled and is_mtp and heads == QWEN4_HEADS and tp in (2, 4)
     assert layer._sm70_direct_verify_norm is expected
     assert layer._sm70_fused_verify_norm is expected
 

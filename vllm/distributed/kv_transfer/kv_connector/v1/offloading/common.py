@@ -11,7 +11,8 @@ from vllm.v1.kv_offload.host.page_table import SealTicket
 from vllm.v1.kv_offload.worker.worker import TransferSpec
 
 ReqId = str
-ReplicaWriteHashes = dict[tuple[int, int], dict[tuple[str, int, int], list[int]]]
+ReplicaRowHashes = dict[tuple[str, int, int], list[int]]
+ReplicaWriteHashes = dict[tuple[int, int], ReplicaRowHashes]
 
 
 @dataclass
@@ -67,6 +68,7 @@ class OffloadingWorkerMetadata(KVConnectorWorkerMetadata):
     job_bytes: dict[tuple[int, int, int, str], int] = field(default_factory=dict)
     # (Step, rank) -> (layer, page, row) -> encoded hashes in write order.
     replica_write_hashes: ReplicaWriteHashes | None = None
+    replica_write_dropped: int = 0
 
     def mark_completed(self, job_id: int) -> None:
         """Record a transfer job completion from this worker."""
@@ -136,4 +138,6 @@ class OffloadingWorkerMetadata(KVConnectorWorkerMetadata):
             hot_metrics=self.hot_metrics | other.hot_metrics,
             receive_results=receives,
             replica_write_hashes=hashes,
+            replica_write_dropped=self.replica_write_dropped
+            + other.replica_write_dropped,
         )

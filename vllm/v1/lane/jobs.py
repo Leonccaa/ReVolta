@@ -14,8 +14,17 @@ from its prefix-cache hit and relies on nothing the lane wrote.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from vllm.v1.core.sched.output import NewRequestData
+
+if TYPE_CHECKING:
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+        ReplicaRowHashes,
+    )
+
+    # (Chunk start, rank) -> (hashes in write order, dropped rows).
+    LaneWriteHashes = dict[tuple[int, int], tuple[ReplicaRowHashes, int]]
 
 # Above the shared-experts aux-stream threshold (256 rows), the small-row
 # NVFP4 raw-scale paths (<= 64 rows) and the decode attention kernels.
@@ -98,6 +107,7 @@ class LaneReport:
 
     finished: set[int] = field(default_factory=set)
     failed: set[int] = field(default_factory=set)
+    replica_write_hashes: dict[int, LaneWriteHashes] | None = None  # by job ID
 
     def __bool__(self) -> bool:
         return bool(self.finished or self.failed)

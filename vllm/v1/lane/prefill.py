@@ -61,6 +61,7 @@ from vllm.v1.worker.gpu.spec_decode.eagle.speculator import EagleSpeculator
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.v1.lane.jobs import LaneWriteHashes
     from vllm.v1.lane.partition import SmPartition
 
 logger = init_logger(__name__)
@@ -136,7 +137,7 @@ class PrefillLaneRunner(GPUModelRunner):
             self._ple_offload_connector = channel
             self.model_state.ple_offload_io = channel.io
 
-    def init_kv_cache_from_main(self) -> None:
+    def init_kv_cache_from_main(self, full_chunk_limit: int) -> None:
         """Use the main runner's KV cache with lane-owned metadata."""
         main = self.main
         self.kv_cache_config = main.kv_cache_config
@@ -179,6 +180,8 @@ class PrefillLaneRunner(GPUModelRunner):
         if store is not None:
             view = store.lane_view
             assert view is not None, "finish_setup checks the lane view"
+            if store.replica_debug is not None:
+                view.init_replica_debug(full_chunk_limit)
             # The runner's host-history hooks (write and pass plans) take the
             # view, which has the store's runner-state interface.
             self.host_history = view  # type: ignore[assignment]
@@ -462,7 +465,7 @@ class PrefillLane:
 
         def setup() -> int:
             before = torch.accelerator.memory_allocated(device)
-            self.runner.init_kv_cache_from_main()
+            self.runner.init_kv_cache_from_main(self.full_chunk_limit)
             peak = self.runner.warmup(self.full_chunk_limit, False)
             # Each restricted tier's stream once, so what it allocates on
             # first use (e.g. per-stream library workspaces) is counted here.
@@ -497,14 +500,26 @@ class PrefillLane:
 
     def submit(self, jobs: Iterable[LaneJob]) -> None:
         """Queue the step's jobs; call on the main thread at the step head."""
+        store = self.runner.host_history
+        compare_replicas = store is not None and store.replica_debug is not None
         for job in jobs:
-            self.runtime.submit(job.job_id, functools.partial(self._run_job, job))
+            hashes: LaneWriteHashes | None = {} if compare_replicas else None
+            self.runtime.submit(
+                job.job_id, functools.partial(self._run_job, job, hashes), hashes
+            )
 
-    def _run_job(self, job: LaneJob) -> None:
+    def _run_job(self, job: LaneJob, hashes: LaneWriteHashes | None = None) -> None:
         """Prefill the job chunk by chunk, each on the tier the main path's
         load gives at its start, then forget the request."""
         runner = self.runner
         new_req = job.new_req
+        debug = None
+        if hashes is not None:
+            from vllm.distributed import get_world_group
+
+            rank = get_world_group().rank_in_group
+            assert runner.host_history is not None
+            debug = runner.host_history.replica_debug
         chunks = plan_chunks(
             new_req.num_computed_tokens,
             job.end,
@@ -532,10 +547,17 @@ class PrefillLane:
                 with torch.cuda.stream(stream):
                     if i == 0 and stream is not self.scope.stream:
                         stream.wait_stream(self.scope.stream)
+                    lo = chunks[i][0]
+                    if debug is not None:
+                        debug.begin_step()
                     try:
-                        runner.run_chunk(new_req, chunks[i][0], chunks[j - 1][1])
+                        runner.run_chunk(new_req, lo, chunks[j - 1][1])
                     finally:
                         stream.synchronize()
+                        if debug is not None:
+                            assert hashes is not None
+                            rows = debug.finish_step()
+                            hashes[lo, rank] = rows, debug.dropped
                 used[tier][0] += 1
                 used[tier][1] += time.perf_counter() - start
                 i = j

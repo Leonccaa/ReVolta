@@ -500,6 +500,7 @@ class Scheduler(SchedulerInterface):
                 host_geometry=ledger.plan.geometry if ledger is not None else None,
                 host_spare=self._lane_hot_spare,
             )
+            self.lane.store_metrics = self.store_metrics
         # Sparse admission only retains replay/shared-prefix and periodic
         # boundaries. Materializing discarded states must not split the whole
         # model's prefill into one-state-block forwards. Mixed alignments still

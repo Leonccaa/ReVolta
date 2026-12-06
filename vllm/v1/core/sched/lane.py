@@ -41,6 +41,8 @@ if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.core.long_context_kv import LongContextGeometry
     from vllm.v1.kv_cache_interface import KVCacheGroupSpec
+    from vllm.v1.lane.jobs import LaneWriteHashes
+    from vllm.v1.metrics.store import StoreMetrics
     from vllm.v1.outputs import ModelRunnerOutput
     from vllm.v1.request import Request
 
@@ -138,6 +140,7 @@ class PrefillLaneScheduler:
         self.jobs: dict[int, _LaneJobState] = {}
         self.job_of_request: dict[str, int] = {}
         self.stats = LaneStats()
+        self.store_metrics: StoreMetrics | None = None
         self._next_job_id = 0
         self._pending: list[LaneJob] = []
         self._last_step_at: float | None = None
@@ -280,6 +283,10 @@ class PrefillLaneScheduler:
             state = self.jobs[job_id]
             state.failed = job_id in report.failed
             state.settled_at = now
+            if report.replica_write_hashes is not None:
+                hashes = report.replica_write_hashes.pop(job_id, None)
+                if hashes is not None:
+                    self._settle_replica_writes(state, hashes)
             if self.host_pool is not None:
                 # Every rank's lane is done with the job's hot slots.
                 self.host_pool.return_lane(job_id)
@@ -288,6 +295,32 @@ class PrefillLaneScheduler:
                 del self.jobs[job_id]
                 to_free.append(state.request)
         return to_free
+
+    def _settle_replica_writes(
+        self, state: _LaneJobState, hashes: LaneWriteHashes
+    ) -> None:
+        metrics = self.store_metrics
+        if metrics is not None:
+            metrics.counters["host_kv_replica_dropped"] += sum(
+                dropped for _, dropped in hashes.values()
+            )
+        if state.failed or state.aborted:
+            if metrics is not None:
+                metrics.counters["host_kv_replica_unpaired"] += sum(
+                    len(writes)
+                    for rows, _ in hashes.values()
+                    for writes in rows.values()
+                )
+            return
+        from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+            _log_replica_write_differences,
+        )
+
+        _log_replica_write_differences(
+            {key: rows for key, (rows, _) in hashes.items()},
+            metrics,
+            job_id=state.job.job_id,
+        )
 
     def promote(self, request: Request, kv_cache_manager: KVCacheManager) -> bool:
         """Return a request whose job every rank has reported to the main
@@ -373,6 +406,9 @@ class LaneReportAggregator:
         self._remaining: dict[int, int] = {}
         self._failed: set[int] = set()
         self._ready = LaneReport()
+        # At most the scheduler's in-flight jobs, moved into _ready upon
+        # the last rank's report and consumed at scheduler settlement.
+        self._hashes: dict[int, LaneWriteHashes] | None = None
 
     def aggregate(
         self, outputs: list[ModelRunnerOutput | None], output_rank: int = 0
@@ -381,6 +417,11 @@ class LaneReportAggregator:
             report = output.lane_report if output is not None else None
             if not report:
                 continue
+            if report.replica_write_hashes is not None:
+                if self._hashes is None:
+                    self._hashes = {}
+                for job_id, hashes in report.replica_write_hashes.items():
+                    self._hashes.setdefault(job_id, {}).update(hashes)
             for job_id in report.finished:
                 self._count(job_id, failed=False)
             for job_id in report.failed:
@@ -401,6 +442,12 @@ class LaneReportAggregator:
             self._remaining[job_id] = remaining
             return
         self._remaining.pop(job_id, None)
+        if self._hashes is not None:
+            hashes = self._hashes.pop(job_id, None)
+            if hashes is not None:
+                if self._ready.replica_write_hashes is None:
+                    self._ready.replica_write_hashes = {}
+                self._ready.replica_write_hashes[job_id] = hashes
         if job_id in self._failed:
             self._failed.discard(job_id)
             self._ready.failed.add(job_id)

@@ -39,7 +39,7 @@ import math
 import os
 import weakref
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -1127,8 +1127,7 @@ class HostHistoryRunnerView(_RunnerState):
         self.host, self.host_device, self.hot = store.host, store.host_device, store.hot
         self.page_of, self.page_of_cpu = store.page_of, store.page_of_cpu
         self.ready = store.ready
-        # Lane writes are hashed with the main writes (None when off).
-        self.replica_debug = store.replica_debug
+        self.replica_debug: ReplicaWriteDebug | None = None
         self.hot_block_table = store.hot_block_table
         self.staging_slots = store.staging_slots
         if self.shape.staged_writethrough:
@@ -1141,6 +1140,19 @@ class HostHistoryRunnerView(_RunnerState):
             HostHistoryLayer(self, layer.index, layer.name, layer.host_slot)
             for layer in store.layers
         ]
+
+    def init_replica_debug(self, full_chunk_limit: int) -> None:
+        from .replica_debug import ReplicaWriteDebug
+
+        # The largest lane chunk is one prefill of full_chunk_limit rows per
+        # layer, including MTP's KV-only prefill. No recursive draft passes
+        # run in the lane, so draft_rows is zero.
+        self.replica_debug = ReplicaWriteDebug(
+            replace(self.shape, max_write_rows=full_chunk_limit),
+            tuple(self.layer_index),
+            self.device,
+            draft_steps=0,
+        )
 
     def begin_job(self, hot_ids: Sequence[int]) -> None:
         """Start a lane job whose hot slots are those of ``hot_ids``, the IDs

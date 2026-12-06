@@ -80,8 +80,8 @@ def _hash_encoded_rows(
                 vw = _mix(vt | vs.to(tl.uint32, bitcast=True).to(tl.uint64))
                 digest ^= tl.xor_sum(tl.where(x < H, kw ^ vw, 0), 0)
             entry = tl.atomic_add(Count, 1, sem="relaxed").to(tl.int64)
-            # Prefill-lane writes share these records with the main step and
-            # can exceed one step's rows; drop the rows past the capacity.
+            # Each window fits its own buffer. Count any excess without
+            # writing beyond the records.
             if entry < Capacity:
                 tl.store(Records + entry * 3, page)
                 tl.store(Records + entry * 3 + 1, slot % PAGE_TOKENS)
@@ -100,6 +100,7 @@ class ReplicaWriteDebug:
     ) -> None:
         self.shape = shape
         self.names = tuple(layer_names)
+        self.dropped = 0
         self.active = torch.zeros((), dtype=torch.int32, device=device)
         self.counts = torch.zeros(len(self.names), dtype=torch.int32, device=device)
         # Each layer writes at most one prefill/verification batch. Each
@@ -148,9 +149,12 @@ class ReplicaWriteDebug:
     def finish_step(self) -> dict[tuple[str, int, int], list[int]]:
         self.active.zero_()
         counts = self.counts.tolist()
+        self.dropped = 0
         hashes: dict[tuple[str, int, int], list[int]] = defaultdict(list)
         for name, records, count in zip(self.names, self.records, counts):
             if count:
-                for page, row, digest in records[:count].tolist():
+                retained = min(count, len(records))
+                self.dropped += count - retained
+                for page, row, digest in records[:retained].tolist():
                     hashes[name, page, row].append(digest)
         return dict(hashes)

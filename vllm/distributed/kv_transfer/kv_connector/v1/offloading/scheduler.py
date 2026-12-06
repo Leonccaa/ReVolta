@@ -66,19 +66,41 @@ from vllm.v1.request import Request
 logger = init_logger(__name__)
 
 
-def _log_replica_write_differences(reports: ReplicaWriteHashes) -> None:
+def _log_replica_write_differences(
+    reports: ReplicaWriteHashes,
+    metrics: "StoreMetrics | None" = None,
+    *,
+    job_id: int | None = None,
+) -> None:
     from vllm.models.qwen4_exp.common.qsa_cache import is_mtp_draft_prefix
 
-    for (step, rank), first in reports.items():
+    matched = mismatched = unpaired = 0
+    for (window, rank), first in reports.items():
         # TP is the innermost worker dimension and R=2 pairs adjacent ranks.
-        if rank % 2 or (step, rank + 1) not in reports:
+        peer = rank ^ 1
+        second = reports.get((window, peer))
+        if second is None:
+            if metrics is not None:
+                unpaired += sum(map(len, first.values()))
             continue
-        second = reports[step, rank + 1]
+        if rank % 2:
+            continue
         mismatches: dict[tuple[str, int], int] = {}
         for row_key in first.keys() | second.keys():
-            if first.get(row_key) != second.get(row_key):
+            first_writes = first.get(row_key, ())
+            second_writes = second.get(row_key, ())
+            if first_writes != second_writes:
                 layer, page, _ = row_key
                 mismatches[layer, page] = mismatches.get((layer, page), 0) + 1
+                if metrics is not None:
+                    differences = sum(
+                        x != y for x, y in zip(first_writes, second_writes)
+                    )
+                    mismatched += differences
+                    matched += min(len(first_writes), len(second_writes)) - differences
+                    unpaired += abs(len(first_writes) - len(second_writes))
+            else:
+                matched += len(first_writes)
         for (layer, page), rows in sorted(mismatches.items()):
             if is_mtp_draft_prefix(layer):
                 log = logger.info
@@ -87,15 +109,19 @@ def _log_replica_write_differences(reports: ReplicaWriteHashes) -> None:
                 log = logger.warning
                 message = "Host KV replica write mismatch"
             log(
-                "%s: step=%d ranks=%d/%d page=%d layer=%s rows=%d",
+                "%s: %s ranks=%d/%d page=%d layer=%s rows=%d",
                 message,
-                step,
+                f"step={window}" if job_id is None else f"job={job_id} lo={window}",
                 rank,
-                rank + 1,
+                peer,
                 page,
                 layer,
                 rows,
             )
+    if metrics is not None:
+        metrics.counters["host_kv_replica_matched"] += matched
+        metrics.counters["host_kv_replica_mismatched"] += mismatched
+        metrics.counters["host_kv_replica_unpaired"] += unpaired
 
 
 # Unified pools retain their existing integer identity. Split pools must carry
@@ -106,7 +132,7 @@ if TYPE_CHECKING:
     from vllm.v1.kv_offload.cpu.dependency import CPUBlockDependencyIndex
     from vllm.v1.kv_offload.host.hit import HostKVHitManager
     from vllm.v1.kv_offload.unified.manager import UnifiedStoreManager
-    from vllm.v1.metrics.store import PrefixAttempt
+    from vllm.v1.metrics.store import PrefixAttempt, StoreMetrics
 
 
 @dataclass(slots=True)
@@ -3048,7 +3074,12 @@ class OffloadingConnectorScheduler:
             assert meta is None
             meta = OffloadingWorkerMetadata()
         if meta.replica_write_hashes is not None:
-            _log_replica_write_differences(meta.replica_write_hashes)
+            metrics = getattr(self, "store_metrics", None)
+            _log_replica_write_differences(meta.replica_write_hashes, metrics)
+            if metrics is not None:
+                metrics.counters["host_kv_replica_dropped"] += (
+                    meta.replica_write_dropped
+                )
         completed_receive_reqs = set()
         completed_jobs = dict(meta.completed_jobs)
         receive_candidates = self._receive_waiting.copy()

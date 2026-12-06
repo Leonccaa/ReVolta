@@ -416,8 +416,7 @@ class LongContextCapacityPlan:
 
     @property
     def host_page_blocks(self) -> int:
-        """Usable history IDs the host pool backs with a page (host
-        placement: every ID, the null block included, owns one page)."""
+        """Planned MAIN page budget, excluding the null page."""
         return max(self.host_history_blocks - 1, 0)
 
     @property
@@ -981,8 +980,6 @@ def _shared_region_plan(
         value_shadow=value_arbitration,
     )
     blocks = plan.gpu_history_budget_blocks
-    if geo.host_kv_replicas == 2:
-        blocks = min(blocks, plan.host_page_blocks)
     return replace(plan, gpu_history_blocks=blocks, hot_pool_groups=blocks * k)
 
 

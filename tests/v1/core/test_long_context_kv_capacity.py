@@ -16,6 +16,7 @@ from vllm.models.qwen4_exp.nvidia.host_kv.history import (
     HostHistoryShape,
     HostHistoryStore,
 )
+from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     generate_scheduler_kv_cache_config,
     get_kv_cache_configs,
@@ -33,7 +34,9 @@ from vllm.v1.core.long_context_kv import (
 )
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVQuantMode, MLAAttentionSpec
 from vllm.v1.kv_offload.cpu.gpu_worker import compute_sub_block_ptrs
+from vllm.v1.kv_offload.host.page_table import PageKind
 from vllm.v1.kv_offload.host.region import host_region_layout
+from vllm.v1.kv_offload.unified.ledger import HostReservationLedger
 
 from .long_context_kv_utils import (
     INDEX_BLOCK_BYTES,
@@ -46,6 +49,7 @@ from .long_context_kv_utils import (
     production_config,
     production_specs,
 )
+from .test_long_context_admission import make_requests
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
 
@@ -327,8 +331,9 @@ def test_host_replica_legacy_token_budget(host_replica_budget_case):
     assert totals[1] <= totals[0]
 
 
-def test_host_replica_shared_history_fits_main_pages(host_replica_budget_case):
+def test_host_replica_shared_history_uses_gpu_budget(host_replica_budget_case):
     config, specs, pool_gib, _ = host_replica_budget_case
+    (baseline,) = get_kv_cache_configs(config, [specs], [DCP1_GPU_BUDGET])
     config.kernel_config.long_context_kv = replace(
         config.kernel_config.long_context_kv, host_kv_dedup_replicas=True
     )
@@ -337,8 +342,57 @@ def test_host_replica_shared_history_fits_main_pages(host_replica_budget_case):
     row_bytes = plan.geometry.host_bytes_per_block
     assert plan.host_pool_bytes == (pool_gib * GiB // row_bytes) * row_bytes
     assert plan.hot_slots_per_block > 0
-    assert plan.gpu_history_blocks <= plan.host_page_blocks
+    assert plan.gpu_history_blocks == baseline.long_context_plan.gpu_history_blocks
+    assert plan.gpu_history_blocks > plan.host_page_blocks
     assert plan.hot_pool_groups == plan.gpu_history_blocks * plan.hot_slots_per_block
+    description = plan.describe()
+    assert f"MAIN {plan.host_page_blocks:,} pages" in description
+    assert f"history {plan.gpu_history_blocks}+1 blocks" in description
+    assert f"hot pool {plan.hot_pool_groups} groups/layer" in description
+
+
+def test_host_replica_admission_blocks_when_main_pages_run_out():
+    settings = LongContextKVConfig(
+        enabled=True, host_kv_dedup_replicas=True, host_pool_tokens=4 * SPAN
+    )
+    config = production_config(
+        long_context=settings, max_model_len=SPAN, max_num_seqs=4
+    )
+    config.model_config.original_max_model_len = SPAN
+    config.model_config.get_total_num_kv_heads = lambda: 2
+    config.parallel_config.decode_context_parallel_size = 1
+    specs = {
+        name: replace(spec, block_size=SPAN)
+        if type(spec) is FullAttentionSpec
+        else spec
+        for name, spec in production_specs(drafter=False, speculative_blocks=0).items()
+    }
+    (cfg,) = get_kv_cache_configs(config, [specs], [GPU_BUDGET])
+    manager = KVCacheManager(
+        generate_scheduler_kv_cache_config([cfg]),
+        max_model_len=SPAN,
+        hash_block_size=16,
+        enable_caching=False,
+    )
+    ledger = manager.admission_ledger
+    pool = manager.block_pool
+    table = pool.host_pages
+    frames = HostReservationLedger(table, pool._reclaim_cached_page)
+    rows = ledger.plan.host_component_pages
+    assert table.half_rows and rows > 0
+    assert frames.reserve_frames(rows, "build", kinds=[PageKind.STATE] * rows)
+    assert table.num_free() == ledger.plan.host_page_blocks == 3
+
+    *admitted, waiting = make_requests(4, 1, 1)
+    for request in admitted:
+        assert manager.allocate_slots(request, 1) is not None
+
+    assert pool.get_num_free_blocks() > 0
+    assert table.num_free() == 0
+    assert manager.allocate_slots(waiting, 1) is None
+    assert ledger.blocked[HOST] == 1
+    assert len(pool.bindings) == 3
+    assert len({handle.page_id for handle in pool.bindings.values()}) == 3
 
 
 @pytest.mark.parametrize(

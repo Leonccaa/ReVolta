@@ -498,12 +498,19 @@ class LongContextKVConfig:
     placeholder cost weights (``bw_uva``, ``bw_h2d``, ``w_async``,
     ``w_ttft``) for measurement runs. ``busy_time`` defaults to true and
     uses the union of dispatch-to-output busy spans; false restores the
-    historical step-to-step wall clock. Excluded from the compile hash."""
+    historical step-to-step wall clock. ``fixed_index_cache_target`` is a
+    non-negative integer that pins T_idx subject to available capacity and
+    requires ``value_arbitration``. Excluded from the compile hash."""
 
     def validate_settings(self) -> None:
-        """Reject contradictory sizes; called only when the mode is enabled."""
+        """Reject contradictory settings for the enabled mode."""
         if not self.enabled:
             return
+        if (
+            not self.value_arbitration
+            and "fixed_index_cache_target" in self.value_arbiter_settings
+        ):
+            raise ValueError("fixed_index_cache_target requires value_arbitration=True")
         if (
             sum(
                 x is not None

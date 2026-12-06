@@ -229,6 +229,45 @@ def test_disabled_keeps_default_split():
     assert {d.reason for d in f.decisions} == {"disabled"}
 
 
+@pytest.mark.parametrize("settings", [{}, {"fixed_index_cache_target": 120}])
+def test_fixed_index_cache_target_overrides_value_feedback(settings):
+    config = ArbiterConfig.from_settings(True, settings)
+    arb, pool = make(config=config)
+    f = Feeder(arb, pool)
+    f.window(hot_forced=10, hot_refetch=10)
+    f.window(idx_evicted=10, idx_refetch=10)
+    f.flush()
+    if settings:
+        assert arb.target == arb.t_idx == pool.target == 120
+        assert [d.t_idx for d in f.decisions] == [120, 120]
+        assert arb.decision_counts == {"fixed": 2}
+        assert arb.value_moves == 0 and not pool.donations
+    else:
+        assert [d.t_idx for d in f.decisions] == [190, 190]
+        assert arb.decision_counts == {"one_sided": 1, "reverse_gap": 1}
+        assert arb.value_moves == 1 and pool.donations == [10]
+
+
+def test_fixed_index_cache_target_tracks_capacity_clamp():
+    config = ArbiterConfig.from_settings(True, {"fixed_index_cache_target": 900})
+    arb, pool = make(config=config)
+    assert arb.target == 900
+    assert arb.t_idx == pool.target == 850
+    for step, inuse, expected in ((1, 900, 50), (2, 0, 900)):
+        pool.inuse = inuse
+        arb.begin_step(step)
+        arb.end_step(step)
+        assert arb.target == 900
+        assert arb.t_idx == pool.target == expected
+    assert arb.forced_clamps == 1
+
+
+@pytest.mark.parametrize("target", [-1, 1.5, "2", True])
+def test_fixed_index_cache_target_rejects_noninteger_or_negative_values(target):
+    with pytest.raises(ValueError, match="fixed_index_cache_target"):
+        ArbiterConfig.from_settings(True, {"fixed_index_cache_target": target})
+
+
 def test_one_sided_hold_option():
     config = ArbiterConfig(one_sided="hold", bw_uva=1, bw_h2d=1, w_ttft=0)
     arb, pool = make(config=config)
@@ -431,6 +470,7 @@ def test_arbitration_knobs_keep_the_compile_hash():
     base = digest()
     assert digest(value_arbitration=False) == base
     assert digest(value_arbiter_settings={"w_ttft": 2.0}) == base
+    assert digest(value_arbiter_settings={"fixed_index_cache_target": 0}) == base
     assert digest(prewarm_hot_pool=False) != base
 
 

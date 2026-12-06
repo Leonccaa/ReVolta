@@ -740,6 +740,30 @@ def test_reset_epoch_and_layout_change_never_hit_old_files(tmp_path, envs):
     assert bytes(same.backing[row : row + ROW]) == payload(1)
 
 
+def test_host_page_dedup_uses_a_distinct_ssd_directory(tmp_path):
+    spec, _ = options(tmp_path)
+    layout = HostRegionLayout(uuid4().hex, 6, 4, 256, (64, 64))
+    directories = []
+    for replicas in (1, 2):
+        active_layout = replace(layout, replicas=replicas, num_pages=6 * replicas)
+        region = active_layout.open(None)
+        try:
+            table = HostPageTable(
+                active_layout.num_pages, num_workers=4, half_rows=replicas == 2
+            )
+            ssd = persist.create_host_page_ssd(
+                spec.vllm_config, spec.kv_cache_config, table, region, active_layout
+            )
+            assert ssd is not None
+            try:
+                directories.append(ssd._tier.file_mapper.base_path)
+            finally:
+                ssd.close(io_grace_s=5)
+        finally:
+            region.cleanup()
+    assert directories[0] != directories[1]
+
+
 def test_half_row_private_mtp_ssd_restore(tmp_path):
     spec, _ = options(tmp_path)
     layout = HostRegionLayout(

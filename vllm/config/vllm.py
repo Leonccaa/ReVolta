@@ -92,6 +92,11 @@ DEFAULT_V2_MODEL_RUNNER_ARCHITECTURES = frozenset(
 _SM70_NOMTP_CUDAGRAPH_CAPTURE_SIZES = (1, 2, 4, 8, 16, 32)
 _SM70_DFLASH2_VERIFIER_DEFAULTS = SM70_DFLASH2_VERIFIER_DEFAULTS
 _SM70_MTP_CUDAGRAPH_REQUEST_SIZES = (1, 2, 3, 4, 6, 8, 12, 16)
+# Request cap of the split MTP graphs when kernel_config
+# sm70_mtp_graph_max_requests is unset: the default of upstream 1Cat #256.
+# 1Cat later chose 8 or 16 by GPU memory, and 32 for the speculative path
+# that does not split the drafter graphs.
+_SM70_MTP_CUDAGRAPH_MAX_REQUESTS = 16
 # VLLM_SM70_QWEN38_WIDE_M_CAPTURE: 5 and 7 requests no longer pad to 6 and 8.
 _SM70_MTP_CUDAGRAPH_WIDE_REQUEST_SIZES = (5, 7)
 _SM70_SPECULATIVE_AUX_CUDAGRAPH_CAPTURE_SIZES = (1, 2, 4, 8, 9, 18)
@@ -744,9 +749,12 @@ def _sm70_mtp_cudagraph_request_sizes() -> tuple[int, ...]:
 def _sm70_mtp_cudagraph_capture_sizes(
     max_num_seqs: int,
     decode_query_len: int,
+    max_requests: int | None = None,
 ) -> list[int]:
     """Return exact SM70 MTP verifier token shapes for production requests."""
-    max_graph_reqs = min(max(int(max_num_seqs), 1), 16)
+    if max_requests is None:
+        max_requests = _SM70_MTP_CUDAGRAPH_MAX_REQUESTS
+    max_graph_reqs = min(max(int(max_num_seqs), 1), max_requests)
     request_sizes = {
         size for size in _sm70_mtp_cudagraph_request_sizes() if size <= max_graph_reqs
     }
@@ -3043,6 +3051,7 @@ class VllmConfig:
                             cudagraph_capture_sizes = _sm70_mtp_cudagraph_capture_sizes(
                                 self.scheduler_config.max_num_seqs,
                                 decode_query_len,
+                                self.kernel_config.sm70_mtp_graph_max_requests,
                             )
                             logger.info_once(
                                 "Using split SM70 MTP verifier cudagraph token "

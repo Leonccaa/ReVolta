@@ -2012,9 +2012,12 @@ class EngineArgs:
 
     def _set_sm70_mtp_cudagraph_defaults(self) -> None:
         # With no explicit sequence limit, VllmConfig sizes the graphs from
-        # the resolved scheduler capacity.
+        # the resolved scheduler capacity. It also sizes them for a split MTP
+        # request cap: only VllmConfig knows whether the drafter graphs are
+        # split and the final token budget.
         if (
             self.max_num_seqs is None
+            or self.kernel_config.sm70_mtp_graph_max_requests is not None
             or self.cudagraph_capture_sizes is not None
             or self.max_cudagraph_capture_size is not None
             or self.compilation_config.cudagraph_capture_sizes is not None

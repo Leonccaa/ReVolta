@@ -1948,6 +1948,22 @@ def test_sm70_mtp_cudagraph_capture_sizes_cover_production_concurrency(
     assert _sm70_mtp_cudagraph_capture_sizes(max_num_seqs, 5) == expected
 
 
+@pytest.mark.parametrize(
+    ("max_num_seqs", "max_requests", "expected"),
+    [
+        (32, 32, [4, 8, 12, 16, 24, 32, 48, 64, 128]),
+        (24, 32, [4, 8, 12, 16, 24, 32, 48, 64, 96]),
+        (16, 8, [4, 8, 12, 16, 24, 32]),
+    ],
+)
+def test_sm70_mtp_cudagraph_request_cap_is_configurable(
+    max_num_seqs, max_requests, expected
+):
+    from vllm.config.vllm import _sm70_mtp_cudagraph_capture_sizes
+
+    assert _sm70_mtp_cudagraph_capture_sizes(max_num_seqs, 4, max_requests) == expected
+
+
 @pytest.mark.parametrize("include_mixed_prefill", [False, True])
 def test_sm70_speculative_cudagraph_shapes_are_tp_independent_and_bounded(
     include_mixed_prefill,

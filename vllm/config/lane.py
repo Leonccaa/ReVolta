@@ -21,10 +21,12 @@ _BUILTIN_DEFAULTS = {
     # None: 0 with comm_backend "peer_copy", 2 with "nccl".
     "main_reserved_sms": None,
     "main_coresident_sms": 0,
-    # None: the interpreter's value (Python's default is 5 ms).
-    "gil_switch_interval_s": None,
-    # None: no pairwise exchange.
-    "peer_copy_pairwise_min_kib": None,
+    # The lane thread and the main thread share the GIL. With Python's 5 ms
+    # the peer-copy lane's collectives waited about 2 ms per round and the
+    # main path's steps grew from 59 to 86 ms; 1e-4 brought both back (V100
+    # NVLink, Qwen4 FP8 TP4), and the NCCL mode's main path did not slow
+    # down with it.
+    "gil_switch_interval_s": 1e-4,
 }
 
 
@@ -115,9 +117,10 @@ class PrefillLaneConfig:
     main path's (seen on NVLink and PCIe V100s), so it is for comparison
     only. A lane collective that makes no progress for half of
     ``hang_timeout_s`` (at most 60 s; 60 s with the hang check off) fails the
-    lane job on every rank, and the request returns to the main path. Not
-    available with the PLE CPU offload worker (``VLLM_PLE_CPU_OFFLOAD=1``):
-    the lane then stays off. PLE tables read from pinned host memory are
+    lane job on every rank, and the request returns to the main path. It
+    needs peer access between the TP GPUs and does not cover the PLE CPU
+    offload worker (``VLLM_PLE_CPU_OFFLOAD=1`` or the PLE disk cascade); the
+    lane then stays off. PLE tables read from pinned host memory are
     unaffected."""
 
     peer_copy_one_step_kib: int | None = Field(default=None, ge=0)
@@ -129,18 +132,21 @@ class PrefillLaneConfig:
     """With ``comm_backend="peer_copy"``: all-reduces and all-gathers of at
     least this size exchange in pairs (with four ranks 0-1 and 2-3, then 0-2
     and 1-3), so each GPU talks to one peer at a time; the bytes moved are
-    the same as the default exchange with every peer at once, in twice the
-    rounds. Pays off where pulling from several peers together shares a
-    link's bandwidth (PCIe). None takes the model profile's value, else
-    off; 0 turns it off."""
+    the same as the default exchange with every peer at once. With four
+    ranks it takes twice the rounds, with two the same; with a rank count
+    that is not a power of two it has no effect. Pays off where pulling from
+    several peers together shares a link's bandwidth: on four PCIe V100s it
+    halved 8-64 MiB collectives. None: when the lane starts, 1024 if the main
+    path's TP group runs its custom all-reduce over PCIe with peer access,
+    else off (NVLink gives every pair its own link; the extra rounds would
+    only add waits). 0 turns it off."""
 
     gil_switch_interval_s: float | None = Field(default=None, gt=0)
     """Python thread switch interval (``sys.setswitchinterval``) the worker
-    sets when the lane starts. The lane thread and the main thread share the
-    GIL, and each waits up to this long to get it back; with the default
-    5 ms a lane collective that hands the GIL over several times can wait
-    milliseconds. None takes the model profile's value, else keeps the
-    interpreter's."""
+    sets when the lane starts, and restores if the lane is given up. The lane
+    thread and the main thread share the GIL, and each waits up to this long
+    to get it back; with Python's 5 ms a lane collective that hands the GIL
+    over several times can wait milliseconds. None: 1e-4 s."""
 
     peer_copy_staging_mib: int = Field(default=64, ge=1)
     """With ``comm_backend="peer_copy"``: the size of one staging slot. Each

@@ -13,7 +13,6 @@ from vllm.revolta_profiles import qwen_qsa
 from vllm.revolta_profiles.base import (
     RevoltaModelProfile,
     RevoltaProfileContext,
-    lane_comm_defaults,
 )
 
 if TYPE_CHECKING:
@@ -68,7 +67,6 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
         return {
             "main_coresident_sms": 20,
             "chunk_tokens": 4896,
-            **lane_comm_defaults(ctx),
         }
 
     @classmethod

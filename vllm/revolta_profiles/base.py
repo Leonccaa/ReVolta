@@ -15,29 +15,6 @@ if TYPE_CHECKING:
     from vllm.revolta_profile import InterconnectMode
 
 
-# The lane thread and the main thread share the GIL. With the default 5 ms
-# switch interval the peer-copy lane's collectives waited about 2 ms per round
-# and the main path's steps grew from 59 to 86 ms; 1e-4 brought both back
-# (V100 NVLink, Qwen4 FP8 TP4, 12-06), in the NCCL mode as well.
-LANE_GIL_SWITCH_S = 1e-4
-
-# PCIe with P2P: a GPU pulling from three peers at once got about 6 GiB/s,
-# against about 10 GiB/s from one peer. Pairwise exchange halved 8-64 MiB
-# all-reduces and all-gathers (four V100s; the switch is between 0.5 and
-# 1 MiB) and took an idle 64K-token Qwen4 lane prefill from 13.87 to
-# 10.97 s, against 10.85 s with NCCL. Not measured on NVLink, where every
-# pair has its own link and the doubled rounds would only add waits.
-LANE_PCIE_PAIRWISE_MIN_KIB = 1024
-
-
-def lane_comm_defaults(ctx: "RevoltaProfileContext") -> dict[str, Any]:
-    """Prefill lane communication defaults shared by the model profiles."""
-    defaults: dict[str, Any] = {"gil_switch_interval_s": LANE_GIL_SWITCH_S}
-    if ctx.interconnect_mode == "pex_p2p":
-        defaults["peer_copy_pairwise_min_kib"] = LANE_PCIE_PAIRWISE_MIN_KIB
-    return defaults
-
-
 @dataclass(frozen=True)
 class RevoltaProfileContext:
     """What a profile class may read; built by revolta_profile_context().

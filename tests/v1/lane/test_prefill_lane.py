@@ -380,6 +380,7 @@ def test_lane_reserve_covers_only_what_profiling_did_not(
     lane.activation_peak = 800 * MiB
     lane.main_headroom = 0
     lane.hang_timeout_s = 0
+    lane.comm_timing = False
     lane._post_kv_placeholder = torch.empty(1)
     lane.scope = SimpleNamespace(reserved_bytes=lambda: 0)
     lane.runtime = SimpleNamespace(call=lambda fn: (kept * MiB, peak * MiB))
@@ -422,6 +423,7 @@ def test_lane_precheck_counts_peak_and_main_headroom(
     lane.activation_peak = 800 * MiB
     lane.main_headroom = headroom_mib * MiB
     lane.hang_timeout_s = 0
+    lane.comm_timing = False
     lane._post_kv_placeholder = torch.empty(1)
     lane.scope = SimpleNamespace(reserved_bytes=lambda: 0)
     lane.runtime = SimpleNamespace(call=lambda fn: (100 * MiB, 800 * MiB))
@@ -569,10 +571,11 @@ def test_main_reserved_sms_default():
     config = PrefillLaneConfig(enabled=True)
     config.resolve({})
     assert config.main_coresident_sms == 0
-    assert config.gil_switch_interval_s is None
-    config = PrefillLaneConfig(enabled=True)
-    config.resolve({"gil_switch_interval_s": 1e-4})
     assert config.gil_switch_interval_s == 1e-4
+    assert config.peer_copy_pairwise_min_kib is None  # decided when the lane starts
+    config = PrefillLaneConfig(enabled=True, gil_switch_interval_s=0.005)
+    config.resolve({})
+    assert config.gil_switch_interval_s == 0.005
     config = PrefillLaneConfig(enabled=True, main_reserved_sms=0)
     config.resolve({"main_reserved_sms": 4})
     assert config.main_reserved_sms == 0
@@ -664,6 +667,13 @@ def test_lane_off_with_hcx(monkeypatch):
     assert "HCX" in warnings[-1] and released == []
 
 
+def _stub_peer_copy_queries(monkeypatch, unreachable=(), pairwise=None):
+    from vllm.v1.lane import prefill
+
+    monkeypatch.setattr(prefill, "_peers_without_access", lambda d: list(unreachable))
+    monkeypatch.setattr(prefill, "_default_pairwise_min_kib", lambda: pairwise)
+
+
 def test_peer_copy_lane_groups_take_no_nccl_cap(monkeypatch):
     # The peer-copy timeout stays below the hang check, which would otherwise
     # end the worker before every rank has left the failed job.
@@ -680,6 +690,7 @@ def test_peer_copy_lane_groups_take_no_nccl_cap(monkeypatch):
 
     _stub_partitions(monkeypatch, [])
     main, vllm_config, _ = _declared_main(monkeypatch, lambda flag: flag)
+    _stub_peer_copy_queries(monkeypatch)
     vllm_config.prefill_lane_config.comm_backend = "peer_copy"
     vllm_config.prefill_lane_config.hang_timeout_s = 40.0
     monkeypatch.setattr(parallel_state, "init_tp_lane_group", init_lane)
@@ -706,6 +717,7 @@ def test_lane_sets_switch_interval_and_one_step(monkeypatch):
     monkeypatch.setattr(sys, "setswitchinterval", intervals.append)
     _stub_partitions(monkeypatch, [])
     main, vllm_config, _ = _declared_main(monkeypatch, lambda flag: flag)
+    _stub_peer_copy_queries(monkeypatch, pairwise=1024)
     config = vllm_config.prefill_lane_config
     config.comm_backend = "peer_copy"
     config.peer_copy_one_step_kib = 16 << 10
@@ -717,11 +729,15 @@ def test_lane_sets_switch_interval_and_one_step(monkeypatch):
     assert intervals == [1e-4]
     assert calls[0]["one_step_bytes"] == 16 << 20
     assert calls[0]["pairwise_min_bytes"] == 4 << 20
-    # 0 (and None) leave the pairwise exchange off.
+    # An explicit 0 turns it off; None takes the interconnect's default.
     config.peer_copy_pairwise_min_kib = 0
     with pytest.raises(Stop):
         PrefillLane.create(main, vllm_config)
     assert "pairwise_min_bytes" not in calls[1]
+    config.peer_copy_pairwise_min_kib = None
+    with pytest.raises(Stop):
+        PrefillLane.create(main, vllm_config)
+    assert calls[2]["pairwise_min_bytes"] == 1024 << 10
 
 
 def test_comm_timer_splits_inside_and_between(monkeypatch):
@@ -751,14 +767,50 @@ def test_comm_timer_reads_backend_counters():
 
 
 def test_peer_copy_lane_off_with_ple_cpu_offload(monkeypatch):
+    # Decided from the configuration, so the scheduler and the PLE lane
+    # channel see it too; pinned-host PLE tables and NCCL are unaffected.
+    from vllm.model_executor.layers import ple_offload_layer
+    from vllm.v1.lane import lane_unsupported_reason
+
+    _, vllm_config = _fake_main(object())
+    monkeypatch.setattr(ple_offload_layer, "ple_offload_enabled", lambda c: True)
+    vllm_config.prefill_lane_config.comm_backend = "peer_copy"
+    assert "PLE CPU offload" in lane_unsupported_reason(vllm_config)
+    vllm_config.prefill_lane_config.comm_backend = "nccl"
+    assert lane_unsupported_reason(vllm_config) is None
+    monkeypatch.setattr(ple_offload_layer, "ple_offload_enabled", lambda c: False)
+    vllm_config.prefill_lane_config.comm_backend = "peer_copy"
+    assert lane_unsupported_reason(vllm_config) is None
+
+
+def test_peer_copy_lane_off_without_peer_access(monkeypatch):
     released: list[int] = []
     _stub_partitions(monkeypatch, released)
     main, vllm_config, warnings = _declared_main(monkeypatch, lambda flag: flag)
+    _stub_peer_copy_queries(monkeypatch, unreachable=[2])
     vllm_config.prefill_lane_config.comm_backend = "peer_copy"
-    main._ple_offload_connector = object()
     assert PrefillLane.create(main, vllm_config) is None
-    assert "does not cover the PLE CPU offload worker" in warnings[-1]
+    assert "needs GPU peer access" in warnings[-1] and "[2]" in warnings[-1]
     assert released == []
+
+
+def test_lane_shutdown_restores_the_switch_interval(monkeypatch):
+    import sys
+    import threading
+
+    from vllm.distributed import parallel_state
+
+    monkeypatch.setattr(parallel_state, "abort_tp_lane_collectives", lambda: None)
+    intervals: list[float] = []
+    monkeypatch.setattr(sys, "setswitchinterval", intervals.append)
+    lane = object.__new__(PrefillLane)
+    lane.runtime = SimpleNamespace(shutdown=lambda: None)
+    lane._watchdog_stop = threading.Event()
+    lane._switch_interval_before = 0.005
+    lane.runner = SimpleNamespace(host_history=None)
+    lane.scope = SimpleNamespace(state=SimpleNamespace(clear=lambda: None))
+    lane.shutdown()
+    assert intervals == [0.005]
 
 
 def test_lane_off_on_every_rank_when_one_rank_fails(monkeypatch):
@@ -918,7 +970,7 @@ def test_small_chunk_limit_turns_the_lane_off():
         speculative_config=None,
         scheduler_config=SimpleNamespace(max_num_batched_tokens=256),
         prefill_lane_config=SimpleNamespace(
-            enabled=True, chunk_tokens=2048, chunk_tokens_full=None
+            enabled=True, chunk_tokens=2048, chunk_tokens_full=None, comm_backend="nccl"
         ),
     )
     assert "under 257" in lane_unsupported_reason(cfg)

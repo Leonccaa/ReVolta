@@ -92,13 +92,42 @@ def _any_rank(flag: bool) -> bool:
     return bool(value.item())
 
 
+def _peers_without_access(device: torch.device) -> list[int]:
+    """The CUDA devices of the other TP ranks this device cannot access
+    directly; peer-copy collectives map every peer's staging buffer.
+    Collective over the TP group."""
+    from vllm.distributed.parallel_state import get_tp_group
+
+    tp = get_tp_group()
+    indices: list[int] = [0] * tp.world_size
+    torch.distributed.all_gather_object(indices, device.index, group=tp.cpu_group)
+    return [
+        index
+        for rank, index in enumerate(indices)
+        if rank != tp.rank_in_group
+        and not torch.cuda.can_device_access_peer(device.index, index)
+    ]
+
+
+def _default_pairwise_min_kib() -> int | None:
+    """prefill_lane_config.peer_copy_pairwise_min_kib when unset: 1024 where
+    the main path's TP group confirmed PCIe with peer access (one peer at a
+    time gets each GPU about 10 GiB/s, three at once about 6), else off."""
+    from vllm.distributed.parallel_state import get_tp_group
+
+    ca_comm = getattr(get_tp_group().device_communicator, "ca_comm", None)
+    if ca_comm is None or ca_comm.disabled:
+        return None
+    return 1024 if ca_comm.interconnect_mode in ("pex_p2p", "tp2_pex_p2p") else None
+
+
 class _CommTimer:
     """Debug (prefill_lane_config.comm_timing): wall time the lane thread
     spends inside its collectives and between consecutive ones."""
 
+    # all_reduce_sum2 runs through all_reduce on the lane's communicators.
     METHODS = (
         "all_reduce",
-        "all_reduce_sum2",
         "all_gather",
         "all_to_all",
         "reduce_scatter",
@@ -431,8 +460,11 @@ class PrefillLane:
         self._chunk_in_flight: tuple[float, int, int, int, int, int] | None = None
         self._watchdog_stop = threading.Event()
         self._watchdog: threading.Thread | None = None
+        # Put back by shutdown(): the lane set the interval for itself.
+        self._switch_interval_before: float | None = None
         # Resolved from the profile or the built-in default (lane config).
         self.hang_timeout_s = main.vllm_config.prefill_lane_config.hang_timeout_s or 0.0
+        self.comm_timing = main.vllm_config.prefill_lane_config.comm_timing
         self.runner: PrefillLaneRunner = self.runtime.call(PrefillLaneRunner, main)
         self.runtime.call(self.runner.reserve_buffers, self.full_chunk_limit)
         # The largest chunk, on the full tier's stream.
@@ -490,19 +522,14 @@ class PrefillLane:
             # Its grid barrier needs a CTA on (nearly) every SM at once; a
             # lane NCCL CTA holding one SM could keep it from ever starting.
             reason = "the SM70 HCX decode kernels need every SM at once"
-        if (
-            reason is None
-            and config.comm_backend == "peer_copy"
-            and main._ple_offload_connector is not None
-        ):
-            # The lane waits for the PLE worker's results with a stream-level
-            # wait that a peer's lane satisfies; on a shared hardware queue
-            # that wait holds back the main path, which peer_copy exists to
-            # rule out. PLE tables in pinned host memory have no such wait.
-            reason = (
-                "comm_backend=peer_copy does not cover the PLE CPU offload "
-                "worker (VLLM_PLE_CPU_OFFLOAD=1) yet"
-            )
+        if config.comm_backend == "peer_copy":
+            # Collective over the TP group, so every rank runs it.
+            unreachable = _peers_without_access(main.device)
+            if reason is None and unreachable:
+                reason = (
+                    f"comm_backend=peer_copy needs GPU peer access, which GPU "
+                    f"{main.device.index} lacks to GPU {unreachable}"
+                )
         tiers: list[SmPartition] = []
         if reason is None:
             from vllm.v1.lane.partition import create_partition, full_partition
@@ -536,11 +563,12 @@ class PrefillLane:
             )
             return None
 
+        switch_interval = sys.getswitchinterval()
         if config.gil_switch_interval_s is not None:
             logger.info(
                 "Prefill lane: Python thread switch interval %.6f s (was %.6f s).",
                 config.gil_switch_interval_s,
-                sys.getswitchinterval(),
+                switch_interval,
             )
             sys.setswitchinterval(config.gil_switch_interval_s)
 
@@ -556,13 +584,17 @@ class PrefillLane:
             }
             if config.peer_copy_one_step_kib is not None:
                 peer_copy["one_step_bytes"] = config.peer_copy_one_step_kib << 10
-            if config.peer_copy_pairwise_min_kib:
-                peer_copy["pairwise_min_bytes"] = (
-                    config.peer_copy_pairwise_min_kib << 10
-                )
+            pairwise_kib = config.peer_copy_pairwise_min_kib
+            if pairwise_kib is None:
+                pairwise_kib = _default_pairwise_min_kib()
+            # 0 turns it off here; the backend's 0 would mean every size.
+            if pairwise_kib:
+                peer_copy["pairwise_min_bytes"] = pairwise_kib << 10
             tp_lane = init_tp_lane_group(peer_copy=peer_copy)
             logger.info(
-                "Prefill lane communicator: %s (peer-copy).", tp_lane.unique_name
+                "Prefill lane communicator: %s (peer-copy, pairwise exchange %s).",
+                tp_lane.unique_name,
+                f"from {pairwise_kib} KiB" if pairwise_kib else "off",
             )
         else:
             # Lane NCCL kernels hold their SMs (one CTA each on V100) while
@@ -584,10 +616,7 @@ class PrefillLane:
             )
         chunk_limits = prefill_lane_chunk_limits(vllm_config)
         lane = cls(main, tiers, chunk_limits)
-        if config.comm_timing:
-            from vllm.distributed.parallel_state import tp_lane_groups
-
-            lane._comm_timer = _CommTimer(tp_lane_groups())
+        lane._switch_interval_before = switch_interval
         logger.info(
             "Prefill lane started: SM tiers %s of %d, chunks up to %d tokens on "
             "the full tier and %d on the others. Counted by memory profiling: "
@@ -687,6 +716,11 @@ class PrefillLane:
         if store is not None and store.replica_debug is not None:
             self._replica_hashes = {}
             self._replica_dropped = {}
+        if self.comm_timing:
+            # After the warm-ups, so the first job's totals are its own.
+            from vllm.distributed.parallel_state import tp_lane_groups
+
+            self._comm_timer = _CommTimer(tp_lane_groups())
         if self.hang_timeout_s > 0:
             self._watchdog = threading.Thread(
                 target=self._watch_hangs,
@@ -874,6 +908,8 @@ class PrefillLane:
         abort_tp_lane_collectives()
         self.runtime.shutdown()
         self._watchdog_stop.set()
+        if self._switch_interval_before is not None:
+            sys.setswitchinterval(self._switch_interval_before)
         view = self.runner.host_history
         if view is not None:
             view.replica_debug = None

@@ -2663,10 +2663,7 @@ def test_lane_main_coresident_sms(profile_name, expected, chunk, mode):
     ctx = RevoltaProfileContext(
         is_sm70=True, admitted=True, interconnect_mode=mode, serving=True
     )
-    pairwise = {"peer_copy_pairwise_min_kib": 1024} if mode == "pex_p2p" else {}
     assert profile[profile_name].prefill_lane_defaults(ctx) == {
         "main_coresident_sms": expected,
-        "gil_switch_interval_s": 1e-4,
         "chunk_tokens": chunk,
-        **pairwise,
     }

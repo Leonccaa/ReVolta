@@ -52,12 +52,10 @@ logger = init_logger(__name__)
 _HEADER_BYTES = 4096
 # Each rank sleeps on a process-shared semaphore of its own in the header.
 _SEMAPHORES_AT = 2048
-# Between the counters and the semaphores, from this offset: private state of
-# the native path (csrc/peer_copy.cu).
-_NATIVE_STATE_AT = 1024
+# 1024 up to the counters: private state of the native path (csrc/peer_copy.cu).
 # Per rank, cumulative counters of the native path.
 _NATIVE_STATS_AT = 1280
-_NATIVE_STATS = ("calls", "call_ns", "rounds", "local_ns", "peer_ns", "unused")
+_NATIVE_STATS = ("calls", "call_ns", "rounds", "local_ns", "peer_ns")
 # The per-rank records in the header leave room for this many ranks.
 _MAX_RANKS = 16
 _SEMAPHORE_BYTES = 64
@@ -69,7 +67,7 @@ _WAIT_SLICE_S = 0.05
 # Peers that run in step arrive within tens of microseconds: look for them
 # this long, keeping the GIL, before going to sleep.
 _SPIN_S = 5e-5
-_libc_blocking = ctypes.CDLL(None, use_errno=True)
+_libc_blocking = ctypes.CDLL(None)
 _libc = ctypes.PyDLL(None)
 
 
@@ -131,13 +129,16 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         world = self.world_size
         # Slot offsets must stay aligned for every element size.
         self.capacity = -(-capacity_bytes // 64) * 64
+        # Per round: how long a rank waits for its peers to arrive.
         self.timeout_s = timeout_s
         self.one_step_bytes = one_step_bytes
         # From this size on, with a power-of-two group, the all-reduce pairs
         # ranks up instead: more rounds, but in each every rank talks to one
         # peer only. On PCIe that moves data much faster than every rank
-        # reading from all others at once.
-        self.pairwise_min_bytes = pairwise_min_bytes
+        # reading from all others at once. Negative: never.
+        self.pairwise_min_bytes = (
+            -1 if pairwise_min_bytes is None else pairwise_min_bytes
+        )
         self._round = 0
         self._pending: list[torch.cuda.Event] = []
         self._device_pointers: list[int] = []
@@ -286,7 +287,6 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         On return every rank's payload of this round is readable in its
         staging buffer at that offset.
         """
-        _not_capturing()
         self._round = int(self._seq[self.rank]) + 1
         offset = (self._round % 2) * self.capacity
         slot = self._slot(self.rank, offset, payload.numel(), payload.dtype)
@@ -328,10 +328,9 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             count=len(_NATIVE_STATS),
             offset=_NATIVE_STATS_AT + self.rank * 8 * len(_NATIVE_STATS),
         )
-        return dict(zip(_NATIVE_STATS[:-1], mine.tolist()))
+        return dict(zip(_NATIVE_STATS, mine.tolist()))
 
     def _call_native(self, op: Callable[..., Any], *args: Any) -> Any:
-        _not_capturing()
         try:
             return op(self._header, self.rank, self.timeout_s, self.capacity, *args)
         except RuntimeError as error:
@@ -382,17 +381,9 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                     self._slot(rank, offset, share.stop - share.start, out.dtype)
                 )
 
-    @property
-    def _native_pairwise_min_bytes(self) -> int:
-        return -1 if self.pairwise_min_bytes is None else self.pairwise_min_bytes
-
     def _pairwise(self, nbytes: int) -> bool:
         world = self.world_size
-        return (
-            self.pairwise_min_bytes is not None
-            and nbytes >= self.pairwise_min_bytes
-            and world & (world - 1) == 0
-        )
+        return 0 <= self.pairwise_min_bytes <= nbytes and world & (world - 1) == 0
 
     def _reduce_pairwise(self, flat: torch.Tensor, out: torch.Tensor) -> None:
         """Recursive halving, then doubling: in round ``d`` rank ``r`` trades
@@ -450,11 +441,12 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 distance <<= 1
 
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
+        _not_capturing()
         if self.native:
             return self._call_native(
                 torch.ops._C.peer_copy_all_reduce,
                 self.one_step_bytes,
-                self._native_pairwise_min_bytes,
+                self.pairwise_min_bytes,
                 self._staging,
                 input_,
             )
@@ -466,12 +458,13 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         return out.view(input_.shape)
 
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        _not_capturing()
         if dim < 0:
             dim += input_.dim()
         if self.native:
             return self._call_native(
                 torch.ops._C.peer_copy_all_gather,
-                self._native_pairwise_min_bytes,
+                self.pairwise_min_bytes,
                 self._staging,
                 input_,
                 dim,
@@ -526,6 +519,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         ``input_`` to rank ``p``, and receives into the ``p``-th part of
         ``output`` what rank ``p`` sent to it.
         """
+        _not_capturing()
         world = self.world_size
         if (
             output.dtype != input_.dtype
@@ -548,6 +542,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         self._mark(output)
 
     def reduce_scatter(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        _not_capturing()
         world = self.world_size
         if dim < 0:
             dim += input_.dim()

@@ -59,6 +59,10 @@ class ProductionModelConfig:
         del parallel_config
         return 24
 
+    def get_total_num_kv_heads(self) -> int:
+        # One KV head per rank at TP4: no replicated heads to deduplicate.
+        return 4
+
     def get_total_num_hidden_layers(self) -> int:
         return 48
 

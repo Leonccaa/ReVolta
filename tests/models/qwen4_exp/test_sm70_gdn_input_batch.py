@@ -303,7 +303,10 @@ def test_wide_target_gdn_dispatch(monkeypatch, m, enabled, compiling, verify):
     monkeypatch.setattr(
         gemv,
         "_split_gdn_projection_outputs",
-        lambda qkvz, ba: (*qkvz.split((2560, 1536), dim=-1), *ba.split(12, dim=-1)),
+        lambda qkvz, ba: tuple(
+            part.contiguous()
+            for part in (*qkvz.split((2560, 1536), dim=-1), *ba.split(12, dim=-1))
+        ),
     )
     native, batch = Mock(), Mock()
     monkeypatch.setattr(

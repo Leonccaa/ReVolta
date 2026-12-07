@@ -680,11 +680,13 @@ def test_folded_expansion_and_small_geometry_topk(monkeypatch, tp):
         out[:, : tokens.shape[1]] = tokens
 
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
-    if os.environ.get("TRITON_INTERPRET") == "1":
+    if os.environ.get("TRITON_INTERPRET") == "1" and qsa.HAS_TRITON:
         # The interpreter runs the real expansion kernel on these CPU tensors.
         _interpret_bool_comparisons(monkeypatch)
     else:
-        # Without it the CPU tensors cannot reach the GPU kernel.
+        # Otherwise the CPU tensors cannot reach the GPU kernel, and Triton is
+        # disabled on a host without an active driver.
+        monkeypatch.setattr(qsa, "HAS_TRITON", True)
         monkeypatch.setattr(qsa, "_expand_qsa_indices_kernel", {(rows, 1): expand})
     positions = torch.full((rows,), 4 * k - 1, dtype=torch.int64)
     lengths = torch.full((1,), 4 * columns, dtype=torch.int32)

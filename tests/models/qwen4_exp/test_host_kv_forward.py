@@ -259,7 +259,10 @@ def test_h4_reads_the_hot_pool(monkeypatch, heads, rows, draft, dcp, uses_h4):
 
     monkeypatch.setattr(qsa.current_platform, "is_device_capability", lambda _: True)
     config = SimpleNamespace(
-        kernel_config=SimpleNamespace(sm70_qsa_device_history=True),
+        kernel_config=SimpleNamespace(
+            sm70_qsa_device_history=True,
+            long_context_kv=SimpleNamespace(enabled=True, main_kv_placement="host"),
+        ),
         parallel_config=SimpleNamespace(
             tensor_parallel_size=4, decode_context_parallel_size=dcp
         ),
@@ -274,7 +277,7 @@ def test_h4_reads_the_hot_pool(monkeypatch, heads, rows, draft, dcp, uses_h4):
     arms.store = HostHistoryStore(shape, ["attn"], device="cpu")
     arms.store.bind_pages([(hid, 17 - hid) for hid in range(1, 17)])
     arms.host = arms.store.layer("attn")
-    arms.layer.sm70_qsa_host_history = qsa._sm70_qsa_h4_admitted(
+    arms.layer.sm70_qsa_host_history = qsa._sm70_qsa_history_admitted(
         config, arms.kv_dtype, (heads, 1, 256)
     )
     arms.write(0, list(range(33)))

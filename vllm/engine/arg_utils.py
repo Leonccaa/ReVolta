@@ -1942,12 +1942,8 @@ class EngineArgs:
                 self.speculative_config = {
                     "method": "mtp",
                     "num_speculative_tokens": 4,
-                    "use_local_argmax_reduction": True,
                 }
                 profile_updates.append("speculative_config=mtp4")
-                profile_updates.append(
-                    "speculative_config.use_local_argmax_reduction=True"
-                )
             else:
                 if profile_updates:
                     logger.info_once(
@@ -1990,7 +1986,11 @@ class EngineArgs:
                 )
             return False
 
-        if "use_local_argmax_reduction" not in self.speculative_config:
+        # Qwen4Exp resolves local argmax using the final draft config.
+        if (
+            model_config.hf_config.model_type not in ("qwen4_exp", "qwen4_exp_text")
+            and "use_local_argmax_reduction" not in self.speculative_config
+        ):
             self.speculative_config["use_local_argmax_reduction"] = True
             profile_updates.append("speculative_config.use_local_argmax_reduction=True")
 

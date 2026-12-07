@@ -56,11 +56,18 @@ def test_pex_extends_existing_push_allocation(
     monkeypatch.setattr(car.dist, "get_rank", lambda **kw: 0)
     monkeypatch.setattr(car.dist, "get_world_size", lambda **kw: 4)
     monkeypatch.setattr(car.dist, "all_gather", Mock())
+
+    def gather_same(out, obj, group=None):
+        out[:] = [obj] * len(out)
+
+    monkeypatch.setattr(car.dist, "all_gather_object", gather_same)
     monkeypatch.setattr(
         vllm.config,
         "get_current_vllm_config_or_none",
         lambda: SimpleNamespace(
-            parallel_config=SimpleNamespace(dcp_comm_backend=backend)
+            parallel_config=SimpleNamespace(dcp_comm_backend=backend),
+            model_config=None,
+            kernel_config=vllm.config.KernelConfig(),
         ),
     )
     allocate = Mock(return_value=[100, 200, 300, 400])

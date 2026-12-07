@@ -73,28 +73,11 @@ def _logits(rows, pattern, device="cuda"):
     return logits
 
 
-def _assert_topk_contract(logits, actual, reference, k):
-    kept = torch.isfinite(actual)
-    ref_kept = torch.isfinite(reference)
-    assert not (kept & ~ref_kept).any()
-    assert torch.equal(kept.sum(-1), torch.minimum(ref_kept.sum(-1), k.to(torch.int64)))
-    cutoff = logits.sort(-1, descending=True).values.gather(1, (k.long() - 1)[:, None])
-    extra = ref_kept & ~kept
-    assert torch.equal(logits[extra], cutoff.expand_as(logits)[extra])
-    # Upstream gives the cutoff tie budget to the earliest vocabulary indices.
-    ties = logits == cutoff
-    expected = (logits > cutoff) | (
-        ties & (ties.cumsum(-1) <= (k - (logits > cutoff).sum(-1))[:, None])
-    )
-    assert torch.equal(kept, expected)
-    assert torch.equal(actual[kept].view(torch.int32), logits[kept].view(torch.int32))
-
-
 @GPU
 @pytest.mark.parametrize("rows", [1, 5, 10, 20, 40])
 @pytest.mark.parametrize("top_k", [1, 20, 127, 128, 248320, None])
 @pytest.mark.parametrize("pattern", ["random", "ties", "quantized"])
-def test_topk_cutoff_subset_count_and_value_bits(rows, top_k, pattern):
+def test_topk_cutoff_mask_and_value_bits(rows, top_k, pattern):
     logits = _logits(rows, pattern)
     k = torch.full((rows,), top_k or logits.shape[1], device="cuda", dtype=torch.int32)
     # Mixed greedy-equivalent rows and sampled rows in the same filter call.
@@ -103,10 +86,9 @@ def test_topk_cutoff_subset_count_and_value_bits(rows, top_k, pattern):
     active_k = k if top_k is not None else None
     actual = sampler.apply_top_k_top_p(logits.clone(), active_k, None)
     reference = sampler.apply_top_k_top_p_pytorch(logits.clone(), active_k, None)
-    if rows == 1:
-        assert torch.equal(actual, reference)
-    else:
-        _assert_topk_contract(logits, actual, reference, k)
+    kept = torch.isfinite(actual)
+    assert torch.equal(kept, torch.isfinite(reference))
+    assert torch.equal(actual[kept].view(torch.int32), logits[kept].view(torch.int32))
 
 
 @GPU
@@ -312,11 +294,11 @@ def test_joint_reference_normalizes_after_index_ordered_topk():
     k = torch.full((2,), 20, dtype=torch.int32)
     p = torch.full((2,), 0.5)
     candidates, reference = _upstream_joint_reference(logits, k, p)
-    old_reference = sampler.apply_top_k_top_p_pytorch(logits.clone(), k, p)
+    actual = sampler.apply_top_k_top_p_pytorch(logits.clone(), k, p)
     assert torch.equal(torch.isfinite(candidates).sum(-1), k.long())
     assert torch.isfinite(candidates[:, :20]).all()
     assert torch.isneginf(candidates[:, 20:]).all()
-    assert torch.isfinite(old_reference).sum(-1).tolist() == [11, 11]
+    assert torch.equal(actual, reference)
     assert torch.isfinite(reference).sum(-1).tolist() == [10, 10]
 
 
@@ -344,10 +326,9 @@ def test_topp_comparison_accepts_boundary_but_rejects_distant_token_on_cpu():
 @pytest.mark.parametrize("top_k", [1, 20, 127, 128, 248320, None])
 @pytest.mark.parametrize("top_p", [0.01, 0.5, 0.95, 1.0])
 @pytest.mark.parametrize("pattern", ["random", "ties", "quantized"])
-def test_joint_cutoff_support_and_value_bits(rows, top_k, top_p, pattern):
-    # Huge rounded groups remain in k-only tests. In joint filtering the
-    # upstream top-p stage can reintroduce an entire huge cutoff group;
-    # exercise small cutoff ties here without changing the assertions.
+def test_joint_boundary_support_and_value_bits(rows, top_k, top_p, pattern):
+    # These random rows can place the nucleus near an FP32 boundary.
+    # Small inserted ties exercise support on both sides of that boundary.
     logits = _logits(rows, "random" if pattern == "ties" else pattern)
     k = torch.full((rows,), top_k or logits.shape[1], device="cuda", dtype=torch.int32)
     p = torch.full((rows,), top_p, device="cuda")

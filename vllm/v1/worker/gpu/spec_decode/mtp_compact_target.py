@@ -11,10 +11,8 @@ import torch
 
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
-from vllm.v1.sample.ops.topk_topp_triton import sort_topk_with_vocab_ties
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.spec_decode.dflash2.sparse_rejection import (
-    _TARGET_PROBE_K,
     _TARGET_TOP_K,
     DFlash2LogitsFallback,
     _compact_target_reference_rows_gpu,
@@ -99,27 +97,27 @@ def try_mtp_compact_target_rejection(
     if not _supports_sparse_sampling_contract(rejection_sampler, input_batch):
         return dense("sampling_transform_or_nonstandard_rejection")
 
+    # The default 64-wide probe lets different k values share a compiled shape;
+    # guarded sampling only consumes the first 20 entries.
+    window = rejection_sampler.compact_window
+    if window < _TARGET_TOP_K:
+        return dense("top_k_exceeds_compact_window")
+
     reasoning_eos = sampler.reasoning_eos
     guarded = reasoning_eos.active_requests(idx) if reasoning_eos is not None else []
     if len(guarded) == input_batch.num_reqs:
         return dense("reasoning_eos_all")
 
-    # Probe 64 bypasses the approximate DFlash2 QPN8 selector. The callback
-    # gathers the same already-computed local projection on every TP rank.
-    ids, logits, fallback = probe(sample_hidden_states, _TARGET_PROBE_K)
+    # The callback gathers the same already-computed local projection on
+    # every TP rank. The exact window is already ordered by score and ID.
+    ids, logits, fallback = probe(sample_hidden_states, window)
     if fallback is None:
         return dense("projection_has_no_reference")
-    expanded = input_batch.expanded_idx_mapping
-    logits, ids = sort_topk_with_vocab_ties(
-        logits.float(), ids, vocab_size=states.vocab_size, descending=True
-    )
     if device_only:
         reference_reqs = np.asarray(guarded, dtype=np.int64)
         cutoff_count = 0
     else:
-        reference_rows = _compact_target_reference_rows_gpu(
-            logits, states.top_p.gpu, expanded, strict_top_k=True
-        )
+        reference_rows = _compact_target_reference_rows_gpu(logits)
         cutoffs = np.flatnonzero(
             np.logical_or.reduceat(reference_rows, input_batch.cu_num_logits_np[:-1])
         )
@@ -129,7 +127,7 @@ def try_mtp_compact_target_rejection(
     packed_metadata = None
     if reference_reqs.size:
         # Multiproc broadcasts the ordered batch; all ranks derive these
-        # cutoffs from the same gathered Top64 and request sampling params.
+        # reference rows from the same gathered window and sampling params.
         # Guarded rows come from rank-local state and need the all-gather so
         # every rank receives the same logits; with none, pack by rows.
         if (

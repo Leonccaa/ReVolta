@@ -550,7 +550,8 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
         the selection is already causal (the remap also drops columns at or
         past each request's length). Native readers that take positions use
         the hot-pool capacity as their visibility bound. Small decode steps
-        can use H4 under DCP1 or the native H8/H12 reader under DCP2.
+        can use H4 under DCP1. Under DCP2, small uniform decode steps can use
+        the native H8/H12 reader for the FP16 or planar INT8 hot pool.
 
         With ``prefill_gather="union"`` a mixed step (more query rows than a
         decode step) instead fills the union of its selections into the hot
@@ -1171,21 +1172,26 @@ def _sm70_qsa_paged_h6_dcp1_admitted(
     )
 
 
-def _sm70_qsa_h4_admitted(
+def _sm70_qsa_history_admitted(
     vllm_config: VllmConfig,
     kv_cache_dtype: str,
     geometry: tuple[int, int, int],
 ) -> bool:
     kernel_config = vllm_config.kernel_config
     parallel_config = vllm_config.parallel_config
-    tp_size = parallel_config.tensor_parallel_size
+    host_kv = kernel_config.long_context_kv
+    shape = (parallel_config.tensor_parallel_size, *geometry)
     return (
         kernel_config.sm70_qsa_device_history
         # Qwen4ExpMTP is loaded by the V2 target's speculator. Its own
         # draft architecture does not participate in runner selection.
         and (vllm_config.is_speculative_draft or vllm_config.use_v2_model_runner)
         and parallel_config.decode_context_parallel_size == 1
-        and (tp_size, *geometry) in ((4, 4, 1, 256), (2, 8, 1, 256))
+        and (
+            (host_kv.main_kv_placement == "host" and shape == (4, 4, 1, 256))
+            if host_kv.enabled
+            else shape in ((4, 4, 1, 256), (2, 8, 1, 256))
+        )
         and vllm_config.model_config.dtype == torch.float16
         and kv_cache_dtype in ("auto", "float16", "int8")
         and current_platform.is_device_capability(70)
@@ -1457,14 +1463,12 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         if self.sm70_qsa_paged_int8_h6 or self.sm70_qsa_paged_h6_dcp1:
             load_qsa_paged_h6(self.kv_cache_dtype)
-        h4_admitted = _sm70_qsa_h4_admitted(
+        history_admitted = _sm70_qsa_history_admitted(
             vllm_config,
             self.kv_cache_dtype,
             (self.num_heads, self.num_kv_heads, self.head_dim),
         )
-        self.sm70_qsa_host_history = (
-            h4_admitted and host_kv.enabled and host_kv.main_kv_placement == "host"
-        )
+        self.sm70_qsa_host_history = history_admitted and host_kv.enabled
         self.sm70_qsa_device_history = (
             kernel_config.sm70_qsa_device_history
             and vllm_config.use_v2_model_runner
@@ -1480,7 +1484,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         if self.sm70_qsa_device_history:
             load_qsa_device_history()
-        elif self.sm70_qsa_host_history or (h4_admitted and not host_kv.enabled):
+        elif history_admitted:
             importlib.import_module("vllm._sm70_qsa_device_C")
             self.sm70_qsa_device_history = not host_kv.enabled
         self.sm70_qsa_paged_h12 = _sm70_qsa_paged_h12_admitted(

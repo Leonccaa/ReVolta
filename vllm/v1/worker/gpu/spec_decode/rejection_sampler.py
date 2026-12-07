@@ -43,8 +43,11 @@ class RejectionSampler:
         sampler: Sampler,
         spec_config: SpeculativeConfig,
         device: torch.device,
+        *,
+        compact_window: int,
     ):
         self.sampler = sampler
+        self.compact_window = compact_window
         self.num_speculative_steps = spec_config.num_speculative_tokens
         self.rejection_sample_method = spec_config.rejection_sample_method
         self.synthetic_conditional_rates: torch.Tensor | None = None

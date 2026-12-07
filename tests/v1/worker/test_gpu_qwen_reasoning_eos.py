@@ -3,16 +3,12 @@
 
 import os
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import numpy as np
 import pytest
 import torch
 
-from tests.v1.spec_decode.test_w21_native_distribution import (
-    _interpreter_compact_full_support,
-    interpreter_math,
-)
+from tests.v1.spec_decode.test_w21_native_distribution import interpreter_math
 from vllm import envs
 from vllm.sampling_params import SamplingParams
 from vllm.triton_utils import tl, triton
@@ -23,7 +19,6 @@ from vllm.v1.worker.gpu import buffer_utils
 from vllm.v1.worker.gpu.input_batch import post_update
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.sample.sampler import Sampler
-from vllm.v1.worker.gpu.spec_decode import rejection_sampler_utils
 from vllm.v1.worker.gpu.spec_decode.dflash2 import sparse_rejection
 from vllm.v1.worker.gpu.spec_decode.dflash2.speculator import DFlash2Speculator
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
@@ -207,7 +202,9 @@ def test_verifier_rejects_eos_and_accepts_it_after_a_confirmed_draft_boundary(
         synthetic_acceptance_rates=[1.0] * 8,
     )
     with interpreter_math(device):
-        result = RejectionSampler(sampler, config, device)(targets, batch, q)
+        result = RejectionSampler(sampler, config, device, compact_window=64)(
+            targets, batch, q
+        )
     assert result.num_sampled.tolist() == [1, 3, 1]
     assert result.sampled_token_ids[0, 0].item() == BODY
     assert result.sampled_token_ids[1, :2].tolist() == [TOOL, eos]
@@ -277,24 +274,6 @@ def test_confirmation_resume_and_slot_reuse(device, monkeypatch):
     assert torch.isneginf(logits[:, EOS[0]]).tolist() == [False, True]
 
 
-@triton.jit
-def _interpreter_top20_support(
-    ids,
-    logits,
-    stride,
-    row,
-    top_p,
-    TOP_K: tl.constexpr,
-    BLOCK_K: tl.constexpr,
-    LIMIT_K: tl.constexpr,
-):
-    # This fixture uses top_p=1. The older interpreter helper expects a
-    # temperature argument even though the verifier now scales before dispatch.
-    return _interpreter_compact_full_support(
-        ids, logits, stride, row, 1.0, top_p, TOP_K, BLOCK_K, LIMIT_K
-    )
-
-
 @pytest.mark.parametrize(
     "mixed, retain_logits", [(False, True), (True, True), (True, False)]
 )
@@ -308,7 +287,7 @@ def test_dflash2_compact_routes_guarded_request_to_dense(
     config = SimpleNamespace(
         num_speculative_tokens=8, rejection_sample_method="standard"
     )
-    rejection = RejectionSampler(sampler, config, device)
+    rejection = RejectionSampler(sampler, config, device, compact_window=64)
     batch = make_batch(device, [(3, [EOS[0]]), (0 if mixed else 1, [EOS[0]])])
     target = torch.arange(VOCAB_SIZE, device=device).float().repeat(4, 1)
     target[:, EOS[0]] = 100
@@ -340,15 +319,7 @@ def test_dflash2_compact_routes_guarded_request_to_dense(
     elif torch.cuda.get_device_capability(device) != (7, 0):
         pytest.skip("requires a V100")
     hidden = SimpleNamespace(device=torch.device("cuda"))
-    compact_target_row = rejection_sampler_utils._dflash2_compact_target_row
-    with (
-        interpreter_math(device),
-        patch.object(
-            rejection_sampler_utils,
-            "_dflash2_compact_target_row",
-            _interpreter_top20_support if device.type == "cpu" else compact_target_row,
-        ),
-    ):
+    with interpreter_math(device):
         result = sparse_rejection.try_dflash2_sparse_target_rejection(
             model, spec, rejection, hidden, batch, None
         )

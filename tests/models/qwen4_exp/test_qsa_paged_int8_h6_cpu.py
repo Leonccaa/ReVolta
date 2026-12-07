@@ -93,11 +93,11 @@ def test_int8_h6_dispatch(monkeypatch, enabled, phase, marker, rows, width, nati
     layer = SimpleNamespace(
         topk_indices_buffer=selection,
         qsa_dcp_sharded=False,
+        sm70_qsa_device_history=False,
+        sm70_qsa_prefill_page4=False,
         qsa_draft_native_scales=None,
         sm70_qsa_paged_int8_h6=enabled,
-        sm70_qsa_device_history=False,
         sm70_qsa_host_history=False,
-        sm70_qsa_prefill_page4=False,
         indexer=SimpleNamespace(output_width=width),
         _k_scale_float=1.0,
         _v_scale_float=1.0,
@@ -205,7 +205,7 @@ def test_dcp1_h6_dispatch_matrix(monkeypatch, enabled, draft, dtype, host, dcp, 
     assert h6 == (enabled and dcp == 1 and heads == 6)
     old_int8 = qsa._sm70_qsa_paged_int8_h6_admitted(config, dtype, sharded, geometry)
     old_fp16 = dcp == 2 and draft and not host and dtype == "float16" and heads == 6
-    h4 = qsa._sm70_qsa_h4_admitted(config, dtype, geometry)
+    h4 = qsa._sm70_qsa_history_admitted(config, dtype, geometry)
     h12 = qsa._sm70_qsa_paged_h12_admitted(config, dtype, sharded, 4, geometry)
     rows, width = 4, 2051
     query = torch.zeros(rows, heads, 256, dtype=torch.float16)

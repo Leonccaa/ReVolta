@@ -5,6 +5,7 @@
 import json
 
 import pytest
+from pydantic import ValidationError
 
 from vllm.config import KernelConfig
 from vllm.engine.arg_utils import EngineArgs
@@ -26,3 +27,12 @@ def test_compact_sampling_cli_and_hash(mode):
     default = KernelConfig()
     assert default.sm70_sparse_target_sampling is False
     assert config.compute_hash() == default.compute_hash()
+
+
+def test_compact_window_is_sampler_only():
+    assert (
+        KernelConfig(compact_window=31).compute_hash() == KernelConfig().compute_hash()
+    )
+    for width in (0, 65):
+        with pytest.raises(ValidationError, match="compact_window"):
+            KernelConfig(compact_window=width)

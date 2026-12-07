@@ -23,6 +23,8 @@ _BUILTIN_DEFAULTS = {
     "main_coresident_sms": 0,
     # None: the interpreter's value (Python's default is 5 ms).
     "gil_switch_interval_s": None,
+    # None: no pairwise exchange.
+    "peer_copy_pairwise_min_kib": None,
 }
 
 
@@ -122,6 +124,15 @@ class PrefillLaneConfig:
     """With ``comm_backend="peer_copy"``: all-reduces up to this size take one
     step (each GPU pulls every peer's whole payload and adds locally: half the
     rounds, more bytes moved). None keeps the backend's default."""
+
+    peer_copy_pairwise_min_kib: int | None = Field(default=None, ge=0)
+    """With ``comm_backend="peer_copy"``: all-reduces and all-gathers of at
+    least this size exchange in pairs (with four ranks 0-1 and 2-3, then 0-2
+    and 1-3), so each GPU talks to one peer at a time; the bytes moved are
+    the same as the default exchange with every peer at once, in twice the
+    rounds. Pays off where pulling from several peers together shares a
+    link's bandwidth (PCIe). None takes the model profile's value, else
+    off; 0 turns it off."""
 
     gil_switch_interval_s: float | None = Field(default=None, gt=0)
     """Python thread switch interval (``sys.setswitchinterval``) the worker

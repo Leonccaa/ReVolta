@@ -556,6 +556,10 @@ class PrefillLane:
             }
             if config.peer_copy_one_step_kib is not None:
                 peer_copy["one_step_bytes"] = config.peer_copy_one_step_kib << 10
+            if config.peer_copy_pairwise_min_kib:
+                peer_copy["pairwise_min_bytes"] = (
+                    config.peer_copy_pairwise_min_kib << 10
+                )
             tp_lane = init_tp_lane_group(peer_copy=peer_copy)
             logger.info(
                 "Prefill lane communicator: %s (peer-copy).", tp_lane.unique_name

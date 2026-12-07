@@ -501,6 +501,7 @@ def _fake_main(model, enabled=True):
             comm_backend="nccl",
             peer_copy_staging_mib=64,
             peer_copy_one_step_kib=None,
+            peer_copy_pairwise_min_kib=None,
             gil_switch_interval_s=None,
             comm_timing=False,
             hang_timeout_s=120.0,
@@ -708,12 +709,19 @@ def test_lane_sets_switch_interval_and_one_step(monkeypatch):
     config = vllm_config.prefill_lane_config
     config.comm_backend = "peer_copy"
     config.peer_copy_one_step_kib = 16 << 10
+    config.peer_copy_pairwise_min_kib = 4 << 10
     config.gil_switch_interval_s = 1e-4
     monkeypatch.setattr(parallel_state, "init_tp_lane_group", init_lane)
     with pytest.raises(Stop):
         PrefillLane.create(main, vllm_config)
     assert intervals == [1e-4]
     assert calls[0]["one_step_bytes"] == 16 << 20
+    assert calls[0]["pairwise_min_bytes"] == 4 << 20
+    # 0 (and None) leave the pairwise exchange off.
+    config.peer_copy_pairwise_min_kib = 0
+    with pytest.raises(Stop):
+        PrefillLane.create(main, vllm_config)
+    assert "pairwise_min_bytes" not in calls[1]
 
 
 def test_comm_timer_splits_inside_and_between(monkeypatch):

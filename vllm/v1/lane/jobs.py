@@ -34,15 +34,17 @@ def plan_chunks(
     """Split prompt tokens [start, end) into lane chunks, or None if they
     cannot be split into chunks of MIN_LANE_CHUNK_TOKENS to ``limit`` tokens.
 
-    Chunk ends sit on multiples of the largest multiple of
-    ``state_block_size`` that fits in ``limit`` (a GDN state is materialized
-    at every chunk end; the scheduler puts ``end`` on a state checkpoint). A
-    piece shorter than MIN_LANE_CHUNK_TOKENS joins a neighbour, and a piece
-    longer than ``limit`` is cut into equal chunks, which then are not block
-    aligned. The scheduler admits a job only when this returns chunks.
+    With a state block, chunk ends sit on its multiples, one block per chunk
+    (the scheduler puts ``end`` on a state checkpoint); each forward then
+    takes as many consecutive chunks as fit its tier's limit
+    (``next_chunk_end``), so a larger tier runs longer forwards. Without one,
+    they sit on multiples of ``limit``. A piece shorter than
+    MIN_LANE_CHUNK_TOKENS joins a neighbour, and a piece longer than
+    ``limit`` (a state block larger than it) is cut into equal chunks, which
+    then are not block aligned. The scheduler admits a job only when this
+    returns chunks.
     """
-    align = state_block_size or 1
-    step = max(limit // align * align, align)
+    step = state_block_size or limit
     bounds = [start, *range((start // step + 1) * step, end, step), end]
     while len(bounds) > 2:
         short = next(
@@ -68,11 +70,12 @@ def plan_chunks(
 
 
 def aligned_chunk_sizes(limit: int, state_block_size: int | None) -> list[int]:
-    """The chunk sizes ``plan_chunks`` gives a job whose start and end sit on
-    state checkpoints: every multiple of the state block up to its step, or,
-    with a state block larger than ``limit``, the equal parts it cuts each
-    block into. Without a state block chunks can have any size, and only
-    ``limit`` is returned."""
+    """The forward sizes a tier of this ``limit`` runs for a job whose start
+    and end sit on state checkpoints (its planned chunks merged by
+    ``next_chunk_end``): every multiple of the state block up to the limit,
+    or, with a state block larger than ``limit``, the equal parts
+    ``plan_chunks`` cuts each block into. Without a state block chunks can
+    have any size, and only ``limit`` is returned."""
     if not state_block_size:
         return [limit]
     if state_block_size > limit:
@@ -88,11 +91,12 @@ def next_chunk_end(chunks: list[tuple[int, int]], i: int, limit: int) -> int:
     """Index after the last of the planned chunks, from ``chunks[i]`` on,
     that one forward of at most ``limit`` tokens runs.
 
-    The lane plans a job once with its smallest chunk limit and decides,
-    chunk by chunk, how many of the planned chunks the next forward takes:
-    one on a restricted tier, as many as fit in the full tier's limit
-    there. Every forward thus starts and ends on a planned boundary and keeps
-    the planned rules (minimum size, state alignment, the job's end).
+    The lane plans a job once (one state block per chunk where the model
+    has state blocks) and decides, forward by forward, how many of the
+    planned chunks the next forward takes: as many as fit in the limit of the
+    tier it runs on. Every forward thus starts and ends on a planned boundary
+    and keeps the planned rules (minimum size, state alignment, the job's
+    end).
     """
     lo = chunks[i][0]
     j = i + 1

@@ -54,12 +54,20 @@ def _contiguous(chunks, start, end):
 
 
 def test_chunks_on_state_blocks():
-    # 816-token state blocks, 4096-token chunks: stride 4080 (5 blocks). The
-    # scheduler's end is a state checkpoint (12 blocks).
+    # 816-token state blocks: one block per planned chunk. The scheduler's
+    # end is a state checkpoint (12 blocks).
     end = 12 * 816
     chunks = plan_chunks(0, end, limit=4096, state_block_size=816)
-    assert [hi for _, hi in chunks] == [4080, 8160, end]
+    assert [hi for _, hi in chunks] == [816 * k for k in range(1, 13)]
     _contiguous(chunks, 0, end)
+    # Each forward merges blocks up to its tier's limit: 4096 takes five
+    # (4080), 8192 ten (8160).
+    for limit, ends in ((4096, [4080, 8160, end]), (8192, [8160, end])):
+        got, i = [], 0
+        while i < len(chunks):
+            i = next_chunk_end(chunks, i, limit)
+            got.append(chunks[i - 1][1])
+        assert got == ends
 
 
 def test_all_chunks_within_bounds():
@@ -111,12 +119,18 @@ def test_aligned_chunk_sizes(limit, block, sizes):
 
 @pytest.mark.parametrize("limit, block", [(8192, 1072), (4896, 1632), (1000, 1072)])
 def test_aligned_jobs_plan_only_aligned_chunk_sizes(limit, block):
-    # What the restricted tiers warm up covers every chunk such jobs plan.
+    # What a tier warms up covers every forward such jobs run on it: the
+    # planned chunks merged up to the tier's limit.
     sizes = set(aligned_chunk_sizes(limit, block))
     for start in range(0, 6 * block, block):
         for end in range(start + block, start + 30 * block, block):
             chunks = plan_chunks(start, end, limit=limit, state_block_size=block)
-            assert chunks and {hi - lo for lo, hi in chunks} <= sizes
+            assert chunks
+            i = 0
+            while i < len(chunks):
+                j = next_chunk_end(chunks, i, limit)
+                assert chunks[j - 1][1] - chunks[i][0] in sizes
+                i = j
 
 
 def test_ranges_that_cannot_be_split_are_refused():

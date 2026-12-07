@@ -429,6 +429,7 @@ def test_lane_off_without_warmup_when_memory_is_short(monkeypatch, reserve, esti
     monkeypatch.setattr(prefill, "_any_rank", any_rank)
     lane = object.__new__(PrefillLane)
     lane.tiers = []
+    lane.tiers_ran_before_kv = False
     lane._comm_timer = None
     lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
     lane.post_kv_reserve = reserve
@@ -543,6 +544,97 @@ def test_restricted_tiers_warm_up_every_planned_chunk_size(monkeypatch, full_sms
 
 
 @pytest.mark.parametrize(
+    "reserve, fixed_kv, ran",
+    [
+        # No reserve given: the estimate from the start-up peak, as before.
+        (None, 0, False),
+        # A reserve given and the KV cache sized by profiling: each restricted
+        # tier runs once at its chunk limit before profiling.
+        (256, 0, True),
+        # A fixed KV cache size leaves no room for what they keep.
+        (256, 1 << 30, False),
+    ],
+)
+def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
+    monkeypatch, reserve, fixed_kv, ran
+):
+    import vllm.v1.worker.workspace as ws
+    from vllm.v1.lane import prefill
+
+    MiB = 1 << 20
+    monkeypatch.setattr(ws, "WorkspaceManager", lambda *a, **k: None)
+    monkeypatch.setattr(
+        prefill,
+        "LaneRuntime",
+        lambda *a, **k: SimpleNamespace(call=lambda fn, *args: fn(*args)),
+    )
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: contextlib.nullcontext())
+    monkeypatch.setattr(torch, "empty", lambda *a, **k: None)
+    warmups: list[tuple[int, bool]] = []
+
+    def warmup(num_tokens: int, profile: bool) -> int:
+        warmups.append((num_tokens, profile))
+        return (800 if len(warmups) == 1 else 900) * MiB
+
+    runner = SimpleNamespace(
+        reserve_buffers=lambda n: None, warmup=warmup, state_block_size=1072
+    )
+    monkeypatch.setattr(prefill, "PrefillLaneRunner", lambda main: runner)
+    released: list[int] = []
+    tiers = [
+        SimpleNamespace(
+            sms=sms, stream=_FakeStream(), release=lambda s=sms: released.append(s)
+        )
+        for sms in (80, 48, 24)
+    ]
+    main = SimpleNamespace(
+        device=torch.device("cpu"),
+        vllm_config=SimpleNamespace(
+            prefill_lane_config=SimpleNamespace(
+                hang_timeout_s=0, comm_timing=False, post_kv_reserve_mib=reserve
+            ),
+            cache_config=SimpleNamespace(kv_cache_memory_bytes=fixed_kv),
+        ),
+    )
+    lane = PrefillLane(main, tiers, (4096, 8192))
+
+    assert lane.tiers_ran_before_kv is ran
+    if ran:
+        assert warmups == [(8192, True), (4096, True), (4096, True)]
+        assert lane.activation_peak == 900 * MiB
+        # The given reserve is the estimate the start-up check uses too.
+        assert lane.estimated_need_mib == lane.post_kv_reserve == 256
+    else:
+        assert warmups == [(8192, True)]
+        assert lane.activation_peak == 800 * MiB
+        assert lane.estimated_need_mib == 600
+        assert lane.post_kv_reserve == (600 if reserve is None else reserve)
+    # Streams that ran stay until the process exits.
+    lane._release_restricted_tiers()
+    assert released == ([] if ran else [48, 24])
+
+
+def test_lane_reserves_the_draft_models_buffers_too(monkeypatch):
+    # The draft's KV-only prefill only runs after the KV cache exists; its
+    # scratch (an MTP layer's own top-k buffer) is created before it.
+    from vllm.v1.lane import prefill
+
+    reserved: list[tuple[str, int]] = []
+    monkeypatch.setattr(
+        prefill, "lane_reserve", lambda model: lambda m, n: reserved.append((m, n))
+    )
+    runner = object.__new__(PrefillLaneRunner)
+    runner.model = "target"
+    runner.speculator = SimpleNamespace(model="draft")
+    runner.reserve_buffers(8192)
+    assert reserved == [("target", 8192), ("draft", 8192)]
+    reserved.clear()
+    runner.speculator = None
+    runner.reserve_buffers(8192)
+    assert reserved == [("target", 8192)]
+
+
+@pytest.mark.parametrize(
     "free_mib, headroom_mib, ready",
     [
         # 800 MiB profiled peak + 512 MiB reserve = 1312 MiB needed.
@@ -568,6 +660,7 @@ def test_lane_precheck_counts_peak_and_main_headroom(
     monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
     lane = object.__new__(PrefillLane)
     lane.tiers = []
+    lane.tiers_ran_before_kv = False
     lane._comm_timer = None
     lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
     lane.post_kv_reserve = 512
@@ -1154,6 +1247,7 @@ def test_lane_off_when_host_kv_has_no_lane_view(monkeypatch):
     # The geometry fell back to the static hot pool: no rank warms up.
     lane = object.__new__(PrefillLane)
     lane.tiers = []
+    lane.tiers_ran_before_kv = False
     lane._comm_timer = None
     lane.main = SimpleNamespace(
         device=torch.device("cpu"), host_history=SimpleNamespace(lane_view=None)

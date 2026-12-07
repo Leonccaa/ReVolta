@@ -374,12 +374,18 @@ class PrefillLaneRunner(GPUModelRunner):
 
     def reserve_buffers(self, max_tokens: int) -> None:
         """Create the model's lane buffers that the profile warm-up does not
-        reach, for chunks of up to ``max_tokens`` (the draft model only
-        prefills its context in the lane: KV-only MTP prefill or DFlash
-        context K/V, neither of which uses attention scratch)."""
+        reach, for chunks of up to ``max_tokens``, and the draft model's: the
+        draft only prefills its context in the lane (KV-only MTP prefill or
+        DFlash context K/V), which the profile warm-up skips, so its scratch
+        (e.g. an MTP layer's own QSA top-k buffer) would otherwise first be
+        created after the KV cache."""
         reserve = lane_reserve(self.model)
-        if reserve is not None:
-            reserve(self.model, max_tokens)
+        if reserve is None:
+            return
+        reserve(self.model, max_tokens)
+        draft = getattr(self.speculator, "model", None)
+        if draft is not None:
+            reserve(draft, max_tokens)
 
     def warmup(self, num_tokens: int, profile: bool) -> int:
         """One dummy chunk of ``num_tokens``; returns its transient peak.
@@ -574,18 +580,35 @@ class PrefillLane:
         self.activation_peak: int = self.runtime.call(
             self.runner.warmup, self.full_chunk_limit, True
         )
+        reserve = main.vllm_config.prefill_lane_config.post_kv_reserve_mib
+        # With a reserve given (by the user or the model profile) and the KV
+        # cache sized by profiling, each restricted tier also runs once here:
+        # what a stream allocates on first use (library workspaces) is then
+        # counted by profiling, and the reserve only covers what needs the KV
+        # cache. Its stream then stays until the process exits, as the full
+        # tier's does. A fixed KV cache size would not leave room for it.
+        self.tiers_ran_before_kv = (
+            reserve is not None
+            and not main.vllm_config.cache_config.kv_cache_memory_bytes
+        )
+        if self.tiers_ran_before_kv:
+            self.activation_peak = max(
+                self.activation_peak,
+                self.runtime.call(self._warm_restricted_tiers, True),
+            )
         # Memory profiling counts this peak (the lane's activations coexist
         # with the main forward's), so the KV cache leaves it free. What the
         # lane needs on top only appears once the KV cache exists: buffers
         # bound to it and a larger peak of a forward with attention. Measured
         # on V100 TP4/DCP2 Host KV (QFN NVFP4, 8192-token full-GPU chunks):
-        # 0.82 GiB peak here, 0.53 GiB more after the KV cache.
-        peak_mib = -(-self.activation_peak >> 20)
-        self.estimated_need_mib = max(512, peak_mib * 3 // 4)
-        reserve = main.vllm_config.prefill_lane_config.post_kv_reserve_mib
-        self.post_kv_reserve: int = (
-            self.estimated_need_mib if reserve is None else reserve
+        # 0.82 GiB peak here, 0.53 GiB more after the KV cache. A given
+        # reserve is the estimate too, so the placeholder and the check in
+        # finish_setup agree.
+        estimate = max(512, -(-self.activation_peak >> 20) * 3 // 4)
+        self.estimated_need_mib: int = (
+            reserve if reserve is not None and self.tiers_ran_before_kv else estimate
         )
+        self.post_kv_reserve: int = estimate if reserve is None else reserve
         # What the main path still needs after the KV cache that no profile
         # set aside (only with a fixed KV cache size; see gpu_worker).
         self.main_headroom = 0
@@ -807,15 +830,7 @@ class PrefillLane:
                 for size in aligned_chunk_sizes(self.full_chunk_limit, block):
                     if size != self.full_chunk_limit:
                         peak = max(peak, self.runner.warmup(size, False))
-            for tier in self.tiers[1:]:
-                with torch.cuda.stream(tier.stream):
-                    tier.stream.wait_stream(self.scope.stream)
-                    # At the chunk limit first, so what the tier allocates on
-                    # first use (e.g. per-stream library workspaces) is counted.
-                    peak = max(peak, self.runner.warmup(self.chunk_limit, False))
-                    for size in aligned_chunk_sizes(self.chunk_limit, block):
-                        if size != self.chunk_limit:
-                            peak = max(peak, self.runner.warmup(size, False))
+            peak = max(peak, self._warm_restricted_tiers(False))
             self.scope.freeze()
             self.workspace.lock()
             return torch.accelerator.memory_allocated(device) - before, peak
@@ -1023,8 +1038,30 @@ class PrefillLane:
             faulthandler.dump_traceback(file=sys.stderr, all_threads=True)
             os._exit(70)
 
+    def _warm_restricted_tiers(self, profile: bool) -> int:
+        """Run each restricted tier on its stream; returns the largest peak.
+
+        At the chunk limit first, so what the tier allocates on first use
+        (e.g. per-stream library workspaces) is counted. ``profile`` (before
+        the KV cache) stops there; after it, every planned chunk size runs."""
+        block = self.runner.state_block_size
+        peak = 0
+        for tier in self.tiers[1:]:
+            with torch.cuda.stream(tier.stream):
+                tier.stream.wait_stream(self.scope.stream)
+                peak = max(peak, self.runner.warmup(self.chunk_limit, profile))
+                if profile:
+                    continue
+                for size in aligned_chunk_sizes(self.chunk_limit, block):
+                    if size != self.chunk_limit:
+                        peak = max(peak, self.runner.warmup(size, False))
+        return peak
+
     def _release_restricted_tiers(self) -> None:
-        # Before setup() nothing has run on the restricted tiers' streams.
+        # Before setup() nothing has run on the restricted tiers' streams,
+        # unless they ran before the KV cache.
+        if self.tiers_ran_before_kv:
+            return
         for tier in self.tiers[1:]:
             tier.release()
 

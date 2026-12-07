@@ -229,6 +229,8 @@ How the decode figures were measured: N concurrent streamed chat requests, each 
 
 Prompt processing on PCIe is bounded by the two full-width all-reduces per layer: they already run at about the rate of the links and take about 30% of a 4K prefill.
 
+HyperConnection sequence parallelism (`--enable-hc-sp`) is on by default on PCIe, as on NVLink: prompt chunks of at least 4,096 tokens without decode rows split the HyperConnection rows across the GPUs. On the machine above with the FP8 checkpoint and MTP3, it took the first token of an idle 16K and 64K prompt from 2.61 and 11.05 s to 2.40 and 10.09 s. Decode, a mixed load of long prompts and decoding requests (time per output token), GSM8K, GPU memory and the KV cache were unchanged; a start with warm compile caches took about 20 s longer. `--no-enable-hc-sp` turns it off. With the custom all-reduce off or `VLLM_SM70_INTERCONNECT=nccl` it stays off by default; that case was not measured.
+
 ### NVLink
 
 On four V100s with direct NVLink between all six GPU pairs, the profile also takes the NVLink paths for this model with NVFP4 and FP8 weights: the low-latency hyper-connection projection for 1 to 64 rows (with smaller shard packs instead of the replicated packs) and, for long prompts, a TP4 peer reduction with an overlapped all-gather. The startup lines `SM70 HC LL enabled: six direct NVLink pairs and peer atomics` and `HC prefill TP4 peer reduction enabled` show that the paths were admitted.

@@ -172,6 +172,17 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         )
 
     @classmethod
+    def hc_sp_default(cls, model_config: Any, mode: "InterconnectMode") -> bool:
+        """HC sequence parallelism also on PCIe (the pex_p2p mode, which the
+        frontend selects unless the custom all-reduce is off or NCCL is
+        requested). On four PCIe V100s, FP8 with MTP3, it took the idle first
+        token at 16K and 64K tokens from 2.61 and 11.05 s to 2.40 and 10.09 s
+        and left decode, mixed-load TPOT, GSM8K, memory and the KV cache
+        unchanged; a warm start took about 20 s longer. With collectives
+        through NCCL only (no_p2p) it was not measured."""
+        return mode == "pex_p2p" or cls.nvlink_auto_profile(model_config, mode)
+
+    @classmethod
     def mtp_defaults_to_async_scheduling(
         cls, model_config: Any, mode: "InterconnectMode"
     ) -> bool:

@@ -2118,15 +2118,20 @@ class VllmConfig:
                 model_profile.refine_config(self, ctx)
                 qwen_qsa_profile = model_profile.QWEN_QSA_POLICY
             apply_revolta_kernel_profile(self.kernel_config, enabled=qwen_qsa_profile)
-        nvlink_profile = (
+        speculative_profile = (
             qwen_qsa_profile
             and self.speculative_config is not None
             and self.speculative_config.method in ("mtp", "dflash")
-            and model_profile.nvlink_auto_profile(self.model_config, interconnect_mode)
+        )
+        nvlink_profile = speculative_profile and model_profile.nvlink_auto_profile(
+            self.model_config, interconnect_mode
+        )
+        hc_sp_profile = speculative_profile and model_profile.hc_sp_default(
+            self.model_config, interconnect_mode
         )
         hc_sp_explicit = self.parallel_config.enable_hc_sp is not None
         if not hc_sp_explicit:
-            self.parallel_config.enable_hc_sp = nvlink_profile
+            self.parallel_config.enable_hc_sp = hc_sp_profile
         if self.kernel_config.qsa_dcp_index_shard is None:
             self.kernel_config.qsa_dcp_index_shard = False
             spec = self.speculative_config
@@ -2473,6 +2478,7 @@ class VllmConfig:
                 )
         if nvlink_profile:
             config_values.update(apply_revolta_nvlink_kernel_profile(self))
+        if nvlink_profile or hc_sp_profile:
             config_values["enable_hc_sp"] = {
                 "value": self.parallel_config.enable_hc_sp,
                 "source": "explicit" if hc_sp_explicit else "profile",

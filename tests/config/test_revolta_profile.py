@@ -371,6 +371,28 @@ def test_qwen4_35b_fp8_takes_the_nvlink_profile(
     assert (os.environ.get("VLLM_SM70_NVLINK_HC") == "1") is expected
 
 
+@pytest.mark.parametrize(
+    ("config", "mode", "expected"),
+    [
+        (lambda: _qwen4_35b("fp8"), "pex_p2p", True),
+        (lambda: _qwen4_35b("fp8"), "nvlink", True),
+        (lambda: _qwen4_35b("fp8"), "no_p2p", False),
+        # PCIe does not depend on the expert format; NVLink follows its profile.
+        (_qwen4_35b, "pex_p2p", True),
+        (_qwen4_35b, "nvlink", False),
+        (model, "pex_p2p", False),
+        (model, "nvlink", True),
+        (model, "no_p2p", False),
+    ],
+)
+def test_hc_sp_default_by_model_and_interconnect(
+    profile, monkeypatch, config, mode, expected
+):
+    monkeypatch.delenv("VLLM_SM70_INTERCONNECT", raising=False)
+    target = config()
+    assert model_profile(target).hc_sp_default(target, mode) is expected
+
+
 def test_qwen4_35b_native_gdn_verifier_override_survives(profile, monkeypatch):
     name = "VLLM_SM70_MTP_GDN_NATIVE_VERIFY"
     monkeypatch.setenv(name, "0")

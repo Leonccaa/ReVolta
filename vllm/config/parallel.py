@@ -323,7 +323,8 @@ class ParallelConfig:
 
     enable_hc_sp: bool | None = None
     """Shard Flash-Next HC and PLE rows in large compiled prefill batches.
-    Unset lets the ReVolta profile select it for direct NVLink TP4."""
+    Unset lets the model's ReVolta profile select it for MTP or DFlash
+    serving: on direct NVLink TP4, and for Qwen4-35B-A3B also on PCIe."""
 
     decode_context_parallel_size: int = 1
     """Number of decode context parallel groups, because the world size does

@@ -84,6 +84,7 @@ Keys of `long_context_kv` in `--kernel-config` (all inert while `enabled` is `fa
 | `host_pool_gib`, `host_pool_tokens` | float, int | none | > 0 | Older sizing of the main K/V pool only; with `cpu_bytes_to_use` the two are added into one store. Use `host_store_gib` instead. | 0.2.0 | experimental |
 | `main_kv_placement` | string | `host` | `host`, `gpu` | Leave at `host`. `gpu` is a comparison setting that keeps the main K/V on the GPU; a CPU pool behind the connector then needs its own `cpu_bytes_to_use` (or remove `--kv-transfer-config`). | 0.2.0 | experimental |
 | `draft_main_placement` | string | `host` | `host`, `gpu` | See [MTP draft placement](kv-offload.md#mtp-draft-placement). | 0.2.0 | experimental |
+| `host_kv_dedup_replicas` | bool | `true` | | At DCP1 with tensor parallel twice the KV heads, the two ranks of a KV head share one half-row host copy of the target's main K/V. No effect in other configurations. Part of the SSD page identity. See [DCP1 replica dedup](host-kv.md#dcp1-replica-dedup). | 0.2.2 | experimental |
 | `hot_pool_gib` | float or `"auto"` | unset (auto) | > 0 | Guaranteed minimum of hot slots, from a per-GPU GiB budget; not an upper limit. | 0.2.0 | experimental |
 | `hot_pool_ratio` | float | unset | (0, 1] | Guaranteed minimum of hot slots as a fraction of the host pool's tokens per rank. Not together with `hot_pool_gib`. | 0.2.0 | experimental |
 | `prefill_staging_gib` | float | `0` | ≥ 0 | GPU memory per GPU reserved for staging history during appended prefill. | 0.2.0 | experimental |

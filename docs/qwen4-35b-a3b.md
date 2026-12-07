@@ -281,7 +281,7 @@ Measured per card: 13.14 GiB of weights, a KV cache of 1.38 GiB (181,862 tokens)
 
 - The margin is small. Some 16 GB cards report about 16,160 MiB in total, which leaves less.
 - A first start with an empty compile cache needed more memory for a few seconds (up to about 17.5 GB in our runs) and may run out of memory on a 16 GB card; start it again.
-- Longer contexts or more requests need Host KV, which this model does not support yet (see Known limits).
+- Longer contexts or more requests need Host KV. Host KV with DCP1 is experimental for this model and was tested on 32 GB cards only (see Known limits).
 
 **Four cards (TP4).** Not run. From the pool sizes measured on 32 GB cards, the NVFP4 checkpoint needs about 10.9 GiB per card outside the KV cache, which leaves about 3.3 GiB of a 16 GB card at `--gpu-memory-utilization 0.90`: about 0.50 million tokens with INT8 KV and 0.28 million with FP16, that is, about 3.8 and 2.2 requests at the full 131K context. `VLLM_SM70_QWEN38_GDN_NO_PACK=1` gives back about 0.36 GiB per card for under 2% of decode speed. The FP8 checkpoint does not fit.
 
@@ -292,7 +292,7 @@ Measured per card: 13.14 GiB of weights, a KV cache of 1.38 GiB (181,862 tokens)
 - With the recommended MTP schedule, 8 requests decode slower than with a maximum of 2 drafts, although both draft one token there: 3.6% on PCIe with thinking, 7.6% on PCIe without thinking and 8.7% on NVLink without thinking ([#454](https://github.com/Leonccaa/ReVolta/issues/454)).
 - Switching between DFlash2 at low concurrency and MTP at high concurrency within one server is not supported; choose one per deployment.
 - A separate vision-encoder instance (encoder disaggregation) recognizes this architecture, covered by CPU tests only; it has not been run with this model. With a separate encoder, an image request that has no embedding from the encoder stops the engine ([#450](https://github.com/Leonccaa/ReVolta/issues/450), seen with Qwen3.8 Flash-Next).
-- Validated with the GPU KV cache and up to 128K context. Host KV does not support this model yet; KV offloading to CPU memory through the OffloadingConnector works. Decode context parallelism and longer contexts have not been tried with this model.
+- Validated with the GPU KV cache and up to 128K context. Host KV runs with TP4 and DCP1 as an experimental configuration ([DCP1 replica dedup](host-kv.md#dcp1-replica-dedup)); it is not part of a release acceptance. KV offloading to CPU memory through the OffloadingConnector works.
 
 ## See also
 

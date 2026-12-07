@@ -490,6 +490,19 @@ def test_prefill_lane_sees_no_hc_prefill_peer(monkeypatch):
         assert not peer.hc_prefill_peer_active()
 
 
+def test_lane_sp_view_release_removes_its_compile_hook():
+    # The view's bytecode hook would keep it (and its compiled code) alive
+    # after the lane stops.
+    cleaned: list[bool] = []
+    lm = object.__new__(model.Qwen4ExpForCausalLM)
+    view = SimpleNamespace(cleanup=lambda: cleaned.append(True))
+    object.__setattr__(lm, "_hc_sp_lane_model", view)
+    lm.release_hc_sp_lane_model()
+    assert cleaned == [True] and "_hc_sp_lane_model" not in lm.__dict__
+    lm.release_hc_sp_lane_model()
+    assert cleaned == [True]
+
+
 def test_main_and_lane_sp_views_swap_their_own_forward():
     # The compile wrapper runs a view by swapping its compiled code into its
     # class's forward. The main path and the lane run their views at the same

@@ -1036,10 +1036,30 @@ def test_lane_shutdown_restores_the_switch_interval(monkeypatch):
     lane.runtime = SimpleNamespace(shutdown=lambda stop_jobs: None)
     lane._watchdog_stop = threading.Event()
     lane._switch_interval_before = 0.005
-    lane.runner = SimpleNamespace(host_history=None)
+    lane.runner = SimpleNamespace(host_history=None, _hc_sp_enabled=False)
     lane.scope = SimpleNamespace(state=SimpleNamespace(clear=lambda: None))
     lane.shutdown()
     assert intervals == [0.005]
+
+
+def test_lane_shutdown_releases_its_sp_view(monkeypatch):
+    # A lane that stops (also when it turns itself off after its warm-up)
+    # drops its compiled SP view once its thread has exited.
+    import threading
+
+    from vllm.distributed import parallel_state
+
+    monkeypatch.setattr(parallel_state, "abort_tp_lane_collectives", lambda: None)
+    order: list[str] = []
+    lane = object.__new__(PrefillLane)
+    lane.runtime = SimpleNamespace(shutdown=lambda stop_jobs: order.append("join"))
+    lane._watchdog_stop = threading.Event()
+    lane._switch_interval_before = None
+    model = SimpleNamespace(release_hc_sp_lane_model=lambda: order.append("release"))
+    lane.runner = SimpleNamespace(host_history=None, _hc_sp_enabled=True, model=model)
+    lane.scope = SimpleNamespace(state=SimpleNamespace(clear=lambda: None))
+    lane.shutdown()
+    assert order == ["join", "release"]
 
 
 def test_lane_off_on_every_rank_when_one_rank_fails(monkeypatch):

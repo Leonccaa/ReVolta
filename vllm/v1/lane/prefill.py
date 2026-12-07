@@ -998,3 +998,5 @@ class PrefillLane:
         # The lane thread has exited; its layer bindings (host KV: views of
         # the host pages) go before the main runner closes the store.
         self.scope.state.clear()
+        if self.runner._hc_sp_enabled:
+            self.runner.model.release_hc_sp_lane_model()

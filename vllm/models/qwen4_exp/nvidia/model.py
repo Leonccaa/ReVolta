@@ -1573,6 +1573,13 @@ class Qwen4ExpForCausalLM(
             )
         object.__setattr__(self, "_hc_sp_lane_model", backbone)
 
+    def release_hc_sp_lane_model(self) -> None:
+        """Drop the lane's view once the lane has stopped: its compile hook
+        would keep it alive."""
+        view = self.__dict__.pop("_hc_sp_lane_model", None)
+        if view is not None:
+            view.cleanup()
+
     def _hc_sp_compile_config(self) -> VllmConfig:
         config = copy.copy(self.vllm_config)
         config.compilation_config = copy.copy(config.compilation_config)
@@ -2165,6 +2172,9 @@ class Qwen4ExpForConditionalGeneration(
 
     def prepare_hc_sp_lane_model(self) -> None:
         self.language_model.prepare_hc_sp_lane_model()
+
+    def release_hc_sp_lane_model(self) -> None:
+        self.language_model.release_hc_sp_lane_model()
 
     def prepare_sm70_decode_graph_model(self) -> bool:
         """Forward decode compiler setup to the wrapped language model."""

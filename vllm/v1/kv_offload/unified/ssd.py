@@ -1237,13 +1237,8 @@ class UnitSsdStore:
             else:
                 handles[key] = handle
         kinds = tuple(self.table.kind_for_key(key) for key in missing)
-        cost = sum(self.table.page_slots(kind) for kind in kinds) + sum(
-            self.table.reclaimable_slots(self.table.get(h)) for h in handles.values()
-        )
-        if self.table.net_headroom() < cost:
-            pins.close()
-            self.events["prefetch_no_headroom"] += 1
-            return False
+        # Pin resident sources before the ledger measures headroom and reclaims
+        # retired history bindings for the missing pages.
         for handle in handles.values():
             self.table.pin(handle, owner)
         ledger = self.table.reservation_ledger
@@ -1251,10 +1246,15 @@ class UnitSsdStore:
             len(missing), "unit_prefetch", writeback=False, kinds=kinds
         )
         if fresh is None:
+            no_headroom = self.table.net_headroom() < sum(
+                self.table.page_slots(kind) for kind in kinds
+            )
             for handle in handles.values():
                 self.table.release(handle, owner)
             pins.close()
-            self.events["prefetch_reservation_failed"] += 1
+            self.events[
+                "prefetch_no_headroom" if no_headroom else "prefetch_reservation_failed"
+            ] += 1
             return False
         for key, handle in zip(missing, fresh):
             self.table.install_loading(handle, key)

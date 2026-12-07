@@ -49,7 +49,13 @@ from vllm.v1.core.sched.output import (
 )
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.lane import lane_unsupported_reason, prefill_lane_chunk_limits
-from vllm.v1.lane.jobs import LaneJob, LaneReport, next_chunk_end, plan_chunks
+from vllm.v1.lane.jobs import (
+    LaneJob,
+    LaneReport,
+    aligned_chunk_sizes,
+    next_chunk_end,
+    plan_chunks,
+)
 from vllm.v1.lane.runtime import LaneRuntime
 from vllm.v1.lane.scope import RunnerScope, lane_reserve, lane_support, scoped_set
 from vllm.v1.worker.gpu.attn_utils import init_attn_backend
@@ -710,12 +716,19 @@ class PrefillLane:
             before = torch.accelerator.memory_allocated(device)
             self.runner.init_kv_cache_from_main(self.full_chunk_limit)
             peak = self.runner.warmup(self.full_chunk_limit, False)
-            # Each restricted tier's stream once, so what it allocates on
-            # first use (e.g. per-stream library workspaces) is counted here.
+            # Each restricted tier at its chunk limit, so what it allocates on
+            # first use (e.g. per-stream library workspaces) is counted here,
+            # then at every chunk size it is planned to run: the first launch
+            # of a kernel in a green context waits for the kernels the main
+            # path is running, so none may be left for after the lane is ready.
+            sizes = aligned_chunk_sizes(self.chunk_limit, self.runner.state_block_size)
             for tier in self.tiers[1:]:
                 with torch.cuda.stream(tier.stream):
                     tier.stream.wait_stream(self.scope.stream)
                     peak = max(peak, self.runner.warmup(self.chunk_limit, False))
+                    for size in sizes:
+                        if size != self.chunk_limit:
+                            peak = max(peak, self.runner.warmup(size, False))
             self.scope.freeze()
             self.workspace.lock()
             return torch.accelerator.memory_allocated(device) - before, peak

@@ -67,6 +67,17 @@ def plan_chunks(
     return chunks
 
 
+def aligned_chunk_sizes(limit: int, state_block_size: int | None) -> list[int]:
+    """The chunk sizes ``plan_chunks`` gives a job whose start and end sit on
+    state checkpoints: every multiple of the state block up to its step.
+    Without a state block chunks can have any size, and only ``limit`` is
+    returned."""
+    if not state_block_size or state_block_size > limit:
+        return [limit]
+    step = limit // state_block_size * state_block_size
+    return list(range(state_block_size, step + 1, state_block_size))
+
+
 def next_chunk_end(chunks: list[tuple[int, int]], i: int, limit: int) -> int:
     """Index after the last of the planned chunks, from ``chunks[i]`` on,
     that one forward of at most ``limit`` tokens runs.

@@ -15,6 +15,7 @@ from vllm.v1.lane.jobs import (
     MIN_LANE_CHUNK_TOKENS,
     LaneJob,
     LaneReport,
+    aligned_chunk_sizes,
     next_chunk_end,
     plan_chunks,
 )
@@ -91,6 +92,28 @@ def test_state_block_larger_than_limit():
 
 def test_single_chunk():
     assert plan_chunks(0, MIN, limit=4096) == [(0, MIN)]
+
+
+@pytest.mark.parametrize(
+    "limit, block, sizes",
+    [
+        (8192, 1072, [1072 * k for k in range(1, 8)]),  # Qwen4: up to 7504
+        (4896, 1632, [1632, 3264, 4896]),  # Flash-Next
+        (2048, None, [2048]),  # no state block: any size, only the limit
+        (1000, 1072, [1000]),
+    ],
+)
+def test_aligned_chunk_sizes(limit, block, sizes):
+    assert aligned_chunk_sizes(limit, block) == sizes
+
+
+def test_aligned_jobs_plan_only_aligned_chunk_sizes():
+    # What the restricted tiers warm up covers every chunk such jobs plan.
+    sizes = set(aligned_chunk_sizes(8192, 1072))
+    for start in range(0, 6 * 1072, 1072):
+        for end in range(start + 1072, start + 30 * 1072, 1072):
+            chunks = plan_chunks(start, end, limit=8192, state_block_size=1072)
+            assert chunks and {hi - lo for lo, hi in chunks} <= sizes
 
 
 def test_ranges_that_cannot_be_split_are_refused():
@@ -407,6 +430,56 @@ def test_lane_reserve_covers_only_what_profiling_did_not(
     lane.shutdown = lambda: shut.append(True)
     assert lane.finish_setup() is ready
     assert shut == ([] if ready else [True])
+
+
+def test_restricted_tiers_warm_up_every_planned_chunk_size(monkeypatch):
+    # A kernel's first launch in a green context waits for the main path's
+    # running kernels: every size a restricted tier runs is warmed up first.
+    from contextlib import nullcontext
+
+    from vllm.v1.lane import prefill
+
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda d: (1 << 40, 0))
+    monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda d: 0)
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: nullcontext())
+    monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
+    seen: list[int] = []
+    stream = SimpleNamespace(wait_stream=lambda other: None)
+    lane = object.__new__(PrefillLane)
+    lane.tiers = [
+        SimpleNamespace(sms=80, total_sms=80, stream=stream),
+        SimpleNamespace(sms=48, total_sms=80, stream=stream),
+        SimpleNamespace(sms=24, total_sms=80, stream=stream),
+    ]
+    lane._comm_timer = None
+    lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
+    lane.post_kv_reserve = 512
+    lane.estimated_need_mib = 512
+    lane.activation_peak = 0
+    lane.main_headroom = 0
+    lane.hang_timeout_s = 0
+    lane.comm_timing = False
+    lane.chunk_limit = lane.full_chunk_limit = 8192
+    lane._post_kv_placeholder = torch.empty(1)
+    lane.scope = SimpleNamespace(
+        stream=stream, reserved_bytes=lambda: 0, freeze=lambda: None
+    )
+    lane.workspace = SimpleNamespace(lock=lambda: None)
+
+    def warmup(num_tokens: int, profile: bool) -> int:
+        seen.append(num_tokens)
+        return 0
+
+    lane.runner = SimpleNamespace(
+        state_block_size=1072,
+        init_kv_cache_from_main=lambda n: None,
+        warmup=warmup,
+    )
+    lane.runtime = SimpleNamespace(call=lambda fn: fn())
+    assert lane.finish_setup()
+    restricted = [8192, *(1072 * k for k in range(1, 8))]
+    assert seen == [8192, *restricted, *restricted]
 
 
 @pytest.mark.parametrize(

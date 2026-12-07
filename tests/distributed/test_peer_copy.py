@@ -60,9 +60,12 @@ def _collectives_worker(comm: PeerCopyCommunicator) -> None:
         # capacity (64, 33) takes several rounds.
         for shape in ((7,), (3, 5), (64, 33)):
             inputs = [_payload(rank, shape, dtype) for rank in range(world)]
-            expected = inputs[0].clone()
-            for other in inputs[1:]:
-                expected += other
+            if comm.pairwise_min_bytes is not None and world == 4:
+                expected = (inputs[0] + inputs[1]) + (inputs[2] + inputs[3])
+            else:
+                expected = inputs[0].clone()
+                for other in inputs[1:]:
+                    expected += other
             got = comm.all_reduce(inputs[comm.rank].clone())
             assert got.shape == expected.shape
             assert torch.equal(got, expected)
@@ -105,15 +108,18 @@ def _collectives_worker(comm: PeerCopyCommunicator) -> None:
 
 
 @pytest.mark.parametrize("world_size", [2, 4])
-@pytest.mark.parametrize("one_step_bytes", [0, 1 << 30])
+@pytest.mark.parametrize(
+    ("one_step_bytes", "pairwise_min_bytes"), [(0, None), (1 << 30, None), (0, 0)]
+)
 @pytest.mark.parametrize("capacity_bytes", [256, 1 << 20])
 def test_collectives_match_direct_computation(
-    world_size, one_step_bytes, capacity_bytes
+    world_size, one_step_bytes, pairwise_min_bytes, capacity_bytes
 ):
     _run(
         _collectives_worker,
         world_size,
         one_step_bytes=one_step_bytes,
+        pairwise_min_bytes=pairwise_min_bytes,
         capacity_bytes=capacity_bytes,
     )
 
@@ -200,3 +206,20 @@ def test_group_coordinator_uses_peer_copy_only():
     for process in processes:
         process.join(120)
     assert [process.exitcode for process in processes] == [0, 0]
+
+
+def test_refuses_graph_capture(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm.distributed.device_communicators import peer_copy
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with pytest.raises(RuntimeError, match="splitting op"):
+        peer_copy._not_capturing()
+
+
+def test_collective_ops_are_registered() -> None:
+    from vllm.distributed.parallel_state import COLLECTIVE_OPS
+
+    for name in COLLECTIVE_OPS:
+        namespace, op = name.split("::")
+        assert hasattr(getattr(torch.ops, namespace), op), name

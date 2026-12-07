@@ -378,6 +378,22 @@ def patched_fused_scaled_matmul_reduce_scatter(
     )
 
 
+# The custom ops above that run a collective of a group's communicator. Under
+# peer-copy groups each needs the CPU between steps: graphs must split at them.
+COLLECTIVE_OPS = tuple(
+    f"vllm::{name}"
+    for name in (
+        "all_reduce",
+        "all_reduce_sum2",
+        "sm70_tp2_all_reduce_gemma_rms_norm",
+        "sm70_tp4_reduce_scatter_gemma_rms_norm_all_gather",
+        "sm70_awq_mlp_down_tile_all_reduce",
+        "sm70_awq_mlp_down_tile_gemm_reduce",
+        "reduce_scatter",
+        "all_gather",
+    )
+)
+
 direct_register_custom_op(
     op_name="all_reduce",
     op_func=all_reduce,

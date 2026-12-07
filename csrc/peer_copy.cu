@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <chrono>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -51,6 +52,8 @@ struct Group {
   double timeout_s;
   int64_t capacity;
   int64_t one_step_bytes;
+  // Negative: never pair ranks up.
+  int64_t pairwise_min_bytes;
   const std::vector<torch::Tensor>& staging;
 
   int64_t world() const { return static_cast<int64_t>(staging.size()); }
@@ -72,6 +75,11 @@ struct Group {
     return reinterpret_cast<cudaStream_t*>(header + kEventsAt + rank * 16 + 8);
   }
   bool cuda() const { return staging[0].is_cuda(); }
+  bool pairwise(int64_t nbytes) const {
+    const int64_t w = world();
+    return pairwise_min_bytes >= 0 && nbytes >= pairwise_min_bytes &&
+           (w & (w - 1)) == 0;
+  }
 };
 
 int64_t load(const int64_t* value) {
@@ -197,6 +205,49 @@ void sum(torch::Tensor out, const std::vector<torch::Tensor>& parts) {
   for (size_t i = 2; i < parts.size(); ++i) out.add_(parts[i]);
 }
 
+// Recursive halving, then doubling: in round d rank r trades half of its
+// range with rank r ^ d, so every rank talks to one peer per round. Partial
+// sums put the lower ranks first: every rank ends with ((x0 + x1) + (x2 + x3)).
+void reduce_pairwise(const Group& g, const torch::Tensor& flat,
+                     torch::Tensor out) {
+  int64_t lo = 0, hi = flat.numel();
+  torch::Tensor source = flat;
+  std::vector<std::pair<int64_t, int64_t>> parents;
+  int64_t distance = 1;
+  for (; distance < g.world(); distance <<= 1) {
+    parents.emplace_back(lo, hi);
+    const int64_t mid = lo + (hi - lo) / 2;
+    const bool upper = (g.rank & distance) != 0;
+    const int64_t keep_lo = upper ? mid : lo, keep_hi = upper ? hi : mid;
+    const int64_t send_lo = upper ? lo : mid, send_hi = upper ? mid : hi;
+    const int64_t offset =
+        exchange(g, source.narrow(0, send_lo, send_hi - send_lo));
+    torch::Tensor theirs =
+        slot(g, g.rank ^ distance, offset, keep_hi - keep_lo, flat);
+    torch::Tensor mine = source.narrow(0, keep_lo, keep_hi - keep_lo);
+    sum(out.narrow(0, keep_lo, keep_hi - keep_lo),
+        upper ? std::vector<torch::Tensor>{theirs, mine}
+              : std::vector<torch::Tensor>{mine, theirs});
+    source = out;
+    lo = keep_lo;
+    hi = keep_hi;
+  }
+  while (!parents.empty()) {
+    distance >>= 1;
+    const int64_t offset = exchange(g, out.narrow(0, lo, hi - lo));
+    const auto [parent_lo, parent_hi] = parents.back();
+    parents.pop_back();
+    const int64_t mid = parent_lo + (parent_hi - parent_lo) / 2;
+    const bool upper = (g.rank & distance) != 0;
+    const int64_t other_lo = upper ? parent_lo : mid;
+    const int64_t other_hi = upper ? mid : parent_hi;
+    out.narrow(0, other_lo, other_hi - other_lo)
+        .copy_(slot(g, g.rank ^ distance, offset, other_hi - other_lo, out));
+    lo = parent_lo;
+    hi = parent_hi;
+  }
+}
+
 void reduce(const Group& g, const torch::Tensor& flat, torch::Tensor out) {
   const int64_t world = g.world();
   const int64_t n = flat.numel();
@@ -212,6 +263,10 @@ void reduce(const Group& g, const torch::Tensor& flat, torch::Tensor out) {
   };
   if (n * itemsize <= g.one_step_bytes) {
     reduce_range(0, n, exchange(g, flat));
+    return;
+  }
+  if (g.pairwise(n * itemsize)) {
+    reduce_pairwise(g, flat, out);
     return;
   }
   // Each rank reduces one share of the elements, then the shares are
@@ -257,6 +312,7 @@ void exchange_parts(const Group& g, const torch::Tensor& parts, Body body) {
 
 torch::Tensor all_reduce(int64_t header, int64_t rank, double timeout_s,
                          int64_t capacity, int64_t one_step_bytes,
+                         int64_t pairwise_min_bytes,
                          std::vector<torch::Tensor> staging,
                          torch::Tensor input) {
   const Group g{reinterpret_cast<char*>(header),
@@ -264,6 +320,7 @@ torch::Tensor all_reduce(int64_t header, int64_t rank, double timeout_s,
                 timeout_s,
                 capacity,
                 one_step_bytes,
+                pairwise_min_bytes,
                 staging};
   const CallTimer timer{g.stats()};
   torch::Tensor flat = input.reshape({-1});
@@ -279,25 +336,52 @@ torch::Tensor all_reduce(int64_t header, int64_t rank, double timeout_s,
 
 // The ranks' inputs concatenated along `dim` (not negative).
 torch::Tensor all_gather(int64_t header, int64_t rank, double timeout_s,
-                         int64_t capacity, std::vector<torch::Tensor> staging,
+                         int64_t capacity, int64_t pairwise_min_bytes,
+                         std::vector<torch::Tensor> staging,
                          torch::Tensor input, int64_t dim) {
-  const Group g{
-      reinterpret_cast<char*>(header), rank, timeout_s, capacity, 0, staging};
+  const Group g{reinterpret_cast<char*>(header),
+                rank,
+                timeout_s,
+                capacity,
+                0,
+                pairwise_min_bytes,
+                staging};
   const CallTimer timer{g.stats()};
   const int64_t world = g.world();
   torch::Tensor flat = input.reshape({-1});
   torch::Tensor out = at::empty({world, flat.numel()}, flat.options());
-  for_pieces(g, flat.numel(), static_cast<int64_t>(flat.element_size()),
-             [&](int64_t lo, int64_t hi) {
-               const int64_t offset = exchange(g, flat.narrow(0, lo, hi - lo));
-               for (int64_t peer = 0; peer < world; ++peer) {
-                 out.select(0, peer)
-                     .narrow(0, lo, hi - lo)
-                     .copy_(peer == g.rank
-                                ? flat.narrow(0, lo, hi - lo)
-                                : slot(g, peer, offset, hi - lo, flat));
-               }
-             });
+  const int64_t itemsize = static_cast<int64_t>(flat.element_size());
+  if (g.pairwise(out.numel() * itemsize)) {
+    // Recursive doubling: in round d rank r trades the d rows it has with
+    // rank r ^ d. A round carries up to world / 2 rows of a piece.
+    out.select(0, g.rank).copy_(flat);
+    for_pieces(g, flat.numel(), itemsize * world / 2,
+               [&](int64_t lo, int64_t hi) {
+                 for (int64_t distance = 1; distance < world; distance <<= 1) {
+                   const int64_t mine = g.rank & ~(distance - 1);
+                   const int64_t theirs = mine ^ distance;
+                   const int64_t offset = exchange(
+                       g, out.narrow(0, mine, distance).narrow(1, lo, hi - lo));
+                   out.narrow(0, theirs, distance)
+                       .narrow(1, lo, hi - lo)
+                       .copy_(slot(g, g.rank ^ distance, offset,
+                                   distance * (hi - lo), out)
+                                  .view({distance, hi - lo}));
+                 }
+               });
+  } else {
+    for_pieces(
+        g, flat.numel(), static_cast<int64_t>(flat.element_size()),
+        [&](int64_t lo, int64_t hi) {
+          const int64_t offset = exchange(g, flat.narrow(0, lo, hi - lo));
+          for (int64_t peer = 0; peer < world; ++peer) {
+            out.select(0, peer)
+                .narrow(0, lo, hi - lo)
+                .copy_(peer == g.rank ? flat.narrow(0, lo, hi - lo)
+                                      : slot(g, peer, offset, hi - lo, flat));
+          }
+        });
+  }
   mark(g);
   std::vector<int64_t> stacked = input.sizes().vec();
   std::vector<int64_t> joined = stacked;
@@ -311,8 +395,13 @@ torch::Tensor all_gather(int64_t header, int64_t rank, double timeout_s,
 void all_to_all(int64_t header, int64_t rank, double timeout_s,
                 int64_t capacity, std::vector<torch::Tensor> staging,
                 torch::Tensor output, torch::Tensor input) {
-  const Group g{
-      reinterpret_cast<char*>(header), rank, timeout_s, capacity, 0, staging};
+  const Group g{reinterpret_cast<char*>(header),
+                rank,
+                timeout_s,
+                capacity,
+                0,
+                -1,
+                staging};
   const CallTimer timer{g.stats()};
   const int64_t world = g.world();
   torch::Tensor received = output.view({world, -1});
@@ -332,8 +421,13 @@ torch::Tensor reduce_scatter(int64_t header, int64_t rank, double timeout_s,
                              int64_t capacity,
                              std::vector<torch::Tensor> staging,
                              torch::Tensor input, int64_t dim) {
-  const Group g{
-      reinterpret_cast<char*>(header), rank, timeout_s, capacity, 0, staging};
+  const Group g{reinterpret_cast<char*>(header),
+                rank,
+                timeout_s,
+                capacity,
+                0,
+                -1,
+                staging};
   const CallTimer timer{g.stats()};
   const int64_t world = g.world();
   torch::Tensor moved = input.movedim(dim, 0).contiguous();
@@ -365,12 +459,13 @@ void close_group(int64_t header, int64_t rank) {
 TORCH_LIBRARY_FRAGMENT(_C, m) {
   m.def(
       "peer_copy_all_reduce(int header, int rank, float timeout_s, "
-      "int capacity, int one_step_bytes, Tensor[] staging, Tensor input) "
-      "-> Tensor",
+      "int capacity, int one_step_bytes, int pairwise_min_bytes, "
+      "Tensor[] staging, Tensor input) -> Tensor",
       &all_reduce);
   m.def(
       "peer_copy_all_gather(int header, int rank, float timeout_s, "
-      "int capacity, Tensor[] staging, Tensor input, int dim) -> Tensor",
+      "int capacity, int pairwise_min_bytes, Tensor[] staging, Tensor input, "
+      "int dim) -> Tensor",
       &all_gather);
   m.def(
       "peer_copy_all_to_all(int header, int rank, float timeout_s, "

@@ -35,7 +35,8 @@ import mmap
 import os
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from typing import Any
 
 import numpy as np
 import torch
@@ -51,6 +52,9 @@ logger = init_logger(__name__)
 _HEADER_BYTES = 4096
 # Each rank sleeps on a process-shared semaphore of its own in the header.
 _SEMAPHORES_AT = 2048
+# Between the counters and the semaphores, from this offset: private state of
+# the native path (csrc/peer_copy.cu).
+_NATIVE_STATE_AT = 1024
 _SEMAPHORE_BYTES = 64
 # A sleeping rank looks at the abort flag and the clock this often at least.
 _WAIT_SLICE_S = 0.05
@@ -123,11 +127,16 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         # Per rank: its round counter, then its two agree_max() values. Last:
         # the abort flag.
         self._seq = np.frombuffer(self._shm, dtype=np.int64, count=3 * world + 1)
-        if self._seq.nbytes > _SEMAPHORES_AT or world > (
+        if self._seq.nbytes > _NATIVE_STATE_AT or world > (
             (_HEADER_BYTES - _SEMAPHORES_AT) // _SEMAPHORE_BYTES
         ):
             raise ValueError(f"peer-copy supports fewer ranks than {world}")
         base = np.frombuffer(self._shm, dtype=np.uint8).ctypes.data
+        self._header = base
+        # One call per collective where the extension provides it: the calling
+        # thread then gives up the GIL once, not once per copy and per wait.
+        # What follows in Python is the same protocol, and the reference.
+        self._native = hasattr(torch.ops._C, "peer_copy_all_reduce")
         self._semaphores = [
             ctypes.c_void_p(base + _SEMAPHORES_AT + rank * _SEMAPHORE_BYTES)
             for rank in range(world)
@@ -257,7 +266,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         On return every rank's payload of this round is readable in its
         staging buffer at that offset.
         """
-        self._round += 1
+        self._round = int(self._seq[self.rank]) + 1
         offset = (self._round % 2) * self.capacity
         slot = self._slot(self.rank, offset, payload.numel(), payload.dtype)
         slot.view(payload.shape).copy_(payload)
@@ -279,7 +288,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
     def agree_max(self, value: int) -> int:
         """The largest ``value`` any rank passed to this call. CPU only."""
         world = self.world_size
-        self._round += 1
+        self._round = int(self._seq[self.rank]) + 1
         mine = world * (1 + self._round % 2)
         self._seq[mine + self.rank] = value
         self._confirm()
@@ -287,6 +296,15 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
 
     # ------------------------------------------------------------------
     # Collectives.
+
+    def _call_native(self, op: Callable[..., Any], *args: Any) -> Any:
+        try:
+            return op(self._header, self.rank, self.timeout_s, self.capacity, *args)
+        except RuntimeError as error:
+            if not self.aborted:
+                raise
+            reason = str(error).splitlines()[0]
+            raise PeerCopyError(f"{self.unique_name!r}: {reason}") from None
 
     @staticmethod
     def _sum(out: torch.Tensor, parts: list[torch.Tensor]) -> None:
@@ -328,6 +346,13 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 )
 
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
+        if self._native:
+            return self._call_native(
+                torch.ops._C.peer_copy_all_reduce,
+                self.one_step_bytes,
+                self._staging,
+                input_,
+            )
         flat = input_.reshape(-1)
         out = torch.empty_like(flat)
         for lo, hi in self._pieces(flat.numel(), flat.element_size()):
@@ -338,6 +363,10 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         if dim < 0:
             dim += input_.dim()
+        if self._native:
+            return self._call_native(
+                torch.ops._C.peer_copy_all_gather, self._staging, input_, dim
+            )
         size = input_.size()
         world = self.world_size
         flat = input_.reshape(-1)
@@ -395,6 +424,11 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 "all_to_all needs input and output of one dtype and length, "
                 f"divisible by {world}"
             )
+        if self._native:
+            self._call_native(
+                torch.ops._C.peer_copy_all_to_all, self._staging, output, input_
+            )
+            return
         received = output.view(world, -1)
         for lo, hi, rows in self._exchange_parts(input_.view(world, -1)):
             for rank, row in enumerate(rows):
@@ -405,9 +439,13 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         world = self.world_size
         if dim < 0:
             dim += input_.dim()
-        moved = input_.movedim(0, dim).contiguous()
-        if moved.shape[0] % world:
+        if input_.shape[dim] % world:
             raise ValueError(f"reduce_scatter needs dim {dim} divisible by {world}")
+        if self._native:
+            return self._call_native(
+                torch.ops._C.peer_copy_reduce_scatter, self._staging, input_, dim
+            )
+        moved = input_.movedim(dim, 0).contiguous()
         parts = moved.view(world, -1)
         out = torch.empty(parts.shape[1], dtype=parts.dtype, device=parts.device)
         for lo, hi, rows in self._exchange_parts(parts):
@@ -425,6 +463,8 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             from vllm import _custom_ops as ops
 
             torch.accelerator.synchronize(self.device)
+            if self._native:
+                torch.ops._C.peer_copy_close(self._header, self.rank)
             self._staging = []
             # CUDA IPC: every importer unmaps before the exporter frees.
             for rank, pointer in enumerate(self._device_pointers):

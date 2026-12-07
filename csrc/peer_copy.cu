@@ -7,6 +7,7 @@
 // page are those of the Python module, which stays the reference.
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
+#include <cuda_fp16.h>
 #include <torch/all.h>
 
 #include <semaphore.h>
@@ -19,12 +20,56 @@
 
 namespace {
 constexpr int64_t kEventsAt = 1024;
+constexpr int64_t kStatsAt = 1280;
+constexpr int64_t kStatsBytes = 48;
 constexpr int64_t kSemaphoresAt = 2048;
 constexpr int64_t kSemaphoreBytes = 64;
 constexpr double kSpinSeconds = 1e-4;
 constexpr long kWaitSliceNs = 50000000;
 
+constexpr int kMaxFusedParts = 8;
+
 using Clock = std::chrono::steady_clock;
+
+int64_t ns_since(Clock::time_point start) {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() -
+                                                              start)
+      .count();
+}
+
+// Per rank, cumulative; read through PeerCopyCommunicator.stats().
+struct Stats {
+  int64_t calls;
+  int64_t call_ns;
+  int64_t rounds;
+  int64_t local_ns;  // waiting for this device's own queued work
+  int64_t peer_ns;   // waiting for the peers to arrive
+  int64_t unused;
+};
+static_assert(sizeof(Stats) == kStatsBytes);
+
+struct Sources {
+  const void* data[kMaxFusedParts];
+  int count;
+};
+
+__device__ __forceinline__ __half add(__half a, __half b) {
+  return __float2half(__half2float(a) + __half2float(b));
+}
+__device__ __forceinline__ float add(float a, float b) { return a + b; }
+
+// out[i] = ((in0[i] + in1[i]) + in2[i]) + ..., rounded after every step like
+// the element-wise adds it replaces.
+template <typename T>
+__global__ void sum_kernel(T* out, Sources sources, int64_t n) {
+  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  T total = static_cast<const T*>(sources.data[0])[i];
+  for (int part = 1; part < sources.count; ++part) {
+    total = add(total, static_cast<const T*>(sources.data[part])[i]);
+  }
+  out[i] = total;
+}
 
 struct Group {
   char* header;
@@ -45,6 +90,9 @@ struct Group {
   // staging memory. Next to it, the stream it was recorded on.
   cudaEvent_t* event() const {
     return reinterpret_cast<cudaEvent_t*>(header + kEventsAt + rank * 16);
+  }
+  Stats* stats() const {
+    return reinterpret_cast<Stats*>(header + kStatsAt + rank * kStatsBytes);
   }
   cudaStream_t* event_stream() const {
     return reinterpret_cast<cudaStream_t*>(header + kEventsAt + rank * 16 + 8);
@@ -141,6 +189,7 @@ int64_t exchange(const Group& g, const torch::Tensor& payload) {
   const int64_t offset = (round % 2) * g.capacity;
   // The event is about to move to the current stream: the pulls of the
   // previous round, if queued on another one, have to finish first.
+  auto start = Clock::now();
   if (g.cuda() && *g.event() != nullptr &&
       *g.event_stream() !=
           at::cuda::getCurrentCUDAStream(g.staging[0].get_device()).stream()) {
@@ -151,12 +200,55 @@ int64_t exchange(const Group& g, const torch::Tensor& payload) {
       .copy_(payload);
   mark(g);
   wait_local(g);
+  g.stats()->local_ns += ns_since(start);
+  start = Clock::now();
   confirm(g, round);
+  g.stats()->peer_ns += ns_since(start);
+  g.stats()->rounds += 1;
   return offset;
 }
 
+// One kernel instead of one per addend, for the usual types.
+bool fused_sum(torch::Tensor& out, const std::vector<torch::Tensor>& parts) {
+  const auto type = out.scalar_type();
+  if (!out.is_cuda() || (type != at::kHalf && type != at::kFloat) ||
+      parts.size() > kMaxFusedParts || !out.is_contiguous()) {
+    return false;
+  }
+  Sources sources;
+  sources.count = static_cast<int>(parts.size());
+  for (size_t i = 0; i < parts.size(); ++i) {
+    if (!parts[i].is_contiguous()) return false;
+    sources.data[i] = parts[i].data_ptr();
+  }
+  const int64_t n = out.numel();
+  if (n == 0) return true;
+  const int threads = 256;
+  const unsigned blocks = static_cast<unsigned>((n + threads - 1) / threads);
+  const auto stream = at::cuda::getCurrentCUDAStream(out.get_device()).stream();
+  if (type == at::kHalf) {
+    sum_kernel<__half><<<blocks, threads, 0, stream>>>(
+        static_cast<__half*>(out.data_ptr()), sources, n);
+  } else {
+    sum_kernel<float><<<blocks, threads, 0, stream>>>(
+        static_cast<float*>(out.data_ptr()), sources, n);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return true;
+}
+
+struct CallTimer {
+  Stats* stats;
+  Clock::time_point start = Clock::now();
+  ~CallTimer() {
+    stats->calls += 1;
+    stats->call_ns += ns_since(start);
+  }
+};
+
 void sum(torch::Tensor out, const std::vector<torch::Tensor>& parts) {
   // Rank order on every rank keeps the result bitwise identical.
+  if (fused_sum(out, parts)) return;
   at::add_out(out, parts[0], parts[1]);
   for (size_t i = 2; i < parts.size(); ++i) out.add_(parts[i]);
 }
@@ -229,6 +321,7 @@ torch::Tensor all_reduce(int64_t header, int64_t rank, double timeout_s,
                 capacity,
                 one_step_bytes,
                 staging};
+  const CallTimer timer{g.stats()};
   torch::Tensor flat = input.reshape({-1});
   torch::Tensor out = at::empty_like(flat);
   for_pieces(g, flat.numel(), static_cast<int64_t>(flat.element_size()),
@@ -246,6 +339,7 @@ torch::Tensor all_gather(int64_t header, int64_t rank, double timeout_s,
                          torch::Tensor input, int64_t dim) {
   const Group g{
       reinterpret_cast<char*>(header), rank, timeout_s, capacity, 0, staging};
+  const CallTimer timer{g.stats()};
   const int64_t world = g.world();
   torch::Tensor flat = input.reshape({-1});
   torch::Tensor out = at::empty({world, flat.numel()}, flat.options());
@@ -275,6 +369,7 @@ void all_to_all(int64_t header, int64_t rank, double timeout_s,
                 torch::Tensor output, torch::Tensor input) {
   const Group g{
       reinterpret_cast<char*>(header), rank, timeout_s, capacity, 0, staging};
+  const CallTimer timer{g.stats()};
   const int64_t world = g.world();
   torch::Tensor received = output.view({world, -1});
   exchange_parts(
@@ -295,6 +390,7 @@ torch::Tensor reduce_scatter(int64_t header, int64_t rank, double timeout_s,
                              torch::Tensor input, int64_t dim) {
   const Group g{
       reinterpret_cast<char*>(header), rank, timeout_s, capacity, 0, staging};
+  const CallTimer timer{g.stats()};
   const int64_t world = g.world();
   torch::Tensor moved = input.movedim(dim, 0).contiguous();
   torch::Tensor parts = moved.view({world, -1});

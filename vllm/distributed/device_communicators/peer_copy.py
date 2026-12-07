@@ -55,6 +55,11 @@ _SEMAPHORES_AT = 2048
 # Between the counters and the semaphores, from this offset: private state of
 # the native path (csrc/peer_copy.cu).
 _NATIVE_STATE_AT = 1024
+# Per rank, cumulative counters of the native path.
+_NATIVE_STATS_AT = 1280
+_NATIVE_STATS = ("calls", "call_ns", "rounds", "local_ns", "peer_ns", "unused")
+# The per-rank records in the header leave room for this many ranks.
+_MAX_RANKS = 16
 _SEMAPHORE_BYTES = 64
 # A sleeping rank looks at the abort flag and the clock this often at least.
 _WAIT_SLICE_S = 0.05
@@ -127,10 +132,8 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         # Per rank: its round counter, then its two agree_max() values. Last:
         # the abort flag.
         self._seq = np.frombuffer(self._shm, dtype=np.int64, count=3 * world + 1)
-        if self._seq.nbytes > _NATIVE_STATE_AT or world > (
-            (_HEADER_BYTES - _SEMAPHORES_AT) // _SEMAPHORE_BYTES
-        ):
-            raise ValueError(f"peer-copy supports fewer ranks than {world}")
+        if world > _MAX_RANKS:
+            raise ValueError(f"peer-copy supports at most {_MAX_RANKS} ranks")
         base = np.frombuffer(self._shm, dtype=np.uint8).ctypes.data
         self._header = base
         # One call per collective where the extension provides it: the calling
@@ -297,6 +300,18 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
 
     # ------------------------------------------------------------------
     # Collectives.
+
+    def stats(self) -> dict[str, int]:
+        """What the native path has spent so far on this rank: collectives
+        and the time in them, rounds, and the time waiting for this device's
+        own queued work and for the peers. All zero on the Python path."""
+        mine = np.frombuffer(
+            self._shm,
+            dtype=np.int64,
+            count=len(_NATIVE_STATS),
+            offset=_NATIVE_STATS_AT + self.rank * 8 * len(_NATIVE_STATS),
+        )
+        return dict(zip(_NATIVE_STATS[:-1], mine.tolist()))
 
     def _call_native(self, op: Callable[..., Any], *args: Any) -> Any:
         try:

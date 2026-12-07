@@ -810,39 +810,44 @@ def test_lane_off_with_hcx(monkeypatch):
 def _stub_peer_copy_queries(monkeypatch, reachable=True, pairwise=None):
     from vllm.v1.lane import prefill
 
-    monkeypatch.setattr(prefill, "_peers_reachable", lambda d, t: reachable)
-    monkeypatch.setattr(prefill, "_default_pairwise_min_kib", lambda: pairwise)
+    monkeypatch.setattr(prefill, "_peer_access", lambda d, t: (reachable, None))
+    monkeypatch.setattr(prefill, "_default_pairwise_min_kib", lambda nvlink: pairwise)
 
 
 @pytest.mark.parametrize(
-    "ca_comm,expected",
+    "ca_comm,nvlink,expected",
     [
-        (SimpleNamespace(disabled=False, interconnect_mode="pex_p2p"), 1024),
-        (SimpleNamespace(disabled=False, interconnect_mode="tp2_pex_p2p"), 1024),
-        (SimpleNamespace(disabled=False, interconnect_mode="nvlink"), None),
-        # A group without P2P (or custom all-reduce off by policy) stays
-        # disabled; its mode is no_p2p.
-        (SimpleNamespace(disabled=True, interconnect_mode="no_p2p"), None),
-        (None, None),
+        # Custom all-reduce on: its interconnect mode decides.
+        (SimpleNamespace(disabled=False, interconnect_mode="pex_p2p"), None, 1024),
+        (SimpleNamespace(disabled=False, interconnect_mode="tp2_pex_p2p"), None, 1024),
+        (SimpleNamespace(disabled=False, interconnect_mode="nvlink"), None, None),
+        # Off (by policy, or a group without P2P: disabled, mode no_p2p), or
+        # absent: the platform's NVLink check from the IPC probe decides. On
+        # PCIe the lane's SP reduce-scatters still exchange in pairs.
+        (SimpleNamespace(disabled=True, interconnect_mode="no_p2p"), False, 1024),
+        (SimpleNamespace(disabled=True, interconnect_mode="no_p2p"), True, None),
+        (None, False, 1024),
+        (None, True, None),
     ],
 )
-def test_pairwise_default_follows_the_main_path_interconnect(
-    monkeypatch, ca_comm, expected
+def test_pairwise_default_follows_the_interconnect(
+    monkeypatch, ca_comm, nvlink, expected
 ):
     from vllm.distributed import parallel_state
     from vllm.v1.lane import prefill
 
     tp = SimpleNamespace(device_communicator=SimpleNamespace(ca_comm=ca_comm))
     monkeypatch.setattr(parallel_state, "get_tp_group", lambda: tp)
-    assert prefill._default_pairwise_min_kib() == expected
+    assert prefill._default_pairwise_min_kib(nvlink) == expected
 
 
-def _peer_access_world(monkeypatch, ca_comm, probe, rank, peer_answers):
-    """One TP rank of two (devices 3 and 5) running _peers_reachable with a
-    30 s CPU group timeout; the other rank's contributions to the two
-    gathers are given."""
+def _peer_access_world(monkeypatch, ca_comm, probe, rank, peer_answers, nvlink=False):
+    """One TP rank of two (devices 3 and 5, physical 13 and 15) running
+    _peer_access with a 30 s CPU group timeout; the other rank's
+    contributions to the two gathers are given."""
     from vllm.distributed import parallel_state
     from vllm.distributed.device_communicators import all_reduce_utils
+    from vllm.platforms import current_platform
     from vllm.v1.lane import prefill
 
     tp = SimpleNamespace(
@@ -851,7 +856,7 @@ def _peer_access_world(monkeypatch, ca_comm, probe, rank, peer_answers):
         rank_in_group=rank,
         cpu_group=None,
     )
-    probes: list[tuple[list[int], float]] = []
+    probes: list[tuple[list[int], float | None]] = []
     gathers = iter([3 if rank else 5, peer_answers])
 
     def fresh(indices, timeout_s):
@@ -864,12 +869,22 @@ def _peer_access_world(monkeypatch, ca_comm, probe, rank, peer_answers):
         other = next(gathers)
         out[:] = [obj, other] if rank == 0 else [other, obj]
 
+    def fully_connected(ids):
+        probes.append((list(ids), None))
+        if isinstance(nvlink, Exception):
+            raise nvlink
+        return nvlink
+
     monkeypatch.setattr(parallel_state, "get_tp_group", lambda: tp)
     monkeypatch.setattr(all_reduce_utils, "gpu_p2p_access_check_fresh", fresh)
+    monkeypatch.setattr(current_platform, "is_fully_connected", fully_connected)
+    monkeypatch.setattr(
+        current_platform, "device_id_to_physical_device_id", lambda i: i + 10
+    )
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
     monkeypatch.setattr(prefill.logger, "warning", lambda *a: None)
     device = torch.device("cuda", 5 if rank else 3)
-    return prefill._peers_reachable(device, 30.0), probes
+    return prefill._peer_access(device, 30.0), probes
 
 
 @pytest.mark.parametrize(
@@ -886,17 +901,28 @@ def _peer_access_world(monkeypatch, ca_comm, probe, rank, peer_answers):
     ],
 )
 def test_peer_access_check_on_rank0(monkeypatch, ca_comm, probe, expected, probed):
-    # The probe stays within half of the CPU group's 30 s timeout.
-    reachable, probes = _peer_access_world(monkeypatch, ca_comm, probe, 0, None)
+    # The probe stays within half of the CPU group's 30 s timeout; the NVLink
+    # check takes the physical GPUs.
+    (reachable, nvlink), probes = _peer_access_world(
+        monkeypatch, ca_comm, probe, 0, None
+    )
     assert reachable is expected
-    assert probes == ([([3, 5], 15.0)] if probed else [])
+    assert probes == ([([3, 5], 15.0), ([13, 15], None)] if probed else [])
+    assert nvlink is (False if probed else None)
 
 
-@pytest.mark.parametrize("answer", [True, False])
+@pytest.mark.parametrize("nvlink, expected", [(True, True), (RuntimeError(), False)])
+def test_peer_access_nvlink_check_on_rank0(monkeypatch, nvlink, expected):
+    # A failed NVLink query counts as no NVLink, as for custom all-reduce.
+    (_, found), _ = _peer_access_world(monkeypatch, None, True, 0, None, nvlink)
+    assert found is expected
+
+
+@pytest.mark.parametrize("answer", [(True, False), (False, True)])
 def test_peer_access_check_on_rank1_takes_rank0s_answer(monkeypatch, answer):
     # Rank 1 does not probe; it returns what rank 0 found.
-    reachable, probes = _peer_access_world(monkeypatch, None, True, 1, answer)
-    assert reachable is answer and probes == []
+    found, probes = _peer_access_world(monkeypatch, None, True, 1, answer)
+    assert found == answer and probes == []
 
 
 def test_peer_copy_lane_groups_take_no_nccl_cap(monkeypatch):
@@ -963,6 +989,35 @@ def test_lane_sets_switch_interval_and_one_step(monkeypatch):
     with pytest.raises(Stop):
         PrefillLane.create(main, vllm_config)
     assert calls[2]["pairwise_min_bytes"] == 1024 << 10
+
+
+@pytest.mark.parametrize("nvlink, expected", [(False, 1024 << 10), (True, None)])
+def test_pcie_lane_pairs_without_custom_all_reduce(monkeypatch, nvlink, expected):
+    # The main path's custom all-reduce off on PCIe (no interconnect mode to
+    # read): the IPC probe's NVLink check still turns pairwise exchange on,
+    # so the lane's SP reduce-scatters pair as with it on.
+    from vllm.distributed import parallel_state
+    from vllm.v1.lane import prefill
+
+    class Stop(Exception):
+        pass
+
+    calls: list[dict] = []
+
+    def init_lane(nccl_max_ctas=None, peer_copy=None):
+        calls.append(peer_copy)
+        raise Stop
+
+    _stub_partitions(monkeypatch, [])
+    main, vllm_config, _ = _declared_main(monkeypatch, lambda flag: flag)
+    monkeypatch.setattr(prefill, "_peer_access", lambda d, t: (True, nvlink))
+    tp = SimpleNamespace(device_communicator=SimpleNamespace(ca_comm=None))
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: tp)
+    vllm_config.prefill_lane_config.comm_backend = "peer_copy"
+    monkeypatch.setattr(parallel_state, "init_tp_lane_group", init_lane)
+    with pytest.raises(Stop):
+        PrefillLane.create(main, vllm_config)
+    assert calls[0].get("pairwise_min_bytes") == expected
 
 
 def test_comm_timer_splits_inside_and_between(monkeypatch):

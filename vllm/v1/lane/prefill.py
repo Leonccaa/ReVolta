@@ -98,54 +98,69 @@ def _any_rank(flag: bool) -> bool:
     return bool(value.item())
 
 
-def _peers_reachable(device: torch.device, cpu_timeout_s: float | None) -> bool:
+def _peer_access(
+    device: torch.device, cpu_timeout_s: float | None
+) -> tuple[bool, bool | None]:
     """Whether every TP rank can map the others' memory through CUDA IPC, as
     peer-copy collectives map every peer's staging buffer (the driver's P2P
-    answer alone can be wrong). The main path's custom all-reduce, when on,
-    already maps its peers that way; otherwise TP rank 0 runs the uncached
-    IPC probe custom all-reduce uses on PCIe and shares the result. Collective
-    over the TP group: every rank takes the same branch. ``cpu_timeout_s``:
-    the CPU groups' timeout (parallel_config.cpu_distributed_timeout_seconds),
+    answer alone can be wrong), and, where TP rank 0 checks it, whether every
+    pair of TP GPUs has NVLink. The main path's custom all-reduce, when on,
+    already maps its peers that way (and its interconnect mode tells the
+    link); otherwise TP rank 0 runs the uncached IPC probe custom all-reduce
+    uses on PCIe and the platform's NVLink check (a failed query counts as
+    no NVLink, as for custom all-reduce), and shares both. Collective over
+    the TP group: every rank takes the same branch. ``cpu_timeout_s``: the
+    CPU groups' timeout (parallel_config.cpu_distributed_timeout_seconds),
     None for the default."""
     from vllm.distributed.device_communicators.all_reduce_utils import (
         gpu_p2p_access_check_fresh,
     )
     from vllm.distributed.parallel_state import get_tp_group
+    from vllm.platforms import current_platform
 
     tp = get_tp_group()
     ca_comm = getattr(tp.device_communicator, "ca_comm", None)
     # The TP8 hierarchical mode maps only some of the peers.
     if ca_comm is not None and not ca_comm.disabled and not ca_comm.tp8_hierarchical:
-        return True
+        return True, None
     # The other ranks wait in the CPU group meanwhile: the probe gives up well
     # within its timeout.
     probe_s = 60.0 if cpu_timeout_s is None else min(60.0, cpu_timeout_s / 2)
     indices: list[int] = [0] * tp.world_size
     torch.distributed.all_gather_object(indices, device.index, group=tp.cpu_group)
-    reachable = None
+    found: tuple[bool, bool] | None = None
     if tp.rank_in_group == 0:
         try:
             reachable = gpu_p2p_access_check_fresh(indices, timeout_s=probe_s)
         except Exception as error:
             logger.warning("Prefill lane IPC probe failed: %s", error)
             reachable = False
-    results: list[bool | None] = [None] * tp.world_size
-    torch.distributed.all_gather_object(results, reachable, group=tp.cpu_group)
-    return results[0] is True
+        try:
+            nvlink = current_platform.is_fully_connected(
+                [current_platform.device_id_to_physical_device_id(i) for i in indices]
+            )
+        except Exception:
+            nvlink = False
+        found = (reachable is True, nvlink)
+    results: list[tuple[bool, bool] | None] = [None] * tp.world_size
+    torch.distributed.all_gather_object(results, found, group=tp.cpu_group)
+    assert results[0] is not None
+    return results[0]
 
 
-def _default_pairwise_min_kib() -> int | None:
-    """prefill_lane_config.peer_copy_pairwise_min_kib when unset: 1024 where
-    the main path's custom all-reduce runs in its PCIe P2P mode (one peer at
-    a time gets each GPU about 10 GiB/s, three at once about 6), else off.
-    The mode in effect counts, including one forced by
-    VLLM_SM70_INTERCONNECT."""
+def _default_pairwise_min_kib(nvlink: bool | None) -> int | None:
+    """prefill_lane_config.peer_copy_pairwise_min_kib when unset: 1024 on
+    PCIe (one peer at a time gets each GPU about 10 GiB/s, three at once
+    about 6), else off. The main path's custom all-reduce, when on, tells
+    the link: its PCIe P2P modes, the mode in effect, including one forced
+    by VLLM_SM70_INTERCONNECT. With it off, ``nvlink`` (``_peer_access``):
+    PCIe unless every pair of TP GPUs has NVLink."""
     from vllm.distributed.parallel_state import get_tp_group
 
     ca_comm = getattr(get_tp_group().device_communicator, "ca_comm", None)
-    if ca_comm is None or ca_comm.disabled:
-        return None
-    return 1024 if ca_comm.interconnect_mode in ("pex_p2p", "tp2_pex_p2p") else None
+    if ca_comm is not None and not ca_comm.disabled:
+        return 1024 if ca_comm.interconnect_mode in ("pex_p2p", "tp2_pex_p2p") else None
+    return None if nvlink else 1024
 
 
 class _CommTimer:
@@ -590,7 +605,7 @@ class PrefillLane:
             reason = "the SM70 HCX decode kernels need every SM at once"
         if config.comm_backend == "peer_copy":
             # Collective, so every rank runs it.
-            reachable = _peers_reachable(
+            reachable, nvlink = _peer_access(
                 main.device,
                 vllm_config.parallel_config.cpu_distributed_timeout_seconds,
             )
@@ -655,7 +670,7 @@ class PrefillLane:
                 peer_copy["one_step_bytes"] = config.peer_copy_one_step_kib << 10
             pairwise_kib = config.peer_copy_pairwise_min_kib
             if pairwise_kib is None:
-                pairwise_kib = _default_pairwise_min_kib()
+                pairwise_kib = _default_pairwise_min_kib(nvlink)
             # 0 turns it off here; the backend's 0 would mean every size.
             if pairwise_kib:
                 peer_copy["pairwise_min_bytes"] = pairwise_kib << 10

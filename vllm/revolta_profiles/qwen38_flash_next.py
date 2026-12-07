@@ -10,7 +10,11 @@ from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
 from vllm.revolta_profiles import qwen_qsa
-from vllm.revolta_profiles.base import RevoltaModelProfile, RevoltaProfileContext
+from vllm.revolta_profiles.base import (
+    LANE_GIL_SWITCH_S,
+    RevoltaModelProfile,
+    RevoltaProfileContext,
+)
 
 if TYPE_CHECKING:
     from vllm.config.vllm import VllmConfig
@@ -59,7 +63,7 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
         # V100 (cuobjdump of csrc): the cooperative HC kernels (MTP draft HC at
         # 10 rows: 160 CTAs, 8 per SM; M = 1 up/mix push: 160 CTAs, 8 per SM)
         # take 20 SMs; the NVLink HC LL up kernels take at most 13.
-        return {"main_coresident_sms": 20}
+        return {"main_coresident_sms": 20, "gil_switch_interval_s": LANE_GIL_SWITCH_S}
 
     @classmethod
     def has_qsa_capability(cls, model_config: Any) -> bool:

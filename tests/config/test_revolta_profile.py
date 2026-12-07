@@ -2662,5 +2662,6 @@ def test_lane_main_coresident_sms(profile_name, expected, mode):
         is_sm70=True, admitted=True, interconnect_mode=mode, serving=True
     )
     assert profile[profile_name].prefill_lane_defaults(ctx) == {
-        "main_coresident_sms": expected
+        "main_coresident_sms": expected,
+        "gil_switch_interval_s": 1e-4,
     }

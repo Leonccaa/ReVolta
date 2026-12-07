@@ -552,6 +552,10 @@ def test_main_reserved_sms_default():
     config.resolve({})
     assert config.main_reserved_sms == 2
     assert config.main_coresident_sms == 0
+    assert config.gil_switch_interval_s is None
+    config = PrefillLaneConfig(enabled=True)
+    config.resolve({"gil_switch_interval_s": 1e-4})
+    assert config.gil_switch_interval_s == 1e-4
     config = PrefillLaneConfig(enabled=True, main_reserved_sms=0)
     config.resolve({"main_reserved_sms": 4})
     assert config.main_reserved_sms == 0

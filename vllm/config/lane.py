@@ -20,6 +20,8 @@ _BUILTIN_DEFAULTS = {
     "hang_timeout_s": 120.0,
     "main_reserved_sms": 2,
     "main_coresident_sms": 0,
+    # None: the interpreter's value (Python's default is 5 ms).
+    "gil_switch_interval_s": None,
 }
 
 
@@ -116,7 +118,8 @@ class PrefillLaneConfig:
     sets when the lane starts. The lane thread and the main thread share the
     GIL, and each waits up to this long to get it back; with the default
     5 ms a lane collective that hands the GIL over several times can wait
-    milliseconds. None keeps the interpreter's value."""
+    milliseconds. None takes the model profile's value, else keeps the
+    interpreter's."""
 
     peer_copy_staging_mib: int = Field(default=64, ge=1)
     """With ``comm_backend="peer_copy"``: the size of one staging slot. Each

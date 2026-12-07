@@ -15,6 +15,13 @@ if TYPE_CHECKING:
     from vllm.revolta_profile import InterconnectMode
 
 
+# The lane thread and the main thread share the GIL. With the default 5 ms
+# switch interval the peer-copy lane's collectives waited about 2 ms per round
+# and the main path's steps grew from 59 to 86 ms; 1e-4 brought both back
+# (V100 NVLink, Qwen4 FP8 TP4, 12-06), in the NCCL mode as well.
+LANE_GIL_SWITCH_S = 1e-4
+
+
 @dataclass(frozen=True)
 class RevoltaProfileContext:
     """What a profile class may read; built by revolta_profile_context().
@@ -131,7 +138,7 @@ class RevoltaModelProfile:
         """PrefillLaneConfig fields the profile fills when unset, by
         ctx.interconnect_mode (min_prompt_tokens, sm_tiers,
         chunk_tokens, chunk_tokens_full, post_kv_reserve_mib, hang_timeout_s,
-        main_reserved_sms, main_coresident_sms)."""
+        main_reserved_sms, main_coresident_sms, gil_switch_interval_s)."""
         return {}
 
     @classmethod

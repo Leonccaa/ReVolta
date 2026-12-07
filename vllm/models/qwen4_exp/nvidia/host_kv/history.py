@@ -40,6 +40,7 @@ import os
 import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -68,6 +69,9 @@ from .budget import (
 )
 from .pool import HostKVResourceError, UnsupportedHostKVConfig, _check_product
 from .staged_write import WritePlan
+
+if TYPE_CHECKING:
+    from .replica_debug import ReplicaWriteDebug
 
 # Row-group size of union windows and the masking of other windows' rows.
 # Module constants only so mutation tests can show the tests depend on them.
@@ -469,28 +473,41 @@ class HostHistoryStore:
         if device.type == "cpu" and os.environ.get("TRITON_INTERPRET") != "1":
             raise ValueError("CPU host history fixtures require TRITON_INTERPRET=1")
         self.shape, self.device, self.debug = shape, device, debug
+        self.replica_debug: ReplicaWriteDebug | None = None
         # Long-context host KV decode fast path; read once per process, like
         # the interpreter gates around this store.
         self.decode_fast = envs.VLLM_SM70_HOST_DECODE_FAST
         s = shape
         kb, kbs, layers = s.num_kernel_blocks, s.kernel_block_tokens, s.num_layers
         h, d = s.kv_heads, s.head_dim
+        host_layer_slots = list(range(layers))
+        physical_layers = layers
+        replica = 0
+        if region_layout is not None:
+            replica = rank % region_layout.replicas
+            private_layers = region_layout.private_main_layers
+            # Each subpage ends with the extra rank-local MTP layers.
+            physical_layers += (region_layout.replicas - 1) * len(private_layers)
+            if replica:
+                start = layers + (replica - 1) * len(private_layers)
+                for i, layer in enumerate(private_layers):
+                    host_layer_slots[layer] = start + i
         dims: tuple[int, ...] = (
             s.num_blocks,
             s.kernel_blocks_per_block,
-            layers,
+            physical_layers,
             2,
             kbs,
             h,
             d,
         )
         if s.planes == 1:
-            dims = (s.num_blocks, s.kernel_blocks_per_block, layers, kbs, d)
+            dims = (s.num_blocks, s.kernel_blocks_per_block, physical_layers, kbs, d)
         elif s.planar_scales:
             dims = (
                 s.num_blocks,
                 s.kernel_blocks_per_block,
-                layers,
+                physical_layers,
                 s.page_size_bytes(kbs),
             )
         self.region = None
@@ -510,10 +527,15 @@ class HostHistoryStore:
                 # Unflatten preserves the row stride across other workers and
                 # this rank's logical index payload. No reshape may copy here.
                 self.host = raw.view(s.dtype).unflatten(1, dims[1:])
-                self.index_payloads = [
-                    self.region.create_next_view(n).view(torch.uint8)
-                    for n in region_layout.index_bytes
-                ]
+                for i, n in enumerate(region_layout.index_bytes):
+                    # Includes the draft's GPU main K/V when sealed in MAIN.
+                    private = i in region_layout.private_index_members
+                    copies = region_layout.replicas if private else 1
+                    self.index_payloads.append(
+                        self.region.create_next_view(n * copies)
+                        .narrow(1, replica * n if private else 0, n)
+                        .view(torch.uint8)
+                    )
                 flat = self.region._base
             if device.type == "cuda" and self.region is None:
                 _register_host(flat)
@@ -652,7 +674,7 @@ class HostHistoryStore:
 
                 self.shadow = HotShadowTable(s.num_groups, s.groups_per_block, device)
             self.layers = [
-                HostHistoryLayer(self, index, name)
+                HostHistoryLayer(self, index, name, host_layer_slots[index])
                 for index, name in enumerate(layer_names)
             ]
             self.layer_index = {name: index for index, name in enumerate(layer_names)}
@@ -705,10 +727,11 @@ class HostHistoryStore:
     # -----------------
 
     def host_page(self, block_id: int) -> torch.Tensor:
-        """Pinned CPU bytes of one history block, all layers:
+        """Pinned CPU bytes of one history block's physical K/V slot:
         ``[ratio, layers, 2, kernel_block_tokens, H, D]`` for legacy formats,
         ``[ratio, layers, member_bytes]`` for planar pages, or
-        ``[ratio, layers, kernel_block_tokens, row_bytes]`` for MLA."""
+        ``[ratio, layers, kernel_block_tokens, row_bytes]`` for MLA.
+        The layer axis includes any extra MTP copies in the shared slot."""
         if not 0 <= block_id < self.shape.num_blocks:
             raise IndexError(f"history block {block_id} is out of range")
         page = int(self.page_of_cpu[block_id])
@@ -1057,11 +1080,13 @@ class HostHistoryStore:
 class HostHistoryLayer:
     """One attention layer's view of the store and its hot cache."""
 
-    def __init__(self, store: HostHistoryStore, index: int, name: str) -> None:
+    def __init__(
+        self, store: HostHistoryStore, index: int, name: str, host_slot: int
+    ) -> None:
         self.store, self.index, self.name = store, index, name
         s = store.shape
-        self.host_device = store.host_device[:, :, index]
-        self.host_view = store.host[:, :, index]
+        self.host_device = store.host_device[:, :, host_slot]
+        self.host_view = store.host[:, :, host_slot]
         self.hot = store.hot[index]
         self._host_strides = self.host_view.stride()[:5]
         self._copy_kwargs: dict[str, int] = {}
@@ -1316,6 +1341,16 @@ class HostHistoryLayer:
             if active.unique().numel() != active.numel():
                 raise ValueError("duplicate host history write slot")
         store = self.store
+        if store.replica_debug is not None:
+            store.replica_debug.record(
+                self.index,
+                key,
+                value,
+                key_scale,
+                value_scale,
+                slot_mapping,
+                store.page_of,
+            )
         plan = store.write_plan if s.staged_writethrough else None
         if (
             plan is not None

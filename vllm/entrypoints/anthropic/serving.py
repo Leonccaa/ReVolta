@@ -978,7 +978,10 @@ class AnthropicServingMessages(OpenAIServingChat):
     ) -> AnthropicCountTokensResponse | ErrorResponse:
         """Implements Anthropic's messages.count_tokens endpoint."""
         chat_req = self._convert_anthropic_to_openai_request(request)
-        result = await self.render_chat_request(chat_req)
+        # Counting only renders the prompt and never sends it to the engine, so
+        # it must not mark multimodal items as already sent in the generation
+        # path's sender cache.
+        result = await self.render_chat_request(chat_req, skip_mm_cache=True)
         if isinstance(result, ErrorResponse):
             return result
 

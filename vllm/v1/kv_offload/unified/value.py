@@ -84,12 +84,18 @@ class UnitValuePolicy:
         value = self.units.value(page.key, page.kind) if page.key is not None else 0
         return int(value), page.lru_clock
 
-    def select(self, pending: int, writeback: bool) -> HostPage | None:
+    def select(
+        self,
+        pending: int,
+        writeback: bool,
+        eligible: Callable[[HostPage], bool] | None = None,
+    ) -> HostPage | None:
         store = getattr(self.table.persistence, "unit_store", None)
         if store is not None:
-            return self._select_units(store, pending, writeback)
+            return self._select_units(store, pending, writeback, eligible)
         seen: set[UnitId] = set()
         deferred: deque[tuple[int, int, int, int, int]] = deque()
+        excluded = []
         work = 0
         try:
             while self.heap or deferred:
@@ -122,6 +128,9 @@ class UnitValuePolicy:
                     continue
                 value, _, pid, _, _ = entry
                 page = self.table.pages[pid]
+                if eligible is not None and not eligible(page):
+                    excluded.append(entry)
+                    continue
                 assert page.key is not None
                 if value <= ValueClass.SSD_REDUNDANT:
                     return page
@@ -161,14 +170,23 @@ class UnitValuePolicy:
                 # A remaining shared leaf may still require another pass.
             return None
         finally:
+            for entry in excluded:
+                heappush(self.heap, entry)
             for entry in deferred:
                 if self._valid(entry):
                     heappush(self.heap, entry)
             self.work_max = max(self.work_max, work)
 
-    def _select_units(self, store, pending: int, writeback: bool) -> HostPage | None:
+    def _select_units(
+        self,
+        store,
+        pending: int,
+        writeback: bool,
+        eligible: Callable[[HostPage], bool] | None,
+    ) -> HostPage | None:
         seen: set[UnitId] = set()
         deferred = []
+        excluded = []
         work = 0
         try:
             while True:
@@ -178,6 +196,9 @@ class UnitValuePolicy:
                     if not self._valid(entry):
                         continue
                     page = self.table.pages[entry[2]]
+                    if eligible is not None and not eligible(page):
+                        excluded.append(entry)
+                        continue
                     assert page.key is not None
                     if (
                         self.units.value(page.key, page.kind)
@@ -259,6 +280,8 @@ class UnitValuePolicy:
                 self.units.revoke(unit.uid, unit.gen, "value")
                 writeback = False
         finally:
+            for entry in excluded:
+                heappush(self.heap, entry)
             for entry in deferred:
                 if self._valid(entry):
                     heappush(self.heap, entry)

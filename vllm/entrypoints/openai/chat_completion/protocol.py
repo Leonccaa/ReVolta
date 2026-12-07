@@ -247,7 +247,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
 
     # --8<-- [start:chat-completion-sampling-params]
     use_beam_search: bool = False
-    top_k: int | None = None
+    top_k: int | None = Field(None, le=_INT64_MAX)
     min_p: float | None = None
     repetition_penalty: float | None = None
     length_penalty: float = 1.0
@@ -967,7 +967,7 @@ class BatchChatCompletionRequest(OpenAIBaseModel):
     # vLLM extensions
     best_of: int | None = None
     use_beam_search: bool = False
-    top_k: int | None = None
+    top_k: int | None = Field(None, le=_INT64_MAX)
     min_p: float | None = None
     repetition_penalty: float | None = None
     length_penalty: float | None = 1.0

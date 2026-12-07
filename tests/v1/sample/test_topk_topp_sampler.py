@@ -240,17 +240,7 @@ class TestTritonTopkTopp:
         triton_kept = (result_triton != float("-inf")).sum(dim=-1)
 
         if p is None:
-            # Top-k only: Triton keeps exactly k (index-ordered tie-break at
-            # the k-th value) while the sort-based reference keeps all ties,
-            # so PyTorch may only keep extra tokens tied with the k-th value.
-            pytorch_mask = result_pytorch != float("-inf")
-            triton_mask = result_triton != float("-inf")
-            kth = torch.where(triton_mask, logits.float(), float("inf"))
-            kth = kth.amin(dim=-1, keepdim=True).expand_as(logits)
-            extra = pytorch_mask & ~triton_mask
-            assert not (triton_mask & ~pytorch_mask).any() and torch.equal(
-                logits.float()[extra], kth[extra]
-            ), (
+            assert torch.equal(result_pytorch, result_triton), (
                 f"Top-k mask mismatch: PyTorch kept {pytorch_kept.tolist()}, "
                 f"Triton kept {triton_kept.tolist()}"
             )
@@ -658,9 +648,7 @@ class TestTritonTopkTopp:
 
         This is the pattern produced by grammar bitmask filtering when
         the model assigns similar scores to the few allowed tokens.
-        The ternary search can converge to a pivot equal to max_logit,
-        causing the strict `>` keep_mask to exclude everything.
-        Regression test for the `final_pivot >= max_logit` guard.
+        An equal-score row still keeps exactly the required prefix.
         """
         from vllm.v1.sample.ops.topk_topp_triton import apply_top_k_top_p_triton
 
@@ -682,17 +670,11 @@ class TestTritonTopkTopp:
 
         result = apply_top_k_top_p_triton(logits.clone(), k, p)
 
-        assert not result.isnan().any(), "NaN in equal-logit result"
-        for i in range(batch_size):
-            kept = (result[i] > float("-inf")).sum().item()
-            # The key invariant: at least one token must survive.
-            # With all-equal logits the pivot search can't differentiate
-            # tokens, so the guard may keep more than k — that is the
-            # intended safe fallback.
-            assert kept > 0, (
-                f"Row {i}: all tokens masked with {num_valid} equal-valued "
-                f"finite logits ({mode})"
-            )
+        cutoff = num_valid if k is None else max(1, num_valid - 1)
+        if p is not None:
+            cutoff = (cutoff * 95 + 99) // 100
+        valid = torch.isfinite(logits)
+        assert torch.equal(torch.isfinite(result), valid & (valid.cumsum(-1) <= cutoff))
 
     @pytest.mark.parametrize("num_valid", [2, 5, 10])
     def test_nearly_equal_logits_topp(self, num_valid: int):

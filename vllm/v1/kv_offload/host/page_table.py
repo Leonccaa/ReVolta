@@ -116,7 +116,12 @@ class PageValuePolicy(Protocol):
     def reset(self) -> None: ...
     def ssd_lost(self, key: OffloadKey, handle: PageHandle) -> None: ...
     def order(self, page: HostPage) -> tuple[int, int]: ...
-    def select(self, pending: int, writeback: bool) -> HostPage | None: ...
+    def select(
+        self,
+        pending: int,
+        writeback: bool,
+        eligible: Callable[[HostPage], bool] | None = None,
+    ) -> HostPage | None: ...
 
 
 class PersistenceHooks(Protocol):
@@ -148,7 +153,14 @@ class HostPageTable:
     their page until the GPU allocator explicitly unbinds them.
     """
 
-    def __init__(self, num_pages: int, num_workers: int = 1, *, zero_page: bool = True):
+    def __init__(
+        self,
+        num_pages: int,
+        num_workers: int = 1,
+        *,
+        zero_page: bool = True,
+        half_rows: bool = False,
+    ):
         if num_pages < 1 or num_workers < 1:
             raise ValueError("Host pages and workers must be positive")
         self.pages = [HostPage(PageHandle(i, 0)) for i in range(num_pages)]
@@ -159,7 +171,21 @@ class HostPageTable:
         self.all_ranks = (1 << num_workers) - 1
         self.index: dict[OffloadKey, PageHandle] = {}
         self._lru: OrderedDict[int, None] = OrderedDict()
-        self._free = list(range(num_pages - 1, self._first - 1, -1))
+        self.half_rows = half_rows
+        self._free = (
+            [] if half_rows else list(range(num_pages - 1, self._first - 1, -1))
+        )
+        # Every unused half is in one complete pair or the single list.
+        first_pair = self._first * 2
+        self._free_pairs = OrderedDict.fromkeys(
+            range(first_pair, num_pages - 1, 2) if half_rows else ()
+        )
+        self._free_singles: dict[int, None] = {}
+        if half_rows:
+            if zero_page and num_pages > 1:
+                self._free_singles[1] = None
+            if num_pages % 2 and num_pages > self._first:
+                self._free_singles[num_pages - 1] = None
         self._next_ticket = 0
         self._steps: dict[int, int] = {}
         self.watermark = 0
@@ -167,6 +193,7 @@ class HostPageTable:
         # Two views: all allocatable pages, and only pages collect may free.
         # READY stays in the LRU until reserve explicitly selects it.
         self._candidates: set[int] = set()
+        self._component_candidates: set[int] = set()
         self._auto: set[int] = set()
         # (threshold, page_id, epoch, revision). The second heap prunes
         # individual retirements even while a newer access still protects a page.
@@ -177,7 +204,7 @@ class HostPageTable:
         self.heap_compactions = 0
         self.collect_work_max = 0
         self.state_counts = dict.fromkeys(PageState, 0)
-        self.state_counts[PageState.FREE] = len(self._free)
+        self.state_counts[PageState.FREE] = self.num_free()
         self.persisted_pages = 0
         # host SSD persistence: SSD persistence hooks (None keeps the page ownership
         # behaviour exactly).
@@ -239,11 +266,59 @@ class HostPageTable:
         )
 
     def num_free(self) -> int:
-        """Pages on the free list: O(1) lower bound of ``available()``."""
-        return len(self._free)
+        """Unused slots, measured in MAIN pages."""
+        return (
+            2 * len(self._free_pairs) + len(self._free_singles)
+            if self.half_rows
+            else len(self._free)
+        )
 
     def available(self) -> int:
-        return len(self._free) + len(self._candidates)
+        return self.num_free() + len(self._candidates) + len(self._component_candidates)
+
+    def page_slots(self, kind: PageKind) -> int:
+        return 2 if self.half_rows and kind != PageKind.MAIN else 1
+
+    def reclaimable_slots(self, page: HostPage) -> int:
+        return self.page_slots(page.kind) if self.reclaimable(page) else 0
+
+    def _has_free(self, slots: int) -> bool:
+        if not self.half_rows:
+            return bool(self._free)
+        return bool(self._free_pairs or (slots == 1 and self._free_singles))
+
+    def _take_free(self, slots: int) -> int:
+        if not self.half_rows:
+            return self._free.pop()
+        if slots == 1 and self._free_singles:
+            return self._free_singles.popitem()[0]
+        pid, _ = self._free_pairs.popitem(last=False)
+        if slots == 1:
+            self._free_singles[pid + 1] = None
+        else:
+            self.state_counts[PageState.FREE] -= 1
+        return pid
+
+    def _return_free(self, pid: int, slots: int) -> None:
+        if not self.half_rows:
+            self._free.append(pid)
+        elif slots == 2:
+            self._free_pairs[pid] = None
+            self.state_counts[PageState.FREE] += 1
+        elif (pid ^ 1) in self._free_singles:
+            del self._free_singles[pid ^ 1]
+            self._free_pairs[pid & ~1] = None
+        else:
+            self._free_singles[pid] = None
+
+    def _can_form_pair(self, page: HostPage) -> bool:
+        pid = page.handle.page_id
+        buddy = pid ^ 1
+        return (
+            page.kind != PageKind.MAIN
+            or buddy in self._free_singles
+            or buddy in self._candidates
+        )
 
     def _set_state(self, page: HostPage, state: PageState) -> None:
         self.state_counts[page.state] -= 1
@@ -265,6 +340,8 @@ class HostPageTable:
         pid = page.handle.page_id
         page.revision += 1
         self._candidates.discard(pid)
+        if self.half_rows:
+            self._component_candidates.discard(pid)
         self._auto.discard(pid)
         self._pending_live.discard(pid)
         self._retiring_live.discard(pid)
@@ -291,6 +368,8 @@ class HostPageTable:
         reclaimable = self.reclaimable(page)
         if reclaimable:
             self._candidates.add(pid)
+            if self.page_slots(page.kind) == 2:
+                self._component_candidates.add(pid)
             if page.state != PageState.READY:
                 self._auto.add(pid)
         limit = 4 * len(self.pages) + 64
@@ -346,6 +425,8 @@ class HostPageTable:
             del self.index[page.key]
         self._lru.pop(handle.page_id, None)
         self._candidates.discard(handle.page_id)
+        if self.half_rows:
+            self._component_candidates.discard(handle.page_id)
         self._auto.discard(handle.page_id)
         self._pending_live.discard(handle.page_id)
         self._retiring_live.discard(handle.page_id)
@@ -355,7 +436,7 @@ class HostPageTable:
         self.pages[handle.page_id] = HostPage(
             PageHandle(handle.page_id, handle.epoch + 1)
         )
-        self._free.append(handle.page_id)
+        self._return_free(handle.page_id, self.page_slots(page.kind))
 
     def discard_cached(self, handle: PageHandle) -> bool:
         """Release a retired immutable cache frame without writeback."""
@@ -395,52 +476,60 @@ class HostPageTable:
         self,
         *,
         loading_key: OffloadKey | None = None,
-        pending: int = 1,
+        pending: int | None = None,
         writeback: bool = True,
+        kind: PageKind = PageKind.MAIN,
     ) -> PageHandle | None:
-        """Allocate one page. ``pending`` counts this and the caller's later
-        reservations of the same batch, so a pre-eviction write never takes a
-        page that the already-admitted batch still needs."""
+        """Allocate one page. ``pending`` is the number of slots the caller
+        still needs, including this page, before pre-eviction writeback."""
         if loading_key is not None and loading_key in self.index:
             return None
+        if loading_key is not None:
+            kind = self.kind_for_key(loading_key)
+        slots = self.page_slots(kind)
+        pending = slots if pending is None else pending
+        eligible = self._can_form_pair if slots == 2 else None
         self.collect()
-        if not self._free and self.value_policy is not None:
-            victim = self.value_policy.select(pending, writeback)
-            if victim is not None:
+        if self.value_policy is not None:
+            while not self._has_free(slots):
+                victim = self.value_policy.select(pending, writeback, eligible)
+                if victim is None:
+                    return None
                 if self.persistence is not None:
                     self.persistence.on_evict(victim)
                 self._recycle(victim)
-            if not self._free:
-                return None
-        if not self._free:
+        elif not self._has_free(slots):
             hooks = self.persistence if writeback else None
             headroom: int | None = None
             for page_id in list(self._lru):
                 page = self.pages[page_id]
                 if not self.reclaimable(page):
                     continue
+                if eligible is not None and not eligible(page):
+                    continue
                 if hooks is not None:
                     if headroom is None:
                         headroom = self.net_headroom(pending)
                     if hooks.try_writeback(page, headroom):
                         # The write added an IO owner: no longer reclaimable.
-                        headroom -= 1
+                        headroom -= self.page_slots(page.kind)
                         continue
                     hooks.on_evict(page)
                 elif self.persistence is not None:
                     self.persistence.on_evict(page)
                 self._recycle(page)
-                break
-        if not self._free:
+                if self._has_free(slots):
+                    break
+        if not self._has_free(slots):
             return None
-        page = self.pages[self._free.pop()]
+        page = self.pages[self._take_free(slots)]
         self._set_state(
             page, PageState.PRIVATE if loading_key is None else PageState.LOADING
         )
         page.key = loading_key
+        page.kind = kind
         if loading_key is not None:
             page.group = get_offload_group_idx(loading_key)
-            page.kind = self.kind_for_key(loading_key)
             self.index[loading_key] = page.handle
             self._lru[page.handle.page_id] = None
         self._refresh(page)

@@ -1,13 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import contextlib
+import os
 from collections.abc import Callable
-from dataclasses import asdict, fields
+from dataclasses import asdict, dataclass, fields
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from pydantic import Field, ModelWrapValidatorHandler, field_validator, model_validator
 from pydantic_core import ArgsKwargs
 
+from vllm import envs
 from vllm.config.utils import config, get_hash_factors, hash_factors
 from vllm.logger import init_logger
 
@@ -15,6 +17,68 @@ if TYPE_CHECKING:
     from vllm.config import VllmConfig
 
 logger = init_logger(__name__)
+
+
+def sm70_pcie_custom_ar_limits() -> tuple[int, bool]:
+    """Legacy outer limit for PCIe custom AR, also used by TP2."""
+    return (
+        envs.VLLM_SM70_PCIE_SWITCH_CAR_MAX_BYTES,
+        envs.VLLM_SM70_PCIE_SWITCH_CAR_GRAPH_ONLY,
+    )
+
+
+@dataclass(frozen=True)
+class Sm70Tp4PushPolicy:
+    """Per-group configuration after the TP4 interconnect is confirmed."""
+
+    max_bytes: int
+    sum2_max_bytes: int
+    hidden_size: int | None
+    small_messages: bool
+    concurrency: bool
+    sum2_m1: bool
+    mtp5: bool
+    batch: bool
+    batch_fastpath: bool
+    batch_blocks: int
+
+    @classmethod
+    def resolve(
+        cls,
+        kernel: "KernelConfig | None",
+        interconnect: str,
+        hidden_size: int | None,
+    ) -> "Sm70Tp4PushPolicy":
+        from vllm.revolta_profile import sm70_tp4_push_defaults
+
+        max_bytes, sum2_max_bytes = sm70_tp4_push_defaults(interconnect)
+        if kernel is not None:
+            if kernel.sm70_tp4_push_max_bytes is not None:
+                max_bytes = kernel.sm70_tp4_push_max_bytes
+            if kernel.sm70_tp4_push_sum2_max_bytes is not None:
+                sum2_max_bytes = kernel.sm70_tp4_push_sum2_max_bytes
+        if (
+            interconnect == "pex_p2p"
+            and "VLLM_SM70_PCIE_SWITCH_CAR_MAX_BYTES" in os.environ
+        ):
+            max_bytes, _ = sm70_pcie_custom_ar_limits()
+            sum2_max_bytes = max_bytes
+        blocks = envs.VLLM_SM70_TP4_PUSH_ALLREDUCE_QWEN38_BATCH_BLOCKS
+        return cls(
+            max_bytes=max_bytes,
+            sum2_max_bytes=sum2_max_bytes,
+            hidden_size=hidden_size,
+            small_messages=envs.VLLM_SM70_TP4_PUSH_ALLREDUCE_SMALL_MESSAGES,
+            concurrency=interconnect == "pex_p2p"
+            or envs.VLLM_SM70_TP4_PUSH_ALLREDUCE_CONCURRENCY,
+            sum2_m1=os.getenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_SUM2_M1", "1") == "1",
+            mtp5=os.getenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_MTP5", "1") == "1",
+            batch=os.getenv("VLLM_SM70_TP4_PUSH_ALLREDUCE_QWEN38_BATCH", "1") == "1",
+            # This path historically requires the raw opt-in, even though
+            # the Python model fastpath has a separate enabled default.
+            batch_fastpath=os.getenv("VLLM_SM70_QWEN38_BATCH_FASTPATH") == "1",
+            batch_blocks=int(blocks) if blocks else 0,
+        )
 
 
 @config
@@ -454,6 +518,13 @@ class LongContextKVConfig:
     hot-page pool. ``gpu``: in the GPU history segment next to the
     compressed index (the same-plan reference arm); the host and hot pools
     then only budget admission."""
+    host_kv_dedup_replicas: bool = False
+    """Share target MAIN host layers between same-head DCP1 replicas.
+    Both ranks must write bitwise-identical target bytes. A four-rank
+    Flash-Next run on 2026-12-05 observed this for the target layers. MTP data
+    stays rank-private. Do not enable in production before four-rank
+    acceptance of this layout. Qwen4 on NVLink (HC peer prefill) is
+    unverified and should stay disabled until validated."""
     draft_main_placement: Literal["gpu", "host"] = "host"
     """Where an MTP draft's main K/V lives when it has the target's sharded
     geometry (``qsa_dcp_index_shard`` with DCP). ``host`` (default): one more
@@ -491,12 +562,19 @@ class LongContextKVConfig:
     placeholder cost weights (``bw_uva``, ``bw_h2d``, ``w_async``,
     ``w_ttft``) for measurement runs. ``busy_time`` defaults to true and
     uses the union of dispatch-to-output busy spans; false restores the
-    historical step-to-step wall clock. Excluded from the compile hash."""
+    historical step-to-step wall clock. ``fixed_index_cache_target`` is a
+    non-negative integer that pins T_idx subject to available capacity and
+    requires ``value_arbitration``. Excluded from the compile hash."""
 
     def validate_settings(self) -> None:
-        """Reject contradictory sizes; called only when the mode is enabled."""
+        """Reject contradictory settings for the enabled mode."""
         if not self.enabled:
             return
+        if (
+            not self.value_arbitration
+            and "fixed_index_cache_target" in self.value_arbiter_settings
+        ):
+            raise ValueError("fixed_index_cache_target requires value_arbitration=True")
         if (
             sum(
                 x is not None
@@ -537,6 +615,15 @@ class TopologyAllReduceConfig:
 @config
 class KernelConfig:
     """Configuration for kernel selection and warmup behavior."""
+
+    sm70_tp4_push_max_bytes: int | None = Field(default=None, ge=0)
+    """SM70 TP4 ordinary push cap. Unset uses the confirmed topology's
+    ReVolta profile. Zero allows the entire IPC slot. On PCIe an explicit
+    VLLM_SM70_PCIE_SWITCH_CAR_MAX_BYTES overrides both push caps."""
+
+    sm70_tp4_push_sum2_max_bytes: int | None = Field(default=None, ge=0)
+    """SM70 TP4 fused sum2 push cap. Unset uses the confirmed topology's
+    ReVolta profile. Zero allows the entire IPC slot."""
 
     topology_all_reduce: TopologyAllReduceConfig = Field(
         default_factory=TopologyAllReduceConfig
@@ -692,7 +779,7 @@ class KernelConfig:
 
     sm70_qsa_paged_int8_h12: bool | None = None
     """Use native planar INT8 paged QSA on SM70 for eligible TP4/DCP2 target
-    decode (H12) and replicated MTP draft decode graphs (H6). Both readers
+    decode (H8/H12) and replicated MTP draft decode graphs (H6). These readers
     can use the hot pool when main K/V is placed on the host. When unset,
     enable it in the ReVolta SM70 TP4/DCP2 profile with INT8 main KV and
     Model Runner V2. Explicit True/False overrides the profile default."""
@@ -701,6 +788,11 @@ class KernelConfig:
     """Use the native FP16 paged QSA reader in replicated MTP decode graphs
     on SM70. When unset, enable it in the SM70 TP4/DCP2 NVFP4 profile with
     async MTP and FP16 GPU KV. Its reduction and probability rounding differ."""
+
+    sm70_qsa_paged_h6_dcp1: bool = False
+    """Use the SM70 paged H6 reader for eligible DCP1 target and draft decode
+    with FP16 or INT8 GPU or host main K/V. This changes the local attention
+    arithmetic."""
 
     sm70_qsa_device_history: bool = False
     """Use native SM70 QSA GPU-cache reads for eligible TP4/DCP2 decode
@@ -817,14 +909,18 @@ class KernelConfig:
     """Compact target sampling for SM70 MRv2 with uniform MTP3-5,
     greedy drafts and target temperature=1, top_k=20, top_p=0.95.
     False keeps the existing fallback; True uses guarded compact sampling
-    with dense reference sampling for ambiguous cutoffs. "device_top64"
-    applies the rank-20 score cutoff, including ties, within the existing
-    FP32 Top64 on device, then applies top-p. Support is deliberately bounded
-    at 64 even if unseen vocabulary entries tie at the cutoff. FP32 top-p
-    CDF rounding near the cutoff can change the retained boundary token
-    versus dense sampling; this mode does not fall back for these cutoffs.
+    with dense reference sampling when needed. "device_top64" takes the first
+    20 entries of the configured compact window on device, then applies top-p.
+    Floating-point exponentiation and accumulation can change the boundary
+    token versus dense sampling.
     Unsupported batches keep the existing fallback in either compact mode.
     """
+    # The DFlash2 sparse rejection launcher accepts at most 64 target lanes.
+    compact_window: int = Field(default=64, ge=1, le=64)
+    """Width of the SM70 compact target probe for MTP and wide DFlash2.
+    Sampling with top-k larger than the window uses the dense path.
+    """
+
     sm70_nvlink_hc_active: bool = Field(default=False, init=False)
     """Resolved TP hardware admission, which changes the compiled HC graph."""
 
@@ -919,6 +1015,9 @@ class KernelConfig:
             "_profile_applied",
             "topology_all_reduce",  # Include enabled math policy below, not cache path.
             "enable_flashinfer_autotune",
+            # These caps select the collective at CUDA graph capture time.
+            "sm70_tp4_push_max_bytes",
+            "sm70_tp4_push_sum2_max_bytes",
             "ir_op_priority",  # handled separately below
             "linear_kernel_selections",
             "moe_kernel_selections",
@@ -935,6 +1034,7 @@ class KernelConfig:
             "sm70_mtp_bounded_target_head",
             "sm70_top1x",
             "sm70_sparse_target_sampling",
+            "compact_window",
             "sm70_hc_ll_async",  # Compiled model uses sm70_nvlink_hc_active.
             # Read inside runtime prefill operators.
             "sm70_gdn_prefill_roofline",
@@ -948,6 +1048,8 @@ class KernelConfig:
             ignored_factors.add("sm70_qsa_paged_int8_h12")
         if not self.sm70_qsa_paged_fp16_h6:
             ignored_factors.add("sm70_qsa_paged_fp16_h6")
+        if not self.sm70_qsa_paged_h6_dcp1:
+            ignored_factors.add("sm70_qsa_paged_h6_dcp1")
         if not self.sm70_gdn_input_skinny_k4:
             ignored_factors.add("sm70_gdn_input_skinny_k4")
         if not self.sm70_qwen4_qpn8_projections:
@@ -1014,6 +1116,10 @@ class KernelConfig:
                     and not (
                         item[0] == "host_store_gib"
                         and self.long_context_kv.host_store_gib is None
+                    )
+                    and not (
+                        item[0] == "host_kv_dedup_replicas"
+                        and not self.long_context_kv.host_kv_dedup_replicas
                     )
                 ),
             )

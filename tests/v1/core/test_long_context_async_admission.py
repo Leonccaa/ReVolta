@@ -2,8 +2,11 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Domain reservations must preserve progress after asynchronous KV loads."""
 
+from dataclasses import replace
+
 import pytest
 
+from tests.v1.core.long_context_kv_utils import production_specs
 from tests.v1.core.test_async_kv_admission import HybridMockConnector, complete
 from tests.v1.core.test_long_context_admission import (
     MAX_MODEL_LEN,
@@ -13,11 +16,22 @@ from tests.v1.core.test_long_context_admission import (
     recount,
     settings,
 )
+from tests.v1.core.test_scheduler_kv_capacity import make_config, make_scheduler
+from tests.v1.kv_offload.test_host_page_ssd import LAYOUT, ROW, options
+from tests.v1.kv_offload.test_unified_units import publish, store
 from vllm.config import KVTransferConfig
+from vllm.config.kernel import LongContextKVConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.utils.hashing import sha256
+from vllm.v1.core.kv_cache_utils import get_kv_cache_configs, get_request_block_hasher
 from vllm.v1.core.long_context_kv import HOST
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
-from vllm.v1.request import RequestStatus
+from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.kv_offload.base import make_offload_key
+from vllm.v1.kv_offload.host.page_table import PageKind
+from vllm.v1.kv_offload.host.persist import HostPageSsd
+from vllm.v1.kv_offload.unified.units import VariantOffer
+from vllm.v1.request import Request, RequestStatus
 
 pytestmark = pytest.mark.cpu_test
 
@@ -138,6 +152,96 @@ def test_dflash_load_fits_minimal_state_pool(full_isl):
             break
     assert request.is_finished()
     check_drained(s)
+
+
+@pytest.mark.parametrize("dedup", [True, False], ids=["half-rows", "full-rows"])
+def test_dflash_async_receive_reserves_both_main_batches(tmp_path, monkeypatch, dedup):
+    config = make_config(dcp=1, max_model_len=3 * SPAN, speculative_tokens=7)
+    config.model_config.model_arch_config = replace(
+        config.model_config.model_arch_config, total_num_kv_heads=2
+    )
+    config.model_config.original_max_model_len = 3 * SPAN
+    config.kernel_config.long_context_kv = LongContextKVConfig(
+        enabled=True, host_kv_dedup_replicas=dedup, host_pool_tokens=100 * SPAN
+    )
+    config.speculative_config.method = "dflash"
+    config.kv_transfer_config = KVTransferConfig(
+        kv_connector="OffloadingConnector", kv_role="kv_both"
+    )
+    specs = {
+        name: replace(spec, block_size=SPAN)
+        if type(spec) is FullAttentionSpec
+        else spec
+        for name, spec in production_specs().items()
+    }
+    (worker,) = get_kv_cache_configs(config, [specs], [3 << 30])
+    s = make_scheduler(config, worker)
+    connector = s.connector.connector_scheduler
+    manager = connector.unified
+    table = manager.table
+    assert table.half_rows == dedup
+
+    (request,) = make_requests(1, SPAN + 1, 1)
+    s.add_request(request)
+    status = connector._req_status[request.request_id]
+    status.update_offload_keys()
+    boundary = request.block_hashes[SPAN // 16 - 1]
+    main = make_offload_key(boundary, manager.main_group)
+    components = []
+    for group, kind in manager.kind_by_group.items():
+        if kind == PageKind.STATE:
+            components.append(make_offload_key(boundary, group))
+        elif kind == PageKind.DRAFT:
+            width = connector._group_config_by_idx[group].offloaded_block_size
+            components.extend(status.group_states[group].offload_keys[: SPAN // width])
+    build = manager.begin_boundary("prior", boundary, components)
+    assert build is not None
+    store(manager, components, req="prior")
+    publish(table, main)
+    assert manager.units.register(VariantOffer(build.uid, build.gen, boundary, (main,)))
+
+    # Both cached continuations share the prefix and its already pinned components.
+    # Writing either continuation to SSD can pin one of the two remaining pages.
+    for token in (11, 12):
+        sibling = Request(
+            request_id=f"sibling{token}",
+            prompt_token_ids=request.prompt_token_ids[:SPAN] + [token] * SPAN,
+            sampling_params=request.sampling_params,
+            pooling_params=None,
+            block_hasher=get_request_block_hasher(16, sha256),
+        )
+        end = sibling.block_hashes[-1]
+        tail = make_offload_key(end, manager.main_group)
+        publish(table, tail)
+        assert manager.units.register(
+            VariantOffer(build.uid, build.gen, end, (main, tail))
+        )
+    for key in components:
+        table.pin(table.lookup(key), 901)
+    while table.num_free():
+        page = table.reserve(writeback=False)
+        table.start_io(page, 902)
+
+    assert s.connector.get_num_new_matched_tokens(request, 0) == (1_664, True)
+    assert s.num_lookahead_tokens == 8
+    assert table.available() == 2 and table.num_free() == 0
+
+    backing = memoryview(bytearray(len(table.pages) * ROW)).cast(
+        "B", shape=[len(table.pages), ROW]
+    )
+    spec, opts = options(tmp_path, write_delay_s=300)
+    ssd = HostPageSsd(table, backing, spec, LAYOUT, opts)
+    manager.attach_ssd(ssd)
+    # Keep writeback leases live until after the scheduler has allocated both batches.
+    monkeypatch.setattr(ssd.unit_store, "advance_writes", lambda: None)
+    try:
+        s.schedule()
+        assert request.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+        assert len(s.host_history_pool.bindings) == 2
+        assert ssd.unit_store.events["write_no_headroom"] > 0
+        assert not ssd.unit_store.writes
+    finally:
+        ssd.close()
 
 
 def check_drained(s):

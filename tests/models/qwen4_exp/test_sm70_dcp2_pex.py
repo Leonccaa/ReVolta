@@ -14,6 +14,7 @@ from vllm.config import CUDAGraphMode
 from vllm.distributed.device_communicators import custom_all_reduce as car
 from vllm.models.qwen4_exp.nvidia.ops import sm70_dcp2
 from vllm.models.qwen4_exp.nvidia.ops.qsa import _qsa_output_gate
+from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAFlashAttentionImpl
 from vllm.platforms.interface import DeviceCapability
 from vllm.v1.attention.ops import dcp_alltoall
 
@@ -55,11 +56,18 @@ def test_pex_extends_existing_push_allocation(
     monkeypatch.setattr(car.dist, "get_rank", lambda **kw: 0)
     monkeypatch.setattr(car.dist, "get_world_size", lambda **kw: 4)
     monkeypatch.setattr(car.dist, "all_gather", Mock())
+
+    def gather_same(out, obj, group=None):
+        out[:] = [obj] * len(out)
+
+    monkeypatch.setattr(car.dist, "all_gather_object", gather_same)
     monkeypatch.setattr(
         vllm.config,
         "get_current_vllm_config_or_none",
         lambda: SimpleNamespace(
-            parallel_config=SimpleNamespace(dcp_comm_backend=backend)
+            parallel_config=SimpleNamespace(dcp_comm_backend=backend),
+            model_config=None,
+            kernel_config=vllm.config.KernelConfig(),
         ),
     )
     allocate = Mock(return_value=[100, 200, 300, 400])
@@ -82,17 +90,19 @@ def test_pex_extends_existing_push_allocation(
 
 
 @pytest.mark.parametrize(
-    "rows,mode,decode,use_pex",
+    "rows,heads,mode,decode,use_pex",
     [
-        (0, CUDAGraphMode.NONE, True, False),
-        (5, CUDAGraphMode.NONE, False, False),
-        (53, CUDAGraphMode.NONE, True, True),
-        (54, CUDAGraphMode.NONE, True, False),
-        (5, CUDAGraphMode.FULL, True, True),
-        (5, CUDAGraphMode.PIECEWISE, True, False),  # First MTP draft forward.
+        (0, 6, CUDAGraphMode.NONE, True, False),
+        (5, 6, CUDAGraphMode.NONE, False, False),
+        (53, 6, CUDAGraphMode.NONE, True, True),
+        (54, 6, CUDAGraphMode.NONE, True, False),
+        (79, 4, CUDAGraphMode.NONE, True, True),
+        (80, 4, CUDAGraphMode.NONE, True, False),
+        (5, 6, CUDAGraphMode.FULL, True, True),
+        (5, 6, CUDAGraphMode.PIECEWISE, True, False),  # First MTP draft forward.
     ],
 )
-def test_pex_batch_route(monkeypatch, rows, mode, decode, use_pex):
+def test_pex_batch_route(monkeypatch, rows, heads, mode, decode, use_pex):
     pex = sm70_dcp2.Sm70Dcp2Pex(handle=123, peer=1, rank=0)
     group = SimpleNamespace(device_communicator=SimpleNamespace(sm70_dcp2_pex=pex))
     monkeypatch.setattr(
@@ -100,9 +110,14 @@ def test_pex_batch_route(monkeypatch, rows, mode, decode, use_pex):
         "get_forward_context",
         lambda: SimpleNamespace(is_uniform_decode=decode, cudagraph_runtime_mode=mode),
     )
-    query = torch.empty((rows, 6, 256), dtype=torch.float16)
+    query = torch.empty((rows, heads, 256), dtype=torch.float16)
     selected = sm70_dcp2.get_sm70_dcp2_for_batch(
-        group, query, torch.empty(rows, 12, 256), torch.empty(rows, 12), query, query
+        group,
+        query,
+        torch.empty(rows, 2 * heads, 256),
+        torch.empty(rows, 2 * heads),
+        query,
+        query,
     )
     assert selected is (pex if use_pex else None)
 
@@ -131,40 +146,65 @@ def test_pex_query_rank_mapping_and_layout(monkeypatch, dcp_ranks, rank, peer):
 
 
 @pytest.mark.skipif(os.environ.get("TRITON_INTERPRET") != "1", reason="CPU Triton")
-@pytest.mark.parametrize("rows,rank", [(5, 0), (20, 1)])
-def test_pex_packed_a2a_matches_nccl_layout(monkeypatch, rows, rank):
+@pytest.mark.parametrize("rows,heads,rank", [(5, 4, 0), (20, 6, 1)])
+def test_pex_packed_a2a_matches_nccl_layout(monkeypatch, rows, heads, rank):
     peer = 1 - rank
     group = SimpleNamespace(world_size=2, device_group=object())
     monkeypatch.setattr(vllm.distributed, "get_dcp_group", lambda: group)
     runtime = sm70_dcp2.Sm70Dcp2Pex(handle=123, peer=peer, rank=rank)
     partial = (
-        torch.arange(2 * rows * 12 * 256, dtype=torch.float32).reshape(2, rows, 12, 256)
+        torch.arange(2 * rows * 2 * heads * 256, dtype=torch.float32).reshape(
+            2, rows, 2 * heads, 256
+        )
         / 16384
     )
-    lse = torch.arange(2 * rows * 12, dtype=torch.float32).reshape(2, rows, 12) / 32
-    lse[peer, 0, rank * 6] = -torch.inf
+    lse = (
+        torch.arange(2 * rows * 2 * heads, dtype=torch.float32).reshape(
+            2, rows, 2 * heads
+        )
+        / 32
+    )
+    lse[peer, 0, rank * heads] = -torch.inf
+    lse[:, 1, rank * heads] = -torch.inf
     # Independent rank-major reference, indexed [source, destination].
     packed = torch.cat([partial, lse.unsqueeze(-1)], dim=-1)
-    packed = packed.view(2, rows, 2, 6, 257).transpose(1, 2)
+    packed = packed.view(2, rows, 2, heads, 257).transpose(1, 2)
     expected_recv = packed[:, rank].contiguous()
 
-    def nccl(recv, send, *, group, async_op):
-        assert async_op
+    def nccl(recv, send, *, group, async_op=False):
         assert torch.equal(send.view_as(packed[rank]), packed[rank])
         recv.copy_(expected_recv.view(-1))
-        return Mock()
+        return Mock() if async_op else None
 
-    monkeypatch.setattr(dcp_alltoall.dist, "all_to_all_single", nccl)
+    collective = Mock(side_effect=nccl)
+    monkeypatch.setattr(dcp_alltoall.dist, "all_to_all_single", collective)
     baseline = dcp_alltoall.dcp_a2a_lse_reduce(
         partial[rank], lse[rank], group, is_lse_base_on_e=False
     )
-    gate = torch.full((rows, 6, 256), 0.5, dtype=torch.float16)
+    gate = torch.linspace(-2, 2, rows * heads * 256, dtype=torch.float16).reshape(
+        rows, heads, 256
+    )
     expected_out = torch.empty_like(gate)
     _qsa_output_gate(expected_out, gate, merged=baseline)
 
+    nccl_out = torch.empty_like(gate)
+    Qwen4ExpQSAFlashAttentionImpl._dcp_combine_gate(
+        SimpleNamespace(dcp_combine=dcp_alltoall.dcp_a2a_lse_reduce),
+        partial[rank],
+        lse[rank],
+        group,
+        gate,
+        nccl_out,
+    )
+    assert [c.kwargs.get("async_op", False) for c in collective.call_args_list] == [
+        True,
+        False,
+    ]
+    assert torch.equal(nccl_out.view(torch.int16), expected_out.view(torch.int16))
+
     def exchange(handle, peer_rank, local, outbound, local_out, peer_out):
         assert (handle, peer_rank) == (123, peer)
-        delta = (2 * rank - 1) * rows * 6168
+        delta = (2 * rank - 1) * rows * heads * 257 * partial.element_size()
         assert local.data_ptr() - outbound.data_ptr() == delta
         assert local_out.data_ptr() - peer_out.data_ptr() == delta
         assert torch.equal(local, packed[rank, rank])

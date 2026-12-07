@@ -4,6 +4,8 @@
 eviction signals and
 the scheduler wiring (CPU only)."""
 
+import pytest
+
 from vllm.v1.core.value_arbiter import (
     HOT_FORCED_RECENT,
     HOT_REFETCH,
@@ -131,6 +133,18 @@ def test_scheduler_wiring_on_and_off():
         )
         // 2
     )
+
+
+def test_scheduler_fixed_target_requires_value_arbitration():
+    from .test_history_shared_region import _host_scheduler
+
+    settings = {"fixed_index_cache_target": 0}
+    scheduler = _host_scheduler(max_num_seqs=4, value_arbiter_settings=settings)
+    assert scheduler.host_history_pool.index_cache_target == 0
+    with pytest.raises(ValueError, match="requires value_arbitration=True"):
+        _host_scheduler(
+            max_num_seqs=4, value_arbitration=False, value_arbiter_settings=settings
+        )
 
 
 def test_scheduler_steps_carry_epochs_and_consume_rank_counters():

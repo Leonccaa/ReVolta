@@ -15,8 +15,10 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 import torch
@@ -45,6 +47,7 @@ from vllm.v1.kv_offload.host.persist import (
     run_final_flush,
     shutdown_window_warning,
 )
+from vllm.v1.kv_offload.host.region import HostRegionLayout
 from vllm.v1.kv_offload.host.ssd import HostKVLayout
 from vllm.v1.kv_offload.tiering.fs.config import host_kv_ssd_config
 
@@ -215,6 +218,16 @@ def options(root, **overrides):
     return spec, host_kv_ssd_config(config)
 
 
+def settle_ssd(ssd, cond, timeout=5.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        ssd.step()
+        if cond():
+            return True
+        time.sleep(0.005)
+    return cond()
+
+
 class Env:
     def __init__(
         self,
@@ -248,13 +261,7 @@ class Env:
         return handle
 
     def settle(self, cond, timeout=5.0):
-        end = time.monotonic() + timeout
-        while time.monotonic() < end:
-            self.ssd.step()
-            if cond():
-                return True
-            time.sleep(0.005)
-        return cond()
+        return settle_ssd(self.ssd, cond, timeout)
 
 
 @pytest.fixture
@@ -731,6 +738,88 @@ def test_reset_epoch_and_layout_change_never_hit_old_files(tmp_path, envs):
     assert same.table.is_ready(loaded)
     row = loaded.page_id * ROW
     assert bytes(same.backing[row : row + ROW]) == payload(1)
+
+
+def test_host_page_dedup_uses_a_distinct_ssd_directory(tmp_path):
+    spec, _ = options(tmp_path)
+    layout = HostRegionLayout(uuid4().hex, 6, 4, 256, (64, 64))
+    directories = []
+    for replicas in (1, 2):
+        active_layout = replace(layout, replicas=replicas, num_pages=6 * replicas)
+        region = active_layout.open(None)
+        try:
+            table = HostPageTable(
+                active_layout.num_pages, num_workers=4, half_rows=replicas == 2
+            )
+            ssd = persist.create_host_page_ssd(
+                spec.vllm_config, spec.kv_cache_config, table, region, active_layout
+            )
+            assert ssd is not None
+            try:
+                directories.append(ssd._tier.file_mapper.base_path)
+            finally:
+                ssd.close(io_grace_s=5)
+        finally:
+            region.cleanup()
+    assert directories[0] != directories[1]
+
+
+def test_half_row_private_mtp_ssd_restore(tmp_path):
+    spec, _ = options(tmp_path)
+    layout = HostRegionLayout(
+        uuid4().hex,
+        6,
+        4,
+        256,
+        (64, 64),
+        component_bytes=512,
+        replicas=2,
+        private_index_members=(1,),
+    )
+    legacy = replace(layout, num_pages=3, replicas=1, private_index_members=())
+    for arm, active_layout in (("legacy", legacy), ("write", layout), ("read", layout)):
+        region = active_layout.open(None)
+        try:
+            rows = region._base.view(active_layout.num_pages, active_layout.row_bytes)
+            table = HostPageTable(
+                active_layout.num_pages, half_rows=active_layout.replicas == 2
+            )
+            ssd = persist.create_host_page_ssd(
+                spec.vllm_config,
+                spec.kv_cache_config,
+                table,
+                region,
+                active_layout,
+            )
+            assert ssd is not None
+            try:
+                if arm != "read":
+                    if arm == "write":
+                        assert ssd.prefetch("r", [key(2)]) == []
+                    handle = table.reserve()
+                    assert handle is not None
+                    page_id = handle.page_id
+                    rows[page_id].copy_(torch.arange(active_layout.row_bytes) // 7)
+                    source = rows[page_id].clone()
+                    table.producer_result(handle, compute=Result.OK, seal=Result.OK)
+                    assert table.publish(handle, key(2) if arm == "legacy" else key(1))
+                    page = table.get(handle)
+                    assert settle_ssd(
+                        ssd, lambda table=table, page=page: table.is_persisted(page)
+                    )
+                else:
+                    assert ssd.prefetch("r", [key(1)]) == [key(1)]
+                    assert settle_ssd(ssd, lambda ssd=ssd: not ssd.waiting("r"))
+                    loaded = table.lookup(key(1))
+                    assert loaded is not None and table.is_ready(loaded)
+                    assert loaded.page_id == page_id
+                    assert torch.equal(rows[page_id], source)
+                    assert not rows[:page_id].any() and not rows[page_id + 1 :].any()
+            finally:
+                ssd.close(io_grace_s=5)
+            del rows
+        finally:
+            region.cleanup()
 
 
 def test_full_length_host_page_key_is_written_and_hits_after_restart(tmp_path, envs):

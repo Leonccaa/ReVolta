@@ -3037,8 +3037,11 @@ def all_reduce(
     out: torch.Tensor,
     reg_buffer: int,
     reg_buffer_sz_bytes: int,
+    tp4_push_min_blocks: int = 0,
 ) -> None:
-    _custom_ar_op("all_reduce")(fa, inp, out, reg_buffer, reg_buffer_sz_bytes)
+    _custom_ar_op("all_reduce")(
+        fa, inp, out, reg_buffer, reg_buffer_sz_bytes, tp4_push_min_blocks
+    )
 
 
 def sm70_tp2_all_reduce_gemma_rms_norm(
@@ -3120,8 +3123,9 @@ def all_reduce_sum2(
     inp_a: torch.Tensor,
     inp_b: torch.Tensor,
     out: torch.Tensor,
+    tp4_push_min_blocks: int = 0,
 ) -> None:
-    _custom_ar_op("all_reduce_sum2")(fa, inp_a, inp_b, out)
+    _custom_ar_op("all_reduce_sum2")(fa, inp_a, inp_b, out, tp4_push_min_blocks)
 
 
 def supports_sm70_push_allreduce_hc_combine_norm() -> bool:
@@ -5305,7 +5309,9 @@ def sm70_qsa_device_dcp2_combine_gate(
     from importlib import import_module
 
     import_module("vllm._sm70_qsa_device_C")
-    torch.ops.vllm_sm70_qsa_device.dcp2_combine_gate(
+    ops = torch.ops.vllm_sm70_qsa_device
+    combine = ops.dcp2_combine_gate_h4 if gate.shape[1] == 4 else ops.dcp2_combine_gate
+    combine(
         partial_out,
         partial_lse,
         gate,
@@ -5333,7 +5339,9 @@ def sm70_qsa_device_dcp2_q_prep(
     from importlib import import_module
 
     import_module("vllm._sm70_qsa_device_C")
-    torch.ops.vllm_sm70_qsa_device.dcp2_q_prep(
+    ops = torch.ops.vllm_sm70_qsa_device
+    prepare = ops.dcp2_q_prep_h4 if query.shape[1] == 4 else ops.dcp2_q_prep
+    prepare(
         query,
         gathered_q,
         positions,

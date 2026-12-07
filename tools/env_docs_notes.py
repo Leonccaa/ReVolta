@@ -104,6 +104,14 @@ NOTES: dict[str, dict[str, str]] = {
         ),
         metrics="",
     ),
+    "VLLM_SM70_HOST_KV_COMPARE_REPLICAS": dict(
+        section="developer",
+        tradeoff=(
+            "Set 1 to log mismatches between encoded K/V and scale rows from "
+            "same-head DCP1 Host KV replicas. Works with either host layout. "
+            "The readback adds latency."
+        ),
+    ),
     "VLLM_SM70_MTP_KV_ONLY_PREFILL": dict(
         section="promoted",
         since="0.2.0",
@@ -396,6 +404,24 @@ NOTES: dict[str, dict[str, str]] = {
         tradeoff=(
             "Faster GDN projection plans for some batch sizes; needs "
             "`VLLM_SM70_QWEN38_GDN_NO_PACK`."
+        ),
+        metrics="",
+    ),
+    "VLLM_SM70_MOE_GEMM_LAUNCHES": dict(
+        section="profile",
+        since="0.2.2",
+        range=(
+            "`;`-separated `desc|cta_m x cta_n x cta_k:splits:swizzle:mgroup` entries"
+        ),
+        tradeoff=(
+            "Fixes the TurboMind launch of the listed grouped (MoE) GEMM descriptors "
+            "instead of measuring them at startup; dense GEMMs keep their own "
+            "selection. An explicit value replaces the whole "
+            "table, so copy the entries you want to keep. Set `TM_GEMM_TRACE=1` "
+            "to see each descriptor string and the chosen launch. The fused "
+            "Qwen4 FP8 MoE W13 decode goes through TurboMind up to 16 rows and "
+            "launches 17 to 64 rows directly; its indexed prefill uses a usable "
+            "entry when it is dispatched with more than one group."
         ),
         metrics="",
     ),

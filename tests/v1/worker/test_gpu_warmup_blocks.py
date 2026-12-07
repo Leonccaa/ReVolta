@@ -499,6 +499,21 @@ def test_host_kv_warmup_runs_host_steps(monkeypatch: pytest.MonkeyPatch) -> None
     assert runner._host_history_live is False
 
 
+def test_host_h4_warmup_covers_small_and_large_decode(monkeypatch) -> None:
+    runner, executions = _host_kv_runner(max_captured_tokens=256)
+    runner.scheduler_config.max_num_seqs = 17
+    runner.num_speculative_steps = 3
+    layer = runner.compilation_config.static_forward_context["qsa_0"]
+    layer.kernel_warmup_prefill_token_counts = ()
+    layer.sm70_qsa_host_history = True
+    layer.host_history = runner.host_history
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+
+    warmup_kernels(runner, executions.append, lambda _: None)
+
+    assert [o.total_num_scheduled_tokens for o in executions] == [85, 68, 0, 5, 4, 0]
+
+
 def test_mtp_int8_host_kv_warmup_adds_divisible_prefill(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

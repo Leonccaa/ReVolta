@@ -4,12 +4,19 @@
 
 from dataclasses import replace
 from types import SimpleNamespace
+from uuid import uuid4
 
+import numpy as np
 import pydantic
 import pytest
 import torch
 
 from vllm.config.kernel import KernelConfig, LongContextKVConfig
+from vllm.models.qwen4_exp.nvidia.host_kv.history import (
+    HostHistoryShape,
+    HostHistoryStore,
+)
+from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import (
     generate_scheduler_kv_cache_config,
     get_kv_cache_configs,
@@ -25,7 +32,11 @@ from vllm.v1.core.long_context_kv import (
     union_gather_bytes,
     validate_long_context_plan,
 )
-from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.kv_cache_interface import FullAttentionSpec, KVQuantMode, MLAAttentionSpec
+from vllm.v1.kv_offload.cpu.gpu_worker import compute_sub_block_ptrs
+from vllm.v1.kv_offload.host.page_table import PageKind
+from vllm.v1.kv_offload.host.region import host_region_layout
+from vllm.v1.kv_offload.unified.ledger import HostReservationLedger
 
 from .long_context_kv_utils import (
     INDEX_BLOCK_BYTES,
@@ -33,14 +44,18 @@ from .long_context_kv_utils import (
     MI,
     POOL_BLOCK_BYTES,
     SPAN,
+    mtp_config,
+    mtp_specs,
     production_config,
     production_specs,
 )
+from .test_long_context_admission import make_requests
 
 pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
 
 # Deployed KV memory per GPU (11-06 startup log: 6.05 GiB).
 GPU_BUDGET = int(6.05 * GiB)
+DCP1_GPU_BUDGET = 6_747_988_177
 WORKERS = 4
 HOST_BLOCK_BYTES = WORKERS * MAIN_KV_BLOCK_BYTES  # 12,288 B/token over 4 GPUs
 STATE_BLOCK_BYTES = MAIN_KV_BLOCK_BYTES  # six 851,968-byte owner pages
@@ -62,6 +77,359 @@ def geometry(*, max_model_len=MI, speculative_blocks=7, num_spec=7):
     return replace(
         get_long_context_geometry(config, groups), hot_staged_writethrough=True
     )
+
+
+@pytest.mark.parametrize(
+    "dedup,dcp,replicas,mtp",
+    [
+        (False, 1, 2, True),
+        (True, 1, 2, False),
+        (True, 1, 2, True),
+        (True, 2, 2, True),
+        (True, 1, 1, True),
+    ],
+)
+def test_host_replica_addresses(dedup, dcp, replicas, mtp):
+    settings = LongContextKVConfig(
+        enabled=True,
+        host_kv_dedup_replicas=dedup,
+        host_pool_tokens=17 * SPAN,
+    )
+    config = (mtp_config if mtp else production_config)(
+        long_context=settings, max_model_len=SPAN, max_num_seqs=1
+    )
+    config.model_config.original_max_model_len = config.model_config.max_model_len
+    config.parallel_config.decode_context_parallel_size = dcp
+    config.model_config.get_total_num_kv_heads = lambda: WORKERS // replicas
+    specs = (
+        mtp_specs(shard_draft=True)
+        if mtp
+        else production_specs(drafter=False, speculative_blocks=0)
+    )
+    specs = {
+        name: replace(spec, block_size=SPAN // dcp)
+        if type(spec) is FullAttentionSpec
+        else spec
+        for name, spec in specs.items()
+    }
+    (cfg,) = get_kv_cache_configs(config, [specs], [GPU_BUDGET])
+    plan = cfg.long_context_plan
+    layout = host_region_layout(cfg, uuid4().hex)
+    effective = 2 if dedup and dcp == 1 and replicas == 2 else 1
+    assert layout.replicas == effective
+    assert plan.host_history_blocks == 17
+    if effective == 1:
+        assert layout.num_pages == 17
+        assert plan.host_pool_bytes == 17 * WORKERS * layout.worker_bytes
+        config.kernel_config.long_context_kv = replace(
+            settings, host_kv_dedup_replicas=False
+        )
+        (baseline,) = get_kv_cache_configs(config, [specs], [GPU_BUDGET])
+        assert plan == baseline.long_context_plan
+        assert plan.describe() == baseline.long_context_plan.describe()
+    else:
+        assert layout.num_pages == 18 + 2 * plan.host_component_pages
+    # Keep the planned strides and payloads with a small mmap.
+    layout = replace(layout, num_pages=8)
+    group = cfg.kv_cache_groups[cfg.host_kv_group_id]
+    names = cfg.host_kv_layers
+    index_names = [name for name in group.layer_names if name not in names]
+    sizes = [specs[name].page_size_bytes for name in index_names]
+    private_main = mtp and effective == 2
+    extra = (
+        sum(
+            specs[name].page_size_bytes
+            for name in (*names, *index_names)
+            if name.startswith("mtp.")
+        )
+        if private_main
+        else 0
+    )
+    width = (
+        (
+            max(
+                cfg.host_kv_page_size_bytes + sum(sizes) + extra, layout.component_bytes
+            )
+            + 15
+        )
+        // 16
+        * 16
+    )
+    stride = WORKERS * width // effective
+    assert stride == layout.row_bytes == plan.geometry.host_bytes_per_block // effective
+    assert layout.worker_bytes == width
+    assert plan.geometry.host_mtp_bytes_per_block == extra
+    shape = HostHistoryShape(
+        num_blocks=4,
+        kernel_blocks_per_block=SPAN // dcp // 16,
+        kernel_block_tokens=16,
+        num_layers=len(names),
+        kv_heads=1,
+        head_dim=256,
+        dtype=torch.uint8,
+        hot_slots=16,
+        max_requests=1,
+        selection_width=4,
+        max_write_rows=1,
+        row_groups=1,
+        tail_groups=0,
+        dcp_world_size=dcp,
+    )
+    layer_bytes = 16 * 2 * 256
+    physical_layers = len(names) + int(private_main)
+    intervals: dict[tuple, set[tuple[int, int]]] = {}
+
+    def check(view, base, expected, key):
+        start = view.data_ptr() - base
+        assert start == expected
+        intervals.setdefault(key, set()).add((start, start + view.nbytes))
+
+    owner = layout.open(None)
+    try:
+        for rank in range(WORKERS):
+            store = HostHistoryStore(
+                shape, names, device="cpu", region_layout=layout, rank=rank
+            )
+            try:
+                region = store.region
+                base = region._base.data_ptr()
+                component = region.create_view_at(0, layout.component_bytes)
+                # MAIN pages at 2,3, STATE at 4 and DRAFT at 6. Use the
+                # component transport's actual pointer computation.
+                for page_id in (2, 3):
+                    offset = page_id * stride + (rank // effective) * width
+                    for i, name in enumerate(names):
+                        private = private_main and name.startswith("mtp.")
+                        slot = len(names) if private and rank % 2 else i
+                        for subpage in range(shape.kernel_blocks_per_block):
+                            check(
+                                store.layer(name).host_view[page_id, subpage],
+                                base,
+                                offset
+                                + (subpage * physical_layers + slot) * layer_bytes,
+                                (page_id, name, subpage, private),
+                            )
+                    offset += (
+                        shape.kernel_blocks_per_block * physical_layers * layer_bytes
+                    )
+                    for name, size, index in zip(
+                        index_names, sizes, store.index_payloads
+                    ):
+                        private = private_main and name.startswith("mtp.")
+                        check(
+                            index[page_id],
+                            base,
+                            offset + (rank % 2) * size * int(private),
+                            (page_id, name, -1, private),
+                        )
+                        offset += size * (2 if private else 1)
+                ptrs = np.empty(2, dtype=np.int64)
+                compute_sub_block_ptrs(np.array([4, 6]), 1, ptrs, component)
+                for page_id, ptr in zip((4, 6), ptrs.tolist()):
+                    offset = page_id * stride + rank * width
+                    assert ptr - base == offset
+                    check(
+                        component[page_id],
+                        base,
+                        offset,
+                        (page_id, "component", -1, True),
+                    )
+            finally:
+                del component
+                store.close()
+        for (_, _, _, private), ranges in intervals.items():
+            assert len(ranges) == (WORKERS if private else WORKERS // effective)
+        occupied = sorted(
+            interval for ranges in intervals.values() for interval in ranges
+        )
+        assert all(a[1] <= b[0] for a, b in zip(occupied, occupied[1:]))
+    finally:
+        owner.cleanup()
+
+
+def test_host_replica_switch_inert_on_gpu():
+    settings = LongContextKVConfig(
+        enabled=True, main_kv_placement="gpu", host_store_gib=64, hot_pool_gib=0.5
+    )
+    config = production_config(long_context=settings)
+    config.parallel_config.decode_context_parallel_size = 1
+    config.model_config.get_total_num_kv_heads = lambda: 2
+    specs = {
+        name: replace(spec, block_size=SPAN)
+        if type(spec) is FullAttentionSpec
+        else spec
+        for name, spec in production_specs().items()
+    }
+    groups = get_kv_cache_groups(config, specs)
+    baseline = plan_long_context_capacity(
+        settings, get_long_context_geometry(config, groups), GPU_BUDGET, 16
+    )
+    settings = replace(settings, host_kv_dedup_replicas=True)
+    config.kernel_config.long_context_kv = settings
+    enabled = plan_long_context_capacity(
+        settings, get_long_context_geometry(config, groups), GPU_BUDGET, 16
+    )
+    assert enabled == baseline
+    assert enabled.geometry.host_kv_replicas == 1
+
+
+@pytest.fixture(
+    params=[(1616, 48, 107, 128, 3_994_752), (1072, 40, 64, 272, 2_823_648)],
+    ids=["qfn", "qwen4"],
+)
+def host_replica_budget_case(request):
+    span, target_layers, pool_gib, state_blocks, tokens = request.param
+    config = mtp_config(max_model_len=524_288)
+    config.model_config.original_max_model_len = config.model_config.max_model_len
+    config.model_config.get_total_num_kv_heads = lambda: 2
+    config.parallel_config.decode_context_parallel_size = 1
+    config.scheduler_config.max_num_seqs = 16
+    config.speculative_config.num_speculative_tokens = 5
+    config.kv_transfer_config = SimpleNamespace(kv_connector="OffloadingConnector")
+    config.kernel_config.long_context_kv = LongContextKVConfig(
+        enabled=True, host_store_gib=pool_gib, state_blocks=state_blocks
+    )
+    specs = {}
+    for name, spec in mtp_specs().items():
+        if (
+            name.startswith("model.layers.")
+            and int(name.split(".")[2]) >= target_layers
+        ):
+            continue
+        if type(spec) is FullAttentionSpec:
+            spec = replace(
+                spec,
+                block_size=span,
+                dtype=torch.int8,
+                kv_quant_mode=KVQuantMode.INT8_PLANAR,
+                dcp_sharded=True,
+            )
+        elif type(spec) is MLAAttentionSpec:
+            spec = replace(spec, block_size=span, dtype=torch.int8, head_size=132)
+        elif not name.endswith(".compressor_state"):
+            spec = replace(spec, block_size=span)
+        specs[name.replace("mtp.layers.48.", f"mtp.layers.{target_layers}.")] = spec
+    return config, specs, pool_gib, tokens
+
+
+def test_host_replica_legacy_token_budget(host_replica_budget_case):
+    config, specs, _, tokens = host_replica_budget_case
+    settings = config.kernel_config.long_context_kv
+    settings = replace(settings, host_store_gib=None, host_pool_tokens=tokens)
+    config.kv_transfer_config.kv_connector_extra_config = {"cpu_bytes_to_use": 8 * GiB}
+    totals = []
+    for dedup in (False, True):
+        config.kernel_config.long_context_kv = replace(
+            settings, host_kv_dedup_replicas=dedup
+        )
+        (cfg,) = get_kv_cache_configs(config, [specs], [DCP1_GPU_BUDGET])
+        plan = cfg.long_context_plan
+        layout = host_region_layout(cfg, "")
+        assert layout.replicas == (2 if dedup else 1)
+        totals.append(layout.row_bytes * layout.num_pages)
+        assert totals[-1] == plan.host_pool_bytes
+    assert totals[1] <= totals[0]
+
+
+def test_host_replica_shared_history_uses_gpu_budget(host_replica_budget_case):
+    config, specs, pool_gib, _ = host_replica_budget_case
+    (baseline,) = get_kv_cache_configs(config, [specs], [DCP1_GPU_BUDGET])
+    config.kernel_config.long_context_kv = replace(
+        config.kernel_config.long_context_kv, host_kv_dedup_replicas=True
+    )
+    (cfg,) = get_kv_cache_configs(config, [specs], [DCP1_GPU_BUDGET])
+    plan = cfg.long_context_plan
+    row_bytes = plan.geometry.host_bytes_per_block
+    assert plan.host_pool_bytes == (pool_gib * GiB // row_bytes) * row_bytes
+    assert plan.hot_slots_per_block > 0
+    assert plan.gpu_history_blocks == baseline.long_context_plan.gpu_history_blocks
+    assert plan.gpu_history_blocks > plan.host_page_blocks
+    assert plan.hot_pool_groups == plan.gpu_history_blocks * plan.hot_slots_per_block
+
+
+def test_host_replica_admission_blocks_when_main_pages_run_out():
+    settings = LongContextKVConfig(
+        enabled=True, host_kv_dedup_replicas=True, host_pool_tokens=4 * SPAN
+    )
+    config = production_config(
+        long_context=settings, max_model_len=SPAN, max_num_seqs=4
+    )
+    config.model_config.original_max_model_len = SPAN
+    config.model_config.get_total_num_kv_heads = lambda: 2
+    config.parallel_config.decode_context_parallel_size = 1
+    specs = {
+        name: replace(spec, block_size=SPAN)
+        if type(spec) is FullAttentionSpec
+        else spec
+        for name, spec in production_specs(drafter=False, speculative_blocks=0).items()
+    }
+    (cfg,) = get_kv_cache_configs(config, [specs], [GPU_BUDGET])
+    manager = KVCacheManager(
+        generate_scheduler_kv_cache_config([cfg]),
+        max_model_len=SPAN,
+        hash_block_size=16,
+        enable_caching=False,
+    )
+    ledger = manager.admission_ledger
+    pool = manager.block_pool
+    table = pool.host_pages
+    frames = HostReservationLedger(table, pool._reclaim_cached_page)
+    rows = ledger.plan.host_component_pages
+    assert table.half_rows and rows > 0
+    assert frames.reserve_frames(rows, "build", kinds=[PageKind.STATE] * rows)
+    assert table.num_free() == ledger.plan.host_page_blocks == 3
+
+    *admitted, waiting = make_requests(4, 1, 1)
+    for request in admitted:
+        assert manager.allocate_slots(request, 1) is not None
+
+    assert pool.get_num_free_blocks() > 0
+    assert table.num_free() == 0
+    assert manager.allocate_slots(waiting, 1) is None
+    assert ledger.blocked[HOST] == 1
+    assert len(pool.bindings) == 3
+    assert len({handle.page_id for handle in pool.bindings.values()}) == 3
+
+
+@pytest.mark.parametrize(
+    "pool_gib,span,layers,state_pages,legacy_pages,shared_pages,private_pages",
+    [(64, 1072, 11, 272, 2634, 4723, 4285), (107, 1616, 13, 128, 2472, 4687, 4333)],
+)
+def test_host_replica_capacity(
+    pool_gib, span, layers, state_pages, legacy_pages, shared_pages, private_pages
+):
+    # INT8 planar K/V uses 520 B per rank-local token and layer. The INT8
+    # index stores 132 B per compressed group of four. One layer is MTP.
+    geo = replace(
+        geometry(),
+        block_tokens=span,
+        dcp_world_size=1,
+        hot_kv_heads=1,
+        hot_layers=layers,
+        main_kv_bytes_per_block=layers * span * 520,
+        logical_index_bytes_per_block=layers * (span // 4) * 132,
+        state_bytes_per_block=(layers - 1) * span * 520,
+        host_component_bytes_per_block=(layers - 1) * span * 520,
+    )
+    settings = LongContextKVConfig(
+        enabled=True, host_store_gib=pool_gib, state_blocks=state_pages
+    )
+    before = plan_long_context_capacity(settings, geo, GPU_BUDGET, 16)
+    shared_geo = replace(geo, host_kv_replicas=2)
+    shared = plan_long_context_capacity(settings, shared_geo, GPU_BUDGET, 16)
+    mtp_bytes = span * 553
+    private_geo = replace(shared_geo, host_mtp_bytes_per_block=mtp_bytes)
+    after = plan_long_context_capacity(settings, private_geo, GPU_BUDGET, 16)
+    assert before.host_history_blocks == legacy_pages
+    assert shared.host_page_blocks == shared_pages
+    assert after.host_page_blocks == private_pages
+    assert after.host_component_pages == state_pages
+    assert shared.host_pool_bytes == before.host_pool_bytes <= pool_gib * GiB
+    assert after.host_pool_bytes <= pool_gib * GiB
+    assert f"MAIN {private_pages:,} pages" in after.describe()
+    assert f"{span:,} tokens/page, {private_pages * span:,} tokens" in after.describe()
+    assert f"MTP private {WORKERS * mtp_bytes:,} bytes/MAIN page" in after.describe()
+    assert f"STATE/DRAFT budget {state_pages:,} full rows" in after.describe()
 
 
 def test_production_geometry_reproduces_the_m0_ledger():

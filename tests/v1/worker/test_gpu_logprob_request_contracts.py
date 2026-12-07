@@ -157,7 +157,9 @@ def test_rejection_sampler_preserves_custom_logprob_ids(
     logits[
         torch.arange(len(inputs), device=device), torch.tensor(winners, device=device)
     ] = 8
-    result = RejectionSampler(sampler, spec_config, device)(logits, batch)
+    result = RejectionSampler(sampler, spec_config, device, compact_window=64)(
+        logits, batch
+    )
     emitted = 1 if reject_first else first_rows
     assert result.num_sampled.tolist() == ([emitted, 1] if mixed else [emitted])
     assert result.sampled_token_ids[0, :emitted].tolist() == winners[:emitted]

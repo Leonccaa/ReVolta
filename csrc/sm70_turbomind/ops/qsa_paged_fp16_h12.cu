@@ -11,8 +11,7 @@
 #include <type_traits>
 
 namespace {
-constexpr int D = 256, H = 6, C = 64, PAD = 264;
-constexpr int H12 = 2 * H;
+constexpr int D = 256, C = 64, PAD = 264;
 
 struct Args {
   const half* q;
@@ -74,9 +73,9 @@ __device__ __forceinline__ uint4 unpack_kv(uint2 packed) {
 
 __device__ __forceinline__ uint4 unpack_kv(uint4 packed) { return packed; }
 
-template <bool INT8, int GROUPS>
+template <bool INT8, int GROUPS, int HG>
 __device__ __forceinline__ void partial_paged_qsa(const Args& a) {
-  constexpr int Heads = GROUPS * H;
+  constexpr int Heads = GROUPS * HG;
   using Element = std::conditional_t<INT8, int8_t, half>;
   using Vector = std::conditional_t<INT8, uint2, uint4>;
   using Probability = std::conditional_t<INT8, float, half>;
@@ -129,9 +128,9 @@ __device__ __forceinline__ void partial_paged_qsa(const Args& a) {
 #pragma unroll
     for (int hg = 0; hg < GROUPS; ++hg) {
       const uint4 qv =
-          head < H ? __ldg(reinterpret_cast<const uint4*>(
-                         a.q + row * a.qs0 + (hg * H + head) * a.qs1 + d8))
-                   : make_uint4(0, 0, 0, 0);
+          head < HG ? __ldg(reinterpret_cast<const uint4*>(
+                          a.q + row * a.qs0 + (hg * HG + head) * a.qs1 + d8))
+                    : make_uint4(0, 0, 0, 0);
       *reinterpret_cast<uint4*>(&query[hg][head][d8]) = qv;
     }
     constexpr int chunks = C * 32 / D;
@@ -200,7 +199,7 @@ __device__ __forceinline__ void partial_paged_qsa(const Args& a) {
             valid ? sum * (0.0625f * 1.4426950408889634f) : -1e20f;
       }
       __syncthreads();
-      if (warp < H) {
+      if (warp < HG) {
         const float s0 = scores[0][warp][lane];
         const float s1 = scores[0][warp][lane + 32];
         float maximum = fmaxf(s0, s1);
@@ -210,14 +209,14 @@ __device__ __forceinline__ void partial_paged_qsa(const Args& a) {
         const float p0 = slots[lane] >= 0 ? fast_exp2(s0 - maximum) : 0.f;
         const float p1 = slots[lane + 32] >= 0 ? fast_exp2(s1 - maximum) : 0.f;
         if constexpr (INT8) {
-          probs[hg * H + warp][lane] =
+          probs[hg * HG + warp][lane] =
               slots[lane] >= 0 ? p0 * v_scales[lane] : 0.f;
-          probs[hg * H + warp][lane + 32] =
+          probs[hg * HG + warp][lane + 32] =
               slots[lane + 32] >= 0 ? p1 * v_scales[lane + 32] : 0.f;
         } else {
           // Match the FP16 reader's PV operand rounding.
-          probs[hg * H + warp][lane] = __float2half_rn(p0);
-          probs[hg * H + warp][lane + 32] = __float2half_rn(p1);
+          probs[hg * HG + warp][lane] = __float2half_rn(p0);
+          probs[hg * HG + warp][lane + 32] = __float2half_rn(p1);
         }
         // The softmax normalizer and LSE use the unscaled FP32 probabilities.
         float sum = p0 + p1;
@@ -247,10 +246,10 @@ __device__ __forceinline__ void partial_paged_qsa(const Args& a) {
       }
     }
   }
-  if (lane == 0 && warp < H) {
+  if (lane == 0 && warp < HG) {
 #pragma unroll
     for (int hg = 0; hg < GROUPS; ++hg) {
-      const int state = ((row * Heads + hg * H + warp) * a.splits + split) * 2;
+      const int state = ((row * Heads + hg * HG + warp) * a.splits + split) * 2;
       a.state[state] = maxima[hg];
       a.state[state + 1] = sums[hg];
     }
@@ -260,18 +259,15 @@ __device__ __forceinline__ void partial_paged_qsa(const Args& a) {
     a.partial[((row * Heads + h) * a.splits + split) * D + t] = result[h];
 }
 
-template <bool INT8>
-__global__ __launch_bounds__(256, 2) void partial_paged_h12(Args a) {
-  partial_paged_qsa<INT8, 2>(a);
-}
-
-__global__ __launch_bounds__(256, 2) void partial_paged_int8_h6(Args a) {
-  partial_paged_qsa<true, 1>(a);
+template <bool INT8, int GROUPS, int HG>
+__global__ __launch_bounds__(256, 2) void partial_paged(Args a) {
+  partial_paged_qsa<INT8, GROUPS, HG>(a);
 }
 
 // Merge one (row, head), then gate the draft or emit base-2 LSE for DCP.
-template <int Heads>
-__device__ __forceinline__ void merge_paged_qsa(const Args& a) {
+template <int GROUPS, int HG>
+__global__ void merge_paged_qsa(Args a) {
+  constexpr int Heads = GROUPS * HG;
   const int row = blockIdx.x / Heads, head = blockIdx.x % Heads,
             t = threadIdx.x;
   __shared__ float weights[64], denom_parts[64], scalars[2];
@@ -313,7 +309,7 @@ __device__ __forceinline__ void merge_paged_qsa(const Args& a) {
         numerator);
   const float denominator = scalars[1];
   float result = denominator > 0 ? __fdiv_rn(numerator, denominator) : 0.f;
-  if constexpr (Heads == H) {
+  if constexpr (GROUPS == 1) {
     if (a.gate) {
       result = __half2float(__float2half_rn(result));
       const float gate = __half2float(a.gate[row * a.gs0 + head * a.gs1 + t]);
@@ -329,11 +325,7 @@ __device__ __forceinline__ void merge_paged_qsa(const Args& a) {
   }
 }
 
-__global__ void merge_paged_fp16_h12(Args a) { merge_paged_qsa<H12>(a); }
-
-__global__ void merge_paged_int8_h6(Args a) { merge_paged_qsa<H>(a); }
-
-template <bool INT8, int Heads = H12>
+template <bool INT8, int GROUPS, int HG>
 void launch_paged_qsa(
     const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
     const torch::Tensor& indices, const torch::Tensor& table,
@@ -344,7 +336,8 @@ void launch_paged_qsa(
     const std::optional<torch::Tensor>& lengths = std::nullopt,
     const std::optional<torch::Tensor>& gate = std::nullopt) {
   using Element = std::conditional_t<INT8, int8_t, at::Half>;
-  constexpr bool Draft = Heads == H;
+  constexpr int Heads = GROUPS * HG;
+  constexpr bool Draft = GROUPS == 1;
   const c10::cuda::CUDAGuard guard(q.device());
   const int rows = q.size(0), width = indices.size(1);
   const int splits = (width + C - 1) / C;
@@ -398,41 +391,36 @@ void launch_paged_qsa(
   static thread_local int configured_device = -1;
   if (configured_device != q.get_device()) {
     C10_CUDA_CHECK(cudaFuncSetAttribute(
-        Draft ? partial_paged_int8_h6 : partial_paged_h12<INT8>,
+        partial_paged<INT8, GROUPS, HG>,
         cudaFuncAttributePreferredSharedMemoryCarveout, 100));
     configured_device = q.get_device();
   }
   const auto stream = at::cuda::getCurrentCUDAStream();
   const dim3 grid(splits, rows);
-  if constexpr (Draft) {
-    partial_paged_int8_h6<<<grid, D, 0, stream>>>(a);
-    merge_paged_int8_h6<<<rows * H, D, 0, stream>>>(a);
-  } else {
-    partial_paged_h12<INT8><<<grid, D, 0, stream>>>(a);
-    merge_paged_fp16_h12<<<rows * H12, D, 0, stream>>>(a);
-  }
+  partial_paged<INT8, GROUPS, HG><<<grid, D, 0, stream>>>(a);
+  merge_paged_qsa<GROUPS, HG><<<rows * Heads, D, 0, stream>>>(a);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-void paged_fp16_h12_out(const torch::Tensor& q, const torch::Tensor& k,
-                        const torch::Tensor& v, const torch::Tensor& indices,
-                        const torch::Tensor& table,
-                        const torch::Tensor& requests, torch::Tensor& out,
-                        torch::Tensor& lse, torch::Tensor& partial,
-                        torch::Tensor& state) {
-  launch_paged_qsa<false>(q, k, v, indices, table, requests, out, &lse, partial,
-                          state);
+template <int HG>
+void paged_fp16_out(const torch::Tensor& q, const torch::Tensor& k,
+                    const torch::Tensor& v, const torch::Tensor& indices,
+                    const torch::Tensor& table, const torch::Tensor& requests,
+                    torch::Tensor& out, torch::Tensor& lse,
+                    torch::Tensor& partial, torch::Tensor& state) {
+  launch_paged_qsa<false, 2, HG>(q, k, v, indices, table, requests, out, &lse,
+                                 partial, state);
 }
 
-void paged_int8_h12_out(const torch::Tensor& q, const torch::Tensor& k,
-                        const torch::Tensor& v, const torch::Tensor& sk,
-                        const torch::Tensor& sv, const torch::Tensor& indices,
-                        const torch::Tensor& table,
-                        const torch::Tensor& requests, torch::Tensor& out,
-                        torch::Tensor& lse, torch::Tensor& partial,
-                        torch::Tensor& state) {
-  launch_paged_qsa<true>(q, k, v, indices, table, requests, out, &lse, partial,
-                         state, &sk, &sv);
+template <int HG>
+void paged_int8_out(const torch::Tensor& q, const torch::Tensor& k,
+                    const torch::Tensor& v, const torch::Tensor& sk,
+                    const torch::Tensor& sv, const torch::Tensor& indices,
+                    const torch::Tensor& table, const torch::Tensor& requests,
+                    torch::Tensor& out, torch::Tensor& lse,
+                    torch::Tensor& partial, torch::Tensor& state) {
+  launch_paged_qsa<true, 2, HG>(q, k, v, indices, table, requests, out, &lse,
+                                partial, state, &sk, &sv);
 }
 
 void paged_int8_h6_out(const torch::Tensor& q, const torch::Tensor& k,
@@ -445,8 +433,23 @@ void paged_int8_h6_out(const torch::Tensor& q, const torch::Tensor& k,
                        torch::Tensor& out,
                        const std::optional<torch::Tensor>& gate,
                        torch::Tensor& partial, torch::Tensor& state) {
-  launch_paged_qsa<true, H>(q, k, v, indices, table, requests, out, nullptr,
-                            partial, state, &sk, &sv, positions, lengths, gate);
+  launch_paged_qsa<true, 1, 6>(q, k, v, indices, table, requests, out, nullptr,
+                               partial, state, &sk, &sv, positions, lengths,
+                               gate);
+}
+
+void paged_fp16_h6_out(const torch::Tensor& q, const torch::Tensor& k,
+                       const torch::Tensor& v, const torch::Tensor& indices,
+                       const torch::Tensor& table,
+                       const torch::Tensor& requests,
+                       const std::optional<torch::Tensor>& positions,
+                       const std::optional<torch::Tensor>& lengths,
+                       torch::Tensor& out,
+                       const std::optional<torch::Tensor>& gate,
+                       torch::Tensor& partial, torch::Tensor& state) {
+  launch_paged_qsa<false, 1, 6>(q, k, v, indices, table, requests, out, nullptr,
+                                partial, state, nullptr, nullptr, positions,
+                                lengths, gate);
 }
 }  // namespace
 
@@ -455,16 +458,32 @@ TORCH_LIBRARY_FRAGMENT(vllm_sm70_qsa_indexer, m) {
       "paged_fp16_h12(Tensor q, Tensor k, Tensor v, Tensor indices, "
       "Tensor table, Tensor requests, Tensor(a!) out, Tensor(b!) lse, "
       "Tensor(c!) partial, Tensor(d!) state) -> ()");
-  m.impl("paged_fp16_h12", torch::kCUDA, &paged_fp16_h12_out);
+  m.impl("paged_fp16_h12", torch::kCUDA, &paged_fp16_out<6>);
   m.def(
       "paged_int8_h12(Tensor q, Tensor k, Tensor v, Tensor sk, Tensor sv, "
       "Tensor indices, Tensor table, Tensor requests, Tensor(a!) out, "
       "Tensor(b!) lse, Tensor(c!) partial, Tensor(d!) state) -> ()");
-  m.impl("paged_int8_h12", torch::kCUDA, &paged_int8_h12_out);
+  m.impl("paged_int8_h12", torch::kCUDA, &paged_int8_out<6>);
+  m.def(
+      "paged_fp16_h8(Tensor q, Tensor k, Tensor v, Tensor indices, "
+      "Tensor table, Tensor requests, Tensor(a!) out, Tensor(b!) lse, "
+      "Tensor(c!) partial, Tensor(d!) state) -> ()");
+  m.impl("paged_fp16_h8", torch::kCUDA, &paged_fp16_out<4>);
+  m.def(
+      "paged_int8_h8(Tensor q, Tensor k, Tensor v, Tensor sk, Tensor sv, "
+      "Tensor indices, Tensor table, Tensor requests, Tensor(a!) out, "
+      "Tensor(b!) lse, Tensor(c!) partial, Tensor(d!) state) -> ()");
+  m.impl("paged_int8_h8", torch::kCUDA, &paged_int8_out<4>);
   m.def(
       "paged_int8_h6(Tensor q, Tensor k, Tensor v, Tensor sk, Tensor sv, "
       "Tensor indices, Tensor table, Tensor requests, Tensor? positions, "
       "Tensor? lengths, Tensor(a!) out, Tensor? gate, Tensor(b!) partial, "
       "Tensor(c!) state) -> ()");
   m.impl("paged_int8_h6", torch::kCUDA, &paged_int8_h6_out);
+  m.def(
+      "paged_fp16_h6(Tensor q, Tensor k, Tensor v, Tensor indices, "
+      "Tensor table, Tensor requests, Tensor? positions, Tensor? lengths, "
+      "Tensor(a!) out, Tensor? gate, Tensor(b!) partial, Tensor(c!) state) -> "
+      "()");
+  m.impl("paged_fp16_h6", torch::kCUDA, &paged_fp16_h6_out);
 }

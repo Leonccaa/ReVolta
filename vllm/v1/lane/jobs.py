@@ -69,11 +69,17 @@ def plan_chunks(
 
 def aligned_chunk_sizes(limit: int, state_block_size: int | None) -> list[int]:
     """The chunk sizes ``plan_chunks`` gives a job whose start and end sit on
-    state checkpoints: every multiple of the state block up to its step.
-    Without a state block chunks can have any size, and only ``limit`` is
-    returned."""
-    if not state_block_size or state_block_size > limit:
+    state checkpoints: every multiple of the state block up to its step, or,
+    with a state block larger than ``limit``, the equal parts it cuts each
+    block into. Without a state block chunks can have any size, and only
+    ``limit`` is returned."""
+    if not state_block_size:
         return [limit]
+    if state_block_size > limit:
+        parts = plan_chunks(
+            0, state_block_size, limit=limit, state_block_size=state_block_size
+        )
+        return sorted({hi - lo for lo, hi in parts}) if parts else [limit]
     step = limit // state_block_size * state_block_size
     return list(range(state_block_size, step + 1, state_block_size))
 

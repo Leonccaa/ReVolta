@@ -715,18 +715,24 @@ class PrefillLane:
         def setup() -> tuple[int, int]:
             before = torch.accelerator.memory_allocated(device)
             self.runner.init_kv_cache_from_main(self.full_chunk_limit)
+            # The first launch of a kernel in a green context waits for the
+            # kernels the main path is running, so every size a tier in one is
+            # planned to run is warmed up before the lane is ready. The full
+            # tier is in one only when it leaves SMs to the main path.
+            block = self.runner.state_block_size
             peak = self.runner.warmup(self.full_chunk_limit, False)
-            # Each restricted tier at its chunk limit, so what it allocates on
-            # first use (e.g. per-stream library workspaces) is counted here,
-            # then at every chunk size it is planned to run: the first launch
-            # of a kernel in a green context waits for the kernels the main
-            # path is running, so none may be left for after the lane is ready.
-            sizes = aligned_chunk_sizes(self.chunk_limit, self.runner.state_block_size)
+            full = self.tiers[0]
+            if full.sms < full.total_sms:
+                for size in aligned_chunk_sizes(self.full_chunk_limit, block):
+                    if size != self.full_chunk_limit:
+                        peak = max(peak, self.runner.warmup(size, False))
             for tier in self.tiers[1:]:
                 with torch.cuda.stream(tier.stream):
                     tier.stream.wait_stream(self.scope.stream)
+                    # At the chunk limit first, so what the tier allocates on
+                    # first use (e.g. per-stream library workspaces) is counted.
                     peak = max(peak, self.runner.warmup(self.chunk_limit, False))
-                    for size in sizes:
+                    for size in aligned_chunk_sizes(self.chunk_limit, block):
                         if size != self.chunk_limit:
                             peak = max(peak, self.runner.warmup(size, False))
             self.scope.freeze()

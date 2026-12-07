@@ -123,7 +123,12 @@ class LaneRuntime:
                         stream.wait_event(ready)
                     run()
                 except Exception as e:
-                    if self._stopping and isinstance(e, PeerCopyError):
+                    # A peer-copy timeout stays an error even while stopping.
+                    if (
+                        self._stopping
+                        and isinstance(e, PeerCopyError)
+                        and "timed out" not in str(e)
+                    ):
                         logger.info(
                             "Lane %s: job %d stopped by shutdown (%s)",
                             self.scope.name,

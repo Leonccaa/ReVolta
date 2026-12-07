@@ -101,19 +101,21 @@ def test_single_chunk():
         (8192, 1072, [1072 * k for k in range(1, 8)]),  # Qwen4: up to 7504
         (4896, 1632, [1632, 3264, 4896]),  # Flash-Next
         (2048, None, [2048]),  # no state block: any size, only the limit
-        (1000, 1072, [1000]),
+        (1000, 1072, [536]),  # a block larger than the limit: equal parts
+        (1000, 1632, [816]),
     ],
 )
 def test_aligned_chunk_sizes(limit, block, sizes):
     assert aligned_chunk_sizes(limit, block) == sizes
 
 
-def test_aligned_jobs_plan_only_aligned_chunk_sizes():
+@pytest.mark.parametrize("limit, block", [(8192, 1072), (4896, 1632), (1000, 1072)])
+def test_aligned_jobs_plan_only_aligned_chunk_sizes(limit, block):
     # What the restricted tiers warm up covers every chunk such jobs plan.
-    sizes = set(aligned_chunk_sizes(8192, 1072))
-    for start in range(0, 6 * 1072, 1072):
-        for end in range(start + 1072, start + 30 * 1072, 1072):
-            chunks = plan_chunks(start, end, limit=8192, state_block_size=1072)
+    sizes = set(aligned_chunk_sizes(limit, block))
+    for start in range(0, 6 * block, block):
+        for end in range(start + block, start + 30 * block, block):
+            chunks = plan_chunks(start, end, limit=limit, state_block_size=block)
             assert chunks and {hi - lo for lo, hi in chunks} <= sizes
 
 
@@ -180,16 +182,21 @@ def test_jobs_stopped_by_shutdown_are_not_errors(caplog_vllm):
     def broken():
         raise RuntimeError("not an abort")
 
+    def timed_out():
+        raise PeerCopyError("'tp_lane:0': peer-copy group timed out after 60s")
+
     rt.submit(1, running)
     rt.submit(2, broken)
+    rt.submit(3, timed_out)
     assert started.wait(10)
     rt.shutdown(stop_jobs=stopped.set)
-    assert rt.take_report().failed == {1, 2}
+    assert rt.take_report().failed == {1, 2, 3}
     assert "job 1 stopped by shutdown" in caplog_vllm.text
     assert "job 1 failed" not in caplog_vllm.text
     # Not an abort: still an error, with its traceback.
     assert "job 2 failed" in caplog_vllm.text
     assert "not an abort" in caplog_vllm.text
+    assert "job 3 failed" in caplog_vllm.text
 
 
 def test_failed_job_is_reported_and_the_queue_goes_on():
@@ -440,7 +447,8 @@ def test_lane_reserve_covers_only_what_profiling_did_not(
     assert shut == ([] if ready else [True])
 
 
-def test_restricted_tiers_warm_up_every_planned_chunk_size(monkeypatch):
+@pytest.mark.parametrize("full_sms", [80, 78])
+def test_restricted_tiers_warm_up_every_planned_chunk_size(monkeypatch, full_sms):
     # A kernel's first launch in a green context waits for the main path's
     # running kernels: every size a restricted tier runs is warmed up first.
     from contextlib import nullcontext
@@ -456,7 +464,7 @@ def test_restricted_tiers_warm_up_every_planned_chunk_size(monkeypatch):
     stream = SimpleNamespace(wait_stream=lambda other: None)
     lane = object.__new__(PrefillLane)
     lane.tiers = [
-        SimpleNamespace(sms=80, total_sms=80, stream=stream),
+        SimpleNamespace(sms=full_sms, total_sms=80, stream=stream),
         SimpleNamespace(sms=48, total_sms=80, stream=stream),
         SimpleNamespace(sms=24, total_sms=80, stream=stream),
     ]
@@ -486,8 +494,10 @@ def test_restricted_tiers_warm_up_every_planned_chunk_size(monkeypatch):
     )
     lane.runtime = SimpleNamespace(call=lambda fn: fn())
     assert lane.finish_setup()
-    restricted = [8192, *(1072 * k for k in range(1, 8))]
-    assert seen == [8192, *restricted, *restricted]
+    sizes = [1072 * k for k in range(1, 8)]
+    # The full tier is in a green context only when it leaves SMs over.
+    full = [8192, *sizes] if full_sms < 80 else [8192]
+    assert seen == [*full, 8192, *sizes, 8192, *sizes]
 
 
 @pytest.mark.parametrize(

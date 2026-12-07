@@ -557,7 +557,16 @@ def test_main_reserved_sms_default():
 
     config = PrefillLaneConfig(enabled=True)
     config.resolve({})
+    assert config.comm_backend == "peer_copy"
+    assert config.main_reserved_sms == 0
+    config = PrefillLaneConfig(enabled=True, comm_backend="nccl")
+    config.resolve({})
     assert config.main_reserved_sms == 2
+    config = PrefillLaneConfig(enabled=True)
+    config.resolve({"main_reserved_sms": 4})
+    assert config.main_reserved_sms == 4
+    config = PrefillLaneConfig(enabled=True)
+    config.resolve({})
     assert config.main_coresident_sms == 0
     assert config.gil_switch_interval_s is None
     config = PrefillLaneConfig(enabled=True)

@@ -2652,7 +2652,7 @@ def test_other_models_still_admit_tp4_only(profile, which):
 
 
 @pytest.mark.parametrize(
-    "profile_name,expected,chunk", [("flash_next", 20, 4896), ("qwen4", 1, 3216)]
+    "profile_name,expected,chunk", [("flash_next", 20, 4896), ("qwen4", 1, 8192)]
 )
 @pytest.mark.parametrize("mode", ["pex_p2p", "nvlink"])
 def test_lane_main_coresident_sms(profile_name, expected, chunk, mode):

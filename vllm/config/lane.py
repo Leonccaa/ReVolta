@@ -18,7 +18,8 @@ _BUILTIN_DEFAULTS = {
     # None: estimated from the lane's start-up activation peak.
     "post_kv_reserve_mib": None,
     "hang_timeout_s": 120.0,
-    "main_reserved_sms": 2,
+    # None: 0 with comm_backend "peer_copy", 2 with "nccl".
+    "main_reserved_sms": None,
     "main_coresident_sms": 0,
     # None: the interpreter's value (Python's default is 5 ms).
     "gil_switch_interval_s": None,
@@ -72,7 +73,9 @@ class PrefillLaneConfig:
     every SM open to them. A main-path kernel whose blocks wait on each other
     needs room there for the blocks that must run at once, so a profile may
     raise this per interconnect. 0 runs the full tier as a plain stream on
-    the whole GPU. None takes the model profile's value, else 2."""
+    the whole GPU. None takes the model profile's value, else 0 with
+    ``comm_backend="peer_copy"`` (no lane kernel waits for another GPU, so
+    the main path's collectives always get SMs back) and 2 with ``nccl``."""
 
     main_coresident_sms: int | None = Field(default=None, ge=0)
     """Most SMs one main-path kernel needs at once: a cooperative launch, or
@@ -101,12 +104,14 @@ class PrefillLaneConfig:
     guarantee to make progress; this measures how often that happens. None
     takes the model profile's value, else 120; 0 turns the check off."""
 
-    comm_backend: Literal["nccl", "peer_copy"] = "nccl"
-    """How the lane's cross-GPU collectives run. ``nccl`` uses NCCL
-    communicators of the lane's own. ``peer_copy`` copies through buffers the
-    ranks share and synchronises the ranks on the CPU, so no lane kernel
-    waits for another GPU and the lane cannot block the main path's
-    collectives. A lane collective that makes no progress for half of
+    comm_backend: Literal["nccl", "peer_copy"] = "peer_copy"
+    """How the lane's cross-GPU collectives run. ``peer_copy`` copies through
+    buffers the ranks share and synchronises the ranks on the CPU, so no lane
+    kernel waits for another GPU and the lane cannot block the main path's
+    collectives. ``nccl`` uses NCCL communicators of the lane's own; their
+    kernels wait for the other ranks on the GPU and can deadlock with the
+    main path's (seen on NVLink and PCIe V100s), so it is for comparison
+    only. A lane collective that makes no progress for half of
     ``hang_timeout_s`` (at most 60 s; 60 s with the hang check off) fails the
     lane job on every rank, and the request returns to the main path. Not
     available with the PLE CPU offload worker (``VLLM_PLE_CPU_OFFLOAD=1``):
@@ -152,3 +157,5 @@ class PrefillLaneConfig:
         for name, default in _BUILTIN_DEFAULTS.items():
             if getattr(self, name) is None:
                 setattr(self, name, profile_defaults.get(name, default))
+        if self.main_reserved_sms is None:
+            self.main_reserved_sms = 0 if self.comm_backend == "peer_copy" else 2

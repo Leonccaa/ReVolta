@@ -603,11 +603,12 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             rms_norm_eps=config.rms_norm_eps,
             hc_per_branch_norm=True,
         )
-        self.hyper_connection_mixer = GatedResidual(
-            hc_config,
-            use_combine=False,
-            prefix=maybe_prefix(prefix, "hyper_connection_mixer"),
-        )
+        with set_current_vllm_config(draft_vllm_config, prefix=prefix):
+            self.hyper_connection_mixer = GatedResidual(
+                hc_config,
+                use_combine=False,
+                prefix=maybe_prefix(prefix, "hyper_connection_mixer"),
+            )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states"], self.hidden_size * self.hc_count
         )

@@ -92,6 +92,60 @@ def _any_rank(flag: bool) -> bool:
     return bool(value.item())
 
 
+class _CommTimer:
+    """Debug (prefill_lane_config.comm_timing): wall time the lane thread
+    spends inside its collectives and between consecutive ones."""
+
+    METHODS = (
+        "all_reduce",
+        "all_reduce_sum2",
+        "all_gather",
+        "all_to_all",
+        "reduce_scatter",
+        "gather",
+        "broadcast",
+    )
+
+    def __init__(self, groups: list) -> None:
+        self.calls = 0
+        self.inside = 0.0
+        self.between = 0.0
+        self._last: float | None = None
+        for group in groups:
+            comm = group.device_communicator
+            for name in self.METHODS:
+                fn = getattr(comm, name, None)
+                if fn is not None:
+                    setattr(comm, name, self._timed(fn))
+
+    def _timed(self, fn):
+        @functools.wraps(fn)
+        def timed(*args, **kwargs):
+            start = time.perf_counter()
+            if self._last is not None:
+                self.between += start - self._last
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                self._last = time.perf_counter()
+                self.inside += self._last - start
+                self.calls += 1
+
+        return timed
+
+    def start_chunk(self) -> None:
+        # The CPU time before a chunk's first collective is not "between".
+        self._last = None
+
+    def take(self) -> str:
+        out = (
+            f"; collectives {self.calls} calls, {self.inside:.2f} s inside, "
+            f"{self.between:.2f} s between"
+        )
+        self.calls, self.inside, self.between = 0, 0.0, 0.0
+        return out
+
+
 class PrefillLaneRunner(GPUModelRunner):
     """Model runner for the prefill lane; runs only on the lane thread."""
 
@@ -376,6 +430,7 @@ class PrefillLane:
         # What the main path still needs after the KV cache that no profile
         # set aside (only with a fixed KV cache size; see gpu_worker).
         self.main_headroom = 0
+        self._comm_timer: _CommTimer | None = None
         # Held through memory profiling so the KV cache leaves room for what
         # the lane allocates after it (released in finish_setup).
         self._post_kv_placeholder: torch.Tensor | None = torch.empty(
@@ -501,6 +556,10 @@ class PrefillLane:
             )
         chunk_limits = prefill_lane_chunk_limits(vllm_config)
         lane = cls(main, tiers, chunk_limits)
+        if config.comm_timing:
+            from vllm.distributed.parallel_state import tp_lane_groups
+
+            lane._comm_timer = _CommTimer(tp_lane_groups())
         logger.info(
             "Prefill lane started: SM tiers %s of %d, chunks up to %d tokens on "
             "the full tier and %d on the others. Counted by memory profiling: "
@@ -680,6 +739,8 @@ class PrefillLane:
                         self.main_load,
                     )
                     try:
+                        if self._comm_timer is not None:
+                            self._comm_timer.start_chunk()
                         runner.run_chunk(new_req, lo, chunks[j - 1][1])
                     finally:
                         stream.synchronize()
@@ -704,13 +765,14 @@ class PrefillLane:
         finally:
             runner._remove_request(new_req.req_id)
         logger.info(
-            "Prefill lane job %d: %s.",
+            "Prefill lane job %d: %s%s.",
             job.job_id,
             ", ".join(
                 f"{t.sms} SMs {n} chunks {s:.2f} s"
                 for t, (n, s) in zip(self.tiers, used)
                 if n
             ),
+            self._comm_timer.take() if self._comm_timer is not None else "",
         )
 
     def _agreed_main_load(self) -> int:

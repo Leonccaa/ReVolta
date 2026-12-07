@@ -83,6 +83,11 @@ class PrefillLaneConfig:
     the main path that kernel's SMs. None takes the model profile's value,
     else 0."""
 
+    comm_timing: bool = False
+    """Debug: time the lane's collective calls (wall time inside them and the
+    CPU time between consecutive ones) and add the totals to each lane job's
+    log line. Two clock reads per collective."""
+
     max_jobs: int = Field(default=1, ge=1)
     """Lane jobs in flight at the same time."""
 

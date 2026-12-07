@@ -102,7 +102,14 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
     def prefill_lane_defaults(cls, ctx: RevoltaProfileContext) -> dict[str, Any]:
         # The only main-path kernel that needs CTAs at once is the NVLink HC
         # LL up kernel: 6 CTAs per 8-row group, 8 per V100 SM (cuobjdump).
-        return {"main_coresident_sms": 1, "gil_switch_interval_s": LANE_GIL_SWITCH_S}
+        # Restricted-tier chunks of three 1072-token state blocks (2048 held
+        # one): the peer-copy lane pays a fixed number of synchronizations
+        # per chunk.
+        return {
+            "main_coresident_sms": 1,
+            "gil_switch_interval_s": LANE_GIL_SWITCH_S,
+            "chunk_tokens": 3216,
+        }
 
     @classmethod
     def admits_parallel(

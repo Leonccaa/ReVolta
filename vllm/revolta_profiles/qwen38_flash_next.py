@@ -63,7 +63,13 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
         # V100 (cuobjdump of csrc): the cooperative HC kernels (MTP draft HC at
         # 10 rows: 160 CTAs, 8 per SM; M = 1 up/mix push: 160 CTAs, 8 per SM)
         # take 20 SMs; the NVLink HC LL up kernels take at most 13.
-        return {"main_coresident_sms": 20, "gil_switch_interval_s": LANE_GIL_SWITCH_S}
+        # Restricted-tier chunks of three 1632-token state blocks: the
+        # peer-copy lane pays a fixed number of synchronizations per chunk.
+        return {
+            "main_coresident_sms": 20,
+            "gil_switch_interval_s": LANE_GIL_SWITCH_S,
+            "chunk_tokens": 4896,
+        }
 
     @classmethod
     def has_qsa_capability(cls, model_config: Any) -> bool:

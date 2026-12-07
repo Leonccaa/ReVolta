@@ -1768,6 +1768,11 @@ def init_tp_lane_group(
     return _TP_LANE
 
 
+def tp_lane_groups() -> list[GroupCoordinator]:
+    """The lane communicators init_tp_lane_group() created (TP, then DCP)."""
+    return [group for group in (_TP_LANE, _DCP_LANE) if group is not None]
+
+
 def abort_tp_lane_collectives() -> None:
     """Make the lane's pending and future peer-copy collectives raise on every
     rank. No effect on NCCL lane groups."""

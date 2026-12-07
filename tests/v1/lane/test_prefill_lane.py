@@ -253,6 +253,7 @@ def _tier_lane(monkeypatch, loads, end=20000):
     ]
     lane = object.__new__(PrefillLane)
     lane.tiers = []
+    lane._comm_timer = None
     lane.tiers = tiers
     lane.scope = ls.RunnerScope(name="test_lane", stream=tiers[0].stream)
     lane.chunk_limit, lane.full_chunk_limit = 2048, 8192
@@ -331,6 +332,7 @@ def test_lane_off_without_warmup_when_memory_is_short(monkeypatch, reserve, esti
     monkeypatch.setattr(prefill, "_any_rank", any_rank)
     lane = object.__new__(PrefillLane)
     lane.tiers = []
+    lane._comm_timer = None
     lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
     lane.post_kv_reserve = reserve
     lane.estimated_need_mib = estimate
@@ -371,6 +373,7 @@ def test_lane_reserve_covers_only_what_profiling_did_not(
     monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
     lane = object.__new__(PrefillLane)
     lane.tiers = []
+    lane._comm_timer = None
     lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
     lane.post_kv_reserve = 512
     lane.estimated_need_mib = 512
@@ -412,6 +415,7 @@ def test_lane_precheck_counts_peak_and_main_headroom(
     monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
     lane = object.__new__(PrefillLane)
     lane.tiers = []
+    lane._comm_timer = None
     lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
     lane.post_kv_reserve = 512
     lane.estimated_need_mib = 512
@@ -437,6 +441,8 @@ def _watchdog_lane(chunk):
     lane = object.__new__(PrefillLane)
 
     lane.tiers = []
+
+    lane._comm_timer = None
     lane.tiers = [SimpleNamespace(sms=80), SimpleNamespace(sms=48)]
     lane._chunk_in_flight = chunk
     lane._watchdog_stop = threading.Event()
@@ -496,6 +502,7 @@ def _fake_main(model, enabled=True):
             peer_copy_staging_mib=64,
             peer_copy_one_step_kib=None,
             gil_switch_interval_s=None,
+            comm_timing=False,
             hang_timeout_s=120.0,
         ),
         kernel_config=SimpleNamespace(
@@ -700,6 +707,22 @@ def test_lane_sets_switch_interval_and_one_step(monkeypatch):
     assert calls[0]["one_step_bytes"] == 16 << 20
 
 
+def test_comm_timer_splits_inside_and_between(monkeypatch):
+    from vllm.v1.lane import prefill
+
+    clock = iter([0.0, 1.0, 1.5, 3.0, 10.0, 11.0])
+    monkeypatch.setattr(prefill.time, "perf_counter", lambda: next(clock))
+    comm = SimpleNamespace(all_reduce=lambda x: x)
+    timer = prefill._CommTimer([SimpleNamespace(device_communicator=comm)])
+    timer.start_chunk()
+    comm.all_reduce(1)  # 0.0 -> 1.0
+    comm.all_reduce(2)  # 1.5 -> 3.0 (0.5 between)
+    timer.start_chunk()
+    comm.all_reduce(3)  # 10.0 -> 11.0 (a new chunk: nothing between)
+    assert timer.take() == "; collectives 3 calls, 3.50 s inside, 0.50 s between"
+    assert (timer.calls, timer.inside, timer.between) == (0, 0.0, 0.0)
+
+
 def test_peer_copy_lane_off_with_ple_cpu_offload(monkeypatch):
     released: list[int] = []
     _stub_partitions(monkeypatch, released)
@@ -726,6 +749,7 @@ def test_lane_off_when_host_kv_has_no_lane_view(monkeypatch):
     # The geometry fell back to the static hot pool: no rank warms up.
     lane = object.__new__(PrefillLane)
     lane.tiers = []
+    lane._comm_timer = None
     lane.main = SimpleNamespace(
         device=torch.device("cpu"), host_history=SimpleNamespace(lane_view=None)
     )

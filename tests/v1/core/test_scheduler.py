@@ -4966,6 +4966,41 @@ def test_ec_republish_preserves_selected_cpu_load(make_ec_cpu_scheduler, cpu_blo
     )
 
 
+@pytest.mark.parametrize("running", [False, True])
+@pytest.mark.parametrize("cpu_blocks", [1, 2])
+def test_ec_local_save_keeps_same_request_cpu_load(
+    make_ec_cpu_scheduler, running, cpu_blocks
+):
+    # The runner reserves a slot for the CPU hit and expects its load. Saving
+    # the request's local encode must not evict the hit before it is pinned.
+    scheduler, delegate = make_ec_cpu_scheduler(
+        "ec_both", cpu_blocks, max_num_batched_tokens=4 if running else 8
+    )
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=8,
+        mm_hashes_list=[["local", "cpu-hit"]],
+        mm_positions=[[PlaceholderRange(offset=4 + i, length=1) for i in range(2)]],
+    )
+    # The hit is the oldest CPU entry, so FIFO eviction would take it first.
+    for hash_ in ("cpu-hit", "newer")[:cpu_blocks]:
+        assert delegate._cache.alloc(hash_, 1, (1, 768)) is not None
+        delegate._cache.mark_ready(hash_)
+    scheduler.add_request(request)
+    if running:
+        first = scheduler.schedule()
+        assert first.num_scheduled_tokens == {request.request_id: 4}
+        assert first.scheduled_encoder_inputs == {}
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {request.request_id: 4 if running else 8}
+    assert output.scheduled_encoder_inputs == {request.request_id: [0]}
+    assert output.ec_connector_metadata.loads.keys() == {"cpu-hit"}
+    assert output.ec_connector_metadata.saves.keys() == (
+        {"local"} if cpu_blocks == 2 else set()
+    )
+
+
 @pytest.mark.parametrize("masked_prefix", [False, True])
 def test_ec_republish_waits_for_chunk_with_embeddings(
     make_ec_cpu_scheduler, masked_prefix

@@ -132,10 +132,11 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         # Per round: how long a rank waits for its peers to arrive.
         self.timeout_s = timeout_s
         self.one_step_bytes = one_step_bytes
-        # From this size on, with a power-of-two group, the all-reduce pairs
-        # ranks up instead: more rounds, but in each every rank talks to one
-        # peer only. On PCIe that moves data much faster than every rank
-        # reading from all others at once. Negative: never.
+        # From this size on, with a power-of-two group, all-reduce, all-gather
+        # and reduce-scatter pair ranks up instead: more rounds, but in each
+        # every rank talks to one peer only. On PCIe that moves data much
+        # faster than every rank reading from all others at once. Negative:
+        # never.
         self.pairwise_min_bytes = (
             -1 if pairwise_min_bytes is None else pairwise_min_bytes
         )
@@ -421,6 +422,40 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             )
             lo, hi = parent_lo, parent_hi
 
+    def _reduce_scatter_pairwise(self, parts: torch.Tensor, out: torch.Tensor) -> None:
+        """Recursive halving over the rows of ``parts`` (row ``p`` is meant
+        for rank ``p``): in round ``d`` rank ``r`` keeps the rows that agree
+        with ``r`` in bit ``d`` and sends the others to rank ``r ^ d``. The
+        rounds and sums are those of ``_reduce_pairwise``, so the result is
+        bitwise this rank's share of the pairwise all-reduce."""
+        world = self.world_size
+        # Partial sums of the rounds before the last; the last writes ``out``.
+        work: torch.Tensor | None = None
+        # A round carries up to world / 2 rows of a piece.
+        for lo, hi in self._pieces(parts.shape[1], parts.element_size() * world // 2):
+            source = parts
+            distance = 1
+            while distance < world:
+                step = 2 * distance
+                keep = self.rank & (step - 1)
+                send = keep ^ distance
+                offset = self._exchange(source[send::step, lo:hi])
+                count = world // step
+                theirs = self._slot(
+                    self.rank ^ distance, offset, count * (hi - lo), parts.dtype
+                ).view(count, hi - lo)
+                mine = source[keep::step, lo:hi]
+                if step >= world:
+                    target = out[lo:hi].view(1, -1)
+                else:
+                    if work is None:
+                        work = torch.empty_like(parts)
+                    target = work[keep::step, lo:hi]
+                    source = work
+                upper = bool(self.rank & distance)
+                self._sum(target, [theirs, mine] if upper else [mine, theirs])
+                distance = step
+
     def _gather_pairwise(self, flat: torch.Tensor, out: torch.Tensor) -> None:
         """Recursive doubling: in round ``d`` rank ``r`` trades the ``d`` rows
         it has with rank ``r ^ d``."""
@@ -550,13 +585,20 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             raise ValueError(f"reduce_scatter needs dim {dim} divisible by {world}")
         if self.native:
             return self._call_native(
-                torch.ops._C.peer_copy_reduce_scatter, self._staging, input_, dim
+                torch.ops._C.peer_copy_reduce_scatter,
+                self.pairwise_min_bytes,
+                self._staging,
+                input_,
+                dim,
             )
         moved = input_.movedim(dim, 0).contiguous()
         parts = moved.view(world, -1)
         out = torch.empty(parts.shape[1], dtype=parts.dtype, device=parts.device)
-        for lo, hi, rows in self._exchange_parts(parts):
-            self._sum(out[lo:hi], rows)
+        if self._pairwise(parts.numel() * parts.element_size()):
+            self._reduce_scatter_pairwise(parts, out)
+        else:
+            for lo, hi, rows in self._exchange_parts(parts):
+                self._sum(out[lo:hi], rows)
         self._mark(out)
         out = out.view((moved.shape[0] // world,) + moved.shape[1:])
         return out.movedim(0, dim).contiguous()

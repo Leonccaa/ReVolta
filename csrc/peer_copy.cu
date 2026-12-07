@@ -425,10 +425,51 @@ void all_to_all(int64_t header, int64_t rank, double timeout_s,
   mark(g);
 }
 
+// Recursive halving over the rows of `parts` (row p is meant for rank p): in
+// round d rank r keeps the rows that agree with r in bit d and sends the
+// others to rank r ^ d. The rounds and sums are those of reduce_pairwise, so
+// the result is bitwise this rank's share of the pairwise all-reduce.
+void reduce_scatter_pairwise(const Group& g, const torch::Tensor& parts,
+                             torch::Tensor out) {
+  const int64_t world = g.world();
+  const int64_t itemsize = static_cast<int64_t>(parts.element_size());
+  // Partial sums of the rounds before the last; the last writes `out`.
+  torch::Tensor work;
+  // A round carries up to world / 2 rows of a piece.
+  for_pieces(
+      g, parts.size(1), itemsize * world / 2, [&](int64_t lo, int64_t hi) {
+        torch::Tensor source = parts;
+        for (int64_t distance = 1; distance < world; distance <<= 1) {
+          const int64_t step = 2 * distance;
+          const int64_t keep = g.rank & (step - 1);
+          const int64_t send = keep ^ distance;
+          const int64_t count = world / step;
+          const int64_t offset = exchange(
+              g, source.slice(0, send, world, step).narrow(1, lo, hi - lo));
+          torch::Tensor theirs =
+              slot(g, g.rank ^ distance, offset, count * (hi - lo), parts)
+                  .view({count, hi - lo});
+          torch::Tensor mine =
+              source.slice(0, keep, world, step).narrow(1, lo, hi - lo);
+          torch::Tensor target;
+          if (step >= world) {
+            target = out.narrow(0, lo, hi - lo).view({1, hi - lo});
+          } else {
+            if (!work.defined()) work = at::empty_like(parts);
+            target = work.slice(0, keep, world, step).narrow(1, lo, hi - lo);
+            source = work;
+          }
+          const bool upper = (g.rank & distance) != 0;
+          sum(target, upper ? std::vector<torch::Tensor>{theirs, mine}
+                            : std::vector<torch::Tensor>{mine, theirs});
+        }
+      });
+}
+
 // `input` splits into one equal part per rank along `dim` (not negative);
 // returns the sum over ranks of the part meant for this rank.
 torch::Tensor reduce_scatter(int64_t header, int64_t rank, double timeout_s,
-                             int64_t capacity,
+                             int64_t capacity, int64_t pairwise_min_bytes,
                              std::vector<torch::Tensor> staging,
                              torch::Tensor input, int64_t dim) {
   const Group g{reinterpret_cast<char*>(header),
@@ -436,18 +477,22 @@ torch::Tensor reduce_scatter(int64_t header, int64_t rank, double timeout_s,
                 timeout_s,
                 capacity,
                 0,
-                -1,
+                pairwise_min_bytes,
                 staging};
   const CallTimer timer{g.stats()};
   const int64_t world = g.world();
   torch::Tensor moved = input.movedim(dim, 0).contiguous();
   torch::Tensor parts = moved.view({world, -1});
   torch::Tensor out = at::empty({parts.size(1)}, parts.options());
-  exchange_parts(
-      g, parts,
-      [&](int64_t lo, int64_t hi, const std::vector<torch::Tensor>& rows) {
-        sum(out.narrow(0, lo, hi - lo), rows);
-      });
+  if (g.pairwise(parts.numel() * static_cast<int64_t>(parts.element_size()))) {
+    reduce_scatter_pairwise(g, parts, out);
+  } else {
+    exchange_parts(
+        g, parts,
+        [&](int64_t lo, int64_t hi, const std::vector<torch::Tensor>& rows) {
+          sum(out.narrow(0, lo, hi - lo), rows);
+        });
+  }
   mark(g);
   std::vector<int64_t> shape = moved.sizes().vec();
   shape[0] /= world;
@@ -483,7 +528,8 @@ TORCH_LIBRARY_FRAGMENT(_C, m) {
       &all_to_all);
   m.def(
       "peer_copy_reduce_scatter(int header, int rank, float timeout_s, "
-      "int capacity, Tensor[] staging, Tensor input, int dim) -> Tensor",
+      "int capacity, int pairwise_min_bytes, Tensor[] staging, Tensor input, "
+      "int dim) -> Tensor",
       &reduce_scatter);
   m.def("peer_copy_close(int header, int rank) -> ()", &close_group);
 }

@@ -130,18 +130,20 @@ class PrefillLaneConfig:
     rounds, more bytes moved). None keeps the backend's default."""
 
     peer_copy_pairwise_min_kib: int | None = Field(default=None, ge=0)
-    """With ``comm_backend="peer_copy"``: all-reduces and all-gathers of at
-    least this size exchange in pairs (with four ranks 0-1 and 2-3, then 0-2
-    and 1-3), so each GPU talks to one peer at a time; the bytes moved are
-    the same as the default exchange with every peer at once. With four
-    ranks it takes twice the rounds, with two the same; with a rank count
-    that is not a power of two it has no effect. Pays off where pulling from
-    several peers together shares a link's bandwidth: on four PCIe V100s it
-    halved 8-64 MiB collectives. None: when the lane starts, 1024 if the main
-    path's custom all-reduce runs in its PCIe P2P mode (the mode in effect,
-    also when VLLM_SM70_INTERCONNECT forces it), else off (NVLink gives every
-    pair its own link; the extra rounds would only add waits). 0 turns it
-    off."""
+    """With ``comm_backend="peer_copy"``: all-reduces, all-gathers and
+    reduce-scatters of at least this size exchange in pairs (with four ranks
+    0-1 and 2-3, then 0-2 and 1-3), so each GPU talks to one peer at a time;
+    the bytes moved are the same as the default exchange with every peer at
+    once. Only the rounds differ: a step in pairs takes log2(ranks) rounds
+    where the default takes one, and the payload splits into pieces of other
+    sizes, so the count depends on the collective and the size (with two ranks
+    it is never higher). With a rank count that is not a power of two it has
+    no effect. Pays off where pulling from several peers together shares a
+    link's bandwidth: on four PCIe V100s it halved 8-64 MiB collectives. None:
+    when the lane starts, 1024 if the main path's custom all-reduce runs in
+    its PCIe P2P mode (the mode in effect, also when VLLM_SM70_INTERCONNECT
+    forces it), else off (NVLink gives every pair its own link; the extra
+    rounds would only add waits). 0 turns it off."""
 
     gil_switch_interval_s: float | None = Field(default=None, gt=0)
     """Python thread switch interval (``sys.setswitchinterval``) the worker

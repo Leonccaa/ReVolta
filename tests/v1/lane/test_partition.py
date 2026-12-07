@@ -91,6 +91,15 @@ def test_full_tier_leaves_sms_to_the_main_path():  # pragma: no cover - GPU only
     total = props.multi_processor_count
     whole = lp.full_partition(torch.device("cuda", 0), 0)
     assert whole.sms == whole.total_sms == total
+    # Its own stream: torch hands out pool streams round-robin, 32 per
+    # priority, so 32 cover the default-priority pool.
+    pool = {torch.cuda.Stream(0).cuda_stream for _ in range(32)}
+    pool.add(torch.cuda.current_stream(0).cuda_stream)
+    assert whole.stream.cuda_stream not in pool
+    with torch.cuda.stream(whole.stream):
+        y = torch.ones(1024, device="cuda") * 2
+    whole.stream.synchronize()
+    assert y.sum().item() == 2048
     part = lp.full_partition(torch.device("cuda", 0), 2)
     step = lp.sm_granularity(props.major).step
     assert total - 2 - step < part.sms <= total - 2

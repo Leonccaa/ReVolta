@@ -5,8 +5,8 @@
 A restricted lane stream is created inside a green context that owns a subset
 of the GPU's SMs, so the lane's kernels, including its NCCL kernels when they
 are launched on that stream, stay on those SMs. The lane's full tier leaves a
-few SMs to the main path as well (a plain stream on the whole GPU when it
-leaves none). The main runner is not confined.
+few SMs to the main path as well (a stream of the lane's own on the whole GPU
+when it leaves none). The main runner is not confined.
 
 Green contexts need a driver with CUDA 12.5 or later (cuGreenCtxStreamCreate).
 Partition sizes follow the per-architecture granularity of
@@ -76,7 +76,7 @@ def partition_status(
 @dataclass(eq=False)
 class SmPartition:
     """A green context with ``sms`` SMs and one non-blocking stream in it, or
-    (``sms == total_sms``) a plain stream on the whole GPU."""
+    (``sms == total_sms``) a non-blocking stream of its own on the whole GPU."""
 
     sms: int
     total_sms: int
@@ -85,9 +85,9 @@ class SmPartition:
     _handles: tuple[Any, ...] = field(default=(), repr=False)
 
     def release(self) -> None:
-        """Destroy the green context and its stream (a plain stream is left to
-        torch). Only for a partition whose stream never ran: the caching
-        allocator keeps synchronizing the streams it allocated on."""
+        """Destroy the stream and its green context, if any. Only for a
+        partition whose stream never ran: the caching allocator keeps
+        synchronizing the streams it allocated on."""
         if not self._handles:
             return
         from cuda.bindings import driver as drv
@@ -95,7 +95,8 @@ class SmPartition:
         green, cu_stream = self._handles
         self._handles = ()
         _check(drv.cuStreamDestroy(cu_stream))
-        _check(drv.cuGreenCtxDestroy(green))
+        if green is not None:
+            _check(drv.cuGreenCtxDestroy(green))
 
 
 def _check(result: tuple) -> Any:
@@ -117,11 +118,12 @@ def driver_version() -> int:
 
 def full_partition(device: torch.device, main_reserved_sms: int) -> SmPartition:
     """The lane's full tier: every SM but at least ``main_reserved_sms``, or
-    (``main_reserved_sms == 0``) a plain non-blocking stream, not confined."""
+    (``main_reserved_sms == 0``) a non-blocking stream on the whole GPU, not
+    confined."""
     props = torch.cuda.get_device_properties(device)
     total = props.multi_processor_count
     if main_reserved_sms == 0:
-        return SmPartition(sms=total, total_sms=total, stream=torch.cuda.Stream(device))
+        return _whole_gpu_partition(device, total)
     sms = sm_granularity(props.major).round_down(total - main_reserved_sms)
     if sms == 0:
         raise RuntimeError(
@@ -129,6 +131,34 @@ def full_partition(device: torch.device, main_reserved_sms: int) -> SmPartition:
             f"on a {total}-SM GPU"
         )
     return create_partition(device, sms)
+
+
+def _device_index(device: torch.device) -> int:
+    if device.index is not None:
+        return device.index
+    return torch.accelerator.current_device_index()
+
+
+def _whole_gpu_partition(device: torch.device, total: int) -> SmPartition:
+    """A non-blocking stream of the lane's own on the whole GPU.
+
+    Not a torch.cuda.Stream: those come round-robin from a small per-device
+    pool shared by the whole process (the main path's compute stream is one
+    of them), so the lane could get a stream the main path also queues work
+    on."""
+    from cuda.bindings import runtime as cudart
+
+    index = _device_index(device)
+    with torch.accelerator.device_index(index):
+        err, cu_stream = cudart.cudaStreamCreateWithFlags(cudart.cudaStreamNonBlocking)
+    if err != cudart.cudaError_t.cudaSuccess:
+        raise RuntimeError(f"CUDA runtime error {err}")
+    stream = torch.cuda.ExternalStream(
+        int(cu_stream), device=torch.device("cuda", index)
+    )
+    return SmPartition(
+        sms=total, total_sms=total, stream=stream, _handles=(None, cu_stream)
+    )
 
 
 def create_partition(device: torch.device, sms: int) -> SmPartition:
@@ -139,11 +169,7 @@ def create_partition(device: torch.device, sms: int) -> SmPartition:
     """
     from cuda.bindings import driver as drv
 
-    index = (
-        device.index
-        if device.index is not None
-        else torch.accelerator.current_device_index()
-    )
+    index = _device_index(device)
     props = torch.cuda.get_device_properties(index)
     capability = (props.major, props.minor)
     ok, reason = partition_status(capability, driver_version())

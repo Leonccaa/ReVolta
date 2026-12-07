@@ -2362,9 +2362,10 @@ void skinny_moe_qpn_prefill_sm70(
         static_cast<int>(E), static_cast<int>(topk));
   }
 
-  // Configure V100 96 KiB SMEM carveout once so 3 CTAs/SM (24 warps/SM) fit
-  static bool carveout_set = false;
-  if (!carveout_set) {
+  // Configure V100 96 KiB SMEM carveout once so 3 CTAs/SM (24 warps/SM) fit.
+  // A function-local static initializer runs once even when two threads (the
+  // main path and the prefill lane) reach it together.
+  static const bool carveout_set = [] {
     cudaFuncSetAttribute(qpn_pf_w13_swiglu_kernel<SCALE_NVFP4_FP8_16>,
                          cudaFuncAttributePreferredSharedMemoryCarveout,
                          cudaSharedmemCarveoutMaxShared);
@@ -2377,8 +2378,9 @@ void skinny_moe_qpn_prefill_sm70(
     cudaFuncSetAttribute(qpn_pf_w2_noatomic_kernel<SCALE_MXFP4_E8M0_32>,
                          cudaFuncAttributePreferredSharedMemoryCarveout,
                          cudaSharedmemCarveoutMaxShared);
-    carveout_set = true;
-  }
+    return true;
+  }();
+  (void)carveout_set;
 
   // 2. W13 + SwiGLU -> contiguous act_sorted [S, inter]
   const dim3 grid_w13(static_cast<unsigned>(max_tiles),

@@ -11,6 +11,7 @@ import torch
 
 from vllm.compilation.cuda_graph import CUDAGraphStat
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.lane.jobs import LaneReport
 from vllm.v1.spec_decode.lookup_stats import LookupStatsMessage
 
 if TYPE_CHECKING:
@@ -312,6 +313,11 @@ class ModelRunnerOutput:
     # Completed GPU timing only; CUDA events never cross process boundaries.
     mixed_prefill_timing: MixedPrefillTiming | None = None
     lookup_stats: LookupStatsMessage | None = None
+
+    # Prefill lane jobs this rank completed since its last report. With
+    # several workers, the executor merges them so the scheduler only sees
+    # jobs every rank has reported (LaneReportAggregator).
+    lane_report: LaneReport | None = None
 
     @staticmethod
     def with_kv_conn_output_only(

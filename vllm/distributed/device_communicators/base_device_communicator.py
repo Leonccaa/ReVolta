@@ -211,6 +211,10 @@ class DeviceCommunicatorBase:
         )
         return output_tensor
 
+    def all_to_all(self, output: torch.Tensor, input_: torch.Tensor) -> None:
+        """Equal-split all-to-all: part ``p`` of ``input_`` goes to rank ``p``."""
+        dist.all_to_all_single(output, input_, group=self.device_group)
+
     def all_gatherv(
         self,
         input_: torch.Tensor | list[torch.Tensor],

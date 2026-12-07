@@ -267,6 +267,7 @@ class ActiveKVConnector(KVConnector):
             meta.replica_write_hashes = {
                 (step.step, worker_rank): replica_debug.finish_step()
             }
+            meta.replica_write_dropped = replica_debug.dropped
         hot_metrics = getattr(store, "hot_metrics", None)
         if hot_metrics is not None:
             assert store is not None

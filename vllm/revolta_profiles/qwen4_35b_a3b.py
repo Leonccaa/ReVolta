@@ -10,7 +10,10 @@ from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
 from vllm.revolta_profiles import qwen_qsa
-from vllm.revolta_profiles.base import RevoltaModelProfile, RevoltaProfileContext
+from vllm.revolta_profiles.base import (
+    RevoltaModelProfile,
+    RevoltaProfileContext,
+)
 
 if TYPE_CHECKING:
     from vllm.config.vllm import VllmConfig
@@ -120,6 +123,21 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
     # NVFP4 + MTP with the INT8 cache captured 1.34-1.39 GiB per rank on two
     # V100s, against the 705 MiB TP4 reserve.
     TP2_MTP_PLANAR_KV_DEFAULTS = {"VLLM_V2_CUDAGRAPH_MEM_MIB": "1500"}
+
+    @classmethod
+    def prefill_lane_defaults(cls, ctx: RevoltaProfileContext) -> dict[str, Any]:
+        # The only main-path kernel that needs CTAs at once is the NVLink HC
+        # LL up kernel: 6 CTAs per 8-row group, 8 per V100 SM (cuobjdump).
+        # Restricted-tier chunks as large as the full tier's (8192 rounds
+        # down to seven 1072-token state blocks): the peer-copy lane pays a
+        # fixed number of synchronizations per chunk, so larger chunks carry
+        # more tokens each. On four V100s (TP4, MTP3, mixed load) one, three
+        # and seven blocks gave 2329, 3966 and 4684 lane tokens/s over NVLink
+        # with decode TPOT unchanged; lane memory is sized by the full tier.
+        return {
+            "main_coresident_sms": 1,
+            "chunk_tokens": 8192,
+        }
 
     @classmethod
     def admits_parallel(

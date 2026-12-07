@@ -310,7 +310,9 @@ def can_actually_p2p(
 _gpu_p2p_access_cache: dict[str, bool] | None = None
 
 
-def gpu_p2p_access_check_fresh(device_indices: Sequence[int]) -> bool:
+def gpu_p2p_access_check_fresh(
+    device_indices: Sequence[int], timeout_s: float = 60.0
+) -> bool:
     """Test every directed peer edge without either P2P cache or a world barrier.
 
     The old cache key only identifies CUDA_VISIBLE_DEVICES, not driver or ACS
@@ -335,7 +337,7 @@ def gpu_p2p_access_check_fresh(device_indices: Sequence[int]) -> bool:
             start_new_session=True,
         ) as process:
             try:
-                _, stderr = process.communicate(input_bytes, timeout=60)
+                _, stderr = process.communicate(input_bytes, timeout=timeout_s)
             except subprocess.TimeoutExpired:
                 os.killpg(process.pid, signal.SIGKILL)
                 process.communicate()

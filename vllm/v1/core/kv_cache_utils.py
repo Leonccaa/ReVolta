@@ -3755,11 +3755,14 @@ def _plan_long_context_kv(
                 host_pool_tokens=None,
                 host_store_gib=legacy_bytes / (1 << 30),
             )
+    from vllm.v1.lane import prefill_lane_chunk_tokens
+
     plan = plan_long_context_capacity(
         settings,
         geometries.pop(),
         min(memory for _, memory in workers),
         vllm_config.scheduler_config.max_num_seqs,
+        lane_chunk_tokens=prefill_lane_chunk_tokens(vllm_config),
     )
     validate_long_context_plan(plan)
     return plan

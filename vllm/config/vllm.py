@@ -37,6 +37,7 @@ from .ec_transfer import ECTransferConfig
 from .kernel import KernelConfig
 from .kv_events import KVEventsConfig
 from .kv_transfer import KVTransferConfig
+from .lane import PrefillLaneConfig
 from .load import LoadConfig
 from .lora import LoRAConfig
 from .mamba import MambaConfig
@@ -1285,6 +1286,8 @@ class VllmConfig:
     """Mamba configuration."""
     kernel_config: KernelConfig = Field(default_factory=KernelConfig)
     """Kernel configuration."""
+    prefill_lane_config: PrefillLaneConfig = Field(default_factory=PrefillLaneConfig)
+    """Same-GPU prefill lane configuration."""
     lora_config: LoRAConfig | None = None
     """LoRA configuration."""
     speculative_config: SpeculativeConfig | None = None
@@ -1464,6 +1467,13 @@ class VllmConfig:
             vllm_factors.append(self.kernel_config.compute_hash())
         else:
             vllm_factors.append(None)
+        from vllm.v1.lane import prefill_lane_chunk_tokens
+
+        if prefill_lane_chunk_tokens(self) > 0:
+            # The prefill lane changes compiled graphs (MTP hidden-state op,
+            # PLE offload io inputs). Added only when on, so the key with the
+            # lane off stays what it was.
+            vllm_factors.append("prefill_lane")
         if self.kv_transfer_config:
             vllm_factors.append(self.kv_transfer_config.compute_hash())
         else:
@@ -2117,6 +2127,9 @@ class VllmConfig:
                 revolta_profile_enabled = True
                 model_profile.refine_config(self, ctx)
                 qwen_qsa_profile = model_profile.QWEN_QSA_POLICY
+            self.prefill_lane_config.resolve(
+                model_profile.prefill_lane_defaults(ctx) if ctx.admitted else {}
+            )
             apply_revolta_kernel_profile(self.kernel_config, enabled=qwen_qsa_profile)
         nvlink_profile = (
             qwen_qsa_profile

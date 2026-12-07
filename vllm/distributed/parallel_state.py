@@ -27,6 +27,7 @@ If you only need to use the distributed environment without model/pipeline
 import contextlib
 import gc
 import pickle
+import threading
 import weakref
 from collections import namedtuple
 from collections.abc import Callable
@@ -130,11 +131,26 @@ def _register_group(group: "GroupCoordinator") -> None:
     _groups[group.unique_name] = weakref.ref(group)
 
 
-def all_reduce(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
+# A thread that runs a forward concurrently with the main one (the prefill lane)
+# talks to the other ranks over its own TP communicator (see use_tp_lane).
+# Collectives baked into compiled graphs name the TP group, so the lookup by
+# name is redirected too.
+_tp_lane = threading.local()
+
+
+def _lookup_group(group_name: str) -> "GroupCoordinator":
+    lane = _tp_lane.__dict__.get("groups")
+    if lane is not None and group_name in lane:
+        return lane[group_name]
     assert group_name in _groups, f"Group {group_name} is not found."
     group = _groups[group_name]()
     if group is None:
         raise ValueError(f"Group {group_name} is destroyed.")
+    return group
+
+
+def all_reduce(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
+    group = _lookup_group(group_name)
     return group._all_reduce_out_place(tensor)
 
 
@@ -145,10 +161,7 @@ def all_reduce_fake(tensor: torch.Tensor, group_name: str) -> torch.Tensor:
 def all_reduce_sum2(
     tensor_a: torch.Tensor, tensor_b: torch.Tensor, group_name: str
 ) -> torch.Tensor:
-    assert group_name in _groups, f"Group {group_name} is not found."
-    group = _groups[group_name]()
-    if group is None:
-        raise ValueError(f"Group {group_name} is destroyed.")
+    group = _lookup_group(group_name)
     return group._all_reduce_sum2_out_place(tensor_a, tensor_b)
 
 
@@ -165,10 +178,7 @@ def sm70_tp2_all_reduce_gemma_rms_norm(
     epsilon: float,
     group_name: str,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    assert group_name in _groups, f"Group {group_name} is not found."
-    group = _groups[group_name]()
-    if group is None:
-        raise ValueError(f"Group {group_name} is destroyed.")
+    group = _lookup_group(group_name)
     return group._sm70_tp2_all_reduce_gemma_rms_norm_out_place(
         tensor, residual, weight, epsilon
     )
@@ -192,10 +202,7 @@ def sm70_tp4_reduce_scatter_gemma_rms_norm_all_gather(
     epsilon: float,
     group_name: str,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    assert group_name in _groups, f"Group {group_name} is not found."
-    group = _groups[group_name]()
-    if group is None:
-        raise ValueError(f"Group {group_name} is destroyed.")
+    group = _lookup_group(group_name)
     return group._sm70_tp4_reduce_scatter_gemma_rms_norm_all_gather_out_place(
         tensor, residual, weight, epsilon
     )
@@ -215,10 +222,7 @@ def sm70_tp4_reduce_scatter_gemma_rms_norm_all_gather_fake(
 def sm70_awq_mlp_down_tile_all_reduce(
     tensor: torch.Tensor, group_name: str
 ) -> torch.Tensor:
-    assert group_name in _groups, f"Group {group_name} is not found."
-    group = _groups[group_name]()
-    if group is None:
-        raise ValueError(f"Group {group_name} is destroyed.")
+    group = _lookup_group(group_name)
     return group._sm70_awq_mlp_down_tile_all_reduce_out_place(tensor)
 
 
@@ -237,10 +241,7 @@ def sm70_awq_mlp_down_tile_gemm_reduce(
     q_ld: int,
     group_name: str,
 ) -> torch.Tensor:
-    assert group_name in _groups, f"Group {group_name} is not found."
-    group = _groups[group_name]()
-    if group is None:
-        raise ValueError(f"Group {group_name} is destroyed.")
+    group = _lookup_group(group_name)
     return group._sm70_awq_mlp_down_tile_gemm_reduce_out_place(
         tensor, qweight, scales, group_size, k_ld, q_ld
     )
@@ -266,10 +267,7 @@ def sm70_awq_mlp_down_tile_gemm_reduce_fake(
 def reduce_scatter(
     tensor: torch.Tensor, dim: int, world_size: int, group_name: str
 ) -> torch.Tensor:
-    assert group_name in _groups, f"Group {group_name} is not found."
-    group = _groups[group_name]()
-    if group is None:
-        raise ValueError(f"Group {group_name} is destroyed.")
+    group = _lookup_group(group_name)
     return group._reduce_scatter_out_place(tensor, dim)
 
 
@@ -284,10 +282,7 @@ def reduce_scatter_fake(
 def all_gather(
     tensor: torch.Tensor, dim: int, world_size: int, group_name: str
 ) -> torch.Tensor:
-    assert group_name in _groups, f"Group {group_name} is not found."
-    group = _groups[group_name]()
-    if group is None:
-        raise ValueError(f"Group {group_name} is destroyed.")
+    group = _lookup_group(group_name)
     return group._all_gather_out_place(tensor, dim)
 
 
@@ -383,6 +378,22 @@ def patched_fused_scaled_matmul_reduce_scatter(
     )
 
 
+# The custom ops above that run a collective of a group's communicator. Under
+# peer-copy groups each needs the CPU between steps: graphs must split at them.
+COLLECTIVE_OPS = tuple(
+    f"vllm::{name}"
+    for name in (
+        "all_reduce",
+        "all_reduce_sum2",
+        "sm70_tp2_all_reduce_gemma_rms_norm",
+        "sm70_tp4_reduce_scatter_gemma_rms_norm_all_gather",
+        "sm70_awq_mlp_down_tile_all_reduce",
+        "sm70_awq_mlp_down_tile_gemm_reduce",
+        "reduce_scatter",
+        "all_gather",
+    )
+)
+
 direct_register_custom_op(
     op_name="all_reduce",
     op_func=all_reduce,
@@ -441,6 +452,14 @@ direct_register_custom_op(
 )
 
 
+class _NoDeviceGroup:
+    """Stands in for ``device_group`` in a group that has no torch device group.
+
+    ``torch.distributed`` treats ``group=None`` as the world group, but rejects
+    an object that is not one of its groups, so a stray use fails.
+    """
+
+
 class GroupCoordinator:
     """
     PyTorch ProcessGroup wrapper for a group of processes.
@@ -478,7 +497,12 @@ class GroupCoordinator:
         use_device_communicator: bool,  # whether to use device communicator
         use_message_queue_broadcaster: bool = False,
         group_name: str | None = None,
+        nccl_max_ctas: int | None = None,
+        peer_copy: dict[str, Any] | None = None,
     ):
+        """``peer_copy``: options for a ``PeerCopyCommunicator`` that then
+        carries the group's device collectives; no torch device group is made.
+        """
         group_name = group_name or "anonymous"
         self.unique_name = _get_unique_name(group_name)
         _register_group(self)
@@ -505,11 +529,22 @@ class GroupCoordinator:
         # unset keeps PyTorch's default.
         self._device_group_timeout = get_distributed_timeout_or_none()
 
+        # At most this many CTAs per NCCL kernel on this group's communicators
+        # (the torch process group's and PyNccl's); None leaves it to NCCL.
+        pg_options = None
+        if nccl_max_ctas is not None:
+            pg_options = torch.distributed.ProcessGroupNCCL.Options()
+            pg_options.config.max_ctas = nccl_max_ctas
         for ranks in group_ranks:
-            device_group = torch.distributed.new_group(
-                ranks,
-                backend=torch_distributed_backend,
-                timeout=self._device_group_timeout,
+            device_group: Any = (
+                torch.distributed.new_group(
+                    ranks,
+                    backend=torch_distributed_backend,
+                    timeout=self._device_group_timeout,
+                    pg_options=pg_options,
+                )
+                if peer_copy is None
+                else _NoDeviceGroup()
             )
             # a group with `gloo` backend, to allow direct coordination between
             # processes through the CPU.
@@ -545,15 +580,29 @@ class GroupCoordinator:
 
         self.use_device_communicator = use_device_communicator
         self.device_communicator = None
-        if use_device_communicator and self.world_size > 1:
+        if peer_copy is not None and self.world_size > 1:
+            from vllm.distributed.device_communicators.peer_copy import (
+                PeerCopyCommunicator,
+            )
+
+            self.device_communicator = PeerCopyCommunicator(
+                self.cpu_group,
+                device=self.device,
+                device_group=self.device_group,
+                unique_name=self.unique_name,
+                **peer_copy,
+            )
+        elif use_device_communicator and self.world_size > 1:
             device_comm_cls = resolve_obj_by_qualname(
                 current_platform.get_device_communicator_cls()
             )
+            extra = {} if nccl_max_ctas is None else {"nccl_max_ctas": nccl_max_ctas}
             self.device_communicator = device_comm_cls(
                 cpu_group=self.cpu_group,
                 device=self.device,
                 device_group=self.device_group,
                 unique_name=self.unique_name,
+                **extra,
             )
 
         from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
@@ -892,6 +941,13 @@ class GroupCoordinator:
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
         return self.device_communicator.all_gather(input_, dim)
+
+    def all_to_all(self, output: torch.Tensor, input_: torch.Tensor) -> None:
+        """Equal-split all-to-all: part ``p`` of ``input_`` goes to rank ``p``,
+        and part ``p`` of ``output`` is what rank ``p`` sent here."""
+        if self.device_communicator is None:
+            raise ValueError("No device communicator found")
+        self.device_communicator.all_to_all(output, input_)
 
     def all_gatherv(
         self,
@@ -1482,7 +1538,7 @@ class GroupCoordinator:
         ):
             self.device_communicator = None
         for attr in ("device_group", "cpu_group"):
-            if hasattr(self, attr) and cleanup.run(
+            if isinstance(getattr(self, attr, None), ProcessGroup) and cleanup.run(
                 name + "." + attr,
                 partial(torch.distributed.destroy_process_group, getattr(self, attr)),
             ):
@@ -1579,14 +1635,18 @@ def init_model_parallel_group(
     use_message_queue_broadcaster: bool = False,
     group_name: str | None = None,
     use_device_communicator: bool = True,
+    nccl_max_ctas: int | None = None,
+    peer_copy: dict[str, Any] | None = None,
 ) -> GroupCoordinator:
     return GroupCoordinator(
+        peer_copy=peer_copy,
         group_ranks=group_ranks,
         local_rank=local_rank,
         torch_distributed_backend=backend,
         use_device_communicator=use_device_communicator,
         use_message_queue_broadcaster=use_message_queue_broadcaster,
         group_name=group_name,
+        nccl_max_ctas=nccl_max_ctas,
     )
 
 
@@ -1644,7 +1704,91 @@ _TP: GroupCoordinator | None = None
 
 def get_tp_group() -> GroupCoordinator:
     assert _TP is not None, "tensor model parallel group is not initialized"
-    return _TP
+    lane = _tp_lane.__dict__.get("groups")
+    return _TP if lane is None else lane[_TP.unique_name]
+
+
+_TP_LANE: GroupCoordinator | None = None
+
+
+def init_tp_lane_group(
+    nccl_max_ctas: int | None = None, peer_copy: dict[str, Any] | None = None
+) -> GroupCoordinator:
+    """Create the lane communicators (TP, and DCP when DCP > 1).
+
+    Collective over the world group. CudaCommunicator enables the custom
+    all-reduce backends only for the group named exactly "tp", so the lane only
+    talks NCCL and shares no buffers with the TP group. ``nccl_max_ctas`` caps
+    the CTAs of each lane NCCL kernel. With ``peer_copy``
+    (PeerCopyCommunicator options) the lane groups use peer-copy collectives
+    and have no NCCL communicator at all.
+    """
+    global _TP_LANE
+    if _TP_LANE is None:
+        tp = get_tp_group()
+        world_size = torch.distributed.get_world_size()
+        group_ranks = [
+            list(range(start, start + tp.world_size))
+            for start in range(0, world_size, tp.world_size)
+        ]
+        assert tp.ranks in group_ranks, "TP must be the innermost dimension"
+        _TP_LANE = init_model_parallel_group(
+            group_ranks,
+            get_world_group().local_rank,
+            torch.distributed.get_backend(tp.device_group),
+            group_name="tp_lane",
+            nccl_max_ctas=nccl_max_ctas,
+            peer_copy=peer_copy,
+        )
+    global _DCP_LANE
+    if _DCP_LANE is None and _DCP is not None and _DCP.world_size > 1:
+        # Same layout as the DCP groups (contiguous blocks of dcp_size). The
+        # name does not start with "dcp:", so CudaCommunicator builds no SM70
+        # DCP2 IPC for it: the lane's DCP collectives only talk NCCL.
+        world_size = torch.distributed.get_world_size()
+        dcp_ranks = [
+            list(range(start, start + _DCP.world_size))
+            for start in range(0, world_size, _DCP.world_size)
+        ]
+        assert _DCP.ranks in dcp_ranks, "DCP groups must be contiguous rank blocks"
+        _DCP_LANE = init_model_parallel_group(
+            dcp_ranks,
+            get_world_group().local_rank,
+            torch.distributed.get_backend(_DCP.device_group),
+            group_name="dcp_lane",
+            nccl_max_ctas=nccl_max_ctas,
+            peer_copy=peer_copy,
+        )
+    return _TP_LANE
+
+
+def tp_lane_groups() -> list[GroupCoordinator]:
+    """The lane communicators init_tp_lane_group() created (TP, then DCP)."""
+    return [group for group in (_TP_LANE, _DCP_LANE) if group is not None]
+
+
+def abort_tp_lane_collectives() -> None:
+    """Make the lane's pending and future peer-copy collectives raise on every
+    rank. No effect on NCCL lane groups."""
+    for group in (_TP_LANE, _DCP_LANE):
+        abort = getattr(getattr(group, "device_communicator", None), "abort", None)
+        if abort is not None:
+            abort()
+
+
+@contextmanager
+def use_tp_lane():
+    """Route this thread's TP collectives through the lane communicator."""
+    assert _TP is not None and _TP_LANE is not None
+    groups = {_TP.unique_name: _TP_LANE}
+    if _DCP is not None and _DCP.world_size > 1:
+        assert _DCP_LANE is not None, "init_tp_lane_group() creates the DCP lane"
+        groups[_DCP.unique_name] = _DCP_LANE
+    _tp_lane.groups = groups
+    try:
+        yield
+    finally:
+        del _tp_lane.groups
 
 
 _DCP: GroupCoordinator | None = None
@@ -1652,7 +1796,11 @@ _DCP: GroupCoordinator | None = None
 
 def get_dcp_group() -> GroupCoordinator:
     assert _DCP is not None, "decode context model parallel group is not initialized"
-    return _DCP
+    lane = _tp_lane.__dict__.get("groups")
+    return _DCP if lane is None else lane.get(_DCP.unique_name, _DCP)
+
+
+_DCP_LANE: GroupCoordinator | None = None
 
 
 # kept for backward compatibility
@@ -2284,7 +2432,17 @@ def destroy_model_parallel():
     from vllm.distributed.shutdown import Cleanup
 
     cleanup = Cleanup()
-    names = ("_TP", "_DCP", "_PCP", "_PP", "_DP", "_EP", "_EPLB")
+    names = (
+        "_TP",
+        "_TP_LANE",
+        "_DCP",
+        "_DCP_LANE",
+        "_PCP",
+        "_PP",
+        "_DP",
+        "_EP",
+        "_EPLB",
+    )
     # All GPU work and graphs have retired before this entrypoint. Start
     # independent native aborts together, then retain the established group
     # release order.

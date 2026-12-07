@@ -23,7 +23,11 @@ from vllm.distributed.device_communicators.cuda_communicator import CudaCommunic
 from vllm.distributed.device_communicators.sm70_hc_ll import get_tp_hc_ll
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
+    FusedMoE,
     fused_moe_make_expert_params_mapping,
+)
+from vllm.model_executor.layers.fused_moe.experts.skinny_sm70_moe import (
+    Nvfp4SkinnySm70Experts,
 )
 from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -96,9 +100,11 @@ from vllm.transformers_utils.configs.qwen4_exp import (
     Qwen4ExpTextConfig,
 )
 from vllm.utils.math_utils import cdiv
-from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
+from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE, direct_register_custom_op
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, get_kv_quant_mode
+from vllm.v1.lane import prefill_lane_chunk_tokens
+from vllm.v1.lane.scope import register_lane_support, scoped_buffer
 
 from ..config import Qwen4ExpConfig
 from . import sm70_moe_decode
@@ -583,6 +589,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
         ngram_context: torch.Tensor | None,
         aux_hidden_states: list[torch.Tensor] | None = None,
         hc_sp: bool = False,
+        ple_offload_io: tuple | None = None,
         dual_moe_partials: bool = False,
         row_indices: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | HCTensorParallelPartial, torch.Tensor]:
@@ -613,6 +620,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 input_ids,
                 query_start_loc,
                 ngram_context,
+                ple_offload_io=ple_offload_io,
                 **hc_kwargs,
             )
 
@@ -1012,6 +1020,10 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
             )
         else:
             self._mtp_hidden_buffer = None
+        # With a prefill lane the store goes through an opaque op (fixed at
+        # trace time): the compiled graph would otherwise bake in the main
+        # runner's buffer, which the lane must not write.
+        self._mtp_hidden_store_op = prefill_lane_chunk_tokens(vllm_config) > 0
         self._aux_hidden_state_final = False
         self._aux_hidden_state_block_input = (
             qwen4_exp_dflash_feature_contract(vllm_config.speculative_config)
@@ -1075,6 +1087,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
         query_start_loc: torch.Tensor | None = None,
         ngram_context: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
+        ple_offload_io: tuple | None = None,
     ) -> torch.Tensor | IntermediateTensors:
         # Keep the compiled signature unchanged: AOT compilation binds
         # keyword-only parameters without their defaults.
@@ -1086,6 +1099,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
             query_start_loc,
             ngram_context,
             deepstack_input_embeds,
+            ple_offload_io,
             hc_sp=False,
         )
 
@@ -1098,6 +1112,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
         query_start_loc: torch.Tensor | None = None,
         ngram_context: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
+        ple_offload_io: tuple | None = None,
         *,
         hc_sp: bool,
     ) -> torch.Tensor | IntermediateTensors:
@@ -1147,6 +1162,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                 input_ids=input_ids,
                 query_start_loc=query_start_loc,
                 ngram_context=ngram_context,
+                ple_offload_io=ple_offload_io,
                 **aux_kwargs,
                 **hc_kwargs,
                 **moe_kwargs,
@@ -1207,7 +1223,12 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
                     (sample_hidden_states.shape[-1], multi_hidden.shape[-1]), dim=-1
                 )
                 sample_hidden_states = sample_hidden_states.contiguous()
-            self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
+            if self._mtp_hidden_store_op:
+                torch.ops.vllm.qwen4exp_store_mtp_hidden(
+                    self._mtp_hidden_buffer, multi_hidden
+                )
+            else:
+                self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
         elif hc_sp:
             sample_hidden_states = sp_all_gather(sample_hidden_states)[:num_tokens]
         if aux_hidden_states is not None:
@@ -1294,6 +1315,7 @@ class _Qwen4ExpDecodeGraphModel(nn.Module):
         query_start_loc: torch.Tensor | None = None,
         ngram_context: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
+        ple_offload_io: tuple | None = None,
     ) -> torch.Tensor | IntermediateTensors:
         return self._target_model.forward(
             input_ids,
@@ -1303,6 +1325,7 @@ class _Qwen4ExpDecodeGraphModel(nn.Module):
             query_start_loc,
             ngram_context,
             deepstack_input_embeds,
+            ple_offload_io,
         )
 
 
@@ -1332,6 +1355,7 @@ class _Qwen4ExpHcSpModel(nn.Module):
         query_start_loc: torch.Tensor | None = None,
         ngram_context: torch.Tensor | None = None,
         deepstack_input_embeds: IntermediateTensors | None = None,
+        ple_offload_io: tuple | None = None,
     ) -> torch.Tensor | IntermediateTensors:
         return self._target_model._forward_layout(
             input_ids,
@@ -1341,6 +1365,7 @@ class _Qwen4ExpHcSpModel(nn.Module):
             query_start_loc,
             ngram_context,
             deepstack_input_embeds,
+            ple_offload_io,
             hc_sp=True,
         )
 
@@ -1772,7 +1797,10 @@ class Qwen4ExpForCausalLM(
         return self.get_topk_tokens_and_logits_with_fallback(hidden_states, top_k)
 
     def get_mtp_target_hidden_states(self) -> torch.Tensor | None:
-        return self.model._mtp_hidden_buffer
+        buf = self.model._mtp_hidden_buffer
+        if buf is None:
+            return None
+        return scoped_buffer(buf, "mtp_hidden", buf)
 
     def get_mrope_input_positions(
         self,
@@ -2081,6 +2109,7 @@ class Qwen4ExpForConditionalGeneration(
             query_start_loc=kwargs.get("query_start_loc"),
             ngram_context=kwargs.get("ngram_context"),
             deepstack_input_embeds=deepstack_input_embeds,
+            ple_offload_io=kwargs.get("ple_offload_io"),
             hc_sp=kwargs.get("hc_sp") is True,
         )
         if inputs_embeds is not None and get_pp_group().is_first_rank:
@@ -2171,6 +2200,59 @@ class Qwen4ExpForConditionalGeneration(
         return Qwen4ExpForCausalLM.get_kv_block_size_alignment(vllm_config)
 
 
+def _reserve_lane_buffers(model: nn.Module, max_tokens: int) -> None:
+    """The lane's scratch its profile warm-up does not reach, created before
+    memory profiling: QSA attention scratch and the skinny NVFP4 MoE prefill
+    workspace for chunks of up to ``max_tokens``."""
+    for module in model.modules():
+        if isinstance(module, Qwen4ExpQSAAttention):
+            module.reserve_lane_buffers()
+        elif isinstance(module, FusedMoE):
+            kernel = module.quant_method.moe_kernel
+            experts = kernel.fused_experts if kernel is not None else None
+            if isinstance(experts, Nvfp4SkinnySm70Experts):
+                experts.reserve_lane_prefill_workspace(
+                    module.moe_config.hidden_dim,
+                    module.w13_weight,
+                    module.moe_config.experts_per_token,
+                    module.activation,
+                    max_tokens,
+                )
+
+
+# Shared state moved behind vllm.v1.lane.scope, so a prefill lane may run this
+# model beside the main runner. QFN checkpoints load the multimodal wrapper;
+# multimodal requests never go to the lane (scheduler), and a variant with
+# deepstack layers is refused because they keep per-step buffers.
+_QWEN4EXP_LANE_SCOPED = (
+    "Qwen4ExpQSAAttention.topk_indices_buffer",
+    "Qwen4ExpQSAAttention DCP2 workspaces",
+    "nvfp4_sm70_moe raw-scale workspace and scale pointer tables",
+    "Qwen4ExpModel._mtp_hidden_buffer (qwen4exp_store_mtp_hidden)",
+    "Qwen4ExpNGramEmbedding.padded_buffer",
+    "QSAIndexer.skip_topk",
+    "flash_attn_v100 cu_seqlens cache key",
+    "SharedExperts output slots",
+    "QwenGatedDeltaNetAttention fused-norm z (_sm70_fused_norm_z)",
+    "QwenGatedDeltaNetAttention deferred replay binding (_native_spec_replay)",
+    "sm70_fp8 exact-dense and QPN8 FP8 dequant workspaces",
+    "skinny NVFP4 MoE QPN prefill workspace (_SKINNY_PREFILL_WS)",
+)
+register_lane_support(
+    Qwen4ExpForCausalLM, _QWEN4EXP_LANE_SCOPED, reserve=_reserve_lane_buffers
+)
+register_lane_support(
+    Qwen4ExpForConditionalGeneration,
+    _QWEN4EXP_LANE_SCOPED,
+    reserve=_reserve_lane_buffers,
+    unsupported=lambda model: (
+        "deepstack visual layers keep per-step buffers"
+        if getattr(model, "use_deepstack", False)
+        else None
+    ),
+)
+
+
 __all__ = [
     "Qwen4ExpDecoderLayer",
     "Qwen4ExpForCausalLM",
@@ -2179,3 +2261,24 @@ __all__ = [
     "Qwen4ExpModel",
     "Qwen4ExpSparseMoeBlock",
 ]
+
+
+def qwen4exp_store_mtp_hidden(buf: torch.Tensor, hidden: torch.Tensor) -> None:
+    """Copy the pre-mixer multi-stream hidden state for the MTP drafter.
+
+    The main runner writes ``buf``; a prefill lane writes its own copy
+    (vllm.v1.lane.scope), which get_mtp_target_hidden_states() returns there.
+    """
+    scoped_buffer(buf, "mtp_hidden", buf)[: hidden.shape[0]].copy_(hidden)
+
+
+def qwen4exp_store_mtp_hidden_fake(buf: torch.Tensor, hidden: torch.Tensor) -> None:
+    return None
+
+
+direct_register_custom_op(
+    op_name="qwen4exp_store_mtp_hidden",
+    op_func=qwen4exp_store_mtp_hidden,
+    mutates_args=["buf"],
+    fake_impl=qwen4exp_store_mtp_hidden_fake,
+)

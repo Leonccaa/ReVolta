@@ -68,6 +68,7 @@ from vllm.utils.system_utils import (
     set_process_title,
 )
 from vllm.utils.watch_dog import get_watch_dog, start_watch_dog
+from vllm.v1.core.sched.lane import LaneReportAggregator
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.executor.abstract import Executor, FailureCallback
 from vllm.v1.executor.vllm_net_devices import set_worker_net_device
@@ -304,6 +305,13 @@ class MultiprocExecutor(Executor):
                 return
             _self.is_failed = True
             proc_name = next(h.proc.name for h in workers if h.proc.sentinel == died[0])
+            # Wake an RPC waiting on the workers' responses before reaping:
+            # a peer stuck in a collective may need a kill, and if the reap
+            # fails the queues are never shut down, so the wait would run to
+            # the RPC timeout.
+            for h in workers:
+                if h.worker_response_mq is not None:
+                    h.worker_response_mq.shutdown()
             try:
                 _self.shutdown()
             finally:
@@ -339,6 +347,7 @@ class MultiprocExecutor(Executor):
             timeout=envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS,
             kv_output_aggregator=self.kv_output_aggregator,
             ec_output_aggregator=self.ec_output_aggregator,
+            lane_output_aggregator=self.lane_output_aggregator,
         )
 
     def sample_tokens(  # type: ignore[override]
@@ -352,6 +361,7 @@ class MultiprocExecutor(Executor):
             timeout=envs.VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS,
             kv_output_aggregator=self.kv_output_aggregator,
             ec_output_aggregator=self.ec_output_aggregator,
+            lane_output_aggregator=self.lane_output_aggregator,
         )
 
     def execute_dummy_batch(self) -> None:
@@ -373,6 +383,7 @@ class MultiprocExecutor(Executor):
         unique_reply_rank: int | None = None,
         kv_output_aggregator: KVOutputAggregator | None = None,
         ec_output_aggregator: ECOutputAggregator | None = None,
+        lane_output_aggregator: LaneReportAggregator | None = None,
     ) -> Any:
         """Returns single result if unique_reply_rank and/or an output
         aggregator is provided, otherwise list."""
@@ -385,7 +396,15 @@ class MultiprocExecutor(Executor):
         deadline = None if timeout is None else time.monotonic() + timeout
         kwargs = kwargs or {}
 
-        aggregators = [a for a in (kv_output_aggregator, ec_output_aggregator) if a]
+        aggregators = [
+            a
+            for a in (
+                kv_output_aggregator,
+                ec_output_aggregator,
+                lane_output_aggregator,
+            )
+            if a
+        ]
         aggregate: Callable[[Any], Any]
         if aggregators:
             output_rank = None

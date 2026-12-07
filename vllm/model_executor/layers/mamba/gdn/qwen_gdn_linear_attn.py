@@ -93,6 +93,7 @@ from vllm.v1.attention.backends.utils import (
     PAD_SLOT_ID,
     compute_causal_conv1d_metadata,
 )
+from vllm.v1.lane.scope import scoped_get, scoped_set
 from vllm.v1.worker.gpu.spec_decode import uses_dflash_selector_engine
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -5674,8 +5675,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
     _sm70_norm_fused_done = False
 
     def bind_deferred_replay(self, replay: SpecReplayState, group: int) -> None:
-        self._native_spec_replay = replay
-        self._native_checkpoint_slots = replay.spec_ckpt_slot[group]
+        # Per runner: a prefill lane binds its own model state's replay.
+        scoped_set(self, "_native_spec_replay", replay)
+        scoped_set(self, "_native_checkpoint_slots", replay.spec_ckpt_slot[group])
 
     def _deferred_replay_out(
         self,
@@ -5722,7 +5724,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         counts: torch.Tensor,
         rmap: torch.Tensor,
     ) -> None:
-        replay = self._native_spec_replay
+        replay = scoped_get(self, "_native_spec_replay")
         assert replay is not None
         heads = self.num_v_heads // self.tp_size
         kv_width = (2 * self.key_dim + self.value_dim) // self.tp_size
@@ -5746,7 +5748,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
     def _flush_plain_deferred_replay(
         self, state: torch.Tensor, indices: torch.Tensor
     ) -> None:
-        replay = self._native_spec_replay
+        replay = scoped_get(self, "_native_spec_replay")
         if replay is not None:
             rows = indices.shape[0]
             self.commit_deferred_replay(
@@ -6329,7 +6331,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         )
         ssm_state = kv_cache[1]
         plain_rows = attn_metadata.num_decodes + attn_metadata.num_prefills
-        if self._native_spec_replay is not None and plain_rows:
+        if scoped_get(self, "_native_spec_replay") is not None and plain_rows:
             assert non_spec_state_indices_tensor is not None
             self._flush_plain_deferred_replay(
                 ssm_state, non_spec_state_indices_tensor[:plain_rows]
@@ -6702,7 +6704,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
             and self._mixed_qkv_verify_admits(mixed_qkv_spec.shape[0])
         )
-        replay = self._native_spec_replay
+        replay = scoped_get(self, "_native_spec_replay")
         if (
             replay is not None
             or use_dflash2_packed_gdn_verify
@@ -6839,7 +6841,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     replay.spec_replay[:rows],
                     replay.spec_map[:rows],
                     replay.spec_ckpt_token[:rows],
-                    self._native_checkpoint_slots[:rows],
+                    scoped_get(self, "_native_checkpoint_slots")[:rows],
                 )
                 core_attn_out_spec = spec_out.unsqueeze(0)
                 last_recurrent_state = ssm_state
@@ -6946,7 +6948,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     assert verify_state_indices is not None
                     assert verify_selectors is not None
                     spec_out = core_attn_out[:num_actual_tokens]
-                    fused_z = self._sm70_fused_norm_z
+                    fused_z = scoped_get(self, "_sm70_fused_norm_z")
                     self._launch_native_gdn_verify(
                         spec_out,
                         ssm_state,
@@ -6956,7 +6958,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                         native_width,
                         fused_z,
                     )
-                    self._sm70_norm_fused_done = fused_z is not None
+                    scoped_set(self, "_sm70_norm_fused_done", fused_z is not None)
                     core_attn_out_spec = spec_out.unsqueeze(0)
                     last_recurrent_state = ssm_state
                     _log_runtime_route_once("SM70 native MTP GDN verifier hit.")
@@ -7601,8 +7603,9 @@ def qwen_gdn_attention_core_fused_norm(
         ):
             return core_attn_out
         core_attn_out.zero_()
-    self._sm70_fused_norm_z = z
-    self._sm70_norm_fused_done = False
+    # Per runner: a prefill lane runs this op beside the main path.
+    scoped_set(self, "_sm70_fused_norm_z", z)
+    scoped_set(self, "_sm70_norm_fused_done", False)
     try:
         _qwen_gdn_run_recurrent_core(
             self,
@@ -7614,7 +7617,7 @@ def qwen_gdn_attention_core_fused_norm(
             conv_state_cache=conv_state_cache,
             ssm_state_cache=ssm_state_cache,
         )
-        if not self._sm70_norm_fused_done:
+        if not scoped_get(self, "_sm70_norm_fused_done", False):
             rows = core_attn_out.view(-1, core_attn_out.shape[-1])
             rows.copy_(
                 self._gated_norm(
@@ -7622,8 +7625,8 @@ def qwen_gdn_attention_core_fused_norm(
                 )
             )
     finally:
-        self._sm70_fused_norm_z = None
-        self._sm70_norm_fused_done = False
+        scoped_set(self, "_sm70_fused_norm_z", None)
+        scoped_set(self, "_sm70_norm_fused_done", False)
     return core_attn_out
 
 

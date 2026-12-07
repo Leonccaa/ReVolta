@@ -2129,6 +2129,8 @@ def test_engineargs_int8_qsa_reader_profile(
     from vllm.platforms import current_platform
 
     monkeypatch.setattr(revolta_profile, "frontend_interconnect_mode", lambda **_: mode)
+    # A local TP4 group, independent of the GPUs the test host has.
+    monkeypatch.setattr(revolta_profile, "local_tp4_device_ids", lambda _: (0, 1, 2, 3))
     monkeypatch.setattr(
         current_platform, "has_device_capability", lambda cap: cap == 70
     )
@@ -2153,7 +2155,8 @@ def test_engineargs_int8_qsa_reader_profile(
     assert config.kernel_config.sm70_qsa_paged_int8_h12 is expected
     values = audit.call_args.kwargs["config_values"]
     assert values[name] == {"value": expected, "source": source}
-    assert ("enable_hc_sp" in values) is (mode == "nvlink")
+    # Flash-Next takes HC sequence parallelism on PCIe and NVLink alike.
+    assert values["enable_hc_sp"] == {"value": True, "source": "profile"}
 
 
 @pytest.mark.parametrize(

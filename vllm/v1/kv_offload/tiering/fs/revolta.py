@@ -47,10 +47,11 @@ from vllm.v1.kv_offload.tiering.base import (
 )
 from vllm.v1.kv_offload.tiering.delayed_write import VOLUME_FILE
 from vllm.v1.kv_offload.tiering.fs.identity import (
+    IDENTITY_ERRORS,
     PAGE_FORMAT,
     canonical_digest,
+    check_revolta_identity,
     disable_revolta_root,
-    get_revolta_identity,
 )
 from vllm.v1.kv_offload.tiering.fs.io import O_DIRECT, _ensure_dirs, _get_tmp_suffix
 from vllm.v1.kv_offload.tiering.fs.manager import FileSystemTierManager
@@ -453,11 +454,15 @@ class RevoltaFileSystemTierManager(FileSystemTierManager):
         self._disabled_finished: list[int] = []
         if content_verify not in ("stat", "full"):
             raise ValueError("content_verify must be 'stat' or 'full'")
-        identity = get_revolta_identity(
-            offloading_spec.vllm_config, root_dir, content_manifest_path, content_verify
-        )
-        if identity is None:
-            self._init_disabled(offloading_spec, primary_kv_view, tier_type)
+        try:
+            identity = check_revolta_identity(
+                offloading_spec.vllm_config,
+                root_dir,
+                content_manifest_path,
+                content_verify,
+            )
+        except IDENTITY_ERRORS as exc:
+            self._init_disabled(offloading_spec, primary_kv_view, tier_type, str(exc))
             return
         # The primary view is a contiguous array of fixed-width CPU rows.
         assert primary_kv_view.shape is not None
@@ -538,16 +543,13 @@ class RevoltaFileSystemTierManager(FileSystemTierManager):
         offloading_spec: "OffloadingSpec",
         primary_kv_view: memoryview,
         tier_type: str,
-        reason: str | None = None,
+        reason: str,
     ) -> None:
         SecondaryTierManager.__init__(self, offloading_spec, primary_kv_view, tier_type)
-        self.disabled_reason = reason or "content identity not verified"
-        disable_revolta_root(
-            offloading_spec.vllm_config, self._root_dir, self.disabled_reason
-        )
+        self.disabled_reason = reason
+        disable_revolta_root(offloading_spec.vllm_config, self._root_dir, reason)
         self._closed = True
-        if reason is not None:
-            logger.error("revolta_fs disabled: %s", reason)
+        logger.error("revolta_fs disabled: %s", reason)
 
     @property
     def disabled(self) -> bool:

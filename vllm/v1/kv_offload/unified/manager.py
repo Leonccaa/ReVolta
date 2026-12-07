@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Long-context component adapter over the MAIN allocator and pinned region."""
 
+import os
 from collections import Counter, deque
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field, replace
@@ -24,6 +25,7 @@ from vllm.v1.kv_offload.host.page_table import (
     PageState,
     Result,
 )
+from vllm.v1.kv_offload.tiering.fs.config import host_kv_ssd_config
 from vllm.v1.kv_offload.unified.ledger import HostReservationLedger
 from vllm.v1.kv_offload.unified.units import Component, UnitId, UnitIndex, VariantOffer
 from vllm.v1.kv_offload.unified.value import UnitValuePolicy
@@ -875,6 +877,25 @@ class UnifiedStoreManager(OffloadingManager):
             for status in STATUSES
         }
 
+    def revolta_fs_disabled(self) -> dict[str, str | None]:
+        """Disable reason (None while enabled) per SSD tier name.
+
+        A main tier that disabled itself is closed before attach, so its
+        reason comes from the configured root; components go with it.
+        """
+        if self.ssd is not None:
+            return {
+                "main": self.ssd._tier.disabled_reason,
+                "component": self.ssd._component_tier.disabled_reason,
+            }
+        vllm_config = getattr(self.spec, "vllm_config", None)
+        options = host_kv_ssd_config(getattr(vllm_config, "kv_transfer_config", None))
+        if options is None:
+            return {}
+        roots = getattr(vllm_config, "_revolta_fs_disabled_roots", {})
+        reason = roots.get(os.path.realpath(options["root_dir"]))
+        return {} if reason is None else {"main": reason, "component": reason}
+
     def snapshot(self) -> dict[str, int]:
         occupancy: Counter[str] = Counter(
             {
@@ -919,6 +940,10 @@ class UnifiedStoreManager(OffloadingManager):
                 if self.ssd is not None and self.ssd.unit_store is not None
                 else {}
             ),
+            **{
+                f"revolta_fs_enabled_{name}": int(reason is None)
+                for name, reason in self.revolta_fs_disabled().items()
+            },
         }
 
     def shutdown(self) -> None:

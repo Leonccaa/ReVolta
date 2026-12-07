@@ -5,6 +5,8 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import pytest
+
 from vllm.v1.kv_offload.base import make_offload_key
 from vllm.v1.kv_offload.cpu.manager import (
     CPUOffloadingManager,
@@ -24,7 +26,7 @@ def tiering(num_blocks, group, cache=None):
     region = MagicMock()
     region._row_stride = ROW
     primary = CPUPrimaryTierOffloadingManager(num_blocks, region)
-    tier = SimpleNamespace(_cache=cache) if cache is not None else None
+    tier = SimpleNamespace(_cache=cache, tier_type="fs") if cache else None
     manager = TieringOffloadingManager(primary, [])
     if tier is not None:
         manager.secondary_tiers = [tier]
@@ -57,6 +59,7 @@ def test_ungrouped_tiering_reports_total_and_no_ssd_without_tier():
     assert gauges["unified_allocated_state_bytes"] == 0
     assert gauges["unified_allocated_draft_bytes"] == 0
     assert "unified_ssd_bytes" not in gauges
+    assert not any("revolta_fs_enabled" in k for k in gauges)
 
 
 def test_host_kv_snapshot_exports_ssd_capacity(tmp_path):
@@ -69,6 +72,82 @@ def test_host_kv_snapshot_exports_ssd_capacity(tmp_path):
         assert snapshot["ssd_bytes"] == env.store.cache._bytes
     finally:
         env.ssd.close(io_grace_s=2)
+
+
+def test_host_kv_revolta_fs_enabled_per_tier(tmp_path):
+    from tests.v1.kv_offload.test_unified_ssd_transactions import UnitEnv
+
+    env = UnitEnv(tmp_path)
+    try:
+        out = StoreMetrics().export(1e9, manager=env.manager)
+        assert out["gauges"]["unified_revolta_fs_enabled_main"] == 1
+        assert out["gauges"]["unified_revolta_fs_enabled_component"] == 1
+        assert out["revolta_fs_disabled"] == {}
+    finally:
+        env.ssd.close(io_grace_s=2)
+
+
+@pytest.mark.parametrize("change", ["none", "mtime", "moved"])
+def test_host_kv_startup_reports_disabled_ssd(tmp_path, change):
+    """Startup path: create_host_page_ssd, then EngineCore's attach condition."""
+    import os
+    import shutil
+    from pathlib import Path
+    from uuid import uuid4
+
+    from tests.v1.kv_offload.test_host_page_ssd import options
+    from tests.v1.kv_offload.test_unified_units import manager
+    from vllm.v1.kv_offload.host import persist
+    from vllm.v1.kv_offload.host.page_table import HostPageTable
+    from vllm.v1.kv_offload.host.region import HostRegionLayout
+
+    spec, _ = options(tmp_path / "kv")
+    model = Path(spec.vllm_config.model_config.model)
+    if change == "mtime":
+        stat = (model / "model.safetensors").stat()
+        os.utime(
+            model / "model.safetensors",
+            ns=(stat.st_atime_ns, stat.st_mtime_ns + 10**9),
+        )
+    elif change == "moved":
+        moved = tmp_path / "remounted"
+        shutil.copytree(model, moved, copy_function=shutil.copy2)
+        spec.vllm_config.model_config.model = str(moved)
+    unified = manager(pages=6, workers=4)
+    unified.spec.vllm_config = spec.vllm_config
+    layout = HostRegionLayout(uuid4().hex, 6, 4, 256, (64, 64))
+    region = layout.open(None)
+    try:
+        table = HostPageTable(layout.num_pages, num_workers=4)
+        ssd = persist.create_host_page_ssd(
+            spec.vllm_config, spec.kv_cache_config, table, region, layout
+        )
+        if ssd is not None:
+            unified.attach_ssd(ssd)
+        try:
+            out = StoreMetrics().export(1e9, manager=unified)
+        finally:
+            if ssd is not None:
+                ssd.close(io_grace_s=2)
+    finally:
+        region.cleanup()
+    gauges, reasons = out["gauges"], out["revolta_fs_disabled"]
+    if change == "none":
+        assert ssd is not None
+        assert gauges["unified_revolta_fs_enabled_main"] == 1
+        assert gauges["unified_revolta_fs_enabled_component"] == 1
+        assert reasons == {}
+        return
+    assert ssd is None
+    assert gauges["unified_revolta_fs_enabled_main"] == 0
+    assert gauges["unified_revolta_fs_enabled_component"] == 0
+    assert set(reasons) == {"main", "component"}
+    assert reasons["main"] == reasons["component"]
+    expected = {
+        "mtime": "model.safetensors: mtime_ns changed",
+        "moved": "target: manifest root",
+    }[change]
+    assert expected in reasons["main"]
 
 
 def test_plain_grouped_cpu_export_has_no_tier_bytes():

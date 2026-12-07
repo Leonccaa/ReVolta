@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU checks for the 1Cat TP4 QSA prefill row partition."""
 
+import os
 import sys
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
@@ -603,8 +604,7 @@ def test_real_selector_gathers_all_chunks(monkeypatch, tp, rows, folded):
         _select(rows, NS(world_size=tp, rank_in_group=rank, all_gather=gather))
 
 
-@pytest.mark.parametrize("tp", [4, 2])
-def test_folded_expansion_and_small_geometry_topk(monkeypatch, tp):
+def _interpret_bool_comparisons(monkeypatch):
     # This Triton interpreter version incorrectly retains the integer operand
     # dtype for comparisons. Restore boolean comparison results for CPU only.
     import numpy as np
@@ -629,6 +629,10 @@ def test_folded_expansion_and_small_geometry_topk(monkeypatch, tp):
             f"create_icmp{name}",
             lambda self, lhs, rhs, op=op: TensorHandle(op(lhs.data, rhs.data), tl.int1),
         )
+
+
+@pytest.mark.parametrize("tp", [4, 2])
+def test_folded_expansion_and_small_geometry_topk(monkeypatch, tp):
     # Exact tied scores deliberately exercise lower-column tie breaking.
     torch.manual_seed(4)
     rows, heads, dim, columns, k = 16, 2, 4, 12, 4
@@ -653,7 +657,35 @@ def test_folded_expansion_and_small_geometry_topk(monkeypatch, tp):
     segments = queries.chunk(2 * tp)
     shards = [select(torch.cat((segments[r], segments[-1 - r]))) for r in range(tp)]
     gathered = torch.cat(shards)
+    assert not torch.equal(gathered, whole)
+
+    def expand(
+        blocks,
+        _positions,
+        _lengths,
+        _requests,
+        out,
+        *_,
+        COMPRESS_RATIO,
+        FOLD_COUNT,
+        **_launch_options,
+    ):
+        # All selected blocks are complete in this geometry. Undo the gathered
+        # rank pairs before expanding their block IDs into token IDs.
+        segments = blocks.chunk(FOLD_COUNT)
+        logical = torch.cat(segments[::2] + segments[1::2][::-1])
+        offsets = torch.arange(COMPRESS_RATIO, dtype=blocks.dtype)
+        tokens = (logical[..., None] * COMPRESS_RATIO + offsets).flatten(1)
+        out.fill_(-1)
+        out[:, : tokens.shape[1]] = tokens
+
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        # The interpreter runs the real expansion kernel on these CPU tensors.
+        _interpret_bool_comparisons(monkeypatch)
+    else:
+        # Without it the CPU tensors cannot reach the GPU kernel.
+        monkeypatch.setattr(qsa, "_expand_qsa_indices_kernel", {(rows, 1): expand})
     positions = torch.full((rows,), 4 * k - 1, dtype=torch.int64)
     lengths = torch.full((1,), 4 * columns, dtype=torch.int32)
     req = torch.zeros(rows, dtype=torch.int32)

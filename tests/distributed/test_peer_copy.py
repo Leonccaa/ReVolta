@@ -60,9 +60,12 @@ def _collectives_worker(comm: PeerCopyCommunicator) -> None:
         # capacity (64, 33) takes several rounds.
         for shape in ((7,), (3, 5), (64, 33)):
             inputs = [_payload(rank, shape, dtype) for rank in range(world)]
-            expected = inputs[0].clone()
-            for other in inputs[1:]:
-                expected += other
+            if comm.pairwise_min_bytes is not None and world == 4:
+                expected = (inputs[0] + inputs[1]) + (inputs[2] + inputs[3])
+            else:
+                expected = inputs[0].clone()
+                for other in inputs[1:]:
+                    expected += other
             got = comm.all_reduce(inputs[comm.rank].clone())
             assert got.shape == expected.shape
             assert torch.equal(got, expected)
@@ -105,15 +108,18 @@ def _collectives_worker(comm: PeerCopyCommunicator) -> None:
 
 
 @pytest.mark.parametrize("world_size", [2, 4])
-@pytest.mark.parametrize("one_step_bytes", [0, 1 << 30])
+@pytest.mark.parametrize(
+    ("one_step_bytes", "pairwise_min_bytes"), [(0, None), (1 << 30, None), (0, 0)]
+)
 @pytest.mark.parametrize("capacity_bytes", [256, 1 << 20])
 def test_collectives_match_direct_computation(
-    world_size, one_step_bytes, capacity_bytes
+    world_size, one_step_bytes, pairwise_min_bytes, capacity_bytes
 ):
     _run(
         _collectives_worker,
         world_size,
         one_step_bytes=one_step_bytes,
+        pairwise_min_bytes=pairwise_min_bytes,
         capacity_bytes=capacity_bytes,
     )
 

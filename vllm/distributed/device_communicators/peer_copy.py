@@ -115,6 +115,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         capacity_bytes: int,
         timeout_s: float = 60.0,
         one_step_bytes: int = 64 << 10,
+        pairwise_min_bytes: int | None = None,
     ) -> None:
         super().__init__(cpu_group, device, device_group, unique_name)
         world = self.world_size
@@ -122,6 +123,11 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         self.capacity = -(-capacity_bytes // 64) * 64
         self.timeout_s = timeout_s
         self.one_step_bytes = one_step_bytes
+        # From this size on, with a power-of-two group, the all-reduce pairs
+        # ranks up instead: more rounds, but in each every rank talks to one
+        # peer only. On PCIe that moves data much faster than every rank
+        # reading from all others at once.
+        self.pairwise_min_bytes = pairwise_min_bytes
         self._round = 0
         self._pending: list[torch.cuda.Event] = []
         self._device_pointers: list[int] = []
@@ -348,6 +354,9 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         if n * itemsize <= self.one_step_bytes:
             reduce_range(0, n, self._exchange(flat))
             return
+        if self._pairwise(n * itemsize):
+            self._reduce_pairwise(flat, out)
+            return
         # Each rank reduces one share of the elements, then the shares are
         # gathered: the same traffic as a ring all-reduce.
         bounds = [n * rank // world for rank in range(world + 1)]
@@ -361,11 +370,79 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                     self._slot(rank, offset, share.stop - share.start, out.dtype)
                 )
 
+    @property
+    def _native_pairwise_min_bytes(self) -> int:
+        return -1 if self.pairwise_min_bytes is None else self.pairwise_min_bytes
+
+    def _pairwise(self, nbytes: int) -> bool:
+        world = self.world_size
+        return (
+            self.pairwise_min_bytes is not None
+            and nbytes >= self.pairwise_min_bytes
+            and world & (world - 1) == 0
+        )
+
+    def _reduce_pairwise(self, flat: torch.Tensor, out: torch.Tensor) -> None:
+        """Recursive halving, then doubling: in round ``d`` rank ``r`` trades
+        half of its range with rank ``r ^ d``. Partial sums always put the
+        lower ranks first, so every rank ends with ((x0 + x1) + (x2 + x3)).
+        """
+        lo, hi = 0, flat.numel()
+        source = flat
+        parents = []
+        distance = 1
+        while distance < self.world_size:
+            parents.append((lo, hi))
+            mid = lo + (hi - lo) // 2
+            upper = bool(self.rank & distance)
+            keep, send = ((mid, hi), (lo, mid)) if upper else ((lo, mid), (mid, hi))
+            offset = self._exchange(source[send[0] : send[1]])
+            theirs = self._slot(
+                self.rank ^ distance, offset, keep[1] - keep[0], flat.dtype
+            )
+            mine = source[keep[0] : keep[1]]
+            self._sum(
+                out[keep[0] : keep[1]], [theirs, mine] if upper else [mine, theirs]
+            )
+            source = out
+            lo, hi = keep
+            distance <<= 1
+        while parents:
+            distance >>= 1
+            offset = self._exchange(out[lo:hi])
+            parent_lo, parent_hi = parents.pop()
+            mid = parent_lo + (parent_hi - parent_lo) // 2
+            other = (parent_lo, mid) if self.rank & distance else (mid, parent_hi)
+            out[other[0] : other[1]].copy_(
+                self._slot(self.rank ^ distance, offset, other[1] - other[0], out.dtype)
+            )
+            lo, hi = parent_lo, parent_hi
+
+    def _gather_pairwise(self, flat: torch.Tensor, out: torch.Tensor) -> None:
+        """Recursive doubling: in round ``d`` rank ``r`` trades the ``d`` rows
+        it has with rank ``r ^ d``."""
+        world = self.world_size
+        out[self.rank].copy_(flat)
+        # A round carries up to world / 2 rows of a piece.
+        for lo, hi in self._pieces(flat.numel(), flat.element_size() * world // 2):
+            distance = 1
+            while distance < world:
+                mine = self.rank & ~(distance - 1)
+                theirs = mine ^ distance
+                offset = self._exchange(out[mine : mine + distance, lo:hi])
+                out[theirs : theirs + distance, lo:hi].copy_(
+                    self._slot(
+                        self.rank ^ distance, offset, distance * (hi - lo), out.dtype
+                    ).view(distance, hi - lo)
+                )
+                distance <<= 1
+
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
         if self.native:
             return self._call_native(
                 torch.ops._C.peer_copy_all_reduce,
                 self.one_step_bytes,
+                self._native_pairwise_min_bytes,
                 self._staging,
                 input_,
             )
@@ -381,7 +458,11 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             dim += input_.dim()
         if self.native:
             return self._call_native(
-                torch.ops._C.peer_copy_all_gather, self._staging, input_, dim
+                torch.ops._C.peer_copy_all_gather,
+                self._native_pairwise_min_bytes,
+                self._staging,
+                input_,
+                dim,
             )
         size = input_.size()
         world = self.world_size
@@ -389,14 +470,17 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         out = torch.empty(
             (world, flat.numel()), dtype=input_.dtype, device=input_.device
         )
-        for lo, hi in self._pieces(flat.numel(), flat.element_size()):
-            offset = self._exchange(flat[lo:hi])
-            for rank in range(world):
-                out[rank, lo:hi].copy_(
-                    flat[lo:hi]
-                    if rank == self.rank
-                    else self._slot(rank, offset, hi - lo, flat.dtype)
-                )
+        if self._pairwise(out.numel() * out.element_size()):
+            self._gather_pairwise(flat, out)
+        else:
+            for lo, hi in self._pieces(flat.numel(), flat.element_size()):
+                offset = self._exchange(flat[lo:hi])
+                for rank in range(world):
+                    out[rank, lo:hi].copy_(
+                        flat[lo:hi]
+                        if rank == self.rank
+                        else self._slot(rank, offset, hi - lo, flat.dtype)
+                    )
         self._mark(out)
         out = out.reshape((world,) + size).movedim(0, dim)
         return out.reshape(size[:dim] + (world * size[dim],) + size[dim + 1 :])

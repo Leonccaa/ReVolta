@@ -1803,7 +1803,9 @@ class Worker(WorkerBase):
         if weight_transfer_engine := getattr(self, "weight_transfer_engine", None):
             weight_transfer_engine.shutdown()
 
-        # The lane finishes its queued jobs first: they wait on PLE results.
+        # Before the PLE offload worker below closes: the lane stops its jobs
+        # (it aborts its collectives and drains its queue), and a lane job can
+        # be waiting on PLE results.
         if self._prefill_lane is not None:
             self._prefill_lane.shutdown()
             self._prefill_lane = None

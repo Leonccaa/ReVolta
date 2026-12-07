@@ -49,6 +49,7 @@ class LaneRuntime:
         self._finished: set[int] = set()
         self._failed: set[int] = set()
         self._stopping = False
+        self._serving = False
         self._thread = threading.Thread(target=self._loop, name=name, daemon=True)
         self._thread.start()
 
@@ -56,8 +57,12 @@ class LaneRuntime:
         """Run ``fn(*args)`` on the lane thread and return its result.
 
         For setup and warm-up: the caller blocks, so nothing else runs
-        meanwhile. Exceptions are re-raised in the caller.
+        meanwhile. Exceptions are re-raised in the caller. Not once the main
+        path serves (``serve``): it must never wait for the lane thread to
+        progress, since the lane's collectives wait for other ranks' lanes,
+        and a main path held back by that can deadlock the GPUs.
         """
+        assert not self._serving, "LaneRuntime.call blocks the main path"
         fut: Future[Any] = Future()
         self._queue.put(("call", fut, fn, args))
         return fut.result()
@@ -71,6 +76,10 @@ class LaneRuntime:
         with self._cond:
             self._num_pending += 1
         self._queue.put(("job", job_id, run, ready))
+
+    def serve(self) -> None:
+        """Mark the start of serving: ``call`` is refused from now on."""
+        self._serving = True
 
     def take_report(self, wait_s: float = 0.0) -> LaneReport:
         """Jobs completed since the last call.

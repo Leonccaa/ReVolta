@@ -199,6 +199,17 @@ def test_jobs_stopped_by_shutdown_are_not_errors(caplog_vllm):
     assert "job 3 failed" in caplog_vllm.text
 
 
+def test_call_is_refused_once_serving():
+    # The main path must never wait for the lane thread's progress while it
+    # serves: the lane's collectives wait for other ranks' lanes.
+    rt = _runtime()
+    assert rt.call(lambda: 7) == 7
+    rt.serve()
+    with pytest.raises(AssertionError, match="blocks the main path"):
+        rt.call(lambda: 7)
+    rt.shutdown()
+
+
 def test_failed_job_is_reported_and_the_queue_goes_on():
     rt = _runtime()
     seen = []
@@ -440,7 +451,9 @@ def test_lane_reserve_covers_only_what_profiling_did_not(
     lane.comm_timing = False
     lane._post_kv_placeholder = torch.empty(1)
     lane.scope = SimpleNamespace(reserved_bytes=lambda: 0)
-    lane.runtime = SimpleNamespace(call=lambda fn: (kept * MiB, peak * MiB))
+    lane.runtime = SimpleNamespace(
+        call=lambda fn: (kept * MiB, peak * MiB), serve=lambda: None
+    )
     shut = []
     lane.shutdown = lambda: shut.append(True)
     assert lane.finish_setup() is ready
@@ -492,7 +505,7 @@ def test_restricted_tiers_warm_up_every_planned_chunk_size(monkeypatch, full_sms
         init_kv_cache_from_main=lambda n: None,
         warmup=warmup,
     )
-    lane.runtime = SimpleNamespace(call=lambda fn: fn())
+    lane.runtime = SimpleNamespace(call=lambda fn: fn(), serve=lambda: None)
     assert lane.finish_setup()
     sizes = [1072 * k for k in range(1, 8)]
     # The full tier is in a green context only when it leaves SMs over.
@@ -536,7 +549,9 @@ def test_lane_precheck_counts_peak_and_main_headroom(
     lane.comm_timing = False
     lane._post_kv_placeholder = torch.empty(1)
     lane.scope = SimpleNamespace(reserved_bytes=lambda: 0)
-    lane.runtime = SimpleNamespace(call=lambda fn: (100 * MiB, 800 * MiB))
+    lane.runtime = SimpleNamespace(
+        call=lambda fn: (100 * MiB, 800 * MiB), serve=lambda: None
+    )
     shut = []
     lane.shutdown = lambda: shut.append(True)
     assert lane.finish_setup() is ready

@@ -782,6 +782,7 @@ class PrefillLane:
             self.post_kv_reserve,
             format_gib(self.scope.reserved_bytes()),
         )
+        self.runtime.serve()
         return True
 
     def submit(self, jobs: Iterable[LaneJob]) -> None:

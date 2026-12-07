@@ -167,7 +167,7 @@ def test_target_restores_global_outputs(monkeypatch, draft, vision):
             return hidden_states, None, None
 
     block = Block()
-    block.mlp_hyper_connection = SimpleNamespace(combine=lambda h, *_: h)
+    block.mlp_hyper_connection = SimpleNamespace(combine=lambda h, *_, **kw: h)
     backbone.layers = nn.ModuleList([block])
     backbone.embed_input_ids = lambda _: x
     backbone.hyper_connection_mixer = SimpleNamespace(
@@ -214,14 +214,18 @@ def test_decoder_reduces_only_partial_outputs(monkeypatch, attention, partial_mo
     layer.aux_hidden_state_tap = False
     layer.layer_type = attention
     layer._sm70_hc_ll = layer._sm70_hc_ll_attn_partial = True
-    layer.attn_hyper_connection = SimpleNamespace(mix=lambda h, **kw: (h, h, h))
+    layer.attn_hyper_connection = SimpleNamespace(
+        mix=lambda h, **kw: (h, h, h), _sm70_hc_prefill_gathers=False
+    )
 
     def combine(h, block, injection, *, hc_sp):
         assert hc_sp
         torch.testing.assert_close(block, sp.sp_shard(2 * x))
         return h, h, injection
 
-    layer.mlp_hyper_connection = SimpleNamespace(combine_and_mix=combine)
+    layer.mlp_hyper_connection = SimpleNamespace(
+        combine_and_mix=combine, _sm70_hc_prefill_gathers=False
+    )
 
     def gdn(hidden_states, output, *, defer_tp_reduce):
         assert defer_tp_reduce and torch.equal(hidden_states, x)

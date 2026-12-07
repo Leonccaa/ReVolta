@@ -419,7 +419,7 @@ def test_shared_capture_context_reaches_target_and_draft(
     monkeypatch.setattr(cg, "graph_capture", lambda **kwargs: nullcontext())
     monkeypatch.setattr(cg, "is_global_first_rank", lambda: False)
     monkeypatch.setattr(torch.cuda, "CUDAGraph", object)
-    monkeypatch.setattr(torch.cuda, "graph", lambda *args: nullcontext())
+    monkeypatch.setattr(torch.cuda, "graph", lambda *args, **kwargs: nullcontext())
     monkeypatch.setattr(
         cg,
         "get_offloader",
@@ -430,6 +430,7 @@ def test_shared_capture_context_reaches_target_and_draft(
     manager = object.__new__(cg.CudaGraphManager)
     manager.device = torch.device("cpu")
     manager.pool = None
+    manager.capture_context = SimpleNamespace(stream=None)
     manager.graphs = {}
     manager._capture_descs = {
         mode: [
@@ -498,6 +499,9 @@ def test_v2_capture_compilation_time_includes_specialized_models(monkeypatch, hc
     target.vllm_config = config
     target.scheduler_config = config.scheduler_config
     target.model = torch.nn.Identity()
+    # Not the HC prefill shape, so preparing the HC SP model skips the TP peer
+    # setup and only builds the compiled view this test times.
+    target.config = SimpleNamespace(hidden_size=64, hc_count=0)
     target._sm70_decode_graph_model = None
     draft = draft_module.Qwen4ExpMTP.__new__(draft_module.Qwen4ExpMTP)
     torch.nn.Module.__init__(draft)
@@ -510,6 +514,7 @@ def test_v2_capture_compilation_time_includes_specialized_models(monkeypatch, hc
     )
     torch.nn.Module.__init__(wrapped)
     wrapped.language_model = target
+    wrapped.encoder_only = False
 
     starts = []
     entries = []

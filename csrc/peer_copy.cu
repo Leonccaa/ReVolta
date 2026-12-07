@@ -191,6 +191,24 @@ struct CallTimer {
   }
 };
 
+// The peers' parts copied into this device's memory, one after another on
+// the current stream. Over PCIe the copy engines move peer memory about
+// 1.6x faster than kernels reading it, and copies issued one at a time
+// beat concurrent ones.
+std::vector<torch::Tensor> pulled(const Group& g,
+                                  std::vector<torch::Tensor> parts) {
+  if (!g.cuda()) return parts;
+  const torch::Tensor& like = parts[g.rank];
+  torch::Tensor scratch =
+      at::empty({g.world() - 1, like.numel()}, like.options());
+  int64_t row = 0;
+  for (int64_t rank = 0; rank < g.world(); ++rank) {
+    if (rank == g.rank) continue;
+    parts[rank] = scratch.select(0, row++).copy_(parts[rank].reshape({-1}));
+  }
+  return parts;
+}
+
 void sum(torch::Tensor out, const std::vector<torch::Tensor>& parts) {
   // Rank order on every rank keeps the result bitwise identical.
   at::add_out(out, parts[0], parts[1]);
@@ -208,7 +226,7 @@ void reduce(const Group& g, const torch::Tensor& flat, torch::Tensor out) {
                                      : slot(g, rank, offset + lo * itemsize,
                                             hi - lo, flat));
     }
-    sum(out.narrow(0, lo, hi - lo), parts);
+    sum(out.narrow(0, lo, hi - lo), pulled(g, std::move(parts)));
   };
   if (n * itemsize <= g.one_step_bytes) {
     reduce_range(0, n, exchange(g, flat));
@@ -342,7 +360,7 @@ torch::Tensor reduce_scatter(int64_t header, int64_t rank, double timeout_s,
   exchange_parts(
       g, parts,
       [&](int64_t lo, int64_t hi, const std::vector<torch::Tensor>& rows) {
-        sum(out.narrow(0, lo, hi - lo), rows);
+        sum(out.narrow(0, lo, hi - lo), pulled(g, rows));
       });
   mark(g);
   std::vector<int64_t> shape = moved.sizes().vec();

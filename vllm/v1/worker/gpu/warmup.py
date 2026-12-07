@@ -157,21 +157,21 @@ def _greedy_verify_warmup_enabled(model_runner: GPUModelRunner) -> bool:
 
 
 def _mtp_compact_top64_warmup_enabled(model_runner: GPUModelRunner) -> bool:
-    """Whether the device_top64 compact MTP target sampler can run.
+    """Whether the compact MTP target sampler can run.
 
     The route needs a draft-carrying decode whose single request samples with
-    temperature 1.0, top_p 0.95 and the target top_k, and with no penalty,
-    bias, bad words or logprobs; neither the all-features sampler warmup nor
-    plain greedy satisfies it, so one profile of its own parameters compiles
-    its Top64 sort and greedy-draft rejection kernels before serving.
+    a positive temperature and the target top_k, and with no penalty, bias,
+    bad words or logprobs; neither the all-features sampler warmup nor plain
+    greedy satisfies it, so one profile of its own parameters compiles its
+    Top64 sort and greedy-draft rejection kernels before serving.
     """
     if model_runner.num_speculative_steps <= 0 or model_runner.is_pooling_model:
         return False
     vllm_config = getattr(model_runner, "vllm_config", None)
     spec_config = getattr(vllm_config, "speculative_config", None)
     kernel_config = getattr(vllm_config, "kernel_config", None)
-    return getattr(spec_config, "method", None) == "mtp" and (
-        getattr(kernel_config, "sm70_sparse_target_sampling", False) == "device_top64"
+    return getattr(spec_config, "method", None) == "mtp" and bool(
+        getattr(kernel_config, "sm70_sparse_target_sampling", False)
     )
 
 
@@ -345,7 +345,7 @@ def warmup_kernels(
     if _greedy_verify_warmup_enabled(model_runner):
         greedy_profile_idx = len(profiles)
         profiles.append((default_prompt_len, 1))
-    # Same reason for the device_top64 compact target sampler: its entry is
+    # Same reason for the compact MTP target sampler: its entry is
     # gated on an exact set of sampling parameters, so one single-request
     # profile carries them and compiles the kernels with the serving widths.
     compact_profile_idx = -1
@@ -401,9 +401,8 @@ def warmup_kernels(
     # Plain greedy parameters: the SM70 greedy verification fast path treats
     # any sampler feature (temperature, logprobs, penalties, bias) as a miss.
     greedy_sampling_params = SamplingParams(temperature=0.0)
-    # Compact-route parameters: temperature and top_p are compared for
-    # equality against 1.0 / 0.95, top_k against the verifier's target top-k,
-    # and every other sampler feature counts as a miss.
+    # Compact-route parameters: a positive temperature and the verifier's
+    # target top-k; every other sampler feature counts as a miss.
     compact_sampling_params: SamplingParams | None = None
     if compact_profile_idx >= 0:
         from vllm.v1.worker.gpu.spec_decode.dflash2.sparse_rejection import (
@@ -413,6 +412,14 @@ def warmup_kernels(
         compact_sampling_params = SamplingParams(
             temperature=1.0, top_p=0.95, top_k=_TARGET_TOP_K, min_p=0.0
         )
+        # Warmup requests do not reason, so the route's reasoning EOS window
+        # mask would otherwise compile on the first reasoning batch.
+        reasoning_eos = getattr(
+            getattr(model_runner, "sampler", None), "reasoning_eos", None
+        )
+        rejection = getattr(model_runner, "rejection_sampler", None)
+        if reasoning_eos is not None and rejection is not None:
+            reasoning_eos.warmup_window(rejection.compact_window)
 
     # Disable KV connector for all warmup runs. Kernel-advertised profiles run
     # with one request so adding an operator does not silently multiply startup

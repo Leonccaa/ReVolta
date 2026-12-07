@@ -5,6 +5,7 @@
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -878,14 +879,15 @@ def _mtp_runner(sm70_sparse_target_sampling: bool | str, method: str = "mtp") ->
     )
 
 
+@pytest.mark.parametrize("sampling", ["device_top64", True])
 def test_warmup_compact_profile_passes_the_device_top64_gate(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, sampling: bool | str
 ) -> None:
-    """With device_top64 on, warmup runs one extra single-request prefill plus
-    draft-carrying decode with the parameters the compact target route gates on,
-    so its Top64 sort and greedy-draft rejection kernels compile at startup
-    instead of on the first qualifying request."""
-    runner = _mtp_runner("device_top64")
+    """With compact sampling on (both values select it), warmup runs one extra
+    single-request prefill plus draft-carrying decode with the parameters the
+    compact target route gates on, so its Top64 sort and greedy-draft rejection
+    kernels compile at startup instead of on the first qualifying request."""
+    runner = _mtp_runner(sampling)
     executions: list[Any] = []
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
 
@@ -899,7 +901,7 @@ def test_warmup_compact_profile_passes_the_device_top64_gate(
 
     params = prefill.scheduled_new_reqs[0].sampling_params
     assert params is not None
-    # try_mtp_compact_target_rejection compares these two for equality.
+    # The compact kernel samples at temperature 1; any top_p is accepted.
     assert params.temperature == 1.0
     assert params.top_p == 0.95
     # _supports_sparse_sampling_contract requires the verifier target top-k.
@@ -927,13 +929,27 @@ def test_warmup_compact_profile_passes_the_device_top64_gate(
     assert executions[0].scheduled_new_reqs[0].sampling_params.logprobs == 5
 
 
+def test_warmup_compiles_the_reasoning_window_mask(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Warmup requests do not reason, so the compact route's reasoning EOS
+    window mask is compiled directly with the configured window."""
+    runner = _mtp_runner("device_top64")
+    reasoning_eos = SimpleNamespace(warmup_window=Mock())
+    runner.sampler = SimpleNamespace(reasoning_eos=reasoning_eos)
+    runner.rejection_sampler = SimpleNamespace(compact_window=48)
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+
+    warmup_kernels(runner, lambda _: None, lambda _: None)
+
+    reasoning_eos.warmup_window.assert_called_once_with(48)
+
+
 @pytest.mark.parametrize(
     ("sampling", "method"),
     [
-        # Switch off, and the guarded PCIe value that truncates the shortlist
-        # to the target top-k, i.e. a different kernel width.
+        # Switch off.
         (False, "mtp"),
-        (True, "mtp"),
         # No compact route without MTP.
         ("device_top64", "dflash"),
     ],

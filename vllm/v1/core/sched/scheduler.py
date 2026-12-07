@@ -1397,6 +1397,9 @@ class Scheduler(SchedulerInterface):
 
                     # Get externally-cached tokens if using a KVConnector.
                     if self.connector is not None:
+                        # An SSD reservation in the external lookup may reclaim
+                        # retired cached bindings; keep the local hits bound.
+                        self.kv_cache_manager.keep_hit_pages(new_computed_blocks)
                         ext_tokens, load_kv_async = (
                             self.connector.get_num_new_matched_tokens(
                                 request, num_new_local_computed_tokens

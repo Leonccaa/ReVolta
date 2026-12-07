@@ -61,7 +61,7 @@ from vllm.v1.lane.scope import RunnerScope, lane_reserve, lane_support, scoped_s
 from vllm.v1.worker.gpu.attn_utils import init_attn_backend
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import ModelCudaGraphManager
-from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+from vllm.v1.worker.gpu.model_runner import HC_SP_MIN_TOKENS, GPUModelRunner
 from vllm.v1.worker.gpu.model_states import init_model_state
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
 from vllm.v1.worker.gpu.spec_decode.eagle.cudagraph import (
@@ -245,13 +245,26 @@ class PrefillLaneRunner(GPUModelRunner):
         # must follow it (the base class caches the first one).
         return torch.cuda.current_stream(self.device)
 
+    @property
+    def hc_sp_min_tokens(self) -> int | None:
+        # The lane captures no CUDA graphs: the same threshold before and
+        # after its KV cache, whatever the main path captures.
+        return HC_SP_MIN_TOKENS if self._hc_sp_enabled else None
+
     def load_model(self, *args, **kwargs) -> None:
         """Adopt the main runner's model as is (nothing is loaded or prepared)."""
         main = self.main
         self.model = main.model
         self.model_memory_usage = 0
-        # The main runner's compiled hc-sp graph is fixed to its peer mode.
+        # The main runner's compiled HC sequence-parallel graph may bake in
+        # its HC prefill peer path; the lane gets a view of its own, compiled
+        # by its warm-up on the lane thread (generic collectives, routed to
+        # the lane's communicator), where the model provides one.
         self._hc_sp_enabled = False
+        prepare_lane_sp = getattr(self.model, "prepare_hc_sp_lane_model", None)
+        if main._hc_sp_enabled and prepare_lane_sp is not None:
+            prepare_lane_sp()
+            self._hc_sp_enabled = True
         if self.speculator is not None:
             spec, main_spec = self.speculator, main.speculator
             assert isinstance(spec, (EagleSpeculator, DFlashSpeculator))
@@ -357,13 +370,39 @@ class PrefillLaneRunner(GPUModelRunner):
         splits the tokens over many requests and runs draft decode steps the
         lane never runs. ``profile`` skips attention, as the main runner's
         profile run does before the KV cache exists.
+
+        With HC sequence parallelism, chunks of ``hc_sp_min_tokens`` and more
+        run the sequence-parallel view and shorter ones the plain model. The
+        view only shards the norms and HC mixing, so the attention a full
+        forward adds after the KV cache brings the lane's peak back to the
+        plain model's. The plain model therefore runs the same chunk too and
+        the larger peak is returned: the lane's memory is then sized as
+        without sequence parallelism. That run also warms up the plain model
+        for the shorter chunks.
         """
+        peak = self._warmup_chunk(num_tokens, profile)
+        sp_min = self.hc_sp_min_tokens
+        if sp_min is not None and num_tokens >= sp_min:
+            self._hc_sp_enabled = False
+            try:
+                peak = max(peak, self._warmup_chunk(num_tokens, profile))
+            finally:
+                self._hc_sp_enabled = True
+        return peak
+
+    def _warmup_chunk(self, num_tokens: int, profile: bool) -> int:
         torch.accelerator.reset_peak_memory_stats(self.device)
         out = SchedulerOutput.make_empty()
         out.total_num_scheduled_tokens = num_tokens
         out.num_scheduled_tokens = {"_lane_warmup": num_tokens}
+        # A dummy batch is no prefill: without profile_hc_sp, it would never
+        # select the sequence-parallel view.
         self.execute_model(
-            out, dummy_run=True, skip_attn_for_dummy_run=profile, is_profile=profile
+            out,
+            dummy_run=True,
+            skip_attn_for_dummy_run=profile,
+            is_profile=profile,
+            profile_hc_sp=True,
         )
         state = self.execute_model_state
         self.execute_model_state = None

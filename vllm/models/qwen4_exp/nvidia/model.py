@@ -1329,10 +1329,7 @@ class _Qwen4ExpDecodeGraphModel(nn.Module):
         )
 
 
-@support_torch_compile(
-    dynamic_arg_dims=_QWEN4EXP_DYNAMIC_ARG_DIMS, compile_prefix="qwen4exp_hc_sp"
-)
-class _Qwen4ExpHcSpModel(nn.Module):
+class _Qwen4ExpHcSpView(nn.Module):
     """Shared-weight prefill view with sequence-parallel HC and PLE."""
 
     def __init__(
@@ -1346,7 +1343,7 @@ class _Qwen4ExpHcSpModel(nn.Module):
         # duplicate every checkpoint key and runtime-state traversal.
         object.__setattr__(self, "_target_model", target_model)
 
-    def forward(
+    def _view_forward(
         self,
         input_ids: torch.Tensor | None,
         positions: torch.Tensor,
@@ -1367,6 +1364,77 @@ class _Qwen4ExpHcSpModel(nn.Module):
             deepstack_input_embeds,
             ple_offload_io,
             hc_sp=True,
+        )
+
+
+# Each compiled view defines its own forward: the compile wrapper runs a view
+# by swapping in its compiled code as its class's forward.__code__, and the
+# main path and the prefill lane run their views at the same time. A shared
+# forward would let one thread run the other's graph (and the AOT cache key,
+# made from the forward's qualified name, would be shared too).
+
+
+@support_torch_compile(
+    dynamic_arg_dims=_QWEN4EXP_DYNAMIC_ARG_DIMS, compile_prefix="qwen4exp_hc_sp"
+)
+class _Qwen4ExpHcSpModel(_Qwen4ExpHcSpView):
+    """The main path's compiled sequence-parallel view. Traced with the main
+    TP group, so it may bake in the HC prefill peer path."""
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        query_start_loc: torch.Tensor | None = None,
+        ngram_context: torch.Tensor | None = None,
+        deepstack_input_embeds: IntermediateTensors | None = None,
+        ple_offload_io: tuple | None = None,
+    ) -> torch.Tensor | IntermediateTensors:
+        return self._view_forward(
+            input_ids,
+            positions,
+            intermediate_tensors,
+            inputs_embeds,
+            query_start_loc,
+            ngram_context,
+            deepstack_input_embeds,
+            ple_offload_io,
+        )
+
+
+@support_torch_compile(
+    dynamic_arg_dims=_QWEN4EXP_DYNAMIC_ARG_DIMS,
+    compile_prefix="qwen4exp_hc_sp_lane",
+)
+class _Qwen4ExpHcSpLaneModel(_Qwen4ExpHcSpView):
+    """The prefill lane's own compiled sequence-parallel view. The lane's
+    warm-up traces it on the lane thread, under the lane's TP group, which
+    has no HC prefill peer: its reduce-scatters and all-gathers are the
+    generic ones the lane routes to its own communicator. Its own cache
+    namespace keeps it from loading the main path's graph."""
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        query_start_loc: torch.Tensor | None = None,
+        ngram_context: torch.Tensor | None = None,
+        deepstack_input_embeds: IntermediateTensors | None = None,
+        ple_offload_io: tuple | None = None,
+    ) -> torch.Tensor | IntermediateTensors:
+        return self._view_forward(
+            input_ids,
+            positions,
+            intermediate_tensors,
+            inputs_embeds,
+            query_start_loc,
+            ngram_context,
+            deepstack_input_embeds,
+            ple_offload_io,
         )
 
 
@@ -1415,6 +1483,8 @@ class Qwen4ExpForCausalLM(
     )
     requires_raw_input_tokens = True
     _hc_sp_model: _Qwen4ExpHcSpModel
+    # Built by prepare_hc_sp_lane_model for the prefill lane.
+    _hc_sp_lane_model: _Qwen4ExpHcSpLaneModel
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -1488,6 +1558,22 @@ class Qwen4ExpForCausalLM(
                             module.prepare_sm70_hc_prefill_projection()
                     if self.vllm_config.kernel_config.sm70_skinny_pf_prefill:
                         self._prepare_hc_sp_shared_experts()
+        config = self._hc_sp_compile_config()
+        with set_current_vllm_config(config):
+            backbone = _Qwen4ExpHcSpModel(target_model=self.model, vllm_config=config)
+        object.__setattr__(self, "_hc_sp_model", backbone)
+
+    def prepare_hc_sp_lane_model(self) -> None:
+        """Build the prefill lane's sequence-parallel view after
+        prepare_hc_sp_model; the lane's warm-up compiles it."""
+        config = self._hc_sp_compile_config()
+        with set_current_vllm_config(config):
+            backbone = _Qwen4ExpHcSpLaneModel(
+                target_model=self.model, vllm_config=config
+            )
+        object.__setattr__(self, "_hc_sp_lane_model", backbone)
+
+    def _hc_sp_compile_config(self) -> VllmConfig:
         config = copy.copy(self.vllm_config)
         config.compilation_config = copy.copy(config.compilation_config)
         compilation = config.compilation_config
@@ -1502,9 +1588,7 @@ class Qwen4ExpForCausalLM(
         compilation.cache_dir = ""
         compilation.local_cache_dir = ""
         compilation.traced_files = set()
-        with set_current_vllm_config(config):
-            backbone = _Qwen4ExpHcSpModel(target_model=self.model, vllm_config=config)
-        object.__setattr__(self, "_hc_sp_model", backbone)
+        return config
 
     def _prepare_hc_sp_shared_experts(self) -> None:
         from vllm.model_executor.layers.fused_moe.experts.skinny_sm70_moe import (
@@ -1554,7 +1638,7 @@ class Qwen4ExpForCausalLM(
 
     def get_specialized_compilation_time(self) -> float:
         total = 0.0
-        for name in ("_hc_sp_model", "_sm70_decode_graph_model"):
+        for name in ("_hc_sp_model", "_hc_sp_lane_model", "_sm70_decode_graph_model"):
             model = getattr(self, name, None)
             if model is not None:
                 total += model.vllm_config.compilation_config.compilation_time
@@ -1578,9 +1662,13 @@ class Qwen4ExpForCausalLM(
     ) -> torch.Tensor | IntermediateTensors:
         # Forward kwargs unchanged so the runner's _maybe_add_ngram_kwargs
         # path (query_start_loc / ngram_context) reaches Qwen4ExpModel.
-        backbone: Qwen4ExpModel | _Qwen4ExpHcSpModel = self.model
+        backbone: Qwen4ExpModel | _Qwen4ExpHcSpView = self.model
         if hc_sp:
+            from vllm.v1.lane.scope import in_lane
+
             backbone = self._hc_sp_model
+            if in_lane():
+                backbone = self._hc_sp_lane_model
             owner = get_tp_hc_prefill_peer()
             if owner is not None:
                 with hc_prefill_peer_context(owner):
@@ -2074,6 +2162,9 @@ class Qwen4ExpForConditionalGeneration(
 
     def prepare_hc_sp_model(self) -> None:
         self.language_model.prepare_hc_sp_model()
+
+    def prepare_hc_sp_lane_model(self) -> None:
+        self.language_model.prepare_hc_sp_lane_model()
 
     def prepare_sm70_decode_graph_model(self) -> bool:
         """Forward decode compiler setup to the wrapped language model."""

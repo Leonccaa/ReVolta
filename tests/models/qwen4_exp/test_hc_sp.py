@@ -431,7 +431,80 @@ def test_compiled_backbone_signature_has_no_layout_argument():
     # so the compiled entry points must keep the pre-SP signature.
     import inspect
 
-    for cls in (model.Qwen4ExpModel, model._Qwen4ExpHcSpModel):
+    for cls in (
+        model.Qwen4ExpModel,
+        model._Qwen4ExpHcSpModel,
+        model._Qwen4ExpHcSpLaneModel,
+    ):
         params = inspect.signature(cls.forward).parameters
         assert "hc_sp" not in params
         assert all(p.kind is not p.KEYWORD_ONLY for p in params.values())
+
+
+@pytest.mark.parametrize("lane", [False, True])
+def test_prefill_lane_runs_its_own_sp_view(monkeypatch, lane):
+    # The main path's SP view may bake in the HC prefill peer path; inside the
+    # prefill lane the model runs the lane's view instead (traced there with
+    # generic collectives), and the plain model is untouched either way.
+    import vllm.v1.lane.scope as scope
+
+    monkeypatch.setattr(scope, "in_lane", lambda: lane)
+    monkeypatch.setattr(model, "get_tp_hc_prefill_peer", lambda: None)
+    lm = object.__new__(model.Qwen4ExpForCausalLM)
+    for name, tag in (
+        ("model", "plain"),
+        ("_hc_sp_model", "main sp"),
+        ("_hc_sp_lane_model", "lane sp"),
+    ):
+        object.__setattr__(lm, name, lambda *a, _tag=tag, **k: _tag)
+    positions = torch.zeros(1, dtype=torch.long)
+    assert lm.forward(None, positions, hc_sp=True) == ("lane sp" if lane else "main sp")
+    assert lm.forward(None, positions) == "plain"
+
+
+def test_prefill_lane_sees_no_hc_prefill_peer(monkeypatch):
+    # The lane's SP view is traced inside the lane scope: the HC peer the main
+    # TP communicator owns must not leak into it, so its trace keeps the
+    # generic collectives.
+    from vllm.distributed import parallel_state
+    from vllm.models.qwen4_exp.nvidia import sm70_hc_prefill_peer as peer
+
+    owner = object()
+    monkeypatch.setattr(
+        parallel_state,
+        "_TP",
+        SimpleNamespace(
+            unique_name="tp:0",
+            device_communicator=SimpleNamespace(sm70_hc_prefill_peer=owner),
+        ),
+    )
+    monkeypatch.setattr(parallel_state, "_PP", SimpleNamespace())
+    monkeypatch.setattr(
+        parallel_state,
+        "_TP_LANE",
+        SimpleNamespace(device_communicator=SimpleNamespace()),
+    )
+    assert peer.get_tp_hc_prefill_peer() is owner
+    with parallel_state.use_tp_lane():
+        assert peer.get_tp_hc_prefill_peer() is None
+        assert not peer.hc_prefill_peer_active()
+
+
+def test_main_and_lane_sp_views_swap_their_own_forward():
+    # The compile wrapper runs a view by swapping its compiled code into its
+    # class's forward. The main path and the lane run their views at the same
+    # time: running one must leave the other's forward alone, and their AOT
+    # cache keys (made from the forward) must differ.
+    from vllm.compilation.decorators import _model_hash_key
+
+    main_view, lane_view = model._Qwen4ExpHcSpModel, model._Qwen4ExpHcSpLaneModel
+    main_code, lane_code = main_view.forward.__code__, lane_view.forward.__code__
+    assert main_code is not lane_code
+    assert _model_hash_key(main_view.forward) != _model_hash_key(lane_view.forward)
+    view = object.__new__(lane_view)
+    compiled = (lambda: None).__code__
+    object.__setattr__(view, "_compiled_bytecode", compiled)
+    with view._dispatch_to_compiled_code():
+        assert lane_view.forward.__code__ is compiled
+        assert main_view.forward.__code__ is main_code
+    assert lane_view.forward.__code__ is lane_code

@@ -1209,3 +1209,111 @@ def test_small_chunk_limit_turns_the_lane_off():
     # Full-GPU chunks default to max_num_batched_tokens.
     assert prefill_lane_chunk_limits(cfg) == (2048, 8192)
     assert prefill_lane_chunk_tokens(cfg) == 8192
+
+
+@pytest.mark.parametrize(
+    "main_sp, has_hook, expected",
+    [(True, True, True), (False, True, False), (True, False, False)],
+)
+def test_lane_runner_takes_its_own_sp_view(monkeypatch, main_sp, has_hook, expected):
+    # The lane builds its own HC sequence-parallel view (compiled later by its
+    # warm-up on the lane thread) only where the main runner runs SP and the
+    # model offers a lane view.
+    from vllm.v1.lane import prefill
+
+    calls: list[str] = []
+    model = SimpleNamespace()
+    if has_hook:
+        model.prepare_hc_sp_lane_model = lambda: calls.append("lane view")
+    runner = object.__new__(PrefillLaneRunner)
+    runner.main = SimpleNamespace(
+        model=model, _hc_sp_enabled=main_sp, _ple_offload_connector=None
+    )
+    runner.speculator = None
+    runner.vllm_config = runner.encoder_cache = None
+    runner.device = torch.device("cpu")
+    monkeypatch.setattr(prefill, "init_model_state", lambda *a: SimpleNamespace())
+    runner.load_model()
+    assert runner._hc_sp_enabled is expected
+    assert calls == (["lane view"] if expected else [])
+
+
+@pytest.mark.parametrize(
+    "sp, tokens, chunks",
+    [
+        (True, 7504, [(7504, True), (7504, False)]),  # SP view, then plain
+        (True, 3216, [(3216, True)]),  # under 4096: the plain model only
+        (False, 7504, [(7504, False)]),
+    ],
+)
+def test_lane_warmup_covers_both_forward_paths(sp, tokens, chunks):
+    runner = object.__new__(PrefillLaneRunner)
+    runner._hc_sp_enabled = sp
+    seen: list[tuple[int, bool]] = []
+    # The SP view's profile peak is lower than the plain model's.
+    peaks = {(7504, True): 100, (3216, True): 50}
+    peaks[(7504, False)] = 300 if sp else 100
+
+    def chunk(num_tokens, profile):
+        seen.append((num_tokens, runner._hc_sp_enabled))
+        return peaks[(num_tokens, runner._hc_sp_enabled)]
+
+    runner._warmup_chunk = chunk
+    assert runner.warmup(tokens, True) == max(peaks[c] for c in chunks)
+    assert seen == chunks
+    assert runner._hc_sp_enabled is sp
+
+
+@pytest.mark.parametrize("profile", [True, False])
+def test_lane_warmup_chunks_select_sp_before_and_after_the_kv_cache(
+    monkeypatch, profile
+):
+    # A dummy batch is no prefill: both warm-up phases ask for the SP view
+    # explicitly, so the one after the KV cache (attention included, in every
+    # tier's context) runs it too, not the plain model twice.
+    import numpy as np
+
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu import model_runner
+
+    monkeypatch.setattr(torch.accelerator, "reset_peak_memory_stats", lambda d: None)
+
+    class Stop(Exception):
+        pass
+
+    runner = object.__new__(PrefillLaneRunner)
+    runner.device = torch.device("cpu")
+    seen: list[dict] = []
+
+    def execute_model(out, **kwargs):
+        seen.append(kwargs)
+        raise Stop
+
+    runner.execute_model = execute_model
+    with pytest.raises(Stop):
+        runner._warmup_chunk(7504, profile)
+    (kwargs,) = seen
+    assert kwargs["dummy_run"] and kwargs["is_profile"] is profile
+    batch = SimpleNamespace(
+        num_tokens=7504, num_draft_tokens=0, is_prefilling_np=np.zeros(1, bool)
+    )
+    assert model_runner._should_use_hc_sp(
+        batch,
+        CUDAGraphMode.NONE,
+        model_runner.HC_SP_MIN_TOKENS,
+        skip_compiled=False,
+        profile_hc_sp=kwargs["profile_hc_sp"] and kwargs["dummy_run"],
+    )
+
+
+@pytest.mark.parametrize("capture", [512, 8192])
+def test_lane_sp_threshold_ignores_the_main_paths_graphs(capture):
+    # The lane captures no CUDA graphs: one threshold before and after its
+    # KV cache, whatever the main path's capture sizes.
+    runner = object.__new__(PrefillLaneRunner)
+    runner.compilation_config = SimpleNamespace(max_cudagraph_capture_size=capture)
+    runner.cudagraph_manager = None
+    runner._hc_sp_enabled = True
+    assert runner.hc_sp_min_tokens == 4096
+    runner._hc_sp_enabled = False
+    assert runner.hc_sp_min_tokens is None

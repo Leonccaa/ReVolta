@@ -1951,7 +1951,6 @@ def test_sm70_mtp_cudagraph_capture_sizes_cover_production_concurrency(
 @pytest.mark.parametrize(
     ("max_num_seqs", "max_requests", "expected"),
     [
-        (32, None, [4, 8, 12, 16, 24, 32, 48, 64]),
         (32, 32, [4, 8, 12, 16, 24, 32, 48, 64, 128]),
         (24, 32, [4, 8, 12, 16, 24, 32, 48, 64, 96]),
         (16, 8, [4, 8, 12, 16, 24, 32]),

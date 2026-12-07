@@ -2069,6 +2069,56 @@ def test_engineargs_int8_qsa_reader_profile(
     assert ("enable_hc_sp" in values) is (mode == "nvlink")
 
 
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("max_requests", "max_num_seqs", "budget", "verifier", "draft"),
+    [
+        (None, 32, None, [5, 10, 15, 20, 25, 30, 35, 40, 60, 80], 16),
+        (8, 32, None, [5, 10, 15, 20, 25, 30, 35, 40], 8),
+        (32, 32, None, [5, 10, 15, 20, 25, 30, 35, 40, 60, 80, 160], 32),
+        # The largest graph stays within the token budget.
+        (512, 512, 2048, None, None),
+    ],
+)
+def test_split_mtp_graphs_follow_the_request_cap(
+    profile,
+    monkeypatch,
+    tmp_path,
+    sm70_serving_resolution,
+    max_requests,
+    max_num_seqs,
+    budget,
+    verifier,
+    draft,
+):
+    from vllm import revolta_profile
+    from vllm.v1.worker.gpu.cudagraph_utils import (
+        _split_sm70_mtp_manager_capture_sizes,
+    )
+
+    monkeypatch.setattr(
+        revolta_profile, "frontend_interconnect_mode", lambda **_: "pex_p2p"
+    )
+    flags = ["--max-num-seqs", str(max_num_seqs)]
+    if max_requests is not None:
+        kernel = {"sm70_mtp_graph_max_requests": max_requests}
+        flags += ["--kernel-config", json.dumps(kernel)]
+    if budget is not None:
+        flags += ["--max-num-batched-tokens", str(budget)]
+    args, context = hybrid_serving_args(
+        profile, monkeypatch, tmp_path, "mtp", flags, {}
+    )
+    monkeypatch.setenv("VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS", "1")
+    config = args.create_engine_config(usage_context=context)
+    compilation = config.compilation_config
+    if budget is not None:
+        assert compilation.max_cudagraph_capture_size <= budget
+        return
+    assert compilation.cudagraph_capture_sizes == verifier
+    assert compilation.max_cudagraph_capture_size == verifier[-1]
+    assert _split_sm70_mtp_manager_capture_sizes(config, 1)[-1] == draft
+
+
 @pytest.mark.parametrize(
     ("quantization", "enabled", "explicit", "backend", "expected"),
     [

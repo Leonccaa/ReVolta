@@ -369,17 +369,9 @@ def test_sm70_mtp_split_cudagraphs_cover_production_batches(monkeypatch):
     ]
 
 
-@pytest.mark.parametrize(
-    ("max_requests", "tail"),
-    [
-        # Unset: the split MTP graphs stop at 16 requests.
-        (None, []),
-        (24, [120]),
-        (32, [160]),
-    ],
-)
-def test_sm70_mtp_split_cudagraphs_follow_the_request_cap(
-    monkeypatch, max_requests, tail
+@pytest.mark.parametrize("max_requests", [None, 8, 32])
+def test_sm70_mtp_split_cudagraphs_leave_a_request_cap_to_vllm_config(
+    monkeypatch, max_requests
 ):
     args = _apply_sm70_defaults(
         monkeypatch,
@@ -395,17 +387,11 @@ def test_sm70_mtp_split_cudagraphs_follow_the_request_cap(
         ),
     )
 
-    assert args.compilation_config.cudagraph_capture_sizes == [
-        5,
-        10,
-        15,
-        20,
-        30,
-        40,
-        60,
-        80,
-        *tail,
-    ]
+    # With a cap, VllmConfig sizes the graphs once the split policy and the
+    # token budget are resolved.
+    assert args.compilation_config.cudagraph_capture_sizes == (
+        [5, 10, 15, 20, 30, 40, 60, 80] if max_requests is None else None
+    )
 
 
 def test_sm70_mtp_defaults_treat_zero_env_as_disabled(monkeypatch):

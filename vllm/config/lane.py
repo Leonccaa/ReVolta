@@ -27,6 +27,7 @@ _BUILTIN_DEFAULTS = {
     # NVLink, Qwen4 FP8 TP4), and the NCCL mode's main path did not slow
     # down with it.
     "gil_switch_interval_s": 1e-4,
+    "max_jobs": 1,
 }
 
 
@@ -95,8 +96,13 @@ class PrefillLaneConfig:
     CPU time between consecutive ones) and add the totals to each lane job's
     log line. Two clock reads per collective."""
 
-    max_jobs: int = Field(default=1, ge=1)
-    """Lane jobs in flight at the same time."""
+    max_jobs: int | None = Field(default=None, ge=1)
+    """Lane jobs in flight at the same time; the lane takes turns between
+    them one forward at a time, so a short prompt does not wait for a long one
+    to finish. With more than one, long prompts queue for the lane instead of
+    falling back to the main path while it is busy. Capped at max_num_seqs
+    (the lane runner's request slots). None takes the model profile's value,
+    else 1."""
 
     hang_timeout_s: float | None = Field(default=None, ge=0)
     """Debug check, on by default in release candidates: a lane chunk still

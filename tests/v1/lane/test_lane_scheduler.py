@@ -158,6 +158,29 @@ def test_admission_keeps_normal_path(case):
     assert request.status == RequestStatus.RUNNING
 
 
+def test_lane_jobs_are_capped_at_max_num_seqs():
+    """Turn-taking jobs each hold a lane runner slot until every rank has
+    reported, so max_jobs is capped at max_num_seqs; the next long prompt
+    takes the main path."""
+    config = PrefillLaneConfig(enabled=True)
+    config.resolve({})
+    assert config.max_jobs == 1
+    config = PrefillLaneConfig(enabled=True)
+    config.resolve({"max_jobs": 4})
+    assert config.max_jobs == 4
+
+    scheduler = _scheduler(lane_kwargs={"max_jobs": 8}, max_num_seqs=2)
+    assert scheduler.lane.max_jobs == 2
+    requests = [_long(f"L{i}") for i in range(3)]
+    for request in requests:
+        scheduler.add_request(request)
+
+    out = _step(scheduler)
+
+    assert [job.new_req.req_id for job in out.lane_jobs] == ["L0", "L1"]
+    assert requests[2].status != RequestStatus.WAITING_FOR_LANE
+
+
 def test_unsupported_hook_rejects():
     scheduler = _scheduler()
     scheduler.lane.unsupported_reason = "PLE offload is enabled"

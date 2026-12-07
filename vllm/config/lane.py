@@ -115,9 +115,10 @@ class PrefillLaneConfig:
     collectives. ``nccl`` uses NCCL communicators of the lane's own; their
     kernels wait for the other ranks on the GPU and can deadlock with the
     main path's (seen on NVLink and PCIe V100s), so it is for comparison
-    only. A lane collective that makes no progress for half of
-    ``hang_timeout_s`` (at most 60 s; 60 s with the hang check off) fails the
-    lane job on every rank, and the request returns to the main path. It
+    only. A lane collective that waits more than half of ``hang_timeout_s``
+    for its peers within one round (at most 60 s; 60 s with the hang check
+    off) fails the lane job on every rank, and the request returns to the
+    main path. It
     needs peer access between the TP GPUs and does not cover the PLE CPU
     offload worker (``VLLM_PLE_CPU_OFFLOAD=1`` or the PLE disk cascade); the
     lane then stays off. PLE tables read from pinned host memory are

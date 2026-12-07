@@ -206,3 +206,20 @@ def test_group_coordinator_uses_peer_copy_only():
     for process in processes:
         process.join(120)
     assert [process.exitcode for process in processes] == [0, 0]
+
+
+def test_refuses_graph_capture(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm.distributed.device_communicators import peer_copy
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    with pytest.raises(RuntimeError, match="splitting op"):
+        peer_copy._not_capturing()
+
+
+def test_collective_ops_are_registered() -> None:
+    from vllm.distributed.parallel_state import COLLECTIVE_OPS
+
+    for name in COLLECTIVE_OPS:
+        namespace, op = name.split("::")
+        assert hasattr(getattr(torch.ops, namespace), op), name

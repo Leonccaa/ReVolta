@@ -81,6 +81,16 @@ class PeerCopyError(RuntimeError):
     """The group timed out or was aborted and cannot be used any more."""
 
 
+def _not_capturing() -> None:
+    # Each step waits on the CPU for the peers; a captured graph would replay
+    # the copies without that wait.
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "peer-copy collectives cannot run inside a CUDA graph; make the op "
+            "that calls them a splitting op (parallel_state.COLLECTIVE_OPS)"
+        )
+
+
 class _CudaBytes:
     """Lets ``torch.as_tensor`` wrap raw CUDA memory without copying it."""
 
@@ -276,6 +286,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         On return every rank's payload of this round is readable in its
         staging buffer at that offset.
         """
+        _not_capturing()
         self._round = int(self._seq[self.rank]) + 1
         offset = (self._round % 2) * self.capacity
         slot = self._slot(self.rank, offset, payload.numel(), payload.dtype)
@@ -320,6 +331,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         return dict(zip(_NATIVE_STATS[:-1], mine.tolist()))
 
     def _call_native(self, op: Callable[..., Any], *args: Any) -> Any:
+        _not_capturing()
         try:
             return op(self._header, self.rank, self.timeout_s, self.capacity, *args)
         except RuntimeError as error:

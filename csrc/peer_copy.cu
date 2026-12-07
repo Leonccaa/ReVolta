@@ -21,7 +21,7 @@
 namespace {
 constexpr int64_t kEventsAt = 1024;
 constexpr int64_t kStatsAt = 1280;
-constexpr int64_t kStatsBytes = 48;
+constexpr int64_t kStatsBytes = 40;
 constexpr int64_t kSemaphoresAt = 2048;
 constexpr int64_t kSemaphoreBytes = 64;
 constexpr double kSpinSeconds = 1e-4;
@@ -42,7 +42,6 @@ struct Stats {
   int64_t rounds;
   int64_t local_ns;  // waiting for this device's own queued work
   int64_t peer_ns;   // waiting for the peers to arrive
-  int64_t unused;
 };
 static_assert(sizeof(Stats) == kStatsBytes);
 
@@ -115,6 +114,12 @@ bool arrived(const Group& g, int64_t round) {
   return true;
 }
 
+struct AddElapsed {
+  int64_t& total;
+  Clock::time_point start = Clock::now();
+  ~AddElapsed() { total += ns_since(start); }
+};
+
 // Announce this rank's round and sleep until every rank has.
 void confirm(const Group& g, int64_t round) {
   sem_t* mine = g.semaphore(g.rank);
@@ -146,9 +151,12 @@ void confirm(const Group& g, int64_t round) {
                   "round ",
                   round);
     }
+    // The last slice ends at the timeout.
+    const long slice = std::min<long>(
+        kWaitSliceNs, static_cast<long>((g.timeout_s - waited) * 1e9) + 1);
     timespec until;
     clock_gettime(CLOCK_REALTIME, &until);
-    until.tv_nsec += kWaitSliceNs;
+    until.tv_nsec += slice;
     if (until.tv_nsec >= 1000000000) {
       until.tv_nsec -= 1000000000;
       until.tv_sec += 1;
@@ -171,7 +179,7 @@ int64_t exchange(const Group& g, const torch::Tensor& payload) {
   const int64_t offset = (round % 2) * g.capacity;
   // The event is about to move to the current stream: the pulls of the
   // previous round, if queued on another one, have to finish first.
-  auto start = Clock::now();
+  const auto start = Clock::now();
   if (g.cuda() && *g.event() != nullptr &&
       *g.event_stream() !=
           at::cuda::getCurrentCUDAStream(g.staging[0].get_device()).stream()) {
@@ -183,9 +191,11 @@ int64_t exchange(const Group& g, const torch::Tensor& payload) {
   mark(g);
   wait_local(g);
   g.stats()->local_ns += ns_since(start);
-  start = Clock::now();
-  confirm(g, round);
-  g.stats()->peer_ns += ns_since(start);
+  {
+    // Counted also when the round times out or is aborted.
+    const AddElapsed peer{g.stats()->peer_ns};
+    confirm(g, round);
+  }
   g.stats()->rounds += 1;
   return offset;
 }

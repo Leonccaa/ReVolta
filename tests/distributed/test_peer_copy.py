@@ -4,6 +4,7 @@
 
 import multiprocessing
 import time
+from typing import Any
 
 import pytest
 import torch
@@ -60,7 +61,7 @@ def _collectives_worker(comm: PeerCopyCommunicator) -> None:
         # capacity (64, 33) takes several rounds.
         for shape in ((7,), (3, 5), (64, 33)):
             inputs = [_payload(rank, shape, dtype) for rank in range(world)]
-            if comm.pairwise_min_bytes is not None and world == 4:
+            if comm.pairwise_min_bytes >= 0 and world == 4:
                 expected = (inputs[0] + inputs[1]) + (inputs[2] + inputs[3])
             else:
                 expected = inputs[0].clone()
@@ -145,6 +146,7 @@ def test_timeout_aborts_every_rank():
 
 def _abort_worker(comm: PeerCopyCommunicator) -> None:
     if comm.rank == 1:
+        time.sleep(0.5)  # rank 0 is asleep in the round by then
         comm.abort()
         return
     # Rank 1 aborts instead of joining; the long timeout must not be reached.
@@ -209,12 +211,20 @@ def test_group_coordinator_uses_peer_copy_only():
 
 
 def test_refuses_graph_capture(monkeypatch: pytest.MonkeyPatch) -> None:
-    from vllm.distributed.device_communicators import peer_copy
-
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    with pytest.raises(RuntimeError, match="splitting op"):
-        peer_copy._not_capturing()
+    # The check comes first: no group is needed to reach it.
+    group: Any = None
+    x = torch.ones(4)
+    calls = [
+        lambda: PeerCopyCommunicator.all_reduce(group, x),
+        lambda: PeerCopyCommunicator.all_gather(group, x),
+        lambda: PeerCopyCommunicator.reduce_scatter(group, x),
+        lambda: PeerCopyCommunicator.all_to_all(group, x, x),
+    ]
+    for call in calls:
+        with pytest.raises(RuntimeError, match="splitting op"):
+            call()
 
 
 def test_collective_ops_are_registered() -> None:

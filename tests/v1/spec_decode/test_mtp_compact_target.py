@@ -253,6 +253,7 @@ def test_mtp_guarded_window_keeps_cross_window_ties_compact(device, window):
         (8, "reasoning", 4, 5),
         # Batch sizes and draft counts outside the earlier 1-8 / K3-K5 range.
         (1, "hit", 1, 1),
+        (9, "hit", 3, 3),
         (16, "reasoning", 2, 3),
         (3, "hit", 7, 7),
         (2, "reasoning_all", 3, 3),

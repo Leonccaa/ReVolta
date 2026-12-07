@@ -297,9 +297,10 @@ def warmup_kernels(
     pair compiles the greedy MTP verification kernel, which no
     sampler-warmup batch can reach.
 
-    With device_top64 compact MTP target sampling on, one more single-request
-    pair carries that route's exact parameters (T=1, top_p 0.95, target top_k)
-    so its Top64 sort and greedy-draft rejection kernels compile at startup.
+    With compact MTP target sampling on, one more single-request pair
+    carries parameters the route admits (T=0.9, top_p 0.95, target top_k) so
+    its window selection, window temperature and greedy-draft rejection
+    kernels compile at startup.
     """
     if model_runner.is_encoder_only:
         return

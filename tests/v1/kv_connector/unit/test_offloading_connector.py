@@ -352,7 +352,11 @@ def test_fs_tiering_offloading(tmp_path) -> None:
         "cpu_bytes_to_use": 1 << 30,
         "block_size": 48,
         "spec_name": "TieringOffloadingSpec",
-        "secondary_tiers": [{"type": "fs", "root_dir": str(tmp_path)}],
+        # The FS tier needs a page budget. Matching the CPU tier keeps this
+        # test's few blocks far from any FS eviction.
+        "secondary_tiers": [
+            {"type": "fs", "root_dir": str(tmp_path), "max_size_bytes": 1 << 30}
+        ],
     }
     kv_transfer_config = KVTransferConfig(
         kv_connector="OffloadingConnector",

@@ -173,9 +173,12 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
 
     @classmethod
     def hc_sp_default(cls, model_config: Any, mode: "InterconnectMode | None") -> bool:
-        """Also on PCIe (pex_p2p); not with NCCL collectives only (no_p2p),
-        which was not measured. Figures in docs/qwen4-35b-a3b.md (Speed)."""
-        return mode == "pex_p2p" or super().hc_sp_default(model_config, mode)
+        """Also on PCIe, with or without P2P (without P2P, which the frontend
+        cannot tell apart before the workers start, it was not measured).
+        Figures in docs/qwen4-35b-a3b.md (Speed)."""
+        return mode in ("pex_p2p", "no_p2p") or super().hc_sp_default(
+            model_config, mode
+        )
 
     @classmethod
     def mtp_defaults_to_async_scheduling(

@@ -376,7 +376,7 @@ def test_qwen4_35b_fp8_takes_the_nvlink_profile(
     [
         (lambda: _qwen4_35b("fp8"), "pex_p2p", True),
         (lambda: _qwen4_35b("fp8"), "nvlink", True),
-        (lambda: _qwen4_35b("fp8"), "no_p2p", False),
+        (lambda: _qwen4_35b("fp8"), "no_p2p", True),
         # The frontend did not see the placement.
         (lambda: _qwen4_35b("fp8"), None, False),
         # PCIe does not depend on the expert format.
@@ -396,24 +396,36 @@ def test_hc_sp_default_by_model_and_interconnect(
 
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize(
-    ("device_ids", "flags", "expected"),
+    ("mode", "device_ids", "flags", "expected"),
     [
-        ((0, 1, 2, 3), [], {"value": True, "source": "profile"}),
-        ((0, 1, 2, 3), ["--no-enable-hc-sp"], {"value": False, "source": "explicit"}),
-        # Without the placement, pex_p2p is the frontend's fallback.
-        ((), [], None),
+        ("pex_p2p", (0, 1, 2, 3), [], {"value": True, "source": "profile"}),
+        ("no_p2p", (0, 1, 2, 3), [], {"value": True, "source": "profile"}),
+        (
+            "pex_p2p",
+            (0, 1, 2, 3),
+            ["--no-enable-hc-sp"],
+            {"value": False, "source": "explicit"},
+        ),
+        # Without the placement the PCIe modes are the frontend's fallbacks.
+        ("pex_p2p", (), [], None),
+        ("no_p2p", (), [], None),
     ],
 )
 def test_engineargs_qwen4_35b_hc_sp_on_pcie(
-    profile, monkeypatch, tmp_path, sm70_serving_resolution, device_ids, flags, expected
+    profile,
+    monkeypatch,
+    tmp_path,
+    sm70_serving_resolution,
+    mode,
+    device_ids,
+    flags,
+    expected,
 ):
     from vllm import revolta_profile
     from vllm.platforms import current_platform
     from vllm.revolta_profiles import REVOLTA_MODEL_PROFILES
 
-    monkeypatch.setattr(
-        revolta_profile, "frontend_interconnect_mode", lambda **_: "pex_p2p"
-    )
+    monkeypatch.setattr(revolta_profile, "frontend_interconnect_mode", lambda **_: mode)
     monkeypatch.setattr(revolta_profile, "local_tp4_device_ids", lambda _: device_ids)
     monkeypatch.setattr(
         current_platform, "has_device_capability", lambda cap: cap == 70

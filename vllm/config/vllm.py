@@ -2098,7 +2098,7 @@ class VllmConfig:
         qwen_qsa_profile = False
         interconnect_mode: InterconnectMode = "pex_p2p"
         # The frontend sees the placement of local single-replica TP4 only;
-        # elsewhere pex_p2p is its fallback, also on NVLink.
+        # elsewhere its PCIe modes are fallbacks, also on NVLink.
         topology_mode: InterconnectMode | None = None
         # Unregistered models are never admitted and take the no-op hooks.
         model_profile = (
@@ -2117,7 +2117,7 @@ class VllmConfig:
                 ),
             )
             interconnect_mode = ctx.interconnect_mode
-            if device_ids or interconnect_mode != "pex_p2p":
+            if device_ids or interconnect_mode == "nvlink":
                 topology_mode = interconnect_mode
             if ctx.admitted:
                 revolta_profile_enabled = True

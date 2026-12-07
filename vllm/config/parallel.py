@@ -326,7 +326,7 @@ class ParallelConfig:
     prefill batches.
     Unset lets the model's ReVolta profile select it for MTP or DFlash
     serving with local single-replica TP4, whose interconnect the frontend
-    detects: on direct NVLink, and for Qwen4-35B-A3B also on PCIe."""
+    detects: on direct NVLink and on PCIe."""
 
     decode_context_parallel_size: int = 1
     """Number of decode context parallel groups, because the world size does

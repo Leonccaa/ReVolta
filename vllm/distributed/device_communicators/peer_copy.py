@@ -136,7 +136,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         # One call per collective where the extension provides it: the calling
         # thread then gives up the GIL once, not once per copy and per wait.
         # What follows in Python is the same protocol, and the reference.
-        self._native = hasattr(torch.ops._C, "peer_copy_all_reduce")
+        self.native = hasattr(torch.ops._C, "peer_copy_all_reduce")
         self._semaphores = [
             ctypes.c_void_p(base + _SEMAPHORES_AT + rank * _SEMAPHORE_BYTES)
             for rank in range(world)
@@ -169,10 +169,11 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             ]
         logger.info(
             "Peer-copy collectives enabled for %s (%d ranks, 2 x %d MiB staging "
-            "per rank).",
+            "per rank, %s path).",
             unique_name or "group",
             world,
             self.capacity >> 20,
+            "native" if self.native else "Python",
         )
 
     def _map_shared_file(self, nbytes: int) -> mmap.mmap:
@@ -346,7 +347,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 )
 
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
-        if self._native:
+        if self.native:
             return self._call_native(
                 torch.ops._C.peer_copy_all_reduce,
                 self.one_step_bytes,
@@ -363,7 +364,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         if dim < 0:
             dim += input_.dim()
-        if self._native:
+        if self.native:
             return self._call_native(
                 torch.ops._C.peer_copy_all_gather, self._staging, input_, dim
             )
@@ -424,7 +425,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 "all_to_all needs input and output of one dtype and length, "
                 f"divisible by {world}"
             )
-        if self._native:
+        if self.native:
             self._call_native(
                 torch.ops._C.peer_copy_all_to_all, self._staging, output, input_
             )
@@ -441,7 +442,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             dim += input_.dim()
         if input_.shape[dim] % world:
             raise ValueError(f"reduce_scatter needs dim {dim} divisible by {world}")
-        if self._native:
+        if self.native:
             return self._call_native(
                 torch.ops._C.peer_copy_reduce_scatter, self._staging, input_, dim
             )
@@ -463,7 +464,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             from vllm import _custom_ops as ops
 
             torch.accelerator.synchronize(self.device)
-            if self._native:
+            if self.native:
                 torch.ops._C.peer_copy_close(self._header, self.rank)
             self._staging = []
             # CUDA IPC: every importer unmaps before the exporter frees.

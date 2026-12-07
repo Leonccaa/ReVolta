@@ -54,6 +54,20 @@ def _entry(worker, rank: int, world_size: int, port: int, kwargs: dict) -> None:
     worker(comm)
 
 
+def _expected_sum(
+    comm: PeerCopyCommunicator, inputs: list[torch.Tensor]
+) -> torch.Tensor:
+    """The sum in the order the collective adds: in pairs with four ranks
+    when the inputs reach the pairwise threshold, else in rank order."""
+    pairwise = 0 <= comm.pairwise_min_bytes <= inputs[0].nbytes
+    if pairwise and comm.world_size == 4:
+        return (inputs[0] + inputs[1]) + (inputs[2] + inputs[3])
+    total = inputs[0].clone()
+    for other in inputs[1:]:
+        total += other
+    return total
+
+
 def _collectives_worker(comm: PeerCopyCommunicator) -> None:
     world = comm.world_size
     for dtype in (torch.float16, torch.float32, torch.int32):
@@ -61,12 +75,7 @@ def _collectives_worker(comm: PeerCopyCommunicator) -> None:
         # capacity (64, 33) takes several rounds.
         for shape in ((7,), (3, 5), (64, 33)):
             inputs = [_payload(rank, shape, dtype) for rank in range(world)]
-            if comm.pairwise_min_bytes >= 0 and world == 4:
-                expected = (inputs[0] + inputs[1]) + (inputs[2] + inputs[3])
-            else:
-                expected = inputs[0].clone()
-                for other in inputs[1:]:
-                    expected += other
+            expected = _expected_sum(comm, inputs)
             got = comm.all_reduce(inputs[comm.rank].clone())
             assert got.shape == expected.shape
             assert torch.equal(got, expected)
@@ -88,9 +97,7 @@ def _collectives_worker(comm: PeerCopyCommunicator) -> None:
                 _payload(rank, (world * 3, world * 5, world * 2), dtype)
                 for rank in range(world)
             ]
-            total = inputs[0].clone()
-            for other in inputs[1:]:
-                total += other
+            total = _expected_sum(comm, inputs)
             got = comm.reduce_scatter(inputs[comm.rank], dim=dim)
             assert torch.equal(got, total.chunk(world, dim=dim)[comm.rank])
 

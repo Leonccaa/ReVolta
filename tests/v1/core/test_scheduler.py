@@ -2909,8 +2909,7 @@ def test_grammar_compile_error_finishes_only_request(async_grammar: bool):
 
 
 def test_abort_request_when_structured_output_fsm_cannot_advance():
-    scheduler = object.__new__(Scheduler)
-    scheduler.mixed_prefill_budget = Mock()
+    scheduler = create_scheduler(skip_tokenizer_init=True)
     sampling_params = SamplingParams(ignore_eos=True, max_tokens=4)
     sampling_params.update_from_generation_config({}, EOS_TOKEN_ID)
 
@@ -2924,53 +2923,18 @@ def test_abort_request_when_structured_output_fsm_cannot_advance():
     request.structured_output_request = Mock()
     request.structured_output_request.grammar = Mock(spec=StructuredOutputGrammar)
     request.structured_output_request.grammar.accept_tokens.return_value = False
-    request.status = RequestStatus.RUNNING
-    request.num_computed_tokens = request.num_tokens
+    scheduler.add_request(request)
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {request.request_id: 2}
 
-    scheduler.perf_metrics = None
-    scheduler.connector = None
-    scheduler.log_stats = False
-    scheduler.structured_output_manager = Mock()
-    scheduler.structured_output_manager.should_advance.return_value = True
+    manager = scheduler.structured_output_manager
+    manager.should_advance = Mock(return_value=True)
     # The scheduler strips reasoning tokens before handing them to the grammar;
     # pass them through so this test still checks what reaches accept_tokens.
-    scheduler.structured_output_manager.trim_reasoning_for_advance.side_effect = (
-        lambda _request, token_ids: token_ids
+    manager.trim_reasoning_for_advance = Mock(
+        side_effect=lambda _request, token_ids: token_ids
     )
-    scheduler.requests = {request.request_id: request}
-    scheduler.running = [request]
-    scheduler.waiting = Mock()
-    scheduler.kv_cache_manager = Mock()
-    scheduler.kv_cache_manager.take_events.return_value = None
-    scheduler.kv_event_publisher = Mock()
-    scheduler.finished_req_ids = set()
-    scheduler.finished_req_ids_dict = None
-    scheduler.grammar_compile_error_reqs = set()
-    scheduler.vllm_config = Mock()
-    scheduler.vllm_config.model_config.enable_return_routed_experts = False
-    scheduler.enable_return_routed_experts = False
-    scheduler.recompute_kv_load_failures = False
-    scheduler.make_stats = Mock(return_value=None)
-    scheduler.max_model_len = 128
-
-    def free_request(req: Request, delay_free_blocks: bool = False):
-        scheduler.finished_req_ids.add(req.request_id)
-        scheduler.requests.pop(req.request_id, None)
-        return None
-
-    scheduler._free_request = Mock(side_effect=free_request)
-
-    output = SchedulerOutput(
-        scheduled_new_reqs=[],
-        scheduled_cached_reqs=CachedRequestData.make_empty(),
-        num_scheduled_tokens={request.request_id: 1},
-        total_num_scheduled_tokens=1,
-        scheduled_encoder_inputs={},
-        scheduled_spec_decode_tokens={},
-        num_common_prefix_blocks=[],
-        finished_req_ids=set(),
-        free_encoder_mm_hashes=[],
-    )
+    scheduler._free_request = Mock(wraps=scheduler._free_request)
 
     model_runner_output = ModelRunnerOutput(
         req_ids=[request.request_id],

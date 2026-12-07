@@ -7,7 +7,6 @@
 // page are those of the Python module, which stays the reference.
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
-#include <cuda_fp16.h>
 #include <torch/all.h>
 
 #include <semaphore.h>
@@ -27,8 +26,6 @@ constexpr int64_t kSemaphoreBytes = 64;
 constexpr double kSpinSeconds = 1e-4;
 constexpr long kWaitSliceNs = 50000000;
 
-constexpr int kMaxFusedParts = 8;
-
 using Clock = std::chrono::steady_clock;
 
 int64_t ns_since(Clock::time_point start) {
@@ -47,29 +44,6 @@ struct Stats {
   int64_t unused;
 };
 static_assert(sizeof(Stats) == kStatsBytes);
-
-struct Sources {
-  const void* data[kMaxFusedParts];
-  int count;
-};
-
-__device__ __forceinline__ __half add(__half a, __half b) {
-  return __float2half(__half2float(a) + __half2float(b));
-}
-__device__ __forceinline__ float add(float a, float b) { return a + b; }
-
-// out[i] = ((in0[i] + in1[i]) + in2[i]) + ..., rounded after every step like
-// the element-wise adds it replaces.
-template <typename T>
-__global__ void sum_kernel(T* out, Sources sources, int64_t n) {
-  const int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= n) return;
-  T total = static_cast<const T*>(sources.data[0])[i];
-  for (int part = 1; part < sources.count; ++part) {
-    total = add(total, static_cast<const T*>(sources.data[part])[i]);
-  }
-  out[i] = total;
-}
 
 struct Group {
   char* header;
@@ -208,35 +182,6 @@ int64_t exchange(const Group& g, const torch::Tensor& payload) {
   return offset;
 }
 
-// One kernel instead of one per addend, for the usual types.
-bool fused_sum(torch::Tensor& out, const std::vector<torch::Tensor>& parts) {
-  const auto type = out.scalar_type();
-  if (!out.is_cuda() || (type != at::kHalf && type != at::kFloat) ||
-      parts.size() > kMaxFusedParts || !out.is_contiguous()) {
-    return false;
-  }
-  Sources sources;
-  sources.count = static_cast<int>(parts.size());
-  for (size_t i = 0; i < parts.size(); ++i) {
-    if (!parts[i].is_contiguous()) return false;
-    sources.data[i] = parts[i].data_ptr();
-  }
-  const int64_t n = out.numel();
-  if (n == 0) return true;
-  const int threads = 256;
-  const unsigned blocks = static_cast<unsigned>((n + threads - 1) / threads);
-  const auto stream = at::cuda::getCurrentCUDAStream(out.get_device()).stream();
-  if (type == at::kHalf) {
-    sum_kernel<__half><<<blocks, threads, 0, stream>>>(
-        static_cast<__half*>(out.data_ptr()), sources, n);
-  } else {
-    sum_kernel<float><<<blocks, threads, 0, stream>>>(
-        static_cast<float*>(out.data_ptr()), sources, n);
-  }
-  C10_CUDA_KERNEL_LAUNCH_CHECK();
-  return true;
-}
-
 struct CallTimer {
   Stats* stats;
   Clock::time_point start = Clock::now();
@@ -248,7 +193,6 @@ struct CallTimer {
 
 void sum(torch::Tensor out, const std::vector<torch::Tensor>& parts) {
   // Rank order on every rank keeps the result bitwise identical.
-  if (fused_sum(out, parts)) return;
   at::add_out(out, parts[0], parts[1]);
   for (size_t i = 2; i < parts.size(); ++i) out.add_(parts[i]);
 }

@@ -293,127 +293,134 @@ def _verify_config_sources(config, manifest: dict) -> None:
                     raise ManifestError("indexed shard is outside the content manifest")
 
 
+# Failures that disable the tier instead of failing engine startup.
+IDENTITY_ERRORS = (
+    ManifestError,
+    OSError,
+    ValueError,
+    TypeError,
+    KeyError,
+    ImportError,
+)
+
+
 def get_revolta_identity(
     vllm_config, root: str, manifest_path: str | None, content_verify: str = "stat"
 ) -> RevoltaIdentity | None:
-    """Validate supported sources and return full persistent configuration ID.
-
-    Does not create or write the cache root. Both seed initialization and tier
-    construction call this function, including when the tier is disabled.
-    """
+    """Return the identity, or log the failure and return None."""
     try:
-        if vllm_config is None:
-            raise ManifestError("engine configuration is required")
-        disabled = getattr(vllm_config, "_revolta_fs_disabled_roots", {})
-        if os.path.realpath(root) in disabled:
-            raise ManifestError(disabled[os.path.realpath(root)])
-        if not manifest_path:
-            raise ManifestError("content_manifest_path is required")
-        if content_verify not in ("stat", "full"):
-            raise ManifestError("content_verify must be stat or full")
-        if getattr(vllm_config, "lora_config", None) is not None:
-            raise ManifestError("LoRA content identity is not supported")
-        if getattr(vllm_config.cache_config, "calculate_kv_scales", False):
-            raise ManifestError("runtime KV scale calibration is not supported")
-        target = vllm_config.model_config
-        roots = {"target": _local_model(target, "target")}
-        _check_loader(vllm_config.load_config)
-        speculative = vllm_config.speculative_config
-        draft_identity = None
-        if speculative is not None:
-            draft = getattr(speculative, "draft_model_config", None)
-            if draft is None:
-                raise ManifestError("effective draft model configuration is missing")
-            draft_root = (
-                roots["target"] if draft is target else _local_model(draft, "draft")
-            )
-            if roots["target"] != draft_root:
-                roots["draft"] = draft_root
-            draft_identity = {
-                **_fields(speculative, _DRAFT_FIELDS),
-            }
-            if (
-                speculative.method == "mtp"
-                and getattr(draft.hf_config, "model_type", None) == "qwen4_exp_mtp"
-            ):
-                # The effective draft projection encoding changes draft KV values.
-                draft_identity["qpn8_encoding"] = (
-                    "fp8-hidden-int8-v1"
-                    if vllm_config.kernel_config.sm70_mtp_draft_qpn8
-                    else "fp16-v1"
-                )
-            _check_model(draft)
-            _check_loader(
-                getattr(speculative, "draft_load_config", None)
-                or vllm_config.load_config
-            )
-        manifest = load_manifest(manifest_path)
-        # Auxiliary directory inputs also require an exact file set. A newly
-        # added file can change loader selection even if older files match.
-        required_roots = {
-            role: entry["root"] for role, entry in manifest["roles"].items()
-        }
-        required_roots.update(roots)
-        content = verify_manifest(manifest, required_roots)
-        _verify_config_sources(target, manifest)
-        if speculative is not None:
-            _verify_config_sources(draft, manifest)
-        if content_verify == "full":
-            rehash_and_verify(manifest)
-        # Check the optional checksum dependency before creating the root.
-        import google_crc32c  # noqa: F401
-
-        identity = {
-            "format": PAGE_FORMAT,
-            "kv_compat_epoch": KV_COMPAT_EPOCH,
-            "content_manifest_digest": content,
-            "content_algorithm": manifest["algorithm"],
-            "target": _model_identity(target),
-            "draft": draft_identity,
-            "cache": _fields(
-                vllm_config.cache_config,
-                (
-                    "cache_dtype",
-                    "block_size",
-                    "mamba_cache_dtype",
-                    "mamba_ssm_cache_dtype",
-                    "mamba_block_size",
-                ),
-            ),
-            "parallel": _fields(
-                vllm_config.parallel_config,
-                (
-                    "tensor_parallel_size",
-                    "pipeline_parallel_size",
-                    "rank",
-                    "prefill_context_parallel_size",
-                    "decode_context_parallel_size",
-                    "cp_kv_cache_interleave_size",
-                ),
-            ),
-            # The backend fixes the order of K/V inside a page.
-            "attention_backend": getattr(
-                getattr(vllm_config, "attention_config", None), "backend", None
-            ),
-        }
-        kernel = getattr(vllm_config, "kernel_config", None)
-        if (
-            getattr(kernel, "qsa_dcp_index_shard", False)
-            and vllm_config.parallel_config.decode_context_parallel_size > 1
-        ):
-            # The indexer is split over the TP group; pages written when it
-            # was split over DCP ranks only have another layout.
-            identity["index_shard_world"] = (
-                vllm_config.parallel_config.tensor_parallel_size
-            )
-        return RevoltaIdentity(content, canonical_digest(identity))
-    except (
-        ManifestError,
-        OSError,
-        ValueError,
-        TypeError,
-        KeyError,
-        ImportError,
-    ) as exc:
+        return check_revolta_identity(vllm_config, root, manifest_path, content_verify)
+    except IDENTITY_ERRORS as exc:
         logger.error("revolta_fs disabled: %s", exc)
         return None
+
+
+def check_revolta_identity(
+    vllm_config, root: str, manifest_path: str | None, content_verify: str = "stat"
+) -> RevoltaIdentity:
+    """Validate supported sources and return full persistent configuration ID.
+
+    Raises one of IDENTITY_ERRORS with the reason. Does not create or write
+    the cache root. Both seed initialization and tier construction call this,
+    including when the tier is disabled.
+    """
+    if vllm_config is None:
+        raise ManifestError("engine configuration is required")
+    disabled = getattr(vllm_config, "_revolta_fs_disabled_roots", {})
+    if os.path.realpath(root) in disabled:
+        raise ManifestError(disabled[os.path.realpath(root)])
+    if not manifest_path:
+        raise ManifestError("content_manifest_path is required")
+    if content_verify not in ("stat", "full"):
+        raise ManifestError("content_verify must be stat or full")
+    if getattr(vllm_config, "lora_config", None) is not None:
+        raise ManifestError("LoRA content identity is not supported")
+    if getattr(vllm_config.cache_config, "calculate_kv_scales", False):
+        raise ManifestError("runtime KV scale calibration is not supported")
+    target = vllm_config.model_config
+    roots = {"target": _local_model(target, "target")}
+    _check_loader(vllm_config.load_config)
+    speculative = vllm_config.speculative_config
+    draft_identity = None
+    if speculative is not None:
+        draft = getattr(speculative, "draft_model_config", None)
+        if draft is None:
+            raise ManifestError("effective draft model configuration is missing")
+        draft_root = (
+            roots["target"] if draft is target else _local_model(draft, "draft")
+        )
+        if roots["target"] != draft_root:
+            roots["draft"] = draft_root
+        draft_identity = {
+            **_fields(speculative, _DRAFT_FIELDS),
+        }
+        if (
+            speculative.method == "mtp"
+            and getattr(draft.hf_config, "model_type", None) == "qwen4_exp_mtp"
+        ):
+            # The effective draft projection encoding changes draft KV values.
+            draft_identity["qpn8_encoding"] = (
+                "fp8-hidden-int8-v1"
+                if vllm_config.kernel_config.sm70_mtp_draft_qpn8
+                else "fp16-v1"
+            )
+        _check_model(draft)
+        _check_loader(
+            getattr(speculative, "draft_load_config", None) or vllm_config.load_config
+        )
+    manifest = load_manifest(manifest_path)
+    # Auxiliary directory inputs also require an exact file set. A newly
+    # added file can change loader selection even if older files match.
+    required_roots = {role: entry["root"] for role, entry in manifest["roles"].items()}
+    required_roots.update(roots)
+    content = verify_manifest(manifest, required_roots)
+    _verify_config_sources(target, manifest)
+    if speculative is not None:
+        _verify_config_sources(draft, manifest)
+    if content_verify == "full":
+        rehash_and_verify(manifest)
+    # Check the optional checksum dependency before creating the root.
+    import google_crc32c  # noqa: F401
+
+    identity = {
+        "format": PAGE_FORMAT,
+        "kv_compat_epoch": KV_COMPAT_EPOCH,
+        "content_manifest_digest": content,
+        "content_algorithm": manifest["algorithm"],
+        "target": _model_identity(target),
+        "draft": draft_identity,
+        "cache": _fields(
+            vllm_config.cache_config,
+            (
+                "cache_dtype",
+                "block_size",
+                "mamba_cache_dtype",
+                "mamba_ssm_cache_dtype",
+                "mamba_block_size",
+            ),
+        ),
+        "parallel": _fields(
+            vllm_config.parallel_config,
+            (
+                "tensor_parallel_size",
+                "pipeline_parallel_size",
+                "rank",
+                "prefill_context_parallel_size",
+                "decode_context_parallel_size",
+                "cp_kv_cache_interleave_size",
+            ),
+        ),
+        # The backend fixes the order of K/V inside a page.
+        "attention_backend": getattr(
+            getattr(vllm_config, "attention_config", None), "backend", None
+        ),
+    }
+    kernel = getattr(vllm_config, "kernel_config", None)
+    if (
+        getattr(kernel, "qsa_dcp_index_shard", False)
+        and vllm_config.parallel_config.decode_context_parallel_size > 1
+    ):
+        # The indexer is split over the TP group; pages written when it
+        # was split over DCP ranks only have another layout.
+        identity["index_shard_world"] = vllm_config.parallel_config.tensor_parallel_size
+    return RevoltaIdentity(content, canonical_digest(identity))

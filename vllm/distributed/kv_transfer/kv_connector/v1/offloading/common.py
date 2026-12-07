@@ -67,6 +67,7 @@ class OffloadingWorkerMetadata(KVConnectorWorkerMetadata):
     job_bytes: dict[tuple[int, int, int, str], int] = field(default_factory=dict)
     # (Step, rank) -> (layer, page, row) -> encoded hashes in write order.
     replica_write_hashes: ReplicaWriteHashes | None = None
+    replica_write_dropped: int = field(default=0, init=False)
 
     def mark_completed(self, job_id: int) -> None:
         """Record a transfer job completion from this worker."""
@@ -124,7 +125,7 @@ class OffloadingWorkerMetadata(KVConnectorWorkerMetadata):
         hashes = self.replica_write_hashes
         if other.replica_write_hashes is not None or hashes is not None:
             hashes = (hashes or {}) | (other.replica_write_hashes or {})
-        return OffloadingWorkerMetadata(
+        result = OffloadingWorkerMetadata(
             job_results=jobs,
             job_bytes=self.job_bytes | other.job_bytes,
             completed_jobs=merged,
@@ -137,3 +138,8 @@ class OffloadingWorkerMetadata(KVConnectorWorkerMetadata):
             receive_results=receives,
             replica_write_hashes=hashes,
         )
+        if hashes is not None:
+            result.replica_write_dropped = (
+                self.replica_write_dropped + other.replica_write_dropped
+            )
+        return result

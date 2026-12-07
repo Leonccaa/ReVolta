@@ -659,7 +659,9 @@ def test_concurrent_executor_shutdown_cannot_return_before_retirement(monkeypatc
 def test_worker_monitor_notifies_engine_even_when_reaping_fails(monkeypatch):
     executor = mp.MultiprocExecutor.__new__(mp.MultiprocExecutor)
     executor.workers = [
-        SimpleNamespace(proc=SimpleNamespace(sentinel=12, name="worker"))
+        SimpleNamespace(
+            proc=SimpleNamespace(sentinel=12, name="worker"), worker_response_mq=None
+        )
     ]
     events = []
     executor.failure_callback = lambda: events.append("failure-notified")

@@ -201,6 +201,11 @@ class EngineCore:
             block_size=scheduler_block_size,
             hash_block_size=hash_block_size,
         )
+        if getattr(self.scheduler, "lane", None) is not None and not all(
+            self.collective_rpc("prefill_lane_running")
+        ):
+            # A worker found the lane unsupported or over its memory budget.
+            cast(Any, self.scheduler).lane = None
         self.use_spec_decode = vllm_config.speculative_config is not None
         if getattr(self.scheduler, "host_history_pool", None) is not None:
             from vllm.v1.kv_offload.host.region import host_region_layout
@@ -235,6 +240,8 @@ class EngineCore:
             self.model_executor.init_kv_output_aggregator(self.scheduler.connector)  # type: ignore
         if self.scheduler.ec_connector is not None:  # type: ignore
             self.model_executor.init_ec_output_aggregator()
+        if vllm_config.prefill_lane_config.enabled:
+            self.model_executor.init_lane_output_aggregator()
 
         mm_registry = MULTIMODAL_REGISTRY
         self.mm_receiver_cache = mm_registry.engine_receiver_cache_from_config(

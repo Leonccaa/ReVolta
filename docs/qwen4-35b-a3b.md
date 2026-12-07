@@ -229,6 +229,8 @@ How the decode figures were measured: N concurrent streamed chat requests, each 
 
 Prompt processing on PCIe is bounded by the two full-width all-reduces per layer: they already run at about the rate of the links and take about 30% of a 4K prefill.
 
+HyperConnection sequence parallelism (`--enable-hc-sp`) is on by default on PCIe, as on NVLink: prompt chunks of at least 4,096 tokens without decode rows split the HyperConnection rows across the GPUs. On the machine above with the FP8 checkpoint and MTP3, it took the first token of an idle 16K and 64K prompt from 2.61 and 11.05 s to 2.40 and 10.09 s. Decode, a mixed load of long prompts and decoding requests (time per output token), GSM8K, GPU memory and the KV cache were unchanged; a start with warm compile caches took about 20 s longer. `--no-enable-hc-sp` turns it off. The default applies to local single-replica TP4, whose interconnect the launcher detects, also without PCIe P2P (then the collectives go through NCCL; not measured). In other layouts, such as TP2, it stays off unless `--enable-hc-sp` is given.
+
 ### NVLink
 
 On four V100s with direct NVLink between all six GPU pairs, the profile also takes the NVLink paths for this model with NVFP4 and FP8 weights: the low-latency hyper-connection projection for 1 to 64 rows (with smaller shard packs instead of the replicated packs) and, for long prompts, a TP4 peer reduction with an overlapped all-gather. The startup lines `SM70 HC LL enabled: six direct NVLink pairs and peer atomics` and `HC prefill TP4 peer reduction enabled` show that the paths were admitted.
@@ -281,7 +283,7 @@ Measured per card: 13.14 GiB of weights, a KV cache of 1.38 GiB (181,862 tokens)
 
 - The margin is small. Some 16 GB cards report about 16,160 MiB in total, which leaves less.
 - A first start with an empty compile cache needed more memory for a few seconds (up to about 17.5 GB in our runs) and may run out of memory on a 16 GB card; start it again.
-- Longer contexts or more requests need Host KV, which this model does not support yet (see Known limits).
+- Longer contexts or more requests need Host KV. Host KV with DCP1 is experimental for this model and was tested on 32 GB cards only (see Known limits).
 
 **Four cards (TP4).** Not run. From the pool sizes measured on 32 GB cards, the NVFP4 checkpoint needs about 10.9 GiB per card outside the KV cache, which leaves about 3.3 GiB of a 16 GB card at `--gpu-memory-utilization 0.90`: about 0.50 million tokens with INT8 KV and 0.28 million with FP16, that is, about 3.8 and 2.2 requests at the full 131K context. `VLLM_SM70_QWEN38_GDN_NO_PACK=1` gives back about 0.36 GiB per card for under 2% of decode speed. The FP8 checkpoint does not fit.
 
@@ -292,7 +294,7 @@ Measured per card: 13.14 GiB of weights, a KV cache of 1.38 GiB (181,862 tokens)
 - With the recommended MTP schedule, 8 requests decode slower than with a maximum of 2 drafts, although both draft one token there: 3.6% on PCIe with thinking, 7.6% on PCIe without thinking and 8.7% on NVLink without thinking ([#454](https://github.com/Leonccaa/ReVolta/issues/454)).
 - Switching between DFlash2 at low concurrency and MTP at high concurrency within one server is not supported; choose one per deployment.
 - A separate vision-encoder instance (encoder disaggregation) recognizes this architecture, covered by CPU tests only; it has not been run with this model. With a separate encoder, an image request that has no embedding from the encoder stops the engine ([#450](https://github.com/Leonccaa/ReVolta/issues/450), seen with Qwen3.8 Flash-Next).
-- Validated with the GPU KV cache and up to 128K context. Host KV does not support this model yet; KV offloading to CPU memory through the OffloadingConnector works. Decode context parallelism and longer contexts have not been tried with this model.
+- Validated with the GPU KV cache and up to 128K context. Host KV runs with TP4 and DCP1 as an experimental configuration ([DCP1 replica dedup](host-kv.md#dcp1-replica-dedup)); it is not part of a release acceptance. KV offloading to CPU memory through the OffloadingConnector works.
 
 ## See also
 

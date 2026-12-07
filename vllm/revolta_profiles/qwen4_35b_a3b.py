@@ -10,7 +10,10 @@ from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
 from vllm.revolta_profiles import qwen_qsa
-from vllm.revolta_profiles.base import RevoltaModelProfile, RevoltaProfileContext
+from vllm.revolta_profiles.base import (
+    RevoltaModelProfile,
+    RevoltaProfileContext,
+)
 
 if TYPE_CHECKING:
     from vllm.config.vllm import VllmConfig
@@ -122,6 +125,21 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
     TP2_MTP_PLANAR_KV_DEFAULTS = {"VLLM_V2_CUDAGRAPH_MEM_MIB": "1500"}
 
     @classmethod
+    def prefill_lane_defaults(cls, ctx: RevoltaProfileContext) -> dict[str, Any]:
+        # The only main-path kernel that needs CTAs at once is the NVLink HC
+        # LL up kernel: 6 CTAs per 8-row group, 8 per V100 SM (cuobjdump).
+        # Restricted-tier chunks as large as the full tier's (8192 rounds
+        # down to seven 1072-token state blocks): the peer-copy lane pays a
+        # fixed number of synchronizations per chunk, so larger chunks carry
+        # more tokens each. On four V100s (TP4, MTP3, mixed load) one, three
+        # and seven blocks gave 2329, 3966 and 4684 lane tokens/s over NVLink
+        # with decode TPOT unchanged; lane memory is sized by the full tier.
+        return {
+            "main_coresident_sms": 1,
+            "chunk_tokens": 8192,
+        }
+
+    @classmethod
     def admits_parallel(
         cls, tensor_parallel_size: int, decode_context_parallel_size: int
     ) -> bool:
@@ -169,6 +187,15 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
                 # format, and the official checkpoint is FP8.
                 or quantization == "fp8"
             )
+        )
+
+    @classmethod
+    def hc_sp_default(cls, model_config: Any, mode: "InterconnectMode | None") -> bool:
+        """Also on PCIe, with or without P2P (without P2P, which the frontend
+        cannot tell apart before the workers start, it was not measured).
+        Figures in docs/qwen4-35b-a3b.md (Speed)."""
+        return mode in ("pex_p2p", "no_p2p") or super().hc_sp_default(
+            model_config, mode
         )
 
     @classmethod

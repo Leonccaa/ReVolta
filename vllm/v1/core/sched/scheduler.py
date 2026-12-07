@@ -49,6 +49,7 @@ from vllm.v1.core.kv_cache_hit_contract import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
+from vllm.v1.core.sched.lane import PrefillLaneScheduler, lane_block_ids
 from vllm.v1.core.sched.mixed_prefill import MixedPrefillBudget
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -484,6 +485,22 @@ class Scheduler(SchedulerInterface):
         self.mamba_state_block_size = (
             next(iter(mamba_state_block_sizes)) if mamba_state_block_sizes else None
         )
+        self.lane: PrefillLaneScheduler | None = None
+        if vllm_config.prefill_lane_config.enabled:
+            # Host KV: lane jobs borrow hot slots from the shared hot region.
+            ledger = self.kv_cache_manager.admission_ledger
+            self.lane = PrefillLaneScheduler(
+                vllm_config,
+                mamba_align=self.need_mamba_block_aligned_split,
+                mamba_state_block_size=(
+                    self.mamba_state_block_size or self.cache_config.block_size
+                ),
+                use_eagle=self.use_eagle,
+                host_pool=self.host_history_pool,
+                host_geometry=ledger.plan.geometry if ledger is not None else None,
+                host_spare=self._lane_hot_spare,
+            )
+            self.lane.store_metrics = self.store_metrics
         # Sparse admission only retains replay/shared-prefix and periodic
         # boundaries. Materializing discarded states must not split the whole
         # model's prefill into one-state-block forwards. Mixed alignments still
@@ -497,6 +514,15 @@ class Scheduler(SchedulerInterface):
             == self.mamba_state_block_size
             else None
         )
+        if self.lane is not None:
+            self.lane.retention_interval = self.mamba_state_retention_interval
+            if self.mamba_state_retention_interval:
+                logger.info(
+                    "Prefill lane: prompts that cross a "
+                    "prefix_cache_retention_interval boundary (every %d tokens) "
+                    "stay on the normal path, which keeps those states.",
+                    self.mamba_state_retention_interval,
+                )
         # Full-chunk recurrent states need dense boundaries under contention
         # to preserve concurrent decode throughput. A lone request still uses
         # sparse replay boundaries: forcing dense admission there changes its
@@ -1371,6 +1397,9 @@ class Scheduler(SchedulerInterface):
 
                     # Get externally-cached tokens if using a KVConnector.
                     if self.connector is not None:
+                        # An SSD reservation in the external lookup may reclaim
+                        # retired cached bindings; keep the local hits bound.
+                        self.kv_cache_manager.keep_hit_pages(new_computed_blocks)
                         ext_tokens, load_kv_async = (
                             self.connector.get_num_new_matched_tokens(
                                 request, num_new_local_computed_tokens
@@ -1470,10 +1499,29 @@ class Scheduler(SchedulerInterface):
                 external_load_encoder_input = []
                 new_encoder_compute_budget = encoder_compute_budget
 
+                lane_end = None
+                if (
+                    self.lane is not None
+                    and request.status == RequestStatus.WAITING
+                    and request.num_computed_tokens == 0
+                    and not load_kv_async
+                    and not num_external_computed_tokens
+                    # An exact-end hit may need a state gather in this step,
+                    # which the main runner does after the lane has started.
+                    and request.request_id
+                    not in self.kv_cache_manager.coordinator.exact_end.hits
+                ):
+                    lane_end = self.lane.admit(request, num_computed_tokens)
+                # Blocks are allocated now; their tokens are computed later.
+                parked = load_kv_async or lane_end is not None
+
                 if load_kv_async:
                     # KVTransfer: loading remote KV, do not allocate for new work.
                     assert num_external_computed_tokens > 0
                     num_new_tokens = 0
+                elif lane_end is not None:
+                    # Prefill lane: the lane computes these tokens.
+                    num_new_tokens = lane_end - num_computed_tokens
                 else:
                     # Number of tokens to be scheduled.
                     # We use `request.num_tokens` instead of
@@ -1535,7 +1583,7 @@ class Scheduler(SchedulerInterface):
                             break
 
                 # Skip block alignment when setting up async receive (no local work).
-                if self.need_mamba_block_aligned_split and not load_kv_async:
+                if self.need_mamba_block_aligned_split and not parked:
                     num_new_tokens = self._mamba_block_aligned_split(
                         request,
                         num_new_tokens,
@@ -1551,7 +1599,7 @@ class Scheduler(SchedulerInterface):
                 # extra block gets allocated which
                 # creates a mismatch between the number
                 # of local and remote blocks.
-                limit_lookahead_tokens = load_kv_async and self.use_eagle
+                limit_lookahead_tokens = parked and self.use_eagle
                 effective_lookahead_tokens = (
                     0 if limit_lookahead_tokens else self.num_lookahead_tokens
                 )
@@ -1571,7 +1619,7 @@ class Scheduler(SchedulerInterface):
                 reserved_blocks = 0
                 reserved_per_group = None
                 num_tokens_to_reserve = 0
-                if load_kv_async:
+                if parked:
                     # Parked transfers cannot be preempted to recover memory.
                     # Protect earlier prefills and this load's first spec step.
                     reserved_blocks = (
@@ -1625,7 +1673,7 @@ class Scheduler(SchedulerInterface):
                     new_computed_blocks=new_computed_blocks,
                     num_lookahead_tokens=effective_lookahead_tokens,
                     num_external_computed_tokens=num_external_computed_tokens,
-                    delay_cache_blocks=load_kv_async,
+                    delay_cache_blocks=parked,
                     num_encoder_tokens=num_encoder_tokens,
                     full_sequence_must_fit=self.scheduler_reserve_full_isl,
                     reserved_blocks=reserved_blocks,
@@ -1636,6 +1684,9 @@ class Scheduler(SchedulerInterface):
                 if new_blocks is None:
                     self._store_retry(request, "capacity", scheduled_timestamp)
                     # The request cannot be scheduled.
+                    if lane_end is not None:
+                        assert self.lane is not None
+                        self.lane.withdraw()
 
                     # NOTE: we need to untouch the request from the encode cache
                     # manager
@@ -1721,6 +1772,23 @@ class Scheduler(SchedulerInterface):
                     # _update_waiting_for_remote_kv will then cache
                     # only the successfully loaded tokens.
                     request.num_computed_tokens = num_computed_tokens
+                    self._inflight_prefills.add(request)
+                    continue
+                if lane_end is not None:
+                    assert self.lane is not None
+                    request.status = RequestStatus.WAITING_FOR_LANE
+                    step_skipped_waiting.prepend_request(request)
+                    request.num_computed_tokens = num_computed_tokens
+                    self.lane.issue(
+                        request,
+                        lane_block_ids(
+                            self.kv_cache_manager.get_blocks(request_id),
+                            self.kv_cache_config.kv_cache_groups,
+                            lane_end,
+                            self.lane.mamba_align,
+                        ),
+                        lane_end,
+                    )
                     self._inflight_prefills.add(request)
                     continue
 
@@ -1928,6 +1996,8 @@ class Scheduler(SchedulerInterface):
                 boundary_state_offloads if self.connector is not None else None
             ),
         )
+        if self.lane is not None:
+            scheduler_output.lane_jobs = self.lane.take_jobs()
 
         # NOTE(Kuntai): this function is designed for multiple purposes:
         # 1. Plan the KV cache store
@@ -3112,6 +3182,11 @@ class Scheduler(SchedulerInterface):
         if kv_connector_output:
             self._update_from_kv_xfer_finished(kv_connector_output)
 
+        if self.lane is not None:
+            # Aborted while in the lane: every rank is done with the blocks.
+            for request in self.lane.update(model_runner_output.lane_report):
+                self._free_blocks(request)
+
         if self.ec_connector is not None and ec_connector_output:
             self.ec_connector.update_connector_output(ec_connector_output)
 
@@ -3181,6 +3256,7 @@ class Scheduler(SchedulerInterface):
             RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR,
             RequestStatus.WAITING_FOR_REMOTE_KVS,
             RequestStatus.WAITING_FOR_STREAMING_REQ,
+            RequestStatus.WAITING_FOR_LANE,
         )
 
     def _enqueue_waiting_request(self, request: Request) -> None:
@@ -3584,6 +3660,9 @@ class Scheduler(SchedulerInterface):
                 )
                 self.finished_recving_kv_req_ids.discard(request.request_id)
                 self.failed_recving_kv_req_ids.discard(request.request_id)
+            elif request.status == RequestStatus.WAITING_FOR_LANE:
+                assert self.lane is not None
+                delay_free_blocks = self.lane.abort(request)
 
             request.status = finished_status
             self._free_request(request, delay_free_blocks=delay_free_blocks)
@@ -3644,9 +3723,9 @@ class Scheduler(SchedulerInterface):
     def has_finished_requests(self) -> bool:
         if self.finished_req_ids:
             return True
-        if self.connector is None:
+        if self.connector is None and self.lane is None:
             return False
-        # Finished requests waiting on delayed connector cleanup remain in
+        # Finished requests waiting on delayed connector or lane cleanup remain in
         # self.requests after they have been removed from scheduling queues.
         num_in_queues = (
             len(self.waiting) + len(self.skipped_waiting) + len(self.running)
@@ -4033,6 +4112,36 @@ class Scheduler(SchedulerInterface):
             apply_admission_cap=True,
         )
 
+    def _lane_hot_spare(self, request: Request) -> int:
+        """DONATED history IDs above the floor that a lane job for
+        ``request`` may borrow and still leave the history pool room for the
+        request's blocks, the admitted prefills' and the floor after the
+        request's commit (``LongContextAdmissionLedger.blocking_domain``)."""
+        pool = self.host_history_pool
+        ledger = self.kv_cache_manager.admission_ledger
+        assert pool is not None and ledger is not None
+        coordinator = self.kv_cache_manager.coordinator
+        groups = [
+            group_id
+            for group_id in range(len(self.kv_cache_config.kv_cache_groups))
+            if coordinator.group_block_pool(group_id) is pool
+        ]
+        need = sum(
+            self._request_remaining_blocks_per_group(r)[group_id]
+            for r in (request, *self._inflight_prefills)
+            if not r.is_finished()
+            for group_id in groups
+        )
+        hot = ledger.plan.geometry.hot_reserve_groups(ledger.hot_tokens(request))
+        floor = max(
+            pool.floor_blocks(),
+            pool.floor_blocks(ledger.plan.hot_floor_groups(ledger.hot_used + hot)),
+        )
+        return min(
+            pool.num_donated() - pool.floor_blocks(),
+            pool.raw_free_blocks() - floor - need,
+        )
+
     def _host_committed_reserve(self) -> int:
         """R_host: fresh private pages the admitted in-flight prefills and
         parked loads still need for their host-group blocks (ring IDs own no
@@ -4123,6 +4232,15 @@ class Scheduler(SchedulerInterface):
         if request.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
             assert not request.streaming_queue
             return False
+
+        if request.status == RequestStatus.WAITING_FOR_LANE:
+            assert self.lane is not None
+            if not self.lane.promote(request, self.kv_cache_manager):
+                return False
+            if request.num_computed_tokens == 0:
+                self._inflight_prefills.discard(request)
+            request.status = RequestStatus.WAITING
+            return True
 
         raise AssertionError(
             "Unexpected blocked waiting status in promotion: "

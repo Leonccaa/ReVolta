@@ -371,6 +371,91 @@ def test_qwen4_35b_fp8_takes_the_nvlink_profile(
     assert (os.environ.get("VLLM_SM70_NVLINK_HC") == "1") is expected
 
 
+@pytest.mark.parametrize(
+    ("config", "mode", "expected"),
+    [
+        (lambda: _qwen4_35b("fp8"), "pex_p2p", True),
+        (lambda: _qwen4_35b("fp8"), "nvlink", True),
+        (lambda: _qwen4_35b("fp8"), "no_p2p", True),
+        # The frontend did not see the placement.
+        (lambda: _qwen4_35b("fp8"), None, False),
+        # PCIe does not depend on the expert format.
+        (_qwen4_35b, "pex_p2p", True),
+        (model, "pex_p2p", True),
+        (model, "no_p2p", True),
+        (model, "nvlink", True),
+        (model, None, False),
+    ],
+)
+def test_hc_sp_default_by_model_and_interconnect(
+    profile, monkeypatch, config, mode, expected
+):
+    monkeypatch.delenv("VLLM_SM70_INTERCONNECT", raising=False)
+    target = config()
+    assert model_profile(target).hc_sp_default(target, mode) is expected
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("mode", "device_ids", "flags", "expected"),
+    [
+        ("pex_p2p", (0, 1, 2, 3), [], {"value": True, "source": "profile"}),
+        ("no_p2p", (0, 1, 2, 3), [], {"value": True, "source": "profile"}),
+        (
+            "pex_p2p",
+            (0, 1, 2, 3),
+            ["--no-enable-hc-sp"],
+            {"value": False, "source": "explicit"},
+        ),
+        # Without the placement the PCIe modes are the frontend's fallbacks.
+        ("pex_p2p", (), [], None),
+        ("no_p2p", (), [], None),
+    ],
+)
+def test_engineargs_qwen4_35b_hc_sp_on_pcie(
+    profile,
+    monkeypatch,
+    tmp_path,
+    sm70_serving_resolution,
+    mode,
+    device_ids,
+    flags,
+    expected,
+):
+    from vllm import revolta_profile
+    from vllm.platforms import current_platform
+    from vllm.revolta_profiles import REVOLTA_MODEL_PROFILES
+
+    monkeypatch.setattr(revolta_profile, "frontend_interconnect_mode", lambda **_: mode)
+    monkeypatch.setattr(revolta_profile, "local_tp4_device_ids", lambda _: device_ids)
+    monkeypatch.setattr(
+        current_platform, "has_device_capability", lambda cap: cap == 70
+    )
+    monkeypatch.setattr(
+        current_platform,
+        "is_device_capability",
+        lambda cap, device_id=0: cap in (70, (7, 0)),
+    )
+    audit = Mock(wraps=profile.profile_audit)
+    monkeypatch.setattr(revolta_profile, "profile_audit", audit)
+    qwen4 = {
+        "hidden_size": 2048,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+    }
+    args, context = hybrid_serving_args(
+        profile, monkeypatch, tmp_path, "mtp", flags, {}, target_text=qwen4
+    )
+    monkeypatch.setitem(
+        REVOLTA_MODEL_PROFILES, "Qwen3NextForCausalLM", Qwen4_35BA3BProfile
+    )
+    config = args.create_engine_config(usage_context=context)
+    assert config.parallel_config.enable_hc_sp is bool(expected and expected["value"])
+    assert audit.call_args.kwargs["config_values"].get("enable_hc_sp") == expected
+
+
 def test_qwen4_35b_native_gdn_verifier_override_survives(profile, monkeypatch):
     name = "VLLM_SM70_MTP_GDN_NATIVE_VERIFY"
     monkeypatch.setenv(name, "0")
@@ -1974,7 +2059,8 @@ def test_engineargs_nvlink_profile(
     assert config.speculative_config.gdn_deferred_commit_metadata is (
         case == "deferred"
     )
-    assert config.parallel_config.enable_hc_sp is enabled
+    # Flash-Next also takes HC sequence parallelism on PCIe.
+    assert config.parallel_config.enable_hc_sp is (case != "explicit")
     assert kernel.sm70_hc_ll_async is enabled
     assert kernel.sm70_qsa_paged_fp16_h6 is enabled
     assert kernel.sm70_qsa_paged_fp16_h12 is (case != "explicit")
@@ -2008,6 +2094,7 @@ def test_engineargs_nvlink_profile(
     assert kernel.compact_window == (32 if case == "explicit" else 64)
     if case in ("pcie", "denied"):
         assert audit["config_values"] == {
+            "enable_hc_sp": {"value": True, "source": "profile"},
             "sm70_qsa_paged_int8_h12": {"value": False, "source": "upstream_default"},
             "sm70_skinny_moe": {"value": True, "source": "upstream_default"},
         }
@@ -2042,6 +2129,8 @@ def test_engineargs_int8_qsa_reader_profile(
     from vllm.platforms import current_platform
 
     monkeypatch.setattr(revolta_profile, "frontend_interconnect_mode", lambda **_: mode)
+    # A local TP4 group, independent of the GPUs the test host has.
+    monkeypatch.setattr(revolta_profile, "local_tp4_device_ids", lambda _: (0, 1, 2, 3))
     monkeypatch.setattr(
         current_platform, "has_device_capability", lambda cap: cap == 70
     )
@@ -2066,7 +2155,8 @@ def test_engineargs_int8_qsa_reader_profile(
     assert config.kernel_config.sm70_qsa_paged_int8_h12 is expected
     values = audit.call_args.kwargs["config_values"]
     assert values[name] == {"value": expected, "source": source}
-    assert ("enable_hc_sp" in values) is (mode == "nvlink")
+    # Flash-Next takes HC sequence parallelism on PCIe and NVLink alike.
+    assert values["enable_hc_sp"] == {"value": True, "source": "profile"}
 
 
 @pytest.mark.skip_global_cleanup
@@ -2694,3 +2784,21 @@ def test_other_models_still_admit_tp4_only(profile, which):
     cls = qwen38_flash_next() if which == "qfn" else model_profile(hy4_model())
     assert cls is not None and cls is not Qwen4_35BA3BProfile
     assert cls.admits_parallel(4, 1) and not cls.admits_parallel(2, 1)
+
+
+@pytest.mark.parametrize(
+    "profile_name,expected,chunk", [("flash_next", 20, 4896), ("qwen4", 1, 8192)]
+)
+@pytest.mark.parametrize("mode", ["pex_p2p", "nvlink"])
+def test_lane_main_coresident_sms(profile_name, expected, chunk, mode):
+    from vllm.revolta_profiles import RevoltaProfileContext
+    from vllm.revolta_profiles.qwen38_flash_next import Qwen38FlashNextProfile
+
+    profile = {"flash_next": Qwen38FlashNextProfile, "qwen4": Qwen4_35BA3BProfile}
+    ctx = RevoltaProfileContext(
+        is_sm70=True, admitted=True, interconnect_mode=mode, serving=True
+    )
+    assert profile[profile_name].prefill_lane_defaults(ctx) == {
+        "main_coresident_sms": expected,
+        "chunk_tokens": chunk,
+    }

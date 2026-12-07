@@ -27,7 +27,13 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
-from .history import TAIL_GROUPS, HostHistoryShape, HostHistoryStore, hot_alias_view
+from .history import (
+    TAIL_GROUPS,
+    HostHistoryRunnerView,
+    HostHistoryShape,
+    HostHistoryStore,
+    hot_alias_view,
+)
 
 logger = init_logger(__name__)
 
@@ -224,6 +230,9 @@ def build_host_history_store(
         speculative = vllm_config.speculative_config
         draft_steps = (speculative.num_speculative_tokens or 0) if speculative else 0
         store.replica_debug = ReplicaWriteDebug(shape, names, device, draft_steps)
+    if plan.lane_view:
+        # The prefill lane's runner state, billed by the plan.
+        store.lane_view = HostHistoryRunnerView(store)
     for name, layer in zip(names, layers):
         layer.host_history = store.layer(name)
     logger.info(

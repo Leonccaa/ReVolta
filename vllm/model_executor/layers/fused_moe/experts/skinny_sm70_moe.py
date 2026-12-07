@@ -38,6 +38,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import round_up
+from vllm.v1.lane.scope import current_scope, in_lane
 
 logger = init_logger(__name__)
 
@@ -49,6 +50,8 @@ _QWEN4_W13_ROWS_TP4 = 256
 _QWEN4_W13_ROWS_TP2 = 512
 
 _SKINNY_PREFILL_WS: dict[torch.device, dict[str, torch.Tensor]] = {}
+# Prefill chunks larger than this run as consecutive kernel launches.
+_PREFILL_CHUNK_ROWS = 8192
 
 
 def _get_skinny_prefill_ws(
@@ -57,17 +60,29 @@ def _get_skinny_prefill_ws(
     num_experts: int,
     inter_dim: int,
 ) -> dict[str, torch.Tensor]:
-    """Lazily grow per-device workspace buffers for skinny_moe_qpn_prefill_sm70."""
-    ws = _SKINNY_PREFILL_WS.get(device)
-    if ws is None:
-        ws = {}
-        _SKINNY_PREFILL_WS[device] = ws
+    """Lazily grow the runner's workspace for skinny_moe_qpn_prefill_sm70.
+
+    The main runner keeps one per device. A prefill lane keeps its own in its
+    scope, reserved before memory profiling (reserve_lane_prefill_workspace).
+    """
+    scope = current_scope() if in_lane() else None
+    ws = _SKINNY_PREFILL_WS.setdefault(device, {}) if scope is None else {}
 
     def _ensure_1d(key: str, size: int, dtype: torch.dtype) -> torch.Tensor:
-        buf = ws.get(key)
+        if scope is None:
+            buf = ws.get(key)
+        else:
+            buf = scope.buffers.get((id(_SKINNY_PREFILL_WS), key))
         if buf is None or buf.numel() < size:
+            if scope is not None and scope.frozen:
+                raise RuntimeError(
+                    f"lane '{scope.name}' has no reserved skinny MoE prefill "
+                    f"workspace {key!r} of {size} elements"
+                )
             buf = torch.empty((size,), dtype=dtype, device=device)
-            ws[key] = buf
+            if scope is not None:
+                scope.buffers[(id(_SKINNY_PREFILL_WS), key)] = buf
+        ws[key] = buf
         return buf
 
     max_tiles = (num_slots + 63) // 64 + num_experts
@@ -660,8 +675,8 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
                 w1, hidden_states, expert_map, apply_router_weight_on_input
             )
             inter_dim = self.adjust_N_for_activation(w1.size(1), activation)
-            for start in range(0, hidden_states.size(0), 8192):
-                end = min(start + 8192, hidden_states.size(0))
+            for start in range(0, hidden_states.size(0), _PREFILL_CHUNK_ROWS):
+                end = min(start + _PREFILL_CHUNK_ROWS, hidden_states.size(0))
                 self._apply_prefill(
                     output[start:end],
                     hidden_states[start:end],
@@ -766,8 +781,8 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             return None
 
         inter_dim = self.adjust_N_for_activation(w1.size(1), activation)
-        for start in range(0, rows, 8192):
-            end = min(start + 8192, rows)
+        for start in range(0, rows, _PREFILL_CHUNK_ROWS):
+            end = min(start + _PREFILL_CHUNK_ROWS, rows)
             out_end = padded_rows if end == rows else end
             self._apply_prefill(
                 ipc_view[start:out_end],
@@ -901,6 +916,22 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
             )
         return self._scale_caches
 
+    def _qwen4_prefill_layer(
+        self,
+        hidden_dim: int,
+        w1: torch.Tensor,
+        top_k: int,
+        activation: MoEActivation,
+    ) -> bool:
+        return (
+            (hidden_dim, w1.size(0), top_k) == (2048, 256, 8)
+            and w1.size(1) in (_QWEN4_W13_ROWS_TP4, _QWEN4_W13_ROWS_TP2)
+            and type(self) is Nvfp4SkinnySm70Experts
+            and activation == MoEActivation.SILU
+            and self.quant_config.gemm1_clamp_limit is None
+            and current_platform.is_device_capability(70)
+        )
+
     def _use_qwen4_prefill(
         self,
         x: torch.Tensor,
@@ -910,14 +941,34 @@ class Nvfp4SkinnySm70Experts(Nvfp4QuantizationEmulationTritonExperts):
     ) -> bool:
         return (
             x.size(0) > 64
-            and (x.size(1), w1.size(0), topk_ids.size(1)) == (2048, 256, 8)
-            and w1.size(1) in (_QWEN4_W13_ROWS_TP4, _QWEN4_W13_ROWS_TP2)
-            and type(self) is Nvfp4SkinnySm70Experts
-            and activation == MoEActivation.SILU
-            and self.quant_config.gemm1_clamp_limit is None
-            and current_platform.is_device_capability(70)
+            and self._qwen4_prefill_layer(x.size(1), w1, topk_ids.size(1), activation)
             and is_forward_context_available()
             and get_forward_context().additional_kwargs.get("qsa_has_prefill", False)
+        )
+
+    def reserve_lane_prefill_workspace(
+        self,
+        hidden_dim: int,
+        w1: torch.Tensor,
+        top_k: int,
+        activation: MoEActivation,
+        max_tokens: int,
+    ) -> None:
+        """Create the running lane's QPN prefill workspace for chunks of up to
+        ``max_tokens`` rows. The lane's warm-up does not reach the QPN prefill
+        (its dummy batches carry no prefill flag), so this runs from the
+        model's lane reserve callback, before memory profiling."""
+        if not (
+            (self._sm70_skinny_pf_prefill or w1.size(1) == _QWEN4_W13_ROWS_TP2)
+            and self._qwen4_prefill_layer(hidden_dim, w1, top_k, activation)
+        ):
+            return
+        rows = min(max_tokens, _PREFILL_CHUNK_ROWS)
+        _get_skinny_prefill_ws(
+            w1.device,
+            rows * top_k,
+            w1.size(0),
+            self.adjust_N_for_activation(w1.size(1), activation),
         )
 
     def _apply_grouped(

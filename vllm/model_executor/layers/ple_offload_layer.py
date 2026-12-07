@@ -242,6 +242,8 @@ class PleOffloadLayer(nn.Module, ABC):
     _keeps_local_tables = False
     _gpu_output_buffer: torch.Tensor
     _sem: CpuGpuSemaphore
+    # Position of this layer's result in a runner's ple_offload_io.
+    _offload_slot: int
 
     def __init_subclass__(cls, **kwargs: object) -> None:
         """Skip subclass initialization in cross-process GPU-worker mode."""
@@ -333,29 +335,46 @@ class PleOffloadLayer(nn.Module, ABC):
         )
 
     def wait_offloaded_output(
-        self, hidden_states: torch.Tensor, num_tokens: int
+        self,
+        hidden_states: torch.Tensor,
+        num_tokens: int,
+        ple_offload_io: tuple | None = None,
     ) -> torch.Tensor:
-        """Wait for the worker's result and return its first ``num_tokens`` rows."""
-        cpu_output = getattr(self, "_cpu_output_buffer", None)
+        """Wait for the worker's result and return its first ``num_tokens`` rows.
+
+        ``ple_offload_io`` is the calling runner's (flags, GPU outputs, CPU
+        outputs), indexed by ``_offload_slot``. It is passed only when a lane
+        is configured: a compiled graph bakes in module attributes, so each
+        runner must hand in its own result tensors. Without it the layer's own
+        tensors (the main channel) are used.
+        """
+        if ple_offload_io is None:
+            flag = self._sem.flag_tensor
+            gpu_output = self._gpu_output_buffer
+            cpu_output = getattr(self, "_cpu_output_buffer", None)
+        else:
+            flags, gpu_outputs, cpu_outputs = ple_offload_io
+            flag = flags[self._offload_slot]
+            gpu_output = gpu_outputs[self._offload_slot]
+            cpu_output = cpu_outputs[self._offload_slot]
         if cpu_output is None:
-            torch.ops.vllm.ple_offload_wait(
-                self._sem.flag_tensor, self._gpu_output_buffer, hidden_states
-            )
+            torch.ops.vllm.ple_offload_wait(flag, gpu_output, hidden_states)
         else:
             torch.ops.vllm.ple_offload_wait(
-                self._sem.flag_tensor,
-                self._gpu_output_buffer,
+                flag,
+                gpu_output,
                 hidden_states,
                 cpu_output,
                 num_tokens,
             )
-        return self._gpu_output_buffer[:num_tokens]
+        return gpu_output[:num_tokens]
 
     def forward(
         self,
         hidden_states: torch.Tensor,
         input_ids: torch.Tensor,
         *args: object,
+        ple_offload_io: tuple | None = None,
         **kwargs: object,
     ) -> torch.Tensor:
         """Wait for an offloaded result or delegate to ``forward_impl``."""
@@ -365,8 +384,16 @@ class PleOffloadLayer(nn.Module, ABC):
             if self._keeps_local_tables:
                 # The layer gathers its resident rows itself and merges the
                 # worker's rows through wait_offloaded_output.
-                return self.forward_impl(hidden_states, input_ids, *args, **kwargs)
-            return self.wait_offloaded_output(hidden_states, input_ids.shape[0])
+                return self.forward_impl(
+                    hidden_states,
+                    input_ids,
+                    *args,
+                    ple_offload_io=ple_offload_io,
+                    **kwargs,
+                )
+            return self.wait_offloaded_output(
+                hidden_states, input_ids.shape[0], ple_offload_io
+            )
         return self.forward_impl(hidden_states, input_ids, *args, **kwargs)
 
     def release_offloaded_output(

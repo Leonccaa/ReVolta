@@ -301,7 +301,7 @@ def test_qwen38_hybrid_ple_decode_uses_local_module(monkeypatch) -> None:
 
 
 def test_qwen38_hybrid_ple_skips_decode_offload_request(monkeypatch) -> None:
-    from vllm.v1.ple_offload.connector import PleOffloadConnector
+    from vllm.v1.ple_offload.connector import _Channel
 
     set_lazy_env(monkeypatch, "VLLM_SM70_QWEN38_HYBRID_PLE", "1")
     launches: list[tuple[int, int]] = []
@@ -309,12 +309,8 @@ def test_qwen38_hybrid_ple_skips_decode_offload_request(monkeypatch) -> None:
         _launch=lambda num_reqs, num_tokens: launches.append((num_reqs, num_tokens))
     )
 
-    PleOffloadConnector.prepare_forward(
-        connector, 1, 1, dummy_run=False, use_local_model=True
-    )
-    PleOffloadConnector.prepare_forward(
-        connector, 1, 8192, dummy_run=False, use_local_model=False
-    )
+    _Channel.prepare_forward(connector, 1, 1, dummy_run=False, use_local_model=True)
+    _Channel.prepare_forward(connector, 1, 8192, dummy_run=False, use_local_model=False)
 
     assert launches == [(1, 8192)]
 
@@ -377,14 +373,14 @@ def test_qwen38_shared_defaults_match_operator_admission(
 
 @pytest.mark.parametrize("tokens", [1, 5])
 def test_hybrid_ple_admits_target_decode_widths(monkeypatch, tokens):
-    from vllm.v1.ple_offload.connector import PleOffloadConnector
+    from vllm.v1.ple_offload.connector import _Channel
 
     monkeypatch.setenv("VLLM_SM70_QWEN38_HYBRID_PLE", "1")
     launches = []
     connector = SimpleNamespace(_launch=lambda *args: launches.append(args))
-    PleOffloadConnector.prepare_forward(connector, 1, tokens, False, True)
+    _Channel.prepare_forward(connector, 1, tokens, False, True)
     assert launches == []
-    PleOffloadConnector.prepare_forward(connector, 1, tokens, False, False)
+    _Channel.prepare_forward(connector, 1, tokens, False, False)
     assert launches == [(1, tokens)]
 
 

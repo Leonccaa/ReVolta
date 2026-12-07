@@ -1237,13 +1237,8 @@ class UnitSsdStore:
             else:
                 handles[key] = handle
         kinds = tuple(self.table.kind_for_key(key) for key in missing)
-        cost = sum(self.table.page_slots(kind) for kind in kinds) + sum(
-            self.table.reclaimable_slots(self.table.get(h)) for h in handles.values()
-        )
-        if self.table.net_headroom() < cost:
-            pins.close()
-            self.events["prefetch_no_headroom"] += 1
-            return False
+        # Pin resident sources before the ledger measures headroom and reclaims
+        # retired history bindings for the missing pages.
         for handle in handles.values():
             self.table.pin(handle, owner)
         ledger = self.table.reservation_ledger
@@ -1251,10 +1246,15 @@ class UnitSsdStore:
             len(missing), "unit_prefetch", writeback=False, kinds=kinds
         )
         if fresh is None:
+            no_headroom = self.table.net_headroom() < sum(
+                self.table.page_slots(kind) for kind in kinds
+            )
             for handle in handles.values():
                 self.table.release(handle, owner)
             pins.close()
-            self.events["prefetch_reservation_failed"] += 1
+            self.events[
+                "prefetch_no_headroom" if no_headroom else "prefetch_reservation_failed"
+            ] += 1
             return False
         for key, handle in zip(missing, fresh):
             self.table.install_loading(handle, key)
@@ -1598,15 +1598,15 @@ class UnitSsdStore:
             self.manifest_paths.values()
         )
         pages = tuple(self.cache._pages.items())
-        current_roots = tuple(
-            path + os.sep
-            for path in (
-                f"{self.ssd._tier.file_mapper.base_path}_r"
-                f"{self.ssd._tier.file_mapper.rank}",
-                f"{self.ssd._component_tier.file_mapper.base_path}_r"
-                f"{self.ssd._component_tier.file_mapper.rank}",
-                self.directory,
-            )
+
+        def tier_root(tier) -> str:
+            mapper = tier.file_mapper
+            return f"{mapper.base_path}_r{mapper.rank}{os.sep}"
+
+        main_root = tier_root(self.ssd._tier)
+        component_roots = (
+            tier_root(self.ssd._component_tier),
+            self.directory + os.sep,
         )
         orphans: Counter[str] = Counter()
         for path, size in pages:
@@ -1614,14 +1614,20 @@ class UnitSsdStore:
                 orphans["ssd_temporary_bytes"] += size
             elif path not in referenced:
                 orphans["ssd_orphan_bytes"] += size
-                category = (
-                    "current_namespace_no_manifest"
-                    if path.startswith(current_roots)
-                    else "old_namespace_referenced"
-                    if self.cache._pins.get(path) or path in self.cache._writing
-                    else "old_namespace_zero_ref"
-                )
-                orphans[f"ssd_orphan_{category}_bytes"] += size
+                # Single MAIN pages stay readable and are evicted first;
+                # unreferenced component files are unreadable after restart.
+                if path.startswith(main_root):
+                    orphans["ssd_unmanifested_main_bytes"] += size
+                elif path.startswith(component_roots):
+                    orphans["ssd_unreferenced_component_bytes"] += size
+                elif self.cache._pins.get(path) or path in self.cache._writing:
+                    orphans["ssd_orphan_old_namespace_referenced_bytes"] += size
+                else:
+                    orphans["ssd_orphan_old_namespace_zero_ref_bytes"] += size
+        orphans["ssd_orphan_current_namespace_no_manifest_bytes"] = (
+            orphans["ssd_unmanifested_main_bytes"]
+            + orphans["ssd_unreferenced_component_bytes"]
+        )
         return {
             **self.credit.snapshot(),
             **self.events,
@@ -1647,6 +1653,8 @@ class UnitSsdStore:
                     "ssd_orphan_old_namespace_zero_ref_bytes",
                     "ssd_orphan_old_namespace_referenced_bytes",
                     "ssd_orphan_current_namespace_no_manifest_bytes",
+                    "ssd_unmanifested_main_bytes",
+                    "ssd_unreferenced_component_bytes",
                 )
             },
             "ssd_inflight_write_bytes": self.ssd._inflight_write_bytes,

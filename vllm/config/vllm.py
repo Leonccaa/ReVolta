@@ -37,6 +37,7 @@ from .ec_transfer import ECTransferConfig
 from .kernel import KernelConfig
 from .kv_events import KVEventsConfig
 from .kv_transfer import KVTransferConfig
+from .lane import PrefillLaneConfig
 from .load import LoadConfig
 from .lora import LoRAConfig
 from .mamba import MambaConfig
@@ -1293,6 +1294,8 @@ class VllmConfig:
     """Mamba configuration."""
     kernel_config: KernelConfig = Field(default_factory=KernelConfig)
     """Kernel configuration."""
+    prefill_lane_config: PrefillLaneConfig = Field(default_factory=PrefillLaneConfig)
+    """Same-GPU prefill lane configuration."""
     lora_config: LoRAConfig | None = None
     """LoRA configuration."""
     speculative_config: SpeculativeConfig | None = None
@@ -1472,6 +1475,13 @@ class VllmConfig:
             vllm_factors.append(self.kernel_config.compute_hash())
         else:
             vllm_factors.append(None)
+        from vllm.v1.lane import prefill_lane_chunk_tokens
+
+        if prefill_lane_chunk_tokens(self) > 0:
+            # The prefill lane changes compiled graphs (MTP hidden-state op,
+            # PLE offload io inputs). Added only when on, so the key with the
+            # lane off stays what it was.
+            vllm_factors.append("prefill_lane")
         if self.kv_transfer_config:
             vllm_factors.append(self.kv_transfer_config.compute_hash())
         else:
@@ -2105,36 +2115,50 @@ class VllmConfig:
         revolta_profile_enabled = False
         qwen_qsa_profile = False
         interconnect_mode: InterconnectMode = "pex_p2p"
+        # The frontend sees the placement of local single-replica TP4 only;
+        # elsewhere its PCIe modes are fallbacks, also on NVLink.
+        topology_mode: InterconnectMode | None = None
         # Unregistered models are never admitted and take the no-op hooks.
         model_profile = (
             get_revolta_model_profile(self.model_config) or RevoltaModelProfile
         )
         if not self.is_speculative_draft:
+            device_ids = local_tp4_device_ids(self.parallel_config)
             ctx = revolta_profile_context(
                 self.model_config,
                 self.parallel_config.tensor_parallel_size,
                 disable_custom_all_reduce=self.parallel_config.disable_custom_all_reduce,
                 serving=revolta_hybrid_serving or revolta_profile_serving,
-                device_ids=local_tp4_device_ids(self.parallel_config),
+                device_ids=device_ids,
                 decode_context_parallel_size=(
                     self.parallel_config.decode_context_parallel_size
                 ),
             )
             interconnect_mode = ctx.interconnect_mode
+            if device_ids or interconnect_mode == "nvlink":
+                topology_mode = interconnect_mode
             if ctx.admitted:
                 revolta_profile_enabled = True
                 model_profile.refine_config(self, ctx)
                 qwen_qsa_profile = model_profile.QWEN_QSA_POLICY
+            self.prefill_lane_config.resolve(
+                model_profile.prefill_lane_defaults(ctx) if ctx.admitted else {}
+            )
             apply_revolta_kernel_profile(self.kernel_config, enabled=qwen_qsa_profile)
-        nvlink_profile = (
+        speculative_profile = (
             qwen_qsa_profile
             and self.speculative_config is not None
             and self.speculative_config.method in ("mtp", "dflash")
-            and model_profile.nvlink_auto_profile(self.model_config, interconnect_mode)
+        )
+        nvlink_profile = speculative_profile and model_profile.nvlink_auto_profile(
+            self.model_config, interconnect_mode
+        )
+        hc_sp_profile = speculative_profile and model_profile.hc_sp_default(
+            self.model_config, topology_mode
         )
         hc_sp_explicit = self.parallel_config.enable_hc_sp is not None
         if not hc_sp_explicit:
-            self.parallel_config.enable_hc_sp = nvlink_profile
+            self.parallel_config.enable_hc_sp = hc_sp_profile
         if self.kernel_config.qsa_dcp_index_shard is None:
             self.kernel_config.qsa_dcp_index_shard = False
             spec = self.speculative_config
@@ -2481,6 +2505,7 @@ class VllmConfig:
                 )
         if nvlink_profile:
             config_values.update(apply_revolta_nvlink_kernel_profile(self))
+        if hc_sp_profile:
             config_values["enable_hc_sp"] = {
                 "value": self.parallel_config.enable_hc_sp,
                 "source": "explicit" if hc_sp_explicit else "profile",

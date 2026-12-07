@@ -829,12 +829,32 @@ class MessageQueue:
                         all_buffers.append(buf[buf_offset:offset])
                     obj = pickle.loads(all_buffers[0], buffers=all_buffers[1:])
             if overflow:
-                obj = MessageQueue.recv(self.local_socket, timeout)
+                obj = self._recv_overflow(timeout)
         elif self._is_remote_reader:
             obj = MessageQueue.recv(self.remote_socket, timeout)
         else:
             raise RuntimeError("Only readers can dequeue")
         return obj
+
+    def _recv_overflow(self, timeout: float | None) -> Any:
+        """Receive an overflowed message over the local socket; a shutdown
+        (cancel ping) ends the wait as it does for the shared-memory read, so
+        a writer that died after flagging the overflow cannot hold the reader
+        until its timeout."""
+        cond = self._spin_condition
+        # Every local reader is built with the reader side of a SpinCondition.
+        assert cond is not None and cond.is_reader
+        poller = zmq.Poller()
+        poller.register(self.local_socket, zmq.POLLIN)
+        poller.register(cond.read_cancel_socket, zmq.POLLIN)
+        timeout_ms = None if timeout is None else int(timeout * 1000)
+        events = dict(poller.poll(timeout=timeout_ms))
+        if self.local_socket in events:
+            recv, *recv_oob = self.local_socket.recv_multipart(copy=False)
+            return pickle.loads(recv, buffers=recv_oob)
+        if self.shutting_down or cond.read_cancel_socket in events:
+            raise RuntimeError("cancelled")
+        raise TimeoutError
 
     @staticmethod
     def recv(socket: zmq.Socket, timeout: float | None) -> Any:

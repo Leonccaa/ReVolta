@@ -10,7 +10,10 @@ from typing import TYPE_CHECKING, Any
 
 from vllm.logger import init_logger
 from vllm.revolta_profiles import qwen_qsa
-from vllm.revolta_profiles.base import RevoltaModelProfile, RevoltaProfileContext
+from vllm.revolta_profiles.base import (
+    RevoltaModelProfile,
+    RevoltaProfileContext,
+)
 
 if TYPE_CHECKING:
     from vllm.config.vllm import VllmConfig
@@ -52,6 +55,19 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
     MM_LIMITS = {"image": 16, "video": 1}
     # Dynamic DFlash2 schedule with seven drafts.
     DFLASH2_K7_SCHEDULE = [(1, 3, 7), (4, 4, 3), (5, 8, 4)]
+
+    @classmethod
+    def prefill_lane_defaults(cls, ctx: RevoltaProfileContext) -> dict[str, Any]:
+        # The largest main-path kernels that need all their CTAs at once, on
+        # V100 (cuobjdump of csrc): the cooperative HC kernels (MTP draft HC at
+        # 10 rows: 160 CTAs, 8 per SM; M = 1 up/mix push: 160 CTAs, 8 per SM)
+        # take 20 SMs; the NVLink HC LL up kernels take at most 13.
+        # Restricted-tier chunks of three 1632-token state blocks: the
+        # peer-copy lane pays a fixed number of synchronizations per chunk.
+        return {
+            "main_coresident_sms": 20,
+            "chunk_tokens": 4896,
+        }
 
     @classmethod
     def has_qsa_capability(cls, model_config: Any) -> bool:
@@ -105,6 +121,14 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
                 getattr(model_config, "quantization", None) == "awq"
                 or revolta_profile.has_nvfp4_weights(model_config)
             )
+        )
+
+    @classmethod
+    def hc_sp_default(cls, model_config: Any, mode: "InterconnectMode | None") -> bool:
+        """Also on PCIe, with or without P2P (without P2P it was not
+        measured). Figures in docs/getting-started.md (Launch)."""
+        return mode in ("pex_p2p", "no_p2p") or super().hc_sp_default(
+            model_config, mode
         )
 
     @classmethod

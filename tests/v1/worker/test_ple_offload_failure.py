@@ -235,10 +235,10 @@ def test_resident_only_cascade_h2d_selects_each_target_device(monkeypatch, num_t
     runner._clamp_input_ids = False
     runner._layers = {"ple": layer}
     targets = [target(rank) for rank in range(4)]
-    runner._worker_targets = {0: {"ple": targets}}
-    runner._pinned_bufs = {0: {"ple": torch.full((8, 4), 77, dtype=torch.uint8)}}
+    runner._worker_targets = {(0, 0): {"ple": targets}}
+    runner._pinned_bufs = {(0, 0): {"ple": torch.full((8, 4), 77, dtype=torch.uint8)}}
     runner._input_bufs = {
-        0: worker.PleOffloadInputBuffers(
+        (0, 0): worker.PleOffloadInputBuffers(
             torch.ones(num_tokens, dtype=torch.int32),
             torch.tensor([0, num_tokens]),
             None,

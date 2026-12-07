@@ -77,6 +77,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         global_ranks: list[int] | None = None,
         global_world_size: int | None = None,
         tcp_store_group: StatelessProcessGroup | None = None,
+        nccl_max_ctas: int | None = None,
     ):
         super().__init__(
             cpu_group,
@@ -86,7 +87,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
             global_ranks,
             global_world_size,
         )
-        if "tp" not in unique_name:
+        # Match the group name exactly (as upstream vLLM does) so other groups
+        # whose names contain "tp", such as the prefill lane's "tp_lane", do
+        # not enable TP-only backends.
+        if unique_name.split(":")[0] != "tp":
             # custom allreduce or torch symm mem can be used only by tp
             use_custom_allreduce = False
             use_top1_custom_ar = False
@@ -139,6 +143,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             self.pynccl_comm = PyNcclCommunicator(
                 group=self.cpu_group if tcp_store_group is None else tcp_store_group,
                 device=self.device,
+                max_ctas=nccl_max_ctas,
             )
             if is_symmetric_memory_enabled():
                 register_nccl_symmetric_ops(self.pynccl_comm)
@@ -260,7 +265,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             )
 
         if (
-            "tp" in unique_name
+            unique_name.split(":")[0] == "tp"
             and self.ca_comm is None
             and not use_custom_allreduce
             and self.world_size == 4

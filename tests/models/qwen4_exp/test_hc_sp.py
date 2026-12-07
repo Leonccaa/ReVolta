@@ -494,11 +494,21 @@ def test_lane_sp_view_release_removes_its_compile_hook():
     # The view's bytecode hook would keep it (and its compiled code) alive
     # after the lane stops.
     cleaned: list[bool] = []
+
+    def compiled(seconds):
+        compilation = SimpleNamespace(compilation_time=seconds)
+        return SimpleNamespace(compilation_config=compilation)
+
     lm = object.__new__(model.Qwen4ExpForCausalLM)
-    view = SimpleNamespace(cleanup=lambda: cleaned.append(True))
+    view = SimpleNamespace(
+        cleanup=lambda: cleaned.append(True), vllm_config=compiled(3.0)
+    )
+    object.__setattr__(lm, "_hc_sp_model", SimpleNamespace(vllm_config=compiled(5.0)))
     object.__setattr__(lm, "_hc_sp_lane_model", view)
     lm.release_hc_sp_lane_model()
     assert cleaned == [True] and "_hc_sp_lane_model" not in lm.__dict__
+    # The lane view's compile time stays in the total.
+    assert lm.get_specialized_compilation_time() == 8.0
     lm.release_hc_sp_lane_model()
     assert cleaned == [True]
 

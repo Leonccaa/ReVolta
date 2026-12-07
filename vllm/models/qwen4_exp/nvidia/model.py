@@ -1575,10 +1575,16 @@ class Qwen4ExpForCausalLM(
 
     def release_hc_sp_lane_model(self) -> None:
         """Drop the lane's view once the lane has stopped: its compile hook
-        would keep it alive."""
-        view = self.__dict__.pop("_hc_sp_lane_model", None)
-        if view is not None:
-            view.cleanup()
+        would keep it alive. Its compile time stays counted, with the main
+        path's view."""
+        view = self.__dict__.get("_hc_sp_lane_model")
+        if view is None:
+            return
+        self._hc_sp_model.vllm_config.compilation_config.compilation_time += (
+            view.vllm_config.compilation_config.compilation_time
+        )
+        view.cleanup()
+        del self.__dict__["_hc_sp_lane_model"]
 
     def _hc_sp_compile_config(self) -> VllmConfig:
         config = copy.copy(self.vllm_config)

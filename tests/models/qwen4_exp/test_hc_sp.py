@@ -150,6 +150,8 @@ def test_target_restores_global_outputs(monkeypatch, draft, vision):
     backbone._mtp_hidden_buffer = (
         torch.full((rows + 3, width * 2), -1.0) if draft == "mtp" else None
     )
+    # No prefill lane: the MTP hidden rows are stored in place.
+    backbone._mtp_hidden_store_op = False
     x = torch.arange(rows * width, dtype=torch.float32).reshape(rows, width)
     ids = torch.arange(rows)
     positions = ids.expand(3, -1) if vision else ids

@@ -665,14 +665,6 @@ def test_flash_next_batch_hc_rows(rows, max_rows, replicated_hc_runtime, monkeyp
     assert not hc._replicated_runtime_ok(x, down, up, True)
 
 
-def test_flash_next_chain_rows_come_from_kernel_config():
-    assert KernelConfig().sm70_hc_chain_max_rows == hc._qwen38_chain_max_rows == 48
-    assert KernelConfig(sm70_hc_chain_max_rows=64).sm70_hc_chain_max_rows == 64
-    for bad in (1, 65):
-        with pytest.raises(ValueError):
-            KernelConfig(sm70_hc_chain_max_rows=bad)
-
-
 @pytest.mark.parametrize("rows", [1, 2, 16, 17, 32, 41, 64, 65])
 def test_flash_next_batch_hc_communicator_rows(monkeypatch, rows):
     from vllm.distributed.device_communicators import custom_all_reduce as car

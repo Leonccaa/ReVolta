@@ -193,7 +193,10 @@ def test_lane_adopts_the_shared_dflash_draft(monkeypatch):
     main_spec.draft_attn_layer_names = {"draft.layers.0.self_attn.attn"}
     runner = object.__new__(prefill.PrefillLaneRunner)
     runner.main = SimpleNamespace(
-        model=object(), speculator=main_spec, _ple_offload_connector=None
+        model=object(),
+        speculator=main_spec,
+        _ple_offload_connector=None,
+        _hc_sp_enabled=False,
     )
     runner.speculator = _dflash_speculator()
     runner.vllm_config = runner.encoder_cache = None

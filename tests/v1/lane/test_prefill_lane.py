@@ -54,12 +54,20 @@ def _contiguous(chunks, start, end):
 
 
 def test_chunks_on_state_blocks():
-    # 816-token state blocks, 4096-token chunks: stride 4080 (5 blocks). The
-    # scheduler's end is a state checkpoint (12 blocks).
+    # 816-token state blocks: one block per planned chunk. The scheduler's
+    # end is a state checkpoint (12 blocks).
     end = 12 * 816
     chunks = plan_chunks(0, end, limit=4096, state_block_size=816)
-    assert [hi for _, hi in chunks] == [4080, 8160, end]
+    assert [hi for _, hi in chunks] == [816 * k for k in range(1, 13)]
     _contiguous(chunks, 0, end)
+    # Each forward merges blocks up to its tier's limit: 4096 takes five
+    # (4080), 8192 ten (8160).
+    for limit, ends in ((4096, [4080, 8160, end]), (8192, [8160, end])):
+        got, i = [], 0
+        while i < len(chunks):
+            i = next_chunk_end(chunks, i, limit)
+            got.append(chunks[i - 1][1])
+        assert got == ends
 
 
 def test_all_chunks_within_bounds():
@@ -111,12 +119,18 @@ def test_aligned_chunk_sizes(limit, block, sizes):
 
 @pytest.mark.parametrize("limit, block", [(8192, 1072), (4896, 1632), (1000, 1072)])
 def test_aligned_jobs_plan_only_aligned_chunk_sizes(limit, block):
-    # What the restricted tiers warm up covers every chunk such jobs plan.
+    # What a tier warms up covers every forward such jobs run on it: the
+    # planned chunks merged up to the tier's limit.
     sizes = set(aligned_chunk_sizes(limit, block))
     for start in range(0, 6 * block, block):
         for end in range(start + block, start + 30 * block, block):
             chunks = plan_chunks(start, end, limit=limit, state_block_size=block)
-            assert chunks and {hi - lo for lo, hi in chunks} <= sizes
+            assert chunks
+            i = 0
+            while i < len(chunks):
+                j = next_chunk_end(chunks, i, limit)
+                assert chunks[j - 1][1] - chunks[i][0] in sizes
+                i = j
 
 
 def test_ranges_that_cannot_be_split_are_refused():
@@ -796,39 +810,44 @@ def test_lane_off_with_hcx(monkeypatch):
 def _stub_peer_copy_queries(monkeypatch, reachable=True, pairwise=None):
     from vllm.v1.lane import prefill
 
-    monkeypatch.setattr(prefill, "_peers_reachable", lambda d, t: reachable)
-    monkeypatch.setattr(prefill, "_default_pairwise_min_kib", lambda: pairwise)
+    monkeypatch.setattr(prefill, "_peer_access", lambda d, t: (reachable, None))
+    monkeypatch.setattr(prefill, "_default_pairwise_min_kib", lambda nvlink: pairwise)
 
 
 @pytest.mark.parametrize(
-    "ca_comm,expected",
+    "ca_comm,nvlink,expected",
     [
-        (SimpleNamespace(disabled=False, interconnect_mode="pex_p2p"), 1024),
-        (SimpleNamespace(disabled=False, interconnect_mode="tp2_pex_p2p"), 1024),
-        (SimpleNamespace(disabled=False, interconnect_mode="nvlink"), None),
-        # A group without P2P (or custom all-reduce off by policy) stays
-        # disabled; its mode is no_p2p.
-        (SimpleNamespace(disabled=True, interconnect_mode="no_p2p"), None),
-        (None, None),
+        # Custom all-reduce on: its interconnect mode decides.
+        (SimpleNamespace(disabled=False, interconnect_mode="pex_p2p"), None, 1024),
+        (SimpleNamespace(disabled=False, interconnect_mode="tp2_pex_p2p"), None, 1024),
+        (SimpleNamespace(disabled=False, interconnect_mode="nvlink"), None, None),
+        # Off (by policy, or a group without P2P: disabled, mode no_p2p), or
+        # absent: the platform's NVLink check from the IPC probe decides. On
+        # PCIe the lane's SP reduce-scatters still exchange in pairs.
+        (SimpleNamespace(disabled=True, interconnect_mode="no_p2p"), False, 1024),
+        (SimpleNamespace(disabled=True, interconnect_mode="no_p2p"), True, None),
+        (None, False, 1024),
+        (None, True, None),
     ],
 )
-def test_pairwise_default_follows_the_main_path_interconnect(
-    monkeypatch, ca_comm, expected
+def test_pairwise_default_follows_the_interconnect(
+    monkeypatch, ca_comm, nvlink, expected
 ):
     from vllm.distributed import parallel_state
     from vllm.v1.lane import prefill
 
     tp = SimpleNamespace(device_communicator=SimpleNamespace(ca_comm=ca_comm))
     monkeypatch.setattr(parallel_state, "get_tp_group", lambda: tp)
-    assert prefill._default_pairwise_min_kib() == expected
+    assert prefill._default_pairwise_min_kib(nvlink) == expected
 
 
-def _peer_access_world(monkeypatch, ca_comm, probe, rank, peer_answers):
-    """One TP rank of two (devices 3 and 5) running _peers_reachable with a
-    30 s CPU group timeout; the other rank's contributions to the two
-    gathers are given."""
+def _peer_access_world(monkeypatch, ca_comm, probe, rank, peer_answers, nvlink=False):
+    """One TP rank of two (devices 3 and 5, physical 13 and 15) running
+    _peer_access with a 30 s CPU group timeout; the other rank's
+    contributions to the two gathers are given."""
     from vllm.distributed import parallel_state
     from vllm.distributed.device_communicators import all_reduce_utils
+    from vllm.platforms import current_platform
     from vllm.v1.lane import prefill
 
     tp = SimpleNamespace(
@@ -837,7 +856,7 @@ def _peer_access_world(monkeypatch, ca_comm, probe, rank, peer_answers):
         rank_in_group=rank,
         cpu_group=None,
     )
-    probes: list[tuple[list[int], float]] = []
+    probes: list[tuple[list[int], float | None]] = []
     gathers = iter([3 if rank else 5, peer_answers])
 
     def fresh(indices, timeout_s):
@@ -850,12 +869,22 @@ def _peer_access_world(monkeypatch, ca_comm, probe, rank, peer_answers):
         other = next(gathers)
         out[:] = [obj, other] if rank == 0 else [other, obj]
 
+    def fully_connected(ids):
+        probes.append((list(ids), None))
+        if isinstance(nvlink, Exception):
+            raise nvlink
+        return nvlink
+
     monkeypatch.setattr(parallel_state, "get_tp_group", lambda: tp)
     monkeypatch.setattr(all_reduce_utils, "gpu_p2p_access_check_fresh", fresh)
+    monkeypatch.setattr(current_platform, "is_fully_connected", fully_connected)
+    monkeypatch.setattr(
+        current_platform, "device_id_to_physical_device_id", lambda i: i + 10
+    )
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
     monkeypatch.setattr(prefill.logger, "warning", lambda *a: None)
     device = torch.device("cuda", 5 if rank else 3)
-    return prefill._peers_reachable(device, 30.0), probes
+    return prefill._peer_access(device, 30.0), probes
 
 
 @pytest.mark.parametrize(
@@ -872,17 +901,28 @@ def _peer_access_world(monkeypatch, ca_comm, probe, rank, peer_answers):
     ],
 )
 def test_peer_access_check_on_rank0(monkeypatch, ca_comm, probe, expected, probed):
-    # The probe stays within half of the CPU group's 30 s timeout.
-    reachable, probes = _peer_access_world(monkeypatch, ca_comm, probe, 0, None)
+    # The probe stays within half of the CPU group's 30 s timeout; the NVLink
+    # check takes the physical GPUs.
+    (reachable, nvlink), probes = _peer_access_world(
+        monkeypatch, ca_comm, probe, 0, None
+    )
     assert reachable is expected
-    assert probes == ([([3, 5], 15.0)] if probed else [])
+    assert probes == ([([3, 5], 15.0), ([13, 15], None)] if probed else [])
+    assert nvlink is (False if probed else None)
 
 
-@pytest.mark.parametrize("answer", [True, False])
+@pytest.mark.parametrize("nvlink, expected", [(True, True), (RuntimeError(), False)])
+def test_peer_access_nvlink_check_on_rank0(monkeypatch, nvlink, expected):
+    # A failed NVLink query counts as no NVLink, as for custom all-reduce.
+    (_, found), _ = _peer_access_world(monkeypatch, None, True, 0, None, nvlink)
+    assert found is expected
+
+
+@pytest.mark.parametrize("answer", [(True, False), (False, True)])
 def test_peer_access_check_on_rank1_takes_rank0s_answer(monkeypatch, answer):
     # Rank 1 does not probe; it returns what rank 0 found.
-    reachable, probes = _peer_access_world(monkeypatch, None, True, 1, answer)
-    assert reachable is answer and probes == []
+    found, probes = _peer_access_world(monkeypatch, None, True, 1, answer)
+    assert found == answer and probes == []
 
 
 def test_peer_copy_lane_groups_take_no_nccl_cap(monkeypatch):
@@ -949,6 +989,35 @@ def test_lane_sets_switch_interval_and_one_step(monkeypatch):
     with pytest.raises(Stop):
         PrefillLane.create(main, vllm_config)
     assert calls[2]["pairwise_min_bytes"] == 1024 << 10
+
+
+@pytest.mark.parametrize("nvlink, expected", [(False, 1024 << 10), (True, None)])
+def test_pcie_lane_pairs_without_custom_all_reduce(monkeypatch, nvlink, expected):
+    # The main path's custom all-reduce off on PCIe (no interconnect mode to
+    # read): the IPC probe's NVLink check still turns pairwise exchange on,
+    # so the lane's SP reduce-scatters pair as with it on.
+    from vllm.distributed import parallel_state
+    from vllm.v1.lane import prefill
+
+    class Stop(Exception):
+        pass
+
+    calls: list[dict] = []
+
+    def init_lane(nccl_max_ctas=None, peer_copy=None):
+        calls.append(peer_copy)
+        raise Stop
+
+    _stub_partitions(monkeypatch, [])
+    main, vllm_config, _ = _declared_main(monkeypatch, lambda flag: flag)
+    monkeypatch.setattr(prefill, "_peer_access", lambda d, t: (True, nvlink))
+    tp = SimpleNamespace(device_communicator=SimpleNamespace(ca_comm=None))
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: tp)
+    vllm_config.prefill_lane_config.comm_backend = "peer_copy"
+    monkeypatch.setattr(parallel_state, "init_tp_lane_group", init_lane)
+    with pytest.raises(Stop):
+        PrefillLane.create(main, vllm_config)
+    assert calls[0].get("pairwise_min_bytes") == expected
 
 
 def test_comm_timer_splits_inside_and_between(monkeypatch):
@@ -1022,10 +1091,30 @@ def test_lane_shutdown_restores_the_switch_interval(monkeypatch):
     lane.runtime = SimpleNamespace(shutdown=lambda stop_jobs: None)
     lane._watchdog_stop = threading.Event()
     lane._switch_interval_before = 0.005
-    lane.runner = SimpleNamespace(host_history=None)
+    lane.runner = SimpleNamespace(host_history=None, _hc_sp_enabled=False)
     lane.scope = SimpleNamespace(state=SimpleNamespace(clear=lambda: None))
     lane.shutdown()
     assert intervals == [0.005]
+
+
+def test_lane_shutdown_releases_its_sp_view(monkeypatch):
+    # A lane that stops (also when it turns itself off after its warm-up)
+    # drops its compiled SP view once its thread has exited.
+    import threading
+
+    from vllm.distributed import parallel_state
+
+    monkeypatch.setattr(parallel_state, "abort_tp_lane_collectives", lambda: None)
+    order: list[str] = []
+    lane = object.__new__(PrefillLane)
+    lane.runtime = SimpleNamespace(shutdown=lambda stop_jobs: order.append("join"))
+    lane._watchdog_stop = threading.Event()
+    lane._switch_interval_before = None
+    model = SimpleNamespace(release_hc_sp_lane_model=lambda: order.append("release"))
+    lane.runner = SimpleNamespace(host_history=None, _hc_sp_enabled=True, model=model)
+    lane.scope = SimpleNamespace(state=SimpleNamespace(clear=lambda: None))
+    lane.shutdown()
+    assert order == ["join", "release"]
 
 
 def test_lane_off_on_every_rank_when_one_rank_fails(monkeypatch):
@@ -1195,3 +1284,111 @@ def test_small_chunk_limit_turns_the_lane_off():
     # Full-GPU chunks default to max_num_batched_tokens.
     assert prefill_lane_chunk_limits(cfg) == (2048, 8192)
     assert prefill_lane_chunk_tokens(cfg) == 8192
+
+
+@pytest.mark.parametrize(
+    "main_sp, has_hook, expected",
+    [(True, True, True), (False, True, False), (True, False, False)],
+)
+def test_lane_runner_takes_its_own_sp_view(monkeypatch, main_sp, has_hook, expected):
+    # The lane builds its own HC sequence-parallel view (compiled later by its
+    # warm-up on the lane thread) only where the main runner runs SP and the
+    # model offers a lane view.
+    from vllm.v1.lane import prefill
+
+    calls: list[str] = []
+    model = SimpleNamespace()
+    if has_hook:
+        model.prepare_hc_sp_lane_model = lambda: calls.append("lane view")
+    runner = object.__new__(PrefillLaneRunner)
+    runner.main = SimpleNamespace(
+        model=model, _hc_sp_enabled=main_sp, _ple_offload_connector=None
+    )
+    runner.speculator = None
+    runner.vllm_config = runner.encoder_cache = None
+    runner.device = torch.device("cpu")
+    monkeypatch.setattr(prefill, "init_model_state", lambda *a: SimpleNamespace())
+    runner.load_model()
+    assert runner._hc_sp_enabled is expected
+    assert calls == (["lane view"] if expected else [])
+
+
+@pytest.mark.parametrize(
+    "sp, tokens, chunks",
+    [
+        (True, 7504, [(7504, True), (7504, False)]),  # SP view, then plain
+        (True, 3216, [(3216, True)]),  # under 4096: the plain model only
+        (False, 7504, [(7504, False)]),
+    ],
+)
+def test_lane_warmup_covers_both_forward_paths(sp, tokens, chunks):
+    runner = object.__new__(PrefillLaneRunner)
+    runner._hc_sp_enabled = sp
+    seen: list[tuple[int, bool]] = []
+    # The SP view's profile peak is lower than the plain model's.
+    peaks = {(7504, True): 100, (3216, True): 50}
+    peaks[(7504, False)] = 300 if sp else 100
+
+    def chunk(num_tokens, profile):
+        seen.append((num_tokens, runner._hc_sp_enabled))
+        return peaks[(num_tokens, runner._hc_sp_enabled)]
+
+    runner._warmup_chunk = chunk
+    assert runner.warmup(tokens, True) == max(peaks[c] for c in chunks)
+    assert seen == chunks
+    assert runner._hc_sp_enabled is sp
+
+
+@pytest.mark.parametrize("profile", [True, False])
+def test_lane_warmup_chunks_select_sp_before_and_after_the_kv_cache(
+    monkeypatch, profile
+):
+    # A dummy batch is no prefill: both warm-up phases ask for the SP view
+    # explicitly, so the one after the KV cache (attention included, in every
+    # tier's context) runs it too, not the plain model twice.
+    import numpy as np
+
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.v1.worker.gpu import model_runner
+
+    monkeypatch.setattr(torch.accelerator, "reset_peak_memory_stats", lambda d: None)
+
+    class Stop(Exception):
+        pass
+
+    runner = object.__new__(PrefillLaneRunner)
+    runner.device = torch.device("cpu")
+    seen: list[dict] = []
+
+    def execute_model(out, **kwargs):
+        seen.append(kwargs)
+        raise Stop
+
+    runner.execute_model = execute_model
+    with pytest.raises(Stop):
+        runner._warmup_chunk(7504, profile)
+    (kwargs,) = seen
+    assert kwargs["dummy_run"] and kwargs["is_profile"] is profile
+    batch = SimpleNamespace(
+        num_tokens=7504, num_draft_tokens=0, is_prefilling_np=np.zeros(1, bool)
+    )
+    assert model_runner._should_use_hc_sp(
+        batch,
+        CUDAGraphMode.NONE,
+        model_runner.HC_SP_MIN_TOKENS,
+        skip_compiled=False,
+        profile_hc_sp=kwargs["profile_hc_sp"] and kwargs["dummy_run"],
+    )
+
+
+@pytest.mark.parametrize("capture", [512, 8192])
+def test_lane_sp_threshold_ignores_the_main_paths_graphs(capture):
+    # The lane captures no CUDA graphs: one threshold before and after its
+    # KV cache, whatever the main path's capture sizes.
+    runner = object.__new__(PrefillLaneRunner)
+    runner.compilation_config = SimpleNamespace(max_cudagraph_capture_size=capture)
+    runner.cudagraph_manager = None
+    runner._hc_sp_enabled = True
+    assert runner.hc_sp_min_tokens == 4096
+    runner._hc_sp_enabled = False
+    assert runner.hc_sp_min_tokens is None

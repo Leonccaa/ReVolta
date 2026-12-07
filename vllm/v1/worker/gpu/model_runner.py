@@ -189,6 +189,11 @@ def _detach_model_runtime_state(model: nn.Module) -> None:
             module.cleanup()
 
 
+# Fewest tokens a forward runs HC sequence-parallel with (more where CUDA
+# graphs cover longer batches).
+HC_SP_MIN_TOKENS = 4096
+
+
 def _should_use_hc_sp(
     input_batch: InputBatch,
     cg_mode: CUDAGraphMode,
@@ -1017,7 +1022,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             if self.cudagraph_manager is not None
             else self.compilation_config.max_cudagraph_capture_size or 0
         )
-        return max(4096, cmax + 1)
+        return max(HC_SP_MIN_TOKENS, cmax + 1)
 
     @torch.inference_mode()
     @step_eplb_after(is_dummy=True)
@@ -2324,7 +2329,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 batch_desc.cg_mode,
                 self.hc_sp_min_tokens,
                 skip_compiled=skip_compiled,
-                profile_hc_sp=profile_hc_sp and dummy_run and is_profile,
+                profile_hc_sp=profile_hc_sp and dummy_run,
             ):
                 model_inputs["hc_sp"] = True
 

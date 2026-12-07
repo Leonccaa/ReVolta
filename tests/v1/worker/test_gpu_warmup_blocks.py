@@ -901,8 +901,8 @@ def test_warmup_compact_profile_passes_the_device_top64_gate(
 
     params = prefill.scheduled_new_reqs[0].sampling_params
     assert params is not None
-    # The compact kernel samples at temperature 1; any top_p is accepted.
-    assert params.temperature == 1.0
+    # A temperature other than 1 compiles the window temperature kernel.
+    assert params.temperature == 0.9
     assert params.top_p == 0.95
     # _supports_sparse_sampling_contract requires the verifier target top-k.
     assert params.top_k == _TARGET_TOP_K

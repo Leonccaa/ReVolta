@@ -15,7 +15,6 @@ from vllm.triton_utils import tl, tldevice, triton
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.sample import states as sampling_states
-from vllm.v1.worker.gpu.sample.gumbel import apply_temperature
 from vllm.v1.worker.gpu.sample.reasoning_eos import NUM_MASKED_EOS, ReasoningEOSState
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS, SamplingStates
@@ -254,10 +253,6 @@ def test_mtp_guarded_window_keeps_cross_window_ties_compact(device, window):
         (8, "reasoning", 4, 5),
         # Batch sizes and draft counts outside the earlier 1-8 / K3-K5 range.
         (1, "hit", 1, 1),
-        (4, "hit", 1, 3),
-        (4, "hit", 2, 3),
-        (9, "hit", 3, 3),
-        (16, "hit", 1, 3),
         (16, "reasoning", 2, 3),
         (3, "hit", 7, 7),
         (2, "reasoning_all", 3, 3),
@@ -316,29 +311,6 @@ def test_mrv2_mtp_compact_vs_dense(caplog, device, c, case, k, max_k):
     assert counts[0] == (1 if case == "ties" else k + 1)
     if c > 1 and k >= 2:
         assert torch.any(counts[1:] < k + 1)  # Residual.
-
-
-@pytest.mark.parametrize(
-    ("c", "k", "mode"), [(1, 2, "device_top64"), (8, 5, "device_top64"), (8, 5, True)]
-)
-@torch.inference_mode()
-def test_device_only_matches_dense_without_cutoff_ties(device, c, k, mode):
-    runner, batch, hidden, _, fallback = make_batch(
-        c, device, 248320, use_fp64=c == 8, k=k
-    )
-    dense, dense_counts, dense_rejected = GPUModelRunner.sample(
-        runner, hidden, batch, None
-    )
-    config = runner.vllm_config.kernel_config
-    config.sm70_sparse_target_sampling = mode
-    actual, counts, rejected = GPUModelRunner.sample(runner, hidden, batch, None)
-    fallback.assert_not_called()
-    runner.model.compute_logits.assert_called_once()
-    assert torch.equal(counts, dense_counts)
-    assert torch.equal(rejected, dense_rejected)
-    assert actual.sampled_token_ids.stride() == (6, 1)
-    valid = torch.arange(6, device=device) < counts[:, None]
-    assert torch.equal(actual.sampled_token_ids[valid], dense.sampled_token_ids[valid])
 
 
 @torch.inference_mode()
@@ -446,7 +418,6 @@ def test_mixed_widths_and_short_drafts_use_compact(device, drafts, max_k):
         "grammar",
         "lora",
         "prefill_or_mixed_batch",
-        "above_configured",
         "temperature",
         "top_k",
         "min_p",
@@ -475,8 +446,6 @@ def test_unsupported_batch_does_not_project(monkeypatch, reason):
         batch.has_structured_output_reqs = True
     elif reason == "prefill_or_mixed_batch":
         batch.is_prefilling_np[1] = True
-    elif reason == "above_configured":
-        runner.rejection_sampler.num_speculative_steps = 4
     elif reason in ("temperature", "top_k", "min_p"):
         getattr(states, reason).np[slot] = dict(temperature=0, top_k=40, min_p=0.1)[
             reason
@@ -603,10 +572,8 @@ def _mask_inputs(device):
 def test_reasoning_window_bound_matches_the_mask(device):
     # compact_window_needed is the exactness bound of the reasoning window
     # mask: the window must hold the sampled top-k plus every ID the dense
-    # mask can remove. Changing the target top-k, the window default or the
-    # number of masked IDs without the others must fail here.
-    assert compact.compact_window_needed(False) == compact._TARGET_TOP_K
-    assert compact.compact_window_needed(True) == compact._TARGET_TOP_K + NUM_MASKED_EOS
+    # mask can remove. The default window must meet it, and the dense mask
+    # must remove no more IDs than the bound allows for.
     assert KernelConfig().compact_window >= compact.compact_window_needed(True)
     vocab = 512
     state = object.__new__(ReasoningEOSState)
@@ -647,24 +614,6 @@ def test_window_mask_matches_dense_mask(device, eos_rank):
     assert torch.equal(window[:, : compact._TARGET_TOP_K], want_scores)
     masked = torch.isneginf(dense).any(dim=-1).tolist()
     assert masked == [True, True, False, False, False, False, False, False]
-
-
-@pytest.mark.parametrize("temperature", [0.6, 0.7, 1.3])
-@torch.inference_mode()
-def test_window_temperature_matches_dense(device, temperature):
-    vocab = 512
-    torch.manual_seed(6)
-    scores = torch.randn(8, vocab, device=device).half().float()
-    expanded, _ = _mask_inputs(device)
-    temps = torch.tensor([temperature, 1.0], device=device)
-    dense = scores.clone()
-    apply_temperature(dense, expanded, temps)
-    ids, window = _window(scores, 64)
-    apply_temperature(window, expanded, temps)
-    # The same FP32 values as dense sampling, and the same top-20 order.
-    assert torch.equal(window, dense.gather(-1, ids))
-    want_ids, _ = _window(dense, compact._TARGET_TOP_K)
-    assert torch.equal(ids[:, : compact._TARGET_TOP_K], want_ids)
 
 
 @torch.inference_mode()

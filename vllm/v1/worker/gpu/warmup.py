@@ -401,8 +401,9 @@ def warmup_kernels(
     # Plain greedy parameters: the SM70 greedy verification fast path treats
     # any sampler feature (temperature, logprobs, penalties, bias) as a miss.
     greedy_sampling_params = SamplingParams(temperature=0.0)
-    # Compact-route parameters: a positive temperature and the verifier's
-    # target top-k; every other sampler feature counts as a miss.
+    # Compact-route parameters: the verifier's target top-k and a temperature
+    # other than 1, so the window temperature kernel compiles for the
+    # configured window; every other sampler feature counts as a miss.
     compact_sampling_params: SamplingParams | None = None
     if compact_profile_idx >= 0:
         from vllm.v1.worker.gpu.spec_decode.dflash2.sparse_rejection import (
@@ -410,7 +411,7 @@ def warmup_kernels(
         )
 
         compact_sampling_params = SamplingParams(
-            temperature=1.0, top_p=0.95, top_k=_TARGET_TOP_K, min_p=0.0
+            temperature=0.9, top_p=0.95, top_k=_TARGET_TOP_K, min_p=0.0
         )
         # Warmup requests do not reason, so the route's reasoning EOS window
         # mask would otherwise compile on the first reasoning batch.

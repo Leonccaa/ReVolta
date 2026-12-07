@@ -6,12 +6,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-import numpy as np
 import torch
 
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
-from vllm.v1.worker.gpu.sample.gumbel import apply_temperature
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.reasoning_eos import NUM_MASKED_EOS
 from vllm.v1.worker.gpu.spec_decode.dflash2.sparse_rejection import (
@@ -87,12 +85,6 @@ def try_mtp_compact_target_rejection(
         return dense("unsupported_target")
     if input_batch.is_dummy_batch:
         return dense("dummy_batch")
-    # The kernel verifies each request between its own row bounds, so any
-    # batch size and any mix of draft counts up to the configured depth work.
-    max_steps = rejection_sampler.num_speculative_steps
-    row_counts = np.diff(input_batch.cu_num_logits_np)
-    if row_counts.min() < 1 or row_counts.max() > max_steps + 1:
-        return dense("unsupported_width")
     idx = input_batch.idx_mapping_np
     # The contract keeps temperature 0 (greedy) and other sampler features on
     # the dense path; any positive temperature is applied to the window below.
@@ -100,9 +92,9 @@ def try_mtp_compact_target_rejection(
         return dense("sampling_transform_or_nonstandard_rejection")
 
     reasoning_eos = sampler.reasoning_eos
-    reasoning = (
-        reasoning_eos is not None and len(reasoning_eos.active_requests(idx)) > 0
-    )
+    if reasoning_eos is not None and not reasoning_eos.active_requests(idx):
+        reasoning_eos = None
+    reasoning = reasoning_eos is not None
     window = rejection_sampler.compact_window
     if window < compact_window_needed(reasoning):
         return dense("compact_window_too_small")
@@ -112,8 +104,7 @@ def try_mtp_compact_target_rejection(
     ids, logits, _ = probe(sample_hidden_states, window)
     indices = input_batch.logits_indices
     draft_sampled = input_batch.input_ids[indices]
-    if reasoning:
-        assert reasoning_eos is not None
+    if reasoning_eos is not None:
         ids, logits = reasoning_eos.mask_window(
             ids,
             logits,
@@ -121,15 +112,16 @@ def try_mtp_compact_target_rejection(
             draft_sampled,
             input_batch.expanded_local_pos,
         )
-    if np.any(states.temperature.np[idx] != np.float32(1.0)):
-        # The same FP32 division as dense sampling, after the reasoning mask
-        # and before top-k and top-p. A positive temperature keeps the window
-        # order: its scores are model-dtype logits, far enough apart that no
-        # two of them divide to the same FP32 value. The kernel then samples
-        # the scaled shortlist as it samples temperature 1.
-        apply_temperature(
-            logits, input_batch.expanded_idx_mapping, states.temperature.gpu
-        )
+    # The same FP32 division as dense sampling, after the reasoning mask and
+    # before top-k and top-p. A positive temperature keeps the window order
+    # for FP16 logits, which are too far apart to divide to the same FP32
+    # value. With an FP32 LM head two neighbors can round to the same value;
+    # compact sampling then keeps their unscaled order at the top-k cutoff,
+    # where dense sampling breaks the tie by ID.
+    states.apply_temperature(logits, input_batch.expanded_idx_mapping, idx)
+    # The kernel verifies each request between its own row bounds, so any
+    # batch size and any mix of draft counts up to the configured depth work.
+    max_steps = rejection_sampler.num_speculative_steps
     sampled, num_sampled = greedy_draft_sparse_topk_rejection_sample(
         ids,
         logits,

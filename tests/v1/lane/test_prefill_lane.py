@@ -697,45 +697,70 @@ def test_pairwise_default_follows_the_main_path_interconnect(
     assert prefill._default_pairwise_min_kib() == expected
 
 
-@pytest.mark.parametrize(
-    "ca_comm,probe,expected,probed",
-    [
-        # Custom all-reduce on: it already maps the peers through CUDA IPC.
-        (SimpleNamespace(disabled=False), None, True, False),
-        # Off (no P2P, or by policy): rank 0 probes IPC and shares the answer.
-        (SimpleNamespace(disabled=True), True, True, True),
-        (None, False, False, True),
-        (None, RuntimeError("probe"), False, True),
-    ],
-)
-def test_peer_access_check(monkeypatch, ca_comm, probe, expected, probed):
-    from vllm.distributed import parallel_state
+def _peer_access_world(monkeypatch, ca_comm, probe, rank, peer_answers):
+    """One TP rank of two (devices 3 and 5) running _peers_reachable; the
+    other rank's contributions to the two gathers are given."""
+    from datetime import timedelta
+
+    from vllm.distributed import parallel_state, utils
     from vllm.distributed.device_communicators import all_reduce_utils
     from vllm.v1.lane import prefill
 
     tp = SimpleNamespace(
         device_communicator=SimpleNamespace(ca_comm=ca_comm),
         world_size=2,
-        rank_in_group=0,
+        rank_in_group=rank,
         cpu_group=None,
     )
-    calls: list[list[int]] = []
+    probes: list[tuple[list[int], float]] = []
+    gathers = iter([3 if rank else 5, peer_answers])
 
-    def fresh(indices):
-        calls.append(list(indices))
+    def fresh(indices, timeout_s):
+        probes.append((list(indices), timeout_s))
         if isinstance(probe, Exception):
             raise probe
         return probe
 
     def gather(out, obj, group=None):
-        out[:] = [obj] * len(out)
+        other = next(gathers)
+        out[:] = [obj, other] if rank == 0 else [other, obj]
 
     monkeypatch.setattr(parallel_state, "get_tp_group", lambda: tp)
     monkeypatch.setattr(all_reduce_utils, "gpu_p2p_access_check_fresh", fresh)
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
     monkeypatch.setattr(prefill.logger, "warning", lambda *a: None)
-    assert prefill._peers_reachable(torch.device("cuda", 1)) is expected
-    assert calls == ([[1, 1]] if probed else [])
+    monkeypatch.setattr(
+        utils, "get_cpu_distributed_timeout_or_none", lambda: timedelta(seconds=30)
+    )
+    device = torch.device("cuda", 5 if rank else 3)
+    return prefill._peers_reachable(device), probes
+
+
+@pytest.mark.parametrize(
+    "ca_comm,probe,expected,probed",
+    [
+        # Custom all-reduce on: it already maps the peers through CUDA IPC.
+        (SimpleNamespace(disabled=False), None, True, False),
+        # Except the TP8 hierarchical mode, which maps only some of them.
+        (SimpleNamespace(disabled=False, tp8_hierarchical=True), True, True, True),
+        # Off (no P2P, or by policy): rank 0 probes IPC and shares the answer.
+        (SimpleNamespace(disabled=True), True, True, True),
+        (None, False, False, True),
+        (None, RuntimeError("probe"), False, True),
+    ],
+)
+def test_peer_access_check_on_rank0(monkeypatch, ca_comm, probe, expected, probed):
+    # The probe stays within half of the CPU group's 30 s timeout.
+    reachable, probes = _peer_access_world(monkeypatch, ca_comm, probe, 0, None)
+    assert reachable is expected
+    assert probes == ([([3, 5], 15.0)] if probed else [])
+
+
+@pytest.mark.parametrize("answer", [True, False])
+def test_peer_access_check_on_rank1_takes_rank0s_answer(monkeypatch, answer):
+    # Rank 1 does not probe; it returns what rank 0 found.
+    reachable, probes = _peer_access_world(monkeypatch, None, True, 1, answer)
+    assert reachable is answer and probes == []
 
 
 def test_peer_copy_lane_groups_take_no_nccl_cap(monkeypatch):

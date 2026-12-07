@@ -103,17 +103,29 @@ def _peers_reachable(device: torch.device) -> bool:
         gpu_p2p_access_check_fresh,
     )
     from vllm.distributed.parallel_state import get_tp_group
+    from vllm.distributed.utils import get_cpu_distributed_timeout_or_none
 
     tp = get_tp_group()
     ca_comm = getattr(tp.device_communicator, "ca_comm", None)
-    if ca_comm is not None and not ca_comm.disabled:
+    # The TP8 hierarchical mode maps only some of the peers.
+    if (
+        ca_comm is not None
+        and not ca_comm.disabled
+        and not getattr(ca_comm, "tp8_hierarchical", False)
+    ):
         return True
+    # The other ranks wait in the CPU group meanwhile: the probe gives up well
+    # within its timeout.
+    cpu_timeout = get_cpu_distributed_timeout_or_none()
+    probe_s = 60.0
+    if cpu_timeout is not None:
+        probe_s = min(probe_s, cpu_timeout.total_seconds() / 2)
     indices: list[int] = [0] * tp.world_size
     torch.distributed.all_gather_object(indices, device.index, group=tp.cpu_group)
     reachable = None
     if tp.rank_in_group == 0:
         try:
-            reachable = gpu_p2p_access_check_fresh(indices)
+            reachable = gpu_p2p_access_check_fresh(indices, timeout_s=probe_s)
         except Exception as error:
             logger.warning("Prefill lane IPC probe failed: %s", error)
             reachable = False

@@ -138,16 +138,19 @@ class PrefillLaneConfig:
     that is not a power of two it has no effect. Pays off where pulling from
     several peers together shares a link's bandwidth: on four PCIe V100s it
     halved 8-64 MiB collectives. None: when the lane starts, 1024 if the main
-    path's TP group runs its custom all-reduce over PCIe with peer access,
-    else off (NVLink gives every pair its own link; the extra rounds would
-    only add waits). 0 turns it off."""
+    path's custom all-reduce runs in its PCIe P2P mode (the mode in effect,
+    also when VLLM_SM70_INTERCONNECT forces it), else off (NVLink gives every
+    pair its own link; the extra rounds would only add waits). 0 turns it
+    off."""
 
     gil_switch_interval_s: float | None = Field(default=None, gt=0)
     """Python thread switch interval (``sys.setswitchinterval``) the worker
-    sets when the lane starts, and restores if the lane is given up. The lane
-    thread and the main thread share the GIL, and each waits up to this long
-    to get it back; with Python's 5 ms a lane collective that hands the GIL
-    over several times can wait milliseconds. None: 1e-4 s."""
+    sets when the lane starts, and restores when the lane shuts down (also
+    when it is given up during start-up). The lane thread and the main thread
+    share the GIL, and each waits up to this long to get it back; with
+    Python's 5 ms a lane collective that hands the GIL over several times can
+    wait milliseconds. None takes the model profile's value if it sets one,
+    else 1e-4 s."""
 
     peer_copy_staging_mib: int = Field(default=64, ge=1)
     """With ``comm_backend="peer_copy"``: the size of one staging slot. Each

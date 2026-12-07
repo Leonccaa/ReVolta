@@ -27,7 +27,10 @@ def lane_unsupported_reason(vllm_config) -> str | None:
     if vllm_config.prefill_lane_config.comm_backend == "peer_copy":
         from vllm.model_executor.layers.ple_offload_layer import ple_offload_enabled
 
-        if ple_offload_enabled(vllm_config):
+        # The PLE worker runs only for a model with PLE layers.
+        if ple_offload_enabled(vllm_config) and getattr(
+            vllm_config.model_config.hf_text_config, "ple_layer_ids", None
+        ):
             # The lane waits for the PLE worker's results with a stream-level
             # wait that a peer's lane satisfies; on a shared hardware queue
             # that wait holds back the main path, which peer_copy exists to

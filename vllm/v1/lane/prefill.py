@@ -92,27 +92,27 @@ def _any_rank(flag: bool) -> bool:
     return bool(value.item())
 
 
-def _peers_without_access(device: torch.device) -> list[int]:
-    """The CUDA devices of the other TP ranks this device cannot access
-    directly; peer-copy collectives map every peer's staging buffer.
-    Collective over the TP group."""
+def _peers_reachable(device: torch.device) -> bool:
+    """Whether this device can map every other TP rank's memory, by the
+    cached CUDA IPC probe custom all-reduce uses (the driver's P2P answer
+    alone can be wrong); peer-copy collectives map every peer's staging
+    buffer. Collective over the TP group (and the world group on a first
+    probe)."""
+    from vllm.distributed.device_communicators.custom_all_reduce import _can_p2p
     from vllm.distributed.parallel_state import get_tp_group
 
     tp = get_tp_group()
     indices: list[int] = [0] * tp.world_size
     torch.distributed.all_gather_object(indices, device.index, group=tp.cpu_group)
-    return [
-        index
-        for rank, index in enumerate(indices)
-        if rank != tp.rank_in_group
-        and not torch.cuda.can_device_access_peer(device.index, index)
-    ]
+    return _can_p2p(tp.rank_in_group, tp.world_size, indices)
 
 
 def _default_pairwise_min_kib() -> int | None:
     """prefill_lane_config.peer_copy_pairwise_min_kib when unset: 1024 where
-    the main path's TP group confirmed PCIe with peer access (one peer at a
-    time gets each GPU about 10 GiB/s, three at once about 6), else off."""
+    the main path's custom all-reduce runs in its PCIe P2P mode (one peer at
+    a time gets each GPU about 10 GiB/s, three at once about 6), else off.
+    The mode in effect counts, including one forced by
+    VLLM_SM70_INTERCONNECT."""
     from vllm.distributed.parallel_state import get_tp_group
 
     ca_comm = getattr(get_tp_group().device_communicator, "ca_comm", None)
@@ -523,12 +523,12 @@ class PrefillLane:
             # lane NCCL CTA holding one SM could keep it from ever starting.
             reason = "the SM70 HCX decode kernels need every SM at once"
         if config.comm_backend == "peer_copy":
-            # Collective over the TP group, so every rank runs it.
-            unreachable = _peers_without_access(main.device)
-            if reason is None and unreachable:
+            # Collective, so every rank runs it.
+            reachable = _peers_reachable(main.device)
+            if reason is None and not reachable:
                 reason = (
-                    f"comm_backend=peer_copy needs GPU peer access, which GPU "
-                    f"{main.device.index} lacks to GPU {unreachable}"
+                    f"comm_backend=peer_copy needs GPU peer access (CUDA IPC) "
+                    f"between the TP GPUs, which GPU {main.device.index} lacks"
                 )
         tiers: list[SmPartition] = []
         if reason is None:

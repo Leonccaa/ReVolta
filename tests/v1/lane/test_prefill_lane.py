@@ -667,11 +667,33 @@ def test_lane_off_with_hcx(monkeypatch):
     assert "HCX" in warnings[-1] and released == []
 
 
-def _stub_peer_copy_queries(monkeypatch, unreachable=(), pairwise=None):
+def _stub_peer_copy_queries(monkeypatch, reachable=True, pairwise=None):
     from vllm.v1.lane import prefill
 
-    monkeypatch.setattr(prefill, "_peers_without_access", lambda d: list(unreachable))
+    monkeypatch.setattr(prefill, "_peers_reachable", lambda d: reachable)
     monkeypatch.setattr(prefill, "_default_pairwise_min_kib", lambda: pairwise)
+
+
+@pytest.mark.parametrize(
+    "ca_comm,expected",
+    [
+        (SimpleNamespace(disabled=False, interconnect_mode="pex_p2p"), 1024),
+        (SimpleNamespace(disabled=False, interconnect_mode="tp2_pex_p2p"), 1024),
+        (SimpleNamespace(disabled=False, interconnect_mode="nvlink"), None),
+        (SimpleNamespace(disabled=False, interconnect_mode="no_p2p"), None),
+        (SimpleNamespace(disabled=True, interconnect_mode="pex_p2p"), None),
+        (None, None),
+    ],
+)
+def test_pairwise_default_follows_the_main_path_interconnect(
+    monkeypatch, ca_comm, expected
+):
+    from vllm.distributed import parallel_state
+    from vllm.v1.lane import prefill
+
+    tp = SimpleNamespace(device_communicator=SimpleNamespace(ca_comm=ca_comm))
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: tp)
+    assert prefill._default_pairwise_min_kib() == expected
 
 
 def test_peer_copy_lane_groups_take_no_nccl_cap(monkeypatch):
@@ -775,6 +797,10 @@ def test_peer_copy_lane_off_with_ple_cpu_offload(monkeypatch):
     _, vllm_config = _fake_main(object())
     monkeypatch.setattr(ple_offload_layer, "ple_offload_enabled", lambda c: True)
     vllm_config.prefill_lane_config.comm_backend = "peer_copy"
+    # A model without PLE layers has no PLE worker to conflict with.
+    vllm_config.model_config.hf_text_config = SimpleNamespace()
+    assert lane_unsupported_reason(vllm_config) is None
+    vllm_config.model_config.hf_text_config = SimpleNamespace(ple_layer_ids=[3])
     assert "PLE CPU offload" in lane_unsupported_reason(vllm_config)
     vllm_config.prefill_lane_config.comm_backend = "nccl"
     assert lane_unsupported_reason(vllm_config) is None
@@ -787,10 +813,10 @@ def test_peer_copy_lane_off_without_peer_access(monkeypatch):
     released: list[int] = []
     _stub_partitions(monkeypatch, released)
     main, vllm_config, warnings = _declared_main(monkeypatch, lambda flag: flag)
-    _stub_peer_copy_queries(monkeypatch, unreachable=[2])
+    _stub_peer_copy_queries(monkeypatch, reachable=False)
     vllm_config.prefill_lane_config.comm_backend = "peer_copy"
     assert PrefillLane.create(main, vllm_config) is None
-    assert "needs GPU peer access" in warnings[-1] and "[2]" in warnings[-1]
+    assert "needs GPU peer access" in warnings[-1]
     assert released == []
 
 

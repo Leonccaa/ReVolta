@@ -11,9 +11,9 @@ from typing import TYPE_CHECKING, Any
 from vllm.logger import init_logger
 from vllm.revolta_profiles import qwen_qsa
 from vllm.revolta_profiles.base import (
-    LANE_GIL_SWITCH_S,
     RevoltaModelProfile,
     RevoltaProfileContext,
+    lane_comm_defaults,
 )
 
 if TYPE_CHECKING:
@@ -110,8 +110,8 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         # with decode TPOT unchanged; lane memory is sized by the full tier.
         return {
             "main_coresident_sms": 1,
-            "gil_switch_interval_s": LANE_GIL_SWITCH_S,
             "chunk_tokens": 8192,
+            **lane_comm_defaults(ctx),
         }
 
     @classmethod

@@ -11,9 +11,9 @@ from typing import TYPE_CHECKING, Any
 from vllm.logger import init_logger
 from vllm.revolta_profiles import qwen_qsa
 from vllm.revolta_profiles.base import (
-    LANE_GIL_SWITCH_S,
     RevoltaModelProfile,
     RevoltaProfileContext,
+    lane_comm_defaults,
 )
 
 if TYPE_CHECKING:
@@ -67,8 +67,8 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
         # peer-copy lane pays a fixed number of synchronizations per chunk.
         return {
             "main_coresident_sms": 20,
-            "gil_switch_interval_s": LANE_GIL_SWITCH_S,
             "chunk_tokens": 4896,
+            **lane_comm_defaults(ctx),
         }
 
     @classmethod

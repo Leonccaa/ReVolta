@@ -38,9 +38,8 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
     # The Flash-Next TP4 batched-HC chain is built for hidden 2560 only, so
     # the MTP and DFlash2 verify batches (2..64 rows) reach a fused HC only
     # through the replicated packs. Custom all-reduce reports PCIe TP4 as
-    # fully connected, which would otherwise skip them. About 688.5 MiB more
-    # per rank for the target model; an admitted NVLink HC LL takes its own
-    # shard packs instead.
+    # fully connected, which would otherwise skip them. The target keeps the
+    # replicated packs resident. An admitted NVLink HC LL uses shard packs.
     # At TP4 the model has 4 key and 8 value GDN heads per rank. With FP8
     # weights and MTP3 on four PCIe V100s the native verifier raised
     # single-request decode from 50.8 to 51.9 verification steps per second.
@@ -70,6 +69,9 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         # Long-chunk HC kernels: with the NVFP4 M64 expert prefill, 4K
         # prompt processing went from 5,821 to 6,307 tokens per second.
         "sm70_hc_down_fixed_order": True,
+        # One resident copy of the replicated HC weights (about 0.65 GiB per
+        # GPU less); turn off to reload weights in place.
+        "sm70_hc_single_copy": True,
     }
     # The block-level FP8 expert decode needs its own weight layout, which
     # the single-token compact route (on by default) would otherwise claim at
@@ -77,6 +79,31 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
     QWEN4_35B_SPEC_FP8_DEFAULTS = {
         "VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE": "1",
         "VLLM_SM70_FP8_MOE_LEGACY_SINGLE_TOKEN_COMPACT": "0",
+        # The indexed MoE W13 of 1 to 16 rows (8 to 128 routed slots). The
+        # startup measurement picked different launches from one start to the
+        # next (decode at 8 requests 868 to 947 tokens per second on four PCIe
+        # V100s). Measured in the serving graphs there, 8x128x32 with 6 splits
+        # was the fastest or within 1% at 1, 2, 4 and 8 requests (78.0 decode
+        # steps per second per request at 8 requests, against 77.0 with 9 and
+        # 76.6 with 12 splits).
+        "VLLM_SM70_MOE_GEMM_LAUNCHES": (
+            "sm70_f16_e4m3k128_f16_tnt_ibb_8x256x2048_256|8x128x32:6:0:1;"
+            "sm70_f16_e4m3k128_f16_tnt_ibb_16x256x2048_256|8x128x32:6:0:1;"
+            "sm70_f16_e4m3k128_f16_tnt_ibb_24x256x2048_256|8x128x32:6:0:1;"
+            "sm70_f16_e4m3k128_f16_tnt_ibb_32x256x2048_256|8x128x32:6:0:1;"
+            "sm70_f16_e4m3k128_f16_tnt_ibb_40x256x2048_256|8x128x32:6:0:1;"
+            "sm70_f16_e4m3k128_f16_tnt_ibb_48x256x2048_256|8x128x32:6:0:1;"
+            "sm70_f16_e4m3k128_f16_tnt_ibb_56x256x2048_256|8x128x32:6:0:1;"
+            "sm70_f16_e4m3k128_f16_tnt_ibb_64x256x2048_256|8x128x32:6:0:1;"
+            "sm70_f16_e4m3k128_f16_tnt_ibb_72x256x2048_256|8x128x32:6:0:1;"
+            "sm70_f16_e4m3k128_f16_tnt_ibb_80x256x2048_256|8x128x32:6:0:1;"
+            "sm70_f16_e4m3k128_f16_tnt_ibb_88x256x2048_256|8x128x32:6:0:1;"
+            "sm70_f16_e4m3k128_f16_tnt_ibb_96x256x2048_256|8x128x32:6:0:1;"
+            "sm70_f16_e4m3k128_f16_tnt_ibb_104x256x2048_256|8x128x32:6:0:1;"
+            "sm70_f16_e4m3k128_f16_tnt_ibb_112x256x2048_256|8x128x32:6:0:1;"
+            "sm70_f16_e4m3k128_f16_tnt_ibb_120x256x2048_256|8x128x32:6:0:1;"
+            "sm70_f16_e4m3k128_f16_tnt_ibb_128x256x2048_256|8x128x32:6:0:1"
+        ),
     }
     # Audited for this model only, so other models keep their audit line.
     QWEN4_35B_AUDITED_NAMES = tuple(

@@ -760,6 +760,23 @@ class KernelConfig:
     size (cuBLAS changes its split-K with M). Used only for batches that contain
     prefill rows; decode paths keep their own projections. Off by default."""
 
+    sm70_hc_single_copy: bool = False
+    """Keep only the replicated batch packs of the SM70 Qwen4 HyperConnection
+    projections resident, and rebuild the checkpoint layout in a shared
+    workspace for the prefill and fallback paths that read it. Saves the size
+    of those weights (about 0.65 GiB per GPU for Qwen4-35B-A3B) for a copy per
+    prefill step. In-place weight reload is not available while it is on; turn
+    it off to reload weights. Off by default; the Qwen4 profile turns it on."""
+
+    sm70_hc_chain_max_rows: int = Field(default=48, ge=2, le=64)
+    """Largest batch, in rows, that the Qwen3.8 Flash-Next SM70 TP4 FP32
+    concurrent HyperConnection chain takes; larger batches use the dense
+    projections. The chain sends every row's output over the TP links, so its
+    cost grows with the row count. On four PCIe V100s with MTP5 it was faster
+    than the dense projections at 32 and 48 rows (8 and 12 requests: 367
+    against 359 and 418 against 412 tokens per second) and slower at 64 (16
+    requests: 458 against 472). 64 is the kernel's row capacity."""
+
     sm70_qsa_fused_topk: bool = False
     """Use native fused scoring and exact Top-512 for replicated SM70 QSA
     decode and verification batches."""
@@ -962,6 +979,7 @@ class KernelConfig:
                     "sm70_qsa_device_history",
                     "sm70_qsa_input_batch",
                     "sm70_hc_down_fixed_order",
+                    "sm70_hc_single_copy",
                 )
                 if name in raw
             )

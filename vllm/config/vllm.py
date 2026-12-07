@@ -2097,22 +2097,28 @@ class VllmConfig:
         revolta_profile_enabled = False
         qwen_qsa_profile = False
         interconnect_mode: InterconnectMode = "pex_p2p"
+        # The frontend sees the placement of local single-replica TP4 only;
+        # elsewhere pex_p2p is its fallback, also on NVLink.
+        topology_mode: InterconnectMode | None = None
         # Unregistered models are never admitted and take the no-op hooks.
         model_profile = (
             get_revolta_model_profile(self.model_config) or RevoltaModelProfile
         )
         if not self.is_speculative_draft:
+            device_ids = local_tp4_device_ids(self.parallel_config)
             ctx = revolta_profile_context(
                 self.model_config,
                 self.parallel_config.tensor_parallel_size,
                 disable_custom_all_reduce=self.parallel_config.disable_custom_all_reduce,
                 serving=revolta_hybrid_serving or revolta_profile_serving,
-                device_ids=local_tp4_device_ids(self.parallel_config),
+                device_ids=device_ids,
                 decode_context_parallel_size=(
                     self.parallel_config.decode_context_parallel_size
                 ),
             )
             interconnect_mode = ctx.interconnect_mode
+            if device_ids or interconnect_mode != "pex_p2p":
+                topology_mode = interconnect_mode
             if ctx.admitted:
                 revolta_profile_enabled = True
                 model_profile.refine_config(self, ctx)
@@ -2127,7 +2133,7 @@ class VllmConfig:
             self.model_config, interconnect_mode
         )
         hc_sp_profile = speculative_profile and model_profile.hc_sp_default(
-            self.model_config, interconnect_mode
+            self.model_config, topology_mode
         )
         hc_sp_explicit = self.parallel_config.enable_hc_sp is not None
         if not hc_sp_explicit:
@@ -2478,7 +2484,7 @@ class VllmConfig:
                 )
         if nvlink_profile:
             config_values.update(apply_revolta_nvlink_kernel_profile(self))
-        if nvlink_profile or hc_sp_profile:
+        if hc_sp_profile:
             config_values["enable_hc_sp"] = {
                 "value": self.parallel_config.enable_hc_sp,
                 "source": "explicit" if hc_sp_explicit else "profile",

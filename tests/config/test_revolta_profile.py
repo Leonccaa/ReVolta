@@ -377,12 +377,13 @@ def test_qwen4_35b_fp8_takes_the_nvlink_profile(
         (lambda: _qwen4_35b("fp8"), "pex_p2p", True),
         (lambda: _qwen4_35b("fp8"), "nvlink", True),
         (lambda: _qwen4_35b("fp8"), "no_p2p", False),
-        # PCIe does not depend on the expert format; NVLink follows its profile.
+        # The frontend did not see the placement.
+        (lambda: _qwen4_35b("fp8"), None, False),
+        # PCIe does not depend on the expert format.
         (_qwen4_35b, "pex_p2p", True),
-        (_qwen4_35b, "nvlink", False),
         (model, "pex_p2p", False),
         (model, "nvlink", True),
-        (model, "no_p2p", False),
+        (model, None, False),
     ],
 )
 def test_hc_sp_default_by_model_and_interconnect(
@@ -391,6 +392,55 @@ def test_hc_sp_default_by_model_and_interconnect(
     monkeypatch.delenv("VLLM_SM70_INTERCONNECT", raising=False)
     target = config()
     assert model_profile(target).hc_sp_default(target, mode) is expected
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("device_ids", "flags", "expected"),
+    [
+        ((0, 1, 2, 3), [], {"value": True, "source": "profile"}),
+        ((0, 1, 2, 3), ["--no-enable-hc-sp"], {"value": False, "source": "explicit"}),
+        # Without the placement, pex_p2p is the frontend's fallback.
+        ((), [], None),
+    ],
+)
+def test_engineargs_qwen4_35b_hc_sp_on_pcie(
+    profile, monkeypatch, tmp_path, sm70_serving_resolution, device_ids, flags, expected
+):
+    from vllm import revolta_profile
+    from vllm.platforms import current_platform
+    from vllm.revolta_profiles import REVOLTA_MODEL_PROFILES
+
+    monkeypatch.setattr(
+        revolta_profile, "frontend_interconnect_mode", lambda **_: "pex_p2p"
+    )
+    monkeypatch.setattr(revolta_profile, "local_tp4_device_ids", lambda _: device_ids)
+    monkeypatch.setattr(
+        current_platform, "has_device_capability", lambda cap: cap == 70
+    )
+    monkeypatch.setattr(
+        current_platform,
+        "is_device_capability",
+        lambda cap, device_id=0: cap in (70, (7, 0)),
+    )
+    audit = Mock(wraps=profile.profile_audit)
+    monkeypatch.setattr(revolta_profile, "profile_audit", audit)
+    qwen4 = {
+        "hidden_size": 2048,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+    }
+    args, context = hybrid_serving_args(
+        profile, monkeypatch, tmp_path, "mtp", flags, {}, target_text=qwen4
+    )
+    monkeypatch.setitem(
+        REVOLTA_MODEL_PROFILES, "Qwen3NextForCausalLM", Qwen4_35BA3BProfile
+    )
+    config = args.create_engine_config(usage_context=context)
+    assert config.parallel_config.enable_hc_sp is bool(expected and expected["value"])
+    assert audit.call_args.kwargs["config_values"].get("enable_hc_sp") == expected
 
 
 def test_qwen4_35b_native_gdn_verifier_override_survives(profile, monkeypatch):

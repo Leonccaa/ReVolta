@@ -122,6 +122,12 @@ class RevoltaModelProfile:
         return False
 
     @classmethod
+    def hc_sp_default(cls, model_config: Any, mode: "InterconnectMode | None") -> bool:
+        """parallel_config.enable_hc_sp when unset, for MTP or DFlash serving.
+        mode is None when the frontend does not see the placement."""
+        return mode is not None and cls.nvlink_auto_profile(model_config, mode)
+
+    @classmethod
     def skinny_moe_default(cls, vllm_config: "VllmConfig") -> bool:
         """kernel_config.sm70_skinny_moe for NVFP4 experts on the auto backend."""
         return False

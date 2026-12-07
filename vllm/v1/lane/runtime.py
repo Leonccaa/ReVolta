@@ -20,6 +20,7 @@ from typing import Any
 
 import torch
 
+from vllm.distributed.device_communicators.peer_copy import PeerCopyError
 from vllm.logger import init_logger
 from vllm.v1.lane.jobs import LaneReport
 from vllm.v1.lane.scope import RunnerScope, lane_scope
@@ -88,9 +89,10 @@ class LaneRuntime:
     def shutdown(self, stop_jobs: Callable[[], None] | None = None) -> None:
         """Finish the queued work and stop the thread.
 
-        ``stop_jobs`` makes the running and queued jobs fail fast (the lane
-        drops its work when the worker shuts down); those failures are then
-        logged as stopped by the shutdown, not as errors.
+        ``stop_jobs`` aborts the lane's peer-copy collectives so the running
+        and queued jobs fail fast (the lane drops its work when the worker
+        shuts down); the aborts they then raise are logged as stopped by the
+        shutdown, not as errors. Any other failure keeps its traceback.
         """
         self._stopping = True
         if stop_jobs is not None:
@@ -121,7 +123,7 @@ class LaneRuntime:
                         stream.wait_event(ready)
                     run()
                 except Exception as e:
-                    if self._stopping:
+                    if self._stopping and isinstance(e, PeerCopyError):
                         logger.info(
                             "Lane %s: job %d stopped by shutdown (%s)",
                             self.scope.name,

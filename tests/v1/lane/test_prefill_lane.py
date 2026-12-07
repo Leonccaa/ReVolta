@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from vllm.distributed import parallel_state as ps
+from vllm.distributed.device_communicators.peer_copy import PeerCopyError
 from vllm.v1.lane import scope as ls
 from vllm.v1.lane.jobs import (
     MIN_LANE_CHUNK_TOKENS,
@@ -174,14 +175,21 @@ def test_jobs_stopped_by_shutdown_are_not_errors(caplog_vllm):
         # shutdown aborts the lane's collectives.
         started.set()
         stopped.wait(10)
-        raise RuntimeError("peer-copy group was aborted")
+        raise PeerCopyError("'tp_lane:0': peer-copy group was aborted")
+
+    def broken():
+        raise RuntimeError("not an abort")
 
     rt.submit(1, running)
+    rt.submit(2, broken)
     assert started.wait(10)
     rt.shutdown(stop_jobs=stopped.set)
-    assert rt.take_report().failed == {1}
-    assert "job 1 stopped by shutdown (peer-copy group was aborted)" in caplog_vllm.text
-    assert "failed" not in caplog_vllm.text
+    assert rt.take_report().failed == {1, 2}
+    assert "job 1 stopped by shutdown" in caplog_vllm.text
+    assert "job 1 failed" not in caplog_vllm.text
+    # Not an abort: still an error, with its traceback.
+    assert "job 2 failed" in caplog_vllm.text
+    assert "not an abort" in caplog_vllm.text
 
 
 def test_failed_job_is_reported_and_the_queue_goes_on():

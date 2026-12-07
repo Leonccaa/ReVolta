@@ -901,14 +901,18 @@ class KernelConfig:
     """Compact target sampling for SM70 MRv2 with uniform MTP3-5,
     greedy drafts and target temperature=1, top_k=20, top_p=0.95.
     False keeps the existing fallback; True uses guarded compact sampling
-    with dense reference sampling for ambiguous cutoffs. "device_top64"
-    applies the rank-20 score cutoff, including ties, within the existing
-    FP32 Top64 on device, then applies top-p. Support is deliberately bounded
-    at 64 even if unseen vocabulary entries tie at the cutoff. FP32 top-p
-    CDF rounding near the cutoff can change the retained boundary token
-    versus dense sampling; this mode does not fall back for these cutoffs.
+    with dense reference sampling when needed. "device_top64" takes the first
+    20 entries of the configured compact window on device, then applies top-p.
+    Floating-point exponentiation and accumulation can change the boundary
+    token versus dense sampling.
     Unsupported batches keep the existing fallback in either compact mode.
     """
+    # The DFlash2 sparse rejection launcher accepts at most 64 target lanes.
+    compact_window: int = Field(default=64, ge=1, le=64)
+    """Width of the SM70 compact target probe for MTP and wide DFlash2.
+    Sampling with top-k larger than the window uses the dense path.
+    """
+
     sm70_nvlink_hc_active: bool = Field(default=False, init=False)
     """Resolved TP hardware admission, which changes the compiled HC graph."""
 
@@ -1021,6 +1025,7 @@ class KernelConfig:
             "sm70_mtp_bounded_target_head",
             "sm70_top1x",
             "sm70_sparse_target_sampling",
+            "compact_window",
             "sm70_hc_ll_async",  # Compiled model uses sm70_nvlink_hc_active.
             # Read inside runtime prefill operators.
             "sm70_gdn_prefill_roofline",

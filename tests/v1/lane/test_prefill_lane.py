@@ -723,6 +723,16 @@ def test_comm_timer_splits_inside_and_between(monkeypatch):
     assert (timer.calls, timer.inside, timer.between) == (0, 0.0, 0.0)
 
 
+def test_comm_timer_reads_backend_counters():
+    from vllm.v1.lane import prefill
+
+    counters = {"rounds": 10, "local_ns": 2_000_000_000, "peer_ns": 0}
+    comm = SimpleNamespace(all_reduce=lambda x: x, stats=lambda: dict(counters))
+    timer = prefill._CommTimer([SimpleNamespace(device_communicator=comm)])
+    counters.update(rounds=40, local_ns=3_500_000_000, peer_ns=250_000_000)
+    assert timer.take().endswith("(native: 30 rounds, 1.50 s own queue, 0.25 s peers)")
+
+
 def test_peer_copy_lane_off_with_ple_cpu_offload(monkeypatch):
     released: list[int] = []
     _stub_partitions(monkeypatch, released)

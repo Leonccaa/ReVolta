@@ -111,6 +111,14 @@ class _CommTimer:
         self.inside = 0.0
         self.between = 0.0
         self._last: float | None = None
+        # The peer-copy backend's own counters (time waiting for this
+        # device's queued work and for the peers), where it keeps them.
+        self._stats = [
+            g.device_communicator.stats
+            for g in groups
+            if callable(getattr(g.device_communicator, "stats", None))
+        ]
+        self._stats_at = self._read_stats()
         for group in groups:
             comm = group.device_communicator
             for name in self.METHODS:
@@ -133,6 +141,13 @@ class _CommTimer:
 
         return timed
 
+    def _read_stats(self) -> dict[str, int]:
+        total: dict[str, int] = {}
+        for read in self._stats:
+            for key, value in read().items():
+                total[key] = total.get(key, 0) + value
+        return total
+
     def start_chunk(self) -> None:
         # The CPU time before a chunk's first collective is not "between".
         self._last = None
@@ -143,6 +158,15 @@ class _CommTimer:
             f"{self.between:.2f} s between"
         )
         self.calls, self.inside, self.between = 0, 0.0, 0.0
+        if self._stats:
+            now = self._read_stats()
+            d = {k: v - self._stats_at.get(k, 0) for k, v in now.items()}
+            self._stats_at = now
+            out += (
+                f" (native: {d.get('rounds', 0)} rounds, "
+                f"{d.get('local_ns', 0) / 1e9:.2f} s own queue, "
+                f"{d.get('peer_ns', 0) / 1e9:.2f} s peers)"
+            )
         return out
 
 

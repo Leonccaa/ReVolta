@@ -271,6 +271,7 @@ def _apply_sm70_defaults(
     max_num_seqs=None,
     max_num_batched_tokens=None,
     performance_mode="balanced",
+    kernel_config=None,
 ):
     for key in (
         "VLLM_1CAT_ENABLE_SM70_MTP_DEFAULTS",
@@ -295,6 +296,7 @@ def _apply_sm70_defaults(
         max_num_batched_tokens=max_num_batched_tokens,
         mixed_prefill_step_latency_ms=SchedulerConfig.mixed_prefill_step_latency_ms,
         performance_mode=performance_mode,
+        **({} if kernel_config is None else {"kernel_config": kernel_config}),
     )
     args.speculative_config = speculative_config
     if args._maybe_apply_sm70_mtp_defaults(
@@ -364,6 +366,45 @@ def test_sm70_mtp_split_cudagraphs_cover_production_batches(monkeypatch):
         40,
         60,
         80,
+    ]
+
+
+@pytest.mark.parametrize(
+    ("max_requests", "tail"),
+    [
+        # Unset: the split MTP graphs stop at 16 requests.
+        (None, []),
+        (24, [120]),
+        (32, [160]),
+    ],
+)
+def test_sm70_mtp_split_cudagraphs_follow_the_request_cap(
+    monkeypatch, max_requests, tail
+):
+    args = _apply_sm70_defaults(
+        monkeypatch,
+        env={
+            "VLLM_1CAT_ENABLE_SM70_MTP_DEFAULTS": "1",
+            "VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS": "1",
+        },
+        max_num_seqs=32,
+        kernel_config=(
+            None
+            if max_requests is None
+            else {"sm70_mtp_graph_max_requests": max_requests}
+        ),
+    )
+
+    assert args.compilation_config.cudagraph_capture_sizes == [
+        5,
+        10,
+        15,
+        20,
+        30,
+        40,
+        60,
+        80,
+        *tail,
     ]
 
 

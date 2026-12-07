@@ -777,6 +777,13 @@ class KernelConfig:
     against 359 and 418 against 412 tokens per second) and slower at 64 (16
     requests: 458 against 472). 64 is the kernel's row capacity."""
 
+    sm70_mtp_graph_max_requests: int | None = Field(default=None, ge=1)
+    """Largest number of requests for which the SM70 Flash-V100 compile graph
+    captures the split MTP verifier and draft CUDA graphs when no capture sizes
+    are given; larger batches run without these graphs. The captured counts are
+    1, 2, 3, 4, 6, 8, 12 and 16 up to this value, and the value itself, at most
+    max_num_seqs. Unset means 16."""
+
     sm70_qsa_fused_topk: bool = False
     """Use native fused scoring and exact Top-512 for replicated SM70 QSA
     decode and verification batches."""

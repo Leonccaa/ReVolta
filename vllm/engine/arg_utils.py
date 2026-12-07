@@ -2020,7 +2020,9 @@ class EngineArgs:
         )
         if envs.VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS:
             sizes = _sm70_mtp_cudagraph_capture_sizes(
-                self.max_num_seqs, decode_query_len
+                self.max_num_seqs,
+                decode_query_len,
+                self.kernel_config.sm70_mtp_graph_max_requests,
             )
         else:
             graph_mode = self.compilation_config.cudagraph_mode

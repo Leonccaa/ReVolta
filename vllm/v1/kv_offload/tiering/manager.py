@@ -665,6 +665,20 @@ class TieringOffloadingManager(OffloadingManager):
             "allocated_state_bytes": 0,
             "allocated_draft_bytes": 0,
             **ssd_snapshot(self.ssd_caches()),
+            **{
+                f"revolta_fs_enabled_{name}": int(reason is None)
+                for name, reason in self.revolta_fs_disabled().items()
+            },
+        }
+
+    def revolta_fs_disabled(self) -> dict[str, str | None]:
+        """Disable reason (None while enabled) per revolta_fs tier, named by
+        its secondary tier config position."""
+        tiers: Sequence[Any] = self.secondary_tiers
+        return {
+            f"tier{i}": tier.disabled_reason
+            for i, tier in enumerate(tiers)
+            if tier.tier_type == "revolta_fs"
         }
 
     def ssd_caches(self) -> list:
@@ -804,4 +818,20 @@ class TieringGroupedOffloadingManager(GroupedCPUOffloadingManager):
             snapshot["region_bytes"] += capacity
             snapshot[f"allocated_{kind}_bytes"] += used
             caches.update((id(c), c) for c in manager.ssd_caches())
-        return {**snapshot, **ssd_snapshot(caches.values())}
+        return {
+            **snapshot,
+            **ssd_snapshot(caches.values()),
+            **{
+                f"revolta_fs_enabled_{name}": int(reason is None)
+                for name, reason in self.revolta_fs_disabled().items()
+            },
+        }
+
+    def revolta_fs_disabled(self) -> dict[str, str | None]:
+        """One entry per config position; a disabled group's reason wins."""
+        reasons: dict[str, str | None] = {}
+        for manager in self.tiers.values():
+            for name, reason in manager.revolta_fs_disabled().items():
+                if reasons.get(name) is None:
+                    reasons[name] = reason
+        return reasons

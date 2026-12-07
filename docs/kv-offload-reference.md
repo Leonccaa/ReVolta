@@ -107,10 +107,13 @@ Keys of `long_context_kv` in `--kernel-config` (all inert while `enabled` is `fa
 | `vllm:kv_offload_cpu_resident_blocks{kind,status}` | Prometheus gauge | `cpu.residency_stats` or `cpu.enable_dependency_eviction` | Occupied CPU slots by kind and usability, sampled at most once a minute. |
 | `vllm:kv_offload_cpu_stored_blocks_total{kind}`, `vllm:kv_offload_lookup_shrink_tokens_total{cause}`, `vllm:kv_offload_hit_draft_window_needed_total{needed}` | Prometheus counters | `cpu.offload_counters` | Diagnostic counters for development. |
 | `vllm:store_events_total{event}`, `vllm:store_state` | Prometheus | store metrics (on by default; `--no-enable-store-metrics` turns them off) | Scheduler store counters and gauges. With Host KV, host store and SSD events such as `host_ssd_evict_unwritten`; with a disk tier, `delayed_revolta_fs_dropped_evicted` and `delayed_revolta_fs_dropped_superseded`. |
+| `vllm:store_state{metric="unified_revolta_fs_enabled_<tier>"}` | Prometheus gauge | store metrics with a `revolta_fs` tier | 1 while the tier is enabled, 0 after it disabled itself. `<tier>` is `main` and `component` with Host KV, and `tier<N>` (position in `secondary_tiers`) with GPU KV. The reason is in the `Store stats revolta_fs_disabled` log line. |
+| `vllm:store_state{metric="unified_ssd_unmanifested_main_bytes"}` | Prometheus gauge | Host KV with SSD | Single MAIN pages on disk that no manifest references. Not a leak: they are read back and are the first files deleted when the SSD budget is full. |
+| `vllm:store_state{metric="unified_ssd_unreferenced_component_bytes"}` | Prometheus gauge | Host KV with SSD | State and drafter files that no manifest references; they cannot be read after a restart. Normally close to 0. `unified_ssd_orphan_current_namespace_no_manifest_bytes` is the sum of these two gauges. |
 | `Offload counters: ...` | log, at most once a minute | CPU offload | Cumulative CPU pool totals (demoted states, stored and evicted blocks, skipped drafter blocks). |
 | `Delayed writes (revolta_fs)`, `SSD tier stats (revolta_fs)` | log, at most once a minute | disk tier with delayed writes | See [Set the SSD write delay](kv-offload.md#set-the-ssd-write-delay) and [Check that it works](kv-offload.md#4-check-that-it-works). |
 | `long-context KV worker=N ...` | log, startup | Host KV | The Host KV capacity plan. |
-| `Store stats: counters=... gauges=...` | log, at most once a minute | store metrics (on by default) | The same counters and gauges as `vllm:store_events_total` and `vllm:store_state`. |
+| `Store stats: counters=... gauges=...` | log, at most once a minute | store metrics (on by default) | The same counters and gauges as `vllm:store_events_total` and `vllm:store_state`. When a `revolta_fs` tier disabled itself, a second line `Store stats revolta_fs_disabled={...}` maps each disabled tier to its reason. |
 
 ## See also
 

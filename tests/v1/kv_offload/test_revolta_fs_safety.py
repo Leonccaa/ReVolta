@@ -755,6 +755,73 @@ def test_flush_waits_for_inflight_mtime(tmp_path, monkeypatch):
         tier.shutdown()
 
 
+def _store_state(tier):
+    from unittest.mock import MagicMock
+
+    from vllm.v1.kv_offload.tiering.manager import (
+        CPUPrimaryTierOffloadingManager,
+        TieringOffloadingManager,
+    )
+    from vllm.v1.metrics.store import StoreMetrics
+
+    region = MagicMock()
+    region._row_stride = _PAGE
+    manager = TieringOffloadingManager(
+        CPUPrimaryTierOffloadingManager(2, region), [tier]
+    )
+    return StoreMetrics().export(1e9, manager=manager)
+
+
+@pytest.mark.parametrize("field", ["mtime_ns", "ino"])
+def test_stale_manifest_reason_reaches_tier_and_store_state(tmp_path, field):
+    root = tmp_path / "kv"
+    spec, manifest = checkpoint_spec(root)
+    weights = Path(spec.vllm_config.model_config.model) / "model.safetensors"
+    before = weights.stat()
+    if field == "ino":
+        copy = weights.with_name("copy")
+        shutil.copyfile(weights, copy)
+        os.replace(copy, weights)
+    mtime = before.st_mtime_ns + (field == "mtime_ns") * 10**9
+    os.utime(weights, ns=(before.st_atime_ns, mtime))
+    tensor, view = _view()
+    tier = make_tier(root, view, spec=spec, content_manifest_path=manifest)
+    try:
+        assert f"target/model.safetensors: {field} changed" in tier.disabled_reason
+        out = _store_state(tier)
+        assert out["gauges"]["unified_revolta_fs_enabled_tier0"] == 0
+        assert out["revolta_fs_disabled"] == {"tier0": tier.disabled_reason}
+    finally:
+        tier.shutdown()
+
+
+def test_draft_root_mismatch_reason_reaches_tier(tmp_path):
+    model = _checkpoint(tmp_path)
+    listed = tmp_path / "draft"
+    loaded = tmp_path / "other-draft"
+    shutil.copytree(model, listed)
+    shutil.copytree(model, loaded)
+    manifest = _write_manifest(tmp_path, {"target": str(model), "draft": str(listed)})
+    spec = make_spec(model)
+    spec.vllm_config.speculative_config = _draft(loaded)
+    tensor, view = _view()
+    tier = make_tier(tmp_path / "kv", view, spec=spec, content_manifest_path=manifest)
+    try:
+        assert "draft: manifest root" in tier.disabled_reason
+        assert str(loaded) in tier.disabled_reason
+        out = _store_state(tier)
+        assert out["gauges"]["unified_revolta_fs_enabled_tier0"] == 0
+        assert out["revolta_fs_disabled"] == {"tier0": tier.disabled_reason}
+    finally:
+        tier.shutdown()
+
+
+def test_enabled_tier_store_state(revolta_tier):
+    out = _store_state(revolta_tier[0])
+    assert out["gauges"]["unified_revolta_fs_enabled_tier0"] == 1
+    assert out["revolta_fs_disabled"] == {}
+
+
 def test_disabled_completion_releases_cpu_pins_once(tmp_path):
     from tests.v1.kv_offload.test_tiering_offloading import _mock_mmap_region
     from vllm.v1.kv_offload.base import ReqContext

@@ -11,7 +11,7 @@ from tests.v1.kv_offload.test_unified_ssd_transactions import UnitEnv
 from tests.v1.kv_offload.test_unified_units import key, manager, publish
 from vllm.utils.hashing import sha256
 from vllm.v1.kv_offload.base import ReqContext
-from vllm.v1.kv_offload.host.page_table import PageState, Result
+from vllm.v1.kv_offload.host.page_table import PageKind, PageState, Result
 from vllm.v1.kv_offload.unified.units import VariantOffer
 
 pytestmark = pytest.mark.cpu_test
@@ -223,11 +223,20 @@ def test_orphans_split_without_deletion(tmp_path):
         h = publish(env.table, key(7))
         env.ssd._new_job(env.table.get(h), False)
         assert env.settle(lambda: env.table.is_persisted(env.table.get(h)))
+        component = publish(env.table, key(8, 1), PageKind.STATE)
+        env.ssd._new_job(env.table.get(component), False)
+        assert env.settle(lambda: env.table.is_persisted(env.table.get(component)))
         snap = env.store.snapshot()
         assert snap["ssd_orphan_old_namespace_zero_ref_bytes"] == 19
-        assert snap["ssd_orphan_current_namespace_no_manifest_bytes"] == ROW
+        main = snap["ssd_unmanifested_main_bytes"]
+        unreferenced = snap["ssd_unreferenced_component_bytes"]
+        assert main == ROW
+        assert unreferenced == env.ssd.bytes_for_kind(PageKind.STATE)
+        assert snap["ssd_orphan_current_namespace_no_manifest_bytes"] == (
+            main + unreferenced
+        )
         assert snap["ssd_temporary_bytes"] == 23
-        assert snap["ssd_orphan_bytes"] == ROW + 19
+        assert snap["ssd_orphan_bytes"] == main + unreferenced + 19
         assert legacy.exists() and temporary.exists()
     finally:
         env.ssd.close(io_grace_s=2)

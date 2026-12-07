@@ -441,7 +441,9 @@ class StoreMetrics:
         )
         from vllm.v1.kv_offload.unified.manager import UnifiedStoreManager
 
+        revolta_fs: dict[str, str | None] = {}
         if isinstance(manager, UnifiedStoreManager):
+            revolta_fs = manager.revolta_fs_disabled()
             snapshot = manager.snapshot()
             gauges.update(
                 {
@@ -461,6 +463,7 @@ class StoreMetrics:
         elif isinstance(
             manager, (TieringOffloadingManager, TieringGroupedOffloadingManager)
         ):
+            revolta_fs = manager.revolta_fs_disabled()
             gauges.update(
                 {f"unified_{k}": v for k, v in manager.tier_snapshot().items()}
             )
@@ -520,15 +523,23 @@ class StoreMetrics:
                 gauges[f"step_cpu_seconds_{name}"] = (
                     cpu[lo] + (cpu[min(lo + 1, len(cpu) - 1)] - cpu[lo]) * (i - lo)
                 ) / 1e9
+        # Reasons are strings, so they stay out of the Prometheus gauges.
+        disabled = {
+            name: reason for name, reason in revolta_fs.items() if reason is not None
+        }
         result = dict(
             counters=dict(self.counters),
             gauges=gauges,
             observations=list(self.observations),
+            revolta_fs_disabled=disabled,
         )
         self.counters.clear()
         self.observations.clear()
         self.cpu_ns.clear()
+        # Keep the Store stats line format; log reasons on their own line.
         logger.info("Store stats: counters=%s gauges=%s", result["counters"], gauges)
+        if disabled:
+            logger.info("Store stats revolta_fs_disabled=%s", disabled)
         return result
 
 

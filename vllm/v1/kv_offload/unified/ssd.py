@@ -1598,15 +1598,15 @@ class UnitSsdStore:
             self.manifest_paths.values()
         )
         pages = tuple(self.cache._pages.items())
-        current_roots = tuple(
-            path + os.sep
-            for path in (
-                f"{self.ssd._tier.file_mapper.base_path}_r"
-                f"{self.ssd._tier.file_mapper.rank}",
-                f"{self.ssd._component_tier.file_mapper.base_path}_r"
-                f"{self.ssd._component_tier.file_mapper.rank}",
-                self.directory,
-            )
+
+        def tier_root(tier) -> str:
+            mapper = tier.file_mapper
+            return f"{mapper.base_path}_r{mapper.rank}{os.sep}"
+
+        main_root = tier_root(self.ssd._tier)
+        component_roots = (
+            tier_root(self.ssd._component_tier),
+            self.directory + os.sep,
         )
         orphans: Counter[str] = Counter()
         for path, size in pages:
@@ -1614,14 +1614,20 @@ class UnitSsdStore:
                 orphans["ssd_temporary_bytes"] += size
             elif path not in referenced:
                 orphans["ssd_orphan_bytes"] += size
-                category = (
-                    "current_namespace_no_manifest"
-                    if path.startswith(current_roots)
-                    else "old_namespace_referenced"
-                    if self.cache._pins.get(path) or path in self.cache._writing
-                    else "old_namespace_zero_ref"
-                )
-                orphans[f"ssd_orphan_{category}_bytes"] += size
+                # Single MAIN pages stay readable and are evicted first;
+                # unreferenced component files are unreadable after restart.
+                if path.startswith(main_root):
+                    orphans["ssd_unmanifested_main_bytes"] += size
+                elif path.startswith(component_roots):
+                    orphans["ssd_unreferenced_component_bytes"] += size
+                elif self.cache._pins.get(path) or path in self.cache._writing:
+                    orphans["ssd_orphan_old_namespace_referenced_bytes"] += size
+                else:
+                    orphans["ssd_orphan_old_namespace_zero_ref_bytes"] += size
+        orphans["ssd_orphan_current_namespace_no_manifest_bytes"] = (
+            orphans["ssd_unmanifested_main_bytes"]
+            + orphans["ssd_unreferenced_component_bytes"]
+        )
         return {
             **self.credit.snapshot(),
             **self.events,
@@ -1647,6 +1653,8 @@ class UnitSsdStore:
                     "ssd_orphan_old_namespace_zero_ref_bytes",
                     "ssd_orphan_old_namespace_referenced_bytes",
                     "ssd_orphan_current_namespace_no_manifest_bytes",
+                    "ssd_unmanifested_main_bytes",
+                    "ssd_unreferenced_component_bytes",
                 )
             },
             "ssd_inflight_write_bytes": self.ssd._inflight_write_bytes,

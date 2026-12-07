@@ -381,7 +381,8 @@ def test_qwen4_35b_fp8_takes_the_nvlink_profile(
         (lambda: _qwen4_35b("fp8"), None, False),
         # PCIe does not depend on the expert format.
         (_qwen4_35b, "pex_p2p", True),
-        (model, "pex_p2p", False),
+        (model, "pex_p2p", True),
+        (model, "no_p2p", True),
         (model, "nvlink", True),
         (model, None, False),
     ],
@@ -2058,7 +2059,8 @@ def test_engineargs_nvlink_profile(
     assert config.speculative_config.gdn_deferred_commit_metadata is (
         case == "deferred"
     )
-    assert config.parallel_config.enable_hc_sp is enabled
+    # Flash-Next also takes HC sequence parallelism on PCIe.
+    assert config.parallel_config.enable_hc_sp is (case != "explicit")
     assert kernel.sm70_hc_ll_async is enabled
     assert kernel.sm70_qsa_paged_fp16_h6 is enabled
     assert kernel.sm70_qsa_paged_fp16_h12 is (case != "explicit")
@@ -2092,6 +2094,7 @@ def test_engineargs_nvlink_profile(
     assert kernel.compact_window == (32 if case == "explicit" else 64)
     if case in ("pcie", "denied"):
         assert audit["config_values"] == {
+            "enable_hc_sp": {"value": True, "source": "profile"},
             "sm70_qsa_paged_int8_h12": {"value": False, "source": "upstream_default"},
             "sm70_skinny_moe": {"value": True, "source": "upstream_default"},
         }

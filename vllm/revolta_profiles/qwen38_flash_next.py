@@ -108,6 +108,14 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
         )
 
     @classmethod
+    def hc_sp_default(cls, model_config: Any, mode: "InterconnectMode | None") -> bool:
+        """Also on PCIe, with or without P2P (without P2P it was not
+        measured). Figures in docs/getting-started.md (Launch)."""
+        return mode in ("pex_p2p", "no_p2p") or super().hc_sp_default(
+            model_config, mode
+        )
+
+    @classmethod
     def mtp_defaults_to_async_scheduling(
         cls, model_config: Any, mode: "InterconnectMode"
     ) -> bool:

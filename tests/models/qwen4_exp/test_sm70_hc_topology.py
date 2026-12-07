@@ -91,9 +91,11 @@ def test_replicated_hc_packing_preserves_dense_weights():
 
 @pytest.mark.parametrize(
     "m,expected",
-    [(16, True), (17, False), (18, False), (19, False), (20, True), (21, False)],
+    [(1, False), (16, True), (17, True), (19, True), (20, True), (21, False)],
 )
-def test_replicated_m20_admission_does_not_interpolate(m, expected, monkeypatch):
+def test_replicated_flash_next_admits_rows_up_to_capacity(m, expected, monkeypatch):
+    # The replicated FP32 MMA tiles any row count in groups of eight; the
+    # native operator takes Flash-Next batches of up to 20 rows.
     monkeypatch.setenv("VLLM_SM70_QWEN38_BATCH_FASTPATH", "1")
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
     from vllm import envs

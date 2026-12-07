@@ -194,12 +194,19 @@ def test_nomtp_policy_does_not_overwrite_explicit_mtp_policy(
     assert backend.allow_fp16_accumulation == enabled
 
 
+@pytest.mark.parametrize("chain_rows", [None, 32])
 @pytest.mark.parametrize("tp", [1, 2, 4, 8])
 @pytest.mark.parametrize("enabled", [False, True])
-def test_hc_loader_tags_only_when_admitted(config, monkeypatch, enabled, tp):
+def test_hc_loader_tags_only_when_admitted(
+    config, monkeypatch, enabled, tp, chain_rows
+):
     # The Qwen3.8 batch chain carries four shard packs; other TP sizes keep
     # dense HC.
     config.parallel_config.tensor_parallel_size = tp
+    if chain_rows is not None:
+        config.kernel_config.sm70_hc_chain_max_rows = chain_rows
+    limit = config.kernel_config.sm70_hc_chain_max_rows
+    monkeypatch.setattr(hc, "_qwen38_chain_max_rows", hc._qwen38_chain_max_rows)
     monkeypatch.setenv("VLLM_SM70_QWEN38_FUSED_HC_FP16", "1")
     monkeypatch.setenv("VLLM_SM70_QWEN38_BATCH_FASTPATH", str(int(enabled)))
     enabled = enabled and tp == 4
@@ -218,9 +225,11 @@ def test_hc_loader_tags_only_when_admitted(config, monkeypatch, enabled, tp):
     monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
     hc.enable_qwen38_sm70_fp16_fused_hc(module, torch.float16, config)
     assert module._sm70_qwen38_fp16_fused_hc
-    # The 48-row batch HC workspace is reserved at load time.
+    # The batch HC workspace for the configured chain limit (48 rows by
+    # default) is reserved at load time: 9600 bytes per row.
+    assert hc._qwen38_chain_max_rows == limit
     reserved = workspace._workspace_size_bytes(workspace._current_workspaces[0])
-    assert reserved == (460800 if enabled else 0)
+    assert reserved == (9600 * limit if enabled else 0)
     for role, layer in zip(("down", "up"), module.children()):
         assert hasattr(layer, "_sm70_qwen38_hc_batch_role") == enabled
         if enabled:
@@ -277,19 +286,21 @@ def replicated_hc_runtime(monkeypatch):
         ),
     )
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
-    ctx = SimpleNamespace(is_uniform_decode=True)
+    ctx = SimpleNamespace(is_uniform_decode=True, additional_kwargs={})
     monkeypatch.setattr(hc, "is_forward_context_available", lambda: True)
     monkeypatch.setattr(hc, "get_forward_context", lambda: ctx)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     return ctx
 
 
 @pytest.mark.parametrize("dim,rank", [(2560, 320), (2048, 256)])
-@pytest.mark.parametrize("rows", [1, 2, 16, 17, 20, 24, 32, 48, 64, 65])
+@pytest.mark.parametrize("rows", [1, 2, 16, 17, 19, 20, 21, 24, 32, 48, 64, 65])
 def test_replicated_hc_admission_and_fake(rows, dim, rank, replicated_hc_runtime):
     x = torch.empty((rows, 4 * dim), device="meta", dtype=torch.float16)
     down = x.new_empty((rank // 32 + 1, dim // 4, 2, 32, 8))
     up = x.new_empty((dim // 8, rank // 16, 2, 4, 8, 8))
-    expected = rows in (2, 16, 20) or (dim == 2048 and 17 <= rows <= 64)
+    # Row capacity of the native operator: 64 for Qwen4, 20 for Flash-Next.
+    expected = 2 <= rows <= (64 if dim == 2048 else 20)
     assert hc._replicated_runtime_ok(x, down, up, True) == expected
     assert not hc._replicated_runtime_ok(x, down, up, False)
     assert not hc._replicated_runtime_ok(x, down[:3], up, True)
@@ -297,8 +308,12 @@ def test_replicated_hc_admission_and_fake(rows, dim, rank, replicated_hc_runtime
     assert tuple(t.shape for t in fake) == ((rows, dim), (rows, 4))
     mixer = torch.ops.vllm.qwen38_sm70_fp16_fused_hc_no_combine(x, x, x, down, up)
     assert mixer.shape == (rows, dim)
+    # Decode batches that are not uniform take the same route.
     replicated_hc_runtime.is_uniform_decode = False
-    assert hc._replicated_runtime_ok(x, down, up, True) == (rows in (2, 16, 20))
+    assert hc._replicated_runtime_ok(x, down, up, True) == expected
+    # An eager batch with prefill rows keeps the prefill projection.
+    replicated_hc_runtime.additional_kwargs["qsa_has_prefill"] = True
+    assert not hc._replicated_runtime_ok(x, down, up, True)
 
 
 @pytest.mark.skipif(
@@ -417,7 +432,7 @@ def test_qwen4_tp2_replicated_hc_matches_dense(config, monkeypatch, rows):
     )
     monkeypatch.setattr(parallel_state, "_TP", group)
     monkeypatch.setattr(hc, "use_sm70_decode_graph_semantics", lambda: True)
-    ctx = SimpleNamespace(is_uniform_decode=True)
+    ctx = SimpleNamespace(is_uniform_decode=True, additional_kwargs={})
     monkeypatch.setattr(hc, "is_forward_context_available", lambda: True)
     monkeypatch.setattr(hc, "get_forward_context", lambda: ctx)
     for name, value in (
@@ -631,15 +646,22 @@ def test_admitted_hc_selects_fused_native_output(monkeypatch, rows):
 
 
 @pytest.mark.parametrize("rows", [1, 2, 16, 17, 24, 32, 40, 41, 48, 49, 64, 65])
-def test_flash_next_batch_hc_admits_wide_uniform_decode(rows, replicated_hc_runtime):
+@pytest.mark.parametrize("max_rows", [None, 32, 64])
+def test_flash_next_batch_hc_rows(rows, max_rows, replicated_hc_runtime, monkeypatch):
+    if max_rows is not None:
+        monkeypatch.setattr(hc, "_qwen38_chain_max_rows", max_rows)
+    limit = max_rows or KernelConfig().sm70_hc_chain_max_rows
     x = torch.empty((rows, 10240), device="meta", dtype=torch.float16)
     down = x.new_empty((3, 640, 2, 32, 8))
     up = x.new_empty((80, 20, 2, 4, 8, 8))
-    assert hc._batch_runtime_ok(x, down, up, True) == (2 <= rows <= 48)
-    # Mixed prefill batches above 16 rows keep the dense projections.
+    assert hc._batch_runtime_ok(x, down, up, True) == (2 <= rows <= limit)
+    # Decode batches that are not uniform take the same route.
     replicated_hc_runtime.is_uniform_decode = False
-    assert hc._batch_runtime_ok(x, down, up, True) == (2 <= rows <= 16)
-    # The replicated packs keep their Flash-Next limits.
+    assert hc._batch_runtime_ok(x, down, up, True) == (2 <= rows <= limit)
+    # An eager batch with prefill rows keeps the prefill projection.
+    replicated_hc_runtime.additional_kwargs["qsa_has_prefill"] = True
+    assert not hc._batch_runtime_ok(x, down, up, True)
+    # The chain packs are not replicated packs.
     assert not hc._replicated_runtime_ok(x, down, up, True)
 
 
@@ -867,7 +889,10 @@ def test_qwen4_hc_single_copy_fallbacks(
     qwen4_single_copy, cpu_hc_single_copy, monkeypatch, combined
 ):
     config, ctx = qwen4_single_copy
+    # Batches with prefill rows take the fallback projections at any size.
     ctx.is_uniform_decode = False
+    ctx.additional_kwargs["qsa_has_prefill"] = True
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     module, layers = _build_hc_for_single_copy(config, "cpu", combined)
     with monkeypatch.context() as mp:
         mp.setattr(config.kernel_config, "sm70_hc_single_copy", False)

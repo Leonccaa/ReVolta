@@ -93,18 +93,33 @@ def _any_rank(flag: bool) -> bool:
 
 
 def _peers_reachable(device: torch.device) -> bool:
-    """Whether this device can map every other TP rank's memory, by the
-    cached CUDA IPC probe custom all-reduce uses (the driver's P2P answer
-    alone can be wrong); peer-copy collectives map every peer's staging
-    buffer. Collective over the TP group (and the world group on a first
-    probe)."""
-    from vllm.distributed.device_communicators.custom_all_reduce import _can_p2p
+    """Whether every TP rank can map the others' memory through CUDA IPC, as
+    peer-copy collectives map every peer's staging buffer (the driver's P2P
+    answer alone can be wrong). The main path's custom all-reduce, when on,
+    already maps its peers that way; otherwise TP rank 0 runs the uncached
+    IPC probe custom all-reduce uses on PCIe and shares the result. Collective
+    over the TP group: every rank takes the same branch."""
+    from vllm.distributed.device_communicators.all_reduce_utils import (
+        gpu_p2p_access_check_fresh,
+    )
     from vllm.distributed.parallel_state import get_tp_group
 
     tp = get_tp_group()
+    ca_comm = getattr(tp.device_communicator, "ca_comm", None)
+    if ca_comm is not None and not ca_comm.disabled:
+        return True
     indices: list[int] = [0] * tp.world_size
     torch.distributed.all_gather_object(indices, device.index, group=tp.cpu_group)
-    return _can_p2p(tp.rank_in_group, tp.world_size, indices)
+    reachable = None
+    if tp.rank_in_group == 0:
+        try:
+            reachable = gpu_p2p_access_check_fresh(indices)
+        except Exception as error:
+            logger.warning("Prefill lane IPC probe failed: %s", error)
+            reachable = False
+    results: list[bool | None] = [None] * tp.world_size
+    torch.distributed.all_gather_object(results, reachable, group=tp.cpu_group)
+    return results[0] is True
 
 
 def _default_pairwise_min_kib() -> int | None:

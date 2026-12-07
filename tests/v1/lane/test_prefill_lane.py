@@ -680,8 +680,9 @@ def _stub_peer_copy_queries(monkeypatch, reachable=True, pairwise=None):
         (SimpleNamespace(disabled=False, interconnect_mode="pex_p2p"), 1024),
         (SimpleNamespace(disabled=False, interconnect_mode="tp2_pex_p2p"), 1024),
         (SimpleNamespace(disabled=False, interconnect_mode="nvlink"), None),
-        (SimpleNamespace(disabled=False, interconnect_mode="no_p2p"), None),
-        (SimpleNamespace(disabled=True, interconnect_mode="pex_p2p"), None),
+        # A group without P2P (or custom all-reduce off by policy) stays
+        # disabled; its mode is no_p2p.
+        (SimpleNamespace(disabled=True, interconnect_mode="no_p2p"), None),
         (None, None),
     ],
 )
@@ -694,6 +695,47 @@ def test_pairwise_default_follows_the_main_path_interconnect(
     tp = SimpleNamespace(device_communicator=SimpleNamespace(ca_comm=ca_comm))
     monkeypatch.setattr(parallel_state, "get_tp_group", lambda: tp)
     assert prefill._default_pairwise_min_kib() == expected
+
+
+@pytest.mark.parametrize(
+    "ca_comm,probe,expected,probed",
+    [
+        # Custom all-reduce on: it already maps the peers through CUDA IPC.
+        (SimpleNamespace(disabled=False), None, True, False),
+        # Off (no P2P, or by policy): rank 0 probes IPC and shares the answer.
+        (SimpleNamespace(disabled=True), True, True, True),
+        (None, False, False, True),
+        (None, RuntimeError("probe"), False, True),
+    ],
+)
+def test_peer_access_check(monkeypatch, ca_comm, probe, expected, probed):
+    from vllm.distributed import parallel_state
+    from vllm.distributed.device_communicators import all_reduce_utils
+    from vllm.v1.lane import prefill
+
+    tp = SimpleNamespace(
+        device_communicator=SimpleNamespace(ca_comm=ca_comm),
+        world_size=2,
+        rank_in_group=0,
+        cpu_group=None,
+    )
+    calls: list[list[int]] = []
+
+    def fresh(indices):
+        calls.append(list(indices))
+        if isinstance(probe, Exception):
+            raise probe
+        return probe
+
+    def gather(out, obj, group=None):
+        out[:] = [obj] * len(out)
+
+    monkeypatch.setattr(parallel_state, "get_tp_group", lambda: tp)
+    monkeypatch.setattr(all_reduce_utils, "gpu_p2p_access_check_fresh", fresh)
+    monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
+    monkeypatch.setattr(prefill.logger, "warning", lambda *a: None)
+    assert prefill._peers_reachable(torch.device("cuda", 1)) is expected
+    assert calls == ([[1, 1]] if probed else [])
 
 
 def test_peer_copy_lane_groups_take_no_nccl_cap(monkeypatch):

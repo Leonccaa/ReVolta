@@ -142,6 +142,25 @@ def test_jobs_run_in_order_on_one_thread_inside_the_scope():
     assert not rt.take_report()
 
 
+def test_jobs_stopped_by_shutdown_are_not_errors(caplog_vllm):
+    rt = _runtime()
+    started, stopped = threading.Event(), threading.Event()
+
+    def running():
+        # Stands in for a chunk blocked in a lane collective until the
+        # shutdown aborts the lane's collectives.
+        started.set()
+        stopped.wait(10)
+        raise RuntimeError("peer-copy group was aborted")
+
+    rt.submit(1, running)
+    assert started.wait(10)
+    rt.shutdown(stop_jobs=stopped.set)
+    assert rt.take_report().failed == {1}
+    assert "job 1 stopped by shutdown (peer-copy group was aborted)" in caplog_vllm.text
+    assert "failed" not in caplog_vllm.text
+
+
 def test_failed_job_is_reported_and_the_queue_goes_on():
     rt = _runtime()
     seen = []
@@ -894,7 +913,7 @@ def test_lane_shutdown_restores_the_switch_interval(monkeypatch):
     intervals: list[float] = []
     monkeypatch.setattr(sys, "setswitchinterval", intervals.append)
     lane = object.__new__(PrefillLane)
-    lane.runtime = SimpleNamespace(shutdown=lambda: None)
+    lane.runtime = SimpleNamespace(shutdown=lambda stop_jobs: None)
     lane._watchdog_stop = threading.Event()
     lane._switch_interval_before = 0.005
     lane.runner = SimpleNamespace(host_history=None)

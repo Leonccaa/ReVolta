@@ -47,6 +47,7 @@ class LaneRuntime:
         self._num_pending = 0
         self._finished: set[int] = set()
         self._failed: set[int] = set()
+        self._stopping = False
         self._thread = threading.Thread(target=self._loop, name=name, daemon=True)
         self._thread.start()
 
@@ -84,8 +85,16 @@ class LaneRuntime:
             self._finished, self._failed = set(), set()
         return report
 
-    def shutdown(self) -> None:
-        """Finish the queued work and stop the thread."""
+    def shutdown(self, stop_jobs: Callable[[], None] | None = None) -> None:
+        """Finish the queued work and stop the thread.
+
+        ``stop_jobs`` makes the running and queued jobs fail fast (the lane
+        drops its work when the worker shuts down); those failures are then
+        logged as stopped by the shutdown, not as errors.
+        """
+        self._stopping = True
+        if stop_jobs is not None:
+            stop_jobs()
         self._queue.put(None)
         self._thread.join()
 
@@ -111,8 +120,18 @@ class LaneRuntime:
                     if stream is not None:
                         stream.wait_event(ready)
                     run()
-                except Exception:
-                    logger.exception("Lane %s: job %d failed", self.scope.name, job_id)
+                except Exception as e:
+                    if self._stopping:
+                        logger.info(
+                            "Lane %s: job %d stopped by shutdown (%s)",
+                            self.scope.name,
+                            job_id,
+                            e,
+                        )
+                    else:
+                        logger.exception(
+                            "Lane %s: job %d failed", self.scope.name, job_id
+                        )
                     failed = True
                 # Also after a failure: the request goes back to the main
                 # path, which must not race with lane kernels still queued.

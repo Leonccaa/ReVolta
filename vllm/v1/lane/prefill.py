@@ -929,8 +929,7 @@ class PrefillLane:
         # report it.
         from vllm.distributed.parallel_state import abort_tp_lane_collectives
 
-        abort_tp_lane_collectives()
-        self.runtime.shutdown()
+        self.runtime.shutdown(stop_jobs=abort_tp_lane_collectives)
         self._watchdog_stop.set()
         if self._switch_interval_before is not None:
             sys.setswitchinterval(self._switch_interval_before)

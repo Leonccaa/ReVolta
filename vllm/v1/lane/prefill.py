@@ -92,34 +92,28 @@ def _any_rank(flag: bool) -> bool:
     return bool(value.item())
 
 
-def _peers_reachable(device: torch.device) -> bool:
+def _peers_reachable(device: torch.device, cpu_timeout_s: float | None) -> bool:
     """Whether every TP rank can map the others' memory through CUDA IPC, as
     peer-copy collectives map every peer's staging buffer (the driver's P2P
     answer alone can be wrong). The main path's custom all-reduce, when on,
     already maps its peers that way; otherwise TP rank 0 runs the uncached
     IPC probe custom all-reduce uses on PCIe and shares the result. Collective
-    over the TP group: every rank takes the same branch."""
+    over the TP group: every rank takes the same branch. ``cpu_timeout_s``:
+    the CPU groups' timeout (parallel_config.cpu_distributed_timeout_seconds),
+    None for the default."""
     from vllm.distributed.device_communicators.all_reduce_utils import (
         gpu_p2p_access_check_fresh,
     )
     from vllm.distributed.parallel_state import get_tp_group
-    from vllm.distributed.utils import get_cpu_distributed_timeout_or_none
 
     tp = get_tp_group()
     ca_comm = getattr(tp.device_communicator, "ca_comm", None)
     # The TP8 hierarchical mode maps only some of the peers.
-    if (
-        ca_comm is not None
-        and not ca_comm.disabled
-        and not getattr(ca_comm, "tp8_hierarchical", False)
-    ):
+    if ca_comm is not None and not ca_comm.disabled and not ca_comm.tp8_hierarchical:
         return True
     # The other ranks wait in the CPU group meanwhile: the probe gives up well
     # within its timeout.
-    cpu_timeout = get_cpu_distributed_timeout_or_none()
-    probe_s = 60.0
-    if cpu_timeout is not None:
-        probe_s = min(probe_s, cpu_timeout.total_seconds() / 2)
+    probe_s = 60.0 if cpu_timeout_s is None else min(60.0, cpu_timeout_s / 2)
     indices: list[int] = [0] * tp.world_size
     torch.distributed.all_gather_object(indices, device.index, group=tp.cpu_group)
     reachable = None
@@ -551,7 +545,10 @@ class PrefillLane:
             reason = "the SM70 HCX decode kernels need every SM at once"
         if config.comm_backend == "peer_copy":
             # Collective, so every rank runs it.
-            reachable = _peers_reachable(main.device)
+            reachable = _peers_reachable(
+                main.device,
+                vllm_config.parallel_config.cpu_distributed_timeout_seconds,
+            )
             if reason is None and not reachable:
                 reason = (
                     f"comm_backend=peer_copy needs GPU peer access (CUDA IPC) "

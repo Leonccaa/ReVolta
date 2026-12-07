@@ -520,6 +520,7 @@ def _fake_main(model, enabled=True):
         kv_transfer_config=None,
         speculative_config=None,
         scheduler_config=SimpleNamespace(max_num_batched_tokens=8192),
+        parallel_config=SimpleNamespace(cpu_distributed_timeout_seconds=None),
     )
     main = SimpleNamespace(model=model, speculator=None, _ple_offload_connector=None)
     return main, vllm_config
@@ -670,7 +671,7 @@ def test_lane_off_with_hcx(monkeypatch):
 def _stub_peer_copy_queries(monkeypatch, reachable=True, pairwise=None):
     from vllm.v1.lane import prefill
 
-    monkeypatch.setattr(prefill, "_peers_reachable", lambda d: reachable)
+    monkeypatch.setattr(prefill, "_peers_reachable", lambda d, t: reachable)
     monkeypatch.setattr(prefill, "_default_pairwise_min_kib", lambda: pairwise)
 
 
@@ -698,11 +699,10 @@ def test_pairwise_default_follows_the_main_path_interconnect(
 
 
 def _peer_access_world(monkeypatch, ca_comm, probe, rank, peer_answers):
-    """One TP rank of two (devices 3 and 5) running _peers_reachable; the
-    other rank's contributions to the two gathers are given."""
-    from datetime import timedelta
-
-    from vllm.distributed import parallel_state, utils
+    """One TP rank of two (devices 3 and 5) running _peers_reachable with a
+    30 s CPU group timeout; the other rank's contributions to the two
+    gathers are given."""
+    from vllm.distributed import parallel_state
     from vllm.distributed.device_communicators import all_reduce_utils
     from vllm.v1.lane import prefill
 
@@ -729,22 +729,19 @@ def _peer_access_world(monkeypatch, ca_comm, probe, rank, peer_answers):
     monkeypatch.setattr(all_reduce_utils, "gpu_p2p_access_check_fresh", fresh)
     monkeypatch.setattr(torch.distributed, "all_gather_object", gather)
     monkeypatch.setattr(prefill.logger, "warning", lambda *a: None)
-    monkeypatch.setattr(
-        utils, "get_cpu_distributed_timeout_or_none", lambda: timedelta(seconds=30)
-    )
     device = torch.device("cuda", 5 if rank else 3)
-    return prefill._peers_reachable(device), probes
+    return prefill._peers_reachable(device, 30.0), probes
 
 
 @pytest.mark.parametrize(
     "ca_comm,probe,expected,probed",
     [
         # Custom all-reduce on: it already maps the peers through CUDA IPC.
-        (SimpleNamespace(disabled=False), None, True, False),
+        (SimpleNamespace(disabled=False, tp8_hierarchical=False), None, True, False),
         # Except the TP8 hierarchical mode, which maps only some of them.
         (SimpleNamespace(disabled=False, tp8_hierarchical=True), True, True, True),
         # Off (no P2P, or by policy): rank 0 probes IPC and shares the answer.
-        (SimpleNamespace(disabled=True), True, True, True),
+        (SimpleNamespace(disabled=True, tp8_hierarchical=False), True, True, True),
         (None, False, False, True),
         (None, RuntimeError("probe"), False, True),
     ],

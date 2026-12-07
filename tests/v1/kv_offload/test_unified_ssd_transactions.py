@@ -20,6 +20,8 @@ from tests.v1.kv_offload.test_host_page_ssd import (
 )
 from tests.v1.kv_offload.test_unified_units import assert_conserved, manager, publish
 from vllm.utils.hashing import sha256
+from vllm.v1.core.history_block_pool import HistoryBlockPool
+from vllm.v1.core.long_context_kv import HOST
 from vllm.v1.kv_offload.base import ReqContext
 from vllm.v1.kv_offload.host.page_table import HostPageTable, PageKind
 from vllm.v1.kv_offload.host.persist import HostPageSsd
@@ -38,16 +40,20 @@ class UnitEnv(Env):
         keep_ssd=False,
         evidence=False,
         half_rows=False,
+        history_pool=None,
         **overrides,
     ):
-        self.table = HostPageTable(pages, num_workers=1, half_rows=half_rows)
+        if history_pool is None:
+            table = HostPageTable(pages, num_workers=1, half_rows=half_rows)
+            history_pool = SimpleNamespace(host_pages=table, elastic=False)
+        self.table = history_pool.host_pages
         self.backing = bytearray(pages * ROW)
         self.manager = manager(pages=pages, workers=1)
         self.manager.attached = False
         self.manager.latest_only = latest_only
         self.manager.enable_junction_evidence = latest_only and evidence
         self.manager.superseded_keep_ssd = keep_ssd
-        self.manager.attach(SimpleNamespace(host_pages=self.table, elastic=False))
+        self.manager.attach(history_pool)
         self.manager.kind_by_group = {g: PageKind.STATE for g in range(1, 8)} | {
             8: PageKind.DRAFT
         }
@@ -166,6 +172,51 @@ def test_whole_inventory_protected_and_batched_write_and_prefetch(tmp_path):
         assert not env.store.prefetches and not env.store.cache._pins
         assert env.manager.units.cold_recoverable(unit.uid)
         assert_conserved(env.manager)
+    finally:
+        env.ssd.close(io_grace_s=5)
+
+
+def test_unit_prefetch_reclaims_retired_history_bindings(tmp_path):
+    pages = 28
+    pool = HistoryBlockPool(8, True, 16, False)
+    pool.configure_host(pages, 1, 0, half_rows=True)
+    pool.configure_elastic(4)
+    pool.admission_observer = SimpleNamespace(
+        _scope=(HOST,), on_allocated=lambda _: None, on_released=lambda _: None
+    )
+    env = UnitEnv(tmp_path, pages=pages, history_pool=pool)
+    try:
+        unit = env.variant(ahead=6)
+        assert env.store.start_write(unit)
+        assert env.settle(lambda: env.store.manifest_ok(unit))
+        # Keep one source page resident: a failed reservation must drop its pin.
+        kept = env.table.lookup(unit.keys[0])
+        for k in unit.keys[1:]:
+            env.table._recycle(env.table.get(env.table.lookup(k)))
+
+        pool.start_step(1)
+        blocks = pool.get_new_blocks(3)
+        req = SimpleNamespace(
+            request_id="filler", block_hashes=[sha256(i) for i in range(100, 103)]
+        )
+        pool.cache_full_blocks(req, blocks, 0, 3, 16, 0)
+        for ticket in pool.finish_schedule([req.request_id]):
+            env.table.seal_result(ticket, 1, 0)
+        pool.release_request(req.request_id, blocks)
+        pool.free_blocks(blocks)
+        assert env.ssd.prefetch("before-retirement", [key(6)]) == []
+        assert env.store.events["prefetch_no_headroom"] == 1
+        assert not env.table.get(kept).leases and not env.store.cache._pins
+
+        env.table.complete_step(1, env.table.all_ranks)
+        assert pool.host_reclaimable_after() > env.table.net_headroom()
+
+        assert env.ssd.prefetch("return", [key(6)])
+        assert env.settle(lambda: not env.ssd.waiting("return"))
+        assert env.ssd.stats_counter["verified_load_pages"] == len(unit.keys) - 1
+        assert all(env.manager.is_ready_resident(k) for k in unit.keys)
+        assert pool.stats["cached_evicted_for_host"] > 0
+        env.ssd.cancel("return")
     finally:
         env.ssd.close(io_grace_s=5)
 

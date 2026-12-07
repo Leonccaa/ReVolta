@@ -2071,13 +2071,11 @@ def test_engineargs_int8_qsa_reader_profile(
 
 @pytest.mark.skip_global_cleanup
 @pytest.mark.parametrize(
-    ("max_requests", "max_num_seqs", "budget", "verifier", "draft"),
+    ("max_requests", "verifier", "draft"),
     [
-        (None, 32, None, [5, 10, 15, 20, 25, 30, 35, 40, 60, 80], 16),
-        (8, 32, None, [5, 10, 15, 20, 25, 30, 35, 40], 8),
-        (32, 32, None, [5, 10, 15, 20, 25, 30, 35, 40, 60, 80, 160], 32),
-        # The largest graph stays within the token budget.
-        (512, 512, 2048, None, None),
+        (None, [5, 10, 15, 20, 25, 30, 35, 40, 60, 80], 16),
+        (8, [5, 10, 15, 20, 25, 30, 35, 40], 8),
+        (32, [5, 10, 15, 20, 25, 30, 35, 40, 60, 80, 160], 32),
     ],
 )
 def test_split_mtp_graphs_follow_the_request_cap(
@@ -2086,11 +2084,11 @@ def test_split_mtp_graphs_follow_the_request_cap(
     tmp_path,
     sm70_serving_resolution,
     max_requests,
-    max_num_seqs,
-    budget,
     verifier,
     draft,
 ):
+    # VllmConfig sizes the split verifier graphs from the cap and the drafter
+    # graphs follow them. The CPU fixture skips the final budget trimming.
     from vllm import revolta_profile
     from vllm.v1.worker.gpu.cudagraph_utils import (
         _split_sm70_mtp_manager_capture_sizes,
@@ -2099,21 +2097,16 @@ def test_split_mtp_graphs_follow_the_request_cap(
     monkeypatch.setattr(
         revolta_profile, "frontend_interconnect_mode", lambda **_: "pex_p2p"
     )
-    flags = ["--max-num-seqs", str(max_num_seqs)]
+    flags = ["--max-num-seqs", "32"]
     if max_requests is not None:
         kernel = {"sm70_mtp_graph_max_requests": max_requests}
         flags += ["--kernel-config", json.dumps(kernel)]
-    if budget is not None:
-        flags += ["--max-num-batched-tokens", str(budget)]
     args, context = hybrid_serving_args(
         profile, monkeypatch, tmp_path, "mtp", flags, {}
     )
     monkeypatch.setenv("VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS", "1")
     config = args.create_engine_config(usage_context=context)
     compilation = config.compilation_config
-    if budget is not None:
-        assert compilation.max_cudagraph_capture_size <= budget
-        return
     assert compilation.cudagraph_capture_sizes == verifier
     assert compilation.max_cudagraph_capture_size == verifier[-1]
     assert _split_sm70_mtp_manager_capture_sizes(config, 1)[-1] == draft

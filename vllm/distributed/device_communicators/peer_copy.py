@@ -49,6 +49,11 @@ from .base_device_communicator import DeviceCommunicatorBase
 
 logger = init_logger(__name__)
 
+# A one-step all-reduce reads every peer's whole payload: twice the traffic of
+# the two-step form, in half the rounds. Over NVLink the rounds cost more than
+# the traffic up to about this size.
+NVLINK_ONE_STEP_BYTES = 16 << 20
+
 _HEADER_BYTES = 4096
 # Each rank sleeps on a process-shared semaphore of its own in the header.
 _SEMAPHORES_AT = 2048

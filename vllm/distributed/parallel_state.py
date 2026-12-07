@@ -1695,6 +1695,26 @@ def get_tp_group() -> GroupCoordinator:
 _TP_LANE: GroupCoordinator | None = None
 
 
+def _peer_copy_options(
+    peer_copy: dict[str, Any] | None, tp: GroupCoordinator
+) -> dict[str, Any] | None:
+    """Default ``one_step_bytes`` from the interconnect the TP group confirmed
+    on every rank; an explicit value wins."""
+    if peer_copy is None or "one_step_bytes" in peer_copy:
+        return peer_copy
+    from vllm.distributed.device_communicators.custom_all_reduce import (
+        get_sm70_interconnect_mode,
+    )
+    from vllm.distributed.device_communicators.peer_copy import (
+        NVLINK_ONE_STEP_BYTES,
+    )
+
+    custom_all_reduce = getattr(tp.device_communicator, "ca_comm", None)
+    if get_sm70_interconnect_mode(custom_all_reduce) != "nvlink":
+        return peer_copy
+    return {**peer_copy, "one_step_bytes": NVLINK_ONE_STEP_BYTES}
+
+
 def init_tp_lane_group(
     nccl_max_ctas: int | None = None, peer_copy: dict[str, Any] | None = None
 ) -> GroupCoordinator:
@@ -1705,9 +1725,11 @@ def init_tp_lane_group(
     talks NCCL and shares no buffers with the TP group. ``nccl_max_ctas`` caps
     the CTAs of each lane NCCL kernel. With ``peer_copy``
     (PeerCopyCommunicator options) the lane groups use peer-copy collectives
-    and have no NCCL communicator at all.
+    and have no NCCL communicator at all; over NVLink their all-reduce is one
+    step up to NVLINK_ONE_STEP_BYTES unless ``one_step_bytes`` is given.
     """
     global _TP_LANE
+    peer_copy = _peer_copy_options(peer_copy, get_tp_group())
     if _TP_LANE is None:
         tp = get_tp_group()
         world_size = torch.distributed.get_world_size()

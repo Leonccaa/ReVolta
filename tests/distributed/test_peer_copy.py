@@ -4,15 +4,18 @@
 
 import multiprocessing
 import time
+from types import SimpleNamespace
 
 import pytest
 import torch
 import torch.distributed as dist
 
 from vllm.distributed.device_communicators.peer_copy import (
+    NVLINK_ONE_STEP_BYTES,
     PeerCopyCommunicator,
     PeerCopyError,
 )
+from vllm.distributed.parallel_state import _peer_copy_options
 from vllm.utils.network_utils import get_open_port
 
 mp = multiprocessing.get_context("spawn")
@@ -200,3 +203,20 @@ def test_group_coordinator_uses_peer_copy_only():
     for process in processes:
         process.join(120)
     assert [process.exitcode for process in processes] == [0, 0]
+
+
+@pytest.mark.parametrize(
+    ("mode", "given", "expected"),
+    [
+        ("nvlink", {}, NVLINK_ONE_STEP_BYTES),
+        ("pex_p2p", {}, None),
+        (None, {}, None),
+        ("nvlink", {"one_step_bytes": 0}, 0),
+    ],
+)
+def test_one_step_default_follows_the_interconnect(mode, given, expected):
+    custom_all_reduce = mode and SimpleNamespace(disabled=False, interconnect_mode=mode)
+    tp = SimpleNamespace(device_communicator=SimpleNamespace(ca_comm=custom_all_reduce))
+    options = _peer_copy_options({"capacity_bytes": 64, **given}, tp)
+    assert options.get("one_step_bytes") == expected
+    assert _peer_copy_options(None, tp) is None

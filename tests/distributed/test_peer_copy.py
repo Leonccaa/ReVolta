@@ -79,9 +79,10 @@ def _collectives_worker(comm: PeerCopyCommunicator) -> None:
         mine = slice(comm.rank * part, (comm.rank + 1) * part)
         assert torch.equal(recv, torch.cat([send[mine] for send in sends]))
 
-        for dim in (0, 1):
+        for dim in (0, 1, 2):
             inputs = [
-                _payload(rank, (world * 3, world * 5), dtype) for rank in range(world)
+                _payload(rank, (world * 3, world * 5, world * 2), dtype)
+                for rank in range(world)
             ]
             total = inputs[0].clone()
             for other in inputs[1:]:

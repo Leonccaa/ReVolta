@@ -307,6 +307,7 @@ if TYPE_CHECKING:
     VLLM_SM70_AWQ_PRESERVE_DEFAULT_SPLITS_ONLY: bool = False
     VLLM_SM70_AWQ_TP2_FAST_SELECTOR: bool = True
     VLLM_SM70_AWQ_TP2_FAST_TARGETS: str | None = None
+    VLLM_SM70_MOE_GEMM_LAUNCHES: str | None = None
     VLLM_SM70_TP2_AR_GEMMA_RMS_FUSION: bool = False
     VLLM_SM70_TP4_LONG_PREFILL_FUSED_NORM: bool = False
     VLLM_SM70_TP4_LONG_FUSED_NORM_THREADS: int = 512
@@ -4247,6 +4248,34 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=("TurboMindAwqLinearKernel",),
         user_visible=False,
+    ),
+    "VLLM_SM70_MOE_GEMM_LAUNCHES": env_var(
+        lambda: os.getenv("VLLM_SM70_MOE_GEMM_LAUNCHES", None),
+        description=(
+            "SM70 TurboMind launches of grouped (MoE) GEMMs fixed by "
+            "descriptor: entries `desc|cta_m x cta_n x cta_k:splits:swizzle:"
+            "mgroup[@kernel name part]` separated by `;`; the first entry for a "
+            "descriptor counts. A listed descriptor skips the startup "
+            "measurement, which times each candidate once on a cold L2 and can "
+            "rank them differently from a CUDA graph. Only GEMMs dispatched with "
+            "more than one group use the table (per-expert dispatch and dense "
+            "GEMMs do not), descriptors with a built-in fixed launch keep it, and "
+            "an imported or already measured cache entry for the same "
+            "descriptor takes precedence, so set the same value on every rank. "
+            "An entry that is not a candidate for its descriptor, or whose "
+            "splits do not fit the launched groups' workspace, is dispatched as "
+            "before (stage=no_match with TM_GEMM_TRACE=1). An explicit value "
+            "replaces the profile's whole table."
+        ),
+        category="tuning",
+        declared_default="None",
+        effective_default=(
+            "None (raw optional string); unset keeps each GEMM's dispatch "
+            "policy, which times candidates only where it measures."
+        ),
+        automatic_conditions=(),
+        acceleration_paths=("TurboMind FP8",),
+        user_visible=True,
     ),
     "VLLM_SM70_TP2_AR_GEMMA_RMS_FUSION": env_var(
         lambda: bool(int(os.getenv("VLLM_SM70_TP2_AR_GEMMA_RMS_FUSION", "0"))),

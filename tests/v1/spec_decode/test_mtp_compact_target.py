@@ -411,16 +411,16 @@ def test_mixed_widths_and_short_drafts_use_compact(device, drafts, max_k):
     fallback.assert_not_called()
 
 
-@pytest.mark.parametrize("prefilling", [[2], [0, 2]])
 @torch.inference_mode()
-def test_batch_with_requests_in_prefill_uses_compact(device, prefilling):
-    # A request in (chunked) prefill has one logits row and samples only its
-    # bonus token, as a request without drafts does.
-    drafts = [0 if i in prefilling else d for i, d in enumerate([1, 3, 0, 2])]
+def test_batch_with_requests_in_prefill_uses_compact(device):
+    # Request 0 finishes its prefill in this step and keeps its bonus token;
+    # request 2 is mid-prefill and samples nothing. Both have one logits row.
     runner, batch, hidden, _, fallback = make_batch(
-        4, device, 248320, max_k=3, drafts=drafts
+        4, device, 248320, max_k=3, drafts=[0, 3, 0, 2]
     )
-    batch.is_prefilling_np[prefilling] = True
+    batch.is_prefilling_np[[0, 2]] = True
+    batch.seq_lens[0] = 1024
+    batch.seq_lens[2] = 512
     dense, dense_counts, dense_rejected = GPUModelRunner.sample(
         runner, hidden, batch, None
     )
@@ -428,7 +428,8 @@ def test_batch_with_requests_in_prefill_uses_compact(device, prefilling):
     actual, counts, rejected = GPUModelRunner.sample(runner, hidden, batch, None)
     assert torch.equal(counts, dense_counts)
     assert torch.equal(rejected, dense_rejected)
-    assert counts[prefilling].tolist() == [1] * len(prefilling)
+    assert (counts[0].item(), rejected[0].item()) == (1, 0)
+    assert (counts[2].item(), rejected[2].item()) == (0, 0)
     valid = torch.arange(4, device=device) < counts[:, None]
     assert torch.equal(actual.sampled_token_ids[valid], dense.sampled_token_ids[valid])
     runner.model.compute_logits.assert_called_once()  # Only the dense run.

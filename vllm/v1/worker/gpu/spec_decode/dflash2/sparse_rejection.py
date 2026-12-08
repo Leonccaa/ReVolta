@@ -313,11 +313,8 @@ def _supports_sparse_sampling_contract(
     """Whether compact logits preserve every requested sampling transform."""
     if rejection_sampler.rejection_sample_method != "standard":
         return False
-    # The compact kernels are request-indexed and preserve each request's
-    # sampling state. A request in prefill has one logits row and samples only
-    # its bonus token, as a request without drafts does.
-    if input_batch.num_reqs < 1:
-        return False
+    # Requests in prefill qualify: each has one logits row and samples only its
+    # bonus token.
 
     sampler = rejection_sampler.sampler
     idx = input_batch.idx_mapping_np

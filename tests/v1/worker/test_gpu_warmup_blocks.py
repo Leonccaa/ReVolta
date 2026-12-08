@@ -16,8 +16,8 @@ from vllm.config.speculative import SpeculativeConfig
 from vllm.config.vllm import VllmConfig
 from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryShape
 from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
-from vllm.triton_utils import HAS_TRITON, triton
-from vllm.utils.math_utils import cdiv
+from vllm.triton_utils import HAS_TRITON
+from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm.v1.kv_cache_interface import (
     CircularBufferSpec,
     FullAttentionSpec,
@@ -41,13 +41,6 @@ from vllm.v1.worker.gpu.warmup import (
 BLOCK_SIZE = 16
 MAX_MODEL_LEN = 1024
 NUM_SPEC_TOKENS = 7
-
-# MRV2 warmup uses Triton helpers and Model Runner V2 requires Triton. vLLM
-# turns Triton off on a host without a GPU driver unless CUDA_VISIBLE_DEVICES
-# is set (even to empty).
-pytestmark = pytest.mark.skipif(
-    not HAS_TRITON, reason="MRV2 warmup needs Triton, which vLLM disabled here"
-)
 
 
 def test_kernel_prefill_warmup_profiles_are_capability_advertised() -> None:
@@ -532,13 +525,19 @@ def test_mtp_int8_host_kv_warmup_adds_divisible_prefill(
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
     # The store runs real Triton kernels: on CPU only under the interpreter,
-    # otherwise on the visible CUDA device.
+    # otherwise on an SM70 device, which has the native INT8 encode kernel.
+    # vLLM turns Triton off on a host without a GPU driver unless
+    # CUDA_VISIBLE_DEVICES is set (even to empty).
+    if not HAS_TRITON:
+        pytest.skip("Host KV history kernels need Triton, which vLLM disabled here")
     if os.environ.get("TRITON_INTERPRET") == "1":
         device = torch.device("cpu")
-    elif torch.cuda.is_available():
+        # Interpreted kernels finish before they return; nothing to wait for.
+        monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    elif torch.cuda.is_available() and torch.cuda.get_device_capability() == (7, 0):
         device = torch.device("cuda")
     else:
-        pytest.skip("Host KV history kernels need CUDA or TRITON_INTERPRET=1")
+        pytest.skip("Host KV history kernels need SM70 or TRITON_INTERPRET=1")
     runner, executions = _host_kv_runner(slots_per_block=0)
     runner.num_speculative_steps = 5
     runner.vllm_config.speculative_config = SimpleNamespace(method="mtp")
@@ -569,7 +568,6 @@ def test_mtp_int8_host_kv_warmup_adds_divisible_prefill(
             return launch
 
     monkeypatch.setattr(history_kernels, "write_slots_vector", VectorKernel())
-    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
 
     def execute(output: Any) -> None:
         executions.append(output)
@@ -757,7 +755,7 @@ def test_dflash_warmup_profiles_reach_largest_tile_buckets() -> None:
         (_DFLASH_CAPPED_TILE_PROMPT, 1),
     ]
     spans = [prompt + runner.speculator.num_query_per_req for prompt, _ in profiles]
-    assert [triton.next_power_of_2(span) for span in spans] == [
+    assert [next_power_of_2(span) for span in spans] == [
         PREPARE_DFLASH_INPUTS_TILE_CAP // 2,
         PREPARE_DFLASH_INPUTS_TILE_CAP,
     ]

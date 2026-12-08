@@ -352,12 +352,8 @@ class HostHistoryShape:
             raise ValueError("prefill_gather must be 'passes' or 'union'")
         if self.prefill_insert_age not in ("old", "recent"):
             raise ValueError("prefill_insert_age must be 'old' or 'recent'")
-        if self.hot_mode not in ("lend", "shared") or (
-            self.hot_mode == "shared" and not self.slots_per_block
-        ):
-            raise ValueError(
-                "hot_mode must be 'lend', or 'shared' with a shared region"
-            )
+        if self.hot_mode not in ("lend", "shared"):
+            raise ValueError("hot_mode must be 'lend' or 'shared'")
         if self.rows_per_pass < 1:
             need = self.row_groups + self.max_requests * self.tail_groups
             raise UnsupportedHostKVConfig(
@@ -511,10 +507,10 @@ class _RunnerState:
         self.gather_workers = min(slots, 256)
         if self.shared:
             # This stream's slot for each group of its current fill (what
-            # attention reads), copy sources of its misses, victim buckets.
+            # attention reads, -1 for a miss until installed), copy sources
+            # of its misses.
             self.resolved = torch.full((s.num_groups,), -1, **i32)
             self.miss_src = torch.empty(slots, **i32)
-            self.victim_buckets = torch.empty(slots, dtype=torch.int8, device=device)
         self.indices = torch.empty((s.read_rows, s.selection_width), **i32)
         staging_shape: tuple[int, ...]
         if s.planes == 1:
@@ -904,6 +900,11 @@ class HostHistoryStore(_RunnerState):
                 self.lent_ids: set[int] = set()
                 if self.hot_metrics is not None:
                     self.shared_stats = self.hot_metrics.counters[3:]
+                    self.hot_metrics.main_partition = (
+                        self.group_to_slot[0],
+                        self.lane_part,
+                        s.slots_per_block,
+                    )
             self.layers = [
                 HostHistoryLayer(self, index, name, host_layer_slots[index])
                 for index, name in enumerate(layer_names)
@@ -959,7 +960,6 @@ class HostHistoryStore(_RunnerState):
                     "part_mask",
                     "resolved",
                     "miss_src",
-                    "victim_buckets",
                     "shared_stats",
                 }
             }
@@ -1120,8 +1120,6 @@ class HostHistoryStore(_RunnerState):
             return
         if set(donate) & set(claim) or 0 in donate or 0 in claim:
             raise ValueError("Invalid shared-region role update")
-        if (lend or unlend) and not self.shared:
-            raise ValueError("Lane partition roles need host_hot_mode=shared")
         kp = triton.next_power_of_2(s.slots_per_block)
         shared = (
             dict(SHARED=True, Version=self.slot_version, Part=self.lane_part)
@@ -1187,7 +1185,8 @@ class HostHistoryStore(_RunnerState):
         counts = [((self.lane_part != 0) != lent).sum()]
         owner_bad = version_odd = reserved = 0
         for layer in range(s.num_layers):
-            mapped = self.group_to_slot[layer]
+            # One snapshot: a concurrent lane publish must not split it.
+            mapped = self.group_to_slot[layer].clone()
             slot = mapped.clamp(min=0).long()
             resident = mapped >= 0
             owner = self.slot_owner[layer][slot]
@@ -1899,7 +1898,7 @@ class HostHistoryLayer:
         shared: dict[str, Any] = {}
         if store.shared:
             shared = dict(
-                Map=self.group_to_slot, Part=store.part_mask,
+                SHARED=True, Resolved=store.resolved, Part=store.part_mask,
                 KPB=s.slots_per_block, MINE=store.part_mine,
             )  # fmt: skip
             hk.collect_misses_shared[(triton.cdiv(m, 256),)](
@@ -1926,19 +1925,16 @@ class HostHistoryLayer:
             store.hot_metrics.count(store)
         if shadow is not None:
             shadow.check_misses(store, triton.cdiv(m, 256))
-        buckets = (
-            dict(shared, SHARED=True, Buckets=store.victim_buckets) if shared else {}
-        )
         kernels.count_victim_buckets[(store.victim_tiles,)](
             store.wanted, self.slot_owner, self.age, self.clock, store.miss_count,
             store.victim_counts, self.eviction_hand, s.hot_slots,
-            store.victim_tiles, 512, **buckets,
+            store.victim_tiles, 512, **shared,
         )  # fmt: skip
         kernels.select_bucket_victims[(store.victim_tiles,)](
             store.wanted, self.slot_owner, self.age, self.clock, store.miss_count,
             store.victim_counts, store.victim_slots, self.eviction_hand,
             s.hot_slots, store.victim_tiles, 512,
-            triton.next_power_of_2(store.victim_tiles), debug=True, **buckets,
+            triton.next_power_of_2(store.victim_tiles), debug=True, **shared,
         )  # fmt: skip
         if shadow is not None:
             # Before allocation overwrites the victims' owners.

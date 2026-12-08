@@ -19,7 +19,9 @@ import pytest
 import torch
 
 from vllm.models.qwen4_exp.nvidia.host_kv import history_kernels as hk
+from vllm.models.qwen4_exp.nvidia.host_kv import kernels
 from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryStore
+from vllm.triton_utils import tl, triton
 
 from . import test_host_kv_shared_region as shared_region
 from .test_host_kv_forward import _cpu_kernels as _forward_cpu_kernels  # noqa: F401
@@ -185,6 +187,29 @@ def _ids_of(slots) -> set[int]:
     return {slot // K for slot in slots}
 
 
+@triton.jit
+def _bucket_probe(Out, Wanted, Owner, Age, Clock, Resolved, Part,
+                  S: tl.constexpr, KPB: tl.constexpr, MINE: tl.constexpr,
+                  B: tl.constexpr):  # fmt: skip
+    x = tl.program_id(0) * B + tl.arange(0, B)
+    bucket = kernels.shared_victim_bucket(
+        x, Wanted, Owner, Age, Clock, Resolved, Part, S, KPB, MINE
+    )
+    tl.store(Out + x, bucket, x < S)
+
+
+def _buckets(store, layer) -> torch.Tensor:
+    """The selector's victim bucket of every slot as the store sees it now
+    (3: not a victim)."""
+    n = layer.slot_owner.numel()
+    out = torch.empty(n, dtype=torch.int32)
+    _bucket_probe[(triton.cdiv(n, 256),)](
+        out, store.wanted, layer.slot_owner, layer.age, layer.clock,
+        store.resolved, store.part_mask, n, K, store.part_mine, 256,
+    )  # fmt: skip
+    return out
+
+
 # ----- cross-partition hits ------------------------------------------------
 
 
@@ -213,7 +238,15 @@ def test_cross_hit_migrates_and_back(decode):
     for gid in both:
         assert _lane_part(e, again[gid]) == 0 and again[gid] != main[gid]
         assert int(m.group_to_slot[gid]) == again[gid]
-    # Main's old copies are orphans now: free for its next eviction.
+    # Occupancy counts what the capacity counts: main-partition slots their
+    # group maps to (not orphans, not the lane's).
+    meter = e.main_store.hot_metrics
+    meter.harvest(1, m.slot_owner)
+    mapped = m.group_to_slot[m.group_to_slot >= 0].long()
+    assert meter.harvest(2, m.slot_owner)[3] == int(
+        (e.main_store.lane_part[mapped // K] == 0).sum()
+    )
+    # Main's old copies are orphans now: victims for its next eviction.
     orphan_ids = _ids_of(main.values())
     e.free = [b for b in e.free if b not in orphan_ids] + [
         b for b in e.free if b in orphan_ids
@@ -221,7 +254,7 @@ def test_cross_hit_migrates_and_back(decode):
     _prefill(e, "b", 0, 30)
     _read(e, [("b", 29)])
     orphans = [main[g] for g in both]
-    assert orphans and (e.main_store.victim_buckets[orphans] == 0).all()
+    assert orphans and (_buckets(e.main_store, m)[orphans] != 3).all()
     assert e.main_store.check_shared_invariants() == 0
 
 
@@ -379,11 +412,11 @@ def test_retired_lane_slot_is_an_orphan_only_the_lane_reclaims():
     slots = list(gids.values())
     _prefill(e, "a", 0, 40)
     _read(e, [("a", 39)])
-    assert (e.main_store.victim_buckets[slots] == 3).all()
+    assert (_buckets(e.main_store, m)[slots] == 3).all()
     _prefill(e, "b", 0, 20)
     with e.lane():
         _read(e, [("b", 19)])
-    assert (e.view.victim_buckets[slots] == 0).all()
+        assert (_buckets(e.view, e.layer)[slots] != 3).all()
 
 
 def test_two_lane_jobs_alternate_and_one_settles():
@@ -431,6 +464,47 @@ def test_two_lane_jobs_alternate_and_one_settles():
     assert kept and all(after[g] == s for g, s in kept.items())
     assert not _misses(e.main_store) & set(kept)
     assert e.main_store.check_shared_invariants() == 0
+
+
+@pytest.mark.parametrize("other", ["job", "main"])
+def test_wanted_orphans_fit_a_tight_lane_partition(other):
+    """A lane job's partition holds just its working set (ceil(groups/k)
+    IDs). The other side (a second job, or main) migrates those groups
+    away, leaving the job's slots orphans it still wants; when the job
+    reads them again each is a miss, and its orphans must be victims, not
+    protected, or the partition cannot fit the misses."""
+    e = _engine(blocks=80)
+    _prefill(e, "s", 0, 20)
+    rows = [("s", q) for q in range(12, 20)]
+    groups = 5  # the groups ``rows`` read
+    n_ids = -(-groups // K)
+    ids = {"A": e.lend(e.free[:n_ids])}
+    if other == "job":
+        ids["B"] = e.lend(e.free[:n_ids])
+    view = e.view
+    saved: dict[str, Any] = {}
+
+    def run(job):
+        if job == "main":
+            return _read(e, rows)
+        if job in saved:
+            view.restore_job(saved[job])
+        else:
+            view.begin_job(ids[job])
+        with e.lane():
+            used = _read(e, rows)
+        saved[job] = view.save_job()
+        assert _ids_of(used.values()) <= set(ids[job])
+        return used
+
+    first = run("A")
+    assert len(first) == groups
+    second = run("B" if other == "job" else "main")
+    # The other side took every group: A's slots are wanted orphans.
+    assert all(int(e.main_layer.group_to_slot[g]) == second[g] for g in first)
+    again = run("A")
+    assert set(again) == set(first) and _misses(view) == set(first)
+    assert e.stats()[FAIL] == 0
 
 
 @pytest.mark.parametrize("staged", [False, True])

@@ -171,29 +171,32 @@ def _migrate(Hot, slot, src, gid, Version, Owner, x, ELEMS: tl.constexpr,
     """Install step b: copy the other partition's copy of ``gid`` from
     ``src`` (payload and scales) under its seqlock. True when the copy is
     valid: the version was even and unchanged and ``src`` still held
-    ``gid``. Every CTA thread agrees (min-reduced); otherwise the caller
-    copies from the host."""
-    mig = src >= 0
-    safe = tl.maximum(src, 0).to(tl.int64)
-    v1 = tl.atomic_add(Version + safe, 0, mask=mig, sem="acquire")
-    tl.debug_barrier()
-    for c in tl.static_range((ELEMS + B - 1) // B):
-        off = c * B + x
-        lane = (off < ELEMS) & mig
-        data = tl.load(Hot + safe * ELEMS + off, lane, cache_modifier=".cg")
-        tl.store(Hot + slot * ELEMS + off, data, lane)
-    # Every loading thread fences, so its payload loads are ordered before
-    # the second version read the barrier hands to one thread.
-    _fence_gpu(v1)
-    tl.debug_barrier()
-    owner = tl.load(Owner + safe, mig, -1, volatile=True)
-    v2 = tl.atomic_add(Version + safe, 0, mask=mig, sem="acq_rel")
-    ok = mig & (v1 % 2 == 0) & (v1 == v2) & (owner == gid)
-    ok = tl.min(ok.to(tl.int32) + tl.zeros_like(x).to(tl.int32), 0) > 0
-    if STATS:
-        tl.atomic_add(Stats, 1, mask=ok, sem="relaxed")
-        tl.atomic_add(Stats + 1, 1, mask=mig & ~ok, sem="relaxed")
-    return ok
+    ``gid``. Every CTA thread agrees (``src`` is one value per CTA);
+    otherwise the caller copies from the host. A copy torn by a concurrent
+    reuse of ``src`` is discarded: the reuser made the version odd and
+    changed the owner first, so the check below fails."""
+    ok = (src * 0).to(tl.int32)
+    if src >= 0:
+        safe = src.to(tl.int64)
+        v1 = tl.atomic_add(Version + safe, 0, sem="acquire")
+        tl.debug_barrier()
+        for c in tl.static_range((ELEMS + B - 1) // B):
+            off = c * B + x
+            lane = off < ELEMS
+            data = tl.load(Hot + safe * ELEMS + off, lane, cache_modifier=".cg")
+            tl.store(Hot + slot * ELEMS + off, data, lane)
+        # Every loading thread fences, so its payload loads are ordered before
+        # the second version read the barrier hands to one thread.
+        _fence_gpu(v1)
+        tl.debug_barrier()
+        owner = tl.load(Owner + safe, volatile=True)
+        v2 = tl.atomic_add(Version + safe, 0, sem="acq_rel")
+        good = (v1 % 2 == 0) & (v1 == v2) & (owner == gid)
+        ok = tl.min(good.to(tl.int32) + tl.zeros_like(x).to(tl.int32), 0)
+        if STATS:
+            tl.atomic_add(Stats, 1, mask=ok > 0, sem="relaxed")
+            tl.atomic_add(Stats + 1, 1, mask=ok == 0, sem="relaxed")
+    return ok > 0
 
 
 @triton.jit
@@ -206,14 +209,8 @@ def _publish(slot, gid, src, Map, Version, Resolved):
     slot32 = slot.to(tl.int32)
     _fence_gpu(slot32)
     tl.atomic_add(Version + slot, 1, sem="release")
-    expected = src.to(tl.int32)
-    done = slot32 < 0
-    for _ in tl.static_range(4):
-        cur = tl.atomic_cas(
-            Map + gid, tl.where(done, -2, expected), slot32, sem="acq_rel"
-        )
-        done = done | (cur == expected)
-        expected = tl.where(done, expected, cur)
+    # One try, against the mapping collect saw (``src``, -1 for none).
+    tl.atomic_cas(Map + gid, src.to(tl.int32), slot32, sem="acq_rel")
     tl.store(Resolved + gid, slot32)
 
 
@@ -666,8 +663,7 @@ def set_block_slots(
         tl.store(Owner + layer * S + slot, -1, valid & (owner == -2))
         tl.store(Age + layer * S + slot, 0, valid & (owner == -2))
         if SHARED:
-            tl.debug_barrier()
-            _fence_gpu(x)
+            # No map points at a reserved slot, so no copy can read it.
             tl.atomic_add(
                 Version + layer * S + slot,
                 1 + tl.zeros_like(x),
@@ -1220,8 +1216,9 @@ def collect_misses_shared(
     CLASSED: tl.constexpr,
 ):
     """``collect_misses`` (``_classed``) over a shared map: a hit is a slot
-    of the caller's partition (resolved here); a group the other partition
-    holds is a miss with that slot as its copy source, else source -1."""
+    of the caller's partition (resolved here, a miss resolves to -1); a
+    group the other partition holds is a miss with that slot as its copy
+    source, else source -1."""
     i = tl.program_id(0).to(tl.int64) * B + tl.arange(0, B)
     active = i < tl.load(WantedCount)
     gid = tl.load(Touched + i, active, 0)
@@ -1236,7 +1233,9 @@ def collect_misses_shared(
     else:
         hit_age = clock + tl.zeros_like(i)
     tl.store(Age + tl.maximum(slot, 0), hit_age, hit)
-    tl.store(Resolved + gid, slot, hit)
+    # A miss resolves to -1 until its install publishes the new slot; the
+    # victim selector protects only slots a wanted group resolved to.
+    tl.store(Resolved + gid, tl.where(hit, slot, -1), active)
     rank = tl.cumsum(missing.to(tl.int32)) - 1
     count = tl.sum(missing.to(tl.int32), 0)
     if count > 0:

@@ -1495,7 +1495,9 @@ class Worker(WorkerBase):
         """Turn the lane off before the KV cache exists (engine start-up RPC,
         collective). Returns the bytes this gives back to the KV cache: the
         device memory the lane and its communicators freed, and its
-        activation peak, which profiling counted."""
+        activation peak, which profiling counted. The main path keeps its
+        step limit (max_num_scheduled_tokens): its memory was profiled for
+        that step, not for max_num_batched_tokens."""
         self.vllm_config.prefill_lane_config.enabled = False
         lane = self._prefill_lane
         if lane is None:

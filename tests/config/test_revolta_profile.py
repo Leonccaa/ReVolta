@@ -3104,5 +3104,7 @@ def test_sm70_sizing_groups_leave_the_hash_at_defaults():
     base = KernelConfig().compute_hash()
     explicit = KernelConfig(sm70_graph_sizes=Sm70GraphSizesConfig()).compute_hash()
     assert explicit == base
-    tuned = KernelConfig(sm70_graph_sizes={"max_requests": 48}).compute_hash()
+    tuned = KernelConfig(
+        sm70_graph_sizes={"decode_request_sizes": [1, 2, 4]}
+    ).compute_hash()
     assert tuned != base

@@ -2048,9 +2048,6 @@ class EngineArgs:
                     and (graph_mode is None or graph_mode.has_piecewise_cudagraphs())
                 ),
             )
-            self.compilation_config.sm70_auto_full_max_requests = (
-                graph_sizes.max_requests
-            )
         self.compilation_config.cudagraph_capture_sizes = sizes
         max_tokens = self.max_num_batched_tokens
         self.compilation_config.max_cudagraph_capture_size = (

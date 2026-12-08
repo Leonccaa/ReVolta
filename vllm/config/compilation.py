@@ -730,11 +730,6 @@ class CompilationConfig:
     NB: We're working on a longer-term solution that doesn't need these assumptions.
     """
 
-    sm70_auto_full_max_requests: int | None = Field(
-        default=None, init=False, repr=False, exclude=True
-    )
-    """Explicit FULL request cap for an automatic SM70 shared speculative table."""
-
     # keep track of enabled and disabled custom ops
     enabled_custom_ops: Counter[str] = field(default_factory=Counter, init=False)
     """custom ops that are enabled"""
@@ -812,7 +807,6 @@ class CompilationConfig:
             "compilation_time",
             "encoder_compilation_time",
             "static_forward_context",
-            "sm70_auto_full_max_requests",  # runtime capture only
             "pass_config",  # handled separately below
             "dynamic_shapes_config",  # handled separately below
         }

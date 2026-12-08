@@ -181,9 +181,7 @@ def _config(**overrides: object) -> SimpleNamespace:
         scheduler_config=SimpleNamespace(max_num_seqs=10, max_num_batched_tokens=2048),
         kernel_config=SimpleNamespace(
             ir_op_priority=SimpleNamespace(),
-            sm70_graph_sizes=SimpleNamespace(
-                max_requests=None, decode_request_sizes=(1, 2, 4, 8, 16, 32)
-            ),
+            sm70_graph_sizes=SimpleNamespace(decode_request_sizes=(1, 2, 4, 8, 16, 32)),
         ),
         compilation_config=SimpleNamespace(**compilation),
         use_v2_model_runner=False,

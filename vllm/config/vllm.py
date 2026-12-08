@@ -712,15 +712,14 @@ def _apply_qwen4exp_ple_cascade_defaults(parallel_config: ParallelConfig) -> Non
 def _sm70_nomtp_cudagraph_capture_sizes(
     max_num_seqs: int, graph_sizes: Sm70GraphSizesConfig
 ) -> list[int]:
-    max_requests = graph_sizes.max_requests or 32
-    max_graph_reqs = min(max(int(max_num_seqs), 1), max_requests)
+    # B32 is the largest concurrency with end-to-end SM70 graph validation.
+    # Keep larger scheduler capacities usable through the regular piecewise
+    # path without forcing an unvalidated, memory-heavy full-graph capture.
+    max_graph_reqs = min(max(int(max_num_seqs), 1), 32)
     capture_sizes = {
         size for size in graph_sizes.decode_request_sizes if size <= max_graph_reqs
     }
-    capture_sizes.update((1, max_graph_reqs))
-    if max_requests >= 2:
-        # Retain the legacy two-token bucket for a B1 scheduler.
-        capture_sizes.add(2)
+    capture_sizes.update((1, 2, max_graph_reqs))
     return sorted(capture_sizes)
 
 
@@ -937,7 +936,9 @@ def _sm70_speculative_cudagraph_capture_sizes(
     graph_sizes: Sm70GraphSizesConfig,
 ) -> list[int]:
     """Return bounded auxiliary and verifier shapes without a TP contract."""
-    max_graph_reqs = min(max(int(max_num_seqs), 1), graph_sizes.max_requests or 32)
+    # DFlash verification has the same B32 attention/layout coverage as
+    # ordinary decode. A 16-request cap leaves C32 outside CUDA Graph replay.
+    max_graph_reqs = min(max(int(max_num_seqs), 1), 32)
     request_sizes = _sm70_mtp_cudagraph_request_sizes(graph_sizes, max_graph_reqs)
     capture_sizes = set(graph_sizes.speculative_aux_token_sizes)
     capture_sizes.update(decode_query_len * size for size in request_sizes)
@@ -2879,11 +2880,7 @@ class VllmConfig:
                             max(capture_sizes) if capture_sizes else None
                         )
                     elif self.compilation_config.max_cudagraph_capture_size is None:
-                        largest_full_decode = min(
-                            max_num_seqs,
-                            self.kernel_config.sm70_graph_sizes.max_requests
-                            or max_num_seqs,
-                        )
+                        largest_full_decode = max_num_seqs
                     else:
                         largest_full_decode = min(
                             max_num_seqs,
@@ -3082,9 +3079,6 @@ class VllmConfig:
                                         and graph_mode.has_piecewise_cudagraphs()
                                     ),
                                 )
-                            )
-                            self.compilation_config.sm70_auto_full_max_requests = (
-                                graph_sizes.max_requests
                             )
                             logger.info_once(
                                 "Using bounded SM70 speculative cudagraph token "

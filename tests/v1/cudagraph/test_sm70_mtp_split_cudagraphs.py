@@ -8,12 +8,6 @@ import pytest
 import torch
 
 from vllm.config import CompilationConfig, CUDAGraphMode
-from vllm.config.kernel import Sm70GraphSizesConfig
-from vllm.config.vllm import (
-    _sm70_mtp_cudagraph_capture_sizes,
-    _sm70_nomtp_cudagraph_capture_sizes,
-    _sm70_speculative_cudagraph_capture_sizes,
-)
 from vllm.platforms.interface import DeviceCapability
 from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager, ModelCudaGraphManager
 from vllm.v1.worker.gpu.spec_decode.eagle.cudagraph import (
@@ -127,58 +121,6 @@ def test_split_managers_keep_exact_full_graph_shapes(
         assert draft_desc.cg_mode == CUDAGraphMode.FULL
         assert draft_desc.num_tokens == batch_size
         assert draft_desc.num_reqs == batch_size
-
-
-@pytest.mark.parametrize("kind", ["split", "mixed", "decode"])
-def test_configured_graph_sizes_keep_eager_fallback(monkeypatch, kind):
-    from vllm.v1.worker.gpu import cudagraph_utils as cg
-
-    monkeypatch.setattr(
-        cg, "_use_split_sm70_mtp_cudagraphs", lambda cfg: kind == "split"
-    )
-    monkeypatch.setattr(cg.current_platform, "get_global_graph_pool", lambda: None)
-    monkeypatch.setattr(cg, "get_pp_group", lambda: MagicMock())
-    monkeypatch.setenv("VLLM_SM70_QWEN38_WIDE_M_CAPTURE", "0")
-    tables = Sm70GraphSizesConfig(
-        max_requests=48,
-        decode_request_sizes=(48,),
-        speculative_request_sizes=(5, 7),
-        speculative_aux_token_sizes=(10,),
-        mixed_prefill_token_sizes=(55,),
-    )
-    if kind == "split":
-        sizes = _sm70_mtp_cudagraph_capture_sizes(32, 5, 6, graph_sizes=tables)
-        assert sizes == [5, 25, 30]
-        mode, q, within, outside = CUDAGraphMode.FULL_DECODE_ONLY, 5, 25, 35
-    elif kind == "mixed":
-        sizes = _sm70_speculative_cudagraph_capture_sizes(
-            8, 5, include_mixed_prefill=True, graph_sizes=tables
-        )
-        assert sizes == [5, 10, 25, 35, 40, 55]
-        mode, q, within, outside = CUDAGraphMode.PIECEWISE, 5, 55, 56
-    else:
-        sizes = _sm70_nomtp_cudagraph_capture_sizes(64, tables)
-        assert sizes == [1, 2, 48]
-        mode, q, within, outside = CUDAGraphMode.FULL_DECODE_ONLY, 1, 48, 49
-    config = _make_config(64, sizes)
-    manager = CudaGraphManager(config, torch.device("cpu"), mode, q)
-    manager._graphs_captured = True
-    uniform = None if kind == "mixed" else q
-    captured = manager.dispatch(within // q, within, uniform)
-    expected_mode = CUDAGraphMode.PIECEWISE if kind == "mixed" else CUDAGraphMode.FULL
-    assert (captured.cg_mode, captured.num_tokens) == (expected_mode, within)
-    desc = manager.dispatch(outside // q, outside, uniform)
-    assert (desc.cg_mode, desc.num_tokens, desc.num_reqs) == (
-        CUDAGraphMode.NONE,
-        outside,
-        outside // q,
-    )
-
-
-def test_shared_speculative_graph_request_cap_allows_b48():
-    tables = Sm70GraphSizesConfig(max_requests=48, speculative_request_sizes=(48,))
-    sizes = _sm70_speculative_cudagraph_capture_sizes(64, 5, graph_sizes=tables)
-    assert sizes[-1] == 48 * 5
 
 
 def test_dflash_lookup_captures_b1_q8_and_q16(monkeypatch) -> None:

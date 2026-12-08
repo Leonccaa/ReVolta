@@ -72,6 +72,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
 )
+from vllm.v1.lane import lane_encodes_for_main
 from vllm.v1.metrics.perf import ModelMetrics, PerfStats
 from vllm.v1.metrics.stats import PrefixCacheStats, SchedulerStats
 from vllm.v1.metrics.store import CPU_SAMPLE_STRIDE, StoreMetrics
@@ -501,6 +502,8 @@ class Scheduler(SchedulerInterface):
                 host_spare=self._lane_hot_spare,
             )
             self.lane.store_metrics = self.store_metrics
+            if lane_encodes_for_main(vllm_config):
+                self.lane.encoder_cache_manager = self.encoder_cache_manager
         # Sparse admission only retains replay/shared-prefix and periodic
         # boundaries. Materializing discarded states must not split the whole
         # model's prefill into one-state-block forwards. Mixed alignments still

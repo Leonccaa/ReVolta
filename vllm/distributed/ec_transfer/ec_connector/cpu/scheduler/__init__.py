@@ -686,7 +686,7 @@ class ECCPUScheduler:
             if pos.offset > end:
                 break
             mm_hash = feature.identifier
-            if pos.offset + pos.length <= start:
+            if pos.offset + pos.length <= start or mm_hash in loads:
                 continue
             entry = self._cache.get(mm_hash)
             if entry is None or not entry.ready:

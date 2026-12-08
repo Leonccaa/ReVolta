@@ -1529,12 +1529,34 @@ class Worker(WorkerBase):
             return
         self._prefill_lane.submit(jobs)
 
+    def _take_lane_handover(self, report) -> None:
+        """Put the encoder outputs the finished lane jobs encoded for the
+        main path into the main runner's encoder cache, on this thread: the
+        scheduler registers them once every rank has reported the jobs, and
+        frees them as its own."""
+        assert self._prefill_lane is not None
+        outputs = self._prefill_lane.take_handover(report)
+        if not outputs:
+            return
+        from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+
+        encoder_cache = self.model_runner.encoder_cache
+        assert isinstance(encoder_cache, EncoderCache)
+        # Made on the lane's stream, which has synchronized; read and freed
+        # in the main runner's stream order from here on.
+        stream = torch.cuda.current_stream(self.device)
+        for output in outputs.values():
+            output.record_stream(stream)
+        encoder_cache.encoder_outputs.update(outputs)
+
     def _attach_lane_report(self, output, idle: bool):
         """Put the lane jobs completed so far into ``output.lane_report``."""
         from vllm.v1.lane.jobs import LaneReport
 
         if self._prefill_lane is not None:
             report = self._prefill_lane.take_report(idle)
+            if report.finished:
+                self._take_lane_handover(report)
         else:
             report = LaneReport()
         report.failed |= self._lane_rejected

@@ -10,6 +10,7 @@ import pytest
 from tests.v1.core.utils import create_requests, create_scheduler
 from vllm.config import PrefillLaneConfig
 from vllm.v1.core.sched.lane import LaneReportAggregator, PrefillLaneScheduler
+from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
 from vllm.v1.lane.jobs import MIN_LANE_CHUNK_TOKENS, LaneReport
 from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
@@ -179,6 +180,31 @@ def test_lane_jobs_are_capped_at_max_num_seqs():
 
     assert [job.new_req.req_id for job in out.lane_jobs] == ["L0", "L1"]
     assert requests[2].status != RequestStatus.WAITING_FOR_LANE
+
+
+def test_settled_jobs_free_their_lane_slot():
+    """With priority scheduling a higher-priority prompt can be admitted
+    before a settled job's request goes back to the main path; that job no
+    longer counts towards max_jobs."""
+    scheduler = _scheduler(lane_kwargs={"max_jobs": 2})
+    scheduler.policy = SchedulingPolicy.PRIORITY
+    scheduler.waiting = create_request_queue(scheduler.policy)
+    scheduler.skipped_waiting = create_request_queue(scheduler.policy)
+    first, second = _long("A"), _long("B")
+    first.priority = second.priority = 1
+    scheduler.add_request(first)
+    scheduler.add_request(second)
+    a, b = _step(scheduler).lane_jobs
+    _step(scheduler, LaneReport(finished={a.job_id}))
+    third = _long("C")
+    third.priority = 0
+    scheduler.add_request(third)
+
+    out = _step(scheduler)
+
+    (job,) = out.lane_jobs
+    assert job.new_req.req_id == "C"
+    assert first.request_id in out.num_scheduled_tokens
 
 
 def test_unsupported_hook_rejects():

@@ -182,7 +182,10 @@ class PrefillLaneScheduler:
         the normal path."""
         if (
             self.unsupported_reason is not None
-            or len(self.jobs) >= self.max_jobs
+            # Jobs every rank has reported no longer hold a lane slot, even
+            # while their requests wait to go back to the main path.
+            or sum(state.failed is None for state in self.jobs.values())
+            >= self.max_jobs
             # Not supported in the lane yet: multimodal inputs (deepstack),
             # prompt embeddings, pooling, prompt logprobs.
             or request.mm_features

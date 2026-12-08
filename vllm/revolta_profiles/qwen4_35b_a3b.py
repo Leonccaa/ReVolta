@@ -137,6 +137,9 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         return {
             "main_coresident_sms": 1,
             "chunk_tokens": 8192,
+            # Over NVLink the lane waits on kernel launches (graphs remove
+            # them); over PCIe it waits on the GPU.
+            "cuda_graphs": ctx.interconnect_mode == "nvlink",
         }
 
     @classmethod

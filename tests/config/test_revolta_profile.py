@@ -2801,4 +2801,6 @@ def test_lane_main_coresident_sms(profile_name, expected, chunk, mode):
     assert profile[profile_name].prefill_lane_defaults(ctx) == {
         "main_coresident_sms": expected,
         "chunk_tokens": chunk,
+        # Graphs remove kernel launches, which the lane waits on over NVLink.
+        "cuda_graphs": mode == "nvlink",
     }

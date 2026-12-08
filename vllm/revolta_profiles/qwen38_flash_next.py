@@ -67,6 +67,9 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
         return {
             "main_coresident_sms": 20,
             "chunk_tokens": 4896,
+            # Over NVLink the lane waits on kernel launches (graphs remove
+            # them); over PCIe it waits on the GPU.
+            "cuda_graphs": ctx.interconnect_mode == "nvlink",
         }
 
     @classmethod

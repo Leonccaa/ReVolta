@@ -863,16 +863,17 @@ class PrefillLane:
         if _any_rank(need > budget):
             most = _max_rank(need)
             logger.warning(
-                "Prefill lane disabled: it needs %s GiB after the KV cache on this "
-                "rank beyond its profiled activation peak (%s GiB kept, %s GiB "
-                "peak), up to %s GiB on a rank, more than "
-                "prefill_lane_config.post_kv_reserve_mib (%d MiB). Raise it to at "
-                "least %d to use the lane.",
+                "Prefill lane disabled: at least one rank needs more after the KV "
+                "cache than it set aside. This rank needs %s GiB beyond its "
+                "profiled activation peak (%s GiB kept, %s GiB peak) of %d MiB "
+                "set aside; the most on a rank is %s GiB. Raise "
+                "prefill_lane_config.post_kv_reserve_mib to at least %d to use "
+                "the lane.",
                 format_gib(need),
                 format_gib(kept),
                 format_gib(peak),
-                format_gib(most),
                 self.post_kv_reserve,
+                format_gib(most),
                 -(-most >> 20),
             )
             self.shutdown()

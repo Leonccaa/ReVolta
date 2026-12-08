@@ -161,6 +161,15 @@ def test_admission_keeps_normal_path(case):
     assert not out.lane_jobs
     assert out.num_scheduled_tokens[request.request_id] == request.num_prompt_tokens
     assert request.status == RequestStatus.RUNNING
+    # Long prompts that take the main path are counted by reason.
+    reason = {
+        "short": None,
+        "busy": "lane full",
+        "prompt_logprobs": "prompt logprobs",
+        "unsplittable": "no chunk plan",
+        "exact_end": None,
+    }[case]
+    assert scheduler.lane.stats.main_path == ({reason: 1} if reason else {})
 
 
 def test_lane_jobs_are_capped_at_max_num_seqs():

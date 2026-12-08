@@ -49,7 +49,7 @@ from vllm.v1.core.kv_cache_hit_contract import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
-from vllm.v1.core.sched.lane import PrefillLaneScheduler, lane_block_ids
+from vllm.v1.core.sched.lane import LANE_WAIT, PrefillLaneScheduler, lane_block_ids
 from vllm.v1.core.sched.mixed_prefill import MixedPrefillBudget
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -1514,6 +1514,12 @@ class Scheduler(SchedulerInterface):
                     not in self.kv_cache_manager.coordinator.exact_end.hits
                 ):
                     lane_end = self.lane.admit(request, num_computed_tokens)
+                    if lane_end == LANE_WAIT:
+                        # The lane cannot take it yet (host KV hot region):
+                        # it waits for the lane, keeping its place.
+                        request_queue.pop_request()
+                        step_skipped_waiting.prepend_request(request)
+                        continue
                 # Blocks are allocated now; their tokens are computed later.
                 parked = load_kv_async or lane_end is not None
 

@@ -407,3 +407,33 @@ def test_lent_hot_ids_wait_for_pending_stores():
     assert job.host_hot_ids
     flushed = out.kv_connector_metadata.jobs_to_flush
     assert {100_000 + block_id for block_id in job.host_hot_ids} <= set(flushed)
+
+
+def test_a_long_prompt_waits_for_hot_ids_while_jobs_run():
+    from tests.v1.core.test_long_context_admission import make_requests
+
+    s, pool = _lane_scheduler(max_jobs=2)
+    first, _ = _admit(s, pool)
+    # The region has nothing left to lend: the next long prompt waits for the
+    # lane, keeping its place, instead of prefilling on the main path.
+    s.lane.host_spare = lambda request: 0
+    (second,) = make_requests(1, PROMPT, 4, tag="wait")
+    s.add_request(second)
+    out = _step(s)
+    assert not out.lane_jobs
+    assert second.request_id not in out.num_scheduled_tokens
+    assert second.status == RequestStatus.WAITING
+    assert not s.lane.stats.main_path
+
+
+def test_with_no_job_running_a_short_region_takes_the_main_path():
+    from tests.v1.core.test_long_context_admission import make_requests
+
+    s, pool = _lane_scheduler()
+    s.lane.host_spare = lambda request: 0
+    (request,) = make_requests(1, PROMPT, 4, tag="main")
+    s.add_request(request)
+    out = _step(s)
+    assert not out.lane_jobs
+    assert request.request_id in out.num_scheduled_tokens
+    assert s.lane.stats.main_path == {"hot region": 1}

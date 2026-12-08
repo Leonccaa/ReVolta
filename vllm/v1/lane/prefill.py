@@ -61,6 +61,7 @@ from vllm.v1.lane.scope import RunnerScope, lane_reserve, lane_support, scoped_s
 from vllm.v1.worker.gpu.attn_utils import init_attn_backend
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import ModelCudaGraphManager
+from vllm.v1.worker.gpu.ec_connector import NO_OP_EC_CONNECTOR
 from vllm.v1.worker.gpu.model_runner import HC_SP_MIN_TOKENS, GPUModelRunner
 from vllm.v1.worker.gpu.model_states import init_model_state
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
@@ -260,6 +261,9 @@ class PrefillLaneRunner(GPUModelRunner):
         offloader = get_offloader()
         super().__init__(main.vllm_config, main.device)
         set_offloader(offloader)
+        # Encoder outputs from a remote encoder reach the main runner only:
+        # multimodal requests stay on the main path.
+        self.ec_connector = NO_OP_EC_CONNECTOR
         self.load_model()
 
     @property

@@ -409,6 +409,24 @@ def test_lane_runner_follows_the_tier_stream(monkeypatch):
     assert runner.main_stream == "green"
 
 
+def test_lane_runner_leaves_the_ec_connector_to_the_main_runner(monkeypatch):
+    # The base constructor wraps the worker's EC connector; the lane never
+    # loads or saves encoder outputs (multimodal requests stay on the main
+    # path), so it keeps none.
+    from vllm.v1.lane import prefill
+    from vllm.v1.worker.gpu.ec_connector import NO_OP_EC_CONNECTOR
+
+    def base_init(self, vllm_config, device):
+        self.ec_connector = object()
+
+    monkeypatch.setattr(prefill.GPUModelRunner, "__init__", base_init)
+    monkeypatch.setattr(PrefillLaneRunner, "load_model", lambda self: None)
+    monkeypatch.setattr(prefill, "get_offloader", lambda: None)
+    monkeypatch.setattr(prefill, "set_offloader", lambda offloader: None)
+    main = SimpleNamespace(vllm_config=None, device=torch.device("cpu"))
+    assert PrefillLaneRunner(main).ec_connector is NO_OP_EC_CONNECTOR
+
+
 @pytest.mark.parametrize("reserve", [1024, 600])
 def test_lane_off_without_warmup_when_memory_is_short(monkeypatch, reserve):
     # Less than what the lane sets aside for after the KV cache free on some

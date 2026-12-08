@@ -139,6 +139,29 @@ def _default_min_bytes(world_size: int, link_width: int) -> int:
     return 512 * 1024 if world_size == 2 else 1024 * 1024
 
 
+class Hmx8AsyncHandle:
+    """Async completion handle for overlapped H-MX8-CE on high-priority stream."""
+
+    __slots__ = ("out", "_done_event", "_device", "_inp_ref")
+
+    def __init__(
+        self,
+        out: torch.Tensor,
+        done_event: torch.cuda.Event,
+        device: torch.device,
+        inp_ref: torch.Tensor,
+    ) -> None:
+        self.out = out
+        self._done_event = done_event
+        self._device = device
+        self._inp_ref = inp_ref
+
+    def wait(self) -> torch.Tensor:
+        torch.cuda.current_stream(self._device).wait_event(self._done_event)
+        self._inp_ref = None  # type: ignore[assignment]
+        return self.out
+
+
 class Sm70Hmx8CeCommunicator:
     """PCIe prefill collective: Block-64 Walsh-Hadamard MXINT8 over
     Copy-Engine P2P DMA with PIX-first 2x2 Hypercube scheduling (TP2 / TP4).
@@ -164,11 +187,14 @@ class Sm70Hmx8CeCommunicator:
         self.disabled = True
         self._handle = 0
         self.ipc_ptrs: list[int] | None = None
+        self._comm_stream: torch.cuda.Stream | None = None
 
         buf_size = ops.sm70_hmx8_ce_buffer_size()
         with torch.accelerator.device_index(device.index):
             self.ipc_ptrs = CustomAllreduce.create_shared_buffer(buf_size, group=group)
             self._handle = ops.init_sm70_hmx8_ce(self.ipc_ptrs, rank, pix_order)
+            torch.accelerator.synchronize(device)
+        dist.barrier(group=group)
         self.disabled = False
         logger.info(
             "SM70 H-MX8-CE Copy-Engine all-reduce enabled "
@@ -256,6 +282,35 @@ class Sm70Hmx8CeCommunicator:
         out = torch.empty_like(inp)
         ops.sm70_hmx8_ce_all_reduce(self._handle, inp, out)
         return out
+
+    def get_comm_stream(self) -> torch.cuda.Stream:
+        if self._comm_stream is None:
+            with torch.accelerator.device_index(self.device.index):
+                _, high_prio = torch.cuda.Stream.priority_range()
+                self._comm_stream = torch.cuda.Stream(
+                    device=self.device, priority=high_prio
+                )
+        return self._comm_stream
+
+    def all_reduce_async(
+        self, inp: torch.Tensor, out: torch.Tensor | None = None
+    ) -> Hmx8AsyncHandle:
+        if not inp.is_contiguous() or (inp.data_ptr() % 4) != 0:
+            inp = inp.contiguous()
+        caller_stream = torch.cuda.current_stream(self.device)
+        comm_stream = self.get_comm_stream()
+        ready_ev = torch.cuda.Event()
+        ready_ev.record(caller_stream)
+        comm_stream.wait_event(ready_ev)
+        with torch.cuda.stream(comm_stream):
+            if out is None:
+                out = torch.empty_like(inp)
+            ops.sm70_hmx8_ce_all_reduce(self._handle, inp, out)
+            inp.record_stream(comm_stream)
+            out.record_stream(caller_stream)
+            done_ev = torch.cuda.Event()
+            done_ev.record(comm_stream)
+        return Hmx8AsyncHandle(out, done_ev, self.device, inp)
 
     def unmap_peers(self) -> None:
         self.disabled = True

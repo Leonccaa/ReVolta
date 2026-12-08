@@ -51,6 +51,17 @@ PROFILE_NOTE = (
 )
 
 NOTES: dict[str, dict[str, str]] = {
+    "VLLM_SM70_HMX8_CE_STREAM_MEM_OPS": {
+        "section": "research",
+        "since": "unreleased",
+        "range": "0, 1",
+        "tradeoff": (
+            "Uses zero-SM CUDA stream memory operations for SM70 H-MX8-CE "
+            "barriers when supported by the driver; set to 0 to fall back to "
+            "the Phase 1 spin-wait kernel."
+        ),
+        "metrics": "",
+    },
     "VLLM_SM70_HMX8_CE_ALLREDUCE": {
         "section": "research",
         "since": "unreleased",

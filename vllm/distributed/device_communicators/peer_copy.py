@@ -176,6 +176,8 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             else []
         )
         self._side_stream_handles = [s.cuda_stream for s in self._side_streams]
+        # All of them: set_concurrent(False) takes them out of use, not away.
+        self._copy_streams = self._side_streams
         self._round = 0
         self._pending: list[torch.cuda.Event] = []
         self._device_pointers: list[int] = []
@@ -382,6 +384,12 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         torch.add(parts[0], parts[1], out=out)
         for part in parts[2:]:
             out.add_(part)
+
+    def set_concurrent(self, on: bool) -> None:
+        """From the next collective on, read the peers at the same time (from
+        ``concurrent_min_bytes`` on, as constructed) or one after another."""
+        self._side_streams = self._copy_streams if on else []
+        self._side_stream_handles = [s.cuda_stream for s in self._side_streams]
 
     def _concurrent(self, nbytes: int) -> bool:
         return bool(self._side_streams) and nbytes >= self.concurrent_min_bytes
@@ -807,13 +815,13 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             if self.native:
                 torch.ops._C.peer_copy_close(self._header, self.rank)
             self._staging = []
-            if self._side_streams:
+            if self._copy_streams:
                 from cuda.bindings import runtime
 
-                for stream in self._side_streams:
+                for stream in self._copy_streams:
                     runtime.cudaStreamDestroy(stream.cuda_stream)
-                self._side_streams = []
-                self._side_stream_handles = []
+                self._copy_streams = []
+                self.set_concurrent(False)
             # CUDA IPC: every importer unmaps before the exporter frees.
             for rank, pointer in enumerate(self._device_pointers):
                 if rank != self.rank:

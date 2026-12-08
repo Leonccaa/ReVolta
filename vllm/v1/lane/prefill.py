@@ -168,6 +168,14 @@ def _default_pairwise_min_kib(nvlink: bool | None) -> int | None:
     return None if nvlink else 1024
 
 
+def _default_concurrent_min_kib(nvlink: bool | None) -> int | None:
+    """prefill_lane_config.peer_copy_concurrent_min_kib when unset: 2048 where
+    every pair of GPUs has its own link, which is where exchanges in pairs are
+    off by default; else off. On four NVLink V100s an idle 64K-token prompt
+    reached its first token 0.37 s sooner with it."""
+    return 2048 if _default_pairwise_min_kib(nvlink) is None else None
+
+
 class _CommTimer:
     """Debug (prefill_lane_config.comm_timing): wall time the lane thread
     spends inside its collectives and between consecutive ones."""
@@ -738,7 +746,10 @@ class PrefillLane:
             if pairwise_kib:
                 peer_copy["pairwise_min_bytes"] = pairwise_kib << 10
             concurrent_kib = config.peer_copy_concurrent_min_kib
-            if concurrent_kib is not None:
+            if concurrent_kib is None:
+                concurrent_kib = _default_concurrent_min_kib(nvlink)
+            # 0 turns it off here; the backend's 0 would mean every size.
+            if concurrent_kib:
                 peer_copy["concurrent_min_bytes"] = concurrent_kib << 10
             tp_lane = init_tp_lane_group(peer_copy=peer_copy)
             logger.info(
@@ -746,7 +757,9 @@ class PrefillLane:
                 "concurrent pulls %s).",
                 tp_lane.unique_name,
                 f"from {pairwise_kib} KiB" if pairwise_kib else "off",
-                "off" if concurrent_kib is None else f"from {concurrent_kib} KiB",
+                f"on the full tier from {concurrent_kib} KiB"
+                if concurrent_kib
+                else "off",
             )
         else:
             # Lane NCCL kernels hold their SMs (one CTA each on V100) while
@@ -938,6 +951,8 @@ class PrefillLane:
         assert chunks is not None, "the scheduler admits only plannable jobs"
         used = [[0, 0.0] for _ in self.tiers]
         i = 0
+        from vllm.distributed.parallel_state import set_tp_lane_concurrent
+
         try:
             while i < len(chunks):
                 # Tier 0 is the full tier, then the restricted tiers from the
@@ -968,6 +983,10 @@ class PrefillLane:
                         tier,
                         self.main_load,
                     )
+                    # Reading the peers at once is quicker with the main path
+                    # idle; with it busy it gained nothing and its first
+                    # tokens came later.
+                    set_tp_lane_concurrent(tier == 0)
                     try:
                         if self._comm_timer is not None:
                             self._comm_timer.start_chunk()

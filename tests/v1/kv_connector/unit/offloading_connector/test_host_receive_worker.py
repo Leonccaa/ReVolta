@@ -104,6 +104,9 @@ def receive(monkeypatch, request):
     # test fails before the teardown below runs.
     request.addfinalizer(owner.cleanup)
     store = HostHistoryStore(shape, ["main"], device="cpu", region_layout=layout)
+    # The store holds its own mapping of the file; finalizers run in reverse,
+    # so it closes before the owner unlinks.
+    request.addfinalizer(store.close)
     raw = torch.full((8 * 128 + 32,), 165, dtype=torch.uint8)
     index = raw[16:-16].view(torch.float16).as_strided((16, 3, 8), (32, 8, 1))
     ordinary = MockOffloadingHandler()

@@ -1,16 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Evaluate historical/current tuning assignments, without importing CUDA kernels."""
+"""Compare resolved tuning with historical assignments without CUDA kernels."""
 
 import ast
 import os
 
 import pytest
 
-from vllm.models.qwen4_exp.nvidia.ops.sm70_qsa_tuning import (
-    SM70_QSA_TUNING,
-    legacy_qsa_tuning,
-)
+from vllm.models.qwen4_exp.nvidia.ops.sm70_qsa_tuning import sm70_qsa_tuning
 
 NAMES = (
     "_SM70_INDEXER_SCORE_TILE_BYTES",
@@ -29,11 +26,7 @@ def evaluate(source):
         and isinstance(n.targets[0], ast.Name)
         and n.targets[0].id in NAMES
     ]
-    namespace = {
-        "os": os,
-        "SM70_QSA_TUNING": SM70_QSA_TUNING,
-        "legacy_qsa_tuning": legacy_qsa_tuning,
-    }
+    namespace = {"os": os}
     exec(compile(ast.Module(selected, type_ignores=[]), "qsa.py", "exec"), namespace)
     return tuple(namespace[name] for name in NAMES)
 
@@ -41,7 +34,6 @@ def evaluate(source):
 @pytest.mark.parametrize("override", (None, "0", "64", "4096", "-1"))
 def test_actual_tuning_assignments_match_historical_source(override, monkeypatch):
     import subprocess
-    from pathlib import Path
 
     from vllm import envs
 
@@ -59,5 +51,11 @@ def test_actual_tuning_assignments_match_historical_source(override, monkeypatch
         if override is not None:
             monkeypatch.setenv(name, override)
     envs.disable_envs_cache()
-    assert evaluate(original) == evaluate(Path(path).read_text())
+    tuning = sm70_qsa_tuning()
+    assert evaluate(original) == (
+        tuning.score_tile_mb * 1024 * 1024,
+        tuning.cublas_min_rows,
+        tuning.cublas_min_score_elements,
+        tuning.xqa_page4_min_rows,
+    )
     envs.disable_envs_cache()

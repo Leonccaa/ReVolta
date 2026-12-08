@@ -11,7 +11,8 @@ from torch.nn import Parameter
 
 from vllm import _sm70_ops as sm70_ops
 from vllm import envs
-from vllm.config import get_current_vllm_config_or_none
+from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
+from vllm.config.kernel import Sm70GroupedMoeConfig
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
@@ -115,6 +116,7 @@ def _use_qwen38_active_grouped_decode(
 ) -> bool:
     """Share the runtime admission policy with pre-capture warmup."""
     max_tokens = envs.VLLM_SM70_AWQ_MOE_BATCHED_DECODE_MAX_TOKENS
+    # The native active-stage launcher groups 20..80 slots at top-k=10.
     return bool(
         getattr(layer, "sm70_awq_qwen38_active_grouped_decode", False)
         and layer.sm70_awq_moe_batched_gemm
@@ -127,24 +129,22 @@ def _use_qwen38_active_grouped_decode(
     )
 
 
-_QWEN38_GROUPED_DECODE20_MIN_TOKENS: Final = 9
-# Default upper bound; VLLM_SM70_AWQ_QWEN38_MOE_GROUPED_DECODE_MAX_TOKENS
-# raises it up to _QWEN38_GROUPED_DECODE20_MAX_TOKENS_LIMIT.
 _QWEN38_GROUPED_DECODE20_MAX_TOKENS: Final = 20
-_QWEN38_GROUPED_DECODE20_MAX_TOKENS_LIMIT: Final = 48
 
 
-def _resolve_qwen38_grouped_decode20_max_tokens() -> int:
-    max_tokens = int(envs.VLLM_SM70_AWQ_QWEN38_MOE_GROUPED_DECODE_MAX_TOKENS)
-    if not (
-        _QWEN38_GROUPED_DECODE20_MIN_TOKENS
-        <= max_tokens
-        <= _QWEN38_GROUPED_DECODE20_MAX_TOKENS_LIMIT
-    ):
+def _resolve_qwen38_grouped_decode20_max_tokens(
+    tuning: Sm70GroupedMoeConfig,
+) -> int:
+    max_tokens = tuning.qfn_grouped_max_rows
+    if max_tokens is None:
+        max_tokens = envs.VLLM_SM70_AWQ_QWEN38_MOE_GROUPED_DECODE_MAX_TOKENS
+    # Match the retained 48-row ceiling of the single-call grouped QPN kernel.
+    limit = sm70_ops.AWQ_GROUPED_DECODE_MAX_TOKENS
+    if not tuning.qfn_grouped_min_rows <= max_tokens <= limit:
         raise ValueError(
+            "sm70_grouped_moe.qfn_grouped_max_rows or "
             "VLLM_SM70_AWQ_QWEN38_MOE_GROUPED_DECODE_MAX_TOKENS must be in "
-            f"{_QWEN38_GROUPED_DECODE20_MIN_TOKENS}.."
-            f"{_QWEN38_GROUPED_DECODE20_MAX_TOKENS_LIMIT}, got {max_tokens}."
+            f"{tuning.qfn_grouped_min_rows}..{limit}, got {max_tokens}."
         )
     return max_tokens
 
@@ -152,7 +152,7 @@ def _resolve_qwen38_grouped_decode20_max_tokens() -> int:
 def _use_qwen38_grouped_decode20(
     layer: RoutedExperts, num_tokens: int, top_k: int
 ) -> bool:
-    """Opt-in grouped TurboMind dispatch for 9..max decode/verify rows.
+    """Opt-in grouped TurboMind dispatch for configured decode/verify rows.
 
     The default AWQ batched route selects each GEMM's launch spec as if the
     whole batch belonged to one expert (dispatch_num_override=1, introduced
@@ -160,9 +160,8 @@ def _use_qwen38_grouped_decode20(
     the same Qwen3.8 shapes dispatches over all 512 groups instead. This
     admission reuses the existing grouped op (awq_moe_gemm_sm70_out) for W13
     and W2 with that grouped selection; it changes the split-K/tile choice and
-    therefore the FP32 accumulation order. The upper bound is
-    VLLM_SM70_AWQ_QWEN38_MOE_GROUPED_DECODE_MAX_TOKENS (default 20), resolved
-    at load time into the layer.
+    therefore the FP32 accumulation order. The upper bound (default 20)
+    is resolved at load time into the layer.
     """
     max_tokens = int(
         getattr(
@@ -173,7 +172,9 @@ def _use_qwen38_grouped_decode20(
     )
     return bool(
         getattr(layer, "sm70_awq_qwen38_grouped_decode20", False)
-        and _QWEN38_GROUPED_DECODE20_MIN_TOKENS <= num_tokens <= max_tokens
+        and layer.sm70_grouped_moe_tuning.qfn_grouped_min_rows
+        <= num_tokens
+        <= max_tokens
         and top_k == 10
     )
 
@@ -183,11 +184,6 @@ _QWEN38_GROUPED_QPN_MIN_TOKENS: Final = 2
 # to the native kernel maximum (sm70_ops.AWQ_GROUPED_DECODE_MAX_TOKENS).
 _QWEN38_GROUPED_QPN_MAX_TOKENS: Final = 20
 _QWEN38_GROUPED_QPN_PACK_ROWS: Final = (0, 8, 16, 24, 32, 40, 48)
-# With a DFlash drafter, a verify batch above the admitted row band runs as at
-# most this many grouped calls over balanced row chunks: a seven-token draft at
-# eight requests (64 rows) otherwise falls to the TurboMind route, which costs
-# about 66 ms per step there against about 23 ms for two 32-row grouped calls.
-_QWEN38_GROUPED_QPN_MAX_CALLS: Final = 2
 
 
 def _grouped_qpn_native_supports_pack_rows() -> bool:
@@ -282,7 +278,7 @@ def _initialize_qwen38_grouped_qpn(
         max_tokens,
         split,
         pack_rows,
-        _QWEN38_GROUPED_QPN_MAX_CALLS if chunked else 1,
+        layer.sm70_grouped_moe_tuning.qfn_dflash_max_chunks if chunked else 1,
     )
     return True
 
@@ -328,8 +324,8 @@ def _qwen38_grouped_qpn_chunks(
     """Row ranges for the grouped route, or ``None`` for the TurboMind route.
 
     Within the admitted band this is one call. Above it, a layer admitted for
-    chunking (DFlash) splits the rows into balanced chunks for at most
-    ``_QWEN38_GROUPED_QPN_MAX_CALLS`` calls. Each row's experts are computed
+    chunking (DFlash) splits the rows into at most the configured number of
+    balanced chunks. Each row's experts are computed
     and reduced for that row alone, so chunks do not change a row's result.
     """
     num_tokens = x.shape[0]
@@ -345,21 +341,23 @@ def _qwen38_grouped_qpn_chunks(
         layer, "sm70_awq_qwen38_grouped_qpn_chunked", False
     ):
         calls = -(-num_tokens // max_tokens)
-        if calls > _QWEN38_GROUPED_QPN_MAX_CALLS:
+        if calls > layer.sm70_grouped_moe_tuning.qfn_dflash_max_chunks:
             return None
-    rows = -(-num_tokens // calls)
+    rows, extra = divmod(num_tokens, calls)
+    first_rows = rows + bool(extra)
     # Every chunk is a contiguous row slice of these tensors; the first one
     # stands for all of them in the geometry, dtype and storage checks.
-    if not _use_qwen38_grouped_qpn(
-        layer, x[:rows], topk_weights[:rows], topk_ids[:rows]
+    if (
+        not _use_qwen38_grouped_qpn(
+            layer, x[:first_rows], topk_weights[:first_rows], topk_ids[:first_rows]
+        )
+        or rows < _QWEN38_GROUPED_QPN_MIN_TOKENS
     ):
         return None
-    chunks = [
-        (start, min(start + rows, num_tokens)) for start in range(0, num_tokens, rows)
+    return [
+        (i * rows + min(i, extra), (i + 1) * rows + min(i + 1, extra))
+        for i in range(calls)
     ]
-    if chunks[-1][1] - chunks[-1][0] < _QWEN38_GROUPED_QPN_MIN_TOKENS:
-        return None
-    return chunks
 
 
 def _hy4_grouped_layer_contract(
@@ -384,11 +382,13 @@ def _hy4_grouped_chunks(
     x: torch.Tensor,
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
+    max_chunks: int,
 ) -> tuple[tuple[int, int], ...]:
     num_tokens = x.shape[0]
+    # The native launcher's metadata and row tiles fit at most 32 rows.
     limit = sm70_ops.HY4_AWQ_GROUPED_DECODE_MAX_TOKENS
     if not (
-        1 <= num_tokens <= 2 * limit
+        1 <= num_tokens <= max_chunks * limit
         and x.shape == (num_tokens, 1536)
         and x.dtype == torch.float16
         and x.is_contiguous()
@@ -398,11 +398,13 @@ def _hy4_grouped_chunks(
         and topk_weights.is_contiguous()
     ):
         return ()
-    if num_tokens <= limit:
-        return ((0, num_tokens),)
-    # Balance the two chunks; each row's routing and reduction is independent.
-    mid = (num_tokens + 1) // 2
-    return ((0, mid), (mid, num_tokens))
+    # Balance the chunks; each row's routing and reduction is independent.
+    calls = -(-num_tokens // limit)
+    rows, extra = divmod(num_tokens, calls)
+    return tuple(
+        (i * rows + min(i, extra), (i + 1) * rows + min(i + 1, extra))
+        for i in range(calls)
+    )
 
 
 def _use_temporary_buffers_for_dummy_or_capture() -> bool:
@@ -1222,6 +1224,8 @@ class AWQSM70MoEMethod(FusedMoEMethodBase):
             and indexed_prefill_requested
             and indexed_prefill_available
         )
+        tuning = get_current_vllm_config().kernel_config.sm70_grouped_moe
+        layer.sm70_grouped_moe_tuning = tuning
         layer.sm70_awq_qwen38_active_grouped_decode = bool(
             envs.VLLM_SM70_AWQ_QWEN38_MOE_COMPACT_GROUPED_DECODE
             and _qwen38_active_grouped_layer_contract(layer, self.group_size)
@@ -1236,14 +1240,14 @@ class AWQSM70MoEMethod(FusedMoEMethodBase):
             and hasattr(torch.ops._C, "awq_moe_gemm_sm70_out")
         )
         layer.sm70_awq_qwen38_grouped_decode20_max_tokens = (
-            _resolve_qwen38_grouped_decode20_max_tokens()
+            _resolve_qwen38_grouped_decode20_max_tokens(tuning)
             if layer.sm70_awq_qwen38_grouped_decode20
             else _QWEN38_GROUPED_DECODE20_MAX_TOKENS
         )
         if layer.sm70_awq_qwen38_grouped_decode20:
             logger.info_once(
                 "SM70 Qwen3.8 AWQ grouped-dispatch decode admitted for %d..%d rows.",
-                _QWEN38_GROUPED_DECODE20_MIN_TOKENS,
+                tuning.qfn_grouped_min_rows,
                 layer.sm70_awq_qwen38_grouped_decode20_max_tokens,
             )
         if (
@@ -2018,7 +2022,12 @@ class AWQSM70MoEMethod(FusedMoEMethodBase):
                 )
             return _dump_awq_moe_buffer(layer, output, "grouped_qpn_output")
         hy4_chunks = (
-            _hy4_grouped_chunks(x, topk_weights, topk_ids_i32)
+            _hy4_grouped_chunks(
+                x,
+                topk_weights,
+                topk_ids_i32,
+                layer.sm70_grouped_moe_tuning.hy4_max_chunks,
+            )
             if layer.sm70_awq_hy4_grouped_decode
             else ()
         )

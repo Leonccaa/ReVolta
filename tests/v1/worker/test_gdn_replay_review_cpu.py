@@ -20,6 +20,7 @@ import torch
 
 import vllm.config.vllm as config_module
 from vllm import envs
+from vllm.config.kernel import Sm70GdnTuningConfig
 from vllm.config.sm70_dflash2 import Sm70DFlash2Config
 from vllm.config.speculative import SpeculativeConfig
 from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as gdn
@@ -121,6 +122,7 @@ def test_enabled_replay_admits_the_whole_verify_batch(
         num_k_heads=16,
         num_v_heads=48,
         tp_size=4,
+        sm70_gdn_tuning=Sm70GdnTuningConfig(),
     )
     cls = gdn.QwenGatedDeltaNetAttention
     # The layer-level admission _forward_core uses (#21): with replay on the
@@ -128,7 +130,10 @@ def test_enabled_replay_admits_the_whole_verify_batch(
     # raises under replay) is never reached; with replay off the token band is
     # the module predicate, unchanged.
     admitted = cls._mixed_qkv_verify_admits(layer, num_tokens)
-    assert admitted == (enabled or gdn._sm70_mixed_qkv_verify_tokens_ok(num_tokens))
+    assert admitted == (
+        enabled
+        or gdn._sm70_mixed_qkv_verify_tokens_ok(num_tokens, layer.sm70_gdn_tuning)
+    )
     if enabled:
         assert admitted, f"Replay is on but the verifier rejects {num_tokens} tokens"
         # Batches outside the fused input projection pass a row-strided view.

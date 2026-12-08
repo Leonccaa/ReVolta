@@ -17,7 +17,6 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.quantization import sm70_turbomind as sm70_tm
 from vllm.model_executor.layers.quantization.awq_sm70_moe import (
     _QWEN38_GROUPED_DECODE20_MAX_TOKENS,
-    _QWEN38_GROUPED_DECODE20_MIN_TOKENS,
     _QWEN38_GROUPED_QPN_MAX_TOKENS,
     _QWEN38_GROUPED_QPN_MIN_TOKENS,
     _get_int4_zero_workspace,
@@ -769,7 +768,9 @@ def _warmup_moe_dense_stage_layers(
                 )
             )
             layer_token_counts.update(
-                range(_QWEN38_GROUPED_DECODE20_MIN_TOKENS, max_tokens + 1)
+                range(
+                    layer.sm70_grouped_moe_tuning.qfn_grouped_min_rows, max_tokens + 1
+                )
             )
         for num_tokens in sorted(layer_token_counts):
             total_slots = num_tokens * top_k
@@ -812,7 +813,9 @@ def _warmup_moe_dense_stage_layers(
                 device=device,
             )
 
-            if _use_qwen38_grouped_decode20(layer, num_tokens, top_k):
+            if not active_grouped and _use_qwen38_grouped_decode20(
+                layer, num_tokens, top_k
+            ):
                 # VLLM_SM70_AWQ_QWEN38_MOE_GROUPED_DECODE20: measure/select the
                 # grouped (512-group) launch specs before graph capture.
                 for out, src, ptr_w, ptr_s, k, n in (

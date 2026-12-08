@@ -1860,6 +1860,18 @@ def abort_tp_lane_collectives() -> None:
             abort()
 
 
+def set_tp_lane_concurrent(on: bool) -> None:
+    """From the lane's next peer-copy collective on, read the peers at the
+    same time (where its communicators were given a threshold) or one after
+    another. No effect on NCCL lane groups."""
+    for group in (_TP_LANE, _DCP_LANE):
+        set_concurrent = getattr(
+            getattr(group, "device_communicator", None), "set_concurrent", None
+        )
+        if set_concurrent is not None:
+            set_concurrent(on)
+
+
 @contextmanager
 def use_tp_lane():
     """Route this thread's TP collectives through the lane communicator."""

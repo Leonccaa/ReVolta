@@ -103,6 +103,7 @@ def test_fused_topk_admits_int8_pages(monkeypatch):
 def test_short_history_scorer_requires_compact_expansion(monkeypatch, fuse_expand):
     calls = []
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(qsa.current_platform, "is_device_capability", lambda _: True)
     monkeypatch.setattr(qsa_shared_key, "load_operator", lambda: True)
     monkeypatch.setattr(qsa, "_SM70_QSA_TOPK_LIBRARY", None)
@@ -324,6 +325,7 @@ def test_compact_topk_matches_legacy_order_in_graph(rows, width):
 
 def _admit_native(monkeypatch, calls):
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(qsa.current_platform, "is_device_capability", lambda _: True)
     monkeypatch.setattr(qsa_shared_key, "load_operator", lambda: True)
     monkeypatch.setattr(qsa, "_SM70_QSA_TOPK_LIBRARY", None)

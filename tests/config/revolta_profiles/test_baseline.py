@@ -97,8 +97,6 @@ def skip_reason(family, quant, method, placement, dtype):
         return "checkpoint format outside model scope"
     if family == "hy4" and method != "none":
         return "Hy4 uses DFly2, outside the requested methods"
-    if placement == "host" and family == "qwen4":
-        return "Qwen4-35B-A3B Host KV unsupported"
     if family == "hy4" and dtype not in (
         "auto",
         "float16",
@@ -309,7 +307,7 @@ def speculative_args(root, architecture, family, quant, method, width):
     return spec
 
 
-def evaluate(root, patch, case):
+def evaluate(root, patch, case, *, env=None, **overrides):
     architecture, quant, method, width, placement, dtype, link, api = case
     family = MODELS[architecture]
     root = root / architecture / quant
@@ -330,6 +328,7 @@ def evaluate(root, patch, case):
             "VLLM_TARGET_DEVICE": "cpu",
             "CUDA_VISIBLE_DEVICES": "",
             "HF_HUB_OFFLINE": "1",
+            **(env or {}),
         },
     )
     patch.setattr(revolta_profile, "_PROFILE_VALUES", {})
@@ -341,6 +340,7 @@ def evaluate(root, patch, case):
         lambda *_args: _InterconnectDecision(mode=link),
     )
     initial_env = dict(os.environ)
+    kernel.update(overrides.pop("kernel_config", {}))
     args = EngineArgs(
         model=target,
         dtype="float16",
@@ -358,6 +358,7 @@ def evaluate(root, patch, case):
             if placement == "host"
             else None
         ),
+        **overrides,
     )
     stages = {}
 
@@ -373,7 +374,7 @@ def evaluate(root, patch, case):
     stages["resolved"]["runner_config"] = {
         "use_v2_model_runner": config.use_v2_model_runner
     }
-    return stages
+    return stages, config
 
 
 def evaluate_matrix(root, patch):
@@ -396,7 +397,7 @@ def evaluate_matrix(root, patch):
         case = (arch, quant, method, width, placement, dtype, link, api)
         key = "/".join(map(str, case))
         with pytest.MonkeyPatch.context() as cell_patch:
-            cases[key] = evaluate(root, cell_patch, case)
+            cases[key], _ = evaluate(root, cell_patch, case)
     return cases, dict(skipped)
 
 

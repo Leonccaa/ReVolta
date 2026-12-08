@@ -61,19 +61,22 @@ def test_hy4_admits_only_supported_layout(field, value):
 
 
 @pytest.mark.parametrize(
-    "qwen,m,expected",
+    "qwen,m,max_chunks,expected",
     [
-        (False, 1, [1]),
-        (False, 32, [32]),
-        (False, 33, [17, 16]),
-        (False, 48, [24, 24]),
-        (False, 64, [32, 32]),
-        (False, 65, []),
-        (True, 6, [6]),
+        (False, 1, 2, [1]),
+        (False, 32, 2, [32]),
+        (False, 33, 2, [17, 16]),
+        (False, 48, 2, [24, 24]),
+        (False, 64, 2, [32, 32]),
+        (False, 65, 2, []),
+        (False, 65, 3, [22, 22, 21]),
+        (False, 97, 3, []),
+        (True, 6, 2, [6]),
     ],
 )
-def test_awq_apply_dispatch(monkeypatch, qwen, m, expected):
+def test_awq_apply_dispatch(monkeypatch, qwen, m, max_chunks, expected):
     layer, topk = _awq_layer(qwen)
+    layer.sm70_grouped_moe_tuning = moe.Sm70GroupedMoeConfig(hy4_max_chunks=max_chunks)
     layer.sm70_awq_hy4_grouped_decode = moe._hy4_grouped_layer_contract(layer, 32, topk)
     assert layer.sm70_awq_hy4_grouped_decode is not qwen
     hidden = layer.sm70_hidden_logical_size

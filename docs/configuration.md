@@ -245,8 +245,30 @@ For a four-V100 tensor-parallel group, a missing peer path does not by itself bl
 | `VLLM_SM70_PCIE_SWITCH_CAR_GRAPH_ONLY` | boolean | `1` | `0`, `1` | 0.1.0 | stable | `1` uses custom all-reduce only inside CUDA graphs; eager calls use NCCL. With `0`, eager calls also use it, within the same byte cap. |
 | `VLLM_SM70_NVLINK_HC` | boolean | `0` | `0`, `1` | 0.2.0 | experimental | Flash-Next HC sharding, fused all-reduce and HC, and the QSA DCP2 query exchange and output merge over NVLink. All six GPU pairs must have direct NVLink and native peer atomics; `VLLM_SM70_INTERCONNECT=nvlink` does not bypass this check. The [NVLink TP4 profile](#nvlink-tp4-auto-configuration) sets it to `1` and sets `sm70_hc_ll_async: true` to allow it with asynchronous scheduling. The QSA route takes FP16 queries with six 256-element heads per rank and up to 64 rows. It can change floating-point rounding. |
 | `sm70_hc_chain_max_rows` in `--kernel-config` | integer rows | `48` | 2–64 | 0.2.2 | stable | Largest batch that the Qwen3.8 Flash-Next SM70 TP4 FP32 concurrent HyperConnection chain takes; larger batches use the dense projections. The chain sends every row's output over the TP links, so its cost grows with the row count. On four PCIe V100s with MTP5 it was faster than the dense projections at 32 and 48 rows (8 and 12 requests) and slower at 64 (16 requests). 64 is the kernel's row capacity. |
-| `sm70_mtp_graph_max_requests` in `--kernel-config` | integer requests | unset (16) | 1 or more | 0.2.2 | stable | Largest number of requests for which the SM70 Flash-V100 compile graph captures the split MTP verifier and draft CUDA graphs when no capture sizes are given; larger batches run without these graphs. The captured counts are 1, 2, 3, 4, 6, 8, 12 and 16 up to this value, and the value itself, at most `--max-num-seqs`. |
+| `sm70_mtp_graph_max_requests` in `--kernel-config` | integer requests | unset (16) | 1 or more | 0.2.2 | stable | Largest number of requests for which the SM70 Flash-V100 compile graph captures the split MTP verifier and draft CUDA graphs when no capture sizes are given; larger batches run without these graphs. The capture table uses `sm70_graph_sizes.speculative_request_sizes` up to this value, plus the limit itself, at most `--max-num-seqs`. |
 | `VLLM_SM70_DCP2_P2P` | boolean | `0` | `0`, `1` | 0.2.0 | experimental | QSA DCP2 query and packed output/LSE exchange through the registered PCIe switch push buffers, with the A2A DCP backend (the Flash-Next default). It covers eager uniform decode and dedicated FULL decode graphs up to 53 rows; PIECEWISE graphs keep NCCL. In 0.2.0 tests with four GPUs and AWQ, it gave no stable gain in cold time to first token or decode, and fixed-prompt outputs matched the NCCL path token for token. Needs the native extension from the same build. |
+
+### SM70 MoE, head, and graph sizing
+
+Set these tuning groups in `--kernel-config`. They do not enable the underlying kernels. Flash-Next, Hy4 and Qwen4-35B-A3B use the defaults below on their applicable routes across interconnects. Explicit `--compilation-config` capture sizes take precedence over the automatic SM70 verifier and prefill tables.
+
+| Group | Member | Type and range | Default | Effect |
+| --- | --- | --- | --- | --- |
+| `sm70_grouped_moe` | `qfn_grouped_min_rows`, `qfn_grouped_max_rows` | integer rows, 2–48, minimum ≤ maximum | 9, `null` (legacy environment value, normally 20) | QFN AWQ grouped TurboMind band. Outside it, keep the existing MoE routes. |
+| `sm70_grouped_moe` | `qfn_dflash_max_chunks`, `hy4_max_chunks` | positive integers | 2, 2 | Allow more calls to cover larger batches, or use ordinary MoE above the budget. The single-call native limits are 48 QPN rows and 32 Hy4 rows. The QFN profile's existing QPN row bands still apply. |
+| `sm70_head` | `mtp_bounded_max_rows` | positive integer | 12 | Above this row count, MTP target scoring keeps the dense head. |
+| `sm70_graph_sizes` | `decode_request_sizes` | array of positive integers | `[1,2,4,8,16,32]` | Automatic decode buckets without speculation, up to 32 requests (the largest concurrency with SM70 graph validation) and the minimum shapes. |
+| `sm70_graph_sizes` | `speculative_request_sizes` | array of positive integers | `[1,2,3,4,6,8,12,16]` | Automatic verifier request buckets. The single-request shape and the largest graphed request count are retained. The legacy wide-capture setting still adds 5 and 7. |
+| `sm70_graph_sizes` | `speculative_aux_token_sizes` | array of positive integers | `[1,2,4,8,9,18]` | Auxiliary token buckets in the shared speculative capture table. |
+| `sm70_graph_sizes` | `mixed_prefill_token_sizes` | array of positive integers | `[64,96,128,160,192,256]` | Extra mixed-prefill token buckets with piecewise graphs. |
+| `sm70_graph_sizes` | `dfly2_draft_request_sizes` | array of positive integers | `[1,2,4,8,16,32]` | Hy4 DFly2 draft buckets, clipped to and always including scheduler capacity. |
+| `sm70_graph_sizes` | `dflash2_tail_query_sizes` | array of integers 1–7 | `[7,6,5,4,3,2,1]` | Extra single-request target tail widths for the SM70 q8 path. The full q8 shape and widths selected by the speculative scheduler are independent. |
+
+For example, add exact buckets for five and seven verifier requests:
+
+```bash
+--kernel-config '{"sm70_graph_sizes":{"speculative_request_sizes":[1,2,3,4,5,6,7,8,12,16]}}'
+```
 
 ### Measured all-reduce route selection (experimental)
 

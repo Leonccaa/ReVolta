@@ -244,6 +244,7 @@ def test_hy4_grouped_warmup_with_four_resident_rows(monkeypatch, hy4_tp4_awq_lay
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 @pytest.mark.parametrize("tokens", [1, 7, 67])
 @torch.inference_mode()
+@pytest.mark.usefixtures("default_vllm_config")
 def test_sm70_awq_rtn_experts_against_torch(monkeypatch, tokens):
     if not current_platform.is_device_capability(70):
         pytest.skip("requires SM70 TurboMind")
@@ -294,7 +295,10 @@ def hy4_tp4_awq_experts():
         gate, up = w13.chunk(2, dim=0)
         refs.append((gate, up, w2))
 
-    method.process_weights_after_loading(layer)
+    from vllm.config import VllmConfig, set_current_vllm_config
+
+    with set_current_vllm_config(VllmConfig()):
+        method.process_weights_after_loading(layer)
     assert layer.sm70_awq_moe_batched_gemm
     assert layer.sm70_awq_moe_compact_metadata
     assert not layer.sm70_awq_moe_w13_interleaved

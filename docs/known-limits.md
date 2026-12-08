@@ -29,7 +29,7 @@ The supported model is Qwen3.8 Flash-Next. Checkpoints and their test status are
 | `revolta_fs` disk tier below the CPU KV pool | Supported; the production form in the acceptance table below runs it. The on-disk format can change between releases, and pages are reused only by the same configuration; see [Disk tier](kv-offload.md#disk-tier-revolta_fs) |
 | Host KV (Active Host KV) with MTP | Supported, off by default; tested with AWQ + MTP5 on PCIe and NVFP4 + MTP5 on NVLink |
 | Host KV with DFlash2 | Supported combination; not tested separately in the 0.2.0 release acceptance |
-| Host KV with DCP1 (experimental) | TP4 with decode context parallel 1; replica dedup is on by default. Tested on Qwen3.8 Flash-Next (PCIe) and Qwen4-35B-A3B (PCIe and NVLink), not part of a release acceptance; see [DCP1 replica dedup](host-kv.md#dcp1-replica-dedup) |
+| Host KV with DCP1 (experimental) | TP4 with decode context parallel 1; replica dedup is on by default. Tested on Qwen3.8 Flash-Next (PCIe), not part of a release acceptance; Qwen4-35B-A3B is not part of 0.2.0 (below); see [DCP1 replica dedup](host-kv.md#dcp1-replica-dedup) |
 
 The modes are described in [KV offload](kv-offload.md).
 
@@ -56,7 +56,7 @@ The PCIe FP4-Local + MTP5 smoke test also passed; it did not run the full accept
 
 Hy4-flash is supported from 0.2.1rc2 on four V100 GPUs (AWQ and NVFP4, text, image and video input); its status and limits are in [Hy4-flash](hy4-flash.md).
 
-Qwen4-35B-A3B is experimental (from 0.2.2rc1); the validated configuration, its speed and its limits are in [Qwen4-35B-A3B](qwen4-35b-a3b.md).
+Qwen4-35B-A3B is experimental (from 0.2.2rc1); the validated configuration, its speed and its limits are in [Qwen4-35B-A3B](qwen4-35b-a3b.md). Host KV is supported for it with TP4 at DCP1 or DCP2 and runs, not optimized, with TP2; the tested configurations are in [its Host KV section](qwen4-35b-a3b.md#host-kv).
 
 ## Known limits
 
@@ -85,8 +85,19 @@ Instead of pinned host memory, the whole PLE table can stay as file-backed mappi
 - Add `--safetensors-load-strategy lazy`.
 - Keep `"ple_disk_cascade": false` in `--kernel-config`.
 - CPU KV offload (`--kv-transfer-config`) can stay on, with a smaller pool.
+- Run the container with `--cap-add SYS_PTRACE`, or set the host's `kernel.yama.ptrace_scope` to 0. This applies to `VLLM_PLE_CPU_OFFLOAD=1` with or without the disk. With `expandable_segments:True` in `PYTORCH_CUDA_ALLOC_CONF`, the PLE process receives the workers' GPU buffers by file descriptor (`pidfd_getfd`), and the kernel allows that only with ptrace rights over the worker. Without them, startup fails with `pidfd_getfd: Operation not permitted`. This was seen at tensor parallel 2 in 0.3.0; other layouts were not rechecked. A way of sharing these buffers that does not need ptrace rights, for example plain CUDA IPC handles or no expandable segments for these buffers, is follow-up work.
 
 Measured in 0.1.4 (Uncensored AWQ, DFlash2, E4M3 KV, 250 W, table on a local NVMe or SATA SSD): the engine started and served under 64 GiB and 32 GiB container memory limits, also with a 32 GiB CPU KV pool under 64 GiB, and greedy outputs matched the pinned-memory path. Single-request decoding was about 23–25% slower (101.5–104.9 against 135.5 tokens/s), and a cold first token took 1.6–2.3 times as long; once the table pages for a prompt had been read, the first token was within 2–8% of the pinned path. Peak memory of the serving container was about 57 GiB under the 64 GiB limit and 30 GiB under 32 GiB. Not measured: a machine with little physical RAM (the limits were set on the container) and long-running stability.
+
+With the prefill lane (experimental in 0.3.0): the lane runs with the table on disk as above. Before it queues each chunk, it waits on the CPU for the PLE process's results. The same code serves `VLLM_PLE_CPU_OFFLOAD=1` without the disk, where the PLE process holds the table in its memory. Tested on Qwen4-35B-A3B NVFP4 at TP2 with MTP, one run per arm. The checkpoint was on a network file system, not a local SSD, and the PLE files were dropped from the page cache before each arm.
+
+- Greedy outputs of nine fixed prompts matched the pinned-memory path text for text.
+- Long-prompt retrieval passed 8/8.
+- 15 lane jobs: none hung or failed.
+- An idle 64K-token prompt took 24–27 s to its first token, with or without the lane, against 11.6 s with the table in pinned memory. The PLE pages are read from disk as the prompt needs them.
+- While the lane prefilled a 44K-token prompt, four decoding requests averaged about 85 tokens/s each, against about 21 with the lane off.
+
+Known limit: the PLE process serves one request at a time. A lane chunk's lookup (up to 8192 tokens) runs to its end before the next decoding step's lookup, so a decoding step can stall for about half a second. With the table on disk the longest gap was 0.40 s with the lane, against 0.61 s with it off. With the table in the PLE process's memory it was 0.55 s, against 0.28 s. Not tested: a local SSD, the PLE cascade, other models and TP sizes, and long-running stability.
 
 ### Long context
 

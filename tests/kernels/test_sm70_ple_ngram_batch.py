@@ -6,8 +6,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.model_executor.kernels.ple.ngram import SM70_PLE_NGRAM
+from vllm.model_executor.kernels.ple.ngram import Sm70PLENgramCapability
 from vllm.models.qwen4_exp.nvidia import ple_layer
+
+SM70_PLE_NGRAM = Sm70PLENgramCapability()
 
 
 @pytest.fixture(autouse=True)
@@ -23,6 +25,7 @@ def make_layer(m):
     layer.heads_per_ngram = 8
     layer.ngram_heads = 16
     layer.eos_token_id = 151645
+    layer._sm70_ple_ngram = SM70_PLE_NGRAM
     layer.positions_buffer = torch.arange(m, device="cuda")
     layer.padded_buffer = torch.empty((32, m), dtype=torch.long, device="cuda")
     layer.layer_multipliers = torch.tensor(
@@ -61,8 +64,8 @@ def test_exact_legacy_ids_and_graph(monkeypatch, dtype, m, starts):
     def reference():
         with monkeypatch.context() as patch:
             patch.setattr(
-                ple_layer,
-                "SM70_PLE_NGRAM",
+                layer,
+                "_sm70_ple_ngram",
                 SimpleNamespace(
                     reason=lambda *args: "force_legacy_reference",
                 ),

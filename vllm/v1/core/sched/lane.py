@@ -186,7 +186,8 @@ class PrefillLaneScheduler:
             # while their requests wait to go back to the main path.
             or sum(state.failed is None for state in self.jobs.values())
             >= self.max_jobs
-            # Not supported in the lane yet: multimodal inputs (deepstack),
+            # Not supported in the lane yet: multimodal inputs (the lane runs
+            # no encoder and cannot read the main path's encoder cache),
             # prompt embeddings, pooling, prompt logprobs.
             or request.mm_features
             or request.prompt_embeds is not None

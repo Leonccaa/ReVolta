@@ -421,7 +421,9 @@ def test_lane_releases_replica_debug_on_disable_and_shutdown(monkeypatch):
         lane.main = SimpleNamespace(device=store.device, host_history=store)
         lane.runtime = _runtime()
         lane.scope = lane.runtime.scope
-        lane.tiers = [SimpleNamespace(sms=80, total_sms=80)]
+        lane.tiers = [
+            SimpleNamespace(sms=80, total_sms=80, stream=SimpleNamespace(cuda_stream=0))
+        ]
         lane.hang_timeout_s = 0
         lane.comm_timing = False
         lane._watchdog_stop = threading.Event()
@@ -431,6 +433,7 @@ def test_lane_releases_replica_debug_on_disable_and_shutdown(monkeypatch):
         lane.post_kv_reserve = budget
         lane.main_headroom = 0
         lane.activation_peak = 0
+        lane.prebuilt_bytes = 0
         lane._post_kv_placeholder = None
         refs = []
 

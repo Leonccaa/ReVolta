@@ -199,11 +199,17 @@ def _full_tier_graph_sizes(
         sizes = full_tier_chunk_sizes(
             chunk_limits[1], chunk_limits[0], cache.mamba_block_size
         )
-        logger.info(
-            "Prefill lane: the full tier runs its chunks of %s tokens as CUDA graphs.",
-            sizes,
+        if sizes:
+            logger.info(
+                "Prefill lane: the full tier runs its chunks of %s tokens as "
+                "CUDA graphs.",
+                sizes,
+            )
+            return sizes
+        reason = (
+            f"state blocks of {cache.mamba_block_size} tokens do not plan into "
+            f"chunks of at most {chunk_limits[0]}"
         )
-        return sizes
     logger.info("Prefill lane: no CUDA graphs (%s).", reason)
     return []
 

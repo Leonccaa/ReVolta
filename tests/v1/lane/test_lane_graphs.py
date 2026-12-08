@@ -48,6 +48,18 @@ def test_full_tier_chunk_sizes(full, limit, block, sizes):
     assert full_tier_chunk_sizes(full, limit, block) == sizes
 
 
+@pytest.mark.parametrize("block", [1072, 1632])
+def test_unplannable_state_blocks_capture_nothing(caplog_vllm, block):
+    # chunk_tokens=257: a state block cut into equal parts of at most 257
+    # tokens leaves parts under the lane's minimum.
+    assert full_tier_chunk_sizes(8192, 257, block) == []
+    main = _main()
+    main.vllm_config.cache_config.mamba_block_size = block
+    with caplog_vllm.at_level(logging.INFO):
+        assert prefill._full_tier_graph_sizes(main, (257, 8192)) == []
+    assert "no CUDA graphs" in caplog_vllm.text
+
+
 @pytest.mark.parametrize("full, limit, block", [(8192, 8192, 1072), (8192, 1000, 1072)])
 def test_full_tier_forwards_are_all_captured_sizes(full, limit, block):
     # Jobs from and to state checkpoints, tiers changing between forwards

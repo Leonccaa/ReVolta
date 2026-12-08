@@ -4106,8 +4106,8 @@ class VllmConfig:
                 cudagraph_capture_sizes = [
                     size for size in cudagraph_capture_sizes if size <= step
                 ]
-                self.compilation_config.max_cudagraph_capture_size = min(
-                    valid_max_size, step
+                self.compilation_config.max_cudagraph_capture_size = max(
+                    cudagraph_capture_sizes, default=0
                 )
             # always write back the final sizes
             self.compilation_config.cudagraph_capture_sizes = cudagraph_capture_sizes

@@ -131,3 +131,44 @@ def test_given_limits_fail_instead_of_being_lowered(given, error):
 def test_threshold_follows_a_given_main_step(step, seqs, drafts, want):
     config = PrefillLaneConfig(enabled=True, main_step_tokens=step)
     assert config.threshold_for_main_step(seqs, drafts) == want
+
+
+@pytest.mark.parametrize(
+    "sizes, step, want",
+    [
+        # Given sizes that agree with their max: trimmed to the main step.
+        ([512, 2048, 8192], 1760, [512]),
+        ([512, 2049, 4096], 1760, [512]),
+        ([128, 8192], 4096, [128]),
+    ],
+)
+def test_graph_sizes_stop_at_the_main_step(sizes, step, want):
+    from unittest.mock import MagicMock
+
+    import torch
+
+    from vllm.config import CompilationConfig, SchedulerConfig
+    from vllm.config.compilation import CompilationMode, CUDAGraphMode
+
+    config = VllmConfig(
+        scheduler_config=SchedulerConfig(
+            max_num_seqs=16,
+            max_num_batched_tokens=8192,
+            max_model_len=8192,
+            is_encoder_decoder=False,
+        ),
+    )
+    config.model_config = MagicMock(
+        dtype=torch.float16, enforce_eager=False, is_moe=False
+    )
+    config.prefill_lane_config = PrefillLaneConfig(enabled=True)
+    config.scheduler_config.max_num_scheduled_tokens = step
+    config.compilation_config = CompilationConfig(
+        mode=CompilationMode.VLLM_COMPILE,
+        cudagraph_capture_sizes=sizes,
+        max_cudagraph_capture_size=max(sizes),
+        cudagraph_mode=CUDAGraphMode.PIECEWISE,
+    )
+    config._set_cudagraph_sizes()
+    assert config.compilation_config.cudagraph_capture_sizes == want
+    assert config.compilation_config.max_cudagraph_capture_size == max(want)

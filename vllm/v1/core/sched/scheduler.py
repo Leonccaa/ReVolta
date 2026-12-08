@@ -1502,6 +1502,7 @@ class Scheduler(SchedulerInterface):
                 new_encoder_compute_budget = encoder_compute_budget
 
                 lane_end = None
+                lane_checked = False
                 if (
                     self.lane is not None
                     and request.status == RequestStatus.WAITING
@@ -1514,6 +1515,7 @@ class Scheduler(SchedulerInterface):
                     not in self.kv_cache_manager.coordinator.exact_end.hits
                 ):
                     lane_end = self.lane.admit(request, num_computed_tokens)
+                    lane_checked = True
                     if lane_end == LANE_WAIT:
                         # The lane cannot take it yet (host KV hot region): it
                         # waits for the lane at the head of the queue, and no
@@ -1799,7 +1801,7 @@ class Scheduler(SchedulerInterface):
                     self._inflight_prefills.add(request)
                     continue
 
-                if self.lane is not None:
+                if self.lane is not None and lane_checked:
                     self.lane.scheduled_on_main_path(request)
                 self.running.append(request)
                 if self.log_stats:

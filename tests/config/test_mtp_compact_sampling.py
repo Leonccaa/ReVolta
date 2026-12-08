@@ -25,7 +25,7 @@ def test_compact_sampling_cli_and_hash(mode):
     assert config.sm70_sparse_target_sampling == mode
     assert type(config.sm70_sparse_target_sampling) is type(mode)
     default = KernelConfig()
-    assert default.sm70_sparse_target_sampling is False
+    assert default.sm70_sparse_target_sampling is None  # unset until resolution
     assert config.compute_hash() == default.compute_hash()
 
 

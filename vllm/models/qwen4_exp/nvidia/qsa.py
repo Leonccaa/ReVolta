@@ -1182,7 +1182,7 @@ def _sm70_qsa_history_admitted(
     host_kv = kernel_config.long_context_kv
     shape = (parallel_config.tensor_parallel_size, *geometry)
     return (
-        kernel_config.sm70_qsa_device_history
+        kernel_config.sm70_qsa_device_history is True
         # Qwen4ExpMTP is loaded by the V2 target's speculator. Its own
         # draft architecture does not participate in runner selection.
         and (vllm_config.is_speculative_draft or vllm_config.use_v2_model_runner)

@@ -207,7 +207,7 @@ def set_reasoning(runner, batch, device, positions, eos, *, end, tool, eos2=None
 def test_config_off_and_no_compile_hash_change():
     off = KernelConfig()
     on = KernelConfig(sm70_sparse_target_sampling=True)
-    assert off.sm70_sparse_target_sampling is False
+    assert off.sm70_sparse_target_sampling is None  # unset until resolution
     assert on.sm70_sparse_target_sampling is True
     assert off.compute_hash() == on.compute_hash()
 

@@ -337,10 +337,11 @@ class _FakeStream:
         pass
 
 
-def _tier_lane(monkeypatch, loads, end=20000):
+def _tier_lane(monkeypatch, loads, end=20000, fail_at=None):
     """A lane with a full-GPU tier and one 48-SM tier whose fake runner
     records each forward. ``loads[k]`` is the main-path load seen before
-    forward k."""
+    forward k. With ``fail_at``, that forward raises; returns the ERROR
+    lines logged."""
     tiers = [
         SimpleNamespace(sms=80, stream=_FakeStream()),
         SimpleNamespace(sms=48, stream=_FakeStream()),
@@ -355,11 +356,13 @@ def _tier_lane(monkeypatch, loads, end=20000):
     lane.chunk_limit, lane.full_chunk_limit = 2048, 8192
     lane.main_load = loads[0]
     current: list[int] = []
-    forwards = []
+    forwards: list[tuple[int, int, int]] = []
 
     concurrent_at_forward: list[bool] = []
 
     def run_chunk(new_req, lo, hi):
+        if len(forwards) == fail_at:
+            raise RuntimeError("boom")
         forwards.append((lo, hi, current[-1]))
         concurrent_at_forward.append(concurrent[-1])
         lane.main_load = loads[min(len(forwards), len(loads) - 1)]
@@ -382,9 +385,30 @@ def _tier_lane(monkeypatch, loads, end=20000):
     monkeypatch.setattr(ps, "get_tp_group", lambda: SimpleNamespace(world_size=1))
     job = LaneJob(
         job_id=0,
-        new_req=SimpleNamespace(req_id="L", num_computed_tokens=0),
+        new_req=SimpleNamespace(
+            req_id="L",
+            num_computed_tokens=0,
+            prompt_token_ids=[0] * (end + 1),
+            prefill_token_ids=None,
+        ),
         end=end,
     )
+    if fail_at is not None:
+        from vllm.v1.lane import prefill
+
+        errors: list[str] = []
+        monkeypatch.setattr(
+            prefill.logger, "error", lambda msg, *a: errors.append(msg % a)
+        )
+        monkeypatch.setattr(ps, "abort_tp_lane_collectives", lambda: None)
+        monkeypatch.setattr(
+            ps, "get_world_group", lambda: SimpleNamespace(rank_in_group=3)
+        )
+        lane.runtime = SimpleNamespace(_stopping=False)
+        with pytest.raises(RuntimeError, match="boom"):
+            for _ in lane._run_job(job):
+                pass
+        return errors
     # One step per forward: the runtime takes turns between jobs.
     steps = sum(1 for _ in lane._run_job(job))
     assert steps == len(forwards) - 1
@@ -418,6 +442,17 @@ def test_chunks_follow_the_tier_chosen_before_each_one(monkeypatch):
     ]
 
 
+def test_failed_chunk_names_rank_job_chunk_and_tier(monkeypatch):
+    # The lane runtime then logs the traceback, and the scheduler stops the
+    # engine.
+    errors = _tier_lane(monkeypatch, [0, 1, 0, 0], fail_at=1)
+    assert errors == [
+        "Prefill lane job 0 (request L, 20001 prompt tokens, lane tokens "
+        "[0, 20000)) failed on rank 3 at chunk 5 of 10 (tokens [8192, "
+        "10240)) on the 48-SM tier (main-path load 1): RuntimeError('boom')"
+    ]
+
+
 def test_lane_runner_follows_the_tier_stream(monkeypatch):
     # Sampling and output copies use main_stream; on the lane it must be the
     # current chunk's tier stream, not the first one seen.
@@ -428,6 +463,13 @@ def test_lane_runner_follows_the_tier_stream(monkeypatch):
     assert runner.main_stream == "full"
     current[0] = "green"
     assert runner.main_stream == "green"
+
+
+def _lane_on(by_default=True):
+    """A config with the lane on by the profile's default or explicitly."""
+    return SimpleNamespace(
+        prefill_lane_config=SimpleNamespace(enabled_by_default=by_default)
+    )
 
 
 @pytest.mark.parametrize("reserve", [1024, 600])
@@ -451,7 +493,9 @@ def test_lane_off_without_warmup_when_memory_is_short(monkeypatch, reserve):
     lane.tiers = []
     lane.tiers_ran_before_kv = False
     lane._comm_timer = None
-    lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
+    lane.main = SimpleNamespace(
+        device=torch.device("cpu"), host_history=None, vllm_config=_lane_on()
+    )
     lane.post_kv_reserve = reserve
     lane.activation_peak = 0
     lane.main_headroom = 0
@@ -464,6 +508,14 @@ def test_lane_off_without_warmup_when_memory_is_short(monkeypatch, reserve):
     assert lane.finish_setup() is False
     assert votes == [True] and calls == ["shutdown"]
     assert lane._post_kv_placeholder is None
+    # Turned on explicitly: start-up fails with why and what to change.
+    lane.main.vllm_config = _lane_on(by_default=False)
+    calls.clear()
+    with pytest.raises(RuntimeError, match="Prefill lane cannot run: less than") as e:
+        lane.finish_setup()
+    assert "Lower gpu_memory_utilization" in str(e.value)
+    assert """--prefill-lane-config '{"enabled": false}'""" in str(e.value)
+    assert calls == []
 
 
 @pytest.mark.parametrize(
@@ -493,7 +545,9 @@ def test_lane_reserve_covers_only_what_profiling_did_not(
     lane = object.__new__(PrefillLane)
     lane.tiers = []
     lane._comm_timer = None
-    lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
+    lane.main = SimpleNamespace(
+        device=torch.device("cpu"), host_history=None, vllm_config=_lane_on()
+    )
     lane.post_kv_reserve = 512
     lane.activation_peak = 800 * MiB
     lane.main_headroom = 0
@@ -530,7 +584,9 @@ def test_fixed_kv_check_leaves_out_what_was_built_before_the_kv_cache(
     lane.tiers = []
     lane.tiers_ran_before_kv = False
     lane._comm_timer = None
-    lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
+    lane.main = SimpleNamespace(
+        device=torch.device("cpu"), host_history=None, vllm_config=_lane_on()
+    )
     lane.post_kv_reserve = 600
     lane.prebuilt_bytes = prebuilt_mib * MiB
     lane.activation_peak = 0
@@ -569,7 +625,9 @@ def test_restricted_tiers_warm_up_every_planned_chunk_size(monkeypatch, full_sms
         SimpleNamespace(sms=24, total_sms=80, stream=stream),
     ]
     lane._comm_timer = None
-    lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
+    lane.main = SimpleNamespace(
+        device=torch.device("cpu"), host_history=None, vllm_config=_lane_on()
+    )
     lane.post_kv_reserve = 512
     lane.activation_peak = 0
     lane.main_headroom = 0
@@ -994,7 +1052,9 @@ def test_lane_precheck_counts_peak_and_main_headroom(
     lane.tiers = []
     lane.tiers_ran_before_kv = False
     lane._comm_timer = None
-    lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
+    lane.main = SimpleNamespace(
+        device=torch.device("cpu"), host_history=None, vllm_config=_lane_on()
+    )
     lane.post_kv_reserve = 512
     lane.activation_peak = 800 * MiB
     lane.main_headroom = headroom_mib * MiB
@@ -1070,10 +1130,11 @@ def test_lane_watchdog_leaves_running_chunks_alone(monkeypatch):
 # -- start-up checks --------------------------------------------------------
 
 
-def _fake_main(model, enabled=True):
+def _fake_main(model, enabled=True, by_default=True):
     vllm_config = SimpleNamespace(
         prefill_lane_config=SimpleNamespace(
             enabled=enabled,
+            enabled_by_default=by_default,
             sm_tiers=[56],
             main_reserved_sms=2,
             main_coresident_sms=0,
@@ -1134,6 +1195,10 @@ def test_lane_stays_off_when_unsupported(monkeypatch):
     vllm_config.kernel_config.long_context_kv.enabled = True
     vllm_config.kernel_config.long_context_kv.main_kv_placement = "gpu"
     assert PrefillLane.create(main, vllm_config) is None
+    # Turned on explicitly: start-up fails, naming the reason.
+    vllm_config.prefill_lane_config.enabled_by_default = False
+    with pytest.raises(RuntimeError, match="cannot run: long_context_kv with GPU"):
+        PrefillLane.create(main, vllm_config)
 
 
 def test_main_reserved_sms_default():
@@ -1529,13 +1594,22 @@ def test_peer_copy_lane_off_without_peer_access(monkeypatch):
     _stub_peer_copy_queries(monkeypatch, reachable=False)
     vllm_config.prefill_lane_config.comm_backend = "peer_copy"
     assert PrefillLane.create(main, vllm_config) is None
-    assert warnings[-1] == (
-        "Prefill lane disabled: the GPUs have no peer-to-peer access between them "
-        "(the tensor-parallel GPUs cannot all map each other's memory through "
-        "CUDA IPC, which the lane's collectives need); the server runs without "
-        "the lane"
+    reason = (
+        "the GPUs have no peer-to-peer access between them (the tensor-parallel "
+        "GPUs cannot all map each other's memory through CUDA IPC, which the "
+        "lane's collectives need)"
     )
+    assert warnings[-1] == f"Prefill lane disabled: {reason}"
     assert released == []
+    # Turned on explicitly: start-up fails on every rank alike.
+    vllm_config.prefill_lane_config.enabled_by_default = False
+    with pytest.raises(RuntimeError) as e:
+        PrefillLane.create(main, vllm_config)
+    assert str(e.value) == (
+        f"Prefill lane cannot run: {reason}. It was turned on with "
+        'prefill_lane_config {"enabled": true}. To serve without the lane, '
+        """start with --prefill-lane-config '{"enabled": false}'."""
+    )
 
 
 def test_lane_shutdown_restores_the_switch_interval(monkeypatch):
@@ -1623,7 +1697,9 @@ def test_lane_off_when_host_kv_has_no_lane_view(monkeypatch):
     lane.tiers_ran_before_kv = False
     lane._comm_timer = None
     lane.main = SimpleNamespace(
-        device=torch.device("cpu"), host_history=SimpleNamespace(lane_view=None)
+        device=torch.device("cpu"),
+        host_history=SimpleNamespace(lane_view=None),
+        vllm_config=_lane_on(),
     )
     lane._post_kv_placeholder = torch.empty(1)
     calls = []

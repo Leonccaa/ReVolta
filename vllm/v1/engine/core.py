@@ -335,10 +335,12 @@ class EngineCore:
     ) -> list[KVCacheConfig]:
         """The KV cache configs, planned with the prefill lane only where it
         runs. When they fail with it (the KV cache would not hold a
-        max_model_len request), turn the lane off on every worker, give back
-        what it held and plan once more without it: the lane never makes a
-        configuration that starts without it fail to start. A fixed KV cache
-        size is planned again with the same size."""
+        max_model_len request) and the lane is on by the model profile's
+        default, turn it off on every worker, give back what it held and plan
+        once more without it: the lane never makes a configuration that starts
+        without it fail to start. A fixed KV cache size is planned again with
+        the same size. Turned on explicitly, the lane makes start-up fail
+        there instead."""
         lane = vllm_config.prefill_lane_config
         if lane.enabled and not all(
             self.model_executor.collective_rpc("prefill_lane_running")
@@ -357,10 +359,29 @@ class EngineCore:
                 raise
             freed = self.model_executor.collective_rpc("drop_prefill_lane")
             lane.enabled = False
+            reason = str(error).splitlines()[0]
+            fixed = vllm_config.cache_config.kv_cache_memory_bytes
+            if not lane.enabled_by_default:
+                off = "--prefill-lane-config '{\"enabled\": false}'"
+                if fixed:
+                    raise ValueError(
+                        "Prefill lane cannot run: the fixed KV cache size "
+                        "would not hold a max_model_len request with the lane "
+                        f"on ({reason}). Raise "
+                        "kv_cache_memory_bytes or lower max_model_len, or turn "
+                        f"the lane off with {off}."
+                    ) from error
+                raise ValueError(
+                    "Prefill lane cannot run: the KV cache would not hold a "
+                    "max_model_len request with the lane, which takes "
+                    f"{format_gib(max(freed))} GiB per rank ({reason}). Raise "
+                    "gpu_memory_utilization or lower max_model_len, or turn "
+                    f"the lane off with {off}."
+                ) from error
             # An auto-fit context length from the failed plan does not carry
             # over.
             vllm_config.model_config.max_model_len = max_model_len
-            if vllm_config.cache_config.kv_cache_memory_bytes:
+            if fixed:
                 # A fixed size does not take the lane's memory, but host KV
                 # plans the lane's view inside it: plan it again without the
                 # lane, with the same size.
@@ -369,14 +390,14 @@ class EngineCore:
                     "Prefill lane disabled: the fixed KV cache size would not "
                     "hold a max_model_len request with it (%s); planning it "
                     "again without the lane, with the same size.",
-                    str(error).splitlines()[0],
+                    reason,
                 )
             else:
                 logger.warning(
                     "Prefill lane disabled: the KV cache would not hold a "
                     "max_model_len request with it (%s). The lane took %s GiB "
                     "per rank; planning the KV cache again without it.",
-                    str(error).splitlines()[0],
+                    reason,
                     format_gib(max(freed)),
                 )
             available_gpu_memory = [

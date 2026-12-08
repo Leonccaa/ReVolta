@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Scheduler side of the prefill lane: admission, completion, failure,
-abort, the per-rank report merge, and an unchanged schedule when off."""
+"""Scheduler side of the prefill lane: admission, completion, failure (stops
+the engine), abort, the per-rank report merge, and an unchanged schedule when
+off."""
 
 from types import SimpleNamespace
 
@@ -238,54 +239,26 @@ def test_finished_job_returns_to_main_path():
     assert num_hit == (LONG - 1) // BLOCK * BLOCK
 
 
-def test_failed_job_recomputes_from_prefix_hit():
+def test_failed_job_stops_the_engine():
+    # No fallback to the main path: the scheduler raises, which ends
+    # EngineCore (and with it every worker), with what to report and how to
+    # serve without the lane.
     scheduler = _scheduler()
     request, out = _issue(scheduler)
     (job,) = out.lane_jobs
 
-    _step(scheduler, LaneReport(failed={job.job_id}))
-    # Nothing the lane wrote was cached.
-    _, num_hit = scheduler.kv_cache_manager.get_computed_blocks(_long("twin"))
-    assert num_hit == 0
-    out = _step(scheduler)
-
-    assert out.num_scheduled_tokens[request.request_id] == LONG
-    assert request.status == RequestStatus.RUNNING
+    with pytest.raises(RuntimeError) as e:
+        _step(scheduler, LaneReport(failed={job.job_id}))
+    message = str(e.value)
+    assert message.startswith(
+        f"Prefill lane job failed: job {job.job_id} (request "
+        f"{request.request_id}, lane tokens [0, {LONG - 1}) of {LONG} prompt "
+        "tokens)."
+    )
+    assert "please report an issue with this log" in message
+    assert """--prefill-lane-config '{"enabled": false}'""" in message
+    assert message.endswith("1 issued, 0 finished, 1 failed, 0 aborted.")
     assert scheduler.lane.stats.failed == 1
-    # The lane takes no more requests after a failure.
-    other = _long("other")
-    scheduler.add_request(other)
-    out = _step(scheduler)
-    assert not out.lane_jobs
-    assert other.status == RequestStatus.RUNNING
-
-
-def test_failed_job_keeps_blocks_after_prefix_hit():
-    scheduler = _scheduler()
-    _decoding(scheduler)
-    # A first turn on the normal path caches 600 shared tokens.
-    (first,) = create_requests(1, num_tokens=600, max_tokens=1, req_ids=["first"])
-    scheduler.lane.unsupported_reason = "off for the first turn"
-    scheduler.add_request(first)
-    _step(scheduler)
-    scheduler.lane.unsupported_reason = None
-    request = _long(num_tokens=1400)
-    scheduler.add_request(request)
-
-    out = _step(scheduler)
-
-    (job,) = out.lane_jobs
-    start = job.new_req.num_computed_tokens
-    assert start == 600 // BLOCK * BLOCK
-    (blocks_in_lane,) = scheduler.kv_cache_manager.get_block_ids(request.request_id)
-
-    _step(scheduler, LaneReport(failed={job.job_id}))
-    out = _step(scheduler)
-
-    assert request.num_computed_tokens == 1400
-    assert out.num_scheduled_tokens[request.request_id] == 1400 - start
-    (blocks,) = scheduler.kv_cache_manager.get_block_ids(request.request_id)
-    assert blocks[: len(blocks_in_lane)] == blocks_in_lane
 
 
 def test_abort_frees_blocks_after_all_ranks_report():
@@ -374,20 +347,21 @@ def _rank_output(report=None):
     return ModelRunnerOutput(req_ids=[], req_id_to_index={}, lane_report=report)
 
 
-def test_aggregator_waits_for_every_rank():
+def test_aggregator_waits_for_every_rank_to_finish():
     aggregator = LaneReportAggregator(world_size=2)
 
     out = aggregator.aggregate([_rank_output(LaneReport(finished={1})), _rank_output()])
     assert out.lane_report is None
 
-    out = aggregator.aggregate(
-        [_rank_output(LaneReport(failed={2})), _rank_output(LaneReport(finished={1}))]
-    )
+    out = aggregator.aggregate([_rank_output(), _rank_output(LaneReport(finished={1}))])
     assert out.lane_report.finished == {1}
     assert not out.lane_report.failed
 
-    # A job is failed if any rank failed it.
-    out = aggregator.aggregate([_rank_output(), _rank_output(LaneReport(finished={2}))])
+
+def test_aggregator_passes_on_one_ranks_failure_at_once():
+    # The failure stops the engine; the other rank may never report the job.
+    aggregator = LaneReportAggregator(world_size=2)
+    out = aggregator.aggregate([_rank_output(), _rank_output(LaneReport(failed={2}))])
     assert out.lane_report.failed == {2}
     assert not out.lane_report.finished
 

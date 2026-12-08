@@ -7,8 +7,8 @@ same order; ranks answer with ``LaneReport`` in ``ModelRunnerOutput``.
 Invariants: the scheduler allocates the job's blocks on the normal path and
 keeps the request out of the main batch while the job runs; the main runner
 zeroes the job's new blocks before the lane starts; lane forwards have at
-least ``MIN_LANE_CHUNK_TOKENS`` rows; after a failure the request recomputes
-from its prefix-cache hit and relies on nothing the lane wrote.
+least ``MIN_LANE_CHUNK_TOKENS`` rows; a job that fails on any rank stops the
+engine.
 """
 
 from __future__ import annotations

@@ -10,9 +10,19 @@ From 0.3.0 the lane is on by default for Qwen4-35B-A3B and Qwen3.8 Flash-Next: n
 vllm serve <model> ... --prefill-lane-config '{"enabled": false}'
 ```
 
-At start-up the log says `Prefill lane ready: ...` when it runs, and one `Prefill lane job N: ...` line follows per long prompt. When it cannot run with the configuration, the log says `Prefill lane disabled: <reason>` and the server runs as without it. It never keeps a configuration that starts without it from starting: when the KV cache would not hold one `--max-model-len` request with the lane, the lane turns itself off before the KV cache is allocated and gives its memory back to it.
+At start-up the log says `Prefill lane ready: ...` when it runs, and one `Prefill lane job N: ...` line follows per long prompt.
 
-The lane turns itself off at start-up, with the reason in the log, when:
+What happens when the lane cannot run depends on how it was turned on:
+
+| `--prefill-lane-config` | Lane cannot run at start-up |
+|---|---|
+| not given (the model profile turns it on) | the lane turns itself off, the log says `Prefill lane disabled: <reason>` (WARNING), and the server runs as without it |
+| `'{"enabled": true}'` | start-up fails with the reason and what to change |
+| `'{"enabled": false}'` | the lane is off |
+
+On by the profile, the lane never keeps a configuration that starts without it from starting: when the KV cache would not hold one `--max-model-len` request with the lane, the lane turns itself off before the KV cache is allocated and gives its memory back to it. With `{"enabled": true}` start-up fails there instead, with the memory the lane takes per GPU; raise `--gpu-memory-utilization`, lower `--max-model-len`, or turn the lane off.
+
+The lane cannot run at start-up, with the reason in the log or the error, when:
 
 - the TP GPUs have no CUDA peer access between them (the lane's collectives copy through peer memory). The log says `Prefill lane disabled: the GPUs have no peer-to-peer access between them (the tensor-parallel GPUs cannot all map each other's memory ...)`. Not run on a machine without peer access: the test machines have it; unit tests cover that every rank turns the lane off;
 - `--max-num-seqs` is under 2 (a lane job takes a request slot);
@@ -22,6 +32,10 @@ The lane turns itself off at start-up, with the reason in the log, when:
 - a setting it does not cover is on: the PLE CPU offload worker (`VLLM_PLE_CPU_OFFLOAD=1` or the PLE disk cascade; support is planned), a KV connector other than the OffloadingConnector, the long-context KV mode with the main K/V on the GPU, the host KV static hot pool, the SM70 FP8 visible dense prefill MM, online QPN8, AWQ g128 exact-dense prefill, or a draft method other than MTP and DFlash.
 
 None of these is on in the default configurations; the published Flash-Next AWQ checkpoints are g32. Multimodal requests, prompt embeddings, pooling and requests with prompt logprobs always take the main path.
+
+### A lane job that fails stops the server
+
+If a lane job fails while serving, the engine stops with an error, however the lane was turned on; requests do not fall back to the main path. Every GPU's worker stops with it. The error names the job, the request and the prompt length; the failing worker's log has an ERROR line `Prefill lane job N (...) failed on rank R at ...` with the chunk and the SM tier, followed by `Lane prefill_lane: job N failed` with the traceback. This is a bug in the lane or a configuration it does not handle: please open an issue with that log. To serve meanwhile, start with `--prefill-lane-config '{"enabled": false}'`.
 
 ## Options
 
@@ -55,4 +69,4 @@ Not measured on 16 GB cards; the 16 GB configurations were checked on 32 GB card
 ## Known limitations
 
 - A cancelled long prompt that is already in the lane is prefilled to the end before its memory is freed.
-- `"comm_backend": "nccl"` is for comparison only: if one rank fails in the middle of a job, the other ranks may wait for it.
+- `"comm_backend": "nccl"` is for comparison only: if one rank fails in the middle of a job, the other ranks may wait for it until the engine stops them.

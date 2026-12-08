@@ -5,12 +5,10 @@
 A request the lane takes gets its blocks on the normal allocation path
 (caching delayed) and waits in ``WAITING_FOR_LANE`` outside the main batch.
 The job goes to the workers in ``SchedulerOutput.lane_jobs``. Once every rank
-has reported the job, the request is promoted back to ``WAITING``:
-
-* finished: its blocks up to the job's end are cached and it continues from
-  there on the main path, which computes the rest and samples;
-* failed: it continues from its prefix cache hit on the main path, and the
-  lane takes no more requests.
+has reported the job, the request is promoted back to ``WAITING``: its
+blocks up to the job's end are cached and it continues from there on the main
+path, which computes the rest and samples. A job that fails on any rank stops
+the engine (``PrefillLaneScheduler.update`` raises).
 
 An aborted request keeps its blocks until every rank has reported its job.
 Requests waiting for the lane are not in ``running`` and are never preempted.
@@ -18,14 +16,14 @@ Requests waiting for the lane are not in ``running`` and are never preempted.
 With host KV, admission lends the job DONATED history IDs of the shared hot
 region (``HistoryBlockPool.lend_lane``) as its hot slots, before the
 request's blocks are allocated; they go back once every rank has reported
-the job, whether it finished, failed or was aborted.
+the job, whether it finished or was aborted.
 """
 
 from __future__ import annotations
 
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NoReturn
 
 from vllm.logger import init_logger
 from vllm.v1.core.sched.output import NewRequestData
@@ -58,8 +56,8 @@ class _LaneJobState:
     # The prefix cache hit the job starts from.
     start: int
     issued_at: float
-    # None while any rank still runs the job.
-    failed: bool | None = None
+    # Every rank has reported the job.
+    settled: bool = False
     aborted: bool = False
     settled_at: float = 0.0
     # Main-path steps that ran while the job was in flight.
@@ -71,7 +69,7 @@ class _LaneJobState:
 class LaneStats:
     jobs: int = 0
     finished: int = 0
-    # Failed jobs; each one falls back to the normal path.
+    # Failed jobs, for the error that stops the engine.
     failed: int = 0
     aborted: int = 0
     lane_tokens: int = 0
@@ -156,7 +154,6 @@ class PrefillLaneScheduler:
         # (prefix_cache_retention_interval; set by the scheduler). The lane
         # keeps a state only at its end, so it declines a job that spans one.
         self.retention_interval: int | None = None
-        # Also set after a failed job: the lane takes no more requests.
         self.unsupported_reason = lane_unsupported_reason(vllm_config)
         if self.unsupported_reason is not None:
             logger.warning(
@@ -184,8 +181,7 @@ class PrefillLaneScheduler:
             self.unsupported_reason is not None
             # Jobs every rank has reported no longer hold a lane slot, even
             # while their requests wait to go back to the main path.
-            or sum(state.failed is None for state in self.jobs.values())
-            >= self.max_jobs
+            or sum(not state.settled for state in self.jobs.values()) >= self.max_jobs
             # Not supported in the lane yet: multimodal inputs (the lane runs
             # no encoder and cannot read the main path's encoder cache),
             # prompt embeddings, pooling, prompt logprobs.
@@ -291,19 +287,21 @@ class PrefillLaneScheduler:
         if self._last_step_at is not None:
             step_time = now - self._last_step_at
             for state in self.jobs.values():
-                if state.failed is None:
+                if not state.settled:
                     state.decode_steps += 1
                     state.decode_time += step_time
         self._last_step_at = now if self.jobs else None
         if not report:
             return []
+        if report.failed:
+            self._fail(report.failed)
         metrics = self.store_metrics
         if report.replica_write_hashes is not None and metrics is not None:
             metrics.counters["host_kv_replica_dropped"] += report.replica_write_dropped
         to_free = []
-        for job_id in sorted(report.finished | report.failed):
+        for job_id in sorted(report.finished):
             state = self.jobs[job_id]
-            state.failed = job_id in report.failed
+            state.settled = True
             state.settled_at = now
             if report.replica_write_hashes is not None:
                 self._settle_replica_writes(
@@ -322,7 +320,7 @@ class PrefillLaneScheduler:
         self, state: _LaneJobState, hashes: ReplicaWriteHashes
     ) -> None:
         metrics = self.store_metrics
-        if state.failed or state.aborted:
+        if state.aborted:
             if metrics is not None:
                 metrics.counters["host_kv_replica_unpaired"] += sum(
                     len(writes) for rows in hashes.values() for writes in rows.values()
@@ -338,18 +336,12 @@ class PrefillLaneScheduler:
         """Return a request whose job every rank has reported to the main
         path. False while the job is still running."""
         state = self.jobs[self.job_of_request[request.request_id]]
-        if state.failed is None:
+        if not state.settled:
             return False
         del self.jobs[state.job.job_id]
         del self.job_of_request[request.request_id]
-        if not state.failed:
-            kv_cache_manager.cache_blocks(request, state.job.end)
-            request.num_computed_tokens = state.job.end
-            return True
-        request.num_computed_tokens = state.start
-        if state.start == 0:
-            # As for a failed KV load: the retry looks up the prefix cache.
-            kv_cache_manager.free(request)
+        kv_cache_manager.cache_blocks(request, state.job.end)
+        request.num_computed_tokens = state.job.end
         return True
 
     def abort(self, request: Request) -> bool:
@@ -358,11 +350,36 @@ class PrefillLaneScheduler:
         job_id = self.job_of_request.pop(request.request_id)
         state = self.jobs[job_id]
         self.stats.aborted += 1
-        if state.failed is None:
+        if not state.settled:
             state.aborted = True
             return True
         del self.jobs[job_id]
         return False
+
+    def _fail(self, job_ids: set[int]) -> NoReturn:
+        """A lane job failed on at least one rank: stop the engine. The
+        exception ends EngineCore, whose shutdown stops every worker, so no
+        rank is left waiting in a collective."""
+        stats = self.stats
+        stats.failed += len(job_ids)
+        jobs = "; ".join(
+            f"job {job_id} (request {state.request.request_id}, lane tokens "
+            f"[{state.start}, {state.job.end}) of {state.request.num_prompt_tokens} "
+            "prompt tokens)"
+            for job_id in sorted(job_ids)
+            for state in (self.jobs[job_id],)
+        )
+        raise RuntimeError(
+            f"Prefill lane job failed: {jobs}. The worker logs have the rank, "
+            "chunk and SM tier (ERROR 'Prefill lane job N ... failed on rank "
+            "R at ...') and the traceback (ERROR 'Lane prefill_lane: job N "
+            "failed'). This is a bug in the prefill lane or a configuration "
+            "it does not handle: please report an issue with this log. To "
+            "serve without the lane meanwhile, start with --prefill-lane-config "
+            f"'{{\"enabled\": false}}'. Lane jobs: {stats.jobs} issued, "
+            f"{stats.finished} finished, {stats.failed} failed, {stats.aborted} "
+            "aborted."
+        )
 
     def _log_settled(self, state: _LaneJobState) -> None:
         stats = self.stats
@@ -371,20 +388,6 @@ class PrefillLaneScheduler:
         step_ms = (
             state.decode_time / state.decode_steps * 1000 if state.decode_steps else 0
         )
-        if state.failed:
-            stats.failed += 1
-            if self.unsupported_reason is None:
-                self.unsupported_reason = "a lane job failed"
-            logger.warning(
-                "Prefill lane job %d (request %s, %d tokens) failed after "
-                "%.2f s; the request is recomputed on the normal path and the "
-                "lane takes no more requests.",
-                state.job.job_id,
-                state.request.request_id,
-                num_tokens,
-                duration,
-            )
-            return
         stats.finished += 1
         stats.lane_tokens += num_tokens
         stats.lane_time += duration
@@ -408,15 +411,15 @@ class PrefillLaneScheduler:
 class LaneReportAggregator:
     """Merges the workers' lane reports onto the output the scheduler gets.
 
-    A job is reported to the scheduler once every rank has reported it, as
-    failed if any rank failed it. Reports that arrive with an output the
-    scheduler does not get are kept for the next one.
+    A job is reported to the scheduler as finished once every rank has
+    reported it, and as failed as soon as one rank has: that stops the engine,
+    and the other ranks may never report it. Reports that arrive with an
+    output the scheduler does not get are kept for the next one.
     """
 
     def __init__(self, world_size: int):
         self.world_size = world_size
         self._remaining: dict[int, int] = {}
-        self._failed: set[int] = set()
         self._ready = LaneReport()
         # At most the scheduler's in-flight jobs, moved into _ready upon
         # the last rank's report and consumed at scheduler settlement.
@@ -448,9 +451,10 @@ class LaneReportAggregator:
         return output
 
     def _count(self, job_id: int, failed: bool) -> None:
-        remaining = self._remaining.get(job_id, self.world_size) - 1
         if failed:
-            self._failed.add(job_id)
+            self._ready.failed.add(job_id)
+            return
+        remaining = self._remaining.get(job_id, self.world_size) - 1
         if remaining:
             self._remaining[job_id] = remaining
             return
@@ -459,8 +463,4 @@ class LaneReportAggregator:
             if self._ready.replica_write_hashes is None:
                 self._ready.replica_write_hashes = {}
             self._ready.replica_write_hashes[job_id] = self._hashes.pop(job_id)
-        if job_id in self._failed:
-            self._failed.discard(job_id)
-            self._ready.failed.add(job_id)
-        else:
-            self._ready.finished.add(job_id)
+        self._ready.finished.add(job_id)

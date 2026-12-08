@@ -119,8 +119,8 @@ def test_finished_job_returns_its_hot_ids_and_seals_its_pages():
     assert {t.hid for t in out.host_kv.seals} & hids
 
 
-@pytest.mark.parametrize("outcome", ["failed", "aborted_running", "aborted_settled"])
-def test_failed_and_aborted_jobs_return_their_hot_ids(outcome):
+@pytest.mark.parametrize("outcome", ["aborted_running", "aborted_settled"])
+def test_aborted_jobs_return_their_hot_ids(outcome):
     from vllm.v1.request import RequestStatus as Status
 
     s, pool = _lane_scheduler()
@@ -131,11 +131,9 @@ def test_failed_and_aborted_jobs_return_their_hot_ids(outcome):
         _step(s)
         assert not lent & _donated(pool)  # still lent until the reports
         _step(s, LaneReport(finished={job.job_id}))
-    elif outcome == "aborted_settled":
+    else:
         _step(s, LaneReport(finished={job.job_id}))
         s.finish_requests(request.request_id, Status.FINISHED_ABORTED)
-    else:
-        _step(s, LaneReport(failed={job.job_id}))
     assert lent <= _donated(pool)
     assert lent <= set(_step(s).host_kv.donate)
     assert not pool._lane_lent

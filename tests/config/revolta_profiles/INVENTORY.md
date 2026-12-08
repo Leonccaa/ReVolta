@@ -104,6 +104,7 @@ untouched by the profile.
 | Qwen, admitted AWQ QPN or ModelOpt NVFP4 MTP with planar KV and no schedule | 600 | MTP4 measured 0.53 GiB with AWQ and 0.51 GiB with NVFP4. |
 | Same MTP with planar KV and a schedule, K < 5 | 705 | Dynamic MTP captured 0.64 GiB/rank with AWQ on TP4. |
 | Same MTP with planar KV and a schedule, K >= 5 | 800 | NVFP4 MTP5 DSD captured 0.73 GiB/rank on TP4. The global K sets the widest captured graph. |
+| Qwen4-35B, FP8 MTP with planar KV on TP4 | 600, 705 or 800, as for the three rows above | FP8 MTP3 with the INT8 cache captured 0.48 GiB/rank on four PCIe V100s (graphs up to 64 tokens); without a row the reserve was the 8192-token profile peak, 0.93 GiB. TP2 is not measured. |
 | Hy4, API, any topology or supported KV | 384 | AWQ and NVFP4 acceptance environment. |
 
 [Reserve measurements](../../../vllm/revolta_profile.py#L113)

@@ -2328,6 +2328,36 @@ def test_fp8_dflash_takes_the_nvfp4_graph_defaults(profile, method, kv, reserve,
     assert os.environ.get(TAIL_GRAPHS) == tail
 
 
+@pytest.mark.parametrize(
+    ("kv", "schedule", "k", "tp", "expected"),
+    [
+        # Measured 0.48 GiB per rank (FP8 + MTP3, INT8 cache, TP4): the
+        # NVFP4 MTP tiers, by schedule and draft count as for NVFP4.
+        ("int8", None, 3, 4, "600"),
+        ("fp8_per_token_head", None, 3, 4, "600"),
+        ("int8", [(1, 3, 4), (4, 8, 3)], 4, 4, "705"),
+        ("int8", [(1, 8, 5)], 5, 4, "800"),
+        # Not measured: the profiled peak, as before.
+        ("float16", None, 3, 4, None),
+        ("int8", None, 3, 2, None),
+    ],
+)
+def test_qwen4_35b_fp8_mtp_takes_the_nvfp4_graph_tiers(
+    profile, kv, schedule, k, tp, expected
+):
+    assert apply_profile(
+        profile,
+        _qwen4_35b("fp8"),
+        tp,
+        is_sm70=True,
+        speculative_method="mtp",
+        kv_cache_dtype=kv,
+        num_speculative_tokens_per_batch_size=schedule,
+        num_speculative_tokens=k,
+    )
+    assert os.environ.get(GRAPH_RESERVE) == expected
+
+
 def test_resolved_kv_dtype_refines_the_reserve(profile):
     # EngineArgs and the first VllmConfig call run before the KV dtype is
     # resolved; the second VllmConfig call lowers only the profile value.

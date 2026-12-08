@@ -12,6 +12,8 @@ from vllm.v1.lane.jobs import MIN_LANE_CHUNK_TOKENS
 _BUILTIN_DEFAULTS = {
     "enabled": False,
     "min_prompt_tokens": 4096,
+    # With the lane on, the main path's largest step (None: no cap of its own).
+    "main_step_tokens": 4096,
     "sm_tiers": [48],
     "chunk_tokens": 2048,
     # None: max_num_batched_tokens.
@@ -62,6 +64,23 @@ class PrefillLaneConfig:
     min_prompt_tokens: int | None = Field(default=None, ge=MIN_LANE_CHUNK_TOKENS)
     """Smallest number of prompt tokens left to compute, after the prefix
     cache hit, for which a request takes the lane. None takes the model
+    profile's value, else 4096."""
+
+    main_step_tokens: int | None = Field(default=None, ge=1)
+    """With the lane on, the largest step of the main path, in tokens: the
+    scheduler issues at most this many per step (``max_num_scheduled_tokens``,
+    less the draft slots a speculative method may add), and the main path's
+    memory profile runs a forward of this size, so the KV cache sets aside
+    the main path's activations for it rather than for
+    ``max_num_batched_tokens``. Long prompts take the lane, whose chunks have
+    their own limits (``chunk_tokens``, ``chunk_tokens_full``); the main path
+    keeps decodes, prompts under ``min_prompt_tokens`` and the requests that
+    stay off the lane (multimodal, prompt logprobs, a full lane), which it
+    prefills in steps of this size. Only lowers the step: at or above
+    ``max_num_batched_tokens``, or with ``max_num_scheduled_tokens`` given,
+    it has no effect. It applies whenever the lane is enabled in the
+    configuration; when the lane turns itself off at start-up the main path
+    keeps the cap, as its memory was profiled for it. None takes the model
     profile's value, else 4096."""
 
     sm_tiers: list[int] | None = None
@@ -228,6 +247,43 @@ class PrefillLaneConfig:
     instances are estimated and set aside on top of this value. If the lane
     needs more at startup, it is disabled on every rank and the log gives
     the measured amount to set here."""
+
+    def given_limits(self) -> dict[str, int]:
+        """The step and chunk limits set by the user (call before resolve)."""
+        names = ("main_step_tokens", "chunk_tokens", "chunk_tokens_full")
+        return {n: getattr(self, n) for n in names if getattr(self, n) is not None}
+
+    def check_given_limits(
+        self, given: dict[str, int], max_num_batched_tokens: int
+    ) -> None:
+        """The main path's step, the lane's chunks and the lane threshold are
+        set independently. The one hard limit: a step or chunk set by the
+        user cannot exceed max_num_batched_tokens, which sizes both runners'
+        buffers; that fails here rather than being lowered. A model
+        profile's default above it is lowered to it (the start-up log gives
+        the values in use)."""
+        for name, value in given.items():
+            if value > max_num_batched_tokens:
+                raise ValueError(
+                    f"prefill_lane_config.{name}={value} is larger than "
+                    f"max_num_batched_tokens={max_num_batched_tokens}, which "
+                    "sizes the main path's and the lane's buffers: raise "
+                    "max_num_batched_tokens or lower the value"
+                )
+        full, chunk = given.get("chunk_tokens_full"), given.get("chunk_tokens")
+        if full is not None and chunk is not None and full < chunk:
+            raise ValueError(
+                f"prefill_lane_config.chunk_tokens_full={full} is smaller than "
+                f"chunk_tokens={chunk}: the full tier only merges planned chunks"
+            )
+
+    def threshold_for_main_step(self, max_num_seqs: int, draft_tokens: int) -> int:
+        """The lane threshold for the main step: the prompt the main path
+        reads in two steps beside a full batch of decodes (each with its
+        draft tokens)."""
+        assert self.main_step_tokens is not None
+        decode = max_num_seqs * (1 + draft_tokens)
+        return max(MIN_LANE_CHUNK_TOKENS, 2 * (self.main_step_tokens - decode))
 
     def resolve(self, profile_defaults: dict[str, Any]) -> None:
         """Fill the unset fields from the model profile, then the built-in

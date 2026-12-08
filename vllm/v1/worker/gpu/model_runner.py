@@ -1206,6 +1206,26 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         assert self.pooling_runner is not None
         self.pooling_runner.dummy_pooler_run(hidden_states)
 
+    @property
+    def profile_num_tokens(self) -> int:
+        """The largest forward of a main-path step. With the prefill lane on,
+        the scheduler's step (PrefillLaneConfig.main_step_tokens, or a given
+        max_num_scheduled_tokens) plus the draft slots a speculative method
+        may add; else max_num_batched_tokens."""
+        if not self.vllm_config.prefill_lane_config.enabled:
+            return self.max_num_tokens
+        scheduled = self.scheduler_config.max_num_scheduled_tokens
+        if scheduled is None:
+            return self.max_num_tokens
+        spec = self.vllm_config.speculative_config
+        slots = 0
+        if spec is not None:
+            slots = (
+                spec.max_num_new_target_slots_for_drafting
+                * self.scheduler_config.max_num_seqs
+            )
+        return min(self.max_num_tokens, scheduled + slots)
+
     @torch.inference_mode()
     def profile_run(self) -> None:
         self.encoder_profile_peak = 0
@@ -1224,13 +1244,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.encoder_profile_peak = torch.accelerator.max_memory_allocated(self.device)
         torch.accelerator.reset_peak_memory_stats(self.device)
         decoder_base = torch.accelerator.memory_allocated(self.device)
+        num_tokens = self.profile_num_tokens
         hc_sp_min_tokens = self.hc_sp_min_tokens
-        if hc_sp_min_tokens is not None and self.max_num_tokens >= hc_sp_min_tokens:
+        if hc_sp_min_tokens is not None and num_tokens >= hc_sp_min_tokens:
             self._dummy_run(
-                self.max_num_tokens, skip_attn=True, is_profile=True, profile_hc_sp=True
+                num_tokens, skip_attn=True, is_profile=True, profile_hc_sp=True
             )
         hidden_states, sample_hidden_states = self._dummy_run(
-            self.max_num_tokens, skip_attn=True, is_profile=True
+            num_tokens, skip_attn=True, is_profile=True
         )
 
         # Only run sampler/pooler on last PP rank (non-last ranks return None).

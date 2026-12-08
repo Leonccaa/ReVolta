@@ -156,6 +156,15 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
             # transient copy of its selection table (about 128 MiB at 8192
             # rows): 192 MiB there, from that estimate, not measured.
             "post_kv_reserve_mib": 64 if ctx.tensor_parallel_size == 4 else 192,
+            # The main path's step: one 1072-token state block beside 16
+            # decodes with up to 7 draft tokens (DFlash2; MTP3 takes 64).
+            # The tail a lane job leaves to the main path (one to two state
+            # blocks) then takes at most two steps. The KV cache sets aside
+            # the main path's activations for this step, not for
+            # max_num_batched_tokens.
+            "main_step_tokens": 1072 + 16 * 8,
+            # Prompts the main path reads in two such steps stay on it.
+            "min_prompt_tokens": 2 * 1072,
         }
 
     @classmethod

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CPU tests for the peer-copy collectives (host transport)."""
+"""Tests for the peer-copy collectives: host transport on the CPU, and CUDA
+IPC transport when a GPU is present (every rank may share one GPU)."""
 
 import multiprocessing
 import time
@@ -50,6 +51,10 @@ def _entry(worker, rank: int, world_size: int, port: int, kwargs: dict) -> None:
     )
     options = {"capacity_bytes": 1 << 20, "timeout_s": 30.0}
     options.update(kwargs)
+    if options.pop("cuda", False):
+        device = torch.device("cuda", rank % torch.accelerator.device_count())
+        torch.accelerator.set_device_index(device.index)
+        options["device"] = device
     comm = PeerCopyCommunicator(dist.group.WORLD, unique_name="test", **options)
     worker(comm)
 
@@ -70,25 +75,40 @@ def _expected_sum(
 
 def _collectives_worker(comm: PeerCopyCommunicator) -> None:
     world = comm.world_size
+    device = comm.device
+    if comm._side_streams:
+        # The copy streams are the communicator's own, never one of the
+        # pool streams the rest of the process gets.
+        pool = {torch.cuda.Stream(device).cuda_stream for _ in range(64)}
+        assert pool.isdisjoint(comm._side_stream_handles)
+        assert len(set(comm._side_stream_handles)) == world - 2
+
+    def run(op, *args, **kwargs) -> torch.Tensor:
+        moved = [
+            arg.to(device) if isinstance(arg, torch.Tensor) else arg for arg in args
+        ]
+        return op(*moved, **kwargs).cpu()
+
     for dtype in (torch.float16, torch.float32, torch.int32):
         # 7 elements leaves some ranks an uneven share. With the small
         # capacity (64, 33) takes several rounds.
         for shape in ((7,), (3, 5), (64, 33)):
             inputs = [_payload(rank, shape, dtype) for rank in range(world)]
             expected = _expected_sum(comm, inputs)
-            got = comm.all_reduce(inputs[comm.rank].clone())
+            got = run(comm.all_reduce, inputs[comm.rank].clone())
             assert got.shape == expected.shape
             assert torch.equal(got, expected)
 
         for dim in (0, 1, -1):
             inputs = [_payload(rank, (40, 6), dtype) for rank in range(world)]
-            got = comm.all_gather(inputs[comm.rank], dim=dim)
+            got = run(comm.all_gather, inputs[comm.rank], dim=dim)
             assert torch.equal(got, torch.cat(inputs, dim=dim))
 
         part = 150
         sends = [_payload(rank, (world * part,), dtype) for rank in range(world)]
-        recv = torch.empty_like(sends[comm.rank])
-        comm.all_to_all(recv, sends[comm.rank])
+        recv = torch.empty_like(sends[comm.rank], device=device)
+        comm.all_to_all(recv, sends[comm.rank].to(device))
+        recv = recv.cpu()
         mine = slice(comm.rank * part, (comm.rank + 1) * part)
         assert torch.equal(recv, torch.cat([send[mine] for send in sends]))
 
@@ -98,7 +118,7 @@ def _collectives_worker(comm: PeerCopyCommunicator) -> None:
                 for rank in range(world)
             ]
             total = _expected_sum(comm, inputs)
-            got = comm.reduce_scatter(inputs[comm.rank], dim=dim)
+            got = run(comm.reduce_scatter, inputs[comm.rank], dim=dim)
             assert torch.equal(got, total.chunk(world, dim=dim)[comm.rank])
 
         _out_versions(comm, dtype)
@@ -110,7 +130,7 @@ def _collectives_worker(comm: PeerCopyCommunicator) -> None:
         + _payload(rank + 50, (9, 9), torch.float32)
         for rank in range(world)
     )
-    assert torch.allclose(comm.all_reduce_sum2(a, b), expected)
+    assert torch.allclose(run(comm.all_reduce_sum2, a, b), expected)
 
     for value in (3, 0, 7):
         assert comm.agree_max(value + comm.rank) == value + world - 1
@@ -120,24 +140,24 @@ def _collectives_worker(comm: PeerCopyCommunicator) -> None:
 def _out_versions(comm: PeerCopyCommunicator, dtype: torch.dtype) -> None:
     """Each ``*_out`` writes the functional result bitwise into the given
     tensor: in place when only sizes 1 come before ``dim``, else by copy."""
-    world, rank = comm.world_size, comm.rank
+    world, rank, device = comm.world_size, comm.rank, comm.device
 
     def check(write, x: torch.Tensor, expected: torch.Tensor, *dim: int) -> None:
         out = torch.empty_like(expected)
         write(x, out, *dim)
         assert torch.equal(out, expected)
 
-    x = _payload(rank, (64, 33), dtype)
+    x = _payload(rank, (64, 33), dtype).to(device)
     check(comm.all_reduce_out, x, comm.all_reduce(x))
     for shape, dim in (((40, 6), 0), ((1, 40, 6), 1), ((40, 6), 1)):
-        x = _payload(rank, shape, dtype)
+        x = _payload(rank, shape, dtype).to(device)
         check(comm.all_gather_out, x, comm.all_gather(x, dim), dim)
     for shape, dim in (
         ((world * 3, world * 5), 0),
         ((1, world * 3, 5), 1),
         ((3, world * 5, 2), 1),
     ):
-        x = _payload(rank, shape, dtype)
+        x = _payload(rank, shape, dtype).to(device)
         check(comm.reduce_scatter_out, x, comm.reduce_scatter(x, dim), dim)
 
 
@@ -155,6 +175,23 @@ def test_collectives_match_direct_computation(
         one_step_bytes=one_step_bytes,
         pairwise_min_bytes=pairwise_min_bytes,
         capacity_bytes=capacity_bytes,
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize(
+    ("one_step_bytes", "pairwise_min_bytes", "concurrent_min_bytes"),
+    [(0, None, None), (0, None, 0), (1 << 30, None, 0), (0, 0, 0)],
+)
+def test_collectives_on_cuda(one_step_bytes, pairwise_min_bytes, concurrent_min_bytes):
+    _run(
+        _collectives_worker,
+        4,
+        cuda=True,
+        one_step_bytes=one_step_bytes,
+        pairwise_min_bytes=pairwise_min_bytes,
+        concurrent_min_bytes=concurrent_min_bytes,
+        capacity_bytes=256,
     )
 
 

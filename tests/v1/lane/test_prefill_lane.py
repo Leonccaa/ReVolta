@@ -658,6 +658,7 @@ def _fake_main(model, enabled=True):
             peer_copy_staging_mib=64,
             peer_copy_one_step_kib=None,
             peer_copy_pairwise_min_kib=None,
+            peer_copy_concurrent_min_kib=None,
             gil_switch_interval_s=None,
             comm_timing=False,
             hang_timeout_s=120.0,
@@ -988,6 +989,7 @@ def test_lane_sets_switch_interval_and_one_step(monkeypatch):
     config.comm_backend = "peer_copy"
     config.peer_copy_one_step_kib = 16 << 10
     config.peer_copy_pairwise_min_kib = 4 << 10
+    config.peer_copy_concurrent_min_kib = 2 << 10
     config.gil_switch_interval_s = 1e-4
     monkeypatch.setattr(parallel_state, "init_tp_lane_group", init_lane)
     with pytest.raises(Stop):
@@ -995,6 +997,7 @@ def test_lane_sets_switch_interval_and_one_step(monkeypatch):
     assert intervals == [1e-4]
     assert calls[0]["one_step_bytes"] == 16 << 20
     assert calls[0]["pairwise_min_bytes"] == 4 << 20
+    assert calls[0]["concurrent_min_bytes"] == 2 << 20
     # An explicit 0 turns it off; None takes the interconnect's default.
     config.peer_copy_pairwise_min_kib = 0
     with pytest.raises(Stop):
@@ -1004,6 +1007,10 @@ def test_lane_sets_switch_interval_and_one_step(monkeypatch):
     with pytest.raises(Stop):
         PrefillLane.create(main, vllm_config)
     assert calls[2]["pairwise_min_bytes"] == 1024 << 10
+    config.peer_copy_concurrent_min_kib = None
+    with pytest.raises(Stop):
+        PrefillLane.create(main, vllm_config)
+    assert "concurrent_min_bytes" not in calls[3]
 
 
 @pytest.mark.parametrize("nvlink, expected", [(False, 1024 << 10), (True, None)])

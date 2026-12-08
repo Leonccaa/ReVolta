@@ -94,10 +94,13 @@ def full_tier_chunk_sizes(
     on state checkpoints: the chunks ``plan_chunks`` plans with the
     restricted tiers' ``limit``, merged by ``next_chunk_end`` up to
     ``full_limit`` from any planned boundary (a job may change tiers between
-    forwards) and cut short at the job's end."""
+    forwards) and cut short at the job's end. Empty when the state blocks
+    cannot be planned into lane chunks (the scheduler then admits no such
+    job)."""
     span = state_block_size * (full_limit // state_block_size + 2)
     chunks = plan_chunks(0, span, limit=limit, state_block_size=state_block_size)
-    assert chunks is not None
+    if chunks is None:
+        return []
     sizes = set()
     for i in range(len(chunks)):
         for j in range(i + 1, next_chunk_end(chunks, i, full_limit) + 1):

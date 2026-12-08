@@ -674,10 +674,10 @@ class PrefillLane:
             )
             if reason is None and not reachable:
                 reason = (
-                    f"the GPUs have no peer-to-peer access between them (GPU "
-                    f"{main.device.index} cannot map the other tensor-parallel "
-                    f"GPUs' memory through CUDA IPC, which the lane's "
-                    f"collectives need); the server runs without the lane"
+                    "the GPUs have no peer-to-peer access between them (the "
+                    "tensor-parallel GPUs cannot all map each other's memory "
+                    "through CUDA IPC, which the lane's collectives need); the "
+                    "server runs without the lane"
                 )
         tiers: list[SmPartition] = []
         if reason is None:

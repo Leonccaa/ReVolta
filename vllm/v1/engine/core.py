@@ -357,21 +357,28 @@ class EngineCore:
                 raise
             freed = self.model_executor.collective_rpc("drop_prefill_lane")
             lane.enabled = False
+            # An auto-fit context length from the failed plan does not carry
+            # over.
+            vllm_config.model_config.max_model_len = max_model_len
             if vllm_config.cache_config.kv_cache_memory_bytes:
                 # A fixed size does not take the lane's memory, but host KV
                 # plans the lane's view inside it: plan it again without the
                 # lane, with the same size.
                 freed = [0] * len(freed)
-            # An auto-fit context length from the failed plan does not carry
-            # over.
-            vllm_config.model_config.max_model_len = max_model_len
-            logger.warning(
-                "Prefill lane disabled: the KV cache would not hold a "
-                "max_model_len request with it (%s). The lane took %s GiB per "
-                "rank; planning the KV cache again without it.",
-                str(error).splitlines()[0],
-                format_gib(max(freed)),
-            )
+                logger.warning(
+                    "Prefill lane disabled: the fixed KV cache size would not "
+                    "hold a max_model_len request with it (%s); planning it "
+                    "again without the lane, with the same size.",
+                    str(error).splitlines()[0],
+                )
+            else:
+                logger.warning(
+                    "Prefill lane disabled: the KV cache would not hold a "
+                    "max_model_len request with it (%s). The lane took %s GiB "
+                    "per rank; planning the KV cache again without it.",
+                    str(error).splitlines()[0],
+                    format_gib(max(freed)),
+                )
             available_gpu_memory = [
                 memory + lane_bytes
                 for memory, lane_bytes in zip(available_gpu_memory, freed)

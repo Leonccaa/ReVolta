@@ -14,7 +14,7 @@ At start-up the log says `Prefill lane ready: ...` when it runs, and one `Prefil
 
 The lane turns itself off at start-up, with the reason in the log, when:
 
-- the TP GPUs have no CUDA peer access between them (the lane's collectives copy through peer memory). The log says `Prefill lane disabled: the GPUs have no peer-to-peer access between them ...`. Not run on a machine without peer access: the test machines have it; unit tests cover that every rank turns the lane off;
+- the TP GPUs have no CUDA peer access between them (the lane's collectives copy through peer memory). The log says `Prefill lane disabled: the GPUs have no peer-to-peer access between them (the tensor-parallel GPUs cannot all map each other's memory ...)`. Not run on a machine without peer access: the test machines have it; unit tests cover that every rank turns the lane off;
 - `--max-num-seqs` is under 2 (a lane job takes a request slot);
 - its chunks would be under 257 tokens (`--max-num-batched-tokens` or `chunk_tokens` too small);
 - the KV cache would not hold one `--max-model-len` request with the lane;

@@ -300,6 +300,8 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
     def apply_env_defaults(cls, model_config: Any, *args: Any, **kwargs: Any) -> None:
         from vllm import revolta_profile
 
+        if kwargs.get("interconnect_mode") == "no_p2p":
+            revolta_profile.withdraw_custom_ar_defaults()
         revolta_profile._apply_profile_defaults(
             cls.env_defaults(model_config, *args, **kwargs)
         )

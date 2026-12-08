@@ -156,7 +156,9 @@ def add_interconnect_and_serving_defaults(
     """The defaults after the format and model tiers, in their order."""
     from vllm import envs, revolta_profile
 
-    if interconnect_mode != "no_p2p":
+    if interconnect_mode == "no_p2p":
+        revolta_profile.drop_custom_ar_graph_reserve(defaults)
+    else:
         defaults.update(revolta_profile.CUSTOM_AR_DEFAULTS)
     if speculative_method in ("mtp", "dflash") and nvlink_auto:
         defaults["VLLM_SM70_NVLINK_HC"] = "1"
@@ -214,6 +216,7 @@ def speculative_config_defaults(
     async_mtp_default = False
     if mtp_with_prefix_cache:
         mode = revolta_profile.frontend_interconnect_mode(
+            tensor_parallel_size=parallel.tensor_parallel_size,
             disable_custom_all_reduce=parallel.disable_custom_all_reduce,
             device_ids=revolta_profile.local_tp4_device_ids(parallel),
         )

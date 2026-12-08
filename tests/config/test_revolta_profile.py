@@ -167,6 +167,9 @@ def test_defaults_by_format_and_interconnect(profile, quantization, mode):
                 "VLLM_V2_CUDAGRAPH_MEM_MIB": "700",
             }
         )
+    if mode == "no_p2p":
+        # The tiers were measured with the custom all-reduce.
+        expected.pop("VLLM_V2_CUDAGRAPH_MEM_MIB", None)
     assert {
         k: v
         for k, v in os.environ.items()
@@ -235,6 +238,8 @@ def test_hy4_only_gets_shared_profile_defaults(
     expected = dict(HY4) if serving else {}
     if mode != "no_p2p":
         expected["VLLM_SM70_CAR_VMM_SAFE"] = "1"
+    else:
+        expected.pop("VLLM_V2_CUDAGRAPH_MEM_MIB", None)
     assert applied == expected
     audit = json.loads(
         hy4_profile.profile_audit(enabled=True, quantization=quantization)
@@ -2003,7 +2008,9 @@ def test_frontend_interconnect_mode_and_audit(
     # With no local device IDs the frontend only has the explicit policy.
     if requested is not None:
         monkeypatch.setenv("VLLM_SM70_INTERCONNECT", requested)
-    mode = profile.frontend_interconnect_mode(disable_custom_all_reduce=disabled)
+    mode = profile.frontend_interconnect_mode(
+        tensor_parallel_size=4, disable_custom_all_reduce=disabled
+    )
     assert mode == expected
     assert apply_profile(profile, model(), 4, is_sm70=True, interconnect_mode=mode)
     assert ("VLLM_SM70_CAR_VMM_SAFE" in os.environ) == (expected != "no_p2p")
@@ -2015,6 +2022,66 @@ def test_frontend_interconnect_mode_and_audit(
     assert len(audit["values"]) == 53
 
 
+def test_frontend_nccl_override_applies_to_tp4_only(profile, monkeypatch):
+    # Workers honor it on TP4 only: a TP2 NVLink pair keeps the custom
+    # all-reduce, and the reserve tiers measured with it.
+    monkeypatch.setenv("VLLM_SM70_INTERCONNECT", "nccl")
+    assert profile.frontend_interconnect_mode(tensor_parallel_size=4) == "no_p2p"
+    assert profile.frontend_interconnect_mode(tensor_parallel_size=2) == "pex_p2p"
+
+
+def test_engineargs_cross_root_withdraws_custom_ar_defaults(
+    profile, monkeypatch, tmp_path, sm70_serving_resolution
+):
+    # Auto policy on TP4 GPUs under different PCIe roots: EngineArgs applies
+    # the defaults under the PCIe fallback, VllmConfig then sees the placement
+    # and takes the custom all-reduce defaults back.
+    from vllm import revolta_profile
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(revolta_profile, "local_tp4_device_ids", lambda _: (0, 1, 2, 3))
+    monkeypatch.setattr(revolta_profile, "_cuda_ids_name_nvml_devices", lambda _: True)
+    monkeypatch.setattr(
+        revolta_profile,
+        "_select_sm70_interconnect",
+        lambda *_: SimpleNamespace(mode="no_p2p"),
+    )
+    monkeypatch.setattr(current_platform, "device_count", lambda: 4)
+    monkeypatch.setattr(
+        current_platform, "has_device_capability", lambda cap: cap == 70
+    )
+    monkeypatch.setattr(
+        current_platform,
+        "is_device_capability",
+        lambda cap, device_id=0: cap in (70, (7, 0)),
+    )
+    names = ("VLLM_SM70_CAR_VMM_SAFE", "VLLM_V2_CUDAGRAPH_MEM_MIB")
+    before: list[dict] = []
+    # The helper writes through the fixture's module; take back through it.
+    withdraw = profile.withdraw_custom_ar_defaults
+
+    def record_then_withdraw():
+        before.append({name: os.environ.get(name) for name in names})
+        withdraw()
+
+    monkeypatch.setattr(
+        revolta_profile, "withdraw_custom_ar_defaults", record_then_withdraw
+    )
+    args, context = hybrid_serving_args(profile, monkeypatch, tmp_path, "mtp", [], {})
+    args.create_engine_config(usage_context=context)
+    # Written before the placement was known, then taken back.
+    assert before and all(before[0].values()), before
+    assert not any(name in os.environ for name in names)
+
+
+def test_no_p2p_keeps_an_explicit_graph_reserve(profile, monkeypatch):
+    # Set after import vllm, before the config is built.
+    monkeypatch.setenv("VLLM_V2_CUDAGRAPH_MEM_MIB", "860")
+    profile.withdraw_custom_ar_defaults()
+    assert os.environ["VLLM_V2_CUDAGRAPH_MEM_MIB"] == "860"
+    assert profile.value_source("VLLM_V2_CUDAGRAPH_MEM_MIB") == "environment"
+
+
 def _applied_profile(profile, monkeypatch, requested, disabled):
     with monkeypatch.context() as m:
         m.setattr(os, "environ", {})
@@ -2023,7 +2090,9 @@ def _applied_profile(profile, monkeypatch, requested, disabled):
         profile._INITIAL_ENV.clear()
         if requested is not None:
             os.environ["VLLM_SM70_INTERCONNECT"] = requested
-        mode = profile.frontend_interconnect_mode(disable_custom_all_reduce=disabled)
+        mode = profile.frontend_interconnect_mode(
+            tensor_parallel_size=4, disable_custom_all_reduce=disabled
+        )
         assert apply_profile(profile, model(), 4, is_sm70=True, interconnect_mode=mode)
         audit = json.loads(profile.profile_audit(enabled=True, interconnect_mode=mode))
         environ = dict(os.environ)

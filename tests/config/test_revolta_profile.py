@@ -214,6 +214,7 @@ def apply_hy4(config, *, serving=True, mode="pex_p2p"):
         admitted=True,
         interconnect_mode=mode,
         serving=serving,
+        tensor_parallel_size=4,
     )
     get_revolta_model_profile(config).refine_config(
         SimpleNamespace(model_config=config), ctx
@@ -2904,7 +2905,11 @@ def test_vllmconfig_profile_receives_the_speculative_method(profile, monkeypatch
         scheduler_config=SimpleNamespace(mixed_prefill_step_latency_ms=5.0),
     )
     ctx = RevoltaProfileContext(
-        is_sm70=True, admitted=True, interconnect_mode="pex_p2p", serving=True
+        is_sm70=True,
+        admitted=True,
+        interconnect_mode="pex_p2p",
+        serving=True,
+        tensor_parallel_size=4,
     )
     cls.refine_config(config, ctx)
     cls.refine_resolved_config(config, ctx)
@@ -2930,7 +2935,11 @@ def admit_mock_model(monkeypatch, architecture):
         revolta_profiles,
         "revolta_profile_context",
         lambda *a, **k: RevoltaProfileContext(
-            is_sm70=True, admitted=True, interconnect_mode="pex_p2p", serving=False
+            is_sm70=True,
+            admitted=True,
+            interconnect_mode="pex_p2p",
+            serving=False,
+            tensor_parallel_size=4,
         ),
     )
 
@@ -3063,20 +3072,27 @@ def test_other_models_still_admit_tp4_only(profile, which):
     assert cls.admits_parallel(4, 1) and not cls.admits_parallel(2, 1)
 
 
-@pytest.mark.parametrize("profile_name,expected", [("flash_next", 20), ("qwen4", 1)])
+@pytest.mark.parametrize(
+    "profile_name,expected,tp,reserve",
+    [("flash_next", 20, 4, 64), ("qwen4", 1, 4, 64), ("qwen4", 1, 2, 192)],
+)
 @pytest.mark.parametrize("mode", ["pex_p2p", "nvlink"])
-def test_lane_main_coresident_sms(profile_name, expected, mode):
+def test_lane_main_coresident_sms(profile_name, expected, tp, reserve, mode):
     from vllm.revolta_profiles import RevoltaProfileContext
     from vllm.revolta_profiles.qwen38_flash_next import Qwen38FlashNextProfile
 
     profile = {"flash_next": Qwen38FlashNextProfile, "qwen4": Qwen4_35BA3BProfile}
     ctx = RevoltaProfileContext(
-        is_sm70=True, admitted=True, interconnect_mode=mode, serving=True
+        is_sm70=True,
+        admitted=True,
+        interconnect_mode=mode,
+        serving=True,
+        tensor_parallel_size=tp,
     )
     lane = {
         "main_coresident_sms": expected,
         "chunk_tokens": 8192,
         "max_jobs": 16,
-        "post_kv_reserve_mib": 64,
+        "post_kv_reserve_mib": reserve,
     }
     assert profile[profile_name].prefill_lane_defaults(ctx) == lane

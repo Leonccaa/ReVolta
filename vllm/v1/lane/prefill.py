@@ -858,8 +858,10 @@ class PrefillLane:
         kept, peak = self.runtime.call(setup)
         # Beyond the activation peak memory profiling already left free.
         need = kept + max(0, peak - self.activation_peak)
-        most = _max_rank(need)
-        if most > budget:
+        # Each rank compares with its own budget (with a fixed KV cache size
+        # it comes from that rank's peak); every rank takes the same decision.
+        if _any_rank(need > budget):
+            most = _max_rank(need)
             logger.warning(
                 "Prefill lane disabled: it needs %s GiB after the KV cache on this "
                 "rank beyond its profiled activation peak (%s GiB kept, %s GiB "

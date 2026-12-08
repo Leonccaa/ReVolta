@@ -31,6 +31,7 @@ class RevoltaProfileContext:
     # EngineArgs: the OpenAI API server. VllmConfig only knows serving from
     # the flags EngineArgs passes, which already include admission.
     serving: bool
+    tensor_parallel_size: int
 
 
 def revolta_profile_context(
@@ -65,6 +66,7 @@ def revolta_profile_context(
             device_ids=device_ids,
         ),
         serving=serving,
+        tensor_parallel_size=tensor_parallel_size,
     )
 
 

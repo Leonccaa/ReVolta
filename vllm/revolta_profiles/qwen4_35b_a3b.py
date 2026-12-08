@@ -150,9 +150,11 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
             # 16 requests of up to 131072 tokens); they grow with max_num_seqs
             # and max_model_len. The rest covers a full forward peaking above
             # the profiled one (about 32 MiB on TP4 without sequence
-            # parallelism; a TP2 long prefill, whose INT8 reader folds H8, was
-            # not measured).
-            "post_kv_reserve_mib": 64,
+            # parallelism). On TP2 a long prefill takes the folded H8 INT8
+            # reader, which the start-up warm-up does not run, with a
+            # transient copy of its selection table (about 128 MiB at 8192
+            # rows): 192 MiB there, from that estimate, not measured.
+            "post_kv_reserve_mib": 64 if ctx.tensor_parallel_size == 4 else 192,
         }
 
     @classmethod

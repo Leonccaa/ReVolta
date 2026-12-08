@@ -60,7 +60,11 @@ def test_vllmconfig_applies_kernel_defaults_at_profile_entry(monkeypatch):
         revolta_profiles,
         "revolta_profile_context",
         lambda *a, **k: RevoltaProfileContext(
-            is_sm70=True, admitted=True, interconnect_mode="pex_p2p", serving=False
+            is_sm70=True,
+            admitted=True,
+            interconnect_mode="pex_p2p",
+            serving=False,
+            tensor_parallel_size=4,
         ),
     )
     config = VllmConfig(device_config=DeviceConfig(device="cpu"))

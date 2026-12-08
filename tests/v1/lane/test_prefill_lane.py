@@ -1096,7 +1096,6 @@ def test_lane_stays_off_for_undeclared_models(monkeypatch):
 
     monkeypatch.setattr("vllm.v1.lane.partition.create_partition", no_partition)
     monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
-    monkeypatch.setattr(prefill, "_max_rank", lambda value: value)
     assert PrefillLane.create(*_fake_main(_UndeclaredModel())) is None
     assert PrefillLane.create(*_fake_main(_UndeclaredModel(), enabled=False)) is None
 
@@ -1108,7 +1107,6 @@ def test_lane_stays_off_when_unsupported(monkeypatch):
         pass
 
     monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
-    monkeypatch.setattr(prefill, "_max_rank", lambda value: value)
     monkeypatch.setitem(ls._LANE_SUPPORT, Declared, (("x",), None))
     main, vllm_config = _fake_main(Declared())
     vllm_config.kernel_config.long_context_kv.enabled = True

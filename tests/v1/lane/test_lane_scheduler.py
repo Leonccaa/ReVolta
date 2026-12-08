@@ -402,3 +402,13 @@ def test_lane_block_ids_point_null_state_slots_at_the_running_block():
         [10, 11, 12, 13],
         [0, 0, 0, 42],
     )
+
+
+def test_later_failures_while_stopping_are_logged_not_raised():
+    """The engine stops on the first failed job; failures still in flight
+    (drained while it stops) do not raise again."""
+    from vllm.v1.lane.jobs import LaneReport
+
+    scheduler = _scheduler()
+    scheduler.lane._failed_jobs = {1}
+    assert scheduler.lane.update(LaneReport(failed=frozenset({2}))) == []

@@ -138,7 +138,7 @@ Release retrieval was tested at 211K tokens, and the production build retrieved 
 ### Prefill lane
 
 - On by default for Qwen4-35B-A3B and Qwen3.8 Flash-Next; `--prefill-lane-config '{"enabled": false}'` turns it off. Where it cannot run (no CUDA peer access, the PLE CPU offload worker, and the other cases in [Prefill lane](prefill-lane.md#on-by-default)), or where the KV cache would not hold one `--max-model-len` request with it, it turns itself off at start-up and logs why. Turned on explicitly with `'{"enabled": true}'`, start-up fails there instead, with the reason and what to change.
-- A lane job that fails while serving stops the engine on every GPU; nothing falls back to the main path. Please open an issue with the log (the error and the workers' `Prefill lane job N ... failed on rank` and `Lane prefill_lane: job N failed` lines); to serve meanwhile, turn the lane off with `--prefill-lane-config '{"enabled": false}'`.
+- A lane job that fails while serving stops the engine; see [Prefill lane](prefill-lane.md#a-lane-job-that-fails-stops-the-server).
 - Not measured on NVLink with the turn-taking build, nor on 16 GB cards; see [Prefill lane](prefill-lane.md#pcie-and-nvlink).
 
 ## See also

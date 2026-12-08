@@ -124,6 +124,8 @@ class PrefillLaneScheduler:
         host_geometry: LongContextGeometry | None = None,
         host_spare: Callable[[Request], int] | None = None,
     ) -> None:
+        # Set by the first failed job; the engine stops on it.
+        self._failed_jobs: set[int] = set()
         self.config = vllm_config.prefill_lane_config
         assert self.config.min_prompt_tokens is not None
         self.min_prompt_tokens = self.config.min_prompt_tokens
@@ -294,6 +296,15 @@ class PrefillLaneScheduler:
         if not report:
             return []
         if report.failed:
+            if self._failed_jobs:
+                # The engine is already stopping on an earlier failure (these
+                # come from draining the outputs in flight): only log them.
+                logger.error(
+                    "Prefill lane jobs %s also failed while the engine stops.",
+                    sorted(report.failed),
+                )
+                return []
+            self._failed_jobs = set(report.failed)
             self._fail(report.failed)
         metrics = self.store_metrics
         if report.replica_write_hashes is not None and metrics is not None:

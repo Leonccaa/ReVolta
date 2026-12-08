@@ -4208,10 +4208,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
     def reserve_lane_native_prefill_workspace(self, tokens: int) -> None:
         """A prefill lane's: only when its prefill takes the native kernel
-        (flashqla_sm70_chunk_gated_delta_rule), at this layer's V heads."""
+        (flashqla_sm70_chunk_gated_delta_rule), at this layer's V heads. The
+        kernel takes FP32 recurrent states only."""
         heads = (self.num_k_heads // self.tp_size, self.num_v_heads // self.tp_size)
         if (
             self._sm70_native_prefill
+            and self.get_state_dtype()[1] == torch.float32
             and self.gdn_prefill_backend == "flashqla_sm70"
             and _sm70_flashqla_original_prefill_enabled()
             and heads in _SM70_NATIVE_GDN_HEADS

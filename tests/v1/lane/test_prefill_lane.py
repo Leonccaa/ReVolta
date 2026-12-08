@@ -725,17 +725,19 @@ def test_kv_only_draft_reserves_only_its_top_k_buffers(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "backend, original, reserved",
+    "backend, original, state, reserved",
     [
         # TP4 Qwen4: K4/V8, at its own V heads.
-        ("flashqla_sm70", True, [(8192, 8)]),
+        ("flashqla_sm70", True, torch.float32, [(8192, 8)]),
         # Triton GDN, or FlashQLA through its VLK kernels: no native prefill.
-        ("triton", True, []),
-        ("flashqla_sm70", False, []),
+        ("triton", True, torch.float32, []),
+        ("flashqla_sm70", False, torch.float32, []),
+        # The native kernel takes FP32 recurrent states only.
+        ("flashqla_sm70", True, torch.float16, []),
     ],
 )
 def test_lane_gdn_reserve_follows_the_native_prefill(
-    monkeypatch, backend, original, reserved
+    monkeypatch, backend, original, state, reserved
 ):
     from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as gdn
 
@@ -752,6 +754,7 @@ def test_lane_gdn_reserve_follows_the_native_prefill(
     layer.head_k_dim = layer.head_v_dim = 128
     layer._sm70_native_prefill = True
     layer.gdn_prefill_backend = backend
+    layer.get_state_dtype = lambda: (torch.float16, state)
     layer.reserve_lane_native_prefill_workspace(8192)
     assert seen == reserved
 

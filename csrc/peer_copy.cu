@@ -86,8 +86,7 @@ struct Group {
   // The caller passes copy streams only where reading peers at the same time
   // can help: on CUDA, with more than one peer, and the feature enabled.
   bool concurrent(int64_t nbytes) const {
-    return !side_streams.empty() && concurrent_min_bytes >= 0 &&
-           nbytes >= concurrent_min_bytes;
+    return !side_streams.empty() && nbytes >= concurrent_min_bytes;
   }
   bool pairwise(int64_t nbytes) const {
     const int64_t w = world();
@@ -276,8 +275,9 @@ void sum_peers(const Group& g, torch::Tensor out,
   int64_t row = 0;
   for (int64_t rank = 0; rank < g.world(); ++rank) {
     if (rank == g.rank) continue;
-    copies.emplace_back(scratch.select(0, row), parts[rank]);
-    parts[rank] = scratch.select(0, row++);
+    torch::Tensor dst = scratch.select(0, row++);
+    copies.emplace_back(dst, parts[rank]);
+    parts[rank] = dst;
   }
   pull(g, copies);
   sum(out, parts);

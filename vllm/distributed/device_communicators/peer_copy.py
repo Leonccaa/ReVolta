@@ -384,7 +384,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             out.add_(part)
 
     def _concurrent(self, nbytes: int) -> bool:
-        return bool(self._side_streams) and 0 <= self.concurrent_min_bytes <= nbytes
+        return bool(self._side_streams) and nbytes >= self.concurrent_min_bytes
 
     def _pull(self, copies: list[tuple[torch.Tensor, torch.Tensor]]) -> None:
         """``dst.copy_(src)`` for every pair: the peers' data, read one after
@@ -418,10 +418,12 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         scratch = torch.empty(
             (len(peers), out.numel()), dtype=out.dtype, device=out.device
         )
-        self._pull([(scratch[row], parts[rank]) for row, rank in enumerate(peers)])
         parts = list(parts)
-        for row, rank in enumerate(peers):
-            parts[rank] = scratch[row]
+        copies = []
+        for dst, rank in zip(scratch, peers):
+            copies.append((dst, parts[rank]))
+            parts[rank] = dst
+        self._pull(copies)
         self._sum(out, parts)
 
     def _reduce(self, flat: torch.Tensor, out: torch.Tensor) -> None:

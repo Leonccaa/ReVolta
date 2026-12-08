@@ -1799,6 +1799,8 @@ class Scheduler(SchedulerInterface):
                     self._inflight_prefills.add(request)
                     continue
 
+                if self.lane is not None:
+                    self.lane.scheduled_on_main_path(request)
                 self.running.append(request)
                 if self.log_stats:
                     request.record_event(

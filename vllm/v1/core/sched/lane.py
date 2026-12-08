@@ -133,6 +133,8 @@ class PrefillLaneScheduler:
     ) -> None:
         # Set by the first failed job; the engine stops on it.
         self._stopping = False
+        # The last long prompt admit left to the main path, and why.
+        self._main_path_reason: tuple[str, str] | None = None
         self.config = vllm_config.prefill_lane_config
         assert self.config.min_prompt_tokens is not None
         self.min_prompt_tokens = self.config.min_prompt_tokens
@@ -240,13 +242,20 @@ class PrefillLaneScheduler:
         return end
 
     def _main_path(self, request: Request, reason: str) -> int | None:
-        """Count a long prompt that takes the main path, once per request
-        (admit runs again while it waits for KV blocks); admit's None."""
-        if getattr(request, "_lane_main_path", None) != reason:
-            request._lane_main_path = reason  # type: ignore[attr-defined]
-            counts = self.stats.main_path
-            counts[reason] = counts.get(reason, 0) + 1
+        """A long prompt the lane leaves to the main path: counted by
+        ``scheduled_on_main_path`` once the main path admits it; admit's
+        None."""
+        self._main_path_reason = (request.request_id, reason)
         return None
+
+    def scheduled_on_main_path(self, request: Request) -> None:
+        """The scheduler admitted ``request`` to the main path: count the
+        reason the lane gave for it, if it was a long prompt."""
+        noted = self._main_path_reason
+        self._main_path_reason = None
+        if noted is not None and noted[0] == request.request_id:
+            counts = self.stats.main_path
+            counts[noted[1]] = counts.get(noted[1], 0) + 1
 
     def _hot_blocks(self, request: Request, end: int) -> int | None:
         """Shared-region IDs to lend a job ending at ``end``: enough for all

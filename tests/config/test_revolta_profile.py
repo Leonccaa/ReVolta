@@ -685,6 +685,31 @@ def test_profile_kernel_fields_keep_values_assigned_after_resolution(filled):
     assert values[name] == {"value": assigned, "source": "explicit"}
 
 
+@pytest.mark.parametrize("profile_in_second", [False, True])
+def test_profile_kernel_fields_keep_values_over_three_resolutions(
+    profile_in_second,
+):
+    from vllm import revolta_profile
+    from vllm.config.kernel import KernelConfig
+
+    # One config resolved three times: no profile sets the field (False is
+    # filled in), the user sets True, then the user sets False again. The
+    # last False is the user's even though it equals the first filled value.
+    kernel = KernelConfig()
+    name = "sm70_sparse_target_sampling"
+    revolta_profile.resolve_unset_kernel_fields(kernel)
+    kernel.sm70_sparse_target_sampling = True
+    if profile_in_second:
+        revolta_profile.apply_kernel_defaults(kernel, {name: "device_top64"})
+    revolta_profile.resolve_unset_kernel_fields(kernel)
+    assert kernel.sm70_sparse_target_sampling is True
+    kernel.sm70_sparse_target_sampling = False
+    values = revolta_profile.apply_kernel_defaults(kernel, {name: "device_top64"})
+    revolta_profile.resolve_unset_kernel_fields(kernel)
+    assert kernel.sm70_sparse_target_sampling is False
+    assert values[name] == {"value": False, "source": "explicit"}
+
+
 @pytest.mark.parametrize("tp", [1, 2, 3, 8])
 def test_other_tp_does_not_mutate_environment(profile, tp):
     assert not apply_profile(profile, model(), tp, is_sm70=True)

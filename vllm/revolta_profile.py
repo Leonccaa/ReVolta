@@ -451,13 +451,23 @@ PROFILE_KERNEL_FIELDS = (
 
 
 def resolve_unset_kernel_fields(kernel: Any) -> None:
-    """Turn the profile kernel fields that no profile set to False."""
+    """Turn the profile kernel fields that no profile set to False.
+
+    A field whose value differs from what an earlier resolution filled in now
+    holds the user's value: drop that record, so a later assignment that
+    happens to equal the old filled value is still the user's."""
     applied = set(kernel._profile_applied)
     for name in PROFILE_KERNEL_FIELDS:
-        if getattr(kernel, name) is None:
+        value = getattr(kernel, name)
+        if value is None:
             setattr(kernel, name, False)
             applied.add(name)
             kernel._profile_values[name] = False
+        elif name in kernel._profile_values and not _profile_filled(
+            kernel, name, value
+        ):
+            del kernel._profile_values[name]
+            applied.discard(name)
     kernel._profile_applied = tuple(sorted(applied))
 
 

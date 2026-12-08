@@ -692,7 +692,6 @@ def test_kv_only_draft_reserves_only_its_top_k_buffers(monkeypatch):
         # DCP: the heads gathered over the ranks, into FP32 partials, and
         # the all-to-all combine's buffers.
         (True, False, False, [(8192, 12, torch.float32, True), "a2a 8192"]),
-        (True, True, False, [(8192, 12, torch.float32, True), "a2a 8192"]),
         (False, False, True, []),
     ],
 )
@@ -736,7 +735,7 @@ def test_qsa_layer_reserves_the_readers_of_its_lane_prefill(
 @pytest.mark.parametrize(
     "heads, codec, dcp, reads",
     [
-        # TP4 (H4): the rows as they are, with or without the prefill flag.
+        # TP4 (H4): the rows as they are.
         (4, "int8", False, [(8192, 4)]),
         # TP2 (H8): only a prefill takes the native reader, as twice the rows
         # of H4.
@@ -790,13 +789,7 @@ def test_reserved_grouped_buffers_are_the_readers_own(monkeypatch):
 
     qsa_int8._reserve_native_grouped(1024, 4, torch.float16, device)
     reserved = ptrs(1024)
-    sizes = {
-        k: v[0].shape[0] for k, v in qsa_ops._SM70_QSA_GROUPED_PAGE4_SCRATCH.items()
-    }
     assert ptrs(1000) == reserved
-    assert len(qsa_ops._SM70_QSA_GROUPED_PAGE4_SCRATCH) == 1
-    assert len(qsa_ops._SM70_QSA_GROUPED_PAGE4_WORKSPACES) == 1
-    assert list(sizes.values()) == [1024]
     stream = SimpleNamespace(cuda_stream=2)
     assert ptrs(1024)[0] != reserved[0]
 

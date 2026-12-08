@@ -669,15 +669,14 @@ def _grouped_route(heads):
 
 def reserve_sparse_attention(rows, heads, out_dtype, device, *, codec=INT8):
     """Create the current stream's buffers sparse_attention's native route
-    reads for a batch of up to ``rows`` query rows, with and without the
-    prefill flag (a prefill lane's warm-ups run without it)."""
-    reads = set()
-    for prefill in (False, True):
-        fold = _fold_h8(heads, rows, codec, prefill)
-        if _grouped_heads(heads, codec, fold) and _grouped_route(heads):
-            reads.add((2 * rows, 4) if fold else (rows, heads))
-    for read_rows, read_heads in sorted(reads):
-        _reserve_native_grouped(read_rows, read_heads, out_dtype, device)
+    reads for a prefill batch of up to ``rows`` query rows. Without the
+    prefill flag (a prefill lane's warm-ups) it reads a subset: the same,
+    except nothing for H8."""
+    fold = _fold_h8(heads, rows, codec, True)
+    if _grouped_heads(heads, codec, fold) and _grouped_route(heads):
+        _reserve_native_grouped(
+            2 * rows if fold else rows, 4 if fold else heads, out_dtype, device
+        )
 
 
 def sparse_attention(
@@ -784,10 +783,19 @@ def reserve_dcp_grouped(rows, heads, out_dtype, device):
     """Create the current stream's buffers dcp_grouped reads for a batch of
     up to ``rows`` query rows. Without the prefill flag (a prefill lane's
     warm-ups) H6/H12 take native_grouped, whatever the codec."""
+    grouped = _dcp_grouped_rows(rows, heads)
+    if grouped:
+        _reserve_native_grouped(grouped, heads, out_dtype, device)
+
+
+def _dcp_grouped_rows(rows, heads):
+    """The rows dcp_grouped reads through native_grouped when it does not
+    take the rows reader (0: none)."""
     from .qsa import _SM70_QSA_DCP_GROUPED_PAGE4_MIN_ROWS
 
-    if rows >= _SM70_QSA_DCP_GROUPED_PAGE4_MIN_ROWS and heads in (6, 12):
-        _reserve_native_grouped(rows // 8 * 8, heads, out_dtype, device)
+    if rows < _SM70_QSA_DCP_GROUPED_PAGE4_MIN_ROWS or heads not in (6, 12):
+        return 0
+    return rows // 8 * 8
 
 
 def dcp_grouped(
@@ -825,9 +833,9 @@ def dcp_grouped(
             lse,
         )
         return rows
-    if heads == 8:
+    rows = _dcp_grouped_rows(rows, heads)
+    if not rows:
         return 0
-    rows = rows // 8 * 8
     capacity = table.shape[1] * k.shape[1]
     positions = torch.full((rows,), capacity - 1, device=q.device, dtype=torch.int64)
     lengths = torch.full(

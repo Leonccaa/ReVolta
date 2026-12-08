@@ -601,7 +601,9 @@ class PrefillLane:
         # lane needs on top only appears once the KV cache exists: buffers
         # bound to it and a larger peak of a forward with attention. Measured
         # on V100 TP4/DCP2 Host KV (QFN NVFP4, 8192-token full-GPU chunks):
-        # 0.82 GiB peak here, 0.53 GiB more after the KV cache. A given
+        # 0.82 GiB peak here, 0.53 GiB more after the KV cache (of which the
+        # attention's workspaces, about 0.3 GiB, are now created before
+        # it, by reserve_buffers). A given
         # reserve is the estimate too, so the placeholder and the check in
         # finish_setup agree.
         estimate = max(512, -(-self.activation_peak >> 20) * 3 // 4)

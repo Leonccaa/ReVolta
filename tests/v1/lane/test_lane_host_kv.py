@@ -409,3 +409,65 @@ def test_lent_hot_ids_wait_for_pending_stores():
     assert job.host_hot_ids
     flushed = out.kv_connector_metadata.jobs_to_flush
     assert {100_000 + block_id for block_id in job.host_hot_ids} <= set(flushed)
+
+
+def _shared(pool):
+    # The scheduler-side view of host_hot_mode="shared".
+    pool.hot_mode = "shared"
+    assert pool.shared_hot
+
+
+def _admit_shared(s, tag):
+    """One long prompt into the lane in the shared mode (its lent IDs move to
+    the lane's partition: roles.lend, not claims)."""
+    from tests.v1.core.test_long_context_admission import make_requests
+
+    (request,) = make_requests(1, PROMPT, 4, tag=tag)
+    s.add_request(request)
+    out = _step(s)
+    (job,) = out.lane_jobs
+    assert set(job.host_hot_ids) <= set(out.host_kv.lend)
+    return request, job
+
+
+def test_shared_lane_jobs_stay_within_their_share():
+    from tests.v1.core.test_long_context_admission import make_requests
+
+    s, pool = _lane_scheduler(max_jobs=4)
+    _shared(pool)
+    first, job = _admit_shared(s, "first")
+    held = pool.num_lane_lent()
+    # A share the first job's IDs fill: the next job cannot borrow its own
+    # working set and takes the main path.
+    s.lane.config.host_hot_lane_share = held / (pool.num_donated() + held)
+    (second,) = make_requests(1, PROMPT, 4, tag="shared")
+    s.add_request(second)
+    out = _step(s)
+    assert not out.lane_jobs
+    assert pool.num_lane_lent() == held
+    assert second.request_id in out.num_scheduled_tokens
+
+
+def test_shared_lane_partition_too_small_keeps_the_main_path():
+    from tests.v1.core.test_long_context_admission import make_requests
+
+    s, pool = _lane_scheduler()
+    _shared(pool)
+    s.lane.config.host_hot_lane_share = 0.0
+    (request,) = make_requests(1, PROMPT, 4, tag="none")
+    s.add_request(request)
+    out = _step(s)
+    assert not out.lane_jobs
+    assert request.request_id in out.num_scheduled_tokens
+
+
+def test_shared_lane_share_one_is_bound_by_the_spare_ids_only():
+    s, pool = _lane_scheduler()
+    _shared(pool)
+    assert s.lane.config.host_hot_lane_share == 1.0
+    geo, k = s.lane.host_geometry, pool.slots_per_block
+    # Enough for one pass's working set, less than the whole history.
+    spare = -(-(geo.hot_row_groups + geo.hot_tail_groups) // k)
+    s.lane.host_spare = lambda request: spare
+    _, job = _admit_shared(s, "spare")
+    assert len(job.host_hot_ids) == spare

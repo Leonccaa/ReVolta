@@ -240,7 +240,17 @@ class PrefillLaneScheduler:
             end, geo.dcp_world_size, geo.dcp_interleave, geo.hot_group_tokens
         )
         num_blocks = min(self.host_spare(request), -(-groups // k))
-        if num_blocks * k < min(groups, geo.hot_row_groups + geo.hot_tail_groups):
+        working_set = min(groups, geo.hot_row_groups + geo.hot_tail_groups)
+        if pool.shared_hot:
+            # All lane jobs together hold at most their share of the region.
+            # Each job still needs one row's working set of its own: its
+            # borrowed slots are its partition (another job's go back to the
+            # main path when that job settles).
+            lent = pool.num_lane_lent()
+            share = self.config.host_hot_lane_share
+            cap = int(share * (pool.num_donated() + lent))
+            num_blocks = min(num_blocks, max(0, cap - lent))
+        if num_blocks * k < working_set:
             return None
         return num_blocks
 

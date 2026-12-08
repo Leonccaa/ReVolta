@@ -58,6 +58,17 @@ class PrefillLaneConfig:
     cache hit, for which a request takes the lane. None takes the model
     profile's value, else 4096."""
 
+    host_hot_lane_share: float = Field(default=1.0, ge=0, le=1)
+    """With Active Host KV in the shared hot-pool mode (``host_hot_mode``
+    "shared"), the most of the shared hot region (the IDs donated to the main
+    path and the ones lent to the lane) all running lane jobs hold together.
+    Each job borrows at least one row's working set as its own partition;
+    groups in another job's or the main path's slots are still read, by
+    copy. 1 (the default): no limit of its own; the hot region's floor
+    already keeps every admitted request's decode working set for the main
+    path. Lower it to leave the main path more cache. Without the shared
+    mode it has no effect."""
+
     sm_tiers: list[int] | None = None
     """SM counts of the restricted tiers, used while the main path runs
     requests; each is rounded to the device's partition granularity. With n

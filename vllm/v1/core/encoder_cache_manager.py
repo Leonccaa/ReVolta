@@ -214,6 +214,28 @@ class EncoderCacheManager:
         self.num_free_slots -= num_encoder_embeds
         self.num_freeable_slots -= num_encoder_embeds
 
+    def take_handover(self, request: Request, input_id: int) -> None:
+        """Register an encoder output the prefill lane computed for the main
+        path, which the main runner already holds. Freeable entries are
+        evicted for it first, as for an allocation (the main path may encode
+        nothing that would evict them); beyond that it exceeds the cache's
+        capacity until the main path has computed it (the lane's memory
+        profile counts it)."""
+        if self.check_and_update_cache(request, input_id):
+            return
+        mm_hash = request.mm_features[input_id].identifier
+        num_encoder_embeds = request.get_num_encoder_embeds(input_id)
+        while num_encoder_embeds > self.num_free_slots and self.freeable:
+            evicted, num_free_embeds = self.freeable.popitem(last=False)
+            del self.cached[evicted]
+            del self.num_embeds_by_hash[evicted]
+            self.freed.append(evicted)
+            self.num_free_slots += num_free_embeds
+        self.cached[mm_hash] = {request.request_id}
+        self.num_embeds_by_hash[mm_hash] = num_encoder_embeds
+        self.num_free_slots -= num_encoder_embeds
+        self.num_freeable_slots -= num_encoder_embeds
+
     def get_cached_input_ids(self, request: Request) -> set[int]:
         """Get all cached multimodal input IDs for a request.
 

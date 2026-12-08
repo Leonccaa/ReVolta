@@ -94,6 +94,14 @@ def lane_takes_multimodal(vllm_config) -> bool:
     )
 
 
+def lane_encodes_for_main(vllm_config) -> bool:
+    """Whether a running multimodal lane also encodes the inputs the main
+    path computes, so the main path keeps no encoder memory. Not with an EC
+    connector: an ec_both instance encodes on the main path when the encoder
+    instance lacks an output, and an EC consumer runs no encoder."""
+    return lane_takes_multimodal(vllm_config) and vllm_config.ec_transfer_config is None
+
+
 def prefill_lane_chunk_tokens(vllm_config) -> int:
     """Tokens in the largest prefill-lane chunk (the full tier's), or 0
     while the lane cannot run.

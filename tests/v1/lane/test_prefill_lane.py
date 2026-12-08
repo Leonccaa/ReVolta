@@ -2254,6 +2254,7 @@ def _mm_runner(encoded, budget=1000, mtp=False):
         _job_encoder_ends={},
         _job_ec_pending={},
         _job_ec_loads={},
+        _handover={},
         ec_steps=[],
     )
     for name in (
@@ -2261,6 +2262,8 @@ def _mm_runner(encoded, budget=1000, mtp=False):
         "hold_encoder_outputs",
         "load_encoder_outputs",
         "free_encoder_outputs",
+        "hand_over_encoder_outputs",
+        "take_handover",
     ):
         setattr(runner, name, getattr(PrefillLaneRunner, name).__get__(runner))
     runner._ec_load = runner.ec_steps.append
@@ -2308,7 +2311,16 @@ def test_lane_encodes_in_batches_of_the_main_step_budget():
     assert set(runner.encoder_cache.encoder_outputs) == {"a", "b"}
 
 
-def _mm_job(job_id, req, end, ec_loads=None):
+def test_lane_encodes_a_repeated_item_once():
+    encoded: list[list[int]] = []
+    runner = _mm_runner(encoded, budget=150)
+    req = _mm_req([("a", 0, 100), ("b", 100, 100), ("a", 200, 100), ("c", 300, 100)])
+
+    assert runner._encoder_inputs(req, 0, 400) == {"L": [3]}
+    assert encoded == [[0], [1]]
+
+
+def _mm_job(job_id, req, end, ec_loads=None, handover=()):
     from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
         ECCPUConnectorMetadata,
     )
@@ -2318,7 +2330,9 @@ def _mm_job(job_id, req, end, ec_loads=None):
         meta = ECCPUConnectorMetadata(
             loads={h: (tid, [tid], (1, 1)) for h, tid in ec_loads.items()}
         )
-    return LaneJob(job_id=job_id, new_req=req, end=end, ec_metadata=meta)
+    return LaneJob(
+        job_id=job_id, new_req=req, end=end, ec_metadata=meta, handover=handover
+    )
 
 
 def test_lane_frees_encoder_outputs_once_passed():
@@ -2335,6 +2349,58 @@ def test_lane_frees_encoder_outputs_once_passed():
     runner.free_encoder_outputs(0)
     assert not cache
     assert not runner._job_encoder_ends
+
+
+def test_lane_keeps_a_recurring_output_until_its_last_place():
+    runner = _mm_runner([])
+    cache = runner.encoder_cache.encoder_outputs
+    req = _mm_req([("x", 0, 100), ("y", 150, 50), ("x", 400, 100)])
+    runner.hold_encoder_outputs(_mm_job(0, req, 999))
+    cache.update(x=0, y=1)
+
+    runner.free_encoder_outputs(0, 300)
+    assert set(cache) == {"x"}
+    runner.free_encoder_outputs(0, 500)
+    assert not cache
+
+
+def test_lane_frees_an_output_jobs_share_once_every_job_passed_it():
+    runner = _mm_runner([])
+    cache = runner.encoder_cache.encoder_outputs
+    a = _mm_req([("x", 0, 100), ("y", 100, 100)], "A")
+    b = _mm_req([("y", 50, 100), ("z", 300, 100)], "B")
+    runner.hold_encoder_outputs(_mm_job(0, a, 999))
+    runner.hold_encoder_outputs(_mm_job(1, b, 999))
+    cache.update(x=0, y=1, z=2)
+
+    runner.free_encoder_outputs(0, 300)
+    assert set(cache) == {"y", "z"}  # B still holds y.
+    runner.free_encoder_outputs(1, 300)
+    assert set(cache) == {"z"}
+    runner.free_encoder_outputs(1)
+    assert not cache
+
+
+def test_lane_hands_over_the_outputs_the_main_path_computes():
+    """At its end the job encodes the handover inputs its cache lacks, a
+    budget at a time, and keeps all of them for the main thread, which takes
+    them with the report; the lane lets go of its own references."""
+    encoded: list[list[int]] = []
+    runner = _mm_runner(encoded, budget=150)
+    runner.encoder_cache.add_request("L", None)
+    req = _mm_req([("a", 900, 200), ("b", 1100, 100), ("c", 1200, 100)])
+    runner.encoder_cache.mm_features["L"] = req.mm_features
+    job = _mm_job(5, req, 1000, handover=(0, 1, 2))
+    runner.hold_encoder_outputs(job)
+    runner.encoder_cache.encoder_outputs["a"] = "a-out"  # From its last chunk.
+
+    runner.hand_over_encoder_outputs(job)
+    runner.free_encoder_outputs(5)
+
+    assert encoded == [[1], [2]]
+    assert not runner.encoder_cache.encoder_outputs
+    assert runner.take_handover({5}) == {"a": "a-out", "b": 1, "c": 2}
+    assert runner.take_handover({5}) == {}
 
 
 def test_lane_holds_only_what_the_job_reaches():

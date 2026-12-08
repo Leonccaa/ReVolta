@@ -2099,6 +2099,7 @@ class VllmConfig:
             apply_revolta_allocator_default,
             apply_revolta_int8_qsa_profile,
             apply_revolta_kernel_profile,
+            apply_revolta_mtp_kernel_profile,
             apply_revolta_nvlink_kernel_profile,
             apply_revolta_skinny_moe_profile,
             has_nvfp4_weights,
@@ -2505,6 +2506,13 @@ class VllmConfig:
                 )
         if nvlink_profile:
             config_values.update(apply_revolta_nvlink_kernel_profile(self))
+        spec_config = self.speculative_config
+        if (
+            speculative_profile
+            and spec_config is not None
+            and spec_config.method == "mtp"
+        ):
+            config_values.update(apply_revolta_mtp_kernel_profile(self))
         if hc_sp_profile:
             config_values["enable_hc_sp"] = {
                 "value": self.parallel_config.enable_hc_sp,

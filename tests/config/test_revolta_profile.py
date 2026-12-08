@@ -2064,10 +2064,9 @@ def test_engineargs_nvlink_profile(
     assert kernel.sm70_hc_ll_async is enabled
     assert kernel.sm70_qsa_paged_fp16_h6 is enabled
     assert kernel.sm70_qsa_paged_fp16_h12 is (case != "explicit")
+    # Compact MTP sampling is a profile default on every interconnect.
     assert kernel.sm70_sparse_target_sampling == (
-        "device_top64"
-        if case in ("nvlink", "deferred")
-        else case in ("explicit", "assigned")
+        True if case in ("explicit", "assigned") else "device_top64"
     )
     assert envs.VLLM_SM70_NVLINK_HC is enabled
     audit = next(
@@ -2097,6 +2096,10 @@ def test_engineargs_nvlink_profile(
             "enable_hc_sp": {"value": True, "source": "profile"},
             "sm70_qsa_paged_int8_h12": {"value": False, "source": "upstream_default"},
             "sm70_skinny_moe": {"value": True, "source": "upstream_default"},
+            "sm70_sparse_target_sampling": {
+                "value": "device_top64",
+                "source": "profile",
+            },
         }
 
 

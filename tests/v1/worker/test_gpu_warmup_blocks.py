@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """MRV2 warmup must match the scheduler's KV block reservation."""
 
+import os
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
@@ -16,8 +17,8 @@ from vllm.config.speculative import SpeculativeConfig
 from vllm.config.vllm import VllmConfig
 from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryShape
 from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
-from vllm.triton_utils import triton
-from vllm.utils.math_utils import cdiv
+from vllm.triton_utils import HAS_TRITON
+from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm.v1.kv_cache_interface import (
     CircularBufferSpec,
     FullAttentionSpec,
@@ -524,6 +525,20 @@ def test_mtp_int8_host_kv_warmup_adds_divisible_prefill(
     from vllm.models.qwen4_exp.nvidia.host_kv.staged_write import prefill_slots
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
+    # The store runs real Triton kernels: on CPU only under the interpreter,
+    # otherwise on an SM70 device, which has the native INT8 encode kernel.
+    # vLLM turns Triton off on a host without a GPU driver unless
+    # CUDA_VISIBLE_DEVICES is set (even to empty).
+    if not HAS_TRITON:
+        pytest.skip("Host KV history kernels need Triton, which vLLM disabled here")
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        device = torch.device("cpu")
+        # Interpreted kernels finish before they return; nothing to wait for.
+        monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+    elif torch.cuda.is_available() and torch.cuda.get_device_capability() == (7, 0):
+        device = torch.device("cuda")
+    else:
+        pytest.skip("Host KV history kernels need SM70 or TRITON_INTERPRET=1")
     runner, executions = _host_kv_runner(slots_per_block=0)
     runner.num_speculative_steps = 5
     runner.vllm_config.speculative_config = SimpleNamespace(method="mtp")
@@ -534,7 +549,7 @@ def test_mtp_int8_host_kv_warmup_adds_divisible_prefill(
         hot_slots=1024,
         layout_cache_dtype="int8",
     )
-    store = HostHistoryStore(shape, ["qsa.0"], device="cpu")
+    store = HostHistoryStore(shape, ["qsa.0"], device=device)
     runner.host_history = store
     runner._host_write_group = 0
     tables = {0: list(range(1, 17))}
@@ -554,7 +569,6 @@ def test_mtp_int8_host_kv_warmup_adds_divisible_prefill(
             return launch
 
     monkeypatch.setattr(history_kernels, "write_slots_vector", VectorKernel())
-    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
 
     def execute(output: Any) -> None:
         executions.append(output)
@@ -570,9 +584,11 @@ def test_mtp_int8_host_kv_warmup_adds_divisible_prefill(
             slots = torch.tensor(
                 prefill_slots(tables, [0], [80], [0], [True], 80, 8, 2, 0, 1),
                 dtype=torch.int64,
+                device=device,
             )
-            key = torch.ones((80, 1, 256), dtype=torch.float16)
-            store.layers[0].write(key, key, slots, "int8", torch.ones(1), torch.ones(1))
+            key = torch.ones((80, 1, 256), dtype=torch.float16, device=device)
+            scale = torch.ones(1, device=device)
+            store.layers[0].write(key, key, slots, "int8", scale, scale)
 
     try:
         warmup_kernels(runner, execute, lambda _: None)
@@ -740,7 +756,7 @@ def test_dflash_warmup_profiles_reach_largest_tile_buckets() -> None:
         (_DFLASH_CAPPED_TILE_PROMPT, 1),
     ]
     spans = [prompt + runner.speculator.num_query_per_req for prompt, _ in profiles]
-    assert [triton.next_power_of_2(span) for span in spans] == [
+    assert [next_power_of_2(span) for span in spans] == [
         PREPARE_DFLASH_INPUTS_TILE_CAP // 2,
         PREPARE_DFLASH_INPUTS_TILE_CAP,
     ]

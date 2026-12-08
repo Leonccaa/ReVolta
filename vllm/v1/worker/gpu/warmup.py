@@ -10,8 +10,7 @@ import torch
 from vllm import PoolingParams, SamplingParams, envs
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
-from vllm.triton_utils import triton
-from vllm.utils.math_utils import cdiv
+from vllm.utils.math_utils import cdiv, next_power_of_2
 from vllm.v1.core.kv_cache_utils import MambaStateGather
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -127,8 +126,7 @@ def _dflash_warmup_profiles(
     cap = PREPARE_DFLASH_INPUTS_TILE_CAP
     query_tokens = speculator.num_query_per_req
     covered_tiles = {
-        min(cap, triton.next_power_of_2(length + query_tokens))
-        for length in profiled_lengths
+        min(cap, next_power_of_2(length + query_tokens)) for length in profiled_lengths
     }
     profiles = []
     for tile in (cap // 2, cap):

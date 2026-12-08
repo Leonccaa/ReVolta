@@ -28,6 +28,7 @@ from .test_sm70_pcie_switch_custom_all_reduce import PCIE_SWITCH_TOPOLOGY, _Fake
 
 @pytest.fixture
 def topology(monkeypatch):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     monkeypatch.delenv("VLLM_SM70_INTERCONNECT", raising=False)
     monkeypatch.delenv("VLLM_SM70_PCIE_SWITCH_CUSTOM_AR", raising=False)
     monkeypatch.delenv("VLLM_SM70_PCIE_SWITCH_CAR_MAX_BYTES", raising=False)
@@ -49,6 +50,11 @@ def topology(monkeypatch):
     )
     nvml = _FakeNvml(PCIE_SWITCH_TOPOLOGY)
     monkeypatch.setattr(cuda_platform, "pynvml", nvml)
+    monkeypatch.setattr(
+        car.current_platform,
+        "device_id_to_physical_device_id",
+        cuda_platform.NvmlCudaPlatform.device_id_to_physical_device_id,
+    )
     monkeypatch.setattr(
         car.current_platform,
         "get_all_gpu_pci_bus_ids",
@@ -131,7 +137,12 @@ def test_frontend_numeric_subset_needs_pci_bus_order(topology, monkeypatch):
     topology.nvml.nvlink = True
     assert frontend_interconnect_mode(device_ids=(0, 1, 2, 3)) == "pex_p2p"
     get_p2p.assert_not_called()
-    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "GPU-a,GPU-b,GPU-c,GPU-d")
+    uuids = ("GPU-a", "GPU-b", "GPU-c", "GPU-d")
+    monkeypatch.setattr(
+        topology.nvml, "nvmlDeviceGetHandleByUUID", uuids.index, raising=False
+    )
+    monkeypatch.setattr(topology.nvml, "nvmlDeviceGetIndex", int, raising=False)
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", ",".join(uuids))
     assert frontend_interconnect_mode(device_ids=(0, 1, 2, 3)) == "nvlink"
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     monkeypatch.setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
@@ -174,7 +185,7 @@ def test_hc_ll_peer_atomics_rejection_is_shared(monkeypatch):
 def test_pex_auto_validates_all_edges_despite_skip_flag(topology):
     decision = resolve()
     assert decision.mode == "pex_p2p" and decision.fully_connected
-    assert decision.max_bytes == 204800 and decision.graph_only
+    assert decision.max_bytes == 327680 and decision.graph_only
     assert topology.driver.call_args_list == [((0, 1),), ((0, 2),), ((0, 3),)]
     topology.fresh.assert_called_once_with([0, 1, 2, 3])
     assert decision.nvml == "NVLink=False; PIX/PXB=True"
@@ -570,7 +581,12 @@ def test_constructor_uses_confirmed_policy_before_native_init(
         for i, tensor in enumerate(output):
             tensor.fill_(i)
 
+    def gather_objects(output, value, group):
+        # Rank zero contributes the fresh probe. All ranks disable TP4 push.
+        output[:] = [value] * len(output)
+
     monkeypatch.setattr(car.dist, "all_gather", gather_ids)
+    monkeypatch.setattr(car.dist, "all_gather_object", gather_objects)
     allocate = Mock(return_value=[0] * 4)
     native = Mock(return_value=0)
     monkeypatch.setattr(car.CustomAllreduce, "create_shared_buffer", allocate)
@@ -603,7 +619,7 @@ def test_constructor_uses_confirmed_policy_before_native_init(
         assert native.call_args.args[-1] == comm.interconnect_mode
         assert allocate.call_count == 2
         if pex:
-            assert comm.sm70_pcie_switch_max_bytes == 204800
+            assert comm.sm70_pcie_switch_max_bytes == 327680
             assert comm.sm70_pcie_switch_graph_only
     else:
         allocate.assert_not_called()

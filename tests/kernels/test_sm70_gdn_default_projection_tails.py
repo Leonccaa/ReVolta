@@ -6,6 +6,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.config.kernel import Sm70GdnTuningConfig
+
 
 @pytest.fixture(autouse=True)
 def _r2_opt_in(monkeypatch):
@@ -38,6 +40,7 @@ def test_default_forward_tail_route(monkeypatch, m):
         key_dim=2048,
         value_dim=6144,
         tp_size=4,
+        sm70_gdn_tuning=Sm70GdnTuningConfig(),
         num_v_heads=48,
         head_v_dim=128,
         _output_projection=lambda core, z, out, count: outputs.append(z),

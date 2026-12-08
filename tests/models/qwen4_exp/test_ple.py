@@ -18,6 +18,7 @@ import vllm.models.qwen4_exp.common.ple as ple_common
 import vllm.models.qwen4_exp.nvidia.ple_layer as ple_module
 from tests.utils import set_lazy_env
 from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.model_executor.kernels.ple.ngram import Sm70PLENgramCapability
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.model_loader.utils import device_loading_context
 from vllm.models.qwen4_exp.common.ple import (
@@ -1466,6 +1467,7 @@ def test_ngram_cpu_small_ids_match_torch_with_eos_and_padding(
 ) -> None:
     module = Qwen4ExpNGramEmbedding.__new__(Qwen4ExpNGramEmbedding)
     nn.Module.__init__(module)
+    module._sm70_ple_ngram = Sm70PLENgramCapability()
     module.ngram_size = 3
     module.heads_per_ngram = 8
     module.ngram_heads = 16

@@ -313,6 +313,56 @@ class Sm70AwqConfig:
 
 
 @config
+class Sm70GroupedMoeConfig:
+    """Row bands and chunk budgets for the grouped AWQ MoE routes."""
+
+    qfn_grouped_min_rows: int = Field(default=9, ge=2, le=48)
+    """First row count for the QFN grouped TurboMind dispatch."""
+    qfn_grouped_max_rows: int | None = Field(default=None, ge=2)
+    """Last row count for QFN grouped TurboMind dispatch. None uses the
+    legacy VLLM_SM70_AWQ_QWEN38_MOE_GROUPED_DECODE_MAX_TOKENS (default 20)."""
+    qfn_dflash_max_chunks: int = Field(default=2, ge=1)
+    """Maximum grouped QPN calls per QFN DFlash verification batch.
+    At 64 rows (eight requests with seven draft tokens), two 32-row grouped
+    calls took about 23 ms per step versus 66 ms on the TurboMind route."""
+    hy4_max_chunks: int = Field(default=2, ge=1)
+    """Maximum grouped calls per Hy4 batch, each at most 32 rows."""
+
+
+_PositiveSize = Annotated[int, Field(ge=1)]
+_DFlashTailWidth = Annotated[int, Field(ge=1, le=7)]
+
+
+@config
+class Sm70HeadConfig:
+    """Row tuning for the MTP target head."""
+
+    mtp_bounded_max_rows: int = Field(default=12, ge=1)
+    """Largest batch for bounded MTP head search before dense scoring.
+    On V100 the bounded search beats the dense head up to 12 rows; at 24
+    rows it is already slower even when every row certifies."""
+
+
+@config
+class Sm70GraphSizesConfig:
+    """Automatic CUDA graph buckets; explicit compilation sizes still win."""
+
+    decode_request_sizes: tuple[_PositiveSize, ...] = (1, 2, 4, 8, 16, 32)
+    """Non-speculative decode request buckets (automatic graphs stop at B32)."""
+    speculative_request_sizes: tuple[_PositiveSize, ...] = (1, 2, 3, 4, 6, 8, 12, 16)
+    """Verifier request buckets before multiplication by query length.
+    The existing maximum request count is also captured."""
+    speculative_aux_token_sizes: tuple[_PositiveSize, ...] = (1, 2, 4, 8, 9, 18)
+    """Auxiliary token buckets for the shared speculative graph table."""
+    mixed_prefill_token_sizes: tuple[_PositiveSize, ...] = (64, 96, 128, 160, 192, 256)
+    """Extra token buckets for mixed prefill with piecewise CUDA graphs."""
+    dfly2_draft_request_sizes: tuple[_PositiveSize, ...] = (1, 2, 4, 8, 16, 32)
+    """DFly2 draft buckets, clipped to and always including scheduler capacity."""
+    dflash2_tail_query_sizes: tuple[_DFlashTailWidth, ...] = (7, 6, 5, 4, 3, 2, 1)
+    """Single-request target tail widths for the SM70 DFlash2 q8 path."""
+
+
+@config
 class Sm70Fp8Config:
     """Per-engine serialized block-FP8 variants; native tuning stays unchanged.
 
@@ -788,6 +838,15 @@ class KernelConfig:
     sm70_awq: Sm70AwqConfig = Field(default_factory=Sm70AwqConfig)
     """SM70 dense AWQ policy, resolved per engine."""
 
+    sm70_grouped_moe: Sm70GroupedMoeConfig = Field(default_factory=Sm70GroupedMoeConfig)
+    """Grouped AWQ MoE tuning."""
+
+    sm70_head: Sm70HeadConfig = Field(default_factory=Sm70HeadConfig)
+    """MTP target head tuning."""
+
+    sm70_graph_sizes: Sm70GraphSizesConfig = Field(default_factory=Sm70GraphSizesConfig)
+    """SM70 and DFly2 automatic graph tables."""
+
     sm70_fp8: Sm70Fp8Config = Field(default_factory=Sm70Fp8Config)
     """SM70 serialized block-FP8 variant policy, resolved per engine."""
 
@@ -873,8 +932,8 @@ class KernelConfig:
     """Largest number of requests for which the SM70 Flash-V100 compile graph
     captures the split MTP verifier and draft CUDA graphs when no capture sizes
     are given; larger batches run without these graphs. The captured counts are
-    1, 2, 3, 4, 6, 8, 12 and 16 up to this value, and the value itself, at most
-    max_num_seqs. Unset means 16."""
+    taken from sm70_graph_sizes.speculative_request_sizes up to this value,
+    plus the value itself, at most max_num_seqs. Unset means 16."""
 
     sm70_qsa_fused_topk: bool = False
     """Use native fused scoring and exact Top-512 for replicated SM70 QSA
@@ -1162,6 +1221,15 @@ class KernelConfig:
             or self.sm70_gdn_tuning == Sm70GdnTuningConfig()
         ):
             ignored_factors.add("sm70_gdn_tuning")
+        # At their defaults the sizing groups keep the hash of earlier builds,
+        # so existing compile caches stay valid; other values are hashed.
+        for name, default in (
+            ("sm70_grouped_moe", Sm70GroupedMoeConfig()),
+            ("sm70_head", Sm70HeadConfig()),
+            ("sm70_graph_sizes", Sm70GraphSizesConfig()),
+        ):
+            if getattr(self, name) == default:
+                ignored_factors.add(name)
         if not self.sm70_qsa_paged_int8_h12:
             ignored_factors.add("sm70_qsa_paged_int8_h12")
         if not self.sm70_qsa_paged_fp16_h6:

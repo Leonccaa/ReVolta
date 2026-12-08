@@ -122,7 +122,10 @@ class DFly2Speculator(DraftModelSpeculator):
             "counts": torch.zeros(layers, n, dtype=torch.int32, device=dev),
             "drafts": torch.zeros(n, s - 1, dtype=torch.long, device=dev),
         }
-        self.graph_sizes = sorted({min(b, n) for b in (1, 2, 4, 8, 16, 32)} | {n})
+        buckets = (
+            self.vllm_config.kernel_config.sm70_graph_sizes.dfly2_draft_request_sizes
+        )
+        self.graph_sizes = sorted({min(b, n) for b in buckets} | {n})
         self.graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.graph_pool = None
 

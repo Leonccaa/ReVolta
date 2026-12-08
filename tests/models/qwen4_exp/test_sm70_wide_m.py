@@ -114,21 +114,29 @@ def test_ple_bounds(wide, on):
     ],
 )
 def test_mtp_capture_sizes(wide, max_num_seqs, default, widened):
+    from vllm.config.kernel import Sm70GraphSizesConfig
     from vllm.config.vllm import (
         _sm70_mtp_cudagraph_capture_sizes,
         _sm70_speculative_cudagraph_capture_sizes,
     )
 
-    assert _sm70_mtp_cudagraph_capture_sizes(max_num_seqs, 5) == default
+    tables = Sm70GraphSizesConfig()
+    assert (
+        _sm70_mtp_cudagraph_capture_sizes(max_num_seqs, 5, graph_sizes=tables)
+        == default
+    )
     aux = {1, 2, 4, 8, 9, 18}
-    assert _sm70_speculative_cudagraph_capture_sizes(max_num_seqs, 5) == sorted(
-        aux | set(default)
-    )
+    assert _sm70_speculative_cudagraph_capture_sizes(
+        max_num_seqs, 5, graph_sizes=tables
+    ) == sorted(aux | set(default))
     wide("VLLM_SM70_QWEN38_WIDE_M_CAPTURE")
-    assert _sm70_mtp_cudagraph_capture_sizes(max_num_seqs, 5) == widened
-    assert _sm70_speculative_cudagraph_capture_sizes(max_num_seqs, 5) == sorted(
-        aux | set(widened)
+    assert (
+        _sm70_mtp_cudagraph_capture_sizes(max_num_seqs, 5, graph_sizes=tables)
+        == widened
     )
+    assert _sm70_speculative_cudagraph_capture_sizes(
+        max_num_seqs, 5, graph_sizes=tables
+    ) == sorted(aux | set(widened))
 
 
 @pytest.mark.skipif(

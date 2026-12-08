@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from vllm.config.compilation import CUDAGraphMode
+from vllm.config.kernel import KernelConfig, Sm70GraphSizesConfig
 from vllm.config.speculative import SpeculativeConfig, _dfly2_block_size
 from vllm.v1.worker.gpu.spec_decode.dfly2 import DFly2Speculator, anchor_rows
 
@@ -24,35 +25,44 @@ def test_anchor_rows_pick_last_accepted_row():
 
 
 @pytest.mark.parametrize(
-    ("deltas", "cudagraph_mode"),
+    ("deltas", "cudagraph_mode", "buckets"),
     [
-        (None, CUDAGraphMode.NONE),
-        ([0, 0, 0], CUDAGraphMode.NONE),
-        ([-2, 0, -8], CUDAGraphMode.NONE),
-        (None, CUDAGraphMode.FULL_DECODE_ONLY),
+        (None, CUDAGraphMode.NONE, None),
+        ([0, 0, 0], CUDAGraphMode.NONE, None),
+        ([-2, 0, -8], CUDAGraphMode.NONE, None),
+        (None, CUDAGraphMode.FULL_DECODE_ONLY, None),
+        (None, CUDAGraphMode.FULL_DECODE_ONLY, ()),
     ],
 )
 def test_dfly2_propose_keeps_logical_context_and_honors_graph_mode(
-    deltas, cudagraph_mode
+    deltas, cudagraph_mode, buckets
 ):
     spec = object.__new__(DFly2Speculator)
     spec.device = torch.device("cpu")
     spec.block_size = 4
     spec.offsets = torch.arange(4)
-    spec.graph_sizes = [2]
-    spec.graphs = {}
+    spec.max_num_reqs = 2
+    spec.paired = [None]
+    spec.dtype = torch.float32
+    spec.draft_model_config = SimpleNamespace(
+        hf_text_config=SimpleNamespace(hidden_size=1)
+    )
+    kernel = KernelConfig()
+    if buckets is not None:
+        kernel.sm70_graph_sizes = Sm70GraphSizesConfig(
+            dfly2_draft_request_sizes=buckets
+        )
+    spec.vllm_config = SimpleNamespace(kernel_config=kernel)
+    spec._init_inputs(1)
+    assert spec.graph_sizes == ([1, 2] if buckets is None else [2])
     # Emulate CUDA capture eligibility while keeping all tensors on CPU.
     spec.use_graphs = True
     spec.draft_tokens = torch.full((2, 3), -1, dtype=torch.long)
-    spec.inputs = {
-        "anchors": torch.empty(2, dtype=torch.long),
-        "rope_positions": torch.empty(2, 4, dtype=torch.long),
-        "prev_hidden": torch.empty(2, 1),
-        "slots": torch.empty(1, 2, 1, dtype=torch.int32),
-        "counts": torch.empty(1, 2, dtype=torch.int32),
-        "drafts": torch.full_like(spec.draft_tokens, -1),
-    }
-    spec._draft = lambda n: spec.inputs["drafts"][:n].zero_()
+
+    def draft(n):
+        spec.inputs["drafts"][:n] = spec.inputs["anchors"][:n, None] + torch.arange(3)
+
+    spec._draft = Mock(side_effect=draft)
     graph = SimpleNamespace(replay=Mock(side_effect=lambda: spec._draft(2)))
     spec._capture = Mock(return_value=graph)
     spec.capture_buf = SimpleNamespace(
@@ -94,7 +104,8 @@ def test_dfly2_propose_keeps_logical_context_and_honors_graph_mode(
     else:
         spec._capture.assert_called_once_with(2)
         graph.replay.assert_called_once_with()
-    assert drafts.tolist() == [[0, 0, 0], [0, 0, 0]]
+    spec._draft.assert_called_once_with(2)
+    assert drafts.tolist() == [[333, 334, 335], [111, 112, 113]]
     old_positions = (batch.positions[[2, 5]].long() + 1)[:, None] + spec.offsets[None]
     expected = (
         old_positions

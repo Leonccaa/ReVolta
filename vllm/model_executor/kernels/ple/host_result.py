@@ -69,6 +69,22 @@ def wait_host_resets(flags: list[torch.Tensor], timeout_s: float = 30) -> None:
         time.sleep(0)
 
 
+def wait_host_results(flags: list[torch.Tensor], timeout_s: float) -> None:
+    """Wait on the CPU until the producer has published every result.
+
+    For a consumer that must not wait on its stream. It sleeps between reads:
+    the caller shares its process (and the GIL) with other work."""
+    functions = _atomics()
+    if functions is None:
+        raise RuntimeError("System 32-bit acquire/release atomics are unavailable")
+    pointers = [f.data_ptr() for f in flags]
+    deadline = time.monotonic() + timeout_s
+    while any(functions[1](p, 2) != 1 for p in pointers):  # __ATOMIC_ACQUIRE.
+        if time.monotonic() >= deadline:
+            raise TimeoutError("The PLE worker did not publish its result in time")
+        time.sleep(0.0002)
+
+
 def host_result_capability(device: torch.device) -> str | None:
     """Return a rejection reason; no model, TP count or exact-size predicate."""
     if device.type != "cuda" or device.index is None:

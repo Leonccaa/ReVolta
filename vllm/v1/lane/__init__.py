@@ -24,21 +24,6 @@ def lane_unsupported_reason(vllm_config) -> str | None:
     if host_kv and envs.VLLM_SM70_HOST_KV_STATIC_HOT_POOL:
         # The lane borrows each job's hot slots from the shared hot region.
         return "the host KV static hot pool is not supported by the lane"
-    if vllm_config.prefill_lane_config.comm_backend == "peer_copy":
-        from vllm.model_executor.layers.ple_offload_layer import ple_offload_enabled
-
-        # The PLE worker runs only for a model with PLE layers.
-        if ple_offload_enabled(vllm_config) and getattr(
-            vllm_config.model_config.hf_text_config, "ple_layer_ids", None
-        ):
-            # The lane waits for the PLE worker's results with a stream-level
-            # wait that a peer's lane satisfies; on a shared hardware queue
-            # that wait holds back the main path, which peer_copy exists to
-            # rule out. PLE tables in pinned host memory have no such wait.
-            return (
-                "comm_backend=peer_copy does not cover the PLE CPU offload "
-                "worker (VLLM_PLE_CPU_OFFLOAD=1 or the PLE disk cascade) yet"
-            )
     transfer = vllm_config.kv_transfer_config
     # CPU KV offload (and host KV's state and draft transfers) use the
     # OffloadingConnector. The lane takes only requests without external

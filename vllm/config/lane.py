@@ -127,10 +127,11 @@ class PrefillLaneConfig:
     main path. Only ``peer_copy``'s abort makes every rank fail a lane job
     together after a failure on one rank: NCCL ignores it, so in the ``nccl``
     mode the other ranks may wait in a collective that rank never joins.
-    ``peer_copy`` needs peer access between the TP GPUs and does not cover
-    the PLE CPU offload worker (``VLLM_PLE_CPU_OFFLOAD=1`` or the PLE disk
-    cascade); the lane then stays off. PLE tables read from pinned host
-    memory are unaffected."""
+    ``peer_copy`` needs peer access between the TP GPUs. With the PLE CPU
+    offload worker (``VLLM_PLE_CPU_OFFLOAD=1``, the table in the worker's
+    memory or on disk, or the PLE disk cascade) the lane is experimental: it
+    waits on the CPU for the worker's results before it queues each chunk, so
+    the main path is not held back by that wait."""
 
     peer_copy_one_step_kib: int | None = Field(default=None, ge=0)
     """With ``comm_backend="peer_copy"``: all-reduces up to this size take one

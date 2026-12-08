@@ -1471,27 +1471,6 @@ def test_comm_timer_reads_backend_counters():
     assert timer.take().endswith("(native: 30 rounds, 1.50 s own queue, 0.25 s peers)")
 
 
-def test_peer_copy_lane_off_with_ple_cpu_offload(monkeypatch):
-    # Decided from the configuration, so the scheduler and the PLE lane
-    # channel see it too; pinned-host PLE tables and NCCL are unaffected.
-    from vllm.model_executor.layers import ple_offload_layer
-    from vllm.v1.lane import lane_unsupported_reason
-
-    _, vllm_config = _fake_main(object())
-    monkeypatch.setattr(ple_offload_layer, "ple_offload_enabled", lambda c: True)
-    vllm_config.prefill_lane_config.comm_backend = "peer_copy"
-    # A model without PLE layers has no PLE worker to conflict with.
-    vllm_config.model_config.hf_text_config = SimpleNamespace()
-    assert lane_unsupported_reason(vllm_config) is None
-    vllm_config.model_config.hf_text_config = SimpleNamespace(ple_layer_ids=[3])
-    assert "PLE CPU offload" in lane_unsupported_reason(vllm_config)
-    vllm_config.prefill_lane_config.comm_backend = "nccl"
-    assert lane_unsupported_reason(vllm_config) is None
-    monkeypatch.setattr(ple_offload_layer, "ple_offload_enabled", lambda c: False)
-    vllm_config.prefill_lane_config.comm_backend = "peer_copy"
-    assert lane_unsupported_reason(vllm_config) is None
-
-
 def test_peer_copy_lane_off_without_peer_access(monkeypatch):
     released: list[int] = []
     _stub_partitions(monkeypatch, released)

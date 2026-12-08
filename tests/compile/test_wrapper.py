@@ -117,6 +117,48 @@ def test_torch_compile_wrapper(use_bytecode_hook, monkeypatch):
         raise AssertionError("expected an exception to be raised")
 
 
+class _Twice(TorchCompileWithNoGuardsWrapper):
+    def forward(self, x):  # type: ignore[override]
+        return x
+
+
+def _compiled_forward(self, x):
+    return x + 1
+
+
+def _dispatching(mod):
+    """A wrapper as after compilation, without compiling anything."""
+    mod._original_code = type(mod).forward.__code__
+    mod._compiled_bytecode = _compiled_forward.__code__
+    return mod
+
+
+def test_overlapping_dispatch_keeps_the_compiled_code_until_the_last_exit():
+    # The main runner and a prefill lane run the same module at once: the
+    # first call out must not restore the original code under the second,
+    # and neither may save the compiled code as the original.
+    mod = _dispatching(object.__new__(_Twice))
+    original = mod.original_code_object()
+    first = mod._dispatch_to_compiled_code()
+    second = mod._dispatch_to_compiled_code()
+    first.__enter__()
+    second.__enter__()
+    first.__exit__(None, None, None)
+    assert mod.forward(1) == 2
+    second.__exit__(None, None, None)
+    assert mod.forward(1) == 1
+    assert mod.original_code_object() is original
+    assert type(mod).forward.__code__ is original
+
+
+def test_dispatch_restores_the_original_code_after_an_error():
+    mod = _dispatching(object.__new__(_Twice))
+    with pytest.raises(ValueError), mod._dispatch_to_compiled_code():
+        assert mod.forward(1) == 2
+        raise ValueError
+    assert mod.forward(1) == 1
+
+
 if __name__ == "__main__":
     # Run with both parameter values
 

@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """MRV2 warmup must match the scheduler's KV block reservation."""
 
+import os
 from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
@@ -15,7 +16,7 @@ from vllm.config.speculative import SpeculativeConfig
 from vllm.config.vllm import VllmConfig
 from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryShape
 from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
-from vllm.triton_utils import triton
+from vllm.triton_utils import HAS_TRITON, triton
 from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_cache_interface import (
     CircularBufferSpec,
@@ -40,6 +41,13 @@ from vllm.v1.worker.gpu.warmup import (
 BLOCK_SIZE = 16
 MAX_MODEL_LEN = 1024
 NUM_SPEC_TOKENS = 7
+
+# MRV2 warmup uses Triton helpers and Model Runner V2 requires Triton. vLLM
+# turns Triton off on a host without a GPU driver unless CUDA_VISIBLE_DEVICES
+# is set (even to empty).
+pytestmark = pytest.mark.skipif(
+    not HAS_TRITON, reason="MRV2 warmup needs Triton, which vLLM disabled here"
+)
 
 
 def test_kernel_prefill_warmup_profiles_are_capability_advertised() -> None:
@@ -523,6 +531,14 @@ def test_mtp_int8_host_kv_warmup_adds_divisible_prefill(
     from vllm.models.qwen4_exp.nvidia.host_kv.staged_write import prefill_slots
     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
+    # The store runs real Triton kernels: on CPU only under the interpreter,
+    # otherwise on the visible CUDA device.
+    if os.environ.get("TRITON_INTERPRET") == "1":
+        device = torch.device("cpu")
+    elif torch.cuda.is_available():
+        device = torch.device("cuda")
+    else:
+        pytest.skip("Host KV history kernels need CUDA or TRITON_INTERPRET=1")
     runner, executions = _host_kv_runner(slots_per_block=0)
     runner.num_speculative_steps = 5
     runner.vllm_config.speculative_config = SimpleNamespace(method="mtp")
@@ -533,7 +549,7 @@ def test_mtp_int8_host_kv_warmup_adds_divisible_prefill(
         hot_slots=1024,
         layout_cache_dtype="int8",
     )
-    store = HostHistoryStore(shape, ["qsa.0"], device="cpu")
+    store = HostHistoryStore(shape, ["qsa.0"], device=device)
     runner.host_history = store
     runner._host_write_group = 0
     tables = {0: list(range(1, 17))}
@@ -569,9 +585,11 @@ def test_mtp_int8_host_kv_warmup_adds_divisible_prefill(
             slots = torch.tensor(
                 prefill_slots(tables, [0], [80], [0], [True], 80, 8, 2, 0, 1),
                 dtype=torch.int64,
+                device=device,
             )
-            key = torch.ones((80, 1, 256), dtype=torch.float16)
-            store.layers[0].write(key, key, slots, "int8", torch.ones(1), torch.ones(1))
+            key = torch.ones((80, 1, 256), dtype=torch.float16, device=device)
+            scale = torch.ones(1, device=device)
+            store.layers[0].write(key, key, slots, "int8", scale, scale)
 
     try:
         warmup_kernels(runner, execute, lambda _: None)

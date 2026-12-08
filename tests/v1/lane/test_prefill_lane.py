@@ -357,8 +357,11 @@ def _tier_lane(monkeypatch, loads, end=20000):
     current: list[int] = []
     forwards = []
 
+    concurrent_at_forward: list[bool] = []
+
     def run_chunk(new_req, lo, hi):
         forwards.append((lo, hi, current[-1]))
+        concurrent_at_forward.append(concurrent[-1])
         lane.main_load = loads[min(len(forwards), len(loads) - 1)]
 
     lane.runner = SimpleNamespace(
@@ -385,8 +388,10 @@ def _tier_lane(monkeypatch, loads, end=20000):
     # One step per forward: the runtime takes turns between jobs.
     steps = sum(1 for _ in lane._run_job(job))
     assert steps == len(forwards) - 1
-    # Peers are read concurrently on the full tier only.
-    assert concurrent == [sms == 80 for _, _, sms in forwards]
+    # Peers are read concurrently on the full tier only, switched before
+    # each forward.
+    assert concurrent_at_forward == [sms == 80 for _, _, sms in forwards]
+    assert len(concurrent) == len(forwards)
     return forwards
 
 
@@ -1255,23 +1260,41 @@ def _stub_peer_copy_queries(
 
 
 @pytest.mark.parametrize(
-    "ca_comm,nvlink,expected",
+    "ca_comm,nvlink,expected,concurrent",
     [
         # Custom all-reduce on: its interconnect mode decides.
-        (SimpleNamespace(disabled=False, interconnect_mode="pex_p2p"), None, 1024),
-        (SimpleNamespace(disabled=False, interconnect_mode="tp2_pex_p2p"), None, 1024),
-        (SimpleNamespace(disabled=False, interconnect_mode="nvlink"), None, None),
+        (
+            SimpleNamespace(disabled=False, interconnect_mode="pex_p2p"),
+            None,
+            1024,
+            None,
+        ),
+        (
+            SimpleNamespace(disabled=False, interconnect_mode="tp2_pex_p2p"),
+            None,
+            1024,
+            None,
+        ),
+        (SimpleNamespace(disabled=False, interconnect_mode="nvlink"), None, None, 2048),
         # Off (by policy, or a group without P2P: disabled, mode no_p2p), or
         # absent: the platform's NVLink check from the IPC probe decides. On
         # PCIe the lane's SP reduce-scatters still exchange in pairs.
-        (SimpleNamespace(disabled=True, interconnect_mode="no_p2p"), False, 1024),
-        (SimpleNamespace(disabled=True, interconnect_mode="no_p2p"), True, None),
-        (None, False, 1024),
-        (None, True, None),
+        (SimpleNamespace(disabled=True, interconnect_mode="no_p2p"), False, 1024, None),
+        (SimpleNamespace(disabled=True, interconnect_mode="no_p2p"), True, None, 2048),
+        (None, False, 1024, None),
+        (None, True, None, 2048),
+        # TP8 hierarchical custom all-reduce over PCIe: _peer_access probes,
+        # and concurrent reads follow its answer, not the mode.
+        (
+            SimpleNamespace(disabled=False, interconnect_mode="tp8_hierarchical"),
+            False,
+            None,
+            None,
+        ),
     ],
 )
 def test_pairwise_default_follows_the_interconnect(
-    monkeypatch, ca_comm, nvlink, expected
+    monkeypatch, ca_comm, nvlink, expected, concurrent
 ):
     from vllm.distributed import parallel_state
     from vllm.v1.lane import prefill
@@ -1279,10 +1302,8 @@ def test_pairwise_default_follows_the_interconnect(
     tp = SimpleNamespace(device_communicator=SimpleNamespace(ca_comm=ca_comm))
     monkeypatch.setattr(parallel_state, "get_tp_group", lambda: tp)
     assert prefill._default_pairwise_min_kib(nvlink) == expected
-    # Concurrent peer reads are for a link per pair: where pairs are off.
-    assert prefill._default_concurrent_min_kib(nvlink) == (
-        2048 if expected is None else None
-    )
+    # Concurrent peer reads are for NVLink between every pair.
+    assert prefill._default_concurrent_min_kib(nvlink) == concurrent
 
 
 def _peer_access_world(monkeypatch, ca_comm, probe, rank, peer_answers, nvlink=False):

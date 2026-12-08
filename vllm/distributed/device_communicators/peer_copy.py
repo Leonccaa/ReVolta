@@ -820,8 +820,8 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
 
                 for stream in self._copy_streams:
                     runtime.cudaStreamDestroy(stream.cuda_stream)
-                self._copy_streams = []
-                self.set_concurrent(False)
+                self._copy_streams = self._side_streams = []
+                self._side_stream_handles = []
             # CUDA IPC: every importer unmaps before the exporter frees.
             for rank, pointer in enumerate(self._device_pointers):
                 if rank != self.rank:

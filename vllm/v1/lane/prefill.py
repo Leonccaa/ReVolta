@@ -170,10 +170,15 @@ def _default_pairwise_min_kib(nvlink: bool | None) -> int | None:
 
 def _default_concurrent_min_kib(nvlink: bool | None) -> int | None:
     """prefill_lane_config.peer_copy_concurrent_min_kib when unset: 2048 where
-    every pair of GPUs has its own link, which is where exchanges in pairs are
-    off by default; else off. On four NVLink V100s an idle 64K-token prompt
-    reached its first token 0.37 s sooner with it."""
-    return 2048 if _default_pairwise_min_kib(nvlink) is None else None
+    every pair of TP GPUs has NVLink (``nvlink`` from _peer_access, else the
+    main path's custom all-reduce mode), else off. On four NVLink V100s an
+    idle 64K-token prompt reached its first token 0.37 s sooner with it."""
+    if nvlink is None:
+        from vllm.distributed.parallel_state import get_tp_group
+
+        ca_comm = getattr(get_tp_group().device_communicator, "ca_comm", None)
+        nvlink = ca_comm is not None and ca_comm.interconnect_mode == "nvlink"
+    return 2048 if nvlink else None
 
 
 class _CommTimer:
@@ -951,8 +956,6 @@ class PrefillLane:
         assert chunks is not None, "the scheduler admits only plannable jobs"
         used = [[0, 0.0] for _ in self.tiers]
         i = 0
-        from vllm.distributed.parallel_state import set_tp_lane_concurrent
-
         try:
             while i < len(chunks):
                 # Tier 0 is the full tier, then the restricted tiers from the
@@ -983,9 +986,11 @@ class PrefillLane:
                         tier,
                         self.main_load,
                     )
-                    # Reading the peers at once is quicker with the main path
-                    # idle; with it busy it gained nothing and its first
-                    # tokens came later.
+                    # Full tier only: see peer_copy_concurrent_min_kib.
+                    from vllm.distributed.parallel_state import (
+                        set_tp_lane_concurrent,
+                    )
+
                     set_tp_lane_concurrent(tier == 0)
                     try:
                         if self._comm_timer is not None:

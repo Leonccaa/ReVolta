@@ -90,6 +90,26 @@ def _not_capturing() -> None:
         )
 
 
+def _own_streams(device: torch.device, count: int) -> list[torch.cuda.Stream]:
+    """``count`` new non-blocking streams on ``device`` that nothing else uses.
+
+    Streams from PyTorch's pool are handed out round-robin to the whole
+    process, so a pull on one could queue behind unrelated work of the
+    process, which this module must never wait for."""
+    from cuda.bindings import runtime
+
+    streams: list[torch.cuda.Stream] = []
+    with torch.accelerator.device_index(device.index):
+        for _ in range(count):
+            err, handle = runtime.cudaStreamCreateWithFlags(
+                runtime.cudaStreamNonBlocking
+            )
+            if err != runtime.cudaError_t.cudaSuccess:
+                raise RuntimeError(f"cudaStreamCreateWithFlags failed: {err}")
+            streams.append(torch.cuda.ExternalStream(int(handle), device=device))
+    return streams
+
+
 class _CudaBytes:
     """Lets ``torch.as_tensor`` wrap raw CUDA memory without copying it."""
 
@@ -125,6 +145,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         timeout_s: float = 60.0,
         one_step_bytes: int = 64 << 10,
         pairwise_min_bytes: int | None = None,
+        concurrent_min_bytes: int | None = None,
     ) -> None:
         super().__init__(cpu_group, device, device_group, unique_name)
         world = self.world_size
@@ -141,6 +162,20 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         self.pairwise_min_bytes = (
             -1 if pairwise_min_bytes is None else pairwise_min_bytes
         )
+        # From this many bytes per peer on, the peers are read at the same
+        # time, one copy stream each: over links that join every pair of
+        # devices that takes several links at once. Negative: never.
+        self.concurrent_min_bytes = (
+            -1 if concurrent_min_bytes is None else concurrent_min_bytes
+        )
+        # world - 2 copy streams for reading the peers at the same time; the
+        # native path gets their handles. They only ever carry copies.
+        self._side_streams = (
+            _own_streams(self.device, world - 2)
+            if self.device.type == "cuda" and self.concurrent_min_bytes >= 0
+            else []
+        )
+        self._side_stream_handles = [s.cuda_stream for s in self._side_streams]
         self._round = 0
         self._pending: list[torch.cuda.Event] = []
         self._device_pointers: list[int] = []
@@ -348,13 +383,54 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         for part in parts[2:]:
             out.add_(part)
 
+    def _concurrent(self, nbytes: int) -> bool:
+        return bool(self._side_streams) and 0 <= self.concurrent_min_bytes <= nbytes
+
+    def _pull(self, copies: list[tuple[torch.Tensor, torch.Tensor]]) -> None:
+        """``dst.copy_(src)`` for every pair: the peers' data, read one after
+        another on the current stream, or at the same time: the first copy on
+        the current stream, each other one on a copy stream of its own. Either
+        way, work queued next on the current stream comes after all of them.
+        The copy streams only wait for the current stream, never for a peer."""
+        first = copies[0][1]
+        if not self._concurrent(first.numel() * first.element_size()):
+            for dst, src in copies:
+                dst.copy_(src)
+            return
+        current = torch.cuda.current_stream(self.device)
+        start = current.record_event()
+        for (dst, src), stream in zip(copies[1:], self._side_streams):
+            stream.wait_event(start)
+            with torch.cuda.stream(stream):
+                dst.copy_(src)
+        copies[0][0].copy_(copies[0][1])
+        for stream in self._side_streams:
+            current.wait_stream(stream)
+
+    def _sum_peers(self, out: torch.Tensor, parts: list[torch.Tensor]) -> None:
+        """``_sum(out, parts)``, where the parts of the other ranks are peer
+        memory. Read concurrently, they are first copied here: reading three
+        peers at once from a kernel is slower than the copy engines."""
+        if not self._concurrent(out.numel() * out.element_size()):
+            self._sum(out, parts)
+            return
+        peers = [rank for rank in range(self.world_size) if rank != self.rank]
+        scratch = torch.empty(
+            (len(peers), out.numel()), dtype=out.dtype, device=out.device
+        )
+        self._pull([(scratch[row], parts[rank]) for row, rank in enumerate(peers)])
+        parts = list(parts)
+        for row, rank in enumerate(peers):
+            parts[rank] = scratch[row]
+        self._sum(out, parts)
+
     def _reduce(self, flat: torch.Tensor, out: torch.Tensor) -> None:
         world = self.world_size
         n = flat.numel()
         itemsize = flat.element_size()
 
         def reduce_range(lo: int, hi: int, offset: int) -> None:
-            self._sum(
+            self._sum_peers(
                 out[lo:hi],
                 [
                     flat[lo:hi]
@@ -376,12 +452,18 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         lo, hi = bounds[self.rank], bounds[self.rank + 1]
         reduce_range(lo, hi, self._exchange(flat))
         offset = self._exchange(out[lo:hi])
-        for rank in range(world):
-            if rank != self.rank:
-                share = slice(bounds[rank], bounds[rank + 1])
-                out[share].copy_(
-                    self._slot(rank, offset, share.stop - share.start, out.dtype)
+        self._pull(
+            [
+                (
+                    out[bounds[rank] : bounds[rank + 1]],
+                    self._slot(
+                        rank, offset, bounds[rank + 1] - bounds[rank], out.dtype
+                    ),
                 )
+                for rank in range(world)
+                if rank != self.rank
+            ]
+        )
 
     def _pairwise(self, nbytes: int) -> bool:
         world = self.world_size
@@ -495,7 +577,9 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 torch.ops._C.peer_copy_all_reduce,
                 self.one_step_bytes,
                 self.pairwise_min_bytes,
+                self.concurrent_min_bytes,
                 self._staging,
+                self._side_stream_handles,
                 input_,
             )
         out = torch.empty_like(input_, memory_format=torch.contiguous_format)
@@ -511,7 +595,9 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 torch.ops._C.peer_copy_all_reduce_out,
                 self.one_step_bytes,
                 self.pairwise_min_bytes,
+                self.concurrent_min_bytes,
                 self._staging,
+                self._side_stream_handles,
                 input_,
                 out,
             )
@@ -528,12 +614,17 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         else:
             for lo, hi in self._pieces(flat.numel(), flat.element_size()):
                 offset = self._exchange(flat[lo:hi])
-                for rank in range(world):
-                    out[rank, lo:hi].copy_(
-                        flat[lo:hi]
-                        if rank == self.rank
-                        else self._slot(rank, offset, hi - lo, flat.dtype)
-                    )
+                out[self.rank, lo:hi].copy_(flat[lo:hi])
+                self._pull(
+                    [
+                        (
+                            out[rank, lo:hi],
+                            self._slot(rank, offset, hi - lo, flat.dtype),
+                        )
+                        for rank in range(world)
+                        if rank != self.rank
+                    ]
+                )
         self._mark(out)
 
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
@@ -544,7 +635,9 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             return self._call_native(
                 torch.ops._C.peer_copy_all_gather,
                 self.pairwise_min_bytes,
+                self.concurrent_min_bytes,
                 self._staging,
+                self._side_stream_handles,
                 input_,
                 dim,
             )
@@ -567,7 +660,9 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             self._call_native(
                 torch.ops._C.peer_copy_all_gather_out,
                 self.pairwise_min_bytes,
+                self.concurrent_min_bytes,
                 self._staging,
+                self._side_stream_handles,
                 input_,
                 out,
             )
@@ -616,13 +711,24 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             )
         if self.native:
             self._call_native(
-                torch.ops._C.peer_copy_all_to_all, self._staging, output, input_
+                torch.ops._C.peer_copy_all_to_all,
+                self.concurrent_min_bytes,
+                self._staging,
+                self._side_stream_handles,
+                output,
+                input_,
             )
             return
         received = output.view(world, -1)
         for lo, hi, rows in self._exchange_parts(input_.view(world, -1)):
-            for rank, row in enumerate(rows):
-                received[rank, lo:hi].copy_(row)
+            received[self.rank, lo:hi].copy_(rows[self.rank])
+            self._pull(
+                [
+                    (received[rank, lo:hi], row)
+                    for rank, row in enumerate(rows)
+                    if rank != self.rank
+                ]
+            )
         self._mark(output)
 
     def _reduce_scatter_rows(self, parts: torch.Tensor, out: torch.Tensor) -> None:
@@ -633,7 +739,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             self._reduce_scatter_pairwise(parts, out)
         else:
             for lo, hi, rows in self._exchange_parts(parts):
-                self._sum(out[lo:hi], rows)
+                self._sum_peers(out[lo:hi], rows)
         self._mark(out)
 
     def _check_scatter(self, input_: torch.Tensor, dim: int) -> None:
@@ -652,7 +758,9 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             return self._call_native(
                 torch.ops._C.peer_copy_reduce_scatter,
                 self.pairwise_min_bytes,
+                self.concurrent_min_bytes,
                 self._staging,
+                self._side_stream_handles,
                 input_,
                 dim,
             )
@@ -676,7 +784,9 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             self._call_native(
                 torch.ops._C.peer_copy_reduce_scatter_out,
                 self.pairwise_min_bytes,
+                self.concurrent_min_bytes,
                 self._staging,
+                self._side_stream_handles,
                 input_,
                 out,
             )
@@ -695,6 +805,13 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             if self.native:
                 torch.ops._C.peer_copy_close(self._header, self.rank)
             self._staging = []
+            if self._side_streams:
+                from cuda.bindings import runtime
+
+                for stream in self._side_streams:
+                    runtime.cudaStreamDestroy(stream.cuda_stream)
+                self._side_streams = []
+                self._side_stream_handles = []
             # CUDA IPC: every importer unmaps before the exporter frees.
             for rank, pointer in enumerate(self._device_pointers):
                 if rank != self.rank:

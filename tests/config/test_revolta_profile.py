@@ -665,6 +665,26 @@ def test_unset_profile_kernel_fields_resolve_to_false():
     assert values["sm70_hc_single_copy"]["source"] == "explicit"
 
 
+@pytest.mark.parametrize("filled", [False, True])
+def test_profile_kernel_fields_keep_values_assigned_after_resolution(filled):
+    from vllm import revolta_profile
+    from vllm.config.kernel import KernelConfig
+
+    # A resolved config reused for another engine: the first resolution filled
+    # the field, then the user changed it before the second one.
+    kernel = KernelConfig()
+    name = "sm70_sparse_target_sampling"
+    if filled:
+        revolta_profile.apply_kernel_defaults(kernel, {name: "device_top64"})
+    else:
+        revolta_profile.resolve_unset_kernel_fields(kernel)
+    assigned = not filled
+    setattr(kernel, name, assigned)
+    values = revolta_profile.apply_kernel_defaults(kernel, {name: "device_top64"})
+    assert getattr(kernel, name) is assigned
+    assert values[name] == {"value": assigned, "source": "explicit"}
+
+
 @pytest.mark.parametrize("tp", [1, 2, 3, 8])
 def test_other_tp_does_not_mutate_environment(profile, tp):
     assert not apply_profile(profile, model(), tp, is_sm70=True)

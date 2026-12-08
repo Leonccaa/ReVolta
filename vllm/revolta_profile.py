@@ -408,6 +408,13 @@ def apply_revolta_skinny_moe_profile(
     return {"value": True, "source": "upstream_default"}
 
 
+def _profile_filled(kernel: Any, name: str, value: Any) -> bool:
+    if name not in kernel._profile_values:
+        return False
+    filled = kernel._profile_values[name]
+    return type(filled) is type(value) and filled == value
+
+
 def apply_kernel_defaults(
     kernel: Any, defaults: dict[str, Any]
 ) -> dict[str, dict[str, Any]]:
@@ -415,12 +422,13 @@ def apply_kernel_defaults(
     applied = set(kernel._profile_applied)
     for name, default in defaults.items():
         value = getattr(kernel, name)
-        # None means not set. A value an earlier resolution of this config put
-        # there is not the user's either.
-        explicit = value is not None and name not in applied
+        # None means not set. A value an earlier resolution of this config
+        # filled in, and nobody changed since, is not the user's either.
+        explicit = value is not None and not _profile_filled(kernel, name, value)
         if not explicit:
             setattr(kernel, name, default)
             applied.add(name)
+            kernel._profile_values[name] = default
         values[name] = {
             "value": value if explicit else default,
             "source": (
@@ -449,6 +457,7 @@ def resolve_unset_kernel_fields(kernel: Any) -> None:
         if getattr(kernel, name) is None:
             setattr(kernel, name, False)
             applied.add(name)
+            kernel._profile_values[name] = False
     kernel._profile_applied = tuple(sorted(applied))
 
 

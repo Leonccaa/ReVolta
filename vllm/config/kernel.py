@@ -981,6 +981,11 @@ class KernelConfig:
 
     _profile_applied: tuple[str, ...] = Field(default=(), init=False, repr=False)
     """Fields a profile filled in, so a later resolution keeps their source."""
+    _profile_values: dict[str, Any] = Field(
+        default_factory=dict, init=False, repr=False
+    )
+    """Values apply_kernel_defaults filled in. A field still holding its filled
+    value is the profile's; a later assignment makes it the user's."""
 
     ple_result_transport: Literal["auto", "cuda", "mapped"] = "auto"
     """Select CPU PLE result transport by local operator/resource capability."""
@@ -1018,6 +1023,7 @@ class KernelConfig:
         """
         ignored_factors = {
             "_profile_applied",
+            "_profile_values",
             "topology_all_reduce",  # Include enabled math policy below, not cache path.
             "enable_flashinfer_autotune",
             # These caps select the collective at CUDA graph capture time.

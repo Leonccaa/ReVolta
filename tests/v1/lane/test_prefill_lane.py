@@ -1499,7 +1499,12 @@ def test_peer_copy_lane_off_without_peer_access(monkeypatch):
     _stub_peer_copy_queries(monkeypatch, reachable=False)
     vllm_config.prefill_lane_config.comm_backend = "peer_copy"
     assert PrefillLane.create(main, vllm_config) is None
-    assert "needs GPU peer access" in warnings[-1]
+    assert warnings[-1] == (
+        "Prefill lane disabled: the GPUs have no peer-to-peer access between them "
+        f"(GPU {main.device.index} cannot map the other tensor-parallel GPUs' "
+        "memory through CUDA "
+        "IPC, which the lane's collectives need); the server runs without the lane"
+    )
     assert released == []
 
 

@@ -543,11 +543,13 @@ class PrefillLaneRunner(GPUModelRunner):
                 self._hc_sp_enabled = True
         return peak
 
-    def capture(self, num_tokens: int) -> None:
-        """Capture the full tier's graphs for chunks of ``num_tokens``."""
+    def run_graphs(self, num_tokens: int) -> int:
+        """A dummy chunk of ``num_tokens`` through the full tier's graphs:
+        the first one captures them, later ones replay them. Returns its
+        transient peak (outside the graphs)."""
         self.full_tier_mode = CUDAGraphMode.PIECEWISE
         try:
-            self._warmup_chunk(num_tokens, False)
+            return self._warmup_chunk(num_tokens, False)
         finally:
             self.full_tier_mode = None
 
@@ -1057,7 +1059,7 @@ class PrefillLane:
                 start = time.perf_counter()
                 wrappers = _use_own_graph_pool(runner.graph_compilation)
                 for size in sorted(runner.graph_sizes, reverse=True):
-                    runner.capture(size)
+                    runner.run_graphs(size)
                 logger.info(
                     "Prefill lane: captured %d chunk sizes in %d graph pieces "
                     "each in %.1f s.",
@@ -1065,6 +1067,10 @@ class PrefillLane:
                     wrappers,
                     time.perf_counter() - start,
                 )
+                # The first replays: the eager pieces between the graphs
+                # count towards the peak too.
+                for size in sorted(runner.graph_sizes):
+                    peak = max(peak, runner.run_graphs(size))
             # Graph pools and the driver's graph instances count too.
             return _device_used(device) - before, peak
 

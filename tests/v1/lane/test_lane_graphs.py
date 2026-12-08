@@ -235,10 +235,14 @@ def test_jobs_run_graphs_on_the_full_tier_only(monkeypatch):
     assert seen == [(7504, PW), (2144, None), (7504, PW), (1072, PW)]
 
 
-def test_startup_warms_up_then_captures_into_its_own_pool(monkeypatch):
+@pytest.mark.parametrize("replay_peak_mib, ready", [(1000, True), (1100, False)])
+def test_startup_warms_up_then_captures_into_its_own_pool(
+    monkeypatch, replay_peak_mib, ready
+):
     # Eager warm-ups of every size to capture (prefill semantics, the SP
     # view), the restricted tier's, then freeze, then the captures, largest
-    # first, into the lane's pool; kept counts what the device lost.
+    # first, into the lane's pool, then a first replay of each; kept counts
+    # what the device lost, the peak includes the first replays'.
     monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda d: (1 << 40, 0))
     monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda d: 0)
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
@@ -294,13 +298,22 @@ def test_startup_warms_up_then_captures_into_its_own_pool(monkeypatch):
         return 900 * MiB
 
     runner._warmup_chunk = sp_warmup
-    runner.capture = lambda n: events.append(("capture", n))
+    graph_runs: set[int] = set()
+
+    def run_graphs(num_tokens):
+        replay = num_tokens in graph_runs
+        graph_runs.add(num_tokens)
+        events.append(("replay" if replay else "capture", num_tokens))
+        return replay_peak_mib * MiB if replay and num_tokens == 2144 else 0
+
+    runner.run_graphs = run_graphs
     lane.runner = runner
     lane.runtime = SimpleNamespace(call=lambda fn: fn(), serve=lambda: None)
     shut = []
     lane.shutdown = lambda: shut.append(True)
-    # 300 MiB kept + 100 MiB above the profiled peak: 400 <= 512.
-    assert lane.finish_setup() and not shut
+    # 300 MiB kept + (replay peak - 800 MiB profiled peak) against 512 MiB.
+    assert lane.finish_setup() is ready
+    assert shut == ([] if ready else [True])
     restricted = [("eager", n, None) for n in [8192, *(1072 * k for k in range(1, 8))]]
     assert events == [
         ("eager", 8192, NONE),
@@ -314,6 +327,9 @@ def test_startup_warms_up_then_captures_into_its_own_pool(monkeypatch):
         ("capture", 3216),
         ("capture", 2144),
         ("capture", 1072),
+        ("replay", 1072),
+        ("replay", 2144),
+        ("replay", 3216),
     ]
     assert runner.full_tier_mode is None
 

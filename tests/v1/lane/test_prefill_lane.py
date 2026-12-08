@@ -436,6 +436,7 @@ def test_lane_off_without_warmup_when_memory_is_short(monkeypatch, reserve, esti
     lane.estimated_need_mib = estimate
     lane.activation_peak = 0
     lane.main_headroom = 0
+    lane.prebuilt_bytes = 0
     lane._post_kv_placeholder = torch.empty(1)
     calls = []
     lane.runtime = SimpleNamespace(call=lambda fn: calls.append(fn))
@@ -477,6 +478,7 @@ def test_lane_reserve_covers_only_what_profiling_did_not(
     lane.estimated_need_mib = 512
     lane.activation_peak = 800 * MiB
     lane.main_headroom = 0
+    lane.prebuilt_bytes = 0
     lane.hang_timeout_s = 0
     lane.comm_timing = False
     lane._post_kv_placeholder = torch.empty(1)
@@ -484,6 +486,40 @@ def test_lane_reserve_covers_only_what_profiling_did_not(
     lane.runtime = SimpleNamespace(
         call=lambda fn: (kept * MiB, peak * MiB), serve=lambda: None
     )
+    shut = []
+    lane.shutdown = lambda: shut.append(True)
+    assert lane.finish_setup() is ready
+    assert shut == ([] if ready else [True])
+
+
+@pytest.mark.parametrize("prebuilt_mib, ready", [(0, False), (200, True)])
+def test_fixed_kv_check_leaves_out_what_was_built_before_the_kv_cache(
+    monkeypatch, prebuilt_mib, ready
+):
+    # With a fixed KV cache size, the workspaces reserve_buffers created
+    # before the KV cache are no longer free after it; the check asks only
+    # for the rest of the estimate. 300 MiB free + 200 MiB cached.
+    from vllm.v1.lane import prefill
+
+    MiB = 1 << 20
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda d: (300 * MiB, 0))
+    monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda d: 600 * MiB)
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 400 * MiB)
+    monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
+    lane = object.__new__(PrefillLane)
+    lane.tiers = []
+    lane.tiers_ran_before_kv = False
+    lane._comm_timer = None
+    lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
+    lane.post_kv_reserve = lane.estimated_need_mib = 600
+    lane.prebuilt_bytes = prebuilt_mib * MiB
+    lane.activation_peak = 0
+    lane.main_headroom = 0
+    lane.hang_timeout_s = 0
+    lane.comm_timing = False
+    lane._post_kv_placeholder = torch.empty(1)
+    lane.scope = SimpleNamespace(reserved_bytes=lambda: 0)
+    lane.runtime = SimpleNamespace(call=lambda fn: (0, 0), serve=lambda: None)
     shut = []
     lane.shutdown = lambda: shut.append(True)
     assert lane.finish_setup() is ready
@@ -517,6 +553,7 @@ def test_restricted_tiers_warm_up_every_planned_chunk_size(monkeypatch, full_sms
     lane.estimated_need_mib = 512
     lane.activation_peak = 0
     lane.main_headroom = 0
+    lane.prebuilt_bytes = 0
     lane.hang_timeout_s = 0
     lane.comm_timing = False
     lane.chunk_limit = lane.full_chunk_limit = 8192
@@ -580,8 +617,14 @@ def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
 
     monkeypatch.setattr(torch.cuda, "stream", stream)
     monkeypatch.setattr(torch, "empty", lambda *a, **k: None)
+    allocated = [0]
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: allocated[0])
     warmups: list[tuple[int, bool]] = []
     reserves: list[tuple[object, int]] = []
+
+    def reserve_buffers(n):
+        reserves.append((entered[-1] if entered else "full", n))
+        allocated[0] += 200 * MiB
 
     def warmup(num_tokens: int, profile: bool) -> int:
         warmups.append((num_tokens, profile))
@@ -589,9 +632,7 @@ def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
 
     runner = SimpleNamespace(
         # The full tier's stream is the lane thread's own (no stream entered).
-        reserve_buffers=lambda n: reserves.append(
-            (entered[-1] if entered else "full", n)
-        ),
+        reserve_buffers=reserve_buffers,
         warmup=warmup,
         state_block_size=1072,
     )
@@ -615,6 +656,8 @@ def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
     lane = PrefillLane(main, tiers, (4096, 8192))
 
     assert lane.tiers_ran_before_kv is ran
+    # The full tier's, created before a fixed-size KV cache.
+    assert lane.prebuilt_bytes == (200 * MiB if fixed_kv else 0)
     if ran:
         assert warmups == [(8192, True), (4096, True), (4096, True)]
         # The lane buffers (the attention's are per stream) on every tier's
@@ -901,6 +944,7 @@ def test_lane_precheck_counts_peak_and_main_headroom(
     lane.estimated_need_mib = 512
     lane.activation_peak = 800 * MiB
     lane.main_headroom = headroom_mib * MiB
+    lane.prebuilt_bytes = 0
     lane.hang_timeout_s = 0
     lane.comm_timing = False
     lane._post_kv_placeholder = torch.empty(1)

@@ -575,7 +575,21 @@ class PrefillLane:
         self.hang_timeout_s = main.vllm_config.prefill_lane_config.hang_timeout_s or 0.0
         self.comm_timing = main.vllm_config.prefill_lane_config.comm_timing
         self.runner: PrefillLaneRunner = self.runtime.call(PrefillLaneRunner, main)
+        fixed_kv = bool(main.vllm_config.cache_config.kv_cache_memory_bytes)
+
+        def unscoped() -> int:
+            if not fixed_kv:
+                return 0
+            allocated = torch.accelerator.memory_allocated(main.device)
+            return allocated - self.scope.reserved_bytes()
+
+        before = unscoped()
         self.runtime.call(self.runner.reserve_buffers, self.full_chunk_limit)
+        # With a fixed KV cache size, what reserve_buffers created beyond the
+        # lane's scoped buffers (the attention's per-stream workspaces) is
+        # already allocated when finish_setup checks the free memory, though
+        # the estimate below counts it: that check asks only for the rest.
+        self.prebuilt_bytes = unscoped() - before
         # The largest chunk, on the full tier's stream.
         self.activation_peak: int = self.runtime.call(
             self.runner.warmup, self.full_chunk_limit, True
@@ -587,10 +601,7 @@ class PrefillLane:
         # counted by profiling, and the reserve only covers what needs the KV
         # cache. Its stream then stays until the process exits, as the full
         # tier's does. A fixed KV cache size would not leave room for it.
-        self.tiers_ran_before_kv = (
-            reserve is not None
-            and not main.vllm_config.cache_config.kv_cache_memory_bytes
-        )
+        self.tiers_ran_before_kv = reserve is not None and not fixed_kv
         if self.tiers_ran_before_kv:
             self.activation_peak = max(
                 self.activation_peak,
@@ -784,8 +795,9 @@ class PrefillLane:
 
         Returns False, on every rank alike, when host KV has no lane view
         (static hot pool), when less than the lane's activation peak plus the
-        larger of ``post_kv_reserve_mib`` and the lane's estimate is free
-        after the KV cache and ``main_headroom`` (checked before the warm-up,
+        larger of ``post_kv_reserve_mib`` and the lane's estimate (less
+        ``prebuilt_bytes``) is free after the KV cache and ``main_headroom``
+        (checked before the warm-up,
         so no rank runs out of memory inside a collective), or when the lane
         needed more than ``post_kv_reserve_mib`` beyond its profiled
         activation peak; the lane is then shut down.
@@ -813,7 +825,11 @@ class PrefillLane:
         # The warm-up needs the profiled activation peak plus what comes on
         # top of it; a smaller explicit reserve does not make that less.
         peak_mib = -(-self.activation_peak >> 20)
-        required_mib = peak_mib + max(self.post_kv_reserve, self.estimated_need_mib)
+        required_mib = peak_mib + max(
+            0,
+            max(self.post_kv_reserve, self.estimated_need_mib)
+            - (self.prebuilt_bytes >> 20),
+        )
         if _any_rank(free < required_mib << 20):
             logger.warning(
                 "Prefill lane disabled: less than %d MiB (the lane's activation "

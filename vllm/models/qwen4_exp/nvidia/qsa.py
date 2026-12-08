@@ -95,6 +95,7 @@ from .ops.qsa import (
     qsa_gpu_history_workspace,
     qsa_prefill_page4_workspace,
     qsa_sparse_prefill_sm70_page4,
+    reserve_qsa_prefill_workspaces,
 )
 from .ops.qsa_device_history import (
     H6_MAX_ROWS,
@@ -1432,6 +1433,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             qsa_prefill_page4_workspace(
                 vllm_config.scheduler_config.max_num_batched_tokens, 8192
             )
+        # Host KV prefill in passes reads the hot pool without positions,
+        # which the native readers need (forward_qsa_host).
+        self._qsa_host_passes = host_kv.enabled and host_kv.prefill_gather == "passes"
         native_draft = (
             kernel_config.sm70_qsa_paged_fp16_h6
             and vllm_config.is_speculative_draft
@@ -1657,19 +1661,68 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
     def dcp_partial_lse_buffer(self, buf: torch.Tensor | None) -> None:
         self._dcp_partial_lse_buffer = buf
 
-    def reserve_lane_buffers(self, kv_only: bool = False) -> None:
+    def reserve_lane_buffers(self, max_tokens: int, kv_only: bool = False) -> None:
         """Create the running lane's copies of this layer's attention scratch
-        (the lane's profile warm-up skips attention). Reading a scoped
-        buffer inside a lane allocates its copy. ``kv_only``: the layer only
-        stores its K/V in the lane (a draft's KV-only prefill), which reads
-        the top-k buffer but none of the DCP attention workspaces."""
+        (the lane's profile warm-up skips attention), for chunks of up to
+        ``max_tokens``. Reading a scoped buffer inside a lane allocates its
+        copy; the native readers' workspaces are per stream, so this runs on
+        each stream the lane prefills on. ``kv_only``: the layer only stores
+        its K/V in the lane (a draft's KV-only prefill), which reads the
+        top-k buffer but no attention workspace."""
         _ = self.topk_indices_buffer
-        if not kv_only:
-            _ = (
-                self.dcp_local_indices_buffer,
-                self.dcp_partial_output_buffer,
-                self.dcp_partial_lse_buffer,
+        if kv_only:
+            return
+        partial = self.dcp_partial_output_buffer
+        _ = (self.dcp_local_indices_buffer, self.dcp_partial_lse_buffer)
+        if self.sm70_qsa_prefill_page4:
+            qsa_prefill_page4_workspace(max_tokens, 8192)
+        if self.qsa_dcp_sharded:
+            if partial is None:
+                return
+            # The readers take the heads gathered over the DCP ranks.
+            reserve_qsa_prefill_workspaces(
+                max_tokens,
+                partial.shape[1],
+                self.kv_cache_dtype,
+                partial.dtype,
+                partial.device,
+                dcp=True,
             )
+            self._reserve_dcp_a2a_workspace(max_tokens)
+        elif not self._qsa_host_passes:
+            # The query's dtype, which the native readers require.
+            reserve_qsa_prefill_workspaces(
+                max_tokens,
+                self.num_heads,
+                self.kv_cache_dtype,
+                torch.float16,
+                self.topk_indices_buffer.device,
+                dcp=False,
+            )
+
+    def _reserve_dcp_a2a_workspace(self, max_tokens: int) -> None:
+        """Grow the current workspace to the DCP all-to-all combine's buffers
+        for up to ``max_tokens`` rows, when the layer combines with it."""
+        from vllm.v1.attention.ops.dcp_alltoall import (
+            dcp_a2a_lse_reduce,
+            reserve_dcp_a2a_workspace,
+        )
+
+        partial = self.dcp_partial_output_buffer
+        if (
+            partial is None
+            or getattr(self.impl, "dcp_combine", None) is not dcp_a2a_lse_reduce
+        ):
+            return
+        _, num_heads, head_dim = partial.shape
+        reserve_dcp_a2a_workspace(
+            max_tokens,
+            num_heads,
+            head_dim,
+            self.impl.dcp_world_size,
+            partial.dtype,
+            partial.device,
+        )
 
     def _warmup_sm70_qsa_folded8(self, vllm_config: VllmConfig) -> bool:
         indexer = self.indexer
@@ -1781,11 +1834,6 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 qsa_device_history_workspace(H6_MAX_ROWS, width)
             return
 
-        from vllm.v1.attention.ops.dcp_alltoall import (
-            dcp_a2a_lse_reduce,
-            reserve_dcp_a2a_workspace,
-        )
-
         partial = self.dcp_partial_output_buffer
         if partial is None:
             return
@@ -1810,17 +1858,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 qsa_device_history_workspace(
                     min(partial.shape[0], DEVICE_HISTORY_MAX_ROWS), width
                 )
-        if getattr(self.impl, "dcp_combine", None) is not dcp_a2a_lse_reduce:
-            return
-        max_tokens, num_heads, head_dim = partial.shape
-        reserve_dcp_a2a_workspace(
-            max_tokens,
-            num_heads,
-            head_dim,
-            self.impl.dcp_world_size,
-            partial.dtype,
-            partial.device,
-        )
+        self._reserve_dcp_a2a_workspace(partial.shape[0])
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return self.attn_backend

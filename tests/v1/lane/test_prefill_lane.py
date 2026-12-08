@@ -568,16 +568,32 @@ def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
         "LaneRuntime",
         lambda *a, **k: SimpleNamespace(call=lambda fn, *args: fn(*args)),
     )
-    monkeypatch.setattr(torch.cuda, "stream", lambda s: contextlib.nullcontext())
+    entered: list[object] = []
+
+    @contextlib.contextmanager
+    def stream(s):
+        entered.append(s)
+        try:
+            yield
+        finally:
+            entered.pop()
+
+    monkeypatch.setattr(torch.cuda, "stream", stream)
     monkeypatch.setattr(torch, "empty", lambda *a, **k: None)
     warmups: list[tuple[int, bool]] = []
+    reserves: list[tuple[object, int]] = []
 
     def warmup(num_tokens: int, profile: bool) -> int:
         warmups.append((num_tokens, profile))
         return (800 if len(warmups) == 1 else 900) * MiB
 
     runner = SimpleNamespace(
-        reserve_buffers=lambda n: None, warmup=warmup, state_block_size=1072
+        # The full tier's stream is the lane thread's own (no stream entered).
+        reserve_buffers=lambda n: reserves.append(
+            (entered[-1] if entered else "full", n)
+        ),
+        warmup=warmup,
+        state_block_size=1072,
     )
     monkeypatch.setattr(prefill, "PrefillLaneRunner", lambda main: runner)
     released: list[int] = []
@@ -601,11 +617,20 @@ def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
     assert lane.tiers_ran_before_kv is ran
     if ran:
         assert warmups == [(8192, True), (4096, True), (4096, True)]
+        # The lane buffers (the attention's are per stream) on every tier's
+        # stream, each at its chunk limit.
+        assert reserves == [
+            ("full", 8192),
+            (tiers[1].stream, 4096),
+            (tiers[2].stream, 4096),
+        ]
         assert lane.activation_peak == 900 * MiB
         # The given reserve is the estimate the start-up check uses too.
         assert lane.estimated_need_mib == lane.post_kv_reserve == 256
     else:
         assert warmups == [(8192, True)]
+        # The restricted tiers' streams get theirs after the KV cache.
+        assert reserves == [("full", 8192)]
         assert lane.activation_peak == 800 * MiB
         assert lane.estimated_need_mib == 600
         # With a fixed KV cache size the given value is no less than the
@@ -617,24 +642,32 @@ def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
 
 
 def test_kv_only_draft_reserves_only_its_top_k_buffers(monkeypatch):
-    # The draft's KV-only prefill reads the QSA top-k buffer but none of the
-    # DCP attention workspaces, and runs no MoE.
+    # The draft's KV-only prefill reads the QSA top-k buffer but no attention
+    # workspace, and runs no GDN prefill or MoE.
     from vllm.models.qwen4_exp.nvidia import model as qwen4
     from vllm.models.qwen4_exp.nvidia import mtp as qwen4_mtp
 
-    seen: list[bool] = []
+    seen: list[tuple[str, int, bool]] = []
 
     class _Attn(qwen4.Qwen4ExpQSAAttention):
         def __init__(self):
             torch.nn.Module.__init__(self)
 
-        def reserve_lane_buffers(self, kv_only=False):
-            seen.append(kv_only)
+        def reserve_lane_buffers(self, max_tokens, kv_only=False):
+            seen.append(("qsa", max_tokens, kv_only))
+
+    class _GDN(qwen4.QwenGatedDeltaNetAttention):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+
+        def reserve_native_prefill_workspace(self, tokens):
+            seen.append(("gdn", tokens, False))
 
     class _Model(torch.nn.Module):
         def __init__(self, kv_only):
             super().__init__()
             self.attn = _Attn()
+            self.gdn = _GDN()
             self.model = torch.nn.Module()
             self.model.supports_kv_only_prefill = kv_only
 
@@ -642,8 +675,130 @@ def test_kv_only_draft_reserves_only_its_top_k_buffers(monkeypatch):
         supports_last_row_prefill = qwen4_mtp.Qwen4ExpMTP.supports_last_row_prefill
 
     qwen4._reserve_lane_buffers(_Model(False), 8192)
+    assert seen == [("qsa", 8192, False), ("gdn", 8192, False)]
+    seen.clear()
     qwen4._reserve_lane_buffers(_Model(True), 8192)
-    assert seen == [False, True]
+    assert seen == [("qsa", 8192, True)]
+
+
+@pytest.mark.parametrize(
+    "dcp, host_passes, kv_only, expected",
+    [
+        # GPU KV, or host KV gathering a prefill's union: the readers take
+        # the layer's heads.
+        (False, False, False, [(8192, 8, torch.float16, False)]),
+        # Host KV prefill in passes takes the Triton reader (no positions).
+        (False, True, False, []),
+        # DCP: the heads gathered over the ranks, into FP32 partials, and
+        # the all-to-all combine's buffers.
+        (True, False, False, [(8192, 12, torch.float32, True), "a2a 8192"]),
+        (True, True, False, [(8192, 12, torch.float32, True), "a2a 8192"]),
+        (False, False, True, []),
+    ],
+)
+def test_qsa_layer_reserves_the_readers_of_its_lane_prefill(
+    monkeypatch, dcp, host_passes, kv_only, expected
+):
+    from vllm.models.qwen4_exp.nvidia import qsa as qsa_layer
+    from vllm.v1.attention.ops import dcp_alltoall
+
+    seen: list[object] = []
+    monkeypatch.setattr(
+        qsa_layer,
+        "reserve_qsa_prefill_workspaces",
+        lambda rows, heads, kv_dtype, out_dtype, device, *, dcp: seen.append(
+            (rows, heads, out_dtype, dcp)
+        ),
+    )
+    monkeypatch.setattr(
+        dcp_alltoall,
+        "reserve_dcp_a2a_workspace",
+        lambda tokens, *a: seen.append(f"a2a {tokens}"),
+    )
+    layer = object.__new__(qsa_layer.Qwen4ExpQSAAttention)
+    torch.nn.Module.__init__(layer)
+    layer._topk_indices_buffer = torch.empty(4, 2051, dtype=torch.int32)
+    layer._dcp_local_indices_buffer = torch.empty(4, 2051) if dcp else None
+    layer._dcp_partial_output_buffer = torch.empty(4, 12, 256) if dcp else None
+    layer._dcp_partial_lse_buffer = torch.empty(4, 12) if dcp else None
+    layer.qsa_dcp_sharded = dcp
+    layer.sm70_qsa_prefill_page4 = False
+    layer._qsa_host_passes = host_passes
+    layer.kv_cache_dtype = "int8"
+    layer.num_heads = 8
+    layer.impl = SimpleNamespace(
+        dcp_combine=dcp_alltoall.dcp_a2a_lse_reduce, dcp_world_size=2
+    )
+    layer.reserve_lane_buffers(8192, kv_only=kv_only)
+    assert seen == expected
+
+
+@pytest.mark.parametrize(
+    "heads, codec, dcp, reads",
+    [
+        # TP4 (H4): the rows as they are, with or without the prefill flag.
+        (4, "int8", False, [(8192, 4)]),
+        # TP2 (H8): only a prefill takes the native reader, as twice the rows
+        # of H4.
+        (8, "int8", False, [(16384, 4)]),
+        (8, "fp8_e4m3_per_token_head", False, []),
+        (12, "int8", False, [(8192, 12)]),
+        # DCP: the gathered heads; an H8 prefill takes the row reader.
+        (12, "int8", True, [(8192, 12)]),
+        (8, "int8", True, []),
+        # A KV cache without a native INT8 reader.
+        (8, "auto", False, []),
+    ],
+)
+def test_qsa_prefill_reserve_follows_the_reader_routes(
+    monkeypatch, heads, codec, dcp, reads
+):
+    from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
+    from vllm.models.qwen4_exp.nvidia.ops import qsa_int8
+
+    monkeypatch.setattr(qsa_ops, "_SM70_QSA_GROUPED_PAGE4", True)
+    seen: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        qsa_int8,
+        "_reserve_native_grouped",
+        lambda rows, h, out_dtype, device: seen.append((rows, h)),
+    )
+    qsa_ops.reserve_qsa_prefill_workspaces(
+        8192, heads, codec, torch.float16, torch.device("cpu"), dcp=dcp
+    )
+    assert seen == reads
+
+
+def test_reserved_grouped_buffers_are_the_readers_own(monkeypatch):
+    # The reserve creates the reader's per-stream buffers under the reader's
+    # own keys: a later read of up to as many rows on that stream allocates
+    # nothing; another stream gets its own.
+    from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
+    from vllm.models.qwen4_exp.nvidia.ops import qsa_int8
+
+    stream = SimpleNamespace(cuda_stream=1)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: stream)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(qsa_ops, "_SM70_QSA_GROUPED_PAGE4_SCRATCH", {})
+    monkeypatch.setattr(qsa_ops, "_SM70_QSA_GROUPED_PAGE4_WORKSPACES", {})
+    device = torch.device("cpu")
+
+    def ptrs(rows):
+        q = torch.empty(rows, 4, 256, dtype=torch.float16)
+        bufs = qsa_int8._grouped_buffers(q, rows, torch.float16)
+        return [b.data_ptr() for b in bufs]
+
+    qsa_int8._reserve_native_grouped(1024, 4, torch.float16, device)
+    reserved = ptrs(1024)
+    sizes = {
+        k: v[0].shape[0] for k, v in qsa_ops._SM70_QSA_GROUPED_PAGE4_SCRATCH.items()
+    }
+    assert ptrs(1000) == reserved
+    assert len(qsa_ops._SM70_QSA_GROUPED_PAGE4_SCRATCH) == 1
+    assert len(qsa_ops._SM70_QSA_GROUPED_PAGE4_WORKSPACES) == 1
+    assert list(sizes.values()) == [1024]
+    stream = SimpleNamespace(cuda_stream=2)
+    assert ptrs(1024)[0] != reserved[0]
 
 
 def test_lane_reserves_the_draft_models_buffers_too(monkeypatch):

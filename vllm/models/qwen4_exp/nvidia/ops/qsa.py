@@ -3510,6 +3510,35 @@ def _qsa_grouped_lpt_restore(
     return restored_out, restored_lse
 
 
+# Caches whose readers live in qsa_int8.
+_QSA_INT8_CODECS = (INT8, FP8_E4M3_PER_TOKEN_HEAD)
+
+
+def reserve_qsa_prefill_workspaces(
+    rows: int,
+    heads: int,
+    kv_cache_dtype: str,
+    out_dtype: torch.dtype,
+    device: torch.device,
+    *,
+    dcp: bool,
+) -> None:
+    """Create the current stream's workspaces the native readers take for a
+    batch of up to ``rows`` query rows of ``heads`` heads: those of
+    ``qsa_sparse_paged_attention`` or, with ``dcp``, of
+    ``qsa_dcp_sparse_paged_attention_sm70_grouped_page4`` (the gathered
+    heads). Covers the readers of the INT8 and per-token-head E4M3 caches."""
+    codec = resolve_kv_codec(kv_cache_dtype)
+    if codec not in _QSA_INT8_CODECS:
+        return
+    from .qsa_int8 import reserve_dcp_grouped, reserve_sparse_attention
+
+    if dcp:
+        reserve_dcp_grouped(rows, heads, out_dtype, device)
+    else:
+        reserve_sparse_attention(rows, heads, out_dtype, device, codec=codec)
+
+
 def qsa_dcp_sparse_paged_attention_sm70_grouped_page4(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -3542,7 +3571,7 @@ def qsa_dcp_sparse_paged_attention_sm70_grouped_page4(
     remaining rows through ``qsa_sparse_paged_attention``.
     """
     codec = resolve_kv_codec(kv_cache_dtype)
-    if codec in (INT8, FP8_E4M3_PER_TOKEN_HEAD):
+    if codec in _QSA_INT8_CODECS:
         from .qsa_int8 import dcp_grouped
 
         return dcp_grouped(
@@ -3964,7 +3993,7 @@ def qsa_sparse_paged_attention(
     """
 
     codec = resolve_kv_codec(kv_cache_dtype)
-    if codec in (INT8, FP8_E4M3_PER_TOKEN_HEAD):
+    if codec in _QSA_INT8_CODECS:
         from .qsa_int8 import sparse_attention
 
         return sparse_attention(

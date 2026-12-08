@@ -2309,15 +2309,19 @@ class Qwen4ExpForConditionalGeneration(
 
 def _reserve_lane_buffers(model: nn.Module, max_tokens: int) -> None:
     """The lane's scratch its profile warm-up does not reach, created before
-    memory profiling: QSA attention scratch and the skinny NVFP4 MoE prefill
-    workspace for chunks of up to ``max_tokens``. A draft model with a
-    KV-only prefill (all the lane runs of it) only needs its top-k buffers;
-    the lane holds the MTP wrapper, which exposes it as
-    ``supports_last_row_prefill`` (what the lane's admission check reads)."""
+    memory profiling for chunks of up to ``max_tokens``: QSA attention
+    scratch and workspaces (per stream: the lane calls this on each stream
+    it prefills on), the GDN native prefill workspace and the skinny NVFP4
+    MoE prefill workspace. A draft model with a KV-only prefill (all the
+    lane runs of it) only needs its top-k buffers; the lane holds the MTP
+    wrapper, which exposes it as ``supports_last_row_prefill`` (what the
+    lane's admission check reads)."""
     kv_only = bool(getattr(model, "supports_last_row_prefill", False))
     for module in model.modules():
         if isinstance(module, Qwen4ExpQSAAttention):
-            module.reserve_lane_buffers(kv_only=kv_only)
+            module.reserve_lane_buffers(max_tokens, kv_only=kv_only)
+        elif isinstance(module, QwenGatedDeltaNetAttention) and not kv_only:
+            module.reserve_native_prefill_workspace(max_tokens)
         elif isinstance(module, FusedMoE) and not kv_only:
             kernel = module.quant_method.moe_kernel
             experts = kernel.fused_experts if kernel is not None else None

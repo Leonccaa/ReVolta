@@ -374,11 +374,11 @@ class PrefillLaneRunner(GPUModelRunner):
 
     def reserve_buffers(self, max_tokens: int) -> None:
         """Create the model's lane buffers that the profile warm-up does not
-        reach, for chunks of up to ``max_tokens``, and the draft model's: the
-        draft only prefills its context in the lane (KV-only MTP prefill or
-        DFlash context K/V), which the profile warm-up skips, so its scratch
-        (e.g. an MTP layer's own QSA top-k buffer) would otherwise first be
-        created after the KV cache."""
+        reach, for chunks of up to ``max_tokens`` on the current stream, and
+        the draft model's: the draft only prefills its context in the lane
+        (KV-only MTP prefill or DFlash context K/V), which the profile
+        warm-up skips, so its scratch (e.g. an MTP layer's own QSA top-k
+        buffer) would otherwise first be created after the KV cache."""
         reserve = lane_reserve(self.model)
         if reserve is None:
             return
@@ -1052,12 +1052,16 @@ class PrefillLane:
 
         At the chunk limit first, so what the tier allocates on first use
         (e.g. per-stream library workspaces) is counted. ``profile`` (before
-        the KV cache) stops there; after it, every planned chunk size runs."""
+        the KV cache) first creates the tier stream's lane buffers (the
+        attention's are per stream) and stops after that run; after the KV
+        cache, every planned chunk size runs."""
         block = self.runner.state_block_size
         peak = 0
         for tier in self.tiers[1:]:
             with torch.cuda.stream(tier.stream):
                 tier.stream.wait_stream(self.scope.stream)
+                if profile:
+                    self.runner.reserve_buffers(self.chunk_limit)
                 peak = max(peak, self.runner.warmup(self.chunk_limit, profile))
                 if profile:
                     continue

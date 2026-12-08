@@ -2670,18 +2670,22 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and envs.VLLM_SM70_GDN_NATIVE_PREFILL
             and flashnext_prefill_ops.has_sm70_flashnext_prefill_ops()
         )
-        if (
-            is_sm70
-            and vllm_config.use_v2_model_runner
-            and envs.VLLM_SM70_GDN_NATIVE_PREFILL
-            and flashnext_prefill_ops.has_sm70_flashnext_prefill_ops()
-        ):
-            # Reserve before memory profiling and graph capture. Each layer
-            # requests the same capacity from the worker's shared workspace.
-            _sm70_native_gdn_prefill_workspace(
-                vllm_config.scheduler_config.max_num_batched_tokens,
-                max(12, local_heads[1]) if qwen4_head_geometry else 12,
+        # The native prefill's workspace heads, when it may run.
+        self._sm70_native_prefill_ws_heads = (
+            (max(12, local_heads[1]) if qwen4_head_geometry else 12)
+            if (
+                is_sm70
+                and vllm_config.use_v2_model_runner
+                and envs.VLLM_SM70_GDN_NATIVE_PREFILL
+                and flashnext_prefill_ops.has_sm70_flashnext_prefill_ops()
             )
+            else None
+        )
+        # Reserve before memory profiling and graph capture. Each layer
+        # requests the same capacity from the worker's shared workspace.
+        self.reserve_native_prefill_workspace(
+            vllm_config.scheduler_config.max_num_batched_tokens
+        )
         self._sm70_spec_cache_stride = 1
         if vllm_config.speculative_config is not None:
             self._sm70_spec_cache_stride = max(
@@ -4203,6 +4207,14 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if kernel_out is not out:
             out.copy_(kernel_out)
         return out.unsqueeze(0)
+
+    def reserve_native_prefill_workspace(self, tokens: int) -> None:
+        """Grow the current workspace to the native prefill's scratch for
+        ``tokens`` tokens, when that prefill may run."""
+        if self._sm70_native_prefill_ws_heads is not None:
+            _sm70_native_gdn_prefill_workspace(
+                tokens, self._sm70_native_prefill_ws_heads
+            )
 
     def forward(
         self,

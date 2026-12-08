@@ -1120,6 +1120,15 @@ class KernelConfig:
         }
         if not self.sm70_qsa_fused_topk:
             ignored_factors.add("sm70_qsa_fused_topk")
+        # At their defaults the sizing groups keep the hash of earlier builds,
+        # so existing compile caches stay valid; other values are hashed.
+        for name, default in (
+            ("sm70_grouped_moe", Sm70GroupedMoeConfig()),
+            ("sm70_head", Sm70HeadConfig()),
+            ("sm70_graph_sizes", Sm70GraphSizesConfig()),
+        ):
+            if getattr(self, name) == default:
+                ignored_factors.add(name)
         if not self.sm70_qsa_paged_int8_h12:
             ignored_factors.add("sm70_qsa_paged_int8_h12")
         if not self.sm70_qsa_paged_fp16_h6:

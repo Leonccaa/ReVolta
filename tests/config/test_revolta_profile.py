@@ -3096,3 +3096,13 @@ def test_lane_main_coresident_sms(profile_name, expected, tp, reserve, mode):
         "post_kv_reserve_mib": reserve,
     }
     assert profile[profile_name].prefill_lane_defaults(ctx) == lane
+
+
+def test_sm70_sizing_groups_leave_the_hash_at_defaults():
+    from vllm.config.kernel import KernelConfig, Sm70GraphSizesConfig
+
+    base = KernelConfig().compute_hash()
+    explicit = KernelConfig(sm70_graph_sizes=Sm70GraphSizesConfig()).compute_hash()
+    assert explicit == base
+    tuned = KernelConfig(sm70_graph_sizes={"max_requests": 48}).compute_hash()
+    assert tuned != base

@@ -1250,6 +1250,31 @@ def _scoped_dcp(buf: torch.Tensor | None, name: str) -> torch.Tensor | None:
     return None if buf is None else scoped_buffer(buf, name, buf)
 
 
+def _reserve_dcp_a2a_workspace(layer: torch.nn.Module, max_tokens: int) -> None:
+    """Grow the current workspace to the DCP all-to-all combine's buffers
+    for up to ``max_tokens`` rows, when ``layer`` combines with it."""
+    from vllm.v1.attention.ops.dcp_alltoall import (
+        dcp_a2a_lse_reduce,
+        reserve_dcp_a2a_workspace,
+    )
+
+    partial = layer.dcp_partial_output_buffer
+    if (
+        partial is None
+        or getattr(layer.impl, "dcp_combine", None) is not dcp_a2a_lse_reduce
+    ):
+        return
+    _, num_heads, head_dim = partial.shape
+    reserve_dcp_a2a_workspace(
+        max_tokens,
+        num_heads,
+        head_dim,
+        layer.impl.dcp_world_size,
+        partial.dtype,
+        partial.device,
+    )
+
+
 class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
     """Merged Qwen full-attention owner with a QSA index side branch."""
 
@@ -1688,7 +1713,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 partial.device,
                 dcp=True,
             )
-            self._reserve_dcp_a2a_workspace(max_tokens)
+            _reserve_dcp_a2a_workspace(self, max_tokens)
         elif not self._qsa_host_passes:
             # The query's dtype, which the native readers require.
             reserve_qsa_prefill_workspaces(
@@ -1699,30 +1724,6 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 self.topk_indices_buffer.device,
                 dcp=False,
             )
-
-    def _reserve_dcp_a2a_workspace(self, max_tokens: int) -> None:
-        """Grow the current workspace to the DCP all-to-all combine's buffers
-        for up to ``max_tokens`` rows, when the layer combines with it."""
-        from vllm.v1.attention.ops.dcp_alltoall import (
-            dcp_a2a_lse_reduce,
-            reserve_dcp_a2a_workspace,
-        )
-
-        partial = self.dcp_partial_output_buffer
-        if (
-            partial is None
-            or getattr(self.impl, "dcp_combine", None) is not dcp_a2a_lse_reduce
-        ):
-            return
-        _, num_heads, head_dim = partial.shape
-        reserve_dcp_a2a_workspace(
-            max_tokens,
-            num_heads,
-            head_dim,
-            self.impl.dcp_world_size,
-            partial.dtype,
-            partial.device,
-        )
 
     def _warmup_sm70_qsa_folded8(self, vllm_config: VllmConfig) -> bool:
         indexer = self.indexer
@@ -1858,7 +1859,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 qsa_device_history_workspace(
                     min(partial.shape[0], DEVICE_HISTORY_MAX_ROWS), width
                 )
-        self._reserve_dcp_a2a_workspace(partial.shape[0])
+        _reserve_dcp_a2a_workspace(self, partial.shape[0])
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return self.attn_backend

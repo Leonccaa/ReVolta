@@ -139,7 +139,73 @@ def select_topk_by_score_and_id(
     if ids is None and (scores.is_cuda or os.environ.get("TRITON_INTERPRET") == "1"):
         return _select_local_topk(scores, k)
 
+    if ids is not None and (
+        scores.is_cuda or os.environ.get("TRITON_INTERPRET") == "1"
+    ):
+        values = torch.empty(
+            (scores.shape[0], k), dtype=scores.dtype, device=scores.device
+        )
+        tokens = torch.empty((scores.shape[0], k), dtype=ids.dtype, device=ids.device)
+        _merge_topk_score_id_kernel[(scores.shape[0],)](
+            scores,
+            ids,
+            values,
+            tokens,
+            *scores.stride(),
+            *ids.stride(),
+            scores.shape[1],
+            k,
+            triton.next_power_of_2(scores.shape[1]),
+            triton.next_power_of_2(k),
+        )
+        return values, tokens
+
     return _select_topk_score_id_keys(scores, k, ids)
+
+
+@triton.jit
+def _merge_topk_score_id_kernel(
+    scores,
+    ids,
+    out_values,
+    out_ids,
+    score_row_stride,
+    score_col_stride,
+    id_row_stride,
+    id_col_stride,
+    width: tl.constexpr,
+    k: tl.constexpr,
+    block: tl.constexpr,
+    out_block: tl.constexpr,
+):
+    row = tl.program_id(0)
+    col = tl.arange(0, block)
+    value = tl.load(
+        scores + row * score_row_stride + col * score_col_stride, col < width, 0
+    )
+    token = tl.load(ids + row * id_row_stride + col * id_col_stride, col < width, 0).to(
+        tl.uint32
+    )
+    bits = tl.where(value == 0, 0, value.to(tl.uint32, bitcast=True))
+    ordered = bits ^ tl.where(bits >= 0x80000000, 0xFFFFFFFF, 0x80000000)
+    ordered = tl.where(_score_is_nan(value), 0xFFFFFFFF, ordered)
+    keys = (ordered.to(tl.uint64) << 32) | (0xFFFFFFFF - token.to(tl.uint64))
+    sorted_keys = tl.sort(tl.where(col < width, keys, 0), descending=True)
+    out_col = tl.arange(0, out_block)
+    selected = tl.gather(sorted_keys, out_col, axis=0)
+    # Recover the source position so the original FP32 bits are preserved.
+    positions = tl.max(
+        tl.where(
+            (keys[:, None] == selected[None, :]) & (col[:, None] < width),
+            col[:, None],
+            0,
+        ),
+        axis=0,
+    )
+    selected_value = tl.gather(value, positions, axis=0)
+    selected_id = (0xFFFFFFFF - (selected & 0xFFFFFFFF)).to(tl.int64)
+    tl.store(out_values + row * k + out_col, selected_value, out_col < k)
+    tl.store(out_ids + row * k + out_col, selected_id, out_col < k)
 
 
 def _select_topk_score_id_keys(

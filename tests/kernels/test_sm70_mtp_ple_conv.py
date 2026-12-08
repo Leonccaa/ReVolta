@@ -7,7 +7,6 @@ import torch
 from torch import nn
 
 import vllm.envs as envs
-from vllm.config.kernel import Sm70PleTuningConfig
 from vllm.models.qwen4_exp.nvidia.ple_layer import Qwen4ExpPLELayer
 
 
@@ -24,7 +23,6 @@ def test_changed_metadata_and_successive_state(
     torch.manual_seed(20260927)
     layer = Qwen4ExpPLELayer.__new__(Qwen4ExpPLELayer)
     nn.Module.__init__(layer)
-    layer.sm70_ple_tuning = Sm70PleTuningConfig()
     layer.conv_state_len = 9
     layer.short_conv_dilation = 3
     shape = (3, 13, 10240) if time_major else (3, 10240, 13)

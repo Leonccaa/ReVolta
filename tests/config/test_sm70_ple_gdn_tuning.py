@@ -1,14 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""KernelConfig.sm70_ple_tuning and sm70_gdn_tuning: defaults, native bounds,
-and batches above a configured band taking the generic path."""
+"""SM70 PLE/GDN tuning defaults and out-of-band dispatch."""
 
 import os
 from types import SimpleNamespace
 
 import pytest
 import torch
-from pydantic import ValidationError
 from torch import nn
 
 from vllm.config.kernel import KernelConfig, Sm70GdnTuningConfig, Sm70PleTuningConfig
@@ -25,22 +23,21 @@ from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 pytestmark = pytest.mark.skip_global_cleanup
 
 
-def test_defaults_are_the_former_constants():
-    cfg = SimpleNamespace(
-        parallel_config=SimpleNamespace(decode_context_parallel_size=2)
+def test_default_tuning_preserves_main_kernel_hash():
+    # KernelConfig().compute_hash() on main before tuning (6159eb4fe3).
+    baseline = "a5fc6a246141866865fa795e342137686c2a1278818f11f9a89be9ab9148e054"
+    assert KernelConfig().compute_hash() == baseline
+    assert (
+        KernelConfig(
+            sm70_ple_tuning=Sm70PleTuningConfig(),
+            sm70_gdn_tuning=Sm70GdnTuningConfig(),
+        ).compute_hash()
+        == baseline
     )
-    kernel = KernelConfig()
-    apply_kernel_defaults(kernel, Qwen38FlashNextProfile.kernel_config_defaults(cfg))
-    ple = kernel.sm70_ple_tuning
-    assert (ple.spec_conv_max_requests, ple.spec_conv_max_rows) == (8, 64)
-    assert (ple.ngram_min_tokens, ple.ngram_max_tokens) == (2, 32)
-    assert (ple.ngram_wide_max_tokens, ple.ngram_max_requests) == (48, 32)
-    assert ple.ngram_cpu_max_tokens == 16
-    gdn_tuning = kernel.sm70_gdn_tuning
-    assert gdn_tuning.tail_copy_tokens == (5, 20)
-    assert gdn_tuning.mixed_qkv_verify_max_tokens == 16
-    assert gdn_tuning.mixed_qkv_verify_tail_copy_tokens == (20,)
-    assert (gdn_tuning.wide_min_tokens, gdn_tuning.wide_max_tokens) == (2, 64)
+    ple = KernelConfig(sm70_ple_tuning=Sm70PleTuningConfig(ngram_max_tokens=40))
+    gdn = KernelConfig(sm70_gdn_tuning=Sm70GdnTuningConfig(wide_max_tokens=48))
+    assert ple.compute_hash() != baseline
+    assert gdn.compute_hash() != baseline
 
 
 def test_kernel_config_cli_override_wins_over_profile():
@@ -48,7 +45,7 @@ def test_kernel_config_cli_override_wins_over_profile():
     args = parser.parse_args(
         [
             "--kernel-config",
-            '{"sm70_ple_tuning":{"spec_conv_max_requests":4,"ngram_max_tokens":40},'
+            '{"sm70_ple_tuning":{"ngram_max_tokens":40},'
             '"sm70_gdn_tuning":{"tail_copy_tokens":[5,10,20]}}',
         ]
     )
@@ -60,22 +57,8 @@ def test_kernel_config_cli_override_wins_over_profile():
     audit = apply_kernel_defaults(config, defaults)
     assert audit["sm70_ple_tuning"]["source"] == "explicit"
     assert audit["sm70_gdn_tuning"]["source"] == "explicit"
-    assert config.sm70_ple_tuning.spec_conv_max_requests == 4
-    assert config.sm70_ple_tuning.spec_conv_max_rows == 64
     assert config.sm70_ple_tuning.ngram_max_tokens == 40
     assert config.sm70_gdn_tuning.tail_copy_tokens == (5, 10, 20)
-
-
-@pytest.mark.parametrize(
-    "field,value,reason",
-    [
-        ("spec_conv_max_requests", 9, r"8 requests .*v154\.cu:622,696"),
-        ("spec_conv_max_rows", 65, r"64 rows .*v154\.cu:607,680"),
-    ],
-)
-def test_ple_spec_native_bounds(field, value, reason):
-    with pytest.raises(ValidationError, match=reason):
-        KernelConfig(sm70_ple_tuning={field: value})
 
 
 @pytest.mark.parametrize("wide", [False, True])
@@ -87,13 +70,12 @@ def test_gdn_bands_follow_the_configuration(monkeypatch, wide, tail_copy):
         tail_copy_tokens=(10,),
         mixed_qkv_verify_max_tokens=8,
         mixed_qkv_verify_tail_copy_tokens=(12,),
-        wide_min_tokens=4,
         wide_max_tokens=24,
     )
     layer = SimpleNamespace(spec_state_replay=False, sm70_gdn_tuning=tuning)
     admits = gdn.QwenGatedDeltaNetAttention._mixed_qkv_verify_admits
     for tokens in range(0, 70):
-        wide_band = wide and 4 <= tokens <= 24
+        wide_band = wide and 2 <= tokens <= 24
         expected = 1 < tokens <= 8 or (tail_copy and tokens == 12) or wide_band
         assert admits(layer, tokens) == expected, tokens  # type: ignore[arg-type]
         expected = tokens == 10 or wide_band
@@ -110,7 +92,6 @@ def test_gdn_bands_follow_the_configuration(monkeypatch, wide, tail_copy):
         ("tail_copy_tokens", (20,), 1, False, True),
         ("mixed_qkv_verify_max_tokens", 9, 2, False, False),
         ("mixed_qkv_verify_tail_copy_tokens", (), 4, False, True),
-        ("wide_min_tokens", 26, 5, True, False),
         ("wide_max_tokens", 24, 5, True, False),
     ],
 )
@@ -226,7 +207,6 @@ def _cpu_ngram_module(tuning: Sm70PleTuningConfig) -> Qwen4ExpNGramEmbedding:
 @pytest.mark.parametrize(
     "field,limit,wide",
     [
-        ("ngram_min_tokens", 7, False),
         ("ngram_max_tokens", 5, False),
         ("ngram_wide_max_tokens", 5, True),
         ("ngram_max_requests", 2, False),

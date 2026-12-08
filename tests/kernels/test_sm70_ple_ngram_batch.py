@@ -6,8 +6,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.model_executor.kernels.ple.ngram import SM70_PLE_NGRAM
+from vllm.model_executor.kernels.ple.ngram import Sm70PLENgramCapability
 from vllm.models.qwen4_exp.nvidia import ple_layer
+
+SM70_PLE_NGRAM = Sm70PLENgramCapability()
 
 
 @pytest.fixture(autouse=True)

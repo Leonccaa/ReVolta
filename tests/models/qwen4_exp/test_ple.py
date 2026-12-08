@@ -18,8 +18,7 @@ import vllm.models.qwen4_exp.common.ple as ple_common
 import vllm.models.qwen4_exp.nvidia.ple_layer as ple_module
 from tests.utils import set_lazy_env
 from vllm.config import VllmConfig, set_current_vllm_config
-from vllm.config.kernel import Sm70PleTuningConfig
-from vllm.model_executor.kernels.ple.ngram import SM70_PLE_NGRAM
+from vllm.model_executor.kernels.ple.ngram import Sm70PLENgramCapability
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.model_loader.utils import device_loading_context
 from vllm.models.qwen4_exp.common.ple import (
@@ -1468,7 +1467,7 @@ def test_ngram_cpu_small_ids_match_torch_with_eos_and_padding(
 ) -> None:
     module = Qwen4ExpNGramEmbedding.__new__(Qwen4ExpNGramEmbedding)
     nn.Module.__init__(module)
-    module._sm70_ple_ngram = SM70_PLE_NGRAM
+    module._sm70_ple_ngram = Sm70PLENgramCapability()
     module.ngram_size = 3
     module.heads_per_ngram = 8
     module.ngram_heads = 16
@@ -1555,7 +1554,6 @@ def test_ngram_fp8_cpu_offload_preserves_quantized_output(
 def test_dilated_ple_spec_state_rolls_back_before_next_forward() -> None:
     module = Qwen4ExpPLELayer.__new__(Qwen4ExpPLELayer)
     nn.Module.__init__(module)
-    module.sm70_ple_tuning = Sm70PleTuningConfig()
     module.conv_state_len = 6
     module.short_conv_dilation = 2
 

@@ -410,8 +410,7 @@ def _sm70_profile_trace_enabled() -> bool:
 def _sm70_gdn_wide_tokens_ok(num_tokens: int, tuning: Sm70GdnTuningConfig) -> bool:
     # VLLM_SM70_QWEN38_WIDE_M_GDN; the Triton/copy kernels are M-generic.
     return bool(
-        envs.VLLM_SM70_QWEN38_WIDE_M_GDN
-        and tuning.wide_min_tokens <= num_tokens <= tuning.wide_max_tokens
+        envs.VLLM_SM70_QWEN38_WIDE_M_GDN and 2 <= num_tokens <= tuning.wide_max_tokens
     )
 
 

@@ -2210,9 +2210,6 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         quant_config = vllm_config.quant_config
         self.model_config: ModelConfig = model_config
         self.cache_config: CacheConfig = cache_config
-        self.sm70_ple_tuning = (
-            vllm_config.kernel_config.sm70_ple_tuning or Sm70PleTuningConfig()
-        )
         self.layer_idx = layer_idx
         self.ple_dense_layer_id = (
             int(ple_dense_layer_id)
@@ -2799,15 +2796,16 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         hidden_size = x_spec.size(-1)
         # The native rollback clamp comes from the physical state width. DSD
         # narrows the segments in spec_query_start_loc, not that clamp.
+        # The native launcher caps the batch at 8 requests and 64 rows.
         if (
             envs.VLLM_SM70_MTP_PLE_CONV
-            and 1 <= num_reqs <= self.sm70_ple_tuning.spec_conv_max_requests
+            and 1 <= num_reqs <= 8
             and 5 <= spec_query_len <= 8
             and self.conv_state_len == 9
             and self.short_conv_dilation == 3
             and x_spec.ndim == 2
             and hidden_size == 10240
-            and 1 <= x_spec.size(0) <= self.sm70_ple_tuning.spec_conv_max_rows
+            and 1 <= x_spec.size(0) <= 64
             and conv_state.shape[1:] == (10240, 8 + spec_query_len)
             and x_spec.is_cuda
             and x_spec.dtype == torch.float16

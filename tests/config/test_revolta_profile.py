@@ -2282,16 +2282,12 @@ def test_engineargs_nvlink_profile(
                     "tail_copy_tokens": [5, 20],
                     "mixed_qkv_verify_max_tokens": 16,
                     "mixed_qkv_verify_tail_copy_tokens": [20],
-                    "wide_min_tokens": 2,
                     "wide_max_tokens": 64,
                 },
                 "source": "profile",
             },
             "sm70_ple_tuning": {
                 "value": {
-                    "spec_conv_max_requests": 8,
-                    "spec_conv_max_rows": 64,
-                    "ngram_min_tokens": 2,
                     "ngram_max_tokens": 32,
                     "ngram_wide_max_tokens": 48,
                     "ngram_max_requests": 32,

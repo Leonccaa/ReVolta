@@ -95,12 +95,12 @@ def test_fp8_moe_persistent_tokens(wide, on):
 
 @pytest.mark.parametrize("on", [False, True])
 def test_ple_bounds(wide, on):
-    from vllm.model_executor.kernels.ple.ngram import SM70_PLE_NGRAM
+    from vllm.model_executor.kernels.ple.ngram import Sm70PLENgramCapability
     from vllm.models.qwen4_exp.nvidia import model_state
 
     if on:
         wide("VLLM_SM70_QWEN38_WIDE_M_PLE")
-    assert SM70_PLE_NGRAM.max_tokens() == (48 if on else 32)
+    assert Sm70PLENgramCapability().max_tokens() == (48 if on else 32)
     assert model_state._ple_input_prepare_max_padded_requests() == (8 if on else 4)
 
 

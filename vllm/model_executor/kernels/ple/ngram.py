@@ -28,7 +28,7 @@ class Sm70PLENgramCapability:
             return "requires_sm70"
         m, requests = ids.numel(), starts.numel() - 1
         if not (
-            self.tuning.ngram_min_tokens <= m <= self.max_tokens()
+            2 <= m <= self.max_tokens()
             and 1 <= requests <= self.tuning.ngram_max_requests
         ):
             return "outside_small_batch_band"
@@ -42,9 +42,6 @@ class Sm70PLENgramCapability:
             if tensor.dtype not in (torch.int32, torch.int64):
                 return "requires_integer_inputs"
         return None
-
-
-SM70_PLE_NGRAM = Sm70PLENgramCapability()
 
 
 @triton.jit

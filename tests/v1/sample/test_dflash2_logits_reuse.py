@@ -233,6 +233,7 @@ def test_cutoff_fallback_records_completed_projection_on_every_rank(
         has_structured_output_reqs=False,
         num_reqs=1,
         idx_mapping_np=np.array([0]),
+        is_prefilling_np=np.zeros(1, dtype=bool),
         cu_num_logits_np=np.array([0, 8]),
         expanded_idx_mapping=torch.zeros(8, dtype=torch.int32),
     )

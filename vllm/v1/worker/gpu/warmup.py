@@ -342,6 +342,14 @@ def warmup_kernels(
     profiles += _dflash_warmup_profiles(
         model_runner, [length for length, _ in profiles] + [1 + num_spec_steps]
     )
+    # Serving runs speculative decodes and a new request's prefill in one
+    # batch, which takes its own GDN verifier variants. Two requests: the
+    # second prefills in two chunks, so its second chunk shares the decode
+    # step with the first. Both chunks are longer than a decode query.
+    mixed_profile_idx = -1
+    if num_spec_steps > 0:
+        mixed_profile_idx = len(profiles)
+        profiles.append((2 * default_prompt_len, 2))
     # Draft-carrying decode steps only JIT-compile the SM70 greedy MTP
     # verification kernel when every request samples greedily; run the
     # default profile once more with plain greedy parameters for that.
@@ -518,11 +526,22 @@ def warmup_kernels(
                 for i in range(num_reqs)
             ]
 
+            # The mixed profile's second request prefills its first half here.
+            chunked = (
+                req_ids[1]
+                if profile_idx == mixed_profile_idx and num_reqs == 2
+                else None
+            )
+            first_chunk = prompt_len // 2
+            prefilled = {
+                rid: first_chunk if rid == chunked else prompt_len for rid in req_ids
+            }
+
             prefill_output = SchedulerOutput.make_empty()
             prefill_output.num_spec_tokens_to_schedule = num_spec_steps
             prefill_output.scheduled_new_reqs = new_reqs
-            prefill_output.num_scheduled_tokens = {rid: prompt_len for rid in req_ids}
-            prefill_output.total_num_scheduled_tokens = prompt_len * num_reqs
+            prefill_output.num_scheduled_tokens = dict(prefilled)
+            prefill_output.total_num_scheduled_tokens = sum(prefilled.values())
             prefill_output.num_common_prefix_blocks = [0] * num_kv_cache_groups
             prefill_claim = (
                 [block_id for req in new_reqs for block_id in req.block_ids[host_group]]
@@ -537,7 +556,7 @@ def warmup_kernels(
                 prefill_output.host_kv = _host_kv_warmup_step(
                     host_store,
                     profile_idx,
-                    [(rid, prompt_len, prompt_len) for rid in req_ids],
+                    [(rid, n, n) for rid, n in prefilled.items()],
                     claim=prefill_claim if shared_hot_region else [],
                     bindings=prefill_claim,
                 )
@@ -570,8 +589,10 @@ def warmup_kernels(
 
                 cached_req_data = CachedRequestData.make_empty()
                 cached_req_data.req_ids = list(req_ids)
-                cached_req_data.num_computed_tokens = [prompt_len] * num_reqs
-                cached_req_data.num_output_tokens = [1] * num_reqs
+                cached_req_data.num_computed_tokens = [prefilled[r] for r in req_ids]
+                cached_req_data.num_output_tokens = [
+                    0 if rid == chunked else 1 for rid in req_ids
+                ]
                 new_block = any(decode_block_deltas)
                 cached_req_data.new_block_ids = [
                     (
@@ -589,11 +610,16 @@ def warmup_kernels(
                 decode_output.num_spec_tokens_to_schedule = num_spec_steps
                 decode_output.scheduled_cached_reqs = cached_req_data
                 decode_output.num_scheduled_tokens = {
-                    req_id: 1 + num_spec_steps for req_id in req_ids
+                    req_id: prompt_len - first_chunk
+                    if req_id == chunked
+                    else 1 + num_spec_steps
+                    for req_id in req_ids
                 }
                 if num_spec_steps > 0:
                     decode_output.scheduled_spec_decode_tokens = {
-                        req_id: [0] * num_spec_steps for req_id in req_ids
+                        req_id: [0] * num_spec_steps
+                        for req_id in req_ids
+                        if req_id != chunked
                     }
                 decode_output.total_num_scheduled_tokens = sum(
                     decode_output.num_scheduled_tokens.values()
@@ -609,8 +635,8 @@ def warmup_kernels(
                         host_store,
                         profile_idx,
                         [
-                            (rid, 1 + num_spec_steps, prompt_len + 1 + num_spec_steps)
-                            for rid in req_ids
+                            (rid, n, prefilled[rid] + n)
+                            for rid, n in decode_output.num_scheduled_tokens.items()
                         ],
                         claim=decode_claim if shared_hot_region else [],
                         bindings=decode_claim,

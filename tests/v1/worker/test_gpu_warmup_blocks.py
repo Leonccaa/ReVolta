@@ -107,10 +107,15 @@ def test_kernel_prefill_warmup_runs_default_batch_and_extra_profile(
         33,
         5,
         0,
+        # Mixed decode-prefill profile: 12 + 6 prefill (6 of 12 chunked),
+        # then 5 decode + 6 prefill.
+        18,
+        11,
+        0,
     ]
-    assert [o.num_spec_tokens_to_schedule for o in executions] == [4, 4, 0, 4, 4, 0]
+    assert [o.num_spec_tokens_to_schedule for o in executions] == [4, 4, 0] * 3
     assert connector_states == [True, False]
-    assert len(samples) == 4
+    assert len(samples) == 6
 
 
 def _speculative_config(method: str) -> SpeculativeConfig:
@@ -464,8 +469,11 @@ def test_host_kv_warmup_runs_host_steps(monkeypatch: pytest.MonkeyPatch) -> None
         130,
         10,
         0,
+        18,
+        11,
+        0,
     ]
-    assert [o.num_spec_tokens_to_schedule for o in executions] == [4, 4, 0] * 4
+    assert [o.num_spec_tokens_to_schedule for o in executions] == [4, 4, 0] * 5
 
     shape = runner.host_history.shape
     prefill = executions[6]  # eager single-request prefill
@@ -513,7 +521,17 @@ def test_host_h4_warmup_covers_small_and_large_decode(monkeypatch) -> None:
 
     warmup_kernels(runner, executions.append, lambda _: None)
 
-    assert [o.total_num_scheduled_tokens for o in executions] == [85, 68, 0, 5, 4, 0]
+    assert [o.total_num_scheduled_tokens for o in executions] == [
+        85,
+        68,
+        0,
+        5,
+        4,
+        0,
+        15,
+        9,
+        0,
+    ]
 
 
 def test_mtp_int8_host_kv_warmup_adds_divisible_prefill(
@@ -799,6 +817,7 @@ def test_warmup_dflash_profiles_compile_largest_tiles_before_serving(
         9 * 4,
         _DFLASH_HALF_CAP_TILE_PROMPT,
         _DFLASH_CAPPED_TILE_PROMPT,
+        18 + 9,  # Mixed decode-prefill profile.
     ]
 
 
@@ -857,6 +876,7 @@ def test_warmup_skips_greedy_profile_without_switch(
         9 * 4,
         _DFLASH_HALF_CAP_TILE_PROMPT,
         _DFLASH_CAPPED_TILE_PROMPT,
+        18 + 9,  # Mixed decode-prefill profile.
     ]
     for output in executions:
         for req in output.scheduled_new_reqs:
@@ -984,9 +1004,37 @@ def test_warmup_skips_compact_profile_when_the_route_is_inactive(
 
     warmup_kernels(runner, executions.append, lambda _: None)
 
-    # Only the ordinary profile: prefill, draft decode, cleanup.
-    assert len(executions) == 3
+    # The ordinary and the mixed decode-prefill profiles: prefill, draft
+    # decode, cleanup each.
+    assert len(executions) == 6
     assert executions[0].total_num_scheduled_tokens == 24
     for output in executions:
         for req in output.scheduled_new_reqs:
             assert req.sampling_params.temperature == 0.9
+
+
+def test_warmup_runs_a_decode_next_to_a_prefill_chunk(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Serving batches a new request's prefill with speculative decodes; the
+    mixed profile builds that step from a request prefilled in two chunks."""
+    runner = _mtp_runner(False)
+    executions: list[Any] = []
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+
+    warmup_kernels(runner, executions.append, lambda _: None)
+
+    steps = runner.num_speculative_steps
+    prompt = 2 * (2 + steps)
+    prefill, mixed, cleanup = executions[-3:]
+    first, second = (req.req_id for req in prefill.scheduled_new_reqs)
+    assert prefill.num_scheduled_tokens == {first: prompt, second: prompt // 2}
+    cached = mixed.scheduled_cached_reqs
+    assert cached.req_ids == [first, second]
+    assert cached.num_computed_tokens == [prompt, prompt // 2]
+    assert cached.num_output_tokens == [1, 0]
+    # The second chunk is longer than a decode query, so the step is mixed.
+    assert mixed.num_scheduled_tokens == {first: 1 + steps, second: prompt // 2}
+    assert prompt // 2 > 1 + steps
+    assert mixed.scheduled_spec_decode_tokens == {first: [0] * steps}
+    assert cleanup.finished_req_ids == {first, second}

@@ -1023,19 +1023,28 @@ class PrefillLane:
             # planned to run is warmed up before the lane is ready. The full
             # tier is in one only when it leaves SMs to the main path. With
             # graphs, every size to capture runs eager first, as the full
-            # tier runs it (sequence-parallel view, prefill semantics).
+            # tier runs it (sequence-parallel view only, prefill semantics);
+            # the chunk limit's warm-up also gives the plain model's peak.
             block = runner.state_block_size
             full = self.tiers[0]
             sizes = sorted(runner.graph_sizes)
-            if not sizes and full.sms < full.total_sms:
-                sizes = aligned_chunk_sizes(self.full_chunk_limit, block)
-            if runner.graph_sizes:
+            warmup = runner.warmup
+            if sizes:
                 runner.full_tier_mode = CUDAGraphMode.NONE
+                warmup = runner._warmup_chunk
+            elif full.sms < full.total_sms:
+                sizes = (
+                    full_tier_chunk_sizes(
+                        self.full_chunk_limit, self.chunk_limit, block
+                    )
+                    if block
+                    else [self.full_chunk_limit]
+                )
             try:
                 peak = runner.warmup(self.full_chunk_limit, False)
                 for size in sizes:
                     if size != self.full_chunk_limit:
-                        peak = max(peak, runner.warmup(size, False))
+                        peak = max(peak, warmup(size, False))
             finally:
                 runner.full_tier_mode = None
             peak = max(peak, self._warm_restricted_tiers(False))

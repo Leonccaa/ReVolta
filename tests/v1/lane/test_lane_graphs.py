@@ -288,6 +288,12 @@ def test_startup_warms_up_then_captures_into_its_own_pool(monkeypatch):
         return 900 * MiB
 
     runner.warmup = warmup
+
+    def sp_warmup(num_tokens, profile):
+        events.append(("sp", num_tokens, runner.full_tier_mode))
+        return 900 * MiB
+
+    runner._warmup_chunk = sp_warmup
     runner.capture = lambda n: events.append(("capture", n))
     lane.runner = runner
     lane.runtime = SimpleNamespace(call=lambda fn: fn(), serve=lambda: None)
@@ -298,9 +304,9 @@ def test_startup_warms_up_then_captures_into_its_own_pool(monkeypatch):
     restricted = [("eager", n, None) for n in [8192, *(1072 * k for k in range(1, 8))]]
     assert events == [
         ("eager", 8192, NONE),
-        ("eager", 1072, NONE),
-        ("eager", 2144, NONE),
-        ("eager", 3216, NONE),
+        ("sp", 1072, NONE),
+        ("sp", 2144, NONE),
+        ("sp", 3216, NONE),
         *restricted,
         "freeze",
         "lock",

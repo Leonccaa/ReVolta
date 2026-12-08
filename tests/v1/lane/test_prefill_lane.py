@@ -703,7 +703,7 @@ def test_kv_only_draft_reserves_only_its_top_k_buffers(monkeypatch):
         def __init__(self):
             torch.nn.Module.__init__(self)
 
-        def reserve_native_prefill_workspace(self, tokens):
+        def reserve_lane_native_prefill_workspace(self, tokens):
             seen.append(("gdn", tokens, False))
 
     class _Model(torch.nn.Module):
@@ -722,6 +722,38 @@ def test_kv_only_draft_reserves_only_its_top_k_buffers(monkeypatch):
     seen.clear()
     qwen4._reserve_lane_buffers(_Model(True), 8192)
     assert seen == [("qsa", 8192, True)]
+
+
+@pytest.mark.parametrize(
+    "backend, original, reserved",
+    [
+        # TP4 Qwen4: K4/V8, at its own V heads.
+        ("flashqla_sm70", True, [(8192, 8)]),
+        # Triton GDN, or FlashQLA through its VLK kernels: no native prefill.
+        ("triton", True, []),
+        ("flashqla_sm70", False, []),
+    ],
+)
+def test_lane_gdn_reserve_follows_the_native_prefill(
+    monkeypatch, backend, original, reserved
+):
+    from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as gdn
+
+    seen: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        gdn, "_sm70_native_gdn_prefill_workspace", lambda t, h: seen.append((t, h))
+    )
+    monkeypatch.setattr(
+        gdn, "_sm70_flashqla_original_prefill_enabled", lambda: original
+    )
+    layer = object.__new__(gdn.QwenGatedDeltaNetAttention)
+    torch.nn.Module.__init__(layer)
+    layer.num_k_heads, layer.num_v_heads, layer.tp_size = 16, 32, 4
+    layer.head_k_dim = layer.head_v_dim = 128
+    layer._sm70_native_prefill = True
+    layer.gdn_prefill_backend = backend
+    layer.reserve_lane_native_prefill_workspace(8192)
+    assert seen == reserved
 
 
 @pytest.mark.parametrize(

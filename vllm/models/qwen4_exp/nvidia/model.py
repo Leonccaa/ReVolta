@@ -2321,7 +2321,7 @@ def _reserve_lane_buffers(model: nn.Module, max_tokens: int) -> None:
         if isinstance(module, Qwen4ExpQSAAttention):
             module.reserve_lane_buffers(max_tokens, kv_only=kv_only)
         elif isinstance(module, QwenGatedDeltaNetAttention) and not kv_only:
-            module.reserve_native_prefill_workspace(max_tokens)
+            module.reserve_lane_native_prefill_workspace(max_tokens)
         elif isinstance(module, FusedMoE) and not kv_only:
             kernel = module.quant_method.moe_kernel
             experts = kernel.fused_experts if kernel is not None else None

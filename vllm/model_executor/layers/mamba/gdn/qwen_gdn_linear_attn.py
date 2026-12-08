@@ -2670,22 +2670,20 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and envs.VLLM_SM70_GDN_NATIVE_PREFILL
             and flashnext_prefill_ops.has_sm70_flashnext_prefill_ops()
         )
-        # The native prefill's workspace heads, when it may run.
-        self._sm70_native_prefill_ws_heads = (
-            (max(12, local_heads[1]) if qwen4_head_geometry else 12)
-            if (
-                is_sm70
-                and vllm_config.use_v2_model_runner
-                and envs.VLLM_SM70_GDN_NATIVE_PREFILL
-                and flashnext_prefill_ops.has_sm70_flashnext_prefill_ops()
+        # Whether the native prefill may run.
+        self._sm70_native_prefill = (
+            is_sm70
+            and vllm_config.use_v2_model_runner
+            and envs.VLLM_SM70_GDN_NATIVE_PREFILL
+            and flashnext_prefill_ops.has_sm70_flashnext_prefill_ops()
+        )
+        if self._sm70_native_prefill:
+            # Reserve before memory profiling and graph capture. Each layer
+            # requests the same capacity from the worker's shared workspace.
+            _sm70_native_gdn_prefill_workspace(
+                vllm_config.scheduler_config.max_num_batched_tokens,
+                max(12, local_heads[1]) if qwen4_head_geometry else 12,
             )
-            else None
-        )
-        # Reserve before memory profiling and graph capture. Each layer
-        # requests the same capacity from the worker's shared workspace.
-        self.reserve_native_prefill_workspace(
-            vllm_config.scheduler_config.max_num_batched_tokens
-        )
         self._sm70_spec_cache_stride = 1
         if vllm_config.speculative_config is not None:
             self._sm70_spec_cache_stride = max(
@@ -4208,13 +4206,18 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             out.copy_(kernel_out)
         return out.unsqueeze(0)
 
-    def reserve_native_prefill_workspace(self, tokens: int) -> None:
-        """Grow the current workspace to the native prefill's scratch for
-        ``tokens`` tokens, when that prefill may run."""
-        if self._sm70_native_prefill_ws_heads is not None:
-            _sm70_native_gdn_prefill_workspace(
-                tokens, self._sm70_native_prefill_ws_heads
-            )
+    def reserve_lane_native_prefill_workspace(self, tokens: int) -> None:
+        """A prefill lane's: only when its prefill takes the native kernel
+        (flashqla_sm70_chunk_gated_delta_rule), at this layer's V heads."""
+        heads = (self.num_k_heads // self.tp_size, self.num_v_heads // self.tp_size)
+        if (
+            self._sm70_native_prefill
+            and self.gdn_prefill_backend == "flashqla_sm70"
+            and _sm70_flashqla_original_prefill_enabled()
+            and heads in _SM70_NATIVE_GDN_HEADS
+            and self.head_k_dim == self.head_v_dim == 128
+        ):
+            _sm70_native_gdn_prefill_workspace(tokens, heads[1])
 
     def forward(
         self,

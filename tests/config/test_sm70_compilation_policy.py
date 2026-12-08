@@ -179,7 +179,10 @@ def _config(**overrides: object) -> SimpleNamespace:
         cache_config=SimpleNamespace(cache_dtype="auto"),
         attention_config=SimpleNamespace(backend=None),
         scheduler_config=SimpleNamespace(max_num_seqs=10, max_num_batched_tokens=2048),
-        kernel_config=SimpleNamespace(ir_op_priority=SimpleNamespace()),
+        kernel_config=SimpleNamespace(
+            ir_op_priority=SimpleNamespace(),
+            sm70_graph_sizes=SimpleNamespace(decode_request_sizes=(1, 2, 4, 8, 16, 32)),
+        ),
         compilation_config=SimpleNamespace(**compilation),
         use_v2_model_runner=False,
         is_speculative_draft=False,

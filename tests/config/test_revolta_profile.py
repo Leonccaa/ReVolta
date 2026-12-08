@@ -6,6 +6,7 @@ import ast
 import importlib.util
 import json
 import os
+from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -15,6 +16,7 @@ import pytest
 import torch
 
 from vllm import envs
+from vllm.config.kernel import Sm70QsaTuningConfig
 from vllm.revolta_profiles import qwen_qsa
 from vllm.revolta_profiles.qwen4_35b_a3b import Qwen4_35BA3BProfile
 
@@ -591,7 +593,11 @@ def test_qwen4_35b_mtp_decode_route_override_survives(profile, monkeypatch):
 
 def test_qwen4_35b_spec_kernel_defaults_keep_explicit_values():
     from vllm import revolta_profile
-    from vllm.config.kernel import KernelConfig
+    from vllm.config.kernel import (
+        KernelConfig,
+        Sm70GdnTuningConfig,
+        Sm70PleTuningConfig,
+    )
 
     def config(method, **kernel):
         return SimpleNamespace(
@@ -605,7 +611,11 @@ def test_qwen4_35b_spec_kernel_defaults_keep_explicit_values():
             config.kernel_config, Qwen4_35BA3BProfile.kernel_config_defaults(config)
         )
 
-    assert not Qwen4_35BA3BProfile.kernel_config_defaults(config(None))
+    assert Qwen4_35BA3BProfile.kernel_config_defaults(config(None)) == {
+        "sm70_gdn_tuning": Sm70GdnTuningConfig(),
+        "sm70_ple_tuning": Sm70PleTuningConfig(),
+        **qwen_qsa.sm70_qsa_tuning_defaults(),
+    }
     assert Qwen4_35BA3BProfile.kernel_config_defaults(config("dflash"))
     resolved = config("mtp", sm70_qsa_input_batch=False)
     values = apply(resolved)
@@ -2270,10 +2280,32 @@ def test_engineargs_nvlink_profile(
     if case in ("pcie", "denied"):
         assert audit["config_values"] == {
             "enable_hc_sp": {"value": True, "source": "profile"},
+            "sm70_gdn_tuning": {
+                "value": {
+                    "tail_copy_tokens": [5, 20],
+                    "mixed_qkv_verify_max_tokens": 16,
+                    "mixed_qkv_verify_tail_copy_tokens": [20],
+                    "wide_max_tokens": 64,
+                },
+                "source": "profile",
+            },
+            "sm70_ple_tuning": {
+                "value": {
+                    "ngram_max_tokens": 32,
+                    "ngram_wide_max_tokens": 48,
+                    "ngram_max_requests": 32,
+                    "ngram_cpu_max_tokens": 16,
+                },
+                "source": "profile",
+            },
             "sm70_qsa_paged_int8_h12": {"value": False, "source": "upstream_default"},
             "sm70_skinny_moe": {"value": True, "source": "upstream_default"},
             "sm70_sparse_target_sampling": {
                 "value": "device_top64",
+                "source": "profile",
+            },
+            "sm70_qsa_tuning": {
+                "value": asdict(Sm70QsaTuningConfig()),
                 "source": "profile",
             },
         }
@@ -3096,3 +3128,15 @@ def test_lane_main_coresident_sms(profile_name, expected, tp, reserve, mode):
         "post_kv_reserve_mib": reserve,
     }
     assert profile[profile_name].prefill_lane_defaults(ctx) == lane
+
+
+def test_sm70_sizing_groups_leave_the_hash_at_defaults():
+    from vllm.config.kernel import KernelConfig, Sm70GraphSizesConfig
+
+    base = KernelConfig().compute_hash()
+    explicit = KernelConfig(sm70_graph_sizes=Sm70GraphSizesConfig()).compute_hash()
+    assert explicit == base
+    tuned = KernelConfig(
+        sm70_graph_sizes={"decode_request_sizes": [1, 2, 4]}
+    ).compute_hash()
+    assert tuned != base

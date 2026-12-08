@@ -12,7 +12,7 @@ pytestmark = pytest.mark.skip_global_cleanup
 
 def _setup(monkeypatch, enabled):
     monkeypatch.setattr(qsa_ops, "_SM70_INDEXER_CUBLAS", True)
-    monkeypatch.setattr(qsa_ops, "_SM70_INDEXER_CUBLAS_MIN_ROWS", 512)
+    monkeypatch.setattr(envs, "VLLM_SM70_QSA_INDEXER_CUBLAS_MIN_ROWS", "512")
     monkeypatch.setattr(qsa_ops, "_SM70_QSA_SHORT_APPEND", enabled)
     monkeypatch.setattr(
         qsa_ops.current_platform,

@@ -168,6 +168,19 @@ def _default_pairwise_min_kib(nvlink: bool | None) -> int | None:
     return None if nvlink else 1024
 
 
+def _default_concurrent_min_kib(nvlink: bool | None) -> int | None:
+    """prefill_lane_config.peer_copy_concurrent_min_kib when unset: 2048 where
+    every pair of TP GPUs has NVLink (``nvlink`` from _peer_access, else the
+    main path's custom all-reduce mode), else off. On four NVLink V100s an
+    idle 64K-token prompt reached its first token 0.37 s sooner with it."""
+    if nvlink is None:
+        from vllm.distributed.parallel_state import get_tp_group
+
+        ca_comm = getattr(get_tp_group().device_communicator, "ca_comm", None)
+        nvlink = ca_comm is not None and ca_comm.interconnect_mode == "nvlink"
+    return 2048 if nvlink else None
+
+
 class _CommTimer:
     """Debug (prefill_lane_config.comm_timing): wall time the lane thread
     spends inside its collectives and between consecutive ones."""
@@ -738,7 +751,10 @@ class PrefillLane:
             if pairwise_kib:
                 peer_copy["pairwise_min_bytes"] = pairwise_kib << 10
             concurrent_kib = config.peer_copy_concurrent_min_kib
-            if concurrent_kib is not None:
+            if concurrent_kib is None:
+                concurrent_kib = _default_concurrent_min_kib(nvlink)
+            # 0 turns it off here; the backend's 0 would mean every size.
+            if concurrent_kib:
                 peer_copy["concurrent_min_bytes"] = concurrent_kib << 10
             tp_lane = init_tp_lane_group(peer_copy=peer_copy)
             logger.info(
@@ -746,7 +762,9 @@ class PrefillLane:
                 "concurrent pulls %s).",
                 tp_lane.unique_name,
                 f"from {pairwise_kib} KiB" if pairwise_kib else "off",
-                "off" if concurrent_kib is None else f"from {concurrent_kib} KiB",
+                f"on the full tier from {concurrent_kib} KiB"
+                if concurrent_kib
+                else "off",
             )
         else:
             # Lane NCCL kernels hold their SMs (one CTA each on V100) while
@@ -968,6 +986,12 @@ class PrefillLane:
                         tier,
                         self.main_load,
                     )
+                    # Full tier only: see peer_copy_concurrent_min_kib.
+                    from vllm.distributed.parallel_state import (
+                        set_tp_lane_concurrent,
+                    )
+
+                    set_tp_lane_concurrent(tier == 0)
                     try:
                         if self._comm_timer is not None:
                             self._comm_timer.start_chunk()

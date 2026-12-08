@@ -4,10 +4,8 @@
 import pytest
 
 from vllm import envs
-from vllm.models.qwen4_exp.nvidia.ops.sm70_qsa_tuning import (
-    SM70_QSA_TUNING,
-    legacy_qsa_tuning,
-)
+from vllm.config.kernel import Sm70QsaTuningConfig
+from vllm.models.qwen4_exp.nvidia.ops.sm70_qsa_tuning import sm70_qsa_tuning
 
 
 @pytest.mark.parametrize(
@@ -27,14 +25,14 @@ def test_legacy_parser_and_unset_tuning_are_preserved(
     name, field, override, monkeypatch
 ):
     envs.disable_envs_cache()
-    default = getattr(SM70_QSA_TUNING, field)
+    default = getattr(Sm70QsaTuningConfig(), field)
     monkeypatch.delenv(name, raising=False)
     if override is not None:
         monkeypatch.setenv(name, override)
     if override == "invalid":
         with pytest.raises(ValueError):
-            legacy_qsa_tuning(name, default)
+            sm70_qsa_tuning()
     else:
-        assert legacy_qsa_tuning(name, default) == (
+        assert getattr(sm70_qsa_tuning(), field) == (
             default if override is None else int(override)
         )

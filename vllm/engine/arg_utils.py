@@ -2030,15 +2030,19 @@ class EngineArgs:
         decode_query_len = (
             int(self.speculative_config.get("num_speculative_tokens") or 0) + 1
         )
+        graph_sizes = self.kernel_config.sm70_graph_sizes
         if envs.VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS:
             sizes = _sm70_mtp_cudagraph_capture_sizes(
-                self.max_num_seqs, decode_query_len
+                self.max_num_seqs,
+                decode_query_len,
+                graph_sizes=graph_sizes,
             )
         else:
             graph_mode = self.compilation_config.cudagraph_mode
             sizes = _sm70_speculative_cudagraph_capture_sizes(
                 self.max_num_seqs,
                 decode_query_len,
+                graph_sizes=graph_sizes,
                 include_mixed_prefill=(
                     self.mixed_prefill_step_latency_ms > 0
                     and (graph_mode is None or graph_mode.has_piecewise_cudagraphs())

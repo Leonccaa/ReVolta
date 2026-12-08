@@ -19,7 +19,11 @@ from vllm import envs
 from vllm.config import VllmConfig
 from vllm.distributed.parallel_state import get_dp_group, get_tp_group
 from vllm.logger import init_logger
-from vllm.model_executor.kernels.ple.host_result import HostResultRegion
+from vllm.model_executor.kernels.ple.host_result import (
+    HostResultRegion,
+    clear_host_flags,
+    wait_host_results,
+)
 from vllm.model_executor.layers.ple_offload_layer import (
     CpuGpuSemaphore,
     PleOffloadLayer,
@@ -445,7 +449,19 @@ class _Channel:
             return
         if envs.VLLM_SM70_QWEN38_HYBRID_PLE and use_local_model:
             return
+        if self.index == MAIN_CHANNEL:
+            self._launch(num_reqs, num_tokens)
+            return
+        flags = [region.flag for region in self.host_result_regions.values()]
+        # A lane chunk that failed after its results arrived never released
+        # them; its stream has synchronized since, and the worker has nothing
+        # else in flight for this channel.
+        clear_host_flags(flags)
         self._launch(num_reqs, num_tokens)
+        # A lane waits for the worker here, on the CPU: a wait on its stream
+        # could hold back the main path where the two share a hardware queue.
+        # The forward's stream waits then pass at once.
+        wait_host_results(flags)
 
     def signal_dummy_outputs(self, num_tokens: int) -> None:
         """Locally satisfy PLE waits for dummy and capture forwards."""
@@ -590,7 +606,8 @@ class PleOffloadConnector:
         """Bind the lane runner's inputs to the lane channel and return it.
 
         The channel offers the same prepare_forward / release_outputs /
-        signal_dummy_outputs calls as this connector, plus its ``io``.
+        signal_dummy_outputs calls as this connector, plus its ``io``. Its
+        prepare_forward returns once the worker's results are there.
         """
         lane = self._lane
         assert lane is not None, "the PLE lane channel is reserved at load time"
@@ -639,7 +656,12 @@ class PleOffloadConnector:
                     )
                     region = None
                     reason = None
-                    if mode != "cuda":
+                    if channel is not self._main:
+                        # The lane reads its ready flags on the CPU (see
+                        # _Channel.prepare_forward), so they are in host
+                        # memory whatever the main channel uses.
+                        region = HostResultRegion.create(output_buffer)
+                    elif mode != "cuda":
                         if vllm_config.speculative_config is not None:
                             reason = "speculative_transport_not_qualified"
                         elif envs.VLLM_SM70_QWEN38_HYBRID_PLE:

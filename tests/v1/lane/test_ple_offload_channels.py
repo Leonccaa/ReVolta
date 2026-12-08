@@ -277,6 +277,37 @@ def test_lane_channel_requests_carry_its_channel(monkeypatch):
     assert pending.request == PleOffloadRequest(0, 3, 1, channel=LANE_CHANNEL)
 
 
+def test_lane_channel_waits_on_the_cpu_for_its_results(monkeypatch):
+    from vllm.model_executor.kernels.ple.host_result import publish_host_flag
+    from vllm.v1.ple_offload import connector
+
+    monkeypatch.setattr(connector.envs, "VLLM_SM70_QWEN38_HYBRID_PLE", False)
+    # Left set by an earlier chunk that failed in its forward: not this
+    # chunk's result.
+    flag = torch.ones(16, dtype=torch.int32).share_memory_()
+    lane = _channel(monkeypatch, LANE_CHANNEL)
+    lane.host_result_regions = {"ple": SimpleNamespace(flag=flag)}
+    published = threading.Event()
+
+    def publish():
+        published.set()
+        publish_host_flag(flag)
+
+    # The worker publishes some time after the request is queued.
+    monkeypatch.setattr(
+        lane,
+        "_launch",
+        lambda num_reqs, num_tokens: threading.Timer(0.05, publish).start(),
+    )
+    lane.prepare_forward(1, 3, dummy_run=False)
+    assert published.is_set() and flag[0].item() == 1
+
+    # The main path keeps waiting on its stream, where the forward overlaps.
+    main = _channel(monkeypatch, MAIN_CHANNEL)
+    monkeypatch.setattr(main, "_launch", lambda num_reqs, num_tokens: None)
+    main.prepare_forward(1, 3, dummy_run=False)
+
+
 def _async_channel(monkeypatch, index: int, depth: int):
     """A channel with MRV2 (CUDA-input) staging and ``depth`` D2H events."""
     channel = _channel(monkeypatch, index)

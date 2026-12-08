@@ -127,10 +127,11 @@ class PrefillLaneConfig:
     main path. Only ``peer_copy``'s abort makes every rank fail a lane job
     together after a failure on one rank: NCCL ignores it, so in the ``nccl``
     mode the other ranks may wait in a collective that rank never joins.
-    ``peer_copy`` needs peer access between the TP GPUs and does not cover
-    the PLE CPU offload worker (``VLLM_PLE_CPU_OFFLOAD=1`` or the PLE disk
-    cascade); the lane then stays off. PLE tables read from pinned host
-    memory are unaffected."""
+    ``peer_copy`` needs peer access between the TP GPUs. With the PLE CPU
+    offload worker (``VLLM_PLE_CPU_OFFLOAD=1``, the table in the worker's
+    memory or on disk, or the PLE disk cascade) the lane is experimental: it
+    waits on the CPU for the worker's results before it queues each chunk, so
+    the main path is not held back by that wait."""
 
     peer_copy_one_step_kib: int | None = Field(default=None, ge=0)
     """With ``comm_backend="peer_copy"``: all-reduces up to this size take one
@@ -158,8 +159,11 @@ class PrefillLaneConfig:
     GPU reads its peers at the same time, one copy stream each, instead of one
     after another. Where every pair of GPUs has its own link (NVLink) that
     uses several links at once; on PCIe the reads share one link and gain
-    nothing. Exchanges in pairs (``peer_copy_pairwise_min_kib``) read one peer
-    per round and are not affected. None: off."""
+    nothing. Only chunks on the full SM tier (the main path idle) do it: with
+    the main path busy it gained nothing and the main path's first tokens came
+    later. Exchanges in pairs (``peer_copy_pairwise_min_kib``) read one peer
+    per round and are not affected. None: when the lane starts, 2048 where
+    every pair of TP GPUs has NVLink, else off. 0 turns it off."""
 
     gil_switch_interval_s: float | None = Field(default=None, gt=0)
     """Python thread switch interval (``sys.setswitchinterval``) the worker

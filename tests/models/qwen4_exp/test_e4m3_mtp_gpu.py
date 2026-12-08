@@ -85,7 +85,7 @@ def test_e4m3_multi_row_verify_matches_reference(rows, monkeypatch):
     )
     # Actual: enable the >16-row grouped-page4 + XQA-page4 split.
     monkeypatch.setattr(qsa_ops, "_SM70_QSA_XQA_PAGE4", True)
-    monkeypatch.setattr(qsa_ops, "_SM70_QSA_XQA_PAGE4_MIN_ROWS", 16)
+    monkeypatch.setattr(qsa_ops.envs, "VLLM_SM70_QSA_XQA_PAGE4_MIN_ROWS", "16")
     monkeypatch.setattr(qsa_ops, "_SM70_QSA_GROUPED_PAGE4", True)
     actual = qsa_sparse_paged_attention(
         query,
@@ -143,7 +143,7 @@ def test_e4m3_multi_request_verify_split(monkeypatch):
         **kwargs,
     )
     monkeypatch.setattr(qsa_ops, "_SM70_QSA_XQA_PAGE4", True)
-    monkeypatch.setattr(qsa_ops, "_SM70_QSA_XQA_PAGE4_MIN_ROWS", 4096)
+    monkeypatch.setattr(qsa_ops.envs, "VLLM_SM70_QSA_XQA_PAGE4_MIN_ROWS", "4096")
     monkeypatch.setattr(qsa_ops, "_SM70_QSA_GROUPED_PAGE4", True)
     actual = qsa_sparse_paged_attention(
         query,
@@ -186,7 +186,7 @@ def test_e4m3_verify_cuda_graph_replay(monkeypatch):
         v_scale=v_scale,
     )
     monkeypatch.setattr(qsa_ops, "_SM70_QSA_XQA_PAGE4", True)
-    monkeypatch.setattr(qsa_ops, "_SM70_QSA_XQA_PAGE4_MIN_ROWS", 16)
+    monkeypatch.setattr(qsa_ops.envs, "VLLM_SM70_QSA_XQA_PAGE4_MIN_ROWS", "16")
     monkeypatch.setattr(qsa_ops, "_SM70_QSA_GROUPED_PAGE4", True)
 
     eager = qsa_sparse_paged_attention(

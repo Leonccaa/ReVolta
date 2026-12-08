@@ -48,7 +48,7 @@ def _query(rows=3, heads=6):
 def test_fp16_page4_prefill_admission(rows, heads, prefill, expected, monkeypatch):
     monkeypatch.setattr(ops.current_platform, "is_device_capability", lambda _: True)
     monkeypatch.setattr(ops, "_SM70_QSA_XQA_PAGE4", True)
-    monkeypatch.setattr(ops, "_SM70_QSA_XQA_PAGE4_MIN_ROWS", 64)
+    monkeypatch.setattr(ops.envs, "VLLM_SM70_QSA_XQA_PAGE4_MIN_ROWS", "64")
     monkeypatch.setattr(ops, "_SM70_QSA_GROUPED_PAGE4", True)
     monkeypatch.setattr(ops, "_qsa_grouped_page4_supported", lambda *_: True)
     monkeypatch.setitem(

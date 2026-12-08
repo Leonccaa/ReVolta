@@ -19293,7 +19293,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SM70_QSA_INDEXER_CUBLAS_MIN_ROWS": env_var(
         lambda: os.getenv("VLLM_SM70_QSA_INDEXER_CUBLAS_MIN_ROWS"),
         description=(
-            "Legacy override for SM70_QSA_TUNING.cublas_min_rows. The operator "
+            "Legacy override for sm70_qsa_tuning.cublas_min_rows. The operator "
             "tuning table uses 512 when unset; retain this alias only to "
             "replay old tuning during one released compatibility cycle. Remove in "
             "1.5.2."
@@ -19313,7 +19313,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SM70_QSA_INDEXER_CUBLAS_MIN_SCORE_ELEMENTS": env_var(
         lambda: os.getenv("VLLM_SM70_QSA_INDEXER_CUBLAS_MIN_SCORE_ELEMENTS"),
         description=(
-            "Legacy override for SM70_QSA_TUNING.cublas_min_score_elements. "
+            "Legacy override for sm70_qsa_tuning.cublas_min_score_elements. "
             "The operator tuning table uses 1048576 when unset; retain this "
             "alias only to replay old tuning during the 1.5.1 compatibility "
             "cycle. Remove after one released compatibility version."
@@ -19333,7 +19333,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SM70_QSA_INDEXER_SCORE_TILE_MB": env_var(
         lambda: os.getenv("VLLM_SM70_QSA_INDEXER_SCORE_TILE_MB"),
         description=(
-            "Legacy override for SM70_QSA_TUNING.score_tile_mb. The operator "
+            "Legacy override for sm70_qsa_tuning.score_tile_mb. The operator "
             "tuning table uses 64 when unset; retain this alias only to replay "
             "old tuning during one released compatibility cycle. Remove after "
             "one released compatibility version."
@@ -19418,7 +19418,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SM70_QSA_XQA_PAGE4_MIN_ROWS": env_var(
         lambda: os.getenv("VLLM_SM70_QSA_XQA_PAGE4_MIN_ROWS"),
         description=(
-            "Legacy override for SM70_QSA_TUNING.xqa_page4_min_rows. The "
+            "Legacy override for sm70_qsa_tuning.xqa_page4_min_rows. The "
             "operator tuning table uses 64 when unset; retain this alias only "
             "to replay old tuning during one released compatibility cycle. Remove "
             "in 1.5.2."

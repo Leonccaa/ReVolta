@@ -45,6 +45,7 @@ from vllm.utils.gc_utils import (
     maybe_attach_gc_debug_callback,
 )
 from vllm.utils.hashing import get_hash_fn_by_name
+from vllm.utils.mem_utils import format_gib
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.utils.system_utils import decorate_logs, set_process_title
 from vllm.utils.watch_dog import get_watch_dog, start_watch_dog
@@ -327,6 +328,41 @@ class EngineCore:
         enable_envs_cache()
 
     @instrument(span_name="Prepare model")
+    def _kv_cache_configs_without_lane_if_needed(
+        self,
+        vllm_config: VllmConfig,
+        kv_cache_specs: list,
+        available_gpu_memory: list[int],
+    ) -> list[KVCacheConfig]:
+        """The KV cache configs; when they fail with the prefill lane on (the
+        KV cache would not hold a max_model_len request), turn the lane off on
+        every worker, give back what it held and try once more. The lane never
+        makes a configuration that starts without it fail to start."""
+        try:
+            return get_kv_cache_configs(
+                vllm_config, kv_cache_specs, available_gpu_memory
+            )
+        except ValueError as error:
+            if not vllm_config.prefill_lane_config.enabled:
+                raise
+            freed = self.model_executor.collective_rpc("drop_prefill_lane")
+            if not any(freed):
+                raise
+            logger.warning(
+                "Prefill lane disabled: the KV cache would not hold a "
+                "max_model_len request with it (%s). The lane took %s GiB per "
+                "rank; trying again without it.",
+                str(error).splitlines()[0],
+                format_gib(max(freed)),
+            )
+            available_gpu_memory = [
+                memory + lane for memory, lane in zip(available_gpu_memory, freed)
+            ]
+            self.available_gpu_memory_for_kv_cache = available_gpu_memory[0]
+            return get_kv_cache_configs(
+                vllm_config, kv_cache_specs, available_gpu_memory
+            )
+
     def _initialize_kv_caches(self, vllm_config: VllmConfig) -> KVCacheConfig:
         start = time.time()
 
@@ -356,7 +392,7 @@ class EngineCore:
         # Track max_model_len before KV cache config to detect auto-fit changes
         max_model_len_before = vllm_config.model_config.max_model_len
 
-        kv_cache_configs = get_kv_cache_configs(
+        kv_cache_configs = self._kv_cache_configs_without_lane_if_needed(
             vllm_config, kv_cache_specs, available_gpu_memory
         )
 

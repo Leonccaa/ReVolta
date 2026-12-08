@@ -69,6 +69,7 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
         # request's time per output token 16% lower but the median 6%
         # (1.5 ms) higher, memory the same.
         return {
+            "enabled": True,
             "main_coresident_sms": 20,
             "chunk_tokens": 8192,
             # Long prompts take turns in the lane (capped at max_num_seqs).

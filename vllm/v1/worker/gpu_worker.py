@@ -130,6 +130,7 @@ class Worker(WorkerBase):
     # lane jobs this worker could not take, to be reported failed.
     _prefill_lane: Any | None = None
     _lane_rejected: frozenset[int] = frozenset()
+    _lane_held_bytes = 0
 
     def __init__(
         self,
@@ -618,8 +619,15 @@ class Worker(WorkerBase):
             # lane keeps allocated counts as warm-up residual below.
             from vllm.v1.lane.prefill import PrefillLane
 
+            lane_before = torch.accelerator.memory_allocated(self.device)
             self._prefill_lane = PrefillLane.create(
                 cast(Any, self.model_runner), self.vllm_config
+            )
+            # What the lane keeps allocated (its buffers, workspaces and the
+            # placeholder for after the KV cache): counted below as warm-up
+            # residual, so taken from the KV cache.
+            self._lane_held_bytes = (
+                torch.accelerator.memory_allocated(self.device) - lane_before
             )
 
         kv_cache_memory_bytes = self.cache_config.kv_cache_memory_bytes
@@ -792,6 +800,14 @@ class Worker(WorkerBase):
             "Available KV cache memory: %s GiB",
             format_gib(self.available_kv_cache_memory_bytes),
         )
+        if self._prefill_lane is not None:
+            logger.info(
+                "Prefill lane takes %s GiB from the KV cache on this rank "
+                "(%s GiB held, %s GiB activation peak beside the main forward).",
+                format_gib(self._lane_held_bytes + self._prefill_lane.activation_peak),
+                format_gib(self._lane_held_bytes),
+                format_gib(self._prefill_lane.activation_peak),
+            )
         if envs.VLLM_SM70_LOG_MEMORY_PEAKS:
             logger.info(
                 "Memory budget: requested %s GiB = weights %s + torch peak "
@@ -1471,6 +1487,26 @@ class Worker(WorkerBase):
             )
 
         return None
+
+    def drop_prefill_lane(self) -> int:
+        """Turn the lane off before the KV cache exists (engine start-up RPC,
+        when the KV cache would not hold a max_model_len request with it).
+        Returns the bytes this gives back to the KV cache: what the lane
+        freed and its activation peak, which profiling counted. Memory it
+        keeps for the process (e.g. peer-copy staging) is not counted."""
+        lane = self._prefill_lane
+        if lane is None:
+            return 0
+        before = torch.accelerator.memory_allocated(self.device)
+        peak = lane.activation_peak
+        lane.shutdown()
+        lane._release_restricted_tiers()
+        self._prefill_lane = None
+        del lane
+        gc.collect()
+        torch.accelerator.empty_cache()
+        freed = max(0, before - torch.accelerator.memory_allocated(self.device))
+        return freed + peak
 
     def prefill_lane_running(self) -> bool:
         """Whether this worker's prefill lane started (engine start-up RPC)."""

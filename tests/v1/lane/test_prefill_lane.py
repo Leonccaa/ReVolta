@@ -1077,7 +1077,7 @@ def _fake_main(model, enabled=True):
         model_config=SimpleNamespace(enable_return_routed_experts=False),
         kv_transfer_config=None,
         speculative_config=None,
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=8192),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8192, max_num_seqs=16),
         parallel_config=SimpleNamespace(cpu_distributed_timeout_seconds=None),
     )
     main = SimpleNamespace(model=model, speculator=None, _ple_offload_connector=None)
@@ -1726,7 +1726,7 @@ def test_small_chunk_limit_turns_the_lane_off():
         model_config=SimpleNamespace(enable_return_routed_experts=False),
         kv_transfer_config=None,
         speculative_config=None,
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=256),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=256, max_num_seqs=16),
         prefill_lane_config=SimpleNamespace(
             enabled=True, chunk_tokens=2048, chunk_tokens_full=None, comm_backend="nccl"
         ),

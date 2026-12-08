@@ -332,7 +332,7 @@ def test_lane_off_schedule_unchanged():
             trace.append((dict(out.num_scheduled_tokens), out.lane_jobs))
         return trace
 
-    assert PrefillLaneConfig().enabled is False
+    assert not PrefillLaneConfig().enabled
     baseline = _scheduler(lane=False)
     assert baseline.lane is None
     trace = run(baseline)

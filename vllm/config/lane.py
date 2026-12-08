@@ -10,6 +10,7 @@ from vllm.v1.lane.jobs import MIN_LANE_CHUNK_TOKENS
 
 # Used where neither the user nor the model profile sets a value.
 _BUILTIN_DEFAULTS = {
+    "enabled": False,
     "min_prompt_tokens": 4096,
     "sm_tiers": [48],
     "chunk_tokens": 2048,
@@ -43,8 +44,13 @@ class PrefillLaneConfig:
     full-GPU steps.
     """
 
-    enabled: bool = False
-    """Hand long prompts to the prefill lane."""
+    enabled: bool | None = None
+    """Hand long prompts to the prefill lane. None takes the model profile's
+    value (on for Qwen4-35B-A3B and Qwen3.8 Flash-Next), else off. Where the
+    lane cannot run (see the start-up log line ``Prefill lane disabled:``),
+    or where the KV cache would not hold one ``max_model_len`` request with
+    it, it turns itself off at start-up and the server runs without it.
+    ``{"enabled": false}`` turns it off."""
 
     min_prompt_tokens: int | None = Field(default=None, ge=MIN_LANE_CHUNK_TOKENS)
     """Smallest number of prompt tokens left to compute, after the prefix

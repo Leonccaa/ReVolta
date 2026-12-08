@@ -3090,6 +3090,7 @@ def test_lane_main_coresident_sms(profile_name, expected, tp, reserve, mode):
         tensor_parallel_size=tp,
     )
     lane = {
+        "enabled": True,
         "main_coresident_sms": expected,
         "chunk_tokens": 8192,
         "max_jobs": 16,

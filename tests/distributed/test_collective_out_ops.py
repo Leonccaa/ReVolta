@@ -13,7 +13,11 @@ WORLD = 4
 
 
 class _Comm:
-    """Collectives of a fake 4-rank group whose peers hold the same tensor."""
+    """Collectives of a fake 4-rank group whose peers hold the same tensor,
+    their out variants writing the given buffer (as peer copy's do)."""
+
+    def __init__(self):
+        self.calls = []
 
     def all_reduce(self, x):
         return x * WORLD
@@ -23,13 +27,6 @@ class _Comm:
 
     def all_gather(self, x, dim):
         return torch.cat([x] * WORLD, dim)
-
-
-class _DirectComm(_Comm):
-    """A communicator that writes the out buffer itself."""
-
-    def __init__(self):
-        self.calls = []
 
     def all_reduce_out(self, x, out):
         self.calls.append("all_reduce_out")
@@ -65,13 +62,10 @@ def _expected(x):
     }
 
 
-@pytest.mark.parametrize("direct", [False, True])
 @pytest.mark.parametrize("emit", [False, True])
 def test_group_collectives_match_with_and_without_out_variants(
-    group, monkeypatch, direct, emit
+    group, monkeypatch, emit
 ):
-    if direct:
-        group.device_communicator = _DirectComm()
     group.emit_out_ops = emit
     called: list[str] = []
 
@@ -99,12 +93,9 @@ def test_group_collectives_match_with_and_without_out_variants(
     assert called == [
         n + suffix for n in ("all_reduce", "reduce_scatter", "all_gather")
     ]
-    if direct and emit:
-        assert group.device_communicator.calls == [
-            "all_reduce_out",
-            "reduce_scatter_out",
-            "all_gather_out",
-        ]
+    assert group.device_communicator.calls == (
+        ["all_reduce_out", "reduce_scatter_out", "all_gather_out"] if emit else []
+    )
 
 
 def test_out_variants_write_the_given_buffer(group):

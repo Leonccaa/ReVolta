@@ -21,6 +21,7 @@ from vllm.distributed.parallel_state import get_dp_group, get_tp_group
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.ple.host_result import (
     HostResultRegion,
+    clear_host_flags,
     wait_host_results,
 )
 from vllm.model_executor.layers.ple_offload_layer import (
@@ -90,8 +91,6 @@ class _Channel:
     _input_ids_source: torch.Tensor
     _query_start_loc_source: torch.Tensor
     _ngram_context_source: torch.Tensor | None
-    # Lane channels: how long prepare_forward waits for the worker's results.
-    result_timeout_s: float
 
     def __init__(
         self,
@@ -450,15 +449,19 @@ class _Channel:
             return
         if envs.VLLM_SM70_QWEN38_HYBRID_PLE and use_local_model:
             return
+        if self.index == MAIN_CHANNEL:
+            self._launch(num_reqs, num_tokens)
+            return
+        flags = [region.flag for region in self.host_result_regions.values()]
+        # A lane chunk that failed after its results arrived never released
+        # them; its stream has synchronized since, and the worker has nothing
+        # else in flight for this channel.
+        clear_host_flags(flags)
         self._launch(num_reqs, num_tokens)
-        if self.index != MAIN_CHANNEL:
-            # A lane waits for the worker here, on the CPU: a wait on its
-            # stream could hold back the main path where the two share a
-            # hardware queue. The forward's stream waits then pass at once.
-            wait_host_results(
-                [region.flag for region in self.host_result_regions.values()],
-                self.result_timeout_s,
-            )
+        # A lane waits for the worker here, on the CPU: a wait on its stream
+        # could hold back the main path where the two share a hardware queue.
+        # The forward's stream waits then pass at once.
+        wait_host_results(flags)
 
     def signal_dummy_outputs(self, num_tokens: int) -> None:
         """Locally satisfy PLE waits for dummy and capture forwards."""
@@ -599,18 +602,15 @@ class PleOffloadConnector:
         input_ids_source: torch.Tensor,
         query_start_loc_source: torch.Tensor,
         ngram_context_source: torch.Tensor | None,
-        result_timeout_s: float,
     ) -> _Channel:
         """Bind the lane runner's inputs to the lane channel and return it.
 
         The channel offers the same prepare_forward / release_outputs /
         signal_dummy_outputs calls as this connector, plus its ``io``. Its
-        prepare_forward returns once the worker's results are there, or
-        raises after ``result_timeout_s``.
+        prepare_forward returns once the worker's results are there.
         """
         lane = self._lane
         assert lane is not None, "the PLE lane channel is reserved at load time"
-        lane.result_timeout_s = result_timeout_s
         lane.bind(
             input_ids_source,
             query_start_loc_source,
@@ -660,14 +660,7 @@ class PleOffloadConnector:
                         # The lane reads its ready flags on the CPU (see
                         # _Channel.prepare_forward), so they are in host
                         # memory whatever the main channel uses.
-                        try:
-                            region = HostResultRegion.create(output_buffer)
-                        except (RuntimeError, ValueError) as error:
-                            raise RuntimeError(
-                                "The prefill lane needs mapped host memory for "
-                                f"its PLE results, which failed ({error}); turn "
-                                "the lane or the PLE CPU offload off"
-                            ) from error
+                        region = HostResultRegion.create(output_buffer)
                     elif mode != "cuda":
                         if vllm_config.speculative_config is not None:
                             reason = "speculative_transport_not_qualified"

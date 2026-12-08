@@ -69,19 +69,22 @@ def wait_host_resets(flags: list[torch.Tensor], timeout_s: float = 30) -> None:
         time.sleep(0)
 
 
-def wait_host_results(flags: list[torch.Tensor], timeout_s: float) -> None:
+def clear_host_flags(flags: list[torch.Tensor]) -> None:
+    """Mark results consumed from the CPU (no stream left to do it)."""
+    _, _, store = _atomics()
+    for flag in flags:
+        store(flag.data_ptr(), 0, 3)  # __ATOMIC_RELEASE.
+
+
+def wait_host_results(flags: list[torch.Tensor]) -> None:
     """Wait on the CPU until the producer has published every result.
 
     For a consumer that must not wait on its stream. It sleeps between reads:
-    the caller shares its process (and the GIL) with other work."""
-    functions = _atomics()
-    if functions is None:
-        raise RuntimeError("System 32-bit acquire/release atomics are unavailable")
+    the caller shares its process (and the GIL) with other work. Like the
+    stream wait it replaces, it has no time limit."""
+    _, load, _ = _atomics()
     pointers = [f.data_ptr() for f in flags]
-    deadline = time.monotonic() + timeout_s
-    while any(functions[1](p, 2) != 1 for p in pointers):  # __ATOMIC_ACQUIRE.
-        if time.monotonic() >= deadline:
-            raise TimeoutError("The PLE worker did not publish its result in time")
+    while any(load(p, 2) != 1 for p in pointers):  # __ATOMIC_ACQUIRE.
         time.sleep(0.0002)
 
 

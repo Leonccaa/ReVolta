@@ -34,12 +34,9 @@ def test_host_publication_requires_acknowledgement():
 def test_consumer_waits_on_the_cpu_for_every_result():
     flags = [torch.zeros(16, dtype=torch.int32).share_memory_() for _ in range(2)]
     publish_host_flag(flags[0])
-    with pytest.raises(TimeoutError):
-        wait_host_results(flags, timeout_s=0.01)
     timer = threading.Timer(0.05, publish_host_flag, (flags[1],))
     timer.start()
-    wait_host_results(flags, timeout_s=10)
-    timer.join()
+    wait_host_results(flags)
     assert [f[0].item() for f in flags] == [1, 1]
 
 

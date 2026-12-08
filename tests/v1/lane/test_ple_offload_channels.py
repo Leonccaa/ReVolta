@@ -282,27 +282,25 @@ def test_lane_channel_waits_on_the_cpu_for_its_results(monkeypatch):
     from vllm.v1.ple_offload import connector
 
     monkeypatch.setattr(connector.envs, "VLLM_SM70_QWEN38_HYBRID_PLE", False)
-    flag = torch.zeros(16, dtype=torch.int32).share_memory_()
+    # Left set by an earlier chunk that failed in its forward: not this
+    # chunk's result.
+    flag = torch.ones(16, dtype=torch.int32).share_memory_()
     lane = _channel(monkeypatch, LANE_CHANNEL)
     lane.host_result_regions = {"ple": SimpleNamespace(flag=flag)}
-    lane.result_timeout_s = 10
+    published = threading.Event()
+
+    def publish():
+        published.set()
+        publish_host_flag(flag)
+
     # The worker publishes some time after the request is queued.
     monkeypatch.setattr(
         lane,
         "_launch",
-        lambda num_reqs, num_tokens: threading.Timer(
-            0.05, publish_host_flag, (flag,)
-        ).start(),
+        lambda num_reqs, num_tokens: threading.Timer(0.05, publish).start(),
     )
     lane.prepare_forward(1, 3, dummy_run=False)
-    assert flag[0].item() == 1
-
-    # A worker that does not answer fails the chunk instead of hanging it.
-    flag.zero_()
-    monkeypatch.setattr(lane, "_launch", lambda num_reqs, num_tokens: None)
-    lane.result_timeout_s = 0.01
-    with pytest.raises(TimeoutError):
-        lane.prepare_forward(1, 3, dummy_run=False)
+    assert published.is_set() and flag[0].item() == 1
 
     # The main path keeps waiting on its stream, where the forward overlaps.
     main = _channel(monkeypatch, MAIN_CHANNEL)

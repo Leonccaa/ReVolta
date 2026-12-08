@@ -153,13 +153,6 @@ def _peer_access(
     return results[0]
 
 
-def _peer_wait_timeout_s(config) -> float:
-    """How long a lane job waits for another process (a peer in a collective,
-    the PLE worker's results): it must fail on every rank before the hang
-    check ends the worker."""
-    return min(60.0, (config.hang_timeout_s or 120.0) / 2)
-
-
 def _default_pairwise_min_kib(nvlink: bool | None) -> int | None:
     """prefill_lane_config.peer_copy_pairwise_min_kib when unset: 1024 on
     PCIe (one peer at a time gets each GPU about 10 GiB/s, three at once
@@ -317,7 +310,6 @@ class PrefillLaneRunner(GPUModelRunner):
                 self.input_buffers.input_ids,
                 self.model_state.ple_query_start_loc,
                 getattr(self.model_state, "ngram_context", None),
-                _peer_wait_timeout_s(self.vllm_config.prefill_lane_config),
             )
             self._ple_offload_connector = channel
             self.model_state.ple_offload_io = channel.io
@@ -730,9 +722,12 @@ class PrefillLane:
         from vllm.distributed.parallel_state import init_tp_lane_group
 
         if config.comm_backend == "peer_copy":
+            # A stuck collective must fail the job on every rank before the
+            # hang check ends the worker.
+            hang_timeout_s = config.hang_timeout_s or 120.0
             peer_copy = {
                 "capacity_bytes": config.peer_copy_staging_mib << 20,
-                "timeout_s": _peer_wait_timeout_s(config),
+                "timeout_s": min(60.0, hang_timeout_s / 2),
             }
             if config.peer_copy_one_step_kib is not None:
                 peer_copy["one_step_bytes"] = config.peer_copy_one_step_kib << 10

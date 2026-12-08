@@ -302,6 +302,11 @@ def warmup_kernels(
     """
     if model_runner.is_encoder_only:
         return
+    # Warmup requests do not reason, so the dense reasoning EOS mask would
+    # otherwise compile on the first reasoning request.
+    eos_state = getattr(getattr(model_runner, "sampler", None), "reasoning_eos", None)
+    if eos_state is not None:
+        eos_state.warmup(model_runner.vocab_size)
 
     num_spec_steps = model_runner.num_speculative_steps
     # Use 1 + num_spec_steps + 1 tokens so the prefill batch's per-request

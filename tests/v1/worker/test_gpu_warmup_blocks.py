@@ -945,19 +945,22 @@ def test_warmup_compact_profile_passes_the_device_top64_gate(
     assert executions[0].scheduled_new_reqs[0].sampling_params.logprobs == 5
 
 
-def test_warmup_compiles_the_reasoning_window_mask(
+def test_warmup_compiles_the_reasoning_masks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Warmup requests do not reason, so the compact route's reasoning EOS
-    window mask is compiled directly with the configured window."""
+    """Warmup requests do not reason, so the dense reasoning EOS mask and the
+    compact route's window mask are compiled directly, with the vocabulary
+    and the configured window."""
     runner = _mtp_runner("device_top64")
-    reasoning_eos = SimpleNamespace(warmup_window=Mock())
+    runner.vocab_size = 64
+    reasoning_eos = SimpleNamespace(warmup=Mock(), warmup_window=Mock())
     runner.sampler = SimpleNamespace(reasoning_eos=reasoning_eos)
     runner.rejection_sampler = SimpleNamespace(compact_window=48)
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
 
     warmup_kernels(runner, lambda _: None, lambda _: None)
 
+    reasoning_eos.warmup.assert_called_once_with(64)
     reasoning_eos.warmup_window.assert_called_once_with(48)
 
 

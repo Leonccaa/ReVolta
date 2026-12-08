@@ -77,6 +77,26 @@ class ReasoningEOSState:
         order = torch.argsort(torch.isneginf(logits).to(torch.int8), dim=1, stable=True)
         return ids.gather(1, order), logits.gather(1, order)
 
+    def warmup(self, vocab_size: int) -> None:
+        """Compile the dense mask, with and without the masked-row output;
+        warmup requests do not reason, so serving would compile it."""
+        device = self.slots.gpu.device
+        logits = torch.zeros((1, vocab_size), dtype=torch.float32, device=device)
+        inactive = torch.zeros((1, 4), dtype=torch.int32, device=device)
+        zero = torch.zeros(1, dtype=torch.int32, device=device)
+        masked_rows = torch.empty(1, dtype=torch.bool, device=device)
+        for rows in (None, masked_rows):
+            _mask_reasoning_eos[(1,)](
+                logits,
+                logits.stride(0),
+                inactive,
+                zero,
+                zero,
+                zero,
+                rows,
+                num_warps=1,
+            )
+
     def warmup_window(self, width: int) -> None:
         """Compile the window mask; warmup requests do not reason."""
         device = self.slots.gpu.device

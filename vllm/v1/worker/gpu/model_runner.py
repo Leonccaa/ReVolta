@@ -2534,10 +2534,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_sampled,
             num_rejected,
             input_batch.query_start_loc,
-            reasoning_eos.slots.gpu
-            if reasoning_eos is not None
-            and reasoning_eos.active_requests(input_batch.idx_mapping_np)
-            else None,
+            # Always pass the slots, so warmup and serving use one kernel
+            # variant; an inactive slot (zero) leaves it unchanged.
+            reasoning_eos.slots.gpu if reasoning_eos is not None else None,
         )
         self._sm70_v2_mtp_profile_finish(
             mtp_profile_ctx, "target_state_update", mtp_state_update_start

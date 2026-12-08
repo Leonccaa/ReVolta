@@ -376,7 +376,6 @@ def test_lane_view_built_with_the_graph_sizes(monkeypatch, sizes):
     runner.device = torch.device("cpu")
     monkeypatch.setattr(prefill, "init_model_state", lambda *a: SimpleNamespace())
     runner.load_model()
-    # Without sizes, the view is built as before (eager).
     assert calls == [(sorted(sizes),)]
     assert runner.graph_compilation == "lane config"
 

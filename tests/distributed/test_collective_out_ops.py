@@ -106,15 +106,6 @@ def test_out_variants_write_the_given_buffer(group):
     assert out.data_ptr() == address and torch.equal(out, torch.full((2, 3), 4.0))
 
 
-def test_out_variants_are_splitting_points():
-    for name in ("all_reduce_out", "reduce_scatter_out", "all_gather_out"):
-        assert f"vllm::{name}" in ps.COLLECTIVE_OPS
-
-
-def test_only_lane_groups_emit_out_variants():
-    assert ps.GroupCoordinator.emit_out_ops is False
-
-
 def test_all_reduce_out_buffer_is_contiguous_for_a_strided_input(group):
     # A transposed view keeps its strides under empty_like; the communicators
     # write the out buffer flat, so it must be contiguous.

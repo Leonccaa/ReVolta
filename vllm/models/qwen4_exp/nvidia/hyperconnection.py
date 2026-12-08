@@ -68,7 +68,6 @@ from .sm70_fp16_hc import (
     maybe_apply_sm70_hc_prefill_down,
     use_qwen4_hc_cpu_staging,
 )
-from .sm70_hc_prefill_peer import get_tp_hc_prefill_peer
 from .sm70_hcx import INJ
 from .sm70_hcx import MAX_ROWS as HCX_MAX_ROWS
 
@@ -333,9 +332,9 @@ class GatedResidual(nn.Module):
                     hc_weight_source(self.input_mix_weight_up),
                     getattr(down, "_sm70_hc_down_fixed_order", False),
                 )
-                if get_tp_hc_prefill_peer() is None:
-                    # The prefill lane's group: the all-gather stays outside
-                    # the opaque op, where the lane's graphs split.
+                if get_tp_group().emit_out_ops:
+                    # The prefill lane's group with graphs: the all-gather
+                    # stays outside the opaque op, where the graphs split.
                     block, injection = (
                         torch.ops.vllm.qwen4exp_sm70_hc_prefill_project_local(*args)
                     )

@@ -619,7 +619,7 @@ def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
             entered.pop()
 
     monkeypatch.setattr(torch.cuda, "stream", stream)
-    monkeypatch.setattr(torch, "empty", lambda *a, **k: None)
+    monkeypatch.setattr(torch, "empty", lambda *a, **k: "held")
     allocated = [0]
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: allocated[0])
     warmups: list[tuple[int, bool]] = []
@@ -664,6 +664,8 @@ def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
     assert lane.tiers_ran_before_kv is ran
     # The full tier's, created before a fixed-size KV cache.
     assert lane.prebuilt_bytes == (200 * MiB if fixed_kv else 0)
+    # A fixed KV cache size holds no placeholder: the room is checked first.
+    assert lane._post_kv_placeholder == (None if fixed_kv else "held")
     if ran:
         assert warmups == [(8192, True), (4096, True), (4096, True)]
         # The lane buffers (the attention's are per stream) on every tier's

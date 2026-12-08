@@ -1832,13 +1832,6 @@ def init_tp_lane_group(
             nccl_max_ctas=nccl_max_ctas,
             peer_copy=peer_copy,
         )
-    # With peer copy, the lane's compiled view traces its collectives as out
-    # variants, so the lane can capture the segments between them (eager
-    # computes the same).
-    if peer_copy is not None:
-        for group in (_TP_LANE, _DCP_LANE):
-            if group is not None:
-                group.emit_out_ops = True
     return _TP_LANE
 
 

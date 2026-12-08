@@ -60,21 +60,21 @@ def test_lane_projection_matches_the_allgather_op(monkeypatch, inputs):
     )
     # The op without an active peer: its generic path.
     gathered, injection = peer._project_allgather(x, down, up, False)
-    # The lane: no HC prefill peer on its TP group.
-    monkeypatch.setattr(hc, "get_tp_hc_prefill_peer", lambda: None)
+    # The lane's group with graphs emits out variants.
+    monkeypatch.setattr(hc, "get_tp_group", lambda: SimpleNamespace(emit_out_ops=True))
     lane_gathered, lane_injection = hc.GatedResidual._project(module, x, hc_sp=True)
     assert lane_gathered.shape == (ROWS * TP, HIDDEN)
     assert torch.equal(lane_gathered, gathered)
     assert torch.equal(lane_injection, injection)
 
-    # The main path, with its peer, keeps the all-gather op.
+    # Every other group keeps the all-gather op.
     calls = []
 
     def allgather(*args):
         calls.append(args)
         return gathered, injection
 
-    monkeypatch.setattr(hc, "get_tp_hc_prefill_peer", lambda: object())
+    monkeypatch.setattr(hc, "get_tp_group", lambda: SimpleNamespace(emit_out_ops=False))
     monkeypatch.setattr(
         torch.ops.vllm, "qwen4exp_sm70_hc_prefill_project_allgather", allgather
     )

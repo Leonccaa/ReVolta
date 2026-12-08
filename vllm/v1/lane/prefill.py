@@ -90,8 +90,8 @@ __all__ = ["PrefillLane", "PrefillLaneRunner"]
 IDLE_WAIT_S = 0.005
 
 # The full tier's CUDA graphs: graph nodes per model layer and size captured
-# (about 3000 kernels in a 40-layer forward; to be set from a measured
-# capture), and the driver memory per node (measured on V100).
+# (an estimate: about 3000 kernels in a 40-layer forward), and the driver
+# memory per node (measured on V100).
 GRAPH_NODES_PER_LAYER = 75
 GRAPH_NODE_BYTES = 4900
 
@@ -335,7 +335,7 @@ class _CommTimer:
 class PrefillLaneRunner(GPUModelRunner):
     """Model runner for the prefill lane; runs only on the lane thread."""
 
-    # The lane view's compile configuration (none without the view).
+    # The full tier's chunk sizes to capture (none without graphs).
     graph_sizes: frozenset[int] = frozenset()
     # The lane view's compile configuration, with graphs.
     graph_compilation: CompilationConfig | None = None
@@ -711,6 +711,13 @@ class PrefillLane:
         self.hang_timeout_s = main.vllm_config.prefill_lane_config.hang_timeout_s or 0.0
         self.comm_timing = main.vllm_config.prefill_lane_config.comm_timing
         graph_sizes = _full_tier_graph_sizes(main, chunk_limits)
+        if graph_sizes:
+            # The lane's compiled view then traces its collectives as out
+            # variants, so the graphs can split around them.
+            from vllm.distributed.parallel_state import tp_lane_groups
+
+            for group in tp_lane_groups():
+                group.emit_out_ops = True
         self.runner: PrefillLaneRunner = self.runtime.call(
             PrefillLaneRunner, main, graph_sizes
         )
@@ -782,9 +789,15 @@ class PrefillLane:
         self.main_headroom = 0
         self._comm_timer: _CommTimer | None = None
         # Held through memory profiling so the KV cache leaves room for what
-        # the lane allocates after it (released in finish_setup).
-        self._post_kv_placeholder: torch.Tensor | None = torch.empty(
-            self.post_kv_reserve << 20, dtype=torch.uint8, device=main.device
+        # the lane allocates after it (released in finish_setup). A fixed KV
+        # cache size needs none: fits_after_fixed_kv checks the room on every
+        # rank before it is allocated, so a short rank drops the lane there.
+        self._post_kv_placeholder: torch.Tensor | None = (
+            None
+            if fixed_kv
+            else torch.empty(
+                self.post_kv_reserve << 20, dtype=torch.uint8, device=main.device
+            )
         )
 
     @classmethod
@@ -1017,7 +1030,13 @@ class PrefillLane:
 
         def setup() -> tuple[int, int]:
             runner = self.runner
-            before = _device_used(device)
+            # With graphs, the driver's graph instances and pools count too.
+            used = (
+                _device_used
+                if runner.graph_sizes
+                else torch.accelerator.memory_allocated
+            )
+            before = used(device)
             runner.init_kv_cache_from_main(self.full_chunk_limit)
             # The first launch of a kernel in a green context waits for the
             # kernels the main path is running, so every size a tier in one is
@@ -1070,8 +1089,7 @@ class PrefillLane:
                 # count towards the peak too.
                 for size in sorted(runner.graph_sizes):
                     peak = max(peak, runner.run_graphs(size))
-            # Graph pools and the driver's graph instances count too.
-            return _device_used(device) - before, peak
+            return used(device) - before, peak
 
         kept, peak = self.runtime.call(setup)
         # Beyond the activation peak memory profiling already left free.

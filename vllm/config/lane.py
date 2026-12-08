@@ -162,8 +162,7 @@ class PrefillLaneConfig:
     the main path busy it gained nothing and the main path's first tokens came
     later. Exchanges in pairs (``peer_copy_pairwise_min_kib``) read one peer
     per round and are not affected. None: when the lane starts, 2048 where
-    exchanges in pairs are off by default (every pair of GPUs has its own
-    link), else off. 0 turns it off."""
+    every pair of TP GPUs has NVLink, else off. 0 turns it off."""
 
     gil_switch_interval_s: float | None = Field(default=None, gt=0)
     """Python thread switch interval (``sys.setswitchinterval``) the worker

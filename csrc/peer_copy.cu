@@ -6,7 +6,9 @@
 // once per copy and per wait. The protocol and the layout of the shared header
 // page are those of the Python module, which stays the reference.
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/CUDAEvent.h>
 #include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <torch/all.h>
 
 #include <semaphore.h>
@@ -53,7 +55,14 @@ struct Group {
   int64_t one_step_bytes;
   // Negative: never pair ranks up.
   int64_t pairwise_min_bytes;
+  // Bytes per peer from which the peers are read at the same time, one copy
+  // stream each. Negative: never.
+  int64_t concurrent_min_bytes;
   const std::vector<torch::Tensor>& staging;
+  // world - 2 copy streams of this rank (cudaStream_t), for reading the
+  // peers at the same time, or none. They only ever wait for the caller's
+  // stream.
+  const std::vector<int64_t>& side_streams;
 
   int64_t world() const { return static_cast<int64_t>(staging.size()); }
   int64_t* seq() const { return reinterpret_cast<int64_t*>(header); }
@@ -74,6 +83,11 @@ struct Group {
     return reinterpret_cast<cudaStream_t*>(header + kEventsAt + rank * 16 + 8);
   }
   bool cuda() const { return staging[0].is_cuda(); }
+  // The caller passes copy streams only where reading peers at the same time
+  // can help: on CUDA, with more than one peer, and the feature enabled.
+  bool concurrent(int64_t nbytes) const {
+    return !side_streams.empty() && nbytes >= concurrent_min_bytes;
+  }
   bool pairwise(int64_t nbytes) const {
     const int64_t w = world();
     return pairwise_min_bytes >= 0 && nbytes >= pairwise_min_bytes &&
@@ -215,6 +229,60 @@ void sum(torch::Tensor out, const std::vector<torch::Tensor>& parts) {
   for (size_t i = 2; i < parts.size(); ++i) out.add_(parts[i]);
 }
 
+// dst.copy_(src) for every pair: the peers' data, read one after another on
+// the current stream, or at the same time: the first copy on the current
+// stream, each other one on a copy stream of its own. Either way, work queued
+// next on the current stream comes after all of them.
+void pull(const Group& g,
+          const std::vector<std::pair<torch::Tensor, torch::Tensor>>& copies) {
+  const torch::Tensor& first = copies[0].second;
+  if (!g.concurrent(first.numel() * first.element_size())) {
+    for (const auto& [dst, src] : copies) dst.copy_(src);
+    return;
+  }
+  const c10::DeviceIndex device = g.staging[0].get_device();
+  const at::cuda::CUDAStream current = at::cuda::getCurrentCUDAStream(device);
+  at::cuda::CUDAEvent start;
+  start.record(current);
+  std::vector<at::cuda::CUDAEvent> done(copies.size() - 1);
+  for (size_t i = 1; i < copies.size(); ++i) {
+    const at::cuda::CUDAStream side = c10::cuda::getStreamFromExternal(
+        reinterpret_cast<cudaStream_t>(g.side_streams[i - 1]), device);
+    start.block(side);
+    {
+      const c10::cuda::CUDAStreamGuard guard(side);
+      copies[i].first.copy_(copies[i].second);
+    }
+    done[i - 1].record(side);
+  }
+  copies[0].first.copy_(copies[0].second);
+  for (auto& event : done) event.block(current);
+}
+
+// sum(out, parts), where the parts of the other ranks are peer memory. Read
+// concurrently, they are first copied here: reading three peers at once from
+// a kernel is slower than the copy engines.
+void sum_peers(const Group& g, torch::Tensor out,
+               std::vector<torch::Tensor> parts) {
+  const int64_t nbytes = out.numel() * out.element_size();
+  if (!g.concurrent(nbytes)) {
+    sum(out, parts);
+    return;
+  }
+  torch::Tensor scratch =
+      at::empty({g.world() - 1, out.numel()}, out.options());
+  std::vector<std::pair<torch::Tensor, torch::Tensor>> copies;
+  int64_t row = 0;
+  for (int64_t rank = 0; rank < g.world(); ++rank) {
+    if (rank == g.rank) continue;
+    torch::Tensor dst = scratch.select(0, row++);
+    copies.emplace_back(dst, parts[rank]);
+    parts[rank] = dst;
+  }
+  pull(g, copies);
+  sum(out, parts);
+}
+
 // Recursive halving, then doubling: in round d rank r trades half of its
 // range with rank r ^ d, so every rank talks to one peer per round. Partial
 // sums put the lower ranks first: every rank ends with ((x0 + x1) + (x2 + x3)).
@@ -269,7 +337,7 @@ void reduce(const Group& g, const torch::Tensor& flat, torch::Tensor out) {
                                      : slot(g, rank, offset + lo * itemsize,
                                             hi - lo, flat));
     }
-    sum(out.narrow(0, lo, hi - lo), parts);
+    sum_peers(g, out.narrow(0, lo, hi - lo), std::move(parts));
   };
   if (n * itemsize <= g.one_step_bytes) {
     reduce_range(0, n, exchange(g, flat));
@@ -285,11 +353,14 @@ void reduce(const Group& g, const torch::Tensor& flat, torch::Tensor out) {
   const int64_t lo = bound(g.rank), hi = bound(g.rank + 1);
   reduce_range(lo, hi, exchange(g, flat));
   const int64_t offset = exchange(g, out.narrow(0, lo, hi - lo));
+  std::vector<std::pair<torch::Tensor, torch::Tensor>> copies;
   for (int64_t rank = 0; rank < world; ++rank) {
     if (rank == g.rank) continue;
     const int64_t count = bound(rank + 1) - bound(rank);
-    out.narrow(0, bound(rank), count).copy_(slot(g, rank, offset, count, out));
+    copies.emplace_back(out.narrow(0, bound(rank), count),
+                        slot(g, rank, offset, count, out));
   }
+  pull(g, copies);
 }
 
 template <typename Body>
@@ -347,7 +418,9 @@ void all_reduce_into(const Group& g, const torch::Tensor& input,
 torch::Tensor all_reduce(int64_t header, int64_t rank, double timeout_s,
                          int64_t capacity, int64_t one_step_bytes,
                          int64_t pairwise_min_bytes,
+                         int64_t concurrent_min_bytes,
                          std::vector<torch::Tensor> staging,
+                         std::vector<int64_t> side_streams,
                          torch::Tensor input) {
   const Group g{reinterpret_cast<char*>(header),
                 rank,
@@ -355,7 +428,9 @@ torch::Tensor all_reduce(int64_t header, int64_t rank, double timeout_s,
                 capacity,
                 one_step_bytes,
                 pairwise_min_bytes,
-                staging};
+                concurrent_min_bytes,
+                staging,
+                side_streams};
   const CallTimer timer{g.stats()};
   torch::Tensor out = at::empty(input.sizes(), input.options());
   all_reduce_into(g, input, out);
@@ -364,8 +439,9 @@ torch::Tensor all_reduce(int64_t header, int64_t rank, double timeout_s,
 
 void all_reduce_out(int64_t header, int64_t rank, double timeout_s,
                     int64_t capacity, int64_t one_step_bytes,
-                    int64_t pairwise_min_bytes,
-                    std::vector<torch::Tensor> staging, torch::Tensor input,
+                    int64_t pairwise_min_bytes, int64_t concurrent_min_bytes,
+                    std::vector<torch::Tensor> staging,
+                    std::vector<int64_t> side_streams, torch::Tensor input,
                     torch::Tensor out) {
   check_out(input, out, input.numel());
   const Group g{reinterpret_cast<char*>(header),
@@ -374,7 +450,9 @@ void all_reduce_out(int64_t header, int64_t rank, double timeout_s,
                 capacity,
                 one_step_bytes,
                 pairwise_min_bytes,
-                staging};
+                concurrent_min_bytes,
+                staging,
+                side_streams};
   const CallTimer timer{g.stats()};
   all_reduce_into(g, input, out);
 }
@@ -410,12 +488,16 @@ void gather_rows(const Group& g, const torch::Tensor& input,
         g, flat.numel(), static_cast<int64_t>(flat.element_size()),
         [&](int64_t lo, int64_t hi) {
           const int64_t offset = exchange(g, flat.narrow(0, lo, hi - lo));
+          out.select(0, g.rank)
+              .narrow(0, lo, hi - lo)
+              .copy_(flat.narrow(0, lo, hi - lo));
+          std::vector<std::pair<torch::Tensor, torch::Tensor>> copies;
           for (int64_t peer = 0; peer < world; ++peer) {
-            out.select(0, peer)
-                .narrow(0, lo, hi - lo)
-                .copy_(peer == g.rank ? flat.narrow(0, lo, hi - lo)
-                                      : slot(g, peer, offset, hi - lo, flat));
+            if (peer == g.rank) continue;
+            copies.emplace_back(out.select(0, peer).narrow(0, lo, hi - lo),
+                                slot(g, peer, offset, hi - lo, flat));
           }
+          pull(g, copies);
         });
   }
   mark(g);
@@ -424,15 +506,19 @@ void gather_rows(const Group& g, const torch::Tensor& input,
 // The ranks' inputs concatenated along `dim` (not negative).
 torch::Tensor all_gather(int64_t header, int64_t rank, double timeout_s,
                          int64_t capacity, int64_t pairwise_min_bytes,
+                         int64_t concurrent_min_bytes,
                          std::vector<torch::Tensor> staging,
-                         torch::Tensor input, int64_t dim) {
+                         std::vector<int64_t> side_streams, torch::Tensor input,
+                         int64_t dim) {
   const Group g{reinterpret_cast<char*>(header),
                 rank,
                 timeout_s,
                 capacity,
                 0,
                 pairwise_min_bytes,
-                staging};
+                concurrent_min_bytes,
+                staging,
+                side_streams};
   const CallTimer timer{g.stats()};
   const int64_t world = g.world();
   std::vector<int64_t> stacked = input.sizes().vec();
@@ -448,7 +534,9 @@ torch::Tensor all_gather(int64_t header, int64_t rank, double timeout_s,
 // it, so that `out` (contiguous) holds them one after another in rank order.
 void all_gather_out(int64_t header, int64_t rank, double timeout_s,
                     int64_t capacity, int64_t pairwise_min_bytes,
-                    std::vector<torch::Tensor> staging, torch::Tensor input,
+                    int64_t concurrent_min_bytes,
+                    std::vector<torch::Tensor> staging,
+                    std::vector<int64_t> side_streams, torch::Tensor input,
                     torch::Tensor out) {
   const Group g{reinterpret_cast<char*>(header),
                 rank,
@@ -456,7 +544,9 @@ void all_gather_out(int64_t header, int64_t rank, double timeout_s,
                 capacity,
                 0,
                 pairwise_min_bytes,
-                staging};
+                concurrent_min_bytes,
+                staging,
+                side_streams};
   const CallTimer timer{g.stats()};
   check_out(input, out, g.world() * input.numel());
   gather_rows(g, input, out);
@@ -465,24 +555,33 @@ void all_gather_out(int64_t header, int64_t rank, double timeout_s,
 // `input` and `output` are contiguous, of one dtype and length, divisible by
 // the number of ranks.
 void all_to_all(int64_t header, int64_t rank, double timeout_s,
-                int64_t capacity, std::vector<torch::Tensor> staging,
-                torch::Tensor output, torch::Tensor input) {
+                int64_t capacity, int64_t concurrent_min_bytes,
+                std::vector<torch::Tensor> staging,
+                std::vector<int64_t> side_streams, torch::Tensor output,
+                torch::Tensor input) {
   const Group g{reinterpret_cast<char*>(header),
                 rank,
                 timeout_s,
                 capacity,
                 0,
                 -1,
-                staging};
+                concurrent_min_bytes,
+                staging,
+                side_streams};
   const CallTimer timer{g.stats()};
   const int64_t world = g.world();
   torch::Tensor received = output.view({world, -1});
   exchange_parts(
       g, input.view({world, -1}),
       [&](int64_t lo, int64_t hi, const std::vector<torch::Tensor>& rows) {
+        received.select(0, g.rank).narrow(0, lo, hi - lo).copy_(rows[g.rank]);
+        std::vector<std::pair<torch::Tensor, torch::Tensor>> copies;
         for (int64_t peer = 0; peer < world; ++peer) {
-          received.select(0, peer).narrow(0, lo, hi - lo).copy_(rows[peer]);
+          if (peer == g.rank) continue;
+          copies.emplace_back(received.select(0, peer).narrow(0, lo, hi - lo),
+                              rows[peer]);
         }
+        pull(g, copies);
       });
   mark(g);
 }
@@ -539,7 +638,7 @@ void reduce_scatter_rows(const Group& g, const torch::Tensor& parts,
     exchange_parts(
         g, parts,
         [&](int64_t lo, int64_t hi, const std::vector<torch::Tensor>& rows) {
-          sum(out.narrow(0, lo, hi - lo), rows);
+          sum_peers(g, out.narrow(0, lo, hi - lo), rows);
         });
   }
   mark(g);
@@ -549,7 +648,9 @@ void reduce_scatter_rows(const Group& g, const torch::Tensor& parts,
 // returns the sum over ranks of the part meant for this rank.
 torch::Tensor reduce_scatter(int64_t header, int64_t rank, double timeout_s,
                              int64_t capacity, int64_t pairwise_min_bytes,
+                             int64_t concurrent_min_bytes,
                              std::vector<torch::Tensor> staging,
+                             std::vector<int64_t> side_streams,
                              torch::Tensor input, int64_t dim) {
   const Group g{reinterpret_cast<char*>(header),
                 rank,
@@ -557,7 +658,9 @@ torch::Tensor reduce_scatter(int64_t header, int64_t rank, double timeout_s,
                 capacity,
                 0,
                 pairwise_min_bytes,
-                staging};
+                concurrent_min_bytes,
+                staging,
+                side_streams};
   const CallTimer timer{g.stats()};
   const int64_t world = g.world();
   torch::Tensor moved = input.movedim(dim, 0).contiguous();
@@ -572,7 +675,9 @@ torch::Tensor reduce_scatter(int64_t header, int64_t rank, double timeout_s,
 // sizes 1 before it; `out` (contiguous) gets the sum of this rank's part.
 void reduce_scatter_out(int64_t header, int64_t rank, double timeout_s,
                         int64_t capacity, int64_t pairwise_min_bytes,
-                        std::vector<torch::Tensor> staging, torch::Tensor input,
+                        int64_t concurrent_min_bytes,
+                        std::vector<torch::Tensor> staging,
+                        std::vector<int64_t> side_streams, torch::Tensor input,
                         torch::Tensor out) {
   const Group g{reinterpret_cast<char*>(header),
                 rank,
@@ -580,7 +685,9 @@ void reduce_scatter_out(int64_t header, int64_t rank, double timeout_s,
                 capacity,
                 0,
                 pairwise_min_bytes,
-                staging};
+                concurrent_min_bytes,
+                staging,
+                side_streams};
   const CallTimer timer{g.stats()};
   const int64_t world = g.world();
   check_out(input, out, input.numel() / world);
@@ -603,35 +710,42 @@ TORCH_LIBRARY_FRAGMENT(_C, m) {
   m.def(
       "peer_copy_all_reduce(int header, int rank, float timeout_s, "
       "int capacity, int one_step_bytes, int pairwise_min_bytes, "
-      "Tensor[] staging, Tensor input) -> Tensor",
+      "int concurrent_min_bytes, Tensor[] staging, int[] side_streams, Tensor "
+      "input) -> Tensor",
       &all_reduce);
   m.def(
       "peer_copy_all_reduce_out(int header, int rank, float timeout_s, "
       "int capacity, int one_step_bytes, int pairwise_min_bytes, "
-      "Tensor[] staging, Tensor input, Tensor(a!) out) -> ()",
+      "int concurrent_min_bytes, Tensor[] staging, int[] side_streams, Tensor "
+      "input, Tensor(a!) out) -> ()",
       &all_reduce_out);
   m.def(
       "peer_copy_all_gather(int header, int rank, float timeout_s, "
-      "int capacity, int pairwise_min_bytes, Tensor[] staging, Tensor input, "
+      "int capacity, int pairwise_min_bytes, int concurrent_min_bytes, "
+      "Tensor[] staging, int[] side_streams, Tensor input, "
       "int dim) -> Tensor",
       &all_gather);
   m.def(
       "peer_copy_all_gather_out(int header, int rank, float timeout_s, "
-      "int capacity, int pairwise_min_bytes, Tensor[] staging, Tensor input, "
+      "int capacity, int pairwise_min_bytes, int concurrent_min_bytes, "
+      "Tensor[] staging, int[] side_streams, Tensor input, "
       "Tensor(a!) out) -> ()",
       &all_gather_out);
   m.def(
       "peer_copy_all_to_all(int header, int rank, float timeout_s, "
-      "int capacity, Tensor[] staging, Tensor(a!) output, Tensor input) -> ()",
+      "int capacity, int concurrent_min_bytes, Tensor[] staging, int[] "
+      "side_streams, Tensor(a!) output, Tensor input) -> ()",
       &all_to_all);
   m.def(
       "peer_copy_reduce_scatter(int header, int rank, float timeout_s, "
-      "int capacity, int pairwise_min_bytes, Tensor[] staging, Tensor input, "
+      "int capacity, int pairwise_min_bytes, int concurrent_min_bytes, "
+      "Tensor[] staging, int[] side_streams, Tensor input, "
       "int dim) -> Tensor",
       &reduce_scatter);
   m.def(
       "peer_copy_reduce_scatter_out(int header, int rank, float timeout_s, "
-      "int capacity, int pairwise_min_bytes, Tensor[] staging, Tensor input, "
+      "int capacity, int pairwise_min_bytes, int concurrent_min_bytes, "
+      "Tensor[] staging, int[] side_streams, Tensor input, "
       "Tensor(a!) out) -> ()",
       &reduce_scatter_out);
   m.def("peer_copy_close(int header, int rank) -> ()", &close_group);

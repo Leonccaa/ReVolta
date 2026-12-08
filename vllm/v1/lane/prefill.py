@@ -696,11 +696,16 @@ class PrefillLane:
             # 0 turns it off here; the backend's 0 would mean every size.
             if pairwise_kib:
                 peer_copy["pairwise_min_bytes"] = pairwise_kib << 10
+            concurrent_kib = config.peer_copy_concurrent_min_kib
+            if concurrent_kib is not None:
+                peer_copy["concurrent_min_bytes"] = concurrent_kib << 10
             tp_lane = init_tp_lane_group(peer_copy=peer_copy)
             logger.info(
-                "Prefill lane communicator: %s (peer-copy, pairwise exchange %s).",
+                "Prefill lane communicator: %s (peer-copy, pairwise exchange %s, "
+                "concurrent pulls %s).",
                 tp_lane.unique_name,
                 f"from {pairwise_kib} KiB" if pairwise_kib else "off",
+                "off" if concurrent_kib is None else f"from {concurrent_kib} KiB",
             )
         else:
             # Lane NCCL kernels hold their SMs (one CTA each on V100) while

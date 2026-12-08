@@ -153,6 +153,14 @@ class PrefillLaneConfig:
     forces it), else off (NVLink gives every pair its own link; the extra
     rounds would only add waits). 0 turns it off."""
 
+    peer_copy_concurrent_min_kib: int | None = Field(default=None, ge=0)
+    """With ``comm_backend="peer_copy"``: from this many KiB per peer on, each
+    GPU reads its peers at the same time, one copy stream each, instead of one
+    after another. Where every pair of GPUs has its own link (NVLink) that
+    uses several links at once; on PCIe the reads share one link and gain
+    nothing. Exchanges in pairs (``peer_copy_pairwise_min_kib``) read one peer
+    per round and are not affected. None: off."""
+
     gil_switch_interval_s: float | None = Field(default=None, gt=0)
     """Python thread switch interval (``sys.setswitchinterval``) the worker
     sets when the lane starts, and restores when the lane shuts down (also

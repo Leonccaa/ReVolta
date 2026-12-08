@@ -3125,7 +3125,6 @@ def test_lane_main_coresident_sms(profile_name, expected, tp, reserve, mode):
         "enabled": True,
         "main_coresident_sms": expected,
         "chunk_tokens": 8192,
-        "max_jobs": 16,
         "post_kv_reserve_mib": reserve,
         # One state block (1632 / 1072 tokens) beside 16 decodes with 7 drafts,
         # and the two blocks the main path reads in two such steps.

@@ -129,12 +129,10 @@ class PrefillLaneScheduler:
         self.config = vllm_config.prefill_lane_config
         assert self.config.min_prompt_tokens is not None
         self.min_prompt_tokens = self.config.min_prompt_tokens
-        assert self.config.max_jobs is not None
         # Jobs not yet settled (aborted ones included): each holds one of the
         # lane runner's request slots until every rank has reported it.
-        self.max_jobs = min(
-            self.config.max_jobs, vllm_config.scheduler_config.max_num_seqs
-        )
+        max_num_seqs = vllm_config.scheduler_config.max_num_seqs
+        self.max_jobs = min(self.config.max_jobs or max_num_seqs, max_num_seqs)
         # The worker plans jobs with the restricted tier's chunk limit.
         self.chunk_limit = prefill_lane_chunk_limits(vllm_config)[0]
         self.mamba_align = mamba_align

@@ -925,14 +925,14 @@ class KernelConfig:
     at TP4."""
 
     sm70_sparse_target_sampling: bool | Literal["device_top64"] = False
-    """Compact target sampling for SM70 MRv2 with uniform MTP3-5,
-    greedy drafts and target temperature=1, top_k=20, top_p=0.95.
-    False keeps the existing fallback; True uses guarded compact sampling
-    with dense reference sampling when needed. "device_top64" takes the first
-    20 entries of the configured compact window on device, then applies top-p.
-    Floating-point exponentiation and accumulation can change the boundary
-    token versus dense sampling.
-    Unsupported batches keep the existing fallback in either compact mode.
+    """Compact target sampling for SM70 MRv2 MTP verification with greedy
+    drafts, for batches whose requests sample with top_k=20 and any positive
+    temperature and top_p, at any batch size and draft count. The first 20 entries of
+    the exact compact window are sampled on device, also while a request is
+    still reasoning (its EOS IDs are masked in the window as in dense
+    sampling). True and "device_top64" select this same mode; False samples
+    densely. Floating-point exponentiation and accumulation can change the
+    boundary token versus dense sampling. Other batches sample densely.
     """
     # The DFlash2 sparse rejection launcher accepts at most 64 target lanes.
     compact_window: int = Field(default=64, ge=1, le=64)

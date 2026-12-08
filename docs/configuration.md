@@ -46,6 +46,7 @@ The profile applies these defaults to the OpenAI-compatible server (`vllm serve`
 | `gdn_state_replay` in `--speculative-config` | `true` for MTP with prefix caching, except by default on NVLink and for Qwen4-35B-A3B, which use async scheduling | Replays accepted GDN tokens instead of storing one state per draft position. Replay needs synchronous scheduling; pass `--no-async-scheduling` to select it where the default is async. |
 | `num_speculative_tokens_per_batch_size` | A schedule for MTP with K=4 (also K=5 on fully connected NVLink TP4) with prefix caching, and for DFlash2 with K=7 | Chooses the number of drafts from the number of scheduled requests. The schedules are in [Default schedules](dynamic-speculative-decoding.md#default-schedules). |
 | `dflash2_lookup` and the `sm70_dflash2` verifier options | Native history lookup for single requests and the verifier fast paths, for the DFlash2 selector | See [What the profile sets](dflash2.md#what-the-profile-sets). |
+| `sm70_sparse_target_sampling` in `--kernel-config` | `"device_top64"` for MTP | Samples MTP verification on the GPU from the exact 64-candidate window (`compact_window`) instead of the full vocabulary, at any batch size and number of drafts, also while a request is reasoning. It applies to requests with `top_k` 20, any positive `temperature` and `top_p`, and no penalties, logit bias, bad words or logprobs; other requests sample over the full vocabulary. `true` selects the same mode, `false` turns it off. Before 0.2.2 this default applied only with the NVLink profile. |
 | `qsa_index_int8` in `--kernel-config` | `true` | Stores each 128-wide FP16 NVIDIA QSA compressed index key in 132 bytes: 128 signed codes and one FP32 scale. Set `false` to retain FP16 index pages. Does not change the raw key ring or main K/V. |
 | `qsa_dcp_index_shard` in `--kernel-config` | `true` for DFlash2, and for MTP with Host KV (`long_context_kv.enabled`), when the model selects 512 index groups (Qwen3.8 Flash-Next) | Splits the target QSA indexer keys over all tensor-parallel ranks; it takes effect at DCP2. MTP with GPU KV keeps the replicated layout. It is part of the SSD page identity; see [Configure Host KV](kv-offload.md#configure-host-kv). |
 | `VLLM_SM70_QSA_GROUPED_LPT`, `VLLM_SM70_GDN_SKINNY_MPLAN` | `1` | Longest-first grouped QSA work and row-count-based GDN input plans. |
@@ -63,7 +64,7 @@ With `VLLM_SM70_INTERCONNECT=auto`, the SM70 profile selects NVLink defaults for
 | Asynchronous scheduling for MTP | Remove `--no-async-scheduling` from the reference launch. DFlash2 with its default draft schedule stays synchronous. |
 | `--enable-hc-sp` | HyperConnection sequence parallelism for eligible prefill batches. |
 | Paged QSA readers | The [INT8 readers](#kv-cache-format) also apply on NVLink. With FP16 KV at DCP2, H12 applies to eligible GPU main KV and H6 to an eligible FP16 MTP draft without Host KV. FP16 main KV in host memory uses the Triton reader. |
-| MTP sampling and draft schedule | `sm70_sparse_target_sampling: "device_top64"`; with prefix caching and a configured maximum of four or five drafts, the default is `[[1, 8, 3]]` without changing the maximum. |
+| MTP draft schedule | With prefix caching and a configured maximum of four or five drafts, the default is `[[1, 8, 3]]` without changing the maximum. |
 
 See [NVLink TP4 acceptance](performance.md#nvlink-tp4-acceptance) for the measured configurations and the automatic versus manual comparisons.
 
@@ -276,6 +277,7 @@ These are request-scope settings. The server takes default sampling values from 
 - `presence_penalty` can only be set per request. `--override-generation-config` sets server defaults for `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty` and `max_new_tokens` only.
 - `top_k` and `min_p` are not standard OpenAI fields. With the OpenAI Python SDK, pass them in `extra_body`.
 - These are the model vendor's values. The `draft_sample_method` in the launch command applies only to drafting and draft verification, not to these request settings.
+- With MTP, requests that keep `top_k` 20 and use no penalties sample from a compact candidate window (`sm70_sparse_target_sampling`, see [ReVolta serving defaults](#revolta-serving-defaults)). The non-thinking values above include `presence_penalty`, so those requests sample over the full vocabulary.
 
 ## YaRN and native context
 

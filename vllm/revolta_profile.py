@@ -468,12 +468,16 @@ def apply_kernel_defaults(
 def apply_revolta_nvlink_kernel_profile(
     config: "VllmConfig",
 ) -> dict[str, dict[str, Any]]:
-    spec = config.speculative_config
-    assert spec is not None
-    defaults: dict[str, Any] = {"sm70_hc_ll_async": True}
-    if spec.method == "mtp":
-        defaults["sm70_sparse_target_sampling"] = "device_top64"
-    return apply_kernel_defaults(config.kernel_config, defaults)
+    return apply_kernel_defaults(config.kernel_config, {"sm70_hc_ll_async": True})
+
+
+def apply_revolta_mtp_kernel_profile(
+    config: "VllmConfig",
+) -> dict[str, dict[str, Any]]:
+    """Compact MTP target sampling, on every interconnect."""
+    return apply_kernel_defaults(
+        config.kernel_config, {"sm70_sparse_target_sampling": "device_top64"}
+    )
 
 
 def profile_audit(

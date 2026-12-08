@@ -2133,10 +2133,9 @@ def test_engineargs_nvlink_profile(
     assert kernel.sm70_hc_ll_async is enabled
     assert kernel.sm70_qsa_paged_fp16_h6 is enabled
     assert kernel.sm70_qsa_paged_fp16_h12 is (case != "explicit")
+    # Compact MTP sampling is a profile default on every interconnect.
     assert kernel.sm70_sparse_target_sampling == (
-        "device_top64"
-        if case in ("nvlink", "deferred")
-        else case in ("explicit", "assigned")
+        True if case in ("explicit", "assigned") else "device_top64"
     )
     assert envs.VLLM_SM70_NVLINK_HC is enabled
     audit = next(
@@ -2166,6 +2165,10 @@ def test_engineargs_nvlink_profile(
             "enable_hc_sp": {"value": True, "source": "profile"},
             "sm70_qsa_paged_int8_h12": {"value": False, "source": "upstream_default"},
             "sm70_skinny_moe": {"value": True, "source": "upstream_default"},
+            "sm70_sparse_target_sampling": {
+                "value": "device_top64",
+                "source": "profile",
+            },
         }
 
 
@@ -2395,6 +2398,40 @@ def test_fp8_dflash_takes_the_nvfp4_graph_defaults(profile, method, kv, reserve,
     )
     assert os.environ.get(GRAPH_RESERVE) == reserve
     assert os.environ.get(TAIL_GRAPHS) == tail
+
+
+@pytest.mark.parametrize(
+    ("kv", "schedule", "k", "tp", "mode", "expected"),
+    [
+        # Measured 0.48 GiB per rank (FP8 + MTP3 with a schedule, INT8 cache,
+        # TP4, custom all-reduce): the NVFP4 MTP tiers, by schedule and draft
+        # count as for NVFP4.
+        ("int8", None, 3, 4, "pex_p2p", "600"),
+        ("fp8_per_token_head", None, 3, 4, "pex_p2p", "600"),
+        ("int8", [(1, 3, 4), (4, 8, 3)], 4, 4, "pex_p2p", "705"),
+        ("int8", [(1, 8, 5)], 5, 4, "nvlink", "800"),
+        # NCCL (no_p2p) took 0.84 GiB, above every tier; scalar KV and TP2
+        # are not measured: the profiled peak, as before.
+        ("int8", [(1, 3, 4), (4, 8, 3)], 4, 4, "no_p2p", None),
+        ("float16", None, 3, 4, "pex_p2p", None),
+        ("int8", None, 3, 2, "pex_p2p", None),
+    ],
+)
+def test_qwen4_35b_fp8_mtp_takes_the_nvfp4_graph_tiers(
+    profile, kv, schedule, k, tp, mode, expected
+):
+    assert apply_profile(
+        profile,
+        _qwen4_35b("fp8"),
+        tp,
+        is_sm70=True,
+        speculative_method="mtp",
+        kv_cache_dtype=kv,
+        num_speculative_tokens_per_batch_size=schedule,
+        num_speculative_tokens=k,
+        interconnect_mode=mode,
+    )
+    assert os.environ.get(GRAPH_RESERVE) == expected
 
 
 def test_resolved_kv_dtype_refines_the_reserve(profile):
@@ -2867,7 +2904,7 @@ def test_lane_main_coresident_sms(profile_name, expected, chunk, mode):
     ctx = RevoltaProfileContext(
         is_sm70=True, admitted=True, interconnect_mode=mode, serving=True
     )
-    assert profile[profile_name].prefill_lane_defaults(ctx) == {
-        "main_coresident_sms": expected,
-        "chunk_tokens": chunk,
-    }
+    lane = {"main_coresident_sms": expected, "chunk_tokens": chunk}
+    if profile_name == "qwen4":
+        lane["max_jobs"] = 16
+    assert profile[profile_name].prefill_lane_defaults(ctx) == lane

@@ -33,8 +33,8 @@ import os
 import sys
 import threading
 import time
-from collections.abc import Iterable, Sequence
-from typing import TYPE_CHECKING
+from collections.abc import Generator, Iterable, Sequence
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -247,6 +247,9 @@ class PrefillLaneRunner(GPUModelRunner):
     def __init__(self, main: GPUModelRunner):
         self.main = main
         self.state_block_size: int | None = None
+        # The job whose host-history state is in the view, and the others'.
+        self._host_job: int | None = None
+        self._host_saved: dict[int, Any] = {}
         # GPUModelRunner.__init__ installs a fresh process-wide offloader; the
         # main runner's stays in place.
         offloader = get_offloader()
@@ -454,10 +457,28 @@ class PrefillLaneRunner(GPUModelRunner):
         after = torch.accelerator.memory_allocated(self.device)
         return torch.accelerator.max_memory_allocated(self.device) - after
 
-    def begin_job(self, hot_ids: Sequence[int]) -> None:
-        """Start a job's host-history state on the hot slots lent to it."""
-        if self.host_history is not None:
-            self.host_history.begin_job(hot_ids)  # type: ignore[attr-defined]
+    def enter_job(self, job_id: int, hot_ids: Sequence[int]) -> None:
+        """Make job ``job_id``'s host-history state current, before each of
+        its forwards (on that forward's stream). The lane takes turns between
+        jobs: the job whose state is current is saved, and this one's is
+        restored, or started on the hot slots lent to it."""
+        view = self.host_history
+        if view is None or self._host_job == job_id:
+            return
+        if self._host_job is not None:
+            self._host_saved[self._host_job] = view.save_job()  # type: ignore[attr-defined]
+        saved = self._host_saved.pop(job_id, None)
+        if saved is None:
+            view.begin_job(hot_ids)  # type: ignore[attr-defined]
+        else:
+            view.restore_job(saved)  # type: ignore[attr-defined]
+        self._host_job = job_id
+
+    def end_job(self, job_id: int) -> None:
+        """Forget job ``job_id``'s host-history state."""
+        self._host_saved.pop(job_id, None)
+        if self._host_job == job_id:
+            self._host_job = None
 
     def _set_host_kv_plan(self, scheduler_output, input_batch) -> None:
         """The chunk's passes over the job's hot slots, planned as the main
@@ -536,6 +557,7 @@ class PrefillLane:
         self.runtime = LaneRuntime(
             self.scope, workspace_manager=self.workspace, name="prefill-lane"
         )
+        self.runtime.agree_max = self._agree_max
         # The chunk in flight (start, job, first token, end, tier, main load),
         # read by the hang watchdog started in finish_setup.
         self._chunk_in_flight: tuple[float, int, int, int, int, int] | None = None
@@ -848,9 +870,10 @@ class PrefillLane:
                 self._replica_hashes[job.job_id] = {}
             self.runtime.submit(job.job_id, functools.partial(self._run_job, job))
 
-    def _run_job(self, job: LaneJob) -> None:
-        """Prefill the job chunk by chunk, each on the tier the main path's
-        load gives at its start, then forget the request."""
+    def _run_job(self, job: LaneJob) -> Generator[None, None, None]:
+        """Prefill the job forward by forward, each on the tier the main
+        path's load gives at its start, then forget the request. Yields after
+        each forward but the last: the runtime takes turns between jobs."""
         runner = self.runner
         new_req = job.new_req
         store = runner.host_history
@@ -867,15 +890,13 @@ class PrefillLane:
             state_block_size=runner.state_block_size,
         )
         assert chunks is not None, "the scheduler admits only plannable jobs"
-        # On the lane thread's stream, after the job's ready event.
-        runner.begin_job(job.host_hot_ids)
         used = [[0, 0.0] for _ in self.tiers]
         i = 0
         try:
             while i < len(chunks):
                 # Tier 0 is the full tier, then the restricted tiers from the
                 # largest down: n requests on the main path take the n-th.
-                tier = min(self._agreed_main_load(), len(self.tiers) - 1)
+                tier = min(self._agree_max(self.main_load), len(self.tiers) - 1)
                 limit = self.full_chunk_limit if tier == 0 else self.chunk_limit
                 j = next_chunk_end(chunks, i, limit)
                 start = time.perf_counter()
@@ -887,6 +908,9 @@ class PrefillLane:
                 with torch.cuda.stream(stream):
                     if i == 0 and stream is not self.scope.stream:
                         stream.wait_stream(self.scope.stream)
+                    # After the job's ready event (its first forward), on
+                    # this forward's stream.
+                    runner.enter_job(job.job_id, job.host_hot_ids)
                     lo = chunks[i][0]
                     if debug is not None:
                         debug.begin_step()
@@ -915,6 +939,8 @@ class PrefillLane:
                 used[tier][0] += 1
                 used[tier][1] += time.perf_counter() - start
                 i = j
+                if i < len(chunks):
+                    yield
         except BaseException:
             # The other ranks are in, or about to enter, a collective this
             # rank will not join.
@@ -923,6 +949,7 @@ class PrefillLane:
             abort_tp_lane_collectives()
             raise
         finally:
+            runner.end_job(job.job_id)
             runner._remove_request(new_req.req_id)
         logger.info(
             "Prefill lane job %d: %s%s.",
@@ -935,26 +962,25 @@ class PrefillLane:
             self._comm_timer.take() if self._comm_timer is not None else "",
         )
 
-    def _agreed_main_load(self) -> int:
-        """The largest main-path load any TP rank has seen, so all ranks pick
-        the same tier and chunk (each rank reads its own at a different
-        time). Inside the lane scope this is the lane's TP group."""
+    def _agree_max(self, value: int) -> int:
+        """The largest ``value`` any TP rank has, so all ranks take the same
+        job and tier (each rank reads its own at a different time). Inside the
+        lane scope this is the lane's TP group."""
         from vllm.distributed.parallel_state import get_tp_group
 
-        load = self.main_load
         group = get_tp_group()
         if group.world_size == 1:
-            return load
+            return value
         agree_max = getattr(group.device_communicator, "agree_max", None)
         if agree_max is not None:
             # Peer-copy: fails with the group instead of waiting in Gloo for
             # a rank that has left the job.
-            return agree_max(load)
-        value = torch.tensor([load], dtype=torch.int64)
+            return agree_max(value)
+        t = torch.tensor([value], dtype=torch.int64)
         torch.distributed.all_reduce(
-            value, op=torch.distributed.ReduceOp.MAX, group=group.cpu_group
+            t, op=torch.distributed.ReduceOp.MAX, group=group.cpu_group
         )
-        return int(value.item())
+        return int(t.item())
 
     def take_report(self, idle: bool) -> LaneReport:
         report = self.runtime.take_report(IDLE_WAIT_S if idle else 0.0)
@@ -998,7 +1024,8 @@ class PrefillLane:
             tier.release()
 
     def shutdown(self) -> None:
-        # The watchdog keeps watching while the lane drains: a chunk hung here
+        # The watchdog keeps watching while the lane's jobs fail out (the
+        # abort below ends them on every rank): a chunk hung here
         # would otherwise block runtime.shutdown()'s join with nothing to
         # report it.
         from vllm.distributed.parallel_state import abort_tp_lane_collectives

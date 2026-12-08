@@ -4,6 +4,7 @@
 
 import contextlib
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -152,6 +153,16 @@ def _runtime(scope=None):
     )
 
 
+def _whole(fn, *args):
+    """A job that runs ``fn(*args)`` in one forward."""
+
+    def run():
+        fn(*args)
+        yield from ()
+
+    return run
+
+
 def _wait_all(rt, n):
     report = LaneReport()
     while len(report.finished) + len(report.failed) < n:
@@ -163,13 +174,14 @@ def _wait_all(rt, n):
 
 def test_jobs_run_in_order_on_one_thread_inside_the_scope():
     rt = _runtime()
-    seen = []
+    seen: list[int] = []
     main_thread = threading.get_ident()
 
     def job(i):
         def run():
             assert ls.in_lane() and threading.get_ident() != main_thread
             seen.append(i)
+            yield from ()
 
         return run
 
@@ -199,9 +211,9 @@ def test_jobs_stopped_by_shutdown_are_not_errors(caplog_vllm):
     def timed_out():
         raise PeerCopyError("'tp_lane:0': peer-copy group timed out after 60s")
 
-    rt.submit(1, running)
-    rt.submit(2, broken)
-    rt.submit(3, timed_out)
+    rt.submit(1, _whole(running))
+    rt.submit(2, _whole(broken))
+    rt.submit(3, _whole(timed_out))
     assert started.wait(10)
     rt.shutdown(stop_jobs=stopped.set)
     assert rt.take_report().failed == {1, 2, 3}
@@ -226,14 +238,14 @@ def test_call_is_refused_once_serving():
 
 def test_failed_job_is_reported_and_the_queue_goes_on():
     rt = _runtime()
-    seen = []
+    seen: list[int] = []
 
     def boom():
         raise RuntimeError("lane job failure (expected by the test)")
 
-    rt.submit(1, lambda: seen.append(1))
-    rt.submit(2, boom)
-    rt.submit(3, lambda: seen.append(3))
+    rt.submit(1, _whole(seen.append, 1))
+    rt.submit(2, _whole(boom))
+    rt.submit(3, _whole(seen.append, 3))
     report = _wait_all(rt, 3)
     rt.shutdown()
     assert seen == [1, 3]
@@ -267,8 +279,8 @@ def test_frozen_lane_never_allocates():
     def new():
         ls.scoped_buffer(owner, "other", other)
 
-    rt.submit(1, reuse)
-    rt.submit(2, new)
+    rt.submit(1, _whole(reuse))
+    rt.submit(2, _whole(new))
     report = _wait_all(rt, 2)
     rt.shutdown()
     assert got["buf"] is reserved
@@ -279,7 +291,7 @@ def test_frozen_lane_never_allocates():
 def test_take_report_waits_only_while_jobs_are_pending():
     rt = _runtime()
     gate = threading.Event()
-    rt.submit(7, gate.wait)
+    rt.submit(7, _whole(gate.wait))
     assert not rt.take_report(wait_s=0.01)  # pending, nothing done yet
     gate.set()
     assert _wait_all(rt, 1).finished == {7}
@@ -295,7 +307,7 @@ def test_lane_waits_for_the_main_stream_event():
     out = torch.empty_like(src)
     torch.cuda._sleep(50_000_000)  # keep the main stream busy
     src.fill_(3.0)
-    rt.submit(1, lambda: out.copy_(src))
+    rt.submit(1, _whole(out.copy_, src))
     assert _wait_all(rt, 1).finished == {1}
     rt.shutdown()
     assert bool((out == 3.0).all())
@@ -351,7 +363,8 @@ def _tier_lane(monkeypatch, loads, end=20000):
         host_history=None,
         state_block_size=None,
         run_chunk=run_chunk,
-        begin_job=lambda hot_ids: None,
+        enter_job=lambda job_id, hot_ids: None,
+        end_job=lambda job_id: None,
         _remove_request=lambda req_id: None,
     )
 
@@ -367,7 +380,9 @@ def _tier_lane(monkeypatch, loads, end=20000):
         new_req=SimpleNamespace(req_id="L", num_computed_tokens=0),
         end=end,
     )
-    lane._run_job(job)
+    # One step per forward: the runtime takes turns between jobs.
+    steps = sum(1 for _ in lane._run_job(job))
+    assert steps == len(forwards) - 1
     return forwards
 
 
@@ -1392,3 +1407,246 @@ def test_lane_sp_threshold_ignores_the_main_paths_graphs(capture):
     assert runner.hc_sp_min_tokens == 4096
     runner._hc_sp_enabled = False
     assert runner.hc_sp_min_tokens is None
+
+
+# -- Taking turns between jobs -------------------------------------------------
+
+
+def _stepper(log, name, steps, gate=None):
+    """A job that records one entry per forward (``steps`` of them); its
+    first forward waits for ``gate``."""
+
+    def run():
+        for k in range(steps):
+            if gate is not None and k == 0:
+                assert gate.wait(10)
+            log.append((name, k))
+            if k < steps - 1:
+                yield
+
+    return run
+
+
+def test_jobs_take_turns_one_forward_at_a_time():
+    # A short job that arrives while a long one runs is done after a few of
+    # the long one's forwards, not after all of them.
+    rt = _runtime()
+    log: list[tuple[str, int]] = []
+    gate = threading.Event()
+    rt.submit(1, _stepper(log, "long", 6, gate))
+    rt.submit(2, _stepper(log, "short", 2))
+    # The short job is queued before the long one's first forward ends.
+    gate.set()
+    report = _wait_all(rt, 2)
+    rt.shutdown()
+    assert report.finished == {1, 2} and not report.failed
+    assert [name for name, _ in log].index("short") < 3
+    assert log.index(("short", 1)) < log.index(("long", 5))
+    assert [k for name, k in log if name == "long"] == list(range(6))
+
+
+def _two_ranks(aborted=None):
+    """Two lanes whose ``agree_max`` is a MAX over both, like the lane's
+    group; it raises once ``aborted`` is set, as after a peer-copy abort."""
+    agreed: dict[int, list[int]] = {}
+    lock = threading.Condition()
+    calls = [0, 0]
+
+    def agree(rank):
+        def agree_max(value):
+            if aborted is not None and aborted.is_set():
+                raise PeerCopyError("'tp_lane:0': peer-copy group was aborted")
+            with lock:
+                k = calls[rank]
+                calls[rank] += 1
+                agreed.setdefault(k, []).append(value)
+                while len(agreed[k]) < 2:
+                    # An abort also ends a wait for a rank that has left.
+                    if aborted is not None and aborted.is_set():
+                        raise PeerCopyError("'tp_lane:0': peer-copy group was aborted")
+                    lock.wait(0.05)
+                lock.notify_all()
+                return max(agreed[k])
+
+        return agree_max
+
+    runtimes = [_runtime(), _runtime()]
+    for rank, rt in enumerate(runtimes):
+        rt.agree_max = agree(rank)
+    return runtimes
+
+
+def test_ranks_step_the_same_job_when_jobs_arrive_at_different_times():
+    # Two ranks' lanes agree on the newest job before each forward: a rank
+    # that has not received it yet waits for it, so both step the same job.
+    logs: list[list[tuple[str, int]]] = [[], []]
+    runtimes = _two_ranks()
+    for rt, log in zip(runtimes, logs):
+        rt.submit(1, _stepper(log, "a", 4))
+    # Rank 1 gets job 2 only after rank 0 has gone on with job 1.
+    runtimes[0].submit(2, _stepper(logs[0], "b", 3))
+    time.sleep(0.05)
+    runtimes[1].submit(2, _stepper(logs[1], "b", 3))
+    reports = [_wait_all(rt, 2) for rt in runtimes]
+    for rt in runtimes:
+        rt.shutdown()
+    assert logs[0] == logs[1]
+    assert all(r.finished == {1, 2} for r in reports)
+
+
+def test_a_failed_forward_fails_every_waiting_job():
+    # A failure aborts the lane's collectives: the next agreement raises on
+    # every rank, and the jobs still waiting are reported failed and closed.
+    rt = _runtime()
+    log: list[tuple[str, int]] = []
+    aborted = threading.Event()
+    queued = threading.Event()
+    closed = []
+
+    def agree_max(value):
+        if aborted.is_set():
+            raise PeerCopyError("'tp_lane:0': peer-copy group was aborted")
+        return value
+
+    def failing():
+        # Job 2 is queued by the end of this first forward, so it takes its
+        # own first forward before this job fails.
+        assert queued.wait(10)
+        log.append(("bad", 0))
+        yield
+        log.append(("bad", 1))
+        yield
+        aborted.set()
+        raise RuntimeError("lane forward failure (expected by the test)")
+
+    def waiting():
+        try:
+            for k in range(5):
+                log.append(("ok", k))
+                yield
+        finally:
+            closed.append(True)
+
+    rt.agree_max = agree_max
+    rt.submit(1, failing)
+    rt.submit(2, waiting)
+    queued.set()
+    report = _wait_all(rt, 2)
+    rt.shutdown()
+    assert report.failed == {1, 2} and not report.finished
+    assert closed == [True]
+
+
+def test_shutdown_fails_the_running_and_queued_jobs_on_every_rank():
+    # Shutdown does not drain the lane: it aborts the lane's collectives, so
+    # job 1 (in a forward) and job 2 (queued behind it) fail on both ranks
+    # and both threads exit.
+    aborted = threading.Event()
+    runtimes = _two_ranks(aborted)
+    started = [threading.Event(), threading.Event()]
+
+    def running(rank):
+        def run():
+            # Stands in for a forward blocked in a lane collective.
+            started[rank].set()
+            aborted.wait(10)
+            raise PeerCopyError("'tp_lane:0': peer-copy group was aborted")
+            yield
+
+        return run
+
+    queued_ran: list[bool] = []
+    for rank, rt in enumerate(runtimes):
+        rt.submit(1, running(rank))
+    assert all(event.wait(10) for event in started)
+    for rt in runtimes:
+        rt.submit(2, _whole(queued_ran.append, True))
+    for rt in runtimes:
+        rt.shutdown(stop_jobs=aborted.set)
+    for rt in runtimes:
+        assert not rt._thread.is_alive()
+        report = rt.take_report()
+        assert report.failed == {1, 2} and not report.finished
+    assert not queued_ran
+
+
+def test_a_rank_that_stops_before_receiving_the_voted_job_exits():
+    # Rank 0 has received job 2 and the ranks agreed on it, but rank 1's worker
+    # shuts down before job 2 is submitted there: rank 1 must not wait for it.
+    aborted = threading.Event()
+    runtimes = _two_ranks(aborted)
+    go = threading.Event()
+
+    def two_forwards():
+        go.wait(10)
+        yield
+
+    for rt in runtimes:
+        rt.submit(1, two_forwards)
+    runtimes[0].submit(2, _whole(lambda: None))
+    go.set()
+    deadline = time.monotonic() + 10
+    while runtimes[1]._received != 1 or not runtimes[1]._queue.empty():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    runtimes[1].shutdown(stop_jobs=aborted.set)
+    runtimes[0].shutdown(stop_jobs=aborted.set)
+    for rt in runtimes:
+        assert not rt._thread.is_alive()
+    assert runtimes[1].take_report().failed == {1}
+    report = runtimes[0].take_report()
+    assert report.failed | report.finished == {1, 2} and 1 in report.failed
+
+
+def test_lane_runner_switches_host_history_between_jobs():
+    # A→B→A: the job leaving saves its hot-pool state, the one coming back
+    # restores it; a job's first forward starts it on its lent slots.
+    calls: list[tuple] = []
+
+    def save_job():
+        calls.append(("save",))
+        return ("state", len(calls))
+
+    view = SimpleNamespace(
+        begin_job=lambda hot_ids: calls.append(("begin", tuple(hot_ids))),
+        save_job=save_job,
+        restore_job=lambda saved: calls.append(("restore", saved)),
+    )
+    runner = object.__new__(PrefillLaneRunner)
+    runner.host_history = view
+    runner._host_job, runner._host_saved = None, {}
+    runner.enter_job(1, [3])
+    runner.enter_job(1, [3])  # same job: nothing to do
+    runner.enter_job(2, [4])
+    runner.enter_job(1, [3])
+    runner.end_job(1)
+    runner.enter_job(2, [4])  # job 1 is gone: nothing saved for it
+    assert calls == [
+        ("begin", (3,)),
+        ("save",),
+        ("begin", (4,)),
+        ("save",),
+        ("restore", ("state", 2)),
+        ("restore", ("state", 4)),
+    ]
+    assert runner._host_job == 2 and not runner._host_saved
+
+
+def test_host_history_job_state_round_trips_in_place():
+    # The layers hold views of these tensors: restore writes into them.
+    from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryRunnerView
+
+    names = HostHistoryRunnerView._JOB_STATE
+    view = SimpleNamespace(
+        _JOB_STATE=names, available_slots=12, **{n: torch.arange(6) for n in names}
+    )
+    held = {n: getattr(view, n) for n in names}
+    saved = HostHistoryRunnerView.save_job(view)
+    for n in names:
+        getattr(view, n).fill_(-7)
+    view.available_slots = 4
+    HostHistoryRunnerView.restore_job(view, saved)
+    assert view.available_slots == 12
+    for n in names:
+        assert getattr(view, n) is held[n]
+        assert torch.equal(getattr(view, n), torch.arange(6))

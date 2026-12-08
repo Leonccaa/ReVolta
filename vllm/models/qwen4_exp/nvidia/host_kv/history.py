@@ -40,7 +40,7 @@ import os
 import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import torch
@@ -1173,6 +1173,26 @@ class HostHistoryRunnerView(_RunnerState):
             triton.next_power_of_2(s.slots_per_block), False,
         )  # fmt: skip
         self.available_slots = len(hot_ids) * s.slots_per_block
+
+    # A job's hot-pool map and LRU: what ``begin_job`` sets up and its
+    # forwards change. The plans are rebuilt per forward and ``wanted`` is
+    # cleared at the start of each gather, so they are not part of it.
+    _JOB_STATE = ("group_to_slot", "slot_owner", "age", "clock", "eviction_hand")
+
+    def save_job(self) -> tuple[Any, ...]:
+        """The current job's state, on the host (the lane takes turns between
+        jobs; each job's hot slots are its own, so their pages stay)."""
+        saved = tuple(
+            getattr(self, name).to("cpu", copy=True) for name in self._JOB_STATE
+        )
+        return (*saved, self.available_slots)
+
+    def restore_job(self, saved: tuple[Any, ...]) -> None:
+        """Make a job's saved state current again. In place: the layers hold
+        views of these tensors."""
+        *tensors, self.available_slots = saved
+        for name, tensor in zip(self._JOB_STATE, tensors):
+            getattr(self, name).copy_(tensor)
 
 
 class HostHistoryLayer:

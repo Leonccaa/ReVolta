@@ -706,8 +706,19 @@ direct_register_custom_op(
 
 
 def _sm70_hc_prefill_project(
-    x: torch.Tensor, down_weight: torch.Tensor, up_weight: torch.Tensor
+    x: torch.Tensor,
+    down_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+    packed_down: torch.Tensor | None = None,
+    packed_up: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    # The packs come only from a target whose PIECEWISE graphs replay decode
+    # rows alone (see _sm70_hc_piecewise_batch). The replicated batch kernels
+    # take those rows; a batch with prefill rows never passes _batch_rows_ok.
+    if packed_down is not None:
+        batch = _apply_replicated_hc_batch(x, packed_down, packed_up, True)
+        if batch is not None:
+            return batch
     lora, injection = _sm70_hc_prefill_down(x, down_weight)
     up_weight = restore_qwen4_hc_weight(up_weight, _QWEN4_HC_WIDTH)
     if (
@@ -728,7 +739,11 @@ def _sm70_hc_prefill_project(
 
 
 def _sm70_hc_prefill_project_fake(
-    x: torch.Tensor, down_weight: torch.Tensor, up_weight: torch.Tensor
+    x: torch.Tensor,
+    down_weight: torch.Tensor,
+    up_weight: torch.Tensor,
+    packed_down: torch.Tensor | None = None,
+    packed_up: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     return (
         x.new_empty((x.shape[0], _QWEN4_HC_DIM)),
@@ -1112,7 +1127,13 @@ def maybe_apply_qwen38_sm70_fp16_fused_hc(
     if prefill_graph:
         if not released and down_weight.shape[1] != _QWEN4_HC_WIDTH:
             return None
-        return torch.ops.vllm.sm70_hc_prefill_project(x, down_source, up_source)
+        packed_down = packed_up = None
+        if getattr(down_layer, "_sm70_hc_piecewise_batch", False):
+            packed_down = getattr(down_layer, "_sm70_qwen38_hc_batch_packed", None)
+            packed_up = getattr(up_layer, "_sm70_qwen38_hc_batch_packed", None)
+        return torch.ops.vllm.sm70_hc_prefill_project(
+            x, down_source, up_source, packed_down, packed_up
+        )
     return torch.ops.vllm.qwen38_sm70_fp16_fused_hc(
         x,
         down_source,
@@ -1187,6 +1208,16 @@ def enable_qwen38_sm70_fp16_fused_hc(
                     config.kernel_config.sm70_hc_down_fixed_order
                 )
                 down._sm70_hc_ll_enabled = ll_enabled
+                # With the fixed-order down, the MRv2 target runner sends
+                # batches with prefill rows to the NONE dispatch, so its
+                # PIECEWISE graphs replay decode rows only and may take the
+                # replicated batch kernels. A drafter's do not.
+                down._sm70_hc_piecewise_batch = (
+                    packed
+                    and not ll_enabled
+                    and config.kernel_config.sm70_hc_down_fixed_order is True
+                    and not config.is_speculative_draft
+                )
                 qwen4_count += 1
                 if not packed:
                     continue

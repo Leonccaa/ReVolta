@@ -1019,6 +1019,71 @@ def test_qwen4_hc_single_copy_target_only(
 
 
 @torch.inference_mode()
+@pytest.mark.parametrize("single_copy", [True, False])
+def test_qwen4_piecewise_decode_takes_batch_hc(
+    qwen4_single_copy, cpu_hc_single_copy, monkeypatch, single_copy
+):
+    # With the fixed-order down, the target's PIECEWISE graphs replay decode
+    # rows only (batches with prefill rows run without a graph), so they take
+    # the replicated batch kernels within their row capacity.
+    config, ctx = qwen4_single_copy
+    config.kernel_config.sm70_hc_single_copy = single_copy
+    calls = []
+
+    def run(x, down, up, partials, lora, block, injection):
+        calls.append(x.shape[0])
+        block.fill_(1)
+        injection.fill_(2)
+
+    weights = None
+    modules = {}
+    for name, draft, fixed_order in (
+        ("target", False, True),
+        ("draft", True, True),
+        ("no_fixed_order", False, None),
+    ):
+        with monkeypatch.context() as mp:
+            mp.setattr(config, "is_speculative_draft", draft)
+            mp.setattr(config.kernel_config, "sm70_hc_down_fixed_order", fixed_order)
+            module, layers = _build_hc_for_single_copy(config, "cpu", True)
+        if weights is None:
+            weights = [torch.randn_like(layer.weight).mul_(0.02) for layer in layers]
+        _load_hc_for_single_copy(module, layers, "cpu", weights)
+        modules[name] = module
+    down = modules["target"].input_mix_weight_down_block_inject
+    assert down._sm70_hc_piecewise_batch
+    for name in ("draft", "no_fixed_order"):
+        down = modules[name].input_mix_weight_down_block_inject
+        assert not down._sm70_hc_piecewise_batch
+    x = torch.randn((65, 8192), dtype=torch.float16)
+
+    def project(name, rows, prefill, capturing=False):
+        ctx.is_uniform_decode = False
+        ctx.additional_kwargs["qsa_has_prefill"] = prefill
+        with monkeypatch.context() as mp:
+            mp.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+            mp.setattr(ops, "sm70_qwen38_hc_replicated", run)
+            return modules[name]._project(x[:rows])
+
+    for rows in (2, 64):
+        block, injection = project("target", rows, False)
+        assert torch.all(block == 1) and torch.all(injection == 2)
+    # A PIECEWISE capture sees no live prefill phase.
+    project("target", 5, True, capturing=True)
+    assert calls == [2, 64, 5]
+    # A drafter and a target without the fixed-order down keep the prefill
+    # projection. So do a batch with prefill rows, one row, and more rows than
+    # the kernel takes, with the same bits as the drafter's projection.
+    project("draft", 2, False)
+    project("no_fixed_order", 2, False)
+    for rows, prefill in ((2, True), (1, False), (65, False)):
+        _assert_projection_bits(
+            project("target", rows, prefill), project("draft", rows, prefill)
+        )
+    assert calls == [2, 64, 5]
+
+
+@torch.inference_mode()
 def test_qwen4_hc_single_copy_load_device(qwen4_single_copy, cpu_hc_single_copy):
     # Meta stands in for a distinct destination in the CPU suite. The CUDA
     # tests exercise the actual transfer and GPU allocations.

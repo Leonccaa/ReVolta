@@ -415,11 +415,9 @@ def apply_kernel_defaults(
     applied = set(kernel._profile_applied)
     for name, default in defaults.items():
         value = getattr(kernel, name)
-        # A set value also covers assignment after construction, unless an
-        # earlier resolution of this config put it there.
-        explicit = name in kernel._profile_fields or (
-            bool(value) and name not in applied
-        )
+        # None means not set. A value an earlier resolution of this config put
+        # there is not the user's either.
+        explicit = value is not None and name not in applied
         if not explicit:
             setattr(kernel, name, default)
             applied.add(name)
@@ -431,6 +429,27 @@ def apply_kernel_defaults(
         }
     kernel._profile_applied = tuple(sorted(applied))
     return values
+
+
+PROFILE_KERNEL_FIELDS = (
+    "sm70_hc_ll_async",
+    "sm70_sparse_target_sampling",
+    "sm70_qsa_device_history",
+    "sm70_qsa_input_batch",
+    "sm70_hc_down_fixed_order",
+    "sm70_hc_single_copy",
+)
+"""Tri-state kernel fields that profiles fill through apply_kernel_defaults."""
+
+
+def resolve_unset_kernel_fields(kernel: Any) -> None:
+    """Turn the profile kernel fields that no profile set to False."""
+    applied = set(kernel._profile_applied)
+    for name in PROFILE_KERNEL_FIELDS:
+        if getattr(kernel, name) is None:
+            setattr(kernel, name, False)
+            applied.add(name)
+    kernel._profile_applied = tuple(sorted(applied))
 
 
 def apply_revolta_nvlink_kernel_profile(

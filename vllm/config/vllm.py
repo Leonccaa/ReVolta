@@ -2104,6 +2104,7 @@ class VllmConfig:
             apply_revolta_skinny_moe_profile,
             has_nvfp4_weights,
             local_tp4_device_ids,
+            resolve_unset_kernel_fields,
         )
         from vllm.revolta_profiles import (
             RevoltaModelProfile,
@@ -2513,6 +2514,7 @@ class VllmConfig:
             and spec_config.method == "mtp"
         ):
             config_values.update(apply_revolta_mtp_kernel_profile(self))
+        resolve_unset_kernel_fields(self.kernel_config)
         if hc_sp_profile:
             config_values["enable_hc_sp"] = {
                 "value": self.parallel_config.enable_hc_sp,

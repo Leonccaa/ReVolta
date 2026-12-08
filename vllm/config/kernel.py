@@ -6,8 +6,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-from pydantic import Field, ModelWrapValidatorHandler, field_validator, model_validator
-from pydantic_core import ArgsKwargs
+from pydantic import Field, field_validator
 
 from vllm import envs
 from vllm.config.utils import config, get_hash_factors, hash_factors
@@ -757,19 +756,23 @@ class KernelConfig:
     """Share FP16 indexer keys across M2..8 queries of one request on SM70
     (1CatAI #1127; opt-in here, also VLLM_SM70_QSA_SHARED_KEY=1)."""
 
-    sm70_hc_down_fixed_order: bool = False
+    sm70_hc_down_fixed_order: bool | None = None
     """Compute the SM70 prefill HyperConnection down projection with a fixed
     two-segment FP32 kernel whose per-row result does not depend on the chunk
     size (cuBLAS changes its split-K with M). Used only for batches that contain
-    prefill rows; decode paths keep their own projections. Off by default."""
+    prefill rows; decode paths keep their own projections. Off by default.
+    None (the default) leaves it to the ReVolta profile; a field no profile sets
+    resolves to False."""
 
-    sm70_hc_single_copy: bool = False
+    sm70_hc_single_copy: bool | None = None
     """Keep only the replicated batch packs of the SM70 Qwen4 HyperConnection
     projections resident, and rebuild the checkpoint layout in a shared
     workspace for the prefill and fallback paths that read it. Saves the size
     of those weights (about 0.65 GiB per GPU for Qwen4-35B-A3B) for a copy per
     prefill step. In-place weight reload is not available while it is on; turn
-    it off to reload weights. Off by default; the Qwen4 profile turns it on."""
+    it off to reload weights. Off by default; the Qwen4 profile turns it on.
+    None (the default) leaves it to the ReVolta profile; a field no profile sets
+    resolves to False."""
 
     sm70_hc_chain_max_rows: int = Field(default=48, ge=2, le=64)
     """Largest batch, in rows, that the Qwen3.8 Flash-Next SM70 TP4 FP32
@@ -813,13 +816,17 @@ class KernelConfig:
     with FP16 or INT8 GPU or host main K/V. This changes the local attention
     arithmetic."""
 
-    sm70_qsa_device_history: bool = False
+    sm70_qsa_device_history: bool | None = None
     """Use native SM70 QSA GPU-cache reads for eligible TP4/DCP2 decode
-    and verification batches. This changes the local attention arithmetic."""
+    and verification batches. This changes the local attention arithmetic.
+    None (the default) leaves it to the ReVolta profile; a field no profile sets
+    resolves to False."""
 
-    sm70_qsa_input_batch: bool = False
+    sm70_qsa_input_batch: bool | None = None
     """Pack and fuse the two checkpoint-FP16 QSA input projections in the
-    SM70 TP4 NVFP4 target MTP decode graph."""
+    SM70 TP4 NVFP4 target MTP decode graph.
+    None (the default) leaves it to the ReVolta profile; a field no profile sets
+    resolves to False."""
 
     sm70_qsa_prefill_page4: bool = False
     """Use the SM70 Qwen4 TP4 FP16 KV prefill page4 planner and HMMA reader."""
@@ -924,7 +931,7 @@ class KernelConfig:
     FP16 weights, which stay resident; the copies add about 0.34 GB per rank
     at TP4."""
 
-    sm70_sparse_target_sampling: bool | Literal["device_top64"] = False
+    sm70_sparse_target_sampling: bool | Literal["device_top64"] | None = None
     """Compact target sampling for SM70 MRv2 MTP verification with greedy
     drafts, for batches whose requests sample with top_k=20 and any positive
     temperature and top_p, at any batch size and draft count. The first 20 entries of
@@ -933,6 +940,8 @@ class KernelConfig:
     sampling). True and "device_top64" select this same mode; False samples
     densely. Floating-point exponentiation and accumulation can change the
     boundary token versus dense sampling. Other batches sample densely.
+    None (the default) leaves it to the ReVolta profile; a field no profile sets
+    resolves to False.
     """
     # The DFlash2 sparse rejection launcher accepts at most 64 target lanes.
     compact_window: int = Field(default=64, ge=1, le=64)
@@ -943,8 +952,10 @@ class KernelConfig:
     sm70_nvlink_hc_active: bool = Field(default=False, init=False)
     """Resolved TP hardware admission, which changes the compiled HC graph."""
 
-    sm70_hc_ll_async: bool = False
-    """Allow the usual SM70 NVLink HC LL admission under async scheduling."""
+    sm70_hc_ll_async: bool | None = None
+    """Allow the usual SM70 NVLink HC LL admission under async scheduling.
+    None (the default) leaves it to the ReVolta profile; a field no profile sets
+    resolves to False."""
 
     sm70_nvlink_mtp_fc_peer: bool = False
     """Fuse the Flash-Next MTP draft FC residual add and feature all-gather
@@ -968,32 +979,8 @@ class KernelConfig:
     sm70_hcx_active: bool = Field(default=False, init=False)
     """HCX operator/weight preparation changed the target compiler graph."""
 
-    _profile_fields: tuple[str, ...] = Field(default=(), init=False, repr=False)
-    """Explicit kernel inputs used when resolving profile defaults."""
     _profile_applied: tuple[str, ...] = Field(default=(), init=False, repr=False)
     """Fields a profile filled in, so a later resolution keeps their source."""
-
-    @model_validator(mode="wrap")
-    @classmethod
-    def _record_profile_fields(
-        cls, data: Any, handler: ModelWrapValidatorHandler["KernelConfig"]
-    ) -> "KernelConfig":
-        result = handler(data)
-        raw = (data.kwargs or {}) if isinstance(data, ArgsKwargs) else data
-        if isinstance(raw, dict):
-            result._profile_fields = tuple(
-                name
-                for name in (
-                    "sm70_hc_ll_async",
-                    "sm70_sparse_target_sampling",
-                    "sm70_qsa_device_history",
-                    "sm70_qsa_input_batch",
-                    "sm70_hc_down_fixed_order",
-                    "sm70_hc_single_copy",
-                )
-                if name in raw
-            )
-        return result
 
     ple_result_transport: Literal["auto", "cuda", "mapped"] = "auto"
     """Select CPU PLE result transport by local operator/resource capability."""
@@ -1030,7 +1017,6 @@ class KernelConfig:
         Any future fields that don't affect compilation should be excluded.
         """
         ignored_factors = {
-            "_profile_fields",
             "_profile_applied",
             "topology_all_reduce",  # Include enabled math policy below, not cache path.
             "enable_flashinfer_autotune",

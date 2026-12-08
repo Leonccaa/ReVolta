@@ -13,7 +13,7 @@ from functools import lru_cache
 from itertools import product
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
 import pytest
@@ -21,7 +21,7 @@ import torch
 from pydantic import TypeAdapter
 
 from vllm import envs, platforms, revolta_profile
-from vllm.config import VllmConfig
+from vllm.config import CompilationMode, CUDAGraphMode, VllmConfig
 from vllm.engine import arg_utils
 from vllm.engine.arg_utils import EngineArgs
 from vllm.platforms.interface import DeviceCapability
@@ -376,7 +376,7 @@ def evaluate(root, patch, case, *, env=None, **overrides):
     stages["resolved"]["runner_config"] = {
         "use_v2_model_runner": config.use_v2_model_runner
     }
-    return stages
+    return stages, config
 
 
 def evaluate_matrix(root, patch):
@@ -399,7 +399,7 @@ def evaluate_matrix(root, patch):
         case = (arch, quant, method, width, placement, dtype, link, api)
         key = "/".join(map(str, case))
         with pytest.MonkeyPatch.context() as cell_patch:
-            cases[key] = evaluate(root, cell_patch, case)
+            cases[key], _ = evaluate(root, cell_patch, case)
     return cases, dict(skipped)
 
 
@@ -479,7 +479,7 @@ def test_flash_next_mtp_sizes_follow_final_split_policy(
     set_platform(monkeypatch)
     envs.disable_envs_cache()
     case = ("Qwen4ExpForCausalLM", "awq", "mtp", 4, "gpu", "auto", "nvlink", True)
-    stages = evaluate(
+    stages, _ = evaluate(
         tmp_path,
         monkeypatch,
         case,
@@ -498,6 +498,81 @@ def test_flash_next_mtp_sizes_follow_final_split_policy(
     expected = [5, 80] if capture_sizes is None else capture_sizes
     assert resolved["compilation_config"]["cudagraph_capture_sizes"] == expected
     assert resolved["compilation_config"]["max_cudagraph_capture_size"] == max(expected)
+
+
+@pytest.mark.parametrize("capture_sizes", [None, [5, 100]])
+def test_flash_next_mtp_no_compile_capture_sizes(tmp_path, monkeypatch, capture_sizes):
+    set_platform(monkeypatch)
+    envs.disable_envs_cache()
+    case = ("Qwen4ExpForCausalLM", "awq", "mtp", 4, "gpu", "auto", "nvlink", True)
+    _, config = evaluate(
+        tmp_path,
+        monkeypatch,
+        case,
+        env={
+            "VLLM_1CAT_DISABLE_SM70_MTP_DEFAULTS": "0",
+            "VLLM_SM70_FLASH_V100_DECODE_GRAPH_NO_COMPILE": "1",
+            "VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS": "1",
+            "VLLM_SM70_QWEN38_WIDE_M_CAPTURE": "0",
+        },
+        max_num_seqs=32,
+        compilation_config=(
+            {} if capture_sizes is None else {"cudagraph_capture_sizes": capture_sizes}
+        ),
+    )
+    compilation = config.compilation_config
+    assert compilation.mode == CompilationMode.NONE
+    assert compilation.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
+    # main's automatic split MTP4 verifier table for this launch.
+    expected = (
+        [5, 10, 15, 20, 30, 40, 60, 80] if capture_sizes is None else capture_sizes
+    )
+    assert compilation.cudagraph_capture_sizes == expected
+    assert compilation.max_cudagraph_capture_size == expected[-1]
+    compilation.adjust_cudagraph_sizes_for_spec_decode(5, 4)
+    assert compilation.cudagraph_capture_sizes == expected
+
+
+@pytest.mark.parametrize(("method", "width"), [("none", None), ("mtp", 4)])
+def test_flash_next_auto_full_graphs_respect_one_request(
+    tmp_path, monkeypatch, method, width
+):
+    set_platform(monkeypatch)
+    envs.disable_envs_cache()
+    case = ("Qwen4ExpForCausalLM", "awq", method, width, "gpu", "auto", "nvlink", True)
+    stages, config = evaluate(
+        tmp_path,
+        monkeypatch,
+        case,
+        env={"VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS": "0"},
+        max_num_seqs=32,
+        kernel_config={"sm70_graph_sizes": {"max_requests": 1}},
+    )
+    query_len = 1 if width is None else width + 1
+    mode = config.compilation_config.cudagraph_mode
+    assert mode == CUDAGraphMode.FULL_AND_PIECEWISE
+    sizes = config.compilation_config.cudagraph_capture_sizes
+    if width is None:
+        assert sizes == [1]
+        assert "VLLM_SM70_QWEN38_DUAL_COMPILE" not in stages["resolved"]["environment"]
+    else:
+        assert sizes == [1, 2, 4, 5, 8, 9, 18]
+    from vllm.v1.worker.gpu import cudagraph_utils as cg
+
+    monkeypatch.setattr(cg.current_platform, "get_global_graph_pool", lambda: None)
+    monkeypatch.setattr(
+        cg,
+        "get_pp_group",
+        lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True),
+    )
+    manager = cg.CudaGraphManager(config, torch.device("cpu"), mode, query_len)
+    full_graphs = manager._capture_descs[CUDAGraphMode.FULL]
+    assert all(desc.num_reqs == 1 for desc in full_graphs)
+    assert any(desc.num_tokens == query_len for desc in full_graphs)
+    if width is not None:
+        # The auxiliary buckets still contribute to PIECEWISE after alignment.
+        piecewise_graphs = manager._capture_descs[CUDAGraphMode.PIECEWISE]
+        assert [desc.num_tokens for desc in piecewise_graphs] == [10, 5]
 
 
 @pytest.mark.skip_global_cleanup

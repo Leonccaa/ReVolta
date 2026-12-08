@@ -246,6 +246,10 @@ class CudaGraphManager:
         self.max_num_reqs = vllm_config.scheduler_config.max_num_seqs
         self.compilation_config = vllm_config.compilation_config
         assert self.compilation_config is not None
+        self._max_full_graph_reqs = self.max_num_reqs
+        auto_full_cap = self.compilation_config.sm70_auto_full_max_requests
+        if auto_full_cap is not None:
+            self._max_full_graph_reqs = min(self.max_num_reqs, auto_full_cap)
         self.cudagraph_mode = cudagraph_mode
         self.decode_query_len = decode_query_len
         self.decode_query_lens: tuple[int, ...] = (decode_query_len,)
@@ -414,7 +418,7 @@ class CudaGraphManager:
             if separate_decode_routine and decode_mode:
                 for query_len in self.decode_query_lens:
                     if (
-                        query_len <= num_tokens <= self.max_num_reqs * query_len
+                        query_len <= num_tokens <= self._max_full_graph_reqs * query_len
                         and num_tokens % query_len == 0
                     ):
                         width_reqs = self._dflash_width_reqs.get(query_len)
@@ -447,7 +451,7 @@ class CudaGraphManager:
                 # i.e. no request padding is needed
                 # so we leave it as None
                 num_reqs = (
-                    min(num_tokens, self.max_num_reqs)
+                    min(num_tokens, self._max_full_graph_reqs)
                     if mixed_mode == CUDAGraphMode.FULL
                     else None
                 )
@@ -489,7 +493,7 @@ class CudaGraphManager:
         narrow_descs = []
         for wide_size in sorted(self._capture_sizes):
             num_reqs, remainder = divmod(wide_size, self.decode_query_len)
-            if remainder or not 1 <= num_reqs <= self.max_num_reqs:
+            if remainder or not 1 <= num_reqs <= self._max_full_graph_reqs:
                 continue
             for query_len in query_lens:
                 num_tokens = num_reqs * query_len

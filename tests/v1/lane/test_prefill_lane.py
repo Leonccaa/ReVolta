@@ -350,6 +350,7 @@ def _tier_lane(monkeypatch, loads, end=20000):
     lane.runner = SimpleNamespace(
         host_history=None,
         state_block_size=None,
+        graph_sizes=frozenset(),
         run_chunk=run_chunk,
         begin_job=lambda hot_ids: None,
         _remove_request=lambda req_id: None,
@@ -487,6 +488,7 @@ def test_restricted_tiers_warm_up_every_planned_chunk_size(monkeypatch, full_sms
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
     monkeypatch.setattr(torch.cuda, "stream", lambda s: nullcontext())
     monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
+    monkeypatch.setattr(prefill, "_device_used", lambda d: 0)
     seen: list[int] = []
     stream = SimpleNamespace(wait_stream=lambda other: None)
     lane = object.__new__(PrefillLane)
@@ -516,6 +518,7 @@ def test_restricted_tiers_warm_up_every_planned_chunk_size(monkeypatch, full_sms
 
     lane.runner = SimpleNamespace(
         state_block_size=1072,
+        graph_sizes=frozenset(),
         init_kv_cache_from_main=lambda n: None,
         warmup=warmup,
     )

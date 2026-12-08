@@ -2305,6 +2305,7 @@ def test_engineargs_int8_qsa_reader_profile(
     monkeypatch.setattr(revolta_profile, "frontend_interconnect_mode", lambda **_: mode)
     # A local TP4 group, independent of the GPUs the test host has.
     monkeypatch.setattr(revolta_profile, "local_tp4_device_ids", lambda _: (0, 1, 2, 3))
+    monkeypatch.setattr(current_platform, "device_count", lambda: 4)
     monkeypatch.setattr(
         current_platform, "has_device_capability", lambda cap: cap == 70
     )
@@ -2362,6 +2363,7 @@ def test_engineargs_h6_dcp1_reader_profile(
 
     monkeypatch.setattr(revolta_profile, "frontend_interconnect_mode", lambda **_: mode)
     monkeypatch.setattr(revolta_profile, "local_tp4_device_ids", lambda _: (0, 1, 2, 3))
+    monkeypatch.setattr(current_platform, "device_count", lambda: 4)
     monkeypatch.setattr(
         current_platform, "has_device_capability", lambda cap: cap == 70
     )

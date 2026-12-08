@@ -31,6 +31,7 @@ graphs. One communicator must be driven by one thread at a time.
 """
 
 import ctypes
+import math
 import mmap
 import os
 import tempfile
@@ -475,6 +476,18 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 )
                 distance <<= 1
 
+    @staticmethod
+    def _writes_in_place(input_: torch.Tensor, out: torch.Tensor, dim: int) -> bool:
+        """Whether ``out`` holds the per-rank rows of a gather or scatter
+        along ``dim`` one after another: only sizes 1 come before ``dim``."""
+        return out.is_contiguous() and math.prod(input_.shape[:dim]) == 1
+
+    def _all_reduce_into(self, input_: torch.Tensor, out: torch.Tensor) -> None:
+        flat, out = input_.reshape(-1), out.view(-1)
+        for lo, hi in self._pieces(flat.numel(), flat.element_size()):
+            self._reduce(flat[lo:hi], out[lo:hi])
+        self._mark(out)
+
     def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
         _not_capturing()
         if self.native:
@@ -485,12 +498,43 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 self._staging,
                 input_,
             )
+        out = torch.empty_like(input_, memory_format=torch.contiguous_format)
+        self._all_reduce_into(input_, out)
+        return out
+
+    def all_reduce_out(self, input_: torch.Tensor, out: torch.Tensor) -> None:
+        """``all_reduce`` written into ``out`` (contiguous, of the input's
+        shape and dtype)."""
+        _not_capturing()
+        if self.native:
+            self._call_native(
+                torch.ops._C.peer_copy_all_reduce_out,
+                self.one_step_bytes,
+                self.pairwise_min_bytes,
+                self._staging,
+                input_,
+                out,
+            )
+            return
+        self._all_reduce_into(input_, out)
+
+    def _gather_rows(self, input_: torch.Tensor, out: torch.Tensor) -> None:
+        """Row ``r`` of ``out`` (contiguous) gets the input of rank ``r``."""
+        world = self.world_size
         flat = input_.reshape(-1)
-        out = torch.empty_like(flat)
-        for lo, hi in self._pieces(flat.numel(), flat.element_size()):
-            self._reduce(flat[lo:hi], out[lo:hi])
+        out = out.view(world, flat.numel())
+        if self._pairwise(out.numel() * out.element_size()):
+            self._gather_pairwise(flat, out)
+        else:
+            for lo, hi in self._pieces(flat.numel(), flat.element_size()):
+                offset = self._exchange(flat[lo:hi])
+                for rank in range(world):
+                    out[rank, lo:hi].copy_(
+                        flat[lo:hi]
+                        if rank == self.rank
+                        else self._slot(rank, offset, hi - lo, flat.dtype)
+                    )
         self._mark(out)
-        return out.view(input_.shape)
 
     def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         _not_capturing()
@@ -505,25 +549,29 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 dim,
             )
         size = input_.size()
-        world = self.world_size
-        flat = input_.reshape(-1)
-        out = torch.empty(
-            (world, flat.numel()), dtype=input_.dtype, device=input_.device
+        out = input_.new_empty((self.world_size,) + size)
+        self._gather_rows(input_, out)
+        return out.movedim(0, dim).reshape(
+            size[:dim] + (self.world_size * size[dim],) + size[dim + 1 :]
         )
-        if self._pairwise(out.numel() * out.element_size()):
-            self._gather_pairwise(flat, out)
-        else:
-            for lo, hi in self._pieces(flat.numel(), flat.element_size()):
-                offset = self._exchange(flat[lo:hi])
-                for rank in range(world):
-                    out[rank, lo:hi].copy_(
-                        flat[lo:hi]
-                        if rank == self.rank
-                        else self._slot(rank, offset, hi - lo, flat.dtype)
-                    )
-        self._mark(out)
-        out = out.reshape((world,) + size).movedim(0, dim)
-        return out.reshape(size[:dim] + (world * size[dim],) + size[dim + 1 :])
+
+    def all_gather_out(self, input_: torch.Tensor, out: torch.Tensor, dim: int) -> None:
+        """``all_gather`` along ``dim`` (not negative) written into ``out``,
+        of the result's shape and the input's dtype."""
+        _not_capturing()
+        if not self._writes_in_place(input_, out, dim):
+            out.copy_(self.all_gather(input_, dim))
+            return
+        if self.native:
+            self._call_native(
+                torch.ops._C.peer_copy_all_gather_out,
+                self.pairwise_min_bytes,
+                self._staging,
+                input_,
+                out,
+            )
+            return
+        self._gather_rows(input_, out)
 
     def _exchange_parts(
         self, parts: torch.Tensor
@@ -576,13 +624,29 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 received[rank, lo:hi].copy_(row)
         self._mark(output)
 
+    def _reduce_scatter_rows(self, parts: torch.Tensor, out: torch.Tensor) -> None:
+        """Row ``p`` of ``parts`` (contiguous) is meant for rank ``p``; ``out``
+        (contiguous) gets the sum over ranks of this rank's row."""
+        out = out.view(-1)
+        if self._pairwise(parts.numel() * parts.element_size()):
+            self._reduce_scatter_pairwise(parts, out)
+        else:
+            for lo, hi, rows in self._exchange_parts(parts):
+                self._sum(out[lo:hi], rows)
+        self._mark(out)
+
+    def _check_scatter(self, input_: torch.Tensor, dim: int) -> None:
+        if input_.shape[dim] % self.world_size:
+            raise ValueError(
+                f"reduce_scatter needs dim {dim} divisible by {self.world_size}"
+            )
+
     def reduce_scatter(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
         _not_capturing()
         world = self.world_size
         if dim < 0:
             dim += input_.dim()
-        if input_.shape[dim] % world:
-            raise ValueError(f"reduce_scatter needs dim {dim} divisible by {world}")
+        self._check_scatter(input_, dim)
         if self.native:
             return self._call_native(
                 torch.ops._C.peer_copy_reduce_scatter,
@@ -592,16 +656,30 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 dim,
             )
         moved = input_.movedim(dim, 0).contiguous()
-        parts = moved.view(world, -1)
-        out = torch.empty(parts.shape[1], dtype=parts.dtype, device=parts.device)
-        if self._pairwise(parts.numel() * parts.element_size()):
-            self._reduce_scatter_pairwise(parts, out)
-        else:
-            for lo, hi, rows in self._exchange_parts(parts):
-                self._sum(out[lo:hi], rows)
-        self._mark(out)
-        out = out.view((moved.shape[0] // world,) + moved.shape[1:])
+        out = moved.new_empty((moved.shape[0] // world,) + moved.shape[1:])
+        self._reduce_scatter_rows(moved.view(world, -1), out)
         return out.movedim(0, dim).contiguous()
+
+    def reduce_scatter_out(
+        self, input_: torch.Tensor, out: torch.Tensor, dim: int
+    ) -> None:
+        """``reduce_scatter`` along ``dim`` (not negative) written into
+        ``out``, of the result's shape and the input's dtype."""
+        _not_capturing()
+        if not self._writes_in_place(input_, out, dim):
+            out.copy_(self.reduce_scatter(input_, dim))
+            return
+        self._check_scatter(input_, dim)
+        if self.native:
+            self._call_native(
+                torch.ops._C.peer_copy_reduce_scatter_out,
+                self.pairwise_min_bytes,
+                self._staging,
+                input_,
+                out,
+            )
+            return
+        self._reduce_scatter_rows(input_.contiguous().view(self.world_size, -1), out)
 
     def destroy(self) -> None:
         """Release this rank's staging memory. Collective over the group.

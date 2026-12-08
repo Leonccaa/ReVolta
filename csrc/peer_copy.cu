@@ -320,6 +320,29 @@ void exchange_parts(const Group& g, const torch::Tensor& parts, Body body) {
   });
 }
 
+void check_out(const torch::Tensor& input, const torch::Tensor& out,
+               int64_t numel) {
+  TORCH_CHECK(out.is_contiguous() && out.scalar_type() == input.scalar_type() &&
+                  out.device() == input.device() && out.numel() == numel,
+              "peer_copy: `out` must be contiguous, on the input's device, of "
+              "its dtype and hold ",
+              numel, " elements");
+}
+
+// `out` is contiguous, of the dtype and length of `input`.
+void all_reduce_into(const Group& g, const torch::Tensor& input,
+                     torch::Tensor out) {
+  const CallTimer timer{g.stats()};
+  torch::Tensor flat = input.reshape({-1});
+  out = out.view({-1});
+  for_pieces(g, flat.numel(), static_cast<int64_t>(flat.element_size()),
+             [&](int64_t lo, int64_t hi) {
+               reduce(g, flat.narrow(0, lo, hi - lo),
+                      out.narrow(0, lo, hi - lo));
+             });
+  mark(g);
+}
+
 torch::Tensor all_reduce(int64_t header, int64_t rank, double timeout_s,
                          int64_t capacity, int64_t one_step_bytes,
                          int64_t pairwise_min_bytes,
@@ -332,34 +355,35 @@ torch::Tensor all_reduce(int64_t header, int64_t rank, double timeout_s,
                 one_step_bytes,
                 pairwise_min_bytes,
                 staging};
-  const CallTimer timer{g.stats()};
-  torch::Tensor flat = input.reshape({-1});
-  torch::Tensor out = at::empty_like(flat);
-  for_pieces(g, flat.numel(), static_cast<int64_t>(flat.element_size()),
-             [&](int64_t lo, int64_t hi) {
-               reduce(g, flat.narrow(0, lo, hi - lo),
-                      out.narrow(0, lo, hi - lo));
-             });
-  mark(g);
-  return out.view(input.sizes());
+  torch::Tensor out = at::empty(input.sizes(), input.options());
+  all_reduce_into(g, input, out);
+  return out;
 }
 
-// The ranks' inputs concatenated along `dim` (not negative).
-torch::Tensor all_gather(int64_t header, int64_t rank, double timeout_s,
-                         int64_t capacity, int64_t pairwise_min_bytes,
-                         std::vector<torch::Tensor> staging,
-                         torch::Tensor input, int64_t dim) {
+void all_reduce_out(int64_t header, int64_t rank, double timeout_s,
+                    int64_t capacity, int64_t one_step_bytes,
+                    int64_t pairwise_min_bytes,
+                    std::vector<torch::Tensor> staging, torch::Tensor input,
+                    torch::Tensor out) {
+  check_out(input, out, input.numel());
   const Group g{reinterpret_cast<char*>(header),
                 rank,
                 timeout_s,
                 capacity,
-                0,
+                one_step_bytes,
                 pairwise_min_bytes,
                 staging};
+  all_reduce_into(g, input, out);
+}
+
+// Row r of `out` (contiguous, world times the length of `input`) is the
+// input of rank r.
+void gather_rows(const Group& g, const torch::Tensor& input,
+                 torch::Tensor out) {
   const CallTimer timer{g.stats()};
   const int64_t world = g.world();
   torch::Tensor flat = input.reshape({-1});
-  torch::Tensor out = at::empty({world, flat.numel()}, flat.options());
+  out = out.view({world, flat.numel()});
   const int64_t itemsize = static_cast<int64_t>(flat.element_size());
   if (g.pairwise(out.numel() * itemsize)) {
     // Recursive doubling: in round d rank r trades the d rows it has with
@@ -393,11 +417,45 @@ torch::Tensor all_gather(int64_t header, int64_t rank, double timeout_s,
         });
   }
   mark(g);
+}
+
+// The ranks' inputs concatenated along `dim` (not negative).
+torch::Tensor all_gather(int64_t header, int64_t rank, double timeout_s,
+                         int64_t capacity, int64_t pairwise_min_bytes,
+                         std::vector<torch::Tensor> staging,
+                         torch::Tensor input, int64_t dim) {
+  const Group g{reinterpret_cast<char*>(header),
+                rank,
+                timeout_s,
+                capacity,
+                0,
+                pairwise_min_bytes,
+                staging};
+  const int64_t world = g.world();
   std::vector<int64_t> stacked = input.sizes().vec();
   std::vector<int64_t> joined = stacked;
   stacked.insert(stacked.begin(), world);
   joined[dim] *= world;
-  return out.reshape(stacked).movedim(0, dim).reshape(joined);
+  torch::Tensor out = at::empty(stacked, input.options());
+  gather_rows(g, input, out);
+  return out.movedim(0, dim).reshape(joined);
+}
+
+// The ranks' inputs concatenated along a dim with nothing but sizes 1 before
+// it, so that `out` (contiguous) holds them one after another in rank order.
+void all_gather_out(int64_t header, int64_t rank, double timeout_s,
+                    int64_t capacity, int64_t pairwise_min_bytes,
+                    std::vector<torch::Tensor> staging, torch::Tensor input,
+                    torch::Tensor out) {
+  const Group g{reinterpret_cast<char*>(header),
+                rank,
+                timeout_s,
+                capacity,
+                0,
+                pairwise_min_bytes,
+                staging};
+  check_out(input, out, g.world() * input.numel());
+  gather_rows(g, input, out);
 }
 
 // `input` and `output` are contiguous, of one dtype and length, divisible by
@@ -466,6 +524,24 @@ void reduce_scatter_pairwise(const Group& g, const torch::Tensor& parts,
       });
 }
 
+// Row p of `parts` (contiguous, `world` rows) is meant for rank p; `out`
+// (contiguous, one row long) gets the sum over ranks of this rank's row.
+void reduce_scatter_rows(const Group& g, const torch::Tensor& parts,
+                         torch::Tensor out) {
+  const CallTimer timer{g.stats()};
+  out = out.view({-1});
+  if (g.pairwise(parts.numel() * static_cast<int64_t>(parts.element_size()))) {
+    reduce_scatter_pairwise(g, parts, out);
+  } else {
+    exchange_parts(
+        g, parts,
+        [&](int64_t lo, int64_t hi, const std::vector<torch::Tensor>& rows) {
+          sum(out.narrow(0, lo, hi - lo), rows);
+        });
+  }
+  mark(g);
+}
+
 // `input` splits into one equal part per rank along `dim` (not negative);
 // returns the sum over ranks of the part meant for this rank.
 torch::Tensor reduce_scatter(int64_t header, int64_t rank, double timeout_s,
@@ -479,24 +555,31 @@ torch::Tensor reduce_scatter(int64_t header, int64_t rank, double timeout_s,
                 0,
                 pairwise_min_bytes,
                 staging};
-  const CallTimer timer{g.stats()};
   const int64_t world = g.world();
   torch::Tensor moved = input.movedim(dim, 0).contiguous();
-  torch::Tensor parts = moved.view({world, -1});
-  torch::Tensor out = at::empty({parts.size(1)}, parts.options());
-  if (g.pairwise(parts.numel() * static_cast<int64_t>(parts.element_size()))) {
-    reduce_scatter_pairwise(g, parts, out);
-  } else {
-    exchange_parts(
-        g, parts,
-        [&](int64_t lo, int64_t hi, const std::vector<torch::Tensor>& rows) {
-          sum(out.narrow(0, lo, hi - lo), rows);
-        });
-  }
-  mark(g);
   std::vector<int64_t> shape = moved.sizes().vec();
   shape[0] /= world;
-  return out.view(shape).movedim(0, dim).contiguous();
+  torch::Tensor out = at::empty(shape, moved.options());
+  reduce_scatter_rows(g, moved.view({world, -1}), out);
+  return out.movedim(0, dim).contiguous();
+}
+
+// `input` splits into one equal part per rank along a dim with nothing but
+// sizes 1 before it; `out` (contiguous) gets the sum of this rank's part.
+void reduce_scatter_out(int64_t header, int64_t rank, double timeout_s,
+                        int64_t capacity, int64_t pairwise_min_bytes,
+                        std::vector<torch::Tensor> staging, torch::Tensor input,
+                        torch::Tensor out) {
+  const Group g{reinterpret_cast<char*>(header),
+                rank,
+                timeout_s,
+                capacity,
+                0,
+                pairwise_min_bytes,
+                staging};
+  const int64_t world = g.world();
+  check_out(input, out, input.numel() / world);
+  reduce_scatter_rows(g, input.contiguous().view({world, -1}), out);
 }
 
 // Wait for this rank's queued work on staging memory and drop its event.
@@ -518,10 +601,20 @@ TORCH_LIBRARY_FRAGMENT(_C, m) {
       "Tensor[] staging, Tensor input) -> Tensor",
       &all_reduce);
   m.def(
+      "peer_copy_all_reduce_out(int header, int rank, float timeout_s, "
+      "int capacity, int one_step_bytes, int pairwise_min_bytes, "
+      "Tensor[] staging, Tensor input, Tensor(a!) out) -> ()",
+      &all_reduce_out);
+  m.def(
       "peer_copy_all_gather(int header, int rank, float timeout_s, "
       "int capacity, int pairwise_min_bytes, Tensor[] staging, Tensor input, "
       "int dim) -> Tensor",
       &all_gather);
+  m.def(
+      "peer_copy_all_gather_out(int header, int rank, float timeout_s, "
+      "int capacity, int pairwise_min_bytes, Tensor[] staging, Tensor input, "
+      "Tensor(a!) out) -> ()",
+      &all_gather_out);
   m.def(
       "peer_copy_all_to_all(int header, int rank, float timeout_s, "
       "int capacity, Tensor[] staging, Tensor(a!) output, Tensor input) -> ()",
@@ -531,5 +624,10 @@ TORCH_LIBRARY_FRAGMENT(_C, m) {
       "int capacity, int pairwise_min_bytes, Tensor[] staging, Tensor input, "
       "int dim) -> Tensor",
       &reduce_scatter);
+  m.def(
+      "peer_copy_reduce_scatter_out(int header, int rank, float timeout_s, "
+      "int capacity, int pairwise_min_bytes, Tensor[] staging, Tensor input, "
+      "Tensor(a!) out) -> ()",
+      &reduce_scatter_out);
   m.def("peer_copy_close(int header, int rank) -> ()", &close_group);
 }

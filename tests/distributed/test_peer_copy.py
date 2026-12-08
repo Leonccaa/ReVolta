@@ -101,6 +101,8 @@ def _collectives_worker(comm: PeerCopyCommunicator) -> None:
             got = comm.reduce_scatter(inputs[comm.rank], dim=dim)
             assert torch.equal(got, total.chunk(world, dim=dim)[comm.rank])
 
+        _out_versions(comm, dtype)
+
     a = _payload(comm.rank, (9, 9), torch.float32)
     b = _payload(comm.rank + 50, (9, 9), torch.float32)
     expected = sum(
@@ -113,6 +115,30 @@ def _collectives_worker(comm: PeerCopyCommunicator) -> None:
     for value in (3, 0, 7):
         assert comm.agree_max(value + comm.rank) == value + world - 1
     comm.destroy()
+
+
+def _out_versions(comm: PeerCopyCommunicator, dtype: torch.dtype) -> None:
+    """Each ``*_out`` writes the functional result bitwise into the given
+    tensor: in place when only sizes 1 come before ``dim``, else by copy."""
+    world, rank = comm.world_size, comm.rank
+
+    def check(write, x: torch.Tensor, expected: torch.Tensor, *dim: int) -> None:
+        out = torch.empty_like(expected)
+        write(x, out, *dim)
+        assert torch.equal(out, expected)
+
+    x = _payload(rank, (64, 33), dtype)
+    check(comm.all_reduce_out, x, comm.all_reduce(x))
+    for shape, dim in (((40, 6), 0), ((1, 40, 6), 1), ((40, 6), 1)):
+        x = _payload(rank, shape, dtype)
+        check(comm.all_gather_out, x, comm.all_gather(x, dim), dim)
+    for shape, dim in (
+        ((world * 3, world * 5), 0),
+        ((1, world * 3, 5), 1),
+        ((3, world * 5, 2), 1),
+    ):
+        x = _payload(rank, shape, dtype)
+        check(comm.reduce_scatter_out, x, comm.reduce_scatter(x, dim), dim)
 
 
 @pytest.mark.parametrize("world_size", [2, 4])
@@ -228,6 +254,9 @@ def test_refuses_graph_capture(monkeypatch: pytest.MonkeyPatch) -> None:
         lambda: PeerCopyCommunicator.all_gather(group, x),
         lambda: PeerCopyCommunicator.reduce_scatter(group, x),
         lambda: PeerCopyCommunicator.all_to_all(group, x, x),
+        lambda: PeerCopyCommunicator.all_reduce_out(group, x, x),
+        lambda: PeerCopyCommunicator.all_gather_out(group, x, x, 0),
+        lambda: PeerCopyCommunicator.reduce_scatter_out(group, x, x, 0),
     ]
     for call in calls:
         with pytest.raises(RuntimeError, match="splitting op"):

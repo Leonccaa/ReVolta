@@ -210,8 +210,10 @@ class PrefillLaneConfig:
     runs once before memory profiling, and the attention's workspaces are
     created then, so this only covers what needs the KV cache. With a fixed
     kv_cache_memory_bytes the estimate stays the floor, even when this is set
-    lower. If the lane needs more at startup, it is disabled on every rank
-    and the log gives the measured amount to set here."""
+    lower. With the lane's CUDA graphs, their pool and the driver's graph
+    instances are estimated and set aside on top of this value. If the lane
+    needs more at startup, it is disabled on every rank and the log gives
+    the measured amount to set here."""
 
     def resolve(self, profile_defaults: dict[str, Any]) -> None:
         """Fill the unset fields from the model profile, then the built-in

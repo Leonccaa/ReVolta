@@ -762,6 +762,8 @@ class PrefillLane:
             if reserve is not None and self.tiers_ran_before_kv
             else max(reserve or 0, estimate)
         )
+        # Set aside for the graphs on top of the reserve.
+        self.graphs_mib = 0
         if graph_sizes:
             # The reserve covers the eager lane; the full tier's graph pool
             # (about its eager peak) and the driver's graph instances come on
@@ -772,8 +774,8 @@ class PrefillLane:
                 * config.model_config.get_num_layers(config.parallel_config)
                 * GRAPH_NODES_PER_LAYER
             )
-            graphs_mib = peak_mib + (nodes * GRAPH_NODE_BYTES >> 20)
-            post_kv_reserve += graphs_mib
+            self.graphs_mib = peak_mib + (nodes * GRAPH_NODE_BYTES >> 20)
+            post_kv_reserve += self.graphs_mib
         self.post_kv_reserve: int = post_kv_reserve
         # What the main path still needs after the KV cache that no profile
         # set aside (only with a fixed KV cache size; see gpu_worker).
@@ -1082,15 +1084,16 @@ class PrefillLane:
                 "Prefill lane disabled: at least one rank needs more after the KV "
                 "cache than it set aside. This rank needs %s GiB beyond its "
                 "profiled activation peak (%s GiB kept, %s GiB peak) of %d MiB "
-                "set aside; the most on a rank is %s GiB. Raise "
-                "prefill_lane_config.post_kv_reserve_mib to at least %d to use "
-                "the lane.",
+                "set aside, %d MiB of it for CUDA graphs; the most on a rank is "
+                "%s GiB. Raise prefill_lane_config.post_kv_reserve_mib to at "
+                "least %d to use the lane.",
                 format_gib(need),
                 format_gib(kept),
                 format_gib(peak),
                 self.post_kv_reserve,
+                self.graphs_mib,
                 format_gib(most),
-                -(-most >> 20),
+                -(-most >> 20) - self.graphs_mib,
             )
             self.shutdown()
             return False

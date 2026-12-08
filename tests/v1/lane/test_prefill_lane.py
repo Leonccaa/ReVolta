@@ -475,6 +475,7 @@ def test_lane_reserve_covers_only_what_profiling_did_not(
     lane._comm_timer = None
     lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
     lane.post_kv_reserve = 512
+    lane.graphs_mib = 0
     lane.activation_peak = 800 * MiB
     lane.main_headroom = 0
     lane.prebuilt_bytes = 0
@@ -638,7 +639,7 @@ def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
         warmup=warmup,
         state_block_size=1072,
     )
-    monkeypatch.setattr(prefill, "PrefillLaneRunner", lambda main: runner)
+    monkeypatch.setattr(prefill, "PrefillLaneRunner", lambda main, sizes=(): runner)
     released: list[int] = []
     tiers = [
         SimpleNamespace(
@@ -650,7 +651,10 @@ def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
         device=torch.device("cpu"),
         vllm_config=SimpleNamespace(
             prefill_lane_config=SimpleNamespace(
-                hang_timeout_s=0, comm_timing=False, post_kv_reserve_mib=reserve
+                hang_timeout_s=0,
+                comm_timing=False,
+                post_kv_reserve_mib=reserve,
+                cuda_graphs=False,
             ),
             cache_config=SimpleNamespace(kv_cache_memory_bytes=fixed_kv),
         ),

@@ -221,7 +221,8 @@ def test_jobs_run_graphs_on_the_full_tier_only(monkeypatch):
         graph_sizes=frozenset(full_tier_chunk_sizes(8192, 2144, 1072)),
         full_tier_mode=None,
         run_chunk=run_chunk,
-        begin_job=lambda hot_ids: None,
+        enter_job=lambda job_id, hot_ids: None,
+        end_job=lambda job_id: None,
         _remove_request=lambda req_id: None,
     )
     monkeypatch.setattr(torch.cuda, "stream", lambda s: contextlib.nullcontext())
@@ -231,7 +232,8 @@ def test_jobs_run_graphs_on_the_full_tier_only(monkeypatch):
         new_req=SimpleNamespace(req_id="L", num_computed_tokens=0),
         end=1072 * 17,
     )
-    lane._run_job(job)
+    for _ in lane._run_job(job):
+        pass
     assert seen == [(7504, PW), (2144, None), (7504, PW), (1072, PW)]
 
 
@@ -266,6 +268,8 @@ def test_startup_warms_up_then_captures_into_its_own_pool(
     lane._comm_timer = None
     lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
     lane.post_kv_reserve = 512
+    lane.graphs_mib = 0
+    lane.tiers_ran_before_kv = False
     lane.estimated_need_mib = 512
     lane.activation_peak = 800 * MiB
     lane.main_headroom = 0

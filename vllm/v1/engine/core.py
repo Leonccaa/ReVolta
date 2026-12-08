@@ -333,33 +333,43 @@ class EngineCore:
         kv_cache_specs: list,
         available_gpu_memory: list[int],
     ) -> list[KVCacheConfig]:
-        """The KV cache configs; when they fail with the prefill lane on (the
-        KV cache would not hold a max_model_len request), turn the lane off on
-        every worker, give back what it held and try once more. The lane never
-        makes a configuration that starts without it fail to start."""
+        """The KV cache configs, planned with the prefill lane only where it
+        runs. When they fail with it (the KV cache would not hold a
+        max_model_len request), turn the lane off on every worker, give back
+        what it held and plan once more without it: the lane never makes a
+        configuration that starts without it fail to start. A fixed KV cache
+        size does not take the lane's memory, so it is not retried."""
+        lane = vllm_config.prefill_lane_config
+        if lane.enabled and not all(
+            self.model_executor.collective_rpc("prefill_lane_running")
+        ):
+            # A worker found the lane unsupported: plan the KV cache (host
+            # KV's lane view included) without it.
+            self.model_executor.collective_rpc("drop_prefill_lane")
+            lane.enabled = False
+        max_model_len = vllm_config.model_config.max_model_len
         try:
             return get_kv_cache_configs(
                 vllm_config, kv_cache_specs, available_gpu_memory
             )
         except ValueError as error:
-            # A fixed KV cache size does not take the lane's memory from it.
-            if (
-                not vllm_config.prefill_lane_config.enabled
-                or vllm_config.cache_config.kv_cache_memory_bytes
-            ):
+            if not lane.enabled or vllm_config.cache_config.kv_cache_memory_bytes:
                 raise
             freed = self.model_executor.collective_rpc("drop_prefill_lane")
-            if not any(freed):
-                raise
+            lane.enabled = False
+            # An auto-fit context length from the failed plan does not carry
+            # over.
+            vllm_config.model_config.max_model_len = max_model_len
             logger.warning(
                 "Prefill lane disabled: the KV cache would not hold a "
                 "max_model_len request with it (%s). The lane took %s GiB per "
-                "rank; trying again without it.",
+                "rank; planning the KV cache again without it.",
                 str(error).splitlines()[0],
                 format_gib(max(freed)),
             )
             available_gpu_memory = [
-                memory + lane for memory, lane in zip(available_gpu_memory, freed)
+                memory + lane_bytes
+                for memory, lane_bytes in zip(available_gpu_memory, freed)
             ]
             self.available_gpu_memory_for_kv_cache = available_gpu_memory[0]
             return get_kv_cache_configs(

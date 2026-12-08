@@ -786,6 +786,31 @@ class PrefillLane:
         """Give the memory held for after the KV cache back to the allocator."""
         self._post_kv_placeholder = None
 
+    def fits_after_fixed_kv(self, kv_cache_bytes: int) -> bool:
+        """With a fixed KV cache size, called before it is allocated: whether
+        what will be free after it is enough for the lane (the check
+        finish_setup makes once it exists). Collective: every rank returns
+        the same answer, and when it is False logs why."""
+        device = self.main.device
+        free = torch.accelerator.get_memory_info(device)[0]
+        free += torch.accelerator.memory_reserved(
+            device
+        ) - torch.accelerator.memory_allocated(device)
+        free -= kv_cache_bytes + self.main_headroom
+        required = self.activation_peak + max(
+            0, (self.post_kv_reserve << 20) - self.prebuilt_bytes
+        )
+        if _any_rank(free < required):
+            logger.warning(
+                "Prefill lane disabled: with the fixed KV cache size, less than "
+                "%s GiB (its activation peak plus what it sets aside for after "
+                "the KV cache) would be free on at least one rank (%s GiB here).",
+                format_gib(required),
+                format_gib(max(0, free)),
+            )
+            return False
+        return True
+
     def finish_setup(self) -> bool:
         """After the KV cache exists: bind to it, warm up, freeze.
 

@@ -31,7 +31,6 @@ Every option has a default from the model profile; set them in the same JSON obj
 - `max_jobs` (16): how many long prompts the lane holds at once. They take turns one chunk at a time, so a medium prompt does not wait for a long one to finish. Capped at `--max-num-seqs`.
 - `chunk_tokens` (8192 on both models): the largest chunk the lane runs while the main path is busy; `chunk_tokens_full` (default `--max-num-batched-tokens`) the largest while the main path is idle. Chunks follow the model's state blocks.
 - `post_kv_reserve_mib` (64; 192 for Qwen4-35B on TP2): GPU memory set aside for what the lane allocates once the KV cache exists. The lane's activations, buffers and attention workspaces are counted before the KV cache; only block tables and attention metadata are left after it.
-- `cuda_graphs` (off): capture the lane's full-GPU chunks as CUDA graphs. See NVLink below.
 
 ## Memory
 
@@ -41,15 +40,15 @@ The lane takes from the KV cache its start-up activation peak, its buffers and w
 
 On PCIe the lane's prefill is bound by the GPU: an idle 64K prompt takes about as long as without the lane (about 10.0 s against 9.8 s, Qwen4-35B FP8 TP4), and the gain is for everything that runs beside it.
 
-On NVLink the lane waits on the CPU launching its kernels, so an idle long prompt is slower with the lane than without it, and more so on a slower CPU. Measured with Qwen4-35B FP8 TP4 on four V100-SXM2 32 GB (`max_jobs` 1, so the mixed-load numbers do not show the turn-taking gain):
+On NVLink the lane waits on the CPU launching its kernels, so an idle long prompt is slower with the lane than without it, and more so on a slower CPU. Capturing the lane's chunks as CUDA graphs, which removes part of that wait, is in review and not in this build. Measured with a development build of it, Qwen4-35B FP8 TP4 on four V100-SXM2 32 GB (`max_jobs` 1, so the mixed-load numbers do not show the turn-taking gain):
 
 | Lane | Idle 64K first token | KV tokens |
 |---|---|---|
 | off | 6.34 s | 2,113,884 |
 | on | 7.54 s | 1,773,655 |
-| on, `"cuda_graphs": true` | 7.15 s | 1,614,695 |
+| on, CUDA graphs | 7.15 s | 1,614,695 |
 
-That machine had a 3.6 GHz Xeon E5-1650 v4; an earlier one with a 2.2 GHz Xeon E5-2698 v4 lost 1.71 s instead of 1.20 s on the same prompt. The graphs gave back about a third of the gap for 9% of the KV cache, so they stay off; on an NVLink machine with a slower CPU they may be worth turning on.
+That machine had a 3.6 GHz Xeon E5-1650 v4; an earlier one with a 2.2 GHz Xeon E5-2698 v4 lost 1.71 s instead of 1.20 s on the same prompt. The graphs gave back about a third of the gap for 9% of the KV cache; when they are added they will be off by default, an option for NVLink machines with a slower CPU.
 
 Not measured on 16 GB cards; the 16 GB configurations were checked on 32 GB cards limited to the same memory.
 

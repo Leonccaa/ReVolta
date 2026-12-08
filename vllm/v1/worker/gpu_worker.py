@@ -735,6 +735,9 @@ class Worker(WorkerBase):
                 )
             )
             lane.release_reserve()
+            if not lane.fits_after_fixed_kv(kv_cache_memory_bytes):
+                # Every rank decides alike; drop before the KV cache exists.
+                self.drop_prefill_lane()
             return kv_cache_memory_bytes
         warmup_torch_residual = max(
             0,
@@ -1490,23 +1493,27 @@ class Worker(WorkerBase):
 
     def drop_prefill_lane(self) -> int:
         """Turn the lane off before the KV cache exists (engine start-up RPC,
-        when the KV cache would not hold a max_model_len request with it).
-        Returns the bytes this gives back to the KV cache: what the lane
-        freed and its activation peak, which profiling counted. Memory it
-        keeps for the process (e.g. peer-copy staging) is not counted."""
+        collective). Returns the bytes this gives back to the KV cache: the
+        device memory the lane and its communicators freed, and its
+        activation peak, which profiling counted."""
+        self.vllm_config.prefill_lane_config.enabled = False
         lane = self._prefill_lane
         if lane is None:
             return 0
-        before = torch.accelerator.memory_allocated(self.device)
+        from vllm.distributed.parallel_state import destroy_tp_lane_groups
+
+        torch.accelerator.empty_cache()
+        before = torch.accelerator.get_memory_info(self.device)[0]
         peak = lane.activation_peak
         lane.shutdown()
         lane._release_restricted_tiers()
         self._prefill_lane = None
         del lane
+        destroy_tp_lane_groups()
         gc.collect()
         torch.accelerator.empty_cache()
-        freed = max(0, before - torch.accelerator.memory_allocated(self.device))
-        return freed + peak
+        freed = torch.accelerator.get_memory_info(self.device)[0] - before
+        return max(0, freed) + peak
 
     def prefill_lane_running(self) -> bool:
         """Whether this worker's prefill lane started (engine start-up RPC)."""

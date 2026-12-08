@@ -1767,6 +1767,17 @@ def tp_lane_groups() -> list[GroupCoordinator]:
     return [group for group in (_TP_LANE, _DCP_LANE) if group is not None]
 
 
+def destroy_tp_lane_groups() -> None:
+    """Release the lane communicators (peer-copy staging included) when the
+    lane is turned off at start-up. Collective: every rank calls it after its
+    lane stopped issuing collectives."""
+    global _TP_LANE, _DCP_LANE
+    for group in (_DCP_LANE, _TP_LANE):
+        if group is not None:
+            group.destroy()
+    _TP_LANE = _DCP_LANE = None
+
+
 def abort_tp_lane_collectives() -> None:
     """Make the lane's pending and future peer-copy collectives raise on every
     rank. No effect on NCCL lane groups."""

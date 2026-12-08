@@ -811,10 +811,12 @@ class KernelConfig:
     on SM70. When unset, enable it in the SM70 TP4/DCP2 NVFP4 profile with
     async MTP and FP16 GPU KV. Its reduction and probability rounding differ."""
 
-    sm70_qsa_paged_h6_dcp1: bool = False
+    sm70_qsa_paged_h6_dcp1: bool | None = None
     """Use the SM70 paged H6 reader for eligible DCP1 target and draft decode
     with FP16 or INT8 GPU or host main K/V. This changes the local attention
-    arithmetic."""
+    arithmetic. None (the default) leaves it to the ReVolta profile, which
+    turns it on for Qwen3.8 Flash-Next with DCP1; elsewhere it resolves to
+    False."""
 
     sm70_qsa_device_history: bool | None = None
     """Use native SM70 QSA GPU-cache reads for eligible TP4/DCP2 decode

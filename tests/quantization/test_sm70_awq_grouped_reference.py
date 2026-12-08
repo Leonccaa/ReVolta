@@ -168,6 +168,7 @@ def test_reference_reduction_is_router_order_fma():
 
 def _layer(**changes):
     layer = SimpleNamespace(
+        sm70_grouped_moe_tuning=moe.Sm70GroupedMoeConfig(),
         sm70_awq_moe_batched_gemm=True,
         sm70_awq_moe_w13_interleaved=True,
         sm70_awq_checkpoint_group_size=32,
@@ -318,7 +319,7 @@ def test_runtime_admission_rejects_layout_and_dtype():
 @pytest.mark.parametrize("flag", [False, True])
 @pytest.mark.parametrize("max_tokens", [None, 20, 40])
 def test_grouped_decode20_runtime_band(m, flag, max_tokens):
-    layer = SimpleNamespace(sm70_awq_qwen38_grouped_decode20=flag)
+    layer = _layer(sm70_awq_qwen38_grouped_decode20=flag)
     if max_tokens is not None:
         layer.sm70_awq_qwen38_grouped_decode20_max_tokens = max_tokens
     assert moe._use_qwen38_grouped_decode20(layer, m, 10) == (
@@ -330,15 +331,17 @@ def test_grouped_decode20_runtime_band(m, flag, max_tokens):
 @pytest.mark.parametrize("value,ok", [("8", False), ("9", True), ("20", True)])
 @pytest.mark.parametrize("value2,ok2", [("40", True), ("48", True), ("49", False)])
 def test_grouped_decode20_max_tokens_env(monkeypatch, value, ok, value2, ok2):
+    tuning = moe.Sm70GroupedMoeConfig()
+    env_name = "VLLM_SM70_AWQ_QWEN38_MOE_GROUPED_DECODE_MAX_TOKENS"
     for raw, valid in ((value, ok), (value2, ok2)):
-        monkeypatch.setenv("VLLM_SM70_AWQ_QWEN38_MOE_GROUPED_DECODE_MAX_TOKENS", raw)
+        monkeypatch.setenv(env_name, raw)
         if valid:
-            assert moe._resolve_qwen38_grouped_decode20_max_tokens() == int(raw)
+            assert moe._resolve_qwen38_grouped_decode20_max_tokens(tuning) == int(raw)
         else:
-            with pytest.raises(ValueError):
-                moe._resolve_qwen38_grouped_decode20_max_tokens()
-    monkeypatch.delenv("VLLM_SM70_AWQ_QWEN38_MOE_GROUPED_DECODE_MAX_TOKENS")
-    assert moe._resolve_qwen38_grouped_decode20_max_tokens() == 20
+            with pytest.raises(ValueError, match=f"qfn_grouped_max_rows or {env_name}"):
+                moe._resolve_qwen38_grouped_decode20_max_tokens(tuning)
+    monkeypatch.delenv(env_name)
+    assert moe._resolve_qwen38_grouped_decode20_max_tokens(tuning) == 20
 
 
 @pytest.mark.parametrize(

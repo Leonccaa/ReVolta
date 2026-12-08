@@ -8,7 +8,6 @@ below are this model's alone. Measurement notes sit next to each value.
 
 from typing import TYPE_CHECKING, Any
 
-from vllm.config.kernel import Sm70HeadConfig
 from vllm.logger import init_logger
 from vllm.revolta_profiles import qwen_qsa
 from vllm.revolta_profiles.base import (
@@ -366,8 +365,6 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
             ),
             hybrid_serving=ctx.serving,
         )
-        if vllm_config.kernel_config.sm70_head is None:
-            vllm_config.kernel_config.sm70_head = Sm70HeadConfig()
 
     @classmethod
     def refine_resolved_config(

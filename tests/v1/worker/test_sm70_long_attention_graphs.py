@@ -163,15 +163,14 @@ def test_tail_capture_and_dispatch_from_real_initialization(
         cudagraph_capture_sizes=[8, 16, 24, 32], max_cudagraph_capture_size=32
     )
     compilation.pass_config.enable_sp = sequence_parallel
+    kernel = KernelConfig()
+    if tails is not None:
+        kernel.sm70_graph_sizes = Sm70GraphSizesConfig(dflash2_tail_query_sizes=tails)
     config = SimpleNamespace(
         scheduler_config=SimpleNamespace(max_num_seqs=4),
         model_config=SimpleNamespace(max_model_len=BUILTIN_MAX_CONTEXT),
         compilation_config=compilation,
-        kernel_config=KernelConfig(
-            sm70_graph_sizes=None
-            if tails is None
-            else Sm70GraphSizesConfig(dflash2_tail_query_sizes=tails)
-        ),
+        kernel_config=kernel,
         parallel_config=SimpleNamespace(
             data_parallel_size=1, tensor_parallel_size=4, pipeline_parallel_size=1
         ),

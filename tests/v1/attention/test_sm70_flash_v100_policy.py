@@ -1922,9 +1922,13 @@ def test_sm70_nomtp_cudagraph_capture_sizes_cover_concurrency(
     max_num_seqs: int,
     expected: list[int],
 ):
+    from vllm.config.kernel import Sm70GraphSizesConfig
     from vllm.config.vllm import _sm70_nomtp_cudagraph_capture_sizes
 
-    assert _sm70_nomtp_cudagraph_capture_sizes(max_num_seqs) == expected
+    assert (
+        _sm70_nomtp_cudagraph_capture_sizes(max_num_seqs, Sm70GraphSizesConfig())
+        == expected
+    )
 
 
 @pytest.mark.parametrize(
@@ -1943,9 +1947,15 @@ def test_sm70_mtp_cudagraph_capture_sizes_cover_production_concurrency(
     max_num_seqs: int,
     expected: list[int],
 ):
+    from vllm.config.kernel import Sm70GraphSizesConfig
     from vllm.config.vllm import _sm70_mtp_cudagraph_capture_sizes
 
-    assert _sm70_mtp_cudagraph_capture_sizes(max_num_seqs, 5) == expected
+    assert (
+        _sm70_mtp_cudagraph_capture_sizes(
+            max_num_seqs, 5, graph_sizes=Sm70GraphSizesConfig()
+        )
+        == expected
+    )
 
 
 @pytest.mark.parametrize(
@@ -1959,20 +1969,28 @@ def test_sm70_mtp_cudagraph_capture_sizes_cover_production_concurrency(
 def test_sm70_mtp_cudagraph_request_cap_is_configurable(
     max_num_seqs, max_requests, expected
 ):
+    from vllm.config.kernel import Sm70GraphSizesConfig
     from vllm.config.vllm import _sm70_mtp_cudagraph_capture_sizes
 
-    assert _sm70_mtp_cudagraph_capture_sizes(max_num_seqs, 4, max_requests) == expected
+    assert (
+        _sm70_mtp_cudagraph_capture_sizes(
+            max_num_seqs, 4, max_requests, graph_sizes=Sm70GraphSizesConfig()
+        )
+        == expected
+    )
 
 
 @pytest.mark.parametrize("include_mixed_prefill", [False, True])
 def test_sm70_speculative_cudagraph_shapes_are_tp_independent_and_bounded(
     include_mixed_prefill,
 ):
+    from vllm.config.kernel import Sm70GraphSizesConfig
     from vllm.config.vllm import _sm70_speculative_cudagraph_capture_sizes
 
+    tables = Sm70GraphSizesConfig()
     mixed = [64, 96, 128, 160, 192, 256] if include_mixed_prefill else []
     assert _sm70_speculative_cudagraph_capture_sizes(
-        4, 5, include_mixed_prefill=include_mixed_prefill
+        4, 5, include_mixed_prefill=include_mixed_prefill, graph_sizes=tables
     ) == [
         1,
         2,
@@ -1988,13 +2006,15 @@ def test_sm70_speculative_cudagraph_shapes_are_tp_independent_and_bounded(
     ]
     # Verifier shapes stop at 32 requests; larger sizes are the mixed-step set.
     shapes = _sm70_speculative_cudagraph_capture_sizes(
-        256, 5, include_mixed_prefill=include_mixed_prefill
+        256, 5, include_mixed_prefill=include_mixed_prefill, graph_sizes=tables
     )
     assert shapes[-1] == (256 if include_mixed_prefill else 160)
     assert 32 * 5 in shapes
     assert 64 * 5 not in shapes
     for concurrency in (2, 4, 8, 16, 32):
-        assert concurrency * 8 in _sm70_speculative_cudagraph_capture_sizes(32, 8)
+        assert concurrency * 8 in _sm70_speculative_cudagraph_capture_sizes(
+            32, 8, graph_sizes=tables
+        )
 
 
 def test_flash_v100_decode_query_does_not_attach_smallq_metadata(

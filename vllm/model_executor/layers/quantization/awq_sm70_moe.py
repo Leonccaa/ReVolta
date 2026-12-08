@@ -11,7 +11,7 @@ from torch.nn import Parameter
 
 from vllm import _sm70_ops as sm70_ops
 from vllm import envs
-from vllm.config import get_current_vllm_config_or_none
+from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
 from vllm.config.kernel import Sm70GroupedMoeConfig
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
@@ -36,7 +36,6 @@ from vllm.v1.worker.workspace import current_workspace_manager
 
 logger = init_logger(__name__)
 
-_DEFAULT_GROUPED_MOE = Sm70GroupedMoeConfig()
 _DEFAULT_PERSISTENT_MAX_TOKENS = 32
 _QWEN38_INDEXED_PREFILL_MIN_TOKENS: Final = 128
 _QWEN38_CHUNKED_W2_SUPPORTED_TOKENS: Final = (4096, 6144)
@@ -117,11 +116,11 @@ def _use_qwen38_active_grouped_decode(
 ) -> bool:
     """Share the runtime admission policy with pre-capture warmup."""
     max_tokens = envs.VLLM_SM70_AWQ_MOE_BATCHED_DECODE_MAX_TOKENS
-    tuning = getattr(layer, "sm70_grouped_moe_tuning", _DEFAULT_GROUPED_MOE)
+    # The native active-stage launcher groups 20..80 slots at top-k=10.
     return bool(
         getattr(layer, "sm70_awq_qwen38_active_grouped_decode", False)
         and layer.sm70_awq_moe_batched_gemm
-        and tuning.qfn_active_min_rows <= num_tokens <= tuning.qfn_active_max_rows
+        and 2 <= num_tokens <= 8
         and top_k == 10
         and (max_tokens <= 0 or num_tokens <= max_tokens)
         and not envs.VLLM_SM70_AWQ_MOE_BATCHED_SINGLE_TOKEN_DENSE_W13
@@ -134,7 +133,7 @@ _QWEN38_GROUPED_DECODE20_MAX_TOKENS: Final = 20
 
 
 def _resolve_qwen38_grouped_decode20_max_tokens(
-    tuning: Sm70GroupedMoeConfig = _DEFAULT_GROUPED_MOE,
+    tuning: Sm70GroupedMoeConfig,
 ) -> int:
     max_tokens = tuning.qfn_grouped_max_rows
     if max_tokens is None:
@@ -143,7 +142,8 @@ def _resolve_qwen38_grouped_decode20_max_tokens(
     limit = sm70_ops.AWQ_GROUPED_DECODE_MAX_TOKENS
     if not tuning.qfn_grouped_min_rows <= max_tokens <= limit:
         raise ValueError(
-            "QFN grouped dispatch maximum must be in "
+            "sm70_grouped_moe.qfn_grouped_max_rows or "
+            "VLLM_SM70_AWQ_QWEN38_MOE_GROUPED_DECODE_MAX_TOKENS must be in "
             f"{tuning.qfn_grouped_min_rows}..{limit}, got {max_tokens}."
         )
     return max_tokens
@@ -170,10 +170,11 @@ def _use_qwen38_grouped_decode20(
             _QWEN38_GROUPED_DECODE20_MAX_TOKENS,
         )
     )
-    tuning = getattr(layer, "sm70_grouped_moe_tuning", _DEFAULT_GROUPED_MOE)
     return bool(
         getattr(layer, "sm70_awq_qwen38_grouped_decode20", False)
-        and tuning.qfn_grouped_min_rows <= num_tokens <= max_tokens
+        and layer.sm70_grouped_moe_tuning.qfn_grouped_min_rows
+        <= num_tokens
+        <= max_tokens
         and top_k == 10
     )
 
@@ -270,7 +271,6 @@ def _initialize_qwen38_grouped_qpn(
     layer.sm70_awq_qwen38_grouped_qpn_max_tokens = max_tokens
     layer.sm70_awq_qwen38_grouped_qpn_pack_rows = pack_rows
     layer.sm70_awq_qwen38_grouped_qpn_chunked = chunked
-    tuning = getattr(layer, "sm70_grouped_moe_tuning", _DEFAULT_GROUPED_MOE)
     logger.info_once(
         "SM70 Qwen3.8 AWQ grouped QPN decode admitted for %d..%d rows "
         "(split=%d, pack_rows=%d, up to %d row chunks).",
@@ -278,7 +278,7 @@ def _initialize_qwen38_grouped_qpn(
         max_tokens,
         split,
         pack_rows,
-        tuning.qfn_dflash_max_chunks if chunked else 1,
+        layer.sm70_grouped_moe_tuning.qfn_dflash_max_chunks if chunked else 1,
     )
     return True
 
@@ -341,8 +341,7 @@ def _qwen38_grouped_qpn_chunks(
         layer, "sm70_awq_qwen38_grouped_qpn_chunked", False
     ):
         calls = -(-num_tokens // max_tokens)
-        tuning = getattr(layer, "sm70_grouped_moe_tuning", _DEFAULT_GROUPED_MOE)
-        if calls > tuning.qfn_dflash_max_chunks:
+        if calls > layer.sm70_grouped_moe_tuning.qfn_dflash_max_chunks:
             return None
     rows, extra = divmod(num_tokens, calls)
     first_rows = rows + bool(extra)
@@ -383,7 +382,7 @@ def _hy4_grouped_chunks(
     x: torch.Tensor,
     topk_weights: torch.Tensor,
     topk_ids: torch.Tensor,
-    max_chunks: int = _DEFAULT_GROUPED_MOE.hy4_max_chunks,
+    max_chunks: int,
 ) -> tuple[tuple[int, int], ...]:
     num_tokens = x.shape[0]
     # The native launcher's metadata and row tiles fit at most 32 rows.
@@ -1225,9 +1224,8 @@ class AWQSM70MoEMethod(FusedMoEMethodBase):
             and indexed_prefill_requested
             and indexed_prefill_available
         )
-        config = get_current_vllm_config_or_none()
-        tuning = config.kernel_config.sm70_grouped_moe if config else None
-        layer.sm70_grouped_moe_tuning = tuning = tuning or _DEFAULT_GROUPED_MOE
+        tuning = get_current_vllm_config().kernel_config.sm70_grouped_moe
+        layer.sm70_grouped_moe_tuning = tuning
         layer.sm70_awq_qwen38_active_grouped_decode = bool(
             envs.VLLM_SM70_AWQ_QWEN38_MOE_COMPACT_GROUPED_DECODE
             and _qwen38_active_grouped_layer_contract(layer, self.group_size)

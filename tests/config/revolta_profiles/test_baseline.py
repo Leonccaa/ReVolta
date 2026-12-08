@@ -309,7 +309,7 @@ def speculative_args(root, architecture, family, quant, method, width):
     return spec
 
 
-def evaluate(root, patch, case):
+def evaluate(root, patch, case, *, env=None, **overrides):
     architecture, quant, method, width, placement, dtype, link, api = case
     family = MODELS[architecture]
     root = root / architecture / quant
@@ -330,6 +330,7 @@ def evaluate(root, patch, case):
             "VLLM_TARGET_DEVICE": "cpu",
             "CUDA_VISIBLE_DEVICES": "",
             "HF_HUB_OFFLINE": "1",
+            **(env or {}),
         },
     )
     patch.setattr(revolta_profile, "_PROFILE_VALUES", {})
@@ -341,6 +342,7 @@ def evaluate(root, patch, case):
         lambda *_args: _InterconnectDecision(mode=link),
     )
     initial_env = dict(os.environ)
+    kernel.update(overrides.pop("kernel_config", {}))
     args = EngineArgs(
         model=target,
         dtype="float16",
@@ -358,6 +360,7 @@ def evaluate(root, patch, case):
             if placement == "host"
             else None
         ),
+        **overrides,
     )
     stages = {}
 
@@ -467,6 +470,34 @@ def pack(cases, skipped):
         },
         "skipped": skipped,
     }
+
+
+@pytest.mark.parametrize("capture_sizes", [None, [5, 100]])
+def test_flash_next_mtp_sizes_follow_final_split_policy(
+    tmp_path, monkeypatch, capture_sizes
+):
+    set_platform(monkeypatch)
+    envs.disable_envs_cache()
+    case = ("Qwen4ExpForCausalLM", "awq", "mtp", 4, "gpu", "auto", "nvlink", True)
+    stages = evaluate(
+        tmp_path,
+        monkeypatch,
+        case,
+        env={
+            "VLLM_1CAT_DISABLE_SM70_MTP_DEFAULTS": "0",
+            "VLLM_SM70_QWEN38_WIDE_M_CAPTURE": "0",
+        },
+        max_num_seqs=32,
+        kernel_config={"sm70_graph_sizes": {"speculative_request_sizes": [20]}},
+        compilation_config=(
+            {} if capture_sizes is None else {"cudagraph_capture_sizes": capture_sizes}
+        ),
+    )
+    resolved = stages["resolved"]
+    assert resolved["environment"]["VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS"] == "1"
+    expected = [5, 80] if capture_sizes is None else capture_sizes
+    assert resolved["compilation_config"]["cudagraph_capture_sizes"] == expected
+    assert resolved["compilation_config"]["max_cudagraph_capture_size"] == max(expected)
 
 
 @pytest.mark.skip_global_cleanup

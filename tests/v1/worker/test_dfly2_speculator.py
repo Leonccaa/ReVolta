@@ -31,7 +31,7 @@ def test_anchor_rows_pick_last_accepted_row():
         ([0, 0, 0], CUDAGraphMode.NONE, None),
         ([-2, 0, -8], CUDAGraphMode.NONE, None),
         (None, CUDAGraphMode.FULL_DECODE_ONLY, None),
-        (None, CUDAGraphMode.FULL_DECODE_ONLY, (1,)),
+        (None, CUDAGraphMode.FULL_DECODE_ONLY, ()),
     ],
 )
 def test_dfly2_propose_keeps_logical_context_and_honors_graph_mode(
@@ -47,13 +47,14 @@ def test_dfly2_propose_keeps_logical_context_and_honors_graph_mode(
     spec.draft_model_config = SimpleNamespace(
         hf_text_config=SimpleNamespace(hidden_size=1)
     )
-    spec.vllm_config = SimpleNamespace(
-        kernel_config=KernelConfig(
-            sm70_graph_sizes=Sm70GraphSizesConfig(dfly2_draft_request_sizes=buckets)
+    kernel = KernelConfig()
+    if buckets is not None:
+        kernel.sm70_graph_sizes = Sm70GraphSizesConfig(
+            dfly2_draft_request_sizes=buckets
         )
-    )
+    spec.vllm_config = SimpleNamespace(kernel_config=kernel)
     spec._init_inputs(1)
-    assert spec.graph_sizes == ([1, 2] if buckets is None else [1])
+    assert spec.graph_sizes == ([1, 2] if buckets is None else [2])
     # Emulate CUDA capture eligibility while keeping all tensors on CPU.
     spec.use_graphs = True
     spec.draft_tokens = torch.full((2, 3), -1, dtype=torch.long)
@@ -97,7 +98,7 @@ def test_dfly2_propose_keeps_logical_context_and_honors_graph_mode(
         torch.zeros(3),
         torch.zeros(3),
     )
-    if cudagraph_mode == CUDAGraphMode.NONE or buckets is not None:
+    if cudagraph_mode == CUDAGraphMode.NONE:
         spec._capture.assert_not_called()
         graph.replay.assert_not_called()
     else:

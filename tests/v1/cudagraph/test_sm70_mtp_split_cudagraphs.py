@@ -140,7 +140,8 @@ def test_configured_graph_sizes_keep_eager_fallback(monkeypatch, kind):
     monkeypatch.setattr(cg, "get_pp_group", lambda: MagicMock())
     monkeypatch.setenv("VLLM_SM70_QWEN38_WIDE_M_CAPTURE", "0")
     tables = Sm70GraphSizesConfig(
-        decode_request_sizes=(5,),
+        max_requests=48,
+        decode_request_sizes=(48,),
         speculative_request_sizes=(5, 7),
         speculative_aux_token_sizes=(10,),
         mixed_prefill_token_sizes=(55,),
@@ -157,8 +158,8 @@ def test_configured_graph_sizes_keep_eager_fallback(monkeypatch, kind):
         mode, q, within, outside = CUDAGraphMode.PIECEWISE, 5, 55, 56
     else:
         sizes = _sm70_nomtp_cudagraph_capture_sizes(64, tables)
-        assert sizes == [1, 2, 5, 32]
-        mode, q, within, outside = CUDAGraphMode.FULL_DECODE_ONLY, 1, 5, 33
+        assert sizes == [1, 2, 48]
+        mode, q, within, outside = CUDAGraphMode.FULL_DECODE_ONLY, 1, 48, 49
     config = _make_config(64, sizes)
     manager = CudaGraphManager(config, torch.device("cpu"), mode, q)
     manager._graphs_captured = True
@@ -172,6 +173,12 @@ def test_configured_graph_sizes_keep_eager_fallback(monkeypatch, kind):
         outside,
         outside // q,
     )
+
+
+def test_shared_speculative_graph_request_cap_allows_b48():
+    tables = Sm70GraphSizesConfig(max_requests=48, speculative_request_sizes=(48,))
+    sizes = _sm70_speculative_cudagraph_capture_sizes(64, 5, graph_sizes=tables)
+    assert sizes[-1] == 48 * 5
 
 
 def test_dflash_lookup_captures_b1_q8_and_q16(monkeypatch) -> None:

@@ -16,7 +16,6 @@ from vllm.compilation.counter import compilation_counter
 from vllm.compilation.sm70_decode_graph import sm70_decode_graph_compilation
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
-from vllm.config.kernel import Sm70GraphSizesConfig
 from vllm.config.speculative import (
     get_dflash_model_draft_tokens,
     uses_adaptive_dflash_lookup,
@@ -276,9 +275,7 @@ class CudaGraphManager:
             # The drafter retains its trained q8 block. The shorter widths
             # are target-only, and native long attention supports B1 tails.
             graph_sizes = vllm_config.kernel_config.sm70_graph_sizes
-            tail_query_sizes = (
-                graph_sizes or Sm70GraphSizesConfig()
-            ).dflash2_tail_query_sizes
+            tail_query_sizes = graph_sizes.dflash2_tail_query_sizes
             self.decode_query_lens = tuple(
                 dict.fromkeys((*self.decode_query_lens, *tail_query_sizes))
             )

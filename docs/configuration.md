@@ -250,20 +250,19 @@ For a four-V100 tensor-parallel group, a missing peer path does not by itself bl
 
 ### SM70 MoE, head, and graph sizing
 
-Set these tuning groups in `--kernel-config`. They do not enable the underlying kernels. The Flash-Next and Hy4 profiles keep the defaults below across interconnects; the Qwen4-35B-A3B profile also supplies the head default. Explicit `--compilation-config` capture sizes take precedence over the automatic SM70 verifier and prefill tables.
+Set these tuning groups in `--kernel-config`. They do not enable the underlying kernels. Flash-Next, Hy4 and Qwen4-35B-A3B use the defaults below on their applicable routes across interconnects. Explicit `--compilation-config` capture sizes take precedence over the automatic SM70 verifier and prefill tables.
 
 | Group | Member | Type and range | Default | Effect |
 | --- | --- | --- | --- | --- |
-| `sm70_grouped_moe` | `qfn_active_min_rows`, `qfn_active_max_rows` | integer rows, 2–8 | 2, 8 | QFN AWQ active-stage band, limited by the native grouped launcher. |
 | `sm70_grouped_moe` | `qfn_grouped_min_rows`, `qfn_grouped_max_rows` | integer rows, 2–48, minimum ≤ maximum | 9, `null` (legacy environment value, normally 20) | QFN AWQ grouped TurboMind band. Outside it, keep the existing MoE routes. |
 | `sm70_grouped_moe` | `qfn_dflash_max_chunks`, `hy4_max_chunks` | positive integers | 2, 2 | Allow more calls to cover larger batches, or use ordinary MoE above the budget. The single-call native limits are 48 QPN rows and 32 Hy4 rows. The QFN profile's existing QPN row bands still apply. |
 | `sm70_head` | `mtp_bounded_max_rows` | positive integer | 12 | Above this row count, MTP target scoring keeps the dense head. |
-| `sm70_head` | `qfn_output_dense_excluded_rows` | array of positive integers | `[2,3,4,5,6,7,12]` | Keep cuBLAS at these QFN output row counts when FP16 reduced-precision reduction is enabled. |
-| `sm70_graph_sizes` | `decode_request_sizes` | array of positive integers | `[1,2,4,8,16,32]` | Automatic decode buckets without speculation, subject to the existing cap and minimum shapes. |
+| `sm70_graph_sizes` | `max_requests` | positive integer | 32 | Request limit for automatic non-speculative and shared speculative graphs, also bounded by scheduler capacity. Split MTP uses `sm70_mtp_graph_max_requests` instead. |
+| `sm70_graph_sizes` | `decode_request_sizes` | array of positive integers | `[1,2,4,8,16,32]` | Automatic decode buckets without speculation, subject to `max_requests` and minimum shapes. |
 | `sm70_graph_sizes` | `speculative_request_sizes` | array of positive integers | `[1,2,3,4,6,8,12,16]` | Automatic verifier request buckets. The single-request shape and request cap are retained. The legacy wide-capture setting still adds 5 and 7. |
 | `sm70_graph_sizes` | `speculative_aux_token_sizes` | array of positive integers | `[1,2,4,8,9,18]` | Auxiliary token buckets in the shared speculative capture table. |
 | `sm70_graph_sizes` | `mixed_prefill_token_sizes` | array of positive integers | `[64,96,128,160,192,256]` | Extra mixed-prefill token buckets with piecewise graphs. |
-| `sm70_graph_sizes` | `dfly2_draft_request_sizes` | array of positive integers or `null` | `null`: `[1,2,4,8,16,32]` plus scheduler capacity | Hy4 DFly2 draft buckets, clipped to scheduler capacity. Above an explicit table's last bucket, drafting runs eagerly. |
+| `sm70_graph_sizes` | `dfly2_draft_request_sizes` | array of positive integers | `[1,2,4,8,16,32]` | Hy4 DFly2 draft buckets, clipped to and always including scheduler capacity. |
 | `sm70_graph_sizes` | `dflash2_tail_query_sizes` | array of integers 1–7 | `[7,6,5,4,3,2,1]` | Extra single-request target tail widths for the SM70 q8 path. The full q8 shape and widths selected by the speculative scheduler are independent. |
 
 For example, add exact buckets for five and seven verifier requests:

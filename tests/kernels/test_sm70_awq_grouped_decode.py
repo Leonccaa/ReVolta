@@ -29,6 +29,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.config import VllmConfig, set_current_vllm_config
 from vllm.model_executor.layers.quantization import sm70_awq_grouped_reference as ref
 
 pytestmark = pytest.mark.skipif(
@@ -407,7 +408,8 @@ def awq_layer():
         VLLM_SM70_AWQ_TUNE_SMALL_SHAPES="0",
     )
     try:
-        layer = ref.build_random_awq_layer()
+        with set_current_vllm_config(VllmConfig()):
+            layer = ref.build_random_awq_layer()
     finally:
         os.environ.clear()
         os.environ.update(saved)

@@ -7,7 +7,7 @@ import pytest
 import torch
 from torch import nn
 
-from vllm.config.kernel import KernelConfig
+from vllm.config.kernel import KernelConfig, Sm70HeadConfig
 from vllm.model_executor.layers import logits_processor as lp
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
@@ -34,10 +34,13 @@ def _head(rows=64, width=2560, start=64, padding=0):
 
 
 def _config(tp=4, method="mtp", draft="greedy", flag=True, tuning=None):
+    kernel = KernelConfig(sm70_mtp_bounded_target_head=flag)
+    if tuning is not None:
+        kernel.sm70_head = tuning
     return SimpleNamespace(
         speculative_config=SimpleNamespace(method=method, draft_sample_method=draft),
         parallel_config=SimpleNamespace(tensor_parallel_size=tp),
-        kernel_config=KernelConfig(sm70_mtp_bounded_target_head=flag, sm70_head=tuning),
+        kernel_config=kernel,
         lora_config=None,
     )
 
@@ -117,7 +120,7 @@ def test_shared_int8_codes(sm70, monkeypatch):
 @pytest.mark.parametrize("limit", [None, 2])
 def test_local_pair_routing(sm70, monkeypatch, limit):
     processor = lp.LogitsProcessor(256)
-    tuning = None if limit is None else bth.Sm70HeadConfig(mtp_bounded_max_rows=limit)
+    tuning = None if limit is None else Sm70HeadConfig(mtp_bounded_max_rows=limit)
     original = _head()
     original.cpu_linear = torch.nn.functional.linear
     head = bth.prepare_mtp_bounded_target_head(original, _config(tuning=tuning))

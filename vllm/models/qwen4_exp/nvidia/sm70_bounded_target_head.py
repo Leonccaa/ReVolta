@@ -22,7 +22,6 @@ from torch import nn
 import vllm.envs as envs
 from vllm import _sm70_ops as sm70_ops
 from vllm.config import VllmConfig
-from vllm.config.kernel import Sm70HeadConfig
 from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.distributed.parallel_state import get_tp_group
 from vllm.logger import init_logger
@@ -37,9 +36,6 @@ from vllm.triton_utils import tl, triton
 
 logger = init_logger(__name__)
 KEEP = 128
-# On V100 the bounded search beats the dense head up to 12 rows; at 24 rows
-# it is already slower even when every row certifies.
-_DEFAULT_HEAD_CONFIG = Sm70HeadConfig()
 
 
 @triton.jit
@@ -497,7 +493,7 @@ def prepare_mtp_bounded_target_head(
         or speculative.draft_sample_method == "probabilistic"
     ):
         return None
-    head_config = config.kernel_config.sm70_head or _DEFAULT_HEAD_CONFIG
+    head_config = config.kernel_config.sm70_head
     prepared = MTPBoundedTargetHead(head, head_config.mtp_bounded_max_rows)
     logger.info_once(
         "SM70 MTP bounded target head prepared with original FP16 scoring "

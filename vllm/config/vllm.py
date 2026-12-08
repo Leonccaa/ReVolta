@@ -89,7 +89,6 @@ DEFAULT_V2_MODEL_RUNNER_ARCHITECTURES = frozenset(
         "Qwen4MoeForConditionalGeneration",
     }
 )
-_DEFAULT_SM70_GRAPH_SIZES = Sm70GraphSizesConfig()
 _SM70_DFLASH2_VERIFIER_DEFAULTS = SM70_DFLASH2_VERIFIER_DEFAULTS
 # Request cap of the split MTP graphs when kernel_config
 # sm70_mtp_graph_max_requests is unset: the default of upstream 1Cat #256.
@@ -711,13 +710,9 @@ def _apply_qwen4exp_ple_cascade_defaults(parallel_config: ParallelConfig) -> Non
 
 
 def _sm70_nomtp_cudagraph_capture_sizes(
-    max_num_seqs: int, graph_sizes: Sm70GraphSizesConfig | None = None
+    max_num_seqs: int, graph_sizes: Sm70GraphSizesConfig
 ) -> list[int]:
-    graph_sizes = graph_sizes or _DEFAULT_SM70_GRAPH_SIZES
-    # B32 is the largest concurrency with end-to-end SM70 graph validation.
-    # Keep larger scheduler capacities usable through the regular piecewise
-    # path without forcing an unvalidated, memory-heavy full-graph capture.
-    max_graph_reqs = min(max(int(max_num_seqs), 1), 32)
+    max_graph_reqs = min(max_num_seqs, graph_sizes.max_requests)
     capture_sizes = {
         size for size in graph_sizes.decode_request_sizes if size <= max_graph_reqs
     }
@@ -749,15 +744,13 @@ def _sm70_mtp_cudagraph_capture_sizes(
     decode_query_len: int,
     max_requests: int | None = None,
     *,
-    graph_sizes: Sm70GraphSizesConfig | None = None,
+    graph_sizes: Sm70GraphSizesConfig,
 ) -> list[int]:
     """Return exact SM70 MTP verifier token shapes for production requests."""
     if max_requests is None:
         max_requests = _SM70_MTP_CUDAGRAPH_MAX_REQUESTS
-    max_graph_reqs = min(max(int(max_num_seqs), 1), max_requests)
-    request_sizes = _sm70_mtp_cudagraph_request_sizes(
-        graph_sizes or _DEFAULT_SM70_GRAPH_SIZES, max_graph_reqs
-    )
+    max_graph_reqs = min(max_num_seqs, max_requests)
+    request_sizes = _sm70_mtp_cudagraph_request_sizes(graph_sizes, max_graph_reqs)
     return [decode_query_len * size for size in sorted(request_sizes)]
 
 
@@ -937,13 +930,10 @@ def _sm70_speculative_cudagraph_capture_sizes(
     decode_query_len: int,
     *,
     include_mixed_prefill: bool = False,
-    graph_sizes: Sm70GraphSizesConfig | None = None,
+    graph_sizes: Sm70GraphSizesConfig,
 ) -> list[int]:
     """Return bounded auxiliary and verifier shapes without a TP contract."""
-    graph_sizes = graph_sizes or _DEFAULT_SM70_GRAPH_SIZES
-    # DFlash verification has the same B32 attention/layout coverage as
-    # ordinary decode. A 16-request cap leaves C32 outside CUDA Graph replay.
-    max_graph_reqs = min(max(int(max_num_seqs), 1), 32)
+    max_graph_reqs = min(max_num_seqs, graph_sizes.max_requests)
     request_sizes = _sm70_mtp_cudagraph_request_sizes(graph_sizes, max_graph_reqs)
     capture_sizes = set(graph_sizes.speculative_aux_token_sizes)
     capture_sizes.update(decode_query_len * size for size in request_sizes)

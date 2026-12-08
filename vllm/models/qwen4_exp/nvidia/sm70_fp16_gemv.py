@@ -12,7 +12,6 @@ linear path.
 from __future__ import annotations
 
 import os
-from collections.abc import Sequence
 from types import MethodType
 from typing import NamedTuple
 
@@ -26,7 +25,6 @@ from vllm.compilation.sm70_decode_graph import (
     use_sm70_decode_graph_semantics,
 )
 from vllm.config import get_current_vllm_config
-from vllm.config.kernel import Sm70HeadConfig
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
@@ -43,7 +41,6 @@ from .sm70_gdn_input_rowmajor import (
 )
 
 logger = init_logger(__name__)
-_DEFAULT_HEAD_CONFIG = Sm70HeadConfig()
 
 
 class _GemvPlan(NamedTuple):
@@ -507,7 +504,6 @@ def _qwen38_sm70_fp16_gemv(
     role: str = "",
     packed_router: torch.Tensor | None = None,
     dense_batch: bool = False,
-    output_excluded_rows: Sequence[int] | None = None,
 ) -> torch.Tensor:
     qpn8 = _QWEN4_QPN8["out"].get(weight.data_ptr())
     if (
@@ -525,7 +521,7 @@ def _qwen38_sm70_fp16_gemv(
         )
         logger.info_once("SM70 Qwen4 K=128 signed-INT8 QPN8 out_proj enabled.")
         return out
-    if dense_batch and _can_use_dense_batch(x, weight, role, output_excluded_rows):
+    if dense_batch and _can_use_dense_batch(x, weight, role):
         out = x.new_empty((x.shape[0], weight.shape[0]))
         if _qwen4_dense_output_enabled(role, tuple(weight.shape)) or (
             role.endswith(_GDN_OUT_SUFFIX)
@@ -570,7 +566,6 @@ def _qwen38_sm70_fp16_gemv_fake(
     role: str = "",
     packed_router: torch.Tensor | None = None,
     dense_batch: bool = False,
-    output_excluded_rows: Sequence[int] | None = None,
 ) -> torch.Tensor:
     return x.new_empty((*x.shape[:-1], weight.shape[0]))
 
@@ -721,15 +716,8 @@ def _dense_batch_rows(role: str, shape: tuple[int, ...]) -> tuple[int, ...]:
     return ()
 
 
-def _can_use_dense_batch(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    role: str,
-    output_excluded_rows: Sequence[int] | None = None,
-) -> bool:
+def _can_use_dense_batch(x: torch.Tensor, weight: torch.Tensor, role: str) -> bool:
     shape = tuple(weight.shape)
-    if output_excluded_rows is None:
-        output_excluded_rows = _DEFAULT_HEAD_CONFIG.qfn_output_dense_excluded_rows
     rows = (
         range(2, 65)
         if _qwen4_dense_output_enabled(role, shape)
@@ -744,8 +732,8 @@ def _can_use_dense_batch(
         # reductions, so keep cuBLAS for the reduced-precision setting.
         and not (
             torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction
-            and shape == (2560, 1536)
-            and x.shape[0] in output_excluded_rows
+            and tuple(weight.shape) == (2560, 1536)
+            and (x.shape[0] < 8 or x.shape[0] == 12)
         )
         and _is_packed_row_major(x)
         and _is_packed_row_major(weight)
@@ -1089,7 +1077,6 @@ class Qwen38SM70FP16LinearMethod(UnquantizedLinearMethod):
                 getattr(layer, "prefix", ""),
                 getattr(layer, "_sm70_mtp_router_packed", None),
                 getattr(layer, "_sm70_qwen38_dense_batch", False),
-                getattr(layer, "_sm70_qwen38_output_excluded_rows", None),
             )
         return super().apply(layer, x, bias)
 
@@ -1229,12 +1216,6 @@ def enable_qwen38_sm70_fp16_gemv(
         ):
             continue
         child.quant_method = Qwen38SM70FP16LinearMethod()
-        if shape == (2560, 1536):
-            config = vllm_config or get_current_vllm_config()
-            head_config = config.kernel_config.sm70_head or _DEFAULT_HEAD_CONFIG
-            child._sm70_qwen38_output_excluded_rows = (
-                head_config.qfn_output_dense_excluded_rows
-            )
         child._sm70_qwen38_dense_batch = bool(
             batch_allowed
             and (

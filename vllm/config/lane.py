@@ -110,8 +110,12 @@ class PrefillLaneConfig:
     stretch instead of every kernel. Costs graph memory (about 1 GiB per GPU
     on TP4) and takes effect only with the peer-copy communicator, TP4, the
     lane's sequence-parallel view and a model with state blocks; elsewhere
-    the lane runs eager and logs why. None takes the model profile's value
-    (on where the lane waits on kernel launches: NVLink), else off."""
+    the lane runs eager and logs why. None takes the model profile's value,
+    else off; no profile turns it on. On four NVLink V100s with a 3.6 GHz
+    CPU (Qwen4-35B FP8 TP4) the graphs gave back about a third of the time
+    an idle 64K prompt loses to the lane's kernel launches (7.5 to 7.2 s,
+    6.3 s without the lane) for 9% of the KV cache; the launch time grows
+    on slower CPUs."""
 
     max_jobs: int | None = Field(default=None, ge=1)
     """Lane jobs in flight at the same time; the lane takes turns between

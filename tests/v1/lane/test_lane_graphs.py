@@ -250,6 +250,7 @@ def test_startup_warms_up_then_captures_into_its_own_pool(
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
     monkeypatch.setattr(torch.cuda, "stream", lambda s: contextlib.nullcontext())
     monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
+    monkeypatch.setattr(prefill, "_max_rank", lambda value: value)
     used = iter([1000 * MiB, 1300 * MiB])
     monkeypatch.setattr(prefill, "_device_used", lambda d: next(used))
     events: list = []
@@ -271,7 +272,6 @@ def test_startup_warms_up_then_captures_into_its_own_pool(
     lane.graphs_mib = 0
     lane.prebuilt_bytes = 0
     lane.tiers_ran_before_kv = False
-    lane.estimated_need_mib = 512
     lane.activation_peak = 800 * MiB
     lane.main_headroom = 0
     lane.hang_timeout_s = 0

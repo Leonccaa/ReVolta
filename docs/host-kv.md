@@ -189,7 +189,7 @@ With decode context parallel 1 (DCP1) and a tensor-parallel size of twice the mo
 
 ## Qwen4-35B-A3B
 
-Host KV also serves Qwen4-35B-A3B: TP4 with DCP1 or DCP2 and FP8 or NVFP4 weights is supported, TP2 runs but is not optimized. How to turn it on, which configurations were tested and what they measured: [Qwen4-35B-A3B: Host KV](qwen4-35b-a3b.md#host-kv).
+Host KV also serves Qwen4-35B-A3B: TP4 with DCP1 or DCP2 is supported, TP2 runs but is not optimized. Which weight and KV formats were run in each form is in the table there. How to turn it on, which configurations were tested and what they measured: [Qwen4-35B-A3B: Host KV](qwen4-35b-a3b.md#host-kv).
 
 ## Shutdown order
 

@@ -29,7 +29,7 @@ The supported model is Qwen3.8 Flash-Next. Checkpoints and their test status are
 | `revolta_fs` disk tier below the CPU KV pool | Supported; the production form in the acceptance table below runs it. The on-disk format can change between releases, and pages are reused only by the same configuration; see [Disk tier](kv-offload.md#disk-tier-revolta_fs) |
 | Host KV (Active Host KV) with MTP | Supported, off by default; tested with AWQ + MTP5 on PCIe and NVFP4 + MTP5 on NVLink |
 | Host KV with DFlash2 | Supported combination; not tested separately in the 0.2.0 release acceptance |
-| Host KV with DCP1 | TP4 with decode context parallel 1; replica dedup is on by default. Supported for Qwen4-35B-A3B ([its Host KV section](qwen4-35b-a3b.md#host-kv)); tested on Qwen3.8 Flash-Next (PCIe), not part of a release acceptance for that model; see [DCP1 replica dedup](host-kv.md#dcp1-replica-dedup) |
+| Host KV with DCP1 (experimental) | TP4 with decode context parallel 1; replica dedup is on by default. Tested on Qwen3.8 Flash-Next (PCIe), not part of a release acceptance; Qwen4-35B-A3B is not part of 0.2.0 (below); see [DCP1 replica dedup](host-kv.md#dcp1-replica-dedup) |
 
 The modes are described in [KV offload](kv-offload.md).
 

@@ -220,7 +220,7 @@ config["dflash_config"]["target_feature_reduction"] = "hc_block_input"
 EOF
 ```
 
-With `hc_mean` instead, the drafter runs but accepts about a quarter fewer tokens per step (see [DFlash2](dflash2.md#enable-dflash2)). Then replace the `--speculative-config` line with:
+With `hc_mean` instead, the drafter runs but accepts about a quarter fewer tokens per step (see [DFlash2](dflash2.md#enable-dflash2)). The view holds links, so with Docker mount the downloaded drafter at the same path inside the container as well. Then replace the `--speculative-config` line with:
 
 ```bash
   --speculative-config '{"method": "dflash", "model": "/path/to/Qwen4-35B-A3B-Dflash2-view", "num_speculative_tokens": 7}' \
@@ -310,7 +310,7 @@ Measured per card: 13.14 GiB of weights, a KV cache of 1.38 GiB (181,862 tokens)
 
 Host KV keeps every request's main K/V history in host RAM; the GPU keeps the weights, the attention index, the GDN states and a small pool of the pages it reads right now. The KV cache then no longer limits how many long requests run at once: host memory does. How it works and how to size it: [Host KV](host-kv.md).
 
-Use it when you need more or longer requests than the GPU KV cache holds, for example several requests at 256K. For a few requests that fit the GPU KV cache, GPU KV is faster (about 7–13% at 1 to 8 requests, TP4 DCP2 on PCIe).
+Use it when you need more or longer requests than the GPU KV cache holds, for example several requests at 256K. For a few requests that fit the GPU KV cache, GPU KV decodes faster: about 6–13% at 1 to 8 requests with TP4 DCP2 FP8 on PCIe (same build, both measured together), and about 15–22% at TP4 DCP1 when the Measured table below is set against Speed (different builds).
 
 ### Turn it on
 
@@ -323,44 +323,45 @@ Start from the command in Launch and change or add:
   --kv-transfer-config '{"kv_connector": "OffloadingConnector", "kv_role": "kv_both", "kv_connector_extra_config": {"spec_name": "TieringOffloadingSpec", "cpu.draft_offload": "window", "superseded_state_rule": "extend"}}' \
 ```
 
-- `host_store_gib` is the host memory for K/V, summed over all workers. Give the container a `--shm-size` larger than it.
+- `host_store_gib` is the host memory for Host KV (K/V, recurrent states and draft pages), summed over all workers. Give the container a `--shm-size` larger than it.
 - `--decode-context-parallel-size` 1 or 2 are both supported (below).
 - `--kv-cache-dtype` INT8 (the default) or `float16`. FP16 keeps about half the tokens in the same host memory.
-- At startup each worker logs the Host KV plan: the pool sizes and how many requests of `--max-model-len` fit. The engine refuses to start, and says what to change, if one request does not fit.
+- With TP2, also set `--tensor-parallel-size 2`, `--max-model-len 131072`, `host_store_gib` 32 and `--gpu-memory-utilization` 0.95 (NVFP4) or 0.96 (FP8), as in the tested runs.
+- At startup the engine logs a Host KV plan for each worker: the pool sizes and, for each resource (host store, GPU state slots, `--max-num-seqs`), how many requests of `--max-model-len` it allows. The engine refuses to start if one such request does not fit. When the host store is too small the message names `host_pool_gib`; with `host_store_gib` set, raise `host_store_gib` instead.
 
 ### Which configurations
 
 | Cards | DCP | Weights | KV | Status |
 | --- | --- | --- | --- | --- |
-| TP4 | 1 | FP8 (NVFP4 expected to work, not run) | INT8, FP16 | Supported. Replica dedup is on: the two cards that hold one KV head share one host copy, so the same host memory holds about 63% more tokens ([DCP1 replica dedup](host-kv.md#dcp1-replica-dedup)) |
-| TP4 | 2 | FP8, NVFP4 | INT8, FP16 | Supported |
+| TP4 | 1 | FP8 (NVFP4 not run) | INT8, FP16 | Supported. Replica dedup is on: the two cards that hold one KV head share one host copy, so the same host memory holds about 63% more tokens ([DCP1 replica dedup](host-kv.md#dcp1-replica-dedup)) |
+| TP4 | 2 | FP8; NVFP4 | INT8, FP16; INT8 (PCIe, MTP), FP16 (NVLink, DFlash2) | Supported |
 | TP4 | 1 | BF16 | INT8 | Runs; not optimized |
-| TP2 | 1 | NVFP4, FP8 | INT8, FP16 | Runs, not optimized: attention reads fall back to generic kernels |
+| TP2 | 1 | NVFP4; FP8 | INT8 (FP16 not run on this build); INT8, FP16 | Runs, not optimized: attention reads fall back to generic kernels |
 | TP2 | 2 | — | — | Not possible: with 2 KV heads, DCP can be at most TP ÷ 2 |
 
-MTP and DFlash2 both work with Host KV. Interconnect: PCIe, and NVLink (TP4 DCP1 FP8 with MTP; TP4 DCP2 NVFP4 with DFlash2).
+MTP and DFlash2 both work with Host KV. Interconnect: PCIe, and NVLink (TP4 DCP1 FP8 INT8 and TP4 DCP2 FP8 INT8 with MTP; TP4 DCP2 NVFP4 FP16 with DFlash2).
 
 ### Measured
 
-Four V100 32 GB cards on PCIe, MTP with three drafts unless noted, `--max-model-len 262144` on four cards and 131072 on two, `host_store_gib` 64 on four cards and 32 on two. Every run had 0 server errors and passed all 19 API checks (text, thinking split, tools, structured output, streaming, a 30K needle).
+Four V100 32 GB cards on PCIe, MTP with three drafts unless noted, `--max-model-len 262144` on four cards (131072 for BF16) and 131072 on two, `host_store_gib` 64 on four cards and 32 on two. Every run had 0 server errors. Every run except TP2 FP16, which checked startup and the needle only, passed all 19 API checks (text, thinking split, tools, structured output, streaming, a 30K needle).
 
-| Cards · DCP | Weights | KV | GSM8K-30 at 1 / 8 / 16 requests | Needle (3 depths) | Decode tok/s, all requests, at 1 / 8 / 16 |
+| Cards · DCP | Weights | KV | GSM8K-30 at 1 / 8 / 16 requests | Needle prompt, tokens (3 depths each) | Decode tok/s, all requests, at 1 / 8 / 16 |
 | --- | --- | --- | --- | --- | --- |
-| TP4 · 1 | FP8 | INT8 | 29 / 29 / 30 | 32K, 128K, 256K | 143 / 735 / 1073 |
-| TP4 · 2 | NVFP4 | INT8 | 30 / 26 / 30 (twice) | 32K, 128K, 256K | 139 / 679 / 1031 |
-| TP4 · 1 | FP8 | FP16 | 29 / 29 / 28 | 32K, 128K | 150 / 775 / 1080 |
-| TP4 · 1, DFlash2 | FP8 | FP16 | 29 / 28 / 29 | 32K, 128K | 114 / 488 / 635 |
-| TP4 · 2 | FP8 | FP16 | 29 / 28 / 30 | 32K, 128K | 137 / 684 / 964 |
+| TP4 · 1 | FP8 | INT8 | 29 / 29 / 30 | ~25K, ~94K, ~188K | 143 / 735 / 1073 |
+| TP4 · 2 | NVFP4 | INT8 | 30 / 26 / 30 (twice) | ~25K, ~94K, ~188K | 139 / 679 / 1031 |
+| TP4 · 1 | FP8 | FP16 | 29 / 29 / 28 | ~25K, ~94K | 150 / 775 / 1080 |
+| TP4 · 1, DFlash2 | FP8 | FP16 | 29 / 28 / 29 | ~25K, ~94K | 114 / 488 / 635 |
+| TP4 · 2 | FP8 | FP16 | 29 / 28 / 30 | ~25K, ~94K | 137 / 684 / 964 |
 | TP4 · 1 | BF16 | INT8 | 28 / 30 / – | – | – |
-| TP2 · 1 (cards 0, 1) | NVFP4 | INT8 | 28 / 29 / 29 | 32K, 128K | 128 / 607 / 825 |
-| TP2 · 1 (cards 2, 3) | FP8 | INT8 | 30 / 28 / 27 | 32K, 128K | 95 / 493 / 703 |
-| TP2 · 1 | FP8 | FP16 | – | 32K | – |
+| TP2 · 1 (cards 0, 1) | NVFP4 | INT8 | 28 / 29 / 29 | ~25K, ~94K | 128 / 607 / 825 |
+| TP2 · 1 (cards 2, 3) | FP8 | INT8 | 30 / 28 / 27 | ~25K, ~94K | 95 / 493 / 703 |
+| TP2 · 1 | FP8 | FP16 | – | ~25K | – |
 
-- Each needle row is 3 of 3 at every listed length.
+- Each needle row is 3 of 3 at every listed length. The longest prompt was about 188K tokens, within the 262144 limit.
 - The two TP2 INT8 runs ran at the same time on the two halves of one machine: they check function, not speed.
 - Decode is a short prompt with 512 output tokens. The DFlash2 drafter accepts more on real text than on this prompt: 5.5 tokens per step at 1 request on the acceptance prompts (372 tok/s), against 2.9 for MTP.
 - TP4 DCP2 NVFP4 at 8 requests scored 26 of 30 in two runs, with the same wrong answers. The same model and settings with the GPU KV cache, without Host KV, gave the same four wrong answers at 8 requests and 30 of 30 at 1 and 16; at 1 request the Host KV and GPU KV answers were the same text for all 30 questions. This comes from the batch at 8 requests taking a different numerical path, not from Host KV.
-- Host page reuse after other requests filled the host store (TP4 DCP2 FP8 INT8): 4 of 4 requests found their host pages again and gave the same text as the first time. Restoring a prefix from the host store into a fresh GPU cache was not reached in this setup on Qwen4; that path was checked on Qwen3.8 Flash-Next.
+- Host page reuse after other requests filled the host store (TP4 DCP2 FP8 INT8): 4 of 4 requests found their host pages again and gave the same text as the first time. Restoring a prefix from the host store into a fresh GPU cache was not reached in this DCP2 setup; it was checked on Qwen4 at TP4 DCP1 FP8 INT8 with an earlier build, and on Qwen3.8 Flash-Next.
 - SSD tier under the host store (TP4 DCP1 FP8 INT8, a 16 GiB host store over a 10 GiB SSD quota that stayed full): 4 of 4 sessions asked again after the host store had evicted them gave token-exact answers, reading 130 pages back from SSD; after a restart, 4 of 4 again, reading 284 pages.
 
 ## Known limits

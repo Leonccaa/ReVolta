@@ -122,3 +122,21 @@ def test_out_variants_are_splitting_points():
 
 def test_only_lane_groups_emit_out_variants():
     assert ps.GroupCoordinator.emit_out_ops is False
+
+
+def test_all_reduce_out_buffer_is_contiguous_for_a_strided_input(group):
+    # A transposed view keeps its strides under empty_like; the communicators
+    # write the out buffer flat, so it must be contiguous.
+    seen = []
+
+    class _Flat(_Comm):
+        def all_reduce_out(self, x, out):
+            seen.append(out.is_contiguous())
+            out.copy_(self.all_reduce(x))
+
+    group.device_communicator = _Flat()
+    group.emit_out_ops = True
+    x = torch.arange(12, dtype=torch.float32).reshape(3, 4).t()
+    assert not x.is_contiguous()
+    assert torch.equal(group.all_reduce(x), x * WORLD)
+    assert seen == [True]

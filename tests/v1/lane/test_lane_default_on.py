@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """The prefill lane on by default: it must never keep a configuration that
-starts without it from starting."""
+starts without it from starting. Turned on explicitly, start-up fails where
+it cannot run."""
 
 from types import SimpleNamespace
 
@@ -14,10 +15,16 @@ from vllm.config.lane import PrefillLaneConfig
 def test_profiles_turn_the_lane_on_and_an_explicit_off_wins():
     config = PrefillLaneConfig()
     config.resolve({"enabled": True})
-    assert config.enabled is True
+    assert config.enabled is True and config.enabled_by_default
+    # Resolved again (a copied config): still the profile's value.
+    config.resolve({"enabled": True})
+    assert config.enabled_by_default
     config = PrefillLaneConfig(enabled=False)
     config.resolve({"enabled": True})
-    assert config.enabled is False
+    assert config.enabled is False and not config.enabled_by_default
+    config = PrefillLaneConfig(enabled=True)
+    config.resolve({"enabled": True})
+    assert config.enabled is True and not config.enabled_by_default
     # No profile (or a model without one): off.
     config = PrefillLaneConfig()
     config.resolve({})
@@ -75,6 +82,7 @@ class _Executor:
 def test_kv_cache_configs_drop_the_lane_when_short(
     monkeypatch, enabled, fixed, freed, ok
 ):
+    # On by the model profile's default.
     from vllm.v1.engine import core
 
     tries: list[list[int]] = []
@@ -89,7 +97,7 @@ def test_kv_cache_configs_drop_the_lane_when_short(
     engine = object.__new__(core.EngineCore)
     engine.model_executor = _Executor(freed)
     config = SimpleNamespace(
-        prefill_lane_config=SimpleNamespace(enabled=enabled),
+        prefill_lane_config=SimpleNamespace(enabled=enabled, enabled_by_default=True),
         cache_config=SimpleNamespace(kv_cache_memory_bytes=fixed),
         model_config=SimpleNamespace(max_model_len=1000),
     )
@@ -114,6 +122,45 @@ def test_kv_cache_configs_drop_the_lane_when_short(
         assert engine.model_executor.calls == calls
 
 
+@pytest.mark.parametrize(
+    "fixed, expected",
+    [
+        (
+            None,
+            r"takes 1\.0 GiB per rank \(not enough KV cache memory\)\. Raise "
+            "gpu_memory_utilization or lower max_model_len",
+        ),
+        (1 << 30, "Raise kv_cache_memory_bytes or lower max_model_len"),
+    ],
+)
+def test_explicit_lane_fails_start_up_when_the_kv_cache_is_short(
+    monkeypatch, fixed, expected
+):
+    # {"enabled": true}: no second plan without the lane; the error says why
+    # and how to change it, the lane's memory included.
+    from vllm.v1.engine import core
+
+    tries: list[list[int]] = []
+
+    def get_kv_cache_configs(vllm_config, specs, available):
+        tries.append(list(available))
+        raise ValueError("not enough KV cache memory\nmore detail")
+
+    monkeypatch.setattr(core, "get_kv_cache_configs", get_kv_cache_configs)
+    engine = object.__new__(core.EngineCore)
+    engine.model_executor = _Executor([1 << 30, 1 << 29])
+    config = SimpleNamespace(
+        prefill_lane_config=SimpleNamespace(enabled=True, enabled_by_default=False),
+        cache_config=SimpleNamespace(kv_cache_memory_bytes=fixed),
+        model_config=SimpleNamespace(max_model_len=1000),
+    )
+    with pytest.raises(ValueError, match=expected) as info:
+        engine._kv_cache_configs_without_lane_if_needed(config, [None, None], [9, 9])
+    assert "Prefill lane cannot run" in str(info.value)
+    assert """--prefill-lane-config '{"enabled": false}'""" in str(info.value)
+    assert tries == [[9, 9]]
+
+
 def test_lane_missing_on_a_worker_is_dropped_before_planning(monkeypatch):
     # A worker found the lane unsupported (no peer access): the KV cache is
     # planned without it from the start, host KV's lane view included.
@@ -121,7 +168,7 @@ def test_lane_missing_on_a_worker_is_dropped_before_planning(monkeypatch):
 
     seen: list[bool] = []
     config = SimpleNamespace(
-        prefill_lane_config=SimpleNamespace(enabled=True),
+        prefill_lane_config=SimpleNamespace(enabled=True, enabled_by_default=True),
         cache_config=SimpleNamespace(kv_cache_memory_bytes=None),
         model_config=SimpleNamespace(max_model_len=1000),
     )

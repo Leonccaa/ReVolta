@@ -267,7 +267,13 @@ def test_startup_warms_up_then_captures_into_its_own_pool(
         SimpleNamespace(sms=48, total_sms=80, stream=stream),
     ]
     lane._comm_timer = None
-    lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
+    lane.main = SimpleNamespace(
+        device=torch.device("cpu"),
+        host_history=None,
+        vllm_config=SimpleNamespace(
+            prefill_lane_config=SimpleNamespace(enabled_by_default=True)
+        ),
+    )
     lane.post_kv_reserve = 512
     lane.graphs_mib = 0
     lane.prebuilt_bytes = 0

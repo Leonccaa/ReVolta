@@ -47,11 +47,17 @@ class PrefillLaneConfig:
 
     enabled: bool | None = None
     """Hand long prompts to the prefill lane. None takes the model profile's
-    value (on for Qwen4-35B-A3B and Qwen3.8 Flash-Next), else off. Where the
-    lane cannot run (see the start-up log line ``Prefill lane disabled:``),
-    or where the KV cache would not hold one ``max_model_len`` request with
-    it, it turns itself off at start-up and the server runs without it.
-    ``{"enabled": false}`` turns it off."""
+    value (on for Qwen4-35B-A3B and Qwen3.8 Flash-Next), else off. On by the
+    profile's value, the lane turns itself off at start-up where it cannot
+    run (see the start-up log line ``Prefill lane disabled:``) or where the
+    KV cache would not hold one ``max_model_len`` request with it, and the
+    server runs without it. ``{"enabled": true}`` makes start-up fail there
+    instead. ``{"enabled": false}`` turns it off. A lane job that fails while
+    serving stops the engine either way."""
+
+    enabled_by_default: bool = False
+    """Set by ``resolve``: ``enabled`` was unset and took the model profile's
+    (or the built-in) value. Not an option."""
 
     min_prompt_tokens: int | None = Field(default=None, ge=MIN_LANE_CHUNK_TOKENS)
     """Smallest number of prompt tokens left to compute, after the prefix
@@ -143,10 +149,11 @@ class PrefillLaneConfig:
     main path's (seen on NVLink and PCIe V100s), so it is for comparison
     only. A lane collective that waits more than half of ``hang_timeout_s``
     for its peers within one round (at most 60 s; 60 s with the hang check
-    off) fails the lane job on every rank, and the request returns to the
-    main path. Only ``peer_copy``'s abort makes every rank fail a lane job
-    together after a failure on one rank: NCCL ignores it, so in the ``nccl``
-    mode the other ranks may wait in a collective that rank never joins.
+    off) fails the lane job on every rank, which stops the engine. Only
+    ``peer_copy``'s abort makes every rank fail a lane job together after a
+    failure on one rank: NCCL ignores it, so in the ``nccl`` mode the other
+    ranks may wait in a collective that rank never joins until the engine
+    shuts them down.
     ``peer_copy`` needs peer access between the TP GPUs. With the PLE CPU
     offload worker (``VLLM_PLE_CPU_OFFLOAD=1``, the table in the worker's
     memory or on disk, or the PLE disk cascade) the lane is experimental: it
@@ -225,6 +232,8 @@ class PrefillLaneConfig:
     def resolve(self, profile_defaults: dict[str, Any]) -> None:
         """Fill the unset fields from the model profile, then the built-in
         defaults. Explicit values are kept."""
+        if self.enabled is None:
+            self.enabled_by_default = True
         for name, default in _BUILTIN_DEFAULTS.items():
             if getattr(self, name) is None:
                 setattr(self, name, profile_defaults.get(name, default))

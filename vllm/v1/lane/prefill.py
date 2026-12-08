@@ -113,6 +113,23 @@ def _any_rank(flag: bool) -> bool:
     return _max_rank(int(flag)) > 0
 
 
+_LANE_OFF = "--prefill-lane-config '{\"enabled\": false}'"
+
+
+def _turn_off(config, reason: str, fix: str = "") -> None:
+    """The lane cannot run (start-up; every rank decides alike). On by the
+    model profile's default, it turns itself off with a warning; turned on
+    explicitly, start-up fails with ``reason`` and how to change it."""
+    if config.enabled_by_default:
+        logger.warning("Prefill lane disabled: %s", reason)
+        return
+    raise RuntimeError(
+        f"Prefill lane cannot run: {reason}. It was turned on with "
+        f'prefill_lane_config {{"enabled": true}}. {fix}To serve without '
+        f"the lane, start with {_LANE_OFF}."
+    )
+
+
 def _peer_access(
     device: torch.device, cpu_timeout_s: float | None
 ) -> tuple[bool, bool | None]:
@@ -852,8 +869,7 @@ class PrefillLane:
                 reason = (
                     "the GPUs have no peer-to-peer access between them (the "
                     "tensor-parallel GPUs cannot all map each other's memory "
-                    "through CUDA IPC, which the lane's collectives need); the "
-                    "server runs without the lane"
+                    "through CUDA IPC, which the lane's collectives need)"
                 )
         tiers: list[SmPartition] = []
         if reason is None:
@@ -882,9 +898,8 @@ class PrefillLane:
             # still synchronizes a segment's streams when it releases it.
             for tier in tiers:
                 tier.release()
-            logger.warning(
-                "Prefill lane disabled: %s",
-                reason or "it could not start on another rank (see its log)",
+            _turn_off(
+                config, reason or "it could not start on another rank (see its log)"
             )
             return None
 
@@ -986,12 +1001,13 @@ class PrefillLane:
             peak_mib + max(0, self.post_kv_reserve - (self.prebuilt_bytes >> 20))
         ) << 20
         if _any_rank(free < required):
-            logger.warning(
-                "Prefill lane disabled: with the fixed KV cache size, less than "
-                "%s GiB (its activation peak plus what it sets aside for after "
-                "the KV cache) would be free on at least one rank (%s GiB here).",
-                format_gib(required),
-                format_gib(max(0, free)),
+            _turn_off(
+                self.main.vllm_config.prefill_lane_config,
+                f"with the fixed KV cache size, less than {format_gib(required)} "
+                "GiB (its activation peak plus what it sets aside for after the "
+                "KV cache) would be free on at least one rank "
+                f"({format_gib(max(0, free))} GiB here)",
+                "Lower kv_cache_memory_bytes to leave that much free. ",
             )
             return False
         return True
@@ -1014,9 +1030,9 @@ class PrefillLane:
         if store is not None and store.lane_view is None:
             # The host KV geometry fell back to the static hot pool, the same
             # on every rank: the lane borrows hot slots from the shared region.
-            logger.warning(
-                "Prefill lane disabled: host KV runs without the shared hot "
-                "region (static hot pool)."
+            _turn_off(
+                self.main.vllm_config.prefill_lane_config,
+                "host KV runs without the shared hot region (static hot pool)",
             )
             self.shutdown()
             self._release_restricted_tiers()
@@ -1035,12 +1051,13 @@ class PrefillLane:
             0, self.post_kv_reserve - (self.prebuilt_bytes >> 20)
         )
         if _any_rank(free < required_mib << 20):
-            logger.warning(
-                "Prefill lane disabled: less than %d MiB (the lane's activation "
-                "peak plus what it sets aside for after the KV cache) is free "
-                "after the KV cache on at least one rank (%s GiB here).",
-                required_mib,
-                format_gib(free),
+            _turn_off(
+                self.main.vllm_config.prefill_lane_config,
+                f"less than {required_mib} MiB (the lane's activation peak plus "
+                "what it sets aside for after the KV cache) is free after the KV "
+                f"cache on at least one rank ({format_gib(free)} GiB here)",
+                "Lower gpu_memory_utilization (or kv_cache_memory_bytes) to "
+                "leave that much free. ",
             )
             self.shutdown()
             self._release_restricted_tiers()
@@ -1116,20 +1133,16 @@ class PrefillLane:
         # it comes from that rank's peak); every rank takes the same decision.
         if _any_rank(need > budget):
             most = _max_rank(need)
-            logger.warning(
-                "Prefill lane disabled: at least one rank needs more after the KV "
-                "cache than it set aside. This rank needs %s GiB beyond its "
-                "profiled activation peak (%s GiB kept, %s GiB peak) of %d MiB "
-                "set aside, %d MiB of it for CUDA graphs; the most on a rank is "
-                "%s GiB. Raise prefill_lane_config.post_kv_reserve_mib to at "
-                "least %d to use the lane.",
-                format_gib(need),
-                format_gib(kept),
-                format_gib(peak),
-                self.post_kv_reserve,
-                self.graphs_mib,
-                format_gib(most),
-                -(-most >> 20) - self.graphs_mib,
+            _turn_off(
+                self.main.vllm_config.prefill_lane_config,
+                "at least one rank needs more after the KV cache than it set "
+                f"aside. This rank needs {format_gib(need)} GiB beyond its "
+                f"profiled activation peak ({format_gib(kept)} GiB kept, "
+                f"{format_gib(peak)} GiB peak) of {self.post_kv_reserve} MiB set "
+                f"aside, {self.graphs_mib} MiB of it for CUDA graphs; the most "
+                f"on a rank is {format_gib(most)} GiB. Raise "
+                "prefill_lane_config.post_kv_reserve_mib to at least "
+                f"{-(-most >> 20) - self.graphs_mib} to use the lane",
             )
             self.shutdown()
             return False
@@ -1193,6 +1206,8 @@ class PrefillLane:
         assert chunks is not None, "the scheduler admits only plannable jobs"
         used = [[0, 0.0] for _ in self.tiers]
         i = 0
+        # Where the job stands, for the error log of a failure.
+        where = "choosing the tier of its first forward"
         try:
             while i < len(chunks):
                 # Tier 0 is the full tier, then the restricted tiers from the
@@ -1205,6 +1220,13 @@ class PrefillLane:
                     else None
                 )
                 j = next_chunk_end(chunks, i, limit)
+                where = (
+                    (f"chunk {j}" if j == i + 1 else f"chunks {i + 1}-{j}")
+                    + f" of {len(chunks)} (tokens "
+                    f"[{chunks[i][0]}, {chunks[j - 1][1]})) on the "
+                    f"{self.tiers[tier].sms}-SM tier (main-path load "
+                    f"{self.main_load})"
+                )
                 start = time.perf_counter()
                 # Wait for each chunk, so the next one's tier follows the
                 # current load and the tier streams need no ordering. The
@@ -1252,13 +1274,32 @@ class PrefillLane:
                 used[tier][1] += time.perf_counter() - start
                 i = j
                 if i < len(chunks):
+                    where = f"after chunk {i} of {len(chunks)}"
                     yield
-        except BaseException:
+        except BaseException as error:
             # The other ranks are in, or about to enter, a collective this
             # rank will not join.
-            from vllm.distributed.parallel_state import abort_tp_lane_collectives
+            from vllm.distributed.parallel_state import (
+                abort_tp_lane_collectives,
+                get_world_group,
+            )
 
             abort_tp_lane_collectives()
+            if isinstance(error, Exception) and not self.runtime._stopping:
+                # The lane runtime logs the traceback next.
+                prompt = new_req.prefill_token_ids or new_req.prompt_token_ids
+                logger.error(
+                    "Prefill lane job %d (request %s, %d prompt tokens, lane "
+                    "tokens [%d, %d)) failed on rank %d at %s: %r",
+                    job.job_id,
+                    new_req.req_id,
+                    len(prompt or ()),
+                    new_req.num_computed_tokens,
+                    job.end,
+                    get_world_group().rank_in_group,
+                    where,
+                    error,
+                )
             raise
         finally:
             runner.end_job(job.job_id)

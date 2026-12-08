@@ -282,7 +282,10 @@ def create_forward_context(
         ubatch_slices=ubatch_slices,
         skip_compiled=skip_compiled,
         is_dummy_run=is_dummy_run,
-        sm70_qsa_tuning=vllm_config.kernel_config.sm70_qsa_tuning,
+        # Configs built without a kernel config (tools, tests) use the defaults.
+        sm70_qsa_tuning=getattr(
+            getattr(vllm_config, "kernel_config", None), "sm70_qsa_tuning", None
+        ),
         is_uniform_decode=is_uniform_decode,
         max_cudagraph_capture_size=(
             vllm_config.compilation_config.max_cudagraph_capture_size or 0

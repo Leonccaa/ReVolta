@@ -18,6 +18,7 @@ from vllm.models.qwen4_exp.nvidia.host_kv import history
 from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
 from vllm.models.qwen4_exp.nvidia.ops import qsa_dcp, qsa_int8
 from vllm.models.qwen4_exp.nvidia.ops.qsa_device_history import try_qsa_paged_h6
+from vllm.models.qwen4_exp.nvidia.ops.sm70_qsa_tuning import sm70_qsa_tuning
 from vllm.v1.attention.kv_cache_view import KVCacheView
 from vllm.v1.attention.kv_codecs import FP16
 from vllm.v1.worker import workspace
@@ -91,6 +92,7 @@ def test_int8_h6_dispatch(monkeypatch, enabled, phase, marker, rows, width, nati
         # Row 0 has future IDs. Row 1 has an ID at its sequence length
         # and an empty second split. All later rows are entirely empty.
     layer = SimpleNamespace(
+        sm70_qsa_tuning=sm70_qsa_tuning(None),
         topk_indices_buffer=selection,
         qsa_dcp_sharded=False,
         sm70_qsa_device_history=False,
@@ -224,6 +226,7 @@ def test_dcp1_h6_dispatch_matrix(monkeypatch, enabled, draft, dtype, host, dcp, 
         carrier = torch.zeros(1, 2, 4, 1, 256, dtype=torch.float16)
         view = KVCacheView.bind(carrier, FP16, 256)
     layer = SimpleNamespace(
+        sm70_qsa_tuning=sm70_qsa_tuning(None),
         qsa_dcp_sharded=sharded,
         qsa_draft_native_scales=torch.ones(2) if old_fp16 else None,
         sm70_qsa_paged_int8_h6=old_int8,
@@ -355,6 +358,7 @@ def test_paged_h6_splits_rows(monkeypatch, rows, dtype):
     monkeypatch.setattr(workspace, "_manager", manager)
     monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
     layer = SimpleNamespace(
+        sm70_qsa_tuning=sm70_qsa_tuning(None),
         qsa_dcp_sharded=False,
         sm70_qsa_device_history=False,
         sm70_qsa_host_history=False,

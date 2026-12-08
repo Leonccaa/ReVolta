@@ -337,6 +337,7 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
         defaults: dict[str, Any] = {
             "sm70_ple_tuning": Sm70PleTuningConfig(),
             "sm70_gdn_tuning": Sm70GdnTuningConfig(),
+            **qwen_qsa.sm70_qsa_tuning_defaults(),
         }
         # The paged H6 reader still checks six-head, one-KV-head geometry.
         if vllm_config.parallel_config.decode_context_parallel_size == 1:

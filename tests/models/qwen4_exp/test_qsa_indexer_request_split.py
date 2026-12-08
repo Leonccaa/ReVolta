@@ -32,7 +32,7 @@ def test_request_segments(query_start_loc, expected):
 
 def _enable_cublas(monkeypatch):
     monkeypatch.setattr(qsa_ops, "_SM70_INDEXER_CUBLAS", True)
-    monkeypatch.setattr(qsa_ops, "_SM70_INDEXER_CUBLAS_MIN_ROWS", 512)
+    monkeypatch.setattr(qsa_ops.envs, "VLLM_SM70_QSA_INDEXER_CUBLAS_MIN_ROWS", "512")
     monkeypatch.setattr(
         qsa_ops.current_platform,
         "is_device_capability",

@@ -178,7 +178,7 @@ def test_prefill_chunk_dispatch(monkeypatch, split_requests, world, chunk_rows):
     starts = [0, 5, 263, 274]
     q, cache, table, owners, positions, lengths = _inputs(starts)
     monkeypatch.setattr(qsa, "_SM70_INDEXER_CUBLAS", split_requests)
-    monkeypatch.setattr(qsa, "_SM70_INDEXER_CUBLAS_MIN_ROWS", 128)
+    monkeypatch.setattr(qsa.envs, "VLLM_SM70_QSA_INDEXER_CUBLAS_MIN_ROWS", "128")
     monkeypatch.setattr(qsa, "_SM70_QSA_MTP_TOPK", False)
     monkeypatch.setattr(
         qsa.current_platform, "is_device_capability", lambda cc: cc == 70

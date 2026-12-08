@@ -496,6 +496,38 @@ class Sm70GdnTuningConfig:
 
 
 @config
+class Sm70QsaTuningConfig:
+    """SM70 Qwen QSA routing thresholds, with legacy env overrides."""
+
+    score_tile_mb: int = Field(default=64, ge=1)
+    """cuBLAS score workspace per column tile in MiB (at least 256 columns)."""
+
+    cublas_min_rows: int = Field(default=512, ge=1)
+    """Minimum query rows per request for cuBLAS scoring."""
+
+    cublas_min_score_elements: int = Field(default=1024**2, ge=1)
+    """Minimum score elements (rows × columns) for cuBLAS scoring."""
+
+    xqa_page4_min_rows: int = Field(default=64, ge=1)
+    """Minimum H6 query rows for page4 XQA; scalar E4M3 also routes above 16."""
+
+    device_history_nonuniform_max_rows: int = Field(default=16, ge=1)
+    """H4 GPU-history and fused prepare row threshold for non-uniform batches."""
+
+    fused_prepare_eager_max_rows: int = Field(default=16, ge=1, le=64)
+    """Eager fused prepare row threshold; the native launcher takes up to 64."""
+
+    request_segments_min_rows_per_request: int = Field(default=2, ge=1)
+    """Minimum average query rows per request for request-segmented scoring."""
+
+    shared_key_min_rows: int = Field(default=2, ge=1)
+    """Minimum query rows for shared-key scoring."""
+
+    shared_key_single_request_max_rows: int = Field(default=8, ge=1, le=64)
+    """Shared-key crossover from single- to multi-request; native limit is 64."""
+
+
+@config
 class LongContextKVConfig:
     """Active Host KV long-context mode for compressed-sparse (QSA) models.
 
@@ -848,6 +880,10 @@ class KernelConfig:
     """Use native fused scoring and exact Top-512 for replicated SM70 QSA
     decode and verification batches."""
 
+    sm70_qsa_tuning: Sm70QsaTuningConfig | None = None
+    """SM70 Qwen QSA routing thresholds. None (the default) leaves them to the
+    ReVolta profile; without a profile the class defaults apply."""
+
     sm70_qsa_paged_fp16_h12: bool = True
     """Use the native FP16 paged QSA reader for eligible TP4/DCP2 target
     decode on SM70, including the hot pool of host main K/V. Its reduction
@@ -1111,6 +1147,11 @@ class KernelConfig:
         }
         if not self.sm70_qsa_fused_topk:
             ignored_factors.add("sm70_qsa_fused_topk")
+        if (
+            self.sm70_qsa_tuning is None
+            or self.sm70_qsa_tuning == Sm70QsaTuningConfig()
+        ):
+            ignored_factors.add("sm70_qsa_tuning")
         if (
             self.sm70_ple_tuning is None
             or self.sm70_ple_tuning == Sm70PleTuningConfig()

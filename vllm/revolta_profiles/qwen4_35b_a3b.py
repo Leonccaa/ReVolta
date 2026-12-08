@@ -400,6 +400,7 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         defaults: dict[str, Any] = {
             "sm70_ple_tuning": Sm70PleTuningConfig(),
             "sm70_gdn_tuning": Sm70GdnTuningConfig(),
+            **qwen_qsa.sm70_qsa_tuning_defaults(),
         }
         if cls.has_spec_profile(vllm_config):
             defaults.update(cls.QWEN4_35B_SPEC_KERNEL_DEFAULTS)

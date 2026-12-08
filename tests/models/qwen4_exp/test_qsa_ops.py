@@ -164,7 +164,7 @@ def test_qsa_xqa_page4_route_uses_configured_boundary(monkeypatch):
     query_positions = torch.arange(rows, dtype=torch.int64)
     sequence_lengths = torch.full((1,), rows, dtype=torch.int32)
     monkeypatch.setattr(qsa_ops, "_SM70_QSA_XQA_PAGE4", True)
-    monkeypatch.setattr(qsa_ops, "_SM70_QSA_XQA_PAGE4_MIN_ROWS", rows)
+    monkeypatch.setattr(qsa_ops.envs, "VLLM_SM70_QSA_XQA_PAGE4_MIN_ROWS", str(rows))
     monkeypatch.setattr(
         qsa_ops.current_platform,
         "is_device_capability",
@@ -205,7 +205,7 @@ def test_qsa_h4_fp16_xqa_admits_decode_rows(monkeypatch, rows):
     positions = torch.arange(rows, dtype=torch.int64)
     lengths = torch.full((1,), rows, dtype=torch.int32)
     monkeypatch.setattr(qsa_ops, "_SM70_QSA_XQA_PAGE4", True)
-    monkeypatch.setattr(qsa_ops, "_SM70_QSA_XQA_PAGE4_MIN_ROWS", 64)
+    monkeypatch.setattr(qsa_ops.envs, "VLLM_SM70_QSA_XQA_PAGE4_MIN_ROWS", "64")
     monkeypatch.setattr(
         qsa_ops.current_platform, "is_device_capability", lambda _: True
     )
@@ -297,7 +297,7 @@ def test_qsa_e4m3_page4_routes_large_mixed_batch_below_prefill_boundary(
     query_positions = torch.arange(rows, dtype=torch.int64)
     sequence_lengths = torch.full((4,), rows, dtype=torch.int32)
     monkeypatch.setattr(qsa_ops, "_SM70_QSA_XQA_PAGE4", True)
-    monkeypatch.setattr(qsa_ops, "_SM70_QSA_XQA_PAGE4_MIN_ROWS", 4096)
+    monkeypatch.setattr(qsa_ops.envs, "VLLM_SM70_QSA_XQA_PAGE4_MIN_ROWS", "4096")
     monkeypatch.setattr(
         qsa_ops.current_platform,
         "is_device_capability",
@@ -503,7 +503,7 @@ def test_qsa_indexer_cublas_does_not_capture_decode_rows(monkeypatch):
     cache = torch.empty(2, 400, 1, 128, dtype=torch.float16)
     page_table = torch.empty(1, 2, dtype=torch.int32)
     monkeypatch.setattr(qsa_ops, "_SM70_INDEXER_CUBLAS", True)
-    monkeypatch.setattr(qsa_ops, "_SM70_INDEXER_CUBLAS_MIN_ROWS", 256)
+    monkeypatch.setattr(qsa_ops.envs, "VLLM_SM70_QSA_INDEXER_CUBLAS_MIN_ROWS", "256")
     monkeypatch.setattr(
         qsa_ops.current_platform,
         "is_device_capability",
@@ -520,9 +520,9 @@ def test_qsa_indexer_cublas_does_not_capture_decode_rows(monkeypatch):
 
 def test_qsa_indexer_cublas_requires_enough_score_work(monkeypatch):
     monkeypatch.setattr(
-        qsa_ops,
-        "_SM70_INDEXER_CUBLAS_MIN_SCORE_ELEMENTS",
-        1024**2,
+        qsa_ops.envs,
+        "VLLM_SM70_QSA_INDEXER_CUBLAS_MIN_SCORE_ELEMENTS",
+        str(1024**2),
     )
 
     assert not qsa_ops._qsa_indexer_cublas_work_supported(1024, 512)

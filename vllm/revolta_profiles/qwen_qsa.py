@@ -104,6 +104,13 @@ SERVING_MAX_NUM_SEQS = 8
 SERVING_MAX_NUM_BATCHED_TOKENS = 8192
 
 
+def sm70_qsa_tuning_defaults() -> dict[str, Any]:
+    """Hardware defaults for both SM70 Qwen QSA profiles."""
+    from vllm.config.kernel import Sm70QsaTuningConfig
+
+    return {"sm70_qsa_tuning": Sm70QsaTuningConfig()}
+
+
 def has_qwen_qsa_capability(model_config: Any) -> bool:
     """Recognize the selector metadata used by Qwen's QSA kernels."""
     text = getattr(model_config, "hf_text_config", None)

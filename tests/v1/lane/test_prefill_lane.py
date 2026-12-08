@@ -1481,6 +1481,7 @@ def test_lane_shutdown_restores_the_switch_interval(monkeypatch):
     intervals: list[float] = []
     monkeypatch.setattr(sys, "setswitchinterval", intervals.append)
     lane = object.__new__(PrefillLane)
+    lane.tiers = []
     lane.runtime = SimpleNamespace(shutdown=lambda stop_jobs: None)
     lane._watchdog_stop = threading.Event()
     lane._switch_interval_before = 0.005
@@ -1500,6 +1501,7 @@ def test_lane_shutdown_releases_its_sp_view(monkeypatch):
     monkeypatch.setattr(parallel_state, "abort_tp_lane_collectives", lambda: None)
     order: list[str] = []
     lane = object.__new__(PrefillLane)
+    lane.tiers = []
     lane.runtime = SimpleNamespace(shutdown=lambda stop_jobs: order.append("join"))
     lane._watchdog_stop = threading.Event()
     lane._switch_interval_before = None
@@ -1508,6 +1510,32 @@ def test_lane_shutdown_releases_its_sp_view(monkeypatch):
     lane.scope = SimpleNamespace(state=SimpleNamespace(clear=lambda: None))
     lane.shutdown()
     assert order == ["join", "release"]
+
+
+def test_lane_shutdown_drops_its_streams_page4_buffers(monkeypatch):
+    # A lane that turns itself off (or stops) leaves the main path's entries.
+    import threading
+
+    from vllm.distributed import parallel_state
+    from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
+
+    monkeypatch.setattr(parallel_state, "abort_tp_lane_collectives", lambda: None)
+    scratch = {("cpu", 1, torch.float16, 4): 0, ("cpu", 9, torch.float16, 4): 0}
+    plans = {(0, 1, 4): 0, (0, 2, 4): 0, (0, 9, 4): 0}
+    monkeypatch.setattr(qsa_ops, "_SM70_QSA_GROUPED_PAGE4_SCRATCH", scratch)
+    monkeypatch.setattr(qsa_ops, "_SM70_QSA_GROUPED_PAGE4_WORKSPACES", plans)
+    lane = object.__new__(PrefillLane)
+    lane.tiers = [
+        SimpleNamespace(stream=SimpleNamespace(cuda_stream=s)) for s in (1, 2)
+    ]
+    lane.runtime = SimpleNamespace(shutdown=lambda stop_jobs: None)
+    lane._watchdog_stop = threading.Event()
+    lane._switch_interval_before = None
+    lane.runner = SimpleNamespace(host_history=None, _hc_sp_enabled=False)
+    lane.scope = SimpleNamespace(state=SimpleNamespace(clear=lambda: None))
+    lane.shutdown()
+    assert list(scratch) == [("cpu", 9, torch.float16, 4)]
+    assert list(plans) == [(0, 9, 4)]
 
 
 def test_lane_off_on_every_rank_when_one_rank_fails(monkeypatch):

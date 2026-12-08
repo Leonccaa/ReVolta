@@ -3310,6 +3310,19 @@ def _qsa_grouped_page4_scratch(
     return query[:rows], output[:rows]
 
 
+def release_qsa_stream_workspaces(streams: set[int]) -> None:
+    """Drop the page4 readers' buffers of the CUDA streams ``streams`` (a
+    prefill lane's, once it shuts down)."""
+    caches: tuple[dict[Any, Any], ...] = (
+        _SM70_QSA_XQA_PAGE4_WORKSPACES,
+        _SM70_QSA_GROUPED_PAGE4_SCRATCH,
+        _SM70_QSA_GROUPED_PAGE4_WORKSPACES,
+    )
+    for cache in caches:
+        for key in [key for key in cache if key[1] in streams]:
+            del cache[key]
+
+
 def _qsa_xqa_page4_physical_kv(
     q: torch.Tensor,
     k_cache: torch.Tensor,

@@ -1113,5 +1113,13 @@ class PrefillLane:
         # The lane thread has exited; its layer bindings (host KV: views of
         # the host pages) go before the main runner closes the store.
         self.scope.state.clear()
+        # The attention readers' buffers of the lane's own streams.
+        from vllm.models.qwen4_exp.nvidia.ops.qsa import (
+            release_qsa_stream_workspaces,
+        )
+
+        release_qsa_stream_workspaces(
+            {int(tier.stream.cuda_stream) for tier in self.tiers}
+        )
         if self.runner._hc_sp_enabled:
             self.runner.model.release_hc_sp_lane_model()

@@ -2329,21 +2329,24 @@ def test_fp8_dflash_takes_the_nvfp4_graph_defaults(profile, method, kv, reserve,
 
 
 @pytest.mark.parametrize(
-    ("kv", "schedule", "k", "tp", "expected"),
+    ("kv", "schedule", "k", "tp", "mode", "expected"),
     [
-        # Measured 0.48 GiB per rank (FP8 + MTP3, INT8 cache, TP4): the
-        # NVFP4 MTP tiers, by schedule and draft count as for NVFP4.
-        ("int8", None, 3, 4, "600"),
-        ("fp8_per_token_head", None, 3, 4, "600"),
-        ("int8", [(1, 3, 4), (4, 8, 3)], 4, 4, "705"),
-        ("int8", [(1, 8, 5)], 5, 4, "800"),
-        # Not measured: the profiled peak, as before.
-        ("float16", None, 3, 4, None),
-        ("int8", None, 3, 2, None),
+        # Measured 0.48 GiB per rank (FP8 + MTP3 with a schedule, INT8 cache,
+        # TP4, custom all-reduce): the NVFP4 MTP tiers, by schedule and draft
+        # count as for NVFP4.
+        ("int8", None, 3, 4, "pex_p2p", "600"),
+        ("fp8_per_token_head", None, 3, 4, "pex_p2p", "600"),
+        ("int8", [(1, 3, 4), (4, 8, 3)], 4, 4, "pex_p2p", "705"),
+        ("int8", [(1, 8, 5)], 5, 4, "nvlink", "800"),
+        # NCCL (no_p2p) took 0.84 GiB, above every tier; scalar KV and TP2
+        # are not measured: the profiled peak, as before.
+        ("int8", [(1, 3, 4), (4, 8, 3)], 4, 4, "no_p2p", None),
+        ("float16", None, 3, 4, "pex_p2p", None),
+        ("int8", None, 3, 2, "pex_p2p", None),
     ],
 )
 def test_qwen4_35b_fp8_mtp_takes_the_nvfp4_graph_tiers(
-    profile, kv, schedule, k, tp, expected
+    profile, kv, schedule, k, tp, mode, expected
 ):
     assert apply_profile(
         profile,
@@ -2354,6 +2357,7 @@ def test_qwen4_35b_fp8_mtp_takes_the_nvfp4_graph_tiers(
         kv_cache_dtype=kv,
         num_speculative_tokens_per_batch_size=schedule,
         num_speculative_tokens=k,
+        interconnect_mode=mode,
     )
     assert os.environ.get(GRAPH_RESERVE) == expected
 

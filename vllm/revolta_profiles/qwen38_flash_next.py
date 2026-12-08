@@ -62,16 +62,24 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
         # V100 (cuobjdump of csrc): the cooperative HC kernels (MTP draft HC at
         # 10 rows: 160 CTAs, 8 per SM; M = 1 up/mix push: 160 CTAs, 8 per SM)
         # take 20 SMs; the NVLink HC LL up kernels take at most 13.
-        # Restricted-tier chunks of three 1632-token state blocks: the
-        # peer-copy lane pays a fixed number of synchronizations per chunk.
+        # Restricted-tier chunks of 8192 tokens (planned as five 1632-token
+        # state blocks), as on Qwen4-35B. Against three (4896), on four PCIe V100s
+        # (TP4/DCP2 host KV, MTP, two long prefills and four decodes): long
+        # prefill 13% faster, a third fewer collectives per job, the worst
+        # request's time per output token 16% lower but the median 6%
+        # (1.5 ms) higher, memory the same.
         return {
             "main_coresident_sms": 20,
-            "chunk_tokens": 4896,
+            "chunk_tokens": 8192,
             # Long prompts take turns in the lane (capped at max_num_seqs).
             # Four PCIe V100s, TP4/DCP2 host KV with MTP, sixteen: 69 lane
             # jobs ran with none failed, and every concurrent long prompt
             # retrieved its own code.
             "max_jobs": 16,
+            # Only block tables and attention metadata are left after the KV
+            # cache (4 MiB per rank at 16 requests of 524288 tokens); see the
+            # Qwen4-35B profile.
+            "post_kv_reserve_mib": 64,
         }
 
     @classmethod

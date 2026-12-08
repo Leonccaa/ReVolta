@@ -409,11 +409,10 @@ def test_lane_runner_follows_the_tier_stream(monkeypatch):
     assert runner.main_stream == "green"
 
 
-@pytest.mark.parametrize("reserve, estimate", [(1024, 300), (256, 1024)])
-def test_lane_off_without_warmup_when_memory_is_short(monkeypatch, reserve, estimate):
-    # Less than post_kv_reserve_mib, or the lane's estimated need when an
-    # explicit reserve is smaller, free after the KV cache on some rank: no
-    # rank starts the warm-up (it runs collectives), all report False.
+@pytest.mark.parametrize("reserve", [1024, 600])
+def test_lane_off_without_warmup_when_memory_is_short(monkeypatch, reserve):
+    # Less than what the lane sets aside for after the KV cache free on some
+    # rank: no rank starts the warm-up (it runs collectives), all report False.
     from vllm.v1.lane import prefill
 
     MiB = 1 << 20
@@ -429,12 +428,13 @@ def test_lane_off_without_warmup_when_memory_is_short(monkeypatch, reserve, esti
     monkeypatch.setattr(prefill, "_any_rank", any_rank)
     lane = object.__new__(PrefillLane)
     lane.tiers = []
+    lane.tiers_ran_before_kv = False
     lane._comm_timer = None
     lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
     lane.post_kv_reserve = reserve
-    lane.estimated_need_mib = estimate
     lane.activation_peak = 0
     lane.main_headroom = 0
+    lane.prebuilt_bytes = 0
     lane._post_kv_placeholder = torch.empty(1)
     calls = []
     lane.runtime = SimpleNamespace(call=lambda fn: calls.append(fn))
@@ -468,14 +468,15 @@ def test_lane_reserve_covers_only_what_profiling_did_not(
     monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda d: 0)
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
     monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
+    monkeypatch.setattr(prefill, "_max_rank", lambda value: value)
     lane = object.__new__(PrefillLane)
     lane.tiers = []
     lane._comm_timer = None
     lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
     lane.post_kv_reserve = 512
-    lane.estimated_need_mib = 512
     lane.activation_peak = 800 * MiB
     lane.main_headroom = 0
+    lane.prebuilt_bytes = 0
     lane.hang_timeout_s = 0
     lane.comm_timing = False
     lane._post_kv_placeholder = torch.empty(1)
@@ -483,6 +484,41 @@ def test_lane_reserve_covers_only_what_profiling_did_not(
     lane.runtime = SimpleNamespace(
         call=lambda fn: (kept * MiB, peak * MiB), serve=lambda: None
     )
+    shut = []
+    lane.shutdown = lambda: shut.append(True)
+    assert lane.finish_setup() is ready
+    assert shut == ([] if ready else [True])
+
+
+@pytest.mark.parametrize("prebuilt_mib, ready", [(0, False), (200, True)])
+def test_fixed_kv_check_leaves_out_what_was_built_before_the_kv_cache(
+    monkeypatch, prebuilt_mib, ready
+):
+    # With a fixed KV cache size, the workspaces reserve_buffers created
+    # before the KV cache are no longer free after it; the check asks only
+    # for the rest of the estimate. 300 MiB free + 200 MiB cached.
+    from vllm.v1.lane import prefill
+
+    MiB = 1 << 20
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda d: (300 * MiB, 0))
+    monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda d: 600 * MiB)
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 400 * MiB)
+    monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
+    monkeypatch.setattr(prefill, "_max_rank", lambda value: value)
+    lane = object.__new__(PrefillLane)
+    lane.tiers = []
+    lane.tiers_ran_before_kv = False
+    lane._comm_timer = None
+    lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
+    lane.post_kv_reserve = 600
+    lane.prebuilt_bytes = prebuilt_mib * MiB
+    lane.activation_peak = 0
+    lane.main_headroom = 0
+    lane.hang_timeout_s = 0
+    lane.comm_timing = False
+    lane._post_kv_placeholder = torch.empty(1)
+    lane.scope = SimpleNamespace(reserved_bytes=lambda: 0)
+    lane.runtime = SimpleNamespace(call=lambda fn: (0, 0), serve=lambda: None)
     shut = []
     lane.shutdown = lambda: shut.append(True)
     assert lane.finish_setup() is ready
@@ -502,6 +538,7 @@ def test_restricted_tiers_warm_up_every_planned_chunk_size(monkeypatch, full_sms
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
     monkeypatch.setattr(torch.cuda, "stream", lambda s: nullcontext())
     monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
+    monkeypatch.setattr(prefill, "_max_rank", lambda value: value)
     seen: list[int] = []
     stream = SimpleNamespace(wait_stream=lambda other: None)
     lane = object.__new__(PrefillLane)
@@ -513,9 +550,9 @@ def test_restricted_tiers_warm_up_every_planned_chunk_size(monkeypatch, full_sms
     lane._comm_timer = None
     lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
     lane.post_kv_reserve = 512
-    lane.estimated_need_mib = 512
     lane.activation_peak = 0
     lane.main_headroom = 0
+    lane.prebuilt_bytes = 0
     lane.hang_timeout_s = 0
     lane.comm_timing = False
     lane.chunk_limit = lane.full_chunk_limit = 8192
@@ -543,6 +580,370 @@ def test_restricted_tiers_warm_up_every_planned_chunk_size(monkeypatch, full_sms
 
 
 @pytest.mark.parametrize(
+    "reserve, fixed_kv, ran",
+    [
+        # No reserve given: the estimate from the start-up peak, as before.
+        (None, 0, False),
+        # A reserve given and the KV cache sized by profiling: each restricted
+        # tier runs once at its chunk limit before profiling.
+        (256, 0, True),
+        # A fixed KV cache size leaves no room for what they keep.
+        (256, 1 << 30, False),
+    ],
+)
+def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
+    monkeypatch, reserve, fixed_kv, ran
+):
+    import vllm.v1.worker.workspace as ws
+    from vllm.v1.lane import prefill
+
+    MiB = 1 << 20
+    monkeypatch.setattr(ws, "WorkspaceManager", lambda *a, **k: None)
+    monkeypatch.setattr(
+        prefill,
+        "LaneRuntime",
+        lambda *a, **k: SimpleNamespace(call=lambda fn, *args: fn(*args)),
+    )
+    entered: list[object] = []
+
+    @contextlib.contextmanager
+    def stream(s):
+        entered.append(s)
+        try:
+            yield
+        finally:
+            entered.pop()
+
+    monkeypatch.setattr(torch.cuda, "stream", stream)
+    monkeypatch.setattr(torch, "empty", lambda *a, **k: None)
+    allocated = [0]
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: allocated[0])
+    warmups: list[tuple[int, bool]] = []
+    reserves: list[tuple[object, int]] = []
+
+    def reserve_buffers(n):
+        reserves.append((entered[-1] if entered else "full", n))
+        allocated[0] += 200 * MiB
+
+    def warmup(num_tokens: int, profile: bool) -> int:
+        warmups.append((num_tokens, profile))
+        return (800 if len(warmups) == 1 else 900) * MiB
+
+    runner = SimpleNamespace(
+        # The full tier's stream is the lane thread's own (no stream entered).
+        reserve_buffers=reserve_buffers,
+        warmup=warmup,
+        state_block_size=1072,
+    )
+    monkeypatch.setattr(prefill, "PrefillLaneRunner", lambda main: runner)
+    released: list[int] = []
+    tiers = [
+        SimpleNamespace(
+            sms=sms, stream=_FakeStream(), release=lambda s=sms: released.append(s)
+        )
+        for sms in (80, 48, 24)
+    ]
+    main = SimpleNamespace(
+        device=torch.device("cpu"),
+        vllm_config=SimpleNamespace(
+            prefill_lane_config=SimpleNamespace(
+                hang_timeout_s=0, comm_timing=False, post_kv_reserve_mib=reserve
+            ),
+            cache_config=SimpleNamespace(kv_cache_memory_bytes=fixed_kv),
+        ),
+    )
+    lane = PrefillLane(main, tiers, (4096, 8192))
+
+    assert lane.tiers_ran_before_kv is ran
+    # The full tier's, created before a fixed-size KV cache.
+    assert lane.prebuilt_bytes == (200 * MiB if fixed_kv else 0)
+    if ran:
+        assert warmups == [(8192, True), (4096, True), (4096, True)]
+        # The lane buffers (the attention's are per stream) on every tier's
+        # stream, each at its chunk limit.
+        assert reserves == [
+            ("full", 8192),
+            (tiers[1].stream, 4096),
+            (tiers[2].stream, 4096),
+        ]
+        assert lane.activation_peak == 900 * MiB
+        assert lane.post_kv_reserve == 256
+    else:
+        assert warmups == [(8192, True)]
+        # The restricted tiers' streams get theirs after the KV cache.
+        assert reserves == [("full", 8192)]
+        assert lane.activation_peak == 800 * MiB
+        # With a fixed KV cache size the given value is no less than the
+        # estimate: the restricted tiers first run after the KV cache there.
+        assert lane.post_kv_reserve == 600
+    # Streams that ran stay until the process exits.
+    lane._release_restricted_tiers()
+    assert released == ([] if ran else [48, 24])
+
+
+def test_kv_only_draft_reserves_only_its_top_k_buffers(monkeypatch):
+    # The draft's KV-only prefill reads the QSA top-k buffer but no attention
+    # workspace, and runs no GDN prefill or MoE.
+    from vllm.models.qwen4_exp.nvidia import model as qwen4
+    from vllm.models.qwen4_exp.nvidia import mtp as qwen4_mtp
+
+    seen: list[tuple[str, int, bool]] = []
+
+    class _Attn(qwen4.Qwen4ExpQSAAttention):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+
+        def reserve_lane_buffers(self, max_tokens, kv_only=False):
+            seen.append(("qsa", max_tokens, kv_only))
+
+    class _GDN(qwen4.QwenGatedDeltaNetAttention):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+
+        def reserve_lane_native_prefill_workspace(self, tokens):
+            seen.append(("gdn", tokens, False))
+
+    class _Model(torch.nn.Module):
+        def __init__(self, kv_only):
+            super().__init__()
+            self.attn = _Attn()
+            self.gdn = _GDN()
+            self.model = torch.nn.Module()
+            self.model.supports_kv_only_prefill = kv_only
+
+        # The MTP wrapper's own property: the lane holds the wrapper.
+        supports_last_row_prefill = qwen4_mtp.Qwen4ExpMTP.supports_last_row_prefill
+
+    qwen4._reserve_lane_buffers(_Model(False), 8192)
+    assert seen == [("qsa", 8192, False), ("gdn", 8192, False)]
+    seen.clear()
+    qwen4._reserve_lane_buffers(_Model(True), 8192)
+    assert seen == [("qsa", 8192, True)]
+
+
+@pytest.mark.parametrize(
+    "backend, original, state, reserved",
+    [
+        # TP4 Qwen4: K4/V8, at its own V heads.
+        ("flashqla_sm70", True, torch.float32, [(8192, 8)]),
+        # Triton GDN, or FlashQLA through its VLK kernels: no native prefill.
+        ("triton", True, torch.float32, []),
+        ("flashqla_sm70", False, torch.float32, []),
+        # The native kernel takes FP32 recurrent states only.
+        ("flashqla_sm70", True, torch.float16, []),
+    ],
+)
+def test_lane_gdn_reserve_follows_the_native_prefill(
+    monkeypatch, backend, original, state, reserved
+):
+    from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as gdn
+
+    seen: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        gdn, "_sm70_native_gdn_prefill_workspace", lambda t, h: seen.append((t, h))
+    )
+    monkeypatch.setattr(
+        gdn, "_sm70_flashqla_original_prefill_enabled", lambda: original
+    )
+    layer = object.__new__(gdn.QwenGatedDeltaNetAttention)
+    torch.nn.Module.__init__(layer)
+    layer.num_k_heads, layer.num_v_heads, layer.tp_size = 16, 32, 4
+    layer.head_k_dim = layer.head_v_dim = 128
+    layer._sm70_native_prefill = True
+    layer.gdn_prefill_backend = backend
+    layer.get_state_dtype = lambda: (torch.float16, state)
+    layer.reserve_lane_native_prefill_workspace(8192)
+    assert seen == reserved
+
+
+@pytest.mark.parametrize(
+    "dcp, host_passes, kv_only, expected",
+    [
+        # GPU KV, or host KV gathering a prefill's union: the readers take
+        # the layer's heads.
+        (False, False, False, [(8192, 8, torch.float16, False)]),
+        # Host KV prefill in passes takes the Triton reader (no positions).
+        (False, True, False, []),
+        # DCP: the heads gathered over the ranks, into FP32 partials, and
+        # the all-to-all combine's buffers.
+        (True, False, False, [(8192, 12, torch.float32, True), "a2a 8192"]),
+        # Host KV prefill in passes: the readers take a pass of rows at a
+        # time, the all-to-all the whole batch.
+        (True, True, False, [(256, 12, torch.float32, True), "a2a 8192"]),
+        (False, False, True, []),
+    ],
+)
+def test_qsa_layer_reserves_the_readers_of_its_lane_prefill(
+    monkeypatch, dcp, host_passes, kv_only, expected
+):
+    from vllm.models.qwen4_exp.nvidia import qsa as qsa_layer
+    from vllm.v1.attention.ops import dcp_alltoall
+
+    seen: list[object] = []
+    monkeypatch.setattr(
+        qsa_layer,
+        "reserve_qsa_prefill_workspaces",
+        lambda rows, heads, kv_dtype, out_dtype, device, *, dcp, **kw: seen.append(
+            (rows, heads, out_dtype, dcp)
+        ),
+    )
+    monkeypatch.setattr(
+        dcp_alltoall,
+        "reserve_dcp_a2a_workspace",
+        lambda tokens, *a: seen.append(f"a2a {tokens}"),
+    )
+    layer = object.__new__(qsa_layer.Qwen4ExpQSAAttention)
+    torch.nn.Module.__init__(layer)
+    layer._topk_indices_buffer = torch.empty(4, 2051, dtype=torch.int32)
+    layer._dcp_local_indices_buffer = torch.empty(4, 2051) if dcp else None
+    layer._dcp_partial_output_buffer = torch.empty(4, 12, 256) if dcp else None
+    layer._dcp_partial_lse_buffer = torch.empty(4, 12) if dcp else None
+    layer.qsa_dcp_sharded = dcp
+    layer.sm70_qsa_prefill_page4 = False
+    layer._qsa_host_passes = host_passes
+    layer.kv_cache_dtype = "int8"
+    layer.num_heads = 8
+    layer.indexer = SimpleNamespace(token_topk=2048, compress_ratio=4)
+    layer.cp_kv_cache_interleave_size = 1
+    layer.impl = SimpleNamespace(
+        dcp_combine=dcp_alltoall.dcp_a2a_lse_reduce, dcp_world_size=2
+    )
+    layer.reserve_lane_buffers(8192, kv_only=kv_only)
+    assert seen == expected
+
+
+@pytest.mark.parametrize(
+    "heads, codec, dcp, reads",
+    [
+        # TP4 (H4): the rows as they are.
+        (4, "int8", False, [(8192, 4)]),
+        # TP2 (H8): only a prefill takes the native reader, as twice the rows
+        # of H4.
+        (8, "int8", False, [(16384, 4)]),
+        (8, "fp8_e4m3_per_token_head", False, []),
+        (12, "int8", False, [(8192, 12)]),
+        # DCP: the gathered heads; an H8 prefill takes the row reader.
+        (12, "int8", True, [(8192, 12)]),
+        (8, "int8", True, []),
+        # A KV cache without a native INT8 reader.
+        (8, "auto", False, []),
+    ],
+)
+def test_qsa_prefill_reserve_follows_the_reader_routes(
+    monkeypatch, heads, codec, dcp, reads
+):
+    from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
+    from vllm.models.qwen4_exp.nvidia.ops import qsa_int8
+
+    monkeypatch.setattr(qsa_ops, "_SM70_QSA_GROUPED_PAGE4", True)
+    seen: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        qsa_int8,
+        "_reserve_native_grouped",
+        lambda rows, h, out_dtype, device: seen.append((rows, h)),
+    )
+    qsa_ops.reserve_qsa_prefill_workspaces(
+        8192, heads, codec, torch.float16, torch.device("cpu"), dcp=dcp
+    )
+    assert seen == reads
+
+
+@pytest.mark.parametrize(
+    "heads, codec, dcp, rows, plans",
+    [
+        # TP4 (H4) GPU FP16 KV: the grouped plan for the rows as they are.
+        (4, "auto", False, 8192, [(8192, 4)]),
+        # TP2 (H8): a prefill folds to twice the rows of H4.
+        (8, "auto", False, 8192, [(16384, 4)]),
+        # Scalar E4M3: the page4 readers take H6 only.
+        (8, "fp8_e4m3", False, 8192, []),
+        # DCP: the plan of an H6 slice of the gathered H12, from 256 rows.
+        (12, "auto", True, 8192, [(8192, 6)]),
+        (12, "auto", True, 128, []),
+    ],
+)
+def test_fp16_prefill_reserve_plans_the_grouped_reader(
+    monkeypatch, heads, codec, dcp, rows, plans
+):
+    import sys
+
+    from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
+    from vllm.models.qwen4_exp.nvidia.ops import qsa_int8
+
+    flash = SimpleNamespace(flash_attn_v100_cuda=object())
+    monkeypatch.setitem(sys.modules, "flash_attn_v100", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "flash_attn_v100.flash_attn_interface", flash)
+    monkeypatch.setattr(qsa_ops, "_SM70_QSA_XQA_PAGE4", True)
+    monkeypatch.setattr(qsa_ops, "_SM70_QSA_GROUPED_PAGE4", True)
+    monkeypatch.setattr(
+        qsa_ops.current_platform, "is_device_capability", lambda c: c == 70
+    )
+    monkeypatch.setattr(qsa_ops, "_qsa_grouped_page4_supported", lambda f, kv: True)
+    seen: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        qsa_ops,
+        "_reserve_grouped_page4_plan",
+        lambda rows, h, device: seen.append((rows, h)),
+    )
+    # FP16 takes no INT8 scratch.
+    monkeypatch.setattr(qsa_int8, "_reserve_native_grouped", None)
+    qsa_ops.reserve_qsa_prefill_workspaces(
+        rows, heads, codec, torch.float32, torch.device("cpu"), dcp=dcp
+    )
+    assert seen == plans
+
+
+def test_reserved_grouped_buffers_are_the_readers_own(monkeypatch):
+    # The reserve creates the reader's per-stream buffers under the reader's
+    # own keys: a later read of up to as many rows on that stream allocates
+    # nothing; another stream gets its own.
+    from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
+    from vllm.models.qwen4_exp.nvidia.ops import qsa_int8
+
+    stream = SimpleNamespace(cuda_stream=1)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: stream)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(qsa_ops, "_SM70_QSA_GROUPED_PAGE4_SCRATCH", {})
+    monkeypatch.setattr(qsa_ops, "_SM70_QSA_GROUPED_PAGE4_WORKSPACES", {})
+    device = torch.device("cpu")
+
+    def ptrs(rows):
+        q = torch.empty(rows, 4, 256, dtype=torch.float16)
+        bufs = qsa_int8._grouped_buffers(q, rows, torch.float16)
+        return [b.data_ptr() for b in bufs]
+
+    qsa_int8._reserve_native_grouped(1024, 4, torch.float16, device)
+    reserved = ptrs(1024)
+    assert ptrs(1000) == reserved
+    stream = SimpleNamespace(cuda_stream=2)
+    assert ptrs(1024)[0] != reserved[0]
+    # The FP16 readers' plan: the same getter, without the scratch.
+    qsa_ops._reserve_grouped_page4_plan(2048, 4, device)
+    plan = qsa_ops._qsa_grouped_page4_workspace(torch.empty(2048, 4, 256))
+    assert plan[0].data_ptr() == ptrs(2048)[2]
+
+
+def test_lane_reserves_the_draft_models_buffers_too(monkeypatch):
+    # The draft's KV-only prefill only runs after the KV cache exists; its
+    # scratch (an MTP layer's own top-k buffer) is created before it.
+    from vllm.v1.lane import prefill
+
+    reserved: list[tuple[str, int]] = []
+    monkeypatch.setattr(
+        prefill, "lane_reserve", lambda model: lambda m, n: reserved.append((m, n))
+    )
+    runner = object.__new__(PrefillLaneRunner)
+    runner.model = "target"
+    runner.speculator = SimpleNamespace(model="draft")
+    runner.reserve_buffers(8192)
+    assert reserved == [("target", 8192), ("draft", 8192)]
+    reserved.clear()
+    runner.speculator = None
+    runner.reserve_buffers(8192)
+    assert reserved == [("target", 8192)]
+
+
+@pytest.mark.parametrize(
     "free_mib, headroom_mib, ready",
     [
         # 800 MiB profiled peak + 512 MiB reserve = 1312 MiB needed.
@@ -566,14 +967,16 @@ def test_lane_precheck_counts_peak_and_main_headroom(
     monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda d: 0)
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
     monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
+    monkeypatch.setattr(prefill, "_max_rank", lambda value: value)
     lane = object.__new__(PrefillLane)
     lane.tiers = []
+    lane.tiers_ran_before_kv = False
     lane._comm_timer = None
     lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
     lane.post_kv_reserve = 512
-    lane.estimated_need_mib = 512
     lane.activation_peak = 800 * MiB
     lane.main_headroom = headroom_mib * MiB
+    lane.prebuilt_bytes = 0
     lane.hang_timeout_s = 0
     lane.comm_timing = False
     lane._post_kv_placeholder = torch.empty(1)
@@ -1110,6 +1513,7 @@ def test_lane_shutdown_restores_the_switch_interval(monkeypatch):
     intervals: list[float] = []
     monkeypatch.setattr(sys, "setswitchinterval", intervals.append)
     lane = object.__new__(PrefillLane)
+    lane.tiers = []
     lane.runtime = SimpleNamespace(shutdown=lambda stop_jobs: None)
     lane._watchdog_stop = threading.Event()
     lane._switch_interval_before = 0.005
@@ -1129,6 +1533,7 @@ def test_lane_shutdown_releases_its_sp_view(monkeypatch):
     monkeypatch.setattr(parallel_state, "abort_tp_lane_collectives", lambda: None)
     order: list[str] = []
     lane = object.__new__(PrefillLane)
+    lane.tiers = []
     lane.runtime = SimpleNamespace(shutdown=lambda stop_jobs: order.append("join"))
     lane._watchdog_stop = threading.Event()
     lane._switch_interval_before = None
@@ -1137,6 +1542,32 @@ def test_lane_shutdown_releases_its_sp_view(monkeypatch):
     lane.scope = SimpleNamespace(state=SimpleNamespace(clear=lambda: None))
     lane.shutdown()
     assert order == ["join", "release"]
+
+
+def test_lane_shutdown_drops_its_streams_page4_buffers(monkeypatch):
+    # A lane that turns itself off (or stops) leaves the main path's entries.
+    import threading
+
+    from vllm.distributed import parallel_state
+    from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
+
+    monkeypatch.setattr(parallel_state, "abort_tp_lane_collectives", lambda: None)
+    scratch = {("cpu", 1, torch.float16, 4): 0, ("cpu", 9, torch.float16, 4): 0}
+    plans = {(0, 1, 4): 0, (0, 2, 4): 0, (0, 9, 4): 0}
+    monkeypatch.setattr(qsa_ops, "_SM70_QSA_GROUPED_PAGE4_SCRATCH", scratch)
+    monkeypatch.setattr(qsa_ops, "_SM70_QSA_GROUPED_PAGE4_WORKSPACES", plans)
+    lane = object.__new__(PrefillLane)
+    lane.tiers = [
+        SimpleNamespace(stream=SimpleNamespace(cuda_stream=s)) for s in (1, 2)
+    ]
+    lane.runtime = SimpleNamespace(shutdown=lambda stop_jobs: None)
+    lane._watchdog_stop = threading.Event()
+    lane._switch_interval_before = None
+    lane.runner = SimpleNamespace(host_history=None, _hc_sp_enabled=False)
+    lane.scope = SimpleNamespace(state=SimpleNamespace(clear=lambda: None))
+    lane.shutdown()
+    assert list(scratch) == [("cpu", 9, torch.float16, 4)]
+    assert list(plans) == [(0, 9, 4)]
 
 
 def test_lane_off_on_every_rank_when_one_rank_fails(monkeypatch):
@@ -1154,6 +1585,7 @@ def test_lane_off_when_host_kv_has_no_lane_view(monkeypatch):
     # The geometry fell back to the static hot pool: no rank warms up.
     lane = object.__new__(PrefillLane)
     lane.tiers = []
+    lane.tiers_ran_before_kv = False
     lane._comm_timer = None
     lane.main = SimpleNamespace(
         device=torch.device("cpu"), host_history=SimpleNamespace(lane_view=None)

@@ -2912,6 +2912,25 @@ def qsa_gpu_history(
     logger.info_once("Using SM70 native H%d QSA GPU history (%s).", q.shape[1], k.dtype)
 
 
+def _qsa_xqa_page4_heads(heads: int, fp16_cache: bool) -> bool:
+    """The query heads the page4 readers take."""
+    return heads == 6 or (heads in (4, 8) and fp16_cache)
+
+
+def _qsa_xqa_page4_rows(
+    heads: int, rows: int, uint8_cache: bool, prefill: bool
+) -> bool:
+    """Whether a batch of ``rows`` query rows takes the page4 readers."""
+    return (heads != 8 or prefill) and (
+        # H4 at any row count: whole groups of eight rows take the grouped
+        # reader and the remaining rows the XQA reader. H8 prefill folds
+        # to H4 and uses the same policy.
+        heads in (4, 8)
+        or rows >= _SM70_QSA_XQA_PAGE4_MIN_ROWS
+        or (uint8_cache and rows > 16)
+    )
+
+
 def _qsa_xqa_page4_shape_supported(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -2947,10 +2966,8 @@ def _qsa_xqa_page4_shape_supported(
         == query_positions.device
         == sequence_lengths.device
         and q.ndim == 3
-        and (
-            q.shape[1:] == (6, 256)
-            or (q.shape[1:] in ((4, 256), (8, 256)) and k_cache.dtype == torch.float16)
-        )
+        and q.shape[2] == 256
+        and _qsa_xqa_page4_heads(q.shape[1], k_cache.dtype == torch.float16)
         and q.stride(2) == 1
         and k_cache.ndim == 4
         and v_cache.shape == k_cache.shape
@@ -3017,14 +3034,11 @@ def _use_sm70_qsa_xqa_page4(
     return (
         _SM70_QSA_XQA_PAGE4
         and current_platform.is_device_capability(70)
-        and (q.shape[1] != 8 or _qsa_is_page4_prefill())
-        and (
-            # H4 at any row count: whole groups of eight rows take the grouped
-            # reader and the remaining rows the XQA reader. H8 prefill folds
-            # to H4 and uses the same policy.
-            q.shape[1] in (4, 8)
-            or q.shape[0] >= _SM70_QSA_XQA_PAGE4_MIN_ROWS
-            or (k_cache.dtype == torch.uint8 and q.shape[0] > 16)
+        and _qsa_xqa_page4_rows(
+            q.shape[1],
+            q.shape[0],
+            k_cache.dtype == torch.uint8,
+            q.shape[1] != 8 or _qsa_is_page4_prefill(),
         )
         and _qsa_xqa_page4_shape_supported(
             q,
@@ -3296,6 +3310,19 @@ def _qsa_grouped_page4_scratch(
     return query[:rows], output[:rows]
 
 
+def release_qsa_stream_workspaces(streams: set[int]) -> None:
+    """Drop the page4 readers' buffers of the CUDA streams ``streams`` (a
+    prefill lane's, once it shuts down)."""
+    caches: tuple[dict[Any, Any], ...] = (
+        _SM70_QSA_XQA_PAGE4_WORKSPACES,
+        _SM70_QSA_GROUPED_PAGE4_SCRATCH,
+        _SM70_QSA_GROUPED_PAGE4_WORKSPACES,
+    )
+    for cache in caches:
+        for key in [key for key in cache if key[1] in streams]:
+            del cache[key]
+
+
 def _qsa_xqa_page4_physical_kv(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -3510,6 +3537,113 @@ def _qsa_grouped_lpt_restore(
     return restored_out, restored_lse
 
 
+# Caches whose readers live in qsa_int8.
+_QSA_INT8_CODECS = (INT8, FP8_E4M3_PER_TOKEN_HEAD)
+
+
+def reserve_qsa_prefill_workspaces(
+    rows: int,
+    heads: int,
+    kv_cache_dtype: str,
+    out_dtype: torch.dtype,
+    device: torch.device,
+    *,
+    dcp: bool,
+    local_width: int | None = None,
+    width: int = 2051,
+) -> None:
+    """Create the current stream's workspaces the native readers take for a
+    batch of up to ``rows`` query rows of ``heads`` heads: those of
+    ``qsa_sparse_paged_attention`` or, with ``dcp``, of
+    ``qsa_dcp_sparse_paged_attention_sm70_grouped_page4`` (the gathered
+    heads; ``local_width`` and ``width`` as it is given them)."""
+    codec = resolve_kv_codec(kv_cache_dtype)
+    if codec not in _QSA_INT8_CODECS:
+        _reserve_fp16_grouped_page4(
+            rows, heads, kv_cache_dtype, device, dcp, local_width, width
+        )
+        return
+    from .qsa_int8 import reserve_dcp_grouped, reserve_sparse_attention
+
+    if dcp:
+        reserve_dcp_grouped(rows, heads, out_dtype, device)
+    else:
+        reserve_sparse_attention(rows, heads, out_dtype, device, codec=codec)
+
+
+def _qsa_dcp_grouped_page4_heads(
+    q_heads: int, fp16_cache: bool, local_width: int | None, width: int
+) -> int:
+    """The head slice the DCP grouped route plans for (it takes the gathered
+    heads when they are a multiple of it)."""
+    # The planner reads whole four-column groups only, so the four-head route
+    # needs every selected column inside them (interleave 4 keeps all 2051).
+    if (
+        q_heads % 6
+        and fp16_cache
+        and local_width is not None
+        and local_width <= width // 4 * 4
+    ):
+        return 4
+    return 6
+
+
+def _reserve_grouped_page4_plan(rows: int, heads: int, device: torch.device) -> None:
+    """Create the current stream's grouped page4 plan workspace for up to
+    ``rows`` query rows of ``heads`` heads (it depends on the shape only)."""
+    rows = rows // _SM70_QSA_GROUPED_PAGE4_QUERIES * _SM70_QSA_GROUPED_PAGE4_QUERIES
+    if rows:
+        q = torch.empty((), dtype=torch.float16, device=device)
+        _qsa_grouped_page4_workspace(q.expand(rows, heads, 256))
+
+
+def _reserve_fp16_grouped_page4(
+    rows: int,
+    heads: int,
+    kv_cache_dtype: str,
+    device: torch.device,
+    dcp: bool,
+    local_width: int | None,
+    width: int,
+) -> None:
+    """The grouped page4 plan of the FP16 and scalar E4M3 caches' readers
+    (no scratch: the query goes in as is): of
+    ``qsa_dcp_sparse_paged_attention_sm70_grouped_page4`` with ``dcp``, else
+    of ``qsa_sparse_paged_attention`` for a prefill batch."""
+    if not (
+        _SM70_QSA_XQA_PAGE4
+        and _SM70_QSA_GROUPED_PAGE4
+        and current_platform.is_device_capability(70)
+    ):
+        return
+    fp16 = resolve_kv_codec(kv_cache_dtype) is FP16
+    e4m3 = kv_cache_dtype in ("fp8", "fp8_e4m3")
+    if not (fp16 or e4m3):
+        return
+    if dcp:
+        sliced = _qsa_dcp_grouped_page4_heads(heads, fp16, local_width, width)
+        if heads % sliced or rows < _SM70_QSA_DCP_GROUPED_PAGE4_MIN_ROWS:
+            return
+        heads = sliced
+    else:
+        if not (
+            _qsa_xqa_page4_heads(heads, fp16)
+            and _qsa_xqa_page4_rows(heads, rows, e4m3, True)
+        ):
+            return
+        if heads == 8:
+            # _qsa_page4_h8_pseudo_rows: twice the rows of H4.
+            rows, heads = 2 * rows, 4
+    try:
+        from flash_attn_v100.flash_attn_interface import flash_attn_v100_cuda
+    except ImportError:
+        return
+    if _qsa_grouped_page4_supported(
+        flash_attn_v100_cuda, "fp8_e4m3" if e4m3 else "auto"
+    ):
+        _reserve_grouped_page4_plan(rows, heads, device)
+
+
 def qsa_dcp_sparse_paged_attention_sm70_grouped_page4(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -3542,7 +3676,7 @@ def qsa_dcp_sparse_paged_attention_sm70_grouped_page4(
     remaining rows through ``qsa_sparse_paged_attention``.
     """
     codec = resolve_kv_codec(kv_cache_dtype)
-    if codec in (INT8, FP8_E4M3_PER_TOKEN_HEAD):
+    if codec in _QSA_INT8_CODECS:
         from .qsa_int8 import dcp_grouped
 
         return dcp_grouped(
@@ -3562,17 +3696,12 @@ def qsa_dcp_sparse_paged_attention_sm70_grouped_page4(
 
     if q.ndim != 3:
         return 0
-    heads = 6
-    # The planner reads whole four-column groups only, so the four-head route
-    # needs every selected column inside them (interleave 4 keeps all 2051).
-    if (
-        q.shape[1] % heads
-        and codec is FP16
-        and k_cache.dtype == torch.float16
-        and local_width is not None
-        and local_width <= local_indices.shape[1] // 4 * 4
-    ):
-        heads = 4
+    heads = _qsa_dcp_grouped_page4_heads(
+        q.shape[1],
+        codec is FP16 and k_cache.dtype == torch.float16,
+        local_width,
+        local_indices.shape[1],
+    )
     group = _SM70_QSA_GROUPED_PAGE4_QUERIES
     rows = q.shape[0] // group * group
     if not (
@@ -3964,7 +4093,7 @@ def qsa_sparse_paged_attention(
     """
 
     codec = resolve_kv_codec(kv_cache_dtype)
-    if codec in (INT8, FP8_E4M3_PER_TOKEN_HEAD):
+    if codec in _QSA_INT8_CODECS:
         from .qsa_int8 import sparse_attention
 
         return sparse_attention(

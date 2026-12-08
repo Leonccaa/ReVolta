@@ -549,6 +549,21 @@ def native_decode(
     return out
 
 
+def _grouped_buffers(q, padded, out_dtype):
+    """native_grouped's per-stream scratch and plan workspace for ``q``."""
+    from .qsa import _qsa_grouped_page4_scratch, _qsa_grouped_page4_workspace
+
+    slice_query, slice_out = _qsa_grouped_page4_scratch(q, padded, out_dtype)
+    return slice_query, slice_out, *_qsa_grouped_page4_workspace(slice_query)
+
+
+def _reserve_native_grouped(rows, heads, out_dtype, device):
+    """Create the current stream's native_grouped buffers for ``rows`` query
+    rows of ``heads`` heads (a stride-0 query: nothing is read)."""
+    q = torch.empty((), dtype=torch.float16, device=device).expand(rows, heads, 256)
+    _grouped_buffers(q, triton.cdiv(rows, 8) * 8, out_dtype)
+
+
 def native_grouped(
     q,
     k,
@@ -567,12 +582,12 @@ def native_grouped(
 ):
     from flash_attn_v100.flash_attn_interface import flash_attn_v100_cuda as native
 
-    from .qsa import _qsa_grouped_page4_scratch, _qsa_grouped_page4_workspace
-
     mapping = validate_planes(q, k, v, sk, sv, codec)
     rows = q.shape[0]
     padded = triton.cdiv(rows, 8) * 8
-    slice_query, slice_out = _qsa_grouped_page4_scratch(q, padded, out.dtype)
+    slice_query, slice_out, pages, masks, lengths, slice_lse = _grouped_buffers(
+        q, padded, out.dtype
+    )
     if padded != rows:
         slice_query[rows:].zero_()
         ip = indices.new_empty((padded, indices.shape[1]))
@@ -586,7 +601,6 @@ def native_grouped(
         pp[:rows].copy_(positions)
     else:
         ip, rp, pp = indices, requests, positions
-    pages, masks, lengths, slice_lse = _qsa_grouped_page4_workspace(slice_query)
     native.grouped_sparse_page4_plan_fwd(
         ip,
         table,
@@ -630,6 +644,41 @@ def native_grouped(
     return out
 
 
+def _fold_h8(heads, rows, codec, prefill):
+    """Whether sparse_attention reads H8 as twice the rows of H4."""
+    from .qsa import _SM70_QSA_GROUPED_PAGE4_QUERIES
+
+    return (
+        heads == 8
+        and codec is INT8
+        and 2 * rows >= _SM70_QSA_GROUPED_PAGE4_QUERIES
+        and prefill
+    )
+
+
+def _grouped_heads(heads, codec, fold_h8):
+    return heads % 6 == 0 or (heads == 4 and codec is INT8) or fold_h8
+
+
+def _grouped_route(heads):
+    """Whether a batch too large to decode takes native_grouped."""
+    from .qsa import _SM70_QSA_GROUPED_PAGE4
+
+    return heads not in (4, 8) or _SM70_QSA_GROUPED_PAGE4
+
+
+def reserve_sparse_attention(rows, heads, out_dtype, device, *, codec=INT8):
+    """Create the current stream's buffers sparse_attention's native route
+    reads for a prefill batch of up to ``rows`` query rows. Without the
+    prefill flag (a prefill lane's warm-ups) it reads a subset: the same,
+    except nothing for H8."""
+    fold = _fold_h8(heads, rows, codec, True)
+    if _grouped_heads(heads, codec, fold) and _grouped_route(heads):
+        _reserve_native_grouped(
+            2 * rows if fold else rows, 4 if fold else heads, out_dtype, device
+        )
+
+
 def sparse_attention(
     q,
     k,
@@ -649,8 +698,6 @@ def sparse_attention(
     compacted_indices=False,
 ):
     from .qsa import (
-        _SM70_QSA_GROUPED_PAGE4,
-        _SM70_QSA_GROUPED_PAGE4_QUERIES,
         _SM70_QSA_XQA_PAGE4,
         _qsa_is_page4_prefill,
         _qsa_output_gate,
@@ -662,15 +709,10 @@ def sparse_attention(
     if q.shape[0] == 0:
         return out
     heads = q.shape[1]
-    fold_h8 = (
-        heads == 8
-        and codec is INT8
-        and 2 * q.shape[0] >= _SM70_QSA_GROUPED_PAGE4_QUERIES
-        and _qsa_is_page4_prefill()
-    )
+    fold_h8 = _fold_h8(heads, q.shape[0], codec, _qsa_is_page4_prefill())
     native_shape = (
         q.dtype == torch.float16
-        and (heads % 6 == 0 or (heads == 4 and codec is INT8) or fold_h8)
+        and _grouped_heads(heads, codec, fold_h8)
         and q.shape[2] == 256
         and indices.shape[1] == 2051
         and k.shape[2:] == (1, 256)
@@ -685,10 +727,8 @@ def sparse_attention(
         if use_decode:
             use_native = heads == 6 or _SM70_QSA_XQA_PAGE4
         else:
-            use_native = (
-                heads not in (4, 8) or _SM70_QSA_GROUPED_PAGE4
-            ) and not get_forward_context().additional_kwargs.get(
-                "qsa_reuses_mtp_selection"
+            use_native = _grouped_route(heads) and not (
+                get_forward_context().additional_kwargs.get("qsa_reuses_mtp_selection")
             )
         if use_native:
             read = native_decode if use_decode else native_grouped
@@ -739,6 +779,25 @@ def native_rows(q, k, v, sk, sv, indices, table, requests, out, lse):
     op(q, k, v, sk, sv, indices, table, requests, out, lse)
 
 
+def reserve_dcp_grouped(rows, heads, out_dtype, device):
+    """Create the current stream's buffers dcp_grouped reads for a batch of
+    up to ``rows`` query rows. Without the prefill flag (a prefill lane's
+    warm-ups) H6/H12 take native_grouped, whatever the codec."""
+    grouped = _dcp_grouped_rows(rows, heads)
+    if grouped:
+        _reserve_native_grouped(grouped, heads, out_dtype, device)
+
+
+def _dcp_grouped_rows(rows, heads):
+    """The rows dcp_grouped reads through native_grouped when it does not
+    take the rows reader (0: none)."""
+    from .qsa import _SM70_QSA_DCP_GROUPED_PAGE4_MIN_ROWS
+
+    if rows < _SM70_QSA_DCP_GROUPED_PAGE4_MIN_ROWS or heads not in (6, 12):
+        return 0
+    return rows // 8 * 8
+
+
 def dcp_grouped(
     q, k, v, indices, table, requests, out, lse, sk, sv, *, codec=INT8, local_width=None
 ):
@@ -774,9 +833,9 @@ def dcp_grouped(
             lse,
         )
         return rows
-    if heads == 8:
+    rows = _dcp_grouped_rows(rows, heads)
+    if not rows:
         return 0
-    rows = rows // 8 * 8
     capacity = table.shape[1] * k.shape[1]
     positions = torch.full((rows,), capacity - 1, device=q.device, dtype=torch.int64)
     lengths = torch.full(

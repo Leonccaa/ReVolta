@@ -2670,12 +2670,14 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and envs.VLLM_SM70_GDN_NATIVE_PREFILL
             and flashnext_prefill_ops.has_sm70_flashnext_prefill_ops()
         )
-        if (
+        # Whether the native prefill may run.
+        self._sm70_native_prefill = (
             is_sm70
             and vllm_config.use_v2_model_runner
             and envs.VLLM_SM70_GDN_NATIVE_PREFILL
             and flashnext_prefill_ops.has_sm70_flashnext_prefill_ops()
-        ):
+        )
+        if self._sm70_native_prefill:
             # Reserve before memory profiling and graph capture. Each layer
             # requests the same capacity from the worker's shared workspace.
             _sm70_native_gdn_prefill_workspace(
@@ -4203,6 +4205,21 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         if kernel_out is not out:
             out.copy_(kernel_out)
         return out.unsqueeze(0)
+
+    def reserve_lane_native_prefill_workspace(self, tokens: int) -> None:
+        """A prefill lane's: only when its prefill takes the native kernel
+        (flashqla_sm70_chunk_gated_delta_rule), at this layer's V heads. The
+        kernel takes FP32 recurrent states only."""
+        heads = (self.num_k_heads // self.tp_size, self.num_v_heads // self.tp_size)
+        if (
+            self._sm70_native_prefill
+            and self.get_state_dtype()[1] == torch.float32
+            and self.gdn_prefill_backend == "flashqla_sm70"
+            and _sm70_flashqla_original_prefill_enabled()
+            and heads in _SM70_NATIVE_GDN_HEADS
+            and self.head_k_dim == self.head_v_dim == 128
+        ):
+            _sm70_native_gdn_prefill_workspace(tokens, heads[1])
 
     def forward(
         self,

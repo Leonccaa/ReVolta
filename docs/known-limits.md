@@ -29,7 +29,7 @@ The supported model is Qwen3.8 Flash-Next. Checkpoints and their test status are
 | `revolta_fs` disk tier below the CPU KV pool | Supported; the production form in the acceptance table below runs it. The on-disk format can change between releases, and pages are reused only by the same configuration; see [Disk tier](kv-offload.md#disk-tier-revolta_fs) |
 | Host KV (Active Host KV) with MTP | Supported, off by default; tested with AWQ + MTP5 on PCIe and NVFP4 + MTP5 on NVLink |
 | Host KV with DFlash2 | Supported combination; not tested separately in the 0.2.0 release acceptance |
-| Host KV with DCP1 (experimental) | TP4 with decode context parallel 1; replica dedup is on by default. Tested on Qwen3.8 Flash-Next (PCIe) and Qwen4-35B-A3B (PCIe and NVLink), not part of a release acceptance; see [DCP1 replica dedup](host-kv.md#dcp1-replica-dedup) |
+| Host KV with DCP1 | TP4 with decode context parallel 1; replica dedup is on by default. Supported for Qwen4-35B-A3B ([its Host KV section](qwen4-35b-a3b.md#host-kv)); tested on Qwen3.8 Flash-Next (PCIe), not part of a release acceptance for that model; see [DCP1 replica dedup](host-kv.md#dcp1-replica-dedup) |
 
 The modes are described in [KV offload](kv-offload.md).
 
@@ -56,7 +56,7 @@ The PCIe FP4-Local + MTP5 smoke test also passed; it did not run the full accept
 
 Hy4-flash is supported from 0.2.1rc2 on four V100 GPUs (AWQ and NVFP4, text, image and video input); its status and limits are in [Hy4-flash](hy4-flash.md).
 
-Qwen4-35B-A3B is experimental (from 0.2.2rc1); the validated configuration, its speed and its limits are in [Qwen4-35B-A3B](qwen4-35b-a3b.md).
+Qwen4-35B-A3B is experimental (from 0.2.2rc1); the validated configuration, its speed and its limits are in [Qwen4-35B-A3B](qwen4-35b-a3b.md). Host KV is supported for it with TP4 at DCP1 or DCP2 and runs, not optimized, with TP2; the tested configurations are in [its Host KV section](qwen4-35b-a3b.md#host-kv).
 
 ## Known limits
 

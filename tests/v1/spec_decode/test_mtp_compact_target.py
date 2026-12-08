@@ -15,6 +15,7 @@ from vllm.triton_utils import tl, tldevice, triton
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu.sample import states as sampling_states
+from vllm.v1.worker.gpu.sample.penalties import PenaltiesState
 from vllm.v1.worker.gpu.sample.reasoning_eos import NUM_MASKED_EOS, ReasoningEOSState
 from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS, SamplingStates
@@ -202,6 +203,56 @@ def set_reasoning(runner, batch, device, positions, eos, *, end, tool, eos2=None
     reasoning.slots = NS(gpu=slots)
     runner.sampler.reasoning_eos = reasoning
     return reasoning
+
+
+def set_penalties(
+    runner,
+    batch,
+    device,
+    vocab,
+    reqs,
+    *,
+    presence=0.0,
+    frequency=0.0,
+    repetition=1.0,
+    seen=None,
+    prompt=None,
+):
+    """A real PenaltiesState with penalties on the given batch requests.
+
+    ``seen`` and ``prompt`` map a batch request to token IDs counted as output
+    (once each) and as prompt tokens.
+    """
+    slots = len(runner.sampler.sampling_states.temperature.np)
+
+    def state(value):
+        array = np.full(slots, value, dtype=np.float32)
+        return NS(np=array, gpu=None)
+
+    ps = object.__new__(PenaltiesState)
+    ps.vocab_size, ps.device = vocab, torch.device(device)
+    ps.repetition_penalty, ps.frequency_penalty = state(1.0), state(0.0)
+    ps.presence_penalty, ps.use_penalty = state(0.0), np.zeros(slots, dtype=bool)
+    ps.prompt_bin_mask = torch.zeros(
+        (slots, (vocab + 31) // 32), dtype=torch.int32, device=device
+    )
+    ps.output_bin_counts = torch.zeros((slots, vocab), dtype=torch.int32, device=device)
+    for i in reqs:
+        slot = int(batch.idx_mapping_np[i])
+        ps.use_penalty[slot] = True
+        ps.repetition_penalty.np[slot] = repetition
+        ps.frequency_penalty.np[slot] = frequency
+        ps.presence_penalty.np[slot] = presence
+        for token in (seen or {}).get(i, ()):
+            ps.output_bin_counts[slot, int(token)] += 1
+        for token in (prompt or {}).get(i, ()):
+            word, bit = divmod(int(token), 32)
+            value = int(ps.prompt_bin_mask[slot, word]) | (1 << bit)
+            ps.prompt_bin_mask[slot, word] = value - (1 << 32) * (value >= 1 << 31)
+    for s in (ps.repetition_penalty, ps.frequency_penalty, ps.presence_penalty):
+        s.gpu = torch.tensor(s.np, device=device)
+    runner.sampler.penalties_state = ps
+    return ps
 
 
 def test_config_off_and_no_compile_hash_change():
@@ -447,7 +498,7 @@ def test_batch_with_requests_in_prefill_uses_compact(device):
         "temperature",
         "top_k",
         "min_p",
-        "penalties",
+        "penalty_raises_scores",
         "logit_bias",
         "logprobs",
         "bad_words",
@@ -474,8 +525,8 @@ def test_unsupported_batch_does_not_project(monkeypatch, reason):
         getattr(states, reason).np[slot] = dict(temperature=0, top_k=40, min_p=0.1)[
             reason
         ]
-    elif reason == "penalties":
-        sampler.penalties_state.use_penalty[slot] = True
+    elif reason == "penalty_raises_scores":
+        set_penalties(runner, batch, "cpu", 248320, [1], repetition=0.9)
     elif reason == "logit_bias":
         sampler.logit_bias_state.use_logit_bias[slot] = True
     elif reason == "logprobs":
@@ -669,3 +720,93 @@ def test_temperature_and_top_p_requests_match_dense(device):
         )
     assert runner.model.get_mtp_target_topk_with_fallback.call_count == 3
     fallback.assert_not_called()
+
+
+@pytest.mark.parametrize("local", [0, 2])
+@torch.inference_mode()
+def test_window_penalties_match_dense_penalties(device, local):
+    vocab = 512
+    torch.manual_seed(7)
+    rows = 3
+    scores = torch.randn(rows, vocab, device=device) * 4
+    expanded = torch.zeros(rows, dtype=torch.int32, device=device)
+    local_pos = torch.tensor([0, 1, local], dtype=torch.int32, device=device)
+    input_ids = torch.tensor([5, 9, 11], dtype=torch.int32, device=device)
+    runner = NS(sampler=NS(sampling_states=NS(temperature=NS(np=np.zeros(4)))))
+    batch = NS(idx_mapping_np=np.array([0], dtype=np.int32))
+    top = scores[0].argsort(descending=True)
+    ps = set_penalties(
+        runner,
+        batch,
+        device,
+        vocab,
+        [0],
+        presence=1.5,
+        frequency=0.4,
+        repetition=1.2,
+        seen={0: top[[0, 3, 3, 7]].tolist()},
+        prompt={0: top[[1, 3, 40]].tolist() + [vocab - 1]},
+    )
+    dense = scores.clone()
+    ps.apply_penalties(dense, expanded, np.array([0]), input_ids, local_pos)
+    ids = scores.argsort(dim=1, descending=True)[:, :64].contiguous()
+    window = scores.gather(1, ids)
+    ps.apply_penalties_window(ids, window, expanded, input_ids, local_pos)
+    assert torch.equal(window.view(torch.int32), dense.gather(1, ids).view(torch.int32))
+
+
+@pytest.mark.parametrize(
+    ("presence", "frequency", "repetition"),
+    [(1.5, 0.0, 1.0), (0.5, 0.3, 1.1), (2.0, 0.0, 1.0)],
+)
+@torch.inference_mode()
+def test_penalized_requests_match_dense(device, presence, frequency, repetition):
+    vocab = 248320
+    runner, batch, hidden, target, fallback = make_batch(
+        4, device, vocab, k=3, max_k=3, temperatures=[0.7, 1.0, 0.7, 1.3]
+    )
+    rows = [0, 4, 8, 12]
+    seen = {i: target[rows[i]].topk(12).indices[::2].tolist() for i in (0, 2)}
+    set_penalties(
+        runner,
+        batch,
+        device,
+        vocab,
+        [0, 2],
+        presence=presence,
+        frequency=frequency,
+        repetition=repetition,
+        seen=seen,
+        prompt=seen,
+    )
+    dense, dense_counts, dense_rejected = GPUModelRunner.sample(
+        runner, hidden, batch, None
+    )
+    runner.vllm_config.kernel_config.sm70_sparse_target_sampling = True
+    actual, counts, rejected = GPUModelRunner.sample(runner, hidden, batch, None)
+    runner.model.compute_logits.assert_called_once()  # Compact: no dense run.
+    runner.model.get_mtp_target_topk_with_fallback.assert_called_once()
+    fallback.assert_not_called()
+    assert torch.equal(counts, dense_counts)
+    assert torch.equal(rejected, dense_rejected)
+    valid = torch.arange(4, device=device) < counts[:, None]
+    assert torch.equal(actual.sampled_token_ids[valid], dense.sampled_token_ids[valid])
+
+
+@torch.inference_mode()
+def test_penalty_beyond_the_window_samples_densely(caplog_vllm, device):
+    caplog_vllm.set_level("DEBUG", logger=compact.__name__)
+    vocab = 248320
+    runner, batch, hidden, target, _ = make_batch(2, device, vocab, k=3, max_k=3)
+    # A large presence penalty on the top 50 tokens moves the penalized top-k
+    # below scores outside the 64-entry window.
+    seen = {0: target[0].topk(50).indices.tolist()}
+    set_penalties(runner, batch, device, vocab, [0], presence=1000.0, seen=seen)
+    dense, dense_counts, _ = GPUModelRunner.sample(runner, hidden, batch, None)
+    runner.vllm_config.kernel_config.sm70_sparse_target_sampling = True
+    actual, counts, _ = GPUModelRunner.sample(runner, hidden, batch, None)
+    assert "route=dense reason=penalty_outside_window" in caplog_vllm.text
+    assert runner.model.compute_logits.call_count == 2
+    assert torch.equal(counts, dense_counts)
+    valid = torch.arange(4, device=device) < counts[:, None]
+    assert torch.equal(actual.sampled_token_ids[valid], dense.sampled_token_ids[valid])

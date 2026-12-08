@@ -78,6 +78,61 @@ class PenaltiesState:
         self.frequency_penalty.copy_to_uva()
         self.presence_penalty.copy_to_uva()
 
+    def lowers_scores_only(self, idx_mapping_np: np.ndarray) -> bool:
+        """Whether the batch's penalties can only lower scores.
+
+        Compact sampling relies on it for exactness: a token outside the
+        candidate window then scores at most the window's last raw score, so a
+        window whose top-k stays above that score holds the dense top-k. This
+        is a correctness condition, not a tuning limit.
+        """
+        reqs = idx_mapping_np[self.use_penalty[idx_mapping_np]]
+        return bool(
+            np.all(self.repetition_penalty.np[reqs] >= 1.0)
+            and np.all(self.frequency_penalty.np[reqs] >= 0.0)
+            and np.all(self.presence_penalty.np[reqs] >= 0.0)
+        )
+
+    def apply_penalties_window(
+        self,
+        ids: torch.Tensor,
+        logits: torch.Tensor,
+        expanded_idx_mapping: torch.Tensor,
+        input_ids: torch.Tensor,
+        expanded_local_pos: torch.Tensor,
+    ) -> None:
+        """Apply ``apply_penalties`` to a candidate window of token ``ids``."""
+        _launch_penalties_window(
+            ids,
+            logits,
+            expanded_idx_mapping,
+            input_ids,
+            expanded_local_pos,
+            self.repetition_penalty.gpu,
+            self.frequency_penalty.gpu,
+            self.presence_penalty.gpu,
+            self.prompt_bin_mask,
+            self.output_bin_counts,
+        )
+
+    def warmup_window(self, width: int) -> None:
+        """Compile the window kernel; warmup requests use no penalties."""
+        ids = torch.zeros((1, width), dtype=torch.int64, device=self.device)
+        logits = torch.zeros((1, width), dtype=torch.float32, device=self.device)
+        zero = torch.zeros(1, dtype=torch.int32, device=self.device)
+        _launch_penalties_window(
+            ids,
+            logits,
+            zero,
+            zero,
+            zero,
+            self.repetition_penalty.gpu,
+            self.frequency_penalty.gpu,
+            self.presence_penalty.gpu,
+            self.prompt_bin_mask,
+            self.output_bin_counts,
+        )
+
     def apply_penalties(
         self,
         logits: torch.Tensor,
@@ -295,6 +350,102 @@ def bincount(
         output_bin_counts.stride(0),
         BLOCK_SIZE=BLOCK_SIZE,
     )
+
+
+def _launch_penalties_window(
+    ids: torch.Tensor,
+    logits: torch.Tensor,
+    expanded_idx_mapping: torch.Tensor,
+    token_ids: torch.Tensor,
+    expanded_local_pos: torch.Tensor,
+    repetition_penalty: torch.Tensor,
+    frequency_penalty: torch.Tensor,
+    presence_penalty: torch.Tensor,
+    prompt_bin_mask: torch.Tensor,
+    output_bin_counts: torch.Tensor,
+) -> None:
+    width = ids.shape[1]
+    _penalties_window_kernel[(ids.shape[0],)](
+        ids,
+        ids.stride(0),
+        logits,
+        logits.stride(0),
+        expanded_idx_mapping,
+        token_ids,
+        expanded_local_pos,
+        repetition_penalty,
+        frequency_penalty,
+        presence_penalty,
+        prompt_bin_mask,
+        prompt_bin_mask.stride(0),
+        output_bin_counts,
+        output_bin_counts.stride(0),
+        WIDTH=width,
+        BLOCK=triton.next_power_of_2(width),
+        num_warps=1,
+    )
+
+
+@triton.jit
+def _penalties_window_kernel(
+    ids_ptr,
+    ids_stride,
+    logits_ptr,
+    logits_stride,
+    expanded_idx_mapping_ptr,
+    token_ids_ptr,
+    expanded_local_pos_ptr,
+    repetition_penalty_ptr,
+    frequency_penalty_ptr,
+    presence_penalty_ptr,
+    prompt_bin_mask_ptr,
+    prompt_bin_mask_stride,
+    output_bin_counts_ptr,
+    output_bin_counts_stride,
+    WIDTH: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    # The arithmetic of _penalties_kernel, on the window's token IDs.
+    row = tl.program_id(0)
+    req_state_idx = tl.load(expanded_idx_mapping_ptr + row)
+    rep_penalty = tl.load(repetition_penalty_ptr + req_state_idx)
+    freq_penalty = tl.load(frequency_penalty_ptr + req_state_idx)
+    pres_penalty = tl.load(presence_penalty_ptr + req_state_idx)
+    use_rep_penalty = rep_penalty != 1.0
+    use_penalty = use_rep_penalty or freq_penalty != 0.0 or pres_penalty != 0.0
+    if not use_penalty:
+        return
+
+    col = tl.arange(0, BLOCK)
+    valid = col < WIDTH
+    ids = tl.load(ids_ptr + row * ids_stride + col, mask=valid, other=0)
+    logits = tl.load(logits_ptr + row * logits_stride + col, mask=valid, other=0.0)
+    logits = logits.to(tl.float32)
+    output_bin_counts = tl.load(
+        output_bin_counts_ptr + req_state_idx * output_bin_counts_stride + ids,
+        mask=valid,
+        other=0,
+    )
+    # Drafts earlier in this verification row count as output.
+    pos = tl.load(expanded_local_pos_ptr + row)
+    start_idx = row - pos
+    for prev_pos in tl.range(pos):
+        prev_token = tl.load(token_ids_ptr + start_idx + prev_pos + 1)
+        output_bin_counts = output_bin_counts + (ids == prev_token).to(tl.int32)
+    output_bin_mask = output_bin_counts > 0
+
+    if use_rep_penalty:
+        packed_mask = tl.load(
+            prompt_bin_mask_ptr + req_state_idx * prompt_bin_mask_stride + ids // 32,
+            mask=valid,
+            other=0,
+        )
+        prompt_bin_mask = ((packed_mask >> (ids % 32)) & 1).to(tl.int1)
+        scale = tl.where(prompt_bin_mask | output_bin_mask, rep_penalty, 1.0)
+        logits *= tl.where(logits > 0, 1.0 / scale, scale)
+    logits -= freq_penalty * output_bin_counts
+    logits -= pres_penalty * output_bin_mask
+    tl.store(logits_ptr + row * logits_stride + col, logits, mask=valid)
 
 
 def use_penalty(sampling_params: SamplingParams) -> bool:

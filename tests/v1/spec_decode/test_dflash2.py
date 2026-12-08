@@ -1346,11 +1346,16 @@ def test_sparse_target_rejection_accepts_official_sampling_contract(num_reqs):
     assert _supports_sparse_sampling_contract(rejection_sampler, input_batch)
 
 
-def test_sparse_target_rejection_keeps_mixed_prefill_batch_dense(monkeypatch):
-    # The sampling contract admits a request in prefill (MTP compact sampling
-    # takes it as a one-row request); DFlash2 still samples such batches densely.
+@pytest.mark.parametrize("case", ["prefill", "penalty"])
+def test_sparse_target_rejection_keeps_prefill_and_penalties_dense(monkeypatch, case):
+    # The sampling contract admits requests in prefill and requests with
+    # penalties (MTP compact sampling handles both); DFlash2 samples such
+    # batches densely.
     rejection_sampler, input_batch = _sparse_sampling_contract_fixture(4)
-    input_batch.is_prefilling_np[2] = True
+    if case == "prefill":
+        input_batch.is_prefilling_np[2] = True
+    else:
+        rejection_sampler.sampler.penalties_state.use_penalty[2] = True
     assert _supports_sparse_sampling_contract(rejection_sampler, input_batch)
 
     input_batch.has_structured_output_reqs = False
@@ -1377,7 +1382,6 @@ def test_sparse_target_rejection_keeps_mixed_prefill_batch_dense(monkeypatch):
         ("top_k", 16),
         ("top_p", 0.0),
         ("min_p", 0.05),
-        ("penalty", True),
         ("logit_bias", True),
         ("bad_words", 1),
         ("logprobs", 1),
@@ -1393,8 +1397,6 @@ def test_sparse_target_rejection_falls_back_for_unsupported_sampling(
     sampler = rejection_sampler.sampler
     if field in {"temperature", "top_k", "top_p", "min_p"}:
         getattr(sampler.sampling_states, field).np[0] = value
-    elif field == "penalty":
-        sampler.penalties_state.use_penalty[0] = value
     elif field == "logit_bias":
         sampler.logit_bias_state.use_logit_bias[0] = value
     elif field == "bad_words":

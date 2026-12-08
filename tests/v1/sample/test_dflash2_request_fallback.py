@@ -87,6 +87,7 @@ def test_cached_fallback_gathers_only_reference_rows(
     sampler = SimpleNamespace(
         reasoning_eos=reasoning_eos,
         sampling_states=states,
+        penalties_state=SimpleNamespace(use_penalty=np.zeros(16, dtype=bool)),
         use_fp64_gumbel=False,
         apply_sampling_params=process,
     )
@@ -253,6 +254,7 @@ def test_partial_fallback_matches_dense_with_request_slot_permutation(
     sampler = SimpleNamespace(
         reasoning_eos=None,
         sampling_states=states,
+        penalties_state=SimpleNamespace(use_penalty=np.zeros(16, dtype=bool)),
         use_fp64_gumbel=use_fp64,
         apply_sampling_params=process,
     )

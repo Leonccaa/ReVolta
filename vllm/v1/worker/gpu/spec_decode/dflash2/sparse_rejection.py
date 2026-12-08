@@ -331,8 +331,6 @@ def _supports_sparse_sampling_contract(
     if np.any(states.min_p.np[idx] != 0.0):
         return False
 
-    if np.any(sampler.penalties_state.use_penalty[idx]):
-        return False
     if np.any(sampler.logit_bias_state.use_logit_bias[idx]):
         return False
     if np.any(sampler.bad_words_state.num_bad_words.np[idx] != 0):
@@ -461,6 +459,12 @@ def try_dflash2_sparse_target_rejection(
     # The DFlash2 draft logits cover decoding requests only.
     if np.any(input_batch.is_prefilling_np):
         return dense("prefill")
+    if np.any(
+        rejection_sampler.sampler.penalties_state.use_penalty[
+            input_batch.idx_mapping_np
+        ]
+    ):
+        return dense("penalties")
     if not _supports_sparse_sampling_contract(rejection_sampler, input_batch):
         return dense("sampling_transform_or_nonstandard_rejection")
 

@@ -412,14 +412,18 @@ def warmup_kernels(
         compact_sampling_params = SamplingParams(
             temperature=0.9, top_p=0.95, top_k=_TARGET_TOP_K, min_p=0.0
         )
-        # Warmup requests do not reason, so the route's reasoning EOS window
-        # mask would otherwise compile on the first reasoning batch.
-        reasoning_eos = getattr(
-            getattr(model_runner, "sampler", None), "reasoning_eos", None
-        )
+        # Warmup requests neither reason nor use penalties, so the route's
+        # window mask and window penalties would otherwise compile on the
+        # first such batch.
+        sampler = getattr(model_runner, "sampler", None)
+        reasoning_eos = getattr(sampler, "reasoning_eos", None)
+        penalties = getattr(sampler, "penalties_state", None)
         rejection = getattr(model_runner, "rejection_sampler", None)
-        if reasoning_eos is not None and rejection is not None:
-            reasoning_eos.warmup_window(rejection.compact_window)
+        if rejection is not None:
+            if reasoning_eos is not None:
+                reasoning_eos.warmup_window(rejection.compact_window)
+            if penalties is not None:
+                penalties.warmup_window(rejection.compact_window)
 
     # Disable KV connector for all warmup runs. Kernel-advertised profiles run
     # with one request so adding an operator does not silently multiply startup

@@ -241,7 +241,11 @@ def test_cutoff_fallback_records_completed_projection_on_every_rank(
         model,
         Speculator(),
         SimpleNamespace(
-            sampler=SimpleNamespace(sampling_states=states, reasoning_eos=None),
+            sampler=SimpleNamespace(
+                sampling_states=states,
+                reasoning_eos=None,
+                penalties_state=SimpleNamespace(use_penalty=np.zeros(1, dtype=bool)),
+            ),
             compact_window=64,
         ),
         SimpleNamespace(device=SimpleNamespace(type="cuda")),

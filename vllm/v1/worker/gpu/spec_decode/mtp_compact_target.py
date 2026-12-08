@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 
 from vllm.logger import init_logger
@@ -33,6 +34,16 @@ def _is_sm70(device: torch.device) -> bool:
     return device.type == "cuda" and current_platform.is_device_capability(
         70, device.index
     )
+
+
+def _sort_by_score_then_id(
+    ids: torch.Tensor, logits: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Reorder penalized windows by score descending, then ID ascending."""
+    order = torch.sort(ids, dim=1, stable=True).indices
+    ids, logits = ids.gather(1, order), logits.gather(1, order)
+    order = torch.sort(logits, dim=1, descending=True, stable=True).indices
+    return ids.gather(1, order), logits.gather(1, order)
 
 
 def compact_window_needed(reasoning: bool) -> int:
@@ -91,6 +102,11 @@ def try_mtp_compact_target_rejection(
     if not _supports_sparse_sampling_contract(rejection_sampler, input_batch):
         return dense("sampling_transform_or_nonstandard_rejection")
 
+    penalties = sampler.penalties_state
+    penalized = penalties.use_penalty[idx]
+    if penalized.any() and not penalties.lowers_scores_only(idx):
+        return dense("penalty_raises_scores")
+
     reasoning_eos = sampler.reasoning_eos
     if reasoning_eos is not None and not reasoning_eos.active_requests(idx):
         reasoning_eos = None
@@ -104,6 +120,10 @@ def try_mtp_compact_target_rejection(
     ids, logits, _ = probe(sample_hidden_states, window)
     indices = input_batch.logits_indices
     draft_sampled = input_batch.input_ids[indices]
+    if penalized.any():
+        # Every token outside the window scores at most the last raw window
+        # score, and penalties that only lower scores keep it so.
+        outside_bound = logits[:, -1].clone()
     if reasoning_eos is not None:
         ids, logits = reasoning_eos.mask_window(
             ids,
@@ -118,7 +138,28 @@ def try_mtp_compact_target_rejection(
     # value. With an FP32 LM head two neighbors can round to the same value;
     # compact sampling then keeps their unscaled order at the top-k cutoff,
     # where dense sampling breaks the tie by ID.
+    if penalized.any():
+        penalties.apply_penalties_window(
+            ids,
+            logits,
+            input_batch.expanded_idx_mapping,
+            draft_sampled,
+            input_batch.expanded_local_pos,
+        )
     states.apply_temperature(logits, input_batch.expanded_idx_mapping, idx)
+    if penalized.any():
+        ids, logits = _sort_by_score_then_id(ids, logits)
+        # A penalized row is exact if its top-k stays above every token
+        # outside the window (bound scaled like the window). Otherwise sample
+        # the batch densely; on Qwen4 with presence penalties up to 2 no row
+        # missed this in measurement.
+        temperature = states.temperature.gpu[input_batch.expanded_idx_mapping]
+        rows = torch.from_numpy(
+            np.repeat(penalized, np.diff(input_batch.cu_num_logits_np))
+        ).to(logits.device, non_blocking=True)
+        inside = logits[:, _TARGET_TOP_K - 1] > outside_bound / temperature
+        if not bool(torch.all(inside | ~rows)):
+            return dense("penalty_outside_window")
     # The kernel verifies each request between its own row bounds, so any
     # batch size and any mix of draft counts up to the configured depth work.
     max_steps = rejection_sampler.num_speculative_steps

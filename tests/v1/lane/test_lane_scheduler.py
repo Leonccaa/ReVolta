@@ -259,6 +259,8 @@ def test_failed_job_stops_the_engine():
     assert """--prefill-lane-config '{"enabled": false}'""" in message
     assert message.endswith("1 issued, 0 finished, 1 failed, 0 aborted.")
     assert scheduler.lane.stats.failed == 1
+    # Failures still in flight while the engine stops are logged, not raised.
+    assert scheduler.lane.update(LaneReport(failed={job.job_id + 1})) == []
 
 
 def test_abort_frees_blocks_after_all_ranks_report():
@@ -402,13 +404,3 @@ def test_lane_block_ids_point_null_state_slots_at_the_running_block():
         [10, 11, 12, 13],
         [0, 0, 0, 42],
     )
-
-
-def test_later_failures_while_stopping_are_logged_not_raised():
-    """The engine stops on the first failed job; failures still in flight
-    (drained while it stops) do not raise again."""
-    from vllm.v1.lane.jobs import LaneReport
-
-    scheduler = _scheduler()
-    scheduler.lane._failed_jobs = {1}
-    assert scheduler.lane.update(LaneReport(failed=frozenset({2}))) == []

@@ -404,3 +404,119 @@ def test_lane_block_ids_point_null_state_slots_at_the_running_block():
         [10, 11, 12, 13],
         [0, 0, 0, 42],
     )
+
+
+def _image(req_id="L", num_tokens=LONG, offset=100):
+    from vllm.multimodal.inputs import PlaceholderRange
+
+    (request,) = create_requests(
+        1,
+        num_tokens=num_tokens,
+        max_tokens=100,
+        req_ids=[req_id],
+        mm_hashes_list=[[f"{req_id}-image"]],
+        mm_positions=[[PlaceholderRange(offset=offset, length=20)]],
+    )
+    return request
+
+
+@pytest.mark.parametrize("multimodal", [False, True])
+def test_multimodal_admission_follows_the_switch(multimodal):
+    scheduler = _scheduler(lane_kwargs={"multimodal": multimodal})
+    request = _image()
+    scheduler.add_request(request)
+    out = _step(scheduler)
+
+    if multimodal:
+        (job,) = out.lane_jobs
+        assert job.new_req.mm_features == request.mm_features
+    else:
+        assert not out.lane_jobs
+        assert request.status == RequestStatus.RUNNING
+
+
+def test_image_to_encode_takes_the_lane_below_the_threshold():
+    """An image left to encode sends a prompt shorter than min_prompt_tokens
+    to the lane; one inside the prefix cache hit does not."""
+    scheduler = _scheduler(lane_kwargs={"multimodal": True})
+    lane = scheduler.lane
+    request = _image(num_tokens=MIN_TOKENS)
+    assert lane.admit(request, 0) == MIN_TOKENS - 1
+    # Hit past the image: text, under the threshold.
+    assert lane.admit(request, 128) is None
+    assert not lane.deferred
+    # The image crosses the hit: it is encoded again, in the lane.
+    assert lane.admit(_image(num_tokens=MIN_TOKENS + 400, offset=120), 128) == (
+        MIN_TOKENS + 399
+    )
+
+
+def test_image_waits_for_a_lane_slot_instead_of_the_main_path():
+    """With the lane full, a prompt with an image to encode stays waiting
+    (its queue time counts on), ahead of later prompts, and takes the slot
+    the next finished job frees. A text prompt takes the main path."""
+    scheduler = _scheduler(lane_kwargs={"multimodal": True, "max_jobs": 1})
+    first = _long("first")
+    scheduler.add_request(first)
+    (job,) = _step(scheduler).lane_jobs
+    image, text = _image("image"), _long("text")
+    scheduler.add_request(image)
+    scheduler.add_request(text)
+
+    out = _step(scheduler)
+    assert not out.lane_jobs
+    assert image.request_id not in out.num_scheduled_tokens
+    assert image.status == RequestStatus.WAITING
+    assert image in scheduler.skipped_waiting
+    assert text.status == RequestStatus.RUNNING
+    assert _step(scheduler).lane_jobs == []
+
+    _step(scheduler, LaneReport(finished={job.job_id}))
+    (job,) = _step(scheduler).lane_jobs
+    assert job.new_req.req_id == image.request_id
+    assert image.status == RequestStatus.WAITING_FOR_LANE
+
+
+def test_image_takes_the_main_path_once_the_lane_is_off():
+    """A lane that turned itself off (or never started) leaves no prompt
+    waiting for it."""
+    scheduler = _scheduler(lane_kwargs={"multimodal": True, "max_jobs": 1})
+    scheduler.add_request(_long("first"))
+    assert _step(scheduler).lane_jobs
+    image = _image("image")
+    scheduler.add_request(image)
+    _step(scheduler)
+    assert image.status == RequestStatus.WAITING
+
+    scheduler.lane.unsupported_reason = "a lane job failed"
+    out = _step(scheduler)
+    assert image.request_id in out.num_scheduled_tokens
+    assert image.status == RequestStatus.RUNNING
+
+
+@pytest.mark.parametrize(
+    "deepstack, unchunked, ec, takes",
+    [
+        ([], False, None, True),
+        ([5, 11], False, None, False),
+        ([], True, None, False),
+        ([], False, "ECCPUConnector", True),
+        ([], False, "ECExampleConnector", False),
+    ],
+)
+def test_lane_takes_multimodal_only_where_it_can_run_the_encoder(
+    deepstack, unchunked, ec, takes
+):
+    from vllm.v1.lane import lane_takes_multimodal
+
+    config = SimpleNamespace(
+        prefill_lane_config=SimpleNamespace(multimodal=True),
+        model_config=SimpleNamespace(
+            hf_config=SimpleNamespace(
+                vision_config=SimpleNamespace(deepstack_visual_indexes=deepstack)
+            )
+        ),
+        scheduler_config=SimpleNamespace(disable_chunked_mm_input=unchunked),
+        ec_transfer_config=ec and SimpleNamespace(ec_connector=ec),
+    )
+    assert lane_takes_multimodal(config) is takes

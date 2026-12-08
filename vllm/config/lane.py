@@ -59,6 +59,14 @@ class PrefillLaneConfig:
     """Set by ``resolve``: ``enabled`` was unset and took the model profile's
     (or the built-in) value. Not an option."""
 
+    multimodal: bool = False
+    """Experimental: also hand prompts with images or video to the lane. Each
+    lane chunk runs the encoder for the items it reaches, as a main-path step
+    does, in batches of at most the main path's per-step encoder budget, and
+    the lane's memory profile includes one encoder run at that budget. Not
+    for models with DeepStack features or with ``disable_chunked_mm_input``;
+    such prompts stay on the main path."""
+
     min_prompt_tokens: int | None = Field(default=None, ge=MIN_LANE_CHUNK_TOKENS)
     """Smallest number of prompt tokens left to compute, after the prefix
     cache hit, for which a request takes the lane. None takes the model

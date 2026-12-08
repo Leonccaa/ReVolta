@@ -223,6 +223,8 @@ def test_jobs_run_graphs_on_the_full_tier_only(monkeypatch):
         run_chunk=run_chunk,
         enter_job=lambda job_id, hot_ids: None,
         end_job=lambda job_id: None,
+        hold_encoder_outputs=lambda job: None,
+        free_encoder_outputs=lambda job_id, before=None: None,
         _remove_request=lambda req_id: None,
     )
     monkeypatch.setattr(torch.cuda, "stream", lambda s: contextlib.nullcontext())

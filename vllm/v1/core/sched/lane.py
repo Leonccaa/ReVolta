@@ -28,13 +28,18 @@ from typing import TYPE_CHECKING, NoReturn
 from vllm.logger import init_logger
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import MambaSpec
-from vllm.v1.lane import lane_unsupported_reason, prefill_lane_chunk_limits
+from vllm.v1.lane import (
+    lane_takes_multimodal,
+    lane_unsupported_reason,
+    prefill_lane_chunk_limits,
+)
 from vllm.v1.lane.jobs import LaneJob, LaneReport, plan_chunks
 
 if TYPE_CHECKING:
     from collections.abc import Callable
 
     from vllm.config import VllmConfig
+    from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorMetadata
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
         ReplicaWriteHashes,
     )
@@ -156,6 +161,9 @@ class PrefillLaneScheduler:
         # (prefix_cache_retention_interval; set by the scheduler). The lane
         # keeps a state only at its end, so it declines a job that spans one.
         self.retention_interval: int | None = None
+        self.multimodal = lane_takes_multimodal(vllm_config)
+        # Set by admit: the request waits for a lane slot.
+        self.deferred = False
         self.unsupported_reason = lane_unsupported_reason(vllm_config)
         if self.unsupported_reason is not None:
             logger.warning(
@@ -178,23 +186,28 @@ class PrefillLaneScheduler:
 
     def admit(self, request: Request, num_computed_tokens: int) -> int | None:
         """The lane's end for a plain WAITING request, or None to keep it on
-        the normal path."""
+        the normal path. With the multimodal lane, a request with images or
+        video left to encode takes the lane whatever its length, if the lane
+        can plan it; when the lane is full, ``deferred`` is set: the request
+        waits for a slot instead of taking the normal path."""
+        self.deferred = False
         if (
             self.unsupported_reason is not None
-            # Jobs every rank has reported no longer hold a lane slot, even
-            # while their requests wait to go back to the main path.
-            or sum(not state.settled for state in self.jobs.values()) >= self.max_jobs
-            # Not supported in the lane yet: multimodal inputs (the lane runs
-            # no encoder and cannot read the main path's encoder cache),
-            # prompt embeddings, pooling, prompt logprobs.
-            or request.mm_features
+            # Not supported in the lane yet: prompt embeddings, pooling,
+            # prompt logprobs.
+            or (request.mm_features and not self.multimodal)
             or request.prompt_embeds is not None
             or request.sampling_params is None
             or request.sampling_params.prompt_logprobs is not None
         ):
             return None
+        # Inputs that end in the prefix cache hit are not encoded again.
+        encodes = any(
+            f.mm_position.offset + f.mm_position.length > num_computed_tokens
+            for f in request.mm_features
+        )
         end = self.lane_end(request)
-        if end - num_computed_tokens < self.min_prompt_tokens:
+        if not encodes and end - num_computed_tokens < self.min_prompt_tokens:
             return None
         if self.mamba_align:
             # The normal path checkpoints the state at the shared prefix; the
@@ -216,6 +229,11 @@ class PrefillLaneScheduler:
             )
             is None
         ):
+            return None
+        # Jobs every rank has reported no longer hold a lane slot, even while
+        # their requests wait to go back to the main path.
+        if sum(not state.settled for state in self.jobs.values()) >= self.max_jobs:
+            self.deferred = encodes
             return None
         if self.host_pool is not None:
             num_blocks = self._hot_blocks(request, end)
@@ -250,7 +268,11 @@ class PrefillLaneScheduler:
             self._hot_ids = []
 
     def issue(
-        self, request: Request, block_ids: tuple[list[int], ...], end: int
+        self,
+        request: Request,
+        block_ids: tuple[list[int], ...],
+        end: int,
+        ec_metadata: ECConnectorMetadata | None,
     ) -> None:
         """Queue the job for the step being scheduled. The request's blocks
         are allocated and its num_computed_tokens is its prefix cache hit."""
@@ -262,6 +284,7 @@ class PrefillLaneScheduler:
             new_req=new_req,
             end=end,
             host_hot_ids=self._hot_ids,
+            ec_metadata=ec_metadata,
         )
         self._hot_ids = []
         self._next_job_id += 1

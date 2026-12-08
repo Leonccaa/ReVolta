@@ -1514,6 +1514,11 @@ class Scheduler(SchedulerInterface):
                     not in self.kv_cache_manager.coordinator.exact_end.hits
                 ):
                     lane_end = self.lane.admit(request, num_computed_tokens)
+                    if self.lane.deferred:
+                        # Images or video to encode wait for a lane slot.
+                        request_queue.pop_request()
+                        step_skipped_waiting.prepend_request(request)
+                        continue
                 # Blocks are allocated now; their tokens are computed later.
                 parked = load_kv_async or lane_end is not None
 
@@ -1790,6 +1795,13 @@ class Scheduler(SchedulerInterface):
                             self.lane.mamba_align,
                         ),
                         lane_end,
+                        ec_metadata=(
+                            self.ec_connector.build_lane_meta(
+                                request, num_computed_tokens, lane_end
+                            )
+                            if self.ec_connector is not None
+                            else None
+                        ),
                     )
                     self._inflight_prefills.add(request)
                     continue

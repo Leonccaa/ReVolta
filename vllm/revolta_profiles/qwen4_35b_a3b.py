@@ -147,10 +147,11 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
             # tiers run and its attention workspaces are created before the
             # KV cache, so only block tables and attention metadata are left:
             # 2 MiB per rank on four PCIe V100s (FP8 TP4, MTP3, INT8 cache,
-            # 16 requests of up to 131072 tokens). They grow with
-            # max_num_seqs x max_model_len (about 16 MiB at 64 requests of 1M
-            # tokens); the rest covers a full forward peaking above the
-            # profiled one (about 32 MiB without sequence parallelism).
+            # 16 requests of up to 131072 tokens); they grow with max_num_seqs
+            # and max_model_len. The rest covers a full forward peaking above
+            # the profiled one (about 32 MiB on TP4 without sequence
+            # parallelism; a TP2 long prefill, whose INT8 reader folds H8, was
+            # not measured).
             "post_kv_reserve_mib": 64,
         }
 

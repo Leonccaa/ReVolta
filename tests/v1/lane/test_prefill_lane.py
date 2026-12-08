@@ -468,6 +468,7 @@ def test_lane_reserve_covers_only_what_profiling_did_not(
     monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda d: 0)
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
     monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
+    monkeypatch.setattr(prefill, "_max_rank", lambda value: value)
     lane = object.__new__(PrefillLane)
     lane.tiers = []
     lane._comm_timer = None
@@ -503,6 +504,7 @@ def test_fixed_kv_check_leaves_out_what_was_built_before_the_kv_cache(
     monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda d: 600 * MiB)
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 400 * MiB)
     monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
+    monkeypatch.setattr(prefill, "_max_rank", lambda value: value)
     lane = object.__new__(PrefillLane)
     lane.tiers = []
     lane.tiers_ran_before_kv = False
@@ -536,6 +538,7 @@ def test_restricted_tiers_warm_up_every_planned_chunk_size(monkeypatch, full_sms
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
     monkeypatch.setattr(torch.cuda, "stream", lambda s: nullcontext())
     monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
+    monkeypatch.setattr(prefill, "_max_rank", lambda value: value)
     seen: list[int] = []
     stream = SimpleNamespace(wait_stream=lambda other: None)
     lane = object.__new__(PrefillLane)
@@ -964,6 +967,7 @@ def test_lane_precheck_counts_peak_and_main_headroom(
     monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda d: 0)
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
     monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
+    monkeypatch.setattr(prefill, "_max_rank", lambda value: value)
     lane = object.__new__(PrefillLane)
     lane.tiers = []
     lane.tiers_ran_before_kv = False
@@ -1092,6 +1096,7 @@ def test_lane_stays_off_for_undeclared_models(monkeypatch):
 
     monkeypatch.setattr("vllm.v1.lane.partition.create_partition", no_partition)
     monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
+    monkeypatch.setattr(prefill, "_max_rank", lambda value: value)
     assert PrefillLane.create(*_fake_main(_UndeclaredModel())) is None
     assert PrefillLane.create(*_fake_main(_UndeclaredModel(), enabled=False)) is None
 
@@ -1103,6 +1108,7 @@ def test_lane_stays_off_when_unsupported(monkeypatch):
         pass
 
     monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
+    monkeypatch.setattr(prefill, "_max_rank", lambda value: value)
     monkeypatch.setitem(ls._LANE_SUPPORT, Declared, (("x",), None))
     main, vllm_config = _fake_main(Declared())
     vllm_config.kernel_config.long_context_kv.enabled = True

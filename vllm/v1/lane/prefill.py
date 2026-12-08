@@ -86,16 +86,21 @@ __all__ = ["PrefillLane", "PrefillLaneRunner"]
 IDLE_WAIT_S = 0.005
 
 
-def _any_rank(flag: bool) -> bool:
-    """Whether ``flag`` holds on any rank. Every rank takes the same lane
+def _max_rank(value: int) -> int:
+    """The largest ``value`` over the ranks. Every rank takes the same lane
     decision, or a lane job would wait on a rank without a lane."""
     from vllm.distributed.parallel_state import get_world_group
 
-    value = torch.tensor([int(flag)], dtype=torch.int32)
+    t = torch.tensor([value], dtype=torch.int64)
     torch.distributed.all_reduce(
-        value, op=torch.distributed.ReduceOp.MAX, group=get_world_group().cpu_group
+        t, op=torch.distributed.ReduceOp.MAX, group=get_world_group().cpu_group
     )
-    return bool(value.item())
+    return int(t.item())
+
+
+def _any_rank(flag: bool) -> bool:
+    """Whether ``flag`` holds on any rank (see _max_rank)."""
+    return _max_rank(int(flag)) > 0
 
 
 def _peer_access(
@@ -853,17 +858,20 @@ class PrefillLane:
         kept, peak = self.runtime.call(setup)
         # Beyond the activation peak memory profiling already left free.
         need = kept + max(0, peak - self.activation_peak)
-        if _any_rank(need > budget):
+        most = _max_rank(need)
+        if most > budget:
             logger.warning(
                 "Prefill lane disabled: it needs %s GiB after the KV cache on this "
                 "rank beyond its profiled activation peak (%s GiB kept, %s GiB "
-                "peak), more than prefill_lane_config.post_kv_reserve_mib (%d MiB) "
-                "on at least one rank. Raise it to at least %d to use the lane.",
+                "peak), up to %s GiB on a rank, more than "
+                "prefill_lane_config.post_kv_reserve_mib (%d MiB). Raise it to at "
+                "least %d to use the lane.",
                 format_gib(need),
                 format_gib(kept),
                 format_gib(peak),
+                format_gib(most),
                 self.post_kv_reserve,
-                -(-need >> 20),
+                -(-most >> 20),
             )
             self.shutdown()
             return False

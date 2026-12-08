@@ -80,7 +80,7 @@ def test_c4_falls_back_without_changing_scores():
     pos = torch.full((80,), 100, device="cuda", dtype=torch.int64)
     lengths = torch.full((16,), 101, device="cuda", dtype=torch.int32)
     args = (q, cache, table, req, pos, lengths, 4)
-    assert shared_key_reason(*args[:6]) == "requires_M2_64_H4_D128"
+    assert shared_key_reason(*args[:6]) == "shared_key_shape"
     expected, ev = qsa_mqa_paged(*args)
     actual, av = qsa_mqa_paged(*args, shared_key_scoring=True)
     assert torch.equal(av, ev)

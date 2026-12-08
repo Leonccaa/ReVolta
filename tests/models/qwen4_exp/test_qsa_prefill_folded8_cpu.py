@@ -313,6 +313,7 @@ def test_sharded_mtp_draft_mixed_prefill_routes_all_rows(monkeypatch):
     speculator.supports_mm_inputs = False
     speculator.vllm_config = NS(
         parallel_config=NS(data_parallel_size=1),
+        kernel_config=KernelConfig(),
         compilation_config=NS(
             fast_moe_cold_start=False,
             static_forward_context={},

@@ -17,6 +17,7 @@ import torch.nn.functional as F
 import vllm._custom_ops as ops
 import vllm.envs as envs
 from vllm.compilation.sm70_decode_graph import is_sm70_decode_graph_compiling
+from vllm.config.kernel import Sm70QsaTuningConfig
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.models.deepseek_v4.common.ops.fp8_software import (
@@ -27,6 +28,7 @@ from vllm.models.qwen4_exp.config import QSA_INDEX_DCP_SHARD_TOPK
 from vllm.models.qwen4_exp.nvidia.ops.sm70_qsa_tuning import (
     SM70_QSA_TUNING,
     legacy_qsa_tuning,
+    sm70_qsa_tuning_value,
 )
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
@@ -1444,7 +1446,7 @@ def _use_sm70_qsa_indexer_cublas(
     page_table: torch.Tensor,
     bounded_columns: int | None = None,
 ) -> bool:
-    min_rows = _SM70_INDEXER_CUBLAS_MIN_ROWS
+    min_rows = _qsa_indexer_cublas_min_rows()
     if (
         _SM70_QSA_SHORT_APPEND
         and bounded_columns is not None
@@ -1481,7 +1483,20 @@ def _qsa_cublas_route_columns(
 
 
 def _qsa_indexer_cublas_work_supported(rows: int, columns: int) -> bool:
-    return rows * columns >= _SM70_INDEXER_CUBLAS_MIN_SCORE_ELEMENTS
+    return rows * columns >= sm70_qsa_tuning_value(
+        "cublas_min_score_elements", _SM70_INDEXER_CUBLAS_MIN_SCORE_ELEMENTS
+    )
+
+
+def _qsa_indexer_cublas_min_rows() -> int:
+    return sm70_qsa_tuning_value("cublas_min_rows", _SM70_INDEXER_CUBLAS_MIN_ROWS)
+
+
+def _qsa_indexer_score_tile_bytes() -> int:
+    mib = 1024 * 1024
+    return mib * sm70_qsa_tuning_value(
+        "score_tile_mb", _SM70_INDEXER_SCORE_TILE_BYTES // mib
+    )
 
 
 def _on_sm70_cuda(q: torch.Tensor) -> bool:
@@ -1739,7 +1754,7 @@ def _qsa_mqa_cublas_tiles(
     bytes_per_column = max(1, q2.shape[0] * torch.float32.itemsize)
     tile_columns = max(
         256,
-        min(columns, _SM70_INDEXER_SCORE_TILE_BYTES // bytes_per_column),
+        min(columns, _qsa_indexer_score_tile_bytes() // bytes_per_column),
     )
     tile_columns = max(256, tile_columns // 256 * 256)
     for column_start in range(0, columns, tile_columns):
@@ -1900,7 +1915,7 @@ def _qsa_select_by_request(
     # batches (decode graphs) on the batched path.
     if query_start_loc[0] != 0 or query_start_loc[-1] != rows:
         return False
-    segment_min_rows = _SM70_INDEXER_CUBLAS_MIN_ROWS
+    segment_min_rows = _qsa_indexer_cublas_min_rows()
     if _SM70_QSA_SHORT_APPEND and (max_seq_len or 0) >= 16384:
         segment_min_rows = min(segment_min_rows, _SM70_QSA_SHORT_APPEND_MIN_ROWS)
     segments = _qsa_indexer_request_segments(query_start_loc, segment_min_rows)
@@ -2094,7 +2109,7 @@ def qsa_select_paged_tokens(
                 "Using SM70 QSA indexer prefill cuBLAS path "
                 "(single-request FP16, rows=%d, score_tile_mib=%d).",
                 rows,
-                _SM70_INDEXER_SCORE_TILE_BYTES // (1024 * 1024),
+                _qsa_indexer_score_tile_bytes() // (1024 * 1024),
             )
             # Reuse the FP16 gather across row chunks. INT8 pages are instead
             # decoded one GEMM column tile at a time below.
@@ -2123,7 +2138,7 @@ def qsa_select_paged_tokens(
         step = triton.cdiv(rows, tp_group.world_size)
         smallest_partition = rows - (tp_group.world_size - 1) * step
         if q_already_folded8 or (
-            smallest_partition >= _SM70_INDEXER_CUBLAS_MIN_ROWS
+            smallest_partition >= _qsa_indexer_cublas_min_rows()
             and _qsa_indexer_cublas_work_supported(smallest_partition, score_columns)
         ):
             tp_step = step
@@ -2918,7 +2933,11 @@ def _qsa_xqa_page4_heads(heads: int, fp16_cache: bool) -> bool:
 
 
 def _qsa_xqa_page4_rows(
-    heads: int, rows: int, uint8_cache: bool, prefill: bool
+    heads: int,
+    rows: int,
+    uint8_cache: bool,
+    prefill: bool,
+    tuning: Sm70QsaTuningConfig | None = None,
 ) -> bool:
     """Whether a batch of ``rows`` query rows takes the page4 readers."""
     return (heads != 8 or prefill) and (
@@ -2926,7 +2945,10 @@ def _qsa_xqa_page4_rows(
         # reader and the remaining rows the XQA reader. H8 prefill folds
         # to H4 and uses the same policy.
         heads in (4, 8)
-        or rows >= _SM70_QSA_XQA_PAGE4_MIN_ROWS
+        or rows
+        >= sm70_qsa_tuning_value(
+            "xqa_page4_min_rows", _SM70_QSA_XQA_PAGE4_MIN_ROWS, tuning
+        )
         or (uint8_cache and rows > 16)
     )
 
@@ -3551,6 +3573,7 @@ def reserve_qsa_prefill_workspaces(
     dcp: bool,
     local_width: int | None = None,
     width: int = 2051,
+    tuning: Sm70QsaTuningConfig | None = None,
 ) -> None:
     """Create the current stream's workspaces the native readers take for a
     batch of up to ``rows`` query rows of ``heads`` heads: those of
@@ -3560,7 +3583,7 @@ def reserve_qsa_prefill_workspaces(
     codec = resolve_kv_codec(kv_cache_dtype)
     if codec not in _QSA_INT8_CODECS:
         _reserve_fp16_grouped_page4(
-            rows, heads, kv_cache_dtype, device, dcp, local_width, width
+            rows, heads, kv_cache_dtype, device, dcp, local_width, width, tuning
         )
         return
     from .qsa_int8 import reserve_dcp_grouped, reserve_sparse_attention
@@ -3605,6 +3628,7 @@ def _reserve_fp16_grouped_page4(
     dcp: bool,
     local_width: int | None,
     width: int,
+    tuning: Sm70QsaTuningConfig | None,
 ) -> None:
     """The grouped page4 plan of the FP16 and scalar E4M3 caches' readers
     (no scratch: the query goes in as is): of
@@ -3628,7 +3652,7 @@ def _reserve_fp16_grouped_page4(
     else:
         if not (
             _qsa_xqa_page4_heads(heads, fp16)
-            and _qsa_xqa_page4_rows(heads, rows, e4m3, True)
+            and _qsa_xqa_page4_rows(heads, rows, e4m3, True, tuning)
         ):
             return
         if heads == 8:

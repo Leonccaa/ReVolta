@@ -366,11 +366,11 @@ def test_shared_key_admits_multi_request_batches_to_64_rows(monkeypatch, nreq, r
 @pytest.mark.parametrize(
     "nreq,rows,reason",
     [
-        (16, 65, "requires_M2_64_H4_D128"),
+        (16, 65, "shared_key_shape"),
         (8, 8, "multiple_requests"),
         (2, 2, "multiple_requests"),
-        (1, 9, "single_request_M9_64"),
-        (1, 1, "requires_M2_64_H4_D128"),
+        (1, 9, "single_request_rows"),
+        (1, 1, "shared_key_shape"),
     ],
 )
 def test_shared_key_keeps_other_shapes(monkeypatch, nreq, rows, reason):

@@ -10,6 +10,7 @@ connector is known and before workers start. Operator admission remains
 upstream.
 """
 
+import dataclasses
 import json
 import os
 from typing import TYPE_CHECKING, Any, Literal
@@ -577,4 +578,6 @@ def profile_audit(
             **({"config_values": config_values} if config_values else {}),
         },
         sort_keys=True,
+        # Structured kernel fields (sm70_qsa_tuning) are dataclasses.
+        default=dataclasses.asdict,
     )

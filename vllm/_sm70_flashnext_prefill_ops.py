@@ -113,7 +113,7 @@ def maybe_fold_qsa_prefill_input(
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
     from vllm.models.qwen4_exp.nvidia.ops.qsa import (
         _SM70_INDEXER_CUBLAS,
-        _SM70_INDEXER_CUBLAS_MIN_ROWS,
+        _qsa_indexer_cublas_min_rows,
         _qsa_indexer_cublas_work_supported,
     )
     from vllm.models.qwen4_exp.nvidia.sm70_fp16_gemv import (
@@ -124,7 +124,7 @@ def maybe_fold_qsa_prefill_input(
     part_rows = rows >> 2
     if not (
         _SM70_INDEXER_CUBLAS
-        and part_rows >= _SM70_INDEXER_CUBLAS_MIN_ROWS
+        and part_rows >= _qsa_indexer_cublas_min_rows()
         and _qsa_indexer_cublas_work_supported(part_rows, part_rows)
         and layer.output_size == 640
         and layer.bias is None

@@ -14,7 +14,8 @@ step on every rank: its chunks follow tiers the ranks also agree on.
 stream waits for before the job's first step; a job is reported only after its
 stream has synchronized. A job that raises is reported failed; it aborts the
 lane's collectives, so the other jobs fail too (see ``vllm.v1.lane.jobs`` for
-what the scheduler then does).
+what the scheduler then does). Shutdown aborts them the same way: the running
+and queued jobs fail on every rank.
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ from __future__ import annotations
 import queue
 import threading
 from collections import deque
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from concurrent.futures import Future
 from dataclasses import dataclass
 from typing import Any
@@ -39,20 +40,23 @@ logger = init_logger(__name__)
 __all__ = ["LaneRuntime"]
 
 
-class _Stopped(Exception):
-    pass
-
-
 @dataclass(eq=False)
 class _Job:
     job_id: int
-    run: Callable[[], Iterator[None] | None]
+    run: Callable[[], Generator[None, None, None]]
     ready: torch.cuda.Event | None
-    steps: Iterator[None] | None = None
+    steps: Generator[None, None, None] | None = None
 
 
 class LaneRuntime:
-    """One lane thread with an ordered queue of calls and jobs."""
+    """One lane thread with an ordered queue of calls and jobs.
+
+    Every rank leaves its jobs together only through the abort of the lane's
+    peer-copy collectives. With ``comm_backend="nccl"`` (a comparison mode)
+    the abort does not stop them: after a failure on one rank only, the other
+    ranks may go on to a collective that rank never joins, as the per-chunk
+    tier agreement could before the lane took turns.
+    """
 
     def __init__(
         self,
@@ -94,10 +98,12 @@ class LaneRuntime:
         self._queue.put(("call", fut, fn, args))
         return fut.result()
 
-    def submit(self, job_id: int, run: Callable[[], Iterator[None] | None]) -> None:
-        """Queue job ``job_id``. ``run()`` runs it on the lane thread: as a
-        generator, one forward per step, or whole when it returns None. Job
-        IDs increase in submission order, the same on every rank."""
+    def submit(
+        self, job_id: int, run: Callable[[], Generator[None, None, None]]
+    ) -> None:
+        """Queue job ``job_id``. ``run()`` returns a generator the lane thread
+        steps, one forward per step. Job IDs increase in submission order, the
+        same on every rank."""
         ready = None
         if self.stream is not None:
             ready = torch.cuda.Event()
@@ -125,12 +131,12 @@ class LaneRuntime:
         return report
 
     def shutdown(self, stop_jobs: Callable[[], None] | None = None) -> None:
-        """Finish the queued work and stop the thread.
+        """Stop the thread; the lane drops the work it has.
 
-        ``stop_jobs`` aborts the lane's peer-copy collectives so the running
-        and queued jobs fail fast (the lane drops its work when the worker
-        shuts down); the aborts they then raise are logged as stopped by the
-        shutdown, not as errors. Any other failure keeps its traceback.
+        ``stop_jobs`` aborts the lane's peer-copy collectives, so the running
+        and queued jobs fail on every rank and each rank's thread exits; the
+        aborts they then raise are logged as stopped by the shutdown, not as
+        errors. Any other failure keeps its traceback.
         """
         self._stopping = True
         if stop_jobs is not None:
@@ -148,11 +154,11 @@ class LaneRuntime:
         ):
             self._serve_jobs()
 
-    def _take(self, item: tuple[Any, ...] | None, jobs: deque[_Job]) -> bool:
-        """Handle one queue item; False once the queue is closed."""
+    def _take(self, item: tuple[Any, ...] | None, jobs: deque[_Job]) -> None:
+        """Handle one queue item; None closes the queue."""
         if item is None:
             self._closed = True
-            return False
+            return
         if item[0] == "call":
             _, fut, fn, args = item
             try:
@@ -163,14 +169,12 @@ class LaneRuntime:
             _, job_id, run, ready = item
             jobs.append(_Job(job_id, run, ready))
             self._received = job_id
-        return True
 
     def _serve_jobs(self) -> None:
         jobs: deque[_Job] = deque()
-        self._received = -1
-        self._closed = False
-        # Once the queue is closed (shutdown) the jobs already taken still
-        # run; the shutdown aborted the lane's collectives, so they end fast.
+        # Once the queue is closed (shutdown) the jobs already taken fail: the
+        # shutdown aborted the lane's collectives, so the next agreement
+        # raises on every rank.
         while jobs or not self._closed:
             # Block for work only when no job is waiting for its next step.
             if not self._closed:
@@ -191,14 +195,10 @@ class LaneRuntime:
                 while jobs:
                     self._end(jobs.popleft(), e)
                 continue
-            while not self._closed and self._received < newest:
+            # Every rank's queue holds the same jobs before its shutdown.
+            while self._received < newest:
                 self._take(self._queue.get(), jobs)
-            if self._received >= newest:
-                self._step(jobs)
-            else:
-                # Closed before the other ranks' jobs arrived here.
-                while jobs:
-                    self._end(jobs.popleft(), _Stopped("the lane stopped"))
+            self._step(jobs)
 
     def _step(self, jobs: deque[_Job]) -> None:
         """Run the oldest waiting job's next forward."""
@@ -206,11 +206,9 @@ class LaneRuntime:
         error = None
         try:
             if job.steps is None:
-                if self.stream is not None and job.ready is not None:
+                if self.stream is not None:
                     self.stream.wait_event(job.ready)
-                steps = job.run()
-                # A job that is not a generator runs whole in one step.
-                job.steps = steps if isinstance(steps, Iterator) else iter(())
+                job.steps = job.run()
             next(job.steps)
         except StopIteration:
             pass
@@ -224,12 +222,11 @@ class LaneRuntime:
     def _end(self, job: _Job, error: BaseException | None) -> None:
         """Report a job that finished (``error`` None) or failed."""
         if error is not None:
-            close = getattr(job.steps, "close", None)
-            if close is not None:
+            if job.steps is not None:
                 # Runs the job's cleanup (its request leaves the runner).
-                close()
+                job.steps.close()
             # A peer-copy timeout stays an error even while stopping.
-            if isinstance(error, _Stopped) or (
+            if (
                 self._stopping
                 and isinstance(error, PeerCopyError)
                 and "timed out" not in str(error)

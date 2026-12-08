@@ -33,7 +33,7 @@ import os
 import sys
 import threading
 import time
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Generator, Iterable, Sequence
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -870,7 +870,7 @@ class PrefillLane:
                 self._replica_hashes[job.job_id] = {}
             self.runtime.submit(job.job_id, functools.partial(self._run_job, job))
 
-    def _run_job(self, job: LaneJob) -> Iterator[None]:
+    def _run_job(self, job: LaneJob) -> Generator[None, None, None]:
         """Prefill the job forward by forward, each on the tier the main
         path's load gives at its start, then forget the request. Yields after
         each forward but the last: the runtime takes turns between jobs."""
@@ -1024,7 +1024,8 @@ class PrefillLane:
             tier.release()
 
     def shutdown(self) -> None:
-        # The watchdog keeps watching while the lane drains: a chunk hung here
+        # The watchdog keeps watching while the lane's jobs fail out (the
+        # abort below ends them on every rank): a chunk hung here
         # would otherwise block runtime.shutdown()'s join with nothing to
         # report it.
         from vllm.distributed.parallel_state import abort_tp_lane_collectives

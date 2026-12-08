@@ -124,11 +124,13 @@ class PrefillLaneConfig:
     only. A lane collective that waits more than half of ``hang_timeout_s``
     for its peers within one round (at most 60 s; 60 s with the hang check
     off) fails the lane job on every rank, and the request returns to the
-    main path. It
-    needs peer access between the TP GPUs and does not cover the PLE CPU
-    offload worker (``VLLM_PLE_CPU_OFFLOAD=1`` or the PLE disk cascade); the
-    lane then stays off. PLE tables read from pinned host memory are
-    unaffected."""
+    main path. Only ``peer_copy``'s abort makes every rank fail a lane job
+    together after a failure on one rank: NCCL ignores it, so in the ``nccl``
+    mode the other ranks may wait in a collective that rank never joins.
+    ``peer_copy`` needs peer access between the TP GPUs and does not cover
+    the PLE CPU offload worker (``VLLM_PLE_CPU_OFFLOAD=1`` or the PLE disk
+    cascade); the lane then stays off. PLE tables read from pinned host
+    memory are unaffected."""
 
     peer_copy_one_step_kib: int | None = Field(default=None, ge=0)
     """With ``comm_backend="peer_copy"``: all-reduces up to this size take one

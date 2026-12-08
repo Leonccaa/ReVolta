@@ -2064,7 +2064,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.host_history.bind_pages(host_step.bindings)
                 # shared hot region step head: donate, claim, then zero/begin new IDs
                 # below.
-                self.host_history.apply_roles(host_step.donate, host_step.claim)
+                self.host_history.apply_roles(
+                    host_step.donate,
+                    host_step.claim,
+                    lend=host_step.lend,
+                    unlend=host_step.unlend,
+                )
+                if self.host_history.shared and envs.VLLM_SM70_HOST_KV_SHARED_CHECK:
+                    self.host_history.check_shared_invariants()
                 self.host_history.set_step_plan(
                     getattr(host_step, "hot_slots", 0) or None, None
                 )

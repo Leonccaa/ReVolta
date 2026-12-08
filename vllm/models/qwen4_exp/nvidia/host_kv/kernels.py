@@ -256,6 +256,35 @@ def victim_bucket(x, Wanted, Owner, Age, Clock, S: tl.constexpr):
 
 
 @triton.jit
+def shared_victim_bucket(
+    x,
+    Wanted,
+    Owner,
+    Age,
+    Clock,
+    Map,
+    Part,
+    S: tl.constexpr,
+    KPB: tl.constexpr,
+    MINE: tl.constexpr,
+):
+    """``victim_bucket`` over the caller's partition of a shared hot map
+    (``host_hot_mode=shared``): the other partition's slots are never
+    victims; an orphan (its owner is mapped to another slot) is free."""
+    valid = x < S
+    owner = tl.load(Owner + x, valid, -1)
+    age = tl.load(Age + x, valid, 0)
+    resident = valid & (owner >= 0)
+    needed = tl.load(Wanted + tl.maximum(owner, 0), resident, 0)
+    mapped = tl.load(Map + tl.maximum(owner, 0), resident, -1, volatile=True)
+    part = tl.load(Part + x // KPB, valid, 1 - MINE).to(tl.int32)
+    free = (owner < 0) | (mapped != x)
+    bucket = tl.where(free, 0, tl.where(age < tl.load(Clock) - 8, 1, 2))
+    mine = valid & (needed == 0) & (owner != -2) & (part == MINE)
+    return tl.where(mine, bucket, 3)
+
+
+@triton.jit
 def count_victim_buckets(
     Wanted,
     Owner,
@@ -267,7 +296,16 @@ def count_victim_buckets(
     S: tl.constexpr,
     C: tl.constexpr,
     B: tl.constexpr,
+    SHARED: tl.constexpr = False,
+    Map=None,
+    Part=None,
+    Buckets=None,
+    KPB: tl.constexpr = 1,
+    MINE: tl.constexpr = 0,
 ):
+    """Per-tile bucket counts. Shared mode stores each bucket for the
+    selector: the other stream can turn a slot into an orphan in between,
+    and both kernels must rank the same buckets."""
     if tl.load(Count) > 0:
         tile = tl.program_id(0)
         chunk: tl.constexpr = triton.cdiv(S, C * B) * B
@@ -278,8 +316,15 @@ def count_victim_buckets(
             offset = base + tl.arange(0, B)
             x = offset + tl.load(Hand)
             x = tl.where(x >= S, x - S, x)
-            bucket = victim_bucket(x, Wanted, Owner, Age, Clock, S)
-            bucket = tl.where(offset < S, bucket, 3)
+            if SHARED:
+                bucket = shared_victim_bucket(
+                    x, Wanted, Owner, Age, Clock, Map, Part, S, KPB, MINE
+                )
+                bucket = tl.where(offset < S, bucket, 3)
+                tl.store(Buckets + x, bucket.to(tl.int8), offset < S)
+            else:
+                bucket = victim_bucket(x, Wanted, Owner, Age, Clock, S)
+                bucket = tl.where(offset < S, bucket, 3)
             free += tl.sum((bucket == 0).to(tl.int32), 0)
             old += tl.sum((bucket == 1).to(tl.int32), 0)
             recent += tl.sum((bucket == 2).to(tl.int32), 0)
@@ -302,6 +347,12 @@ def select_bucket_victims(
     C: tl.constexpr,
     B: tl.constexpr,
     CB: tl.constexpr,
+    SHARED: tl.constexpr = False,
+    Map=None,
+    Part=None,
+    Buckets=None,
+    KPB: tl.constexpr = 1,
+    MINE: tl.constexpr = 0,
 ):
     count = tl.load(Count)
     if count > 0:
@@ -329,8 +380,11 @@ def select_bucket_victims(
                 offset = base + tl.arange(0, B)
                 x = offset + tl.load(Hand)
                 x = tl.where(x >= S, x - S, x)
-                bucket = victim_bucket(x, Wanted, Owner, Age, Clock, S)
-                bucket = tl.where(offset < S, bucket, 3)
+                if SHARED:
+                    bucket = tl.load(Buckets + x, offset < S, 3).to(tl.int32)
+                else:
+                    bucket = victim_bucket(x, Wanted, Owner, Age, Clock, S)
+                    bucket = tl.where(offset < S, bucket, 3)
                 for b in tl.static_range(3):
                     start = tl.where(
                         b == 0, free_start, tl.where(b == 1, old_start, recent_start)

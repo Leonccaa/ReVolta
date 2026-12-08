@@ -2043,6 +2043,8 @@ class Scheduler(SchedulerInterface):
                 tickets,
                 donate=roles.donate,
                 claim=roles.claim,
+                lend=roles.lend,
+                unlend=roles.unlend,
                 hot_slots=roles.hot_slots,
                 floor_slots=roles.floor_slots,
                 requests=self._host_kv_batch(num_scheduled_tokens)

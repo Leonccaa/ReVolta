@@ -47,6 +47,7 @@ import torch
 from numpy.typing import NDArray
 
 from vllm import envs
+from vllm.logger import init_logger
 from vllm.triton_utils import triton
 from vllm.utils.torch_utils import (
     async_tensor_h2d,
@@ -72,6 +73,8 @@ from .staged_write import WritePlan
 
 if TYPE_CHECKING:
     from .replica_debug import ReplicaWriteDebug
+
+logger = init_logger(__name__)
 
 # Row-group size of union windows and the masking of other windows' rows.
 # Module constants only so mutation tests can show the tests depend on them.
@@ -176,6 +179,10 @@ class HostHistoryShape:
     """Rank-local tokens per hot slot."""
     planes: int = 2
     """Two K/V planes for QSA, one packed byte row for MLA."""
+    hot_mode: str = "lend"
+    """Prefill lane hot slots (shared region only): ``lend`` gives the lane
+    view a private hot map over its lent IDs; ``shared`` shares one hot map,
+    partitioned by ID between the main path and the lane."""
 
     def page_layout(self, tokens: int) -> KVPageLayout:
         return KVPageLayout(
@@ -345,6 +352,12 @@ class HostHistoryShape:
             raise ValueError("prefill_gather must be 'passes' or 'union'")
         if self.prefill_insert_age not in ("old", "recent"):
             raise ValueError("prefill_insert_age must be 'old' or 'recent'")
+        if self.hot_mode not in ("lend", "shared") or (
+            self.hot_mode == "shared" and not self.slots_per_block
+        ):
+            raise ValueError(
+                "hot_mode must be 'lend', or 'shared' with a shared region"
+            )
         if self.rows_per_pass < 1:
             need = self.row_groups + self.max_requests * self.tail_groups
             raise UnsupportedHostKVConfig(
@@ -461,19 +474,26 @@ class _RunnerState:
     layers: list[HostHistoryLayer]
     layer_index: dict[str, int]
 
-    def _init_runner_state(self) -> None:
+    def _init_runner_state(
+        self, shared_maps: tuple[torch.Tensor, ...] | None = None
+    ) -> None:
         s, device = self.shape, self.device
         layers, slots = s.num_layers, s.hot_slots
         h, d = s.kv_heads, s.head_dim
         i32 = dict(dtype=torch.int32, device=device)
-        self.group_to_slot = torch.full((layers, s.num_groups), -1, **i32)
-        self.slot_owner = torch.full((layers, slots), -1, **i32)
-        # Shared region: the null ID's slots are never hot. Every other ID
-        # starts DONATED, matching the scheduler's initial roles.
-        self.slot_owner[:, : s.slots_per_block] = -2
+        self.shared = s.hot_mode == "shared"
+        if shared_maps is None:
+            self.group_to_slot = torch.full((layers, s.num_groups), -1, **i32)
+            self.slot_owner = torch.full((layers, slots), -1, **i32)
+            # Shared region: the null ID's slots are never hot. Every other ID
+            # starts DONATED, matching the scheduler's initial roles.
+            self.slot_owner[:, : s.slots_per_block] = -2
+            self.age = torch.zeros((layers, slots), dtype=torch.int64, device=device)
+        else:
+            # host_hot_mode=shared: the lane view uses the store's hot map.
+            self.group_to_slot, self.slot_owner, self.age = shared_maps
         self.available_slots = slots - s.slots_per_block if s.slots_per_block else slots
         self.step_passes: list[tuple[int, int]] | None = None
-        self.age = torch.zeros((layers, slots), dtype=torch.int64, device=device)
         self.clock = torch.zeros(layers, dtype=torch.int64, device=device)
         self.eviction_hand = torch.zeros(layers, **i32)
         # Per-call scratch, shared by the layers (one stream, one call at
@@ -489,6 +509,12 @@ class _RunnerState:
         self.victim_tiles = min(triton.cdiv(slots, 512), 256)
         self.victim_counts = torch.empty((3, self.victim_tiles), **i32)
         self.gather_workers = min(slots, 256)
+        if self.shared:
+            # This stream's slot for each group of its current fill (what
+            # attention reads), copy sources of its misses, victim buckets.
+            self.resolved = torch.full((s.num_groups,), -1, **i32)
+            self.miss_src = torch.empty(slots, **i32)
+            self.victim_buckets = torch.empty(slots, dtype=torch.int8, device=device)
         self.indices = torch.empty((s.read_rows, s.selection_width), **i32)
         staging_shape: tuple[int, ...]
         if s.planes == 1:
@@ -857,11 +883,27 @@ class HostHistoryStore(_RunnerState):
             if store_metrics:
                 from .shadow import HotCacheMetrics
 
-                self.hot_metrics = HotCacheMetrics(device)
+                self.hot_metrics = HotCacheMetrics(
+                    device, shared=s.hot_mode == "shared"
+                )
             if value_shadow:
                 from .shadow import HotShadowTable
 
                 self.shadow = HotShadowTable(s.num_groups, s.groups_per_block, device)
+            self.shared_stats = None
+            if self.shared:
+                # Per-slot seqlock: odd while a slot is being installed or
+                # while it is reserved (-2, the null ID's slots included).
+                self.slot_version = torch.zeros((layers, slots), **i32)
+                self.slot_version[:, : s.slots_per_block] = 1
+                # 1 = the ID is lent to the prefill lane (its partition).
+                self.lane_part = torch.zeros(
+                    s.num_blocks, dtype=torch.int8, device=device
+                )
+                self.part_mask, self.part_mine = self.lane_part, 0
+                self.lent_ids: set[int] = set()
+                if self.hot_metrics is not None:
+                    self.shared_stats = self.hot_metrics.counters[3:]
             self.layers = [
                 HostHistoryLayer(self, index, name, host_layer_slots[index])
                 for index, name in enumerate(layer_names)
@@ -908,6 +950,17 @@ class HostHistoryStore(_RunnerState):
                     "write_target_buffers",
                     "write_target_arrays",
                     "write_target_events",
+                }
+                # host_hot_mode=shared: per-ID or per-slot, within the lane
+                # view's lend billing.
+                | {
+                    "slot_version",
+                    "lane_part",
+                    "part_mask",
+                    "resolved",
+                    "miss_src",
+                    "victim_buckets",
+                    "shared_stats",
                 }
             }
         )
@@ -1020,26 +1073,46 @@ class HostHistoryStore(_RunnerState):
         if len(block_ids) == 0:
             return
         ids = self._block_ids(block_ids)
-        s = self.shape
         self._set_ready(ids, 0, True)
-        grid = (ids.numel(), triton.cdiv(s.groups_per_block, 256), s.num_layers)
-        hk.retire_blocks[grid](
-            ids, self.group_to_slot, self.slot_owner, self.age, s.num_groups,
-            s.hot_slots, s.groups_per_block, 256,
-        )  # fmt: skip
+        self._retire(ids)
         if self.shadow is not None:
             self.shadow.clear_blocks(ids)
+
+    def _retire(self, ids: torch.Tensor) -> None:
+        s = self.shape
+        grid = (ids.numel(), triton.cdiv(s.groups_per_block, 256), s.num_layers)
+        shared = (
+            dict(SHARED=True, Part=self.lane_part, KPB=s.slots_per_block)
+            if self.shared
+            else {}
+        )
+        hk.retire_blocks[grid](
+            ids, self.group_to_slot, self.slot_owner, self.age, s.num_groups,
+            s.hot_slots, s.groups_per_block, 256, **shared,
+        )  # fmt: skip
 
     # ----- shared hot region shared region
     # --------------------------------------------------
 
-    def apply_roles(self, donate: Sequence[int], claim: Sequence[int]) -> None:
+    def apply_roles(
+        self,
+        donate: Sequence[int],
+        claim: Sequence[int],
+        *,
+        lend: Sequence[int] = (),
+        unlend: Sequence[int] = (),
+    ) -> None:
         """Step-head role changes, on the forward stream, outside graphs.
 
         Order (frozen design 4.4): donate (retire the ID's own groups, then
         free its slots), claim (unmap residents, reserve), then the caller
         zeroes and begins the new IDs. The forward stream orders these after
-        the previous step's reads of those slots."""
+        the previous step's reads of those slots.
+
+        ``host_hot_mode=shared`` adds the lane partition moves: ``unlend``
+        first (IDs of settled lane jobs; the lane synchronized its stream
+        before reporting them), ``lend`` last (before the lane's jobs are
+        submitted, whose ready event follows this). Both keep residents."""
         s = self.shape
         if not s.slots_per_block:
             if donate or claim:
@@ -1047,17 +1120,22 @@ class HostHistoryStore(_RunnerState):
             return
         if set(donate) & set(claim) or 0 in donate or 0 in claim:
             raise ValueError("Invalid shared-region role update")
+        if (lend or unlend) and not self.shared:
+            raise ValueError("Lane partition roles need host_hot_mode=shared")
         kp = triton.next_power_of_2(s.slots_per_block)
+        shared = (
+            dict(SHARED=True, Version=self.slot_version, Part=self.lane_part)
+            if self.shared
+            else {}
+        )
+        if unlend:
+            self._set_part(unlend, False)
         if donate:
             ids = self._block_ids(list(donate))
-            grid = (ids.numel(), triton.cdiv(s.groups_per_block, 256), s.num_layers)
-            hk.retire_blocks[grid](
-                ids, self.group_to_slot, self.slot_owner, self.age, s.num_groups,
-                s.hot_slots, s.groups_per_block, 256,
-            )  # fmt: skip
+            self._retire(ids)
             hk.set_block_slots[(ids.numel(), s.num_layers)](
                 ids, self.group_to_slot, self.slot_owner, self.age, s.num_groups,
-                s.hot_slots, s.slots_per_block, kp, False,
+                s.hot_slots, s.slots_per_block, kp, False, **shared,
             )  # fmt: skip
         if claim:
             ids = self._block_ids(list(claim))
@@ -1069,8 +1147,65 @@ class HostHistoryStore(_RunnerState):
                 self.shadow.clear_blocks(ids)
             hk.set_block_slots[(ids.numel(), s.num_layers)](
                 ids, self.group_to_slot, self.slot_owner, self.age, s.num_groups,
-                s.hot_slots, s.slots_per_block, kp, True,
+                s.hot_slots, s.slots_per_block, kp, True, **shared,
             )  # fmt: skip
+        if lend:
+            self._set_part(lend, True)
+
+    def _set_part(self, hids: Sequence[int], lend: bool) -> None:
+        s = self.shape
+        ids = self._block_ids(list(hids))
+        hk.set_block_part[(ids.numel(), s.num_layers)](
+            ids, self.lane_part, self.age, self.clock, s.hot_slots,
+            s.slots_per_block, triton.next_power_of_2(s.slots_per_block), lend,
+        )  # fmt: skip
+        if lend:
+            self.lent_ids.update(hids)
+        else:
+            self.lent_ids.difference_update(hids)
+
+    def check_shared_invariants(self) -> int:
+        """Debug (``VLLM_SM70_HOST_KV_SHARED_CHECK``): at the step head, after
+        the roles, every main-partition mapping ``g -> s`` has ``owner[s] ==
+        g`` and an even version; no mapped slot is reserved; ``lane_part``
+        marks exactly the lent IDs. Lane-partition mappings are not checked
+        for owner and version: the lane may be installing concurrently.
+        Logs and returns the violation count (one synchronization)."""
+        s = self.shape
+        k = s.slots_per_block
+        lent = torch.zeros(s.num_blocks, dtype=torch.bool, device=self.device)
+        if self.lent_ids:
+            lent[sorted(self.lent_ids)] = True
+        main_id = self.lane_part == 0
+        groups = torch.arange(s.num_groups, device=self.device)
+        counts = [((self.lane_part != 0) != lent).sum()]
+        owner_bad = version_odd = reserved = 0
+        for layer in range(s.num_layers):
+            mapped = self.group_to_slot[layer]
+            slot = mapped.clamp(min=0).long()
+            resident = mapped >= 0
+            owner = self.slot_owner[layer][slot]
+            main = resident & main_id[slot // k]
+            owner_bad = owner_bad + (main & (owner != groups)).sum()
+            version_odd = (
+                version_odd + (main & (self.slot_version[layer][slot] % 2 != 0)).sum()
+            )
+            reserved = reserved + (resident & (owner == -2)).sum()
+        counts += [owner_bad, version_odd, reserved]
+        part, owner_bad, version_odd, reserved = torch.stack(
+            [torch.as_tensor(c, device=self.device) for c in counts]
+        ).tolist()
+        total = part + owner_bad + version_odd + reserved
+        if total:
+            logger.error(
+                "Shared hot map invariants violated: %d lane partition IDs, "
+                "%d owners, %d odd versions, %d reserved slots mapped.",
+                part,
+                owner_bad,
+                version_odd,
+                reserved,
+            )
+        return total
 
     def reset_hot_state(self) -> None:
         """After profiling/capture: every non-null ID DONATED, no residency,
@@ -1085,6 +1220,13 @@ class HostHistoryStore(_RunnerState):
         self.clock.zero_()
         self.eviction_hand.zero_()
         self.wanted.zero_()
+        if self.shared:
+            self.slot_version.zero_()
+            self.slot_version[:, : s.slots_per_block] = 1
+            self.lane_part.zero_()
+            self.lent_ids.clear()
+            if self.lane_view is not None:
+                self.lane_view.part_mask.zero_()
         if self.shadow is not None:
             self.shadow.reset()
         if self.hot_metrics is not None:
@@ -1134,7 +1276,20 @@ class HostHistoryRunnerView(_RunnerState):
             self.write_target_ramp = store.write_target_ramp
         # Value arbitration and hot metrics count the main hot pool only.
         self.shadow = self.hot_metrics = None
-        self._init_runner_state()
+        if self.shape.hot_mode == "shared":
+            # One hot map with the main store; this view owns the current
+            # job's lent IDs (``part_mask``), its own clock, hand and scratch.
+            self._init_runner_state((store.group_to_slot, store.slot_owner, store.age))
+            self.slot_version = store.slot_version
+            self.lane_part = store.lane_part
+            self.shared_stats = store.shared_stats
+            # Until a job starts (warm-up only): every non-null ID.
+            self.part_mask = torch.ones_like(store.lane_part)
+            self.part_mask[0] = 0
+            self.part_mine = 1
+            self._job_ids: torch.Tensor | None = None
+        else:
+            self._init_runner_state()
         self.layer_index = store.layer_index
         self.layers = [
             HostHistoryLayer(self, layer.index, layer.name, layer.host_slot)
@@ -1158,8 +1313,16 @@ class HostHistoryRunnerView(_RunnerState):
         """Start a lane job whose hot slots are those of ``hot_ids``, the IDs
         the scheduler lent it: those slots free, every other slot reserved,
         no group resident. On the lane stream, after the main stream applied
-        the step head that claimed ``hot_ids``."""
+        the step head that claimed ``hot_ids``.
+
+        ``host_hot_mode=shared``: the shared map is kept. The job owns the
+        lane partition IDs it was lent (the main stream lent them, keeping
+        their residents); groups in other jobs' IDs are copied like the main
+        path's, so a settled job's IDs can return while others run."""
         s = self.shape
+        if self.shared:
+            self._own(self._block_ids(list(hot_ids)), len(hot_ids) * s.slots_per_block)
+            return
         self.group_to_slot.fill_(-1)
         self.slot_owner.fill_(-2)
         self.age.zero_()
@@ -1179,9 +1342,17 @@ class HostHistoryRunnerView(_RunnerState):
     # cleared at the start of each gather, so they are not part of it.
     _JOB_STATE = ("group_to_slot", "slot_owner", "age", "clock", "eviction_hand")
 
+    def _own(self, ids: torch.Tensor, available: int) -> None:
+        self.part_mask.zero_()
+        self.part_mask[ids] = 1
+        self._job_ids, self.available_slots = ids, available
+
     def save_job(self) -> tuple[Any, ...]:
         """The current job's state, on the host (the lane takes turns between
-        jobs; each job's hot slots are its own, so their pages stay)."""
+        jobs; each job's hot slots are its own, so their pages stay). With
+        the shared map only its IDs: one lane clock and hand serve all jobs."""
+        if self.shared:
+            return (self._job_ids, self.available_slots)
         saved = tuple(
             getattr(self, name).to("cpu", copy=True) for name in self._JOB_STATE
         )
@@ -1190,6 +1361,9 @@ class HostHistoryRunnerView(_RunnerState):
     def restore_job(self, saved: tuple[Any, ...]) -> None:
         """Make a job's saved state current again. In place: the layers hold
         views of these tensors."""
+        if self.shared:
+            self._own(*saved)
+            return
         *tensors, self.available_slots = saved
         for name, tensor in zip(self._JOB_STATE, tensors):
             getattr(self, name).copy_(tensor)
@@ -1262,6 +1436,22 @@ class HostHistoryLayer:
         self.age = store.age[index]
         self.clock = store.clock[index]
         self.eviction_hand = store.eviction_hand[index]
+        # Remaps read the stream's resolved slots with a shared map, which
+        # the other stream may change during this stream's attention.
+        self.read_map = self.group_to_slot
+        self._shared_write: dict[str, Any] = {}
+        if store.shared:
+            self.slot_version = store.slot_version[index]
+            self.read_map = store.resolved
+            stats = store.shared_stats if index == 0 else None
+            self._shared_write = dict(
+                SHARED=True,
+                Part=store.part_mask,
+                Stats=stats,
+                KPB=s.slots_per_block,
+                MINE=store.part_mine,
+                STATS=stats is not None,
+            )
         self.rows_per_pass = s.rows_per_pass
         self.kernel_block_tokens = s.kernel_block_tokens
 
@@ -1280,7 +1470,7 @@ class HostHistoryLayer:
             rows, slots, self.host_device, self.hot_rows, self.group_to_slot,
             store.page_of, rows.stride(0), *self._host_strides[:2],
             s.kernel_block_tokens, s.kernel_blocks_per_block, s.group_tokens,
-            s.head_dim, triton.next_power_of_2(s.head_dim),
+            s.head_dim, triton.next_power_of_2(s.head_dim), **self._shared_write,
         )  # fmt: skip
         hk.commit_slots[(triton.cdiv(n, 256),)](
             slots, store.ready, store.page_of,
@@ -1310,7 +1500,7 @@ class HostHistoryLayer:
         )  # fmt: skip
         self._fill_from_marks()
         hk.remap_slots[grid](
-            slots, self.group_to_slot, out, *slots.stride(), out.stride(0),
+            slots, self.read_map, out, *slots.stride(), out.stride(0),
             width, s.group_tokens, 128,
         )  # fmt: skip
         return out
@@ -1509,7 +1699,7 @@ class HostHistoryLayer:
                     s.kernel_block_tokens, s.kv_heads, s.head_dim,
                     triton.next_power_of_2(s.kv_heads * s.head_dim),
                     STAGE_SCALE=self._stage_scale_offset,
-                    **self._copy_kwargs, **scale_kwargs,
+                    **self._copy_kwargs, **scale_kwargs, **self._shared_write,
                 )  # fmt: skip
             assert store.write_stage is not None
             if store.device.type == "cuda":
@@ -1546,7 +1736,7 @@ class HostHistoryLayer:
                 s.kernel_blocks_per_block, s.kernel_block_tokens,
                 s.kv_heads, s.head_dim, triton.next_power_of_2(s.kv_heads * s.head_dim),
                 Ready=store.ready, COMMIT=fast,
-                **self._copy_kwargs, **scale_kwargs,
+                **self._copy_kwargs, **scale_kwargs, **self._shared_write,
             )  # fmt: skip
             if fast:
                 return
@@ -1589,7 +1779,7 @@ class HostHistoryLayer:
             s.kernel_blocks_per_block, s.kernel_block_tokens, words,
             triton.next_power_of_2(words), rows, staged,
             H=s.kv_heads, STAGE_SCALE=self._stage_scale_offset,
-            **self._copy_kwargs, **scale_kwargs,
+            **self._copy_kwargs, **scale_kwargs, **self._shared_write,
         )  # fmt: skip
 
     def _word_writer_eligible(self, key: torch.Tensor, value: torch.Tensor) -> bool:
@@ -1678,7 +1868,7 @@ class HostHistoryLayer:
         self._fill_from_marks(fast=fast)
         out = store.indices[:rows, :width]
         hk.remap_selection[grid](
-            selection, token_to_req, block_table, seq_lens, self.group_to_slot,
+            selection, token_to_req, block_table, seq_lens, self.read_map,
             out, selection.stride(0), block_table.stride(0), out.stride(0), width,
             s.kernel_block_tokens, 128, *geometry, debug=store.debug,
         )  # fmt: skip
@@ -1700,7 +1890,20 @@ class HostHistoryLayer:
         """
         store, s = self.store, self.store.shape
         m = store.max_misses
-        if classed:
+        shared: dict[str, Any] = {}
+        if store.shared:
+            shared = dict(
+                Map=self.group_to_slot, Part=store.part_mask,
+                KPB=s.slots_per_block, MINE=store.part_mine,
+            )  # fmt: skip
+            hk.collect_misses_shared[(triton.cdiv(m, 256),)](
+                store.wanted_groups, store.wanted_count, store.wanted,
+                self.group_to_slot, self.age, self.clock, store.miss_groups,
+                store.miss_src, store.miss_count, store.resolved, store.part_mask,
+                m, 256, s.slots_per_block, store.part_mine, classed,
+                debug=store.debug,
+            )  # fmt: skip
+        elif classed:
             hk.collect_misses_classed[(triton.cdiv(m, 256),)](
                 store.wanted_groups, store.wanted_count, store.wanted,
                 self.group_to_slot, self.age, self.clock, store.miss_groups,
@@ -1717,21 +1920,39 @@ class HostHistoryLayer:
             store.hot_metrics.count(store)
         if shadow is not None:
             shadow.check_misses(store, triton.cdiv(m, 256))
+        buckets = (
+            dict(shared, SHARED=True, Buckets=store.victim_buckets) if shared else {}
+        )
         kernels.count_victim_buckets[(store.victim_tiles,)](
             store.wanted, self.slot_owner, self.age, self.clock, store.miss_count,
             store.victim_counts, self.eviction_hand, s.hot_slots,
-            store.victim_tiles, 512,
+            store.victim_tiles, 512, **buckets,
         )  # fmt: skip
         kernels.select_bucket_victims[(store.victim_tiles,)](
             store.wanted, self.slot_owner, self.age, self.clock, store.miss_count,
             store.victim_counts, store.victim_slots, self.eviction_hand,
             s.hot_slots, store.victim_tiles, 512,
-            triton.next_power_of_2(store.victim_tiles), debug=True,
+            triton.next_power_of_2(store.victim_tiles), debug=True, **buckets,
         )  # fmt: skip
         if shadow is not None:
             # Before allocation overwrites the victims' owners.
             shadow.record_victims(store, self.slot_owner, triton.cdiv(m, 256))
-        if not fast:
+        install: dict[str, Any] = {}
+        if store.shared:
+            stats = store.shared_stats if self.index == 0 else None
+            install = dict(
+                SHARED=True, Version=self.slot_version, MissSrc=store.miss_src,
+                Resolved=store.resolved, Stats=stats, STATS=stats is not None,
+            )  # fmt: skip
+            if not fast:
+                hk.allocate_slots_shared[(triton.cdiv(m, 256),)](
+                    self.group_to_slot, self.slot_owner, self.age, self.clock,
+                    self.slot_version, store.miss_groups, store.miss_slots,
+                    store.miss_count, store.victim_slots, self.eviction_hand,
+                    stats, m, s.hot_slots, 256, stats is not None,
+                    debug=store.debug,
+                )  # fmt: skip
+        elif not fast:
             kernels.allocate_slots[(triton.cdiv(m, 256),)](
                 self.group_to_slot, self.slot_owner, self.age, self.clock,
                 store.miss_groups, store.miss_slots, store.miss_count,
@@ -1745,6 +1966,8 @@ class HostHistoryLayer:
                 *self._host_strides[:2], s.kernel_block_tokens,
                 s.kernel_blocks_per_block, s.group_tokens, s.head_dim,
                 triton.next_power_of_2(s.group_tokens * s.head_dim),
+                **(dict(install, Map=self.group_to_slot, Owner=self.slot_owner)
+                   if install else {}),
             )  # fmt: skip
         else:
             hk.gather_groups[(store.gather_workers,)](
@@ -1756,7 +1979,7 @@ class HostHistoryLayer:
                 Map=self.group_to_slot, Owner=self.slot_owner, Age=self.age,
                 Clock=self.clock, Victims=store.victim_slots, Hand=self.eviction_hand,
                 S=s.hot_slots, M=m, ALLOCATE=fast,
-                **self._copy_kwargs,
+                **self._copy_kwargs, **install,
             )  # fmt: skip
         if classed:
             assert counters is not None
@@ -1847,7 +2070,7 @@ class HostHistoryLayer:
         hk.build_microblock_table[
             (block_table.shape[0], triton.cdiv(width, 256))
         ](
-            block_table, seq_lens, self.group_to_slot, table, seq_lens.shape[0],
+            block_table, seq_lens, self.read_map, table, seq_lens.shape[0],
             block_table.stride(0), width, s.kernel_block_tokens, 256,
             s.dcp_world_size, s.dcp_rank, s.interleave,
         )  # fmt: skip

@@ -59,7 +59,7 @@ class OffloadingWorkerMetadata(KVConnectorWorkerMetadata):
     # one step late (see host_kv/shadow.py).
     value_counters: dict[int, tuple[int, tuple[int, ...]]] = field(default_factory=dict)
     # Rank -> (snapshot step, cumulative layer-0 wanted, misses, valid slots).
-    hot_metrics: dict[int, tuple[int, int, int, int]] = field(default_factory=dict)
+    hot_metrics: dict[int, tuple[int, ...]] = field(default_factory=dict)
     # ReceiveTxn attempts use rank masks across steps and duplicate outputs.
     receive_results: dict[int, tuple[int, int]] = field(default_factory=dict)
 

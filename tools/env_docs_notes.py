@@ -112,6 +112,22 @@ NOTES: dict[str, dict[str, str]] = {
             "The readback adds latency."
         ),
     ),
+    "VLLM_SM70_HOST_KV_HOT_MODE": dict(
+        section="developer",
+        tradeoff=(
+            "`lend` or `shared`: overrides "
+            "`kernel_config.long_context_kv.host_hot_mode`, the prefill lane's "
+            "hot map with the shared GPU region."
+        ),
+    ),
+    "VLLM_SM70_HOST_KV_SHARED_CHECK": dict(
+        section="developer",
+        tradeoff=(
+            "Set 1 with `host_hot_mode=shared` to check the shared hot map's "
+            "invariants at every step head and log violations. Adds one "
+            "synchronization per step."
+        ),
+    ),
     "VLLM_SM70_MTP_KV_ONLY_PREFILL": dict(
         section="promoted",
         since="0.2.0",

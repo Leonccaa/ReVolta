@@ -1,0 +1,469 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""``host_hot_mode=shared``: one hot map for the main store and the prefill
+lane view, partitioned by history ID, CPU interpreter.
+
+Reads are checked column by column against the host page bytes (and, in the
+interleaved runs, against the GPU arm bit for bit). Kernel-granularity
+interleavings run one stream's whole fill inside the other's, or change the
+copy source between the other's collect and install.
+"""
+
+import contextlib
+import functools
+import os
+from typing import Any
+from unittest import mock
+
+import pytest
+import torch
+
+from vllm.models.qwen4_exp.nvidia.host_kv import history_kernels as hk
+from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryStore
+
+from . import test_host_kv_shared_region as shared_region
+from .test_host_kv_forward import _cpu_kernels as _forward_cpu_kernels  # noqa: F401
+from .test_host_kv_history import (
+    KBS,
+    _bits,
+    _interpreter_boolean_comparison,  # noqa: F401  (autouse fixture)
+    _prefill,
+)
+from .test_host_kv_lane_view import LaneEngine
+from .test_host_kv_shared_region import K, _shared_shape
+from .test_host_kv_union import _history
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("TRITON_INTERPRET") != "1",
+    reason="The host KV kernels run on the CPU interpreter here",
+)
+
+OK, FAIL, INVALIDATE, ORPHAN = range(4)
+
+
+class _NoOrphans:
+    """A layer as the union engine's map checks see it: orphans (an owner
+    whose group maps to another slot, by design in shared mode) read as
+    free. Everything else is the layer's own."""
+
+    def __init__(self, layer):
+        self._layer = layer
+
+    def __getattr__(self, name):
+        return getattr(self._layer, name)
+
+    @property
+    def slot_owner(self):
+        owner = self._layer.slot_owner
+        slots = torch.arange(owner.numel(), dtype=owner.dtype)
+        mapped = self._layer.group_to_slot[owner.clamp(min=0).long()]
+        return torch.where((owner >= 0) & (mapped != slots), -1, owner)
+
+
+class SharedLaneEngine(LaneEngine):
+    """LaneEngine on a shared hot map: lent IDs move partitions instead of
+    being claimed. Layer 0 (the counted layer) is the one exercised."""
+
+    store: Any
+    layer: Any
+    main_store: Any
+    main_layer: Any
+    view: Any
+    lent: list[int]
+    free: list[int]
+    inuse: set[int]
+
+    def __init__(self, shape, *, seed=7):
+        assert shape.hot_mode == "shared"
+        with mock.patch.object(
+            shared_region,
+            "HostHistoryStore",
+            functools.partial(HostHistoryStore, store_metrics=True),
+        ):
+            super().__init__(shape, seed=seed)
+        self.main_layer = self.layer = self.store.layer("l0")
+
+    @contextlib.contextmanager
+    def side(self, main: bool):
+        before = self.store, self.layer
+        if main:
+            self.store, self.layer = self.main_store, self.main_layer
+        else:
+            self.store, self.layer = self.view, self.view.layer("l0")
+        try:
+            yield
+        finally:
+            self.store, self.layer = before
+
+    def lane(self):
+        return self.side(False)
+
+    def lend(self, ids):
+        self.lent += list(ids)
+        self.free = [b for b in self.free if b not in ids]
+        self.main_store.apply_roles([], [], lend=list(ids))
+        self.main_store.set_step_plan(self.hot_slots(), None)
+        return list(ids)
+
+    def admit(self, req, end, num_lent):
+        self.ensure_blocks(req, end)
+        return self.lend(self.free[:num_lent])
+
+    def settle(self):
+        self.main_store.apply_roles([], [], unlend=self.lent)
+        self.free = self.lent + self.free
+        self.lent = []
+        self.main_store.set_step_plan(self.hot_slots(), None)
+
+    def check_roles(self):
+        owner = self.main_store.slot_owner
+        for block in [0, *self.inuse]:
+            assert (owner[:, block * K : (block + 1) * K] == -2).all()
+        for block in set(range(1, self.shape.num_blocks)) - self.inuse:
+            assert (owner[:, block * K : (block + 1) * K] >= -1).all()
+        assert self.main_store.check_shared_invariants() == 0
+
+    def union_step(self, rows, **kw):
+        real = self.layer
+        self.layer = _NoOrphans(real)
+        try:
+            return super().union_step(rows, **kw)
+        finally:
+            self.layer = real
+
+    def stats(self) -> list[int]:
+        return self.main_store.shared_stats.tolist()
+
+
+def _engine(blocks=40, **kwargs) -> SharedLaneEngine:
+    shape = _shared_shape(blocks=blocks, hot_mode="shared", **kwargs)
+    return SharedLaneEngine(shape, seed=5)
+
+
+def _read(engine, rows, *, decode=False) -> dict[int, int]:
+    """Gather ``rows`` on the engine's current side; every selected column
+    must read its group's slot holding exactly the host page bytes. Returns
+    each read group's slot."""
+    store, layer = engine.store, engine.layer
+    reqs = sorted({r for r, _ in rows})
+    table = engine.table(reqs)
+    seq_lens = torch.tensor([engine.length[r] for r in reqs], dtype=torch.int32)
+    token_to_req = torch.tensor([reqs.index(r) for r, _ in rows], dtype=torch.int32)
+    selection = torch.tensor(
+        [engine.selection(r, q) for r, q in rows], dtype=torch.int32
+    )
+    hot = layer.gather(selection, token_to_req, table, seq_lens, decode=decode)
+    used: dict[int, int] = {}
+    for row, ids in enumerate(hot.tolist()):
+        for col, hot_id in enumerate(ids):
+            token = int(selection[row, col])
+            if token < 0:
+                assert hot_id == -1
+                continue
+            kb = int(table[int(token_to_req[row]), token // KBS])
+            gid = kb * (KBS // 4) + token % KBS // 4
+            slot = hot_id // 4
+            assert int(layer.slot_owner[slot]) == gid
+            page = int(store.page_of[kb])
+            assert torch.equal(
+                _bits(layer.hot[slot, :, token % 4]),
+                _bits(layer.host_view[page, 0, :, token % KBS]),
+            )
+            assert used.setdefault(gid, slot) == slot
+    return used
+
+
+def _lane_part(engine, slot) -> int:
+    return int(engine.main_store.lane_part[slot // K])
+
+
+def _misses(store) -> set[int]:
+    return set(store.miss_groups[: int(store.miss_count)].tolist())
+
+
+def _ids_of(slots) -> set[int]:
+    return {slot // K for slot in slots}
+
+
+# ----- cross-partition hits ------------------------------------------------
+
+
+@pytest.mark.parametrize("decode", [False, True])
+def test_cross_hit_migrates_and_back(decode):
+    e = _engine()
+    _prefill(e, "a", 0, 40)
+    main = _read(e, [("a", 39)], decode=decode)
+    lent = e.lend([b for b in e.free if b not in _ids_of(main.values())][:6])
+    e.view.begin_job(lent)
+    with e.lane():
+        lane = _read(e, [("a", 39)], decode=decode)
+    m = e.main_layer
+    for gid, slot in main.items():
+        if gid not in lane:
+            continue
+        # The lane copied main's slot into its own; main's is an orphan.
+        assert _lane_part(e, lane[gid]) == 1
+        assert int(m.group_to_slot[gid]) == lane[gid]
+        assert int(m.slot_owner[slot]) == gid
+    assert e.stats()[OK] >= len(set(main) & set(lane)) > 0
+    assert e.stats()[FAIL] == 0
+    # Main reading them again migrates back into new main slots.
+    again = _read(e, [("a", 39)], decode=decode)
+    both = set(main) & set(lane) & set(again)
+    for gid in both:
+        assert _lane_part(e, again[gid]) == 0 and again[gid] != main[gid]
+        assert int(m.group_to_slot[gid]) == again[gid]
+    # Main's old copies are orphans now: free for its next eviction.
+    orphan_ids = _ids_of(main.values())
+    e.free = [b for b in e.free if b not in orphan_ids] + [
+        b for b in e.free if b in orphan_ids
+    ]
+    _prefill(e, "b", 0, 30)
+    _read(e, [("b", 29)])
+    orphans = [main[g] for g in both]
+    assert orphans and (e.main_store.victim_buckets[orphans] == 0).all()
+    assert e.main_store.check_shared_invariants() == 0
+
+
+@pytest.mark.parametrize("odd", [True, False])
+def test_seqlock_failure_reads_the_host(odd):
+    e = _engine()
+    _prefill(e, "a", 0, 40)
+    main = _read(e, [("a", 39)])
+    lent = e.lend([b for b in e.free if b not in _ids_of(main.values())][:6])
+    e.view.begin_job(lent)
+    m = e.main_layer
+    for slot in (m.slot_owner >= 0).nonzero().flatten().tolist():
+        if odd:
+            m.slot_version[slot] += 1  # an install in flight
+        else:
+            m.slot_owner[slot] = -1  # replaced since the collect
+            m.hot[slot] = 0
+    with e.lane():
+        lane = _read(e, [("a", 39)])
+    # Tails migrate too: at least the selected groups both sides read.
+    assert e.stats()[FAIL] >= len(set(main) & set(lane)) > 0
+    assert e.stats()[OK] == 0
+
+
+# ----- kernel-granularity interleavings -------------------------------------
+
+
+@pytest.mark.parametrize("main_first", [True, False])
+def test_other_stream_migrates_between_fill_and_remap(main_first, monkeypatch):
+    e = _engine()
+    _prefill(e, "a", 0, 40)
+    lent = e.lend(e.free[:8])
+    e.view.begin_job(lent)
+    inner: dict[int, int] = {}
+
+    with e.side(main_first):
+        layer = e.layer
+        fill = layer._fill_from_marks
+
+        def fill_then_other(**kw):
+            fill(**kw)
+            with e.side(not main_first):
+                inner.update(_read(e, [("a", 39)]))
+
+        monkeypatch.setattr(layer, "_fill_from_marks", fill_then_other)
+        outer = _read(e, [("a", 39)])
+    # The inner read copied the outer's slots; the outer still attended its
+    # own slots (checked in _read), not the live map.
+    common = set(outer) & set(inner)
+    assert common and e.stats()[OK] >= len(common)
+    for gid in common:
+        assert outer[gid] != inner[gid]
+        assert int(e.main_layer.group_to_slot[gid]) == inner[gid]
+
+
+def test_source_evicted_between_collect_and_install_reads_the_host(monkeypatch):
+    e = _engine()
+    _prefill(e, "a", 0, 40)
+    main = _read(e, [("a", 39)])
+    lent = e.lend([b for b in e.free if b not in _ids_of(main.values())][:6])
+    e.view.begin_job(lent)
+    m, view = e.main_layer, e.view
+    collect = hk.collect_misses_shared
+    evicted: list[int] = []
+
+    class Hook:
+        def __getitem__(self, grid):
+            def run(*args, **kwargs):
+                collect[grid](*args, **kwargs)
+                # Main installs other groups into the lane's copy sources.
+                n = int(view.miss_count)
+                for src in view.miss_src[:n].tolist():
+                    if src >= 0:
+                        gid = int(m.slot_owner[src])
+                        m.slot_version[src] += 2
+                        m.slot_owner[src] = e.shape.num_groups - 1 - len(evicted)
+                        m.group_to_slot[gid] = -1
+                        m.hot[src] = 0x5A
+                        evicted.append(src)
+
+            return run
+
+    monkeypatch.setattr(hk, "collect_misses_shared", Hook())
+    with e.lane():
+        _read(e, [("a", 39)])
+    assert evicted and e.stats()[FAIL] == len(evicted) and e.stats()[OK] == 0
+
+
+# ----- roles ----------------------------------------------------------------
+
+
+def test_lend_and_unlend_keep_residents_for_the_handoff():
+    e = _engine()
+    _prefill(e, "a", 0, 40)
+    main = _read(e, [("a", 39)])
+    # Lend IDs that hold main's residents: the lane hits them in place.
+    held = sorted(_ids_of(main.values()))[:4]
+    lent = e.lend(held + [b for b in e.free if b not in held][: 10 - len(held)])
+    assert (e.main_layer.age.view(-1, K)[lent] == 0).all()
+    e.view.begin_job(lent)
+    with e.lane():
+        lane = _read(e, [("a", 39)])
+    kept = {g: s for g, s in main.items() if s // K in lent}
+    assert kept and all(lane[g] == s for g, s in kept.items() if g in lane)
+    assert not _misses(e.view) & set(kept)
+    # The lane prefills L in its slots; unlend hands them to main as is.
+    e.ensure_blocks("L", 30)
+    with e.lane():
+        _prefill(e, "L", 0, 30)
+        lane = _read(e, [("L", 29)])
+    in_lent = {g: s for g, s in lane.items() if s // K in lent}
+    assert in_lent
+    e.settle()
+    clock = int(e.main_layer.clock)
+    assert all(int(e.main_layer.age[s]) == clock for s in in_lent.values())
+    after = _read(e, [("L", 29)])
+    assert all(after[g] == s for g, s in in_lent.items() if g in after)
+    assert not _misses(e.main_store) & set(in_lent)
+    assert e.main_store.check_shared_invariants() == 0
+
+
+def test_claim_unmaps_and_holds_an_odd_version_until_donated():
+    e = _engine()
+    _prefill(e, "a", 0, 40)
+    main = _read(e, [("a", 39)])
+    hid = next(iter(_ids_of(main.values()) - set(e.inuse)))
+    span = slice(hid * K, (hid + 1) * K)
+    groups = [g for g, s in main.items() if s // K == hid]
+    store = e.main_store
+    store.apply_roles([], [hid])
+    assert (store.slot_owner[:, span] == -2).all()
+    assert (store.slot_version[:, span] % 2 == 1).all()
+    assert (store.group_to_slot[0][groups] == -1).all()
+    assert store.check_shared_invariants() == 0
+    store.apply_roles([hid], [])
+    assert (store.slot_owner[:, span] == -1).all()
+    assert (store.slot_version[:, span] % 2 == 0).all()
+
+
+def test_retired_lane_slot_is_an_orphan_only_the_lane_reclaims():
+    e = _engine()
+    e.ensure_blocks("L", 30)
+    lent = e.lend(e.free[:8])
+    e.view.begin_job(lent)
+    with e.lane():
+        _prefill(e, "L", 0, 30)
+        lane = _read(e, [("L", 29)])
+    block = e.blocks["L"][0]
+    gids = {g: s for g, s in lane.items() if g // (KBS // 4) == block}
+    assert gids
+    e.main_store.begin_blocks([block])  # the block is reallocated
+    m = e.main_layer
+    for gid, slot in gids.items():
+        assert int(m.group_to_slot[gid]) == -1 and int(m.slot_owner[slot]) == gid
+    slots = list(gids.values())
+    _prefill(e, "a", 0, 40)
+    _read(e, [("a", 39)])
+    assert (e.main_store.victim_buckets[slots] == 3).all()
+    _prefill(e, "b", 0, 20)
+    with e.lane():
+        _read(e, [("b", 19)])
+    assert (e.view.victim_buckets[slots] == 0).all()
+
+
+@pytest.mark.parametrize("staged", [False, True])
+def test_write_invalidates_a_foreign_copy(staged):
+    e = _engine(staged_writethrough=staged)
+    _prefill(e, "a", 0, 39)
+    _read(e, [("a", 38)])
+    tail = e.blocks["a"][-1] * (KBS // 4) + (38 % KBS) // 4
+    slot = int(e.main_layer.group_to_slot[tail])
+    assert slot >= 0
+    e.lend([slot // K])
+    before = e.main_layer.hot[slot].clone()
+    e.write("a", [39])  # main writes into the group the lane partition holds
+    assert int(e.main_layer.group_to_slot[tail]) == -1
+    assert torch.equal(e.main_layer.hot[slot], before)
+    assert e.stats()[INVALIDATE] == 1
+    after = _read(e, [("a", 39)])
+    assert _lane_part(e, after[tail]) == 0
+
+
+def test_invariant_checker_catches_injected_violations():
+    e = _engine()
+    _prefill(e, "a", 0, 40)
+    main = _read(e, [("a", 39)])
+    store = e.main_store
+    assert store.check_shared_invariants() == 0
+    gid, slot = next(iter(main.items()))
+    store.slot_owner[0, slot] = gid + 1
+    assert store.check_shared_invariants() == 1
+    store.slot_owner[0, slot] = gid
+    store.slot_version[0, slot] += 1
+    assert store.check_shared_invariants() == 1
+    store.slot_version[0, slot] += 1
+    store.lane_part[e.free[0]] = 1
+    assert store.check_shared_invariants() == 1
+
+
+# ----- interleaved prefill lane and main decode (union, staged writes) -------
+
+
+@pytest.mark.parametrize("e4m3", [True, False])
+def test_shared_lane_interleaves_and_hands_over(e4m3):
+    e = SharedLaneEngine(
+        _shared_shape(
+            e4m3,
+            blocks=60,
+            prefill_gather="union",
+            staged_writethrough=True,
+            hot_mode="shared",
+        ),
+        seed=5,
+    )
+    _history(e, reqs=("a",), lengths=(90,))
+    e.decode("a")
+    e.view.begin_job(e.admit("L", 120, 6))
+    for lo in range(0, 120, 20):
+        e.decode("a")
+        with e.lane():
+            e.write("L", list(range(lo, lo + 20)))
+            e.union_step([("L", q) for q in range(lo, lo + 20)])
+        e.check_roles()
+    lent = set(e.lent)
+    layer = e.main_layer
+    resident = {
+        g: int(layer.group_to_slot[g])
+        for b in e.blocks["L"]
+        for g in range(b * (KBS // 4), (b + 1) * (KBS // 4))
+        if int(layer.group_to_slot[g]) // K in lent
+    }
+    assert resident
+    e.settle()
+    e.write("L", [e.length["L"]])
+    e.union_step([("L", e.length["L"] - 1)])
+    # Handoff: the lane's resident groups main read were hits in place.
+    store = e.main_store
+    wanted = set(store.wanted_groups[: int(store.wanted_count)].tolist())
+    hits = wanted & set(resident)
+    assert hits and not _misses(store) & hits
+    assert all(int(layer.group_to_slot[g]) == resident[g] for g in hits)
+    for _ in range(2):
+        e.write("L", [e.length["L"]])
+        e.write("a", [e.length["a"]])
+        e.union_step([("L", e.length["L"] - 1), ("a", e.length["a"] - 1)])

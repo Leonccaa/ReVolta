@@ -52,11 +52,15 @@ class HotCacheMetrics:
 
     Owns 24 device bytes and 24 pinned host bytes. Only the once-a-minute
     snapshot scans slots or queues D2H. Polling its event never synchronizes.
+    ``shared`` (``host_hot_mode=shared``) adds four cumulative counters the
+    hot-map kernels of both streams add to: migrations that succeeded and
+    failed, foreign copies a write unmapped, and orphans reclaimed.
     """
 
-    def __init__(self, device: torch.device) -> None:
-        self.counters = torch.zeros(3, dtype=torch.int64, device=device)
-        self.host = torch.zeros(3, dtype=torch.int64, pin_memory=device.type == "cuda")
+    def __init__(self, device: torch.device, shared: bool = False) -> None:
+        n = 7 if shared else 3
+        self.counters = torch.zeros(n, dtype=torch.int64, device=device)
+        self.host = torch.zeros(n, dtype=torch.int64, pin_memory=device.type == "cuda")
         self.device = device
         self.event: torch.cuda.Event | None = None
         self.pending: int | None = None
@@ -71,15 +75,12 @@ class HotCacheMetrics:
     def count(self, store) -> None:
         hot_count_gather[(1,)](store.wanted_count, store.miss_count, self.counters)
 
-    def harvest(
-        self, step: int, owner: torch.Tensor
-    ) -> tuple[int, int, int, int] | None:
+    def harvest(self, step: int, owner: torch.Tensor) -> tuple[int, ...] | None:
         result = None
         if self.pending is not None:
             if self.event is not None and not self.event.query():
                 return None
-            wanted, misses, valid = self.host.tolist()
-            result = (self.pending, wanted, misses, valid)
+            result = (self.pending, *self.host.tolist())
             self.pending = None
         now = time.monotonic()
         if now >= self.next_snapshot:

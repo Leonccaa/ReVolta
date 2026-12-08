@@ -93,6 +93,12 @@ class SharedRegionStep:
     """IDs whose slots join the hot region (retire their groups, owner -1)."""
     claim: list[int] = field(default_factory=list)
     """IDs whose slots leave the hot region (unmap, owner -2), before zeroing."""
+    lend: list[int] = field(default_factory=list)
+    """``host_hot_mode=shared``: IDs whose slots move to the prefill lane's
+    partition (residents stay). In ``lend`` mode lent IDs are claims."""
+    unlend: list[int] = field(default_factory=list)
+    """``host_hot_mode=shared``: IDs back from the lane's partition after
+    their job settled (residents stay). In ``lend`` mode, donations."""
     hot_slots: int = 0
     """U_step: hot slots per layer available during this step."""
     floor_slots: int = 0
@@ -102,6 +108,8 @@ class SharedRegionStep:
 class HistoryBlockPool(BlockPool):
     slots_per_block = 0
     """k: hot slots per history ID page; 0 keeps the static page ownership hot pool."""
+    hot_mode = "lend"
+    """``lend`` or ``shared``: how lane IDs appear in the step's roles."""
     value_observer: Callable[[bytes], None] | None = None
     """value arbitration: told every unreferenced cached ID that gives up its prefix
     (value, allocation, floor or host reclaim), as the offload key of its
@@ -137,6 +145,7 @@ class HistoryBlockPool(BlockPool):
         *,
         min_floor_slots: int = 0,
         index_cache_target: int | None = None,
+        hot_mode: str = "lend",
     ) -> None:
         """Lend unhashed free ID pages to the hot region.
 
@@ -148,6 +157,7 @@ class HistoryBlockPool(BlockPool):
         if slots_per_block < 1 or min_floor_slots < 0:
             raise ValueError("Invalid shared-region geometry")
         self.slots_per_block = slots_per_block
+        self.hot_mode = hot_mode
         self.min_floor_slots = min_floor_slots
         self.floor_slots = min_floor_slots
         usable = self.num_gpu_blocks - 1
@@ -181,6 +191,10 @@ class HistoryBlockPool(BlockPool):
         self._dirty: set[int] = set()
         self._lane_lent: dict[int, list[KVCacheBlock]] = {}
         """Prefill lane job -> DONATED IDs lent as its hot slots."""
+        self._lane_ids: set[int] = set()
+        """IDs lent to any lane job (``host_hot_mode=shared`` roles)."""
+        self.device_lane = bytearray(self.num_gpu_blocks)
+        """Worker view (shared mode): 1 = in the lane's partition."""
         self.keep_hids: frozenset[int] = frozenset()
         self.stats = {
             "cached_evicted_for_value": 0,
@@ -421,6 +435,7 @@ class HistoryBlockPool(BlockPool):
         queue until ``return_lane``. Call before the request's allocation."""
         blocks = self.donated_queue.popleft_n(num_blocks)
         self._lane_lent[job_id] = blocks
+        self._lane_ids.update(b.block_id for b in blocks)
         self._dirty.update(b.block_id for b in blocks)
         # Not charged to the admission ledger: Host KV pools are always
         # physically segmented, so admission reads this pool's queues, which
@@ -431,6 +446,7 @@ class HistoryBlockPool(BlockPool):
         """Return a job's lent IDs once every rank has reported the job;
         the next roles donate them back to the main hot region."""
         blocks = self._lane_lent.pop(job_id)
+        self._lane_ids.difference_update(b.block_id for b in blocks)
         self.donated_queue.append_n(blocks)
         self._dirty.update(b.block_id for b in blocks)
 
@@ -445,8 +461,30 @@ class HistoryBlockPool(BlockPool):
         # Every membership change marks the ID dirty, so only dirty IDs can
         # differ from the worker view.
         donated = self.donated_queue.member
+        shared = self.hot_mode == "shared"
         for hid in sorted(self._dirty):
             free = bool(donated[hid])
+            if shared:
+                # Lane IDs are neither free nor claimed on the worker: they
+                # only move partitions. An unlent ID is a donated one there
+                # (then claimed if no longer free); a lent one is donated
+                # first. The worker applies unlend, donate, claim, lend.
+                lane = hid in self._lane_ids
+                if self.device_lane[hid] and not lane:
+                    step.unlend.append(hid)
+                    self.device_lane[hid] = 0
+                    self.device_free[hid] = 1
+                    self.num_device_free += 1
+                elif lane:
+                    if not self.device_lane[hid]:
+                        if self.device_free[hid]:
+                            self.num_device_free -= 1
+                        else:
+                            step.donate.append(hid)
+                        step.lend.append(hid)
+                        self.device_free[hid] = 0
+                        self.device_lane[hid] = 1
+                    continue
             if free != bool(self.device_free[hid]):
                 (step.donate if free else step.claim).append(hid)
                 self.device_free[hid] = int(free)

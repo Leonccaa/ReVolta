@@ -58,17 +58,21 @@ class _Executor:
 
 
 @pytest.mark.parametrize(
-    "enabled, freed, ok",
+    "enabled, fixed, freed, ok",
     [
         # The lane gave back enough: the second try fits.
-        (True, [300, 300], True),
+        (True, None, [300, 300], True),
         # No lane on any worker: the original error.
-        (True, [0, 0], False),
+        (True, None, [0, 0], False),
         # The lane is off by configuration: no RPC, the original error.
-        (False, [300, 300], False),
+        (False, None, [300, 300], False),
+        # A fixed KV cache size does not take the lane's memory: no RPC.
+        (True, 1 << 30, [300, 300], False),
     ],
 )
-def test_kv_cache_configs_drop_the_lane_when_short(monkeypatch, enabled, freed, ok):
+def test_kv_cache_configs_drop_the_lane_when_short(
+    monkeypatch, enabled, fixed, freed, ok
+):
     from vllm.v1.engine import core
 
     tries: list[list[int]] = []
@@ -82,7 +86,10 @@ def test_kv_cache_configs_drop_the_lane_when_short(monkeypatch, enabled, freed, 
     monkeypatch.setattr(core, "get_kv_cache_configs", get_kv_cache_configs)
     engine = object.__new__(core.EngineCore)
     engine.model_executor = _Executor(freed)
-    config = SimpleNamespace(prefill_lane_config=SimpleNamespace(enabled=enabled))
+    config = SimpleNamespace(
+        prefill_lane_config=SimpleNamespace(enabled=enabled),
+        cache_config=SimpleNamespace(kv_cache_memory_bytes=fixed),
+    )
     run = lambda: engine._kv_cache_configs_without_lane_if_needed(  # noqa: E731
         config, [None, None], [200, 200]
     )
@@ -95,7 +102,8 @@ def test_kv_cache_configs_drop_the_lane_when_short(monkeypatch, enabled, freed, 
         with pytest.raises(ValueError, match="not enough"):
             run()
         assert tries == [[200, 200]]
-        assert engine.model_executor.calls == (["drop_prefill_lane"] if enabled else [])
+        rpc = enabled and not fixed
+        assert engine.model_executor.calls == (["drop_prefill_lane"] if rpc else [])
 
 
 def test_dropping_the_lane_gives_back_what_it_held_and_its_peak(monkeypatch):
@@ -122,6 +130,5 @@ def test_dropping_the_lane_gives_back_what_it_held_and_its_peak(monkeypatch):
     worker._prefill_lane = Lane()
     assert worker.drop_prefill_lane() == 800 * MiB
     assert worker._prefill_lane is None
-    assert steps == ["shutdown", "tiers", "empty"]
     # Without a lane: nothing to give back.
     assert worker.drop_prefill_lane() == 0

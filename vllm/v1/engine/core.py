@@ -327,7 +327,6 @@ class EngineCore:
         # environment variable overrides after this point)
         enable_envs_cache()
 
-    @instrument(span_name="Prepare model")
     def _kv_cache_configs_without_lane_if_needed(
         self,
         vllm_config: VllmConfig,
@@ -343,7 +342,11 @@ class EngineCore:
                 vllm_config, kv_cache_specs, available_gpu_memory
             )
         except ValueError as error:
-            if not vllm_config.prefill_lane_config.enabled:
+            # A fixed KV cache size does not take the lane's memory from it.
+            if (
+                not vllm_config.prefill_lane_config.enabled
+                or vllm_config.cache_config.kv_cache_memory_bytes
+            ):
                 raise
             freed = self.model_executor.collective_rpc("drop_prefill_lane")
             if not any(freed):
@@ -363,6 +366,7 @@ class EngineCore:
                 vllm_config, kv_cache_specs, available_gpu_memory
             )
 
+    @instrument(span_name="Prepare model")
     def _initialize_kv_caches(self, vllm_config: VllmConfig) -> KVCacheConfig:
         start = time.time()
 

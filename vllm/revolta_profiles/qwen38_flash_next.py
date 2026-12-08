@@ -323,5 +323,14 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
         return True
 
     @classmethod
+    def kernel_config_defaults(cls, vllm_config: "VllmConfig") -> dict[str, Any]:
+        """The paged H6 decode reader with DCP1 (INT8 or FP16, GPU or Host KV).
+
+        Its admission still checks the six-head, one-KV-head geometry."""
+        if vllm_config.parallel_config.decode_context_parallel_size == 1:
+            return {"sm70_qsa_paged_h6_dcp1": True}
+        return {}
+
+    @classmethod
     def mm_limits_default(cls) -> dict[str, int] | None:
         return cls.MM_LIMITS

@@ -478,6 +478,7 @@ PROFILE_KERNEL_FIELDS = (
     "sm70_qsa_input_batch",
     "sm70_hc_down_fixed_order",
     "sm70_hc_single_copy",
+    "sm70_qsa_paged_h6_dcp1",
 )
 """Tri-state kernel fields that profiles fill through apply_kernel_defaults."""
 

@@ -1306,7 +1306,7 @@ def test_lane_runner_takes_its_own_sp_view(monkeypatch, main_sp, has_hook, expec
     calls: list[str] = []
     model = SimpleNamespace()
     if has_hook:
-        model.prepare_hc_sp_lane_model = lambda: calls.append("lane view")
+        model.prepare_hc_sp_lane_model = lambda sizes: calls.append("lane view")
     runner = object.__new__(PrefillLaneRunner)
     runner.main = SimpleNamespace(
         model=model, _hc_sp_enabled=main_sp, _ple_offload_connector=None

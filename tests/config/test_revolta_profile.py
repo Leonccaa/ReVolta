@@ -2832,7 +2832,7 @@ def test_lane_main_coresident_sms(profile_name, expected, chunk, mode):
     ctx = RevoltaProfileContext(
         is_sm70=True, admitted=True, interconnect_mode=mode, serving=True
     )
-    assert profile[profile_name].prefill_lane_defaults(ctx) == {
-        "main_coresident_sms": expected,
-        "chunk_tokens": chunk,
-    }
+    lane = {"main_coresident_sms": expected, "chunk_tokens": chunk}
+    if profile_name == "qwen4":
+        lane["max_jobs"] = 16
+    assert profile[profile_name].prefill_lane_defaults(ctx) == lane

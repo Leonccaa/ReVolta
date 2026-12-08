@@ -137,6 +137,12 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         return {
             "main_coresident_sms": 1,
             "chunk_tokens": 8192,
+            # Long prompts take turns in the lane instead of prefilling on the
+            # main path (capped at max_num_seqs). Four PCIe V100s, FP8 TP4,
+            # two 48-64K prefills and four 6-10K decodes: decode TPOT median
+            # 137.7 ms with one lane job, 9.2 with four, 6.9 with sixteen;
+            # medium-prompt first token 10.8, 7.0 and 7.6 s.
+            "max_jobs": 16,
         }
 
     @classmethod

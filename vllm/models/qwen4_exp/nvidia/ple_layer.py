@@ -28,11 +28,12 @@ from vllm.config import (
     get_current_vllm_config,
     get_current_vllm_config_or_none,
 )
+from vllm.config.kernel import Sm70PleTuningConfig
 from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.ple.ngram import (
-    SM70_PLE_NGRAM,
+    Sm70PLENgramCapability,
     sm70_ple_ngram_ids,
 )
 from vllm.model_executor.layers.linear import ReplicatedLinear
@@ -1309,6 +1310,8 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
         self._disk_shard_pointers: list[int] = []
         self._disk_mapped_paths: set[str] = set()
         runtime = get_current_vllm_config_or_none()
+        tuning = runtime.kernel_config.sm70_ple_tuning if runtime is not None else None
+        self._sm70_ple_ngram = Sm70PLENgramCapability(tuning or Sm70PleTuningConfig())
         self._release_disk_pages = bool(
             getattr(
                 getattr(runtime, "kernel_config", None), "ple_disk_release_pages", False
@@ -1641,7 +1644,7 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
             and self.ngram_size == 3
             and self.heads_per_ngram == 8
         ):
-            reason = SM70_PLE_NGRAM.reason(
+            reason = self._sm70_ple_ngram.reason(
                 input_ids,
                 query_start_loc,
                 ngram_context,
@@ -1664,10 +1667,10 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
 
         if (
             is_offload_process()
-            and num_tokens <= 16
             and self.ngram_size == 3
             and self.heads_per_ngram == 8
             and self.ngram_heads == 16
+            and num_tokens <= self._sm70_ple_ngram.tuning.ngram_cpu_max_tokens
             and self.layer_multipliers.numel() == 3
             and self.ngram_heads_vocab_sizes.numel() == 16
             and self.ngram_heads_offsets.numel() == 16
@@ -2793,6 +2796,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         hidden_size = x_spec.size(-1)
         # The native rollback clamp comes from the physical state width. DSD
         # narrows the segments in spec_query_start_loc, not that clamp.
+        # The native launcher caps the batch at 8 requests and 64 rows.
         if (
             envs.VLLM_SM70_MTP_PLE_CONV
             and 1 <= num_reqs <= 8

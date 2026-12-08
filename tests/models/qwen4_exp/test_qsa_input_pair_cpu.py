@@ -13,6 +13,7 @@ from vllm.compilation.sm70_decode_graph import sm70_decode_graph_compilation
 from vllm.config import KernelConfig
 from vllm.models.qwen4_exp.nvidia import indexer_qsa, qsa
 from vllm.models.qwen4_exp.nvidia import sm70_fp16_gemv as gemv
+from vllm.models.qwen4_exp.nvidia.ops.sm70_qsa_tuning import sm70_qsa_tuning
 
 
 @pytest.fixture
@@ -235,6 +236,7 @@ def test_h4_decode_graph_leaves_prepare_dispatch_to_attention_op(monkeypatch):
     monkeypatch.setattr(qsa, "current_platform", NS(opaque_attention_op=lambda: False))
     monkeypatch.setattr(qsa, "qwen4_exp_qsa_with_output", attention_call)
     owner = NS(
+        sm70_qsa_tuning=sm70_qsa_tuning(None),
         qkv_proj=lambda _: (qkv, None),
         indexer=NS(index_qk_proj=NS()),
         num_heads=4,

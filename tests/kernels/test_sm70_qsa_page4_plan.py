@@ -290,7 +290,7 @@ def test_mixed_grouped_and_xqa_tail_is_allocation_invariant(
     from vllm.models.qwen4_exp.nvidia.ops import qsa
 
     monkeypatch.setattr(qsa, "_SM70_QSA_XQA_PAGE4", True)
-    monkeypatch.setattr(qsa, "_SM70_QSA_XQA_PAGE4_MIN_ROWS", 64)
+    monkeypatch.setattr(qsa.envs, "VLLM_SM70_QSA_XQA_PAGE4_MIN_ROWS", "64")
     monkeypatch.setattr(qsa, "_SM70_QSA_GROUPED_PAGE4", True)
     calls = []
     grouped = qsa._qsa_sparse_paged_attention_sm70_grouped_page4

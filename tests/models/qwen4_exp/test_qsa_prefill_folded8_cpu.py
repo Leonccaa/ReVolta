@@ -192,7 +192,9 @@ def test_indexer_projects_only_owned_q_rows_on_peer_prefill(monkeypatch):
         indexer_qsa, "hc_prefill_input_linear", lambda x, layer: layer(x)
     )
     _route_setup(monkeypatch)
-    monkeypatch.setattr(qsa, "_SM70_INDEXER_CUBLAS_MIN_SCORE_ELEMENTS", 1024**2)
+    monkeypatch.setattr(
+        qsa.envs, "VLLM_SM70_QSA_INDEXER_CUBLAS_MIN_SCORE_ELEMENTS", str(1024**2)
+    )
 
     prepare = Mock()
     select = Mock(side_effect=lambda *args, **kw: args[8])
@@ -313,6 +315,7 @@ def test_sharded_mtp_draft_mixed_prefill_routes_all_rows(monkeypatch):
     speculator.supports_mm_inputs = False
     speculator.vllm_config = NS(
         parallel_config=NS(data_parallel_size=1),
+        kernel_config=KernelConfig(),
         compilation_config=NS(
             fast_moe_cold_start=False,
             static_forward_context={},
@@ -386,7 +389,9 @@ def test_real_select_route_boundaries(monkeypatch, rows, split, folded):
 
 def _route_setup(monkeypatch, min_rows=512):
     monkeypatch.setattr(qsa, "_SM70_INDEXER_CUBLAS", True)
-    monkeypatch.setattr(qsa, "_SM70_INDEXER_CUBLAS_MIN_ROWS", min_rows)
+    monkeypatch.setattr(
+        qsa.envs, "VLLM_SM70_QSA_INDEXER_CUBLAS_MIN_ROWS", str(min_rows)
+    )
     monkeypatch.setattr(qsa.current_platform, "is_device_capability", lambda *_: True)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(

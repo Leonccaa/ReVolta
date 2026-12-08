@@ -8,6 +8,7 @@ import pytest
 import torch
 
 import vllm.envs as envs
+from vllm.config import KernelConfig
 from vllm.forward_context import set_forward_context
 from vllm.models.qwen4_exp.nvidia import indexer_qsa
 from vllm.models.qwen4_exp.nvidia.ops import qsa, qsa_shared_key
@@ -107,15 +108,23 @@ def test_flag_and_device_gate(monkeypatch):
 
 @pytest.mark.parametrize(
     "uniform,world,expected",
-    [(True, 1, "batched"), (False, 1, "segment"), (True, 2, "segment")],
+    [
+        (True, 1, "batched"),
+        (False, 1, "segment"),
+        (True, 2, "segment"),
+        (True, 1, "segment_over_native_limit"),
+    ],
 )
 @pytest.mark.parametrize("int8", [False, True])
 def test_indexer_decode_score_routing(monkeypatch, uniform, world, expected, int8):
     # Exercise the actual indexer -> selection -> batched admission path. Only
     # projection, cache update, CUDA launches, and the DCP merge are substitutes.
-    rows, requests = 48, 8
+    over_native_limit = expected == "segment_over_native_limit"
+    rows, requests = (33, 33) if over_native_limit else (48, 8)
     starts = torch.tensor(
-        list(range(0, 49, 6)) if uniform else [0, 4, 12, 18, 24, 30, 36, 42, 48],
+        list(range(0, rows + 1, rows // requests))
+        if uniform
+        else [0, 4, 12, 18, 24, 30, 36, 42, 48],
         dtype=torch.int32,
     )
     counts = starts[1:] - starts[:-1]
@@ -200,6 +209,11 @@ def test_indexer_decode_score_routing(monkeypatch, uniform, world, expected, int
     monkeypatch.setattr(qsa, "expand_qsa_block_indices_cuda", lambda *a: a[-1])
     config = NS(
         parallel_config=NS(data_parallel_size=1),
+        kernel_config=KernelConfig(
+            sm70_qsa_tuning={"request_segments_min_rows_per_request": 1}
+            if over_native_limit
+            else None,
+        ),
         compilation_config=NS(
             fast_moe_cold_start=False,
             static_forward_context={},
@@ -211,7 +225,7 @@ def test_indexer_decode_score_routing(monkeypatch, uniform, world, expected, int
             indexer, torch.empty(rows, 1), positions
         )
     assert result.shape == (rows, 2051)
-    assert calls == [expected]
+    assert calls == ["segment" if over_native_limit else expected]
 
 
 def test_flag_default_off(monkeypatch):

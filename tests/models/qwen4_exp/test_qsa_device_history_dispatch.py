@@ -19,6 +19,7 @@ from vllm.models.qwen4_exp.nvidia.ops.qsa_device_history import (
     load_qsa_device_history,
     qsa_device_history_workspace,
 )
+from vllm.models.qwen4_exp.nvidia.ops.sm70_qsa_tuning import sm70_qsa_tuning
 from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSAFlashAttentionImpl
 from vllm.triton_utils import triton
 from vllm.v1.attention.backends.flash_attn import FlashAttentionMetadata
@@ -150,6 +151,7 @@ def _rank_forward(inputs, rank, monkeypatch, interleave):
     gate = torch.zeros_like(query)
     output = torch.empty_like(query)
     layer = SimpleNamespace(
+        sm70_qsa_tuning=sm70_qsa_tuning(None),
         qsa_dcp_sharded=True,
         topk_indices_buffer=selection,
         dcp_local_indices_buffer=torch.empty_like(selection),
@@ -332,6 +334,7 @@ def test_history_reserves_configured_capture_width(monkeypatch, rows, heads, hos
     reserve = Mock()
     monkeypatch.setattr(qsa_owner, "qsa_gpu_history_workspace", reserve)
     layer = SimpleNamespace(
+        sm70_qsa_tuning=sm70_qsa_tuning(None),
         qsa_dcp_sharded=False,
         indexer=SimpleNamespace(output_width=WIDTH),
         sm70_qsa_device_history=not host,
@@ -400,6 +403,7 @@ def test_gpu_history_dispatch(rows, heads, dtype, enabled, prefill, hits, monkey
     positions = torch.full((rows + 1,), 38, dtype=torch.int64)
     lengths = torch.tensor([39], dtype=torch.int32)
     layer = SimpleNamespace(
+        sm70_qsa_tuning=sm70_qsa_tuning(None),
         topk_indices_buffer=indices,
         sm70_qsa_device_history=enabled,
         sm70_qsa_prefill_page4=False,
@@ -502,6 +506,7 @@ def test_h4_mtp_retained_selection_keeps_main_kv_write(
     selection = torch.full((1, WIDTH), -1, dtype=torch.int32)
     selection[0, :3] = torch.tensor([36, 37, 38], dtype=torch.int32)
     owner = SimpleNamespace(
+        sm70_qsa_tuning=sm70_qsa_tuning(None),
         layer_name="qsa",
         indexer=indexer,
         kv_cache=torch.empty(1),
@@ -576,6 +581,7 @@ def test_h4_mtp_prepare_writes_every_row_before_last_row_selection(
     indexer.output_width = WIDTH
     indexer.raw_key_cache.prefix = "raw"
     owner = SimpleNamespace(
+        sm70_qsa_tuning=sm70_qsa_tuning(None),
         layer_name="qsa",
         indexer=indexer,
         kv_cache=cache,

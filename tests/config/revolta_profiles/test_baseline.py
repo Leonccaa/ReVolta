@@ -97,8 +97,6 @@ def skip_reason(family, quant, method, placement, dtype):
         return "checkpoint format outside model scope"
     if family == "hy4" and method != "none":
         return "Hy4 uses DFly2, outside the requested methods"
-    if placement == "host" and family == "qwen4":
-        return "Qwen4-35B-A3B Host KV unsupported"
     if family == "hy4" and dtype not in (
         "auto",
         "float16",

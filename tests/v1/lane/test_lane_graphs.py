@@ -1,0 +1,418 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Prefill lane: the full tier's piecewise CUDA graphs (CPU checks)."""
+
+import contextlib
+import functools
+import logging
+import random
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed import parallel_state as ps
+from vllm.forward_context import BatchDescriptor
+from vllm.v1.lane import prefill
+from vllm.v1.lane.jobs import (
+    MIN_LANE_CHUNK_TOKENS,
+    LaneJob,
+    full_tier_chunk_sizes,
+    next_chunk_end,
+    plan_chunks,
+)
+from vllm.v1.lane.prefill import PrefillLane, PrefillLaneRunner
+
+MiB = 1 << 20
+PW, NONE = CUDAGraphMode.PIECEWISE, CUDAGraphMode.NONE
+
+
+@pytest.fixture
+def should_do_global_cleanup_after_test() -> bool:
+    return False  # CPU-only tests
+
+
+@pytest.mark.parametrize(
+    "full, limit, block, sizes",
+    [
+        # Qwen4: both tiers 8192, state block 1072.
+        (8192, 8192, 1072, [1072 * k for k in range(1, 8)]),
+        # Restricted tier under one block: it plans half blocks, which the
+        # full tier merges into odd multiples of 536 too.
+        (8192, 1000, 1072, [536 * k for k in range(1, 16)]),
+        # QFN: 4896 restricted, 8192 full, state block 1632.
+        (8192, 4896, 1632, [1632 * k for k in range(1, 6)]),
+    ],
+)
+def test_full_tier_chunk_sizes(full, limit, block, sizes):
+    assert full_tier_chunk_sizes(full, limit, block) == sizes
+
+
+@pytest.mark.parametrize("block", [1072, 1632])
+def test_unplannable_state_blocks_capture_nothing(caplog_vllm, block):
+    # chunk_tokens=257: a state block cut into equal parts of at most 257
+    # tokens leaves parts under the lane's minimum.
+    assert full_tier_chunk_sizes(8192, 257, block) == []
+    main = _main()
+    main.vllm_config.cache_config.mamba_block_size = block
+    with caplog_vllm.at_level(logging.INFO):
+        assert prefill._full_tier_graph_sizes(main, (257, 8192)) == []
+    assert "no CUDA graphs" in caplog_vllm.text
+
+
+@pytest.mark.parametrize("full, limit, block", [(8192, 8192, 1072), (8192, 1000, 1072)])
+def test_full_tier_forwards_are_all_captured_sizes(full, limit, block):
+    # Jobs from and to state checkpoints, tiers changing between forwards
+    # as _run_job does: every full-tier forward has a captured size.
+    sizes = set(full_tier_chunk_sizes(full, limit, block))
+    rng = random.Random(0)
+    for _ in range(200):
+        start = rng.randrange(0, 20) * block
+        end = start + rng.randrange(1, 60) * block
+        chunks = plan_chunks(start, end, limit=limit, state_block_size=block)
+        i = 0
+        while i < len(chunks):
+            on_full = rng.random() < 0.5
+            j = next_chunk_end(chunks, i, full if on_full else limit)
+            if on_full:
+                assert chunks[j - 1][1] - chunks[i][0] in sizes
+            i = j
+
+
+def _main(cuda_graphs=True, backend="peer_copy", tp=4, sp=True, align=True):
+    return SimpleNamespace(
+        vllm_config=SimpleNamespace(
+            prefill_lane_config=SimpleNamespace(
+                cuda_graphs=cuda_graphs, comm_backend=backend
+            ),
+            parallel_config=SimpleNamespace(tensor_parallel_size=tp),
+            cache_config=SimpleNamespace(
+                mamba_cache_mode="align" if align else "none",
+                mamba_block_size=1072 if align else None,
+            ),
+        ),
+        _hc_sp_enabled=sp,
+        model=SimpleNamespace(prepare_hc_sp_lane_model=None),
+    )
+
+
+@pytest.mark.parametrize(
+    "kwargs, reason",
+    [
+        ({"backend": "nccl"}, "comm_backend is nccl"),
+        ({"tp": 2}, "TP is not 4"),
+        ({"sp": False}, "sequence-parallel view"),
+        ({"align": False}, "no state blocks"),
+    ],
+)
+def test_graphs_off_where_they_cannot_run(caplog_vllm, kwargs, reason):
+    with caplog_vllm.at_level(logging.INFO):
+        assert prefill._full_tier_graph_sizes(_main(**kwargs), (8192, 8192)) == []
+    assert "no CUDA graphs" in caplog_vllm.text and reason in caplog_vllm.text
+
+
+def test_graph_sizes_when_on(caplog_vllm):
+    with caplog_vllm.at_level(logging.INFO):
+        assert prefill._full_tier_graph_sizes(_main(), (8192, 8192)) == [
+            1072 * k for k in range(1, 8)
+        ]
+        assert prefill._full_tier_graph_sizes(_main(False), (8192, 8192)) == []
+    assert "no CUDA graphs" not in caplog_vllm.text
+
+
+def _context(num_tokens):
+    return SimpleNamespace(
+        additional_kwargs={"qsa_has_prefill": False},
+        batch_descriptor=BatchDescriptor(num_tokens=num_tokens),
+        cudagraph_runtime_mode=NONE,
+    )
+
+
+@pytest.mark.parametrize(
+    "tier_mode, tokens, mode, prefill_semantics",
+    [
+        # Full tier, a captured size: capture or replay.
+        (PW, 2144, PW, True),
+        # Full tier, a size never captured: eager.
+        (PW, 2000, NONE, True),
+        # The full tier's eager warm-ups.
+        (NONE, 2144, NONE, True),
+        # Restricted tiers, or no graphs: untouched.
+        (None, 2144, NONE, False),
+    ],
+)
+def test_forward_context_of_full_tier_forwards(
+    tier_mode, tokens, mode, prefill_semantics
+):
+    runner = object.__new__(PrefillLaneRunner)
+    runner.graph_sizes = frozenset([1072, 2144])
+    runner.full_tier_mode = tier_mode
+    ctx = _context(tokens)
+    runner._prepare_forward_context(ctx)
+    assert ctx.cudagraph_runtime_mode == mode
+    assert ctx.batch_descriptor == BatchDescriptor(num_tokens=tokens)
+    assert ctx.additional_kwargs["qsa_has_prefill"] is prefill_semantics
+    assert ctx.additional_kwargs.get("prefill_capture", False) is prefill_semantics
+
+
+def test_full_tier_forwards_take_the_sp_view_at_any_size():
+    runner = object.__new__(PrefillLaneRunner)
+    runner._hc_sp_enabled = True
+    assert runner.hc_sp_min_tokens == 4096
+    runner.full_tier_mode = PW
+    assert runner.hc_sp_min_tokens == MIN_LANE_CHUNK_TOKENS
+    runner.full_tier_mode = NONE
+    assert runner.hc_sp_min_tokens == MIN_LANE_CHUNK_TOKENS
+
+
+@pytest.mark.parametrize(
+    "capturing, kwargs, expected",
+    [
+        (False, {"qsa_has_prefill": True}, True),
+        (False, {"qsa_has_prefill": False}, False),
+        # Other captures (the main path's) record decode semantics.
+        (True, {"qsa_has_prefill": True}, False),
+        # The lane's captures of prefill chunks.
+        (True, {"qsa_has_prefill": True, "prefill_capture": True}, True),
+    ],
+)
+def test_batch_has_prefill_in_captures(monkeypatch, capturing, kwargs, expected):
+    from vllm.models.qwen4_exp.nvidia import sm70_fp16_hc as hc
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    monkeypatch.setattr(hc, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(
+        hc, "get_forward_context", lambda: SimpleNamespace(additional_kwargs=kwargs)
+    )
+    assert bool(hc._batch_has_prefill()) is expected
+
+
+class _Stream:
+    def wait_stream(self, other):
+        pass
+
+    def synchronize(self):
+        pass
+
+
+def test_jobs_run_graphs_on_the_full_tier_only(monkeypatch):
+    # Idle, then a decode arrives, then it is gone.
+    loads = [0, 1, 0, 0]
+    tiers = [
+        SimpleNamespace(sms=80, stream=_Stream()),
+        SimpleNamespace(sms=48, stream=_Stream()),
+    ]
+    lane = object.__new__(PrefillLane)
+    lane.tiers = tiers
+    lane._comm_timer = None
+    lane.scope = SimpleNamespace(stream=tiers[0].stream)
+    lane.chunk_limit, lane.full_chunk_limit = 2144, 8192
+    lane.main_load = loads[0]
+    seen = []
+
+    def run_chunk(new_req, lo, hi):
+        seen.append((hi - lo, lane.runner.full_tier_mode))
+        lane.main_load = loads[min(len(seen), len(loads) - 1)]
+
+    lane.runner = SimpleNamespace(
+        host_history=None,
+        state_block_size=1072,
+        graph_sizes=frozenset(full_tier_chunk_sizes(8192, 2144, 1072)),
+        full_tier_mode=None,
+        run_chunk=run_chunk,
+        enter_job=lambda job_id, hot_ids: None,
+        end_job=lambda job_id: None,
+        _remove_request=lambda req_id: None,
+    )
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: contextlib.nullcontext())
+    monkeypatch.setattr(ps, "get_tp_group", lambda: SimpleNamespace(world_size=1))
+    job = LaneJob(
+        job_id=0,
+        new_req=SimpleNamespace(req_id="L", num_computed_tokens=0),
+        end=1072 * 17,
+    )
+    for _ in lane._run_job(job):
+        pass
+    assert seen == [(7504, PW), (2144, None), (7504, PW), (1072, PW)]
+
+
+@pytest.mark.parametrize("replay_peak_mib, ready", [(1000, True), (1100, False)])
+def test_startup_warms_up_then_captures_into_its_own_pool(
+    monkeypatch, replay_peak_mib, ready
+):
+    # Eager warm-ups of every size to capture (prefill semantics, the SP
+    # view), the restricted tier's, then freeze, then the captures, largest
+    # first, into the lane's pool, then a first replay of each; kept counts
+    # what the device lost, the peak includes the first replays'.
+    monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda d: (1 << 40, 0))
+    monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda d: 0)
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: contextlib.nullcontext())
+    monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
+    monkeypatch.setattr(prefill, "_max_rank", lambda value: value)
+    used = iter([1000 * MiB, 1300 * MiB])
+    monkeypatch.setattr(prefill, "_device_used", lambda d: next(used))
+    events: list = []
+
+    def own_pool(config):
+        events.append(("pool", config))
+        return 3
+
+    monkeypatch.setattr(prefill, "_use_own_graph_pool", own_pool)
+    stream = _Stream()
+    lane = object.__new__(PrefillLane)
+    lane.tiers = [
+        SimpleNamespace(sms=80, total_sms=80, stream=stream),
+        SimpleNamespace(sms=48, total_sms=80, stream=stream),
+    ]
+    lane._comm_timer = None
+    lane.main = SimpleNamespace(
+        device=torch.device("cpu"),
+        host_history=None,
+        vllm_config=SimpleNamespace(
+            prefill_lane_config=SimpleNamespace(enabled_by_default=True)
+        ),
+    )
+    lane.post_kv_reserve = 512
+    lane.graphs_mib = 0
+    lane.prebuilt_bytes = 0
+    lane.tiers_ran_before_kv = False
+    lane.activation_peak = 800 * MiB
+    lane.main_headroom = 0
+    lane.hang_timeout_s = 0
+    lane.comm_timing = False
+    lane.chunk_limit = lane.full_chunk_limit = 8192
+    lane._post_kv_placeholder = torch.empty(1)
+    lane.scope = SimpleNamespace(
+        stream=stream,
+        reserved_bytes=lambda: 0,
+        freeze=lambda: events.append("freeze"),
+    )
+    lane.workspace = SimpleNamespace(lock=lambda: events.append("lock"))
+    runner = SimpleNamespace(
+        state_block_size=1072,
+        graph_sizes=frozenset([1072, 2144, 3216]),
+        graph_compilation="lane config",
+        full_tier_mode=None,
+        init_kv_cache_from_main=lambda n: None,
+    )
+
+    def warmup(num_tokens, profile):
+        events.append(("eager", num_tokens, runner.full_tier_mode))
+        return 900 * MiB
+
+    runner.warmup = warmup
+
+    def sp_warmup(num_tokens, profile):
+        events.append(("sp", num_tokens, runner.full_tier_mode))
+        return 900 * MiB
+
+    runner._warmup_chunk = sp_warmup
+    graph_runs: set[int] = set()
+
+    def run_graphs(num_tokens):
+        replay = num_tokens in graph_runs
+        graph_runs.add(num_tokens)
+        events.append(("replay" if replay else "capture", num_tokens))
+        return replay_peak_mib * MiB if replay and num_tokens == 2144 else 0
+
+    runner.run_graphs = run_graphs
+    lane.runner = runner
+    lane.runtime = SimpleNamespace(call=lambda fn: fn(), serve=lambda: None)
+    shut = []
+    lane.shutdown = lambda: shut.append(True)
+    # 300 MiB kept + (replay peak - 800 MiB profiled peak) against 512 MiB.
+    assert lane.finish_setup() is ready
+    assert shut == ([] if ready else [True])
+    restricted = [("eager", n, None) for n in [8192, *(1072 * k for k in range(1, 8))]]
+    assert events == [
+        ("eager", 8192, NONE),
+        ("sp", 1072, NONE),
+        ("sp", 2144, NONE),
+        ("sp", 3216, NONE),
+        *restricted,
+        "freeze",
+        "lock",
+        ("pool", "lane config"),
+        ("capture", 3216),
+        ("capture", 2144),
+        ("capture", 1072),
+        ("replay", 1072),
+        ("replay", 2144),
+        ("replay", 3216),
+    ]
+    assert runner.full_tier_mode is None
+
+
+def test_lane_graphs_get_their_own_pool(monkeypatch):
+    from vllm.compilation.cuda_graph import CUDAGraphWrapper
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(current_platform, "graph_pool_handle", lambda: "lane pool")
+    lane_config, main_config = object(), object()
+    wrappers = []
+    for config in (lane_config, lane_config, main_config):
+        wrapper = object.__new__(CUDAGraphWrapper)
+        wrapper.compilation_config = config
+        wrapper.graph_pool = "global pool"
+        CUDAGraphWrapper._all_instances.add(wrapper)
+        wrappers.append(wrapper)
+    assert prefill._use_own_graph_pool(lane_config) == 2
+    assert [w.graph_pool for w in wrappers] == ["lane pool", "lane pool", "global pool"]
+
+
+@pytest.mark.parametrize("sizes", [(), (2144, 1072)])
+def test_lane_view_built_with_the_graph_sizes(monkeypatch, sizes):
+    calls: list[tuple] = []
+
+    def prepare(*args):
+        calls.append(args)
+        return "lane config"
+
+    runner = object.__new__(PrefillLaneRunner)
+    runner.main = SimpleNamespace(
+        model=SimpleNamespace(prepare_hc_sp_lane_model=prepare),
+        _hc_sp_enabled=True,
+        _ple_offload_connector=None,
+    )
+    runner.graph_sizes = frozenset(sizes)
+    runner.speculator = None
+    runner.vllm_config = runner.encoder_cache = None
+    runner.device = torch.device("cpu")
+    monkeypatch.setattr(prefill, "init_model_state", lambda *a: SimpleNamespace())
+    runner.load_model()
+    assert calls == [(sorted(sizes),)]
+    assert runner.graph_compilation == "lane config"
+
+
+def test_lane_shutdown_frees_its_graphs(monkeypatch):
+    # A lane that captured and then stops (e.g. over its reserve) clears the
+    # graphs of its view's wrappers once its thread has exited; the main
+    # path's stay.
+    import threading
+
+    from vllm.compilation.cuda_graph import CUDAGraphWrapper
+
+    monkeypatch.setattr(ps, "abort_tp_lane_collectives", lambda: None)
+    order: list = []
+    lane_config, main_config = object(), object()
+    wrappers = []
+    for i, config in enumerate((lane_config, lane_config, main_config)):
+        wrapper = object.__new__(CUDAGraphWrapper)
+        wrapper.compilation_config = config
+        wrapper.clear_graphs = functools.partial(order.append, ("clear", i))
+        CUDAGraphWrapper._all_instances.add(wrapper)
+        wrappers.append(wrapper)
+    lane = object.__new__(PrefillLane)
+    lane.tiers = []
+    lane.runtime = SimpleNamespace(shutdown=lambda stop_jobs: order.append("join"))
+    lane._watchdog_stop = threading.Event()
+    lane._switch_interval_before = None
+    lane.runner = SimpleNamespace(
+        host_history=None, _hc_sp_enabled=False, graph_compilation=lane_config
+    )
+    lane.scope = SimpleNamespace(state=SimpleNamespace(clear=lambda: None))
+    lane.shutdown()
+    assert order[0] == "join"
+    assert sorted(order[1:]) == [("clear", 0), ("clear", 1)]

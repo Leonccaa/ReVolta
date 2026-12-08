@@ -3,7 +3,7 @@
 """Inference-only Qwen4Exp model."""
 
 import copy
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from itertools import islice
 from typing import Any
 
@@ -16,7 +16,12 @@ from vllm.compilation.sm70_decode_graph import (
     is_sm70_decode_graph_compiling,
     use_sm70_decode_graph_semantics,
 )
-from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
+from vllm.config import (
+    CompilationConfig,
+    CUDAGraphMode,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.config.speculative_kv import dflash_draft_cache_dtype
 from vllm.distributed import get_pp_group, get_tp_group
 from vllm.distributed.device_communicators.cuda_communicator import CudaCommunicator
@@ -1563,15 +1568,37 @@ class Qwen4ExpForCausalLM(
             backbone = _Qwen4ExpHcSpModel(target_model=self.model, vllm_config=config)
         object.__setattr__(self, "_hc_sp_model", backbone)
 
-    def prepare_hc_sp_lane_model(self) -> None:
+    def prepare_hc_sp_lane_model(
+        self, graph_sizes: Sequence[int] = ()
+    ) -> CompilationConfig:
         """Build the prefill lane's sequence-parallel view after
-        prepare_hc_sp_model; the lane's warm-up compiles it."""
+        prepare_hc_sp_model; the lane's warm-up compiles it. Returns the
+        view's compile configuration, which its graph wrappers hold.
+
+        ``graph_sizes``: the forward sizes the lane captures as piecewise
+        CUDA graphs. The view is then split at attention and at the lane
+        group's out-variant collectives (the functional ones are not
+        splitting points: a collective missing its out variant gets captured,
+        which the lane's peer-copy collectives refuse)."""
         config = self._hc_sp_compile_config()
+        if graph_sizes:
+            compilation = config.compilation_config
+            compilation.cudagraph_mode = CUDAGraphMode.PIECEWISE
+            # A new list: the copy shares the main configuration's.
+            compilation.splitting_ops = [
+                *CompilationConfig._attention_ops,
+                "vllm::all_reduce_out",
+                "vllm::reduce_scatter_out",
+                "vllm::all_gather_out",
+            ]
+            compilation.cudagraph_capture_sizes = sorted(graph_sizes)
+            compilation.max_cudagraph_capture_size = max(graph_sizes)
         with set_current_vllm_config(config):
             backbone = _Qwen4ExpHcSpLaneModel(
                 target_model=self.model, vllm_config=config
             )
         object.__setattr__(self, "_hc_sp_lane_model", backbone)
+        return config.compilation_config
 
     def release_hc_sp_lane_model(self) -> None:
         """Drop the lane's view once the lane has stopped: its compile hook
@@ -2176,8 +2203,10 @@ class Qwen4ExpForConditionalGeneration(
     def prepare_hc_sp_model(self) -> None:
         self.language_model.prepare_hc_sp_model()
 
-    def prepare_hc_sp_lane_model(self) -> None:
-        self.language_model.prepare_hc_sp_lane_model()
+    def prepare_hc_sp_lane_model(
+        self, graph_sizes: Sequence[int] = ()
+    ) -> CompilationConfig:
+        return self.language_model.prepare_hc_sp_lane_model(graph_sizes)
 
     def release_hc_sp_lane_model(self) -> None:
         self.language_model.release_hc_sp_lane_model()

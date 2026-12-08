@@ -535,3 +535,55 @@ def test_main_and_lane_sp_views_swap_their_own_forward():
         assert lane_view.forward.__code__ is compiled
         assert main_view.forward.__code__ is main_code
     assert lane_view.forward.__code__ is lane_code
+
+
+@pytest.mark.parametrize("graph_sizes", [(), (2144, 1072)])
+def test_lane_sp_view_graph_config_is_its_own(monkeypatch, graph_sizes):
+    # Piecewise graphs change only the lane view's compile configuration:
+    # the main configuration and the main path's SP view keep theirs.
+    from contextlib import nullcontext
+
+    from vllm.config import CompilationConfig
+
+    built = []
+
+    def view(*, target_model, vllm_config):
+        built.append(vllm_config)
+        return SimpleNamespace(vllm_config=vllm_config)
+
+    monkeypatch.setattr(model, "_Qwen4ExpHcSpLaneModel", view)
+    monkeypatch.setattr(model, "set_current_vllm_config", lambda _: nullcontext())
+    main_ops = ["vllm::unified_attention_with_output", "vllm::all_reduce"]
+    main = CompilationConfig(
+        cudagraph_mode=CUDAGraphMode.FULL_AND_PIECEWISE,
+        splitting_ops=list(main_ops),
+        cudagraph_capture_sizes=[4, 8],
+        max_cudagraph_capture_size=8,
+    )
+    lm = object.__new__(model.Qwen4ExpForCausalLM)
+    object.__setattr__(lm, "model", None)
+    object.__setattr__(lm, "vllm_config", SimpleNamespace(compilation_config=main))
+    object.__setattr__(
+        lm, "scheduler_config", SimpleNamespace(max_num_batched_tokens=8192)
+    )
+    lm.prepare_hc_sp_lane_model(graph_sizes)
+    lane = built[0].compilation_config
+    main_view = lm._hc_sp_compile_config().compilation_config
+    assert main.splitting_ops == main_ops and main_view.splitting_ops == main_ops
+    assert main.cudagraph_mode == CUDAGraphMode.FULL_AND_PIECEWISE
+    assert main.cudagraph_capture_sizes == [4, 8]
+    assert main_view.cudagraph_mode == CUDAGraphMode.NONE
+    if not graph_sizes:
+        assert lane.cudagraph_mode == CUDAGraphMode.NONE
+        assert lane.splitting_ops == main_ops
+        assert lane.cudagraph_capture_sizes == []
+        return
+    assert lane.cudagraph_mode == CUDAGraphMode.PIECEWISE
+    assert lane.splitting_ops == [
+        *CompilationConfig._attention_ops,
+        "vllm::all_reduce_out",
+        "vllm::reduce_scatter_out",
+        "vllm::all_gather_out",
+    ]
+    assert lane.cudagraph_capture_sizes == [1072, 2144]
+    assert lane.max_cudagraph_capture_size == 2144

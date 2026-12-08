@@ -87,6 +87,27 @@ def aligned_chunk_sizes(limit: int, state_block_size: int | None) -> list[int]:
     return list(range(state_block_size, step + 1, state_block_size))
 
 
+def full_tier_chunk_sizes(
+    full_limit: int, limit: int, state_block_size: int
+) -> list[int]:
+    """Every forward size the full tier runs for jobs whose start and end sit
+    on state checkpoints: the chunks ``plan_chunks`` plans with the
+    restricted tiers' ``limit``, merged by ``next_chunk_end`` up to
+    ``full_limit`` from any planned boundary (a job may change tiers between
+    forwards) and cut short at the job's end. Empty when the state blocks
+    cannot be planned into lane chunks (the scheduler then admits no such
+    job)."""
+    span = state_block_size * (full_limit // state_block_size + 2)
+    chunks = plan_chunks(0, span, limit=limit, state_block_size=state_block_size)
+    if chunks is None:
+        return []
+    sizes = set()
+    for i in range(len(chunks)):
+        for j in range(i + 1, next_chunk_end(chunks, i, full_limit) + 1):
+            sizes.add(chunks[j - 1][1] - chunks[i][0])
+    return sorted(sizes)
+
+
 def next_chunk_end(chunks: list[tuple[int, int]], i: int, limit: int) -> int:
     """Index after the last of the planned chunks, from ``chunks[i]`` on,
     that one forward of at most ``limit`` tokens runs.

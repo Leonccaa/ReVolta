@@ -1698,20 +1698,35 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         if kv_only:
             return
         partial = self.dcp_partial_output_buffer
-        _ = (self.dcp_local_indices_buffer, self.dcp_partial_lse_buffer)
+        local = self.dcp_local_indices_buffer
+        _ = self.dcp_partial_lse_buffer
         if self.sm70_qsa_prefill_page4:
             qsa_prefill_page4_workspace(max_tokens, 8192)
         if self.qsa_dcp_sharded:
-            if partial is None:
+            if partial is None or local is None:
                 return
-            # The readers take the heads gathered over the DCP ranks.
+            from .host_kv.budget import READ_ROWS
+            from .ops.qsa_dcp import qsa_dcp_local_selection_width
+
+            width = local.shape[1]
+            # The readers take the heads gathered over the DCP ranks; Host KV
+            # prefill in passes gives them a pass (at most READ_ROWS rows) at
+            # a time (for_each_pass), the all-to-all the whole batch.
             reserve_qsa_prefill_workspaces(
-                max_tokens,
+                min(max_tokens, READ_ROWS) if self._qsa_host_passes else max_tokens,
                 partial.shape[1],
                 self.kv_cache_dtype,
                 partial.dtype,
                 partial.device,
                 dcp=True,
+                local_width=qsa_dcp_local_selection_width(
+                    self.indexer.token_topk,
+                    self.indexer.compress_ratio,
+                    self.impl.dcp_world_size,
+                    self.cp_kv_cache_interleave_size,
+                    width,
+                ),
+                width=width,
             )
             _reserve_dcp_a2a_workspace(self, max_tokens)
         elif not self._qsa_host_passes:

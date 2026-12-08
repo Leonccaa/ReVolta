@@ -692,6 +692,9 @@ def test_kv_only_draft_reserves_only_its_top_k_buffers(monkeypatch):
         # DCP: the heads gathered over the ranks, into FP32 partials, and
         # the all-to-all combine's buffers.
         (True, False, False, [(8192, 12, torch.float32, True), "a2a 8192"]),
+        # Host KV prefill in passes: the readers take a pass of rows at a
+        # time, the all-to-all the whole batch.
+        (True, True, False, [(256, 12, torch.float32, True), "a2a 8192"]),
         (False, False, True, []),
     ],
 )
@@ -705,7 +708,7 @@ def test_qsa_layer_reserves_the_readers_of_its_lane_prefill(
     monkeypatch.setattr(
         qsa_layer,
         "reserve_qsa_prefill_workspaces",
-        lambda rows, heads, kv_dtype, out_dtype, device, *, dcp: seen.append(
+        lambda rows, heads, kv_dtype, out_dtype, device, *, dcp, **kw: seen.append(
             (rows, heads, out_dtype, dcp)
         ),
     )
@@ -725,6 +728,8 @@ def test_qsa_layer_reserves_the_readers_of_its_lane_prefill(
     layer._qsa_host_passes = host_passes
     layer.kv_cache_dtype = "int8"
     layer.num_heads = 8
+    layer.indexer = SimpleNamespace(token_topk=2048, compress_ratio=4)
+    layer.cp_kv_cache_interleave_size = 1
     layer.impl = SimpleNamespace(
         dcp_combine=dcp_alltoall.dcp_a2a_lse_reduce, dcp_world_size=2
     )
@@ -768,6 +773,51 @@ def test_qsa_prefill_reserve_follows_the_reader_routes(
     assert seen == reads
 
 
+@pytest.mark.parametrize(
+    "heads, codec, dcp, rows, plans",
+    [
+        # TP4 (H4) GPU FP16 KV: the grouped plan for the rows as they are.
+        (4, "auto", False, 8192, [(8192, 4)]),
+        # TP2 (H8): a prefill folds to twice the rows of H4.
+        (8, "auto", False, 8192, [(16384, 4)]),
+        # Scalar E4M3: the page4 readers take H6 only.
+        (8, "fp8_e4m3", False, 8192, []),
+        # DCP: the plan of an H6 slice of the gathered H12, from 256 rows.
+        (12, "auto", True, 8192, [(8192, 6)]),
+        (12, "auto", True, 128, []),
+    ],
+)
+def test_fp16_prefill_reserve_plans_the_grouped_reader(
+    monkeypatch, heads, codec, dcp, rows, plans
+):
+    import sys
+
+    from vllm.models.qwen4_exp.nvidia.ops import qsa as qsa_ops
+    from vllm.models.qwen4_exp.nvidia.ops import qsa_int8
+
+    flash = SimpleNamespace(flash_attn_v100_cuda=object())
+    monkeypatch.setitem(sys.modules, "flash_attn_v100", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "flash_attn_v100.flash_attn_interface", flash)
+    monkeypatch.setattr(qsa_ops, "_SM70_QSA_XQA_PAGE4", True)
+    monkeypatch.setattr(qsa_ops, "_SM70_QSA_GROUPED_PAGE4", True)
+    monkeypatch.setattr(
+        qsa_ops.current_platform, "is_device_capability", lambda c: c == 70
+    )
+    monkeypatch.setattr(qsa_ops, "_qsa_grouped_page4_supported", lambda f, kv: True)
+    seen: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        qsa_ops,
+        "_reserve_grouped_page4_plan",
+        lambda rows, h, device: seen.append((rows, h)),
+    )
+    # FP16 takes no INT8 scratch.
+    monkeypatch.setattr(qsa_int8, "_reserve_native_grouped", None)
+    qsa_ops.reserve_qsa_prefill_workspaces(
+        rows, heads, codec, torch.float32, torch.device("cpu"), dcp=dcp
+    )
+    assert seen == plans
+
+
 def test_reserved_grouped_buffers_are_the_readers_own(monkeypatch):
     # The reserve creates the reader's per-stream buffers under the reader's
     # own keys: a later read of up to as many rows on that stream allocates
@@ -792,6 +842,10 @@ def test_reserved_grouped_buffers_are_the_readers_own(monkeypatch):
     assert ptrs(1000) == reserved
     stream = SimpleNamespace(cuda_stream=2)
     assert ptrs(1024)[0] != reserved[0]
+    # The FP16 readers' plan: the same getter, without the scratch.
+    qsa_ops._reserve_grouped_page4_plan(2048, 4, device)
+    plan = qsa_ops._qsa_grouped_page4_workspace(torch.empty(2048, 4, 256))
+    assert plan[0].data_ptr() == ptrs(2048)[2]
 
 
 def test_lane_reserves_the_draft_models_buffers_too(monkeypatch):

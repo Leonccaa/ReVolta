@@ -341,20 +341,31 @@ def test_grouped_decode20_max_tokens_env(monkeypatch, value, ok, value2, ok2):
     assert moe._resolve_qwen38_grouped_decode20_max_tokens() == 20
 
 
-@pytest.mark.parametrize("grouped", [False, True])
-@pytest.mark.parametrize("m", [20, 40])
-def test_grouped_decode20_route_plan(grouped, m):
+@pytest.mark.parametrize(
+    "m,grouped", [(10, False), (11, True), (40, True), (41, False)]
+)
+def test_grouped_decode20_route_plan(monkeypatch, m, grouped):
     from vllm.model_executor.layers.quantization.sm70_moe_router import (
         Sm70MoeStageRoute,
         select_sm70_quantized_moe_route,
     )
 
+    tuning = moe.Sm70GroupedMoeConfig(qfn_grouped_min_rows=11, qfn_grouped_max_rows=40)
+    monkeypatch.setenv("VLLM_SM70_AWQ_QWEN38_MOE_GROUPED_DECODE_MAX_TOKENS", "20")
+    layer = SimpleNamespace(
+        sm70_grouped_moe_tuning=tuning,
+        sm70_awq_qwen38_grouped_decode20=True,
+        sm70_awq_qwen38_grouped_decode20_max_tokens=(
+            moe._resolve_qwen38_grouped_decode20_max_tokens(tuning)
+        ),
+    )
+    admitted = moe._use_qwen38_grouped_decode20(layer, m, 10)
     plan = select_sm70_quantized_moe_route(
         batched_enabled=True,
         num_tokens=m,
         total_slots=10 * m,
-        w13_per_expert_dispatch=not grouped,
-        w2_per_expert_dispatch=not grouped,
+        w13_per_expert_dispatch=not admitted,
+        w2_per_expert_dispatch=not admitted,
     )
     expected = (
         Sm70MoeStageRoute.BATCHED if grouped else Sm70MoeStageRoute.PER_EXPERT_DISPATCH
@@ -474,6 +485,20 @@ def test_row_chunks_with_the_dflash_band(m, expected):
         sm70_awq_qwen38_grouped_qpn_chunked=True,
     )
     assert moe._qwen38_grouped_qpn_chunks(layer, *_runtime_inputs(m)) == expected
+
+
+def test_custom_dflash_chunk_budget():
+    layer = _layer(
+        sm70_grouped_moe_tuning=moe.Sm70GroupedMoeConfig(qfn_dflash_max_chunks=3),
+        sm70_awq_qwen38_grouped_qpn_max_tokens=48,
+        sm70_awq_qwen38_grouped_qpn_chunked=True,
+    )
+    assert moe._qwen38_grouped_qpn_chunks(layer, *_runtime_inputs(97)) == [
+        (0, 33),
+        (33, 65),
+        (65, 97),
+    ]
+    assert moe._qwen38_grouped_qpn_chunks(layer, *_runtime_inputs(145)) is None
 
 
 def test_row_chunks_keep_the_layout_checks():

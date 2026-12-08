@@ -394,6 +394,23 @@ def test_sm70_mtp_split_cudagraphs_leave_a_request_cap_to_vllm_config(
     )
 
 
+def test_sm70_mtp_request_table_applies_to_early_sizing(monkeypatch):
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+    cli_args = parser.parse_args(
+        ["--kernel-config", '{"sm70_graph_sizes":{"speculative_request_sizes":[5,7]}}']
+    )
+    args = _apply_sm70_defaults(
+        monkeypatch,
+        env={
+            "VLLM_1CAT_ENABLE_SM70_MTP_DEFAULTS": "1",
+            "VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS": "1",
+        },
+        max_num_seqs=16,
+        kernel_config=cli_args.kernel_config,
+    )
+    assert args.compilation_config.cudagraph_capture_sizes == [5, 25, 35, 80]
+
+
 def test_sm70_mtp_defaults_treat_zero_env_as_disabled(monkeypatch):
     args = _apply_sm70_defaults(
         monkeypatch,

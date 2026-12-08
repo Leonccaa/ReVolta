@@ -207,6 +207,7 @@ def hy4_profile(profile, monkeypatch):
 
 
 def apply_hy4(config, *, serving=True, mode="pex_p2p"):
+    from vllm.config.kernel import KernelConfig
     from vllm.revolta_profiles import RevoltaProfileContext, get_revolta_model_profile
 
     ctx = RevoltaProfileContext(
@@ -217,7 +218,7 @@ def apply_hy4(config, *, serving=True, mode="pex_p2p"):
         tensor_parallel_size=4,
     )
     get_revolta_model_profile(config).refine_config(
-        SimpleNamespace(model_config=config), ctx
+        SimpleNamespace(model_config=config, kernel_config=KernelConfig()), ctx
     )
 
 
@@ -2890,9 +2891,12 @@ def test_vllmconfig_profile_receives_the_speculative_method(profile, monkeypatch
         return {}
 
     monkeypatch.setattr(cls, "env_defaults", record)
+    from vllm.config.kernel import KernelConfig
+
     schedule = [(1, 8, 3)]
     config = SimpleNamespace(
         model_config=model(),
+        kernel_config=KernelConfig(),
         parallel_config=SimpleNamespace(
             tensor_parallel_size=4, enable_expert_parallel=False, enable_dbo=False
         ),

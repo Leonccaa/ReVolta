@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from vllm import envs
+from vllm.config.kernel import Sm70GroupedMoeConfig
 from vllm.model_executor.layers.quantization.awq_sm70_moe import (
     _qwen38_active_grouped_layer_contract,
     _use_qwen38_active_grouped_decode,
@@ -32,6 +33,7 @@ def _layer():
     return SimpleNamespace(
         moe_config=SimpleNamespace(tp_size=4),
         sm70_awq_qwen38_active_grouped_decode=True,
+        sm70_awq_hy4_grouped_decode=False,
         sm70_awq_moe_batched_gemm=True,
         sm70_num_experts=512,
         sm70_hidden_logical_size=2560,
@@ -119,6 +121,16 @@ def test_topology_and_router_gate():
 def test_explicit_routes_take_precedence(monkeypatch, name):
     monkeypatch.setenv(name, "1")
     assert not _use_qwen38_active_grouped_decode(_layer(), 4, 10)
+
+
+def test_narrower_active_band_keeps_existing_dispatch_outside():
+    layer = _layer()
+    layer.sm70_grouped_moe_tuning = Sm70GroupedMoeConfig(
+        qfn_active_min_rows=3, qfn_active_max_rows=5
+    )
+    assert not _use_qwen38_active_grouped_decode(layer, 2, 10)
+    assert _use_qwen38_active_grouped_decode(layer, 5, 10)
+    assert not _use_qwen38_active_grouped_decode(layer, 6, 10)
 
 
 def test_decode_cap(monkeypatch):

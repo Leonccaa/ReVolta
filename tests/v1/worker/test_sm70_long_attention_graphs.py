@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from vllm.config.compilation import CompilationConfig, CUDAGraphMode
+from vllm.config.kernel import KernelConfig, Sm70GraphSizesConfig
 from vllm.platforms.interface import DeviceCapability
 from vllm.v1.attention.ops.sm70_e4m3_long import BUILTIN_MAX_CONTEXT
 from vllm.v1.worker.gpu import cudagraph_utils as cg
@@ -125,20 +126,21 @@ def test_disabled_operator_preserves_original_binding(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "enabled,method,capability,target,sequence_parallel,expect_tail",
+    "enabled,method,capability,target,sequence_parallel,tails,expected",
     [
-        (True, "dflash", (7, 0), True, False, True),
+        (True, "dflash", (7, 0), True, False, None, tuple(range(1, 8))),
+        (True, "dflash", (7, 0), True, False, (2, 4), (2, 4)),
         # Turing takes the same tail graphs as Volta.
-        (True, "dflash", (7, 5), True, False, True),
-        (False, "dflash", (7, 0), True, False, False),
-        (True, "mtp", (7, 0), True, False, False),
-        (True, "dflash", (8, 0), True, False, False),
-        (True, "dflash", (7, 0), False, False, False),
-        (True, "dflash", (7, 0), True, True, False),
+        (True, "dflash", (7, 5), True, False, None, tuple(range(1, 8))),
+        (False, "dflash", (7, 0), True, False, None, ()),
+        (True, "mtp", (7, 0), True, False, None, ()),
+        (True, "dflash", (8, 0), True, False, None, ()),
+        (True, "dflash", (7, 0), False, False, None, ()),
+        (True, "dflash", (7, 0), True, True, None, ()),
     ],
 )
 def test_tail_capture_and_dispatch_from_real_initialization(
-    monkeypatch, enabled, method, capability, target, sequence_parallel, expect_tail
+    monkeypatch, enabled, method, capability, target, sequence_parallel, tails, expected
 ):
     monkeypatch.setenv("VLLM_SM70_DFLASH2_TAIL_CUDAGRAPHS", str(int(enabled)))
     monkeypatch.setenv("VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS", "0")
@@ -165,11 +167,19 @@ def test_tail_capture_and_dispatch_from_real_initialization(
         scheduler_config=SimpleNamespace(max_num_seqs=4),
         model_config=SimpleNamespace(max_model_len=BUILTIN_MAX_CONTEXT),
         compilation_config=compilation,
+        kernel_config=KernelConfig(
+            sm70_graph_sizes=None
+            if tails is None
+            else Sm70GraphSizesConfig(dflash2_tail_query_sizes=tails)
+        ),
         parallel_config=SimpleNamespace(
             data_parallel_size=1, tensor_parallel_size=4, pipeline_parallel_size=1
         ),
         speculative_config=SimpleNamespace(
-            method=method, num_speculative_tokens=7, ngram_assist=False
+            method=method,
+            num_speculative_tokens=7,
+            ngram_assist=False,
+            num_speculative_tokens_per_batch_size=None,
         ),
     )
     cls = ModelCudaGraphManager if target else cg.CudaGraphManager
@@ -178,9 +188,9 @@ def test_tail_capture_and_dispatch_from_real_initialization(
     for q in range(1, 8):
         desc = manager.dispatch(1, q, q)
         assert desc.cg_mode == (
-            CUDAGraphMode.FULL if expect_tail else CUDAGraphMode.NONE
+            CUDAGraphMode.FULL if q in expected else CUDAGraphMode.NONE
         )
-        if expect_tail:
+        if q in expected:
             assert desc in manager._capture_descs[CUDAGraphMode.FULL]
             assert desc.num_tokens == desc.uniform_token_count == q
         # Short target tails remain B1; q8 batches are admitted by the long
@@ -242,7 +252,10 @@ def test_batch_long_graph_capture_requires_native_capability(
             data_parallel_size=1, tensor_parallel_size=4, pipeline_parallel_size=1
         ),
         speculative_config=SimpleNamespace(
-            method="dflash", num_speculative_tokens=7, ngram_assist=False
+            method="dflash",
+            num_speculative_tokens=7,
+            ngram_assist=False,
+            num_speculative_tokens_per_batch_size=None,
         ),
     )
     manager = ModelCudaGraphManager(
@@ -336,10 +349,13 @@ def test_runner_does_not_dispatch_short_prefill_as_tail(
         prefill_len=SimpleNamespace(np=[16]),
     )
     runner.is_encoder_decoder = False
+    runner.is_encoder_only = False
+    runner.vllm_config = SimpleNamespace(kernel_config=KernelConfig())
     runner.dp_size = 1
     runner.dp_rank = 0
     scheduler = SimpleNamespace(
         new_block_ids_to_zero=[],
+        lane_jobs=[],
         total_num_scheduled_tokens=query_len,
         num_scheduled_tokens={"r": query_len},
         skip_drafts=False,

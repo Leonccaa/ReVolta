@@ -16,6 +16,7 @@ from vllm.compilation.counter import compilation_counter
 from vllm.compilation.sm70_decode_graph import sm70_decode_graph_compilation
 from vllm.config import VllmConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.config.kernel import Sm70GraphSizesConfig
 from vllm.config.speculative import (
     get_dflash_model_draft_tokens,
     uses_adaptive_dflash_lookup,
@@ -270,12 +271,16 @@ class CudaGraphManager:
             and _worker_device_is_pre_ampere()
             and not self.compilation_config.pass_config.enable_sp
         )
+        tail_query_sizes: tuple[int, ...] = ()
         if self._sm70_dflash2_tail_graphs:
-            # Target verifier tails are independent of adaptive lookup. The
-            # drafter always produces its trained block width and must not
-            # capture these target-only shapes.
+            # The drafter retains its trained q8 block. The shorter widths
+            # are target-only, and native long attention supports B1 tails.
+            graph_sizes = vllm_config.kernel_config.sm70_graph_sizes
+            tail_query_sizes = (
+                graph_sizes or Sm70GraphSizesConfig()
+            ).dflash2_tail_query_sizes
             self.decode_query_lens = tuple(
-                dict.fromkeys((*self.decode_query_lens, *range(7, 0, -1)))
+                dict.fromkeys((*self.decode_query_lens, *tail_query_sizes))
             )
             logger.info_once(
                 "Capturing SM70 DFlash2 target tail query lengths %s.",
@@ -372,7 +377,7 @@ class CudaGraphManager:
                     if size <= max_size and size not in self._capture_sizes:
                         self._capture_sizes.append(size)
             self._capture_sizes.sort()
-        self._init_candidates()
+        self._init_candidates(tail_query_sizes)
         schedule = (
             speculative_config.num_speculative_tokens_per_batch_size
             if speculative_config is not None and speculative_config.method == "mtp"
@@ -392,7 +397,7 @@ class CudaGraphManager:
         """Largest batch size ``dispatch`` can route to a captured graph."""
         return len(self._candidates) - 1
 
-    def _init_candidates(self) -> None:
+    def _init_candidates(self, tail_query_sizes: tuple[int, ...] = ()) -> None:
         """Build priority-ordered candidate lists for each token count."""
         capture_sizes = self._capture_sizes
         if not (self.cudagraph_mode and capture_sizes):
@@ -419,7 +424,7 @@ class CudaGraphManager:
                         if width_reqs is not None:
                             # Concurrency widths serve only their request counts.
                             if num_tokens // query_len not in width_reqs and not (
-                                self._sm70_dflash2_tail_graphs
+                                query_len in tail_query_sizes
                                 and num_tokens == query_len
                             ):
                                 continue

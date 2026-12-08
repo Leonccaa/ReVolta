@@ -122,7 +122,11 @@ class DFly2Speculator(DraftModelSpeculator):
             "counts": torch.zeros(layers, n, dtype=torch.int32, device=dev),
             "drafts": torch.zeros(n, s - 1, dtype=torch.long, device=dev),
         }
-        self.graph_sizes = sorted({min(b, n) for b in (1, 2, 4, 8, 16, 32)} | {n})
+        graph_sizes = self.vllm_config.kernel_config.sm70_graph_sizes
+        buckets = graph_sizes.dfly2_draft_request_sizes if graph_sizes else None
+        if buckets is None:
+            buckets = (1, 2, 4, 8, 16, 32, n)
+        self.graph_sizes = sorted({min(b, n) for b in buckets})
         self.graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.graph_pool = None
 
@@ -225,10 +229,11 @@ class DFly2Speculator(DraftModelSpeculator):
             self.block_size,
         )
         reqs = torch.arange(num_reqs, device=self.device)
-        graph_reqs = next(n for n in self.graph_sizes if n >= num_reqs)
+        graph_reqs = next((n for n in self.graph_sizes if n >= num_reqs), None)
+        draft_reqs = num_reqs if graph_reqs is None else graph_reqs
         buf = self.inputs
         # Padded rows read no context; their drafts are discarded.
-        buf["counts"][:, num_reqs:graph_reqs] = 0
+        buf["counts"][:, num_reqs:draft_reqs] = 0
         req_indices = input_batch.idx_mapping[:num_reqs]
         buf["anchors"][:num_reqs] = last_sampled[req_indices, 0]
         rope_anchor = input_batch.positions[rows].long() + 1
@@ -241,12 +246,14 @@ class DFly2Speculator(DraftModelSpeculator):
         buf["slots"][:, :num_reqs] = self.capture_buf.slots[:, reqs, slot]
         buf["counts"][:, :num_reqs] = self.capture_buf.counts[:, reqs, slot]
 
-        graph = self.graphs.get(graph_reqs)
-        if graph is None and self.use_graphs:
-            graph = self._capture(graph_reqs)
+        graph = None
+        if graph_reqs is not None:
+            graph = self.graphs.get(graph_reqs)
+            if graph is None and self.use_graphs:
+                graph = self._capture(graph_reqs)
         if graph is not None:
             graph.replay()
         else:
-            self._draft(graph_reqs)
+            self._draft(draft_reqs)
         drafts.copy_(buf["drafts"][:num_reqs])
         return drafts

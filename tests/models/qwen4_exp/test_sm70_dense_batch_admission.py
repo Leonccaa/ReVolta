@@ -8,6 +8,7 @@ import pytest
 import torch
 
 import vllm.envs as envs
+from vllm.config.kernel import Sm70HeadConfig
 from vllm.models.qwen4_exp.nvidia import sm70_fp16_gemv as gemv
 
 
@@ -89,10 +90,16 @@ def test_invalid_storage_stays_on_fallback(field, value):
 
 
 def test_dense_permission_survives_fake_export():
+    tuning = Sm70HeadConfig(qfn_output_dense_excluded_rows=(8,))
+
     class Project(torch.nn.Module):
         def forward(self, x, weight):
             return torch.ops.vllm.qwen38_sm70_fp16_gemv(
-                x, weight, "model.layers.0.linear_attn.out_proj", dense_batch=True
+                x,
+                weight,
+                "model.layers.0.linear_attn.out_proj",
+                dense_batch=True,
+                output_excluded_rows=tuning.qfn_output_dense_excluded_rows,
             )
 
     args = tuple(
@@ -105,7 +112,27 @@ def test_dense_permission_survives_fake_export():
         for node in graph.nodes
         if node.target == torch.ops.vllm.qwen38_sm70_fp16_gemv.default
     ]
-    assert len(calls) == 1 and calls[0].args[-1] is True
+    assert len(calls) == 1 and calls[0].args[-2] is True
+    assert tuple(calls[0].args[-1]) == (8,)
+
+
+def test_configured_projection_exclusion_returns_dense_result():
+    class CudaDispatchTensor(torch.Tensor):
+        @property
+        def is_cuda(self):
+            return True
+
+    torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = True
+    role = "layers.0.linear_attn.out_proj"
+    x = torch.randn(8, 1536, dtype=torch.float16)
+    w = torch.randn(2560, 1536, dtype=torch.float16)
+    expected = torch.nn.functional.linear(x, w)
+    x, w = x.as_subclass(CudaDispatchTensor), w.as_subclass(CudaDispatchTensor)
+    assert gemv._can_use_dense_batch(x, w, role)
+    result = gemv._qwen38_sm70_fp16_gemv(
+        x, w, role, dense_batch=True, output_excluded_rows=(8,)
+    )
+    torch.testing.assert_close(result, expected)
 
 
 @pytest.mark.parametrize("rows", (2, 4, 5, 8, 9, 12, 16, 17, 32, 41, 64))

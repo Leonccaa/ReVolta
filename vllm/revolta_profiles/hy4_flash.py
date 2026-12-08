@@ -11,6 +11,7 @@ release runs in docs/hy4-flash.md and the commits that introduced each value
 import os
 from typing import TYPE_CHECKING, Any
 
+from vllm.config.kernel import Sm70GraphSizesConfig, Sm70GroupedMoeConfig
 from vllm.logger import init_logger
 from vllm.revolta_profiles.base import RevoltaModelProfile, RevoltaProfileContext
 
@@ -107,6 +108,11 @@ class Hy4FlashProfile(RevoltaModelProfile):
     def refine_config(
         cls, vllm_config: "VllmConfig", ctx: RevoltaProfileContext
     ) -> None:
+        kernel = vllm_config.kernel_config
+        if kernel.sm70_grouped_moe is None:
+            kernel.sm70_grouped_moe = Sm70GroupedMoeConfig()
+        if kernel.sm70_graph_sizes is None:
+            kernel.sm70_graph_sizes = Sm70GraphSizesConfig()
         cls._apply_env_defaults(vllm_config.model_config, ctx)
 
     @classmethod

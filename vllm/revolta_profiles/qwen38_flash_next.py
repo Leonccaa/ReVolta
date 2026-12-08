@@ -8,6 +8,11 @@ are Flash-Next's alone. Measurement notes sit next to each value.
 
 from typing import TYPE_CHECKING, Any
 
+from vllm.config.kernel import (
+    Sm70GraphSizesConfig,
+    Sm70GroupedMoeConfig,
+    Sm70HeadConfig,
+)
 from vllm.logger import init_logger
 from vllm.revolta_profiles import qwen_qsa
 from vllm.revolta_profiles.base import (
@@ -247,7 +252,13 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
                 engine_args.enable_expert_parallel or engine_args.enable_dbo
             ),
         )
+        if engine_args.kernel_config.sm70_graph_sizes is None:
+            engine_args.kernel_config.sm70_graph_sizes = cls.graph_sizes_defaults()
         qwen_qsa.apply_serving_arguments(engine_args, model_config, ctx)
+
+    @classmethod
+    def graph_sizes_defaults(cls) -> Sm70GraphSizesConfig:
+        return Sm70GraphSizesConfig()
 
     @classmethod
     def speculative_config_defaults(
@@ -269,6 +280,13 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
     def refine_config(
         cls, vllm_config: "VllmConfig", ctx: RevoltaProfileContext
     ) -> None:
+        kernel = vllm_config.kernel_config
+        if kernel.sm70_grouped_moe is None:
+            kernel.sm70_grouped_moe = Sm70GroupedMoeConfig()
+        if kernel.sm70_head is None:
+            kernel.sm70_head = Sm70HeadConfig()
+        if kernel.sm70_graph_sizes is None:
+            kernel.sm70_graph_sizes = cls.graph_sizes_defaults()
         parallel = vllm_config.parallel_config
         cls.apply_env_defaults(
             vllm_config.model_config,

@@ -34,8 +34,8 @@ def test_same_shape_roles_reach_kernel(monkeypatch, role, policy):
 def test_linear_method_forwards_role(monkeypatch):
     seen = []
 
-    def record_role(x, weight, role, packed_router, dense_batch):
-        assert packed_router is None and dense_batch is False
+    def record_role(x, weight, role, packed_router, dense_batch, excluded_rows):
+        assert packed_router is None and dense_batch is False and excluded_rows is None
         seen.append(role)
         return x
 

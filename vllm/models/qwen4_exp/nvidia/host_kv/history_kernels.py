@@ -920,9 +920,11 @@ def gather_groups(
     for i in range(tl.program_id(0), count, tl.num_programs(0)):
         gid = tl.load(Misses + i).to(tl.int64)
         if ALLOCATE:
-            # Victims are unique and not wanted; missed gids are unique and
-            # wanted. Each CTA therefore owns both mapping writes and its
-            # payload destination. Remap waits for this whole kernel.
+            # Victims are unique and not wanted (shared: possibly a wanted
+            # group's orphan, whose claim CAS cannot match that group's
+            # mapping); missed gids are unique and wanted. Each CTA therefore
+            # owns both mapping writes and its payload destination. Remap
+            # waits for this whole kernel.
             slot = tl.load(Victims + i).to(tl.int64)
             if SHARED:
                 # The CTA barrier after the odd version is the first one

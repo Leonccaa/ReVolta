@@ -712,9 +712,7 @@ def _sm70_hc_prefill_project(
     packed_down: torch.Tensor | None = None,
     packed_up: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    # The packs come only from a target whose PIECEWISE graphs replay decode
-    # rows alone (see _sm70_hc_piecewise_batch). The replicated batch kernels
-    # take those rows; a batch with prefill rows never passes _batch_rows_ok.
+    # A batch with prefill rows never passes _batch_rows_ok.
     if packed_down is not None:
         batch = _apply_replicated_hc_batch(x, packed_down, packed_up, True)
         if batch is not None:
@@ -1208,15 +1206,11 @@ def enable_qwen38_sm70_fp16_fused_hc(
                     config.kernel_config.sm70_hc_down_fixed_order
                 )
                 down._sm70_hc_ll_enabled = ll_enabled
-                # With the fixed-order down, the MRv2 target runner sends
-                # batches with prefill rows to the NONE dispatch, so its
-                # PIECEWISE graphs replay decode rows only and may take the
-                # replicated batch kernels. A drafter's do not.
+                # With the fixed-order down, the target runner sends batches
+                # with prefill rows to the NONE dispatch, so the target's
+                # PIECEWISE graphs replay decode rows only; a drafter's do not.
                 down._sm70_hc_piecewise_batch = (
-                    packed
-                    and not ll_enabled
-                    and config.kernel_config.sm70_hc_down_fixed_order is True
-                    and not config.is_speculative_draft
+                    not ll_enabled and not config.is_speculative_draft
                 )
                 qwen4_count += 1
                 if not packed:

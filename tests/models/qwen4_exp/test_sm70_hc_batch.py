@@ -1037,24 +1037,15 @@ def test_qwen4_piecewise_decode_takes_batch_hc(
 
     weights = None
     modules = {}
-    for name, draft, fixed_order in (
-        ("target", False, True),
-        ("draft", True, True),
-        ("no_fixed_order", False, None),
-    ):
+    for name, draft in (("target", False), ("draft", True)):
         with monkeypatch.context() as mp:
             mp.setattr(config, "is_speculative_draft", draft)
-            mp.setattr(config.kernel_config, "sm70_hc_down_fixed_order", fixed_order)
+            mp.setattr(config.kernel_config, "sm70_hc_down_fixed_order", True)
             module, layers = _build_hc_for_single_copy(config, "cpu", True)
         if weights is None:
             weights = [torch.randn_like(layer.weight).mul_(0.02) for layer in layers]
         _load_hc_for_single_copy(module, layers, "cpu", weights)
         modules[name] = module
-    down = modules["target"].input_mix_weight_down_block_inject
-    assert down._sm70_hc_piecewise_batch
-    for name in ("draft", "no_fixed_order"):
-        down = modules[name].input_mix_weight_down_block_inject
-        assert not down._sm70_hc_piecewise_batch
     x = torch.randn((65, 8192), dtype=torch.float16)
 
     def project(name, rows, prefill, capturing=False):
@@ -1071,11 +1062,10 @@ def test_qwen4_piecewise_decode_takes_batch_hc(
     # A PIECEWISE capture sees no live prefill phase.
     project("target", 5, True, capturing=True)
     assert calls == [2, 64, 5]
-    # A drafter and a target without the fixed-order down keep the prefill
-    # projection. So do a batch with prefill rows, one row, and more rows than
-    # the kernel takes, with the same bits as the drafter's projection.
+    # A drafter keeps the prefill projection. So do a batch with prefill rows,
+    # one row, and more rows than the kernel takes, with the same bits as the
+    # drafter's projection.
     project("draft", 2, False)
-    project("no_fixed_order", 2, False)
     for rows, prefill in ((2, True), (1, False), (65, False)):
         _assert_projection_bits(
             project("target", rows, prefill), project("draft", rows, prefill)

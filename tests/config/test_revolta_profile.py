@@ -2030,6 +2030,7 @@ def test_frontend_nccl_override_applies_to_tp4_only(profile, monkeypatch):
     assert profile.frontend_interconnect_mode(tensor_parallel_size=2) == "pex_p2p"
 
 
+@pytest.mark.skip_global_cleanup
 def test_engineargs_cross_root_withdraws_custom_ar_defaults(
     profile, monkeypatch, tmp_path, sm70_serving_resolution
 ):
@@ -2047,6 +2048,9 @@ def test_engineargs_cross_root_withdraws_custom_ar_defaults(
         lambda *_: SimpleNamespace(mode="no_p2p"),
     )
     monkeypatch.setattr(current_platform, "device_count", lambda: 4)
+    # Without a GPU the platform turns the custom all-reduce off, which
+    # would reach no_p2p without the topology.
+    monkeypatch.setattr(current_platform, "use_custom_allreduce", lambda: True)
     monkeypatch.setattr(
         current_platform, "has_device_capability", lambda cap: cap == 70
     )

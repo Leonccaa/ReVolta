@@ -313,9 +313,10 @@ def _supports_sparse_sampling_contract(
     """Whether compact logits preserve every requested sampling transform."""
     if rejection_sampler.rejection_sample_method != "standard":
         return False
-    # Every request must be in the uniform decode verifier phase. The compact
-    # kernel is request-indexed and preserves each request's sampling state.
-    if input_batch.num_reqs < 1 or np.any(input_batch.is_prefilling_np):
+    # The compact kernels are request-indexed and preserve each request's
+    # sampling state. A request in prefill has one logits row and samples only
+    # its bonus token, as a request without drafts does.
+    if input_batch.num_reqs < 1:
         return False
 
     sampler = rejection_sampler.sampler
@@ -460,6 +461,9 @@ def try_dflash2_sparse_target_rejection(
         return dense("not_sm70")
     if not hasattr(model, "get_topk_tokens_and_logits"):
         return dense("unsupported_target")
+    # The DFlash2 draft logits cover decoding requests only.
+    if np.any(input_batch.is_prefilling_np):
+        return dense("prefill")
     if not _supports_sparse_sampling_contract(rejection_sampler, input_batch):
         return dense("sampling_transform_or_nonstandard_rejection")
 

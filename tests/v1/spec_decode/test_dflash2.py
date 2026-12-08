@@ -1346,11 +1346,28 @@ def test_sparse_target_rejection_accepts_official_sampling_contract(num_reqs):
     assert _supports_sparse_sampling_contract(rejection_sampler, input_batch)
 
 
-def test_sparse_target_rejection_rejects_mixed_prefill_batch():
+def test_sparse_target_rejection_keeps_mixed_prefill_batch_dense(monkeypatch):
+    # The sampling contract admits a request in prefill (MTP compact sampling
+    # takes it as a one-row request); DFlash2 still samples such batches densely.
     rejection_sampler, input_batch = _sparse_sampling_contract_fixture(4)
     input_batch.is_prefilling_np[2] = True
+    assert _supports_sparse_sampling_contract(rejection_sampler, input_batch)
 
-    assert not _supports_sparse_sampling_contract(rejection_sampler, input_batch)
+    input_batch.has_structured_output_reqs = False
+    speculator = SimpleNamespace(get_sparse_draft_logits=Mock())
+    monkeypatch.setattr(sparse_rejection, "DFlash2Speculator", SimpleNamespace)
+    monkeypatch.setattr(sparse_rejection, "sm70_dflash2_enabled", lambda *_: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (7, 0))
+    out = sparse_rejection.try_dflash2_sparse_target_rejection(
+        SimpleNamespace(get_topk_tokens_and_logits=Mock()),
+        speculator,
+        rejection_sampler,
+        SimpleNamespace(device=torch.device("cuda")),
+        input_batch,
+        None,
+    )
+    assert out is None
+    speculator.get_sparse_draft_logits.assert_not_called()
 
 
 @pytest.mark.parametrize(

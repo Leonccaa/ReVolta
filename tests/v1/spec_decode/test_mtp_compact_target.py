@@ -411,6 +411,31 @@ def test_mixed_widths_and_short_drafts_use_compact(device, drafts, max_k):
     fallback.assert_not_called()
 
 
+@pytest.mark.parametrize("prefilling", [[2], [0, 2]])
+@torch.inference_mode()
+def test_batch_with_requests_in_prefill_uses_compact(device, prefilling):
+    # A request in (chunked) prefill has one logits row and samples only its
+    # bonus token, as a request without drafts does.
+    drafts = [0 if i in prefilling else d for i, d in enumerate([1, 3, 0, 2])]
+    runner, batch, hidden, _, fallback = make_batch(
+        4, device, 248320, max_k=3, drafts=drafts
+    )
+    batch.is_prefilling_np[prefilling] = True
+    dense, dense_counts, dense_rejected = GPUModelRunner.sample(
+        runner, hidden, batch, None
+    )
+    runner.vllm_config.kernel_config.sm70_sparse_target_sampling = True
+    actual, counts, rejected = GPUModelRunner.sample(runner, hidden, batch, None)
+    assert torch.equal(counts, dense_counts)
+    assert torch.equal(rejected, dense_rejected)
+    assert counts[prefilling].tolist() == [1] * len(prefilling)
+    valid = torch.arange(4, device=device) < counts[:, None]
+    assert torch.equal(actual.sampled_token_ids[valid], dense.sampled_token_ids[valid])
+    runner.model.compute_logits.assert_called_once()  # Only the dense run.
+    runner.model.get_mtp_target_topk_with_fallback.assert_called_once()
+    fallback.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "reason",
     [
@@ -418,7 +443,6 @@ def test_mixed_widths_and_short_drafts_use_compact(device, drafts, max_k):
         "not_greedy_draft",
         "grammar",
         "lora",
-        "prefill_or_mixed_batch",
         "temperature",
         "top_k",
         "min_p",
@@ -445,8 +469,6 @@ def test_unsupported_batch_does_not_project(monkeypatch, reason):
         spec.draft_sample_method = "probabilistic"
     elif reason == "grammar":
         batch.has_structured_output_reqs = True
-    elif reason == "prefill_or_mixed_batch":
-        batch.is_prefilling_np[1] = True
     elif reason in ("temperature", "top_k", "min_p"):
         getattr(states, reason).np[slot] = dict(temperature=0, top_k=40, min_p=0.1)[
             reason

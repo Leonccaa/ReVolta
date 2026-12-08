@@ -296,16 +296,12 @@ def all_gather_fake(
 
 # Out variants of the three collectives above, for graphs split at the
 # collectives: the output lives in a buffer the caller allocated in the
-# segment before, so a captured next segment reads a stable address. A
-# communicator may write ``out`` directly (``<op>_out``); otherwise the result
-# is copied in.
+# segment before, so a captured next segment reads a stable address. Only
+# the prefill lane's peer-copy groups emit them; their communicator writes
+# ``out`` directly.
 def all_reduce_out(tensor: torch.Tensor, out: torch.Tensor, group_name: str) -> None:
-    group = _lookup_group(group_name)
-    write = getattr(group.device_communicator, "all_reduce_out", None)
-    if write is not None:
-        write(tensor, out)
-    else:
-        out.copy_(group._all_reduce_out_place(tensor))
+    comm = _lookup_group(group_name).device_communicator
+    comm.all_reduce_out(tensor, out)  # type: ignore[union-attr]
 
 
 def reduce_scatter_out(
@@ -315,12 +311,8 @@ def reduce_scatter_out(
     world_size: int,
     group_name: str,
 ) -> None:
-    group = _lookup_group(group_name)
-    write = getattr(group.device_communicator, "reduce_scatter_out", None)
-    if write is not None:
-        write(tensor, out, dim)
-    else:
-        out.copy_(group._reduce_scatter_out_place(tensor, dim))
+    comm = _lookup_group(group_name).device_communicator
+    comm.reduce_scatter_out(tensor, out, dim)  # type: ignore[union-attr]
 
 
 def all_gather_out(
@@ -330,12 +322,8 @@ def all_gather_out(
     world_size: int,
     group_name: str,
 ) -> None:
-    group = _lookup_group(group_name)
-    write = getattr(group.device_communicator, "all_gather_out", None)
-    if write is not None:
-        write(tensor, out, dim)
-    else:
-        out.copy_(group._all_gather_out_place(tensor, dim))
+    comm = _lookup_group(group_name).device_communicator
+    comm.all_gather_out(tensor, out, dim)  # type: ignore[union-attr]
 
 
 def _out_fake(*args, **kwargs) -> None:
@@ -1844,11 +1832,13 @@ def init_tp_lane_group(
             nccl_max_ctas=nccl_max_ctas,
             peer_copy=peer_copy,
         )
-    # The lane's compiled view traces its collectives as out variants, so the
-    # lane can capture the segments between them (eager computes the same).
-    for group in (_TP_LANE, _DCP_LANE):
-        if group is not None:
-            group.emit_out_ops = True
+    # With peer copy, the lane's compiled view traces its collectives as out
+    # variants, so the lane can capture the segments between them (eager
+    # computes the same).
+    if peer_copy is not None:
+        for group in (_TP_LANE, _DCP_LANE):
+            if group is not None:
+                group.emit_out_ops = True
     return _TP_LANE
 
 

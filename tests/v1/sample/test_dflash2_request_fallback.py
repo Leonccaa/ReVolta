@@ -31,8 +31,9 @@ def test_reference_mask_keeps_safe_rows():
     ["partial", "all", "callable", "mask_idle", "mask_guarded"],
 )
 def test_cached_fallback_gathers_only_reference_rows(
-    caplog, monkeypatch, fallback_kind
+    caplog_vllm, monkeypatch, fallback_kind
 ):
+    caplog = caplog_vllm
     caplog.set_level("DEBUG", logger=sparse_rejection.__name__)
     # Three ragged requests, with permuted slot and input-buffer mappings.
     slots = torch.tensor([7, 2, 5])

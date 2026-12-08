@@ -548,7 +548,7 @@ def try_dflash2_sparse_target_rejection(
         else:
             reference_logits = fallback()
         if reference_logits is None:
-            return dense("reference_gather_failed", DFlash2LogitsFallback(None))
+            return dense("reference_logits_unavailable", DFlash2LogitsFallback(None))
     if not wide_probe:
         target_topk_ids = target_topk_ids[:, :_TARGET_TOP_K]
         target_topk_logits = target_topk_logits[:, :_TARGET_TOP_K]
@@ -603,7 +603,6 @@ def try_dflash2_sparse_target_rejection(
             num_sampled=num_sampled,
         )
     logger.info_once("Using SM70 DFlash2 compact target top-k rejection sampling.")
-    # Requests in reference_requests were resampled from full-vocabulary logits.
     logger.debug(
         "SM70 DFlash2 sparse target route=compact requests=%d "
         "reference_requests=%d guarded=%d",

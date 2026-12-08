@@ -134,7 +134,8 @@ class PenaltiesState:
         sort_topk_with_vocab_ties(
             logits, ids, vocab_size=self.vocab_size, descending=True
         )
-        apply_temperature(logits[:, :1].clone(), zero, torch.ones_like(logits[0]))
+        bound = torch.zeros((1, 1), dtype=torch.float32, device=self.device)
+        apply_temperature(bound, zero, torch.ones_like(logits[0]))
 
     def apply_penalties(
         self,

@@ -112,8 +112,9 @@ def try_mtp_compact_target_rejection(
     draft_sampled = input_batch.input_ids[indices]
     if has_penalty:
         # Every token outside the window scores at most the last raw window
-        # score, and penalties that only lower scores keep it so.
-        outside_bound = logits[:, -1:].clone()
+        # score, and penalties that only lower scores keep it so. A column with
+        # row stride 1 for any batch, as warmed up.
+        outside_bound = logits[:, -1:].clone(memory_format=torch.contiguous_format)
     if reasoning_eos is not None:
         ids, logits = reasoning_eos.mask_window(
             ids,

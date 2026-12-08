@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-from pydantic import Field, ValidationInfo, field_validator
+from pydantic import Field, field_validator
 
 from vllm import envs
 from vllm.config.utils import config, get_hash_factors, hash_factors
@@ -449,121 +449,36 @@ class Sm70SparseConfig:
     """Startup capability rejection; individual calls also check tensor layouts."""
 
 
-# Row limits of the launchers behind the SM70 QSA thresholds.
-_SM70_QSA_NATIVE_LIMITS = {
-    "device_history_nonuniform_max_rows": (
-        64,
-        "csrc/sm70_turbomind/ops/qsa_device_history_sm70.cu:1131",
-    ),
-    "fused_prepare_eager_max_rows": (
-        64,
-        "csrc/sm70_turbomind/ops/qsa_device_history_sm70.cu:1131",
-    ),
-    "request_segments_max_rows": (
-        256,
-        "vllm/models/qwen4_exp/nvidia/ops/qsa_request_segments.py:334",
-    ),
-    "shared_key_min_rows": (
-        64,
-        "csrc/sm70_turbomind/ops/qsa_indexer_sm70_v154.cu:955",
-    ),
-    "shared_key_single_request_max_rows": (
-        64,
-        "csrc/sm70_turbomind/ops/qsa_indexer_sm70_v154.cu:955",
-    ),
-    "shared_key_max_rows": (
-        64,
-        "csrc/sm70_turbomind/ops/qsa_indexer_sm70_v154.cu:955",
-    ),
-}
-
-
 @config
 class Sm70QsaTuningConfig:
-    """SM70 Qwen QSA routing thresholds.
-
-    The ReVolta Qwen QSA profiles supply these defaults. A partial
-    ``--kernel-config '{"sm70_qsa_tuning": {...}}'`` keeps the defaults for
-    omitted members. The four legacy environment variables retain precedence
-    for their compatibility cycle.
-    """
+    """SM70 Qwen QSA routing thresholds, with legacy env overrides."""
 
     score_tile_mb: int = Field(default=64, ge=1)
-    """Score workspace per column tile of the single-request cuBLAS indexer, in
-    MiB (with a minimum of 256 columns per tile). Default 64 MiB comes
-    from the original SM70 indexer tuning. No native tuning ceiling."""
+    """cuBLAS score workspace per column tile in MiB (at least 256 columns)."""
 
     cublas_min_rows: int = Field(default=512, ge=1)
-    """Fewest query rows, per request, that score with cuBLAS instead of the
-    paged scorer. Default 512 rows comes from the original SM70 indexer
-    tuning. No native tuning ceiling."""
+    """Minimum query rows per request for cuBLAS scoring."""
 
     cublas_min_score_elements: int = Field(default=1024**2, ge=1)
-    """Fewest score elements (rows x columns) that score with cuBLAS instead
-    of the paged scorer. Default 1024**2 elements comes from the original
-    SM70 indexer tuning. No native tuning ceiling."""
+    """Minimum score elements (rows × columns) for cuBLAS scoring."""
 
     xqa_page4_min_rows: int = Field(default=64, ge=1)
-    """Fewest query rows at which H6 attention takes the page4 XQA readers
-    under the general H6 row gate. Scalar E4M3 also has a separate route
-    above 16 rows. Default 64 rows comes from the conservative SM70
-    crossover. No native tuning ceiling."""
+    """Minimum H6 query rows for page4 XQA; scalar E4M3 also routes above 16."""
 
     device_history_nonuniform_max_rows: int = Field(default=16, ge=1)
-    """Most query rows of a batch that is not uniform decode (prefill or mixed)
-    that the H4 GPU-history reader and the fused H4 prepare take; larger such
-    batches use the general paged path. Default 16 rows comes from both H4
-    gates. Upper bound 64 rows comes from QSA_GPU_HISTORY_MAX_ROWS and the
-    fused prepare (csrc/sm70_turbomind/ops/qsa_device_history_sm70.cu:1131)."""
+    """H4 GPU-history and fused prepare row threshold for non-uniform batches."""
 
-    fused_prepare_eager_max_rows: int = Field(default=16, ge=1)
-    """Most query rows outside a decode graph for which the H4 attention layer
-    hands the packed projection to the fused prepare; larger batches project
-    in PyTorch. Default 16 rows comes from the original eager gate.
-    Upper bound 64 rows comes from the fused prepare launcher
-    (csrc/sm70_turbomind/ops/qsa_device_history_sm70.cu:1131)."""
-
-    request_segments_max_rows: int = Field(default=256, ge=1)
-    """Most query rows of a multi-request batch that the request-segmented
-    indexer scorer takes; larger batches use the paged scorer. Default and
-    upper bound: the launcher takes at most 256 rows
-    (vllm/models/qwen4_exp/nvidia/ops/qsa_request_segments.py:334)."""
+    fused_prepare_eager_max_rows: int = Field(default=16, ge=1, le=64)
+    """Eager fused prepare row threshold; the native launcher takes up to 64."""
 
     request_segments_min_rows_per_request: int = Field(default=2, ge=1)
-    """Fewest query rows per request, on average, for the request-segmented
-    scorer. Default 2 rows per request comes from the original admission
-    gate (one-row segments measured 0-15% slower). No native tuning ceiling.
-    The native batched decode scorer separately caps the request count at
-    32 (csrc/sm70_turbomind/ops/qsa_indexer_sm70.cu:361)."""
+    """Minimum average query rows per request for request-segmented scoring."""
 
     shared_key_min_rows: int = Field(default=2, ge=1)
-    """Fewest query rows for shared-key scoring. Default 2 rows comes from
-    the original admission gate. The native scorer accepts 1 to 64 rows
-    (csrc/sm70_turbomind/ops/qsa_indexer_sm70_v154.cu:955)."""
+    """Minimum query rows for shared-key scoring."""
 
-    shared_key_single_request_max_rows: int = Field(default=8, ge=1)
-    """Most query rows of one request that the shared-key indexer scorer
-    takes; batches of several requests take it above this row count.
-    Default 8 rows comes from the original single-request gate. Upper bound
-    64 rows comes from the native scorer
-    (csrc/sm70_turbomind/ops/qsa_indexer_sm70_v154.cu:955)."""
-
-    shared_key_max_rows: int = Field(default=64, ge=1)
-    """Most query rows that the shared-key indexer scorer takes; larger batches
-    use the other scorers. Default and upper bound: the native scorer takes at
-    most 64 rows (csrc/sm70_turbomind/ops/qsa_indexer_sm70_v154.cu:955)."""
-
-    @field_validator(*_SM70_QSA_NATIVE_LIMITS)
-    @classmethod
-    def _within_native_limit(cls, value: int, info: ValidationInfo) -> int:
-        assert info.field_name is not None
-        limit, source = _SM70_QSA_NATIVE_LIMITS[info.field_name]
-        if value > limit:
-            raise ValueError(
-                f"sm70_qsa_tuning.{info.field_name}={value} exceeds the native "
-                f"limit of {limit} rows ({source})"
-            )
-        return value
+    shared_key_single_request_max_rows: int = Field(default=8, ge=1, le=64)
+    """Shared-key crossover from single- to multi-request; native limit is 64."""
 
 
 @config

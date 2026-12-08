@@ -800,7 +800,7 @@ def test_qsa_layer_reserves_the_readers_of_its_lane_prefill(
     layer._dcp_partial_lse_buffer = torch.empty(4, 12) if dcp else None
     layer.qsa_dcp_sharded = dcp
     layer.sm70_qsa_prefill_page4 = False
-    layer.sm70_qsa_tuning = qsa_layer.SM70_QSA_TUNING
+    layer.sm70_qsa_tuning = qsa_layer.sm70_qsa_tuning()
     layer._qsa_host_passes = host_passes
     layer.kv_cache_dtype = "int8"
     layer.num_heads = 8

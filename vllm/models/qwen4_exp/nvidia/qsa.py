@@ -123,7 +123,7 @@ from .ops.qsa_paged_fp16_h12 import (
 from .ops.qsa_pre_indexer import QSAMainPrepare, qsa_prepare_main
 from .ops.qsa_request_segments import warmup_build_segments
 from .ops.sm70_dcp2 import get_sm70_dcp2_for_batch
-from .ops.sm70_qsa_tuning import SM70_QSA_TUNING, sm70_qsa_tuning
+from .ops.sm70_qsa_tuning import sm70_qsa_tuning
 from .sm70_hc_prefill_peer import hc_prefill_peer_active
 
 if TYPE_CHECKING:
@@ -395,7 +395,7 @@ class Qwen4ExpQSAFlashAttentionImpl(FlashAttentionImpl):
             getattr(layer, "sm70_qsa_device_history", False)
             and num_tokens <= QSA_GPU_HISTORY_MAX_ROWS
             and (
-                num_tokens <= sm70_qsa_tuning().device_history_nonuniform_max_rows
+                num_tokens <= layer.sm70_qsa_tuning.device_history_nonuniform_max_rows
                 or get_forward_context().is_uniform_decode
             )
             and logical_indices.shape[1] <= QSA_GPU_HISTORY_MAX_WIDTH
@@ -1442,7 +1442,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         self.attn_type = AttentionType.DECODER
         self.kv_cache_dtype = cache_config.cache_dtype
         kernel_config = vllm_config.kernel_config
-        self.sm70_qsa_tuning = kernel_config.sm70_qsa_tuning or SM70_QSA_TUNING
+        self.sm70_qsa_tuning = sm70_qsa_tuning(kernel_config.sm70_qsa_tuning)
         host_kv = kernel_config.long_context_kv
         self.sm70_qsa_prefill_page4 = (
             kernel_config.sm70_qsa_prefill_page4
@@ -1599,14 +1599,15 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         spec = vllm_config.speculative_config
         query_width = 1 if spec is None else spec.num_speculative_state_tokens() + 1
+        max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self._qsa_gpu_history_reserve_rows = min(
+            max_tokens,
             QSA_GPU_HISTORY_MAX_ROWS,
             max(
                 self.sm70_qsa_tuning.device_history_nonuniform_max_rows,
                 vllm_config.scheduler_config.max_num_seqs * query_width,
             ),
         )
-        max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
         self._set_topk_indices_buffer(
             max_tokens=max_tokens,
             topk_indices_buffer=topk_indices_buffer,
@@ -1982,7 +1983,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             if (
                 calibrating
                 or num_tokens > QSA_GPU_HISTORY_MAX_ROWS
-                or num_tokens > sm70_qsa_tuning().device_history_nonuniform_max_rows
+                or num_tokens > self.sm70_qsa_tuning.device_history_nonuniform_max_rows
                 and not get_forward_context().is_uniform_decode
             ):
                 q, k, v, output_gate = self._project_qkv_gate(qkv, positions)
@@ -2172,7 +2173,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         # The decode graph can be traced at a larger batch than it replays.
         # Let the opaque QSA op select the prepare path from the active rows.
         fused_prepare = self.use_fused_qsa_prepare and (
-            decode_graph or num_tokens <= sm70_qsa_tuning().fused_prepare_eager_max_rows
+            decode_graph
+            or num_tokens <= self.sm70_qsa_tuning.fused_prepare_eager_max_rows
         )
         if fused_prepare:
             query = key = value = qkv

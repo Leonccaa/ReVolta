@@ -25,11 +25,7 @@ from vllm.models.deepseek_v4.common.ops.fp8_software import (
 )
 from vllm.models.qwen4_exp.common.qsa_cache import QSA_PREFILL_MIN_ROWS_PER_OWNER
 from vllm.models.qwen4_exp.config import QSA_INDEX_DCP_SHARD_TOPK
-from vllm.models.qwen4_exp.nvidia.ops.sm70_qsa_tuning import (
-    SM70_QSA_TUNING,
-    legacy_qsa_tuning,
-    sm70_qsa_tuning_value,
-)
+from vllm.models.qwen4_exp.nvidia.ops.sm70_qsa_tuning import sm70_qsa_tuning
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
 from vllm.v1.attention.kv_codecs import (
@@ -78,20 +74,6 @@ if hasattr(torch.ops._C_qsa_sm70, "qsa_lexicographic_topk"):
 
 _SM70_INDEXER_CUBLAS = os.getenv("VLLM_SM70_QSA_INDEXER_CUBLAS", "1") == "1"
 _SM70_QSA_MTP_TOPK = envs.VLLM_SM70_QSA_MTP_TOPK
-_SM70_INDEXER_SCORE_TILE_BYTES = (
-    legacy_qsa_tuning(
-        "VLLM_SM70_QSA_INDEXER_SCORE_TILE_MB", SM70_QSA_TUNING.score_tile_mb
-    )
-    * 1024
-    * 1024
-)
-_SM70_INDEXER_CUBLAS_MIN_ROWS = legacy_qsa_tuning(
-    "VLLM_SM70_QSA_INDEXER_CUBLAS_MIN_ROWS", SM70_QSA_TUNING.cublas_min_rows
-)
-_SM70_INDEXER_CUBLAS_MIN_SCORE_ELEMENTS = legacy_qsa_tuning(
-    "VLLM_SM70_QSA_INDEXER_CUBLAS_MIN_SCORE_ELEMENTS",
-    SM70_QSA_TUNING.cublas_min_score_elements,
-)
 # Lower the single-request cuBLAS row floor for short warm appends to 128
 # rows (1Cat #1601). Set the flag to 0 to restore the original routing.
 # Near-tied blocks may differ from paged; the score-work gate is unchanged.
@@ -99,9 +81,6 @@ _SM70_QSA_SHORT_APPEND = envs.VLLM_SM70_QSA_SHORT_APPEND
 _SM70_QSA_SHORT_APPEND_MIN_ROWS = 128
 _SM70_QSA_SHORT_APPEND_MIN_COLUMNS = 4096
 _SM70_QSA_XQA_PAGE4 = os.getenv("VLLM_SM70_QSA_XQA_PAGE4", "1") == "1"
-_SM70_QSA_XQA_PAGE4_MIN_ROWS = legacy_qsa_tuning(
-    "VLLM_SM70_QSA_XQA_PAGE4_MIN_ROWS", SM70_QSA_TUNING.xqa_page4_min_rows
-)
 _SM70_QSA_XQA_PAGE4_PARTITION = 1024
 _SM70_QSA_XQA_PAGE4_PAGES = 513
 _SM70_QSA_XQA_PAGE4_MARKER = 1 << 30
@@ -1483,20 +1462,15 @@ def _qsa_cublas_route_columns(
 
 
 def _qsa_indexer_cublas_work_supported(rows: int, columns: int) -> bool:
-    return rows * columns >= sm70_qsa_tuning_value(
-        "cublas_min_score_elements", _SM70_INDEXER_CUBLAS_MIN_SCORE_ELEMENTS
-    )
+    return rows * columns >= sm70_qsa_tuning().cublas_min_score_elements
 
 
 def _qsa_indexer_cublas_min_rows() -> int:
-    return sm70_qsa_tuning_value("cublas_min_rows", _SM70_INDEXER_CUBLAS_MIN_ROWS)
+    return sm70_qsa_tuning().cublas_min_rows
 
 
 def _qsa_indexer_score_tile_bytes() -> int:
-    mib = 1024 * 1024
-    return mib * sm70_qsa_tuning_value(
-        "score_tile_mb", _SM70_INDEXER_SCORE_TILE_BYTES // mib
-    )
+    return sm70_qsa_tuning().score_tile_mb * 1024 * 1024
 
 
 def _on_sm70_cuda(q: torch.Tensor) -> bool:
@@ -2023,8 +1997,10 @@ def qsa_select_paged_tokens(
         raise ValueError("QSA selection output has an invalid shape")
     if not rows:
         return out
+    capturing = q.is_cuda and torch.cuda.is_current_stream_capturing()
     if (
-        not q_already_folded8
+        not capturing
+        and not q_already_folded8
         and query_start_loc_cpu is not None
         and _qsa_select_by_request(
             q,
@@ -2077,10 +2053,14 @@ def qsa_select_paged_tokens(
     bounded_columns = (
         triton.cdiv(route_columns, 4) * 4 if route_columns is not None else None
     )
-    # Pre-folded Q holds only the two row eighths owned by this rank.
-    if q_already_folded8 or (
-        _use_sm70_qsa_indexer_cublas(q, k_cache, page_table, bounded_columns)
-        and (world == 1 or max_seq_len is not None)
+    # Capture uses device visibility, not a cuBLAS width fixed by dummy lengths.
+    # Pre-folded Q holds only this rank's row eighths and is eager-only.
+    if not capturing and (
+        q_already_folded8
+        or (
+            _use_sm70_qsa_indexer_cublas(q, k_cache, page_table, bounded_columns)
+            and (world == 1 or max_seq_len is not None)
+        )
     ):
         # Sharded ranks need a host bound: a device max of their local
         # visibility differs by rank and would desynchronize the merges.
@@ -2133,7 +2113,6 @@ def qsa_select_paged_tokens(
         and token_topk == 2048
         and compress_ratio == 4
         and all_visible is not None
-        and not torch.cuda.is_current_stream_capturing()
     ):
         step = triton.cdiv(rows, tp_group.world_size)
         smallest_partition = rows - (tp_group.world_size - 1) * step
@@ -2175,7 +2154,7 @@ def qsa_select_paged_tokens(
     rows_per_chunk = max(1, _LOGITS_WORKSPACE_BYTES // max(score_columns * 4, 1))
     # Preserve the existing chunk boundaries and DCP collective sequence.
     paged_columns = score_columns
-    if max_seq_len is not None and not torch.cuda.is_current_stream_capturing():
+    if max_seq_len is not None and not capturing:
         live_blocks = -(-(max_seq_len // compress_ratio) // world)
         paged_columns = min(
             capacity_columns, triton.cdiv(max(block_topk, live_blocks), 4) * 4
@@ -2945,10 +2924,7 @@ def _qsa_xqa_page4_rows(
         # reader and the remaining rows the XQA reader. H8 prefill folds
         # to H4 and uses the same policy.
         heads in (4, 8)
-        or rows
-        >= sm70_qsa_tuning_value(
-            "xqa_page4_min_rows", _SM70_QSA_XQA_PAGE4_MIN_ROWS, tuning
-        )
+        or rows >= sm70_qsa_tuning(tuning).xqa_page4_min_rows
         or (uint8_cache and rows > 16)
     )
 

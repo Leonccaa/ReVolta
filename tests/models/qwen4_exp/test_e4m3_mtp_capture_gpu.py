@@ -70,7 +70,7 @@ def test_e4m3_page4_workspace_capture_safe(rows, monkeypatch):
     torch.manual_seed(400 + rows)
     # Force the grouped(16)+XQA-page4 split that builds the XQA workspace.
     monkeypatch.setattr(qsa_ops, "_SM70_QSA_XQA_PAGE4", True)
-    monkeypatch.setattr(qsa_ops, "_SM70_QSA_XQA_PAGE4_MIN_ROWS", 16)
+    monkeypatch.setattr(qsa_ops.envs, "VLLM_SM70_QSA_XQA_PAGE4_MIN_ROWS", "16")
     monkeypatch.setattr(qsa_ops, "_SM70_QSA_GROUPED_PAGE4", True)
     args, kwargs = _e4m3_inputs(rows)
 

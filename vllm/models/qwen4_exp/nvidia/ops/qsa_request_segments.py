@@ -410,11 +410,12 @@ def request_segments_unsupported(
 ) -> str | None:
     """Why the runtime keeps the paged scorer for this batch, or None."""
 
-    tuning = sm70_qsa_tuning()
     if page_table.ndim != 2 or page_table.shape[0] < 2:
         return "single_request"
-    if not 0 < q.shape[0] <= tuning.request_segments_max_rows:
+    # The request-segment scorer's launcher takes at most 256 rows.
+    if not 0 < q.shape[0] <= 256:
         return "rows"
+    tuning = sm70_qsa_tuning()
     # Fewer than two rows per request on average (MTP drafting steps, including
     # CUDA-graph padding): one-row segments read the keys as often as the paged
     # scorer with a quarter of its programs, which measured 0-15% slower.

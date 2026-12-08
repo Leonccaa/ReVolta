@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""kernel_config.sm70_qsa_tuning: defaults, native limits, and the general path
-that each threshold hands larger (or smaller) batches to."""
+"""SM70 QSA tuning defaults and dispatch."""
 
 import math
 import os
@@ -26,7 +25,6 @@ from vllm.models.qwen4_exp.nvidia.ops.qsa_request_segments import (
     request_segments_unsupported,
 )
 from vllm.models.qwen4_exp.nvidia.ops.sm70_qsa_tuning import sm70_qsa_tuning
-from vllm.revolta_profiles import qwen_qsa
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
 pytestmark = pytest.mark.skip_global_cleanup
@@ -65,18 +63,10 @@ def test_defaults_are_the_former_constants():
         "xqa_page4_min_rows": 64,
         "device_history_nonuniform_max_rows": 16,
         "fused_prepare_eager_max_rows": 16,
-        "request_segments_max_rows": 256,
         "request_segments_min_rows_per_request": 2,
         "shared_key_min_rows": 2,
         "shared_key_single_request_max_rows": 8,
-        "shared_key_max_rows": 64,
     }
-    assert KernelConfig().sm70_qsa_tuning is None
-    assert qwen_qsa.sm70_qsa_tuning_defaults() == {
-        "sm70_qsa_tuning": Sm70QsaTuningConfig()
-    }
-    assert sm70_qsa_tuning() == Sm70QsaTuningConfig()
-    assert qsa_ops._SM70_INDEXER_SCORE_TILE_BYTES == 64 * 1024 * 1024
 
 
 def test_partial_override_keeps_other_defaults():
@@ -92,21 +82,11 @@ def test_partial_override_keeps_other_defaults():
 
 
 @pytest.mark.parametrize(
-    ("member", "value", "source"),
-    [
-        ("device_history_nonuniform_max_rows", 65, "qsa_device_history_sm70.cu:1131"),
-        ("fused_prepare_eager_max_rows", 65, "qsa_device_history_sm70.cu:1131"),
-        ("request_segments_max_rows", 257, "qsa_request_segments.py:334"),
-        ("shared_key_min_rows", 65, "qsa_indexer_sm70_v154.cu:955"),
-        ("shared_key_single_request_max_rows", 65, "qsa_indexer_sm70_v154.cu:955"),
-        ("shared_key_max_rows", 65, "qsa_indexer_sm70_v154.cu:955"),
-    ],
+    "member", ["fused_prepare_eager_max_rows", "shared_key_single_request_max_rows"]
 )
-def test_values_past_a_native_limit_name_it(member, value, source):
-    with pytest.raises(ValidationError, match=source):
-        KernelConfig(sm70_qsa_tuning={member: value})
-    # The limit itself is accepted.
-    KernelConfig(sm70_qsa_tuning={member: value - 1})
+def test_native_row_limit(member):
+    with pytest.raises(ValidationError, match=member):
+        KernelConfig(sm70_qsa_tuning={member: 65})
 
 
 def test_legacy_environment_still_wins(monkeypatch):
@@ -191,12 +171,9 @@ def _segments_batch(requests, rows_per_request):
 def test_request_segments_admission():
     assert request_segments_unsupported(*_segments_batch(32, 8)) is None
     assert request_segments_unsupported(*_segments_batch(8, 2)) is None
-    with configure(
-        request_segments_max_rows=128, request_segments_min_rows_per_request=3
-    ):
-        # Outside the bounds the batch keeps the paged scorer.
-        assert request_segments_unsupported(*_segments_batch(32, 8)) == "rows"
-        assert request_segments_unsupported(*_segments_batch(16, 8)) is None
+    assert request_segments_unsupported(*_segments_batch(32, 9)) == "rows"
+    with configure(request_segments_min_rows_per_request=3):
+        # Below the floor the batch keeps the paged scorer.
         assert request_segments_unsupported(*_segments_batch(8, 2)) == (
             "one_row_per_request"
         )
@@ -219,21 +196,16 @@ def test_shared_key_row_bands(monkeypatch):
     )
     monkeypatch.setattr(qsa_shared_key, "load_operator", lambda: True)
     assert _shared_key_reason(1, 8) is None
-    assert _shared_key_reason(1, 9) == "single_request_rows"
+    assert _shared_key_reason(1, 9) == "single_request_M9_64"
     assert _shared_key_reason(2, 9) is None
     assert _shared_key_reason(2, 64) is None
-    with configure(
-        shared_key_min_rows=3,
-        shared_key_single_request_max_rows=4,
-        shared_key_max_rows=32,
-    ):
-        assert _shared_key_reason(1, 2) == "shared_key_shape"
-        # Outside the bands the batch takes the other scorers.
+    assert _shared_key_reason(2, 65) == "requires_M2_64_H4_D128"
+    with configure(shared_key_min_rows=3, shared_key_single_request_max_rows=4):
+        assert _shared_key_reason(1, 2) == "requires_M2_64_H4_D128"
         assert _shared_key_reason(1, 4) is None
-        assert _shared_key_reason(1, 5) == "single_request_rows"
+        assert _shared_key_reason(1, 5) == "single_request_M9_64"
         assert _shared_key_reason(2, 4) == "multiple_requests"
         assert _shared_key_reason(2, 5) is None
-        assert _shared_key_reason(2, 33) == "shared_key_shape"
 
 
 @requires_interpreter
@@ -242,11 +214,9 @@ def test_shared_key_row_bands(monkeypatch):
     [
         (1, 4, "cublas_min_rows", 5),
         (1, 4, "cublas_min_score_elements", 17),
-        (2, 2, "request_segments_max_rows", 3),
         (2, 2, "request_segments_min_rows_per_request", 3),
         (1, 2, "shared_key_min_rows", 3),
         (1, 4, "shared_key_single_request_max_rows", 3),
-        (2, 5, "shared_key_max_rows", 9),
     ],
 )
 def test_indexer_paged_fallback_selects_the_expected_tokens(
@@ -316,6 +286,56 @@ def test_indexer_paged_fallback_selects_the_expected_tokens(
     assert output.tolist() == expected
 
 
+@requires_interpreter
+def test_short_capture_keeps_long_replay_blocks_visible(monkeypatch):
+    rows, columns = 8, 576
+    q = torch.zeros(rows, 4, 128, dtype=torch.float16)
+    q[..., 0] = 1
+    cache = torch.zeros(9, 64, 1, 128, dtype=torch.float16)
+    cache[..., 0] = torch.arange(columns).reshape(9, 64, 1)
+    table = torch.arange(9, dtype=torch.int32)[None, :]
+    request = torch.zeros(rows, dtype=torch.int32)
+    positions = torch.arange(rows)
+    lengths = torch.tensor([rows], dtype=torch.int32)
+    capturing = True
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    monkeypatch.setattr(
+        qsa_ops.current_platform, "is_device_capability", lambda c: c == 70
+    )
+    monkeypatch.setattr(qsa_ops, "_SM70_INDEXER_CUBLAS", True)
+    monkeypatch.setattr(qsa_ops, "_SM70_QSA_MTP_TOPK", False)
+    monkeypatch.setattr(envs, "VLLM_SM70_QSA_COMPACT_TOPK", False)
+    monkeypatch.setattr(qsa_ops, "_use_sm70_qsa_lexicographic_topk", lambda _: True)
+
+    def select(scores, visible, out, topk):
+        valid = torch.arange(scores.shape[1])[None, :] < visible[:, None]
+        indices = scores.masked_fill(~valid, -torch.inf).topk(topk).indices
+        out.copy_(indices.masked_fill(~valid.gather(1, indices), -1))
+
+    def unexpected_cublas(*args, **kwargs):
+        pytest.fail("cuBLAS would record only 512 columns during capture")
+
+    monkeypatch.setattr(qsa_ops, "_sm70_qsa_lexicographic_topk_op", lambda: select)
+    monkeypatch.setattr(qsa_ops, "_qsa_gather_single_request_keys", unexpected_cublas)
+
+    def run(bound):
+        return qsa_ops.qsa_select_paged_tokens(
+            q, cache, table, request, positions, lengths, 2048, 4, max_seq_len=bound
+        )
+
+    with configure(cublas_min_rows=8, cublas_min_score_elements=4096):
+        run(rows)
+        # Simulate replay: keep the captured host routing and update device metadata.
+        positions.add_(4 * columns - rows)
+        lengths.fill_(4 * columns)
+        replay = run(rows)
+    capturing = False
+    eager = run(4 * columns)
+    torch.testing.assert_close(replay, eager, rtol=0, atol=0)
+    assert replay[-1, 0].item() == 4 * (columns - 1)
+
+
 def _h4_route(monkeypatch, rows, uniform, **members):
     readers = {"H4": Mock(), "paged": Mock()}
     monkeypatch.setattr(qsa, "qsa_gpu_history", readers["H4"])
@@ -327,6 +347,7 @@ def _h4_route(monkeypatch, rows, uniform, **members):
         topk_indices_buffer=torch.zeros(rows, 2048, dtype=torch.int32),
         qsa_dcp_sharded=False,
         sm70_qsa_device_history=True,
+        sm70_qsa_tuning=Sm70QsaTuningConfig(**members),
         qsa_draft_native_scales=None,
         sm70_qsa_paged_int8_h6=False,
         sm70_qsa_prefill_page4=False,
@@ -336,7 +357,7 @@ def _h4_route(monkeypatch, rows, uniform, **members):
     query = torch.zeros(rows, 4, 256, dtype=torch.float16)
     kv_cache = torch.zeros(4, 2, 16, 1, 256, dtype=torch.float16)
     metadata = NS(num_actual_tokens=rows, block_table=torch.zeros(1, 4))
-    with configure(uniform=uniform, **members):
+    with configure(uniform=uniform):
         impl.forward_qsa(
             layer,
             query,
@@ -386,6 +407,7 @@ def test_h4_and_xqa_paged_fallback_attention(monkeypatch, heads):
     layer = NS(
         topk_indices_buffer=indices,
         sm70_qsa_device_history=heads == 4,
+        sm70_qsa_tuning=Sm70QsaTuningConfig(**options),
         qsa_draft_native_scales=None,
         sm70_qsa_paged_int8_h6=False,
         sm70_qsa_prefill_page4=False,
@@ -454,6 +476,7 @@ def test_fused_prepare_eager_row_limit(monkeypatch):
             rotary_emb=lambda _pos, q, k: (q + 4, k + 8),
             layer_name="model.layers.3.self_attn",
             use_fused_qsa_prepare=True,
+            sm70_qsa_tuning=sm70_qsa_tuning(),
             o_proj=lambda y: (y, None),
         )
         owner._project_qkv_gate = lambda *args: (

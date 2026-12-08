@@ -57,17 +57,14 @@ def shared_key_reason(q, cache, table, requests, positions, lengths):
     if q.dtype != torch.float16 or cache.dtype not in (torch.float16, torch.int8):
         return "requires_FP16_query_and_FP16_or_INT8_indexer_cache"
     # One request: 2-8 rows. Several requests: 9-64 rows, mapped to requests
-    # through `requests` (one CTA column per request; at most 64 rows). The
-    # bounds are sm70_qsa_tuning members; the defaults are given here.
+    # through `requests` (one CTA column per request). The native launcher
+    # in qsa_indexer_sm70_v154.cu takes at most 64 rows.
     tuning = sm70_qsa_tuning()
     single_max = tuning.shared_key_single_request_max_rows
-    if not (
-        tuning.shared_key_min_rows <= q.shape[0] <= tuning.shared_key_max_rows
-        and q.shape[1:] == (4, 128)
-    ):
-        return "shared_key_shape"
+    if not (tuning.shared_key_min_rows <= q.shape[0] <= 64 and q.shape[1:] == (4, 128)):
+        return "requires_M2_64_H4_D128"
     if table.shape[0] == 1 and q.shape[0] > single_max:
-        return "single_request_rows"
+        return "single_request_M9_64"
     if table.shape[0] != 1 and q.shape[0] <= single_max:
         return "multiple_requests"
     if not all(x.dtype == torch.int32 for x in (table, requests, lengths)):

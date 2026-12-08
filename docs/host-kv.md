@@ -187,6 +187,10 @@ With decode context parallel 1 (DCP1) and a tensor-parallel size of twice the mo
 - **SSD tier:** the setting changes the persistent page layout. Pages written with the other setting are not read back, and the new pages go to a new subdirectory of `root_dir`. After switching, remove the old subdirectories or point `root_dir` at an empty directory; until then they count as old-namespace orphan bytes and use quota.
 - **Validated:** four V100 32 GB GPUs, TP4 DCP1 with INT8 Host KV, on PCIe: Qwen3.8 Flash-Next and Qwen4-35B-A3B with decode speed, GSM8K, needle retrieval and full-length concurrent decode, and with SSD read-back after a host-pool eviction and after a restart (outputs token-exact against the first answers). Qwen4-35B-A3B (MTP3) on NVLink with decode speed, GSM8K, needle retrieval and host-page reuse. Qwen3.8 Flash-Next was not run on NVLink with dedup; the setting changes only the host storage layout, not the GPU interconnect path.
 
+## Qwen4-35B-A3B
+
+Host KV also serves Qwen4-35B-A3B: TP4 with DCP1 or DCP2 and FP8 or NVFP4 weights is supported, TP2 runs but is not optimized. How to turn it on, which configurations were tested and what they measured: [Qwen4-35B-A3B: Host KV](qwen4-35b-a3b.md#host-kv).
+
 ## Shutdown order
 
 With Host KV, a stop first drains requests and the Host KV traffic, then shuts the scheduler down, which runs the final SSD flush, publishes the pages atomically and closes the pool, and only then stops the executor ([#415](https://github.com/Leonccaa/ReVolta/pull/415)). Releasing a large registered host pool can take longer than the shutdown budget; it used to run inside that budget and could skip the final flush. The executor is always stopped afterwards, also when the flush times out. With `--shutdown-timeout 0` requests are aborted and the final flush is skipped, as before. A real Host KV + SSD stop and the read-back after a restart were not run for this change. See [Shutdown and diagnostics](configuration.md#shutdown-and-diagnostics).

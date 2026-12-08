@@ -201,10 +201,29 @@ With `--max-num-seqs 8`, use `[[1, 1, 3], [2, 4, 2], [5, 8, 1]]`.
 
 ### DFlash2
 
-[`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) is a separate draft model with blocks of 7 drafts. Replace the `--speculative-config` line with:
+[`RadixArk/Qwen4-35B-A3B-Dflash2`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) is a separate draft model with blocks of 7 drafts. Startup refuses a drafter that does not declare how it reads the target's hyper-connection streams; this drafter reads the gated stream mix that enters the next attention block (`hc_block_input`). Make a view of the downloaded drafter whose `config.json` declares it; the view links the weights:
 
 ```bash
-  --speculative-config '{"method": "dflash", "model": "/path/to/Qwen4-35B-A3B-Dflash2", "num_speculative_tokens": 7}' \
+python - <<'EOF'
+import json
+from pathlib import Path
+
+src = Path("/path/to/Qwen4-35B-A3B-Dflash2")
+dst = Path("/path/to/Qwen4-35B-A3B-Dflash2-view")
+dst.mkdir(parents=True, exist_ok=True)
+for item in src.iterdir():
+    if item.name not in ("config.json", ".cache", ".git") and not (dst / item.name).exists():
+        (dst / item.name).symlink_to(item.resolve(), target_is_directory=item.is_dir())
+config = json.loads((src / "config.json").read_text())
+config["dflash_config"]["target_feature_reduction"] = "hc_block_input"
+(dst / "config.json").write_text(json.dumps(config, indent=2) + "\n")
+EOF
+```
+
+With `hc_mean` instead, the drafter runs but accepts about a quarter fewer tokens per step (see [DFlash2](dflash2.md#enable-dflash2)). Then replace the `--speculative-config` line with:
+
+```bash
+  --speculative-config '{"method": "dflash", "model": "/path/to/Qwen4-35B-A3B-Dflash2-view", "num_speculative_tokens": 7}' \
   --no-async-scheduling \
 ```
 
@@ -283,9 +302,66 @@ Measured per card: 13.14 GiB of weights, a KV cache of 1.38 GiB (181,862 tokens)
 
 - The margin is small. Some 16 GB cards report about 16,160 MiB in total, which leaves less.
 - A first start with an empty compile cache needed more memory for a few seconds (up to about 17.5 GB in our runs) and may run out of memory on a 16 GB card; start it again.
-- Longer contexts or more requests need Host KV. Host KV with DCP1 is experimental for this model and was tested on 32 GB cards only (see Known limits).
+- Longer contexts or more requests need [Host KV](#host-kv), which was tested on 32 GB cards only.
 
 **Four cards (TP4).** Not run. From the pool sizes measured on 32 GB cards, the NVFP4 checkpoint needs about 10.9 GiB per card outside the KV cache, which leaves about 3.3 GiB of a 16 GB card at `--gpu-memory-utilization 0.90`: about 0.50 million tokens with INT8 KV and 0.28 million with FP16, that is, about 3.8 and 2.2 requests at the full 131K context. `VLLM_SM70_QWEN38_GDN_NO_PACK=1` gives back about 0.36 GiB per card for under 2% of decode speed. The FP8 checkpoint does not fit.
+
+## Host KV
+
+Host KV keeps every request's main K/V history in host RAM; the GPU keeps the weights, the attention index, the GDN states and a small pool of the pages it reads right now. The KV cache then no longer limits how many long requests run at once: host memory does. How it works and how to size it: [Host KV](host-kv.md).
+
+Use it when you need more or longer requests than the GPU KV cache holds, for example several requests at 256K. For a few requests that fit the GPU KV cache, GPU KV is faster (about 7–13% at 1 to 8 requests, TP4 DCP2 on PCIe).
+
+### Turn it on
+
+Start from the command in Launch and change or add:
+
+```bash
+  --max-model-len 262144 \
+  --decode-context-parallel-size 1 \
+  --kernel-config '{"ple_disk_cascade": false, "long_context_kv": {"enabled": true, "host_store_gib": 64}}' \
+  --kv-transfer-config '{"kv_connector": "OffloadingConnector", "kv_role": "kv_both", "kv_connector_extra_config": {"spec_name": "TieringOffloadingSpec", "cpu.draft_offload": "window", "superseded_state_rule": "extend"}}' \
+```
+
+- `host_store_gib` is the host memory for K/V, summed over all workers. Give the container a `--shm-size` larger than it.
+- `--decode-context-parallel-size` 1 or 2 are both supported (below).
+- `--kv-cache-dtype` INT8 (the default) or `float16`. FP16 keeps about half the tokens in the same host memory.
+- At startup each worker logs the Host KV plan: the pool sizes and how many requests of `--max-model-len` fit. The engine refuses to start, and says what to change, if one request does not fit.
+
+### Which configurations
+
+| Cards | DCP | Weights | KV | Status |
+| --- | --- | --- | --- | --- |
+| TP4 | 1 | FP8 (NVFP4 expected to work, not run) | INT8, FP16 | Supported. Replica dedup is on: the two cards that hold one KV head share one host copy, so the same host memory holds about 63% more tokens ([DCP1 replica dedup](host-kv.md#dcp1-replica-dedup)) |
+| TP4 | 2 | FP8, NVFP4 | INT8, FP16 | Supported |
+| TP4 | 1 | BF16 | INT8 | Runs; not optimized |
+| TP2 | 1 | NVFP4, FP8 | INT8, FP16 | Runs, not optimized: attention reads fall back to generic kernels |
+| TP2 | 2 | — | — | Not possible: with 2 KV heads, DCP can be at most TP ÷ 2 |
+
+MTP and DFlash2 both work with Host KV. Interconnect: PCIe, and NVLink (TP4 DCP1 FP8 with MTP; TP4 DCP2 NVFP4 with DFlash2).
+
+### Measured
+
+Four V100 32 GB cards on PCIe, MTP with three drafts unless noted, `--max-model-len 262144` on four cards and 131072 on two, `host_store_gib` 64 on four cards and 32 on two. Every run had 0 server errors and passed all 19 API checks (text, thinking split, tools, structured output, streaming, a 30K needle).
+
+| Cards · DCP | Weights | KV | GSM8K-30 at 1 / 8 / 16 requests | Needle (3 depths) | Decode tok/s, all requests, at 1 / 8 / 16 |
+| --- | --- | --- | --- | --- | --- |
+| TP4 · 1 | FP8 | INT8 | 29 / 29 / 30 | 32K, 128K, 256K | 143 / 735 / 1073 |
+| TP4 · 2 | NVFP4 | INT8 | 30 / 26 / 30 (twice) | 32K, 128K, 256K | 139 / 679 / 1031 |
+| TP4 · 1 | FP8 | FP16 | 29 / 29 / 28 | 32K, 128K | 150 / 775 / 1080 |
+| TP4 · 1, DFlash2 | FP8 | FP16 | 29 / 28 / 29 | 32K, 128K | 114 / 488 / 635 |
+| TP4 · 2 | FP8 | FP16 | 29 / 28 / 30 | 32K, 128K | 137 / 684 / 964 |
+| TP4 · 1 | BF16 | INT8 | 28 / 30 / – | – | – |
+| TP2 · 1 (cards 0, 1) | NVFP4 | INT8 | 28 / 29 / 29 | 32K, 128K | 128 / 607 / 825 |
+| TP2 · 1 (cards 2, 3) | FP8 | INT8 | 30 / 28 / 27 | 32K, 128K | 95 / 493 / 703 |
+| TP2 · 1 | FP8 | FP16 | – | 32K | – |
+
+- Each needle row is 3 of 3 at every listed length.
+- The two TP2 INT8 runs ran at the same time on the two halves of one machine: they check function, not speed.
+- Decode is a short prompt with 512 output tokens. The DFlash2 drafter accepts more on real text than on this prompt: 5.5 tokens per step at 1 request on the acceptance prompts (372 tok/s), against 2.9 for MTP.
+- TP4 DCP2 NVFP4 at 8 requests scored 26 of 30 in two runs, with the same wrong answers. The same model and settings with the GPU KV cache, without Host KV, gave the same four wrong answers at 8 requests and 30 of 30 at 1 and 16; at 1 request the Host KV and GPU KV answers were the same text for all 30 questions. This comes from the batch at 8 requests taking a different numerical path, not from Host KV.
+- Host page reuse after other requests filled the host store (TP4 DCP2 FP8 INT8): 4 of 4 requests found their host pages again and gave the same text as the first time. Restoring a prefix from the host store into a fresh GPU cache was not reached in this setup on Qwen4; that path was checked on Qwen3.8 Flash-Next.
+- SSD tier under the host store (TP4 DCP1 FP8 INT8, a 16 GiB host store over a 10 GiB SSD quota that stayed full): 4 of 4 sessions asked again after the host store had evicted them gave token-exact answers, reading 130 pages back from SSD; after a restart, 4 of 4 again, reading 284 pages.
 
 ## Known limits
 
@@ -294,7 +370,7 @@ Measured per card: 13.14 GiB of weights, a KV cache of 1.38 GiB (181,862 tokens)
 - With the recommended MTP schedule, 8 requests decode slower than with a maximum of 2 drafts, although both draft one token there: 3.6% on PCIe with thinking, 7.6% on PCIe without thinking and 8.7% on NVLink without thinking ([#454](https://github.com/Leonccaa/ReVolta/issues/454)).
 - Switching between DFlash2 at low concurrency and MTP at high concurrency within one server is not supported; choose one per deployment.
 - A separate vision-encoder instance (encoder disaggregation) recognizes this architecture, covered by CPU tests only; it has not been run with this model. With a separate encoder, an image request that has no embedding from the encoder stops the engine ([#450](https://github.com/Leonccaa/ReVolta/issues/450), seen with Qwen3.8 Flash-Next).
-- Validated with the GPU KV cache and up to 128K context. Host KV runs with TP4 and DCP1 as an experimental configuration ([DCP1 replica dedup](host-kv.md#dcp1-replica-dedup)); it is not part of a release acceptance. KV offloading to CPU memory through the OffloadingConnector works.
+- The GPU KV cache was validated up to 128K context, Host KV up to 256K in the configurations listed in [Host KV](#host-kv). KV offloading to CPU memory through the OffloadingConnector works.
 
 ## See also
 

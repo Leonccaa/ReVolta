@@ -1413,12 +1413,13 @@ def test_lane_sp_threshold_ignores_the_main_paths_graphs(capture):
 
 
 def _stepper(log, name, steps, gate=None):
-    """A job that records one entry per forward (``steps`` of them)."""
+    """A job that records one entry per forward (``steps`` of them); its
+    first forward waits for ``gate``."""
 
     def run():
         for k in range(steps):
-            if gate is not None and k == 1:
-                gate.wait(10)
+            if gate is not None and k == 0:
+                assert gate.wait(10)
             log.append((name, k))
             if k < steps - 1:
                 yield
@@ -1434,6 +1435,7 @@ def test_jobs_take_turns_one_forward_at_a_time():
     gate = threading.Event()
     rt.submit(1, _stepper(log, "long", 6, gate))
     rt.submit(2, _stepper(log, "short", 2))
+    # The short job is queued before the long one's first forward ends.
     gate.set()
     report = _wait_all(rt, 2)
     rt.shutdown()
@@ -1495,6 +1497,7 @@ def test_a_failed_forward_fails_every_waiting_job():
     rt = _runtime()
     log: list[tuple[str, int]] = []
     aborted = threading.Event()
+    queued = threading.Event()
     closed = []
 
     def agree_max(value):
@@ -1503,7 +1506,12 @@ def test_a_failed_forward_fails_every_waiting_job():
         return value
 
     def failing():
+        # Job 2 is queued by the end of this first forward, so it takes its
+        # own first forward before this job fails.
+        assert queued.wait(10)
         log.append(("bad", 0))
+        yield
+        log.append(("bad", 1))
         yield
         aborted.set()
         raise RuntimeError("lane forward failure (expected by the test)")
@@ -1519,6 +1527,7 @@ def test_a_failed_forward_fails_every_waiting_job():
     rt.agree_max = agree_max
     rt.submit(1, failing)
     rt.submit(2, waiting)
+    queued.set()
     report = _wait_all(rt, 2)
     rt.shutdown()
     assert report.failed == {1, 2} and not report.finished

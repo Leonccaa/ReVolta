@@ -4,6 +4,8 @@
 import gc
 import logging
 import os
+import threading
+import time
 import weakref
 from collections import deque
 from contextlib import contextmanager, nullcontext
@@ -29,6 +31,7 @@ from vllm.models.qwen4_exp.nvidia.host_kv.history import (
     HostHistoryStore,
 )
 from vllm.models.qwen4_exp.nvidia.host_kv.replica_debug import ReplicaWriteDebug
+from vllm.triton_utils import HAS_TRITON
 from vllm.v1.attention.kv_codecs import INT8
 from vllm.v1.core.sched.lane import LaneReportAggregator
 from vllm.v1.engine.core import EngineCore
@@ -41,8 +44,13 @@ pytestmark = pytest.mark.skipif(
     os.environ.get("TRITON_INTERPRET") != "1",
     reason="Host KV debug hashes run on the CPU interpreter here",
 )
+# Without Triton, @triton.jit is a placeholder and a kernel launch fails on it.
+needs_triton = pytest.mark.skipif(
+    not HAS_TRITON, reason="Host KV debug hashes run Triton kernels"
+)
 
 
+@needs_triton
 @pytest.mark.parametrize("private", [False, True], ids=["shared", "mtp"])
 def test_replica_hashes_compare_staged_and_uva_encoded_sources(caplog, private):
     shape = HostHistoryShape(
@@ -159,7 +167,8 @@ def _lane_report(monkeypatch, job, rank, case):
         lane.scope = runtime.scope
         lane.tiers = [SimpleNamespace(stream=_FakeStream(), sms=80)]
         lane.chunk_limit, lane.full_chunk_limit = 512, 1024
-        lane._agreed_main_load = lambda: 0
+        lane.main_load = 0
+        lane._comm_timer = None
         view = HostHistoryRunnerView(store)
         if case == "off":
             assert view.replica_debug is store.replica_debug is None
@@ -202,17 +211,28 @@ def _lane_report(monkeypatch, job, rank, case):
         lane.runner = SimpleNamespace(
             host_history=view,
             state_block_size=None,
-            begin_job=lambda _: None,
+            enter_job=lambda job_id, hot_ids: None,
+            end_job=lambda job_id: None,
             run_chunk=run_chunk,
             _remove_request=lambda _: None,
         )
         monkeypatch.setattr(torch.cuda, "stream", lambda _: nullcontext())
         monkeypatch.setattr(
+            distributed.parallel_state,
+            "get_tp_group",
+            lambda: SimpleNamespace(world_size=1),
+        )
+        monkeypatch.setattr(
             distributed, "get_world_group", lambda: SimpleNamespace(rank_in_group=rank)
         )
         lane.submit([job])
-        runtime.call(lambda: None)
-        report = lane.take_report(idle=False)
+        # The runtime takes turns between jobs one forward at a time, so wait
+        # for the job to settle rather than for one turn of the lane thread.
+        deadline = time.monotonic() + 10
+        report = lane.take_report(idle=True)
+        while not (report.finished or report.failed):
+            assert time.monotonic() < deadline, "lane job did not settle"
+            report = lane.take_report(idle=True)
         if case == "failed" and rank == 1:
             assert report.failed == {job.job_id}
         else:
@@ -232,6 +252,7 @@ def _lane_report(monkeypatch, job, rank, case):
         store.close()
 
 
+@needs_triton
 @pytest.mark.parametrize("case", ["same", "different", "off"])
 def test_lane_replica_hashes(monkeypatch, caplog, case):
     scheduler = _scheduler()
@@ -282,6 +303,7 @@ def test_lane_replica_hashes(monkeypatch, caplog, case):
             assert not logs
 
 
+@needs_triton
 @pytest.mark.parametrize("case", ["failed", "aborted"])
 def test_lane_unpaired_hashes_on_failure_or_same_step_abort(monkeypatch, caplog, case):
     scheduler = _scheduler()
@@ -333,6 +355,7 @@ def test_lane_unpaired_hashes_on_failure_or_same_step_abort(monkeypatch, caplog,
     assert not any(r.message.startswith("Host KV") for r in caplog.records)
 
 
+@needs_triton
 def test_lane_releases_replica_hashes_after_settlement(monkeypatch):
     scheduler = _scheduler()
     scheduler.lane.store_metrics = metrics = StoreMetrics()
@@ -397,11 +420,17 @@ def test_lane_releases_replica_debug_on_disable_and_shutdown(monkeypatch):
         lane.main = SimpleNamespace(device=store.device, host_history=store)
         lane.runtime = _runtime()
         lane.scope = lane.runtime.scope
-        lane.tiers = [None]
+        lane.tiers = [SimpleNamespace(sms=80, total_sms=80)]
+        lane.hang_timeout_s = 0
+        lane.comm_timing = False
+        lane._watchdog_stop = threading.Event()
+        lane._switch_interval_before = None
         lane.workspace = SimpleNamespace(lock=lambda: None)
         lane.full_chunk_limit = 1024
         lane.post_kv_reserve = budget
         lane.estimated_need_mib = 256
+        lane.main_headroom = 0
+        lane.activation_peak = 0
         lane._post_kv_placeholder = None
         refs = []
 
@@ -413,6 +442,8 @@ def test_lane_releases_replica_debug_on_disable_and_shutdown(monkeypatch):
 
         lane.runner = SimpleNamespace(
             host_history=None,
+            state_block_size=None,
+            _hc_sp_enabled=False,
             init_kv_cache_from_main=bind_view,
             warmup=lambda tokens, profile: 0,
         )

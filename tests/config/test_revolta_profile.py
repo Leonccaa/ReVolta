@@ -1195,6 +1195,10 @@ def hybrid_serving_args(
 
     monkeypatch.setattr(arg_utils, "current_platform", CpuPlatform())
     monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    # Platforms without a GPU have no device count; the TP4 probe needs one.
+    # A real count, or one a test set, stays.
+    if current_platform.device_count is None:
+        monkeypatch.setattr(current_platform, "device_count", lambda: 4)
     monkeypatch.setattr(revolta_profile, "all_visible_devices_sm70", lambda: active)
     monkeypatch.setattr(
         revolta_profile, "_apply_profile_defaults", profile._apply_profile_defaults

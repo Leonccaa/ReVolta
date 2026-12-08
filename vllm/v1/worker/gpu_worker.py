@@ -70,6 +70,7 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+from vllm.v1.lane import lane_encodes_for_main
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
     AsyncModelRunnerOutput,
@@ -623,6 +624,15 @@ class Worker(WorkerBase):
             self._prefill_lane = PrefillLane.create(
                 cast(Any, self.model_runner), self.vllm_config
             )
+            cast(Any, self.model_runner).profile_encoder_in_lane = (
+                self._prefill_lane is not None
+                and lane_encodes_for_main(self.vllm_config)
+            )
+            if cast(Any, self.model_runner).profile_encoder_in_lane:
+                logger.info(
+                    "The prefill lane encodes images and video for the main "
+                    "path: the main path keeps no encoder memory."
+                )
             # What the lane keeps allocated (its buffers, workspaces and the
             # placeholder for after the KV cache): counted below as warm-up
             # residual, so taken from the KV cache.
@@ -1495,7 +1505,8 @@ class Worker(WorkerBase):
         """Turn the lane off before the KV cache exists (engine start-up RPC,
         collective). Returns the bytes this gives back to the KV cache: the
         device memory the lane and its communicators freed, and its
-        activation peak, which profiling counted."""
+        activation peak, which profiling counted, less any part still needed
+        by the main encoder."""
         self.vllm_config.prefill_lane_config.enabled = False
         lane = self._prefill_lane
         if lane is None:
@@ -1505,6 +1516,12 @@ class Worker(WorkerBase):
         torch.accelerator.empty_cache()
         before = torch.accelerator.get_memory_info(self.device)[0]
         peak = lane.activation_peak
+        if (
+            not self.cache_config.kv_cache_memory_bytes
+            and cast(Any, self.model_runner).profile_encoder_in_lane
+        ):
+            # Keep the encoder peak out of the new KV budget for the main path.
+            peak -= lane.encoder_peak_bytes
         lane.shutdown()
         lane._release_restricted_tiers()
         self._prefill_lane = None

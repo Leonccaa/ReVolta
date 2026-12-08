@@ -10,6 +10,7 @@ import pytest
 
 from tests.v1.core.utils import create_requests, create_scheduler
 from vllm.config import PrefillLaneConfig
+from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
 from vllm.v1.core.sched.lane import LaneReportAggregator, PrefillLaneScheduler
 from vllm.v1.core.sched.request_queue import SchedulingPolicy, create_request_queue
 from vllm.v1.lane.jobs import MIN_LANE_CHUNK_TOKENS, LaneReport
@@ -603,6 +604,26 @@ def test_image_takes_the_main_path_once_the_lane_is_off():
     assert image.status == RequestStatus.RUNNING
 
 
+@pytest.mark.parametrize("lane_state", ["running", "unsupported", "stopped"])
+def test_main_path_needs_encoder_reserve_to_schedule_an_encode(lane_state):
+    scheduler = _scheduler(lane_kwargs={"multimodal": True})
+    # Give this fixture's text model a budget for the image placeholder.
+    scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=64)
+    scheduler.max_num_encoder_input_tokens = 64
+    if lane_state == "unsupported":
+        scheduler.lane.unsupported_reason = "lane unsupported"
+    elif lane_state == "stopped":
+        scheduler.lane = None
+    image = _image("main-image")
+    image.sampling_params.prompt_logprobs = 1
+    scheduler.add_request(image)
+    if lane_state == "running":
+        with pytest.raises(RuntimeError, match=r"main-image.*multimodal"):
+            scheduler.schedule()
+    else:
+        assert scheduler.schedule().scheduled_encoder_inputs == {"main-image": [0]}
+
+
 @pytest.mark.parametrize(
     "deepstack, unchunked, ec, takes",
     [
@@ -616,7 +637,7 @@ def test_image_takes_the_main_path_once_the_lane_is_off():
 def test_lane_takes_multimodal_only_where_it_can_run_the_encoder(
     deepstack, unchunked, ec, takes
 ):
-    from vllm.v1.lane import lane_takes_multimodal
+    from vllm.v1.lane import lane_encodes_for_main, lane_takes_multimodal
 
     config = SimpleNamespace(
         prefill_lane_config=SimpleNamespace(multimodal=True),
@@ -629,3 +650,6 @@ def test_lane_takes_multimodal_only_where_it_can_run_the_encoder(
         ec_transfer_config=ec and SimpleNamespace(ec_connector=ec),
     )
     assert lane_takes_multimodal(config) is takes
+    assert lane_encodes_for_main(config) is (takes and ec is None)
+    config.prefill_lane_config.multimodal = False
+    assert not lane_encodes_for_main(config)

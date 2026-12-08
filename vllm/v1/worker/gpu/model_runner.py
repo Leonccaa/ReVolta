@@ -220,6 +220,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     # Set by the worker while it runs a prefill lane: queues the step's lane
     # jobs after the step head below (host KV bindings, roles, zeroing).
     submit_lane_jobs: "Callable[[list[LaneJob]], None] | None" = None
+    # The worker sets this for the measured profile once the lane has started.
+    profile_encoder_in_lane: bool = False
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         require_reusable_context()
@@ -1212,16 +1214,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.decoder_activation_peak = 0
         if self.is_encoder_only:
             return
-        if self.supports_mm_inputs and self.is_first_pp_rank:
-            mm_config = self.model_config.multimodal_config
-            if mm_config is not None and not mm_config.skip_mm_profiling:
-                self.model_state.encoder_runner.profile_encoder_cache(
-                    self.vllm_config, MULTIMODAL_REGISTRY
-                )
+        if not self.profile_encoder_in_lane:
+            if self.supports_mm_inputs and self.is_first_pp_rank:
+                mm_config = self.model_config.multimodal_config
+                if mm_config is not None and not mm_config.skip_mm_profiling:
+                    self.model_state.encoder_runner.profile_encoder_cache(
+                        self.vllm_config, MULTIMODAL_REGISTRY
+                    )
+            self.encoder_profile_peak = torch.accelerator.max_memory_allocated(
+                self.device
+            )
         # SM70 graph pools hold decoder activations only, so measure them
         # apart from the encoder profile's peak and the encoder cache it
         # leaves allocated. The KV budget still takes the larger peak.
-        self.encoder_profile_peak = torch.accelerator.max_memory_allocated(self.device)
         torch.accelerator.reset_peak_memory_stats(self.device)
         decoder_base = torch.accelerator.memory_allocated(self.device)
         hc_sp_min_tokens = self.hc_sp_min_tokens

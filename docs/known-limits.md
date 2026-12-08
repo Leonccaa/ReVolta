@@ -124,8 +124,14 @@ Release retrieval was tested at 211K tokens, and the production build retrieved 
 - With a [separate vision encoder](encoder-disaggregation.md), both instances must use the same media processing options, a CPU encoder takes seconds per image, and its libmtmd backend works with the shared-directory connector only; see [its known limits](encoder-disaggregation.md#known-limits).
 - Qwen3.8 Flash-Next: the startup estimate for video can be smaller than what the processor produces. The Qwen3-VL video processor sizes the frames against the pixel budget before padding the frame count to a multiple of 2, and with `videos_kwargs.do_resize: false` it does not apply the budget at all. With the reference 8,192-token batch, a 9-frame 1920 × 1600 video gives 15,000 tokens and 16 unresized 1536 × 1280 frames give 15,360, against an encoder cache of 12,288 tokens, so such a request is rejected. This behavior predates 0.2.2. Sample fewer or smaller frames, or raise `--max-num-batched-tokens`.
 
+### Prefill lane
+
+- On by default for Qwen4-35B-A3B and Qwen3.8 Flash-Next; `--prefill-lane-config '{"enabled": false}'` turns it off. Where it cannot run (no CUDA peer access, the PLE CPU offload worker, and the other cases in [Prefill lane](prefill-lane.md#on-by-default)), or where the KV cache would not hold one `--max-model-len` request with it, it turns itself off at start-up and logs why.
+- Not measured on NVLink with the turn-taking build, nor on 16 GB cards; see [Prefill lane](prefill-lane.md#pcie-and-nvlink).
+
 ## See also
 
+- [Prefill lane](prefill-lane.md)
 - [Reference launch tutorial](getting-started.md)
 - [Configuration reference](configuration.md)
 - [Checkpoints, KV scales and MTP drafts](checkpoints.md)

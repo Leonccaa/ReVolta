@@ -1162,7 +1162,7 @@ def _sm70_qsa_paged_h6_dcp1_admitted(
     geometry: tuple[int, int, int],
 ) -> bool:
     return (
-        vllm_config.kernel_config.sm70_qsa_paged_h6_dcp1
+        vllm_config.kernel_config.sm70_qsa_paged_h6_dcp1 is True
         and vllm_config.parallel_config.decode_context_parallel_size == 1
         and not dcp_sharded
         and geometry == (6, 1, 256)

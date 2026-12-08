@@ -620,6 +620,7 @@ PROFILE_KERNEL_FIELDS = (
     "sm70_qsa_input_batch",
     "sm70_hc_down_fixed_order",
     "sm70_hc_single_copy",
+    "sm70_qsa_paged_h6_dcp1",
 )
 
 
@@ -2257,6 +2258,62 @@ def test_engineargs_int8_qsa_reader_profile(
     assert values[name] == {"value": expected, "source": source}
     # Flash-Next takes HC sequence parallelism on PCIe and NVLink alike.
     assert values["enable_hc_sp"] == {"value": True, "source": "profile"}
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    ("mode", "method", "kv_dtype", "dcp", "override", "expected"),
+    [
+        ("pex_p2p", "mtp", "int8", 1, None, True),
+        ("pex_p2p", "dflash", "float16", 1, None, True),
+        ("nvlink", "mtp", "float16", 1, None, True),
+        ("pex_p2p", "mtp", "int8", 1, False, False),
+        ("pex_p2p", "mtp", "int8", 2, None, False),
+        ("nvlink", "mtp", "int8", 2, True, True),
+    ],
+)
+def test_engineargs_h6_dcp1_reader_profile(
+    profile,
+    monkeypatch,
+    tmp_path,
+    sm70_serving_resolution,
+    mode,
+    method,
+    kv_dtype,
+    dcp,
+    override,
+    expected,
+):
+    from vllm import revolta_profile
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(revolta_profile, "frontend_interconnect_mode", lambda **_: mode)
+    monkeypatch.setattr(revolta_profile, "local_tp4_device_ids", lambda _: (0, 1, 2, 3))
+    monkeypatch.setattr(
+        current_platform, "has_device_capability", lambda cap: cap == 70
+    )
+    monkeypatch.setattr(
+        current_platform,
+        "is_device_capability",
+        lambda cap, device_id=0: cap in (70, (7, 0)),
+    )
+    audit = Mock(wraps=profile.profile_audit)
+    monkeypatch.setattr(revolta_profile, "profile_audit", audit)
+    name = "sm70_qsa_paged_h6_dcp1"
+    flags = ["--decode-context-parallel-size", str(dcp), "--kv-cache-dtype", kv_dtype]
+    if override is not None:
+        flags += ["--kernel-config", json.dumps({name: override})]
+    args, context = hybrid_serving_args(
+        profile, monkeypatch, tmp_path, method, flags, {}
+    )
+    config = args.create_engine_config(usage_context=context)
+    # Flash-Next turns the H6 reader on with DCP1; an explicit value wins.
+    assert config.kernel_config.sm70_qsa_paged_h6_dcp1 is expected
+    if override is not None:
+        assert name not in config.kernel_config._profile_values
+    elif dcp == 1:
+        values = audit.call_args.kwargs["config_values"]
+        assert values[name] == {"value": True, "source": "profile"}
 
 
 @pytest.mark.skip_global_cleanup

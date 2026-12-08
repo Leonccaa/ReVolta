@@ -139,6 +139,8 @@ All options in this section are deployment scope.
 
 The ReVolta profile enables native paged QSA decode by default with Model Runner V2 on SM70 TP4/DCP2 when main KV resolves to planar INT8, on both PCIe and NVLink. This covers eligible target decode (H12), including reads from the GPU hot pool in Host KV mode, and eligible INT8 MTP draft decode (H6). FP16 DFlash2 draft reads are unchanged. To keep the previous decode readers, add `"sm70_qsa_paged_int8_h12": false` to `--kernel-config`.
 
+With DCP1, the ReVolta profile turns on the paged H6 reader for Qwen3.8 Flash-Next (`sm70_qsa_paged_h6_dcp1`). It covers target and MTP draft decode with INT8 or FP16 main KV, on the GPU or in Host KV, where the Triton reader ran before; a batch wider than 64 rows (five MTP drafts at 16 requests) is split into reader calls of at most 64 rows. On four PCIe V100s with INT8 Host KV and five MTP drafts, each request ran 8% more decode steps per second at 4 requests and 13% more at 8. GSM8K gave 29, 30 and 29 of 30 at 1, 8 and 16 requests (29, 30 and 30 with the Triton reader), and retrieval at 32K and 128K tokens passed 6 of 6 with both. To keep the Triton reader, add `"sm70_qsa_paged_h6_dcp1": false` to `--kernel-config`.
+
 Draft KV:
 
 - **MTP** inherits the target format, with GPU KV and with Host KV. To override it, set `"kv_cache_dtype"` in `--speculative-config`; `"float16"` keeps an FP16 draft with an 8-bit target, and the INT8 names are accepted when the target uses INT8. Host KV placement of the draft is described in [KV offload](kv-offload.md).

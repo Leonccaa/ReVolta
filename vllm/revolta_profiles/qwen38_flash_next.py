@@ -67,6 +67,11 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
         return {
             "main_coresident_sms": 20,
             "chunk_tokens": 4896,
+            # Long prompts take turns in the lane (capped at max_num_seqs).
+            # Four PCIe V100s, TP4/DCP2 host KV with MTP, sixteen: 69 lane
+            # jobs ran with none failed, and every concurrent long prompt
+            # retrieved its own code.
+            "max_jobs": 16,
         }
 
     @classmethod

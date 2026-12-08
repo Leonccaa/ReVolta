@@ -44,6 +44,7 @@ from vllm.model_executor.layers.quantization.sm70_online_qpn8 import (
     maybe_apply_fused_hc,
 )
 from vllm.model_executor.models.utils import maybe_prefix
+from vllm.models.common.ops.sequence_parallel import sp_all_gather
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from ..common.hyperconnection import (
@@ -67,6 +68,7 @@ from .sm70_fp16_hc import (
     maybe_apply_sm70_hc_prefill_down,
     use_qwen4_hc_cpu_staging,
 )
+from .sm70_hc_prefill_peer import get_tp_hc_prefill_peer
 from .sm70_hcx import INJ
 from .sm70_hcx import MAX_ROWS as HCX_MAX_ROWS
 
@@ -325,12 +327,20 @@ class GatedResidual(nn.Module):
         if self.use_combine:
             if hc_sp and self._sm70_hc_prefill_gathers:
                 down = self.input_mix_weight_down_block_inject
-                return torch.ops.vllm.qwen4exp_sm70_hc_prefill_project_allgather(
+                args = (
                     xn,
                     hc_weight_source(down),
                     hc_weight_source(self.input_mix_weight_up),
                     getattr(down, "_sm70_hc_down_fixed_order", False),
                 )
+                if get_tp_hc_prefill_peer() is None:
+                    # The prefill lane's group: the all-gather stays outside
+                    # the opaque op, where the lane's graphs split.
+                    block, injection = (
+                        torch.ops.vllm.qwen4exp_sm70_hc_prefill_project_local(*args)
+                    )
+                    return sp_all_gather(block), injection
+                return torch.ops.vllm.qwen4exp_sm70_hc_prefill_project_allgather(*args)
             fused_fp16 = maybe_apply_qwen38_sm70_fp16_fused_hc(
                 self.input_mix_weight_down_block_inject,
                 self.input_mix_weight_up,

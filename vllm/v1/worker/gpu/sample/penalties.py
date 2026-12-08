@@ -7,7 +7,9 @@ from vllm.sampling_params import SamplingParams
 from vllm.triton_utils import tl, triton
 from vllm.utils.math_utils import cdiv
 from vllm.utils.torch_utils import async_tensor_h2d
+from vllm.v1.sample.ops.topk_topp_triton import sort_topk_with_vocab_ties
 from vllm.v1.worker.gpu.buffer_utils import UvaBackedTensor
+from vllm.v1.worker.gpu.sample.gumbel import apply_temperature
 from vllm.v1.worker.gpu.states import RequestState
 
 
@@ -79,14 +81,9 @@ class PenaltiesState:
         self.presence_penalty.copy_to_uva()
 
     def lowers_scores_only(self, idx_mapping_np: np.ndarray) -> bool:
-        """Whether the batch's penalties can only lower scores.
-
-        Compact sampling relies on it for exactness: a token outside the
-        candidate window then scores at most the window's last raw score, so a
-        window whose top-k stays above that score holds the dense top-k. This
-        is a correctness condition, not a tuning limit.
-        """
-        reqs = idx_mapping_np[self.use_penalty[idx_mapping_np]]
+        """Whether the batch's penalties can only lower scores, which compact
+        sampling needs for exactness (a correctness condition)."""
+        reqs = idx_mapping_np
         return bool(
             np.all(self.repetition_penalty.np[reqs] >= 1.0)
             and np.all(self.frequency_penalty.np[reqs] >= 0.0)
@@ -116,7 +113,8 @@ class PenaltiesState:
         )
 
     def warmup_window(self, width: int) -> None:
-        """Compile the window kernel; warmup requests use no penalties."""
+        """Compile the compact route's penalty kernels; warmup requests use
+        no penalties."""
         ids = torch.zeros((1, width), dtype=torch.int64, device=self.device)
         logits = torch.zeros((1, width), dtype=torch.float32, device=self.device)
         zero = torch.zeros(1, dtype=torch.int32, device=self.device)
@@ -132,6 +130,11 @@ class PenaltiesState:
             self.prompt_bin_mask,
             self.output_bin_counts,
         )
+        # The window re-sort and the temperature of the one-column bound.
+        sort_topk_with_vocab_ties(
+            logits, ids, vocab_size=self.vocab_size, descending=True
+        )
+        apply_temperature(logits[:, :1].clone(), zero, torch.ones_like(logits[0]))
 
     def apply_penalties(
         self,

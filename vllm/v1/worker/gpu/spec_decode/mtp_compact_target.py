@@ -6,11 +6,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-import numpy as np
 import torch
 
 from vllm.logger import init_logger
 from vllm.platforms import current_platform
+from vllm.v1.sample.ops.topk_topp_triton import sort_topk_with_vocab_ties
 from vllm.v1.worker.gpu.sample.output import SamplerOutput
 from vllm.v1.worker.gpu.sample.reasoning_eos import NUM_MASKED_EOS
 from vllm.v1.worker.gpu.spec_decode.dflash2.sparse_rejection import (
@@ -34,16 +34,6 @@ def _is_sm70(device: torch.device) -> bool:
     return device.type == "cuda" and current_platform.is_device_capability(
         70, device.index
     )
-
-
-def _sort_by_score_then_id(
-    ids: torch.Tensor, logits: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Reorder penalized windows by score descending, then ID ascending."""
-    order = torch.sort(ids, dim=1, stable=True).indices
-    ids, logits = ids.gather(1, order), logits.gather(1, order)
-    order = torch.sort(logits, dim=1, descending=True, stable=True).indices
-    return ids.gather(1, order), logits.gather(1, order)
 
 
 def compact_window_needed(reasoning: bool) -> int:
@@ -103,8 +93,8 @@ def try_mtp_compact_target_rejection(
         return dense("sampling_transform_or_nonstandard_rejection")
 
     penalties = sampler.penalties_state
-    penalized = penalties.use_penalty[idx]
-    if penalized.any() and not penalties.lowers_scores_only(idx):
+    has_penalty = bool(penalties.use_penalty[idx].any())
+    if has_penalty and not penalties.lowers_scores_only(idx):
         return dense("penalty_raises_scores")
 
     reasoning_eos = sampler.reasoning_eos
@@ -120,10 +110,10 @@ def try_mtp_compact_target_rejection(
     ids, logits, _ = probe(sample_hidden_states, window)
     indices = input_batch.logits_indices
     draft_sampled = input_batch.input_ids[indices]
-    if penalized.any():
+    if has_penalty:
         # Every token outside the window scores at most the last raw window
         # score, and penalties that only lower scores keep it so.
-        outside_bound = logits[:, -1].clone()
+        outside_bound = logits[:, -1:].clone()
     if reasoning_eos is not None:
         ids, logits = reasoning_eos.mask_window(
             ids,
@@ -132,13 +122,7 @@ def try_mtp_compact_target_rejection(
             draft_sampled,
             input_batch.expanded_local_pos,
         )
-    # The same FP32 division as dense sampling, after the reasoning mask and
-    # before top-k and top-p. A positive temperature keeps the window order
-    # for FP16 logits, which are too far apart to divide to the same FP32
-    # value. With an FP32 LM head two neighbors can round to the same value;
-    # compact sampling then keeps their unscaled order at the top-k cutoff,
-    # where dense sampling breaks the tie by ID.
-    if penalized.any():
+    if has_penalty:
         penalties.apply_penalties_window(
             ids,
             logits,
@@ -146,19 +130,24 @@ def try_mtp_compact_target_rejection(
             draft_sampled,
             input_batch.expanded_local_pos,
         )
+    # The same FP32 division as dense sampling, after the reasoning mask and
+    # penalties and before top-k and top-p. Without penalties a positive
+    # temperature keeps the window order for FP16 logits, which are too far
+    # apart to divide to the same FP32 value. With an FP32 LM head two
+    # neighbors can round to the same value; compact sampling then keeps
+    # their unscaled order at the top-k cutoff, where dense sampling breaks
+    # the tie by ID.
     states.apply_temperature(logits, input_batch.expanded_idx_mapping, idx)
-    if penalized.any():
-        ids, logits = _sort_by_score_then_id(ids, logits)
-        # A penalized row is exact if its top-k stays above every token
-        # outside the window (bound scaled like the window). Otherwise sample
-        # the batch densely; on Qwen4 with presence penalties up to 2 no row
-        # missed this in measurement.
-        temperature = states.temperature.gpu[input_batch.expanded_idx_mapping]
-        rows = torch.from_numpy(
-            np.repeat(penalized, np.diff(input_batch.cu_num_logits_np))
-        ).to(logits.device, non_blocking=True)
-        inside = logits[:, _TARGET_TOP_K - 1] > outside_bound / temperature
-        if not bool(torch.all(inside | ~rows)):
+    if has_penalty:
+        logits, ids = sort_topk_with_vocab_ties(
+            logits, ids, vocab_size=penalties.vocab_size, descending=True
+        )
+        # A row is exact if its top-k stays above every token outside the
+        # window, with the bound scaled by the same temperature kernel.
+        # Otherwise sample the batch densely.
+        states.apply_temperature(outside_bound, input_batch.expanded_idx_mapping, idx)
+        kth = logits[:, _TARGET_TOP_K - 1 : _TARGET_TOP_K]
+        if not bool(torch.all(kth > outside_bound)):
             return dense("penalty_outside_window")
     # The kernel verifies each request between its own row bounds, so any
     # batch size and any mix of draft counts up to the configured depth work.

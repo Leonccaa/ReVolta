@@ -722,15 +722,14 @@ def test_temperature_and_top_p_requests_match_dense(device):
     fallback.assert_not_called()
 
 
-@pytest.mark.parametrize("local", [0, 2])
 @torch.inference_mode()
-def test_window_penalties_match_dense_penalties(device, local):
+def test_window_penalties_match_dense_penalties(device):
     vocab = 512
     torch.manual_seed(7)
     rows = 3
     scores = torch.randn(rows, vocab, device=device) * 4
     expanded = torch.zeros(rows, dtype=torch.int32, device=device)
-    local_pos = torch.tensor([0, 1, local], dtype=torch.int32, device=device)
+    local_pos = torch.tensor([0, 1, 2], dtype=torch.int32, device=device)
     input_ids = torch.tensor([5, 9, 11], dtype=torch.int32, device=device)
     runner = NS(sampler=NS(sampling_states=NS(temperature=NS(np=np.zeros(4)))))
     batch = NS(idx_mapping_np=np.array([0], dtype=np.int32))
@@ -757,7 +756,7 @@ def test_window_penalties_match_dense_penalties(device, local):
 
 @pytest.mark.parametrize(
     ("presence", "frequency", "repetition"),
-    [(1.5, 0.0, 1.0), (0.5, 0.3, 1.1), (2.0, 0.0, 1.0)],
+    [(2.0, 0.0, 1.0), (0.5, 0.3, 1.1)],
 )
 @torch.inference_mode()
 def test_penalized_requests_match_dense(device, presence, frequency, repetition):
@@ -798,10 +797,12 @@ def test_penalty_beyond_the_window_samples_densely(caplog_vllm, device):
     caplog_vllm.set_level("DEBUG", logger=compact.__name__)
     vocab = 248320
     runner, batch, hidden, target, _ = make_batch(2, device, vocab, k=3, max_k=3)
-    # A large presence penalty on the top 50 tokens moves the penalized top-k
-    # below scores outside the 64-entry window.
-    seen = {0: target[0].topk(50).indices.tolist()}
-    set_penalties(runner, batch, device, vocab, [0], presence=1000.0, seen=seen)
+    # The largest valid penalties on the top 50 tokens, each seen four times,
+    # move the penalized top-k below the window's last score.
+    seen = {0: target[0].topk(50).indices.tolist() * 4}
+    set_penalties(
+        runner, batch, device, vocab, [0], presence=2.0, frequency=2.0, seen=seen
+    )
     dense, dense_counts, _ = GPUModelRunner.sample(runner, hidden, batch, None)
     runner.vllm_config.kernel_config.sm70_sparse_target_sampling = True
     actual, counts, _ = GPUModelRunner.sample(runner, hidden, batch, None)

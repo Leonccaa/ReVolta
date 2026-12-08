@@ -645,11 +645,14 @@ def _fixed_order_down_ok(x: torch.Tensor, down_weight: torch.Tensor) -> bool:
 
 
 def _batch_has_prefill() -> bool:
-    """Live MRv2 batch phase; false while a CUDA graph is being captured."""
-    return (
-        is_forward_context_available()
-        and get_forward_context().additional_kwargs.get("qsa_has_prefill", False)
-        and not torch.cuda.is_current_stream_capturing()
+    """Live MRv2 batch phase; false while a CUDA graph is being captured,
+    except in the prefill lane's captures, which hold prefill chunks."""
+    if not is_forward_context_available():
+        return False
+    kwargs = get_forward_context().additional_kwargs
+    return kwargs.get("qsa_has_prefill", False) and (
+        kwargs.get("prefill_capture", False)
+        or not torch.cuda.is_current_stream_capturing()
     )
 
 

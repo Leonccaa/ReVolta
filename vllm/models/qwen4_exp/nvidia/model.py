@@ -1568,9 +1568,12 @@ class Qwen4ExpForCausalLM(
             backbone = _Qwen4ExpHcSpModel(target_model=self.model, vllm_config=config)
         object.__setattr__(self, "_hc_sp_model", backbone)
 
-    def prepare_hc_sp_lane_model(self, graph_sizes: Sequence[int] = ()) -> None:
+    def prepare_hc_sp_lane_model(
+        self, graph_sizes: Sequence[int] = ()
+    ) -> CompilationConfig:
         """Build the prefill lane's sequence-parallel view after
-        prepare_hc_sp_model; the lane's warm-up compiles it.
+        prepare_hc_sp_model; the lane's warm-up compiles it. Returns the
+        view's compile configuration, which its graph wrappers hold.
 
         ``graph_sizes``: the forward sizes the lane captures as piecewise
         CUDA graphs. The view is then split at attention and at the lane
@@ -1595,6 +1598,7 @@ class Qwen4ExpForCausalLM(
                 target_model=self.model, vllm_config=config
             )
         object.__setattr__(self, "_hc_sp_lane_model", backbone)
+        return config.compilation_config
 
     def release_hc_sp_lane_model(self) -> None:
         """Drop the lane's view once the lane has stopped: its compile hook
@@ -2199,8 +2203,10 @@ class Qwen4ExpForConditionalGeneration(
     def prepare_hc_sp_model(self) -> None:
         self.language_model.prepare_hc_sp_model()
 
-    def prepare_hc_sp_lane_model(self, graph_sizes: Sequence[int] = ()) -> None:
-        self.language_model.prepare_hc_sp_lane_model(graph_sizes)
+    def prepare_hc_sp_lane_model(
+        self, graph_sizes: Sequence[int] = ()
+    ) -> CompilationConfig:
+        return self.language_model.prepare_hc_sp_lane_model(graph_sizes)
 
     def release_hc_sp_lane_model(self) -> None:
         self.language_model.release_hc_sp_lane_model()

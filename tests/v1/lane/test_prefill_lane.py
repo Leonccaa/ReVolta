@@ -620,6 +620,7 @@ def test_kv_only_draft_reserves_only_its_top_k_buffers(monkeypatch):
     # The draft's KV-only prefill reads the QSA top-k buffer but none of the
     # DCP attention workspaces, and runs no MoE.
     from vllm.models.qwen4_exp.nvidia import model as qwen4
+    from vllm.models.qwen4_exp.nvidia import mtp as qwen4_mtp
 
     seen: list[bool] = []
 
@@ -634,7 +635,11 @@ def test_kv_only_draft_reserves_only_its_top_k_buffers(monkeypatch):
         def __init__(self, kv_only):
             super().__init__()
             self.attn = _Attn()
-            self.supports_kv_only_prefill = kv_only
+            self.model = torch.nn.Module()
+            self.model.supports_kv_only_prefill = kv_only
+
+        # The MTP wrapper's own property: the lane holds the wrapper.
+        supports_last_row_prefill = qwen4_mtp.Qwen4ExpMTP.supports_last_row_prefill
 
     qwen4._reserve_lane_buffers(_Model(False), 8192)
     qwen4._reserve_lane_buffers(_Model(True), 8192)

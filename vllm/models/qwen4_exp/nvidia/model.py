@@ -2311,8 +2311,10 @@ def _reserve_lane_buffers(model: nn.Module, max_tokens: int) -> None:
     """The lane's scratch its profile warm-up does not reach, created before
     memory profiling: QSA attention scratch and the skinny NVFP4 MoE prefill
     workspace for chunks of up to ``max_tokens``. A draft model with a
-    KV-only prefill (all the lane runs of it) only needs its top-k buffers."""
-    kv_only = bool(getattr(model, "supports_kv_only_prefill", False))
+    KV-only prefill (all the lane runs of it) only needs its top-k buffers;
+    the lane holds the MTP wrapper, which exposes it as
+    ``supports_last_row_prefill`` (what the lane's admission check reads)."""
+    kv_only = bool(getattr(model, "supports_last_row_prefill", False))
     for module in model.modules():
         if isinstance(module, Qwen4ExpQSAAttention):
             module.reserve_lane_buffers(kv_only=kv_only)

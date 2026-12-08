@@ -3005,6 +3005,13 @@ def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(
     # Both profile calls (EngineArgs, then VllmConfig with the resolved KV
     # dtype and speculative method) leave the TP2 reserve in the environment;
     # an explicit value still wins.
+    from vllm.platforms import current_platform
+
+    # A V100 pair with the custom all-reduce, as measured. Without a GPU the
+    # platform turns it off, and VllmConfig would resolve no_p2p, which has no
+    # reserve tier.
+    monkeypatch.setattr(current_platform, "use_custom_allreduce", lambda: True)
+    monkeypatch.setattr(current_platform, "device_count", lambda: 2)
     if explicit is not None:
         monkeypatch.setenv(GRAPH_RESERVE, explicit)
     args, context = hybrid_serving_args(

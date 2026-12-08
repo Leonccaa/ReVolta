@@ -29,6 +29,7 @@ _BUILTIN_DEFAULTS = {
     # down with it.
     "gil_switch_interval_s": 1e-4,
     "max_jobs": 1,
+    "cuda_graphs": False,
 }
 
 
@@ -101,6 +102,19 @@ class PrefillLaneConfig:
     """Debug: time the lane's collective calls (wall time inside them and the
     CPU time between consecutive ones) and add the totals to each lane job's
     log line. Two clock reads per collective."""
+
+    cuda_graphs: bool | None = None
+    """Capture the full-GPU tier's chunks as CUDA graphs, one per stretch between
+    two collectives (the collectives stay eager, so the lane still waits for its
+    peers on the CPU): the CPU then launches one graph per stretch instead of every
+    kernel. Costs graph memory (estimated at about 1 GiB per GPU on TP4) and takes
+    effect only with the peer-copy communicator, TP4, the lane's sequence-parallel
+    view and a model with state blocks; elsewhere the lane runs eager and logs why.
+    None takes the model profile's value, else off; no profile turns it on. On four
+    NVLink V100s with a 3.6 GHz CPU (Qwen4-35B FP8 TP4) the graphs gave back about a
+    third of the time an idle 64K prompt loses to the lane's kernel launches (7.5 to
+    7.2 s, 6.3 s without the lane) for 9% of the KV cache; the launch time grows on
+    slower CPUs."""
 
     max_jobs: int | None = Field(default=None, ge=1)
     """Lane jobs in flight at the same time; the lane takes turns between
@@ -203,8 +217,10 @@ class PrefillLaneConfig:
     runs once before memory profiling, and the attention's workspaces are
     created then, so this only covers what needs the KV cache. With a fixed
     kv_cache_memory_bytes the estimate stays the floor, even when this is set
-    lower. If the lane needs more at startup, it is disabled on every rank
-    and the log gives the measured amount to set here."""
+    lower. With the lane's CUDA graphs, their pool and the driver's graph
+    instances are estimated and set aside on top of this value. If the lane
+    needs more at startup, it is disabled on every rank and the log gives
+    the measured amount to set here."""
 
     def resolve(self, profile_defaults: dict[str, Any]) -> None:
         """Fill the unset fields from the model profile, then the built-in

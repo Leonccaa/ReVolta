@@ -18,6 +18,7 @@ from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMetho
 from vllm.model_executor.model_loader.reload import validate_weight_reload
 from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.model_executor.model_loader.weight_utils import refresh_derived_weights
+from vllm.models.qwen4_exp.nvidia import hyperconnection
 from vllm.models.qwen4_exp.nvidia import sm70_fp16_gemv as gemv
 from vllm.models.qwen4_exp.nvidia import sm70_fp16_hc as hc
 from vllm.models.qwen4_exp.nvidia import sm70_hc_prefill_peer as peer
@@ -925,6 +926,10 @@ def test_qwen4_hc_single_copy_fallbacks(
         SimpleNamespace(hc_up_gate_mix_h2048=up_mix, hc_split_silu_h256=split),
     )
     monkeypatch.setattr(peer, "sp_all_gather", lambda block: block.repeat(4, 1))
+    # Without an HC prefill peer the projection gathers outside the op.
+    monkeypatch.setattr(
+        hyperconnection, "sp_all_gather", lambda block: block.repeat(4, 1)
+    )
 
     def projections(module, layers):
         down, up = layers

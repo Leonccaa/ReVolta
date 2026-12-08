@@ -42,6 +42,7 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.forward_context import (
     BatchDescriptor,
+    ForwardContext,
     get_forward_context,
     set_forward_context,
 )
@@ -1012,6 +1013,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             logger.info_once(
                 "SM70 V2 auxiliary kernel warmup finished: %s", tuple(warmed)
             )
+
+    def _prepare_forward_context(self, forward_context: ForwardContext) -> None:
+        """Adjust the model forward's context; the prefill lane runs its
+        full-tier forwards as piecewise CUDA graphs here."""
 
     @property
     def hc_sp_min_tokens(self) -> int | None:
@@ -2348,6 +2353,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # QSA runs outside PIECEWISE capture and uses the live batch phase.
                 has_prefill = bool(input_batch.is_prefilling_np.any())
                 get_forward_context().additional_kwargs["qsa_has_prefill"] = has_prefill
+                self._prepare_forward_context(get_forward_context())
                 # Piecewise graphs can replay the same shape for prefill.
                 if (
                     (

@@ -294,6 +294,42 @@ def all_gather_fake(
     return torch.empty(new_shape, dtype=tensor.dtype, device=tensor.device)
 
 
+# Out variants of the three collectives above, for graphs split at the
+# collectives: the output lives in a buffer the caller allocated in the
+# segment before, so a captured next segment reads a stable address. Only
+# the prefill lane's peer-copy groups emit them; their communicator writes
+# ``out`` directly.
+def all_reduce_out(tensor: torch.Tensor, out: torch.Tensor, group_name: str) -> None:
+    comm = _lookup_group(group_name).device_communicator
+    comm.all_reduce_out(tensor, out)  # type: ignore[union-attr]
+
+
+def reduce_scatter_out(
+    tensor: torch.Tensor,
+    out: torch.Tensor,
+    dim: int,
+    world_size: int,
+    group_name: str,
+) -> None:
+    comm = _lookup_group(group_name).device_communicator
+    comm.reduce_scatter_out(tensor, out, dim)  # type: ignore[union-attr]
+
+
+def all_gather_out(
+    tensor: torch.Tensor,
+    out: torch.Tensor,
+    dim: int,
+    world_size: int,
+    group_name: str,
+) -> None:
+    comm = _lookup_group(group_name).device_communicator
+    comm.all_gather_out(tensor, out, dim)  # type: ignore[union-attr]
+
+
+def _out_fake(*args, **kwargs) -> None:
+    return None
+
+
 def patched_fused_scaled_matmul_reduce_scatter_fake(
     A: torch.Tensor,
     B: torch.Tensor,
@@ -391,6 +427,9 @@ COLLECTIVE_OPS = tuple(
         "sm70_awq_mlp_down_tile_gemm_reduce",
         "reduce_scatter",
         "all_gather",
+        "all_reduce_out",
+        "reduce_scatter_out",
+        "all_gather_out",
     )
 )
 
@@ -442,6 +481,15 @@ direct_register_custom_op(
     fake_impl=all_gather_fake,
 )
 
+for _name, _func in (
+    ("all_reduce_out", all_reduce_out),
+    ("reduce_scatter_out", reduce_scatter_out),
+    ("all_gather_out", all_gather_out),
+):
+    direct_register_custom_op(
+        op_name=_name, op_func=_func, mutates_args=["out"], fake_impl=_out_fake
+    )
+
 # TODO: Remove this once the pytorch fix
 # (https://github.com/pytorch/pytorch/pull/165086) gets released,
 # in either 2.9.1 or 2.10
@@ -488,6 +536,8 @@ class GroupCoordinator:
     # device communicator (if use_device_communicator=True)
     device_communicator: DeviceCommunicatorBase | None
     mq_broadcaster: Any | None  # shared memory broadcaster
+    # Trace collectives as their out variants (the prefill lane's groups).
+    emit_out_ops: bool = False
 
     def __init__(
         self,
@@ -765,6 +815,11 @@ class GroupCoordinator:
             return input_
 
         if self.use_custom_op_call:
+            if self.emit_out_ops:
+                # Contiguous, as the communicators write it flat.
+                out = input_.new_empty(input_.shape)
+                torch.ops.vllm.all_reduce_out(input_, out, group_name=self.unique_name)
+                return out
             return torch.ops.vllm.all_reduce(input_, group_name=self.unique_name)
         else:
             return self._all_reduce_out_place(input_)
@@ -931,6 +986,15 @@ class GroupCoordinator:
         )
 
         if self.use_custom_op_call:
+            if self.emit_out_ops:
+                dim %= input_.dim()
+                shape = list(input_.shape)
+                shape[dim] *= world_size
+                out = input_.new_empty(shape)
+                torch.ops.vllm.all_gather_out(
+                    input_, out, dim, world_size, group_name=self.unique_name
+                )
+                return out
             return torch.ops.vllm.all_gather(
                 input_, dim, world_size, group_name=self.unique_name
             )
@@ -969,6 +1033,15 @@ class GroupCoordinator:
         )
 
         if self.use_custom_op_call:
+            if self.emit_out_ops:
+                dim %= input_.dim()
+                shape = list(input_.shape)
+                shape[dim] //= world_size
+                out = input_.new_empty(shape)
+                torch.ops.vllm.reduce_scatter_out(
+                    input_, out, dim, world_size, group_name=self.unique_name
+                )
+                return out
             return torch.ops.vllm.reduce_scatter(
                 input_, dim, world_size, group_name=self.unique_name
             )

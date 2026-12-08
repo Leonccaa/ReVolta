@@ -367,6 +367,7 @@ def _tier_lane(monkeypatch, loads, end=20000):
     lane.runner = SimpleNamespace(
         host_history=None,
         state_block_size=None,
+        graph_sizes=frozenset(),
         run_chunk=run_chunk,
         enter_job=lambda job_id, hot_ids: None,
         end_job=lambda job_id: None,
@@ -495,6 +496,7 @@ def test_lane_reserve_covers_only_what_profiling_did_not(
     lane._comm_timer = None
     lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
     lane.post_kv_reserve = 512
+    lane.graphs_mib = 0
     lane.activation_peak = 800 * MiB
     lane.main_headroom = 0
     lane.prebuilt_bytes = 0
@@ -589,6 +591,7 @@ def test_restricted_tiers_warm_up_every_planned_chunk_size(monkeypatch, full_sms
 
     lane.runner = SimpleNamespace(
         state_block_size=1072,
+        graph_sizes=frozenset(),
         init_kv_cache_from_main=lambda n: None,
         warmup=warmup,
     )
@@ -636,7 +639,7 @@ def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
             entered.pop()
 
     monkeypatch.setattr(torch.cuda, "stream", stream)
-    monkeypatch.setattr(torch, "empty", lambda *a, **k: None)
+    monkeypatch.setattr(torch, "empty", lambda *a, **k: "held")
     allocated = [0]
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: allocated[0])
     warmups: list[tuple[int, bool]] = []
@@ -656,7 +659,7 @@ def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
         warmup=warmup,
         state_block_size=1072,
     )
-    monkeypatch.setattr(prefill, "PrefillLaneRunner", lambda main: runner)
+    monkeypatch.setattr(prefill, "PrefillLaneRunner", lambda main, sizes=(): runner)
     released: list[int] = []
     tiers = [
         SimpleNamespace(
@@ -668,7 +671,10 @@ def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
         device=torch.device("cpu"),
         vllm_config=SimpleNamespace(
             prefill_lane_config=SimpleNamespace(
-                hang_timeout_s=0, comm_timing=False, post_kv_reserve_mib=reserve
+                hang_timeout_s=0,
+                comm_timing=False,
+                post_kv_reserve_mib=reserve,
+                cuda_graphs=False,
             ),
             cache_config=SimpleNamespace(kv_cache_memory_bytes=fixed_kv),
         ),
@@ -678,6 +684,8 @@ def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
     assert lane.tiers_ran_before_kv is ran
     # The full tier's, created before a fixed-size KV cache.
     assert lane.prebuilt_bytes == (200 * MiB if fixed_kv else 0)
+    # A fixed KV cache size holds no placeholder: the room is checked first.
+    assert lane._post_kv_placeholder == (None if fixed_kv else "held")
     if ran:
         assert warmups == [(8192, True), (4096, True), (4096, True)]
         # The lane buffers (the attention's are per stream) on every tier's
@@ -1552,7 +1560,9 @@ def test_lane_shutdown_restores_the_switch_interval(monkeypatch):
     lane.runtime = SimpleNamespace(shutdown=lambda stop_jobs: None)
     lane._watchdog_stop = threading.Event()
     lane._switch_interval_before = 0.005
-    lane.runner = SimpleNamespace(host_history=None, _hc_sp_enabled=False)
+    lane.runner = SimpleNamespace(
+        host_history=None, _hc_sp_enabled=False, graph_compilation=None
+    )
     lane.scope = SimpleNamespace(state=SimpleNamespace(clear=lambda: None))
     lane.shutdown()
     assert intervals == [0.005]
@@ -1573,7 +1583,9 @@ def test_lane_shutdown_releases_its_sp_view(monkeypatch):
     lane._watchdog_stop = threading.Event()
     lane._switch_interval_before = None
     model = SimpleNamespace(release_hc_sp_lane_model=lambda: order.append("release"))
-    lane.runner = SimpleNamespace(host_history=None, _hc_sp_enabled=True, model=model)
+    lane.runner = SimpleNamespace(
+        host_history=None, _hc_sp_enabled=True, model=model, graph_compilation=None
+    )
     lane.scope = SimpleNamespace(state=SimpleNamespace(clear=lambda: None))
     lane.shutdown()
     assert order == ["join", "release"]
@@ -1598,7 +1610,9 @@ def test_lane_shutdown_drops_its_streams_page4_buffers(monkeypatch):
     lane.runtime = SimpleNamespace(shutdown=lambda stop_jobs: None)
     lane._watchdog_stop = threading.Event()
     lane._switch_interval_before = None
-    lane.runner = SimpleNamespace(host_history=None, _hc_sp_enabled=False)
+    lane.runner = SimpleNamespace(
+        host_history=None, _hc_sp_enabled=False, graph_compilation=None
+    )
     lane.scope = SimpleNamespace(state=SimpleNamespace(clear=lambda: None))
     lane.shutdown()
     assert list(scratch) == [("cpu", 9, torch.float16, 4)]
@@ -1788,7 +1802,7 @@ def test_lane_runner_takes_its_own_sp_view(monkeypatch, main_sp, has_hook, expec
     calls: list[str] = []
     model = SimpleNamespace()
     if has_hook:
-        model.prepare_hc_sp_lane_model = lambda: calls.append("lane view")
+        model.prepare_hc_sp_lane_model = lambda sizes: calls.append("lane view")
     runner = object.__new__(PrefillLaneRunner)
     runner.main = SimpleNamespace(
         model=model, _hc_sp_enabled=main_sp, _ple_offload_connector=None

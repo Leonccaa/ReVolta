@@ -4,12 +4,13 @@
 
 ``PrefillLaneRunner`` shares the main runner's model, draft model and KV
 cache, keeps its own request state, inputs, metadata builders and block
-tables, runs eager, and reruns none of the load-time preparation of shared
-modules. Start-up: ``PrefillLane.create`` (after the main compile warm-up,
-before memory profiling) reserves the lane buffers and runs one forward
-without attention, so the profile counts both; ``finish_setup`` (after the KV
-cache exists) binds the KV cache, runs one full forward per SM tier and
-freezes the scope.
+tables, runs eager (with ``cuda_graphs``, the full tier's chunks replay
+piecewise CUDA graphs of its sequence-parallel view), and reruns none of the
+load-time preparation of shared modules. Start-up: ``PrefillLane.create``
+(after the main compile warm-up, before memory profiling) reserves the lane
+buffers and runs one forward without attention, so the profile counts both;
+``finish_setup`` (after the KV cache exists) binds the KV cache, runs one full
+forward per SM tier, freezes the scope and captures the full tier's graphs.
 
 With host KV the lane runs on the store's ``HostHistoryRunnerView``: the QSA
 layers read it through the scope, each job starts it on the hot slots the
@@ -50,9 +51,11 @@ from vllm.v1.core.sched.output import (
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.lane import lane_unsupported_reason, prefill_lane_chunk_limits
 from vllm.v1.lane.jobs import (
+    MIN_LANE_CHUNK_TOKENS,
     LaneJob,
     LaneReport,
     aligned_chunk_sizes,
+    full_tier_chunk_sizes,
     next_chunk_end,
     plan_chunks,
 )
@@ -71,10 +74,11 @@ from vllm.v1.worker.gpu.spec_decode.eagle.cudagraph import (
 from vllm.v1.worker.gpu.spec_decode.eagle.speculator import EagleSpeculator
 
 if TYPE_CHECKING:
-    from vllm.config import VllmConfig
+    from vllm.config import CompilationConfig, VllmConfig
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
         ReplicaWriteHashes,
     )
+    from vllm.forward_context import ForwardContext
     from vllm.v1.lane.partition import SmPartition
 
 logger = init_logger(__name__)
@@ -84,6 +88,12 @@ __all__ = ["PrefillLane", "PrefillLaneRunner"]
 # How long an idle step waits for the lane before returning, so an engine with
 # only lane work does not spin (as in PR #71544).
 IDLE_WAIT_S = 0.005
+
+# The full tier's CUDA graphs: graph nodes per model layer and size captured
+# (an estimate: about 3000 kernels in a 40-layer forward), and the driver
+# memory per node (measured on V100).
+GRAPH_NODES_PER_LAYER = 75
+GRAPH_NODE_BYTES = 4900
 
 
 def _max_rank(value: int) -> int:
@@ -181,6 +191,82 @@ def _default_concurrent_min_kib(nvlink: bool | None) -> int | None:
     return 2048 if nvlink else None
 
 
+def _full_tier_graph_sizes(
+    main: GPUModelRunner, chunk_limits: tuple[int, int]
+) -> list[int]:
+    """The chunk sizes the full tier captures as piecewise CUDA graphs
+    (prefill_lane_config.cuda_graphs), or none, logged with the reason.
+    Needs the peer-copy communicator (its collectives stay outside the
+    graphs and refuse capture), TP4 (TP2's MoE reduces inside its op), the
+    lane's sequence-parallel view (the graphs are its) and state blocks
+    (the full tier's forwards then come in a few sizes)."""
+    config = main.vllm_config
+    lane = config.prefill_lane_config
+    if not lane.cuda_graphs:
+        return []
+    cache = config.cache_config
+    if lane.comm_backend != "peer_copy":
+        reason = f"comm_backend is {lane.comm_backend}, not peer_copy"
+    elif config.parallel_config.tensor_parallel_size != 4:
+        reason = "TP is not 4"
+    elif not main._hc_sp_enabled or not hasattr(main.model, "prepare_hc_sp_lane_model"):
+        reason = "the lane runs without its sequence-parallel view"
+    elif cache.mamba_cache_mode != "align" or not cache.mamba_block_size:
+        reason = "the model has no state blocks"
+    else:
+        sizes = full_tier_chunk_sizes(
+            chunk_limits[1], chunk_limits[0], cache.mamba_block_size
+        )
+        if sizes:
+            logger.info(
+                "Prefill lane: the full tier runs its chunks of %s tokens as "
+                "CUDA graphs.",
+                sizes,
+            )
+            return sizes
+        reason = (
+            f"state blocks of {cache.mamba_block_size} tokens do not plan into "
+            f"chunks of at most {chunk_limits[0]}"
+        )
+    logger.info("Prefill lane: no CUDA graphs (%s).", reason)
+    return []
+
+
+def _device_used(device: torch.device) -> int:
+    """Device memory in use, by whatever holds it (graph pools and the
+    driver's graph instances included), after the allocator returns its
+    free cached blocks."""
+    torch.accelerator.synchronize(device)
+    torch.accelerator.empty_cache()
+    free, total = torch.accelerator.get_memory_info(device)
+    return total - free
+
+
+def _graph_wrappers(compilation_config: CompilationConfig) -> list:
+    """The graph wrappers of the compiled view with this configuration."""
+    from vllm.compilation.cuda_graph import CUDAGraphWrapper
+
+    return [
+        w
+        for w in CUDAGraphWrapper._all_instances
+        if w.compilation_config is compilation_config
+    ]
+
+
+def _use_own_graph_pool(compilation_config: CompilationConfig) -> int:
+    """Give the graphs of the compiled view with this configuration a memory
+    pool of their own, before any is captured: the lane replays them while
+    the main path replays its graphs from the global pool. Returns how many
+    graph wrappers the view has."""
+    from vllm.platforms import current_platform
+
+    pool = current_platform.graph_pool_handle()
+    wrappers = _graph_wrappers(compilation_config)
+    for wrapper in wrappers:
+        wrapper.graph_pool = pool
+    return len(wrappers)
+
+
 class _CommTimer:
     """Debug (prefill_lane_config.comm_timing): wall time the lane thread
     spends inside its collectives and between consecutive ones."""
@@ -262,12 +348,21 @@ class _CommTimer:
 class PrefillLaneRunner(GPUModelRunner):
     """Model runner for the prefill lane; runs only on the lane thread."""
 
-    def __init__(self, main: GPUModelRunner):
+    # The full tier's chunk sizes to capture (none without graphs).
+    graph_sizes: frozenset[int] = frozenset()
+    # The lane view's compile configuration, with graphs.
+    graph_compilation: CompilationConfig | None = None
+    # Set around full-tier forwards when graph_sizes are set: NONE for their
+    # eager warm-ups, PIECEWISE to capture and replay.
+    full_tier_mode: CUDAGraphMode | None = None
+
+    def __init__(self, main: GPUModelRunner, graph_sizes: Sequence[int] = ()):
         self.main = main
         self.state_block_size: int | None = None
         # The job whose host-history state is in the view, and the others'.
         self._host_job: int | None = None
         self._host_saved: dict[int, Any] = {}
+        self.graph_sizes = frozenset(graph_sizes)
         # GPUModelRunner.__init__ installs a fresh process-wide offloader; the
         # main runner's stays in place.
         offloader = get_offloader()
@@ -283,9 +378,35 @@ class PrefillLaneRunner(GPUModelRunner):
 
     @property
     def hc_sp_min_tokens(self) -> int | None:
-        # The lane captures no CUDA graphs: the same threshold before and
-        # after its KV cache, whatever the main path captures.
-        return HC_SP_MIN_TOKENS if self._hc_sp_enabled else None
+        # The same threshold before and after the KV cache, whatever the
+        # main path captures. With graphs every full-tier chunk runs the
+        # sequence-parallel view, whose graphs they are.
+        if not self._hc_sp_enabled:
+            return None
+        if self.full_tier_mode is not None:
+            return MIN_LANE_CHUNK_TOKENS
+        return HC_SP_MIN_TOKENS
+
+    def _prepare_forward_context(self, forward_context: ForwardContext) -> None:
+        """Full-tier forwards with graphs: the batch descriptor stays the
+        chunk size and the runner's dispatch stays eager (NONE); only here
+        does a captured size turn PIECEWISE, so the view's graph wrappers
+        capture or replay it. The eager warm-ups and the captures of dummy
+        chunks take prefill semantics, as the real chunks do, so the graphs
+        hold the prefill kernels (fixed-order HC down projection)."""
+        mode = self.full_tier_mode
+        if mode is None:
+            return
+        kwargs = forward_context.additional_kwargs
+        kwargs["qsa_has_prefill"] = True
+        kwargs["prefill_capture"] = True
+        descriptor = forward_context.batch_descriptor
+        assert descriptor is not None
+        if (
+            mode == CUDAGraphMode.PIECEWISE
+            and descriptor.num_tokens in self.graph_sizes
+        ):
+            forward_context.cudagraph_runtime_mode = mode
 
     def load_model(self, *args, **kwargs) -> None:
         """Adopt the main runner's model as is (nothing is loaded or prepared)."""
@@ -299,7 +420,7 @@ class PrefillLaneRunner(GPUModelRunner):
         self._hc_sp_enabled = False
         prepare_lane_sp = getattr(self.model, "prepare_hc_sp_lane_model", None)
         if main._hc_sp_enabled and prepare_lane_sp is not None:
-            prepare_lane_sp()
+            self.graph_compilation = prepare_lane_sp(sorted(self.graph_sizes))
             self._hc_sp_enabled = True
         if self.speculator is not None:
             spec, main_spec = self.speculator, main.speculator
@@ -431,6 +552,16 @@ class PrefillLaneRunner(GPUModelRunner):
             finally:
                 self._hc_sp_enabled = True
         return peak
+
+    def run_graphs(self, num_tokens: int) -> int:
+        """A dummy chunk of ``num_tokens`` through the full tier's graphs:
+        the first one captures them, later ones replay them. Returns its
+        transient peak (outside the graphs)."""
+        self.full_tier_mode = CUDAGraphMode.PIECEWISE
+        try:
+            return self._warmup_chunk(num_tokens, False)
+        finally:
+            self.full_tier_mode = None
 
     def _warmup_chunk(self, num_tokens: int, profile: bool) -> int:
         torch.accelerator.reset_peak_memory_stats(self.device)
@@ -592,7 +723,17 @@ class PrefillLane:
         # Resolved from the profile or the built-in default (lane config).
         self.hang_timeout_s = main.vllm_config.prefill_lane_config.hang_timeout_s or 0.0
         self.comm_timing = main.vllm_config.prefill_lane_config.comm_timing
-        self.runner: PrefillLaneRunner = self.runtime.call(PrefillLaneRunner, main)
+        graph_sizes = _full_tier_graph_sizes(main, chunk_limits)
+        if graph_sizes:
+            # The lane's compiled view then traces its collectives as out
+            # variants, so the graphs can split around them.
+            from vllm.distributed.parallel_state import tp_lane_groups
+
+            for group in tp_lane_groups():
+                group.emit_out_ops = True
+        self.runner: PrefillLaneRunner = self.runtime.call(
+            PrefillLaneRunner, main, graph_sizes
+        )
         fixed_kv = bool(main.vllm_config.cache_config.kv_cache_memory_bytes)
 
         def unscoped() -> int:
@@ -634,20 +775,42 @@ class PrefillLane:
         # attention's workspaces (about 0.3 GiB) are now created before it,
         # by reserve_buffers. With a fixed KV cache size the restricted tiers
         # first run after it, so the estimate is the floor there too.
-        estimate = max(512, -(-self.activation_peak >> 20) * 3 // 4)
-        self.post_kv_reserve: int = (
+        peak_mib = -(-self.activation_peak >> 20)
+        estimate = max(512, peak_mib * 3 // 4)
+        post_kv_reserve = (
             reserve
             if reserve is not None and self.tiers_ran_before_kv
             else max(reserve or 0, estimate)
         )
+        # Set aside for the graphs on top of the reserve.
+        self.graphs_mib = 0
+        if graph_sizes:
+            # The reserve covers the eager lane; the full tier's graph pool
+            # (about its eager peak) and the driver's graph instances come on
+            # top of it.
+            config = main.vllm_config
+            nodes = (
+                len(graph_sizes)
+                * config.model_config.get_num_layers(config.parallel_config)
+                * GRAPH_NODES_PER_LAYER
+            )
+            self.graphs_mib = peak_mib + (nodes * GRAPH_NODE_BYTES >> 20)
+            post_kv_reserve += self.graphs_mib
+        self.post_kv_reserve: int = post_kv_reserve
         # What the main path still needs after the KV cache that no profile
         # set aside (only with a fixed KV cache size; see gpu_worker).
         self.main_headroom = 0
         self._comm_timer: _CommTimer | None = None
         # Held through memory profiling so the KV cache leaves room for what
-        # the lane allocates after it (released in finish_setup).
-        self._post_kv_placeholder: torch.Tensor | None = torch.empty(
-            self.post_kv_reserve << 20, dtype=torch.uint8, device=main.device
+        # the lane allocates after it (released in finish_setup). A fixed KV
+        # cache size needs none: fits_after_fixed_kv checks the room on every
+        # rank before it is allocated, so a short rank drops the lane there.
+        self._post_kv_placeholder: torch.Tensor | None = (
+            None
+            if fixed_kv
+            else torch.empty(
+                self.post_kv_reserve << 20, dtype=torch.uint8, device=main.device
+            )
         )
 
     @classmethod
@@ -884,23 +1047,67 @@ class PrefillLane:
             return False
 
         def setup() -> tuple[int, int]:
-            before = torch.accelerator.memory_allocated(device)
-            self.runner.init_kv_cache_from_main(self.full_chunk_limit)
+            runner = self.runner
+            # With graphs, the driver's graph instances and pools count too.
+            used = (
+                _device_used
+                if runner.graph_sizes
+                else torch.accelerator.memory_allocated
+            )
+            before = used(device)
+            runner.init_kv_cache_from_main(self.full_chunk_limit)
             # The first launch of a kernel in a green context waits for the
             # kernels the main path is running, so every size a tier in one is
             # planned to run is warmed up before the lane is ready. The full
-            # tier is in one only when it leaves SMs to the main path.
-            block = self.runner.state_block_size
-            peak = self.runner.warmup(self.full_chunk_limit, False)
+            # tier is in one only when it leaves SMs to the main path. With
+            # graphs, every size to capture runs eager first, as the full
+            # tier runs it (sequence-parallel view only, prefill semantics);
+            # the chunk limit's warm-up also gives the plain model's peak.
+            block = runner.state_block_size
             full = self.tiers[0]
-            if full.sms < full.total_sms:
-                for size in aligned_chunk_sizes(self.full_chunk_limit, block):
+            sizes = sorted(runner.graph_sizes)
+            warmup = runner.warmup
+            if sizes:
+                runner.full_tier_mode = CUDAGraphMode.NONE
+                warmup = runner._warmup_chunk
+            elif full.sms < full.total_sms:
+                sizes = (
+                    full_tier_chunk_sizes(
+                        self.full_chunk_limit, self.chunk_limit, block
+                    )
+                    if block
+                    else [self.full_chunk_limit]
+                )
+            try:
+                peak = runner.warmup(self.full_chunk_limit, False)
+                for size in sizes:
                     if size != self.full_chunk_limit:
-                        peak = max(peak, self.runner.warmup(size, False))
+                        peak = max(peak, warmup(size, False))
+            finally:
+                runner.full_tier_mode = None
             peak = max(peak, self._warm_restricted_tiers(False))
             self.scope.freeze()
             self.workspace.lock()
-            return torch.accelerator.memory_allocated(device) - before, peak
+            if runner.graph_sizes:
+                # On the full tier's stream, largest first, so the smaller
+                # graphs reuse the pool the larger ones left.
+                assert runner.graph_compilation is not None
+                start = time.perf_counter()
+                wrappers = _use_own_graph_pool(runner.graph_compilation)
+                for size in sorted(runner.graph_sizes, reverse=True):
+                    runner.run_graphs(size)
+                logger.info(
+                    "Prefill lane: captured %d chunk sizes in %d graph pieces "
+                    "each in %.1f s.",
+                    len(runner.graph_sizes),
+                    wrappers,
+                    time.perf_counter() - start,
+                )
+                # The first replays: the eager pieces between the graphs
+                # count towards the peak too.
+                for size in sorted(runner.graph_sizes):
+                    peak = max(peak, runner.run_graphs(size))
+            return used(device) - before, peak
 
         kept, peak = self.runtime.call(setup)
         # Beyond the activation peak memory profiling already left free.
@@ -913,15 +1120,16 @@ class PrefillLane:
                 "Prefill lane disabled: at least one rank needs more after the KV "
                 "cache than it set aside. This rank needs %s GiB beyond its "
                 "profiled activation peak (%s GiB kept, %s GiB peak) of %d MiB "
-                "set aside; the most on a rank is %s GiB. Raise "
-                "prefill_lane_config.post_kv_reserve_mib to at least %d to use "
-                "the lane.",
+                "set aside, %d MiB of it for CUDA graphs; the most on a rank is "
+                "%s GiB. Raise prefill_lane_config.post_kv_reserve_mib to at "
+                "least %d to use the lane.",
                 format_gib(need),
                 format_gib(kept),
                 format_gib(peak),
                 self.post_kv_reserve,
+                self.graphs_mib,
                 format_gib(most),
-                -(-most >> 20),
+                -(-most >> 20) - self.graphs_mib,
             )
             self.shutdown()
             return False
@@ -991,6 +1199,11 @@ class PrefillLane:
                 # largest down: n requests on the main path take the n-th.
                 tier = min(self._agree_max(self.main_load), len(self.tiers) - 1)
                 limit = self.full_chunk_limit if tier == 0 else self.chunk_limit
+                runner.full_tier_mode = (
+                    CUDAGraphMode.PIECEWISE
+                    if tier == 0 and runner.graph_sizes
+                    else None
+                )
                 j = next_chunk_end(chunks, i, limit)
                 start = time.perf_counter()
                 # Wait for each chunk, so the next one's tier follows the
@@ -1175,3 +1388,8 @@ class PrefillLane:
         )
         if self.runner._hc_sp_enabled:
             self.runner.model.release_hc_sp_lane_model()
+        if self.runner.graph_compilation is not None:
+            # The compile cache keeps the view's wrappers, and with them its
+            # graphs and their pool.
+            for wrapper in _graph_wrappers(self.runner.graph_compilation):
+                wrapper.clear_graphs()

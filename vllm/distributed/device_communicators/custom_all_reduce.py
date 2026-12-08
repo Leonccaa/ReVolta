@@ -396,10 +396,18 @@ def _resolve_interconnect(
             reason="P2P unavailable on at least one rank; entire group uses NCCL",
         )
     if pex:
+        from vllm.distributed.utils import get_cpu_distributed_timeout_or_none
+
+        # The other ranks wait in the CPU group meanwhile, which was created
+        # with this timeout: the probe gives up well within it.
+        cpu_timeout = get_cpu_distributed_timeout_or_none()
+        probe_s = (
+            60.0 if cpu_timeout is None else min(60.0, cpu_timeout.total_seconds() / 2)
+        )
         fresh_ok = None
         if rank == 0:
             try:
-                fresh_ok = gpu_p2p_access_check_fresh(indices)
+                fresh_ok = gpu_p2p_access_check_fresh(indices, timeout_s=probe_s)
             except Exception as error:
                 fresh_ok = False
                 logger.warning("Fresh PEX P2P check failed: %s", type(error).__name__)

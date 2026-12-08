@@ -310,7 +310,7 @@ Measured per card: 13.14 GiB of weights, a KV cache of 1.38 GiB (181,862 tokens)
 
 Host KV keeps every request's main K/V history in host RAM; the GPU keeps the weights, the attention index, the GDN states and a small pool of the pages it reads right now. The KV cache then no longer limits how many long requests run at once: host memory does. How it works and how to size it: [Host KV](host-kv.md).
 
-Use it when you need more or longer requests than the GPU KV cache holds, for example several requests at 256K. For a few requests that fit the GPU KV cache, GPU KV decodes faster: about 6–13% at 1 to 8 requests with TP4 DCP2 FP8 on PCIe (same build, both measured together), and about 15–22% at TP4 DCP1 when the Measured table below is set against Speed (different builds).
+Use it when you need more or longer requests than the GPU KV cache holds, for example several requests at 256K. For a few requests that fit the GPU KV cache, Host KV decodes slower than GPU KV. With TP4 DCP2 FP8 INT8 on PCIe, both measured together on one build, at 1 to 8 requests each request made 7–13% fewer steps per second and the total throughput was 11–20% lower. At TP4 DCP1 the Measured table below is 15–22% below Speed (different builds).
 
 ### Turn it on
 
@@ -327,7 +327,7 @@ Start from the command in Launch and change or add:
 - `--decode-context-parallel-size` 1 or 2 are both supported (below).
 - `--kv-cache-dtype` INT8 (the default) or `float16`. FP16 keeps about half the tokens in the same host memory.
 - With TP2, also set `--tensor-parallel-size 2`, `--max-model-len 131072`, `host_store_gib` 32 and `--gpu-memory-utilization` 0.95 (NVFP4) or 0.96 (FP8), as in the tested runs.
-- At startup the engine logs a Host KV plan for each worker: the pool sizes and, for each resource (host store, GPU state slots, `--max-num-seqs`), how many requests of `--max-model-len` it allows. The engine refuses to start if one such request does not fit. When the host store is too small the message names `host_pool_gib`; with `host_store_gib` set, raise `host_store_gib` instead.
+- At startup the engine logs a Host KV plan for each worker: the pool sizes and, for each resource (host store, GPU history segment, hot page pool, GPU state slots, `--max-num-seqs`), an upper bound on how many requests of `--max-model-len` it allows. The engine refuses to start if one such request does not fit. When the host store is too small the message names `host_pool_gib`; with `host_store_gib` set, raise `host_store_gib` instead.
 
 ### Which configurations
 
@@ -349,12 +349,12 @@ Four V100 32 GB cards on PCIe, MTP with three drafts unless noted, `--max-model-
 | --- | --- | --- | --- | --- | --- |
 | TP4 · 1 | FP8 | INT8 | 29 / 29 / 30 | ~25K, ~94K, ~188K | 143 / 735 / 1073 |
 | TP4 · 2 | NVFP4 | INT8 | 30 / 26 / 30 (twice) | ~25K, ~94K, ~188K | 139 / 679 / 1031 |
-| TP4 · 1 | FP8 | FP16 | 29 / 29 / 28 | ~25K, ~94K | 150 / 775 / 1080 |
-| TP4 · 1, DFlash2 | FP8 | FP16 | 29 / 28 / 29 | ~25K, ~94K | 114 / 488 / 635 |
-| TP4 · 2 | FP8 | FP16 | 29 / 28 / 30 | ~25K, ~94K | 137 / 684 / 964 |
+| TP4 · 1 | FP8 | FP16 | 29 / 29 / 28 | ~94K | 150 / 775 / 1080 |
+| TP4 · 1, DFlash2 | FP8 | FP16 | 29 / 28 / 29 | ~94K | 114 / 488 / 635 |
+| TP4 · 2 | FP8 | FP16 | 29 / 28 / 30 | ~94K | 137 / 684 / 964 |
 | TP4 · 1 | BF16 | INT8 | 28 / 30 / – | – | – |
-| TP2 · 1 (cards 0, 1) | NVFP4 | INT8 | 28 / 29 / 29 | ~25K, ~94K | 128 / 607 / 825 |
-| TP2 · 1 (cards 2, 3) | FP8 | INT8 | 30 / 28 / 27 | ~25K, ~94K | 95 / 493 / 703 |
+| TP2 · 1 (cards 0, 1) | NVFP4 | INT8 | 28 / 29 / 29 | ~94K | 128 / 607 / 825 |
+| TP2 · 1 (cards 2, 3) | FP8 | INT8 | 30 / 28 / 27 | ~94K | 95 / 493 / 703 |
 | TP2 · 1 | FP8 | FP16 | – | ~25K | – |
 
 - Each needle row is 3 of 3 at every listed length. The longest prompt was about 188K tokens, within the 262144 limit.
@@ -371,7 +371,7 @@ Four V100 32 GB cards on PCIe, MTP with three drafts unless noted, `--max-model-
 - With the recommended MTP schedule, 8 requests decode slower than with a maximum of 2 drafts, although both draft one token there: 3.6% on PCIe with thinking, 7.6% on PCIe without thinking and 8.7% on NVLink without thinking ([#454](https://github.com/Leonccaa/ReVolta/issues/454)).
 - Switching between DFlash2 at low concurrency and MTP at high concurrency within one server is not supported; choose one per deployment.
 - A separate vision-encoder instance (encoder disaggregation) recognizes this architecture, covered by CPU tests only; it has not been run with this model. With a separate encoder, an image request that has no embedding from the encoder stops the engine ([#450](https://github.com/Leonccaa/ReVolta/issues/450), seen with Qwen3.8 Flash-Next).
-- The GPU KV cache was validated up to 128K context, Host KV up to 256K in the configurations listed in [Host KV](#host-kv). KV offloading to CPU memory through the OffloadingConnector works.
+- The GPU KV cache was validated up to 128K context. Host KV was run with `--max-model-len 262144` and prompts up to about 188K tokens in the configurations listed in [Host KV](#host-kv). KV offloading to CPU memory through the OffloadingConnector works.
 
 ## See also
 

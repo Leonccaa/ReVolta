@@ -43,6 +43,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.model_executor.offloader import get_offloader, set_offloader
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.utils.mem_utils import format_gib
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -386,9 +387,9 @@ class PrefillLaneRunner(GPUModelRunner):
         self._host_saved: dict[int, Any] = {}
         self.graph_sizes = frozenset(graph_sizes)
         # Each job's held encoder outputs with the end of their placeholder
-        # (jobs that share an output keep it until all have passed it), its
-        # EC loads not started yet (offset and load), and those started and
-        # not yet released (mm_hash: transfer id).
+        # (one job with inputs to encode runs at a time), its EC loads not
+        # started yet (offset and load), and those started and not yet
+        # released (mm_hash: transfer id).
         self._job_encoder_ends: dict[int, dict[str, int]] = {}
         self._job_ec_pending: dict[int, dict[str, tuple[int, Any]]] = {}
         self._job_ec_loads: dict[int, dict[str, int]] = {}
@@ -398,6 +399,15 @@ class PrefillLaneRunner(GPUModelRunner):
         super().__init__(main.vllm_config, main.device)
         set_offloader(offloader)
         self.load_model()
+        # The main scheduler's per-step encoder budget (raised to fit one
+        # input), by which the lane encodes before the forward.
+        self.encoder_budget = (
+            MultiModalBudget(
+                main.vllm_config, MULTIMODAL_REGISTRY
+            ).encoder_compute_budget
+            if lane_takes_multimodal(main.vllm_config) and main.supports_mm_inputs
+            else 0
+        )
 
     @property
     def main_stream(self) -> torch.cuda.Stream:
@@ -726,9 +736,8 @@ class PrefillLaneRunner(GPUModelRunner):
         encoder_cache = self.encoder_cache
         assert encoder_cache is not None
         cached = encoder_cache.encoder_outputs
-        budget = self.scheduler_config.max_num_encoder_input_tokens
+        budget = self.encoder_budget
         batches: list[list[int]] = [[]]
-        seen: set[str] = set()
         used = 0
         for i, feature in enumerate(new_req.mm_features):
             pos = feature.mm_position
@@ -736,9 +745,6 @@ class PrefillLaneRunner(GPUModelRunner):
                 break
             if pos.offset + pos.length <= lo or feature.identifier in cached:
                 continue
-            if feature.identifier in seen:
-                continue
-            seen.add(feature.identifier)
             num_embeds = pos.get_num_embeds()
             if batches[-1] and used + num_embeds > budget:
                 batches.append([])
@@ -802,17 +808,16 @@ class PrefillLaneRunner(GPUModelRunner):
     def free_encoder_outputs(self, job_id: int, before: int | None = None) -> None:
         """Let go of the job's encoder outputs whose placeholders all end by
         token ``before`` (all of them when None), as the main scheduler frees
-        them once computed: an output no job holds leaves the cache, and the
-        job's EC loads of them are released (their pins drop once the copies
-        queued so far have run). The lane's stream has synchronized."""
+        them once computed: they leave the cache, and the job's EC loads of
+        them are released (their pins drop once the copies queued so far have
+        run). The lane's stream has synchronized."""
         ends = self._job_encoder_ends.get(job_id, {})
         loads = self._job_ec_loads.get(job_id, {})
         passed = [h for h, end in ends.items() if before is None or end <= before]
         for mm_hash in passed:
             del ends[mm_hash]
-            if not any(mm_hash in e for e in self._job_encoder_ends.values()):
-                assert self.encoder_cache is not None
-                self.encoder_cache.free_encoder_cache(mm_hash)
+            assert self.encoder_cache is not None
+            self.encoder_cache.free_encoder_cache(mm_hash)
         # Every load is of an output the job holds (the same selection).
         releases = [loads.pop(h) for h in passed if h in loads]
         if before is None:
@@ -934,17 +939,17 @@ class PrefillLane:
                 # The lane's encoder runs beside the main path's: its peak
                 # comes on top, with one budget of outputs. The lane runs one
                 # job with inputs to encode at a time and holds the outputs
-                # of its chunk: the chunk's own tokens and the inputs crossing
-                # its ends, each at most one budget, so up to a chunk and a
-                # budget more.
-                budget = main.scheduler_config.max_num_encoder_input_tokens
-                rows = self.full_chunk_limit + budget
-                dtype = main.model_config.dtype
-                assert isinstance(dtype, torch.dtype)
-                row_bytes = main.model_config.get_inputs_embeds_size() * dtype.itemsize
-                self.activation_peak += (
-                    self.runtime.call(self.runner.encoder_peak) + rows * row_bytes
-                )
+                # of its chunk on the GPU (unless they stay host resident):
+                # the chunk's own tokens and the inputs crossing its ends,
+                # each at most one budget, so up to a chunk and a budget more.
+                self.activation_peak += self.runtime.call(self.runner.encoder_peak)
+                encoder_runner = self.runner.model_state.encoder_runner
+                if encoder_runner.host_staging is None:
+                    rows = self.full_chunk_limit + self.runner.encoder_budget
+                    dtype = main.model_config.dtype
+                    assert isinstance(dtype, torch.dtype)
+                    embeds = main.model_config.get_inputs_embeds_size()
+                    self.activation_peak += rows * embeds * dtype.itemsize
         reserve = main.vllm_config.prefill_lane_config.post_kv_reserve_mib
         # With a reserve given (by the user or the model profile) and the KV
         # cache sized by profiling, each restricted tier also runs once here:

@@ -2241,7 +2241,7 @@ def _mm_runner(encoded, budget=1000, mtp=False):
     runner = SimpleNamespace(
         speculator=SimpleNamespace(supports_mm_inputs=True) if mtp else None,
         encoder_cache=EncoderCache(),
-        scheduler_config=SimpleNamespace(max_num_encoder_input_tokens=budget),
+        encoder_budget=budget,
         model_state=SimpleNamespace(execute_mm_encoder=execute_mm_encoder),
         _job_encoder_ends={},
         _job_ec_pending={},
@@ -2290,12 +2290,12 @@ def test_lane_chunk_schedules_the_items_it_reaches(mtp):
 
 def test_lane_encodes_in_batches_of_the_main_step_budget():
     """Items past the budget are encoded before the forward, a budget at a
-    time; a repeated item is encoded once."""
+    time."""
     encoded: list[list[int]] = []
     runner = _mm_runner(encoded, budget=250)
-    req = _mm_req([("a", 0, 100), ("b", 100, 100), ("a", 200, 100), ("c", 300, 100)])
+    req = _mm_req([("a", 0, 100), ("b", 100, 100), ("c", 200, 100), ("d", 300, 100)])
 
-    assert runner._encoder_inputs(req, 0, 400) == {"L": [3]}
+    assert runner._encoder_inputs(req, 0, 400) == {"L": [2, 3]}
     assert encoded == [[0, 1]]
     assert set(runner.encoder_cache.encoder_outputs) == {"a", "b"}
 
@@ -2313,22 +2313,18 @@ def _mm_job(job_id, req, end, ec_loads=None):
     return LaneJob(job_id=job_id, new_req=req, end=end, ec_metadata=meta)
 
 
-def test_lane_frees_encoder_outputs_once_every_job_passed_them():
-    """An output leaves the cache once no job holds it."""
+def test_lane_frees_encoder_outputs_once_passed():
+    """An output leaves the cache once the job has passed its placeholder,
+    the rest at the job's end."""
     runner = _mm_runner([])
     cache = runner.encoder_cache.encoder_outputs
-    a = _mm_req([("x", 0, 100), ("y", 100, 100), ("w", 400, 100)], "A")
-    b = _mm_req([("y", 50, 100), ("z", 300, 100)], "B")
-    runner.hold_encoder_outputs(_mm_job(0, a, 999))
-    runner.hold_encoder_outputs(_mm_job(1, b, 999))
-    cache.update(x=0, y=1, z=2, w=3)
+    req = _mm_req([("x", 0, 100), ("y", 250, 100), ("w", 400, 100)])
+    runner.hold_encoder_outputs(_mm_job(0, req, 999))
+    cache.update(x=0, y=1, w=3)
 
     runner.free_encoder_outputs(0, 300)
-    assert set(cache) == {"y", "z", "w"}  # B still holds y.
-    runner.free_encoder_outputs(1, 300)
-    assert set(cache) == {"z", "w"}
+    assert set(cache) == {"y", "w"}  # y crosses the chunk's end.
     runner.free_encoder_outputs(0)
-    runner.free_encoder_outputs(1)
     assert not cache
     assert not runner._job_encoder_ends
 

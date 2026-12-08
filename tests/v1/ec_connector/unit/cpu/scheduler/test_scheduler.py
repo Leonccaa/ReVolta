@@ -577,7 +577,6 @@ def test_lane_loads_pin_what_the_job_reaches_until_every_rank_reports(monkeypatc
         [
             _at("before", 0, 10),
             _at("a", 20, 10),
-            _at("a", 40, 10),
             _at("pending", 60, 10),
             _at("late", 90, 20),
             _at("end", 200, 10),

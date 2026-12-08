@@ -541,7 +541,6 @@ def test_restricted_tiers_warm_up_every_planned_chunk_size(monkeypatch, full_sms
     monkeypatch.setattr(torch.cuda, "stream", lambda s: nullcontext())
     monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
     monkeypatch.setattr(prefill, "_max_rank", lambda value: value)
-    monkeypatch.setattr(prefill, "_device_used", lambda d: 0)
     seen: list[int] = []
     stream = SimpleNamespace(wait_stream=lambda other: None)
     lane = object.__new__(PrefillLane)

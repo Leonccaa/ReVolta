@@ -413,7 +413,6 @@ def test_lane_releases_replica_debug_on_disable_and_shutdown(monkeypatch):
     monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda _: (1 << 30, 0))
     monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda _: 1 << 20)
     monkeypatch.setattr(torch.accelerator, "memory_allocated", allocated)
-    monkeypatch.setattr("vllm.v1.lane.prefill._device_used", allocated)
     monkeypatch.setattr("vllm.v1.lane.prefill._any_rank", lambda flag: flag)
     monkeypatch.setattr("vllm.v1.lane.prefill._max_rank", lambda value: value)
 

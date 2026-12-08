@@ -348,6 +348,8 @@ def _tier_lane(monkeypatch, loads, end=20000):
     lane = object.__new__(PrefillLane)
     lane.tiers = []
     lane._comm_timer = None
+    concurrent: list[bool] = []
+    monkeypatch.setattr(ps, "set_tp_lane_concurrent", concurrent.append)
     lane.tiers = tiers
     lane.scope = ls.RunnerScope(name="test_lane", stream=tiers[0].stream)
     lane.chunk_limit, lane.full_chunk_limit = 2048, 8192
@@ -355,8 +357,11 @@ def _tier_lane(monkeypatch, loads, end=20000):
     current: list[int] = []
     forwards = []
 
+    concurrent_at_forward: list[bool] = []
+
     def run_chunk(new_req, lo, hi):
         forwards.append((lo, hi, current[-1]))
+        concurrent_at_forward.append(concurrent[-1])
         lane.main_load = loads[min(len(forwards), len(loads) - 1)]
 
     lane.runner = SimpleNamespace(
@@ -383,7 +388,23 @@ def _tier_lane(monkeypatch, loads, end=20000):
     # One step per forward: the runtime takes turns between jobs.
     steps = sum(1 for _ in lane._run_job(job))
     assert steps == len(forwards) - 1
+    # Peers are read concurrently on the full tier only, switched before
+    # each forward.
+    assert concurrent_at_forward == [sms == 80 for _, _, sms in forwards]
+    assert len(concurrent) == len(forwards)
     return forwards
+
+
+def test_concurrent_switch_reaches_the_peer_copy_lane_groups(monkeypatch):
+    calls: list[bool] = []
+    peer_copy = SimpleNamespace(set_concurrent=calls.append)
+    monkeypatch.setattr(ps, "_TP_LANE", SimpleNamespace(device_communicator=peer_copy))
+    # An NCCL lane group has no such switch; an absent group is skipped.
+    monkeypatch.setattr(ps, "_DCP_LANE", SimpleNamespace(device_communicator=object()))
+    ps.set_tp_lane_concurrent(False)
+    monkeypatch.setattr(ps, "_DCP_LANE", None)
+    ps.set_tp_lane_concurrent(True)
+    assert calls == [False, True]
 
 
 def test_chunks_follow_the_tier_chosen_before_each_one(monkeypatch):
@@ -1227,31 +1248,54 @@ def test_lane_off_with_hcx(monkeypatch):
     assert "HCX" in warnings[-1] and released == []
 
 
-def _stub_peer_copy_queries(monkeypatch, reachable=True, pairwise=None):
+def _stub_peer_copy_queries(
+    monkeypatch, reachable=True, pairwise=None, concurrent=None
+):
     from vllm.v1.lane import prefill
 
     monkeypatch.setattr(prefill, "_peer_access", lambda d, t: (reachable, None))
     monkeypatch.setattr(prefill, "_default_pairwise_min_kib", lambda nvlink: pairwise)
+    monkeypatch.setattr(
+        prefill, "_default_concurrent_min_kib", lambda nvlink: concurrent
+    )
 
 
 @pytest.mark.parametrize(
-    "ca_comm,nvlink,expected",
+    "ca_comm,nvlink,expected,concurrent",
     [
         # Custom all-reduce on: its interconnect mode decides.
-        (SimpleNamespace(disabled=False, interconnect_mode="pex_p2p"), None, 1024),
-        (SimpleNamespace(disabled=False, interconnect_mode="tp2_pex_p2p"), None, 1024),
-        (SimpleNamespace(disabled=False, interconnect_mode="nvlink"), None, None),
+        (
+            SimpleNamespace(disabled=False, interconnect_mode="pex_p2p"),
+            None,
+            1024,
+            None,
+        ),
+        (
+            SimpleNamespace(disabled=False, interconnect_mode="tp2_pex_p2p"),
+            None,
+            1024,
+            None,
+        ),
+        (SimpleNamespace(disabled=False, interconnect_mode="nvlink"), None, None, 2048),
         # Off (by policy, or a group without P2P: disabled, mode no_p2p), or
         # absent: the platform's NVLink check from the IPC probe decides. On
         # PCIe the lane's SP reduce-scatters still exchange in pairs.
-        (SimpleNamespace(disabled=True, interconnect_mode="no_p2p"), False, 1024),
-        (SimpleNamespace(disabled=True, interconnect_mode="no_p2p"), True, None),
-        (None, False, 1024),
-        (None, True, None),
+        (SimpleNamespace(disabled=True, interconnect_mode="no_p2p"), False, 1024, None),
+        (SimpleNamespace(disabled=True, interconnect_mode="no_p2p"), True, None, 2048),
+        (None, False, 1024, None),
+        (None, True, None, 2048),
+        # TP8 hierarchical custom all-reduce over PCIe: _peer_access probes,
+        # and concurrent reads follow its answer, not the mode.
+        (
+            SimpleNamespace(disabled=False, interconnect_mode="tp8_hierarchical"),
+            False,
+            None,
+            None,
+        ),
     ],
 )
 def test_pairwise_default_follows_the_interconnect(
-    monkeypatch, ca_comm, nvlink, expected
+    monkeypatch, ca_comm, nvlink, expected, concurrent
 ):
     from vllm.distributed import parallel_state
     from vllm.v1.lane import prefill
@@ -1259,6 +1303,8 @@ def test_pairwise_default_follows_the_interconnect(
     tp = SimpleNamespace(device_communicator=SimpleNamespace(ca_comm=ca_comm))
     monkeypatch.setattr(parallel_state, "get_tp_group", lambda: tp)
     assert prefill._default_pairwise_min_kib(nvlink) == expected
+    # Concurrent peer reads are for NVLink between every pair.
+    assert prefill._default_concurrent_min_kib(nvlink) == concurrent
 
 
 def _peer_access_world(monkeypatch, ca_comm, probe, rank, peer_answers, nvlink=False):
@@ -1388,7 +1434,7 @@ def test_lane_sets_switch_interval_and_one_step(monkeypatch):
     monkeypatch.setattr(sys, "setswitchinterval", intervals.append)
     _stub_partitions(monkeypatch, [])
     main, vllm_config, _ = _declared_main(monkeypatch, lambda flag: flag)
-    _stub_peer_copy_queries(monkeypatch, pairwise=1024)
+    _stub_peer_copy_queries(monkeypatch, pairwise=1024, concurrent=2048)
     config = vllm_config.prefill_lane_config
     config.comm_backend = "peer_copy"
     config.peer_copy_one_step_kib = 16 << 10
@@ -1411,10 +1457,14 @@ def test_lane_sets_switch_interval_and_one_step(monkeypatch):
     with pytest.raises(Stop):
         PrefillLane.create(main, vllm_config)
     assert calls[2]["pairwise_min_bytes"] == 1024 << 10
-    config.peer_copy_concurrent_min_kib = None
+    config.peer_copy_concurrent_min_kib = 0
     with pytest.raises(Stop):
         PrefillLane.create(main, vllm_config)
     assert "concurrent_min_bytes" not in calls[3]
+    config.peer_copy_concurrent_min_kib = None
+    with pytest.raises(Stop):
+        PrefillLane.create(main, vllm_config)
+    assert calls[4]["concurrent_min_bytes"] == 2048 << 10
 
 
 @pytest.mark.parametrize("nvlink, expected", [(False, 1024 << 10), (True, None)])

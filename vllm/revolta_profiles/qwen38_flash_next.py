@@ -332,11 +332,14 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
 
     @classmethod
     def kernel_config_defaults(cls, vllm_config: "VllmConfig") -> dict[str, Any]:
-        """The paged H6 decode reader with DCP1 (INT8 or FP16, GPU or Host KV).
+        from vllm.config.kernel import Sm70GdnTuningConfig, Sm70PleTuningConfig
 
-        Its admission still checks the six-head, one-KV-head geometry. Also
-        the shared SM70 QSA routing thresholds."""
-        defaults = qwen_qsa.sm70_qsa_tuning_defaults()
+        defaults: dict[str, Any] = {
+            "sm70_ple_tuning": Sm70PleTuningConfig(),
+            "sm70_gdn_tuning": Sm70GdnTuningConfig(),
+            **qwen_qsa.sm70_qsa_tuning_defaults(),
+        }
+        # The paged H6 reader still checks six-head, one-KV-head geometry.
         if vllm_config.parallel_config.decode_context_parallel_size == 1:
             defaults["sm70_qsa_paged_h6_dcp1"] = True
         return defaults

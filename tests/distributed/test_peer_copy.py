@@ -132,6 +132,18 @@ def _collectives_worker(comm: PeerCopyCommunicator) -> None:
     )
     assert torch.allclose(run(comm.all_reduce_sum2, a, b), expected)
 
+    # Turned off and on again between collectives: the same results, and the
+    # same copy streams afterwards.
+    handles = list(comm._side_stream_handles)
+    inputs = [_payload(rank, (64, 33), torch.float16) for rank in range(world)]
+    expected = _expected_sum(comm, inputs)
+    for on in (False, True):
+        comm.set_concurrent(on)
+        assert comm._side_stream_handles == (handles if on else [])
+        assert torch.equal(run(comm.all_reduce, inputs[comm.rank].clone()), expected)
+        got = run(comm.all_gather, inputs[comm.rank], dim=0)
+        assert torch.equal(got, torch.cat(inputs, dim=0))
+
     for value in (3, 0, 7):
         assert comm.agree_max(value + comm.rank) == value + world - 1
     comm.destroy()

@@ -10,9 +10,9 @@ connector is known and before workers start. Operator admission remains
 upstream.
 """
 
-import dataclasses
 import json
 import os
+from dataclasses import asdict
 from typing import TYPE_CHECKING, Any, Literal
 
 from vllm import envs
@@ -577,7 +577,6 @@ def profile_audit(
             ),
             **({"config_values": config_values} if config_values else {}),
         },
+        default=asdict,
         sort_keys=True,
-        # Structured kernel fields (sm70_qsa_tuning) are dataclasses.
-        default=dataclasses.asdict,
     )

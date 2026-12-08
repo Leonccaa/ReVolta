@@ -4790,8 +4790,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         lambda: bool(int(os.getenv("VLLM_SM70_HOST_KV_SHARED_CHECK", "0"))),
         description=(
             "With host_hot_mode=shared, check the shared hot map's invariants "
-            "on the device at every step head and log violations (one "
-            "synchronization per step)."
+            "on the device at every main step head (not on the lane side) and "
+            "log violations (one synchronization per step)."
         ),
         category="debug",
         declared_default="False",

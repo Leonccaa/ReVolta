@@ -386,6 +386,53 @@ def test_retired_lane_slot_is_an_orphan_only_the_lane_reclaims():
     assert (e.view.victim_buckets[slots] == 0).all()
 
 
+def test_two_lane_jobs_alternate_and_one_settles():
+    """Jobs A and B take turns on the lane (A, B, A); A settles and its IDs
+    return to main while B continues. Every read resolves to the job's own
+    lent slots holding the host bytes (``_read``); B reaches A's former
+    slots only through a seqlock copy; main adopts A's residents."""
+    e = _engine(blocks=80)
+    _prefill(e, "s", 0, 20)  # main history both jobs read
+    for req in ("A", "B"):
+        e.ensure_blocks(req, 40)
+    ids = {"A": e.lend(e.free[:10]), "B": e.lend(e.free[:10])}
+    view = e.view
+    saved: dict[str, Any] = {}
+
+    def run(job, lo, hi, rows):
+        if job in saved:
+            view.restore_job(saved[job])
+        else:
+            view.begin_job(ids[job])
+        with e.lane():
+            _prefill(e, job, lo, hi)
+            used = _read(e, rows)
+        saved[job] = view.save_job()
+        assert _ids_of(used.values()) <= set(ids[job])
+        return used
+
+    run("A", 0, 20, [("A", 19), ("s", 19)])
+    run("B", 0, 20, [("B", 19)])
+    a = run("A", 20, 40, [("A", 39), ("s", 19)])
+    # A settles: its IDs return to main with their residents.
+    e.main_store.apply_roles([], [], unlend=ids["A"])
+    e.lent = ids["B"]
+    e.free = ids["A"] + e.free
+    e.main_store.set_step_plan(e.hot_slots(), None)
+    ok = e.stats()[OK]
+    b = run("B", 20, 40, [("B", 39), ("s", 19)])
+    # B read s from A's former slots (now main's) by copy, not in place.
+    from_a = {g for g, slot in a.items() if g in b and slot // K in ids["A"]}
+    assert from_a and e.stats()[OK] - ok >= len(from_a)
+    assert e.stats()[FAIL] == 0
+    # Main adopts what A left: hits in place, no misses.
+    after = _read(e, [("A", 39)])
+    kept = {g: s for g, s in a.items() if g in after and s // K in ids["A"]}
+    assert kept and all(after[g] == s for g, s in kept.items())
+    assert not _misses(e.main_store) & set(kept)
+    assert e.main_store.check_shared_invariants() == 0
+
+
 @pytest.mark.parametrize("staged", [False, True])
 def test_write_invalidates_a_foreign_copy(staged):
     e = _engine(staged_writethrough=staged)
@@ -467,3 +514,85 @@ def test_shared_lane_interleaves_and_hands_over(e4m3):
         e.write("L", [e.length["L"]])
         e.write("a", [e.length["a"]])
         e.union_step([("L", e.length["L"] - 1), ("a", e.length["a"] - 1)])
+
+
+# ----- planar (per-token-head scale) slots ----------------------------------
+
+
+def test_planar_cross_hit_migrates_payload_and_scales():
+    """INT8 planar slots: a lane hit on main's resident copies the whole hot
+    stride (payload and both scale planes) into the lane's own slot."""
+    from vllm.models.qwen4_exp.nvidia.host_kv.history import (
+        HostHistoryRunnerView,
+        hot_alias_view,
+    )
+    from vllm.v1.attention.kv_codecs import INT8 as codec
+
+    from .test_host_kv_history import _shape
+
+    blocks, heads, dim = 12, 2, 64
+    shape = _shape(
+        blocks=blocks,
+        requests=1,
+        kv_heads=heads,
+        head_dim=dim,
+        dtype=codec.storage_dtype,
+        layout_cache_dtype=codec.name,
+        hot_slots=blocks * K,
+        slots_per_block=K,
+        hot_mode="shared",
+    )
+    assert shape.planar_scales
+    slot_bytes = shape.page_size_bytes(shape.group_tokens)
+    index = [torch.zeros((blocks, K * slot_bytes), dtype=torch.uint8)]
+    index.append(index[0].clone())
+    store = HostHistoryStore(
+        shape,
+        ["l0", "l1"],
+        device="cpu",
+        hot_views=[hot_alias_view(t, shape) for t in index],
+        store_metrics=True,
+    )
+    store.bind_pages([(1, 2)])
+    store.apply_roles([], [1])
+    store.begin_blocks([1])
+    layer = store.layers[0]
+    gen = torch.Generator().manual_seed(3)
+    key = torch.randn((KBS, heads, dim), generator=gen).half()
+    value = torch.randn((KBS, heads, dim), generator=gen).half()
+    layer.write(
+        key,
+        value,
+        torch.arange(KBS, 2 * KBS),
+        codec.name,
+        torch.tensor(9.0),
+        torch.tensor(11.0),
+    )
+    table = torch.tensor([[1]], dtype=torch.int32)
+    seq_lens = torch.tensor([KBS], dtype=torch.int32)
+    req = torch.zeros(1, dtype=torch.int32)
+    selection = torch.tensor([[0, 5, 10, 15]], dtype=torch.int32)
+    caches = ("key_cache", "value_cache", "key_scale_cache", "value_scale_cache")
+
+    def slots(hot):
+        return {int(t) // 4 for t in hot.flatten().tolist() if t >= 0}
+
+    store.set_step_plan((blocks - 2) * K, None)
+    main = slots(layer.gather(selection, req, table, seq_lens))
+    assert len(main) == 4
+    lend = [b for b in range(2, blocks) if b not in {s // K for s in main}][:6]
+    store.apply_roles([], [], lend=lend)
+    view = HostHistoryRunnerView(store)
+    view.begin_job(lend)
+    lane_layer = view.layers[0]
+    lane = slots(lane_layer.gather(selection, req, table, seq_lens))
+    assert {s // K for s in lane} <= set(lend)
+    assert store.shared_stats.tolist()[OK] == 4
+    assert store.shared_stats.tolist()[FAIL] == 0
+    for src in main:
+        gid = int(layer.slot_owner[src])
+        dst = next(s for s in lane if int(layer.slot_owner[s]) == gid)
+        for name in caches:
+            a, b = getattr(layer, name)[src], getattr(lane_layer, name)[dst]
+            assert torch.equal(_bits(a), _bits(b)), name
+        assert layer.key_scale_cache[src].abs().sum() > 0

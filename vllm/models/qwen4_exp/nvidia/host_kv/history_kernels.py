@@ -12,6 +12,8 @@ mapping update are identity-agnostic and reuse ``kernels.py``.
 All grids are fixed by host-side shapes; counts stay on the device.
 """
 
+import os
+
 from vllm.triton_utils import tl, triton
 
 
@@ -61,6 +63,39 @@ def store_offsets(
 # Stats (layer 0, int64): [0] migrate_ok, [1] migrate_fail, [2]
 # cross_invalidate, [3] orphan_reclaimed. ``atomic_cas`` has no mask: lanes
 # that must not swap compare against -2, which no map entry holds.
+#
+# Seqlock ordering (PTX memory model, GPU scope). Writer: the thread that
+# makes the version odd uses the atomic's value (``atom``, not the
+# fire-and-forget ``red``) and then runs ``fence.acq_rel.gpu``; a CTA
+# barrier follows before any thread stores payload (inside ``_migrate``
+# for the fused install, a kernel boundary for the split install and the
+# shared-region claim). Reader: every thread fences after its payload loads,
+# then a CTA barrier, then one thread reads the version again. Release:
+# CTA barrier, fence, then the even increment with release semantics.
+
+
+@triton.jit
+def _fence_gpu_asm(x):
+    """``fence.acq_rel.gpu`` on every thread that holds ``x``."""
+    return tl.inline_asm_elementwise(
+        "fence.acq_rel.gpu;\n\tmov.b32 $0, $1;",
+        "=r,r,~{memory}",
+        [x.to(tl.int32)],
+        dtype=tl.int32,
+        is_pure=False,
+        pack=1,
+    )
+
+
+@triton.jit
+def _fence_gpu_interp(x):
+    # The interpreter runs a CTA sequentially and has no inline asm.
+    return x.to(tl.int32)
+
+
+_fence_gpu = (
+    _fence_gpu_interp if os.environ.get("TRITON_INTERPRET") == "1" else _fence_gpu_asm
+)
 
 
 @triton.jit
@@ -107,7 +142,10 @@ def _claim_slot(slot, gid, active, Map, Owner, Age, Clock, Version, Stats,
     slot = slot.to(tl.int64)
     # One value per lane: the interpreter does not broadcast atomic values.
     one = 1 + tl.zeros_like(slot).to(tl.int32)
-    tl.atomic_add(Version + slot, one, mask=active, sem="acq_rel")
+    odd = tl.atomic_add(Version + slot, one, mask=active, sem="acq_rel")
+    # Odd visible at GPU scope before the CAS below and, after the caller's
+    # CTA barrier, before any payload store.
+    _fence_gpu(odd)
     old = tl.load(Owner + slot, active, -1)
     mapped = active & (old >= 0)
     slot32 = slot.to(tl.int32)
@@ -144,6 +182,9 @@ def _migrate(Hot, slot, src, gid, Version, Owner, x, ELEMS: tl.constexpr,
         lane = (off < ELEMS) & mig
         data = tl.load(Hot + safe * ELEMS + off, lane, cache_modifier=".cg")
         tl.store(Hot + slot * ELEMS + off, data, lane)
+    # Every loading thread fences, so its payload loads are ordered before
+    # the second version read the barrier hands to one thread.
+    _fence_gpu(v1)
     tl.debug_barrier()
     owner = tl.load(Owner + safe, mig, -1, volatile=True)
     v2 = tl.atomic_add(Version + safe, 0, mask=mig, sem="acq_rel")
@@ -162,8 +203,9 @@ def _publish(slot, gid, src, Map, Version, Resolved):
     the other stream (the slot is then an orphan); this fill reads
     ``Resolved``, so correctness never depends on it."""
     tl.debug_barrier()
-    tl.atomic_add(Version + slot, 1, sem="release")
     slot32 = slot.to(tl.int32)
+    _fence_gpu(slot32)
+    tl.atomic_add(Version + slot, 1, sem="release")
     expected = src.to(tl.int32)
     done = slot32 < 0
     for _ in tl.static_range(4):
@@ -604,7 +646,10 @@ def set_block_slots(
         if SHARED:
             tl.device_assert(tl.load(Part + block) == 0, "claim of a lent history ID")
             one = 1 + tl.zeros_like(x)
-            tl.atomic_add(Version + layer * S + slot, one, mask=valid, sem="acq_rel")
+            odd = tl.atomic_add(
+                Version + layer * S + slot, one, mask=valid, sem="acq_rel"
+            )
+            _fence_gpu(odd)
             mapped = valid & (owner >= 0)
             slot32 = slot.to(tl.int32)
             tl.atomic_cas(
@@ -621,6 +666,8 @@ def set_block_slots(
         tl.store(Owner + layer * S + slot, -1, valid & (owner == -2))
         tl.store(Age + layer * S + slot, 0, valid & (owner == -2))
         if SHARED:
+            tl.debug_barrier()
+            _fence_gpu(x)
             tl.atomic_add(
                 Version + layer * S + slot,
                 1 + tl.zeros_like(x),
@@ -878,6 +925,8 @@ def gather_groups(
             # payload destination. Remap waits for this whole kernel.
             slot = tl.load(Victims + i).to(tl.int64)
             if SHARED:
+                # The CTA barrier after the odd version is the first one
+                # in ``_migrate``, before any payload store below.
                 _claim_slot(
                     slot, gid, i < count, Map, Owner, Age, Clock, Version, Stats,
                     STATS,

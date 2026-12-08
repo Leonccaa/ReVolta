@@ -124,8 +124,8 @@ NOTES: dict[str, dict[str, str]] = {
         section="developer",
         tradeoff=(
             "Set 1 with `host_hot_mode=shared` to check the shared hot map's "
-            "invariants at every step head and log violations. Adds one "
-            "synchronization per step."
+            "invariants at every main step head and log violations (the lane "
+            "side is not checked). Adds one synchronization per step."
         ),
     ),
     "VLLM_SM70_MTP_KV_ONLY_PREFILL": dict(

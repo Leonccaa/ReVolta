@@ -1129,6 +1129,10 @@ class HostHistoryStore(_RunnerState):
             else {}
         )
         if unlend:
+            # No event wait: every lane chunk ends with stream.synchronize()
+            # (``PrefillLane._run_job``, in ``finally``) before the job is
+            # reported settled. If that sync is removed, unlend must wait on
+            # an end-of-job event recorded on the lane stream.
             self._set_part(unlend, False)
         if donate:
             ids = self._block_ids(list(donate))
@@ -1170,7 +1174,9 @@ class HostHistoryStore(_RunnerState):
         g`` and an even version; no mapped slot is reserved; ``lane_part``
         marks exactly the lent IDs. Lane-partition mappings are not checked
         for owner and version: the lane may be installing concurrently.
-        Logs and returns the violation count (one synchronization)."""
+        Logs and returns the violation count (one synchronization). Runs on
+        the main step head only; the lane side has no check (its partition
+        is the one excluded above)."""
         s = self.shape
         k = s.slots_per_block
         lent = torch.zeros(s.num_blocks, dtype=torch.bool, device=self.device)

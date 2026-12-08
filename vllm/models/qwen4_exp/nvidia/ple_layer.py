@@ -28,11 +28,12 @@ from vllm.config import (
     get_current_vllm_config,
     get_current_vllm_config_or_none,
 )
+from vllm.config.kernel import Sm70PleTuningConfig
 from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.ple.ngram import (
-    SM70_PLE_NGRAM,
+    Sm70PLENgramCapability,
     sm70_ple_ngram_ids,
 )
 from vllm.model_executor.layers.linear import ReplicatedLinear
@@ -1309,6 +1310,8 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
         self._disk_shard_pointers: list[int] = []
         self._disk_mapped_paths: set[str] = set()
         runtime = get_current_vllm_config_or_none()
+        tuning = runtime.kernel_config.sm70_ple_tuning if runtime is not None else None
+        self._sm70_ple_ngram = Sm70PLENgramCapability(tuning or Sm70PleTuningConfig())
         self._release_disk_pages = bool(
             getattr(
                 getattr(runtime, "kernel_config", None), "ple_disk_release_pages", False
@@ -1641,7 +1644,7 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
             and self.ngram_size == 3
             and self.heads_per_ngram == 8
         ):
-            reason = SM70_PLE_NGRAM.reason(
+            reason = self._sm70_ple_ngram.reason(
                 input_ids,
                 query_start_loc,
                 ngram_context,
@@ -1664,10 +1667,10 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
 
         if (
             is_offload_process()
-            and num_tokens <= 16
             and self.ngram_size == 3
             and self.heads_per_ngram == 8
             and self.ngram_heads == 16
+            and num_tokens <= self._sm70_ple_ngram.tuning.ngram_cpu_max_tokens
             and self.layer_multipliers.numel() == 3
             and self.ngram_heads_vocab_sizes.numel() == 16
             and self.ngram_heads_offsets.numel() == 16
@@ -2207,6 +2210,9 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         quant_config = vllm_config.quant_config
         self.model_config: ModelConfig = model_config
         self.cache_config: CacheConfig = cache_config
+        self.sm70_ple_tuning = (
+            vllm_config.kernel_config.sm70_ple_tuning or Sm70PleTuningConfig()
+        )
         self.layer_idx = layer_idx
         self.ple_dense_layer_id = (
             int(ple_dense_layer_id)
@@ -2795,13 +2801,13 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         # narrows the segments in spec_query_start_loc, not that clamp.
         if (
             envs.VLLM_SM70_MTP_PLE_CONV
-            and 1 <= num_reqs <= 8
+            and 1 <= num_reqs <= self.sm70_ple_tuning.spec_conv_max_requests
             and 5 <= spec_query_len <= 8
             and self.conv_state_len == 9
             and self.short_conv_dilation == 3
             and x_spec.ndim == 2
             and hidden_size == 10240
-            and 1 <= x_spec.size(0) <= 64
+            and 1 <= x_spec.size(0) <= self.sm70_ple_tuning.spec_conv_max_rows
             and conv_state.shape[1:] == (10240, 8 + spec_query_len)
             and x_spec.is_cuda
             and x_spec.dtype == torch.float16

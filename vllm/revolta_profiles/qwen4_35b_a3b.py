@@ -395,9 +395,15 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
 
     @classmethod
     def kernel_config_defaults(cls, vllm_config: "VllmConfig") -> dict[str, Any]:
+        from vllm.config.kernel import Sm70GdnTuningConfig, Sm70PleTuningConfig
+
+        defaults: dict[str, Any] = {
+            "sm70_ple_tuning": Sm70PleTuningConfig(),
+            "sm70_gdn_tuning": Sm70GdnTuningConfig(),
+        }
         if cls.has_spec_profile(vllm_config):
-            return cls.QWEN4_35B_SPEC_KERNEL_DEFAULTS
-        return {}
+            defaults.update(cls.QWEN4_35B_SPEC_KERNEL_DEFAULTS)
+        return defaults
 
     @classmethod
     def audited_names(cls, model_config: Any) -> tuple[str, ...]:

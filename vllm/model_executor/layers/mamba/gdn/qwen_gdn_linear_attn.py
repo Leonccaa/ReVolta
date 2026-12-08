@@ -19,6 +19,7 @@ from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.sm70_decode_graph import use_sm70_decode_graph_semantics
 from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config.kernel import Sm70GdnTuningConfig
 from vllm.config.sm70_dflash2 import (
     capture_sm70_dflash2_config,
     sm70_dflash2_enabled,
@@ -406,33 +407,36 @@ def _sm70_profile_trace_enabled() -> bool:
     return envs.VLLM_SM70_PROFILE_TRACE and not torch.compiler.is_compiling()
 
 
-# VLLM_SM70_QWEN38_WIDE_M_GDN: token bound of the widened verify admissions
-# (max_num_seqs 16 x K3 = 64 tokens; the Triton/copy kernels are M-generic).
-_SM70_GDN_WIDE_M_MAX_TOKENS = 64
-
-
-def _sm70_gdn_wide_tokens_ok(num_tokens: int) -> bool:
+def _sm70_gdn_wide_tokens_ok(num_tokens: int, tuning: Sm70GdnTuningConfig) -> bool:
+    # VLLM_SM70_QWEN38_WIDE_M_GDN; the Triton/copy kernels are M-generic.
     return bool(
         envs.VLLM_SM70_QWEN38_WIDE_M_GDN
-        and 2 <= num_tokens <= _SM70_GDN_WIDE_M_MAX_TOKENS
+        and tuning.wide_min_tokens <= num_tokens <= tuning.wide_max_tokens
     )
 
 
-def _sm70_gdn_tail_copy_tokens_ok(num_tokens: int) -> bool:
+def _sm70_gdn_tail_copy_tokens_ok(num_tokens: int, tuning: Sm70GdnTuningConfig) -> bool:
     """Token counts of the opt-in tail-copy / direct-output routes.
 
-    1CatAI #927/#928/#929/#936 admit the MTP4 verify widths 5 and 20 (1 and 4
-    requests); VLLM_SM70_QWEN38_WIDE_M_GDN admits 2..64 tokens.
+    The defaults from 1CatAI #927/#928/#929/#936 cover MTP4 verification at
+    1 and 4 requests (5 and 20 tokens). The wide profile defaults to 2..64.
     """
-    return num_tokens in (5, 20) or _sm70_gdn_wide_tokens_ok(num_tokens)
+    return num_tokens in tuning.tail_copy_tokens or _sm70_gdn_wide_tokens_ok(
+        num_tokens, tuning
+    )
 
 
-def _sm70_mixed_qkv_verify_tokens_ok(num_tokens: int) -> bool:
+def _sm70_mixed_qkv_verify_tokens_ok(
+    num_tokens: int, tuning: Sm70GdnTuningConfig
+) -> bool:
     """Token band of the fused mixed-QKV GDN verifier (default 2..16)."""
     return (
-        1 < num_tokens <= 16
-        or (envs.VLLM_SM70_GDN_TAIL_COPY and num_tokens == 20)
-        or _sm70_gdn_wide_tokens_ok(num_tokens)
+        1 < num_tokens <= tuning.mixed_qkv_verify_max_tokens
+        or (
+            envs.VLLM_SM70_GDN_TAIL_COPY
+            and num_tokens in tuning.mixed_qkv_verify_tail_copy_tokens
+        )
+        or _sm70_gdn_wide_tokens_ok(num_tokens, tuning)
     )
 
 
@@ -2541,6 +2545,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self.gqa_interleaved_layout = gqa_interleaved_layout
         self.sm70_gdn_input_skinny_k4 = (
             vllm_config.kernel_config.sm70_gdn_input_skinny_k4
+        )
+        self.sm70_gdn_tuning = (
+            vllm_config.kernel_config.sm70_gdn_tuning or Sm70GdnTuningConfig()
         )
         if current_platform.is_xpu():
             self._forward_method = self.forward_xpu
@@ -4665,7 +4672,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 envs.VLLM_SM70_GDN_TAIL_COPY  # 1CatAI #936, opt-in here
                 and not self.gqa_interleaved_layout
                 and not self.disable_tp_for_ba_proj
-                and _sm70_gdn_tail_copy_tokens_ok(mixed_qkvz.shape[0])
+                and _sm70_gdn_tail_copy_tokens_ok(
+                    mixed_qkvz.shape[0], self.sm70_gdn_tuning
+                )
                 and (self.key_dim * 2 + self.value_dim) // self.tp_size == 2560
                 and self.value_dim // self.tp_size == 1536
                 and _can_fuse_gdn_projection_split(mixed_qkvz, ba)
@@ -6050,7 +6059,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         verify batch (up to max_num_seqs x (1 + drafts) tokens): the kernel
         loops per request and head, and the token band is admission only.
         """
-        return self.spec_state_replay or _sm70_mixed_qkv_verify_tokens_ok(num_tokens)
+        return self.spec_state_replay or _sm70_mixed_qkv_verify_tokens_ok(
+            num_tokens, self.sm70_gdn_tuning
+        )
 
     def _mixed_qkv_verify_geometry_supported(self) -> bool:
         # The legacy shape band is a dispatch policy, not a kernel limit.
@@ -6309,7 +6320,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 or (
                     envs.VLLM_SM70_GDN_TAIL_COPY  # 1CatAI #928
                     and attn_metadata.spec_sequence_masks is not None
-                    and _sm70_gdn_tail_copy_tokens_ok(mixed_qkv.shape[0])
+                    and _sm70_gdn_tail_copy_tokens_ok(
+                        mixed_qkv.shape[0], self.sm70_gdn_tuning
+                    )
                     and mixed_qkv.stride(1) == 1
                     and mixed_qkv.stride(0) >= mixed_qkv.shape[1]
                 )
@@ -6714,7 +6727,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 or self._replay_reads_strided_qkv(mixed_qkv_spec)
                 or (
                     envs.VLLM_SM70_GDN_TAIL_COPY  # 1CatAI #928
-                    and _sm70_gdn_tail_copy_tokens_ok(mixed_qkv_spec.shape[0])
+                    and _sm70_gdn_tail_copy_tokens_ok(
+                        mixed_qkv_spec.shape[0], self.sm70_gdn_tuning
+                    )
                     and mixed_qkv_spec.stride(1) == 1
                     and mixed_qkv_spec.stride(0) >= mixed_qkv_spec.shape[1]
                 )
@@ -6938,7 +6953,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     envs.VLLM_SM70_MTP_GDN_DIRECT_OUTPUT  # 1CatAI #929, opt-in
                     and spec_rows_are_batch
                     and num_actual_tokens == mixed_qkv_spec.shape[0]
-                    and _sm70_gdn_tail_copy_tokens_ok(num_actual_tokens)
+                    and _sm70_gdn_tail_copy_tokens_ok(
+                        num_actual_tokens, self.sm70_gdn_tuning
+                    )
                     and core_attn_out.is_contiguous()
                     and core_attn_out.dtype == mixed_qkv_spec.dtype
                 )
@@ -8722,7 +8739,7 @@ def qwen_gdn_input_projection_core(
             envs.VLLM_SM70_GDN_TAIL_COPY  # 1CatAI #927, opt-in here
             and not self.gqa_interleaved_layout
             and not self.disable_tp_for_ba_proj
-            and _sm70_gdn_tail_copy_tokens_ok(mixed_qkvz.shape[0])
+            and _sm70_gdn_tail_copy_tokens_ok(mixed_qkvz.shape[0], self.sm70_gdn_tuning)
             and (self.key_dim * 2 + self.value_dim) // self.tp_size == 2560
             and self.value_dim // self.tp_size == 1536
             and z_out.shape == (mixed_qkvz.shape[0], 12, 128)

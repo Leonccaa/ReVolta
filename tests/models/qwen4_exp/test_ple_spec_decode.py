@@ -13,8 +13,10 @@ from torch.nn import functional as F
 from vllm import envs
 from vllm.compilation.sm70_decode_graph import sm70_decode_graph_compilation
 from vllm.config import CUDAGraphMode
+from vllm.config.kernel import Sm70PleTuningConfig
 from vllm.forward_context import ForwardContext, override_forward_context
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+from vllm.models.qwen4_exp.nvidia import ple_layer
 from vllm.models.qwen4_exp.nvidia.ple_layer import (
     Qwen4ExpPLEGroupedNorm,
     Qwen4ExpPLELayer,
@@ -38,6 +40,7 @@ class PleStep:
         self.dtype = torch.float16
         self.layer = Qwen4ExpPLELayer.__new__(Qwen4ExpPLELayer)
         nn.Module.__init__(self.layer)
+        self.layer.sm70_ple_tuning = Sm70PleTuningConfig()
         self.layer.prefix = "ple"
         self.layer.conv_state_len = 9
         self.layer.short_conv_dilation = 3
@@ -198,6 +201,51 @@ def test_mrv2_spec_capacity_and_accepted_state(k, batch, q):
     expected = F.silu(F.conv1d(hist, weight, groups=4, dilation=3))
     expected = expected.transpose(1, 2).reshape(step.rows, 4)
     expected_state[slots, :, : 8 + q] = hist[:, :, 1:].float()
+    assert_bits(step.run(meta), expected)
+    assert_bits(step.state(), expected_state)
+
+
+@pytest.mark.parametrize(
+    "field,limit", [("spec_conv_max_requests", 1), ("spec_conv_max_rows", 9)]
+)
+def test_spec_conv_outside_configured_band_matches_rollback_reference(
+    monkeypatch, field, limit
+):
+    step = PleStep(4, 2, 5, "cpu", state_dtype=torch.float32)
+    accepted = [1, 4]
+    meta = step.metadata([5, 5], accepted)
+    expected_state = step.state().clone()
+    slots = meta["ple"].spec_state_indices_tensor.tolist()
+    history = torch.stack(
+        [
+            torch.cat((expected_state[slot, :, n - 1 : n + 8].half(), x.T), dim=-1)
+            for slot, n, x in zip(slots, accepted, step.x.split(5))
+        ]
+    )
+    weight = step.layer.conv1d.weight
+    expected = F.silu(F.conv1d(history, weight, groups=10240, dilation=3))
+    expected = expected.transpose(1, 2).reshape_as(step.x)
+    expected_state[slots] = history[:, :, 1:].float()
+
+    class NativeLaunch(Exception):
+        pass
+
+    def native_launch(*args):
+        raise NativeLaunch
+
+    # Only device admission and the unavailable native launch are substituted.
+    monkeypatch.setenv("VLLM_SM70_MTP_PLE_CONV", "1")
+    monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
+    monkeypatch.setattr(
+        ple_layer.current_platform, "is_device_capability", lambda _: True
+    )
+    monkeypatch.setattr(
+        torch.ops._C, "qwen38_ple_spec_sm70_v154_out", native_launch, raising=False
+    )
+    with pytest.raises(NativeLaunch):
+        step.run(meta)
+
+    step.layer.sm70_ple_tuning = Sm70PleTuningConfig(**{field: limit})
     assert_bits(step.run(meta), expected)
     assert_bits(step.state(), expected_state)
 

@@ -53,18 +53,20 @@ def test_single_item_without_umbrella(wide):
 @pytest.mark.parametrize("tail_copy", [False, True])
 @pytest.mark.parametrize("on", [False, True])
 def test_gdn_token_bands(wide, monkeypatch, tail_copy, on):
+    from vllm.config.kernel import Sm70GdnTuningConfig
     from vllm.model_executor.layers.mamba.gdn import qwen_gdn_linear_attn as gdn
 
+    tuning = Sm70GdnTuningConfig()
     monkeypatch.setenv("VLLM_SM70_GDN_TAIL_COPY", "1" if tail_copy else "0")
     if on:
         wide("VLLM_SM70_QWEN38_WIDE_M_GDN")
     for t in range(0, 70):
         default_verify = 1 < t <= 16 or (tail_copy and t == 20)
         expected = default_verify or (on and 2 <= t <= 64)
-        assert gdn._sm70_mixed_qkv_verify_tokens_ok(t) == expected, t
+        assert gdn._sm70_mixed_qkv_verify_tokens_ok(t, tuning) == expected, t
         default_tail = t in (5, 20)
         expected = default_tail or (on and 2 <= t <= 64)
-        assert gdn._sm70_gdn_tail_copy_tokens_ok(t) == expected, t
+        assert gdn._sm70_gdn_tail_copy_tokens_ok(t, tuning) == expected, t
 
 
 @pytest.mark.parametrize("on", [False, True])

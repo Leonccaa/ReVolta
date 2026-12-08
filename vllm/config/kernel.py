@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, fields
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, ValidationInfo, field_validator
 
 from vllm import envs
 from vllm.config.utils import config, get_hash_factors, hash_factors
@@ -449,6 +449,95 @@ class Sm70SparseConfig:
     """Startup capability rejection; individual calls also check tensor layouts."""
 
 
+@config(frozen=True)
+class Sm70PleTuningConfig:
+    """Batch-size bands of the SM70 Qwen PLE fast paths.
+
+    The defaults preserve the original dispatch bands. Batches outside a band
+    take the generic PyTorch path.
+    """
+
+    spec_conv_max_requests: int = Field(default=8, ge=1)
+    """Most speculative requests, per step, of the native PLE spec short-conv.
+    Default 8. Upper bound 8: the launchers check ``ids.numel() <= 8``
+    (csrc/sm70_turbomind/ops/qwen38_ple_spec_sm70_v154.cu:622,696)."""
+
+    spec_conv_max_rows: int = Field(default=64, ge=1)
+    """Most packed token rows, per step, of the native PLE spec short-conv.
+    Default 64. Upper bound 64: the launchers check ``x.size(0) <= 64``
+    (csrc/sm70_turbomind/ops/qwen38_ple_spec_sm70_v154.cu:607,680)."""
+
+    ngram_min_tokens: int = Field(default=2, ge=1)
+    """Fewest tokens, per step, of the fused Triton n-gram-ID kernel
+    (VLLM_SM70_PLE_NGRAM_BATCH). Default 2 (1CatAI #914); one token takes the
+    M=1 kernel. The kernel runs one program per token and has no native bound."""
+
+    ngram_max_tokens: int = Field(default=32, ge=1)
+    """Most tokens, per step, of the fused Triton n-gram-ID kernel. Default 32
+    (1CatAI #914). No native bound."""
+
+    ngram_wide_max_tokens: int = Field(default=48, ge=1)
+    """``ngram_max_tokens`` under VLLM_SM70_QWEN38_WIDE_M_PLE. Default 48
+    (16 requests x MTP K2). No native bound."""
+
+    ngram_max_requests: int = Field(default=32, ge=1)
+    """Most requests, per step, of the fused Triton n-gram-ID kernel. Default
+    32 (1CatAI #914). The request table is a Triton block sized from the
+    request count; no native bound."""
+
+    ngram_cpu_max_tokens: int = Field(default=16, ge=1)
+    """Most tokens, per step, of the PLE offload process's scalar n-gram-ID
+    loop. Default 16, the original CPU dispatch cap. No native bound."""
+
+    @field_validator("spec_conv_max_requests", "spec_conv_max_rows")
+    @classmethod
+    def _check_spec_conv_launcher_limit(cls, value: int, info: ValidationInfo) -> int:
+        if info.field_name == "spec_conv_max_requests":
+            limit, unit, lines = 8, "requests", "622,696"
+        else:
+            limit, unit, lines = 64, "rows", "607,680"
+        if value > limit:
+            raise ValueError(
+                f"native PLE spec convolution supports at most {limit} {unit} "
+                f"(csrc/sm70_turbomind/ops/qwen38_ple_spec_sm70_v154.cu:{lines})"
+            )
+        return value
+
+
+@config(frozen=True)
+class Sm70GdnTuningConfig:
+    """Token-count bands of the SM70 Qwen GDN verify routes.
+
+    The defaults preserve the original dispatch bands. Batches outside a band
+    take the generic route. State replay keeps its own verifier admission.
+    """
+
+    tail_copy_tokens: tuple[Annotated[int, Field(ge=2)], ...] = (5, 20)
+    """Token counts of the opt-in tail-copy and direct-output routes
+    (VLLM_SM70_GDN_TAIL_COPY, VLLM_SM70_MTP_GDN_DIRECT_OUTPUT). Default (5, 20):
+    the MTP4 verify widths of 1 and 4 requests (1CatAI #927/#928/#929/#936).
+    The copy kernel uses one grid row per token and has no native token cap."""
+
+    mixed_qkv_verify_max_tokens: int = Field(default=16, ge=1)
+    """Most tokens of the fused mixed-QKV GDN verifier; its band starts at 2.
+    Default 16, the original verifier dispatch cap. The Triton verifier
+    iterates by request and head and has no native total-token cap."""
+
+    mixed_qkv_verify_tail_copy_tokens: tuple[Annotated[int, Field(ge=2)], ...] = (20,)
+    """Token counts the mixed-QKV verifier also takes with
+    VLLM_SM70_GDN_TAIL_COPY. Default (20,): MTP4 with 4 requests. The Triton
+    verifier has no native total-token cap."""
+
+    wide_min_tokens: int = Field(default=2, ge=2)
+    """Fewest tokens of the wide tail-copy and mixed-QKV bands. Default 2,
+    the first multi-token batch in the original wide bands. No native cap."""
+
+    wide_max_tokens: int = Field(default=64, ge=2)
+    """Most tokens of the tail-copy and mixed-QKV bands under
+    VLLM_SM70_QWEN38_WIDE_M_GDN. Default 64 (16 requests x MTP K3).
+    The Triton copy and verifier routes have no native total-token cap."""
+
+
 @config
 class LongContextKVConfig:
     """Active Host KV long-context mode for compressed-sparse (QSA) models.
@@ -718,6 +807,14 @@ class KernelConfig:
 
     sm70_sparse: Sm70SparseConfig = Field(default_factory=Sm70SparseConfig)
     """SM70 sparse attention policy; admission uses actual tensor capabilities."""
+
+    sm70_ple_tuning: Sm70PleTuningConfig | None = None
+    """Batch bands of the SM70 Qwen PLE fast paths. Unset uses
+    the model profile or the original dispatch bands."""
+
+    sm70_gdn_tuning: Sm70GdnTuningConfig | None = None
+    """Token bands of the SM70 Qwen GDN verify routes. Unset uses the model
+    profile or the original dispatch bands."""
 
     sm70_skinny_moe: bool | None = None
     """Admit compatible NVFP4/MXFP4 skinny MoE kernels on SM70/SM75. Unset

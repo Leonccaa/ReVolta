@@ -259,6 +259,7 @@ def engine_config(monkeypatch, tmp_path):
 )
 def test_awq_mtp_wide_verify_defaults(engine_config, monkeypatch, case):
     from vllm import revolta_profile
+    from vllm.config import model as model_config_module
     from vllm.model_executor.layers import quantization
     from vllm.model_executor.layers.quantization.awq import AWQConfig
     from vllm.model_executor.model_loader import weight_utils
@@ -267,6 +268,10 @@ def test_awq_mtp_wide_verify_defaults(engine_config, monkeypatch, case):
     # The CPU environment omits unrelated optional quantization backends.
     monkeypatch.setattr(quantization, "get_quantization_config", lambda _: AWQConfig)
     monkeypatch.setattr(weight_utils, "get_quantization_config", lambda _: AWQConfig)
+    # ModelConfig reads the lookup through its lazy `me_quant` handle, which
+    # keeps a copy of the module's attributes once an earlier test loaded it.
+    # Point the handle at the module for this test; undo restores the handle.
+    monkeypatch.setattr(model_config_module, "me_quant", quantization)
     monkeypatch.setattr(revolta_profile, "_PROFILE_VALUES", {})
     monkeypatch.setattr(revolta_profile, "_INITIAL_ENV", {})
     monkeypatch.setattr(current_platform, "use_custom_allreduce", lambda: True)

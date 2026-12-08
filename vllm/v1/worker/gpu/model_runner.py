@@ -1214,7 +1214,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         and the warm-ups after the KV cache run. With the prefill lane on, the
         scheduler's step (PrefillLaneConfig.main_step_tokens, or a given
         max_num_scheduled_tokens) plus the draft slots a speculative method
-        may add, padded to the CUDA graph size a step of it would run as;
+        may add (no CUDA graph is captured larger: VllmConfig caps them);
         else max_num_batched_tokens. Fixed at its first use (profiling), so a
         lane that turns itself off later leaves it as profiled."""
         if self._profile_num_tokens is not None:
@@ -1230,14 +1230,6 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     * self.scheduler_config.max_num_seqs
                 )
             num_tokens = min(num_tokens, scheduled + slots)
-            compilation = self.vllm_config.compilation_config
-            if compilation.cudagraph_mode != CUDAGraphMode.NONE:
-                padded = [
-                    size
-                    for size in compilation.cudagraph_capture_sizes or ()
-                    if num_tokens <= size <= self.max_num_tokens
-                ]
-                num_tokens = min(padded, default=num_tokens)
         self._profile_num_tokens = num_tokens
         return num_tokens
 

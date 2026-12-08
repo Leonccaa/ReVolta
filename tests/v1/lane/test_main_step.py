@@ -59,21 +59,17 @@ def test_main_step_sets_the_scheduler_step(
 
 
 @pytest.mark.parametrize(
-    "enabled, scheduled, slots, sizes, want",
+    "enabled, scheduled, slots, want",
     [
-        (True, 4096, None, None, 4096),
+        (True, 4096, None, 4096),
         # The draft slots on top of the scheduled tokens.
-        (True, 4080, 1, None, 4096),
-        # A step of it runs as the next captured size up.
-        (True, 1200, None, [512, 2048, 8192], 2048),
-        (True, None, None, None, 8192),
+        (True, 4080, 1, 4096),
+        (True, None, None, 8192),
         # Lane off: max_num_batched_tokens, whatever the scheduler's step.
-        (False, 4096, None, None, 8192),
+        (False, 4096, None, 8192),
     ],
 )
-def test_main_profile_runs_the_main_step(enabled, scheduled, slots, sizes, want):
-    from vllm.config.compilation import CUDAGraphMode
-
+def test_main_profile_runs_the_main_step(enabled, scheduled, slots, want):
     runner = object.__new__(GPUModelRunner)
     runner.max_num_tokens = 8192
     runner.scheduler_config = SimpleNamespace(
@@ -85,10 +81,6 @@ def test_main_profile_runs_the_main_step(enabled, scheduled, slots, sizes, want)
     runner.vllm_config = SimpleNamespace(
         prefill_lane_config=SimpleNamespace(enabled=enabled),
         speculative_config=spec,
-        compilation_config=SimpleNamespace(
-            cudagraph_mode=CUDAGraphMode.PIECEWISE if sizes else CUDAGraphMode.NONE,
-            cudagraph_capture_sizes=sizes,
-        ),
     )
     assert runner.profile_num_tokens == want
     # Fixed at first use: a lane that turns itself off later changes nothing.

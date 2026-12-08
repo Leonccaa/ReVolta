@@ -3980,18 +3980,6 @@ class VllmConfig:
                     self.scheduler_config.max_num_seqs * decode_query_len * 2, 512
                 )
             max_num_tokens = self.scheduler_config.max_num_batched_tokens
-            lane = self.prefill_lane_config
-            scheduled = self.scheduler_config.max_num_scheduled_tokens
-            if lane.enabled and scheduled is not None:
-                # The main path's own step with the lane on: no graph larger
-                # than it, whose padding would exceed the profiled step.
-                slots = 0
-                if self.speculative_config is not None:
-                    slots = (
-                        self.speculative_config.max_num_new_target_slots_for_drafting
-                        * self.scheduler_config.max_num_seqs
-                    )
-                max_num_tokens = min(max_num_tokens, scheduled + slots)
             max_cudagraph_capture_size = min(max_num_tokens, max_cudagraph_capture_size)
 
             assert max_cudagraph_capture_size >= 1, (
@@ -4101,6 +4089,25 @@ class VllmConfig:
                     ),
                     self.compilation_config.cudagraph_capture_sizes,
                     cudagraph_capture_sizes,
+                )
+            lane = self.prefill_lane_config
+            scheduled = self.scheduler_config.max_num_scheduled_tokens
+            if lane.enabled and scheduled is not None:
+                # The main path's own step with the lane on: no graph larger
+                # than it, whose padding would exceed the profiled step (after
+                # the consistency check above, which takes the sizes given).
+                slots = 0
+                if self.speculative_config is not None:
+                    slots = (
+                        self.speculative_config.max_num_new_target_slots_for_drafting
+                        * self.scheduler_config.max_num_seqs
+                    )
+                step = scheduled + slots
+                cudagraph_capture_sizes = [
+                    size for size in cudagraph_capture_sizes if size <= step
+                ]
+                self.compilation_config.max_cudagraph_capture_size = min(
+                    valid_max_size, step
                 )
             # always write back the final sizes
             self.compilation_config.cudagraph_capture_sizes = cudagraph_capture_sizes

@@ -188,6 +188,8 @@ class PrefillLaneScheduler:
         waiting for the lane (its place in the queue kept); None to keep it
         on the normal path. A long prompt that takes the normal path is
         counted by reason."""
+        # Only this call's reason counts (scheduled_on_main_path).
+        self._main_path_reason = None
         if self.unsupported_reason is not None:
             return None
         end = self.lane_end(request)

@@ -828,7 +828,8 @@ class GroupCoordinator:
 
         if self.use_custom_op_call:
             if self.emit_out_ops:
-                out = torch.empty_like(input_)
+                # Contiguous, as the communicators write it flat.
+                out = input_.new_empty(input_.shape)
                 torch.ops.vllm.all_reduce_out(input_, out, group_name=self.unique_name)
                 return out
             return torch.ops.vllm.all_reduce(input_, group_name=self.unique_name)

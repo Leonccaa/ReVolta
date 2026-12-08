@@ -690,7 +690,11 @@ def set_block_part(
     """Shared map: move whole IDs between partitions (grid: ids, layers).
     Residents, owners and versions stay. Lend ages the slots oldest for the
     lane's clock (0); unlend makes them recent for the main clock, so the
-    main path adopts what the lane left there."""
+    main path adopts what the lane left there. Runs on the main stream and
+    writes Age the lane also writes; safe because the lane writes Age only for
+    slots of its own (lent) IDs and this writes only the IDs being lent, which
+    the lane does not touch before lend, or unlent, which it no longer touches
+    after its last chunk synced."""
     i = tl.program_id(0)
     layer = tl.program_id(1).to(tl.int64)
     block = tl.load(Blocks + i).to(tl.int64)

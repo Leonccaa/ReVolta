@@ -2126,7 +2126,10 @@ def test_host_history_job_state_round_trips_in_place():
 
     names = HostHistoryRunnerView._JOB_STATE
     view = SimpleNamespace(
-        _JOB_STATE=names, available_slots=12, **{n: torch.arange(6) for n in names}
+        _JOB_STATE=names,
+        shared=False,
+        available_slots=12,
+        **{n: torch.arange(6) for n in names},
     )
     held = {n: getattr(view, n) for n in names}
     saved = HostHistoryRunnerView.save_job(view)

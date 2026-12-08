@@ -49,6 +49,14 @@ def _matches_cutoff(value, cutoff):
 
 
 @triton.jit
+def _score_order(value):
+    # Unsigned order of FP32 scores: both zeros equal, NaN highest.
+    bits = tl.where(value == 0, 0, value.to(tl.uint32, bitcast=True))
+    ordered = bits ^ tl.where(bits >= 0x80000000, 0xFFFFFFFF, 0x80000000)
+    return tl.where(_score_is_nan(value), 0xFFFFFFFF, ordered)
+
+
+@triton.jit
 def _repair_cutoff_ties(
     scores,
     top_values,
@@ -99,10 +107,7 @@ def _repair_cutoff_ties(
     # Sort only the repaired window. Read the original scores for output so
     # signed zeros and NaN payloads survive key construction.
     value = tl.load(base + token * stride_col, col < width, 0)
-    bits = tl.where(value == 0, 0, value.to(tl.uint32, bitcast=True))
-    ordered = bits ^ tl.where(bits >= 0x80000000, 0xFFFFFFFF, 0x80000000)
-    ordered = tl.where(_score_is_nan(value), 0xFFFFFFFF, ordered)
-    key = (ordered.to(tl.uint64) << 32) | (0xFFFFFFFF - token.to(tl.uint64))
+    key = (_score_order(value).to(tl.uint64) << 32) | (0xFFFFFFFF - token.to(tl.uint64))
     key = tl.sort(tl.where(col < width, key, 0), descending=True)
     token = (0xFFFFFFFF - (key & 0xFFFFFFFF)).to(tl.int32)
     value = tl.load(base + token * stride_col, col < width, 0)
@@ -136,12 +141,10 @@ def select_topk_by_score_and_id(
     scores: torch.Tensor, k: int, ids: torch.Tensor | None = None
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Select FP32 scores descending, breaking ties by ascending vocabulary ID."""
-    if ids is None and (scores.is_cuda or os.environ.get("TRITON_INTERPRET") == "1"):
-        return _select_local_topk(scores, k)
-
-    if ids is not None and (
-        scores.is_cuda or os.environ.get("TRITON_INTERPRET") == "1"
-    ):
+    if scores.is_cuda or os.environ.get("TRITON_INTERPRET") == "1":
+        if ids is None:
+            return _select_local_topk(scores, k)
+        block = triton.next_power_of_2(scores.shape[1])
         values = torch.empty(
             (scores.shape[0], k), dtype=scores.dtype, device=scores.device
         )
@@ -155,7 +158,8 @@ def select_topk_by_score_and_id(
             *ids.stride(),
             scores.shape[1],
             k,
-            triton.next_power_of_2(scores.shape[1]),
+            block,
+            block.bit_length() - 1,
             triton.next_power_of_2(k),
         )
         return values, tokens
@@ -176,36 +180,32 @@ def _merge_topk_score_id_kernel(
     width: tl.constexpr,
     k: tl.constexpr,
     block: tl.constexpr,
+    pos_bits: tl.constexpr,
     out_block: tl.constexpr,
 ):
+    # Key: score order, then descending inverted ID (ascending ID), then the
+    # candidate position. IDs are unique within a row, so the position never
+    # decides the order; it only locates the original FP32 value. IDs must be
+    # below 2**(32 - pos_bits) (2**24 for 256 candidates).
     row = tl.program_id(0)
     col = tl.arange(0, block)
-    value = tl.load(
-        scores + row * score_row_stride + col * score_col_stride, col < width, 0
+    valid = col < width
+    value = tl.load(scores + row * score_row_stride + col * score_col_stride, valid, 0)
+    token = tl.load(ids + row * id_row_stride + col * id_col_stride, valid, 0)
+    id_limit = (1 << (32 - pos_bits)) - 1
+    key = (
+        (_score_order(value).to(tl.uint64) << 32)
+        | ((id_limit - token.to(tl.uint64)) << pos_bits)
+        | col.to(tl.uint64)
     )
-    token = tl.load(ids + row * id_row_stride + col * id_col_stride, col < width, 0).to(
-        tl.uint32
-    )
-    bits = tl.where(value == 0, 0, value.to(tl.uint32, bitcast=True))
-    ordered = bits ^ tl.where(bits >= 0x80000000, 0xFFFFFFFF, 0x80000000)
-    ordered = tl.where(_score_is_nan(value), 0xFFFFFFFF, ordered)
-    keys = (ordered.to(tl.uint64) << 32) | (0xFFFFFFFF - token.to(tl.uint64))
-    sorted_keys = tl.sort(tl.where(col < width, keys, 0), descending=True)
+    key = tl.sort(tl.where(valid, key, 0), descending=True)
     out_col = tl.arange(0, out_block)
-    selected = tl.gather(sorted_keys, out_col, axis=0)
-    # Recover the source position so the original FP32 bits are preserved.
-    positions = tl.max(
-        tl.where(
-            (keys[:, None] == selected[None, :]) & (col[:, None] < width),
-            col[:, None],
-            0,
-        ),
-        axis=0,
+    position = (tl.gather(key, out_col, axis=0) & (block - 1)).to(tl.int32)
+    out_valid = out_col < k
+    tl.store(
+        out_values + row * k + out_col, tl.gather(value, position, axis=0), out_valid
     )
-    selected_value = tl.gather(value, positions, axis=0)
-    selected_id = (0xFFFFFFFF - (selected & 0xFFFFFFFF)).to(tl.int64)
-    tl.store(out_values + row * k + out_col, selected_value, out_col < k)
-    tl.store(out_ids + row * k + out_col, selected_id, out_col < k)
+    tl.store(out_ids + row * k + out_col, tl.gather(token, position, axis=0), out_valid)
 
 
 def _select_topk_score_id_keys(

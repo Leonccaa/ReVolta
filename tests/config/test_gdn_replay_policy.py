@@ -26,6 +26,34 @@ from vllm.config.sm70_dflash2 import Sm70DFlash2Config
 pytestmark = [pytest.mark.cpu_test, pytest.mark.skip_global_cleanup]
 
 
+def _simulate_cuda_fa_utils(monkeypatch) -> None:
+    """Give fa_utils the entry points it binds when imported on CUDA.
+
+    fa_utils binds the FlashAttention entry points at import time, and only on
+    CUDA, XPU and ROCm, but ``is_flash_attn_varlen_func_available`` asks the
+    platform at call time. If an earlier test in this process imported fa_utils
+    on the real CPU platform, the simulated CUDA worker would then find the
+    check true and the names missing when it imports the attention backend.
+    Call this after the platform reports CUDA.
+    """
+    from vllm.v1.attention.backends import fa_utils
+
+    if hasattr(fa_utils, "flash_attn_varlen_func"):
+        return
+    from vllm import _custom_ops
+
+    def flash_attn_varlen_func(*args, **kwargs):
+        raise ImportError("FlashAttention is not available in this CPU test")
+
+    # Same as the CUDA branch of fa_utils without the vllm_flash_attn extension.
+    for name, value in (
+        ("flash_attn_varlen_func", flash_attn_varlen_func),
+        ("get_scheduler_metadata", lambda *args, **kwargs: None),
+        ("reshape_and_cache_flash", _custom_ops.reshape_and_cache_flash),
+    ):
+        monkeypatch.setattr(fa_utils, name, value, raising=False)
+
+
 @pytest.fixture
 def engine_config(monkeypatch, tmp_path):
     import vllm.config.vllm as config_module
@@ -64,6 +92,7 @@ def engine_config(monkeypatch, tmp_path):
     # without a GPU driver unless CUDA_VISIBLE_DEVICES is set (even to empty),
     # which would make the Model Runner V2 config refuse to build.
     monkeypatch.setattr(config_module, "HAS_TRITON", True)
+    _simulate_cuda_fa_utils(monkeypatch)
 
     def build(
         hidden_size=5120,

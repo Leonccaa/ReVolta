@@ -428,6 +428,16 @@ class HistoryBlockPool(BlockPool):
         self._dirty.update(b.block_id for b in blocks)
         return blocks
 
+    @property
+    def shared_hot(self) -> bool:
+        """``host_hot_mode=shared``: main and the prefill lane share one hot
+        map; lent IDs keep their residents when lent and when returned."""
+        return self.hot_mode == "shared"
+
+    def num_lane_lent(self) -> int:
+        """IDs currently lent to all prefill lane jobs together."""
+        return sum(len(blocks) for blocks in self._lane_lent.values())
+
     def lend_lane(self, job_id: int, num_blocks: int) -> list[int]:
         """Lend DONATED IDs above the floor to a prefill lane job: their
         slots become the job's hot slots. They leave the donated queue, so

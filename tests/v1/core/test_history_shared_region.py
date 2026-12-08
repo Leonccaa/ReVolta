@@ -573,6 +573,7 @@ def test_lane_roles_follow_the_hot_mode(mode):
     p.configure_elastic(K, hot_mode=mode)
     p.start_step(1)
     lent = sorted(p.lend_lane(7, 2))
+    assert p.shared_hot == (mode == "shared") and p.num_lane_lent() == 2
     roles = p.finish_roles()
     if mode == "lend":
         assert (roles.claim, roles.donate, roles.lend) == (lent, [], [])
@@ -581,6 +582,7 @@ def test_lane_roles_follow_the_hot_mode(mode):
     assert roles.hot_slots == 6 * K
     p.start_step(2)
     p.return_lane(7)
+    assert p.num_lane_lent() == 0
     roles = p.finish_roles()
     if mode == "lend":
         assert (roles.donate, roles.unlend) == (lent, [])

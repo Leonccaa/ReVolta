@@ -3077,5 +3077,5 @@ def test_lane_main_coresident_sms(profile_name, expected, chunk, mode):
     )
     lane = {"main_coresident_sms": expected, "chunk_tokens": chunk, "max_jobs": 16}
     if profile_name == "qwen4":
-        lane["post_kv_reserve_mib"] = 256
+        lane["post_kv_reserve_mib"] = 384
     assert profile[profile_name].prefill_lane_defaults(ctx) == lane

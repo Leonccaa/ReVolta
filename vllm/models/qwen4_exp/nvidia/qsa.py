@@ -1657,16 +1657,19 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
     def dcp_partial_lse_buffer(self, buf: torch.Tensor | None) -> None:
         self._dcp_partial_lse_buffer = buf
 
-    def reserve_lane_buffers(self) -> None:
+    def reserve_lane_buffers(self, kv_only: bool = False) -> None:
         """Create the running lane's copies of this layer's attention scratch
         (the lane's profile warm-up skips attention). Reading a scoped
-        buffer inside a lane allocates its copy."""
-        _ = (
-            self.topk_indices_buffer,
-            self.dcp_local_indices_buffer,
-            self.dcp_partial_output_buffer,
-            self.dcp_partial_lse_buffer,
-        )
+        buffer inside a lane allocates its copy. ``kv_only``: the layer only
+        stores its K/V in the lane (a draft's KV-only prefill), which reads
+        the top-k buffer but none of the DCP attention workspaces."""
+        _ = self.topk_indices_buffer
+        if not kv_only:
+            _ = (
+                self.dcp_local_indices_buffer,
+                self.dcp_partial_output_buffer,
+                self.dcp_partial_lse_buffer,
+            )
 
     def _warmup_sm70_qsa_folded8(self, vllm_config: VllmConfig) -> bool:
         indexer = self.indexer

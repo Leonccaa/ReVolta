@@ -144,11 +144,14 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
             # medium-prompt first token 10.8, 7.0 and 7.6 s.
             "max_jobs": 16,
             # What the lane allocates once the KV cache exists, after its
-            # restricted tiers ran before it: 0.14 GiB per rank on four PCIe
-            # V100s (FP8 TP4, MTP3, INT8 cache, 8192-token chunks, sequence
-            # parallelism on and off), the attention's per-stream workspaces.
+            # restricted tiers ran before it: the attention's workspaces, one
+            # set per SM-tier stream, sized by the chunk and the heads per
+            # rank. 0.14 GiB per rank on four PCIe V100s (FP8 TP4, MTP3, INT8
+            # cache, 8192-token chunks, one restricted tier, sequence
+            # parallelism on and off); about 0.27 GiB with three restricted
+            # tiers, or on TP2 once a long prefill takes the folded INT8 path.
             # The automatic estimate was 714 MiB.
-            "post_kv_reserve_mib": 256,
+            "post_kv_reserve_mib": 384,
         }
 
     @classmethod

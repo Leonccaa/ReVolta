@@ -608,7 +608,16 @@ class PrefillLane:
         self.estimated_need_mib: int = (
             reserve if reserve is not None and self.tiers_ran_before_kv else estimate
         )
-        self.post_kv_reserve: int = estimate if reserve is None else reserve
+        # With a fixed KV cache size the restricted tiers first run after it,
+        # so the given value (possibly the profile's, sized for that) is no
+        # less than the estimate there.
+        self.post_kv_reserve: int = (
+            estimate
+            if reserve is None
+            else reserve
+            if self.tiers_ran_before_kv
+            else max(reserve, estimate)
+        )
         # What the main path still needs after the KV cache that no profile
         # set aside (only with a fixed KV cache size; see gpu_worker).
         self.main_headroom = 0

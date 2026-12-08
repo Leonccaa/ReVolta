@@ -608,10 +608,37 @@ def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
         assert warmups == [(8192, True)]
         assert lane.activation_peak == 800 * MiB
         assert lane.estimated_need_mib == 600
-        assert lane.post_kv_reserve == (600 if reserve is None else reserve)
+        # With a fixed KV cache size the given value is no less than the
+        # estimate: the restricted tiers first run after the KV cache there.
+        assert lane.post_kv_reserve == 600
     # Streams that ran stay until the process exits.
     lane._release_restricted_tiers()
     assert released == ([] if ran else [48, 24])
+
+
+def test_kv_only_draft_reserves_only_its_top_k_buffers(monkeypatch):
+    # The draft's KV-only prefill reads the QSA top-k buffer but none of the
+    # DCP attention workspaces, and runs no MoE.
+    from vllm.models.qwen4_exp.nvidia import model as qwen4
+
+    seen: list[bool] = []
+
+    class _Attn(qwen4.Qwen4ExpQSAAttention):
+        def __init__(self):
+            torch.nn.Module.__init__(self)
+
+        def reserve_lane_buffers(self, kv_only=False):
+            seen.append(kv_only)
+
+    class _Model(torch.nn.Module):
+        def __init__(self, kv_only):
+            super().__init__()
+            self.attn = _Attn()
+            self.supports_kv_only_prefill = kv_only
+
+    qwen4._reserve_lane_buffers(_Model(False), 8192)
+    qwen4._reserve_lane_buffers(_Model(True), 8192)
+    assert seen == [False, True]
 
 
 def test_lane_reserves_the_draft_models_buffers_too(monkeypatch):

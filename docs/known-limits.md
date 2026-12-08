@@ -85,8 +85,17 @@ Instead of pinned host memory, the whole PLE table can stay as file-backed mappi
 - Add `--safetensors-load-strategy lazy`.
 - Keep `"ple_disk_cascade": false` in `--kernel-config`.
 - CPU KV offload (`--kv-transfer-config`) can stay on, with a smaller pool.
+- Run the container with `--cap-add SYS_PTRACE`, or set the host's `kernel.yama.ptrace_scope` to 0. This applies to `VLLM_PLE_CPU_OFFLOAD=1` with or without the disk. With `expandable_segments:True` in `PYTORCH_CUDA_ALLOC_CONF`, the PLE process receives the workers' GPU buffers by file descriptor (`pidfd_getfd`), and the kernel allows that only with ptrace rights over the worker. Without them, startup fails with `pidfd_getfd: Operation not permitted`. This was seen at tensor parallel 2 in 0.3.0; other layouts were not rechecked. A way of sharing these buffers that does not need ptrace rights, for example plain CUDA IPC handles or no expandable segments for these buffers, is follow-up work.
 
 Measured in 0.1.4 (Uncensored AWQ, DFlash2, E4M3 KV, 250 W, table on a local NVMe or SATA SSD): the engine started and served under 64 GiB and 32 GiB container memory limits, also with a 32 GiB CPU KV pool under 64 GiB, and greedy outputs matched the pinned-memory path. Single-request decoding was about 23–25% slower (101.5–104.9 against 135.5 tokens/s), and a cold first token took 1.6–2.3 times as long; once the table pages for a prompt had been read, the first token was within 2–8% of the pinned path. Peak memory of the serving container was about 57 GiB under the 64 GiB limit and 30 GiB under 32 GiB. Not measured: a machine with little physical RAM (the limits were set on the container) and long-running stability.
+
+With the prefill lane (experimental in 0.3.0): the lane runs with the PLE process, in memory or on disk, through the same `VLLM_PLE_CPU_OFFLOAD=1` setup. Before it queues each chunk, it waits on the CPU for the PLE process's results. Tested on Qwen4-35B-A3B NVFP4 at TP2 with MTP, one run per arm, table in the PLE process's memory and on disk (the disk arms read the checkpoint over a network file system, not a local SSD):
+
+- Greedy outputs of nine fixed prompts matched the pinned-memory path text for text.
+- Long-prompt retrieval passed 8/8.
+- 15 lane jobs per arm: none hung or failed.
+
+While the lane prefilled a long prompt, decoding requests averaged about 133 tokens/s each (85 on disk), against about 24 (21 on disk) with the lane off. Known limit: the PLE process serves one request at a time. A lane chunk's lookup (up to 8192 tokens) runs to its end before the next decoding step's lookup, so a decoding step can stall for about half a second. The longest gap was 0.55 s, against 0.28 s with the lane off (0.40 against 0.61 s on disk). Not tested: the PLE cascade, a local SSD, other models and TP sizes, and long-running stability.
 
 ### Long context
 

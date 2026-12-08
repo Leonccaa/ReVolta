@@ -443,16 +443,25 @@ def try_dflash2_sparse_target_rejection(
         return None
     if not isinstance(speculator, DFlash2Speculator):
         return None
+
+    def dense(reason: str, result: Any = None) -> Any:
+        logger.debug(
+            "SM70 DFlash2 sparse target route=dense reason=%s requests=%d",
+            reason,
+            input_batch.num_reqs,
+        )
+        return result
+
     if grammar_output is not None or input_batch.has_structured_output_reqs:
-        return None
+        return dense("grammar")
     if sample_hidden_states.device.type != "cuda":
-        return None
+        return dense("not_cuda")
     if torch.cuda.get_device_capability(sample_hidden_states.device) != (7, 0):
-        return None
+        return dense("not_sm70")
     if not hasattr(model, "get_topk_tokens_and_logits"):
-        return None
+        return dense("unsupported_target")
     if not _supports_sparse_sampling_contract(rejection_sampler, input_batch):
-        return None
+        return dense("sampling_transform_or_nonstandard_rejection")
 
     reasoning_eos = rejection_sampler.sampler.reasoning_eos
     guarded = (
@@ -463,17 +472,17 @@ def try_dflash2_sparse_target_rejection(
     # A selector that has already truncated the vocabulary cannot replace
     # masked EOS candidates reliably. Use the existing dense reference route.
     if len(guarded) == input_batch.num_reqs:
-        return None
+        return dense("reasoning_eos_all")
 
     sparse_draft_logits = speculator.get_sparse_draft_logits()
     if sparse_draft_logits is None:
-        return None
+        return dense("no_sparse_draft")
     draft_topk_ids, draft_topk_logits = sparse_draft_logits
     idx = input_batch.idx_mapping_np
     states = rejection_sampler.sampler.sampling_states
     window = rejection_sampler.compact_window
     if window < _TARGET_TOP_K:
-        return None
+        return dense("compact_window_too_small")
     wide_probe = idx.size > 1 and getattr(states, "vocab_size", 0) >= 32768
     probe_k = window if wide_probe else _TARGET_TOP_K + 1
     fallback = None
@@ -527,9 +536,9 @@ def try_dflash2_sparse_target_rejection(
             "DFlash2 target cutoff requires full-vocabulary reference sampling."
         )
         if fallback is None:
-            return None
+            return dense("reference_unavailable")
         if reference_reqs.size == idx.size:
-            return DFlash2LogitsFallback(fallback())
+            return dense("reference_all", DFlash2LogitsFallback(fallback()))
         # On SM70 the shared target probe selects the same requests on all
         # ranks. Guarded rows come from rank-local state, so only they force
         # a whole-batch gather; with none, keep the packed row gather.
@@ -539,7 +548,7 @@ def try_dflash2_sparse_target_rejection(
         else:
             reference_logits = fallback()
         if reference_logits is None:
-            return DFlash2LogitsFallback(reference_logits)
+            return dense("reference_gather_failed", DFlash2LogitsFallback(None))
     if not wide_probe:
         target_topk_ids = target_topk_ids[:, :_TARGET_TOP_K]
         target_topk_logits = target_topk_logits[:, :_TARGET_TOP_K]
@@ -594,6 +603,14 @@ def try_dflash2_sparse_target_rejection(
             num_sampled=num_sampled,
         )
     logger.info_once("Using SM70 DFlash2 compact target top-k rejection sampling.")
+    # Requests in reference_requests were resampled from full-vocabulary logits.
+    logger.debug(
+        "SM70 DFlash2 sparse target route=compact requests=%d "
+        "reference_requests=%d guarded=%d",
+        input_batch.num_reqs,
+        reference_reqs.size,
+        len(guarded),
+    )
     return SamplerOutput(
         sampled_token_ids=sampled,
         logprobs_tensors=None,

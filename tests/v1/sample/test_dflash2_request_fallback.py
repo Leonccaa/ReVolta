@@ -30,7 +30,10 @@ def test_reference_mask_keeps_safe_rows():
     "fallback_kind",
     ["partial", "all", "callable", "mask_idle", "mask_guarded"],
 )
-def test_cached_fallback_gathers_only_reference_rows(monkeypatch, fallback_kind):
+def test_cached_fallback_gathers_only_reference_rows(
+    caplog, monkeypatch, fallback_kind
+):
+    caplog.set_level("DEBUG", logger=sparse_rejection.__name__)
     # Three ragged requests, with permuted slot and input-buffer mappings.
     slots = torch.tensor([7, 2, 5])
     cu = torch.tensor([0, 1, 4, 6])
@@ -134,7 +137,13 @@ def test_cached_fallback_gathers_only_reference_rows(monkeypatch, fallback_kind)
             out.logits, torch.cat((local_logits, local_logits + 144), dim=1)
         )
         dense_sample.assert_not_called()
+        assert "route=dense reason=reference_all requests=3" in caplog.text
         return
+    guarded = int(fallback_kind == "mask_guarded")
+    assert (
+        "route=compact requests=3 reference_requests=1 "
+        f"guarded={guarded}" in caplog.text
+    )
     rows = slice(1, 4)
     # A mounted reasoning EOS mask with no guarded request gathers the very
     # same rows as a disabled one. Only guarded rows, which come from rank

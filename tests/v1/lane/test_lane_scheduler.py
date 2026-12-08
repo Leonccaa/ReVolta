@@ -526,7 +526,7 @@ def test_lane_runs_one_job_with_images_at_a_time():
     assert job.new_req.req_id == image.request_id
 
 
-def test_image_that_recurs_in_the_prompt_takes_the_main_path():
+def test_image_that_recurs_in_the_prompt_takes_the_lane():
     from vllm.multimodal.inputs import PlaceholderRange
 
     scheduler = _scheduler(lane_kwargs={"multimodal": True})
@@ -545,9 +545,75 @@ def test_image_that_recurs_in_the_prompt_takes_the_main_path():
     )
     scheduler.add_request(request)
 
+    (job,) = _step(scheduler).lane_jobs
+    assert job.new_req.req_id == "twice"
+
+
+def test_lane_runs_multimodal_max_jobs_jobs_with_images():
+    scheduler = _scheduler(
+        lane_kwargs={"multimodal": True, "max_jobs": 4, "multimodal_max_jobs": 2}
+    )
+    for req_id in ("a", "b", "c"):
+        scheduler.add_request(_image(req_id))
+
+    jobs = _step(scheduler).lane_jobs
+    assert [job.new_req.req_id for job in jobs] == ["a", "b"]
+
+
+def _handing_over(scheduler):
+    """A lane that encodes for the main path, and a request whose image
+    crosses the lane's end."""
+    scheduler.lane.encoder_cache_manager = scheduler.encoder_cache_manager
+    request = _image("tail", offset=LONG - 20)
+    scheduler.add_request(request)
+    (job,) = _step(scheduler).lane_jobs
+    assert job.handover == (0,)
+    return request, job
+
+
+def test_lane_hands_the_tail_image_over_to_the_main_path():
+    """The main path takes the job's output of an input it computes past the
+    lane's end, and does not encode it."""
+    scheduler = _scheduler(lane_kwargs={"multimodal": True})
+    request, job = _handing_over(scheduler)
+    manager = scheduler.encoder_cache_manager
+    assert "tail-image" not in manager.cached
+
+    _step(scheduler, LaneReport(finished={job.job_id}))
     out = _step(scheduler)
-    assert not out.lane_jobs
-    assert request.status == RequestStatus.RUNNING
+
+    assert request.request_id in out.num_scheduled_tokens
+    assert request.request_id not in out.scheduled_encoder_inputs
+    # Computed in that step: freeable, as an output the main path encoded.
+    assert manager.cached["tail-image"] == set()
+    assert "tail-image" in manager.freeable
+
+
+def test_lane_does_not_hand_over_what_the_main_path_has():
+    scheduler = _scheduler(lane_kwargs={"multimodal": True})
+    scheduler.lane.encoder_cache_manager = scheduler.encoder_cache_manager
+    scheduler.encoder_cache_manager.cached["tail-image"] = set()
+    scheduler.add_request(_image("tail", offset=LONG - 20))
+
+    (job,) = _step(scheduler).lane_jobs
+    assert job.handover == ()
+
+
+@pytest.mark.parametrize("report_first", [False, True])
+def test_aborted_job_leaves_its_handover_freeable(report_first):
+    """Every rank's main runner holds the outputs: the main path registers
+    them for eviction, as for any freed request."""
+    scheduler = _scheduler(lane_kwargs={"multimodal": True})
+    request, job = _handing_over(scheduler)
+    manager = scheduler.encoder_cache_manager
+    if report_first:
+        scheduler.lane.update(LaneReport(finished={job.job_id}))
+    scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+    if not report_first:
+        _step(scheduler, LaneReport(finished={job.job_id}))
+
+    assert manager.cached["tail-image"] == set()
+    assert "tail-image" in manager.freeable
 
 
 def test_image_takes_the_main_path_once_the_lane_is_off():

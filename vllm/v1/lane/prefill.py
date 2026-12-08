@@ -1441,7 +1441,9 @@ class PrefillLane:
     def _run_job(self, job: LaneJob) -> Generator[None, None, None]:
         """Prefill the job forward by forward, each on the tier the main
         path's load gives at its start, then forget the request. Yields after
-        each forward but the last: the runtime takes turns between jobs."""
+        each forward but the last: the runtime takes turns between jobs. A
+        job that ends where it starts only encodes for the main path, on the
+        lane thread's stream."""
         runner = self.runner
         new_req = job.new_req
         store = runner.host_history
@@ -1451,13 +1453,19 @@ class PrefillLane:
 
             rank = get_world_group().rank_in_group
             hashes = self._replica_hashes[job.job_id]
-        chunks = plan_chunks(
-            new_req.num_computed_tokens,
-            job.end,
-            limit=self.chunk_limit,
-            state_block_size=runner.state_block_size,
+        chunks = (
+            plan_chunks(
+                new_req.num_computed_tokens,
+                job.end,
+                limit=self.chunk_limit,
+                state_block_size=runner.state_block_size,
+            )
+            if job.end > new_req.num_computed_tokens
+            else []
         )
         assert chunks is not None, "the scheduler admits only plannable jobs"
+        stream = self.scope.stream
+        assert stream is not None
         used = [[0, 0.0] for _ in self.tiers]
         i = 0
         # Where the job stands, for the error log of a failure.
@@ -1536,6 +1544,12 @@ class PrefillLane:
             if job.handover:
                 where = "encoding for the main path"
                 with torch.cuda.stream(stream):
+                    if not chunks:
+                        # No forward added the request.
+                        assert runner.encoder_cache is not None
+                        runner.encoder_cache.add_request(
+                            new_req.req_id, new_req.mm_features
+                        )
                     runner.hand_over_encoder_outputs(job)
                 stream.synchronize()
         except BaseException as error:
@@ -1566,7 +1580,13 @@ class PrefillLane:
         finally:
             runner.end_job(job.job_id)
             runner.free_encoder_outputs(job.job_id)
-            runner._remove_request(new_req.req_id)
+            if chunks:
+                runner._remove_request(new_req.req_id)
+            else:
+                # A job that only encodes added its request to the encoder
+                # cache alone.
+                assert runner.encoder_cache is not None
+                runner.encoder_cache.remove_request(new_req.req_id)
         logger.info(
             "Prefill lane job %d: %s%s.",
             job.job_id,

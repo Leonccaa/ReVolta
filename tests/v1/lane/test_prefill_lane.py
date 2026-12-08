@@ -2395,6 +2395,47 @@ def test_lane_hands_over_the_outputs_the_main_path_computes():
     assert runner.take_handover({5}) == {}
 
 
+def test_lane_job_that_only_encodes_hands_over_without_a_forward(monkeypatch):
+    """A job ending where it starts runs no chunk: it adds the request to the
+    lane's encoder cache, encodes the handover inputs a budget at a time on
+    the lane thread's stream, keeps them for the main thread and forgets the
+    request."""
+    encoded: list[list[int]] = []
+    runner = _mm_runner(encoded, budget=150)
+    runner.state_block_size = None
+    runner.host_history = None
+    runner.end_job = lambda job_id: None
+    runner.run_chunk = lambda *args: pytest.fail("no forward")
+    runner._remove_request = lambda req_id: pytest.fail("no request added")
+    lane = object.__new__(PrefillLane)
+    lane.runner = runner
+    lane.chunk_limit = lane.full_chunk_limit = 2048
+    lane._comm_timer = None
+    lane.tiers = []
+    stream = _FakeStream()
+    lane.scope = ls.RunnerScope(name="test_lane", stream=stream)
+    streams: list[Any] = []
+
+    @contextlib.contextmanager
+    def on(s):
+        streams.append(s)
+        yield
+
+    monkeypatch.setattr(torch.cuda, "stream", on)
+    req = _mm_req([("a", 100, 100), ("b", 300, 100), ("c", 500, 100)])
+    req.num_computed_tokens = 150
+    job = _mm_job(4, req, 150, handover=(0, 1, 2))
+
+    assert sum(1 for _ in lane._run_job(job)) == 0
+
+    assert streams == [stream]
+    assert encoded == [[0], [1], [2]]
+    assert runner.take_handover({4}) == {"a": 0, "b": 1, "c": 2}
+    assert not runner.encoder_cache.encoder_outputs
+    assert not runner.encoder_cache.mm_features
+    assert not runner._job_encoder_ends
+
+
 def test_lane_holds_only_what_the_job_reaches():
     runner = _mm_runner([])
     req = _mm_req([("p", 0, 100), ("q", 200, 100), ("r", 600, 100)])

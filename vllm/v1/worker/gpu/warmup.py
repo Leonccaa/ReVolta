@@ -302,8 +302,6 @@ def warmup_kernels(
     """
     if model_runner.is_encoder_only:
         return
-    # Warmup requests do not reason, so the dense reasoning EOS mask would
-    # otherwise compile on the first reasoning request.
     eos_state = getattr(getattr(model_runner, "sampler", None), "reasoning_eos", None)
     if eos_state is not None:
         eos_state.warmup(model_runner.vocab_size)
@@ -345,9 +343,13 @@ def warmup_kernels(
     # Serving runs speculative decodes and a new request's prefill in one
     # batch, which takes its own GDN verifier variants. Two requests: the
     # second prefills in two chunks, so its second chunk shares the decode
-    # step with the first. Both chunks are longer than a decode query.
+    # step with the first. Both chunks are longer than a decode query. The
+    # first request needs its prompt, 1 + K verifier inputs and one output.
     mixed_profile_idx = -1
-    if num_spec_steps > 0:
+    if (
+        num_spec_steps > 0
+        and 2 * default_prompt_len + num_spec_steps + 2 <= model_runner.max_model_len
+    ):
         mixed_profile_idx = len(profiles)
         profiles.append((2 * default_prompt_len, 2))
     # Draft-carrying decode steps only JIT-compile the SM70 greedy MTP
@@ -427,12 +429,9 @@ def warmup_kernels(
         )
         # Warmup requests do not reason, so the route's reasoning EOS window
         # mask would otherwise compile on the first reasoning batch.
-        reasoning_eos = getattr(
-            getattr(model_runner, "sampler", None), "reasoning_eos", None
-        )
         rejection = getattr(model_runner, "rejection_sampler", None)
-        if reasoning_eos is not None and rejection is not None:
-            reasoning_eos.warmup_window(rejection.compact_window)
+        if eos_state is not None and rejection is not None:
+            eos_state.warmup_window(rejection.compact_window)
 
     # Disable KV connector for all warmup runs. Kernel-advertised profiles run
     # with one request so adding an operator does not silently multiply startup
@@ -466,10 +465,15 @@ def warmup_kernels(
                 group_spaces, decode_block_counts, skipped_blocks
             ):
                 space_blocks_per_req[space] += count - skipped
+            budget = model_runner.scheduler_config.max_num_batched_tokens
+            if profile_idx == mixed_profile_idx:
+                # Both requests or none; the largest step is a prompt and a half.
+                token_reqs = 2 if prompt_len + prompt_len // 2 <= budget else 0
+            else:
+                token_reqs = budget // max(prompt_len, 1 + num_spec_steps)
             num_reqs = min(
                 model_runner.scheduler_config.max_num_seqs,
-                model_runner.scheduler_config.max_num_batched_tokens
-                // max(prompt_len, 1 + num_spec_steps),
+                token_reqs,
                 # Reserve block 0 (null block) and ensure enough blocks.
                 *(
                     max(1, (blocks - 1) // per_req)
@@ -486,7 +490,7 @@ def warmup_kernels(
                     for blocks, per_req in zip(space_blocks, space_blocks_per_req)
                 ):
                     continue
-            if num_reqs <= 0:
+            if num_reqs <= 0 or (profile_idx == mixed_profile_idx and num_reqs < 2):
                 continue
 
             req_ids = [f"_warmup_{profile_idx}_{i}_" for i in range(num_reqs)]
@@ -540,7 +544,7 @@ def warmup_kernels(
             prefill_output = SchedulerOutput.make_empty()
             prefill_output.num_spec_tokens_to_schedule = num_spec_steps
             prefill_output.scheduled_new_reqs = new_reqs
-            prefill_output.num_scheduled_tokens = dict(prefilled)
+            prefill_output.num_scheduled_tokens = prefilled
             prefill_output.total_num_scheduled_tokens = sum(prefilled.values())
             prefill_output.num_common_prefix_blocks = [0] * num_kv_cache_groups
             prefill_claim = (

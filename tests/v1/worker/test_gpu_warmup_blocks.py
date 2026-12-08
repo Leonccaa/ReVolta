@@ -1033,8 +1033,32 @@ def test_warmup_runs_a_decode_next_to_a_prefill_chunk(
     assert cached.req_ids == [first, second]
     assert cached.num_computed_tokens == [prompt, prompt // 2]
     assert cached.num_output_tokens == [1, 0]
-    # The second chunk is longer than a decode query, so the step is mixed.
     assert mixed.num_scheduled_tokens == {first: 1 + steps, second: prompt // 2}
-    assert prompt // 2 > 1 + steps
     assert mixed.scheduled_spec_decode_tokens == {first: [0] * steps}
     assert cleanup.finished_req_ids == {first, second}
+
+
+@pytest.mark.parametrize(
+    ("max_model_len", "budget", "mixed"),
+    [
+        # Prompt 12, then 1 + 4 verifier inputs and one output: 18 tokens.
+        (18, 24, True),
+        (17, 24, False),
+        # The largest step is the first prompt and half of the second: 18.
+        (64, 18, True),
+        (64, 17, False),
+    ],
+)
+def test_mixed_warmup_fits_the_model_length_and_the_batch_budget(
+    monkeypatch: pytest.MonkeyPatch, max_model_len: int, budget: int, mixed: bool
+) -> None:
+    runner = _mtp_runner(False)
+    runner.max_model_len = max_model_len
+    runner.scheduler_config.max_num_batched_tokens = budget
+    executions: list[Any] = []
+    monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
+
+    warmup_kernels(runner, executions.append, lambda _: None)
+
+    chunked = [o for o in executions if 0 in o.scheduled_cached_reqs.num_output_tokens]
+    assert bool(chunked) is mixed

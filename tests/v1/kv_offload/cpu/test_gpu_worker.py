@@ -90,9 +90,13 @@ def test_load_waits_for_destination_zeroing(default_vllm_config, strided):
 @pytest.mark.parametrize("seed", SEEDS)
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("use_shared_memory", [False, True])
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="transfer handlers use CUDA streams"
+)
 @torch.inference_mode()
 def test_transfer(
     default_vllm_config,
+    request,
     gpu_to_cpu: bool,
     num_mappings: int,
     gpu_page_size_bytes: int,
@@ -148,6 +152,8 @@ def test_transfer(
             num_workers=1,
             cpu_page_size=cpu_page_size,
         )
+        # Removes the pool file in /dev/shm even when the test fails midway.
+        request.addfinalizer(mmap_region.cleanup)
 
     handlers = CpuGpuOffloadingHandlers(
         kv_caches=kv_caches,
@@ -268,6 +274,9 @@ def test_transfer(
 @pytest.mark.parametrize("num_cpu_blocks", NUM_CPU_BLOCKS)
 @pytest.mark.parametrize("seed", SEEDS)
 @pytest.mark.parametrize("device", DEVICES)
+@pytest.mark.skipif(
+    not current_platform.is_cuda_alike(), reason="transfer handlers use CUDA streams"
+)
 @torch.inference_mode()
 def test_transfer_multi_group(
     default_vllm_config,

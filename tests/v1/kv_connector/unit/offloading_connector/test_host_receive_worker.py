@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Real logical payload copies with CPU substitutes for CUDA streams/fences."""
 
+import os
 from contextlib import ExitStack, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -36,11 +37,17 @@ from vllm.v1.kv_offload.host.receive import (
 from vllm.v1.kv_offload.host.region import HostRegionLayout
 from vllm.v1.kv_offload.host.worker import HostReceiveHandler
 
-pytestmark = pytest.mark.cpu_test
+pytestmark = [
+    pytest.mark.cpu_test,
+    pytest.mark.skipif(
+        os.environ.get("TRITON_INTERPRET") != "1",
+        reason="CPU host history fixtures run on the Triton interpreter",
+    ),
+]
 
 
 @pytest.fixture
-def receive(monkeypatch):
+def receive(monkeypatch, request):
     state = SimpleNamespace(retired=False, fail_drain=False, fail_end=False)
 
     def synchronize():
@@ -93,7 +100,13 @@ def receive(monkeypatch):
     layout = HostRegionLayout(uuid4().hex, 10, 1, shape.page_bytes, (96,))
     owner = layout.open(None)
     region_path = owner.mmap_path
+    # The pool file exists from here on; remove it even when setup or the
+    # test fails before the teardown below runs.
+    request.addfinalizer(owner.cleanup)
     store = HostHistoryStore(shape, ["main"], device="cpu", region_layout=layout)
+    # The store holds its own mapping of the file; finalizers run in reverse,
+    # so it closes before the owner unlinks.
+    request.addfinalizer(store.close)
     raw = torch.full((8 * 128 + 32,), 165, dtype=torch.uint8)
     index = raw[16:-16].view(torch.float16).as_strided((16, 3, 8), (32, 8, 1))
     ordinary = MockOffloadingHandler()

@@ -53,6 +53,9 @@ def lane_unsupported_reason(vllm_config) -> str | None:
         and getattr(vllm_config.quant_config, "group_size", None) == 128
     ):
         return "SM70 AWQ g128 exact-dense prefill is not supported by the lane"
+    if vllm_config.scheduler_config.max_num_seqs < 2:
+        # A lane job takes a request slot, so the only one would go to it.
+        return "max_num_seqs is under 2 (a lane job takes a request slot)"
     if prefill_lane_chunk_limits(vllm_config)[0] < MIN_LANE_CHUNK_TOKENS:
         return (
             f"lane chunks would be under {MIN_LANE_CHUNK_TOKENS} tokens "

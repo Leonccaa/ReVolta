@@ -10,6 +10,7 @@ from vllm.v1.lane.jobs import MIN_LANE_CHUNK_TOKENS
 
 # Used where neither the user nor the model profile sets a value.
 _BUILTIN_DEFAULTS = {
+    "enabled": False,
     "min_prompt_tokens": 4096,
     "sm_tiers": [48],
     "chunk_tokens": 2048,
@@ -43,8 +44,13 @@ class PrefillLaneConfig:
     full-GPU steps.
     """
 
-    enabled: bool = False
-    """Hand long prompts to the prefill lane."""
+    enabled: bool | None = None
+    """Hand long prompts to the prefill lane. None takes the model profile's
+    value (on for Qwen4-35B-A3B and Qwen3.8 Flash-Next), else off. Where the
+    lane cannot run (see the start-up log line ``Prefill lane disabled:``),
+    or where the KV cache would not hold one ``max_model_len`` request with
+    it, it turns itself off at start-up and the server runs without it.
+    ``{"enabled": false}`` turns it off."""
 
     min_prompt_tokens: int | None = Field(default=None, ge=MIN_LANE_CHUNK_TOKENS)
     """Smallest number of prompt tokens left to compute, after the prefix
@@ -177,9 +183,12 @@ class PrefillLaneConfig:
     peer_copy_staging_mib: int = Field(default=64, ge=1)
     """With ``comm_backend="peer_copy"``: the size of one staging slot. Each
     GPU holds two slots for each lane communicator (TP, and DCP when DCP > 1),
-    allocated when the lane starts and kept until the worker exits, also when
-    the lane is given up during startup. A larger payload is sent in several
-    rounds."""
+    allocated when the lane starts and kept until the worker exits. When the
+    lane is turned off before the KV cache is allocated (the KV cache would
+    not hold a max_model_len request with it, or a fixed KV cache size leaves
+    it too little), they are freed with the lane; when it turns itself off
+    after the KV cache exists, they are kept. A larger payload is sent in
+    several rounds."""
 
     post_kv_reserve_mib: int | None = Field(default=None, ge=0)
     """GPU memory set aside before the KV cache is sized, for what the lane

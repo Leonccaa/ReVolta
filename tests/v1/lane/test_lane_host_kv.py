@@ -263,6 +263,9 @@ def test_tight_pool_takes_the_normal_path_at_once():
         + (need + 1) * on.history_bytes_per_block
     )
     (kv,) = get_kv_cache_configs(config, [mtp_specs(replay=False)], [budget])
+    # The pool is sized for one request; a second request slot keeps the lane
+    # on (it turns itself off under two), and the request still has the pool.
+    config.scheduler_config.max_num_seqs = 2
     s = Scheduler(
         vllm_config=config,
         kv_cache_config=generate_scheduler_kv_cache_config([kv]),

@@ -1099,7 +1099,7 @@ def _fake_main(model, enabled=True):
         model_config=SimpleNamespace(enable_return_routed_experts=False),
         kv_transfer_config=None,
         speculative_config=None,
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=8192),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8192, max_num_seqs=16),
         parallel_config=SimpleNamespace(cpu_distributed_timeout_seconds=None),
     )
     main = SimpleNamespace(model=model, speculator=None, _ple_offload_connector=None)
@@ -1529,7 +1529,12 @@ def test_peer_copy_lane_off_without_peer_access(monkeypatch):
     _stub_peer_copy_queries(monkeypatch, reachable=False)
     vllm_config.prefill_lane_config.comm_backend = "peer_copy"
     assert PrefillLane.create(main, vllm_config) is None
-    assert "needs GPU peer access" in warnings[-1]
+    assert warnings[-1] == (
+        "Prefill lane disabled: the GPUs have no peer-to-peer access between them "
+        "(the tensor-parallel GPUs cannot all map each other's memory through "
+        "CUDA IPC, which the lane's collectives need); the server runs without "
+        "the lane"
+    )
     assert released == []
 
 
@@ -1756,7 +1761,7 @@ def test_small_chunk_limit_turns_the_lane_off():
         model_config=SimpleNamespace(enable_return_routed_experts=False),
         kv_transfer_config=None,
         speculative_config=None,
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=256),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=256, max_num_seqs=16),
         prefill_lane_config=SimpleNamespace(
             enabled=True, chunk_tokens=2048, chunk_tokens_full=None, comm_backend="nccl"
         ),

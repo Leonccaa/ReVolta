@@ -135,6 +135,7 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         # and seven blocks gave 2329, 3966 and 4684 lane tokens/s over NVLink
         # with decode TPOT unchanged; lane memory is sized by the full tier.
         return {
+            "enabled": True,
             "main_coresident_sms": 1,
             "chunk_tokens": 8192,
             # Long prompts take turns in the lane instead of prefilling on the

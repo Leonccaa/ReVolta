@@ -687,8 +687,10 @@ class PrefillLane:
             )
             if reason is None and not reachable:
                 reason = (
-                    f"comm_backend=peer_copy needs GPU peer access (CUDA IPC) "
-                    f"between the TP GPUs, which GPU {main.device.index} lacks"
+                    "the GPUs have no peer-to-peer access between them (the "
+                    "tensor-parallel GPUs cannot all map each other's memory "
+                    "through CUDA IPC, which the lane's collectives need); the "
+                    "server runs without the lane"
                 )
         tiers: list[SmPartition] = []
         if reason is None:
@@ -803,6 +805,33 @@ class PrefillLane:
     def release_reserve(self) -> None:
         """Give the memory held for after the KV cache back to the allocator."""
         self._post_kv_placeholder = None
+
+    def fits_after_fixed_kv(self, kv_cache_bytes: int) -> bool:
+        """With a fixed KV cache size, called before it is allocated: whether
+        what will be free after it is enough for the lane (the check
+        finish_setup makes once it exists). Collective: every rank returns
+        the same answer, and when it is False logs why."""
+        device = self.main.device
+        free = torch.accelerator.get_memory_info(device)[0]
+        free += torch.accelerator.memory_reserved(
+            device
+        ) - torch.accelerator.memory_allocated(device)
+        free -= kv_cache_bytes + self.main_headroom
+        # The threshold finish_setup applies once the KV cache exists.
+        peak_mib = -(-self.activation_peak >> 20)
+        required = (
+            peak_mib + max(0, self.post_kv_reserve - (self.prebuilt_bytes >> 20))
+        ) << 20
+        if _any_rank(free < required):
+            logger.warning(
+                "Prefill lane disabled: with the fixed KV cache size, less than "
+                "%s GiB (its activation peak plus what it sets aside for after "
+                "the KV cache) would be free on at least one rank (%s GiB here).",
+                format_gib(required),
+                format_gib(max(0, free)),
+            )
+            return False
+        return True
 
     def finish_setup(self) -> bool:
         """After the KV cache exists: bind to it, warm up, freeze.

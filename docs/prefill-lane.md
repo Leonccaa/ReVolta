@@ -1,0 +1,58 @@
+# Prefill lane
+
+The prefill lane prefills long prompts beside the running decodes. Each worker runs a second model runner on a side thread, on a partition of the GPU's SMs, while the main path keeps decoding the other requests on the rest. Without it, a 64K prefill holds the main path's steps and every running decode waits behind it; with it, the decodes keep their speed. On four PCIe V100s with Qwen4-35B-A3B FP8 (two 48–64K prefills and four decodes running), the decodes' time per output token went from about 135 ms to 7–9 ms.
+
+## On by default
+
+From 0.3.0 the lane is on by default for Qwen4-35B-A3B and Qwen3.8 Flash-Next: no argument is needed. Turn it off with:
+
+```bash
+vllm serve <model> ... --prefill-lane-config '{"enabled": false}'
+```
+
+At start-up the log says `Prefill lane ready: ...` when it runs, and one `Prefill lane job N: ...` line follows per long prompt. When it cannot run with the configuration, the log says `Prefill lane disabled: <reason>` and the server runs as without it. It never keeps a configuration that starts without it from starting: when the KV cache would not hold one `--max-model-len` request with the lane, the lane turns itself off before the KV cache is allocated and gives its memory back to it.
+
+The lane turns itself off at start-up, with the reason in the log, when:
+
+- the TP GPUs have no CUDA peer access between them (the lane's collectives copy through peer memory). The log says `Prefill lane disabled: the GPUs have no peer-to-peer access between them (the tensor-parallel GPUs cannot all map each other's memory ...)`. Not run on a machine without peer access: the test machines have it; unit tests cover that every rank turns the lane off;
+- `--max-num-seqs` is under 2 (a lane job takes a request slot);
+- its chunks would be under 257 tokens (`--max-num-batched-tokens` or `chunk_tokens` too small);
+- the KV cache would not hold one `--max-model-len` request with the lane;
+- after the KV cache is allocated, less than the lane's activation peak plus `post_kv_reserve_mib` is free, or the lane needs more than it set aside (the log gives the value to set);
+- a setting it does not cover is on: the PLE CPU offload worker (`VLLM_PLE_CPU_OFFLOAD=1` or the PLE disk cascade; support is planned), a KV connector other than the OffloadingConnector, the long-context KV mode with the main K/V on the GPU, the host KV static hot pool, the SM70 FP8 visible dense prefill MM, online QPN8, AWQ g128 exact-dense prefill, or a draft method other than MTP and DFlash.
+
+None of these is on in the default configurations; the published Flash-Next AWQ checkpoints are g32. Multimodal requests, prompt embeddings, pooling and requests with prompt logprobs always take the main path.
+
+## Options
+
+Every option has a default from the model profile; set them in the same JSON object.
+
+- `min_prompt_tokens` (4096): prompts with fewer tokens left to compute, after the prefix cache, stay on the main path.
+- `max_jobs` (16): how many long prompts the lane holds at once. They take turns one chunk at a time, so a medium prompt does not wait for a long one to finish. Capped at `--max-num-seqs`.
+- `chunk_tokens` (8192 on both models): the largest chunk the lane runs while the main path is busy; `chunk_tokens_full` (default `--max-num-batched-tokens`) the largest while the main path is idle. Chunks follow the model's state blocks.
+- `post_kv_reserve_mib` (64; 192 for Qwen4-35B on TP2): GPU memory set aside for what the lane allocates once the KV cache exists. The lane's activations, buffers and attention workspaces are counted before the KV cache; only block tables and attention metadata are left after it.
+
+## Memory
+
+The lane takes from the KV cache its start-up activation peak, its buffers and workspaces, and the reserve above; the start-up log line `Prefill lane takes X GiB from the KV cache` gives the amount per GPU. On four PCIe V100s, Qwen4-35B FP8 TP4 held 1,938,192 KV tokens with the lane on.
+
+## PCIe and NVLink
+
+On PCIe the lane's prefill is bound by the GPU: an idle 64K prompt takes about as long as without the lane (about 10.0 s against 9.8 s, Qwen4-35B FP8 TP4), and the gain is for everything that runs beside it.
+
+On NVLink the lane waits on the CPU launching its kernels, so an idle long prompt is slower with the lane than without it, and more so on a slower CPU. Capturing the lane's chunks as CUDA graphs, which removes part of that wait, is in review and not in this build. Measured with a development build of it, Qwen4-35B FP8 TP4 on four V100-SXM2 32 GB (`max_jobs` 1, so the mixed-load numbers do not show the turn-taking gain):
+
+| Lane | Idle 64K first token | KV tokens |
+|---|---|---|
+| off | 6.34 s | 2,113,884 |
+| on | 7.54 s | 1,773,655 |
+| on, CUDA graphs | 7.15 s | 1,614,695 |
+
+That machine had a 3.6 GHz Xeon E5-1650 v4; an earlier one with a 2.2 GHz Xeon E5-2698 v4 lost 1.71 s instead of 1.20 s on the same prompt. The graphs gave back about a third of the gap for 9% of the KV cache; when they are added they will be off by default, an option for NVLink machines with a slower CPU.
+
+Not measured on 16 GB cards; the 16 GB configurations were checked on 32 GB cards limited to the same memory.
+
+## Known limitations
+
+- A cancelled long prompt that is already in the lane is prefilled to the end before its memory is freed.
+- `"comm_backend": "nccl"` is for comparison only: if one rank fails in the middle of a job, the other ranks may wait for it.

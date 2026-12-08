@@ -799,9 +799,11 @@ class PrefillLane:
             device
         ) - torch.accelerator.memory_allocated(device)
         free -= kv_cache_bytes + self.main_headroom
-        required = self.activation_peak + max(
-            0, (self.post_kv_reserve << 20) - self.prebuilt_bytes
-        )
+        # The threshold finish_setup applies once the KV cache exists.
+        peak_mib = -(-self.activation_peak >> 20)
+        required = (
+            peak_mib + max(0, self.post_kv_reserve - (self.prebuilt_bytes >> 20))
+        ) << 20
         if _any_rank(free < required):
             logger.warning(
                 "Prefill lane disabled: with the fixed KV cache size, less than "

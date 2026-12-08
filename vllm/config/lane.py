@@ -179,9 +179,12 @@ class PrefillLaneConfig:
     peer_copy_staging_mib: int = Field(default=64, ge=1)
     """With ``comm_backend="peer_copy"``: the size of one staging slot. Each
     GPU holds two slots for each lane communicator (TP, and DCP when DCP > 1),
-    allocated when the lane starts and kept until the worker exits, also when
-    the lane is given up during startup. A larger payload is sent in several
-    rounds."""
+    allocated when the lane starts and kept until the worker exits. When the
+    lane is turned off before the KV cache is allocated (the KV cache would
+    not hold a max_model_len request with it, or a fixed KV cache size leaves
+    it too little), they are freed with the lane; when it turns itself off
+    after the KV cache exists, they are kept. A larger payload is sent in
+    several rounds."""
 
     post_kv_reserve_mib: int | None = Field(default=None, ge=0)
     """GPU memory set aside before the KV cache is sized, for what the lane

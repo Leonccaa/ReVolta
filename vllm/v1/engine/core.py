@@ -338,7 +338,7 @@ class EngineCore:
         max_model_len request), turn the lane off on every worker, give back
         what it held and plan once more without it: the lane never makes a
         configuration that starts without it fail to start. A fixed KV cache
-        size does not take the lane's memory, so it is not retried."""
+        size is planned again with the same size."""
         lane = vllm_config.prefill_lane_config
         if lane.enabled and not all(
             self.model_executor.collective_rpc("prefill_lane_running")
@@ -353,10 +353,15 @@ class EngineCore:
                 vllm_config, kv_cache_specs, available_gpu_memory
             )
         except ValueError as error:
-            if not lane.enabled or vllm_config.cache_config.kv_cache_memory_bytes:
+            if not lane.enabled:
                 raise
             freed = self.model_executor.collective_rpc("drop_prefill_lane")
             lane.enabled = False
+            if vllm_config.cache_config.kv_cache_memory_bytes:
+                # A fixed size does not take the lane's memory, but host KV
+                # plans the lane's view inside it: plan it again without the
+                # lane, with the same size.
+                freed = [0] * len(freed)
             # An auto-fit context length from the failed plan does not carry
             # over.
             vllm_config.model_config.max_model_len = max_model_len

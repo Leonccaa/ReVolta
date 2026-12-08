@@ -67,7 +67,8 @@ class _Executor:
         (True, None, [0, 0], False),
         # The lane is off by configuration: no RPC, the original error.
         (False, None, [300, 300], False),
-        # A fixed KV cache size does not take the lane's memory: no RPC.
+        # A fixed KV cache size: planned again without the lane (host KV
+        # plans the lane's view inside it), with the same size.
         (True, 1 << 30, [300, 300], False),
     ],
 )
@@ -108,11 +109,8 @@ def test_kv_cache_configs_drop_the_lane_when_short(
     else:
         with pytest.raises(ValueError, match="not enough"):
             run()
-        retried = enabled and not fixed
-        assert tries == [[200, 200]] * (2 if retried else 1)
-        calls = ["prefill_lane_running"] if enabled else []
-        if enabled and not fixed:
-            calls.append("drop_prefill_lane")
+        assert tries == [[200, 200]] * (2 if enabled else 1)
+        calls = ["prefill_lane_running", "drop_prefill_lane"] if enabled else []
         assert engine.model_executor.calls == calls
 
 

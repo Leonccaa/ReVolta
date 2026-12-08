@@ -440,6 +440,13 @@ def apply_revolta_skinny_moe_profile(
     return {"value": True, "source": "upstream_default"}
 
 
+def _profile_filled(kernel: Any, name: str, value: Any) -> bool:
+    if name not in kernel._profile_values:
+        return False
+    filled = kernel._profile_values[name]
+    return type(filled) is type(value) and filled == value
+
+
 def apply_kernel_defaults(
     kernel: Any, defaults: dict[str, Any]
 ) -> dict[str, dict[str, Any]]:
@@ -447,14 +454,13 @@ def apply_kernel_defaults(
     applied = set(kernel._profile_applied)
     for name, default in defaults.items():
         value = getattr(kernel, name)
-        # A set value also covers assignment after construction, unless an
-        # earlier resolution of this config put it there.
-        explicit = name in kernel._profile_fields or (
-            bool(value) and name not in applied
-        )
+        # None means not set. A value an earlier resolution of this config
+        # filled in, and nobody changed since, is not the user's either.
+        explicit = value is not None and not _profile_filled(kernel, name, value)
         if not explicit:
             setattr(kernel, name, default)
             applied.add(name)
+            kernel._profile_values[name] = default
         values[name] = {
             "value": value if explicit else default,
             "source": (
@@ -463,6 +469,38 @@ def apply_kernel_defaults(
         }
     kernel._profile_applied = tuple(sorted(applied))
     return values
+
+
+PROFILE_KERNEL_FIELDS = (
+    "sm70_hc_ll_async",
+    "sm70_sparse_target_sampling",
+    "sm70_qsa_device_history",
+    "sm70_qsa_input_batch",
+    "sm70_hc_down_fixed_order",
+    "sm70_hc_single_copy",
+)
+"""Tri-state kernel fields that profiles fill through apply_kernel_defaults."""
+
+
+def resolve_unset_kernel_fields(kernel: Any) -> None:
+    """Turn the profile kernel fields that no profile set to False.
+
+    A field whose value differs from what an earlier resolution filled in now
+    holds the user's value: drop that record, so a later assignment that
+    happens to equal the old filled value is still the user's."""
+    applied = set(kernel._profile_applied)
+    for name in PROFILE_KERNEL_FIELDS:
+        value = getattr(kernel, name)
+        if value is None:
+            setattr(kernel, name, False)
+            applied.add(name)
+            kernel._profile_values[name] = False
+        elif name in kernel._profile_values and not _profile_filled(
+            kernel, name, value
+        ):
+            del kernel._profile_values[name]
+            applied.discard(name)
+    kernel._profile_applied = tuple(sorted(applied))
 
 
 def apply_revolta_nvlink_kernel_profile(

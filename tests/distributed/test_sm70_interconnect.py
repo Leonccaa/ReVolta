@@ -213,9 +213,22 @@ def test_pex_auto_validates_all_edges_despite_skip_flag(topology):
     assert decision.mode == "pex_p2p" and decision.fully_connected
     assert decision.max_bytes == 327680 and decision.graph_only
     assert topology.driver.call_args_list == [((0, 1),), ((0, 2),), ((0, 3),)]
-    topology.fresh.assert_called_once_with([0, 1, 2, 3])
+    topology.fresh.assert_called_once_with([0, 1, 2, 3], timeout_s=60.0)
     assert decision.nvml == "NVLink=False; PIX/PXB=True"
     assert "fresh IPC all directed peers=passed" in decision.p2p
+
+
+@pytest.mark.parametrize(("cpu_timeout_s", "probe_s"), [(30, 15.0), (600, 60.0)])
+def test_fresh_probe_gives_up_within_the_cpu_group_timeout(
+    topology, monkeypatch, cpu_timeout_s, probe_s
+):
+    # The other ranks wait for rank zero's result in the CPU group.
+    monkeypatch.setattr(
+        "vllm.distributed.utils.get_cpu_distributed_timeout_or_none",
+        lambda: timedelta(seconds=cpu_timeout_s),
+    )
+    assert resolve().mode == "pex_p2p"
+    topology.fresh.assert_called_once_with([0, 1, 2, 3], timeout_s=probe_s)
 
 
 @pytest.mark.parametrize("peer", [1, 2, 3])
@@ -408,7 +421,7 @@ def test_override_scope_outside_sm70_tp4(topology, monkeypatch, requested, size,
     if size == 2 and requested == "pex":
         assert decision.mode == "tp2_pex_p2p"
         assert decision.graph_only
-        topology.fresh.assert_called_once_with([0, 1])
+        topology.fresh.assert_called_once_with([0, 1], timeout_s=60.0)
     else:
         assert decision.mode == "no_p2p"
         topology.fresh.assert_not_called()
@@ -450,7 +463,7 @@ def test_rank_driver_disagreement_uses_nccl(topology, monkeypatch):
 def test_rank_devices_are_mapped_to_cuda_ordinals(topology):
     topology.nvml.matrix = [[20] * 8 for _ in range(8)]
     assert resolve(physical=[7, 3, 5, 1], visible=[1, 3, 5, 7]).mode == "pex_p2p"
-    topology.fresh.assert_called_once_with([3, 1, 2, 0])
+    topology.fresh.assert_called_once_with([3, 1, 2, 0], timeout_s=60.0)
     assert topology.driver.call_args_list == [((3, 1),), ((3, 2),), ((3, 0),)]
 
 

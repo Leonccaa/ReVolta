@@ -618,6 +618,103 @@ def test_qwen4_35b_spec_kernel_defaults_keep_explicit_values():
     assert apply(resolved) == values
 
 
+PROFILE_KERNEL_FIELDS = (
+    "sm70_hc_ll_async",
+    "sm70_sparse_target_sampling",
+    "sm70_qsa_device_history",
+    "sm70_qsa_input_batch",
+    "sm70_hc_down_fixed_order",
+    "sm70_hc_single_copy",
+)
+
+
+@pytest.mark.parametrize("name", PROFILE_KERNEL_FIELDS)
+@pytest.mark.parametrize("how", ["constructor", "assigned", "unset"])
+def test_profile_kernel_fields_keep_values_set_after_construction(name, how):
+    from vllm import revolta_profile
+    from vllm.config.kernel import KernelConfig
+
+    assert revolta_profile.PROFILE_KERNEL_FIELDS == PROFILE_KERNEL_FIELDS
+
+    kernel = KernelConfig(**({name: False} if how == "constructor" else {}))
+    if how == "assigned":
+        # Assigning a field after building EngineArgs is a supported way to
+        # configure the engine from Python (#521).
+        setattr(kernel, name, False)
+    values = revolta_profile.apply_kernel_defaults(kernel, {name: True})
+    explicit = how != "unset"
+    assert getattr(kernel, name) is (not explicit)
+    assert values[name] == {
+        "value": not explicit,
+        "source": "explicit" if explicit else "profile",
+    }
+    # A second resolution keeps both the value and its source.
+    assert revolta_profile.apply_kernel_defaults(kernel, {name: True}) == values
+
+
+def test_unset_profile_kernel_fields_resolve_to_false():
+    from vllm import revolta_profile
+    from vllm.config.kernel import KernelConfig
+
+    kernel = KernelConfig(sm70_hc_single_copy=True)
+    assert kernel.sm70_qsa_device_history is None
+    revolta_profile.resolve_unset_kernel_fields(kernel)
+    for name in revolta_profile.PROFILE_KERNEL_FIELDS:
+        assert getattr(kernel, name) is (name == "sm70_hc_single_copy")
+    # A field resolved to False is the profile's, so a later resolution may
+    # still fill it, while the explicit True stays.
+    values = revolta_profile.apply_kernel_defaults(
+        kernel, {"sm70_qsa_device_history": True, "sm70_hc_single_copy": False}
+    )
+    assert kernel.sm70_qsa_device_history is True
+    assert values["sm70_hc_single_copy"]["source"] == "explicit"
+
+
+@pytest.mark.parametrize("filled", [False, True])
+def test_profile_kernel_fields_keep_values_assigned_after_resolution(filled):
+    from vllm import revolta_profile
+    from vllm.config.kernel import KernelConfig
+
+    # A resolved config reused for another engine: the first resolution filled
+    # the field, then the user changed it before the second one.
+    kernel = KernelConfig()
+    name = "sm70_sparse_target_sampling"
+    if filled:
+        revolta_profile.apply_kernel_defaults(kernel, {name: "device_top64"})
+    else:
+        revolta_profile.resolve_unset_kernel_fields(kernel)
+    assigned = not filled
+    setattr(kernel, name, assigned)
+    values = revolta_profile.apply_kernel_defaults(kernel, {name: "device_top64"})
+    assert getattr(kernel, name) is assigned
+    assert values[name] == {"value": assigned, "source": "explicit"}
+
+
+@pytest.mark.parametrize("profile_in_second", [False, True])
+def test_profile_kernel_fields_keep_values_over_three_resolutions(
+    profile_in_second,
+):
+    from vllm import revolta_profile
+    from vllm.config.kernel import KernelConfig
+
+    # One config resolved three times: no profile sets the field (False is
+    # filled in), the user sets True, then the user sets False again. The
+    # last False is the user's even though it equals the first filled value.
+    kernel = KernelConfig()
+    name = "sm70_sparse_target_sampling"
+    revolta_profile.resolve_unset_kernel_fields(kernel)
+    kernel.sm70_sparse_target_sampling = True
+    if profile_in_second:
+        revolta_profile.apply_kernel_defaults(kernel, {name: "device_top64"})
+    revolta_profile.resolve_unset_kernel_fields(kernel)
+    assert kernel.sm70_sparse_target_sampling is True
+    kernel.sm70_sparse_target_sampling = False
+    values = revolta_profile.apply_kernel_defaults(kernel, {name: "device_top64"})
+    revolta_profile.resolve_unset_kernel_fields(kernel)
+    assert kernel.sm70_sparse_target_sampling is False
+    assert values[name] == {"value": False, "source": "explicit"}
+
+
 @pytest.mark.parametrize("tp", [1, 2, 3, 8])
 def test_other_tp_does_not_mutate_environment(profile, tp):
     assert not apply_profile(profile, model(), tp, is_sm70=True)
@@ -2904,7 +3001,5 @@ def test_lane_main_coresident_sms(profile_name, expected, chunk, mode):
     ctx = RevoltaProfileContext(
         is_sm70=True, admitted=True, interconnect_mode=mode, serving=True
     )
-    lane = {"main_coresident_sms": expected, "chunk_tokens": chunk}
-    if profile_name == "qwen4":
-        lane["max_jobs"] = 16
+    lane = {"main_coresident_sms": expected, "chunk_tokens": chunk, "max_jobs": 16}
     assert profile[profile_name].prefill_lane_defaults(ctx) == lane

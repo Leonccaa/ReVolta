@@ -255,6 +255,26 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
             defaults.update(qwen_qsa.DFLASH_DEFAULTS)
             if planar_kv:
                 defaults.update(qwen_qsa.NVFP4_DFLASH_PLANAR_KV_DEFAULTS)
+        elif (
+            quantization == "fp8"
+            and speculative_method == "mtp"
+            and planar_kv
+            and tensor_parallel_size == 4
+            and interconnect_mode != "no_p2p"
+        ):
+            # The NVFP4 MTP tiers: FP8 + MTP3 (with a schedule) and the INT8
+            # cache captured 0.48 GiB per rank on four PCIe V100s with the
+            # custom all-reduce (graphs up to 64 tokens), under the 705 MiB
+            # tier; without a value the reserve was the 8192-token profile
+            # peak, 0.93 GiB. With NCCL instead (no_p2p, e.g. the custom
+            # all-reduce off) the same graphs took 0.84 GiB, above every
+            # tier, so that path and TP2 (not measured) keep the profiled
+            # peak.
+            defaults.update(
+                qwen_qsa.mtp_planar_kv_defaults(
+                    num_speculative_tokens_per_batch_size, num_speculative_tokens
+                )
+            )
         if speculative_method in ("mtp", "dflash"):
             defaults.update(cls.QWEN4_35B_SPEC_DEFAULTS)
             if speculative_method == "mtp":

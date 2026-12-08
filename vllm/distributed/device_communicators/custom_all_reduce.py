@@ -296,7 +296,7 @@ def _sm70_hc_ll_requested() -> bool:
         config.use_v2_model_runner
         and (
             not config.scheduler_config.async_scheduling
-            or config.kernel_config.sm70_hc_ll_async
+            or config.kernel_config.sm70_hc_ll_async is True
         )
         and parallel.pipeline_parallel_size == 1
         and _is_sm70_qwen38_decode_compile_contract(

@@ -2098,7 +2098,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # reach the fixed-order kernel.
         prefill_eager = (
             not dummy_run
-            and self.vllm_config.kernel_config.sm70_hc_down_fixed_order
+            and self.vllm_config.kernel_config.sm70_hc_down_fixed_order is True
             and any(
                 self.req_states.num_computed_prefill_tokens[idx]
                 < self.req_states.prefill_len.np[idx]

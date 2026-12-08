@@ -1461,7 +1461,10 @@ def _two_ranks(aborted=None):
                 calls[rank] += 1
                 agreed.setdefault(k, []).append(value)
                 while len(agreed[k]) < 2:
-                    lock.wait(10)
+                    # An abort also ends a wait for a rank that has left.
+                    if aborted is not None and aborted.is_set():
+                        raise PeerCopyError("'tp_lane:0': peer-copy group was aborted")
+                    lock.wait(0.05)
                 lock.notify_all()
                 return max(agreed[k])
 
@@ -1565,6 +1568,34 @@ def test_shutdown_fails_the_running_and_queued_jobs_on_every_rank():
         report = rt.take_report()
         assert report.failed == {1, 2} and not report.finished
     assert not queued_ran
+
+
+def test_a_rank_that_stops_before_receiving_the_voted_job_exits():
+    # Rank 0 has received job 2 and the ranks agreed on it, but rank 1's worker
+    # shuts down before job 2 is submitted there: rank 1 must not wait for it.
+    aborted = threading.Event()
+    runtimes = _two_ranks(aborted)
+    go = threading.Event()
+
+    def two_forwards():
+        go.wait(10)
+        yield
+
+    for rt in runtimes:
+        rt.submit(1, two_forwards)
+    runtimes[0].submit(2, _whole(lambda: None))
+    go.set()
+    deadline = time.monotonic() + 10
+    while runtimes[1]._received != 1 or not runtimes[1]._queue.empty():
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    runtimes[1].shutdown(stop_jobs=aborted.set)
+    runtimes[0].shutdown(stop_jobs=aborted.set)
+    for rt in runtimes:
+        assert not rt._thread.is_alive()
+    assert runtimes[1].take_report().failed == {1}
+    report = runtimes[0].take_report()
+    assert report.failed | report.finished == {1, 2} and 1 in report.failed
 
 
 def test_lane_runner_switches_host_history_between_jobs():

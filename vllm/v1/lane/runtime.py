@@ -195,9 +195,18 @@ class LaneRuntime:
                 while jobs:
                     self._end(jobs.popleft(), e)
                 continue
-            # Every rank's queue holds the same jobs before its shutdown.
-            while self._received < newest:
+            # Wait for the newest job, unless this rank's worker shut down
+            # before it was submitted here: then the jobs taken fail, as the
+            # other ranks' do once the shutdown aborts the lane's collectives.
+            while not self._closed and self._received < newest:
                 self._take(self._queue.get(), jobs)
+            if self._received < newest:
+                stopped = PeerCopyError(
+                    f"lane {self.scope.name} stopped before receiving job {newest}"
+                )
+                while jobs:
+                    self._end(jobs.popleft(), stopped)
+                continue
             self._step(jobs)
 
     def _step(self, jobs: deque[_Job]) -> None:

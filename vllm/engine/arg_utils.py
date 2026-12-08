@@ -103,6 +103,9 @@ from vllm.config.utils import get_field, replace
 from vllm.config.vllm import (
     OptimizationLevel,
     PerformanceMode,
+    _sm70_max_cudagraph_capture_size,
+    _sm70_mtp_cudagraph_capture_sizes,
+    _sm70_speculative_cudagraph_capture_sizes,
 )
 from vllm.logger import init_logger, suppress_logging
 from vllm.platforms import CpuArchEnum, current_platform
@@ -1884,8 +1887,8 @@ class EngineArgs:
         self,
         usage_context: UsageContext | None,
         model_config: ModelConfig,
-    ) -> None:
-        """Apply the 1Cat defaults before graph sizing in VllmConfig."""
+    ) -> bool:
+        """Apply the 1Cat defaults and report whether MTP needs graph defaults."""
         mtp_defaults_disabled = (
             envs.VLLM_1CAT_DISABLE_SM70_MTP_DEFAULTS
             or envs.VLLM_1CAT_DISABLE_QWEN35_MTP_DEFAULTS
@@ -1894,15 +1897,15 @@ class EngineArgs:
             self.speculative_config.get("method") == "dflash"
         )
         if mtp_defaults_disabled and not explicit_dflash:
-            return
+            return False
         if not current_platform.is_cuda_alike():
-            return
+            return False
         try:
             cap = current_platform.get_device_capability()
         except Exception:
-            return
+            return False
         if cap is None or (cap.major, cap.minor) != (7, 0):
-            return
+            return False
 
         text_config = model_config.hf_text_config
         has_native_mtp = bool(getattr(text_config, "mtp_num_hidden_layers", 0))
@@ -1949,13 +1952,13 @@ class EngineArgs:
                         "into automatic MTP4.",
                         ", ".join(profile_updates),
                     )
-                return
+                return False
 
         if not isinstance(self.speculative_config, dict):
-            return
+            return False
         spec_method = self.speculative_config.get("method")
         if spec_method not in ("mtp", "dflash"):
-            return
+            return False
 
         if "draft_sample_method" not in self.speculative_config:
             # MTP can use the vocab-parallel local-argmax fast path only in
@@ -1981,7 +1984,7 @@ class EngineArgs:
                     "Applied SM70 speculative defaults: %s",
                     ", ".join(profile_updates),
                 )
-            return
+            return False
 
         # Qwen4Exp resolves local argmax using the final draft config.
         if (
@@ -2005,6 +2008,57 @@ class EngineArgs:
                 "automatic MTP.",
                 ", ".join(profile_updates),
             )
+        return True
+
+    def _set_sm70_mtp_cudagraph_defaults(self) -> None:
+        # With no explicit sequence limit, VllmConfig sizes the graphs from
+        # the resolved scheduler capacity. It also sizes them for a split MTP
+        # request cap: only VllmConfig knows whether the drafter graphs are
+        # split and the final token budget.
+        if (
+            self.max_num_seqs is None
+            or self.kernel_config.sm70_mtp_graph_max_requests is not None
+            or self.cudagraph_capture_sizes is not None
+            or self.max_cudagraph_capture_size is not None
+            or self.compilation_config.cudagraph_capture_sizes is not None
+            or self.compilation_config.max_cudagraph_capture_size is not None
+        ):
+            return
+
+        assert self.speculative_config is not None
+        assert self.mixed_prefill_step_latency_ms is not None
+        decode_query_len = (
+            int(self.speculative_config.get("num_speculative_tokens") or 0) + 1
+        )
+        graph_sizes = self.kernel_config.sm70_graph_sizes
+        if envs.VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS:
+            sizes = _sm70_mtp_cudagraph_capture_sizes(
+                self.max_num_seqs,
+                decode_query_len,
+                graph_sizes=graph_sizes,
+            )
+        else:
+            graph_mode = self.compilation_config.cudagraph_mode
+            sizes = _sm70_speculative_cudagraph_capture_sizes(
+                self.max_num_seqs,
+                decode_query_len,
+                graph_sizes=graph_sizes,
+                include_mixed_prefill=(
+                    self.mixed_prefill_step_latency_ms > 0
+                    and (graph_mode is None or graph_mode.has_piecewise_cudagraphs())
+                ),
+            )
+            self.compilation_config.sm70_auto_full_max_requests = (
+                graph_sizes.max_requests
+            )
+        self.compilation_config.cudagraph_capture_sizes = sizes
+        max_tokens = self.max_num_batched_tokens
+        self.compilation_config.max_cudagraph_capture_size = (
+            max(sizes)
+            if max_tokens is None
+            else _sm70_max_cudagraph_capture_size(sizes, max_tokens)
+        )
+        logger.info_once("Applied SM70 MTP CUDA Graph capture sizes: %s", tuple(sizes))
 
     def create_engine_config(
         self,
@@ -2064,7 +2118,9 @@ class EngineArgs:
         revolta_profile_enabled = model_profile is not None and ctx.admitted
         if model_profile is not None and revolta_profile_enabled:
             model_profile.apply_engine_defaults(self, model_config, ctx)
-        self._maybe_apply_sm70_mtp_defaults(usage_context, model_config)
+        use_sm70_mtp_graph_defaults = self._maybe_apply_sm70_mtp_defaults(
+            usage_context, model_config
+        )
         qwen_qsa_profile = (
             model_profile is not None
             and revolta_profile_enabled
@@ -2386,6 +2442,8 @@ class EngineArgs:
                 if use_fixed_prefill_profile and self.enable_chunked_prefill
                 else SchedulerConfig.prefill_pressure_token_budget
             )
+        if use_sm70_mtp_graph_defaults:
+            self._set_sm70_mtp_cudagraph_defaults()
 
         self._set_default_max_num_seqs_and_batched_tokens_args(
             usage_context,

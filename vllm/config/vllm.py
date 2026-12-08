@@ -712,12 +712,13 @@ def _apply_qwen4exp_ple_cascade_defaults(parallel_config: ParallelConfig) -> Non
 def _sm70_nomtp_cudagraph_capture_sizes(
     max_num_seqs: int, graph_sizes: Sm70GraphSizesConfig
 ) -> list[int]:
-    max_graph_reqs = min(max_num_seqs, graph_sizes.max_requests)
+    max_requests = graph_sizes.max_requests or 32
+    max_graph_reqs = min(max(int(max_num_seqs), 1), max_requests)
     capture_sizes = {
         size for size in graph_sizes.decode_request_sizes if size <= max_graph_reqs
     }
     capture_sizes.update((1, max_graph_reqs))
-    if graph_sizes.max_requests >= 2:
+    if max_requests >= 2:
         # Retain the legacy two-token bucket for a B1 scheduler.
         capture_sizes.add(2)
     return sorted(capture_sizes)
@@ -752,7 +753,7 @@ def _sm70_mtp_cudagraph_capture_sizes(
     """Return exact SM70 MTP verifier token shapes for production requests."""
     if max_requests is None:
         max_requests = _SM70_MTP_CUDAGRAPH_MAX_REQUESTS
-    max_graph_reqs = min(max_num_seqs, max_requests)
+    max_graph_reqs = min(max(int(max_num_seqs), 1), max_requests)
     request_sizes = _sm70_mtp_cudagraph_request_sizes(graph_sizes, max_graph_reqs)
     return [decode_query_len * size for size in sorted(request_sizes)]
 
@@ -936,7 +937,7 @@ def _sm70_speculative_cudagraph_capture_sizes(
     graph_sizes: Sm70GraphSizesConfig,
 ) -> list[int]:
     """Return bounded auxiliary and verifier shapes without a TP contract."""
-    max_graph_reqs = min(max_num_seqs, graph_sizes.max_requests)
+    max_graph_reqs = min(max(int(max_num_seqs), 1), graph_sizes.max_requests or 32)
     request_sizes = _sm70_mtp_cudagraph_request_sizes(graph_sizes, max_graph_reqs)
     capture_sizes = set(graph_sizes.speculative_aux_token_sizes)
     capture_sizes.update(decode_query_len * size for size in request_sizes)
@@ -2880,7 +2881,8 @@ class VllmConfig:
                     elif self.compilation_config.max_cudagraph_capture_size is None:
                         largest_full_decode = min(
                             max_num_seqs,
-                            self.kernel_config.sm70_graph_sizes.max_requests,
+                            self.kernel_config.sm70_graph_sizes.max_requests
+                            or max_num_seqs,
                         )
                     else:
                         largest_full_decode = min(
@@ -3065,8 +3067,7 @@ class VllmConfig:
                                 tuple(cudagraph_capture_sizes),
                             )
                         else:
-                            compilation_config = self.compilation_config
-                            graph_mode = compilation_config.cudagraph_mode
+                            graph_mode = self.compilation_config.cudagraph_mode
                             target_ms = (
                                 self.scheduler_config.mixed_prefill_step_latency_ms
                             )
@@ -3082,7 +3083,7 @@ class VllmConfig:
                                     ),
                                 )
                             )
-                            compilation_config.sm70_auto_full_max_requests = (
+                            self.compilation_config.sm70_auto_full_max_requests = (
                                 graph_sizes.max_requests
                             )
                             logger.info_once(
@@ -3218,26 +3219,9 @@ class VllmConfig:
                         CUDAGraphMode.FULL_DECODE_ONLY
                     )
                 if self.compilation_config.cudagraph_capture_sizes is None:
-                    spec_config = self.speculative_config
-                    if (
-                        spec_config is not None
-                        and spec_config.method == "mtp"
-                        and spec_config.num_speculative_tokens
-                        and envs.VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS
-                    ):
-                        if self.compilation_config.max_cudagraph_capture_size is None:
-                            self.compilation_config.cudagraph_capture_sizes = (
-                                _sm70_mtp_cudagraph_capture_sizes(
-                                    self.scheduler_config.max_num_seqs,
-                                    spec_config.num_speculative_state_tokens() + 1,
-                                    self.kernel_config.sm70_mtp_graph_max_requests,
-                                    graph_sizes=self.kernel_config.sm70_graph_sizes,
-                                )
-                            )
-                    else:
-                        self.compilation_config.cudagraph_capture_sizes = list(
-                            range(1, capture_size + 1)
-                        )
+                    self.compilation_config.cudagraph_capture_sizes = list(
+                        range(1, capture_size + 1)
+                    )
                 if self.compilation_config.max_cudagraph_capture_size is None:
                     self.compilation_config.max_cudagraph_capture_size = (
                         _sm70_max_cudagraph_capture_size(
@@ -3251,7 +3235,7 @@ class VllmConfig:
                     "capture_size=%d.",
                     self.compilation_config.mode.name,
                     self.compilation_config.cudagraph_mode.name,
-                    self.compilation_config.max_cudagraph_capture_size,
+                    capture_size,
                 )
             else:
                 if sm70_flash_no_compile_graph_explicit:

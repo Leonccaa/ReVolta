@@ -733,7 +733,7 @@ class CompilationConfig:
     sm70_auto_full_max_requests: int | None = Field(
         default=None, init=False, repr=False, exclude=True
     )
-    """FULL request cap derived for the automatic SM70 shared speculative table."""
+    """Explicit FULL request cap for an automatic SM70 shared speculative table."""
 
     # keep track of enabled and disabled custom ops
     enabled_custom_ops: Counter[str] = field(default_factory=Counter, init=False)

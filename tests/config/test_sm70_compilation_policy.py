@@ -182,7 +182,7 @@ def _config(**overrides: object) -> SimpleNamespace:
         kernel_config=SimpleNamespace(
             ir_op_priority=SimpleNamespace(),
             sm70_graph_sizes=SimpleNamespace(
-                max_requests=32, decode_request_sizes=(1, 2, 4, 8, 16, 32)
+                max_requests=None, decode_request_sizes=(1, 2, 4, 8, 16, 32)
             ),
         ),
         compilation_config=SimpleNamespace(**compilation),

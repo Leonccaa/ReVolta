@@ -1045,7 +1045,7 @@ def run_engineargs_early_policy(profile, monkeypatch, apply=None, **engine_kwarg
     end = next(
         i
         for i, n in enumerate(fn.body)
-        if isinstance(n, ast.Expr)
+        if isinstance(n, ast.Assign)
         and isinstance(n.value, ast.Call)
         and isinstance(n.value.func, ast.Attribute)
         and n.value.func.attr == "_maybe_apply_sm70_mtp_defaults"

@@ -347,10 +347,10 @@ class Sm70HeadConfig:
 class Sm70GraphSizesConfig:
     """Automatic CUDA graph buckets; explicit compilation sizes still win."""
 
-    max_requests: int = Field(default=32, ge=1)
-    """Request cap for automatic non-speculative and shared speculative
-    graphs. B32 balances decode coverage against graph memory by default.
-    Split MTP and DFly2 have separate sizing policies."""
+    max_requests: int | None = Field(default=None, ge=1)
+    """Request cap for automatic non-speculative and shared speculative FULL
+    graphs. None keeps the legacy B32 sizing table without capping extra
+    FULL buckets. Split MTP and DFly2 have separate sizing policies."""
     decode_request_sizes: tuple[_PositiveSize, ...] = (1, 2, 4, 8, 16, 32)
     """Non-speculative decode request buckets, subject to max_requests."""
     speculative_request_sizes: tuple[_PositiveSize, ...] = (1, 2, 3, 4, 6, 8, 12, 16)

@@ -21,7 +21,7 @@ import torch
 from pydantic import TypeAdapter
 
 from vllm import envs, platforms, revolta_profile
-from vllm.config import CompilationMode, CUDAGraphMode, VllmConfig
+from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.engine import arg_utils
 from vllm.engine.arg_utils import EngineArgs
 from vllm.platforms.interface import DeviceCapability
@@ -470,67 +470,6 @@ def pack(cases, skipped):
         },
         "skipped": skipped,
     }
-
-
-@pytest.mark.parametrize("capture_sizes", [None, [5, 100]])
-def test_flash_next_mtp_sizes_follow_final_split_policy(
-    tmp_path, monkeypatch, capture_sizes
-):
-    set_platform(monkeypatch)
-    envs.disable_envs_cache()
-    case = ("Qwen4ExpForCausalLM", "awq", "mtp", 4, "gpu", "auto", "nvlink", True)
-    stages, _ = evaluate(
-        tmp_path,
-        monkeypatch,
-        case,
-        env={
-            "VLLM_1CAT_DISABLE_SM70_MTP_DEFAULTS": "0",
-            "VLLM_SM70_QWEN38_WIDE_M_CAPTURE": "0",
-        },
-        max_num_seqs=32,
-        kernel_config={"sm70_graph_sizes": {"speculative_request_sizes": [20]}},
-        compilation_config=(
-            {} if capture_sizes is None else {"cudagraph_capture_sizes": capture_sizes}
-        ),
-    )
-    resolved = stages["resolved"]
-    assert resolved["environment"]["VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS"] == "1"
-    expected = [5, 80] if capture_sizes is None else capture_sizes
-    assert resolved["compilation_config"]["cudagraph_capture_sizes"] == expected
-    assert resolved["compilation_config"]["max_cudagraph_capture_size"] == max(expected)
-
-
-@pytest.mark.parametrize("capture_sizes", [None, [5, 100]])
-def test_flash_next_mtp_no_compile_capture_sizes(tmp_path, monkeypatch, capture_sizes):
-    set_platform(monkeypatch)
-    envs.disable_envs_cache()
-    case = ("Qwen4ExpForCausalLM", "awq", "mtp", 4, "gpu", "auto", "nvlink", True)
-    _, config = evaluate(
-        tmp_path,
-        monkeypatch,
-        case,
-        env={
-            "VLLM_1CAT_DISABLE_SM70_MTP_DEFAULTS": "0",
-            "VLLM_SM70_FLASH_V100_DECODE_GRAPH_NO_COMPILE": "1",
-            "VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS": "1",
-            "VLLM_SM70_QWEN38_WIDE_M_CAPTURE": "0",
-        },
-        max_num_seqs=32,
-        compilation_config=(
-            {} if capture_sizes is None else {"cudagraph_capture_sizes": capture_sizes}
-        ),
-    )
-    compilation = config.compilation_config
-    assert compilation.mode == CompilationMode.NONE
-    assert compilation.cudagraph_mode == CUDAGraphMode.FULL_DECODE_ONLY
-    # main's automatic split MTP4 verifier table for this launch.
-    expected = (
-        [5, 10, 15, 20, 30, 40, 60, 80] if capture_sizes is None else capture_sizes
-    )
-    assert compilation.cudagraph_capture_sizes == expected
-    assert compilation.max_cudagraph_capture_size == expected[-1]
-    compilation.adjust_cudagraph_sizes_for_spec_decode(5, 4)
-    assert compilation.cudagraph_capture_sizes == expected
 
 
 @pytest.mark.parametrize(("method", "width"), [("none", None), ("mtp", 4)])

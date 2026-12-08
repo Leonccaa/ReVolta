@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
         ReplicaWriteHashes,
     )
+    from vllm.multimodal.inputs import MultiModalFeatureSpec
     from vllm.v1.core.history_block_pool import HistoryBlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.core.long_context_kv import LongContextGeometry
@@ -63,6 +64,8 @@ class _LaneJobState:
     issued_at: float
     # Every rank has reported the job.
     settled: bool = False
+    # Images or video left to encode: the lane runs one such job at a time.
+    encodes: bool = False
     aborted: bool = False
     settled_at: float = 0.0
     # Main-path steps that ran while the job was in flight.
@@ -115,6 +118,18 @@ def lane_block_ids(
             ]
         )
     return tuple(lane_ids)
+
+
+def _to_encode(
+    request: Request, num_computed_tokens: int
+) -> list[MultiModalFeatureSpec]:
+    """The request's image and video inputs that end past the prefix cache
+    hit (those before it are not encoded again)."""
+    return [
+        f
+        for f in request.mm_features
+        if f.mm_position.offset + f.mm_position.length > num_computed_tokens
+    ]
 
 
 class PrefillLaneScheduler:
@@ -188,8 +203,10 @@ class PrefillLaneScheduler:
         """The lane's end for a plain WAITING request, or None to keep it on
         the normal path. With the multimodal lane, a request with images or
         video left to encode takes the lane whatever its length, if the lane
-        can plan it; when the lane is full, ``deferred`` is set: the request
-        waits for a slot instead of taking the normal path."""
+        can plan it and no input recurs in it; when the lane is full, or runs
+        a job with inputs to encode already, ``deferred`` is set: the request
+        waits for the lane instead of taking the normal path. The encoder
+        outputs the lane holds stay those of one job's chunk."""
         self.deferred = False
         if (
             self.unsupported_reason is not None
@@ -202,10 +219,11 @@ class PrefillLaneScheduler:
         ):
             return None
         # Inputs that end in the prefix cache hit are not encoded again.
-        encodes = any(
-            f.mm_position.offset + f.mm_position.length > num_computed_tokens
-            for f in request.mm_features
-        )
+        to_encode = _to_encode(request, num_computed_tokens)
+        encodes = bool(to_encode)
+        if len({f.identifier for f in to_encode}) < len(to_encode):
+            # The lane would hold a recurring input until its last place.
+            return None
         end = self.lane_end(request)
         if not encodes and end - num_computed_tokens < self.min_prompt_tokens:
             return None
@@ -232,7 +250,10 @@ class PrefillLaneScheduler:
             return None
         # Jobs every rank has reported no longer hold a lane slot, even while
         # their requests wait to go back to the main path.
-        if sum(not state.settled for state in self.jobs.values()) >= self.max_jobs:
+        running = [state for state in self.jobs.values() if not state.settled]
+        if len(running) >= self.max_jobs or (
+            encodes and any(state.encodes for state in running)
+        ):
             self.deferred = encodes
             return None
         if self.host_pool is not None:
@@ -293,6 +314,7 @@ class PrefillLaneScheduler:
             request=request,
             start=request.num_computed_tokens,
             issued_at=time.monotonic(),
+            encodes=bool(_to_encode(request, request.num_computed_tokens)),
         )
         self.job_of_request[request.request_id] = job.job_id
         self._pending.append(job)

@@ -6,6 +6,7 @@ import contextlib
 import threading
 import time
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -357,7 +358,7 @@ def _tier_lane(monkeypatch, loads, end=20000, fail_at=None):
     lane.main_load = loads[0]
     current: list[int] = []
     forwards: list[tuple[int, int, int]] = []
-    frees: list[int | str | None] = []
+    frees: list[Any] = []
     lane.frees = frees
 
     concurrent_at_forward: list[bool] = []
@@ -378,6 +379,7 @@ def _tier_lane(monkeypatch, loads, end=20000, fail_at=None):
         end_job=lambda job_id: None,
         _remove_request=lambda req_id: None,
         hold_encoder_outputs=lambda job: frees.append("hold"),
+        load_encoder_outputs=lambda job_id, hi: frees.append(("load", hi)),
         free_encoder_outputs=lambda job_id, before=None: frees.append(before),
     )
 
@@ -421,8 +423,9 @@ def _tier_lane(monkeypatch, loads, end=20000, fail_at=None):
     # each forward.
     assert concurrent_at_forward == [sms == 80 for _, _, sms in forwards]
     assert len(concurrent) == len(forwards)
-    # Encoder outputs: those a forward passed, then all of them.
-    assert frees == ["hold"] + [hi for _, hi, _ in forwards] + [None]
+    # Encoder outputs: loaded and let go of chunk by chunk, then all of them.
+    per_chunk = [x for _, hi, _ in forwards for x in (("load", hi), hi)]
+    assert frees == ["hold", *per_chunk, None]
     return forwards
 
 
@@ -2241,10 +2244,16 @@ def _mm_runner(encoded, budget=1000, mtp=False):
         scheduler_config=SimpleNamespace(max_num_encoder_input_tokens=budget),
         model_state=SimpleNamespace(execute_mm_encoder=execute_mm_encoder),
         _job_encoder_ends={},
+        _job_ec_pending={},
         _job_ec_loads={},
         ec_steps=[],
     )
-    for name in ("_encoder_inputs", "hold_encoder_outputs", "free_encoder_outputs"):
+    for name in (
+        "_encoder_inputs",
+        "hold_encoder_outputs",
+        "load_encoder_outputs",
+        "free_encoder_outputs",
+    ):
         setattr(runner, name, getattr(PrefillLaneRunner, name).__get__(runner))
     runner._ec_load = runner.ec_steps.append
     return runner
@@ -2305,20 +2314,19 @@ def _mm_job(job_id, req, end, ec_loads=None):
 
 
 def test_lane_frees_encoder_outputs_once_every_job_passed_them():
-    """An output leaves the cache once no job holds it; an item repeated in
-    a prompt is held to its last placeholder."""
+    """An output leaves the cache once no job holds it."""
     runner = _mm_runner([])
     cache = runner.encoder_cache.encoder_outputs
-    a = _mm_req([("x", 0, 100), ("y", 100, 100), ("x", 400, 100)], "A")
+    a = _mm_req([("x", 0, 100), ("y", 100, 100), ("w", 400, 100)], "A")
     b = _mm_req([("y", 50, 100), ("z", 300, 100)], "B")
     runner.hold_encoder_outputs(_mm_job(0, a, 999))
     runner.hold_encoder_outputs(_mm_job(1, b, 999))
-    cache.update(x=0, y=1, z=2)
+    cache.update(x=0, y=1, z=2, w=3)
 
     runner.free_encoder_outputs(0, 300)
-    assert set(cache) == {"x", "y", "z"}  # B still holds y; x recurs.
+    assert set(cache) == {"y", "z", "w"}  # B still holds y.
     runner.free_encoder_outputs(1, 300)
-    assert set(cache) == {"x", "z"}
+    assert set(cache) == {"z", "w"}
     runner.free_encoder_outputs(0)
     runner.free_encoder_outputs(1)
     assert not cache
@@ -2334,17 +2342,25 @@ def test_lane_holds_only_what_the_job_reaches():
     assert runner._job_encoder_ends[0] == {"q": 300, "r": 700}
 
 
-def test_lane_releases_each_ec_load_once_it_passed_it():
-    """Each job loads its pinned outputs at its start and releases its own
-    transfer ids as it passes them, the rest at its end."""
+def test_lane_loads_each_ec_output_with_its_chunk_and_releases_it_once_passed():
+    """A job loads its pinned outputs chunk by chunk (those starting by the
+    chunk's end) and releases its own transfer ids as it passes them, the rest
+    at its end."""
     runner = _mm_runner([])
-    req = _mm_req([("a", 0, 100), ("b", 500, 100)])
-    runner.hold_encoder_outputs(_mm_job(3, req, 999, ec_loads={"a": 7, "b": 8}))
-    ((load,),) = [runner.ec_steps]
-    assert set(load.loads) == {"a", "b"} and not load.releases
+    req = _mm_req([("a", 0, 100), ("b", 500, 100), ("c", 999, 100)])
+    job = _mm_job(3, req, 999, ec_loads={"a": 7, "b": 8, "c": 9})
+    runner.hold_encoder_outputs(job)
+    assert not runner.ec_steps
 
+    runner.load_encoder_outputs(3, 200)
+    assert set(runner.ec_steps[-1].loads) == {"a"}
     runner.free_encoder_outputs(3, 200)
     assert runner.ec_steps[-1].releases == [7] and not runner.ec_steps[-1].loads
-    runner.free_encoder_outputs(3)
+    runner.load_encoder_outputs(3, 999)
+    # The output at the job's end too (the drafter's lookahead).
+    assert set(runner.ec_steps[-1].loads) == {"b", "c"}
+    runner.free_encoder_outputs(3, 999)
     assert runner.ec_steps[-1].releases == [8]
-    assert not runner._job_ec_loads
+    runner.free_encoder_outputs(3)
+    assert runner.ec_steps[-1].releases == [9]
+    assert not runner._job_ec_loads and not runner._job_ec_pending

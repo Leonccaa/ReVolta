@@ -385,10 +385,12 @@ class PrefillLaneRunner(GPUModelRunner):
         self._host_job: int | None = None
         self._host_saved: dict[int, Any] = {}
         self.graph_sizes = frozenset(graph_sizes)
-        # Each job's held encoder outputs with the end of their last
-        # placeholder (jobs that share an output keep it until all have
-        # passed it), and its EC loads not yet released (mm_hash: transfer id).
+        # Each job's held encoder outputs with the end of their placeholder
+        # (jobs that share an output keep it until all have passed it), its
+        # EC loads not started yet (offset and load), and those started and
+        # not yet released (mm_hash: transfer id).
         self._job_encoder_ends: dict[int, dict[str, int]] = {}
+        self._job_ec_pending: dict[int, dict[str, tuple[int, Any]]] = {}
         self._job_ec_loads: dict[int, dict[str, int]] = {}
         # GPUModelRunner.__init__ installs a fresh process-wide offloader; the
         # main runner's stays in place.
@@ -752,18 +754,21 @@ class PrefillLaneRunner(GPUModelRunner):
 
     def hold_encoder_outputs(self, job: LaneJob) -> None:
         """Hold the encoder outputs the job reaches, the one at its end
-        included (the drafter's lookahead), and load those the scheduler
-        pinned in the EC connector's CPU cache."""
+        included (the drafter's lookahead); the scheduler admits no input
+        twice in a job. Those it pinned in the EC connector's CPU cache are
+        loaded chunk by chunk (load_encoder_outputs)."""
         new_req = job.new_req
         ends: dict[str, int] = {}
+        offsets: dict[str, int] = {}
         for feature in new_req.mm_features or ():
             pos = feature.mm_position
             if pos.offset > job.end:
                 break
             if pos.offset + pos.length > new_req.num_computed_tokens:
-                end = pos.offset + pos.length
-                ends[feature.identifier] = max(ends.get(feature.identifier, 0), end)
+                ends[feature.identifier] = pos.offset + pos.length
+                offsets[feature.identifier] = pos.offset
         self._job_encoder_ends[job.job_id] = ends
+        self._job_ec_loads[job.job_id] = {}
         meta = job.ec_metadata
         if meta is not None:
             from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
@@ -771,11 +776,28 @@ class PrefillLaneRunner(GPUModelRunner):
             )
 
             assert isinstance(meta, ECCPUConnectorMetadata)
-            self._job_ec_loads[job.job_id] = {
-                mm_hash: transfer_id
-                for mm_hash, (transfer_id, _, _) in meta.loads.items()
+            self._job_ec_pending[job.job_id] = {
+                mm_hash: (offsets[mm_hash], load)
+                for mm_hash, load in meta.loads.items()
             }
-            self._ec_load(meta)
+
+    def load_encoder_outputs(self, job_id: int, hi: int) -> None:
+        """Load the job's pinned encoder outputs that start by token ``hi``
+        (a chunk's end, as the scheduler pinned the one at the job's end), on
+        the current stream; the outputs on GPU stay those of the chunk."""
+        pending = self._job_ec_pending.get(job_id)
+        if not pending:
+            return
+        from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
+            ECCPUConnectorMetadata,
+        )
+
+        loads = {h: load for h, (offset, load) in pending.items() if offset <= hi}
+        if loads:
+            for mm_hash, load in loads.items():
+                del pending[mm_hash]
+                self._job_ec_loads[job_id][mm_hash] = load[0]
+            self._ec_load(ECCPUConnectorMetadata(loads=loads))
 
     def free_encoder_outputs(self, job_id: int, before: int | None = None) -> None:
         """Let go of the job's encoder outputs whose placeholders all end by
@@ -796,6 +818,8 @@ class PrefillLaneRunner(GPUModelRunner):
         if before is None:
             self._job_encoder_ends.pop(job_id, None)
             self._job_ec_loads.pop(job_id, None)
+            # Left only by a job that failed, which stops the engine.
+            self._job_ec_pending.pop(job_id, None)
         if releases:
             from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
                 ECCPUConnectorMetadata,
@@ -908,8 +932,19 @@ class PrefillLane:
             mm_config = main.model_config.multimodal_config
             if mm_config is not None and not mm_config.skip_mm_profiling:
                 # The lane's encoder runs beside the main path's: its peak
-                # comes on top (an upper bound; it includes the outputs held).
-                self.activation_peak += self.runtime.call(self.runner.encoder_peak)
+                # comes on top, with one budget of outputs. The lane runs one
+                # job with inputs to encode at a time and holds the outputs
+                # of its chunk: the chunk's own tokens and the inputs crossing
+                # its ends, each at most one budget, so up to a chunk and a
+                # budget more.
+                budget = main.scheduler_config.max_num_encoder_input_tokens
+                rows = self.full_chunk_limit + budget
+                dtype = main.model_config.dtype
+                assert isinstance(dtype, torch.dtype)
+                row_bytes = main.model_config.get_inputs_embeds_size() * dtype.itemsize
+                self.activation_peak += (
+                    self.runtime.call(self.runner.encoder_peak) + rows * row_bytes
+                )
         reserve = main.vllm_config.prefill_lane_config.post_kv_reserve_mib
         # With a reserve given (by the user or the model profile) and the KV
         # cache sized by profiling, each restricted tier also runs once here:
@@ -1383,6 +1418,7 @@ class PrefillLane:
                     lo = chunks[i][0]
                     if debug is not None:
                         debug.begin_step()
+                    runner.load_encoder_outputs(job.job_id, chunks[j - 1][1])
                     self._chunk_in_flight = (
                         time.monotonic(),
                         job.job_id,

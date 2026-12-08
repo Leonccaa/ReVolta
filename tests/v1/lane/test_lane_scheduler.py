@@ -477,6 +477,49 @@ def test_image_waits_for_a_lane_slot_instead_of_the_main_path():
     assert image.status == RequestStatus.WAITING_FOR_LANE
 
 
+def test_lane_runs_one_job_with_images_at_a_time():
+    """While a job with an image to encode runs, the next one waits for the
+    lane even with slots free; text prompts still take the free slots."""
+    scheduler = _scheduler(lane_kwargs={"multimodal": True, "max_jobs": 4})
+    scheduler.add_request(_image("first"))
+    (job,) = _step(scheduler).lane_jobs
+    image, text = _image("image"), _long("text")
+    scheduler.add_request(image)
+    scheduler.add_request(text)
+
+    (text_job,) = _step(scheduler).lane_jobs
+    assert text_job.new_req.req_id == text.request_id
+    assert image in scheduler.skipped_waiting
+
+    _step(scheduler, LaneReport(finished={job.job_id}))
+    (job,) = _step(scheduler).lane_jobs
+    assert job.new_req.req_id == image.request_id
+
+
+def test_image_that_recurs_in_the_prompt_takes_the_main_path():
+    from vllm.multimodal.inputs import PlaceholderRange
+
+    scheduler = _scheduler(lane_kwargs={"multimodal": True})
+    (request,) = create_requests(
+        1,
+        num_tokens=LONG,
+        max_tokens=100,
+        req_ids=["twice"],
+        mm_hashes_list=[["same", "same"]],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=100, length=20),
+                PlaceholderRange(offset=900, length=20),
+            ]
+        ],
+    )
+    scheduler.add_request(request)
+
+    out = _step(scheduler)
+    assert not out.lane_jobs
+    assert request.status == RequestStatus.RUNNING
+
+
 def test_image_takes_the_main_path_once_the_lane_is_off():
     """A lane that turned itself off (or never started) leaves no prompt
     waiting for it."""

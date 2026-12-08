@@ -329,10 +329,11 @@ void check_out(const torch::Tensor& input, const torch::Tensor& out,
               numel, " elements");
 }
 
+// The *_out ops: `out` must not share memory with `input`.
+
 // `out` is contiguous, of the dtype and length of `input`.
 void all_reduce_into(const Group& g, const torch::Tensor& input,
                      torch::Tensor out) {
-  const CallTimer timer{g.stats()};
   torch::Tensor flat = input.reshape({-1});
   out = out.view({-1});
   for_pieces(g, flat.numel(), static_cast<int64_t>(flat.element_size()),
@@ -355,6 +356,7 @@ torch::Tensor all_reduce(int64_t header, int64_t rank, double timeout_s,
                 one_step_bytes,
                 pairwise_min_bytes,
                 staging};
+  const CallTimer timer{g.stats()};
   torch::Tensor out = at::empty(input.sizes(), input.options());
   all_reduce_into(g, input, out);
   return out;
@@ -373,6 +375,7 @@ void all_reduce_out(int64_t header, int64_t rank, double timeout_s,
                 one_step_bytes,
                 pairwise_min_bytes,
                 staging};
+  const CallTimer timer{g.stats()};
   all_reduce_into(g, input, out);
 }
 
@@ -380,7 +383,6 @@ void all_reduce_out(int64_t header, int64_t rank, double timeout_s,
 // input of rank r.
 void gather_rows(const Group& g, const torch::Tensor& input,
                  torch::Tensor out) {
-  const CallTimer timer{g.stats()};
   const int64_t world = g.world();
   torch::Tensor flat = input.reshape({-1});
   out = out.view({world, flat.numel()});
@@ -431,6 +433,7 @@ torch::Tensor all_gather(int64_t header, int64_t rank, double timeout_s,
                 0,
                 pairwise_min_bytes,
                 staging};
+  const CallTimer timer{g.stats()};
   const int64_t world = g.world();
   std::vector<int64_t> stacked = input.sizes().vec();
   std::vector<int64_t> joined = stacked;
@@ -454,6 +457,7 @@ void all_gather_out(int64_t header, int64_t rank, double timeout_s,
                 0,
                 pairwise_min_bytes,
                 staging};
+  const CallTimer timer{g.stats()};
   check_out(input, out, g.world() * input.numel());
   gather_rows(g, input, out);
 }
@@ -528,7 +532,6 @@ void reduce_scatter_pairwise(const Group& g, const torch::Tensor& parts,
 // (contiguous, one row long) gets the sum over ranks of this rank's row.
 void reduce_scatter_rows(const Group& g, const torch::Tensor& parts,
                          torch::Tensor out) {
-  const CallTimer timer{g.stats()};
   out = out.view({-1});
   if (g.pairwise(parts.numel() * static_cast<int64_t>(parts.element_size()))) {
     reduce_scatter_pairwise(g, parts, out);
@@ -555,6 +558,7 @@ torch::Tensor reduce_scatter(int64_t header, int64_t rank, double timeout_s,
                 0,
                 pairwise_min_bytes,
                 staging};
+  const CallTimer timer{g.stats()};
   const int64_t world = g.world();
   torch::Tensor moved = input.movedim(dim, 0).contiguous();
   std::vector<int64_t> shape = moved.sizes().vec();
@@ -577,6 +581,7 @@ void reduce_scatter_out(int64_t header, int64_t rank, double timeout_s,
                 0,
                 pairwise_min_bytes,
                 staging};
+  const CallTimer timer{g.stats()};
   const int64_t world = g.world();
   check_out(input, out, input.numel() / world);
   reduce_scatter_rows(g, input.contiguous().view({world, -1}), out);

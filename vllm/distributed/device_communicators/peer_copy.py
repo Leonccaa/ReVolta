@@ -504,7 +504,7 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
 
     def all_reduce_out(self, input_: torch.Tensor, out: torch.Tensor) -> None:
         """``all_reduce`` written into ``out`` (contiguous, of the input's
-        shape and dtype)."""
+        shape and dtype, sharing no memory with it)."""
         _not_capturing()
         if self.native:
             self._call_native(
@@ -557,7 +557,8 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
 
     def all_gather_out(self, input_: torch.Tensor, out: torch.Tensor, dim: int) -> None:
         """``all_gather`` along ``dim`` (not negative) written into ``out``,
-        of the result's shape and the input's dtype."""
+        of the result's shape and the input's dtype, sharing no memory with
+        the input."""
         _not_capturing()
         if not self._writes_in_place(input_, out, dim):
             out.copy_(self.all_gather(input_, dim))
@@ -664,7 +665,8 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         self, input_: torch.Tensor, out: torch.Tensor, dim: int
     ) -> None:
         """``reduce_scatter`` along ``dim`` (not negative) written into
-        ``out``, of the result's shape and the input's dtype."""
+        ``out``, of the result's shape and the input's dtype, sharing no
+        memory with the input."""
         _not_capturing()
         if not self._writes_in_place(input_, out, dim):
             out.copy_(self.reduce_scatter(input_, dim))

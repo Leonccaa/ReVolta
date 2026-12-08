@@ -143,6 +143,12 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
             # 137.7 ms with one lane job, 9.2 with four, 6.9 with sixteen;
             # medium-prompt first token 10.8, 7.0 and 7.6 s.
             "max_jobs": 16,
+            # What the lane allocates once the KV cache exists, after its
+            # restricted tiers ran before it: 0.14 GiB per rank on four PCIe
+            # V100s (FP8 TP4, MTP3, INT8 cache, 8192-token chunks, sequence
+            # parallelism on and off), the attention's per-stream workspaces.
+            # The automatic estimate was 714 MiB.
+            "post_kv_reserve_mib": 256,
         }
 
     @classmethod

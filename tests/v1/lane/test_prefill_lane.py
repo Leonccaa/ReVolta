@@ -409,11 +409,10 @@ def test_lane_runner_follows_the_tier_stream(monkeypatch):
     assert runner.main_stream == "green"
 
 
-@pytest.mark.parametrize("reserve, estimate", [(1024, 300), (256, 1024)])
-def test_lane_off_without_warmup_when_memory_is_short(monkeypatch, reserve, estimate):
-    # Less than post_kv_reserve_mib, or the lane's estimated need when an
-    # explicit reserve is smaller, free after the KV cache on some rank: no
-    # rank starts the warm-up (it runs collectives), all report False.
+@pytest.mark.parametrize("reserve", [1024, 600])
+def test_lane_off_without_warmup_when_memory_is_short(monkeypatch, reserve):
+    # Less than what the lane sets aside for after the KV cache free on some
+    # rank: no rank starts the warm-up (it runs collectives), all report False.
     from vllm.v1.lane import prefill
 
     MiB = 1 << 20
@@ -433,7 +432,6 @@ def test_lane_off_without_warmup_when_memory_is_short(monkeypatch, reserve, esti
     lane._comm_timer = None
     lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
     lane.post_kv_reserve = reserve
-    lane.estimated_need_mib = estimate
     lane.activation_peak = 0
     lane.main_headroom = 0
     lane.prebuilt_bytes = 0
@@ -475,7 +473,6 @@ def test_lane_reserve_covers_only_what_profiling_did_not(
     lane._comm_timer = None
     lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
     lane.post_kv_reserve = 512
-    lane.estimated_need_mib = 512
     lane.activation_peak = 800 * MiB
     lane.main_headroom = 0
     lane.prebuilt_bytes = 0
@@ -511,7 +508,7 @@ def test_fixed_kv_check_leaves_out_what_was_built_before_the_kv_cache(
     lane.tiers_ran_before_kv = False
     lane._comm_timer = None
     lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
-    lane.post_kv_reserve = lane.estimated_need_mib = 600
+    lane.post_kv_reserve = 600
     lane.prebuilt_bytes = prebuilt_mib * MiB
     lane.activation_peak = 0
     lane.main_headroom = 0
@@ -550,7 +547,6 @@ def test_restricted_tiers_warm_up_every_planned_chunk_size(monkeypatch, full_sms
     lane._comm_timer = None
     lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
     lane.post_kv_reserve = 512
-    lane.estimated_need_mib = 512
     lane.activation_peak = 0
     lane.main_headroom = 0
     lane.prebuilt_bytes = 0
@@ -668,14 +664,12 @@ def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
             (tiers[2].stream, 4096),
         ]
         assert lane.activation_peak == 900 * MiB
-        # The given reserve is the estimate the start-up check uses too.
-        assert lane.estimated_need_mib == lane.post_kv_reserve == 256
+        assert lane.post_kv_reserve == 256
     else:
         assert warmups == [(8192, True)]
         # The restricted tiers' streams get theirs after the KV cache.
         assert reserves == [("full", 8192)]
         assert lane.activation_peak == 800 * MiB
-        assert lane.estimated_need_mib == 600
         # With a fixed KV cache size the given value is no less than the
         # estimate: the restricted tiers first run after the KV cache there.
         assert lane.post_kv_reserve == 600
@@ -976,7 +970,6 @@ def test_lane_precheck_counts_peak_and_main_headroom(
     lane._comm_timer = None
     lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
     lane.post_kv_reserve = 512
-    lane.estimated_need_mib = 512
     lane.activation_peak = 800 * MiB
     lane.main_headroom = headroom_mib * MiB
     lane.prebuilt_bytes = 0

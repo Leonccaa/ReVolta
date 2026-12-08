@@ -428,7 +428,6 @@ def test_lane_releases_replica_debug_on_disable_and_shutdown(monkeypatch):
         lane.workspace = SimpleNamespace(lock=lambda: None)
         lane.full_chunk_limit = 1024
         lane.post_kv_reserve = budget
-        lane.estimated_need_mib = 256
         lane.main_headroom = 0
         lane.activation_peak = 0
         lane._post_kv_placeholder = None

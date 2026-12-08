@@ -150,9 +150,7 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
             # 16 requests of up to 131072 tokens). They grow with
             # max_num_seqs x max_model_len (about 16 MiB at 64 requests of 1M
             # tokens); the rest covers a full forward peaking above the
-            # profiled one (about 32 MiB without sequence parallelism). If
-            # the lane needs more it turns itself off at startup and logs the
-            # value to set.
+            # profiled one (about 32 MiB without sequence parallelism).
             "post_kv_reserve_mib": 64,
         }
 

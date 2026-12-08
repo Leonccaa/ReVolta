@@ -612,24 +612,15 @@ class PrefillLane:
         # lane needs on top only appears once the KV cache exists: buffers
         # bound to it and a larger peak of a forward with attention. Measured
         # on V100 TP4/DCP2 Host KV (QFN NVFP4, 8192-token full-GPU chunks):
-        # 0.82 GiB peak here, 0.53 GiB more after the KV cache (of which the
-        # attention's workspaces, about 0.3 GiB, are now created before
-        # it, by reserve_buffers). A given
-        # reserve is the estimate too, so the placeholder and the check in
-        # finish_setup agree.
+        # 0.82 GiB peak here, 0.53 GiB more after the KV cache, of which the
+        # attention's workspaces (about 0.3 GiB) are now created before it,
+        # by reserve_buffers. With a fixed KV cache size the restricted tiers
+        # first run after it, so the estimate is the floor there too.
         estimate = max(512, -(-self.activation_peak >> 20) * 3 // 4)
-        self.estimated_need_mib: int = (
-            reserve if reserve is not None and self.tiers_ran_before_kv else estimate
-        )
-        # With a fixed KV cache size the restricted tiers first run after it,
-        # so the given value (possibly the profile's, sized for that) is no
-        # less than the estimate there.
         self.post_kv_reserve: int = (
-            estimate
-            if reserve is None
-            else reserve
-            if self.tiers_ran_before_kv
-            else max(reserve, estimate)
+            reserve
+            if reserve is not None and self.tiers_ran_before_kv
+            else max(reserve or 0, estimate)
         )
         # What the main path still needs after the KV cache that no profile
         # set aside (only with a fixed KV cache size; see gpu_worker).
@@ -794,9 +785,9 @@ class PrefillLane:
         """After the KV cache exists: bind to it, warm up, freeze.
 
         Returns False, on every rank alike, when host KV has no lane view
-        (static hot pool), when less than the lane's activation peak plus the
-        larger of ``post_kv_reserve_mib`` and the lane's estimate (less
-        ``prebuilt_bytes``) is free after the KV cache and ``main_headroom``
+        (static hot pool), when less than the lane's activation peak plus
+        ``post_kv_reserve`` (less ``prebuilt_bytes``) is free after the KV
+        cache and ``main_headroom``
         (checked before the warm-up,
         so no rank runs out of memory inside a collective), or when the lane
         needed more than ``post_kv_reserve_mib`` beyond its profiled
@@ -826,16 +817,13 @@ class PrefillLane:
         # top of it; a smaller explicit reserve does not make that less.
         peak_mib = -(-self.activation_peak >> 20)
         required_mib = peak_mib + max(
-            0,
-            max(self.post_kv_reserve, self.estimated_need_mib)
-            - (self.prebuilt_bytes >> 20),
+            0, self.post_kv_reserve - (self.prebuilt_bytes >> 20)
         )
         if _any_rank(free < required_mib << 20):
             logger.warning(
                 "Prefill lane disabled: less than %d MiB (the lane's activation "
-                "peak plus the larger of prefill_lane_config.post_kv_reserve_mib "
-                "and the lane's estimate) is free after the KV cache on at least "
-                "one rank (%s GiB here).",
+                "peak plus what it sets aside for after the KV cache) is free "
+                "after the KV cache on at least one rank (%s GiB here).",
                 required_mib,
                 format_gib(free),
             )

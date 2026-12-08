@@ -185,12 +185,12 @@ class PrefillLaneConfig:
     attention peaks above the start-up forward. Every MiB here is taken from
     the KV cache (with host KV, from the GPU-resident history and hot pool).
     None takes the model profile's value, else three quarters of the start-up
-    activation peak, at least 512 MiB; startup then needs that estimate free
-    after the KV cache even when this is set lower. With a value (set here or
-    by the profile) and no fixed kv_cache_memory_bytes, each restricted SM
-    tier also runs once before memory profiling, so what its stream allocates
-    on first use is counted there and this only covers what needs the KV
-    cache. If the lane needs more at startup, it is disabled on every rank
+    activation peak, at least 512 MiB. With a value (set here or by the
+    profile) and no fixed kv_cache_memory_bytes, each restricted SM tier also
+    runs once before memory profiling, and the attention's workspaces are
+    created then, so this only covers what needs the KV cache. With a fixed
+    kv_cache_memory_bytes the estimate stays the floor, even when this is set
+    lower. If the lane needs more at startup, it is disabled on every rank
     and the log gives the measured amount to set here."""
 
     def resolve(self, profile_defaults: dict[str, Any]) -> None:

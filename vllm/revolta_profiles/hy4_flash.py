@@ -78,6 +78,8 @@ class Hy4FlashProfile(RevoltaModelProfile):
             )
             if switch in os.environ:
                 del defaults["VLLM_SM70_QUANT_BACKEND"]
+            if ctx.interconnect_mode == "no_p2p":
+                revolta_profile.drop_custom_ar_graph_reserve(defaults)
             revolta_profile._apply_profile_defaults(defaults)
         if ctx.interconnect_mode != "no_p2p":
             revolta_profile._apply_profile_defaults(revolta_profile.CUSTOM_AR_DEFAULTS)

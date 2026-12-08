@@ -167,6 +167,9 @@ def test_defaults_by_format_and_interconnect(profile, quantization, mode):
                 "VLLM_V2_CUDAGRAPH_MEM_MIB": "700",
             }
         )
+    if mode == "no_p2p":
+        # The tiers were measured with the custom all-reduce.
+        expected.pop("VLLM_V2_CUDAGRAPH_MEM_MIB", None)
     assert {
         k: v
         for k, v in os.environ.items()
@@ -235,6 +238,8 @@ def test_hy4_only_gets_shared_profile_defaults(
     expected = dict(HY4) if serving else {}
     if mode != "no_p2p":
         expected["VLLM_SM70_CAR_VMM_SAFE"] = "1"
+    else:
+        expected.pop("VLLM_V2_CUDAGRAPH_MEM_MIB", None)
     assert applied == expected
     audit = json.loads(
         hy4_profile.profile_audit(enabled=True, quantization=quantization)

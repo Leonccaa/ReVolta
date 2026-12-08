@@ -156,7 +156,9 @@ def add_interconnect_and_serving_defaults(
     """The defaults after the format and model tiers, in their order."""
     from vllm import envs, revolta_profile
 
-    if interconnect_mode != "no_p2p":
+    if interconnect_mode == "no_p2p":
+        revolta_profile.drop_custom_ar_graph_reserve(defaults)
+    else:
         defaults.update(revolta_profile.CUSTOM_AR_DEFAULTS)
     if speculative_method in ("mtp", "dflash") and nvlink_auto:
         defaults["VLLM_SM70_NVLINK_HC"] = "1"

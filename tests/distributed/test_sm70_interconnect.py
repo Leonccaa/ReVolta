@@ -121,6 +121,11 @@ def test_frontend_uses_selected_physical_devices(topology, monkeypatch, caplog):
     )
     assert frontend_interconnect_mode(device_ids=(0, 1, 2, 3)) == "pex_p2p"
     assert "do not form a 6/6 direct NVLink mesh" in caplog.text
+    # Four PCIe GPUs not under one switch: the workers use NCCL.
+    monkeypatch.setattr(
+        car.current_platform, "is_pcie_switch_connected", lambda _: False
+    )
+    assert frontend_interconnect_mode(device_ids=(0, 1, 2, 3)) == "no_p2p"
 
 
 def test_frontend_numeric_subset_needs_pci_bus_order(topology, monkeypatch):
@@ -358,7 +363,8 @@ def test_profile_hooks_without_nvml_stay_off(topology, monkeypatch):
     )
     assert _select_sm70_interconnect((), False).mode == "upstream"
     assert _select_sm70_interconnect((0, 1, 2, 3), False).mode == "no_p2p"
-    assert frontend_interconnect_mode(device_ids=(0, 1, 2, 3)) == "pex_p2p"
+    # The workers fail the same query and also fall back to NCCL.
+    assert frontend_interconnect_mode(device_ids=(0, 1, 2, 3)) == "no_p2p"
 
 
 def test_force_pex_bypasses_topology_but_not_fresh_probe(topology, monkeypatch):

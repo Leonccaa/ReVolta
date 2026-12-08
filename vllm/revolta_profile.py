@@ -32,6 +32,18 @@ InterconnectMode = Literal["pex_p2p", "no_p2p", "nvlink"]
 
 CUSTOM_AR_DEFAULTS = {"VLLM_SM70_CAR_VMM_SAFE": "1"}
 
+
+def drop_custom_ar_graph_reserve(defaults: dict[str, str]) -> None:
+    """Without the custom all-reduce, leave the graph reserve to profiling.
+
+    The reserve tiers were measured with graphs that call the custom
+    all-reduce. The same graphs with NCCL took 0.84 GiB per GPU where the
+    custom all-reduce took 0.48 GiB (Qwen4 FP8 MTP3 on four PCIe V100s), so a
+    tier would undercount them.
+    """
+    defaults.pop("VLLM_V2_CUDAGRAPH_MEM_MIB", None)
+
+
 # Config defaults have their own audit namespace; never add them to the W9
 # environment inventory or use environment provenance to resolve them.
 KERNEL_DEFAULTS = {"ple_disk_cascade": False}
@@ -222,6 +234,10 @@ def frontend_interconnect_mode(
             "was intended.",
             device_ids,
         )
+        if decision.mode == "no_p2p":
+            # Workers make the same choice and only ever narrow pex_p2p to
+            # no_p2p, so this one is final.
+            return "no_p2p"
     return "pex_p2p"
 
 

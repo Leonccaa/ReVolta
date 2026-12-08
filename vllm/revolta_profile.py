@@ -34,14 +34,25 @@ CUSTOM_AR_DEFAULTS = {"VLLM_SM70_CAR_VMM_SAFE": "1"}
 
 
 def drop_custom_ar_graph_reserve(defaults: dict[str, str]) -> None:
-    """Without the custom all-reduce, leave the graph reserve to profiling.
-
-    The reserve tiers were measured with graphs that call the custom
-    all-reduce. The same graphs with NCCL took 0.84 GiB per GPU where the
-    custom all-reduce took 0.48 GiB (Qwen4 FP8 MTP3 on four PCIe V100s), so a
-    tier would undercount them.
-    """
+    """The reserve tiers assume the custom all-reduce; see the profile
+    INVENTORY.md. Without it, leave the reserve to profiling."""
     defaults.pop("VLLM_V2_CUDAGRAPH_MEM_MIB", None)
+
+
+def withdraw_custom_ar_defaults() -> None:
+    """Under no_p2p, take back the custom all-reduce defaults and the graph
+    reserve that an earlier stage wrote: EngineArgs applies the defaults
+    before the placement is known, under the PCIe fallback. Explicit values
+    stay, recorded as such."""
+    for name in (*CUSTOM_AR_DEFAULTS, "VLLM_V2_CUDAGRAPH_MEM_MIB"):
+        value = os.environ.get(name)
+        if value is None:
+            continue
+        if _PROFILE_VALUES.get(name) == value:
+            del os.environ[name], _PROFILE_VALUES[name]
+        elif name not in _PROFILE_VALUES and name not in _INHERITED_PROVENANCE:
+            _INITIAL_ENV.setdefault(name, value)
+    _export_provenance()
 
 
 # Config defaults have their own audit namespace; never add them to the W9
@@ -204,13 +215,18 @@ def all_visible_devices_sm70() -> bool:
 
 
 def frontend_interconnect_mode(
-    *, disable_custom_all_reduce: bool = False, device_ids: tuple[int, ...] = ()
+    *,
+    tensor_parallel_size: int,
+    disable_custom_all_reduce: bool = False,
+    device_ids: tuple[int, ...] = (),
 ) -> InterconnectMode:
     """Select frontend defaults from topology before worker P2P admission."""
     if disable_custom_all_reduce:
         return "no_p2p"
     requested = os.environ.get("VLLM_SM70_INTERCONNECT", "auto").strip().lower()
-    if requested == "nccl":
+    if requested == "nccl" and tensor_parallel_size == 4:
+        # Workers honor the override on TP4 only; elsewhere they still use the
+        # custom all-reduce where the topology allows it.
         return "no_p2p"
     if requested == "nvlink":
         return "nvlink"

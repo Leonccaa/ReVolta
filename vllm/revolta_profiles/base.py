@@ -60,6 +60,7 @@ def revolta_profile_context(
             and getattr(model_config, "dtype", None) == torch.float16
         ),
         interconnect_mode=revolta_profile.frontend_interconnect_mode(
+            tensor_parallel_size=tensor_parallel_size,
             disable_custom_all_reduce=disable_custom_all_reduce,
             device_ids=device_ids,
         ),

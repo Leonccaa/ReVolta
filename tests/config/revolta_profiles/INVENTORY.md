@@ -95,10 +95,9 @@ in VllmConfig after KV resolution. A missing row leaves the variable
 untouched by the profile.
 
 The tiers were measured with graphs that call the custom all-reduce. When the
-frontend mode is `no_p2p` (custom all-reduce disabled, or four PCIe GPUs not
-under one switch) no row applies and the reserve is the profiled peak: the
-same Qwen4 FP8 MTP3 graphs took 0.84 GiB/GPU with NCCL against 0.48 GiB with
-the custom all-reduce.
+frontend mode is `no_p2p` no row applies and the reserve is the profiled peak:
+the same Qwen4 FP8 MTP3 graphs took 0.84 GiB/GPU with NCCL against 0.48 GiB
+with the custom all-reduce.
 
 | Models and condition | MiB/GPU | Source comment or measurement |
 | --- | ---: | --- |

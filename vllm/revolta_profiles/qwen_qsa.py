@@ -216,6 +216,7 @@ def speculative_config_defaults(
     async_mtp_default = False
     if mtp_with_prefix_cache:
         mode = revolta_profile.frontend_interconnect_mode(
+            tensor_parallel_size=parallel.tensor_parallel_size,
             disable_custom_all_reduce=parallel.disable_custom_all_reduce,
             device_ids=revolta_profile.local_tp4_device_ids(parallel),
         )

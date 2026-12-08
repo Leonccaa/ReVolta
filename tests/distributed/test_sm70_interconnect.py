@@ -109,7 +109,10 @@ def test_frontend_uses_selected_physical_devices(topology, monkeypatch, caplog):
     get_p2p = Mock(side_effect=topology.nvml.nvmlDeviceGetP2PStatus)
     monkeypatch.setattr(topology.nvml, "nvmlDeviceGetP2PStatus", get_p2p)
     topology.nvml.nvlink = True
-    assert frontend_interconnect_mode(device_ids=(0, 1, 2, 3)) == "nvlink"
+    assert (
+        frontend_interconnect_mode(tensor_parallel_size=4, device_ids=(0, 1, 2, 3))
+        == "nvlink"
+    )
     pairs = {frozenset(call.args[:2]) for call in get_p2p.call_args_list}
     assert pairs == {
         frozenset((a, b)) for a in (4, 5, 6, 7) for b in (4, 5, 6, 7) if a < b
@@ -119,13 +122,19 @@ def test_frontend_uses_selected_physical_devices(topology, monkeypatch, caplog):
     monkeypatch.setattr(
         car.current_platform, "is_pcie_switch_connected", lambda _: True
     )
-    assert frontend_interconnect_mode(device_ids=(0, 1, 2, 3)) == "pex_p2p"
+    assert (
+        frontend_interconnect_mode(tensor_parallel_size=4, device_ids=(0, 1, 2, 3))
+        == "pex_p2p"
+    )
     assert "do not form a 6/6 direct NVLink mesh" in caplog.text
     # Four PCIe GPUs not under one switch: the workers use NCCL.
     monkeypatch.setattr(
         car.current_platform, "is_pcie_switch_connected", lambda _: False
     )
-    assert frontend_interconnect_mode(device_ids=(0, 1, 2, 3)) == "no_p2p"
+    assert (
+        frontend_interconnect_mode(tensor_parallel_size=4, device_ids=(0, 1, 2, 3))
+        == "no_p2p"
+    )
 
 
 def test_frontend_numeric_subset_needs_pci_bus_order(topology, monkeypatch):
@@ -140,7 +149,10 @@ def test_frontend_numeric_subset_needs_pci_bus_order(topology, monkeypatch):
     get_p2p = Mock(side_effect=topology.nvml.nvmlDeviceGetP2PStatus)
     monkeypatch.setattr(topology.nvml, "nvmlDeviceGetP2PStatus", get_p2p)
     topology.nvml.nvlink = True
-    assert frontend_interconnect_mode(device_ids=(0, 1, 2, 3)) == "pex_p2p"
+    assert (
+        frontend_interconnect_mode(tensor_parallel_size=4, device_ids=(0, 1, 2, 3))
+        == "pex_p2p"
+    )
     get_p2p.assert_not_called()
     uuids = ("GPU-a", "GPU-b", "GPU-c", "GPU-d")
     monkeypatch.setattr(
@@ -148,15 +160,24 @@ def test_frontend_numeric_subset_needs_pci_bus_order(topology, monkeypatch):
     )
     monkeypatch.setattr(topology.nvml, "nvmlDeviceGetIndex", int, raising=False)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", ",".join(uuids))
-    assert frontend_interconnect_mode(device_ids=(0, 1, 2, 3)) == "nvlink"
+    assert (
+        frontend_interconnect_mode(tensor_parallel_size=4, device_ids=(0, 1, 2, 3))
+        == "nvlink"
+    )
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     monkeypatch.setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
-    assert frontend_interconnect_mode(device_ids=(0, 1, 2, 3)) == "nvlink"
+    assert (
+        frontend_interconnect_mode(tensor_parallel_size=4, device_ids=(0, 1, 2, 3))
+        == "nvlink"
+    )
 
 
 def test_nvlink_candidate_drops_hc_ll_after_failed_p2p(topology, monkeypatch):
     topology.nvml.nvlink = True
-    assert frontend_interconnect_mode(device_ids=(0, 1, 2, 3)) == "nvlink"
+    assert (
+        frontend_interconnect_mode(tensor_parallel_size=4, device_ids=(0, 1, 2, 3))
+        == "nvlink"
+    )
     monkeypatch.setattr(car, "_sm70_hc_ll_requested", lambda: True)
     assert resolve().hc_ll_requested
     topology.driver.return_value = False
@@ -364,7 +385,10 @@ def test_profile_hooks_without_nvml_stay_off(topology, monkeypatch):
     assert _select_sm70_interconnect((), False).mode == "upstream"
     assert _select_sm70_interconnect((0, 1, 2, 3), False).mode == "no_p2p"
     # The workers fail the same query and also fall back to NCCL.
-    assert frontend_interconnect_mode(device_ids=(0, 1, 2, 3)) == "no_p2p"
+    assert (
+        frontend_interconnect_mode(tensor_parallel_size=4, device_ids=(0, 1, 2, 3))
+        == "no_p2p"
+    )
 
 
 def test_force_pex_bypasses_topology_but_not_fresh_probe(topology, monkeypatch):

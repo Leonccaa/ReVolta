@@ -258,6 +258,7 @@ def test_disabled_and_batch_invariant_fall_back(cuda_weights, monkeypatch):
     x = torch.randn(2, 2560, device="cuda", dtype=torch.float16)
     for enabled, invariant in (("0", "0"), ("1", "1")):
         monkeypatch.setenv("VLLM_SM70_QWEN38_BATCH_FASTPATH", enabled)
+        monkeypatch.setenv("VLLM_SM70_QWEN38_GDN_INPUT_BATCH", enabled)
         monkeypatch.setenv("VLLM_BATCH_INVARIANT", invariant)
         assert not _can_use_packed_gdn_input(x, pq, pb)
         for actual, expected in zip(
@@ -293,10 +294,20 @@ def test_wide_target_gdn_dispatch(monkeypatch, m, enabled, compiling, verify):
 
     no_pack = m == 3 and enabled and compiling and not verify
     monkeypatch.setenv("VLLM_SM70_QWEN38_GDN_NO_PACK", "1" if no_pack else "0")
+    monkeypatch.setenv("VLLM_SM70_QWEN38_GDN_INPUT_BATCH", "1")
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
     monkeypatch.setattr(gemv.current_platform, "is_device_capability", lambda *_: True)
     monkeypatch.setattr(gemv, "is_sm70_decode_graph_compiling", lambda: compiling)
     monkeypatch.setattr(gemv, "_runtime_ok", lambda *_: False)
+    monkeypatch.setattr(
+        gemv,
+        "_split_gdn_projection_outputs",
+        lambda qkvz, ba: tuple(
+            part.contiguous()
+            for part in (*qkvz.split((2560, 1536), dim=-1), *ba.split(12, dim=-1))
+        ),
+    )
     native, batch = Mock(), Mock()
     monkeypatch.setattr(
         torch.ops._C, "qwen38_gdn_input_mtp_batch_sm70_out", native, raising=False

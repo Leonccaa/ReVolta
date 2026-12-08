@@ -599,6 +599,159 @@ def test_aborted_job_leaves_its_handover_freeable(report_first):
     assert "tail-image" in manager.freeable
 
 
+def _encoding_for_main(lane_kwargs=None):
+    scheduler = _scheduler(lane_kwargs={"multimodal": True, **(lane_kwargs or {})})
+    scheduler.lane.encoder_cache_manager = scheduler.encoder_cache_manager
+    return scheduler
+
+
+@pytest.mark.parametrize(
+    "case", ["short", "end_at_start", "prompt_logprobs", "preempted", "exact_end"]
+)
+def test_lane_encodes_first_for_a_request_it_does_not_prefill(case):
+    """A request the lane does not prefill waits, without blocks, for a job
+    that only encodes its inputs; once every rank has reported it, the main
+    path prefills it and encodes nothing."""
+    from vllm.multimodal.inputs import PlaceholderRange
+
+    scheduler = _encoding_for_main()
+    if case == "end_at_start":
+        # With Mamba align caching and a drafter, a short prompt's lane end
+        # falls back to its start.
+        lane = scheduler.lane
+        lane.mamba_align, lane.mamba_state_block_size, lane.use_eagle = (
+            True,
+            256,
+            True,
+        )
+    if case == "exact_end":
+        manager = scheduler.kv_cache_manager
+        exact_end = manager.coordinator.exact_end
+        extend = manager.extend_exact_end
+
+        def extend_with_hit(request, blocks, hit):
+            out = extend(request, blocks, hit)
+            exact_end.hits[request.request_id] = SimpleNamespace(
+                hit_requests={request.request_id}
+            )
+            return out
+
+        manager.extend_exact_end = extend_with_hit
+        exact_end.consume = lambda request: exact_end.hits.pop(request.request_id, None)
+    if case == "prompt_logprobs":
+        (request,) = create_requests(
+            1,
+            num_tokens=LONG,
+            prompt_logprobs=1,
+            req_ids=["L"],
+            mm_hashes_list=[["L-image"]],
+            mm_positions=[[PlaceholderRange(offset=100, length=20)]],
+        )
+    else:
+        # Under one lane chunk: the lane cannot prefill it.
+        short = case in ("short", "end_at_start")
+        request = _image(num_tokens=200 if short else LONG)
+    scheduler.add_request(request)
+    if case == "preempted":
+        request.status = RequestStatus.PREEMPTED
+    status = request.status
+    pool = scheduler.kv_cache_manager.block_pool
+    free = pool.get_num_free_blocks()
+
+    out = _step(scheduler)
+
+    (job,) = out.lane_jobs
+    assert job.end == job.new_req.num_computed_tokens == 0
+    assert job.handover == (0,)
+    assert request.status == RequestStatus.WAITING_FOR_LANE
+    assert request.request_id not in out.num_scheduled_tokens
+    assert pool.get_num_free_blocks() == free
+    assert request not in scheduler._inflight_prefills
+    # Waits while no rank has reported.
+    out = _step(scheduler, LaneReport(finished={job.job_id}))
+    assert request.request_id not in out.num_scheduled_tokens
+
+    out = _step(scheduler)
+
+    assert not out.lane_jobs
+    assert out.num_scheduled_tokens[request.request_id] == request.num_prompt_tokens
+    assert request.request_id not in out.scheduled_encoder_inputs
+    resumed = [r.req_id for r in out.scheduled_new_reqs]
+    assert (request.request_id in resumed) == (status == RequestStatus.WAITING)
+    assert not scheduler.lane.jobs and not scheduler.lane.job_of_request
+
+
+def test_main_path_keeps_what_it_has_for_a_request_the_lane_does_not_prefill():
+    """No job when the main path's encoder cache has every input; the request
+    keeps them there until it has computed them."""
+    scheduler = _encoding_for_main()
+    manager = scheduler.encoder_cache_manager
+    manager.cached["L-image"] = set()
+    manager.num_embeds_by_hash["L-image"] = 20
+    manager.freeable["L-image"] = 20
+    request = _image(num_tokens=200)
+    assert not scheduler.lane.encode_first(request, 0)
+    assert manager.cached["L-image"] == {"L"}
+    assert "L-image" not in manager.freeable
+    scheduler.add_request(request)
+
+    out = _step(scheduler)
+
+    assert not out.lane_jobs
+    assert request.request_id in out.num_scheduled_tokens
+    assert request.request_id not in out.scheduled_encoder_inputs
+
+
+def test_request_waits_for_the_lane_to_encode_first():
+    """With the lane full, the request waits for the lane; the main path does
+    not encode it meanwhile."""
+    scheduler = _encoding_for_main({"max_jobs": 1})
+    scheduler.add_request(_long("first"))
+    (first,) = _step(scheduler).lane_jobs
+    request = _image(num_tokens=200)
+    scheduler.add_request(request)
+
+    out = _step(scheduler)
+    assert not out.lane_jobs
+    assert request.status == RequestStatus.WAITING
+    assert request in scheduler.skipped_waiting
+    assert request.request_id not in out.num_scheduled_tokens
+
+    _step(scheduler, LaneReport(finished={first.job_id}))
+    (job,) = _step(scheduler).lane_jobs
+    assert job.new_req.req_id == request.request_id
+    assert job.end == job.new_req.num_computed_tokens
+
+
+def test_jobs_that_only_encode_count_against_multimodal_max_jobs():
+    scheduler = _encoding_for_main({"max_jobs": 4, "multimodal_max_jobs": 2})
+    for req_id in ("a", "b", "c"):
+        scheduler.add_request(_image(req_id, num_tokens=200))
+
+    jobs = _step(scheduler).lane_jobs
+    assert [job.new_req.req_id for job in jobs] == ["a", "b"]
+
+
+@pytest.mark.parametrize("report_first", [False, True])
+def test_aborted_request_frees_what_its_job_encoded(report_first):
+    scheduler = _encoding_for_main()
+    request = _image(num_tokens=200)
+    scheduler.add_request(request)
+    (job,) = _step(scheduler).lane_jobs
+    manager = scheduler.encoder_cache_manager
+    if report_first:
+        scheduler.lane.update(LaneReport(finished={job.job_id}))
+    scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+    if not report_first:
+        assert request.request_id in scheduler.requests
+        _step(scheduler, LaneReport(finished={job.job_id}))
+
+    assert request.request_id not in scheduler.requests
+    assert not scheduler.lane.jobs and not scheduler.lane.job_of_request
+    assert manager.cached["L-image"] == set()
+    assert "L-image" in manager.freeable
+
+
 def test_image_takes_the_main_path_once_the_lane_is_off():
     """A lane that turned itself off (or never started) leaves no prompt
     waiting for it."""

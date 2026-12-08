@@ -51,7 +51,7 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheGroupSpec
     from vllm.v1.metrics.store import StoreMetrics
     from vllm.v1.outputs import ModelRunnerOutput
-    from vllm.v1.request import Request
+    from vllm.v1.request import Request, RequestStatus
 
 logger = init_logger(__name__)
 
@@ -65,8 +65,12 @@ class _LaneJobState:
     issued_at: float
     # Every rank has reported the job.
     settled: bool = False
-    # Images or video left to encode: the lane runs one such job at a time.
+    # Images or video left to encode: the lane runs multimodal_max_jobs such
+    # jobs at a time.
     encodes: bool = False
+    # A job that only encodes for the main path: the status its request
+    # resumes with.
+    resume: RequestStatus | None = None
     aborted: bool = False
     settled_at: float = 0.0
     # Main-path steps that ran while the job was in flight.
@@ -252,13 +256,7 @@ class PrefillLaneScheduler:
             is None
         ):
             return None
-        # Jobs every rank has reported no longer hold a lane slot, even while
-        # their requests wait to go back to the main path.
-        running = [state for state in self.jobs.values() if not state.settled]
-        if len(running) >= self.max_jobs or (
-            encodes
-            and sum(state.encodes for state in running) >= self.multimodal_max_jobs
-        ):
+        if self._full(encodes):
             self.deferred = encodes
             return None
         if self.host_pool is not None:
@@ -267,6 +265,62 @@ class PrefillLaneScheduler:
                 return None
             self._hot_ids = self.host_pool.lend_lane(self._next_job_id, num_blocks)
         return end
+
+    def _full(self, encodes: bool) -> bool:
+        """Whether a job (one with inputs to encode when ``encodes``) waits
+        for the lane. Jobs every rank has reported no longer hold a lane
+        slot, even while their requests wait to go back to the main path."""
+        running = [state for state in self.jobs.values() if not state.settled]
+        return len(running) >= self.max_jobs or (
+            encodes
+            and sum(state.encodes for state in running) >= self.multimodal_max_jobs
+        )
+
+    def encode_first(self, request: Request, num_computed_tokens: int) -> bool:
+        """When the lane encodes for the main path, a request the lane does
+        not prefill has it encode instead of the main path: True when the
+        request has inputs from ``num_computed_tokens`` on that the main
+        path's encoder cache lacks. It then waits for a job that only encodes
+        them, issued here (no blocks; ``deferred`` is set when the request
+        waits for the lane first), and goes back to its status once every
+        rank has reported the job. Otherwise the request keeps the outputs it
+        needs in that cache, so none is evicted before the main path reaches
+        it."""
+        self.deferred = False
+        manager = self.encoder_cache_manager
+        if manager is None or self.unsupported_reason is not None:
+            return False
+        handover = self._handover(request, num_computed_tokens)
+        if not handover:
+            for i, feature in enumerate(request.mm_features):
+                pos = feature.mm_position
+                if pos.offset + pos.length > num_computed_tokens:
+                    manager.check_and_update_cache(request, i)
+            return False
+        if self._full(True):
+            self.deferred = True
+            return True
+        new_req = NewRequestData.from_request(request, ())
+        new_req.num_computed_tokens = num_computed_tokens
+        job = LaneJob(
+            job_id=self._next_job_id,
+            new_req=new_req,
+            end=num_computed_tokens,
+            handover=handover,
+        )
+        self._next_job_id += 1
+        self.jobs[job.job_id] = _LaneJobState(
+            job=job,
+            request=request,
+            start=num_computed_tokens,
+            issued_at=time.monotonic(),
+            encodes=True,
+            resume=request.status,
+        )
+        self.job_of_request[request.request_id] = job.job_id
+        self._pending.append(job)
+        self.stats.jobs += 1
+        return True
 
     def _hot_blocks(self, request: Request, end: int) -> int | None:
         """Shared-region IDs to lend a job ending at ``end``: enough for all
@@ -369,7 +423,7 @@ class PrefillLaneScheduler:
                 self._settle_replica_writes(
                     state, report.replica_write_hashes.pop(job_id)
                 )
-            if self.host_pool is not None:
+            if self.host_pool is not None and state.resume is None:
                 # Every rank's lane is done with the job's hot slots.
                 self.host_pool.return_lane(job_id)
             self._log_settled(state)
@@ -399,18 +453,24 @@ class PrefillLaneScheduler:
 
         _log_replica_write_differences(hashes, metrics, job_id=state.job.job_id)
 
-    def promote(self, request: Request, kv_cache_manager: KVCacheManager) -> bool:
+    def promote(
+        self, request: Request, kv_cache_manager: KVCacheManager
+    ) -> RequestStatus | None:
         """Return a request whose job every rank has reported to the main
-        path. False while the job is still running."""
+        path: the status it resumes with. None while the job is still
+        running."""
+        from vllm.v1.request import RequestStatus
+
         state = self.jobs[self.job_of_request[request.request_id]]
         if not state.settled:
-            return False
+            return None
         del self.jobs[state.job.job_id]
         del self.job_of_request[request.request_id]
-        kv_cache_manager.cache_blocks(request, state.job.end)
-        request.num_computed_tokens = state.job.end
+        if state.resume is None:
+            kv_cache_manager.cache_blocks(request, state.job.end)
+            request.num_computed_tokens = state.job.end
         self._hand_over(state)
-        return True
+        return state.resume or RequestStatus.WAITING
 
     def abort(self, request: Request) -> bool:
         """Drop an aborted request's job. True when its blocks must wait for

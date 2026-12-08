@@ -1510,6 +1510,20 @@ class Scheduler(SchedulerInterface):
                         request_queue.pop_request()
                         step_skipped_waiting.prepend_request(request)
                         continue
+                if (
+                    lane_end is None
+                    and self.lane is not None
+                    and request.has_encoder_inputs
+                    and not load_kv_async
+                    and self.lane.encode_first(request, num_computed_tokens)
+                ):
+                    # The lane encodes the inputs first (or the request waits
+                    # for a lane slot to); the main path encodes none.
+                    request_queue.pop_request()
+                    if not self.lane.deferred:
+                        request.status = RequestStatus.WAITING_FOR_LANE
+                    step_skipped_waiting.prepend_request(request)
+                    continue
 
                 # Use the KV frontier for both new and resumed requests. After
                 # the lane's decision: a request waiting for the lane does not
@@ -4272,11 +4286,12 @@ class Scheduler(SchedulerInterface):
 
         if request.status == RequestStatus.WAITING_FOR_LANE:
             assert self.lane is not None
-            if not self.lane.promote(request, self.kv_cache_manager):
+            status = self.lane.promote(request, self.kv_cache_manager)
+            if status is None:
                 return False
             if request.num_computed_tokens == 0:
                 self._inflight_prefills.discard(request)
-            request.status = RequestStatus.WAITING
+            request.status = status
             return True
 
         raise AssertionError(

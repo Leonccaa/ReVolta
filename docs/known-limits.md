@@ -140,6 +140,7 @@ Release retrieval was tested at 211K tokens, and the production build retrieved 
 - On by default for Qwen4-35B-A3B and Qwen3.8 Flash-Next; `--prefill-lane-config '{"enabled": false}'` turns it off. Where it cannot run (no CUDA peer access, the PLE CPU offload worker, and the other cases in [Prefill lane](prefill-lane.md#on-by-default)), or where the KV cache would not hold one `--max-model-len` request with it, it turns itself off at start-up and logs why. Turned on explicitly with `'{"enabled": true}'`, start-up fails there instead, with the reason and what to change.
 - A lane job that fails while serving stops the engine; see [Prefill lane](prefill-lane.md#a-lane-job-that-fails-stops-the-server).
 - Not measured on NVLink with the turn-taking build, nor on 16 GB cards; see [Prefill lane](prefill-lane.md#pcie-and-nvlink).
+- Some long prompts stay on the main path (multimodal, prompt embeddings, pooling, prompt logprobs, a shared prefix that ends inside the prompt before it is cached); they are prefilled correctly but in main-path steps, so their first token comes later than through the lane. See [Prefill lane](prefill-lane.md#options).
 
 ## See also
 

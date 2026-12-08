@@ -151,7 +151,7 @@ class PrefillLaneConfig:
     request slots, so max_num_seqs bounds them anyway; None (the default)
     leaves that as the only bound. More jobs take turns, so each long prompt's
     first token comes later; with Active Host KV each running job also
-    borrows hot slots from the main path's hot pool (``host_hot_lend``)."""
+    borrows hot slots from the main path's hot pool."""
 
     hang_timeout_s: float | None = Field(default=None, ge=0)
     """Debug check, on by default in release candidates: a lane chunk still

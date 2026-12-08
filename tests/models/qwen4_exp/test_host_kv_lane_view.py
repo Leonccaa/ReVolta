@@ -17,6 +17,7 @@ import pytest
 import torch
 
 from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryRunnerView
+from vllm.v1.lane.prefill import PrefillLaneRunner
 
 from .test_host_kv_forward import _cpu_kernels as _forward_cpu_kernels  # noqa: F401
 from .test_host_kv_history import (
@@ -144,11 +145,13 @@ class LaneEngine(SharedEngine, UnionEngine):
 
     # -- scheduler and worker step heads around a lane job ------------------
     def admit(self, req, end, num_lent):
+        """Admit a lane job; return the IDs lent to it."""
         self.ensure_blocks(req, end)  # allocate, claim, zero, begin
-        self.lent = [self.free.pop(0) for _ in range(num_lent)]
-        self.main_store.apply_roles([], self.lent)
+        lent = [self.free.pop(0) for _ in range(num_lent)]
+        self.lent += lent
+        self.main_store.apply_roles([], lent)
         self.main_store.set_step_plan(self.hot_slots(), None)
-        self.view.begin_job(self.lent)
+        return lent
 
     def settle(self):
         self.main_store.apply_roles(self.lent, [])
@@ -164,7 +167,7 @@ class LaneEngine(SharedEngine, UnionEngine):
 def run_interleaved(engine: LaneEngine, *, end=120, chunk=20, num_lent=6):
     _history(engine, reqs=("a",), lengths=(90,))
     engine.decode("a")
-    engine.admit("L", end, num_lent)
+    engine.view.begin_job(engine.admit("L", end, num_lent))
     for lo in range(0, end, chunk):
         hi = min(lo + chunk, end)
         lane_before = _snapshot(engine.view)
@@ -194,6 +197,58 @@ def test_lane_view_interleaves_with_the_main_store(e4m3):
     engine = run_interleaved(LaneEngine(shape, seed=5))
     levels = {r.level for r in engine.results}
     assert "l2" in levels or "l3_groups" in levels or len(levels) > 1
+
+
+def run_lane_jobs(order, *, lent=(8, 5), end=120, chunk=20):
+    """Lane jobs "A" and "B", lent ``lent`` hot IDs, forward by forward in
+    ``order`` on the lane view, switched as the lane runner switches them.
+    Returns each forward's gather levels and its job's state after it."""
+    engine = LaneEngine(
+        _shared_shape(blocks=60, prefill_gather="union", staged_writethrough=True),
+        seed=5,
+    )
+    runner = object.__new__(PrefillLaneRunner)
+    runner.host_history = engine.view
+    runner._host_job, runner._host_saved = None, {}
+    jobs = {name: (job_id, engine.admit(name, end, n)) for job_id, (name, n) in
+            enumerate(zip("AB", lent))}  # fmt: skip
+    done = dict.fromkeys(jobs, 0)
+    out = {}
+    for name in order:
+        job_id, hot_ids = jobs[name]
+        lo = done[name]
+        hi = done[name] = min(lo + chunk, end)
+        # A forward's data does not depend on what ran before it.
+        engine.gen.manual_seed(1000 * job_id + lo)
+        engine.rng.seed(1000 * job_id + lo)
+        with engine.lane():
+            runner.enter_job(job_id, hot_ids)
+            engine.write(name, list(range(lo, hi)))
+            result, _ = engine.union_step([(name, q) for q in range(lo, hi)])
+        view = engine.view
+        out[name, lo] = (
+            result.level,
+            result.spans,
+            view.available_slots,
+            *(_raw(getattr(view, n)) for n in view._JOB_STATE),
+        )
+    assert all(n == end for n in done.values())
+    return out
+
+
+def test_jobs_with_different_hot_slots_take_turns_as_they_run_alone():
+    # A→B→A…: each forward resumes its job's own hot-pool state and capacity,
+    # so taking turns matches running A, then B, chunk for chunk (both arms
+    # of every forward are also checked against the GPU arm bit for bit).
+    turns = run_lane_jobs("AB" * 6)
+    alone = run_lane_jobs("A" * 6 + "B" * 6)
+    assert turns.keys() == alone.keys()
+    for key, got in turns.items():
+        want = alone[key]
+        assert got[:3] == want[:3], key
+        for a, b in zip(got[3:], want[3:]):
+            assert torch.equal(a, b), key
+    assert {turns["A", 0][2], turns["B", 0][2]} == {8 * K, 5 * K}
 
 
 def test_begin_job_frees_only_the_lent_slots():

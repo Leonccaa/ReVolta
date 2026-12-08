@@ -335,7 +335,7 @@ class _CommTimer:
 class PrefillLaneRunner(GPUModelRunner):
     """Model runner for the prefill lane; runs only on the lane thread."""
 
-    # Sizes the full tier runs as piecewise CUDA graphs (none: eager).
+    # The lane view's compile configuration (none without the view).
     graph_sizes: frozenset[int] = frozenset()
     # The lane view's compile configuration, with graphs.
     graph_compilation: CompilationConfig | None = None
@@ -407,10 +407,7 @@ class PrefillLaneRunner(GPUModelRunner):
         self._hc_sp_enabled = False
         prepare_lane_sp = getattr(self.model, "prepare_hc_sp_lane_model", None)
         if main._hc_sp_enabled and prepare_lane_sp is not None:
-            if self.graph_sizes:
-                self.graph_compilation = prepare_lane_sp(sorted(self.graph_sizes))
-            else:
-                prepare_lane_sp()
+            self.graph_compilation = prepare_lane_sp(sorted(self.graph_sizes))
             self._hc_sp_enabled = True
         if self.speculator is not None:
             spec, main_spec = self.speculator, main.speculator

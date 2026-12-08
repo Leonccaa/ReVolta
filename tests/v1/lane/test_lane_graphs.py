@@ -371,10 +371,9 @@ def test_lane_view_built_with_the_graph_sizes(monkeypatch, sizes):
     runner.device = torch.device("cpu")
     monkeypatch.setattr(prefill, "init_model_state", lambda *a: SimpleNamespace())
     runner.load_model()
-    # Without sizes, the view is built as before.
-    expected: list[tuple] = [([1072, 2144],)] if sizes else [()]
-    assert calls == expected
-    assert runner.graph_compilation == ("lane config" if sizes else None)
+    # Without sizes, the view is built as before (eager).
+    assert calls == [(sorted(sizes),)]
+    assert runner.graph_compilation == "lane config"
 
 
 def test_lane_shutdown_frees_its_graphs(monkeypatch):

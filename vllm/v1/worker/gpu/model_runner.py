@@ -1206,25 +1206,40 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         assert self.pooling_runner is not None
         self.pooling_runner.dummy_pooler_run(hidden_states)
 
+    _profile_num_tokens: int | None = None
+
     @property
     def profile_num_tokens(self) -> int:
-        """The largest forward of a main-path step. With the prefill lane on,
-        the scheduler's step (PrefillLaneConfig.main_step_tokens, or a given
+        """The largest forward of a main-path step, which memory profiling
+        and the warm-ups after the KV cache run. With the prefill lane on, the
+        scheduler's step (PrefillLaneConfig.main_step_tokens, or a given
         max_num_scheduled_tokens) plus the draft slots a speculative method
-        may add; else max_num_batched_tokens."""
-        if not self.vllm_config.prefill_lane_config.enabled:
-            return self.max_num_tokens
+        may add, padded to the CUDA graph size a step of it would run as;
+        else max_num_batched_tokens. Fixed at its first use (profiling), so a
+        lane that turns itself off later leaves it as profiled."""
+        if self._profile_num_tokens is not None:
+            return self._profile_num_tokens
+        num_tokens = self.max_num_tokens
         scheduled = self.scheduler_config.max_num_scheduled_tokens
-        if scheduled is None:
-            return self.max_num_tokens
-        spec = self.vllm_config.speculative_config
-        slots = 0
-        if spec is not None:
-            slots = (
-                spec.max_num_new_target_slots_for_drafting
-                * self.scheduler_config.max_num_seqs
-            )
-        return min(self.max_num_tokens, scheduled + slots)
+        if self.vllm_config.prefill_lane_config.enabled and scheduled is not None:
+            spec = self.vllm_config.speculative_config
+            slots = 0
+            if spec is not None:
+                slots = (
+                    spec.max_num_new_target_slots_for_drafting
+                    * self.scheduler_config.max_num_seqs
+                )
+            num_tokens = min(num_tokens, scheduled + slots)
+            compilation = self.vllm_config.compilation_config
+            if compilation.cudagraph_mode != CUDAGraphMode.NONE:
+                padded = [
+                    size
+                    for size in compilation.cudagraph_capture_sizes or ()
+                    if num_tokens <= size <= self.max_num_tokens
+                ]
+                num_tokens = min(padded, default=num_tokens)
+        self._profile_num_tokens = num_tokens
+        return num_tokens
 
     @torch.inference_mode()
     def profile_run(self) -> None:

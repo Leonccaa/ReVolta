@@ -195,27 +195,27 @@ class PrefillLaneScheduler:
         # encoder and cannot read the main path's encoder cache), prompt
         # embeddings, pooling, prompt logprobs.
         if request.mm_features:
-            return self._main_path("multimodal")
+            return self._main_path(request, "multimodal")
         if request.prompt_embeds is not None:
-            return self._main_path("prompt embeddings")
+            return self._main_path(request, "prompt embeddings")
         if request.sampling_params is None:
-            return self._main_path("pooling")
+            return self._main_path(request, "pooling")
         if request.sampling_params.prompt_logprobs is not None:
-            return self._main_path("prompt logprobs")
+            return self._main_path(request, "prompt logprobs")
         # Jobs every rank has reported no longer hold a lane slot, even while
         # their requests wait to go back to the main path.
         if sum(not state.settled for state in self.jobs.values()) >= self.max_jobs:
-            return self._main_path("lane full")
+            return self._main_path(request, "lane full")
         if self.mamba_align:
             # The normal path checkpoints the state at the shared prefix; the
             # lane only leaves the state at its end.
             block_size = self.mamba_state_block_size
             junction = request.shared_prefix_boundary // block_size * block_size
             if num_computed_tokens < junction < end:
-                return self._main_path("shared prefix boundary")
+                return self._main_path(request, "shared prefix boundary")
             interval = self.retention_interval
             if interval and (num_computed_tokens // interval + 1) * interval < end:
-                return self._main_path("retention interval")
+                return self._main_path(request, "retention interval")
         state_block_size = self.mamba_state_block_size if self.mamba_align else None
         if (
             plan_chunks(
@@ -226,7 +226,7 @@ class PrefillLaneScheduler:
             )
             is None
         ):
-            return self._main_path("no chunk plan")
+            return self._main_path(request, "no chunk plan")
         if self.host_pool is not None:
             num_blocks = self._hot_blocks(request, end)
             if num_blocks is None:
@@ -235,14 +235,17 @@ class PrefillLaneScheduler:
                 # none, waiting would not free any, so it takes the main path.
                 if any(not state.settled for state in self.jobs.values()):
                     return LANE_WAIT
-                return self._main_path("hot region")
+                return self._main_path(request, "hot region")
             self._hot_ids = self.host_pool.lend_lane(self._next_job_id, num_blocks)
         return end
 
-    def _main_path(self, reason: str) -> int | None:
-        """Count a long prompt that takes the main path; admit's None."""
-        counts = self.stats.main_path
-        counts[reason] = counts.get(reason, 0) + 1
+    def _main_path(self, request: Request, reason: str) -> int | None:
+        """Count a long prompt that takes the main path, once per request
+        (admit runs again while it waits for KV blocks); admit's None."""
+        if getattr(request, "_lane_main_path", None) != reason:
+            request._lane_main_path = reason  # type: ignore[attr-defined]
+            counts = self.stats.main_path
+            counts[reason] = counts.get(reason, 0) + 1
         return None
 
     def _hot_blocks(self, request: Request, end: int) -> int | None:

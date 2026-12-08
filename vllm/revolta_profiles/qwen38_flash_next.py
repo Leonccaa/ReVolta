@@ -81,7 +81,8 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
             # Qwen4-35B profile.
             "post_kv_reserve_mib": 64,
             # The main path's step: one 1632-token state block beside 16
-            # decodes with up to 7 draft tokens; see the Qwen4-35B profile.
+            # decodes, with room for 7 draft tokens each; see the Qwen4-35B
+            # profile.
             "main_step_tokens": 1632 + 16 * 8,
             "min_prompt_tokens": 2 * 1632,
         }

@@ -965,6 +965,11 @@ class Worker(WorkerBase):
                 if not any(x in compile_range for x in all_sizes):
                     warmup_sizes.append(compile_range.end)
 
+        # Not beyond the main path's largest step, which memory profiling ran
+        # (smaller with the prefill lane on): the main path runs no larger.
+        step = getattr(self.model_runner, "profile_num_tokens", None)
+        if step is not None:
+            warmup_sizes = sorted({min(size, step) for size in warmup_sizes})
         # We skip EPLB here since we don't want to record dummy metrics
         for size in sorted(warmup_sizes, reverse=True):
             logger.info("Compile and warming up model for size %d", size)

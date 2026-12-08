@@ -1515,11 +1515,10 @@ class Scheduler(SchedulerInterface):
                 ):
                     lane_end = self.lane.admit(request, num_computed_tokens)
                     if lane_end == LANE_WAIT:
-                        # The lane cannot take it yet (host KV hot region):
-                        # it waits for the lane, keeping its place.
-                        request_queue.pop_request()
-                        step_skipped_waiting.prepend_request(request)
-                        continue
+                        # The lane cannot take it yet (host KV hot region): it
+                        # waits for the lane at the head of the queue, and no
+                        # later request is admitted before it.
+                        break
                 # Blocks are allocated now; their tokens are computed later.
                 parked = load_kv_async or lane_end is not None
 

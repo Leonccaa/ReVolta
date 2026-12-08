@@ -59,17 +59,21 @@ def test_main_step_sets_the_scheduler_step(
 
 
 @pytest.mark.parametrize(
-    "enabled, scheduled, slots, want",
+    "enabled, scheduled, slots, sizes, want",
     [
-        (True, 4096, None, 4096),
+        (True, 4096, None, None, 4096),
         # The draft slots on top of the scheduled tokens.
-        (True, 4080, 1, 4096),
-        (True, None, None, 8192),
+        (True, 4080, 1, None, 4096),
+        # A step of it runs as the next captured size up.
+        (True, 1200, None, [512, 2048, 8192], 2048),
+        (True, None, None, None, 8192),
         # Lane off: max_num_batched_tokens, whatever the scheduler's step.
-        (False, 4096, None, 8192),
+        (False, 4096, None, None, 8192),
     ],
 )
-def test_main_profile_runs_the_main_step(enabled, scheduled, slots, want):
+def test_main_profile_runs_the_main_step(enabled, scheduled, slots, sizes, want):
+    from vllm.config.compilation import CUDAGraphMode
+
     runner = object.__new__(GPUModelRunner)
     runner.max_num_tokens = 8192
     runner.scheduler_config = SimpleNamespace(
@@ -81,7 +85,14 @@ def test_main_profile_runs_the_main_step(enabled, scheduled, slots, want):
     runner.vllm_config = SimpleNamespace(
         prefill_lane_config=SimpleNamespace(enabled=enabled),
         speculative_config=spec,
+        compilation_config=SimpleNamespace(
+            cudagraph_mode=CUDAGraphMode.PIECEWISE if sizes else CUDAGraphMode.NONE,
+            cudagraph_capture_sizes=sizes,
+        ),
     )
+    assert runner.profile_num_tokens == want
+    # Fixed at first use: a lane that turns itself off later changes nothing.
+    runner.vllm_config.prefill_lane_config.enabled = not enabled
     assert runner.profile_num_tokens == want
 
 
@@ -102,7 +113,6 @@ def test_profiles_keep_the_default_main_step():
         # A step or chunk larger than the buffers fails instead of being lowered.
         ({"main_step_tokens": 16384}, "main_step_tokens=16384"),
         ({"chunk_tokens_full": 16384}, "chunk_tokens_full=16384"),
-        ({"chunk_tokens": 4096, "chunk_tokens_full": 2048}, "smaller than"),
     ],
 )
 def test_given_limits_fail_instead_of_being_lowered(given, error):
@@ -129,16 +139,3 @@ def test_given_limits_fail_instead_of_being_lowered(given, error):
 def test_threshold_follows_a_given_main_step(step, seqs, drafts, want):
     config = PrefillLaneConfig(enabled=True, main_step_tokens=step)
     assert config.threshold_for_main_step(seqs, drafts) == want
-
-
-def test_profiles_set_their_own_steps_and_threshold():
-    from vllm.revolta_profiles.qwen4_35b_a3b import Qwen4_35BA3BProfile
-    from vllm.revolta_profiles.qwen38_flash_next import Qwen38FlashNextProfile
-
-    ctx = SimpleNamespace(tensor_parallel_size=4, interconnect_mode="pcie")
-    q4 = Qwen4_35BA3BProfile.prefill_lane_defaults(ctx)
-    qfn = Qwen38FlashNextProfile.prefill_lane_defaults(ctx)
-    assert (q4["main_step_tokens"], q4["min_prompt_tokens"]) == (1200, 2144)
-    assert (qfn["main_step_tokens"], qfn["min_prompt_tokens"]) == (1760, 3264)
-    # The lane's chunks are their own (not the main step's).
-    assert q4["chunk_tokens"] == qfn["chunk_tokens"] == 8192

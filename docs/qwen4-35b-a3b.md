@@ -347,20 +347,21 @@ Four V100 32 GB cards on PCIe, MTP with three drafts unless noted, `--max-model-
 
 | Cards · DCP | Weights | KV | GSM8K-30 at 1 / 8 / 16 requests | Needle prompt, tokens (3 depths each) | Decode tok/s, all requests, at 1 / 8 / 16 |
 | --- | --- | --- | --- | --- | --- |
-| TP4 · 1 | FP8 | INT8 | 29 / 29 / 30 | ~25K, ~94K, ~188K | 143 / 735 / 1073 |
-| TP4 · 2 | NVFP4 | INT8 | 30 / 26 / 30 (twice) | ~25K, ~94K, ~188K | 139 / 679 / 1031 |
-| TP4 · 1 | FP8 | FP16 | 29 / 29 / 28 | ~94K | 150 / 775 / 1080 |
-| TP4 · 1, DFlash2 | FP8 | FP16 | 29 / 28 / 29 | ~94K | 114 / 488 / 635 |
-| TP4 · 2 | FP8 | FP16 | 29 / 28 / 30 | ~94K | 137 / 684 / 964 |
-| TP4 · 1 | BF16 | INT8 | 28 / 30 / – | – | – |
-| TP2 · 1 (cards 0, 1) | NVFP4 | INT8 | 28 / 29 / 29 | ~94K | 128 / 607 / 825 |
-| TP2 · 1 (cards 2, 3) | FP8 | INT8 | 30 / 28 / 27 | ~94K | 95 / 493 / 703 |
+| TP4 · 1 | FP8 | INT8 | 29 / 29–30 / 30 | ~25K, ~94K, ~188K | 143 / 735 / 1073 |
+| TP4 · 2 | NVFP4 | INT8 | 30 / 28 / 30 | ~25K, ~94K, ~188K | 139 / 679 / 1031 |
+| TP4 · 1 | FP8 | FP16 | 29–30 / 29 / 28–29 | ~94K | 150 / 775 / 1080 |
+| TP4 · 1, DFlash2 | FP8 | FP16 | 29–30 / 28–29 / 29–30 | ~94K | 114 / 488 / 635 |
+| TP4 · 2 | FP8 | FP16 | 29 / 28–29 / 30 | ~94K | 137 / 684 / 964 |
+| TP4 · 1 | BF16 | INT8 | 28–29 / 30 / – | – | – |
+| TP2 · 1 (cards 0, 1) | NVFP4 | INT8 | 28–29 / 29 / 29–30 | ~94K | 128 / 607 / 825 |
+| TP2 · 1 (cards 2, 3) | FP8 | INT8 | 30 / 28–29 / 27–29 | ~94K | 95 / 493 / 703 |
 | TP2 · 1 | FP8 | FP16 | – | ~25K | – |
 
+- GSM8K-30 is greedy without thinking. The harness of these runs missed a boxed answer with a unit inside (`\boxed{160 \text{ minutes}}`) and counted it wrong; a range gives the score as counted and with every such missed answer counted right. The TP4 DCP2 NVFP4 row is re-graded from the saved answers of a third run of that form (the first two runs counted 26 at 8 requests, with the same misses).
 - Each needle row is 3 of 3 at every listed length. The longest prompt was about 188K tokens, within the 262144 limit.
 - The two TP2 INT8 runs ran at the same time on the two halves of one machine: they check function, not speed.
 - Decode is a short prompt with 512 output tokens. The DFlash2 drafter accepts more on real text than on this prompt: 5.5 tokens per step at 1 request on the acceptance prompts (372 tok/s), against 2.9 for MTP.
-- TP4 DCP2 NVFP4 at 8 requests scored 26 of 30 in two runs, with the same wrong answers. The same model and settings with the GPU KV cache, without Host KV, gave the same four wrong answers at 8 requests and 30 of 30 at 1 and 16; at 1 request the Host KV and GPU KV answers were the same text for all 30 questions. This comes from the batch at 8 requests taking a different numerical path, not from Host KV.
+- TP4 DCP2 NVFP4 at 8 requests answered two questions wrong, the same two in every run. One of them flips between two readings in most forms and at every request count. The other appears only in this form at 8 requests: the answer reads the question differently, with complete reasoning. The same model and settings on the GPU KV cache, without Host KV, gave the same answers at 8 requests and 30 of 30 at 1 and 16; at 1 request the Host KV and GPU KV answers were the same text for all 30 questions. This is greedy decoding taking another path in that batch shape, not Host KV.
 - Host page reuse after other requests filled the host store (TP4 DCP2 FP8 INT8): 4 of 4 requests found their host pages again and gave the same text as the first time. Restoring a prefix from the host store into a fresh GPU cache was not reached in this DCP2 setup; it was checked on Qwen4 at TP4 DCP1 FP8 INT8 with an earlier build, and on Qwen3.8 Flash-Next.
 - SSD tier under the host store (TP4 DCP1 FP8 INT8, a 16 GiB host store over a 10 GiB SSD quota that stayed full): 4 of 4 sessions asked again after the host store had evicted them gave token-exact answers, reading 130 pages back from SSD; after a restart, 4 of 4 again, reading 284 pages.
 

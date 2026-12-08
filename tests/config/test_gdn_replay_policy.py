@@ -7,6 +7,7 @@ import os
 from dataclasses import asdict
 
 import pytest
+import torch
 
 from vllm import envs
 from vllm.config import (
@@ -56,6 +57,13 @@ def engine_config(monkeypatch, tmp_path):
         "is_device_capability",
         lambda capability, device_id=0: capability in (70, (7, 0)),
     )
+    # The simulated worker owns device 0. Platform checks that ask torch for
+    # the current device (is_exact_sm70_cuda_platform) must not need a GPU.
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    # A simulated CUDA worker has Triton. vLLM turns Triton off on a host
+    # without a GPU driver unless CUDA_VISIBLE_DEVICES is set (even to empty),
+    # which would make the Model Runner V2 config refuse to build.
+    monkeypatch.setattr(config_module, "HAS_TRITON", True)
 
     def build(
         hidden_size=5120,
@@ -498,7 +506,13 @@ def test_mtp_replay_worker_transport_and_graph_policy(engine_config, graph):
     assert spec.gdn_spec_state_replay
     assert spec.gdn_replay_graph_enabled() is (graph is not False)
     payload = spec.to_worker_payload()
-    assert "mtp_expert_quantization" not in payload["input"]
+    # The input keeps what the user set (nothing here); the engine-resolved
+    # expert default travels separately as a derived field.
+    assert payload["input"].get("mtp_expert_quantization") is None
+    assert spec.mtp_expert_quantization is not None
+    assert payload["derived"]["mtp_expert_quantization"] == (
+        spec.mtp_expert_quantization
+    )
     rebuilt = SpeculativeConfig.from_worker_payload(
         json.loads(json.dumps(payload)),
         target_model_config=spec.target_model_config,
@@ -507,6 +521,7 @@ def test_mtp_replay_worker_transport_and_graph_policy(engine_config, graph):
     assert rebuilt.gdn_state_replay is True
     assert rebuilt.gdn_spec_state_replay
     assert rebuilt.gdn_replay_graph_enabled() is (graph is not False)
+    assert rebuilt.mtp_expert_quantization == spec.mtp_expert_quantization
     assert rebuilt.compute_hash() == spec.compute_hash()
     assert rebuilt.to_worker_payload() == payload
     from vllm.config import replace

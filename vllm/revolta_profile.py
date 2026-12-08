@@ -43,7 +43,8 @@ def withdraw_custom_ar_defaults() -> None:
     """Under no_p2p, take back the custom all-reduce defaults and the graph
     reserve that an earlier stage wrote: EngineArgs applies the defaults
     before the placement is known, under the PCIe fallback. Explicit values
-    stay, recorded as such."""
+    stay, recorded as such. The caller then applies its defaults, which
+    exports the provenance."""
     for name in (*CUSTOM_AR_DEFAULTS, "VLLM_V2_CUDAGRAPH_MEM_MIB"):
         value = os.environ.get(name)
         if value is None:
@@ -52,7 +53,6 @@ def withdraw_custom_ar_defaults() -> None:
             del os.environ[name], _PROFILE_VALUES[name]
         elif name not in _PROFILE_VALUES and name not in _INHERITED_PROVENANCE:
             _INITIAL_ENV.setdefault(name, value)
-    _export_provenance()
 
 
 # Config defaults have their own audit namespace; never add them to the W9

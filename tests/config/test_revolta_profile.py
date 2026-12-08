@@ -1932,15 +1932,48 @@ def test_frontend_nccl_override_applies_to_tp4_only(profile, monkeypatch):
     assert profile.frontend_interconnect_mode(tensor_parallel_size=2) == "pex_p2p"
 
 
-def test_no_p2p_withdraws_earlier_custom_ar_defaults(profile):
-    # EngineArgs applied them under the PCIe fallback; VllmConfig then knew
-    # the placement.
-    profile._apply_profile_defaults(
-        {"VLLM_SM70_CAR_VMM_SAFE": "1", "VLLM_V2_CUDAGRAPH_MEM_MIB": "700"}
+def test_engineargs_cross_root_withdraws_custom_ar_defaults(
+    profile, monkeypatch, tmp_path, sm70_serving_resolution
+):
+    # Auto policy on TP4 GPUs under different PCIe roots: EngineArgs applies
+    # the defaults under the PCIe fallback, VllmConfig then sees the placement
+    # and takes the custom all-reduce defaults back.
+    from vllm import revolta_profile
+    from vllm.platforms import current_platform
+
+    monkeypatch.setattr(revolta_profile, "local_tp4_device_ids", lambda _: (0, 1, 2, 3))
+    monkeypatch.setattr(revolta_profile, "_cuda_ids_name_nvml_devices", lambda _: True)
+    monkeypatch.setattr(
+        revolta_profile,
+        "_select_sm70_interconnect",
+        lambda *_: SimpleNamespace(mode="no_p2p"),
     )
-    profile.withdraw_custom_ar_defaults()
-    assert "VLLM_SM70_CAR_VMM_SAFE" not in os.environ
-    assert "VLLM_V2_CUDAGRAPH_MEM_MIB" not in os.environ
+    monkeypatch.setattr(current_platform, "device_count", lambda: 4)
+    monkeypatch.setattr(
+        current_platform, "has_device_capability", lambda cap: cap == 70
+    )
+    monkeypatch.setattr(
+        current_platform,
+        "is_device_capability",
+        lambda cap, device_id=0: cap in (70, (7, 0)),
+    )
+    names = ("VLLM_SM70_CAR_VMM_SAFE", "VLLM_V2_CUDAGRAPH_MEM_MIB")
+    before: list[dict] = []
+    # The helper writes through the fixture's module; take back through it.
+    withdraw = profile.withdraw_custom_ar_defaults
+
+    def record_then_withdraw():
+        before.append({name: os.environ.get(name) for name in names})
+        withdraw()
+
+    monkeypatch.setattr(
+        revolta_profile, "withdraw_custom_ar_defaults", record_then_withdraw
+    )
+    args, context = hybrid_serving_args(profile, monkeypatch, tmp_path, "mtp", [], {})
+    args.create_engine_config(usage_context=context)
+    # Written before the placement was known, then taken back.
+    assert before and all(before[0].values()), before
+    assert not any(name in os.environ for name in names)
 
 
 def test_no_p2p_keeps_an_explicit_graph_reserve(profile, monkeypatch):

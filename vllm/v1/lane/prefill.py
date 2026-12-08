@@ -224,20 +224,26 @@ def _device_used(device: torch.device) -> int:
     return total - free
 
 
+def _graph_wrappers(compilation_config: CompilationConfig) -> list:
+    """The graph wrappers of the compiled view with this configuration."""
+    from vllm.compilation.cuda_graph import CUDAGraphWrapper
+
+    return [
+        w
+        for w in CUDAGraphWrapper._all_instances
+        if w.compilation_config is compilation_config
+    ]
+
+
 def _use_own_graph_pool(compilation_config: CompilationConfig) -> int:
     """Give the graphs of the compiled view with this configuration a memory
     pool of their own, before any is captured: the lane replays them while
     the main path replays its graphs from the global pool. Returns how many
     graph wrappers the view has."""
-    from vllm.compilation.cuda_graph import CUDAGraphWrapper
     from vllm.platforms import current_platform
 
     pool = current_platform.graph_pool_handle()
-    wrappers = [
-        w
-        for w in CUDAGraphWrapper._all_instances
-        if w.compilation_config is compilation_config
-    ]
+    wrappers = _graph_wrappers(compilation_config)
     for wrapper in wrappers:
         wrapper.graph_pool = pool
     return len(wrappers)
@@ -1185,3 +1191,8 @@ class PrefillLane:
         self.scope.state.clear()
         if self.runner._hc_sp_enabled:
             self.runner.model.release_hc_sp_lane_model()
+        if self.runner.graph_compilation is not None:
+            # The compile cache keeps the view's wrappers, and with them its
+            # graphs and their pool.
+            for wrapper in _graph_wrappers(self.runner.graph_compilation):
+                wrapper.clear_graphs()

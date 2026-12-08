@@ -3,6 +3,7 @@
 """Prefill lane: the full tier's piecewise CUDA graphs (CPU checks)."""
 
 import contextlib
+import functools
 import logging
 import random
 from types import SimpleNamespace
@@ -352,3 +353,34 @@ def test_lane_view_built_with_the_graph_sizes(monkeypatch, sizes):
     expected: list[tuple] = [([1072, 2144],)] if sizes else [()]
     assert calls == expected
     assert runner.graph_compilation == ("lane config" if sizes else None)
+
+
+def test_lane_shutdown_frees_its_graphs(monkeypatch):
+    # A lane that captured and then stops (e.g. over its reserve) clears the
+    # graphs of its view's wrappers once its thread has exited; the main
+    # path's stay.
+    import threading
+
+    from vllm.compilation.cuda_graph import CUDAGraphWrapper
+
+    monkeypatch.setattr(ps, "abort_tp_lane_collectives", lambda: None)
+    order: list = []
+    lane_config, main_config = object(), object()
+    wrappers = []
+    for i, config in enumerate((lane_config, lane_config, main_config)):
+        wrapper = object.__new__(CUDAGraphWrapper)
+        wrapper.compilation_config = config
+        wrapper.clear_graphs = functools.partial(order.append, ("clear", i))
+        CUDAGraphWrapper._all_instances.add(wrapper)
+        wrappers.append(wrapper)
+    lane = object.__new__(PrefillLane)
+    lane.runtime = SimpleNamespace(shutdown=lambda stop_jobs: order.append("join"))
+    lane._watchdog_stop = threading.Event()
+    lane._switch_interval_before = None
+    lane.runner = SimpleNamespace(
+        host_history=None, _hc_sp_enabled=False, graph_compilation=lane_config
+    )
+    lane.scope = SimpleNamespace(state=SimpleNamespace(clear=lambda: None))
+    lane.shutdown()
+    assert order[0] == "join"
+    assert sorted(order[1:]) == [("clear", 0), ("clear", 1)]

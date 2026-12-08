@@ -1094,7 +1094,9 @@ def test_lane_shutdown_restores_the_switch_interval(monkeypatch):
     lane.runtime = SimpleNamespace(shutdown=lambda stop_jobs: None)
     lane._watchdog_stop = threading.Event()
     lane._switch_interval_before = 0.005
-    lane.runner = SimpleNamespace(host_history=None, _hc_sp_enabled=False)
+    lane.runner = SimpleNamespace(
+        host_history=None, _hc_sp_enabled=False, graph_compilation=None
+    )
     lane.scope = SimpleNamespace(state=SimpleNamespace(clear=lambda: None))
     lane.shutdown()
     assert intervals == [0.005]
@@ -1114,7 +1116,9 @@ def test_lane_shutdown_releases_its_sp_view(monkeypatch):
     lane._watchdog_stop = threading.Event()
     lane._switch_interval_before = None
     model = SimpleNamespace(release_hc_sp_lane_model=lambda: order.append("release"))
-    lane.runner = SimpleNamespace(host_history=None, _hc_sp_enabled=True, model=model)
+    lane.runner = SimpleNamespace(
+        host_history=None, _hc_sp_enabled=True, model=model, graph_compilation=None
+    )
     lane.scope = SimpleNamespace(state=SimpleNamespace(clear=lambda: None))
     lane.shutdown()
     assert order == ["join", "release"]

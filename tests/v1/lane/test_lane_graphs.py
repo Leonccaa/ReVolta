@@ -269,6 +269,7 @@ def test_startup_warms_up_then_captures_into_its_own_pool(
     lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
     lane.post_kv_reserve = 512
     lane.graphs_mib = 0
+    lane.prebuilt_bytes = 0
     lane.tiers_ran_before_kv = False
     lane.estimated_need_mib = 512
     lane.activation_peak = 800 * MiB
@@ -399,6 +400,7 @@ def test_lane_shutdown_frees_its_graphs(monkeypatch):
         CUDAGraphWrapper._all_instances.add(wrapper)
         wrappers.append(wrapper)
     lane = object.__new__(PrefillLane)
+    lane.tiers = []
     lane.runtime = SimpleNamespace(shutdown=lambda stop_jobs: order.append("join"))
     lane._watchdog_stop = threading.Event()
     lane._switch_interval_before = None

@@ -1579,7 +1579,9 @@ def test_lane_shutdown_drops_its_streams_page4_buffers(monkeypatch):
     lane.runtime = SimpleNamespace(shutdown=lambda stop_jobs: None)
     lane._watchdog_stop = threading.Event()
     lane._switch_interval_before = None
-    lane.runner = SimpleNamespace(host_history=None, _hc_sp_enabled=False)
+    lane.runner = SimpleNamespace(
+        host_history=None, _hc_sp_enabled=False, graph_compilation=None
+    )
     lane.scope = SimpleNamespace(state=SimpleNamespace(clear=lambda: None))
     lane.shutdown()
     assert list(scratch) == [("cpu", 9, torch.float16, 4)]

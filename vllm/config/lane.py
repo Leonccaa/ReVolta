@@ -29,6 +29,7 @@ _BUILTIN_DEFAULTS = {
     # down with it.
     "gil_switch_interval_s": 1e-4,
     "max_jobs": 1,
+    "cuda_graphs": False,
 }
 
 
@@ -101,6 +102,16 @@ class PrefillLaneConfig:
     """Debug: time the lane's collective calls (wall time inside them and the
     CPU time between consecutive ones) and add the totals to each lane job's
     log line. Two clock reads per collective."""
+
+    cuda_graphs: bool | None = None
+    """Capture the full-GPU tier's chunks as CUDA graphs, one per stretch
+    between two collectives (the collectives stay eager, so the lane still
+    waits for its peers on the CPU): the CPU then launches one graph per
+    stretch instead of every kernel. Costs graph memory (about 1 GiB per GPU
+    on TP4) and takes effect only with the peer-copy communicator, TP4, the
+    lane's sequence-parallel view and a model with state blocks; elsewhere
+    the lane runs eager and logs why. None takes the model profile's value
+    (on where the lane waits on kernel launches: NVLink), else off."""
 
     max_jobs: int | None = Field(default=None, ge=1)
     """Lane jobs in flight at the same time; the lane takes turns between

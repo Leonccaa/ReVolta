@@ -3794,6 +3794,7 @@ def _plan_long_context_kv(
         lane_tier_chunk_tokens=(
             prefill_lane_chunk_limits(vllm_config)[0] if lane_chunk_tokens else None
         ),
+        reader_reserved=vllm_config.cache_config.kv_cache_memory_bytes is None,
     )
     validate_long_context_plan(plan)
     return plan

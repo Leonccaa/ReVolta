@@ -2603,20 +2603,6 @@ def test_lane_loads_each_ec_output_with_its_chunk_and_releases_it_once_passed():
     assert not runner._job_ec_loads and not runner._job_ec_pending
 
 
-def test_lane_peak_encoder_beside_held_outputs():
-    """The encoder's activations and the forward's come one after the other
-    on the lane's stream: the larger one is counted, and the encoded outputs
-    are not counted twice when they are held rows."""
-    MiB = 1 << 20
-    # Measured on V100 (one rank): a 605.5 MiB encoder peak of which 137 MiB
-    # are the outputs, beside a 900 MiB forward.
-    assert lane_peak_with_encoder(900 * MiB, 605 * MiB, 137 * MiB) == 900 * MiB
-    # An encoder whose activations exceed the forward's sets the peak.
-    assert lane_peak_with_encoder(300 * MiB, 605 * MiB, 137 * MiB) == 468 * MiB
-    # Host resident outputs are no held rows: the whole run comes on top.
-    assert lane_peak_with_encoder(900 * MiB, 605 * MiB, None) == 1505 * MiB
-
-
 def test_lane_saves_what_it_encodes_and_loads_what_it_hands_over():
     """On a producer, the job saves each output it encodes, in its part and
     for the main path, once the lane's cache has it and before it lets go
@@ -2656,3 +2642,17 @@ def test_lane_saves_what_it_encodes_and_loads_what_it_hands_over():
     assert runner.ec_saves == [["a"], ["b"]]
     assert runner.take_handover({2}) == {"b": 1, "c": "c-loaded"}
     assert not cache and not runner._job_ec_saves
+
+
+def test_lane_peak_encoder_beside_held_outputs():
+    """The encoder's activations and the forward's come one after the other
+    on the lane's stream: the larger one is counted, and the encoded outputs
+    are not counted twice when they are held rows."""
+    MiB = 1 << 20
+    # Measured on V100 (one rank): a 605.5 MiB encoder peak of which 137 MiB
+    # are the outputs, beside a 900 MiB forward.
+    assert lane_peak_with_encoder(900 * MiB, 605 * MiB, 137 * MiB) == 900 * MiB
+    # An encoder whose activations exceed the forward's sets the peak.
+    assert lane_peak_with_encoder(300 * MiB, 605 * MiB, 137 * MiB) == 468 * MiB
+    # Host resident outputs are no held rows: the whole run comes on top.
+    assert lane_peak_with_encoder(900 * MiB, 605 * MiB, None) == 1505 * MiB

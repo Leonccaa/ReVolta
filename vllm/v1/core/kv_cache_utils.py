@@ -3763,6 +3763,12 @@ def _plan_long_context_kv(
         min(memory for _, memory in workers),
         vllm_config.scheduler_config.max_num_seqs,
         lane_chunk_tokens=prefill_lane_chunk_tokens(vllm_config),
+        # As PrefillLane.tiers_ran_before_kv: each restricted tier then ran
+        # before the KV budget and made its readers' buffers.
+        lane_reader_reserved=(
+            vllm_config.prefill_lane_config.post_kv_reserve_mib is not None
+            and not vllm_config.cache_config.kv_cache_memory_bytes
+        ),
     )
     validate_long_context_plan(plan)
     return plan

@@ -870,11 +870,11 @@ def test_union_bill_items():
         "window_lse": 8192 * 12 * 4,
         "grouped_slice_output": 8192 * 6 * 256 * 2,
         "grouped_plan_workspace": 1024 * (4160 * 8 + 4 + 8 * 6 * 4),
-        "grouped_scratch": 0,
-        "grouped_row_copies": 0,
+        "grouped_scratch": 8192 * 6 * 256 * (2 + 4),
+        "grouped_row_copies": 8192 * 6 * 256 * 2,
     }
-    # Production geometry: about 157 MiB, 252 history IDs of 655,832 B.
-    assert -(-sum(bill.values()) // 655_832) == 252
+    # Production geometry: about 253 MiB, 405 history IDs of 655,832 B.
+    assert -(-sum(bill.values()) // 655_832) == 405
     plain = union_gather_memory_bytes(
         table_rows=2, table_tokens=64, max_tokens=16, max_requests=2,
         output_heads=2, head_dim=16,
@@ -903,9 +903,11 @@ def test_union_bill_matches_the_grouped_reader_shapes(monkeypatch, rows, heads, 
     device = torch.device("meta")
     bill = qsa.page4_grouped_workspace_bytes(rows, heads, dcp=dcp > 1)
     if dcp > 1:
-        # The DCP grouped route plans whole groups of a six-head slice.
-        qsa._reserve_grouped_page4_plan(rows, 6, device)
-        copies = 0
+        # The DCP grouped route plans whole groups of a six-head slice;
+        # native_grouped (H12) keeps FP16 query and FP32 output scratch, and
+        # the FP16 wrapper copies each six-head query slice.
+        qsa_int8.reserve_dcp_grouped(rows, heads, torch.float32, device)
+        copies = rows // 8 * 8 * 6 * 256 * 2
     else:
         qsa_int8.reserve_sparse_attention(
             rows, heads, torch.float16, device, codec=INT8

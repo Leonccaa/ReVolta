@@ -5,11 +5,12 @@
 import copy
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from itertools import islice
-from typing import Any
+from typing import Any, cast
 
+import numpy as np
 import torch
 from torch import nn
-from transformers.models.qwen3_vl import Qwen3VLProcessor
+from transformers import BatchFeature
 
 from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
@@ -23,12 +24,10 @@ from vllm.config import (
     VllmConfig,
     set_current_vllm_config,
 )
-from vllm.config.multimodal import BaseDummyOptions
 from vllm.config.speculative_kv import dflash_draft_cache_dtype
 from vllm.distributed import get_pp_group, get_tp_group
 from vllm.distributed.device_communicators.cuda_communicator import CudaCommunicator
 from vllm.distributed.device_communicators.sm70_hc_ll import get_tp_hc_ll
-from vllm.inputs import MultiModalDataDict
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     FusedMoE,
@@ -1980,53 +1979,6 @@ class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
     def get_hf_config(self) -> Qwen4ExpConfig:
         return self.ctx.get_hf_config(Qwen4ExpConfig)
 
-    def video_frame_cap(self) -> tuple[int, int] | None:
-        """The sampled frame count and the tokens each frame may take.
-
-        The video processor shares the pixel budget among the frames it gets,
-        so a video with fewer frames than ``num_frames`` would get larger
-        frames, and an odd count is padded by one frame after resizing: such a
-        video could exceed the startup estimate. Capping each frame at the
-        budget's share for ``num_frames`` keeps every video within it. An
-        operator ``max_video_tokens`` (top level: the processor reads it only
-        when built) or ``cap_pixels_per_frame`` wins. None when no frame count
-        is configured, resizing or the cap is off, or ``max_video_tokens`` is
-        in ``videos_kwargs``, where it keeps the processor's own value.
-        """
-        mm_config = self.ctx.model_config.get_multimodal_config()
-        frames = (mm_config.media_io_kwargs.get("video") or {}).get("num_frames")
-        operator: Mapping[str, Any] = mm_config.mm_processor_kwargs or {}
-        videos: Mapping[str, Any] = operator.get("videos_kwargs") or {}
-
-        def configured(key: str) -> Any:
-            return videos.get(key, operator.get(key))
-
-        if (
-            not frames
-            or frames < 1
-            or configured("do_resize") is False
-            or configured("cap_pixels_per_frame") is False
-            or "max_video_tokens" in videos
-        ):
-            return None
-        tokens = operator.get("max_video_tokens")
-        if tokens is None:
-            budget = DEFAULT_VIDEO_MAX_PIXELS
-            for scope in (operator, videos):
-                size = scope.get("size") or {}
-                budget = scope.get("max_pixels", size.get("longest_edge", budget))
-            vision_config = self.get_hf_config().vision_config
-            factor = vision_config.patch_size * vision_config.spatial_merge_size
-            tokens = max(1, budget // frames // factor**2)
-        return frames, tokens
-
-    def get_hf_processor(self, **kwargs: object) -> Qwen3VLProcessor:
-        # The per-frame token limit is read when the processor is built.
-        if (cap := self.video_frame_cap()) is not None:
-            kwargs.setdefault("cap_pixels_per_frame", True)
-            kwargs.setdefault("max_video_tokens", cap[1])
-        return super().get_hf_processor(**kwargs)
-
     def _merge_and_resolve_mm_processor_kwargs(
         self,
         mm_kwargs: Mapping[str, object],
@@ -2083,37 +2035,42 @@ class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
         return size.width * size.height // factor**2
 
 
-class Qwen4ExpDummyInputsBuilder(Qwen3VLDummyInputsBuilder):
-    def get_dummy_mm_data(
+class Qwen4ExpMultiModalProcessor(Qwen3VLMultiModalProcessor):
+    def _call_hf_processor(
         self,
-        seq_len: int,
-        mm_counts: Mapping[str, int],
-        mm_options: Mapping[str, BaseDummyOptions],
-    ) -> MultiModalDataDict:
-        data = super().get_dummy_mm_data(seq_len, mm_counts, mm_options)
-        info = self.info
-        assert isinstance(info, Qwen4ExpProcessingInfo)
-        if not mm_counts.get("video") or (cap := info.video_frame_cap()) is None:
-            return data
-        # With frames capped, a video takes the most tokens at the configured
-        # frame count, not at two large frames.
-        frames, tokens = cap
-        vision_config = info.get_hf_config().vision_config
-        factor = vision_config.patch_size * vision_config.spatial_merge_size
-        size = info.get_image_size_with_most_features(max_pixels=tokens * factor**2)
-        video = self._get_dummy_videos(
-            width=size.width,
-            height=size.height,
-            num_frames=frames,
-            num_videos=mm_counts["video"],
-        )
-        return {**data, "video": video}
+        prompt: str,
+        mm_data: Mapping[str, object],
+        mm_kwargs: Mapping[str, object],
+        tok_kwargs: Mapping[str, object],
+    ) -> BatchFeature:
+        # The video processor sizes the frames for the count it gets and pads
+        # an odd count with the last frame afterwards, so a video with an odd
+        # count could exceed the pixel budget and the startup estimate (5
+        # frames of 1024 x 1024 took 3,072 tokens against 2,048). Pad first,
+        # with the same frame, so the frames are sized for the padded count.
+        if videos := cast(list[Any], mm_data.get("videos")):
+            step = self.info.get_video_processor().temporal_patch_size
+            mm_data = {
+                **mm_data,
+                "videos": [_pad_video(video, step) for video in videos],
+            }
+        return super()._call_hf_processor(prompt, mm_data, mm_kwargs, tok_kwargs)
+
+
+def _pad_video(item: Any, step: int) -> Any:
+    """Repeat the last frame of a sampled video up to a multiple of step."""
+    frames, metadata = item
+    if (pad := -len(frames) % step) == 0 or metadata.get("do_sample_frames"):
+        return item
+    frames = np.concatenate([frames, np.repeat(frames[-1:], pad, axis=0)])
+    indices = metadata["frames_indices"]
+    return frames, {**metadata, "frames_indices": [*indices, *[indices[-1]] * pad]}
 
 
 @MULTIMODAL_REGISTRY.register_processor(
-    Qwen3VLMultiModalProcessor,
+    Qwen4ExpMultiModalProcessor,
     info=Qwen4ExpProcessingInfo,
-    dummy_inputs=Qwen4ExpDummyInputsBuilder,
+    dummy_inputs=Qwen3VLDummyInputsBuilder,
 )
 class Qwen4ExpForConditionalGeneration(
     Qwen3_5ForConditionalGeneration,

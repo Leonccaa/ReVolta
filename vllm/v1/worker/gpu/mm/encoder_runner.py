@@ -84,8 +84,6 @@ class EncoderRunner:
             return
 
         width = self._cache_width()
-        if self.host_staging is not None:
-            self._check_host_region(vllm_config, budget, width)
         if vllm_config.is_ec_consumer_only:
             # No local tower to run: an EC consumer loads embeddings from the
             # encoder instance. The cache still fills with full-width outputs
@@ -157,6 +155,18 @@ class EncoderRunner:
             dummy_modality,
             format_gib(cache_bytes),
         )
+        budget.reset_cache()
+
+    def check_host_region(
+        self, vllm_config: VllmConfig, mm_registry: MultiModalRegistry
+    ) -> None:
+        """Refuse an ECCPU host region below the floor at startup, also when
+        the multimodal profile is skipped (``--skip-mm-profiling``)."""
+        if self.host_staging is None:
+            return
+        budget = MultiModalBudget(vllm_config, mm_registry)
+        if budget.get_encoder_budget() > 0 and budget.mm_max_toks_per_item:
+            self._check_host_region(vllm_config, budget, self._cache_width())
         budget.reset_cache()
 
     def _check_host_region(

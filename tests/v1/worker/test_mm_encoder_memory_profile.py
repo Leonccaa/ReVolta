@@ -315,27 +315,32 @@ def test_ec_consumer_reserves_deepstack_width(monkeypatch):
 HOST_REGION_BYTES = 5 * UNPADDED_CACHE_BYTES
 
 
+@pytest.mark.parametrize("skip_mm_profiling", [False, True])
 @pytest.mark.parametrize("consumer", [True, False])
 @pytest.mark.parametrize("cpu_bytes", [HOST_REGION_BYTES - 1, HOST_REGION_BYTES])
-def test_host_ec_region_holds_one_request(monkeypatch, cpu_bytes, consumer):
+def test_host_ec_region_holds_one_request(
+    monkeypatch, cpu_bytes, consumer, skip_mm_profiling
+):
     """An ECCPUConnector consumer (consumer-only or ec_both) keeps loaded
     encoder outputs in host memory. Startup fails unless the host region
     holds the outputs a full encoder cache keeps pinned plus every item of
-    one request. A consumer-only instance reserves no encoder cache, only the
-    staging buffer allocated at init."""
-    cfg, registry = config("weights", consumer=consumer), Registry()
+    one request, also with --skip-mm-profiling. A consumer-only instance
+    reserves no encoder cache, only the staging buffer allocated at init."""
+    cfg = config("weights", consumer=consumer, skip_mm_profiling=skip_mm_profiling)
+    registry = Registry()
     cfg.ec_transfer_config = SimpleNamespace(
         get_from_extra_config=lambda key, default: {"ec_cpu_bytes": cpu_bytes}[key]
     )
-    _, encoder, _, allocations, _ = runner_fixture(monkeypatch, cfg, registry)
+    runner, encoder, _, allocations, _ = runner_fixture(monkeypatch, cfg, registry)
     encoder.host_staging = torch.empty(8192 * HIDDEN_SIZE * 2, dtype=torch.uint8)
+    # The decoder profile is not under test; it must not undo the check.
+    runner._dummy_run = lambda num_tokens, **kwargs: (torch.ones(8, 1),) * 2
     if cpu_bytes < HOST_REGION_BYTES:
         with pytest.raises(ValueError, match=f"at least {HOST_REGION_BYTES}"):
-            encoder.profile_encoder_cache(cfg, registry)
+            model_runner.GPUModelRunner.profile_run(runner)
         return
-    encoder.profile_encoder_cache(cfg, registry)
+    model_runner.GPUModelRunner.profile_run(runner)
     if consumer:
-        assert encoder.encoder_cache.encoder_outputs == {}
         assert allocations == []
 
 

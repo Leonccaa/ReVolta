@@ -1230,6 +1230,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.decoder_activation_peak = 0
         if self.is_encoder_only:
             return
+        if self.supports_mm_inputs and self.is_first_pp_rank:
+            self.model_state.encoder_runner.check_host_region(
+                self.vllm_config, MULTIMODAL_REGISTRY
+            )
         if not self.profile_encoder_in_lane:
             if self.supports_mm_inputs and self.is_first_pp_rank:
                 mm_config = self.model_config.multimodal_config

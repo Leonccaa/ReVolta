@@ -166,7 +166,7 @@ The budgets limit admitted and retained media data; they are not a hard ceiling 
 
 ## Encoder output cache in host memory
 
-Flash-Next and Qwen4-35B-A3B keep the encoder outputs of images and video in a host memory region of the ECCPUConnector unless you set `--ec-transfer-config`. A single server is an `ec_both` instance without a remote peer (no NIXL): an image seen again, in a later turn or another request, is loaded from the region instead of being encoded again, and each step copies only the rows it uses to the GPU. The default is the same as starting with:
+Flash-Next and Qwen4-35B-A3B keep the encoder outputs of images and video in a host memory region of the ECCPUConnector unless you set `--ec-transfer-config`, or turn off both images and video (`--language-model-only`, or limits of 0). The default caches only this server's own outputs: it does not turn on `--enable-mm-embeds`, and embedding inputs still need their tensors. A single server is an `ec_both` instance without a remote peer (no NIXL): an image seen again, in a later turn or another request, is loaded from the region instead of being encoded again, and each step copies only the rows it uses to the GPU. The default is the same as starting with:
 
 ```bash
 --ec-transfer-config '{"ec_connector": "ECCPUConnector", "ec_role": "ec_both", "ec_connector_extra_config": {"ec_cpu_bytes": 4294967296}}'
@@ -175,7 +175,8 @@ Flash-Next and Qwen4-35B-A3B keep the encoder outputs of images and video in a h
 `ec_cpu_bytes` defaults to the encoder outputs of one prompt of `--max-model-len` tokens, rounded up to whole GiB, plus 1 GiB: about 4 GiB for Flash-Next at 512K (one 512K prompt takes about 2.5 GiB). This is a provisional value until the re-encoding rate and memory use are measured on hardware.
 
 - **Larger** keeps outputs longer, so fewer images are encoded again, and takes more host memory for as long as the server runs. Outputs are evicted least recently used first.
-- **Smaller** encodes images again more often. The region must hold the outputs of one request at the per-prompt limits and the context, plus the encoder cache tokens (`--encoder-cache-size`, by default the batched-token budget) whose outputs stay pinned until the GPU encoder cache evicts them; the server refuses to start below that and gives the size it needs. It also refuses a region larger than the available host memory.
+- **Smaller** encodes images again more often. The region must hold the outputs of one request at the per-prompt limits and the context, plus the encoder cache tokens (`--encoder-cache-size`, by default the batched-token budget) whose outputs stay pinned until the GPU encoder cache evicts them; the server refuses to start below that and gives the size it needs, also with `--skip-mm-profiling`. It also refuses a region larger than the available host memory (`VLLM_HOST_MEMORY_PREFLIGHT=warn` or `off` turns this into a warning or skips it).
+- **Shared memory:** the region is a file in `/dev/shm` (tmpfs), filled whole at startup. `/dev/shm` must hold it together with the shared memory already in use, such as the Host KV pool; the startup check does not look at `/dev/shm`. Docker gives a container 64 MiB of `/dev/shm` by default, so the server fails while filling the region: set `--shm-size` (or `--ipc=host`) to cover all of them.
 - A request waits, instead of failing, while the outputs of the requests running beside it leave no room for its own.
 
 `mm_processor_cache_gb` (default 4) is a separate cache of preprocessed inputs and is not changed. An `--ec-transfer-config` you set is used as is; see [encoder disaggregation](encoder-disaggregation.md) for the other roles.

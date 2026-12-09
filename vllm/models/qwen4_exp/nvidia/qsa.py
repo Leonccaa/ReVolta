@@ -1461,9 +1461,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             and has_sm70_flashnext_prefill_ops()
         )
         if self.sm70_qsa_prefill_page4:
-            qsa_prefill_page4_workspace(
-                vllm_config.scheduler_config.max_num_batched_tokens, 8192
-            )
+            # The main path's step: a lane reserves its own (per thread).
+            qsa_prefill_page4_workspace(vllm_config.main_step_max_tokens(), 8192)
         # Host KV prefill in passes reads the hot pool without positions,
         # which the native readers need (forward_qsa_host).
         self._qsa_host_passes = host_kv.enabled and host_kv.prefill_gather == "passes"
@@ -1698,6 +1697,13 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
     def dcp_partial_lse_buffer(self, buf: torch.Tensor | None) -> None:
         self._dcp_partial_lse_buffer = buf
 
+    def reserve_main_step_workspaces(self, max_tokens: int) -> None:
+        """Create the main path's attention workspaces for steps of up to
+        ``max_tokens`` (its step), on the current stream, before the KV
+        cache: memory profiling skips attention, so the first real prefill
+        would otherwise grow them after the KV cache took its memory."""
+        self.reserve_lane_buffers(max_tokens)
+
     def reserve_lane_buffers(self, max_tokens: int, kv_only: bool = False) -> None:
         """Create the running lane's copies of this layer's attention scratch
         (the lane's profile warm-up skips attention), for chunks of up to
@@ -1705,7 +1711,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         copy; the native readers' workspaces are per stream, so this runs on
         each stream the lane prefills on. ``kv_only``: the layer only stores
         its K/V in the lane (a draft's KV-only prefill), which reads the
-        top-k buffer but no attention workspace."""
+        top-k buffer but no attention workspace. On the main thread the
+        scoped buffers are the main path's own and nothing is copied."""
         _ = self.topk_indices_buffer
         if kv_only:
             return

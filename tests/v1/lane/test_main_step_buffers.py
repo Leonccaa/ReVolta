@@ -365,3 +365,79 @@ def test_the_lane_speculator_reads_the_target_hidden_store(
     assert store.data_ptr() != model._mtp_hidden_buffer.data_ptr()
     assert read["hidden"].data_ptr() == store.data_ptr()
     assert main_spec.hidden_states.shape == (STEP, HC * HIDDEN)
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize(
+    "dcp, host_passes",
+    # GPU KV; DCP2 with Host KV prefill in passes (the readers take a pass of
+    # at most READ_ROWS rows, the all-to-all combine the whole step).
+    [(False, False), (True, True)],
+)
+def test_profiling_reserves_the_main_attention_workspaces_for_its_step(
+    monkeypatch, enabled, dcp, host_passes
+):
+    # Memory profiling skips attention: the readers' workspaces, which grow on
+    # first use, are made before its forward, for the main path's step.
+    from vllm.models.qwen4_exp.nvidia import qsa as qsa_layer
+    from vllm.models.qwen4_exp.nvidia.host_kv.budget import READ_ROWS
+    from vllm.v1.attention.ops import dcp_alltoall
+
+    seen: list[tuple] = []
+    monkeypatch.setattr(
+        qsa_layer,
+        "reserve_qsa_prefill_workspaces",
+        lambda rows, heads, kv_dtype, out_dtype, device, *, dcp, **kw: seen.append(
+            ("readers", rows)
+        ),
+    )
+    monkeypatch.setattr(
+        dcp_alltoall,
+        "reserve_dcp_a2a_workspace",
+        lambda tokens, *a: seen.append(("a2a", tokens)),
+    )
+    layer = object.__new__(Qwen4ExpQSAAttention)
+    nn.Module.__init__(layer)
+    layer._topk_indices_buffer = torch.empty(4, WIDTH, dtype=torch.int32)
+    layer._dcp_local_indices_buffer = torch.empty(4, 2051) if dcp else None
+    layer._dcp_partial_output_buffer = torch.empty(4, 12, 256) if dcp else None
+    layer._dcp_partial_lse_buffer = torch.empty(4, 12) if dcp else None
+    layer.qsa_dcp_sharded = dcp
+    layer.sm70_qsa_prefill_page4 = False
+    layer._qsa_host_passes = host_passes
+    layer.kv_cache_dtype = "float16"
+    layer.num_heads = 4
+    layer.sm70_qsa_tuning = None
+    layer.indexer = SimpleNamespace(token_topk=2048, compress_ratio=4)
+    layer.cp_kv_cache_interleave_size = 1
+    layer.impl = SimpleNamespace(
+        dcp_combine=dcp_alltoall.dcp_a2a_lse_reduce, dcp_world_size=2
+    )
+
+    config = _vllm_config(enabled)
+    step = config.main_step_max_tokens()
+    assert step == (STEP if enabled else BATCHED)
+    runner = object.__new__(GPUModelRunner)
+    runner.main_step_tokens = step
+    runner.model = nn.Sequential(layer)
+    runner.is_encoder_only = False
+    runner.profile_encoder_in_lane = True
+    runner._hc_sp_enabled = False
+    runner.is_last_pp_rank = False
+    runner.encoder_cache = None
+    runner.device = torch.device("cpu")
+
+    def dummy_run(num_tokens, **kwargs):
+        seen.append(("forward", num_tokens))
+        return None, None
+
+    runner._dummy_run = dummy_run
+    for name in ("reset_peak_memory_stats", "synchronize"):
+        monkeypatch.setattr(torch.accelerator, name, lambda *a: None)
+    for name in ("memory_allocated", "max_memory_allocated"):
+        monkeypatch.setattr(torch.accelerator, name, lambda *a: 0)
+    runner.profile_run()
+
+    readers = min(step, READ_ROWS) if host_passes else step
+    want = [("readers", readers)] + ([("a2a", step)] if dcp else [])
+    assert seen == [*want, ("forward", step)]

@@ -4235,10 +4235,11 @@ class Scheduler(SchedulerInterface):
             if not r.is_finished()
             for group_id in groups
         )
-        hot = ledger.plan.geometry.hot_reserve_groups(ledger.hot_tokens(request))
         floor = max(
             pool.floor_blocks(),
-            pool.floor_blocks(ledger.plan.hot_floor_groups(ledger.hot_used + hot)),
+            pool.floor_blocks(
+                ledger.plan.hot_floor_groups(ledger.hot_used_after(request))
+            ),
         )
         return min(
             pool.num_donated() - pool.floor_blocks(),

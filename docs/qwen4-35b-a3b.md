@@ -8,9 +8,11 @@ This page shows how to serve [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qw
 
 | Checkpoint | Weights per GPU (TP4), as loaded | KV pool, INT8 / FP16 | Notes |
 |---|---|---|---|
-| [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | 8.9 GiB | 2.70 / 1.52 million tokens | Third-party quantization with the Skinny NVFP4 expert kernels; the only one that leaves room on 16 GB cards. Not measured on the final build of 0.2.2rc2. |
-| [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) with the BF16 MTP layer (below) | 12.3 GiB | 2.10 million tokens (INT8) | The configuration on this page. The routed experts and the n-gram table are FP8; the rest is BF16 and runs as FP16; the MTP experts are quantized to Q8_0 at load (204 MiB per GPU). |
+| [`RadixArk/Qwen4-35B-A3B-NVFP4`](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) | 8.9 GiB | 2.70 / 1.52 million tokens (prefill lane off) | Third-party quantization with the Skinny NVFP4 expert kernels; the only one that leaves room on 16 GB cards. Not measured on the final build of 0.2.2rc2. |
+| [`Qwen/Qwen4-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8) with the BF16 MTP layer (below) | 12.3 GiB | 1.94 million tokens (INT8) with the prefill lane on (the default), 2.23 million with it off | The configuration on this page. The routed experts and the n-gram table are FP8; the rest is BF16 and runs as FP16; the MTP experts are quantized to Q8_0 at load (204 MiB per GPU). |
 | [`Qwen/Qwen4-35B-A3B`](https://huggingface.co/Qwen/Qwen4-35B-A3B) | 17.7 GiB | not measured in this release | BF16, served as FP16. It has no SM70 expert kernels of its own and is much slower. |
+
+The KV pools are for four 32 GB cards at `--gpu-memory-utilization 0.90`. The [prefill lane](prefill-lane.md), on by default from 0.3.0, takes its memory from the KV cache: about 1.6 GiB per GPU with FP8 at TP4 (its start-up log line `Prefill lane takes X GiB from the KV cache` gives the amount). It was not measured with NVFP4.
 
 V100 has no FP8 or FP4 units, so FP8 and NVFP4 weights run with FP16 activations. The sizes include the packed copies the SM70 kernels keep next to the weights. The n-gram table stays in pinned host memory (about 19 GiB for the quantized checkpoints).
 
@@ -171,14 +173,15 @@ The speeds on this page were measured with the command above, and most of its op
 - **Checkpoint.** The view prepared above. The FP8 release as published quantizes the MTP experts twice (see Prepare the checkpoint).
 - **Environment.** No `VLLM_SM70_*` or `VLLM_1CAT_*` variables beyond those the image sets. In particular, leave `VLLM_SM70_INTERCONNECT` unset: the automatic detection selects the NVLink paths.
 
-These can be changed for the deployment: `--max-model-len` (up to 131072), `--gpu-memory-utilization` (it sets the KV pool), `--max-num-seqs` 8 or 16 with the matching schedule, the model name, host, port and API key, `--limit-mm-per-prompt`, `--enable-prefix-caching`, the tool and reasoning parsers, and `--default-chat-template-kwargs` (thinking changes which schedule is fastest, see MTP). `--kv-cache-dtype float16` holds about 0.56 times the tokens and was not measured on the final build of 0.2.2rc2.
+These can be changed for the deployment: `--max-model-len` (up to 131072 with the GPU KV cache; [Host KV](#host-kv) was run at 262144), `--gpu-memory-utilization` (it sets the KV pool), `--max-num-seqs` 8 or 16 with the matching schedule, the model name, host, port and API key, `--limit-mm-per-prompt`, `--enable-prefix-caching`, the tool and reasoning parsers, and `--default-chat-template-kwargs` (thinking changes which schedule is fastest, see MTP). `--kv-cache-dtype float16` holds about 0.56 times the tokens and was not measured on the final build of 0.2.2rc2.
 
 After startup, check the log for:
 
 - `ReVolta profile {...}`: the routes the profile selected, each with its source. A value you set explicitly shows `"source": "explicit"`.
 - `Asynchronous scheduling is enabled.` (MTP).
 - `Prepared N Qwen4 SM70 fused checkpoint-FP16 HC modules`.
-- `GPU KV cache size`: about the pool in the checkpoint table for 32 GB cards at `--gpu-memory-utilization 0.90`.
+- `GPU KV cache size`: about the pool in the checkpoint table for 32 GB cards at `--gpu-memory-utilization 0.90`, with the lane on or off as in the table.
+- `Prefill lane ready` and `Prefill lane takes X GiB from the KV cache`, or `Prefill lane disabled: <reason>` when the lane turned itself off.
 - On NVLink machines: `SM70 interconnect=nvlink source=auto; NVML: NVLink=True; P2P: driver all peers=passed; group consensus passed` and `SM70 HC LL enabled: six direct NVLink pairs and peer atomics`.
 
 ### Thinking
@@ -282,21 +285,20 @@ with these environment variables:
 ```bash
 VLLM_V2_CUDAGRAPH_MEM_MIB=200
 VLLM_SM70_QWEN38_BATCH_FASTPATH=0
-VLLM_SM70_QWEN38_GDN_INPUT_BATCH=0
+VLLM_SM70_QWEN38_GDN_NO_PACK=1
 VLLM_SM70_MTP_HC_BATCH=0
 VLLM_SM70_MTP_ROUTER_BATCH=0
 VLLM_SM70_MTP_SHARED_BATCH=0
-VLLM_SM70_QWEN38_HC_PREFER_REPLICATED=0
 VLLM_SM70_INTERCONNECT=nccl
 ```
 
-`VLLM_V2_CUDAGRAPH_MEM_MIB` sets the memory reserved for CUDA graphs before the KV cache is sized. The next six variables turn off packed weight copies that the decode batch kernels read. Each trades memory for decode speed: on 32 GB cards they stay on, and on 16 GB cards they do not fit (with them, the KV cache budget was negative).
+`VLLM_V2_CUDAGRAPH_MEM_MIB` sets the memory reserved for CUDA graphs before the KV cache is sized. The next five variables turn off packed weight copies that the decode batch kernels read. Each trades memory for decode speed: on 32 GB cards they stay on, and on 16 GB cards they do not fit (with them, the KV cache budget was negative).
 
-- `VLLM_SM70_QWEN38_GDN_INPUT_BATCH=0`: the packed GDN input projection, about 0.7 GiB per card.
-- `VLLM_SM70_QWEN38_HC_PREFER_REPLICATED=0`: the replicated hyper-connection packs, about 0.7 GiB per card. `VLLM_SM70_QWEN38_BATCH_FASTPATH=0` and `VLLM_SM70_MTP_HC_BATCH=0` also leave them out.
+- `VLLM_SM70_QWEN38_GDN_NO_PACK=1`: the packed GDN input projection, about 0.7 GiB per card at TP2. `VLLM_SM70_QWEN38_BATCH_FASTPATH=0` also leaves it out, so with both set it stays off; the tested runs set only `VLLM_SM70_QWEN38_BATCH_FASTPATH=0` for it. (`VLLM_SM70_QWEN38_GDN_INPUT_BATCH` acts on Qwen3.8 Flash-Next only.)
+- `VLLM_SM70_QWEN38_BATCH_FASTPATH=0` and `VLLM_SM70_MTP_HC_BATCH=0`: the replicated hyper-connection packs. Since the profile keeps one copy of the hyper-connection weights (`sm70_hc_single_copy`, on by default), the packs replace the checkpoint copy instead of adding to it, so `VLLM_SM70_QWEN38_HC_PREFER_REPLICATED=0` no longer saves memory.
 - `VLLM_SM70_MTP_ROUTER_BATCH=0` and `VLLM_SM70_MTP_SHARED_BATCH=0`: the router and shared-expert batch packs; these and the remaining batch packs take about 0.2 GiB together.
 
-`VLLM_SM70_INTERCONNECT=nccl` keeps the all-reduce on NCCL, the path these figures were measured with. With the PCIe push all-reduce, startup used about 2.4 GiB more for a few seconds. The KV cache stays INT8 (the default) and prefix caching stays on. These figures were measured with the Hugging Face entry; the tokenizer entry does not change GPU memory.
+`VLLM_SM70_INTERCONNECT=nccl` keeps the all-reduce on NCCL on PCIe, the path these figures were measured with. At TP2 it applies on PCIe only: two cards joined by NVLink take the NVLink all-reduce regardless; use `--disable-custom-all-reduce` there for NCCL. With the PCIe push all-reduce, startup used about 2.4 GiB more for a few seconds. The KV cache stays INT8 (the default) and prefix caching stays on. These figures were measured with the Hugging Face entry; the tokenizer entry does not change GPU memory. With `--max-num-seqs 1` the prefill lane turns itself off (a lane job takes a request slot) and logs `Prefill lane disabled: max_num_seqs is under 2`; the figures below are without the lane.
 
 Measured per card: 13.14 GiB of weights, a KV cache of 1.38 GiB (181,862 tokens), 0.15 GiB of CUDA graphs; a retrieval prompt of 128,318 tokens was answered correctly. Memory in use peaked at 16,068 MiB during startup, about 300 MiB below the 16,384 MiB of a 16 GB V100. One request decoded a 512-token essay at 97 tokens per second greedy and 90 with the checkpoint's sampling defaults (measured as in Speed, thinking off).
 
@@ -304,7 +306,7 @@ Measured per card: 13.14 GiB of weights, a KV cache of 1.38 GiB (181,862 tokens)
 - A first start with an empty compile cache needed more memory for a few seconds (up to about 17.5 GB in our runs) and may run out of memory on a 16 GB card; start it again.
 - Longer contexts or more requests need [Host KV](#host-kv), which was tested on 32 GB cards only.
 
-**Four cards (TP4).** Not run. From the pool sizes measured on 32 GB cards, the NVFP4 checkpoint needs about 10.9 GiB per card outside the KV cache, which leaves about 3.3 GiB of a 16 GB card at `--gpu-memory-utilization 0.90`: about 0.50 million tokens with INT8 KV and 0.28 million with FP16, that is, about 3.8 and 2.2 requests at the full 131K context. `VLLM_SM70_QWEN38_GDN_NO_PACK=1` gives back about 0.36 GiB per card for under 2% of decode speed. The FP8 checkpoint does not fit.
+**Four cards (TP4).** Not run. From the pool sizes measured on 32 GB cards, the NVFP4 checkpoint needs about 10.9 GiB per card outside the KV cache, which leaves about 3.3 GiB of a 16 GB card at `--gpu-memory-utilization 0.90`: about 0.50 million tokens with INT8 KV and 0.28 million with FP16, that is, about 3.8 and 2.2 requests at the full 131K context, with the prefill lane off. The lane, on by default, takes its memory from that remainder (about 1.6 GiB per card with FP8 on 32 GB cards; not measured with NVFP4 on 16 GB), so turn it off with `--prefill-lane-config '{"enabled": false}'` to keep these figures. `VLLM_SM70_QWEN38_GDN_NO_PACK=1` gives back about 0.36 GiB per card for under 2% of decode speed. The FP8 checkpoint does not fit.
 
 ## Host KV
 
@@ -323,6 +325,7 @@ Start from the command in Launch and change or add:
   --kv-transfer-config '{"kv_connector": "OffloadingConnector", "kv_role": "kv_both", "kv_connector_extra_config": {"spec_name": "TieringOffloadingSpec", "cpu.draft_offload": "window", "superseded_state_rule": "extend"}}' \
 ```
 
+- The prefill lane stays on by default with Host KV and takes its memory from the GPU budget that the Host KV history segment and hot page pool are sized from.
 - `host_store_gib` is the host memory for Host KV (K/V, recurrent states and draft pages), summed over all workers. Give the container a `--shm-size` larger than it.
 - `--decode-context-parallel-size` 1 or 2 are both supported (below).
 - `--kv-cache-dtype` INT8 (the default) or `float16`. FP16 keeps about half the tokens in the same host memory.
@@ -377,6 +380,7 @@ Four V100 32 GB cards on PCIe, MTP with three drafts unless noted, `--max-model-
 ## See also
 
 - [Checkpoints and KV formats](checkpoints.md)
+- [Prefill lane](prefill-lane.md)
 - [Speculative decoding](speculative-decoding.md)
 - [Dynamic speculative decoding](dynamic-speculative-decoding.md)
 - [Support and known limits](known-limits.md)

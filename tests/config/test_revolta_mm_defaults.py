@@ -510,15 +510,15 @@ def test_request_item_ceiling_holds_the_profile_counts():
             assert sum(counts.values()) <= envs.VLLM_MAX_MEDIA_REQUEST_ITEMS
 
 
-def _video_grid(info, frames, height, width, request=None, sample=False):
+def _video_call(info, frames, height, width, request=None, sample=False, fps=2.0):
     """Run the video through the model's real HF processor call.
 
     With sample, the processor samples the frames itself, as for a short file
-    the loader reads whole (at 2 fps it keeps every frame).
+    the loader reads whole (at its 2 fps it keeps every frame of a 2 fps file).
     """
     processor = Qwen3VLMultiModalProcessor(info, Qwen3VLDummyInputsBuilder(info))
     metadata = dict(
-        fps=2.0 if sample else 8.0,
+        fps=fps if sample else 8.0,
         total_num_frames=frames,
         frames_indices=list(range(frames)),
         do_sample_frames=sample,
@@ -530,7 +530,13 @@ def _video_grid(info, frames, height, width, request=None, sample=False):
         mm_kwargs=request or {},
         tok_kwargs={},
     )
-    return result["video_grid_thw"].tolist()
+    return result
+
+
+def _video_grid(info, frames, height, width, request=None, sample=False):
+    return _video_call(info, frames, height, width, request, sample)[
+        "video_grid_thw"
+    ].tolist()
 
 
 @pytest.mark.parametrize(
@@ -679,3 +685,12 @@ def test_odd_frame_padding_matches_the_processor_padding(info_factory):
     )
     assert a["video_grid_thw"].tolist() == b["video_grid_thw"].tolist() == [[3, 4, 4]]
     assert torch.equal(a["pixel_values_videos"], b["pixel_values_videos"])
+
+
+def test_sampled_odd_frame_count_keeps_one_timestamp_per_pair(info_factory):
+    # A 4 fps file of 10 frames: the processor samples 5 at 2 fps, padded to 6.
+    result = _video_call(info_factory({}), 10, 1024, 1024, sample=True, fps=4.0)
+    ((t, h, w),) = result["video_grid_thw"].tolist()
+    assert t == 3 and t * h * w // 4 <= 2048
+    timestamps = result["timestamps"][0]
+    assert len(timestamps) == t and timestamps == sorted(timestamps)

@@ -4931,14 +4931,12 @@ def test_ec_republish_preserves_selected_cpu_load(make_ec_cpu_scheduler, cpu_blo
 
 
 @pytest.mark.parametrize("running", [False, True])
-@pytest.mark.parametrize("cpu_blocks", [1, 2])
-def test_ec_local_save_keeps_same_request_cpu_load(
-    make_ec_cpu_scheduler, running, cpu_blocks
-):
+def test_ec_local_save_keeps_same_request_cpu_load(make_ec_cpu_scheduler, running):
     # The runner reserves a slot for the CPU hit and expects its load. Saving
     # the request's local encode must not evict the hit before it is pinned.
+    # The region holds both outputs, as the startup floor ensures.
     scheduler, delegate = make_ec_cpu_scheduler(
-        "ec_both", cpu_blocks, max_num_batched_tokens=4 if running else 8
+        "ec_both", 2, max_num_batched_tokens=4 if running else 8
     )
     (request,) = create_requests(
         num_requests=1,
@@ -4947,7 +4945,7 @@ def test_ec_local_save_keeps_same_request_cpu_load(
         mm_positions=[[PlaceholderRange(offset=4 + i, length=1) for i in range(2)]],
     )
     # The hit is the oldest CPU entry, so FIFO eviction would take it first.
-    for hash_ in ("cpu-hit", "newer")[:cpu_blocks]:
+    for hash_ in ("cpu-hit", "newer"):
         assert delegate._cache.alloc(hash_, 1, (1, 768)) is not None
         delegate._cache.mark_ready(hash_)
     scheduler.add_request(request)
@@ -4960,9 +4958,7 @@ def test_ec_local_save_keeps_same_request_cpu_load(
     assert output.num_scheduled_tokens == {request.request_id: 4 if running else 8}
     assert output.scheduled_encoder_inputs == {request.request_id: [0]}
     assert output.ec_connector_metadata.loads.keys() == {"cpu-hit"}
-    assert output.ec_connector_metadata.saves.keys() == (
-        {"local"} if cpu_blocks == 2 else set()
-    )
+    assert output.ec_connector_metadata.saves.keys() == {"local"}
 
 
 @pytest.mark.parametrize("masked_prefix", [False, True])
@@ -5473,9 +5469,11 @@ def test_ec_late_nack_does_not_fail_another_peers_request(make_ec_cpu_scheduler)
     assert third.ec_connector_metadata.loads.keys() == {"image"}
 
 
-@pytest.mark.parametrize("ec_role", ["ec_producer", "ec_both"])
-def test_ec_oversized_producer_item_fails_request(make_ec_cpu_scheduler, ec_role):
-    scheduler, delegate = make_ec_cpu_scheduler(ec_role, 1, nixl=True)
+def test_ec_oversized_producer_item_fails_request(make_ec_cpu_scheduler):
+    # ec_both admits a request only once the region holds its outputs, and
+    # the startup floor sizes the region for one request
+    # (test_host_ec_region_holds_one_request).
+    scheduler, delegate = make_ec_cpu_scheduler("ec_producer", 1, nixl=True)
     scheduler.vllm_config.ec_transfer_config.mm_encoder_output_widths["image"] = 1536
     (request,) = create_requests(
         num_requests=1,
@@ -5494,21 +5492,30 @@ def test_ec_oversized_producer_item_fails_request(make_ec_cpu_scheduler, ec_role
 
 
 def test_ec_consumer_cannot_admit_two_images_over_cpu_capacity(make_ec_cpu_scheduler):
+    # The region holds the request's three blocks, but one is being written.
     scheduler, delegate = make_ec_cpu_scheduler(
-        "ec_consumer", 2, nixl=True, max_num_batched_tokens=1
+        "ec_consumer", 3, nixl=True, max_num_batched_tokens=1
     )
     _ec_test_sessions(delegate, "encoder")
+    assert delegate._cache.alloc("other", 1, (1, 768)) is not None
     request = _ec_media_request("both", "image-a", "image-b")
     request.ec_transfer_params["image-a"].update(size_bytes=3072, shape=[1, 1536])
     scheduler.add_request(request)
+    send = delegate._sessions[("encoder", 1)]._zmq.send
 
+    # The request waits without starting a read or holding a block.
     output = scheduler.schedule()
     assert not output.num_scheduled_tokens
-    assert (
-        _ec_update(scheduler, output)[0].outputs[0].finish_reason == FinishReason.ERROR
-    )
-    delegate._sessions[("encoder", 1)]._zmq.send.assert_not_called()
-    assert not delegate._cache.has_held_entries()
+    assert all(not result.outputs for result in _ec_update(scheduler, output).values())
+    send.assert_not_called()
+    assert delegate._cache.num_held_entries() == 1
+
+    # Once the other entry is ready to evict, both reads start.
+    delegate._cache.mark_ready("other")
+    output = scheduler.schedule()
+    assert all(not result.outputs for result in _ec_update(scheduler, output).values())
+    assert send.call_count == 2
+    assert delegate._cache.get("other") is None
 
 
 def _ec_lane_scheduler(make_ec_cpu_scheduler, ec_role, **lane):

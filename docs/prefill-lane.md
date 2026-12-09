@@ -50,14 +50,14 @@ Every option has a default from the model profile; set them in the same JSON obj
 
 ## Images and video
 
-While the lane runs, prompts with images or video take it whatever their length: each chunk encodes the images and video it reaches, then prefills. Without an encoder instance the lane also encodes the inputs the main path computes itself (the last tokens of a prompt, and prompts the lane does not prefill, such as short or preempted ones), so the main path keeps no encoder memory of its own. The start-up log then says `The prefill lane encodes images and video for the main path: the main path keeps no encoder memory.`, and `Prefill lane takes X GiB from the KV cache` includes the encoder's share.
+While the lane runs, it prefills prompts with images or video it can plan, whatever their length: each chunk encodes the images and video it reaches, then prefills. Without an encoder instance the lane also encodes the inputs the main path computes itself: the last tokens of a prompt, and prompts the lane does not prefill (short or preempted ones, for example), which the lane only encodes before the main path prefills them. The main path then reserves no encoder peak of its own; the lane's reserve covers the outputs it hands over to the main path. At start-up, when the KV cache is sized by profiling, the log says `The prefill lane encodes images and video for the main path: the main path keeps no encoder memory.`, and `Prefill lane takes X GiB from the KV cache` includes the encoder's share. These lines come from profiling: whether the lane runs is given by `Prefill lane ready` or `Prefill lane disabled` after them.
 
 Where the lane does not run, images and video are encoded on the main path as without it:
 
 - lane off (`{"enabled": false}`) or turned off at start-up, including when the KV cache would not hold one `--max-model-len` request with it (as on 16 GB GPUs): the main path keeps its own encoder reserve;
 - lane turned off after the KV cache is allocated: the main path encodes in the memory the lane gave back.
 
-With an [encoder instance](encoder-disaggregation.md), an `ec_consumer` server loads the encoder outputs into the lane with the ECCPUConnector or the shared-directory `ECExampleConnector`, and keeps no encoder memory; with another connector prompts with images or video take the main path. An instance that also encodes for other instances (`ec_producer`, `ec_both`) encodes images and video on the main path. Limits are in [Known limits](known-limits.md).
+With an [encoder instance](encoder-disaggregation.md), an `ec_consumer` server runs no local encoder: the ECCPUConnector keeps the outputs in host memory and copies each step's rows to the GPU, and the shared-directory `ECExampleConnector` loads them into a GPU encoder cache; both load them into the lane chunk by chunk. With another connector, prompts with images or video take the main path. By default, an instance that also encodes for other instances (`ec_producer`, `ec_both`) encodes images and video on the main path. Models with DeepStack features, or served with `disable_chunked_mm_input`, keep images and video on the main path. Limits are in [Known limits](known-limits.md).
 
 ## Memory
 

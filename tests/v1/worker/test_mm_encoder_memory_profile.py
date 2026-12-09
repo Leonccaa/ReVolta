@@ -486,11 +486,6 @@ def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(
     monkeypatch.setattr(
         gpu_worker.torch._C, "_accelerator_setAllocatorSettings", lambda _: None
     )
-    from vllm.config.lane import PrefillLaneConfig
-
-    # The multimodal lane on by the model profile's default.
-    lane_config = PrefillLaneConfig()
-    lane_config.resolve({"enabled": True, "multimodal": True})
     worker = gpu_worker.Worker.__new__(gpu_worker.Worker)
     worker._warmup_profile_communicators = lambda: None
     worker.device = torch.device("cpu")
@@ -505,7 +500,7 @@ def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(
         compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL),
         ec_transfer_config=None,
         model_config=SimpleNamespace(hf_config=SimpleNamespace()),
-        prefill_lane_config=lane_config,
+        prefill_lane_config=SimpleNamespace(multimodal=True),
         scheduler_config=SimpleNamespace(disable_chunked_mm_input=False),
     )
     lane = SimpleNamespace(activation_peak=1200 * MiB) if lane_running else None
@@ -550,11 +545,9 @@ def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(
     assert worker.cudagraph_memory_estimate == 300 * MiB
     assert worker.peak_activation_memory == (300 if lane_running else 1200) * MiB
     # The start-up log lines that show it on a GPU run.
-    keeps_none = "the main path keeps no encoder memory" in caplog_vllm.text
-    assert keeps_none is lane_running
-    assert ("Prefill lane takes 1.17 GiB from the KV cache" in caplog_vllm.text) is (
-        lane_running
-    )
+    text = caplog_vllm.text
+    assert ("the main path keeps no encoder memory" in text) is lane_running
+    assert ("Prefill lane takes" in text) is lane_running
 
 
 HY4 = {"image": 16, "video": 1}

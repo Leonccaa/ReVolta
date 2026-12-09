@@ -64,17 +64,9 @@ class PrefillLaneConfig:
     multimodal: bool | None = None
     """For debugging, not kept long term: ``{"multimodal": false}`` keeps
     prompts with images or video on the main path while the lane still takes
-    long text, to tell a multimodal lane problem apart. None takes the model
-    profile's value (on for Qwen4-35B-A3B and Qwen3.8 Flash-Next, except on
-    an EC producer, ``ec_producer`` or ``ec_both``), else off. While the lane
-    runs, prompts with images or video take it: each lane chunk runs the
-    encoder for the items it reaches, in batches of at most the main path's
-    per-step encoder budget, and the lane's memory profile includes one
-    encoder run at that budget. Without an EC connector the lane also
-    encodes for the main path, which then keeps no encoder memory. Where the
-    lane turns itself off, the main path encodes as without it. Not for
-    models with DeepStack features or with ``disable_chunked_mm_input``; such
-    prompts stay on the main path."""
+    long text. None takes the model profile's value (on for Qwen4-35B-A3B and
+    Qwen3.8 Flash-Next, except on an EC producer), else off. The behaviour is
+    in docs/prefill-lane.md, "Images and video"."""
 
     multimodal_max_jobs: int | None = Field(default=None, ge=1)
     """With ``multimodal``: lane jobs with images or video to encode in flight

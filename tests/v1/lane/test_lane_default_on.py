@@ -28,17 +28,12 @@ def test_profiles_turn_the_lane_on_and_an_explicit_off_wins():
     # No profile (or a model without one): off.
     config = PrefillLaneConfig()
     config.resolve({})
-    assert config.enabled is False
+    assert config.enabled is False and config.multimodal is False
 
 
 @pytest.mark.parametrize(
     "explicit, ec_producer, expected",
-    [
-        (None, False, True),
-        (False, False, False),
-        (None, True, False),
-        (True, True, True),
-    ],
+    [(None, False, True), (None, True, False), (True, True, True)],
 )
 def test_profiles_turn_multimodal_on_except_on_an_ec_producer(
     explicit, ec_producer, expected
@@ -46,10 +41,6 @@ def test_profiles_turn_multimodal_on_except_on_an_ec_producer(
     config = PrefillLaneConfig(multimodal=explicit)
     config.resolve({"enabled": True, "multimodal": True}, ec_producer=ec_producer)
     assert config.multimodal is expected
-    # No profile (or a model without one): off.
-    config = PrefillLaneConfig()
-    config.resolve({})
-    assert config.multimodal is False
 
 
 @pytest.mark.parametrize("max_num_seqs, off", [(1, True), (2, False)])

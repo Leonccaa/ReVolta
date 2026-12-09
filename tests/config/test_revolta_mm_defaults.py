@@ -21,7 +21,10 @@ from vllm.model_executor.models.qwen3_vl import (
     Qwen3VLMultiModalProcessor,
 )
 from vllm.models.qwen4_exp.config import Qwen4ExpConfig
-from vllm.models.qwen4_exp.nvidia.model import Qwen4ExpProcessingInfo
+from vllm.models.qwen4_exp.nvidia.model import (
+    Qwen4ExpDummyInputsBuilder,
+    Qwen4ExpProcessingInfo,
+)
 from vllm.multimodal import pixel_limits
 from vllm.multimodal.media import ImageMediaIO, VideoMediaIO
 from vllm.multimodal.processing import (
@@ -72,8 +75,11 @@ def info_factory(tmp_path):
         vision_end_token_id=4,
     )
 
-    def make_info(kwargs=None):
-        mm_config = MultiModalConfig(mm_processor_kwargs=kwargs)
+    def make_info(kwargs=None, frames=None):
+        mm_config = MultiModalConfig(
+            mm_processor_kwargs=kwargs,
+            media_io_kwargs={"video": {"num_frames": frames}} if frames else {},
+        )
         model = SimpleNamespace(
             model=str(tmp_path),
             revision=None,
@@ -641,3 +647,65 @@ def test_raw_prompt_with_return_tensors(info_factory):
         timing_ctx=TimingContext(enabled=False),
     )
     assert result["mm_kwargs"].get_data()["image_grid_thw"].tolist() == [[1, 16, 16]]
+
+
+@pytest.mark.parametrize("frames", range(2, 9))
+def test_video_frame_cap_keeps_every_video_within_the_estimate(info_factory, frames):
+    # Without the cap the processor shares the budget among the frames it
+    # gets, so fewer frames get larger, and an odd count is padded after
+    # resizing: 5 frames of 1 MP gave 3,072 rows against the 2,048 estimate.
+    info = info_factory(frames=8)
+    assert info.video_frame_cap() == (8, 512)
+    estimate = info.get_max_video_tokens(524288, {"video": 1})
+    assert estimate == 2048
+    for height, width in [(1088, 1920), (1024, 1024), (640, 1024), (2048, 2048)]:
+        t, h, w = _video_grid(info, frames, height, width)[0]
+        assert t * h * w // 4 <= estimate
+
+
+@pytest.mark.parametrize(
+    "operator,frames,expected",
+    [
+        ({}, 8, (8, 512)),
+        ({}, 4, (4, 1024)),
+        ({}, None, None),
+        ({"videos_kwargs": {"max_pixels": 8388608}}, 8, (8, 1024)),
+        (
+            {
+                "max_pixels": 8388608,
+                "videos_kwargs": {"size": {"longest_edge": 2097152}},
+            },
+            4,
+            (4, 512),
+        ),
+        ({"max_video_tokens": 300}, 8, (8, 300)),
+        ({"videos_kwargs": {"max_video_tokens": 300}}, 8, None),
+        ({"videos_kwargs": {"cap_pixels_per_frame": False}}, 8, None),
+        ({"videos_kwargs": {"do_resize": False}}, 8, None),
+    ],
+)
+def test_video_frame_cap_defaults(info_factory, operator, frames, expected):
+    info = info_factory(operator, frames=frames)
+    assert info.video_frame_cap() == expected
+    video_processor = info.get_hf_processor().video_processor
+    if expected is not None:
+        assert video_processor.cap_pixels_per_frame
+        assert video_processor.max_video_tokens == expected[1]
+
+
+def test_video_frame_cap_dummy_profile(info_factory):
+    # The startup profile encodes a video as large as the estimate.
+    info = info_factory(frames=8)
+    processor = Qwen3VLMultiModalProcessor(info, Qwen4ExpDummyInputsBuilder(info))
+    dummy = processor.dummy_inputs.get_dummy_mm_data(
+        seq_len=524288, mm_counts={"video": 1}, mm_options={}
+    )
+    result = processor._call_hf_processor(
+        prompt="<|vision_start|><|video_pad|><|vision_end|>",
+        mm_data={"videos": dummy["video"]},
+        mm_kwargs={},
+        tok_kwargs={},
+    )
+    t, h, w = result["video_grid_thw"][0].tolist()
+    assert t == 4
+    assert t * h * w // 4 == info.get_max_video_tokens(524288, {"video": 1})

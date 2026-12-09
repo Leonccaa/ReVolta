@@ -734,6 +734,17 @@ NOTES: dict[str, dict[str, str]] = {
         ),
         metrics="",
     ),
+    "VLLM_SM70_HMX8_CE_SCATTER": dict(
+        section="research",
+        since="0.3.2",
+        range="0, 1",
+        tradeoff=(
+            "With SM70 H-MX8-CE enabled, also compresses the eager FP16"
+            " reduce-scatter and all-gather that sequence-parallel prefill uses"
+            " in place of all-reduce; set to 0 to leave them on NCCL."
+        ),
+        metrics="",
+    ),
     "VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH": dict(
         section="research",
         since="0.2.2",

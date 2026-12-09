@@ -2334,6 +2334,13 @@ class Scheduler(SchedulerInterface):
 
     def _is_waiting_kv_holder(self, request: Request) -> bool:
         """A waiting request that holds KV and can run without a lookup."""
+        if (
+            self.kv_cache_manager.admission_ledger is None
+            and request not in self._inflight_prefills
+        ):
+            # Without the ledger only in-flight prefills hold blocks; an
+            # encode-only lane job settles without any.
+            return False
         if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
             return request.request_id in self.finished_recving_kv_req_ids
         if request.status == RequestStatus.WAITING_FOR_LANE:
@@ -2346,13 +2353,12 @@ class Scheduler(SchedulerInterface):
         )
 
     def _has_waiting_kv_holder(self, blocked: Request) -> bool:
-        # Without the long-context ledger only settled lane jobs count: the
+        # Without the long-context ledger only lane prefills count: the
         # arrival-order queue choice can put a request before one.
-        ledger = self.kv_cache_manager.admission_ledger
+        if self.kv_cache_manager.admission_ledger is None and self.lane is None:
+            return False
         return any(
-            peer is not blocked
-            and (ledger is not None or peer.status == RequestStatus.WAITING_FOR_LANE)
-            and self._is_waiting_kv_holder(peer)
+            peer is not blocked and self._is_waiting_kv_holder(peer)
             for peer in itertools.chain(self.waiting, self.skipped_waiting)
         )
 

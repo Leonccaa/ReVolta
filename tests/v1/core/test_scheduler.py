@@ -5738,6 +5738,145 @@ def test_ec_text_head_lets_a_settled_lane_request_finish(make_ec_cpu_scheduler):
     assert scheduled == [{"T": 175}, {"T": 1}, {}, {"R": 1}, {"T": 1}]
 
 
+def _ec_state_aligned_lane(make_ec_cpu_scheduler, ec_role, **kwargs):
+    # 31 free KV blocks of 16 tokens, a 32-token state boundary for the lane
+    # and --no-scheduler-reserve-full-isl.
+    from vllm.config import PrefillLaneConfig
+    from vllm.v1.core.sched.lane import PrefillLaneScheduler
+
+    scheduler, delegate = make_ec_cpu_scheduler(
+        ec_role,
+        408,
+        max_num_seqs=3,
+        num_blocks=32,
+        max_model_len=400,
+        enable_prefix_caching=True,
+        **kwargs,
+    )
+    config = PrefillLaneConfig(enabled=True, min_prompt_tokens=300, multimodal=True)
+    config.resolve({})
+    scheduler.vllm_config.prefill_lane_config = config
+    scheduler.lane = PrefillLaneScheduler(
+        scheduler.vllm_config,
+        mamba_align=True,
+        mamba_state_block_size=32,
+        use_eagle=False,
+    )
+    scheduler.lane.ec_connector = scheduler.ec_connector
+    if ec_role == "ec_both":
+        scheduler.lane.encoder_cache_manager = scheduler.encoder_cache_manager
+    scheduler.scheduler_reserve_full_isl = False
+    return scheduler, delegate
+
+
+def _ec_lane_step(scheduler, finished=(), saves=()):
+    from vllm.v1.lane.jobs import LaneReport
+
+    output = scheduler.schedule()
+    worker_output = make_empty_encoder_model_runner_output(output)
+    # A copy: an empty step returns the shared empty output.
+    worker_output = dataclasses.replace(
+        worker_output, sampled_token_ids=[[7] for _ in worker_output.req_ids]
+    )
+    if finished:
+        worker_output.lane_report = LaneReport(finished=set(finished))
+    if saves:
+        worker_output.ec_connector_output = ECConnectorOutput(
+            ec_connector_worker_meta=ECCPUWorkerMetadata(completed_saves=list(saves))
+        )
+    scheduler.update_from_output(output, worker_output)
+    return output
+
+
+def test_ec_encode_only_lane_request_is_not_a_kv_holder(make_ec_cpu_scheduler):
+    # T holds 11 blocks and is preempted. E (prompt logprobs) is only encoded
+    # by the lane and holds no KV; R is prefilled by the lane into 20 blocks.
+    # Only R counts as a holder: it finishes first, then T and E run.
+    scheduler, _ = _ec_state_aligned_lane(make_ec_cpu_scheduler, "ec_both")
+    scheduler.lane.multimodal_max_jobs = 2
+    (text,) = create_requests(1, 175, req_ids=["T"], max_tokens=10)
+    (_, lane_request) = create_requests(
+        2,
+        336,
+        req_ids=["unused", "R"],
+        max_tokens=1,
+        mm_hashes_list=[["unused-image"], ["image"]],
+        mm_positions=[[PlaceholderRange(offset=100, length=1)]] * 2,
+    )
+    encode = create_requests(
+        3,
+        176,
+        req_ids=["unused", "also-unused", "E"],
+        max_tokens=1,
+        prompt_logprobs=1,
+        mm_hashes_list=[["u"], ["v"], ["encode"]],
+        mm_positions=[[PlaceholderRange(offset=100, length=1)]] * 3,
+    )[2]
+    text.arrival_time, encode.arrival_time, lane_request.arrival_time = 1, 2, 3
+    scheduler.add_request(text)
+    assert _ec_lane_step(scheduler).num_scheduled_tokens == {"T": 175}
+    scheduler.add_request(encode)
+    scheduler.add_request(lane_request)
+    jobs = _ec_lane_step(scheduler).lane_jobs
+    assert [job.end for job in jobs] == [0, 320]
+    assert encode not in scheduler._inflight_prefills
+    _ec_lane_step(
+        scheduler, finished=[job.job_id for job in jobs], saves=["encode", "image"]
+    )
+    assert scheduler.lane.settled(encode) and scheduler.lane.settled(lane_request)
+    assert _ec_lane_step(scheduler).num_scheduled_tokens == {"R": 16}
+    assert _ec_lane_step(scheduler).num_scheduled_tokens == {"T": 17, "E": 176}
+
+
+def test_ec_requeued_lane_prefill_stays_a_kv_holder(make_ec_cpu_scheduler):
+    # Consumer R is prefilled by the lane to 320 of 336 tokens. Its tail image
+    # is evicted meanwhile, so R goes back to WAITING with its 20 blocks and
+    # fetches the tail again. Once the tail is ready R runs before T.
+    scheduler, delegate = _ec_state_aligned_lane(
+        make_ec_cpu_scheduler, "ec_consumer", nixl=True
+    )
+    _ec_test_sessions(delegate, "encoder")
+
+    def ready(key):
+        assert delegate._cache.alloc(key, 1, (1, 768)) is not None
+        delegate._cache.mark_ready(key)
+
+    (text,) = create_requests(1, 174, req_ids=["T"], max_tokens=10)
+    (_, lane_request) = create_requests(
+        2,
+        336,
+        req_ids=["unused", "R"],
+        max_tokens=1,
+        mm_hashes_list=[["unrelated"], ["tail"]],
+        mm_positions=[[PlaceholderRange(offset=330, length=1)]] * 2,
+    )
+    lane_request.ec_transfer_params = _ec_media_request(
+        "remote-meta", "tail"
+    ).ec_transfer_params
+    cold = _ec_media_request("B", "cold")
+    text.arrival_time, lane_request.arrival_time, cold.arrival_time = 1, 2, 3
+    ready("tail")
+    for i in range(407):
+        ready(f"warm{i}")
+    scheduler.add_request(text)
+    _ec_lane_step(scheduler)
+    scheduler.add_request(lane_request)
+    (job,) = _ec_lane_step(scheduler).lane_jobs
+    assert job.end == 320
+    # B's remote read evicts the LRU tail while the lane job runs.
+    scheduler.add_request(cold)
+    _ec_lane_step(scheduler, finished=[job.job_id])
+    assert delegate._cache.get("tail") is None
+    assert not _ec_lane_step(scheduler).num_scheduled_tokens
+    assert not _ec_lane_step(scheduler).num_scheduled_tokens
+    assert lane_request.status == RequestStatus.WAITING
+    assert lane_request.num_computed_tokens == 320
+    assert "tail" in delegate._in_flight
+    _ec_ack(delegate, "encoder", "tail")
+    assert _ec_lane_step(scheduler).num_scheduled_tokens == {"R": 16}
+    assert "T" in _ec_lane_step(scheduler).num_scheduled_tokens
+
+
 def _ec_lane_scheduler(make_ec_cpu_scheduler, ec_role, **lane):
     from vllm.config import PrefillLaneConfig
     from vllm.v1.core.sched.lane import PrefillLaneScheduler

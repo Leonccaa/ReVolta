@@ -284,6 +284,7 @@ def test_planner_bills_the_lane_view_only_when_asked():
         plan_long_context_capacity,
         shared_region_fixed_bytes,
         union_gather_bytes,
+        union_reader_resident_bytes,
     )
 
     s = build(
@@ -300,13 +301,43 @@ def test_planner_bills_the_lane_view_only_when_asked():
     # Lane off: the plan the scheduler runs with, unchanged.
     assert off == default == plan and not off.lane_view
     assert off.hot_slots_per_block > 0
-    per_block, fixed = lane_view_bytes(geo, 4)
-    assert per_block > 0 and 0 < fixed < shared_region_fixed_bytes(geo, 4)
-    assert on.lane_view
+    per_block, fixed = lane_view_bytes(geo, 4, 2048)
+    assert per_block > 0 and fixed > 0
+    # The view's write staging holds one lane chunk, not the main step.
+    assert fixed - lane_view_bytes(geo, 4, 1024)[1] > 0
+    # At the main step's rows, the view's fixed scratch is the main store's.
+    assert lane_view_bytes(geo, 4, geo.hot_max_write_rows)[1] == (
+        shared_region_fixed_bytes(geo, 4)
+    )
+    assert on.lane_view and on.lane_view_rows == 2048
     assert on.history_bytes_per_block == off.history_bytes_per_block + per_block
     assert on.hot_pool_bytes == off.hot_pool_bytes + fixed
     # The lane's union transients run beside the main path's.
     assert on.staging_bytes == off.staging_bytes + union_gather_bytes(geo, 1, 2048)
+    # Every lane tier made its reader's plan workspace and scratch before the
+    # KV budget: those are not billed again.
+    reserved = plan_long_context_capacity(
+        cfg, geo, budget, 4, lane_chunk_tokens=2048, lane_reader_streams=0
+    )
+    lane_union = union_gather_bytes(geo, 1, 2048, reader_reserved=True)
+    assert reserved.staging_bytes == off.staging_bytes + lane_union
+    assert 0 < lane_union <= union_gather_bytes(geo, 1, 2048)
+    # Restricted tiers that first run after the KV budget each cache their
+    # reader's plan workspace and scratch on their own stream, for chunks of
+    # the restricted limit; the per-call copies are one lane chunk's.
+    resident = union_reader_resident_bytes(geo, 1024)
+    assert resident > 0
+    for streams in (1, 3):
+        tiers = plan_long_context_capacity(
+            cfg,
+            geo,
+            budget,
+            4,
+            lane_chunk_tokens=2048,
+            lane_reader_streams=streams,
+            lane_tier_chunk_tokens=1024,
+        )
+        assert tiers.staging_bytes == (reserved.staging_bytes + streams * resident)
     assert on.gpu_history_blocks < off.gpu_history_blocks
     # The static pool (no shared region) has no lane view to bill.
     static = replace(geo, index_page_strides=())

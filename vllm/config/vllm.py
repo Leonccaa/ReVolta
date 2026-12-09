@@ -3914,7 +3914,10 @@ class VllmConfig:
         may add, or the largest CUDA graph size if that is larger (a step may
         run padded to it); else max_num_batched_tokens. It reads
         ``prefill_lane_config.enabled``: read it before the lane may turn
-        itself off at start-up (drop_prefill_lane), as profiling does."""
+        itself off at start-up (drop_prefill_lane), as profiling does. A
+        caller reading it after that (the KV planner sizing the host KV write
+        staging) gets max_num_batched_tokens, while the runner keeps the value
+        it read when profiling."""
         num_tokens = self.scheduler_config.max_num_batched_tokens
         scheduled = self.scheduler_config.max_num_scheduled_tokens
         if self.prefill_lane_config.enabled and scheduled is not None:

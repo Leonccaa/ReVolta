@@ -509,12 +509,15 @@ def _any_participating_device_is_capability(
 def _apply_default_mm_limits(
     model_config: ModelConfig | None, cpu_encoder_only: bool = False
 ) -> None:
-    """Allow 16 images and 1 video per prompt for Flash-Next and Hy4-flash.
+    """Fill the model profile's per-prompt image and video counts.
 
-    Their images default to 1 MP each (see their ProcessingInfo). Only the
-    modalities ``--limit-mm-per-prompt`` leaves unset are filled. A CPU
-    encoder-only instance takes the same defaults as the CUDA inference
-    server it encodes for, so it accepts the same requests.
+    Flash-Next and Qwen4-35B-A3B allow 128 images and Hy4-flash 16, each with
+    1 video; their images default to 1 MP each (see their ProcessingInfo).
+    Flash-Next and Qwen4-35B-A3B also sample 8 video frames unless
+    ``--media-io-kwargs`` sets ``num_frames``. Only the modalities
+    ``--limit-mm-per-prompt`` leaves unset are filled. A CPU encoder-only
+    instance takes the same defaults as the CUDA inference server it encodes
+    for, so it accepts the same requests.
     """
     from vllm.platforms import current_platform
     from vllm.revolta_profiles import get_revolta_model_profile
@@ -526,8 +529,7 @@ def _apply_default_mm_limits(
     ):
         return
     model_profile = get_revolta_model_profile(model_config)
-    counts = model_profile.mm_limits_default() if model_profile else None
-    if counts is None:
+    if model_profile is None or (counts := model_profile.mm_limits_default()) is None:
         return
     from .multimodal import ImageDummyOptions, VideoDummyOptions
 
@@ -550,6 +552,18 @@ def _apply_default_mm_limits(
             modality,
             limit_per_prompt[modality].count,
             source,
+        )
+    num_frames = model_profile.MM_VIDEO_NUM_FRAMES
+    if num_frames is not None:
+        video_io = model_config.multimodal_config.media_io_kwargs.setdefault(
+            "video", {}
+        )
+        source = "operator"
+        if "num_frames" not in video_io:
+            video_io["num_frames"] = num_frames
+            source = "default"
+        logger.info_once(
+            "Multimodal video num_frames=%d source=%s", video_io["num_frames"], source
         )
 
 

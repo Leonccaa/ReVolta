@@ -111,6 +111,7 @@ class KVCacheCoordinator(ABC):
                     pool.configure_elastic(
                         plan.hot_slots_per_block,
                         min_floor_slots=plan.hot_pool_min_groups,
+                        hot_mode=plan.host_hot_mode,
                     )
             return pool
 

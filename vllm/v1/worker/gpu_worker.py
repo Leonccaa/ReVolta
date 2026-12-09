@@ -942,6 +942,7 @@ class Worker(WorkerBase):
 
         if self._prefill_lane is not None and not self._prefill_lane.finish_setup():
             self._prefill_lane = None
+            self._main_encodes_again()
 
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
@@ -1521,12 +1522,9 @@ class Worker(WorkerBase):
         torch.accelerator.empty_cache()
         before = torch.accelerator.get_memory_info(self.device)[0]
         peak = lane.activation_peak
-        if cast(Any, self.model_runner).profile_encoder_in_lane:
-            # Keep the encoder peak out of the new KV budget for the main path,
-            # which encodes onto the GPU again.
+        if self._main_encodes_again():
+            # Keep the encoder peak out of the new KV budget for the main path.
             peak -= lane.encoder_peak_bytes
-            runner = cast(Any, self.model_runner)
-            runner.model_state.encoder_runner.host_staging = None
         lane.shutdown()
         lane._release_restricted_tiers()
         self._prefill_lane = None
@@ -1536,6 +1534,17 @@ class Worker(WorkerBase):
         torch.accelerator.empty_cache()
         freed = torch.accelerator.get_memory_info(self.device)[0] - before
         return max(0, freed) + peak
+
+    def _main_encodes_again(self) -> bool:
+        """The lane is gone: the main path encodes onto the GPU again, without
+        the staging for the lane's host-resident outputs. True when the lane
+        encoded for it."""
+        runner = cast(Any, self.model_runner)
+        if not runner.profile_encoder_in_lane:
+            return False
+        runner.profile_encoder_in_lane = False
+        runner.model_state.encoder_runner.host_staging = None
+        return True
 
     def prefill_lane_running(self) -> bool:
         """Whether this worker's prefill lane started (engine start-up RPC)."""
@@ -1896,9 +1905,12 @@ class Worker(WorkerBase):
 
         # Before the PLE offload worker below closes: the lane stops its jobs
         # (it aborts its collectives and drains its queue), and a lane job can
-        # be waiting on PLE results.
-        if self._prefill_lane is not None:
-            self._prefill_lane.shutdown()
+        # be waiting on PLE results. The lane's encoder output pool stays
+        # until the main runner has retired the GPU work that may still read
+        # its rows.
+        lane = self._prefill_lane
+        if lane is not None:
+            lane.shutdown()
             self._prefill_lane = None
 
         if self._ple_offload_worker_handle is not None:
@@ -1909,6 +1921,7 @@ class Worker(WorkerBase):
         # can be reclaimed when running in-process
         if model_runner := getattr(self, "model_runner", None):
             model_runner.shutdown()
+        del lane
         # After the runner has synchronized the GPU: queued encoder gathers
         # still read the EC host region.
         if ensure_ec_transfer_shutdown is not None:

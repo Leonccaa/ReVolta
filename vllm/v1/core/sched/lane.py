@@ -341,6 +341,8 @@ class PrefillLaneScheduler:
         if (handover and self._full(True)) or not self._has_room(request, handover):
             self._wait(request, True)
             return True
+        if handover:
+            self._evict_excess(request)
         self._hold_cached(request, num_computed_tokens)
         if not handover:
             return False
@@ -411,6 +413,7 @@ class PrefillLaneScheduler:
             ec_metadata=ec_metadata,
             handover=self._handover(request, end),
         )
+        self._evict_excess(request)
         self._hold_cached(request, end)
         self._hot_ids = []
         self._next_job_id += 1
@@ -565,6 +568,22 @@ class PrefillLaneScheduler:
             pos = feature.mm_position
             if pos.offset + pos.length > start:
                 manager.check_and_update_cache(request, i)
+
+    def _evict_excess(self, request: Request) -> None:
+        """Before a job runs, evict the freeable entries an earlier handover
+        left beyond the main path's encoder cache capacity: they hold no
+        request, yet stay in memory until evicted, which the lane's memory
+        (the cache's capacity beside the outputs jobs hold and hand over)
+        does not count. The request's own entries and what jobs in flight
+        hand over stay (see _hand_over); the main runner frees the evicted
+        ones before it hands over the job."""
+        manager = self.encoder_cache_manager
+        if manager is not None:
+            manager.evict_freeable(
+                0,
+                self._in_flight().keys()
+                | {feature.identifier for feature in request.mm_features},
+            )
 
     def _in_flight(self) -> dict[str, int]:
         """The outputs that jobs not yet back on the main path hand over:

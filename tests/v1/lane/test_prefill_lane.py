@@ -2608,17 +2608,66 @@ def test_lane_duplicate_handover_returns_pool_rows(monkeypatch):
     assert pool.store(torch.zeros(8, 4, dtype=torch.float16)).shape == (8, 4)
 
 
+def test_lane_ec_both_load_keeps_the_pooled_output(monkeypatch):
+    """An ec_both connector loads every dispatched input onto the GPU, also
+    one another job already holds in the pool: that one stays, and when both
+    jobs end every row is back."""
+    from vllm.v1.worker.gpu.mm import encoder_cache as ec_module
+    from vllm.v1.worker.gpu.mm.encoder_cache import HostEncoderPool
+
+    monkeypatch.setattr(
+        ec_module,
+        "_stream_event",
+        lambda: SimpleNamespace(query=lambda: True, synchronize=lambda: None),
+    )
+    pool = HostEncoderPool(8, 4, torch.float16, pin=False)
+    runner = _mm_runner([])
+    runner.model_state.encoder_runner.host_pool = pool
+    cached = runner.encoder_cache.encoder_outputs
+
+    def ec_load(meta):
+        for mm_hash in meta.loads:
+            cached[mm_hash] = torch.ones(4, 4, dtype=torch.float16)
+
+    runner._ec_load = ec_load
+    req = _mm_req([("a", 0, 4)])
+    for job_id in (3, 4):
+        runner.hold_encoder_outputs(_mm_job(job_id, req, 999, ec_loads={"a": 7}))
+    runner.load_encoder_outputs(3, 200)
+    first = cached["a"]
+    runner.load_encoder_outputs(4, 200)
+    assert cached["a"] is first and first.holders == 1
+    runner._ec_load = lambda meta: None
+    runner.free_encoder_outputs(3)
+    runner.free_encoder_outputs(4)
+    assert not cached
+    assert pool.store(torch.zeros(8, 4, dtype=torch.float16)).shape == (8, 4)
+
+
 def test_lane_host_pool_checks_host_memory(monkeypatch):
+    from vllm.distributed import parallel_state
     from vllm.models.qwen4_exp.common import ple
     from vllm.v1.lane import prefill
 
     monkeypatch.setattr(
         ple, "preflight_host_memory", lambda: (None, 1000, "cgroup v2 memory.max")
     )
-    pool = prefill._host_encoder_pool(125, 4, torch.float16)
+    pool = prefill._host_encoder_pool(125, 4, torch.float16, 1)
     assert pool.buffer.shape == (125, 4)
-    with pytest.raises(RuntimeError, match=r"\(126 rows\)"):
-        prefill._host_encoder_pool(126, 4, torch.float16)
+    with pytest.raises(RuntimeError, match=r"\(126 rows each\)"):
+        prefill._host_encoder_pool(126, 4, torch.float16, 1)
+    # Two ranks on this host check both pools before either pins its own.
+    barriers = []
+    monkeypatch.setattr(
+        parallel_state,
+        "get_tp_group",
+        lambda: SimpleNamespace(barrier=lambda: barriers.append(1)),
+    )
+    with pytest.raises(RuntimeError, match=r"each of the 2 ranks"):
+        prefill._host_encoder_pool(63, 4, torch.float16, 2)
+    assert not barriers
+    assert prefill._host_encoder_pool(62, 4, torch.float16, 2).buffer.shape[0] == 62
+    assert barriers == [1]
 
 
 def test_lane_job_that_only_encodes_hands_over_without_a_forward(monkeypatch):

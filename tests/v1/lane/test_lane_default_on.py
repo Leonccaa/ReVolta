@@ -256,5 +256,6 @@ def test_kv_replan_credits_the_lane_but_keeps_the_main_encoder_reserve(
     assert worker.vllm_config.prefill_lane_config.enabled is False
     # The main path encodes onto the GPU again, without the staging.
     assert (encoder_runner.host_staging is None) == encoder_in_lane
+    assert worker.model_runner.profile_encoder_in_lane is False
     # Without a lane: nothing to give back.
     assert worker.drop_prefill_lane() == 0

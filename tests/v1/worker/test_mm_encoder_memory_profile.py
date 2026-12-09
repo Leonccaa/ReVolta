@@ -125,6 +125,7 @@ def config(mode="data", consumer=False, **mm_kwargs):
     mm_config = MultiModalConfig(mm_encoder_tp_mode=mode, **mm_kwargs)
     return SimpleNamespace(
         is_ec_consumer_only=consumer,
+        ec_transfer_config=None,
         parallel_config=SimpleNamespace(tensor_parallel_size=TP),
         model_config=SimpleNamespace(
             max_model_len=524288,
@@ -304,7 +305,10 @@ def test_host_ec_consumer_reserves_only_staging(monkeypatch, cpu_bytes):
     encoder cache keeps pinned plus every item of one admitted request."""
     cfg, registry = config("weights", consumer=True), Registry()
     cfg.ec_transfer_config = SimpleNamespace(
-        get_from_extra_config=lambda key, default: {"ec_cpu_bytes": cpu_bytes}[key]
+        is_ec_consumer=True,
+        is_ec_producer=False,
+        ec_connector="ECCPUConnector",
+        get_from_extra_config=lambda key, default: {"ec_cpu_bytes": cpu_bytes}[key],
     )
     _, encoder, _, allocations, _ = runner_fixture(monkeypatch, cfg, registry)
     encoder.host_staging = torch.empty(8192 * HIDDEN_SIZE * 2, dtype=torch.uint8)
@@ -315,6 +319,26 @@ def test_host_ec_consumer_reserves_only_staging(monkeypatch, cpu_bytes):
     encoder.profile_encoder_cache(cfg, registry)
     assert encoder.encoder_cache.encoder_outputs == {}
     assert allocations == []
+
+
+def test_shared_directory_consumer_with_lane_staging_reserves_its_cache(
+    monkeypatch,
+):
+    """A shared-directory (ECExample) consumer whose prefill lane keeps its
+    outputs in a host pool has a staging buffer but no ECCPU host region: the
+    profile reserves the encoder cache its whole loads take on the GPU."""
+    cfg, registry = config("weights", consumer=True), Registry()
+    cfg.ec_transfer_config = SimpleNamespace(
+        is_ec_consumer=True,
+        is_ec_producer=False,
+        ec_connector="ECExampleConnector",
+        get_from_extra_config=lambda key, default: default,
+    )
+    _, encoder, _, _, _ = runner_fixture(monkeypatch, cfg, registry)
+    encoder.host_staging = torch.empty(8192 * HIDDEN_SIZE * 2, dtype=torch.uint8)
+    encoder.profile_encoder_cache(cfg, registry)
+    cache = encoder.encoder_cache.encoder_outputs["tmp_residency"]
+    assert cache.shape == (IMAGE_TOKENS, HIDDEN_SIZE)
 
 
 def test_skip_mm_profiling_keeps_explicit_opt_out(monkeypatch):

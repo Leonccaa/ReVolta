@@ -3,7 +3,7 @@
 import threading
 import weakref
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import numpy as np
 import torch
@@ -55,14 +55,14 @@ class HostEncoderOutput:
         return addrs, starts - lo, ends - starts
 
 
-@dataclass(eq=False)
+@dataclass(eq=False, kw_only=True)
 class PooledEncoderOutput(HostEncoderOutput):
     """An encoder output in rows of a HostEncoderPool. Each encoder cache
     that holds it (the lane's, and the main path's once handed over) counts
     as one holder; the rows go back to the pool when the last one frees it."""
 
-    pool: "HostEncoderPool | None" = None
-    rows: np.ndarray = field(default_factory=lambda: np.empty(0, np.int64))
+    pool: "HostEncoderPool"
+    rows: np.ndarray
     holders: int = 1
 
 
@@ -146,7 +146,8 @@ class HostEncoderPool:
             len(self._free) < num_rows or self._pending[0][0].query()
         ):
             event, rows = self._pending.popleft()
-            event.synchronize()
+            if len(self._free) < num_rows:
+                event.synchronize()
             self._free = np.concatenate((self._free, rows))
         if len(self._free) < num_rows:
             raise RuntimeError(
@@ -197,5 +198,4 @@ class EncoderCache:
 
 def release_encoder_output(output: object) -> None:
     if isinstance(output, PooledEncoderOutput):
-        assert output.pool is not None
         output.pool.release(output)

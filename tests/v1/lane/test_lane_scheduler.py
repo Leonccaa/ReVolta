@@ -936,6 +936,28 @@ def test_waiting_request_lets_go_of_what_it_holds():
     assert job.handover == (0,)
 
 
+def test_job_evicts_what_an_earlier_handover_left_beyond_the_cache():
+    """A handover that exceeded the cache stays in memory once freeable,
+    until evicted: the next job evicts it before it runs, but not its own
+    request's inputs."""
+    scheduler = _encoding_for_main()
+    lane = scheduler.lane
+    manager = lane.encoder_cache_manager = EncoderCacheManager(cache_size=30)
+    first = _images("first", ["A", "B"])
+    assert lane.encode_first(first, 0)
+    (job,) = lane.take_jobs()
+    lane.update(LaneReport(finished={job.job_id}))
+    lane.promote(first, scheduler.kv_cache_manager)
+    manager.free(first)
+    assert manager.num_free_slots == -10 and not manager.freed
+
+    second = _images("second", ["A", "C"])
+    assert lane.encode_first(second, 0)
+    (job,) = lane.take_jobs()
+    assert job.handover == (1,)
+    assert manager.freed == ["B"] and manager.cached["A"] == {"second"}
+
+
 def test_handover_waits_for_room_in_the_main_encoder_cache():
     """While the main path holds handed-over outputs that fill its encoder
     cache, the next job with a handover waits, as for a lane slot; once the

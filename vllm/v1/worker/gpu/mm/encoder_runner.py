@@ -17,6 +17,7 @@ from vllm.v1.worker.gpu.mm.encoder_cache import (
     EncoderCache,
     HostEncoderOutput,
     HostEncoderPool,
+    uses_host_encoder_cache,
 )
 from vllm.v1.worker.utils import (
     reserve_encoder_cache_residency,
@@ -98,7 +99,7 @@ class EncoderRunner:
             # encoder instance. The cache still fills with full-width outputs
             # on every rank.
             width = self._cache_width()
-            if self.host_staging is not None:
+            if uses_host_encoder_cache(vllm_config):
                 # The outputs stay in the ECCPU host region; only the staging
                 # buffer, allocated at init, is on the GPU.
                 self._check_host_region(vllm_config, budget, width)

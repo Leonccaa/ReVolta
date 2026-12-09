@@ -886,17 +886,21 @@ class PrefillLaneRunner(GPUModelRunner):
             for mm_hash, load in loads.items():
                 self._job_ec_loads[job_id][mm_hash] = load[0]
             meta = ECCPUConnectorMetadata(loads=loads)
+        assert self.encoder_cache is not None
+        cached = self.encoder_cache.encoder_outputs
+        held = {h: cached.get(h) for h in loads}
         self._ec_load(meta)
         pool = self.model_state.encoder_runner.host_pool
         if pool is not None:
             # Loaded onto the GPU (shared-directory files, an ec_both
             # ECCPUConnector), on this stream: held in the pool as encoded
-            # ones are.
-            assert self.encoder_cache is not None
-            cached = self.encoder_cache.encoder_outputs
+            # ones are. An ec_both load of an output another job already
+            # holds in the pool replaces it: keep that one instead.
             for mm_hash in loads:
                 output = cached[mm_hash]
-                if isinstance(output, torch.Tensor):
+                if isinstance(held[mm_hash], PooledEncoderOutput):
+                    cached[mm_hash] = held[mm_hash]
+                elif isinstance(output, torch.Tensor):
                     cached[mm_hash] = pool.store(output)
 
     def free_encoder_outputs(self, job_id: int, before: int | None = None) -> None:
@@ -962,7 +966,6 @@ class PrefillLaneRunner(GPUModelRunner):
         for output in outputs.values():
             if isinstance(output, PooledEncoderOutput):
                 # The main path's encoder cache holds it too.
-                assert output.pool is not None
                 output.pool.retain(output)
         # Those past the job's end are the main path's alone.
         for mm_hash in outputs:
@@ -1021,22 +1024,30 @@ class PrefillLaneRunner(GPUModelRunner):
         return torch.accelerator.max_memory_allocated(self.device) - before, outputs
 
 
-def _host_encoder_pool(rows: int, width: int, dtype: torch.dtype) -> HostEncoderPool:
+def _host_encoder_pool(
+    rows: int, width: int, dtype: torch.dtype, ranks: int
+) -> HostEncoderPool:
     """The pinned host rows for the lane's encoder outputs, after the host
-    memory check PLE placement uses."""
+    memory check PLE placement uses, for the ``ranks`` tensor-parallel ranks
+    on this host that each set up as many. Every rank checks before any of
+    them pins its pool."""
+    from vllm.distributed.parallel_state import get_tp_group
     from vllm.models.qwen4_exp.common.ple import preflight_host_memory
     from vllm.utils.platform_utils import is_pin_memory_available
 
     num_bytes = rows * width * dtype.itemsize
     _, available, source = preflight_host_memory()
-    if available is not None and num_bytes > available:
+    if available is not None and num_bytes * ranks > available:
         raise RuntimeError(
             f"The prefill lane's multimodal encoder outputs need "
-            f"{format_gib(num_bytes)} GiB of pinned host memory on this rank "
-            f"({rows} rows); {format_gib(available)} GiB available ({source}). "
-            "Lower prefill_lane_config.multimodal_max_jobs or the per-prompt "
-            "image and video limits, or free host memory."
+            f"{format_gib(num_bytes)} GiB of pinned host memory on each of the "
+            f"{ranks} ranks on this host ({rows} rows each); "
+            f"{format_gib(available)} GiB available ({source}). Lower "
+            "prefill_lane_config.multimodal_max_jobs or the per-prompt image "
+            "and video limits, or free host memory."
         )
+    if ranks > 1:
+        get_tp_group().barrier()
     logger.info(
         "Prefill lane: %s GiB of pinned host memory for %d encoder output rows.",
         format_gib(num_bytes),
@@ -1152,11 +1163,18 @@ class PrefillLane:
                     jobs * runner.prompt_encoder_rows + runner.main_encoder_cache_rows
                 )
             encoder_runner = runner.model_state.encoder_runner
+            width = encoder_runner._cache_width()
             if lane_host_encoder_outputs(main.vllm_config):
                 # They stay in pinned host memory.
+                parallel = main.vllm_config.parallel_config
                 encoder_runner.host_pool = _host_encoder_pool(
-                    rows, encoder_runner._cache_width(), encoder_runner.dtype
+                    rows,
+                    width,
+                    encoder_runner.dtype,
+                    min(parallel.tensor_parallel_size, parallel.local_world_size),
                 )
+            ec_config = main.vllm_config.ec_transfer_config
+            ec_consumer = ec_config is not None and ec_config.is_ec_consumer
             mm_config = main.model_config.multimodal_config
             if mm_config is not None and not mm_config.skip_mm_profiling:
                 # Without the pool (or an ECCPU consumer's host region) the
@@ -1172,6 +1190,16 @@ class PrefillLane:
                     assert isinstance(dtype, torch.dtype)
                     embeds = main.model_config.get_inputs_embeds_size()
                     self.activation_peak += rows * embeds * dtype.itemsize
+                elif encoder_runner.host_pool is not None and ec_consumer:
+                    # EC loads (shared-directory files, an ec_both
+                    # ECCPUConnector's on its load stream) put a chunk's whole
+                    # outputs on the GPU before they go to the pool: at most
+                    # those one job reaches in a chunk, beside either peak.
+                    self.activation_peak += (
+                        runner.held_encoder_rows(self.full_chunk_limit, 1)
+                        * width
+                        * encoder_runner.dtype.itemsize
+                    )
         reserve = main.vllm_config.prefill_lane_config.post_kv_reserve_mib
         # With a reserve given (by the user or the model profile) and the KV
         # cache sized by profiling, each restricted tier also runs once here:

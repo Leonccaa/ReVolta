@@ -229,8 +229,18 @@ class EncoderCacheManager:
             return
         mm_hash = request.mm_features[input_id].identifier
         num_encoder_embeds = request.get_num_encoder_embeds(input_id)
+        self.evict_freeable(num_encoder_embeds, keep)
+        self.cached[mm_hash] = {request.request_id}
+        self.num_embeds_by_hash[mm_hash] = num_encoder_embeds
+        self.num_free_slots -= num_encoder_embeds
+        self.num_freeable_slots -= num_encoder_embeds
+
+    def evict_freeable(self, num_embeds: int, keep: Container[str] = ()) -> None:
+        """Evict freeable entries, oldest first and except those in ``keep``,
+        until ``num_embeds`` fit in the free slots or none is left. With 0,
+        this evicts what a handover left beyond the cache's capacity."""
         for evicted, num_free_embeds in list(self.freeable.items()):
-            if num_encoder_embeds <= self.num_free_slots:
+            if num_embeds <= self.num_free_slots:
                 break
             if evicted in keep:
                 continue
@@ -239,10 +249,6 @@ class EncoderCacheManager:
             del self.num_embeds_by_hash[evicted]
             self.freed.append(evicted)
             self.num_free_slots += num_free_embeds
-        self.cached[mm_hash] = {request.request_id}
-        self.num_embeds_by_hash[mm_hash] = num_encoder_embeds
-        self.num_free_slots -= num_encoder_embeds
-        self.num_freeable_slots -= num_encoder_embeds
 
     def get_cached_input_ids(self, request: Request) -> set[int]:
         """Get all cached multimodal input IDs for a request.

@@ -932,9 +932,12 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
         dcp_local_indices_buffer: torch.Tensor | None = None
         dcp_partial_output_buffer: torch.Tensor | None = None
         dcp_partial_lse_buffer: torch.Tensor | None = None
+        # Per-token scratch has a row for each token of the main path's largest
+        # step; a prefill lane's copies, for each of its largest chunk.
+        max_step_tokens = vllm_config.main_step_max_tokens()
         if self._qsa_layer_ids:
             topk_indices_buffer = torch.empty(
-                vllm_config.scheduler_config.max_num_batched_tokens,
+                max_step_tokens,
                 int(config.indexer_budget) + int(config.indexer_compress_ratio) - 1,
                 dtype=torch.int32,
             )
@@ -1020,7 +1023,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
         )
         if needs_mtp_hidden:
             self._mtp_hidden_buffer = torch.empty(
-                vllm_config.scheduler_config.max_num_batched_tokens,
+                max_step_tokens,
                 config.hc_count * config.hidden_size,
                 dtype=vllm_config.model_config.dtype,
             )
@@ -1035,6 +1038,17 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
             qwen4_exp_dflash_feature_contract(vllm_config.speculative_config)
             == "hc_block_input"
         )
+
+    def main_step_buffers(self) -> list[torch.Tensor]:
+        """The per-token scratch sized for the main path's step."""
+        names = (
+            "topk_indices_buffer",
+            "dcp_local_indices_buffer",
+            "dcp_partial_output_buffer",
+            "dcp_partial_lse_buffer",
+            "_mtp_hidden_buffer",
+        )
+        return [t for name in names if (t := getattr(self, name, None)) is not None]
 
     def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         """Select layer boundaries whose HC-mean state is returned as aux.
@@ -1929,7 +1943,7 @@ class Qwen4ExpForCausalLM(
         buf = self.model._mtp_hidden_buffer
         if buf is None:
             return None
-        return scoped_buffer(buf, "mtp_hidden", buf)
+        return scoped_buffer(buf, "mtp_hidden", buf, per_token=True)
 
     def get_mrope_input_positions(
         self,
@@ -2453,7 +2467,9 @@ def qwen4exp_store_mtp_hidden(buf: torch.Tensor, hidden: torch.Tensor) -> None:
     The main runner writes ``buf``; a prefill lane writes its own copy
     (vllm.v1.lane.scope), which get_mtp_target_hidden_states() returns there.
     """
-    scoped_buffer(buf, "mtp_hidden", buf)[: hidden.shape[0]].copy_(hidden)
+    scoped_buffer(buf, "mtp_hidden", buf, per_token=True)[: hidden.shape[0]].copy_(
+        hidden
+    )
 
 
 def qwen4exp_store_mtp_hidden_fake(buf: torch.Tensor, hidden: torch.Tensor) -> None:

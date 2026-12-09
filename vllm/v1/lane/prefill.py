@@ -1075,8 +1075,11 @@ class PrefillLane:
         # tiers[0] is the full tier, then the restricted tiers, largest first.
         self.tiers = tiers
         # The lane thread starts on the full tier's stream; a job's ready event
-        # is recorded for it.
-        self.scope = RunnerScope(name="prefill_lane", stream=tiers[0].stream)
+        # is recorded for it. Its per-token buffers have a row for each token
+        # of a full-tier chunk.
+        self.scope = RunnerScope(
+            name="prefill_lane", stream=tiers[0].stream, max_tokens=chunk_limits[1]
+        )
         # Largest chunk on a restricted tier and on the full tier.
         self.chunk_limit, self.full_chunk_limit = chunk_limits
         # Requests in the main path's latest step. Written by the worker's

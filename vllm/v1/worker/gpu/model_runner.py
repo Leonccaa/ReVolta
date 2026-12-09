@@ -72,6 +72,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm.v1.lane.scope import scoped_max_tokens
 from vllm.v1.outputs import (
     DraftTokenIds,
     ECConnectorOutput,
@@ -253,6 +254,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.vocab_size = self.model_config.get_vocab_size()
         self.max_model_len = self.model_config.max_model_len
         self.max_num_tokens = self.scheduler_config.max_num_batched_tokens
+        # The main path's largest step, fixed here (VllmConfig.
+        # main_step_max_tokens), and the rows of this runner's per-token step
+        # buffers: that step, or in a lane the lane's largest chunk.
+        self.main_step_tokens = vllm_config.main_step_max_tokens()
+        self.max_step_tokens = scoped_max_tokens(self.main_step_tokens)
         self.max_num_reqs = self.scheduler_config.max_num_seqs
         self.is_encoder_decoder = self.model_config.is_encoder_decoder
 
@@ -643,6 +649,46 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         get_offloader().post_init()
+        self._log_main_step_buffers()
+
+    def _log_main_step_buffers(self) -> None:
+        """Log the main path's step and the buffers sized for it."""
+        from vllm.v1.worker.gpu.spec_decode.eagle.speculator import EagleSpeculator
+
+        tensors: list[torch.Tensor] = []
+        spec = self.speculator
+        for root in (self.model, getattr(spec, "model", None)):
+            if root is None:
+                continue
+            for module in root.modules():
+                buffers = getattr(module, "main_step_buffers", None)
+                if buffers is not None:
+                    tensors += buffers()
+        if isinstance(spec, EagleSpeculator):
+            tensors.append(spec.hidden_states)
+            if spec.supports_mm_inputs:
+                tensors.append(spec.inputs_embeds)
+        encoder = getattr(self.model_state, "encoder_runner", None)
+        if encoder is not None:
+            tensors.append(encoder.inputs_embeds)
+            if encoder.host_staging is not None:
+                tensors.append(encoder.host_staging)
+        unique = {t.data_ptr(): t for t in tensors}
+        logger.info(
+            "Main path step: up to %d tokens (max_num_batched_tokens %d); "
+            "%.2f GiB of per-token buffers sized for it.",
+            self.main_step_tokens,
+            self.max_num_tokens,
+            sum(t.numel() * t.element_size() for t in unique.values()) / (1 << 30),
+        )
+
+    def _check_step_tokens(self, num_tokens: int) -> None:
+        """Before a step writes its buffers: they have max_step_tokens rows."""
+        if num_tokens > self.max_step_tokens:
+            raise ValueError(
+                f"A step of {num_tokens} tokens is larger than the "
+                f"{self.max_step_tokens} the runner's buffers were sized for"
+            )
 
     def get_model(self) -> nn.Module:
         return self.model
@@ -1208,21 +1254,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         assert self.pooling_runner is not None
         self.pooling_runner.dummy_pooler_run(hidden_states)
 
-    _profile_num_tokens: int | None = None
-
     @property
     def profile_num_tokens(self) -> int:
         """The largest forward of a main-path step, which memory profiling
-        and the warm-ups after the KV cache run. With the prefill lane on, the
-        scheduler's step (PrefillLaneConfig.main_step_tokens, or a given
-        max_num_scheduled_tokens) plus the draft slots a speculative method
-        may add, or the largest CUDA graph size if that is larger (a step may
-        run padded to it); else max_num_batched_tokens. Fixed at its first
-        use (profiling), so a lane that turns itself off later leaves it as
-        profiled."""
-        if self._profile_num_tokens is None:
-            self._profile_num_tokens = self.vllm_config.main_step_max_tokens()
-        return self._profile_num_tokens
+        and the warm-ups after the KV cache run (VllmConfig.
+        main_step_max_tokens, fixed at construction): a lane that turns
+        itself off later leaves it as profiled."""
+        return self.main_step_tokens
 
     @torch.inference_mode()
     def profile_run(self) -> None:
@@ -2160,6 +2198,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_tokens_across_dp = (
             dp_sync_state.num_tokens_across_dp if dp_sync_state is not None else None
         )
+        self._check_step_tokens(batch_desc.num_tokens)
 
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.

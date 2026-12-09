@@ -10,6 +10,7 @@ from vllm.config.compilation import CUDAGraphMode
 from vllm.tasks import GenerationTask
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.lane.scope import scoped_max_tokens
 from vllm.v1.worker.gpu.attn_utils import build_attn_metadata
 from vllm.v1.worker.gpu.input_batch import InputBatch
 from vllm.v1.worker.gpu.mm.encoder_cache import (
@@ -53,7 +54,8 @@ class DefaultModelState(ModelState):
             self.encoder_cache = encoder_cache
             self.encoder_runner = EncoderRunner(
                 model=self.model,
-                max_num_tokens=self.max_num_tokens,
+                # A step's embeddings: the runner's largest step.
+                max_num_tokens=scoped_max_tokens(vllm_config.main_step_max_tokens()),
                 hidden_size=self.inputs_embeds_size,
                 encoder_cache=encoder_cache,
                 dtype=self.dtype,

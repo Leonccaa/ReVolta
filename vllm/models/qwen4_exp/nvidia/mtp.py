@@ -550,7 +550,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
                     raise NotImplementedError("Qwen4Exp QSA supports DCP1 or DCP2")
                 # Draft graphs capture their own addresses; do not borrow the
                 # target's workspaces or overwrite the draft's top-k selection.
-                max_tokens = draft_vllm_config.scheduler_config.max_num_batched_tokens
+                max_tokens = draft_vllm_config.main_step_max_tokens()
                 dcp_local_indices_buffer = torch.empty(
                     max_tokens,
                     int(config.indexer_budget) + int(config.indexer_compress_ratio) - 1,
@@ -612,6 +612,15 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states"], self.hidden_size * self.hc_count
         )
+
+    def main_step_buffers(self) -> list[torch.Tensor]:
+        """The per-token scratch sized for the main path's step."""
+        names = (
+            "dcp_local_indices_buffer",
+            "dcp_partial_output_buffer",
+            "dcp_partial_lse_buffer",
+        )
+        return [t for name in names if (t := getattr(self, name, None)) is not None]
 
     def _iter_qsa_attentions(self):
         """Yield MTP attention modules that own a QSA indexer."""

@@ -86,6 +86,9 @@ class ECCPUScheduler:
         self._resident: dict[str, int] = {}
         # Transfer ids to release in the next connector metadata.
         self._pending_releases: list[int] = []
+        # request_id → blocks can_admit counted for it this step and not yet
+        # allocated: later requests of the step cannot take them.
+        self._reserved: dict[str, int] = {}
 
         pc = vllm_config.parallel_config
         # Reports to expect per load. Only pipeline stage 0 runs the EC
@@ -322,6 +325,11 @@ class ECCPUScheduler:
         as running requests release their loads. A request is never larger
         than the region, which the startup check sizes for one prompt of
         ``max_model_len`` tokens.
+
+        An admitted request reserves the new blocks it needs until the end of
+        the step, or until they are allocated for it: requests admitted after
+        it in the same step count only what is left, so two cannot each take
+        half of the room. A refused request reserves nothing.
         """
         if not self._is_consumer:
             return True
@@ -355,7 +363,21 @@ class ECCPUScheduler:
             except (_RemoteUnavailable, ValueError):
                 continue  # ensure_cache_available reports it.
             needed += blocks
-        return needed <= self._cache.num_available_blocks() - taken
+        self._reserved.pop(request.request_id, None)
+        reserved = sum(self._reserved.values())
+        if needed > self._cache.num_available_blocks() - taken - reserved:
+            return False
+        if needed:
+            self._reserved[request.request_id] = needed
+        return True
+
+    def _allocated(self, request: "Request", blocks: int) -> None:
+        """Turn ``blocks`` of the request's reservation into allocated ones."""
+        left = self._reserved.get(request.request_id, 0) - blocks
+        if left > 0:
+            self._reserved[request.request_id] = left
+        else:
+            self._reserved.pop(request.request_id, None)
 
     def _nixl_consumer_admit(
         self, request: "Request", num_computed_tokens: int
@@ -439,6 +461,7 @@ class ECCPUScheduler:
             raise _RemoteUnavailable("the read could not be started") from error
         if started:
             self._in_flight.add(mm_hash)
+            self._allocated(request, blocks)
         return False
 
     def _fail_or_fallback(
@@ -656,9 +679,10 @@ class ECCPUScheduler:
         self,
         feature: "MultiModalFeatureSpec",
         saves: dict[str, list[int]] | None = None,
-    ) -> None:
+    ) -> int:
         """Allocate CPU blocks for an output not in the CPU cache, to be saved
-        by the main runner's step, or by a prefill lane job (``saves``)."""
+        by the main runner's step, or by a prefill lane job (``saves``).
+        Returns the number of blocks allocated."""
         mm_hash = feature.identifier
         if (
             self._is_producer
@@ -671,10 +695,12 @@ class ECCPUScheduler:
                 if saves is None:
                     saves = self._pending_saves
                 saves[mm_hash] = list(entry.block_ids)
+                return len(entry.block_ids)
+        return 0
 
     def update_state_after_alloc(self, request: "Request", index: int) -> None:
         feature = request.mm_features[index]
-        self._prepare_save(feature)
+        self._allocated(request, self._prepare_save(feature))
         mm_hash = feature.identifier
         # An entry evicted and allocated again in one scheduling pass is never
         # freed on the worker, which still holds the load.
@@ -745,7 +771,7 @@ class ECCPUScheduler:
         # Pin all loads first, as the main path does: an allocation may
         # evict a ready entry not yet pinned.
         for feature in misses:
-            self._prepare_save(feature, saves)
+            self._allocated(request, self._prepare_save(feature, saves))
         if not loads and not saves:
             return None
         return ECCPUConnectorMetadata(loads=loads, saves=saves)
@@ -786,6 +812,7 @@ class ECCPUScheduler:
         self, scheduler_output: "SchedulerOutput"
     ) -> ECCPUConnectorMetadata:
         meta = ECCPUConnectorMetadata()
+        self._reserved.clear()
         if self._is_producer:
             # CPU loads are already pinned, so republishing cannot evict them.
             if self._republish_candidates:

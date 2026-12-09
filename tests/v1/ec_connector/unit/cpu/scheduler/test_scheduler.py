@@ -665,6 +665,7 @@ def test_can_admit_counts_whole_entries_of_adjacent_images(monkeypatch):
     # the repeated image.
     req = _Request([_image("x", 0, 3), _image("y", 3, 3), _image("x", 6, 3)])
     assert s.can_admit(_Request([_image("x", 0, 3)]), 0) is True
+    s.build_connector_meta(scheduler_step())  # A new step, no reservation.
     assert s.can_admit(req, 0) is False
     assert s.take_unavailable_requests() == set()
     # From token 6 on only the repeated x remains.
@@ -723,4 +724,58 @@ def test_unmeasured_modality_passes_through_uncached(monkeypatch):
     s.update_state_after_alloc(req, 0)
     s.update_state_after_alloc(req, 1)
     assert set(s.build_connector_meta(scheduler_step()).saves) == {"i"}
+    s.shutdown()
+
+
+def _held(s: ECCPUScheduler, n_blocks: int) -> None:
+    """Pin ``n_blocks`` of the region under a load the encoder cache holds."""
+    _seed_cached(s, "held", n_blocks=n_blocks)
+    s.update_state_after_alloc(_Request([_Feature("held")]), 0)
+    s.build_connector_meta(scheduler_step())
+
+
+def test_can_admit_reserves_what_it_admits_for_the_step(monkeypatch):
+    """Two requests each need 3 blocks and 4 are free: one step admits only
+    the first. A request admitted but not scheduled gives its reservation
+    back at the end of the step."""
+    s = _make_scheduler(monkeypatch, num_blocks=8)
+    _held(s, 4)
+    first = _Request([_image("a", 0, 3)])
+    second = _Request([_image("b", 0, 3)])
+    assert s.can_admit(first, 0) is True
+    assert s.can_admit(second, 0) is False
+    s.build_connector_meta(scheduler_step())
+    assert s.can_admit(second, 0) is True
+    s.shutdown()
+
+
+def test_admitted_save_turns_its_reservation_into_blocks(monkeypatch):
+    """The main path's local encode allocates its save in
+    update_state_after_alloc: the reservation becomes those blocks, counted
+    once. The other request is judged on what is left, in the next step
+    too, until the save is ready and evictable."""
+    s = _make_scheduler(monkeypatch, num_blocks=8)
+    _held(s, 4)
+    first = _Request([_image("a", 0, 3)])
+    assert s.can_admit(first, 0) is True
+    s.update_state_after_alloc(first, 0)
+    # One block is left, not reserved twice.
+    assert s.can_admit(_Request([_image("c", 0, 1)]), 0) is True
+    second = _Request([_image("b", 0, 3)])
+    assert s.can_admit(second, 0) is False
+    assert "a" in s.build_connector_meta(scheduler_step()).saves
+    assert s.can_admit(second, 0) is False
+    s.update_connector_output(_WorkerOutput(saves=["a"]))
+    assert s.can_admit(second, 0) is True
+    s.shutdown()
+
+
+def test_lane_save_turns_its_reservation_into_blocks(monkeypatch):
+    s = _make_scheduler(monkeypatch, num_blocks=8)
+    _held(s, 4)
+    first = _Request([_image("a", 0, 3)])
+    assert s.can_admit(first, 0) is True
+    meta = s.build_lane_meta(first, 0, 3)
+    assert meta is not None and "a" in meta.saves
+    assert s.can_admit(_Request([_image("c", 0, 1)]), 0) is True
     s.shutdown()

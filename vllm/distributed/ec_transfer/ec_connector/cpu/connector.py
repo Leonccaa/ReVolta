@@ -112,12 +112,12 @@ class ECCPUConnector(ECConnectorBase):
         encoder_cache: dict[str, torch.Tensor],
         mm_hashes: list[str],
         metadata: ECCPUConnectorMetadata,
-    ) -> None:
+    ) -> torch.Event | None:
         """The prefill lane's saves (build_lane_meta); see
         ECCPUWorker.save_batch."""
         assert self.connector_worker is not None
         with self._worker_lock:
-            self.connector_worker.save_batch(encoder_cache, mm_hashes, metadata)
+            return self.connector_worker.save_batch(encoder_cache, mm_hashes, metadata)
 
     def save_caches(
         self, encoder_cache: dict[str, torch.Tensor], mm_hash: str, **kwargs

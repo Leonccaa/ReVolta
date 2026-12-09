@@ -390,8 +390,9 @@ def test_save_batch_leaves_the_step_batch_open(make_worker, monkeypatch):
         worker, "flush_saves", lambda: seen.append(("flush", worker._save_mm_hashes))
     )
 
-    worker.save_batch({}, ["a", "b"], _meta(saves={"a": [0], "b": [1]}))
+    end = worker.save_batch({}, ["a", "b"], _meta(saves={"a": [0], "b": [1]}))
 
+    assert end is None  # Nothing to copy.
     assert seen == [("a", None, 0), ("b", None, 0), ("flush", [])]
     assert (
         worker._save_bufs,
@@ -413,7 +414,8 @@ def test_save_batch_copies_beside_an_open_step_batch(make_worker):
     lane_src = step_src + _HIDDEN_DIM
     worker.save_caches({"s": step_src}, "s", _meta(saves={"s": [1]}))
 
-    worker.save_batch({"l": lane_src}, ["l"], _meta(saves={"l": [4]}))
+    end = worker.save_batch({"l": lane_src}, ["l"], _meta(saves={"l": [4]}))
+    assert end is worker._inflight_saves[-1].end_event
     _wait_for_completion(worker, "l", "saves")
     worker.flush_saves()
     _wait_for_completion(worker, "s", "saves")

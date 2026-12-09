@@ -411,6 +411,9 @@ class PrefillLaneRunner(GPUModelRunner):
             else None
         )
         self.encoder_budget = budget.encoder_compute_budget if budget else 0
+        # The batch the encoder profile runs (the per-step budget, within the
+        # encoder cache), by which a job that only encodes encodes.
+        self.profiled_encoder_budget = budget.get_encoder_budget() if budget else 0
         # Encoder output rows of every input one prompt may have; and of two
         # of its largest inputs and the inputs it may repeat (every place
         # counts against the limit, so at most half of a modality's inputs
@@ -444,13 +447,15 @@ class PrefillLaneRunner(GPUModelRunner):
         (lane_encodes_for_main, hand_over_encoder_outputs) holds the batch
         it encodes and the one before it, whose save may still be copying it
         to the host region (record_stream keeps the source): two of the main
-        path's per-step budgets, at most a prompt's outputs."""
+        path's profiled encoder batches, at most a prompt's outputs."""
         if jobs > 1:
             return jobs * self.prompt_encoder_rows
         reach = chunk_tokens + self._mm_lookahead() + self.held_extra_rows
         held = min(self.prompt_encoder_rows, reach)
         if self.encodes_for_main:
-            held = max(held, min(self.prompt_encoder_rows, 2 * self.encoder_budget))
+            held = max(
+                held, min(self.prompt_encoder_rows, 2 * self.profiled_encoder_budget)
+            )
         return held
 
     def _mm_lookahead(self) -> int:
@@ -928,11 +933,13 @@ class PrefillLaneRunner(GPUModelRunner):
 
     def hand_over_encoder_outputs(self, job: LaneJob) -> None:
         """Encode the inputs a job that only encodes is for (those the lane's
-        cache lacks), a budget at a time, saving each batch to the EC
-        connector's host region and letting go of it before the next: the
-        lane holds at most two budgets of them, which its memory profile
-        counts (held_encoder_rows). The main path loads them from the
-        host region once the saves have landed. Runs on the job's last
+        cache lacks), a profiled encoder batch at a time, saving each batch
+        to the EC connector's host region and letting go of it: the lane
+        holds at most two batches of them, the one it encodes and the one
+        whose save may still be copying it (its memory comes back once the
+        copy is done), which its memory profile counts (held_encoder_rows).
+        The main path loads them from the host region once the saves have
+        landed. Runs on the job's last
         stream, before the job lets go of its outputs."""
         if not job.handover:
             return
@@ -950,15 +957,21 @@ class PrefillLaneRunner(GPUModelRunner):
             if features[i].identifier in cached:
                 continue
             num_embeds = features[i].mm_position.get_num_embeds()
-            if batches[-1] and used + num_embeds > self.encoder_budget:
+            if batches[-1] and used + num_embeds > self.profiled_encoder_budget:
                 batches.append([])
                 used = 0
             batches[-1].append(i)
             used += num_embeds
+        # The end events of the last two batches' saves.
+        saved: list[Any] = [None, None]
         for batch in batches:
+            # The batch before the last must have been copied out before this
+            # one is encoded.
+            if saved[0] is not None:
+                saved[0].synchronize()
             if batch:
                 self.model_state.execute_mm_encoder({req_id: batch})
-            self.save_encoder_outputs(job.job_id)
+            saved = [saved[1], self.save_encoder_outputs(job.job_id)]
             # The save's copy keeps its source alive (record_stream). Those
             # another job holds stay for it.
             for i in batch:
@@ -966,22 +979,23 @@ class PrefillLaneRunner(GPUModelRunner):
                 if not any(mm_hash in e for e in self._job_encoder_ends.values()):
                     encoder_cache.free_encoder_cache(mm_hash)
 
-    def save_encoder_outputs(self, job_id: int) -> None:
+    def save_encoder_outputs(self, job_id: int) -> Any:
         """Save, through the EC connector, the job's outputs to save
         (build_lane_meta) that the lane's cache now has, each once: on a
         producer, what the lane encodes is published as the main path's
-        encoder outputs are. Runs before the job lets go of them."""
+        encoder outputs are. Runs before the job lets go of them. Returns
+        the event the save's copy ends with, if it copies."""
         saves = self._job_ec_saves.get(job_id)
         if saves is None:
-            return
+            return None
         meta, pending = saves
         assert self.encoder_cache is not None
         cached = self.encoder_cache.encoder_outputs
         ready = [mm_hash for mm_hash in pending if mm_hash in cached]
         if not ready:
-            return
+            return None
         pending.difference_update(ready)
-        self._ec_save(ready, meta)
+        return self._ec_save(ready, meta)
 
     def _ec(self) -> Any:
         from vllm.distributed.ec_transfer import get_ec_transfer
@@ -1003,11 +1017,13 @@ class PrefillLaneRunner(GPUModelRunner):
         assert self.encoder_cache is not None
         self._ec().load_for_lane(self.encoder_cache.encoder_outputs, meta)
 
-    def _ec_save(self, mm_hashes: list[str], meta: Any) -> None:
+    def _ec_save(self, mm_hashes: list[str], meta: Any) -> Any:
         """Run the EC connector's save for the lane's outputs (_ec_load's
-        counterpart)."""
+        counterpart); returns the event its copy ends with, if any."""
         assert self.encoder_cache is not None
-        self._ec().save_for_lane(self.encoder_cache.encoder_outputs, mm_hashes, meta)
+        return self._ec().save_for_lane(
+            self.encoder_cache.encoder_outputs, mm_hashes, meta
+        )
 
     def encoder_peak(self) -> tuple[int, int]:
         """The memory one encoder run takes beyond what was allocated before

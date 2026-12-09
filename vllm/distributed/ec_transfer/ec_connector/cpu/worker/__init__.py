@@ -269,12 +269,13 @@ class ECCPUWorker:
         encoder_cache: dict[str, torch.Tensor],
         mm_hashes: list[str],
         connector_metadata: ECCPUConnectorMetadata,
-    ) -> None:
+    ) -> torch.Event | None:
         """Save and flush ``mm_hashes`` in a batch of their own (the prefill
         lane's, from its thread), leaving the batch a step may have open as
         it is: that one is sized for the step's saves and flushed behind its
         compute stream. The completions reach the scheduler with the main
-        runner's next worker metadata."""
+        runner's next worker metadata. Returns the event the batch's copy
+        ends with, None when this rank copies nothing."""
         step_batch = (
             self._save_bufs,
             self._save_stream,
@@ -287,7 +288,9 @@ class ECCPUWorker:
         self._save_mm_hashes = []
         for mm_hash in mm_hashes:
             self.save_caches(encoder_cache, mm_hash, connector_metadata)
+        copies = self._save_count
         self.flush_saves()
+        end_event = self._inflight_saves[-1].end_event if copies else None
         (
             self._save_bufs,
             self._save_stream,
@@ -295,6 +298,7 @@ class ECCPUWorker:
             self._save_bytes,
             self._save_mm_hashes,
         ) = step_batch
+        return end_event
 
     def flush_saves(self) -> None:
         """Flush all accumulated saves in a single swap_blocks_batch call.

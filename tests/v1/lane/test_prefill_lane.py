@@ -2322,6 +2322,7 @@ def _mm_runner(encoded, budget=1000, mtp=False):
         speculator=SimpleNamespace(supports_mm_inputs=True) if mtp else None,
         encoder_cache=EncoderCache(),
         encoder_budget=budget,
+        profiled_encoder_budget=budget,
         model_state=SimpleNamespace(execute_mm_encoder=execute_mm_encoder),
         _job_encoder_ends={},
         _job_ec_pending={},
@@ -2519,19 +2520,22 @@ def test_lane_jobs_at_once_hold_what_another_encoded_ahead_of_them():
     assert peak <= runner.held_encoder_rows(10, 2)
 
 
-def test_job_that_only_encodes_holds_two_budgets():
+def test_job_that_only_encodes_holds_two_profiled_batches():
     """The lane as the instance's encoder, its full-tier chunks smaller than
-    the main path's per-step encoder budget: a job that only encodes holds
-    a batch and the one before it, whose save may still be copying it. The
-    rows held count both, beyond what a chunk reaches, within a prompt's."""
+    the main path's per-step encoder budget, and an encoder cache of a third
+    of it: a job that only encodes encodes the batch the encoder profile runs
+    (the cache's), and holds a batch and the one before it, whose save may
+    still be copying it. The rows held count both, beyond what a chunk
+    reaches, within a prompt's."""
     batches: list[list[int]] = []
-    runner = _mm_runner(batches, budget=1200)
+    runner = _mm_runner(batches, budget=3 * 1200)
+    runner.profiled_encoder_budget = 1200
     runner.prompt_encoder_rows = 36 * 100
     runner.held_extra_rows = 2 * 100 + 18 * 100
     reach = runner.held_encoder_rows(300, 1)
     runner.encodes_for_main = True
     held = runner.held_encoder_rows(300, 1)
-    assert reach < 2 * runner.encoder_budget == held < runner.prompt_encoder_rows
+    assert reach < 2 * 1200 == held < runner.prompt_encoder_rows
 
     req = _mm_req([(f"i{k}", 100 * k, 100) for k in range(36)])
     job = _mm_job(0, req, 0, handover=tuple(range(36)))
@@ -2542,6 +2546,41 @@ def test_job_that_only_encodes_holds_two_budgets():
 
     runner.prompt_encoder_rows = 1000
     assert runner.held_encoder_rows(300, 1) == 1000
+
+
+def test_job_that_only_encodes_waits_for_the_save_before_last():
+    """Saves still copying: a batch is encoded only once the save of the
+    batch before the last has ended, so at most two batches are held."""
+    log: list[Any] = []
+    runner = _mm_runner(log, budget=100)
+
+    class End:
+        def __init__(self, n):
+            self.n = n
+
+        def synchronize(self):
+            log.append(("wait", self.n))
+
+    def ec_save(mm_hashes, meta):
+        log.append(("save", mm_hashes))
+        return End(len([e for e in log if e[0] == "save"]) - 1)
+
+    runner._ec_save = ec_save
+    req = _mm_req([(f"i{k}", 100 * k, 100) for k in range(4)])
+    runner._job_ec_saves[0] = (None, {f"i{k}" for k in range(4)})
+    runner.hand_over_encoder_outputs(_mm_job(0, req, 0, handover=(0, 1, 2, 3)))
+    assert log == [
+        [0],
+        ("save", ["i0"]),
+        [1],
+        ("save", ["i1"]),
+        ("wait", 0),
+        [2],
+        ("save", ["i2"]),
+        ("wait", 1),
+        [3],
+        ("save", ["i3"]),
+    ]
 
 
 def test_lane_frees_an_output_jobs_share_once_every_job_passed_it():

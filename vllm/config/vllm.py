@@ -513,7 +513,7 @@ def _apply_default_mm_limits(
 
     Flash-Next and Qwen4-35B-A3B allow 128 images and Hy4-flash 16, each with
     1 video; their images default to 1 MP each (see their ProcessingInfo).
-    Flash-Next and Qwen4-35B-A3B also sample 4 video frames unless
+    Flash-Next and Qwen4-35B-A3B also sample 8 video frames unless
     ``--media-io-kwargs`` sets ``num_frames``. Only the modalities
     ``--limit-mm-per-prompt`` leaves unset are filled. A CPU encoder-only
     instance takes the same defaults as the CUDA inference server it encodes

@@ -743,6 +743,8 @@ def test_request_waits_for_the_lane_to_encode_first():
 
 def test_jobs_that_only_encode_count_against_multimodal_max_jobs():
     scheduler = _encoding_for_main({"max_jobs": 4, "multimodal_max_jobs": 2})
+    # Room for every handover in the main path's encoder cache.
+    scheduler.lane.encoder_cache_manager = EncoderCacheManager(cache_size=100)
     for req_id in ("a", "b", "c"):
         scheduler.add_request(_image(req_id, num_tokens=200))
 
@@ -870,6 +872,31 @@ def test_handover_does_not_evict_what_a_job_hands_over(in_flight):
 
     assert "H" in manager.cached and "H" not in manager.freed
     assert manager.cached["H"] == (set() if in_flight else {"first"})
+
+
+def test_handover_waits_for_room_in_the_main_encoder_cache():
+    """While the main path holds handed-over outputs that fill its encoder
+    cache, the next job with a handover waits, as for a lane slot; once the
+    main path has computed them, it takes the lane."""
+    scheduler = _encoding_for_main()
+    manager = scheduler.lane.encoder_cache_manager = EncoderCacheManager(cache_size=20)
+    scheduler.encoder_cache_manager = manager
+    first, second = _images("first", ["A"]), _images("second", ["B"])
+    scheduler.add_request(first)
+    scheduler.add_request(second)
+    (job,) = _step(scheduler).lane_jobs
+    assert job.new_req.req_id == "first"
+    _step(scheduler, LaneReport(finished={job.job_id}))
+
+    out = _step(scheduler)
+    assert out.num_scheduled_tokens["first"] == first.num_prompt_tokens
+    assert not out.lane_jobs
+    assert second.status == RequestStatus.WAITING
+    assert second in scheduler.skipped_waiting
+    assert "A" in manager.freeable
+
+    (job,) = _step(scheduler).lane_jobs
+    assert job.new_req.req_id == "second"
 
 
 def test_image_takes_the_main_path_once_the_lane_is_off():

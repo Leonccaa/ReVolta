@@ -138,6 +138,9 @@ def events(monkeypatch):
         return made[-1]
 
     monkeypatch.setattr(encoder_cache, "_stream_event", record)
+    # Each free on a stream of its own, unless a test says otherwise.
+    keys = iter(range(1 << 30))
+    monkeypatch.setattr(encoder_cache, "_stream_key", lambda: next(keys))
     return made
 
 
@@ -225,3 +228,16 @@ def _assert_same_gathers(host, whole):
         computed += scheduled
         steps += 1
     assert steps == 4
+
+
+def test_pool_keeps_the_latest_free_per_stream(events, monkeypatch):
+    """Frees on one stream keep only the latest event (it follows the earlier
+    reads there), so an output handed over again and again while the lane
+    holds it keeps one event per stream."""
+    monkeypatch.setattr(encoder_cache, "_stream_key", lambda: 7)
+    pool = HostEncoderPool(4, 4, DTYPE, pin=False)
+    a = pool.store(torch.ones(4, 4, dtype=DTYPE))
+    for _ in range(3):
+        pool.retain(a)
+        pool.release(a)
+    assert len(a.released) == 1 and a.released[7] is events[-1]

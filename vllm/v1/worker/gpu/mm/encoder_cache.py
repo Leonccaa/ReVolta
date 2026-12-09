@@ -64,8 +64,13 @@ class PooledEncoderOutput(HostEncoderOutput):
     pool: "HostEncoderPool"
     rows: np.ndarray
     holders: int = 1
-    # An event per holder that let go, each after its reads were queued.
-    released: list[torch.Event] = field(default_factory=list)
+    # By stream: the event recorded there at the latest free, after the
+    # reads queued on it so far.
+    released: dict[int, torch.Event] = field(default_factory=dict)
+
+
+def _stream_key() -> int:
+    return torch.cuda.current_stream().cuda_stream
 
 
 def _stream_event() -> torch.Event:
@@ -135,13 +140,13 @@ class HostEncoderPool:
     def release(self, output: PooledEncoderOutput) -> None:
         """One holder lets go, after queueing its reads on the current
         stream."""
-        event = _stream_event()
+        key, event = _stream_key(), _stream_event()
         with self._lock:
-            output.released.append(event)
+            output.released[key] = event
             output.holders -= 1
             if output.holders == 0:
                 # Every holder's reads, on whichever stream it read them.
-                self._pending.append((output.released, output.rows))
+                self._pending.append((list(output.released.values()), output.rows))
 
     def _take(self, num_rows: int) -> np.ndarray:
         """``num_rows`` free rows, ascending. Waits for freed rows still being

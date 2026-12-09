@@ -2516,6 +2516,7 @@ def test_lane_hands_host_outputs_to_the_main_path(monkeypatch):
         "_stream_event",
         lambda: SimpleNamespace(query=lambda: True, synchronize=lambda: None),
     )
+    monkeypatch.setattr(ec_module, "_stream_key", lambda: 0)
     pool = HostEncoderPool(16, 4, torch.float16, pin=False)
     data = {h: torch.randn(n, 4).to(torch.float16) for h, n in (("a", 4), ("b", 3))}
     runner = _mm_runner([])
@@ -2577,6 +2578,7 @@ def test_lane_duplicate_handover_returns_pool_rows(monkeypatch):
         "_stream_event",
         lambda: SimpleNamespace(query=lambda: True, synchronize=lambda: None),
     )
+    monkeypatch.setattr(ec_module, "_stream_key", lambda: 0)
     pool = HostEncoderPool(8, 4, torch.float16, pin=False)
     runner = _mm_runner([])
     cached = runner.encoder_cache.encoder_outputs
@@ -2620,6 +2622,7 @@ def test_lane_ec_both_load_keeps_the_pooled_output(monkeypatch):
         "_stream_event",
         lambda: SimpleNamespace(query=lambda: True, synchronize=lambda: None),
     )
+    monkeypatch.setattr(ec_module, "_stream_key", lambda: 0)
     pool = HostEncoderPool(8, 4, torch.float16, pin=False)
     runner = _mm_runner([])
     runner.model_state.encoder_runner.host_pool = pool

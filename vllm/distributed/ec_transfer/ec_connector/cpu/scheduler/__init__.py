@@ -321,7 +321,39 @@ class ECCPUScheduler:
         than the region, which the startup check sizes for one prompt of
         ``max_model_len`` tokens.
         """
-        return True
+        if not self._is_consumer:
+            return True
+        params = request.ec_transfer_params or {}
+        needed = 0
+        taken = 0
+        seen: set[str] = set()
+        for input_id, feature in enumerate(request.mm_features):
+            mm_hash = feature.identifier
+            pos = feature.mm_position
+            if (
+                mm_hash in seen
+                or pos.offset + pos.length <= num_computed_tokens
+                or self._has_runner_hit(request, input_id)
+            ):
+                continue
+            seen.add(mm_hash)
+            entry = self._cache.get(mm_hash)
+            if entry is not None:
+                if entry.evictable:
+                    taken += len(entry.block_ids)
+                continue
+            remote = self._remote_announcement(params, mm_hash)
+            try:
+                if remote is not None:
+                    _, blocks = self._remote_load_spec(remote, pos.get_num_embeds())
+                elif self._is_producer:
+                    blocks = self._num_blocks(self._producer_shape(feature))
+                else:
+                    continue  # No source; admission fails or falls back.
+            except (_RemoteUnavailable, ValueError):
+                continue  # ensure_cache_available reports it.
+            needed += blocks
+        return needed <= self._cache.num_available_blocks() - taken
 
     def _nixl_consumer_admit(
         self, request: "Request", num_computed_tokens: int
@@ -329,10 +361,6 @@ class ECCPUScheduler:
         """Admit a request once its required remote encodings are ready."""
         if not request.ec_transfer_params and not self._requires_remote:
             return True
-        if len(request.mm_features) > 1 and not self._fits_cpu_cache(
-            request, num_computed_tokens
-        ):
-            return False
         now = time.monotonic()
         pending = False
         for input_id, feature in enumerate(request.mm_features):
@@ -350,45 +378,6 @@ class ECCPUScheduler:
             and self._encoder_cache_query(request, input_id)
             == request.mm_features[input_id].mm_position.get_num_embeds()
         )
-
-    def _fits_cpu_cache(self, request: "Request", num_computed_tokens: int) -> bool:
-        # Admission waits for every remaining remote item. If they cannot
-        # coexist, allocating another READ would evict one we just fetched.
-        remaining = self._region.num_blocks
-        counted: set[str] = set()
-        for input_id, feature in enumerate(request.mm_features):
-            mm_hash = feature.identifier
-            pos = feature.mm_position
-            remote = self._remote_announcement(
-                request.ec_transfer_params or {}, mm_hash
-            )
-            if (
-                mm_hash in counted
-                or pos.offset + pos.length <= num_computed_tokens
-                or not (self._requires_remote or remote is not None)
-                or self._has_runner_hit(request, input_id)
-            ):
-                continue
-            counted.add(mm_hash)
-            entry = self._cache.get(mm_hash)
-            if entry is not None:
-                blocks = len(entry.block_ids)
-            elif remote is not None:
-                try:
-                    _, blocks = self._remote_load_spec(remote, pos.get_num_embeds())
-                except _RemoteUnavailable as error:
-                    if not self._fail_or_fallback(request, feature, str(error)):
-                        return False
-                    continue
-            else:
-                continue  # Admission handles a missing producer address.
-            if blocks <= remaining:
-                remaining -= blocks
-            elif not self._fail_or_fallback(
-                request, feature, "the remaining encodings exceed the CPU cache size"
-            ):
-                return False
-        return True
 
     def _admit_item(
         self,

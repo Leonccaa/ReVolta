@@ -465,6 +465,18 @@ def test_image_to_encode_takes_the_lane_below_the_threshold():
     )
 
 
+@pytest.mark.parametrize("num_tokens", [1, 60, 200])
+def test_short_prompt_with_an_image_takes_the_main_path(num_tokens):
+    """A prompt with an image too short for one lane chunk takes the main
+    path, also when its lane end falls back to its start."""
+    scheduler = _scheduler(lane_kwargs={"multimodal": True})
+    lane = scheduler.lane
+    assert lane.admit(_image(num_tokens=num_tokens, offset=0), 0) is None
+    assert not lane.deferred
+    lane.mamba_align, lane.mamba_state_block_size, lane.use_eagle = True, 256, True
+    assert lane.admit(_image(num_tokens=num_tokens, offset=0), 0) is None
+
+
 def test_image_waits_for_a_lane_slot_instead_of_the_main_path():
     """With the lane full, a prompt with an image to encode stays waiting
     (its queue time counts on), ahead of later prompts, and takes the slot
@@ -606,7 +618,9 @@ def _encoding_for_main(lane_kwargs=None):
     return scheduler
 
 
-@pytest.mark.parametrize("case", ["short", "prompt_logprobs", "preempted", "exact_end"])
+@pytest.mark.parametrize(
+    "case", ["short", "end_at_start", "prompt_logprobs", "preempted", "exact_end"]
+)
 def test_lane_encodes_first_for_a_request_it_does_not_prefill(case):
     """A request the lane does not prefill waits, without blocks, for a job
     that only encodes its inputs; once every rank has reported it, the main
@@ -614,6 +628,15 @@ def test_lane_encodes_first_for_a_request_it_does_not_prefill(case):
     from vllm.multimodal.inputs import PlaceholderRange
 
     scheduler = _encoding_for_main()
+    if case == "end_at_start":
+        # With Mamba align caching and a drafter, a short prompt's lane end
+        # falls back to its start.
+        lane = scheduler.lane
+        lane.mamba_align, lane.mamba_state_block_size, lane.use_eagle = (
+            True,
+            256,
+            True,
+        )
     if case == "exact_end":
         manager = scheduler.kv_cache_manager
         exact_end = manager.coordinator.exact_end
@@ -639,7 +662,8 @@ def test_lane_encodes_first_for_a_request_it_does_not_prefill(case):
         )
     else:
         # Under one lane chunk: the lane cannot prefill it.
-        request = _image(num_tokens=200 if case == "short" else LONG)
+        short = case in ("short", "end_at_start")
+        request = _image(num_tokens=200 if short else LONG)
     scheduler.add_request(request)
     if case == "preempted":
         request.status = RequestStatus.PREEMPTED

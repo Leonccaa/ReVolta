@@ -93,6 +93,14 @@ def test_short_head_and_tail_merge_into_neighbours():
     assert all(MIN <= hi - lo <= 4096 for lo, hi in chunks)
 
 
+@pytest.mark.parametrize("start, end", [(0, 0), (0, 100), (768, 768), (800, 768)])
+def test_plan_chunks_declines_a_range_too_short_for_a_chunk(start, end):
+    """A short prompt with images can end where it starts (its lane end falls
+    back to the last state checkpoint), or not reach one chunk."""
+    assert plan_chunks(start, end, limit=4096, state_block_size=256) is None
+    assert plan_chunks(start, end, limit=4096) is None
+
+
 def test_state_block_larger_than_limit():
     chunks = plan_chunks(0, 20000, limit=4096, state_block_size=8192)
     _contiguous(chunks, 0, 20000)

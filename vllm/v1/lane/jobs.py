@@ -45,6 +45,10 @@ def plan_chunks(
     then are not block aligned. The scheduler admits a job only when this
     returns chunks.
     """
+    if end - start < MIN_LANE_CHUNK_TOKENS:
+        # Too short for one chunk (a short prompt with images, whose lane end
+        # may even fall back to its start).
+        return None
     step = state_block_size or limit
     bounds = [start, *range((start // step + 1) * step, end, step), end]
     while len(bounds) > 2:

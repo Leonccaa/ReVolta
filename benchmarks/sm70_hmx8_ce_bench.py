@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """Standalone multi-GPU correctness, rank-parity, SQNR, and PCIe bandwidth
-benchmark for SM70 H-MX8-CE vs PyTorch NCCL AllReduce.
+benchmark for SM70 H-MX8-CE vs PyTorch NCCL all-reduce, and for its
+reduce-scatter and all-gather (sequence-parallel prefill) vs NCCL's.
 
 Run on 4x V100:
     torchrun --nproc_per_node=4 benchmarks/sm70_hmx8_ce_bench.py
@@ -70,6 +71,101 @@ def verify_case(
             f"[VERIFY] {name:28s} shape={str(tuple(x.shape)):14s} "
             f"SQNR={sqnr:6.2f} dB  relL2={rel_l2:.5f}  maxAbs={max_abs:.4f}  "
             f"rankDiff={rank_max_diff:.1e}  {status}"
+        )
+
+
+def verify_scatter_gather(
+    name: str,
+    x: torch.Tensor,
+    hmx8: Sm70Hmx8CeCommunicator,
+    nccl_group,
+    rank: int,
+    world_size: int,
+) -> None:
+    """Reduce-scatter ``x`` (rows, hidden) against NCCL in FP32, then
+    all-gather the result: every rank must hold the same gathered tensor."""
+    rows = x.shape[0] // world_size
+    ref = torch.empty((rows, x.shape[1]), dtype=torch.float32, device=x.device)
+    dist.reduce_scatter_tensor(ref, x.float(), group=nccl_group)
+    ref_fp16 = ref.half()
+
+    scattered = hmx8.reduce_scatter(x)
+    gathered = hmx8.all_gather(scattered)
+    torch.accelerator.synchronize()
+
+    rs_sqnr = compute_sqnr_db(ref_fp16, scattered)
+    # The owner's rows of the all-gather are the decoded packet, not its input.
+    ag_ref = torch.empty_like(gathered)
+    dist.all_gather_into_tensor(ag_ref, scattered, group=nccl_group)
+    ag_sqnr = compute_sqnr_db(ag_ref, gathered)
+
+    copies = [torch.empty_like(gathered) for _ in range(world_size)]
+    dist.all_gather(copies, gathered, group=nccl_group)
+    rank_max_diff = max(
+        float((copies[r].float() - copies[0].float()).abs().max().item())
+        for r in range(1, world_size)
+    )
+    # Both must be far above what a wrong row order or a missing rank gives.
+    ok = rank_max_diff == 0.0 and (
+        float(ref_fp16.abs().max().item()) == 0.0 or min(rs_sqnr, ag_sqnr) > 30.0
+    )
+    if rank == 0:
+        print(
+            f"[VERIFY] RS+AG {name:22s} shape={str(tuple(x.shape)):14s} "
+            f"RS SQNR={rs_sqnr:6.2f} dB  AG SQNR={ag_sqnr:6.2f} dB  "
+            f"rankDiff={rank_max_diff:.1e}  {'PASS' if ok else 'FAIL'}"
+        )
+
+
+def bench_scatter_gather(
+    tokens: int,
+    hidden: int,
+    hmx8: Sm70Hmx8CeCommunicator,
+    nccl_group,
+    rank: int,
+    world_size: int,
+    warmup: int = 10,
+    iters: int = 50,
+) -> None:
+    """One sequence-parallel reduction: reduce-scatter of (tokens, hidden)
+    followed by the all-gather of the result."""
+    x = torch.randn((tokens, hidden), dtype=torch.float16, device=f"cuda:{rank}")
+    part = torch.empty((tokens // world_size, hidden), dtype=x.dtype, device=x.device)
+    full = torch.empty_like(x)
+    nbytes = x.numel() * x.element_size()
+
+    def nccl_pair() -> None:
+        dist.reduce_scatter_tensor(part, x, group=nccl_group)
+        dist.all_gather_into_tensor(full, part, group=nccl_group)
+
+    def hmx8_pair() -> None:
+        ops.sm70_hmx8_ce_reduce_scatter(hmx8._handle, x, part)
+        ops.sm70_hmx8_ce_all_gather(hmx8._handle, part, full)
+
+    for _ in range(warmup):
+        nccl_pair()
+        hmx8_pair()
+    torch.accelerator.synchronize()
+    dist.barrier(group=nccl_group)
+
+    times = []
+    for pair in (nccl_pair, hmx8_pair):
+        start_ev = torch.cuda.Event(enable_timing=True)
+        end_ev = torch.cuda.Event(enable_timing=True)
+        start_ev.record()
+        for _ in range(iters):
+            pair()
+        end_ev.record()
+        torch.accelerator.synchronize()
+        times.append(start_ev.elapsed_time(end_ev) / iters)
+        dist.barrier(group=nccl_group)
+    nccl_ms, hmx8_ms = times
+
+    if rank == 0:
+        print(
+            f"[BENCH]  RS+AG M={tokens:5d} H={hidden:4d} "
+            f"({nbytes / 1048576:6.2f} MiB) | NCCL={nccl_ms * 1000:8.1f} us | "
+            f"HMX8-CE={hmx8_ms * 1000:8.1f} us | speedup={nccl_ms / hmx8_ms:5.2f}x"
         )
 
 
@@ -202,6 +298,31 @@ def main() -> None:
         rank,
         world_size,
     )
+
+    scatter_cases = {
+        "gaussian_8192x2560": torch.randn((8192, 2560), dtype=torch.float16),
+        "outlier_50x_2048x2560": spiky.cpu(),
+        "small_132x2560": torch.randn((132, 2560), dtype=torch.float16),
+        "all_zeros_256x2560": torch.zeros((256, 2560), dtype=torch.float16),
+        "multichunk_16384x2560": torch.randn((16384, 2560), dtype=torch.float16),
+        "h2048_8192x2048": torch.randn((8192, 2048), dtype=torch.float16),
+    }
+    for name, case in scatter_cases.items():
+        verify_scatter_gather(
+            name, case.to(device), hmx8, dist.group.WORLD, rank, world_size
+        )
+
+    if rank == 0:
+        print()
+
+    for tokens, hidden in [
+        (256, 2560),
+        (1024, 2560),
+        (4096, 2560),
+        (8192, 2560),
+        (8192, 2048),
+    ]:
+        bench_scatter_gather(tokens, hidden, hmx8, dist.group.WORLD, rank, world_size)
 
     if rank == 0:
         print()

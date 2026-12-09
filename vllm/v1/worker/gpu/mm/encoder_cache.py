@@ -188,14 +188,14 @@ class EncoderCache:
         stale embeddings computed with old weights are not reused.
         """
         for output in self.encoder_outputs.values():
-            _release(output)
+            release_encoder_output(output)
         self.encoder_outputs.clear()
 
     def free_encoder_cache(self, mm_hash: str) -> None:
-        _release(self.encoder_outputs.pop(mm_hash, None))
+        release_encoder_output(self.encoder_outputs.pop(mm_hash, None))
 
 
-def _release(output: object) -> None:
+def release_encoder_output(output: object) -> None:
     if isinstance(output, PooledEncoderOutput):
         assert output.pool is not None
         output.pool.release(output)

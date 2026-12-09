@@ -1568,9 +1568,11 @@ class Worker(WorkerBase):
         # in the main runner's stream order from here on. Those in pinned
         # host memory are freed with an event on this stream.
         stream = torch.cuda.current_stream(self.device)
-        for output in outputs.values():
+        for mm_hash, output in outputs.items():
             if isinstance(output, torch.Tensor):
                 output.record_stream(stream)
+            # An earlier job may have handed over the same input.
+            encoder_cache.free_encoder_cache(mm_hash)
         encoder_cache.encoder_outputs.update(outputs)
 
     def _attach_lane_report(self, output, idle: bool):

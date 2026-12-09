@@ -2565,6 +2565,49 @@ def test_lane_hands_host_outputs_to_the_main_path(monkeypatch):
     assert pool.store(torch.zeros(16, 4, dtype=torch.float16)).shape == (16, 4)
 
 
+def test_lane_duplicate_handover_returns_pool_rows(monkeypatch):
+    """Two jobs may hand over the same input, in one report or in two: the
+    main path keeps one output for it, and its one free gives every row back."""
+    from vllm.v1.worker import gpu_worker
+    from vllm.v1.worker.gpu.mm import encoder_cache as ec_module
+    from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache, HostEncoderPool
+
+    monkeypatch.setattr(
+        ec_module,
+        "_stream_event",
+        lambda: SimpleNamespace(query=lambda: True, synchronize=lambda: None),
+    )
+    pool = HostEncoderPool(8, 4, torch.float16, pin=False)
+    runner = _mm_runner([])
+    cached = runner.encoder_cache.encoder_outputs
+    runner.model_state.execute_mm_encoder = lambda inputs: cached.__setitem__(
+        "b", pool.store(torch.ones(3, 4, dtype=torch.float16))
+    )
+    req = _mm_req([("b", 10, 3)])
+
+    def hand_over(job_id):
+        job = _mm_job(job_id, req, 8, handover=(0,))
+        runner.hold_encoder_outputs(job)
+        runner.hand_over_encoder_outputs(job)
+        runner.free_encoder_outputs(job_id)
+
+    main_cache = EncoderCache()
+    worker = object.__new__(gpu_worker.Worker)
+    worker.device = torch.device("cpu")
+    worker.model_runner = SimpleNamespace(encoder_cache=main_cache)
+    worker._prefill_lane = SimpleNamespace(take_handover=runner.take_handover)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: None)
+    # In one report, then a third job in the next.
+    hand_over(1)
+    hand_over(2)
+    worker._take_lane_handover({1, 2})
+    hand_over(3)
+    worker._take_lane_handover({3})
+    main_cache.free_encoder_cache("b")
+    assert not main_cache.encoder_outputs
+    assert pool.store(torch.zeros(8, 4, dtype=torch.float16)).shape == (8, 4)
+
+
 def test_lane_host_pool_checks_host_memory(monkeypatch):
     from vllm.models.qwen4_exp.common import ple
     from vllm.v1.lane import prefill

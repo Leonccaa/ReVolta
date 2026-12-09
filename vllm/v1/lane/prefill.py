@@ -76,6 +76,7 @@ from vllm.v1.worker.gpu.mm.encoder_cache import (
     HostEncoderOutput,
     HostEncoderPool,
     PooledEncoderOutput,
+    release_encoder_output,
 )
 from vllm.v1.worker.gpu.model_runner import HC_SP_MIN_TOKENS, GPUModelRunner
 from vllm.v1.worker.gpu.model_states import init_model_state
@@ -974,7 +975,10 @@ class PrefillLaneRunner(GPUModelRunner):
         """The outputs these finished jobs encoded for the main path."""
         outputs: dict[str, torch.Tensor | HostEncoderOutput] = {}
         for job_id in job_ids:
-            outputs.update(self._handover.pop(job_id, {}))
+            for mm_hash, output in self._handover.pop(job_id, {}).items():
+                # Two jobs may hand over the same input: each holds it once.
+                release_encoder_output(outputs.get(mm_hash))
+                outputs[mm_hash] = output
         return outputs
 
     def _ec_load(self, meta: Any) -> None:

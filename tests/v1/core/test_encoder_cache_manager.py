@@ -114,6 +114,39 @@ def test_eviction_when_cache_is_full():
     assert "x" in manager.get_freed_mm_hashes()
 
 
+def test_handover_evicts_freeable_entries_then_exceeds_capacity():
+    """An output the prefill lane encoded for the main path is registered
+    whatever the space: freeable entries make room first."""
+    manager = EncoderCacheManager(cache_size=10)
+    old = MockRequest("old", ["x", "y"], [3, 3])
+    for input_id in (0, 1):
+        assert manager.can_allocate(old, input_id, int(1e9), 0)
+        manager.allocate(old, input_id)
+    manager.free_encoder_input(old, 0)
+
+    lane = MockRequest("lane", ["z"], [12])
+    manager.take_handover(lane, 0)
+
+    assert manager.cached["z"] == {"lane"}
+    assert manager.get_freed_mm_hashes() == ["x"]
+    assert manager.num_free_slots == 10 - 3 - 12
+    # Freed once computed; the next allocation evicts it.
+    manager.free_encoder_input(lane, 0)
+    assert "z" in manager.freeable
+    assert manager.can_allocate(MockRequest("next", ["w"], [4]), 0, int(1e9), 0)
+    assert "z" in manager.get_freed_mm_hashes()
+
+
+def test_handover_of_a_cached_output_adds_a_reference():
+    manager = EncoderCacheManager(cache_size=10)
+    first = MockRequest("first", ["x"], [4])
+    manager.allocate(first, 0)
+    lane = MockRequest("lane", ["x"], [4])
+    manager.take_handover(lane, 0)
+    assert manager.cached["x"] == {"first", "lane"}
+    assert manager.num_free_slots == 6
+
+
 def test_get_cached_input_ids():
     manager = EncoderCacheManager(cache_size=10)
     req = MockRequest("reqX", ["m", "n", "o"], [2, 4, 3])

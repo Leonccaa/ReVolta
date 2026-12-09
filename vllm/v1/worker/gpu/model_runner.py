@@ -220,6 +220,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     # Set by the worker while it runs a prefill lane: queues the step's lane
     # jobs after the step head below (host KV bindings, roles, zeroing).
     submit_lane_jobs: "Callable[[list[LaneJob]], None] | None" = None
+    # The worker sets this for the measured profile once the lane has started.
+    profile_encoder_in_lane: bool = False
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         require_reusable_context()
@@ -1218,26 +1220,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         run padded to it); else max_num_batched_tokens. Fixed at its first
         use (profiling), so a lane that turns itself off later leaves it as
         profiled."""
-        if self._profile_num_tokens is not None:
-            return self._profile_num_tokens
-        num_tokens = self.max_num_tokens
-        scheduled = self.scheduler_config.max_num_scheduled_tokens
-        if self.vllm_config.prefill_lane_config.enabled and scheduled is not None:
-            spec = self.vllm_config.speculative_config
-            slots = 0
-            if spec is not None:
-                slots = (
-                    spec.max_num_new_target_slots_for_drafting
-                    * self.scheduler_config.max_num_seqs
-                )
-            num_tokens = min(num_tokens, scheduled + slots)
-            # A step may run padded to a captured CUDA graph size: profile the
-            # largest one too (no larger graph is captured).
-            if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
-                largest = self.compilation_config.max_cudagraph_capture_size or 0
-                num_tokens = min(self.max_num_tokens, max(num_tokens, largest))
-        self._profile_num_tokens = num_tokens
-        return num_tokens
+        if self._profile_num_tokens is None:
+            self._profile_num_tokens = self.vllm_config.main_step_max_tokens()
+        return self._profile_num_tokens
 
     @torch.inference_mode()
     def profile_run(self) -> None:
@@ -1245,16 +1230,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.decoder_activation_peak = 0
         if self.is_encoder_only:
             return
-        if self.supports_mm_inputs and self.is_first_pp_rank:
-            mm_config = self.model_config.multimodal_config
-            if mm_config is not None and not mm_config.skip_mm_profiling:
-                self.model_state.encoder_runner.profile_encoder_cache(
-                    self.vllm_config, MULTIMODAL_REGISTRY
-                )
+        if not self.profile_encoder_in_lane:
+            if self.supports_mm_inputs and self.is_first_pp_rank:
+                mm_config = self.model_config.multimodal_config
+                if mm_config is not None and not mm_config.skip_mm_profiling:
+                    self.model_state.encoder_runner.profile_encoder_cache(
+                        self.vllm_config, MULTIMODAL_REGISTRY
+                    )
+            self.encoder_profile_peak = torch.accelerator.max_memory_allocated(
+                self.device
+            )
         # SM70 graph pools hold decoder activations only, so measure them
         # apart from the encoder profile's peak and the encoder cache it
         # leaves allocated. The KV budget still takes the larger peak.
-        self.encoder_profile_peak = torch.accelerator.max_memory_allocated(self.device)
         torch.accelerator.reset_peak_memory_stats(self.device)
         decoder_base = torch.accelerator.memory_allocated(self.device)
         num_tokens = self.profile_num_tokens

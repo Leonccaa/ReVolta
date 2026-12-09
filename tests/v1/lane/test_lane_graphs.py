@@ -226,7 +226,7 @@ def test_jobs_run_graphs_on_the_full_tier_only(monkeypatch):
         hold_encoder_outputs=lambda job: None,
         load_encoder_outputs=lambda job_id, hi: None,
         free_encoder_outputs=lambda job_id, before=None: None,
-        _remove_request=lambda req_id: None,
+        _remove_request=lambda req_id: True,
     )
     monkeypatch.setattr(torch.cuda, "stream", lambda s: contextlib.nullcontext())
     monkeypatch.setattr(ps, "get_tp_group", lambda: SimpleNamespace(world_size=1))

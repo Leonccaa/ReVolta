@@ -41,20 +41,38 @@ UNPADDED_CACHE_BYTES = IMAGE_TOKENS * HIDDEN_SIZE * 2
 def test_qwen_maximum_dummy_image_and_video_shapes(monkeypatch):
     # The pinned checkpoint uses p16, merge 2 and a 4096**2 pixel limit.
     # Run its real resize/token arithmetic without downloading a checkpoint.
-    ctx = SimpleNamespace(get_merged_mm_kwargs=lambda kwargs: kwargs, tokenizer=None)
-    info = Qwen3VLProcessingInfo(ctx)
-    vision = SimpleNamespace(patch_size=16, spatial_merge_size=2, temporal_patch_size=2)
-    processor = SimpleNamespace(size={"shortest_edge": 65536, "longest_edge": 16777216})
-    monkeypatch.setattr(
-        info, "get_hf_config", lambda: SimpleNamespace(vision_config=vision)
+    from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
+        Qwen2VLImageProcessor,
     )
-    monkeypatch.setattr(info, "get_image_processor", lambda: processor)
+    from transformers.models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
+
+    vision = SimpleNamespace(patch_size=16, spatial_merge_size=2, temporal_patch_size=2)
+    processor = SimpleNamespace(
+        size={"shortest_edge": 65536, "longest_edge": 16777216},
+        valid_kwargs=Qwen2VLImageProcessor.valid_kwargs,
+    )
     video_processor = Qwen3VLVideoProcessor(
         size={"shortest_edge": 4096, "longest_edge": 25165824},
         patch_size=16,
         temporal_patch_size=2,
         merge_size=2,
     )
+    # The kwarg routing reads the processor's kwarg types (no tokenizer).
+    hf_processor = SimpleNamespace(
+        valid_processor_kwargs=Qwen3VLProcessor.valid_processor_kwargs,
+        image_processor=processor,
+        video_processor=video_processor,
+    )
+    ctx = SimpleNamespace(
+        get_merged_mm_kwargs=lambda kwargs, **_: kwargs,
+        get_hf_processor=lambda *args, **kwargs: hf_processor,
+        tokenizer=None,
+    )
+    info = Qwen3VLProcessingInfo(ctx)
+    monkeypatch.setattr(
+        info, "get_hf_config", lambda: SimpleNamespace(vision_config=vision)
+    )
+    monkeypatch.setattr(info, "get_image_processor", lambda: processor)
     monkeypatch.setattr(info, "get_video_processor", lambda: video_processor)
     size, tokens = info._get_vision_info(
         image_width=4096,
@@ -198,6 +216,7 @@ def runner_fixture(monkeypatch, cfg, registry, rank=0, **runner_kwargs):
 
     runner = SimpleNamespace(
         is_encoder_only=False,
+        profile_encoder_in_lane=False,
         hc_sp_min_tokens=None,
         supports_mm_inputs=True,
         is_first_pp_rank=True,
@@ -207,6 +226,7 @@ def runner_fixture(monkeypatch, cfg, registry, rank=0, **runner_kwargs):
         device=torch.device("cpu"),
         model_state=SimpleNamespace(encoder_runner=encoder),
         max_num_tokens=8192,
+        profile_num_tokens=8192,
         pooling_runner=None,
         _dummy_run=dummy_run,
         _dummy_sampler_run=lambda _: events.append("sampler"),
@@ -417,11 +437,16 @@ def test_text_or_non_first_pp_rank_keeps_original_profile(
 MiB = 1 << 20
 
 
-def test_profile_run_measures_decoder_peak_apart_from_encoder(monkeypatch):
+@pytest.mark.parametrize("encoder_in_lane", [False, True])
+def test_profile_run_measures_decoder_peak_apart_from_encoder(
+    monkeypatch, encoder_in_lane
+):
     """The encoder profile's peak and the cache it leaves resident are kept
     out of the decoder activation peak that sizes SM70 graph pools."""
-    cfg, registry = config("weights", consumer=True), Registry()
-    runner, encoder, _, _, _ = runner_fixture(monkeypatch, cfg, registry)
+    cfg, registry = config("weights"), Registry()
+    runner, encoder, _, _, _ = runner_fixture(
+        monkeypatch, cfg, registry, profile_encoder_in_lane=encoder_in_lane
+    )
     memory = {"allocated": 100 * MiB, "peak": 100 * MiB}
 
     def allocate(num_bytes):
@@ -433,6 +458,7 @@ def test_profile_run_measures_decoder_peak_apart_from_encoder(monkeypatch):
         allocate(-500 * MiB)  # 700 MiB encoder cache stays resident
 
     def dummy_run(num_tokens, **kwargs):
+        assert memory["allocated"] == (100 if encoder_in_lane else 800) * MiB
         allocate(300 * MiB)
         allocate(-300 * MiB)
         return torch.ones(8, 1), torch.ones(8, 1)
@@ -451,17 +477,21 @@ def test_profile_run_measures_decoder_peak_apart_from_encoder(monkeypatch):
         lambda _: memory.update(peak=memory["allocated"]),
     )
     model_runner.GPUModelRunner.profile_run(runner)
-    assert runner.encoder_profile_peak == 1300 * MiB
+    assert runner.encoder_profile_peak == (0 if encoder_in_lane else 1300 * MiB)
     assert runner.decoder_activation_peak == 300 * MiB
 
 
-def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(monkeypatch):
+@pytest.mark.parametrize("lane_running", [False, True])
+def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(
+    monkeypatch, caplog_vllm, lane_running
+):
     """MRV2 on SM70 without VLLM_V2_CUDAGRAPH_MEM_MIB reserves the decoder's
     activation peak for graph pools; the KV budget still charges the encoder
     profile's larger peak."""
     from contextlib import contextmanager
 
     from vllm.config import CUDAGraphMode
+    from vllm.v1.lane import prefill
     from vllm.v1.worker import gpu_worker
 
     monkeypatch.delenv("VLLM_V2_CUDAGRAPH_MEM_MIB", raising=False)
@@ -486,14 +516,27 @@ def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(monkeypatch):
         kv_cache_memory_bytes=None, gpu_memory_utilization=0.8
     )
     worker.vllm_config = SimpleNamespace(
-        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL)
+        compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL),
+        ec_transfer_config=None,
+        model_config=SimpleNamespace(hf_config=SimpleNamespace()),
+        prefill_lane_config=SimpleNamespace(multimodal=True),
+        scheduler_config=SimpleNamespace(disable_chunked_mm_input=False),
     )
+    lane = SimpleNamespace(activation_peak=1200 * MiB) if lane_running else None
+    monkeypatch.setattr(prefill.PrefillLane, "create", lambda *args: lane)
     worker.use_v2_model_runner = True
+    calls = []
+
+    def profile_run():
+        in_lane = worker.model_runner.profile_encoder_in_lane
+        calls.append(in_lane)
+        worker.model_runner.encoder_profile_peak = 0 if in_lane else 1300 * MiB
+
     worker.model_runner = SimpleNamespace(
-        profile_run=lambda: None,
+        profile_run=profile_run,
+        profile_encoder_in_lane=False,
         model_memory_usage=0,
         profile_cudagraph_memory=lambda: 0,
-        encoder_profile_peak=1300 * MiB,
         decoder_activation_peak=300 * MiB,
     )
 
@@ -509,15 +552,21 @@ def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(monkeypatch):
         )
 
     monkeypatch.setattr(gpu_worker, "memory_profiling", profile)
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda _: 100 * MiB)
     # The decoder peak over the resident 700 MiB encoder cache.
     monkeypatch.setattr(
         gpu_worker.torch.accelerator,
         "memory_stats",
-        lambda _: {"allocated_bytes.all.peak": 1100 * MiB},
+        lambda _: {"allocated_bytes.all.peak": (400 if lane_running else 1100) * MiB},
     )
-    worker.determine_available_memory()
+    assert worker.determine_available_memory() == (6200 if lane_running else 6500) * MiB
+    assert calls == [False, lane_running]
     assert worker.cudagraph_memory_estimate == 300 * MiB
-    assert worker.peak_activation_memory == 1200 * MiB
+    assert worker.peak_activation_memory == (300 if lane_running else 1200) * MiB
+    # The start-up log lines that show it on a GPU run.
+    text = caplog_vllm.text
+    assert ("the main path keeps no encoder memory" in text) is lane_running
+    assert ("Prefill lane takes" in text) is lane_running
 
 
 HY4 = {"image": 16, "video": 1}

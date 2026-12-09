@@ -2139,8 +2139,10 @@ class VllmConfig:
             lane = self.prefill_lane_config
             given = lane.given_limits()
             threshold_given = lane.min_prompt_tokens is not None
+            ec_config = self.ec_transfer_config
             lane.resolve(
-                model_profile.prefill_lane_defaults(ctx) if ctx.admitted else {}
+                model_profile.prefill_lane_defaults(ctx) if ctx.admitted else {},
+                ec_producer=ec_config is not None and ec_config.is_ec_producer,
             )
             if lane.enabled:
                 lane.check_given_limits(
@@ -3845,6 +3847,33 @@ class VllmConfig:
             for size in possible_sizes
             if size % self.parallel_config.tensor_parallel_size == 0
         ]
+
+    def main_step_max_tokens(self) -> int:
+        """The largest forward of a main-path step. With the prefill lane on,
+        the scheduler's step (PrefillLaneConfig.main_step_tokens, or a given
+        max_num_scheduled_tokens) plus the draft slots a speculative method
+        may add, or the largest CUDA graph size if that is larger (a step may
+        run padded to it); else max_num_batched_tokens. It reads
+        ``prefill_lane_config.enabled``: read it before the lane may turn
+        itself off at start-up (drop_prefill_lane), as profiling does."""
+        num_tokens = self.scheduler_config.max_num_batched_tokens
+        scheduled = self.scheduler_config.max_num_scheduled_tokens
+        if self.prefill_lane_config.enabled and scheduled is not None:
+            spec = self.speculative_config
+            slots = 0
+            if spec is not None:
+                slots = (
+                    spec.max_num_new_target_slots_for_drafting
+                    * self.scheduler_config.max_num_seqs
+                )
+            step = min(num_tokens, scheduled + slots)
+            # A step may run padded to a captured CUDA graph size (no larger
+            # graph is captured).
+            if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
+                largest = self.compilation_config.max_cudagraph_capture_size or 0
+                step = min(num_tokens, max(step, largest))
+            num_tokens = step
+        return num_tokens
 
     def _set_max_num_scheduled_tokens(self):
         """

@@ -3176,6 +3176,7 @@ def page4_grouped_workspace_bytes(
     dcp: bool = False,
     head_dim: int = 256,
     output_itemsize: int = 2,
+    lpt: bool | None = None,
 ) -> dict[str, int]:
     """Device bytes the grouped page4 reader takes for one call of up to
     ``rows`` query rows of ``heads`` heads (DCP: the gathered heads): the
@@ -3191,7 +3192,10 @@ def page4_grouped_workspace_bytes(
     take whole groups in slices of four or six heads: the FP16 wrapper
     copies each query slice, and native_grouped keeps FP16 query and FP32
     output scratch (INT8 prefill takes the rows reader, which needs neither;
-    they are billed for the codecs that do).
+    they are billed for the codecs that do). With LPT launch order
+    (``lpt``, None: ``VLLM_SM70_QSA_GROUPED_LPT``) the DCP wrapper also
+    holds reordered copies of the plan and the query, and each restored
+    head slice's output and LSE lives into the next slice's call.
     """
     queries = _SM70_QSA_GROUPED_PAGE4_QUERIES
     if dcp:
@@ -3202,8 +3206,23 @@ def page4_grouped_workspace_bytes(
         # does not take the rows reader) keeps FP16 query and FP32 output
         # scratch per stream.
         copies = rows * sliced * head_dim * 2
-        scratch = _qsa_grouped_page4_capacity(max(rows, 1)) * sliced * head_dim * (2 + 4)
+        capacity = _qsa_grouped_page4_capacity(max(rows, 1))
+        scratch = capacity * sliced * head_dim * (2 + 4)
+        # Each slice's LSE is scaled into a new tensor before its copy out.
+        reorder = rows * sliced * 4
+        if envs.VLLM_SM70_QSA_GROUPED_LPT if lpt is None else lpt:
+            groups = rows // queries
+            reorder += (
+                # _qsa_grouped_lpt_permute: the order (and argsort's own
+                # int64 indices), pages, masks and lengths, the whole query.
+                groups * (2 * 8 + 2 * 4 * _SM70_QSA_GROUPED_PAGE4_OUTPUT_PAGES + 4)
+                + rows * heads * head_dim * 2
+                # _qsa_grouped_lpt_restore: one slice's FP16 output and FP32
+                # LSE, live beside the next slice's call.
+                + rows * sliced * (head_dim * 2 + 4)
+            )
     else:
+        reorder = 0
         fold = heads == 8
         if fold:
             rows, heads = 2 * rows, 4
@@ -3223,6 +3242,7 @@ def page4_grouped_workspace_bytes(
         * (2 * 4 * pages + 4 + 4 * queries * _qsa_grouped_page4_slice_heads(heads)),
         "grouped_scratch": scratch,
         "grouped_row_copies": copies,
+        "grouped_reorder": reorder,
     }
 
 

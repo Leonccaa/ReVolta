@@ -286,6 +286,7 @@ def test_planner_bills_the_lane_view_only_when_asked():
         plan_long_context_capacity,
         shared_region_fixed_bytes,
         union_gather_bytes,
+        union_reader_resident_bytes,
     )
 
     s = build(
@@ -318,11 +319,27 @@ def test_planner_bills_the_lane_view_only_when_asked():
     # Every lane tier made its reader's plan workspace and scratch before the
     # KV budget: those are not billed again.
     reserved = plan_long_context_capacity(
-        cfg, geo, budget, 4, lane_chunk_tokens=2048, lane_reader_reserved=True
+        cfg, geo, budget, 4, lane_chunk_tokens=2048, lane_reader_streams=0
     )
     lane_union = union_gather_bytes(geo, 1, 2048, reader_reserved=True)
     assert reserved.staging_bytes == off.staging_bytes + lane_union
     assert 0 < lane_union <= union_gather_bytes(geo, 1, 2048)
+    # Restricted tiers that first run after the KV budget each cache their
+    # reader's plan workspace and scratch on their own stream, for chunks of
+    # the restricted limit; the per-call copies are one lane chunk's.
+    resident = union_reader_resident_bytes(geo, 1024)
+    assert resident > 0
+    for streams in (1, 3):
+        tiers = plan_long_context_capacity(
+            cfg,
+            geo,
+            budget,
+            4,
+            lane_chunk_tokens=2048,
+            lane_reader_streams=streams,
+            lane_tier_chunk_tokens=1024,
+        )
+        assert tiers.staging_bytes == (reserved.staging_bytes + streams * resident)
     assert on.gpu_history_blocks < off.gpu_history_blocks
     # The static pool (no shared region) has no lane view to bill.
     static = replace(geo, index_page_strides=())

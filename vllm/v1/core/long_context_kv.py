@@ -731,20 +731,12 @@ class LongContextCapacityPlan:
         )
 
 
-def union_gather_bytes(
-    geometry: LongContextGeometry,
-    max_num_seqs: int,
-    max_tokens: int | None = None,
-    *,
-    reader_reserved: bool = False,
-) -> int:
-    """Per-worker device bytes of the selection-union gather union path (prefill
-    transients) for steps of up to ``max_tokens`` rows (None: the largest
-    write step). ``reader_reserved`` leaves out the grouped page4 reader's
-    cached plan workspace and scratch, which the caller's stream already
-    holds for that many rows from before the KV budget (the prefill lane's
-    ``reserve_lane_buffers``, counted in its warm-up residual); the per-call
-    row copies stay billed."""
+_UNION_READER_RESIDENT = ("grouped_plan_workspace", "grouped_scratch")
+
+
+def _union_gather_bill(
+    geometry: LongContextGeometry, max_num_seqs: int, max_tokens: int | None
+) -> dict[str, int]:
     from vllm.models.qwen4_exp.nvidia.host_kv.budget import (
         union_gather_memory_bytes,
     )
@@ -756,7 +748,7 @@ def union_gather_bytes(
     # One spare kernel block covers the runner's table padding.
     table_tokens = (-(-local // local_block) + 1) * local_block
     heads = geometry.hot_query_heads * (dcp if dcp > 1 else 1)
-    bill = union_gather_memory_bytes(
+    return union_gather_memory_bytes(
         table_rows=max_num_seqs,
         table_tokens=table_tokens,
         max_tokens=max_tokens or geometry.hot_max_write_rows,
@@ -765,9 +757,37 @@ def union_gather_bytes(
         head_dim=geometry.hot_head_dim,
         dcp_world_size=dcp,
     )
+
+
+def union_gather_bytes(
+    geometry: LongContextGeometry,
+    max_num_seqs: int,
+    max_tokens: int | None = None,
+    *,
+    reader_reserved: bool = False,
+) -> int:
+    """Per-worker device bytes of the selection-union gather union path (prefill
+    transients) for steps of up to ``max_tokens`` rows (None: the largest
+    write step). ``reader_reserved`` leaves out the grouped page4 reader's
+    cached plan workspace and scratch (``union_reader_resident_bytes``),
+    which the caller's stream already holds for that many rows from before
+    the KV budget (the prefill lane's ``reserve_lane_buffers``, counted in
+    its warm-up residual); the per-call row copies stay billed."""
+    bill = _union_gather_bill(geometry, max_num_seqs, max_tokens)
     if reader_reserved:
-        del bill["grouped_plan_workspace"], bill["grouped_scratch"]
+        for key in _UNION_READER_RESIDENT:
+            del bill[key]
     return sum(bill.values())
+
+
+def union_reader_resident_bytes(
+    geometry: LongContextGeometry, max_tokens: int | None = None
+) -> int:
+    """The grouped page4 reader's plan workspace and scratch for steps of up
+    to ``max_tokens`` rows: cached per stream, so each stream that reads
+    keeps its own."""
+    bill = _union_gather_bill(geometry, 1, max_tokens)
+    return sum(bill[key] for key in _UNION_READER_RESIDENT)
 
 
 def plan_long_context_capacity(
@@ -778,7 +798,8 @@ def plan_long_context_capacity(
     *,
     main_kv_on_gpu: bool | None = None,
     lane_chunk_tokens: int = 0,
-    lane_reader_reserved: bool = False,
+    lane_reader_streams: int = 1,
+    lane_tier_chunk_tokens: int | None = None,
 ) -> LongContextCapacityPlan:
     """Split one worker's KV budget and the configured pools into domains.
 
@@ -787,9 +808,11 @@ def plan_long_context_capacity(
     ``settings.main_kv_placement``. ``lane_chunk_tokens`` (the prefill
     lane's largest chunk, 0 without the lane) bills the lane's host-history
     view and its union-gather transients (shared region only).
-    ``lane_reader_reserved``: every lane tier made its readers' plan
-    workspace and scratch before the KV budget (the lane's restricted tiers
-    ran before it), so the lane view's union bill leaves them out."""
+    ``lane_reader_streams``: the lane streams whose readers make their plan
+    workspace and scratch after the KV budget (the lane's restricted tiers
+    when they did not run before it; 0 when every tier did), each for
+    chunks of up to ``lane_tier_chunk_tokens`` (None: ``lane_chunk_tokens``).
+    The readers cache those per stream, so each such stream is billed."""
     lane_view = lane_chunk_tokens > 0 and _shared_region_enabled(geometry)
     if main_kv_on_gpu is None:
         main_kv_on_gpu = settings.main_kv_placement == "gpu"
@@ -822,14 +845,18 @@ def plan_long_context_capacity(
         staging += union_gather_bytes(geometry, max_num_seqs)
         if lane_view:
             # The lane view's own transients, beside the main path's: one
-            # request of one lane chunk. When every lane tier ran before the
-            # KV budget, the lane made its reader's plan workspace and
-            # scratch for its chunks on each of its streams then
-            # (QSAAttention reserve_lane_buffers): not billed twice. With a
-            # fixed KV cache size, or without a post-KV reserve, its
-            # restricted tiers first run after it: billed here.
+            # request of one lane chunk; the lane runs one forward at a time.
             staging += union_gather_bytes(
-                geometry, 1, lane_chunk_tokens, reader_reserved=lane_reader_reserved
+                geometry, 1, lane_chunk_tokens, reader_reserved=True
+            )
+            # The readers' plan workspace and scratch stay cached per stream.
+            # The full tier made its own before the KV budget (the lane's
+            # reserve_buffers); each restricted tier did too when it ran
+            # before the budget (QSAAttention reserve_lane_buffers), else it
+            # makes its own after it, with a fixed KV cache size or without a
+            # post-KV reserve: billed here, one per stream.
+            staging += lane_reader_streams * union_reader_resident_bytes(
+                geometry, lane_tier_chunk_tokens or lane_chunk_tokens
             )
 
     state_blocks = (

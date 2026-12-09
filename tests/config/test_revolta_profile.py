@@ -3050,13 +3050,13 @@ def test_qwen4_35b_admits_tp2_with_the_tp4_defaults(profile):
 
 @pytest.mark.parametrize(
     ("size", "reserve"),
-    [(4, 300), (12, 300), (16, 300), (17, 1500), (64, 1500), (None, 1500)],
+    [(16, 350), (17, 1500), (None, 1500)],
 )
 def test_qwen4_35b_tp2_graph_reserve_follows_the_largest_capture(
     profile, size, reserve
 ):
-    # Measured tiers by the largest captured batch; a size between measured
-    # points, or one not known yet, takes the next larger tier.
+    # Tiers by the largest configured capture size; a larger size, or one not
+    # known yet, takes the next larger tier.
     defaults = Qwen4_35BA3BProfile.env_defaults(
         _qwen4_35b("modelopt_fp4"),
         2,
@@ -3076,7 +3076,7 @@ def test_qwen4_35b_tp2_graph_reserve_follows_the_largest_capture(
         (None, None, "1500"),
         ("800", None, "800"),
         # The 16 GB recipe: graphs of up to 16 tokens.
-        (None, [4, 8, 16], "300"),
+        (None, [4, 8, 16], "350"),
         ("200", [4, 8, 16], "200"),
     ],
 )

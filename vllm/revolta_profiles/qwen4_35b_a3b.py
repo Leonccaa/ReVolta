@@ -121,13 +121,13 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
 
     # A TP2 rank carries twice the TP4 width, and so do its decode graphs.
     # Graph reserve (MiB) of NVFP4 + MTP with a planar cache on TP2, by the
-    # largest captured batch, as (up to this size, reserve); None is any size.
-    # Measured per rank on two V100s with the INT8 cache: graphs of up to 16
-    # tokens ([4, 8, 16], the 16 GB recipe) took 0.22-0.23 GiB; the default
-    # sizes took 1.34-1.39 GiB. A size between measured points takes the next
-    # larger tier, and so does a run whose largest size is not known yet.
+    # largest configured capture size, as (up to this size, reserve); the last
+    # tier takes every larger size and a size not known yet. Measured per
+    # rank on two V100s with the INT8 cache: capture sizes [4, 8, 16] took
+    # 0.22-0.23 GiB at four requests on the GPU cache and 0.29 GiB at four
+    # 256K requests with Host KV; the default sizes took 1.34-1.39 GiB.
     TP2_MTP_PLANAR_KV_GRAPH_TIERS: tuple[tuple[int | None, int], ...] = (
-        (16, 300),
+        (16, 350),
         (None, 1500),
     )
 
@@ -276,7 +276,7 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
                 )
                 if tensor_parallel_size == 2:
                     defaults["VLLM_V2_CUDAGRAPH_MEM_MIB"] = str(
-                        qwen_qsa.graph_reserve_tier(
+                        _graph_reserve_tier(
                             cls.TP2_MTP_PLANAR_KV_GRAPH_TIERS,
                             max_cudagraph_capture_size,
                         )
@@ -394,7 +394,7 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
                 parallel.enable_expert_parallel or parallel.enable_dbo
             ),
             **qwen_qsa.refine_resolved_args(vllm_config),
-            max_cudagraph_capture_size=qwen_qsa.explicit_max_capture_size(vllm_config),
+            max_cudagraph_capture_size=_explicit_max_capture_size(vllm_config),
         )
 
     @classmethod
@@ -428,3 +428,30 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
     @classmethod
     def mm_limits_default(cls) -> dict[str, int] | None:
         return cls.MM_LIMITS
+
+
+def _explicit_max_capture_size(vllm_config: "VllmConfig") -> int | None:
+    """The largest CUDA graph size the user configured, if any.
+
+    The profile's second pass runs before VllmConfig fills in the default
+    capture sizes, so only configured sizes are known here.
+    """
+    compilation = vllm_config.compilation_config
+    if compilation.max_cudagraph_capture_size is not None:
+        return compilation.max_cudagraph_capture_size
+    sizes = compilation.cudagraph_capture_sizes
+    return max(sizes) if sizes else None
+
+
+def _graph_reserve_tier(
+    tiers: tuple[tuple[int | None, int], ...], max_capture_size: int | None
+) -> int:
+    """The reserve of the first tier that covers the size; else the last."""
+    for bound, reserve in tiers[:-1]:
+        if (
+            max_capture_size is not None
+            and bound is not None
+            and max_capture_size <= bound
+        ):
+            return reserve
+    return tiers[-1][1]

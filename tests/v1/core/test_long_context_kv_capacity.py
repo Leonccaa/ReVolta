@@ -22,6 +22,7 @@ from vllm.v1.core.kv_cache_utils import (
     get_kv_cache_configs,
     get_kv_cache_groups,
     get_long_context_geometry,
+    long_context_host_kv_layers,
 )
 from vllm.v1.core.long_context_kv import (
     GPU_HISTORY,
@@ -245,6 +246,36 @@ def test_host_replica_addresses(dedup, dcp, replicas, mtp):
         assert all(a[1] <= b[0] for a, b in zip(occupied, occupied[1:]))
     finally:
         owner.cleanup()
+
+
+@pytest.mark.parametrize(
+    "main,draft,shard_draft",
+    [
+        ("host", "host", True),
+        ("host", "host", False),
+        ("host", "gpu", True),
+        ("gpu", "host", True),
+    ],
+)
+def test_host_kv_layers_are_known_before_the_kv_cache(main, draft, shard_draft):
+    # Profiling picks each layer's readers from where its main K/V lives,
+    # before the KV cache config exists: the same layers it then holds.
+    settings = LongContextKVConfig(
+        enabled=True,
+        main_kv_placement=main,
+        draft_main_placement=draft,
+        host_pool_tokens=17 * SPAN,
+    )
+    config = mtp_config(long_context=settings, max_model_len=SPAN, max_num_seqs=1)
+    config.model_config.original_max_model_len = config.model_config.max_model_len
+    names = long_context_host_kv_layers(config, mtp_specs(shard_draft=shard_draft))
+    (cfg,) = get_kv_cache_configs(
+        config, [mtp_specs(shard_draft=shard_draft)], [GPU_BUDGET]
+    )
+    assert names == set(cfg.host_kv_layers)
+    draft_on_host = main == draft == "host" and shard_draft
+    assert ("mtp.layers.48.self_attn" in names) is draft_on_host
+    assert bool(names) is (main == "host")
 
 
 def test_host_replica_switch_inert_on_gpu():
@@ -555,14 +586,15 @@ def expected(n, max_len, *, replay, shard, hot_gib, host_gib):
     the host store: a history block costs index pages + store metadata, and
     the history IDs never outnumber the host pages, one of which backs the
     null block). The default union prefill gather keeps its transient
-    workspace out of the history budget."""
+    workspace out of the history budget, less the grouped plan the main path
+    made when profiling."""
     # The DFlash window uses 832-token blocks after layout resolution.
     state_blocks = n * (6 * (2 if replay else 9) + 2 + 5) + 10 + n - 1
     index_bytes = INDEX_BLOCK_BYTES // (2 if shard else 1) + HOST_META_BYTES
     geo = geometry(max_model_len=max_len, speculative_blocks=0 if replay else 7)
     hot_groups = geo.hot_groups_for_bytes(int(hot_gib * GiB), n)
     hot_bytes = geo.hot_bytes_for_groups(hot_groups, n)
-    staging = union_gather_bytes(geo, n)
+    staging = union_gather_bytes(geo, n, grouped_plan=False)
     left = GPU_BUDGET - (state_blocks + 1) * STATE_BLOCK_BYTES - hot_bytes - staging
     host_blocks = int(host_gib * GiB) // HOST_BLOCK_BYTES
     gpu_history = min(max(left // index_bytes - 1, 0), host_blocks - 1)
@@ -621,6 +653,19 @@ def test_capacity_combinations(n, max_len, host_gib, replay, shard, hot_gib):
         assert geo.hot_bytes_for_groups(plan.hot_pool_groups + 1, n) > int(
             hot_gib * GiB
         )
+
+
+def test_union_bills_the_main_grouped_plan_once():
+    # The main path makes its grouped page4 plan when profiling, before the
+    # KV budget: the union bill keeps the other transients only.
+    geo = geometry(max_model_len=MI, speculative_blocks=7)
+    settings = LongContextKVConfig(enabled=True, host_pool_gib=96.13, hot_pool_gib=1)
+    plan = plan_long_context_capacity(settings, geo, GPU_BUDGET, 8)
+    full = union_gather_bytes(geo, 8)
+    plan_bytes = (geo.hot_max_write_rows // 8) * 4160 * 8
+    assert plan_bytes > 0
+    assert plan.staging_bytes == full - plan_bytes
+    assert union_gather_bytes(geo, 8, grouped_plan=False) == full - plan_bytes
 
 
 def test_capacity_table_headlines():

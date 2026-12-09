@@ -721,11 +721,17 @@ class LongContextCapacityPlan:
 
 
 def union_gather_bytes(
-    geometry: LongContextGeometry, max_num_seqs: int, max_tokens: int | None = None
+    geometry: LongContextGeometry,
+    max_num_seqs: int,
+    max_tokens: int | None = None,
+    *,
+    grouped_plan: bool = True,
 ) -> int:
     """Per-worker device bytes of the selection-union gather union path (prefill
     transients) for steps of up to ``max_tokens`` rows (None: the largest
-    write step)."""
+    write step). ``grouped_plan=False`` leaves out the grouped page4 plan
+    workspace, which the main path creates when profiling, before the KV
+    budget (``GPUModelRunner.profile_run``)."""
     from vllm.models.qwen4_exp.nvidia.host_kv.budget import (
         union_gather_memory_bytes,
     )
@@ -737,17 +743,18 @@ def union_gather_bytes(
     # One spare kernel block covers the runner's table padding.
     table_tokens = (-(-local // local_block) + 1) * local_block
     heads = geometry.hot_query_heads * (dcp if dcp > 1 else 1)
-    return sum(
-        union_gather_memory_bytes(
-            table_rows=max_num_seqs,
-            table_tokens=table_tokens,
-            max_tokens=max_tokens or geometry.hot_max_write_rows,
-            max_requests=max_num_seqs,
-            output_heads=heads,
-            head_dim=geometry.hot_head_dim,
-            dcp_world_size=dcp,
-        ).values()
+    bill = union_gather_memory_bytes(
+        table_rows=max_num_seqs,
+        table_tokens=table_tokens,
+        max_tokens=max_tokens or geometry.hot_max_write_rows,
+        max_requests=max_num_seqs,
+        output_heads=heads,
+        head_dim=geometry.hot_head_dim,
+        dcp_world_size=dcp,
     )
+    if not grouped_plan:
+        del bill["grouped_plan_workspace"]
+    return sum(bill.values())
 
 
 def plan_long_context_capacity(
@@ -795,7 +802,9 @@ def plan_long_context_capacity(
         # selection-union gather union windows: page-size-4 table, window output copies
         # and the
         # grouped workspace growth are prefill transients next to staging.
-        staging += union_gather_bytes(geometry, max_num_seqs)
+        # The main path's grouped plan is made when profiling, before this
+        # budget (GPUModelRunner.profile_run): not billed twice.
+        staging += union_gather_bytes(geometry, max_num_seqs, grouped_plan=False)
         if lane_view:
             # The lane view's own transients, beside the main path's: one
             # request of one lane chunk.

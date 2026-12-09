@@ -359,35 +359,23 @@ class PrefillLaneScheduler:
             return None
         return num_blocks
 
-    def hot_region_too_small(self) -> str | None:
+    def hot_region_too_small(self, own: int, floor: int) -> str | None:
         """With host KV, at start-up: why the hot region cannot lend even an
         idle lane one row's working set beside a max_model_len request's own
         blocks (such long prompts would take the main path), else None.
-        Shorter prompts do not take the lane."""
-        from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
-
+        Shorter prompts do not take the lane. ``own`` is the history and ring
+        IDs such a request allocates, ``floor`` the hot floor in IDs once it
+        has committed (as ``Scheduler._lane_hot_spare`` counts them)."""
         pool, geo = self.host_pool, self.host_geometry
         if pool is None:
             return None
         assert geo is not None
         k = pool.slots_per_block
-        # A max_model_len request's history IDs and its ring ID.
-        own = (
-            -(
-                -history_groups(
-                    self.max_model_len,
-                    geo.dcp_world_size,
-                    geo.dcp_interleave,
-                    geo.hot_group_tokens,
-                )
-                // k
-            )
-            + 1
-        )
-        lendable = pool.num_donated() - pool.floor_blocks() - own
+        floor = max(floor, pool.floor_blocks())
+        lendable = pool.num_donated() - floor - own
         what = (
             f"{pool.num_donated()} DONATED history IDs less the hot floor "
-            f"{pool.floor_blocks()} and a max_model_len request's {own}"
+            f"{floor} and a max_model_len request's {own}"
         )
         if pool.shared_hot:
             share = self.config.host_hot_lane_share

@@ -503,7 +503,10 @@ class Scheduler(SchedulerInterface):
                 main_busy=lambda: bool(self.running or self._inflight_prefills),
             )
             self.lane.store_metrics = self.store_metrics
-            reason = self.lane.hot_region_too_small()
+            reason = None
+            if self.host_history_pool is not None:
+                own, floor = self._lane_hot_start_up_need()
+                reason = self.lane.hot_region_too_small(own, floor)
             if reason is not None:
                 # Workers that started the lane keep it idle: no jobs come.
                 if not vllm_config.prefill_lane_config.enabled_by_default:
@@ -4175,6 +4178,22 @@ class Scheduler(SchedulerInterface):
             for group_id in range(len(self.kv_cache_config.kv_cache_groups))
             if coordinator.group_block_pool(group_id) is pool
         )
+
+    def _lane_hot_start_up_need(self) -> tuple[int, int]:
+        """The history IDs a max_model_len request allocates (its history and
+        ring blocks, as the capacity plan counts them) and the hot floor in
+        IDs once it has committed, for the lane's start-up check."""
+        pool = self.host_history_pool
+        ledger = self.kv_cache_manager.admission_ledger
+        assert pool is not None and ledger is not None
+        plan = ledger.plan
+        geo = plan.geometry
+        max_len = geo.max_model_len
+        own = geo.history_blocks(max_len) + geo.ring_blocks_per_request
+        floor = pool.floor_blocks(
+            plan.hot_floor_groups(geo.hot_reserve_groups(max_len))
+        )
+        return own, floor
 
     def _lane_hot_spare(self, request: Request) -> int:
         """DONATED history IDs above the floor that a lane job for

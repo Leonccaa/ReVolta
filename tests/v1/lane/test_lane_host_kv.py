@@ -683,7 +683,7 @@ def test_start_up_keeps_the_lane_when_the_region_lends_a_row(mode):
     s = _start(mode, 2000, by_default=False)
     assert s.host_history_pool.hot_mode == mode
     assert s.lane is not None
-    assert s.lane.hot_region_too_small() is None
+    assert s.lane.hot_region_too_small(*s._lane_hot_start_up_need()) is None
 
 
 def _too_small(mode):
@@ -706,3 +706,21 @@ def test_start_up_turns_a_default_lane_off_when_the_region_is_too_small(mode):
 def test_start_up_fails_an_explicit_lane_when_the_region_is_too_small(mode):
     with pytest.raises(ValueError, match="one row's working set"):
         _start(mode, by_default=False, **_too_small(mode))
+
+
+def test_start_up_counts_the_request_own_blocks_as_admission_does():
+    """The start-up check leaves room for a max_model_len request's history
+    and ring blocks (the capacity plan's count, not its hot groups) and the
+    hot floor once it has committed: exactly one row's working set beyond
+    them keeps a default lane; one ID less turns it off."""
+    probe = _start("lend", 2000, by_default=True)
+    own, floor = probe._lane_hot_start_up_need()
+    plan = probe.kv_cache_manager.admission_ledger.plan
+    geo = plan.geometry
+    assert own == geo.history_blocks(geo.max_model_len) + geo.ring_blocks_per_request
+    need = _working_set(probe)
+    # _start puts the floor at the usable IDs less ``lendable``.
+    for lendable, kept in ((need + own, True), (need + own - 1, False)):
+        s = _start("lend", lendable, by_default=True)
+        assert s._lane_hot_start_up_need()[1] <= s.host_history_pool.floor_blocks()
+        assert (s.lane is not None) == kept

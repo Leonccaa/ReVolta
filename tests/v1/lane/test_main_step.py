@@ -59,17 +59,22 @@ def test_main_step_sets_the_scheduler_step(
 
 
 @pytest.mark.parametrize(
-    "enabled, scheduled, slots, want",
+    "enabled, scheduled, slots, graph_max, want",
     [
-        (True, 4096, None, 4096),
+        (True, 4096, None, 0, 4096),
         # The draft slots on top of the scheduled tokens.
-        (True, 4080, 1, 4096),
-        (True, None, None, 8192),
+        (True, 4080, 1, 0, 4096),
+        # A step may run padded to the largest graph: it is profiled.
+        (True, 1200, None, 512, 1200),
+        (True, 1200, None, 2048, 2048),
+        (True, None, None, 0, 8192),
         # Lane off: max_num_batched_tokens, whatever the scheduler's step.
-        (False, 4096, None, 8192),
+        (False, 4096, None, 0, 8192),
     ],
 )
-def test_main_profile_runs_the_main_step(enabled, scheduled, slots, want):
+def test_main_profile_runs_the_main_step(enabled, scheduled, slots, graph_max, want):
+    from vllm.config.compilation import CUDAGraphMode
+
     runner = object.__new__(GPUModelRunner)
     runner.max_num_tokens = 8192
     runner.scheduler_config = SimpleNamespace(
@@ -81,6 +86,10 @@ def test_main_profile_runs_the_main_step(enabled, scheduled, slots, want):
     runner.vllm_config = SimpleNamespace(
         prefill_lane_config=SimpleNamespace(enabled=enabled),
         speculative_config=spec,
+    )
+    runner.compilation_config = SimpleNamespace(
+        cudagraph_mode=CUDAGraphMode.PIECEWISE if graph_max else CUDAGraphMode.NONE,
+        max_cudagraph_capture_size=graph_max,
     )
     assert runner.profile_num_tokens == want
     # Fixed at first use: a lane that turns itself off later changes nothing.
@@ -131,44 +140,3 @@ def test_given_limits_fail_instead_of_being_lowered(given, error):
 def test_threshold_follows_a_given_main_step(step, seqs, drafts, want):
     config = PrefillLaneConfig(enabled=True, main_step_tokens=step)
     assert config.threshold_for_main_step(seqs, drafts) == want
-
-
-@pytest.mark.parametrize(
-    "sizes, step, want",
-    [
-        # Given sizes that agree with their max: trimmed to the main step.
-        ([512, 2048, 8192], 1760, [512]),
-        ([512, 2049, 4096], 1760, [512]),
-        ([128, 8192], 4096, [128]),
-    ],
-)
-def test_graph_sizes_stop_at_the_main_step(sizes, step, want):
-    from unittest.mock import MagicMock
-
-    import torch
-
-    from vllm.config import CompilationConfig, SchedulerConfig
-    from vllm.config.compilation import CompilationMode, CUDAGraphMode
-
-    config = VllmConfig(
-        scheduler_config=SchedulerConfig(
-            max_num_seqs=16,
-            max_num_batched_tokens=8192,
-            max_model_len=8192,
-            is_encoder_decoder=False,
-        ),
-    )
-    config.model_config = MagicMock(
-        dtype=torch.float16, enforce_eager=False, is_moe=False
-    )
-    config.prefill_lane_config = PrefillLaneConfig(enabled=True)
-    config.scheduler_config.max_num_scheduled_tokens = step
-    config.compilation_config = CompilationConfig(
-        mode=CompilationMode.VLLM_COMPILE,
-        cudagraph_capture_sizes=sizes,
-        max_cudagraph_capture_size=max(sizes),
-        cudagraph_mode=CUDAGraphMode.PIECEWISE,
-    )
-    config._set_cudagraph_sizes()
-    assert config.compilation_config.cudagraph_capture_sizes == want
-    assert config.compilation_config.max_cudagraph_capture_size == max(want)

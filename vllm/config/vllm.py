@@ -4090,25 +4090,6 @@ class VllmConfig:
                     self.compilation_config.cudagraph_capture_sizes,
                     cudagraph_capture_sizes,
                 )
-            lane = self.prefill_lane_config
-            scheduled = self.scheduler_config.max_num_scheduled_tokens
-            if lane.enabled and scheduled is not None:
-                # The main path's own step with the lane on: no graph larger
-                # than it, whose padding would exceed the profiled step (after
-                # the consistency check above, which takes the sizes given).
-                slots = 0
-                if self.speculative_config is not None:
-                    slots = (
-                        self.speculative_config.max_num_new_target_slots_for_drafting
-                        * self.scheduler_config.max_num_seqs
-                    )
-                step = scheduled + slots
-                cudagraph_capture_sizes = [
-                    size for size in cudagraph_capture_sizes if size <= step
-                ]
-                self.compilation_config.max_cudagraph_capture_size = max(
-                    cudagraph_capture_sizes, default=0
-                )
             # always write back the final sizes
             self.compilation_config.cudagraph_capture_sizes = cudagraph_capture_sizes
 

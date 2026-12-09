@@ -18,7 +18,7 @@ GIB = 1 << 30
 
 
 @pytest.fixture
-def numa_paths(tmp_path):
+def numa_paths(monkeypatch, tmp_path):
     root = tmp_path / "cgroup"
     child = root / "worker"
     child.mkdir(parents=True)
@@ -44,6 +44,8 @@ def numa_paths(tmp_path):
         f"Node 0 SReclaimable: {1 << 20} kB\n"
         f"Node 0 Shmem: {4 << 20} kB\n"
     )
+    # Native by default: sysinfo() reports what /proc/meminfo totals.
+    monkeypatch.setattr(ple, "physical_host_bytes", lambda: 512 * GIB)
     zoneinfo = tmp_path / "zoneinfo"
     quarter_gib_pages = GIB // (4 * os.sysconf("SC_PAGE_SIZE"))
     zoneinfo.write_text(
@@ -99,7 +101,9 @@ def test_restricted_numa_node_caps_preflight(numa_paths):
 
 
 @pytest.mark.parametrize("limit", [None, "max", str(320 * GIB)])
-def test_restricted_numa_uses_lxcfs_bounds(numa_paths, limit):
+def test_restricted_numa_uses_lxcfs_bounds(monkeypatch, numa_paths, limit):
+    # CT252: LXCFS shows 224 GiB; sysinfo() still reports the host's memory.
+    monkeypatch.setattr(ple, "physical_host_bytes", lambda: 528144624 * 1024)
     memory_max = numa_paths["root"] / "memory.max"
     if limit is not None:
         memory_max.write_text(limit)
@@ -125,9 +129,22 @@ def test_restricted_numa_uses_lxcfs_bounds(numa_paths, limit):
     )
 
 
-def test_native_meminfo_does_not_bound_a_restricted_node(numa_paths):
+def test_lxcfs_limit_close_to_host_memory_is_a_bound(monkeypatch, numa_paths):
+    monkeypatch.setattr(ple, "physical_host_bytes", lambda: 2048 * GIB)
+    numa_paths["meminfo"].write_text(
+        f"MemTotal: {2032 << 20} kB\nMemAvailable: {50 << 20} kB\n"
+    )
+    assert ple.preflight_host_memory(**numa_paths) == (
+        263947260 * 1024,
+        50 * GIB,
+        "NUMA nodes 0 (cpuset.mems), availability limited by /proc/meminfo",
+    )
+
+
+def test_native_meminfo_does_not_bound_a_restricted_node(monkeypatch, numa_paths):
     # A native /proc/meminfo covers every node; its MemAvailable deducts the
     # reserves of nodes this cpuset cannot use and is no bound for node 0.
+    monkeypatch.setattr(ple, "physical_host_bytes", lambda: 2 * 263947260 * 1024)
     node1 = numa_paths["sysfs"] / "node1"
     node1.mkdir()
     (node1 / "meminfo").write_text(

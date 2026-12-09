@@ -615,6 +615,14 @@ def _node_watermarks(zoneinfo: Path) -> tuple[dict[int, int], dict[int, int]]:
     return low, reserve
 
 
+def physical_host_bytes() -> int | None:
+    """Physical memory from sysinfo(), which LXCFS leaves unvirtualized."""
+    try:
+        return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE")
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
 def numa_host_memory(
     *,
     root: Path = Path("/sys/fs/cgroup"),
@@ -623,6 +631,7 @@ def numa_host_memory(
     sysfs: Path = Path("/sys/devices/system/node"),
     zoneinfo: Path = Path("/proc/zoneinfo"),
     meminfo: Path = Path("/proc/meminfo"),
+    physical_bytes: int | None = None,
 ) -> tuple[int, int, str] | None:
     """Return memory bounds when the cpuset can use only some NUMA nodes.
 
@@ -638,8 +647,9 @@ def numa_host_memory(
         return None
 
     low_watermarks, reserves = _node_watermarks(zoneinfo)
-    node_fields: dict[int, dict[str, int]] = {}
-    for node in sorted(memory_nodes):
+    nodes = sorted(allowed)
+    total = available = 0
+    for node in nodes:
         try:
             with (sysfs / f"node{node}" / "meminfo").open() as node_meminfo:
                 fields = {}
@@ -647,15 +657,7 @@ def numa_host_memory(
                     _, _, key, kib, *_ = line.split()
                     fields[key.rstrip(":")] = int(kib) * 1024
         except OSError:
-            if node in allowed:
-                return None
-            continue
-        node_fields[node] = fields
-    machine_total = sum(f["MemTotal"] for f in node_fields.values())
-    nodes = sorted(allowed)
-    total = available = 0
-    for node in nodes:
-        fields = node_fields[node]
+            return None
         low = low_watermarks.get(node, 0)
         file_pages = fields["Active(file)"] + fields["Inactive(file)"]
         reclaimable = fields.get("KReclaimable", fields.get("SReclaimable", 0))
@@ -675,11 +677,13 @@ def numa_host_memory(
     limit, headroom = cgroup_host_memory(root=root, membership=membership)
     bounds = [(limit, headroom, "cgroup v2 memory.max/memory.current")]
     # LXCFS can report a tighter outer limit than the visible cgroup; its
-    # /proc/meminfo then totals less than the machine's memory nodes. A native
-    # /proc/meminfo covers the whole machine, and its MemAvailable deducts the
-    # reserves of nodes this cpuset cannot use, so it is no bound here.
+    # /proc/meminfo then totals less than the physical memory the kernel
+    # reports through sysinfo(), which LXCFS does not rewrite. A native
+    # /proc/meminfo equals it, covers the whole machine, and its MemAvailable
+    # deducts the reserves of nodes this cpuset cannot use, so it is no bound.
     meminfo_total = total_host_bytes(meminfo)
-    if meminfo_total is not None and meminfo_total < machine_total * 0.99:
+    physical = physical_host_bytes() if physical_bytes is None else physical_bytes
+    if meminfo_total is not None and physical and meminfo_total < physical:
         bounds.append((meminfo_total, available_host_bytes(meminfo), "/proc/meminfo"))
     upper_bound = None
     for bound_total, bound_available, bound_source in bounds:

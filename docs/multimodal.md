@@ -175,7 +175,7 @@ Flash-Next and Qwen4-35B-A3B keep the encoder outputs of images and video in a h
 `ec_cpu_bytes` defaults to the encoder outputs of one prompt of `--max-model-len` tokens, rounded up to whole GiB, plus 1 GiB: about 4 GiB for Flash-Next at 512K (one 512K prompt takes about 2.5 GiB). This is a provisional value until the re-encoding rate and memory use are measured on hardware.
 
 - **Larger** keeps outputs longer, so fewer images are encoded again, and takes more host memory for as long as the server runs. Outputs are evicted least recently used first.
-- **Smaller** encodes images again more often. The region must hold the outputs of one request at the per-prompt limits and the context; the server refuses to start below that and gives the size it needs. It also refuses a region larger than the available host memory.
+- **Smaller** encodes images again more often. The region must hold the outputs of one request at the per-prompt limits and the context, plus the encoder cache tokens (`--encoder-cache-size`, by default the batched-token budget) whose outputs stay pinned until the GPU encoder cache evicts them; the server refuses to start below that and gives the size it needs. It also refuses a region larger than the available host memory.
 - A request waits, instead of failing, while the outputs of the requests running beside it leave no room for its own.
 
 `mm_processor_cache_gb` (default 4) is a separate cache of preprocessed inputs and is not changed. An `--ec-transfer-config` you set is used as is; see [encoder disaggregation](encoder-disaggregation.md) for the other roles.

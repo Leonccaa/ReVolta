@@ -576,7 +576,8 @@ def _apply_default_ec_cache(cfg: "VllmConfig") -> None:
     is an ``ec_both`` instance without a remote peer (no NIXL). The region
     defaults to the encoder outputs of one prompt of ``max_model_len``
     tokens, rounded up to whole GiB, plus 1 GiB: the floor the server checks
-    at startup, and some room to keep outputs for the next turns. A larger
+    at startup is that prompt plus the encoder cache tokens kept pinned, and
+    the rest keeps outputs for the next turns. A larger
     ``ec_cpu_bytes`` encodes less again and takes more host memory.
     """
     from vllm.platforms import current_platform

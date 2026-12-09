@@ -603,6 +603,7 @@ def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(
 
 
 HY4 = {"image": 16, "video": 1}
+QFN = {"image": 128, "video": 1}
 
 
 @pytest.mark.parametrize(
@@ -613,6 +614,10 @@ HY4 = {"image": 16, "video": 1}
         # Hy4 and QFN 2 GiB references: 16 images and one video.
         (3072, 120128, {"image": 4914, "video": 120128}, HY4, 262144, 2048, True),
         (2560, 16384, {"image": 16384, "video": 12288}, HY4, 262144, 2048, True),
+        # QFN 2 GiB at its defaults: 128 images of 1 MP and one 4 MP video.
+        (2560, 8192, {"image": 1024, "video": 2048}, QFN, 524288, 2048, True),
+        # QFN 512K with 16 MP images and the default count: 2 GiB is too small.
+        (2560, 16384, {"image": 16384, "video": 2048}, QFN, 524288, 2048, False),
         # QFN at 24K, images only: two smaller images fill the context.
         (2560, 16384, {"image": 16384}, {"image": 16}, 24576, 160, False),
     ],

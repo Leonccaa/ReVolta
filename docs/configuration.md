@@ -190,7 +190,7 @@ If the startup log shows `CUDA graphs took … more than the reserve the KV cach
 
 | Option | Type | Reference value | Default on V100 | Since | Status | Effect and trade-offs |
 | --- | --- | --- | --- | --- | --- | --- |
-| `--limit-mm-per-prompt` | JSON | `{"image": 16, "video": 1}` | 16 images, 1 video | upstream | stable | Media items per request. A modality left out keeps its default. A lower image count leaves more host memory for bursts of large images. |
+| `--limit-mm-per-prompt` | JSON | `{"image": 128, "video": 1}` | 128 images, 1 video (Hy4-flash: 16 images) | upstream | stable | Media items per request, counted when the request arrives ([what bounds a request first](multimodal.md#item-counts-per-request)). A modality left out keeps its default. A lower image count leaves more host memory for bursts of large images. |
 
 Image resizing, video frames and per-request media budgets are in [Multimodal input limits](multimodal.md).
 
@@ -463,6 +463,8 @@ These variables log, dump or switch internal paths for development. Leave them u
 - `VLLM_DFLASH_PROFILE`, `VLLM_DFLASH_PROFILE_LOG_INTERVAL`: DFlash and DFlash2 proposal timing log and its interval
 - `VLLM_SM70_GDN_CPU_SPEC_QSL_CHECK_FILE`: validation file for `VLLM_SM70_GDN_CPU_SPEC_QSL`; do not set it for timing runs
 - `VLLM_SM70_HOST_KV_COMPARE_REPLICAS`: Set 1 to log mismatches between encoded K/V and scale rows from same-head DCP1 Host KV replicas. Works with either host layout. The readback adds latency.
+- `VLLM_SM70_HOST_KV_HOT_MODE`: `lend` or `shared`: overrides `kernel_config.long_context_kv.host_hot_mode`, the prefill lane's hot map with the shared GPU region.
+- `VLLM_SM70_HOST_KV_SHARED_CHECK`: Set 1 with `host_hot_mode=shared` to check the shared hot map's invariants at every main step head and log violations (the lane side is not checked). Adds one synchronization per step.
 - `VLLM_SM70_MTP_DYNAMIC_DRAFT_VOCAB_FULL_REFRESH_INTERVAL`, `VLLM_SM70_MTP_DYNAMIC_DRAFT_VOCAB_FUSED_PROPOSAL`, `VLLM_SM70_MTP_DYNAMIC_DRAFT_VOCAB_GPU_LRU`, `VLLM_SM70_MTP_DYNAMIC_DRAFT_VOCAB_PREFILL_TOPK`: Model Runner V1 only; setting one with Model Runner V2 is an error
 - `VLLM_SM70_MTP_DYNAMIC_DRAFT_VOCAB_TAIL_SIZE`, `VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING`, `VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_SIZE`: experimental MTP draft vocabulary shortlist, outside release acceptance; it needs a ranking file that ReVolta does not provide
 - `VLLM_SM70_QWEN_GDN_DISABLE_FULL_FORWARD`, `VLLM_SM70_QWEN_GDN_FULL_FORWARD`, `VLLM_SM70_QWEN_GDN_SPEC_CORE_OP`: GDN compile-boundary diagnostics; the image sets 0

@@ -1709,6 +1709,10 @@ class PrefillLane:
                             self._comm_timer.start_chunk()
                         runner.run_chunk(new_req, lo, chunks[j - 1][1])
                     finally:
+                        # Shared Host KV hot map: the main path unlends a
+                        # settled job's IDs without waiting on an event and
+                        # relies on this sync (HostHistoryRunnerView
+                        # apply_roles). Dropping it needs an event there.
                         stream.synchronize()
                         self._chunk_in_flight = None
                         if debug is not None:

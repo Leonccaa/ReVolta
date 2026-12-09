@@ -119,7 +119,7 @@ def test_admission_without_decode():
 
 @pytest.mark.parametrize(
     "case",
-    ["short", "busy", "prompt_logprobs", "unsplittable", "exact_end"],
+    ["short", "prompt_logprobs", "unsplittable", "exact_end"],
 )
 def test_admission_keeps_normal_path(case):
     # 999 lane tokens cannot be cut into chunks of exactly 257 tokens. The
@@ -127,9 +127,6 @@ def test_admission_keeps_normal_path(case):
     lane_kwargs = (
         {"chunk_tokens": MIN_LANE_CHUNK_TOKENS} if case == "unsplittable" else None
     )
-    if case == "busy":
-        # One job at a time (max_jobs; by default only max_num_seqs bounds them).
-        lane_kwargs = {"max_jobs": 1}
     scheduler = _scheduler(lane_kwargs=lane_kwargs)
     _decoding(scheduler)
     if case == "exact_end":
@@ -146,9 +143,6 @@ def test_admission_keeps_normal_path(case):
 
         manager.extend_exact_end = extend_with_hit
         exact_end.consume = lambda request: exact_end.hits.pop(request.request_id, None)
-    if case == "busy":
-        scheduler.add_request(_long("first"))
-        assert _step(scheduler).lane_jobs
     if case == "prompt_logprobs":
         (request,) = create_requests(
             1, num_tokens=LONG, prompt_logprobs=1, req_ids=["L"]
@@ -165,7 +159,6 @@ def test_admission_keeps_normal_path(case):
     # Long prompts that take the main path are counted by reason.
     reason = {
         "short": None,
-        "busy": "lane full",
         "prompt_logprobs": "prompt logprobs",
         "unsplittable": "no chunk plan",
         "exact_end": None,
@@ -176,7 +169,7 @@ def test_admission_keeps_normal_path(case):
 def test_lane_jobs_are_capped_at_max_num_seqs():
     """Turn-taking jobs each hold a lane runner slot until every rank has
     reported, so max_jobs is capped at max_num_seqs; the next long prompt
-    takes the main path."""
+    waits for the lane."""
     # By default no limit of the lane's own: max_num_seqs bounds the jobs.
     config = PrefillLaneConfig(enabled=True)
     config.resolve({})
@@ -194,7 +187,36 @@ def test_lane_jobs_are_capped_at_max_num_seqs():
     out = _step(scheduler)
 
     assert [job.new_req.req_id for job in out.lane_jobs] == ["L0", "L1"]
-    assert requests[2].status != RequestStatus.WAITING_FOR_LANE
+    assert requests[2].status == RequestStatus.WAITING
+    assert requests[2].request_id not in out.num_scheduled_tokens
+
+
+def test_a_long_prompt_waits_while_the_lane_is_full():
+    """Long prompts always take the lane: with max_jobs 1 (one at a time) a
+    second long prompt waits for the lane, not on the main path, while a
+    short prompt behind it is still scheduled; it goes on once the first job
+    settles (here as a prefix hit on the first prompt's blocks, a short
+    remainder)."""
+    scheduler = _scheduler(lane_kwargs={"max_jobs": 1})
+    first, second = _long("A"), _long("B")
+    short = _long("S", num_tokens=MIN_TOKENS // 2)
+    scheduler.add_request(first)
+    (job,) = _step(scheduler).lane_jobs
+    scheduler.add_request(second)
+    scheduler.add_request(short)
+
+    out = _step(scheduler)
+
+    assert not out.lane_jobs
+    assert second.status == RequestStatus.WAITING
+    assert second.request_id not in out.num_scheduled_tokens
+    assert short.request_id in out.num_scheduled_tokens
+    assert scheduler.lane.stats.main_path == {}
+
+    _step(scheduler, LaneReport(finished={job.job_id}))
+    out = _step(scheduler)
+    assert second.request_id in out.num_scheduled_tokens
+    assert scheduler.lane.stats.main_path == {}
 
 
 def test_settled_jobs_free_their_lane_slot():
@@ -498,7 +520,8 @@ def test_image_whose_lane_end_falls_back_to_its_start_takes_the_main_path():
 def test_image_waits_for_a_lane_slot_instead_of_the_main_path():
     """With the lane full, a prompt with an image to encode stays waiting
     (its queue time counts on), ahead of later prompts, and takes the slot
-    the next finished job frees. A text prompt takes the main path."""
+    the next finished job frees. A long text prompt waits for the lane too,
+    at the head of the queue."""
     scheduler = _scheduler(lane_kwargs={"multimodal": True, "max_jobs": 1})
     first = _long("first")
     scheduler.add_request(first)
@@ -512,7 +535,8 @@ def test_image_waits_for_a_lane_slot_instead_of_the_main_path():
     assert image.request_id not in out.num_scheduled_tokens
     assert image.status == RequestStatus.WAITING
     assert image in scheduler.skipped_waiting
-    assert text.status == RequestStatus.RUNNING
+    assert text.status == RequestStatus.WAITING
+    assert text.request_id not in out.num_scheduled_tokens
     assert _step(scheduler).lane_jobs == []
 
     _step(scheduler, LaneReport(finished={job.job_id}))

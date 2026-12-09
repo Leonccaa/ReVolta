@@ -898,6 +898,44 @@ def test_job_holds_the_inputs_the_main_cache_already_has():
     assert "A" in manager.cached and "A" not in manager.freed
 
 
+def test_request_waits_rather_than_hold_what_a_job_in_flight_counts_on():
+    """X's job counted freeable H as room for its handover; a request that
+    needs only H waits, holding nothing, until X is registered, instead of
+    holding H and leaving X beyond the cache."""
+    scheduler = _encoding_for_main()
+    lane = scheduler.lane
+    manager = lane.encoder_cache_manager = EncoderCacheManager(cache_size=40)
+    _held(manager, ["H", "Z"], freeable={"H"})
+    first, hit = _images("first", ["X"]), _images("hit", ["H"])
+    assert lane.encode_first(first, 0)
+    (job,) = lane.take_jobs()
+
+    assert lane.encode_first(hit, 0) and lane.deferred
+    assert manager.cached["H"] == set()
+
+    lane.update(LaneReport(finished={job.job_id}))
+    lane.promote(first, scheduler.kv_cache_manager)
+    assert manager.num_free_slots == 0 and "H" not in manager.cached
+
+
+def test_waiting_request_lets_go_of_what_it_holds():
+    """A preempted request holds B from a job that only encoded it; its
+    prefix hit now misses A too, and A and B together exceed the cache. It
+    waits holding nothing, so the next try takes the lane for A."""
+    scheduler = _encoding_for_main()
+    lane = scheduler.lane
+    manager = lane.encoder_cache_manager = EncoderCacheManager(cache_size=30)
+    request = _images("R", ["A", "B"])
+    manager.take_handover(request, 1)
+
+    assert lane.encode_first(request, 0) and lane.deferred
+    assert not lane.take_jobs() and manager.cached["B"] == set()
+
+    assert lane.encode_first(request, 0) and not lane.deferred
+    (job,) = lane.take_jobs()
+    assert job.handover == (0,)
+
+
 def test_handover_waits_for_room_in_the_main_encoder_cache():
     """While the main path holds handed-over outputs that fill its encoder
     cache, the next job with a handover waits, as for a lane slot; once the

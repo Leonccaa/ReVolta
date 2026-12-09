@@ -307,19 +307,23 @@ def test_video_default(info_factory):
     assert info.get_max_video_tokens(524288, {"video": 1}) == 12288
     info = info_factory({"videos_kwargs": {"do_resize": False}})
     assert info.get_max_video_tokens(524288, {"video": 1}) == 12288
-    # With resizing off a video keeps its size: 4 frames of 1920x2560 give
+    # With resizing off a video keeps its size even under a smaller pixel
+    # limit (resized it would give 1,944 rows): 4 frames of 1920x2560 give
     # 9,600 rows. That is over a request budget of 8,192, but the encoder
     # budget rises to the largest item and admits it.
-    t, h, w = _video_grid(info, 4, 1920, 2560)[0]
-    assert t * h * w // 4 == 9600
+    small = {"videos_kwargs": {"max_pixels": 4194304}}
+    t, h, w = _video_grid(info, 4, 1920, 2560, small)[0]
+    rows = t * h * w // 4
+    assert rows == 9600
     scheduler = SchedulerConfig(
         max_num_batched_tokens=8192,
         max_num_seqs=8,
         max_model_len=32768,
         is_encoder_decoder=False,
     )
-    compute, cache_size = compute_mm_encoder_budget(scheduler, {"video": 12288})
-    assert 8192 < 9600 <= min(compute, cache_size)
+    estimate = info.get_mm_max_tokens_per_item(32768, {"video": 1})["video"]
+    compute, cache_size = compute_mm_encoder_budget(scheduler, {"video": estimate})
+    assert 8192 < rows <= min(compute, cache_size)
 
 
 def test_request_override_does_not_leak(info_factory):

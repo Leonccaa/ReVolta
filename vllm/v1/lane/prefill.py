@@ -782,9 +782,10 @@ class PrefillLaneRunner(GPUModelRunner):
     def hold_encoder_outputs(self, job: LaneJob) -> None:
         """Hold the encoder outputs the job reaches, the one at its end
         included (the drafter's lookahead), until the job has passed their
-        last placeholder in its range. Those it pinned in the EC connector's
-        CPU cache are loaded chunk by chunk (load_encoder_outputs), each with
-        the chunk that first reaches it."""
+        last placeholder in its range. Those the EC connector has for it
+        (pinned in its CPU cache, or files in its shared directory) are
+        loaded chunk by chunk (load_encoder_outputs), each with the chunk
+        that first reaches it."""
         new_req = job.new_req
         ends: dict[str, int] = {}
         offsets: dict[str, int] = {}
@@ -802,12 +803,21 @@ class PrefillLaneRunner(GPUModelRunner):
             from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
                 ECCPUConnectorMetadata,
             )
+            from vllm.distributed.ec_transfer.ec_connector.example_connector import (
+                ECExampleConnectorMetadata,
+            )
 
-            assert isinstance(meta, ECCPUConnectorMetadata)
-            self._job_ec_pending[job.job_id] = {
-                mm_hash: (offsets[mm_hash], load)
-                for mm_hash, load in meta.loads.items()
-            }
+            if isinstance(meta, ECExampleConnectorMetadata):
+                # Files in a shared directory: none to release.
+                self._job_ec_pending[job.job_id] = {
+                    m.mm_hash: (offsets[m.mm_hash], m) for m in meta.mm_datas
+                }
+            else:
+                assert isinstance(meta, ECCPUConnectorMetadata)
+                self._job_ec_pending[job.job_id] = {
+                    mm_hash: (offsets[mm_hash], load)
+                    for mm_hash, load in meta.loads.items()
+                }
 
     def load_encoder_outputs(self, job_id: int, hi: int) -> None:
         """Load the job's pinned encoder outputs that start by token ``hi``
@@ -819,13 +829,25 @@ class PrefillLaneRunner(GPUModelRunner):
         from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
             ECCPUConnectorMetadata,
         )
+        from vllm.distributed.ec_transfer.ec_connector.example_connector import (
+            ECExampleConnectorMetadata,
+            MMMeta,
+        )
 
         loads = {h: load for h, (offset, load) in pending.items() if offset <= hi}
-        if loads:
+        if not loads:
+            return
+        for mm_hash in loads:
+            del pending[mm_hash]
+        meta: Any
+        if all(isinstance(load, MMMeta) for load in loads.values()):
+            meta = ECExampleConnectorMetadata()
+            meta.mm_datas = list(loads.values())
+        else:
             for mm_hash, load in loads.items():
-                del pending[mm_hash]
                 self._job_ec_loads[job_id][mm_hash] = load[0]
-            self._ec_load(ECCPUConnectorMetadata(loads=loads))
+            meta = ECCPUConnectorMetadata(loads=loads)
+        self._ec_load(meta)
 
     def free_encoder_outputs(self, job_id: int, before: int | None = None) -> None:
         """Let go of the job's encoder outputs whose placeholders all end by
@@ -905,10 +927,13 @@ class PrefillLaneRunner(GPUModelRunner):
         from vllm.distributed.ec_transfer.ec_connector.cpu.connector import (
             ECCPUConnector,
         )
+        from vllm.distributed.ec_transfer.ec_connector.example_connector import (
+            ECExampleConnector,
+        )
 
         assert self.encoder_cache is not None
         ec = get_ec_transfer()
-        assert isinstance(ec, ECCPUConnector)
+        assert isinstance(ec, (ECCPUConnector, ECExampleConnector))
         ec.load_for_lane(self.encoder_cache.encoder_outputs, meta)
 
     def encoder_peak(self) -> int:

@@ -34,7 +34,7 @@ from vllm.v1.kv_offload.host.receive import (
     ReceiveSource,
     ReceiveTxn,
 )
-from vllm.v1.kv_offload.host.region import HostRegionLayout
+from vllm.v1.kv_offload.host.region import HostRegionLayout, HostRegionOwner
 from vllm.v1.kv_offload.host.worker import HostReceiveHandler
 
 pytestmark = [
@@ -98,7 +98,7 @@ def receive(monkeypatch, request):
         tail_groups=0,
     )
     layout = HostRegionLayout(uuid4().hex, 10, 1, shape.page_bytes, (96,))
-    owner = layout.open(None)
+    owner = HostRegionOwner(layout)
     region_path = owner.mmap_path
     # The pool file exists from here on; remove it even when setup or the
     # test fails before the teardown below runs.
@@ -219,6 +219,7 @@ def test_half_row_seal_and_restore_gpu_mtp_payloads(receive):
     txn = ReceiveTxn(
         1, "receiver", 1, (ReceiveEntry(0, ReceiveSource.NEW_LOAD, 1, 2, 1, page),)
     )
+    HostRegionOwner(layout)
     owner = layout.open(None)
     with ExitStack() as stack:
         stack.callback(owner.cleanup)

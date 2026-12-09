@@ -445,7 +445,7 @@ def _planar_history_roundtrip(
     from uuid import uuid4
 
     from vllm.v1.attention.kv_codecs import INT8 as codec
-    from vllm.v1.kv_offload.host.region import HostRegionLayout
+    from vllm.v1.kv_offload.host.region import HostRegionLayout, HostRegionOwner
 
     shape = _shape(
         blocks=6,
@@ -473,7 +473,7 @@ def _planar_history_roundtrip(
         replicas=replicas,
         private_main_layers=(1,) if mtp else (),
     )
-    owner = layout.open(None)
+    owner = HostRegionOwner(layout)
     store = HostHistoryStore(
         shape,
         ["l0", "mtp.l1" if mtp else "l1"],

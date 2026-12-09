@@ -18,7 +18,7 @@ from vllm.models.qwen4_exp.nvidia.host_kv.history import (
 )
 from vllm.v1.attention.kv_cache_view import pack_page_payload
 from vllm.v1.kv_offload.host.page_table import PageHandle, SealTicket
-from vllm.v1.kv_offload.host.region import HostRegionLayout
+from vllm.v1.kv_offload.host.region import HostRegionLayout, HostRegionOwner
 
 
 @pytest.mark.parametrize("failure", ["registration", "metadata", "registered_metadata"])
@@ -42,7 +42,7 @@ def test_constructor_failure_closes_local_mapping_but_owner_unlinks(
         row_groups=2,
     )
     layout = HostRegionLayout(uuid4().hex, 4, 1, shape.page_bytes, (96,))
-    owner = layout.open(None)
+    owner = HostRegionOwner(layout)
     regions = []
     mappings = []
     unregisters = []
@@ -113,6 +113,7 @@ def test_shared_alias_indirection_subpages_and_masked_writes(ratio, dtype):
         row_groups=2,
     )
     layout = HostRegionLayout(uuid4().hex, 7, 2, shape.page_bytes, (32,))
+    HostRegionOwner(layout)
     scheduler = layout.open(None)
     stores = [
         HostHistoryStore(
@@ -190,7 +191,7 @@ def test_seal_packs_subpage_padding_into_shared_logical_index_payload():
     logical = raw.as_strided((4, 2, 48), (128, 64, 1))
     logical[1].copy_(torch.arange(96, dtype=torch.uint8).reshape(2, 48))
     layout = HostRegionLayout(uuid4().hex, 4, 1, shape.page_bytes, (96,))
-    owner = layout.open(None)
+    owner = HostRegionOwner(layout)
     store = HostHistoryStore(shape, ["l"], device="cpu", region_layout=layout)
     try:
         store.bind_pages([(1, 3)])
@@ -209,6 +210,7 @@ def test_whole_region_registration_and_scheduler_only_unlink(monkeypatch):
     from vllm.v1.kv_offload.cpu.gpu_worker import pin_mmap_region
 
     layout = HostRegionLayout(uuid4().hex, 3, 2, 256, (96,))
+    HostRegionOwner(layout)
     region = layout.open(1)
     owner = layout.open(None)
     calls: list[tuple[int, ...]] = []

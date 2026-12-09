@@ -256,12 +256,12 @@ def test_non_divisible_standin_alias_and_sentinels():
 
 
 @pytest.mark.usefixtures("sparse_zero_payloads")
-def test_planar_shared_alias_and_host_row_keep_member_strides():
+def test_planar_shared_alias_and_host_row_keep_member_strides(request):
     from dataclasses import replace
 
     from vllm.v1.attention.kv_cache_view import padded_page_stride
     from vllm.v1.attention.kv_codecs import INT8
-    from vllm.v1.kv_offload.host.region import HostRegionLayout
+    from vllm.v1.kv_offload.host.region import HostRegionLayout, HostRegionOwner
 
     slot = 2080
     stride = padded_page_stride(100352, slot, element_bytes=2)
@@ -278,6 +278,7 @@ def test_planar_shared_alias_and_host_row_keep_member_strides():
     index = [torch.full((3, stride), 99, dtype=torch.uint8) for _ in range(2)]
     before = [t.clone() for t in index]
     layout = HostRegionLayout("cpu-planar-row", 3, 4, shape.page_bytes, (64, 64))
+    request.addfinalizer(HostRegionOwner(layout).cleanup)
 
     store = HostHistoryStore(
         shape,
@@ -287,6 +288,7 @@ def test_planar_shared_alias_and_host_row_keep_member_strides():
         rank=2,
         hot_views=[hot_alias_view(t, shape) for t in index],
     )
+    request.addfinalizer(store.close)
     assert all(torch.equal(a, b) for a, b in zip(index, before))
     layer = store.layer("l1")
     cache = layer.host_cache[1]

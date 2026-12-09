@@ -352,7 +352,3 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
     @classmethod
     def mm_limits_default(cls) -> dict[str, int] | None:
         return cls.MM_LIMITS
-
-    @classmethod
-    def mm_video_num_frames_default(cls) -> int | None:
-        return cls.MM_VIDEO_NUM_FRAMES

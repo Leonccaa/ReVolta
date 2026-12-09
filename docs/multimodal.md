@@ -2,7 +2,7 @@
 
 <a id="allocation-boundaries"></a>
 
-This page lists the limits that apply to image and video input and how an operator changes them: how many items a request may contain, how large images are resized, how many video frames are sampled, and the per-request byte and pixel budgets. It applies to Qwen3.8 Flash-Next, Qwen4-35B-A3B (same processor and defaults as Flash-Next) and Hy4-flash, which take images and video but not audio. The sections after the defaults describe Qwen3.8 Flash-Next; the merge rules, request budgets and per-request override policy apply to both models.
+This page lists the limits that apply to image and video input and how an operator changes them: how many items a request may contain, how large images are resized, how many video frames are sampled, and the per-request byte and pixel budgets. It applies to Qwen3.8 Flash-Next, Qwen4-35B-A3B (same processor and defaults as Flash-Next) and Hy4-flash, which take images and video but not audio. The sections after the defaults describe Qwen3.8 Flash-Next; the merge rules, request budgets and per-request override policy apply to all three models.
 
 <a id="defaults-and-overrides"></a>
 
@@ -19,7 +19,7 @@ ReVolta uses the upstream vLLM and Hugging Face settings and keeps their upstrea
 | Decoded pixels per image or frame (`VLLM_MAX_IMAGE_PIXELS`) | 16,777,216 | 16,777,216 |
 | Startup log | `Qwen4Exp image max_pixels=... source=...`, `Qwen4Exp video max_pixels=... source=...`, `Multimodal video num_frames=... source=...` | `HYV4 image max_pixels=... source=...`, `HYV4 video max_pixels=... source=...`, `HYV4 video max_frames=... source=...` |
 
-The startup memory profile uses the same effective values as processing. Both models also log `Multimodal limit image=... source=...` and `Multimodal limit video=... source=...` for the item counts. The log `source` is `default`, `operator` or `request`. The item-count default applies on CUDA GPUs, including V100; on other platforms, and for other models, the counts in [Item counts per request](#item-counts-per-request) apply.
+The startup memory profile uses the same effective values as processing. All three models also log `Multimodal limit image=... source=...` and `Multimodal limit video=... source=...` for the item counts. The log `source` is `default`, `operator` or `request`. The item-count and frame defaults apply on CUDA GPUs, including V100, and on a CPU encoder-only instance, which takes the inference server's defaults; on other platforms, and for other models, the counts in [Item counts per request](#item-counts-per-request) apply.
 
 ### Differences from upstream defaults
 
@@ -82,15 +82,15 @@ Operator and request `mm_processor_kwargs` are merged as in upstream vLLM ([#563
 
 ## Item counts per request
 
-On CUDA, Flash-Next and Qwen4-35B-A3B allow 128 images and Hy4-flash 16 images, each with 1 video, per request unless you set `--limit-mm-per-prompt` (see [above](#defaults-and-overrides)).
+On CUDA and on a CPU encoder-only instance, Flash-Next and Qwen4-35B-A3B allow 128 images and Hy4-flash 16 images, each with 1 video, per request unless you set `--limit-mm-per-prompt` (see [above](#defaults-and-overrides)).
 
 The count is checked when the request arrives, and it is the loosest of the limits on a request with many images:
 
 - **Context.** At the default 1,048,576-pixel budget an image takes up to about 1,024 tokens, so 128 images take up to about 131,000 tokens of `--max-model-len`, before any text. A chat that resends its earlier images sends them, and counts them, again.
-- **Decode budget.** `VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES` (512 MiB) counts each image at its original size, before resizing: 128 images fit only if they average 1 megapixel. Raise it for many large photos.
+- **Decode budget.** `VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES` counts original images before resizing; see [Request budgets](#request-budgets).
 - **Raw-media items.** `VLLM_MAX_MEDIA_REQUEST_ITEMS` (129) holds 128 images and 1 video.
 
-The count does not change the GPU memory profile: the encoder encodes at most one step's encoder budget at a time however many images a request has, and is profiled with that budget filled by its largest input (one video, or as many images at the pixel budget as fit). An EC consumer with the ECCPUConnector sizes its host region for one request at the count or the context, whichever is smaller (see [encoder disaggregation](encoder-disaggregation.md)).
+The count does not change the GPU memory profile. On an EC consumer with the ECCPUConnector it sizes the host region; see [encoder disaggregation](encoder-disaggregation.md).
 
 The rest of this section is about other models.
 
@@ -119,7 +119,7 @@ Small text can become blurry when a large image is reduced. Crop the relevant re
 
 ## Video frames
 
-Flash-Next and Qwen4-35B-A3B sample **4 frames** per video by default (16 before 0.3.0), and the video processor resizes all frames together to at most **4,194,304 pixels** (4 frames of 1024 × 1024 in area), so a video takes at most about 2,048 visual tokens. The startup memory profile follows the pixel budget, not the frame count: with the checkpoint's 25,165,824 pixels a video could take 12,288 tokens however few frames it has, and the encoder budget per step was raised to that. With 4 MP the per-step encoder budget stays at `--max-num-batched-tokens` (8,192 in the reference launch). Other models, Hy4-flash included, keep the video loader's 16 frames. The reference launch states the frame count explicitly with `--media-io-kwargs '{"video": {"num_frames": 4}}'`. To sample more frames, set a larger `num_frames` there (up to `VLLM_MAX_VIDEO_FRAMES`) and raise the video budget with it, for example `--mm-processor-kwargs '{"videos_kwargs": {"max_pixels": 16777216}}'` for 16 frames of 1 MP; otherwise the frames are made smaller to fit. An operator can also set `fps`; the loader then samples the smaller of `num_frames` and the frames that `fps` gives, and `num_frames` stays at its default unless you set it too. When a trusted request overrides one of them, the other inherited field is cleared. `num_frames=-1` loads all frames only when that count fits the frame ceiling and the decode budget; this is checked before the frames are allocated.
+Flash-Next and Qwen4-35B-A3B sample at most **4 frames** per video by default, and the video processor resizes all frames together to at most **4,194,304 pixels** (4 frames of 1024 × 1024 in area). A 4-frame video then takes at most about 2,048 visual tokens, which the startup profile assumes, so the per-step encoder budget stays at `--max-num-batched-tokens` (8,192 in the reference launch). A shorter video, for example of 3 frames, is padded to 4 after resizing and can take more (about 2,650 tokens at 1920 × 1088), still within that budget. With video resizing off (`videos_kwargs.do_resize: false`), the checkpoint's 25,165,824 pixels (12,288 tokens) apply. Other models, Hy4-flash included, keep the video loader's 16 frames. The reference launch states the frame count with `--media-io-kwargs '{"video": {"num_frames": 4}}'`. To sample more frames, set a larger `num_frames` there (up to `VLLM_MAX_VIDEO_FRAMES`) and raise the video budget with it, for example `--mm-processor-kwargs '{"videos_kwargs": {"max_pixels": 16777216}}'` for 16 frames of 1 MP; otherwise the frames are made smaller to fit. An operator can also set `fps`; the loader then samples the smaller of `num_frames` and the frames that `fps` gives. When a trusted request overrides one of them, the other inherited field is cleared; a request that sets only `fps` therefore samples up to the loader's own 16 frames, not 4. `num_frames=-1` loads all frames only when that count fits the frame ceiling and the decode budget; this is checked before the frames are allocated.
 
 The frame ceiling (`VLLM_MAX_VIDEO_FRAMES`, default 64) and the decode budget apply after these settings are merged. Video backends that cannot account for frames before decoding are rejected while the decode budget is enabled.
 

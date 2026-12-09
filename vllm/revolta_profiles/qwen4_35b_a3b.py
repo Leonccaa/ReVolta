@@ -434,10 +434,6 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
     def mm_limits_default(cls) -> dict[str, int] | None:
         return cls.MM_LIMITS
 
-    @classmethod
-    def mm_video_num_frames_default(cls) -> int | None:
-        return cls.MM_VIDEO_NUM_FRAMES
-
 
 def _explicit_max_capture_size(vllm_config: "VllmConfig") -> int | None:
     """The largest CUDA graph size the user configured, if any.

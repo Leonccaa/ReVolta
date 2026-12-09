@@ -2863,8 +2863,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         lambda: int(os.getenv("VLLM_MAX_MEDIA_REQUEST_ITEMS", "129")),
         description=(
             "Maximum total raw media items per request, shared across modalities."
-            " Zero disables the limit. The default holds the 128 images and 1 video"
-            " the Flash-Next and Qwen4-35B-A3B profiles allow."
+            " Zero disables the limit."
         ),
         category="configuration",
         declared_default="129",

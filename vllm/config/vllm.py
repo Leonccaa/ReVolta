@@ -553,7 +553,7 @@ def _apply_default_mm_limits(
             limit_per_prompt[modality].count,
             source,
         )
-    num_frames = model_profile.mm_video_num_frames_default()
+    num_frames = model_profile.MM_VIDEO_NUM_FRAMES
     if num_frames is not None:
         video_io = model_config.multimodal_config.media_io_kwargs.setdefault(
             "video", {}

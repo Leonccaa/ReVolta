@@ -150,6 +150,15 @@ def test_item_budget_is_before_fetch(monkeypatch):
         connector.fetch_image("http://127.0.0.1:1/must-not-connect")
 
 
+def test_default_item_budget_holds_128_images_and_a_video(monkeypatch):
+    monkeypatch.delenv("VLLM_MAX_MEDIA_REQUEST_ITEMS", raising=False)
+    connector = MediaConnector()
+    for _ in range(129):
+        connector.fetch_image(data_url(png()))
+    with pytest.raises(ValueError, match="VLLM_MAX_MEDIA_REQUEST_ITEMS"):
+        connector.fetch_image(data_url(png()))
+
+
 def test_pixel_limit_precedes_load(monkeypatch):
     monkeypatch.setattr(envs, "VLLM_MAX_IMAGE_PIXELS", 99, raising=False)
     with pytest.raises(ValueError, match="VLLM_MAX_IMAGE_PIXELS"):

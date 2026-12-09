@@ -302,8 +302,10 @@ def test_video_default(info_factory):
     assert info.get_max_video_tokens(524288, {"video": 1}) == 2048
     t, h, w = _video_grid(info, 4, 1088, 1920)[0]
     assert t * h * w // 4 <= 2048
-    # The checkpoint's budget, set explicitly.
+    # The checkpoint's budget, set explicitly or with video resizing off.
     info = info_factory({"videos_kwargs": {"max_pixels": 25165824}})
+    assert info.get_max_video_tokens(524288, {"video": 1}) == 12288
+    info = info_factory({"videos_kwargs": {"do_resize": False}})
     assert info.get_max_video_tokens(524288, {"video": 1}) == 12288
 
 

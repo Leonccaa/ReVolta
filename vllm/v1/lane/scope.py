@@ -33,6 +33,7 @@ __all__ = [
     "scope_key",
     "scoped_buffer",
     "scoped_get",
+    "scoped_max_tokens",
     "scoped_set",
 ]
 
@@ -49,6 +50,9 @@ class RunnerScope:
     # exist because the model barely fits), so every lane buffer must be
     # allocated before memory profiling. A frozen scope never allocates.
     frozen: bool = False
+    # Tokens in the lane's largest forward (its full tier's chunk): the rows
+    # of its per-token buffers.
+    max_tokens: int = 0
 
     def freeze(self) -> None:
         self.frozen = True
@@ -100,11 +104,23 @@ def lane_scope(scope: RunnerScope, *, workspace_manager: Any) -> Iterator[Runner
         del _local.scope
 
 
-def scoped_buffer(owner: object, name: str, persistent: torch.Tensor) -> torch.Tensor:
+def scoped_max_tokens(main_tokens: int) -> int:
+    """Rows of a per-token buffer the running runner creates: ``main_tokens``
+    (VllmConfig.main_step_max_tokens) on the main path, the lane's largest
+    chunk in a lane."""
+    scope = _local.__dict__.get("scope")
+    return main_tokens if scope is None else scope.max_tokens
+
+
+def scoped_buffer(
+    owner: object, name: str, persistent: torch.Tensor, per_token: bool = False
+) -> torch.Tensor:
     """The runner's own copy of a scratch tensor kept on ``owner``.
 
     The main runner gets ``persistent`` itself. A lane gets a tensor like it,
     made once per scope (before the scope is frozen) and then reused.
+    ``per_token``: dimension 0 counts tokens; the main path sized it for its
+    step, a lane's copy has a row for each token of its largest chunk.
     """
     scope = _local.__dict__.get("scope")
     if scope is None:
@@ -117,7 +133,11 @@ def scoped_buffer(owner: object, name: str, persistent: torch.Tensor) -> torch.T
                 f"lane '{scope.name}' has no reserved buffer {name!r} "
                 f"for {type(owner).__name__}; extend the lane warm-up"
             )
-        buf = scope.buffers[key] = torch.empty_like(persistent)
+        if per_token:
+            buf = persistent.new_empty((scope.max_tokens, *persistent.shape[1:]))
+        else:
+            buf = torch.empty_like(persistent)
+        scope.buffers[key] = buf
     return buf
 
 

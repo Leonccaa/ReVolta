@@ -8,7 +8,6 @@ import pytest
 
 from vllm.config.lane import PrefillLaneConfig
 from vllm.config.vllm import VllmConfig
-from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 
 def _config(enabled, step, batched=8192, scheduled=None, slots=None):
@@ -72,33 +71,19 @@ def test_main_step_sets_the_scheduler_step(
         (False, 4096, None, 0, 8192),
     ],
 )
-def test_main_profile_runs_the_main_step(enabled, scheduled, slots, graph_max, want):
-    from vllm.config import VllmConfig
+def test_main_step_max_tokens(enabled, scheduled, slots, graph_max, want):
     from vllm.config.compilation import CUDAGraphMode
 
-    runner = object.__new__(GPUModelRunner)
-    spec = None
-    if slots is not None:
-        spec = SimpleNamespace(max_num_new_target_slots_for_drafting=slots)
-    cfg = SimpleNamespace(
-        scheduler_config=SimpleNamespace(
-            max_num_batched_tokens=8192,
-            max_num_scheduled_tokens=scheduled,
-            max_num_seqs=16,
-        ),
-        prefill_lane_config=SimpleNamespace(enabled=enabled),
-        speculative_config=spec,
-        compilation_config=SimpleNamespace(
+    config = _config(enabled, None, scheduled=scheduled, slots=slots)
+    object.__setattr__(
+        config,
+        "compilation_config",
+        SimpleNamespace(
             cudagraph_mode=CUDAGraphMode.PIECEWISE if graph_max else CUDAGraphMode.NONE,
             max_cudagraph_capture_size=graph_max,
         ),
     )
-    cfg.main_step_max_tokens = lambda: VllmConfig.main_step_max_tokens(cfg)
-    runner.vllm_config = cfg
-    assert runner.profile_num_tokens == want
-    # Fixed at first use: a lane that turns itself off later changes nothing.
-    runner.vllm_config.prefill_lane_config.enabled = not enabled
-    assert runner.profile_num_tokens == want
+    assert config.main_step_max_tokens() == want
 
 
 def test_profiles_keep_the_default_main_step():

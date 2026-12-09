@@ -426,6 +426,10 @@ class PrefillLaneRunner(GPUModelRunner):
         )
         self.main_encoder_cache_rows = budget.encoder_cache_size if budget else 0
 
+    def _make_structured_outputs_worker(self) -> None:
+        # A lane chunk samples without a grammar (run_chunk passes none).
+        return None
+
     @property
     def main_stream(self) -> torch.cuda.Stream:
         # Each chunk runs on its tier's stream; sampling and output copies
@@ -489,6 +493,17 @@ class PrefillLaneRunner(GPUModelRunner):
             # False: the lane never flips the shared indexer's skip_topk.
             spec.model = main_spec.model
             spec.draft_attn_layer_names = main_spec.draft_attn_layer_names
+            # The lane only prefills the draft's K/V (KV-only MTP prefill)
+            # from the target's hidden states, which an MTP target keeps in
+            # the lane's copy of its store: the speculator reads them there
+            # instead of copying them into a buffer of its own.
+            target_hidden = getattr(self.model, "get_mtp_target_hidden_states", None)
+            if isinstance(spec, EagleSpeculator) and target_hidden is not None:
+                hidden = target_hidden()
+                if hidden is not None:
+                    own = spec.hidden_states
+                    assert hidden.shape == own.shape and hidden.dtype == own.dtype
+                    spec.hidden_states = hidden
         self.model_state = init_model_state(
             self.vllm_config, self.model, self.encoder_cache, self.device
         )
@@ -978,8 +993,11 @@ class PrefillLane:
         # tiers[0] is the full tier, then the restricted tiers, largest first.
         self.tiers = tiers
         # The lane thread starts on the full tier's stream; a job's ready event
-        # is recorded for it.
-        self.scope = RunnerScope(name="prefill_lane", stream=tiers[0].stream)
+        # is recorded for it. Its per-token buffers have a row for each token
+        # of a full-tier chunk.
+        self.scope = RunnerScope(
+            name="prefill_lane", stream=tiers[0].stream, max_tokens=chunk_limits[1]
+        )
         # Largest chunk on a restricted tier and on the full tier.
         self.chunk_limit, self.full_chunk_limit = chunk_limits
         # Requests in the main path's latest step. Written by the worker's

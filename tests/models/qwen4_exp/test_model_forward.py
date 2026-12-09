@@ -142,6 +142,7 @@ def test_qsa_model_shares_one_topk_indices_buffer(monkeypatch) -> None:
             tensor_parallel_size=4,
         ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
+        main_step_max_tokens=lambda: 16,
         cache_config=SimpleNamespace(cache_dtype="float16"),
         compilation_config=SimpleNamespace(mode=0),
         speculative_config=None,

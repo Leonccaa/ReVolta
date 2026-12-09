@@ -550,7 +550,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
                     raise NotImplementedError("Qwen4Exp QSA supports DCP1 or DCP2")
                 # Draft graphs capture their own addresses; do not borrow the
                 # target's workspaces or overwrite the draft's top-k selection.
-                max_tokens = draft_vllm_config.scheduler_config.max_num_batched_tokens
+                max_tokens = draft_vllm_config.main_step_max_tokens()
                 dcp_local_indices_buffer = torch.empty(
                     max_tokens,
                     int(config.indexer_budget) + int(config.indexer_compress_ratio) - 1,

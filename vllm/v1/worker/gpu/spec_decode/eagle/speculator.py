@@ -23,6 +23,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.platforms import current_platform
 from vllm.triton_utils import tl, triton
 from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.lane.scope import scoped_max_tokens
 from vllm.v1.spec_decode.static_draft_vocab import (
     StaticDraftVocabRuntime,
     initialize_static_draft_vocab,
@@ -123,8 +124,11 @@ class EagleSpeculator:
             max_num_tokens=self.max_num_tokens,
             device=device,
         )
+        # The target's hidden states (and embeddings) of a step: as many rows
+        # as the runner's largest step (vllm.v1.lane.scope.scoped_max_tokens).
+        self.max_step_tokens = scoped_max_tokens(vllm_config.main_step_max_tokens())
         self.hidden_states = torch.zeros(
-            self.max_num_tokens, self.hidden_size, dtype=self.dtype, device=device
+            self.max_step_tokens, self.hidden_size, dtype=self.dtype, device=device
         )
         self.idx_mapping = torch.zeros(
             self.max_num_reqs, dtype=torch.int32, device=device
@@ -152,7 +156,7 @@ class EagleSpeculator:
         )
         if self.supports_mm_inputs:
             self.inputs_embeds = torch.zeros(
-                self.max_num_tokens, self.hidden_size, dtype=self.dtype, device=device
+                self.max_step_tokens, self.hidden_size, dtype=self.dtype, device=device
             )
 
         self.draft_logits: torch.Tensor | None = None

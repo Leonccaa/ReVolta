@@ -100,6 +100,7 @@ def test_kv_cache_configs_drop_the_lane_when_short(
         prefill_lane_config=SimpleNamespace(enabled=enabled, enabled_by_default=True),
         cache_config=SimpleNamespace(kv_cache_memory_bytes=fixed),
         model_config=SimpleNamespace(max_model_len=1000),
+        scheduler_config=SimpleNamespace(max_num_scheduled_tokens=1760),
     )
     run = lambda: engine._kv_cache_configs_without_lane_if_needed(  # noqa: E731
         config, [None, None], [200, 200]
@@ -112,8 +113,10 @@ def test_kv_cache_configs_drop_the_lane_when_short(
             "drop_prefill_lane",
         ]
         assert engine.available_gpu_memory_for_kv_cache == 500
-        # The retry plans without the lane.
+        # The retry plans without the lane; the main path keeps the step its
+        # buffers were built for.
         assert config.prefill_lane_config.enabled is False
+        assert config.scheduler_config.max_num_scheduled_tokens == 1760
     else:
         with pytest.raises(ValueError, match="not enough"):
             run()

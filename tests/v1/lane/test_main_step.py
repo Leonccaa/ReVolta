@@ -8,7 +8,6 @@ import pytest
 
 from vllm.config.lane import PrefillLaneConfig
 from vllm.config.vllm import VllmConfig
-from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 
 
 def _config(enabled, step, batched=8192, scheduled=None, slots=None):
@@ -85,12 +84,6 @@ def test_main_step_max_tokens(enabled, scheduled, slots, graph_max, want):
         ),
     )
     assert config.main_step_max_tokens() == want
-    # The runner keeps the value it read at construction: a lane that turns
-    # itself off later changes nothing.
-    runner = object.__new__(GPUModelRunner)
-    runner.main_step_tokens = config.main_step_max_tokens()
-    config.prefill_lane_config.enabled = not enabled
-    assert runner.profile_num_tokens == want
 
 
 def test_profiles_keep_the_default_main_step():

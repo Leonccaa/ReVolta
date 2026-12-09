@@ -347,7 +347,9 @@ def stage_slots(
     HOST_V_SCALE: tl.constexpr = 0,
     HOT_K_SCALE: tl.constexpr = 0,
     HOT_V_SCALE: tl.constexpr = 0,
-    STAGE_SCALE: tl.constexpr = 0,
+    # A plain int: the scale region's offset grows with the staging rows,
+    # which differ between the main store and the lane view.
+    STAGE_SCALE=0,
     SHARED: tl.constexpr = False,
     Part=None,
     Stats=None,
@@ -449,7 +451,9 @@ def write_slots_vector(
     HOST_V_SCALE: tl.constexpr = 0,
     HOT_K_SCALE: tl.constexpr = 0,
     HOT_V_SCALE: tl.constexpr = 0,
-    STAGE_SCALE: tl.constexpr = 0,
+    # A plain int: the scale region's offset grows with the staging rows,
+    # which differ between the main store and the lane view.
+    STAGE_SCALE=0,
     SHARED: tl.constexpr = False,
     Part=None,
     Stats=None,

@@ -656,7 +656,7 @@ def test_planar_cross_hit_migrates_payload_and_scales():
     assert len(main) == 4
     lend = [b for b in range(2, blocks) if b not in {s // K for s in main}][:6]
     store.apply_roles([], [], lend=lend)
-    view = HostHistoryRunnerView(store)
+    view = HostHistoryRunnerView(store, store.shape.max_write_rows)
     view.begin_job(lend)
     lane_layer = view.layers[0]
     lane = slots(lane_layer.gather(selection, req, table, seq_lens))

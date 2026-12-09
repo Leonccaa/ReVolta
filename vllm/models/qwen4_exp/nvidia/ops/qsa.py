@@ -3160,6 +3160,92 @@ def _qsa_xqa_page4_workspace(
     )
 
 
+def _qsa_grouped_page4_capacity(n: int) -> int:
+    """The grouped reader's cached buffers hold a power of two of ``n``."""
+    return 1 << (n - 1).bit_length()
+
+
+def _qsa_grouped_page4_slice_heads(heads: int) -> int:
+    return 4 if heads == 4 else 6
+
+
+def page4_grouped_workspace_bytes(
+    rows: int,
+    heads: int,
+    *,
+    dcp: bool = False,
+    head_dim: int = 256,
+    output_itemsize: int = 2,
+    lpt: bool | None = None,
+) -> dict[str, int]:
+    """Device bytes the grouped page4 reader takes for one call of up to
+    ``rows`` query rows of ``heads`` heads (DCP: the gathered heads): the
+    codecs' largest route, by the shapes it allocates. No GPU needed.
+
+    Without DCP, H8 prefill reads twice the rows as H4
+    (``_qsa_page4_h8_pseudo_rows``, which copies the indices, requests and
+    positions), and INT8 ``native_grouped`` pads the rows to eight (copying
+    them again) and keeps query/output scratch
+    (``_qsa_grouped_page4_scratch``). The plan workspace
+    (``_qsa_grouped_page4_workspace``) holds pages, masks, sequence lengths
+    and LSE for a power of two of eight-row groups. With DCP the readers
+    take whole groups in slices of four or six heads: the FP16 wrapper
+    copies each query slice, and native_grouped keeps FP16 query and FP32
+    output scratch (INT8 prefill takes the rows reader, which needs neither;
+    they are billed for the codecs that do). With LPT launch order
+    (``lpt``, None: ``VLLM_SM70_QSA_GROUPED_LPT``) the DCP wrapper also
+    holds reordered copies of the plan and the query, and each restored
+    head slice's output and LSE lives into the next slice's call.
+    """
+    queries = _SM70_QSA_GROUPED_PAGE4_QUERIES
+    if dcp:
+        rows = rows // queries * queries
+        sliced = _qsa_grouped_page4_slice_heads(heads)
+        # The FP16 wrapper copies each head slice of the query
+        # (``.contiguous()``) per call; native_grouped (H6/H12, a codec that
+        # does not take the rows reader) keeps FP16 query and FP32 output
+        # scratch per stream.
+        copies = rows * sliced * head_dim * 2
+        capacity = _qsa_grouped_page4_capacity(max(rows, 1))
+        scratch = capacity * sliced * head_dim * (2 + 4)
+        # Each slice's LSE is scaled into a new tensor before its copy out.
+        reorder = rows * sliced * 4
+        if envs.VLLM_SM70_QSA_GROUPED_LPT if lpt is None else lpt:
+            groups = rows // queries
+            reorder += (
+                # _qsa_grouped_lpt_permute: the order (and argsort's own
+                # int64 indices), pages, masks and lengths, the whole query.
+                groups * (2 * 8 + 2 * 4 * _SM70_QSA_GROUPED_PAGE4_OUTPUT_PAGES + 4)
+                + rows * heads * head_dim * 2
+                # _qsa_grouped_lpt_restore: one slice's FP16 output and FP32
+                # LSE, live beside the next slice's call.
+                + rows * sliced * (head_dim * 2 + 4)
+            )
+    else:
+        reorder = 0
+        fold = heads == 8
+        if fold:
+            rows, heads = 2 * rows, 4
+        rows = -(-rows // queries) * queries
+        # int32 selection (2051 columns) and requests, int64 positions.
+        copies = (2 if fold else 1) * rows * (4 * 2051 + 4 + 8)
+        scratch = (
+            _qsa_grouped_page4_capacity(rows)
+            * _qsa_grouped_page4_slice_heads(heads)
+            * head_dim
+            * (2 + output_itemsize)
+        )
+    groups = _qsa_grouped_page4_capacity(max(rows // queries, 1))
+    pages = _SM70_QSA_GROUPED_PAGE4_OUTPUT_PAGES
+    return {
+        "grouped_plan_workspace": groups
+        * (2 * 4 * pages + 4 + 4 * queries * _qsa_grouped_page4_slice_heads(heads)),
+        "grouped_scratch": scratch,
+        "grouped_row_copies": copies,
+        "grouped_reorder": reorder,
+    }
+
+
 def _qsa_grouped_page4_workspace(
     q: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -3169,7 +3255,7 @@ def _qsa_grouped_page4_workspace(
     key = (device_index, stream_id, q.shape[1])
     workspace = _SM70_QSA_GROUPED_PAGE4_WORKSPACES.get(key)
     if workspace is None or workspace[0] < groups:
-        capacity = 1 << (groups - 1).bit_length()
+        capacity = _qsa_grouped_page4_capacity(groups)
         grouped_pages = torch.empty(
             (capacity, _SM70_QSA_GROUPED_PAGE4_OUTPUT_PAGES),
             dtype=torch.int32,
@@ -3287,7 +3373,7 @@ def qsa_sparse_prefill_sm70_page4(
 def _qsa_grouped_page4_scratch(
     q: torch.Tensor, rows: int, output_dtype: torch.dtype
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    heads = 4 if q.shape[1] == 4 else 6
+    heads = _qsa_grouped_page4_slice_heads(q.shape[1])
     # During capture, let the graph pool own these addresses. A later warmup
     # on the shared capture stream can grow and replace the eager allocation.
     if torch.cuda.is_current_stream_capturing():
@@ -3297,7 +3383,7 @@ def _qsa_grouped_page4_scratch(
     key = (q.device, stream, output_dtype, heads)
     scratch = _SM70_QSA_GROUPED_PAGE4_SCRATCH.get(key)
     if scratch is None or scratch[0].shape[0] < rows:
-        capacity = 1 << (rows - 1).bit_length()
+        capacity = _qsa_grouped_page4_capacity(rows)
         shape = (capacity, heads, q.shape[2])
         scratch = (
             torch.empty(shape, device=q.device, dtype=q.dtype),
@@ -4378,6 +4464,33 @@ def _qsa_sparse_launch_profile(
         partial_warps = 4
         block_n = 16
     return block_n, target_splits, partial_warps
+
+
+def sparse_splitk_workspace_bytes(
+    rows: int, heads: int, *, head_dim: int = 256, width: int = 2051
+) -> int:
+    """Largest FP32 partial output and LSE ``qsa_sparse_paged_attention``
+    allocates for a call of up to ``rows`` query rows of ``heads`` heads
+    (the split-K route, e.g. DCP rows the grouped page4 reader does not
+    take). No GPU needed.
+
+    The split count falls as the programs (rows x KV heads) grow and one
+    split writes the output directly, so the peak comes at some row count
+    below the largest; one KV head (the most splits) and the pre-Ampere
+    tile (the most tiles) bound every cache shape."""
+    peak = 0
+    for n in range(1, rows + 1):
+        block_n, target_splits, _ = _qsa_sparse_launch_profile(
+            n, 1 << (heads - 1).bit_length(), True
+        )
+        if target_splits == 1:
+            # Fewer splits only beyond here.
+            break
+        tiles = -(-width // block_n)
+        splits = min(1 << (tiles.bit_length() - 1), target_splits)
+        if splits > 1:
+            peak = max(peak, splits * n * heads * (head_dim + 1) * 4)
+    return peak
 
 
 def _use_sm70_qsa_two_warp_partial(

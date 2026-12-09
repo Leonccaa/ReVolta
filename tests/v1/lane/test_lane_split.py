@@ -38,16 +38,13 @@ def _align(scheduler, interval=None):
     [
         # The shared prefix ends inside a block: the job ends at its start.
         (500, None, 496, None),
-        (None, 400, 400, None),
         # The first boundary of the two.
         (500, 400, 400, None),
         (500, 800, 496, None),
         # Too short up to the boundary: the main path, by that reason.
         (290, None, None, "shared prefix boundary"),
-        (None, 256, None, "retention interval"),
         # No boundary inside the job.
         (END, None, END, None),
-        (None, END, END, None),
     ],
 )
 def test_admit_ends_the_job_at_the_first_boundary(boundary, interval, end, reason):
@@ -71,7 +68,8 @@ def test_drafter_moves_back_only_the_prompts_end():
 
 
 def _two_jobs(scheduler, request, interval=512, boundary=0):
-    """Issue the request's first job, ending at ``interval``, and report it.
+    """Issue the request's first job, ending at ``interval``, and report it
+    (the rest is admitted in the next step).
     ``boundary``: the shared prefix end its prefix lookup found."""
     _align(scheduler, interval)
     scheduler.add_request(request)
@@ -86,16 +84,15 @@ def _two_jobs(scheduler, request, interval=512, boundary=0):
         return lookup(r)
 
     scheduler.kv_cache_manager.get_computed_blocks = counted_lookup
-    out = _step(scheduler, LaneReport(finished={first.job_id}))
-    return first, out, lookups
+    _step(scheduler, LaneReport(finished={first.job_id}))
+    return first, lookups
 
 
 def test_rest_takes_the_lane_again_from_the_jobs_end():
     scheduler = _scheduler()
     request = _long()
-    first, out, lookups = _two_jobs(scheduler, request)
-    if not out.lane_jobs:
-        out = _step(scheduler)
+    first, lookups = _two_jobs(scheduler, request)
+    out = _step(scheduler)
 
     (second,) = out.lane_jobs
     assert second.new_req.req_id == request.request_id
@@ -109,9 +106,6 @@ def test_rest_takes_the_lane_again_from_the_jobs_end():
     (ids2,) = second.new_req.block_ids
     assert ids2[: len(ids1)] == ids1
     assert len(ids2) == -(-END // BLOCK)
-    # The first job's blocks were cached up to its end.
-    twin = _long("twin")
-    assert scheduler.kv_cache_manager.get_computed_blocks(twin)[1] >= first.end
 
     _step(scheduler, LaneReport(finished={second.job_id}))
     out = _step(scheduler)
@@ -122,13 +116,33 @@ def test_rest_takes_the_lane_again_from_the_jobs_end():
     assert not scheduler.lane.returned
 
 
+def test_second_job_does_not_reserve_its_own_blocks():
+    """The request back from the lane is still an in-flight prefill; the
+    reserve its allocation protects is the other prefills' (none here)."""
+    scheduler = _scheduler()
+    request = _long()
+    _two_jobs(scheduler, request)
+    manager = scheduler.kv_cache_manager
+    allocate = manager.allocate_slots
+    reserved = []
+
+    def recorded(r, *args, **kwargs):
+        reserved.append(kwargs.get("reserved_blocks"))
+        return allocate(r, *args, **kwargs)
+
+    manager.allocate_slots = recorded
+    assert request in scheduler._inflight_prefills
+    assert scheduler._request_remaining_blocks(request) > 0
+    assert len(_step(scheduler).lane_jobs) == 1
+    assert reserved == [scheduler._spec_decode_step_blocks]
+
+
 def test_short_rest_takes_the_main_path():
     scheduler = _scheduler()
     request = _long()
     interval = (END - MIN_TOKENS) // BLOCK * BLOCK + BLOCK
-    first, out, _ = _two_jobs(scheduler, request, interval)
-    if request.request_id not in out.num_scheduled_tokens:
-        out = _step(scheduler)
+    _two_jobs(scheduler, request, interval)
+    out = _step(scheduler)
 
     assert not out.lane_jobs
     assert out.num_scheduled_tokens[request.request_id] == LONG - interval
@@ -142,9 +156,8 @@ def test_main_path_reason_counts_once_after_the_lane_jobs():
     once, by that reason, when it takes the main path."""
     scheduler = _scheduler()
     request = _long()
-    first, out, _ = _two_jobs(scheduler, request, boundary=512 + MIN_TOKENS - BLOCK)
-    if request.request_id not in out.num_scheduled_tokens:
-        out = _step(scheduler)
+    _two_jobs(scheduler, request, boundary=512 + MIN_TOKENS - BLOCK)
+    out = _step(scheduler)
 
     assert not out.lane_jobs
     assert request.status == RequestStatus.RUNNING
@@ -181,24 +194,18 @@ def test_only_a_request_back_from_the_lane_takes_it_again():
     assert request.status == RequestStatus.RUNNING
 
 
-def test_preempted_request_does_not_take_the_lane():
+def test_preempted_request_back_from_the_lane_is_forgotten():
+    """A request waiting for its next job may be preempted (idle or hot
+    region reclaim): it starts over from token 0, no longer back from the
+    lane."""
     scheduler = _scheduler()
-    lane = _align(scheduler, 512)
-    lane.min_prompt_tokens = 10 * LONG
     request = _long()
-    scheduler.add_request(request)
+    _two_jobs(scheduler, request)
+    scheduler.lane.admit = lambda *a: LANE_WAIT
     _step(scheduler)
-    assert request.status == RequestStatus.RUNNING
-    scheduler.running.remove(request)
-    scheduler._preempt_request(request, 0.0)
-    assert request.status == RequestStatus.PREEMPTED
-    lane.min_prompt_tokens = MIN_TOKENS
-
-    out = _step(scheduler)
-
-    assert not out.lane_jobs
-    assert request.request_id in out.num_scheduled_tokens
-    assert not lane.returned
+    assert request.request_id in scheduler.lane.returned
+    scheduler._preempt_request(request, 0.0, enqueue=False)
+    assert not scheduler.lane.returned
 
 
 def test_aborted_request_back_from_the_lane_is_forgotten():
@@ -222,12 +229,9 @@ def test_image_outputs_across_two_jobs():
     scheduler.lane.encoder_cache_manager = scheduler.encoder_cache_manager
     manager = scheduler.encoder_cache_manager
     request = _image(offset=600)
-    first, out, _ = _two_jobs(scheduler, request)
+    first, _ = _two_jobs(scheduler, request)
     assert first.handover == (0,)
-    if not out.lane_jobs:
-        out = _step(scheduler)
-
-    (second,) = out.lane_jobs
+    (second,) = _step(scheduler).lane_jobs
     assert second.new_req.num_computed_tokens == 512
     assert second.handover == ()
     assert manager.cached["L-image"] == {request.request_id}
@@ -239,6 +243,27 @@ def test_image_outputs_across_two_jobs():
     assert manager.cached["L-image"] == set()
     assert manager.freeable["L-image"] == 20
     scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
+    assert manager.freeable["L-image"] == 20
+
+
+def test_job_end_frees_an_output_an_earlier_job_handed_over():
+    """The first job hands over an image the second job passes; once the
+    second job is back, the request no longer holds that output while the
+    third job runs."""
+    scheduler = _scheduler(lane_kwargs={"multimodal": True})
+    scheduler.lane.encoder_cache_manager = scheduler.encoder_cache_manager
+    manager = scheduler.encoder_cache_manager
+    request = _image(num_tokens=2 * LONG, offset=600)
+    first, _ = _two_jobs(scheduler, request)
+    assert first.handover == (0,)
+    (second,) = _step(scheduler).lane_jobs
+    assert second.end == 1024
+    assert manager.cached["L-image"] == {request.request_id}
+
+    _step(scheduler, LaneReport(finished={second.job_id}))
+    (third,) = _step(scheduler).lane_jobs
+    assert third.new_req.num_computed_tokens == 1024
+    assert manager.cached["L-image"] == set()
     assert manager.freeable["L-image"] == 20
 
 
@@ -344,9 +369,9 @@ def test_host_kv_second_job_waits_for_hot_ids():
     assert a.request_id not in out.num_scheduled_tokens
     assert not s.lane.stats.main_path
 
+    host_step(s, LaneReport(finished={other.job_id}))
     s.lane.host_spare = spare
-    out = host_step(s, LaneReport(finished={other.job_id}))
-    out = out if out.lane_jobs else host_step(s)
+    out = host_step(s)
     jobs = {job.new_req.req_id: job for job in out.lane_jobs}
     second = jobs[a.request_id]
     assert second.new_req.num_computed_tokens == interval

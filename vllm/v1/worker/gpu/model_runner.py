@@ -1235,6 +1235,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         assert self.pooling_runner is not None
         self.pooling_runner.dummy_pooler_run(hidden_states)
 
+    # Bytes of the main path's step workspaces profile_run creates.
+    main_step_workspace_bytes: int = 0
+
     @property
     def profile_num_tokens(self) -> int:
         """The largest forward of a main-path step, which memory profiling
@@ -1273,6 +1276,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         models = [self.model]
         if self.speculator is not None:
             models.append(self.speculator.model)
+        before = torch.accelerator.memory_allocated(self.device)
         for model in models:
             for module in model.modules():
                 reserve = getattr(module, "reserve_main_step_workspaces", None)
@@ -1280,6 +1284,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     reserve(
                         self.profile_num_tokens, module.layer_name in host_kv_layers
                     )
+        # What they hold (the first profile run makes them; later ones reuse).
+        self.main_step_workspace_bytes = max(
+            self.main_step_workspace_bytes,
+            torch.accelerator.memory_allocated(self.device) - before,
+        )
         # SM70 graph pools hold decoder activations only, so measure them
         # apart from the encoder profile's peak and the encoder cache it
         # leaves allocated. The KV budget still takes the larger peak.

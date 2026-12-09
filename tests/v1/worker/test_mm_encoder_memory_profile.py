@@ -140,6 +140,7 @@ def config(mode="data", consumer=False, **mm_kwargs):
             disable_chunked_mm_input=False,
             enable_chunked_prefill=True,
         ),
+        kernel_config=SimpleNamespace(long_context_kv=SimpleNamespace(enabled=False)),
     )
 
 
@@ -208,6 +209,10 @@ def runner_fixture(monkeypatch, cfg, registry, rank=0, **runner_kwargs):
         device=torch.device("cpu"),
         model_state=SimpleNamespace(encoder_runner=encoder),
         max_num_tokens=8192,
+        profile_num_tokens=8192,
+        model=torch.nn.Module(),
+        speculator=None,
+        main_step_workspace_bytes=0,
         pooling_runner=None,
         _dummy_run=dummy_run,
         _dummy_sampler_run=lambda _: events.append("sampler"),

@@ -451,6 +451,18 @@ def test_image_to_encode_takes_the_lane_below_the_threshold():
     )
 
 
+@pytest.mark.parametrize("num_tokens", [1, 60, 200])
+def test_short_prompt_with_an_image_takes_the_main_path(num_tokens):
+    """A prompt with an image too short for one lane chunk takes the main
+    path, also when its lane end falls back to its start."""
+    scheduler = _scheduler(lane_kwargs={"multimodal": True})
+    lane = scheduler.lane
+    assert lane.admit(_image(num_tokens=num_tokens, offset=0), 0) is None
+    assert not lane.deferred
+    lane.mamba_align, lane.mamba_state_block_size, lane.use_eagle = True, 256, True
+    assert lane.admit(_image(num_tokens=num_tokens, offset=0), 0) is None
+
+
 def test_image_waits_for_a_lane_slot_instead_of_the_main_path():
     """With the lane full, a prompt with an image to encode stays waiting
     (its queue time counts on), ahead of later prompts, and takes the slot

@@ -182,6 +182,7 @@ def build_host_history_store(
         staged_writethrough=getattr(long_context, "staged_writethrough", True),
         prefill_gather=getattr(long_context, "prefill_gather", "union"),
         prefill_insert_age=getattr(long_context, "prefill_insert_age", "old"),
+        hot_mode=plan.host_hot_mode,
     )
     # Check before allocating (and again before publishing layer bindings).
     fixed_bytes = sum(shape.fixed_device_memory_bytes().values())

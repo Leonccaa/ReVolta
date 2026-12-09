@@ -16,7 +16,10 @@ Requests waiting for the lane are not in ``running`` and are never preempted.
 With host KV, admission lends the job DONATED history IDs of the shared hot
 region (``HistoryBlockPool.lend_lane``) as its hot slots, before the
 request's blocks are allocated; they go back once every rank has reported
-the job, whether it finished or was aborted.
+the job, whether it finished or was aborted. While other jobs hold IDs, a
+job is admitted only with the IDs for its whole history, else it waits for
+them (``LANE_WAIT``); a job alone in the lane takes what the region has, at
+least one row's working set.
 """
 
 from __future__ import annotations
@@ -156,6 +159,8 @@ class PrefillLaneScheduler:
         host_pool: HistoryBlockPool | None = None,
         host_geometry: LongContextGeometry | None = None,
         host_spare: Callable[[Request], int] | None = None,
+        host_need: Callable[[Request], int] | None = None,
+        main_busy: Callable[[], bool] | None = None,
     ) -> None:
         # Set by the first failed job; the engine stops on it.
         self._stopping = False
@@ -180,6 +185,12 @@ class PrefillLaneScheduler:
         self.host_pool = host_pool
         self.host_geometry = host_geometry
         self.host_spare = host_spare
+        # The request's own history-pool blocks (they leave the region once
+        # allocated), and whether the main path holds requests that will
+        # give blocks back.
+        self.host_need = host_need
+        self.main_busy = main_busy
+        self.max_model_len = vllm_config.model_config.max_model_len
         self._hot_ids: list[int] = []
         self.jobs: dict[int, _LaneJobState] = {}
         self.job_of_request: dict[str, int] = {}
@@ -230,7 +241,8 @@ class PrefillLaneScheduler:
         the lane whatever its length, if the lane can plan it; when the lane
         is full, or runs ``multimodal_max_jobs`` jobs with inputs to encode
         already, ``deferred`` is set: the request waits for the lane instead
-        of taking the normal path."""
+        of taking the normal path. A long prompt that comes while the lane is
+        full is deferred the same way."""
         # Only this call's reason counts (scheduled_on_main_path).
         self._main_path_reason = None
         self.deferred = False
@@ -277,15 +289,30 @@ class PrefillLaneScheduler:
             request, end, self._handover(request, end)
         ):
             self._wait(request, encodes)
-            return None if encodes else self._main_path(request, "lane full")
+            # Long prompts always take the lane: one waits for a lane slot
+            # beside the queue (deferred), so later requests are still
+            # admitted while it waits; it keeps its place for the next step.
+            self.deferred = True
+            return None
         if self.host_pool is not None:
             num_blocks = self._hot_blocks(request, end)
             if num_blocks is None:
-                # The hot region cannot lend one pass's working set now. With
-                # jobs in flight it waits for them to return their IDs; with
-                # none, waiting would not free any, so it takes the main path.
+                # The hot region cannot lend what the job needs now. Long
+                # prompts always take the lane. While lane jobs are in flight
+                # (each holds IDs it gives back), it waits at the head of the
+                # queue, so no later request takes the IDs they give back.
+                # While only main-path requests run (their blocks and hot
+                # floor), it waits beside the queue (deferred): those requests
+                # may run for long, and later requests are still admitted.
+                # With neither, waiting frees nothing (cached IDs may keep
+                # the region short), so it takes the main path; start-up
+                # checked that an idle region lends one row's working set
+                # beside a max_model_len request's own blocks.
                 if any(not state.settled for state in self.jobs.values()):
                     return LANE_WAIT
+                if self.main_busy is not None and self.main_busy():
+                    self.deferred = True
+                    return None
                 return self._main_path(request, "hot region")
             self._hot_ids = self.host_pool.lend_lane(self._next_job_id, num_blocks)
         return end
@@ -411,9 +438,12 @@ class PrefillLaneScheduler:
 
     def _hot_blocks(self, request: Request, end: int) -> int | None:
         """Shared-region IDs to lend a job ending at ``end``: enough for all
-        its local groups when the region has them to spare (``host_spare``:
-        after the request's own allocation and commit), else what it has;
-        None when that cannot hold one row's working set."""
+        its local groups (its whole history) when the region has them to
+        spare (``host_spare``: after the request's own allocation and
+        commit). While other jobs hold IDs, None unless it has them all:
+        jobs sharing the region with less than their history thrash it, as
+        each chunk reads the whole history. With no job holding IDs, what
+        the region has; None when that cannot hold one row's working set."""
         from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
 
         pool, geo = self.host_pool, self.host_geometry
@@ -422,10 +452,59 @@ class PrefillLaneScheduler:
         groups = history_groups(
             end, geo.dcp_world_size, geo.dcp_interleave, geo.hot_group_tokens
         )
-        num_blocks = min(self.host_spare(request), -(-groups // k))
-        if num_blocks * k < min(groups, geo.hot_row_groups + geo.hot_tail_groups):
+        history = -(-groups // k)
+        num_blocks = min(self.host_spare(request), history)
+        working_set = min(groups, geo.hot_row_groups + geo.hot_tail_groups)
+        lent = pool.num_lane_lent()
+        if pool.shared_hot:
+            # All lane jobs together hold at most their share of the region.
+            # Each job's borrowed slots are its partition (another job's go
+            # back to the main path when that job settles).
+            # The share is of the region once the request's own blocks
+            # (allocated after admission) have left it.
+            share = self.config.host_hot_lane_share
+            own = self.host_need(request) if self.host_need is not None else 0
+            cap = int(share * max(0, pool.num_donated() + lent - own))
+            num_blocks = min(num_blocks, max(0, cap - lent))
+        if lent and num_blocks < history:
+            return None
+        if num_blocks * k < working_set:
             return None
         return num_blocks
+
+    def hot_region_too_small(self, own: int, floor: int) -> str | None:
+        """With host KV, at start-up: why the hot region cannot lend even an
+        idle lane one row's working set beside a max_model_len request's own
+        blocks (such long prompts would take the main path), else None.
+        Shorter prompts do not take the lane. ``own`` is the history and ring
+        IDs such a request allocates, ``floor`` the hot floor in IDs once it
+        has committed (as ``Scheduler._lane_hot_spare`` counts them)."""
+        pool, geo = self.host_pool, self.host_geometry
+        if pool is None:
+            return None
+        assert geo is not None
+        k = pool.slots_per_block
+        floor = max(floor, pool.floor_blocks())
+        lendable = pool.num_donated() - floor - own
+        what = (
+            f"{pool.num_donated()} DONATED history IDs less the hot floor "
+            f"{floor} and a max_model_len request's {own}"
+        )
+        if pool.shared_hot:
+            share = self.config.host_hot_lane_share
+            cap = int(share * max(0, pool.num_donated() - own))
+            if cap < lendable:
+                lendable = cap
+                what = f"host_hot_lane_share={share} of the region, {cap} IDs"
+        working_set = geo.hot_row_groups + geo.hot_tail_groups
+        if lendable * k >= working_set:
+            return None
+        return (
+            f"the host KV hot region can lend the lane {lendable * k} hot "
+            f"slots ({what}, {k} slots each), fewer than one row's working "
+            f"set of {working_set} (hot_row_groups {geo.hot_row_groups} + "
+            f"hot_tail_groups {geo.hot_tail_groups})"
+        )
 
     def withdraw(self) -> None:
         """The request ``admit`` accepted could not be allocated: return the
@@ -540,6 +619,12 @@ class PrefillLaneScheduler:
         )
 
         _log_replica_write_differences(hashes, metrics, job_id=state.job.job_id)
+
+    def settled(self, request: Request) -> bool:
+        """Whether every rank has reported the job of a request waiting for
+        the lane: it holds its KV and can go back to the main path."""
+        job_id = self.job_of_request.get(request.request_id)
+        return job_id is not None and self.jobs[job_id].settled
 
     def promote(
         self, request: Request, kv_cache_manager: KVCacheManager

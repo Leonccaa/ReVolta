@@ -411,20 +411,44 @@ class PrefillLaneRunner(GPUModelRunner):
             else None
         )
         self.encoder_budget = budget.encoder_compute_budget if budget else 0
-        # Encoder output rows of every input one prompt may have, which a job
-        # holds at most; and the main path's encoder cache size.
+        # Encoder output rows of every input one prompt may have; of two of
+        # its largest inputs and the inputs it may repeat (every place counts
+        # against the limit, so at most half of a modality's inputs recur);
+        # and the main path's encoder cache size.
+        rows = budget.mm_max_toks_per_item.items() if budget else ()
         self.prompt_encoder_rows = (
             min(
-                sum(
-                    budget.mm_limits[modality] * num_rows
-                    for modality, num_rows in budget.mm_max_toks_per_item.items()
-                ),
+                sum(budget.mm_limits[modality] * n for modality, n in rows),
                 budget.max_model_len,
             )
             if budget
             else 0
         )
+        self.held_extra_rows = (
+            2 * max((n for _, n in rows), default=0)
+            + sum(budget.mm_limits[modality] // 2 * n for modality, n in rows)
+            if budget
+            else 0
+        )
         self.main_encoder_cache_rows = budget.encoder_cache_size if budget else 0
+
+    def held_encoder_rows(self, chunk_tokens: int, jobs: int) -> int:
+        """The most encoder output rows ``jobs`` multimodal jobs hold while
+        they run chunks of up to ``chunk_tokens``. One job frees the outputs
+        each chunk passed, so it holds those it reaches (its tokens and the
+        drafter's lookahead), one input across each of its ends, and the
+        inputs the prompt repeats later; at most a prompt's outputs. With
+        more, a job also keeps what another encoded for the places it has yet
+        to reach, so each may hold a prompt's."""
+        if jobs > 1:
+            return jobs * self.prompt_encoder_rows
+        reach = chunk_tokens + self._mm_lookahead() + self.held_extra_rows
+        return min(self.prompt_encoder_rows, reach)
+
+    def _mm_lookahead(self) -> int:
+        """Tokens past a chunk whose inputs it encodes: the drafter's one-token
+        lookahead, when the drafter takes the encoder's outputs."""
+        return int(self.speculator is not None and self.speculator.supports_mm_inputs)
 
     @property
     def main_stream(self) -> torch.cuda.Stream:
@@ -747,9 +771,7 @@ class PrefillLaneRunner(GPUModelRunner):
         per-step encoder budget are encoded here; the last one is returned
         for the forward to encode."""
         req_id = new_req.req_id
-        lookahead = int(
-            self.speculator is not None and self.speculator.supports_mm_inputs
-        )
+        lookahead = self._mm_lookahead()
         encoder_cache = self.encoder_cache
         assert encoder_cache is not None
         cached = encoder_cache.encoder_outputs
@@ -812,9 +834,7 @@ class PrefillLaneRunner(GPUModelRunner):
                 # with the chunk that reaches it by _encoder_inputs' rule (its
                 # end plus the drafter's actual lookahead), so the one at the
                 # job's end is not read without that lookahead.
-                lookahead = int(
-                    self.speculator is not None and self.speculator.supports_mm_inputs
-                )
+                lookahead = self._mm_lookahead()
                 self._job_ec_pending[job.job_id] = {
                     m.mm_hash: (offsets[m.mm_hash] + 1 - lookahead, m)
                     for m in meta.mm_datas
@@ -1039,21 +1059,25 @@ class PrefillLane:
             if mm_config is not None and not mm_config.skip_mm_profiling:
                 # The lane's encoder runs beside the main path's: its peak
                 # comes on top. Each of the multimodal_max_jobs jobs with
-                # inputs to encode holds at most a prompt's outputs on the GPU
-                # (unless they stay host resident). When the lane encodes for
-                # the main path, which then keeps no encoder memory, the main
-                # runner's encoder cache and the outputs handed over to it
-                # (as many again, until the main path computes them) are
-                # counted here too.
+                # inputs to encode holds outputs on the GPU (held_encoder_rows;
+                # unless they stay host resident). When the
+                # lane encodes for the main path, which then keeps no encoder
+                # memory, the main runner's encoder cache and the outputs each
+                # job hands over to it (at most a prompt's, until the main
+                # path computes them) are counted here too.
                 self.encoder_peak_bytes = self.runtime.call(self.runner.encoder_peak)
                 self.activation_peak += self.encoder_peak_bytes
                 encoder_runner = self.runner.model_state.encoder_runner
                 if encoder_runner.host_staging is None:
                     jobs = main.vllm_config.prefill_lane_config.multimodal_max_jobs
                     assert jobs is not None
-                    rows = jobs * self.runner.prompt_encoder_rows
+                    runner = self.runner
+                    rows = runner.held_encoder_rows(self.full_chunk_limit, jobs)
                     if lane_encodes_for_main(main.vllm_config):
-                        rows = 2 * rows + self.runner.main_encoder_cache_rows
+                        rows += (
+                            jobs * runner.prompt_encoder_rows
+                            + runner.main_encoder_cache_rows
+                        )
                     dtype = main.model_config.dtype
                     assert isinstance(dtype, torch.dtype)
                     embeds = main.model_config.get_inputs_embeds_size()

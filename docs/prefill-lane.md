@@ -46,7 +46,7 @@ Every option has a default from the model profile; set them in the same JSON obj
 - `chunk_tokens` (8192 on both models): the largest chunk the lane runs while the main path is busy; `chunk_tokens_full` (default `--max-num-batched-tokens`) the largest while the main path is idle. Chunks follow the model's state blocks.
 - `cuda_graphs` (off): capture the full-GPU tier's chunks as CUDA graphs; see below.
 - `multimodal` (off, experimental): prompts with images or video take the lane whatever their length; see [Known limits](known-limits.md). Without an EC connector the lane also encodes the inputs the main path needs, so the main path does not reserve a second encoder peak beside the lane's.
-- `multimodal_max_jobs` (1): how many prompts with images or video left to encode the lane runs at once. Each adds the encoder outputs one prompt may have to the lane's memory, taken from the KV cache.
+- `multimodal_max_jobs` (1): how many prompts with images or video left to encode the lane runs at once. Each adds to the lane's memory, taken from the KV cache, the encoder outputs one prompt may have (at 1, those one full-tier chunk may hold); when the lane encodes for the main path, also one prompt's outputs to hand over.
 - `post_kv_reserve_mib` (64; 192 for Qwen4-35B on TP2): GPU memory set aside for what the lane allocates once the KV cache exists. The lane's activations, buffers and attention workspaces are counted before the KV cache; only block tables and attention metadata are left after it.
 
 ## Memory

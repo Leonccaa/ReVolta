@@ -501,6 +501,22 @@ class Scheduler(SchedulerInterface):
                 host_spare=self._lane_hot_spare,
             )
             self.lane.store_metrics = self.store_metrics
+            reason = self.lane.hot_region_too_small()
+            if reason is not None:
+                # Workers that started the lane keep it idle: no jobs come.
+                if not vllm_config.prefill_lane_config.enabled_by_default:
+                    raise ValueError(
+                        f"Prefill lane cannot run: {reason}. Give the KV "
+                        "cache more memory (gpu_memory_utilization), raise "
+                        "host_hot_lane_share in "
+                        "host_hot_mode=shared, or turn the lane off with "
+                        "--prefill-lane-config '{\"enabled\": false}'."
+                    )
+                logger.warning(
+                    "Prefill lane disabled: %s; long prompts take the main path.",
+                    reason,
+                )
+                self.lane = None
         # Sparse admission only retains replay/shared-prefix and periodic
         # boundaries. Materializing discarded states must not split the whole
         # model's prefill into one-state-block forwards. Mixed alignments still

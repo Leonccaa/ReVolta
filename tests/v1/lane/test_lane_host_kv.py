@@ -600,3 +600,69 @@ def test_shared_share_short_of_a_whole_history_waits():
     out = _step(s, LaneReport(finished={job.job_id}))
     out = out if out.lane_jobs else _step(s)
     assert [j.new_req.req_id for j in out.lane_jobs] == [second.request_id]
+
+
+def _start(mode, lendable, *, by_default, share=1.0):
+    """Start a scheduler with the lane on and a hot region that can lend an
+    idle lane ``lendable`` IDs above its floor (lend mode) or the share."""
+    from tests.v1.core.test_history_shared_region import _host_scheduler
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.structured_output import StructuredOutputManager
+
+    s = _host_scheduler(max_num_seqs=4)
+    kv = s.kv_cache_config
+    k = s.host_history_pool.slots_per_block
+    usable = s.host_history_pool.num_gpu_blocks - 1
+    kv.long_context_plan = replace(
+        kv.long_context_plan,
+        host_hot_mode=mode,
+        hot_pool_min_groups=(usable - lendable) * k,
+    )
+    config = PrefillLaneConfig(enabled=True, min_prompt_tokens=1000)
+    config.resolve({})
+    config.enabled_by_default = by_default
+    config.host_hot_lane_share = share
+    s.vllm_config.prefill_lane_config = config
+    return Scheduler(
+        vllm_config=s.vllm_config,
+        kv_cache_config=kv,
+        structured_output_manager=StructuredOutputManager(s.vllm_config),
+        block_size=16,
+        hash_block_size=16,
+    )
+
+
+def _working_set(s):
+    geo = s.kv_cache_manager.admission_ledger.plan.geometry
+    k = s.host_history_pool.slots_per_block
+    return -(-(geo.hot_row_groups + geo.hot_tail_groups) // k)
+
+
+@pytest.mark.parametrize("mode", ["lend", "shared"])
+def test_start_up_keeps_the_lane_when_the_region_lends_a_row(mode):
+    s = _start(mode, 2000, by_default=False)
+    assert s.host_history_pool.hot_mode == mode
+    assert s.lane is not None
+    assert s.lane.hot_region_too_small() is None
+
+
+def _too_small(mode):
+    """A region one ID short of one row's working set: in lend mode above
+    its floor, in shared mode within the lane's share."""
+    s = _start(mode, 2000, by_default=True)
+    need = _working_set(s)
+    if mode == "lend":
+        return {"lendable": need - 1}
+    return {"lendable": 2000, "share": (need - 1) / s.host_history_pool.num_donated()}
+
+
+@pytest.mark.parametrize("mode", ["lend", "shared"])
+def test_start_up_turns_a_default_lane_off_when_the_region_is_too_small(mode):
+    s = _start(mode, by_default=True, **_too_small(mode))
+    assert s.lane is None
+
+
+@pytest.mark.parametrize("mode", ["lend", "shared"])
+def test_start_up_fails_an_explicit_lane_when_the_region_is_too_small(mode):
+    with pytest.raises(ValueError, match="one row's working set"):
+        _start(mode, by_default=False, **_too_small(mode))

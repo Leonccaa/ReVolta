@@ -277,8 +277,10 @@ class PrefillLaneScheduler:
             if num_blocks is None:
                 # The hot region cannot lend what the job needs now. With jobs
                 # in flight (each holds IDs) it waits for them to return
-                # theirs; with none, waiting would not free any, so it takes
-                # the main path.
+                # theirs; with none, waiting is not sure to free any (cached
+                # IDs and the request's own blocks may keep the region short
+                # for good), so it takes the main path. Start-up checked that
+                # the region can lend an idle lane one row's working set.
                 if any(not state.settled for state in self.jobs.values()):
                     return LANE_WAIT
                 return self._main_path(request, "hot region")
@@ -333,6 +335,33 @@ class PrefillLaneScheduler:
         if num_blocks * k < working_set:
             return None
         return num_blocks
+
+    def hot_region_too_small(self) -> str | None:
+        """With host KV, at start-up: why the hot region cannot lend even an
+        idle lane one row's working set (every long prompt would take the
+        main path), else None. Shorter prompts do not take the lane."""
+        pool, geo = self.host_pool, self.host_geometry
+        if pool is None:
+            return None
+        assert geo is not None
+        k = pool.slots_per_block
+        lendable = pool.num_donated() - pool.floor_blocks()
+        what = f"{lendable} DONATED history IDs above the hot floor"
+        if pool.shared_hot:
+            share = self.config.host_hot_lane_share
+            cap = int(share * pool.num_donated())
+            if cap < lendable:
+                lendable = cap
+                what = f"host_hot_lane_share={share} of the region, {cap} IDs"
+        working_set = geo.hot_row_groups + geo.hot_tail_groups
+        if lendable * k >= working_set:
+            return None
+        return (
+            f"the host KV hot region can lend the lane {lendable * k} hot "
+            f"slots ({what}, {k} slots each), fewer than one row's working "
+            f"set of {working_set} (hot_row_groups {geo.hot_row_groups} + "
+            f"hot_tail_groups {geo.hot_tail_groups})"
+        )
 
     def withdraw(self) -> None:
         """The request ``admit`` accepted could not be allocated: return the

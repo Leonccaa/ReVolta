@@ -660,7 +660,8 @@ def test_shared_share_short_of_a_whole_history_waits():
     room = _working_set_ids(s)
     assert room < _history_ids(s, first)
     s.lane.config.host_hot_lane_share = (held + room) / (pool.num_donated() + held)
-    (second,) = make_requests(1, PROMPT, 4, tag="second")
+    # A prompt of its own: the first's pages are hit once its job is back.
+    second = make_requests(2, PROMPT, 4, tag="second")[1]
     s.add_request(second)
     out = _step(s)
     assert not out.lane_jobs

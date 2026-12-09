@@ -349,8 +349,9 @@ def test_host_kv_second_job_waits_for_hot_ids():
 
 def test_host_kv_second_job_counts_its_own_hot_reserve_once():
     """The first job's allocation committed the request's hot reserve. With
-    the region left exactly one row's working set above the floor, the second
-    job still goes ahead: its own reserve is not added a second time."""
+    the region left exactly the second job's history above the floor, the
+    second job still goes ahead: its own reserve is not added a second time.
+    (Another job holds IDs, so the second must borrow its whole history.)"""
     from tests.v1.core.test_long_context_admission import make_requests
     from tests.v1.lane.test_lane_host_kv import PROMPT, _lane_scheduler
     from tests.v1.lane.test_lane_host_kv import _step as host_step
@@ -374,22 +375,22 @@ def test_host_kv_second_job_counts_its_own_hot_reserve_once():
         geo.dcp_interleave,
         geo.hot_group_tokens,
     )
-    row = -(-min(groups, geo.hot_row_groups + geo.hot_tail_groups) // k)
+    history = -(-groups // k)
     # The pool's floor already covers the committed reserve. Another job
-    # holds every ID above it but one row's set and the request's blocks.
+    # holds every ID above it but the history and the request's blocks.
     coordinator = s.kv_cache_manager.coordinator
     need = sum(
         s._request_remaining_blocks_per_group(request)[g]
         for g in range(len(s.kv_cache_config.kv_cache_groups))
         if coordinator.group_block_pool(g) is pool
     )
-    pool.lend_lane(-1, pool.raw_free_blocks() - pool.floor_blocks() - need - row)
-    assert s._lane_hot_spare(request) == row
+    pool.lend_lane(-1, pool.raw_free_blocks() - pool.floor_blocks() - need - history)
+    assert s._lane_hot_spare(request) == history
 
     (second,) = host_step(s).lane_jobs
     assert second.new_req.req_id == request.request_id
     assert second.new_req.num_computed_tokens == boundary
-    assert len(second.host_hot_ids) == row
+    assert len(second.host_hot_ids) == history
     assert not lane.stats.main_path
 
 

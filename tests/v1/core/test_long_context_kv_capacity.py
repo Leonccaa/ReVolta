@@ -29,6 +29,7 @@ from vllm.v1.core.long_context_kv import (
     HOST,
     STATE,
     GiB,
+    _union_gather_bill,
     plan_long_context_capacity,
     union_gather_bytes,
     validate_long_context_plan,
@@ -662,7 +663,7 @@ def test_union_bills_the_main_grouped_plan_once():
     settings = LongContextKVConfig(enabled=True, host_pool_gib=96.13, hot_pool_gib=1)
     plan = plan_long_context_capacity(settings, geo, GPU_BUDGET, 8)
     full = union_gather_bytes(geo, 8)
-    plan_bytes = (geo.hot_max_write_rows // 8) * 4160 * 8
+    plan_bytes = _union_gather_bill(geo, 8, None)["grouped_plan_workspace"]
     assert plan_bytes > 0
     assert plan.staging_bytes == full - plan_bytes
     assert union_gather_bytes(geo, 8, grouped_plan=False) == full - plan_bytes

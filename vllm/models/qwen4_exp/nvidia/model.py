@@ -1039,17 +1039,6 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
             == "hc_block_input"
         )
 
-    def main_step_buffers(self) -> list[torch.Tensor]:
-        """The per-token scratch sized for the main path's step."""
-        names = (
-            "topk_indices_buffer",
-            "dcp_local_indices_buffer",
-            "dcp_partial_output_buffer",
-            "dcp_partial_lse_buffer",
-            "_mtp_hidden_buffer",
-        )
-        return [t for name in names if (t := getattr(self, name, None)) is not None]
-
     def _set_aux_hidden_state_layers(self, layers: tuple[int, ...]) -> None:
         """Select layer boundaries whose HC-mean state is returned as aux.
 

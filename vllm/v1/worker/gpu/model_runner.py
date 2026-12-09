@@ -645,37 +645,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         get_offloader().post_init()
-        self._log_main_step_buffers()
+        self._log_main_step()
 
-    def _log_main_step_buffers(self) -> None:
-        """Log the main path's step and the buffers sized for it."""
-        from vllm.v1.worker.gpu.spec_decode.eagle.speculator import EagleSpeculator
-
-        tensors: list[torch.Tensor] = []
-        spec = self.speculator
-        for root in (self.model, getattr(spec, "model", None)):
-            if root is None:
-                continue
-            for module in root.modules():
-                buffers = getattr(module, "main_step_buffers", None)
-                if buffers is not None:
-                    tensors += buffers()
-        if isinstance(spec, EagleSpeculator):
-            tensors.append(spec.hidden_states)
-            if spec.supports_mm_inputs:
-                tensors.append(spec.inputs_embeds)
-        encoder = getattr(self.model_state, "encoder_runner", None)
-        if encoder is not None:
-            tensors.append(encoder.inputs_embeds)
-            if encoder.host_staging is not None:
-                tensors.append(encoder.host_staging)
-        unique = {t.data_ptr(): t for t in tensors}
+    def _log_main_step(self) -> None:
         logger.info(
-            "Main path step: up to %d tokens (max_num_batched_tokens %d); "
-            "%.2f GiB of per-token buffers sized for it.",
+            "Main path step: up to %d tokens (max_num_batched_tokens %d); its "
+            "per-token buffers are sized for it.",
             self.main_step_tokens,
             self.max_num_tokens,
-            sum(t.numel() * t.element_size() for t in unique.values()) / (1 << 30),
         )
 
     def _make_structured_outputs_worker(self) -> StructuredOutputsWorker | None:

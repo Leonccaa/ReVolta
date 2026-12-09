@@ -532,11 +532,12 @@ class PrefillLaneRunner(GPUModelRunner):
             # the lane's copy of its store: the speculator reads them there
             # instead of copying them into a buffer of its own.
             target_hidden = getattr(self.model, "get_mtp_target_hidden_states", None)
-            hidden = None if target_hidden is None else target_hidden()
-            if isinstance(spec, EagleSpeculator) and hidden is not None:
-                own = spec.hidden_states
-                assert hidden.shape == own.shape and hidden.dtype == own.dtype
-                spec.hidden_states = hidden
+            if isinstance(spec, EagleSpeculator) and target_hidden is not None:
+                hidden = target_hidden()
+                if hidden is not None:
+                    own = spec.hidden_states
+                    assert hidden.shape == own.shape and hidden.dtype == own.dtype
+                    spec.hidden_states = hidden
         self.model_state = init_model_state(
             self.vllm_config, self.model, self.encoder_cache, self.device
         )

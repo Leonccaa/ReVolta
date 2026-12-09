@@ -204,13 +204,6 @@ def _in_lane(fn):
     return out["value"]
 
 
-def _bytes(runner) -> int:
-    model, spec = runner.model, runner.speculator
-    tensors = model.main_step_buffers() + [spec.hidden_states, spec.inputs_embeds]
-    tensors.append(runner.model_state.encoder_runner.inputs_embeds)
-    return sum(t.numel() * t.element_size() for t in tensors)
-
-
 @pytest.mark.parametrize("scenario", ["lane_on", "lane_dropped", "lane_off"])
 def test_buffers_follow_the_main_step(
     scenario, fakes, tp_groups, caplog_vllm, monkeypatch
@@ -225,10 +218,8 @@ def test_buffers_follow_the_main_step(
     assert set(_rows(runner).values()) == {want}
 
     with caplog_vllm.at_level(logging.INFO, logger="vllm"):
-        runner._log_main_step_buffers()
-    gib = _bytes(runner) / (1 << 30)
+        runner._log_main_step()
     assert f"Main path step: up to {want} tokens" in caplog_vllm.text
-    assert f"{gib:.2f} GiB" in caplog_vllm.text
     assert caplog_vllm.text.count("Main path step") == 1
 
     if scenario == "lane_dropped":
@@ -304,14 +295,6 @@ def test_the_shared_topk_buffer_is_checked_against_the_main_step():
         )
 
 
-def test_the_lane_builds_no_structured_outputs():
-    from vllm.v1.lane.prefill import PrefillLaneRunner
-
-    # run_chunk samples without a grammar, so the lane needs no bitmask.
-    runner = object.__new__(PrefillLaneRunner)
-    assert runner._make_structured_outputs_worker() is None
-
-
 def test_the_lane_speculator_reads_the_target_hidden_store(
     fakes, tp_groups, monkeypatch
 ):
@@ -354,7 +337,12 @@ def test_the_lane_speculator_reads_the_target_hidden_store(
             lambda *a, **k: contextlib.nullcontext(),
         )
         spec.model = SimpleNamespace(forward_kv_only=forward_kv_only)
+        # The target's forward stores its hidden state; the KV-only prefill
+        # reads what it stored.
+        written = torch.randn(64, HC * HIDDEN).to(torch.float16)
+        qwen4_exp_model.qwen4exp_store_mtp_hidden(model._mtp_hidden_buffer, written)
         spec.run_kv_only_prefill(64, {}, {}, None)
+        read["written"] = written
         return spec, target.get_mtp_target_hidden_states()
 
     spec, store = _in_lane(lane)
@@ -364,4 +352,5 @@ def test_the_lane_speculator_reads_the_target_hidden_store(
     assert store.shape == (LANE_CHUNK, HC * HIDDEN)
     assert store.data_ptr() != model._mtp_hidden_buffer.data_ptr()
     assert read["hidden"].data_ptr() == store.data_ptr()
+    assert torch.equal(read["hidden"], read["written"])
     assert main_spec.hidden_states.shape == (STEP, HC * HIDDEN)

@@ -105,23 +105,18 @@ class ECExampleConnector(ECConnectorBase):
                 "In connector.start_load_caches, but the connector metadata is None"
             )
             return
-        self._load(encoder_cache, metadata)
+        self.load_for_lane(encoder_cache, metadata)
 
     def load_for_lane(
         self,
         encoder_cache: dict[str, "torch.Tensor"],
         metadata: ECExampleConnectorMetadata,
     ) -> None:
-        """The prefill lane's loads (build_lane_meta), from its own thread,
-        into its own encoder cache, beside the metadata the main runner has
-        bound. The files stay in the directory: nothing to release."""
-        self._load(encoder_cache, metadata)
-
-    def _load(
-        self,
-        encoder_cache: dict[str, "torch.Tensor"],
-        metadata: ECExampleConnectorMetadata,
-    ) -> None:
+        """Load the outputs in ``metadata`` into ``encoder_cache``: the main
+        runner's step (start_load_caches), and the prefill lane's loads
+        (build_lane_meta), from its own thread, into its own encoder cache,
+        beside the metadata the main runner has bound. The files stay in the
+        directory: nothing to release."""
         from vllm.platforms import current_platform
 
         # A bare "cuda" makes safetensors load onto cuda:0. Pin the load to the
@@ -277,7 +272,8 @@ class ECExampleConnector(ECConnectorBase):
         self, request: "Request", start: int, end: int
     ) -> ECExampleConnectorMetadata | None:
         """Loads for a prefill lane job: the outputs in the shared directory
-        that the job reaches, each once."""
+        that the job reaches, each once. The one at its end is listed too;
+        the lane reads it only when its drafter reads that token's input."""
         if not self.is_consumer:
             return None
         meta = ECExampleConnectorMetadata()

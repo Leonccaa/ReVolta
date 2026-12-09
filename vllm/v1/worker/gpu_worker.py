@@ -1516,10 +1516,7 @@ class Worker(WorkerBase):
         torch.accelerator.empty_cache()
         before = torch.accelerator.get_memory_info(self.device)[0]
         peak = lane.activation_peak
-        if (
-            not self.cache_config.kv_cache_memory_bytes
-            and cast(Any, self.model_runner).profile_encoder_in_lane
-        ):
+        if cast(Any, self.model_runner).profile_encoder_in_lane:
             # Keep the encoder peak out of the new KV budget for the main path.
             peak -= lane.encoder_peak_bytes
         lane.shutdown()

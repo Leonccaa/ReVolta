@@ -523,12 +523,17 @@ class PrefillLaneScheduler:
         manager = self.encoder_cache_manager
         if manager is None:
             return ()
-        seen = set(manager.cached)
+        seen: set[str] = set()
         handover = []
         for i, feature in enumerate(request.mm_features):
             pos = feature.mm_position
-            if pos.offset + pos.length > end and feature.identifier not in seen:
-                seen.add(feature.identifier)
+            identifier = feature.identifier
+            if (
+                pos.offset + pos.length > end
+                and identifier not in manager.cached
+                and identifier not in seen
+            ):
+                seen.add(identifier)
                 handover.append(i)
         return tuple(handover)
 

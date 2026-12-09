@@ -434,6 +434,7 @@ def test_lane_releases_replica_debug_on_disable_and_shutdown(monkeypatch):
         lane.main_headroom = 0
         lane.activation_peak = 0
         lane.prebuilt_bytes = 0
+        lane.graphs_mib = 0
         lane._post_kv_placeholder = None
         refs = []
 
@@ -449,6 +450,9 @@ def test_lane_releases_replica_debug_on_disable_and_shutdown(monkeypatch):
             _hc_sp_enabled=False,
             init_kv_cache_from_main=bind_view,
             warmup=lambda tokens, profile: 0,
+            graph_sizes=frozenset(),
+            graph_compilation=None,
+            full_tier_mode=None,
         )
         try:
             assert lane.finish_setup() is bool(budget)

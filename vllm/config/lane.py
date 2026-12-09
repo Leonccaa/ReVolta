@@ -10,7 +10,10 @@ from vllm.v1.lane.jobs import MIN_LANE_CHUNK_TOKENS
 
 # Used where neither the user nor the model profile sets a value.
 _BUILTIN_DEFAULTS = {
+    "enabled": False,
     "min_prompt_tokens": 4096,
+    # With the lane on, the main path's largest step.
+    "main_step_tokens": 4096,
     "sm_tiers": [48],
     "chunk_tokens": 2048,
     # None: max_num_batched_tokens.
@@ -27,7 +30,12 @@ _BUILTIN_DEFAULTS = {
     # NVLink, Qwen4 FP8 TP4), and the NCCL mode's main path did not slow
     # down with it.
     "gil_switch_interval_s": 1e-4,
-    "max_jobs": 1,
+    # None: max_num_seqs (no limit of the lane's own).
+    "max_jobs": None,
+    "multimodal": False,
+    "multimodal_max_jobs": 1,
+    "cuda_graphs": False,
+    "peer_copy_staging_mib": 64,
 }
 
 
@@ -43,12 +51,55 @@ class PrefillLaneConfig:
     full-GPU steps.
     """
 
-    enabled: bool = False
-    """Hand long prompts to the prefill lane."""
+    enabled: bool | None = None
+    """Hand long prompts to the prefill lane. None takes the model profile's
+    value (on for Qwen4-35B-A3B and Qwen3.8 Flash-Next), else off. On by the
+    profile's value, the lane turns itself off at start-up where it cannot
+    run (see the start-up log line ``Prefill lane disabled:``) or where the
+    KV cache would not hold one ``max_model_len`` request with it, and the
+    server runs without it. ``{"enabled": true}`` makes start-up fail there
+    instead. ``{"enabled": false}`` turns it off. A lane job that fails while
+    serving stops the engine either way."""
+
+    enabled_by_default: bool = False
+    """Set by ``resolve``: ``enabled`` was unset and took the model profile's
+    (or the built-in) value. Not an option."""
+
+    multimodal: bool | None = None
+    """For debugging, not kept long term: ``{"multimodal": false}`` keeps
+    prompts with images or video on the main path while the lane still takes
+    long text. None takes the model profile's value (on for Qwen4-35B-A3B and
+    Qwen3.8 Flash-Next, except on an EC producer), else off. The behaviour is
+    in docs/prefill-lane.md, "Images and video"."""
+
+    multimodal_max_jobs: int | None = Field(default=None, ge=1)
+    """With ``multimodal``: lane jobs with images or video to encode in flight
+    at the same time (within ``max_jobs``); more wait for the lane. The lane's
+    memory profile holds the encoder outputs of each, so a larger value
+    leaves less memory for the KV cache. None takes the model profile's
+    value, else 1."""
 
     min_prompt_tokens: int | None = Field(default=None, ge=MIN_LANE_CHUNK_TOKENS)
     """Smallest number of prompt tokens left to compute, after the prefix
     cache hit, for which a request takes the lane. None takes the model
+    profile's value, else 4096."""
+
+    main_step_tokens: int | None = Field(default=None, ge=1)
+    """With the lane on, the largest step of the main path, in tokens: the
+    scheduler issues at most this many per step (``max_num_scheduled_tokens``,
+    less the draft slots a speculative method may add), and the main path's
+    memory profile runs a forward of this size, so the KV cache sets aside
+    the main path's activations for it rather than for
+    ``max_num_batched_tokens``. Long prompts take the lane, whose chunks have
+    their own limits (``chunk_tokens``, ``chunk_tokens_full``); the main path
+    keeps decodes, prompts under ``min_prompt_tokens`` and the requests that
+    stay off the lane (multimodal, prompt logprobs, a full lane), which it
+    prefills in steps of this size. At or above ``max_num_batched_tokens``
+    a profile default has no effect, and a value the user sets fails at
+    start-up; with ``max_num_scheduled_tokens`` given it has no effect. It
+    applies whenever the lane is enabled in the configuration; when the lane
+    turns itself off at start-up the main path keeps the cap, as its memory
+    was profiled for it. None takes the model
     profile's value, else 4096."""
 
     sm_tiers: list[int] | None = None
@@ -96,13 +147,29 @@ class PrefillLaneConfig:
     CPU time between consecutive ones) and add the totals to each lane job's
     log line. Two clock reads per collective."""
 
+    cuda_graphs: bool | None = None
+    """Capture the full-GPU tier's chunks as CUDA graphs, one per stretch between
+    two collectives (the collectives stay eager, so the lane still waits for its
+    peers on the CPU): the CPU then launches one graph per stretch instead of every
+    kernel. Costs graph memory (estimated at about 1 GiB per GPU on TP4) and takes
+    effect only with the peer-copy communicator, TP4, the lane's sequence-parallel
+    view and a model with state blocks; elsewhere the lane runs eager and logs why.
+    None takes the model profile's value, else off; no profile turns it on. On four
+    NVLink V100s with a 3.6 GHz CPU (Qwen4-35B FP8 TP4) the graphs gave back about a
+    third of the time an idle 64K prompt loses to the lane's kernel launches (7.5 to
+    7.2 s, 6.3 s without the lane) for 9% of the KV cache; the launch time grows on
+    slower CPUs."""
+
     max_jobs: int | None = Field(default=None, ge=1)
     """Lane jobs in flight at the same time; the lane takes turns between
     them one forward at a time, so a short prompt does not wait for a long one
     to finish. With more than one, long prompts queue for the lane instead of
-    falling back to the main path while it is busy. Capped at max_num_seqs
-    (the lane runner's request slots). None takes the model profile's value,
-    else 1."""
+    falling back to the main path while it is busy, as they would queue on
+    the main path without the lane. Each job holds one of the scheduler's
+    request slots, so max_num_seqs bounds them anyway; None (the default)
+    leaves that as the only bound. More jobs take turns, so each long prompt's
+    first token comes later; with Active Host KV each running job also
+    borrows hot slots from the main path's hot pool."""
 
     hang_timeout_s: float | None = Field(default=None, ge=0)
     """Debug check, on by default in release candidates: a lane chunk still
@@ -123,10 +190,11 @@ class PrefillLaneConfig:
     main path's (seen on NVLink and PCIe V100s), so it is for comparison
     only. A lane collective that waits more than half of ``hang_timeout_s``
     for its peers within one round (at most 60 s; 60 s with the hang check
-    off) fails the lane job on every rank, and the request returns to the
-    main path. Only ``peer_copy``'s abort makes every rank fail a lane job
-    together after a failure on one rank: NCCL ignores it, so in the ``nccl``
-    mode the other ranks may wait in a collective that rank never joins.
+    off) fails the lane job on every rank, which stops the engine. Only
+    ``peer_copy``'s abort makes every rank fail a lane job together after a
+    failure on one rank: NCCL ignores it, so in the ``nccl`` mode the other
+    ranks may wait in a collective that rank never joins until the engine
+    shuts them down.
     ``peer_copy`` needs peer access between the TP GPUs. With the PLE CPU
     offload worker (``VLLM_PLE_CPU_OFFLOAD=1``, the table in the worker's
     memory or on disk, or the PLE disk cascade) the lane is experimental: it
@@ -162,8 +230,10 @@ class PrefillLaneConfig:
     nothing. Only chunks on the full SM tier (the main path idle) do it: with
     the main path busy it gained nothing and the main path's first tokens came
     later. Exchanges in pairs (``peer_copy_pairwise_min_kib``) read one peer
-    per round and are not affected. None: when the lane starts, 2048 where
-    every pair of TP GPUs has NVLink, else off. 0 turns it off."""
+    per round and are not affected. None: when the lane starts, 2048 if the
+    main path's custom all-reduce runs in its NVLink mode (the mode in effect,
+    also when VLLM_SM70_INTERCONNECT forces it); with custom all-reduce off,
+    2048 where every pair of TP GPUs has NVLink; else off. 0 turns it off."""
 
     gil_switch_interval_s: float | None = Field(default=None, gt=0)
     """Python thread switch interval (``sys.setswitchinterval``) the worker
@@ -174,12 +244,18 @@ class PrefillLaneConfig:
     wait milliseconds. None takes the model profile's value if it sets one,
     else 1e-4 s."""
 
-    peer_copy_staging_mib: int = Field(default=64, ge=1)
+    peer_copy_staging_mib: int | None = Field(default=None, ge=1)
     """With ``comm_backend="peer_copy"``: the size of one staging slot. Each
     GPU holds two slots for each lane communicator (TP, and DCP when DCP > 1),
-    allocated when the lane starts and kept until the worker exits, also when
-    the lane is given up during startup. A larger payload is sent in several
-    rounds."""
+    allocated when the lane starts and kept until the worker exits. When the
+    lane is turned off before the KV cache is allocated (the KV cache would
+    not hold a max_model_len request with it, or a fixed KV cache size leaves
+    it too little), they are freed with the lane; when it turns itself off
+    after the KV cache exists, they are kept. A larger payload is sent in
+    several rounds: an all-reduce, a reduce-scatter or an all-to-all puts a
+    rank's whole input in one slot, an all-gather the rank's own part (half
+    the group's parts when exchanging in pairs). None takes the model
+    profile's value (32 for Qwen4-35B-A3B), else 64."""
 
     post_kv_reserve_mib: int | None = Field(default=None, ge=0)
     """GPU memory set aside before the KV cache is sized, for what the lane
@@ -194,12 +270,53 @@ class PrefillLaneConfig:
     runs once before memory profiling, and the attention's workspaces are
     created then, so this only covers what needs the KV cache. With a fixed
     kv_cache_memory_bytes the estimate stays the floor, even when this is set
-    lower. If the lane needs more at startup, it is disabled on every rank
-    and the log gives the measured amount to set here."""
+    lower. With the lane's CUDA graphs, their pool and the driver's graph
+    instances are estimated and set aside on top of this value. If the lane
+    needs more at startup, it is disabled on every rank and the log gives
+    the measured amount to set here."""
 
-    def resolve(self, profile_defaults: dict[str, Any]) -> None:
+    def given_limits(self) -> dict[str, int]:
+        """The step and chunk limits set by the user (call before resolve)."""
+        names = ("main_step_tokens", "chunk_tokens", "chunk_tokens_full")
+        return {n: getattr(self, n) for n in names if getattr(self, n) is not None}
+
+    def check_given_limits(
+        self, given: dict[str, int], max_num_batched_tokens: int
+    ) -> None:
+        """The main path's step, the lane's chunks and the lane threshold are
+        set independently. The one hard limit: a step or chunk set by the
+        user cannot exceed max_num_batched_tokens, which sizes both runners'
+        buffers; that fails here rather than being lowered. A model
+        profile's default above it is lowered to it (the start-up log gives
+        the values in use)."""
+        for name, value in given.items():
+            if value > max_num_batched_tokens:
+                raise ValueError(
+                    f"prefill_lane_config.{name}={value} is larger than "
+                    f"max_num_batched_tokens={max_num_batched_tokens}, which "
+                    "sizes the main path's and the lane's buffers: raise "
+                    "max_num_batched_tokens or lower the value"
+                )
+
+    def threshold_for_main_step(self, max_num_seqs: int, draft_tokens: int) -> int:
+        """The lane threshold for the main step: the prompt the main path
+        reads in two steps beside a full batch of decodes (each with its
+        draft tokens)."""
+        assert self.main_step_tokens is not None  # resolved
+        decode = max_num_seqs * (1 + draft_tokens)
+        return max(MIN_LANE_CHUNK_TOKENS, 2 * (self.main_step_tokens - decode))
+
+    def resolve(
+        self, profile_defaults: dict[str, Any], ec_producer: bool = False
+    ) -> None:
         """Fill the unset fields from the model profile, then the built-in
-        defaults. Explicit values are kept."""
+        defaults. Explicit values are kept. On an EC producer the profile does
+        not turn ``multimodal`` on: the lane does not yet save what it encodes
+        to the connector, nor encode for an ``ec_both`` main path."""
+        if ec_producer:
+            profile_defaults = {**profile_defaults, "multimodal": False}
+        if self.enabled is None:
+            self.enabled_by_default = True
         for name, default in _BUILTIN_DEFAULTS.items():
             if getattr(self, name) is None:
                 setattr(self, name, profile_defaults.get(name, default))

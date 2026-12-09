@@ -3,12 +3,13 @@
 """Inference-only Qwen4Exp model."""
 
 import copy
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from itertools import islice
 from typing import Any
 
 import torch
 from torch import nn
+from transformers.models.qwen3_vl import Qwen3VLProcessor, Qwen3VLVideoProcessor
 
 from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
@@ -16,7 +17,12 @@ from vllm.compilation.sm70_decode_graph import (
     is_sm70_decode_graph_compiling,
     use_sm70_decode_graph_semantics,
 )
-from vllm.config import CUDAGraphMode, VllmConfig, set_current_vllm_config
+from vllm.config import (
+    CompilationConfig,
+    CUDAGraphMode,
+    VllmConfig,
+    set_current_vllm_config,
+)
 from vllm.config.speculative_kv import dflash_draft_cache_dtype
 from vllm.distributed import get_pp_group, get_tp_group
 from vllm.distributed.device_communicators.cuda_communicator import CudaCommunicator
@@ -1563,15 +1569,37 @@ class Qwen4ExpForCausalLM(
             backbone = _Qwen4ExpHcSpModel(target_model=self.model, vllm_config=config)
         object.__setattr__(self, "_hc_sp_model", backbone)
 
-    def prepare_hc_sp_lane_model(self) -> None:
+    def prepare_hc_sp_lane_model(
+        self, graph_sizes: Sequence[int] = ()
+    ) -> CompilationConfig:
         """Build the prefill lane's sequence-parallel view after
-        prepare_hc_sp_model; the lane's warm-up compiles it."""
+        prepare_hc_sp_model; the lane's warm-up compiles it. Returns the
+        view's compile configuration, which its graph wrappers hold.
+
+        ``graph_sizes``: the forward sizes the lane captures as piecewise
+        CUDA graphs. The view is then split at attention and at the lane
+        group's out-variant collectives (the functional ones are not
+        splitting points: a collective missing its out variant gets captured,
+        which the lane's peer-copy collectives refuse)."""
         config = self._hc_sp_compile_config()
+        if graph_sizes:
+            compilation = config.compilation_config
+            compilation.cudagraph_mode = CUDAGraphMode.PIECEWISE
+            # A new list: the copy shares the main configuration's.
+            compilation.splitting_ops = [
+                *CompilationConfig._attention_ops,
+                "vllm::all_reduce_out",
+                "vllm::reduce_scatter_out",
+                "vllm::all_gather_out",
+            ]
+            compilation.cudagraph_capture_sizes = sorted(graph_sizes)
+            compilation.max_cudagraph_capture_size = max(graph_sizes)
         with set_current_vllm_config(config):
             backbone = _Qwen4ExpHcSpLaneModel(
                 target_model=self.model, vllm_config=config
             )
         object.__setattr__(self, "_hc_sp_lane_model", backbone)
+        return config.compilation_config
 
     def release_hc_sp_lane_model(self) -> None:
         """Drop the lane's view once the lane has stopped: its compile hook
@@ -1939,25 +1967,64 @@ class Qwen4ExpForCausalLM(
 # Out-of-the-box image budget: 1024 x 1024 in area, against the checkpoint's
 # 16,777,216 pixels. An explicit max_pixels or size.longest_edge replaces it.
 DEFAULT_IMAGE_MAX_PIXELS = 1024 * 1024
+# Out-of-the-box video budget, all frames together: the profiles' 8 frames of
+# about 0.5 MP each (about 2,048 tokens), against the checkpoint's 25,165,824
+# pixels (12,288 tokens). It sizes the startup encoder profile, so it does not
+# apply when the operator turns video resizing off.
+DEFAULT_VIDEO_MAX_PIXELS = 4 * 1024 * 1024
+
+
+class _PadFirstVideoProcessor(Qwen3VLVideoProcessor):
+    """Pad an odd frame count before resizing, not after.
+
+    The processor sizes the frames for the count it gets and then repeats the
+    last frame up to a multiple of the temporal patch, so an odd count could
+    take more than the startup estimate (5 frames of 1024 x 1024 took 3,072
+    tokens against 2,048). Resize runs after any frame sampling.
+    """
+
+    def resize(self, videos, *args, temporal_factor, **kwargs):
+        if pad := -videos.shape[1] % temporal_factor:
+            repeats = videos[:, -1:].expand(-1, pad, -1, -1, -1)
+            videos = torch.cat((videos, repeats), dim=1)
+        return super().resize(videos, *args, temporal_factor=temporal_factor, **kwargs)
 
 
 class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
     def get_hf_config(self) -> Qwen4ExpConfig:
         return self.ctx.get_hf_config(Qwen4ExpConfig)
 
+    def get_hf_processor(self, **kwargs: object) -> Qwen3VLProcessor:
+        processor = super().get_hf_processor(**kwargs)
+        processor.video_processor.__class__ = _PadFirstVideoProcessor
+        return processor
+
     def _merge_and_resolve_mm_processor_kwargs(
         self,
         mm_kwargs: Mapping[str, object],
     ) -> dict[str, Any]:
         merged = super()._merge_and_resolve_mm_processor_kwargs(mm_kwargs)
+        operator = super()._merge_and_resolve_mm_processor_kwargs({})
+        processor = self.get_hf_processor()
         apply_default_max_pixels(
             merged,
-            super()._merge_and_resolve_mm_processor_kwargs({}),
+            operator,
             "images_kwargs",
-            self.get_hf_processor().image_processor.size,
+            processor.image_processor.size,
             DEFAULT_IMAGE_MAX_PIXELS,
             "Qwen4Exp image",
         )
+        if (operator.get("videos_kwargs") or {}).get(
+            "do_resize", processor.video_processor.do_resize
+        ):
+            apply_default_max_pixels(
+                merged,
+                operator,
+                "videos_kwargs",
+                processor.video_processor.size,
+                DEFAULT_VIDEO_MAX_PIXELS,
+                "Qwen4Exp video",
+            )
         return merged
 
     def get_image_size_with_most_features(
@@ -2176,8 +2243,10 @@ class Qwen4ExpForConditionalGeneration(
     def prepare_hc_sp_model(self) -> None:
         self.language_model.prepare_hc_sp_model()
 
-    def prepare_hc_sp_lane_model(self) -> None:
-        self.language_model.prepare_hc_sp_lane_model()
+    def prepare_hc_sp_lane_model(
+        self, graph_sizes: Sequence[int] = ()
+    ) -> CompilationConfig:
+        return self.language_model.prepare_hc_sp_lane_model(graph_sizes)
 
     def release_hc_sp_lane_model(self) -> None:
         self.language_model.release_hc_sp_lane_model()

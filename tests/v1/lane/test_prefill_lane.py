@@ -6,6 +6,7 @@ import contextlib
 import threading
 import time
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -90,6 +91,14 @@ def test_short_head_and_tail_merge_into_neighbours():
     _contiguous(chunks, 0, 8292)
     assert chunks[0] == (0, 4096)
     assert all(MIN <= hi - lo <= 4096 for lo, hi in chunks)
+
+
+@pytest.mark.parametrize("start, end", [(0, 0), (0, 100), (768, 768), (800, 768)])
+def test_plan_chunks_declines_a_range_too_short_for_a_chunk(start, end):
+    """A short prompt with images can end where it starts (its lane end falls
+    back to the last state checkpoint), or not reach one chunk."""
+    assert plan_chunks(start, end, limit=4096, state_block_size=256) is None
+    assert plan_chunks(start, end, limit=4096) is None
 
 
 def test_state_block_larger_than_limit():
@@ -337,10 +346,11 @@ class _FakeStream:
         pass
 
 
-def _tier_lane(monkeypatch, loads, end=20000):
+def _tier_lane(monkeypatch, loads, end=20000, fail_at=None):
     """A lane with a full-GPU tier and one 48-SM tier whose fake runner
     records each forward. ``loads[k]`` is the main-path load seen before
-    forward k."""
+    forward k. With ``fail_at``, that forward raises; returns the ERROR
+    lines logged."""
     tiers = [
         SimpleNamespace(sms=80, stream=_FakeStream()),
         SimpleNamespace(sms=48, stream=_FakeStream()),
@@ -355,11 +365,15 @@ def _tier_lane(monkeypatch, loads, end=20000):
     lane.chunk_limit, lane.full_chunk_limit = 2048, 8192
     lane.main_load = loads[0]
     current: list[int] = []
-    forwards = []
+    forwards: list[tuple[int, int, int]] = []
+    frees: list[Any] = []
+    lane.frees = frees
 
     concurrent_at_forward: list[bool] = []
 
     def run_chunk(new_req, lo, hi):
+        if len(forwards) == fail_at:
+            raise RuntimeError("boom")
         forwards.append((lo, hi, current[-1]))
         concurrent_at_forward.append(concurrent[-1])
         lane.main_load = loads[min(len(forwards), len(loads) - 1)]
@@ -367,10 +381,14 @@ def _tier_lane(monkeypatch, loads, end=20000):
     lane.runner = SimpleNamespace(
         host_history=None,
         state_block_size=None,
+        graph_sizes=frozenset(),
         run_chunk=run_chunk,
         enter_job=lambda job_id, hot_ids: None,
         end_job=lambda job_id: None,
-        _remove_request=lambda req_id: None,
+        _remove_request=lambda req_id: True,
+        hold_encoder_outputs=lambda job: frees.append("hold"),
+        load_encoder_outputs=lambda job_id, hi: frees.append(("load", hi)),
+        free_encoder_outputs=lambda job_id, before=None: frees.append(before),
     )
 
     @contextlib.contextmanager
@@ -382,9 +400,30 @@ def _tier_lane(monkeypatch, loads, end=20000):
     monkeypatch.setattr(ps, "get_tp_group", lambda: SimpleNamespace(world_size=1))
     job = LaneJob(
         job_id=0,
-        new_req=SimpleNamespace(req_id="L", num_computed_tokens=0),
+        new_req=SimpleNamespace(
+            req_id="L",
+            num_computed_tokens=0,
+            prompt_token_ids=[0] * (end + 1),
+            prefill_token_ids=None,
+        ),
         end=end,
     )
+    if fail_at is not None:
+        from vllm.v1.lane import prefill
+
+        errors: list[str] = []
+        monkeypatch.setattr(
+            prefill.logger, "error", lambda msg, *a: errors.append(msg % a)
+        )
+        monkeypatch.setattr(ps, "abort_tp_lane_collectives", lambda: None)
+        monkeypatch.setattr(
+            ps, "get_world_group", lambda: SimpleNamespace(rank_in_group=3)
+        )
+        lane.runtime = SimpleNamespace(_stopping=False)
+        with pytest.raises(RuntimeError, match="boom"):
+            for _ in lane._run_job(job):
+                pass
+        return errors
     # One step per forward: the runtime takes turns between jobs.
     steps = sum(1 for _ in lane._run_job(job))
     assert steps == len(forwards) - 1
@@ -392,6 +431,9 @@ def _tier_lane(monkeypatch, loads, end=20000):
     # each forward.
     assert concurrent_at_forward == [sms == 80 for _, _, sms in forwards]
     assert len(concurrent) == len(forwards)
+    # Encoder outputs: loaded and let go of chunk by chunk, then all of them.
+    per_chunk = [x for _, hi, _ in forwards for x in (("load", hi), hi)]
+    assert frees == ["hold", *per_chunk, None]
     return forwards
 
 
@@ -418,6 +460,17 @@ def test_chunks_follow_the_tier_chosen_before_each_one(monkeypatch):
     ]
 
 
+def test_failed_chunk_names_rank_job_chunk_and_tier(monkeypatch):
+    # The lane runtime then logs the traceback, and the scheduler stops the
+    # engine.
+    errors = _tier_lane(monkeypatch, [0, 1, 0, 0], fail_at=1)
+    assert errors == [
+        "Prefill lane job 0 (request L, 20001 prompt tokens, lane tokens "
+        "[0, 20000)) failed on rank 3 at chunk 5 of 10 (tokens [8192, "
+        "10240)) on the 48-SM tier (main-path load 1): RuntimeError('boom')"
+    ]
+
+
 def test_lane_runner_follows_the_tier_stream(monkeypatch):
     # Sampling and output copies use main_stream; on the lane it must be the
     # current chunk's tier stream, not the first one seen.
@@ -428,6 +481,13 @@ def test_lane_runner_follows_the_tier_stream(monkeypatch):
     assert runner.main_stream == "full"
     current[0] = "green"
     assert runner.main_stream == "green"
+
+
+def _lane_on(by_default=True):
+    """A config with the lane on by the profile's default or explicitly."""
+    return SimpleNamespace(
+        prefill_lane_config=SimpleNamespace(enabled_by_default=by_default)
+    )
 
 
 @pytest.mark.parametrize("reserve", [1024, 600])
@@ -451,7 +511,9 @@ def test_lane_off_without_warmup_when_memory_is_short(monkeypatch, reserve):
     lane.tiers = []
     lane.tiers_ran_before_kv = False
     lane._comm_timer = None
-    lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
+    lane.main = SimpleNamespace(
+        device=torch.device("cpu"), host_history=None, vllm_config=_lane_on()
+    )
     lane.post_kv_reserve = reserve
     lane.activation_peak = 0
     lane.main_headroom = 0
@@ -464,6 +526,14 @@ def test_lane_off_without_warmup_when_memory_is_short(monkeypatch, reserve):
     assert lane.finish_setup() is False
     assert votes == [True] and calls == ["shutdown"]
     assert lane._post_kv_placeholder is None
+    # Turned on explicitly: start-up fails with why and what to change.
+    lane.main.vllm_config = _lane_on(by_default=False)
+    calls.clear()
+    with pytest.raises(RuntimeError, match="Prefill lane cannot run: less than") as e:
+        lane.finish_setup()
+    assert "Lower gpu_memory_utilization" in str(e.value)
+    assert """--prefill-lane-config '{"enabled": false}'""" in str(e.value)
+    assert calls == []
 
 
 @pytest.mark.parametrize(
@@ -493,8 +563,11 @@ def test_lane_reserve_covers_only_what_profiling_did_not(
     lane = object.__new__(PrefillLane)
     lane.tiers = []
     lane._comm_timer = None
-    lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
+    lane.main = SimpleNamespace(
+        device=torch.device("cpu"), host_history=None, vllm_config=_lane_on()
+    )
     lane.post_kv_reserve = 512
+    lane.graphs_mib = 0
     lane.activation_peak = 800 * MiB
     lane.main_headroom = 0
     lane.prebuilt_bytes = 0
@@ -530,7 +603,9 @@ def test_fixed_kv_check_leaves_out_what_was_built_before_the_kv_cache(
     lane.tiers = []
     lane.tiers_ran_before_kv = False
     lane._comm_timer = None
-    lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
+    lane.main = SimpleNamespace(
+        device=torch.device("cpu"), host_history=None, vllm_config=_lane_on()
+    )
     lane.post_kv_reserve = 600
     lane.prebuilt_bytes = prebuilt_mib * MiB
     lane.activation_peak = 0
@@ -569,7 +644,9 @@ def test_restricted_tiers_warm_up_every_planned_chunk_size(monkeypatch, full_sms
         SimpleNamespace(sms=24, total_sms=80, stream=stream),
     ]
     lane._comm_timer = None
-    lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
+    lane.main = SimpleNamespace(
+        device=torch.device("cpu"), host_history=None, vllm_config=_lane_on()
+    )
     lane.post_kv_reserve = 512
     lane.activation_peak = 0
     lane.main_headroom = 0
@@ -589,6 +666,7 @@ def test_restricted_tiers_warm_up_every_planned_chunk_size(monkeypatch, full_sms
 
     lane.runner = SimpleNamespace(
         state_block_size=1072,
+        graph_sizes=frozenset(),
         init_kv_cache_from_main=lambda n: None,
         warmup=warmup,
     )
@@ -636,7 +714,7 @@ def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
             entered.pop()
 
     monkeypatch.setattr(torch.cuda, "stream", stream)
-    monkeypatch.setattr(torch, "empty", lambda *a, **k: None)
+    monkeypatch.setattr(torch, "empty", lambda *a, **k: "held")
     allocated = [0]
     monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: allocated[0])
     warmups: list[tuple[int, bool]] = []
@@ -656,7 +734,7 @@ def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
         warmup=warmup,
         state_block_size=1072,
     )
-    monkeypatch.setattr(prefill, "PrefillLaneRunner", lambda main: runner)
+    monkeypatch.setattr(prefill, "PrefillLaneRunner", lambda main, sizes=(): runner)
     released: list[int] = []
     tiers = [
         SimpleNamespace(
@@ -668,7 +746,11 @@ def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
         device=torch.device("cpu"),
         vllm_config=SimpleNamespace(
             prefill_lane_config=SimpleNamespace(
-                hang_timeout_s=0, comm_timing=False, post_kv_reserve_mib=reserve
+                hang_timeout_s=0,
+                comm_timing=False,
+                post_kv_reserve_mib=reserve,
+                cuda_graphs=False,
+                multimodal=False,
             ),
             cache_config=SimpleNamespace(kv_cache_memory_bytes=fixed_kv),
         ),
@@ -678,6 +760,8 @@ def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
     assert lane.tiers_ran_before_kv is ran
     # The full tier's, created before a fixed-size KV cache.
     assert lane.prebuilt_bytes == (200 * MiB if fixed_kv else 0)
+    # A fixed KV cache size holds no placeholder: the room is checked first.
+    assert lane._post_kv_placeholder == (None if fixed_kv else "held")
     if ran:
         assert warmups == [(8192, True), (4096, True), (4096, True)]
         # The lane buffers (the attention's are per stream) on every tier's
@@ -994,7 +1078,9 @@ def test_lane_precheck_counts_peak_and_main_headroom(
     lane.tiers = []
     lane.tiers_ran_before_kv = False
     lane._comm_timer = None
-    lane.main = SimpleNamespace(device=torch.device("cpu"), host_history=None)
+    lane.main = SimpleNamespace(
+        device=torch.device("cpu"), host_history=None, vllm_config=_lane_on()
+    )
     lane.post_kv_reserve = 512
     lane.activation_peak = 800 * MiB
     lane.main_headroom = headroom_mib * MiB
@@ -1070,10 +1156,11 @@ def test_lane_watchdog_leaves_running_chunks_alone(monkeypatch):
 # -- start-up checks --------------------------------------------------------
 
 
-def _fake_main(model, enabled=True):
+def _fake_main(model, enabled=True, by_default=True):
     vllm_config = SimpleNamespace(
         prefill_lane_config=SimpleNamespace(
             enabled=enabled,
+            enabled_by_default=by_default,
             sm_tiers=[56],
             main_reserved_sms=2,
             main_coresident_sms=0,
@@ -1099,7 +1186,7 @@ def _fake_main(model, enabled=True):
         model_config=SimpleNamespace(enable_return_routed_experts=False),
         kv_transfer_config=None,
         speculative_config=None,
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=8192),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=8192, max_num_seqs=16),
         parallel_config=SimpleNamespace(cpu_distributed_timeout_seconds=None),
     )
     main = SimpleNamespace(model=model, speculator=None, _ple_offload_connector=None)
@@ -1134,6 +1221,10 @@ def test_lane_stays_off_when_unsupported(monkeypatch):
     vllm_config.kernel_config.long_context_kv.enabled = True
     vllm_config.kernel_config.long_context_kv.main_kv_placement = "gpu"
     assert PrefillLane.create(main, vllm_config) is None
+    # Turned on explicitly: start-up fails, naming the reason.
+    vllm_config.prefill_lane_config.enabled_by_default = False
+    with pytest.raises(RuntimeError, match="cannot run: long_context_kv with GPU"):
+        PrefillLane.create(main, vllm_config)
 
 
 def test_main_reserved_sms_default():
@@ -1153,6 +1244,7 @@ def test_main_reserved_sms_default():
     config.resolve({})
     assert config.main_coresident_sms == 0
     assert config.gil_switch_interval_s == 1e-4
+    assert config.peer_copy_staging_mib == 64
     assert config.peer_copy_pairwise_min_kib is None  # decided when the lane starts
     config = PrefillLaneConfig(enabled=True, gil_switch_interval_s=0.005)
     config.resolve({})
@@ -1529,8 +1621,22 @@ def test_peer_copy_lane_off_without_peer_access(monkeypatch):
     _stub_peer_copy_queries(monkeypatch, reachable=False)
     vllm_config.prefill_lane_config.comm_backend = "peer_copy"
     assert PrefillLane.create(main, vllm_config) is None
-    assert "needs GPU peer access" in warnings[-1]
+    reason = (
+        "the GPUs have no peer-to-peer access between them (the tensor-parallel "
+        "GPUs cannot all map each other's memory through CUDA IPC, which the "
+        "lane's collectives need)"
+    )
+    assert warnings[-1] == f"Prefill lane disabled: {reason}"
     assert released == []
+    # Turned on explicitly: start-up fails on every rank alike.
+    vllm_config.prefill_lane_config.enabled_by_default = False
+    with pytest.raises(RuntimeError) as e:
+        PrefillLane.create(main, vllm_config)
+    assert str(e.value) == (
+        f"Prefill lane cannot run: {reason}. It was turned on with "
+        'prefill_lane_config {"enabled": true}. To serve without the lane, '
+        """start with --prefill-lane-config '{"enabled": false}'."""
+    )
 
 
 def test_lane_shutdown_restores_the_switch_interval(monkeypatch):
@@ -1547,7 +1653,9 @@ def test_lane_shutdown_restores_the_switch_interval(monkeypatch):
     lane.runtime = SimpleNamespace(shutdown=lambda stop_jobs: None)
     lane._watchdog_stop = threading.Event()
     lane._switch_interval_before = 0.005
-    lane.runner = SimpleNamespace(host_history=None, _hc_sp_enabled=False)
+    lane.runner = SimpleNamespace(
+        host_history=None, _hc_sp_enabled=False, graph_compilation=None
+    )
     lane.scope = SimpleNamespace(state=SimpleNamespace(clear=lambda: None))
     lane.shutdown()
     assert intervals == [0.005]
@@ -1568,7 +1676,9 @@ def test_lane_shutdown_releases_its_sp_view(monkeypatch):
     lane._watchdog_stop = threading.Event()
     lane._switch_interval_before = None
     model = SimpleNamespace(release_hc_sp_lane_model=lambda: order.append("release"))
-    lane.runner = SimpleNamespace(host_history=None, _hc_sp_enabled=True, model=model)
+    lane.runner = SimpleNamespace(
+        host_history=None, _hc_sp_enabled=True, model=model, graph_compilation=None
+    )
     lane.scope = SimpleNamespace(state=SimpleNamespace(clear=lambda: None))
     lane.shutdown()
     assert order == ["join", "release"]
@@ -1593,7 +1703,9 @@ def test_lane_shutdown_drops_its_streams_page4_buffers(monkeypatch):
     lane.runtime = SimpleNamespace(shutdown=lambda stop_jobs: None)
     lane._watchdog_stop = threading.Event()
     lane._switch_interval_before = None
-    lane.runner = SimpleNamespace(host_history=None, _hc_sp_enabled=False)
+    lane.runner = SimpleNamespace(
+        host_history=None, _hc_sp_enabled=False, graph_compilation=None
+    )
     lane.scope = SimpleNamespace(state=SimpleNamespace(clear=lambda: None))
     lane.shutdown()
     assert list(scratch) == [("cpu", 9, torch.float16, 4)]
@@ -1618,7 +1730,9 @@ def test_lane_off_when_host_kv_has_no_lane_view(monkeypatch):
     lane.tiers_ran_before_kv = False
     lane._comm_timer = None
     lane.main = SimpleNamespace(
-        device=torch.device("cpu"), host_history=SimpleNamespace(lane_view=None)
+        device=torch.device("cpu"),
+        host_history=SimpleNamespace(lane_view=None),
+        vllm_config=_lane_on(),
     )
     lane._post_kv_placeholder = torch.empty(1)
     calls = []
@@ -1756,7 +1870,7 @@ def test_small_chunk_limit_turns_the_lane_off():
         model_config=SimpleNamespace(enable_return_routed_experts=False),
         kv_transfer_config=None,
         speculative_config=None,
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=256),
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=256, max_num_seqs=16),
         prefill_lane_config=SimpleNamespace(
             enabled=True, chunk_tokens=2048, chunk_tokens_full=None, comm_backend="nccl"
         ),
@@ -1783,7 +1897,7 @@ def test_lane_runner_takes_its_own_sp_view(monkeypatch, main_sp, has_hook, expec
     calls: list[str] = []
     model = SimpleNamespace()
     if has_hook:
-        model.prepare_hc_sp_lane_model = lambda: calls.append("lane view")
+        model.prepare_hc_sp_lane_model = lambda sizes: calls.append("lane view")
     runner = object.__new__(PrefillLaneRunner)
     runner.main = SimpleNamespace(
         model=model, _hc_sp_enabled=main_sp, _ple_offload_connector=None
@@ -2119,3 +2233,279 @@ def test_host_history_job_state_round_trips_in_place():
     for n in names:
         assert getattr(view, n) is held[n]
         assert torch.equal(getattr(view, n), torch.arange(6))
+
+
+def _mm_runner(encoded, budget=1000, mtp=False):
+    """A lane runner stub for the encoder routing: a real encoder cache and a
+    model state that records each batch encoded before the forward."""
+    from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+
+    def execute_mm_encoder(inputs):
+        ((req_id, ids),) = inputs.items()
+        encoded.append(ids)
+        features = runner.encoder_cache.mm_features[req_id]
+        for i in ids:
+            runner.encoder_cache.encoder_outputs[features[i].identifier] = i
+
+    runner = SimpleNamespace(
+        speculator=SimpleNamespace(supports_mm_inputs=True) if mtp else None,
+        encoder_cache=EncoderCache(),
+        encoder_budget=budget,
+        model_state=SimpleNamespace(execute_mm_encoder=execute_mm_encoder),
+        _job_encoder_ends={},
+        _job_ec_pending={},
+        _job_ec_loads={},
+        _handover={},
+        ec_steps=[],
+    )
+    for name in (
+        "_encoder_inputs",
+        "hold_encoder_outputs",
+        "load_encoder_outputs",
+        "free_encoder_outputs",
+        "hand_over_encoder_outputs",
+        "take_handover",
+    ):
+        setattr(runner, name, getattr(PrefillLaneRunner, name).__get__(runner))
+    runner._ec_load = runner.ec_steps.append
+    return runner
+
+
+def _mm_req(items, req_id="L"):
+    """A lane request with one item per (identifier, offset, length)."""
+    from vllm.multimodal.inputs import PlaceholderRange
+
+    features = [
+        SimpleNamespace(
+            identifier=identifier,
+            mm_position=PlaceholderRange(offset=offset, length=length),
+        )
+        for identifier, offset, length in items
+    ]
+    return SimpleNamespace(req_id=req_id, num_computed_tokens=0, mm_features=features)
+
+
+@pytest.mark.parametrize("mtp", [False, True])
+def test_lane_chunk_schedules_the_items_it_reaches(mtp):
+    """As the main scheduler: items overlapping the chunk, plus the one the
+    drafter's lookahead reaches; not those already cached or passed."""
+    encoded: list[list[int]] = []
+    runner = _mm_runner(encoded, mtp=mtp)
+    req = _mm_req([("a", 10, 100), ("b", 500, 100), ("c", 1000, 100)])
+
+    assert runner._encoder_inputs(req, 0, 500) == {"L": [0, 1] if mtp else [0]}
+    runner.encoder_cache.encoder_outputs["b"] = "cached"
+    assert runner._encoder_inputs(req, 500, 1000) == ({"L": [2]} if mtp else {})
+    assert runner._encoder_inputs(req, 600, 1000) == ({"L": [2]} if mtp else {})
+    assert not encoded
+
+
+def test_lane_encodes_in_batches_of_the_main_step_budget():
+    """Items past the budget are encoded before the forward, a budget at a
+    time."""
+    encoded: list[list[int]] = []
+    runner = _mm_runner(encoded, budget=250)
+    req = _mm_req([("a", 0, 100), ("b", 100, 100), ("c", 200, 100), ("d", 300, 100)])
+
+    assert runner._encoder_inputs(req, 0, 400) == {"L": [2, 3]}
+    assert encoded == [[0, 1]]
+    assert set(runner.encoder_cache.encoder_outputs) == {"a", "b"}
+
+
+def test_lane_encodes_a_repeated_item_once():
+    encoded: list[list[int]] = []
+    runner = _mm_runner(encoded, budget=150)
+    req = _mm_req([("a", 0, 100), ("b", 100, 100), ("a", 200, 100), ("c", 300, 100)])
+
+    assert runner._encoder_inputs(req, 0, 400) == {"L": [3]}
+    assert encoded == [[0], [1]]
+
+
+def _mm_job(job_id, req, end, ec_loads=None, handover=()):
+    from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
+        ECCPUConnectorMetadata,
+    )
+
+    meta = None
+    if ec_loads:
+        meta = ECCPUConnectorMetadata(
+            loads={h: (tid, [tid], (1, 1)) for h, tid in ec_loads.items()}
+        )
+    return LaneJob(
+        job_id=job_id, new_req=req, end=end, ec_metadata=meta, handover=handover
+    )
+
+
+def test_lane_frees_encoder_outputs_once_passed():
+    """An output leaves the cache once the job has passed its placeholder,
+    the rest at the job's end."""
+    runner = _mm_runner([])
+    cache = runner.encoder_cache.encoder_outputs
+    req = _mm_req([("x", 0, 100), ("y", 250, 100), ("w", 400, 100)])
+    runner.hold_encoder_outputs(_mm_job(0, req, 999))
+    cache.update(x=0, y=1, w=3)
+
+    runner.free_encoder_outputs(0, 300)
+    assert set(cache) == {"y", "w"}  # y crosses the chunk's end.
+    runner.free_encoder_outputs(0)
+    assert not cache
+    assert not runner._job_encoder_ends
+
+
+def test_lane_keeps_a_recurring_output_until_its_last_place():
+    runner = _mm_runner([])
+    cache = runner.encoder_cache.encoder_outputs
+    req = _mm_req([("x", 0, 100), ("y", 150, 50), ("x", 400, 100)])
+    runner.hold_encoder_outputs(_mm_job(0, req, 999))
+    cache.update(x=0, y=1)
+
+    runner.free_encoder_outputs(0, 300)
+    assert set(cache) == {"x"}
+    runner.free_encoder_outputs(0, 500)
+    assert not cache
+
+
+def test_lane_frees_an_output_jobs_share_once_every_job_passed_it():
+    runner = _mm_runner([])
+    cache = runner.encoder_cache.encoder_outputs
+    a = _mm_req([("x", 0, 100), ("y", 100, 100)], "A")
+    b = _mm_req([("y", 50, 100), ("z", 300, 100)], "B")
+    runner.hold_encoder_outputs(_mm_job(0, a, 999))
+    runner.hold_encoder_outputs(_mm_job(1, b, 999))
+    cache.update(x=0, y=1, z=2)
+
+    runner.free_encoder_outputs(0, 300)
+    assert set(cache) == {"y", "z"}  # B still holds y.
+    runner.free_encoder_outputs(1, 300)
+    assert set(cache) == {"z"}
+    runner.free_encoder_outputs(1)
+    assert not cache
+
+
+def test_lane_hands_over_the_outputs_the_main_path_computes():
+    """At its end the job encodes the handover inputs its cache lacks, a
+    budget at a time, and keeps all of them for the main thread, which takes
+    them with the report; the lane lets go of its own references."""
+    encoded: list[list[int]] = []
+    runner = _mm_runner(encoded, budget=150)
+    runner.encoder_cache.add_request("L", None)
+    req = _mm_req([("a", 900, 200), ("b", 1100, 100), ("c", 1200, 100)])
+    runner.encoder_cache.mm_features["L"] = req.mm_features
+    job = _mm_job(5, req, 1000, handover=(0, 1, 2))
+    runner.hold_encoder_outputs(job)
+    runner.encoder_cache.encoder_outputs["a"] = "a-out"  # From its last chunk.
+
+    runner.hand_over_encoder_outputs(job)
+    runner.free_encoder_outputs(5)
+
+    assert encoded == [[1], [2]]
+    assert not runner.encoder_cache.encoder_outputs
+    assert runner.take_handover({5}) == {"a": "a-out", "b": 1, "c": 2}
+    assert runner.take_handover({5}) == {}
+
+
+def test_lane_job_that_only_encodes_hands_over_without_a_forward(monkeypatch):
+    """A job ending where it starts runs no chunk: it adds the request to the
+    lane's encoder cache, encodes the handover inputs a budget at a time on
+    the lane thread's stream, keeps them for the main thread and forgets the
+    request."""
+    encoded: list[list[int]] = []
+    runner = _mm_runner(encoded, budget=150)
+    runner.state_block_size = None
+    runner.host_history = None
+    runner.end_job = lambda job_id: None
+    runner.run_chunk = lambda *args: pytest.fail("no forward")
+    # No forward added it to the runner.
+    runner._remove_request = lambda req_id: False
+    lane = object.__new__(PrefillLane)
+    lane.runner = runner
+    lane.chunk_limit = lane.full_chunk_limit = 2048
+    lane._comm_timer = None
+    lane.tiers = []
+    stream = _FakeStream()
+    lane.scope = ls.RunnerScope(name="test_lane", stream=stream)
+    streams: list[Any] = []
+
+    @contextlib.contextmanager
+    def on(s):
+        streams.append(s)
+        yield
+
+    monkeypatch.setattr(torch.cuda, "stream", on)
+    req = _mm_req([("a", 100, 100), ("b", 300, 100), ("c", 500, 100)])
+    req.num_computed_tokens = 150
+    job = _mm_job(4, req, 150, handover=(0, 1, 2))
+
+    assert sum(1 for _ in lane._run_job(job)) == 0
+
+    assert streams == [stream]
+    assert encoded == [[0], [1], [2]]
+    assert runner.take_handover({4}) == {"a": 0, "b": 1, "c": 2}
+    assert not runner.encoder_cache.encoder_outputs
+    assert not runner.encoder_cache.mm_features
+    assert not runner._job_encoder_ends
+
+
+def test_lane_holds_only_what_the_job_reaches():
+    runner = _mm_runner([])
+    req = _mm_req([("p", 0, 100), ("q", 200, 100), ("r", 600, 100)])
+    req.num_computed_tokens = 150
+    runner.hold_encoder_outputs(_mm_job(0, req, 600))
+    # Before the prefix hit: no; at the job's end (lookahead): yes.
+    assert runner._job_encoder_ends[0] == {"q": 300, "r": 700}
+
+
+@pytest.mark.parametrize("mtp", [False, True])
+def test_lane_loads_shared_directory_outputs_with_their_chunk(mtp):
+    """With the shared-directory connector, a job loads the files it reaches
+    chunk by chunk, by the encoder's rule, and releases nothing: the one at
+    its end only with a drafter that reads it."""
+    from vllm.distributed.ec_transfer.ec_connector.example_connector import (
+        ECExampleConnectorMetadata,
+        MMMeta,
+    )
+
+    runner = _mm_runner([], mtp=mtp)
+    req = _mm_req([("a", 0, 100), ("b", 500, 100), ("c", 999, 100)])
+    meta = ECExampleConnectorMetadata()
+    for mm_hash in ("a", "b", "c"):
+        meta.add_mm_data(MMMeta.make_meta(mm_hash, 100))
+    runner.hold_encoder_outputs(
+        LaneJob(job_id=3, new_req=req, end=999, ec_metadata=meta)
+    )
+    assert not runner.ec_steps
+
+    runner.load_encoder_outputs(3, 200)
+    assert isinstance(runner.ec_steps[-1], ECExampleConnectorMetadata)
+    assert [m.mm_hash for m in runner.ec_steps[-1].mm_datas] == ["a"]
+    runner.free_encoder_outputs(3, 200)
+    runner.load_encoder_outputs(3, 999)
+    loaded = ["b", "c"] if mtp else ["b"]
+    assert [m.mm_hash for m in runner.ec_steps[-1].mm_datas] == loaded
+    runner.free_encoder_outputs(3)
+    assert len(runner.ec_steps) == 2
+    assert not runner._job_ec_loads and not runner._job_ec_pending
+
+
+def test_lane_loads_each_ec_output_with_its_chunk_and_releases_it_once_passed():
+    """A job loads its pinned outputs chunk by chunk (those starting by the
+    chunk's end) and releases its own transfer ids as it passes them, the rest
+    at its end."""
+    runner = _mm_runner([])
+    req = _mm_req([("a", 0, 100), ("b", 500, 100), ("c", 999, 100)])
+    job = _mm_job(3, req, 999, ec_loads={"a": 7, "b": 8, "c": 9})
+    runner.hold_encoder_outputs(job)
+    assert not runner.ec_steps
+
+    runner.load_encoder_outputs(3, 200)
+    assert set(runner.ec_steps[-1].loads) == {"a"}
+    runner.free_encoder_outputs(3, 200)
+    assert runner.ec_steps[-1].releases == [7] and not runner.ec_steps[-1].loads
+    runner.load_encoder_outputs(3, 999)
+    # The output at the job's end too (the drafter's lookahead).
+    assert set(runner.ec_steps[-1].loads) == {"b", "c"}
+    runner.free_encoder_outputs(3, 999)
+    assert runner.ec_steps[-1].releases == [8]
+    runner.free_encoder_outputs(3)
+    assert runner.ec_steps[-1].releases == [9]
+    assert not runner._job_ec_loads and not runner._job_ec_pending

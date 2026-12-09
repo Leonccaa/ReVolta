@@ -670,6 +670,35 @@ class ECCPUScheduler:
                         self._expected_load_reports,
                     )
 
+    def build_lane_meta(
+        self, request: "Request", start: int, end: int
+    ) -> ECCPUConnectorMetadata | None:
+        """Loads for a prefill lane job, which has an encoder cache of its
+        own: each output in the CPU cache is pinned under a transfer id of its
+        own, apart from the loads the main runner's cache holds. The lane
+        releases each once it has passed it, also when host resident, so the
+        acknowledgements are expected from dispatch on."""
+        if not self._is_consumer:
+            return None
+        loads: dict[str, tuple[int, list[int], tuple[int, int]]] = {}
+        for feature in request.mm_features:
+            pos = feature.mm_position
+            if pos.offset > end:
+                break
+            mm_hash = feature.identifier
+            if pos.offset + pos.length <= start or mm_hash in loads:
+                continue
+            entry = self._cache.get(mm_hash)
+            if entry is None or not entry.ready:
+                continue
+            assert entry.shape is not None
+            self._cache.pin(mm_hash)
+            transfer_id = self._next_transfer_id
+            self._next_transfer_id += 1
+            loads[mm_hash] = (transfer_id, list(entry.block_ids), entry.shape)
+            self._load_acks[transfer_id] = (mm_hash, self._expected_load_reports)
+        return ECCPUConnectorMetadata(loads=loads) if loads else None
+
     def _release(self, mm_hash: str) -> None:
         transfer_id = self._resident.pop(mm_hash)
         self._load_acks[transfer_id] = (mm_hash, self._expected_load_reports)

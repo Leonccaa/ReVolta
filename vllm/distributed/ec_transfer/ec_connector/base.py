@@ -297,6 +297,16 @@ class ECConnectorBase(ABC):
         """
         pass
 
+    def build_lane_meta(
+        self, request: "Request", start: int, end: int
+    ) -> ECConnectorMetadata | None:
+        """Pin the request's encoder outputs that a prefill lane job over
+        tokens [start, end) reaches (and the one starting at ``end``, for the
+        drafter's lookahead), and return the metadata its runner loads them
+        with; None leaves them to the lane's own encoder. The loads are
+        reported through the main runner's worker metadata, as its own."""
+        return None
+
     @abstractmethod
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput

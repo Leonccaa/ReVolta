@@ -80,6 +80,9 @@ class RevoltaModelProfile:
     # Takes the Qwen QSA serving policy that EngineArgs and VllmConfig apply
     # (hybrid serving, kernel config and NVLink defaults) and its hooks below.
     QWEN_QSA_POLICY = False
+    # Video frames to sample unless --media-io-kwargs sets num_frames; None
+    # keeps the video loader's default.
+    MM_VIDEO_NUM_FRAMES: int | None = None
 
     @classmethod
     def admits_parallel(
@@ -140,7 +143,8 @@ class RevoltaModelProfile:
         """PrefillLaneConfig fields the profile fills when unset, by
         ctx.interconnect_mode (min_prompt_tokens, sm_tiers,
         chunk_tokens, chunk_tokens_full, post_kv_reserve_mib, hang_timeout_s,
-        main_reserved_sms, main_coresident_sms, gil_switch_interval_s)."""
+        main_reserved_sms, main_coresident_sms, gil_switch_interval_s,
+        peer_copy_staging_mib)."""
         return {}
 
     @classmethod

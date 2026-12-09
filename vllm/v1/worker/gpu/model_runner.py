@@ -42,6 +42,7 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.forward_context import (
     BatchDescriptor,
+    ForwardContext,
     get_forward_context,
     set_forward_context,
 )
@@ -219,6 +220,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     # Set by the worker while it runs a prefill lane: queues the step's lane
     # jobs after the step head below (host KV bindings, roles, zeroing).
     submit_lane_jobs: "Callable[[list[LaneJob]], None] | None" = None
+    # The worker sets this for the measured profile once the lane has started.
+    profile_encoder_in_lane: bool = False
 
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         require_reusable_context()
@@ -1013,6 +1016,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 "SM70 V2 auxiliary kernel warmup finished: %s", tuple(warmed)
             )
 
+    def _prepare_forward_context(self, forward_context: ForwardContext) -> None:
+        """Adjust the model forward's context; the prefill lane runs its
+        full-tier forwards as piecewise CUDA graphs here."""
+
     @property
     def hc_sp_min_tokens(self) -> int | None:
         if not self._hc_sp_enabled:
@@ -1201,31 +1208,51 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         assert self.pooling_runner is not None
         self.pooling_runner.dummy_pooler_run(hidden_states)
 
+    _profile_num_tokens: int | None = None
+
+    @property
+    def profile_num_tokens(self) -> int:
+        """The largest forward of a main-path step, which memory profiling
+        and the warm-ups after the KV cache run. With the prefill lane on, the
+        scheduler's step (PrefillLaneConfig.main_step_tokens, or a given
+        max_num_scheduled_tokens) plus the draft slots a speculative method
+        may add, or the largest CUDA graph size if that is larger (a step may
+        run padded to it); else max_num_batched_tokens. Fixed at its first
+        use (profiling), so a lane that turns itself off later leaves it as
+        profiled."""
+        if self._profile_num_tokens is None:
+            self._profile_num_tokens = self.vllm_config.main_step_max_tokens()
+        return self._profile_num_tokens
+
     @torch.inference_mode()
     def profile_run(self) -> None:
         self.encoder_profile_peak = 0
         self.decoder_activation_peak = 0
         if self.is_encoder_only:
             return
-        if self.supports_mm_inputs and self.is_first_pp_rank:
-            mm_config = self.model_config.multimodal_config
-            if mm_config is not None and not mm_config.skip_mm_profiling:
-                self.model_state.encoder_runner.profile_encoder_cache(
-                    self.vllm_config, MULTIMODAL_REGISTRY
-                )
+        if not self.profile_encoder_in_lane:
+            if self.supports_mm_inputs and self.is_first_pp_rank:
+                mm_config = self.model_config.multimodal_config
+                if mm_config is not None and not mm_config.skip_mm_profiling:
+                    self.model_state.encoder_runner.profile_encoder_cache(
+                        self.vllm_config, MULTIMODAL_REGISTRY
+                    )
+            self.encoder_profile_peak = torch.accelerator.max_memory_allocated(
+                self.device
+            )
         # SM70 graph pools hold decoder activations only, so measure them
         # apart from the encoder profile's peak and the encoder cache it
         # leaves allocated. The KV budget still takes the larger peak.
-        self.encoder_profile_peak = torch.accelerator.max_memory_allocated(self.device)
         torch.accelerator.reset_peak_memory_stats(self.device)
         decoder_base = torch.accelerator.memory_allocated(self.device)
+        num_tokens = self.profile_num_tokens
         hc_sp_min_tokens = self.hc_sp_min_tokens
-        if hc_sp_min_tokens is not None and self.max_num_tokens >= hc_sp_min_tokens:
+        if hc_sp_min_tokens is not None and num_tokens >= hc_sp_min_tokens:
             self._dummy_run(
-                self.max_num_tokens, skip_attn=True, is_profile=True, profile_hc_sp=True
+                num_tokens, skip_attn=True, is_profile=True, profile_hc_sp=True
             )
         hidden_states, sample_hidden_states = self._dummy_run(
-            self.max_num_tokens, skip_attn=True, is_profile=True
+            num_tokens, skip_attn=True, is_profile=True
         )
 
         # Only run sampler/pooler on last PP rank (non-last ranks return None).
@@ -2348,6 +2375,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 # QSA runs outside PIECEWISE capture and uses the live batch phase.
                 has_prefill = bool(input_batch.is_prefilling_np.any())
                 get_forward_context().additional_kwargs["qsa_has_prefill"] = has_prefill
+                self._prepare_forward_context(get_forward_context())
                 # Piecewise graphs can replay the same shape for prefill.
                 if (
                     (

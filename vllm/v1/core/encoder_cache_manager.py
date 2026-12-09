@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from collections import OrderedDict
-from collections.abc import Mapping
+from collections.abc import Container, Mapping
 from typing import TYPE_CHECKING
 
 from vllm.logger import init_logger
@@ -211,6 +211,36 @@ class EncoderCacheManager:
         assert self.num_freeable_slots >= num_encoder_embeds
 
         self.cached[mm_hash].add(request_id)
+        self.num_free_slots -= num_encoder_embeds
+        self.num_freeable_slots -= num_encoder_embeds
+
+    def take_handover(
+        self, request: Request, input_id: int, keep: Container[str] = ()
+    ) -> None:
+        """Register an encoder output the prefill lane computed for the main
+        path, which the main runner already holds. Freeable entries are
+        evicted for it first, as for an allocation (the main path may encode
+        nothing that would evict them), except those in ``keep``: lane jobs
+        hand them over, and a rank may already hold that copy, which a later
+        eviction would delete. Beyond that it exceeds the cache's capacity
+        until the main path has computed it (the lane's memory profile counts
+        it)."""
+        if self.check_and_update_cache(request, input_id):
+            return
+        mm_hash = request.mm_features[input_id].identifier
+        num_encoder_embeds = request.get_num_encoder_embeds(input_id)
+        for evicted, num_free_embeds in list(self.freeable.items()):
+            if num_encoder_embeds <= self.num_free_slots:
+                break
+            if evicted in keep:
+                continue
+            del self.freeable[evicted]
+            del self.cached[evicted]
+            del self.num_embeds_by_hash[evicted]
+            self.freed.append(evicted)
+            self.num_free_slots += num_free_embeds
+        self.cached[mm_hash] = {request.request_id}
+        self.num_embeds_by_hash[mm_hash] = num_encoder_embeds
         self.num_free_slots -= num_encoder_embeds
         self.num_freeable_slots -= num_encoder_embeds
 

@@ -253,8 +253,8 @@ class LaneRuntime:
                     job.job_id,
                     exc_info=error,
                 )
-        # Also after a failure: the request goes back to the main path, which
-        # must not race with lane kernels still queued.
+        # Also after a failure: no lane kernel is still queued once the job
+        # is reported.
         if self.stream is not None:
             self.stream.synchronize()
         with self._cond:

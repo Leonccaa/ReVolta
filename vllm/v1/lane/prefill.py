@@ -71,6 +71,7 @@ from vllm.v1.lane.scope import RunnerScope, lane_reserve, lane_support, scoped_s
 from vllm.v1.worker.gpu.attn_utils import init_attn_backend
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import ModelCudaGraphManager
+from vllm.v1.worker.gpu.mm.encoder_cache import HostEncoderOutput
 from vllm.v1.worker.gpu.model_runner import HC_SP_MIN_TOKENS, GPUModelRunner
 from vllm.v1.worker.gpu.model_states import init_model_state
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
@@ -944,9 +945,14 @@ class PrefillLaneRunner(GPUModelRunner):
         if batch:
             self.model_state.execute_mm_encoder({req_id: batch})
         self.save_encoder_outputs(job.job_id)
+        # A load an ECCPU consumer keeps host resident is copied whole: the
+        # main path holds the output after the job releases the load's pin.
         outputs = {
             features[i].identifier: cached[features[i].identifier] for i in job.handover
         }
+        for mm_hash, output in outputs.items():
+            if isinstance(output, HostEncoderOutput):
+                outputs[mm_hash] = output.to_device(self.device)
         self._handover[job.job_id] = outputs
         # Those past the job's end are the main path's alone.
         for mm_hash in outputs:
@@ -1129,7 +1135,12 @@ class PrefillLane:
                 peak, outputs = self.runtime.call(self.runner.encoder_peak)
                 self.encoder_peak_bytes = peak
                 encoder_runner = self.runner.model_state.encoder_runner
-                held = encoder_runner.host_staging is None
+                # Loads stay host resident on an ECCPU consumer, but an
+                # ec_both lane still encodes and holds what it misses.
+                held = (
+                    encoder_runner.host_staging is None
+                    or not main.vllm_config.is_ec_consumer_only
+                )
                 self.activation_peak = lane_peak_with_encoder(
                     self.activation_peak, peak, outputs if held else None
                 )

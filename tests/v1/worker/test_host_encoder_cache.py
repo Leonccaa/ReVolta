@@ -130,3 +130,61 @@ def test_gather_matches_whole_item_load(host_copy, width):
     got, _ = host.gather_mm_embeddings(*last_row)
     want, _ = whole.gather_mm_embeddings(*last_row)
     assert not torch.equal(got[0].view(torch.int16), want[0].view(torch.int16))
+
+
+def test_ec_both_gathers_loads_by_step_beside_local_outputs(host_copy, monkeypatch):
+    """An ec_both instance stages the rows of loaded outputs per step, and
+    reads the outputs it encoded itself from the device cache: the gather
+    equals one from whole entries. ec_both and consumer-only both stage."""
+    from vllm.config.ec_transfer import ECTransferConfig
+    from vllm.v1.worker.gpu.mm.encoder_cache import uses_host_encoder_cache
+
+    for role in ("ec_both", "ec_consumer"):
+        cfg = SimpleNamespace(
+            ec_transfer_config=ECTransferConfig(
+                ec_connector="ECCPUConnector", ec_role=role
+            )
+        )
+        assert uses_host_encoder_cache(cfg)
+    width = 16
+    region = torch.randint(-128, 128, (16, BLOCK_SIZE), dtype=torch.int8)
+    worker = object.__new__(ECCPUWorker)
+    worker._region = SimpleNamespace(blocks=region, block_size_bytes=BLOCK_SIZE)
+    worker._dtype = DTYPE
+    worker._host_resident = True
+    host_cache, whole_cache = EncoderCache(), EncoderCache()
+    block_ids, rows = ITEMS["a"]
+    worker.start_load_caches(
+        host_cache.encoder_outputs,
+        ECCPUConnectorMetadata(loads={"a": (0, block_ids, (rows, width))}),
+    )
+    flat = region[block_ids].reshape(-1).view(DTYPE)
+    whole_cache.encoder_outputs["a"] = flat[: rows * width].view(rows, width).clone()
+    local = torch.randn(3, width).to(DTYPE)  # "b", encoded on this instance
+    host_cache.encoder_outputs["b"] = local
+    whole_cache.encoder_outputs["b"] = local.clone()
+    for cache in (host_cache, whole_cache):
+        cache.add_request("r2", REQUESTS["r2"][1])
+    host, whole = _runner(host_cache, width, True), _runner(whole_cache, width, False)
+
+    prefill = np.array([14])
+    computed = np.zeros(1, dtype=np.int64)
+    while computed[0] < prefill[0]:
+        scheduled = np.minimum(prefill - computed, 5)
+        args = (["r2"], int(scheduled[0]), scheduled, np.array([0, scheduled[0]]))
+        got, got_mask = host.gather_mm_embeddings(*args, prefill, computed)
+        want, want_mask = whole.gather_mm_embeddings(*args, prefill, computed)
+        assert torch.equal(got_mask, want_mask)
+        assert [g.view(torch.int16).tolist() for g in got] == [
+            w.view(torch.int16).tolist() for w in want
+        ]
+        computed += scheduled
+
+    # A prefill lane hands a load over to the main path as a whole copy.
+    from vllm import _custom_ops
+
+    monkeypatch.setattr(_custom_ops, "swap_blocks_batch", _host_copy)
+    copied = host_cache.encoder_outputs["a"].to_device(torch.device("cpu"))
+    assert torch.equal(
+        copied.view(torch.int16), whole_cache.encoder_outputs["a"].view(torch.int16)
+    )

@@ -694,3 +694,78 @@ def test_sampled_odd_frame_count_keeps_one_timestamp_per_pair(info_factory):
     assert t == 3 and t * h * w // 4 <= 2048
     timestamps = result["timestamps"][0]
     assert len(timestamps) == t and timestamps == sorted(timestamps)
+
+
+def _ec_config(architecture, ec_transfer_config=None, language_model_only=False):
+    model_config = _limit_config(architecture, {})
+    model_config.multimodal_config.language_model_only = language_model_only
+    model_config.max_model_len = 524288
+    model_config.dtype = torch.float16
+    model_config.get_inputs_embeds_size = lambda: 2560
+    return SimpleNamespace(
+        model_config=model_config, ec_transfer_config=ec_transfer_config
+    )
+
+
+@pytest.mark.parametrize(
+    "architecture",
+    ["Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration"],
+)
+def test_profile_caches_encoder_outputs_in_eccpu(monkeypatch, architecture):
+    """Flash-Next and Qwen4-35B-A3B default to an ec_both ECCPUConnector
+    without NIXL, equal to writing it out: one 512K prompt's outputs (2.5
+    GiB) rounded up to 3 GiB, plus 1 GiB."""
+    from vllm.config.ec_transfer import ECTransferConfig
+    from vllm.v1.worker.gpu.mm.encoder_cache import uses_host_encoder_cache
+
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    cfg = _ec_config(architecture)
+    vllm_config._apply_default_ec_cache(cfg)
+    explicit = ECTransferConfig(
+        ec_connector="ECCPUConnector",
+        ec_role="ec_both",
+        ec_connector_extra_config={"ec_cpu_bytes": 4 << 30},
+    )
+    default = cfg.ec_transfer_config
+    fields = lambda c: {k: v for k, v in vars(c).items() if k != "engine_id"}  # noqa: E731
+    assert fields(default) == fields(explicit)
+    assert (default.ec_role, default.is_ec_producer, default.is_ec_consumer) == (
+        "ec_both",
+        True,
+        True,
+    )
+    assert not default.get_from_extra_config("ec_enable_nixl", False)
+    assert uses_host_encoder_cache(cfg)
+
+
+def test_explicit_ec_config_wins(monkeypatch):
+    from vllm.config.ec_transfer import ECTransferConfig
+
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    explicit = ECTransferConfig(
+        ec_connector="ECCPUConnector",
+        ec_role="ec_consumer",
+        ec_connector_extra_config={"ec_cpu_bytes": 8 << 30},
+    )
+    cfg = _ec_config("Qwen4ExpForConditionalGeneration", explicit)
+    vllm_config._apply_default_ec_cache(cfg)
+    assert cfg.ec_transfer_config is explicit
+    assert explicit.ec_role == "ec_consumer"
+    assert explicit.ec_connector_extra_config == {"ec_cpu_bytes": 8 << 30}
+
+
+@pytest.mark.parametrize(
+    "architecture,language_model_only",
+    [
+        ("HYV4FlashVLForConditionalGeneration", False),
+        ("Qwen3VLForConditionalGeneration", False),
+        ("Qwen4ExpForConditionalGeneration", True),
+    ],
+)
+def test_no_ec_default_without_profile_or_images(
+    monkeypatch, architecture, language_model_only
+):
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    cfg = _ec_config(architecture, language_model_only=language_model_only)
+    vllm_config._apply_default_ec_cache(cfg)
+    assert cfg.ec_transfer_config is None

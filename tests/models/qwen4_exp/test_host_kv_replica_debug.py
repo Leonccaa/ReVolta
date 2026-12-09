@@ -169,7 +169,7 @@ def _lane_report(monkeypatch, job, rank, case):
         lane.chunk_limit, lane.full_chunk_limit = 512, 1024
         lane.main_load = 0
         lane._comm_timer = None
-        view = HostHistoryRunnerView(store)
+        view = HostHistoryRunnerView(store, store.shape.max_write_rows)
         if case == "off":
             assert view.replica_debug is store.replica_debug is None
         else:
@@ -404,7 +404,7 @@ def test_lane_releases_replica_debug_on_disable_and_shutdown(monkeypatch):
     names = ["model.qsa", "mtp.qsa"]
     store = HostHistoryStore(shape, names, device="cpu")
     store.replica_debug = ReplicaWriteDebug(shape, names, store.device, 3)
-    view = store.lane_view = HostHistoryRunnerView(store)
+    view = store.lane_view = HostHistoryRunnerView(store, store.shape.max_write_rows)
 
     def allocated(_):
         debug = view.replica_debug

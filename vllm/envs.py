@@ -218,7 +218,7 @@ if TYPE_CHECKING:
     VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB: int = 256
     VLLM_MAX_MEDIA_REQUEST_BYTES: int = 268435456
     VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES: int = 536870912
-    VLLM_MAX_MEDIA_REQUEST_ITEMS: int = 32
+    VLLM_MAX_MEDIA_REQUEST_ITEMS: int = 129
     VLLM_MAX_IMAGE_PIXELS: int = 16777216
     VLLM_MAX_VIDEO_FRAMES: int = 64
     VLLM_IMAGE_FETCH_TIMEOUT: int = 5
@@ -2862,14 +2862,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
         user_visible=True,
     ),
     "VLLM_MAX_MEDIA_REQUEST_ITEMS": env_var(
-        lambda: int(os.getenv("VLLM_MAX_MEDIA_REQUEST_ITEMS", "32")),
+        lambda: int(os.getenv("VLLM_MAX_MEDIA_REQUEST_ITEMS", "129")),
         description=(
             "Maximum total raw media items per request, shared across modalities."
             " Zero disables the limit."
         ),
         category="configuration",
-        declared_default="32",
-        effective_default="32",
+        declared_default="129",
+        effective_default="129",
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=True,
@@ -19324,8 +19324,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         description=(
             "Legacy override for sm70_qsa_tuning.cublas_min_rows. The operator "
             "tuning table uses 512 when unset; retain this alias only to "
-            "replay old tuning during one released compatibility cycle. Remove in "
-            "1.5.2."
+            "replay old tuning during one released compatibility cycle."
         ),
         category="deprecated",
         declared_default="None",
@@ -19334,7 +19333,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "compatibility alias is unset."
         ),
         automatic_conditions=(
-            "'512' at vllm/models/qwen4_exp/nvidia/ops/qsa.py:module",
+            "'512' at vllm/config/kernel.py:Sm70QsaTuningConfig.cublas_min_rows",
         ),
         acceleration_paths=("QSA sparse attention/indexer",),
         user_visible=False,
@@ -19344,8 +19343,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
         description=(
             "Legacy override for sm70_qsa_tuning.cublas_min_score_elements. "
             "The operator tuning table uses 1048576 when unset; retain this "
-            "alias only to replay old tuning during the 1.5.1 compatibility "
-            "cycle. Remove after one released compatibility version."
+            "alias only to replay old tuning during one released compatibility "
+            "cycle."
         ),
         category="deprecated",
         declared_default="None",
@@ -19354,7 +19353,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "compatibility alias is unset."
         ),
         automatic_conditions=(
-            "str(1024 ** 2) at vllm/models/qwen4_exp/nvidia/ops/qsa.py:module",
+            "str(1024 ** 2) at vllm/config/kernel.py:"
+            "Sm70QsaTuningConfig.cublas_min_score_elements",
         ),
         acceleration_paths=("QSA sparse attention/indexer",),
         user_visible=False,
@@ -19364,8 +19364,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         description=(
             "Legacy override for sm70_qsa_tuning.score_tile_mb. The operator "
             "tuning table uses 64 when unset; retain this alias only to replay "
-            "old tuning during one released compatibility cycle. Remove after "
-            "one released compatibility version."
+            "old tuning during one released compatibility cycle."
         ),
         category="deprecated",
         declared_default="None",
@@ -19374,7 +19373,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "alias is unset."
         ),
         automatic_conditions=(
-            "'64' at vllm/models/qwen4_exp/nvidia/ops/qsa.py:module",
+            "'64' at vllm/config/kernel.py:Sm70QsaTuningConfig.score_tile_mb",
         ),
         acceleration_paths=("QSA sparse attention/indexer",),
         user_visible=False,
@@ -19449,8 +19448,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         description=(
             "Legacy override for sm70_qsa_tuning.xqa_page4_min_rows. The "
             "operator tuning table uses 64 when unset; retain this alias only "
-            "to replay old tuning during one released compatibility cycle. Remove "
-            "in 1.5.2."
+            "to replay old tuning during one released compatibility cycle."
         ),
         category="deprecated",
         declared_default="None",
@@ -19459,7 +19457,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "alias is unset."
         ),
         automatic_conditions=(
-            "'64' at vllm/models/qwen4_exp/nvidia/ops/qsa.py:module",
+            "'64' at vllm/config/kernel.py:Sm70QsaTuningConfig.xqa_page4_min_rows",
         ),
         acceleration_paths=("QSA sparse attention/indexer",),
         user_visible=False,

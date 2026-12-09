@@ -80,6 +80,9 @@ class RevoltaModelProfile:
     # Takes the Qwen QSA serving policy that EngineArgs and VllmConfig apply
     # (hybrid serving, kernel config and NVLink defaults) and its hooks below.
     QWEN_QSA_POLICY = False
+    # Video frames to sample unless --media-io-kwargs sets num_frames; None
+    # keeps the video loader's default.
+    MM_VIDEO_NUM_FRAMES: int | None = None
 
     @classmethod
     def admits_parallel(

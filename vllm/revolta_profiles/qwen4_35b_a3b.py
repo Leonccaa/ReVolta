@@ -116,13 +116,25 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
     # Measured fastest for thinking requests (four PCIe V100s); without
     # thinking, 1 draft is faster from 3 requests up.
     DFLASH2_K7_SCHEDULE = [(1, 1, 7), (2, 16, 3)]
-    # Images default to 1 MP each (see the ProcessingInfo).
-    MM_LIMITS = {"image": 16, "video": 1}
+    # Images default to 1 MP each (see the ProcessingInfo). A chat that resends
+    # its earlier images counts them again; the context bounds a request first.
+    MM_LIMITS = {"image": 128, "video": 1}
+    # Four frames, each at most 1 MP by the video pixel default (see the
+    # ProcessingInfo): a video takes at most about 2,048 tokens.
+    MM_VIDEO_NUM_FRAMES = 4
 
-    # A TP2 rank carries twice the TP4 width, and so do its decode graphs:
-    # NVFP4 + MTP with the INT8 cache captured 1.34-1.39 GiB per rank on two
-    # V100s, against the 705 MiB TP4 reserve.
-    TP2_MTP_PLANAR_KV_DEFAULTS = {"VLLM_V2_CUDAGRAPH_MEM_MIB": "1500"}
+    # A TP2 rank carries twice the TP4 width, and so do its decode graphs.
+    # Graph reserve (MiB) of NVFP4 + MTP with a planar cache on TP2, by the
+    # largest configured capture size, as (up to this size, reserve); the last
+    # tier takes every larger size and a size not known yet. Measured per
+    # rank on two V100s with the INT8 cache: capture sizes [4, 8, 16] took
+    # 0.22-0.23 GiB at four requests on the GPU cache and 0.29 GiB with Host
+    # KV for four requests of up to 256K, at capture; the default sizes took
+    # 1.34-1.39 GiB.
+    TP2_MTP_PLANAR_KV_GRAPH_TIERS: tuple[tuple[int | None, int], ...] = (
+        (16, 350),
+        (None, 1500),
+    )
 
     @classmethod
     def prefill_lane_defaults(cls, ctx: RevoltaProfileContext) -> dict[str, Any]:
@@ -252,6 +264,7 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         num_speculative_tokens_per_batch_size: list[tuple[int, int, int]] | None = None,
         num_speculative_tokens: int | None = None,
         mixed_prefill_step_latency_ms: float = 0,
+        max_cudagraph_capture_size: int | None = None,
     ) -> dict[str, str]:
         """Environment defaults of an admitted model, before native imports.
 
@@ -278,7 +291,12 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
                     )
                 )
                 if tensor_parallel_size == 2:
-                    defaults.update(cls.TP2_MTP_PLANAR_KV_DEFAULTS)
+                    defaults["VLLM_V2_CUDAGRAPH_MEM_MIB"] = str(
+                        _graph_reserve_tier(
+                            cls.TP2_MTP_PLANAR_KV_GRAPH_TIERS,
+                            max_cudagraph_capture_size,
+                        )
+                    )
         elif quantization == "fp8" and speculative_method == "dflash":
             # Not measured with FP8 weights: the NVFP4 values, since the
             # graphs follow the speculative method rather than the format.
@@ -392,6 +410,7 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
                 parallel.enable_expert_parallel or parallel.enable_dbo
             ),
             **qwen_qsa.refine_resolved_args(vllm_config),
+            max_cudagraph_capture_size=_explicit_max_capture_size(vllm_config),
         )
 
     @classmethod
@@ -425,3 +444,30 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
     @classmethod
     def mm_limits_default(cls) -> dict[str, int] | None:
         return cls.MM_LIMITS
+
+
+def _explicit_max_capture_size(vllm_config: "VllmConfig") -> int | None:
+    """The largest CUDA graph size the user configured, if any.
+
+    The profile's second pass runs before VllmConfig fills in the default
+    capture sizes, so only configured sizes are known here.
+    """
+    compilation = vllm_config.compilation_config
+    if compilation.max_cudagraph_capture_size is not None:
+        return compilation.max_cudagraph_capture_size
+    sizes = compilation.cudagraph_capture_sizes
+    return max(sizes) if sizes else None
+
+
+def _graph_reserve_tier(
+    tiers: tuple[tuple[int | None, int], ...], max_capture_size: int | None
+) -> int:
+    """The reserve of the first tier that covers the size; else the last."""
+    for bound, reserve in tiers[:-1]:
+        if (
+            max_capture_size is not None
+            and bound is not None
+            and max_capture_size <= bound
+        ):
+            return reserve
+    return tiers[-1][1]

@@ -51,8 +51,12 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
     # when the target is 0). The serving profile resolves the target to 0, so
     # this tier applies only when a positive target is set explicitly.
     AWQ_DFLASH_PLANAR_KV_MIXED_PREFILL_DEFAULTS = {"VLLM_V2_CUDAGRAPH_MEM_MIB": "1150"}
-    # Images default to 1 MP each (see the ProcessingInfo).
-    MM_LIMITS = {"image": 16, "video": 1}
+    # Images default to 1 MP each (see the ProcessingInfo). A chat that resends
+    # its earlier images counts them again; the context bounds a request first.
+    MM_LIMITS = {"image": 128, "video": 1}
+    # Four frames, each at most 1 MP by the video pixel default (see the
+    # ProcessingInfo): a video takes at most about 2,048 tokens.
+    MM_VIDEO_NUM_FRAMES = 4
     # Dynamic DFlash2 schedule with seven drafts.
     DFLASH2_K7_SCHEDULE = [(1, 3, 7), (4, 4, 3), (5, 8, 4)]
 

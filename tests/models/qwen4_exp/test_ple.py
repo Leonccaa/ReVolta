@@ -321,22 +321,17 @@ def test_configured_host_share_is_checked_once_before_the_ranks_start(
     ple_config = SimpleNamespace(ple_layer_ids=[1])
     set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_GIB", "6")
     set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB", None)
-    monkeypatch.setattr(ple_common, "total_host_bytes", lambda: 30 * gib)
+    monkeypatch.setattr(ple_common, "numa_host_memory", lambda **_: None)
+    monkeypatch.setattr(ple_common, "total_host_bytes", lambda *_: 30 * gib)
     monkeypatch.setattr(
         ple_common, "cgroup_host_memory", lambda **_: (None, None), raising=False
     )
     # 30 GiB host, 7.5 GiB reserve: two ranks of 6 GiB need 19.5 GiB available.
-    monkeypatch.setattr(ple_common, "available_host_bytes", lambda: int(19.5 * gib))
+    monkeypatch.setattr(ple_common, "available_host_bytes", lambda *_: int(19.5 * gib))
     check_ple_host_share(ple_config, ranks_sharing_host=2)
-    monkeypatch.setattr(ple_common, "available_host_bytes", lambda: 19 * gib)
-    warnings = []
-    monkeypatch.setattr(
-        ple_common.logger, "warning", lambda msg, *args: warnings.append(msg % args)
-    )
-    # HOST_GIB is a cap; preflight cannot reject a smaller actual table.
-    check_ple_host_share(ple_config, ranks_sharing_host=2)
-    assert len(warnings) == 1
-    assert "PLE configured upper bound 12.0 GiB" in warnings[0]
+    monkeypatch.setattr(ple_common, "available_host_bytes", lambda *_: 19 * gib)
+    with pytest.raises(RuntimeError, match="PLE configured upper bound 12.0 GiB"):
+        check_ple_host_share(ple_config, ranks_sharing_host=2)
     # A smaller reserve makes room again.
     set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB", "4")
     check_ple_host_share(ple_config, ranks_sharing_host=2)
@@ -347,7 +342,7 @@ def test_configured_host_share_is_checked_once_before_the_ranks_start(
     set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_GIB", None)
     check_ple_host_share(ple_config, ranks_sharing_host=2)
     set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_GIB", "6")
-    monkeypatch.setattr(ple_common, "available_host_bytes", lambda: None)
+    monkeypatch.setattr(ple_common, "available_host_bytes", lambda *_: None)
     check_ple_host_share(ple_config, ranks_sharing_host=2)
 
 
@@ -371,6 +366,7 @@ def test_derived_host_share_cut_by_the_host_goes_to_the_disk_tier(
 ) -> None:
     _patch_tp(monkeypatch, rank=0, world_size=1)
     _patch_cascade(monkeypatch, host_bytes=None)
+    monkeypatch.setattr(ple_module, "numa_host_memory", lambda: None)
     monkeypatch.setattr(ple_module, "available_host_bytes", lambda: 3 * 8)
     monkeypatch.setattr(ple_module, "total_host_bytes", lambda: 32 * 1024**3)
     monkeypatch.setattr(ple_module, "ple_host_reserve_bytes", lambda total: 0)

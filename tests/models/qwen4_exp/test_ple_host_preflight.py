@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import os
+from functools import partial
 from types import SimpleNamespace as NS
 
 import pytest
@@ -9,6 +11,170 @@ from tests.utils import set_lazy_env
 from vllm.models.qwen4_exp.nvidia.ple_layer import Qwen4ExpPinnedHostEmbedding
 
 GIB = 1 << 30
+
+
+@pytest.fixture
+def numa_paths(tmp_path):
+    root = tmp_path / "cgroup"
+    child = root / "worker"
+    child.mkdir(parents=True)
+    (root / "memory.max").write_text(str(320 * GIB))
+    (root / "memory.current").write_text(str(32 * GIB))
+    (child / "cpuset.mems.effective").write_text("0\n")
+    membership = tmp_path / "cgroup-membership"
+    membership.write_text("0::/worker\n")
+    status = tmp_path / "status"
+    status.write_text("Mems_allowed_list:\t0-1,3\n")
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text(f"MemTotal: {512 << 20} kB\nMemAvailable: {300 << 20} kB\n")
+    sysfs = tmp_path / "node"
+    node0 = sysfs / "node0"
+    node0.mkdir(parents=True)
+    (sysfs / "has_memory").write_text("0-1,3\n")
+    (node0 / "meminfo").write_text(
+        "Node 0 MemTotal: 263947260 kB\n"
+        f"Node 0 MemFree: {96 << 20} kB\n"
+        f"Node 0 Active(file): {8 << 20} kB\n"
+        f"Node 0 Inactive(file): {4 << 20} kB\n"
+        f"Node 0 KReclaimable: {2 << 20} kB\n"
+        f"Node 0 SReclaimable: {1 << 20} kB\n"
+        f"Node 0 Shmem: {4 << 20} kB\n"
+    )
+    zoneinfo = tmp_path / "zoneinfo"
+    half_gib_pages = GIB // (2 * os.sysconf("SC_PAGE_SIZE"))
+    zoneinfo.write_text(
+        f"Node 0, zone DMA32\n        low {half_gib_pages}\n"
+        f"Node 0, zone Normal\n        low {half_gib_pages}\n"
+        f"Node 1, zone Normal\n        low {half_gib_pages}\n"
+    )
+    return dict(
+        root=root,
+        membership=membership,
+        status=status,
+        sysfs=sysfs,
+        zoneinfo=zoneinfo,
+        meminfo=meminfo,
+    )
+
+
+def test_all_numa_nodes_keep_existing_preflight(numa_paths):
+    child = numa_paths["root"] / "worker"
+    (child / "cpuset.mems.effective").write_text("0-1,3\n")
+    assert ple.preflight_host_memory(**numa_paths) == (
+        320 * GIB,
+        288 * GIB,
+        "cgroup v2 memory.max/memory.current",
+    )
+
+
+def test_restricted_numa_node_caps_preflight(numa_paths):
+    assert ple.preflight_host_memory(**numa_paths) == (
+        263947260 * 1024,
+        (96 - 1 + 12 - 1 + 2 - 1) * GIB,
+        "NUMA nodes 0 (cpuset.mems)",
+    )
+    root = numa_paths["root"]
+    (root / "memory.max").write_text(str(220 * GIB))
+    (root / "memory.current").write_text(str(210 * GIB))
+    (root / "memory.stat").write_text(f"inactive_file {106 * GIB}\n")
+    assert ple.preflight_host_memory(**numa_paths)[:2] == (220 * GIB, 10 * GIB)
+    assert ple.preflight_host_memory(**numa_paths, exclude_inactive_file=True)[:2] == (
+        220 * GIB,
+        107 * GIB,
+    )
+
+
+def test_cpuset_uses_parent_then_proc_status(numa_paths):
+    root = numa_paths["root"]
+    (root / "worker" / "cpuset.mems.effective").write_text("\n")
+    (root / "cpuset.mems.effective").write_text("0\n")
+    assert ple.preflight_host_memory(**numa_paths)[2] == "NUMA nodes 0 (cpuset.mems)"
+
+    (root / "cpuset.mems.effective").write_text("bad\n")
+    numa_paths["status"].write_text("Mems_allowed_list:\t0,3\n")
+    sysfs = numa_paths["sysfs"]
+    (sysfs / "has_memory").rename(sysfs / "online")
+    node3 = sysfs / "node3"
+    node3.mkdir()
+    (node3 / "meminfo").write_text(
+        f"Node 3 MemTotal: {64 << 20} kB\n"
+        f"Node 3 MemFree: {23 << 20} kB\n"
+        f"Node 3 Active(file): {2 << 20} kB\n"
+        "Node 3 Inactive(file): 0 kB\n"
+        f"Node 3 SReclaimable: {1 << 20} kB\n"
+    )
+    numa_paths["zoneinfo"].unlink()
+    assert ple.preflight_host_memory(**numa_paths) == (
+        263947260 * 1024 + 64 * GIB,
+        (96 + 12 + 2 + 23 + 2 + 1) * GIB,
+        "NUMA nodes 0,3 (cpuset.mems)",
+    )
+
+
+def test_missing_numa_sysfs_keeps_existing_preflight(numa_paths):
+    numa_paths["sysfs"] /= "missing"
+    assert ple.preflight_host_memory(**numa_paths) == (
+        320 * GIB,
+        288 * GIB,
+        "cgroup v2 memory.max/memory.current",
+    )
+
+
+def test_derived_ple_budget_uses_the_restricted_node(monkeypatch, numa_paths):
+    from vllm.models.qwen4_exp.nvidia import ple_layer
+
+    numa_paths.pop("meminfo")
+    monkeypatch.setattr(
+        ple_layer, "numa_host_memory", partial(ple.numa_host_memory, **numa_paths)
+    )
+    parallel = NS(
+        tensor_parallel_size=4, local_world_size=4, data_parallel_size_local=1
+    )
+    monkeypatch.setattr(
+        ple_layer, "get_current_vllm_config", lambda: NS(parallel_config=parallel)
+    )
+    set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB", None)
+    layer = Qwen4ExpPinnedHostEmbedding.__new__(Qwen4ExpPinnedHostEmbedding)
+    assert layer._cap_derived_host_budget(32 * GIB) == (107 - 8) * GIB // 4
+
+
+@pytest.mark.parametrize("mode", [None, "warn", "off"])
+def test_numa_shortage_without_ple(monkeypatch, caplog, numa_paths, mode):
+    set_lazy_env(monkeypatch, "VLLM_HOST_MEMORY_PREFLIGHT", mode)
+    set_lazy_env(monkeypatch, "VLLM_HOST_MEMORY_WORKER_RESERVE_GIB", "2")
+    set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB", None)
+    monkeypatch.setattr(
+        ple, "preflight_host_memory", partial(ple.preflight_host_memory, **numa_paths)
+    )
+    config = NS(kernel_config=NS(long_context_kv=NS(enabled=True, host_store_gib=107)))
+
+    def check():
+        ple.check_ple_host_share(
+            NS(), 2, cpu_kv_bytes=ple.cpu_kv_offload_bytes(config), local_worker_count=4
+        )
+
+    if mode is None:
+        with pytest.raises(RuntimeError) as excinfo:
+            check()
+        message = str(excinfo.value)
+    else:
+        check()
+        if mode == "off":
+            assert "Host memory preflight" not in caplog.text
+            return
+        assert caplog.records[-1].levelname == "WARNING"
+        message = caplog.records[-1].getMessage()
+    for detail in (
+        "NUMA nodes 0 (cpuset.mems)",
+        "107.0 GiB available, 123.0 GiB required",
+        "PLE configured upper bound 0.0 GiB",
+        "CPU KV pool 107.0 GiB total",
+        "reserve 8.0 GiB",
+        "worker reserve 8.0 GiB (2.0 GiB x 4 local workers)",
+        "host_store_gib",
+        "VLLM_HOST_MEMORY_PREFLIGHT=warn or off",
+    ):
+        assert detail in message
 
 
 def test_cgroup_limit_and_current_include_tighter_parent(tmp_path):
@@ -31,8 +197,9 @@ def test_unavailable_cgroup_limit_falls_back_to_meminfo(monkeypatch, tmp_path, l
     membership.write_text("0::/\n")
     assert ple.cgroup_host_memory(tmp_path, membership) == (None, None)
     monkeypatch.setattr(ple, "cgroup_host_memory", lambda **_: (None, None))
-    monkeypatch.setattr(ple, "total_host_bytes", lambda: 256 * GIB)
-    monkeypatch.setattr(ple, "available_host_bytes", lambda: 200 * GIB)
+    monkeypatch.setattr(ple, "numa_host_memory", lambda **_: None)
+    monkeypatch.setattr(ple, "total_host_bytes", lambda *_: 256 * GIB)
+    monkeypatch.setattr(ple, "available_host_bytes", lambda *_: 200 * GIB)
     assert ple.preflight_host_memory() == (256 * GIB, 200 * GIB, "/proc/meminfo")
 
 
@@ -40,16 +207,13 @@ def test_cgroup_shortage_counts_cpu_kv_pool_once(monkeypatch):
     set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_GIB", "12")
     set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB", None)
     monkeypatch.setattr(ple, "cgroup_host_memory", lambda **_: (128 * GIB, 100 * GIB))
-    monkeypatch.setattr(ple, "available_host_bytes", lambda: 400 * GIB)
-    warnings = []
-    monkeypatch.setattr(
-        ple.logger, "warning", lambda msg, *args: warnings.append(msg % args)
-    )
-    ple.check_ple_host_share(NS(ple_layer_ids=[1]), 4, cpu_kv_bytes=48 * GIB)
-    assert len(warnings) == 1
-    message = warnings[0]
-    assert "cgroup" in message and "48.0" in message and "CPU KV" in message
-    assert "100.0" in message and "reserve 8.0" in message
+    monkeypatch.setattr(ple, "numa_host_memory", lambda **_: None)
+    monkeypatch.setattr(ple, "available_host_bytes", lambda *_: 400 * GIB)
+    with pytest.raises(RuntimeError) as excinfo:
+        ple.check_ple_host_share(NS(ple_layer_ids=[1]), 4, cpu_kv_bytes=48 * GIB)
+    message = str(excinfo.value)
+    assert "cgroup" in message and "CPU KV pool 48.0 GiB total" in message
+    assert "100.0 GiB available, 104.0 GiB required" in message
 
 
 @pytest.mark.parametrize(
@@ -67,18 +231,23 @@ def test_full_fp8_host_preflight(
 ):
     set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_GIB", cap)
     set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB", None)
+    set_lazy_env(monkeypatch, "VLLM_HOST_MEMORY_PREFLIGHT", "off" if fails else "warn")
     (tmp_path / "memory.max").write_text(str(128 * GIB))
     (tmp_path / "memory.current").write_text(str((128 - available) * GIB))
     (tmp_path / "memory.stat").write_text(f"inactive_file {inactive_file * GIB}\n")
     membership = tmp_path / "membership"
     membership.write_text("0::/\n")
-    read_cgroup = ple.cgroup_host_memory
     monkeypatch.setattr(
         ple,
-        "cgroup_host_memory",
-        lambda **kwargs: read_cgroup(tmp_path, membership, **kwargs),
+        "preflight_host_memory",
+        partial(
+            ple.preflight_host_memory,
+            root=tmp_path,
+            membership=membership,
+            sysfs=tmp_path / "missing",
+        ),
     )
-    monkeypatch.setattr(ple, "available_host_bytes", lambda: 200 * GIB)
+    monkeypatch.setattr(ple, "available_host_bytes", lambda *_: 200 * GIB)
     text = NS(
         ple_layer_ids=[1],
         ple_offload_embedding=True,
@@ -105,19 +274,14 @@ def test_full_fp8_host_preflight(
 def test_existing_preflight_cannot_pass_on_host_ram_above_container_limit(monkeypatch):
     set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_GIB", "32")
     set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB", None)
-    monkeypatch.setattr(ple, "total_host_bytes", lambda: 512 * GIB)
-    monkeypatch.setattr(ple, "available_host_bytes", lambda: 400 * GIB)
+    monkeypatch.setattr(ple, "numa_host_memory", lambda **_: None)
+    monkeypatch.setattr(ple, "total_host_bytes", lambda *_: 512 * GIB)
+    monkeypatch.setattr(ple, "available_host_bytes", lambda *_: 400 * GIB)
     monkeypatch.setattr(
         ple, "cgroup_host_memory", lambda **_: (128 * GIB, 120 * GIB), raising=False
     )
-    warnings = []
-    monkeypatch.setattr(
-        ple.logger, "warning", lambda msg, *args: warnings.append(msg % args)
-    )
-    # Exercise the existing public call without any new keyword arguments.
-    ple.check_ple_host_share(NS(ple_layer_ids=[1]), 4)
-    assert len(warnings) == 1
-    assert "cgroup" in warnings[0] and "128.0" in warnings[0]
+    with pytest.raises(RuntimeError, match=r"cgroup.*limit 128\.0 GiB"):
+        ple.check_ple_host_share(NS(ple_layer_ids=[1]), 4)
 
 
 @pytest.mark.parametrize(

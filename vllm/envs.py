@@ -1045,6 +1045,8 @@ if TYPE_CHECKING:
     VLLM_QWEN4EXP_PLE_HOST_GIB: float | None = None
     VLLM_QWEN4EXP_PLE_VRAM_RESERVE_GIB: float | None = None
     VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB: float | None = None
+    VLLM_HOST_MEMORY_PREFLIGHT: str = "error"
+    VLLM_HOST_MEMORY_WORKER_RESERVE_GIB: float = 0.0
     VLLM_SM70_CHECKPOINT_CACHE_DROP: bool = True
     REVOLTA_RESEARCH_CHECKPOINT_CACHE_DROP: bool = False
     VLLM_LOG_MODEL_INSPECTION: bool = False
@@ -16528,6 +16530,37 @@ environment_variables: dict[str, Callable[[], Any]] = {
         category="configuration",
         declared_default="None",
         effective_default="None",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    # Startup check for the combined configured host-memory demand.
+    "VLLM_HOST_MEMORY_PREFLIGHT": env_var(
+        env_with_choices(
+            "VLLM_HOST_MEMORY_PREFLIGHT", "error", ["error", "warn", "off"]
+        ),
+        description=(
+            "How to handle a host-memory budget that exceeds startup headroom: "
+            "error stops startup, warn logs the shortage, and off skips the "
+            "combined budget check. The automatic PLE placement check still runs."
+        ),
+        category="configuration",
+        declared_default="'error'",
+        effective_default="'error'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    # Keep the default at zero pending December 9 worker RSS measurements.
+    "VLLM_HOST_MEMORY_WORKER_RESERVE_GIB": env_var(
+        lambda: float(os.getenv("VLLM_HOST_MEMORY_WORKER_RESERVE_GIB", "0")),
+        description=(
+            "Additional host memory in GiB reserved per local worker for runtime "
+            "growth in the startup host-memory budget check."
+        ),
+        category="configuration",
+        declared_default="0.0",
+        effective_default="0.0",
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=True,

@@ -105,6 +105,7 @@ from ..common.ple import (
     copy_ple_embedding_shard_,
     copy_ple_embedding_shard_tiers_,
     kv_cache_bytes_for_max_model_len,
+    numa_host_memory,
     plan_ple_disk_segments,
     plan_ple_placement,
     ple_cascade_configured,
@@ -871,9 +872,15 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         disk tier. A configured budget is checked once before the ranks start
         (check_ple_host_share) and used as given.
         """
-        host_available = available_host_bytes()
-        host_total = total_host_bytes()
-        if not budget or host_available is None or host_total is None:
+        if not budget:
+            return budget
+        numa_memory = numa_host_memory()
+        if numa_memory is None:
+            host_available = available_host_bytes()
+            host_total = total_host_bytes()
+        else:
+            host_total, host_available, _ = numa_memory
+        if host_available is None or host_total is None:
             return budget
         # The table lives on the first pipeline stage only, so its
         # tensor-parallel ranks are the ones sharing this host's memory.

@@ -119,10 +119,17 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
     # Images default to 1 MP each (see the ProcessingInfo).
     MM_LIMITS = {"image": 16, "video": 1}
 
-    # A TP2 rank carries twice the TP4 width, and so do its decode graphs:
-    # NVFP4 + MTP with the INT8 cache captured 1.34-1.39 GiB per rank on two
-    # V100s, against the 705 MiB TP4 reserve.
-    TP2_MTP_PLANAR_KV_DEFAULTS = {"VLLM_V2_CUDAGRAPH_MEM_MIB": "1500"}
+    # A TP2 rank carries twice the TP4 width, and so do its decode graphs.
+    # Graph reserve (MiB) of NVFP4 + MTP with a planar cache on TP2, by the
+    # largest captured batch, as (up to this size, reserve); None is any size.
+    # Measured per rank on two V100s with the INT8 cache: graphs of up to 16
+    # tokens ([4, 8, 16], the 16 GB recipe) took 0.22-0.23 GiB; the default
+    # sizes took 1.34-1.39 GiB. A size between measured points takes the next
+    # larger tier, and so does a run whose largest size is not known yet.
+    TP2_MTP_PLANAR_KV_GRAPH_TIERS: tuple[tuple[int | None, int], ...] = (
+        (16, 300),
+        (None, 1500),
+    )
 
     @classmethod
     def prefill_lane_defaults(cls, ctx: RevoltaProfileContext) -> dict[str, Any]:
@@ -241,6 +248,7 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         num_speculative_tokens_per_batch_size: list[tuple[int, int, int]] | None = None,
         num_speculative_tokens: int | None = None,
         mixed_prefill_step_latency_ms: float = 0,
+        max_cudagraph_capture_size: int | None = None,
     ) -> dict[str, str]:
         """Environment defaults of an admitted model, before native imports.
 
@@ -267,7 +275,12 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
                     )
                 )
                 if tensor_parallel_size == 2:
-                    defaults.update(cls.TP2_MTP_PLANAR_KV_DEFAULTS)
+                    defaults["VLLM_V2_CUDAGRAPH_MEM_MIB"] = str(
+                        qwen_qsa.graph_reserve_tier(
+                            cls.TP2_MTP_PLANAR_KV_GRAPH_TIERS,
+                            max_cudagraph_capture_size,
+                        )
+                    )
         elif quantization == "fp8" and speculative_method == "dflash":
             # Not measured with FP8 weights: the NVFP4 values, since the
             # graphs follow the speculative method rather than the format.
@@ -381,6 +394,7 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
                 parallel.enable_expert_parallel or parallel.enable_dbo
             ),
             **qwen_qsa.refine_resolved_args(vllm_config),
+            max_cudagraph_capture_size=qwen_qsa.explicit_max_capture_size(vllm_config),
         )
 
     @classmethod

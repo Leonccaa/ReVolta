@@ -152,6 +152,35 @@ def mtp_planar_kv_defaults(
     )
 
 
+def explicit_max_capture_size(vllm_config: "VllmConfig") -> int | None:
+    """The largest CUDA graph size the user set, if any.
+
+    The profile's second pass runs before VllmConfig fills in the default
+    capture sizes, so only explicit sizes are known here.
+    """
+    compilation = vllm_config.compilation_config
+    if compilation.max_cudagraph_capture_size is not None:
+        return compilation.max_cudagraph_capture_size
+    sizes = compilation.cudagraph_capture_sizes
+    return max(sizes) if sizes else None
+
+
+def graph_reserve_tier(
+    tiers: tuple[tuple[int | None, int], ...], max_capture_size: int | None
+) -> int:
+    """The reserve of the first tier that covers the largest captured size.
+
+    Tiers are (up to this size, reserve) in increasing order, the last one
+    open (None). An unknown size takes the last tier.
+    """
+    for bound, reserve in tiers:
+        if bound is None or (
+            max_capture_size is not None and max_capture_size <= bound
+        ):
+            return reserve
+    raise ValueError("graph reserve tiers must end with an open tier")
+
+
 def add_interconnect_and_serving_defaults(
     defaults: dict[str, str],
     *,

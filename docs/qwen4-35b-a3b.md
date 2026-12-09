@@ -283,7 +283,6 @@ The low-latency path also leaves 61,353 more tokens of KV pool (2,142,701). With
 with these environment variables:
 
 ```bash
-VLLM_V2_CUDAGRAPH_MEM_MIB=200
 VLLM_SM70_QWEN38_BATCH_FASTPATH=0
 VLLM_SM70_QWEN38_GDN_NO_PACK=1
 VLLM_SM70_MTP_HC_BATCH=0
@@ -292,7 +291,7 @@ VLLM_SM70_MTP_SHARED_BATCH=0
 VLLM_SM70_INTERCONNECT=nccl
 ```
 
-`VLLM_V2_CUDAGRAPH_MEM_MIB` sets the memory reserved for CUDA graphs before the KV cache is sized. The next five variables turn off packed weight copies that the decode batch kernels read. Each trades memory for decode speed: on 32 GB cards they stay on, and on 16 GB cards they do not fit (with them, the KV cache budget was negative).
+The memory reserved for CUDA graphs before the KV cache is sized follows the largest captured size: with graphs of up to 16 tokens, as here, the profile reserves 300 MiB per card (they took 0.22–0.23 GiB), against 1500 MiB with the default sizes. `VLLM_V2_CUDAGRAPH_MEM_MIB` overrides it; a value below what the graphs take lets them grow past the KV budget. The five variables turn off packed weight copies that the decode batch kernels read. Each trades memory for decode speed: on 32 GB cards they stay on, and on 16 GB cards they do not fit (with them, the KV cache budget was negative).
 
 - `VLLM_SM70_QWEN38_GDN_NO_PACK=1`: the packed GDN input projection, about 0.7 GiB per card at TP2. `VLLM_SM70_QWEN38_BATCH_FASTPATH=0` also leaves it out, so with both set it stays off; the tested runs set only `VLLM_SM70_QWEN38_BATCH_FASTPATH=0` for it. (`VLLM_SM70_QWEN38_GDN_INPUT_BATCH` acts on Qwen3.8 Flash-Next only.)
 - `VLLM_SM70_QWEN38_BATCH_FASTPATH=0` and `VLLM_SM70_MTP_HC_BATCH=0`: the replicated hyper-connection packs. Since the profile keeps one copy of the hyper-connection weights (`sm70_hc_single_copy`, on by default), the packs replace the checkpoint copy instead of adding to it, so `VLLM_SM70_QWEN38_HC_PREFER_REPLICATED=0` no longer saves memory.
@@ -300,7 +299,7 @@ VLLM_SM70_INTERCONNECT=nccl
 
 `VLLM_SM70_INTERCONNECT=nccl` keeps the all-reduce on NCCL on PCIe, the path these figures were measured with. At TP2 it applies on PCIe only: two cards joined by NVLink take the NVLink all-reduce regardless; use `--disable-custom-all-reduce` there for NCCL. With the PCIe push all-reduce, startup used about 2.4 GiB more for a few seconds. The KV cache stays INT8 (the default) and prefix caching stays on. These figures were measured with the Hugging Face entry; the tokenizer entry does not change GPU memory. With `--max-num-seqs 1` the prefill lane turns itself off (a lane job takes a request slot) and logs `Prefill lane disabled: max_num_seqs is under 2`; the figures below are without the lane.
 
-Measured per card: 13.14 GiB of weights, a KV cache of 1.38 GiB (181,862 tokens), 0.15 GiB of CUDA graphs; a retrieval prompt of 128,318 tokens was answered correctly. Memory in use peaked at 16,068 MiB during startup, about 300 MiB below the 16,384 MiB of a 16 GB V100. One request decoded a 512-token essay at 97 tokens per second greedy and 90 with the checkpoint's sampling defaults (measured as in Speed, thinking off).
+Measured per card, with a 200 MiB graph reserve before the profile default above (the 300 MiB default leaves about 0.1 GiB less KV cache): 13.14 GiB of weights, a KV cache of 1.38 GiB (181,862 tokens), 0.15 GiB of CUDA graphs; a retrieval prompt of 128,318 tokens was answered correctly. Memory in use peaked at 16,068 MiB during startup, about 300 MiB below the 16,384 MiB of a 16 GB V100. One request decoded a 512-token essay at 97 tokens per second greedy and 90 with the checkpoint's sampling defaults (measured as in Speed, thinking off).
 
 - The margin is small. Some 16 GB cards report about 16,160 MiB in total, which leaves less.
 - A first start with an empty compile cache needed more memory for a few seconds (up to about 17.5 GB in our runs) and may run out of memory on a 16 GB card; start it again.

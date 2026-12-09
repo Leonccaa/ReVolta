@@ -89,15 +89,15 @@ Instead of pinned host memory, the whole PLE table can stay as file-backed mappi
 
 Measured in 0.1.4 (Uncensored AWQ, DFlash2, E4M3 KV, 250 W, table on a local NVMe or SATA SSD): the engine started and served under 64 GiB and 32 GiB container memory limits, also with a 32 GiB CPU KV pool under 64 GiB, and greedy outputs matched the pinned-memory path. Single-request decoding was about 23–25% slower (101.5–104.9 against 135.5 tokens/s), and a cold first token took 1.6–2.3 times as long; once the table pages for a prompt had been read, the first token was within 2–8% of the pinned path. Peak memory of the serving container was about 57 GiB under the 64 GiB limit and 30 GiB under 32 GiB. Not measured: a machine with little physical RAM (the limits were set on the container) and long-running stability.
 
-With the prefill lane (experimental in 0.3.0): the lane runs with the table on disk as above. Before it queues each chunk, it waits on the CPU for the PLE process's results. The same code serves `VLLM_PLE_CPU_OFFLOAD=1` without the disk, where the PLE process holds the table in its memory. Tested on Qwen4-35B-A3B NVFP4 at TP2 with MTP, one run per arm. The checkpoint was on a network file system, not a local SSD, and the PLE files were dropped from the page cache before each arm.
+With the prefill lane (experimental in 0.3.0): the lane runs with the table on disk as above. Before it queues each chunk, it waits on the CPU for the PLE process's results. The same code serves `VLLM_PLE_CPU_OFFLOAD=1` without the disk, where the PLE process holds the table in its memory. Tested on Qwen4-35B-A3B NVFP4 at TP2 with MTP, one run per arm, with the PLE files dropped from the page cache before each arm: first with the checkpoint on a network file system, then with the PLE shards on a local SSD.
 
 - Greedy outputs of nine fixed prompts matched the pinned-memory path text for text.
 - Long-prompt retrieval passed 8/8.
-- 15 lane jobs: none hung or failed.
-- An idle 64K-token prompt took 24–27 s to its first token, with or without the lane, against 11.6 s with the table in pinned memory. The PLE pages are read from disk as the prompt needs them.
-- While the lane prefilled a 44K-token prompt, four decoding requests averaged about 85 tokens/s each, against about 21 with the lane off.
+- 32 lane jobs: none hung or failed.
+- An idle 64K-token prompt took 14–14.5 s to its first token from the local SSD and 24–27 s from the network file system, with or without the lane, against 11.6 s with the table in pinned memory. The PLE pages are read from disk as the prompt needs them; the same prompt again took 11.7 s.
+- While the lane prefilled a 44K-token prompt, four decoding requests averaged about 85 tokens/s each from the network file system (81–147 from the local SSD), against about 21 with the lane off.
 
-Known limit: the PLE process serves one request at a time. A lane chunk's lookup (up to 8192 tokens) runs to its end before the next decoding step's lookup, so a decoding step can stall for about half a second. With the table on disk the longest gap was 0.40 s with the lane, against 0.61 s with it off. With the table in the PLE process's memory it was 0.55 s, against 0.28 s. Not tested: a local SSD, the PLE cascade, other models and TP sizes, and long-running stability.
+Known limit: the PLE process serves one request at a time. A lane chunk's lookup (up to 8192 tokens) runs to its end before the next decoding step's lookup, so a decoding step can stall for about half a second. With the table on disk the longest gap was 0.40 s with the lane, against 0.61–0.70 s with it off, on either disk. With the table in the PLE process's memory it was 0.55 s, against 0.28 s. Not tested: the PLE cascade, other models and TP sizes, and long-running stability.
 
 ### Long context
 

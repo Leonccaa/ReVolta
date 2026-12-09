@@ -593,11 +593,16 @@ def test_lane_hands_the_tail_image_over_to_the_main_path():
 def test_lane_does_not_hand_over_what_the_main_path_has():
     scheduler = _scheduler(lane_kwargs={"multimodal": True})
     scheduler.lane.encoder_cache_manager = scheduler.encoder_cache_manager
-    scheduler.encoder_cache_manager.cached["tail-image"] = set()
+    manager = scheduler.encoder_cache_manager
+    manager.cached["tail-image"] = set()
+    manager.num_embeds_by_hash["tail-image"] = 20
+    manager.freeable["tail-image"] = 20
     scheduler.add_request(_image("tail", offset=LONG - 20))
 
     (job,) = _step(scheduler).lane_jobs
     assert job.handover == ()
+    # The request holds it until the main path reaches it.
+    assert manager.cached["tail-image"] == {"tail"}
 
 
 @pytest.mark.parametrize("report_first", [False, True])
@@ -872,6 +877,25 @@ def test_handover_does_not_evict_what_a_job_hands_over(in_flight):
 
     assert "H" in manager.cached and "H" not in manager.freed
     assert manager.cached["H"] == (set() if in_flight else {"first"})
+
+
+def test_job_holds_the_inputs_the_main_cache_already_has():
+    """A job hands over B; A, freeable in the main path's encoder cache, is
+    held by its request once the job is issued, so another handover does
+    not evict it before the main path reaches it."""
+    scheduler = _encoding_for_main()
+    lane = scheduler.lane
+    manager = lane.encoder_cache_manager = EncoderCacheManager(cache_size=40)
+    _held(manager, ["A"], freeable={"A"})
+    request = _images("first", ["A", "B"])
+    assert lane.encode_first(request, 0)
+    (job,) = lane.take_jobs()
+    assert job.handover == (1,)
+    assert manager.cached["A"] == {"first"} and "A" not in manager.freeable
+
+    _held(manager, ["C", "D"])
+
+    assert "A" in manager.cached and "A" not in manager.freed
 
 
 def test_handover_waits_for_room_in_the_main_encoder_cache():

@@ -298,8 +298,12 @@ class PrefillLaneScheduler:
             for i in handover
             if request.mm_features[i].identifier not in in_flight
         )
+        # The request holds its cached inputs once it goes ahead: not room.
+        own = {feature.identifier for feature in request.mm_features}
         room = manager.num_free_slots + sum(
-            n for mm_hash, n in manager.freeable.items() if mm_hash not in in_flight
+            n
+            for mm_hash, n in manager.freeable.items()
+            if mm_hash not in in_flight and mm_hash not in own
         )
         pending = sum(
             n for mm_hash, n in in_flight.items() if mm_hash not in manager.cached
@@ -322,14 +326,12 @@ class PrefillLaneScheduler:
             return False
         handover = self._handover(request, num_computed_tokens)
         if not handover:
-            for i, feature in enumerate(request.mm_features):
-                pos = feature.mm_position
-                if pos.offset + pos.length > num_computed_tokens:
-                    manager.check_and_update_cache(request, i)
+            self._hold_cached(request, num_computed_tokens)
             return False
         if self._full(True) or not self._has_room(request, handover):
             self.deferred = True
             return True
+        self._hold_cached(request, num_computed_tokens)
         new_req = NewRequestData.from_request(request, ())
         new_req.num_computed_tokens = num_computed_tokens
         job = LaneJob(
@@ -397,6 +399,7 @@ class PrefillLaneScheduler:
             ec_metadata=ec_metadata,
             handover=self._handover(request, end),
         )
+        self._hold_cached(request, end)
         self._hot_ids = []
         self._next_job_id += 1
         self.jobs[job.job_id] = _LaneJobState(
@@ -536,6 +539,20 @@ class PrefillLaneScheduler:
                 seen.add(identifier)
                 handover.append(i)
         return tuple(handover)
+
+    def _hold_cached(self, request: Request, start: int) -> None:
+        """The request holds the outputs the main path needs from ``start``
+        on that its encoder cache already has, so no handover evicts one
+        before the main path reaches it (the main path cannot encode it
+        again). Only a request going ahead holds them: one waiting for the
+        lane holds nothing, or it could keep the room it waits for."""
+        manager = self.encoder_cache_manager
+        if manager is None:
+            return
+        for i, feature in enumerate(request.mm_features):
+            pos = feature.mm_position
+            if pos.offset + pos.length > start:
+                manager.check_and_update_cache(request, i)
 
     def _in_flight(self) -> dict[str, int]:
         """The outputs that jobs not yet back on the main path hand over:

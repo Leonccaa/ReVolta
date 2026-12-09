@@ -57,7 +57,7 @@ def resolve_cpu_capacity_per_rank(vllm_config: VllmConfig) -> int | None:
     if "cpu_bytes_to_use_per_rank" in extra_config:
         explicit = int(extra_config["cpu_bytes_to_use_per_rank"])
         if explicit != per_rank:
-            logger.warning_once(
+            logger.warning(
                 "cpu_bytes_to_use_per_rank (%.2f GB) != "
                 "cpu_bytes_to_use/world_size (%.2f GB). Using per-rank value.",
                 explicit / (1024**3),

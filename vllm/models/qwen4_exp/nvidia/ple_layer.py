@@ -679,7 +679,9 @@ def ple_host_table_bytes_per_rank(
         // tp_size
         for layer in range(len(set(text.ple_layer_ids)))
     )
-    known = uses_cap and not (cascade or mixed_dtype or (hybrid and budget is None))
+    # Without cascade, hybrid decode pins the whole local table as plain
+    # pinned placement does, so both are known.
+    known = uses_cap and not (cascade or mixed_dtype)
     if uses_cap and budget is not None:
         if known:
             budget -= budget % row_bytes

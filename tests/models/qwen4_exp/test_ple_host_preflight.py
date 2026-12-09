@@ -125,6 +125,28 @@ def test_restricted_numa_uses_lxcfs_bounds(numa_paths, limit):
     )
 
 
+def test_native_meminfo_does_not_bound_a_restricted_node(numa_paths):
+    # A native /proc/meminfo covers every node; its MemAvailable deducts the
+    # reserves of nodes this cpuset cannot use and is no bound for node 0.
+    node1 = numa_paths["sysfs"] / "node1"
+    node1.mkdir()
+    (node1 / "meminfo").write_text(
+        "Node 1 MemTotal: 263947260 kB\n"
+        "Node 1 MemFree: 0 kB\n"
+        "Node 1 Active(file): 0 kB\n"
+        "Node 1 Inactive(file): 0 kB\n"
+    )
+    numa_paths["sysfs"].joinpath("has_memory").write_text("0-1\n")
+    numa_paths["meminfo"].write_text(
+        f"MemTotal: {2 * 263947260} kB\nMemAvailable: {105 << 20} kB\n"
+    )
+    assert ple.preflight_host_memory(**numa_paths) == (
+        263947260 * 1024,
+        106 * GIB,
+        "NUMA nodes 0 (cpuset.mems)",
+    )
+
+
 def test_restricted_numa_ignores_memoryless_nodes(numa_paths):
     (numa_paths["root"] / "worker" / "cpuset.mems.effective").write_text("0,2\n")
     assert ple.preflight_host_memory(**numa_paths) == (
@@ -521,6 +543,29 @@ def test_increasing_cap_past_full_table_keeps_preflight_result(monkeypatch, hybr
         )
     assert messages[0] == messages[1]
     assert "153.68 GiB required" in messages[0]
+
+
+def test_hybrid_automatic_table_is_checked(monkeypatch):
+    # Without cascade, hybrid decode pins the whole local table.
+    set_lazy_env(monkeypatch, "VLLM_HOST_MEMORY_PREFLIGHT", None)
+    set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_GIB", None)
+    set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB", None)
+    set_lazy_env(monkeypatch, "VLLM_HOST_MEMORY_WORKER_RESERVE_GIB", None)
+    for name in (
+        "VLLM_SM70_QWEN38_HYBRID_PLE",
+        "VLLM_PLE_CPU_OFFLOAD",
+        "VLLM_PLE_DISK_OFFLOAD",
+    ):
+        set_lazy_env(monkeypatch, name, None)
+    _apply_sm70_qwen38_hybrid_ple_defaults(NS(ensure_ple_offload_ipc_path=lambda: None))
+    config = _fp8_ple_config()
+    monkeypatch.setattr(
+        ple, "preflight_host_memory", lambda **_: (196 * GIB, 50 * GIB, "cgroup")
+    )
+    with pytest.raises(RuntimeError, match="55.68 GiB"):
+        ple.check_ple_host_share(
+            config.model_config.hf_text_config, 4, cpu_kv_bytes=0, config=config
+        )
 
 
 @pytest.mark.parametrize(

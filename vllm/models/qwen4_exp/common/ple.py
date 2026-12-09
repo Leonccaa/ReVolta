@@ -638,9 +638,8 @@ def numa_host_memory(
         return None
 
     low_watermarks, reserves = _node_watermarks(zoneinfo)
-    nodes = sorted(allowed)
-    total = available = 0
-    for node in nodes:
+    node_fields: dict[int, dict[str, int]] = {}
+    for node in sorted(memory_nodes):
         try:
             with (sysfs / f"node{node}" / "meminfo").open() as node_meminfo:
                 fields = {}
@@ -648,7 +647,15 @@ def numa_host_memory(
                     _, _, key, kib, *_ = line.split()
                     fields[key.rstrip(":")] = int(kib) * 1024
         except OSError:
-            return None
+            if node in allowed:
+                return None
+            continue
+        node_fields[node] = fields
+    machine_total = sum(f["MemTotal"] for f in node_fields.values())
+    nodes = sorted(allowed)
+    total = available = 0
+    for node in nodes:
+        fields = node_fields[node]
         low = low_watermarks.get(node, 0)
         file_pages = fields["Active(file)"] + fields["Inactive(file)"]
         reclaimable = fields.get("KReclaimable", fields.get("SReclaimable", 0))
@@ -666,12 +673,16 @@ def numa_host_memory(
     node_list = ",".join(map(str, nodes))
     source = f"NUMA nodes {node_list} (cpuset.mems)"
     limit, headroom = cgroup_host_memory(root=root, membership=membership)
-    # LXCFS can report a tighter outer limit than the visible cgroup.
+    bounds = [(limit, headroom, "cgroup v2 memory.max/memory.current")]
+    # LXCFS can report a tighter outer limit than the visible cgroup; its
+    # /proc/meminfo then totals less than the machine's memory nodes. A native
+    # /proc/meminfo covers the whole machine, and its MemAvailable deducts the
+    # reserves of nodes this cpuset cannot use, so it is no bound here.
+    meminfo_total = total_host_bytes(meminfo)
+    if meminfo_total is not None and meminfo_total < machine_total * 0.99:
+        bounds.append((meminfo_total, available_host_bytes(meminfo), "/proc/meminfo"))
     upper_bound = None
-    for bound_total, bound_available, bound_source in (
-        (limit, headroom, "cgroup v2 memory.max/memory.current"),
-        (total_host_bytes(meminfo), available_host_bytes(meminfo), "/proc/meminfo"),
-    ):
+    for bound_total, bound_available, bound_source in bounds:
         if bound_total is not None:
             total = min(total, bound_total)
         if bound_available is not None and bound_available < available:

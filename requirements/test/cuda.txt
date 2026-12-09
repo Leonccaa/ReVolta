@@ -617,6 +617,7 @@ perf-analyzer==0.1.0
     # via genai-perf
 pillow==12.3.0
     # via
+    #   -c requirements/common.txt
     #   genai-perf
     #   imagehash
     #   imageio

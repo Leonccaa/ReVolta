@@ -278,10 +278,12 @@ def test_error_waits_for_started_decodes(processor, monkeypatch):
     original = ImageMediaIO._decode
 
     def decode(self, image):
-        if image.size == (64, 64):
-            time.sleep(0.5)
-            finished.append(image.size)
-        return original(self, image)
+        if image.size != (64, 64):
+            return original(self, image)
+        time.sleep(0.5)
+        decoded = original(self, image)
+        finished.append(image.size)
+        return decoded
 
     monkeypatch.setattr(ImageMediaIO, "_decode", decode)
     bad = ImageMediaIO().load_bytes(_png((1, 1, 1))[:60])

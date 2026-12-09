@@ -128,8 +128,9 @@ def lane_block_ids(
 def _to_encode(
     request: Request, num_computed_tokens: int
 ) -> list[MultiModalFeatureSpec]:
-    """The request's image and video inputs that end past the prefix cache
-    hit (those before it are not encoded again)."""
+    """The request's image and video inputs that end past
+    ``num_computed_tokens`` (for the prefix cache hit: those before it are not
+    encoded again)."""
     return [
         f
         for f in request.mm_features
@@ -293,10 +294,10 @@ class PrefillLaneScheduler:
         if manager is None:
             return True
         in_flight = self._in_flight()
-        # The request holds its cached inputs from ``start`` on once it goes
-        # ahead (_hold_cached): not room, and not to be taken from what a job
-        # in flight was counted on.
-        own = self._needed(request, start)
+        # What _hold_cached(request, start) holds once the request goes
+        # ahead: not room, and not to be taken from what a job in flight was
+        # counted on.
+        own = {feature.identifier for feature in _to_encode(request, start)}
         if not handover and not (in_flight and own & manager.freeable.keys()):
             return True
         if not in_flight and not any(manager.cached.values()):
@@ -556,17 +557,6 @@ class PrefillLaneScheduler:
                 seen.add(identifier)
                 handover.append(i)
         return tuple(handover)
-
-    @staticmethod
-    def _needed(request: Request, start: int) -> set[str]:
-        """The outputs the main path needs from ``start`` on: those of the
-        inputs that end past it. Inputs inside the prefix cache hit or the
-        lane's part are not among them."""
-        return {
-            feature.identifier
-            for feature in request.mm_features
-            if feature.mm_position.offset + feature.mm_position.length > start
-        }
 
     def _hold_cached(self, request: Request, start: int) -> None:
         """The request holds the outputs the main path needs from ``start``

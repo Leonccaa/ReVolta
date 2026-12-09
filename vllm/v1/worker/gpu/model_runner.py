@@ -1258,6 +1258,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.encoder_profile_peak = torch.accelerator.max_memory_allocated(
                 self.device
             )
+        # The profile forward skips attention: create the workspaces the
+        # main path's attention grows on first use now, for its step and on
+        # this (its) stream, so they count before the KV cache. They stay
+        # allocated, outside the decoder activation peak below.
+        for module in self.model.modules():
+            reserve = getattr(module, "reserve_main_step_workspaces", None)
+            if callable(reserve):
+                reserve(self.profile_num_tokens)
         # SM70 graph pools hold decoder activations only, so measure them
         # apart from the encoder profile's peak and the encoder cache it
         # leaves allocated. The KV budget still takes the larger peak.

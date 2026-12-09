@@ -631,7 +631,6 @@ def numa_host_memory(
     sysfs: Path = Path("/sys/devices/system/node"),
     zoneinfo: Path = Path("/proc/zoneinfo"),
     meminfo: Path = Path("/proc/meminfo"),
-    physical_bytes: int | None = None,
 ) -> tuple[int, int, str] | None:
     """Return memory bounds when the cpuset can use only some NUMA nodes.
 
@@ -682,7 +681,7 @@ def numa_host_memory(
     # /proc/meminfo equals it, covers the whole machine, and its MemAvailable
     # deducts the reserves of nodes this cpuset cannot use, so it is no bound.
     meminfo_total = total_host_bytes(meminfo)
-    physical = physical_host_bytes() if physical_bytes is None else physical_bytes
+    physical = physical_host_bytes()
     if meminfo_total is not None and physical and meminfo_total < physical:
         bounds.append((meminfo_total, available_host_bytes(meminfo), "/proc/meminfo"))
     upper_bound = None

@@ -30,7 +30,6 @@ from vllm.distributed.ec_transfer.ec_connector.utils import (
     consumer_cannot_encode_locally,
 )
 from vllm.logger import init_logger
-from vllm.v1.worker.gpu.mm.encoder_cache import uses_host_encoder_cache
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -60,9 +59,6 @@ class ECCPUScheduler:
         assert ec_config is not None
         self._is_producer: bool = ec_config.is_ec_producer
         self._is_consumer: bool = ec_config.is_ec_consumer
-        # Loads stay pinned while the GPU encoder cache holds them only when
-        # the workers copy each step's rows from the host blocks.
-        self._host_resident = uses_host_encoder_cache(vllm_config)
 
         self._region = create_ec_shared_region(vllm_config)
         # Block allocator + LRU eviction policy for the shared region.
@@ -76,8 +72,8 @@ class ECCPUScheduler:
         self._pending_loads: dict[str, tuple[int, list[int], tuple[int, int]]] = {}
 
         # Loads awaiting completion reports, keyed by transfer id: transfer_id
-        # → (mm_hash, reports still outstanding). A load is reported once its
-        # copy lands or, when host resident, once it is released. The pin taken
+        # → (mm_hash, reports still outstanding). A load is reported once it
+        # is released (main path) or the lane lets go of it. The pin taken
         # at dispatch is released only once the count reaches zero.
         self._load_acks: dict[int, tuple[str, int]] = {}
         self._next_transfer_id = 0
@@ -720,13 +716,7 @@ class ECCPUScheduler:
                     list(entry.block_ids),
                     entry.shape,
                 )
-                if self._host_resident:
-                    self._resident[mm_hash] = transfer_id
-                else:
-                    self._load_acks[transfer_id] = (
-                        mm_hash,
-                        self._expected_load_reports,
-                    )
+                self._resident[mm_hash] = transfer_id
 
     def build_lane_meta(
         self,

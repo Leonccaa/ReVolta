@@ -78,7 +78,6 @@ def test_gather_matches_whole_item_load(host_copy, width):
     worker = object.__new__(ECCPUWorker)
     worker._region = SimpleNamespace(blocks=region, block_size_bytes=BLOCK_SIZE)
     worker._dtype = DTYPE
-    worker._host_resident = True
 
     host_cache, whole_cache = EncoderCache(), EncoderCache()
     loads = {}
@@ -151,7 +150,6 @@ def test_ec_both_gathers_loads_by_step_beside_local_outputs(host_copy, monkeypat
     worker = object.__new__(ECCPUWorker)
     worker._region = SimpleNamespace(blocks=region, block_size_bytes=BLOCK_SIZE)
     worker._dtype = DTYPE
-    worker._host_resident = True
     host_cache, whole_cache = EncoderCache(), EncoderCache()
     block_ids, rows = ITEMS["a"]
     worker.start_load_caches(

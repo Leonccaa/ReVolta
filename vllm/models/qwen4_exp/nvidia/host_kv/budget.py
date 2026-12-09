@@ -143,8 +143,8 @@ def union_gather_memory_bytes(
     reader's cached buffers and per-call row copies
     (``ops.qsa.page4_grouped_workspace_bytes``) and the DCP wrapper's FP16 slice
     output; they are billed here because the remap passes never reached
-    them. DCP rows the grouped reader does not take run the split-K route,
-    whose FP32 partials (``ops.qsa.sparse_splitk_workspace_bytes``) are
+    them. Rows the page4 readers do not take run the split-K route, whose
+    FP32 partials (``ops.qsa.sparse_splitk_workspace_bytes``) are
     billed beyond the grouped call's own transients. The ``passes`` arm
     allocates none of this.
     """
@@ -179,21 +179,21 @@ def union_gather_memory_bytes(
             output_itemsize=output_itemsize,
         ),
     }
-    if dcp:
-        # Rows the grouped reader does not take (a call under its row floor,
-        # e.g. a short main step, or the rows past its whole groups) go to
-        # the split-K route, whose FP32 partials never coexist with the
-        # grouped call's own transients: bill what they take beyond those.
-        grouped_call = (
-            bill["grouped_slice_output"]
-            + bill["grouped_row_copies"]
-            + bill["grouped_reorder"]
-        )
-        bill["splitk_partials"] = max(
-            0,
-            sparse_splitk_workspace_bytes(max_tokens, output_heads, head_dim=head_dim)
-            - grouped_call,
-        )
+    # Rows the page4 readers do not take (a call under their row floor, e.g.
+    # a short main step, or the rows past the grouped reader's whole groups)
+    # go to the split-K route, whose FP32 partials never coexist with the
+    # grouped call's own transients: bill what they take beyond those. With
+    # DCP the attention runs on the gathered heads.
+    grouped_call = (
+        bill["grouped_slice_output"]
+        + bill["grouped_row_copies"]
+        + bill["grouped_reorder"]
+    )
+    bill["splitk_partials"] = max(
+        0,
+        sparse_splitk_workspace_bytes(max_tokens, output_heads, head_dim=head_dim)
+        - grouped_call,
+    )
     return bill
 
 

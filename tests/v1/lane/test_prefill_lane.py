@@ -385,7 +385,7 @@ def _tier_lane(monkeypatch, loads, end=20000, fail_at=None):
         run_chunk=run_chunk,
         enter_job=lambda job_id, hot_ids: None,
         end_job=lambda job_id: None,
-        _remove_request=lambda req_id: None,
+        _remove_request=lambda req_id: True,
         hold_encoder_outputs=lambda job: frees.append("hold"),
         load_encoder_outputs=lambda job_id, hi: frees.append(("load", hi)),
         free_encoder_outputs=lambda job_id, before=None: frees.append(before),
@@ -2414,7 +2414,8 @@ def test_lane_job_that_only_encodes_hands_over_without_a_forward(monkeypatch):
     runner.host_history = None
     runner.end_job = lambda job_id: None
     runner.run_chunk = lambda *args: pytest.fail("no forward")
-    runner._remove_request = lambda req_id: pytest.fail("no request added")
+    # No forward added it to the runner.
+    runner._remove_request = lambda req_id: False
     lane = object.__new__(PrefillLane)
     lane.runner = runner
     lane.chunk_limit = lane.full_chunk_limit = 2048
@@ -2453,15 +2454,17 @@ def test_lane_holds_only_what_the_job_reaches():
     assert runner._job_encoder_ends[0] == {"q": 300, "r": 700}
 
 
-def test_lane_loads_shared_directory_outputs_with_their_chunk():
+@pytest.mark.parametrize("mtp", [False, True])
+def test_lane_loads_shared_directory_outputs_with_their_chunk(mtp):
     """With the shared-directory connector, a job loads the files it reaches
-    chunk by chunk, as with the CPU connector, and releases nothing."""
+    chunk by chunk, by the encoder's rule, and releases nothing: the one at
+    its end only with a drafter that reads it."""
     from vllm.distributed.ec_transfer.ec_connector.example_connector import (
         ECExampleConnectorMetadata,
         MMMeta,
     )
 
-    runner = _mm_runner([])
+    runner = _mm_runner([], mtp=mtp)
     req = _mm_req([("a", 0, 100), ("b", 500, 100), ("c", 999, 100)])
     meta = ECExampleConnectorMetadata()
     for mm_hash in ("a", "b", "c"):
@@ -2476,7 +2479,8 @@ def test_lane_loads_shared_directory_outputs_with_their_chunk():
     assert [m.mm_hash for m in runner.ec_steps[-1].mm_datas] == ["a"]
     runner.free_encoder_outputs(3, 200)
     runner.load_encoder_outputs(3, 999)
-    assert [m.mm_hash for m in runner.ec_steps[-1].mm_datas] == ["b", "c"]
+    loaded = ["b", "c"] if mtp else ["b"]
+    assert [m.mm_hash for m in runner.ec_steps[-1].mm_datas] == loaded
     runner.free_encoder_outputs(3)
     assert len(runner.ec_steps) == 2
     assert not runner._job_ec_loads and not runner._job_ec_pending

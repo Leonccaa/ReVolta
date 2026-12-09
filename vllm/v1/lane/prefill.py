@@ -808,9 +808,16 @@ class PrefillLaneRunner(GPUModelRunner):
             )
 
             if isinstance(meta, ECExampleConnectorMetadata):
-                # Files in a shared directory: none to release.
+                # Files in a shared directory: none to release. Each is read
+                # with the chunk that reaches it by _encoder_inputs' rule (its
+                # end plus the drafter's actual lookahead), so the one at the
+                # job's end is not read without that lookahead.
+                lookahead = int(
+                    self.speculator is not None and self.speculator.supports_mm_inputs
+                )
                 self._job_ec_pending[job.job_id] = {
-                    m.mm_hash: (offsets[m.mm_hash], m) for m in meta.mm_datas
+                    m.mm_hash: (offsets[m.mm_hash] + 1 - lookahead, m)
+                    for m in meta.mm_datas
                 }
             else:
                 assert isinstance(meta, ECCPUConnectorMetadata)
@@ -888,6 +895,8 @@ class PrefillLaneRunner(GPUModelRunner):
         req_id = new_req.req_id
         encoder_cache = self.encoder_cache
         assert encoder_cache is not None
+        # A job that only encodes runs no forward that adds the request.
+        encoder_cache.add_request(req_id, new_req.mm_features)
         cached = encoder_cache.encoder_outputs
         features = new_req.mm_features
         batch: list[int] = []
@@ -1019,9 +1028,9 @@ class PrefillLane:
         # already allocated when finish_setup checks the free memory, though
         # the estimate below counts it: that check asks only for the rest.
         self.prebuilt_bytes = unscoped() - before
-        # The largest chunk, on the full tier's stream.
         # The lane's encoder run, measured with multimodal inputs.
         self.encoder_peak_bytes = 0
+        # The largest chunk, on the full tier's stream.
         self.activation_peak: int = self.runtime.call(
             self.runner.warmup, self.full_chunk_limit, True
         )
@@ -1569,12 +1578,6 @@ class PrefillLane:
             if job.handover:
                 where = "encoding for the main path"
                 with torch.cuda.stream(stream):
-                    if not chunks:
-                        # No forward added the request.
-                        assert runner.encoder_cache is not None
-                        runner.encoder_cache.add_request(
-                            new_req.req_id, new_req.mm_features
-                        )
                     runner.hand_over_encoder_outputs(job)
                 stream.synchronize()
         except BaseException as error:
@@ -1605,12 +1608,11 @@ class PrefillLane:
         finally:
             runner.end_job(job.job_id)
             runner.free_encoder_outputs(job.job_id)
-            if chunks:
-                runner._remove_request(new_req.req_id)
-            else:
-                # A job that only encodes added its request to the encoder
-                # cache alone.
-                assert runner.encoder_cache is not None
+            if (
+                not runner._remove_request(new_req.req_id)
+                and runner.encoder_cache is not None
+            ):
+                # No forward added the request: only the encoder cache has it.
                 runner.encoder_cache.remove_request(new_req.req_id)
         logger.info(
             "Prefill lane job %d: %s%s.",

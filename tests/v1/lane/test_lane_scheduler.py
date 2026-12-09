@@ -477,6 +477,24 @@ def test_short_prompt_with_an_image_takes_the_main_path(num_tokens):
     assert lane.admit(_image(num_tokens=num_tokens, offset=0), 0) is None
 
 
+def test_image_whose_lane_end_falls_back_to_its_start_takes_the_main_path():
+    """With Mamba align caching, MTP moves the lane end back one state block:
+    600 tokens end at 512 without it and at 0 with it. The request then takes
+    the main path, which schedules it."""
+    scheduler = _scheduler(lane_kwargs={"multimodal": True})
+    lane = scheduler.lane
+    lane.mamba_align, lane.mamba_state_block_size = True, 512
+    assert lane.admit(_image(num_tokens=600), 0) == 512
+    lane.use_eagle = True
+    request = _image(num_tokens=600)
+    scheduler.add_request(request)
+    out = _step(scheduler)
+
+    assert not out.lane_jobs
+    assert request.status == RequestStatus.RUNNING
+    assert request.request_id in out.num_scheduled_tokens
+
+
 def test_image_waits_for_a_lane_slot_instead_of_the_main_path():
     """With the lane full, a prompt with an image to encode stays waiting
     (its queue time counts on), ahead of later prompts, and takes the slot
@@ -588,11 +606,16 @@ def test_lane_hands_the_tail_image_over_to_the_main_path():
 def test_lane_does_not_hand_over_what_the_main_path_has():
     scheduler = _scheduler(lane_kwargs={"multimodal": True})
     scheduler.lane.encoder_cache_manager = scheduler.encoder_cache_manager
-    scheduler.encoder_cache_manager.cached["tail-image"] = set()
+    manager = scheduler.encoder_cache_manager
+    manager.cached["tail-image"] = set()
+    manager.num_embeds_by_hash["tail-image"] = 20
+    manager.freeable["tail-image"] = 20
     scheduler.add_request(_image("tail", offset=LONG - 20))
 
     (job,) = _step(scheduler).lane_jobs
     assert job.handover == ()
+    # The request holds it until the main path reaches it.
+    assert manager.cached["tail-image"] == {"tail"}
 
 
 @pytest.mark.parametrize("report_first", [False, True])
@@ -738,6 +761,8 @@ def test_request_waits_for_the_lane_to_encode_first():
 
 def test_jobs_that_only_encode_count_against_multimodal_max_jobs():
     scheduler = _encoding_for_main({"max_jobs": 4, "multimodal_max_jobs": 2})
+    # Room for every handover in the main path's encoder cache.
+    scheduler.lane.encoder_cache_manager = EncoderCacheManager(cache_size=100)
     for req_id in ("a", "b", "c"):
         scheduler.add_request(_image(req_id, num_tokens=200))
 
@@ -763,6 +788,190 @@ def test_aborted_request_frees_what_its_job_encoded(report_first):
     assert not scheduler.lane.jobs and not scheduler.lane.job_of_request
     assert manager.cached["L-image"] == set()
     assert "L-image" in manager.freeable
+
+
+def test_recurring_image_keeps_its_handover_until_its_last_place():
+    """The main path cannot encode an image the lane handed over: when the
+    image recurs, the request keeps it past its first place, across a main
+    path chunk, so another handover cannot evict it."""
+    from vllm.multimodal.inputs import PlaceholderRange
+
+    scheduler = _scheduler(
+        lane_kwargs={"multimodal": True}, long_prefill_token_threshold=500
+    )
+    manager = scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=20)
+    scheduler.lane.encoder_cache_manager = manager
+    scheduler.max_num_encoder_input_tokens = 64
+    # Another request, so the threshold splits the prompt.
+    _decoding(scheduler)
+    (request,) = create_requests(
+        1,
+        num_tokens=LONG,
+        max_tokens=100,
+        prompt_logprobs=1,
+        req_ids=["twice"],
+        mm_hashes_list=[["same", "same"]],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=100, length=20),
+                PlaceholderRange(offset=900, length=20),
+            ]
+        ],
+    )
+    scheduler.add_request(request)
+    (job,) = _step(scheduler).lane_jobs
+    assert job.handover == (0,)
+    _step(scheduler, LaneReport(finished={job.job_id}))
+
+    out = _step(scheduler)
+    assert out.num_scheduled_tokens["twice"] == 500
+    assert manager.cached["same"] == {"twice"}
+    other = _image("other", num_tokens=200)
+    manager.take_handover(other, 0)
+    assert "same" in manager.cached and "same" not in manager.freed
+
+    out = _step(scheduler)
+    assert out.num_scheduled_tokens["twice"] == 500
+    assert "twice" not in out.scheduled_encoder_inputs
+    assert manager.cached["same"] == set()
+
+
+def _images(req_id, hashes):
+    """A short prompt (the lane only encodes it) with these images."""
+    from vllm.multimodal.inputs import PlaceholderRange
+
+    (request,) = create_requests(
+        1,
+        num_tokens=200,
+        max_tokens=100,
+        req_ids=[req_id],
+        mm_hashes_list=[hashes],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=100 + 30 * i, length=20)
+                for i in range(len(hashes))
+            ]
+        ],
+    )
+    return request
+
+
+def _held(manager, hashes, freeable=()):
+    """The main path's cache holds these outputs (``freeable``: unreferenced)."""
+    for mm_hash in hashes:
+        request = _images(f"holder-{mm_hash}", [mm_hash])
+        manager.take_handover(request, 0)
+        if mm_hash in freeable:
+            manager.free(request)
+
+
+@pytest.mark.parametrize("in_flight", [False, True])
+def test_handover_does_not_evict_what_a_job_hands_over(in_flight):
+    """An output that a job hands over may already be in a rank's main
+    runner, before every rank has reported the job: no handover evicts it,
+    neither one of the same job (``in_flight=False``: the job hands over X
+    and H) nor another job's (``in_flight=True``: Y's job finishes while H's
+    is in flight). H is freeable, from an earlier job of another request."""
+    scheduler = _encoding_for_main({"max_jobs": 4, "multimodal_max_jobs": 2})
+    lane = scheduler.lane
+    manager = lane.encoder_cache_manager = EncoderCacheManager(cache_size=40)
+    if in_flight:
+        first, second = _images("first", ["Y"]), _images("second", ["H"])
+        assert lane.encode_first(first, 0) and lane.encode_first(second, 0)
+    else:
+        first = _images("first", ["X", "H"])
+        assert lane.encode_first(first, 0)
+    job_id = lane.job_of_request["first"]
+    _held(manager, ["H", "Z"], freeable={"H"})
+    assert manager.num_free_slots == 0
+
+    lane.update(LaneReport(finished={job_id}))
+    lane.promote(first, scheduler.kv_cache_manager)
+
+    assert "H" in manager.cached and "H" not in manager.freed
+    assert manager.cached["H"] == (set() if in_flight else {"first"})
+
+
+def test_job_holds_the_inputs_the_main_cache_already_has():
+    """A job hands over B; A, freeable in the main path's encoder cache, is
+    held by its request once the job is issued, so another handover does
+    not evict it before the main path reaches it."""
+    scheduler = _encoding_for_main()
+    lane = scheduler.lane
+    manager = lane.encoder_cache_manager = EncoderCacheManager(cache_size=40)
+    _held(manager, ["A"], freeable={"A"})
+    request = _images("first", ["A", "B"])
+    assert lane.encode_first(request, 0)
+    (job,) = lane.take_jobs()
+    assert job.handover == (1,)
+    assert manager.cached["A"] == {"first"} and "A" not in manager.freeable
+
+    _held(manager, ["C", "D"])
+
+    assert "A" in manager.cached and "A" not in manager.freed
+
+
+def test_request_waits_rather_than_hold_what_a_job_in_flight_counts_on():
+    """X's job counted freeable H as room for its handover; a request that
+    needs only H waits, holding nothing, until X is registered, instead of
+    holding H and leaving X beyond the cache."""
+    scheduler = _encoding_for_main()
+    lane = scheduler.lane
+    manager = lane.encoder_cache_manager = EncoderCacheManager(cache_size=40)
+    _held(manager, ["H", "Z"], freeable={"H"})
+    first, hit = _images("first", ["X"]), _images("hit", ["H"])
+    assert lane.encode_first(first, 0)
+    (job,) = lane.take_jobs()
+
+    assert lane.encode_first(hit, 0) and lane.deferred
+    assert manager.cached["H"] == set()
+
+    lane.update(LaneReport(finished={job.job_id}))
+    lane.promote(first, scheduler.kv_cache_manager)
+    assert manager.num_free_slots == 0 and "H" not in manager.cached
+
+
+def test_waiting_request_lets_go_of_what_it_holds():
+    """A preempted request holds B from a job that only encoded it; its
+    prefix hit now misses A too, and A and B together exceed the cache. It
+    waits holding nothing, so the next try takes the lane for A."""
+    scheduler = _encoding_for_main()
+    lane = scheduler.lane
+    manager = lane.encoder_cache_manager = EncoderCacheManager(cache_size=30)
+    request = _images("R", ["A", "B"])
+    manager.take_handover(request, 1)
+
+    assert lane.encode_first(request, 0) and lane.deferred
+    assert not lane.take_jobs() and manager.cached["B"] == set()
+
+    assert lane.encode_first(request, 0) and not lane.deferred
+    (job,) = lane.take_jobs()
+    assert job.handover == (0,)
+
+
+def test_handover_waits_for_room_in_the_main_encoder_cache():
+    """While the main path holds handed-over outputs that fill its encoder
+    cache, the next job with a handover waits, as for a lane slot; once the
+    main path has computed them, it takes the lane."""
+    scheduler = _encoding_for_main()
+    manager = scheduler.lane.encoder_cache_manager = EncoderCacheManager(cache_size=20)
+    scheduler.encoder_cache_manager = manager
+    first, second = _images("first", ["A"]), _images("second", ["B"])
+    scheduler.add_request(first)
+    scheduler.add_request(second)
+    (job,) = _step(scheduler).lane_jobs
+    assert job.new_req.req_id == "first"
+    _step(scheduler, LaneReport(finished={job.job_id}))
+
+    out = _step(scheduler)
+    assert out.num_scheduled_tokens["first"] == first.num_prompt_tokens
+    assert not out.lane_jobs
+    assert second.status == RequestStatus.WAITING
+    assert second in scheduler.skipped_waiting
+    assert "A" in manager.freeable
+
+    (job,) = _step(scheduler).lane_jobs
+    assert job.new_req.req_id == "second"
 
 
 def test_image_takes_the_main_path_once_the_lane_is_off():

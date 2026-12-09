@@ -189,8 +189,10 @@ class PrefillLaneConfig:
     nothing. Only chunks on the full SM tier (the main path idle) do it: with
     the main path busy it gained nothing and the main path's first tokens came
     later. Exchanges in pairs (``peer_copy_pairwise_min_kib``) read one peer
-    per round and are not affected. None: when the lane starts, 2048 where
-    every pair of TP GPUs has NVLink, else off. 0 turns it off."""
+    per round and are not affected. None: when the lane starts, 2048 if the
+    main path's custom all-reduce runs in its NVLink mode (the mode in effect,
+    also when VLLM_SM70_INTERCONNECT forces it); with custom all-reduce off,
+    2048 where every pair of TP GPUs has NVLink; else off. 0 turns it off."""
 
     gil_switch_interval_s: float | None = Field(default=None, gt=0)
     """Python thread switch interval (``sys.setswitchinterval``) the worker

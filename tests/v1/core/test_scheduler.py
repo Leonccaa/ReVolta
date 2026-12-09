@@ -5541,6 +5541,46 @@ def _lane_step(scheduler):
     return output
 
 
+@pytest.mark.parametrize("lane_reads", [True, False])
+def test_ec_fetch_spared_by_a_main_cache_hit_only_on_the_main_path(
+    tmp_path, monkeypatch, lane_reads
+):
+    """A consumer that cannot encode, its image in the main encoder cache but
+    gone from the shared directory: a lane job reads the image with an
+    encoder cache of its own, so the request fails as for any missing input;
+    on the main path (prompt logprobs keep it there) the hit serves."""
+    config = ECTransferConfig(
+        ec_connector="ECExampleConnector",
+        ec_role="ec_consumer",
+        ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
+    )
+
+    def make(ec_role, cpu_blocks):
+        scheduler = create_scheduler(use_ec_connector=config, max_num_seqs=1)
+        scheduler.ec_connector._requires_remote = True
+        return scheduler, scheduler.ec_connector
+
+    scheduler, _ = _ec_lane_scheduler(make, "ec_consumer")
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=1000,
+        prompt_logprobs=None if lane_reads else 1,
+        mm_hashes_list=[["image"]],
+        mm_positions=[[PlaceholderRange(offset=100, length=4)]],
+    )
+    monkeypatch.setattr(
+        scheduler.encoder_cache_manager,
+        "get_cached_num_encoder_embeds",
+        lambda request, input_id: 4,
+    )
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+
+    assert not output.lane_jobs
+    assert (request.request_id in output.num_scheduled_tokens) is not lane_reads
+
+
 @pytest.mark.parametrize("ec_role", ["ec_consumer", "ec_both"])
 def test_ec_prompt_waiting_for_the_lane_fetches_nothing_yet(
     make_ec_cpu_scheduler, ec_role, monkeypatch

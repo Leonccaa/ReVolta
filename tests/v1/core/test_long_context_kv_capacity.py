@@ -1144,3 +1144,16 @@ def test_split_pool_rejects_custom_connector_with_builtin_name():
     )
     with pytest.raises(ValueError, match="built-in implementation"):
         get_long_context_geometry(config, groups)
+
+
+def test_fixed_kv_size_bills_the_main_grouped_plan(host_replica_budget_case):
+    # A profiled budget (kv_cache_memory_bytes unset or 0) took the main
+    # path's grouped plan, which profiling creates; a fixed size did not.
+    config, specs, _, _ = host_replica_budget_case
+    staging = {}
+    for fixed in (None, 0, DCP1_GPU_BUDGET):
+        config.cache_config.kv_cache_memory_bytes = fixed
+        (cfg,) = get_kv_cache_configs(config, [specs], [DCP1_GPU_BUDGET])
+        staging[fixed] = cfg.long_context_plan.staging_bytes
+    assert staging[0] == staging[None]
+    assert staging[DCP1_GPU_BUDGET] > staging[None]

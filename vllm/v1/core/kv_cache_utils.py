@@ -3794,7 +3794,9 @@ def _plan_long_context_kv(
         lane_tier_chunk_tokens=(
             prefill_lane_chunk_limits(vllm_config)[0] if lane_chunk_tokens else None
         ),
-        reader_reserved=vllm_config.cache_config.kv_cache_memory_bytes is None,
+        # A fixed KV cache size (kv_cache_memory_bytes; 0 is profiled) did
+        # not take what profiling left allocated.
+        reader_reserved=not vllm_config.cache_config.kv_cache_memory_bytes,
     )
     validate_long_context_plan(plan)
     return plan

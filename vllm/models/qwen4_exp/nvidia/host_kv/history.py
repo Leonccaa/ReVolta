@@ -500,6 +500,9 @@ class _RunnerState:
         else:
             staging_shape = (s.max_write_rows, 2, 1, h, d)
         self.staging = torch.empty(staging_shape, dtype=s.dtype, device=device)
+        self.staging_slots = torch.arange(
+            s.max_write_rows, dtype=torch.int64, device=device
+        )
         self.write_plan: WritePlan | None = None
         self.write_plan_all_prefill = False
         self.write_plan_kind = "none"
@@ -526,6 +529,9 @@ class _RunnerState:
             self.write_target_arrays = [t.numpy() for t in self.write_target_buffers]
             self.write_target_events: list[torch.cuda.Event | None] = [None, None]
             self.write_target_index = 0
+            self.write_target_ramp = np.arange(
+                max(s.max_write_rows, s.kernel_block_tokens), dtype=np.int64
+            )
         # selection-union gather union scratch is allocated on first use of a mixed
         # union
         # step and billed by ``union_gather_memory_bytes``, so the
@@ -844,13 +850,6 @@ class HostHistoryStore(_RunnerState):
             self.hot_block_table = (
                 torch.arange(slots, **i32).unsqueeze(0).repeat(s.max_requests, 1)
             )
-            if s.staged_writethrough:
-                self.write_target_ramp = np.arange(
-                    max(s.max_write_rows, s.kernel_block_tokens), dtype=np.int64
-                )
-            self.staging_slots = torch.arange(
-                s.max_write_rows, dtype=torch.int64, device=device
-            )
             # value arbitration value arbitration: layer-0 shadow records and counters.
             # None
             # (arbitration off) launches nothing extra.
@@ -1133,14 +1132,6 @@ class HostHistoryRunnerView(_RunnerState):
         self.ready = store.ready
         self.replica_debug: ReplicaWriteDebug | None = None
         self.hot_block_table = store.hot_block_table
-        s = self.shape
-        if s.staged_writethrough:
-            self.write_target_ramp = np.arange(
-                max(s.max_write_rows, s.kernel_block_tokens), dtype=np.int64
-            )
-        self.staging_slots = torch.arange(
-            s.max_write_rows, dtype=torch.int64, device=self.device
-        )
         # Value arbitration and hot metrics count the main hot pool only.
         self.shadow = self.hot_metrics = None
         self._init_runner_state()

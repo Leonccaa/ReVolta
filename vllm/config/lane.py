@@ -29,6 +29,7 @@ _BUILTIN_DEFAULTS = {
     # down with it.
     "gil_switch_interval_s": 1e-4,
     "max_jobs": 1,
+    "multimodal_max_jobs": 1,
     "cuda_graphs": False,
     "peer_copy_staging_mib": 64,
 }
@@ -67,6 +68,13 @@ class PrefillLaneConfig:
     the lane's memory profile includes one encoder run at that budget. Not
     for models with DeepStack features or with ``disable_chunked_mm_input``;
     such prompts stay on the main path."""
+
+    multimodal_max_jobs: int | None = Field(default=None, ge=1)
+    """With ``multimodal``: lane jobs with images or video to encode in flight
+    at the same time (within ``max_jobs``); more wait for the lane. The lane's
+    memory profile holds the encoder outputs of each, so a larger value
+    leaves less memory for the KV cache. None takes the model profile's
+    value, else 1."""
 
     min_prompt_tokens: int | None = Field(default=None, ge=MIN_LANE_CHUNK_TOKENS)
     """Smallest number of prompt tokens left to compute, after the prefix

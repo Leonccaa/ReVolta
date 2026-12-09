@@ -146,6 +146,10 @@ class LaneJob:
     # EC consumer: the encoder outputs the job loads from the CPU cache
     # (pinned by the scheduler; see ECConnectorBase.build_lane_meta).
     ec_metadata: ECConnectorMetadata | None = None
+    # Indices into new_req.mm_features of the inputs the job also encodes for
+    # the main path (one per output): the main runner takes their outputs
+    # into its encoder cache when the job finishes.
+    handover: tuple[int, ...] = ()
 
 
 @dataclass

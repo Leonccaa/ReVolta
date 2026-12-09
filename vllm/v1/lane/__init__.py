@@ -82,7 +82,8 @@ def lane_takes_multimodal(vllm_config) -> bool:
     DeepStack: the model keeps those features in one buffer that the main path
     fills too. Not when an encoder input must be computed in one step: lane
     chunks do not stop at item boundaries. With an EC connector, only the
-    ECCPUConnector loads outputs into the lane's encoder cache."""
+    ECCPUConnector and the shared-directory ECExampleConnector load outputs
+    into the lane's encoder cache."""
     if not vllm_config.prefill_lane_config.multimodal:
         return False
     vision = getattr(vllm_config.model_config.hf_config, "vision_config", None)
@@ -90,8 +91,19 @@ def lane_takes_multimodal(vllm_config) -> bool:
     return (
         not getattr(vision, "deepstack_visual_indexes", None)
         and not vllm_config.scheduler_config.disable_chunked_mm_input
-        and (ec_config is None or ec_config.ec_connector == "ECCPUConnector")
+        and (
+            ec_config is None
+            or ec_config.ec_connector in ("ECCPUConnector", "ECExampleConnector")
+        )
     )
+
+
+def lane_encodes_for_main(vllm_config) -> bool:
+    """Whether a running multimodal lane also encodes the inputs the main
+    path computes, so the main path keeps no encoder memory. Not with an EC
+    connector: an ec_both instance encodes on the main path when the encoder
+    instance lacks an output, and an EC consumer runs no encoder."""
+    return lane_takes_multimodal(vllm_config) and vllm_config.ec_transfer_config is None
 
 
 def prefill_lane_chunk_tokens(vllm_config) -> int:

@@ -72,6 +72,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     MambaSpec,
 )
+from vllm.v1.lane import lane_encodes_for_main
 from vllm.v1.metrics.perf import ModelMetrics, PerfStats
 from vllm.v1.metrics.stats import PrefixCacheStats, SchedulerStats
 from vllm.v1.metrics.store import CPU_SAMPLE_STRIDE, StoreMetrics
@@ -501,6 +502,8 @@ class Scheduler(SchedulerInterface):
                 host_spare=self._lane_hot_spare,
             )
             self.lane.store_metrics = self.store_metrics
+            if lane_encodes_for_main(vllm_config):
+                self.lane.encoder_cache_manager = self.encoder_cache_manager
         # Sparse admission only retains replay/shared-prefix and periodic
         # boundaries. Materializing discarded states must not split the whole
         # model's prefill into one-state-block forwards. Mixed alignments still
@@ -1507,6 +1510,20 @@ class Scheduler(SchedulerInterface):
                         request_queue.pop_request()
                         step_skipped_waiting.prepend_request(request)
                         continue
+                if (
+                    lane_end is None
+                    and self.lane is not None
+                    and request.has_encoder_inputs
+                    and not load_kv_async
+                    and self.lane.encode_first(request, num_computed_tokens)
+                ):
+                    # The lane encodes the inputs first (or the request waits
+                    # for a lane slot to); the main path encodes none.
+                    request_queue.pop_request()
+                    if not self.lane.deferred:
+                        request.status = RequestStatus.WAITING_FOR_LANE
+                    step_skipped_waiting.prepend_request(request)
+                    continue
 
                 # Use the KV frontier for both new and resumed requests. After
                 # the lane's decision: a request waiting for the lane does not
@@ -1871,6 +1888,20 @@ class Scheduler(SchedulerInterface):
                 # Every KV holder was refused too and nothing runs: recompute
                 # one holder so the next step can make progress .
                 self._reclaim_idle_sessions(None, scheduled_timestamp, holders=True)
+
+        # Check the final batch from both the running and waiting queues.
+        if (
+            scheduled_encoder_inputs
+            and self.lane is not None
+            and self.lane.unsupported_reason is None
+            and lane_encodes_for_main(self.vllm_config)
+        ):
+            req_id = next(iter(scheduled_encoder_inputs))
+            raise RuntimeError(
+                f"Prefill lane did not supply encoder outputs for request {req_id!r}. "
+                "The main path would have to encode without a memory reserve. "
+                "Restart with --prefill-lane-config '{\"multimodal\": false}'."
+            )
 
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
@@ -3370,18 +3401,31 @@ class Scheduler(SchedulerInterface):
         num_confirmed_tokens = (
             request.num_computed_tokens - request.num_in_flight_tokens
         )
+        # When the lane encodes for the main path, the main path cannot encode
+        # an input again: a recurring input keeps its reference until its last
+        # place is confirmed.
+        lane_encodes = (
+            self.lane is not None and self.lane.encoder_cache_manager is not None
+        )
         # Here, we use list(set) to avoid modifying the set while iterating
         # over it.
         for input_id in list(cached_encoder_input_ids):
             mm_feature = request.mm_features[input_id]
             start_pos = mm_feature.mm_position.offset
             num_tokens = mm_feature.mm_position.length
+            end_pos = start_pos + num_tokens
+            if lane_encodes:
+                end_pos = max(
+                    f.mm_position.offset + f.mm_position.length
+                    for f in request.mm_features
+                    if f.identifier == mm_feature.identifier
+                )
             if self.is_encoder_decoder and request.num_computed_tokens > 0:
                 # With Whisper, as soon as we've generated a single token,
                 # we know we're done with the encoder input. Cross Attention
                 # KVs have been calculated and cached already.
                 self.encoder_cache_manager.free_encoder_input(request, input_id)
-            elif start_pos + num_tokens <= num_confirmed_tokens:
+            elif end_pos <= num_confirmed_tokens:
                 # The encoder output is already processed and stored
                 # in the decoder's KV cache.
                 self.encoder_cache_manager.free_encoder_input(request, input_id)
@@ -4255,11 +4299,12 @@ class Scheduler(SchedulerInterface):
 
         if request.status == RequestStatus.WAITING_FOR_LANE:
             assert self.lane is not None
-            if not self.lane.promote(request, self.kv_cache_manager):
+            status = self.lane.promote(request, self.kv_cache_manager)
+            if status is None:
                 return False
             if request.num_computed_tokens == 0:
                 self._inflight_prefills.discard(request)
-            request.status = RequestStatus.WAITING
+            request.status = status
             return True
 
         raise AssertionError(

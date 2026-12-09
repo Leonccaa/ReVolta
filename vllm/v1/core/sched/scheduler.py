@@ -1931,19 +1931,6 @@ class Scheduler(SchedulerInterface):
                 # one holder so the next step can make progress .
                 self._reclaim_idle_sessions(None, scheduled_timestamp, holders=True)
 
-        # Check the final batch from both the running and waiting queues.
-        if (
-            scheduled_encoder_inputs
-            and self.lane is not None
-            and self.lane.encodes_to_host
-        ):
-            req_id = next(iter(scheduled_encoder_inputs))
-            raise RuntimeError(
-                f"Prefill lane did not supply encoder outputs for request {req_id!r}. "
-                "The main path would have to encode without a memory reserve. "
-                "Restart with --prefill-lane-config '{\"multimodal\": false}'."
-            )
-
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
         assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
@@ -2472,6 +2459,12 @@ class Scheduler(SchedulerInterface):
             host_pool.cancel_scheduled(request.request_id)
         self.kv_cache_manager.free(request)
         self.encoder_cache_manager.free(request)
+        if self.ec_connector is not None:
+            # Give back the host entries the request pinned: requests waiting
+            # with pins could each keep out what another lacks. Admitted
+            # again, it pins those still there and has the rest encoded
+            # (encode_first). Loads in flight hold pins of their own.
+            self.ec_connector.unpin_request(request, request.num_tokens)
         self._inflight_prefills.discard(request)
         if not waiting_for_input:
             request.status = RequestStatus.PREEMPTED

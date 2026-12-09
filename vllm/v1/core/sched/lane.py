@@ -290,7 +290,6 @@ class PrefillLaneScheduler:
         ):
             return self._main_path(request, "no chunk plan")
         if self._full(encodes):
-            self._wait(request, encodes)
             # Long prompts always take the lane: one waits for a lane slot
             # beside the queue (deferred), so later requests are still
             # admitted while it waits; it keeps its place for the next step.
@@ -352,10 +351,6 @@ class PrefillLaneScheduler:
             encodes
             and sum(state.encodes for state in running) >= self.multimodal_max_jobs
         )
-
-    def _wait(self, request: Request, encodes: bool) -> None:
-        """The request waits for the lane."""
-        self.deferred = encodes
 
     def encode_first(self, request: Request, num_computed_tokens: int) -> bool:
         """When the lane is the instance's encoder, a request the lane does

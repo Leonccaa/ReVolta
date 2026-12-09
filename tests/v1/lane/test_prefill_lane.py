@@ -2327,7 +2327,7 @@ def _mm_runner(encoded, budget=1000, mtp=False):
         _job_ec_pending={},
         _job_ec_loads={},
         _job_ec_saves={},
-        _handover={},
+        encodes_for_main=False,
         ec_steps=[],
     )
     for name in (
@@ -2517,6 +2517,31 @@ def test_lane_jobs_at_once_hold_what_another_encoded_ahead_of_them():
     peak = _held_peak(runner, _mm_req(repeat, "C"), 10, rows)
     assert 2 * runner.held_encoder_rows(10, 1) < peak
     assert peak <= runner.held_encoder_rows(10, 2)
+
+
+def test_job_that_only_encodes_holds_two_budgets():
+    """The lane as the instance's encoder, its full-tier chunks smaller than
+    the main path's per-step encoder budget: a job that only encodes holds
+    a batch and the one before it, whose save may still be copying it. The
+    rows held count both, beyond what a chunk reaches, within a prompt's."""
+    batches: list[list[int]] = []
+    runner = _mm_runner(batches, budget=1200)
+    runner.prompt_encoder_rows = 36 * 100
+    runner.held_extra_rows = 2 * 100 + 18 * 100
+    reach = runner.held_encoder_rows(300, 1)
+    runner.encodes_for_main = True
+    held = runner.held_encoder_rows(300, 1)
+    assert reach < 2 * runner.encoder_budget == held < runner.prompt_encoder_rows
+
+    req = _mm_req([(f"i{k}", 100 * k, 100) for k in range(36)])
+    job = _mm_job(0, req, 0, handover=tuple(range(36)))
+    runner.hand_over_encoder_outputs(job)
+    rows = [100 * len(batch) for batch in batches]
+    assert rows == [1200, 1200, 1200]
+    assert max(a + b for a, b in zip(rows, rows[1:])) <= held
+
+    runner.prompt_encoder_rows = 1000
+    assert runner.held_encoder_rows(300, 1) == 1000
 
 
 def test_lane_frees_an_output_jobs_share_once_every_job_passed_it():

@@ -808,29 +808,6 @@ def test_outputs_stay_pinned_until_the_request_finishes(monkeypatch):
     assert host._cache.alloc("C", 1, (HOST_ROWS, 32)) is not None
 
 
-def test_outputs_unpinned_once_computed(monkeypatch):
-    """A pin goes once every occurrence of the output lies before the
-    computed tokens (A at 100 and 160, B at 130, each 20 long); the entry
-    stays in the region, evictable."""
-    scheduler, lane, host = _encoding_to_host(monkeypatch)
-    for mm_hash in ("A", "B"):
-        host._cache.alloc(mm_hash, 1, (HOST_ROWS, 32))
-    _ready(host, "A", "B")
-    request = _images("R", ["A", "B", "A"])
-    assert not lane.encode_first(request, 0)
-
-    host.unpin_request(request, 149)
-    assert not _evictable(host, "A") and not _evictable(host, "B")
-    host.unpin_request(request, 150)
-    assert host._request_pins["R"] == {"A"}
-    assert not _evictable(host, "A") and _evictable(host, "B")
-    host.unpin_request(request, 180)
-    assert not host._request_pins["R"]
-    assert _evictable(host, "A") and host.has_cache_item("A")
-    # Finishing unpins nothing twice.
-    host.request_finished(request)
-
-
 def test_outputs_evictable_once_the_prefill_is_done(monkeypatch):
     """Through the scheduler: a request the main path prefills pins its
     outputs at admission and lets go of them with the step that computes
@@ -1114,6 +1091,40 @@ def _whole_request_fits(host):
         return needed <= available - taken
 
     return can_admit
+
+
+def test_preempted_requests_give_back_their_pins(monkeypatch):
+    """Two blocks. R and S each skipped their first image P (a prefix cache
+    hit) and pinned their second, X and Y, which fill the region. Both are
+    preempted (reset_prefix_cache with running requests) and start over
+    lacking P: they give back their pins, so one is admitted, has P encoded
+    in place of the other's output and pins its own again, instead of both
+    waiting on pins the other holds."""
+    scheduler, lane, host = _encoding_to_host(monkeypatch, num_blocks=2)
+    monkeypatch.setattr(scheduler, "ec_connector", host)
+    monkeypatch.setattr(host, "can_admit", _whole_request_fits(host))
+    for mm_hash in ("X", "Y"):
+        host._cache.alloc(mm_hash, 1, (HOST_ROWS, 32))
+    _ready(host, "X", "Y")
+    r, s = _images("R", ["P", "X"]), _images("S", ["P", "Y"])
+    for request in (r, s):
+        assert not lane.encode_first(request, 125)
+        request.status = RequestStatus.RUNNING
+        scheduler.requests[request.request_id] = request
+        scheduler.running.append(request)
+    assert host._request_pins == {"R": {"X"}, "S": {"Y"}}
+
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+    assert not host._request_pins["R"] and not host._request_pins["S"]
+
+    def admit(request):
+        return host.can_admit(request, 0) and lane.encode_first(request, 0)
+
+    assert admit(r) and not lane.deferred
+    (job,) = lane.take_jobs()
+    assert list(job.ec_metadata.saves) == ["P"]
+    assert host._request_pins["R"] == {"X"}
+    assert host._cache.get("Y") is None
 
 
 def test_requests_short_of_room_wait_without_pins(monkeypatch):

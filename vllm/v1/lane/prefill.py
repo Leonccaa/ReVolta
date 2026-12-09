@@ -52,6 +52,7 @@ from vllm.v1.core.sched.output import (
 )
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.lane import (
+    lane_encodes_for_main,
     lane_takes_multimodal,
     lane_unsupported_reason,
     prefill_lane_chunk_limits,
@@ -429,9 +430,8 @@ class PrefillLaneRunner(GPUModelRunner):
             if budget
             else 0
         )
-        # The main path's encoder cache, for when the lane stops late
-        # (check_main_path_encoder).
-        self.main_encoder_cache_rows = budget.encoder_cache_size if budget else 0
+        # Whether jobs that only encode run (held_encoder_rows).
+        self.encodes_for_main = lane_encodes_for_main(main.vllm_config)
 
     def held_encoder_rows(self, chunk_tokens: int, jobs: int) -> int:
         """The most encoder output rows ``jobs`` multimodal jobs hold while
@@ -440,11 +440,18 @@ class PrefillLaneRunner(GPUModelRunner):
         drafter's lookahead), one input across each of its ends, and the
         inputs the prompt repeats later; at most a prompt's outputs. With
         more, a job also keeps what another encoded for the places it has yet
-        to reach, so each may hold a prompt's."""
+        to reach, so each may hold a prompt's. A job that only encodes
+        (lane_encodes_for_main, hand_over_encoder_outputs) holds the batch
+        it encodes and the one before it, whose save may still be copying it
+        to the host region (record_stream keeps the source): two of the main
+        path's per-step budgets, at most a prompt's outputs."""
         if jobs > 1:
             return jobs * self.prompt_encoder_rows
         reach = chunk_tokens + self._mm_lookahead() + self.held_extra_rows
-        return min(self.prompt_encoder_rows, reach)
+        held = min(self.prompt_encoder_rows, reach)
+        if self.encodes_for_main:
+            held = max(held, min(self.prompt_encoder_rows, 2 * self.encoder_budget))
+        return held
 
     def _mm_lookahead(self) -> int:
         """Tokens past a chunk whose inputs it encodes: the drafter's one-token
@@ -923,14 +930,12 @@ class PrefillLaneRunner(GPUModelRunner):
         """Encode the inputs a job that only encodes is for (those the lane's
         cache lacks), a budget at a time, saving each batch to the EC
         connector's host region and letting go of it before the next: the
-        lane holds at most one budget of them, which its memory profile
-        counts (lane_peak_with_encoder). The main path loads them from the
+        lane holds at most two budgets of them, which its memory profile
+        counts (held_encoder_rows). The main path loads them from the
         host region once the saves have landed. Runs on the job's last
         stream, before the job lets go of its outputs."""
         if not job.handover:
             return
-        # Those the EC connector has are loaded instead.
-        self.load_encoder_outputs(job.job_id, sys.maxsize)
         new_req = job.new_req
         req_id = new_req.req_id
         encoder_cache = self.encoder_cache
@@ -1361,29 +1366,39 @@ class PrefillLane:
     def check_main_path_encoder(self) -> None:
         """The lane stopped after the KV cache was sized without the main
         path's encoder memory (lane_encodes_for_main): from now on the main
-        path encodes, in the memory the lane's activation peak kept out of
-        the KV cache. Start-up fails, on every rank alike, when that is less
-        than the main path's encoder peak (encoder_peak_bytes, measured at
-        its per-step budget) plus its encoder cache (encoder_cache_size
-        rows)."""
-        model_config = self.main.model_config
-        dtype = model_config.dtype
-        assert isinstance(dtype, torch.dtype)
-        cache = (
-            self.runner.main_encoder_cache_rows
-            * model_config.get_inputs_embeds_size()
-            * dtype.itemsize
-        )
-        need = self.encoder_peak_bytes + cache
-        if _any_rank(self.activation_peak < need):
+        path encodes. Start-up fails, on every rank alike, when the memory
+        it has for that is less than its encoder memory (encoder_peak_bytes:
+        measured as the main path's profile measures it, so it already holds
+        the encoder cache it leaves resident), or when that was not measured
+        (skip_mm_profiling). The memory is what the lane's activation peak
+        kept out of the KV cache; with a fixed KV cache size (which nothing
+        was taken from), what is free beyond ``main_headroom``, as
+        finish_setup checks."""
+        main = self.main
+        mm_config = main.model_config.multimodal_config
+        measured = mm_config is not None and not mm_config.skip_mm_profiling
+        if main.vllm_config.cache_config.kv_cache_memory_bytes:
+            device = main.device
+            room = torch.accelerator.get_memory_info(device)[0]
+            room += torch.accelerator.memory_reserved(
+                device
+            ) - torch.accelerator.memory_allocated(device)
+            room -= self.main_headroom
+        else:
+            room = self.activation_peak
+        if not measured or _any_rank(room < self.encoder_peak_bytes):
+            measured_text = (
+                f"needs {format_gib(self.encoder_peak_bytes)} GiB"
+                if measured
+                else "has no measured encoder peak (skip_mm_profiling)"
+            )
             raise RuntimeError(
                 "Prefill lane stopped after the KV cache was sized without "
-                "the main path's encoder memory, and the "
-                f"{format_gib(self.activation_peak)} GiB it leaves is less "
-                "than the main path needs to encode images and video: "
-                f"{format_gib(self.encoder_peak_bytes)} GiB encoder peak plus "
-                f"{format_gib(cache)} GiB encoder cache. Start with "
-                f"{_LANE_OFF}, or fix what stopped the lane (logged above)."
+                "the main path's encoder memory; the main path now encodes "
+                f"images and video and {measured_text} for its encoder and "
+                f"encoder cache, with {format_gib(max(0, room))} GiB for it. "
+                f"Start with {_LANE_OFF}, or fix what stopped the lane "
+                "(logged above)."
             )
 
     def release_reserve(self) -> None:

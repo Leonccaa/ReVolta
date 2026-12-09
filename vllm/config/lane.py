@@ -79,12 +79,13 @@ class PrefillLaneConfig:
     """With Active Host KV in the shared hot-pool mode (``host_hot_mode``
     "shared"), the most of the shared hot region (the IDs donated to the main
     path and the ones lent to the lane) all running lane jobs hold together.
-    Each job borrows at least one row's working set as its own partition;
-    groups in another job's or the main path's slots are still read, by
-    copy. 1 (the default): no limit of its own; the hot region's floor
-    already keeps every admitted request's decode working set for the main
-    path. Lower it to leave the main path more cache. Without the shared
-    mode it has no effect."""
+    Each job borrows its slots as its own partition: its whole history's
+    while other jobs hold slots (else it waits for the lane), at least one
+    row's working set when it runs alone; groups in another job's or the
+    main path's slots are still read, by copy. 1 (the default): no limit of
+    its own; the hot region's floor already keeps every admitted request's
+    decode working set for the main path. Lower it to leave the main path
+    more cache. Without the shared mode it has no effect."""
 
     main_step_tokens: int | None = Field(default=None, ge=1)
     """With the lane on, the largest step of the main path, in tokens: the

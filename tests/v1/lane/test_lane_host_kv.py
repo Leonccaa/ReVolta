@@ -510,3 +510,93 @@ def test_with_no_job_running_a_short_region_takes_the_main_path():
     assert not out.lane_jobs
     assert request.request_id in out.num_scheduled_tokens
     assert s.lane.stats.main_path == {"hot region": 1}
+
+
+def _history_ids(s, request):
+    """The IDs a lane job for ``request`` needs for its whole history."""
+    from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
+
+    geo, k = s.lane.host_geometry, s.host_history_pool.slots_per_block
+    end = s.lane.lane_end(request)
+    groups = history_groups(
+        end, geo.dcp_world_size, geo.dcp_interleave, geo.hot_group_tokens
+    )
+    return -(-groups // k)
+
+
+def _working_set_ids(s):
+    geo, k = s.lane.host_geometry, s.host_history_pool.slots_per_block
+    return -(-(geo.hot_row_groups + geo.hot_tail_groups) // k)
+
+
+@pytest.mark.parametrize("mode", ["lend", "shared"])
+def test_a_second_job_waits_for_its_whole_history(mode):
+    from tests.v1.core.test_long_context_admission import make_requests
+
+    s, pool = _lane_scheduler(max_jobs=2)
+    if mode == "shared":
+        _shared(pool)
+    (first,) = make_requests(1, PROMPT, 4, tag="first")
+    s.add_request(first)
+    (job,) = _step(s).lane_jobs
+    history = _history_ids(s, first)
+    assert len(job.host_hot_ids) == history
+    # One row's working set to spare, not the whole history: while the
+    # first job holds IDs the second waits for the lane.
+    assert _working_set_ids(s) < history
+    spare = s.lane.host_spare
+    s.lane.host_spare = lambda request: history - 1
+    (second,) = make_requests(1, PROMPT, 4, tag="second")
+    s.add_request(second)
+    out = _step(s)
+    assert not out.lane_jobs
+    assert second.request_id not in out.num_scheduled_tokens
+    assert second.status == RequestStatus.WAITING
+    assert not s.lane.stats.main_path
+    # The first job returns its IDs: the second borrows its whole history.
+    s.lane.host_spare = spare
+    out = _step(s, LaneReport(finished={job.job_id}))
+    out = out if out.lane_jobs else _step(s)
+    (job2,) = out.lane_jobs
+    assert job2.new_req.req_id == second.request_id
+    assert len(job2.host_hot_ids) == _history_ids(s, second)
+
+
+@pytest.mark.parametrize("mode", ["lend", "shared"])
+def test_a_job_alone_takes_what_the_region_has(mode):
+    from tests.v1.core.test_long_context_admission import make_requests
+
+    s, pool = _lane_scheduler()
+    if mode == "shared":
+        _shared(pool)
+    working_set = _working_set_ids(s)
+    s.lane.host_spare = lambda request: working_set
+    (request,) = make_requests(1, PROMPT, 4, tag="alone")
+    assert working_set < _history_ids(s, request)
+    s.add_request(request)
+    (job,) = _step(s).lane_jobs
+    assert len(job.host_hot_ids) == working_set
+
+
+def test_shared_share_short_of_a_whole_history_waits():
+    from tests.v1.core.test_long_context_admission import make_requests
+
+    s, pool = _lane_scheduler(max_jobs=2)
+    _shared(pool)
+    first, job = _admit_shared(s, "first")
+    held = pool.num_lane_lent()
+    # The share leaves room for one row's working set beyond the first job,
+    # not for the second's whole history: it waits for the lane.
+    room = _working_set_ids(s)
+    assert room < _history_ids(s, first)
+    s.lane.config.host_hot_lane_share = (held + room) / (pool.num_donated() + held)
+    (second,) = make_requests(1, PROMPT, 4, tag="second")
+    s.add_request(second)
+    out = _step(s)
+    assert not out.lane_jobs
+    assert pool.num_lane_lent() == held
+    assert second.status == RequestStatus.WAITING
+    assert not s.lane.stats.main_path
+    out = _step(s, LaneReport(finished={job.job_id}))
+    out = out if out.lane_jobs else _step(s)
+    assert [j.new_req.req_id for j in out.lane_jobs] == [second.request_id]

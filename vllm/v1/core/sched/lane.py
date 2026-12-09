@@ -16,7 +16,10 @@ Requests waiting for the lane are not in ``running`` and are never preempted.
 With host KV, admission lends the job DONATED history IDs of the shared hot
 region (``HistoryBlockPool.lend_lane``) as its hot slots, before the
 request's blocks are allocated; they go back once every rank has reported
-the job, whether it finished or was aborted.
+the job, whether it finished or was aborted. While other jobs hold IDs, a
+job is admitted only with the IDs for its whole history, else it waits for
+them (``LANE_WAIT``); a job alone in the lane takes what the region has, at
+least one row's working set.
 """
 
 from __future__ import annotations
@@ -272,9 +275,10 @@ class PrefillLaneScheduler:
         if self.host_pool is not None:
             num_blocks = self._hot_blocks(request, end)
             if num_blocks is None:
-                # The hot region cannot lend one pass's working set now. With
-                # jobs in flight it waits for them to return their IDs; with
-                # none, waiting would not free any, so it takes the main path.
+                # The hot region cannot lend what the job needs now. With jobs
+                # in flight (each holds IDs) it waits for them to return
+                # theirs; with none, waiting would not free any, so it takes
+                # the main path.
                 if any(not state.settled for state in self.jobs.values()):
                     return LANE_WAIT
                 return self._main_path(request, "hot region")
@@ -299,9 +303,12 @@ class PrefillLaneScheduler:
 
     def _hot_blocks(self, request: Request, end: int) -> int | None:
         """Shared-region IDs to lend a job ending at ``end``: enough for all
-        its local groups when the region has them to spare (``host_spare``:
-        after the request's own allocation and commit), else what it has;
-        None when that cannot hold one row's working set."""
+        its local groups (its whole history) when the region has them to
+        spare (``host_spare``: after the request's own allocation and
+        commit). While other jobs hold IDs, None unless it has them all:
+        jobs sharing the region with less than their history thrash it, as
+        each chunk reads the whole history. With no job holding IDs, what
+        the region has; None when that cannot hold one row's working set."""
         from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
 
         pool, geo = self.host_pool, self.host_geometry
@@ -310,17 +317,19 @@ class PrefillLaneScheduler:
         groups = history_groups(
             end, geo.dcp_world_size, geo.dcp_interleave, geo.hot_group_tokens
         )
-        num_blocks = min(self.host_spare(request), -(-groups // k))
+        history = -(-groups // k)
+        num_blocks = min(self.host_spare(request), history)
         working_set = min(groups, geo.hot_row_groups + geo.hot_tail_groups)
+        lent = pool.num_lane_lent()
         if pool.shared_hot:
             # All lane jobs together hold at most their share of the region.
-            # Each job still needs one row's working set of its own: its
-            # borrowed slots are its partition (another job's go back to the
-            # main path when that job settles).
-            lent = pool.num_lane_lent()
+            # Each job's borrowed slots are its partition (another job's go
+            # back to the main path when that job settles).
             share = self.config.host_hot_lane_share
             cap = int(share * (pool.num_donated() + lent))
             num_blocks = min(num_blocks, max(0, cap - lent))
+        if lent and num_blocks < history:
+            return None
         if num_blocks * k < working_set:
             return None
         return num_blocks

@@ -17,7 +17,9 @@ from collections.abc import Callable
 import numpy as np
 import torch
 
+from vllm import envs
 from vllm.logger import init_logger
+from vllm.utils.mem_utils import format_gib
 
 logger = init_logger(__name__)
 
@@ -93,21 +95,28 @@ def _reap_orphaned_regions() -> None:
 
 def _preflight_host_memory(size_bytes: int) -> None:
     """Refuse a region the host cannot hold: it is populated whole when
-    created. Reclaimable file pages count as free, as for the PLE tables."""
+    created. The available memory counts reclaimable pages and leaves out
+    what is already pinned (Host KV, PLE tables). VLLM_HOST_MEMORY_PREFLIGHT
+    turns the refusal into a warning (warn) or skips the check (off)."""
     from vllm.models.qwen4_exp.common.ple import preflight_host_memory
 
-    _, available, _ = preflight_host_memory()
+    mode = envs.VLLM_HOST_MEMORY_PREFLIGHT
+    if mode == "off":
+        return
+    _, available, source = preflight_host_memory()
     if available is None or available >= size_bytes:
         return
-    _, headroom, headroom_source = preflight_host_memory(exclude_inactive_file=True)
-    if headroom is None or headroom >= size_bytes:
-        return
-    raise RuntimeError(
-        f"The EC host region needs {size_bytes / (1 << 30):.2f} GiB of host "
-        f"memory; {headroom / (1 << 30):.2f} GiB available ({headroom_source}). "
+    message = (
+        f"The EC host region needs {format_gib(size_bytes)} GiB of host "
+        f"memory; {format_gib(available)} GiB available ({source}). "
         "Free host memory or set a smaller ec_cpu_bytes in "
-        "--ec-transfer-config (it must still hold one prompt's encoder outputs)."
+        "--ec-transfer-config (it must still hold the encoder outputs of a "
+        "max_model_len prompt plus the encoder cache kept pinned). The region "
+        "lives in /dev/shm, which must also have room for it."
     )
+    if mode == "error":
+        raise RuntimeError(message)
+    logger.warning("%s", message)
 
 
 class ECSharedRegion:
@@ -148,12 +157,7 @@ class ECSharedRegion:
                 self._mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
             )
             _reap_orphaned_regions()
-            try:
-                _preflight_host_memory(total_size_bytes)
-            except Exception:
-                os.close(self._fd)
-                os.unlink(self._mmap_path)
-                raise
+            _preflight_host_memory(total_size_bytes)
             os.ftruncate(self._fd, total_size_bytes)
             self._is_creator = True
             logger.info(

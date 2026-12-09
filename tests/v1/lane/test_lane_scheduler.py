@@ -344,19 +344,20 @@ def test_lane_end_mamba_align():
 
 
 @pytest.mark.parametrize(
-    "interval, admitted",
-    # The job ends at 992: a boundary there is the lane's own end state.
-    [(None, True), (0, True), (256, False), (992, True), (2048, True)],
+    "interval, end",
+    # The job ends at 992: a boundary there is the lane's own end state. One
+    # before it ends the job there, unless that leaves it below the threshold.
+    [(None, 992), (0, 992), (256, None), (512, 512), (992, 992), (2048, 992)],
 )
-def test_lane_declines_a_job_across_a_retained_state_boundary(interval, admitted):
+def test_lane_ends_a_job_at_a_retained_state_boundary(interval, end):
     # The main path keeps a state every prefix_cache_retention_interval tokens
-    # in align mode; the lane keeps one only at its end (992 here).
+    # in align mode; the lane keeps one only at its end.
     scheduler = _scheduler()
     lane = scheduler.lane
     lane.mamba_align = True
     lane.retention_interval = interval
     request = _long(num_tokens=1000)
-    assert (lane.admit(request, 0) is not None) is admitted
+    assert lane.admit(request, 0) == end
 
 
 def _rank_output(report=None):

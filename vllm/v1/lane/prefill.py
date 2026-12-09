@@ -444,15 +444,15 @@ class PrefillLaneRunner(GPUModelRunner):
         (lane_encodes_for_main, hand_over_encoder_outputs) holds the batch
         it encodes until its save has copied it to the host region: one of
         the main path's profiled encoder batches, at most a prompt's
-        outputs."""
+        outputs. It may start while the saves of the previous job's last
+        chunk are still in flight (those keep their outputs until copied),
+        so the two add up."""
         if jobs > 1:
             return jobs * self.prompt_encoder_rows
         reach = chunk_tokens + self._mm_lookahead() + self.held_extra_rows
         held = min(self.prompt_encoder_rows, reach)
         if self.encodes_for_main:
-            held = max(
-                held, min(self.prompt_encoder_rows, self.profiled_encoder_budget)
-            )
+            held += min(self.prompt_encoder_rows, self.profiled_encoder_budget)
         return held
 
     def _mm_lookahead(self) -> int:

@@ -2550,8 +2550,9 @@ def test_job_that_only_encodes_holds_one_profiled_batch():
     """The lane as the instance's encoder, its full-tier chunks smaller than
     the main path's per-step encoder budget, and an encoder cache of a third
     of it: a job that only encodes encodes the batch the encoder profile runs
-    (the cache's) and holds only it until its save has copied it out. The
-    rows held count it, beyond what a chunk reaches, within a prompt's."""
+    (the cache's) and holds only it until its save has copied it out. It may
+    run beside the previous chunk's saves still in flight, so the rows held
+    count it on top of what a chunk reaches, each within a prompt's."""
     batches: list[list[int]] = []
     runner = _mm_runner(batches, budget=1200)
     runner.prompt_encoder_rows = 36 * 100
@@ -2559,7 +2560,7 @@ def test_job_that_only_encodes_holds_one_profiled_batch():
     reach = runner.held_encoder_rows(300, 1)
     runner.encodes_for_main = True
     held = runner.held_encoder_rows(300, 1)
-    assert reach < 1200 == held < runner.prompt_encoder_rows
+    assert reach < 1200 and held == reach + 1200 < runner.prompt_encoder_rows
 
     req = _mm_req([(f"i{k}", 100 * k, 100) for k in range(36)])
     job = _mm_job(0, req, 0, handover=tuple(range(36)))
@@ -2567,7 +2568,7 @@ def test_job_that_only_encodes_holds_one_profiled_batch():
     assert [100 * len(batch) for batch in batches] == [1200, 1200, 1200]
 
     runner.prompt_encoder_rows = 1000
-    assert runner.held_encoder_rows(300, 1) == 1000
+    assert runner.held_encoder_rows(300, 1) == 1000 + 1000
 
 
 def test_job_that_only_encodes_saves_each_batch_before_the_next():

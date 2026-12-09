@@ -1540,6 +1540,12 @@ class Worker(WorkerBase):
         """Whether this worker's prefill lane started (engine start-up RPC)."""
         return self._prefill_lane is not None
 
+    def prefill_lane_reads_end_input(self) -> bool:
+        """Whether a lane job also reads the image or video at its end: the
+        drafter reads multimodal inputs ahead (engine start-up RPC)."""
+        speculator = getattr(self.model_runner, "speculator", None)
+        return speculator is not None and speculator.supports_mm_inputs
+
     def _submit_lane_jobs(self, jobs) -> None:
         if self._prefill_lane is None:
             logger.warning(

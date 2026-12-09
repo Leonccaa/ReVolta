@@ -268,9 +268,9 @@ The low-latency path also leaves 61,353 more tokens of KV pool (2,142,701). With
 
 ### 16 GB cards (experimental)
 
-**Two cards (TP2), experimental.** Two 16 GB cards with the NVFP4 checkpoint are experimental in this release: they passed a smoke test, not the full acceptance of the 32 GB configuration, and they were run on two V100 32 GB cards limited to the budget of a 16 GB card (`--gpu-memory-utilization 0.473` of 32 GB, the same as 0.95 of 16 GB), not on 16 GB cards. The prefill lane is not supported on 16 GB cards in this release, so the recipe turns it off. Without `--prefill-lane-config` the lane turns itself off at startup when the KV cache cannot hold it (the log shows `Prefill lane disabled: <reason>`) and the server starts; with `{"enabled": true}` startup stops with an error instead.
+**Two cards (TP2), experimental.** Two 16 GB cards with the NVFP4 checkpoint are experimental in this release: they passed a smoke test, not the full acceptance of the 32 GB configuration, and they were run on two V100 32 GB cards limited to the budget of a 16 GB card (`--gpu-memory-utilization 0.473` of 32 GB, the same as 0.95 of 16 GB), not on 16 GB cards. The prefill lane is not supported on 16 GB cards in this release, so the recipe turns it off. Without `--prefill-lane-config` the lane turns itself off at startup when the KV cache cannot hold a request with it (the log shows `Prefill lane disabled: <reason>`), and the server starts if the KV cache then holds one; with `{"enabled": true}` startup stops with an error instead.
 
-The recipe keeps the main K/V history in host memory ([Host KV](#host-kv)) and serves four requests of 262,144 tokens, with MTP and image input. Start from the command above with the NVFP4 checkpoint and change or add:
+The recipe keeps the main K/V history in host memory ([Host KV](#host-kv)) and admits four requests of up to 262,144 tokens, with MTP and image input. Start from the command above with the NVFP4 checkpoint and change or add:
 
 ```bash
   --tensor-parallel-size 2 \
@@ -287,19 +287,19 @@ The recipe keeps the main K/V history in host memory ([Host KV](#host-kv)) and s
   --prefill-lane-config '{"enabled": false}' \
 ```
 
-with these environment variables:
+with these environment variables set for the server process:
 
 ```bash
-VLLM_SM70_QWEN38_BATCH_FASTPATH=0
-VLLM_SM70_QWEN38_GDN_NO_PACK=1
-VLLM_SM70_MTP_HC_BATCH=0
-VLLM_SM70_MTP_ROUTER_BATCH=0
-VLLM_SM70_MTP_SHARED_BATCH=0
-VLLM_SM70_INTERCONNECT=nccl
+export VLLM_SM70_QWEN38_BATCH_FASTPATH=0
+export VLLM_SM70_QWEN38_GDN_NO_PACK=1
+export VLLM_SM70_MTP_HC_BATCH=0
+export VLLM_SM70_MTP_ROUTER_BATCH=0
+export VLLM_SM70_MTP_SHARED_BATCH=0
+export VLLM_SM70_INTERCONNECT=nccl
 ```
 
 - `host_store_gib` 28 is the host memory for the four requests' K/V, summed over both workers; give the container a `--shm-size` larger than it.
-- `"use_local_argmax_reduction": false` leaves out the drafter's INT8 code table, about 144 MiB per card. One request decodes about 5% slower without it (96.8 against 101.8 tokens per second, measured on the GPU KV cache).
+- `"use_local_argmax_reduction": false` leaves out the drafter's INT8 code table, about 144 MiB per card. One request decodes about 5% slower without it (97.1 against 101.8 tokens per second, measured on the GPU KV cache with the lane off).
 - The schedule drafts 3 tokens at one request and 2 at two to four.
 - `--max-num-batched-tokens 1024` and one image without video keep the profiled activations small; long prompts prefill 1024 tokens per step.
 
@@ -311,9 +311,9 @@ The first five variables turn off packed weight copies that the decode batch ker
 - `VLLM_SM70_QWEN38_BATCH_FASTPATH=0` and `VLLM_SM70_MTP_HC_BATCH=0`: the replicated hyper-connection packs. Since the profile keeps one copy of the hyper-connection weights (`sm70_hc_single_copy`, on by default), the packs replace the checkpoint copy instead of adding a second one, so `VLLM_SM70_QWEN38_HC_PREFER_REPLICATED=0` no longer saves a whole copy, only the packs' padding and workspace.
 - `VLLM_SM70_MTP_ROUTER_BATCH=0` and `VLLM_SM70_MTP_SHARED_BATCH=0`: the router and shared-expert batch packs; these and the remaining batch packs take about 0.2 GiB together.
 
-`VLLM_SM70_INTERCONNECT=nccl` keeps the all-reduce on NCCL on PCIe, the path these figures were measured with. At TP2 it applies on PCIe only: two cards joined by NVLink take the NVLink all-reduce regardless (not measured on 16 GB cards). With the PCIe push all-reduce, startup used about 2.4 GiB more for a few seconds. Prefix caching stays on.
+`VLLM_SM70_INTERCONNECT=nccl` keeps the all-reduce on NCCL on PCIe, the path these figures were measured with. At TP2 it applies on PCIe only: two cards joined by NVLink take the NVLink all-reduce regardless (not measured on 16 GB cards). With the PCIe push all-reduce, startup used about 2.4 GiB more for a few seconds. Prefix caching stays on. The figures below were measured with the Hugging Face tokenizer entry (`--tokenizer-mode hf`, the `qwen3_coder` tool parser and the `qwen3` reasoning parser on the compatibility tokenizer); the tokenizer entry does not change GPU memory.
 
-Smoke test, per card, on the simulated budget with the lane off and a 300 MiB graph reserve (before the 350 MiB default above): 13.14 GiB of weights and a 1.22 GiB GPU budget for Host KV (GPU state for 4 requests, history segment for 5, hot-page pool for 3); the CUDA graphs took 0.29 GiB. The server started in 241 s with no errors. Retrieval: 3 of 3 short prompts, and 4 of 4 prompts of about 256K tokens sent at once. Four requests decoding at about 256K: 292.6 tokens per second in total. Acceptance prompts: 107.9 tokens per second at 1 request and 174.5 at 4. Three decodes with a 120K prompt arriving: its first token after 65 s, the decodes at about 111–123 ms per token while it prefilled (without the lane, the prefill shares the main path's steps).
+Smoke test, per card, on the simulated budget with the lane off and a 300 MiB graph reserve (before the 350 MiB default above): 13.14 GiB of weights and a 1.22 GiB GPU budget for Host KV, which the startup plan divides into GPU state for 4 requests, a history segment for 5 and a hot-page pool for 3 (arithmetic bounds at 262,144 tokens each); the CUDA graphs took 0.29 GiB. The server started in 241 s with no errors. Retrieval: 3 of 3 short prompts, and 4 of 4 prompts of about 200K tokens sent at once. Four requests decoding after prompts of about 200K tokens: 292.6 tokens per second in total. Acceptance prompts: 107.9 tokens per second at 1 request and 174.5 at 4. Three decodes with a 120K prompt arriving: its first token after 65 s, the decodes at about 111–123 ms per token while it prefilled (without the lane, the prefill shares the main path's steps).
 
 - **Memory margin.** Memory in use peaked at 15,870 MiB during startup, but at 16,318 MiB per card after the first long prefill, above the about 16,144 MiB a 16 GB V100 has free. The 350 MiB default reserve leaves about 50 MiB less KV cache, an estimated peak of about 16,270 MiB (not measured). On 16 GB cards a long prompt may therefore run out of memory. For more margin, `--gpu-memory-utilization 0.93` with `--max-num-seqs 3` (three requests of 262,144 tokens) gives an estimated peak of about 15,940 MiB; this was not run. Neither setting was run on 16 GB cards.
 - A first start with an empty compile cache needed more memory for a few seconds (up to about 17.5 GB in our runs) and may run out of memory on a 16 GB card; start it again.

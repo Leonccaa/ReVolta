@@ -306,7 +306,7 @@ export VLLM_SM70_INTERCONNECT=nccl
 - `host_store_gib` 28 is the host memory for the four requests' K/V, summed over both workers; give the container a `--shm-size` larger than it.
 - `"use_local_argmax_reduction": false` leaves out the drafter's INT8 code table, about 144 MiB per card. One request decodes about 5% slower without it (97.1 against 101.8 tokens per second, measured on the GPU KV cache with the lane off).
 - The schedule drafts 3 tokens at one request and 2 at two to four.
-- `--max-num-batched-tokens 1024` and one image without video keep the profiled activations small; long prompts prefill 1024 tokens per step.
+- `--max-num-batched-tokens 1024` and one image without video keep the profiled activations small; long prompts prefill 1024 tokens per step. If you allow a video, the encoder budget rises to the 2,048-token video estimate, and a video of 3 to 7 frames can exceed it and be rejected (see [Known limits](known-limits.md)).
 
 The memory reserved for CUDA graphs before the KV cache is sized follows the largest configured capture size: with 16 or less, as here, the profile reserves 350 MiB per card (capture sizes [4, 8, 16] took 0.22–0.23 GiB per card at four requests on the GPU KV cache and 0.29 GiB in this Host KV configuration, both measured when the graphs were captured at startup), and 1500 MiB for larger or default sizes. `VLLM_V2_CUDAGRAPH_MEM_MIB` overrides it. A value below what the graphs take lets them grow past the KV budget and can run out of memory on a 16 GB card; keep it at least 0.3 GiB with these capture sizes.
 

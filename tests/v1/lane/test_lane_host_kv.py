@@ -513,20 +513,24 @@ def test_with_no_job_running_a_short_region_takes_the_main_path():
 
 def test_an_idle_short_region_waits_while_the_main_path_runs():
     """Long prompts always take the lane: with no lane job running and the
-    region short of one row's working set, a long prompt waits at the head
-    of the queue while main-path requests (which give blocks back) run, and
-    takes the main path only when nothing could free any."""
+    region short of one row's working set, a long prompt waits for the lane
+    while main-path requests (which give blocks back) run, without holding
+    up the requests behind it, and takes the main path only when nothing
+    could free any."""
     from tests.v1.core.test_long_context_admission import make_requests
 
     s, pool = _lane_scheduler()
     s.lane.host_spare = lambda request: 0
     s.lane.main_busy = lambda: True
     (request,) = make_requests(1, PROMPT, 4, tag="wait")
+    (short,) = make_requests(1, 64, 4, tag="short")
     s.add_request(request)
+    s.add_request(short)
     out = _step(s)
     assert not out.lane_jobs
     assert request.request_id not in out.num_scheduled_tokens
     assert request.status == RequestStatus.WAITING
+    assert short.request_id in out.num_scheduled_tokens
     assert not s.lane.stats.main_path
     s.lane.main_busy = lambda: False
     out = _step(s)

@@ -192,20 +192,24 @@ def test_lane_jobs_are_capped_at_max_num_seqs():
 
 def test_a_long_prompt_waits_while_the_lane_is_full():
     """Long prompts always take the lane: with max_jobs 1 (one at a time) a
-    second long prompt waits at the head of the queue, not on the main path,
-    and goes on once the first job settles (here as a prefix hit on the
-    first prompt's blocks, a short remainder)."""
+    second long prompt waits for the lane, not on the main path, while a
+    short prompt behind it is still scheduled; it goes on once the first job
+    settles (here as a prefix hit on the first prompt's blocks, a short
+    remainder)."""
     scheduler = _scheduler(lane_kwargs={"max_jobs": 1})
     first, second = _long("A"), _long("B")
+    short = _long("S", num_tokens=MIN_TOKENS // 2)
     scheduler.add_request(first)
     (job,) = _step(scheduler).lane_jobs
     scheduler.add_request(second)
+    scheduler.add_request(short)
 
     out = _step(scheduler)
 
     assert not out.lane_jobs
     assert second.status == RequestStatus.WAITING
     assert second.request_id not in out.num_scheduled_tokens
+    assert short.request_id in out.num_scheduled_tokens
     assert scheduler.lane.stats.main_path == {}
 
     _step(scheduler, LaneReport(finished={job.job_id}))

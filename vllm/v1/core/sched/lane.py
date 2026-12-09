@@ -225,7 +225,8 @@ class PrefillLaneScheduler:
         the lane whatever its length, if the lane can plan it and no input
         recurs in it; when the lane is full, or runs a job with inputs to
         encode already, ``deferred`` is set: the request waits for the lane
-        instead of taking the normal path. The encoder outputs the lane holds
+        beside the queue instead of taking the normal path. A long prompt
+        that comes while the lane is full is deferred the same way. The encoder outputs the lane holds
         stay those of one job's chunk."""
         # Only this call's reason counts (scheduled_on_main_path).
         self._main_path_reason = None
@@ -278,26 +279,30 @@ class PrefillLaneScheduler:
         if len(running) >= self.max_jobs or (
             encodes and any(state.encodes for state in running)
         ):
-            # A long prompt waits for a lane slot at the head of the queue
-            # (long prompts always take the lane); one with images or video
-            # to encode waits beside the queue (deferred).
-            self.deferred = encodes
-            return None if encodes else LANE_WAIT
+            # Long prompts always take the lane: one waits for a lane slot
+            # beside the queue (deferred), so later requests are still
+            # admitted while it waits; it keeps its place for the next step.
+            self.deferred = True
+            return None
         if self.host_pool is not None:
             num_blocks = self._hot_blocks(request, end)
             if num_blocks is None:
                 # The hot region cannot lend what the job needs now. Long
-                # prompts always take the lane, so it waits at the head of the
-                # queue while something will give blocks back: lane jobs in
-                # flight (each holds IDs) or main-path requests (their blocks
-                # and hot floor). With neither, waiting frees nothing (cached
-                # IDs may keep the region short), so it takes the main path;
-                # start-up checked that an idle region lends one row's
-                # working set beside a max_model_len request's own blocks.
-                if any(not state.settled for state in self.jobs.values()) or (
-                    self.main_busy is not None and self.main_busy()
-                ):
+                # prompts always take the lane. While lane jobs are in flight
+                # (each holds IDs it gives back), it waits at the head of the
+                # queue, so no later request takes the IDs they give back.
+                # While only main-path requests run (their blocks and hot
+                # floor), it waits beside the queue (deferred): those requests
+                # may run for long, and later requests are still admitted.
+                # With neither, waiting frees nothing (cached IDs may keep
+                # the region short), so it takes the main path; start-up
+                # checked that an idle region lends one row's working set
+                # beside a max_model_len request's own blocks.
+                if any(not state.settled for state in self.jobs.values()):
                     return LANE_WAIT
+                if self.main_busy is not None and self.main_busy():
+                    self.deferred = True
+                    return None
                 return self._main_path(request, "hot region")
             self._hot_ids = self.host_pool.lend_lane(self._next_job_id, num_blocks)
         return end

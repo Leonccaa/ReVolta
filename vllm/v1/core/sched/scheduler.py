@@ -1523,13 +1523,15 @@ class Scheduler(SchedulerInterface):
                     lane_end = self.lane.admit(request, num_computed_tokens)
                     lane_checked = True
                     if lane_end == LANE_WAIT:
-                        # The lane cannot take it yet (lane full, or the host
-                        # KV hot region): it waits for the lane at the head of
-                        # the queue, and no later request is admitted before
-                        # it.
+                        # The host KV hot region cannot lend the job its IDs
+                        # while other lane jobs hold theirs: it waits for the
+                        # lane at the head of the queue, and no later request
+                        # is admitted before it.
                         break
                     if self.lane.deferred:
-                        # Images or video to encode wait for a lane slot.
+                        # It waits for the lane (lane full, or the hot region
+                        # short while the main path runs) beside the queue;
+                        # later requests are still admitted.
                         request_queue.pop_request()
                         step_skipped_waiting.prepend_request(request)
                         continue

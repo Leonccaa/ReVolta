@@ -1056,13 +1056,13 @@ def test_warmup_runs_a_decode_next_to_a_prefill_chunk(
         (64, 17, False),
     ],
 )
-def test_mixed_warmup_fits_the_model_length_and_the_batch_budget(
+def test_mixed_warmup_fits_the_model_length_and_the_profiled_step(
     monkeypatch: pytest.MonkeyPatch, max_model_len: int, budget: int, mixed: bool
 ) -> None:
     runner = _mtp_runner(False)
     runner.max_model_len = max_model_len
-    runner.scheduler_config.max_num_batched_tokens = budget
-    # The main path's profiled step, which the warm-ups stay within.
+    # The main path's profiled step bounds the warm-ups; the batch budget stays
+    # at the fixture's 128, so a check against it would admit every case.
     runner.profile_num_tokens = budget
     executions: list[Any] = []
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)

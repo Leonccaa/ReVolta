@@ -220,7 +220,6 @@ def test_tight_pool_fails_an_explicit_lane_at_start_up():
     from tests.v1.core.long_context_kv_utils import mtp_specs
     from tests.v1.core.test_long_context_admission import (
         build,
-        make_requests,
         settings,
     )
     from vllm.v1.core.kv_cache_utils import (

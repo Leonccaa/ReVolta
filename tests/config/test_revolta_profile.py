@@ -3074,14 +3074,44 @@ def test_qwen4_35b_admits_tp2_with_the_tp4_defaults(profile):
     assert os.environ
 
 
+@pytest.mark.parametrize(
+    ("size", "reserve"),
+    [(16, 350), (17, 1500), (None, 1500)],
+)
+def test_qwen4_35b_tp2_graph_reserve_follows_the_largest_capture(
+    profile, size, reserve
+):
+    # Tiers by the largest configured capture size; a larger size, or one not
+    # known yet, takes the next larger tier.
+    defaults = Qwen4_35BA3BProfile.env_defaults(
+        _qwen4_35b("modelopt_fp4"),
+        2,
+        speculative_method="mtp",
+        kv_cache_dtype="int8",
+        num_speculative_tokens_per_batch_size=[(1, 1, 3), (2, 4, 2)],
+        num_speculative_tokens=3,
+        max_cudagraph_capture_size=size,
+    )
+    assert defaults[GRAPH_RESERVE] == str(reserve)
+
+
 @pytest.mark.skip_global_cleanup
-@pytest.mark.parametrize("explicit", [None, "800"])
+@pytest.mark.parametrize(
+    ("explicit", "captures", "reserve"),
+    [
+        (None, None, "1500"),
+        ("800", None, "800"),
+        # The 16 GB recipe: graphs of up to 16 tokens.
+        (None, [4, 8, 16], "350"),
+        ("200", [4, 8, 16], "200"),
+    ],
+)
 def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(
-    profile, monkeypatch, tmp_path, explicit
+    profile, monkeypatch, tmp_path, explicit, captures, reserve
 ):
     # Both profile calls (EngineArgs, then VllmConfig with the resolved KV
     # dtype and speculative method) leave the TP2 reserve in the environment;
-    # an explicit value still wins.
+    # explicit capture sizes select the tier, and an explicit value still wins.
     from vllm.platforms import current_platform
 
     # A V100 pair with the custom all-reduce, as measured. Without a GPU the
@@ -3096,7 +3126,17 @@ def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(
         monkeypatch,
         tmp_path,
         "mtp",
-        ["--tensor-parallel-size", "2", "--kv-cache-dtype", "int8"],
+        ["--tensor-parallel-size", "2", "--kv-cache-dtype", "int8"]
+        + (
+            [
+                "--max-num-seqs",
+                "4",
+                "--compilation-config",
+                json.dumps({"cudagraph_capture_sizes": captures}),
+            ]
+            if captures
+            else []
+        ),
         {"num_speculative_tokens": 3},
         serving=False,
     )
@@ -3113,7 +3153,7 @@ def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(
     assert config.parallel_config.tensor_parallel_size == 2
     assert config.cache_config.cache_dtype == "int8"
     assert config.speculative_config.method == "mtp"
-    assert os.environ[GRAPH_RESERVE] == (explicit or "1500")
+    assert os.environ[GRAPH_RESERVE] == reserve
 
 
 @pytest.mark.parametrize("tp", [1, 2, 3, 8])
@@ -3151,10 +3191,15 @@ def test_lane_main_coresident_sms(profile_name, expected, tp, reserve, mode):
         "enabled": True,
         "main_coresident_sms": expected,
         "chunk_tokens": 8192,
-        "max_jobs": 16,
         "multimodal": True,
         "post_kv_reserve_mib": reserve,
+        # One state block (1632 / 1072 tokens) beside 16 decodes with 7 drafts,
+        # and the two blocks the main path reads in two such steps.
+        "main_step_tokens": 1760 if profile_name == "flash_next" else 1200,
+        "min_prompt_tokens": 3264 if profile_name == "flash_next" else 2144,
     }
+    if profile_name == "qwen4":
+        lane["peer_copy_staging_mib"] = 32
     assert profile[profile_name].prefill_lane_defaults(ctx) == lane
 
 

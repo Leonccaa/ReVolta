@@ -1206,6 +1206,7 @@ class PrefillLane:
             # A stuck collective must fail the job on every rank before the
             # hang check ends the worker.
             hang_timeout_s = config.hang_timeout_s or 120.0
+            assert config.peer_copy_staging_mib is not None
             peer_copy = {
                 "capacity_bytes": config.peer_copy_staging_mib << 20,
                 "timeout_s": min(60.0, hang_timeout_s / 2),

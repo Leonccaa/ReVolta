@@ -127,6 +127,9 @@ def test_admission_keeps_normal_path(case):
     lane_kwargs = (
         {"chunk_tokens": MIN_LANE_CHUNK_TOKENS} if case == "unsplittable" else None
     )
+    if case == "busy":
+        # One job at a time (max_jobs; by default only max_num_seqs bounds them).
+        lane_kwargs = {"max_jobs": 1}
     scheduler = _scheduler(lane_kwargs=lane_kwargs)
     _decoding(scheduler)
     if case == "exact_end":
@@ -159,15 +162,25 @@ def test_admission_keeps_normal_path(case):
     assert not out.lane_jobs
     assert out.num_scheduled_tokens[request.request_id] == request.num_prompt_tokens
     assert request.status == RequestStatus.RUNNING
+    # Long prompts that take the main path are counted by reason.
+    reason = {
+        "short": None,
+        "busy": "lane full",
+        "prompt_logprobs": "prompt logprobs",
+        "unsplittable": "no chunk plan",
+        "exact_end": None,
+    }[case]
+    assert scheduler.lane.stats.main_path == ({reason: 1} if reason else {})
 
 
 def test_lane_jobs_are_capped_at_max_num_seqs():
     """Turn-taking jobs each hold a lane runner slot until every rank has
     reported, so max_jobs is capped at max_num_seqs; the next long prompt
     takes the main path."""
+    # By default no limit of the lane's own: max_num_seqs bounds the jobs.
     config = PrefillLaneConfig(enabled=True)
     config.resolve({})
-    assert config.max_jobs == 1
+    assert config.max_jobs is None
     config = PrefillLaneConfig(enabled=True)
     config.resolve({"max_jobs": 4})
     assert config.max_jobs == 4

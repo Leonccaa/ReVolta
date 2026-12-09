@@ -975,6 +975,11 @@ class Worker(WorkerBase):
                 if not any(x in compile_range for x in all_sizes):
                     warmup_sizes.append(compile_range.end)
 
+        # Not beyond the main path's largest step, which memory profiling ran
+        # (smaller with the prefill lane on): the main path runs no larger.
+        step = getattr(self.model_runner, "profile_num_tokens", None)
+        if step is not None:
+            warmup_sizes = sorted({min(size, step) for size in warmup_sizes})
         # We skip EPLB here since we don't want to record dummy metrics
         for size in sorted(warmup_sizes, reverse=True):
             logger.info("Compile and warming up model for size %d", size)
@@ -1506,7 +1511,9 @@ class Worker(WorkerBase):
         collective). Returns the bytes this gives back to the KV cache: the
         device memory the lane and its communicators freed, and its
         activation peak, which profiling counted, less any part still needed
-        by the main encoder."""
+        by the main encoder. The main path keeps its step limit
+        (max_num_scheduled_tokens): its memory was profiled for that step,
+        not for max_num_batched_tokens."""
         self.vllm_config.prefill_lane_config.enabled = False
         lane = self._prefill_lane
         if lane is None:

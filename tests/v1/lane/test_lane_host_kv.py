@@ -407,3 +407,43 @@ def test_lent_hot_ids_wait_for_pending_stores():
     assert job.host_hot_ids
     flushed = out.kv_connector_metadata.jobs_to_flush
     assert {100_000 + block_id for block_id in job.host_hot_ids} <= set(flushed)
+
+
+def test_a_long_prompt_waits_for_hot_ids_while_jobs_run():
+    from tests.v1.core.test_long_context_admission import make_requests
+
+    s, pool = _lane_scheduler(max_jobs=2)
+    first, job = _admit(s, pool)
+    # The region has nothing left to lend: the next long prompt waits for the
+    # lane at the head of the queue instead of prefilling on the main path,
+    # and a short prompt behind it is not admitted before it (FCFS).
+    spare = s.lane.host_spare
+    s.lane.host_spare = lambda request: 0
+    (second,) = make_requests(1, PROMPT, 4, tag="wait")
+    (short,) = make_requests(1, 64, 4, tag="short")
+    s.add_request(second)
+    s.add_request(short)
+    out = _step(s)
+    assert not out.lane_jobs
+    assert second.request_id not in out.num_scheduled_tokens
+    assert short.request_id not in out.num_scheduled_tokens
+    assert second.status == RequestStatus.WAITING
+    assert not s.lane.stats.main_path
+    # The first job returns its IDs: the waiting prompt takes the lane.
+    s.lane.host_spare = spare
+    out = _step(s, LaneReport(finished={job.job_id}))
+    out = out if out.lane_jobs else _step(s)
+    assert [j.new_req.req_id for j in out.lane_jobs] == [second.request_id]
+
+
+def test_with_no_job_running_a_short_region_takes_the_main_path():
+    from tests.v1.core.test_long_context_admission import make_requests
+
+    s, pool = _lane_scheduler()
+    s.lane.host_spare = lambda request: 0
+    (request,) = make_requests(1, PROMPT, 4, tag="main")
+    s.add_request(request)
+    out = _step(s)
+    assert not out.lane_jobs
+    assert request.request_id in out.num_scheduled_tokens
+    assert s.lane.stats.main_path == {"hot region": 1}

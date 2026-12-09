@@ -193,7 +193,7 @@ def test_has_held_entries_true_while_pinned():
 # ── eviction ─────────────────────────────────────────────────────────────────
 
 
-def test_eviction_frees_ready_unpinned_fifo():
+def test_eviction_frees_ready_unpinned_lru():
     cache = _cache(num_blocks=4)
     cache.alloc("a", 2)
     cache.mark_ready("a")
@@ -204,6 +204,21 @@ def test_eviction_frees_ready_unpinned_fifo():
     assert entry_c is not None
     assert cache.get("a") is None  # evicted
     assert cache.get("b") is not None  # still there
+
+
+def test_eviction_takes_least_recently_used():
+    """Releasing the last pin makes an entry the most recent: "a" was ready
+    first, but a load of it outlives "b", so "b" goes first."""
+    cache = _cache(num_blocks=4)
+    for key in ("a", "b"):
+        cache.alloc(key, 2)
+        cache.mark_ready(key)
+    cache.pin("a")
+    cache.unpin("a")
+    assert cache.num_available_blocks() == 4
+    assert cache.alloc("c", 2) is not None
+    assert cache.get("a") is not None
+    assert cache.get("b") is None
 
 
 def test_eviction_skips_pinned():

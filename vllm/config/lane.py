@@ -75,6 +75,11 @@ class PrefillLaneConfig:
     leaves less memory for the KV cache. None takes the model profile's
     value, else 1."""
 
+    multimodal_gpu_outputs: bool = False
+    """Debug: keep the encoder outputs lane jobs hold, and those they encode
+    for the main path, on the GPU instead of in pinned host memory, from
+    which each step copies only its rows to the GPU."""
+
     min_prompt_tokens: int | None = Field(default=None, ge=MIN_LANE_CHUNK_TOKENS)
     """Smallest number of prompt tokens left to compute, after the prefix
     cache hit, for which a request takes the lane. None takes the model

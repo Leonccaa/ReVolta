@@ -70,7 +70,7 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
-from vllm.v1.lane import lane_encodes_for_main
+from vllm.v1.lane import lane_encodes_for_main, lane_host_encoder_outputs
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
     AsyncModelRunnerOutput,
@@ -633,6 +633,11 @@ class Worker(WorkerBase):
                     "The prefill lane encodes images and video for the main "
                     "path: the main path keeps no encoder memory."
                 )
+                if lane_host_encoder_outputs(self.vllm_config):
+                    # The outputs it hands over stay in pinned host memory;
+                    # the main path copies each step's rows to the GPU.
+                    runner = cast(Any, self.model_runner)
+                    runner.model_state.encoder_runner.allocate_host_staging()
             # What the lane keeps allocated (its buffers, workspaces and the
             # placeholder for after the KV cache): counted below as warm-up
             # residual, so taken from the KV cache.
@@ -1517,8 +1522,11 @@ class Worker(WorkerBase):
         before = torch.accelerator.get_memory_info(self.device)[0]
         peak = lane.activation_peak
         if cast(Any, self.model_runner).profile_encoder_in_lane:
-            # Keep the encoder peak out of the new KV budget for the main path.
+            # Keep the encoder peak out of the new KV budget for the main path,
+            # which encodes onto the GPU again.
             peak -= lane.encoder_peak_bytes
+            runner = cast(Any, self.model_runner)
+            runner.model_state.encoder_runner.host_staging = None
         lane.shutdown()
         lane._release_restricted_tiers()
         self._prefill_lane = None
@@ -1557,10 +1565,12 @@ class Worker(WorkerBase):
         encoder_cache = self.model_runner.encoder_cache
         assert isinstance(encoder_cache, EncoderCache)
         # Made on the lane's stream, which has synchronized; read and freed
-        # in the main runner's stream order from here on.
+        # in the main runner's stream order from here on. Those in pinned
+        # host memory are freed with an event on this stream.
         stream = torch.cuda.current_stream(self.device)
         for output in outputs.values():
-            output.record_stream(stream)
+            if isinstance(output, torch.Tensor):
+                output.record_stream(stream)
         encoder_cache.encoder_outputs.update(outputs)
 
     def _attach_lane_report(self, output, idle: bool):

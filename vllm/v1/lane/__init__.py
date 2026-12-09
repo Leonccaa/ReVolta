@@ -106,6 +106,20 @@ def lane_encodes_for_main(vllm_config) -> bool:
     return lane_takes_multimodal(vllm_config) and vllm_config.ec_transfer_config is None
 
 
+def lane_host_encoder_outputs(vllm_config) -> bool:
+    """Whether the encoder outputs lane jobs hold, and those they encode for
+    the main path, stay in pinned host memory (HostEncoderPool), each step
+    copying only its rows to the GPU. An ECCPUConnector consumer's already
+    stay in its host region."""
+    from vllm.v1.worker.gpu.mm.encoder_cache import uses_host_encoder_cache
+
+    return (
+        lane_takes_multimodal(vllm_config)
+        and not vllm_config.prefill_lane_config.multimodal_gpu_outputs
+        and not uses_host_encoder_cache(vllm_config)
+    )
+
+
 def prefill_lane_chunk_tokens(vllm_config) -> int:
     """Tokens in the largest prefill-lane chunk (the full tier's), or 0
     while the lane cannot run.

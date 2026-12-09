@@ -222,7 +222,12 @@ def test_kv_replan_credits_the_lane_but_keeps_the_main_encoder_reserve(
     worker = object.__new__(gpu_worker.Worker)
     worker.device = torch.device("cpu")
     worker.cache_config = SimpleNamespace(kv_cache_memory_bytes=fixed)
-    worker.model_runner = SimpleNamespace(profile_encoder_in_lane=encoder_in_lane)
+    # The main path's staging for the lane's host-resident outputs.
+    encoder_runner = SimpleNamespace(host_staging=torch.empty(0))
+    worker.model_runner = SimpleNamespace(
+        profile_encoder_in_lane=encoder_in_lane,
+        model_state=SimpleNamespace(encoder_runner=encoder_runner),
+    )
     worker.vllm_config = config = SimpleNamespace(
         prefill_lane_config=SimpleNamespace(enabled=True, enabled_by_default=True),
         cache_config=worker.cache_config,
@@ -249,5 +254,7 @@ def test_kv_replan_credits_the_lane_but_keeps_the_main_encoder_reserve(
     assert plans == [[available], [available + credit_mib * MiB]]
     assert worker._prefill_lane is None
     assert worker.vllm_config.prefill_lane_config.enabled is False
+    # The main path encodes onto the GPU again, without the staging.
+    assert (encoder_runner.host_staging is None) == encoder_in_lane
     # Without a lane: nothing to give back.
     assert worker.drop_prefill_lane() == 0

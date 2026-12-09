@@ -13,7 +13,11 @@ from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.multimodal.registry import MultiModalRegistry
 from vllm.multimodal.utils import group_and_batch_mm_kwargs
 from vllm.utils.mem_utils import format_gib
-from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache, HostEncoderOutput
+from vllm.v1.worker.gpu.mm.encoder_cache import (
+    EncoderCache,
+    HostEncoderOutput,
+    HostEncoderPool,
+)
 from vllm.v1.worker.utils import (
     reserve_encoder_cache_residency,
     sanity_check_mm_encoder_outputs,
@@ -48,11 +52,17 @@ class EncoderRunner:
         # gather reuses the buffer after the target forward has consumed it.
         self.host_staging: torch.Tensor | None = None
         if host_encoder_cache:
-            self.host_staging = torch.empty(
-                max_num_tokens * self._cache_width() * dtype.itemsize,
-                dtype=torch.uint8,
-                device=device,
-            )
+            self.allocate_host_staging()
+        # Set on the prefill lane's runner: the outputs it encodes go to these
+        # pinned host rows (HostEncoderPool).
+        self.host_pool: HostEncoderPool | None = None
+
+    def allocate_host_staging(self) -> None:
+        self.host_staging = torch.empty(
+            self.max_num_tokens * self._cache_width() * self.dtype.itemsize,
+            dtype=torch.uint8,
+            device=self.device,
+        )
 
     def _cache_width(self) -> int:
         # DeepStack models carry the multiscale features alongside the
@@ -402,7 +412,8 @@ class EncoderRunner:
         if host_copies:
             # One batched H2D copy on the compute stream, ahead of every reader
             # of the staged rows. The ECCPU connector keeps the host blocks
-            # pinned until an event recorded after this copy has fired.
+            # pinned, and HostEncoderPool keeps its rows from being written
+            # again, until an event recorded after this copy has fired.
             src, dst, sizes = (np.concatenate(parts) for parts in zip(*host_copies))
             swap_blocks_batch(
                 torch.from_numpy(src), torch.from_numpy(dst), torch.from_numpy(sizes)

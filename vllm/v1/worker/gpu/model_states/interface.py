@@ -100,7 +100,15 @@ class ModelState(ABC):
         )
         if mm_kwargs:
             encoder_outputs = self.encoder_runner.execute_mm_encoder(mm_kwargs)
-            self.encoder_cache.encoder_outputs.update(zip(mm_hashes, encoder_outputs))
+            pool = self.encoder_runner.host_pool
+            self.encoder_cache.encoder_outputs.update(
+                zip(
+                    mm_hashes,
+                    encoder_outputs
+                    if pool is None
+                    else map(pool.store, encoder_outputs),
+                )
+            )
 
     @abstractmethod
     def get_mm_embeddings(

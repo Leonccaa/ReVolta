@@ -2254,7 +2254,10 @@ def _mm_runner(encoded, budget=1000, mtp=False):
         speculator=SimpleNamespace(supports_mm_inputs=True) if mtp else None,
         encoder_cache=EncoderCache(),
         encoder_budget=budget,
-        model_state=SimpleNamespace(execute_mm_encoder=execute_mm_encoder),
+        model_state=SimpleNamespace(
+            execute_mm_encoder=execute_mm_encoder,
+            encoder_runner=SimpleNamespace(host_pool=None),
+        ),
         _job_encoder_ends={},
         _job_ec_pending={},
         _job_ec_loads={},
@@ -2487,6 +2490,94 @@ def test_lane_hands_over_the_outputs_the_main_path_computes():
     assert runner.take_handover({5}) == {}
 
 
+def test_lane_hands_host_outputs_to_the_main_path(monkeypatch):
+    """Outputs in the lane's pinned pool, one from its last chunk and one
+    encoded for the main path, reach the main runner's encoder cache as they
+    are; its gather stages their rows, and its frees give the rows back."""
+    import ctypes
+
+    import numpy as np
+
+    from vllm.v1.worker.gpu.mm import encoder_cache as ec_module
+    from vllm.v1.worker.gpu.mm import encoder_runner
+    from vllm.v1.worker.gpu.mm.encoder_cache import (
+        EncoderCache,
+        HostEncoderPool,
+        PooledEncoderOutput,
+    )
+
+    def host_copy(src, dst, sizes, **kwargs):
+        for s, d, n in zip(src.tolist(), dst.tolist(), sizes.tolist()):
+            ctypes.memmove(d, s, n)
+
+    monkeypatch.setattr(encoder_runner, "swap_blocks_batch", host_copy)
+    monkeypatch.setattr(
+        ec_module,
+        "_stream_event",
+        lambda: SimpleNamespace(query=lambda: True, synchronize=lambda: None),
+    )
+    pool = HostEncoderPool(16, 4, torch.float16, pin=False)
+    data = {h: torch.randn(n, 4).to(torch.float16) for h, n in (("a", 4), ("b", 3))}
+    runner = _mm_runner([])
+    cached = runner.encoder_cache.encoder_outputs
+
+    def execute_mm_encoder(inputs):
+        ((req_id, ids),) = inputs.items()
+        for i in ids:
+            mm_hash = runner.encoder_cache.mm_features[req_id][i].identifier
+            cached[mm_hash] = pool.store(data[mm_hash])
+
+    runner.model_state.execute_mm_encoder = execute_mm_encoder
+    req = _mm_req([("a", 0, 4), ("b", 10, 3)])
+    job = _mm_job(5, req, 8, handover=(0, 1))
+    runner.hold_encoder_outputs(job)
+    cached["a"] = pool.store(data["a"])  # From its last chunk.
+    runner.hand_over_encoder_outputs(job)
+    runner.free_encoder_outputs(5)
+    assert not cached
+    outputs = runner.take_handover({5})
+    assert all(
+        isinstance(out, PooledEncoderOutput) and out.holders == 1
+        for out in outputs.values()
+    )
+
+    main_cache = EncoderCache()
+    main_cache.encoder_outputs.update(outputs)
+    main_cache.add_request("L", req.mm_features)
+    main = encoder_runner.EncoderRunner(
+        model=SimpleNamespace(),
+        max_num_tokens=16,
+        hidden_size=4,
+        encoder_cache=main_cache,
+        dtype=torch.float16,
+        device=torch.device("cpu"),
+        host_encoder_cache=True,
+    )
+    got, is_mm = main.gather_mm_embeddings(
+        ["L"], 13, np.array([13]), np.array([0, 13]), np.array([13]), np.array([0])
+    )
+    assert torch.equal(torch.cat(got), torch.cat([data["a"], data["b"]]))
+    assert is_mm.tolist() == [True] * 4 + [False] * 6 + [True] * 3
+    with pytest.raises(RuntimeError):
+        pool.store(torch.zeros(10, 4, dtype=torch.float16))
+    main_cache.free_encoder_cache("a")
+    main_cache.free_encoder_cache("b")
+    assert pool.store(torch.zeros(16, 4, dtype=torch.float16)).shape == (16, 4)
+
+
+def test_lane_host_pool_checks_host_memory(monkeypatch):
+    from vllm.models.qwen4_exp.common import ple
+    from vllm.v1.lane import prefill
+
+    monkeypatch.setattr(
+        ple, "preflight_host_memory", lambda: (None, 1000, "cgroup v2 memory.max")
+    )
+    pool = prefill._host_encoder_pool(125, 4, torch.float16)
+    assert pool.buffer.shape == (125, 4)
+    with pytest.raises(RuntimeError, match=r"\(126 rows\)"):
+        prefill._host_encoder_pool(126, 4, torch.float16)
+
+
 def test_lane_job_that_only_encodes_hands_over_without_a_forward(monkeypatch):
     """A job ending where it starts runs no chunk: it adds the request to the
     lane's encoder cache, encodes the handover inputs a budget at a time on
@@ -2604,5 +2695,6 @@ def test_lane_peak_encoder_beside_held_outputs():
     assert lane_peak_with_encoder(900 * MiB, 605 * MiB, 137 * MiB) == 900 * MiB
     # An encoder whose activations exceed the forward's sets the peak.
     assert lane_peak_with_encoder(300 * MiB, 605 * MiB, 137 * MiB) == 468 * MiB
-    # Host resident outputs are no held rows: the whole run comes on top.
-    assert lane_peak_with_encoder(900 * MiB, 605 * MiB, None) == 1505 * MiB
+    # Host resident outputs leave the GPU before the forward too.
+    assert lane_peak_with_encoder(900 * MiB, 605 * MiB, None) == 900 * MiB
+    assert lane_peak_with_encoder(300 * MiB, 605 * MiB, None) == 605 * MiB

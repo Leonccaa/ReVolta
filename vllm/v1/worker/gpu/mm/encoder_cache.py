@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-from dataclasses import dataclass
+import threading
+import weakref
+from collections import deque
+from dataclasses import dataclass, field
 
 import numpy as np
 import torch
@@ -52,6 +55,109 @@ class HostEncoderOutput:
         return addrs, starts - lo, ends - starts
 
 
+@dataclass(eq=False)
+class PooledEncoderOutput(HostEncoderOutput):
+    """An encoder output in rows of a HostEncoderPool. Each encoder cache
+    that holds it (the lane's, and the main path's once handed over) counts
+    as one holder; the rows go back to the pool when the last one frees it."""
+
+    pool: "HostEncoderPool | None" = None
+    rows: np.ndarray = field(default_factory=lambda: np.empty(0, np.int64))
+    holders: int = 1
+
+
+def _stream_event() -> torch.Event:
+    """An event recorded on the current stream."""
+    event = torch.cuda.Event()
+    event.record(torch.cuda.current_stream())
+    return event
+
+
+class HostEncoderPool:
+    """Pinned host rows for the encoder outputs the prefill lane holds and
+    hands to the main path, allocated once at start-up.
+
+    ``store`` copies an output into free rows on the current stream, after
+    the encoder that produced it; the GPU output is freed on that stream,
+    so the caching allocator reuses it only after the copy. Reads of the
+    rows are batched H2D copies (``EncoderRunner.gather_mm_embeddings``) by
+    raw address, which the caching host allocator does not see. A holder
+    frees an output after every read of it is queued on its current stream,
+    so the rows are reused only once an event recorded there at that point
+    has fired. The lane thread and the main thread both free outputs.
+    """
+
+    def __init__(self, num_rows: int, width: int, dtype: torch.dtype, pin: bool):
+        self.buffer = torch.empty(num_rows, width, dtype=dtype)
+        if pin:
+            # Registered as is: the caching host allocator would round the
+            # region up to a power of two (as the simple CPU KV offload).
+            from vllm.v1.simple_kv_offload.cuda_mem_ops import pin_tensor
+
+            pin_tensor(self.buffer)
+            # Before the buffer itself is freed.
+            weakref.finalize(
+                self, torch.cuda.cudart().cudaHostUnregister, self.buffer.data_ptr()
+            )
+        self.row_bytes = width * dtype.itemsize
+        self._free = np.arange(num_rows, dtype=np.int64)
+        # Freed rows with the event after which they may be written again.
+        self._pending: deque[tuple[torch.Event, np.ndarray]] = deque()
+        self._lock = threading.Lock()
+
+    def store(self, output: torch.Tensor) -> PooledEncoderOutput:
+        num_rows = output.shape[0]
+        with self._lock:
+            rows = self._take(num_rows)
+        # Runs of consecutive pool rows: output rows [lo, hi) go to pool row
+        # rows[lo] onwards.
+        lo = np.flatnonzero(np.diff(rows, prepend=-2) != 1)
+        hi = np.concatenate((lo[1:], [num_rows]))[: len(lo)]
+        for a, b in zip(lo.tolist(), hi.tolist()):
+            start = int(rows[a])
+            self.buffer[start : start + b - a].copy_(output[a:b], non_blocking=True)
+        return PooledEncoderOutput(
+            shape=(num_rows, output.shape[1]),
+            dtype=output.dtype,
+            run_starts=lo * self.row_bytes,
+            run_ends=hi * self.row_bytes,
+            run_addrs=self.buffer.data_ptr() + rows[lo] * self.row_bytes,
+            pool=self,
+            rows=rows,
+        )
+
+    def retain(self, output: PooledEncoderOutput) -> None:
+        with self._lock:
+            output.holders += 1
+
+    def release(self, output: PooledEncoderOutput) -> None:
+        """One holder lets go, after queueing its reads on the current
+        stream."""
+        with self._lock:
+            output.holders -= 1
+            if output.holders == 0:
+                self._pending.append((_stream_event(), output.rows))
+
+    def _take(self, num_rows: int) -> np.ndarray:
+        """``num_rows`` free rows, ascending. Waits for freed rows still being
+        read when the others are too few; the start-up sizing bounds what
+        holders keep at once."""
+        while self._pending and (
+            len(self._free) < num_rows or self._pending[0][0].query()
+        ):
+            event, rows = self._pending.popleft()
+            event.synchronize()
+            self._free = np.concatenate((self._free, rows))
+        if len(self._free) < num_rows:
+            raise RuntimeError(
+                f"The encoder output host pool has {len(self._free)} free rows "
+                f"for an output of {num_rows}."
+            )
+        rows = np.sort(self._free[len(self._free) - num_rows :])
+        self._free = self._free[: len(self._free) - num_rows]
+        return rows
+
+
 class EncoderCache:
     def __init__(self):
         # req_id -> MM features
@@ -81,7 +187,15 @@ class EncoderCache:
         This should be called when model weights are updated to ensure
         stale embeddings computed with old weights are not reused.
         """
+        for output in self.encoder_outputs.values():
+            _release(output)
         self.encoder_outputs.clear()
 
     def free_encoder_cache(self, mm_hash: str) -> None:
-        self.encoder_outputs.pop(mm_hash, None)
+        _release(self.encoder_outputs.pop(mm_hash, None))
+
+
+def _release(output: object) -> None:
+    if isinstance(output, PooledEncoderOutput):
+        assert output.pool is not None
+        output.pool.release(output)

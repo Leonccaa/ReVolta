@@ -50,6 +50,7 @@ def test_execute_mm_encoder_caches_outputs_without_gathering(monkeypatch, tmp_pa
     embedding = torch.ones(2, 4)
     state.encoder_runner.prepare_mm_inputs.return_value = (["hash0"], inputs)
     state.encoder_runner.execute_mm_encoder.return_value = [embedding]
+    state.encoder_runner.host_pool = None
     state.execute_mm_encoder.side_effect = lambda scheduled: (
         ModelState.execute_mm_encoder(state, scheduled)
     )

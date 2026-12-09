@@ -500,7 +500,9 @@ def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(
         compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL),
         ec_transfer_config=None,
         model_config=SimpleNamespace(hf_config=SimpleNamespace()),
-        prefill_lane_config=SimpleNamespace(multimodal=True),
+        prefill_lane_config=SimpleNamespace(
+            multimodal=True, multimodal_gpu_outputs=False
+        ),
         scheduler_config=SimpleNamespace(disable_chunked_mm_input=False),
     )
     lane = SimpleNamespace(activation_peak=1200 * MiB) if lane_running else None
@@ -519,6 +521,13 @@ def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(
         model_memory_usage=0,
         profile_cudagraph_memory=lambda: 0,
         decoder_activation_peak=300 * MiB,
+        # The lane's handed-over outputs stay in pinned host memory: the main
+        # path gets a staging buffer.
+        model_state=SimpleNamespace(
+            encoder_runner=SimpleNamespace(
+                allocate_host_staging=lambda: calls.append("staging")
+            )
+        ),
     )
 
     @contextmanager
@@ -541,7 +550,7 @@ def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(
         lambda _: {"allocated_bytes.all.peak": (400 if lane_running else 1100) * MiB},
     )
     assert worker.determine_available_memory() == (6200 if lane_running else 6500) * MiB
-    assert calls == [False, lane_running]
+    assert calls == ([False, "staging", True] if lane_running else [False, False])
     assert worker.cudagraph_memory_estimate == 300 * MiB
     assert worker.peak_activation_memory == (300 if lane_running else 1200) * MiB
 

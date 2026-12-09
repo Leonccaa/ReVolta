@@ -53,6 +53,7 @@ from vllm.v1.core.sched.output import (
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.lane import (
     lane_encodes_for_main,
+    lane_host_encoder_outputs,
     lane_takes_multimodal,
     lane_unsupported_reason,
     prefill_lane_chunk_limits,
@@ -71,6 +72,11 @@ from vllm.v1.lane.scope import RunnerScope, lane_reserve, lane_support, scoped_s
 from vllm.v1.worker.gpu.attn_utils import init_attn_backend
 from vllm.v1.worker.gpu.block_table import BlockTables
 from vllm.v1.worker.gpu.cudagraph_utils import ModelCudaGraphManager
+from vllm.v1.worker.gpu.mm.encoder_cache import (
+    HostEncoderOutput,
+    HostEncoderPool,
+    PooledEncoderOutput,
+)
 from vllm.v1.worker.gpu.model_runner import HC_SP_MIN_TOKENS, GPUModelRunner
 from vllm.v1.worker.gpu.model_states import init_model_state
 from vllm.v1.worker.gpu.spec_decode.dflash.speculator import DFlashSpeculator
@@ -396,7 +402,7 @@ class PrefillLaneRunner(GPUModelRunner):
         self._job_ec_loads: dict[int, dict[str, int]] = {}
         # The outputs finished jobs encoded for the main path, by job, until
         # the main thread takes them (take_handover).
-        self._handover: dict[int, dict[str, torch.Tensor]] = {}
+        self._handover: dict[int, dict[str, torch.Tensor | HostEncoderOutput]] = {}
         # GPUModelRunner.__init__ installs a fresh process-wide offloader; the
         # main runner's stays in place.
         offloader = get_offloader()
@@ -516,6 +522,11 @@ class PrefillLaneRunner(GPUModelRunner):
         self.model_state = init_model_state(
             self.vllm_config, self.model, self.encoder_cache, self.device
         )
+        if self.encoder_cache is not None and lane_host_encoder_outputs(
+            self.vllm_config
+        ):
+            # Its outputs go to the HostEncoderPool PrefillLane sets up.
+            self.model_state.encoder_runner.allocate_host_staging()
         connector = self.main._ple_offload_connector
         if connector is not None:
             # PLE offload: the lane has its own channel (results, ready
@@ -875,6 +886,17 @@ class PrefillLaneRunner(GPUModelRunner):
                 self._job_ec_loads[job_id][mm_hash] = load[0]
             meta = ECCPUConnectorMetadata(loads=loads)
         self._ec_load(meta)
+        pool = self.model_state.encoder_runner.host_pool
+        if pool is not None:
+            # Loaded onto the GPU (shared-directory files, an ec_both
+            # ECCPUConnector), on this stream: held in the pool as encoded
+            # ones are.
+            assert self.encoder_cache is not None
+            cached = self.encoder_cache.encoder_outputs
+            for mm_hash in loads:
+                output = cached[mm_hash]
+                if isinstance(output, torch.Tensor):
+                    cached[mm_hash] = pool.store(output)
 
     def free_encoder_outputs(self, job_id: int, before: int | None = None) -> None:
         """Let go of the job's encoder outputs whose placeholders all end by
@@ -936,14 +958,21 @@ class PrefillLaneRunner(GPUModelRunner):
             features[i].identifier: cached[features[i].identifier] for i in job.handover
         }
         self._handover[job.job_id] = outputs
+        for output in outputs.values():
+            if isinstance(output, PooledEncoderOutput):
+                # The main path's encoder cache holds it too.
+                assert output.pool is not None
+                output.pool.retain(output)
         # Those past the job's end are the main path's alone.
         for mm_hash in outputs:
             if not any(mm_hash in e for e in self._job_encoder_ends.values()):
                 encoder_cache.free_encoder_cache(mm_hash)
 
-    def take_handover(self, job_ids: set[int]) -> dict[str, torch.Tensor]:
+    def take_handover(
+        self, job_ids: set[int]
+    ) -> dict[str, torch.Tensor | HostEncoderOutput]:
         """The outputs these finished jobs encoded for the main path."""
-        outputs: dict[str, torch.Tensor] = {}
+        outputs: dict[str, torch.Tensor | HostEncoderOutput] = {}
         for job_id in job_ids:
             outputs.update(self._handover.pop(job_id, {}))
         return outputs
@@ -988,6 +1017,30 @@ class PrefillLaneRunner(GPUModelRunner):
         return torch.accelerator.max_memory_allocated(self.device) - before, outputs
 
 
+def _host_encoder_pool(rows: int, width: int, dtype: torch.dtype) -> HostEncoderPool:
+    """The pinned host rows for the lane's encoder outputs, after the host
+    memory check PLE placement uses."""
+    from vllm.models.qwen4_exp.common.ple import preflight_host_memory
+    from vllm.utils.platform_utils import is_pin_memory_available
+
+    num_bytes = rows * width * dtype.itemsize
+    _, available, source = preflight_host_memory()
+    if available is not None and num_bytes > available:
+        raise RuntimeError(
+            f"The prefill lane's multimodal encoder outputs need "
+            f"{format_gib(num_bytes)} GiB of pinned host memory on this rank "
+            f"({rows} rows); {format_gib(available)} GiB available ({source}). "
+            "Lower prefill_lane_config.multimodal_max_jobs or the per-prompt "
+            "image and video limits, or free host memory."
+        )
+    logger.info(
+        "Prefill lane: %s GiB of pinned host memory for %d encoder output rows.",
+        format_gib(num_bytes),
+        rows,
+    )
+    return HostEncoderPool(rows, width, dtype, is_pin_memory_available())
+
+
 def lane_peak_with_encoder(
     forward_peak: int, encoder_peak: int, encoder_outputs: int | None
 ) -> int:
@@ -997,9 +1050,11 @@ def lane_peak_with_encoder(
     outputs, when they are counted as held rows; None when they are not (host
     resident). A chunk encodes before its forward on the same stream, and the
     encoder's activations are freed before the forward runs, so only the
-    larger of the two activations comes on top of the held outputs."""
+    larger of the two activations comes on top of the held outputs. Host
+    resident outputs are copied out on that stream and freed before the
+    forward too (its staging buffer is allocated at start-up)."""
     if encoder_outputs is None:
-        return forward_peak + encoder_peak
+        return max(forward_peak, encoder_peak)
     return max(forward_peak, encoder_peak - encoder_outputs)
 
 
@@ -1078,33 +1133,37 @@ class PrefillLane:
             self.runner.warmup, self.full_chunk_limit, True
         )
         if lane_takes_multimodal(main.vllm_config) and main.supports_mm_inputs:
+            # Each of the multimodal_max_jobs jobs with inputs to encode holds
+            # outputs (held_encoder_rows). When the lane encodes for the main
+            # path, which then encodes nothing, the main runner's encoder
+            # cache and the outputs each job hands over to it (at most a
+            # prompt's, until the main path computes them) are counted too.
+            # The held outputs include those of the batch being encoded.
+            jobs = main.vllm_config.prefill_lane_config.multimodal_max_jobs
+            assert jobs is not None
+            runner = self.runner
+            rows = runner.held_encoder_rows(self.full_chunk_limit, jobs)
+            if lane_encodes_for_main(main.vllm_config):
+                rows += (
+                    jobs * runner.prompt_encoder_rows + runner.main_encoder_cache_rows
+                )
+            encoder_runner = runner.model_state.encoder_runner
+            if lane_host_encoder_outputs(main.vllm_config):
+                # They stay in pinned host memory.
+                encoder_runner.host_pool = _host_encoder_pool(
+                    rows, encoder_runner._cache_width(), encoder_runner.dtype
+                )
             mm_config = main.model_config.multimodal_config
             if mm_config is not None and not mm_config.skip_mm_profiling:
-                # Each of the multimodal_max_jobs jobs with inputs to encode
-                # holds outputs on the GPU (held_encoder_rows; unless they
-                # stay host resident). When the lane encodes for the main
-                # path, which then keeps no encoder memory, the main runner's
-                # encoder cache and the outputs each job hands over to it (at
-                # most a prompt's, until the main path computes them) are
-                # counted here too. The held outputs include those of the
-                # batch being encoded (lane_peak_with_encoder).
+                # Without the pool (or an ECCPU consumer's host region) the
+                # held outputs are on the GPU (lane_peak_with_encoder).
                 peak, outputs = self.runtime.call(self.runner.encoder_peak)
                 self.encoder_peak_bytes = peak
-                encoder_runner = self.runner.model_state.encoder_runner
                 held = encoder_runner.host_staging is None
                 self.activation_peak = lane_peak_with_encoder(
                     self.activation_peak, peak, outputs if held else None
                 )
                 if held:
-                    jobs = main.vllm_config.prefill_lane_config.multimodal_max_jobs
-                    assert jobs is not None
-                    runner = self.runner
-                    rows = runner.held_encoder_rows(self.full_chunk_limit, jobs)
-                    if lane_encodes_for_main(main.vllm_config):
-                        rows += (
-                            jobs * runner.prompt_encoder_rows
-                            + runner.main_encoder_cache_rows
-                        )
                     dtype = main.model_config.dtype
                     assert isinstance(dtype, torch.dtype)
                     embeds = main.model_config.get_inputs_embeds_size()
@@ -1696,7 +1755,9 @@ class PrefillLane:
         )
         return int(t.item())
 
-    def take_handover(self, report: LaneReport) -> dict[str, torch.Tensor]:
+    def take_handover(
+        self, report: LaneReport
+    ) -> dict[str, torch.Tensor | HostEncoderOutput]:
         """The encoder outputs the reported jobs encoded for the main path,
         for the main runner's encoder cache. The main thread takes them with
         the report, before the scheduler learns the jobs have finished."""

@@ -463,6 +463,24 @@ def test_short_prompt_with_an_image_takes_the_main_path(num_tokens):
     assert lane.admit(_image(num_tokens=num_tokens, offset=0), 0) is None
 
 
+def test_image_whose_lane_end_falls_back_to_its_start_takes_the_main_path():
+    """With Mamba align caching, MTP moves the lane end back one state block:
+    600 tokens end at 512 without it and at 0 with it. The request then takes
+    the main path, which schedules it."""
+    scheduler = _scheduler(lane_kwargs={"multimodal": True})
+    lane = scheduler.lane
+    lane.mamba_align, lane.mamba_state_block_size = True, 512
+    assert lane.admit(_image(num_tokens=600), 0) == 512
+    lane.use_eagle = True
+    request = _image(num_tokens=600)
+    scheduler.add_request(request)
+    out = _step(scheduler)
+
+    assert not out.lane_jobs
+    assert request.status == RequestStatus.RUNNING
+    assert request.request_id in out.num_scheduled_tokens
+
+
 def test_image_waits_for_a_lane_slot_instead_of_the_main_path():
     """With the lane full, a prompt with an image to encode stays waiting
     (its queue time counts on), ahead of later prompts, and takes the slot

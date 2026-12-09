@@ -47,15 +47,11 @@ class MediaBudget:
     def charge_encoded(self, amount: int) -> None:
         self.charge("encoded", amount)
 
-    def check_image_pixels(self, image: Image.Image) -> None:
+    def charge_image(self, image: Image.Image) -> None:
         pixels = image.width * image.height
         limit = envs.VLLM_MAX_IMAGE_PIXELS
         if limit and pixels > limit:
             raise ValueError(f"Image exceeds VLLM_MAX_IMAGE_PIXELS={limit}: {pixels}")
-
-    def charge_image(self, image: Image.Image) -> None:
-        self.check_image_pixels(image)
-        pixels = image.width * image.height
         # Four bytes per pixel covers RGB storage and alpha-bearing source modes.
         # This is retained-raster accounting, not a process RSS ceiling.
         self.charge("decoded", pixels * 4)

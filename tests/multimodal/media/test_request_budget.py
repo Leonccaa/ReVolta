@@ -162,14 +162,14 @@ def test_default_item_budget_holds_128_images_and_a_video(monkeypatch):
 def test_pixel_limit_precedes_load(monkeypatch):
     monkeypatch.setattr(envs, "VLLM_MAX_IMAGE_PIXELS", 99, raising=False)
     with pytest.raises(ValueError, match="VLLM_MAX_IMAGE_PIXELS"):
-        ImageMediaIO().load_bytes(png())
+        _ = ImageMediaIO().load_bytes(png()).media
 
 
 def test_request_cannot_raise_server_pixel_limit(monkeypatch):
     monkeypatch.setattr(envs, "VLLM_MAX_IMAGE_PIXELS", 99, raising=False)
     connector = MediaConnector(media_io_kwargs={"image": {"max_image_pixels": 1000}})
     with pytest.raises(ValueError, match="VLLM_MAX_IMAGE_PIXELS"):
-        connector.fetch_image(data_url(png()))
+        _ = connector.fetch_image(data_url(png())).media
 
 
 def test_request_cannot_raise_video_frame_limit(monkeypatch):

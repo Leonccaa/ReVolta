@@ -89,7 +89,9 @@ class ImageMediaIO(MediaIO[Image.Image]):
         # items that miss its cache.
         with _image_load_errors():
             image = Image.open(BytesIO(data))
-        self.budget.check_image_pixels(image)
+        # Some formats (e.g. ICO) already load the pixels while opening.
+        if image._im is not None:
+            return MediaWithBytes(self._decode(image), data)
         return LazyMediaWithBytes(partial(self._decode, image), data)
 
     def _decode(self, image: Image.Image) -> Image.Image:

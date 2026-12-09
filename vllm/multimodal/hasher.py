@@ -6,7 +6,6 @@ import hashlib
 import pickle
 import uuid
 from collections.abc import Callable, Iterable
-from io import BytesIO
 
 import numpy as np
 import torch
@@ -15,7 +14,7 @@ from PIL import Image
 import vllm.envs as envs
 from vllm.logger import init_logger
 
-from .media import MediaWithBytes
+from .media.base import LazyMediaWithBytes, MediaWithBytes
 
 logger = init_logger(__name__)
 
@@ -75,10 +74,12 @@ class MultiModalHasher:
 
             return cls.iter_item_to_bytes("image", data)
 
-        if isinstance(obj, MediaWithBytes):
-            # Read the EXIF of the encoded bytes without decoding the pixels.
-            # The base `getexif` does not `load()` (PNG's override would).
-            exif = Image.Image.getexif(Image.open(BytesIO(obj.original_bytes)))
+        if isinstance(obj, LazyMediaWithBytes):
+            # Hash the original bytes without decoding the image.
+            return cls.iter_item_to_bytes("image", obj.original_bytes)
+
+        if isinstance(obj, MediaWithBytes) and isinstance(obj.media, Image.Image):
+            exif = obj.media.getexif()
             if Image.ExifTags.Base.ImageID in exif and isinstance(
                 exif[Image.ExifTags.Base.ImageID], uuid.UUID
             ):

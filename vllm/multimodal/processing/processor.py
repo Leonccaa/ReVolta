@@ -3,6 +3,7 @@
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Callable, Generator, ItemsView, Iterable, Mapping, Sequence
+from concurrent.futures import Future, wait
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import lru_cache, partial
@@ -997,8 +998,18 @@ def find_mm_placeholders(
 
 
 def _get_items(items: ModalityDataItems, idxs: Iterable[int]) -> list[object]:
-    """Get the items in parallel, since media items decode on first access."""
-    return list(global_thread_pool.map(items.get, idxs))
+    """Get the items in parallel, since media items decode on first access.
+
+    An object that appears more than once is decoded once. On an error, wait
+    for the decodes already started before raising it.
+    """
+    raw = [(idx, items.get_item_for_hash(idx)) for idx in idxs]
+    futures = dict[int, Future]()
+    for idx, item in raw:
+        if id(item) not in futures:
+            futures[id(item)] = global_thread_pool.submit(items.get, idx)
+    wait(futures.values())
+    return [futures[id(item)].result() for _, item in raw]
 
 
 MultiModalIsCached = dict[str, list[bool]]

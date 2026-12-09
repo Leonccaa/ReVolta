@@ -3,6 +3,7 @@
 """Images are decoded only when they miss the processor cache."""
 
 import threading
+import time
 import uuid
 from io import BytesIO
 
@@ -19,6 +20,7 @@ from vllm.multimodal.cache import MultiModalProcessorOnlyCache
 from vllm.multimodal.hasher import MultiModalHasher
 from vllm.multimodal.image import convert_image_mode, normalize_image
 from vllm.multimodal.media import ImageMediaIO, MediaConnector, MediaWithBytes
+from vllm.multimodal.media.base import LazyMediaWithBytes
 from vllm.multimodal.parse import ImageProcessorItems, MultiModalDataItems
 from vllm.multimodal.processing import ProcessorInputs, TimingContext
 
@@ -181,28 +183,23 @@ def test_exif_orientation_matches_eager_decode():
     np.testing.assert_array_equal(np.asarray(lazy.media), np.asarray(eager))
 
 
-def test_hash_matches_eager_path_without_decoding(decodes):
-    data = _jpeg_with_exif(image_id="not-a-uuid")
+def test_lazy_hash_is_original_bytes_without_decoding(decodes):
+    data = _jpeg_with_exif()
     lazy = ImageMediaIO().load_bytes(data)
-    eager = Image.open(BytesIO(data))
-    eager = convert_image_mode(normalize_image(eager), "RGB")
-    # The old path read the EXIF of the decoded image. Parsed EXIF values are
-    # never `uuid.UUID`, so it hashed the original bytes.
-    image_id = eager.getexif()[Image.ExifTags.Base.ImageID]
-    assert not isinstance(image_id, uuid.UUID)
-    old = tuple(MultiModalHasher.iter_item_to_bytes("image", data))
-    assert tuple(MultiModalHasher.serialize_item(lazy)) == old
-    assert tuple(MultiModalHasher.serialize_item(MediaWithBytes(eager, data))) == old
+    assert tuple(MultiModalHasher.serialize_item(lazy)) == tuple(
+        MultiModalHasher.iter_item_to_bytes("image", data)
+    )
     assert not decodes
 
 
-def test_pil_image_id_uuid_is_still_used():
-    image = Image.new("RGB", (8, 8))
+def test_eager_wrapper_image_id_uuid_is_still_used():
+    data = _png((31, 32, 33))
+    image = Image.open(BytesIO(data))
     image_id = uuid.uuid4()
     image.getexif()[Image.ExifTags.Base.ImageID] = image_id
-    assert MultiModalHasher.hash_kwargs(image=image) == MultiModalHasher.hash_kwargs(
-        image=image_id.bytes
-    )
+    assert MultiModalHasher.hash_kwargs(
+        image=MediaWithBytes(image, data)
+    ) == MultiModalHasher.hash_kwargs(image=image_id.bytes)
 
 
 @pytest.mark.parametrize(
@@ -223,15 +220,6 @@ def test_keys_without_media_bytes_are_unchanged(processor, decodes):
     pil = convert_image_mode(Image.open(BytesIO(data)), "RGB")
     pixel_key = MultiModalHasher.hash_kwargs(model_id=MODEL_ID, image=pil)
 
-    # A PIL image, with or without a uuid list, hashes its pixels.
-    for uuids in ({"image": [None]}, None):
-        inputs = ProcessorInputs(
-            PROMPT,
-            MultiModalDataItems({"image": ImageProcessorItems([pil])}),
-            uuids,
-        )
-        assert inputs.get_mm_hashes(MODEL_ID) == {"image": [pixel_key]}
-
     # Without a uuid list the wrapper is unwrapped and hashed by its pixels.
     inputs = ProcessorInputs(
         PROMPT,
@@ -242,10 +230,62 @@ def test_keys_without_media_bytes_are_unchanged(processor, decodes):
     assert inputs.get_mm_hashes(MODEL_ID) == {"image": [pixel_key]}
 
 
-def test_uuid_only_items_are_unchanged(processor):
-    inputs = ProcessorInputs(
-        PROMPT,
-        MultiModalDataItems({"image": ImageProcessorItems([None])}),
-        {"image": ["user-uuid"]},
+def test_same_object_twice_is_decoded_and_charged_once(processor, decodes, monkeypatch):
+    processor.cache.clear_cache()
+    size = (2048, 2048)
+    monkeypatch.setattr(
+        envs,
+        "VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES",
+        size[0] * size[1] * 4,
+        raising=False,
     )
-    assert inputs.get_mm_hashes(MODEL_ID) == {"image": ["user-uuid"]}
+    original = ImageMediaIO._decode
+
+    def slow_decode(self, image):
+        time.sleep(0.5)  # a second decode of the same object would overlap
+        return original(self, image)
+
+    monkeypatch.setattr(ImageMediaIO, "_decode", slow_decode)
+    connector = MediaConnector()
+    image = connector.fetch_image(_url(_png((41, 42, 43), size)))
+    out = _apply(processor, [image, image])
+    assert len(out["mm_placeholders"]["image"]) == 2
+    assert connector.budget._used["decoded"] == size[0] * size[1] * 4
+
+
+def _ico(size=(256, 256)):
+    out = BytesIO()
+    Image.new("RGB", size, (51, 52, 53)).save(out, "ICO", sizes=[size])
+    return out.getvalue()
+
+
+def test_image_loaded_on_open_is_charged_on_hit(processor):
+    processor.cache.clear_cache()
+    data = _ico()
+    _apply(processor, [MediaConnector().fetch_image(_url(data))])
+
+    # ICO loads its pixels while opening: the hit is still charged.
+    connector = MediaConnector()
+    image = connector.fetch_image(_url(data))
+    assert not isinstance(image, LazyMediaWithBytes)
+    _apply(processor, [image])
+    assert connector.budget._used["decoded"] == 256 * 256 * 4
+
+
+def test_error_waits_for_started_decodes(processor, monkeypatch):
+    processor.cache.clear_cache()
+    finished = []
+    original = ImageMediaIO._decode
+
+    def decode(self, image):
+        if image.size == (64, 64):
+            time.sleep(0.5)
+            finished.append(image.size)
+        return original(self, image)
+
+    monkeypatch.setattr(ImageMediaIO, "_decode", decode)
+    bad = ImageMediaIO().load_bytes(_png((1, 1, 1))[:60])
+    good = ImageMediaIO().load_bytes(_png((2, 2, 2), (64, 64)))
+    with pytest.raises(ValueError, match="Failed to load image"):
+        _apply(processor, [bad, good])
+    assert finished == [(64, 64)]

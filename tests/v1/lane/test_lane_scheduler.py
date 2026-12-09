@@ -918,6 +918,27 @@ def test_request_waits_rather_than_hold_what_a_job_in_flight_counts_on():
     assert manager.num_free_slots == 0 and "H" not in manager.cached
 
 
+def test_input_in_the_prefix_hit_does_not_make_a_request_wait():
+    """X's job counted freeable H as room for its handover. A request with H
+    inside its prefix cache hit and W after it needs only W, which the cache
+    has: it goes ahead holding W, and H stays room for X."""
+    scheduler = _encoding_for_main()
+    lane = scheduler.lane
+    manager = lane.encoder_cache_manager = EncoderCacheManager(cache_size=40)
+    _held(manager, ["H", "W"], freeable={"H"})
+    first, hit = _images("first", ["X"]), _images("hit", ["H", "W"])
+    assert lane.encode_first(first, 0)
+    (job,) = lane.take_jobs()
+
+    # H ends at 120, W starts at 130.
+    assert not lane.encode_first(hit, 125) and not lane.deferred
+    assert manager.cached["H"] == set() and "hit" in manager.cached["W"]
+
+    lane.update(LaneReport(finished={job.job_id}))
+    lane.promote(first, scheduler.kv_cache_manager)
+    assert "H" not in manager.cached and "first" in manager.cached["X"]
+
+
 def test_waiting_request_lets_go_of_what_it_holds():
     """A preempted request holds B from a job that only encoded it; its
     prefix hit now misses A too, and A and B together exceed the cache. It

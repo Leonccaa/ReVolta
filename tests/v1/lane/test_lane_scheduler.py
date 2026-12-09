@@ -1057,18 +1057,20 @@ def test_main_path_needs_encoder_reserve_to_schedule_an_encode(lane_state):
 
 
 @pytest.mark.parametrize(
-    "deepstack, unchunked, ec, takes",
+    "deepstack, unchunked, ec, ec_role, takes",
     [
-        ([], False, None, True),
-        ([5, 11], False, None, False),
-        ([], True, None, False),
-        ([], False, "ECCPUConnector", True),
-        ([], False, "ECExampleConnector", True),
-        ([], False, "ECOtherConnector", False),
+        ([], False, None, None, True),
+        ([5, 11], False, None, None, False),
+        ([], True, None, None, False),
+        ([], False, "ECCPUConnector", "ec_both", True),
+        ([], False, "ECCPUConnector", "ec_consumer", True),
+        ([], False, "ECExampleConnector", "ec_both", True),
+        ([], False, "ECExampleConnector", "ec_producer", True),
+        ([], False, "ECOtherConnector", "ec_both", False),
     ],
 )
 def test_lane_takes_multimodal_only_where_it_can_run_the_encoder(
-    deepstack, unchunked, ec, takes
+    deepstack, unchunked, ec, ec_role, takes
 ):
     from vllm.v1.lane import lane_encodes_for_main, lane_takes_multimodal
 
@@ -1080,9 +1082,11 @@ def test_lane_takes_multimodal_only_where_it_can_run_the_encoder(
             )
         ),
         scheduler_config=SimpleNamespace(disable_chunked_mm_input=unchunked),
-        ec_transfer_config=ec and SimpleNamespace(ec_connector=ec),
+        ec_transfer_config=ec and SimpleNamespace(ec_connector=ec, ec_role=ec_role),
     )
     assert lane_takes_multimodal(config) is takes
-    assert lane_encodes_for_main(config) is (takes and ec is None)
+    assert lane_encodes_for_main(config) is (
+        takes and (ec is None or ec_role == "ec_both")
+    )
     config.prefill_lane_config.multimodal = False
     assert not lane_encodes_for_main(config)

@@ -389,11 +389,14 @@ class PrefillLaneRunner(GPUModelRunner):
         self.graph_sizes = frozenset(graph_sizes)
         # Each job's held encoder outputs with the end of their last
         # placeholder (jobs that share an output keep it until all have
-        # passed it), its EC loads not started yet (offset and load), and
-        # those started and not yet released (mm_hash: transfer id).
+        # passed it), its EC loads not started yet (offset and load), those
+        # started and not yet released (mm_hash: transfer id), and the
+        # outputs it saves to the EC connector once encoded (with its
+        # metadata), not saved yet.
         self._job_encoder_ends: dict[int, dict[str, int]] = {}
         self._job_ec_pending: dict[int, dict[str, tuple[int, Any]]] = {}
         self._job_ec_loads: dict[int, dict[str, int]] = {}
+        self._job_ec_saves: dict[int, tuple[Any, set[str]]] = {}
         # The outputs finished jobs encoded for the main path, by job, until
         # the main thread takes them (take_handover).
         self._handover: dict[int, dict[str, torch.Tensor]] = {}
@@ -807,16 +810,17 @@ class PrefillLaneRunner(GPUModelRunner):
         last placeholder in its range. Those the EC connector has for it
         (pinned in its CPU cache, or files in its shared directory) are
         loaded chunk by chunk (load_encoder_outputs), each with the chunk
-        that first reaches it."""
+        that first reaches it; those it hands over, at its end. On a
+        producer, the outputs the job encodes are saved
+        (save_encoder_outputs)."""
         new_req = job.new_req
         ends: dict[str, int] = {}
         offsets: dict[str, int] = {}
         for feature in new_req.mm_features or ():
             pos = feature.mm_position
-            if pos.offset > job.end:
-                break
             if pos.offset + pos.length > new_req.num_computed_tokens:
-                ends[feature.identifier] = pos.offset + pos.length
+                if pos.offset <= job.end:
+                    ends[feature.identifier] = pos.offset + pos.length
                 offsets.setdefault(feature.identifier, pos.offset)
         self._job_encoder_ends[job.job_id] = ends
         self._job_ec_loads[job.job_id] = {}
@@ -829,6 +833,11 @@ class PrefillLaneRunner(GPUModelRunner):
                 ECExampleConnectorMetadata,
             )
 
+            assert isinstance(
+                meta, (ECCPUConnectorMetadata, ECExampleConnectorMetadata)
+            )
+            if meta.saves:
+                self._job_ec_saves[job.job_id] = (meta, set(meta.saves))
             if isinstance(meta, ECExampleConnectorMetadata):
                 # Files in a shared directory: none to release. Each is read
                 # with the chunk that reaches it by _encoder_inputs' rule (its
@@ -840,7 +849,6 @@ class PrefillLaneRunner(GPUModelRunner):
                     for m in meta.mm_datas
                 }
             else:
-                assert isinstance(meta, ECCPUConnectorMetadata)
                 self._job_ec_pending[job.job_id] = {
                     mm_hash: (offsets[mm_hash], load)
                     for mm_hash, load in meta.loads.items()
@@ -895,6 +903,7 @@ class PrefillLaneRunner(GPUModelRunner):
         if before is None:
             self._job_encoder_ends.pop(job_id, None)
             self._job_ec_loads.pop(job_id, None)
+            self._job_ec_saves.pop(job_id, None)
             # Left only by a job that failed, which stops the engine.
             self._job_ec_pending.pop(job_id, None)
         if releases:
@@ -911,6 +920,8 @@ class PrefillLaneRunner(GPUModelRunner):
         last stream, before the job lets go of its outputs."""
         if not job.handover:
             return
+        # Those the EC connector has are loaded instead.
+        self.load_encoder_outputs(job.job_id, sys.maxsize)
         new_req = job.new_req
         req_id = new_req.req_id
         encoder_cache = self.encoder_cache
@@ -932,6 +943,7 @@ class PrefillLaneRunner(GPUModelRunner):
             used += num_embeds
         if batch:
             self.model_state.execute_mm_encoder({req_id: batch})
+        self.save_encoder_outputs(job.job_id)
         outputs = {
             features[i].identifier: cached[features[i].identifier] for i in job.handover
         }
@@ -941,6 +953,23 @@ class PrefillLaneRunner(GPUModelRunner):
             if not any(mm_hash in e for e in self._job_encoder_ends.values()):
                 encoder_cache.free_encoder_cache(mm_hash)
 
+    def save_encoder_outputs(self, job_id: int) -> None:
+        """Save, through the EC connector, the job's outputs to save
+        (build_lane_meta) that the lane's cache now has, each once: on a
+        producer, what the lane encodes is published as the main path's
+        encoder outputs are. Runs before the job lets go of them."""
+        saves = self._job_ec_saves.get(job_id)
+        if saves is None:
+            return
+        meta, pending = saves
+        assert self.encoder_cache is not None
+        cached = self.encoder_cache.encoder_outputs
+        ready = [mm_hash for mm_hash in pending if mm_hash in cached]
+        if not ready:
+            return
+        pending.difference_update(ready)
+        self._ec_save(ready, meta)
+
     def take_handover(self, job_ids: set[int]) -> dict[str, torch.Tensor]:
         """The outputs these finished jobs encoded for the main path."""
         outputs: dict[str, torch.Tensor] = {}
@@ -948,10 +977,7 @@ class PrefillLaneRunner(GPUModelRunner):
             outputs.update(self._handover.pop(job_id, {}))
         return outputs
 
-    def _ec_load(self, meta: Any) -> None:
-        """Run the EC connector's load step for the lane's metadata. The
-        completions reach the scheduler with the main runner's next worker
-        metadata, as its own do."""
+    def _ec(self) -> Any:
         from vllm.distributed.ec_transfer import get_ec_transfer
         from vllm.distributed.ec_transfer.ec_connector.cpu.connector import (
             ECCPUConnector,
@@ -960,10 +986,22 @@ class PrefillLaneRunner(GPUModelRunner):
             ECExampleConnector,
         )
 
-        assert self.encoder_cache is not None
         ec = get_ec_transfer()
         assert isinstance(ec, (ECCPUConnector, ECExampleConnector))
-        ec.load_for_lane(self.encoder_cache.encoder_outputs, meta)
+        return ec
+
+    def _ec_load(self, meta: Any) -> None:
+        """Run the EC connector's load step for the lane's metadata. The
+        completions reach the scheduler with the main runner's next worker
+        metadata, as its own do."""
+        assert self.encoder_cache is not None
+        self._ec().load_for_lane(self.encoder_cache.encoder_outputs, meta)
+
+    def _ec_save(self, mm_hashes: list[str], meta: Any) -> None:
+        """Run the EC connector's save for the lane's outputs (_ec_load's
+        counterpart)."""
+        assert self.encoder_cache is not None
+        self._ec().save_for_lane(self.encoder_cache.encoder_outputs, mm_hashes, meta)
 
     def encoder_peak(self) -> tuple[int, int]:
         """The memory one encoder run takes beyond what was allocated before
@@ -1624,6 +1662,7 @@ class PrefillLane:
                                     self._replica_dropped.get(job.job_id, 0)
                                     + debug.dropped
                                 )
+                runner.save_encoder_outputs(job.job_id)
                 runner.free_encoder_outputs(job.job_id, chunks[j - 1][1])
                 used[tier][0] += 1
                 used[tier][1] += time.perf_counter() - start

@@ -368,6 +368,60 @@ def test_save_caches_batches_multiple_hashes(make_worker):
         assert torch.all(worker._region.blocks[idx] == sentinel)
 
 
+def test_save_batch_leaves_the_step_batch_open(make_worker, monkeypatch):
+    """The prefill lane's saves go out in a batch of their own; the batch a
+    step has open keeps its descriptors, for the step to flush."""
+    worker = make_worker()
+    step = (object(), object(), 3, 48, ["step"])
+    (
+        worker._save_bufs,
+        worker._save_stream,
+        worker._save_count,
+        worker._save_bytes,
+        worker._save_mm_hashes,
+    ) = step
+    seen: list[tuple] = []
+    monkeypatch.setattr(
+        worker,
+        "save_caches",
+        lambda cache, h, meta: seen.append((h, worker._save_bufs, worker._save_count)),
+    )
+    monkeypatch.setattr(
+        worker, "flush_saves", lambda: seen.append(("flush", worker._save_mm_hashes))
+    )
+
+    worker.save_batch({}, ["a", "b"], _meta(saves={"a": [0], "b": [1]}))
+
+    assert seen == [("a", None, 0), ("b", None, 0), ("flush", [])]
+    assert (
+        worker._save_bufs,
+        worker._save_stream,
+        worker._save_count,
+        worker._save_bytes,
+        worker._save_mm_hashes,
+    ) == step
+    worker._save_bufs = worker._save_stream = None
+
+
+@_requires_swap_blocks_batch
+@_requires_accelerator
+def test_save_batch_copies_beside_an_open_step_batch(make_worker):
+    """A lane batch saved while a step's batch is open lands its own bytes;
+    the step's batch still flushes its own afterwards."""
+    worker = make_worker()
+    step_src = torch.arange(_HIDDEN_DIM, dtype=_DTYPE, device=DEVICE_TYPE)
+    lane_src = step_src + _HIDDEN_DIM
+    worker.save_caches({"s": step_src}, "s", _meta(saves={"s": [1]}))
+
+    worker.save_batch({"l": lane_src}, ["l"], _meta(saves={"l": [4]}))
+    _wait_for_completion(worker, "l", "saves")
+    worker.flush_saves()
+    _wait_for_completion(worker, "s", "saves")
+
+    assert torch.equal(worker._region.blocks[4], lane_src.cpu().view(torch.uint8))
+    assert torch.equal(worker._region.blocks[1], step_src.cpu().view(torch.uint8))
+
+
 class _HighAddress:
     """A device tensor reporting an address with the high bit set.
 

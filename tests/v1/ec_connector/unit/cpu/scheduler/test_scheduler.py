@@ -605,6 +605,16 @@ def test_lane_loads_pin_what_the_job_reaches_until_every_rank_reports(monkeypatc
     s.shutdown()
 
 
+def test_lane_pins_its_loads_before_it_allocates_saves(monkeypatch):
+    """An ec_both lane job loads the ready output it reaches even when the
+    blocks for an output it encodes would evict it: loads are pinned first."""
+    s = _make_scheduler(monkeypatch, num_blocks=1)
+    _seed_cached(s, "b", 1)
+    meta = s.build_lane_meta(_Request([_at("a", 0, 1), _at("b", 20, 1)]), 0, 100)
+    assert list(meta.loads) == ["b"] and not meta.saves
+    s.shutdown()
+
+
 def test_lane_loads_nothing_without_a_consumer_or_a_ready_output(monkeypatch):
     producer = _make_scheduler(monkeypatch, ec_role="ec_producer")
     _seed_cached(producer, "a", 1)

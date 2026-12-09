@@ -1966,8 +1966,8 @@ class Qwen4ExpForCausalLM(
 # Out-of-the-box image budget: 1024 x 1024 in area, against the checkpoint's
 # 16,777,216 pixels. An explicit max_pixels or size.longest_edge replaces it.
 DEFAULT_IMAGE_MAX_PIXELS = 1024 * 1024
-# Out-of-the-box video budget, all frames together: the profiles' 4 frames of
-# at most 1 MP each (about 2,048 tokens), against the checkpoint's 25,165,824
+# Out-of-the-box video budget, all frames together: the profiles' 8 frames of
+# about 0.5 MP each (about 2,048 tokens), against the checkpoint's 25,165,824
 # pixels (12,288 tokens). It sizes the startup encoder profile, so it does not
 # apply when the operator turns video resizing off.
 DEFAULT_VIDEO_MAX_PIXELS = 4 * 1024 * 1024

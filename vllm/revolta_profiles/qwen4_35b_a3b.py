@@ -119,9 +119,10 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
     # Images default to 1 MP each (see the ProcessingInfo). A chat that resends
     # its earlier images counts them again; the context bounds a request first.
     MM_LIMITS = {"image": 128, "video": 1}
-    # Four frames, each at most 1 MP by the video pixel default (see the
-    # ProcessingInfo): a video takes at most about 2,048 tokens.
-    MM_VIDEO_NUM_FRAMES = 4
+    # Eight frames, so a video keeps four temporal positions (the encoder
+    # pairs frames), each about 0.5 MP by the video pixel default (see the
+    # ProcessingInfo): a video still takes at most about 2,048 tokens.
+    MM_VIDEO_NUM_FRAMES = 8
 
     # A TP2 rank carries twice the TP4 width, and so do its decode graphs.
     # Graph reserve (MiB) of NVFP4 + MTP with a planar cache on TP2, by the

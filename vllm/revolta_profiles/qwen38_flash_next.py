@@ -54,9 +54,10 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
     # Images default to 1 MP each (see the ProcessingInfo). A chat that resends
     # its earlier images counts them again; the context bounds a request first.
     MM_LIMITS = {"image": 128, "video": 1}
-    # Four frames, each at most 1 MP by the video pixel default (see the
-    # ProcessingInfo): a video takes at most about 2,048 tokens.
-    MM_VIDEO_NUM_FRAMES = 4
+    # Eight frames, so a video keeps four temporal positions (the encoder
+    # pairs frames), each about 0.5 MP by the video pixel default (see the
+    # ProcessingInfo): a video still takes at most about 2,048 tokens.
+    MM_VIDEO_NUM_FRAMES = 8
     # Dynamic DFlash2 schedule with seven drafts.
     DFLASH2_K7_SCHEDULE = [(1, 3, 7), (4, 4, 3), (5, 8, 4)]
 

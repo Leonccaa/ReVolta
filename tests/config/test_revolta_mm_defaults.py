@@ -298,9 +298,11 @@ def test_video_default(info_factory):
     assert p.video_processor.size == {"longest_edge": 25165824, "shortest_edge": 4096}
     videos = info._merge_and_resolve_mm_processor_kwargs({})["videos_kwargs"]
     assert videos["size"] == {"longest_edge": 4194304, "shortest_edge": 4096}
-    # Four frames of at most 1 MP: the startup estimate and a real video.
+    # Eight frames of about 0.5 MP: the startup estimate and a real video,
+    # which keeps four temporal positions.
     assert info.get_max_video_tokens(524288, {"video": 1}) == 2048
-    t, h, w = _video_grid(info, 4, 1088, 1920)[0]
+    t, h, w = _video_grid(info, 8, 1088, 1920)[0]
+    assert t == 4
     assert t * h * w // 4 <= 2048
     # The checkpoint's budget, set explicitly or with video resizing off.
     info = info_factory({"videos_kwargs": {"max_pixels": 25165824}})
@@ -442,14 +444,14 @@ def test_default_mm_limits(
         mm_config.get_limit_per_prompt("image"),
         mm_config.get_limit_per_prompt("video"),
     ) == expected
-    frames = [] if images == 16 else ["Multimodal video num_frames=4 source=default"]
+    frames = [] if images == 16 else ["Multimodal video num_frames=8 source=default"]
     assert logs == [
         f"Multimodal limit image={expected[0]} source={sources[0]}",
         f"Multimodal limit video={expected[1]} source={sources[1]}",
         *frames,
     ]
     assert mm_config.media_io_kwargs == (
-        {} if images == 16 else {"video": {"num_frames": 4}}
+        {} if images == 16 else {"video": {"num_frames": 8}}
     )
 
 
@@ -457,7 +459,7 @@ def test_default_mm_limits(
     "media_io_kwargs,expected",
     [
         ({"video": {"num_frames": 16}}, {"video": {"num_frames": 16}}),
-        ({"video": {"fps": 2}}, {"video": {"fps": 2, "num_frames": 4}}),
+        ({"video": {"fps": 2}}, {"video": {"fps": 2, "num_frames": 8}}),
     ],
 )
 def test_profile_video_frames_keep_an_operator_value(

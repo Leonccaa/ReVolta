@@ -415,7 +415,7 @@ class PrefillLaneRunner(GPUModelRunner):
         # its largest inputs and the inputs it may repeat (every place counts
         # against the limit, so at most half of a modality's inputs recur);
         # and the main path's encoder cache size.
-        rows = budget.mm_max_toks_per_item.items() if budget else ()
+        rows = lane_item_rows(budget).items() if budget else ()
         self.prompt_encoder_rows = (
             min(
                 sum(budget.mm_limits[modality] * n for modality, n in rows),
@@ -965,19 +965,62 @@ class PrefillLaneRunner(GPUModelRunner):
         assert isinstance(ec, (ECCPUConnector, ECExampleConnector))
         ec.load_for_lane(self.encoder_cache.encoder_outputs, meta)
 
-    def encoder_peak(self) -> int:
+    def encoder_peak(self) -> tuple[int, int]:
         """The memory one encoder run takes beyond what was allocated before
-        it, measured as the main runner's profile measures it: the encoder
-        at the main path's per-step budget plus its cached outputs."""
+        it, measured as the main runner's profile measures it (the encoder at
+        the main path's per-step budget plus its cached outputs), and the part
+        of it that is the outputs."""
         torch.accelerator.reset_peak_memory_stats(self.device)
         before = torch.accelerator.memory_allocated(self.device)
         self.model_state.encoder_runner.profile_encoder_cache(
             self.vllm_config, MULTIMODAL_REGISTRY
         )
         assert self.encoder_cache is not None
-        self.encoder_cache.encoder_outputs.clear()
+        cached = self.encoder_cache.encoder_outputs
+        # Those on the GPU (host staged outputs are not held rows).
+        outputs = sum(
+            t.nbytes
+            for key, t in cached.items()
+            if isinstance(t, torch.Tensor) and key != "tmp_residency"
+        )
+        cached.clear()
         torch.cuda.current_stream().synchronize()
-        return torch.accelerator.max_memory_allocated(self.device) - before
+        return torch.accelerator.max_memory_allocated(self.device) - before, outputs
+
+
+def lane_item_rows(budget: MultiModalBudget) -> dict[str, int]:
+    """The most encoder output rows one input of each modality has.
+
+    The budget's estimate of a Qwen3-VL video takes two frames at the pixel
+    budget. A video with an odd frame count is resized for its real count
+    and then padded by a frame, so with resizing on it reaches 4/3 of that
+    (3 frames: two temporal patches of a third of the pixels each). An input
+    larger than the main path's encoder cache is rejected by the scheduler."""
+    rows = dict(budget.mm_max_toks_per_item)
+    from vllm.model_executor.models.qwen3_vl import Qwen3VLProcessingInfo
+
+    info = budget.processor.info
+    if "video" in rows and isinstance(info, Qwen3VLProcessingInfo):
+        videos = info._merge_and_resolve_mm_processor_kwargs({})["videos_kwargs"]
+        if videos.get("do_resize", info.get_video_processor().do_resize):
+            n = rows["video"]
+            rows["video"] = max(n, min(-(-4 * n // 3), budget.encoder_cache_size))
+    return rows
+
+
+def lane_peak_with_encoder(
+    forward_peak: int, encoder_peak: int, encoder_outputs: int | None
+) -> int:
+    """The lane's transient peak with its encoder, before the held outputs.
+
+    ``encoder_outputs`` is the part of ``encoder_peak`` that is the encoded
+    outputs, when they are counted as held rows; None when they are not (host
+    resident). A chunk encodes before its forward on the same stream, and the
+    encoder's activations are freed before the forward runs, so only the
+    larger of the two activations comes on top of the held outputs."""
+    if encoder_outputs is None:
+        return forward_peak + encoder_peak
+    return max(forward_peak, encoder_peak - encoder_outputs)
 
 
 class PrefillLane:
@@ -1057,18 +1100,22 @@ class PrefillLane:
         if lane_takes_multimodal(main.vllm_config) and main.supports_mm_inputs:
             mm_config = main.model_config.multimodal_config
             if mm_config is not None and not mm_config.skip_mm_profiling:
-                # The lane's encoder runs beside the main path's: its peak
-                # comes on top. Each of the multimodal_max_jobs jobs with
-                # inputs to encode holds outputs on the GPU (held_encoder_rows;
-                # unless they stay host resident). When the
-                # lane encodes for the main path, which then keeps no encoder
-                # memory, the main runner's encoder cache and the outputs each
-                # job hands over to it (at most a prompt's, until the main
-                # path computes them) are counted here too.
-                self.encoder_peak_bytes = self.runtime.call(self.runner.encoder_peak)
-                self.activation_peak += self.encoder_peak_bytes
+                # Each of the multimodal_max_jobs jobs with inputs to encode
+                # holds outputs on the GPU (held_encoder_rows; unless they
+                # stay host resident). When the lane encodes for the main
+                # path, which then keeps no encoder memory, the main runner's
+                # encoder cache and the outputs each job hands over to it (at
+                # most a prompt's, until the main path computes them) are
+                # counted here too. The held outputs include those of the
+                # batch being encoded (lane_peak_with_encoder).
+                peak, outputs = self.runtime.call(self.runner.encoder_peak)
+                self.encoder_peak_bytes = peak
                 encoder_runner = self.runner.model_state.encoder_runner
-                if encoder_runner.host_staging is None:
+                held = encoder_runner.host_staging is None
+                self.activation_peak = lane_peak_with_encoder(
+                    self.activation_peak, peak, outputs if held else None
+                )
+                if held:
                     jobs = main.vllm_config.prefill_lane_config.multimodal_max_jobs
                     assert jobs is not None
                     runner = self.runner

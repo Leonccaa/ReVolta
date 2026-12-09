@@ -503,6 +503,7 @@ class Scheduler(SchedulerInterface):
                 main_busy=lambda: bool(self.running or self._inflight_prefills),
             )
             self.lane.store_metrics = self.store_metrics
+            self.lane.ec_connector = self.ec_connector
             if lane_encodes_for_main(vllm_config):
                 self.lane.encoder_cache_manager = self.encoder_cache_manager
             reason = None
@@ -1540,24 +1541,11 @@ class Scheduler(SchedulerInterface):
                         request_queue.pop_request()
                         step_skipped_waiting.prepend_request(request)
                         continue
-                if (
-                    lane_end is None
-                    and self.lane is not None
-                    and request.has_encoder_inputs
-                    and not load_kv_async
-                    and self.lane.encode_first(request, num_computed_tokens)
-                ):
-                    # The lane encodes the inputs first (or the request waits
-                    # for a lane slot to); the main path encodes none.
-                    request_queue.pop_request()
-                    if not self.lane.deferred:
-                        request.status = RequestStatus.WAITING_FOR_LANE
-                    step_skipped_waiting.prepend_request(request)
-                    continue
-
                 # Use the KV frontier for both new and resumed requests. After
-                # the lane's decision: a request waiting for the lane does not
-                # fetch its encoder outputs before it can use them.
+                # the lane's admission: a request waiting for a lane slot does
+                # not fetch its encoder outputs before it can use them. Before
+                # encode_first: a job that only encodes loads what the
+                # connector has.
                 if lane_end is not None:
                     assert self.lane is not None
                     self._lane_reads = (
@@ -1579,6 +1567,21 @@ class Scheduler(SchedulerInterface):
                     request_queue.pop_request()
                     step_skipped_waiting.prepend_request(request)
                     continue
+                if (
+                    lane_end is None
+                    and self.lane is not None
+                    and request.has_encoder_inputs
+                    and not load_kv_async
+                    and self.lane.encode_first(request, num_computed_tokens)
+                ):
+                    # The lane encodes the inputs first (or the request waits
+                    # for a lane slot to); the main path encodes none.
+                    request_queue.pop_request()
+                    if not self.lane.deferred:
+                        request.status = RequestStatus.WAITING_FOR_LANE
+                    step_skipped_waiting.prepend_request(request)
+                    continue
+
                 # Blocks are allocated now; their tokens are computed later.
                 parked = load_kv_async or lane_end is not None
 
@@ -1855,13 +1858,6 @@ class Scheduler(SchedulerInterface):
                             self.lane.mamba_align,
                         ),
                         lane_end,
-                        ec_metadata=(
-                            self.ec_connector.build_lane_meta(
-                                request, num_computed_tokens, lane_end
-                            )
-                            if self.ec_connector is not None
-                            else None
-                        ),
                     )
                     self._inflight_prefills.add(request)
                     continue

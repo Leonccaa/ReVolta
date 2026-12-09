@@ -392,6 +392,7 @@ def _tier_lane(monkeypatch, loads, end=20000, fail_at=None):
         _remove_request=lambda req_id: True,
         hold_encoder_outputs=lambda job: frees.append("hold"),
         load_encoder_outputs=lambda job_id, hi: frees.append(("load", hi)),
+        save_encoder_outputs=lambda job_id: None,
         free_encoder_outputs=lambda job_id, before=None: frees.append(before),
     )
 
@@ -2262,6 +2263,7 @@ def _mm_runner(encoded, budget=1000, mtp=False):
         _job_encoder_ends={},
         _job_ec_pending={},
         _job_ec_loads={},
+        _job_ec_saves={},
         _handover={},
         ec_steps=[],
     )
@@ -2273,10 +2275,13 @@ def _mm_runner(encoded, budget=1000, mtp=False):
         "load_encoder_outputs",
         "free_encoder_outputs",
         "hand_over_encoder_outputs",
+        "save_encoder_outputs",
         "take_handover",
     ):
         setattr(runner, name, getattr(PrefillLaneRunner, name).__get__(runner))
     runner._ec_load = runner.ec_steps.append
+    runner.ec_saves = []
+    runner._ec_save = lambda mm_hashes, meta: runner.ec_saves.append(mm_hashes)
     return runner
 
 
@@ -2610,3 +2615,44 @@ def test_lane_peak_encoder_beside_held_outputs():
     assert lane_peak_with_encoder(300 * MiB, 605 * MiB, 137 * MiB) == 468 * MiB
     # Host resident outputs are no held rows: the whole run comes on top.
     assert lane_peak_with_encoder(900 * MiB, 605 * MiB, None) == 1505 * MiB
+
+
+def test_lane_saves_what_it_encodes_and_loads_what_it_hands_over():
+    """On a producer, the job saves each output it encodes, in its part and
+    for the main path, once the lane's cache has it and before it lets go
+    of it; an output the connector has for the main path is loaded at the
+    job's end, handed over, and neither encoded nor saved."""
+    from vllm.distributed.ec_transfer.ec_connector.example_connector import (
+        ECExampleConnectorMetadata,
+        MMMeta,
+    )
+
+    encoded: list[list[int]] = []
+    runner = _mm_runner(encoded)
+    cache = runner.encoder_cache.encoder_outputs
+
+    def load(meta):
+        runner.ec_steps.append(meta)
+        cache.update({m.mm_hash: f"{m.mm_hash}-loaded" for m in meta.mm_datas})
+
+    runner._ec_load = load
+    req = _mm_req([("a", 100, 100), ("b", 1100, 100), ("c", 1300, 100)])
+    meta = ECExampleConnectorMetadata()
+    meta.add_mm_data(MMMeta.make_meta("c", 100))
+    meta.saves = ["a", "b"]
+    job = _mm_job(2, req, 1000, handover=(1, 2))
+    job.ec_metadata = meta
+    runner.hold_encoder_outputs(job)
+
+    cache["a"] = "a-out"  # Its chunk encoded it.
+    runner.save_encoder_outputs(2)
+    runner.free_encoder_outputs(2, 500)
+    assert runner.ec_saves == [["a"]] and "a" not in cache
+    runner.hand_over_encoder_outputs(job)
+    runner.free_encoder_outputs(2)
+
+    assert [[m.mm_hash for m in step.mm_datas] for step in runner.ec_steps] == [["c"]]
+    assert encoded == [[1]]
+    assert runner.ec_saves == [["a"], ["b"]]
+    assert runner.take_handover({2}) == {"b": 1, "c": "c-loaded"}
+    assert not cache and not runner._job_ec_saves

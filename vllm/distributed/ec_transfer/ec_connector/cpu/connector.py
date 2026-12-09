@@ -107,6 +107,18 @@ class ECCPUConnector(ECConnectorBase):
                 encoder_cache, connector_metadata=metadata
             )
 
+    def save_for_lane(
+        self,
+        encoder_cache: dict[str, torch.Tensor],
+        mm_hashes: list[str],
+        metadata: ECCPUConnectorMetadata,
+    ) -> None:
+        """The prefill lane's saves (build_lane_meta); see
+        ECCPUWorker.save_batch."""
+        assert self.connector_worker is not None
+        with self._worker_lock:
+            self.connector_worker.save_batch(encoder_cache, mm_hashes, metadata)
+
     def save_caches(
         self, encoder_cache: dict[str, torch.Tensor], mm_hash: str, **kwargs
     ) -> None:
@@ -154,10 +166,14 @@ class ECCPUConnector(ECConnectorBase):
         self.connector_scheduler.update_state_after_alloc(request, index)
 
     def build_lane_meta(
-        self, request: "Request", start: int, end: int
+        self,
+        request: "Request",
+        start: int,
+        end: int,
+        handover: tuple[int, ...] = (),
     ) -> ECCPUConnectorMetadata | None:
         assert self.connector_scheduler is not None
-        return self.connector_scheduler.build_lane_meta(request, start, end)
+        return self.connector_scheduler.build_lane_meta(request, start, end, handover)
 
     def reset_encoder_cache(self) -> None:
         assert self.connector_scheduler is not None

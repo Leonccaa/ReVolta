@@ -923,3 +923,33 @@ def test_qwen4_moe_consumer_requires_remote_encoding(
     producer = ECExampleConnector(mock_vllm_config_producer, ECConnectorRole.WORKER)
     producer.save_caches({"h": torch.ones(2, 4)}, "h")
     assert consumer.ensure_cache_available(request, 0)
+
+
+def test_ec_both_lane_saves_what_it_encodes_for_other_instances(
+    mock_vllm_config_producer, mock_vllm_config_consumer
+):
+    """An ec_both lane job loads the outputs the directory has, also those it
+    hands over to the main path, and lists for saving the ones it encodes
+    (not the one at its end, which only a drafter reads). The lane saves
+    them through the main path's save code; another instance finds them."""
+    both = mock_vllm_config_producer
+    both.ec_transfer_config.is_ec_consumer = True
+    scheduler = ECExampleConnector(both, ECConnectorRole.SCHEDULER)
+    worker = ECExampleConnector(both, ECConnectorRole.WORKER)
+    worker.save_caches({"have": torch.zeros(4, 8)}, "have")
+    request = _placed_request(
+        [("lane", 20, 4), ("end", 200, 4), ("have", 300, 4), ("main", 400, 4)]
+    )
+
+    meta = scheduler.build_lane_meta(request, 0, 200, handover=(2, 3))
+
+    assert meta is not None
+    assert [m.mm_hash for m in meta.mm_datas] == ["have"]
+    assert meta.saves == ["lane", "main"]
+    lane_out = torch.arange(32, dtype=torch.float32).reshape(4, 8)
+    lane_cache = {"lane": lane_out, "main": lane_out + 1}
+    worker.save_for_lane(lane_cache, meta.saves, meta)
+
+    mock_vllm_config_consumer.ec_transfer_config.is_ec_consumer = True
+    other = ECExampleConnector(mock_vllm_config_consumer, ECConnectorRole.WORKER)
+    assert other.has_cache_item("lane") and other.has_cache_item("main")

@@ -5649,7 +5649,7 @@ def test_ec_both_lane_writes_what_it_encodes_to_the_host_region(
 def test_ec_both_main_path_loads_what_the_host_region_has(make_ec_cpu_scheduler):
     """A prompt the lane does not prefill (prompt logprobs) on an ec_both
     instance whose host region has its output: no job, the main path loads
-    it and encodes nothing (the hard check does not fire)."""
+    it and encodes nothing."""
     scheduler, delegate = _ec_lane_scheduler(make_ec_cpu_scheduler, "ec_both")
     delegate._cache.alloc("image", 4, (4, 768))
     delegate._cache.mark_ready("image")

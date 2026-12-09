@@ -1931,20 +1931,6 @@ class Scheduler(SchedulerInterface):
                 # one holder so the next step can make progress .
                 self._reclaim_idle_sessions(None, scheduled_timestamp, holders=True)
 
-        # Check the final batch from both the running and waiting queues.
-        if (
-            scheduled_encoder_inputs
-            and self.lane is not None
-            and self.lane.unsupported_reason is None
-            and lane_encodes_for_main(self.vllm_config)
-        ):
-            req_id = next(iter(scheduled_encoder_inputs))
-            raise RuntimeError(
-                f"Prefill lane did not supply encoder outputs for request {req_id!r}. "
-                "The main path would have to encode without a memory reserve. "
-                "Restart with --prefill-lane-config '{\"multimodal\": false}'."
-            )
-
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
         assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
@@ -3469,12 +3455,6 @@ class Scheduler(SchedulerInterface):
         num_confirmed_tokens = (
             request.num_computed_tokens - request.num_in_flight_tokens
         )
-        # When the lane encodes for the main path, the main path cannot encode
-        # an input again: a recurring input keeps its reference until its last
-        # place is confirmed.
-        lane_encodes = (
-            self.lane is not None and self.lane.encoder_cache_manager is not None
-        )
         # Here, we use list(set) to avoid modifying the set while iterating
         # over it.
         for input_id in list(cached_encoder_input_ids):
@@ -3482,12 +3462,6 @@ class Scheduler(SchedulerInterface):
             start_pos = mm_feature.mm_position.offset
             num_tokens = mm_feature.mm_position.length
             end_pos = start_pos + num_tokens
-            if lane_encodes:
-                end_pos = max(
-                    f.mm_position.offset + f.mm_position.length
-                    for f in request.mm_features
-                    if f.identifier == mm_feature.identifier
-                )
             if self.is_encoder_decoder and request.num_computed_tokens > 0:
                 # With Whisper, as soon as we've generated a single token,
                 # we know we're done with the encoder input. Cross Attention

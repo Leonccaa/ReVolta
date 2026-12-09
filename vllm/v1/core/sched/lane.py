@@ -50,7 +50,6 @@ if TYPE_CHECKING:
         ReplicaWriteHashes,
     )
     from vllm.multimodal.inputs import MultiModalFeatureSpec
-    from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
     from vllm.v1.core.history_block_pool import HistoryBlockPool
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
     from vllm.v1.core.long_context_kv import LongContextGeometry
@@ -209,11 +208,6 @@ class PrefillLaneScheduler:
         self.multimodal = lane_takes_multimodal(vllm_config)
         assert self.config.multimodal_max_jobs is not None
         self.multimodal_max_jobs = self.config.multimodal_max_jobs
-        # Set by the scheduler when the lane encodes for the main path too
-        # (lane_encodes_for_main): the main path's encoder cache bookkeeping,
-        # where a job's outputs for the main path are registered once every
-        # rank has reported it.
-        self.encoder_cache_manager: EncoderCacheManager | None = None
         # Set by the scheduler: the EC connector a job loads the outputs it
         # needs from and, on a producer, saves the ones it encodes to.
         self.ec_connector: ECConnectorBase | None = None
@@ -295,9 +289,7 @@ class PrefillLaneScheduler:
             is None
         ):
             return self._main_path(request, "no chunk plan")
-        if self._full(encodes) or not self._has_room(
-            request, end, self._handover(request, end)
-        ):
+        if self._full(encodes):
             self._wait(request, encodes)
             # Long prompts always take the lane: one waits for a lane slot
             # beside the queue (deferred), so later requests are still
@@ -353,81 +345,18 @@ class PrefillLaneScheduler:
             and sum(state.encodes for state in running) >= self.multimodal_max_jobs
         )
 
-    def _has_room(
-        self, request: Request, start: int, handover: tuple[int, ...]
-    ) -> bool:
-        """Whether the main path's encoder cache can take a job's handover,
-        and the entries the request holds once it goes ahead, besides what
-        the jobs in flight hand over: in free slots and in entries that may
-        be evicted for it. Else the request waits, as for a lane slot, until
-        the main path frees what it has computed. A job may exceed the cache
-        when the cache holds nothing in use and no job is in flight (one
-        prompt's outputs may not fit), so the excess stays within one
-        prompt's outputs, as the lane's memory profile counts."""
-        manager = self.encoder_cache_manager
-        if manager is None:
-            return True
-        in_flight = self._in_flight()
-        # What _hold_cached(request, start) holds once the request goes
-        # ahead: not room, and not to be taken from what a job in flight was
-        # counted on.
-        own = {feature.identifier for feature in _to_encode(request, start)}
-        if not handover and not (in_flight and own & manager.freeable.keys()):
-            return True
-        if not in_flight and not any(manager.cached.values()):
-            return True
-        num_embeds = sum(
-            request.get_num_encoder_embeds(i)
-            for i in handover
-            if request.mm_features[i].identifier not in in_flight
-        )
-        room = manager.num_free_slots + sum(
-            n
-            for mm_hash, n in manager.freeable.items()
-            if mm_hash not in in_flight and mm_hash not in own
-        )
-        pending = sum(
-            n for mm_hash, n in in_flight.items() if mm_hash not in manager.cached
-        )
-        return num_embeds <= room - pending
-
     def _wait(self, request: Request, encodes: bool) -> None:
-        """The request waits for the lane. It holds no encoder output while
-        it waits (a preempted request may hold some from a job that only
-        encoded): it takes them again when it goes ahead, so it does not keep
-        the room it waits for."""
+        """The request waits for the lane."""
         self.deferred = encodes
-        if encodes and self.encoder_cache_manager is not None:
-            self.encoder_cache_manager.free(request)
 
     def encode_first(self, request: Request, num_computed_tokens: int) -> bool:
-        """When the lane encodes for the main path, a request the lane does
-        not prefill has it encode instead of the main path: True when the
-        request has inputs from ``num_computed_tokens`` on that the main
-        path's encoder cache lacks. It then waits for a job that only encodes
-        them, issued here (no blocks; ``deferred`` is set when the request
-        waits for the lane first), and goes back to its status once every
-        rank has reported the job. Otherwise the request keeps the outputs it
-        needs in that cache, so none is evicted before the main path reaches
-        it. Either way it first waits (True, ``deferred``) while the cache
-        lacks room for that beside the jobs in flight."""
+        """When the lane is the instance's encoder, a request the lane does
+        not prefill has it encode instead of the main path (_encode_to_host):
+        True while the request waits for that."""
         self.deferred = False
-        if self.encodes_to_host and self.unsupported_reason is None:
-            return self._encode_to_host(request, num_computed_tokens)
-        manager = self.encoder_cache_manager
-        if manager is None or self.unsupported_reason is not None:
+        if not self.encodes_to_host:
             return False
-        handover = self._handover(request, num_computed_tokens)
-        if (handover and self._full(True)) or not self._has_room(
-            request, num_computed_tokens, handover
-        ):
-            self._wait(request, True)
-            return True
-        self._hold_cached(request, num_computed_tokens)
-        if not handover:
-            return False
-        self._issue_encode(request, num_computed_tokens, handover)
-        return True
+        return self._encode_to_host(request, num_computed_tokens)
 
     def _encode_to_host(self, request: Request, num_computed_tokens: int) -> bool:
         """encode_first when the lane is the instance's encoder. The main path
@@ -594,18 +523,13 @@ class PrefillLaneScheduler:
         new_req = NewRequestData.from_request(
             request, block_ids, request._all_token_ids
         )
-        handover = self._handover(request, end)
         job = LaneJob(
             job_id=self._next_job_id,
             new_req=new_req,
             end=end,
             host_hot_ids=self._hot_ids,
-            ec_metadata=self._ec_meta(
-                request, request.num_computed_tokens, end, handover
-            ),
-            handover=handover,
+            ec_metadata=self._ec_meta(request, request.num_computed_tokens, end, ()),
         )
-        self._hold_cached(request, end)
         self._hot_ids = []
         self._next_job_id += 1
         self.jobs[job.job_id] = _LaneJobState(
@@ -668,11 +592,6 @@ class PrefillLaneScheduler:
             self._log_settled(state)
             if state.aborted:
                 del self.jobs[job_id]
-                # The main runner has the job's outputs for the main path:
-                # register them for the eviction that frees them.
-                self._hand_over(state)
-                if self.encoder_cache_manager is not None:
-                    self.encoder_cache_manager.free(state.request)
                 to_free.append(state.request)
         return to_free
 
@@ -714,7 +633,6 @@ class PrefillLaneScheduler:
         if state.resume is None:
             kv_cache_manager.cache_blocks(request, state.job.end)
             request.num_computed_tokens = state.job.end
-        self._hand_over(state)
         return state.resume or RequestStatus.WAITING
 
     def abort(self, request: Request) -> bool:
@@ -727,70 +645,7 @@ class PrefillLaneScheduler:
             state.aborted = True
             return True
         del self.jobs[job_id]
-        # Freed with the request's other encoder inputs.
-        self._hand_over(state)
         return False
-
-    def _handover(self, request: Request, end: int) -> tuple[int, ...]:
-        """The inputs the job also encodes for the main path: those the main
-        path computes from ``end`` on and its encoder cache has no output for,
-        one per output."""
-        manager = self.encoder_cache_manager
-        if manager is None:
-            return ()
-        seen: set[str] = set()
-        handover = []
-        for i, feature in enumerate(request.mm_features):
-            pos = feature.mm_position
-            identifier = feature.identifier
-            if (
-                pos.offset + pos.length > end
-                and identifier not in manager.cached
-                and identifier not in seen
-            ):
-                seen.add(identifier)
-                handover.append(i)
-        return tuple(handover)
-
-    def _hold_cached(self, request: Request, start: int) -> None:
-        """The request holds the outputs the main path needs from ``start``
-        on that its encoder cache already has, so no handover evicts one
-        before the main path reaches it (the main path cannot encode it
-        again). Only a request going ahead holds them: one waiting for the
-        lane holds nothing, or it could keep the room it waits for."""
-        manager = self.encoder_cache_manager
-        if manager is None:
-            return
-        for i, feature in enumerate(request.mm_features):
-            pos = feature.mm_position
-            if pos.offset + pos.length > start:
-                manager.check_and_update_cache(request, i)
-
-    def _in_flight(self) -> dict[str, int]:
-        """The outputs that jobs not yet back on the main path hand over:
-        identifier to encoder embeddings."""
-        return {
-            state.request.mm_features[i].identifier: (
-                state.request.get_num_encoder_embeds(i)
-            )
-            for state in self.jobs.values()
-            for i in state.job.handover
-        }
-
-    def _hand_over(self, state: _LaneJobState) -> None:
-        """Register the outputs the job encoded for the main path, which
-        every rank's main runner has taken into its encoder cache. Neither
-        they nor what the jobs in flight hand over are evicted for them: a
-        rank may already hold such an output, and the eviction would reach it
-        after it."""
-        manager = self.encoder_cache_manager
-        if manager is not None and state.job.handover:
-            features = state.request.mm_features
-            keep = self._in_flight().keys() | {
-                features[i].identifier for i in state.job.handover
-            }
-            for input_id in state.job.handover:
-                manager.take_handover(state.request, input_id, keep)
 
     def _fail(self, job_ids: set[int]) -> NoReturn:
         """A lane job failed on at least one rank: stop the engine. The

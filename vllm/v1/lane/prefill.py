@@ -417,10 +417,10 @@ class PrefillLaneRunner(GPUModelRunner):
             else None
         )
         self.encoder_budget = budget.encoder_compute_budget if budget else 0
-        # Encoder output rows of every input one prompt may have; of two of
-        # its largest inputs and the inputs it may repeat (every place counts
-        # against the limit, so at most half of a modality's inputs recur);
-        # and the main path's encoder cache size.
+        # Encoder output rows of every input one prompt may have; and of two
+        # of its largest inputs and the inputs it may repeat (every place
+        # counts against the limit, so at most half of a modality's inputs
+        # recur).
         rows = budget.mm_max_toks_per_item.items() if budget else ()
         self.prompt_encoder_rows = (
             min(
@@ -436,7 +436,6 @@ class PrefillLaneRunner(GPUModelRunner):
             if budget
             else 0
         )
-        self.main_encoder_cache_rows = budget.encoder_cache_size if budget else 0
 
     def held_encoder_rows(self, chunk_tokens: int, jobs: int) -> int:
         """The most encoder output rows ``jobs`` multimodal jobs hold while
@@ -976,13 +975,6 @@ class PrefillLaneRunner(GPUModelRunner):
             return
         pending.difference_update(ready)
         self._ec_save(ready, meta)
-
-    def take_handover(self, job_ids: set[int]) -> dict[str, torch.Tensor]:
-        """The outputs these finished jobs encoded for the main path."""
-        outputs: dict[str, torch.Tensor] = {}
-        for job_id in job_ids:
-            outputs.update(self._handover.pop(job_id, {}))
-        return outputs
 
     def _ec(self) -> Any:
         from vllm.distributed.ec_transfer import get_ec_transfer
@@ -1745,12 +1737,6 @@ class PrefillLane:
             t, op=torch.distributed.ReduceOp.MAX, group=group.cpu_group
         )
         return int(t.item())
-
-    def take_handover(self, report: LaneReport) -> dict[str, torch.Tensor]:
-        """The encoder outputs the reported jobs encoded for the main path,
-        for the main runner's encoder cache. The main thread takes them with
-        the report, before the scheduler learns the jobs have finished."""
-        return self.runner.take_handover(report.finished)
 
     def take_report(self, idle: bool) -> LaneReport:
         report = self.runtime.take_report(IDLE_WAIT_S if idle else 0.0)

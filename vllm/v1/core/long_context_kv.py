@@ -367,6 +367,11 @@ class LongContextCapacityPlan:
     """The prefill lane's host-history view (``HostHistoryRunnerView``) is
     allocated beside the main store: ``lane_view_bytes`` is billed per
     history ID and in ``hot_pool_bytes``. Only with the shared region."""
+    host_hot_mode: str = "lend"
+    """``lend`` or ``shared`` (``LongContextKVConfig.host_hot_mode``); only
+    ``shared`` with the lane view. The scheduler's roles and the worker's
+    hot map follow it. The lend billing of the lane view covers the shared
+    mode's extra per-ID tensors."""
     hot_pool_min_groups: int = 0
     """Guaranteed slot floor. The static static host allocation pool may exceed this
     floor; shared hot region
@@ -917,8 +922,19 @@ def plan_long_context_capacity(
         hot_pool_min_groups=floor,
     )
     if not main_kv_on_gpu and _shared_region_enabled(geometry):
+        import vllm.envs as envs
+
+        hot_mode = envs.VLLM_SM70_HOST_KV_HOT_MODE or getattr(
+            settings, "host_hot_mode", "lend"
+        )
+        if hot_mode not in ("lend", "shared"):
+            raise ValueError(f"Unknown host hot mode {hot_mode!r}")
         return _shared_region_plan(
-            plan, auto, settings.value_arbitration, lane_view=lane_view
+            plan,
+            auto,
+            settings.value_arbitration,
+            lane_view=lane_view,
+            host_hot_mode=hot_mode if lane_view else "lend",
         )
     if auto and not main_kv_on_gpu:
         return replace(plan, gpu_history_blocks=history_blocks)
@@ -1015,6 +1031,7 @@ def _shared_region_plan(
     value_arbitration: bool = False,
     *,
     lane_view: bool = False,
+    host_hot_mode: str = "lend",
 ) -> LongContextCapacityPlan:
     """Give the whole remaining budget to history IDs; the hot region is the
     DONATED part of their index pages, above a guaranteed floor (slots).
@@ -1032,6 +1049,7 @@ def _shared_region_plan(
         hot_pool_min_groups=0 if auto else plan.hot_pool_min_groups,
         value_shadow=value_arbitration,
         lane_view=lane_view,
+        host_hot_mode=host_hot_mode,
     )
     blocks = plan.gpu_history_budget_blocks
     return replace(plan, gpu_history_blocks=blocks, hot_pool_groups=blocks * k)

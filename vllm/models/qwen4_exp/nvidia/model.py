@@ -9,6 +9,7 @@ from typing import Any
 
 import torch
 from torch import nn
+from transformers.models.qwen3_vl import Qwen3VLProcessor, Qwen3VLVideoProcessor
 
 from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
@@ -1966,25 +1967,64 @@ class Qwen4ExpForCausalLM(
 # Out-of-the-box image budget: 1024 x 1024 in area, against the checkpoint's
 # 16,777,216 pixels. An explicit max_pixels or size.longest_edge replaces it.
 DEFAULT_IMAGE_MAX_PIXELS = 1024 * 1024
+# Out-of-the-box video budget, all frames together: the profiles' 8 frames of
+# about 0.5 MP each (about 2,048 tokens), against the checkpoint's 25,165,824
+# pixels (12,288 tokens). It sizes the startup encoder profile, so it does not
+# apply when the operator turns video resizing off.
+DEFAULT_VIDEO_MAX_PIXELS = 4 * 1024 * 1024
+
+
+class _PadFirstVideoProcessor(Qwen3VLVideoProcessor):
+    """Pad an odd frame count before resizing, not after.
+
+    The processor sizes the frames for the count it gets and then repeats the
+    last frame up to a multiple of the temporal patch, so an odd count could
+    take more than the startup estimate (5 frames of 1024 x 1024 took 3,072
+    tokens against 2,048). Resize runs after any frame sampling.
+    """
+
+    def resize(self, videos, *args, temporal_factor, **kwargs):
+        if pad := -videos.shape[1] % temporal_factor:
+            repeats = videos[:, -1:].expand(-1, pad, -1, -1, -1)
+            videos = torch.cat((videos, repeats), dim=1)
+        return super().resize(videos, *args, temporal_factor=temporal_factor, **kwargs)
 
 
 class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
     def get_hf_config(self) -> Qwen4ExpConfig:
         return self.ctx.get_hf_config(Qwen4ExpConfig)
 
+    def get_hf_processor(self, **kwargs: object) -> Qwen3VLProcessor:
+        processor = super().get_hf_processor(**kwargs)
+        processor.video_processor.__class__ = _PadFirstVideoProcessor
+        return processor
+
     def _merge_and_resolve_mm_processor_kwargs(
         self,
         mm_kwargs: Mapping[str, object],
     ) -> dict[str, Any]:
         merged = super()._merge_and_resolve_mm_processor_kwargs(mm_kwargs)
+        operator = super()._merge_and_resolve_mm_processor_kwargs({})
+        processor = self.get_hf_processor()
         apply_default_max_pixels(
             merged,
-            super()._merge_and_resolve_mm_processor_kwargs({}),
+            operator,
             "images_kwargs",
-            self.get_hf_processor().image_processor.size,
+            processor.image_processor.size,
             DEFAULT_IMAGE_MAX_PIXELS,
             "Qwen4Exp image",
         )
+        if (operator.get("videos_kwargs") or {}).get(
+            "do_resize", processor.video_processor.do_resize
+        ):
+            apply_default_max_pixels(
+                merged,
+                operator,
+                "videos_kwargs",
+                processor.video_processor.size,
+                DEFAULT_VIDEO_MAX_PIXELS,
+                "Qwen4Exp video",
+            )
         return merged
 
     def get_image_size_with_most_features(

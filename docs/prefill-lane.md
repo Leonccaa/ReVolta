@@ -31,7 +31,7 @@ The lane cannot run at start-up, with the reason in the log or the error, when:
 - after the KV cache is allocated, less than the lane's activation peak plus `post_kv_reserve_mib` is free, or the lane needs more than it set aside (the log gives the value to set);
 - a setting it does not cover is on: the PLE CPU offload worker (`VLLM_PLE_CPU_OFFLOAD=1` or the PLE disk cascade; support is planned), a KV connector other than the OffloadingConnector, the long-context KV mode with the main K/V on the GPU, the host KV static hot pool, the SM70 FP8 visible dense prefill MM, online QPN8, AWQ g128 exact-dense prefill, or a draft method other than MTP and DFlash.
 
-None of these is on in the default configurations; the published Flash-Next AWQ checkpoints are g32. Multimodal requests, prompt embeddings, pooling and requests with prompt logprobs always take the main path.
+None of these is on in the default configurations; the published Flash-Next AWQ checkpoints are g32. Prompt embeddings, pooling and requests with prompt logprobs always take the main path, as do multimodal requests unless `multimodal` is on (see below).
 
 ### A lane job that fails stops the server
 
@@ -45,6 +45,8 @@ Every option has a default from the model profile; set them in the same JSON obj
 - `max_jobs` (16): how many long prompts the lane holds at once. They take turns one chunk at a time, so a medium prompt does not wait for a long one to finish. Capped at `--max-num-seqs`.
 - `chunk_tokens` (8192 on both models): the largest chunk the lane runs while the main path is busy; `chunk_tokens_full` (default `--max-num-batched-tokens`) the largest while the main path is idle. Chunks follow the model's state blocks.
 - `cuda_graphs` (off): capture the full-GPU tier's chunks as CUDA graphs; see below.
+- `multimodal` (off, experimental): prompts with images or video take the lane whatever their length; see [Known limits](known-limits.md). Without an EC connector the lane also encodes the inputs the main path needs, so the main path keeps no encoder memory.
+- `multimodal_max_jobs` (1): how many prompts with images or video left to encode the lane runs at once. Each adds the encoder outputs one prompt may have to the lane's memory, taken from the KV cache.
 - `post_kv_reserve_mib` (64; 192 for Qwen4-35B on TP2): GPU memory set aside for what the lane allocates once the KV cache exists. The lane's activations, buffers and attention workspaces are counted before the KV cache; only block tables and attention metadata are left after it.
 
 ## Memory

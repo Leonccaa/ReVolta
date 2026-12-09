@@ -2265,7 +2265,6 @@ def _mm_runner(encoded, budget=1000, mtp=False):
         _job_ec_loads={},
         _job_ec_saves={},
         _handover={},
-        encodes_to_host=False,
         ec_steps=[],
     )
     for name in (
@@ -2475,32 +2474,10 @@ def test_lane_frees_an_output_jobs_share_once_every_job_passed_it():
     assert not cache
 
 
-def test_lane_hands_over_the_outputs_the_main_path_computes():
-    """At its end the job encodes the handover inputs its cache lacks, a
-    budget at a time, and keeps all of them for the main thread, which takes
-    them with the report; the lane lets go of its own references."""
-    encoded: list[list[int]] = []
-    runner = _mm_runner(encoded, budget=150)
-    runner.encoder_cache.add_request("L", None)
-    req = _mm_req([("a", 900, 200), ("b", 1100, 100), ("c", 1200, 100)])
-    runner.encoder_cache.mm_features["L"] = req.mm_features
-    job = _mm_job(5, req, 1000, handover=(0, 1, 2))
-    runner.hold_encoder_outputs(job)
-    runner.encoder_cache.encoder_outputs["a"] = "a-out"  # From its last chunk.
-
-    runner.hand_over_encoder_outputs(job)
-    runner.free_encoder_outputs(5)
-
-    assert encoded == [[1], [2]]
-    assert not runner.encoder_cache.encoder_outputs
-    assert runner.take_handover({5}) == {"a": "a-out", "b": 1, "c": 2}
-    assert runner.take_handover({5}) == {}
-
-
-def test_lane_job_that_only_encodes_hands_over_without_a_forward(monkeypatch):
+def test_lane_job_that_only_encodes_runs_without_a_forward(monkeypatch):
     """A job ending where it starts runs no chunk: it adds the request to the
-    lane's encoder cache, encodes the handover inputs a budget at a time on
-    the lane thread's stream, keeps them for the main thread and forgets the
+    lane's encoder cache, encodes its inputs a budget at a time on the lane
+    thread's stream, keeps nothing for the main thread and forgets the
     request."""
     encoded: list[list[int]] = []
     runner = _mm_runner(encoded, budget=150)
@@ -2533,7 +2510,7 @@ def test_lane_job_that_only_encodes_hands_over_without_a_forward(monkeypatch):
 
     assert streams == [stream]
     assert encoded == [[0], [1], [2]]
-    assert runner.take_handover({4}) == {"a": 0, "b": 1, "c": 2}
+    assert runner.take_handover({4}) == {}
     assert not runner.encoder_cache.encoder_outputs
     assert not runner.encoder_cache.mm_features
     assert not runner._job_encoder_ends
@@ -2618,70 +2595,62 @@ def test_lane_peak_encoder_beside_held_outputs():
     assert lane_peak_with_encoder(900 * MiB, 605 * MiB, None) == 1505 * MiB
 
 
-def test_lane_saves_what_it_encodes_and_loads_what_it_hands_over():
-    """On a producer, the job saves each output it encodes, in its part and
-    for the main path, once the lane's cache has it and before it lets go
-    of it; an output the connector has for the main path is loaded at the
-    job's end, handed over, and neither encoded nor saved."""
-    from vllm.distributed.ec_transfer.ec_connector.example_connector import (
-        ECExampleConnectorMetadata,
-        MMMeta,
-    )
-
-    encoded: list[list[int]] = []
-    runner = _mm_runner(encoded)
-    cache = runner.encoder_cache.encoder_outputs
-
-    def load(meta):
-        runner.ec_steps.append(meta)
-        cache.update({m.mm_hash: f"{m.mm_hash}-loaded" for m in meta.mm_datas})
-
-    runner._ec_load = load
-    req = _mm_req([("a", 100, 100), ("b", 1100, 100), ("c", 1300, 100)])
-    meta = ECExampleConnectorMetadata()
-    meta.add_mm_data(MMMeta.make_meta("c", 100))
-    meta.saves = ["a", "b"]
-    job = _mm_job(2, req, 1000, handover=(1, 2))
-    job.ec_metadata = meta
-    runner.hold_encoder_outputs(job)
-
-    cache["a"] = "a-out"  # Its chunk encoded it.
-    runner.save_encoder_outputs(2)
-    runner.free_encoder_outputs(2, 500)
-    assert runner.ec_saves == [["a"]] and "a" not in cache
-    runner.hand_over_encoder_outputs(job)
-    runner.free_encoder_outputs(2)
-
-    assert [[m.mm_hash for m in step.mm_datas] for step in runner.ec_steps] == [["c"]]
-    assert encoded == [[1]]
-    assert runner.ec_saves == [["a"], ["b"]]
-    assert runner.take_handover({2}) == {"b": 1, "c": "c-loaded"}
-    assert not cache and not runner._job_ec_saves
-
-
 def test_lane_that_is_the_instance_encoder_writes_to_the_host_region_only():
     """When the lane is the instance's encoder, a job that only encodes
-    encodes its inputs a budget at a time, saves them to the EC connector's
-    host region and keeps nothing for the main thread (no handover): the
-    main path loads them from the region once the saves have landed. The
-    lane lets go of its own references."""
+    encodes its inputs a budget at a time, saves each batch to the EC
+    connector's host region and lets go of it before the next (the lane
+    holds one budget of them), and keeps nothing for the main thread: the
+    main path loads them from the region once the saves have landed."""
     from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
         ECCPUConnectorMetadata,
     )
 
     encoded: list[list[int]] = []
     runner = _mm_runner(encoded, budget=150)
-    runner.encodes_to_host = True
     req = _mm_req([("a", 100, 100), ("b", 300, 100)])
     req.num_computed_tokens = 50
     job = _mm_job(4, req, 50, handover=(0, 1))
     job.ec_metadata = ECCPUConnectorMetadata(saves={"a": [0], "b": [1]})
     runner.hold_encoder_outputs(job)
+    cache = runner.encoder_cache.encoder_outputs
+    held = []
+    execute = runner.model_state.execute_mm_encoder
+
+    def execute_mm_encoder(batch):
+        held.append(sorted(cache))
+        execute(batch)
+
+    runner.model_state.execute_mm_encoder = execute_mm_encoder
 
     runner.hand_over_encoder_outputs(job)
-    runner.free_encoder_outputs(4)
 
+    # Each batch was saved and let go of before the next was encoded.
     assert encoded == [[0], [1]]
-    assert [sorted(saved) for saved in runner.ec_saves] == [["a", "b"]]
+    assert held == [[], []]
+    assert runner.ec_saves == [["a"], ["b"]]
+    assert not cache
+    runner.free_encoder_outputs(4)
     assert runner.take_handover({4}) == {}
     assert not runner.encoder_cache.encoder_outputs
+
+
+def test_lane_load_keeps_an_output_another_job_holds():
+    """multimodal_max_jobs=2: job A encoded X and still needs it (its GPU
+    output; A holds no pin on X's host blocks). Job B's load of X does not
+    replace A's output, and B still releases its load once it passes X, so
+    A never reads host blocks B's release lets go of."""
+    runner = _mm_runner([])
+    cache = runner.encoder_cache.encoder_outputs
+    req_a = _mm_req([("x", 0, 100), ("x", 600, 100)], req_id="A")
+    req_b = _mm_req([("x", 0, 100)], req_id="B")
+    runner.hold_encoder_outputs(_mm_job(1, req_a, 999))
+    cache["x"] = "a-gpu"
+    runner.hold_encoder_outputs(_mm_job(2, req_b, 999, ec_loads={"x": 7}))
+
+    runner.load_encoder_outputs(2, 200)
+    assert cache["x"] == "a-gpu" and not runner.ec_steps
+    runner.free_encoder_outputs(2)
+    assert runner.ec_steps[-1].releases == [7] and not runner.ec_steps[-1].loads
+    assert cache["x"] == "a-gpu"
+    runner.free_encoder_outputs(1)
+    assert not cache

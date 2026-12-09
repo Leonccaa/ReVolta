@@ -1935,8 +1935,7 @@ class Scheduler(SchedulerInterface):
         if (
             scheduled_encoder_inputs
             and self.lane is not None
-            and self.lane.unsupported_reason is None
-            and lane_encodes_for_main(self.vllm_config)
+            and self.lane.encodes_to_host
         ):
             req_id = next(iter(scheduled_encoder_inputs))
             raise RuntimeError(

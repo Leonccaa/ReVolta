@@ -320,9 +320,8 @@ class ECCPUScheduler:
             mm_hash = feature.identifier
             if pos.offset + pos.length <= num_computed_tokens or mm_hash in pins:
                 continue
-            entry = self._cache.get(mm_hash)
+            entry = self._cache.pin_if_ready(mm_hash)
             if entry is not None and entry.ready:
-                self._cache.pin(mm_hash)
                 pins.add(mm_hash)
 
     def can_admit(self, request: "Request", num_computed_tokens: int) -> bool:

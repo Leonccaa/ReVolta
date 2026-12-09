@@ -936,6 +936,7 @@ class Worker(WorkerBase):
             self.model_runner._init_kv_zero_meta()
 
         if self._prefill_lane is not None and not self._prefill_lane.finish_setup():
+            self._main_path_encodes(self._prefill_lane)
             self._prefill_lane = None
 
     @instrument(span_name="Warmup (GPU)")
@@ -1535,6 +1536,24 @@ class Worker(WorkerBase):
         torch.accelerator.empty_cache()
         freed = torch.accelerator.get_memory_info(self.device)[0] - before
         return max(0, freed) + peak
+
+    def _main_path_encodes(self, lane) -> None:
+        """The lane stops, or its scheduler runs without it, after the KV
+        cache exists. If the main path was profiled without encoder memory
+        (the lane was to encode for it), it encodes from now on in what the
+        lane leaves; start-up fails when that is short
+        (check_main_path_encoder)."""
+        runner = cast(Any, self.model_runner)
+        if runner.profile_encoder_in_lane:
+            lane.check_main_path_encoder()
+            runner.profile_encoder_in_lane = False
+
+    def prefill_lane_left_out(self) -> None:
+        """The scheduler runs without the lane (engine start-up RPC, after the
+        KV cache): a lane started here stays idle and the main path encodes
+        (_main_path_encodes)."""
+        if self._prefill_lane is not None:
+            self._main_path_encodes(self._prefill_lane)
 
     def prefill_lane_running(self) -> bool:
         """Whether this worker's prefill lane started (engine start-up RPC)."""

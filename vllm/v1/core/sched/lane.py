@@ -304,6 +304,14 @@ class PrefillLaneScheduler:
             # admitted while it waits; it keeps its place for the next step.
             self.deferred = True
             return None
+        if self.encodes_to_host and self._reads_writing(
+            request, num_computed_tokens, end
+        ):
+            # Another job is still writing an output the job would read: it
+            # waits for that save beside the queue instead of encoding it
+            # again.
+            self.deferred = True
+            return None
         if self.host_pool is not None:
             num_blocks = self._hot_blocks(request, end)
             if num_blocks is None:
@@ -412,7 +420,7 @@ class PrefillLaneScheduler:
         it. Either way it first waits (True, ``deferred``) while the cache
         lacks room for that beside the jobs in flight."""
         self.deferred = False
-        if self.encodes_to_host and self.unsupported_reason is None:
+        if self.encodes_to_host:
             return self._encode_to_host(request, num_computed_tokens)
         manager = self.encoder_cache_manager
         if manager is None or self.unsupported_reason is not None:
@@ -470,6 +478,19 @@ class PrefillLaneScheduler:
             self.deferred = True
             return True
         connector.pin_request(request, num_computed_tokens)
+        return False
+
+    def _reads_writing(self, request: Request, start: int, end: int) -> bool:
+        """Whether a job over [start, end] would read an output whose save
+        is still in flight (build_lane_meta loads only ready entries)."""
+        connector = self.ec_connector
+        assert connector is not None
+        for feature in request.mm_features:
+            pos = feature.mm_position
+            if pos.offset <= end and pos.offset + pos.length > start:
+                entry = connector.lookup(feature.identifier)
+                if entry is not None and not entry.ready:
+                    return True
         return False
 
     def _issue_encode(

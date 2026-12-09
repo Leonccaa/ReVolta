@@ -575,6 +575,12 @@ class PrefillLaneScheduler:
             kv_cache_manager.cache_blocks(request, state.job.end)
             request.num_computed_tokens = state.job.end
             self.returned.add(request.request_id)
+            if self.host_pool is not None:
+                # Every rank wrote the job's pages: other requests hit them
+                # locally now; the main path seals them when it runs this one.
+                pending = self.host_pool.pending_seals.get(request.request_id, {})
+                for hid, _, _ in pending:
+                    self.host_pool.tail_ready(hid)
         self._hand_over(state)
         return state.resume or RequestStatus.WAITING
 

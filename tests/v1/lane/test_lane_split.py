@@ -399,3 +399,26 @@ def test_host_kv_second_job_counts_its_own_hot_reserve_once():
     assert second.new_req.num_computed_tokens == boundary
     assert len(second.host_hot_ids) == row
     assert not lane.stats.main_path
+
+
+def test_host_kv_first_jobs_pages_hit_while_the_second_runs():
+    """With host KV the first job's full pages up to the boundary are hit
+    locally once every rank reported it, while the second job still runs;
+    the main path seals them later."""
+    from tests.v1.core.test_long_context_admission import make_requests
+    from tests.v1.lane.test_lane_host_kv import PROMPT, _lane_scheduler
+    from tests.v1.lane.test_lane_host_kv import _step as host_step
+
+    s, pool = _lane_scheduler()
+    boundary = 2 * s.lane.mamba_state_block_size
+    (request,) = make_requests(1, PROMPT, 4, tag="a")
+    lookup = _shared_prefix_at(s, request, boundary)
+    s.add_request(request)
+    (first,) = host_step(s).lane_jobs
+    host_step(s, LaneReport(finished={first.job_id}))
+    out = host_step(s)
+    (second,) = out.lane_jobs
+    assert not out.host_kv.seals
+
+    (twin,) = make_requests(1, PROMPT, 4, tag="twin")
+    assert lookup(twin)[1] == boundary

@@ -87,3 +87,12 @@ def test_prefetch_inherits_noop_component_wrapper() -> None:
 
     assert PrefetchOffloader.wrap_module is BaseOffloader.wrap_module
     assert offloader.wrap_module(tower, parameter_prefix="visual") is tower
+
+
+def test_uva_embedding_selector_matches_only_the_embedding() -> None:
+    offloader = _selector_only_offloader({"embed_tokens"})
+
+    assert offloader._is_parameter_selected("weight", "embed_tokens")
+    # Decoder-layer parameters are wrapped without a prefix.
+    assert not offloader._is_parameter_selected("mlp.experts.w13_weight")
+    assert not offloader._is_parameter_selected("weight", "embed_tokens_per_layer")

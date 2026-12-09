@@ -981,6 +981,13 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers, get_layer, prefix=f"{prefix}.layers"
         )
+        # The input embedding (shared with the MTP draft) can be kept in
+        # pinned host memory: ``--cpu-offload-gb 1 --cpu-offload-params
+        # embed_tokens``. Wrapped after the layers so an unselective
+        # ``--cpu-offload-gb`` still spends its budget on the layers first.
+        from vllm.model_executor.offloader import get_offloader
+
+        get_offloader().wrap_module(self.embed_tokens, parameter_prefix="embed_tokens")
         self._sm70_hc_moe_dual_partial = (
             vllm_config.kernel_config.sm70_hc_moe_dual_partial
         )

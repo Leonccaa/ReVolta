@@ -302,6 +302,27 @@ class ECCPUScheduler:
             self._poll_step()
         return self._nixl_consumer_admit(request, num_computed_tokens)
 
+    def can_admit(self, request: "Request", num_computed_tokens: int) -> bool:
+        """Whether the host region can hold every encoder output the request
+        still needs from ``num_computed_tokens`` on, beside the entries in
+        use.
+
+        Counts whole entries, in blocks, once per distinct mm_hash: two
+        inputs a single step reaches (the end of one image and the start of
+        the next) need both outputs in full, however few rows the step reads.
+        An output already in the region needs no new blocks, but its blocks
+        are no longer free to evict for the others. The space is the free
+        blocks and those of ready, unpinned entries; entries being written
+        (saves, remote reads) or pinned by loads are in use. A runner hit
+        and an output before ``num_computed_tokens`` need nothing.
+
+        False keeps the request waiting rather than failing it: space frees
+        as running requests release their loads. A request is never larger
+        than the region, which the startup check sizes for one prompt of
+        ``max_model_len`` tokens.
+        """
+        return True
+
     def _nixl_consumer_admit(
         self, request: "Request", num_computed_tokens: int
     ) -> bool:

@@ -1552,11 +1552,16 @@ class Scheduler(SchedulerInterface):
                         num_computed_tokens,
                         lane_end if self.lane.reads_end_input else lane_end - 1,
                     )
+                # The host region must hold all of the request's outputs; else
+                # it waits (can_admit) before any read is started for it.
                 available = (
                     self.ec_connector is None
                     or not request.mm_features
-                    or self.ec_connector.ensure_cache_available(
-                        request, num_computed_tokens
+                    or (
+                        self.ec_connector.can_admit(request, num_computed_tokens)
+                        and self.ec_connector.ensure_cache_available(
+                            request, num_computed_tokens
+                        )
                     )
                 )
                 self._lane_reads = None

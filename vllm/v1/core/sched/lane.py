@@ -39,7 +39,10 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from vllm.config import VllmConfig
-    from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorMetadata
+    from vllm.distributed.ec_transfer.ec_connector.base import (
+        ECConnectorBase,
+        ECConnectorMetadata,
+    )
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
         ReplicaWriteHashes,
     )
@@ -193,6 +196,9 @@ class PrefillLaneScheduler:
         # where a job's outputs for the main path are registered once every
         # rank has reported it.
         self.encoder_cache_manager: EncoderCacheManager | None = None
+        # Set by the scheduler: the EC connector a job loads the outputs it
+        # needs from and, on a producer, saves the ones it encodes to.
+        self.ec_connector: ECConnectorBase | None = None
         # Set by admit: the request waits for a lane slot.
         self.deferred = False
         self.unsupported_reason = lane_unsupported_reason(vllm_config)
@@ -359,6 +365,9 @@ class PrefillLaneScheduler:
             job_id=self._next_job_id,
             new_req=new_req,
             end=num_computed_tokens,
+            ec_metadata=self._ec_meta(
+                request, num_computed_tokens, num_computed_tokens, handover
+            ),
             handover=handover,
         )
         self._next_job_id += 1
@@ -374,6 +383,14 @@ class PrefillLaneScheduler:
         self._pending.append(job)
         self.stats.jobs += 1
         return True
+
+    def _ec_meta(
+        self, request: Request, start: int, end: int, handover: tuple[int, ...]
+    ) -> ECConnectorMetadata | None:
+        """The job's EC loads, and its saves on a producer (build_lane_meta)."""
+        if self.ec_connector is None:
+            return None
+        return self.ec_connector.build_lane_meta(request, start, end, handover)
 
     def _hot_blocks(self, request: Request, end: int) -> int | None:
         """Shared-region IDs to lend a job ending at ``end``: enough for all
@@ -401,24 +418,23 @@ class PrefillLaneScheduler:
             self._hot_ids = []
 
     def issue(
-        self,
-        request: Request,
-        block_ids: tuple[list[int], ...],
-        end: int,
-        ec_metadata: ECConnectorMetadata | None,
+        self, request: Request, block_ids: tuple[list[int], ...], end: int
     ) -> None:
         """Queue the job for the step being scheduled. The request's blocks
         are allocated and its num_computed_tokens is its prefix cache hit."""
         new_req = NewRequestData.from_request(
             request, block_ids, request._all_token_ids
         )
+        handover = self._handover(request, end)
         job = LaneJob(
             job_id=self._next_job_id,
             new_req=new_req,
             end=end,
             host_hot_ids=self._hot_ids,
-            ec_metadata=ec_metadata,
-            handover=self._handover(request, end),
+            ec_metadata=self._ec_meta(
+                request, request.num_computed_tokens, end, handover
+            ),
+            handover=handover,
         )
         self._hold_cached(request, end)
         self._hot_ids = []

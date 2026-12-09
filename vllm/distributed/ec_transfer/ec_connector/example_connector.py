@@ -47,9 +47,12 @@ class MMMeta:
 @dataclass
 class ECExampleConnectorMetadata(ECConnectorMetadata):
     mm_datas: list[MMMeta]
+    # A prefill lane job's outputs to save once encoded (build_lane_meta).
+    saves: list[str]
 
     def __init__(self):
         self.mm_datas = []
+        self.saves = []
 
     def add_mm_data(self, mm_data: MMMeta):
         self.mm_datas.append(mm_data)
@@ -132,6 +135,18 @@ class ECExampleConnector(ECConnectorBase):
             ec_cache = safetensors.torch.load_file(filename, device=device)["ec_cache"]
             encoder_cache[mm_data.mm_hash] = ec_cache
             logger.debug("Success load encoder cache for hash %s", mm_data.mm_hash)
+
+    def save_for_lane(
+        self,
+        encoder_cache: dict[str, "torch.Tensor"],
+        mm_hashes: list[str],
+        metadata: ECExampleConnectorMetadata,
+    ) -> None:
+        """Save the prefill lane's outputs (build_lane_meta's saves), from
+        its own thread and its own encoder cache, as save_caches does the
+        main runner's."""
+        for mm_hash in mm_hashes:
+            self.save_caches(encoder_cache, mm_hash)
 
     def save_caches(self, encoder_cache, mm_hash, **kwargs) -> None:
         """
@@ -269,27 +284,36 @@ class ECExampleConnector(ECConnectorBase):
         self._mm_datas_need_loads[mm_hash] = num_encoder_token
 
     def build_lane_meta(
-        self, request: "Request", start: int, end: int
+        self,
+        request: "Request",
+        start: int,
+        end: int,
+        handover: tuple[int, ...] = (),
     ) -> ECExampleConnectorMetadata | None:
         """Loads for a prefill lane job: the outputs in the shared directory
         that the job reaches, each once. The one at its end is listed too;
-        the lane reads it only when its drafter reads that token's input."""
-        if not self.is_consumer:
-            return None
+        the lane reads it only when its drafter reads that token's input. A
+        producer saves the outputs the job encodes."""
         meta = ECExampleConnectorMetadata()
         seen: set[str] = set()
         for i, feature in enumerate(request.mm_features):
             pos = feature.mm_position
-            if pos.offset > end:
-                break
             mm_hash = feature.identifier
-            if pos.offset + pos.length <= start or mm_hash in seen:
+            if mm_hash in seen or not (
+                i in handover
+                or start < end
+                and pos.offset <= end
+                and pos.offset + pos.length > start
+            ):
                 continue
             seen.add(mm_hash)
-            if self.has_cache_item(mm_hash):
+            if self.is_consumer and self.has_cache_item(mm_hash):
                 num_embeds = request.get_num_encoder_embeds(i)
                 meta.add_mm_data(MMMeta.make_meta(mm_hash, num_embeds))
-        return meta if meta.mm_datas else None
+            elif self.is_producer and (i in handover or pos.offset < end):
+                # Not the one at the end, which only a drafter reads.
+                meta.saves.append(mm_hash)
+        return meta if meta.mm_datas or meta.saves else None
 
     def build_connector_meta(
         self,

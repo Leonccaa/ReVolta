@@ -100,10 +100,14 @@ def lane_takes_multimodal(vllm_config) -> bool:
 
 def lane_encodes_for_main(vllm_config) -> bool:
     """Whether a running multimodal lane also encodes the inputs the main
-    path computes, so the main path keeps no encoder memory. Not with an EC
-    connector: an ec_both instance encodes on the main path when the encoder
-    instance lacks an output, and an EC consumer runs no encoder."""
-    return lane_takes_multimodal(vllm_config) and vllm_config.ec_transfer_config is None
+    path computes, so the main path keeps no encoder memory. With an ec_both
+    connector the lane loads what the connector has and encodes the rest.
+    Not for an EC consumer, which may run no encoder and keeps its loads in
+    host memory, nor for an encoder-only producer."""
+    ec_config = vllm_config.ec_transfer_config
+    return lane_takes_multimodal(vllm_config) and (
+        ec_config is None or ec_config.ec_role == "ec_both"
+    )
 
 
 def prefill_lane_chunk_tokens(vllm_config) -> int:

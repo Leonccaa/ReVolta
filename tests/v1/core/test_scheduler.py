@@ -5514,6 +5514,7 @@ def test_ec_consumer_cannot_admit_two_images_over_cpu_capacity(make_ec_cpu_sched
 def _ec_lane_scheduler(make_ec_cpu_scheduler, ec_role, **lane):
     from vllm.config import PrefillLaneConfig
     from vllm.v1.core.sched.lane import PrefillLaneScheduler
+    from vllm.v1.lane import lane_encodes_for_main
 
     scheduler, delegate = make_ec_cpu_scheduler(ec_role, cpu_blocks=8)
     config = PrefillLaneConfig(
@@ -5530,6 +5531,10 @@ def _ec_lane_scheduler(make_ec_cpu_scheduler, ec_role, **lane):
         mamba_state_block_size=16,
         use_eagle=False,
     )
+    # As the scheduler wires its own lane.
+    scheduler.lane.ec_connector = scheduler.ec_connector
+    if lane_encodes_for_main(scheduler.vllm_config):
+        scheduler.lane.encoder_cache_manager = scheduler.encoder_cache_manager
     return scheduler, delegate
 
 
@@ -5539,6 +5544,124 @@ def _lane_step(scheduler):
         output, ModelRunnerOutput(req_ids=[], req_id_to_index={})
     )
     return output
+
+
+def _lane_report_step(scheduler, job_id, completed_saves=()):
+    """A step whose worker output reports the lane job finished on every
+    rank and the CPU saves that have landed."""
+    from vllm.v1.lane.jobs import LaneReport
+
+    output = scheduler.schedule()
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=[],
+            req_id_to_index={},
+            lane_report=LaneReport(finished={job_id}),
+            ec_connector_output=ECConnectorOutput(
+                ec_connector_worker_meta=ECCPUWorkerMetadata(
+                    completed_saves=list(completed_saves)
+                )
+            ),
+        ),
+    )
+    return output
+
+
+def _main_step(scheduler, request):
+    """A main-path step for ``request``: it encodes and loads nothing."""
+    output = scheduler.schedule()
+    assert request.request_id in output.num_scheduled_tokens
+    assert not output.scheduled_encoder_inputs
+    assert not output.ec_connector_metadata.loads
+    assert not output.ec_connector_metadata.saves
+    scheduler.update_from_output(
+        output,
+        ModelRunnerOutput(
+            req_ids=[request.request_id],
+            req_id_to_index={request.request_id: 0},
+            sampled_token_ids=[[7]],
+        ),
+    )
+    manager = scheduler.encoder_cache_manager
+    assert 0 <= manager.num_free_slots <= manager.cache_size
+
+
+def test_ec_both_lane_saves_what_it_encodes_and_hands_over(make_ec_cpu_scheduler):
+    """On an ec_both instance the lane encodes for the main path too. A job
+    gets CPU blocks for the outputs it encodes, in its part and for the main
+    path, each once; once the saves land, the connector has them for the
+    next request (or another instance). The main path encodes, loads and
+    saves nothing, and its encoder cache stays within its size."""
+    scheduler, delegate = _ec_lane_scheduler(make_ec_cpu_scheduler, "ec_both")
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=1000,
+        max_tokens=1,
+        mm_hashes_list=[["lane", "main"]],
+        mm_positions=[
+            [PlaceholderRange(offset=100, length=4), PlaceholderRange(996, 4)]
+        ],
+    )
+    scheduler.add_request(request)
+
+    output = _lane_step(scheduler)
+    (job,) = output.lane_jobs
+    assert job.handover == (1,)
+    assert set(job.ec_metadata.saves) == {"lane", "main"}
+    assert not job.ec_metadata.loads
+    assert not output.scheduled_encoder_inputs
+    assert not output.ec_connector_metadata.saves
+    # Saved once: another job for the same outputs saves (and loads) none.
+    assert delegate.build_lane_meta(request, 0, 999, (1,)) is None
+
+    _lane_report_step(scheduler, job.job_id, completed_saves=["lane", "main"])
+    _main_step(scheduler, request)
+    assert delegate.has_cache_item("lane") and delegate.has_cache_item("main")
+
+    # The consumer side of the connector now loads them.
+    (again,) = create_requests(
+        num_requests=1,
+        num_tokens=1000,
+        mm_hashes_list=[["lane", "main"]],
+        mm_positions=[
+            [PlaceholderRange(offset=100, length=4), PlaceholderRange(996, 4)]
+        ],
+        req_ids=["again"],
+    )
+    meta = delegate.build_lane_meta(again, 0, 999, (1,))
+    assert set(meta.loads) == {"lane", "main"} and not meta.saves
+
+
+def test_ec_both_job_that_only_encodes_loads_what_the_connector_has(
+    make_ec_cpu_scheduler,
+):
+    """A prompt the lane does not prefill (prompt logprobs) on an ec_both
+    instance: a job that only encodes loads the output the CPU cache has and
+    hands it over; the main path loads nothing itself and encodes nothing
+    (the hard check does not fire)."""
+    scheduler, delegate = _ec_lane_scheduler(make_ec_cpu_scheduler, "ec_both")
+    delegate._cache.alloc("image", 4, (4, 768))
+    delegate._cache.mark_ready("image")
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=200,
+        max_tokens=1,
+        prompt_logprobs=1,
+        mm_hashes_list=[["image"]],
+        mm_positions=[[PlaceholderRange(offset=100, length=4)]],
+    )
+    scheduler.add_request(request)
+
+    output = _lane_step(scheduler)
+    (job,) = output.lane_jobs
+    assert job.end == 0 and job.handover == (0,)
+    assert set(job.ec_metadata.loads) == {"image"} and not job.ec_metadata.saves
+    assert not output.ec_connector_metadata.loads
+    assert not output.scheduled_encoder_inputs
+
+    _lane_report_step(scheduler, job.job_id)
+    _main_step(scheduler, request)
 
 
 @pytest.mark.parametrize(

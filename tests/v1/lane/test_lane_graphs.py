@@ -225,6 +225,7 @@ def test_jobs_run_graphs_on_the_full_tier_only(monkeypatch):
         end_job=lambda job_id: None,
         hold_encoder_outputs=lambda job: None,
         load_encoder_outputs=lambda job_id, hi: None,
+        save_encoder_outputs=lambda job_id: None,
         free_encoder_outputs=lambda job_id, before=None: None,
         _remove_request=lambda req_id: True,
     )

@@ -264,6 +264,38 @@ class ECCPUWorker:
         self._save_bytes += total_bytes
         self._save_mm_hashes.append(mm_hash)
 
+    def save_batch(
+        self,
+        encoder_cache: dict[str, torch.Tensor],
+        mm_hashes: list[str],
+        connector_metadata: ECCPUConnectorMetadata,
+    ) -> None:
+        """Save and flush ``mm_hashes`` in a batch of their own (the prefill
+        lane's, from its thread), leaving the batch a step may have open as
+        it is: that one is sized for the step's saves and flushed behind its
+        compute stream. The completions reach the scheduler with the main
+        runner's next worker metadata."""
+        step_batch = (
+            self._save_bufs,
+            self._save_stream,
+            self._save_count,
+            self._save_bytes,
+            self._save_mm_hashes,
+        )
+        self._save_bufs = self._save_stream = None
+        self._save_count = self._save_bytes = 0
+        self._save_mm_hashes = []
+        for mm_hash in mm_hashes:
+            self.save_caches(encoder_cache, mm_hash, connector_metadata)
+        self.flush_saves()
+        (
+            self._save_bufs,
+            self._save_stream,
+            self._save_count,
+            self._save_bytes,
+            self._save_mm_hashes,
+        ) = step_batch
+
     def flush_saves(self) -> None:
         """Flush all accumulated saves in a single swap_blocks_batch call.
 

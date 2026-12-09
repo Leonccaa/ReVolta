@@ -65,7 +65,7 @@ class PrefillLaneConfig:
     """For debugging, not kept long term: ``{"multimodal": false}`` keeps
     prompts with images or video on the main path while the lane still takes
     long text. None takes the model profile's value (on for Qwen4-35B-A3B and
-    Qwen3.8 Flash-Next, except on an EC producer), else off. The behaviour is
+    Qwen3.8 Flash-Next), else off. The behaviour is
     in docs/prefill-lane.md, "Images and video"."""
 
     multimodal_max_jobs: int | None = Field(default=None, ge=1)
@@ -247,15 +247,9 @@ class PrefillLaneConfig:
     needs more at startup, it is disabled on every rank and the log gives
     the measured amount to set here."""
 
-    def resolve(
-        self, profile_defaults: dict[str, Any], ec_producer: bool = False
-    ) -> None:
+    def resolve(self, profile_defaults: dict[str, Any]) -> None:
         """Fill the unset fields from the model profile, then the built-in
-        defaults. Explicit values are kept. On an EC producer the profile does
-        not turn ``multimodal`` on: the lane does not yet save what it encodes
-        to the connector, nor encode for an ``ec_both`` main path."""
-        if ec_producer:
-            profile_defaults = {**profile_defaults, "multimodal": False}
+        defaults. Explicit values are kept."""
         if self.enabled is None:
             self.enabled_by_default = True
         for name, default in _BUILTIN_DEFAULTS.items():

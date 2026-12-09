@@ -632,13 +632,21 @@ class ECCPUScheduler:
             )
         return (shape[0], shape[1]), blocks
 
-    def _prepare_save(self, feature: "MultiModalFeatureSpec") -> None:
+    def _prepare_save(
+        self,
+        feature: "MultiModalFeatureSpec",
+        saves: dict[str, list[int]] | None = None,
+    ) -> None:
+        """Allocate CPU blocks for an output not in the CPU cache, to be saved
+        by the main runner's step, or by a prefill lane job (``saves``)."""
         mm_hash = feature.identifier
         if self._is_producer and self._cache.get(mm_hash) is None:
             shape = self._producer_shape(feature)
             entry = self._cache.alloc(mm_hash, self._num_blocks(shape), shape)
             if entry is not None:
-                self._pending_saves[mm_hash] = list(entry.block_ids)
+                if saves is None:
+                    saves = self._pending_saves
+                saves[mm_hash] = list(entry.block_ids)
 
     def update_state_after_alloc(self, request: "Request", index: int) -> None:
         feature = request.mm_features[index]
@@ -671,33 +679,52 @@ class ECCPUScheduler:
                     )
 
     def build_lane_meta(
-        self, request: "Request", start: int, end: int
+        self,
+        request: "Request",
+        start: int,
+        end: int,
+        handover: tuple[int, ...] = (),
     ) -> ECCPUConnectorMetadata | None:
-        """Loads for a prefill lane job, which has an encoder cache of its
-        own: each output in the CPU cache is pinned under a transfer id of its
-        own, apart from the loads the main runner's cache holds. The lane
-        releases each once it has passed it, also when host resident, so the
-        acknowledgements are expected from dispatch on."""
-        if not self._is_consumer:
-            return None
+        """Loads and saves for a prefill lane job, which has an encoder cache
+        of its own: each output in the CPU cache is pinned under a transfer id
+        of its own, apart from the loads the main runner's cache holds. The
+        lane releases each once it has passed it, also when host resident, so
+        the acknowledgements are expected from dispatch on. A producer gets
+        CPU blocks for the outputs the job encodes (_prepare_save), which the
+        lane saves before it lets go of them."""
         loads: dict[str, tuple[int, list[int], tuple[int, int]]] = {}
-        for feature in request.mm_features:
+        saves: dict[str, list[int]] = {}
+        misses: list[MultiModalFeatureSpec] = []
+        seen: set[str] = set()
+        for i, feature in enumerate(request.mm_features):
             pos = feature.mm_position
-            if pos.offset > end:
-                break
             mm_hash = feature.identifier
-            if pos.offset + pos.length <= start or mm_hash in loads:
+            if mm_hash in seen or not (
+                i in handover
+                or start < end
+                and pos.offset <= end
+                and pos.offset + pos.length > start
+            ):
                 continue
+            seen.add(mm_hash)
             entry = self._cache.get(mm_hash)
-            if entry is None or not entry.ready:
-                continue
-            assert entry.shape is not None
-            self._cache.pin(mm_hash)
-            transfer_id = self._next_transfer_id
-            self._next_transfer_id += 1
-            loads[mm_hash] = (transfer_id, list(entry.block_ids), entry.shape)
-            self._load_acks[transfer_id] = (mm_hash, self._expected_load_reports)
-        return ECCPUConnectorMetadata(loads=loads) if loads else None
+            if self._is_consumer and entry is not None and entry.ready:
+                assert entry.shape is not None
+                self._cache.pin(mm_hash)
+                transfer_id = self._next_transfer_id
+                self._next_transfer_id += 1
+                loads[mm_hash] = (transfer_id, list(entry.block_ids), entry.shape)
+                self._load_acks[transfer_id] = (mm_hash, self._expected_load_reports)
+            elif i in handover or pos.offset < end:
+                # Not the one at the end, which only a drafter reads.
+                misses.append(feature)
+        # Pin all loads first, as the main path does: an allocation may
+        # evict a ready entry not yet pinned.
+        for feature in misses:
+            self._prepare_save(feature, saves)
+        if not loads and not saves:
+            return None
+        return ECCPUConnectorMetadata(loads=loads, saves=saves)
 
     def _release(self, mm_hash: str) -> None:
         transfer_id = self._resident.pop(mm_hash)

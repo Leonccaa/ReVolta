@@ -298,12 +298,18 @@ class ECConnectorBase(ABC):
         pass
 
     def build_lane_meta(
-        self, request: "Request", start: int, end: int
+        self,
+        request: "Request",
+        start: int,
+        end: int,
+        handover: tuple[int, ...] = (),
     ) -> ECConnectorMetadata | None:
         """Pin the request's encoder outputs that a prefill lane job over
         tokens [start, end) reaches (and the one starting at ``end``, for the
-        drafter's lookahead), and return the metadata its runner loads them
-        with; None leaves them to the lane's own encoder. The loads are
+        drafter's lookahead), and the inputs it encodes for the main path
+        (``handover``), and return the metadata its runner loads them with;
+        None leaves them to the lane's own encoder. A producer also lists the
+        outputs the job encodes, which the lane saves. The loads and saves are
         reported through the main runner's worker metadata, as its own."""
         return None
 

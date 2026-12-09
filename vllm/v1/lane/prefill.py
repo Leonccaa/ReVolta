@@ -429,6 +429,9 @@ class PrefillLaneRunner(GPUModelRunner):
             if budget
             else 0
         )
+        # The main path's encoder cache, for when the lane stops late
+        # (check_main_path_encoder).
+        self.main_encoder_cache_rows = budget.encoder_cache_size if budget else 0
 
     def held_encoder_rows(self, chunk_tokens: int, jobs: int) -> int:
         """The most encoder output rows ``jobs`` multimodal jobs hold while
@@ -1366,9 +1369,8 @@ class PrefillLane:
         model_config = self.main.model_config
         dtype = model_config.dtype
         assert isinstance(dtype, torch.dtype)
-        budget = MultiModalBudget(self.main.vllm_config, MULTIMODAL_REGISTRY)
         cache = (
-            budget.encoder_cache_size
+            self.runner.main_encoder_cache_rows
             * model_config.get_inputs_embeds_size()
             * dtype.itemsize
         )

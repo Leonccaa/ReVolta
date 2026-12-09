@@ -931,3 +931,105 @@ def test_jobs_that_only_encode_count_against_multimodal_max_jobs(monkeypatch):
 
     jobs = _step(scheduler).lane_jobs
     assert [job.new_req.req_id for job in jobs] == ["a", "b"]
+
+
+def test_prefill_waits_for_an_output_another_job_is_writing(monkeypatch):
+    """Another request's job is writing X: a request the lane would prefill
+    over X waits for that save beside the queue rather than encode X again,
+    then takes the lane and loads it."""
+    scheduler, lane, host = _encoding_to_host(
+        monkeypatch, lane_kwargs={"max_jobs": 2, "multimodal_max_jobs": 2}
+    )
+    from vllm.multimodal.inputs import PlaceholderRange
+
+    first = _images("first", ["X"])
+    (second,) = create_requests(
+        1,
+        num_tokens=MIN_TOKENS,
+        max_tokens=100,
+        req_ids=["second"],
+        mm_hashes_list=[["X", "Y"]],
+        mm_positions=[
+            [PlaceholderRange(offset=100, length=20), PlaceholderRange(150, 20)]
+        ],
+    )
+    assert lane.encode_first(first, 0)
+    assert lane.admit(second, 0) is None and lane.deferred
+
+    _ready(host, "X")
+    assert lane.admit(second, 0) is not None and not lane.deferred
+
+
+def _whole_request_fits(host):
+    """The host region's admission by whole entries (the connector's
+    can_admit): what the request still lacks fits in the free blocks and
+    those of ready, unpinned entries other than its own."""
+
+    def can_admit(request, num_computed_tokens):
+        cache = host._cache
+        needed = taken = 0
+        seen: set[str] = set()
+        for feature in request.mm_features:
+            pos = feature.mm_position
+            mm_hash = feature.identifier
+            if mm_hash in seen or pos.offset + pos.length <= num_computed_tokens:
+                continue
+            seen.add(mm_hash)
+            entry = cache.get(mm_hash)
+            if entry is None:
+                needed += host._num_blocks(host._producer_shape(feature))
+            elif entry.evictable:
+                taken += len(entry.block_ids)
+        available = len(cache._free_blocks) + cache._evictable_block_count
+        return needed <= available - taken
+
+    return can_admit
+
+
+def test_requests_short_of_room_wait_without_pins(monkeypatch):
+    """Four blocks; a running request R pins two. A and B each have one
+    ready output and lack one of three blocks, which fits on its own but not
+    now. Admitted as the scheduler does (can_admit, then encode_first),
+    neither pins its ready output while it waits, so once R finishes A
+    takes the room and B waits for it (no request holds part of it)."""
+    from vllm.multimodal.inputs import PlaceholderRange
+
+    scheduler, lane, host = _encoding_to_host(
+        monkeypatch,
+        num_blocks=4,
+        lane_kwargs={"max_jobs": 2, "multimodal_max_jobs": 2},
+    )
+    monkeypatch.setattr(host, "can_admit", _whole_request_fits(host))
+    for mm_hash in ("r1", "r2", "a1", "b1"):
+        host._cache.alloc(mm_hash, 1, (HOST_ROWS, 32))
+    _ready(host, "r1", "r2", "a1", "b1")
+    running = _images("R", ["r1", "r2"])
+    host.pin_request(running, 0)
+    a, b = create_requests(
+        2,
+        num_tokens=300,
+        max_tokens=100,
+        req_ids=["A", "B"],
+        mm_hashes_list=[["a1", "a2"], ["b1", "b2"]],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=100, length=HOST_ROWS),
+                PlaceholderRange(offset=150, length=3 * HOST_ROWS),
+            ]
+        ]
+        * 2,
+    )
+
+    def admit(request):
+        return host.can_admit(request, 0) and lane.encode_first(request, 0)
+
+    assert not admit(a) and not admit(b)
+    assert not host._request_pins.get("A") and not host._request_pins.get("B")
+    assert not lane.take_jobs()
+
+    host.request_finished(running)
+    assert admit(a) and not lane.deferred
+    (job,) = lane.take_jobs()
+    assert list(job.ec_metadata.saves) == ["a2"]
+    assert host._request_pins["A"] == {"a1"}
+    assert not admit(b) and not host._request_pins.get("B")

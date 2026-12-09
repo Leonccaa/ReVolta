@@ -2718,6 +2718,8 @@ class EngineArgs:
             cpu_kv_bytes=cpu_kv_offload_bytes(config)
             * parallel_config.data_parallel_size_local,
             config=config if current_platform.is_cuda() else None,
+            local_worker_count=parallel_config.local_world_size
+            * parallel_config.data_parallel_size_local,
         )
 
         return config

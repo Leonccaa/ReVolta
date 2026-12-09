@@ -52,7 +52,6 @@ from vllm.v1.core.sched.output import (
 )
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.lane import (
-    lane_encodes_for_main,
     lane_takes_multimodal,
     lane_unsupported_reason,
     prefill_lane_chunk_limits,
@@ -397,12 +396,6 @@ class PrefillLaneRunner(GPUModelRunner):
         self._job_ec_pending: dict[int, dict[str, tuple[int, Any]]] = {}
         self._job_ec_loads: dict[int, dict[str, int]] = {}
         self._job_ec_saves: dict[int, tuple[Any, set[str]]] = {}
-        # The outputs finished jobs encoded for the main path, by job, until
-        # the main thread takes them (take_handover).
-        self._handover: dict[int, dict[str, torch.Tensor]] = {}
-        # The lane is the instance's encoder: what a job encodes for the main
-        # path goes only to the EC connector's host region.
-        self.encodes_to_host = lane_encodes_for_main(main.vllm_config)
         # GPUModelRunner.__init__ installs a fresh process-wide offloader; the
         # main runner's stays in place.
         offloader = get_offloader()
@@ -883,6 +876,14 @@ class PrefillLaneRunner(GPUModelRunner):
         else:
             for mm_hash, load in loads.items():
                 self._job_ec_loads[job_id][mm_hash] = load[0]
+            # An output another job holds stays as it is (that job may hold
+            # it on GPU, without a pin of its own on the host blocks); this
+            # job's load is still released when it passes it.
+            assert self.encoder_cache is not None
+            cached = self.encoder_cache.encoder_outputs
+            loads = {h: load for h, load in loads.items() if h not in cached}
+            if not loads:
+                return
             meta = ECCPUConnectorMetadata(loads=loads)
         self._ec_load(meta)
 
@@ -916,11 +917,13 @@ class PrefillLaneRunner(GPUModelRunner):
             self._ec_load(ECCPUConnectorMetadata(releases=list(releases)))
 
     def hand_over_encoder_outputs(self, job: LaneJob) -> None:
-        """Encode the inputs the job encodes for the main path that the
-        lane's cache lacks (those past its end), a budget at a time, save
-        them, and keep all of them for the main thread (take_handover) unless
-        the lane is the instance's encoder. Runs on the job's last stream,
-        before the job lets go of its outputs."""
+        """Encode the inputs a job that only encodes is for (those the lane's
+        cache lacks), a budget at a time, saving each batch to the EC
+        connector's host region and letting go of it before the next: the
+        lane holds at most one budget of them, which its memory profile
+        counts (lane_peak_with_encoder). The main path loads them from the
+        host region once the saves have landed. Runs on the job's last
+        stream, before the job lets go of its outputs."""
         if not job.handover:
             return
         # Those the EC connector has are loaded instead.
@@ -933,31 +936,27 @@ class PrefillLaneRunner(GPUModelRunner):
         encoder_cache.add_request(req_id, new_req.mm_features)
         cached = encoder_cache.encoder_outputs
         features = new_req.mm_features
-        batch: list[int] = []
+        batches: list[list[int]] = [[]]
         used = 0
         for i in job.handover:
             if features[i].identifier in cached:
                 continue
             num_embeds = features[i].mm_position.get_num_embeds()
-            if batch and used + num_embeds > self.encoder_budget:
-                self.model_state.execute_mm_encoder({req_id: batch})
-                batch, used = [], 0
-            batch.append(i)
+            if batches[-1] and used + num_embeds > self.encoder_budget:
+                batches.append([])
+                used = 0
+            batches[-1].append(i)
             used += num_embeds
-        if batch:
-            self.model_state.execute_mm_encoder({req_id: batch})
-        self.save_encoder_outputs(job.job_id)
-        outputs = {
-            features[i].identifier: cached[features[i].identifier] for i in job.handover
-        }
-        # When the lane is the instance's encoder, the main path loads them
-        # from the EC connector's host region once the saves have landed.
-        if not self.encodes_to_host:
-            self._handover[job.job_id] = outputs
-        # Those past the job's end are the main path's alone.
-        for mm_hash in outputs:
-            if not any(mm_hash in e for e in self._job_encoder_ends.values()):
-                encoder_cache.free_encoder_cache(mm_hash)
+        for batch in batches:
+            if batch:
+                self.model_state.execute_mm_encoder({req_id: batch})
+            self.save_encoder_outputs(job.job_id)
+            # The save's copy keeps its source alive (record_stream). Those
+            # another job holds stay for it.
+            for i in batch:
+                mm_hash = features[i].identifier
+                if not any(mm_hash in e for e in self._job_encoder_ends.values()):
+                    encoder_cache.free_encoder_cache(mm_hash)
 
     def save_encoder_outputs(self, job_id: int) -> None:
         """Save, through the EC connector, the job's outputs to save
@@ -1355,6 +1354,35 @@ class PrefillLane:
             format_gib(lane.activation_peak),
         )
         return lane
+
+    def check_main_path_encoder(self) -> None:
+        """The lane stopped after the KV cache was sized without the main
+        path's encoder memory (lane_encodes_for_main): from now on the main
+        path encodes, in the memory the lane's activation peak kept out of
+        the KV cache. Start-up fails, on every rank alike, when that is less
+        than the main path's encoder peak (encoder_peak_bytes, measured at
+        its per-step budget) plus its encoder cache (encoder_cache_size
+        rows)."""
+        model_config = self.main.model_config
+        dtype = model_config.dtype
+        assert isinstance(dtype, torch.dtype)
+        budget = MultiModalBudget(self.main.vllm_config, MULTIMODAL_REGISTRY)
+        cache = (
+            budget.encoder_cache_size
+            * model_config.get_inputs_embeds_size()
+            * dtype.itemsize
+        )
+        need = self.encoder_peak_bytes + cache
+        if _any_rank(self.activation_peak < need):
+            raise RuntimeError(
+                "Prefill lane stopped after the KV cache was sized without "
+                "the main path's encoder memory, and the "
+                f"{format_gib(self.activation_peak)} GiB it leaves is less "
+                "than the main path needs to encode images and video: "
+                f"{format_gib(self.encoder_peak_bytes)} GiB encoder peak plus "
+                f"{format_gib(cache)} GiB encoder cache. Start with "
+                f"{_LANE_OFF}, or fix what stopped the lane (logged above)."
+            )
 
     def release_reserve(self) -> None:
         """Give the memory held for after the KV cache back to the allocator."""

@@ -2328,7 +2328,6 @@ def _mm_runner(encoded, budget=1000, mtp=False):
         _job_ec_loads={},
         _job_ec_saves={},
         _handover={},
-        encodes_to_host=False,
         ec_steps=[],
     )
     for name in (
@@ -2682,25 +2681,59 @@ def test_lane_saves_what_it_encodes():
 
 def test_lane_that_is_the_instance_encoder_writes_to_the_host_region_only():
     """When the lane is the instance's encoder, a job that only encodes
-    encodes its inputs a budget at a time, saves them to the EC connector's
-    host region: the main path loads them from the region once the saves
-    have landed. The lane lets go of its own references."""
+    encodes its inputs a budget at a time, saves each batch to the EC
+    connector's host region and lets go of it before the next (the lane
+    holds one budget of them), and keeps nothing for the main thread: the
+    main path loads them from the region once the saves have landed."""
     from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
         ECCPUConnectorMetadata,
     )
 
     encoded: list[list[int]] = []
     runner = _mm_runner(encoded, budget=150)
-    runner.encodes_to_host = True
     req = _mm_req([("a", 100, 100), ("b", 300, 100)])
     req.num_computed_tokens = 50
     job = _mm_job(4, req, 50, handover=(0, 1))
     job.ec_metadata = ECCPUConnectorMetadata(saves={"a": [0], "b": [1]})
     runner.hold_encoder_outputs(job)
+    cache = runner.encoder_cache.encoder_outputs
+    held = []
+    execute = runner.model_state.execute_mm_encoder
+
+    def execute_mm_encoder(batch):
+        held.append(sorted(cache))
+        execute(batch)
+
+    runner.model_state.execute_mm_encoder = execute_mm_encoder
 
     runner.hand_over_encoder_outputs(job)
-    runner.free_encoder_outputs(4)
 
+    # Each batch was saved and let go of before the next was encoded.
     assert encoded == [[0], [1]]
-    assert [sorted(saved) for saved in runner.ec_saves] == [["a", "b"]]
+    assert held == [[], []]
+    assert runner.ec_saves == [["a"], ["b"]]
+    assert not cache
+    runner.free_encoder_outputs(4)
     assert not runner.encoder_cache.encoder_outputs
+
+
+def test_lane_load_keeps_an_output_another_job_holds():
+    """multimodal_max_jobs=2: job A encoded X and still needs it (its GPU
+    output; A holds no pin on X's host blocks). Job B's load of X does not
+    replace A's output, and B still releases its load once it passes X, so
+    A never reads host blocks B's release lets go of."""
+    runner = _mm_runner([])
+    cache = runner.encoder_cache.encoder_outputs
+    req_a = _mm_req([("x", 0, 100), ("x", 600, 100)], req_id="A")
+    req_b = _mm_req([("x", 0, 100)], req_id="B")
+    runner.hold_encoder_outputs(_mm_job(1, req_a, 999))
+    cache["x"] = "a-gpu"
+    runner.hold_encoder_outputs(_mm_job(2, req_b, 999, ec_loads={"x": 7}))
+
+    runner.load_encoder_outputs(2, 200)
+    assert cache["x"] == "a-gpu" and not runner.ec_steps
+    runner.free_encoder_outputs(2)
+    assert runner.ec_steps[-1].releases == [7] and not runner.ec_steps[-1].loads
+    assert cache["x"] == "a-gpu"
+    runner.free_encoder_outputs(1)
+    assert not cache

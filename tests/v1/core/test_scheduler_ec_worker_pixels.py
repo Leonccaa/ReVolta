@@ -88,6 +88,8 @@ def _add_encoding_lane(monkeypatch, scheduler, running):
     monkeypatch.setattr(lane, "admit", lambda *_: None)
     monkeypatch.setattr(lane, "encode_first", lambda *_: False)
     scheduler.lane = lane if running else None
+    if running:
+        monkeypatch.setattr(scheduler.ec_connector, "has_cache_item", lambda *_: True)
 
 
 def test_consumer_without_vit_sends_workers_no_pixels(monkeypatch, tmp_path):

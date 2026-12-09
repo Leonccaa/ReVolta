@@ -75,6 +75,8 @@ def test_native_gdn_prefill_workspace_reuse(
     monkeypatch, local_gdn_model, native_gdn_workspace, runner_v2, tp, lane
 ):
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", str(int(runner_v2)))
+    # The MRV2 CPU tests' setup: the config check, not a kernel, needs Triton.
+    monkeypatch.setattr("vllm.config.vllm.HAS_TRITON", True)
     config = create_vllm_config(
         model_name=local_gdn_model, dtype=torch.float16, max_num_batched_tokens=256
     )

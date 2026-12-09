@@ -770,6 +770,7 @@ def union_gather_bytes(
     max_tokens: int | None = None,
     *,
     reader_reserved: bool = False,
+    grouped_plan: bool = True,
 ) -> int:
     """Per-worker device bytes of the selection-union gather union path (prefill
     transients) for steps of up to ``max_tokens`` rows (None: the largest
@@ -777,11 +778,16 @@ def union_gather_bytes(
     cached plan workspace and scratch (``union_reader_resident_bytes``),
     which the caller's stream already holds for that many rows from before
     the KV budget (the prefill lane's ``reserve_lane_buffers``, counted in
-    its warm-up residual); the per-call row copies stay billed."""
+    its warm-up residual); the per-call row copies stay billed.
+    ``grouped_plan=False`` leaves out the grouped page4 plan workspace, which
+    the main path creates when profiling, before the KV budget
+    (``GPUModelRunner.profile_run``)."""
     bill = _union_gather_bill(geometry, max_num_seqs, max_tokens)
     if reader_reserved:
         for key in _UNION_READER_RESIDENT:
             del bill[key]
+    elif not grouped_plan:
+        del bill["grouped_plan_workspace"]
     return sum(bill.values())
 
 
@@ -847,7 +853,9 @@ def plan_long_context_capacity(
         # selection-union gather union windows: page-size-4 table, window output copies
         # and the
         # grouped workspace growth are prefill transients next to staging.
-        staging += union_gather_bytes(geometry, max_num_seqs)
+        # The main path's grouped plan is made when profiling, before this
+        # budget (GPUModelRunner.profile_run): not billed twice.
+        staging += union_gather_bytes(geometry, max_num_seqs, grouped_plan=False)
         if lane_view:
             # The lane view's own transients, beside the main path's: one
             # request of one lane chunk; the lane runs one forward at a time.

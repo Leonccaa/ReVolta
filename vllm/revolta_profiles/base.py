@@ -169,3 +169,9 @@ class RevoltaModelProfile:
     def mm_limits_default(cls) -> dict[str, int] | None:
         """Per-prompt counts for omitted modalities; None leaves them unset."""
         return None
+
+    @classmethod
+    def mm_video_num_frames_default(cls) -> int | None:
+        """Video frames to sample unless ``--media-io-kwargs`` sets
+        ``num_frames``; None keeps the video loader's default."""
+        return None

@@ -190,7 +190,7 @@ If the startup log shows `CUDA graphs took … more than the reserve the KV cach
 
 | Option | Type | Reference value | Default on V100 | Since | Status | Effect and trade-offs |
 | --- | --- | --- | --- | --- | --- | --- |
-| `--limit-mm-per-prompt` | JSON | `{"image": 16, "video": 1}` | 16 images, 1 video | upstream | stable | Media items per request. A modality left out keeps its default. A lower image count leaves more host memory for bursts of large images. |
+| `--limit-mm-per-prompt` | JSON | `{"image": 128, "video": 1}` | 128 images, 1 video (Hy4-flash: 16 images) | upstream | stable | Media items per request, counted when the request arrives; the context and the media budgets in [Multimodal input limits](multimodal.md) bound it first. A modality left out keeps its default. A lower image count leaves more host memory for bursts of large images. |
 
 Image resizing, video frames and per-request media budgets are in [Multimodal input limits](multimodal.md).
 

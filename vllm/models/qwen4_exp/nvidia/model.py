@@ -1966,6 +1966,10 @@ class Qwen4ExpForCausalLM(
 # Out-of-the-box image budget: 1024 x 1024 in area, against the checkpoint's
 # 16,777,216 pixels. An explicit max_pixels or size.longest_edge replaces it.
 DEFAULT_IMAGE_MAX_PIXELS = 1024 * 1024
+# Out-of-the-box video budget, all frames together: the profiles' 4 frames of
+# at most 1 MP each (about 2,048 tokens), against the checkpoint's 25,165,824
+# pixels (12,288 tokens). It sizes the startup encoder profile.
+DEFAULT_VIDEO_MAX_PIXELS = 4 * 1024 * 1024
 
 
 class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
@@ -1977,13 +1981,23 @@ class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
         mm_kwargs: Mapping[str, object],
     ) -> dict[str, Any]:
         merged = super()._merge_and_resolve_mm_processor_kwargs(mm_kwargs)
+        operator = super()._merge_and_resolve_mm_processor_kwargs({})
+        processor = self.get_hf_processor()
         apply_default_max_pixels(
             merged,
-            super()._merge_and_resolve_mm_processor_kwargs({}),
+            operator,
             "images_kwargs",
-            self.get_hf_processor().image_processor.size,
+            processor.image_processor.size,
             DEFAULT_IMAGE_MAX_PIXELS,
             "Qwen4Exp image",
+        )
+        apply_default_max_pixels(
+            merged,
+            operator,
+            "videos_kwargs",
+            processor.video_processor.size,
+            DEFAULT_VIDEO_MAX_PIXELS,
+            "Qwen4Exp video",
         )
         return merged
 

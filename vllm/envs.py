@@ -218,7 +218,7 @@ if TYPE_CHECKING:
     VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB: int = 256
     VLLM_MAX_MEDIA_REQUEST_BYTES: int = 268435456
     VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES: int = 536870912
-    VLLM_MAX_MEDIA_REQUEST_ITEMS: int = 32
+    VLLM_MAX_MEDIA_REQUEST_ITEMS: int = 129
     VLLM_MAX_IMAGE_PIXELS: int = 16777216
     VLLM_MAX_VIDEO_FRAMES: int = 64
     VLLM_IMAGE_FETCH_TIMEOUT: int = 5
@@ -2860,14 +2860,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
         user_visible=True,
     ),
     "VLLM_MAX_MEDIA_REQUEST_ITEMS": env_var(
-        lambda: int(os.getenv("VLLM_MAX_MEDIA_REQUEST_ITEMS", "32")),
+        lambda: int(os.getenv("VLLM_MAX_MEDIA_REQUEST_ITEMS", "129")),
         description=(
             "Maximum total raw media items per request, shared across modalities."
-            " Zero disables the limit."
+            " Zero disables the limit. The default holds the 128 images and 1 video"
+            " the Flash-Next and Qwen4-35B-A3B profiles allow."
         ),
         category="configuration",
-        declared_default="32",
-        effective_default="32",
+        declared_default="129",
+        effective_default="129",
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=True,

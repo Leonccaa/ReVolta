@@ -291,12 +291,19 @@ def test_long_image_fits_startup_budget(info_factory, kwargs, size, grid):
     assert _admitted(info, grid[1] * grid[2] // 4)
 
 
-def test_video_unchanged(info_factory):
+def test_video_default(info_factory):
     info = info_factory({})
     p = info.get_hf_processor()
     assert p.image_processor.size["longest_edge"] == 16777216
     assert p.video_processor.size == {"longest_edge": 25165824, "shortest_edge": 4096}
-    assert "videos_kwargs" not in info._merge_and_resolve_mm_processor_kwargs({})
+    videos = info._merge_and_resolve_mm_processor_kwargs({})["videos_kwargs"]
+    assert videos["size"] == {"longest_edge": 4194304, "shortest_edge": 4096}
+    # Four frames of at most 1 MP: the startup estimate and a real video.
+    assert info.get_max_video_tokens(524288, {"video": 1}) == 2048
+    t, h, w = _video_grid(info, 4, 1088, 1920)[0]
+    assert t * h * w // 4 <= 2048
+    # The checkpoint's budget, set explicitly.
+    info = info_factory({"videos_kwargs": {"max_pixels": 25165824}})
     assert info.get_max_video_tokens(524288, {"video": 1}) == 12288
 
 
@@ -331,7 +338,12 @@ def test_image_budget_log(
         pixel_limits.logger, "info_once", lambda fmt, *args: logs.append(fmt % args)
     )
     info_factory(kwargs)._merge_and_resolve_mm_processor_kwargs(request_kwargs)
-    assert logs == [f"Qwen4Exp image max_pixels={expected} source={source}"]
+    # A flat max_pixels sets the video budget too.
+    video = 4194304 if source == "default" else expected
+    assert logs == [
+        f"Qwen4Exp image max_pixels={expected} source={source}",
+        f"Qwen4Exp video max_pixels={video} source={source}",
+    ]
 
 
 def test_text_tokenization_unchanged(info_factory):
@@ -380,18 +392,25 @@ def _limit_config(architecture, limits):
 
 
 @pytest.mark.parametrize(
-    "architecture",
-    ["Qwen4ExpForConditionalGeneration", "HYV4FlashVLForConditionalGeneration"],
+    "architecture,images",
+    [
+        ("Qwen4ExpForConditionalGeneration", 128),
+        ("Qwen4MoeForConditionalGeneration", 128),
+        ("HYV4FlashVLForConditionalGeneration", 16),
+    ],
 )
 @pytest.mark.parametrize(
     "limits,expected,sources",
     [
-        ({}, (16, 1), ("default", "default")),
+        ({}, (None, 1), ("default", "default")),
         ({"image": 4}, (4, 1), ("operator", "default")),
-        ({"video": 0}, (16, 0), ("default", "operator")),
+        ({"video": 0}, (None, 0), ("default", "operator")),
     ],
 )
-def test_default_mm_limits(monkeypatch, architecture, limits, expected, sources):
+def test_default_mm_limits(
+    monkeypatch, architecture, images, limits, expected, sources
+):
+    expected = (expected[0] or images, expected[1])
     monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
     logs = []
     monkeypatch.setattr(
@@ -404,13 +423,35 @@ def test_default_mm_limits(monkeypatch, architecture, limits, expected, sources)
         mm_config.get_limit_per_prompt("image"),
         mm_config.get_limit_per_prompt("video"),
     ) == expected
+    frames = [] if images == 16 else ["Multimodal video num_frames=4 source=default"]
     assert logs == [
         f"Multimodal limit image={expected[0]} source={sources[0]}",
         f"Multimodal limit video={expected[1]} source={sources[1]}",
+        *frames,
     ]
+    assert mm_config.media_io_kwargs == (
+        {} if images == 16 else {"video": {"num_frames": 4}}
+    )
 
 
-@pytest.mark.parametrize("cpu_encoder_only,expected", [(True, 16), (False, 8)])
+@pytest.mark.parametrize(
+    "media_io_kwargs,expected",
+    [
+        ({"video": {"num_frames": 16}}, {"video": {"num_frames": 16}}),
+        ({"video": {"fps": 2}}, {"video": {"fps": 2, "num_frames": 4}}),
+    ],
+)
+def test_profile_video_frames_keep_an_operator_value(
+    monkeypatch, media_io_kwargs, expected
+):
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    model_config = _limit_config("Qwen4ExpForConditionalGeneration", {})
+    model_config.multimodal_config.media_io_kwargs = media_io_kwargs
+    vllm_config._apply_default_mm_limits(model_config)
+    assert model_config.multimodal_config.media_io_kwargs == expected
+
+
+@pytest.mark.parametrize("cpu_encoder_only,expected", [(True, 128), (False, 8)])
 def test_cpu_encoder_takes_the_inference_defaults(
     monkeypatch, cpu_encoder_only, expected
 ):
@@ -436,6 +477,15 @@ def test_other_models_keep_mm_limits(monkeypatch):
     assert model_config.multimodal_config.limit_per_prompt == {}
 
 
+def test_request_item_ceiling_holds_the_profile_counts():
+    """The raw-media item ceiling does not refuse a request within the counts."""
+    from vllm.revolta_profiles import REVOLTA_MODEL_PROFILES
+
+    for profile in set(REVOLTA_MODEL_PROFILES.values()):
+        if counts := profile.mm_limits_default():
+            assert sum(counts.values()) <= envs.VLLM_MAX_MEDIA_REQUEST_ITEMS
+
+
 def _video_grid(info, frames, height, width, request=None):
     """Run the video through the model's real HF processor call."""
     processor = Qwen3VLMultiModalProcessor(info, Qwen3VLDummyInputsBuilder(info))
@@ -458,20 +508,20 @@ def _video_grid(info, frames, height, width, request=None):
 @pytest.mark.parametrize(
     "operator,request_kwargs",
     [
-        ({"videos_kwargs": {"max_pixels": 4194304}}, {}),
-        ({"max_pixels": 4194304}, {}),
+        ({"videos_kwargs": {"max_pixels": 8388608}}, {}),
+        ({"max_pixels": 8388608}, {}),
         (
             {"videos_kwargs": {"max_pixels": 1048576}},
-            {"videos_kwargs": {"size": {"longest_edge": 4194304}}},
+            {"videos_kwargs": {"size": {"longest_edge": 8388608}}},
         ),
-        ({}, {"videos_kwargs": {"max_pixels": 4194304}}),
+        ({}, {"videos_kwargs": {"max_pixels": 8388608}}),
     ],
 )
 def test_video_pixel_alias_reaches_processor(info_factory, operator, request_kwargs):
     # The min/max_pixels aliases are folded into size once; HF must not get
     # them back from the configured kwargs.
     expected = _video_grid(
-        info_factory({"videos_kwargs": {"size": {"longest_edge": 4194304}}}),
+        info_factory({"videos_kwargs": {"size": {"longest_edge": 8388608}}}),
         4,
         2048,
         2048,

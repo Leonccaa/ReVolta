@@ -37,8 +37,8 @@ served-model-name: Qwen3.8-Flash-Next
 tensor-parallel-size: 4
 decode-context-parallel-size: 2
 max-model-len: 524288
-limit-mm-per-prompt: '{"image": 16, "video": 1}'
-media-io-kwargs: '{"video": {"num_frames": 16}}'
+limit-mm-per-prompt: '{"image": 128, "video": 1}'
+media-io-kwargs: '{"video": {"num_frames": 4}}'
 attention-backend: FLASH_ATTN_V100
 # ...the other options of the reference launch
 ```
@@ -89,7 +89,7 @@ vllm serve-epd /data/revolta/views/target-512k --encoder-device cpu --dtype half
    # Encoder host: the encoder directory mounted at the same path
    vllm serve /data/revolta/views/target-512k --mm-encoder-only --dtype half --port 8001 \
      --served-model-name Qwen3.8-Flash-Next \
-     --limit-mm-per-prompt '{"image": 16, "video": 1}' --media-io-kwargs '{"video": {"num_frames": 16}}' \
+     --limit-mm-per-prompt '{"image": 128, "video": 1}' --media-io-kwargs '{"video": {"num_frames": 4}}' \
      --ec-transfer-config '{"ec_connector":"ECExampleConnector","ec_role":"ec_producer","ec_connector_extra_config":{"shared_storage_path":"/shared/ec"}}'
 
    # Proxy
@@ -112,7 +112,7 @@ The encoder hands its embeddings to the inference server through one of two conn
 
 **Choose NIXL when shared storage is hard to set up**: across hosts or sites without a common file system, or when you do not want to manage a directory that fills up. Its costs:
 
-- **Host memory on both sides.** Each side keeps an `ec_cpu_bytes` region in shared memory for as long as it runs. On the inference server it must hold all images of one request: 2 GiB fits 16 images of 16 MP (about 1.3 GiB). We run the encoder with 8 GiB. The processes take up to about 2 GiB more, and the transfer of large images adds a short peak, more than 8 GiB in our tests. Leave this headroom under the container's memory limit. If it does not fit, make the Host KV store or `ec_cpu_bytes` smaller; we lowered Host KV from 115 to about 107 GiB for this.
+- **Host memory on both sides.** Each side keeps an `ec_cpu_bytes` region in shared memory for as long as it runs. On the inference server it must hold all images of one request, up to the per-request image count or the context, whichever is smaller: 2 GiB fits 128 images at the default 1 MP (about 0.7 GiB) or 16 images of 16 MP (about 1.3 GiB). With 16 MP images and the default 128-image count, a 512K context needs about 2.6 GiB; the server refuses to start when the region is too small and gives the size it needs. We run the encoder with 8 GiB. The processes take up to about 2 GiB more, and the transfer of large images adds a short peak, more than 8 GiB in our tests. Leave this headroom under the container's memory limit. If it does not fit, make the Host KV store or `ec_cpu_bytes` smaller; we lowered Host KV from 115 to about 107 GiB for this.
 - **A reachable network path.** Both hosts' UCX interfaces must reach each other: set `UCX_NET_DEVICES` to an interface on the shared network, not to a host-only bridge (otherwise the transfer fails with "No route to host"). The encoder announces its control address through `VLLM_EC_SIDE_CHANNEL_HOST` and `VLLM_EC_SIDE_CHANNEL_PORT`.
 - **A pause on the first connection.** The first transfer, and the first one after the encoder restarts, waits while the two sides exchange their memory descriptors.
 - **A larger encoder cache on the encoder.** With NIXL the encoder does not look up its own `ec_cpu_bytes` region to skip an image it has already encoded; it reuses an image only while the image is in its GPU encoder cache, whose size follows the encoder's `--max-num-batched-tokens`. At 8,192 tokens that cache holds about one large image, so the images of a multi-image request push each other out and are all encoded again on every request: in our tests with 16 MP images, a six-image request took 72–79 s, against 22 s with the shared directory. Start the encoder with `--max-num-batched-tokens 131072` or another value large enough for a request's images; the same request then took 21.9 s, with already-seen images encoded in about 0.2 s, for about 5 GB more GPU memory on an RTX 3090. The shared directory does not need this, since its encoder skips an image whose file already exists, and `serve-epd` always uses the shared directory.

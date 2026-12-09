@@ -121,8 +121,8 @@ vllm serve /data/revolta/views/target-512k \
   --no-async-scheduling \
   --kv-cache-dtype auto \
   --no-language-model-only \
-  --limit-mm-per-prompt '{"image": 16, "video": 1}' \
-  --media-io-kwargs '{"video": {"num_frames": 16}}' \
+  --limit-mm-per-prompt '{"image": 128, "video": 1}' \
+  --media-io-kwargs '{"video": {"num_frames": 4}}' \
   --compilation-config '{"mode": 3, "cudagraph_mode": "FULL_AND_PIECEWISE"}' \
   --structured-outputs-config '{"backend": "xgrammar"}' \
   --seed 0 \
@@ -227,8 +227,8 @@ docker run --rm --gpus all \
   --no-async-scheduling \
   --kv-cache-dtype auto \
   --no-language-model-only \
-  --limit-mm-per-prompt '{"image": 16, "video": 1}' \
-  --media-io-kwargs '{"video": {"num_frames": 16}}' \
+  --limit-mm-per-prompt '{"image": 128, "video": 1}' \
+  --media-io-kwargs '{"video": {"num_frames": 4}}' \
   --compilation-config '{"mode": 3, "cudagraph_mode": "FULL_AND_PIECEWISE"}' \
   --structured-outputs-config '{"backend": "xgrammar"}' \
   --seed 0 \

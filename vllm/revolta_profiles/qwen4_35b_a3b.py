@@ -116,8 +116,12 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
     # Measured fastest for thinking requests (four PCIe V100s); without
     # thinking, 1 draft is faster from 3 requests up.
     DFLASH2_K7_SCHEDULE = [(1, 1, 7), (2, 16, 3)]
-    # Images default to 1 MP each (see the ProcessingInfo).
-    MM_LIMITS = {"image": 16, "video": 1}
+    # Images default to 1 MP each (see the ProcessingInfo). A chat that resends
+    # its earlier images counts them again; the context bounds a request first.
+    MM_LIMITS = {"image": 128, "video": 1}
+    # Four frames, each at most 1 MP by the video pixel default (see the
+    # ProcessingInfo): a video takes at most about 2,048 tokens.
+    MM_VIDEO_NUM_FRAMES = 4
 
     # A TP2 rank carries twice the TP4 width, and so do its decode graphs.
     # Graph reserve (MiB) of NVFP4 + MTP with a planar cache on TP2, by the
@@ -429,6 +433,10 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
     @classmethod
     def mm_limits_default(cls) -> dict[str, int] | None:
         return cls.MM_LIMITS
+
+    @classmethod
+    def mm_video_num_frames_default(cls) -> int | None:
+        return cls.MM_VIDEO_NUM_FRAMES
 
 
 def _explicit_max_capture_size(vllm_config: "VllmConfig") -> int | None:

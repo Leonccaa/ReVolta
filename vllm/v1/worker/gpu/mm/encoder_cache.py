@@ -3,7 +3,7 @@
 import threading
 import weakref
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 import torch
@@ -64,6 +64,8 @@ class PooledEncoderOutput(HostEncoderOutput):
     pool: "HostEncoderPool"
     rows: np.ndarray
     holders: int = 1
+    # An event per holder that let go, each after its reads were queued.
+    released: list[torch.Event] = field(default_factory=list)
 
 
 def _stream_event() -> torch.Event:
@@ -101,8 +103,8 @@ class HostEncoderPool:
             )
         self.row_bytes = width * dtype.itemsize
         self._free = np.arange(num_rows, dtype=np.int64)
-        # Freed rows with the event after which they may be written again.
-        self._pending: deque[tuple[torch.Event, np.ndarray]] = deque()
+        # Freed rows with the events after which they may be written again.
+        self._pending: deque[tuple[list[torch.Event], np.ndarray]] = deque()
         self._lock = threading.Lock()
 
     def store(self, output: torch.Tensor) -> PooledEncoderOutput:
@@ -133,21 +135,25 @@ class HostEncoderPool:
     def release(self, output: PooledEncoderOutput) -> None:
         """One holder lets go, after queueing its reads on the current
         stream."""
+        event = _stream_event()
         with self._lock:
+            output.released.append(event)
             output.holders -= 1
             if output.holders == 0:
-                self._pending.append((_stream_event(), output.rows))
+                # Every holder's reads, on whichever stream it read them.
+                self._pending.append((output.released, output.rows))
 
     def _take(self, num_rows: int) -> np.ndarray:
         """``num_rows`` free rows, ascending. Waits for freed rows still being
         read when the others are too few; the start-up sizing bounds what
         holders keep at once."""
         while self._pending and (
-            len(self._free) < num_rows or self._pending[0][0].query()
+            len(self._free) < num_rows or all(e.query() for e in self._pending[0][0])
         ):
-            event, rows = self._pending.popleft()
+            events, rows = self._pending.popleft()
             if len(self._free) < num_rows:
-                event.synchronize()
+                for event in events:
+                    event.synchronize()
             self._free = np.concatenate((self._free, rows))
         if len(self._free) < num_rows:
             raise RuntimeError(

@@ -1029,14 +1029,23 @@ def _host_encoder_pool(
 ) -> HostEncoderPool:
     """The pinned host rows for the lane's encoder outputs, after the host
     memory check PLE placement uses, for the ``ranks`` tensor-parallel ranks
-    on this host that each set up as many. Every rank checks before any of
-    them pins its pool."""
+    on this host that each set up as many. The ranks check the least memory
+    any of them read before any of them pins its pool, so all pass or all
+    fail."""
     from vllm.distributed.parallel_state import get_tp_group
     from vllm.models.qwen4_exp.common.ple import preflight_host_memory
     from vllm.utils.platform_utils import is_pin_memory_available
 
     num_bytes = rows * width * dtype.itemsize
     _, available, source = preflight_host_memory()
+    if ranks > 1:
+        unknown = 1 << 62
+        least = torch.tensor([unknown if available is None else available])
+        torch.distributed.all_reduce(
+            least, op=torch.distributed.ReduceOp.MIN, group=get_tp_group().cpu_group
+        )
+        if least.item() < unknown:
+            available = int(least.item())
     if available is not None and num_bytes * ranks > available:
         raise RuntimeError(
             f"The prefill lane's multimodal encoder outputs need "
@@ -1046,8 +1055,6 @@ def _host_encoder_pool(
             "prefill_lane_config.multimodal_max_jobs or the per-prompt image "
             "and video limits, or free host memory."
         )
-    if ranks > 1:
-        get_tp_group().barrier()
     logger.info(
         "Prefill lane: %s GiB of pinned host memory for %d encoder output rows.",
         format_gib(num_bytes),

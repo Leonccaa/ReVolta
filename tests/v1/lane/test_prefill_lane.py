@@ -2656,18 +2656,19 @@ def test_lane_host_pool_checks_host_memory(monkeypatch):
     assert pool.buffer.shape == (125, 4)
     with pytest.raises(RuntimeError, match=r"\(126 rows each\)"):
         prefill._host_encoder_pool(126, 4, torch.float16, 1)
-    # Two ranks on this host check both pools before either pins its own.
-    barriers = []
+    # Two ranks on this host check both pools against the least memory any
+    # rank read (here another rank read 900 bytes), so all pass or all fail.
     monkeypatch.setattr(
-        parallel_state,
-        "get_tp_group",
-        lambda: SimpleNamespace(barrier=lambda: barriers.append(1)),
+        parallel_state, "get_tp_group", lambda: SimpleNamespace(cpu_group=None)
     )
+
+    def least(tensor, op, group):
+        tensor.fill_(min(int(tensor.item()), 900))
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", least)
     with pytest.raises(RuntimeError, match=r"each of the 2 ranks"):
-        prefill._host_encoder_pool(63, 4, torch.float16, 2)
-    assert not barriers
-    assert prefill._host_encoder_pool(62, 4, torch.float16, 2).buffer.shape[0] == 62
-    assert barriers == [1]
+        prefill._host_encoder_pool(57, 4, torch.float16, 2)
+    assert prefill._host_encoder_pool(56, 4, torch.float16, 2).buffer.shape[0] == 56
 
 
 def test_lane_job_that_only_encodes_hands_over_without_a_forward(monkeypatch):

@@ -175,28 +175,28 @@ def test_pool_gather_matches_device_outputs(host_copy, events, width):
 
 def test_pool_rows_are_written_again_only_after_their_reads(events):
     """Rows go back once every holder (the lane's cache, the main path's)
-    has freed the output, and are written again only after the event recorded
-    at the last free; the pool waits for one only when the free rows are too
-    few."""
+    has freed the output, and are written again only after the event each
+    holder recorded at its free (the main path may free first, on its own
+    stream); the pool waits for them only when the free rows are too few."""
     pool = HostEncoderPool(8, 4, DTYPE, pin=False)
     cache = EncoderCache()
     cache.encoder_outputs["a"] = a = pool.store(torch.ones(4, 4, dtype=DTYPE))
     cache.encoder_outputs["b"] = pool.store(torch.ones(4, 4, dtype=DTYPE))
     pool.retain(a)  # Handed over: the main path holds it too.
-    cache.free_encoder_cache("a")
-    assert not events
-    pool.release(a)
+    cache.free_encoder_cache("a")  # The main path frees it first.
+    assert len(events) == 1
+    pool.release(a)  # Then the lane.
     cache.reset_encoder_cache()
-    assert len(events) == 2
+    assert len(events) == 3
 
     c = torch.full((2, 4), 3.0, dtype=DTYPE)
     stored = pool.store(c)
-    assert events[0].waited and not events[1].waited
+    assert events[0].waited and events[1].waited and not events[2].waited
     assert set(stored.rows) <= set(a.rows)
     assert torch.equal(pool.buffer[stored.rows], c)
     with pytest.raises(RuntimeError, match="6 free rows for an output of 8"):
         pool.store(torch.zeros(8, 4, dtype=DTYPE))
-    assert events[1].waited
+    assert events[2].waited
 
 
 def _assert_same_gathers(host, whole):

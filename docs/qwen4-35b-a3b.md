@@ -270,9 +270,14 @@ The low-latency path also leaves 61,353 more tokens of KV pool (2,142,701). With
 
 **Two cards (TP2), experimental.** Two 16 GB cards with the NVFP4 checkpoint are experimental in this release: they passed a smoke test, not the full acceptance of the 32 GB configuration, and they were run on two V100 32 GB cards limited to the budget of a 16 GB card (`--gpu-memory-utilization 0.473` of 32 GB, the same as 0.95 of 16 GB), not on 16 GB cards. The prefill lane is not supported on 16 GB cards in this release, so the recipe turns it off. Without `--prefill-lane-config` the lane turns itself off at startup when the KV cache cannot hold a request with it (the log shows `Prefill lane disabled: <reason>`), and the server starts if the KV cache then holds one; with `{"enabled": true}` startup stops with an error instead.
 
-The recipe keeps the main K/V history in host memory ([Host KV](#host-kv)) and admits four requests of up to 262,144 tokens, with MTP and image input. Start from the command above with the NVFP4 checkpoint and change or add:
+The recipe keeps the main K/V history in host memory ([Host KV](#host-kv)) and is configured for four requests of up to 262,144 tokens (the smoke test below used prompts of about 200K tokens), with MTP and image input. It was measured with the Hugging Face entry. Start from the command above with the NVFP4 checkpoint, replace the three tokenizer lines and the two parser lines as shown here, and change or add the rest:
 
 ```bash
+  --tokenizer /path/to/nvfp4/tokenizer-compat \
+  --trust-remote-code \
+  --tokenizer-mode hf \
+  --tool-call-parser qwen3_coder \
+  --reasoning-parser qwen3 \
   --tensor-parallel-size 2 \
   --gpu-memory-utilization 0.95 \
   --max-model-len 262144 \
@@ -303,7 +308,7 @@ export VLLM_SM70_INTERCONNECT=nccl
 - The schedule drafts 3 tokens at one request and 2 at two to four.
 - `--max-num-batched-tokens 1024` and one image without video keep the profiled activations small; long prompts prefill 1024 tokens per step.
 
-The memory reserved for CUDA graphs before the KV cache is sized follows the largest configured capture size: with 16 or less, as here, the profile reserves 350 MiB per card (capture sizes [4, 8, 16] took 0.22–0.23 GiB per card at four requests on the GPU KV cache and 0.29 GiB at four 256K requests with Host KV), and 1500 MiB for larger or default sizes. `VLLM_V2_CUDAGRAPH_MEM_MIB` overrides it. A value below what the graphs take lets them grow past the KV budget and can run out of memory on a 16 GB card; keep it at least 0.3 GiB with these capture sizes.
+The memory reserved for CUDA graphs before the KV cache is sized follows the largest configured capture size: with 16 or less, as here, the profile reserves 350 MiB per card (capture sizes [4, 8, 16] took 0.22–0.23 GiB per card at four requests on the GPU KV cache and 0.29 GiB in this Host KV configuration, both measured when the graphs were captured at startup), and 1500 MiB for larger or default sizes. `VLLM_V2_CUDAGRAPH_MEM_MIB` overrides it. A value below what the graphs take lets them grow past the KV budget and can run out of memory on a 16 GB card; keep it at least 0.3 GiB with these capture sizes.
 
 The first five variables turn off packed weight copies that the decode batch kernels read. Each trades memory for decode speed: on 32 GB cards they stay on, and on 16 GB cards they do not fit (with them, the KV cache budget was negative).
 

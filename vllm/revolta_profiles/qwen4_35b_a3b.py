@@ -124,8 +124,9 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
     # largest configured capture size, as (up to this size, reserve); the last
     # tier takes every larger size and a size not known yet. Measured per
     # rank on two V100s with the INT8 cache: capture sizes [4, 8, 16] took
-    # 0.22-0.23 GiB at four requests on the GPU cache and 0.29 GiB at four
-    # 256K requests with Host KV; the default sizes took 1.34-1.39 GiB.
+    # 0.22-0.23 GiB at four requests on the GPU cache and 0.29 GiB with Host
+    # KV for four requests of up to 256K, at capture; the default sizes took
+    # 1.34-1.39 GiB.
     TP2_MTP_PLANAR_KV_GRAPH_TIERS: tuple[tuple[int | None, int], ...] = (
         (16, 350),
         (None, 1500),

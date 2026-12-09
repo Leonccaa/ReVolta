@@ -171,7 +171,9 @@ def stage_slots(
     HOST_V_SCALE: tl.constexpr = 0,
     HOT_K_SCALE: tl.constexpr = 0,
     HOT_V_SCALE: tl.constexpr = 0,
-    STAGE_SCALE: tl.constexpr = 0,
+    # A plain int: the scale region's offset grows with the staging rows,
+    # which differ between the main store and the lane view.
+    STAGE_SCALE=0,
 ):
     """Write planned rows to compact GPU storage, refresh hot, retain decode UVA."""
     row = tl.program_id(0).to(tl.int64)
@@ -262,7 +264,9 @@ def write_slots_vector(
     HOST_V_SCALE: tl.constexpr = 0,
     HOT_K_SCALE: tl.constexpr = 0,
     HOT_V_SCALE: tl.constexpr = 0,
-    STAGE_SCALE: tl.constexpr = 0,
+    # A plain int: the scale region's offset grows with the staging rows,
+    # which differ between the main store and the lane view.
+    STAGE_SCALE=0,
 ):
     """All strides and W are in 8-byte words. One program = ROWS rows."""
     r = (tl.program_id(0) * ROWS + tl.arange(0, ROWS)).to(tl.int64)

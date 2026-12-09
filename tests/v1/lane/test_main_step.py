@@ -73,24 +73,31 @@ def test_main_step_sets_the_scheduler_step(
     ],
 )
 def test_main_profile_runs_the_main_step(enabled, scheduled, slots, graph_max, want):
+    from vllm.config import VllmConfig
     from vllm.config.compilation import CUDAGraphMode
 
-    config = _config(enabled, 4096, 8192, scheduled, slots)
-    object.__setattr__(
-        config,
-        "compilation_config",
-        SimpleNamespace(
+    runner = object.__new__(GPUModelRunner)
+    spec = None
+    if slots is not None:
+        spec = SimpleNamespace(max_num_new_target_slots_for_drafting=slots)
+    cfg = SimpleNamespace(
+        scheduler_config=SimpleNamespace(
+            max_num_batched_tokens=8192,
+            max_num_scheduled_tokens=scheduled,
+            max_num_seqs=16,
+        ),
+        prefill_lane_config=SimpleNamespace(enabled=enabled),
+        speculative_config=spec,
+        compilation_config=SimpleNamespace(
             cudagraph_mode=CUDAGraphMode.PIECEWISE if graph_max else CUDAGraphMode.NONE,
             max_cudagraph_capture_size=graph_max,
         ),
     )
-    # The one rule: the main runner's profile and the host KV write staging.
-    assert config.main_step_forward_tokens() == want
-    runner = object.__new__(GPUModelRunner)
-    runner.vllm_config = config
+    cfg.main_step_max_tokens = lambda: VllmConfig.main_step_max_tokens(cfg)
+    runner.vllm_config = cfg
     assert runner.profile_num_tokens == want
     # Fixed at first use: a lane that turns itself off later changes nothing.
-    config.prefill_lane_config.enabled = not enabled
+    runner.vllm_config.prefill_lane_config.enabled = not enabled
     assert runner.profile_num_tokens == want
 
 

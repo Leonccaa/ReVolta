@@ -142,7 +142,7 @@ class HostHistoryShape:
     """Columns of a QSA selection row (``token_topk + compress_ratio - 1``)."""
     max_write_rows: int
     """Tokens written per layer per forward: the main path's largest step
-    (``VllmConfig.main_step_forward_tokens``), or the lane's largest chunk
+    (``VllmConfig.main_step_max_tokens``), or the lane's largest chunk
     for its view."""
     row_groups: int = QSA_ROW_GROUPS
     tail_groups: int = TAIL_GROUPS
@@ -1117,7 +1117,9 @@ class HostHistoryRunnerView(_RunnerState):
     Shares the store's host pages, page bindings, readiness and hot
     payload; owns its hot map, LRU, step and write plans and scratch, sized
     like the main store's except the write staging, which holds
-    ``max_write_rows`` (the lane's largest chunk). Its hot slots are the
+    ``max_write_rows`` (the lane's largest chunk). No kernel specializes on
+    those rows (the staged writes take the scale offset as a plain int), so
+    it runs the main store's compiled kernels. Its hot slots are the
     shared-region IDs the scheduler lends each lane job (``begin_job``).
     Page bindings, seals, roles and new IDs (``begin_blocks``) stay with the
     main store.

@@ -3846,15 +3846,14 @@ class VllmConfig:
             if size % self.parallel_config.tensor_parallel_size == 0
         ]
 
-    def main_step_forward_tokens(self) -> int:
+    def main_step_max_tokens(self) -> int:
         """The largest forward of a main-path step. With the prefill lane on,
         the scheduler's step (PrefillLaneConfig.main_step_tokens, or a given
         max_num_scheduled_tokens) plus the draft slots a speculative method
         may add, or the largest CUDA graph size if that is larger (a step may
-        run padded to it); else max_num_batched_tokens. If the lane turns
-        itself off at startup, the scheduler keeps its lane step but this
-        falls back to max_num_batched_tokens: an upper bound, not the
-        smallest one."""
+        run padded to it); else max_num_batched_tokens. It reads
+        ``prefill_lane_config.enabled``: read it before the lane may turn
+        itself off at start-up (drop_prefill_lane), as profiling does."""
         num_tokens = self.scheduler_config.max_num_batched_tokens
         scheduled = self.scheduler_config.max_num_scheduled_tokens
         if self.prefill_lane_config.enabled and scheduled is not None:

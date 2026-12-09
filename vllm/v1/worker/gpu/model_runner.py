@@ -1211,15 +1211,16 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     @property
     def profile_num_tokens(self) -> int:
         """The largest forward of a main-path step, which memory profiling
-        and the warm-ups after the KV cache run
-        (VllmConfig.main_step_forward_tokens). Fixed at its first use
-        (profiling), so a lane that turns itself off later leaves it as
+        and the warm-ups after the KV cache run. With the prefill lane on, the
+        scheduler's step (PrefillLaneConfig.main_step_tokens, or a given
+        max_num_scheduled_tokens) plus the draft slots a speculative method
+        may add, or the largest CUDA graph size if that is larger (a step may
+        run padded to it); else max_num_batched_tokens. Fixed at its first
+        use (profiling), so a lane that turns itself off later leaves it as
         profiled."""
-        if self._profile_num_tokens is not None:
-            return self._profile_num_tokens
-        num_tokens = self.vllm_config.main_step_forward_tokens()
-        self._profile_num_tokens = num_tokens
-        return num_tokens
+        if self._profile_num_tokens is None:
+            self._profile_num_tokens = self.vllm_config.main_step_max_tokens()
+        return self._profile_num_tokens
 
     @torch.inference_mode()
     def profile_run(self) -> None:

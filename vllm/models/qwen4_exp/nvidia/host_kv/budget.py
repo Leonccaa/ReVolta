@@ -6,7 +6,8 @@ The hot-pool budget covers fixed tensors, including shared scratch and write
 staging. Per-history-ID tensors are charged to the history segment instead.
 Counts exclude allocator rounding, transient tensors and attention workspaces
 outside the store.
-This module needs neither Torch nor a CUDA context.
+This module needs no CUDA context; it imports Torch only through
+``union_gather_memory_bytes`` (the page4 reader's own formula).
 """
 
 from __future__ import annotations
@@ -138,11 +139,15 @@ def union_gather_memory_bytes(
     Multi-window steps hold a temporary copy of the attention outputs (DCP:
     FP32 partial output and LSE of all gathered heads; otherwise the gated
     output rows); windows merge by row slice, so no ``where`` result is
-    allocated. Grouped page4 calls with whole-batch shapes grow its cached
-    plan workspace (pages/masks, 8 bytes x 4160 per eight-row group) and the
-    DCP wrapper's FP16 slice output; both are billed here because the remap
-    passes never reached them. The ``passes`` arm allocates none of this.
+    allocated. Grouped page4 calls with whole-batch shapes grow the
+    reader's cached buffers and per-call row copies
+    (``ops.qsa.page4_grouped_workspace_bytes``) and the DCP wrapper's FP16 slice
+    output; they are billed here because the remap passes never reached
+    them. The ``passes`` arm allocates none of this.
     """
+    # The reader's own formula, beside its allocations.
+    from vllm.models.qwen4_exp.nvidia.ops.qsa import page4_grouped_workspace_bytes
+
     if min(table_rows, table_tokens, max_tokens, max_requests, output_heads) < 1:
         raise ValueError("Invalid union-gather byte geometry")
     dcp = dcp_world_size > 1
@@ -157,9 +162,15 @@ def union_gather_memory_bytes(
         * head_dim
         * (4 if dcp else output_itemsize),
         "window_lse": 4 * max_tokens * output_heads if dcp else 0,
-        "grouped_plan_workspace": (max_tokens // 8) * 4160 * 8,
         "grouped_slice_output": (
             max_tokens * (output_heads // dcp_world_size) * head_dim * 2 if dcp else 0
+        ),
+        **page4_grouped_workspace_bytes(
+            max_tokens,
+            output_heads,
+            dcp=dcp,
+            head_dim=head_dim,
+            output_itemsize=output_itemsize,
         ),
     }
     return bill

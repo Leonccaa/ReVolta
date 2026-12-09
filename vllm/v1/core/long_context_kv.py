@@ -131,7 +131,7 @@ class LongContextGeometry:
     hot_layers: int = 1
     hot_max_write_rows: int = 1
     """Tokens one main-path forward writes per layer
-    (``VllmConfig.main_step_forward_tokens``): the store's write staging."""
+    (``VllmConfig.main_step_max_tokens``): the store's write staging."""
     hot_staged_writethrough: bool = False
     hot_selection_width: int | None = None
     """Columns of one row's selection; None is the QSA formula

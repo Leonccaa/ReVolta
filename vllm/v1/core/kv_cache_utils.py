@@ -3650,7 +3650,7 @@ def get_long_context_geometry(
         group_domains=tuple(group_domains),
         dcp_world_size=main_kv_dcp,
         hot_layers=len(layout.main_kv_names),
-        hot_max_write_rows=vllm_config.main_step_forward_tokens(),
+        hot_max_write_rows=vllm_config.main_step_max_tokens(),
         hot_query_heads=vllm_config.model_config.get_num_attention_heads(parallel),
         hot_head_dim=hot_head_dim,
         hot_kv_heads=hot_kv_heads,

@@ -144,6 +144,10 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
             # 137.7 ms with one lane job, 9.2 with four, 6.9 with sixteen;
             # medium-prompt first token 10.8, 7.0 and 7.6 s.
             "max_jobs": 16,
+            # Prompts with images or video take the lane too; without an EC
+            # connector it also encodes for the main path, which then keeps
+            # no encoder memory.
+            "multimodal": True,
             # What the lane allocates once the KV cache exists. Its restricted
             # tiers run and its attention workspaces are created before the
             # KV cache, so only block tables and attention metadata are left:

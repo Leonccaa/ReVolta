@@ -2136,8 +2136,10 @@ class VllmConfig:
                 revolta_profile_enabled = True
                 model_profile.refine_config(self, ctx)
                 qwen_qsa_profile = model_profile.QWEN_QSA_POLICY
+            ec_config = self.ec_transfer_config
             self.prefill_lane_config.resolve(
-                model_profile.prefill_lane_defaults(ctx) if ctx.admitted else {}
+                model_profile.prefill_lane_defaults(ctx) if ctx.admitted else {},
+                ec_producer=ec_config is not None and ec_config.is_ec_producer,
             )
             apply_revolta_kernel_profile(self.kernel_config, enabled=qwen_qsa_profile)
         speculative_profile = (

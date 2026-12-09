@@ -29,6 +29,7 @@ _BUILTIN_DEFAULTS = {
     # down with it.
     "gil_switch_interval_s": 1e-4,
     "max_jobs": 1,
+    "multimodal": False,
     "multimodal_max_jobs": 1,
     "cuda_graphs": False,
 }
@@ -60,13 +61,20 @@ class PrefillLaneConfig:
     """Set by ``resolve``: ``enabled`` was unset and took the model profile's
     (or the built-in) value. Not an option."""
 
-    multimodal: bool = False
-    """Experimental: also hand prompts with images or video to the lane. Each
-    lane chunk runs the encoder for the items it reaches, as a main-path step
-    does, in batches of at most the main path's per-step encoder budget, and
-    the lane's memory profile includes one encoder run at that budget. Not
-    for models with DeepStack features or with ``disable_chunked_mm_input``;
-    such prompts stay on the main path."""
+    multimodal: bool | None = None
+    """For debugging, not kept long term: ``{"multimodal": false}`` keeps
+    prompts with images or video on the main path while the lane still takes
+    long text, to tell a multimodal lane problem apart. None takes the model
+    profile's value (on for Qwen4-35B-A3B and Qwen3.8 Flash-Next, except on
+    an EC producer, ``ec_producer`` or ``ec_both``), else off. While the lane
+    runs, prompts with images or video take it: each lane chunk runs the
+    encoder for the items it reaches, in batches of at most the main path's
+    per-step encoder budget, and the lane's memory profile includes one
+    encoder run at that budget. Without an EC connector the lane also
+    encodes for the main path, which then keeps no encoder memory. Where the
+    lane turns itself off, the main path encodes as without it. Not for
+    models with DeepStack features or with ``disable_chunked_mm_input``; such
+    prompts stay on the main path."""
 
     multimodal_max_jobs: int | None = Field(default=None, ge=1)
     """With ``multimodal``: lane jobs with images or video to encode in flight
@@ -247,9 +255,15 @@ class PrefillLaneConfig:
     needs more at startup, it is disabled on every rank and the log gives
     the measured amount to set here."""
 
-    def resolve(self, profile_defaults: dict[str, Any]) -> None:
+    def resolve(
+        self, profile_defaults: dict[str, Any], ec_producer: bool = False
+    ) -> None:
         """Fill the unset fields from the model profile, then the built-in
-        defaults. Explicit values are kept."""
+        defaults. Explicit values are kept. On an EC producer the profile does
+        not turn ``multimodal`` on: the lane does not yet save what it encodes
+        to the connector, nor encode for an ``ec_both`` main path."""
+        if ec_producer:
+            profile_defaults = {**profile_defaults, "multimodal": False}
         if self.enabled is None:
             self.enabled_by_default = True
         for name, default in _BUILTIN_DEFAULTS.items():

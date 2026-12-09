@@ -77,6 +77,10 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
             # jobs ran with none failed, and every concurrent long prompt
             # retrieved its own code.
             "max_jobs": 16,
+            # Prompts with images or video take the lane too; without an EC
+            # connector it also encodes for the main path, which then keeps
+            # no encoder memory.
+            "multimodal": True,
             # Only block tables and attention metadata are left after the KV
             # cache (4 MiB per rank at 16 requests of 524288 tokens); see the
             # Qwen4-35B profile.

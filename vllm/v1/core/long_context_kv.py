@@ -783,6 +783,7 @@ def plan_long_context_capacity(
     *,
     main_kv_on_gpu: bool | None = None,
     lane_chunk_tokens: int = 0,
+    lane_reader_reserved: bool = False,
 ) -> LongContextCapacityPlan:
     """Split one worker's KV budget and the configured pools into domains.
 
@@ -790,7 +791,10 @@ def plan_long_context_capacity(
     (see ``LongContextCapacityPlan.main_kv_on_gpu``); None follows
     ``settings.main_kv_placement``. ``lane_chunk_tokens`` (the prefill
     lane's largest chunk, 0 without the lane) bills the lane's host-history
-    view and its union-gather transients (shared region only)."""
+    view and its union-gather transients (shared region only).
+    ``lane_reader_reserved``: every lane tier made its readers' plan
+    workspace and scratch before the KV budget (the lane's restricted tiers
+    ran before it), so the lane view's union bill leaves them out."""
     lane_view = lane_chunk_tokens > 0 and _shared_region_enabled(geometry)
     if main_kv_on_gpu is None:
         main_kv_on_gpu = settings.main_kv_placement == "gpu"
@@ -823,12 +827,14 @@ def plan_long_context_capacity(
         staging += union_gather_bytes(geometry, max_num_seqs)
         if lane_view:
             # The lane view's own transients, beside the main path's: one
-            # request of one lane chunk. The lane made its reader's plan
-            # workspace and scratch for its chunks on each of its streams
-            # when it started, before profiling (QSAAttention
-            # reserve_lane_buffers): not billed twice.
+            # request of one lane chunk. When every lane tier ran before the
+            # KV budget, the lane made its reader's plan workspace and
+            # scratch for its chunks on each of its streams then
+            # (QSAAttention reserve_lane_buffers): not billed twice. With a
+            # fixed KV cache size, or without a post-KV reserve, its
+            # restricted tiers first run after it: billed here.
             staging += union_gather_bytes(
-                geometry, 1, lane_chunk_tokens, reader_reserved=True
+                geometry, 1, lane_chunk_tokens, reader_reserved=lane_reader_reserved
             )
 
     state_blocks = (

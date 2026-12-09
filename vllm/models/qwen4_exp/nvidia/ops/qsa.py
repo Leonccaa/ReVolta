@@ -3188,13 +3188,21 @@ def page4_grouped_workspace_bytes(
     (``_qsa_grouped_page4_scratch``). The plan workspace
     (``_qsa_grouped_page4_workspace``) holds pages, masks, sequence lengths
     and LSE for a power of two of eight-row groups. With DCP the readers
-    take whole groups in slices of four or six heads, without copies or
-    scratch (INT8 prefill takes the rows reader, which needs none of this).
+    take whole groups in slices of four or six heads: the FP16 wrapper
+    copies each query slice, and native_grouped keeps FP16 query and FP32
+    output scratch (INT8 prefill takes the rows reader, which needs neither;
+    they are billed for the codecs that do).
     """
     queries = _SM70_QSA_GROUPED_PAGE4_QUERIES
     if dcp:
         rows = rows // queries * queries
-        copies = scratch = 0
+        sliced = _qsa_grouped_page4_slice_heads(heads)
+        # The FP16 wrapper copies each head slice of the query
+        # (``.contiguous()``) per call; native_grouped (H6/H12, a codec that
+        # does not take the rows reader) keeps FP16 query and FP32 output
+        # scratch per stream.
+        copies = rows * sliced * head_dim * 2
+        scratch = _qsa_grouped_page4_capacity(max(rows, 1)) * sliced * head_dim * (2 + 4)
     else:
         fold = heads == 8
         if fold:

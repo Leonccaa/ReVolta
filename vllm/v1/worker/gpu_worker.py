@@ -1518,7 +1518,7 @@ class Worker(WorkerBase):
         peak = lane.activation_peak
         if cast(Any, self.model_runner).profile_encoder_in_lane:
             # Keep the encoder peak out of the new KV budget for the main path.
-            peak = max(0, peak - lane.encoder_peak_bytes)
+            peak -= lane.encoder_peak_bytes
         lane.shutdown()
         lane._release_restricted_tiers()
         self._prefill_lane = None

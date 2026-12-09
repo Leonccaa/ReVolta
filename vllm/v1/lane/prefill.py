@@ -35,7 +35,7 @@ import sys
 import threading
 import time
 from collections.abc import Generator, Iterable, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 
@@ -415,7 +415,7 @@ class PrefillLaneRunner(GPUModelRunner):
         # its largest inputs and the inputs it may repeat (every place counts
         # against the limit, so at most half of a modality's inputs recur);
         # and the main path's encoder cache size.
-        rows = lane_item_rows(budget).items() if budget else ()
+        rows = budget.mm_max_toks_per_item.items() if budget else ()
         self.prompt_encoder_rows = (
             min(
                 sum(budget.mm_limits[modality] * n for modality, n in rows),
@@ -977,35 +977,15 @@ class PrefillLaneRunner(GPUModelRunner):
         )
         assert self.encoder_cache is not None
         cached = self.encoder_cache.encoder_outputs
-        # Those on the GPU (host staged outputs are not held rows).
+        # The profile's outputs are GPU tensors.
         outputs = sum(
-            t.nbytes
+            cast(torch.Tensor, t).nbytes
             for key, t in cached.items()
-            if isinstance(t, torch.Tensor) and key != "tmp_residency"
+            if key != "tmp_residency"
         )
         cached.clear()
         torch.cuda.current_stream().synchronize()
         return torch.accelerator.max_memory_allocated(self.device) - before, outputs
-
-
-def lane_item_rows(budget: MultiModalBudget) -> dict[str, int]:
-    """The most encoder output rows one input of each modality has.
-
-    The budget's estimate of a Qwen3-VL video takes two frames at the pixel
-    budget. A video with an odd frame count is resized for its real count
-    and then padded by a frame, so with resizing on it reaches 4/3 of that
-    (3 frames: two temporal patches of a third of the pixels each). An input
-    larger than the main path's encoder cache is rejected by the scheduler."""
-    rows = dict(budget.mm_max_toks_per_item)
-    from vllm.model_executor.models.qwen3_vl import Qwen3VLProcessingInfo
-
-    info = budget.processor.info
-    if "video" in rows and isinstance(info, Qwen3VLProcessingInfo):
-        videos = info._merge_and_resolve_mm_processor_kwargs({})["videos_kwargs"]
-        if videos.get("do_resize", info.get_video_processor().do_resize):
-            n = rows["video"]
-            rows["video"] = max(n, min(-(-4 * n // 3), budget.encoder_cache_size))
-    return rows
 
 
 def lane_peak_with_encoder(

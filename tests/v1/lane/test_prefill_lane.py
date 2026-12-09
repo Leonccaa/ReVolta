@@ -25,7 +25,6 @@ from vllm.v1.lane.jobs import (
 from vllm.v1.lane.prefill import (
     PrefillLane,
     PrefillLaneRunner,
-    lane_item_rows,
     lane_peak_with_encoder,
 )
 from vllm.v1.lane.runtime import LaneRuntime
@@ -2607,34 +2606,3 @@ def test_lane_peak_encoder_beside_held_outputs():
     assert lane_peak_with_encoder(300 * MiB, 605 * MiB, 137 * MiB) == 468 * MiB
     # Host resident outputs are no held rows: the whole run comes on top.
     assert lane_peak_with_encoder(900 * MiB, 605 * MiB, None) == 1505 * MiB
-
-
-@pytest.mark.parametrize(
-    ("qwen3_vl", "do_resize", "cache", "video"),
-    [
-        (True, True, 8192, 2731),  # 3 frames: 4/3 of the two-frame estimate
-        (True, True, 2500, 2500),  # never past the main path's encoder cache
-        (True, True, 1024, 2048),  # nor below the estimate
-        (True, False, 8192, 2048),  # not resized: the estimate as is
-        (False, True, 8192, 2048),  # other models: no frame padding
-    ],
-)
-def test_lane_item_rows_odd_frame_video(qwen3_vl, do_resize, cache, video):
-    from vllm.model_executor.models.qwen3_vl import Qwen3VLProcessingInfo
-
-    class Info(Qwen3VLProcessingInfo if qwen3_vl else object):  # type: ignore[misc]
-        def __init__(self):
-            pass
-
-        def _merge_and_resolve_mm_processor_kwargs(self, kwargs):
-            return {"videos_kwargs": {}}
-
-        def get_video_processor(self):
-            return SimpleNamespace(do_resize=do_resize)
-
-    budget = SimpleNamespace(
-        mm_max_toks_per_item={"image": 1024, "video": 2048},
-        encoder_cache_size=cache,
-        processor=SimpleNamespace(info=Info()),
-    )
-    assert lane_item_rows(budget) == {"image": 1024, "video": video}

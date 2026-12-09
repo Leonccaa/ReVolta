@@ -6,6 +6,7 @@ import hashlib
 import pickle
 import uuid
 from collections.abc import Callable, Iterable
+from io import BytesIO
 
 import numpy as np
 import torch
@@ -74,8 +75,10 @@ class MultiModalHasher:
 
             return cls.iter_item_to_bytes("image", data)
 
-        if isinstance(obj, MediaWithBytes) and isinstance(obj.media, Image.Image):
-            exif = obj.media.getexif()
+        if isinstance(obj, MediaWithBytes):
+            # Read the EXIF of the encoded bytes without decoding the pixels.
+            # The base `getexif` does not `load()` (PNG's override would).
+            exif = Image.Image.getexif(Image.open(BytesIO(obj.original_bytes)))
             if Image.ExifTags.Base.ImageID in exif and isinstance(
                 exif[Image.ExifTags.Base.ImageID], uuid.UUID
             ):

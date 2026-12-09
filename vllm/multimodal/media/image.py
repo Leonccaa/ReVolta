@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from contextlib import contextmanager
+from functools import partial
 from io import BytesIO
 from pathlib import Path
 
@@ -12,10 +14,25 @@ from PIL import Image
 from vllm.utils.serial_utils import tensor2base64
 
 from ..image import convert_image_mode, normalize_image
-from .base import MediaIO, MediaWithBytes
+from .base import LazyMediaWithBytes, MediaIO, MediaWithBytes
 from .budget import MediaBudget
 
 MAGIC_NUMPY_PREFIX = b"\x93NUMPY"  # https://numpy.org/devdocs/reference/generated/numpy.lib.format.html#format-version-1-0
+
+
+@contextmanager
+def _image_load_errors():
+    try:
+        yield
+    except (
+        OSError,
+        Image.UnidentifiedImageError,
+        # Corrupt chunk structure (e.g. a broken PNG) and images over
+        # PIL's own pixel cap are client errors too, not server errors.
+        SyntaxError,
+        Image.DecompressionBombError,
+    ) as e:
+        raise ValueError(f"Failed to load image: {e}") from e
 
 
 class ImageMediaIO(MediaIO[Image.Image]):
@@ -67,22 +84,20 @@ class ImageMediaIO(MediaIO[Image.Image]):
         return convert_image_mode(image, self.image_mode, self.rgba_background_color)
 
     def load_bytes(self, data: bytes) -> MediaWithBytes[Image.Image]:
-        try:
+        # Only read the header here. The pixels are decoded on the first
+        # access of `.media`, which the multi-modal processor does only for
+        # items that miss its cache.
+        with _image_load_errors():
             image = Image.open(BytesIO(data))
+        self.budget.check_image_pixels(image)
+        return LazyMediaWithBytes(partial(self._decode, image), data)
+
+    def _decode(self, image: Image.Image) -> Image.Image:
+        with _image_load_errors():
             self.budget.charge_image(image)
             image = normalize_image(image)
             image.load()
-            image = self._convert_image_mode(image)
-        except (
-            OSError,
-            Image.UnidentifiedImageError,
-            # Corrupt chunk structure (e.g. a broken PNG) and images over
-            # PIL's own pixel cap are client errors too, not server errors.
-            SyntaxError,
-            Image.DecompressionBombError,
-        ) as e:
-            raise ValueError(f"Failed to load image: {e}") from e
-        return MediaWithBytes(image, data)
+            return self._convert_image_mode(image)
 
     def load_base64(self, media_type: str, data: str) -> MediaWithBytes[Image.Image]:
         return self.load_bytes(pybase64.b64decode(data, validate=True))

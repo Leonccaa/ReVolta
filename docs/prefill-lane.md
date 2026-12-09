@@ -46,6 +46,7 @@ Every option has a default from the model profile; set them in the same JSON obj
 - `chunk_tokens` (8192 on both models): the largest chunk the lane runs while the main path is busy; `chunk_tokens_full` (default `--max-num-batched-tokens`) the largest while the main path is idle. Chunks follow the model's state blocks.
 - `cuda_graphs` (off): capture the full-GPU tier's chunks as CUDA graphs; see below.
 - `post_kv_reserve_mib` (64; 192 for Qwen4-35B on TP2): GPU memory set aside for what the lane allocates once the KV cache exists. The lane's activations, buffers and attention workspaces are counted before the KV cache; only block tables and attention metadata are left after it.
+- `peer_copy_staging_mib` (64; 32 for Qwen4-35B): the size of one staging slot of the lane's collectives. Each GPU holds two slots for the TP group, and two more for the DCP group when DCP > 1. A collective larger than a slot is sent in several rounds.
 
 ## Memory
 

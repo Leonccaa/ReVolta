@@ -30,6 +30,7 @@ _BUILTIN_DEFAULTS = {
     "gil_switch_interval_s": 1e-4,
     "max_jobs": 1,
     "cuda_graphs": False,
+    "peer_copy_staging_mib": 64,
 }
 
 
@@ -211,7 +212,7 @@ class PrefillLaneConfig:
     wait milliseconds. None takes the model profile's value if it sets one,
     else 1e-4 s."""
 
-    peer_copy_staging_mib: int = Field(default=64, ge=1)
+    peer_copy_staging_mib: int | None = Field(default=None, ge=1)
     """With ``comm_backend="peer_copy"``: the size of one staging slot. Each
     GPU holds two slots for each lane communicator (TP, and DCP when DCP > 1),
     allocated when the lane starts and kept until the worker exits. When the
@@ -219,7 +220,10 @@ class PrefillLaneConfig:
     not hold a max_model_len request with it, or a fixed KV cache size leaves
     it too little), they are freed with the lane; when it turns itself off
     after the KV cache exists, they are kept. A larger payload is sent in
-    several rounds."""
+    several rounds: an all-reduce, a reduce-scatter or an all-to-all puts a
+    rank's whole input in one slot, an all-gather the rank's own part (half
+    the group's parts when exchanging in pairs). None takes the model
+    profile's value (32 for Qwen4-35B-A3B), else 64."""
 
     post_kv_reserve_mib: int | None = Field(default=None, ge=0)
     """GPU memory set aside before the KV cache is sized, for what the lane

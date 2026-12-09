@@ -556,3 +556,60 @@ def test_shutdown_disables_roles_and_cleans_region(monkeypatch):
 
     s.shutdown()
     assert s.has_cache_item("a") is False  # consumer role disabled
+
+
+def _at(mm_hash, offset, length):
+    feature = _Feature(mm_hash, length=length)
+    feature.mm_position = _Pos(offset, length)
+    return feature
+
+
+def test_lane_loads_pin_what_the_job_reaches_until_every_rank_reports(monkeypatch):
+    """A lane job loads, under ids of its own, the ready outputs of tokens
+    [start, end] (end: the drafter's lookahead); the pins drop once every
+    rank has reported."""
+    s = _make_scheduler(monkeypatch, ec_role="ec_consumer", tensor_parallel_size=2)
+    s._expected_load_reports = 2
+    for h in ("before", "a", "late", "end", "after"):
+        _seed_cached(s, h, 1)
+    s._cache.alloc("pending", 1, (1, _BS // s._dtype.itemsize))  # not ready
+    req = _Request(
+        [
+            _at("before", 0, 10),
+            _at("a", 20, 10),
+            _at("pending", 60, 10),
+            _at("late", 90, 20),
+            _at("end", 200, 10),
+            _at("after", 201, 10),
+        ]
+    )
+
+    meta = s.build_lane_meta(req, 15, 200)
+
+    assert list(meta.loads) == ["a", "late", "end"]
+    assert len(set(_load_ids(meta))) == 3
+    assert not s._resident
+    for h in meta.loads:
+        assert not s._cache.get(h).evictable
+    assert s._cache.get("before").evictable
+    # The main runner loads the same output under its own id and pin.
+    s.update_state_after_alloc(req, 1)
+    main = s.build_connector_meta(scheduler_output=scheduler_step())
+    assert _load_ids(main)[0] not in _load_ids(meta)
+
+    lane_a = meta.loads["a"][0]
+    s.update_connector_output(_WorkerOutput(loads=[lane_a]))
+    assert lane_a in s._load_acks
+    s.update_connector_output(_WorkerOutput(loads=[lane_a]))
+    assert lane_a not in s._load_acks
+    s.shutdown()
+
+
+def test_lane_loads_nothing_without_a_consumer_or_a_ready_output(monkeypatch):
+    producer = _make_scheduler(monkeypatch, ec_role="ec_producer")
+    _seed_cached(producer, "a", 1)
+    assert producer.build_lane_meta(_Request([_at("a", 0, 10)]), 0, 100) is None
+    producer.shutdown()
+    consumer = _make_scheduler(monkeypatch, ec_role="ec_consumer")
+    assert consumer.build_lane_meta(_Request([_at("b", 0, 10)]), 0, 100) is None
+    consumer.shutdown()

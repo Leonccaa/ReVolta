@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 from vllm.v1.core.sched.output import NewRequestData
 
 if TYPE_CHECKING:
+    from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorMetadata
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
         ReplicaWriteHashes,
     )
@@ -44,6 +45,10 @@ def plan_chunks(
     then are not block aligned. The scheduler admits a job only when this
     returns chunks.
     """
+    if end - start < MIN_LANE_CHUNK_TOKENS:
+        # Too short for one chunk (a short prompt with images, whose lane end
+        # may even fall back to its start).
+        return None
     step = state_block_size or limit
     bounds = [start, *range((start // step + 1) * step, end, step), end]
     while len(bounds) > 2:
@@ -138,6 +143,9 @@ class LaneJob:
     # Host KV: history IDs whose shared-region hot slots the scheduler lent
     # the job (claimed from the main hot region at the issuing step's head).
     host_hot_ids: list[int] = field(default_factory=list)
+    # EC consumer: the encoder outputs the job loads from the CPU cache
+    # (pinned by the scheduler; see ECConnectorBase.build_lane_meta).
+    ec_metadata: ECConnectorMetadata | None = None
 
 
 @dataclass

@@ -73,6 +73,9 @@ class HostKVStep:
     # claim, then the zeroing/begin of new IDs. Empty for the static pool.
     donate: list[int] = field(default_factory=list)
     claim: list[int] = field(default_factory=list)
+    # host_hot_mode=shared: lane partition moves (unlend first, lend last).
+    lend: list[int] = field(default_factory=list)
+    unlend: list[int] = field(default_factory=list)
     hot_slots: int = 0
     """U_step: hot slots per layer during this step (0: static pool)."""
     floor_slots: int = 0

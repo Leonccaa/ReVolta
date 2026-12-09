@@ -20,7 +20,9 @@ SPAN = 2 * KBS
 HOT_SLOTS = 8
 
 
-def _store(g: int, device: str, *, shared: bool = False) -> HostHistoryStore:
+def _store(
+    g: int, device: str, *, shared: bool = False, hot_mode: str = "lend"
+) -> HostHistoryStore:
     shape = HostHistoryShape(
         num_blocks=4,
         kernel_blocks_per_block=2,
@@ -40,6 +42,7 @@ def _store(g: int, device: str, *, shared: bool = False) -> HostHistoryStore:
         slots_per_block=2 if shared else 0,
         group_tokens=g,
         planes=1,
+        hot_mode=hot_mode,
     )
     hot_views = None
     if shared:
@@ -60,9 +63,10 @@ def _compare(actual: torch.Tensor, expected: torch.Tensor) -> None:
 
 @pytest.mark.cpu_test
 @pytest.mark.skipif(os.environ.get("TRITON_INTERPRET") != "1", reason="CPU Triton")
+@pytest.mark.parametrize("hot_mode", ["lend", "shared"])
 @pytest.mark.parametrize("g", [1, 4])
-def test_host_kv_rows(g):
-    store = _store(g, "cpu", shared=True)
+def test_host_kv_rows(g, hot_mode):
+    store = _store(g, "cpu", shared=True, hot_mode=hot_mode)
     assert store.fixed_device_memory_bytes() == store.shape.fixed_device_memory_bytes()
     store.apply_roles([], [1])
     store.set_step_plan(HOT_SLOTS - 4, None)

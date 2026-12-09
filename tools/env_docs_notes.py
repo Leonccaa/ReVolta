@@ -112,6 +112,22 @@ NOTES: dict[str, dict[str, str]] = {
             "The readback adds latency."
         ),
     ),
+    "VLLM_SM70_HOST_KV_HOT_MODE": dict(
+        section="developer",
+        tradeoff=(
+            "`lend` or `shared`: overrides "
+            "`kernel_config.long_context_kv.host_hot_mode`, the prefill lane's "
+            "hot map with the shared GPU region."
+        ),
+    ),
+    "VLLM_SM70_HOST_KV_SHARED_CHECK": dict(
+        section="developer",
+        tradeoff=(
+            "Set 1 with `host_hot_mode=shared` to check the shared hot map's "
+            "invariants at every main step head and log violations (the lane "
+            "side is not checked). Adds one synchronization per step."
+        ),
+    ),
     "VLLM_SM70_MTP_KV_ONLY_PREFILL": dict(
         section="promoted",
         since="0.2.0",
@@ -163,6 +179,28 @@ NOTES: dict[str, dict[str, str]] = {
         tradeoff=(
             "How long startup waits for the PLE offload worker. Raise it on slow "
             "storage; the reference deployment uses 1200."
+        ),
+        metrics="",
+    ),
+    "VLLM_HOST_MEMORY_PREFLIGHT": dict(
+        section="deployment",
+        since="0.2.2",
+        range="error, warn, off",
+        tradeoff=(
+            "Checks the CPU KV pool, explicit PLE host budget, and reserves "
+            "before workers start. `error` stops startup on shortage, `warn` "
+            "logs it, and `off` skips the combined check. The separate "
+            "automatic full-table PLE check still applies."
+        ),
+        metrics="",
+    ),
+    "VLLM_HOST_MEMORY_WORKER_RESERVE_GIB": dict(
+        section="deployment",
+        since="0.2.2",
+        range="non-negative GiB per local worker",
+        tradeoff=(
+            "Adds host-memory headroom for each local worker's runtime growth "
+            "in the combined startup check. The default 0 adds no reserve."
         ),
         metrics="",
     ),

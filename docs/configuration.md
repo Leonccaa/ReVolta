@@ -364,6 +364,8 @@ Every variable below is read once per process (deployment scope). Columns: type 
 | Name | Type | Default | Range | Category | Since | Effect and trade-off |
 |---|---|---|---|---|---|---|
 | `VLLM_1CAT_ADAPTIVE_MTP` | str | `off` | off/0/false/no, on/1/true/yes, auto | experimental | 0.2.0 | Adapts the draft width of a single decoding request to its recent acceptance. Needs a draft-width schedule and synchronous scheduling; `auto` acts only on SM70 with at least 5 draft tokens. See [Adaptive MTP depth](dynamic-speculative-decoding.md#adaptive-mtp-depth). |
+| `VLLM_HOST_MEMORY_PREFLIGHT` | str | `'error'` | error, warn, off | configuration | 0.2.2 | Checks the CPU KV pool, explicit PLE host budget, and reserves before workers start. `error` stops startup on shortage, `warn` logs it, and `off` skips the combined check. The separate automatic full-table PLE check still applies. |
+| `VLLM_HOST_MEMORY_WORKER_RESERVE_GIB` | float | `0.0` | non-negative GiB per local worker | configuration | 0.2.2 | Adds host-memory headroom for each local worker's runtime growth in the combined startup check. The default 0 adds no reserve. |
 | `VLLM_PLE_OFFLOAD_READY_TIMEOUT` | float | `600.0` | seconds | configuration | 1Cat | How long startup waits for the PLE offload worker. Raise it on slow storage; the reference deployment uses 1200. |
 | `VLLM_QWEN4EXP_PLE_HOST_GIB` | float \| None | `None` | GiB per TP rank; unset = automatic | configuration | 1Cat | Per-rank cap on pinned host memory for the FP8 PLE table. Unset pins the whole table; with a cap, the remaining rows stay on the GPU. |
 | `VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB` | float \| None | `None` | non-negative GiB or unset | configuration | 1Cat | Host memory that PLE placement keeps free. Unset reserves the smaller of a quarter of the host limit and 8 GiB. |
@@ -463,6 +465,8 @@ These variables log, dump or switch internal paths for development. Leave them u
 - `VLLM_DFLASH_PROFILE`, `VLLM_DFLASH_PROFILE_LOG_INTERVAL`: DFlash and DFlash2 proposal timing log and its interval
 - `VLLM_SM70_GDN_CPU_SPEC_QSL_CHECK_FILE`: validation file for `VLLM_SM70_GDN_CPU_SPEC_QSL`; do not set it for timing runs
 - `VLLM_SM70_HOST_KV_COMPARE_REPLICAS`: Set 1 to log mismatches between encoded K/V and scale rows from same-head DCP1 Host KV replicas. Works with either host layout. The readback adds latency.
+- `VLLM_SM70_HOST_KV_HOT_MODE`: `lend` or `shared`: overrides `kernel_config.long_context_kv.host_hot_mode`, the prefill lane's hot map with the shared GPU region.
+- `VLLM_SM70_HOST_KV_SHARED_CHECK`: Set 1 with `host_hot_mode=shared` to check the shared hot map's invariants at every main step head and log violations (the lane side is not checked). Adds one synchronization per step.
 - `VLLM_SM70_MTP_DYNAMIC_DRAFT_VOCAB_FULL_REFRESH_INTERVAL`, `VLLM_SM70_MTP_DYNAMIC_DRAFT_VOCAB_FUSED_PROPOSAL`, `VLLM_SM70_MTP_DYNAMIC_DRAFT_VOCAB_GPU_LRU`, `VLLM_SM70_MTP_DYNAMIC_DRAFT_VOCAB_PREFILL_TOPK`: Model Runner V1 only; setting one with Model Runner V2 is an error
 - `VLLM_SM70_MTP_DYNAMIC_DRAFT_VOCAB_TAIL_SIZE`, `VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING`, `VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_SIZE`: experimental MTP draft vocabulary shortlist, outside release acceptance; it needs a ranking file that ReVolta does not provide
 - `VLLM_SM70_QWEN_GDN_DISABLE_FULL_FORWARD`, `VLLM_SM70_QWEN_GDN_FULL_FORWARD`, `VLLM_SM70_QWEN_GDN_SPEC_CORE_OP`: GDN compile-boundary diagnostics; the image sets 0

@@ -22,7 +22,11 @@ from vllm.v1.lane.jobs import (
     next_chunk_end,
     plan_chunks,
 )
-from vllm.v1.lane.prefill import PrefillLane, PrefillLaneRunner
+from vllm.v1.lane.prefill import (
+    PrefillLane,
+    PrefillLaneRunner,
+    lane_peak_with_encoder,
+)
 from vllm.v1.lane.runtime import LaneRuntime
 from vllm.v1.worker.workspace import WorkspaceManager
 
@@ -2222,7 +2226,10 @@ def test_host_history_job_state_round_trips_in_place():
 
     names = HostHistoryRunnerView._JOB_STATE
     view = SimpleNamespace(
-        _JOB_STATE=names, available_slots=12, **{n: torch.arange(6) for n in names}
+        _JOB_STATE=names,
+        shared=False,
+        available_slots=12,
+        **{n: torch.arange(6) for n in names},
     )
     held = {n: getattr(view, n) for n in names}
     saved = HostHistoryRunnerView.save_job(view)
@@ -2262,6 +2269,8 @@ def _mm_runner(encoded, budget=1000, mtp=False):
     )
     for name in (
         "_encoder_inputs",
+        "_mm_lookahead",
+        "held_encoder_rows",
         "hold_encoder_outputs",
         "load_encoder_outputs",
         "free_encoder_outputs",
@@ -2368,6 +2377,84 @@ def test_lane_keeps_a_recurring_output_until_its_last_place():
     assert set(cache) == {"x"}
     runner.free_encoder_outputs(0, 500)
     assert not cache
+
+
+def _held_peak(runner, req, chunk, rows=None):
+    """Run one job over the request's prompt as the lane does (encode what
+    each chunk reaches, the forward the last batch, then free what the chunk
+    passed) and return the most encoder output rows its cache held (by
+    ``rows``, else the request's own placeholder lengths)."""
+    cache = runner.encoder_cache
+    cache.add_request(req.req_id, None)
+    cache.mm_features[req.req_id] = req.mm_features
+    rows = rows or {f.identifier: f.mm_position.length for f in req.mm_features}
+    end = max(f.mm_position.offset + f.mm_position.length for f in req.mm_features)
+    runner.hold_encoder_outputs(_mm_job(0, req, end))
+    peak = 0
+    for lo in range(0, end, chunk):
+        hi = min(lo + chunk, end)
+        for inputs in runner._encoder_inputs(req, lo, hi).items():
+            runner.model_state.execute_mm_encoder(dict([inputs]))
+        peak = max(peak, sum(rows[h] for h in cache.encoder_outputs))
+        runner.free_encoder_outputs(0, hi)
+    return peak
+
+
+def _held_runner(limit, item, mtp=False):
+    """A lane runner stub whose budget allows ``limit`` inputs of ``item``
+    rows each, as PrefillLaneRunner.__init__ derives it."""
+    runner = _mm_runner([], budget=10**6, mtp=mtp)
+    runner.prompt_encoder_rows = limit * item
+    runner.held_extra_rows = 2 * item + limit // 2 * item
+    return runner
+
+
+@pytest.mark.parametrize("mtp", [False, True])
+def test_lane_holds_the_inputs_a_chunk_reaches(mtp):
+    """Small inputs back to back: a job holds those the chunk reaches and
+    one across each end, far fewer than the prompt's."""
+    runner = _held_runner(limit=64, item=10, mtp=mtp)
+    req = _mm_req([(f"i{k}", 10 * k, 10) for k in range(64)])
+    held = runner.held_encoder_rows(100, 1)
+    assert held == 100 + mtp + 2 * 10 + 32 * 10
+    assert 100 <= _held_peak(runner, req, 100) <= held < runner.prompt_encoder_rows
+
+
+def test_lane_holds_an_input_larger_than_the_chunk():
+    """An input longer than a chunk is held whole while chunks cross it,
+    with the next one the last chunk reaches."""
+    runner = _held_runner(limit=4, item=300)
+    req = _mm_req([("a", 50, 300), ("b", 350, 300), ("c", 650, 300)])
+    assert _held_peak(runner, req, 100) == 600 <= runner.held_encoder_rows(100, 1)
+
+
+def test_lane_holds_the_inputs_a_prompt_repeats_until_their_last_place():
+    """Inputs the prompt repeats at its end stay held between their places:
+    beyond a chunk's reach, within the bound for repeats."""
+    runner = _held_runner(limit=40, item=10)
+    first = [(f"i{k}", 10 * k, 10) for k in range(20)]
+    again = [(f"i{k}", 1000 + 10 * k, 10) for k in range(20)]
+    req = _mm_req(first + again)
+    held = runner.held_encoder_rows(100, 1)
+    assert 100 + 2 * 10 < _held_peak(runner, req, 100) <= held < 400
+
+
+def test_lane_jobs_at_once_hold_what_another_encoded_ahead_of_them():
+    """With two multimodal jobs, one keeps the outputs another encoded for
+    places it has yet to reach: beyond two jobs' chunk bounds, within two
+    prompts'."""
+    runner = _held_runner(limit=16, item=10)
+    images = [(f"i{k}", 10 * k, 10) for k in range(16)]
+    ahead = _mm_req([(h, 1000 + offset, n) for h, offset, n in images], "A")
+    runner.hold_encoder_outputs(_mm_job(9, ahead, 1200))  # Still before them.
+    _held_peak(runner, _mm_req(images, "B"), 10)
+    assert len(runner.encoder_cache.encoder_outputs) == 16  # A keeps them.
+    halves = [(f"c{k}", 10 * k, 10) for k in range(8)]
+    repeat = halves + [(h, 80 + offset, n) for h, offset, n in halves]
+    rows = dict.fromkeys([h for h, _, _ in images + halves], 10)
+    peak = _held_peak(runner, _mm_req(repeat, "C"), 10, rows)
+    assert 2 * runner.held_encoder_rows(10, 1) < peak
+    assert peak <= runner.held_encoder_rows(10, 2)
 
 
 def test_lane_frees_an_output_jobs_share_once_every_job_passed_it():
@@ -2555,3 +2642,17 @@ def test_lane_saves_what_it_encodes_and_loads_what_it_hands_over():
     assert runner.ec_saves == [["a"], ["b"]]
     assert runner.take_handover({2}) == {"b": 1, "c": "c-loaded"}
     assert not cache and not runner._job_ec_saves
+
+
+def test_lane_peak_encoder_beside_held_outputs():
+    """The encoder's activations and the forward's come one after the other
+    on the lane's stream: the larger one is counted, and the encoded outputs
+    are not counted twice when they are held rows."""
+    MiB = 1 << 20
+    # Measured on V100 (one rank): a 605.5 MiB encoder peak of which 137 MiB
+    # are the outputs, beside a 900 MiB forward.
+    assert lane_peak_with_encoder(900 * MiB, 605 * MiB, 137 * MiB) == 900 * MiB
+    # An encoder whose activations exceed the forward's sets the peak.
+    assert lane_peak_with_encoder(300 * MiB, 605 * MiB, 137 * MiB) == 468 * MiB
+    # Host resident outputs are no held rows: the whole run comes on top.
+    assert lane_peak_with_encoder(900 * MiB, 605 * MiB, None) == 1505 * MiB

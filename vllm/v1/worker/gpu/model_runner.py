@@ -2085,8 +2085,19 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     self._host_history_live = True
                 self.host_history.bind_pages(host_step.bindings)
                 # shared hot region step head: donate, claim, then zero/begin new IDs
-                # below.
-                self.host_history.apply_roles(host_step.donate, host_step.claim)
+                # below. host_hot_mode=shared: the lend role must stay in this
+                # call, before submit_lane_jobs below. LaneRuntime.submit
+                # records each job's ready event after that call and the lane
+                # waits on it before the job's first forward, so the lane never
+                # sees its IDs while they are still in the main partition.
+                self.host_history.apply_roles(
+                    host_step.donate,
+                    host_step.claim,
+                    lend=host_step.lend,
+                    unlend=host_step.unlend,
+                )
+                if self.host_history.shared and envs.VLLM_SM70_HOST_KV_SHARED_CHECK:
+                    self.host_history.check_shared_invariants()
                 self.host_history.set_step_plan(
                     getattr(host_step, "hot_slots", 0) or None, None
                 )
@@ -2562,10 +2573,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             num_sampled,
             num_rejected,
             input_batch.query_start_loc,
-            reasoning_eos.slots.gpu
-            if reasoning_eos is not None
-            and reasoning_eos.active_requests(input_batch.idx_mapping_np)
-            else None,
+            # Always pass the slots, so warmup and serving use one kernel
+            # variant; an inactive slot (zero) leaves it unchanged.
+            reasoning_eos.slots.gpu if reasoning_eos is not None else None,
         )
         self._sm70_v2_mtp_profile_finish(
             mtp_profile_ctx, "target_state_update", mtp_state_update_start

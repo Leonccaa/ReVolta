@@ -130,6 +130,8 @@ class LongContextGeometry:
     dcp_world_size: int = 1
     hot_layers: int = 1
     hot_max_write_rows: int = 1
+    """Tokens one main-path forward writes per layer
+    (``VllmConfig.main_step_max_tokens``): the store's write staging."""
     hot_staged_writethrough: bool = False
     hot_selection_width: int | None = None
     """Columns of one row's selection; None is the QSA formula
@@ -363,14 +365,24 @@ class LongContextCapacityPlan:
     """value arbitration value arbitration with the shared region: every worker
     allocates
     the layer-0 shadow records, billed per history ID."""
-    lane_view: bool = False
-    """The prefill lane's host-history view (``HostHistoryRunnerView``) is
-    allocated beside the main store: ``lane_view_bytes`` is billed per
-    history ID and in ``hot_pool_bytes``. Only with the shared region."""
+    lane_view_rows: int = 0
+    """Write rows of the prefill lane's host-history view
+    (``HostHistoryRunnerView``), its largest chunk; 0 without a view. The
+    view is allocated beside the main store: ``lane_view_bytes`` is billed
+    per history ID and in ``hot_pool_bytes``. Only with the shared region."""
+    host_hot_mode: str = "lend"
+    """``lend`` or ``shared`` (``LongContextKVConfig.host_hot_mode``); only
+    ``shared`` with the lane view. The scheduler's roles and the worker's
+    hot map follow it. The lend billing of the lane view covers the shared
+    mode's extra per-ID tensors."""
     hot_pool_min_groups: int = 0
     """Guaranteed slot floor. The static static host allocation pool may exceed this
     floor; shared hot region
     can grow/shrink the shared hot region without changing this contract."""
+
+    @property
+    def lane_view(self) -> bool:
+        return self.lane_view_rows > 0
 
     def hot_floor_groups(self, reserved_groups: int) -> int:
         """shared hot region's shared-region floor; static host allocation still uses
@@ -407,7 +419,11 @@ class LongContextCapacityPlan:
                 if self.value_shadow
                 else 0
             )
-            + (lane_view_bytes(geo, self.max_num_seqs)[0] if self.lane_view else 0)
+            + (
+                lane_view_bytes(geo, self.max_num_seqs, self.lane_view_rows)[0]
+                if self.lane_view
+                else 0
+            )
         )
 
     @property
@@ -720,12 +736,12 @@ class LongContextCapacityPlan:
         )
 
 
-def union_gather_bytes(
-    geometry: LongContextGeometry, max_num_seqs: int, max_tokens: int | None = None
-) -> int:
-    """Per-worker device bytes of the selection-union gather union path (prefill
-    transients) for steps of up to ``max_tokens`` rows (None: the largest
-    write step)."""
+_UNION_READER_RESIDENT = ("grouped_plan_workspace", "grouped_scratch")
+
+
+def _union_gather_bill(
+    geometry: LongContextGeometry, max_num_seqs: int, max_tokens: int | None
+) -> dict[str, int]:
     from vllm.models.qwen4_exp.nvidia.host_kv.budget import (
         union_gather_memory_bytes,
     )
@@ -737,17 +753,46 @@ def union_gather_bytes(
     # One spare kernel block covers the runner's table padding.
     table_tokens = (-(-local // local_block) + 1) * local_block
     heads = geometry.hot_query_heads * (dcp if dcp > 1 else 1)
-    return sum(
-        union_gather_memory_bytes(
-            table_rows=max_num_seqs,
-            table_tokens=table_tokens,
-            max_tokens=max_tokens or geometry.hot_max_write_rows,
-            max_requests=max_num_seqs,
-            output_heads=heads,
-            head_dim=geometry.hot_head_dim,
-            dcp_world_size=dcp,
-        ).values()
+    return union_gather_memory_bytes(
+        table_rows=max_num_seqs,
+        table_tokens=table_tokens,
+        max_tokens=max_tokens or geometry.hot_max_write_rows,
+        max_requests=max_num_seqs,
+        output_heads=heads,
+        head_dim=geometry.hot_head_dim,
+        dcp_world_size=dcp,
     )
+
+
+def union_gather_bytes(
+    geometry: LongContextGeometry,
+    max_num_seqs: int,
+    max_tokens: int | None = None,
+    *,
+    reader_reserved: bool = False,
+) -> int:
+    """Per-worker device bytes of the selection-union gather union path (prefill
+    transients) for steps of up to ``max_tokens`` rows (None: the largest
+    write step). ``reader_reserved`` leaves out the grouped page4 reader's
+    cached plan workspace and scratch (``union_reader_resident_bytes``),
+    which the caller's stream already holds for that many rows from before
+    the KV budget (the prefill lane's ``reserve_lane_buffers``, counted in
+    its warm-up residual); the per-call row copies stay billed."""
+    bill = _union_gather_bill(geometry, max_num_seqs, max_tokens)
+    if reader_reserved:
+        for key in _UNION_READER_RESIDENT:
+            del bill[key]
+    return sum(bill.values())
+
+
+def union_reader_resident_bytes(
+    geometry: LongContextGeometry, max_tokens: int | None = None
+) -> int:
+    """The grouped page4 reader's plan workspace and scratch for steps of up
+    to ``max_tokens`` rows: cached per stream, so each stream that reads
+    keeps its own."""
+    bill = _union_gather_bill(geometry, 1, max_tokens)
+    return sum(bill[key] for key in _UNION_READER_RESIDENT)
 
 
 def plan_long_context_capacity(
@@ -758,6 +803,8 @@ def plan_long_context_capacity(
     *,
     main_kv_on_gpu: bool | None = None,
     lane_chunk_tokens: int = 0,
+    lane_reader_streams: int = 1,
+    lane_tier_chunk_tokens: int | None = None,
 ) -> LongContextCapacityPlan:
     """Split one worker's KV budget and the configured pools into domains.
 
@@ -765,7 +812,12 @@ def plan_long_context_capacity(
     (see ``LongContextCapacityPlan.main_kv_on_gpu``); None follows
     ``settings.main_kv_placement``. ``lane_chunk_tokens`` (the prefill
     lane's largest chunk, 0 without the lane) bills the lane's host-history
-    view and its union-gather transients (shared region only)."""
+    view and its union-gather transients (shared region only).
+    ``lane_reader_streams``: the lane streams whose readers make their plan
+    workspace and scratch after the KV budget (the lane's restricted tiers
+    when they did not run before it; 0 when every tier did), each for
+    chunks of up to ``lane_tier_chunk_tokens`` (None: ``lane_chunk_tokens``).
+    The readers cache those per stream, so each such stream is billed."""
     lane_view = lane_chunk_tokens > 0 and _shared_region_enabled(geometry)
     if main_kv_on_gpu is None:
         main_kv_on_gpu = settings.main_kv_placement == "gpu"
@@ -798,8 +850,19 @@ def plan_long_context_capacity(
         staging += union_gather_bytes(geometry, max_num_seqs)
         if lane_view:
             # The lane view's own transients, beside the main path's: one
-            # request of one lane chunk.
-            staging += union_gather_bytes(geometry, 1, lane_chunk_tokens)
+            # request of one lane chunk; the lane runs one forward at a time.
+            staging += union_gather_bytes(
+                geometry, 1, lane_chunk_tokens, reader_reserved=True
+            )
+            # The readers' plan workspace and scratch stay cached per stream.
+            # The full tier made its own before the KV budget (the lane's
+            # reserve_buffers); each restricted tier did too when it ran
+            # before the budget (QSAAttention reserve_lane_buffers), else it
+            # makes its own after it, with a fixed KV cache size or without a
+            # post-KV reserve: billed here, one per stream.
+            staging += lane_reader_streams * union_reader_resident_bytes(
+                geometry, lane_tier_chunk_tokens or lane_chunk_tokens
+            )
 
     state_blocks = (
         settings.state_blocks
@@ -917,8 +980,19 @@ def plan_long_context_capacity(
         hot_pool_min_groups=floor,
     )
     if not main_kv_on_gpu and _shared_region_enabled(geometry):
+        import vllm.envs as envs
+
+        hot_mode = envs.VLLM_SM70_HOST_KV_HOT_MODE or getattr(
+            settings, "host_hot_mode", "lend"
+        )
+        if hot_mode not in ("lend", "shared"):
+            raise ValueError(f"Unknown host hot mode {hot_mode!r}")
         return _shared_region_plan(
-            plan, auto, settings.value_arbitration, lane_view=lane_view
+            plan,
+            auto,
+            settings.value_arbitration,
+            lane_view_rows=lane_chunk_tokens if lane_view else 0,
+            host_hot_mode=hot_mode if lane_view else "lend",
         )
     if auto and not main_kv_on_gpu:
         return replace(plan, gpu_history_blocks=history_blocks)
@@ -982,15 +1056,16 @@ def _shared_region_fixed_parts(
 
 
 def lane_view_bytes(
-    geometry: LongContextGeometry, max_num_seqs: int
+    geometry: LongContextGeometry, max_num_seqs: int, lane_rows: int
 ) -> tuple[int, int]:
     """Device bytes of the prefill lane's host-history view with the shared
     region, per history ID and fixed.
 
     The view (``HostHistoryRunnerView``) has its own hot map, wanted map,
-    per-slot LRU arrays and per-call scratch, sized like the main store's;
-    host pages, readiness, hot payload, the identity hot table and the
-    staging slot indices are the main store's.
+    per-slot LRU arrays and per-call scratch, sized like the main store's,
+    and its own write staging for ``lane_rows`` (its largest chunk); host
+    pages, readiness, hot payload and the identity hot table are the main
+    store's.
     """
     # DCP1 deduplication changes the per-ID capacity formula here as well.
     from vllm.models.qwen4_exp.nvidia.host_kv.budget import history_metadata_bytes
@@ -1004,8 +1079,9 @@ def lane_view_bytes(
         + meta["wanted"]
         + geometry.shared_slots_per_block * geometry.shared_slot_metadata_bytes(0)
     )
-    fixed = _shared_region_fixed_parts(geometry, max_num_seqs)
-    fixed.pop("staging_slots")
+    fixed = _shared_region_fixed_parts(
+        replace(geometry, hot_max_write_rows=lane_rows), max_num_seqs
+    )
     return per_block, sum(fixed.values())
 
 
@@ -1014,7 +1090,8 @@ def _shared_region_plan(
     auto: bool,
     value_arbitration: bool = False,
     *,
-    lane_view: bool = False,
+    lane_view_rows: int = 0,
+    host_hot_mode: str = "lend",
 ) -> LongContextCapacityPlan:
     """Give the whole remaining budget to history IDs; the hot region is the
     DONATED part of their index pages, above a guaranteed floor (slots).
@@ -1028,10 +1105,15 @@ def _shared_region_plan(
         plan,
         hot_slots_per_block=k,
         hot_pool_bytes=shared_region_fixed_bytes(geo, plan.max_num_seqs)
-        + (lane_view_bytes(geo, plan.max_num_seqs)[1] if lane_view else 0),
+        + (
+            lane_view_bytes(geo, plan.max_num_seqs, lane_view_rows)[1]
+            if lane_view_rows
+            else 0
+        ),
         hot_pool_min_groups=0 if auto else plan.hot_pool_min_groups,
         value_shadow=value_arbitration,
-        lane_view=lane_view,
+        lane_view_rows=lane_view_rows,
+        host_hot_mode=host_hot_mode,
     )
     blocks = plan.gpu_history_budget_blocks
     return replace(plan, gpu_history_blocks=blocks, hot_pool_groups=blocks * k)

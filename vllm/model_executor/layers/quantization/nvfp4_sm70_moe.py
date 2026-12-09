@@ -1241,6 +1241,16 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
         layer.w2_tm_weight = Parameter(torch.stack(w2_tm_weights), requires_grad=False)
         prepared_w13_scales = torch.stack(w13_tm_scales)
         prepared_w2_scales = torch.stack(w2_tm_scales)
+        w13_k_ld = int(w13_meta[0][0].item())
+        w13_q_ld = int(w13_meta[0][1].item())
+        w2_k_ld = int(w2_meta[0][0].item())
+        w2_q_ld = int(w2_meta[0][1].item())
+        # Free the per-expert prepare outputs before the persistent per-layer
+        # tables below are allocated. Otherwise those small tables land between
+        # the per-expert blocks and pin mostly empty pages once they are freed.
+        del w13_tm_weights, w13_tm_scales, w13_meta, prepared_w13
+        del w2_tm_weights, w2_tm_scales, w2_meta, prepared_w2
+        del w13_unpacked, w13_scales_chunk, w13_scales_half, w2_unpacked, w2_scales_half
         if raw_scale:
             # Extract the raw E4M3 scale codes once per layer from the
             # stacked prepared scales instead of once per expert.
@@ -1255,6 +1265,7 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
                 .view(torch.uint8)
                 .contiguous()
             )
+            del physical_global
             raw_w2_globals = w2_globals.reshape(num_experts, 1).contiguous()
             raw_w2_codes = (
                 (prepared_w2_scales.float() / raw_w2_globals[:, :, None])
@@ -1307,10 +1318,6 @@ class NvFp4SM70MoEMethod(FusedMoEMethodBase):
             layer.w13_tm_scales = Parameter(prepared_w13_scales, requires_grad=False)
             layer.w2_tm_scales = Parameter(prepared_w2_scales, requires_grad=False)
 
-        w13_k_ld = int(w13_meta[0][0].item())
-        w13_q_ld = int(w13_meta[0][1].item())
-        w2_k_ld = int(w2_meta[0][0].item())
-        w2_q_ld = int(w2_meta[0][1].item())
         w13_ptrs = sm70_ops.awq_moe_build_strided_ptrs(
             layer.w13_tm_weight,
             layer.w13_tm_scales,

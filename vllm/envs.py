@@ -376,6 +376,8 @@ if TYPE_CHECKING:
     VLLM_SM70_GDN_SKINNY_MPLAN: bool = False
     VLLM_SM70_HOST_DECODE_FAST: bool = True
     VLLM_SM70_HOST_KV_COMPARE_REPLICAS: bool = False
+    VLLM_SM70_HOST_KV_HOT_MODE: str = ""
+    VLLM_SM70_HOST_KV_SHARED_CHECK: bool = False
     VLLM_SM70_QSA_LOCAL_INPUTS_FUSED: bool = True
     REVOLTA_QSA_GROUPED_LPT: bool = False
     REVOLTA_SKINNY_MPLAN: bool = False
@@ -1043,6 +1045,8 @@ if TYPE_CHECKING:
     VLLM_QWEN4EXP_PLE_HOST_GIB: float | None = None
     VLLM_QWEN4EXP_PLE_VRAM_RESERVE_GIB: float | None = None
     VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB: float | None = None
+    VLLM_HOST_MEMORY_PREFLIGHT: str = "error"
+    VLLM_HOST_MEMORY_WORKER_RESERVE_GIB: float = 0.0
     VLLM_SM70_CHECKPOINT_CACHE_DROP: bool = True
     REVOLTA_RESEARCH_CHECKPOINT_CACHE_DROP: bool = False
     VLLM_LOG_MODEL_INSPECTION: bool = False
@@ -4763,6 +4767,33 @@ environment_variables: dict[str, Callable[[], Any]] = {
         description=(
             "Compare encoded host K/V and scales between same-head DCP1 "
             "replicas in the scheduler, independently of host deduplication."
+        ),
+        category="debug",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_SM70_HOST_KV_HOT_MODE": env_var(
+        lambda: os.getenv("VLLM_SM70_HOST_KV_HOT_MODE", "").strip().lower(),
+        description=(
+            "Overrides kernel_config.long_context_kv.host_hot_mode when set: "
+            "'lend' or 'shared' hot map for the prefill lane."
+        ),
+        category="configuration",
+        declared_default="''",
+        effective_default="'' (use kernel_config.long_context_kv.host_hot_mode).",
+        automatic_conditions=(),
+        acceleration_paths=("Active Host KV hot pages",),
+        user_visible=False,
+    ),
+    "VLLM_SM70_HOST_KV_SHARED_CHECK": env_var(
+        lambda: bool(int(os.getenv("VLLM_SM70_HOST_KV_SHARED_CHECK", "0"))),
+        description=(
+            "With host_hot_mode=shared, check the shared hot map's invariants "
+            "on the device at every main step head (not on the lane side) and "
+            "log violations (one synchronization per step)."
         ),
         category="debug",
         declared_default="False",
@@ -16503,6 +16534,37 @@ environment_variables: dict[str, Callable[[], Any]] = {
         acceleration_paths=(),
         user_visible=True,
     ),
+    # Startup check for the combined configured host-memory demand.
+    "VLLM_HOST_MEMORY_PREFLIGHT": env_var(
+        env_with_choices(
+            "VLLM_HOST_MEMORY_PREFLIGHT", "error", ["error", "warn", "off"]
+        ),
+        description=(
+            "How to handle a host-memory budget that exceeds startup headroom: "
+            "error stops startup, warn logs the shortage, and off skips the "
+            "combined budget check. The automatic PLE placement check still runs."
+        ),
+        category="configuration",
+        declared_default="'error'",
+        effective_default="'error'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    # Keep the default at zero pending December 9 worker RSS measurements.
+    "VLLM_HOST_MEMORY_WORKER_RESERVE_GIB": env_var(
+        lambda: float(os.getenv("VLLM_HOST_MEMORY_WORKER_RESERVE_GIB", "0")),
+        description=(
+            "Additional host memory in GiB reserved per local worker for runtime "
+            "growth in the startup host-memory budget check."
+        ),
+        category="configuration",
+        declared_default="0.0",
+        effective_default="0.0",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
     "VLLM_SM70_CHECKPOINT_CACHE_DROP": env_var(
         _promoted_flag("VLLM_SM70_CHECKPOINT_CACHE_DROP", "1"),
         description=(
@@ -20631,6 +20693,9 @@ def compile_factors(speculative_config: Any = None) -> dict[str, object]:
 
     ignored_factors: set[str] = {
         "MAX_JOBS",
+        # Startup host-memory accounting only.
+        "VLLM_HOST_MEMORY_PREFLIGHT",
+        "VLLM_HOST_MEMORY_WORKER_RESERVE_GIB",
         # Engine idle policy does not change compiled code.
         "VLLM_SM70_IDLE_CLOCK_SECONDS",
         # Only the resolved physical mesh changes the traced HC graph.
@@ -20641,6 +20706,8 @@ def compile_factors(speculative_config: Any = None) -> dict[str, object]:
         "VLLM_SM70_DCP2_P2P",
         "VLLM_SM70_HOST_DECODE_FAST",
         "VLLM_SM70_HOST_KV_COMPARE_REPLICAS",
+        "VLLM_SM70_HOST_KV_HOT_MODE",
+        "VLLM_SM70_HOST_KV_SHARED_CHECK",
         "VLLM_SM70_QSA_LOCAL_INPUTS_FUSED",
         "REVOLTA_RESEARCH_HOST_DECODE_FAST",
         "REVOLTA_RESEARCH_QSA_LOCAL_INPUTS_FUSED",

@@ -104,7 +104,7 @@ def _copy_mamba_state_block(
         tl.store(dst, data, mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_reqs"])
 def preprocess_mamba_align_fused_kernel(
     idx_mapping_ptr,
     state_idx_ptr,
@@ -217,7 +217,7 @@ def _precopy_mamba_align_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_reqs"])
 def _postprocess_mamba_align_kernel(
     num_accepted_snapshot_ptr,
     num_accepted_out_ptr,

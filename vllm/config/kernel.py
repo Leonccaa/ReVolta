@@ -680,6 +680,15 @@ class LongContextKVConfig:
     prefill_insert_age: Literal["old", "recent"] = "old"
     """``union`` only: hot groups that only prefill rows want are inserted
     as old (first evicted) or recent."""
+    host_hot_mode: Literal["lend", "shared"] = "lend"
+    """Hot slots of the prefill lane with the shared GPU region. ``lend``
+    (default): the lane keeps a private hot map over the history IDs lent
+    to each job and drops it when the job ends. ``shared``: main path and
+    lane share one hot map; lent IDs only move a partition boundary, a
+    group the other side holds is copied device to device, and the main
+    path adopts the lane's resident groups when a job ends.
+    ``VLLM_SM70_HOST_KV_HOT_MODE`` overrides it. Runtime only; excluded from
+    the compile hash."""
     value_arbitration: bool = True
     """Host placement with the shared GPU region only: move the boundary
     between the GPU prefix-index cache and the hot pages by bounded value
@@ -1298,6 +1307,7 @@ class KernelConfig:
                         "superseded_keep_ssd",
                         "enable_junction_evidence",
                         "staged_writethrough",
+                        "host_hot_mode",
                     )
                     and not (
                         item[0] == "host_store_gib"

@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 from vllm.v1.core.sched.output import NewRequestData
 
 if TYPE_CHECKING:
+    from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorMetadata
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
         ReplicaWriteHashes,
     )
@@ -138,6 +139,13 @@ class LaneJob:
     # Host KV: history IDs whose shared-region hot slots the scheduler lent
     # the job (claimed from the main hot region at the issuing step's head).
     host_hot_ids: list[int] = field(default_factory=list)
+    # EC consumer: the encoder outputs the job loads from the CPU cache
+    # (pinned by the scheduler; see ECConnectorBase.build_lane_meta).
+    ec_metadata: ECConnectorMetadata | None = None
+    # Indices into new_req.mm_features of the inputs the job also encodes for
+    # the main path (one per output): the main runner takes their outputs
+    # into its encoder cache when the job finishes.
+    handover: tuple[int, ...] = ()
 
 
 @dataclass

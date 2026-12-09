@@ -6,6 +6,7 @@ import contextlib
 import threading
 import time
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import torch
@@ -357,6 +358,8 @@ def _tier_lane(monkeypatch, loads, end=20000, fail_at=None):
     lane.main_load = loads[0]
     current: list[int] = []
     forwards: list[tuple[int, int, int]] = []
+    frees: list[Any] = []
+    lane.frees = frees
 
     concurrent_at_forward: list[bool] = []
 
@@ -375,6 +378,9 @@ def _tier_lane(monkeypatch, loads, end=20000, fail_at=None):
         enter_job=lambda job_id, hot_ids: None,
         end_job=lambda job_id: None,
         _remove_request=lambda req_id: None,
+        hold_encoder_outputs=lambda job: frees.append("hold"),
+        load_encoder_outputs=lambda job_id, hi: frees.append(("load", hi)),
+        free_encoder_outputs=lambda job_id, before=None: frees.append(before),
     )
 
     @contextlib.contextmanager
@@ -417,6 +423,9 @@ def _tier_lane(monkeypatch, loads, end=20000, fail_at=None):
     # each forward.
     assert concurrent_at_forward == [sms == 80 for _, _, sms in forwards]
     assert len(concurrent) == len(forwards)
+    # Encoder outputs: loaded and let go of chunk by chunk, then all of them.
+    per_chunk = [x for _, hi, _ in forwards for x in (("load", hi), hi)]
+    assert frees == ["hold", *per_chunk, None]
     return forwards
 
 
@@ -733,6 +742,7 @@ def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
                 comm_timing=False,
                 post_kv_reserve_mib=reserve,
                 cuda_graphs=False,
+                multimodal=False,
             ),
             cache_config=SimpleNamespace(kv_cache_memory_bytes=fixed_kv),
         ),
@@ -2214,3 +2224,246 @@ def test_host_history_job_state_round_trips_in_place():
     for n in names:
         assert getattr(view, n) is held[n]
         assert torch.equal(getattr(view, n), torch.arange(6))
+
+
+def _mm_runner(encoded, budget=1000, mtp=False):
+    """A lane runner stub for the encoder routing: a real encoder cache and a
+    model state that records each batch encoded before the forward."""
+    from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+
+    def execute_mm_encoder(inputs):
+        ((req_id, ids),) = inputs.items()
+        encoded.append(ids)
+        features = runner.encoder_cache.mm_features[req_id]
+        for i in ids:
+            runner.encoder_cache.encoder_outputs[features[i].identifier] = i
+
+    runner = SimpleNamespace(
+        speculator=SimpleNamespace(supports_mm_inputs=True) if mtp else None,
+        encoder_cache=EncoderCache(),
+        encoder_budget=budget,
+        model_state=SimpleNamespace(execute_mm_encoder=execute_mm_encoder),
+        _job_encoder_ends={},
+        _job_ec_pending={},
+        _job_ec_loads={},
+        _handover={},
+        ec_steps=[],
+    )
+    for name in (
+        "_encoder_inputs",
+        "hold_encoder_outputs",
+        "load_encoder_outputs",
+        "free_encoder_outputs",
+        "hand_over_encoder_outputs",
+        "take_handover",
+    ):
+        setattr(runner, name, getattr(PrefillLaneRunner, name).__get__(runner))
+    runner._ec_load = runner.ec_steps.append
+    return runner
+
+
+def _mm_req(items, req_id="L"):
+    """A lane request with one item per (identifier, offset, length)."""
+    from vllm.multimodal.inputs import PlaceholderRange
+
+    features = [
+        SimpleNamespace(
+            identifier=identifier,
+            mm_position=PlaceholderRange(offset=offset, length=length),
+        )
+        for identifier, offset, length in items
+    ]
+    return SimpleNamespace(req_id=req_id, num_computed_tokens=0, mm_features=features)
+
+
+@pytest.mark.parametrize("mtp", [False, True])
+def test_lane_chunk_schedules_the_items_it_reaches(mtp):
+    """As the main scheduler: items overlapping the chunk, plus the one the
+    drafter's lookahead reaches; not those already cached or passed."""
+    encoded: list[list[int]] = []
+    runner = _mm_runner(encoded, mtp=mtp)
+    req = _mm_req([("a", 10, 100), ("b", 500, 100), ("c", 1000, 100)])
+
+    assert runner._encoder_inputs(req, 0, 500) == {"L": [0, 1] if mtp else [0]}
+    runner.encoder_cache.encoder_outputs["b"] = "cached"
+    assert runner._encoder_inputs(req, 500, 1000) == ({"L": [2]} if mtp else {})
+    assert runner._encoder_inputs(req, 600, 1000) == ({"L": [2]} if mtp else {})
+    assert not encoded
+
+
+def test_lane_encodes_in_batches_of_the_main_step_budget():
+    """Items past the budget are encoded before the forward, a budget at a
+    time."""
+    encoded: list[list[int]] = []
+    runner = _mm_runner(encoded, budget=250)
+    req = _mm_req([("a", 0, 100), ("b", 100, 100), ("c", 200, 100), ("d", 300, 100)])
+
+    assert runner._encoder_inputs(req, 0, 400) == {"L": [2, 3]}
+    assert encoded == [[0, 1]]
+    assert set(runner.encoder_cache.encoder_outputs) == {"a", "b"}
+
+
+def test_lane_encodes_a_repeated_item_once():
+    encoded: list[list[int]] = []
+    runner = _mm_runner(encoded, budget=150)
+    req = _mm_req([("a", 0, 100), ("b", 100, 100), ("a", 200, 100), ("c", 300, 100)])
+
+    assert runner._encoder_inputs(req, 0, 400) == {"L": [3]}
+    assert encoded == [[0], [1]]
+
+
+def _mm_job(job_id, req, end, ec_loads=None, handover=()):
+    from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
+        ECCPUConnectorMetadata,
+    )
+
+    meta = None
+    if ec_loads:
+        meta = ECCPUConnectorMetadata(
+            loads={h: (tid, [tid], (1, 1)) for h, tid in ec_loads.items()}
+        )
+    return LaneJob(
+        job_id=job_id, new_req=req, end=end, ec_metadata=meta, handover=handover
+    )
+
+
+def test_lane_frees_encoder_outputs_once_passed():
+    """An output leaves the cache once the job has passed its placeholder,
+    the rest at the job's end."""
+    runner = _mm_runner([])
+    cache = runner.encoder_cache.encoder_outputs
+    req = _mm_req([("x", 0, 100), ("y", 250, 100), ("w", 400, 100)])
+    runner.hold_encoder_outputs(_mm_job(0, req, 999))
+    cache.update(x=0, y=1, w=3)
+
+    runner.free_encoder_outputs(0, 300)
+    assert set(cache) == {"y", "w"}  # y crosses the chunk's end.
+    runner.free_encoder_outputs(0)
+    assert not cache
+    assert not runner._job_encoder_ends
+
+
+def test_lane_keeps_a_recurring_output_until_its_last_place():
+    runner = _mm_runner([])
+    cache = runner.encoder_cache.encoder_outputs
+    req = _mm_req([("x", 0, 100), ("y", 150, 50), ("x", 400, 100)])
+    runner.hold_encoder_outputs(_mm_job(0, req, 999))
+    cache.update(x=0, y=1)
+
+    runner.free_encoder_outputs(0, 300)
+    assert set(cache) == {"x"}
+    runner.free_encoder_outputs(0, 500)
+    assert not cache
+
+
+def test_lane_frees_an_output_jobs_share_once_every_job_passed_it():
+    runner = _mm_runner([])
+    cache = runner.encoder_cache.encoder_outputs
+    a = _mm_req([("x", 0, 100), ("y", 100, 100)], "A")
+    b = _mm_req([("y", 50, 100), ("z", 300, 100)], "B")
+    runner.hold_encoder_outputs(_mm_job(0, a, 999))
+    runner.hold_encoder_outputs(_mm_job(1, b, 999))
+    cache.update(x=0, y=1, z=2)
+
+    runner.free_encoder_outputs(0, 300)
+    assert set(cache) == {"y", "z"}  # B still holds y.
+    runner.free_encoder_outputs(1, 300)
+    assert set(cache) == {"z"}
+    runner.free_encoder_outputs(1)
+    assert not cache
+
+
+def test_lane_hands_over_the_outputs_the_main_path_computes():
+    """At its end the job encodes the handover inputs its cache lacks, a
+    budget at a time, and keeps all of them for the main thread, which takes
+    them with the report; the lane lets go of its own references."""
+    encoded: list[list[int]] = []
+    runner = _mm_runner(encoded, budget=150)
+    runner.encoder_cache.add_request("L", None)
+    req = _mm_req([("a", 900, 200), ("b", 1100, 100), ("c", 1200, 100)])
+    runner.encoder_cache.mm_features["L"] = req.mm_features
+    job = _mm_job(5, req, 1000, handover=(0, 1, 2))
+    runner.hold_encoder_outputs(job)
+    runner.encoder_cache.encoder_outputs["a"] = "a-out"  # From its last chunk.
+
+    runner.hand_over_encoder_outputs(job)
+    runner.free_encoder_outputs(5)
+
+    assert encoded == [[1], [2]]
+    assert not runner.encoder_cache.encoder_outputs
+    assert runner.take_handover({5}) == {"a": "a-out", "b": 1, "c": 2}
+    assert runner.take_handover({5}) == {}
+
+
+def test_lane_job_that_only_encodes_hands_over_without_a_forward(monkeypatch):
+    """A job ending where it starts runs no chunk: it adds the request to the
+    lane's encoder cache, encodes the handover inputs a budget at a time on
+    the lane thread's stream, keeps them for the main thread and forgets the
+    request."""
+    encoded: list[list[int]] = []
+    runner = _mm_runner(encoded, budget=150)
+    runner.state_block_size = None
+    runner.host_history = None
+    runner.end_job = lambda job_id: None
+    runner.run_chunk = lambda *args: pytest.fail("no forward")
+    runner._remove_request = lambda req_id: pytest.fail("no request added")
+    lane = object.__new__(PrefillLane)
+    lane.runner = runner
+    lane.chunk_limit = lane.full_chunk_limit = 2048
+    lane._comm_timer = None
+    lane.tiers = []
+    stream = _FakeStream()
+    lane.scope = ls.RunnerScope(name="test_lane", stream=stream)
+    streams: list[Any] = []
+
+    @contextlib.contextmanager
+    def on(s):
+        streams.append(s)
+        yield
+
+    monkeypatch.setattr(torch.cuda, "stream", on)
+    req = _mm_req([("a", 100, 100), ("b", 300, 100), ("c", 500, 100)])
+    req.num_computed_tokens = 150
+    job = _mm_job(4, req, 150, handover=(0, 1, 2))
+
+    assert sum(1 for _ in lane._run_job(job)) == 0
+
+    assert streams == [stream]
+    assert encoded == [[0], [1], [2]]
+    assert runner.take_handover({4}) == {"a": 0, "b": 1, "c": 2}
+    assert not runner.encoder_cache.encoder_outputs
+    assert not runner.encoder_cache.mm_features
+    assert not runner._job_encoder_ends
+
+
+def test_lane_holds_only_what_the_job_reaches():
+    runner = _mm_runner([])
+    req = _mm_req([("p", 0, 100), ("q", 200, 100), ("r", 600, 100)])
+    req.num_computed_tokens = 150
+    runner.hold_encoder_outputs(_mm_job(0, req, 600))
+    # Before the prefix hit: no; at the job's end (lookahead): yes.
+    assert runner._job_encoder_ends[0] == {"q": 300, "r": 700}
+
+
+def test_lane_loads_each_ec_output_with_its_chunk_and_releases_it_once_passed():
+    """A job loads its pinned outputs chunk by chunk (those starting by the
+    chunk's end) and releases its own transfer ids as it passes them, the rest
+    at its end."""
+    runner = _mm_runner([])
+    req = _mm_req([("a", 0, 100), ("b", 500, 100), ("c", 999, 100)])
+    job = _mm_job(3, req, 999, ec_loads={"a": 7, "b": 8, "c": 9})
+    runner.hold_encoder_outputs(job)
+    assert not runner.ec_steps
+
+    runner.load_encoder_outputs(3, 200)
+    assert set(runner.ec_steps[-1].loads) == {"a"}
+    runner.free_encoder_outputs(3, 200)
+    assert runner.ec_steps[-1].releases == [7] and not runner.ec_steps[-1].loads
+    runner.load_encoder_outputs(3, 999)
+    # The output at the job's end too (the drafter's lookahead).
+    assert set(runner.ec_steps[-1].loads) == {"b", "c"}
+    runner.free_encoder_outputs(3, 999)
+    assert runner.ec_steps[-1].releases == [8]
+    runner.free_encoder_outputs(3)
+    assert runner.ec_steps[-1].releases == [9]
+    assert not runner._job_ec_loads and not runner._job_ec_pending

@@ -5509,3 +5509,126 @@ def test_ec_consumer_cannot_admit_two_images_over_cpu_capacity(make_ec_cpu_sched
     )
     delegate._sessions[("encoder", 1)]._zmq.send.assert_not_called()
     assert not delegate._cache.has_held_entries()
+
+
+def _ec_lane_scheduler(make_ec_cpu_scheduler, ec_role, **lane):
+    from vllm.config import PrefillLaneConfig
+    from vllm.v1.core.sched.lane import PrefillLaneScheduler
+
+    scheduler, delegate = make_ec_cpu_scheduler(ec_role, cpu_blocks=8)
+    config = PrefillLaneConfig(
+        enabled=True, min_prompt_tokens=300, multimodal=True, **lane
+    )
+    config.resolve({})
+    scheduler.vllm_config.prefill_lane_config = config
+    # A lane job takes a request slot of its own.
+    scheduler.vllm_config.scheduler_config.max_num_seqs = 3
+    scheduler.max_num_running_reqs = 3
+    scheduler.lane = PrefillLaneScheduler(
+        scheduler.vllm_config,
+        mamba_align=False,
+        mamba_state_block_size=16,
+        use_eagle=False,
+    )
+    return scheduler, delegate
+
+
+def _lane_step(scheduler):
+    output = scheduler.schedule()
+    scheduler.update_from_output(
+        output, ModelRunnerOutput(req_ids=[], req_id_to_index={})
+    )
+    return output
+
+
+@pytest.mark.parametrize("ec_role", ["ec_consumer", "ec_both"])
+def test_ec_prompt_waiting_for_the_lane_fetches_nothing_yet(
+    make_ec_cpu_scheduler, ec_role, monkeypatch
+):
+    """A prompt with an image that waits for a lane slot does not ask the
+    connector for its outputs until it can take the slot."""
+    scheduler, delegate = _ec_lane_scheduler(make_ec_cpu_scheduler, ec_role, max_jobs=1)
+    first, image = create_requests(
+        num_requests=2,
+        num_tokens=1000,
+        mm_hashes_list=[["first"], ["image"]],
+        mm_positions=[[PlaceholderRange(offset=100, length=4)]] * 2,
+    )
+    asked = []
+    ensure = scheduler.ec_connector.ensure_cache_available
+
+    def ensure_cache_available(request, *args):
+        asked.append(request.request_id)
+        return ensure(request, *args)
+
+    monkeypatch.setattr(
+        scheduler.ec_connector, "ensure_cache_available", ensure_cache_available
+    )
+    scheduler.add_request(first)
+    (job,) = _lane_step(scheduler).lane_jobs
+    scheduler.add_request(image)
+    asked.clear()
+
+    assert not _lane_step(scheduler).lane_jobs
+    assert asked == []
+    # Once the lane can take it, the connector is asked for its outputs.
+    scheduler.lane.max_jobs = 2
+    scheduler.lane.jobs[job.job_id].encodes = False
+    _lane_step(scheduler)
+    assert image.request_id in asked
+
+
+@pytest.mark.parametrize("ec_role", ["ec_consumer", "ec_both"])
+def test_ec_lane_job_loads_its_own_pins_while_the_main_path_idles(
+    make_ec_cpu_scheduler, ec_role
+):
+    """A prompt with an image takes the prefill lane while nothing runs on
+    the main path. The lane job carries its own loads of what the CPU cache
+    holds, pinned apart from the main runner's; the engine keeps stepping for
+    the request in the lane, and the idle steps' worker reports release the
+    pins."""
+    scheduler, delegate = _ec_lane_scheduler(make_ec_cpu_scheduler, ec_role)
+    delegate._cache.alloc("image", 4, (4, 768))
+    delegate._cache.mark_ready("image")
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=1000,
+        mm_hashes_list=[["image"]],
+        mm_positions=[[PlaceholderRange(offset=100, length=4)]],
+    )
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    assert not output.num_scheduled_tokens
+    (job,) = output.lane_jobs
+    ((transfer_id, block_ids, shape),) = job.ec_metadata.loads.values()
+    assert job.ec_metadata.loads.keys() == {"image"}
+    assert tuple(block_ids) == delegate._cache.get("image").block_ids
+    # Not the main runner's: its step loads nothing, and it holds nothing.
+    assert output.ec_connector_metadata.loads == {}
+    assert "image" not in delegate._resident
+    assert not delegate._cache.get("image").evictable
+
+    def idle_step(completed_loads):
+        output = scheduler.schedule()
+        assert not output.num_scheduled_tokens
+        worker_output = ModelRunnerOutput(
+            req_ids=[],
+            req_id_to_index={},
+            ec_connector_output=ECConnectorOutput(
+                ec_connector_worker_meta=ECCPUWorkerMetadata(
+                    completed_loads=completed_loads
+                )
+            ),
+        )
+        scheduler.update_from_output(output, worker_output)
+
+    # The request in the lane keeps the engine stepping.
+    assert scheduler.has_requests()
+    idle_step([])
+    assert not delegate._cache.get("image").evictable
+    # The lane runner's load (ec_both) or release (host resident) completes;
+    # the main runner's next worker metadata reports it.
+    idle_step([transfer_id])
+    assert delegate._cache.get("image").evictable
+    assert not delegate._load_acks

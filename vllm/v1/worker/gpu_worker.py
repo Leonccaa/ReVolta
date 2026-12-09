@@ -70,6 +70,7 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+from vllm.v1.lane import lane_encodes_for_main
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
     AsyncModelRunnerOutput,
@@ -623,6 +624,15 @@ class Worker(WorkerBase):
             self._prefill_lane = PrefillLane.create(
                 cast(Any, self.model_runner), self.vllm_config
             )
+            cast(Any, self.model_runner).profile_encoder_in_lane = (
+                self._prefill_lane is not None
+                and lane_encodes_for_main(self.vllm_config)
+            )
+            if cast(Any, self.model_runner).profile_encoder_in_lane:
+                logger.info(
+                    "The prefill lane encodes images and video for the main "
+                    "path: the main path keeps no encoder memory."
+                )
             # What the lane keeps allocated (its buffers, workspaces and the
             # placeholder for after the KV cache): counted below as warm-up
             # residual, so taken from the KV cache.
@@ -965,6 +975,11 @@ class Worker(WorkerBase):
                 if not any(x in compile_range for x in all_sizes):
                     warmup_sizes.append(compile_range.end)
 
+        # Not beyond the main path's largest step, which memory profiling ran
+        # (smaller with the prefill lane on): the main path runs no larger.
+        step = getattr(self.model_runner, "profile_num_tokens", None)
+        if step is not None:
+            warmup_sizes = sorted({min(size, step) for size in warmup_sizes})
         # We skip EPLB here since we don't want to record dummy metrics
         for size in sorted(warmup_sizes, reverse=True):
             logger.info("Compile and warming up model for size %d", size)
@@ -1495,7 +1510,10 @@ class Worker(WorkerBase):
         """Turn the lane off before the KV cache exists (engine start-up RPC,
         collective). Returns the bytes this gives back to the KV cache: the
         device memory the lane and its communicators freed, and its
-        activation peak, which profiling counted."""
+        activation peak, which profiling counted, less any part still needed
+        by the main encoder. The main path keeps its step limit
+        (max_num_scheduled_tokens): its memory was profiled for that step,
+        not for max_num_batched_tokens."""
         self.vllm_config.prefill_lane_config.enabled = False
         lane = self._prefill_lane
         if lane is None:
@@ -1505,6 +1523,9 @@ class Worker(WorkerBase):
         torch.accelerator.empty_cache()
         before = torch.accelerator.get_memory_info(self.device)[0]
         peak = lane.activation_peak
+        if cast(Any, self.model_runner).profile_encoder_in_lane:
+            # Keep the encoder peak out of the new KV budget for the main path.
+            peak -= lane.encoder_peak_bytes
         lane.shutdown()
         lane._release_restricted_tiers()
         self._prefill_lane = None
@@ -1519,6 +1540,12 @@ class Worker(WorkerBase):
         """Whether this worker's prefill lane started (engine start-up RPC)."""
         return self._prefill_lane is not None
 
+    def prefill_lane_reads_end_input(self) -> bool:
+        """Whether a lane job also reads the image or video at its end: the
+        drafter reads multimodal inputs ahead (engine start-up RPC)."""
+        speculator = getattr(self.model_runner, "speculator", None)
+        return speculator is not None and speculator.supports_mm_inputs
+
     def _submit_lane_jobs(self, jobs) -> None:
         if self._prefill_lane is None:
             logger.warning(
@@ -1529,12 +1556,34 @@ class Worker(WorkerBase):
             return
         self._prefill_lane.submit(jobs)
 
+    def _take_lane_handover(self, report) -> None:
+        """Put the encoder outputs the finished lane jobs encoded for the
+        main path into the main runner's encoder cache, on this thread: the
+        scheduler registers them once every rank has reported the jobs, and
+        frees them as its own."""
+        assert self._prefill_lane is not None
+        outputs = self._prefill_lane.take_handover(report)
+        if not outputs:
+            return
+        from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
+
+        encoder_cache = self.model_runner.encoder_cache
+        assert isinstance(encoder_cache, EncoderCache)
+        # Made on the lane's stream, which has synchronized; read and freed
+        # in the main runner's stream order from here on.
+        stream = torch.cuda.current_stream(self.device)
+        for output in outputs.values():
+            output.record_stream(stream)
+        encoder_cache.encoder_outputs.update(outputs)
+
     def _attach_lane_report(self, output, idle: bool):
         """Put the lane jobs completed so far into ``output.lane_report``."""
         from vllm.v1.lane.jobs import LaneReport
 
         if self._prefill_lane is not None:
             report = self._prefill_lane.take_report(idle)
+            if report.finished:
+                self._take_lane_handover(report)
         else:
             report = LaneReport()
         report.failed |= self._lane_rejected

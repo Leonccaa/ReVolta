@@ -155,8 +155,10 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
             # main path (capped at max_num_seqs). Four PCIe V100s, FP8 TP4,
             # two 48-64K prefills and four 6-10K decodes: decode TPOT median
             # 137.7 ms with one lane job, 9.2 with four, 6.9 with sixteen;
-            # medium-prompt first token 10.8, 7.0 and 7.6 s.
-            "max_jobs": 16,
+            # medium-prompt first token 10.8, 7.0 and 7.6 s. No limit of the
+            # lane's own (max_jobs): max_num_seqs bounds the jobs.
+            # Images and video take the lane too.
+            "multimodal": True,
             # What the lane allocates once the KV cache exists. Its restricted
             # tiers run and its attention workspaces are created before the
             # KV cache, so only block tables and attention metadata are left:
@@ -169,6 +171,21 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
             # transient copy of its selection table (about 128 MiB at 8192
             # rows): 192 MiB there, from that estimate, not measured.
             "post_kv_reserve_mib": 64 if ctx.tensor_parallel_size == 4 else 192,
+            # The main path's step: one 1072-token state block beside 16
+            # decodes with up to 7 draft tokens (DFlash2; MTP3 takes 64).
+            # The tail a lane job leaves to the main path (one to two state
+            # blocks) then takes at most two steps. The KV cache sets aside
+            # the main path's activations for this step, not for
+            # max_num_batched_tokens.
+            "main_step_tokens": 1072 + 16 * 8,
+            # Prompts the main path reads in two such steps stay on it.
+            "min_prompt_tokens": 2 * 1072,
+            # The hidden-state all-reduce (or sequence-parallel reduce-scatter)
+            # of a whole chunk, 8192 tokens x 2048 x FP16 = 32 MiB, takes one
+            # round. Wider collectives take more: the sequence-parallel
+            # all-gathers of the four HC streams (up to 80 MiB with MTP), the
+            # MTP draft input gather and the DCP attention all-to-all.
+            "peer_copy_staging_mib": 32,
         }
 
     @classmethod

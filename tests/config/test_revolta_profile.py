@@ -3018,6 +3018,32 @@ def test_speculative_draft_keeps_target_graph_reserve(profile, monkeypatch, tmp_
     apply_kernel.assert_called_once()
 
 
+@pytest.mark.parametrize("ec_role, multimodal", [(None, True), ("ec_both", False)])
+def test_profile_multimodal_lane_off_on_an_ec_producer(
+    profile, monkeypatch, tmp_path, ec_role, multimodal
+):
+    from transformers import Qwen3Config
+
+    from vllm import revolta_profile
+    from vllm.config import ECTransferConfig, ModelConfig, VllmConfig
+
+    monkeypatch.setattr(
+        revolta_profile, "_apply_profile_defaults", profile._apply_profile_defaults
+    )
+    admit_mock_model(monkeypatch, "Qwen3ForCausalLM")
+    Qwen3Config(architectures=["Qwen3ForCausalLM"]).save_pretrained(tmp_path)
+    ec = None
+    if ec_role is not None:
+        ec = ECTransferConfig(ec_connector="ECExampleConnector", ec_role=ec_role)
+    config = VllmConfig(
+        model_config=ModelConfig(
+            model=str(tmp_path), dtype="float16", skip_tokenizer_init=True
+        ),
+        ec_transfer_config=ec,
+    )
+    assert config.prefill_lane_config.multimodal is multimodal
+
+
 def test_qwen4_35b_admits_tp2_with_the_tp4_defaults(profile):
     config = _qwen4_35b()
     for method in (None, "mtp", "dflash"):
@@ -3165,9 +3191,15 @@ def test_lane_main_coresident_sms(profile_name, expected, tp, reserve, mode):
         "enabled": True,
         "main_coresident_sms": expected,
         "chunk_tokens": 8192,
-        "max_jobs": 16,
+        "multimodal": True,
         "post_kv_reserve_mib": reserve,
+        # One state block (1632 / 1072 tokens) beside 16 decodes with 7 drafts,
+        # and the two blocks the main path reads in two such steps.
+        "main_step_tokens": 1760 if profile_name == "flash_next" else 1200,
+        "min_prompt_tokens": 3264 if profile_name == "flash_next" else 2144,
     }
+    if profile_name == "qwen4":
+        lane["peer_copy_staging_mib"] = 32
     assert profile[profile_name].prefill_lane_defaults(ctx) == lane
 
 

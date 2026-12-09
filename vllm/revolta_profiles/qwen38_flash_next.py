@@ -80,12 +80,18 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
             # Long prompts take turns in the lane (capped at max_num_seqs).
             # Four PCIe V100s, TP4/DCP2 host KV with MTP, sixteen: 69 lane
             # jobs ran with none failed, and every concurrent long prompt
-            # retrieved its own code.
-            "max_jobs": 16,
+            # retrieved its own code. No limit of the lane's own (max_jobs).
+            # Images and video take the lane too.
+            "multimodal": True,
             # Only block tables and attention metadata are left after the KV
             # cache (4 MiB per rank at 16 requests of 524288 tokens); see the
             # Qwen4-35B profile.
             "post_kv_reserve_mib": 64,
+            # The main path's step: one 1632-token state block beside 16
+            # decodes, with room for 7 draft tokens each; see the Qwen4-35B
+            # profile.
+            "main_step_tokens": 1632 + 16 * 8,
+            "min_prompt_tokens": 2 * 1632,
         }
 
     @classmethod

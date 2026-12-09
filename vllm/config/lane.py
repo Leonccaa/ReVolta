@@ -32,7 +32,9 @@ _BUILTIN_DEFAULTS = {
     "gil_switch_interval_s": 1e-4,
     # None: max_num_seqs (no limit of the lane's own).
     "max_jobs": None,
+    "multimodal_max_jobs": 1,
     "cuda_graphs": False,
+    "peer_copy_staging_mib": 64,
 }
 
 
@@ -69,6 +71,13 @@ class PrefillLaneConfig:
     the lane's memory profile includes one encoder run at that budget. Not
     for models with DeepStack features or with ``disable_chunked_mm_input``;
     such prompts stay on the main path."""
+
+    multimodal_max_jobs: int | None = Field(default=None, ge=1)
+    """With ``multimodal``: lane jobs with images or video to encode in flight
+    at the same time (within ``max_jobs``); more wait for the lane. The lane's
+    memory profile holds the encoder outputs of each, so a larger value
+    leaves less memory for the KV cache. None takes the model profile's
+    value, else 1."""
 
     min_prompt_tokens: int | None = Field(default=None, ge=MIN_LANE_CHUNK_TOKENS)
     """Smallest number of prompt tokens left to compute, after the prefix
@@ -235,7 +244,7 @@ class PrefillLaneConfig:
     wait milliseconds. None takes the model profile's value if it sets one,
     else 1e-4 s."""
 
-    peer_copy_staging_mib: int = Field(default=64, ge=1)
+    peer_copy_staging_mib: int | None = Field(default=None, ge=1)
     """With ``comm_backend="peer_copy"``: the size of one staging slot. Each
     GPU holds two slots for each lane communicator (TP, and DCP when DCP > 1),
     allocated when the lane starts and kept until the worker exits. When the
@@ -243,7 +252,10 @@ class PrefillLaneConfig:
     not hold a max_model_len request with it, or a fixed KV cache size leaves
     it too little), they are freed with the lane; when it turns itself off
     after the KV cache exists, they are kept. A larger payload is sent in
-    several rounds."""
+    several rounds: an all-reduce, a reduce-scatter or an all-to-all puts a
+    rank's whole input in one slot, an all-gather the rank's own part (half
+    the group's parts when exchanging in pairs). None takes the model
+    profile's value (32 for Qwen4-35B-A3B), else 64."""
 
     post_kv_reserve_mib: int | None = Field(default=None, ge=0)
     """GPU memory set aside before the KV cache is sized, for what the lane

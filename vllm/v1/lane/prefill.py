@@ -52,6 +52,7 @@ from vllm.v1.core.sched.output import (
 )
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.lane import (
+    lane_encodes_for_main,
     lane_takes_multimodal,
     lane_unsupported_reason,
     prefill_lane_chunk_limits,
@@ -386,13 +387,16 @@ class PrefillLaneRunner(GPUModelRunner):
         self._host_job: int | None = None
         self._host_saved: dict[int, Any] = {}
         self.graph_sizes = frozenset(graph_sizes)
-        # Each job's held encoder outputs with the end of their placeholder
-        # (one job with inputs to encode runs at a time), its EC loads not
-        # started yet (offset and load), and those started and not yet
-        # released (mm_hash: transfer id).
+        # Each job's held encoder outputs with the end of their last
+        # placeholder (jobs that share an output keep it until all have
+        # passed it), its EC loads not started yet (offset and load), and
+        # those started and not yet released (mm_hash: transfer id).
         self._job_encoder_ends: dict[int, dict[str, int]] = {}
         self._job_ec_pending: dict[int, dict[str, tuple[int, Any]]] = {}
         self._job_ec_loads: dict[int, dict[str, int]] = {}
+        # The outputs finished jobs encoded for the main path, by job, until
+        # the main thread takes them (take_handover).
+        self._handover: dict[int, dict[str, torch.Tensor]] = {}
         # GPUModelRunner.__init__ installs a fresh process-wide offloader; the
         # main runner's stays in place.
         offloader = get_offloader()
@@ -401,13 +405,26 @@ class PrefillLaneRunner(GPUModelRunner):
         self.load_model()
         # The main scheduler's per-step encoder budget (raised to fit one
         # input), by which the lane encodes before the forward.
-        self.encoder_budget = (
-            MultiModalBudget(
-                main.vllm_config, MULTIMODAL_REGISTRY
-            ).encoder_compute_budget
+        budget = (
+            MultiModalBudget(main.vllm_config, MULTIMODAL_REGISTRY)
             if lane_takes_multimodal(main.vllm_config) and main.supports_mm_inputs
+            else None
+        )
+        self.encoder_budget = budget.encoder_compute_budget if budget else 0
+        # Encoder output rows of every input one prompt may have, which a job
+        # holds at most; and the main path's encoder cache size.
+        self.prompt_encoder_rows = (
+            min(
+                sum(
+                    budget.mm_limits[modality] * num_rows
+                    for modality, num_rows in budget.mm_max_toks_per_item.items()
+                ),
+                budget.max_model_len,
+            )
+            if budget
             else 0
         )
+        self.main_encoder_cache_rows = budget.encoder_cache_size if budget else 0
 
     @property
     def main_stream(self) -> torch.cuda.Stream:
@@ -738,6 +755,7 @@ class PrefillLaneRunner(GPUModelRunner):
         cached = encoder_cache.encoder_outputs
         budget = self.encoder_budget
         batches: list[list[int]] = [[]]
+        seen: set[str] = set()
         used = 0
         for i, feature in enumerate(new_req.mm_features):
             pos = feature.mm_position
@@ -745,6 +763,9 @@ class PrefillLaneRunner(GPUModelRunner):
                 break
             if pos.offset + pos.length <= lo or feature.identifier in cached:
                 continue
+            if feature.identifier in seen:
+                continue
+            seen.add(feature.identifier)
             num_embeds = pos.get_num_embeds()
             if batches[-1] and used + num_embeds > budget:
                 batches.append([])
@@ -760,9 +781,11 @@ class PrefillLaneRunner(GPUModelRunner):
 
     def hold_encoder_outputs(self, job: LaneJob) -> None:
         """Hold the encoder outputs the job reaches, the one at its end
-        included (the drafter's lookahead); the scheduler admits no input
-        twice in a job. Those it pinned in the EC connector's CPU cache are
-        loaded chunk by chunk (load_encoder_outputs)."""
+        included (the drafter's lookahead), until the job has passed their
+        last placeholder in its range. Those the EC connector has for it
+        (pinned in its CPU cache, or files in its shared directory) are
+        loaded chunk by chunk (load_encoder_outputs), each with the chunk
+        that first reaches it."""
         new_req = job.new_req
         ends: dict[str, int] = {}
         offsets: dict[str, int] = {}
@@ -772,7 +795,7 @@ class PrefillLaneRunner(GPUModelRunner):
                 break
             if pos.offset + pos.length > new_req.num_computed_tokens:
                 ends[feature.identifier] = pos.offset + pos.length
-                offsets[feature.identifier] = pos.offset
+                offsets.setdefault(feature.identifier, pos.offset)
         self._job_encoder_ends[job.job_id] = ends
         self._job_ec_loads[job.job_id] = {}
         meta = job.ec_metadata
@@ -780,12 +803,28 @@ class PrefillLaneRunner(GPUModelRunner):
             from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
                 ECCPUConnectorMetadata,
             )
+            from vllm.distributed.ec_transfer.ec_connector.example_connector import (
+                ECExampleConnectorMetadata,
+            )
 
-            assert isinstance(meta, ECCPUConnectorMetadata)
-            self._job_ec_pending[job.job_id] = {
-                mm_hash: (offsets[mm_hash], load)
-                for mm_hash, load in meta.loads.items()
-            }
+            if isinstance(meta, ECExampleConnectorMetadata):
+                # Files in a shared directory: none to release. Each is read
+                # with the chunk that reaches it by _encoder_inputs' rule (its
+                # end plus the drafter's actual lookahead), so the one at the
+                # job's end is not read without that lookahead.
+                lookahead = int(
+                    self.speculator is not None and self.speculator.supports_mm_inputs
+                )
+                self._job_ec_pending[job.job_id] = {
+                    m.mm_hash: (offsets[m.mm_hash] + 1 - lookahead, m)
+                    for m in meta.mm_datas
+                }
+            else:
+                assert isinstance(meta, ECCPUConnectorMetadata)
+                self._job_ec_pending[job.job_id] = {
+                    mm_hash: (offsets[mm_hash], load)
+                    for mm_hash, load in meta.loads.items()
+                }
 
     def load_encoder_outputs(self, job_id: int, hi: int) -> None:
         """Load the job's pinned encoder outputs that start by token ``hi``
@@ -797,27 +836,40 @@ class PrefillLaneRunner(GPUModelRunner):
         from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
             ECCPUConnectorMetadata,
         )
+        from vllm.distributed.ec_transfer.ec_connector.example_connector import (
+            ECExampleConnectorMetadata,
+            MMMeta,
+        )
 
         loads = {h: load for h, (offset, load) in pending.items() if offset <= hi}
-        if loads:
+        if not loads:
+            return
+        for mm_hash in loads:
+            del pending[mm_hash]
+        meta: Any
+        if all(isinstance(load, MMMeta) for load in loads.values()):
+            meta = ECExampleConnectorMetadata()
+            meta.mm_datas = list(loads.values())
+        else:
             for mm_hash, load in loads.items():
-                del pending[mm_hash]
                 self._job_ec_loads[job_id][mm_hash] = load[0]
-            self._ec_load(ECCPUConnectorMetadata(loads=loads))
+            meta = ECCPUConnectorMetadata(loads=loads)
+        self._ec_load(meta)
 
     def free_encoder_outputs(self, job_id: int, before: int | None = None) -> None:
         """Let go of the job's encoder outputs whose placeholders all end by
         token ``before`` (all of them when None), as the main scheduler frees
-        them once computed: they leave the cache, and the job's EC loads of
-        them are released (their pins drop once the copies queued so far have
-        run). The lane's stream has synchronized."""
+        them once computed: an output no job holds leaves the cache, and the
+        job's EC loads of them are released (their pins drop once the copies
+        queued so far have run). The lane's stream has synchronized."""
         ends = self._job_encoder_ends.get(job_id, {})
         loads = self._job_ec_loads.get(job_id, {})
         passed = [h for h, end in ends.items() if before is None or end <= before]
         for mm_hash in passed:
             del ends[mm_hash]
-            assert self.encoder_cache is not None
-            self.encoder_cache.free_encoder_cache(mm_hash)
+            if not any(mm_hash in e for e in self._job_encoder_ends.values()):
+                assert self.encoder_cache is not None
+                self.encoder_cache.free_encoder_cache(mm_hash)
         # Every load is of an output the job holds (the same selection).
         releases = [loads.pop(h) for h in passed if h in loads]
         if before is None:
@@ -832,6 +884,50 @@ class PrefillLaneRunner(GPUModelRunner):
 
             self._ec_load(ECCPUConnectorMetadata(releases=list(releases)))
 
+    def hand_over_encoder_outputs(self, job: LaneJob) -> None:
+        """Encode the inputs the job encodes for the main path that the
+        lane's cache lacks (those past its end), a budget at a time, and keep
+        all of them for the main thread (take_handover). Runs on the job's
+        last stream, before the job lets go of its outputs."""
+        if not job.handover:
+            return
+        new_req = job.new_req
+        req_id = new_req.req_id
+        encoder_cache = self.encoder_cache
+        assert encoder_cache is not None
+        # A job that only encodes runs no forward that adds the request.
+        encoder_cache.add_request(req_id, new_req.mm_features)
+        cached = encoder_cache.encoder_outputs
+        features = new_req.mm_features
+        batch: list[int] = []
+        used = 0
+        for i in job.handover:
+            if features[i].identifier in cached:
+                continue
+            num_embeds = features[i].mm_position.get_num_embeds()
+            if batch and used + num_embeds > self.encoder_budget:
+                self.model_state.execute_mm_encoder({req_id: batch})
+                batch, used = [], 0
+            batch.append(i)
+            used += num_embeds
+        if batch:
+            self.model_state.execute_mm_encoder({req_id: batch})
+        outputs = {
+            features[i].identifier: cached[features[i].identifier] for i in job.handover
+        }
+        self._handover[job.job_id] = outputs
+        # Those past the job's end are the main path's alone.
+        for mm_hash in outputs:
+            if not any(mm_hash in e for e in self._job_encoder_ends.values()):
+                encoder_cache.free_encoder_cache(mm_hash)
+
+    def take_handover(self, job_ids: set[int]) -> dict[str, torch.Tensor]:
+        """The outputs these finished jobs encoded for the main path."""
+        outputs: dict[str, torch.Tensor] = {}
+        for job_id in job_ids:
+            outputs.update(self._handover.pop(job_id, {}))
+        return outputs
+
     def _ec_load(self, meta: Any) -> None:
         """Run the EC connector's load step for the lane's metadata. The
         completions reach the scheduler with the main runner's next worker
@@ -840,10 +936,13 @@ class PrefillLaneRunner(GPUModelRunner):
         from vllm.distributed.ec_transfer.ec_connector.cpu.connector import (
             ECCPUConnector,
         )
+        from vllm.distributed.ec_transfer.ec_connector.example_connector import (
+            ECExampleConnector,
+        )
 
         assert self.encoder_cache is not None
         ec = get_ec_transfer()
-        assert isinstance(ec, ECCPUConnector)
+        assert isinstance(ec, (ECCPUConnector, ECExampleConnector))
         ec.load_for_lane(self.encoder_cache.encoder_outputs, meta)
 
     def encoder_peak(self) -> int:
@@ -929,6 +1028,8 @@ class PrefillLane:
         # already allocated when finish_setup checks the free memory, though
         # the estimate below counts it: that check asks only for the rest.
         self.prebuilt_bytes = unscoped() - before
+        # The lane's encoder run, measured with multimodal inputs.
+        self.encoder_peak_bytes = 0
         # The largest chunk, on the full tier's stream.
         self.activation_peak: int = self.runtime.call(
             self.runner.warmup, self.full_chunk_limit, True
@@ -937,15 +1038,22 @@ class PrefillLane:
             mm_config = main.model_config.multimodal_config
             if mm_config is not None and not mm_config.skip_mm_profiling:
                 # The lane's encoder runs beside the main path's: its peak
-                # comes on top, with one budget of outputs. The lane runs one
-                # job with inputs to encode at a time and holds the outputs
-                # of its chunk on the GPU (unless they stay host resident):
-                # the chunk's own tokens and the inputs crossing its ends,
-                # each at most one budget, so up to a chunk and a budget more.
-                self.activation_peak += self.runtime.call(self.runner.encoder_peak)
+                # comes on top. Each of the multimodal_max_jobs jobs with
+                # inputs to encode holds at most a prompt's outputs on the GPU
+                # (unless they stay host resident). When the lane encodes for
+                # the main path, which then keeps no encoder memory, the main
+                # runner's encoder cache and the outputs handed over to it
+                # (as many again, until the main path computes them) are
+                # counted here too.
+                self.encoder_peak_bytes = self.runtime.call(self.runner.encoder_peak)
+                self.activation_peak += self.encoder_peak_bytes
                 encoder_runner = self.runner.model_state.encoder_runner
                 if encoder_runner.host_staging is None:
-                    rows = self.full_chunk_limit + self.runner.encoder_budget
+                    jobs = main.vllm_config.prefill_lane_config.multimodal_max_jobs
+                    assert jobs is not None
+                    rows = jobs * self.runner.prompt_encoder_rows
+                    if lane_encodes_for_main(main.vllm_config):
+                        rows = 2 * rows + self.runner.main_encoder_cache_rows
                     dtype = main.model_config.dtype
                     assert isinstance(dtype, torch.dtype)
                     embeds = main.model_config.get_inputs_embeds_size()
@@ -1098,6 +1206,7 @@ class PrefillLane:
             # A stuck collective must fail the job on every rank before the
             # hang check ends the worker.
             hang_timeout_s = config.hang_timeout_s or 120.0
+            assert config.peer_copy_staging_mib is not None
             peer_copy = {
                 "capacity_bytes": config.peer_copy_staging_mib << 20,
                 "timeout_s": min(60.0, hang_timeout_s / 2),
@@ -1367,7 +1476,9 @@ class PrefillLane:
     def _run_job(self, job: LaneJob) -> Generator[None, None, None]:
         """Prefill the job forward by forward, each on the tier the main
         path's load gives at its start, then forget the request. Yields after
-        each forward but the last: the runtime takes turns between jobs."""
+        each forward but the last: the runtime takes turns between jobs. A
+        job that ends where it starts only encodes for the main path, on the
+        lane thread's stream."""
         runner = self.runner
         new_req = job.new_req
         store = runner.host_history
@@ -1377,13 +1488,19 @@ class PrefillLane:
 
             rank = get_world_group().rank_in_group
             hashes = self._replica_hashes[job.job_id]
-        chunks = plan_chunks(
-            new_req.num_computed_tokens,
-            job.end,
-            limit=self.chunk_limit,
-            state_block_size=runner.state_block_size,
+        chunks = (
+            plan_chunks(
+                new_req.num_computed_tokens,
+                job.end,
+                limit=self.chunk_limit,
+                state_block_size=runner.state_block_size,
+            )
+            if job.end > new_req.num_computed_tokens
+            else []
         )
         assert chunks is not None, "the scheduler admits only plannable jobs"
+        stream = self.scope.stream
+        assert stream is not None
         used = [[0, 0.0] for _ in self.tiers]
         i = 0
         # Where the job stands, for the error log of a failure.
@@ -1459,6 +1576,11 @@ class PrefillLane:
                 if i < len(chunks):
                     where = f"after chunk {i} of {len(chunks)}"
                     yield
+            if job.handover:
+                where = "encoding for the main path"
+                with torch.cuda.stream(stream):
+                    runner.hand_over_encoder_outputs(job)
+                stream.synchronize()
         except BaseException as error:
             # The other ranks are in, or about to enter, a collective this
             # rank will not join.
@@ -1487,7 +1609,12 @@ class PrefillLane:
         finally:
             runner.end_job(job.job_id)
             runner.free_encoder_outputs(job.job_id)
-            runner._remove_request(new_req.req_id)
+            if (
+                not runner._remove_request(new_req.req_id)
+                and runner.encoder_cache is not None
+            ):
+                # No forward added the request: only the encoder cache has it.
+                runner.encoder_cache.remove_request(new_req.req_id)
         logger.info(
             "Prefill lane job %d: %s%s.",
             job.job_id,
@@ -1518,6 +1645,12 @@ class PrefillLane:
             t, op=torch.distributed.ReduceOp.MAX, group=group.cpu_group
         )
         return int(t.item())
+
+    def take_handover(self, report: LaneReport) -> dict[str, torch.Tensor]:
+        """The encoder outputs the reported jobs encoded for the main path,
+        for the main runner's encoder cache. The main thread takes them with
+        the report, before the scheduler learns the jobs have finished."""
+        return self.runner.take_handover(report.finished)
 
     def take_report(self, idle: bool) -> LaneReport:
         report = self.runtime.take_report(IDLE_WAIT_S if idle else 0.0)

@@ -76,6 +76,8 @@ class Qwen38FlashNextProfile(RevoltaModelProfile):
             # Four PCIe V100s, TP4/DCP2 host KV with MTP, sixteen: 69 lane
             # jobs ran with none failed, and every concurrent long prompt
             # retrieved its own code. No limit of the lane's own (max_jobs).
+            # Images and video take the lane too.
+            "multimodal": True,
             # Only block tables and attention metadata are left after the KV
             # cache (4 MiB per rank at 16 requests of 524288 tokens); see the
             # Qwen4-35B profile.

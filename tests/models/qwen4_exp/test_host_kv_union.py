@@ -868,17 +868,76 @@ def test_union_bill_items():
         "request_classes": 32,
         "window_output": 8192 * 12 * 256 * 4,
         "window_lse": 8192 * 12 * 4,
-        "grouped_plan_workspace": 1024 * 4160 * 8,
         "grouped_slice_output": 8192 * 6 * 256 * 2,
+        "grouped_plan_workspace": 1024 * (4160 * 8 + 4 + 8 * 6 * 4),
+        "grouped_scratch": 0,
+        "grouped_row_copies": 0,
     }
-    # Production geometry: about 157 MiB, 251 history IDs of 655,832 B.
-    assert -(-sum(bill.values()) // 655_832) == 251
+    # Production geometry: about 157 MiB, 252 history IDs of 655,832 B.
+    assert -(-sum(bill.values()) // 655_832) == 252
     plain = union_gather_memory_bytes(
         table_rows=2, table_tokens=64, max_tokens=16, max_requests=2,
         output_heads=2, head_dim=16,
     )  # fmt: skip
     assert plain["window_lse"] == plain["grouped_slice_output"] == 0
     assert plain["window_output"] == 16 * 2 * 16 * 2
+
+
+@pytest.mark.parametrize(
+    "rows, heads, dcp",
+    [(1072, 8, 1), (1200, 8, 1), (1203, 4, 1), (1200, 6, 1), (1760, 12, 2)],
+)
+def test_union_bill_matches_the_grouped_reader_shapes(monkeypatch, rows, heads, dcp):
+    """The bill against the buffers the grouped page4 reader creates (its
+    reservation functions) and the row copies it makes, for H4, H6, H8
+    (folded) and DCP2."""
+    from vllm.models.qwen4_exp.nvidia.ops import qsa, qsa_int8
+    from vllm.v1.attention.kv_codecs import INT8
+
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda device=None: SimpleNamespace(cuda_stream=0)
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(qsa, "_SM70_QSA_GROUPED_PAGE4_WORKSPACES", {})
+    monkeypatch.setattr(qsa, "_SM70_QSA_GROUPED_PAGE4_SCRATCH", {})
+    device = torch.device("meta")
+    bill = qsa.page4_grouped_workspace_bytes(rows, heads, dcp=dcp > 1)
+    if dcp > 1:
+        # The DCP grouped route plans whole groups of a six-head slice.
+        qsa._reserve_grouped_page4_plan(rows, 6, device)
+        copies = 0
+    else:
+        qsa_int8.reserve_sparse_attention(
+            rows, heads, torch.float16, device, codec=INT8
+        )
+        fold = heads == 8
+        read_rows = 2 * rows if fold else rows
+        padded = -(-read_rows // 8) * 8
+        index = torch.empty((rows, 2051), dtype=torch.int32, device=device)
+        requests = torch.empty((rows,), dtype=torch.int32, device=device)
+        positions = torch.empty((rows,), dtype=torch.int64, device=device)
+        copies = 0
+        if fold:
+            q = torch.empty((rows, 8, 256), dtype=torch.float16, device=device)
+            _, *copied, _ = qsa._qsa_page4_h8_pseudo_rows(
+                q, index, requests, positions, q
+            )
+            copies = sum(t.nbytes for t in copied)
+        # native_grouped pads the rows to eight with copies.
+        copies += padded * (index.nbytes + requests.nbytes + positions.nbytes) // rows
+
+    def held(cache):
+        return sum(
+            t.nbytes
+            for entry in cache.values()
+            for t in entry
+            if isinstance(t, torch.Tensor)
+        )
+
+    workspace = held(qsa._SM70_QSA_GROUPED_PAGE4_WORKSPACES)
+    assert workspace == bill["grouped_plan_workspace"]
+    assert held(qsa._SM70_QSA_GROUPED_PAGE4_SCRATCH) == bill["grouped_scratch"]
+    assert copies == bill["grouped_row_copies"]
 
 
 def test_store_bill_is_unchanged_by_the_union_scratch():

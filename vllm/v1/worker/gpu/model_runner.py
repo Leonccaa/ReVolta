@@ -1218,26 +1218,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         run padded to it); else max_num_batched_tokens. Fixed at its first
         use (profiling), so a lane that turns itself off later leaves it as
         profiled."""
-        if self._profile_num_tokens is not None:
-            return self._profile_num_tokens
-        num_tokens = self.max_num_tokens
-        scheduled = self.scheduler_config.max_num_scheduled_tokens
-        if self.vllm_config.prefill_lane_config.enabled and scheduled is not None:
-            spec = self.vllm_config.speculative_config
-            slots = 0
-            if spec is not None:
-                slots = (
-                    spec.max_num_new_target_slots_for_drafting
-                    * self.scheduler_config.max_num_seqs
-                )
-            num_tokens = min(num_tokens, scheduled + slots)
-            # A step may run padded to a captured CUDA graph size: profile the
-            # largest one too (no larger graph is captured).
-            if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
-                largest = self.compilation_config.max_cudagraph_capture_size or 0
-                num_tokens = min(self.max_num_tokens, max(num_tokens, largest))
-        self._profile_num_tokens = num_tokens
-        return num_tokens
+        if self._profile_num_tokens is None:
+            self._profile_num_tokens = self.vllm_config.main_step_max_tokens()
+        return self._profile_num_tokens
 
     @torch.inference_mode()
     def profile_run(self) -> None:

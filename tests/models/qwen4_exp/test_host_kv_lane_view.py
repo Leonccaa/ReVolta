@@ -85,13 +85,15 @@ class LaneEngine(SharedEngine, UnionEngine):
     inuse: set[int]
     free: list[int]
 
-    def __init__(self, shape, *, seed=7):
+    def __init__(self, shape, *, seed=7, lane_rows=None):
         self.lent: list[int] = []
         SharedEngine.__init__(self, shape, seed=seed)
         self.grouped_mock = False
         self.results = []
         self.main_store, self.main_layer = self.store, self.layer
-        self.view = HostHistoryRunnerView(self.store)
+        self.view = HostHistoryRunnerView(
+            self.store, lane_rows or self.store.shape.max_write_rows
+        )
 
     @contextlib.contextmanager
     def lane(self):
@@ -197,6 +199,56 @@ def test_lane_view_interleaves_with_the_main_store(e4m3):
     engine = run_interleaved(LaneEngine(shape, seed=5))
     levels = {r.level for r in engine.results}
     assert "l2" in levels or "l3_groups" in levels or len(levels) > 1
+
+
+@pytest.mark.parametrize("lane_rows", [20, 150])
+def test_lane_view_stages_its_own_chunk_rows(lane_rows):
+    # The main store stages its step (128 rows here), the view one lane chunk:
+    # fewer rows than the main step, or more.
+    from vllm.models.qwen4_exp.nvidia.host_kv.budget import (
+        history_fixed_memory_bytes,
+    )
+
+    shape = _shared_shape(blocks=60, prefill_gather="union", staged_writethrough=True)
+    engine = LaneEngine(shape, seed=5, lane_rows=lane_rows)
+    view, main = engine.view, engine.main_store
+    assert view.shape.max_write_rows == lane_rows
+    assert main.staging.shape[0] == main.shape.max_write_rows == 128
+    assert view.staging.shape[0] == view.staging_slots.numel() == lane_rows
+    # The view allocates the write staging the planner bills for its rows.
+    want = history_fixed_memory_bytes(
+        slots=shape.hot_slots,
+        num_layers=shape.num_layers,
+        slot_bytes=shape.num_layers * shape.page_size_bytes(shape.group_tokens),
+        max_requests=shape.max_requests,
+        selection_width=shape.selection_width,
+        max_write_rows=lane_rows,
+        staged_writethrough=True,
+        row_groups=shape.row_groups,
+        tail_groups=shape.tail_groups,
+        read_rows=shape.read_rows,
+        group_tokens=shape.group_tokens,
+    )
+    for name in ("staging", "staging_slots", "write_stage", "write_targets"):
+        tensor = getattr(view, name)
+        assert tensor.numel() * tensor.element_size() == want[name], name
+    run_interleaved(engine, end=lane_rows, chunk=lane_rows)
+    # A write larger than the staging fails before touching it.
+    for runner in (view, main):
+        rows = runner.shape.max_write_rows + 1
+        with pytest.raises(ValueError, match="exceeds one chunk"):
+            runner.prepare_write([-1] * rows)
+        with pytest.raises(ValueError, match="exceeds its staging rows"):
+            runner.layers[0].write(
+                torch.zeros((rows, HEADS, DIM), dtype=torch.float16),
+                torch.zeros((rows, HEADS, DIM), dtype=torch.float16),
+                torch.full((rows,), -1, dtype=torch.int64),
+                "fp8_e4m3",
+                torch.tensor(SCALES.key),
+                torch.tensor(SCALES.value),
+            )
+        with pytest.raises(ValueError, match="exceeds its staging rows"):
+            runner.layers[0].staging_rows(rows)
 
 
 def run_lane_jobs(order, *, lent=(8, 5), end=120, chunk=20):

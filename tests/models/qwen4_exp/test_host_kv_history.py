@@ -482,7 +482,7 @@ def _planar_history_roundtrip(
         rank=rank,
     )
     # The prefill lane writes and gathers through its view of the store.
-    runner = HostHistoryRunnerView(store) if lane else store
+    runner = HostHistoryRunnerView(store, store.shape.max_write_rows) if lane else store
     layer = runner.layers[layer_id]
     if lane:
         main = store.layers[layer_id]

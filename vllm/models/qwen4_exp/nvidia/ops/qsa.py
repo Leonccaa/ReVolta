@@ -3160,6 +3160,64 @@ def _qsa_xqa_page4_workspace(
     )
 
 
+def _qsa_grouped_page4_capacity(n: int) -> int:
+    """The grouped reader's cached buffers hold a power of two of ``n``."""
+    return 1 << (n - 1).bit_length()
+
+
+def _qsa_grouped_page4_slice_heads(heads: int) -> int:
+    return 4 if heads == 4 else 6
+
+
+def page4_grouped_workspace_bytes(
+    rows: int,
+    heads: int,
+    *,
+    dcp: bool = False,
+    head_dim: int = 256,
+    output_itemsize: int = 2,
+) -> dict[str, int]:
+    """Device bytes the grouped page4 reader takes for one call of up to
+    ``rows`` query rows of ``heads`` heads (DCP: the gathered heads): the
+    codecs' largest route, by the shapes it allocates. No GPU needed.
+
+    Without DCP, H8 prefill reads twice the rows as H4
+    (``_qsa_page4_h8_pseudo_rows``, which copies the indices, requests and
+    positions), and INT8 ``native_grouped`` pads the rows to eight (copying
+    them again) and keeps query/output scratch
+    (``_qsa_grouped_page4_scratch``). The plan workspace
+    (``_qsa_grouped_page4_workspace``) holds pages, masks, sequence lengths
+    and LSE for a power of two of eight-row groups. With DCP the readers
+    take whole groups in slices of four or six heads, without copies or
+    scratch (INT8 prefill takes the rows reader, which needs none of this).
+    """
+    queries = _SM70_QSA_GROUPED_PAGE4_QUERIES
+    if dcp:
+        rows = rows // queries * queries
+        copies = scratch = 0
+    else:
+        fold = heads == 8
+        if fold:
+            rows, heads = 2 * rows, 4
+        rows = -(-rows // queries) * queries
+        # int32 selection (2051 columns) and requests, int64 positions.
+        copies = (2 if fold else 1) * rows * (4 * 2051 + 4 + 8)
+        scratch = (
+            _qsa_grouped_page4_capacity(rows)
+            * _qsa_grouped_page4_slice_heads(heads)
+            * head_dim
+            * (2 + output_itemsize)
+        )
+    groups = _qsa_grouped_page4_capacity(max(rows // queries, 1))
+    pages = _SM70_QSA_GROUPED_PAGE4_OUTPUT_PAGES
+    return {
+        "grouped_plan_workspace": groups
+        * (2 * 4 * pages + 4 + 4 * queries * _qsa_grouped_page4_slice_heads(heads)),
+        "grouped_scratch": scratch,
+        "grouped_row_copies": copies,
+    }
+
+
 def _qsa_grouped_page4_workspace(
     q: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -3169,7 +3227,7 @@ def _qsa_grouped_page4_workspace(
     key = (device_index, stream_id, q.shape[1])
     workspace = _SM70_QSA_GROUPED_PAGE4_WORKSPACES.get(key)
     if workspace is None or workspace[0] < groups:
-        capacity = 1 << (groups - 1).bit_length()
+        capacity = _qsa_grouped_page4_capacity(groups)
         grouped_pages = torch.empty(
             (capacity, _SM70_QSA_GROUPED_PAGE4_OUTPUT_PAGES),
             dtype=torch.int32,
@@ -3287,7 +3345,7 @@ def qsa_sparse_prefill_sm70_page4(
 def _qsa_grouped_page4_scratch(
     q: torch.Tensor, rows: int, output_dtype: torch.dtype
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    heads = 4 if q.shape[1] == 4 else 6
+    heads = _qsa_grouped_page4_slice_heads(q.shape[1])
     # During capture, let the graph pool own these addresses. A later warmup
     # on the shared capture stream can grow and replace the eager allocation.
     if torch.cuda.is_current_stream_capturing():
@@ -3297,7 +3355,7 @@ def _qsa_grouped_page4_scratch(
     key = (q.device, stream, output_dtype, heads)
     scratch = _SM70_QSA_GROUPED_PAGE4_SCRATCH.get(key)
     if scratch is None or scratch[0].shape[0] < rows:
-        capacity = 1 << (rows - 1).bit_length()
+        capacity = _qsa_grouped_page4_capacity(rows)
         shape = (capacity, heads, q.shape[2])
         scratch = (
             torch.empty(shape, device=q.device, dtype=q.dtype),

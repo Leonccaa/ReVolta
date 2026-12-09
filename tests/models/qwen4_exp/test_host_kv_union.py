@@ -846,11 +846,12 @@ def test_mutations_are_caught(monkeypatch, mutation):
             )  # fmt: skip
 
 
-def test_union_bill_items():
+def test_union_bill_items(monkeypatch):
     from vllm.models.qwen4_exp.nvidia.host_kv.budget import (
         union_gather_memory_bytes,
     )
 
+    monkeypatch.setenv("VLLM_SM70_QSA_GROUPED_LPT", "0")
     bill = union_gather_memory_bytes(
         table_rows=8,
         table_tokens=1 << 19,
@@ -872,9 +873,10 @@ def test_union_bill_items():
         "grouped_plan_workspace": 1024 * (4160 * 8 + 4 + 8 * 6 * 4),
         "grouped_scratch": 8192 * 6 * 256 * (2 + 4),
         "grouped_row_copies": 8192 * 6 * 256 * 2,
+        "grouped_reorder": 8192 * 6 * 4,
     }
-    # Production geometry: about 253 MiB, 405 history IDs of 655,832 B.
-    assert -(-sum(bill.values()) // 655_832) == 405
+    # Production geometry: about 253 MiB, 406 history IDs of 655,832 B.
+    assert -(-sum(bill.values()) // 655_832) == 406
     plain = union_gather_memory_bytes(
         table_rows=2, table_tokens=64, max_tokens=16, max_requests=2,
         output_heads=2, head_dim=16,
@@ -940,6 +942,44 @@ def test_union_bill_matches_the_grouped_reader_shapes(monkeypatch, rows, heads, 
     assert workspace == bill["grouped_plan_workspace"]
     assert held(qsa._SM70_QSA_GROUPED_PAGE4_SCRATCH) == bill["grouped_scratch"]
     assert copies == bill["grouped_row_copies"]
+
+
+def test_dcp_bill_holds_the_lpt_reorder(monkeypatch):
+    """With LPT launch order the DCP wrapper reorders the plan and the whole
+    query, and keeps one restored slice's output and LSE into the next
+    slice's call: the bill against those shapes."""
+    from vllm.models.qwen4_exp.nvidia.ops import qsa
+
+    rows, heads, head_dim = 8160, 12, 256
+    sliced = 6
+    groups = rows // 8
+    device = torch.device("meta")
+    pages = qsa._SM70_QSA_GROUPED_PAGE4_OUTPUT_PAGES
+    plan = (
+        torch.empty((groups, pages), dtype=torch.int32, device=device),
+        torch.empty((groups, pages), dtype=torch.uint32, device=device),
+        torch.empty((groups,), dtype=torch.int32, device=device),
+        torch.empty((rows, heads, head_dim), dtype=torch.float16, device=device),
+    )
+    permuted = qsa._qsa_grouped_lpt_permute(*plan)
+    order = permuted[0]
+    out = torch.empty((rows, sliced, head_dim), dtype=torch.float16, device=device)
+    lse = torch.empty((rows, sliced), dtype=torch.float32, device=device)
+    restored = qsa._qsa_grouped_lpt_restore(order, out, lse)
+    # argsort's own int64 indices beside the order it returns.
+    held = sum(t.nbytes for t in (*permuted, *restored)) + order.nbytes
+    on = qsa.page4_grouped_workspace_bytes(rows, heads, dcp=True, lpt=True)
+    off = qsa.page4_grouped_workspace_bytes(rows, heads, dcp=True, lpt=False)
+    # Without LPT only the scaled LSE of a slice is added.
+    assert off["grouped_reorder"] == rows * sliced * 4
+    assert on["grouped_reorder"] - off["grouped_reorder"] == held
+    assert {k: v for k, v in on.items() if k != "grouped_reorder"} == {
+        k: v for k, v in off.items() if k != "grouped_reorder"
+    }
+    # The non-DCP readers do not reorder.
+    assert qsa.page4_grouped_workspace_bytes(1200, 8, lpt=True)["grouped_reorder"] == 0
+    monkeypatch.setenv("VLLM_SM70_QSA_GROUPED_LPT", "1")
+    assert qsa.page4_grouped_workspace_bytes(rows, heads, dcp=True) == on
 
 
 def test_store_bill_is_unchanged_by_the_union_scratch():
@@ -1091,7 +1131,7 @@ def test_shared_region_union_under_u_step_floor():
     assert result.l3_groups > 0 and result.spans[-1][1] == 22
 
 
-def test_plan_bills_union_transients_only_for_the_union_arm():
+def test_plan_bills_union_transients_only_for_the_union_arm(monkeypatch):
     from types import SimpleNamespace
 
     from vllm.v1.core import long_context_kv as lc
@@ -1105,9 +1145,12 @@ def test_plan_bills_union_transients_only_for_the_union_arm():
         hot_head_dim=256,
         hot_max_write_rows=8192,
     )
+    monkeypatch.setenv("VLLM_SM70_QSA_GROUPED_LPT", "0")
     bill = lc.union_gather_bytes(geometry, 8)  # type: ignore[arg-type]
-    # 4 MiB table (+1 block), 96 MiB window output, LSE, grouped workspace.
-    assert 156 << 20 < bill < 158 << 20
+    # 4 MiB table (+1 block), 96 MiB window output, LSE, the grouped
+    # reader's workspace, FP16 slice copies and native_grouped scratch
+    # (test_union_bill_items).
+    assert 253 << 20 < bill < 254 << 20
 
 
 def test_runner_hands_union_metadata_to_the_store_for_mixed_steps():

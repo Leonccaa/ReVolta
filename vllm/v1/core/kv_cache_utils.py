@@ -3755,19 +3755,27 @@ def _plan_long_context_kv(
                 host_pool_tokens=None,
                 host_store_gib=legacy_bytes / (1 << 30),
             )
-    from vllm.v1.lane import prefill_lane_chunk_tokens
+    from vllm.v1.lane import prefill_lane_chunk_limits, prefill_lane_chunk_tokens
 
+    lane_config = vllm_config.prefill_lane_config
+    lane_chunk_tokens = prefill_lane_chunk_tokens(vllm_config)
     plan = plan_long_context_capacity(
         settings,
         geometries.pop(),
         min(memory for _, memory in workers),
         vllm_config.scheduler_config.max_num_seqs,
-        lane_chunk_tokens=prefill_lane_chunk_tokens(vllm_config),
+        lane_chunk_tokens=lane_chunk_tokens,
         # As PrefillLane.tiers_ran_before_kv: each restricted tier then ran
-        # before the KV budget and made its readers' buffers.
-        lane_reader_reserved=(
-            vllm_config.prefill_lane_config.post_kv_reserve_mib is not None
+        # before the KV budget and made its readers' buffers; else each of
+        # them makes its own after it, for chunks of the restricted limit.
+        lane_reader_streams=(
+            0
+            if lane_config.post_kv_reserve_mib is not None
             and not vllm_config.cache_config.kv_cache_memory_bytes
+            else len(lane_config.sm_tiers or ())
+        ),
+        lane_tier_chunk_tokens=(
+            prefill_lane_chunk_limits(vllm_config)[0] if lane_chunk_tokens else None
         ),
     )
     validate_long_context_plan(plan)

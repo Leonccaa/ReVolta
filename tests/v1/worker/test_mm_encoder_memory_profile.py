@@ -315,6 +315,10 @@ def test_ec_consumer_reserves_deepstack_width(monkeypatch):
 HOST_REGION_BYTES = 5 * UNPADDED_CACHE_BYTES
 
 
+class _KVCacheInit(Exception):
+    """initialize_kv_cache went on past the host region check."""
+
+
 @pytest.mark.parametrize("skip_mm_profiling", [False, True])
 @pytest.mark.parametrize("consumer", [True, False])
 @pytest.mark.parametrize("cpu_bytes", [HOST_REGION_BYTES - 1, HOST_REGION_BYTES])
@@ -324,8 +328,10 @@ def test_host_ec_region_holds_one_request(
     """An ECCPUConnector consumer (consumer-only or ec_both) keeps loaded
     encoder outputs in host memory. Startup fails unless the host region
     holds the outputs a full encoder cache keeps pinned plus every item of
-    one request, also with --skip-mm-profiling. A consumer-only instance
-    reserves no encoder cache, only the staging buffer allocated at init."""
+    one request, also with --skip-mm-profiling. The check runs once, when
+    the KV cache is set up and max_model_len is final, not in profile_run.
+    A consumer-only instance reserves no encoder cache, only the staging
+    buffer allocated at init."""
     cfg = config("weights", consumer=consumer, skip_mm_profiling=skip_mm_profiling)
     registry = Registry()
     cfg.ec_transfer_config = SimpleNamespace(
@@ -333,15 +339,21 @@ def test_host_ec_region_holds_one_request(
     )
     runner, encoder, _, allocations, _ = runner_fixture(monkeypatch, cfg, registry)
     encoder.host_staging = torch.empty(8192 * HIDDEN_SIZE * 2, dtype=torch.uint8)
-    # The decoder profile is not under test; it must not undo the check.
     runner._dummy_run = lambda num_tokens, **kwargs: (torch.ones(8, 1),) * 2
-    if cpu_bytes < HOST_REGION_BYTES:
-        with pytest.raises(ValueError, match=f"at least {HOST_REGION_BYTES}"):
-            model_runner.GPUModelRunner.profile_run(runner)
-        return
     model_runner.GPUModelRunner.profile_run(runner)
     if consumer:
         assert allocations == []
+
+    def deepcopy(config):
+        raise _KVCacheInit
+
+    monkeypatch.setattr(model_runner, "deepcopy", deepcopy)
+    if cpu_bytes < HOST_REGION_BYTES:
+        with pytest.raises(ValueError, match=f"at least {HOST_REGION_BYTES}"):
+            model_runner.GPUModelRunner.initialize_kv_cache(runner, None)
+        return
+    with pytest.raises(_KVCacheInit):
+        model_runner.GPUModelRunner.initialize_kv_cache(runner, None)
 
 
 def test_skip_mm_profiling_keeps_explicit_opt_out(monkeypatch):
@@ -581,6 +593,46 @@ HY4 = {"image": 16, "video": 1}
 QFN = {"image": 128, "video": 1}
 
 
+def _check_floor(
+    width,
+    hidden,
+    resident,
+    rows,
+    limits,
+    max_model_len,
+    cpu_bytes,
+    *,
+    encoder_budget=None,
+    embeds=False,
+    consumer=False,
+):
+    encoder = object.__new__(EncoderRunner)
+    encoder.dtype = torch.bfloat16
+    mm_config = SimpleNamespace(enable_mm_embeds=embeds)
+    cfg = SimpleNamespace(
+        ec_transfer_config=SimpleNamespace(
+            get_from_extra_config=lambda key, default: cpu_bytes,
+            is_ec_consumer=consumer,
+            local_cache_default=False,
+        ),
+        model_config=SimpleNamespace(
+            get_inputs_embeds_size=lambda: hidden,
+            get_multimodal_config=lambda: mm_config,
+        ),
+    )
+    # The model's own maximum per item (None: the model gives none).
+    budget = SimpleNamespace(
+        encoder_cache_size=resident,
+        mm_limits=limits,
+        max_model_len=max_model_len,
+        get_encoder_budget=lambda: encoder_budget or resident,
+        processor=SimpleNamespace(
+            info=SimpleNamespace(get_mm_max_tokens_per_item=lambda **_: rows)
+        ),
+    )
+    encoder._check_host_region(cfg, budget, width)
+
+
 @pytest.mark.parametrize(
     "hidden, resident, rows, limits, max_model_len, cpu_mib, fits",
     [
@@ -600,26 +652,45 @@ QFN = {"image": 128, "video": 1}
 def test_host_region_holds_one_request_up_to_its_context(
     hidden, resident, rows, limits, max_model_len, cpu_mib, fits
 ):
-    encoder = object.__new__(EncoderRunner)
-    encoder.dtype = torch.bfloat16
-    cfg = SimpleNamespace(
-        ec_transfer_config=SimpleNamespace(
-            get_from_extra_config=lambda key, default: cpu_mib * 1024 * 1024
-        ),
-        model_config=SimpleNamespace(get_inputs_embeds_size=lambda: hidden),
-    )
-    budget = SimpleNamespace(
-        encoder_cache_size=resident,
-        mm_max_toks_per_item=rows,
-        mm_limits=limits,
-        # As MultiModalBudget derives it: whole maximum-size items only.
-        mm_max_items_per_prompt={
-            m: max(1, min(limits[m], max_model_len // n)) for m, n in rows.items()
-        },
-        max_model_len=max_model_len,
-    )
+    args = (hidden, hidden, resident, rows, limits, max_model_len, cpu_mib << 20)
     if fits:
-        encoder._check_host_region(cfg, budget, hidden)
+        _check_floor(*args)
     else:
         with pytest.raises(ValueError, match="too small"):
-            encoder._check_host_region(cfg, budget, hidden)
+            _check_floor(*args)
+
+
+@pytest.mark.parametrize("blocks, fits", [(384, False), (767, False), (768, True)])
+def test_host_region_floor_counts_the_largest_accepted_item(blocks, fits):
+    # Image limit 2 and a 256-token encoder budget and cache; the profile's
+    # dummy image took 64 tokens, but a 512 x 512 image of 256 is accepted.
+    # The old floor, 256 + 2 x 64 = 384 blocks, left a request waiting for
+    # ever once an idle hot image pinned 256 blocks.
+    args = (2560, 2560, 256, None, {"image": 2}, 32768, blocks * 2560 * 2)
+    if fits:
+        _check_floor(*args)
+    else:
+        with pytest.raises(ValueError, match=r"needs 0\.\d+ GiB.*at least 3932160"):
+            _check_floor(*args)
+
+
+def test_host_region_floor_rounds_each_output_to_whole_blocks():
+    # Rows of half a block: 2 images of 3 rows take 2 blocks each, not 3 in
+    # all; a full 4-row cache may hold 4 one-row outputs of a block each.
+    args = (1280, 2560, 4, {"image": 3}, {"image": 2}, 32768)
+    _check_floor(*args, (4 + 4) * 2560 * 2, encoder_budget=3)
+    with pytest.raises(ValueError, match="too small"):
+        _check_floor(*args, (4 + 4) * 2560 * 2 - 1, encoder_budget=3)
+
+
+@pytest.mark.parametrize("consumer", [False, True])
+def test_host_region_floor_counts_embedding_only_inputs_of_a_consumer(consumer):
+    # Video has a limit of 0 but takes embedding inputs: a consumer loads
+    # them from its producer, up to the context.
+    limits = {"image": 1, "video": 0}
+    args = (2560, 2560, 256, {"image": 256}, limits, 4096, (256 + 256) * 5120)
+    if not consumer:
+        _check_floor(*args, embeds=True, consumer=consumer)
+        return
+    with pytest.raises(ValueError, match="4096 rows"):
+        _check_floor(*args, embeds=True, consumer=consumer)

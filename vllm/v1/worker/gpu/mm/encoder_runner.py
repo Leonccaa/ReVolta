@@ -160,26 +160,33 @@ class EncoderRunner:
     def check_host_region(
         self, vllm_config: VllmConfig, mm_registry: MultiModalRegistry
     ) -> None:
-        """Refuse an ECCPU host region below the floor at startup, also when
-        the multimodal profile is skipped (``--skip-mm-profiling``)."""
+        """Refuse an ECCPU host region below the floor. Run once at startup,
+        after the KV cache settles ``max_model_len`` (``--max-model-len -1``),
+        also when the multimodal profile is skipped (``--skip-mm-profiling``)."""
         if self.host_staging is None:
             return
         budget = MultiModalBudget(vllm_config, mm_registry)
-        if budget.get_encoder_budget() > 0 and budget.mm_max_toks_per_item:
+        if budget.get_encoder_budget() > 0:
             self._check_host_region(vllm_config, budget, self._cache_width())
         budget.reset_cache()
 
     def _check_host_region(
         self, vllm_config: VllmConfig, budget: MultiModalBudget, width: int
     ) -> None:
-        """The ECCPU region holds the outputs a full encoder cache keeps
-        pinned, and the encoder outputs of one request, in whole blocks: a
-        request is admitted only when all of its outputs fit
+        """The ECCPU region holds, in whole blocks, the outputs a full encoder
+        cache keeps pinned and the encoder outputs of one request: a request
+        is admitted only when all of its outputs fit
         (ECCPUScheduler.can_admit), and the encoder cache releases its loads
         only when it evicts them, also while idle. With less, a request at
-        the limit would never be admitted. A request holds up to the
-        per-prompt limit of items of each modality, and no more rows than
-        its context.
+        the limit would never be admitted.
+
+        A request holds up to the per-prompt limit of items of each modality,
+        and no more rows than its context. An item has at most the rows the
+        front end accepts (the encoder budget), or the model's own maximum
+        when it gives one; not the dummy size of the startup profile, which
+        the operator can set smaller. A consumer that takes embedding inputs
+        of a modality without a limit loads up to its context of them. Each
+        output takes whole blocks.
         """
         ec_config = vllm_config.ec_transfer_config
         assert ec_config is not None
@@ -188,23 +195,46 @@ class EncoderRunner:
         block_bytes = (
             vllm_config.model_config.get_inputs_embeds_size() * self.dtype.itemsize
         )
-        request_rows = min(
-            sum(
-                budget.mm_limits[modality] * num_rows
-                for modality, num_rows in budget.mm_max_toks_per_item.items()
-            ),
-            budget.max_model_len,
+        max_model_len = budget.max_model_len
+        item_rows = budget.get_encoder_budget()
+        limits = {m: n for m, n in budget.mm_limits.items() if n > 0}
+        model_rows = budget.processor.info.get_mm_max_tokens_per_item(
+            seq_len=max_model_len, mm_counts=dict.fromkeys(limits, 1)
         )
-        request_bytes = -(-request_rows * row_bytes // block_bytes) * block_bytes
-        resident_bytes = budget.encoder_cache_size * row_bytes
-        if cpu_bytes < resident_bytes + request_bytes:
+        request_rows = sum(
+            n * min(item_rows, (model_rows or {}).get(m, item_rows))
+            for m, n in limits.items()
+        )
+        num_items = sum(limits.values())
+        mm_config = vllm_config.model_config.get_multimodal_config()
+        if (
+            mm_config is not None
+            and mm_config.enable_mm_embeds
+            and len(limits) < len(budget.mm_limits)
+            and ec_config.is_ec_consumer
+            and not ec_config.local_cache_default
+        ):
+            request_rows = num_items = max_model_len
+        request_rows = min(request_rows, max_model_len)
+        request_blocks = _whole_blocks(
+            request_rows, min(num_items, request_rows), row_bytes, block_bytes
+        )
+        resident_rows = budget.encoder_cache_size
+        resident_blocks = _whole_blocks(
+            resident_rows, resident_rows, row_bytes, block_bytes
+        )
+        needed_bytes = (resident_blocks + request_blocks) * block_bytes
+        if cpu_bytes // block_bytes < resident_blocks + request_blocks:
             raise ValueError(
-                f"ec_cpu_bytes={cpu_bytes} is too small: the ECCPUConnector "
-                f"host region must hold the {budget.encoder_cache_size} encoder "
-                f"cache tokens it keeps pinned ({resident_bytes} bytes) plus the "
-                f"encoder outputs of one request at the per-prompt limits and "
-                f"the context ({request_rows} rows, {request_bytes} bytes). Set "
-                f"ec_cpu_bytes to at least {resident_bytes + request_bytes}."
+                f"ec_cpu_bytes={cpu_bytes} ({format_gib(cpu_bytes)} GiB) is too "
+                f"small: the ECCPUConnector host region needs "
+                f"{format_gib(needed_bytes)} GiB, {resident_blocks} blocks for "
+                f"the {resident_rows} encoder cache tokens it keeps pinned "
+                f"(--encoder-cache-size) plus {request_blocks} blocks for the "
+                f"encoder outputs of one request ({request_rows} rows, up to "
+                f"--limit-mm-per-prompt and --max-model-len {max_model_len}). "
+                f"Set ec_cpu_bytes in --ec-transfer-config to at least "
+                f"{needed_bytes}."
             )
 
     def _profile_data_parallel_encoder(
@@ -454,3 +484,14 @@ class EncoderRunner:
         # Copy to the pre-allocated buffer for CUDA graphs.
         self.inputs_embeds[: x.shape[0]] = x
         return self.inputs_embeds
+
+
+def _whole_blocks(rows: int, num_items: int, row_bytes: int, block_bytes: int) -> int:
+    """Upper bound on the blocks of ``rows`` output rows split into at most
+    ``num_items`` outputs, each rounded up to whole blocks."""
+    if rows == 0:
+        return 0
+    return min(
+        rows * -(-row_bytes // block_bytes),
+        -(-rows * row_bytes // block_bytes) + num_items - 1,
+    )

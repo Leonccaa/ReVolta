@@ -5877,6 +5877,76 @@ def test_ec_requeued_lane_prefill_stays_a_kv_holder(make_ec_cpu_scheduler):
     assert "T" in _ec_lane_step(scheduler).num_scheduled_tokens
 
 
+def test_ec_resumed_streaming_session_is_a_kv_holder(make_ec_cpu_scheduler):
+    # 31 blocks. Text streaming session S holds 11 blocks between turns. T,
+    # which arrived before R, waits for a remote read while the lane prefills
+    # R into 20 blocks. Nothing is free once T's read lands: S resumes on its
+    # own blocks first, then R finishes and T runs.
+    from vllm.config import PrefillLaneConfig
+    from vllm.v1.core.sched.lane import PrefillLaneScheduler
+
+    scheduler, delegate = make_ec_cpu_scheduler(
+        "ec_consumer",
+        408,
+        nixl=True,
+        max_num_seqs=3,
+        num_blocks=32,
+        max_model_len=400,
+        enable_prefix_caching=True,
+    )
+    config = PrefillLaneConfig(enabled=True, min_prompt_tokens=300)
+    config.resolve({})
+    scheduler.vllm_config.prefill_lane_config = config
+    scheduler.lane = PrefillLaneScheduler(
+        scheduler.vllm_config,
+        mamba_align=False,
+        mamba_state_block_size=16,
+        use_eagle=False,
+    )
+    scheduler.lane.ec_connector = scheduler.ec_connector
+    assert scheduler.kv_cache_manager.admission_ledger is None
+    _ec_test_sessions(delegate, "encoder")
+    (session,) = create_requests(1, 159, req_ids=["S"], max_tokens=3)
+    session.resumable = True
+    (_, text) = create_requests(
+        2,
+        192,
+        req_ids=["unused", "T"],
+        max_tokens=1,
+        mm_hashes_list=[[], ["cold"]],
+        mm_positions=[[], [PlaceholderRange(offset=100, length=1)]],
+    )
+    text.ec_transfer_params = _ec_media_request("meta-t", "cold").ec_transfer_params
+    (_, _, lane_request) = create_requests(
+        3, 321, req_ids=["unused", "unused2", "R"], max_tokens=1
+    )
+    session.arrival_time, text.arrival_time, lane_request.arrival_time = 1, 2, 3
+
+    scheduler.add_request(session)
+    assert _ec_lane_step(scheduler).num_scheduled_tokens == {"S": 159}
+    scheduler.add_request(text)
+    scheduler.add_request(lane_request)
+    output = _ec_lane_step(scheduler)
+    assert output.num_scheduled_tokens == {"S": 1}
+    (job,) = output.lane_jobs
+    assert job.end == 320
+    output = _ec_lane_step(scheduler, finished=[job.job_id])
+    assert output.num_scheduled_tokens == {"S": 1}
+    assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
+    assert session.num_computed_tokens == 161
+    assert session not in scheduler._inflight_prefills
+    assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 0
+    _ec_ack(delegate, "encoder", "cold")
+    (update,) = create_requests(1, 1, req_ids=["S"], max_tokens=3)
+    update.arrival_time = 4
+    update.resumable = True
+    scheduler.add_request(update)
+    (end,) = create_requests(1, 1, req_ids=["S"], max_tokens=1)
+    scheduler.add_request(end)
+    steps = [_ec_lane_step(scheduler).num_scheduled_tokens for _ in range(5)]
+    assert steps == [{"S": 1}] * 3 + [{"R": 1}, {"T": 192}]
+
+
 def _ec_lane_scheduler(make_ec_cpu_scheduler, ec_role, **lane):
     from vllm.config import PrefillLaneConfig
     from vllm.v1.core.sched.lane import PrefillLaneScheduler

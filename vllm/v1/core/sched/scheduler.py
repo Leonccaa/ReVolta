@@ -4283,10 +4283,11 @@ class Scheduler(SchedulerInterface):
             for r in self._inflight_prefills | {request}
             if not r.is_finished()
         )
-        hot = ledger.plan.geometry.hot_reserve_groups(ledger.hot_tokens(request))
         floor = max(
             pool.floor_blocks(),
-            pool.floor_blocks(ledger.plan.hot_floor_groups(ledger.hot_used + hot)),
+            pool.floor_blocks(
+                ledger.plan.hot_floor_groups(ledger.hot_used_after(request))
+            ),
         )
         return min(
             pool.num_donated() - pool.floor_blocks(),

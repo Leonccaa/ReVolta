@@ -55,7 +55,7 @@ Other options:
 
 - `max_jobs` (none): how many long prompts the lane holds at once. They take turns one chunk at a time, so a medium prompt does not wait for a long one to finish. Each job holds a request slot, as a prompt queued on the main path would, so `--max-num-seqs` bounds them; set it to hold fewer. More jobs take turns, so each long prompt's first token comes later.
 - `cuda_graphs` (off): capture the full-GPU tier's chunks as CUDA graphs; see below.
-- `multimodal` (off, experimental): prompts with images or video take the lane whatever their length; see [Known limits](known-limits.md). Without an EC connector the lane also encodes the inputs the main path needs, so the main path keeps no encoder memory.
+- `multimodal` (off, experimental): prompts with images or video take the lane whatever their length; see [Known limits](known-limits.md). Without an EC connector the lane also encodes the inputs the main path needs, so the main path does not reserve a second encoder peak beside the lane's.
 - `multimodal_max_jobs` (1): how many prompts with images or video left to encode the lane runs at once. Each adds the encoder outputs one prompt may have to the lane's memory, taken from the KV cache.
 - `post_kv_reserve_mib` (64; 192 for Qwen4-35B on TP2): GPU memory set aside for what the lane allocates once the KV cache exists. The lane's activations, buffers and attention workspaces are counted before the KV cache; only block tables and attention metadata are left after it.
 

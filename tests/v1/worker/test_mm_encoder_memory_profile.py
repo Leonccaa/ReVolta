@@ -481,18 +481,27 @@ def test_profile_run_measures_decoder_peak_apart_from_encoder(
     assert runner.decoder_activation_peak == 300 * MiB
 
 
-@pytest.mark.parametrize("lane_running", [False, True])
+@pytest.mark.parametrize(
+    "lane_running, host_region",
+    [(False, True), (True, True), (True, False)],
+)
 def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(
-    monkeypatch, caplog_vllm, lane_running
+    monkeypatch, caplog_vllm, lane_running, host_region
 ):
     """MRV2 on SM70 without VLLM_V2_CUDAGRAPH_MEM_MIB reserves the decoder's
     activation peak for graph pools; the KV budget still charges the encoder
-    profile's larger peak."""
+    profile's larger peak. The main path keeps no encoder memory only while
+    the lane runs as the instance's encoder (an ECCPU ec_both instance,
+    ``host_region``); otherwise it profiles its encoder."""
     from contextlib import contextmanager
 
+    import vllm.v1.lane as lane_module
     from vllm.config import CUDAGraphMode
     from vllm.v1.lane import prefill
     from vllm.v1.worker import gpu_worker
+
+    monkeypatch.setattr(lane_module, "lane_unsupported_reason", lambda _: None)
+    in_lane = lane_running and host_region
 
     monkeypatch.delenv("VLLM_V2_CUDAGRAPH_MEM_MIB", raising=False)
     monkeypatch.setattr(gpu_worker.current_platform, "is_cuda", lambda: True)
@@ -517,9 +526,13 @@ def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(
     )
     worker.vllm_config = SimpleNamespace(
         compilation_config=SimpleNamespace(cudagraph_mode=CUDAGraphMode.FULL),
-        ec_transfer_config=None,
+        ec_transfer_config=(
+            SimpleNamespace(ec_connector="ECCPUConnector", ec_role="ec_both")
+            if host_region
+            else None
+        ),
         model_config=SimpleNamespace(hf_config=SimpleNamespace()),
-        prefill_lane_config=SimpleNamespace(multimodal=True),
+        prefill_lane_config=SimpleNamespace(multimodal=True, enabled=True),
         scheduler_config=SimpleNamespace(disable_chunked_mm_input=False),
     )
     lane = SimpleNamespace(activation_peak=1200 * MiB) if lane_running else None
@@ -557,15 +570,18 @@ def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(
     monkeypatch.setattr(
         gpu_worker.torch.accelerator,
         "memory_stats",
-        lambda _: {"allocated_bytes.all.peak": (400 if lane_running else 1100) * MiB},
+        lambda _: {"allocated_bytes.all.peak": (400 if in_lane else 1100) * MiB},
     )
-    assert worker.determine_available_memory() == (6200 if lane_running else 6500) * MiB
-    assert calls == [False, lane_running]
+    # Without the host region the main path keeps its encoder peak beside
+    # the lane's.
+    available = 6200 if in_lane else 5300 if lane_running else 6500
+    assert worker.determine_available_memory() == available * MiB
+    assert calls == [False, in_lane]
     assert worker.cudagraph_memory_estimate == 300 * MiB
-    assert worker.peak_activation_memory == (300 if lane_running else 1200) * MiB
+    assert worker.peak_activation_memory == (300 if in_lane else 1200) * MiB
     # The start-up log lines that show it on a GPU run.
     text = caplog_vllm.text
-    assert ("the main path keeps no encoder memory" in text) is lane_running
+    assert ("the main path keeps no encoder memory" in text) is in_lane
     assert ("Prefill lane takes" in text) is lane_running
 
 

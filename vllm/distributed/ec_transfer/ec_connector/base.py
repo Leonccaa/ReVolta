@@ -281,6 +281,17 @@ class ECConnectorBase(ABC):
         """
         return True
 
+    def lookup(self, identifier: str) -> Any | None:
+        """The connector's cache entry for ``identifier`` (``ready`` once its
+        output may be loaded), or None. Used when a prefill lane is the
+        instance's encoder (lane_encodes_for_main)."""
+        return None
+
+    def pin_request(self, request: "Request", num_computed_tokens: int) -> None:
+        """Keep the ready entries of the request's outputs from
+        ``num_computed_tokens`` on in the cache until the request finishes."""
+        return None
+
     def take_unavailable_requests(self) -> set[str]:
         """Request IDs whose encoder inputs the connector can no longer obtain.
 

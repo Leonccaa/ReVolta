@@ -2265,6 +2265,7 @@ def _mm_runner(encoded, budget=1000, mtp=False):
         _job_ec_loads={},
         _job_ec_saves={},
         _handover={},
+        encodes_to_host=False,
         ec_steps=[],
     )
     for name in (
@@ -2656,3 +2657,31 @@ def test_lane_saves_what_it_encodes_and_loads_what_it_hands_over():
     assert runner.ec_saves == [["a"], ["b"]]
     assert runner.take_handover({2}) == {"b": 1, "c": "c-loaded"}
     assert not cache and not runner._job_ec_saves
+
+
+def test_lane_that_is_the_instance_encoder_writes_to_the_host_region_only():
+    """When the lane is the instance's encoder, a job that only encodes
+    encodes its inputs a budget at a time, saves them to the EC connector's
+    host region and keeps nothing for the main thread (no handover): the
+    main path loads them from the region once the saves have landed. The
+    lane lets go of its own references."""
+    from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
+        ECCPUConnectorMetadata,
+    )
+
+    encoded: list[list[int]] = []
+    runner = _mm_runner(encoded, budget=150)
+    runner.encodes_to_host = True
+    req = _mm_req([("a", 100, 100), ("b", 300, 100)])
+    req.num_computed_tokens = 50
+    job = _mm_job(4, req, 50, handover=(0, 1))
+    job.ec_metadata = ECCPUConnectorMetadata(saves={"a": [0], "b": [1]})
+    runner.hold_encoder_outputs(job)
+
+    runner.hand_over_encoder_outputs(job)
+    runner.free_encoder_outputs(4)
+
+    assert encoded == [[0], [1]]
+    assert [sorted(saved) for saved in runner.ec_saves] == [["a", "b"]]
+    assert runner.take_handover({4}) == {}
+    assert not runner.encoder_cache.encoder_outputs

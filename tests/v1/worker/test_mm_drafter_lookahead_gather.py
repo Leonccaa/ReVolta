@@ -107,3 +107,71 @@ def test_missing_item_for_scheduled_positions_still_asserts(gather):
     # Drafter gather where scheduled positions (not only the lookahead) need Y.
     with pytest.raises(AssertionError, match="Encoder cache miss"):
         gather(15, 2, ["imgX"], 1)
+
+
+def test_drafter_reads_host_resident_rows_shifted_by_its_lookahead(monkeypatch):
+    """When the lane is the instance's encoder the main path's outputs stay in
+    the EC connector's host region and each gather stages only its rows. The
+    drafter's gather, one position ahead, stages the rows of those positions:
+    the same rows the target reads one step later. Each output's second half
+    lies first in the region, so the rows cross a run boundary."""
+    import ctypes
+
+    from vllm.v1.worker.gpu.mm import encoder_runner as runner_module
+    from vllm.v1.worker.gpu.mm.encoder_cache import HostEncoderOutput
+
+    rows = {
+        name: torch.arange(8 * HIDDEN, dtype=torch.float32).view(8, HIDDEN)
+        + 100 * (i + 1)
+        for i, name in enumerate(["imgX", "imgY"])
+    }
+    half = 4 * HIDDEN * 4
+    region = torch.cat([torch.cat([t[4:], t[:4]]).flatten() for t in rows.values()])
+    outputs = {}
+    for i, name in enumerate(rows):
+        base = region.data_ptr() + i * 2 * half
+        outputs[name] = HostEncoderOutput(
+            shape=(8, HIDDEN),
+            dtype=torch.float32,
+            run_starts=np.array([0, half]),
+            run_ends=np.array([half, 2 * half]),
+            run_addrs=np.array([base + half, base]),
+        )
+
+    def copy(src, dst, sizes, is_src_access_order_any=False):
+        for s, d, n in zip(src.tolist(), dst.tolist(), sizes.tolist()):
+            ctypes.memmove(d, s, n)
+
+    monkeypatch.setattr(runner_module, "swap_blocks_batch", copy)
+    runner = SimpleNamespace(
+        encoder_cache=SimpleNamespace(
+            mm_features={"r": mm_features()}, encoder_outputs=outputs
+        ),
+        device="cpu",
+        host_staging=torch.empty(32 * HIDDEN * 4, dtype=torch.uint8),
+    )
+    runner._stage_host_rows = EncoderRunner._stage_host_rows.__get__(runner)
+
+    def gather(num_computed, num_scheduled, lookahead):
+        mm_embeds, is_mm_embed = EncoderRunner.gather_mm_embeddings(
+            runner,
+            ["r"],
+            num_scheduled,
+            np.array([num_scheduled]),
+            np.array([0, num_scheduled]),
+            np.array([32]),
+            np.array([num_computed + lookahead]),
+            num_lookahead_tokens=lookahead,
+        )
+        return [t.clone() for t in mm_embeds], is_mm_embed
+
+    # Target: tokens [10, 14) are rows 2..5 of X.
+    (target,), _ = gather(10, 4, 0)
+    assert torch.equal(target, rows["imgX"][2:6])
+    # Drafter: the same step reads [11, 15), rows 3..6 of X.
+    (draft,), _ = gather(10, 4, 1)
+    assert torch.equal(draft, rows["imgX"][3:7])
+    # The drafter's last position reaches into Y: row 0 of Y.
+    draft_x, draft_y = gather(13, 3, 1)[0]
+    assert torch.equal(draft_x, rows["imgX"][6:8])
+    assert torch.equal(draft_y, rows["imgY"][0:1])

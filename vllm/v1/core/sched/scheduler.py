@@ -504,8 +504,9 @@ class Scheduler(SchedulerInterface):
             )
             self.lane.store_metrics = self.store_metrics
             self.lane.ec_connector = self.ec_connector
-            if lane_encodes_for_main(vllm_config):
-                self.lane.encoder_cache_manager = self.encoder_cache_manager
+            # The lane is the instance's encoder: it writes every output to
+            # the EC connector's host region and the main path encodes none.
+            self.lane.encodes_to_host = lane_encodes_for_main(vllm_config)
             reason = None
             if self.host_history_pool is not None:
                 own, floor = self._lane_hot_start_up_need()
@@ -1979,7 +1980,12 @@ class Scheduler(SchedulerInterface):
                 )
                 for req in scheduled_new_reqs
             ]
-            if not self.send_worker_pixels:
+            # While the lane is the instance's encoder only lane jobs, which
+            # carry their own request data, encode: the main path's workers
+            # get no pixels. EngineCore may drop the lane after start-up.
+            if not self.send_worker_pixels or (
+                self.lane is not None and self.lane.encodes_to_host
+            ):
                 for req_data in new_reqs_data:
                     req_data.mm_features = _without_pixels(req_data.mm_features)
         else:

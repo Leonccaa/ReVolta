@@ -217,6 +217,10 @@ class PrefillLaneScheduler:
         # Set by the scheduler: the EC connector a job loads the outputs it
         # needs from and, on a producer, saves the ones it encodes to.
         self.ec_connector: ECConnectorBase | None = None
+        # Set by the scheduler when the lane is the instance's encoder
+        # (lane_encodes_for_main): jobs that only encode write the main
+        # path's inputs to the EC connector's host region.
+        self.encodes_to_host = False
         # Set by admit: the request waits for a lane slot.
         self.deferred = False
         self.unsupported_reason = lane_unsupported_reason(vllm_config)
@@ -408,6 +412,8 @@ class PrefillLaneScheduler:
         it. Either way it first waits (True, ``deferred``) while the cache
         lacks room for that beside the jobs in flight."""
         self.deferred = False
+        if self.encodes_to_host and self.unsupported_reason is None:
+            return self._encode_to_host(request, num_computed_tokens)
         manager = self.encoder_cache_manager
         if manager is None or self.unsupported_reason is not None:
             return False
@@ -420,6 +426,57 @@ class PrefillLaneScheduler:
         self._hold_cached(request, num_computed_tokens)
         if not handover:
             return False
+        self._issue_encode(request, num_computed_tokens, handover)
+        return True
+
+    def _encode_to_host(self, request: Request, num_computed_tokens: int) -> bool:
+        """encode_first when the lane is the instance's encoder. The main path
+        loads every input it computes from ``num_computed_tokens`` on from the
+        EC connector's host region, once its entry is ready (the save has
+        landed: a job's reports cover only its compute). Inputs with no entry
+        get a job that only encodes and saves them, a budget at a time; the
+        request goes back to its status once every rank has reported the job
+        and is checked again here. While a job is not possible yet (lane full)
+        or an entry is still being written, the request waits beside the
+        queue (``deferred``). Once all are ready the request pins them until
+        it finishes (pin_request): no running request finds an input evicted,
+        so the main path never has to encode one."""
+        connector = self.ec_connector
+        assert connector is not None
+        to_encode: list[int] = []
+        writing = False
+        seen: set[str] = set()
+        for i, feature in enumerate(request.mm_features):
+            pos = feature.mm_position
+            identifier = feature.identifier
+            if pos.offset + pos.length <= num_computed_tokens or identifier in seen:
+                continue
+            seen.add(identifier)
+            entry = connector.lookup(identifier)
+            if entry is None:
+                to_encode.append(i)
+            elif not entry.ready:
+                writing = True
+        if to_encode:
+            if self._full(True):
+                self.deferred = True
+                return True
+            # Pin the ready ones first: the job's allocations may evict a
+            # ready entry not yet pinned.
+            connector.pin_request(request, num_computed_tokens)
+            self._issue_encode(request, num_computed_tokens, tuple(to_encode))
+            return True
+        if writing:
+            self.deferred = True
+            return True
+        connector.pin_request(request, num_computed_tokens)
+        return False
+
+    def _issue_encode(
+        self, request: Request, num_computed_tokens: int, inputs: tuple[int, ...]
+    ) -> None:
+        """Queue a job that only encodes ``inputs`` (no blocks); the request
+        waits for it in WAITING_FOR_LANE."""
         new_req = NewRequestData.from_request(request, ())
         new_req.num_computed_tokens = num_computed_tokens
         job = LaneJob(
@@ -427,9 +484,9 @@ class PrefillLaneScheduler:
             new_req=new_req,
             end=num_computed_tokens,
             ec_metadata=self._ec_meta(
-                request, num_computed_tokens, num_computed_tokens, handover
+                request, num_computed_tokens, num_computed_tokens, inputs
             ),
-            handover=handover,
+            handover=inputs,
         )
         self._next_job_id += 1
         self.jobs[job.job_id] = _LaneJobState(
@@ -443,7 +500,6 @@ class PrefillLaneScheduler:
         self.job_of_request[request.request_id] = job.job_id
         self._pending.append(job)
         self.stats.jobs += 1
-        return True
 
     def _ec_meta(
         self, request: Request, start: int, end: int, handover: tuple[int, ...]

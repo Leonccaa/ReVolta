@@ -400,6 +400,9 @@ class PrefillLaneRunner(GPUModelRunner):
         # The outputs finished jobs encoded for the main path, by job, until
         # the main thread takes them (take_handover).
         self._handover: dict[int, dict[str, torch.Tensor]] = {}
+        # The lane is the instance's encoder: what a job encodes for the main
+        # path goes only to the EC connector's host region.
+        self.encodes_to_host = lane_encodes_for_main(main.vllm_config)
         # GPUModelRunner.__init__ installs a fresh process-wide offloader; the
         # main runner's stays in place.
         offloader = get_offloader()
@@ -915,9 +918,10 @@ class PrefillLaneRunner(GPUModelRunner):
 
     def hand_over_encoder_outputs(self, job: LaneJob) -> None:
         """Encode the inputs the job encodes for the main path that the
-        lane's cache lacks (those past its end), a budget at a time, and keep
-        all of them for the main thread (take_handover). Runs on the job's
-        last stream, before the job lets go of its outputs."""
+        lane's cache lacks (those past its end), a budget at a time, save
+        them, and keep all of them for the main thread (take_handover) unless
+        the lane is the instance's encoder. Runs on the job's last stream,
+        before the job lets go of its outputs."""
         if not job.handover:
             return
         # Those the EC connector has are loaded instead.
@@ -947,7 +951,10 @@ class PrefillLaneRunner(GPUModelRunner):
         outputs = {
             features[i].identifier: cached[features[i].identifier] for i in job.handover
         }
-        self._handover[job.job_id] = outputs
+        # When the lane is the instance's encoder, the main path loads them
+        # from the EC connector's host region once the saves have landed.
+        if not self.encodes_to_host:
+            self._handover[job.job_id] = outputs
         # Those past the job's end are the main path's alone.
         for mm_hash in outputs:
             if not any(mm_hash in e for e in self._job_encoder_ends.values()):
@@ -1119,17 +1126,21 @@ class PrefillLane:
             mm_config = main.model_config.multimodal_config
             if mm_config is not None and not mm_config.skip_mm_profiling:
                 # Each of the multimodal_max_jobs jobs with inputs to encode
-                # holds outputs on the GPU (held_encoder_rows; unless they
-                # stay host resident). When the lane encodes for the main
-                # path, which then keeps no encoder memory, the main runner's
-                # encoder cache and the outputs each job hands over to it (at
-                # most a prompt's, until the main path computes them) are
-                # counted here too. The held outputs include those of the
-                # batch being encoded (lane_peak_with_encoder).
+                # holds outputs on the GPU (held_encoder_rows): those it
+                # encodes, and those it loads unless they stay host resident.
+                # Only an EC consumer that is not a producer encodes none.
+                # When the lane is the instance's encoder, what it encodes
+                # for the main path goes to the EC connector's host region,
+                # and the main path keeps no encoder memory. The held outputs
+                # include those of the batch being encoded
+                # (lane_peak_with_encoder).
                 peak, outputs = self.runtime.call(self.runner.encoder_peak)
                 self.encoder_peak_bytes = peak
                 encoder_runner = self.runner.model_state.encoder_runner
-                held = encoder_runner.host_staging is None
+                held = (
+                    encoder_runner.host_staging is None
+                    or not main.vllm_config.is_ec_consumer_only
+                )
                 self.activation_peak = lane_peak_with_encoder(
                     self.activation_peak, peak, outputs if held else None
                 )
@@ -1138,11 +1149,6 @@ class PrefillLane:
                     assert jobs is not None
                     runner = self.runner
                     rows = runner.held_encoder_rows(self.full_chunk_limit, jobs)
-                    if lane_encodes_for_main(main.vllm_config):
-                        rows += (
-                            jobs * runner.prompt_encoder_rows
-                            + runner.main_encoder_cache_rows
-                        )
                     dtype = main.model_config.dtype
                     assert isinstance(dtype, torch.dtype)
                     embeds = main.model_config.get_inputs_embeds_size()

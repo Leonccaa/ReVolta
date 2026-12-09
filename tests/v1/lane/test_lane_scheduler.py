@@ -1037,8 +1037,12 @@ def test_image_takes_the_main_path_once_the_lane_is_off():
 
 
 @pytest.mark.parametrize("lane_state", ["running", "unsupported", "stopped"])
-def test_main_path_needs_encoder_reserve_to_schedule_an_encode(lane_state):
+def test_main_path_encodes_without_the_host_region(lane_state):
+    # Without an ECCPUConnector ec_both instance the lane is not the
+    # instance's encoder (lane_encodes_for_main): the main path encodes.
     scheduler = _scheduler(lane_kwargs={"multimodal": True})
+    assert scheduler.lane is not None
+    assert not scheduler.lane.encodes_to_host
     # Give this fixture's text model a budget for the image placeholder.
     scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=64)
     scheduler.max_num_encoder_input_tokens = 64
@@ -1049,11 +1053,7 @@ def test_main_path_needs_encoder_reserve_to_schedule_an_encode(lane_state):
     image = _image("main-image")
     image.sampling_params.prompt_logprobs = 1
     scheduler.add_request(image)
-    if lane_state == "running":
-        with pytest.raises(RuntimeError, match=r"main-image.*multimodal"):
-            scheduler.schedule()
-    else:
-        assert scheduler.schedule().scheduled_encoder_inputs == {"main-image": [0]}
+    assert scheduler.schedule().scheduled_encoder_inputs == {"main-image": [0]}
 
 
 @pytest.mark.parametrize(
@@ -1070,12 +1070,15 @@ def test_main_path_needs_encoder_reserve_to_schedule_an_encode(lane_state):
     ],
 )
 def test_lane_takes_multimodal_only_where_it_can_run_the_encoder(
-    deepstack, unchunked, ec, ec_role, takes
+    monkeypatch, deepstack, unchunked, ec, ec_role, takes
 ):
+    import vllm.v1.lane as lane_module
     from vllm.v1.lane import lane_encodes_for_main, lane_takes_multimodal
 
+    reason: str | None = None
+    monkeypatch.setattr(lane_module, "lane_unsupported_reason", lambda _: reason)
     config = SimpleNamespace(
-        prefill_lane_config=SimpleNamespace(multimodal=True),
+        prefill_lane_config=SimpleNamespace(multimodal=True, enabled=True),
         model_config=SimpleNamespace(
             hf_config=SimpleNamespace(
                 vision_config=SimpleNamespace(deepstack_visual_indexes=deepstack)
@@ -1085,8 +1088,158 @@ def test_lane_takes_multimodal_only_where_it_can_run_the_encoder(
         ec_transfer_config=ec and SimpleNamespace(ec_connector=ec, ec_role=ec_role),
     )
     assert lane_takes_multimodal(config) is takes
+    # Only an ECCPUConnector ec_both instance has the lane as its encoder.
     assert lane_encodes_for_main(config) is (
-        takes and (ec is None or ec_role == "ec_both")
+        takes and ec == "ECCPUConnector" and ec_role == "ec_both"
     )
     config.prefill_lane_config.multimodal = False
     assert not lane_encodes_for_main(config)
+    config.prefill_lane_config.multimodal = True
+    reason = "lane unsupported"
+    assert not lane_encodes_for_main(config)
+    reason = None
+    config.prefill_lane_config.enabled = False
+    assert not lane_encodes_for_main(config)
+
+
+# The lane as the instance's encoder (lane_encodes_for_main): an ECCPU
+# ec_both host region holds every output; the main path encodes none.
+
+HOST_ROWS = 20  # Rows per image of _images.
+
+
+def _encoding_to_host(monkeypatch, num_blocks=8, lane_kwargs=None):
+    """A lane that writes the outputs to a real ECCPU scheduler's host region,
+    one block per image."""
+    import uuid
+
+    import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
+    from tests.v1.ec_connector.unit.utils import create_ec_vllm_config
+    from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
+        ECSharedRegion,
+    )
+    from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import (
+        ECCPUScheduler,
+    )
+
+    ec_config = create_ec_vllm_config(ec_role="ec_both")
+    width = ec_config.model_config.get_inputs_embeds_size()
+    region = ECSharedRegion(
+        engine_id=str(uuid.uuid4()),
+        num_blocks=num_blocks,
+        block_size_bytes=HOST_ROWS * width * 2,
+    )
+    monkeypatch.setattr(sched_mod, "create_ec_shared_region", lambda cfg: region)
+    host = ECCPUScheduler(ec_config)
+    scheduler = _scheduler(lane_kwargs={"multimodal": True, **(lane_kwargs or {})})
+    lane = scheduler.lane
+    lane.ec_connector = host
+    lane.encodes_to_host = True
+    return scheduler, lane, host
+
+
+def _ready(host, *hashes):
+    """The saves of these outputs have landed (rank 0's D2H completed)."""
+    from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
+        ECCPUWorkerMetadata,
+    )
+
+    host.update_connector_output(
+        SimpleNamespace(
+            ec_connector_worker_meta=ECCPUWorkerMetadata(completed_saves=list(hashes))
+        )
+    )
+
+
+def _evictable(host, mm_hash):
+    return host._cache.get(mm_hash).evictable
+
+
+def test_admission_miss_encodes_to_the_host_region_then_loads_once_ready(
+    monkeypatch,
+):
+    """A has an output in the host region, B none: the request waits for a
+    job that only encodes B and saves it to the region (no handover to the
+    main path). Once the job is reported it still waits while B's save has
+    not landed; then it goes ahead, its outputs pinned, and the main path
+    loads both from the region."""
+    scheduler, lane, host = _encoding_to_host(monkeypatch)
+    host._cache.alloc("A", 1, (HOST_ROWS, 32))
+    _ready(host, "A")
+    request = _images("R", ["A", "B"])
+
+    assert lane.encode_first(request, 0) and not lane.deferred
+    (job,) = lane.take_jobs()
+    assert job.handover == (1,) and job.end == 0
+    assert list(job.ec_metadata.saves) == ["B"] and not job.ec_metadata.loads
+    # A is pinned before B's blocks are allocated.
+    assert not _evictable(host, "A")
+    assert not host._cache.get("B").ready
+
+    lane.update(LaneReport(finished={job.job_id}))
+    assert lane.promote(request, scheduler.kv_cache_manager) == RequestStatus.WAITING
+    # Every rank reported the job; B's D2H runs on another stream.
+    assert lane.encode_first(request, 0) and lane.deferred
+    assert not lane.take_jobs()
+
+    _ready(host, "B")
+    assert not lane.encode_first(request, 0) and not lane.deferred
+    assert not lane.take_jobs()
+    assert host._request_pins["R"] == {"A", "B"}
+    assert host.has_cache_item("A") and host.has_cache_item("B")
+    assert not lane._handover(request, 0) and not lane._in_flight()
+
+
+def test_outputs_stay_pinned_until_the_request_finishes(monkeypatch):
+    """A running request's outputs are never evicted: the pins taken at
+    admission go only when the request finishes."""
+    scheduler, lane, host = _encoding_to_host(monkeypatch, num_blocks=2)
+    for mm_hash in ("A", "B"):
+        host._cache.alloc(mm_hash, 1, (HOST_ROWS, 32))
+    _ready(host, "A", "B")
+    request = _images("R", ["A", "B"])
+    assert not lane.encode_first(request, 0)
+    # Asked again (preempted, resumed): pinned once.
+    assert not lane.encode_first(request, 0)
+
+    assert host._cache.alloc("C", 1, (HOST_ROWS, 32)) is None
+
+    host.request_finished(request)
+    assert _evictable(host, "A") and _evictable(host, "B")
+    assert host._cache.alloc("C", 1, (HOST_ROWS, 32)) is not None
+
+
+def test_prefix_hit_encodes_nothing(monkeypatch):
+    """A lies in the prefix cache hit (it ends at 120): neither encoded nor
+    pinned; B, past it and in the region, is pinned."""
+    scheduler, lane, host = _encoding_to_host(monkeypatch)
+    host._cache.alloc("B", 1, (HOST_ROWS, 32))
+    _ready(host, "B")
+    request = _images("R", ["A", "B"])
+
+    assert not lane.encode_first(request, 125) and not lane.deferred
+    assert not lane.take_jobs()
+    assert host._request_pins["R"] == {"B"} and host._cache.get("A") is None
+
+
+def test_encode_job_waits_for_a_lane_slot(monkeypatch):
+    """With the lane's encoding jobs all busy, the request waits beside the
+    queue and pins nothing yet."""
+    scheduler, lane, host = _encoding_to_host(
+        monkeypatch, lane_kwargs={"max_jobs": 1, "multimodal_max_jobs": 1}
+    )
+    first, second = _images("first", ["X"]), _images("second", ["Y"])
+    assert lane.encode_first(first, 0) and not lane.deferred
+    assert lane.encode_first(second, 0) and lane.deferred
+    assert len(lane.take_jobs()) == 1 and host._cache.get("Y") is None
+    assert "second" not in host._request_pins
+
+
+def test_shared_output_being_written_is_not_encoded_twice(monkeypatch):
+    """Another request's job is writing X: the request waits for the save
+    rather than issue a second job for it."""
+    scheduler, lane, host = _encoding_to_host(monkeypatch)
+    first, second = _images("first", ["X"]), _images("second", ["X"])
+    assert lane.encode_first(first, 0)
+    assert lane.encode_first(second, 0) and lane.deferred
+    assert len(lane.take_jobs()) == 1

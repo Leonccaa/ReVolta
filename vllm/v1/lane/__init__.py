@@ -99,14 +99,23 @@ def lane_takes_multimodal(vllm_config) -> bool:
 
 
 def lane_encodes_for_main(vllm_config) -> bool:
-    """Whether a running multimodal lane also encodes the inputs the main
-    path computes, so the main path keeps no encoder memory. With an ec_both
-    connector the lane loads what the connector has and encodes the rest.
-    Not for an EC consumer, which may run no encoder and keeps its loads in
-    host memory, nor for an encoder-only producer."""
+    """Whether the lane is the instance's encoder (an EC producer) and the
+    main path encodes nothing: the lane runs, takes images and video, and the
+    instance is an ECCPUConnector ec_both (a single instance is one without a
+    remote peer). Every output the lane encodes goes to the connector's host
+    region, from which the main path and the lane's prefill copy each step's
+    rows. The main path then keeps no encoder memory and its workers get no
+    pixels. Otherwise (lane off or dropped, DeepStack, no chunked multimodal
+    input, no EC connector) the main path encodes as before; an EC consumer
+    without a producer role never encodes locally."""
     ec_config = vllm_config.ec_transfer_config
-    return lane_takes_multimodal(vllm_config) and (
-        ec_config is None or ec_config.ec_role == "ec_both"
+    return (
+        ec_config is not None
+        and ec_config.ec_connector == "ECCPUConnector"
+        and ec_config.ec_role == "ec_both"
+        and lane_takes_multimodal(vllm_config)
+        and vllm_config.prefill_lane_config.enabled
+        and lane_unsupported_reason(vllm_config) is None
     )
 
 

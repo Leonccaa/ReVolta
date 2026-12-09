@@ -86,6 +86,9 @@ class ECCPUScheduler:
         self._resident: dict[str, int] = {}
         # Transfer ids to release in the next connector metadata.
         self._pending_releases: list[int] = []
+        # request id → mm_hashes it pinned at admission (pin_request), until
+        # it finishes.
+        self._request_pins: dict[str, set[str]] = {}
 
         pc = vllm_config.parallel_config
         # Reports to expect per load. Only pipeline stage 0 runs the EC
@@ -301,6 +304,26 @@ class ECCPUScheduler:
         if first:
             self._poll_step()
         return self._nixl_consumer_admit(request, num_computed_tokens)
+
+    def lookup(self, identifier: str) -> Any | None:
+        """The cache entry for ``identifier``, or None."""
+        return self._cache.get(identifier)
+
+    def pin_request(self, request: "Request", num_computed_tokens: int) -> None:
+        """Pin, once per request, the ready entries of the outputs the
+        request still needs from ``num_computed_tokens`` on, until it
+        finishes (request_finished): the main path loads each when a step
+        reaches it, so none may be evicted before that."""
+        pins = self._request_pins.setdefault(request.request_id, set())
+        for feature in request.mm_features:
+            pos = feature.mm_position
+            mm_hash = feature.identifier
+            if pos.offset + pos.length <= num_computed_tokens or mm_hash in pins:
+                continue
+            entry = self._cache.get(mm_hash)
+            if entry is not None and entry.ready:
+                self._cache.pin(mm_hash)
+                pins.add(mm_hash)
 
     def can_admit(self, request: "Request", num_computed_tokens: int) -> bool:
         """Whether the host region can hold every encoder output the request
@@ -861,6 +884,8 @@ class ECCPUScheduler:
     ) -> tuple[bool, "dict[str, Any] | None"]:
         for feature in request.mm_features:
             self._deferred_since.pop((request.request_id, feature.identifier), None)
+        for mm_hash in self._request_pins.pop(request.request_id, ()):
+            self._cache.unpin(mm_hash)
         if not (self._nixl_enabled and self._is_producer):
             return False, None
         if not request.mm_features:
@@ -912,6 +937,7 @@ class ECCPUScheduler:
         self._load_acks.clear()
         self._resident.clear()
         self._pending_releases.clear()
+        self._request_pins.clear()
         self._deferred_since.clear()
 
         self._is_producer = False

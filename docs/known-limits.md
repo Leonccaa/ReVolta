@@ -142,7 +142,7 @@ Release retrieval was tested at 211K tokens, and the production build retrieved 
 - A lane job that fails while serving stops the engine; see [Prefill lane](prefill-lane.md#a-lane-job-that-fails-stops-the-server).
 - With the PLE CPU offload worker it is experimental; see [Whole PLE table on disk](#whole-ple-table-on-disk-experimental).
 - Not measured on NVLink with the turn-taking build, nor on 16 GB cards; see [Prefill lane](prefill-lane.md#pcie-and-nvlink).
-- Some long prompts stay on the main path (multimodal, prompt embeddings, pooling, prompt logprobs, a shared prefix that ends inside the prompt before it is cached, a retention-interval checkpoint inside it, no chunk plan); they are prefilled correctly but in main-path steps, so their first token comes later than through the lane. When the lane turns itself off at start-up, the main path keeps its step limit. See [Prefill lane](prefill-lane.md#options).
+- Some long prompts stay on the main path (multimodal ones the multimodal lane does not take, prompt embeddings, pooling, prompt logprobs, a shared prefix that ends inside the prompt before it is cached, a retention-interval checkpoint inside it, no chunk plan); they are prefilled correctly but in main-path steps, so their first token comes later than through the lane. When the lane turns itself off at start-up, the main path keeps its step limit. See [Prefill lane](prefill-lane.md#options).
 
 ## See also
 

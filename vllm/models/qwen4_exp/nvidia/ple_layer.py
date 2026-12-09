@@ -637,53 +637,56 @@ def _should_use_pinned_host_ple(
     return capability is not None and capability.major < 8
 
 
-def ple_table_bytes_per_rank_by_layer(config: VllmConfig) -> tuple[int, ...]:
-    """Return each pinned PLE table's full size on one PLE worker.
-
-    FP8 tables take one byte per value; unquantized checkpoints are held in
-    the model dtype (see Qwen4ExpPinnedHostEmbedding).
-    """
+def ple_host_table_bytes_per_rank(
+    config: VllmConfig, budget: int | None
+) -> tuple[int, int]:
+    """Return required pinned bytes and a separate warning-only upper bound."""
     from vllm.model_executor.layers.quantization.modelopt import (
         ModelOptMixedPrecisionConfig,
     )
 
     text = config.model_config.hf_text_config
-    if (
-        envs.VLLM_PLE_CPU_OFFLOAD
-        or envs.VLLM_PLE_DISK_OFFLOAD
-        or getattr(text, "ple_embedding_dtype", None) == "nvfp4"
-        or not (
-            ple_offload_enabled(config)
-            or _should_use_pinned_host_ple(text, device_id=0)
-        )
-    ):
-        return ()
-    heads = (text.ngram_size - 1) * text.heads_per_ngram
-    fp8 = str(getattr(text, "ple_embedding_dtype", "")).removeprefix(
-        "torch."
-    ) == "float8_e4m3fn" or isinstance(
-        config.quant_config, (Fp8Config, ModelOptMixedPrecisionConfig)
+    storage = str(getattr(text, "ple_embedding_dtype", "")).removeprefix("torch.")
+    cascade = config.kernel_config.ple_disk_cascade_active
+    hybrid = envs.VLLM_SM70_QWEN38_HYBRID_PLE
+    remote_only = (ple_offload_enabled(config) or envs.VLLM_PLE_DISK_OFFLOAD) and not (
+        hybrid or cascade
     )
-    # ModelConfig resolves its dtype string to a torch.dtype on init.
-    element_size = 1 if fp8 else cast(torch.dtype, config.model_config.dtype).itemsize
-    row_bytes = (text.ple_embed_dim // heads) * element_size
+    uses_cap = not remote_only and storage != "nvfp4"
+    if uses_cap and not cascade and not _should_use_pinned_host_ple(text, device_id=0):
+        return 0, 0
+
+    quant = config.quant_config
+    # The loader applies its prefix mapping before choosing each layer's
+    # quantization method. Without forced FP8, use model dtype as an upper
+    # bound when the checkpoint can mix FP8 and unquantized PLE layers.
+    mixed_dtype = storage != "float8_e4m3fn" and (
+        isinstance(quant, ModelOptMixedPrecisionConfig)
+        or isinstance(quant, Fp8Config)
+        and quant.is_checkpoint_fp8_serialized
+    )
+    heads = (text.ngram_size - 1) * text.heads_per_ngram
+    head_dim = text.ple_embed_dim // heads
+    model_dtype = cast(torch.dtype, config.model_config.dtype)
+    element_size = 1 if storage == "float8_e4m3fn" or cascade else model_dtype.itemsize
+    row_bytes = head_dim * element_size
     tp_size = config.parallel_config.tensor_parallel_size
-    return tuple(
+    rows = (
         pad_vocab_size(
             sum(_ngram_vocab_sizes(text.ngram_vocab_size_base, heads, layer)),
             text.make_ngram_vocab_size_divisible_by,
         )
         // tp_size
-        * row_bytes
         for layer in range(len(set(text.ple_layer_ids)))
     )
-
-
-def full_ple_bytes_per_rank(config: VllmConfig) -> int:
-    """Return bytes for the automatic full-table placement check."""
-    if ple_offload_enabled(config):
-        return 0
-    return sum(ple_table_bytes_per_rank_by_layer(config))
+    known = uses_cap and not (cascade or mixed_dtype or (hybrid and budget is None))
+    if uses_cap and budget is not None:
+        if known:
+            budget -= budget % row_bytes
+        table_bytes = sum(min(budget, layer_rows * row_bytes) for layer_rows in rows)
+    else:
+        table_bytes = sum(rows) * row_bytes
+    return (table_bytes, 0) if known else (0, table_bytes)
 
 
 # cudaHostRegisterPortable | cudaHostRegisterMapped. On a UVA system this is

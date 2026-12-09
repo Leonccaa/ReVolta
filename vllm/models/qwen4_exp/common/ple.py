@@ -531,8 +531,6 @@ def _cgroup_ancestors(root: Path, membership: Path) -> Iterator[Path]:
 def cgroup_host_memory(
     root: Path = Path("/sys/fs/cgroup"),
     membership: Path = Path("/proc/self/cgroup"),
-    *,
-    exclude_inactive_file: bool = False,
 ) -> tuple[int | None, int | None]:
     """Visible cgroup-v2 hard limit and headroom, including tighter parents.
 
@@ -548,15 +546,15 @@ def cgroup_host_memory(
                     used = int((node / "memory.current").read_text())
                 except (OSError, ValueError):
                     used = 0
-                if exclude_inactive_file:
-                    try:
-                        for line in (node / "memory.stat").read_text().splitlines():
-                            key, _, value = line.partition(" ")
-                            if key == "inactive_file":
-                                used = max(0, used - int(value))
-                                break
-                    except (OSError, ValueError):
-                        pass
+                try:
+                    file_bytes = 0
+                    for line in (node / "memory.stat").read_text().splitlines():
+                        key, _, value = line.partition(" ")
+                        if key in ("active_file", "inactive_file"):
+                            file_bytes += int(value)
+                    used = max(0, used - file_bytes)
+                except (OSError, ValueError):
+                    pass
                 limits.append(limit)
                 remaining.append(max(0, limit - used))
         except (OSError, ValueError):
@@ -628,7 +626,7 @@ def numa_host_memory(
 ) -> tuple[int, int, str] | None:
     """Return memory bounds when the cpuset can use only some NUMA nodes.
 
-    Node and cgroup availability both include reclaimable inactive file pages.
+    Node and cgroup availability both include reclaimable file pages.
     """
     if sys.platform != "linux":
         return None
@@ -667,25 +665,25 @@ def numa_host_memory(
 
     node_list = ",".join(map(str, nodes))
     source = f"NUMA nodes {node_list} (cpuset.mems)"
-    limit, headroom = cgroup_host_memory(
-        root=root, membership=membership, exclude_inactive_file=True
-    )
-    upper_bound = "cgroup v2 memory.max/memory.current"
-    if limit is None:
-        # LXCFS can expose a container limit here even if memory.max is max.
-        limit, headroom = total_host_bytes(meminfo), available_host_bytes(meminfo)
-        upper_bound = "/proc/meminfo"
-    if limit is not None:
-        total = min(total, limit)
-    if headroom is not None and headroom < available:
-        available = headroom
+    limit, headroom = cgroup_host_memory(root=root, membership=membership)
+    # LXCFS can report a tighter outer limit than the visible cgroup.
+    upper_bound = None
+    for bound_total, bound_available, bound_source in (
+        (limit, headroom, "cgroup v2 memory.max/memory.current"),
+        (total_host_bytes(meminfo), available_host_bytes(meminfo), "/proc/meminfo"),
+    ):
+        if bound_total is not None:
+            total = min(total, bound_total)
+        if bound_available is not None and bound_available < available:
+            available = bound_available
+            upper_bound = bound_source
+    if upper_bound is not None:
         source += f", availability limited by {upper_bound}"
     return total, available, source
 
 
 def preflight_host_memory(
     *,
-    exclude_inactive_file: bool = False,
     root: Path = Path("/sys/fs/cgroup"),
     membership: Path = Path("/proc/self/cgroup"),
     status: Path = Path("/proc/self/status"),
@@ -703,9 +701,7 @@ def preflight_host_memory(
     )
     if numa_memory is not None:
         return numa_memory
-    total, available = cgroup_host_memory(
-        root=root, membership=membership, exclude_inactive_file=exclude_inactive_file
-    )
+    total, available = cgroup_host_memory(root=root, membership=membership)
     host_available = available_host_bytes(meminfo)
     if total is not None:
         source = "cgroup v2 memory.max/memory.current"
@@ -740,11 +736,16 @@ def cpu_kv_offload_bytes(config: Any) -> int:
             legacy_host_bytes = int(long_context.host_pool_gib * 2**30)
     transfer = getattr(config, "kv_transfer_config", None)
     extra = getattr(transfer, "kv_connector_extra_config", {})
-    if getattr(transfer, "kv_connector", None) in (
-        "OffloadingConnector",
-        "SimpleCPUOffloadConnector",
-    ):
+    connector = getattr(transfer, "kv_connector", None)
+    if connector == "OffloadingConnector":
         return legacy_host_bytes + max(0, int(extra.get("cpu_bytes_to_use", 0)))
+    if connector == "SimpleCPUOffloadConnector":
+        from vllm.distributed.kv_transfer.kv_connector.v1.simple_cpu_offload_connector import (  # noqa: E501
+            resolve_cpu_capacity_per_rank,
+        )
+
+        per_rank = resolve_cpu_capacity_per_rank(config) or 0
+        return legacy_host_bytes + per_rank * config.parallel_config.local_world_size
     size = getattr(getattr(config, "cache_config", None), "kv_offloading_size", None)
     return legacy_host_bytes + (max(0, int(size * 2**30)) if size is not None else 0)
 
@@ -773,7 +774,7 @@ def check_ple_host_share(
     Runs once before any rank starts. The ranks place their tables at the same
     time, so a rank that reads the host memory while a sibling already pins its
     share would count that share twice and refuse a configuration that fits.
-    The configured PLE budget is an upper bound on the host allocation.
+    Only resolved pinned tables count toward the startup requirement.
     """
 
     ple_layers = getattr(text_config, "ple_layer_ids", None)
@@ -781,62 +782,56 @@ def check_ple_host_share(
         return
     mode = envs.VLLM_HOST_MEMORY_PREFLIGHT
     budget = ple_host_budget_bytes() if ple_layers else None
-    auto_config = config if ple_layers and budget is None else None
-    check_budget = mode != "off" and (budget is not None or cpu_kv_bytes > 0)
-    if auto_config is None and not check_budget:
+    ple_bytes = ple_upper_bound = 0
+    if ple_layers and (budget is None or mode != "off"):
+        if config is not None:
+            from ..nvidia.ple_layer import ple_host_table_bytes_per_rank
+
+            ple_bytes, ple_upper_bound = ple_host_table_bytes_per_rank(config, budget)
+            ple_bytes *= ranks_sharing_host
+            ple_upper_bound *= ranks_sharing_host
+        elif budget:
+            logger.warning(
+                "Host memory preflight could not resolve PLE placement. "
+                "Configured PLE cap totals %s GiB across local ranks and layers.",
+                format_gib(budget * ranks_sharing_host * len(ple_layers)),
+            )
+    if mode != "off" and ple_upper_bound:
+        logger.warning(
+            "Host memory preflight excluded a PLE table upper bound of %s GiB "
+            "from the startup requirement.",
+            format_gib(ple_upper_bound),
+        )
+    auto_bytes = ple_bytes if budget is None else 0
+    explicit_bytes = ple_bytes if budget is not None else 0
+    check_budget = mode != "off" and (explicit_bytes > 0 or cpu_kv_bytes > 0)
+    if not auto_bytes and not check_budget:
         return
-    total, available, source = preflight_host_memory(
-        exclude_inactive_file=auto_config is None
-    )
+    total, available, source = preflight_host_memory()
     if available is None or total is None:
         return
     reserve = ple_host_reserve_bytes(total)
-    if auto_config is not None:
-        from ..nvidia.ple_layer import full_ple_bytes_per_rank
-
-        full_table = full_ple_bytes_per_rank(auto_config) * ranks_sharing_host
-        required = full_table + reserve
-        check_reclaimable = full_table > 0 and available < required
-        if check_budget or check_reclaimable:
-            # A warm restart can reclaim inactive file pages before pinning PLE.
-            adjusted_total, headroom, headroom_source = preflight_host_memory(
-                exclude_inactive_file=True
-            )
-            auto_headroom = available if headroom is None else headroom
-            if check_reclaimable and auto_headroom < required:
-                auto_source = source if headroom is None else headroom_source
-                raise RuntimeError(
-                    "Automatic Qwen4Exp PLE placement needs "
-                    f"{format_gib(required)} GiB of host memory including reserve; "
-                    f"{format_gib(auto_headroom)} GiB available ({auto_source}). "
-                    "Free host memory or set a smaller VLLM_QWEN4EXP_PLE_HOST_GIB "
-                    "to keep the remaining PLE rows on the GPU."
-                    + _host_preflight_settings()
-                )
-            if check_budget:
-                if headroom is None or adjusted_total is None:
-                    return
-                total, available, source = adjusted_total, headroom, headroom_source
-                reserve = ple_host_reserve_bytes(total)
+    if auto_bytes and available < auto_bytes + reserve:
+        raise RuntimeError(
+            "Automatic Qwen4Exp PLE placement needs "
+            f"{format_gib(auto_bytes + reserve)} GiB of host memory including reserve; "
+            f"{format_gib(available)} GiB available ({source}). "
+            "Free host memory or set a smaller VLLM_QWEN4EXP_PLE_HOST_GIB "
+            "to keep the remaining PLE rows on the GPU. "
+            "Current VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB="
+            f"{envs.VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB} (None means automatic)."
+        )
     if not check_budget:
         return
-    ple_bytes = (budget or 0) * len(ple_layers or ())
-    if budget and config is not None:
-        from ..nvidia.ple_layer import ple_table_bytes_per_rank_by_layer
-
-        tables = ple_table_bytes_per_rank_by_layer(config)
-        if tables:
-            ple_bytes = sum(min(budget, table) for table in tables)
-    ple_bytes *= ranks_sharing_host
     if local_worker_count is None:
         local_worker_count = ranks_sharing_host
     per_worker = env_gib_bytes("VLLM_HOST_MEMORY_WORKER_RESERVE_GIB") or 0
     worker_reserve = per_worker * local_worker_count
-    required = ple_bytes + cpu_kv_bytes + reserve + worker_reserve
+    required = explicit_bytes + cpu_kv_bytes + reserve + worker_reserve
     message = (
         f"Host memory preflight ({source}): limit {format_gib(total)} GiB, "
         f"{format_gib(available)} GiB available, {format_gib(required)} GiB required. "
-        f"PLE configured upper bound {format_gib(ple_bytes)} GiB, "
+        f"PLE configured upper bound {format_gib(explicit_bytes)} GiB, "
         f"CPU KV pool {format_gib(cpu_kv_bytes)} GiB total, "
         f"reserve {format_gib(reserve)} GiB, worker reserve "
         f"{format_gib(worker_reserve)} GiB "
@@ -848,7 +843,7 @@ def check_ple_host_share(
     message += " Free host memory within the reported limit."
     if cpu_kv_bytes:
         message += " Reduce host_store_gib, host_pool_gib, or the CPU KV offload size."
-    if ple_layers:
+    if explicit_bytes:
         message += " Reduce VLLM_QWEN4EXP_PLE_HOST_GIB if using an explicit PLE cap."
     message += _host_preflight_settings() + (
         " To change this budget check to a warning or skip it, set "

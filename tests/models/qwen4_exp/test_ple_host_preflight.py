@@ -5,10 +5,13 @@ from functools import partial
 from types import SimpleNamespace as NS
 
 import pytest
+import torch
 
 import vllm.models.qwen4_exp.common.ple as ple
 from tests.utils import set_lazy_env
 from vllm.config.kernel import LongContextKVConfig
+from vllm.config.vllm import _apply_sm70_qwen38_hybrid_ple_defaults
+from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.models.qwen4_exp.nvidia.ple_layer import Qwen4ExpPinnedHostEmbedding
 
 GIB = 1 << 30
@@ -95,11 +98,11 @@ def test_restricted_numa_node_caps_preflight(numa_paths):
     )
 
 
-@pytest.mark.parametrize("v2", [False, True], ids=["v1", "v2-unlimited"])
-def test_restricted_numa_uses_lxcfs_bounds_without_finite_v2(numa_paths, v2):
+@pytest.mark.parametrize("limit", [None, "max", str(320 * GIB)])
+def test_restricted_numa_uses_lxcfs_bounds(numa_paths, limit):
     memory_max = numa_paths["root"] / "memory.max"
-    if v2:
-        memory_max.write_text("max\n")
+    if limit is not None:
+        memory_max.write_text(limit)
     else:
         memory_max.unlink()
         (numa_paths["root"] / "worker" / "cpuset.mems.effective").unlink()
@@ -264,34 +267,41 @@ def test_cgroup_shortage_counts_cpu_kv_pool_once(monkeypatch):
     monkeypatch.setattr(ple, "cgroup_host_memory", lambda **_: (128 * GIB, 100 * GIB))
     monkeypatch.setattr(ple, "numa_host_memory", lambda **_: None)
     monkeypatch.setattr(ple, "available_host_bytes", lambda *_: 400 * GIB)
+    config = _fp8_ple_config()
     with pytest.raises(RuntimeError) as excinfo:
-        ple.check_ple_host_share(NS(ple_layer_ids=[1]), 4, cpu_kv_bytes=48 * GIB)
+        ple.check_ple_host_share(
+            config.model_config.hf_text_config, 4, cpu_kv_bytes=48 * GIB, config=config
+        )
     message = str(excinfo.value)
     assert "cgroup" in message and "CPU KV pool 48.0 GiB total" in message
-    assert "100.0 GiB available, 104.0 GiB required" in message
+    assert "100.0 GiB available, 103.68 GiB required" in message
     assert "Reduce VLLM_QWEN4EXP_PLE_HOST_GIB" in message
     assert "VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB=8.0" in message
 
 
 @pytest.mark.parametrize(
-    ("cap", "cascade", "available", "inactive_file", "cpu_kv_gib", "fails"),
+    ("cap", "cascade", "available", "file_gib", "cpu_kv_gib", "fails"),
     [
-        (None, False, 55, 0, 98, True),
-        (None, False, 56, 0, 0, False),
-        ("11", False, 55, 0, 0, False),
-        (None, True, 55, 0, 32, False),
-        pytest.param(None, False, 52, 70, 98, False, id="warm-cgroup"),
+        (None, False, 55, (0, 0), 98, True),
+        (None, False, 56, (0, 0), 0, False),
+        ("11", False, 55, (0, 0), 0, False),
+        (None, True, 55, (0, 0), 32, False),
+        pytest.param(None, False, 52, (50, 20), 98, False, id="warm-cgroup"),
     ],
 )
 def test_full_fp8_host_preflight(
-    monkeypatch, tmp_path, cap, cascade, available, inactive_file, cpu_kv_gib, fails
+    monkeypatch, tmp_path, caplog, cap, cascade, available, file_gib, cpu_kv_gib, fails
 ):
     set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_GIB", cap)
     set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB", None)
     set_lazy_env(monkeypatch, "VLLM_HOST_MEMORY_PREFLIGHT", "off" if fails else None)
     (tmp_path / "memory.max").write_text(str(128 * GIB))
     (tmp_path / "memory.current").write_text(str((128 - available) * GIB))
-    (tmp_path / "memory.stat").write_text(f"inactive_file {inactive_file * GIB}\n")
+    active_file, inactive_file = file_gib
+    (tmp_path / "memory.stat").write_text(
+        f"active_file {active_file * GIB}\ninactive_file {inactive_file * GIB}\n"
+        f"shmem {6 * GIB}\n"
+    )
     membership = tmp_path / "membership"
     membership.write_text("0::/\n")
     monkeypatch.setattr(
@@ -308,12 +318,18 @@ def test_full_fp8_host_preflight(
     config = _fp8_ple_config(cascade)
     text = config.model_config.hf_text_config
     if fails:
-        with pytest.raises(RuntimeError, match=r"55\.68 GiB.*55\.0 GiB.*PLE_HOST_GIB"):
+        with pytest.raises(
+            RuntimeError, match=r"55\.68 GiB.*55\.0 GiB.*PLE_HOST_GIB"
+        ) as excinfo:
             ple.check_ple_host_share(
                 text, 4, cpu_kv_bytes=cpu_kv_gib * GIB, config=config
             )
+        assert "VLLM_HOST_MEMORY_WORKER_RESERVE_GIB" not in str(excinfo.value)
     else:
+        caplog.set_level("INFO", logger=ple.logger.name)
         ple.check_ple_host_share(text, 4, cpu_kv_bytes=cpu_kv_gib * GIB, config=config)
+        if active_file:
+            assert "122.0 GiB available, 106.0 GiB required" in caplog.text
 
 
 def _fp8_ple_config(cascade=False):
@@ -328,9 +344,10 @@ def _fp8_ple_config(cascade=False):
         ple_embedding_dtype="float8_e4m3fn",
     )
     return NS(
-        model_config=NS(hf_text_config=text),
+        model_config=NS(hf_text_config=text, dtype=torch.float16),
         parallel_config=NS(tensor_parallel_size=4),
         kernel_config=NS(ple_disk_cascade_active=cascade),
+        quant_config=None,
     )
 
 
@@ -341,10 +358,11 @@ def test_existing_preflight_cannot_pass_on_host_ram_above_container_limit(monkey
     monkeypatch.setattr(ple, "total_host_bytes", lambda *_: 512 * GIB)
     monkeypatch.setattr(ple, "available_host_bytes", lambda *_: 400 * GIB)
     monkeypatch.setattr(
-        ple, "cgroup_host_memory", lambda **_: (128 * GIB, 120 * GIB), raising=False
+        ple, "cgroup_host_memory", lambda **_: (128 * GIB, 50 * GIB), raising=False
     )
+    config = _fp8_ple_config()
     with pytest.raises(RuntimeError, match=r"cgroup.*limit 128\.0 GiB"):
-        ple.check_ple_host_share(NS(ple_layer_ids=[1]), 4)
+        ple.check_ple_host_share(config.model_config.hf_text_config, 4, config=config)
 
 
 @pytest.mark.parametrize(
@@ -355,7 +373,6 @@ def test_existing_preflight_cannot_pass_on_host_ram_above_container_limit(monkey
             "OffloadingConnector",
             {"spec_name": "TieringOffloadingSpec", "cpu_bytes_to_use": 48 * GIB},
         ),
-        ("SimpleCPUOffloadConnector", {"cpu_bytes_to_use": 48 * GIB}),
     ],
 )
 def test_resolved_cpu_pool_is_a_total_not_per_rank(connector, extra):
@@ -364,6 +381,25 @@ def test_resolved_cpu_pool_is_a_total_not_per_rank(connector, extra):
         cache_config=NS(kv_offloading_size=48),
     )
     assert ple.cpu_kv_offload_bytes(config) == 48 * GIB
+
+
+@pytest.mark.parametrize(
+    ("extra", "prefix_caching", "expected"),
+    [
+        ({}, True, 8),
+        ({"cpu_bytes_to_use": 48 * GIB, "cpu_bytes_to_use_per_rank": 2 * GIB}, True, 8),
+        ({"cpu_bytes_to_use": 48 * GIB}, False, 0),
+    ],
+)
+def test_simple_cpu_offload_pool_follows_connector(extra, prefix_caching, expected):
+    config = NS(
+        kv_transfer_config=NS(
+            kv_connector="SimpleCPUOffloadConnector", kv_connector_extra_config=extra
+        ),
+        cache_config=NS(enable_prefix_caching=prefix_caching),
+        parallel_config=NS(world_size=4, local_world_size=4),
+    )
+    assert ple.cpu_kv_offload_bytes(config) == expected * GIB
 
 
 @pytest.mark.parametrize("total,expected", [(16, 4), (30, 7.5), (32, 8), (196, 8)])
@@ -412,9 +448,12 @@ def test_production_sized_budget_logs_shared_98_gib_and_8_gib_reserve(monkeypatc
     monkeypatch.setattr(
         ple.logger, "info", lambda msg, *args: messages.append(msg % args)
     )
-    ple.check_ple_host_share(NS(ple_layer_ids=[1]), 4, cpu_kv_bytes=98 * GIB)
+    config = _fp8_ple_config()
+    ple.check_ple_host_share(
+        config.model_config.hf_text_config, 4, cpu_kv_bytes=98 * GIB, config=config
+    )
     assert len(messages) == 1
-    assert "upper bound 48.0" in messages[0]
+    assert "upper bound 47.68" in messages[0]
     assert "CPU KV pool 98.0 GiB total, reserve 8.0" in messages[0]
 
 
@@ -452,7 +491,8 @@ def test_increasing_cap_does_not_increase_actual_resident_table():
     assert plans[0] == plans[1]
 
 
-def test_increasing_cap_past_full_table_keeps_preflight_result(monkeypatch):
+@pytest.mark.parametrize("hybrid", [False, True], ids=["pinned", "hybrid"])
+def test_increasing_cap_past_full_table_keeps_preflight_result(monkeypatch, hybrid):
     set_lazy_env(monkeypatch, "VLLM_HOST_MEMORY_PREFLIGHT", None)
     set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB", None)
     set_lazy_env(monkeypatch, "VLLM_HOST_MEMORY_WORKER_RESERVE_GIB", None)
@@ -460,6 +500,16 @@ def test_increasing_cap_past_full_table_keeps_preflight_result(monkeypatch):
         ple, "preflight_host_memory", lambda **_: (196 * GIB, 160 * GIB, "cgroup")
     )
     config = _fp8_ple_config()
+    if hybrid:
+        for name in (
+            "VLLM_SM70_QWEN38_HYBRID_PLE",
+            "VLLM_PLE_CPU_OFFLOAD",
+            "VLLM_PLE_DISK_OFFLOAD",
+        ):
+            set_lazy_env(monkeypatch, name, None)
+        _apply_sm70_qwen38_hybrid_ple_defaults(
+            NS(ensure_ple_offload_ipc_path=lambda: None)
+        )
     messages = []
     monkeypatch.setattr(
         ple.logger, "info", lambda msg, *args: messages.append(msg % args)
@@ -473,29 +523,46 @@ def test_increasing_cap_past_full_table_keeps_preflight_result(monkeypatch):
     assert "153.68 GiB required" in messages[0]
 
 
+@pytest.mark.parametrize(
+    ("placement", "bound"),
+    [("disk", "47.68"), ("fp4", "95.37"), ("cascade", "47.68"), ("mixed", "64.0")],
+)
+def test_unresolved_pinned_placement_is_warning_only(
+    monkeypatch, caplog, placement, bound
+):
+    set_lazy_env(monkeypatch, "VLLM_HOST_MEMORY_PREFLIGHT", None)
+    set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_GIB", "16")
+    set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB", None)
+    set_lazy_env(monkeypatch, "VLLM_HOST_MEMORY_WORKER_RESERVE_GIB", None)
+    config = _fp8_ple_config(cascade=placement == "cascade")
+    text = config.model_config.hf_text_config
+    if placement == "disk":
+        set_lazy_env(monkeypatch, "VLLM_PLE_CPU_OFFLOAD", "1")
+        set_lazy_env(monkeypatch, "VLLM_PLE_DISK_OFFLOAD", "1")
+    elif placement == "fp4":
+        text.ple_embedding_dtype = "nvfp4"
+    elif placement == "mixed":
+        del text.ple_embedding_dtype
+        config.quant_config = Fp8Config(
+            is_checkpoint_fp8_serialized=True,
+            ignored_layers=["model.layers.0.ple.ple_embedding.ngram_embedding"],
+        )
+    monkeypatch.setattr(
+        ple, "preflight_host_memory", lambda: (196 * GIB, 120 * GIB, "cgroup")
+    )
+    caplog.set_level("INFO", logger=ple.logger.name)
+    ple.check_ple_host_share(text, 4, cpu_kv_bytes=98 * GIB, config=config)
+    assert f"PLE table upper bound of {bound} GiB" in caplog.records[0].getMessage()
+    assert caplog.records[0].levelname == "WARNING"
+    assert "120.0 GiB available, 106.0 GiB required" in caplog.text
+
+
 def test_unquantized_table_needs_two_bytes_per_value():
-    import torch
+    from vllm.models.qwen4_exp.nvidia.ple_layer import ple_host_table_bytes_per_rank
 
-    from vllm.models.qwen4_exp.nvidia.ple_layer import full_ple_bytes_per_rank
-
-    def config(**dtype):
-        text = NS(
-            ple_layer_ids=[1],
-            ple_offload_embedding=True,
-            ngram_size=3,
-            heads_per_ngram=8,
-            ngram_vocab_size_base=20_000_000,
-            make_ngram_vocab_size_divisible_by=128,
-            ple_embed_dim=2560,
-            **dtype,
-        )
-        return NS(
-            model_config=NS(hf_text_config=text, dtype=torch.float16),
-            parallel_config=NS(tensor_parallel_size=4),
-            kernel_config=NS(ple_disk_cascade_active=False),
-            quant_config=None,
-        )
-
-    fp8 = full_ple_bytes_per_rank(config(ple_embedding_dtype="float8_e4m3fn"))
+    config = _fp8_ple_config()
+    fp8, upper = ple_host_table_bytes_per_rank(config, None)
     assert fp8 > 0
-    assert full_ple_bytes_per_rank(config()) == 2 * fp8
+    assert upper == 0
+    del config.model_config.hf_text_config.ple_embedding_dtype
+    assert ple_host_table_bytes_per_rank(config, None) == (2 * fp8, 0)

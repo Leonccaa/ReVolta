@@ -103,7 +103,7 @@ def _build_segments(
     tl.store(visible + row, vis, row < num_rows)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["num_columns", "num_pages", "num_requests"])
 def _segment_scores(
     q,
     cache,

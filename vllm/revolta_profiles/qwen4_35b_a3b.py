@@ -119,10 +119,18 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
     # Images default to 1 MP each (see the ProcessingInfo).
     MM_LIMITS = {"image": 16, "video": 1}
 
-    # A TP2 rank carries twice the TP4 width, and so do its decode graphs:
-    # NVFP4 + MTP with the INT8 cache captured 1.34-1.39 GiB per rank on two
-    # V100s, against the 705 MiB TP4 reserve.
-    TP2_MTP_PLANAR_KV_DEFAULTS = {"VLLM_V2_CUDAGRAPH_MEM_MIB": "1500"}
+    # A TP2 rank carries twice the TP4 width, and so do its decode graphs.
+    # Graph reserve (MiB) of NVFP4 + MTP with a planar cache on TP2, by the
+    # largest configured capture size, as (up to this size, reserve); the last
+    # tier takes every larger size and a size not known yet. Measured per
+    # rank on two V100s with the INT8 cache: capture sizes [4, 8, 16] took
+    # 0.22-0.23 GiB at four requests on the GPU cache and 0.29 GiB with Host
+    # KV for four requests of up to 256K, at capture; the default sizes took
+    # 1.34-1.39 GiB.
+    TP2_MTP_PLANAR_KV_GRAPH_TIERS: tuple[tuple[int | None, int], ...] = (
+        (16, 350),
+        (None, 1500),
+    )
 
     @classmethod
     def prefill_lane_defaults(cls, ctx: RevoltaProfileContext) -> dict[str, Any]:
@@ -142,8 +150,10 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
             # main path (capped at max_num_seqs). Four PCIe V100s, FP8 TP4,
             # two 48-64K prefills and four 6-10K decodes: decode TPOT median
             # 137.7 ms with one lane job, 9.2 with four, 6.9 with sixteen;
-            # medium-prompt first token 10.8, 7.0 and 7.6 s.
-            "max_jobs": 16,
+            # medium-prompt first token 10.8, 7.0 and 7.6 s. No limit of the
+            # lane's own (max_jobs): max_num_seqs bounds the jobs.
+            # Images and video take the lane too.
+            "multimodal": True,
             # What the lane allocates once the KV cache exists. Its restricted
             # tiers run and its attention workspaces are created before the
             # KV cache, so only block tables and attention metadata are left:
@@ -156,6 +166,21 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
             # transient copy of its selection table (about 128 MiB at 8192
             # rows): 192 MiB there, from that estimate, not measured.
             "post_kv_reserve_mib": 64 if ctx.tensor_parallel_size == 4 else 192,
+            # The main path's step: one 1072-token state block beside 16
+            # decodes with up to 7 draft tokens (DFlash2; MTP3 takes 64).
+            # The tail a lane job leaves to the main path (one to two state
+            # blocks) then takes at most two steps. The KV cache sets aside
+            # the main path's activations for this step, not for
+            # max_num_batched_tokens.
+            "main_step_tokens": 1072 + 16 * 8,
+            # Prompts the main path reads in two such steps stay on it.
+            "min_prompt_tokens": 2 * 1072,
+            # The hidden-state all-reduce (or sequence-parallel reduce-scatter)
+            # of a whole chunk, 8192 tokens x 2048 x FP16 = 32 MiB, takes one
+            # round. Wider collectives take more: the sequence-parallel
+            # all-gathers of the four HC streams (up to 80 MiB with MTP), the
+            # MTP draft input gather and the DCP attention all-to-all.
+            "peer_copy_staging_mib": 32,
         }
 
     @classmethod
@@ -241,6 +266,7 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
         num_speculative_tokens_per_batch_size: list[tuple[int, int, int]] | None = None,
         num_speculative_tokens: int | None = None,
         mixed_prefill_step_latency_ms: float = 0,
+        max_cudagraph_capture_size: int | None = None,
     ) -> dict[str, str]:
         """Environment defaults of an admitted model, before native imports.
 
@@ -267,7 +293,12 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
                     )
                 )
                 if tensor_parallel_size == 2:
-                    defaults.update(cls.TP2_MTP_PLANAR_KV_DEFAULTS)
+                    defaults["VLLM_V2_CUDAGRAPH_MEM_MIB"] = str(
+                        _graph_reserve_tier(
+                            cls.TP2_MTP_PLANAR_KV_GRAPH_TIERS,
+                            max_cudagraph_capture_size,
+                        )
+                    )
         elif quantization == "fp8" and speculative_method == "dflash":
             # Not measured with FP8 weights: the NVFP4 values, since the
             # graphs follow the speculative method rather than the format.
@@ -381,6 +412,7 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
                 parallel.enable_expert_parallel or parallel.enable_dbo
             ),
             **qwen_qsa.refine_resolved_args(vllm_config),
+            max_cudagraph_capture_size=_explicit_max_capture_size(vllm_config),
         )
 
     @classmethod
@@ -414,3 +446,30 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
     @classmethod
     def mm_limits_default(cls) -> dict[str, int] | None:
         return cls.MM_LIMITS
+
+
+def _explicit_max_capture_size(vllm_config: "VllmConfig") -> int | None:
+    """The largest CUDA graph size the user configured, if any.
+
+    The profile's second pass runs before VllmConfig fills in the default
+    capture sizes, so only configured sizes are known here.
+    """
+    compilation = vllm_config.compilation_config
+    if compilation.max_cudagraph_capture_size is not None:
+        return compilation.max_cudagraph_capture_size
+    sizes = compilation.cudagraph_capture_sizes
+    return max(sizes) if sizes else None
+
+
+def _graph_reserve_tier(
+    tiers: tuple[tuple[int | None, int], ...], max_capture_size: int | None
+) -> int:
+    """The reserve of the first tier that covers the size; else the last."""
+    for bound, reserve in tiers[:-1]:
+        if (
+            max_capture_size is not None
+            and bound is not None
+            and max_capture_size <= bound
+        ):
+            return reserve
+    return tiers[-1][1]

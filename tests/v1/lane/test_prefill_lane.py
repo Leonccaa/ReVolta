@@ -1245,6 +1245,7 @@ def test_main_reserved_sms_default():
     config.resolve({})
     assert config.main_coresident_sms == 0
     assert config.gil_switch_interval_s == 1e-4
+    assert config.peer_copy_staging_mib == 64
     assert config.peer_copy_pairwise_min_kib is None  # decided when the lane starts
     config = PrefillLaneConfig(enabled=True, gil_switch_interval_s=0.005)
     config.resolve({})

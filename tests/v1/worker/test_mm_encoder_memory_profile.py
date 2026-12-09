@@ -207,6 +207,7 @@ def runner_fixture(monkeypatch, cfg, registry, rank=0, **runner_kwargs):
         device=torch.device("cpu"),
         model_state=SimpleNamespace(encoder_runner=encoder),
         max_num_tokens=8192,
+        profile_num_tokens=8192,
         pooling_runner=None,
         _dummy_run=dummy_run,
         _dummy_sampler_run=lambda _: events.append("sampler"),

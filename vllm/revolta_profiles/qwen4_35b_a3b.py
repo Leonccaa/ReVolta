@@ -164,6 +164,12 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
             # transient copy of its selection table (about 128 MiB at 8192
             # rows): 192 MiB there, from that estimate, not measured.
             "post_kv_reserve_mib": 64 if ctx.tensor_parallel_size == 4 else 192,
+            # The hidden-state all-reduce (or sequence-parallel reduce-scatter)
+            # of a whole chunk, 8192 tokens x 2048 x FP16 = 32 MiB, takes one
+            # round. Wider collectives take more: the sequence-parallel
+            # all-gathers of the four HC streams (up to 80 MiB with MTP), the
+            # MTP draft input gather and the DCP attention all-to-all.
+            "peer_copy_staging_mib": 32,
         }
 
     @classmethod

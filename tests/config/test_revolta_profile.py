@@ -3168,6 +3168,8 @@ def test_lane_main_coresident_sms(profile_name, expected, tp, reserve, mode):
         "max_jobs": 16,
         "post_kv_reserve_mib": reserve,
     }
+    if profile_name == "qwen4":
+        lane["peer_copy_staging_mib"] = 32
     assert profile[profile_name].prefill_lane_defaults(ctx) == lane
 
 

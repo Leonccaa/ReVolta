@@ -1200,19 +1200,24 @@ class LongContextAdmissionLedger:
                 return domain
         if self.plan.hot_pool_unused:
             return None
-        need = self.plan.geometry.hot_reserve_groups(self.hot_tokens(request))
-        additional = max(need - self._hot.get(request.request_id, 0), 0)
+        hot_used = self.hot_used_after(request)
         if pool is not None:
             # The floor after this commit must stay DONATED next to the new
             # IDs: U_nonreclaimable + dU + R_gpu + ceil(F / k) <= A.
-            floor = self.plan.hot_floor_groups(self.hot_used + additional)
+            floor = self.plan.hot_floor_groups(hot_used)
             extra = pool.floor_blocks(floor) - pool.floor_blocks()
             if extra > 0 and demand[GPU_HISTORY] + extra > pool.get_num_free_blocks():
                 return HOT
             return None
-        if self.hot_used + additional > self.plan.hot_pool_groups:
+        if hot_used > self.plan.hot_pool_groups:
             return HOT
         return None
+
+    def hot_used_after(self, request: Request) -> int:
+        """``hot_used`` after ``request``'s commit: only what it has not
+        reserved yet is added."""
+        need = self.plan.geometry.hot_reserve_groups(self.hot_tokens(request))
+        return self.hot_used + max(need - self._hot.get(request.request_id, 0), 0)
 
     def admit(
         self,

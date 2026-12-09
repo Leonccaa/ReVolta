@@ -6,8 +6,10 @@ A request the lane takes gets its blocks on the normal allocation path
 (caching delayed) and waits in ``WAITING_FOR_LANE`` outside the main batch.
 The job goes to the workers in ``SchedulerOutput.lane_jobs``. Once every rank
 has reported the job, the request is promoted back to ``WAITING``: its
-blocks up to the job's end are cached and it continues from there on the main
-path, which computes the rest and samples. A job that fails on any rank stops
+blocks up to the job's end are cached and it continues from there: on the
+main path, which computes the rest and samples, or, when the lane ended the
+job at a Mamba state boundary and enough of the prompt is left, in a further
+lane job of the same request (``returned``). A job that fails on any rank stops
 the engine (``PrefillLaneScheduler.update`` raises).
 
 An aborted request keeps its blocks until every rank has reported its job.
@@ -85,7 +87,9 @@ LANE_WAIT = -1
 @dataclass
 class LaneStats:
     # Long prompts (at or above the threshold) that took the main path, by
-    # reason.
+    # reason: once per request, when it takes the main path (after its lane
+    # jobs, if any). ``jobs`` counts every job, several for a request the
+    # lane splits at Mamba state boundaries.
     main_path: dict[str, int] = field(default_factory=dict)
     jobs: int = 0
     finished: int = 0
@@ -190,8 +194,11 @@ class PrefillLaneScheduler:
         self._last_step_at: float | None = None
         # The main path's periodic state checkpoint interval in align mode
         # (prefix_cache_retention_interval; set by the scheduler). The lane
-        # keeps a state only at its end, so it declines a job that spans one.
+        # keeps a state only at its end, so it ends a job at the first one.
         self.retention_interval: int | None = None
+        # Requests back from a prefill job the lane ended at a state boundary
+        # and not yet admitted again: they may take the lane again from there.
+        self.returned: set[str] = set()
         self.multimodal = lane_takes_multimodal(vllm_config)
         assert self.config.multimodal_max_jobs is not None
         self.multimodal_max_jobs = self.config.multimodal_max_jobs
@@ -223,7 +230,8 @@ class PrefillLaneScheduler:
         return end
 
     def admit(self, request: Request, num_computed_tokens: int) -> int | None:
-        """The lane's end for a plain WAITING request; LANE_WAIT to keep it
+        """The lane's end for a plain WAITING request, or one back from a
+        lane job (``returned``: from its end on); LANE_WAIT to keep it
         waiting for the lane (its place in the queue kept); None to keep it
         on the normal path, a long prompt counted by reason. With the
         multimodal lane, a request with images or video left to encode takes
@@ -253,15 +261,25 @@ class PrefillLaneScheduler:
         if request.sampling_params.prompt_logprobs is not None:
             return self._main_path(request, "prompt logprobs")
         if self.mamba_align:
-            # The normal path checkpoints the state at the shared prefix; the
-            # lane only leaves the state at its end.
+            # The normal path checkpoints the state at the shared prefix and
+            # at each retention interval; the lane only leaves the state at its
+            # end. The job ends at the first such boundary (not a block before
+            # it with a drafter: that is only for the prompt's end); the rest
+            # takes the lane again (returned).
             block_size = self.mamba_state_block_size
+            stops = []
             junction = request.shared_prefix_boundary // block_size * block_size
             if num_computed_tokens < junction < end:
-                return self._main_path(request, "shared prefix boundary")
+                stops.append((junction, "shared prefix boundary"))
             interval = self.retention_interval
-            if interval and (num_computed_tokens // interval + 1) * interval < end:
-                return self._main_path(request, "retention interval")
+            if interval:
+                checkpoint = (num_computed_tokens // interval + 1) * interval
+                if checkpoint < end:
+                    stops.append((checkpoint, "retention interval"))
+            if stops:
+                end, reason = min(stops)
+                if not encodes and end - num_computed_tokens < self.min_prompt_tokens:
+                    return self._main_path(request, reason)
         state_block_size = self.mamba_state_block_size if self.mamba_align else None
         if (
             plan_chunks(
@@ -300,6 +318,7 @@ class PrefillLaneScheduler:
     def scheduled_on_main_path(self, request: Request) -> None:
         """The scheduler admitted ``request`` to the main path: count the
         reason the lane gave for it, if it was a long prompt."""
+        self.returned.discard(request.request_id)
         noted = self._main_path_reason
         self._main_path_reason = None
         if noted is not None and noted[0] == request.request_id:
@@ -455,6 +474,7 @@ class PrefillLaneScheduler:
             handover=self._handover(request, end),
         )
         self._hold_cached(request, end)
+        self.returned.discard(request.request_id)
         self._hot_ids = []
         self._next_job_id += 1
         self.jobs[job.job_id] = _LaneJobState(
@@ -557,6 +577,14 @@ class PrefillLaneScheduler:
         if state.resume is None:
             kv_cache_manager.cache_blocks(request, state.job.end)
             request.num_computed_tokens = state.job.end
+            if state.job.end < self.lane_end(request):
+                self.returned.add(request.request_id)
+            if self.host_pool is not None:
+                # Every rank wrote the job's pages: other requests hit them
+                # locally now; the main path seals them when it runs this one.
+                pending = self.host_pool.pending_seals.get(request.request_id, {})
+                for hid, _, _ in pending:
+                    self.host_pool.tail_ready(hid)
         self._hand_over(state)
         return state.resume or RequestStatus.WAITING
 

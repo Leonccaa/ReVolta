@@ -102,7 +102,7 @@ def test_restricted_numa_node_caps_preflight(numa_paths):
 
 @pytest.mark.parametrize("limit", [None, "max", str(320 * GIB)])
 def test_restricted_numa_uses_lxcfs_bounds(monkeypatch, numa_paths, limit):
-    # CT252: LXCFS shows 224 GiB; sysinfo() still reports the host's memory.
+    # An LXC container: LXCFS shows 224 GiB; sysinfo() still reports the host's memory.
     monkeypatch.setattr(ple, "physical_host_bytes", lambda: 528144624 * 1024)
     memory_max = numa_paths["root"] / "memory.max"
     if limit is not None:

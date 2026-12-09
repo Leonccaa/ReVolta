@@ -49,7 +49,7 @@ from vllm.v1.core.kv_cache_hit_contract import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
-from vllm.v1.core.sched.lane import PrefillLaneScheduler, lane_block_ids
+from vllm.v1.core.sched.lane import LANE_WAIT, PrefillLaneScheduler, lane_block_ids
 from vllm.v1.core.sched.mixed_prefill import MixedPrefillBudget
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -328,9 +328,8 @@ class Scheduler(SchedulerInterface):
             else EncoderCacheManager(cache_size=encoder_cache_size)
         )
         if self.ec_connector is not None and not self.is_encoder_decoder:
-            self.ec_connector.bind_encoder_cache_query(
-                self.encoder_cache_manager.get_cached_num_encoder_embeds
-            )
+            self.ec_connector.bind_encoder_cache_query(self._main_encoder_hit)
+        self._lane_reads: tuple[int, int] | None = None
 
         self.use_eagle = False
         self.num_spec_tokens = vllm_config.num_speculative_tokens
@@ -1493,6 +1492,7 @@ class Scheduler(SchedulerInterface):
                 new_encoder_compute_budget = encoder_compute_budget
 
                 lane_end = None
+                lane_checked = False
                 if (
                     self.lane is not None
                     and request.status == RequestStatus.WAITING
@@ -1505,6 +1505,12 @@ class Scheduler(SchedulerInterface):
                     not in self.kv_cache_manager.coordinator.exact_end.hits
                 ):
                     lane_end = self.lane.admit(request, num_computed_tokens)
+                    lane_checked = True
+                    if lane_end == LANE_WAIT:
+                        # The lane cannot take it yet (host KV hot region): it
+                        # waits for the lane at the head of the queue, and no
+                        # later request is admitted before it.
+                        break
                     if self.lane.deferred:
                         # Images or video to encode wait for a lane slot.
                         request_queue.pop_request()
@@ -1528,13 +1534,21 @@ class Scheduler(SchedulerInterface):
                 # Use the KV frontier for both new and resumed requests. After
                 # the lane's decision: a request waiting for the lane does not
                 # fetch its encoder outputs before it can use them.
-                if (
-                    self.ec_connector is not None
-                    and request.mm_features
-                    and not self.ec_connector.ensure_cache_available(
+                if lane_end is not None:
+                    assert self.lane is not None
+                    self._lane_reads = (
+                        num_computed_tokens,
+                        lane_end if self.lane.reads_end_input else lane_end - 1,
+                    )
+                available = (
+                    self.ec_connector is None
+                    or not request.mm_features
+                    or self.ec_connector.ensure_cache_available(
                         request, num_computed_tokens
                     )
-                ):
+                )
+                self._lane_reads = None
+                if not available:
                     if lane_end is not None:
                         assert self.lane is not None
                         self.lane.withdraw()
@@ -1828,6 +1842,8 @@ class Scheduler(SchedulerInterface):
                     self._inflight_prefills.add(request)
                     continue
 
+                if self.lane is not None and lane_checked:
+                    self.lane.scheduled_on_main_path(request)
                 self.running.append(request)
                 if self.log_stats:
                     request.record_event(
@@ -2663,6 +2679,21 @@ class Scheduler(SchedulerInterface):
         )
         self.missing_encoder_input_reqs.add(request.request_id)
         return True
+
+    def _main_encoder_hit(self, request: Request, input_id: int) -> int | None:
+        """The EC connector's view of the main encoder cache: a hit there
+        spares fetching the input, but only for the main path. An input in
+        the tokens a lane job is being admitted for reads (``_lane_reads``,
+        the last included) is read with the lane's own encoder cache, so it
+        counts as a miss."""
+        if self._lane_reads is not None:
+            start, end = self._lane_reads
+            pos = request.mm_features[input_id].mm_position
+            if pos.offset <= end and pos.offset + pos.length > start:
+                return None
+        return self.encoder_cache_manager.get_cached_num_encoder_embeds(
+            request, input_id
+        )
 
     def _try_schedule_encoder_inputs(
         self,

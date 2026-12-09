@@ -356,8 +356,10 @@ def warmup_kernels(
     # unpadded batch still goes through the regular runner admission check.
     hc_sp_profile_idx = -1
     hc_sp_min_tokens = getattr(model_runner, "hc_sp_min_tokens", None)
+    # The main path's largest step (smaller with the prefill lane on).
+    step_tokens = model_runner.profile_num_tokens
     if hc_sp_min_tokens is not None:
-        max_tokens = model_runner.scheduler_config.max_num_batched_tokens
+        max_tokens = step_tokens
         prompt_len = min(max_tokens, model_runner.max_model_len - 1 - num_spec_steps)
         if prompt_len > 0:
             profile_reqs = min(
@@ -455,8 +457,7 @@ def warmup_kernels(
                 space_blocks_per_req[space] += count - skipped
             num_reqs = min(
                 model_runner.scheduler_config.max_num_seqs,
-                model_runner.scheduler_config.max_num_batched_tokens
-                // max(prompt_len, 1 + num_spec_steps),
+                step_tokens // max(prompt_len, 1 + num_spec_steps),
                 # Reserve block 0 (null block) and ensure enough blocks.
                 *(
                     max(1, (blocks - 1) // per_req)

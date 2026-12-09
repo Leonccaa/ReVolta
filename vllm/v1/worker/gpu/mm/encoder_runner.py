@@ -180,13 +180,10 @@ class EncoderRunner:
         only when it evicts them, also while idle. With less, a request at
         the limit would never be admitted.
 
-        A request holds up to the per-prompt limit of items of each modality,
-        and no more rows than its context. An item has at most the rows the
-        front end accepts (the encoder budget), or the model's own maximum
-        when it gives one; not the dummy size of the startup profile, which
-        the operator can set smaller. A consumer that takes embedding inputs
-        of a modality without a limit loads up to its context of them. Each
-        output takes whole blocks.
+        Every encoder output row fills a prompt position, so a request has
+        no more rows than its context, whatever the processor and the
+        request do to the item sizes; it has up to the per-prompt limits of
+        items. Each output takes whole blocks.
         """
         ec_config = vllm_config.ec_transfer_config
         assert ec_config is not None
@@ -195,29 +192,12 @@ class EncoderRunner:
         block_bytes = (
             vllm_config.model_config.get_inputs_embeds_size() * self.dtype.itemsize
         )
-        max_model_len = budget.max_model_len
-        item_rows = budget.get_encoder_budget()
-        limits = {m: n for m, n in budget.mm_limits.items() if n > 0}
-        model_rows = budget.processor.info.get_mm_max_tokens_per_item(
-            seq_len=max_model_len, mm_counts=dict.fromkeys(limits, 1)
-        )
-        request_rows = sum(
-            n * min(item_rows, (model_rows or {}).get(m, item_rows))
-            for m, n in limits.items()
-        )
-        num_items = sum(limits.values())
-        mm_config = vllm_config.model_config.get_multimodal_config()
-        if (
-            mm_config is not None
-            and mm_config.enable_mm_embeds
-            and len(limits) < len(budget.mm_limits)
-            and ec_config.is_ec_consumer
-            and not ec_config.local_cache_default
-        ):
-            request_rows = num_items = max_model_len
-        request_rows = min(request_rows, max_model_len)
+        request_rows = budget.max_model_len
         request_blocks = _whole_blocks(
-            request_rows, min(num_items, request_rows), row_bytes, block_bytes
+            request_rows,
+            min(sum(budget.mm_limits.values()), request_rows),
+            row_bytes,
+            block_bytes,
         )
         resident_rows = budget.encoder_cache_size
         resident_blocks = _whole_blocks(
@@ -231,10 +211,11 @@ class EncoderRunner:
                 f"{format_gib(needed_bytes)} GiB, {resident_blocks} blocks for "
                 f"the {resident_rows} encoder cache tokens it keeps pinned "
                 f"(--encoder-cache-size) plus {request_blocks} blocks for the "
-                f"encoder outputs of one request ({request_rows} rows, up to "
-                f"--limit-mm-per-prompt and --max-model-len {max_model_len}). "
+                f"encoder outputs of one request ({request_rows} rows, "
+                f"--max-model-len). "
                 f"Set ec_cpu_bytes in --ec-transfer-config to at least "
-                f"{needed_bytes}."
+                f"{needed_bytes}, or lower --max-model-len or "
+                f"--encoder-cache-size."
             )
 
     def _profile_data_parallel_encoder(

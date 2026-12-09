@@ -3380,17 +3380,19 @@ class Scheduler(SchedulerInterface):
 
     def _select_waiting_queue_for_scheduling(self) -> RequestQueue | None:
         if self.policy == SchedulingPolicy.FCFS:
-            if self.ec_connector is not None and self.waiting and self.skipped_waiting:
-                # The EC connector admits multimodal requests in arrival
-                # order (can_admit): one preempted back to the waiting queue
-                # goes before later ones that were skipped.
+            if (
+                self.ec_connector is not None
+                and type(self.ec_connector).can_admit is not ECConnectorBase.can_admit
+                and self.waiting
+                and self.skipped_waiting
+            ):
+                # The EC connector admits requests to its host blocks in
+                # arrival order (can_admit): one preempted back to the waiting
+                # queue, or behind a text request there, goes before later
+                # ones that were skipped.
                 waiting_req = self.waiting.peek_request()
                 skipped_req = self.skipped_waiting.peek_request()
-                if (
-                    waiting_req.mm_features
-                    and skipped_req.mm_features
-                    and waiting_req.arrival_time < skipped_req.arrival_time
-                ):
+                if waiting_req.arrival_time < skipped_req.arrival_time:
                     return self.waiting
             return self.skipped_waiting or self.waiting or None
 

@@ -5539,15 +5539,19 @@ def _ec_fill_runner_cache(scheduler, rows):
     return holder
 
 
-@pytest.mark.parametrize("cpu_blocks, admitted", [(6, False), (12, True)])
-def test_ec_region_at_the_floor_admits_the_next_image(
+@pytest.mark.parametrize("cpu_blocks, admitted", [(7, False), (4 + 16, True)])
+def test_ec_region_at_the_floor_admits_two_new_videos(
     make_ec_cpu_scheduler, cpu_blocks, admitted
 ):
-    # Image limit 2, an image of 4 rows (the profile's dummy took 1), and a
-    # 4-row encoder cache. The old floor was 4 + 2 x 1 = 6 blocks; the
-    # startup check now asks for 4 + 2 x 4 = 12. The hot image X, loaded and
-    # done with, stays pinned until the encoder cache evicts it.
-    scheduler, delegate = make_ec_cpu_scheduler("ec_both", cpu_blocks, runner_slots=4)
+    # Image limit 1, video limit 2 and a 4-row encoder cache; the profile
+    # took 1 row per item, but a video that is not resized has 4. A floor
+    # from the profile, 4 + 1 + 2 x 1 = 7 blocks, leaves a request of two
+    # different videos waiting for ever once the hot item X, loaded and done
+    # with, stays pinned until the encoder cache evicts it. The startup
+    # check asks for the cache plus the context, 4 + 16.
+    scheduler, delegate = make_ec_cpu_scheduler(
+        "ec_both", cpu_blocks, runner_slots=4, max_model_len=16
+    )
     assert delegate._cache.alloc("X", 4, (4, 768)) is not None
     delegate._cache.mark_ready("X")
     hot = _ec_image_request("hot", "X", 4)
@@ -5634,6 +5638,39 @@ def test_ec_preempted_request_keeps_its_place_for_host_blocks(
     output = scheduler.schedule()
     assert output.num_scheduled_tokens == {"A": 20}
     assert output.scheduled_encoder_inputs == {"A": [0]}
+    assert output.ec_connector_metadata.saves.keys() == {"image-a"}
+
+
+def test_ec_text_head_does_not_let_a_later_request_take_host_blocks(
+    make_ec_cpu_scheduler,
+):
+    # 36 blocks, 24 of them being written. Text T and image request A arrive
+    # first; A computes only its text before the image, and B, later, waits
+    # beside the queue. A reset puts T and A back in the waiting queue: T
+    # goes first, then A takes the 12 free blocks, not B.
+    scheduler, delegate = make_ec_cpu_scheduler(
+        "ec_both", 36, runner_slots=12, max_num_seqs=3
+    )
+    assert delegate._cache.alloc("writing", 24, (24, 768)) is not None
+    holder = _ec_fill_runner_cache(scheduler, 12)
+    (text,) = create_requests(num_requests=1, req_ids=["T"], num_tokens=8)
+    first = _ec_image_request("A", "image-a", 12, text_before=4)
+    later = _ec_image_request("B", "image-b", 8)
+    text.arrival_time, first.arrival_time, later.arrival_time = 1.0, 2.0, 3.0
+    for request in (text, first, later):
+        scheduler.add_request(request)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"T": 8, "A": 4}
+    assert scheduler.skipped_waiting.peek_request() is later
+    _ec_update(scheduler, output)
+
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+    assert scheduler.waiting.peek_request() is text
+    scheduler.encoder_cache_manager.free(holder)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"T": 8, "A": 20}
     assert output.ec_connector_metadata.saves.keys() == {"image-a"}
 
 

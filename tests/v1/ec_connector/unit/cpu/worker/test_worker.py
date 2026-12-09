@@ -384,16 +384,19 @@ def test_save_batch_leaves_the_step_batch_open(make_worker, monkeypatch):
     monkeypatch.setattr(
         worker,
         "save_caches",
-        lambda cache, h, meta: seen.append((h, worker._save_bufs, worker._save_count)),
+        lambda cache, h, meta, record: seen.append(
+            (h, record, worker._save_bufs, worker._save_count)
+        ),
     )
     monkeypatch.setattr(
         worker, "flush_saves", lambda: seen.append(("flush", worker._save_mm_hashes))
     )
 
-    end = worker.save_batch({}, ["a", "b"], _meta(saves={"a": [0], "b": [1]}))
+    meta = _meta(saves={"a": [0], "b": [1]})
+    end = worker.save_batch({}, ["a", "b"], meta, record_stream=False)
 
     assert end is None  # Nothing to copy.
-    assert seen == [("a", None, 0), ("b", None, 0), ("flush", [])]
+    assert seen == [("a", False, None, 0), ("b", False, None, 0), ("flush", [])]
     assert (
         worker._save_bufs,
         worker._save_stream,

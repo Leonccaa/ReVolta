@@ -205,6 +205,7 @@ class ECCPUWorker:
         encoder_cache: dict[str, torch.Tensor],
         mm_hash: str,
         connector_metadata: ECCPUConnectorMetadata,
+        record_stream: bool = True,
     ) -> None:
         """Fill descriptor buffers directly for batched flush.
 
@@ -212,7 +213,8 @@ class ECCPUWorker:
         on, so the caching allocator will not hand that memory to another
         allocation before the copy has read it. The descriptor buffers hold raw
         addresses, and the caller is free to evict the entry as soon as this
-        step's saves are dispatched.
+        step's saves are dispatched. Without ``record_stream`` the caller
+        keeps the entry until the copy has ended (save_batch's event).
         """
         if not self._is_save_rank:
             return
@@ -241,7 +243,8 @@ class ECCPUWorker:
 
         bufs = self._save_bufs
         assert self._save_stream is not None
-        src.record_stream(self._save_stream)
+        if record_stream:
+            src.record_stream(self._save_stream)
         # Device addresses are unsigned and can have the high bit set (XPU USM),
         # so they are added up in uint64; signed arithmetic rejects them.
         src_base = np.uint64(src.view(-1).view(torch.uint8).data_ptr())
@@ -269,13 +272,16 @@ class ECCPUWorker:
         encoder_cache: dict[str, torch.Tensor],
         mm_hashes: list[str],
         connector_metadata: ECCPUConnectorMetadata,
+        record_stream: bool = True,
     ) -> torch.Event | None:
         """Save and flush ``mm_hashes`` in a batch of their own (the prefill
         lane's, from its thread), leaving the batch a step may have open as
         it is: that one is sized for the step's saves and flushed behind its
         compute stream. The completions reach the scheduler with the main
         runner's next worker metadata. Returns the event the batch's copy
-        ends with, None when this rank copies nothing."""
+        ends with, None when this rank copies nothing; without
+        ``record_stream`` (save_caches) the caller keeps the sources until
+        it has fired."""
         step_batch = (
             self._save_bufs,
             self._save_stream,
@@ -287,7 +293,7 @@ class ECCPUWorker:
         self._save_count = self._save_bytes = 0
         self._save_mm_hashes = []
         for mm_hash in mm_hashes:
-            self.save_caches(encoder_cache, mm_hash, connector_metadata)
+            self.save_caches(encoder_cache, mm_hash, connector_metadata, record_stream)
         copies = self._save_count
         self.flush_saves()
         end_event = self._inflight_saves[-1].end_event if copies else None

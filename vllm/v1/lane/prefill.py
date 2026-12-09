@@ -403,16 +403,13 @@ class PrefillLaneRunner(GPUModelRunner):
         super().__init__(main.vllm_config, main.device)
         set_offloader(offloader)
         self.load_model()
-        # The main scheduler's per-step encoder budget (raised to fit one
-        # input), by which the lane encodes before the forward.
         budget = (
             MultiModalBudget(main.vllm_config, MULTIMODAL_REGISTRY)
             if lane_takes_multimodal(main.vllm_config) and main.supports_mm_inputs
             else None
         )
-        self.encoder_budget = budget.encoder_compute_budget if budget else 0
-        # The batch the encoder profile runs (the per-step budget, within the
-        # encoder cache), by which a job that only encodes encodes.
+        # The batch the encoder profile runs (the main scheduler's per-step
+        # budget, within the encoder cache), by which the lane encodes.
         self.profiled_encoder_budget = budget.get_encoder_budget() if budget else 0
         # Encoder output rows of every input one prompt may have; and of two
         # of its largest inputs and the inputs it may repeat (every place
@@ -445,16 +442,16 @@ class PrefillLaneRunner(GPUModelRunner):
         more, a job also keeps what another encoded for the places it has yet
         to reach, so each may hold a prompt's. A job that only encodes
         (lane_encodes_for_main, hand_over_encoder_outputs) holds the batch
-        it encodes and the one before it, whose save may still be copying it
-        to the host region (record_stream keeps the source): two of the main
-        path's profiled encoder batches, at most a prompt's outputs."""
+        it encodes until its save has copied it to the host region: one of
+        the main path's profiled encoder batches, at most a prompt's
+        outputs."""
         if jobs > 1:
             return jobs * self.prompt_encoder_rows
         reach = chunk_tokens + self._mm_lookahead() + self.held_extra_rows
         held = min(self.prompt_encoder_rows, reach)
         if self.encodes_for_main:
             held = max(
-                held, min(self.prompt_encoder_rows, 2 * self.profiled_encoder_budget)
+                held, min(self.prompt_encoder_rows, self.profiled_encoder_budget)
             )
         return held
 
@@ -781,14 +778,14 @@ class PrefillLaneRunner(GPUModelRunner):
         """The encoder inputs of chunk [lo, hi) that are not cached yet, by
         the main scheduler's rule: those whose tokens the chunk reaches, the
         drafter's one-token lookahead included. Batches of the main path's
-        per-step encoder budget are encoded here; the last one is returned
+        profiled encoder batch are encoded here; the last one is returned
         for the forward to encode."""
         req_id = new_req.req_id
         lookahead = self._mm_lookahead()
         encoder_cache = self.encoder_cache
         assert encoder_cache is not None
         cached = encoder_cache.encoder_outputs
-        budget = self.encoder_budget
+        budget = self.profiled_encoder_budget
         batches: list[list[int]] = [[]]
         seen: set[str] = set()
         used = 0
@@ -933,14 +930,15 @@ class PrefillLaneRunner(GPUModelRunner):
 
     def hand_over_encoder_outputs(self, job: LaneJob) -> None:
         """Encode the inputs a job that only encodes is for (those the lane's
-        cache lacks), a profiled encoder batch at a time, saving each batch
-        to the EC connector's host region and letting go of it: the lane
-        holds at most two batches of them, the one it encodes and the one
-        whose save may still be copying it (its memory comes back once the
-        copy is done), which its memory profile counts (held_encoder_rows).
-        The main path loads them from the host region once the saves have
-        landed. Runs on the job's last
-        stream, before the job lets go of its outputs."""
+        cache lacks), a profiled encoder batch at a time: each batch is
+        saved to the EC connector's host region, waited for, and let go of
+        before the next is encoded, so the lane holds one batch of them
+        (held_encoder_rows) and leaves no save in flight when the job ends.
+        The batch's sources are kept until their copy has ended rather than
+        handed to the save stream (record_stream), whose release would
+        follow whatever that stream runs next. The main path loads them
+        from the host region once the saves have landed. Runs on the job's
+        last stream, before the job lets go of its outputs."""
         if not job.handover:
             return
         new_req = job.new_req
@@ -962,29 +960,25 @@ class PrefillLaneRunner(GPUModelRunner):
                 used = 0
             batches[-1].append(i)
             used += num_embeds
-        # The end events of the last two batches' saves.
-        saved: list[Any] = [None, None]
         for batch in batches:
-            # The batch before the last must have been copied out before this
-            # one is encoded.
-            if saved[0] is not None:
-                saved[0].synchronize()
             if batch:
                 self.model_state.execute_mm_encoder({req_id: batch})
-            saved = [saved[1], self.save_encoder_outputs(job.job_id)]
-            # The save's copy keeps its source alive (record_stream). Those
-            # another job holds stay for it.
+            end = self.save_encoder_outputs(job.job_id, record_stream=False)
+            if end is not None:
+                end.synchronize()
+            # Copied out; those another job holds stay for it.
             for i in batch:
                 mm_hash = features[i].identifier
                 if not any(mm_hash in e for e in self._job_encoder_ends.values()):
                     encoder_cache.free_encoder_cache(mm_hash)
 
-    def save_encoder_outputs(self, job_id: int) -> Any:
+    def save_encoder_outputs(self, job_id: int, record_stream: bool = True) -> Any:
         """Save, through the EC connector, the job's outputs to save
         (build_lane_meta) that the lane's cache now has, each once: on a
         producer, what the lane encodes is published as the main path's
         encoder outputs are. Runs before the job lets go of them. Returns
-        the event the save's copy ends with, if it copies."""
+        the event the save's copy ends with, if it copies; without
+        ``record_stream`` the caller keeps the outputs until it has fired."""
         saves = self._job_ec_saves.get(job_id)
         if saves is None:
             return None
@@ -995,7 +989,7 @@ class PrefillLaneRunner(GPUModelRunner):
         if not ready:
             return None
         pending.difference_update(ready)
-        return self._ec_save(ready, meta)
+        return self._ec_save(ready, meta, record_stream)
 
     def _ec(self) -> Any:
         from vllm.distributed.ec_transfer import get_ec_transfer
@@ -1017,12 +1011,12 @@ class PrefillLaneRunner(GPUModelRunner):
         assert self.encoder_cache is not None
         self._ec().load_for_lane(self.encoder_cache.encoder_outputs, meta)
 
-    def _ec_save(self, mm_hashes: list[str], meta: Any) -> Any:
+    def _ec_save(self, mm_hashes: list[str], meta: Any, record_stream: bool) -> Any:
         """Run the EC connector's save for the lane's outputs (_ec_load's
         counterpart); returns the event its copy ends with, if any."""
         assert self.encoder_cache is not None
         return self._ec().save_for_lane(
-            self.encoder_cache.encoder_outputs, mm_hashes, meta
+            self.encoder_cache.encoder_outputs, mm_hashes, meta, record_stream
         )
 
     def encoder_peak(self) -> tuple[int, int]:

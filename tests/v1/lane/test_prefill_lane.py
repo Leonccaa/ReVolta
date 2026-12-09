@@ -2321,7 +2321,6 @@ def _mm_runner(encoded, budget=1000, mtp=False):
     runner = SimpleNamespace(
         speculator=SimpleNamespace(supports_mm_inputs=True) if mtp else None,
         encoder_cache=EncoderCache(),
-        encoder_budget=budget,
         profiled_encoder_budget=budget,
         model_state=SimpleNamespace(execute_mm_encoder=execute_mm_encoder),
         _job_encoder_ends={},
@@ -2344,7 +2343,9 @@ def _mm_runner(encoded, budget=1000, mtp=False):
         setattr(runner, name, getattr(PrefillLaneRunner, name).__get__(runner))
     runner._ec_load = runner.ec_steps.append
     runner.ec_saves = []
-    runner._ec_save = lambda mm_hashes, meta: runner.ec_saves.append(mm_hashes)
+    runner._ec_save = lambda mm_hashes, meta, record_stream: runner.ec_saves.append(
+        mm_hashes
+    )
     return runner
 
 
@@ -2387,6 +2388,31 @@ def test_lane_encodes_in_batches_of_the_main_step_budget():
     assert runner._encoder_inputs(req, 0, 400) == {"L": [2, 3]}
     assert encoded == [[0, 1]]
     assert set(runner.encoder_cache.encoder_outputs) == {"a", "b"}
+
+
+def test_lane_chunk_encodes_in_batches_of_the_profiled_encoder_batch():
+    """An encoder cache set to one image's rows, below the per-step compute
+    budget: the encoder profile runs one image, so two of them in one chunk
+    are encoded one at a time, not in one tower forward."""
+    from vllm.config.scheduler import SchedulerConfig
+    from vllm.multimodal.encoder_budget import MultiModalBudget
+    from vllm.v1.core.encoder_cache_manager import compute_mm_encoder_budget
+
+    config = SchedulerConfig(
+        max_model_len=16384,
+        is_encoder_decoder=False,
+        max_num_batched_tokens=16384,
+        encoder_cache_size=2048,
+    )
+    compute, cache = compute_mm_encoder_budget(config, {"image": 2048})
+    assert compute > cache == 2048
+    budget = SimpleNamespace(encoder_compute_budget=compute, encoder_cache_size=cache)
+    encoded: list[list[int]] = []
+    runner = _mm_runner(encoded, budget=MultiModalBudget.get_encoder_budget(budget))
+    req = _mm_req([("a", 0, 2048), ("b", 2048, 2048)])
+
+    assert runner._encoder_inputs(req, 0, 4096) == {"L": [1]}
+    assert encoded == [[0]]
 
 
 def test_lane_encodes_a_repeated_item_once():
@@ -2520,67 +2546,68 @@ def test_lane_jobs_at_once_hold_what_another_encoded_ahead_of_them():
     assert peak <= runner.held_encoder_rows(10, 2)
 
 
-def test_job_that_only_encodes_holds_two_profiled_batches():
+def test_job_that_only_encodes_holds_one_profiled_batch():
     """The lane as the instance's encoder, its full-tier chunks smaller than
     the main path's per-step encoder budget, and an encoder cache of a third
     of it: a job that only encodes encodes the batch the encoder profile runs
-    (the cache's), and holds a batch and the one before it, whose save may
-    still be copying it. The rows held count both, beyond what a chunk
-    reaches, within a prompt's."""
+    (the cache's) and holds only it until its save has copied it out. The
+    rows held count it, beyond what a chunk reaches, within a prompt's."""
     batches: list[list[int]] = []
-    runner = _mm_runner(batches, budget=3 * 1200)
-    runner.profiled_encoder_budget = 1200
+    runner = _mm_runner(batches, budget=1200)
     runner.prompt_encoder_rows = 36 * 100
-    runner.held_extra_rows = 2 * 100 + 18 * 100
+    runner.held_extra_rows = 2 * 100 + 6 * 100
     reach = runner.held_encoder_rows(300, 1)
     runner.encodes_for_main = True
     held = runner.held_encoder_rows(300, 1)
-    assert reach < 2 * 1200 == held < runner.prompt_encoder_rows
+    assert reach < 1200 == held < runner.prompt_encoder_rows
 
     req = _mm_req([(f"i{k}", 100 * k, 100) for k in range(36)])
     job = _mm_job(0, req, 0, handover=tuple(range(36)))
     runner.hand_over_encoder_outputs(job)
-    rows = [100 * len(batch) for batch in batches]
-    assert rows == [1200, 1200, 1200]
-    assert max(a + b for a, b in zip(rows, rows[1:])) <= held
+    assert [100 * len(batch) for batch in batches] == [1200, 1200, 1200]
 
     runner.prompt_encoder_rows = 1000
     assert runner.held_encoder_rows(300, 1) == 1000
 
 
-def test_job_that_only_encodes_waits_for_the_save_before_last():
-    """Saves still copying: a batch is encoded only once the save of the
-    batch before the last has ended, so at most two batches are held."""
+def test_job_that_only_encodes_saves_each_batch_before_the_next():
+    """Each batch's save is waited for before the next batch is encoded, and
+    the last one before the job returns; the batch's sources stay in the
+    lane's cache, not handed to the save stream, until their copy ended."""
     log: list[Any] = []
     runner = _mm_runner(log, budget=100)
+    cache = runner.encoder_cache.encoder_outputs
 
     class End:
-        def __init__(self, n):
-            self.n = n
+        def __init__(self, mm_hashes):
+            self.mm_hashes = mm_hashes
 
         def synchronize(self):
-            log.append(("wait", self.n))
+            # The sources are still held while their copy runs.
+            assert all(h in cache for h in self.mm_hashes)
+            log.append(("wait", self.mm_hashes))
 
-    def ec_save(mm_hashes, meta):
+    def ec_save(mm_hashes, meta, record_stream):
+        assert not record_stream
         log.append(("save", mm_hashes))
-        return End(len([e for e in log if e[0] == "save"]) - 1)
+        return End(mm_hashes)
 
     runner._ec_save = ec_save
-    req = _mm_req([(f"i{k}", 100 * k, 100) for k in range(4)])
-    runner._job_ec_saves[0] = (None, {f"i{k}" for k in range(4)})
-    runner.hand_over_encoder_outputs(_mm_job(0, req, 0, handover=(0, 1, 2, 3)))
+    req = _mm_req([(f"i{k}", 100 * k, 100) for k in range(3)])
+    runner._job_ec_saves[0] = (None, {f"i{k}" for k in range(3)})
+    runner.hand_over_encoder_outputs(_mm_job(0, req, 0, handover=(0, 1, 2)))
     assert log == [
         [0],
         ("save", ["i0"]),
+        ("wait", ["i0"]),
         [1],
         ("save", ["i1"]),
-        ("wait", 0),
+        ("wait", ["i1"]),
         [2],
         ("save", ["i2"]),
-        ("wait", 1),
-        [3],
-        ("save", ["i3"]),
+        ("wait", ["i2"]),
     ]
+    assert not cache  # Freed once copied; nothing left in flight.
 
 
 def test_lane_frees_an_output_jobs_share_once_every_job_passed_it():

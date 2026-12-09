@@ -141,10 +141,12 @@ class ECExampleConnector(ECConnectorBase):
         encoder_cache: dict[str, "torch.Tensor"],
         mm_hashes: list[str],
         metadata: ECExampleConnectorMetadata,
+        record_stream: bool = True,
     ) -> None:
         """Save the prefill lane's outputs (build_lane_meta's saves), from
         its own thread and its own encoder cache, as save_caches does the
-        main runner's."""
+        main runner's. The save is done when this returns, so
+        ``record_stream`` has nothing to do here."""
         for mm_hash in mm_hashes:
             self.save_caches(encoder_cache, mm_hash)
 

@@ -770,6 +770,52 @@ def test_aborted_request_frees_what_its_job_encoded(report_first):
     assert "L-image" in manager.freeable
 
 
+def test_recurring_image_keeps_its_handover_until_its_last_place():
+    """The main path cannot encode an image the lane handed over: when the
+    image recurs, the request keeps it past its first place, across a main
+    path chunk, so another handover cannot evict it."""
+    from vllm.multimodal.inputs import PlaceholderRange
+
+    scheduler = _scheduler(
+        lane_kwargs={"multimodal": True}, long_prefill_token_threshold=500
+    )
+    manager = scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=20)
+    scheduler.lane.encoder_cache_manager = manager
+    scheduler.max_num_encoder_input_tokens = 64
+    # Another request, so the threshold splits the prompt.
+    _decoding(scheduler)
+    (request,) = create_requests(
+        1,
+        num_tokens=LONG,
+        max_tokens=100,
+        prompt_logprobs=1,
+        req_ids=["twice"],
+        mm_hashes_list=[["same", "same"]],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=100, length=20),
+                PlaceholderRange(offset=900, length=20),
+            ]
+        ],
+    )
+    scheduler.add_request(request)
+    (job,) = _step(scheduler).lane_jobs
+    assert job.handover == (0,)
+    _step(scheduler, LaneReport(finished={job.job_id}))
+
+    out = _step(scheduler)
+    assert out.num_scheduled_tokens["twice"] == 500
+    assert manager.cached["same"] == {"twice"}
+    other = _image("other", num_tokens=200)
+    manager.take_handover(other, 0)
+    assert "same" in manager.cached and "same" not in manager.freed
+
+    out = _step(scheduler)
+    assert out.num_scheduled_tokens["twice"] == 500
+    assert "twice" not in out.scheduled_encoder_inputs
+    assert manager.cached["same"] == set()
+
+
 def test_image_takes_the_main_path_once_the_lane_is_off():
     """A lane that turned itself off (or never started) leaves no prompt
     waiting for it."""

@@ -3401,18 +3401,31 @@ class Scheduler(SchedulerInterface):
         num_confirmed_tokens = (
             request.num_computed_tokens - request.num_in_flight_tokens
         )
+        # When the lane encodes for the main path, the main path cannot encode
+        # an input again: a recurring input keeps its reference until its last
+        # place is confirmed.
+        lane_encodes = (
+            self.lane is not None and self.lane.encoder_cache_manager is not None
+        )
         # Here, we use list(set) to avoid modifying the set while iterating
         # over it.
         for input_id in list(cached_encoder_input_ids):
             mm_feature = request.mm_features[input_id]
             start_pos = mm_feature.mm_position.offset
             num_tokens = mm_feature.mm_position.length
+            end_pos = start_pos + num_tokens
+            if lane_encodes:
+                end_pos = max(
+                    f.mm_position.offset + f.mm_position.length
+                    for f in request.mm_features
+                    if f.identifier == mm_feature.identifier
+                )
             if self.is_encoder_decoder and request.num_computed_tokens > 0:
                 # With Whisper, as soon as we've generated a single token,
                 # we know we're done with the encoder input. Cross Attention
                 # KVs have been calculated and cached already.
                 self.encoder_cache_manager.free_encoder_input(request, input_id)
-            elif start_pos + num_tokens <= num_confirmed_tokens:
+            elif end_pos <= num_confirmed_tokens:
                 # The encoder output is already processed and stored
                 # in the decoder's KV cache.
                 self.encoder_cache_manager.free_encoder_input(request, input_id)

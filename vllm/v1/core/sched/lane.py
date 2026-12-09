@@ -256,7 +256,9 @@ class PrefillLaneScheduler:
             is None
         ):
             return None
-        if self._full(encodes):
+        if self._full(encodes) or not self._has_room(
+            request, self._handover(request, end)
+        ):
             self.deferred = encodes
             return None
         if self.host_pool is not None:
@@ -275,6 +277,34 @@ class PrefillLaneScheduler:
             encodes
             and sum(state.encodes for state in running) >= self.multimodal_max_jobs
         )
+
+    def _has_room(self, request: Request, handover: tuple[int, ...]) -> bool:
+        """Whether the main path's encoder cache can take a job's handover
+        besides what the jobs in flight hand over: in free slots and in
+        entries that may be evicted for it. Else the job waits, as for a lane
+        slot, until the main path frees what it has computed. A job may
+        exceed the cache when the cache holds nothing in use and no job is in
+        flight (one prompt's outputs may not fit), so the excess stays within
+        one prompt's outputs, as the lane's memory profile counts."""
+        if not handover:
+            return True
+        manager = self.encoder_cache_manager
+        assert manager is not None
+        in_flight = self._in_flight()
+        if not in_flight and not any(manager.cached.values()):
+            return True
+        num_embeds = sum(
+            request.get_num_encoder_embeds(i)
+            for i in handover
+            if request.mm_features[i].identifier not in in_flight
+        )
+        room = manager.num_free_slots + sum(
+            n for mm_hash, n in manager.freeable.items() if mm_hash not in in_flight
+        )
+        pending = sum(
+            n for mm_hash, n in in_flight.items() if mm_hash not in manager.cached
+        )
+        return num_embeds <= room - pending
 
     def encode_first(self, request: Request, num_computed_tokens: int) -> bool:
         """When the lane encodes for the main path, a request the lane does
@@ -297,7 +327,7 @@ class PrefillLaneScheduler:
                 if pos.offset + pos.length > num_computed_tokens:
                     manager.check_and_update_cache(request, i)
             return False
-        if self._full(True):
+        if self._full(True) or not self._has_room(request, handover):
             self.deferred = True
             return True
         new_req = NewRequestData.from_request(request, ())

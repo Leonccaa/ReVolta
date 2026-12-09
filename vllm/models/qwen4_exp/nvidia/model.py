@@ -5,12 +5,11 @@
 import copy
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from itertools import islice
-from typing import Any, cast
+from typing import Any
 
-import numpy as np
 import torch
 from torch import nn
-from transformers import BatchFeature
+from transformers.models.qwen3_vl import Qwen3VLProcessor, Qwen3VLVideoProcessor
 
 from vllm import envs
 from vllm.compilation.decorators import support_torch_compile
@@ -1975,9 +1974,30 @@ DEFAULT_IMAGE_MAX_PIXELS = 1024 * 1024
 DEFAULT_VIDEO_MAX_PIXELS = 4 * 1024 * 1024
 
 
+class _PadFirstVideoProcessor(Qwen3VLVideoProcessor):
+    """Pad an odd frame count before resizing, not after.
+
+    The processor sizes the frames for the count it gets and then repeats the
+    last frame up to a multiple of the temporal patch, so an odd count could
+    take more than the startup estimate (5 frames of 1024 x 1024 took 3,072
+    tokens against 2,048). Resize runs after any frame sampling.
+    """
+
+    def resize(self, videos, *args, temporal_factor, **kwargs):
+        if pad := -videos.shape[1] % temporal_factor:
+            repeats = videos[:, -1:].expand(-1, pad, -1, -1, -1)
+            videos = torch.cat((videos, repeats), dim=1)
+        return super().resize(videos, *args, temporal_factor=temporal_factor, **kwargs)
+
+
 class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
     def get_hf_config(self) -> Qwen4ExpConfig:
         return self.ctx.get_hf_config(Qwen4ExpConfig)
+
+    def get_hf_processor(self, **kwargs: object) -> Qwen3VLProcessor:
+        processor = super().get_hf_processor(**kwargs)
+        processor.video_processor.__class__ = _PadFirstVideoProcessor
+        return processor
 
     def _merge_and_resolve_mm_processor_kwargs(
         self,
@@ -2035,40 +2055,8 @@ class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
         return size.width * size.height // factor**2
 
 
-class Qwen4ExpMultiModalProcessor(Qwen3VLMultiModalProcessor):
-    def _call_hf_processor(
-        self,
-        prompt: str,
-        mm_data: Mapping[str, object],
-        mm_kwargs: Mapping[str, object],
-        tok_kwargs: Mapping[str, object],
-    ) -> BatchFeature:
-        # The video processor sizes the frames for the count it gets and pads
-        # an odd count with the last frame afterwards, so a video with an odd
-        # count could exceed the pixel budget and the startup estimate (5
-        # frames of 1024 x 1024 took 3,072 tokens against 2,048). Pad first,
-        # with the same frame, so the frames are sized for the padded count.
-        if videos := cast(list[Any], mm_data.get("videos")):
-            step = self.info.get_video_processor().temporal_patch_size
-            mm_data = {
-                **mm_data,
-                "videos": [_pad_video(video, step) for video in videos],
-            }
-        return super()._call_hf_processor(prompt, mm_data, mm_kwargs, tok_kwargs)
-
-
-def _pad_video(item: Any, step: int) -> Any:
-    """Repeat the last frame of a sampled video up to a multiple of step."""
-    frames, metadata = item
-    if (pad := -len(frames) % step) == 0 or metadata.get("do_sample_frames"):
-        return item
-    frames = np.concatenate([frames, np.repeat(frames[-1:], pad, axis=0)])
-    indices = metadata["frames_indices"]
-    return frames, {**metadata, "frames_indices": [*indices, *[indices[-1]] * pad]}
-
-
 @MULTIMODAL_REGISTRY.register_processor(
-    Qwen4ExpMultiModalProcessor,
+    Qwen3VLMultiModalProcessor,
     info=Qwen4ExpProcessingInfo,
     dummy_inputs=Qwen3VLDummyInputsBuilder,
 )

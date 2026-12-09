@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import copy
 import json
 from types import SimpleNamespace
 
@@ -11,6 +12,8 @@ from PIL import Image
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
 from transformers import PreTrainedTokenizerFast
+from transformers.models.qwen3_vl import Qwen3VLVideoProcessor
+from transformers.video_utils import VideoMetadata
 
 from vllm import envs
 from vllm.config import SchedulerConfig
@@ -21,10 +24,7 @@ from vllm.model_executor.models.qwen3_vl import (
     Qwen3VLMultiModalProcessor,
 )
 from vllm.models.qwen4_exp.config import Qwen4ExpConfig
-from vllm.models.qwen4_exp.nvidia.model import (
-    Qwen4ExpMultiModalProcessor,
-    Qwen4ExpProcessingInfo,
-)
+from vllm.models.qwen4_exp.nvidia.model import Qwen4ExpProcessingInfo
 from vllm.multimodal import pixel_limits
 from vllm.multimodal.media import ImageMediaIO, VideoMediaIO
 from vllm.multimodal.processing import (
@@ -510,15 +510,18 @@ def test_request_item_ceiling_holds_the_profile_counts():
             assert sum(counts.values()) <= envs.VLLM_MAX_MEDIA_REQUEST_ITEMS
 
 
-def _video_call(info, frames, height, width, request=None, cls=None):
-    """Run the video through the model's real HF processor call."""
-    cls = cls or Qwen4ExpMultiModalProcessor
-    processor = cls(info, Qwen3VLDummyInputsBuilder(info))
+def _video_grid(info, frames, height, width, request=None, sample=False):
+    """Run the video through the model's real HF processor call.
+
+    With sample, the processor samples the frames itself, as for a short file
+    the loader reads whole (at 2 fps it keeps every frame).
+    """
+    processor = Qwen3VLMultiModalProcessor(info, Qwen3VLDummyInputsBuilder(info))
     metadata = dict(
-        fps=8.0,
+        fps=2.0 if sample else 8.0,
         total_num_frames=frames,
         frames_indices=list(range(frames)),
-        do_sample_frames=False,
+        do_sample_frames=sample,
     )
     video = np.zeros((frames, height, width, 3), dtype=np.uint8)
     result = processor._call_hf_processor(
@@ -527,11 +530,7 @@ def _video_call(info, frames, height, width, request=None, cls=None):
         mm_kwargs=request or {},
         tok_kwargs={},
     )
-    return result
-
-
-def _video_grid(info, frames, height, width, request=None):
-    return _video_call(info, frames, height, width, request)["video_grid_thw"].tolist()
+    return result["video_grid_thw"].tolist()
 
 
 @pytest.mark.parametrize(
@@ -651,23 +650,32 @@ def test_raw_prompt_with_return_tensors(info_factory):
     assert result["mm_kwargs"].get_data()["image_grid_thw"].tolist() == [[1, 16, 16]]
 
 
+@pytest.mark.parametrize("sample", [False, True])
 @pytest.mark.parametrize("frames", range(1, 10))
-def test_odd_frame_counts_stay_within_the_estimate(info_factory, frames):
-    # The processor sizes frames for the count it gets and pads an odd count
-    # afterwards: unpadded, 5 frames of 1024x1024 took 3,072 rows with
-    # Transformers 5.24.1. Padded first, every count fits.
+def test_odd_frame_counts_stay_within_the_estimate(info_factory, frames, sample):
+    # Padded after resizing, 5 frames of 1024x1024 took 3,072 rows with
+    # Transformers 5.24.1; padded before, every count fits.
     for operator in ({}, {"videos_kwargs": {"max_pixels": 8388608}}):
         info = info_factory(operator)
         estimate = info.get_max_video_tokens(524288, {"video": 1})
         for height, width in [(1088, 1920), (1024, 1024), (768, 1120)]:
-            t, h, w = _video_grid(info, frames, height, width)[0]
+            t, h, w = _video_grid(info, frames, height, width, sample=sample)[0]
             assert t == (frames + 1) // 2
             assert t * h * w // 4 <= estimate
 
 
-def test_odd_frame_padding_keeps_the_timestamps(info_factory):
-    info = info_factory({})
-    padded = _video_call(info, 5, 64, 64)
-    plain = _video_call(info, 5, 64, 64, cls=Qwen3VLMultiModalProcessor)
-    assert padded["timestamps"] == plain["timestamps"]
-    assert padded["video_grid_thw"].tolist() == plain["video_grid_thw"].tolist()
+def test_odd_frame_padding_matches_the_processor_padding(info_factory):
+    # Unresized, padding first gives the same pixels as the processor's own.
+    padded = info_factory({}).get_hf_processor().video_processor
+    plain = copy.copy(padded)
+    plain.__class__ = Qwen3VLVideoProcessor
+    video = np.random.default_rng(0).integers(0, 256, (5, 64, 64, 3), np.uint8)
+    metadata = VideoMetadata(
+        total_num_frames=5, fps=8.0, frames_indices=[0, 1, 2, 3, 4]
+    )
+    a, b = (
+        p(videos=[video], video_metadata=[metadata], do_sample_frames=False)
+        for p in (padded, plain)
+    )
+    assert a["video_grid_thw"].tolist() == b["video_grid_thw"].tolist() == [[3, 4, 4]]
+    assert torch.equal(a["pixel_values_videos"], b["pixel_values_videos"])

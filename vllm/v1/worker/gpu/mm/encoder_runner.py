@@ -183,7 +183,8 @@ class EncoderRunner:
         Every encoder output row fills a prompt position, so a request has
         no more rows than its context, whatever the processor and the
         request do to the item sizes; it has up to the per-prompt limits of
-        items. Each output takes whole blocks.
+        items (embedding inputs are not limited). Each output takes whole
+        blocks.
         """
         ec_config = vllm_config.ec_transfer_config
         assert ec_config is not None
@@ -193,11 +194,15 @@ class EncoderRunner:
             vllm_config.model_config.get_inputs_embeds_size() * self.dtype.itemsize
         )
         request_rows = budget.max_model_len
+        # Embedding inputs are not counted against the limits; the context
+        # is their item bound.
+        request_items = (
+            request_rows
+            if vllm_config.model_config.get_multimodal_config().enable_mm_embeds
+            else min(sum(budget.mm_limits.values()), request_rows)
+        )
         request_blocks = _whole_blocks(
-            request_rows,
-            min(sum(budget.mm_limits.values()), request_rows),
-            row_bytes,
-            block_bytes,
+            request_rows, request_items, row_bytes, block_bytes
         )
         resident_rows = budget.encoder_cache_size
         resident_blocks = _whole_blocks(

@@ -2346,10 +2346,13 @@ class Scheduler(SchedulerInterface):
         )
 
     def _has_waiting_kv_holder(self, blocked: Request) -> bool:
-        if self.kv_cache_manager.admission_ledger is None:
-            return False
+        # Without the long-context ledger only settled lane jobs count: the
+        # arrival-order queue choice can put a request before one.
+        ledger = self.kv_cache_manager.admission_ledger
         return any(
-            peer is not blocked and self._is_waiting_kv_holder(peer)
+            peer is not blocked
+            and (ledger is not None or peer.status == RequestStatus.WAITING_FOR_LANE)
+            and self._is_waiting_kv_holder(peer)
             for peer in itertools.chain(self.waiting, self.skipped_waiting)
         )
 
@@ -3382,6 +3385,7 @@ class Scheduler(SchedulerInterface):
         if self.policy == SchedulingPolicy.FCFS:
             if (
                 self.ec_connector is not None
+                and self.ec_connector.is_consumer
                 and type(self.ec_connector).can_admit is not ECConnectorBase.can_admit
                 and self.waiting
                 and self.skipped_waiting

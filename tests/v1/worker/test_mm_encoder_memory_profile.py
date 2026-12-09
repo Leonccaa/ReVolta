@@ -593,14 +593,19 @@ HY4 = {"image": 16, "video": 1}
 QFN = {"image": 128, "video": 1}
 
 
-def _check_floor(width, hidden, resident, limits, max_model_len, cpu_bytes):
+def _check_floor(
+    width, hidden, resident, limits, max_model_len, cpu_bytes, embeds=False
+):
     encoder = object.__new__(EncoderRunner)
     encoder.dtype = torch.bfloat16
     cfg = SimpleNamespace(
         ec_transfer_config=SimpleNamespace(
             get_from_extra_config=lambda key, default: cpu_bytes
         ),
-        model_config=SimpleNamespace(get_inputs_embeds_size=lambda: hidden),
+        model_config=SimpleNamespace(
+            get_inputs_embeds_size=lambda: hidden,
+            get_multimodal_config=lambda: SimpleNamespace(enable_mm_embeds=embeds),
+        ),
     )
     budget = SimpleNamespace(
         encoder_cache_size=resident, mm_limits=limits, max_model_len=max_model_len
@@ -662,3 +667,8 @@ def test_host_region_floor_rounds_each_output_to_whole_blocks():
     _check_floor(*args, (4 + 4) * 2560 * 2)
     with pytest.raises(ValueError, match="too small"):
         _check_floor(*args, (4 + 4) * 2560 * 2 - 1)
+    # With embedding inputs the limits do not bound the items: up to 6
+    # one-row outputs of a block each.
+    _check_floor(*args, (4 + 6) * 2560 * 2, embeds=True)
+    with pytest.raises(ValueError, match="too small"):
+        _check_floor(*args, (4 + 6) * 2560 * 2 - 1, embeds=True)

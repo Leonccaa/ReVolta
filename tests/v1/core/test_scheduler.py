@@ -5674,6 +5674,70 @@ def test_ec_text_head_does_not_let_a_later_request_take_host_blocks(
     assert output.ec_connector_metadata.saves.keys() == {"image-a"}
 
 
+def test_ec_text_head_lets_a_settled_lane_request_finish(make_ec_cpu_scheduler):
+    # 31 free KV blocks of 16 tokens. Text T arrives first and holds 11; R's
+    # 320-token prompt is prefilled by the lane into 20. T's decode needs a
+    # 12th block and is preempted. T heads the waiting queue by arrival and
+    # does not fit; R, settled with its blocks, finishes first, then T runs.
+    from vllm.config import PrefillLaneConfig
+    from vllm.v1.core.sched.lane import PrefillLaneScheduler
+    from vllm.v1.lane.jobs import LaneReport
+
+    scheduler, _ = make_ec_cpu_scheduler(
+        "ec_both",
+        1000,
+        max_num_seqs=2,
+        num_blocks=32,
+        max_model_len=400,
+        enable_prefix_caching=True,
+    )
+    config = PrefillLaneConfig(enabled=True, min_prompt_tokens=300, multimodal=True)
+    config.resolve({})
+    scheduler.vllm_config.prefill_lane_config = config
+    scheduler.lane = PrefillLaneScheduler(
+        scheduler.vllm_config,
+        mamba_align=False,
+        mamba_state_block_size=16,
+        use_eagle=False,
+    )
+    scheduler.lane.ec_connector = scheduler.ec_connector
+    scheduler.lane.encoder_cache_manager = scheduler.encoder_cache_manager
+    (text,) = create_requests(1, 175, req_ids=["T"], max_tokens=10)
+    (_, lane_request) = create_requests(
+        2,
+        320,
+        req_ids=["unused", "R"],
+        max_tokens=1,
+        mm_hashes_list=[["unused-image"], ["image"]],
+        mm_positions=[[PlaceholderRange(offset=100, length=4)]] * 2,
+    )
+    text.arrival_time, lane_request.arrival_time = 1.0, 2.0
+    scheduler.add_request(text)
+
+    scheduled = []
+    for step in range(5):
+        if step == 1:
+            scheduler.add_request(lane_request)
+        output = scheduler.schedule()
+        scheduled.append(dict(output.num_scheduled_tokens))
+        worker_output = make_empty_encoder_model_runner_output(output)
+        # A copy: an empty step returns the shared empty output.
+        worker_output = dataclasses.replace(
+            worker_output, sampled_token_ids=[[7] for _ in worker_output.req_ids]
+        )
+        if step == 1:
+            (job,) = output.lane_jobs
+        if step == 2:
+            assert scheduler.waiting.peek_request() is text
+            worker_output.lane_report = LaneReport(finished={job.job_id})
+            worker_output.ec_connector_output = ECConnectorOutput(
+                ec_connector_worker_meta=ECCPUWorkerMetadata(completed_saves=["image"])
+            )
+        scheduler.update_from_output(output, worker_output)
+
+    assert scheduled == [{"T": 175}, {"T": 1}, {}, {"R": 1}, {"T": 1}]
+
+
 def _ec_lane_scheduler(make_ec_cpu_scheduler, ec_role, **lane):
     from vllm.config import PrefillLaneConfig
     from vllm.v1.core.sched.lane import PrefillLaneScheduler

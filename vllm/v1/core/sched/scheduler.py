@@ -545,7 +545,7 @@ class Scheduler(SchedulerInterface):
                 logger.info(
                     "Prefill lane: prompts that cross a "
                     "prefix_cache_retention_interval boundary (every %d tokens) "
-                    "stay on the normal path, which keeps those states.",
+                    "take one lane job per interval, which keeps those states.",
                     self.mamba_state_retention_interval,
                 )
         # Full-chunk recurrent states need dense boundaries under contention
@@ -1519,7 +1519,11 @@ class Scheduler(SchedulerInterface):
                 if (
                     self.lane is not None
                     and request.status == RequestStatus.WAITING
-                    and request.num_computed_tokens == 0
+                    # Or the rest of a request back from a lane job.
+                    and (
+                        request.num_computed_tokens == 0
+                        or request_id in self.lane.returned
+                    )
                     and not load_kv_async
                     and not num_external_computed_tokens
                     # An exact-end hit may need a state gather in this step,
@@ -1698,8 +1702,15 @@ class Scheduler(SchedulerInterface):
                 if parked:
                     # Parked transfers cannot be preempted to recover memory.
                     # Protect earlier prefills and this load's first spec step.
+                    # A request back from a lane job is among the in-flight
+                    # prefills: its own demand is what it allocates now.
                     reserved_blocks = (
                         self._inflight_prefill_reserved_blocks()
+                        - (
+                            self._request_remaining_blocks(request)
+                            if request in self._inflight_prefills
+                            else 0
+                        )
                         + self._spec_decode_step_blocks
                     )
                     if self.kv_cache_manager.admission_ledger is not None:
@@ -1707,7 +1718,7 @@ class Scheduler(SchedulerInterface):
                             self.kv_cache_manager.coordinator.single_type_managers
                         )
                         reserved_per_group = [0] * len(managers)
-                        for inflight in self._inflight_prefills:
+                        for inflight in self._inflight_prefills - {request}:
                             remaining = self._request_remaining_blocks_per_group(
                                 inflight
                             )
@@ -3792,6 +3803,8 @@ class Scheduler(SchedulerInterface):
         assert request.is_finished()
 
         self._inflight_prefills.discard(request)
+        if self.lane is not None:
+            self.lane.returned.discard(request.request_id)
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
         ec_xfer_params = None
         if self.ec_connector is not None:
@@ -4267,7 +4280,7 @@ class Scheduler(SchedulerInterface):
         assert pool is not None and ledger is not None
         need = sum(
             self._lane_hot_need(r)
-            for r in (request, *self._inflight_prefills)
+            for r in self._inflight_prefills | {request}
             if not r.is_finished()
         )
         hot = ledger.plan.geometry.hot_reserve_groups(ledger.hot_tokens(request))

@@ -1211,31 +1211,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
     @property
     def profile_num_tokens(self) -> int:
         """The largest forward of a main-path step, which memory profiling
-        and the warm-ups after the KV cache run. With the prefill lane on, the
-        scheduler's step (PrefillLaneConfig.main_step_tokens, or a given
-        max_num_scheduled_tokens) plus the draft slots a speculative method
-        may add, or the largest CUDA graph size if that is larger (a step may
-        run padded to it); else max_num_batched_tokens. Fixed at its first
-        use (profiling), so a lane that turns itself off later leaves it as
+        and the warm-ups after the KV cache run
+        (VllmConfig.main_step_forward_tokens). Fixed at its first use
+        (profiling), so a lane that turns itself off later leaves it as
         profiled."""
         if self._profile_num_tokens is not None:
             return self._profile_num_tokens
-        num_tokens = self.max_num_tokens
-        scheduled = self.scheduler_config.max_num_scheduled_tokens
-        if self.vllm_config.prefill_lane_config.enabled and scheduled is not None:
-            spec = self.vllm_config.speculative_config
-            slots = 0
-            if spec is not None:
-                slots = (
-                    spec.max_num_new_target_slots_for_drafting
-                    * self.scheduler_config.max_num_seqs
-                )
-            num_tokens = min(num_tokens, scheduled + slots)
-            # A step may run padded to a captured CUDA graph size: profile the
-            # largest one too (no larger graph is captured).
-            if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
-                largest = self.compilation_config.max_cudagraph_capture_size or 0
-                num_tokens = min(self.max_num_tokens, max(num_tokens, largest))
+        num_tokens = self.vllm_config.main_step_forward_tokens()
         self._profile_num_tokens = num_tokens
         return num_tokens
 

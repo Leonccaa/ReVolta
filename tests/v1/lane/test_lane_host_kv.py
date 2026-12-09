@@ -302,9 +302,15 @@ def test_planner_bills_the_lane_view_only_when_asked():
     # Lane off: the plan the scheduler runs with, unchanged.
     assert off == default == plan and not off.lane_view
     assert off.hot_slots_per_block > 0
-    per_block, fixed = lane_view_bytes(geo, 4)
-    assert per_block > 0 and 0 < fixed < shared_region_fixed_bytes(geo, 4)
-    assert on.lane_view
+    per_block, fixed = lane_view_bytes(geo, 4, 2048)
+    assert per_block > 0 and fixed > 0
+    # The view's write staging holds one lane chunk, not the main step.
+    assert fixed - lane_view_bytes(geo, 4, 1024)[1] > 0
+    # At the main step's rows, the view's fixed scratch is the main store's.
+    assert lane_view_bytes(geo, 4, geo.hot_max_write_rows)[1] == (
+        shared_region_fixed_bytes(geo, 4)
+    )
+    assert on.lane_view and on.lane_view_rows == 2048
     assert on.history_bytes_per_block == off.history_bytes_per_block + per_block
     assert on.hot_pool_bytes == off.hot_pool_bytes + fixed
     # The lane's union transients run beside the main path's.

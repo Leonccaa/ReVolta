@@ -110,6 +110,8 @@ def production_config(
             else None
         ),
         prefill_lane_config=PrefillLaneConfig(),
+        # Lane off: max_num_batched_tokens (VllmConfig.main_step_forward_tokens).
+        main_step_forward_tokens=lambda: 8192,
     )
 
 

@@ -376,6 +376,8 @@ if TYPE_CHECKING:
     VLLM_SM70_GDN_SKINNY_MPLAN: bool = False
     VLLM_SM70_HOST_DECODE_FAST: bool = True
     VLLM_SM70_HOST_KV_COMPARE_REPLICAS: bool = False
+    VLLM_SM70_HOST_KV_HOT_MODE: str = ""
+    VLLM_SM70_HOST_KV_SHARED_CHECK: bool = False
     VLLM_SM70_QSA_LOCAL_INPUTS_FUSED: bool = True
     REVOLTA_QSA_GROUPED_LPT: bool = False
     REVOLTA_SKINNY_MPLAN: bool = False
@@ -4763,6 +4765,33 @@ environment_variables: dict[str, Callable[[], Any]] = {
         description=(
             "Compare encoded host K/V and scales between same-head DCP1 "
             "replicas in the scheduler, independently of host deduplication."
+        ),
+        category="debug",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_SM70_HOST_KV_HOT_MODE": env_var(
+        lambda: os.getenv("VLLM_SM70_HOST_KV_HOT_MODE", "").strip().lower(),
+        description=(
+            "Overrides kernel_config.long_context_kv.host_hot_mode when set: "
+            "'lend' or 'shared' hot map for the prefill lane."
+        ),
+        category="configuration",
+        declared_default="''",
+        effective_default="'' (use kernel_config.long_context_kv.host_hot_mode).",
+        automatic_conditions=(),
+        acceleration_paths=("Active Host KV hot pages",),
+        user_visible=False,
+    ),
+    "VLLM_SM70_HOST_KV_SHARED_CHECK": env_var(
+        lambda: bool(int(os.getenv("VLLM_SM70_HOST_KV_SHARED_CHECK", "0"))),
+        description=(
+            "With host_hot_mode=shared, check the shared hot map's invariants "
+            "on the device at every main step head (not on the lane side) and "
+            "log violations (one synchronization per step)."
         ),
         category="debug",
         declared_default="False",
@@ -20643,6 +20672,8 @@ def compile_factors(speculative_config: Any = None) -> dict[str, object]:
         "VLLM_SM70_DCP2_P2P",
         "VLLM_SM70_HOST_DECODE_FAST",
         "VLLM_SM70_HOST_KV_COMPARE_REPLICAS",
+        "VLLM_SM70_HOST_KV_HOT_MODE",
+        "VLLM_SM70_HOST_KV_SHARED_CHECK",
         "VLLM_SM70_QSA_LOCAL_INPUTS_FUSED",
         "REVOLTA_RESEARCH_HOST_DECODE_FAST",
         "REVOLTA_RESEARCH_QSA_LOCAL_INPUTS_FUSED",

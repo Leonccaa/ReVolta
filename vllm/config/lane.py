@@ -83,6 +83,18 @@ class PrefillLaneConfig:
     cache hit, for which a request takes the lane. None takes the model
     profile's value, else 4096."""
 
+    host_hot_lane_share: float = Field(default=1.0, ge=0, le=1)
+    """With Active Host KV in the shared hot-pool mode (``host_hot_mode``
+    "shared"), the most of the shared hot region (the IDs donated to the main
+    path and the ones lent to the lane) all running lane jobs hold together.
+    Each job borrows its slots as its own partition: its whole history's
+    while other jobs hold slots (else it waits for the lane), at least one
+    row's working set when it runs alone; groups in another job's or the
+    main path's slots are still read, by copy. 1 (the default): no limit of
+    its own; the hot region's floor already keeps every admitted request's
+    decode working set for the main path. Lower it to leave the main path
+    more cache. Without the shared mode it has no effect."""
+
     main_step_tokens: int | None = Field(default=None, ge=1)
     """With the lane on, the largest step of the main path, in tokens: the
     scheduler issues at most this many per step (``max_num_scheduled_tokens``,
@@ -160,15 +172,15 @@ class PrefillLaneConfig:
     slower CPUs."""
 
     max_jobs: int | None = Field(default=None, ge=1)
-    """Lane jobs in flight at the same time; the lane takes turns between
-    them one forward at a time, so a short prompt does not wait for a long one
-    to finish. With more than one, long prompts queue for the lane instead of
-    falling back to the main path while it is busy, as they would queue on
-    the main path without the lane. Each job holds one of the scheduler's
-    request slots, so max_num_seqs bounds them anyway; None (the default)
-    leaves that as the only bound. More jobs take turns, so each long prompt's
-    first token comes later; with Active Host KV each running job also
-    borrows hot slots from the main path's hot pool."""
+    """Lane jobs in flight at the same time; the lane takes turns between them one
+    forward at a time, so a short prompt does not wait for a long one to finish. A
+    long prompt that comes while the lane holds max_jobs waits for the lane instead
+    of falling back to the main path (1: one long prompt at a time); later requests
+    are still admitted meanwhile. Each job holds one of the scheduler's request
+    slots, so max_num_seqs bounds them anyway; None (the default) leaves that as the
+    only bound. More jobs take turns, so each long prompt's first token comes later;
+    with Active Host KV each running job also borrows hot slots from the main path's
+    hot pool."""
 
     hang_timeout_s: float | None = Field(default=None, ge=0)
     """Debug check, on by default in release candidates: a lane chunk still

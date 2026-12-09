@@ -499,10 +499,31 @@ class Scheduler(SchedulerInterface):
                 host_pool=self.host_history_pool,
                 host_geometry=ledger.plan.geometry if ledger is not None else None,
                 host_spare=self._lane_hot_spare,
+                host_need=self._lane_hot_need,
+                main_busy=lambda: bool(self.running or self._inflight_prefills),
             )
             self.lane.store_metrics = self.store_metrics
             if lane_encodes_for_main(vllm_config):
                 self.lane.encoder_cache_manager = self.encoder_cache_manager
+            reason = None
+            if self.host_history_pool is not None:
+                own, floor = self._lane_hot_start_up_need()
+                reason = self.lane.hot_region_too_small(own, floor)
+            if reason is not None:
+                # Workers that started the lane keep it idle: no jobs come.
+                if not vllm_config.prefill_lane_config.enabled_by_default:
+                    raise ValueError(
+                        f"Prefill lane cannot run: {reason}. Give the KV "
+                        "cache more memory (gpu_memory_utilization), raise "
+                        "host_hot_lane_share in "
+                        "host_hot_mode=shared, or turn the lane off with "
+                        "--prefill-lane-config '{\"enabled\": false}'."
+                    )
+                logger.warning(
+                    "Prefill lane disabled: %s; long prompts take the main path.",
+                    reason,
+                )
+                self.lane = None
         # Sparse admission only retains replay/shared-prefix and periodic
         # boundaries. Materializing discarded states must not split the whole
         # model's prefill into one-state-block forwards. Mixed alignments still
@@ -1511,12 +1532,15 @@ class Scheduler(SchedulerInterface):
                     lane_end = self.lane.admit(request, num_computed_tokens)
                     lane_checked = True
                     if lane_end == LANE_WAIT:
-                        # The lane cannot take it yet (host KV hot region): it
-                        # waits for the lane at the head of the queue, and no
-                        # later request is admitted before it.
+                        # The host KV hot region cannot lend the job its IDs
+                        # while other lane jobs hold theirs: it waits for the
+                        # lane at the head of the queue, and no later request
+                        # is admitted before it.
                         break
                     if self.lane.deferred:
-                        # Images or video to encode wait for a lane slot.
+                        # It waits for the lane (lane full, or the hot region
+                        # short while the main path runs) beside the queue;
+                        # later requests are still admitted.
                         request_queue.pop_request()
                         step_skipped_waiting.prepend_request(request)
                         continue
@@ -2114,6 +2138,8 @@ class Scheduler(SchedulerInterface):
                 tickets,
                 donate=roles.donate,
                 claim=roles.claim,
+                lend=roles.lend,
+                unlend=roles.unlend,
                 hot_slots=roles.hot_slots,
                 floor_slots=roles.floor_slots,
                 requests=self._host_kv_batch(num_scheduled_tokens)
@@ -2316,6 +2342,10 @@ class Scheduler(SchedulerInterface):
         """A waiting request that holds KV and can run without a lookup."""
         if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
             return request.request_id in self.finished_recving_kv_req_ids
+        if request.status == RequestStatus.WAITING_FOR_LANE:
+            # A settled lane job's request holds its blocks and goes back to
+            # the main path without a lookup.
+            return self.lane is not None and self.lane.settled(request)
         return (
             request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
             and request.num_computed_tokens > 0
@@ -4218,6 +4248,34 @@ class Scheduler(SchedulerInterface):
             apply_admission_cap=True,
         )
 
+    def _lane_hot_need(self, request: Request) -> int:
+        """History-pool blocks ``request`` still needs."""
+        pool = self.host_history_pool
+        assert pool is not None
+        coordinator = self.kv_cache_manager.coordinator
+        remaining = self._request_remaining_blocks_per_group(request)
+        return sum(
+            remaining[group_id]
+            for group_id in range(len(self.kv_cache_config.kv_cache_groups))
+            if coordinator.group_block_pool(group_id) is pool
+        )
+
+    def _lane_hot_start_up_need(self) -> tuple[int, int]:
+        """The history IDs a max_model_len request allocates (its history and
+        ring blocks, as the capacity plan counts them) and the hot floor in
+        IDs once it has committed, for the lane's start-up check."""
+        pool = self.host_history_pool
+        ledger = self.kv_cache_manager.admission_ledger
+        assert pool is not None and ledger is not None
+        plan = ledger.plan
+        geo = plan.geometry
+        max_len = geo.max_model_len
+        own = geo.history_blocks(max_len) + geo.ring_blocks_per_request
+        floor = pool.floor_blocks(
+            plan.hot_floor_groups(geo.hot_reserve_groups(max_len))
+        )
+        return own, floor
+
     def _lane_hot_spare(self, request: Request) -> int:
         """DONATED history IDs above the floor that a lane job for
         ``request`` may borrow and still leave the history pool room for the
@@ -4226,17 +4284,10 @@ class Scheduler(SchedulerInterface):
         pool = self.host_history_pool
         ledger = self.kv_cache_manager.admission_ledger
         assert pool is not None and ledger is not None
-        coordinator = self.kv_cache_manager.coordinator
-        groups = [
-            group_id
-            for group_id in range(len(self.kv_cache_config.kv_cache_groups))
-            if coordinator.group_block_pool(group_id) is pool
-        ]
         need = sum(
-            self._request_remaining_blocks_per_group(r)[group_id]
+            self._lane_hot_need(r)
             for r in self._inflight_prefills | {request}
             if not r.is_finished()
-            for group_id in groups
         )
         floor = max(
             pool.floor_blocks(),

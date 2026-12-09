@@ -33,6 +33,8 @@ def _lane_scheduler(max_jobs=1, **kw):
         host_pool=pool,
         host_geometry=s.kv_cache_manager.admission_ledger.plan.geometry,
         host_spare=s._lane_hot_spare,
+        host_need=s._lane_hot_need,
+        main_busy=lambda: bool(s.running or s._inflight_prefills),
     )
     assert s.lane.unsupported_reason is None
     return s, pool
@@ -208,15 +210,16 @@ def test_lane_blocks_are_zeroed_with_the_step(monkeypatch):
     assert out.new_block_ids_to_zero == zero_lists[-1]
 
 
-def test_tight_pool_takes_the_normal_path_at_once():
+def test_tight_pool_fails_an_explicit_lane_at_start_up():
     """TP4/DCP2, MTP3: a GPU history pool with room for one max_model_len
     request and its floor. Lending hot slots first would leave the request
-    without room for its own IDs and floor every step; it runs on the normal
-    path instead."""
+    without room for its own IDs and floor every step, so the lane cannot
+    run beside such a request: an explicit lane fails at start-up (one the
+    profile enabled turns itself off), as long prompts never fall back to the
+    main path."""
     from tests.v1.core.long_context_kv_utils import mtp_specs
     from tests.v1.core.test_long_context_admission import (
         build,
-        make_requests,
         settings,
     )
     from vllm.v1.core.kv_cache_utils import (
@@ -264,19 +267,14 @@ def test_tight_pool_takes_the_normal_path_at_once():
     # The pool is sized for one request; a second request slot keeps the lane
     # on (it turns itself off under two), and the request still has the pool.
     config.scheduler_config.max_num_seqs = 2
-    s = Scheduler(
-        vllm_config=config,
-        kv_cache_config=generate_scheduler_kv_cache_config([kv]),
-        structured_output_manager=StructuredOutputManager(config),
-        block_size=16,
-        hash_block_size=16,
-    )
-    assert s.lane is not None and s.lane.unsupported_reason is None
-    (request,) = make_requests(1, geo.max_model_len - 100, 4, tag="tight")
-    s.add_request(request)
-    out = _step(s)
-    assert not out.lane_jobs and not s.host_history_pool._lane_lent
-    assert out.num_scheduled_tokens.get(request.request_id, 0) > 0
+    with pytest.raises(ValueError, match="Prefill lane cannot run"):
+        Scheduler(
+            vllm_config=config,
+            kv_cache_config=generate_scheduler_kv_cache_config([kv]),
+            structured_output_manager=StructuredOutputManager(config),
+            block_size=16,
+            hash_block_size=16,
+        )
 
 
 def test_planner_bills_the_lane_view_only_when_asked():
@@ -409,6 +407,69 @@ def test_lent_hot_ids_wait_for_pending_stores():
     assert {100_000 + block_id for block_id in job.host_hot_ids} <= set(flushed)
 
 
+def _shared(pool):
+    # The scheduler-side view of host_hot_mode="shared".
+    pool.hot_mode = "shared"
+    assert pool.shared_hot
+
+
+def _admit_shared(s, tag):
+    """One long prompt into the lane in the shared mode (its lent IDs move to
+    the lane's partition: roles.lend, not claims)."""
+    from tests.v1.core.test_long_context_admission import make_requests
+
+    (request,) = make_requests(1, PROMPT, 4, tag=tag)
+    s.add_request(request)
+    out = _step(s)
+    (job,) = out.lane_jobs
+    assert set(job.host_hot_ids) <= set(out.host_kv.lend)
+    return request, job
+
+
+def test_shared_lane_jobs_stay_within_their_share():
+    from tests.v1.core.test_long_context_admission import make_requests
+
+    s, pool = _lane_scheduler(max_jobs=4)
+    _shared(pool)
+    first, job = _admit_shared(s, "first")
+    held = pool.num_lane_lent()
+    # A share the first job's IDs fill: the next job cannot borrow its own
+    # working set and waits for the lane while the first runs.
+    s.lane.config.host_hot_lane_share = held / (pool.num_donated() + held)
+    (second,) = make_requests(1, PROMPT, 4, tag="shared")
+    s.add_request(second)
+    out = _step(s)
+    assert not out.lane_jobs
+    assert pool.num_lane_lent() == held
+    assert second.request_id not in out.num_scheduled_tokens
+    assert second.status == RequestStatus.WAITING
+
+
+def test_shared_lane_partition_too_small_keeps_the_main_path():
+    from tests.v1.core.test_long_context_admission import make_requests
+
+    s, pool = _lane_scheduler()
+    _shared(pool)
+    s.lane.config.host_hot_lane_share = 0.0
+    (request,) = make_requests(1, PROMPT, 4, tag="none")
+    s.add_request(request)
+    out = _step(s)
+    assert not out.lane_jobs
+    assert request.request_id in out.num_scheduled_tokens
+
+
+def test_shared_lane_share_one_is_bound_by_the_spare_ids_only():
+    s, pool = _lane_scheduler()
+    _shared(pool)
+    assert s.lane.config.host_hot_lane_share == 1.0
+    geo, k = s.lane.host_geometry, pool.slots_per_block
+    # Enough for one pass's working set, less than the whole history.
+    spare = -(-(geo.hot_row_groups + geo.hot_tail_groups) // k)
+    s.lane.host_spare = lambda request: spare
+    _, job = _admit_shared(s, "spare")
+    assert len(job.host_hot_ids) == spare
+
+
 def test_a_long_prompt_waits_for_hot_ids_while_jobs_run():
     from tests.v1.core.test_long_context_admission import make_requests
 
@@ -447,3 +508,235 @@ def test_with_no_job_running_a_short_region_takes_the_main_path():
     assert not out.lane_jobs
     assert request.request_id in out.num_scheduled_tokens
     assert s.lane.stats.main_path == {"hot region": 1}
+
+
+def test_an_idle_short_region_waits_while_the_main_path_runs():
+    """Long prompts always take the lane: with no lane job running and the
+    region short of one row's working set, a long prompt waits for the lane
+    while main-path requests (which give blocks back) run, without holding
+    up the requests behind it, and takes the main path only when nothing
+    could free any."""
+    from tests.v1.core.test_long_context_admission import make_requests
+
+    s, pool = _lane_scheduler()
+    s.lane.host_spare = lambda request: 0
+    s.lane.main_busy = lambda: True
+    (request,) = make_requests(1, PROMPT, 4, tag="wait")
+    (short,) = make_requests(1, 64, 4, tag="short")
+    s.add_request(request)
+    s.add_request(short)
+    out = _step(s)
+    assert not out.lane_jobs
+    assert request.request_id not in out.num_scheduled_tokens
+    assert request.status == RequestStatus.WAITING
+    assert short.request_id in out.num_scheduled_tokens
+    assert not s.lane.stats.main_path
+    s.lane.main_busy = lambda: False
+    out = _step(s)
+    assert request.request_id in out.num_scheduled_tokens
+    assert s.lane.stats.main_path == {"hot region": 1}
+
+
+def test_shared_share_counts_the_region_after_the_requests_own_blocks():
+    """The shared mode's cap is a share of the region once the request's own
+    blocks (allocated after admission) have left it."""
+    s, pool = _lane_scheduler()
+    _shared(pool)
+    own = 40
+    s.lane.host_need = lambda request: own
+    s.lane.config.host_hot_lane_share = 0.25
+    cap = int(0.25 * (pool.num_donated() - own))
+    assert _working_set_ids(s) <= cap < int(0.25 * pool.num_donated())
+    request, job = _admit_shared(s, "own")
+    assert pool.num_lane_lent() == min(cap, _history_ids(s, request))
+
+
+def _history_ids(s, request):
+    """The IDs a lane job for ``request`` needs for its whole history."""
+    from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
+
+    geo, k = s.lane.host_geometry, s.host_history_pool.slots_per_block
+    end = s.lane.lane_end(request)
+    groups = history_groups(
+        end, geo.dcp_world_size, geo.dcp_interleave, geo.hot_group_tokens
+    )
+    return -(-groups // k)
+
+
+def _working_set_ids(s):
+    geo, k = s.lane.host_geometry, s.host_history_pool.slots_per_block
+    return -(-(geo.hot_row_groups + geo.hot_tail_groups) // k)
+
+
+@pytest.mark.parametrize("mode", ["lend", "shared"])
+def test_a_second_job_waits_for_its_whole_history(mode):
+    from tests.v1.core.test_long_context_admission import make_requests
+
+    s, pool = _lane_scheduler(max_jobs=2)
+    if mode == "shared":
+        _shared(pool)
+    (first,) = make_requests(1, PROMPT, 4, tag="first")
+    s.add_request(first)
+    (job,) = _step(s).lane_jobs
+    history = _history_ids(s, first)
+    assert len(job.host_hot_ids) == history
+    # One row's working set to spare, not the whole history: while the
+    # first job holds IDs the second waits for the lane.
+    assert _working_set_ids(s) < history
+    spare = s.lane.host_spare
+    s.lane.host_spare = lambda request: history - 1
+    (second,) = make_requests(1, PROMPT, 4, tag="second")
+    s.add_request(second)
+    out = _step(s)
+    assert not out.lane_jobs
+    assert second.request_id not in out.num_scheduled_tokens
+    assert second.status == RequestStatus.WAITING
+    assert not s.lane.stats.main_path
+    # The first job returns its IDs: the second borrows its whole history.
+    s.lane.host_spare = spare
+    out = _step(s, LaneReport(finished={job.job_id}))
+    out = out if out.lane_jobs else _step(s)
+    (job2,) = out.lane_jobs
+    assert job2.new_req.req_id == second.request_id
+    assert len(job2.host_hot_ids) == _history_ids(s, second)
+
+
+@pytest.mark.parametrize("mode", ["lend", "shared"])
+def test_a_job_alone_takes_what_the_region_has(mode):
+    from tests.v1.core.test_long_context_admission import make_requests
+
+    s, pool = _lane_scheduler()
+    if mode == "shared":
+        _shared(pool)
+    working_set = _working_set_ids(s)
+    s.lane.host_spare = lambda request: working_set
+    (request,) = make_requests(1, PROMPT, 4, tag="alone")
+    assert working_set < _history_ids(s, request)
+    s.add_request(request)
+    (job,) = _step(s).lane_jobs
+    assert len(job.host_hot_ids) == working_set
+
+
+def test_shared_share_short_of_a_whole_history_waits():
+    from tests.v1.core.test_long_context_admission import make_requests
+
+    s, pool = _lane_scheduler(max_jobs=2)
+    _shared(pool)
+    first, job = _admit_shared(s, "first")
+    held = pool.num_lane_lent()
+    # The share leaves room for one row's working set beyond the first job,
+    # not for the second's whole history: it waits for the lane.
+    room = _working_set_ids(s)
+    assert room < _history_ids(s, first)
+    s.lane.config.host_hot_lane_share = (held + room) / (pool.num_donated() + held)
+    # Another prompt: the first's pages are hit locally once its job is
+    # reported, which would leave this one short of the lane.
+    (_, second) = make_requests(2, PROMPT, 4, tag="second")
+    s.add_request(second)
+    out = _step(s)
+    assert not out.lane_jobs
+    assert pool.num_lane_lent() == held
+    assert second.status == RequestStatus.WAITING
+    assert not s.lane.stats.main_path
+    out = _step(s, LaneReport(finished={job.job_id}))
+    out = out if out.lane_jobs else _step(s)
+    assert [j.new_req.req_id for j in out.lane_jobs] == [second.request_id]
+
+
+def _start(mode, lendable, *, by_default, share=1.0):
+    """Start a scheduler with the lane on and a hot region that can lend an
+    idle lane ``lendable`` IDs above its floor (lend mode) or the share."""
+    from tests.v1.core.test_history_shared_region import _host_scheduler
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.structured_output import StructuredOutputManager
+
+    s = _host_scheduler(max_num_seqs=4)
+    kv = s.kv_cache_config
+    k = s.host_history_pool.slots_per_block
+    usable = s.host_history_pool.num_gpu_blocks - 1
+    kv.long_context_plan = replace(
+        kv.long_context_plan,
+        host_hot_mode=mode,
+        hot_pool_min_groups=(usable - lendable) * k,
+    )
+    config = PrefillLaneConfig(enabled=True, min_prompt_tokens=1000)
+    config.resolve({})
+    config.enabled_by_default = by_default
+    config.host_hot_lane_share = share
+    s.vllm_config.prefill_lane_config = config
+    return Scheduler(
+        vllm_config=s.vllm_config,
+        kv_cache_config=kv,
+        structured_output_manager=StructuredOutputManager(s.vllm_config),
+        block_size=16,
+        hash_block_size=16,
+    )
+
+
+def _working_set(s):
+    geo = s.kv_cache_manager.admission_ledger.plan.geometry
+    k = s.host_history_pool.slots_per_block
+    return -(-(geo.hot_row_groups + geo.hot_tail_groups) // k)
+
+
+@pytest.mark.parametrize("mode", ["lend", "shared"])
+def test_start_up_keeps_the_lane_when_the_region_lends_a_row(mode):
+    s = _start(mode, 2000, by_default=False)
+    assert s.host_history_pool.hot_mode == mode
+    assert s.lane is not None
+    assert s.lane.hot_region_too_small(*s._lane_hot_start_up_need()) is None
+
+
+def _too_small(mode):
+    """A region one ID short of one row's working set: in lend mode above
+    its floor, in shared mode within the lane's share."""
+    s = _start(mode, 2000, by_default=True)
+    need = _working_set(s)
+    if mode == "lend":
+        return {"lendable": need - 1}
+    return {"lendable": 2000, "share": (need - 1) / s.host_history_pool.num_donated()}
+
+
+@pytest.mark.parametrize("mode", ["lend", "shared"])
+def test_start_up_turns_a_default_lane_off_when_the_region_is_too_small(mode):
+    s = _start(mode, by_default=True, **_too_small(mode))
+    assert s.lane is None
+
+
+@pytest.mark.parametrize("mode", ["lend", "shared"])
+def test_start_up_fails_an_explicit_lane_when_the_region_is_too_small(mode):
+    with pytest.raises(ValueError, match="one row's working set"):
+        _start(mode, by_default=False, **_too_small(mode))
+
+
+def test_start_up_counts_the_request_own_blocks_as_admission_does():
+    """The start-up check leaves room for a max_model_len request's history
+    and ring blocks (the capacity plan's count, not its hot groups) and the
+    hot floor once it has committed: exactly one row's working set beyond
+    them keeps a default lane; one ID less turns it off."""
+    probe = _start("lend", 2000, by_default=True)
+    own, floor = probe._lane_hot_start_up_need()
+    plan = probe.kv_cache_manager.admission_ledger.plan
+    geo = plan.geometry
+    assert own == geo.history_blocks(geo.max_model_len) + geo.ring_blocks_per_request
+    need = _working_set(probe)
+    # _start puts the floor at the usable IDs less ``lendable``.
+    for lendable, kept in ((need + own, True), (need + own - 1, False)):
+        s = _start("lend", lendable, by_default=True)
+        assert s._lane_hot_start_up_need()[1] <= s.host_history_pool.floor_blocks()
+        assert (s.lane is not None) == kept
+
+
+def test_a_settled_lane_request_counts_as_a_waiting_kv_holder():
+    """A request whose lane job every rank has reported holds its blocks and
+    goes back to the main path without a lookup: when another request's
+    allocation fails, it is among the KV holders that still get scheduled
+    (holders_only), so the step does not stall behind the failed request."""
+    s, pool = _lane_scheduler()
+    request, job = _admit(s, pool)
+    assert request.status == RequestStatus.WAITING_FOR_LANE
+    assert not s._is_waiting_kv_holder(request)
+    _step(s, LaneReport(finished={job.job_id}))
+    assert request.status == RequestStatus.WAITING_FOR_LANE
+    assert s.lane.settled(request)
+    assert s._is_waiting_kv_holder(request)

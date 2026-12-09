@@ -816,6 +816,62 @@ def test_recurring_image_keeps_its_handover_until_its_last_place():
     assert manager.cached["same"] == set()
 
 
+def _images(req_id, hashes):
+    """A short prompt (the lane only encodes it) with these images."""
+    from vllm.multimodal.inputs import PlaceholderRange
+
+    (request,) = create_requests(
+        1,
+        num_tokens=200,
+        max_tokens=100,
+        req_ids=[req_id],
+        mm_hashes_list=[hashes],
+        mm_positions=[
+            [
+                PlaceholderRange(offset=100 + 30 * i, length=20)
+                for i in range(len(hashes))
+            ]
+        ],
+    )
+    return request
+
+
+def _held(manager, hashes, freeable=()):
+    """The main path's cache holds these outputs (``freeable``: unreferenced)."""
+    for mm_hash in hashes:
+        request = _images(f"holder-{mm_hash}", [mm_hash])
+        manager.take_handover(request, 0)
+        if mm_hash in freeable:
+            manager.free(request)
+
+
+@pytest.mark.parametrize("in_flight", [False, True])
+def test_handover_does_not_evict_what_a_job_hands_over(in_flight):
+    """An output that a job hands over may already be in a rank's main
+    runner, before every rank has reported the job: no handover evicts it,
+    neither one of the same job (``in_flight=False``: the job hands over X
+    and H) nor another job's (``in_flight=True``: Y's job finishes while H's
+    is in flight). H is freeable, from an earlier job of another request."""
+    scheduler = _encoding_for_main({"max_jobs": 4, "multimodal_max_jobs": 2})
+    lane = scheduler.lane
+    manager = lane.encoder_cache_manager = EncoderCacheManager(cache_size=40)
+    if in_flight:
+        first, second = _images("first", ["Y"]), _images("second", ["H"])
+        assert lane.encode_first(first, 0) and lane.encode_first(second, 0)
+    else:
+        first = _images("first", ["X", "H"])
+        assert lane.encode_first(first, 0)
+    job_id = lane.job_of_request["first"]
+    _held(manager, ["H", "Z"], freeable={"H"})
+    assert manager.num_free_slots == 0
+
+    lane.update(LaneReport(finished={job_id}))
+    lane.promote(first, scheduler.kv_cache_manager)
+
+    assert "H" in manager.cached and "H" not in manager.freed
+    assert manager.cached["H"] == (set() if in_flight else {"first"})
+
+
 def test_image_takes_the_main_path_once_the_lane_is_off():
     """A lane that turned itself off (or never started) leaves no prompt
     waiting for it."""

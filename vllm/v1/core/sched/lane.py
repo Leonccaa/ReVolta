@@ -502,13 +502,31 @@ class PrefillLaneScheduler:
                 handover.append(i)
         return tuple(handover)
 
+    def _in_flight(self) -> dict[str, int]:
+        """The outputs that jobs not yet back on the main path hand over:
+        identifier to encoder embeddings."""
+        return {
+            state.request.mm_features[i].identifier: (
+                state.request.get_num_encoder_embeds(i)
+            )
+            for state in self.jobs.values()
+            for i in state.job.handover
+        }
+
     def _hand_over(self, state: _LaneJobState) -> None:
         """Register the outputs the job encoded for the main path, which
-        every rank's main runner has taken into its encoder cache."""
+        every rank's main runner has taken into its encoder cache. Neither
+        they nor what the jobs in flight hand over are evicted for them: a
+        rank may already hold such an output, and the eviction would reach it
+        after it."""
         manager = self.encoder_cache_manager
-        if manager is not None:
+        if manager is not None and state.job.handover:
+            features = state.request.mm_features
+            keep = self._in_flight().keys() | {
+                features[i].identifier for i in state.job.handover
+            }
             for input_id in state.job.handover:
-                manager.take_handover(state.request, input_id)
+                manager.take_handover(state.request, input_id, keep)
 
     def _fail(self, job_ids: set[int]) -> NoReturn:
         """A lane job failed on at least one rank: stop the engine. The

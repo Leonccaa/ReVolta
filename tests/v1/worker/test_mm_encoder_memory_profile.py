@@ -230,7 +230,6 @@ def runner_fixture(monkeypatch, cfg, registry, rank=0, **runner_kwargs):
         profile_num_tokens=8192,
         model=torch.nn.Module(),
         speculator=None,
-        main_step_workspace_bytes=0,
         pooling_runner=None,
         _dummy_run=dummy_run,
         _dummy_sampler_run=lambda _: events.append("sampler"),

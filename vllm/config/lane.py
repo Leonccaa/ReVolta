@@ -166,9 +166,9 @@ class PrefillLaneConfig:
     max_jobs: int | None = Field(default=None, ge=1)
     """Lane jobs in flight at the same time; the lane takes turns between
     them one forward at a time, so a short prompt does not wait for a long one
-    to finish. With more than one, long prompts queue for the lane instead of
-    falling back to the main path while it is busy, as they would queue on
-    the main path without the lane. Each job holds one of the scheduler's
+    to finish. A long prompt that comes while the lane holds max_jobs waits
+    for the lane at the head of the queue instead of falling back to the main
+    path (1: one long prompt at a time). Each job holds one of the scheduler's
     request slots, so max_num_seqs bounds them anyway; None (the default)
     leaves that as the only bound. More jobs take turns, so each long prompt's
     first token comes later; with Active Host KV each running job also

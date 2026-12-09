@@ -33,6 +33,8 @@ def _lane_scheduler(max_jobs=1, **kw):
         host_pool=pool,
         host_geometry=s.kv_cache_manager.admission_ledger.plan.geometry,
         host_spare=s._lane_hot_spare,
+        host_need=s._lane_hot_need,
+        main_busy=lambda: bool(s.running or s._inflight_prefills),
     )
     assert s.lane.unsupported_reason is None
     return s, pool
@@ -208,11 +210,13 @@ def test_lane_blocks_are_zeroed_with_the_step(monkeypatch):
     assert out.new_block_ids_to_zero == zero_lists[-1]
 
 
-def test_tight_pool_takes_the_normal_path_at_once():
+def test_tight_pool_fails_an_explicit_lane_at_start_up():
     """TP4/DCP2, MTP3: a GPU history pool with room for one max_model_len
     request and its floor. Lending hot slots first would leave the request
-    without room for its own IDs and floor every step; it runs on the normal
-    path instead."""
+    without room for its own IDs and floor every step, so the lane cannot
+    run beside such a request: an explicit lane fails at start-up (one the
+    profile enabled turns itself off), as long prompts never fall back to the
+    main path."""
     from tests.v1.core.long_context_kv_utils import mtp_specs
     from tests.v1.core.test_long_context_admission import (
         build,
@@ -264,19 +268,14 @@ def test_tight_pool_takes_the_normal_path_at_once():
     # The pool is sized for one request; a second request slot keeps the lane
     # on (it turns itself off under two), and the request still has the pool.
     config.scheduler_config.max_num_seqs = 2
-    s = Scheduler(
-        vllm_config=config,
-        kv_cache_config=generate_scheduler_kv_cache_config([kv]),
-        structured_output_manager=StructuredOutputManager(config),
-        block_size=16,
-        hash_block_size=16,
-    )
-    assert s.lane is not None and s.lane.unsupported_reason is None
-    (request,) = make_requests(1, geo.max_model_len - 100, 4, tag="tight")
-    s.add_request(request)
-    out = _step(s)
-    assert not out.lane_jobs and not s.host_history_pool._lane_lent
-    assert out.num_scheduled_tokens.get(request.request_id, 0) > 0
+    with pytest.raises(ValueError, match="Prefill lane cannot run"):
+        Scheduler(
+            vllm_config=config,
+            kv_cache_config=generate_scheduler_kv_cache_config([kv]),
+            structured_output_manager=StructuredOutputManager(config),
+            block_size=16,
+            hash_block_size=16,
+        )
 
 
 def test_planner_bills_the_lane_view_only_when_asked():
@@ -510,6 +509,43 @@ def test_with_no_job_running_a_short_region_takes_the_main_path():
     assert not out.lane_jobs
     assert request.request_id in out.num_scheduled_tokens
     assert s.lane.stats.main_path == {"hot region": 1}
+
+
+def test_an_idle_short_region_waits_while_the_main_path_runs():
+    """Long prompts always take the lane: with no lane job running and the
+    region short of one row's working set, a long prompt waits at the head
+    of the queue while main-path requests (which give blocks back) run, and
+    takes the main path only when nothing could free any."""
+    from tests.v1.core.test_long_context_admission import make_requests
+
+    s, pool = _lane_scheduler()
+    s.lane.host_spare = lambda request: 0
+    s.lane.main_busy = lambda: True
+    (request,) = make_requests(1, PROMPT, 4, tag="wait")
+    s.add_request(request)
+    out = _step(s)
+    assert not out.lane_jobs
+    assert request.request_id not in out.num_scheduled_tokens
+    assert request.status == RequestStatus.WAITING
+    assert not s.lane.stats.main_path
+    s.lane.main_busy = lambda: False
+    out = _step(s)
+    assert request.request_id in out.num_scheduled_tokens
+    assert s.lane.stats.main_path == {"hot region": 1}
+
+
+def test_shared_share_counts_the_region_after_the_requests_own_blocks():
+    """The shared mode's cap is a share of the region once the request's own
+    blocks (allocated after admission) have left it."""
+    s, pool = _lane_scheduler()
+    _shared(pool)
+    own = 40
+    s.lane.host_need = lambda request: own
+    s.lane.config.host_hot_lane_share = 0.25
+    cap = int(0.25 * (pool.num_donated() - own))
+    assert _working_set_ids(s) <= cap < int(0.25 * pool.num_donated())
+    request, job = _admit_shared(s, "own")
+    assert pool.num_lane_lent() == min(cap, _history_ids(s, request))
 
 
 def _history_ids(s, request):

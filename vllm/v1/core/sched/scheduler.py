@@ -499,6 +499,8 @@ class Scheduler(SchedulerInterface):
                 host_pool=self.host_history_pool,
                 host_geometry=ledger.plan.geometry if ledger is not None else None,
                 host_spare=self._lane_hot_spare,
+                host_need=self._lane_hot_need,
+                main_busy=lambda: bool(self.running or self._inflight_prefills),
             )
             self.lane.store_metrics = self.store_metrics
             reason = self.lane.hot_region_too_small()
@@ -1521,9 +1523,10 @@ class Scheduler(SchedulerInterface):
                     lane_end = self.lane.admit(request, num_computed_tokens)
                     lane_checked = True
                     if lane_end == LANE_WAIT:
-                        # The lane cannot take it yet (host KV hot region): it
-                        # waits for the lane at the head of the queue, and no
-                        # later request is admitted before it.
+                        # The lane cannot take it yet (lane full, or the host
+                        # KV hot region): it waits for the lane at the head of
+                        # the queue, and no later request is admitted before
+                        # it.
                         break
                     if self.lane.deferred:
                         # Images or video to encode wait for a lane slot.
@@ -4159,6 +4162,18 @@ class Scheduler(SchedulerInterface):
             apply_admission_cap=True,
         )
 
+    def _lane_hot_need(self, request: Request) -> int:
+        """History-pool blocks ``request`` still needs."""
+        pool = self.host_history_pool
+        assert pool is not None
+        coordinator = self.kv_cache_manager.coordinator
+        remaining = self._request_remaining_blocks_per_group(request)
+        return sum(
+            remaining[group_id]
+            for group_id in range(len(self.kv_cache_config.kv_cache_groups))
+            if coordinator.group_block_pool(group_id) is pool
+        )
+
     def _lane_hot_spare(self, request: Request) -> int:
         """DONATED history IDs above the floor that a lane job for
         ``request`` may borrow and still leave the history pool room for the
@@ -4167,17 +4182,10 @@ class Scheduler(SchedulerInterface):
         pool = self.host_history_pool
         ledger = self.kv_cache_manager.admission_ledger
         assert pool is not None and ledger is not None
-        coordinator = self.kv_cache_manager.coordinator
-        groups = [
-            group_id
-            for group_id in range(len(self.kv_cache_config.kv_cache_groups))
-            if coordinator.group_block_pool(group_id) is pool
-        ]
         need = sum(
-            self._request_remaining_blocks_per_group(r)[group_id]
+            self._lane_hot_need(r)
             for r in (request, *self._inflight_prefills)
             if not r.is_finished()
-            for group_id in groups
         )
         hot = ledger.plan.geometry.hot_reserve_groups(ledger.hot_tokens(request))
         floor = max(

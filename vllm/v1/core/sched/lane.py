@@ -153,6 +153,8 @@ class PrefillLaneScheduler:
         host_pool: HistoryBlockPool | None = None,
         host_geometry: LongContextGeometry | None = None,
         host_spare: Callable[[Request], int] | None = None,
+        host_need: Callable[[Request], int] | None = None,
+        main_busy: Callable[[], bool] | None = None,
     ) -> None:
         # Set by the first failed job; the engine stops on it.
         self._stopping = False
@@ -174,6 +176,12 @@ class PrefillLaneScheduler:
         self.host_pool = host_pool
         self.host_geometry = host_geometry
         self.host_spare = host_spare
+        # The request's own history-pool blocks (they leave the region once
+        # allocated), and whether the main path holds requests that will
+        # give blocks back.
+        self.host_need = host_need
+        self.main_busy = main_busy
+        self.max_model_len = vllm_config.model_config.max_model_len
         self._hot_ids: list[int] = []
         self.jobs: dict[int, _LaneJobState] = {}
         self.job_of_request: dict[str, int] = {}
@@ -270,18 +278,25 @@ class PrefillLaneScheduler:
         if len(running) >= self.max_jobs or (
             encodes and any(state.encodes for state in running)
         ):
+            # A long prompt waits for a lane slot at the head of the queue
+            # (long prompts always take the lane); one with images or video
+            # to encode waits beside the queue (deferred).
             self.deferred = encodes
-            return None if encodes else self._main_path(request, "lane full")
+            return None if encodes else LANE_WAIT
         if self.host_pool is not None:
             num_blocks = self._hot_blocks(request, end)
             if num_blocks is None:
-                # The hot region cannot lend what the job needs now. With jobs
-                # in flight (each holds IDs) it waits for them to return
-                # theirs; with none, waiting is not sure to free any (cached
-                # IDs and the request's own blocks may keep the region short
-                # for good), so it takes the main path. Start-up checked that
-                # the region can lend an idle lane one row's working set.
-                if any(not state.settled for state in self.jobs.values()):
+                # The hot region cannot lend what the job needs now. Long
+                # prompts always take the lane, so it waits at the head of the
+                # queue while something will give blocks back: lane jobs in
+                # flight (each holds IDs) or main-path requests (their blocks
+                # and hot floor). With neither, waiting frees nothing (cached
+                # IDs may keep the region short), so it takes the main path;
+                # start-up checked that an idle region lends one row's
+                # working set beside a max_model_len request's own blocks.
+                if any(not state.settled for state in self.jobs.values()) or (
+                    self.main_busy is not None and self.main_busy()
+                ):
                     return LANE_WAIT
                 return self._main_path(request, "hot region")
             self._hot_ids = self.host_pool.lend_lane(self._next_job_id, num_blocks)
@@ -327,8 +342,11 @@ class PrefillLaneScheduler:
             # All lane jobs together hold at most their share of the region.
             # Each job's borrowed slots are its partition (another job's go
             # back to the main path when that job settles).
+            # The share is of the region once the request's own blocks
+            # (allocated after admission) have left it.
             share = self.config.host_hot_lane_share
-            cap = int(share * (pool.num_donated() + lent))
+            own = self.host_need(request) if self.host_need is not None else 0
+            cap = int(share * max(0, pool.num_donated() + lent - own))
             num_blocks = min(num_blocks, max(0, cap - lent))
         if lent and num_blocks < history:
             return None
@@ -338,18 +356,37 @@ class PrefillLaneScheduler:
 
     def hot_region_too_small(self) -> str | None:
         """With host KV, at start-up: why the hot region cannot lend even an
-        idle lane one row's working set (every long prompt would take the
-        main path), else None. Shorter prompts do not take the lane."""
+        idle lane one row's working set beside a max_model_len request's own
+        blocks (such long prompts would take the main path), else None.
+        Shorter prompts do not take the lane."""
+        from vllm.models.qwen4_exp.nvidia.host_kv.planning import history_groups
+
         pool, geo = self.host_pool, self.host_geometry
         if pool is None:
             return None
         assert geo is not None
         k = pool.slots_per_block
-        lendable = pool.num_donated() - pool.floor_blocks()
-        what = f"{lendable} DONATED history IDs above the hot floor"
+        # A max_model_len request's history IDs and its ring ID.
+        own = (
+            -(
+                -history_groups(
+                    self.max_model_len,
+                    geo.dcp_world_size,
+                    geo.dcp_interleave,
+                    geo.hot_group_tokens,
+                )
+                // k
+            )
+            + 1
+        )
+        lendable = pool.num_donated() - pool.floor_blocks() - own
+        what = (
+            f"{pool.num_donated()} DONATED history IDs less the hot floor "
+            f"{pool.floor_blocks()} and a max_model_len request's {own}"
+        )
         if pool.shared_hot:
             share = self.config.host_hot_lane_share
-            cap = int(share * pool.num_donated())
+            cap = int(share * max(0, pool.num_donated() - own))
             if cap < lendable:
                 lendable = cap
                 what = f"host_hot_lane_share={share} of the region, {cap} IDs"

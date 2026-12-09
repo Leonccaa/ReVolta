@@ -4466,6 +4466,33 @@ def _qsa_sparse_launch_profile(
     return block_n, target_splits, partial_warps
 
 
+def sparse_splitk_workspace_bytes(
+    rows: int, heads: int, *, head_dim: int = 256, width: int = 2051
+) -> int:
+    """Largest FP32 partial output and LSE ``qsa_sparse_paged_attention``
+    allocates for a call of up to ``rows`` query rows of ``heads`` heads
+    (the split-K route, e.g. DCP rows the grouped page4 reader does not
+    take). No GPU needed.
+
+    The split count falls as the programs (rows x KV heads) grow and one
+    split writes the output directly, so the peak comes at some row count
+    below the largest; one KV head (the most splits) and the pre-Ampere
+    tile (the most tiles) bound every cache shape."""
+    peak = 0
+    for n in range(1, rows + 1):
+        block_n, target_splits, _ = _qsa_sparse_launch_profile(
+            n, 1 << (heads - 1).bit_length(), True
+        )
+        if target_splits == 1:
+            # Fewer splits only beyond here.
+            break
+        tiles = -(-width // block_n)
+        splits = min(1 << (tiles.bit_length() - 1), target_splits)
+        if splits > 1:
+            peak = max(peak, splits * n * heads * (head_dim + 1) * 4)
+    return peak
+
+
 def _use_sm70_qsa_two_warp_partial(
     num_query_tokens: int,
     group_size: int,

@@ -143,10 +143,16 @@ def union_gather_memory_bytes(
     reader's cached buffers and per-call row copies
     (``ops.qsa.page4_grouped_workspace_bytes``) and the DCP wrapper's FP16 slice
     output; they are billed here because the remap passes never reached
-    them. The ``passes`` arm allocates none of this.
+    them. DCP rows the grouped reader does not take run the split-K route,
+    whose FP32 partials (``ops.qsa.sparse_splitk_workspace_bytes``) are
+    billed beyond the grouped call's own transients. The ``passes`` arm
+    allocates none of this.
     """
-    # The reader's own formula, beside its allocations.
-    from vllm.models.qwen4_exp.nvidia.ops.qsa import page4_grouped_workspace_bytes
+    # The readers' own formulas, beside their allocations.
+    from vllm.models.qwen4_exp.nvidia.ops.qsa import (
+        page4_grouped_workspace_bytes,
+        sparse_splitk_workspace_bytes,
+    )
 
     if min(table_rows, table_tokens, max_tokens, max_requests, output_heads) < 1:
         raise ValueError("Invalid union-gather byte geometry")
@@ -173,6 +179,21 @@ def union_gather_memory_bytes(
             output_itemsize=output_itemsize,
         ),
     }
+    if dcp:
+        # Rows the grouped reader does not take (a call under its row floor,
+        # e.g. a short main step, or the rows past its whole groups) go to
+        # the split-K route, whose FP32 partials never coexist with the
+        # grouped call's own transients: bill what they take beyond those.
+        grouped_call = (
+            bill["grouped_slice_output"]
+            + bill["grouped_row_copies"]
+            + bill["grouped_reorder"]
+        )
+        bill["splitk_partials"] = max(
+            0,
+            sparse_splitk_workspace_bytes(max_tokens, output_heads, head_dim=head_dim)
+            - grouped_call,
+        )
     return bill
 
 

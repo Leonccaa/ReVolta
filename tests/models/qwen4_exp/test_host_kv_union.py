@@ -874,6 +874,8 @@ def test_union_bill_items(monkeypatch):
         "grouped_scratch": 8192 * 6 * 256 * (2 + 4),
         "grouped_row_copies": 8192 * 6 * 256 * 2,
         "grouped_reorder": 8192 * 6 * 4,
+        # The grouped call's transients exceed any split-K call's partials.
+        "splitk_partials": 0,
     }
     # Production geometry: about 253 MiB, 406 history IDs of 655,832 B.
     assert -(-sum(bill.values()) // 655_832) == 406
@@ -942,6 +944,43 @@ def test_union_bill_matches_the_grouped_reader_shapes(monkeypatch, rows, heads, 
     assert workspace == bill["grouped_plan_workspace"]
     assert held(qsa._SM70_QSA_GROUPED_PAGE4_SCRATCH) == bill["grouped_scratch"]
     assert copies == bill["grouped_row_copies"]
+
+
+def test_dcp_bill_holds_split_k_partials_of_a_short_step(monkeypatch):
+    """A DCP step under the grouped reader's row floor (255 rows of a
+    256-token main step: 248 in whole groups) runs split-K with eight
+    splits of FP32 partial output and LSE: 24 MiB at H12, 16 MiB at H8."""
+    from vllm.models.qwen4_exp.nvidia.host_kv.budget import (
+        union_gather_memory_bytes,
+    )
+    from vllm.models.qwen4_exp.nvidia.ops import qsa
+
+    monkeypatch.setenv("VLLM_SM70_QSA_GROUPED_LPT", "1")
+    for heads, mib in ((12, 24), (8, 16)):
+        partials = qsa.sparse_splitk_workspace_bytes(255, heads)
+        assert partials == 8 * 255 * heads * 257 * 4
+        assert round(partials / (1 << 20)) == mib
+        bill = union_gather_memory_bytes(
+            table_rows=2,
+            table_tokens=1 << 15,
+            max_tokens=255,
+            max_requests=2,
+            output_heads=heads,
+            head_dim=256,
+            dcp_world_size=2,
+        )
+        grouped_call = (
+            bill["grouped_slice_output"]
+            + bill["grouped_row_copies"]
+            + bill["grouped_reorder"]
+        )
+        assert bill["splitk_partials"] + grouped_call == partials
+    # Past 512 rows one split writes the output directly: the peak stays.
+    assert qsa.sparse_splitk_workspace_bytes(8192, 12) == (
+        qsa.sparse_splitk_workspace_bytes(512, 12)
+    )
+    block_n, splits, _ = qsa._qsa_sparse_launch_profile(1024, 16, True)
+    assert splits == 1
 
 
 def test_dcp_bill_holds_the_lpt_reorder(monkeypatch):

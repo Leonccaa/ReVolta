@@ -1485,18 +1485,6 @@ class Scheduler(SchedulerInterface):
                     num_new_local_computed_tokens = 0
                     num_computed_tokens = request.num_computed_tokens
 
-                # Use the KV frontier for both new and resumed requests.
-                if (
-                    self.ec_connector is not None
-                    and request.mm_features
-                    and not self.ec_connector.ensure_cache_available(
-                        request, num_computed_tokens
-                    )
-                ):
-                    request_queue.pop_request()
-                    step_skipped_waiting.prepend_request(request)
-                    continue
-
                 encoder_inputs_to_schedule = None
                 external_load_encoder_input = []
                 new_encoder_compute_budget = encoder_compute_budget
@@ -1521,6 +1509,28 @@ class Scheduler(SchedulerInterface):
                         # waits for the lane at the head of the queue, and no
                         # later request is admitted before it.
                         break
+                    if self.lane.deferred:
+                        # Images or video to encode wait for a lane slot.
+                        request_queue.pop_request()
+                        step_skipped_waiting.prepend_request(request)
+                        continue
+
+                # Use the KV frontier for both new and resumed requests. After
+                # the lane's decision: a request waiting for the lane does not
+                # fetch its encoder outputs before it can use them.
+                if (
+                    self.ec_connector is not None
+                    and request.mm_features
+                    and not self.ec_connector.ensure_cache_available(
+                        request, num_computed_tokens
+                    )
+                ):
+                    if lane_end is not None:
+                        assert self.lane is not None
+                        self.lane.withdraw()
+                    request_queue.pop_request()
+                    step_skipped_waiting.prepend_request(request)
+                    continue
                 # Blocks are allocated now; their tokens are computed later.
                 parked = load_kv_async or lane_end is not None
 
@@ -1797,6 +1807,13 @@ class Scheduler(SchedulerInterface):
                             self.lane.mamba_align,
                         ),
                         lane_end,
+                        ec_metadata=(
+                            self.ec_connector.build_lane_meta(
+                                request, num_computed_tokens, lane_end
+                            )
+                            if self.ec_connector is not None
+                            else None
+                        ),
                     )
                     self._inflight_prefills.add(request)
                     continue

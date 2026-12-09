@@ -29,9 +29,9 @@ The lane cannot run at start-up, with the reason in the log or the error, when:
 - its chunks would be under 257 tokens (`--max-num-batched-tokens` or `chunk_tokens` too small);
 - the KV cache would not hold one `--max-model-len` request with the lane;
 - after the KV cache is allocated, less than the lane's activation peak plus `post_kv_reserve_mib` is free, or the lane needs more than it set aside (the log gives the value to set);
-- a setting it does not cover is on: the PLE CPU offload worker (`VLLM_PLE_CPU_OFFLOAD=1` or the PLE disk cascade; support is planned), a KV connector other than the OffloadingConnector, the long-context KV mode with the main K/V on the GPU, the host KV static hot pool, the SM70 FP8 visible dense prefill MM, online QPN8, AWQ g128 exact-dense prefill, or a draft method other than MTP and DFlash.
+- a setting it does not cover is on: a KV connector other than the OffloadingConnector, the long-context KV mode with the main K/V on the GPU, the host KV static hot pool, the SM70 FP8 visible dense prefill MM, online QPN8, AWQ g128 exact-dense prefill, or a draft method other than MTP and DFlash.
 
-None of these is on in the default configurations; the published Flash-Next AWQ checkpoints are g32. Multimodal requests, prompt embeddings, pooling and requests with prompt logprobs always take the main path.
+None of these is on in the default configurations; the published Flash-Next AWQ checkpoints are g32. With the PLE CPU offload worker (`VLLM_PLE_CPU_OFFLOAD=1`, the table in its memory or on disk) the lane runs and is experimental; see [Whole PLE table on disk](known-limits.md#whole-ple-table-on-disk-experimental). Multimodal requests, prompt embeddings, pooling and requests with prompt logprobs always take the main path.
 
 ### A lane job that fails stops the server
 

@@ -74,6 +74,7 @@ def test_kernel_prefill_warmup_runs_default_batch_and_extra_profile(
             max_num_seqs=4,
             max_num_batched_tokens=128,
         ),
+        profile_num_tokens=128,
         max_model_len=64,
         compilation_config=SimpleNamespace(
             static_forward_context={
@@ -182,6 +183,7 @@ def test_long_warmup_reserves_global_dcp_blocks(
         num_speculative_steps=0,
         hc_sp_min_tokens=1,
         scheduler_config=SimpleNamespace(max_num_seqs=1, max_num_batched_tokens=8192),
+        profile_num_tokens=8192,
         max_model_len=16384,
         compilation_config=SimpleNamespace(static_forward_context={}),
         kv_cache_config=SimpleNamespace(kv_cache_groups=groups, num_blocks=32),
@@ -321,6 +323,7 @@ def test_warmup_numbers_block_ids_per_block_space(
         dcp_size=1,
         num_speculative_steps=4,
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=128),
+        profile_num_tokens=128,
         max_model_len=64,
         compilation_config=SimpleNamespace(static_forward_context={}),
         kv_cache_config=SimpleNamespace(
@@ -399,6 +402,7 @@ def _host_kv_runner(
         dcp_size=1,
         num_speculative_steps=4,
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=256),
+        profile_num_tokens=256,
         max_model_len=256,
         compilation_config=SimpleNamespace(
             static_forward_context={
@@ -676,6 +680,7 @@ def test_warmup_without_host_kv_attaches_no_steps(
         dcp_size=1,
         num_speculative_steps=4,
         scheduler_config=SimpleNamespace(max_num_seqs=4, max_num_batched_tokens=128),
+        profile_num_tokens=128,
         max_model_len=64,
         compilation_config=SimpleNamespace(static_forward_context={}),
         kv_cache_config=SimpleNamespace(
@@ -723,6 +728,7 @@ def _dflash_runner(
             max_num_seqs=4,
             max_num_batched_tokens=max_num_batched_tokens,
         ),
+        profile_num_tokens=max_num_batched_tokens,
         max_model_len=256,
         compilation_config=SimpleNamespace(static_forward_context={}),
         kv_cache_config=SimpleNamespace(
@@ -872,6 +878,7 @@ def _mtp_runner(sm70_sparse_target_sampling: bool | str, method: str = "mtp") ->
             max_num_seqs=4,
             max_num_batched_tokens=128,
         ),
+        profile_num_tokens=128,
         max_model_len=128,
         compilation_config=SimpleNamespace(static_forward_context={}),
         kv_cache_config=SimpleNamespace(

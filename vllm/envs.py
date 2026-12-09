@@ -23,6 +23,7 @@ if TYPE_CHECKING:
     VLLM_SM70_HMX8_CE_ALLOW_NVLINK: bool = False
     VLLM_SM70_HMX8_CE_MIN_BYTES: int | None = None
     VLLM_SM70_HMX8_CE_PIX_ORDER: str | None = None
+    VLLM_SM70_HMX8_CE_SCATTER: bool = True
     VLLM_SM70_HMX8_CE_STREAM_MEM_OPS: bool = True
     VLLM_CPU_CI_ENV: str | None = None
     VLLM_CPU_SIM_MULTI_NUMA: str | None = None
@@ -7998,6 +7999,22 @@ environment_variables: dict[str, Callable[[], Any]] = {
         declared_default="None",
         effective_default="None",
         automatic_conditions=("Never enabled automatically; opt-in only.",),
+        acceleration_paths=("SM70 collectives",),
+        user_visible=True,
+    ),
+    "VLLM_SM70_HMX8_CE_SCATTER": env_var(
+        lambda: bool(int(os.getenv("VLLM_SM70_HMX8_CE_SCATTER", "1"))),
+        description=(
+            "Route eager FP16 sequence-parallel reduce-scatter and all-gather "
+            "of the TP group through SM70 H-MX8-CE as well (set 0 to keep "
+            "them on NCCL and compress all-reduce only)."
+        ),
+        category="configuration",
+        declared_default="True",
+        effective_default="True",
+        automatic_conditions=(
+            "Active when SM70 H-MX8-CE is enabled (VLLM_SM70_HMX8_CE_ALLREDUCE=1).",
+        ),
         acceleration_paths=("SM70 collectives",),
         user_visible=True,
     ),
@@ -20813,6 +20830,7 @@ def compile_factors(speculative_config: Any = None) -> dict[str, object]:
         "VLLM_SM70_HMX8_CE_ALLOW_NVLINK",
         "VLLM_SM70_HMX8_CE_MIN_BYTES",
         "VLLM_SM70_HMX8_CE_PIX_ORDER",
+        "VLLM_SM70_HMX8_CE_SCATTER",
         "VLLM_SM70_HMX8_CE_STREAM_MEM_OPS",
         # Scheduler/KV planning only; never changes compiled code.
         "VLLM_SM70_HOST_KV_STATIC_HOT_POOL",

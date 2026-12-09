@@ -1371,6 +1371,14 @@ TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _custom_ar), custom_ar) {
       "sm70_hmx8_ce_all_reduce(int handle, Tensor inp, Tensor! out) -> ()");
   custom_ar.impl("sm70_hmx8_ce_all_reduce", torch::kCUDA,
                  &sm70_hmx8_ce_all_reduce);
+  custom_ar.def(
+      "sm70_hmx8_ce_reduce_scatter(int handle, Tensor inp, Tensor! out) -> ()");
+  custom_ar.impl("sm70_hmx8_ce_reduce_scatter", torch::kCUDA,
+                 &sm70_hmx8_ce_reduce_scatter);
+  custom_ar.def(
+      "sm70_hmx8_ce_all_gather(int handle, Tensor inp, Tensor! out) -> ()");
+  custom_ar.impl("sm70_hmx8_ce_all_gather", torch::kCUDA,
+                 &sm70_hmx8_ce_all_gather);
   custom_ar.def("dispose_sm70_hmx8_ce", &dispose_sm70_hmx8_ce);
 #ifdef USE_ROCM
   // Quick Reduce all-reduce kernels

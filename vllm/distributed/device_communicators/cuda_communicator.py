@@ -650,10 +650,24 @@ class CudaCommunicator(DeviceCommunicatorBase):
             return gathered.movedim(0, dim).reshape(
                 size[:dim] + (self.world_size * size[dim],) + size[dim + 1 :]
             )
+        # Stand-in communicators in tests carry only the fields they exercise.
+        sm70_hmx8_ce = getattr(self, "sm70_hmx8_ce", None)
+        if sm70_hmx8_ce is not None and sm70_hmx8_ce.should_use_all_gather(input_, dim):
+            # Eager sequence-parallel prefill: large FP16 hidden states.
+            out = sm70_hmx8_ce.all_gather(input_)
+            _trace_all_reduce_path(self, "sm70_hmx8_ce_all_gather", input_)
+            return out
         return super().all_gather(input_, dim)
 
     def reduce_scatter(self, input_: torch.Tensor, dim: int = -1):
         world_size = self.world_size
+        sm70_hmx8_ce = getattr(self, "sm70_hmx8_ce", None)
+        if sm70_hmx8_ce is not None and sm70_hmx8_ce.should_use_reduce_scatter(
+            input_, dim
+        ):
+            out = sm70_hmx8_ce.reduce_scatter(input_)
+            _trace_all_reduce_path(self, "sm70_hmx8_ce_reduce_scatter", input_)
+            return out
         pynccl_comm = self.pynccl_comm
         assert pynccl_comm is not None
         if dim < 0:

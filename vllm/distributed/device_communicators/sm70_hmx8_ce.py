@@ -188,6 +188,11 @@ class Sm70Hmx8CeCommunicator:
         self._handle = 0
         self.ipc_ptrs: list[int] | None = None
         self._comm_stream: torch.cuda.Stream | None = None
+        # Sequence-parallel prefill reduces with reduce-scatter and all-gather
+        # instead of all-reduce; an older extension has no kernels for them.
+        self.scatter_enabled = (
+            envs.VLLM_SM70_HMX8_CE_SCATTER and ops.supports_sm70_hmx8_ce_scatter()
+        )
 
         buf_size = ops.sm70_hmx8_ce_buffer_size()
         with torch.accelerator.device_index(device.index):
@@ -198,11 +203,13 @@ class Sm70Hmx8CeCommunicator:
         self.disabled = False
         logger.info(
             "SM70 H-MX8-CE Copy-Engine all-reduce enabled "
-            "(TP%d, pix_order=%s, pcie=x%d, min_bytes=%d, workspace=%.2f MiB/GPU).",
+            "(TP%d, pix_order=%s, pcie=x%d, min_bytes=%d, "
+            "reduce_scatter/all_gather=%s, workspace=%.2f MiB/GPU).",
             world_size,
             pix_order,
             link_width,
             min_bytes,
+            "on" if self.scatter_enabled else "off",
             buf_size / (1024 * 1024),
         )
 
@@ -281,6 +288,48 @@ class Sm70Hmx8CeCommunicator:
             inp = inp.contiguous()
         out = torch.empty_like(inp)
         ops.sm70_hmx8_ce_all_reduce(self._handle, inp, out)
+        return out
+
+    def _should_use_parts(self, part_numel: int, inp: torch.Tensor, dim: int) -> bool:
+        """Common gate of reduce-scatter and all-gather along ``dim``: eager
+        float16 hidden states, one 64-aligned part per rank along dim 0."""
+        if self.disabled or self._handle == 0 or not self.scatter_enabled:
+            return False
+        if inp.dtype != torch.float16 or not inp.is_cuda or inp.dim() != 2:
+            return False
+        if dim not in (0, -2):
+            return False
+        if torch.cuda.is_current_stream_capturing():
+            return False
+        # The threshold applies to the full tensor, as for all-reduce.
+        if part_numel * self.world_size * inp.element_size() < self.min_bytes:
+            return False
+        return part_numel > 0 and part_numel % 64 == 0
+
+    def should_use_reduce_scatter(self, inp: torch.Tensor, dim: int) -> bool:
+        if inp.dim() != 2 or inp.shape[0] % self.world_size != 0:
+            return False
+        return self._should_use_parts(inp.numel() // self.world_size, inp, dim)
+
+    def should_use_all_gather(self, inp: torch.Tensor, dim: int) -> bool:
+        return self._should_use_parts(inp.numel(), inp, dim)
+
+    def reduce_scatter(self, inp: torch.Tensor) -> torch.Tensor:
+        """Rows ``[r * n, (r + 1) * n)`` of ``inp`` are meant for rank ``r``;
+        returns the sum over ranks of this rank's rows."""
+        if not inp.is_contiguous() or (inp.data_ptr() % 4) != 0:
+            inp = inp.contiguous()
+        out = inp.new_empty((inp.shape[0] // self.world_size, inp.shape[1]))
+        ops.sm70_hmx8_ce_reduce_scatter(self._handle, inp, out)
+        return out
+
+    def all_gather(self, inp: torch.Tensor) -> torch.Tensor:
+        """The ranks' inputs one after another along dim 0, bitwise the same
+        on every rank (this rank's own rows are the decoded packet too)."""
+        if not inp.is_contiguous() or (inp.data_ptr() % 4) != 0:
+            inp = inp.contiguous()
+        out = inp.new_empty((inp.shape[0] * self.world_size, inp.shape[1]))
+        ops.sm70_hmx8_ce_all_gather(self._handle, inp, out)
         return out
 
     def get_comm_stream(self) -> torch.cuda.Stream:

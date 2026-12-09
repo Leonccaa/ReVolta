@@ -3458,6 +3458,24 @@ def sm70_hmx8_ce_all_reduce(handle: int, inp: torch.Tensor, out: torch.Tensor) -
     _custom_ar_owner_namespace().sm70_hmx8_ce_all_reduce(handle, inp, out)
 
 
+def supports_sm70_hmx8_ce_scatter() -> bool:
+    owner = _custom_ar_owner_namespace()
+    return all(
+        hasattr(owner, name)
+        for name in ("sm70_hmx8_ce_reduce_scatter", "sm70_hmx8_ce_all_gather")
+    )
+
+
+def sm70_hmx8_ce_reduce_scatter(
+    handle: int, inp: torch.Tensor, out: torch.Tensor
+) -> None:
+    _custom_ar_owner_namespace().sm70_hmx8_ce_reduce_scatter(handle, inp, out)
+
+
+def sm70_hmx8_ce_all_gather(handle: int, inp: torch.Tensor, out: torch.Tensor) -> None:
+    _custom_ar_owner_namespace().sm70_hmx8_ce_all_gather(handle, inp, out)
+
+
 def dispose_sm70_hmx8_ce(handle: int) -> None:
     _custom_ar_owner_namespace().dispose_sm70_hmx8_ce(handle)
 

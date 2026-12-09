@@ -912,6 +912,10 @@ fptr_t init_sm70_hmx8_ce(const std::vector<int64_t>& fake_ipc_ptrs,
                          int64_t rank, const std::vector<int64_t>& pix_order);
 void sm70_hmx8_ce_all_reduce(fptr_t handle, torch::Tensor& inp,
                              torch::Tensor& out);
+void sm70_hmx8_ce_reduce_scatter(fptr_t handle, torch::Tensor& inp,
+                                 torch::Tensor& out);
+void sm70_hmx8_ce_all_gather(fptr_t handle, torch::Tensor& inp,
+                             torch::Tensor& out);
 void dispose_sm70_hmx8_ce(fptr_t handle);
 
 #ifdef USE_ROCM

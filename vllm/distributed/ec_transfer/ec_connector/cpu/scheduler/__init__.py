@@ -255,7 +255,9 @@ class ECCPUScheduler:
             candidates = []
             for i, feature in enumerate(request.mm_features):
                 pos = feature.mm_position
-                if pos.offset + pos.length <= num_computed_tokens:
+                if pos.offset + pos.length <= num_computed_tokens or not self._caches(
+                    feature
+                ):
                     continue
                 try:
                     blocks = self._num_blocks(self._producer_shape(feature))
@@ -614,6 +616,14 @@ class ECCPUScheduler:
         block_size = self._region.block_size_bytes
         return (size_bytes + block_size - 1) // block_size
 
+    def _caches(self, feature: "MultiModalFeatureSpec") -> bool:
+        """Whether this producer caches ``feature``'s output: only a modality
+        it measured at startup. One with a limit of 0 is not measured, and its
+        embedding inputs (``--enable-mm-embeds``) pass through uncached."""
+        assert self._vllm_config.ec_transfer_config is not None
+        widths = self._vllm_config.ec_transfer_config.mm_encoder_output_widths
+        return feature.modality in widths
+
     def _producer_shape(self, feature: "MultiModalFeatureSpec") -> tuple[int, int]:
         return (
             feature.mm_position.get_num_embeds(),
@@ -650,7 +660,11 @@ class ECCPUScheduler:
         """Allocate CPU blocks for an output not in the CPU cache, to be saved
         by the main runner's step, or by a prefill lane job (``saves``)."""
         mm_hash = feature.identifier
-        if self._is_producer and self._cache.get(mm_hash) is None:
+        if (
+            self._is_producer
+            and self._caches(feature)
+            and self._cache.get(mm_hash) is None
+        ):
             shape = self._producer_shape(feature)
             entry = self._cache.alloc(mm_hash, self._num_blocks(shape), shape)
             if entry is not None:

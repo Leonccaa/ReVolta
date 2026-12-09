@@ -67,6 +67,7 @@ def _make_scheduler(
     *,
     ec_role: ECRole = "ec_both",
     tensor_parallel_size=1,
+    encoder_output_widths=None,
 ) -> ECCPUScheduler:
     region = ECSharedRegion(
         engine_id=str(uuid.uuid4()),
@@ -79,6 +80,7 @@ def _make_scheduler(
         create_ec_vllm_config(
             ec_role=ec_role,
             tensor_parallel_size=tensor_parallel_size,
+            encoder_output_widths=encoder_output_widths,
         )
     )
 
@@ -704,4 +706,21 @@ def test_save_is_not_readable_until_its_copy_completes(monkeypatch):
     s.update_connector_output(_WorkerOutput(saves=["a"]))
     s.update_state_after_alloc(_Request([_Feature("a", length=2)]), 0)
     assert "a" in s.build_connector_meta(scheduler_step()).loads
+    s.shutdown()
+
+
+def test_unmeasured_modality_passes_through_uncached(monkeypatch):
+    """With video limited to 0 and --enable-mm-embeds, video embedding inputs
+    are valid, but the producer measured no video width: they pass through
+    uncached instead of failing the request."""
+    s = _make_scheduler(monkeypatch, encoder_output_widths={"image": 32})
+    video = _Feature("v", length=2)
+    video.modality = "video"
+    req = _Request([video, _image("i", 2, 2)])
+    assert s.can_admit(req, 0) is True
+    assert s.ensure_cache_available(req, 0) is True
+    assert s.take_unavailable_requests() == set()
+    s.update_state_after_alloc(req, 0)
+    s.update_state_after_alloc(req, 1)
+    assert set(s.build_connector_meta(scheduler_step()).saves) == {"i"}
     s.shutdown()

@@ -259,7 +259,7 @@ class PrefillLaneScheduler:
         if self._full(encodes) or not self._has_room(
             request, self._handover(request, end)
         ):
-            self.deferred = encodes
+            self._wait(request, encodes)
             return None
         if self.host_pool is not None:
             num_blocks = self._hot_blocks(request, end)
@@ -279,18 +279,23 @@ class PrefillLaneScheduler:
         )
 
     def _has_room(self, request: Request, handover: tuple[int, ...]) -> bool:
-        """Whether the main path's encoder cache can take a job's handover
-        besides what the jobs in flight hand over: in free slots and in
-        entries that may be evicted for it. Else the job waits, as for a lane
-        slot, until the main path frees what it has computed. A job may
-        exceed the cache when the cache holds nothing in use and no job is in
-        flight (one prompt's outputs may not fit), so the excess stays within
-        one prompt's outputs, as the lane's memory profile counts."""
-        if not handover:
-            return True
+        """Whether the main path's encoder cache can take a job's handover,
+        and the entries the request holds once it goes ahead, besides what
+        the jobs in flight hand over: in free slots and in entries that may
+        be evicted for it. Else the request waits, as for a lane slot, until
+        the main path frees what it has computed. A job may exceed the cache
+        when the cache holds nothing in use and no job is in flight (one
+        prompt's outputs may not fit), so the excess stays within one
+        prompt's outputs, as the lane's memory profile counts."""
         manager = self.encoder_cache_manager
-        assert manager is not None
+        if manager is None:
+            return True
         in_flight = self._in_flight()
+        # The request holds its cached inputs once it goes ahead: not room,
+        # and not to be taken from what a job in flight was counted on.
+        own = {feature.identifier for feature in request.mm_features}
+        if not handover and not (in_flight and own & manager.freeable.keys()):
+            return True
         if not in_flight and not any(manager.cached.values()):
             return True
         num_embeds = sum(
@@ -298,8 +303,6 @@ class PrefillLaneScheduler:
             for i in handover
             if request.mm_features[i].identifier not in in_flight
         )
-        # The request holds its cached inputs once it goes ahead: not room.
-        own = {feature.identifier for feature in request.mm_features}
         room = manager.num_free_slots + sum(
             n
             for mm_hash, n in manager.freeable.items()
@@ -310,6 +313,15 @@ class PrefillLaneScheduler:
         )
         return num_embeds <= room - pending
 
+    def _wait(self, request: Request, encodes: bool) -> None:
+        """The request waits for the lane. It holds no encoder output while
+        it waits (a preempted request may hold some from a job that only
+        encoded): it takes them again when it goes ahead, so it does not keep
+        the room it waits for."""
+        self.deferred = encodes
+        if encodes and self.encoder_cache_manager is not None:
+            self.encoder_cache_manager.free(request)
+
     def encode_first(self, request: Request, num_computed_tokens: int) -> bool:
         """When the lane encodes for the main path, a request the lane does
         not prefill has it encode instead of the main path: True when the
@@ -319,19 +331,19 @@ class PrefillLaneScheduler:
         waits for the lane first), and goes back to its status once every
         rank has reported the job. Otherwise the request keeps the outputs it
         needs in that cache, so none is evicted before the main path reaches
-        it."""
+        it. Either way it first waits (True, ``deferred``) while the cache
+        lacks room for that beside the jobs in flight."""
         self.deferred = False
         manager = self.encoder_cache_manager
         if manager is None or self.unsupported_reason is not None:
             return False
         handover = self._handover(request, num_computed_tokens)
-        if not handover:
-            self._hold_cached(request, num_computed_tokens)
-            return False
-        if self._full(True) or not self._has_room(request, handover):
-            self.deferred = True
+        if (handover and self._full(True)) or not self._has_room(request, handover):
+            self._wait(request, True)
             return True
         self._hold_cached(request, num_computed_tokens)
+        if not handover:
+            return False
         new_req = NewRequestData.from_request(request, ())
         new_req.num_computed_tokens = num_computed_tokens
         job = LaneJob(

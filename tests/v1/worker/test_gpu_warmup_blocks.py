@@ -1062,6 +1062,8 @@ def test_mixed_warmup_fits_the_model_length_and_the_batch_budget(
     runner = _mtp_runner(False)
     runner.max_model_len = max_model_len
     runner.scheduler_config.max_num_batched_tokens = budget
+    # The main path's profiled step, which the warm-ups stay within.
+    runner.profile_num_tokens = budget
     executions: list[Any] = []
     monkeypatch.setattr(torch.accelerator, "synchronize", lambda: None)
 

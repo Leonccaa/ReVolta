@@ -3780,6 +3780,7 @@ def _plan_long_context_kv(
         min(memory for _, memory in workers),
         vllm_config.scheduler_config.max_num_seqs,
         lane_chunk_tokens=prefill_lane_chunk_tokens(vllm_config),
+        reader_reserved=vllm_config.cache_config.kv_cache_memory_bytes is None,
     )
     validate_long_context_plan(plan)
     return plan

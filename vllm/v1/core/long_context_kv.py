@@ -765,6 +765,7 @@ def plan_long_context_capacity(
     *,
     main_kv_on_gpu: bool | None = None,
     lane_chunk_tokens: int = 0,
+    reader_reserved: bool = True,
 ) -> LongContextCapacityPlan:
     """Split one worker's KV budget and the configured pools into domains.
 
@@ -772,7 +773,10 @@ def plan_long_context_capacity(
     (see ``LongContextCapacityPlan.main_kv_on_gpu``); None follows
     ``settings.main_kv_placement``. ``lane_chunk_tokens`` (the prefill
     lane's largest chunk, 0 without the lane) bills the lane's host-history
-    view and its union-gather transients (shared region only)."""
+    view and its union-gather transients (shared region only).
+    ``reader_reserved``: the budget already took the main path's grouped
+    plan, which profiling creates (a budget measured by profiling; not one
+    fixed by kv_cache_memory_bytes)."""
     lane_view = lane_chunk_tokens > 0 and _shared_region_enabled(geometry)
     if main_kv_on_gpu is None:
         main_kv_on_gpu = settings.main_kv_placement == "gpu"
@@ -802,9 +806,12 @@ def plan_long_context_capacity(
         # selection-union gather union windows: page-size-4 table, window output copies
         # and the
         # grouped workspace growth are prefill transients next to staging.
-        # The main path's grouped plan is made when profiling, before this
-        # budget (GPUModelRunner.profile_run): not billed twice.
-        staging += union_gather_bytes(geometry, max_num_seqs, grouped_plan=False)
+        # The main path's grouped plan is made when profiling, before a
+        # profiled budget (GPUModelRunner.profile_run): not billed twice. A
+        # budget fixed by kv_cache_memory_bytes leaves it out, so bill it.
+        staging += union_gather_bytes(
+            geometry, max_num_seqs, grouped_plan=not reader_reserved
+        )
         if lane_view:
             # The lane view's own transients, beside the main path's: one
             # request of one lane chunk.

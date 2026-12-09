@@ -666,6 +666,11 @@ def test_union_bills_the_main_grouped_plan_once():
     assert plan_bytes > 0
     assert plan.staging_bytes == full - plan_bytes
     assert union_gather_bytes(geo, 8, grouped_plan=False) == full - plan_bytes
+    # A budget fixed by kv_cache_memory_bytes did not take it: billed here.
+    fixed = plan_long_context_capacity(
+        settings, geo, GPU_BUDGET, 8, reader_reserved=False
+    )
+    assert fixed.staging_bytes == full
 
 
 def test_capacity_table_headlines():

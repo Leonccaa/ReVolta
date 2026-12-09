@@ -105,6 +105,7 @@ from ..common.ple import (
     copy_ple_embedding_shard_,
     copy_ple_embedding_shard_tiers_,
     kv_cache_bytes_for_max_model_len,
+    numa_host_memory,
     plan_ple_disk_segments,
     plan_ple_placement,
     ple_cascade_configured,
@@ -636,45 +637,58 @@ def _should_use_pinned_host_ple(
     return capability is not None and capability.major < 8
 
 
-def full_ple_bytes_per_rank(config: VllmConfig) -> int:
-    """Return the unallocated PLE table bytes on one PLE worker.
-
-    FP8 tables take one byte per value; unquantized checkpoints are held in
-    the model dtype (see Qwen4ExpPinnedHostEmbedding).
-    """
+def ple_host_table_bytes_per_rank(
+    config: VllmConfig, budget: int | None
+) -> tuple[int, int]:
+    """Return required pinned bytes and a separate warning-only upper bound."""
     from vllm.model_executor.layers.quantization.modelopt import (
         ModelOptMixedPrecisionConfig,
     )
 
     text = config.model_config.hf_text_config
-    if (
-        ple_offload_enabled(config)
-        or envs.VLLM_PLE_DISK_OFFLOAD
-        or getattr(text, "ple_embedding_dtype", None) == "nvfp4"
-        or not _should_use_pinned_host_ple(text, device_id=0)
-    ):
-        return 0
+    storage = str(getattr(text, "ple_embedding_dtype", "")).removeprefix("torch.")
+    cascade = config.kernel_config.ple_disk_cascade_active
+    hybrid = envs.VLLM_SM70_QWEN38_HYBRID_PLE
+    remote_only = (ple_offload_enabled(config) or envs.VLLM_PLE_DISK_OFFLOAD) and not (
+        hybrid or cascade
+    )
+    uses_cap = not remote_only and storage != "nvfp4"
+    if uses_cap and not cascade and not _should_use_pinned_host_ple(text, device_id=0):
+        return 0, 0
+
+    quant = config.quant_config
+    # The loader applies its prefix mapping before choosing each layer's
+    # quantization method. Without forced FP8, use model dtype as an upper
+    # bound when the checkpoint can mix FP8 and unquantized PLE layers.
+    mixed_dtype = storage != "float8_e4m3fn" and (
+        isinstance(quant, ModelOptMixedPrecisionConfig)
+        or isinstance(quant, Fp8Config)
+        and quant.is_checkpoint_fp8_serialized
+    )
     heads = (text.ngram_size - 1) * text.heads_per_ngram
-    rows = sum(
+    head_dim = text.ple_embed_dim // heads
+    model_dtype = cast(torch.dtype, config.model_config.dtype)
+    element_size = 1 if storage == "float8_e4m3fn" or cascade else model_dtype.itemsize
+    row_bytes = head_dim * element_size
+    tp_size = config.parallel_config.tensor_parallel_size
+    rows = (
         pad_vocab_size(
             sum(_ngram_vocab_sizes(text.ngram_vocab_size_base, heads, layer)),
             text.make_ngram_vocab_size_divisible_by,
         )
+        // tp_size
         for layer in range(len(set(text.ple_layer_ids)))
     )
-    fp8 = str(getattr(text, "ple_embedding_dtype", "")).removeprefix(
-        "torch."
-    ) == "float8_e4m3fn" or isinstance(
-        config.quant_config, (Fp8Config, ModelOptMixedPrecisionConfig)
-    )
-    # ModelConfig resolves its dtype string to a torch.dtype on init.
-    element_size = 1 if fp8 else cast(torch.dtype, config.model_config.dtype).itemsize
-    return (
-        rows
-        * (text.ple_embed_dim // heads)
-        * element_size
-        // config.parallel_config.tensor_parallel_size
-    )
+    # Without cascade, hybrid decode pins the whole local table as plain
+    # pinned placement does, so both are known.
+    known = uses_cap and not (cascade or mixed_dtype)
+    if uses_cap and budget is not None:
+        if known:
+            budget -= budget % row_bytes
+        table_bytes = sum(min(budget, layer_rows * row_bytes) for layer_rows in rows)
+    else:
+        table_bytes = sum(rows) * row_bytes
+    return (table_bytes, 0) if known else (0, table_bytes)
 
 
 # cudaHostRegisterPortable | cudaHostRegisterMapped. On a UVA system this is
@@ -871,9 +885,15 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         disk tier. A configured budget is checked once before the ranks start
         (check_ple_host_share) and used as given.
         """
-        host_available = available_host_bytes()
-        host_total = total_host_bytes()
-        if not budget or host_available is None or host_total is None:
+        if not budget:
+            return budget
+        numa_memory = numa_host_memory()
+        if numa_memory is None:
+            host_available = available_host_bytes()
+            host_total = total_host_bytes()
+        else:
+            host_total, host_available, _ = numa_memory
+        if host_available is None or host_total is None:
             return budget
         # The table lives on the first pipeline stage only, so its
         # tensor-parallel ranks are the ones sharing this host's memory.

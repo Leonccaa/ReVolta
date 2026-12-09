@@ -182,6 +182,28 @@ NOTES: dict[str, dict[str, str]] = {
         ),
         metrics="",
     ),
+    "VLLM_HOST_MEMORY_PREFLIGHT": dict(
+        section="deployment",
+        since="0.2.2",
+        range="error, warn, off",
+        tradeoff=(
+            "Checks the CPU KV pool, explicit PLE host budget, and reserves "
+            "before workers start. `error` stops startup on shortage, `warn` "
+            "logs it, and `off` skips the combined check. The separate "
+            "automatic full-table PLE check still applies."
+        ),
+        metrics="",
+    ),
+    "VLLM_HOST_MEMORY_WORKER_RESERVE_GIB": dict(
+        section="deployment",
+        since="0.2.2",
+        range="non-negative GiB per local worker",
+        tradeoff=(
+            "Adds host-memory headroom for each local worker's runtime growth "
+            "in the combined startup check. The default 0 adds no reserve."
+        ),
+        metrics="",
+    ),
     "VLLM_QWEN4EXP_PLE_HOST_GIB": dict(
         section="deployment",
         since="1Cat",

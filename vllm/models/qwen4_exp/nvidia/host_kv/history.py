@@ -144,7 +144,9 @@ class HostHistoryShape:
     selection_width: int
     """Columns of a QSA selection row (``token_topk + compress_ratio - 1``)."""
     max_write_rows: int
-    """Tokens written per layer per step (``max_num_batched_tokens``)."""
+    """Tokens written per layer per forward: the main path's largest step
+    (``VllmConfig.main_step_max_tokens``), or the lane's largest chunk
+    for its view."""
     row_groups: int = QSA_ROW_GROUPS
     tail_groups: int = TAIL_GROUPS
     dcp_world_size: int = 1
@@ -520,6 +522,9 @@ class _RunnerState:
         else:
             staging_shape = (s.max_write_rows, 2, 1, h, d)
         self.staging = torch.empty(staging_shape, dtype=s.dtype, device=device)
+        self.staging_slots = torch.arange(
+            s.max_write_rows, dtype=torch.int64, device=device
+        )
         self.write_plan: WritePlan | None = None
         self.write_plan_all_prefill = False
         self.write_plan_kind = "none"
@@ -546,6 +551,9 @@ class _RunnerState:
             self.write_target_arrays = [t.numpy() for t in self.write_target_buffers]
             self.write_target_events: list[torch.cuda.Event | None] = [None, None]
             self.write_target_index = 0
+            self.write_target_ramp = np.arange(
+                max(s.max_write_rows, s.kernel_block_tokens), dtype=np.int64
+            )
         # selection-union gather union scratch is allocated on first use of a mixed
         # union
         # step and billed by ``union_gather_memory_bytes``, so the
@@ -863,13 +871,6 @@ class HostHistoryStore(_RunnerState):
             # the identity table maps page p to hot slot p.
             self.hot_block_table = (
                 torch.arange(slots, **i32).unsqueeze(0).repeat(s.max_requests, 1)
-            )
-            if s.staged_writethrough:
-                self.write_target_ramp = np.arange(
-                    max(s.max_write_rows, s.kernel_block_tokens), dtype=np.int64
-                )
-            self.staging_slots = torch.arange(
-                s.max_write_rows, dtype=torch.int64, device=device
             )
             # value arbitration value arbitration: layer-0 shadow records and counters.
             # None
@@ -1261,24 +1262,25 @@ class HostHistoryRunnerView(_RunnerState):
     """The prefill lane's runner state over a ``HostHistoryStore``.
 
     Shares the store's host pages, page bindings, readiness and hot
-    payload; owns its hot map, LRU, step and write plans and scratch,
-    sized like the main store's (so the main warm-up's kernel
-    specializations serve it too). Its hot slots are the shared-region IDs
-    the scheduler lends each lane job (``begin_job``). Page bindings, seals,
-    roles and new IDs (``begin_blocks``) stay with the main store.
+    payload; owns its hot map, LRU, step and write plans and scratch, sized
+    like the main store's except the write staging, which holds
+    ``max_write_rows`` (the lane's largest chunk). No kernel specializes on
+    those rows (the staged writes take the scale offset as a plain int), so
+    it runs the main store's compiled kernels. Its hot slots are the
+    shared-region IDs the scheduler lends each lane job (``begin_job``).
+    Page bindings, seals, roles and new IDs (``begin_blocks``) stay with the
+    main store.
     """
 
-    def __init__(self, store: HostHistoryStore) -> None:
-        self.shape, self.device, self.debug = store.shape, store.device, store.debug
+    def __init__(self, store: HostHistoryStore, max_write_rows: int) -> None:
+        self.shape = replace(store.shape, max_write_rows=max_write_rows)
+        self.device, self.debug = store.device, store.debug
         self.decode_fast = store.decode_fast
         self.host, self.host_device, self.hot = store.host, store.host_device, store.hot
         self.page_of, self.page_of_cpu = store.page_of, store.page_of_cpu
         self.ready = store.ready
         self.replica_debug: ReplicaWriteDebug | None = None
         self.hot_block_table = store.hot_block_table
-        self.staging_slots = store.staging_slots
-        if self.shape.staged_writethrough:
-            self.write_target_ramp = store.write_target_ramp
         # Value arbitration and hot metrics count the main hot pool only.
         self.shadow = self.hot_metrics = None
         if self.shape.hot_mode == "shared":
@@ -1462,6 +1464,8 @@ class HostHistoryLayer:
 
     def staging_rows(self, n: int) -> torch.Tensor:
         """One-token staging pages for the MLA encoder."""
+        if n > self.store.shape.max_write_rows:
+            raise ValueError("host history write exceeds its staging rows")
         return self.store.staging[:n]
 
     def write_rows(self, rows: torch.Tensor, slot_mapping: torch.Tensor) -> None:

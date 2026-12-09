@@ -668,6 +668,7 @@ def test_can_admit_counts_whole_entries_of_adjacent_images(monkeypatch):
     s.build_connector_meta(scheduler_step())  # A new step, no reservation.
     assert s.can_admit(req, 0) is False
     assert s.take_unavailable_requests() == set()
+    s.build_connector_meta(scheduler_step())  # A new step, nothing refused.
     # From token 6 on only the repeated x remains.
     assert s.can_admit(req, 6) is True
 
@@ -686,6 +687,7 @@ def test_can_admit_counts_own_cached_entries_as_taken(monkeypatch):
     s._cache.alloc("writing", 2, (2, _BS // s._dtype.itemsize))
     req = _Request([_image("x", 0, 4), _image("y", 4, 3)])
     assert s.can_admit(req, 0) is False
+    s.build_connector_meta(scheduler_step())  # A new step, nothing refused.
     assert s.can_admit(_Request([_image("x", 0, 4), _image("y", 4, 2)]), 0) is True
     s.shutdown()
 
@@ -765,8 +767,63 @@ def test_admitted_save_turns_its_reservation_into_blocks(monkeypatch):
     assert s.can_admit(second, 0) is False
     assert "a" in s.build_connector_meta(scheduler_step()).saves
     assert s.can_admit(second, 0) is False
+    s.build_connector_meta(scheduler_step())
     s.update_connector_output(_WorkerOutput(saves=["a"]))
     assert s.can_admit(second, 0) is True
+    s.shutdown()
+
+
+def test_refused_request_holds_back_later_ones_needing_blocks(monkeypatch):
+    """A large request does not fit: a later small one that would fit waits
+    behind it for the step, and neither reserves anything. Requests needing
+    no new blocks (text only, a region hit, a runner hit) are admitted."""
+    s = _make_scheduler(monkeypatch, num_blocks=8)
+    _held(s, 4)
+    _seed_cached(s, "hit", n_blocks=1)
+    s.bind_encoder_cache_query(
+        lambda req, i: req.mm_features[i].mm_position.get_num_embeds()
+        if req.mm_features[i].identifier == "runner"
+        else None
+    )
+    large = _Request([_image("large", 0, 5)])
+    small = _Request([_image("small", 0, 1)])
+    assert s.can_admit(large, 0) is False
+    assert s.can_admit(small, 0) is False
+    assert s._reserved == {}
+    assert s.can_admit(_Request([]), 0) is True
+    assert s.can_admit(_Request([_image("hit", 0, 1)]), 0) is True
+    assert s.can_admit(_Request([_image("runner", 0, 2)]), 0) is True
+    s.build_connector_meta(scheduler_step())
+    # The next step judges again from the head of the queue.
+    assert s.can_admit(small, 0) is True
+    s.shutdown()
+
+
+def test_large_request_is_admitted_before_later_small_ones(monkeypatch):
+    """Small requests cannot keep taking the room a large one waits for:
+    once the pins are released, the large request is admitted first and
+    the small one waits for what is left."""
+    s = _make_scheduler(monkeypatch, num_blocks=8)
+    _seed_cached(s, "held", n_blocks=4)
+    s.update_state_after_alloc(_Request([_Feature("held")]), 0)
+    (transfer_id,) = _load_ids(s.build_connector_meta(scheduler_step()))
+    large = _Request([_image("large", 0, 7)])
+    small = _Request([_image("small", 0, 2)])
+
+    def step():
+        """Judge the queue in arrival order; allocate what is admitted."""
+        admitted = []
+        for req in (large, small):
+            if s.can_admit(req, 0):
+                s.update_state_after_alloc(req, 0)
+                admitted.append(req)
+        s.build_connector_meta(scheduler_step())
+        return admitted
+
+    assert step() == []
+    _free(s, "held")
+    s.update_connector_output(_WorkerOutput(loads=[transfer_id]))
+    assert step() == [large]
     s.shutdown()
 
 

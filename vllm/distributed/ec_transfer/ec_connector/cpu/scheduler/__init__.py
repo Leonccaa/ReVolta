@@ -85,6 +85,9 @@ class ECCPUScheduler:
         # request_id → blocks can_admit counted for it this step and not yet
         # allocated: later requests of the step cannot take them.
         self._reserved: dict[str, int] = {}
+        # A request needing new blocks was refused this step: later ones
+        # needing new blocks wait behind it, in arrival order.
+        self._admit_blocked = False
 
         pc = vllm_config.parallel_config
         # Reports to expect per load. Only pipeline stage 0 runs the EC
@@ -326,6 +329,11 @@ class ECCPUScheduler:
         the step, or until they are allocated for it: requests admitted after
         it in the same step count only what is left, so two cannot each take
         half of the room. A refused request reserves nothing.
+
+        Requests needing new blocks are admitted in arrival order: once one
+        is refused, later ones of the step that need new blocks wait too, so
+        smaller requests cannot keep passing a large one. Requests needing
+        none are judged as before.
         """
         if not self._is_consumer:
             return True
@@ -360,8 +368,12 @@ class ECCPUScheduler:
                 continue  # ensure_cache_available reports it.
             needed += blocks
         self._reserved.pop(request.request_id, None)
+        if needed and self._admit_blocked:
+            return False
         reserved = sum(self._reserved.values())
         if needed > self._cache.num_available_blocks() - taken - reserved:
+            if needed:
+                self._admit_blocked = True
             return False
         if needed:
             self._reserved[request.request_id] = needed
@@ -803,6 +815,7 @@ class ECCPUScheduler:
     ) -> ECCPUConnectorMetadata:
         meta = ECCPUConnectorMetadata()
         self._reserved.clear()
+        self._admit_blocked = False
         if self._is_producer:
             # CPU loads are already pinned, so republishing cannot evict them.
             if self._republish_candidates:

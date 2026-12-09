@@ -789,8 +789,9 @@ def test_admission_miss_encodes_to_the_host_region_then_loads_once_ready(
 
 
 def test_outputs_stay_pinned_until_the_request_finishes(monkeypatch):
-    """A running request's outputs are never evicted: the pins taken at
-    admission go only when the request finishes."""
+    """A running request's outputs are never evicted before it computes
+    them: the pins taken at admission go at the latest when the request
+    finishes."""
     scheduler, lane, host = _encoding_to_host(monkeypatch, num_blocks=2)
     for mm_hash in ("A", "B"):
         host._cache.alloc(mm_hash, 1, (HOST_ROWS, 32))
@@ -805,6 +806,135 @@ def test_outputs_stay_pinned_until_the_request_finishes(monkeypatch):
     host.request_finished(request)
     assert _evictable(host, "A") and _evictable(host, "B")
     assert host._cache.alloc("C", 1, (HOST_ROWS, 32)) is not None
+
+
+def test_outputs_unpinned_once_computed(monkeypatch):
+    """A pin goes once every occurrence of the output lies before the
+    computed tokens (A at 100 and 160, B at 130, each 20 long); the entry
+    stays in the region, evictable."""
+    scheduler, lane, host = _encoding_to_host(monkeypatch)
+    for mm_hash in ("A", "B"):
+        host._cache.alloc(mm_hash, 1, (HOST_ROWS, 32))
+    _ready(host, "A", "B")
+    request = _images("R", ["A", "B", "A"])
+    assert not lane.encode_first(request, 0)
+
+    host.unpin_request(request, 149)
+    assert not _evictable(host, "A") and not _evictable(host, "B")
+    host.unpin_request(request, 150)
+    assert host._request_pins["R"] == {"A"}
+    assert not _evictable(host, "A") and _evictable(host, "B")
+    host.unpin_request(request, 180)
+    assert not host._request_pins["R"]
+    assert _evictable(host, "A") and host.has_cache_item("A")
+    # Finishing unpins nothing twice.
+    host.request_finished(request)
+
+
+def test_outputs_evictable_once_the_prefill_is_done(monkeypatch):
+    """Through the scheduler: a request the main path prefills pins its
+    outputs at admission and lets go of them with the step that computes
+    them, so they are evictable while it decodes."""
+    from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
+        ECCPUWorkerMetadata,
+    )
+    from vllm.v1.core.encoder_cache_manager import EncoderCacheManager
+
+    scheduler, lane, host = _encoding_to_host(monkeypatch)
+    monkeypatch.setattr(scheduler, "ec_connector", host)
+    # Loads copied to the GPU encoder cache (not rows read from the region
+    # while it holds them): each load's pin goes once its copy is reported.
+    host._host_resident = False
+    # The text model has no encoder budget of its own.
+    scheduler.max_num_encoder_input_tokens = 1024
+    scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=1024)
+    for mm_hash in ("A", "B"):
+        host._cache.alloc(mm_hash, 1, (HOST_ROWS, 32))
+    _ready(host, "A", "B")
+    request = _images("R", ["A", "B"])
+    scheduler.add_request(request)
+
+    out = scheduler.schedule()
+    assert out.num_scheduled_tokens["R"] == 200
+    assert host._request_pins["R"] == {"A", "B"}
+    loads = out.ec_connector_metadata.loads
+    scheduler.update_from_output(out, _output(out))
+    assert request.num_output_tokens == 1 and not host._request_pins["R"]
+    assert not _evictable(host, "A") and not _evictable(host, "B")
+    host.update_connector_output(
+        SimpleNamespace(
+            ec_connector_worker_meta=ECCPUWorkerMetadata(
+                completed_loads=[load[0] for load in loads.values()]
+            )
+        )
+    )
+    assert _evictable(host, "A") and _evictable(host, "B")
+
+
+def test_confirmed_tokens_unpin_outputs(monkeypatch):
+    """The scheduler unpins by the confirmed tokens, as it frees the GPU
+    encoder cache: tokens of a step still in flight do not count. The
+    drafter reads one token past a step's tokens, so it is done with B
+    before the target is (B ends at 150)."""
+    scheduler, lane, host = _encoding_to_host(monkeypatch)
+    monkeypatch.setattr(scheduler, "ec_connector", host)
+    for mm_hash in ("A", "B"):
+        host._cache.alloc(mm_hash, 1, (HOST_ROWS, 32))
+    _ready(host, "A", "B")
+    request = _images("R", ["A", "B"])
+    assert not lane.encode_first(request, 0)
+
+    request.num_computed_tokens = 160
+    request.num_in_flight_tokens = 20
+    scheduler._free_encoder_inputs(request)
+    assert not _evictable(host, "B")
+    request.num_in_flight_tokens = 10
+    scheduler._free_encoder_inputs(request)
+    assert _evictable(host, "B")
+
+
+def test_preempted_request_finds_its_unpinned_outputs_again(monkeypatch):
+    """Preempted after computing A and B (unpinned), the request starts over:
+    B, still in the region, is pinned again; A, evicted since, gets a job
+    that encodes it."""
+    scheduler, lane, host = _encoding_to_host(monkeypatch, num_blocks=2)
+    for mm_hash in ("A", "B"):
+        host._cache.alloc(mm_hash, 1, (HOST_ROWS, 32))
+    _ready(host, "A", "B")
+    request = _images("R", ["A", "B"])
+    assert not lane.encode_first(request, 0)
+    host.unpin_request(request, 125)
+    host.unpin_request(request, 200)
+    assert _evictable(host, "A") and _evictable(host, "B")
+    # Another request's output evicts A (unpinned first).
+    assert host._cache.alloc("C", 1, (HOST_ROWS, 32)) is not None
+    assert host._cache.get("A") is None
+
+    assert lane.encode_first(request, 0) and not lane.deferred
+    (job,) = lane.take_jobs()
+    assert job.handover == (0,)
+    assert host._request_pins["R"] == {"B"} and not _evictable(host, "B")
+    host.request_finished(request)
+    assert _evictable(host, "B")
+
+
+def test_prefix_hit_outputs_are_not_unpinned(monkeypatch):
+    """A lies in the prefix cache hit, so the request never pinned it:
+    passing it unpins only B, leaving the pin another request holds on A."""
+    scheduler, lane, host = _encoding_to_host(monkeypatch)
+    for mm_hash in ("A", "B"):
+        host._cache.alloc(mm_hash, 1, (HOST_ROWS, 32))
+    _ready(host, "A", "B")
+    other = _images("O", ["A"])
+    assert not lane.encode_first(other, 0)
+    request = _images("R", ["A", "B"])
+    assert not lane.encode_first(request, 125)
+    assert host._request_pins["R"] == {"B"}
+
+    host.unpin_request(request, 200)
+    assert _evictable(host, "B") and not _evictable(host, "A")
+    host.request_finished(request)
+    assert not _evictable(host, "A")
 
 
 def test_prefix_hit_encodes_nothing(monkeypatch):

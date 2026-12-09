@@ -5595,8 +5595,8 @@ def test_ec_both_lane_writes_what_it_encodes_to_the_host_region(
     The request goes back to the main path only once the saves have landed
     (every rank's job report covers only the lane's compute); the main path
     then loads the output it still needs from the host region, encodes and
-    saves nothing, and the request keeps its outputs pinned until it
-    finishes."""
+    saves nothing, and the request lets go of its pin once it has computed
+    the output (the main path's load keeps its own)."""
     scheduler, delegate = _ec_lane_scheduler(make_ec_cpu_scheduler, "ec_both")
     assert scheduler.lane.encodes_to_host
     (request,) = create_requests(
@@ -5640,7 +5640,7 @@ def test_ec_both_lane_writes_what_it_encodes_to_the_host_region(
     )
     _main_step(scheduler, request, loads={"main"})
     assert delegate.has_cache_item("lane") and delegate.has_cache_item("main")
-    assert delegate._request_pins[request.request_id] == {"main"}
+    assert not delegate._request_pins[request.request_id]
     assert not delegate._cache.get("main").evictable
     scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     assert request.request_id not in delegate._request_pins

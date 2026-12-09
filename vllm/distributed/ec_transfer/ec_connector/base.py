@@ -289,7 +289,14 @@ class ECConnectorBase(ABC):
 
     def pin_request(self, request: "Request", num_computed_tokens: int) -> None:
         """Keep the ready entries of the request's outputs from
-        ``num_computed_tokens`` on in the cache until the request finishes."""
+        ``num_computed_tokens`` on in the cache until the request has computed
+        them (unpin_request) or finishes."""
+        return None
+
+    def unpin_request(self, request: "Request", num_computed_tokens: int) -> None:
+        """Let go of the request's pins (pin_request) on the outputs it no
+        longer reads: those whose tokens all lie before
+        ``num_computed_tokens``. They stay cached until evicted."""
         return None
 
     def take_unavailable_requests(self) -> set[str]:

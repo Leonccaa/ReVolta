@@ -87,7 +87,7 @@ class ECCPUScheduler:
         # Transfer ids to release in the next connector metadata.
         self._pending_releases: list[int] = []
         # request id → mm_hashes it pinned at admission (pin_request), until
-        # it finishes.
+        # it has computed them (unpin_request) or finishes.
         self._request_pins: dict[str, set[str]] = {}
 
         pc = vllm_config.parallel_config
@@ -311,9 +311,10 @@ class ECCPUScheduler:
 
     def pin_request(self, request: "Request", num_computed_tokens: int) -> None:
         """Pin, once per request, the ready entries of the outputs the
-        request still needs from ``num_computed_tokens`` on, until it
-        finishes (request_finished): the main path loads each when a step
-        reaches it, so none may be evicted before that."""
+        request still needs from ``num_computed_tokens`` on, until it has
+        computed them (unpin_request) or finishes (request_finished): the main
+        path loads each when a step reaches it, so none may be evicted before
+        that."""
         pins = self._request_pins.setdefault(request.request_id, set())
         for feature in request.mm_features:
             pos = feature.mm_position
@@ -323,6 +324,25 @@ class ECCPUScheduler:
             entry = self._cache.pin_if_ready(mm_hash)
             if entry is not None and entry.ready:
                 pins.add(mm_hash)
+
+    def unpin_request(self, request: "Request", num_computed_tokens: int) -> None:
+        """Unpin the outputs the request pinned (pin_request) that it no
+        longer reads: every occurrence lies before ``num_computed_tokens``.
+        Any load still reading one holds a transfer pin of its own. A
+        preempted request looks them up again when it is admitted again
+        (pin_request, or a job encodes them if evicted)."""
+        pins = self._request_pins.get(request.request_id)
+        if not pins:
+            return
+        needed = {
+            feature.identifier
+            for feature in request.mm_features
+            if feature.mm_position.offset + feature.mm_position.length
+            > num_computed_tokens
+        }
+        for mm_hash in pins - needed:
+            pins.remove(mm_hash)
+            self._cache.unpin(mm_hash)
 
     def can_admit(self, request: "Request", num_computed_tokens: int) -> bool:
         """Whether the host region can hold every encoder output the request

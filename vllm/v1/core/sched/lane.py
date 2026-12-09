@@ -376,8 +376,9 @@ class PrefillLaneScheduler:
         and is checked again here. While a job is not possible yet (lane full)
         or an entry is still being written, the request waits beside the
         queue (``deferred``). Once all are ready the request pins them until
-        it finishes (pin_request): no running request finds an input evicted,
-        so the main path never has to encode one."""
+        it has computed them (pin_request, unpin_request): no running request
+        finds an input evicted, so the main path never has to encode one. A
+        preempted request comes back here for those evicted since."""
         connector = self.ec_connector
         assert connector is not None
         to_encode: list[int] = []

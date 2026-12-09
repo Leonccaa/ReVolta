@@ -161,6 +161,10 @@ class ECCPUConnector(ECConnectorBase):
         assert self.connector_scheduler is not None
         self.connector_scheduler.pin_request(request, num_computed_tokens)
 
+    def unpin_request(self, request: "Request", num_computed_tokens: int) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.unpin_request(request, num_computed_tokens)
+
     def take_unavailable_requests(self) -> set[str]:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.take_unavailable_requests()

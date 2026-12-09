@@ -3454,13 +3454,6 @@ class Scheduler(SchedulerInterface):
         return new_token_ids, stopped
 
     def _free_encoder_inputs(self, request: Request) -> None:
-        cached_encoder_input_ids = self.encoder_cache_manager.get_cached_input_ids(
-            request
-        )
-        # OPTIMIZATION: Avoid list(set) if the set is empty.
-        if not cached_encoder_input_ids:
-            return
-
         # Steps scheduled ahead (async scheduling) may still be rejected and roll
         # num_computed_tokens back, and their drafts re-gather embeddings from
         # the confirmed position. Only confirmed tokens may release an input,
@@ -3468,6 +3461,18 @@ class Scheduler(SchedulerInterface):
         num_confirmed_tokens = (
             request.num_computed_tokens - request.num_in_flight_tokens
         )
+        if self.ec_connector is not None:
+            # Also the host entries the request pinned (lane_encodes_for_main),
+            # including those a lane job computed.
+            self.ec_connector.unpin_request(request, num_confirmed_tokens)
+
+        cached_encoder_input_ids = self.encoder_cache_manager.get_cached_input_ids(
+            request
+        )
+        # OPTIMIZATION: Avoid list(set) if the set is empty.
+        if not cached_encoder_input_ids:
+            return
+
         # Here, we use list(set) to avoid modifying the set while iterating
         # over it.
         for input_id in list(cached_encoder_input_ids):

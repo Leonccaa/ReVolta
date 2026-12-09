@@ -946,7 +946,7 @@ def test_union_bill_matches_the_grouped_reader_shapes(monkeypatch, rows, heads, 
     assert copies == bill["grouped_row_copies"]
 
 
-def test_dcp_bill_holds_split_k_partials_of_a_short_step(monkeypatch):
+def test_bill_holds_split_k_partials_of_a_short_step(monkeypatch):
     """A DCP step under the grouped reader's row floor (255 rows of a
     256-token main step: 248 in whole groups) runs split-K with eight
     splits of FP32 partial output and LSE: 24 MiB at H12, 16 MiB at H8."""
@@ -975,6 +975,19 @@ def test_dcp_bill_holds_split_k_partials_of_a_short_step(monkeypatch):
             + bill["grouped_reorder"]
         )
         assert bill["splitk_partials"] + grouped_call == partials
+    # Without DCP: 31 rows of a 32-token main step at H6 are under the XQA
+    # page4 floor and run 32 splits (QFN TP4/DCP1 FP16).
+    bill = union_gather_memory_bytes(
+        table_rows=2,
+        table_tokens=1 << 15,
+        max_tokens=31,
+        max_requests=2,
+        output_heads=6,
+        head_dim=256,
+    )
+    assert bill["splitk_partials"] + bill["grouped_row_copies"] == (
+        32 * 31 * 6 * 257 * 4
+    )
     # Past 512 rows one split writes the output directly: the peak stays.
     assert qsa.sparse_splitk_workspace_bytes(8192, 12) == (
         qsa.sparse_splitk_workspace_bytes(512, 12)

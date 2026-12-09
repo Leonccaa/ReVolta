@@ -2453,6 +2453,35 @@ def test_lane_holds_only_what_the_job_reaches():
     assert runner._job_encoder_ends[0] == {"q": 300, "r": 700}
 
 
+def test_lane_loads_shared_directory_outputs_with_their_chunk():
+    """With the shared-directory connector, a job loads the files it reaches
+    chunk by chunk, as with the CPU connector, and releases nothing."""
+    from vllm.distributed.ec_transfer.ec_connector.example_connector import (
+        ECExampleConnectorMetadata,
+        MMMeta,
+    )
+
+    runner = _mm_runner([])
+    req = _mm_req([("a", 0, 100), ("b", 500, 100), ("c", 999, 100)])
+    meta = ECExampleConnectorMetadata()
+    for mm_hash in ("a", "b", "c"):
+        meta.add_mm_data(MMMeta.make_meta(mm_hash, 100))
+    runner.hold_encoder_outputs(
+        LaneJob(job_id=3, new_req=req, end=999, ec_metadata=meta)
+    )
+    assert not runner.ec_steps
+
+    runner.load_encoder_outputs(3, 200)
+    assert isinstance(runner.ec_steps[-1], ECExampleConnectorMetadata)
+    assert [m.mm_hash for m in runner.ec_steps[-1].mm_datas] == ["a"]
+    runner.free_encoder_outputs(3, 200)
+    runner.load_encoder_outputs(3, 999)
+    assert [m.mm_hash for m in runner.ec_steps[-1].mm_datas] == ["b", "c"]
+    runner.free_encoder_outputs(3)
+    assert len(runner.ec_steps) == 2
+    assert not runner._job_ec_loads and not runner._job_ec_pending
+
+
 def test_lane_loads_each_ec_output_with_its_chunk_and_releases_it_once_passed():
     """A job loads its pinned outputs chunk by chunk (those starting by the
     chunk's end) and releases its own transfer ids as it passes them, the rest

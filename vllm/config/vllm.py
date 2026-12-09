@@ -2139,8 +2139,10 @@ class VllmConfig:
             lane = self.prefill_lane_config
             given = lane.given_limits()
             threshold_given = lane.min_prompt_tokens is not None
+            ec_config = self.ec_transfer_config
             lane.resolve(
-                model_profile.prefill_lane_defaults(ctx) if ctx.admitted else {}
+                model_profile.prefill_lane_defaults(ctx) if ctx.admitted else {},
+                ec_producer=ec_config is not None and ec_config.is_ec_producer,
             )
             if lane.enabled:
                 lane.check_given_limits(

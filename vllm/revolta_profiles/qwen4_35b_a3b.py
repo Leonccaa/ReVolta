@@ -144,6 +144,8 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
             # 137.7 ms with one lane job, 9.2 with four, 6.9 with sixteen;
             # medium-prompt first token 10.8, 7.0 and 7.6 s. No limit of the
             # lane's own (max_jobs): max_num_seqs bounds the jobs.
+            # Images and video take the lane too.
+            "multimodal": True,
             # What the lane allocates once the KV cache exists. Its restricted
             # tiers run and its attention workspaces are created before the
             # KV cache, so only block tables and attention metadata are left:

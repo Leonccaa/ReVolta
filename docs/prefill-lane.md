@@ -31,7 +31,7 @@ The lane cannot run at start-up, with the reason in the log or the error, when:
 - after the KV cache is allocated, less than the lane's activation peak plus `post_kv_reserve_mib` is free, or the lane needs more than it set aside (the log gives the value to set);
 - a setting it does not cover is on: the PLE CPU offload worker (`VLLM_PLE_CPU_OFFLOAD=1` or the PLE disk cascade; support is planned), a KV connector other than the OffloadingConnector, the long-context KV mode with the main K/V on the GPU, the host KV static hot pool, the SM70 FP8 visible dense prefill MM, online QPN8, AWQ g128 exact-dense prefill, or a draft method other than MTP and DFlash.
 
-None of these is on in the default configurations; the published Flash-Next AWQ checkpoints are g32. Prompt embeddings, pooling and requests with prompt logprobs always take the main path, as do multimodal requests unless `multimodal` is on (see below).
+None of these is on in the default configurations; the published Flash-Next AWQ checkpoints are g32. With the PLE CPU offload worker (`VLLM_PLE_CPU_OFFLOAD=1`, the table in its memory or on disk) the lane runs and is experimental; see [Whole PLE table on disk](known-limits.md#whole-ple-table-on-disk-experimental). Prompt embeddings, pooling and requests with prompt logprobs always take the main path. Prompts with images or video take the lane; see [Images and video](#images-and-video).
 
 ### A lane job that fails stops the server
 
@@ -55,11 +55,21 @@ Other options:
 
 - `max_jobs` (none): how many long prompts the lane holds at once. They take turns one chunk at a time, so a medium prompt does not wait for a long one to finish. Each job holds a request slot, as a prompt queued on the main path would, so `--max-num-seqs` bounds them; set it to hold fewer. More jobs take turns, so each long prompt's first token comes later.
 - `cuda_graphs` (off): capture the full-GPU tier's chunks as CUDA graphs; see below.
-- `multimodal` (off, experimental): prompts with images or video take the lane whatever their length; see [Known limits](known-limits.md). Without an EC connector the lane also encodes the inputs the main path needs, so the main path does not reserve a second encoder peak beside the lane's.
 - `multimodal_max_jobs` (1): how many prompts with images or video left to encode the lane runs at once. Each adds the encoder outputs one prompt may have to the lane's memory, taken from the KV cache.
 - `post_kv_reserve_mib` (64; 192 for Qwen4-35B on TP2): GPU memory set aside for what the lane allocates once the KV cache exists. The lane's activations, buffers and attention workspaces are counted before the KV cache; only block tables and attention metadata are left after it.
 
-Long prompts that stay on the main path: multimodal requests, prompt embeddings, pooling, requests with prompt logprobs, a prompt whose shared prefix with another request ends inside it before it is cached, a prompt that spans a state checkpoint of `--prefix-cache-retention-interval`, and a prompt the lane cannot plan into chunks. They are prefilled correctly, in main steps. With Active Host KV, a long prompt the hot pool cannot lend one pass's working set to waits for the lane at the head of the queue while lane jobs run (no later request is admitted before it), and takes the main path when none does. When the lane turns itself off at start-up, the main path keeps its step, as its memory was profiled for it. Each lane job's log line counts the long prompts that took the main path, by reason.
+Long prompts that stay on the main path: prompts with images or video the lane does not take (see [Images and video](#images-and-video)), prompt embeddings, pooling, requests with prompt logprobs, a prompt whose shared prefix with another request ends inside it before it is cached, a prompt that spans a state checkpoint of `--prefix-cache-retention-interval`, and a prompt the lane cannot plan into chunks. They are prefilled correctly, in main steps. With Active Host KV, a long prompt the hot pool cannot lend one pass's working set to waits for the lane at the head of the queue while lane jobs run (no later request is admitted before it), and takes the main path when none does. When the lane turns itself off at start-up, the main path keeps its step, as its memory was profiled for it. Each lane job's log line counts the long prompts that took the main path, by reason.
+
+## Images and video
+
+While the lane runs, it prefills prompts with images or video it can plan, whatever their length: each chunk encodes the images and video it reaches, then prefills. Without an encoder instance the lane also encodes the inputs the main path computes itself: the last tokens of a prompt, and prompts the lane does not prefill (short or preempted ones, for example), which the lane only encodes before the main path prefills them. The main path then reserves no encoder peak of its own; the lane's reserve covers the outputs it hands over to the main path. At start-up, when the KV cache is sized by profiling, the log says `The prefill lane encodes images and video for the main path: the main path keeps no encoder memory.`, and `Prefill lane takes X GiB from the KV cache` includes the encoder's share. These lines come from profiling: whether the lane runs is given by `Prefill lane ready` or `Prefill lane disabled` after them.
+
+Where the lane does not run, images and video are encoded on the main path as without it:
+
+- lane off (`{"enabled": false}`) or turned off at start-up, including when the KV cache would not hold one `--max-model-len` request with it (as on 16 GB GPUs): the main path keeps its own encoder reserve;
+- lane turned off after the KV cache is allocated: the main path encodes in the memory the lane gave back.
+
+With an [encoder instance](encoder-disaggregation.md), an `ec_consumer` server runs no local encoder: the ECCPUConnector keeps the outputs in host memory and copies each step's rows to the GPU, and the shared-directory `ECExampleConnector` loads them into a GPU encoder cache; both load them into the lane chunk by chunk. With another connector, prompts with images or video take the main path. By default, an instance that also encodes for other instances (`ec_producer`, `ec_both`) encodes images and video on the main path. Models with DeepStack features, or served with `disable_chunked_mm_input`, keep images and video on the main path. Limits are in [Known limits](known-limits.md).
 
 ## Memory
 

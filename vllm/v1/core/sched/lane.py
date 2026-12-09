@@ -165,6 +165,9 @@ class PrefillLaneScheduler:
         self.mamba_align = mamba_align
         self.mamba_state_block_size = mamba_state_block_size
         self.use_eagle = use_eagle
+        # Whether a job also reads the input at its end, for the drafter's
+        # lookahead (set at start-up from the workers' drafter).
+        self.reads_end_input = True
         # Host KV with the shared hot region: jobs borrow their hot slots.
         self.host_pool = host_pool
         self.host_geometry = host_geometry

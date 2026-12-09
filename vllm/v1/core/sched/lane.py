@@ -257,7 +257,7 @@ class PrefillLaneScheduler:
         ):
             return None
         if self._full(encodes) or not self._has_room(
-            request, self._handover(request, end)
+            request, end, self._handover(request, end)
         ):
             self._wait(request, encodes)
             return None
@@ -278,7 +278,9 @@ class PrefillLaneScheduler:
             and sum(state.encodes for state in running) >= self.multimodal_max_jobs
         )
 
-    def _has_room(self, request: Request, handover: tuple[int, ...]) -> bool:
+    def _has_room(
+        self, request: Request, start: int, handover: tuple[int, ...]
+    ) -> bool:
         """Whether the main path's encoder cache can take a job's handover,
         and the entries the request holds once it goes ahead, besides what
         the jobs in flight hand over: in free slots and in entries that may
@@ -291,9 +293,10 @@ class PrefillLaneScheduler:
         if manager is None:
             return True
         in_flight = self._in_flight()
-        # The request holds its cached inputs once it goes ahead: not room,
-        # and not to be taken from what a job in flight was counted on.
-        own = {feature.identifier for feature in request.mm_features}
+        # The request holds its cached inputs from ``start`` on once it goes
+        # ahead (_hold_cached): not room, and not to be taken from what a job
+        # in flight was counted on.
+        own = self._needed(request, start)
         if not handover and not (in_flight and own & manager.freeable.keys()):
             return True
         if not in_flight and not any(manager.cached.values()):
@@ -338,7 +341,9 @@ class PrefillLaneScheduler:
         if manager is None or self.unsupported_reason is not None:
             return False
         handover = self._handover(request, num_computed_tokens)
-        if (handover and self._full(True)) or not self._has_room(request, handover):
+        if (handover and self._full(True)) or not self._has_room(
+            request, num_computed_tokens, handover
+        ):
             self._wait(request, True)
             return True
         self._hold_cached(request, num_computed_tokens)
@@ -551,6 +556,17 @@ class PrefillLaneScheduler:
                 seen.add(identifier)
                 handover.append(i)
         return tuple(handover)
+
+    @staticmethod
+    def _needed(request: Request, start: int) -> set[str]:
+        """The outputs the main path needs from ``start`` on: those of the
+        inputs that end past it. Inputs inside the prefix cache hit or the
+        lane's part are not among them."""
+        return {
+            feature.identifier
+            for feature in request.mm_features
+            if feature.mm_position.offset + feature.mm_position.length > start
+        }
 
     def _hold_cached(self, request: Request, start: int) -> None:
         """The request holds the outputs the main path needs from ``start``

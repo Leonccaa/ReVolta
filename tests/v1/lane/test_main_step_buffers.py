@@ -4,6 +4,7 @@
 step (VllmConfig.main_step_max_tokens); a prefill lane's, for each token of
 its largest chunk (CPU only)."""
 
+import contextlib
 import logging
 import threading
 from types import SimpleNamespace
@@ -301,3 +302,66 @@ def test_the_shared_topk_buffer_is_checked_against_the_main_step():
         Qwen4ExpQSAAttention._set_topk_indices_buffer(
             layer, max_tokens=STEP + 1, topk_indices_buffer=buf
         )
+
+
+def test_the_lane_builds_no_structured_outputs():
+    from vllm.v1.lane.prefill import PrefillLaneRunner
+
+    # run_chunk samples without a grammar, so the lane needs no bitmask.
+    runner = object.__new__(PrefillLaneRunner)
+    assert runner._make_structured_outputs_worker() is None
+
+
+def test_the_lane_speculator_reads_the_target_hidden_store(
+    fakes, tp_groups, monkeypatch
+):
+    from vllm.v1.lane import prefill
+
+    config = _vllm_config(enabled=True)
+    cpu = torch.device("cpu")
+    model = qwen4_exp_model.Qwen4ExpModel(vllm_config=config)
+    target = SimpleNamespace(model=model)
+    target.get_mtp_target_hidden_states = lambda: (
+        qwen4_exp_model.Qwen4ExpForCausalLM.get_mtp_target_hidden_states(target)
+    )
+    main_spec = eagle_speculator.EagleSpeculator(config, cpu)
+    main_spec.model = SimpleNamespace()
+    main_spec.draft_attn_layer_names = []
+    main = SimpleNamespace(
+        model=target,
+        _hc_sp_enabled=False,
+        speculator=main_spec,
+        _ple_offload_connector=None,
+    )
+    monkeypatch.setattr(prefill, "init_model_state", lambda *a: SimpleNamespace())
+    read = {}
+
+    def forward_kv_only(input_ids, positions, hidden_states):
+        read["hidden"] = hidden_states
+
+    def lane():
+        runner = object.__new__(prefill.PrefillLaneRunner)
+        runner.main = main
+        runner.vllm_config = config
+        runner.encoder_cache = None
+        runner.device = cpu
+        runner.speculator = eagle_speculator.EagleSpeculator(config, cpu)
+        runner.load_model()
+        spec = runner.speculator
+        monkeypatch.setattr(
+            eagle_speculator,
+            "set_forward_context",
+            lambda *a, **k: contextlib.nullcontext(),
+        )
+        spec.model = SimpleNamespace(forward_kv_only=forward_kv_only)
+        spec.run_kv_only_prefill(64, {}, {}, None)
+        return spec, target.get_mtp_target_hidden_states()
+
+    spec, store = _in_lane(lane)
+    # One buffer: the lane's copy of the target's store, with a row for each
+    # token of the lane's largest chunk; the main path keeps its own.
+    assert spec.hidden_states is store
+    assert store.shape == (LANE_CHUNK, HC * HIDDEN)
+    assert store.data_ptr() != model._mtp_hidden_buffer.data_ptr()
+    assert read["hidden"].data_ptr() == store.data_ptr()
+    assert main_spec.hidden_states.shape == (STEP, HC * HIDDEN)

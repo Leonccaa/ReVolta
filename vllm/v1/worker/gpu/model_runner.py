@@ -383,11 +383,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     compact_window=self.vllm_config.kernel_config.compact_window,
                 )
             self.prompt_logprobs_worker = PromptLogprobsWorker(self.max_num_reqs)
-            self.structured_outputs_worker = StructuredOutputsWorker(
-                max_num_logits=self.max_num_reqs * (self.num_speculative_steps + 1),
-                vocab_size=self.vocab_size,
-                device=self.device,
-            )
+            self.structured_outputs_worker = self._make_structured_outputs_worker()
 
         # For CUDA graphs, and will init cudagraph_manager after init_attn_backend.
         self.decode_query_len = self.num_speculative_steps + 1
@@ -680,6 +676,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.main_step_tokens,
             self.max_num_tokens,
             sum(t.numel() * t.element_size() for t in unique.values()) / (1 << 30),
+        )
+
+    def _make_structured_outputs_worker(self) -> StructuredOutputsWorker | None:
+        return StructuredOutputsWorker(
+            max_num_logits=self.max_num_reqs * (self.num_speculative_steps + 1),
+            vocab_size=self.vocab_size,
+            device=self.device,
         )
 
     def _check_step_tokens(self, num_tokens: int) -> None:

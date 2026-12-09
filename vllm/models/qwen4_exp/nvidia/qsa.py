@@ -74,7 +74,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     get_kv_quant_mode,
 )
-from vllm.v1.lane.scope import in_lane, scoped_buffer, scoped_get
+from vllm.v1.lane.scope import in_lane, scoped_buffer, scoped_get, scoped_max_tokens
 
 from ..common.qsa_cache import (
     QSAForwardMetadata,
@@ -159,7 +159,8 @@ class Qwen4ExpQSAMetadataBuilder(FlashAttentionMetadataBuilder):
             and not qsa_draft_dcp_sharded(vllm_config)
         )
         if self.replicated_draft:
-            max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+            # Per token of the running runner's largest step.
+            max_tokens = scoped_max_tokens(vllm_config.main_step_max_tokens())
             self.draft_block_table_buffer: torch.Tensor | None = None
             self.draft_token_to_req = torch.empty(
                 max_tokens, dtype=torch.int32, device=device
@@ -1251,7 +1252,7 @@ def _sm70_qsa_paged_h12_admitted(
 
 def _scoped_dcp(buf: torch.Tensor | None, name: str) -> torch.Tensor | None:
     """The running forward's copy of a shared DCP workspace (None without DCP)."""
-    return None if buf is None else scoped_buffer(buf, name, buf)
+    return None if buf is None else scoped_buffer(buf, name, buf, per_token=True)
 
 
 def _reserve_dcp_a2a_workspace(layer: torch.nn.Module, max_tokens: int) -> None:
@@ -1599,7 +1600,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         spec = vllm_config.speculative_config
         query_width = 1 if spec is None else spec.num_speculative_state_tokens() + 1
-        max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        # The main path's largest step; a prefill lane's copy of the top-k
+        # buffer has a row for each token of its largest chunk.
+        max_tokens = vllm_config.main_step_max_tokens()
         self._qsa_gpu_history_reserve_rows = min(
             max_tokens,
             QSA_GPU_HISTORY_MAX_ROWS,
@@ -1661,7 +1664,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         paths), never from a traced module body.
         """
         buf = self._topk_indices_buffer
-        return scoped_buffer(buf, "qsa_topk_indices", buf)
+        return scoped_buffer(buf, "qsa_topk_indices", buf, per_token=True)
 
     @topk_indices_buffer.setter
     def topk_indices_buffer(self, buf: torch.Tensor) -> None:

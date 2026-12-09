@@ -3846,6 +3846,33 @@ class VllmConfig:
             if size % self.parallel_config.tensor_parallel_size == 0
         ]
 
+    def main_step_max_tokens(self) -> int:
+        """Tokens in the largest forward of a main-path step: memory profiling
+        runs it and the main path's per-token buffers have that many rows.
+        With the prefill lane on, the scheduler's step (max_num_scheduled_tokens)
+        plus the draft slots a speculative method may add, or the largest CUDA
+        graph size if that is larger (a step may run padded to it), at most
+        max_num_batched_tokens; else max_num_batched_tokens.
+
+        Read at start-up, before the lane may turn itself off
+        (drop_prefill_lane): the main path keeps the step and the buffers it
+        was profiled and built for."""
+        max_tokens = self.scheduler_config.max_num_batched_tokens
+        scheduled = self.scheduler_config.max_num_scheduled_tokens
+        if not self.prefill_lane_config.enabled or scheduled is None:
+            return max_tokens
+        slots = 0
+        if self.speculative_config is not None:
+            slots = (
+                self.speculative_config.max_num_new_target_slots_for_drafting
+                * self.scheduler_config.max_num_seqs
+            )
+        num_tokens = scheduled + slots
+        compilation = self.compilation_config
+        if compilation.cudagraph_mode != CUDAGraphMode.NONE:
+            num_tokens = max(num_tokens, compilation.max_cudagraph_capture_size or 0)
+        return min(max_tokens, num_tokens)
+
     def _set_max_num_scheduled_tokens(self):
         """
         In most cases, the scheduler may schedule a batch with as many tokens as the

@@ -374,6 +374,7 @@ def _model(monkeypatch: pytest.MonkeyPatch, num_layers: int = 8) -> Qwen4ExpMode
             tensor_parallel_size=1,
         ),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
+        main_step_max_tokens=lambda: 16,
         cache_config=SimpleNamespace(cache_dtype="auto"),
         compilation_config=SimpleNamespace(mode=0),
         kernel_config=KernelConfig(),

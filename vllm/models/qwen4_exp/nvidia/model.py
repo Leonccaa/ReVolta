@@ -1993,8 +1993,7 @@ class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
             "Qwen4Exp image",
         )
         if (operator.get("videos_kwargs") or {}).get(
-            "do_resize",
-            operator.get("do_resize", processor.video_processor.do_resize),
+            "do_resize", processor.video_processor.do_resize
         ):
             apply_default_max_pixels(
                 merged,

@@ -141,7 +141,8 @@ These server environment variables bound the media in one request. Set a variabl
 - The single-response limit stops one large download; the request limits stop many smaller inputs.
 - Images are charged at their original size, before resizing, so the default 512 MiB holds about 128 original images of 1 megapixel: a request with many large photos is refused before they are resized. The default decode budget fits 16 frames of 3840 × 2160 (530,841,600 B) or several 12-megapixel images. The budget is a request total: 16 images of the same size can each have at most 8,388,608 pixels (536,870,912 B / 16 / 4 B per pixel), while a single image may have up to the 16,777,216 pixels of `VLLM_MAX_IMAGE_PIXELS`; raise `VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES` if your clients send many large photos.
 - The decode budget does not promise that a long source video fits the separate 256 MiB download limit.
-- Repeated URLs and cache hits are charged again. Failed attempts keep their charges for the current request; a new request starts with a fresh budget.
+- An image whose pixels are decoded only when needed (PNG, JPEG, WebP and most formats) is not decoded when it hits the multimodal processor cache, so it adds nothing to the decode budget. Formats that Pillow decodes while opening the file, such as ICO, are still decoded and charged on every request. Plain requests key an image by its encoded bytes. An image sent with an explicit UUID is keyed by that UUID: on a hit it is not decoded, and the caller guarantees that the same UUID always means the same content.
+- Repeated URLs and media download cache hits are still charged to the item and encoded-byte budgets. Failed attempts keep their charges for the current request; a new request starts with a fresh budget.
 - Size errors are validation failures: the server returns HTTP 400 and the client should not retry unchanged.
 
 ## Per-request overrides

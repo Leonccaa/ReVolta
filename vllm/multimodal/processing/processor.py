@@ -3,6 +3,7 @@
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Callable, Generator, ItemsView, Iterable, Mapping, Sequence
+from concurrent.futures import Future, wait
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import lru_cache, partial
@@ -39,9 +40,11 @@ from ..inputs import (
     MultiModalKwargsOptionalItems,
     PlaceholderRange,
 )
+from ..media.connector import global_thread_pool
 from ..parse import (
     DictEmbeddingItems,
     EmbeddingItems,
+    ModalityDataItems,
     MultiModalDataItems,
     MultiModalUUIDItems,
 )
@@ -994,6 +997,21 @@ def find_mm_placeholders(
     return dict(full_groupby_modality(it))
 
 
+def _get_items(items: ModalityDataItems, idxs: Iterable[int]) -> list[object]:
+    """Get the items in parallel, since media items decode on first access.
+
+    An object that appears more than once is decoded once. On an error, wait
+    for the decodes already started before raising it.
+    """
+    raw = [(idx, items.get_item_for_hash(idx)) for idx in idxs]
+    futures = dict[int, Future]()
+    for idx, item in raw:
+        if id(item) not in futures:
+            futures[id(item)] = global_thread_pool.submit(items.get, idx)
+    wait(futures.values())
+    return [futures[id(item)].result() for _, item in raw]
+
+
 MultiModalIsCached = dict[str, list[bool]]
 """
 A collection of the `is_cached` flag for each item, with a similar structure as
@@ -1425,8 +1443,7 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         mm_missing_data = {}
         for modality, idxs in mm_missing_idxs.items():
             missing_modality_data = []
-            for idx in idxs:
-                data = mm_data_items[modality][idx]
+            for idx, data in zip(idxs, _get_items(mm_data_items[modality], idxs)):
                 if data is None:
                     raise ValueError(
                         f"Cache miss for {modality} at index {idx} "
@@ -1558,8 +1575,12 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         """
         cache = self.cache
 
-        _, passthrough_data = self._get_hf_mm_data(inputs.mm_data_items)
-        if cache is None or passthrough_data:
+        # Do not unwrap the media here: cached items are never decoded.
+        if cache is None or any(
+            items.get_passthrough_data() for items in inputs.mm_data_items.values()
+        ):
+            for items in inputs.mm_data_items.values():
+                _get_items(items, range(len(items)))
             return self._apply_hf_processor(inputs, timing_ctx)
 
         with timing_ctx.record("get_mm_hashes"):

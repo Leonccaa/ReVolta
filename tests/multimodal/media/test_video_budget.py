@@ -136,9 +136,9 @@ def test_image_and_video_share_decoded_budget(monkeypatch, encoded_video):
     out = BytesIO()
     Image.new("RGB", (1, 1)).save(out, "PNG")
     with pytest.raises(ValueError, match="VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES"):
-        connector.fetch_image(
+        _ = connector.fetch_image(
             "data:image/png;base64," + pybase64.b64encode(out.getvalue()).decode()
-        )
+        ).media
 
 
 def test_request_cannot_switch_to_unbounded_decoder():

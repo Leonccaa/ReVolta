@@ -119,8 +119,8 @@ def test_finished_job_returns_its_hot_ids_and_seals_its_pages():
     assert {t.hid for t in out.host_kv.seals} & hids
 
 
-@pytest.mark.parametrize("outcome", ["failed", "aborted_running", "aborted_settled"])
-def test_failed_and_aborted_jobs_return_their_hot_ids(outcome):
+@pytest.mark.parametrize("outcome", ["aborted_running", "aborted_settled"])
+def test_aborted_jobs_return_their_hot_ids(outcome):
     from vllm.v1.request import RequestStatus as Status
 
     s, pool = _lane_scheduler()
@@ -131,11 +131,9 @@ def test_failed_and_aborted_jobs_return_their_hot_ids(outcome):
         _step(s)
         assert not lent & _donated(pool)  # still lent until the reports
         _step(s, LaneReport(finished={job.job_id}))
-    elif outcome == "aborted_settled":
+    else:
         _step(s, LaneReport(finished={job.job_id}))
         s.finish_requests(request.request_id, Status.FINISHED_ABORTED)
-    else:
-        _step(s, LaneReport(failed={job.job_id}))
     assert lent <= _donated(pool)
     assert lent <= set(_step(s).host_kv.donate)
     assert not pool._lane_lent
@@ -438,14 +436,15 @@ def test_shared_lane_jobs_stay_within_their_share():
     first, job = _admit_shared(s, "first")
     held = pool.num_lane_lent()
     # A share the first job's IDs fill: the next job cannot borrow its own
-    # working set and takes the main path.
+    # working set and waits for the lane while the first runs.
     s.lane.config.host_hot_lane_share = held / (pool.num_donated() + held)
     (second,) = make_requests(1, PROMPT, 4, tag="shared")
     s.add_request(second)
     out = _step(s)
     assert not out.lane_jobs
     assert pool.num_lane_lent() == held
-    assert second.request_id in out.num_scheduled_tokens
+    assert second.request_id not in out.num_scheduled_tokens
+    assert second.status == RequestStatus.WAITING
 
 
 def test_shared_lane_partition_too_small_keeps_the_main_path():
@@ -471,3 +470,43 @@ def test_shared_lane_share_one_is_bound_by_the_spare_ids_only():
     s.lane.host_spare = lambda request: spare
     _, job = _admit_shared(s, "spare")
     assert len(job.host_hot_ids) == spare
+
+
+def test_a_long_prompt_waits_for_hot_ids_while_jobs_run():
+    from tests.v1.core.test_long_context_admission import make_requests
+
+    s, pool = _lane_scheduler(max_jobs=2)
+    first, job = _admit(s, pool)
+    # The region has nothing left to lend: the next long prompt waits for the
+    # lane at the head of the queue instead of prefilling on the main path,
+    # and a short prompt behind it is not admitted before it (FCFS).
+    spare = s.lane.host_spare
+    s.lane.host_spare = lambda request: 0
+    (second,) = make_requests(1, PROMPT, 4, tag="wait")
+    (short,) = make_requests(1, 64, 4, tag="short")
+    s.add_request(second)
+    s.add_request(short)
+    out = _step(s)
+    assert not out.lane_jobs
+    assert second.request_id not in out.num_scheduled_tokens
+    assert short.request_id not in out.num_scheduled_tokens
+    assert second.status == RequestStatus.WAITING
+    assert not s.lane.stats.main_path
+    # The first job returns its IDs: the waiting prompt takes the lane.
+    s.lane.host_spare = spare
+    out = _step(s, LaneReport(finished={job.job_id}))
+    out = out if out.lane_jobs else _step(s)
+    assert [j.new_req.req_id for j in out.lane_jobs] == [second.request_id]
+
+
+def test_with_no_job_running_a_short_region_takes_the_main_path():
+    from tests.v1.core.test_long_context_admission import make_requests
+
+    s, pool = _lane_scheduler()
+    s.lane.host_spare = lambda request: 0
+    (request,) = make_requests(1, PROMPT, 4, tag="main")
+    s.add_request(request)
+    out = _step(s)
+    assert not out.lane_jobs
+    assert request.request_id in out.num_scheduled_tokens
+    assert s.lane.stats.main_path == {"hot region": 1}

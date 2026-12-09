@@ -10,28 +10,54 @@ From 0.3.0 the lane is on by default for Qwen4-35B-A3B and Qwen3.8 Flash-Next: n
 vllm serve <model> ... --prefill-lane-config '{"enabled": false}'
 ```
 
-At start-up the log says `Prefill lane ready: ...` when it runs, and one `Prefill lane job N: ...` line follows per long prompt. When it cannot run with the configuration, the log says `Prefill lane disabled: <reason>` and the server runs as without it. It never keeps a configuration that starts without it from starting: when the KV cache would not hold one `--max-model-len` request with the lane, the lane turns itself off before the KV cache is allocated and gives its memory back to it.
+At start-up the log says `Prefill lane ready: ...` when it runs, and one `Prefill lane job N: ...` line follows per long prompt.
 
-The lane turns itself off at start-up, with the reason in the log, when:
+What happens when the lane cannot run depends on how it was turned on:
+
+| `--prefill-lane-config` | Lane cannot run at start-up |
+|---|---|
+| not given (the model profile turns it on) | the lane turns itself off, the log says `Prefill lane disabled: <reason>` (WARNING), and the server runs as without it |
+| `'{"enabled": true}'` | start-up fails with the reason and what to change |
+| `'{"enabled": false}'` | the lane is off |
+
+On by the profile, the lane never keeps a configuration that starts without it from starting: when the KV cache would not hold one `--max-model-len` request with the lane, the lane turns itself off before the KV cache is allocated and gives its memory back to it. With `{"enabled": true}` start-up fails there instead, with the memory the lane takes per GPU; raise `--gpu-memory-utilization`, lower `--max-model-len`, or turn the lane off.
+
+The lane cannot run at start-up, with the reason in the log or the error, when:
 
 - the TP GPUs have no CUDA peer access between them (the lane's collectives copy through peer memory). The log says `Prefill lane disabled: the GPUs have no peer-to-peer access between them (the tensor-parallel GPUs cannot all map each other's memory ...)`. Not run on a machine without peer access: the test machines have it; unit tests cover that every rank turns the lane off;
 - `--max-num-seqs` is under 2 (a lane job takes a request slot);
 - its chunks would be under 257 tokens (`--max-num-batched-tokens` or `chunk_tokens` too small);
 - the KV cache would not hold one `--max-model-len` request with the lane;
 - after the KV cache is allocated, less than the lane's activation peak plus `post_kv_reserve_mib` is free, or the lane needs more than it set aside (the log gives the value to set);
-- a setting it does not cover is on: the PLE CPU offload worker (`VLLM_PLE_CPU_OFFLOAD=1` or the PLE disk cascade; support is planned), a KV connector other than the OffloadingConnector, the long-context KV mode with the main K/V on the GPU, the host KV static hot pool, the SM70 FP8 visible dense prefill MM, online QPN8, AWQ g128 exact-dense prefill, or a draft method other than MTP and DFlash.
+- a setting it does not cover is on: a KV connector other than the OffloadingConnector, the long-context KV mode with the main K/V on the GPU, the host KV static hot pool, the SM70 FP8 visible dense prefill MM, online QPN8, AWQ g128 exact-dense prefill, or a draft method other than MTP and DFlash.
 
-None of these is on in the default configurations; the published Flash-Next AWQ checkpoints are g32. Multimodal requests, prompt embeddings, pooling and requests with prompt logprobs always take the main path.
+None of these is on in the default configurations; the published Flash-Next AWQ checkpoints are g32. With the PLE CPU offload worker (`VLLM_PLE_CPU_OFFLOAD=1`, the table in its memory or on disk) the lane runs and is experimental; see [Whole PLE table on disk](known-limits.md#whole-ple-table-on-disk-experimental). Multimodal requests, prompt embeddings, pooling and requests with prompt logprobs always take the main path.
+
+### A lane job that fails stops the server
+
+If a lane job fails while serving, the engine stops with an error, however the lane was turned on; requests do not fall back to the main path. Every GPU's worker stops with it. The error names the job, the request and the prompt length; the failing worker's log has an ERROR line `Prefill lane job N (...) failed on rank R at ...` with the chunk and the SM tier, followed by `Lane prefill_lane: job N failed` with the traceback. This is a bug in the lane or a configuration it does not handle: please open an issue with that log. To serve meanwhile, start with `--prefill-lane-config '{"enabled": false}'`.
 
 ## Options
 
 Every option has a default from the model profile; set them in the same JSON object.
 
-- `min_prompt_tokens` (4096): prompts with fewer tokens left to compute, after the prefix cache, stay on the main path.
-- `max_jobs` (16): how many long prompts the lane holds at once. They take turns one chunk at a time, so a medium prompt does not wait for a long one to finish. Capped at `--max-num-seqs`.
-- `chunk_tokens` (8192 on both models): the largest chunk the lane runs while the main path is busy; `chunk_tokens_full` (default `--max-num-batched-tokens`) the largest while the main path is idle. Chunks follow the model's state blocks.
+Three limits decide where a prompt goes and how much each path takes per step. They are set independently; none caps another.
+
+| Limit | Option | Qwen4-35B | Flash-Next | What it does |
+|---|---|---|---|---|
+| Main path's step | `main_step_tokens` | 1200 | 1760 | The most tokens the main path runs in one step (decodes, short prompts and the tail a lane job leaves). Its memory profile runs a forward of this size, so the KV cache sets aside the main path's activations for it rather than for `--max-num-batched-tokens`. |
+| Lane's chunk | `chunk_tokens`, `chunk_tokens_full` | 8192, `--max-num-batched-tokens` | 8192, `--max-num-batched-tokens` | The most tokens the lane runs in one forward while the main path is busy, and while it is idle. Chunks follow the model's state blocks. |
+| Threshold | `min_prompt_tokens` | 2144 | 3264 | Prompts with at least this many tokens left after the prefix cache take the lane. |
+
+The profiles set the main step to one state block (1072 or 1632 tokens) beside 16 decodes with up to 7 draft tokens each, and the threshold to two blocks, so that a prompt under the threshold, and the one or two blocks a lane job leaves to the main path, take about two main steps; with more than 16 requests at once, raise `main_step_tokens` with `--max-num-seqs`. The threshold counts what the lane would run (up to the last state block before the prompt's end, one block earlier with a draft model), not the whole prompt, and the main step is shared with decodes and other prompts, so two steps is the aim, not a bound. A main step you set without a threshold sets the threshold to what the main path reads in two steps. A step or chunk you set above `--max-num-batched-tokens`, which sizes both paths' buffers, fails at start-up; a profile default above it is lowered to it. A smaller main step makes a long prompt that stays on the main path (see below) take more steps. While multimodal requests stay on the main path, the main path's profile also keeps the image encoder's peak, so a smaller main step saves little memory on a server with images enabled.
+
+Other options:
+
+- `max_jobs` (none): how many long prompts the lane holds at once. They take turns one chunk at a time, so a medium prompt does not wait for a long one to finish. Each job holds a request slot, as a prompt queued on the main path would, so `--max-num-seqs` bounds them; set it to hold fewer. More jobs take turns, so each long prompt's first token comes later.
 - `cuda_graphs` (off): capture the full-GPU tier's chunks as CUDA graphs; see below.
 - `post_kv_reserve_mib` (64; 192 for Qwen4-35B on TP2): GPU memory set aside for what the lane allocates once the KV cache exists. The lane's activations, buffers and attention workspaces are counted before the KV cache; only block tables and attention metadata are left after it.
+
+Long prompts that stay on the main path: multimodal requests, prompt embeddings, pooling, requests with prompt logprobs, a prompt whose shared prefix with another request ends inside it before it is cached, a prompt that spans a state checkpoint of `--prefix-cache-retention-interval`, and a prompt the lane cannot plan into chunks. They are prefilled correctly, in main steps. With Active Host KV, a long prompt the hot pool cannot lend one pass's working set to waits for the lane at the head of the queue while lane jobs run (no later request is admitted before it), and takes the main path when none does. When the lane turns itself off at start-up, the main path keeps its step, as its memory was profiled for it. Each lane job's log line counts the long prompts that took the main path, by reason.
 
 ## Memory
 
@@ -56,4 +82,4 @@ Not measured on 16 GB cards; the 16 GB configurations were checked on 32 GB card
 ## Known limitations
 
 - A cancelled long prompt that is already in the lane is prefilled to the end before its memory is freed.
-- `"comm_backend": "nccl"` is for comparison only: if one rank fails in the middle of a job, the other ranks may wait for it.
+- `"comm_backend": "nccl"` is for comparison only: if one rank fails in the middle of a job, the other ranks may wait for it until the engine stops them.

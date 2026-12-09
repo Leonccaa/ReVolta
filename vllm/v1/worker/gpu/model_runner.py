@@ -1206,6 +1206,39 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         assert self.pooling_runner is not None
         self.pooling_runner.dummy_pooler_run(hidden_states)
 
+    _profile_num_tokens: int | None = None
+
+    @property
+    def profile_num_tokens(self) -> int:
+        """The largest forward of a main-path step, which memory profiling
+        and the warm-ups after the KV cache run. With the prefill lane on, the
+        scheduler's step (PrefillLaneConfig.main_step_tokens, or a given
+        max_num_scheduled_tokens) plus the draft slots a speculative method
+        may add, or the largest CUDA graph size if that is larger (a step may
+        run padded to it); else max_num_batched_tokens. Fixed at its first
+        use (profiling), so a lane that turns itself off later leaves it as
+        profiled."""
+        if self._profile_num_tokens is not None:
+            return self._profile_num_tokens
+        num_tokens = self.max_num_tokens
+        scheduled = self.scheduler_config.max_num_scheduled_tokens
+        if self.vllm_config.prefill_lane_config.enabled and scheduled is not None:
+            spec = self.vllm_config.speculative_config
+            slots = 0
+            if spec is not None:
+                slots = (
+                    spec.max_num_new_target_slots_for_drafting
+                    * self.scheduler_config.max_num_seqs
+                )
+            num_tokens = min(num_tokens, scheduled + slots)
+            # A step may run padded to a captured CUDA graph size: profile the
+            # largest one too (no larger graph is captured).
+            if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
+                largest = self.compilation_config.max_cudagraph_capture_size or 0
+                num_tokens = min(self.max_num_tokens, max(num_tokens, largest))
+        self._profile_num_tokens = num_tokens
+        return num_tokens
+
     @torch.inference_mode()
     def profile_run(self) -> None:
         self.encoder_profile_peak = 0
@@ -1224,13 +1257,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.encoder_profile_peak = torch.accelerator.max_memory_allocated(self.device)
         torch.accelerator.reset_peak_memory_stats(self.device)
         decoder_base = torch.accelerator.memory_allocated(self.device)
+        num_tokens = self.profile_num_tokens
         hc_sp_min_tokens = self.hc_sp_min_tokens
-        if hc_sp_min_tokens is not None and self.max_num_tokens >= hc_sp_min_tokens:
+        if hc_sp_min_tokens is not None and num_tokens >= hc_sp_min_tokens:
             self._dummy_run(
-                self.max_num_tokens, skip_attn=True, is_profile=True, profile_hc_sp=True
+                num_tokens, skip_attn=True, is_profile=True, profile_hc_sp=True
             )
         hidden_states, sample_hidden_states = self._dummy_run(
-            self.max_num_tokens, skip_attn=True, is_profile=True
+            num_tokens, skip_attn=True, is_profile=True
         )
 
         # Only run sampler/pooler on last PP rank (non-last ranks return None).

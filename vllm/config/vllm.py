@@ -2136,9 +2136,24 @@ class VllmConfig:
                 revolta_profile_enabled = True
                 model_profile.refine_config(self, ctx)
                 qwen_qsa_profile = model_profile.QWEN_QSA_POLICY
-            self.prefill_lane_config.resolve(
+            lane = self.prefill_lane_config
+            given = lane.given_limits()
+            threshold_given = lane.min_prompt_tokens is not None
+            lane.resolve(
                 model_profile.prefill_lane_defaults(ctx) if ctx.admitted else {}
             )
+            if lane.enabled:
+                lane.check_given_limits(
+                    given, self.scheduler_config.max_num_batched_tokens
+                )
+                if "main_step_tokens" in given and not threshold_given:
+                    # The threshold follows a given main step: prompts the
+                    # main path reads in two steps stay on it.
+                    spec = self.speculative_config
+                    lane.min_prompt_tokens = lane.threshold_for_main_step(
+                        self.scheduler_config.max_num_seqs,
+                        spec.num_speculative_tokens if spec is not None else 0,
+                    )
             apply_revolta_kernel_profile(self.kernel_config, enabled=qwen_qsa_profile)
         speculative_profile = (
             qwen_qsa_profile
@@ -3839,6 +3854,21 @@ class VllmConfig:
         To account for this, we need to decrease the max_num_scheduled_tokens by an
         upper bound on the number of slots that can be added.
         """
+        lane = self.prefill_lane_config
+        step = lane.main_step_tokens if lane.enabled else None
+        if (
+            step is not None
+            and self.scheduler_config.max_num_scheduled_tokens is None
+            and step < self.scheduler_config.max_num_batched_tokens
+        ):
+            # The main path's step with the lane on (see PrefillLaneConfig).
+            delta = 0
+            if self.speculative_config is not None:
+                delta = (
+                    self.speculative_config.max_num_new_target_slots_for_drafting
+                    * self.scheduler_config.max_num_seqs
+                )
+            self.scheduler_config.max_num_scheduled_tokens = step - delta
         if self.speculative_config is not None:
             scheduled_token_delta = (
                 self.speculative_config.max_num_new_target_slots_for_drafting

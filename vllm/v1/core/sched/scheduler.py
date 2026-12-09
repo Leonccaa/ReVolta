@@ -49,7 +49,7 @@ from vllm.v1.core.kv_cache_hit_contract import (
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
 from vllm.v1.core.sched.interface import PauseState, SchedulerInterface
-from vllm.v1.core.sched.lane import PrefillLaneScheduler, lane_block_ids
+from vllm.v1.core.sched.lane import LANE_WAIT, PrefillLaneScheduler, lane_block_ids
 from vllm.v1.core.sched.mixed_prefill import MixedPrefillBudget
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -1485,23 +1485,12 @@ class Scheduler(SchedulerInterface):
                     num_new_local_computed_tokens = 0
                     num_computed_tokens = request.num_computed_tokens
 
-                # Use the KV frontier for both new and resumed requests.
-                if (
-                    self.ec_connector is not None
-                    and request.mm_features
-                    and not self.ec_connector.ensure_cache_available(
-                        request, num_computed_tokens
-                    )
-                ):
-                    request_queue.pop_request()
-                    step_skipped_waiting.prepend_request(request)
-                    continue
-
                 encoder_inputs_to_schedule = None
                 external_load_encoder_input = []
                 new_encoder_compute_budget = encoder_compute_budget
 
                 lane_end = None
+                lane_checked = False
                 if (
                     self.lane is not None
                     and request.status == RequestStatus.WAITING
@@ -1514,6 +1503,34 @@ class Scheduler(SchedulerInterface):
                     not in self.kv_cache_manager.coordinator.exact_end.hits
                 ):
                     lane_end = self.lane.admit(request, num_computed_tokens)
+                    lane_checked = True
+                    if lane_end == LANE_WAIT:
+                        # The lane cannot take it yet (host KV hot region): it
+                        # waits for the lane at the head of the queue, and no
+                        # later request is admitted before it.
+                        break
+                    if self.lane.deferred:
+                        # Images or video to encode wait for a lane slot.
+                        request_queue.pop_request()
+                        step_skipped_waiting.prepend_request(request)
+                        continue
+
+                # Use the KV frontier for both new and resumed requests. After
+                # the lane's decision: a request waiting for the lane does not
+                # fetch its encoder outputs before it can use them.
+                if (
+                    self.ec_connector is not None
+                    and request.mm_features
+                    and not self.ec_connector.ensure_cache_available(
+                        request, num_computed_tokens
+                    )
+                ):
+                    if lane_end is not None:
+                        assert self.lane is not None
+                        self.lane.withdraw()
+                    request_queue.pop_request()
+                    step_skipped_waiting.prepend_request(request)
+                    continue
                 # Blocks are allocated now; their tokens are computed later.
                 parked = load_kv_async or lane_end is not None
 
@@ -1790,10 +1807,19 @@ class Scheduler(SchedulerInterface):
                             self.lane.mamba_align,
                         ),
                         lane_end,
+                        ec_metadata=(
+                            self.ec_connector.build_lane_meta(
+                                request, num_computed_tokens, lane_end
+                            )
+                            if self.ec_connector is not None
+                            else None
+                        ),
                     )
                     self._inflight_prefills.add(request)
                     continue
 
+                if self.lane is not None and lane_checked:
+                    self.lane.scheduled_on_main_path(request)
                 self.running.append(request)
                 if self.log_stats:
                     request.record_event(

@@ -3125,8 +3125,11 @@ def test_lane_main_coresident_sms(profile_name, expected, tp, reserve, mode):
         "enabled": True,
         "main_coresident_sms": expected,
         "chunk_tokens": 8192,
-        "max_jobs": 16,
         "post_kv_reserve_mib": reserve,
+        # One state block (1632 / 1072 tokens) beside 16 decodes with 7 drafts,
+        # and the two blocks the main path reads in two such steps.
+        "main_step_tokens": 1760 if profile_name == "flash_next" else 1200,
+        "min_prompt_tokens": 3264 if profile_name == "flash_next" else 2144,
     }
     assert profile[profile_name].prefill_lane_defaults(ctx) == lane
 

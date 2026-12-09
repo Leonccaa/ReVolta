@@ -42,6 +42,8 @@ import torch
 from vllm.config.compilation import CUDAGraphMode
 from vllm.logger import init_logger
 from vllm.model_executor.offloader import get_offloader, set_offloader
+from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.utils.mem_utils import format_gib
 from vllm.v1.core.sched.output import (
     CachedRequestData,
@@ -49,7 +51,11 @@ from vllm.v1.core.sched.output import (
     SchedulerOutput,
 )
 from vllm.v1.kv_cache_interface import MambaSpec
-from vllm.v1.lane import lane_unsupported_reason, prefill_lane_chunk_limits
+from vllm.v1.lane import (
+    lane_takes_multimodal,
+    lane_unsupported_reason,
+    prefill_lane_chunk_limits,
+)
 from vllm.v1.lane.jobs import (
     MIN_LANE_CHUNK_TOKENS,
     LaneJob,
@@ -111,6 +117,23 @@ def _max_rank(value: int) -> int:
 def _any_rank(flag: bool) -> bool:
     """Whether ``flag`` holds on any rank (see _max_rank)."""
     return _max_rank(int(flag)) > 0
+
+
+_LANE_OFF = "--prefill-lane-config '{\"enabled\": false}'"
+
+
+def _turn_off(config, reason: str, fix: str = "") -> None:
+    """The lane cannot run (start-up; every rank decides alike). On by the
+    model profile's default, it turns itself off with a warning; turned on
+    explicitly, start-up fails with ``reason`` and how to change it."""
+    if config.enabled_by_default:
+        logger.warning("Prefill lane disabled: %s", reason)
+        return
+    raise RuntimeError(
+        f"Prefill lane cannot run: {reason}. It was turned on with "
+        f'prefill_lane_config {{"enabled": true}}. {fix}To serve without '
+        f"the lane, start with {_LANE_OFF}."
+    )
 
 
 def _peer_access(
@@ -363,12 +386,28 @@ class PrefillLaneRunner(GPUModelRunner):
         self._host_job: int | None = None
         self._host_saved: dict[int, Any] = {}
         self.graph_sizes = frozenset(graph_sizes)
+        # Each job's held encoder outputs with the end of their placeholder
+        # (one job with inputs to encode runs at a time), its EC loads not
+        # started yet (offset and load), and those started and not yet
+        # released (mm_hash: transfer id).
+        self._job_encoder_ends: dict[int, dict[str, int]] = {}
+        self._job_ec_pending: dict[int, dict[str, tuple[int, Any]]] = {}
+        self._job_ec_loads: dict[int, dict[str, int]] = {}
         # GPUModelRunner.__init__ installs a fresh process-wide offloader; the
         # main runner's stays in place.
         offloader = get_offloader()
         super().__init__(main.vllm_config, main.device)
         set_offloader(offloader)
         self.load_model()
+        # The main scheduler's per-step encoder budget (raised to fit one
+        # input), by which the lane encodes before the forward.
+        self.encoder_budget = (
+            MultiModalBudget(
+                main.vllm_config, MULTIMODAL_REGISTRY
+            ).encoder_compute_budget
+            if lane_takes_multimodal(main.vllm_config) and main.supports_mm_inputs
+            else 0
+        )
 
     @property
     def main_stream(self) -> torch.cuda.Stream:
@@ -677,8 +716,149 @@ class PrefillLaneRunner(GPUModelRunner):
             )
         out.num_scheduled_tokens = {req_id: hi - lo}
         out.total_num_scheduled_tokens = hi - lo
+        if new_req.mm_features:
+            out.scheduled_encoder_inputs = self._encoder_inputs(new_req, lo, hi)
         self.execute_model(out)
         self.sample_tokens(None)
+
+    def _encoder_inputs(
+        self, new_req: NewRequestData, lo: int, hi: int
+    ) -> dict[str, list[int]]:
+        """The encoder inputs of chunk [lo, hi) that are not cached yet, by
+        the main scheduler's rule: those whose tokens the chunk reaches, the
+        drafter's one-token lookahead included. Batches of the main path's
+        per-step encoder budget are encoded here; the last one is returned
+        for the forward to encode."""
+        req_id = new_req.req_id
+        lookahead = int(
+            self.speculator is not None and self.speculator.supports_mm_inputs
+        )
+        encoder_cache = self.encoder_cache
+        assert encoder_cache is not None
+        cached = encoder_cache.encoder_outputs
+        budget = self.encoder_budget
+        batches: list[list[int]] = [[]]
+        used = 0
+        for i, feature in enumerate(new_req.mm_features):
+            pos = feature.mm_position
+            if pos.offset >= hi + lookahead:
+                break
+            if pos.offset + pos.length <= lo or feature.identifier in cached:
+                continue
+            num_embeds = pos.get_num_embeds()
+            if batches[-1] and used + num_embeds > budget:
+                batches.append([])
+                used = 0
+            batches[-1].append(i)
+            used += num_embeds
+        if len(batches) > 1:
+            # The forward adds the request; the encoder needs its items now.
+            encoder_cache.add_request(req_id, new_req.mm_features)
+            for batch in batches[:-1]:
+                self.model_state.execute_mm_encoder({req_id: batch})
+        return {req_id: batches[-1]} if batches[-1] else {}
+
+    def hold_encoder_outputs(self, job: LaneJob) -> None:
+        """Hold the encoder outputs the job reaches, the one at its end
+        included (the drafter's lookahead); the scheduler admits no input
+        twice in a job. Those it pinned in the EC connector's CPU cache are
+        loaded chunk by chunk (load_encoder_outputs)."""
+        new_req = job.new_req
+        ends: dict[str, int] = {}
+        offsets: dict[str, int] = {}
+        for feature in new_req.mm_features or ():
+            pos = feature.mm_position
+            if pos.offset > job.end:
+                break
+            if pos.offset + pos.length > new_req.num_computed_tokens:
+                ends[feature.identifier] = pos.offset + pos.length
+                offsets[feature.identifier] = pos.offset
+        self._job_encoder_ends[job.job_id] = ends
+        self._job_ec_loads[job.job_id] = {}
+        meta = job.ec_metadata
+        if meta is not None:
+            from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
+                ECCPUConnectorMetadata,
+            )
+
+            assert isinstance(meta, ECCPUConnectorMetadata)
+            self._job_ec_pending[job.job_id] = {
+                mm_hash: (offsets[mm_hash], load)
+                for mm_hash, load in meta.loads.items()
+            }
+
+    def load_encoder_outputs(self, job_id: int, hi: int) -> None:
+        """Load the job's pinned encoder outputs that start by token ``hi``
+        (a chunk's end, as the scheduler pinned the one at the job's end), on
+        the current stream; the outputs on GPU stay those of the chunk."""
+        pending = self._job_ec_pending.get(job_id)
+        if not pending:
+            return
+        from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
+            ECCPUConnectorMetadata,
+        )
+
+        loads = {h: load for h, (offset, load) in pending.items() if offset <= hi}
+        if loads:
+            for mm_hash, load in loads.items():
+                del pending[mm_hash]
+                self._job_ec_loads[job_id][mm_hash] = load[0]
+            self._ec_load(ECCPUConnectorMetadata(loads=loads))
+
+    def free_encoder_outputs(self, job_id: int, before: int | None = None) -> None:
+        """Let go of the job's encoder outputs whose placeholders all end by
+        token ``before`` (all of them when None), as the main scheduler frees
+        them once computed: they leave the cache, and the job's EC loads of
+        them are released (their pins drop once the copies queued so far have
+        run). The lane's stream has synchronized."""
+        ends = self._job_encoder_ends.get(job_id, {})
+        loads = self._job_ec_loads.get(job_id, {})
+        passed = [h for h, end in ends.items() if before is None or end <= before]
+        for mm_hash in passed:
+            del ends[mm_hash]
+            assert self.encoder_cache is not None
+            self.encoder_cache.free_encoder_cache(mm_hash)
+        # Every load is of an output the job holds (the same selection).
+        releases = [loads.pop(h) for h in passed if h in loads]
+        if before is None:
+            self._job_encoder_ends.pop(job_id, None)
+            self._job_ec_loads.pop(job_id, None)
+            # Left only by a job that failed, which stops the engine.
+            self._job_ec_pending.pop(job_id, None)
+        if releases:
+            from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
+                ECCPUConnectorMetadata,
+            )
+
+            self._ec_load(ECCPUConnectorMetadata(releases=list(releases)))
+
+    def _ec_load(self, meta: Any) -> None:
+        """Run the EC connector's load step for the lane's metadata. The
+        completions reach the scheduler with the main runner's next worker
+        metadata, as its own do."""
+        from vllm.distributed.ec_transfer import get_ec_transfer
+        from vllm.distributed.ec_transfer.ec_connector.cpu.connector import (
+            ECCPUConnector,
+        )
+
+        assert self.encoder_cache is not None
+        ec = get_ec_transfer()
+        assert isinstance(ec, ECCPUConnector)
+        ec.load_for_lane(self.encoder_cache.encoder_outputs, meta)
+
+    def encoder_peak(self) -> int:
+        """The memory one encoder run takes beyond what was allocated before
+        it, measured as the main runner's profile measures it: the encoder
+        at the main path's per-step budget plus its cached outputs."""
+        torch.accelerator.reset_peak_memory_stats(self.device)
+        before = torch.accelerator.memory_allocated(self.device)
+        self.model_state.encoder_runner.profile_encoder_cache(
+            self.vllm_config, MULTIMODAL_REGISTRY
+        )
+        assert self.encoder_cache is not None
+        self.encoder_cache.encoder_outputs.clear()
+        torch.cuda.current_stream().synchronize()
+        return torch.accelerator.max_memory_allocated(self.device) - before
 
 
 class PrefillLane:
@@ -753,6 +933,23 @@ class PrefillLane:
         self.activation_peak: int = self.runtime.call(
             self.runner.warmup, self.full_chunk_limit, True
         )
+        if lane_takes_multimodal(main.vllm_config) and main.supports_mm_inputs:
+            mm_config = main.model_config.multimodal_config
+            if mm_config is not None and not mm_config.skip_mm_profiling:
+                # The lane's encoder runs beside the main path's: its peak
+                # comes on top, with one budget of outputs. The lane runs one
+                # job with inputs to encode at a time and holds the outputs
+                # of its chunk on the GPU (unless they stay host resident):
+                # the chunk's own tokens and the inputs crossing its ends,
+                # each at most one budget, so up to a chunk and a budget more.
+                self.activation_peak += self.runtime.call(self.runner.encoder_peak)
+                encoder_runner = self.runner.model_state.encoder_runner
+                if encoder_runner.host_staging is None:
+                    rows = self.full_chunk_limit + self.runner.encoder_budget
+                    dtype = main.model_config.dtype
+                    assert isinstance(dtype, torch.dtype)
+                    embeds = main.model_config.get_inputs_embeds_size()
+                    self.activation_peak += rows * embeds * dtype.itemsize
         reserve = main.vllm_config.prefill_lane_config.post_kv_reserve_mib
         # With a reserve given (by the user or the model profile) and the KV
         # cache sized by profiling, each restricted tier also runs once here:
@@ -852,8 +1049,7 @@ class PrefillLane:
                 reason = (
                     "the GPUs have no peer-to-peer access between them (the "
                     "tensor-parallel GPUs cannot all map each other's memory "
-                    "through CUDA IPC, which the lane's collectives need); the "
-                    "server runs without the lane"
+                    "through CUDA IPC, which the lane's collectives need)"
                 )
         tiers: list[SmPartition] = []
         if reason is None:
@@ -882,9 +1078,8 @@ class PrefillLane:
             # still synchronizes a segment's streams when it releases it.
             for tier in tiers:
                 tier.release()
-            logger.warning(
-                "Prefill lane disabled: %s",
-                reason or "it could not start on another rank (see its log)",
+            _turn_off(
+                config, reason or "it could not start on another rank (see its log)"
             )
             return None
 
@@ -986,12 +1181,13 @@ class PrefillLane:
             peak_mib + max(0, self.post_kv_reserve - (self.prebuilt_bytes >> 20))
         ) << 20
         if _any_rank(free < required):
-            logger.warning(
-                "Prefill lane disabled: with the fixed KV cache size, less than "
-                "%s GiB (its activation peak plus what it sets aside for after "
-                "the KV cache) would be free on at least one rank (%s GiB here).",
-                format_gib(required),
-                format_gib(max(0, free)),
+            _turn_off(
+                self.main.vllm_config.prefill_lane_config,
+                f"with the fixed KV cache size, less than {format_gib(required)} "
+                "GiB (its activation peak plus what it sets aside for after the "
+                "KV cache) would be free on at least one rank "
+                f"({format_gib(max(0, free))} GiB here)",
+                "Lower kv_cache_memory_bytes to leave that much free. ",
             )
             return False
         return True
@@ -1014,9 +1210,9 @@ class PrefillLane:
         if store is not None and store.lane_view is None:
             # The host KV geometry fell back to the static hot pool, the same
             # on every rank: the lane borrows hot slots from the shared region.
-            logger.warning(
-                "Prefill lane disabled: host KV runs without the shared hot "
-                "region (static hot pool)."
+            _turn_off(
+                self.main.vllm_config.prefill_lane_config,
+                "host KV runs without the shared hot region (static hot pool)",
             )
             self.shutdown()
             self._release_restricted_tiers()
@@ -1035,12 +1231,13 @@ class PrefillLane:
             0, self.post_kv_reserve - (self.prebuilt_bytes >> 20)
         )
         if _any_rank(free < required_mib << 20):
-            logger.warning(
-                "Prefill lane disabled: less than %d MiB (the lane's activation "
-                "peak plus what it sets aside for after the KV cache) is free "
-                "after the KV cache on at least one rank (%s GiB here).",
-                required_mib,
-                format_gib(free),
+            _turn_off(
+                self.main.vllm_config.prefill_lane_config,
+                f"less than {required_mib} MiB (the lane's activation peak plus "
+                "what it sets aside for after the KV cache) is free after the KV "
+                f"cache on at least one rank ({format_gib(free)} GiB here)",
+                "Lower gpu_memory_utilization (or kv_cache_memory_bytes) to "
+                "leave that much free. ",
             )
             self.shutdown()
             self._release_restricted_tiers()
@@ -1116,20 +1313,16 @@ class PrefillLane:
         # it comes from that rank's peak); every rank takes the same decision.
         if _any_rank(need > budget):
             most = _max_rank(need)
-            logger.warning(
-                "Prefill lane disabled: at least one rank needs more after the KV "
-                "cache than it set aside. This rank needs %s GiB beyond its "
-                "profiled activation peak (%s GiB kept, %s GiB peak) of %d MiB "
-                "set aside, %d MiB of it for CUDA graphs; the most on a rank is "
-                "%s GiB. Raise prefill_lane_config.post_kv_reserve_mib to at "
-                "least %d to use the lane.",
-                format_gib(need),
-                format_gib(kept),
-                format_gib(peak),
-                self.post_kv_reserve,
-                self.graphs_mib,
-                format_gib(most),
-                -(-most >> 20) - self.graphs_mib,
+            _turn_off(
+                self.main.vllm_config.prefill_lane_config,
+                "at least one rank needs more after the KV cache than it set "
+                f"aside. This rank needs {format_gib(need)} GiB beyond its "
+                f"profiled activation peak ({format_gib(kept)} GiB kept, "
+                f"{format_gib(peak)} GiB peak) of {self.post_kv_reserve} MiB set "
+                f"aside, {self.graphs_mib} MiB of it for CUDA graphs; the most "
+                f"on a rank is {format_gib(most)} GiB. Raise "
+                "prefill_lane_config.post_kv_reserve_mib to at least "
+                f"{-(-most >> 20) - self.graphs_mib} to use the lane",
             )
             self.shutdown()
             return False
@@ -1193,7 +1386,10 @@ class PrefillLane:
         assert chunks is not None, "the scheduler admits only plannable jobs"
         used = [[0, 0.0] for _ in self.tiers]
         i = 0
+        # Where the job stands, for the error log of a failure.
+        where = "choosing the tier of its first forward"
         try:
+            runner.hold_encoder_outputs(job)
             while i < len(chunks):
                 # Tier 0 is the full tier, then the restricted tiers from the
                 # largest down: n requests on the main path take the n-th.
@@ -1205,6 +1401,13 @@ class PrefillLane:
                     else None
                 )
                 j = next_chunk_end(chunks, i, limit)
+                where = (
+                    (f"chunk {j}" if j == i + 1 else f"chunks {i + 1}-{j}")
+                    + f" of {len(chunks)} (tokens "
+                    f"[{chunks[i][0]}, {chunks[j - 1][1]})) on the "
+                    f"{self.tiers[tier].sms}-SM tier (main-path load "
+                    f"{self.main_load})"
+                )
                 start = time.perf_counter()
                 # Wait for each chunk, so the next one's tier follows the
                 # current load and the tier streams need no ordering. The
@@ -1220,6 +1423,7 @@ class PrefillLane:
                     lo = chunks[i][0]
                     if debug is not None:
                         debug.begin_step()
+                    runner.load_encoder_outputs(job.job_id, chunks[j - 1][1])
                     self._chunk_in_flight = (
                         time.monotonic(),
                         job.job_id,
@@ -1252,20 +1456,41 @@ class PrefillLane:
                                     self._replica_dropped.get(job.job_id, 0)
                                     + debug.dropped
                                 )
+                runner.free_encoder_outputs(job.job_id, chunks[j - 1][1])
                 used[tier][0] += 1
                 used[tier][1] += time.perf_counter() - start
                 i = j
                 if i < len(chunks):
+                    where = f"after chunk {i} of {len(chunks)}"
                     yield
-        except BaseException:
+        except BaseException as error:
             # The other ranks are in, or about to enter, a collective this
             # rank will not join.
-            from vllm.distributed.parallel_state import abort_tp_lane_collectives
+            from vllm.distributed.parallel_state import (
+                abort_tp_lane_collectives,
+                get_world_group,
+            )
 
             abort_tp_lane_collectives()
+            if isinstance(error, Exception) and not self.runtime._stopping:
+                # The lane runtime logs the traceback next.
+                prompt = new_req.prefill_token_ids or new_req.prompt_token_ids
+                logger.error(
+                    "Prefill lane job %d (request %s, %d prompt tokens, lane "
+                    "tokens [%d, %d)) failed on rank %d at %s: %r",
+                    job.job_id,
+                    new_req.req_id,
+                    len(prompt or ()),
+                    new_req.num_computed_tokens,
+                    job.end,
+                    get_world_group().rank_in_group,
+                    where,
+                    error,
+                )
             raise
         finally:
             runner.end_job(job.job_id)
+            runner.free_encoder_outputs(job.job_id)
             runner._remove_request(new_req.req_id)
         logger.info(
             "Prefill lane job %d: %s%s.",

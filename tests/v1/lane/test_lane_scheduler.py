@@ -814,7 +814,8 @@ def test_main_path_needs_encoder_reserve_to_schedule_an_encode(lane_state):
         ([5, 11], False, None, False),
         ([], True, None, False),
         ([], False, "ECCPUConnector", True),
-        ([], False, "ECExampleConnector", False),
+        ([], False, "ECExampleConnector", True),
+        ([], False, "ECOtherConnector", False),
     ],
 )
 def test_lane_takes_multimodal_only_where_it_can_run_the_encoder(

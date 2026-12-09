@@ -311,17 +311,18 @@ def test_ec_consumer_reserves_deepstack_width(monkeypatch):
     assert cache.shape == (IMAGE_TOKENS, 4 * HIDDEN_SIZE)
 
 
-# A full 16384-token cache plus one request of four maximum-size images.
-HOST_REGION_BYTES = 5 * UNPADDED_CACHE_BYTES
+# One request of four maximum-size images.
+HOST_REGION_BYTES = 4 * UNPADDED_CACHE_BYTES
 
 
+@pytest.mark.parametrize("consumer", [True, False])
 @pytest.mark.parametrize("cpu_bytes", [HOST_REGION_BYTES - 1, HOST_REGION_BYTES])
-def test_host_ec_consumer_reserves_only_staging(monkeypatch, cpu_bytes):
-    """An ECCPUConnector consumer keeps encoder outputs in host memory: the
-    profile reserves no encoder cache, only the staging buffer allocated at
-    init. Startup fails unless the host region holds the outputs a full
-    encoder cache keeps pinned plus every item of one admitted request."""
-    cfg, registry = config("weights", consumer=True), Registry()
+def test_host_ec_region_holds_one_request(monkeypatch, cpu_bytes, consumer):
+    """An ECCPUConnector consumer (consumer-only or ec_both) keeps loaded
+    encoder outputs in host memory. Startup fails unless the host region
+    holds every item of one request. A consumer-only instance reserves no
+    encoder cache, only the staging buffer allocated at init."""
+    cfg, registry = config("weights", consumer=consumer), Registry()
     cfg.ec_transfer_config = SimpleNamespace(
         get_from_extra_config=lambda key, default: {"ec_cpu_bytes": cpu_bytes}[key]
     )
@@ -332,8 +333,9 @@ def test_host_ec_consumer_reserves_only_staging(monkeypatch, cpu_bytes):
             encoder.profile_encoder_cache(cfg, registry)
         return
     encoder.profile_encoder_cache(cfg, registry)
-    assert encoder.encoder_cache.encoder_outputs == {}
-    assert allocations == []
+    if consumer:
+        assert encoder.encoder_cache.encoder_outputs == {}
+        assert allocations == []
 
 
 def test_skip_mm_profiling_keeps_explicit_opt_out(monkeypatch):
@@ -574,23 +576,24 @@ QFN = {"image": 128, "video": 1}
 
 
 @pytest.mark.parametrize(
-    "hidden, resident, rows, limits, max_model_len, cpu_mib, fits",
+    "hidden, rows, limits, max_model_len, cpu_mib, fits",
     [
         # Hy4 at 32K context: one request is bounded by its context.
-        (3072, 120128, {"image": 4914, "video": 120128}, HY4, 32768, 1024, True),
+        (3072, {"image": 4914, "video": 120128}, HY4, 32768, 1024, True),
         # Hy4 and QFN 2 GiB references: 16 images and one video.
-        (3072, 120128, {"image": 4914, "video": 120128}, HY4, 262144, 2048, True),
-        (2560, 16384, {"image": 16384, "video": 12288}, HY4, 262144, 2048, True),
+        (3072, {"image": 4914, "video": 120128}, HY4, 262144, 2048, True),
+        (2560, {"image": 16384, "video": 12288}, HY4, 262144, 2048, True),
         # QFN 2 GiB at its defaults: 128 images of 1 MP and one 4 MP video.
-        (2560, 8192, {"image": 1024, "video": 2048}, QFN, 524288, 2048, True),
+        (2560, {"image": 1024, "video": 2048}, QFN, 524288, 2048, True),
         # QFN 512K with 16 MP images and the default count: 2 GiB is too small.
-        (2560, 16384, {"image": 16384, "video": 2048}, QFN, 524288, 2048, False),
-        # QFN at 24K, images only: two smaller images fill the context.
-        (2560, 16384, {"image": 16384}, {"image": 16}, 24576, 160, False),
+        (2560, {"image": 16384, "video": 2048}, QFN, 524288, 2048, False),
+        # QFN at 24K, images only: the context bounds the request (120 MiB).
+        (2560, {"image": 16384}, {"image": 16}, 24576, 120, True),
+        (2560, {"image": 16384}, {"image": 16}, 24576, 119, False),
     ],
 )
 def test_host_region_holds_one_request_up_to_its_context(
-    hidden, resident, rows, limits, max_model_len, cpu_mib, fits
+    hidden, rows, limits, max_model_len, cpu_mib, fits
 ):
     encoder = object.__new__(EncoderRunner)
     encoder.dtype = torch.bfloat16
@@ -601,7 +604,6 @@ def test_host_region_holds_one_request_up_to_its_context(
         model_config=SimpleNamespace(get_inputs_embeds_size=lambda: hidden),
     )
     budget = SimpleNamespace(
-        encoder_cache_size=resident,
         mm_max_toks_per_item=rows,
         mm_limits=limits,
         # As MultiModalBudget derives it: whole maximum-size items only.

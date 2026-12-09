@@ -83,15 +83,16 @@ class EncoderRunner:
             budget.reset_cache()
             return
 
+        width = self._cache_width()
+        if self.host_staging is not None:
+            self._check_host_region(vllm_config, budget, width)
         if vllm_config.is_ec_consumer_only:
             # No local tower to run: an EC consumer loads embeddings from the
             # encoder instance. The cache still fills with full-width outputs
             # on every rank.
-            width = self._cache_width()
             if self.host_staging is not None:
                 # The outputs stay in the ECCPU host region; only the staging
                 # buffer, allocated at init, is on the GPU.
-                self._check_host_region(vllm_config, budget, width)
                 budget.reset_cache()
                 return
             no_outputs = torch.empty(0, width, dtype=self.dtype, device=self.device)
@@ -161,11 +162,11 @@ class EncoderRunner:
     def _check_host_region(
         self, vllm_config: VllmConfig, budget: MultiModalBudget, width: int
     ) -> None:
-        """The ECCPU region holds the outputs a full encoder cache keeps
-        pinned, and every remaining item of a request being admitted. With
-        less, that request's reads evict each other and it is never admitted.
-        A request holds up to the per-prompt limit of items of each modality,
-        and no more rows than its context.
+        """The ECCPU region holds the encoder outputs of one request, in
+        whole blocks: requests are admitted only when all of theirs fit
+        (ECCPUScheduler.can_admit), so with less, a request at the limit
+        would never be admitted. A request holds up to the per-prompt limit
+        of items of each modality, and no more rows than its context.
         """
         ec_config = vllm_config.ec_transfer_config
         assert ec_config is not None
@@ -182,15 +183,12 @@ class EncoderRunner:
             budget.max_model_len,
         )
         request_bytes = -(-request_rows * row_bytes // block_bytes) * block_bytes
-        resident_bytes = budget.encoder_cache_size * row_bytes
-        if cpu_bytes < resident_bytes + request_bytes:
+        if cpu_bytes < request_bytes:
             raise ValueError(
-                f"ec_cpu_bytes={cpu_bytes} is too small for this EC consumer: "
-                f"it needs {resident_bytes} bytes for the {budget.encoder_cache_size}"
-                f" encoder cache tokens it keeps pinned plus {request_bytes} bytes "
-                f"for the multimodal items of one request at the per-prompt "
-                f"limits. Set ec_cpu_bytes to at least "
-                f"{resident_bytes + request_bytes}."
+                f"ec_cpu_bytes={cpu_bytes} is too small: the ECCPUConnector "
+                f"host region must hold the encoder outputs of one request at "
+                f"the per-prompt limits and the context ({request_rows} rows). "
+                f"Set ec_cpu_bytes to at least {request_bytes}."
             )
 
     def _profile_data_parallel_encoder(

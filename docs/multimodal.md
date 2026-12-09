@@ -90,7 +90,7 @@ The count is checked when the request arrives, and it is the loosest of the limi
 - **Decode budget.** `VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES` counts original images before resizing; see [Request budgets](#request-budgets).
 - **Raw-media items.** `VLLM_MAX_MEDIA_REQUEST_ITEMS` (129) holds 128 images and 1 video.
 
-The count does not change the GPU memory profile. On an EC consumer with the ECCPUConnector it sizes the host region; see [encoder disaggregation](encoder-disaggregation.md).
+The count does not change the GPU memory profile. With the ECCPUConnector it sizes the host region; see [Encoder output cache in host memory](#encoder-output-cache-in-host-memory).
 
 The rest of this section is about other models.
 
@@ -163,6 +163,22 @@ When you need larger images or videos, raise the limits with the server-level `-
 ## Memory use
 
 The budgets limit admitted and retained media data; they are not a hard ceiling on process memory. Decoders and image conversion make temporary copies, and each concurrent request has its own budget. Image and video preprocessing runs in the API server process; see [System memory and storage](configuration.md#system-memory-and-storage) for a measured burst. Also bound HTTP request bodies, concurrent requests and process or container memory.
+
+## Encoder output cache in host memory
+
+Flash-Next and Qwen4-35B-A3B keep the encoder outputs of images and video in a host memory region of the ECCPUConnector unless you set `--ec-transfer-config`. A single server is an `ec_both` instance without a remote peer (no NIXL): an image seen again, in a later turn or another request, is loaded from the region instead of being encoded again, and each step copies only the rows it uses to the GPU. The default is the same as starting with:
+
+```bash
+--ec-transfer-config '{"ec_connector": "ECCPUConnector", "ec_role": "ec_both", "ec_connector_extra_config": {"ec_cpu_bytes": 4294967296}}'
+```
+
+`ec_cpu_bytes` defaults to the encoder outputs of one prompt of `--max-model-len` tokens, rounded up to whole GiB, plus 1 GiB: about 4 GiB for Flash-Next at 512K (one 512K prompt takes about 2.5 GiB). This is a provisional value until the re-encoding rate and memory use are measured on hardware.
+
+- **Larger** keeps outputs longer, so fewer images are encoded again, and takes more host memory for as long as the server runs. Outputs are evicted least recently used first.
+- **Smaller** encodes images again more often. The region must hold the outputs of one request at the per-prompt limits and the context; the server refuses to start below that and gives the size it needs. It also refuses a region larger than the available host memory.
+- A request waits, instead of failing, while the outputs of the requests running beside it leave no room for its own.
+
+`mm_processor_cache_gb` (default 4) is a separate cache of preprocessed inputs and is not changed. An `--ec-transfer-config` you set is used as is; see [encoder disaggregation](encoder-disaggregation.md) for the other roles.
 
 ## libmtmd for CPU encoder-only instances
 

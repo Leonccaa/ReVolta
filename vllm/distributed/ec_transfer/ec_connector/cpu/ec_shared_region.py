@@ -91,6 +91,25 @@ def _reap_orphaned_regions() -> None:
             os.close(fd)
 
 
+def _preflight_host_memory(size_bytes: int) -> None:
+    """Refuse a region the host cannot hold: it is populated whole when
+    created. Reclaimable file pages count as free, as for the PLE tables."""
+    from vllm.models.qwen4_exp.common.ple import preflight_host_memory
+
+    _, available, _ = preflight_host_memory()
+    if available is None or available >= size_bytes:
+        return
+    _, headroom, headroom_source = preflight_host_memory(exclude_inactive_file=True)
+    if headroom is None or headroom >= size_bytes:
+        return
+    raise RuntimeError(
+        f"The EC host region needs {size_bytes / (1 << 30):.2f} GiB of host "
+        f"memory; {headroom / (1 << 30):.2f} GiB available ({headroom_source}). "
+        "Free host memory or set a smaller ec_cpu_bytes in "
+        "--ec-transfer-config (it must still hold one prompt's encoder outputs)."
+    )
+
+
 class ECSharedRegion:
     """Flat mmap-backed memory region shared across TP workers for
     encoder cache blocks.
@@ -129,6 +148,12 @@ class ECSharedRegion:
                 self._mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
             )
             _reap_orphaned_regions()
+            try:
+                _preflight_host_memory(total_size_bytes)
+            except Exception:
+                os.close(self._fd)
+                os.unlink(self._mmap_path)
+                raise
             os.ftruncate(self._fd, total_size_bytes)
             self._is_creator = True
             logger.info(

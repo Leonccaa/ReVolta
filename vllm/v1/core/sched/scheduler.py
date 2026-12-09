@@ -1704,13 +1704,9 @@ class Scheduler(SchedulerInterface):
                     # Protect earlier prefills and this load's first spec step.
                     # A request back from a lane job is among the in-flight
                     # prefills: its own demand is what it allocates now.
+                    others = self._inflight_prefills - {request}
                     reserved_blocks = (
-                        self._inflight_prefill_reserved_blocks()
-                        - (
-                            self._request_remaining_blocks(request)
-                            if request in self._inflight_prefills
-                            else 0
-                        )
+                        sum(self._request_remaining_blocks(r) for r in others)
                         + self._spec_decode_step_blocks
                     )
                     if self.kv_cache_manager.admission_ledger is not None:
@@ -1718,7 +1714,7 @@ class Scheduler(SchedulerInterface):
                             self.kv_cache_manager.coordinator.single_type_managers
                         )
                         reserved_per_group = [0] * len(managers)
-                        for inflight in self._inflight_prefills - {request}:
+                        for inflight in others:
                             remaining = self._request_remaining_blocks_per_group(
                                 inflight
                             )
@@ -2477,6 +2473,8 @@ class Scheduler(SchedulerInterface):
             # (encode_first). Loads in flight hold pins of their own.
             self.ec_connector.unpin_request(request, request.num_tokens)
         self._inflight_prefills.discard(request)
+        if self.lane is not None:
+            self.lane.returned.discard(request.request_id)
         if not waiting_for_input:
             request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0

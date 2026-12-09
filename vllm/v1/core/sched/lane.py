@@ -209,8 +209,8 @@ class PrefillLaneScheduler:
         # (prefix_cache_retention_interval; set by the scheduler). The lane
         # keeps a state only at its end, so it ends a job at the first one.
         self.retention_interval: int | None = None
-        # Requests back from a prefill job and not yet admitted again: they
-        # may take the lane again from the job's end.
+        # Requests back from a prefill job the lane ended at a state boundary
+        # and not yet admitted again: they may take the lane again from there.
         self.returned: set[str] = set()
         self.multimodal = lane_takes_multimodal(vllm_config)
         assert self.config.multimodal_max_jobs is not None
@@ -670,7 +670,8 @@ class PrefillLaneScheduler:
         if state.resume is None:
             kv_cache_manager.cache_blocks(request, state.job.end)
             request.num_computed_tokens = state.job.end
-            self.returned.add(request.request_id)
+            if state.job.end < self.lane_end(request):
+                self.returned.add(request.request_id)
             if self.host_pool is not None:
                 # Every rank wrote the job's pages: other requests hit them
                 # locally now; the main path seals them when it runs this one.

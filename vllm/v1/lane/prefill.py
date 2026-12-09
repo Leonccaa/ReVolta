@@ -101,6 +101,10 @@ IDLE_WAIT_S = 0.005
 # memory per node (measured on V100).
 GRAPH_NODES_PER_LAYER = 75
 GRAPH_NODE_BYTES = 4900
+# On top of the graph pool estimate (the view's eager peak): what capture
+# allocates beyond it (pieces' outputs kept across graphs) and the node
+# estimate's error.
+GRAPH_POOL_MARGIN = 1.1
 
 
 def _max_rank(value: int) -> int:
@@ -668,6 +672,17 @@ class PrefillLaneRunner(GPUModelRunner):
         finally:
             self.full_tier_mode = None
 
+    def graph_view_peak(self, num_tokens: int) -> int:
+        """Before the KV cache: a dummy chunk of ``num_tokens`` through the
+        full tier's eager sequence-parallel view only (attention skipped, as
+        the graphs leave it out). Returns its transient peak, which is about
+        what the graphs of that size allocate from their pool."""
+        self.full_tier_mode = CUDAGraphMode.NONE
+        try:
+            return self._warmup_chunk(num_tokens, True)
+        finally:
+            self.full_tier_mode = None
+
     def _warmup_chunk(self, num_tokens: int, profile: bool) -> int:
         torch.accelerator.reset_peak_memory_stats(self.device)
         out = SchedulerOutput.make_empty()
@@ -1077,6 +1092,11 @@ class PrefillLane:
 
     _replica_hashes: dict[int, ReplicaWriteHashes]
     _replica_dropped: dict[int, int]
+    # Set aside for the lane's CUDA graphs (MiB): in all, the pool estimate
+    # and the driver's graph instances; 0 without graphs.
+    graphs_mib = 0
+    graph_pool_mib = 0
+    graph_nodes_mib = 0
 
     def __init__(
         self,
@@ -1210,18 +1230,27 @@ class PrefillLane:
             else max(reserve or 0, estimate)
         )
         # Set aside for the graphs on top of the reserve.
-        self.graphs_mib = 0
         if graph_sizes:
             # The reserve covers the eager lane; the full tier's graph pool
-            # (about its eager peak) and the driver's graph instances come on
-            # top of it.
+            # and the driver's graph instances come on top of it. The graphs
+            # hold the sequence-parallel view only (its norms and HC mixing
+            # are sharded) and at most the largest planned forward, so the
+            # pool is sized from that view's eager peak at that size, with
+            # GRAPH_POOL_MARGIN on top, not from the plain model's peak at
+            # the chunk limit. Qwen4-35B FP8 TP4: 1050 MiB estimated the old
+            # way, 0.57 GiB kept. The main path's attention transients that
+            # profiling skips are not covered here: graphs need TP4, where
+            # the memory outside gpu_memory_utilization covers them.
             config = main.vllm_config
             nodes = (
                 len(graph_sizes)
                 * config.model_config.get_num_layers(config.parallel_config)
                 * GRAPH_NODES_PER_LAYER
             )
-            self.graphs_mib = peak_mib + (nodes * GRAPH_NODE_BYTES >> 20)
+            view_peak = self.runtime.call(self.runner.graph_view_peak, max(graph_sizes))
+            self.graph_pool_mib = -(-int(view_peak * GRAPH_POOL_MARGIN) >> 20)
+            self.graph_nodes_mib = nodes * GRAPH_NODE_BYTES >> 20
+            self.graphs_mib = self.graph_pool_mib + self.graph_nodes_mib
             post_kv_reserve += self.graphs_mib
         self.post_kv_reserve: int = post_kv_reserve
         # What the main path still needs after the KV cache that no profile
@@ -1576,6 +1605,16 @@ class PrefillLane:
             return used(device) - before, peak
 
         kept, peak = self.runtime.call(setup)
+        if self.graphs_mib:
+            logger.info(
+                "Prefill lane CUDA graphs: %d MiB set aside (pool %d MiB "
+                "estimated from the view's peak, graph instances %d MiB); "
+                "%s GiB kept.",
+                self.graphs_mib,
+                self.graph_pool_mib,
+                self.graph_nodes_mib,
+                format_gib(kept),
+            )
         # Beyond the activation peak memory profiling already left free.
         need = kept + max(0, peak - self.activation_peak)
         # Each rank compares with its own budget (with a fixed KV cache size

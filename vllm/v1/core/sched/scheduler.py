@@ -1535,7 +1535,11 @@ class Scheduler(SchedulerInterface):
                 # the lane's decision: a request waiting for the lane does not
                 # fetch its encoder outputs before it can use them.
                 if lane_end is not None:
-                    self._lane_reads = (num_computed_tokens, lane_end)
+                    assert self.lane is not None
+                    self._lane_reads = (
+                        num_computed_tokens,
+                        lane_end if self.lane.reads_end_input else lane_end - 1,
+                    )
                 available = (
                     self.ec_connector is None
                     or not request.mm_features
@@ -2679,8 +2683,9 @@ class Scheduler(SchedulerInterface):
     def _main_encoder_hit(self, request: Request, input_id: int) -> int | None:
         """The EC connector's view of the main encoder cache: a hit there
         spares fetching the input, but only for the main path. An input in
-        the tokens a lane job is being admitted for (``_lane_reads``) is read
-        with the lane's own encoder cache, so it counts as a miss."""
+        the tokens a lane job is being admitted for reads (``_lane_reads``,
+        the last included) is read with the lane's own encoder cache, so it
+        counts as a miss."""
         if self._lane_reads is not None:
             start, end = self._lane_reads
             pos = request.mm_features[input_id].mm_position

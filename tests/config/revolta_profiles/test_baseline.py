@@ -269,8 +269,16 @@ def set_platform(patch):
     # Keep the object identity used by modules that imported current_platform.
     patch.setattr(platforms.current_platform, "__class__", Sm70Platform)
     # fa_utils picks its exports by platform at import. If an earlier test
-    # imported it on the CPU platform, re-import it on this one.
-    patch.delitem(sys.modules, "vllm.v1.attention.backends.fa_utils", raising=False)
+    # imported it on the CPU platform, import it again on this one. The patch
+    # records the module and the package attribute (or their absence) and
+    # restores both after the test.
+    import vllm.v1.attention.backends as backends
+
+    name = "vllm.v1.attention.backends.fa_utils"
+    patch.setitem(sys.modules, name, None)
+    patch.setattr(backends, "fa_utils", None, raising=False)
+    del sys.modules[name]
+    delattr(backends, "fa_utils")
     patch.setattr(torch.accelerator, "current_device_index", lambda: 0)
     patch.setattr("vllm.config.vllm.HAS_TRITON", True)
     patch.setattr(revolta_profile, "_cuda_ids_name_nvml_devices", lambda _: True)

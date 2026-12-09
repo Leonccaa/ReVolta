@@ -354,3 +354,112 @@ def test_the_lane_speculator_reads_the_target_hidden_store(
     assert read["hidden"].data_ptr() == store.data_ptr()
     assert torch.equal(read["hidden"], read["written"])
     assert main_spec.hidden_states.shape == (STEP, HC * HIDDEN)
+
+
+def _qsa_layer(name, dcp, host_passes):
+    from vllm.v1.attention.ops import dcp_alltoall
+
+    layer = object.__new__(Qwen4ExpQSAAttention)
+    nn.Module.__init__(layer)
+    layer.layer_name = name
+    layer._topk_indices_buffer = torch.empty(4, WIDTH, dtype=torch.int32)
+    layer._dcp_local_indices_buffer = torch.empty(4, 2051) if dcp else None
+    layer._dcp_partial_output_buffer = torch.empty(4, 12, 256) if dcp else None
+    layer._dcp_partial_lse_buffer = torch.empty(4, 12) if dcp else None
+    layer.qsa_dcp_sharded = dcp
+    layer.sm70_qsa_prefill_page4 = False
+    layer._qsa_host_passes = host_passes
+    layer.kv_cache_dtype = "float16"
+    layer.num_heads = 4
+    layer.sm70_qsa_tuning = None
+    layer.indexer = SimpleNamespace(token_topk=2048, compress_ratio=4)
+    layer.cp_kv_cache_interleave_size = 1
+    layer.impl = SimpleNamespace(
+        dcp_combine=dcp_alltoall.dcp_a2a_lse_reduce, dcp_world_size=2
+    )
+    return layer
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+@pytest.mark.parametrize(
+    "dcp, host_passes, draft_dcp, draft_on_host",
+    # GPU KV (the MTP draft's K/V unsharded); DCP2 with Host KV prefill in
+    # passes, the draft's K/V on the host or left on the GPU. Passes give the
+    # host layers' readers a pass (at most READ_ROWS rows) at a time, the
+    # all-to-all the whole step; a layer on the GPU reads the whole step.
+    [
+        (False, False, False, False),
+        (True, True, True, True),
+        (True, True, True, False),
+    ],
+)
+def test_profiling_reserves_the_main_attention_workspaces_for_its_step(
+    monkeypatch, enabled, dcp, host_passes, draft_dcp, draft_on_host
+):
+    # Memory profiling skips attention: the readers' workspaces, which grow on
+    # first use, are made before its forward, for the main path's step, for
+    # the target and the main speculator's draft.
+    from vllm.models.qwen4_exp.nvidia import qsa as qsa_layer
+    from vllm.models.qwen4_exp.nvidia.host_kv.budget import READ_ROWS
+    from vllm.v1.attention.ops import dcp_alltoall
+    from vllm.v1.worker.gpu import model_runner
+
+    seen: list[tuple] = []
+    monkeypatch.setattr(
+        qsa_layer,
+        "reserve_qsa_prefill_workspaces",
+        lambda rows, heads, kv_dtype, out_dtype, device, *, dcp, **kw: seen.append(
+            ("readers", rows)
+        ),
+    )
+    monkeypatch.setattr(
+        dcp_alltoall,
+        "reserve_dcp_a2a_workspace",
+        lambda tokens, *a: seen.append(("a2a", tokens)),
+    )
+    target = _qsa_layer("model.layers.3.self_attn", dcp, host_passes)
+    draft = _qsa_layer("mtp.layers.48.self_attn", draft_dcp, host_passes)
+
+    config = _vllm_config(enabled)
+    config.kernel_config.long_context_kv = SimpleNamespace(enabled=host_passes)
+    host_layers = {target.layer_name} | ({draft.layer_name} if draft_on_host else set())
+    monkeypatch.setattr(
+        model_runner,
+        "long_context_host_kv_layers",
+        lambda vllm_config, specs: host_layers if host_passes else set(),
+    )
+    step = config.main_step_max_tokens()
+    assert step == (STEP if enabled else BATCHED)
+    runner = object.__new__(GPUModelRunner)
+    runner.vllm_config = config
+    runner.get_kv_cache_spec = lambda: {}
+    runner.main_step_tokens = step
+    runner.model = nn.Sequential(target)
+    runner.speculator = SimpleNamespace(model=nn.Sequential(draft))
+    runner.is_encoder_only = False
+    runner.profile_encoder_in_lane = True
+    runner._hc_sp_enabled = False
+    runner.is_last_pp_rank = False
+    runner.encoder_cache = None
+    runner.device = torch.device("cpu")
+
+    def dummy_run(num_tokens, **kwargs):
+        seen.append(("forward", num_tokens))
+        return None, None
+
+    runner._dummy_run = dummy_run
+    for name in ("reset_peak_memory_stats", "synchronize"):
+        monkeypatch.setattr(torch.accelerator, name, lambda *a: None)
+    for name in ("memory_allocated", "max_memory_allocated"):
+        monkeypatch.setattr(torch.accelerator, name, lambda *a: 0)
+    runner.profile_run()
+
+    def want(layer_dcp, passes):
+        readers = min(step, READ_ROWS) if passes else step
+        return [("readers", readers)] + ([("a2a", step)] if layer_dcp else [])
+
+    assert seen == [
+        *want(dcp, host_passes),
+        *want(draft_dcp, host_passes and draft_on_host),
+        ("forward", step),
+    ]

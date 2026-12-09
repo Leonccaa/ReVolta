@@ -65,6 +65,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
+from vllm.v1.core.kv_cache_utils import long_context_host_kv_layers
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     CircularBufferSpec,
@@ -1258,6 +1259,27 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.encoder_profile_peak = torch.accelerator.max_memory_allocated(
                 self.device
             )
+        # The profile forward skips attention: create the workspaces the
+        # main path's attention grows on first use now, for its step and on
+        # this (its) stream, so they count before the KV cache. They stay
+        # allocated, outside the decoder activation peak below. The main
+        # speculator's draft too (its full-row prefill on mixed steps). Its
+        # readers depend on where each layer's main K/V lives.
+        host_kv_layers = (
+            long_context_host_kv_layers(self.vllm_config, self.get_kv_cache_spec())
+            if self.vllm_config.kernel_config.long_context_kv.enabled
+            else set()
+        )
+        models = [self.model]
+        if self.speculator is not None:
+            models.append(self.speculator.model)
+        for model in models:
+            for module in model.modules():
+                reserve = getattr(module, "reserve_main_step_workspaces", None)
+                if callable(reserve):
+                    reserve(
+                        self.profile_num_tokens, module.layer_name in host_kv_layers
+                    )
         # SM70 graph pools hold decoder activations only, so measure them
         # apart from the encoder profile's peak and the encoder cache it
         # leaves allocated. The KV budget still takes the larger peak.

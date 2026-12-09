@@ -3367,6 +3367,23 @@ def _long_context_settings(vllm_config: VllmConfig) -> "LongContextKVConfig | No
     return settings if settings is not None and settings.enabled else None
 
 
+def long_context_host_kv_layers(
+    vllm_config: VllmConfig, kv_cache_spec: dict[str, KVCacheSpec]
+) -> set[str]:
+    """The layers whose main K/V the long-context mode places in the host
+    store (``KVCacheConfig.host_kv_layers``), from one worker's specs, before
+    the KV cache exists. The other layers read their K/V from the GPU."""
+    settings = _long_context_settings(vllm_config)
+    if settings is None or settings.main_kv_placement != "host":
+        return set()
+    layout = _get_csa_linear_tensor_layout(
+        get_kv_cache_groups(vllm_config, kv_cache_spec),
+        separate_mtp=True,
+        host_mtp=settings.draft_main_placement == "host",
+    )
+    return set() if layout is None else set(layout.main_kv_names)
+
+
 def get_long_context_geometry(
     vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroupSpec]
 ) -> LongContextGeometry:
@@ -3763,6 +3780,9 @@ def _plan_long_context_kv(
         min(memory for _, memory in workers),
         vllm_config.scheduler_config.max_num_seqs,
         lane_chunk_tokens=prefill_lane_chunk_tokens(vllm_config),
+        # A fixed KV cache size (kv_cache_memory_bytes; 0 is profiled) did
+        # not take what profiling left allocated.
+        reader_reserved=not vllm_config.cache_config.kv_cache_memory_bytes,
     )
     validate_long_context_plan(plan)
     return plan

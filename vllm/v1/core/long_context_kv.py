@@ -721,11 +721,17 @@ class LongContextCapacityPlan:
 
 
 def union_gather_bytes(
-    geometry: LongContextGeometry, max_num_seqs: int, max_tokens: int | None = None
+    geometry: LongContextGeometry,
+    max_num_seqs: int,
+    max_tokens: int | None = None,
+    *,
+    grouped_plan: bool = True,
 ) -> int:
     """Per-worker device bytes of the selection-union gather union path (prefill
     transients) for steps of up to ``max_tokens`` rows (None: the largest
-    write step)."""
+    write step). ``grouped_plan=False`` leaves out the grouped page4 plan
+    workspace, which the main path creates when profiling, before the KV
+    budget (``GPUModelRunner.profile_run``)."""
     from vllm.models.qwen4_exp.nvidia.host_kv.budget import (
         union_gather_memory_bytes,
     )
@@ -737,17 +743,18 @@ def union_gather_bytes(
     # One spare kernel block covers the runner's table padding.
     table_tokens = (-(-local // local_block) + 1) * local_block
     heads = geometry.hot_query_heads * (dcp if dcp > 1 else 1)
-    return sum(
-        union_gather_memory_bytes(
-            table_rows=max_num_seqs,
-            table_tokens=table_tokens,
-            max_tokens=max_tokens or geometry.hot_max_write_rows,
-            max_requests=max_num_seqs,
-            output_heads=heads,
-            head_dim=geometry.hot_head_dim,
-            dcp_world_size=dcp,
-        ).values()
+    bill = union_gather_memory_bytes(
+        table_rows=max_num_seqs,
+        table_tokens=table_tokens,
+        max_tokens=max_tokens or geometry.hot_max_write_rows,
+        max_requests=max_num_seqs,
+        output_heads=heads,
+        head_dim=geometry.hot_head_dim,
+        dcp_world_size=dcp,
     )
+    if not grouped_plan:
+        del bill["grouped_plan_workspace"]
+    return sum(bill.values())
 
 
 def plan_long_context_capacity(
@@ -758,6 +765,7 @@ def plan_long_context_capacity(
     *,
     main_kv_on_gpu: bool | None = None,
     lane_chunk_tokens: int = 0,
+    reader_reserved: bool = True,
 ) -> LongContextCapacityPlan:
     """Split one worker's KV budget and the configured pools into domains.
 
@@ -765,7 +773,10 @@ def plan_long_context_capacity(
     (see ``LongContextCapacityPlan.main_kv_on_gpu``); None follows
     ``settings.main_kv_placement``. ``lane_chunk_tokens`` (the prefill
     lane's largest chunk, 0 without the lane) bills the lane's host-history
-    view and its union-gather transients (shared region only)."""
+    view and its union-gather transients (shared region only).
+    ``reader_reserved``: the budget already took the main path's grouped
+    plan, which profiling creates (a budget measured by profiling; not one
+    fixed by kv_cache_memory_bytes)."""
     lane_view = lane_chunk_tokens > 0 and _shared_region_enabled(geometry)
     if main_kv_on_gpu is None:
         main_kv_on_gpu = settings.main_kv_placement == "gpu"
@@ -795,7 +806,12 @@ def plan_long_context_capacity(
         # selection-union gather union windows: page-size-4 table, window output copies
         # and the
         # grouped workspace growth are prefill transients next to staging.
-        staging += union_gather_bytes(geometry, max_num_seqs)
+        # The main path's grouped plan is made when profiling, before a
+        # profiled budget (GPUModelRunner.profile_run): not billed twice. A
+        # budget fixed by kv_cache_memory_bytes leaves it out, so bill it.
+        staging += union_gather_bytes(
+            geometry, max_num_seqs, grouped_plan=not reader_reserved
+        )
         if lane_view:
             # The lane view's own transients, beside the main path's: one
             # request of one lane chunk.

@@ -745,6 +745,10 @@ class Worker(WorkerBase):
                 )
             )
             lane.release_reserve()
+            # The main path's step workspaces are allocated already
+            # (profile_run): the free memory read here leaves them out, as
+            # the check after the KV cache does (the fixed size may also bill
+            # the grouped plan among them: the check errs on the safe side).
             if not lane.fits_after_fixed_kv(kv_cache_memory_bytes):
                 # Every rank decides alike; drop before the KV cache exists.
                 self.drop_prefill_lane()

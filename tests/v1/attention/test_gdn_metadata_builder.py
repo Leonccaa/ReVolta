@@ -67,15 +67,27 @@ def native_gdn_workspace(monkeypatch):
     return manager
 
 
-@pytest.mark.parametrize("runner_v2,tp", [(True, 1), (False, 1), (True, 2)])
+@pytest.mark.parametrize(
+    "runner_v2,tp,lane",
+    [(True, 1, False), (False, 1, False), (True, 2, False), (True, 1, True)],
+)
 def test_native_gdn_prefill_workspace_reuse(
-    monkeypatch, local_gdn_model, native_gdn_workspace, runner_v2, tp
+    monkeypatch, local_gdn_model, native_gdn_workspace, runner_v2, tp, lane
 ):
     monkeypatch.setenv("VLLM_USE_V2_MODEL_RUNNER", str(int(runner_v2)))
+    # The MRV2 CPU tests' setup: the config check, not a kernel, needs Triton.
+    monkeypatch.setattr("vllm.config.vllm.HAS_TRITON", True)
     config = create_vllm_config(
         model_name=local_gdn_model, dtype=torch.float16, max_num_batched_tokens=256
     )
     config.cache_config.mamba_ssm_cache_dtype = "float32"
+    if lane:
+        # With the prefill lane on the main path steps up to 64 tokens: the
+        # workspace is reserved for them, not max_num_batched_tokens.
+        config.prefill_lane_config.enabled = True
+        config.scheduler_config.max_num_scheduled_tokens = 64
+        config.compilation_config.cudagraph_mode = CUDAGraphMode.NONE
+    assert config.main_step_max_tokens() == (64 if lane else 256)
     gdn_config = SimpleNamespace(
         hidden_size=256,
         hidden_act="silu",
@@ -120,15 +132,18 @@ def test_native_gdn_prefill_workspace_reuse(
         return
 
     manager.lock()
-    max_tokens = config.scheduler_config.max_num_batched_tokens
+    max_tokens = config.main_step_max_tokens()
     heads = 12 if tp == 1 else 16
     full = qwen_gdn._sm70_native_gdn_prefill_workspace(max_tokens, heads)
     storage = full[0].untyped_storage().data_ptr()
-    for tokens in (1, 255, max_tokens):
+    for tokens in (1, max_tokens - 1, max_tokens):
         assert all(
             buf.untyped_storage().data_ptr() == storage
             for buf in qwen_gdn._sm70_native_gdn_prefill_workspace(tokens, heads)
         )
+    # Beyond the step the locked workspace refuses to grow.
+    with pytest.raises(AssertionError, match="locked"):
+        qwen_gdn._sm70_native_gdn_prefill_workspace(max_tokens + 1, heads)
 
 
 def test_sm70_qwen_gdn_warmup_uses_bound_forward_context(monkeypatch):

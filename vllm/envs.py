@@ -20693,6 +20693,9 @@ def compile_factors(speculative_config: Any = None) -> dict[str, object]:
 
     ignored_factors: set[str] = {
         "MAX_JOBS",
+        # Startup host-memory accounting only.
+        "VLLM_HOST_MEMORY_PREFLIGHT",
+        "VLLM_HOST_MEMORY_WORKER_RESERVE_GIB",
         # Engine idle policy does not change compiled code.
         "VLLM_SM70_IDLE_CLOCK_SECONDS",
         # Only the resolved physical mesh changes the traced HC graph.

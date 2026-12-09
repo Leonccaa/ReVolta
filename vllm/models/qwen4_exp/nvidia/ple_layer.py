@@ -637,8 +637,8 @@ def _should_use_pinned_host_ple(
     return capability is not None and capability.major < 8
 
 
-def full_ple_bytes_per_rank(config: VllmConfig) -> int:
-    """Return the unallocated PLE table bytes on one PLE worker.
+def ple_table_bytes_per_rank_by_layer(config: VllmConfig) -> tuple[int, ...]:
+    """Return each pinned PLE table's full size on one PLE worker.
 
     FP8 tables take one byte per value; unquantized checkpoints are held in
     the model dtype (see Qwen4ExpPinnedHostEmbedding).
@@ -649,20 +649,16 @@ def full_ple_bytes_per_rank(config: VllmConfig) -> int:
 
     text = config.model_config.hf_text_config
     if (
-        ple_offload_enabled(config)
+        envs.VLLM_PLE_CPU_OFFLOAD
         or envs.VLLM_PLE_DISK_OFFLOAD
         or getattr(text, "ple_embedding_dtype", None) == "nvfp4"
-        or not _should_use_pinned_host_ple(text, device_id=0)
-    ):
-        return 0
-    heads = (text.ngram_size - 1) * text.heads_per_ngram
-    rows = sum(
-        pad_vocab_size(
-            sum(_ngram_vocab_sizes(text.ngram_vocab_size_base, heads, layer)),
-            text.make_ngram_vocab_size_divisible_by,
+        or not (
+            ple_offload_enabled(config)
+            or _should_use_pinned_host_ple(text, device_id=0)
         )
-        for layer in range(len(set(text.ple_layer_ids)))
-    )
+    ):
+        return ()
+    heads = (text.ngram_size - 1) * text.heads_per_ngram
     fp8 = str(getattr(text, "ple_embedding_dtype", "")).removeprefix(
         "torch."
     ) == "float8_e4m3fn" or isinstance(
@@ -670,12 +666,24 @@ def full_ple_bytes_per_rank(config: VllmConfig) -> int:
     )
     # ModelConfig resolves its dtype string to a torch.dtype on init.
     element_size = 1 if fp8 else cast(torch.dtype, config.model_config.dtype).itemsize
-    return (
-        rows
-        * (text.ple_embed_dim // heads)
-        * element_size
-        // config.parallel_config.tensor_parallel_size
+    row_bytes = (text.ple_embed_dim // heads) * element_size
+    tp_size = config.parallel_config.tensor_parallel_size
+    return tuple(
+        pad_vocab_size(
+            sum(_ngram_vocab_sizes(text.ngram_vocab_size_base, heads, layer)),
+            text.make_ngram_vocab_size_divisible_by,
+        )
+        // tp_size
+        * row_bytes
+        for layer in range(len(set(text.ple_layer_ids)))
     )
+
+
+def full_ple_bytes_per_rank(config: VllmConfig) -> int:
+    """Return bytes for the automatic full-table placement check."""
+    if ple_offload_enabled(config):
+        return 0
+    return sum(ple_table_bytes_per_rank_by_layer(config))
 
 
 # cudaHostRegisterPortable | cudaHostRegisterMapped. On a UVA system this is

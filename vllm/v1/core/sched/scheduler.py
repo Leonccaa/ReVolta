@@ -2297,6 +2297,10 @@ class Scheduler(SchedulerInterface):
         """A waiting request that holds KV and can run without a lookup."""
         if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
             return request.request_id in self.finished_recving_kv_req_ids
+        if request.status == RequestStatus.WAITING_FOR_LANE:
+            # A settled lane job's request holds its blocks and goes back to
+            # the main path without a lookup.
+            return self.lane is not None and self.lane.settled(request)
         return (
             request.status in (RequestStatus.WAITING, RequestStatus.PREEMPTED)
             and request.num_computed_tokens > 0

@@ -500,6 +500,12 @@ class PrefillLaneScheduler:
 
         _log_replica_write_differences(hashes, metrics, job_id=state.job.job_id)
 
+    def settled(self, request: Request) -> bool:
+        """Whether every rank has reported the job of a request waiting for
+        the lane: it holds its KV and can go back to the main path."""
+        job_id = self.job_of_request.get(request.request_id)
+        return job_id is not None and self.jobs[job_id].settled
+
     def promote(self, request: Request, kv_cache_manager: KVCacheManager) -> bool:
         """Return a request whose job every rank has reported to the main
         path. False while the job is still running."""

@@ -724,3 +724,18 @@ def test_start_up_counts_the_request_own_blocks_as_admission_does():
         s = _start("lend", lendable, by_default=True)
         assert s._lane_hot_start_up_need()[1] <= s.host_history_pool.floor_blocks()
         assert (s.lane is not None) == kept
+
+
+def test_a_settled_lane_request_counts_as_a_waiting_kv_holder():
+    """A request whose lane job every rank has reported holds its blocks and
+    goes back to the main path without a lookup: when another request's
+    allocation fails, it is among the KV holders that still get scheduled
+    (holders_only), so the step does not stall behind the failed request."""
+    s, pool = _lane_scheduler()
+    request, job = _admit(s, pool)
+    assert request.status == RequestStatus.WAITING_FOR_LANE
+    assert not s._is_waiting_kv_holder(request)
+    _step(s, LaneReport(finished={job.job_id}))
+    assert request.status == RequestStatus.WAITING_FOR_LANE
+    assert s.lane.settled(request)
+    assert s._is_waiting_kv_holder(request)

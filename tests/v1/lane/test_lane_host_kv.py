@@ -314,7 +314,10 @@ def test_planner_bills_the_lane_view_only_when_asked():
     assert on.history_bytes_per_block == off.history_bytes_per_block + per_block
     assert on.hot_pool_bytes == off.hot_pool_bytes + fixed
     # The lane's union transients run beside the main path's.
-    assert on.staging_bytes == off.staging_bytes + union_gather_bytes(geo, 1, 2048)
+    # The lane made its reader's plan workspace and scratch when it started.
+    lane_union = union_gather_bytes(geo, 1, 2048, reader_reserved=True)
+    assert on.staging_bytes == off.staging_bytes + lane_union
+    assert 0 < lane_union <= union_gather_bytes(geo, 1, 2048)
     assert on.gpu_history_blocks < off.gpu_history_blocks
     # The static pool (no shared region) has no lane view to bill.
     static = replace(geo, index_page_strides=())

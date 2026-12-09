@@ -2136,9 +2136,26 @@ class VllmConfig:
                 revolta_profile_enabled = True
                 model_profile.refine_config(self, ctx)
                 qwen_qsa_profile = model_profile.QWEN_QSA_POLICY
-            self.prefill_lane_config.resolve(
-                model_profile.prefill_lane_defaults(ctx) if ctx.admitted else {}
+            lane = self.prefill_lane_config
+            given = lane.given_limits()
+            threshold_given = lane.min_prompt_tokens is not None
+            ec_config = self.ec_transfer_config
+            lane.resolve(
+                model_profile.prefill_lane_defaults(ctx) if ctx.admitted else {},
+                ec_producer=ec_config is not None and ec_config.is_ec_producer,
             )
+            if lane.enabled:
+                lane.check_given_limits(
+                    given, self.scheduler_config.max_num_batched_tokens
+                )
+                if "main_step_tokens" in given and not threshold_given:
+                    # The threshold follows a given main step: prompts the
+                    # main path reads in two steps stay on it.
+                    spec = self.speculative_config
+                    lane.min_prompt_tokens = lane.threshold_for_main_step(
+                        self.scheduler_config.max_num_seqs,
+                        spec.num_speculative_tokens if spec is not None else 0,
+                    )
             apply_revolta_kernel_profile(self.kernel_config, enabled=qwen_qsa_profile)
         speculative_profile = (
             qwen_qsa_profile
@@ -3831,6 +3848,33 @@ class VllmConfig:
             if size % self.parallel_config.tensor_parallel_size == 0
         ]
 
+    def main_step_max_tokens(self) -> int:
+        """The largest forward of a main-path step. With the prefill lane on,
+        the scheduler's step (PrefillLaneConfig.main_step_tokens, or a given
+        max_num_scheduled_tokens) plus the draft slots a speculative method
+        may add, or the largest CUDA graph size if that is larger (a step may
+        run padded to it); else max_num_batched_tokens. It reads
+        ``prefill_lane_config.enabled``: read it before the lane may turn
+        itself off at start-up (drop_prefill_lane), as profiling does."""
+        num_tokens = self.scheduler_config.max_num_batched_tokens
+        scheduled = self.scheduler_config.max_num_scheduled_tokens
+        if self.prefill_lane_config.enabled and scheduled is not None:
+            spec = self.speculative_config
+            slots = 0
+            if spec is not None:
+                slots = (
+                    spec.max_num_new_target_slots_for_drafting
+                    * self.scheduler_config.max_num_seqs
+                )
+            step = min(num_tokens, scheduled + slots)
+            # A step may run padded to a captured CUDA graph size (no larger
+            # graph is captured).
+            if self.compilation_config.cudagraph_mode != CUDAGraphMode.NONE:
+                largest = self.compilation_config.max_cudagraph_capture_size or 0
+                step = min(num_tokens, max(step, largest))
+            num_tokens = step
+        return num_tokens
+
     def _set_max_num_scheduled_tokens(self):
         """
         In most cases, the scheduler may schedule a batch with as many tokens as the
@@ -3839,6 +3883,21 @@ class VllmConfig:
         To account for this, we need to decrease the max_num_scheduled_tokens by an
         upper bound on the number of slots that can be added.
         """
+        lane = self.prefill_lane_config
+        step = lane.main_step_tokens if lane.enabled else None
+        if (
+            step is not None
+            and self.scheduler_config.max_num_scheduled_tokens is None
+            and step < self.scheduler_config.max_num_batched_tokens
+        ):
+            # The main path's step with the lane on (see PrefillLaneConfig).
+            delta = 0
+            if self.speculative_config is not None:
+                delta = (
+                    self.speculative_config.max_num_new_target_slots_for_drafting
+                    * self.scheduler_config.max_num_seqs
+                )
+            self.scheduler_config.max_num_scheduled_tokens = step - delta
         if self.speculative_config is not None:
             scheduled_token_delta = (
                 self.speculative_config.max_num_new_target_slots_for_drafting

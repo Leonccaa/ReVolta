@@ -981,6 +981,11 @@ class Worker(WorkerBase):
                 if not any(x in compile_range for x in all_sizes):
                     warmup_sizes.append(compile_range.end)
 
+        # Not beyond the main path's largest step, which memory profiling ran
+        # (smaller with the prefill lane on): the main path runs no larger.
+        step = getattr(self.model_runner, "profile_num_tokens", None)
+        if step is not None:
+            warmup_sizes = sorted({min(size, step) for size in warmup_sizes})
         # We skip EPLB here since we don't want to record dummy metrics
         for size in sorted(warmup_sizes, reverse=True):
             logger.info("Compile and warming up model for size %d", size)
@@ -1512,7 +1517,9 @@ class Worker(WorkerBase):
         collective). Returns the bytes this gives back to the KV cache: the
         device memory the lane and its communicators freed, and its
         activation peak, which profiling counted, less any part still needed
-        by the main encoder."""
+        by the main encoder. The main path keeps its step limit
+        (max_num_scheduled_tokens): its memory was profiled for that step,
+        not for max_num_batched_tokens."""
         self.vllm_config.prefill_lane_config.enabled = False
         lane = self._prefill_lane
         if lane is None:
@@ -1549,6 +1556,12 @@ class Worker(WorkerBase):
     def prefill_lane_running(self) -> bool:
         """Whether this worker's prefill lane started (engine start-up RPC)."""
         return self._prefill_lane is not None
+
+    def prefill_lane_reads_end_input(self) -> bool:
+        """Whether a lane job also reads the image or video at its end: the
+        drafter reads multimodal inputs ahead (engine start-up RPC)."""
+        speculator = getattr(self.model_runner, "speculator", None)
+        return speculator is not None and speculator.supports_mm_inputs
 
     def _submit_lane_jobs(self, jobs) -> None:
         if self._prefill_lane is None:

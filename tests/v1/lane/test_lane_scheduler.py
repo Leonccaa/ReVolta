@@ -127,6 +127,9 @@ def test_admission_keeps_normal_path(case):
     lane_kwargs = (
         {"chunk_tokens": MIN_LANE_CHUNK_TOKENS} if case == "unsplittable" else None
     )
+    if case == "busy":
+        # One job at a time (max_jobs; by default only max_num_seqs bounds them).
+        lane_kwargs = {"max_jobs": 1}
     scheduler = _scheduler(lane_kwargs=lane_kwargs)
     _decoding(scheduler)
     if case == "exact_end":
@@ -159,15 +162,25 @@ def test_admission_keeps_normal_path(case):
     assert not out.lane_jobs
     assert out.num_scheduled_tokens[request.request_id] == request.num_prompt_tokens
     assert request.status == RequestStatus.RUNNING
+    # Long prompts that take the main path are counted by reason.
+    reason = {
+        "short": None,
+        "busy": "lane full",
+        "prompt_logprobs": "prompt logprobs",
+        "unsplittable": "no chunk plan",
+        "exact_end": None,
+    }[case]
+    assert scheduler.lane.stats.main_path == ({reason: 1} if reason else {})
 
 
 def test_lane_jobs_are_capped_at_max_num_seqs():
     """Turn-taking jobs each hold a lane runner slot until every rank has
     reported, so max_jobs is capped at max_num_seqs; the next long prompt
     takes the main path."""
+    # By default no limit of the lane's own: max_num_seqs bounds the jobs.
     config = PrefillLaneConfig(enabled=True)
     config.resolve({})
-    assert config.max_jobs == 1
+    assert config.max_jobs is None
     config = PrefillLaneConfig(enabled=True)
     config.resolve({"max_jobs": 4})
     assert config.max_jobs == 4
@@ -916,6 +929,27 @@ def test_request_waits_rather_than_hold_what_a_job_in_flight_counts_on():
     lane.update(LaneReport(finished={job.job_id}))
     lane.promote(first, scheduler.kv_cache_manager)
     assert manager.num_free_slots == 0 and "H" not in manager.cached
+
+
+def test_input_in_the_prefix_hit_does_not_make_a_request_wait():
+    """X's job counted freeable H as room for its handover. A request with H
+    inside its prefix cache hit and W after it needs only W, which the cache
+    has: it goes ahead holding W, and H stays room for X."""
+    scheduler = _encoding_for_main()
+    lane = scheduler.lane
+    manager = lane.encoder_cache_manager = EncoderCacheManager(cache_size=40)
+    _held(manager, ["H", "W"], freeable={"H"})
+    first, hit = _images("first", ["X"]), _images("hit", ["H", "W"])
+    assert lane.encode_first(first, 0)
+    (job,) = lane.take_jobs()
+
+    # H ends at 120, W starts at 130.
+    assert not lane.encode_first(hit, 125) and not lane.deferred
+    assert manager.cached["H"] == set() and "hit" in manager.cached["W"]
+
+    lane.update(LaneReport(finished={job.job_id}))
+    lane.promote(first, scheduler.kv_cache_manager)
+    assert "H" not in manager.cached and "first" in manager.cached["X"]
 
 
 def test_waiting_request_lets_go_of_what_it_holds():

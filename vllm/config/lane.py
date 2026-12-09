@@ -12,6 +12,8 @@ from vllm.v1.lane.jobs import MIN_LANE_CHUNK_TOKENS
 _BUILTIN_DEFAULTS = {
     "enabled": False,
     "min_prompt_tokens": 4096,
+    # With the lane on, the main path's largest step.
+    "main_step_tokens": 4096,
     "sm_tiers": [48],
     "chunk_tokens": 2048,
     # None: max_num_batched_tokens.
@@ -28,9 +30,12 @@ _BUILTIN_DEFAULTS = {
     # NVLink, Qwen4 FP8 TP4), and the NCCL mode's main path did not slow
     # down with it.
     "gil_switch_interval_s": 1e-4,
-    "max_jobs": 1,
+    # None: max_num_seqs (no limit of the lane's own).
+    "max_jobs": None,
+    "multimodal": False,
     "multimodal_max_jobs": 1,
     "cuda_graphs": False,
+    "peer_copy_staging_mib": 64,
 }
 
 
@@ -60,13 +65,12 @@ class PrefillLaneConfig:
     """Set by ``resolve``: ``enabled`` was unset and took the model profile's
     (or the built-in) value. Not an option."""
 
-    multimodal: bool = False
-    """Experimental: also hand prompts with images or video to the lane. Each
-    lane chunk runs the encoder for the items it reaches, as a main-path step
-    does, in batches of at most the main path's per-step encoder budget, and
-    the lane's memory profile includes one encoder run at that budget. Not
-    for models with DeepStack features or with ``disable_chunked_mm_input``;
-    such prompts stay on the main path."""
+    multimodal: bool | None = None
+    """For debugging, not kept long term: ``{"multimodal": false}`` keeps
+    prompts with images or video on the main path while the lane still takes
+    long text. None takes the model profile's value (on for Qwen4-35B-A3B and
+    Qwen3.8 Flash-Next, except on an EC producer), else off. The behaviour is
+    in docs/prefill-lane.md, "Images and video"."""
 
     multimodal_max_jobs: int | None = Field(default=None, ge=1)
     """With ``multimodal``: lane jobs with images or video to encode in flight
@@ -83,6 +87,24 @@ class PrefillLaneConfig:
     min_prompt_tokens: int | None = Field(default=None, ge=MIN_LANE_CHUNK_TOKENS)
     """Smallest number of prompt tokens left to compute, after the prefix
     cache hit, for which a request takes the lane. None takes the model
+    profile's value, else 4096."""
+
+    main_step_tokens: int | None = Field(default=None, ge=1)
+    """With the lane on, the largest step of the main path, in tokens: the
+    scheduler issues at most this many per step (``max_num_scheduled_tokens``,
+    less the draft slots a speculative method may add), and the main path's
+    memory profile runs a forward of this size, so the KV cache sets aside
+    the main path's activations for it rather than for
+    ``max_num_batched_tokens``. Long prompts take the lane, whose chunks have
+    their own limits (``chunk_tokens``, ``chunk_tokens_full``); the main path
+    keeps decodes, prompts under ``min_prompt_tokens`` and the requests that
+    stay off the lane (multimodal, prompt logprobs, a full lane), which it
+    prefills in steps of this size. At or above ``max_num_batched_tokens``
+    a profile default has no effect, and a value the user sets fails at
+    start-up; with ``max_num_scheduled_tokens`` given it has no effect. It
+    applies whenever the lane is enabled in the configuration; when the lane
+    turns itself off at start-up the main path keeps the cap, as its memory
+    was profiled for it. None takes the model
     profile's value, else 4096."""
 
     sm_tiers: list[int] | None = None
@@ -147,9 +169,12 @@ class PrefillLaneConfig:
     """Lane jobs in flight at the same time; the lane takes turns between
     them one forward at a time, so a short prompt does not wait for a long one
     to finish. With more than one, long prompts queue for the lane instead of
-    falling back to the main path while it is busy. Capped at max_num_seqs
-    (the lane runner's request slots). None takes the model profile's value,
-    else 1."""
+    falling back to the main path while it is busy, as they would queue on
+    the main path without the lane. Each job holds one of the scheduler's
+    request slots, so max_num_seqs bounds them anyway; None (the default)
+    leaves that as the only bound. More jobs take turns, so each long prompt's
+    first token comes later; with Active Host KV each running job also
+    borrows hot slots from the main path's hot pool."""
 
     hang_timeout_s: float | None = Field(default=None, ge=0)
     """Debug check, on by default in release candidates: a lane chunk still
@@ -224,7 +249,7 @@ class PrefillLaneConfig:
     wait milliseconds. None takes the model profile's value if it sets one,
     else 1e-4 s."""
 
-    peer_copy_staging_mib: int = Field(default=64, ge=1)
+    peer_copy_staging_mib: int | None = Field(default=None, ge=1)
     """With ``comm_backend="peer_copy"``: the size of one staging slot. Each
     GPU holds two slots for each lane communicator (TP, and DCP when DCP > 1),
     allocated when the lane starts and kept until the worker exits. When the
@@ -232,7 +257,10 @@ class PrefillLaneConfig:
     not hold a max_model_len request with it, or a fixed KV cache size leaves
     it too little), they are freed with the lane; when it turns itself off
     after the KV cache exists, they are kept. A larger payload is sent in
-    several rounds."""
+    several rounds: an all-reduce, a reduce-scatter or an all-to-all puts a
+    rank's whole input in one slot, an all-gather the rank's own part (half
+    the group's parts when exchanging in pairs). None takes the model
+    profile's value (32 for Qwen4-35B-A3B), else 64."""
 
     post_kv_reserve_mib: int | None = Field(default=None, ge=0)
     """GPU memory set aside before the KV cache is sized, for what the lane
@@ -252,9 +280,46 @@ class PrefillLaneConfig:
     needs more at startup, it is disabled on every rank and the log gives
     the measured amount to set here."""
 
-    def resolve(self, profile_defaults: dict[str, Any]) -> None:
+    def given_limits(self) -> dict[str, int]:
+        """The step and chunk limits set by the user (call before resolve)."""
+        names = ("main_step_tokens", "chunk_tokens", "chunk_tokens_full")
+        return {n: getattr(self, n) for n in names if getattr(self, n) is not None}
+
+    def check_given_limits(
+        self, given: dict[str, int], max_num_batched_tokens: int
+    ) -> None:
+        """The main path's step, the lane's chunks and the lane threshold are
+        set independently. The one hard limit: a step or chunk set by the
+        user cannot exceed max_num_batched_tokens, which sizes both runners'
+        buffers; that fails here rather than being lowered. A model
+        profile's default above it is lowered to it (the start-up log gives
+        the values in use)."""
+        for name, value in given.items():
+            if value > max_num_batched_tokens:
+                raise ValueError(
+                    f"prefill_lane_config.{name}={value} is larger than "
+                    f"max_num_batched_tokens={max_num_batched_tokens}, which "
+                    "sizes the main path's and the lane's buffers: raise "
+                    "max_num_batched_tokens or lower the value"
+                )
+
+    def threshold_for_main_step(self, max_num_seqs: int, draft_tokens: int) -> int:
+        """The lane threshold for the main step: the prompt the main path
+        reads in two steps beside a full batch of decodes (each with its
+        draft tokens)."""
+        assert self.main_step_tokens is not None  # resolved
+        decode = max_num_seqs * (1 + draft_tokens)
+        return max(MIN_LANE_CHUNK_TOKENS, 2 * (self.main_step_tokens - decode))
+
+    def resolve(
+        self, profile_defaults: dict[str, Any], ec_producer: bool = False
+    ) -> None:
         """Fill the unset fields from the model profile, then the built-in
-        defaults. Explicit values are kept."""
+        defaults. Explicit values are kept. On an EC producer the profile does
+        not turn ``multimodal`` on: the lane does not yet save what it encodes
+        to the connector, nor encode for an ``ec_both`` main path."""
+        if ec_producer:
+            profile_defaults = {**profile_defaults, "multimodal": False}
         if self.enabled is None:
             self.enabled_by_default = True
         for name, default in _BUILTIN_DEFAULTS.items():

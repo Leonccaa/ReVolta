@@ -207,6 +207,10 @@ class EngineCore:
         ):
             # A worker found the lane unsupported or over its memory budget.
             cast(Any, self.scheduler).lane = None
+        if getattr(self.scheduler, "lane", None) is not None:
+            cast(Any, self.scheduler).lane.reads_end_input = all(
+                self.collective_rpc("prefill_lane_reads_end_input")
+            )
         self.use_spec_decode = vllm_config.speculative_config is not None
         if getattr(self.scheduler, "host_history_pool", None) is not None:
             from vllm.v1.kv_offload.host.region import host_region_layout

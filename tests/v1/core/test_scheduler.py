@@ -5541,6 +5541,58 @@ def _lane_step(scheduler):
     return output
 
 
+@pytest.mark.parametrize(
+    "offset, prompt_logprobs, reads_end_input, lane_job, scheduled",
+    [
+        (100, None, True, False, False),  # the lane reads it
+        (100, 1, True, False, True),  # prompt logprobs: the main path
+        (999, None, True, False, False),  # at the lane's end, the drafter's
+        (999, None, False, True, True),  # at the end, no drafter lookahead
+    ],
+)
+def test_ec_fetch_spared_by_a_main_cache_hit_only_on_the_main_path(
+    tmp_path, monkeypatch, offset, prompt_logprobs, reads_end_input, lane_job, scheduled
+):
+    """A consumer that cannot encode, its image in the main encoder cache but
+    gone from the shared directory: an image a lane job reads (with an
+    encoder cache of its own; the one at its end only for a drafter that
+    reads images ahead) fails the request as any missing input; the main
+    path's (prompt logprobs keep the request there) the hit serves."""
+    config = ECTransferConfig(
+        ec_connector="ECExampleConnector",
+        ec_role="ec_consumer",
+        ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
+    )
+
+    def make(ec_role, cpu_blocks):
+        scheduler = create_scheduler(use_ec_connector=config, max_num_seqs=1)
+        scheduler.ec_connector._requires_remote = True
+        return scheduler, scheduler.ec_connector
+
+    scheduler, _ = _ec_lane_scheduler(make, "ec_consumer")
+    assert scheduler.lane is not None
+    scheduler.lane.reads_end_input = reads_end_input
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=1000,
+        prompt_logprobs=prompt_logprobs,
+        mm_hashes_list=[["image"]],
+        mm_positions=[[PlaceholderRange(offset=offset, length=1)]],
+    )
+    monkeypatch.setattr(
+        scheduler.encoder_cache_manager,
+        "get_cached_num_encoder_embeds",
+        lambda request, input_id: 1,
+    )
+    scheduler.add_request(request)
+
+    output = scheduler.schedule()
+
+    assert bool(output.lane_jobs) is lane_job
+    taken = lane_job or request.request_id in output.num_scheduled_tokens
+    assert taken is scheduled
+
+
 @pytest.mark.parametrize("ec_role", ["ec_consumer", "ec_both"])
 def test_ec_prompt_waiting_for_the_lane_fetches_nothing_yet(
     make_ec_cpu_scheduler, ec_role, monkeypatch

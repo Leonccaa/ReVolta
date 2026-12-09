@@ -41,20 +41,38 @@ UNPADDED_CACHE_BYTES = IMAGE_TOKENS * HIDDEN_SIZE * 2
 def test_qwen_maximum_dummy_image_and_video_shapes(monkeypatch):
     # The pinned checkpoint uses p16, merge 2 and a 4096**2 pixel limit.
     # Run its real resize/token arithmetic without downloading a checkpoint.
-    ctx = SimpleNamespace(get_merged_mm_kwargs=lambda kwargs: kwargs, tokenizer=None)
-    info = Qwen3VLProcessingInfo(ctx)
-    vision = SimpleNamespace(patch_size=16, spatial_merge_size=2, temporal_patch_size=2)
-    processor = SimpleNamespace(size={"shortest_edge": 65536, "longest_edge": 16777216})
-    monkeypatch.setattr(
-        info, "get_hf_config", lambda: SimpleNamespace(vision_config=vision)
+    from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
+        Qwen2VLImageProcessor,
     )
-    monkeypatch.setattr(info, "get_image_processor", lambda: processor)
+    from transformers.models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
+
+    vision = SimpleNamespace(patch_size=16, spatial_merge_size=2, temporal_patch_size=2)
+    processor = SimpleNamespace(
+        size={"shortest_edge": 65536, "longest_edge": 16777216},
+        valid_kwargs=Qwen2VLImageProcessor.valid_kwargs,
+    )
     video_processor = Qwen3VLVideoProcessor(
         size={"shortest_edge": 4096, "longest_edge": 25165824},
         patch_size=16,
         temporal_patch_size=2,
         merge_size=2,
     )
+    # The kwarg routing reads the processor's kwarg types (no tokenizer).
+    hf_processor = SimpleNamespace(
+        valid_processor_kwargs=Qwen3VLProcessor.valid_processor_kwargs,
+        image_processor=processor,
+        video_processor=video_processor,
+    )
+    ctx = SimpleNamespace(
+        get_merged_mm_kwargs=lambda kwargs, **_: kwargs,
+        get_hf_processor=lambda *args, **kwargs: hf_processor,
+        tokenizer=None,
+    )
+    info = Qwen3VLProcessingInfo(ctx)
+    monkeypatch.setattr(
+        info, "get_hf_config", lambda: SimpleNamespace(vision_config=vision)
+    )
+    monkeypatch.setattr(info, "get_image_processor", lambda: processor)
     monkeypatch.setattr(info, "get_video_processor", lambda: video_processor)
     size, tokens = info._get_vision_info(
         image_width=4096,
@@ -209,6 +227,7 @@ def runner_fixture(monkeypatch, cfg, registry, rank=0, **runner_kwargs):
         device=torch.device("cpu"),
         model_state=SimpleNamespace(encoder_runner=encoder),
         max_num_tokens=8192,
+        profile_num_tokens=8192,
         pooling_runner=None,
         _dummy_run=dummy_run,
         _dummy_sampler_run=lambda _: events.append("sampler"),
@@ -488,7 +507,7 @@ def test_profile_run_measures_decoder_peak_apart_from_encoder(
 
 @pytest.mark.parametrize("lane_running", [False, True])
 def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(
-    monkeypatch, lane_running
+    monkeypatch, caplog_vllm, lane_running
 ):
     """MRV2 on SM70 without VLLM_V2_CUDAGRAPH_MEM_MIB reserves the decoder's
     activation peak for graph pools; the KV budget still charges the encoder
@@ -577,6 +596,10 @@ def test_sm70_graph_reserve_takes_decoder_peak_and_kv_the_total(
     assert calls == ([False, "staging", True] if lane_running else [False, False])
     assert worker.cudagraph_memory_estimate == 300 * MiB
     assert worker.peak_activation_memory == (300 if lane_running else 1200) * MiB
+    # The start-up log lines that show it on a GPU run.
+    text = caplog_vllm.text
+    assert ("the main path keeps no encoder memory" in text) is lane_running
+    assert ("Prefill lane takes" in text) is lane_running
 
 
 HY4 = {"image": 16, "video": 1}

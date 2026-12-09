@@ -330,10 +330,11 @@ class ECCPUScheduler:
         it in the same step count only what is left, so two cannot each take
         half of the room. A refused request reserves nothing.
 
-        Requests needing new blocks are admitted in arrival order: once one
-        is refused, later ones of the step that need new blocks wait too, so
-        smaller requests cannot keep passing a large one. Requests needing
-        none are judged as before.
+        Requests needing new blocks are admitted in arrival order (within a
+        priority level): once one is refused, later ones of the step that
+        need new blocks wait too, so smaller requests cannot keep passing a
+        large one. The scheduler visits them in arrival order. A request
+        needing no new blocks is admitted here, whatever the reservations.
         """
         if not self._is_consumer:
             return True
@@ -368,15 +369,16 @@ class ECCPUScheduler:
                 continue  # ensure_cache_available reports it.
             needed += blocks
         self._reserved.pop(request.request_id, None)
-        if needed and self._admit_blocked:
+        if not needed:
+            # ensure_cache_available still checks its entries are ready.
+            return True
+        if self._admit_blocked:
             return False
         reserved = sum(self._reserved.values())
         if needed > self._cache.num_available_blocks() - taken - reserved:
-            if needed:
-                self._admit_blocked = True
+            self._admit_blocked = True
             return False
-        if needed:
-            self._reserved[request.request_id] = needed
+        self._reserved[request.request_id] = needed
         return True
 
     def _allocated(self, request: "Request", blocks: int) -> None:

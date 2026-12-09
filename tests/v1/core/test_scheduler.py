@@ -4840,7 +4840,8 @@ def make_ec_cpu_scheduler(monkeypatch):
             },
         )
         config.mm_encoder_output_widths = {"image": 768}
-        scheduler = create_scheduler(use_ec_connector=config, max_num_seqs=1, **kwargs)
+        kwargs.setdefault("max_num_seqs", 1)
+        scheduler = create_scheduler(use_ec_connector=config, **kwargs)
         schedulers.append(scheduler)
         manager = scheduler.encoder_cache_manager
         manager.cache_size = runner_slots
@@ -5516,6 +5517,124 @@ def test_ec_consumer_cannot_admit_two_images_over_cpu_capacity(make_ec_cpu_sched
     assert all(not result.outputs for result in _ec_update(scheduler, output).values())
     assert send.call_count == 2
     assert delegate._cache.get("other") is None
+
+
+def _ec_image_request(request_id, image, rows, text_before=0, text_after=4):
+    (request,) = create_requests(
+        num_requests=1,
+        req_ids=[request_id],
+        num_tokens=text_before + rows + text_after,
+        mm_hashes_list=[[image]],
+        mm_positions=[[PlaceholderRange(offset=text_before, length=rows)]],
+    )
+    return request
+
+
+def _ec_fill_runner_cache(scheduler, rows):
+    """Hold ``rows`` slots of the main encoder cache, as a running request's
+    input would: a request's image that does not fit waits there, and the
+    request computes only its text before it."""
+    holder = _ec_image_request("holder", "holder", rows)
+    scheduler.encoder_cache_manager.allocate(holder, 0)
+    return holder
+
+
+@pytest.mark.parametrize("cpu_blocks, admitted", [(6, False), (12, True)])
+def test_ec_region_at_the_floor_admits_the_next_image(
+    make_ec_cpu_scheduler, cpu_blocks, admitted
+):
+    # Image limit 2, an image of 4 rows (the profile's dummy took 1), and a
+    # 4-row encoder cache. The old floor was 4 + 2 x 1 = 6 blocks; the
+    # startup check now asks for 4 + 2 x 4 = 12. The hot image X, loaded and
+    # done with, stays pinned until the encoder cache evicts it.
+    scheduler, delegate = make_ec_cpu_scheduler("ec_both", cpu_blocks, runner_slots=4)
+    assert delegate._cache.alloc("X", 4, (4, 768)) is not None
+    delegate._cache.mark_ready("X")
+    hot = _ec_image_request("hot", "X", 4)
+    scheduler.add_request(hot)
+    output = scheduler.schedule()
+    assert output.ec_connector_metadata.loads.keys() == {"X"}
+    runner_output = make_empty_encoder_model_runner_output(output)
+    runner_output.sampled_token_ids = [[EOS_TOKEN_ID]]
+    scheduler.update_from_output(output, runner_output)
+    assert not scheduler.requests and "X" in delegate._resident
+
+    (request,) = create_requests(
+        num_requests=1,
+        req_ids=["next"],
+        num_tokens=12,
+        mm_hashes_list=[["Y", "Z"]],
+        mm_positions=[[PlaceholderRange(offset=i, length=4) for i in (0, 4)]],
+    )
+    scheduler.add_request(request)
+    for _ in range(3):
+        output = scheduler.schedule()
+        if output.num_scheduled_tokens:
+            break
+        _ec_update(scheduler, output)
+    if admitted:
+        assert output.num_scheduled_tokens == {"next": 4}
+        assert output.scheduled_encoder_inputs == {"next": [0]}
+        assert output.ec_connector_metadata.saves.keys() == {"Y"}
+    else:
+        assert not output.num_scheduled_tokens
+
+
+def test_ec_host_hit_is_not_held_back_by_a_reservation(make_ec_cpu_scheduler):
+    # 20 blocks: 8 being written, and a ready 4-block entry B hits. A arrives
+    # first and needs 12; its image waits for the encoder cache, so A only
+    # computes its text and keeps its reservation. B needs no new blocks and
+    # loads its hit in the same step.
+    scheduler, delegate = make_ec_cpu_scheduler(
+        "ec_both", 20, runner_slots=16, max_num_seqs=2
+    )
+    assert delegate._cache.alloc("writing", 8, (8, 768)) is not None
+    assert delegate._cache.alloc("hit", 4, (4, 768)) is not None
+    delegate._cache.mark_ready("hit")
+    _ec_fill_runner_cache(scheduler, 12)
+    first = _ec_image_request("A", "image-a", 12, text_before=4)
+    hit = _ec_image_request("B", "hit", 4)
+    scheduler.add_request(first)
+    scheduler.add_request(hit)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"A": 4, "B": 8}
+    assert output.scheduled_encoder_inputs == {}
+    assert output.ec_connector_metadata.loads.keys() == {"hit"}
+
+
+def test_ec_preempted_request_keeps_its_place_for_host_blocks(
+    make_ec_cpu_scheduler,
+):
+    # 20 blocks, 8 of them being written. A arrives first and needs 12; its
+    # image waits for the encoder cache, so A computes only its text. B
+    # arrives later, needs 8, and waits beside the queue. A reset preempts A
+    # back to the waiting queue; the blocks it was admitted for go to A, not
+    # to B, which was skipped earlier.
+    scheduler, delegate = make_ec_cpu_scheduler(
+        "ec_both", 20, runner_slots=12, max_num_seqs=2
+    )
+    assert delegate._cache.alloc("writing", 8, (8, 768)) is not None
+    holder = _ec_fill_runner_cache(scheduler, 12)
+    first = _ec_image_request("A", "image-a", 12, text_before=4)
+    later = _ec_image_request("B", "image-b", 8)
+    first.arrival_time, later.arrival_time = 1.0, 2.0
+    scheduler.add_request(first)
+    scheduler.add_request(later)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"A": 4}
+    assert scheduler.skipped_waiting.peek_request() is later
+    _ec_update(scheduler, output)
+
+    assert scheduler.reset_prefix_cache(reset_running_requests=True)
+    assert scheduler.waiting.peek_request() is first
+    scheduler.encoder_cache_manager.free(holder)
+
+    output = scheduler.schedule()
+    assert output.num_scheduled_tokens == {"A": 20}
+    assert output.scheduled_encoder_inputs == {"A": [0]}
+    assert output.ec_connector_metadata.saves.keys() == {"image-a"}
 
 
 def _ec_lane_scheduler(make_ec_cpu_scheduler, ec_role, **lane):

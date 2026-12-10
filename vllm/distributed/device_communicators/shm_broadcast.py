@@ -559,7 +559,7 @@ class MessageQueue:
             if should_abort is not None:
                 while True:
                     if should_abort():
-                        raise RuntimeError("MQ readiness wait cancelled")
+                        raise RuntimeError("cancelled")
                     if socket.poll(_READY_POLL_INTERVAL_MS):
                         break
             return socket.recv()

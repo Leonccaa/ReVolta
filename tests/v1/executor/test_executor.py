@@ -17,7 +17,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from vllm.distributed.device_communicators.shm_broadcast import Handle
+from vllm.distributed.device_communicators import shm_broadcast
+from vllm.distributed.device_communicators.shm_broadcast import Handle, MessageQueue
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.engine.arg_utils import AsyncEngineArgs, EngineArgs
 from vllm.sampling_params import SamplingParams
@@ -54,7 +55,38 @@ def test_supports_async_scheduling_multiproc_executor():
     assert MultiprocExecutor.supports_async_scheduling() is True
 
 
-@pytest.mark.parametrize("blocked_mq", [None, "broadcast", "response"])
+def _make_mq_ready_executor(monkeypatch, context, world_size):
+    monkeypatch.setattr(multiproc_executor_module, "get_mp_context", lambda: context)
+    monkeypatch.setattr(multiproc_executor_module, "get_open_port", lambda: 12345)
+    monkeypatch.setattr(multiproc_executor_module, "get_ip", lambda: "127.0.0.1")
+    monkeypatch.setattr(
+        multiproc_executor_module, "get_loopback_ip", lambda: "127.0.0.1"
+    )
+    monkeypatch.setenv("VLLM_CPU_OMP_THREADS_BIND", "nobind")
+
+    executor = MultiprocExecutor.__new__(MultiprocExecutor)
+    executor.monitor_workers = True
+    executor.parallel_config = SimpleNamespace(
+        world_size=world_size,
+        local_world_size=world_size,
+        nnodes_within_dp=1,
+        tensor_parallel_size=world_size,
+        pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
+        node_rank=0,
+        node_rank_within_dp=0,
+        master_addr="127.0.0.1",
+        numa_bind=False,
+        data_parallel_rank_local=0,
+        _api_process_count=1,
+    )
+    executor.vllm_config = SimpleNamespace(
+        parallel_config=executor.parallel_config, kv_transfer_config=None
+    )
+    return executor
+
+
+@pytest.mark.parametrize("blocked_mq", [None, "response"])
 def test_multiproc_executor_mq_ready(monkeypatch, blocked_mq):
     context = multiprocessing.get_context("fork")
     exit_worker = context.Event()
@@ -85,7 +117,7 @@ def test_multiproc_executor_mq_ready(monkeypatch, blocked_mq):
         deadline = time.monotonic() + 2
         while not ready.wait(0.01):
             if should_abort is not None and should_abort():
-                raise RuntimeError("MQ readiness wait cancelled")
+                raise RuntimeError("cancelled")
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"{name} MQ did not become ready")
 
@@ -96,34 +128,9 @@ def test_multiproc_executor_mq_ready(monkeypatch, blocked_mq):
     mq_class = MagicMock(return_value=broadcast_mq)
     mq_class.create_from_handle.return_value = response_mq
     monkeypatch.setattr(multiproc_executor_module, "MessageQueue", mq_class)
-    monkeypatch.setattr(multiproc_executor_module, "get_mp_context", lambda: context)
-    monkeypatch.setattr(multiproc_executor_module, "get_open_port", lambda: 12345)
-    monkeypatch.setattr(multiproc_executor_module, "get_ip", lambda: "127.0.0.1")
-    monkeypatch.setattr(
-        multiproc_executor_module, "get_loopback_ip", lambda: "127.0.0.1"
-    )
     monkeypatch.setattr(WorkerProc, "worker_main", staticmethod(worker_main))
-    monkeypatch.setenv("VLLM_CPU_OMP_THREADS_BIND", "nobind")
 
-    executor = MultiprocExecutor.__new__(MultiprocExecutor)
-    executor.monitor_workers = True
-    executor.parallel_config = SimpleNamespace(
-        world_size=1,
-        local_world_size=1,
-        nnodes_within_dp=1,
-        tensor_parallel_size=1,
-        pipeline_parallel_size=1,
-        prefill_context_parallel_size=1,
-        node_rank=0,
-        node_rank_within_dp=0,
-        master_addr="127.0.0.1",
-        numa_bind=False,
-        data_parallel_rank_local=0,
-        _api_process_count=1,
-    )
-    executor.vllm_config = SimpleNamespace(
-        parallel_config=executor.parallel_config, kv_transfer_config=None
-    )
+    executor = _make_mq_ready_executor(monkeypatch, context, world_size=1)
     try:
         if blocked_mq is None:
             executor._init_executor()
@@ -135,6 +142,73 @@ def test_multiproc_executor_mq_ready(monkeypatch, blocked_mq):
             assert executor.workers[0].death_writer.closed
     finally:
         exit_worker.set()
+        executor._finalizer()
+
+
+def test_multiproc_executor_mq_ready_surviving_worker(monkeypatch):
+    context = multiprocessing.get_context("fork")
+    exit_worker = context.Event()
+    survivor_waiting = context.Event()
+    worker_shutdown = context.Event()
+    wait_until_ready = MessageQueue.wait_until_ready
+    ensure_termination = MultiprocExecutor._ensure_worker_termination
+    survivor_exitcode_before_reap = None
+
+    def exit_after_ready(**kwargs):
+        assert exit_worker.wait(5)
+        os._exit(7)
+
+    def init_worker(self, *, rank, input_shm_handle, vllm_config, **kwargs):
+        self.worker = SimpleNamespace(rank=rank, shutdown=worker_shutdown.set)
+        self._init_message_queues(input_shm_handle, vllm_config)
+        if rank == 0:
+            self.rpc_broadcast_mq.wait_until_ready = exit_after_ready
+
+    def wait_for_mq(mq, **kwargs):
+        if mq._is_local_reader:
+            survivor_waiting.set()
+        elif mq._is_writer and mq.n_local_reader == 2:
+            assert survivor_waiting.wait(5)
+            exit_worker.set()
+        wait_until_ready(mq, **kwargs)
+
+    def reap_workers(procs, retirements, reap_timeout):
+        nonlocal survivor_exitcode_before_reap
+        survivor = procs[1]
+        # Give the survivor time to exit without signals and read its receipt
+        # before the reaper can close the pipe of an already exited worker.
+        survivor.join(timeout=2)
+        survivor_exitcode_before_reap = survivor.exitcode
+        retirements[survivor].observe()
+        ensure_termination(procs, retirements, reap_timeout)
+
+    # inproc works without OS socket binds. The contexts cannot exchange
+    # READY across processes, so the real SUB waits for cancellation.
+    monkeypatch.setattr(
+        shm_broadcast, "get_open_zmq_ipc_path", shm_broadcast.get_open_zmq_inproc_path
+    )
+    monkeypatch.setenv("VLLM_MQ_MAX_CHUNK_BYTES_MB", "1")
+    monkeypatch.setattr(WorkerProc, "__init__", init_worker)
+    monkeypatch.setattr(MessageQueue, "wait_until_ready", wait_for_mq)
+    monkeypatch.setattr(
+        MultiprocExecutor, "_ensure_worker_termination", staticmethod(reap_workers)
+    )
+
+    executor = _make_mq_ready_executor(monkeypatch, context, world_size=2)
+    try:
+        with pytest.raises(RuntimeError, match=r"VllmWorker-0.*exit code 7"):
+            executor._init_executor()
+        failed, survivor = executor.workers
+        assert failed.proc.exitcode == 7
+        assert failed.death_writer.closed
+        assert survivor.death_writer.closed
+        survivor.proc.join(timeout=2)
+        assert survivor.proc.exitcode == 0
+        assert survivor_exitcode_before_reap == 0
+        assert worker_shutdown.is_set()
+        assert survivor.retirement.retired_at is not None
+        assert not survivor.retirement.isolated
+    finally:
         executor._finalizer()
 
 

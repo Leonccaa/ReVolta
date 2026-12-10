@@ -1042,8 +1042,12 @@ class WorkerProc:
             # Ensure message queues are ready. Will deadlock if re-ordered.
             # Must be kept consistent with the Executor
             if worker.rpc_broadcast_mq is not None:
-                worker.rpc_broadcast_mq.wait_until_ready()
-            worker.worker_response_mq.wait_until_ready()
+                worker.rpc_broadcast_mq.wait_until_ready(
+                    should_abort=shutdown_requested.is_set
+                )
+            worker.worker_response_mq.wait_until_ready(
+                should_abort=shutdown_requested.is_set
+            )
             ready_writer.close()
             ready_writer = None
 
@@ -1059,9 +1063,9 @@ class WorkerProc:
             # which triggers system shutdown.
             # TODO(rob): handle case where the MQ itself breaks.
 
-            # Death-pipe shutdown wakes a local MQ reader with this specific
-            # cancellation. Other startup/peer/runtime errors remain failures
-            # even when the subsequent resource cleanup completes normally.
+            # Death-pipe shutdown cancels MQ waits with a specific error.
+            # Other startup/peer/runtime errors remain failures even when
+            # the subsequent resource cleanup completes normally.
             exit_was_requested = shutdown_requested.is_set()
 
             # The parent sends a SIGTERM to all worker processes if
@@ -1093,12 +1097,12 @@ class WorkerProc:
                     if isinstance(terminal_error, SystemExit):
                         logger.warning("WorkerProc was terminated")
                     else:
-                        worker_failed = ready_writer is not None or not (
+                        worker_failed = not (
                             exit_was_requested
                             and isinstance(terminal_error, RuntimeError)
                             and str(terminal_error) == "cancelled"
                         )
-                        if ready_writer is not None:
+                        if ready_writer is not None and worker_failed:
                             logger.error(
                                 "WorkerProc failed to start.", exc_info=terminal_error
                             )

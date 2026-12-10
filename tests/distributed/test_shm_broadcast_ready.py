@@ -19,7 +19,7 @@ def test_wait_until_ready_can_abort():
         reader.local_socket = socket
 
         should_abort = mock.Mock(side_effect=[False, True])
-        with pytest.raises(RuntimeError, match="MQ readiness wait cancelled"):
+        with pytest.raises(RuntimeError, match="^cancelled$"):
             reader.wait_until_ready(should_abort=should_abort)
 
 

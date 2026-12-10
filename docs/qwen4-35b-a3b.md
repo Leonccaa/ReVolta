@@ -321,7 +321,7 @@ Measured on the simulated budget, recipe as above with the lane off, RevBench-Ac
 | embedding in host memory | 12.66 | 1.66 | 107.8 | 322.3 |
 | both | 12.38 | 1.98 | 103.2 | 314.7 |
 
-Acceptance did not change: 2.19 tokens per round at one request in all three rows, and 2.11–2.12 at four. The embedding costs no measurable speed. The full-vocabulary draft head adds about 1 ms per round at one request (5% slower); at four requests the difference is within noise.
+Acceptance stayed about the same: 2.19 tokens per round at one request in all three rows, and 2.11–2.12 at four. The embedding costs no measurable speed. The full-vocabulary draft head adds about 1 ms per round at one request (5% slower); at four requests the difference is within noise.
 
 The memory reserved for CUDA graphs before the KV cache is sized follows the largest configured capture size: with 16 or less, as here, the profile reserves 350 MiB per card (capture sizes [4, 8, 16] took 0.22–0.23 GiB per card at four requests on the GPU KV cache and 0.29 GiB in this Host KV configuration, both measured when the graphs were captured at startup), and 1500 MiB for larger or default sizes. `VLLM_V2_CUDAGRAPH_MEM_MIB` overrides it. A value below what the graphs take lets them grow past the KV budget and can run out of memory on a 16 GB card; keep it at least 0.3 GiB with these capture sizes.
 

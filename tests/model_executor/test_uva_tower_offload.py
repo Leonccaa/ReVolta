@@ -91,7 +91,8 @@ def test_prefetch_inherits_noop_component_wrapper() -> None:
 
 
 @pytest.mark.parametrize(
-    "selectors, wrapped", [({"embed_tokens"}, True), (set(), False)]
+    "selectors, wrapped",
+    [({"embed_tokens"}, True), ({"embed_tokens.weight"}, True), (set(), False)],
 )
 def test_qwen4_input_embedding_offloads_only_when_selected(selectors, wrapped) -> None:
     from vllm.models.qwen4_exp.nvidia.model import offload_input_embedding

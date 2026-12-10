@@ -899,9 +899,10 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
 
 def offload_input_embedding(embed_tokens: nn.Module, vllm_config: VllmConfig) -> None:
     """Keep the input embedding (shared with the MTP draft) in pinned host
-    memory when ``--cpu-offload-params`` names it (with ``--cpu-offload-gb``);
-    an unselective ``--cpu-offload-gb`` leaves it on the GPU."""
-    if "embed_tokens" in vllm_config.offload_config.uva.cpu_offload_params:
+    memory when ``--cpu-offload-params`` selects it (with ``--cpu-offload-gb``);
+    an unselective ``--cpu-offload-gb`` leaves it on the GPU. Which selectors
+    match is the offloader's rule."""
+    if vllm_config.offload_config.uva.cpu_offload_params:
         from vllm.model_executor.offloader import get_offloader
 
         get_offloader().wrap_module(embed_tokens, parameter_prefix="embed_tokens")

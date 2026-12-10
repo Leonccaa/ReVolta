@@ -1329,17 +1329,24 @@ class PrefillLane:
             # Its grid barrier needs a CTA on (nearly) every SM at once; a
             # lane NCCL CTA holding one SM could keep it from ever starting.
             reason = "the SM70 HCX decode kernels need every SM at once"
+        staging = "device"
         if config.comm_backend == "peer_copy":
             # Collective, so every rank runs it.
             reachable, nvlink = _peer_access(
                 main.device,
                 vllm_config.parallel_config.cpu_distributed_timeout_seconds,
             )
-            if reason is None and not reachable:
+            if config.peer_copy_staging == "host" or (
+                config.peer_copy_staging == "auto" and not reachable
+            ):
+                # Staging in host shared memory needs no peer access.
+                staging = "host"
+            elif reason is None and not reachable:
                 reason = (
                     "the GPUs have no peer-to-peer access between them (the "
                     "tensor-parallel GPUs cannot all map each other's memory "
-                    "through CUDA IPC, which the lane's collectives need)"
+                    "through CUDA IPC, which device staging needs; "
+                    "peer_copy_staging host or auto works without it)"
                 )
         tiers: list[SmPartition] = []
         if reason is None:
@@ -1392,6 +1399,7 @@ class PrefillLane:
             peer_copy = {
                 "capacity_bytes": config.peer_copy_staging_mib << 20,
                 "timeout_s": min(60.0, hang_timeout_s / 2),
+                "staging": staging,
             }
             if config.peer_copy_one_step_kib is not None:
                 peer_copy["one_step_bytes"] = config.peer_copy_one_step_kib << 10
@@ -1404,14 +1412,19 @@ class PrefillLane:
             concurrent_kib = config.peer_copy_concurrent_min_kib
             if concurrent_kib is None:
                 concurrent_kib = _default_concurrent_min_kib(nvlink)
+            if staging == "host":
+                # Every pull crosses this GPU's one host link: no gain from
+                # reading the peers at the same time.
+                concurrent_kib = 0
             # 0 turns it off here; the backend's 0 would mean every size.
             if concurrent_kib:
                 peer_copy["concurrent_min_bytes"] = concurrent_kib << 10
             tp_lane = init_tp_lane_group(peer_copy=peer_copy)
             logger.info(
-                "Prefill lane communicator: %s (peer-copy, pairwise exchange %s, "
-                "concurrent pulls %s).",
+                "Prefill lane communicator: %s (peer-copy, %s staging, pairwise "
+                "exchange %s, concurrent pulls %s).",
                 tp_lane.unique_name,
+                staging,
                 f"from {pairwise_kib} KiB" if pairwise_kib else "off",
                 f"on the full tier from {concurrent_kib} KiB"
                 if concurrent_kib

@@ -146,9 +146,18 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         one_step_bytes: int = 64 << 10,
         pairwise_min_bytes: int | None = None,
         concurrent_min_bytes: int | None = None,
+        staging: str = "device",
     ) -> None:
         super().__init__(cpu_group, device, device_group, unique_name)
         world = self.world_size
+        if staging not in ("device", "host"):
+            raise ValueError(
+                f"peer-copy staging must be device or host, not {staging!r}"
+            )
+        # Host staging: the slots live in the shared file, registered with
+        # CUDA by every rank. No rank reads another GPU's memory; every pull
+        # is a host-to-device copy, and sums read local copies only.
+        self.host_staging = staging == "host" and self.device.type == "cuda"
         # Slot offsets must stay aligned for every element size.
         self.capacity = -(-capacity_bytes // 64) * 64
         # Per round: how long a rank waits for its peers to arrive.
@@ -165,8 +174,12 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         # From this many bytes per peer on, the peers are read at the same
         # time, one copy stream each: over links that join every pair of
         # devices that takes several links at once. Negative: never.
+        # With host staging every pull crosses this GPU's one link to the
+        # host, so reading the peers at the same time gains nothing.
         self.concurrent_min_bytes = (
-            -1 if concurrent_min_bytes is None else concurrent_min_bytes
+            -1
+            if concurrent_min_bytes is None or self.host_staging
+            else concurrent_min_bytes
         )
         # world - 2 copy streams for reading the peers at the same time; the
         # native path gets their handles. They only ever carry copies.
@@ -181,9 +194,11 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         self._round = 0
         self._pending: list[torch.cuda.Event] = []
         self._device_pointers: list[int] = []
+        self._registered = 0
 
         on_cuda = self.device.type == "cuda"
-        host_bytes = _HEADER_BYTES + (0 if on_cuda else world * 2 * self.capacity)
+        in_file = not on_cuda or self.host_staging
+        host_bytes = _HEADER_BYTES + (world * 2 * self.capacity if in_file else 0)
         self._shm = self._map_shared_file(host_bytes)
         # Per rank: its round counter, then its two agree_max() values. Last:
         # the abort flag.
@@ -203,7 +218,9 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         _libc.sem_init(self._semaphores[self.rank], 1, 0)
         dist.barrier(group=cpu_group)
 
-        if on_cuda:
+        if self.host_staging:
+            self._staging = self._register_host_staging()
+        elif on_cuda:
             from .custom_all_reduce import CustomAllreduce
 
             with torch.accelerator.device_index(self.device.index):
@@ -227,13 +244,55 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 for rank in range(world)
             ]
         logger.info(
-            "Peer-copy collectives enabled for %s (%d ranks, 2 x %d MiB staging "
+            "Peer-copy collectives enabled for %s (%d ranks, 2 x %d MiB %s staging "
             "per rank, %s path).",
             unique_name or "group",
             world,
             self.capacity >> 20,
+            "host" if self.host_staging else "device",
             "native" if self.native else "Python",
         )
+
+    def _register_host_staging(self) -> list[torch.Tensor]:
+        """Register the shared file's staging part with CUDA (in this rank's
+        device context) and wrap each rank's two slots as tensors of this
+        rank's device, through the mapped pointers."""
+        from cuda.bindings import runtime
+
+        world = self.world_size
+        nbytes = world * 2 * self.capacity
+        host = np.frombuffer(self._shm, dtype=np.uint8).ctypes.data + _HEADER_BYTES
+        with torch.accelerator.device_index(self.device.index):
+            (err,) = runtime.cudaHostRegister(
+                host,
+                nbytes,
+                runtime.cudaHostRegisterPortable | runtime.cudaHostRegisterMapped,
+            )
+            if err != runtime.cudaError_t.cudaSuccess:
+                raise RuntimeError(
+                    f"cudaHostRegister of the peer-copy staging failed: {err}"
+                )
+            self._registered = host
+            err, pointer = runtime.cudaHostGetDevicePointer(host, 0)
+            if err != runtime.cudaError_t.cudaSuccess:
+                raise RuntimeError(f"cudaHostGetDevicePointer failed: {err}")
+            staging = [
+                torch.as_tensor(
+                    _CudaBytes(
+                        int(pointer) + rank * 2 * self.capacity, 2 * self.capacity
+                    ),
+                    device=self.device,
+                )
+                for rank in range(world)
+            ]
+        # A slot taken for another device would turn every copy into a
+        # cross-device one, which needs the peer access this mode avoids.
+        for tensor in staging:
+            if tensor.device != self.device:
+                raise RuntimeError(
+                    f"peer-copy host staging maps to {tensor.device}, not {self.device}"
+                )
+        return staging
 
     def _map_shared_file(self, nbytes: int) -> mmap.mmap:
         """Map one zero-filled file in every rank, then drop its name."""
@@ -241,7 +300,18 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         fd = -1
         if self.rank == 0:
             fd, path[0] = tempfile.mkstemp(prefix="vllm-peer-copy-", dir="/dev/shm")
-            os.ftruncate(fd, nbytes)
+            # tmpfs allocates lazily: a short /dev/shm would only show as a
+            # SIGBUS at the first write, so take the pages now.
+            try:
+                os.posix_fallocate(fd, 0, nbytes)
+            except OSError as error:
+                os.close(fd)
+                os.unlink(path[0])
+                raise RuntimeError(
+                    f"peer-copy collectives need {nbytes >> 20} MiB of /dev/shm "
+                    f"per group and could not get it ({error}). In a container, "
+                    "run with --ipc=host or a larger --shm-size."
+                ) from error
         dist.broadcast_object_list(path, src=self.ranks[0], group=self.cpu_group)
         if self.rank != 0:
             fd = os.open(path[0], os.O_RDWR)
@@ -419,7 +489,9 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         """``_sum(out, parts)``, where the parts of the other ranks are peer
         memory. Read concurrently, they are first copied here: reading three
         peers at once from a kernel is slower than the copy engines."""
-        if not self._concurrent(out.numel() * out.element_size()):
+        if not self.host_staging and not self._concurrent(
+            out.numel() * out.element_size()
+        ):
             self._sum(out, parts)
             return
         peers = [rank for rank in range(self.world_size) if rank != self.rank]
@@ -433,6 +505,15 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             parts[rank] = dst
         self._pull(copies)
         self._sum(out, parts)
+
+    def _local(self, theirs: torch.Tensor) -> torch.Tensor:
+        """``theirs`` (a peer's slot) where a sum kernel may read it: with
+        host staging a copy in this GPU's memory, else the slot itself."""
+        if not self.host_staging:
+            return theirs
+        local = torch.empty_like(theirs)
+        local.copy_(theirs)
+        return local
 
     def _reduce(self, flat: torch.Tensor, out: torch.Tensor) -> None:
         world = self.world_size
@@ -494,8 +575,8 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             upper = bool(self.rank & distance)
             keep, send = ((mid, hi), (lo, mid)) if upper else ((lo, mid), (mid, hi))
             offset = self._exchange(source[send[0] : send[1]])
-            theirs = self._slot(
-                self.rank ^ distance, offset, keep[1] - keep[0], flat.dtype
+            theirs = self._local(
+                self._slot(self.rank ^ distance, offset, keep[1] - keep[0], flat.dtype)
             )
             mine = source[keep[0] : keep[1]]
             self._sum(
@@ -534,9 +615,11 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 send = keep ^ distance
                 offset = self._exchange(source[send::step, lo:hi])
                 count = world // step
-                theirs = self._slot(
-                    self.rank ^ distance, offset, count * (hi - lo), parts.dtype
-                ).view(count, hi - lo)
+                theirs = self._local(
+                    self._slot(
+                        self.rank ^ distance, offset, count * (hi - lo), parts.dtype
+                    ).view(count, hi - lo)
+                )
                 mine = source[keep::step, lo:hi]
                 if step >= world:
                     target = out[lo:hi].view(1, -1)
@@ -808,6 +891,15 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
 
         Every rank must have stopped issuing collectives on the group.
         """
+        if self._registered:
+            from cuda.bindings import runtime
+
+            torch.accelerator.synchronize(self.device)
+            if self.native:
+                torch.ops._C.peer_copy_close(self._header, self.rank)
+            self._staging = []
+            runtime.cudaHostUnregister(self._registered)
+            self._registered = 0
         if self._device_pointers:
             from vllm import _custom_ops as ops
 

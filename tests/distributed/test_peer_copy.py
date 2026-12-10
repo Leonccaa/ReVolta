@@ -55,7 +55,10 @@ def _entry(worker, rank: int, world_size: int, port: int, kwargs: dict) -> None:
         device = torch.device("cuda", rank % torch.accelerator.device_count())
         torch.accelerator.set_device_index(device.index)
         options["device"] = device
+    python_path = options.pop("python_path", False)
     comm = PeerCopyCommunicator(dist.group.WORLD, unique_name="test", **options)
+    if python_path:
+        comm.native = False
     worker(comm)
 
 
@@ -205,6 +208,38 @@ def test_collectives_on_cuda(one_step_bytes, pairwise_min_bytes, concurrent_min_
         concurrent_min_bytes=concurrent_min_bytes,
         capacity_bytes=256,
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("world_size", [2, 4])
+@pytest.mark.parametrize("python_path", [False, True])
+@pytest.mark.parametrize(
+    ("one_step_bytes", "pairwise_min_bytes"), [(0, None), (1 << 30, None), (0, 0)]
+)
+def test_collectives_on_cuda_host_staging(
+    world_size, python_path, one_step_bytes, pairwise_min_bytes
+):
+    # Slots in registered host memory: no rank maps another GPU's memory.
+    _run(
+        _host_staging_worker,
+        world_size,
+        cuda=True,
+        staging="host",
+        python_path=python_path,
+        one_step_bytes=one_step_bytes,
+        pairwise_min_bytes=pairwise_min_bytes,
+        concurrent_min_bytes=0,
+        capacity_bytes=256,
+    )
+
+
+def _host_staging_worker(comm: PeerCopyCommunicator) -> None:
+    assert comm.host_staging and not comm._device_pointers
+    assert comm.concurrent_min_bytes == -1 and not comm._side_streams
+    assert all(t.device == comm.device for t in comm._staging)
+    _collectives_worker(comm)
+    comm.destroy()
+    assert not comm._registered
 
 
 def _timeout_worker(comm: PeerCopyCommunicator) -> None:

@@ -3,9 +3,6 @@
 """get_manager removes the CPU offload region name right after mapping (#51)."""
 
 import logging
-import multiprocessing
-import os
-import signal
 from types import SimpleNamespace
 
 import pytest
@@ -113,25 +110,12 @@ def test_get_manager_unlinks_regions_immediately(shm_dir, partition_by_group):
             path.unlink(missing_ok=True)
 
 
-def _kill_with_open_regions():
-    interrupted = _region("interrupted", 0)
-    workers = [_region("fully-mapped", rank) for rank in range(WORLD)]
-    manager = _spec("fully-mapped", False).get_manager()
-    assert interrupted.mmap_obj is not None
-    assert all(worker.mmap_obj is not None for worker in workers)
-    assert manager.primary_tier.get_kv_memoryview().nbytes > 0
-    os.kill(os.getpid(), signal.SIGKILL)
-
-
 def test_startup_warns_and_keeps_existing_backings(shm_dir, monkeypatch, caplog):
     from vllm.v1.kv_offload.tiering import spec as tiering
 
-    child = multiprocessing.get_context("fork").Process(target=_kill_with_open_regions)
-    child.start()
-    child.join()
-    assert child.exitcode == -signal.SIGKILL
-    assert not (shm_dir / "vllm_offload_fully-mapped.mmap").exists()
+    # A name left by a process killed before the scheduler unlinked it.
     stale_path = shm_dir / "vllm_offload_interrupted.mmap"
+    stale_path.write_bytes(b"\x01" * 8192)
     live_path = shm_dir / "vllm_offload_other.mmap"
     live = _region("other", 0)
     # A peer can map the current engine's region before rank 0 starts.
@@ -155,6 +139,9 @@ def test_startup_warns_and_keeps_existing_backings(shm_dir, monkeypatch, caplog)
             assert str(shm_dir) in message
             assert f"{used_bytes:,} bytes" in message
             assert "rm --" in message
+            assert stale_path.name in message
+            assert live_path.name in message
+            assert "vllm_offload_current" not in message
         finally:
             worker.cleanup()
     finally:

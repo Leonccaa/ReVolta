@@ -16,7 +16,11 @@ _SHM_DIR = Path("/dev/shm")
 
 
 def warn_existing_offload_backings(instance_id: str) -> None:
-    """Report occupied backing files whose owners may be in other namespaces."""
+    """Report occupied backing files whose owners may be in other namespaces.
+
+    A name survives when its process is killed before the scheduler unlinks
+    it, for example by SIGKILL or OOM during warmup.
+    """
     current = f"vllm_offload_{instance_id}"
     names = []
     used_bytes = 0
@@ -27,8 +31,9 @@ def warn_existing_offload_backings(instance_id: str) -> None:
             continue
         try:
             size = path.stat().st_blocks * 512
-        except FileNotFoundError:
-            # Another instance can unlink its backing during this scan.
+        except (FileNotFoundError, PermissionError):
+            # Another instance can unlink its backing during this scan, or own
+            # it as another user. This is only a hint; never block startup.
             continue
         if size:
             used_bytes += size

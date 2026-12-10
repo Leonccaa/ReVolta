@@ -121,6 +121,9 @@ def test_interrupt_while_closing_the_new_backing_removes_it(monkeypatch):
         raise SystemExit(128 + signal.SIGTERM)
 
     monkeypatch.setattr(region.os, "close", interrupted_close)
-    with pytest.raises(SystemExit):
-        HostRegionOwner(layout)
-    assert not path.exists()
+    try:
+        with pytest.raises(SystemExit):
+            HostRegionOwner(layout)
+        assert not path.exists()
+    finally:
+        path.unlink(missing_ok=True)

@@ -51,23 +51,6 @@ class HostEncoderOutput:
         addrs = self.run_addrs[first:last] + (starts - self.run_starts[first:last])
         return addrs, starts - lo, ends - starts
 
-    def to_device(self, device: torch.device) -> torch.Tensor:
-        """Copy the whole output to `device`, on the current stream. The
-        host blocks must stay pinned until the copy has run."""
-        from vllm._custom_ops import swap_blocks_batch
-
-        rows, width = self.shape
-        out = torch.empty(
-            rows * width * self.dtype.itemsize, dtype=torch.uint8, device=device
-        )
-        addrs, offsets, sizes = self.row_copies(0, rows)
-        swap_blocks_batch(
-            torch.from_numpy(addrs),
-            torch.from_numpy(offsets + out.data_ptr()),
-            torch.from_numpy(sizes),
-        )
-        return out.view(self.dtype).view(rows, width)
-
 
 class EncoderCache:
     def __init__(self):

@@ -1467,11 +1467,20 @@ class PrefillLane:
         what will be free after it is enough for the lane (the check
         finish_setup makes once it exists). Collective: every rank returns
         the same answer, and when it is False logs why."""
+        from vllm.v1.core.kv_cache_utils import (
+            long_context_fixed_kv_grouped_plan_bytes,
+        )
+
         device = self.main.device
         free = torch.accelerator.get_memory_info(device)[0]
         free += torch.accelerator.memory_reserved(
             device
         ) - torch.accelerator.memory_allocated(device)
+        # The fixed size may bill the main path's grouped plan, which
+        # profile_run already made: the free memory read here leaves it out.
+        kv_cache_bytes -= long_context_fixed_kv_grouped_plan_bytes(
+            self.main.vllm_config, self.main.get_kv_cache_spec()
+        )
         free -= kv_cache_bytes + self.main_headroom
         # The threshold finish_setup applies once the KV cache exists.
         peak_mib = -(-self.activation_peak >> 20)

@@ -1166,6 +1166,49 @@ def test_lane_precheck_counts_peak_and_main_headroom(
     assert shut == ([] if ready else [True])
 
 
+@pytest.mark.parametrize(
+    "free_mib, ready",
+    [
+        # The lane needs 800 + 512 MiB beyond the fixed KV cache less the
+        # grouped plan it bills (profile_run made that plan already) and the
+        # main path's headroom: 2700 - (1200 - 100) - 200 = 1400. Taking the
+        # billed plan as still to come would leave 1300.
+        (2700, True),
+        # Really short: 2600 - 1100 - 200 = 1300.
+        (2600, False),
+    ],
+)
+def test_fixed_kv_precheck_takes_back_the_billed_grouped_plan(
+    monkeypatch, free_mib, ready
+):
+    from vllm.v1.core import kv_cache_utils
+    from vllm.v1.lane import prefill
+
+    MiB = 1 << 20
+    monkeypatch.setattr(
+        torch.accelerator, "get_memory_info", lambda d: (free_mib * MiB, 0)
+    )
+    monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda d: 0)
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
+    monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
+    monkeypatch.setattr(
+        kv_cache_utils,
+        "long_context_fixed_kv_grouped_plan_bytes",
+        lambda config, specs: 100 * MiB,
+    )
+    lane = object.__new__(PrefillLane)
+    lane.main = SimpleNamespace(
+        device=torch.device("cpu"),
+        vllm_config=_lane_on(),
+        get_kv_cache_spec=lambda: {},
+    )
+    lane.post_kv_reserve = 512
+    lane.activation_peak = 800 * MiB
+    lane.main_headroom = 200 * MiB
+    lane.prebuilt_bytes = 0
+    assert lane.fits_after_fixed_kv(1200 * MiB) is ready
+
+
 class _Exited(Exception):
     pass
 

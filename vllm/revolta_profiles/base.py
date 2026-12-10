@@ -144,7 +144,7 @@ class RevoltaModelProfile:
         ctx.interconnect_mode (min_prompt_tokens, sm_tiers,
         chunk_tokens, chunk_tokens_full, post_kv_reserve_mib, hang_timeout_s,
         main_reserved_sms, main_coresident_sms, gil_switch_interval_s,
-        peer_copy_staging_mib)."""
+        peer_copy_staging_mib, cuda_graphs)."""
         return {}
 
     @classmethod

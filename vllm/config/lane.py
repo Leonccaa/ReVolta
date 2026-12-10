@@ -170,14 +170,15 @@ class PrefillLaneConfig:
     """Capture the full-GPU tier's chunks as CUDA graphs, one per stretch between
     two collectives (the collectives stay eager, so the lane still waits for its
     peers on the CPU): the CPU then launches one graph per stretch instead of every
-    kernel. Costs graph memory (estimated at about 1 GiB per GPU on TP4) and takes
-    effect only with the peer-copy communicator, TP4, the lane's sequence-parallel
-    view and a model with state blocks; elsewhere the lane runs eager and logs why.
-    None takes the model profile's value, else off; no profile turns it on. On four
-    NVLink V100s with a 3.6 GHz CPU (Qwen4-35B FP8 TP4) the graphs gave back about a
-    third of the time an idle 64K prompt loses to the lane's kernel launches (7.5 to
-    7.2 s, 6.3 s without the lane) for 9% of the KV cache; the launch time grows on
-    slower CPUs."""
+    kernel. Costs graph memory, taken from the KV cache (0.66 GiB per GPU for
+    Qwen4-35B FP8 TP4 with 8192-token chunks), and takes effect only with the
+    peer-copy communicator, TP4, the lane's sequence-parallel view and a model with
+    state blocks; elsewhere the lane runs eager and logs why. None takes the model
+    profile's value, else off: Qwen4-35B turns it on where every pair of TP GPUs
+    has NVLink. On two machines with four NVLink V100s (Qwen4-35B FP8 TP4) an idle
+    64K prompt's first token came 0.63-0.77 s (8.5-9.5%) sooner, with mixed load
+    the same; on four PCIe V100s, where the lane waits on the GPU rather than on
+    kernel launches, 0.09 s (1%)."""
 
     max_jobs: int | None = Field(default=None, ge=1)
     """Lane jobs in flight at the same time; the lane takes turns between

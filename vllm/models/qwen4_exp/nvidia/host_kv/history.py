@@ -47,6 +47,9 @@ import torch
 from numpy.typing import NDArray
 
 from vllm import envs
+from vllm.distributed.device_communicators.cuda_wrapper import (
+    clear_torch_cuda_last_error,
+)
 from vllm.logger import init_logger
 from vllm.triton_utils import triton
 from vllm.utils.torch_utils import (
@@ -452,7 +455,10 @@ def _register_host(host: torch.Tensor) -> None:
 
 def _unregister_host(host: torch.Tensor) -> None:
     # The finalizer holds ``host``, so the memory outlives its registration.
-    torch.cuda.cudart().cudaHostUnregister(host.data_ptr())
+    # A failure is only CUDA's last error, cleared so that no later kernel
+    # launch check raises it as its own.
+    if torch.cuda.cudart().cudaHostUnregister(host.data_ptr()).value != 0:
+        clear_torch_cuda_last_error()
 
 
 class _RunnerState:

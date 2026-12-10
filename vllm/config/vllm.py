@@ -209,6 +209,29 @@ def _is_sm70_qwen38_decode_compile_contract(
     )
 
 
+# Device memory budget (total memory of the smallest participating card times
+# gpu_memory_utilization) at or below which combo-kernel benchmarking is off by
+# default: 16 GB V100s. Set inductor_compile_config.benchmark_combo_kernel to
+# override the default either way.
+SM70_TIGHT_VRAM_BUDGET_BYTES = 18 << 30
+
+
+def _sm70_tight_vram(cfg: "VllmConfig", platform: Any) -> bool:
+    """Whether the smallest participating card's budget is a 16 GB-class one.
+
+    A card whose memory cannot be read keeps the previous default (not tight).
+    """
+    devices = _participating_cuda_device_ids(cfg)
+    if not devices:
+        return False
+    try:
+        device_bytes = min(platform.get_device_total_memory(d) for d in devices)
+    except Exception:
+        return False
+    budget = device_bytes * cfg.cache_config.gpu_memory_utilization
+    return budget <= SM70_TIGHT_VRAM_BUDGET_BYTES
+
+
 def _participating_cuda_device_ids(cfg: "VllmConfig") -> tuple[int, ...]:
     """Local device assignment used by UniProc/Multiproc and GPUWorker.
 
@@ -3197,13 +3220,26 @@ class VllmConfig:
                         "DFlash2 release contract. Remove this override to reuse "
                         "compiled graph caches without AOT FX-graph reload."
                     )
-                self.compilation_config.inductor_compile_config["combo_kernels"] = True
-                self.compilation_config.inductor_compile_config[
-                    "benchmark_combo_kernel"
-                ] = True
+                inductor = self.compilation_config.inductor_compile_config
+                defaulted = self.compilation_config.inductor_compile_config_defaults
+                inductor["combo_kernels"] = True
+                if (
+                    "benchmark_combo_kernel" not in inductor
+                    or "benchmark_combo_kernel" in defaulted
+                ):
+                    # Combo-kernel benchmarking allocates trial inputs (512 MiB
+                    # seen for the MTP drafter) during the compile that the
+                    # CUDA graph capture after the KV cache triggers; on 16 GB
+                    # cards that can exceed the memory left. An explicit value
+                    # is kept.
+                    inductor["benchmark_combo_kernel"] = not _sm70_tight_vram(
+                        self, current_platform
+                    )
+                    defaulted.add("benchmark_combo_kernel")
                 logger.info_once(
-                    "Using combo_kernels=True and benchmark_combo_kernel=True "
-                    "for SM70 Flash-V100 0.0.3 compile graph quality parity."
+                    "Using combo_kernels=True and benchmark_combo_kernel=%s "
+                    "for SM70 Flash-V100 0.0.3 compile graph quality parity.",
+                    inductor["benchmark_combo_kernel"],
                 )
                 capture_sizes = self.compilation_config.cudagraph_capture_sizes
                 logger.info_once(

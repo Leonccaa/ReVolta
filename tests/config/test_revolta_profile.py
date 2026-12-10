@@ -3048,18 +3048,21 @@ def test_qwen4_35b_admits_tp2_with_the_tp4_defaults(profile):
     assert os.environ
 
 
+@pytest.mark.parametrize("mode", ["pex_p2p", "no_p2p"])
 @pytest.mark.parametrize(
     ("size", "reserve"),
     [(16, 350), (17, 1500), (None, 1500)],
 )
 def test_qwen4_35b_tp2_graph_reserve_follows_the_largest_capture(
-    profile, size, reserve
+    profile, size, reserve, mode
 ):
     # Tiers by the largest configured capture size; a larger size, or one not
-    # known yet, takes the next larger tier.
+    # known yet, takes the next larger tier. On NCCL too (no_p2p, e.g. the
+    # custom all-reduce off): its profiled peak undercounts the graphs.
     defaults = Qwen4_35BA3BProfile.env_defaults(
         _qwen4_35b("modelopt_fp4"),
         2,
+        interconnect_mode=mode,
         speculative_method="mtp",
         kv_cache_dtype="int8",
         num_speculative_tokens_per_batch_size=[(1, 1, 3), (2, 4, 2)],

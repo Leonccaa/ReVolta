@@ -169,6 +169,9 @@ def test_engine_idle_queue_and_step_timeout(tmp_path, monkeypatch):
     release = threading.Event()
     engine = SimpleNamespace(
         has_work=consumed.is_set,
+        scheduler=SimpleNamespace(
+            get_idle_stats=lambda: (None, None), get_kv_connector=lambda: None
+        ),
         is_running=lambda: True,
         _notify_idle_state_callbacks=lambda: None,
         aborts_queue=queue.Queue(),
@@ -228,7 +231,9 @@ def test_signal_reentry_and_process_cleanup(tmp_path, monkeypatch, kind):
     original_dump = wd.dump_stack
 
     def reentrant_dump(reason):
-        handlers[signal.SIGTERM](signal.SIGTERM, None)
+        handler = handlers[signal.SIGTERM]
+        if callable(handler):
+            handler(signal.SIGTERM, None)
         original_dump(reason)
 
     monkeypatch.setattr(wd, "dump_stack", reentrant_dump)
@@ -243,6 +248,10 @@ def test_signal_reentry_and_process_cleanup(tmp_path, monkeypatch, kind):
     if kind == "engine":
         entry = core.EngineCoreProc.run_engine_core
         callback = MagicMock()
+        fake._shutdown_requested_at = None
+        fake.shutdown_state = core.EngineShutdownState.RUNNING
+        request_shutdown = core.EngineCoreProc.request_shutdown
+        fake.request_shutdown.side_effect = lambda: request_shutdown(fake)
         fake.run_busy_loop.side_effect = busy_loop
         with (
             patch.object(core, "maybe_register_config_serialize_by_value"),
@@ -255,8 +264,12 @@ def test_signal_reentry_and_process_cleanup(tmp_path, monkeypatch, kind):
             entry(vllm_config=config)
         assert fake.shutdown_state == core.EngineShutdownState.REQUESTED
         callback.stop.assert_called_once()
+        fake._shutdown_for_process_exit.assert_called_once_with(None)
     else:
         entry = multiproc_executor.WorkerProc.worker_main
+        fake._death_pipe_shutdown_started = False
+        fake._death_monitor_errors = []
+        fake._shutdown_from_parent = False
         fake.worker_busy_loop.side_effect = busy_loop
         with (
             patch.object(multiproc_executor, "set_worker_net_device"),
@@ -264,8 +277,8 @@ def test_signal_reentry_and_process_cleanup(tmp_path, monkeypatch, kind):
             pytest.raises(SystemExit),
         ):
             entry(vllm_config=config, ready_pipe=MagicMock())
+        fake.shutdown.assert_called_once()
     start.assert_called_once()
     stop.assert_called_once()
-    fake.shutdown.assert_called_once()
     content = Path(wd.dump_file).read_text()
     assert content.count("due to SIGTERM") == 1

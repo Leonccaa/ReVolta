@@ -979,7 +979,9 @@ class WorkerProc:
 
         def signal_handler(signum, frame):
             nonlocal shutdown_signal
-            if not shutdown_requested.is_set():
+            # Pipe EOF cannot wake a remote reader. TERM must still interrupt
+            # its receive, even if the pipe monitor has requested shutdown.
+            if shutdown_signal is None:
                 shutdown_signal = signum
                 shutdown_requested.set()
                 raise SystemExit()
@@ -1029,6 +1031,12 @@ class WorkerProc:
                 numa_utils.log_current_affinity_state(f"Worker_{worker.rank}")
 
             worker.monitor_death_pipe(death_pipe, shutdown_requested)
+            # Only local readers can wake an idle receive on death-pipe EOF.
+            # Keep the startup and remote follower TERM fallback. Local
+            # workers stay available when the Core gets a process-group signal.
+            if death_pipe is not None and kwargs.get("input_shm_handle") is not None:
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                signal.signal(signal.SIGINT, signal.SIG_IGN)
 
             # Send READY once we know everything is loaded
             ready_writer.send(
@@ -1068,17 +1076,14 @@ class WorkerProc:
             # the subsequent resource cleanup completes normally.
             exit_was_requested = shutdown_requested.is_set()
 
-            # The parent sends a SIGTERM to all worker processes if
-            # any worker dies. Set this value so we don't re-throw
-            # SystemExit() to avoid zmq exceptions in __del__.
-            shutdown_requested.set()
-
         except SystemExit as e:
             retained_errors.append(e)
             # SystemExit must never be ignored
             raise e
 
         finally:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
             try:
                 if worker is not None and getattr(
                     worker, "_death_pipe_shutdown_started", False
@@ -1106,10 +1111,10 @@ class WorkerProc:
                             logger.error(
                                 "WorkerProc failed to start.", exc_info=terminal_error
                             )
-                        elif exit_was_requested:
-                            logger.info("WorkerProc shutting down.")
-                        else:
+                        elif worker_failed:
                             logger.error("WorkerProc failed.", exc_info=terminal_error)
+                        else:
+                            logger.info("WorkerProc shutting down.")
                 if shutdown_signal == signal.SIGTERM:
                     get_watch_dog().handle_failure("SIGTERM")
                 if worker is not None:

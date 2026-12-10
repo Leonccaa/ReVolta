@@ -99,6 +99,8 @@ def _vllm_config(enabled: bool) -> VllmConfig:
         ),
         cache_config=SimpleNamespace(cache_dtype="float16"),
         kernel_config=SimpleNamespace(sm70_hc_moe_dual_partial=False),
+        # No --cpu-offload-params: the input embedding stays on the GPU.
+        offload_config=SimpleNamespace(uva=SimpleNamespace(cpu_offload_params=set())),
     )
     config = object.__new__(VllmConfig)
     for name, value in values.items():

@@ -765,3 +765,18 @@ class TestVllmMaxNSequences:
 
         with pytest.raises(ValueError, match="n must be at most 128"):
             SamplingParams(n=129)
+
+
+@pytest.mark.parametrize("raw", ["0", "1048576", "2147483647"])
+def test_worker_malloc_mmap_threshold_accepts_c_int_bytes(monkeypatch, raw):
+    monkeypatch.setenv("VLLM_WORKER_MALLOC_MMAP_THRESHOLD", raw)
+    assert envs.environment_variables["VLLM_WORKER_MALLOC_MMAP_THRESHOLD"]() == int(raw)
+
+
+@pytest.mark.parametrize("raw", ["-1", "2147483648", "1M", ""])
+def test_worker_malloc_mmap_threshold_rejects_what_mallopt_cannot_take(
+    monkeypatch, raw
+):
+    monkeypatch.setenv("VLLM_WORKER_MALLOC_MMAP_THRESHOLD", raw)
+    with pytest.raises(ValueError, match="VLLM_WORKER_MALLOC_MMAP_THRESHOLD"):
+        envs.environment_variables["VLLM_WORKER_MALLOC_MMAP_THRESHOLD"]()

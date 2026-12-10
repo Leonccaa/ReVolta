@@ -41,6 +41,7 @@ COMMON = {
     "VLLM_1CAT_DISABLE_SM70_MTP_DEFAULTS": "1",
     "VLLM_QWEN3NEXT_ENABLE_SHARED_MOE_OVERLAP": "0",
     "VLLM_SM70_CAR_VMM_SAFE": "1",
+    "VLLM_WORKER_MALLOC_MMAP_THRESHOLD": "1048576",
 }
 AWQ = {
     "VLLM_SM70_AWQ_QWEN38_QPN_M1": "1",
@@ -179,6 +180,13 @@ def test_defaults_by_format_and_interconnect(profile, quantization, mode):
     } == expected
     assert not set(FP16) & set(os.environ)
     assert not any(name.startswith("PYTORCH_") for name in os.environ)
+
+
+def test_explicit_malloc_mmap_threshold_wins(profile, monkeypatch):
+    # 0 keeps glibc's allocator behaviour in the workers.
+    monkeypatch.setenv("VLLM_WORKER_MALLOC_MMAP_THRESHOLD", "0")
+    assert apply_profile(profile, model(), 4, is_sm70=True)
+    assert os.environ["VLLM_WORKER_MALLOC_MMAP_THRESHOLD"] == "0"
 
 
 def hy4_model(quantization="awq"):
@@ -793,7 +801,7 @@ def test_sources_after_upstream_auto_defaults(profile, monkeypatch):
         "value": "0",
         "source": "upstream_default",
     }
-    assert len(audit["values"]) == 53
+    assert len(audit["values"]) == 54
     assert audit["values"][FP16[0]]["source"] == "upstream_default"
     assert audit["values"]["NCCL_GRAPH_REGISTER"]["source"] == "upstream_default"
     assert audit["values"]["VLLM_SM70_AWQ_QWEN38_GROUPED_QPN_SPLIT"] == {
@@ -2034,7 +2042,7 @@ def test_frontend_interconnect_mode_and_audit(
     # policy must not read "pex_p2p" while the workers log nvlink.
     assert audit["interconnect_mode"] == logged
     assert audit["interconnect_policy"] == ("auto" if requested is None else requested)
-    assert len(audit["values"]) == 53
+    assert len(audit["values"]) == 54
 
 
 def test_frontend_nccl_override_applies_to_tp4_only(profile, monkeypatch):

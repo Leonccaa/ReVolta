@@ -196,14 +196,11 @@ def set_malloc_mmap_threshold(nbytes: int) -> bool:
     if nbytes <= 0 or "MALLOC_MMAP_THRESHOLD_" in os.environ:
         return False
     import ctypes
-    import ctypes.util
 
-    try:
-        libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6")
-        mallopt = libc.mallopt
-    except (OSError, AttributeError):
+    mallopt = getattr(ctypes.CDLL(None), "mallopt", None)
+    if mallopt is None:
         return False
-    return mallopt(_M_MMAP_THRESHOLD, int(nbytes)) == 1
+    return mallopt(_M_MMAP_THRESHOLD, nbytes) == 1
 
 
 def set_process_title(

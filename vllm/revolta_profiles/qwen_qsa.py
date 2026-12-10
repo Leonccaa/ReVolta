@@ -39,8 +39,8 @@ COMMON_DEFAULTS = {
     "VLLM_1CAT_DISABLE_SM70_MTP_DEFAULTS": "1",
     "VLLM_QWEN3NEXT_ENABLE_SHARED_MOE_OVERLAP": "0",
     # Multi-image dialogues: buffers the workers free stayed in their brk
-    # heap and RSS grew each turn; 1 MiB cut the growth over 40 turns of a
-    # 300-image dialogue by about two thirds.
+    # heap and RSS grew each turn; over 40 turns of a 300-image dialogue the
+    # TP rank 0 worker grew by 477 MiB at 1 MiB against 1,513 MiB.
     "VLLM_WORKER_MALLOC_MMAP_THRESHOLD": "1048576",
 }
 NVFP4_DEFAULTS = {

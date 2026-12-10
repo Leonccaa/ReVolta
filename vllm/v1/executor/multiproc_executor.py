@@ -990,9 +990,7 @@ class WorkerProc:
         # Either SIGTERM or SIGINT will terminate the worker
         signal.signal(signal.SIGTERM, signal_handler)
         signal.signal(signal.SIGINT, signal_handler)
-        # Before the worker allocates: large host buffers it frees (decoded
-        # images, staging copies) go back to the system instead of staying
-        # resident in the heap (VLLM_WORKER_MALLOC_MMAP_THRESHOLD).
+        # Before the worker allocates (VLLM_WORKER_MALLOC_MMAP_THRESHOLD).
         if set_malloc_mmap_threshold(envs.VLLM_WORKER_MALLOC_MMAP_THRESHOLD):
             logger.debug(
                 "malloc mmap threshold set to %d bytes",

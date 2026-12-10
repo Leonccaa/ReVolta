@@ -64,10 +64,19 @@ print(after_small - before, after_large - after_small)
 """
 
 
-@pytest.mark.skipif(
-    not sys.platform.startswith("linux") or os.confstr("CS_GNU_LIBC_VERSION") is None,
-    reason="glibc only",
-)
+def _glibc_version() -> tuple[int, ...]:
+    try:
+        name = os.confstr("CS_GNU_LIBC_VERSION") or ""
+    except (AttributeError, OSError, ValueError):  # not glibc (musl, macOS)
+        return ()
+    _, _, version = name.partition(" ")
+    try:
+        return tuple(int(part) for part in version.split("."))
+    except ValueError:
+        return ()
+
+
+@pytest.mark.skipif(_glibc_version() < (2, 33), reason="glibc 2.33+ (mallinfo2)")
 def test_malloc_mmap_threshold_maps_large_allocations():
     """Above the threshold an allocation gets its own mapping (returned to
     the system when freed); below it, it stays in the heap."""

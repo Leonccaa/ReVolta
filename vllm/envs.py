@@ -1292,6 +1292,20 @@ def env_with_choices(
     return _get_validated_env
 
 
+def _worker_malloc_mmap_threshold() -> int:
+    raw = os.getenv("VLLM_WORKER_MALLOC_MMAP_THRESHOLD", "0")
+    try:
+        value = int(raw)
+    except ValueError:
+        value = -1
+    if not 0 <= value <= 2**31 - 1:
+        raise ValueError(
+            "VLLM_WORKER_MALLOC_MMAP_THRESHOLD must be a whole number of bytes "
+            f"from 0 to {2**31 - 1}; got {raw!r}."
+        )
+    return value
+
+
 SM70_QUANT_BACKENDS = ("auto", "marlin", "turbomind")
 SM70QuantBackend = Literal["auto", "marlin", "turbomind"]
 
@@ -16567,15 +16581,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
         user_visible=True,
     ),
     "VLLM_WORKER_MALLOC_MMAP_THRESHOLD": env_var(
-        lambda: int(os.getenv("VLLM_WORKER_MALLOC_MMAP_THRESHOLD", "0")),
+        _worker_malloc_mmap_threshold,
         description=(
             "Bytes from which a GPU worker's host allocations get their own "
-            "mmap (glibc mallopt M_MMAP_THRESHOLD, set when the worker "
-            "process starts), so large buffers it frees, such as decoded "
-            "images, go back to the system instead of staying resident in "
-            "the heap. Each such allocation is mapped afresh and pays its "
-            "page faults on first use. 0 keeps glibc's behaviour. An "
-            "operator's MALLOC_MMAP_THRESHOLD_ takes precedence. glibc only."
+            "mmap (glibc mallopt M_MMAP_THRESHOLD, set when each "
+            "multiprocessing worker process starts), so large buffers it "
+            "frees, such as decoded images, go back to the system instead of "
+            "staying resident in the heap. Each such allocation is mapped "
+            "afresh and pays its page faults on first use. 0 keeps glibc's "
+            "behaviour; at most 2147483647, and glibc leaves the threshold "
+            "unchanged above 32 MiB. An operator's MALLOC_MMAP_THRESHOLD_ "
+            "takes precedence. glibc only."
         ),
         category="configuration",
         declared_default="0",

@@ -20,9 +20,9 @@ What happens when the lane cannot run depends on how it was turned on:
 | `'{"enabled": true}'` | start-up fails with the reason and what to change |
 | `'{"enabled": false}'` | the lane is off |
 
-On by the profile, the lane never keeps a configuration that starts without it from starting: when the KV cache would not hold one `--max-model-len` request with the lane, the lane turns itself off before the KV cache is allocated and gives its memory back to it. With `{"enabled": true}` start-up fails there instead, with the memory the lane takes per GPU; raise `--gpu-memory-utilization`, lower `--max-model-len`, or turn the lane off.
+On by the profile, when the KV cache would not hold one `--max-model-len` request with the lane, the lane turns itself off before the KV cache is allocated and gives its memory back to it. With `{"enabled": true}` start-up fails there instead, with the memory the lane takes per GPU; raise `--gpu-memory-utilization`, lower `--max-model-len`, or turn the lane off.
 
-When the lane turns itself off, start-up profiles the main path again without it, so the KV cache gets back the memory the lane held; the log says `Prefill lane off: KV cache memory profiled again without it: <size> GiB (<size> GiB with it).` With Qwen4-35B-A3B at TP2 on a 16 GB budget with Host KV, the KV cache was 0.99 GiB per GPU after the lane turned itself off (0.55 GiB with the lane), against 1.04 GiB with the lane off from the start; the profile counted the remaining 0.05 GiB as warm-up residual and non-torch memory ([Qwen4, 16 GB cards](qwen4-35b-a3b.md#16-gb-cards-experimental)).
+Start-up then profiles the main path again without the lane (a fixed KV cache size stays as given), so the KV cache gets back nearly all the memory the lane held; the log says `Prefill lane off: KV cache memory profiled again without it: <size> GiB (<size> GiB with it).` With Qwen4-35B-A3B at TP2 on a 16 GB budget with Host KV, the KV cache was 0.99 GiB per GPU after the lane turned itself off (0.55 GiB with the lane), against 1.04 GiB with the lane off from the start ([Qwen4, 16 GB cards](qwen4-35b-a3b.md#16-gb-cards-experimental)).
 
 The lane cannot run at start-up, with the reason in the log or the error, when:
 

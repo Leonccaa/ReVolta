@@ -1517,38 +1517,36 @@ class Worker(WorkerBase):
 
         return None
 
-    def drop_prefill_lane(self, profile: bool = True) -> int:
+    def drop_prefill_lane(self) -> int:
         """Turn the lane off before the KV cache exists (engine start-up RPC,
         collective). Returns this rank's KV cache memory without the lane,
         planned as if it had been off from the start: the lane, its
         communicators and what it kept allocated are freed, then the main path
-        is profiled again (``profile``), its encoder included where the lane
-        was to encode for it. Every rank must pass the same ``profile``: the
-        profile runs TP collectives. Without ``profile`` (no rank started the
-        lane) the memory profiled before is kept. With a fixed KV cache size,
-        that size. The main path keeps its step limit
-        (max_num_scheduled_tokens): its graphs and compile cache were built
-        for that step."""
+        is profiled again, its encoder included where the lane was to encode
+        for it. Every rank started the lane or none did (PrefillLane.create
+        decides on all of them), so every rank profiles again or none does:
+        the profile runs TP collectives. Without a lane the memory profiled
+        before is kept; with a fixed KV cache size, that size. The main path
+        keeps its step limit (max_num_scheduled_tokens): its graphs and
+        compile cache were built for that step."""
         self.vllm_config.prefill_lane_config.enabled = False
+        fixed = self.cache_config.kv_cache_memory_bytes
         lane = self._prefill_lane
-        if lane is not None:
-            from vllm.distributed.parallel_state import destroy_tp_lane_groups
+        if lane is None:
+            return fixed or self.available_kv_cache_memory_bytes
+        from vllm.distributed.parallel_state import destroy_tp_lane_groups
 
-            lane.shutdown()
-            lane._release_restricted_tiers()
-            self._prefill_lane = None
-            del lane
-            destroy_tp_lane_groups()
+        lane.shutdown()
+        lane._release_restricted_tiers()
+        self._prefill_lane = None
+        del lane
+        destroy_tp_lane_groups()
         cast(Any, self.model_runner).profile_encoder_in_lane = False
-        self._lane_held_bytes = 0
         gc.collect()
         torch.accelerator.empty_cache()
-        fixed = self.cache_config.kv_cache_memory_bytes
         if fixed:
             return fixed
-        with_lane = getattr(self, "available_kv_cache_memory_bytes", 0)
-        if not profile:
-            return int(with_lane)
+        with_lane = self.available_kv_cache_memory_bytes
         available = self._profile_available_memory()
         logger.info(
             "Prefill lane off: KV cache memory profiled again without it: %s "

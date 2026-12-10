@@ -11,8 +11,6 @@ import torch
 
 from vllm.config.lane import PrefillLaneConfig
 
-pytestmark = pytest.mark.skip_global_cleanup
-
 
 def test_profiles_turn_the_lane_on_and_an_explicit_off_wins():
     config = PrefillLaneConfig()
@@ -63,11 +61,9 @@ class _Executor:
         self.without_lane = without_lane
         self.running = list(running)
         self.calls: list[str] = []
-        self.args: list[tuple] = []
 
-    def collective_rpc(self, method, args=()):
+    def collective_rpc(self, method):
         self.calls.append(method)
-        self.args.append(args)
         if method == "prefill_lane_running":
             return self.running
         return self.without_lane
@@ -190,16 +186,12 @@ def test_lane_missing_on_a_worker_is_dropped_before_planning(monkeypatch):
 
     monkeypatch.setattr(core, "get_kv_cache_configs", get_kv_cache_configs)
     engine = object.__new__(core.EngineCore)
-    engine.model_executor = _Executor([300, 200], running=(True, False))
-    assert engine._kv_cache_configs_without_lane_if_needed(
-        config, [None, None], [200, 200]
-    ) == ["kv"]
+    engine.model_executor = _Executor([0, 0], running=(True, False))
+    assert engine._kv_cache_configs_without_lane_if_needed(config, [None], [200]) == [
+        "kv"
+    ]
     assert seen == [False]
     assert engine.model_executor.calls == ["prefill_lane_running", "drop_prefill_lane"]
-    # A rank that started the lane profiles again: every rank does (the
-    # profile runs TP collectives).
-    assert engine.model_executor.args[-1] == (True,)
-    assert engine.available_gpu_memory_for_kv_cache == 300
 
 
 @pytest.mark.parametrize("encoder_in_lane", [False, True])
@@ -242,13 +234,11 @@ def test_kv_replan_profiles_the_main_path_again_as_if_lane_off(
         model_config=SimpleNamespace(max_model_len=1000),
     )
     worker._prefill_lane = Lane()
-    worker._lane_held_bytes = 300 * MiB
     worker.available_kv_cache_memory_bytes = 200 * MiB
 
     def profile():
         # Profiled with the lane gone and the main path encoding again.
         assert worker._prefill_lane is None
-        assert worker._lane_held_bytes == 0
         assert runner.profile_encoder_in_lane is False
         assert not config.prefill_lane_config.enabled
         events.append("profiled")
@@ -257,7 +247,7 @@ def test_kv_replan_profiles_the_main_path_again_as_if_lane_off(
     worker._profile_available_memory = profile
     engine = object.__new__(core.EngineCore)
     engine.model_executor = SimpleNamespace(
-        collective_rpc=lambda method, args=(): [getattr(worker, method)(*args)]
+        collective_rpc=lambda method: [getattr(worker, method)()]
     )
     available = fixed or 200 * MiB
     plans = []
@@ -284,7 +274,7 @@ def test_kv_replan_profiles_the_main_path_again_as_if_lane_off(
     assert engine.available_gpu_memory_for_kv_cache == (fixed or 640 * MiB)
 
 
-def test_drop_without_a_profile_keeps_the_memory_profiled_before(monkeypatch):
+def test_drop_without_a_lane_keeps_the_memory_profiled_before(monkeypatch):
     # No rank started the lane: nothing to free, and no rank profiles again.
     from vllm.v1.worker import gpu_worker
 
@@ -303,7 +293,7 @@ def test_drop_without_a_profile_keeps_the_memory_profiled_before(monkeypatch):
         raise AssertionError("profiled without a lane to drop")
 
     worker._profile_available_memory = profile
-    assert worker.drop_prefill_lane(False) == 200
+    assert worker.drop_prefill_lane() == 200
     assert worker.vllm_config.prefill_lane_config.enabled is False
 
 

@@ -368,23 +368,16 @@ class EngineCore:
         max_model_len request) and the lane is on by the model profile's
         default, turn it off on every worker, profile the main path again as
         if the lane had been off from the start and plan once more without
-        it: the lane never makes a configuration that starts without it fail
-        to start. A fixed KV cache size is planned again with
-        the same size. Turned on explicitly, the lane makes start-up fail
-        there instead."""
+        it. A fixed KV cache size is planned again with the same size. Turned
+        on explicitly, the lane makes start-up fail there instead."""
         lane = vllm_config.prefill_lane_config
-        running = lane.enabled and self.model_executor.collective_rpc(
-            "prefill_lane_running"
-        )
-        if running and not all(running):
+        if lane.enabled and not all(
+            self.model_executor.collective_rpc("prefill_lane_running")
+        ):
             # A worker found the lane unsupported: plan the KV cache (host
-            # KV's lane view included) without it, with what the workers that
-            # started it profile again without it.
-            available_gpu_memory = self.model_executor.collective_rpc(
-                "drop_prefill_lane", args=(any(running),)
-            )
+            # KV's lane view included) without it.
+            self.model_executor.collective_rpc("drop_prefill_lane")
             lane.enabled = False
-            self.available_gpu_memory_for_kv_cache = available_gpu_memory[0]
         max_model_len = vllm_config.model_config.max_model_len
         try:
             return get_kv_cache_configs(

@@ -2231,39 +2231,57 @@ class EngineCoreProc(EngineCore):
             del ready_event
             while True:
                 for input_socket, _ in poller.poll():
-                    # (RequestType, RequestData)
-                    type_frame, *data_frames = input_socket.recv_multipart(copy=False)
-                    # NOTE(yongji): ignore READY message sent by DP coordinator
-                    # that is used to notify newly started engines
-                    if type_frame.buffer == b"READY":
-                        assert input_socket == coord_socket
-                        continue
-                    request_type = EngineCoreRequestType(bytes(type_frame.buffer))
+                    self._read_input(
+                        input_socket, coord_socket, add_request_decoder, generic_decoder
+                    )
 
-                    # Deserialize the request data.
-                    request: Any
-                    if request_type == EngineCoreRequestType.ADD:
-                        req: EngineCoreRequest = add_request_decoder.decode(data_frames)
-                        try:
-                            request = self.preprocess_add_request(req)
-                        except MultiModalCacheMissError as e:
-                            self._handle_mm_cache_miss(req, e)
-                            continue
-                        except Exception:
-                            self._handle_request_preproc_error(req)
-                            continue
-                    else:
-                        request = generic_decoder.decode(data_frames)
+    def _read_input(
+        self,
+        input_socket: zmq.Socket,
+        coord_socket: zmq.Socket | None,
+        add_request_decoder: MsgpackDecoder,
+        generic_decoder: MsgpackDecoder,
+    ) -> None:
+        """Read one input message, decode it and queue it for the busy loop.
 
-                        if request_type == EngineCoreRequestType.ABORT:
-                            # Aborts are added to *both* queues, allows us to eagerly
-                            # process aborts while also ensuring ordering in the input
-                            # queue to avoid leaking requests. This is ok because
-                            # aborting in the scheduler is idempotent.
-                            self.aborts_queue.put_nowait(request)
+        A method of its own so that nothing of the message stays referenced
+        once it is queued: the input thread's loop would otherwise keep the
+        last request (its multimodal inputs and the received frames they
+        view) until the next message arrives.
+        """
+        # (RequestType, RequestData)
+        type_frame, *data_frames = input_socket.recv_multipart(copy=False)
+        # NOTE(yongji): ignore READY message sent by DP coordinator
+        # that is used to notify newly started engines
+        if type_frame.buffer == b"READY":
+            assert input_socket == coord_socket
+            return
+        request_type = EngineCoreRequestType(bytes(type_frame.buffer))
 
-                    # Push to input queue for core busy loop.
-                    self.input_queue.put_nowait((request_type, request))
+        # Deserialize the request data.
+        request: Any
+        if request_type == EngineCoreRequestType.ADD:
+            req: EngineCoreRequest = add_request_decoder.decode(data_frames)
+            try:
+                request = self.preprocess_add_request(req)
+            except MultiModalCacheMissError as e:
+                self._handle_mm_cache_miss(req, e)
+                return
+            except Exception:
+                self._handle_request_preproc_error(req)
+                return
+        else:
+            request = generic_decoder.decode(data_frames)
+
+            if request_type == EngineCoreRequestType.ABORT:
+                # Aborts are added to *both* queues, allows us to eagerly
+                # process aborts while also ensuring ordering in the input
+                # queue to avoid leaking requests. This is ok because
+                # aborting in the scheduler is idempotent.
+                self.aborts_queue.put_nowait(request)
+
+        # Push to input queue for core busy loop.
+        self.input_queue.put_nowait((request_type, request))
 
     def process_output_sockets(
         self, output_paths: list[str], coord_output_path: str | None, engine_index: int

@@ -3,8 +3,10 @@
 """Prefill lane: chunk planning, SM tiers, the lane thread, start-up checks."""
 
 import contextlib
+import functools
 import threading
 import time
+import weakref
 from types import SimpleNamespace
 from typing import Any
 
@@ -205,6 +207,30 @@ def test_jobs_run_in_order_on_one_thread_inside_the_scope():
     assert seen == list(range(20))
     assert report.finished == set(range(20)) and not report.failed
     assert not rt.take_report()
+
+
+def test_a_finished_job_is_not_kept_while_the_lane_waits():
+    # A job's request carries its multimodal inputs: with the lane idle
+    # after the job, nothing on the lane thread may still hold it.
+    class Request:
+        pass
+
+    def run(request):
+        yield
+
+    rt = _runtime()
+    request = Request()
+    gone = weakref.ref(request)
+    rt.submit(0, functools.partial(run, request))
+    del request
+    assert _wait_all(rt, 1).finished == {0}
+    deadline = time.monotonic() + 10
+    while gone() is not None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    try:
+        assert gone() is None
+    finally:
+        rt.shutdown()
 
 
 def test_jobs_stopped_by_shutdown_are_not_errors(caplog_vllm):

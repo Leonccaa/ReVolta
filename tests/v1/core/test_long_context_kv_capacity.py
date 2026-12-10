@@ -1158,3 +1158,8 @@ def test_fixed_kv_size_bills_the_main_grouped_plan(host_replica_budget_case):
         staging[fixed] = cfg.long_context_plan.staging_bytes
     assert staging[0] == staging[None]
     assert staging[DCP1_GPU_BUDGET] > staging[None]
+    # The prefill lane's check under the fixed size takes that bill back.
+    from vllm.v1.core.kv_cache_utils import long_context_fixed_kv_grouped_plan_bytes
+
+    billed = long_context_fixed_kv_grouped_plan_bytes(config, specs)
+    assert billed == staging[DCP1_GPU_BUDGET] - staging[None]

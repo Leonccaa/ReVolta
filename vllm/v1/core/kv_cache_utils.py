@@ -31,6 +31,7 @@ from vllm.v1.core.long_context_kv import (
     LongContextCapacityPlan,
     LongContextGeometry,
     plan_long_context_capacity,
+    union_gather_bytes,
     validate_long_context_plan,
 )
 from vllm.v1.kv_cache_interface import (
@@ -3382,6 +3383,29 @@ def long_context_host_kv_layers(
         host_mtp=settings.draft_main_placement == "host",
     )
     return set() if layout is None else set(layout.main_kv_names)
+
+
+def long_context_fixed_kv_grouped_plan_bytes(
+    vllm_config: VllmConfig, kv_cache_spec: dict[str, KVCacheSpec]
+) -> int:
+    """What a KV cache size fixed by kv_cache_memory_bytes bills for the
+    main path's grouped plan (selection-union gather, main K/V on the host;
+    see plan_long_context_capacity), from one worker's specs. profile_run
+    made that plan before the KV cache, so it is no future allocation."""
+    settings = _long_context_settings(vllm_config)
+    if (
+        settings is None
+        or settings.main_kv_placement == "gpu"
+        or settings.prefill_gather != "union"
+    ):
+        return 0
+    geometry = get_long_context_geometry(
+        vllm_config, get_kv_cache_groups(vllm_config, kv_cache_spec)
+    )
+    num_seqs = vllm_config.scheduler_config.max_num_seqs
+    return union_gather_bytes(geometry, num_seqs) - union_gather_bytes(
+        geometry, num_seqs, grouped_plan=False
+    )
 
 
 def get_long_context_geometry(

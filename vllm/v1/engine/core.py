@@ -1476,6 +1476,7 @@ class EngineCoreProc(EngineCore):
 
     _input_queue_cls: type[queue.Queue[tuple[EngineCoreRequestType, Any]]] = queue.Queue
     ENGINE_CORE_DEAD = b"ENGINE_CORE_DEAD"
+    _abort_requests_on_shutdown = False
     addresses: EngineZmqAddresses
 
     @instrument(span_name="EngineCoreProc init")
@@ -1733,16 +1734,55 @@ class EngineCoreProc(EngineCore):
     def run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
         """Launch EngineCore busy loop in background process."""
 
-        # Ensure we can serialize transformer config after spawning
-        maybe_register_config_serialize_by_value()
-
+        parent_death_pipe = kwargs.pop("parent_death_pipe", None)
+        parent_death_writer_fd = kwargs.pop("parent_death_writer_fd", None)
+        if parent_death_writer_fd is not None:
+            os.close(parent_death_writer_fd)
         retirement_pipe = kwargs.pop("retirement_pipe", None)
         engine_core: EngineCoreProc | None = None
         signal_callback: SignalCallback | None = None
+        parent_exited = False
         try:
+            # Unwind startup once so another SIGTERM cannot interrupt rollback.
+            startup_shutdown_requested = False
+
+            def startup_signal_handler(signum, frame):
+                nonlocal startup_shutdown_requested
+                if not startup_shutdown_requested:
+                    startup_shutdown_requested = True
+                    # Non-zero, as the default action would report.
+                    raise SystemExit(128 + signum)
+
+            signal.signal(signal.SIGTERM, startup_signal_handler)
+
             vllm_config: VllmConfig = kwargs["vllm_config"]
             parallel_config: ParallelConfig = vllm_config.parallel_config
             data_parallel = parallel_config.data_parallel_size > 1 or dp_rank > 0
+            moe_data_parallel = data_parallel and vllm_config.model_config.is_moe
+            # MoE DP peers must stop together. An independent EOF can leave
+            # another rank waiting for this one in a new DP wave.
+            if parent_death_pipe is not None and moe_data_parallel:
+                parent_death_pipe.close()
+            elif parent_death_pipe is not None:
+
+                def monitor_parent():
+                    nonlocal parent_exited
+                    with parent_death_pipe:
+                        try:
+                            parent_death_pipe.recv_bytes()
+                        except EOFError:
+                            parent_exited = True
+                            # Reuse the startup rollback or the normal cleanup
+                            # path, whichever currently owns SIGTERM.
+                            os.kill(os.getpid(), signal.SIGTERM)
+
+                threading.Thread(
+                    target=monitor_parent, daemon=True, name="EngineCoreDeathMonitor"
+                ).start()
+
+            # Ensure we can serialize transformer config after spawning
+            maybe_register_config_serialize_by_value()
+
             idle_seconds = envs.VLLM_SM70_IDLE_CLOCK_SECONDS
             if data_parallel:
                 parallel_config.data_parallel_rank_local = local_dp_rank
@@ -1766,20 +1806,8 @@ class EngineCoreProc(EngineCore):
                     vllm_config.kv_transfer_config.engine_id,
                 )
 
-            # Unwind startup once so another SIGTERM cannot interrupt rollback.
-            startup_shutdown_requested = False
-
-            def startup_signal_handler(signum, frame):
-                nonlocal startup_shutdown_requested
-                if not startup_shutdown_requested:
-                    startup_shutdown_requested = True
-                    # Non-zero, as the default action would report.
-                    raise SystemExit(128 + signum)
-
-            signal.signal(signal.SIGTERM, startup_signal_handler)
-
             parallel_config.data_parallel_index = dp_rank
-            if data_parallel and vllm_config.model_config.is_moe:
+            if moe_data_parallel:
                 # Set data parallel rank for this engine process.
                 parallel_config.data_parallel_rank = dp_rank
                 engine_core = DPEngineCoreProc(*args, **kwargs)
@@ -1820,6 +1848,10 @@ class EngineCoreProc(EngineCore):
             signal_callback = SignalCallback(wakeup_engine)
 
             def signal_handler(signum, frame):
+                nonlocal parent_exited
+                if parent_exited:
+                    engine_core._abort_requests_on_shutdown = True
+                    parent_exited = False
                 engine_core.request_shutdown()
                 signal_callback.trigger()
                 if signum == signal.SIGTERM:
@@ -1975,13 +2007,19 @@ class EngineCoreProc(EngineCore):
         if self.shutdown_state == EngineShutdownState.RUNNING:
             return True
 
-        if self.shutdown_state == EngineShutdownState.REQUESTED:
+        abort_requests = self._abort_requests_on_shutdown
+        if self.shutdown_state == EngineShutdownState.REQUESTED or abort_requests:
             self.request_shutdown()
+            if abort_requests:
+                self._abort_requests_on_shutdown = False
             shutdown_timeout = self.vllm_config.shutdown_timeout
 
-            logger.info("Shutdown initiated (timeout=%d)", shutdown_timeout)
+            if abort_requests:
+                logger.info("Owner process exited, stopping request drain")
+            else:
+                logger.info("Shutdown initiated (timeout=%d)", shutdown_timeout)
 
-            if shutdown_timeout == 0:
+            if shutdown_timeout == 0 or abort_requests:
                 num_requests = self.scheduler.get_num_unfinished_requests()
                 if num_requests > 0:
                     logger.info("Aborting %d requests", num_requests)

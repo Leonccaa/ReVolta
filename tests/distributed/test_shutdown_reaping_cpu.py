@@ -14,7 +14,7 @@ import weakref
 from contextlib import ExitStack, nullcontext, suppress
 from functools import partial
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 
@@ -294,6 +294,7 @@ def test_explicit_engine_shutdown_claims_cleanup_before_waking_monitor(monkeypat
     manager._reap_timeout = 0
     manager.manager_stopped = threading.Event()
     manager.failed_procs = {}
+    manager._parent_death_writer = MagicMock()
     manager._finalizer = weakref.finalize(manager, lambda: None)
     set_stopped = manager.manager_stopped.set
 

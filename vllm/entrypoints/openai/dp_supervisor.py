@@ -154,6 +154,14 @@ def _child_base_url(args: argparse.Namespace, port: int) -> str:
     return f"http://{host}:{port}"
 
 
+def _rank_group_exists(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
 def _join_processes_with_timeout(processes: list[BaseProcess], timeout: float) -> None:
     deadline = time.monotonic() + timeout
     for process in processes:
@@ -161,6 +169,17 @@ def _join_processes_with_timeout(processes: list[BaseProcess], timeout: float) -
         if remaining <= 0:
             break
         process.join(timeout=remaining)
+
+    # A leader may have exited while its Core and workers are still cleaning
+    # up. Give the rank group the rest of the same shared stop budget.
+    while any(
+        (pid := process.pid) is not None and _rank_group_exists(pid)
+        for process in processes
+    ):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.05, remaining))
 
 
 async def _probe_endpoint(
@@ -458,10 +477,13 @@ class DPSupervisor:
             )
             for process in self._processes:
                 pid = process.pid
-                if not process.is_alive() or pid is None:
+                if pid is None:
                     continue
                 with contextlib.suppress(ProcessLookupError, OSError):
-                    os.kill(pid, self._shutdown_signal)
+                    if process.is_alive():
+                        os.kill(pid, self._shutdown_signal)
+                    else:
+                        os.killpg(pid, self._shutdown_signal)
 
             try:
                 await asyncio.to_thread(
@@ -473,20 +495,24 @@ class DPSupervisor:
         finally:
             for process in self._processes:
                 pid = process.pid
-                if not process.is_alive() or pid is None:
+                if pid is None:
                     continue
-                logger.warning(
-                    "DP server %s did not exit within %.1fs; force killing.",
-                    process.name,
-                    timeout,
-                )
-                with contextlib.suppress(
-                    ProcessLookupError,
-                    OSError,
-                    psutil.NoSuchProcess,
-                    psutil.AccessDenied,
-                ):
-                    kill_process_tree(pid)
+                if process.is_alive():
+                    logger.warning(
+                        "DP server %s did not exit within %.1fs; force killing.",
+                        process.name,
+                        timeout,
+                    )
+                    with contextlib.suppress(
+                        ProcessLookupError,
+                        OSError,
+                        psutil.NoSuchProcess,
+                        psutil.AccessDenied,
+                    ):
+                        kill_process_tree(pid)
+                # The rank group keeps its PGID after the API leader exits.
+                with contextlib.suppress(ProcessLookupError, OSError):
+                    os.killpg(pid, signal.SIGKILL)
 
 
 def run_dp_supervisor(args: argparse.Namespace) -> None:

@@ -3092,8 +3092,8 @@ def test_qwen4_35b_tp2_graph_reserve_through_the_engine_config(
     from vllm.platforms import current_platform
 
     # A V100 pair with the custom all-reduce, as measured. Without a GPU the
-    # platform turns it off, and VllmConfig would resolve no_p2p, which has no
-    # reserve tier.
+    # platform turns it off and VllmConfig resolves no_p2p, which keeps the
+    # same tier.
     monkeypatch.setattr(current_platform, "use_custom_allreduce", lambda: True)
     monkeypatch.setattr(current_platform, "device_count", lambda: 2)
     if explicit is not None:

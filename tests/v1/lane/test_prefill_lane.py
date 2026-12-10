@@ -219,9 +219,10 @@ def test_a_finished_job_is_not_kept_while_the_lane_waits():
     gone = weakref.ref(request)
     rt.submit(0, _whole(lambda r: None, request))
     del request
-    finished = _wait_all(rt, 1).finished
+    finished: set[int] = set()
     deadline = time.monotonic() + 10
-    while gone() is not None and time.monotonic() < deadline:
+    while (not finished or gone() is not None) and time.monotonic() < deadline:
+        finished |= rt.take_report(wait_s=0.01).finished
         time.sleep(0.01)
     released = gone() is None
     rt.shutdown()

@@ -186,6 +186,13 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
             # all-gathers of the four HC streams (up to 80 MiB with MTP), the
             # MTP draft input gather and the DCP attention all-to-all.
             "peer_copy_staging_mib": 32,
+            # Over NVLink the lane waits on its kernel launches, which the
+            # graphs remove: on two machines with four V100-SXM2 (FP8 TP4,
+            # MTP3, 8192-token chunks) an idle 64K prompt's first token came
+            # 8.5-9.5% sooner (16K and 32K 8-9%), mixed load the same, for
+            # 0.66 GiB of KV cache per GPU. Over PCIe the lane waits on the
+            # GPU: 1% sooner for 0.6 GiB, so off.
+            "cuda_graphs": ctx.interconnect_mode == "nvlink",
         }
 
     @classmethod

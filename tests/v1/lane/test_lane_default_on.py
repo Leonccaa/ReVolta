@@ -55,32 +55,36 @@ def test_lane_off_with_a_single_request_slot(monkeypatch, max_num_seqs, off):
 
 
 class _Executor:
-    def __init__(self, freed, running=(True, True)):
-        self.freed = freed
+    def __init__(self, without_lane, running=(True, True)):
+        # What drop_prefill_lane returns: each rank's KV cache memory without
+        # the lane, profiled again.
+        self.without_lane = without_lane
         self.running = list(running)
         self.calls: list[str] = []
 
     def collective_rpc(self, method):
         self.calls.append(method)
-        return self.running if method == "prefill_lane_running" else self.freed
+        if method == "prefill_lane_running":
+            return self.running
+        return self.without_lane
 
 
 @pytest.mark.parametrize(
-    "enabled, fixed, freed, ok",
+    "enabled, fixed, without_lane, ok",
     [
-        # The lane gave back enough: the second try fits.
-        (True, None, [300, 300], True),
-        # Nothing to give back: planned again without the lane, still short.
-        (True, None, [0, 0], False),
+        # Profiled again without the lane, enough: the second try fits.
+        (True, None, [500, 500], True),
+        # The lane took nothing: planned again without it, still short.
+        (True, None, [200, 200], False),
         # The lane is off by configuration: no RPC, the original error.
-        (False, None, [300, 300], False),
+        (False, None, [500, 500], False),
         # A fixed KV cache size: planned again without the lane (host KV
         # plans the lane's view inside it), with the same size.
-        (True, 1 << 30, [300, 300], False),
+        (True, 1 << 30, [200, 200], False),
     ],
 )
 def test_kv_cache_configs_drop_the_lane_when_short(
-    monkeypatch, enabled, fixed, freed, ok
+    monkeypatch, enabled, fixed, without_lane, ok
 ):
     # On by the model profile's default.
     from vllm.v1.engine import core
@@ -95,7 +99,7 @@ def test_kv_cache_configs_drop_the_lane_when_short(
 
     monkeypatch.setattr(core, "get_kv_cache_configs", get_kv_cache_configs)
     engine = object.__new__(core.EngineCore)
-    engine.model_executor = _Executor(freed)
+    engine.model_executor = _Executor(without_lane)
     config = SimpleNamespace(
         prefill_lane_config=SimpleNamespace(enabled=enabled, enabled_by_default=True),
         cache_config=SimpleNamespace(kv_cache_memory_bytes=fixed),
@@ -151,7 +155,7 @@ def test_explicit_lane_fails_start_up_when_the_kv_cache_is_short(
 
     monkeypatch.setattr(core, "get_kv_cache_configs", get_kv_cache_configs)
     engine = object.__new__(core.EngineCore)
-    engine.model_executor = _Executor([1 << 30, 1 << 29])
+    engine.model_executor = _Executor([(1 << 30) + 9, (1 << 29) + 9])
     config = SimpleNamespace(
         prefill_lane_config=SimpleNamespace(enabled=True, enabled_by_default=False),
         cache_config=SimpleNamespace(kv_cache_memory_bytes=fixed),
@@ -165,11 +169,13 @@ def test_explicit_lane_fails_start_up_when_the_kv_cache_is_short(
 
 
 def test_lane_missing_on_a_worker_is_dropped_before_planning(monkeypatch):
-    # A worker found the lane unsupported (no peer access): the KV cache is
-    # planned without it from the start, host KV's lane view included.
+    # The workers found the lane unsupported (no peer access; every rank
+    # decides alike): the KV cache is planned without it from the start, host
+    # KV's lane view included, with the memory profiled before.
     from vllm.v1.engine import core
 
     seen: list[bool] = []
+    budgets: list[list[int]] = []
     config = SimpleNamespace(
         prefill_lane_config=SimpleNamespace(enabled=True, enabled_by_default=True),
         cache_config=SimpleNamespace(kv_cache_memory_bytes=None),
@@ -178,60 +184,71 @@ def test_lane_missing_on_a_worker_is_dropped_before_planning(monkeypatch):
 
     def get_kv_cache_configs(vllm_config, specs, available):
         seen.append(vllm_config.prefill_lane_config.enabled)
+        budgets.append(available)
         return ["kv"]
 
     monkeypatch.setattr(core, "get_kv_cache_configs", get_kv_cache_configs)
     engine = object.__new__(core.EngineCore)
-    engine.model_executor = _Executor([0, 0], running=(True, False))
-    assert engine._kv_cache_configs_without_lane_if_needed(config, [None], [200]) == [
-        "kv"
-    ]
+    engine.model_executor = _Executor([None, None], running=(False, False))
+    assert engine._kv_cache_configs_without_lane_if_needed(
+        config, [None, None], [200, 200]
+    ) == ["kv"]
     assert seen == [False]
+    assert budgets == [[200, 200]]
     assert engine.model_executor.calls == ["prefill_lane_running", "drop_prefill_lane"]
 
 
-@pytest.mark.parametrize(
-    "encoder_in_lane, fixed, credit_mib",
-    [(False, None, 928), (True, None, 828), (True, 1 << 30, 0)],
-)
-def test_kv_replan_credits_the_lane_but_keeps_the_main_encoder_reserve(
-    monkeypatch, encoder_in_lane, fixed, credit_mib
+@pytest.mark.parametrize("encoder_in_lane", [False, True])
+@pytest.mark.parametrize("fixed", [None, 1 << 30])
+def test_kv_replan_profiles_the_main_path_again_as_if_lane_off(
+    monkeypatch, encoder_in_lane, fixed
 ):
+    # The KV cache after the lane turned itself off is what a server started
+    # with the lane off gets: the lane and its communicators are freed first,
+    # then the main path is profiled again, its encoder included.
     from vllm.distributed import parallel_state
     from vllm.v1.engine import core
     from vllm.v1.worker import gpu_worker
 
     MiB = 1 << 20
-    free = [100 * MiB]
-    monkeypatch.setattr(torch.accelerator, "get_memory_info", lambda d: (free[0], 0))
+    events: list[str] = []
     monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
-    # The lane's communicators (peer-copy staging) are released too.
     monkeypatch.setattr(
         parallel_state,
         "destroy_tp_lane_groups",
-        lambda: free.__setitem__(0, free[0] + 128 * MiB),
+        lambda: events.append("communicators freed"),
     )
 
     class Lane:
-        activation_peak = 300 * MiB
-        encoder_peak_bytes = 100 * MiB
-
         def shutdown(self):
-            free[0] += 500 * MiB
+            events.append("lane freed")
 
         def _release_restricted_tiers(self):
-            pass
+            events.append("tiers released")
 
     worker = object.__new__(gpu_worker.Worker)
     worker.device = torch.device("cpu")
     worker.cache_config = SimpleNamespace(kv_cache_memory_bytes=fixed)
-    worker.model_runner = SimpleNamespace(profile_encoder_in_lane=encoder_in_lane)
+    worker.model_runner = runner = SimpleNamespace(
+        profile_encoder_in_lane=encoder_in_lane
+    )
     worker.vllm_config = config = SimpleNamespace(
         prefill_lane_config=SimpleNamespace(enabled=True, enabled_by_default=True),
         cache_config=worker.cache_config,
         model_config=SimpleNamespace(max_model_len=1000),
     )
     worker._prefill_lane = Lane()
+    worker.available_kv_cache_memory_bytes = 200 * MiB
+
+    def profile():
+        # Profiled with the lane gone and the main path encoding again.
+        assert worker._prefill_lane is None
+        assert runner.profile_encoder_in_lane is False
+        assert not config.prefill_lane_config.enabled
+        events.append("profiled")
+        return 640 * MiB
+
+    worker._profile_available_memory = profile
     engine = object.__new__(core.EngineCore)
     engine.model_executor = SimpleNamespace(
         collective_rpc=lambda method: [getattr(worker, method)()]
@@ -249,11 +266,39 @@ def test_kv_replan_credits_the_lane_but_keeps_the_main_encoder_reserve(
     assert engine._kv_cache_configs_without_lane_if_needed(
         config, [None], [available]
     ) == ["kv"]
-    assert plans == [[available], [available + credit_mib * MiB]]
+    freed = ["lane freed", "tiers released", "communicators freed"]
+    if fixed:
+        # A fixed size is kept: no second profile.
+        assert plans == [[fixed], [fixed]]
+        assert events == freed
+    else:
+        assert plans == [[available], [640 * MiB]]
+        assert events == [*freed, "profiled"]
     assert worker._prefill_lane is None
+    assert engine.available_gpu_memory_for_kv_cache == (fixed or 640 * MiB)
+
+
+def test_drop_without_a_lane_profiles_nothing(monkeypatch):
+    # No rank started the lane: nothing to free and no rank profiles again.
+    # An encoder-only instance gets here with no KV budget profiled at all.
+    from vllm.v1.worker import gpu_worker
+
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+
+    worker = object.__new__(gpu_worker.Worker)
+    worker.cache_config = SimpleNamespace(kv_cache_memory_bytes=None)
+    worker.model_runner = SimpleNamespace(profile_encoder_in_lane=False)
+    worker.vllm_config = SimpleNamespace(
+        prefill_lane_config=SimpleNamespace(enabled=True)
+    )
+    worker._prefill_lane = None
+
+    def profile():
+        raise AssertionError("profiled without a lane to drop")
+
+    worker._profile_available_memory = profile
+    assert worker.drop_prefill_lane() is None
     assert worker.vllm_config.prefill_lane_config.enabled is False
-    # Without a lane: nothing to give back.
-    assert worker.drop_prefill_lane() == 0
 
 
 @pytest.mark.parametrize(

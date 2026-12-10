@@ -16,13 +16,13 @@ What happens when the lane cannot run depends on how it was turned on:
 
 | `--prefill-lane-config` | Lane cannot run at start-up |
 |---|---|
-| not given (the model profile turns it on) | the lane turns itself off, the log says `Prefill lane disabled: <reason>` (WARNING), and the server runs without it, with a smaller KV cache than with the lane off from the start (see below) |
+| not given (the model profile turns it on) | the lane turns itself off, the log says `Prefill lane disabled: <reason>` (WARNING), and the server runs without it (see below) |
 | `'{"enabled": true}'` | start-up fails with the reason and what to change |
 | `'{"enabled": false}'` | the lane is off |
 
-On by the profile, the lane never keeps a configuration that starts without it from starting: when the KV cache would not hold one `--max-model-len` request with the lane, the lane turns itself off before the KV cache is allocated and gives its memory back to it. With `{"enabled": true}` start-up fails there instead, with the memory the lane takes per GPU; raise `--gpu-memory-utilization`, lower `--max-model-len`, or turn the lane off.
+On by the profile, when the KV cache would not hold one `--max-model-len` request with the lane, the lane turns itself off before the KV cache is allocated and gives its memory back to it. With `{"enabled": true}` start-up fails there instead, with the memory the lane takes per GPU; raise `--gpu-memory-utilization`, lower `--max-model-len`, or turn the lane off.
 
-In this release the KV cache planned after the lane turns itself off does not get back all the memory the lane held: the start-up profile still counts part of what the lane took while it warmed up. On a 16 GB budget with Host KV the KV cache was 0.95 GiB per GPU after the lane turned itself off, against 1.09 GiB with the lane off from the start; with a budget that small this left the hot-page pool about 45% smaller, and long prompts prefilled about half as fast ([Qwen4, 16 GB cards](qwen4-35b-a3b.md#16-gb-cards-experimental)). When the log says `Prefill lane disabled`, start the server with `--prefill-lane-config '{"enabled": false}'` to get the whole KV cache.
+Start-up then profiles the main path again without the lane (a fixed KV cache size stays as given), so the KV cache gets back nearly all the memory the lane held; the log says `Prefill lane off: KV cache memory profiled again without it: <size> GiB (<size> GiB with it).` With Qwen4-35B-A3B at TP2 on a 16 GB budget with Host KV, the KV cache was 0.99 GiB per GPU after the lane turned itself off (0.55 GiB with the lane), against 1.04 GiB with the lane off from the start ([Qwen4, 16 GB cards](qwen4-35b-a3b.md#16-gb-cards-experimental)).
 
 The lane cannot run at start-up, with the reason in the log or the error, when:
 

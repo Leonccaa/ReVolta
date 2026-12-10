@@ -20,6 +20,8 @@ from vllm.distributed.device_communicators import pynccl
 from vllm.distributed.device_communicators.cuda_communicator import CudaCommunicator
 from vllm.v1.executor import multiproc_executor as mp
 
+from .shutdown_utils import FakeProcessGroup
+
 
 @pytest.fixture
 def wrappers(monkeypatch):
@@ -43,8 +45,8 @@ def retained_wrapper(instances, released):
 
 def coordinator(name, order):
     group = ps.GroupCoordinator.__new__(ps.GroupCoordinator)
-    group.device_group = name + ".nccl"
-    group.cpu_group = name + ".gloo"
+    group.device_group = FakeProcessGroup(name + ".nccl")
+    group.cpu_group = FakeProcessGroup(name + ".gloo")
     group.device_communicator = SimpleNamespace(
         destroy=lambda: order.append(name + ".custom")
     )
@@ -71,9 +73,10 @@ def test_worker_releases_cached_graphs_before_all_groups(monkeypatch, wrappers, 
 
     def destroy(group=None):
         assert released.is_set(), "finalize is waiting for a retained CUDA graph"
+        label = group.label if group is not None else "default"
         if group is not None:
-            assert group.split(".")[0] + ".custom" in order
-        order.append(group or "default")
+            assert label.split(".")[0] + ".custom" in order
+        order.append(label)
 
     monkeypatch.setattr(ps.torch.distributed, "destroy_process_group", destroy)
     worker = mp.WorkerProc.__new__(mp.WorkerProc)
@@ -124,7 +127,7 @@ def test_real_tp4_dcp2_initialization_has_the_same_teardown_order(monkeypatch, r
 
     monkeypatch.setattr(ps, "init_model_parallel_group", build)
     monkeypatch.setattr(
-        ps.torch.distributed, "destroy_process_group", lambda pg: order.append(pg)
+        ps.torch.distributed, "destroy_process_group", lambda pg: order.append(pg.label)
     )
     ps.initialize_model_parallel(
         tensor_model_parallel_size=4,
@@ -187,7 +190,7 @@ def test_custom_communicator_keeps_rendezvous_alive_until_closed(monkeypatch):
     communicator.all2all_manager = SimpleNamespace(destroy=lambda: release("all2all"))
     group.device_communicator = communicator
     monkeypatch.setattr(
-        ps.torch.distributed, "destroy_process_group", lambda pg: order.append(pg)
+        ps.torch.distributed, "destroy_process_group", lambda pg: order.append(pg.label)
     )
     group.destroy()
     assert order == [
@@ -335,7 +338,9 @@ def test_contract_custom_close_error_continues_and_remains_failed(monkeypatch):
     )
     group = coordinator("tp", order)
     group.device_communicator = comm
-    monkeypatch.setattr(ps.torch.distributed, "destroy_process_group", order.append)
+    monkeypatch.setattr(
+        ps.torch.distributed, "destroy_process_group", lambda pg: order.append(pg.label)
+    )
     with pytest.raises(RuntimeError, match="custom AR"):
         group.destroy()
     assert order == ["ca.dispose", "ca.free.error", "all2all", "tp.nccl", "tp.gloo"]
@@ -391,9 +396,9 @@ def test_pynccl_waits_for_abort_before_destroying_groups(monkeypatch, wrappers):
     monkeypatch.setattr(ps, "context_isolated", lambda: False)
 
     def destroy_group(group):
-        comm = comms[("tp", "dcp", "ep").index(group.split(".")[0])]
+        comm = comms[("tp", "dcp", "ep").index(group.label.split(".")[0])]
         assert not comm._abort_thread.is_alive()
-        order.append(group)
+        order.append(group.label)
 
     monkeypatch.setattr(ps.torch.distributed, "destroy_process_group", destroy_group)
     monkeypatch.setattr(
@@ -443,7 +448,7 @@ def test_cleanup_errors_do_not_skip_later_groups_or_world(monkeypatch, wrappers)
     monkeypatch.setattr(
         ps.torch.distributed,
         "destroy_process_group",
-        lambda pg=None: order.append(pg or "default"),
+        lambda pg=None: order.append(pg.label if pg is not None else "default"),
     )
     with pytest.raises(teardown.ShutdownError, match="close failure"):
         bare_worker(lambda: None).shutdown()
@@ -461,7 +466,9 @@ def test_partial_group_inventory_cleanup(monkeypatch, present):
             coordinator(name.lower(), order) if name in present else None,
         )
     monkeypatch.setattr(ps, "context_isolated", lambda: False)
-    monkeypatch.setattr(ps.torch.distributed, "destroy_process_group", order.append)
+    monkeypatch.setattr(
+        ps.torch.distributed, "destroy_process_group", lambda pg: order.append(pg.label)
+    )
     ps.destroy_model_parallel()
     assert order == [
         n.lower() + suffix

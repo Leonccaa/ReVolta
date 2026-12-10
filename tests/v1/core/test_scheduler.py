@@ -5743,6 +5743,7 @@ def _ec_state_aligned_lane(make_ec_cpu_scheduler, ec_role, **kwargs):
     # and --no-scheduler-reserve-full-isl.
     from vllm.config import PrefillLaneConfig
     from vllm.v1.core.sched.lane import PrefillLaneScheduler
+    from vllm.v1.lane import lane_encodes_for_main
 
     scheduler, delegate = make_ec_cpu_scheduler(
         ec_role,
@@ -5762,9 +5763,9 @@ def _ec_state_aligned_lane(make_ec_cpu_scheduler, ec_role, **kwargs):
         mamba_state_block_size=32,
         use_eagle=False,
     )
+    # As the scheduler wires its own lane.
     scheduler.lane.ec_connector = scheduler.ec_connector
-    if ec_role == "ec_both":
-        scheduler.lane.encoder_cache_manager = scheduler.encoder_cache_manager
+    scheduler.lane.encodes_to_host = lane_encodes_for_main(scheduler.vllm_config)
     scheduler.scheduler_reserve_full_isl = False
     return scheduler, delegate
 

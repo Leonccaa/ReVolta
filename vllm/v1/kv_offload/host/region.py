@@ -10,10 +10,7 @@ from shlex import quote
 from vllm.logger import init_logger
 from vllm.v1.attention.kv_cache_view import align_up
 from vllm.v1.kv_cache_interface import KVCacheConfig, UniformTypeKVCacheSpecs
-from vllm.v1.kv_offload.cpu.shared_offload_region import (
-    SharedOffloadRegion,
-    shared_offload_path,
-)
+from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 
 logger = init_logger(__name__)
 
@@ -70,32 +67,24 @@ class HostRegionOwner:
     """Create the named backing before workers start initializing KV."""
 
     def __init__(self, layout: HostRegionLayout):
-        self.mmap_path = shared_offload_path(f"host_v2_{layout.instance_id}")
-        self.total_size_bytes = layout.num_pages * layout.row_bytes
+        self.mmap_path = f"/dev/shm/vllm_offload_host_v2_{layout.instance_id}.mmap"
         fd = os.open(self.mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
         try:
-            try:
-                os.ftruncate(fd, self.total_size_bytes)
-            finally:
-                os.close(fd)
-            logger.info(
-                "Created mmap file %s (%.2f GB)",
-                self.mmap_path,
-                self.total_size_bytes / 1e9,
-            )
+            os.ftruncate(fd, layout.num_pages * layout.row_bytes)
         except BaseException:
             self.cleanup()
             raise
+        finally:
+            os.close(fd)
 
     def cleanup(self) -> None:
         try:
             Path(self.mmap_path).unlink(missing_ok=True)
-        except OSError:
-            logger.exception(
-                "Failed to unlink Host KV backing %s (configured size %d bytes). "
-                "After confirming the worker processes have exited, run: rm -f %s",
+        except OSError as exc:
+            logger.error(
+                "Could not unlink Host KV backing %s: %s. Run rm -f %s",
                 self.mmap_path,
-                self.total_size_bytes,
+                exc,
                 quote(self.mmap_path),
             )
 

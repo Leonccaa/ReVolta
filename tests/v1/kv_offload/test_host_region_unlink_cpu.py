@@ -15,7 +15,6 @@ from uuid import uuid4
 
 import pytest
 
-from vllm.v1.kv_offload.cpu import shared_offload_region
 from vllm.v1.kv_offload.host.region import HostRegionLayout, HostRegionOwner
 
 pytestmark = pytest.mark.cpu_test
@@ -60,8 +59,7 @@ def _mapped_by(pid: int | None, path: str) -> bool:
         return False
 
 
-def test_sigkill_of_every_process_leaves_no_named_region(monkeypatch, tmp_path):
-    monkeypatch.setattr(shared_offload_region, "SHARED_OFFLOAD_DIR", tmp_path)
+def test_sigkill_of_every_process_leaves_no_named_region():
     layout = HostRegionLayout(uuid4().hex, PAGES, WORKERS, MAIN, ())
     context = multiprocessing.get_context("fork")
     procs = []
@@ -100,7 +98,6 @@ def test_sigkill_of_every_process_leaves_no_named_region(monkeypatch, tmp_path):
             proc.join(30)
             assert proc.exitcode == -signal.SIGKILL
         assert not Path(path).exists()
-        assert not list(tmp_path.iterdir())
     finally:
         for proc in procs:
             if proc.is_alive():

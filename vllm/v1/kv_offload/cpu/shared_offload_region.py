@@ -5,19 +5,12 @@ import mmap
 import os
 import shutil
 import time
-from pathlib import Path
 
 import torch
 
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
-
-SHARED_OFFLOAD_DIR = Path("/dev/shm")
-
-
-def shared_offload_path(instance_id: str) -> str:
-    return str(SHARED_OFFLOAD_DIR / f"vllm_offload_{instance_id}.mmap")
 
 
 def _wait_for_file_size(fd: int, expected_size: int, timeout: float = 30.0) -> None:
@@ -59,7 +52,7 @@ class SharedOffloadRegion:
         self.page_size = mmap.PAGESIZE
 
         self.total_size_bytes = total_size_bytes
-        self.mmap_path = shared_offload_path(instance_id)
+        self.mmap_path = f"/dev/shm/vllm_offload_{instance_id}.mmap"
         self._creator = False  # set True only if this worker creates the file
         self.num_blocks = num_blocks
         self.rank = rank

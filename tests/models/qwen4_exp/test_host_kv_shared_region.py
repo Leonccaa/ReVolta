@@ -261,7 +261,7 @@ def test_planar_shared_alias_and_host_row_keep_member_strides(request):
 
     from vllm.v1.attention.kv_cache_view import padded_page_stride
     from vllm.v1.attention.kv_codecs import INT8
-    from vllm.v1.kv_offload.host.region import HostRegionLayout, HostRegionOwner
+    from vllm.v1.kv_offload.host.region import HostRegionLayout
 
     slot = 2080
     stride = padded_page_stride(100352, slot, element_bytes=2)
@@ -278,7 +278,6 @@ def test_planar_shared_alias_and_host_row_keep_member_strides(request):
     index = [torch.full((3, stride), 99, dtype=torch.uint8) for _ in range(2)]
     before = [t.clone() for t in index]
     layout = HostRegionLayout("cpu-planar-row", 3, 4, shape.page_bytes, (64, 64))
-    request.addfinalizer(HostRegionOwner(layout).cleanup)
 
     store = HostHistoryStore(
         shape,

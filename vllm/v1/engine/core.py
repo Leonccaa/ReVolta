@@ -250,7 +250,10 @@ class EngineCore:
             if self._host_region_owner is not None:
                 # Mapped workers can finish teardown on the unlinked inode.
                 # Any late worker can only open the name, never recreate it.
-                self._host_region_owner.cleanup()
+                try:
+                    self._host_region_owner.cleanup()
+                except BaseException:
+                    logger.exception("Host KV cleanup failed during startup")
                 try:
                     self.model_executor.shutdown()
                 except BaseException:
@@ -1732,6 +1735,17 @@ class EngineCoreProc(EngineCore):
                     "Setting kv_transfer_config.engine_id to %s",
                     vllm_config.kv_transfer_config.engine_id,
                 )
+
+            # Unwind startup once so another SIGTERM cannot interrupt rollback.
+            startup_shutdown_requested = False
+
+            def startup_signal_handler(signum, frame):
+                nonlocal startup_shutdown_requested
+                if not startup_shutdown_requested:
+                    startup_shutdown_requested = True
+                    raise SystemExit
+
+            signal.signal(signal.SIGTERM, startup_signal_handler)
 
             parallel_config.data_parallel_index = dp_rank
             if data_parallel and vllm_config.model_config.is_moe:

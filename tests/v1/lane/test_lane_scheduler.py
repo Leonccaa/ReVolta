@@ -812,7 +812,7 @@ def test_outputs_stay_pinned_until_the_request_finishes(monkeypatch):
 def test_outputs_evictable_once_the_prefill_is_done(monkeypatch):
     """Through the scheduler: a request the main path prefills pins its
     outputs at admission and lets go of them with the step that computes
-    them, so they are evictable while it decodes."""
+    them; while it decodes only the main path's resident loads hold them."""
     from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
         ECCPUWorkerMetadata,
     )
@@ -820,9 +820,8 @@ def test_outputs_evictable_once_the_prefill_is_done(monkeypatch):
 
     scheduler, lane, host = _encoding_to_host(monkeypatch)
     monkeypatch.setattr(scheduler, "ec_connector", host)
-    # Loads copied to the GPU encoder cache (not rows read from the region
-    # while it holds them): each load's pin goes once its copy is reported.
-    host._host_resident = False
+    # The scheduler reads the connector's role (the host scheduler stands in).
+    monkeypatch.setattr(host, "is_consumer", True, raising=False)
     # The text model has no encoder budget of its own.
     scheduler.max_num_encoder_input_tokens = 1024
     scheduler.encoder_cache_manager = EncoderCacheManager(cache_size=1024)
@@ -846,7 +845,9 @@ def test_outputs_evictable_once_the_prefill_is_done(monkeypatch):
             )
         )
     )
-    assert _evictable(host, "A") and _evictable(host, "B")
+    # The request no longer pins them; the main path's loads, read host
+    # resident, hold them until its encoder cache lets go of them.
+    assert not host._request_pins["R"]
 
 
 def test_confirmed_tokens_unpin_outputs(monkeypatch):
@@ -856,6 +857,8 @@ def test_confirmed_tokens_unpin_outputs(monkeypatch):
     before the target is (B ends at 150)."""
     scheduler, lane, host = _encoding_to_host(monkeypatch)
     monkeypatch.setattr(scheduler, "ec_connector", host)
+    # The scheduler reads the connector's role (the host scheduler stands in).
+    monkeypatch.setattr(host, "is_consumer", True, raising=False)
     for mm_hash in ("A", "B"):
         host._cache.alloc(mm_hash, 1, (HOST_ROWS, 32))
     _ready(host, "A", "B")
@@ -1068,32 +1071,6 @@ def test_prefill_waits_for_an_output_another_job_is_writing(monkeypatch):
     assert lane.admit(second, 0) is not None and not lane.deferred
 
 
-def _whole_request_fits(host):
-    """The host region's admission by whole entries (the connector's
-    can_admit): what the request still lacks fits in the free blocks and
-    those of ready, unpinned entries other than its own."""
-
-    def can_admit(request, num_computed_tokens):
-        cache = host._cache
-        needed = taken = 0
-        seen: set[str] = set()
-        for feature in request.mm_features:
-            pos = feature.mm_position
-            mm_hash = feature.identifier
-            if mm_hash in seen or pos.offset + pos.length <= num_computed_tokens:
-                continue
-            seen.add(mm_hash)
-            entry = cache.get(mm_hash)
-            if entry is None:
-                needed += host._num_blocks(host._producer_shape(feature))
-            elif entry.evictable:
-                taken += len(entry.block_ids)
-        available = len(cache._free_blocks) + cache._evictable_block_count
-        return needed <= available - taken
-
-    return can_admit
-
-
 def test_preempted_requests_give_back_their_pins(monkeypatch):
     """Two blocks. R and S each skipped their first image P (a prefix cache
     hit) and pinned their second, X and Y, which fill the region. Both are
@@ -1103,7 +1080,6 @@ def test_preempted_requests_give_back_their_pins(monkeypatch):
     waiting on pins the other holds."""
     scheduler, lane, host = _encoding_to_host(monkeypatch, num_blocks=2)
     monkeypatch.setattr(scheduler, "ec_connector", host)
-    monkeypatch.setattr(host, "can_admit", _whole_request_fits(host))
     for mm_hash in ("X", "Y"):
         host._cache.alloc(mm_hash, 1, (HOST_ROWS, 32))
     _ready(host, "X", "Y")
@@ -1141,7 +1117,6 @@ def test_requests_short_of_room_wait_without_pins(monkeypatch):
         num_blocks=4,
         lane_kwargs={"max_jobs": 2, "multimodal_max_jobs": 2},
     )
-    monkeypatch.setattr(host, "can_admit", _whole_request_fits(host))
     for mm_hash in ("r1", "r2", "a1", "b1"):
         host._cache.alloc(mm_hash, 1, (HOST_ROWS, 32))
     _ready(host, "r1", "r2", "a1", "b1")
@@ -1170,6 +1145,10 @@ def test_requests_short_of_room_wait_without_pins(monkeypatch):
     assert not lane.take_jobs()
 
     host.request_finished(running)
+    # A new step: the connector's admission starts over.
+    from vllm.v1.core.sched.output import SchedulerOutput
+
+    host.build_connector_meta(SchedulerOutput.make_empty())
     assert admit(a) and not lane.deferred
     (job,) = lane.take_jobs()
     assert list(job.ec_metadata.saves) == ["a2"]

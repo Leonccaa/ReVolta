@@ -945,7 +945,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
         dcp_partial_lse_buffer: torch.Tensor | None = None
         # Per-token scratch has a row for each token of the main path's largest
         # step; a prefill lane's copies, for each of its largest chunk.
-        max_step_tokens = vllm_config.main_step_max_tokens()
+        max_step_tokens = vllm_config.main_step_buffer_rows()
         if self._qsa_layer_ids:
             topk_indices_buffer = torch.empty(
                 max_step_tokens,

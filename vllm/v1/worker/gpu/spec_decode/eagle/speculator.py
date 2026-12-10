@@ -126,7 +126,7 @@ class EagleSpeculator:
         )
         # The target's hidden states (and embeddings) of a step: as many rows
         # as the runner's largest step (vllm.v1.lane.scope.scoped_max_tokens).
-        self.max_step_tokens = scoped_max_tokens(vllm_config.main_step_max_tokens())
+        self.max_step_tokens = scoped_max_tokens(vllm_config.main_step_buffer_rows())
         self.hidden_states = torch.zeros(
             self.max_step_tokens, self.hidden_size, dtype=self.dtype, device=device
         )

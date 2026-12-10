@@ -55,7 +55,7 @@ class DefaultModelState(ModelState):
             self.encoder_runner = EncoderRunner(
                 model=self.model,
                 # A step's embeddings: the runner's largest step.
-                max_num_tokens=scoped_max_tokens(vllm_config.main_step_max_tokens()),
+                max_num_tokens=scoped_max_tokens(vllm_config.main_step_buffer_rows()),
                 hidden_size=self.inputs_embeds_size,
                 encoder_cache=encoder_cache,
                 dtype=self.dtype,

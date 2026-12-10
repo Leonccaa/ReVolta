@@ -3938,9 +3938,11 @@ class VllmConfig:
                 ),
             )
 
-        # The compile-cache key hashes what the main path's buffers are sized
-        # by now (SchedulerConfig.main_step_buffer_tokens).
-        self.scheduler_config.main_step_buffer_tokens = self.main_step_max_tokens()
+        # What the main path's buffers are sized by from now on, and what the
+        # compile-cache key hashes (SchedulerConfig.main_step_buffer_tokens).
+        # A speculative draft's config shares the target's scheduler config.
+        if not self.is_speculative_draft:
+            self.scheduler_config.main_step_buffer_tokens = self.main_step_max_tokens()
 
     def update_sizes_for_sequence_parallelism(self, possible_sizes: list) -> list:
         # remove the sizes that not multiple of tp_size when
@@ -3964,6 +3966,14 @@ class VllmConfig:
             for size in possible_sizes
             if size % self.parallel_config.tensor_parallel_size == 0
         ]
+
+    def main_step_buffer_rows(self) -> int:
+        """Rows of the main path's per-token buffers: main_step_max_tokens()
+        as it was when this config was built (SchedulerConfig.
+        main_step_buffer_tokens), which start-up does not change when it later
+        lowers the CUDA graph capture sizes or drops the prefill lane."""
+        rows = getattr(self.scheduler_config, "main_step_buffer_tokens", None)
+        return self.main_step_max_tokens() if rows is None else rows
 
     def main_step_max_tokens(self) -> int:
         """The largest forward of a main-path step. With the prefill lane on,

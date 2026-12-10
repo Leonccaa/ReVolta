@@ -3244,7 +3244,7 @@ class VllmConfig:
                     "for SM70 Flash-V100 0.0.3 compile graph quality parity%s.",
                     inductor["benchmark_combo_kernel"],
                     "; compile-time Triton autotuning off on this device budget"
-                    if tight_vram
+                    if inductor.get("triton.autotune_at_compile_time") is False
                     else "",
                 )
                 capture_sizes = self.compilation_config.cudagraph_capture_sizes

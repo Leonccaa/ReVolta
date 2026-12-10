@@ -184,9 +184,7 @@ class LaneRuntime:
                     pass
                 else:
                     self._take(item, jobs)
-                    # Not kept while the lane waits for the next item: a
-                    # job's request (with its multimodal inputs) would
-                    # outlive the job until then.
+                    # Else the last job's request outlives it while the lane waits.
                     del item
                     continue
             # Every rank steps the same job: wait for the newest job any rank

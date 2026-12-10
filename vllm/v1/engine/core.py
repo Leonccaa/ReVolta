@@ -1955,6 +1955,7 @@ class EngineCoreProc(EngineCore):
                         timeout = 1.0 if timeout is None else min(1.0, timeout)
                     req = self.input_queue.get(block=block, timeout=timeout)
                 self._handle_client_request(*req)
+                del req  # else kept while the loop waits
                 get_watch_dog().feed()
             except queue.Empty:
                 if persistence_pending:
@@ -1974,6 +1975,7 @@ class EngineCoreProc(EngineCore):
         while not self.input_queue.empty():
             req = self.input_queue.get_nowait()
             self._handle_client_request(*req)
+            del req
             get_watch_dog().feed()
 
     def _process_engine_step(self) -> bool:
@@ -2242,13 +2244,8 @@ class EngineCoreProc(EngineCore):
         add_request_decoder: MsgpackDecoder,
         generic_decoder: MsgpackDecoder,
     ) -> None:
-        """Read one input message, decode it and queue it for the busy loop.
-
-        A method of its own so that nothing of the message stays referenced
-        once it is queued: the input thread's loop would otherwise keep the
-        last request (its multimodal inputs and the received frames they
-        view) until the next message arrives.
-        """
+        """Read, decode and queue one input message. A method of its own so
+        the input thread keeps nothing of it (e.g. its images) once queued."""
         # (RequestType, RequestData)
         type_frame, *data_frames = input_socket.recv_multipart(copy=False)
         # NOTE(yongji): ignore READY message sent by DP coordinator

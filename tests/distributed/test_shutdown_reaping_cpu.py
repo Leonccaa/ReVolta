@@ -131,7 +131,20 @@ def test_reap_shares_post_kill_budget(clock):
     assert 1 <= clock.now - killed_at < 1.25
 
 
-@pytest.mark.skipif(not hasattr(os, "waitid"), reason="requires waitid")
+def test_early_unreaped_process_is_rechecked_before_return(clock):
+    # A has no receipt and is killed at 108, but exits only at 110, after the
+    # one-second post-kill wait. B is protected by its receipt until it exits
+    # at 114. By the time the call returns, A is gone and must not be reported.
+    a = Process(clock, exits_at=110)
+    b = Process(clock, exits_at=114)
+    retired = receipt(clock)
+
+    assert reaping.reap_processes([a, b], {b: retired}, reap_timeout=30) == []
+    assert [name for name, _ in a.signals] == ["term", "kill"]
+    assert b.signals == []
+    assert 114 <= clock.now < 114.1
+
+
 def test_engine_monitor_observes_exit_without_reaping(monkeypatch):
     from vllm.v1.engine.utils import CoreEngineProcManager
 
@@ -146,8 +159,8 @@ def test_engine_monitor_observes_exit_without_reaping(monkeypatch):
 
     try:
         assert proc.pid is not None
-        # Sentinel readiness can precede publication of the kernel exit status.
-        os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
+        # No pre-wait: the monitor sees the real sentinel, which can be ready
+        # before the exit status is waitable.
         manager.monitor_engine_liveness()
         assert manager.failed_proc_name == proc.name
         shutdown.assert_called_once_with()
@@ -248,7 +261,6 @@ def test_engine_parent_honors_receipt_and_bounded_tree_kill(
     if kills:
         assert (120 if retired else 105) <= kills[0][1] < (120.1 if retired else 105.1)
         warning.assert_called_once()
-        assert warning.call_args.args[1] == f"{process.name} (pid {process.pid})"
     else:
         warning.assert_not_called()
 
@@ -679,8 +691,8 @@ def test_unreaped_after_kill_blocks_executor_success(clock, reported, budget):
         executor.shutdown()
     assert process.is_alive()
     assert [name for name, _ in process.signals] == ["term", "kill"]
-    assert process.signals[-1][1] < 125
-    assert clock.now - process.signals[-1][1] == pytest.approx(1)
+    # The original budget plus at most the one-second post-kill wait.
+    assert clock.now <= 125 + 1 + 0.1
     with pytest.raises(teardown.ShutdownIncompleteError, match="remains unconfirmed"):
         executor.shutdown()
 

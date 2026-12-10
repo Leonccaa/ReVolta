@@ -15,7 +15,9 @@ from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
 
 _RECEIPT = struct.Struct("!Bd")
-# SIGKILL is asynchronous. Allow a bounded wait for the kernel to finish exit.
+# SIGKILL is asynchronous. After the first SIGKILL of a reap_processes() call,
+# allow at most this long, shared by every later SIGKILL of the same call, for
+# the kernel to finish the exits. It is on top of the caller's budget.
 _POST_KILL_WAIT_SECONDS = 1.0
 
 
@@ -89,12 +91,16 @@ def reap_processes(
     Terminal callers may defer successful retirees until persistence finishes.
     Return processes still alive after escalation; a signal is not a terminal
     observation and cannot authorize further resource cleanup.
+
+    SIGKILL is followed by a bounded wait for the exit, shared by the whole
+    call: the total time is the budget above plus at most one second.
     """
     retirements = retirements or {}
     started = time.monotonic() if started_at is None else started_at
     terminated: dict[int, float] = {}
     pending = list(procs)
     unreaped: list[BaseProcess] = []
+    kill_deadline: float | None = None
     while pending:
         now = time.monotonic()
         killed: list[BaseProcess] = []
@@ -138,14 +144,18 @@ def reap_processes(
             pending.remove(proc)
             killed.append(proc)
         if killed:
-            # All signals are sent before joining against one shared deadline.
-            kill_deadline = time.monotonic() + _POST_KILL_WAIT_SECONDS
+            # One post-kill deadline per call, set by the first SIGKILL; later
+            # batches do not restart it.
+            if kill_deadline is None:
+                kill_deadline = time.monotonic() + _POST_KILL_WAIT_SECONDS
             for proc in killed:
                 proc.join(max(0.0, kill_deadline - time.monotonic()))
             unreaped.extend(proc for proc in killed if proc.is_alive())
         if pending:
             time.sleep(0.05)
-    return unreaped
+    # An early batch may have exited while later ones were waited for. Recheck
+    # without blocking or signalling, so only processes alive now are reported.
+    return [proc for proc in unreaped if proc.is_alive()]
 
 
 def process_reap_timeout(config: object) -> float:

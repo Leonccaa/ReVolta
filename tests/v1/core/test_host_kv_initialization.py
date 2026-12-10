@@ -77,7 +77,7 @@ def test_sigterm_unlinks_before_scheduler_mapping(startup, monkeypatch):
     try:
         proc.join(10)
         assert not path.exists()
-        assert proc.exitcode == 0
+        assert proc.exitcode == 128 + signal.SIGTERM
     finally:
         if proc.is_alive():
             proc.kill()

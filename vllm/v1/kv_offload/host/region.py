@@ -70,12 +70,13 @@ class HostRegionOwner:
         self.mmap_path = f"/dev/shm/vllm_offload_host_v2_{layout.instance_id}.mmap"
         fd = os.open(self.mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
         try:
-            os.ftruncate(fd, layout.num_pages * layout.row_bytes)
+            try:
+                os.ftruncate(fd, layout.num_pages * layout.row_bytes)
+            finally:
+                os.close(fd)
         except BaseException:
             self.cleanup()
             raise
-        finally:
-            os.close(fd)
 
     def cleanup(self) -> None:
         try:

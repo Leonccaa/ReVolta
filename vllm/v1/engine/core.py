@@ -1743,7 +1743,8 @@ class EngineCoreProc(EngineCore):
                 nonlocal startup_shutdown_requested
                 if not startup_shutdown_requested:
                     startup_shutdown_requested = True
-                    raise SystemExit
+                    # Non-zero, as the default action would report.
+                    raise SystemExit(128 + signum)
 
             signal.signal(signal.SIGTERM, startup_signal_handler)
 

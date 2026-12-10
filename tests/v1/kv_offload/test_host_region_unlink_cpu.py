@@ -105,3 +105,22 @@ def test_sigkill_of_every_process_leaves_no_named_region():
                 proc.join(5)
         # Only this test's random name; present only if an assertion failed early.
         owner.cleanup()
+
+
+def test_interrupt_while_closing_the_new_backing_removes_it(monkeypatch):
+    # A startup SIGTERM can land in os.close(), before the engine records the
+    # owner; the constructor must remove the name it just created.
+    import vllm.v1.kv_offload.host.region as region
+
+    layout = HostRegionLayout(uuid4().hex, PAGES, WORKERS, MAIN, ())
+    path = Path(f"/dev/shm/vllm_offload_host_v2_{layout.instance_id}.mmap")
+    real_close = region.os.close
+
+    def interrupted_close(fd):
+        real_close(fd)
+        raise SystemExit(128 + signal.SIGTERM)
+
+    monkeypatch.setattr(region.os, "close", interrupted_close)
+    with pytest.raises(SystemExit):
+        HostRegionOwner(layout)
+    assert not path.exists()

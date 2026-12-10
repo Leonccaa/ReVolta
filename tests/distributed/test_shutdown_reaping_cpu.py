@@ -173,7 +173,7 @@ def test_engine_monitor_observes_exit_without_reaping(monkeypatch):
     manager = CoreEngineProcManager.__new__(CoreEngineProcManager)
     manager.processes = [proc]
     manager.manager_stopped = threading.Event()
-    manager.failed_proc_name = None
+    manager.failed_procs = {}
     shutdown = Mock()
     monkeypatch.setattr(manager, "shutdown", shutdown)
 
@@ -182,7 +182,7 @@ def test_engine_monitor_observes_exit_without_reaping(monkeypatch):
         # No pre-wait: the monitor sees the real sentinel, which can be ready
         # before the exit status is waitable.
         manager.monitor_engine_liveness()
-        assert manager.failed_proc_name == proc.name
+        assert manager.failed_procs == {proc.name: 3}
         shutdown.assert_called_once_with()
 
         # Process.exitcode alone could return a status cached by an earlier reap.
@@ -293,6 +293,7 @@ def test_explicit_engine_shutdown_claims_cleanup_before_waking_monitor(monkeypat
     manager.retirements = {}
     manager._reap_timeout = 0
     manager.manager_stopped = threading.Event()
+    manager.failed_procs = {}
     manager._finalizer = weakref.finalize(manager, lambda: None)
     set_stopped = manager.manager_stopped.set
 

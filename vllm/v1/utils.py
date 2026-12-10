@@ -541,6 +541,7 @@ def wait_for_completion_or_failure(
         coordinator: The coordinator for data parallel.
     """
 
+    core_shutdown_recv = None
     try:
         logger.info("Waiting for API servers to complete ...")
         # Create a mapping of sentinels to their corresponding processes
@@ -560,7 +561,6 @@ def wait_for_completion_or_failure(
                     engine_manager.monitor_engine_liveness()
                 finally:
                     core_shutdown_send.close()
-                    core_shutdown_recv.close()
 
             # start monitor for engine liveness
             threading.Thread(target=monitor_engines, daemon=True).start()
@@ -570,6 +570,9 @@ def wait_for_completion_or_failure(
         while sentinel_to_proc:
             # Wait for any process to terminate (or engine shutdown signal)
             ready_sentinels: list[Any] = connection.wait(sentinel_to_proc)
+
+            if engine_manager and (reason := engine_manager.failure_reason):
+                raise RuntimeError(reason)
 
             # Process any terminated processes
             for sentinel in ready_sentinels:
@@ -581,17 +584,14 @@ def wait_for_completion_or_failure(
                         f"Process {proc.name} (PID: {proc.pid}) "
                         f"died with exit code {proc.exitcode}"
                     )
-                if engine_manager and engine_manager.failed_proc_name is not None:
-                    raise RuntimeError(
-                        f"Engine core process {engine_manager.failed_proc_name} "
-                        "died unexpectedly."
-                    )
-
     except KeyboardInterrupt:
         logger.info("Received KeyboardInterrupt, shutting down API servers...")
     except Exception as e:
         logger.exception("Exception occurred while running API servers: %s", str(e))
         raise
+    finally:
+        if core_shutdown_recv is not None:
+            core_shutdown_recv.close()
 
 
 # Note(rob): shutdown function cannot be a bound method,

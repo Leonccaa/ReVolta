@@ -5,7 +5,7 @@ import contextlib
 import os
 import threading
 import weakref
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from enum import Enum, auto
 from multiprocessing import Process, connection
@@ -102,18 +102,21 @@ def _get_bundle_node_ip(bundle: dict[str, float]) -> str:
     raise ValueError(f"Missing node affinity in placement bundle: {bundle}")
 
 
-def _exited_cleanly(proc: BaseProcess) -> bool:
-    """Whether `proc` exited with status 0, without reaping it.
-
-    Reading `proc.exitcode` would reap the child, racing `shutdown()`'s join;
-    `WNOWAIT` leaves `shutdown()` as the only reaper. The engine is a direct
-    child under both start methods `get_mp_context()` uses (fork and spawn).
-    """
+def _peek_exitcode(proc: BaseProcess, *, wait: bool) -> int | None:
+    """Read the exit code without reaping the child."""
+    if (pid := proc.pid) is None:
+        return None
+    flags = os.WEXITED | os.WNOWAIT
+    if not wait:
+        flags |= os.WNOHANG
     try:
-        info = os.waitid(os.P_PID, cast(int, proc.pid), os.WEXITED | os.WNOWAIT)
+        info = os.waitid(os.P_PID, pid, flags)
     except ChildProcessError:  # already reaped by shutdown()
-        return True
-    return info is not None and info.si_code == os.CLD_EXITED and info.si_status == 0
+        return None
+    if info is None:
+        return None
+    # WEXITED reports a normal exit or termination by a signal.
+    return info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
 
 
 class CoreEngineProcManager:
@@ -189,7 +192,7 @@ class CoreEngineProcManager:
             reap_timeout=self._reap_timeout,
         )
         self.manager_stopped = threading.Event()
-        self.failed_proc_name: str | None = None
+        self.failed_procs: dict[str, int] = {}
 
         try:
             for proc, local_dp_rank in zip(self.processes, local_dp_ranks):
@@ -236,6 +239,9 @@ class CoreEngineProcManager:
         """Shutdown engine core processes with configurable timeout."""
         if self._finalizer.detach() is not None:
             self.manager_stopped.set()
+            # Capture any original failures the monitor has not seen before
+            # signalling or reaping the children ourselves.
+            self._record_failed_exits(self.processes, wait=False)
             shutdown(
                 self.processes,
                 timeout=timeout,
@@ -251,18 +257,44 @@ class CoreEngineProcManager:
 
         while sentinels and not self.manager_stopped.is_set():
             died_sentinels = connection.wait(sentinels, timeout=1)
+            if not died_sentinels:
+                continue
 
-            for sentinel in died_sentinels:
-                proc = sentinel_to_proc.pop(cast(int, sentinel))
-                if not self.manager_stopped.is_set() and not _exited_cleanly(proc):
-                    self.failed_proc_name = proc.name
-            if died_sentinels:
-                # Any engine exit currently triggers a shutdown. Future
-                # work (e.g., Elastic and fault-tolerant EP) will add finer-grained
-                # handling for different exit scenarios.
-                break
+            self._record_failed_exits(
+                (
+                    sentinel_to_proc[cast(int, sentinel)]
+                    for sentinel in died_sentinels
+                    if not self.manager_stopped.is_set()
+                ),
+                wait=True,
+            )
+            # Any engine exit currently triggers a shutdown. Future
+            # work (e.g., Elastic and fault-tolerant EP) will add finer-grained
+            # handling for different exit scenarios.
+            break
 
         self.shutdown()
+
+    def _record_failed_exits(
+        self, processes: Iterable[BaseProcess], *, wait: bool
+    ) -> None:
+        self.failed_procs.update(
+            {
+                proc.name: code
+                for proc in processes
+                if (code := _peek_exitcode(proc, wait=wait))
+            }
+        )
+
+    @property
+    def failure_reason(self) -> str | None:
+        failed_procs = self.failed_procs.copy()
+        if failed_procs:
+            failures = ", ".join(
+                f"{name} (exit code {code})" for name, code in failed_procs.items()
+            )
+            return f"Engine core processes died unexpectedly: {failures}"
+        return None
 
     def sentinels(self) -> list:
         return [proc.sentinel for proc in self.processes]
@@ -955,6 +987,12 @@ class CoreEngineActorManager:
 
     def get_run_refs(self):
         return self.run_refs
+
+    @property
+    def failure_reason(self) -> str | None:
+        if self.failed_proc_name is not None:
+            return f"Engine core process {self.failed_proc_name} died unexpectedly."
+        return None
 
     def monitor_engine_liveness(self) -> None:
         import ray

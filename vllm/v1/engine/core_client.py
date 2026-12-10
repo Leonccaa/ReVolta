@@ -387,6 +387,7 @@ class BackgroundResources:
     # Set if any of the engines are dead. Here so that the output
     # processing threads can access it without holding a ref to the client.
     engine_dead: bool = False
+    received_engine_dead: bool = False
 
     def __call__(self):
         """Clean up background resources."""
@@ -447,6 +448,7 @@ class BackgroundResources:
 
     def validate_alive(self, frames: Sequence[zmq.Frame]):
         if len(frames) == 1 and (frames[0].buffer == EngineCoreProc.ENGINE_CORE_DEAD):
+            self.received_engine_dead = True
             self.engine_dead = True
             raise EngineDeadError()
 

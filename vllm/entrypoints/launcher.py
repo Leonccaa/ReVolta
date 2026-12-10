@@ -98,8 +98,17 @@ async def serve_http(
     def signal_handler() -> None:
         shutdown_event.set()
 
-    async def dummy_shutdown() -> None:
-        pass
+    async def finish_shutdown(interrupted: bool = False) -> None:
+        if interrupted:
+            await server.shutdown()
+        if (
+            server.started
+            and engine_client is not None
+            and not envs.VLLM_KEEP_ALIVE_ON_ENGINE_DEATH
+            and (reason := engine_client.engine_core_failure)
+        ):
+            logger.error("%s", reason)
+            raise SystemExit(1)
 
     loop.add_signal_handler(signal.SIGINT, signal_handler)
     loop.add_signal_handler(signal.SIGTERM, signal_handler)
@@ -133,7 +142,7 @@ async def serve_http(
         if not server.started and engine_client is not None:
             # Uvicorn can return after a lifespan startup failure without raising.
             await shutdown_engine(False)
-        return dummy_shutdown()
+        return finish_shutdown()
     except asyncio.CancelledError:
         port = uvicorn_kwargs["port"]
         process = find_process_using_port(port)
@@ -145,7 +154,7 @@ async def serve_http(
                 " ".join(process.cmdline()),
             )
         logger.info("Shutting down FastAPI HTTP server.")
-        return server.shutdown()
+        return finish_shutdown(interrupted=True)
     finally:
         shutdown_task.cancel()
         watchdog_task.cancel()

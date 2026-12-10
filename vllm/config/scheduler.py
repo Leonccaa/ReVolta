@@ -122,6 +122,12 @@ class SchedulerConfig:
     NOTE: This is not currently configurable. It will be overridden by
     max_num_batched_tokens in case max multimodal embedding size is larger."""
 
+    main_step_buffer_tokens: int | None = Field(default=None, init=False)
+    """Rows of the main path's per-token buffers: VllmConfig.main_step_max_tokens()
+    when VllmConfig is built, as models and the runner read it to size those
+    buffers. Set by VllmConfig; it stays when start-up later lowers the CUDA graph
+    capture sizes or turns the prefill lane off."""
+
     encoder_cache_size: int | None = Field(default=None, ge=1)
     """Multimodal encoder cache size in tokens, only used in V1, or None to
     derive it from `max_num_batched_tokens`.
@@ -249,11 +255,10 @@ class SchedulerConfig:
         # Their shapes are captured in compiled graphs.
         factors.append(self.max_num_seqs)
 
-        # The main path's per-token buffers are sized by its step
-        # (VllmConfig.main_step_max_tokens: max_num_scheduled_tokens with the
-        # prefill lane on), and compiled graphs capture their shapes: a lane-on
-        # and a lane-off instance must not load each other's graphs.
-        factors.append(self.max_num_scheduled_tokens)
+        # Compiled graphs capture the shapes of the main path's per-token
+        # buffers, which the prefill lane makes smaller than
+        # max_num_batched_tokens.
+        factors.append(self.main_step_buffer_tokens)
 
         hash_str = safe_hash(str(factors).encode(), usedforsecurity=False).hexdigest()
         return hash_str

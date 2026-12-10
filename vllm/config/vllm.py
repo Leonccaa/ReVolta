@@ -3883,6 +3883,10 @@ class VllmConfig:
                 ),
             )
 
+        # The compile-cache key hashes what the main path's buffers are sized
+        # by now (SchedulerConfig.main_step_buffer_tokens).
+        self.scheduler_config.main_step_buffer_tokens = self.main_step_max_tokens()
+
     def update_sizes_for_sequence_parallelism(self, possible_sizes: list) -> list:
         # remove the sizes that not multiple of tp_size when
         # enable sequence parallelism

@@ -68,10 +68,3 @@ def test_failed_write_keeps_previous_index(tmp_path, monkeypatch):
         mgr.save_to_file()
 
     assert index.read_text() == before
-
-
-def test_truncated_index_is_ignored(tmp_path):
-    (tmp_path / "vllm_compile_cache.py").write_text("{   ((1, 8), 0, 'noop'): 'arti")
-    mgr = _manager()
-    mgr.initialize_cache(str(tmp_path))
-    assert mgr.cache == {}

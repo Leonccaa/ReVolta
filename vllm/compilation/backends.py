@@ -207,20 +207,7 @@ class CompilerManager:
                 # we use ast.literal_eval to parse the data
                 # because it is a safe way to parse Python literals.
                 # do not use eval(), it is unsafe.
-                text = f.read()
-            try:
-                cache = ast.literal_eval(text)
-            except (SyntaxError, ValueError) as e:
-                # A partial file left by an older, non-atomic writer that was
-                # killed mid-write. Start with an empty index; the artifacts
-                # are recompiled and the index is rewritten atomically.
-                logger.warning(
-                    "Ignoring unreadable compile cache index %s (%s); "
-                    "graphs will be recompiled.",
-                    self.cache_file_path,
-                    e,
-                )
-                cache = {}
+                cache = ast.literal_eval(f.read())
 
             def check_type(value: Any, ty: type) -> None:
                 if not isinstance(value, ty):

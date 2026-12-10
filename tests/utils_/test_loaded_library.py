@@ -110,6 +110,8 @@ def test_cudart_default_runtime(monkeypatch, request, soname_available):
     torchvision_path = "/torchvision.libs/libcudart-abc123.so.12"
     torch_runtime = Mock(_handle=1)
     torchvision_runtime = Mock(_handle=2)
+    torch_path = "/torch/lib/libcudart.so.12"
+    torch_runtime_by_path = Mock(_handle=1)
 
     def open_library(name, mode=ctypes.DEFAULT_MODE):
         if name == soname:
@@ -117,8 +119,10 @@ def test_cudart_default_runtime(monkeypatch, request, soname_available):
             if not soname_available:
                 raise OSError("runtime not loaded by soname")
             return torch_runtime
-        assert name == torchvision_path
         assert mode == ctypes.DEFAULT_MODE
+        if name == torch_path:
+            return torch_runtime_by_path
+        assert name == torchvision_path
         return torchvision_runtime
 
     load = Mock(side_effect=open_library)
@@ -143,10 +147,12 @@ def test_cudart_default_runtime(monkeypatch, request, soname_available):
         assert automatic.funcs["cudaMalloc"] is torch_runtime.cudaMalloc
         assert automatic.funcs["cudaMalloc"] is not explicit.funcs["cudaMalloc"]
         find.assert_not_called()
-        torch_runtime.cudaGetLastError.return_value = 1
-        assert automatic.cudaGetLastError() == 1
         assert CudaRTLibrary().funcs is automatic.funcs
         assert load.call_count == 2
+        # Another CDLL object for the same loaded library shares the bindings.
+        by_path = CudaRTLibrary(torch_path)
+        assert by_path.lib is not torch_runtime
+        assert by_path.funcs is automatic.funcs
     else:
         assert automatic.lib is torchvision_runtime
         assert automatic.funcs is explicit.funcs

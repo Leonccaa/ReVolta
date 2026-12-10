@@ -249,6 +249,12 @@ class SchedulerConfig:
         # Their shapes are captured in compiled graphs.
         factors.append(self.max_num_seqs)
 
+        # The main path's per-token buffers are sized by its step
+        # (VllmConfig.main_step_max_tokens: max_num_scheduled_tokens with the
+        # prefill lane on), and compiled graphs capture their shapes: a lane-on
+        # and a lane-off instance must not load each other's graphs.
+        factors.append(self.max_num_scheduled_tokens)
+
         hash_str = safe_hash(str(factors).encode(), usedforsecurity=False).hexdigest()
         return hash_str
 

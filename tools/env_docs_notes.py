@@ -207,7 +207,7 @@ NOTES: dict[str, dict[str, str]] = {
     "VLLM_WORKER_MALLOC_MMAP_THRESHOLD": dict(
         section="deployment",
         since="0.3.0",
-        range="bytes; 0 = glibc default",
+        range="bytes, up to 2147483647; 0 = glibc default",
         tradeoff=(
             "Host allocations of at least this size in a multiprocessing GPU "
             "worker get their own mapping, returned to the system when "

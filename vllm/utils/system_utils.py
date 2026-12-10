@@ -195,6 +195,11 @@ def set_malloc_mmap_threshold(nbytes: int) -> bool:
     whether the threshold was set (glibc only)."""
     if nbytes <= 0 or "MALLOC_MMAP_THRESHOLD_" in os.environ:
         return False
+    if nbytes > 2**31 - 1:  # mallopt takes a C int; ctypes would truncate
+        raise ValueError(
+            f"VLLM_WORKER_MALLOC_MMAP_THRESHOLD must be at most {2**31 - 1}; "
+            f"got {nbytes}."
+        )
     import ctypes
 
     mallopt = getattr(ctypes.CDLL(None), "mallopt", None)

@@ -5,6 +5,8 @@ import os
 import tempfile
 from pathlib import Path
 
+import pytest
+
 from vllm.utils.system_utils import (
     _maybe_force_spawn,
     set_malloc_mmap_threshold,
@@ -36,3 +38,9 @@ def test_malloc_mmap_threshold_keeps_zero_and_operator_settings(monkeypatch):
     assert not set_malloc_mmap_threshold(0)
     monkeypatch.setenv("MALLOC_MMAP_THRESHOLD_", "131072")
     assert not set_malloc_mmap_threshold(1 << 20)
+
+
+def test_malloc_mmap_threshold_refuses_what_a_c_int_cannot_hold(monkeypatch):
+    monkeypatch.delenv("MALLOC_MMAP_THRESHOLD_", raising=False)
+    with pytest.raises(ValueError, match="VLLM_WORKER_MALLOC_MMAP_THRESHOLD"):
+        set_malloc_mmap_threshold(1 << 32)

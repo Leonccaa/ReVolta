@@ -6,6 +6,7 @@ convenient for use when we just need to call a few functions.
 """
 
 import ctypes
+import os
 from dataclasses import dataclass
 from typing import Any
 
@@ -36,6 +37,26 @@ class Function:
     name: str
     restype: Any
     argtypes: list[Any]
+
+
+def clear_torch_cuda_last_error() -> None:
+    """Clear the last error of the CUDA runtime torch uses.
+
+    A failed runtime call made through ``torch.cuda.cudart()`` (which has no
+    cudaGetLastError) leaves its error as the thread's last error, and torch's
+    next kernel launch check raises it as its own. CudaRTLibrary may load
+    another copy (a wheel can bundle a renamed libcudart), so this opens the
+    runtime by soname, only if already loaded. A statically linked runtime
+    has nothing to share and is left alone.
+    """
+    major = (torch.version.cuda or "").split(".")[0]
+    if not major:
+        return
+    try:
+        lib = ctypes.CDLL(f"libcudart.so.{major}", mode=os.RTLD_NOLOAD)
+    except OSError:
+        return
+    lib.cudaGetLastError()
 
 
 class CudaRTLibrary:

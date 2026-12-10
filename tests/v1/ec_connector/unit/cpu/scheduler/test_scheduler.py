@@ -39,6 +39,7 @@ class _Request:
 
     def __init__(self, features, request_id=None):
         self.mm_features = features
+        self.ec_transfer_params = None
         if request_id is None:
             _Request._counter += 1
             self.request_id = f"req_{_Request._counter}"
@@ -66,6 +67,7 @@ def _make_scheduler(
     *,
     ec_role: ECRole = "ec_both",
     tensor_parallel_size=1,
+    encoder_output_widths=None,
 ) -> ECCPUScheduler:
     region = ECSharedRegion(
         engine_id=str(uuid.uuid4()),
@@ -78,6 +80,7 @@ def _make_scheduler(
         create_ec_vllm_config(
             ec_role=ec_role,
             tensor_parallel_size=tensor_parallel_size,
+            encoder_output_widths=encoder_output_widths,
         )
     )
 
@@ -151,7 +154,7 @@ def test_connector_keys_on_identifier_not_mm_hash(monkeypatch):
     s.shutdown()
 
 
-def test_cpu_region_fifo_eviction(monkeypatch):
+def test_cpu_region_evicts_oldest_unused(monkeypatch):
     # Region holds exactly 2 one-block encodings.
     s = _make_scheduler(monkeypatch, num_blocks=2)
 
@@ -259,20 +262,21 @@ def _evictable(s: ECCPUScheduler, mm_hash: str) -> bool:
     return s._cache.get(mm_hash).evictable
 
 
-def test_ec_both_load_pin_holds_until_copy_completes(monkeypatch):
-    """An ec_both instance copies loads whole to the GPU: the pin is released
-    once every rank reports its copy, without waiting for a free."""
+def test_ec_both_load_stays_pinned_until_freed(monkeypatch):
+    """An ec_both instance keeps loads host resident, as a consumer does:
+    its copy report does not release the pin; freeing the entry from the GPU
+    encoder cache and the release report do."""
     s = _make_scheduler(monkeypatch, num_blocks=2)
     _seed_cached(s, "a", n_blocks=2)
     s.update_state_after_alloc(_Request([_Feature("a")]), 0)
     meta = s.build_connector_meta(scheduler_output=scheduler_step())
     (transfer_id,) = _load_ids(meta)
-    assert _can_evict(s, "b", 2) is False
-    assert s.has_pending_push_work() is True
-
     s.update_connector_output(_WorkerOutput(loads=[transfer_id]))
-    assert s.has_pending_push_work() is False
-    assert _can_evict(s, "c", 2) is True
+    assert _evictable(s, "a") is False
+
+    assert _free(s, "a") == [transfer_id]
+    s.update_connector_output(_WorkerOutput(loads=[transfer_id]))
+    assert _evictable(s, "a") is True
     s.shutdown()
 
 
@@ -623,3 +627,212 @@ def test_lane_loads_nothing_without_a_consumer_or_a_ready_output(monkeypatch):
     consumer = _make_scheduler(monkeypatch, ec_role="ec_consumer")
     assert consumer.build_lane_meta(_Request([_at("b", 0, 10)]), 0, 100) is None
     consumer.shutdown()
+
+
+def _image(mm_hash, offset, length):
+    feature = _Feature(mm_hash, length=length)
+    feature.mm_position = _Pos(offset, length)
+    return feature
+
+
+def test_lru_eviction_keeps_the_entry_a_load_used(monkeypatch):
+    """A and B are ready, A older; a load of A makes it the most recent, so
+    a new save evicts B."""
+    s = _make_scheduler(monkeypatch, num_blocks=2)
+    for h in ("A", "B"):
+        _seed_cached(s, h, n_blocks=1)
+    s.update_state_after_alloc(_Request([_Feature("A")]), 0)
+    (transfer_id,) = _load_ids(s.build_connector_meta(scheduler_step()))
+    _free(s, "A")
+    s.update_connector_output(_WorkerOutput(loads=[transfer_id]))
+
+    assert _can_evict(s, "C", 1) is True
+    assert s.has_cache_item("A") is True
+    assert s.has_cache_item("B") is False
+    s.shutdown()
+
+
+def test_can_admit_counts_whole_entries_of_adjacent_images(monkeypatch):
+    """Two adjacent images that one step reaches (the end of one, the start
+    of the next) need both outputs whole: each fits the region alone, both
+    do not, so the request waits instead of failing; it is admitted once a
+    pin is released."""
+    s = _make_scheduler(monkeypatch, num_blocks=8)
+    _seed_cached(s, "held", n_blocks=3)
+    s.update_state_after_alloc(_Request([_Feature("held")]), 0)
+    (transfer_id,) = _load_ids(s.build_connector_meta(scheduler_step()))
+    # Five blocks are available; the request needs 3 + 3, counted once for
+    # the repeated image.
+    req = _Request([_image("x", 0, 3), _image("y", 3, 3), _image("x", 6, 3)])
+    assert s.can_admit(_Request([_image("x", 0, 3)]), 0) is True
+    s.build_connector_meta(scheduler_step())  # A new step, no reservation.
+    assert s.can_admit(req, 0) is False
+    assert s.take_unavailable_requests() == set()
+    s.build_connector_meta(scheduler_step())  # A new step, nothing refused.
+    # From token 6 on only the repeated x remains.
+    assert s.can_admit(req, 6) is True
+
+    _free(s, "held")
+    s.update_connector_output(_WorkerOutput(loads=[transfer_id]))
+    assert s.can_admit(req, 0) is True
+    s.shutdown()
+
+
+def test_can_admit_counts_own_cached_entries_as_taken(monkeypatch):
+    """An output already in the region needs no new blocks, but they are no
+    longer free to evict for the request's other outputs; outputs being
+    written are not available at all."""
+    s = _make_scheduler(monkeypatch, num_blocks=8)
+    _seed_cached(s, "x", n_blocks=4)
+    s._cache.alloc("writing", 2, (2, _BS // s._dtype.itemsize))
+    req = _Request([_image("x", 0, 4), _image("y", 4, 3)])
+    assert s.can_admit(req, 0) is False
+    s.build_connector_meta(scheduler_step())  # A new step, nothing refused.
+    assert s.can_admit(_Request([_image("x", 0, 4), _image("y", 4, 2)]), 0) is True
+    s.shutdown()
+
+
+def test_save_is_not_readable_until_its_copy_completes(monkeypatch):
+    """A saved output becomes ready only once the save rank reports its
+    copy: before that a request reaching it loads nothing and the entry is
+    not evicted."""
+    s = _make_scheduler(monkeypatch, num_blocks=2)
+    req = _Request([_Feature("a", length=2)])
+    s.update_state_after_alloc(req, 0)
+    assert "a" in s.build_connector_meta(scheduler_step()).saves
+
+    s.update_state_after_alloc(_Request([_Feature("a", length=2)]), 0)
+    assert s.build_connector_meta(scheduler_step()).loads == {}
+    assert s.has_cache_item("a") is False
+    assert _can_evict(s, "b", 2) is False
+
+    s.update_connector_output(_WorkerOutput(saves=["a"]))
+    s.update_state_after_alloc(_Request([_Feature("a", length=2)]), 0)
+    assert "a" in s.build_connector_meta(scheduler_step()).loads
+    s.shutdown()
+
+
+def test_unmeasured_modality_passes_through_uncached(monkeypatch):
+    """With video limited to 0 and --enable-mm-embeds, video embedding inputs
+    are valid, but the producer measured no video width: they pass through
+    uncached instead of failing the request."""
+    s = _make_scheduler(monkeypatch, encoder_output_widths={"image": 32})
+    video = _Feature("v", length=2)
+    video.modality = "video"
+    req = _Request([video, _image("i", 2, 2)])
+    assert s.can_admit(req, 0) is True
+    assert s.ensure_cache_available(req, 0) is True
+    assert s.take_unavailable_requests() == set()
+    s.update_state_after_alloc(req, 0)
+    s.update_state_after_alloc(req, 1)
+    assert set(s.build_connector_meta(scheduler_step()).saves) == {"i"}
+    s.shutdown()
+
+
+def _held(s: ECCPUScheduler, n_blocks: int) -> None:
+    """Pin ``n_blocks`` of the region under a load the encoder cache holds."""
+    _seed_cached(s, "held", n_blocks=n_blocks)
+    s.update_state_after_alloc(_Request([_Feature("held")]), 0)
+    s.build_connector_meta(scheduler_step())
+
+
+def test_can_admit_reserves_what_it_admits_for_the_step(monkeypatch):
+    """Two requests each need 3 blocks and 4 are free: one step admits only
+    the first. A request admitted but not scheduled gives its reservation
+    back at the end of the step."""
+    s = _make_scheduler(monkeypatch, num_blocks=8)
+    _held(s, 4)
+    first = _Request([_image("a", 0, 3)])
+    second = _Request([_image("b", 0, 3)])
+    assert s.can_admit(first, 0) is True
+    assert s.can_admit(second, 0) is False
+    s.build_connector_meta(scheduler_step())
+    assert s.can_admit(second, 0) is True
+    s.shutdown()
+
+
+def test_admitted_save_turns_its_reservation_into_blocks(monkeypatch):
+    """The main path's local encode allocates its save in
+    update_state_after_alloc: the reservation becomes those blocks, counted
+    once. The other request is judged on what is left, in the next step
+    too, until the save is ready and evictable."""
+    s = _make_scheduler(monkeypatch, num_blocks=8)
+    _held(s, 4)
+    first = _Request([_image("a", 0, 3)])
+    assert s.can_admit(first, 0) is True
+    s.update_state_after_alloc(first, 0)
+    # One block is left, not reserved twice.
+    assert s.can_admit(_Request([_image("c", 0, 1)]), 0) is True
+    second = _Request([_image("b", 0, 3)])
+    assert s.can_admit(second, 0) is False
+    assert "a" in s.build_connector_meta(scheduler_step()).saves
+    assert s.can_admit(second, 0) is False
+    s.build_connector_meta(scheduler_step())
+    s.update_connector_output(_WorkerOutput(saves=["a"]))
+    assert s.can_admit(second, 0) is True
+    s.shutdown()
+
+
+def test_refused_request_holds_back_later_ones_needing_blocks(monkeypatch):
+    """A large request does not fit: a later small one that would fit waits
+    behind it for the step, and neither reserves anything. Requests needing
+    no new blocks (text only, a region hit, a runner hit) are admitted."""
+    s = _make_scheduler(monkeypatch, num_blocks=8)
+    _held(s, 4)
+    _seed_cached(s, "hit", n_blocks=1)
+    s.bind_encoder_cache_query(
+        lambda req, i: req.mm_features[i].mm_position.get_num_embeds()
+        if req.mm_features[i].identifier == "runner"
+        else None
+    )
+    large = _Request([_image("large", 0, 5)])
+    small = _Request([_image("small", 0, 1)])
+    assert s.can_admit(large, 0) is False
+    assert s.can_admit(small, 0) is False
+    assert s._reserved == {}
+    assert s.can_admit(_Request([]), 0) is True
+    assert s.can_admit(_Request([_image("hit", 0, 1)]), 0) is True
+    assert s.can_admit(_Request([_image("runner", 0, 2)]), 0) is True
+    s.build_connector_meta(scheduler_step())
+    # The next step judges again from the head of the queue.
+    assert s.can_admit(small, 0) is True
+    s.shutdown()
+
+
+def test_large_request_is_admitted_before_later_small_ones(monkeypatch):
+    """Small requests cannot keep taking the room a large one waits for:
+    once the pins are released, the large request is admitted first and
+    the small one waits for what is left."""
+    s = _make_scheduler(monkeypatch, num_blocks=8)
+    _seed_cached(s, "held", n_blocks=4)
+    s.update_state_after_alloc(_Request([_Feature("held")]), 0)
+    (transfer_id,) = _load_ids(s.build_connector_meta(scheduler_step()))
+    large = _Request([_image("large", 0, 7)])
+    small = _Request([_image("small", 0, 2)])
+
+    def step():
+        """Judge the queue in arrival order; allocate what is admitted."""
+        admitted = []
+        for req in (large, small):
+            if s.can_admit(req, 0):
+                s.update_state_after_alloc(req, 0)
+                admitted.append(req)
+        s.build_connector_meta(scheduler_step())
+        return admitted
+
+    assert step() == []
+    _free(s, "held")
+    s.update_connector_output(_WorkerOutput(loads=[transfer_id]))
+    assert step() == [large]
+    s.shutdown()
+
+
+def test_lane_save_turns_its_reservation_into_blocks(monkeypatch):
+    s = _make_scheduler(monkeypatch, num_blocks=8)
+    _held(s, 4)
+    first = _Request([_image("a", 0, 3)])
+    assert s.can_admit(first, 0) is True
+    meta = s.build_lane_meta(first, 0, 3)
+    assert meta is not None and "a" in meta.saves
+    assert s.can_admit(_Request([_image("c", 0, 1)]), 0) is True
+    s.shutdown()

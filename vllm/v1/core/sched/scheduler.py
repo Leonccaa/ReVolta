@@ -2333,6 +2333,14 @@ class Scheduler(SchedulerInterface):
 
     def _is_waiting_kv_holder(self, request: Request) -> bool:
         """A waiting request that holds KV and can run without a lookup."""
+        if (
+            self.kv_cache_manager.admission_ledger is None
+            and not self.kv_cache_manager.holds_blocks(request.request_id)
+        ):
+            # Without the ledger ask the KV cache manager directly: encode-only
+            # lane jobs, new arrivals and requests whose blocks were freed on
+            # preemption hold none.
+            return False
         if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
             return request.request_id in self.finished_recving_kv_req_ids
         if request.status == RequestStatus.WAITING_FOR_LANE:
@@ -2345,7 +2353,9 @@ class Scheduler(SchedulerInterface):
         )
 
     def _has_waiting_kv_holder(self, blocked: Request) -> bool:
-        if self.kv_cache_manager.admission_ledger is None:
+        # Without the long-context ledger only lane prefills count: the
+        # arrival-order queue choice can put a request before one.
+        if self.kv_cache_manager.admission_ledger is None and self.lane is None:
             return False
         return any(
             peer is not blocked and self._is_waiting_kv_holder(peer)
@@ -3387,6 +3397,21 @@ class Scheduler(SchedulerInterface):
 
     def _select_waiting_queue_for_scheduling(self) -> RequestQueue | None:
         if self.policy == SchedulingPolicy.FCFS:
+            if (
+                self.ec_connector is not None
+                and self.ec_connector.is_consumer
+                and type(self.ec_connector).can_admit is not ECConnectorBase.can_admit
+                and self.waiting
+                and self.skipped_waiting
+            ):
+                # The EC connector admits requests to its host blocks in
+                # arrival order (can_admit): one preempted back to the waiting
+                # queue, or behind a text request there, goes before later
+                # ones that were skipped.
+                waiting_req = self.waiting.peek_request()
+                skipped_req = self.skipped_waiting.peek_request()
+                if waiting_req.arrival_time < skipped_req.arrival_time:
+                    return self.waiting
             return self.skipped_waiting or self.waiting or None
 
         # PRIORITY mode: compare queue heads when both queues are non-empty.

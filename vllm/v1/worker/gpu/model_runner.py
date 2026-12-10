@@ -704,6 +704,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         return get_kv_cache_spec(self.vllm_config)
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
+        if self.supports_mm_inputs and self.is_first_pp_rank:
+            # max_model_len is final here, also with --max-model-len -1.
+            self.model_state.encoder_runner.check_host_region(
+                self.vllm_config, MULTIMODAL_REGISTRY
+            )
         kv_cache_config = deepcopy(kv_cache_config)
         self.kv_cache_config = kv_cache_config
 

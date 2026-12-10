@@ -90,7 +90,7 @@ The count is checked when the request arrives, and it is the loosest of the limi
 - **Decode budget.** `VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES` counts original images before resizing; see [Request budgets](#request-budgets).
 - **Raw-media items.** `VLLM_MAX_MEDIA_REQUEST_ITEMS` (129) holds 128 images and 1 video.
 
-The count does not change the GPU memory profile. On an EC consumer with the ECCPUConnector it sizes the host region; see [encoder disaggregation](encoder-disaggregation.md).
+The count does not change the GPU memory profile. With the ECCPUConnector it sizes the host region; see [Encoder output cache in host memory](#encoder-output-cache-in-host-memory).
 
 The rest of this section is about other models.
 
@@ -164,6 +164,80 @@ When you need larger images or videos, raise the limits with the server-level `-
 ## Memory use
 
 The budgets limit admitted and retained media data; they are not a hard ceiling on process memory. Decoders and image conversion make temporary copies, and each concurrent request has its own budget. Image and video preprocessing runs in the API server process; see [System memory and storage](configuration.md#system-memory-and-storage) for a measured burst. Also bound HTTP request bodies, concurrent requests and process or container memory.
+
+<a id="single-item-size-limits"></a>
+
+## Single-item size limits
+
+Each image or video is encoded as one item. The vision encoder needs temporary memory that grows with the item's token count, on top of the item's output embeddings. When the prefill lane handles multimodal input (the default with the lane on), the lane runs every encoder pass, and the main path keeps no encoder memory. Start-up profiling sizes this memory for the largest item the configuration allows.
+
+An item's temporary memory fits inside memory that is already reserved, up to a limit. For the lane, the limit is the lane's forward activation peak. For the main path (lane off), the limit is the main forward peak. An item at or below this limit costs no KV cache. A larger item reduces the KV cache on every rank by the difference.
+
+Measured on V100 32 GB with 8,192-token prefill chunks, items from 1,024 to 16,384 tokens, images and video:
+
+| Model | Path | Forward peak per rank | Largest item with no KV cost | KV cost per extra 1,000 tokens |
+| --- | --- | ---: | ---: | ---: |
+| Qwen4-35B-A3B, TP2 | lane | 676 MiB | about 7,700 tokens | 87.5 MiB |
+| Qwen4-35B-A3B, TP2 | main (lane off) | 804 MiB | about 9,200 tokens | 87.5 MiB |
+| Qwen4-35B-A3B, TP4 | lane | 951 MiB | about 13,600 tokens | 69.9 MiB |
+| Qwen3.8 Flash-Next, TP4 | lane | 1,005 MiB | about 14,600 tokens | 68.9 MiB |
+| Qwen3.8 Flash-Next, TP4 | main (lane off) | 1,039 MiB | about 15,100 tokens | 68.9 MiB |
+
+Encoder temporary memory grows linearly with tokens, with no faster-growing term: about 87.5 MiB per 1,000 tokens per rank at TP2 and about 69 MiB at TP4. Images and video of the same token count take the same memory.
+
+The TP2 and TP4 Qwen4-35B-A3B rows differ in more than the tensor-parallel size: the TP2 run used NVFP4 weights and 4 sequences, the TP4 run FP8 weights and 16 sequences. The forward peaks therefore do not show the effect of TP alone.
+
+### Working out the limit for your setup
+
+1. Start once with the default item limits and read the forward peak per rank from the start-up log. Default items stay below the forward peak, so the logged peak is the forward peak. With the lane on, use the activation peak in the line `Prefill lane takes ... GiB from the KV cache on this rank (... GiB held, ... GiB activation peak beside the main forward)`. With the lane off, start with `VLLM_SM70_LOG_MEMORY_PEAKS=1` and use `torch peak increase` in the `Memory budget` line.
+2. Take the encoder's memory per 1,000 tokens from the table above for your TP size (about 87.5 MiB at TP2, about 69 MiB at TP4).
+3. The largest item with no KV cost is about forward peak / (MiB per 1,000 tokens) × 1,000 tokens. For example, Flash-Next TP4 with the lane on: 1,005 / 68.9 × 1,000 = about 14,600 tokens.
+4. A larger item takes (item tokens - that limit) / 1,000 × (MiB per 1,000 tokens) from the KV cache of every rank. For example, a 16,384-token item on Flash-Next TP4 with the lane on takes (16,384 - 14,600) / 1,000 × 68.9 = about 123 MiB per rank.
+
+The forward peak depends on the model, the chunk size and the batch settings. Check it again if you change `--max-num-batched-tokens`, `--max-num-seqs` or the lane's chunk size.
+
+### Token count of an item
+
+Qwen4-35B-A3B and Flash-Next use 16 × 16 patches merged 2 × 2, and video frames in pairs:
+
+- image tokens = (width / 32) × (height / 32)
+- video tokens = (frames / 2) × (width / 32) × (height / 32) = total pixels of all frames / 2,048
+
+| Tokens | Image | Video (frames × frame size) |
+| ---: | --- | --- |
+| 1,024 | 1024 × 1024 (1 MP, the default limit) | 16 × 512 × 256, or 8 × 512 × 512 |
+| 2,048 | 2048 × 1024 | 16 × 512 × 512, or 8 × 1024 × 512 (the default limit: 4 MP over all frames) |
+| 4,096 | 2048 × 2048 | 16 × 1024 × 512, or 8 × 1024 × 1024 |
+| 8,192 | 4096 × 2048 | 16 × 1024 × 1024, or 8 × 2048 × 1024 |
+| 16,384 | 4096 × 4096 | 16 × 2048 × 1024, or 8 × 2048 × 2048 |
+
+### Raising the limits
+
+The defaults (1,024-token images, 2,048-token video) cost no KV cache in any configuration above. Items up to 4,096 tokens (2048 × 2048 images, 16 × 1024 × 512 video) cost none in any of them either; at TP4, items up to 8,192 tokens cost none. To raise the limits, set `max_pixels` per modality, for example:
+
+```bash
+--mm-processor-kwargs '{"images_kwargs": {"max_pixels": 16777216}, "videos_kwargs": {"max_pixels": 33554432}}'
+--media-io-kwargs '{"video": {"num_frames": 16}}'
+```
+
+The video `max_pixels` counts all frames together. Items above the limit in the table still work, but each extra 1,000 tokens takes the KV cost in the table from every rank, and the encoder cache grows to hold the largest item.
+
+## Encoder output cache in host memory
+
+Flash-Next and Qwen4-35B-A3B keep the encoder outputs of images and video in a host memory region of the ECCPUConnector unless you set `--ec-transfer-config`, or turn off both images and video (`--language-model-only`, or limits of 0). The default caches only this server's own outputs: it does not turn on `--enable-mm-embeds`, and embedding inputs still need their tensors. A single server is an `ec_both` instance without a remote peer (no NIXL): an image seen again, in a later turn or another request, is loaded from the region instead of being encoded again, and each step copies only the rows it uses to the GPU. The default has the region size and transfer role of starting with the following; the explicit setting also accepts metadata-only embedding inputs, which the default does not:
+
+```bash
+--ec-transfer-config '{"ec_connector": "ECCPUConnector", "ec_role": "ec_both", "ec_connector_extra_config": {"ec_cpu_bytes": 4294967296}}'
+```
+
+`ec_cpu_bytes` defaults to the encoder outputs of one prompt of `--max-model-len` tokens, rounded up to whole GiB, plus 1 GiB: about 4 GiB for Flash-Next at 512K (one 512K prompt takes about 2.5 GiB). This is a provisional value until the re-encoding rate and memory use are measured on hardware.
+
+- **Larger** keeps outputs longer, so fewer images are encoded again, and takes more host memory for as long as the server runs. Outputs are evicted least recently used first.
+- **Smaller** encodes images again more often. The region must hold the outputs of one request of the full context, plus the encoder cache tokens (`--encoder-cache-size`, by default the batched-token budget) whose outputs stay pinned until the GPU encoder cache evicts them, each output in whole blocks. Every encoder output token takes a prompt position, so one request has at most `--max-model-len` of them, however large its images or videos are. The default `ec_cpu_bytes` meets this with the default encoder cache; with a larger `--encoder-cache-size` it may not, so size the region from the error. An explicit smaller region is refused even if your images are small, so lower `--max-model-len` or `--encoder-cache-size` instead. The server refuses to start below that and gives the size it needs, also with `--skip-mm-profiling`; with `--max-model-len -1` it checks the final context length. It also refuses a region larger than the available host memory (`VLLM_HOST_MEMORY_PREFLIGHT=warn` or `off` turns this into a warning or skips it).
+- **Shared memory:** the region is a file in `/dev/shm` (tmpfs), filled whole at startup. `/dev/shm` must hold it together with the shared memory already in use, such as the Host KV pool; the startup check does not look at `/dev/shm`. Docker gives a container 64 MiB of `/dev/shm` by default, so the server fails while filling the region: set `--shm-size` (or `--ipc=host`) to cover all of them.
+- A request waits, instead of failing, while the outputs of the requests running beside it leave no room for its own. When requests wait both in the queue and beside it, the scheduler first takes the one of the two queue heads that arrived earlier, text-only requests included; this does not promise a strict global arrival order. With `--scheduling-policy priority` the heads are compared by priority first.
+
+`mm_processor_cache_gb` (default 4) is a separate cache of preprocessed inputs and is not changed. An `--ec-transfer-config` you set is used as is; see [encoder disaggregation](encoder-disaggregation.md) for the other roles.
 
 ## libmtmd for CPU encoder-only instances
 

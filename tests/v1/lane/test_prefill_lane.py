@@ -5,6 +5,7 @@
 import contextlib
 import threading
 import time
+import weakref
 from types import SimpleNamespace
 from typing import Any
 
@@ -205,6 +206,26 @@ def test_jobs_run_in_order_on_one_thread_inside_the_scope():
     assert seen == list(range(20))
     assert report.finished == set(range(20)) and not report.failed
     assert not rt.take_report()
+
+
+def test_a_finished_job_is_not_kept_while_the_lane_waits():
+    # A job's request carries its images: once the job is done and the lane
+    # waits for the next one, nothing on the lane thread may still hold it.
+    class Request:
+        pass
+
+    rt = _runtime()
+    request = Request()
+    gone = weakref.ref(request)
+    rt.submit(0, _whole(lambda r: None, request))
+    del request
+    finished = _wait_all(rt, 1).finished
+    deadline = time.monotonic() + 10
+    while gone() is not None and time.monotonic() < deadline:
+        time.sleep(0.01)
+    released = gone() is None
+    rt.shutdown()
+    assert finished == {0} and released
 
 
 def test_jobs_stopped_by_shutdown_are_not_errors(caplog_vllm):

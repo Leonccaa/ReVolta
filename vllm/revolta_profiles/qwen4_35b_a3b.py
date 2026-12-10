@@ -293,6 +293,7 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
 
         defaults = dict(qwen_qsa.COMMON_DEFAULTS)
         planar_kv = kv_cache_dtype in qwen_qsa.PLANAR_KV_DTYPES
+        tp2_graph_reserve = None
         quantization = getattr(model_config, "quantization", None)
         if revolta_profile.has_nvfp4_weights(model_config):
             defaults.update(qwen_qsa.NVFP4_DEFAULTS)
@@ -307,11 +308,9 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
                     )
                 )
                 if tensor_parallel_size == 2:
-                    defaults["VLLM_V2_CUDAGRAPH_MEM_MIB"] = str(
-                        _graph_reserve_tier(
-                            cls.TP2_MTP_PLANAR_KV_GRAPH_TIERS,
-                            max_cudagraph_capture_size,
-                        )
+                    tp2_graph_reserve = _graph_reserve_tier(
+                        cls.TP2_MTP_PLANAR_KV_GRAPH_TIERS,
+                        max_cudagraph_capture_size,
                     )
         elif quantization == "fp8" and speculative_method == "dflash":
             # Not measured with FP8 weights: the NVFP4 values, since the
@@ -352,6 +351,12 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
             nvlink_auto=cls.nvlink_auto_profile(model_config, interconnect_mode),
             hybrid_serving=hybrid_serving,
         )
+        if tp2_graph_reserve is not None:
+            # Kept under no_p2p too: two V100s on NCCL captured the same 0.29
+            # GiB with Host KV (graphs up to 16 tokens), where the profiled
+            # peak the reserve would fall back to was 0.10 GiB. Larger sizes
+            # were not measured on NCCL.
+            defaults["VLLM_V2_CUDAGRAPH_MEM_MIB"] = str(tp2_graph_reserve)
         return defaults
 
     @classmethod

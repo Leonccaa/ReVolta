@@ -95,9 +95,9 @@ in VllmConfig after KV resolution. A missing row leaves the variable
 untouched by the profile.
 
 The tiers were measured with graphs that call the custom all-reduce. When the
-frontend mode is `no_p2p` no row applies and the reserve is the profiled peak:
-the same Qwen4 FP8 MTP3 graphs took 0.84 GiB/GPU with NCCL against 0.48 GiB
-with the custom all-reduce.
+frontend mode is `no_p2p` no row applies except the Qwen4-35B TP2 row, and the
+reserve is the profiled peak: the same Qwen4 FP8 MTP3 graphs took 0.84 GiB/GPU
+with NCCL against 0.48 GiB with the custom all-reduce.
 
 | Models and condition | MiB/GPU | Source comment or measurement |
 | --- | ---: | --- |
@@ -109,7 +109,8 @@ with the custom all-reduce.
 | Qwen, admitted AWQ QPN or ModelOpt NVFP4 MTP with planar KV and no schedule | 600 | MTP4 measured 0.53 GiB with AWQ and 0.51 GiB with NVFP4. |
 | Same MTP with planar KV and a schedule, K < 5 | 705 | Dynamic MTP captured 0.64 GiB/rank with AWQ on TP4. |
 | Same MTP with planar KV and a schedule, K >= 5 | 800 | NVFP4 MTP5 DSD captured 0.73 GiB/rank on TP4. The global K sets the widest captured graph. |
-| Qwen4-35B, FP8 MTP with planar KV on TP4, frontend mode other than `no_p2p` | 600, 705 or 800, as for the three rows above | FP8 MTP3 with a schedule and the INT8 cache captured 0.48 GiB/rank on four PCIe V100s with the custom all-reduce (graphs up to 64 tokens); without a row the reserve was the 8192-token profile peak, 0.93 GiB. With NCCL (`no_p2p`) the same graphs took 0.84 GiB, so that mode, like TP2 (not measured), keeps the profiled peak. |
+| Qwen4-35B, ModelOpt NVFP4 MTP with planar KV on TP2, any frontend mode | 350 for capture sizes up to 16, else 1500 | Two V100s with the INT8 cache captured 0.22-0.23 GiB at four requests on the GPU cache and 0.29 GiB with Host KV (graphs up to 16 tokens); the default sizes took 1.34-1.39 GiB. On NCCL (`--disable-custom-all-reduce`, `no_p2p`) the same 16-token graphs took 0.29 GiB with Host KV, where the profiled peak was 0.10 GiB; larger sizes were not measured on NCCL. |
+| Qwen4-35B, FP8 MTP with planar KV on TP4, frontend mode other than `no_p2p` | 600, 705 or 800, as for the three rows above | FP8 MTP3 with a schedule and the INT8 cache captured 0.48 GiB/rank on four PCIe V100s with the custom all-reduce (graphs up to 64 tokens); without a row the reserve was the 8192-token profile peak, 0.93 GiB. With NCCL (`no_p2p`) the same graphs took 0.84 GiB, so that mode, like FP8 on TP2 (not measured), keeps the profiled peak. |
 | Hy4, API, any topology or supported KV | 384 | AWQ and NVFP4 acceptance environment. |
 
 [Reserve measurements](../../../vllm/revolta_profile.py#L113)

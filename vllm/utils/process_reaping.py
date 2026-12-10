@@ -15,9 +15,9 @@ from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
 
 _RECEIPT = struct.Struct("!Bd")
-# SIGKILL is asynchronous. After the first SIGKILL of a reap_processes() call,
-# allow at most this long, shared by every later SIGKILL of the same call, for
-# the kernel to finish the exits. It is on top of the caller's budget.
+# SIGKILL is asynchronous. After the last SIGKILL of a reap_processes() call,
+# allow at most this long for the kernel to finish the exits. It comes on top
+# of the latest original kill deadline and is not repeated per batch.
 _POST_KILL_WAIT_SECONDS = 1.0
 
 
@@ -92,18 +92,19 @@ def reap_processes(
     Return processes still alive after escalation; a signal is not a terminal
     observation and cannot authorize further resource cleanup.
 
-    SIGKILL is followed by a bounded wait for the exit, shared by the whole
-    call: the total time is the budget above plus at most one second.
+    Each process is killed at its own deadline; waiting for one never delays
+    another's signal. After the last SIGKILL the call waits at most one more
+    second for the killed processes to exit, so the total time is the latest
+    kill deadline plus at most one second.
     """
     retirements = retirements or {}
     started = time.monotonic() if started_at is None else started_at
     terminated: dict[int, float] = {}
     pending = list(procs)
-    unreaped: list[BaseProcess] = []
-    kill_deadline: float | None = None
+    killed: list[BaseProcess] = []
+    last_kill: float | None = None
     while pending:
         now = time.monotonic()
-        killed: list[BaseProcess] = []
         for proc in pending[:]:
             receipt = retirements.get(proc) if retirements else None
             if not proc.is_alive():
@@ -143,19 +144,19 @@ def reap_processes(
                 receipt.close()
             pending.remove(proc)
             killed.append(proc)
-        if killed:
-            # One post-kill deadline per call, set by the first SIGKILL; later
-            # batches do not restart it.
-            if kill_deadline is None:
-                kill_deadline = time.monotonic() + _POST_KILL_WAIT_SECONDS
-            for proc in killed:
-                proc.join(max(0.0, kill_deadline - time.monotonic()))
-            unreaped.extend(proc for proc in killed if proc.is_alive())
+            last_kill = time.monotonic()
         if pending:
             time.sleep(0.05)
-    # An early batch may have exited while later ones were waited for. Recheck
-    # without blocking or signalling, so only processes alive now are reported.
-    return [proc for proc in unreaped if proc.is_alive()]
+    if last_kill is not None:
+        # Poll without blocking, so killed processes that exit are reaped and
+        # only those still alive at the end are reported.
+        kill_deadline = last_kill + _POST_KILL_WAIT_SECONDS
+        while any(proc.is_alive() for proc in killed):
+            remaining = kill_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.05, remaining))
+    return [proc for proc in killed if proc.is_alive()]
 
 
 def process_reap_timeout(config: object) -> float:

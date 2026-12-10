@@ -131,6 +131,21 @@ def test_reap_shares_post_kill_budget(clock):
     assert 1 <= clock.now - killed_at < 1.25
 
 
+def test_late_batch_kill_still_gets_post_kill_wait(clock):
+    # A has no receipt: killed at about 108, exits at 108.3. B has an isolated
+    # receipt protecting it to 112: TERM then, killed at about 116, exits at
+    # 116.2. B's kill must still be followed by the post-kill wait.
+    a = Process(clock, exits_at=108.3)
+    b = Process(clock, exits_at=116.2)
+    retired = receipt(clock, isolated=True)
+
+    assert reaping.reap_processes([a, b], {b: retired}, reap_timeout=12) == []
+    assert [name for name, _ in a.signals] == ["term", "kill"]
+    assert [name for name, _ in b.signals] == ["term", "kill"]
+    assert 116 <= b.signals[-1][1] < 116.2
+    assert 116.2 <= clock.now < 116.3
+
+
 def test_early_unreaped_process_is_rechecked_before_return(clock):
     # A has no receipt and is killed at 108, but exits only at 110, after the
     # one-second post-kill wait. B is protected by its receipt until it exits
@@ -691,8 +706,10 @@ def test_unreaped_after_kill_blocks_executor_success(clock, reported, budget):
         executor.shutdown()
     assert process.is_alive()
     assert [name for name, _ in process.signals] == ["term", "kill"]
-    # The original budget plus at most the one-second post-kill wait.
-    assert clock.now <= 125 + 1 + 0.1
+    # The original kill deadline plus at most the one-second post-kill wait;
+    # the tolerance covers the 0.05 s polling of the TERM and KILL steps.
+    kill_deadline = 114 if reported and budget else 108
+    assert kill_deadline + 1 <= clock.now <= kill_deadline + 1 + 0.15
     with pytest.raises(teardown.ShutdownIncompleteError, match="remains unconfirmed"):
         executor.shutdown()
 

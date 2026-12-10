@@ -6136,6 +6136,43 @@ def test_ec_both_main_path_waits_for_a_job_that_only_encodes(make_ec_cpu_schedul
     _main_step(scheduler, request, loads={"image"})
 
 
+def test_ec_both_lane_writes_a_precomputed_embedding_of_an_unmeasured_modality(
+    make_ec_cpu_scheduler,
+):
+    """``--enable-mm-embeds`` with image=0: startup measures no image width,
+    so the width comes from the embedding the request carries. The job that
+    only encodes it saves it to the host region once, and the main path
+    loads it."""
+    scheduler, delegate = _ec_lane_scheduler(make_ec_cpu_scheduler, "ec_both")
+    scheduler.vllm_config.ec_transfer_config.mm_encoder_output_widths = {"video": 768}
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=200,
+        max_tokens=1,
+        prompt_logprobs=1,
+        mm_hashes_list=[["image"]],
+        mm_positions=[[PlaceholderRange(offset=100, length=4)]],
+    )
+    request.mm_features[0].data = MultiModalKwargsItem(
+        {
+            "image_embeds": MultiModalFieldElem(
+                data=torch.zeros(4, 768), field=MultiModalBatchedField()
+            )
+        }
+    )
+    scheduler.add_request(request)
+
+    output = _lane_step(scheduler)
+    (job,) = output.lane_jobs
+    assert job.handover == (0,)
+    assert set(job.ec_metadata.saves) == {"image"}
+    assert delegate._cache.get("image").shape == (4, 768)
+
+    _lane_report_step(scheduler, job.job_id, completed_saves=["image"])
+    _main_step(scheduler, request, loads={"image"})
+    assert request.is_finished()
+
+
 @pytest.mark.parametrize(
     "offset, prompt_logprobs, reads_end_input, lane_job, scheduled",
     [

@@ -691,18 +691,30 @@ class ECCPUScheduler:
         block_size = self._region.block_size_bytes
         return (size_bytes + block_size - 1) // block_size
 
+    @staticmethod
+    def _embeds_width(feature: "MultiModalFeatureSpec") -> int | None:
+        """Width of a precomputed embedding (``--enable-mm-embeds``) the
+        feature carries: the model passes it through as the encoder output."""
+        elem = feature.data.get(f"{feature.modality}_embeds") if feature.data else None
+        if elem is None or not isinstance(elem.data, torch.Tensor):
+            return None
+        return int(elem.data.shape[-1])
+
     def _caches(self, feature: "MultiModalFeatureSpec") -> bool:
-        """Whether this producer caches ``feature``'s output: only a modality
-        it measured at startup. One with a limit of 0 is not measured, and its
-        embedding inputs (``--enable-mm-embeds``) pass through uncached."""
+        """Whether this producer caches ``feature``'s output: a modality it
+        measured at startup, or a precomputed embedding. A modality with a
+        limit of 0 is not measured; its embedding inputs carry their width."""
         assert self._vllm_config.ec_transfer_config is not None
         widths = self._vllm_config.ec_transfer_config.mm_encoder_output_widths
-        return feature.modality in widths
+        return feature.modality in widths or self._embeds_width(feature) is not None
 
     def _producer_shape(self, feature: "MultiModalFeatureSpec") -> tuple[int, int]:
+        assert self._vllm_config.ec_transfer_config is not None
+        widths = self._vllm_config.ec_transfer_config.mm_encoder_output_widths
+        width = None if feature.modality in widths else self._embeds_width(feature)
         return (
             feature.mm_position.get_num_embeds(),
-            get_encoder_output_width(self._vllm_config, feature.modality),
+            width or get_encoder_output_width(self._vllm_config, feature.modality),
         )
 
     def _remote_load_spec(

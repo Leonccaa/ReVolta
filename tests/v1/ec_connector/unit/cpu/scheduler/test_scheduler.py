@@ -2,6 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import uuid
 
+import torch
+
 import vllm.distributed.ec_transfer.ec_connector.cpu.scheduler as sched_mod
 from tests.v1.ec_connector.unit.utils import create_ec_vllm_config, scheduler_step
 from vllm.config.ec_transfer import ECRole
@@ -12,6 +14,11 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
     ECSharedRegion,
 )
 from vllm.distributed.ec_transfer.ec_connector.cpu.scheduler import ECCPUScheduler
+from vllm.multimodal.inputs import (
+    MultiModalBatchedField,
+    MultiModalFieldElem,
+    MultiModalKwargsItem,
+)
 
 _N = 16
 _BS = 64
@@ -32,6 +39,7 @@ class _Feature:
         self.identifier = identifier if identifier is not None else mm_hash
         self.mm_position = _Pos(0, length)
         self.modality = "image"
+        self.data = None
 
 
 class _Request:
@@ -712,20 +720,28 @@ def test_save_is_not_readable_until_its_copy_completes(monkeypatch):
     s.shutdown()
 
 
-def test_unmeasured_modality_passes_through_uncached(monkeypatch):
+def test_unmeasured_modality_embedding_is_cached_at_its_own_width(monkeypatch):
     """With video limited to 0 and --enable-mm-embeds, video embedding inputs
-    are valid, but the producer measured no video width: they pass through
-    uncached instead of failing the request."""
+    are valid, but the producer measured no video width: the embedding the
+    request carries sizes the save, as a measured modality's width does."""
     s = _make_scheduler(monkeypatch, encoder_output_widths={"image": 32})
     video = _Feature("v", length=2)
     video.modality = "video"
+    video.data = MultiModalKwargsItem(
+        {
+            "video_embeds": MultiModalFieldElem(
+                data=torch.zeros(2, 64), field=MultiModalBatchedField()
+            )
+        }
+    )
     req = _Request([video, _image("i", 2, 2)])
     assert s.can_admit(req, 0) is True
     assert s.ensure_cache_available(req, 0) is True
     assert s.take_unavailable_requests() == set()
     s.update_state_after_alloc(req, 0)
     s.update_state_after_alloc(req, 1)
-    assert set(s.build_connector_meta(scheduler_step()).saves) == {"i"}
+    assert set(s.build_connector_meta(scheduler_step()).saves) == {"v", "i"}
+    assert s._cache.get("v").shape == (2, 64)
     s.shutdown()
 
 

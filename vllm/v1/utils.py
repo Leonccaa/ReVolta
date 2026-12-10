@@ -626,7 +626,7 @@ def shutdown(
             if (pid := proc.pid) is not None:
                 kill_process_tree(pid)
 
-        reap_processes(
+        unreaped = reap_processes(
             procs,
             retirements,
             reap_timeout=reap_timeout,
@@ -634,6 +634,11 @@ def shutdown(
             terminate_timeout=None,
             kill=kill,
         )
+        if unreaped:
+            logger.warning(
+                "Engine processes still alive after SIGKILL: %s",
+                ", ".join(f"{proc.name} (pid {proc.pid})" for proc in unreaped),
+            )
         return
 
     # Shutdown the process.

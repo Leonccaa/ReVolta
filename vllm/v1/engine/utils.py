@@ -240,8 +240,23 @@ class CoreEngineProcManager:
 
             for sentinel in died_sentinels:
                 proc = sentinel_to_proc.pop(cast(int, sentinel))
-                exitcode = proc.exitcode
-                if exitcode != 0 and not self.manager_stopped.is_set():
+                # WNOWAIT leaves the child's status available to shutdown().
+                try:
+                    info = os.waitid(
+                        os.P_PID,
+                        cast(int, proc.pid),
+                        os.WEXITED | os.WNOWAIT,
+                    )
+                except OSError:
+                    # Shutdown may already have reaped this child.
+                    continue
+                # A ready sentinel means the child is exiting, so this wait is
+                # short; WNOHANG could miss a status that is not yet waitable.
+                if (
+                    info is not None
+                    and (info.si_code != os.CLD_EXITED or info.si_status != 0)
+                    and not self.manager_stopped.is_set()
+                ):
                     self.failed_proc_name = proc.name
             if died_sentinels:
                 # Any engine exit currently triggers a shutdown. Future

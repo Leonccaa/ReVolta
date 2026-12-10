@@ -15,6 +15,8 @@ from multiprocessing.connection import Connection
 from multiprocessing.process import BaseProcess
 
 _RECEIPT = struct.Struct("!Bd")
+# SIGKILL is asynchronous. Allow a bounded wait for the kernel to finish exit.
+_POST_KILL_WAIT_SECONDS = 1.0
 
 
 def notify_process_retired(
@@ -95,6 +97,7 @@ def reap_processes(
     unreaped: list[BaseProcess] = []
     while pending:
         now = time.monotonic()
+        killed: list[BaseProcess] = []
         for proc in pending[:]:
             receipt = retirements.get(proc) if retirements else None
             if not proc.is_alive():
@@ -118,27 +121,28 @@ def reap_processes(
                 deadline = max(deadline, receipt.retired_at + reap_timeout)
             if now < deadline:
                 continue
-            if terminate_timeout is None:
-                assert kill is not None
+            if terminate_timeout is not None:
+                if id(proc) not in terminated:
+                    proc.terminate()
+                    terminated[id(proc)] = now
+                    continue
+                if now < terminated[id(proc)] + terminate_timeout:
+                    continue
+            if kill is None:
+                assert terminate_timeout is not None
+                proc.kill()
+            else:
                 kill(proc)
-                if proc.is_alive():
-                    unreaped.append(proc)
-                if receipt is not None:
-                    receipt.close()
-                pending.remove(proc)
-            elif id(proc) not in terminated:
-                proc.terminate()
-                terminated[id(proc)] = now
-            elif now >= terminated[id(proc)] + terminate_timeout:
-                if kill is None:
-                    proc.kill()
-                else:
-                    kill(proc)
-                if proc.is_alive():
-                    unreaped.append(proc)
-                if receipt is not None:
-                    receipt.close()
-                pending.remove(proc)
+            if receipt is not None:
+                receipt.close()
+            pending.remove(proc)
+            killed.append(proc)
+        if killed:
+            # All signals are sent before joining against one shared deadline.
+            kill_deadline = time.monotonic() + _POST_KILL_WAIT_SECONDS
+            for proc in killed:
+                proc.join(max(0.0, kill_deadline - time.monotonic()))
+            unreaped.extend(proc for proc in killed if proc.is_alive())
         if pending:
             time.sleep(0.05)
     return unreaped

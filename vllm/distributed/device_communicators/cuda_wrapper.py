@@ -8,11 +8,11 @@ convenient for use when we just need to call a few functions.
 import ctypes
 import functools
 import os
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 
-# this line makes it possible to directly load `libcudart.so` using `ctypes`
-import torch  # noqa
+import torch
 
 import vllm.envs as envs
 from vllm.logger import init_logger
@@ -41,12 +41,11 @@ class Function:
 
 
 @functools.cache
-def _torch_cuda_get_last_error() -> Any:
+def _load_torch_cudart() -> ctypes.CDLL:
     assert torch.version.cuda is not None, "torch is not built with CUDA"
     major = torch.version.cuda.split(".")[0]
     # Only the copy already loaded under the runtime's soname: torch's.
-    lib = ctypes.CDLL(f"libcudart.so.{major}", mode=os.RTLD_NOLOAD)
-    return lib.cudaGetLastError
+    return ctypes.CDLL(f"libcudart.so.{major}", mode=os.RTLD_NOLOAD)
 
 
 def clear_torch_cuda_last_error() -> None:
@@ -54,12 +53,11 @@ def clear_torch_cuda_last_error() -> None:
 
     A failed runtime call made through ``torch.cuda.cudart()`` (which has no
     cudaGetLastError) leaves its error as the thread's last error, and torch's
-    next kernel launch check raises it as its own. CudaRTLibrary may load
-    another copy (a wheel can bundle a renamed libcudart), so the runtime is
-    opened by soname, only if already loaded, once per process; it raises
-    OSError if torch's runtime is not loaded under that name.
+    next kernel launch check raises it as its own. The runtime is opened by
+    soname only if already loaded. This raises OSError if torch's runtime
+    is not loaded under that name.
     """
-    _torch_cuda_get_last_error()()
+    _load_torch_cudart().cudaGetLastError()
 
 
 class CudaRTLibrary:
@@ -122,31 +120,33 @@ class CudaRTLibrary:
     # to avoid loading the same library multiple times
     path_to_library_cache: dict[str, Any] = {}
 
-    # class attribute to store the mapping from library path
-    #  to the corresponding dictionary
-    path_to_dict_mapping: dict[str, dict[str, Any]] = {}
+    # Soname and path lookups can refer to the same loaded library.
+    handle_to_dict_mapping: dict[int, dict[str, Any]] = {}
 
     def __init__(self, so_file: str | None = None):
-        if so_file is None:
-            so_file = find_loaded_library("libcudart")
-            if so_file is None:
-                # libcudart is not loaded in the current process, try hip
-                so_file = find_loaded_library("libamdhip64")
-                # should be safe to assume now that we are using ROCm
-                # as the following assertion should error out if the
-                # libhiprtc library is also not loaded
-                if so_file is None:
-                    so_file = envs.VLLM_CUDART_SO_PATH  # fallback to env var
-            assert so_file is not None, (
-                "libcudart is not loaded in the current process, "
-                "try setting VLLM_CUDART_SO_PATH"
-            )
-        if so_file not in CudaRTLibrary.path_to_library_cache:
-            lib = ctypes.CDLL(so_file)
-            CudaRTLibrary.path_to_library_cache[so_file] = lib
-        self.lib = CudaRTLibrary.path_to_library_cache[so_file]
+        lib = None
+        if so_file is None and torch.version.cuda is not None:
+            with suppress(OSError):
+                lib = _load_torch_cudart()
 
-        if so_file not in CudaRTLibrary.path_to_dict_mapping:
+        if lib is None:
+            if so_file is None:
+                so_file = (
+                    find_loaded_library("libcudart")
+                    or find_loaded_library("libamdhip64")
+                    or envs.VLLM_CUDART_SO_PATH
+                )
+                assert so_file is not None, (
+                    "libcudart is not loaded in the current process, "
+                    "try setting VLLM_CUDART_SO_PATH"
+                )
+            if so_file not in CudaRTLibrary.path_to_library_cache:
+                CudaRTLibrary.path_to_library_cache[so_file] = ctypes.CDLL(so_file)
+            lib = CudaRTLibrary.path_to_library_cache[so_file]
+        self.lib = lib
+
+        handle = self.lib._handle
+        if handle not in CudaRTLibrary.handle_to_dict_mapping:
             _funcs = {}
             for func in CudaRTLibrary.exported_functions:
                 f = getattr(
@@ -158,8 +158,8 @@ class CudaRTLibrary:
                 f.restype = func.restype
                 f.argtypes = func.argtypes
                 _funcs[func.name] = f
-            CudaRTLibrary.path_to_dict_mapping[so_file] = _funcs
-        self.funcs = CudaRTLibrary.path_to_dict_mapping[so_file]
+            CudaRTLibrary.handle_to_dict_mapping[handle] = _funcs
+        self.funcs = CudaRTLibrary.handle_to_dict_mapping[handle]
 
     def CUDART_CHECK(self, result: cudaError_t) -> None:
         if result != 0:

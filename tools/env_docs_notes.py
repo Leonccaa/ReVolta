@@ -204,6 +204,22 @@ NOTES: dict[str, dict[str, str]] = {
         ),
         metrics="",
     ),
+    "VLLM_WORKER_MALLOC_MMAP_THRESHOLD": dict(
+        section="deployment",
+        since="0.3.0",
+        range="bytes, 0 to 2147483647; 0 = glibc default",
+        tradeoff=(
+            "Host allocations of at least this size in a multiprocessing GPU "
+            "worker get their own mapping, returned to the system when "
+            "freed; each such allocation pays its page faults again. Over 40 "
+            "turns of a 300-image dialogue (Qwen3.8 Flash-Next, TP4) the TP "
+            "rank 0 worker's RSS grew by 477 MiB at 1 MiB against 1,513 MiB "
+            "with glibc's default. The Qwen QSA profiles set 1 MiB; set 0 for "
+            "glibc's behaviour. glibc leaves the threshold unchanged above "
+            "32 MiB."
+        ),
+        metrics="",
+    ),
     "VLLM_QWEN4EXP_PLE_HOST_GIB": dict(
         section="deployment",
         since="1Cat",

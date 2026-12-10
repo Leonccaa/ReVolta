@@ -65,6 +65,7 @@ from vllm.utils.system_utils import (
     _maybe_force_spawn,
     decorate_logs,
     get_mp_context,
+    set_malloc_mmap_threshold,
     set_process_title,
 )
 from vllm.utils.watch_dog import get_watch_dog, start_watch_dog
@@ -989,6 +990,14 @@ class WorkerProc:
         # Either SIGTERM or SIGINT will terminate the worker
         signal.signal(signal.SIGTERM, signal_handler)
         signal.signal(signal.SIGINT, signal_handler)
+        # Before the worker allocates: large host buffers it frees (decoded
+        # images, staging copies) go back to the system instead of staying
+        # resident in the heap (VLLM_WORKER_MALLOC_MMAP_THRESHOLD).
+        if set_malloc_mmap_threshold(envs.VLLM_WORKER_MALLOC_MMAP_THRESHOLD):
+            logger.debug(
+                "malloc mmap threshold set to %d bytes",
+                envs.VLLM_WORKER_MALLOC_MMAP_THRESHOLD,
+            )
 
         worker = None
         worker_failed = False

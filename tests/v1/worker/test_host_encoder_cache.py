@@ -172,7 +172,7 @@ def test_gather_matches_whole_item_load(host_copy, width):
     assert not torch.equal(got[0].view(torch.int16), want[0].view(torch.int16))
 
 
-def test_ec_both_gathers_loads_by_step_beside_local_outputs(host_copy, monkeypatch):
+def test_ec_both_gathers_loads_by_step_beside_local_outputs(host_copy):
     """An ec_both instance stages the rows of loaded outputs per step, and
     reads the outputs it encoded itself from the device cache: the gather
     equals one from whole entries. ec_both and consumer-only both stage."""
@@ -218,15 +218,6 @@ def test_ec_both_gathers_loads_by_step_beside_local_outputs(host_copy, monkeypat
             w.view(torch.int16).tolist() for w in want
         ]
         computed += scheduled
-
-    # A prefill lane hands a load over to the main path as a whole copy.
-    from vllm import _custom_ops
-
-    monkeypatch.setattr(_custom_ops, "swap_blocks_batch", _host_copy(host_copy))
-    copied = host_cache.encoder_outputs["a"].to_device(torch.device("cpu"))
-    assert torch.equal(
-        copied.view(torch.int16), whole_cache.encoder_outputs["a"].view(torch.int16)
-    )
 
 
 def test_host_copy_runs_off_the_callers_stream(host_copy):

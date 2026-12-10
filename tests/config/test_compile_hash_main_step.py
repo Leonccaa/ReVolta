@@ -1,46 +1,45 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""The rows of the main path's per-token buffers in the compile-cache hash.
+"""The rows of the main path's per-token buffers in the compile-cache key.
 
 With the prefill lane on, the main path's buffers are smaller than
 max_num_batched_tokens, and compiled graphs capture their shapes, so the key
-hashes the rows the buffers were sized with when VllmConfig was built. Start-up
-may later lower the CUDA graph capture sizes or turn the lane off; the buffers,
-and so the key, stay as they were.
+hashes the rows the buffers are sized with, fixed when VllmConfig is built.
 """
 
-import copy
-
 from vllm.config import VllmConfig
+from vllm.config.lane import PrefillLaneConfig
 from vllm.config.scheduler import SchedulerConfig
+from vllm.models.qwen4_exp.nvidia.model import _make_qwen38_decode_compile_config
 
 
-def _config() -> VllmConfig:
+def _config(lane_on: bool) -> VllmConfig:
     return VllmConfig(
         scheduler_config=SchedulerConfig.default_factory(
             max_num_batched_tokens=8192, max_num_seqs=16
-        )
+        ),
+        prefill_lane_config=PrefillLaneConfig(
+            enabled=lane_on, main_step_tokens=1200 if lane_on else None
+        ),
     )
 
 
-def test_buffer_rows_are_kept_from_build_time():
-    config = _config()
-    rows = config.scheduler_config.main_step_buffer_tokens
-    assert rows == config.main_step_max_tokens()
+def test_lane_on_and_off_decode_views_get_different_keys():
+    on, off = _config(True), _config(False)
+    assert (on.main_step_buffer_rows(), off.main_step_buffer_rows()) == (1200, 8192)
+    # The FULL decode view a lane-off instance compiles must not find the
+    # lane-on one's graphs, and the other way round.
+    view_on = _make_qwen38_decode_compile_config(on).scheduler_config
+    view_off = _make_qwen38_decode_compile_config(off).scheduler_config
+    assert view_on.compute_hash() != view_off.compute_hash()
+
+
+def test_start_up_changes_keep_the_buffer_rows():
+    config = _config(True)
     key = config.scheduler_config.compute_hash()
-    # What start-up changes later does not resize the buffers.
-    config.prefill_lane_config.enabled = not config.prefill_lane_config.enabled
+    # The lane dropped at start-up and smaller capture sizes do not resize the
+    # buffers already built.
+    config.prefill_lane_config.enabled = False
     config.compilation_config.max_cudagraph_capture_size = 16
-    assert config.scheduler_config.main_step_buffer_tokens == rows
+    assert config.main_step_buffer_rows() == 1200
     assert config.scheduler_config.compute_hash() == key
-
-
-def test_different_buffer_rows_get_different_keys():
-    config = _config()
-    keys = set()
-    for rows in (1200, 1201, 8192):
-        other = copy.copy(config)
-        other.scheduler_config = copy.copy(config.scheduler_config)
-        other.scheduler_config.main_step_buffer_tokens = rows
-        keys.add(other.compute_hash())
-    assert len(keys) == 3

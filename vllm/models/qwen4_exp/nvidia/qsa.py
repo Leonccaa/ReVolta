@@ -160,7 +160,7 @@ class Qwen4ExpQSAMetadataBuilder(FlashAttentionMetadataBuilder):
         )
         if self.replicated_draft:
             # Per token of the running runner's largest step.
-            max_tokens = scoped_max_tokens(vllm_config.main_step_max_tokens())
+            max_tokens = scoped_max_tokens(vllm_config.main_step_buffer_rows())
             self.draft_block_table_buffer: torch.Tensor | None = None
             self.draft_token_to_req = torch.empty(
                 max_tokens, dtype=torch.int32, device=device
@@ -1462,7 +1462,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         if self.sm70_qsa_prefill_page4:
             # The main path's step: a lane reserves its own (per thread).
-            qsa_prefill_page4_workspace(vllm_config.main_step_max_tokens(), 8192)
+            qsa_prefill_page4_workspace(vllm_config.main_step_buffer_rows(), 8192)
         # Host KV prefill in passes reads the hot pool without positions,
         # which the native readers need (forward_qsa_host).
         self._qsa_host_passes = host_kv.enabled and host_kv.prefill_gather == "passes"
@@ -1601,7 +1601,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         query_width = 1 if spec is None else spec.num_speculative_state_tokens() + 1
         # The main path's largest step; a prefill lane's copy of the top-k
         # buffer has a row for each token of its largest chunk.
-        max_tokens = vllm_config.main_step_max_tokens()
+        max_tokens = vllm_config.main_step_buffer_rows()
         self._qsa_gpu_history_reserve_rows = min(
             max_tokens,
             QSA_GPU_HISTORY_MAX_ROWS,

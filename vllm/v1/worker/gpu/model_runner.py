@@ -258,7 +258,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # The main path's largest step, fixed here (VllmConfig.
         # main_step_max_tokens), and the rows of this runner's per-token step
         # buffers: that step, or in a lane the lane's largest chunk.
-        self.main_step_tokens = vllm_config.main_step_max_tokens()
+        self.main_step_tokens = vllm_config.main_step_buffer_rows()
         self.max_step_tokens = scoped_max_tokens(self.main_step_tokens)
         self.max_num_reqs = self.scheduler_config.max_num_seqs
         self.is_encoder_decoder = self.model_config.is_encoder_decoder

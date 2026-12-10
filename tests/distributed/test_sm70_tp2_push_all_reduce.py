@@ -265,12 +265,11 @@ def _check_tp2_push(rank: int, rendezvous: str) -> None:
                 assert torch.equal(y2.cpu().view(torch.int16), e2.view(torch.int16))
         # The communicator's release order: unmap the peer banks on every
         # rank, meet, then free the local banks.
-        bank = car.Sm70Tp2PushBank(
-            communicator.tp2_peer_banks(), rank, torch.device("cuda", rank)
-        )
-        bank.unmap_peers()
+        owner = communicator.peer_bank_owner()
+        assert owner is not None
+        owner.unmap_peers()
         dist.barrier()
-        bank.free_own()
+        owner.free_own()
     finally:
         communicator.close()
         dist.destroy_process_group()

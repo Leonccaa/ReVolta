@@ -85,9 +85,6 @@ class CustomAllreducePeerBanks:
                 CustomAllreduce.free_shared_buffer(pointers, rank=self.rank)
 
 
-Sm70Tp2PushBank = CustomAllreducePeerBanks
-
-
 _EXPANDABLE_SEGMENTS_TRUE_PATTERN = re.compile(
     r"((?:^|,)\s*expandable_segments\s*:\s*)True(?=\s*(?:,|$))"
 )
@@ -1729,19 +1726,6 @@ class CustomAllreduce:
             return self.all_reduce(input_a + input_b, registered=False)
         return None
 
-    def tp2_peer_banks(self) -> list[list[int]]:
-        """The TP2 banks released by standalone callers in peer-bank order.
-
-        The TP2 push bank, and in the PCIe push mode also the meta and buffer
-        banks, which there are the only other banks the peer maps.
-        """
-        if self.tp2_push_buffer_ptrs is None:
-            return []
-        banks = [self.tp2_push_buffer_ptrs]
-        if self.interconnect_mode == "tp2_pex_p2p":
-            banks += [self.meta_ptrs, self.buffer_ptrs]
-        return banks
-
     def peer_bank_owner(self) -> "CustomAllreduce | None":
         # This op wraps cudaIpcCloseMemHandle, but only SM70 builds export it.
         if self.disabled or not hasattr(torch.ops._C, "sm70_ring_close_mem_handle"):
@@ -1778,16 +1762,14 @@ class CustomAllreduce:
                 ops.dispose(ptr)
             if self._peer_banks is not None:
                 return  # The communicator owns the remaining IPC teardown.
-            if self.interconnect_mode != "tp2_pex_p2p":
-                self.free_shared_buffer(self.meta_ptrs, rank=self.rank)
-                self.free_shared_buffer(self.buffer_ptrs, rank=self.rank)
+            self.free_shared_buffer(self.meta_ptrs, rank=self.rank)
+            self.free_shared_buffer(self.buffer_ptrs, rank=self.rank)
             if self.long_prefill_output_ptrs is not None:
                 self.free_shared_buffer(
                     self.long_prefill_output_ptrs,
                     rank=self.rank,
                 )
                 self.long_prefill_output_ptrs = None
-            # Standalone TP2 callers release the push bank via tp2_peer_banks().
             self.tp2_push_buffer_ptrs = None
             if self.sm70_tp4_push_buffer_ptrs is not None:
                 self.free_shared_buffer(self.sm70_tp4_push_buffer_ptrs, rank=self.rank)

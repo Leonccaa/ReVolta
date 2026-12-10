@@ -8,7 +8,7 @@ import weakref
 from contextlib import nullcontext
 from threading import Event, Thread
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -721,7 +721,7 @@ def test_peer_banks_are_freed_after_every_rank_unmaps(monkeypatch):
     comm.sm70_hc_prefill_peer = _peer_bank_owner("prefill", order)
     comm.sm70_hc_ll = _peer_bank_owner("hc_ll", order)
     comm.sm70_dcp2 = None
-    comm.sm70_tp2_push = _peer_bank_owner("tp2_push", order)
+    comm.ca_peer_banks = _peer_bank_owner("custom_ar", order)
     monkeypatch.setattr(
         ps.torch.distributed,
         "monitored_barrier",
@@ -732,64 +732,140 @@ def test_peer_banks_are_freed_after_every_rank_unmaps(monkeypatch):
     assert order == [
         "prefill.unmap",
         "hc_ll.unmap",
-        "tp2_push.unmap",
+        "custom_ar.unmap",
         "barrier:tp.gloo",
         "prefill.free",
         "hc_ll.free",
-        "tp2_push.free",
+        "custom_ar.free",
         "pynccl",
     ]
     assert comm.sm70_hc_prefill_peer is None and comm.sm70_hc_ll is None
-    assert comm.sm70_tp2_push is None
+    assert comm.ca_peer_banks is None
 
 
-def test_tp2_push_bank_unmaps_the_peer_and_frees_its_own(monkeypatch):
+def _stub_custom_ar_backends(monkeypatch, order):
+    from vllm.distributed.device_communicators import cuda_communicator as cuda_module
     from vllm.distributed.device_communicators import custom_all_reduce
 
-    order: list[str] = []
+    def close_peer(pointer):
+        order.append(f"close:{pointer}")
+
     monkeypatch.setattr(
         custom_all_reduce,
         "ops",
         SimpleNamespace(
-            sm70_ring_close_mem_handle=lambda ptr: order.append(f"close:{ptr}"),
+            dispose=lambda ptr: order.append("dispose"),
+            sm70_ring_close_mem_handle=close_peer,
             free_shared_buffer=lambda ptr: order.append(f"free:{ptr}"),
         ),
     )
-    bank = custom_all_reduce.Sm70Tp2PushBank(
-        [[11, 22], [33, 44]], 1, torch.device("cpu")
+    monkeypatch.setattr(
+        torch.ops._C, "sm70_ring_close_mem_handle", close_peer, raising=False
     )
-    bank.unmap_peers()
-    bank.free_own()
-    assert order == ["close:11", "close:33", "free:22", "free:44"]
+    monkeypatch.setattr(ps, "_ENABLE_CUSTOM_ALL_REDUCE", True)
+    monkeypatch.setattr(cuda_module, "is_symmetric_memory_enabled", lambda: False)
+    monkeypatch.setattr(
+        pynccl,
+        "PyNcclCommunicator",
+        lambda **kwargs: SimpleNamespace(destroy=lambda: None),
+    )
+    monkeypatch.setattr(
+        CudaCommunicator, "_log_all_reduce_backend_selection", lambda self: None
+    )
 
 
 @pytest.mark.parametrize("mode", ["tp2_pex_p2p", "nvlink"])
-def test_pcie_push_mode_hands_meta_and_buffer_to_the_peer_banks(monkeypatch, mode):
+def test_tp2_push_banks_follow_peer_bank_release_order(monkeypatch, mode):
     from vllm.distributed.device_communicators import custom_all_reduce
 
-    freed: list[int] = []
-    monkeypatch.setattr(
-        custom_all_reduce,
-        "ops",
-        SimpleNamespace(
-            dispose=lambda ptr: None,
-            free_shared_buffer=lambda ptr: freed.append(ptr),
-        ),
+    order: list[str] = []
+    cpu_group = Mock()
+    cpu_group.size.return_value = 2
+
+    def init_custom_ar(ar, group, device, **kwargs):
+        ar.disabled, ar._ptr, ar.rank, ar.device = False, 1, group.rank(), device
+        ar.interconnect_mode = mode
+        ar.meta_ptrs = [10, 11]
+        ar.buffer_ptrs = [20, 21]
+        ar.tp2_push_buffer_ptrs = [30, 31]
+        ar.sm70_tp4_push_buffer_ptrs = None
+        ar.sm70_tp8_hierarchical_push_buffer_ptrs = None
+        ar.long_prefill_output_ptrs = None
+
+    def barrier(*, group, timeout):
+        assert group is cpu_group
+        order.append("barrier")
+
+    _stub_custom_ar_backends(monkeypatch, order)
+    monkeypatch.setattr(custom_all_reduce.CustomAllreduce, "__init__", init_custom_ar)
+    monkeypatch.setattr(torch.distributed, "monitored_barrier", barrier)
+
+    for rank in range(2):
+        cpu_group.rank.return_value = rank
+        comm = CudaCommunicator(
+            cpu_group, unique_name="tp:0", global_ranks=[0, 1], global_world_size=2
+        )
+        comm.destroy()
+        peer = 1 - rank
+        assert order == [
+            "dispose",
+            f"close:{10 + peer}",
+            f"close:{20 + peer}",
+            f"close:{30 + peer}",
+            "barrier",
+            f"free:{10 + rank}",
+            f"free:{20 + rank}",
+            f"free:{30 + rank}",
+        ]
+        order.clear()
+
+
+@pytest.mark.parametrize("failure", [None, "barrier"])
+def test_custom_ar_tp4_banks_follow_peer_bank_release_order(monkeypatch, failure):
+    from vllm.distributed.device_communicators import custom_all_reduce
+
+    order: list[str] = []
+    cpu_group = Mock()
+    cpu_group.rank.return_value = 0
+    cpu_group.size.return_value = 4
+
+    def init_custom_ar(ar, group, device, **kwargs):
+        ar.disabled, ar._ptr, ar.rank, ar.device = False, 1, 0, device
+        ar.interconnect_mode = "nvlink"
+        ar.meta_ptrs = [10, 11, 12, 13]
+        ar.buffer_ptrs = [20, 21, 22, 23]
+        ar.sm70_tp4_push_buffer_ptrs = [30, 31, 32, 33]
+        ar.long_prefill_output_ptrs = [40, 41, 42, 43]
+        ar.sm70_tp8_hierarchical_push_buffer_ptrs = None
+
+    def barrier(*, group, timeout):
+        assert group is cpu_group
+        order.append("barrier")
+        if failure == "barrier":
+            raise RuntimeError("barrier failed")
+
+    _stub_custom_ar_backends(monkeypatch, order)
+    monkeypatch.setattr(custom_all_reduce.CustomAllreduce, "__init__", init_custom_ar)
+    monkeypatch.setattr(torch.distributed, "monitored_barrier", barrier)
+
+    comm = CudaCommunicator(
+        cpu_group, unique_name="tp:0", global_ranks=list(range(4)), global_world_size=4
     )
-    comm = custom_all_reduce.CustomAllreduce.__new__(custom_all_reduce.CustomAllreduce)
-    comm.disabled, comm._ptr, comm.rank = False, 1, 0
-    comm.interconnect_mode = mode
-    comm.meta_ptrs, comm.buffer_ptrs = [1, 2], [3, 4]
-    comm.tp2_push_buffer_ptrs = [5, 6]
-    comm.long_prefill_output_ptrs = None
-    comm.sm70_tp4_push_buffer_ptrs = None
-    comm.sm70_tp8_hierarchical_push_buffer_ptrs = None
-    pex = mode == "tp2_pex_p2p"
-    assert comm.tp2_peer_banks() == ([[5, 6], [1, 2], [3, 4]] if pex else [[5, 6]])
-    comm.close()
-    # In the PCIe push mode the communicator frees meta and buffer after
-    # every rank has unmapped them; NVLink keeps its existing close().
-    assert freed == ([] if pex else [1, 3])
+    ar = comm.ca_comm
+    if failure:
+        with pytest.raises(teardown.ShutdownError, match=f"{failure} failed"):
+            comm.destroy()
+    else:
+        comm.destroy()
+    ar.close()
+
+    expected = ["dispose"]
+    for base in (10, 20, 30, 40):
+        expected.extend(f"close:{base + peer}" for peer in (1, 2, 3))
+    expected.append("barrier")
+    if failure is None:
+        expected.extend(f"free:{ptr}" for ptr in (10, 20, 30, 40))
+    assert order == expected
 
 
 def test_peer_banks_stay_allocated_when_a_rank_misses_the_barrier(monkeypatch):

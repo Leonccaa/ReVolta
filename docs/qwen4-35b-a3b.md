@@ -308,6 +308,21 @@ export VLLM_SM70_INTERCONNECT=nccl
 - The schedule drafts 3 tokens at one request and 2 at two to four.
 - `--max-num-batched-tokens 1024` and one image without video keep the profiled activations small; long prompts prefill 1024 tokens per step.
 
+Two options give weight memory back to the KV cache. Both are off by default:
+
+- `--cpu-offload-gb 1 --cpu-offload-params embed_tokens` keeps the input embedding in pinned host memory, read in place over PCIe (UVA). The MTP drafter shares the embedding, so it reads the host copy too. This takes 0.47 GiB off each card at TP2 and leaves the results unchanged.
+- `VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING=` (set to empty) turns off the drafter's static vocabulary. The drafter then reads the main `lm_head` over the full vocabulary instead of its own 147,456-row FP16 copy, which gives back 0.28 GiB per card.
+
+Measured on the simulated budget, recipe as above with the lane off, RevBench-Accept prompts:
+
+| Options | Weights (GiB/card) | KV budget (GiB/card) | 1 request (tokens/s) | 4 requests (tokens/s) |
+|---|---|---|---|---|
+| none | 13.14 | 1.17 | 108.6 | 316.0 |
+| embedding in host memory | 12.66 | 1.66 | 107.8 | 322.3 |
+| both | 12.38 | 1.98 | 103.2 | 314.7 |
+
+Acceptance stayed about the same: 2.19 tokens per round at one request in all three rows, and 2.11–2.12 at four. The embedding costs no measurable speed. The full-vocabulary draft head adds about 1 ms per round at one request (5% slower); at four requests the difference is within noise.
+
 The memory reserved for CUDA graphs before the KV cache is sized follows the largest configured capture size: with 16 or less, as here, the profile reserves 350 MiB per card (capture sizes [4, 8, 16] took 0.22–0.23 GiB per card at four requests on the GPU KV cache and 0.29 GiB in this Host KV configuration, both measured when the graphs were captured at startup), and 1500 MiB for larger or default sizes. `VLLM_V2_CUDAGRAPH_MEM_MIB` overrides it. A value below what the graphs take lets them grow past the KV budget and can run out of memory on a 16 GB card; keep it at least 0.3 GiB with these capture sizes.
 
 The first five variables turn off packed weight copies that the decode batch kernels read. Each trades memory for decode speed: on 32 GB cards they stay on, and on 16 GB cards they do not fit (with them, the KV cache budget was negative).

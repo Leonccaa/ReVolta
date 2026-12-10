@@ -217,9 +217,21 @@ class MultiprocExecutor(Executor):
             # Wait for all local workers to be ready.
             self.workers = WorkerProc.wait_for_ready(unready_workers)
 
-            # Start background thread to monitor worker health if not in headless mode.
-            if self.monitor_workers:
-                self.start_worker_monitor()
+            workers_by_sentinel = {
+                worker.proc.sentinel: worker.proc for worker in self.workers
+            }
+
+            def abort_if_worker_exited() -> bool:
+                exited = multiprocessing.connection.wait(workers_by_sentinel, timeout=0)
+                if exited:
+                    proc = workers_by_sentinel[exited[0]]
+                    # The sentinel is ready. Join to collect the exit code.
+                    proc.join()
+                    raise RuntimeError(
+                        f"Worker {proc.name} exited during MQ readiness handshake "
+                        f"with exit code {proc.exitcode}"
+                    )
+                return False
 
             self.response_mqs = []
             # Only leader node have remote response mqs
@@ -241,10 +253,17 @@ class MultiprocExecutor(Executor):
 
             # Wait for all input mqs to be ready.
             if self.rpc_broadcast_mq is not None:
-                self.rpc_broadcast_mq.wait_until_ready()
+                self.rpc_broadcast_mq.wait_until_ready(
+                    should_abort=abort_if_worker_exited
+                )
             # Wait for all remote response mqs to be ready.
             for response_mq in self.response_mqs:
-                response_mq.wait_until_ready()
+                response_mq.wait_until_ready(should_abort=abort_if_worker_exited)
+
+            # Leave startup failure cleanup to this thread until the handshake ends.
+            abort_if_worker_exited()
+            if self.monitor_workers:
+                self.start_worker_monitor()
 
             self.futures_queue = deque[FutureWrapper]()
 

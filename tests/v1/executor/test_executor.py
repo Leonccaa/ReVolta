@@ -2,22 +2,31 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+import multiprocessing
 import os
+import sys
+import time
 from collections.abc import Callable
 from concurrent.futures import Future
+from contextlib import suppress
+from functools import partial
+from threading import Event
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
 
+from vllm.distributed.device_communicators.shm_broadcast import Handle
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.engine.arg_utils import AsyncEngineArgs, EngineArgs
 from vllm.sampling_params import SamplingParams
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.llm_engine import LLMEngine
+from vllm.v1.executor import multiproc_executor as multiproc_executor_module
 from vllm.v1.executor import uniproc_executor as uniproc_executor_module
 from vllm.v1.executor.abstract import Executor
-from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+from vllm.v1.executor.multiproc_executor import MultiprocExecutor, WorkerProc
 from vllm.v1.executor.uniproc_executor import (
     ExecutorWithExternalLauncher,
     UniProcExecutor,
@@ -43,6 +52,90 @@ def test_supports_async_scheduling_executor_with_external_launcher():
 
 def test_supports_async_scheduling_multiproc_executor():
     assert MultiprocExecutor.supports_async_scheduling() is True
+
+
+@pytest.mark.parametrize("blocked_mq", [None, "broadcast", "response"])
+def test_multiproc_executor_mq_ready(monkeypatch, blocked_mq):
+    context = multiprocessing.get_context("fork")
+    exit_worker = context.Event()
+
+    def worker_main(*, ready_pipe, death_pipe, inherited_fds, **kwargs):
+        for fd in inherited_fds:
+            os.close(fd)
+        with ready_pipe, death_pipe:
+            ready_pipe.send(
+                {
+                    "status": WorkerProc.READY_STR,
+                    "handle": Handle(local_reader_ranks=[0]),
+                    "peer_response_handles": [],
+                }
+            )
+            if blocked_mq is not None:
+                exit_worker.wait()
+                sys.exit(7)
+            with suppress(EOFError):
+                death_pipe.recv()
+
+    def wait_for_mq(name, should_abort=None):
+        ready = Event()
+        if name == blocked_mq:
+            exit_worker.set()
+        else:
+            ready.set()
+        deadline = time.monotonic() + 2
+        while not ready.wait(0.01):
+            if should_abort is not None and should_abort():
+                raise RuntimeError("MQ readiness wait cancelled")
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"{name} MQ did not become ready")
+
+    broadcast_mq = MagicMock()
+    broadcast_mq.wait_until_ready.side_effect = partial(wait_for_mq, "broadcast")
+    response_mq = MagicMock()
+    response_mq.wait_until_ready.side_effect = partial(wait_for_mq, "response")
+    mq_class = MagicMock(return_value=broadcast_mq)
+    mq_class.create_from_handle.return_value = response_mq
+    monkeypatch.setattr(multiproc_executor_module, "MessageQueue", mq_class)
+    monkeypatch.setattr(multiproc_executor_module, "get_mp_context", lambda: context)
+    monkeypatch.setattr(multiproc_executor_module, "get_open_port", lambda: 12345)
+    monkeypatch.setattr(multiproc_executor_module, "get_ip", lambda: "127.0.0.1")
+    monkeypatch.setattr(
+        multiproc_executor_module, "get_loopback_ip", lambda: "127.0.0.1"
+    )
+    monkeypatch.setattr(WorkerProc, "worker_main", staticmethod(worker_main))
+    monkeypatch.setenv("VLLM_CPU_OMP_THREADS_BIND", "nobind")
+
+    executor = MultiprocExecutor.__new__(MultiprocExecutor)
+    executor.monitor_workers = True
+    executor.parallel_config = SimpleNamespace(
+        world_size=1,
+        local_world_size=1,
+        nnodes_within_dp=1,
+        tensor_parallel_size=1,
+        pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
+        node_rank=0,
+        node_rank_within_dp=0,
+        master_addr="127.0.0.1",
+        numa_bind=False,
+        data_parallel_rank_local=0,
+        _api_process_count=1,
+    )
+    executor.vllm_config = SimpleNamespace(
+        parallel_config=executor.parallel_config, kv_transfer_config=None
+    )
+    try:
+        if blocked_mq is None:
+            executor._init_executor()
+            assert executor.workers[0].proc.is_alive()
+        else:
+            with pytest.raises(RuntimeError, match=r"VllmWorker-0.*exit code 7"):
+                executor._init_executor()
+            assert executor.workers[0].proc.exitcode == 7
+            assert executor.workers[0].death_writer.closed
+    finally:
+        exit_worker.set()
+        executor._finalizer()
 
 
 def test_uniproc_executor_starts_ple_worker_around_model_load(monkeypatch):

@@ -453,7 +453,7 @@ def test_combo_benchmark_replaces_the_compilation_default(policy):
     policy.current_platform.get_device_total_memory = lambda device_id=0: 16 << 30
     config = _config(
         inductor_compile_config={"combo_kernels": True, "benchmark_combo_kernel": True},
-        inductor_compile_config_defaults={"combo_kernels", "benchmark_combo_kernel"},
+        inductor_compile_config_defaults={"benchmark_combo_kernel"},
     )
     config.cache_config.gpu_memory_utilization = 0.95
     policy.apply_policy(config)

@@ -209,25 +209,21 @@ def _is_sm70_qwen38_decode_compile_contract(
     )
 
 
-# Device memory budget (total memory of the smallest participating card times
-# gpu_memory_utilization) at or below which combo-kernel benchmarking is off by
-# default: 16 GB V100s. Set inductor_compile_config.benchmark_combo_kernel to
-# override the default either way.
+# Device memory budget (total memory times gpu_memory_utilization) at or below
+# which combo-kernel benchmarking is off by default: 16 GB V100s. It is computed
+# over the participating cards the front end sees (_participating_cuda_device_ids);
+# with data-parallel replicas on cards of different sizes a replica can start
+# with another replica's default. Set
+# inductor_compile_config.benchmark_combo_kernel to override it either way.
 SM70_TIGHT_VRAM_BUDGET_BYTES = 18 << 30
 
 
 def _sm70_tight_vram(cfg: "VllmConfig", platform: Any) -> bool:
-    """Whether the smallest participating card's budget is a 16 GB-class one.
-
-    A card whose memory cannot be read keeps the previous default (not tight).
-    """
-    devices = _participating_cuda_device_ids(cfg)
-    if not devices:
-        return False
-    try:
-        device_bytes = min(platform.get_device_total_memory(d) for d in devices)
-    except Exception:
-        return False
+    """Whether the smallest card the front end sees taking part has a 16 GB-class
+    budget."""
+    device_bytes = min(
+        platform.get_device_total_memory(d) for d in _participating_cuda_device_ids(cfg)
+    )
     budget = device_bytes * cfg.cache_config.gpu_memory_utilization
     return budget <= SM70_TIGHT_VRAM_BUDGET_BYTES
 

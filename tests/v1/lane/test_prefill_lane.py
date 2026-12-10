@@ -394,6 +394,7 @@ def _tier_lane(monkeypatch, loads, end=20000, fail_at=None):
         load_encoder_outputs=lambda job_id, hi: frees.append(("load", hi)),
         save_encoder_outputs=lambda job_id: None,
         free_encoder_outputs=lambda job_id, before=None: frees.append(before),
+        kept_loads=0,
     )
 
     @contextlib.contextmanager
@@ -2264,6 +2265,8 @@ def _mm_runner(encoded, budget=1000, mtp=False):
         _job_ec_pending={},
         _job_ec_loads={},
         _job_ec_saves={},
+        _cache_loads={},
+        kept_loads=0,
         _handover={},
         ec_steps=[],
     )
@@ -2274,6 +2277,7 @@ def _mm_runner(encoded, budget=1000, mtp=False):
         "hold_encoder_outputs",
         "load_encoder_outputs",
         "free_encoder_outputs",
+        "_free_cached",
         "hand_over_encoder_outputs",
         "save_encoder_outputs",
         "take_handover",
@@ -2642,6 +2646,86 @@ def test_lane_saves_what_it_encodes_and_loads_what_it_hands_over():
     assert runner.ec_saves == [["a"], ["b"]]
     assert runner.take_handover({2}) == {"b": 1, "c": "c-loaded"}
     assert not cache and not runner._job_ec_saves
+
+
+def test_lane_keeps_a_load_whileanother_job_reads_the_cached_output():
+    """Job D was dispatched while the shared output h was still being saved,
+    so it has no load (pin) of h; job C, dispatched once h was ready, loads
+    it into the lane's cache and D reads that entry. When C passes h, its
+    load must stay with the entry until D has passed h too: released
+    earlier, the scheduler could evict h's host blocks and reuse them for
+    another output while D still reads them."""
+    import numpy as np
+
+    from vllm.v1.worker.gpu.mm.encoder_cache import HostEncoderOutput
+
+    runner = _mm_runner([])
+    cache = runner.encoder_cache.encoder_outputs
+    d = _mm_req([("h", 100, 100), ("n", 300, 100)], "D")
+    c = _mm_req([("h", 0, 100)], "C")
+    runner.hold_encoder_outputs(_mm_job(1, d, 999))
+    runner.hold_encoder_outputs(_mm_job(2, c, 999, ec_loads={"h": 7}))
+
+    runner.load_encoder_outputs(2, 200)
+    assert set(runner.ec_steps[-1].loads) == {"h"}
+    # C's load; D finds it cached.
+    cache["h"] = HostEncoderOutput(
+        shape=(100, 1),
+        dtype=torch.float16,
+        run_starts=np.array([0]),
+        run_ends=np.array([200]),
+        run_addrs=np.array([0]),
+    )
+    assert runner._encoder_inputs(d, 0, 250) == {}
+
+    runner.free_encoder_outputs(2)
+    assert "h" in cache  # D still holds it ...
+    assert not any(step.releases for step in runner.ec_steps)  # ... pinned.
+    assert runner.kept_loads == 1
+
+    runner.free_encoder_outputs(1, 250)
+    assert "h" not in cache
+    assert runner.ec_steps[-1].releases == [7]
+    runner.free_encoder_outputs(1)
+    assert not runner._cache_loads
+
+
+def test_lane_keeps_one_load_per_cached_output_across_hand_offs():
+    """Jobs keep passing a shared host-resident output on to later readers:
+    the entry keeps one load, each further load is released as its job
+    passes the output, and the kept one once, when the last reader leaves."""
+    import numpy as np
+
+    from vllm.v1.worker.gpu.mm.encoder_cache import HostEncoderOutput
+
+    runner = _mm_runner([])
+    cache = runner.encoder_cache.encoder_outputs
+    reader = _mm_req([("h", 0, 100)], "R")
+    runner.hold_encoder_outputs(_mm_job(0, reader, 999))  # holds h throughout
+    for k in range(1, 33):
+        runner.hold_encoder_outputs(_mm_job(k, _mm_req([("h", 0, 100)]), 999, {"h": k}))
+        runner.load_encoder_outputs(k, 200)
+        cache.setdefault(
+            "h",
+            HostEncoderOutput(
+                shape=(100, 1),
+                dtype=torch.float16,
+                run_starts=np.array([0]),
+                run_ends=np.array([200]),
+                run_addrs=np.array([0]),
+            ),
+        )
+        before = len(runner.ec_steps)
+        runner.free_encoder_outputs(k)
+        released = [t for s in runner.ec_steps[before:] for t in s.releases]
+        # The first load stays with the entry; each later one goes at once.
+        assert released == ([] if k == 1 else [k])
+        assert runner._cache_loads == {"h": 1} and runner.kept_loads == 1
+
+    before = len(runner.ec_steps)
+    runner.free_encoder_outputs(0)
+    assert [t for s in runner.ec_steps[before:] for t in s.releases] == [1]
+    assert "h" not in cache and not runner._cache_loads
 
 
 def test_lane_peak_encoder_beside_held_outputs():

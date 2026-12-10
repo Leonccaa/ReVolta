@@ -990,12 +990,8 @@ class WorkerProc:
         # Either SIGTERM or SIGINT will terminate the worker
         signal.signal(signal.SIGTERM, signal_handler)
         signal.signal(signal.SIGINT, signal_handler)
-        # Before the worker allocates (VLLM_WORKER_MALLOC_MMAP_THRESHOLD).
-        if set_malloc_mmap_threshold(envs.VLLM_WORKER_MALLOC_MMAP_THRESHOLD):
-            logger.debug(
-                "malloc mmap threshold set to %d bytes",
-                envs.VLLM_WORKER_MALLOC_MMAP_THRESHOLD,
-            )
+        # Before the worker allocates.
+        set_malloc_mmap_threshold(envs.VLLM_WORKER_MALLOC_MMAP_THRESHOLD)
 
         worker = None
         worker_failed = False

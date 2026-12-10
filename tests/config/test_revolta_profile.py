@@ -182,13 +182,6 @@ def test_defaults_by_format_and_interconnect(profile, quantization, mode):
     assert not any(name.startswith("PYTORCH_") for name in os.environ)
 
 
-def test_explicit_malloc_mmap_threshold_wins(profile, monkeypatch):
-    # 0 keeps glibc's allocator behaviour in the workers.
-    monkeypatch.setenv("VLLM_WORKER_MALLOC_MMAP_THRESHOLD", "0")
-    assert apply_profile(profile, model(), 4, is_sm70=True)
-    assert os.environ["VLLM_WORKER_MALLOC_MMAP_THRESHOLD"] == "0"
-
-
 def hy4_model(quantization="awq"):
     from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
 

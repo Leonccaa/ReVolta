@@ -4,6 +4,7 @@
 from collections.abc import Generator
 from types import SimpleNamespace
 
+import pytest
 import torch.nn as nn
 
 from vllm.model_executor.models.interfaces import SupportsMultiModal
@@ -89,10 +90,25 @@ def test_prefetch_inherits_noop_component_wrapper() -> None:
     assert offloader.wrap_module(tower, parameter_prefix="visual") is tower
 
 
-def test_uva_embedding_selector_matches_only_the_embedding() -> None:
-    offloader = _selector_only_offloader({"embed_tokens"})
+@pytest.mark.parametrize(
+    "selectors, wrapped", [({"embed_tokens"}, True), (set(), False)]
+)
+def test_qwen4_input_embedding_offloads_only_when_selected(selectors, wrapped) -> None:
+    from vllm.models.qwen4_exp.nvidia.model import offload_input_embedding
 
-    assert offloader._is_parameter_selected("weight", "embed_tokens")
-    # Decoder-layer parameters are wrapped without a prefix.
-    assert not offloader._is_parameter_selected("mlp.experts.w13_weight")
-    assert not offloader._is_parameter_selected("weight", "embed_tokens_per_layer")
+    embed = nn.Embedding(8, 4)
+    offloader = _RecordingOffloader()
+    previous_offloader = get_offloader()
+    config = SimpleNamespace(
+        offload_config=SimpleNamespace(
+            uva=SimpleNamespace(cpu_offload_params=selectors)
+        )
+    )
+
+    set_offloader(offloader)
+    try:
+        offload_input_embedding(embed, config)
+    finally:
+        set_offloader(previous_offloader)
+
+    assert offloader.component_calls == ([(embed, "embed_tokens")] if wrapped else [])

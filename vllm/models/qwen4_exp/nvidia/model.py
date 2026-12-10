@@ -897,6 +897,16 @@ class Qwen4ExpMixtureOfExperts(MixtureOfExperts):
             moe.experts.update_expert_map()
 
 
+def offload_input_embedding(embed_tokens: nn.Module, vllm_config: VllmConfig) -> None:
+    """Keep the input embedding (shared with the MTP draft) in pinned host
+    memory when ``--cpu-offload-params`` names it (with ``--cpu-offload-gb``);
+    an unselective ``--cpu-offload-gb`` leaves it on the GPU."""
+    if "embed_tokens" in vllm_config.offload_config.uva.cpu_offload_params:
+        from vllm.model_executor.offloader import get_offloader
+
+        get_offloader().wrap_module(embed_tokens, parameter_prefix="embed_tokens")
+
+
 _QWEN4EXP_DYNAMIC_ARG_DIMS: dict[str, int | list[int] | dict[int, str]] = {
     "input_ids": 0,
     "positions": -1,
@@ -981,13 +991,7 @@ class Qwen4ExpModel(nn.Module, EagleModelMixin):
         self.start_layer, self.end_layer, self.layers = make_layers(
             config.num_hidden_layers, get_layer, prefix=f"{prefix}.layers"
         )
-        # The input embedding (shared with the MTP draft) can be kept in
-        # pinned host memory: ``--cpu-offload-gb 1 --cpu-offload-params
-        # embed_tokens``. Wrapped after the layers so an unselective
-        # ``--cpu-offload-gb`` still spends its budget on the layers first.
-        from vllm.model_executor.offloader import get_offloader
-
-        get_offloader().wrap_module(self.embed_tokens, parameter_prefix="embed_tokens")
+        offload_input_embedding(self.embed_tokens, vllm_config)
         self._sm70_hc_moe_dual_partial = (
             vllm_config.kernel_config.sm70_hc_moe_dual_partial
         )

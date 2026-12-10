@@ -11,6 +11,7 @@ the encoder cache miss assertion.
 """
 
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -115,6 +116,7 @@ def test_drafter_reads_host_resident_rows_shifted_by_its_lookahead(monkeypatch):
     drafter's gather, one position ahead, stages the rows of those positions:
     the same rows the target reads one step later. Each output's second half
     lies first in the region, so the rows cross a run boundary."""
+    import contextlib
     import ctypes
 
     from vllm.v1.worker.gpu.mm import encoder_runner as runner_module
@@ -143,12 +145,17 @@ def test_drafter_reads_host_resident_rows_shifted_by_its_lookahead(monkeypatch):
             ctypes.memmove(d, s, n)
 
     monkeypatch.setattr(runner_module, "swap_blocks_batch", copy)
+    # No device: the copy's own stream is a stand-in.
+    platform = MagicMock()
+    platform.stream.return_value = contextlib.nullcontext()
+    monkeypatch.setattr(runner_module, "current_platform", platform)
     runner = SimpleNamespace(
         encoder_cache=SimpleNamespace(
             mm_features={"r": mm_features()}, encoder_outputs=outputs
         ),
         device="cpu",
         host_staging=torch.empty(32 * HIDDEN * 4, dtype=torch.uint8),
+        host_copy_stream=None,
     )
     runner._stage_host_rows = EncoderRunner._stage_host_rows.__get__(runner)
 

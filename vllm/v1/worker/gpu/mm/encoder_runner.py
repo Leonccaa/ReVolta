@@ -12,6 +12,7 @@ from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.multimodal.registry import MultiModalRegistry
 from vllm.multimodal.utils import group_and_batch_mm_kwargs
+from vllm.platforms import current_platform
 from vllm.utils.mem_utils import format_gib
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache, HostEncoderOutput
 from vllm.v1.worker.utils import (
@@ -53,6 +54,12 @@ class EncoderRunner:
                 dtype=torch.uint8,
                 device=device,
             )
+        # Where the batched copy into it runs: a stream of the device's
+        # primary context, not the caller's. A prefill lane runs on
+        # green-context streams, and cuMemcpyBatchAsync from a green-context
+        # stream into memory the caching allocator mapped with expandable
+        # segments crashes the process in the driver.
+        self.host_copy_stream: torch.Stream | None = None
 
     def _cache_width(self) -> int:
         # DeepStack models carry the multiscale features alongside the
@@ -400,13 +407,24 @@ class EncoderRunner:
                 mm_embeds.append(mm_embeds_item)
 
         if host_copies:
-            # One batched H2D copy on the compute stream, ahead of every reader
-            # of the staged rows. The ECCPU connector keeps the host blocks
-            # pinned until an event recorded after this copy has fired.
+            # One batched H2D copy on host_copy_stream, after the compute
+            # stream's earlier readers of the staging buffer and ahead of every
+            # reader of the staged rows. The ECCPU connector keeps the host
+            # blocks pinned until an event recorded on the compute stream after
+            # this copy has fired.
             src, dst, sizes = (np.concatenate(parts) for parts in zip(*host_copies))
-            swap_blocks_batch(
-                torch.from_numpy(src), torch.from_numpy(dst), torch.from_numpy(sizes)
-            )
+            compute = current_platform.current_stream()
+            if self.host_copy_stream is None:
+                self.host_copy_stream = current_platform.Stream()
+            copy = self.host_copy_stream
+            copy.wait_stream(compute)
+            with current_platform.stream(copy):
+                swap_blocks_batch(
+                    torch.from_numpy(src),
+                    torch.from_numpy(dst),
+                    torch.from_numpy(sizes),
+                )
+            compute.wait_stream(copy)
         return mm_embeds, is_mm_embed
 
     def _stage_host_rows(

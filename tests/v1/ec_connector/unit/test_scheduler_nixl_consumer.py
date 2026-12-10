@@ -515,3 +515,34 @@ def test_peer_down_frees_blocks_once_the_read_settles(monkeypatch):
     assert s._orphaned_xfers == []
     assert not s.has_pending_push_work()
     s.shutdown()
+
+
+@pytest.mark.parametrize("release", ["finished", "preempted"])
+def test_remote_read_does_not_evict_the_ready_hit_admission_counted(
+    monkeypatch, release
+):
+    """can_admit counts the request's ready entry x as taken; the read it
+    then starts for its remote output y must evict others, not x. The pin
+    goes when the request finishes or is preempted."""
+    s = _consumer_sched(monkeypatch)
+    s._sessions[("h", 1)] = _FakeSession()
+    # A full region: x is the least recently used ready entry.
+    for mm_hash, n_blocks in (("x", 2), ("other", _N - 2)):
+        s._cache.alloc(mm_hash, n_blocks, (n_blocks, _HID))
+        s._cache.mark_ready(mm_hash)
+    req = _Request([_Feature("x", 2), _Feature("y", 2)], params=_params("y", 2))
+
+    assert s.can_admit(req, 0) is True
+    assert s.ensure_cache_available(req, 0) is False  # Waits for y.
+    assert "y" in s._in_flight
+    entry = s._cache.get("x")
+    assert entry is not None and entry.ready and not entry.evictable
+    assert s._cache.get("other") is None
+
+    if release == "finished":
+        s.request_finished(req)
+    else:
+        s.unpin_request(req, 2)  # What preemption passes: request.num_tokens.
+    entry = s._cache.get("x")
+    assert entry is not None and entry.evictable
+    s.shutdown()

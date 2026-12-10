@@ -437,6 +437,9 @@ class ECCPUScheduler:
         """Admit a request once its required remote encodings are ready."""
         if not request.ec_transfer_params and not self._requires_remote:
             return True
+        # can_admit counted the ready entries as the request's: pin them
+        # before a remote read allocates, so its LRU eviction cannot take them.
+        self.pin_request(request, num_computed_tokens)
         now = time.monotonic()
         pending = False
         for input_id, feature in enumerate(request.mm_features):

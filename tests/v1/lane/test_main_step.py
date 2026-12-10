@@ -153,6 +153,13 @@ def test_second_post_init_keeps_the_given_limits(given, error):
                 config.check_given_limits(config.given_limits(), 1024)
 
 
+def test_a_changed_profile_value_is_given():
+    config = PrefillLaneConfig(enabled=True)
+    config.resolve({"main_step_tokens": 1200})
+    config.main_step_tokens = 2048
+    assert config.given_limits() == {"main_step_tokens": 2048}
+
+
 @pytest.mark.parametrize(
     "step, seqs, drafts, want",
     [

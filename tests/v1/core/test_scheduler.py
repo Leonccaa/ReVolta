@@ -5824,6 +5824,11 @@ def test_ec_encode_only_lane_request_is_not_a_kv_holder(make_ec_cpu_scheduler):
         scheduler, finished=[job.job_id for job in jobs], saves=["encode", "image"]
     )
     assert scheduler.lane.settled(encode) and scheduler.lane.settled(lane_request)
+    # Preempted T released its blocks; it holds none until it runs again.
+    assert text.status == RequestStatus.PREEMPTED
+    assert not scheduler.kv_cache_manager.holds_blocks("T")
+    assert not scheduler.kv_cache_manager.holds_blocks("E")
+    assert scheduler.kv_cache_manager.holds_blocks("R")
     assert _ec_lane_step(scheduler).num_scheduled_tokens == {"R": 16}
     assert _ec_lane_step(scheduler).num_scheduled_tokens == {"T": 17, "E": 176}
 
@@ -5935,6 +5940,7 @@ def test_ec_resumed_streaming_session_is_a_kv_holder(make_ec_cpu_scheduler):
     assert session.status == RequestStatus.WAITING_FOR_STREAMING_REQ
     assert session.num_computed_tokens == 161
     assert session not in scheduler._inflight_prefills
+    assert scheduler.kv_cache_manager.holds_blocks("S")
     assert scheduler.kv_cache_manager.block_pool.get_num_free_blocks() == 0
     _ec_ack(delegate, "encoder", "cold")
     (update,) = create_requests(1, 1, req_ids=["S"], max_tokens=3)

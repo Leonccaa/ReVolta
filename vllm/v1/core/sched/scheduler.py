@@ -2336,12 +2336,11 @@ class Scheduler(SchedulerInterface):
         """A waiting request that holds KV and can run without a lookup."""
         if (
             self.kv_cache_manager.admission_ledger is None
-            and request not in self._inflight_prefills
-            and request.num_computed_tokens == 0
+            and not self.kv_cache_manager.holds_blocks(request.request_id)
         ):
-            # Without the ledger a request holds blocks only while a prefill
-            # is in flight or once tokens are computed (a resumed streaming
-            # session); an encode-only lane job settles without any.
+            # Without the ledger ask the KV cache manager directly: encode-only
+            # lane jobs, new arrivals and requests whose blocks were freed on
+            # preemption hold none.
             return False
         if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
             return request.request_id in self.finished_recving_kv_req_ids

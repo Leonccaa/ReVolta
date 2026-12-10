@@ -482,7 +482,7 @@ class PleOffloadWorker:
                 "num_workers": num_workers,
                 "ipc_addr": ipc_addr,
                 "ready_pipe": (ready_reader, ready_writer),
-                "death_pipe": death_reader,
+                "death_pipe": (death_reader, death_writer),
             },
             name="PleOffloadWorker",
             daemon=True,
@@ -499,6 +499,7 @@ class PleOffloadWorker:
         finally:
             parent._config["daemon"] = saved_daemon
         ready_writer.close()
+        death_reader.close()
         return PleOffloadWorkerHandle(
             proc=proc,
             death_writer=death_writer,
@@ -555,18 +556,21 @@ class PleOffloadWorker:
         num_workers: int,
         ipc_addr: str,
         ready_pipe: tuple[Connection, Connection],
-        death_pipe: Connection,
+        death_pipe: tuple[Connection, Connection],
     ) -> None:
         """Load PLE weights, accept registrations, and run the request loop."""
         decorate_logs("PleOffloadWorker")
         _configure_ple_numa_locality(vllm_config)
         ready_reader, ready_writer = ready_pipe
         ready_reader.close()
+        death_reader, death_writer = death_pipe
+        # Under fork the child inherits the writer, preventing EOF on parent exit.
+        death_writer.close()
         shutdown_event = threading.Event()
 
         def monitor_parent() -> None:
             try:
-                death_pipe.recv()
+                death_reader.recv()
             except EOFError:
                 logger.info("Parent exited, shutting down.")
                 shutdown_event.set()
@@ -609,7 +613,9 @@ class PleOffloadWorker:
 
             # READY means that the process can immediately serve requests. Wait
             # for every DP/TP worker to register before notifying the parent.
-            runner.accept_registrations(pull_socket, num_workers)
+            runner.accept_registrations(pull_socket, num_workers, shutdown_event)
+            if shutdown_event.is_set():
+                return
             _prefault_module_storage(runner._layers.values())
             ready_writer.send(
                 {
@@ -634,7 +640,7 @@ class PleOffloadWorker:
                 zmq_context.term()
             if ready_writer is not None:
                 ready_writer.close()
-            death_pipe.close()
+            death_reader.close()
 
 
 class PleOffloadRunner:
@@ -812,16 +818,22 @@ class PleOffloadRunner:
         self,
         pull_socket: zmq.Socket,
         num_workers: int,
+        shutdown_event: threading.Event,
     ) -> None:
-        """Receive every local DP/TP worker's IPC and shared-memory buffers."""
+        """Receive local DP/TP workers' buffers until ready or shutting down."""
         logger.info("Waiting for %d GPU worker registration(s) ...", num_workers)
         registrations: list[PleOffloadRegistration] = []
-        for index in range(num_workers):
+        while len(registrations) < num_workers:
+            readable = pull_socket.poll(timeout=100)
+            if shutdown_event.is_set():
+                return
+            if not readable:
+                continue
             item = ForkingPickler.loads(pull_socket.recv())
             if not isinstance(item, PleOffloadRegistration):
                 raise RuntimeError(
                     "Expected PleOffloadRegistration during setup, got "
-                    f"{type(item).__name__} ({index + 1}/{num_workers})"
+                    f"{type(item).__name__} ({len(registrations) + 1}/{num_workers})"
                 )
             registrations.append(item)
             logger.info(

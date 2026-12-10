@@ -332,15 +332,16 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
         path, error = [""], ""
         fd = -1
         if self.rank == 0:
-            fd, path[0] = tempfile.mkstemp(prefix="vllm-peer-copy-", dir="/dev/shm")
-            # tmpfs allocates lazily: a short /dev/shm would only show as a
-            # SIGBUS at the first write, so take the pages now.
             try:
+                fd, path[0] = tempfile.mkstemp(prefix="vllm-peer-copy-", dir="/dev/shm")
+                # tmpfs allocates lazily: a short /dev/shm would only show as
+                # a SIGBUS at the first write, so take the pages now.
                 os.posix_fallocate(fd, 0, nbytes)
             except OSError as failure:
-                os.close(fd)
-                os.unlink(path[0])
-                path[0], error = "", str(failure)
+                if fd >= 0:
+                    os.close(fd)
+                    os.unlink(path[0])
+                fd, path[0], error = -1, "", str(failure)
         message = [path[0], error]
         dist.broadcast_object_list(message, src=self.ranks[0], group=self.cpu_group)
         path[0], error = message

@@ -127,7 +127,6 @@ class CudaCommunicator(DeviceCommunicatorBase):
         # lazy import to avoid documentation build error
         from vllm.distributed.device_communicators.custom_all_reduce import (
             CustomAllreduce,
-            Sm70Tp2PushBank,
         )
         from vllm.distributed.device_communicators.flashinfer_all_reduce import (
             FlashInferAllReduce,
@@ -153,7 +152,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.sm70_hc_prefill_peer: HcPrefillPeerRuntime | None = None
         self.sm70_dcp2 = None
         self.sm70_dcp2_pex = None
-        self.sm70_tp2_push: Sm70Tp2PushBank | None = None
+        self.ca_peer_banks: CustomAllreduce | None = None
         self.qr_comm: QuickAllReduce | None = None
         self.symm_mem_comm: SymmMemCommunicator | None = None
         self.fi_ar_comm: FlashInferAllReduce | None = None
@@ -196,10 +195,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 long_prefill_fusion_enabled=use_sm70_tp4_long_prefill_fused_norm,
                 disable_custom_all_reduce=not use_custom_allreduce,
             )
-            if banks := self.ca_comm.tp2_peer_banks():
-                self.sm70_tp2_push = Sm70Tp2PushBank(
-                    banks, self.rank_in_group, self.device
-                )
+            self.ca_peer_banks = self.ca_comm.peer_bank_owner()
 
             if current_platform.is_rocm():
                 # Initialize a custom quick all-reduce implementation for AMD.
@@ -793,7 +789,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 "sm70_hc_prefill_peer",
                 "sm70_hc_ll",
                 "sm70_dcp2",
-                "sm70_tp2_push",
+                "ca_peer_banks",
             )
             if (owner := getattr(self, name, None)) is not None
         ]

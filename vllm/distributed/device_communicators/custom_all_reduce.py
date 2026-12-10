@@ -58,12 +58,13 @@ _SM70_TP4_PUSH_ALLGATHER_BYTES = frozenset(
 _SM70_TP2_PUSH_MAX_BYTES = 80 * 512 * 16
 
 
-class Sm70Tp2PushBank:
-    """The TP2 IPC banks, released in the communicator's peer-bank order.
+class CustomAllreducePeerBanks:
+    """Custom all-reduce IPC banks in the communicator's release order.
 
     Every rank unmaps its peer's banks, the group meets once, and only then
     does each rank free its own (CudaCommunicator._release_peer_banks). Each
-    bank is one list of per-rank pointers (CustomAllreduce.tp2_peer_banks).
+    bank is one list of per-rank pointers. A zero marks an unmapped rank in
+    the hierarchical TP8 topology.
     """
 
     def __init__(self, banks: list[list[int]], rank: int, device: torch.device):
@@ -75,13 +76,16 @@ class Sm70Tp2PushBank:
         with torch.accelerator.device_index(self.device.index):
             for pointers in self.banks:
                 for rank, pointer in enumerate(pointers):
-                    if rank != self.rank:
+                    if rank != self.rank and pointer:
                         ops.sm70_ring_close_mem_handle(pointer)
 
     def free_own(self) -> None:
         with torch.accelerator.device_index(self.device.index):
             for pointers in self.banks:
                 CustomAllreduce.free_shared_buffer(pointers, rank=self.rank)
+
+
+Sm70Tp2PushBank = CustomAllreducePeerBanks
 
 
 _EXPANDABLE_SEGMENTS_TRUE_PATTERN = re.compile(
@@ -478,6 +482,7 @@ class CustomAllreduce:
     # the ordinary route.
     tp2_push_buffer_ptrs: list[int] | None = None
     sm70_hc_ll_requested = False
+    _peer_banks: CustomAllreducePeerBanks | None = None
 
     # max_size: max supported allreduce size
     def __init__(
@@ -1725,7 +1730,7 @@ class CustomAllreduce:
         return None
 
     def tp2_peer_banks(self) -> list[list[int]]:
-        """The banks the communicator releases in its peer-bank order.
+        """The TP2 banks released by standalone callers in peer-bank order.
 
         The TP2 push bank, and in the PCIe push mode also the meta and buffer
         banks, which there are the only other banks the peer maps.
@@ -1737,14 +1742,43 @@ class CustomAllreduce:
             banks += [self.meta_ptrs, self.buffer_ptrs]
         return banks
 
+    def peer_bank_owner(self) -> "CustomAllreduce | None":
+        # This op wraps cudaIpcCloseMemHandle, but only SM70 builds export it.
+        if self.disabled or not hasattr(torch.ops._C, "sm70_ring_close_mem_handle"):
+            return None
+        banks = [self.meta_ptrs, self.buffer_ptrs]
+        for pointers in (
+            self.tp2_push_buffer_ptrs,
+            self.sm70_tp4_push_buffer_ptrs,
+            self.sm70_tp8_hierarchical_push_buffer_ptrs,
+            self.long_prefill_output_ptrs,
+        ):
+            if pointers is not None:
+                banks.append(pointers)
+        self._peer_banks = CustomAllreducePeerBanks(banks, self.rank, self.device)
+        return self
+
+    def unmap_peers(self) -> None:
+        assert self._peer_banks is not None
+        # Graph registration can also import a pre-registered staging bank.
+        # Dispose those imports before the communicator reaches the barrier.
+        with torch.accelerator.device_index(self.device.index):
+            self.close()
+        self._peer_banks.unmap_peers()
+
+    def free_own(self) -> None:
+        assert self._peer_banks is not None
+        self._peer_banks.free_own()
+
     def close(self):
         if not self.disabled and self._ptr:
-            if ops is not None:
-                ops.dispose(self._ptr)
+            ptr = self._ptr
             self._ptr = 0
+            if ops is not None:
+                ops.dispose(ptr)
+            if self._peer_banks is not None:
+                return  # The communicator owns the remaining IPC teardown.
             if self.interconnect_mode != "tp2_pex_p2p":
-                # In the PCIe push mode the communicator frees these with the
-                # TP2 push bank (tp2_peer_banks).
                 self.free_shared_buffer(self.meta_ptrs, rank=self.rank)
                 self.free_shared_buffer(self.buffer_ptrs, rank=self.rank)
             if self.long_prefill_output_ptrs is not None:
@@ -1753,8 +1787,7 @@ class CustomAllreduce:
                     rank=self.rank,
                 )
                 self.long_prefill_output_ptrs = None
-            # The TP2 push bank is freed by the communicator after every rank
-            # has unmapped it (Sm70Tp2PushBank).
+            # Standalone TP2 callers release the push bank via tp2_peer_banks().
             self.tp2_push_buffer_ptrs = None
             if self.sm70_tp4_push_buffer_ptrs is not None:
                 self.free_shared_buffer(self.sm70_tp4_push_buffer_ptrs, rank=self.rank)

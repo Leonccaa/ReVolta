@@ -8,7 +8,7 @@ import weakref
 from contextlib import nullcontext
 from threading import Event, Thread
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -714,7 +714,7 @@ def test_peer_banks_are_freed_after_every_rank_unmaps(monkeypatch):
     comm.sm70_hc_prefill_peer = _peer_bank_owner("prefill", order)
     comm.sm70_hc_ll = _peer_bank_owner("hc_ll", order)
     comm.sm70_dcp2 = None
-    comm.sm70_tp2_push = _peer_bank_owner("tp2_push", order)
+    comm.ca_peer_banks = _peer_bank_owner("custom_ar", order)
     monkeypatch.setattr(
         ps.torch.distributed,
         "monitored_barrier",
@@ -725,15 +725,15 @@ def test_peer_banks_are_freed_after_every_rank_unmaps(monkeypatch):
     assert order == [
         "prefill.unmap",
         "hc_ll.unmap",
-        "tp2_push.unmap",
+        "custom_ar.unmap",
         "barrier:tp.gloo",
         "prefill.free",
         "hc_ll.free",
-        "tp2_push.free",
+        "custom_ar.free",
         "pynccl",
     ]
     assert comm.sm70_hc_prefill_peer is None and comm.sm70_hc_ll is None
-    assert comm.sm70_tp2_push is None
+    assert comm.ca_peer_banks is None
 
 
 def test_tp2_push_bank_unmaps_the_peer_and_frees_its_own(monkeypatch):
@@ -783,6 +783,84 @@ def test_pcie_push_mode_hands_meta_and_buffer_to_the_peer_banks(monkeypatch, mod
     # In the PCIe push mode the communicator frees meta and buffer after
     # every rank has unmapped them; NVLink keeps its existing close().
     assert freed == ([] if pex else [1, 3])
+
+
+@pytest.mark.parametrize("failure", [None, "unmap", "barrier"])
+def test_custom_ar_tp4_banks_follow_peer_bank_release_order(monkeypatch, failure):
+    from vllm.distributed.device_communicators import cuda_communicator as cuda_module
+    from vllm.distributed.device_communicators import custom_all_reduce
+
+    order: list[str] = []
+    cpu_group = Mock()
+    cpu_group.rank.return_value = 0
+    cpu_group.size.return_value = 4
+
+    def init_custom_ar(ar, group, device, **kwargs):
+        ar.disabled, ar._ptr, ar.rank, ar.device = False, 1, 0, device
+        ar.interconnect_mode = "nvlink"
+        ar.meta_ptrs = [10, 11, 12, 13]
+        ar.buffer_ptrs = [20, 21, 22, 23]
+        ar.sm70_tp4_push_buffer_ptrs = [30, 31, 32, 33]
+        ar.long_prefill_output_ptrs = [40, 41, 42, 43]
+        ar.sm70_tp8_hierarchical_push_buffer_ptrs = None
+
+    def close_peer(pointer):
+        order.append(f"close:{pointer}")
+        if failure == "unmap" and pointer == 31:
+            raise RuntimeError("unmap failed")
+
+    def barrier(*, group, timeout):
+        assert group is cpu_group
+        order.append("barrier")
+        if failure == "barrier":
+            raise RuntimeError("barrier failed")
+
+    monkeypatch.setattr(custom_all_reduce.CustomAllreduce, "__init__", init_custom_ar)
+    monkeypatch.setattr(
+        custom_all_reduce,
+        "ops",
+        SimpleNamespace(
+            dispose=lambda ptr: order.append("dispose"),
+            sm70_ring_close_mem_handle=close_peer,
+            free_shared_buffer=lambda ptr: order.append(f"free:{ptr}"),
+        ),
+    )
+    monkeypatch.setattr(
+        torch.ops._C, "sm70_ring_close_mem_handle", close_peer, raising=False
+    )
+    monkeypatch.setattr(ps, "_ENABLE_CUSTOM_ALL_REDUCE", True)
+    monkeypatch.setattr(cuda_module, "is_symmetric_memory_enabled", lambda: False)
+    monkeypatch.setattr(
+        pynccl,
+        "PyNcclCommunicator",
+        lambda **kwargs: SimpleNamespace(destroy=lambda: None),
+    )
+    monkeypatch.setattr(
+        CudaCommunicator, "_log_all_reduce_backend_selection", lambda self: None
+    )
+    monkeypatch.setattr(torch.distributed, "monitored_barrier", barrier)
+
+    comm = CudaCommunicator(
+        cpu_group, unique_name="tp:0", global_ranks=list(range(4)), global_world_size=4
+    )
+    ar = comm.ca_comm
+    if failure:
+        with pytest.raises(teardown.ShutdownError, match=f"{failure} failed"):
+            comm.destroy()
+    else:
+        comm.destroy()
+    ar.close()
+
+    expected = ["dispose"]
+    for base in (10, 20, 30, 40):
+        expected.extend(f"close:{base + peer}" for peer in (1, 2, 3))
+    if failure == "unmap":
+        expected = expected[: expected.index("close:31") + 1]
+    else:
+        expected.append("barrier")
+        if failure is None:
+            expected.extend(f"free:{ptr}" for ptr in (10, 20, 30, 40))
+    assert order == expected
 
 
 def test_peer_banks_stay_allocated_when_a_rank_misses_the_barrier(monkeypatch):

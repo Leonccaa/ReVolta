@@ -175,7 +175,10 @@ def test_expired_host_drain_stops_multiproc_without_flushing(monkeypatch, timeou
     monkeypatch.setattr(core.logger, "info", lambda msg, *args: logs.append(msg % args))
     executor = MultiprocExecutor.__new__(MultiprocExecutor)
     executor.collective_rpc = lambda *a, **k: events.append("drain")
-    executor.shutdown = lambda: events.append("executor-stop")
+    executor.shutdown = lambda: events.append(
+        f"executor-stop(defer={executor._defer_worker_reap})"
+    )
+    executor.reap_workers = lambda: events.append("reap-retired")
     scheduler = SimpleNamespace(
         host_history_pool=SimpleNamespace(host_pages=HostPageTable(2)),
         shutdown=lambda **_: events.append("flush"),
@@ -197,8 +200,14 @@ def test_expired_host_drain_stops_multiproc_without_flushing(monkeypatch, timeou
         else nullcontext()
     )
     with expected:
-        engine.shutdown()
-    assert events == ["executor-stop"]
+        # The real process-exit path, which defers worker reaping and only
+        # reaches reap_workers() when shutdown() returns.
+        engine._shutdown_for_process_exit(None)
+    # Workers are reaped in the stop itself, so a positive timeout that skips
+    # reap_workers() leaves no retired worker unreaped.
+    assert events == ["executor-stop(defer=False)"] + (
+        [] if timeout else ["reap-retired"]
+    )
     assert executor._worker_shutdown_requested_at == engine._shutdown_requested_at
     receipt = engine.lookup_stats_shutdown.receipt
     assert receipt is not None and not receipt.isolated and receipt.transport_retired

@@ -1200,13 +1200,15 @@ class EngineCore:
                 self, "_host_kv_drained", False
             ):
                 controller = getattr(self, "lookup_stats_shutdown", None)
-                if (
-                    controller is None
-                    or not controller.finish(
+                if controller is not None:
+                    controller.finish(
                         prerequisite_error=f"prerequisite_failed/{type(error).__name__}"
-                    ).isolated
-                ):
-                    self._shutdown_model_executor()
+                    )
+                # No final flush follows, so there is nothing to defer worker
+                # reaping for. Reap now: with a positive timeout the error below
+                # skips the later reap_workers() in _shutdown_for_process_exit.
+                self.model_executor._defer_worker_reap = False
+                self._shutdown_model_executor()
             if skip_writeback:
                 return
             raise

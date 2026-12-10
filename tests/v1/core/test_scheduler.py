@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import dataclasses
+import functools
 from concurrent.futures import Future
 from unittest.mock import MagicMock, Mock
 
@@ -5962,12 +5963,12 @@ def test_ec_resumed_streaming_session_is_a_kv_holder(make_ec_cpu_scheduler):
     assert steps == [{"S": 1}] * 3 + [{"R": 1}, {"T": 192}]
 
 
-def _ec_lane_scheduler(make_ec_cpu_scheduler, ec_role, nixl=False, **lane):
+def _ec_lane_scheduler(make_ec_cpu_scheduler, ec_role, **lane):
     from vllm.config import PrefillLaneConfig
     from vllm.v1.core.sched.lane import PrefillLaneScheduler
     from vllm.v1.lane import lane_encodes_for_main
 
-    scheduler, delegate = make_ec_cpu_scheduler(ec_role, cpu_blocks=8, nixl=nixl)
+    scheduler, delegate = make_ec_cpu_scheduler(ec_role, cpu_blocks=8)
     config = PrefillLaneConfig(
         enabled=True, min_prompt_tokens=300, multimodal=True, **lane
     )
@@ -6107,7 +6108,7 @@ def test_ec_lane_confirmed_prefix_unpins_what_the_request_no_longer_reads(
     room the region admits other requests with while the main path runs the
     rest. It keeps the pin of the output it still reads."""
     scheduler, delegate = _ec_lane_scheduler(
-        make_ec_cpu_scheduler, "ec_both", nixl=True
+        functools.partial(make_ec_cpu_scheduler, nixl=True), "ec_both"
     )
     for mm_hash in ("lane", "main"):
         delegate._cache.alloc(mm_hash, 4, (4, 768))
@@ -6248,7 +6249,7 @@ def test_ec_fetch_spared_by_a_main_cache_hit_only_on_the_main_path(
         ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
     )
 
-    def make(ec_role, cpu_blocks, nixl=False):
+    def make(ec_role, cpu_blocks):
         scheduler = create_scheduler(use_ec_connector=config, max_num_seqs=1)
         scheduler.ec_connector._requires_remote = True
         return scheduler, scheduler.ec_connector

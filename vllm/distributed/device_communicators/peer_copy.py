@@ -256,12 +256,16 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
     def _register_host_staging(self) -> list[torch.Tensor]:
         """Register the shared file's staging part with CUDA (in this rank's
         device context) and wrap each rank's two slots as tensors of this
-        rank's device, through the mapped pointers."""
+        rank's device, through the mapped pointers. Every rank fails if one
+        does: a rank left out would only show as a timeout at the first
+        collective."""
         from cuda.bindings import runtime
 
         world = self.world_size
         nbytes = world * 2 * self.capacity
         host = np.frombuffer(self._shm, dtype=np.uint8).ctypes.data + _HEADER_BYTES
+        staging: list[torch.Tensor] = []
+        failure = ""
         with torch.accelerator.device_index(self.device.index):
             (err,) = runtime.cudaHostRegister(
                 host,
@@ -269,34 +273,63 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
                 runtime.cudaHostRegisterPortable | runtime.cudaHostRegisterMapped,
             )
             if err != runtime.cudaError_t.cudaSuccess:
-                raise RuntimeError(
-                    f"cudaHostRegister of the peer-copy staging failed: {err}"
-                )
-            self._registered = host
-            err, pointer = runtime.cudaHostGetDevicePointer(host, 0)
-            if err != runtime.cudaError_t.cudaSuccess:
-                raise RuntimeError(f"cudaHostGetDevicePointer failed: {err}")
-            staging = [
-                torch.as_tensor(
-                    _CudaBytes(
-                        int(pointer) + rank * 2 * self.capacity, 2 * self.capacity
-                    ),
-                    device=self.device,
-                )
-                for rank in range(world)
-            ]
-        # A slot taken for another device would turn every copy into a
-        # cross-device one, which needs the peer access this mode avoids.
-        for tensor in staging:
-            if tensor.device != self.device:
-                raise RuntimeError(
-                    f"peer-copy host staging maps to {tensor.device}, not {self.device}"
-                )
+                failure = f"cudaHostRegister failed: {err}"
+            else:
+                self._registered = host
+                try:
+                    failure = self._wrap_host_staging(host, staging)
+                except Exception as error:  # reported by every rank below
+                    failure = repr(error)
+        failures: list[str] = [""] * world
+        dist.all_gather_object(failures, failure, group=self.cpu_group)
+        if any(failures):
+            if self._registered:
+                staging.clear()
+                runtime.cudaHostUnregister(self._registered)
+                self._registered = 0
+            reasons = "; ".join(
+                f"rank {rank}: {reason}"
+                for rank, reason in enumerate(failures)
+                if reason
+            )
+            raise RuntimeError(f"peer-copy host staging failed ({reasons})")
         return staging
+
+    def _wrap_host_staging(self, host: int, staging: list[torch.Tensor]) -> str:
+        """Fill ``staging`` with each rank's two slots as tensors of this
+        rank's device; return why that failed, or an empty string."""
+        from cuda.bindings import runtime
+
+        err, pointer = runtime.cudaHostGetDevicePointer(host, 0)
+        if err != runtime.cudaError_t.cudaSuccess:
+            return f"cudaHostGetDevicePointer failed: {err}"
+        slot_bytes = 2 * self.capacity
+        for rank in range(self.world_size):
+            address = int(pointer) + rank * slot_bytes
+            tensor = torch.as_tensor(
+                _CudaBytes(address, slot_bytes), device=self.device
+            )
+            # A slot taken for another device would turn every copy into a
+            # cross-device one, which needs the peer access this mode avoids.
+            if tensor.device != self.device:
+                err, attributes = runtime.cudaPointerGetAttributes(address)
+                found = (
+                    f"type {attributes.type}, device {attributes.device}"
+                    if err == runtime.cudaError_t.cudaSuccess
+                    else str(err)
+                )
+                return (
+                    f"slots map to {tensor.device}, not {self.device} "
+                    f"(pointer attributes: {found})"
+                )
+            staging.append(tensor)
+        return ""
 
     def _map_shared_file(self, nbytes: int) -> mmap.mmap:
         """Map one zero-filled file in every rank, then drop its name."""
-        path = [""]
+        # The file's path, or why rank 0 could not make it: every rank
+        # waits for this broadcast, so rank 0 sends it on failure too.
+        path, error = [""], ""
         fd = -1
         if self.rank == 0:
             fd, path[0] = tempfile.mkstemp(prefix="vllm-peer-copy-", dir="/dev/shm")
@@ -304,15 +337,19 @@ class PeerCopyCommunicator(DeviceCommunicatorBase):
             # SIGBUS at the first write, so take the pages now.
             try:
                 os.posix_fallocate(fd, 0, nbytes)
-            except OSError as error:
+            except OSError as failure:
                 os.close(fd)
                 os.unlink(path[0])
-                raise RuntimeError(
-                    f"peer-copy collectives need {nbytes >> 20} MiB of /dev/shm "
-                    f"per group and could not get it ({error}). In a container, "
-                    "run with --ipc=host or a larger --shm-size."
-                ) from error
-        dist.broadcast_object_list(path, src=self.ranks[0], group=self.cpu_group)
+                path[0], error = "", str(failure)
+        message = [path[0], error]
+        dist.broadcast_object_list(message, src=self.ranks[0], group=self.cpu_group)
+        path[0], error = message
+        if error:
+            raise RuntimeError(
+                f"peer-copy collectives need {nbytes >> 20} MiB of /dev/shm "
+                f"per group and could not get it ({error}). In a container, "
+                "run with --ipc=host or a larger --shm-size."
+            )
         if self.rank != 0:
             fd = os.open(path[0], os.O_RDWR)
         try:

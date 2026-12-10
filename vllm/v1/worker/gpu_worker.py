@@ -639,7 +639,13 @@ class Worker(WorkerBase):
             self._lane_held_bytes = (
                 torch.accelerator.memory_allocated(self.device) - lane_before
             )
+        return self._profile_available_memory()
 
+    @torch.inference_mode()
+    def _profile_available_memory(self) -> int:
+        """Profile the main path's forward (and the lane's activation peak
+        while it runs) and return the KV cache memory this rank has. Runs a
+        forward with TP collectives: every rank calls it."""
         kv_cache_memory_bytes = self.cache_config.kv_cache_memory_bytes
         if kv_cache_memory_bytes:
             msg = (
@@ -1511,35 +1517,46 @@ class Worker(WorkerBase):
 
         return None
 
-    def drop_prefill_lane(self) -> int:
+    def drop_prefill_lane(self, profile: bool = True) -> int:
         """Turn the lane off before the KV cache exists (engine start-up RPC,
-        collective). Returns the bytes this gives back to the KV cache: the
-        device memory the lane and its communicators freed, and its
-        activation peak, which profiling counted, less any part still needed
-        by the main encoder. The main path keeps its step limit
-        (max_num_scheduled_tokens): its memory was profiled for that step,
-        not for max_num_batched_tokens."""
+        collective). Returns this rank's KV cache memory without the lane,
+        planned as if it had been off from the start: the lane, its
+        communicators and what it kept allocated are freed, then the main path
+        is profiled again (``profile``), its encoder included where the lane
+        was to encode for it. Every rank must pass the same ``profile``: the
+        profile runs TP collectives. Without ``profile`` (no rank started the
+        lane) the memory profiled before is kept. With a fixed KV cache size,
+        that size. The main path keeps its step limit
+        (max_num_scheduled_tokens): its graphs and compile cache were built
+        for that step."""
         self.vllm_config.prefill_lane_config.enabled = False
         lane = self._prefill_lane
-        if lane is None:
-            return 0
-        from vllm.distributed.parallel_state import destroy_tp_lane_groups
+        if lane is not None:
+            from vllm.distributed.parallel_state import destroy_tp_lane_groups
 
-        torch.accelerator.empty_cache()
-        before = torch.accelerator.get_memory_info(self.device)[0]
-        peak = lane.activation_peak
-        if cast(Any, self.model_runner).profile_encoder_in_lane:
-            # Keep the encoder peak out of the new KV budget for the main path.
-            peak -= lane.encoder_peak_bytes
-        lane.shutdown()
-        lane._release_restricted_tiers()
-        self._prefill_lane = None
-        del lane
-        destroy_tp_lane_groups()
+            lane.shutdown()
+            lane._release_restricted_tiers()
+            self._prefill_lane = None
+            del lane
+            destroy_tp_lane_groups()
+        cast(Any, self.model_runner).profile_encoder_in_lane = False
+        self._lane_held_bytes = 0
         gc.collect()
         torch.accelerator.empty_cache()
-        freed = torch.accelerator.get_memory_info(self.device)[0] - before
-        return max(0, freed) + peak
+        fixed = self.cache_config.kv_cache_memory_bytes
+        if fixed:
+            return fixed
+        with_lane = getattr(self, "available_kv_cache_memory_bytes", 0)
+        if not profile:
+            return int(with_lane)
+        available = self._profile_available_memory()
+        logger.info(
+            "Prefill lane off: KV cache memory profiled again without it: %s "
+            "GiB (%s GiB with it).",
+            format_gib(available),
+            format_gib(with_lane),
+        )
+        return available
 
     def _main_path_encodes(self, lane) -> None:
         """The lane stops, or its scheduler runs without it, after the KV

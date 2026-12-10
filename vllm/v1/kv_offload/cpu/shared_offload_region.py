@@ -29,10 +29,10 @@ def _wait_for_file_size(fd: int, expected_size: int, timeout: float = 30.0) -> N
 class SharedOffloadRegion:
     """
     Single mmap-backed memory region shared across all workers for a
-    vLLM instance.  Workers coordinate via the filesystem: the first worker
-    to open the file with O_EXCL becomes the creator and calls ftruncate;
-    the rest open the existing file and wait until it reaches the expected
-    size.  Each worker then mmap()s the full file.
+    vLLM instance. For active Host KV, the engine creates the file before
+    any worker opens it. Otherwise, the first opener creates and sizes the
+    file and the rest wait for it to reach the expected size. Each worker
+    then mmap()s the full file.
 
     File path: /dev/shm/vllm_offload_{instance_id}.mmap
     """
@@ -93,20 +93,26 @@ class SharedOffloadRegion:
             raise
 
     def _open_mapping(self, rank: int | None, num_blocks: int, cpu_page_size: int):
-        try:
-            # Exclusive create — only one worker succeeds
-            self.fd = os.open(self.mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-            self._creator = True
-            os.ftruncate(self.fd, self.total_size_bytes)
-            logger.info(
-                "Created mmap file %s (%.2f GB)",
-                self.mmap_path,
-                self.total_size_bytes / 1e9,
-            )
-        except FileExistsError:
+        if self._scheduler_only_unlink:
             self.fd = os.open(self.mmap_path, os.O_RDWR)
-            _wait_for_file_size(self.fd, self.total_size_bytes)
             logger.info("Opened existing mmap file %s", self.mmap_path)
+        else:
+            try:
+                # Exclusive create — only one worker succeeds
+                self.fd = os.open(
+                    self.mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
+                )
+                self._creator = True
+                os.ftruncate(self.fd, self.total_size_bytes)
+                logger.info(
+                    "Created mmap file %s (%.2f GB)",
+                    self.mmap_path,
+                    self.total_size_bytes / 1e9,
+                )
+            except FileExistsError:
+                self.fd = os.open(self.mmap_path, os.O_RDWR)
+                _wait_for_file_size(self.fd, self.total_size_bytes)
+                logger.info("Opened existing mmap file %s", self.mmap_path)
 
         self.mmap_obj = mmap.mmap(
             self.fd,

@@ -332,6 +332,7 @@ def test_planar_mtp_host_binds_every_rank_at_512k(index_int8):
     )
     # Keep production byte geometry, but map only two rows on the CPU.
     bounded = replace(layout, num_pages=2)
+    owner = HostRegionOwner(bounded)
     try:
         for rank in range(WORKERS):
             store = HostHistoryStore(
@@ -352,7 +353,7 @@ def test_planar_mtp_host_binds_every_rank_at_512k(index_int8):
             finally:
                 store.close()
     finally:
-        HostRegionOwner(bounded).cleanup()
+        owner.cleanup()
 
     assert layout.main_bytes == 5_516_160
     assert layout.index_bytes == (13_464 if index_int8 else 26_112,) * 13

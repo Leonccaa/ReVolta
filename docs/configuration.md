@@ -315,6 +315,8 @@ If your requests stay within 262,144 tokens, do not make YaRN views: use `--max-
 
 Automatic FP8 PLE placement pins the whole table in host memory when the disk cascade is inactive. Startup reports an error if available host memory cannot hold the table across local ranks plus the host reserve. Free host memory, or set `VLLM_QWEN4EXP_PLE_HOST_GIB` to a smaller per-rank cap to keep the remaining rows on the GPU. FP4-Local keeps its full NVFP4 PLE table in host memory, about 26.8 GiB across four ranks.
 
+The startup host memory check (`VLLM_HOST_MEMORY_PREFLIGHT`) reads the limits it can see from inside the serving process: the container's cgroup memory limit, the memory of the NUMA nodes the process may use, and `/proc/meminfo` when LXCFS shows a limit there. **When Docker runs inside an LXC container or a VM, give the Docker container a `--memory` limit no larger than the outer limit.** The outer LXC or VM limit is outside the Docker container's view, so without `--memory` the check can accept a CPU KV pool or PLE table that the outer limit then cannot hold. Also leave room for anything else that runs inside the same outer container.
+
 | Container memory limit | KV offload | Result | Release |
 | --- | --- | --- | --- |
 | 128 GiB | Off, or 48 GiB CPU pool | Full acceptance passed | 0.1.0 |

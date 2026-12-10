@@ -28,6 +28,8 @@ from vllm.transformers_utils.runai_utils import is_runai_obj_uri
 from vllm.triton_utils import HAS_TRITON
 from vllm.utils import random_uuid
 from vllm.utils.hashing import safe_hash
+from vllm.utils.math_utils import cdiv
+from vllm.utils.mem_constants import GiB_bytes
 
 from .attention import AttentionConfig
 from .cache import CacheConfig
@@ -565,6 +567,62 @@ def _apply_default_mm_limits(
         logger.info_once(
             "Multimodal video num_frames=%d source=%s", video_io["num_frames"], source
         )
+
+
+def _apply_default_ec_cache(cfg: "VllmConfig") -> None:
+    """Cache multimodal encoder outputs in an ECCPUConnector host region.
+
+    For a model profile that asks for it (EC_CPU_CACHE_DEFAULT) and allows
+    images or video, unless ``--ec-transfer-config`` is given: one instance
+    is an ``ec_both`` instance without a remote peer (no NIXL). With image
+    and video limits of 0 there is nothing to encode, so nothing is added.
+    The region defaults to the encoder outputs of one prompt of
+    ``max_model_len`` tokens, rounded up to whole GiB, plus 1 GiB: the floor
+    the server checks at startup is that prompt plus the encoder cache tokens
+    kept pinned, and the rest keeps outputs for the next turns. The default
+    stays above that floor only while an output row is ``hidden_size`` wide
+    (no DeepStack) and the pinned encoder cache takes less than 1 GiB. A
+    larger ``ec_cpu_bytes`` encodes less again and takes more host memory.
+
+    The default only caches this instance's own outputs: unlike an explicit
+    EC consumer, it does not accept embedding inputs on its own
+    (``_resolve_mm_embedding_inputs``).
+    """
+    from vllm.platforms import current_platform
+    from vllm.revolta_profiles import get_revolta_model_profile
+
+    model_config = cfg.model_config
+    if (
+        cfg.ec_transfer_config is not None
+        or not current_platform.is_cuda()
+        or model_config is None
+        or model_config.multimodal_config is None
+        or not any(
+            model_config.multimodal_config.get_limit_per_prompt(modality)
+            for modality in ("image", "video")
+        )
+    ):
+        return
+    model_profile = get_revolta_model_profile(model_config)
+    if model_profile is None or not model_profile.EC_CPU_CACHE_DEFAULT:
+        return
+    row_bytes = (
+        model_config.get_inputs_embeds_size()
+        * torch.empty(0, dtype=model_config.dtype).element_size()
+    )
+    prompt_bytes = model_config.max_model_len * row_bytes
+    cpu_bytes = (cdiv(prompt_bytes, GiB_bytes) + 1) * GiB_bytes
+    cfg.ec_transfer_config = ECTransferConfig(
+        ec_connector="ECCPUConnector",
+        ec_role="ec_both",
+        ec_connector_extra_config={"ec_cpu_bytes": cpu_bytes},
+    )
+    cfg.ec_transfer_config.local_cache_default = True
+    logger.info_once(
+        "Caching encoder outputs in an ECCPUConnector host region of %d GiB "
+        "(ec_both, source=default). Override with --ec-transfer-config.",
+        cpu_bytes // GiB_bytes,
+    )
 
 
 def _any_participating_device_is_pre_ampere(cfg: "VllmConfig") -> bool:
@@ -2739,6 +2797,7 @@ class VllmConfig:
         _apply_default_mm_limits(
             self.model_config, cpu_encoder_only=self.is_cpu_encoder_only
         )
+        _apply_default_ec_cache(self)
         sm70_compile_disabled_by_user = (
             (self.model_config is not None and self.model_config.enforce_eager)
             or os.environ.get("TORCH_COMPILE_DISABLE") == "1"
@@ -4449,7 +4508,13 @@ class VllmConfig:
 
         ec_config = self.ec_transfer_config
         kv_config = self.kv_transfer_config
-        is_ec_consumer = ec_config is not None and ec_config.is_ec_consumer
+        # The profile's default ECCPU cache has no remote producer to send
+        # embeddings: it is not a disaggregated consumer.
+        is_ec_consumer = (
+            ec_config is not None
+            and ec_config.is_ec_consumer
+            and not ec_config.local_cache_default
+        )
         # Local offloading reloads this instance's own KV: it is not a
         # disaggregated consumer, and must not turn embedding inputs on.
         is_kv_consumer = (

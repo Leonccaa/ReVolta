@@ -1,10 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""EmbeddingCache — named-entry block cache with FIFO eviction.
+"""EmbeddingCache — named-entry block cache with LRU eviction.
 
 Manages a fixed pool of block IDs keyed by content identity (mm_hash).
 Entries transition through: not-ready → ready (evictable) → pinned.
-Eviction targets ready + unpinned entries in FIFO order.
+Eviction targets ready + unpinned entries, least recently used first: an
+entry becomes most recent when it is marked ready and when the last pin
+of a load is released.
 
 All public methods are thread-safe.
 """
@@ -46,11 +48,13 @@ class CacheEntry:
 
 
 class EmbeddingCache:
-    """Fixed-size block cache with FIFO eviction.
+    """Fixed-size block cache with LRU eviction.
 
     Entries are keyed by content identity (e.g. mm_hash). Blocks are
     allocated from a free-set; when space is needed, ready + unpinned
-    entries are evicted oldest-first.
+    entries are evicted least recently used first. A pin (a load) takes an
+    entry off the eviction list; the last unpin puts it back at the most
+    recent end.
 
     The caller is responsible for deciding *when* to call ``mark_ready``
     (e.g. after enough engine steps have elapsed for the worker to have
@@ -64,7 +68,7 @@ class EmbeddingCache:
         self._free_blocks: list[int] = list(range(num_blocks))
         # Key → live entry (all states: not-ready, ready, pinned).
         self._entries: dict[str, CacheEntry] = {}
-        # Ready + unpinned entries in insertion order (FIFO eviction).
+        # Ready + unpinned entries, least recently used first.
         self._entries_free_list: OrderedDict[str, None] = OrderedDict()
         # Total blocks reclaimable via eviction (fail-fast check).
         self._evictable_block_count: int = 0
@@ -73,6 +77,11 @@ class EmbeddingCache:
         """Return the entry for *key*, or None if not present."""
         with self._lock:
             return self._entries.get(key)
+
+    def num_available_blocks(self) -> int:
+        """Blocks free or held by ready, unpinned entries (evictable)."""
+        with self._lock:
+            return len(self._free_blocks) + self._evictable_block_count
 
     def has_held_entries(self) -> bool:
         """True if any entry is not-ready or pinned (an in-flight transfer).
@@ -181,7 +190,7 @@ class EmbeddingCache:
             self._free_blocks.extend(entry.block_ids)
 
     def _evict_until(self, n_blocks: int) -> None:
-        """Evict ready+unpinned entries FIFO until enough space. Lock held."""
+        """Evict ready+unpinned entries LRU until enough space. Lock held."""
         while len(self._free_blocks) < n_blocks:
             key, _ = self._entries_free_list.popitem(last=False)
             entry = self._entries.pop(key)

@@ -149,6 +149,10 @@ class ECCPUConnector(ECConnectorBase):
             request, num_computed_tokens
         )
 
+    def can_admit(self, request: "Request", num_computed_tokens: int) -> bool:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.can_admit(request, num_computed_tokens)
+
     def take_unavailable_requests(self) -> set[str]:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.take_unavailable_requests()

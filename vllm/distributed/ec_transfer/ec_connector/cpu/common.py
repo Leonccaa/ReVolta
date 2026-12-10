@@ -36,8 +36,7 @@ class ECCPUConnectorMetadata(ECConnectorMetadata):
     # mapped to (transfer_id, block_ids, shape); the worker's start_load_caches
     # makes mmap[block_ids] the encoder_cache entry, which each step copies its
     # rows from; the blocks stay pinned until the GPU encoder cache frees the
-    # entry. An ec_both worker copies the blocks whole to the GPU and reports
-    # the transfer_id once its copy lands. The id is minted per dispatch, so
+    # entry. The id is minted per dispatch, so
     # two loads of the same mm_hash in different steps are distinct and a late
     # report from the earlier one cannot release the later one's pin.
     loads: dict[str, tuple[int, list[int], tuple[int, int]]] = field(

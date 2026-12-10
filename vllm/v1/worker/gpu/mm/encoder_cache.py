@@ -10,14 +10,14 @@ from vllm.multimodal.inputs import MultiModalFeatureSpec
 
 
 def uses_host_encoder_cache(vllm_config: VllmConfig) -> bool:
-    """A consumer-only ECCPUConnector instance keeps loaded encoder outputs in
-    the pinned host region and copies only each step's rows to the GPU. An
-    ec_both instance loads whole outputs into the GPU encoder cache."""
+    """An ECCPUConnector consumer, ec_both included, keeps loaded encoder
+    outputs in the pinned host region and copies only each step's rows to the
+    GPU. The blocks stay pinned until the GPU encoder cache frees the entry.
+    Outputs an ec_both instance encodes itself stay on the GPU."""
     ec_config = vllm_config.ec_transfer_config
     return (
         ec_config is not None
         and ec_config.is_ec_consumer
-        and not ec_config.is_ec_producer
         and ec_config.ec_connector == "ECCPUConnector"
     )
 
@@ -50,6 +50,23 @@ class HostEncoderOutput:
         ends = np.minimum(self.run_ends[first:last], hi)
         addrs = self.run_addrs[first:last] + (starts - self.run_starts[first:last])
         return addrs, starts - lo, ends - starts
+
+    def to_device(self, device: torch.device) -> torch.Tensor:
+        """Copy the whole output to `device`, on the current stream. The
+        host blocks must stay pinned until the copy has run."""
+        from vllm._custom_ops import swap_blocks_batch
+
+        rows, width = self.shape
+        out = torch.empty(
+            rows * width * self.dtype.itemsize, dtype=torch.uint8, device=device
+        )
+        addrs, offsets, sizes = self.row_copies(0, rows)
+        swap_blocks_batch(
+            torch.from_numpy(addrs),
+            torch.from_numpy(offsets + out.data_ptr()),
+            torch.from_numpy(sizes),
+        )
+        return out.view(self.dtype).view(rows, width)
 
 
 class EncoderCache:

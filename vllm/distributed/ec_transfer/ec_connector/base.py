@@ -274,6 +274,13 @@ class ECConnectorBase(ABC):
         """
         return True
 
+    def can_admit(self, request: "Request", num_computed_tokens: int) -> bool:
+        """Whether the connector's cache can hold the encoder outputs of the
+        request from ``num_computed_tokens`` on beside the entries in use.
+        False keeps the request waiting; it is asked again on a later step.
+        """
+        return True
+
     def take_unavailable_requests(self) -> set[str]:
         """Request IDs whose encoder inputs the connector can no longer obtain.
 

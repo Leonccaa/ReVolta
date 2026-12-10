@@ -694,3 +694,133 @@ def test_sampled_odd_frame_count_keeps_one_timestamp_per_pair(info_factory):
     assert t == 3 and t * h * w // 4 <= 2048
     timestamps = result["timestamps"][0]
     assert len(timestamps) == t and timestamps == sorted(timestamps)
+
+
+def _ec_config(
+    architecture, ec_transfer_config=None, language_model_only=False, limits=None
+):
+    model_config = _limit_config(architecture, limits or {})
+    model_config.multimodal_config.language_model_only = language_model_only
+    model_config.max_model_len = 524288
+    model_config.dtype = torch.float16
+    model_config.get_inputs_embeds_size = lambda: 2560
+    return SimpleNamespace(
+        model_config=model_config, ec_transfer_config=ec_transfer_config
+    )
+
+
+@pytest.mark.parametrize(
+    "architecture",
+    ["Qwen4ExpForConditionalGeneration", "Qwen4MoeForConditionalGeneration"],
+)
+def test_profile_caches_encoder_outputs_in_eccpu(monkeypatch, architecture):
+    """Flash-Next and Qwen4-35B-A3B default to an ec_both ECCPUConnector
+    without NIXL, equal to writing it out: one 512K prompt's outputs (2.5
+    GiB) rounded up to 3 GiB, plus 1 GiB."""
+    from vllm.config.ec_transfer import ECTransferConfig
+    from vllm.v1.worker.gpu.mm.encoder_cache import uses_host_encoder_cache
+
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    cfg = _ec_config(architecture)
+    vllm_config._apply_default_ec_cache(cfg)
+    explicit = ECTransferConfig(
+        ec_connector="ECCPUConnector",
+        ec_role="ec_both",
+        ec_connector_extra_config={"ec_cpu_bytes": 4 << 30},
+    )
+    default = cfg.ec_transfer_config
+    fields = lambda c: {  # noqa: E731
+        k: v
+        for k, v in vars(c).items()
+        if k not in ("engine_id", "local_cache_default")
+    }
+    assert fields(default) == fields(explicit)
+    assert default.local_cache_default and not explicit.local_cache_default
+    assert uses_host_encoder_cache(cfg)
+
+
+def test_explicit_ec_config_wins(monkeypatch):
+    from vllm.config.ec_transfer import ECTransferConfig
+
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    explicit = ECTransferConfig(
+        ec_connector="ECCPUConnector",
+        ec_role="ec_consumer",
+        ec_connector_extra_config={"ec_cpu_bytes": 8 << 30},
+    )
+    cfg = _ec_config("Qwen4ExpForConditionalGeneration", explicit)
+    vllm_config._apply_default_ec_cache(cfg)
+    assert cfg.ec_transfer_config is explicit
+
+
+@pytest.mark.parametrize(
+    "architecture,language_model_only,limits",
+    [
+        ("HYV4FlashVLForConditionalGeneration", False, None),
+        ("Qwen3VLForConditionalGeneration", False, None),
+        ("Qwen4ExpForConditionalGeneration", True, None),
+        # The same text-only start, written as limits of 0.
+        ("Qwen4ExpForConditionalGeneration", False, {"image": 0, "video": 0}),
+        ("Qwen4MoeForConditionalGeneration", False, {"image": 0, "video": 0}),
+    ],
+)
+def test_no_ec_default_without_profile_or_images(
+    monkeypatch, architecture, language_model_only, limits
+):
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    cfg = _ec_config(
+        architecture, language_model_only=language_model_only, limits=limits
+    )
+    vllm_config._apply_default_ec_cache(cfg)
+    assert cfg.ec_transfer_config is None
+
+
+def test_ec_default_with_images_only(monkeypatch):
+    """Video off still leaves images to cache."""
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    cfg = _ec_config("Qwen4ExpForConditionalGeneration", limits={"video": 0})
+    vllm_config._apply_default_ec_cache(cfg)
+    assert cfg.ec_transfer_config.ec_role == "ec_both"
+
+
+@pytest.mark.parametrize("enable_mm_embeds", [False, True])
+def test_default_ec_cache_takes_no_remote_embedding_inputs(
+    monkeypatch, enable_mm_embeds
+):
+    """The default ECCPU cache has no remote producer: the frontend keeps
+    refusing embedding inputs (and metadata-only ones) unless
+    --enable-mm-embeds is given, and then still requires the tensors."""
+    from vllm.config import VllmConfig
+    from vllm.entrypoints.chat_utils import AsyncMultiModalContentParser
+
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    cfg = _ec_config("Qwen4ExpForConditionalGeneration")
+    mm_config = cfg.model_config.multimodal_config
+    mm_config.enable_mm_embeds = enable_mm_embeds
+    cfg.kv_transfer_config = None
+    vllm_config._apply_default_ec_cache(cfg)
+    VllmConfig._resolve_mm_embedding_inputs(cfg)
+    assert mm_config.allow_missing_mm_embeddings is False
+    assert mm_config.enable_mm_embeds is enable_mm_embeds
+    if not enable_mm_embeds:
+        parser = SimpleNamespace(
+            model_config=SimpleNamespace(get_multimodal_config=lambda: mm_config)
+        )
+        with pytest.raises(ValueError, match="--enable-mm-embeds"):
+            AsyncMultiModalContentParser.parse_image_embeds(parser, None)
+
+
+@pytest.mark.parametrize("role", ["ec_consumer", "ec_both"])
+def test_explicit_ec_consumer_takes_metadata_only_embeddings(monkeypatch, role):
+    from vllm.config import VllmConfig
+    from vllm.config.ec_transfer import ECTransferConfig
+
+    monkeypatch.setattr(current_platform, "is_cuda", lambda: True)
+    explicit = ECTransferConfig(ec_connector="ECCPUConnector", ec_role=role)
+    cfg = _ec_config("Qwen4ExpForConditionalGeneration", explicit)
+    cfg.kv_transfer_config = None
+    vllm_config._apply_default_ec_cache(cfg)
+    VllmConfig._resolve_mm_embedding_inputs(cfg)
+    mm_config = cfg.model_config.multimodal_config
+    assert mm_config.allow_missing_mm_embeddings is True
+    assert mm_config.enable_mm_embeds is True

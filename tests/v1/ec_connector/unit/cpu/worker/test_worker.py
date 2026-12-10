@@ -652,7 +652,6 @@ def test_shutdown_calls_region_cleanup_and_swallows_errors(caplog_vllm):
     worker._save_count = 0
     worker._save_mm_hashes = []
     worker._inflight_saves = deque()
-    worker._inflight_loads = deque()
     worker._inflight_releases = deque()
     worker._stream_pool = []
     worker._event_pool = []
@@ -680,7 +679,7 @@ def test_shutdown_calls_region_cleanup_and_swallows_errors(caplog_vllm):
 def test_e2e_scheduler_worker_save_then_load(make_worker, monkeypatch):
     """Full pipeline: scheduler allocates blocks, worker saves a GPU tensor to
     mmap via flush_saves, the worker's completion report marks the entry ready,
-    the ec_both worker loads it back to the GPU, the encoder runner gathers
+    the ec_both worker makes it a host-resident entry, the encoder runner gathers
     its rows, and the result matches the original.
 
     Exercises the real scheduler + worker cooperation through a shared

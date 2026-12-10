@@ -8,6 +8,9 @@ import time
 
 import torch
 
+from vllm.distributed.device_communicators.cuda_wrapper import (
+    clear_torch_cuda_last_error,
+)
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
@@ -235,10 +238,6 @@ class SharedOffloadRegion:
             if result.value != 0:
                 # Clear CUDA's last error: a later kernel launch check would
                 # raise it as its own.
-                from vllm.distributed.device_communicators.cuda_wrapper import (
-                    clear_torch_cuda_last_error,
-                )
-
                 clear_torch_cuda_last_error()
                 logger.warning(
                     "cudaHostUnregister failed for rank=%d (code=%d)",

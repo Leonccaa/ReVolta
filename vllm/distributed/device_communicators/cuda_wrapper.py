@@ -6,6 +6,7 @@ convenient for use when we just need to call a few functions.
 """
 
 import ctypes
+import functools
 import os
 from dataclasses import dataclass
 from typing import Any
@@ -39,24 +40,26 @@ class Function:
     argtypes: list[Any]
 
 
+@functools.cache
+def _torch_cuda_get_last_error() -> Any:
+    assert torch.version.cuda is not None, "torch is not built with CUDA"
+    major = torch.version.cuda.split(".")[0]
+    # Only the copy already loaded under the runtime's soname: torch's.
+    lib = ctypes.CDLL(f"libcudart.so.{major}", mode=os.RTLD_NOLOAD)
+    return lib.cudaGetLastError
+
+
 def clear_torch_cuda_last_error() -> None:
     """Clear the last error of the CUDA runtime torch uses.
 
     A failed runtime call made through ``torch.cuda.cudart()`` (which has no
     cudaGetLastError) leaves its error as the thread's last error, and torch's
     next kernel launch check raises it as its own. CudaRTLibrary may load
-    another copy (a wheel can bundle a renamed libcudart), so this opens the
-    runtime by soname, only if already loaded. A statically linked runtime
-    has nothing to share and is left alone.
+    another copy (a wheel can bundle a renamed libcudart), so the runtime is
+    opened by soname, only if already loaded, once per process; it raises
+    OSError if torch's runtime is not loaded under that name.
     """
-    major = (torch.version.cuda or "").split(".")[0]
-    if not major:
-        return
-    try:
-        lib = ctypes.CDLL(f"libcudart.so.{major}", mode=os.RTLD_NOLOAD)
-    except OSError:
-        return
-    lib.cudaGetLastError()
+    _torch_cuda_get_last_error()()
 
 
 class CudaRTLibrary:

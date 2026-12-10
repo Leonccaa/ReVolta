@@ -30,6 +30,9 @@ from vllm.config import (
 )
 from vllm.config.kernel import Sm70PleTuningConfig
 from vllm.distributed import tensor_model_parallel_all_reduce
+from vllm.distributed.device_communicators.cuda_wrapper import (
+    clear_torch_cuda_last_error,
+)
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.ple.ngram import (
@@ -704,10 +707,6 @@ def _unregister_host_ptr(ptr: int) -> None:
     # CUDA's last error, cleared so that no later kernel launch check raises
     # it as its own.
     if torch.cuda.cudart().cudaHostUnregister(ptr).value != 0:
-        from vllm.distributed.device_communicators.cuda_wrapper import (
-            clear_torch_cuda_last_error,
-        )
-
         clear_torch_cuda_last_error()
 
 

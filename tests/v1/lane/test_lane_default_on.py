@@ -169,11 +169,13 @@ def test_explicit_lane_fails_start_up_when_the_kv_cache_is_short(
 
 
 def test_lane_missing_on_a_worker_is_dropped_before_planning(monkeypatch):
-    # A worker found the lane unsupported (no peer access): the KV cache is
-    # planned without it from the start, host KV's lane view included.
+    # The workers found the lane unsupported (no peer access; every rank
+    # decides alike): the KV cache is planned without it from the start, host
+    # KV's lane view included, with the memory profiled before.
     from vllm.v1.engine import core
 
     seen: list[bool] = []
+    budgets: list[list[int]] = []
     config = SimpleNamespace(
         prefill_lane_config=SimpleNamespace(enabled=True, enabled_by_default=True),
         cache_config=SimpleNamespace(kv_cache_memory_bytes=None),
@@ -182,15 +184,17 @@ def test_lane_missing_on_a_worker_is_dropped_before_planning(monkeypatch):
 
     def get_kv_cache_configs(vllm_config, specs, available):
         seen.append(vllm_config.prefill_lane_config.enabled)
+        budgets.append(available)
         return ["kv"]
 
     monkeypatch.setattr(core, "get_kv_cache_configs", get_kv_cache_configs)
     engine = object.__new__(core.EngineCore)
-    engine.model_executor = _Executor([0, 0], running=(True, False))
-    assert engine._kv_cache_configs_without_lane_if_needed(config, [None], [200]) == [
-        "kv"
-    ]
+    engine.model_executor = _Executor([None, None], running=(False, False))
+    assert engine._kv_cache_configs_without_lane_if_needed(
+        config, [None, None], [200, 200]
+    ) == ["kv"]
     assert seen == [False]
+    assert budgets == [[200, 200]]
     assert engine.model_executor.calls == ["prefill_lane_running", "drop_prefill_lane"]
 
 
@@ -274,8 +278,9 @@ def test_kv_replan_profiles_the_main_path_again_as_if_lane_off(
     assert engine.available_gpu_memory_for_kv_cache == (fixed or 640 * MiB)
 
 
-def test_drop_without_a_lane_keeps_the_memory_profiled_before(monkeypatch):
-    # No rank started the lane: nothing to free, and no rank profiles again.
+def test_drop_without_a_lane_profiles_nothing(monkeypatch):
+    # No rank started the lane: nothing to free and no rank profiles again.
+    # An encoder-only instance gets here with no KV budget profiled at all.
     from vllm.v1.worker import gpu_worker
 
     monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
@@ -287,13 +292,12 @@ def test_drop_without_a_lane_keeps_the_memory_profiled_before(monkeypatch):
         prefill_lane_config=SimpleNamespace(enabled=True)
     )
     worker._prefill_lane = None
-    worker.available_kv_cache_memory_bytes = 200
 
     def profile():
         raise AssertionError("profiled without a lane to drop")
 
     worker._profile_available_memory = profile
-    assert worker.drop_prefill_lane() == 200
+    assert worker.drop_prefill_lane() is None
     assert worker.vllm_config.prefill_lane_config.enabled is False
 
 

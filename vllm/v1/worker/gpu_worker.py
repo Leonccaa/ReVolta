@@ -1517,7 +1517,7 @@ class Worker(WorkerBase):
 
         return None
 
-    def drop_prefill_lane(self) -> int:
+    def drop_prefill_lane(self) -> int | None:
         """Turn the lane off before the KV cache exists (engine start-up RPC,
         collective). Returns this rank's KV cache memory without the lane,
         planned as if it had been off from the start: the lane, its
@@ -1525,15 +1525,16 @@ class Worker(WorkerBase):
         is profiled again, its encoder included where the lane was to encode
         for it. Every rank started the lane or none did (PrefillLane.create
         decides on all of them), so every rank profiles again or none does:
-        the profile runs TP collectives. Without a lane the memory profiled
-        before is kept; with a fixed KV cache size, that size. The main path
+        the profile runs TP collectives. Without a lane nothing is profiled
+        and None is returned (an encoder-only instance has no KV budget);
+        with a fixed KV cache size, that size. The main path
         keeps its step limit (max_num_scheduled_tokens): its graphs and
         compile cache were built for that step."""
         self.vllm_config.prefill_lane_config.enabled = False
         fixed = self.cache_config.kv_cache_memory_bytes
         lane = self._prefill_lane
         if lane is None:
-            return fixed or self.available_kv_cache_memory_bytes
+            return None
         from vllm.distributed.parallel_state import destroy_tp_lane_groups
 
         lane.shutdown()

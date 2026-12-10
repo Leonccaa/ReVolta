@@ -5869,7 +5869,15 @@ def test_ec_requeued_lane_prefill_stays_a_kv_holder(make_ec_cpu_scheduler):
     scheduler.add_request(lane_request)
     (job,) = _ec_lane_step(scheduler).lane_jobs
     assert job.end == 320
-    # B's remote read evicts the LRU tail while the lane job runs.
+    # The tail is evicted while the lane job runs. NIXL admission pins it
+    # until R has computed it, so the test drops that pin, as a preemption
+    # would, and evicts the tail before R is admitted again.
+    delegate.unpin_request(lane_request, lane_request.num_tokens)
+    cache = delegate._cache
+    free = len(cache._free_blocks)
+    with cache._lock:
+        cache._entries_free_list.move_to_end("tail", last=False)
+        cache._evict_until(free + 1)
     scheduler.add_request(cold)
     _ec_lane_step(scheduler, finished=[job.job_id])
     assert delegate._cache.get("tail") is None

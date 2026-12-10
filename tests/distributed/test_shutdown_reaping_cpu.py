@@ -23,6 +23,8 @@ from vllm.utils import process_reaping as reaping
 from vllm.v1 import utils as engine_utils
 from vllm.v1.executor import multiproc_executor as mp
 
+from .shutdown_utils import FakeProcessGroup
+
 
 class Clock:
     def __init__(self):
@@ -281,7 +283,7 @@ def test_engine_parent_honors_receipt_and_bounded_tree_kill(
 
 
 def test_six_half_second_aborts_run_in_parallel(monkeypatch):
-    order: list[str] = []
+    order: list[FakeProcessGroup] = []
     comms = []
     release = threading.Event()
     monkeypatch.setattr(
@@ -305,7 +307,8 @@ def test_six_half_second_aborts_run_in_parallel(monkeypatch):
         custom.ca_comm = custom.fi_ar_comm = custom.all2all_manager = None
         group = ps.GroupCoordinator.__new__(ps.GroupCoordinator)
         group.device_communicator = custom
-        group.device_group, group.cpu_group = name + ".nccl", name + ".gloo"
+        group.device_group = FakeProcessGroup(name + ".nccl")
+        group.cpu_group = FakeProcessGroup(name + ".gloo")
         group.mq_broadcaster = None
         monkeypatch.setattr(ps, name, group)
     started = time.monotonic()
@@ -404,8 +407,8 @@ def _slow_worker_entry(ready, death, retirement, events, release):
         result.device_communicator = SimpleNamespace(
             destroy=lambda: order.append(name + ".custom")
         )
-        result.device_group = name + ".device"
-        result.cpu_group = name + ".cpu"
+        result.device_group = FakeProcessGroup(name + ".device")
+        result.cpu_group = FakeProcessGroup(name + ".cpu")
         result.mq_broadcaster = None
         return result
 
@@ -423,7 +426,7 @@ def _slow_worker_entry(ready, death, retirement, events, release):
             patch.object(
                 ps.torch.distributed,
                 "destroy_process_group",
-                lambda pg=None: order.append(pg or "default"),
+                lambda pg=None: order.append(pg.label if pg is not None else "default"),
             )
         )
         stack.enter_context(patch.object(mp, "WorkerProc", Worker))

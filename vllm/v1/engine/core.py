@@ -1104,13 +1104,18 @@ class EngineCore:
                 if not receipt.isolated and not getattr(
                     self, "_host_kv_quarantined", False
                 ):
-                    self.model_executor._worker_shutdown_requested_at = (
-                        self._shutdown_requested_at
-                    )
-                    self.model_executor.shutdown()
+                    self._shutdown_model_executor()
             raise
         finally:
             controller.lock.release()
+
+    def _shutdown_model_executor(self) -> None:
+        with _shutdown_step("model-executor-shutdown"):
+            # Worker cleanup shares the request-drain budget.
+            self.model_executor._worker_shutdown_requested_at = (
+                self._shutdown_requested_at
+            )
+            self.model_executor.shutdown()
 
     def _shutdown_resources(self):
         if getattr(self, "_host_kv_shutdown_complete", False):
@@ -1158,37 +1163,54 @@ class EngineCore:
                         self.scheduler.shutdown(deadline=deadline)
             finally:
                 if self.model_executor:
-                    with _shutdown_step("model-executor-shutdown"):
-                        # Worker cleanup shares the request-drain budget.
-                        self.model_executor._worker_shutdown_requested_at = getattr(
-                            self, "_shutdown_requested_at", None
-                        )
-                        self.model_executor.shutdown()
+                    self._shutdown_model_executor()
             if self.scheduler and deadline is None:
                 with _shutdown_step("scheduler-shutdown"):
                     self.scheduler.shutdown()
-        except TimeoutError:
+        except TimeoutError as error:
             if host_pool is None:
                 raise
             self._host_kv_quarantined = True
-            if self.vllm_config.shutdown_timeout == 0:
+            skip_writeback = self.vllm_config.shutdown_timeout == 0
+            if skip_writeback:
                 logger.info(
                     "Host KV final write-back skipped because --shutdown-timeout "
                     "is 0; unwritten pages will miss after restart. To preserve "
                     "them, set a positive timeout (recommended: 20 seconds)."
                 )
+            else:
+                logger.exception(
+                    "Host KV shutdown quarantined (not a successful drain or SIGKILL): "
+                    "deadline=%s status=%s pending_seals=%d missing_ranks=%s",
+                    deadline,
+                    host_pool.host_pages.diagnostics(),
+                    sum(
+                        len(p) for p in getattr(host_pool, "pending_seals", {}).values()
+                    ),
+                    sorted(
+                        set(range(host_pool.host_pages.num_workers))
+                        - set(getattr(self, "_host_kv_received_ranks", ()))
+                    ),
+                )
+            from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+
+            # Core keeps its mapping. Separate workers retire their own IO
+            # before unmapping; an in-process drain can still be using it.
+            if isinstance(self.model_executor, MultiprocExecutor) and not getattr(
+                self, "_host_kv_drained", False
+            ):
+                controller = getattr(self, "lookup_stats_shutdown", None)
+                if controller is not None:
+                    controller.finish(
+                        prerequisite_error=f"prerequisite_failed/{type(error).__name__}"
+                    )
+                # No final flush follows, so there is nothing to defer worker
+                # reaping for. Reap now: with a positive timeout the error below
+                # skips the later reap_workers() in _shutdown_for_process_exit.
+                self.model_executor._defer_worker_reap = False
+                self._shutdown_model_executor()
+            if skip_writeback:
                 return
-            logger.exception(
-                "Host KV shutdown quarantined (not a successful drain or SIGKILL): "
-                "deadline=%s status=%s pending_seals=%d missing_ranks=%s",
-                deadline,
-                host_pool.host_pages.diagnostics(),
-                sum([len(p) for p in getattr(host_pool, "pending_seals", {}).values()]),
-                sorted(
-                    set(range(host_pool.host_pages.num_workers))
-                    - set(getattr(self, "_host_kv_received_ranks", ()))
-                ),
-            )
             raise
 
         # Undo the gc.freeze() from __init__ so that the objects allocated

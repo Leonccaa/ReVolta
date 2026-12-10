@@ -132,6 +132,28 @@ def test_given_limits_fail_instead_of_being_lowered(given, error):
 
 
 @pytest.mark.parametrize(
+    "given, error",
+    [
+        # The profile's 1200 is above max_num_batched_tokens, not given.
+        ({}, None),
+        ({"main_step_tokens": 1200}, "main_step_tokens=1200"),
+    ],
+)
+def test_second_post_init_keeps_the_given_limits(given, error):
+    # VllmConfig.__post_init__ runs again after the engine handshake, on the
+    # resolved config.
+    config = PrefillLaneConfig(enabled=True, **given)
+    for _ in range(2):
+        assert config.given_limits() == given
+        config.resolve({"main_step_tokens": 1200})
+        if error is None:
+            config.check_given_limits(config.given_limits(), 1024)
+        else:
+            with pytest.raises(ValueError, match=error):
+                config.check_given_limits(config.given_limits(), 1024)
+
+
+@pytest.mark.parametrize(
     "step, seqs, drafts, want",
     [
         # One 1072-token block beside 16 decodes with 7 drafts: two blocks.

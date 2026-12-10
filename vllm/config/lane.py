@@ -65,6 +65,12 @@ class PrefillLaneConfig:
     """Set by ``resolve``: ``enabled`` was unset and took the model profile's
     (or the built-in) value. Not an option."""
 
+    given_step_limits: dict[str, int] | None = None
+    """Set by the first ``given_limits``: the step and chunk limits the user
+    set. ``VllmConfig.__post_init__`` runs again after the engine handshake,
+    when ``resolve`` has filled them; this keeps a profile default from
+    being taken for a given value there. Not an option."""
+
     multimodal: bool | None = None
     """For debugging, not kept long term: ``{"multimodal": false}`` keeps
     prompts with images or video on the main path while the lane still takes
@@ -289,9 +295,14 @@ class PrefillLaneConfig:
     the measured amount to set here."""
 
     def given_limits(self) -> dict[str, int]:
-        """The step and chunk limits set by the user (call before resolve)."""
-        names = ("main_step_tokens", "chunk_tokens", "chunk_tokens_full")
-        return {n: getattr(self, n) for n in names if getattr(self, n) is not None}
+        """The step and chunk limits set by the user (first call before
+        resolve)."""
+        if self.given_step_limits is None:
+            names = ("main_step_tokens", "chunk_tokens", "chunk_tokens_full")
+            self.given_step_limits = {
+                n: getattr(self, n) for n in names if getattr(self, n) is not None
+            }
+        return self.given_step_limits
 
     def check_given_limits(
         self, given: dict[str, int], max_num_batched_tokens: int

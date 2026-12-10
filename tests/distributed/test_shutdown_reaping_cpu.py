@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """CPU receipts and kernel-exit doubles; no CUDA or NCCL runtime claims."""
 
+import asyncio
 import ctypes
 import multiprocessing
 import os
@@ -9,9 +10,11 @@ import platform
 import signal
 import threading
 import time
+import weakref
 from contextlib import ExitStack, nullcontext, suppress
+from functools import partial
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -280,6 +283,103 @@ def test_engine_parent_honors_receipt_and_bounded_tree_kill(
         warning.assert_called_once()
     else:
         warning.assert_not_called()
+
+
+def test_explicit_engine_shutdown_claims_cleanup_before_waking_monitor(monkeypatch):
+    from vllm.v1.engine import utils
+
+    manager = utils.CoreEngineProcManager.__new__(utils.CoreEngineProcManager)
+    manager.processes = []
+    manager.retirements = {}
+    manager._reap_timeout = 0
+    manager.manager_stopped = threading.Event()
+    manager._finalizer = weakref.finalize(manager, lambda: None)
+    set_stopped = manager.manager_stopped.set
+
+    def set_stopped_and_run_monitor():
+        if not manager.manager_stopped.is_set():
+            set_stopped()
+            manager.monitor_engine_liveness()
+
+    monkeypatch.setattr(manager.manager_stopped, "set", set_stopped_and_run_monitor)
+    reap = Mock()
+    monkeypatch.setattr(utils, "shutdown", reap)
+
+    manager.shutdown(timeout=35)
+
+    reap.assert_called_once_with([], timeout=35, retirements={}, reap_timeout=0)
+
+
+def _retiring_engine_core(ready, *, retirement_pipe, **_):
+    def on_term(*_):
+        time.sleep(0.2)
+        reaping.notify_process_retired(retirement_pipe)
+        time.sleep(0.3)
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, on_term)
+    ready.send(True)
+    while True:
+        signal.pause()
+
+
+@pytest.mark.parametrize("grace,exitcode", [(5.0, 0), (0.0, -signal.SIGKILL)])
+def test_engine_manager_can_wait_for_real_retirement(monkeypatch, grace, exitcode):
+    from vllm.config import DeviceConfig, VllmConfig
+    from vllm.entrypoints.openai.api_server import (
+        build_async_engine_client_from_engine_args,
+    )
+    from vllm.v1.engine import utils
+    from vllm.v1.engine.async_llm import AsyncLLM
+    from vllm.v1.engine.core import EngineCoreProc
+
+    config = VllmConfig(
+        device_config=DeviceConfig(device="cpu"), shutdown_engine_grace=grace
+    )
+    context = multiprocessing.get_context("fork")
+    reader, writer = context.Pipe(duplex=False)
+    monkeypatch.setattr(utils, "get_mp_context", lambda: context)
+    monkeypatch.setattr(
+        EngineCoreProc, "run_engine_core", partial(_retiring_engine_core, writer)
+    )
+    manager = utils.CoreEngineProcManager(
+        1,
+        0,
+        0,
+        config,
+        local_client=True,
+        handshake_address="",
+        executor_class=mp.MultiprocExecutor,
+        log_stats=False,
+    )
+    (proc,) = manager.processes
+    writer.close()
+    try:
+        assert reader.poll(5) and reader.recv()
+        client = Mock(
+            errored=False, reset_mm_cache=AsyncMock(), shutdown=manager.shutdown
+        )
+        monkeypatch.setattr(AsyncLLM, "from_vllm_config", Mock(return_value=client))
+        engine_args = SimpleNamespace(
+            create_engine_config=Mock(return_value=config),
+            enable_log_requests=False,
+            aggregate_engine_logging=False,
+            disable_log_stats=True,
+        )
+
+        async def close_client():
+            async with build_async_engine_client_from_engine_args(engine_args):
+                pass
+
+        started = time.monotonic()
+        asyncio.run(close_client())
+        assert proc.exitcode == exitcode
+        assert (manager.retirements[proc].retired_at is not None) == (grace > 0)
+        assert time.monotonic() - started < 2.0
+    finally:
+        manager.shutdown(timeout=0)
+        reader.close()
+        proc.close()
 
 
 def test_six_half_second_aborts_run_in_parallel(monkeypatch):

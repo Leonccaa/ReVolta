@@ -234,8 +234,8 @@ class CoreEngineProcManager:
 
     def shutdown(self, timeout: float | None = None) -> None:
         """Shutdown engine core processes with configurable timeout."""
-        self.manager_stopped.set()
         if self._finalizer.detach() is not None:
+            self.manager_stopped.set()
             shutdown(
                 self.processes,
                 timeout=timeout,

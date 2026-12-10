@@ -767,6 +767,7 @@ class EngineArgs:
     tokens_only: bool = False
 
     shutdown_timeout: int = 0
+    shutdown_engine_grace: float = 5.0
     shutdown_reap_timeout: float | None = None
 
     watchdog_config: WatchdogConfig = get_field(VllmConfig, "watchdog_config")
@@ -1682,6 +1683,10 @@ class EngineArgs:
             type=int,
             default=0,
             help="Shutdown timeout in seconds. 0 = abort, >0 = wait.",
+        )
+
+        parser.add_argument(
+            "--shutdown-engine-grace", **vllm_kwargs["shutdown_engine_grace"]
         )
 
         parser.add_argument(
@@ -2699,6 +2704,7 @@ class EngineArgs:
             revolta_profile_serving=revolta_profile_serving,
             weight_transfer_config=self.weight_transfer_config,
             shutdown_timeout=self.shutdown_timeout,
+            shutdown_engine_grace=self.shutdown_engine_grace,
             shutdown_reap_timeout=self.shutdown_reap_timeout,
             watchdog_config=self.watchdog_config,
         )

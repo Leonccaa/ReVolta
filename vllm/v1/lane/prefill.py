@@ -399,10 +399,8 @@ class PrefillLaneRunner(GPUModelRunner):
         self._job_ec_saves: dict[int, tuple[Any, set[str]]] = {}
         # For a cached host-resident output whose loading job has passed it
         # while other jobs still hold it: one load (transfer id) kept with the
-        # entry, released when the entry leaves the cache; and how many loads
-        # were kept that way.
+        # entry, released when the entry leaves the cache.
         self._cache_loads: dict[str, int] = {}
-        self.kept_loads = 0
         # The outputs finished jobs encoded for the main path, by job, until
         # the main thread takes them (take_handover).
         self._handover: dict[int, dict[str, torch.Tensor]] = {}
@@ -923,11 +921,12 @@ class PrefillLaneRunner(GPUModelRunner):
                     and mm_hash not in self._cache_loads
                 ):
                     self._cache_loads[mm_hash] = load
-                    self.kept_loads += 1
                 else:
                     releases.append(load)
                 continue
-            kept = self._free_cached(mm_hash)
+            assert self.encoder_cache is not None
+            self.encoder_cache.free_encoder_cache(mm_hash)
+            kept = self._cache_loads.pop(mm_hash, None)
             if kept is not None:
                 releases.append(kept)
             if load is not None:
@@ -944,13 +943,6 @@ class PrefillLaneRunner(GPUModelRunner):
             )
 
             self._ec_load(ECCPUConnectorMetadata(releases=releases))
-
-    def _free_cached(self, mm_hash: str) -> int | None:
-        """Drop an output from the lane's cache; return the load another job
-        left with it (free_encoder_outputs), now to be released."""
-        assert self.encoder_cache is not None
-        self.encoder_cache.free_encoder_cache(mm_hash)
-        return self._cache_loads.pop(mm_hash, None)
 
     def hand_over_encoder_outputs(self, job: LaneJob) -> None:
         """Encode the inputs the job encodes for the main path that the
@@ -1749,7 +1741,7 @@ class PrefillLane:
                 # No forward added the request: only the encoder cache has it.
                 runner.encoder_cache.remove_request(new_req.req_id)
         logger.info(
-            "Prefill lane job %d: %s%s%s.",
+            "Prefill lane job %d: %s%s.",
             job.job_id,
             ", ".join(
                 f"{t.sms} SMs {n} chunks {s:.2f} s"
@@ -1757,9 +1749,6 @@ class PrefillLane:
                 if n
             ),
             self._comm_timer.take() if self._comm_timer is not None else "",
-            f"; EC loads kept for other jobs so far: {runner.kept_loads}"
-            if runner.kept_loads
-            else "",
         )
 
     def _agree_max(self, value: int) -> int:

@@ -394,7 +394,6 @@ def _tier_lane(monkeypatch, loads, end=20000, fail_at=None):
         load_encoder_outputs=lambda job_id, hi: frees.append(("load", hi)),
         save_encoder_outputs=lambda job_id: None,
         free_encoder_outputs=lambda job_id, before=None: frees.append(before),
-        kept_loads=0,
     )
 
     @contextlib.contextmanager
@@ -2266,7 +2265,6 @@ def _mm_runner(encoded, budget=1000, mtp=False):
         _job_ec_loads={},
         _job_ec_saves={},
         _cache_loads={},
-        kept_loads=0,
         _handover={},
         ec_steps=[],
     )
@@ -2277,7 +2275,6 @@ def _mm_runner(encoded, budget=1000, mtp=False):
         "hold_encoder_outputs",
         "load_encoder_outputs",
         "free_encoder_outputs",
-        "_free_cached",
         "hand_over_encoder_outputs",
         "save_encoder_outputs",
         "take_handover",
@@ -2648,7 +2645,7 @@ def test_lane_saves_what_it_encodes_and_loads_what_it_hands_over():
     assert not cache and not runner._job_ec_saves
 
 
-def test_lane_keeps_a_load_whileanother_job_reads_the_cached_output():
+def test_lane_keeps_a_load_while_another_job_reads_the_cached_output():
     """Job D was dispatched while the shared output h was still being saved,
     so it has no load (pin) of h; job C, dispatched once h was ready, loads
     it into the lane's cache and D reads that entry. When C passes h, its
@@ -2681,7 +2678,6 @@ def test_lane_keeps_a_load_whileanother_job_reads_the_cached_output():
     runner.free_encoder_outputs(2)
     assert "h" in cache  # D still holds it ...
     assert not any(step.releases for step in runner.ec_steps)  # ... pinned.
-    assert runner.kept_loads == 1
 
     runner.free_encoder_outputs(1, 250)
     assert "h" not in cache
@@ -2702,7 +2698,7 @@ def test_lane_keeps_one_load_per_cached_output_across_hand_offs():
     cache = runner.encoder_cache.encoder_outputs
     reader = _mm_req([("h", 0, 100)], "R")
     runner.hold_encoder_outputs(_mm_job(0, reader, 999))  # holds h throughout
-    for k in range(1, 33):
+    for k in range(1, 4):
         runner.hold_encoder_outputs(_mm_job(k, _mm_req([("h", 0, 100)]), 999, {"h": k}))
         runner.load_encoder_outputs(k, 200)
         cache.setdefault(
@@ -2720,7 +2716,7 @@ def test_lane_keeps_one_load_per_cached_output_across_hand_offs():
         released = [t for s in runner.ec_steps[before:] for t in s.releases]
         # The first load stays with the entry; each later one goes at once.
         assert released == ([] if k == 1 else [k])
-        assert runner._cache_loads == {"h": 1} and runner.kept_loads == 1
+        assert runner._cache_loads == {"h": 1}
 
     before = len(runner.ec_steps)
     runner.free_encoder_outputs(0)

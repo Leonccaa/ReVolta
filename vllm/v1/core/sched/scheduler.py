@@ -500,7 +500,7 @@ class Scheduler(SchedulerInterface):
                 host_geometry=ledger.plan.geometry if ledger is not None else None,
                 host_spare=self._lane_hot_spare,
                 host_need=self._lane_hot_need,
-                main_busy=lambda: bool(self.running or self._inflight_prefills),
+                main_busy=self._lane_main_busy,
             )
             self.lane.store_metrics = self.store_metrics
             self.lane.ec_connector = self.ec_connector
@@ -4263,6 +4263,15 @@ class Scheduler(SchedulerInterface):
             total_computed_tokens=request.num_computed_tokens,
             num_tokens_main_model=full_num_tokens,
             apply_admission_cap=True,
+        )
+
+    def _lane_main_busy(self) -> bool:
+        """Whether main-path work runs that gives blocks back: running
+        requests and in-flight prefills, not requests back from a lane job
+        (``returned``) that wait for their next one."""
+        assert self.lane is not None
+        return bool(self.running) or any(
+            r.request_id not in self.lane.returned for r in self._inflight_prefills
         )
 
     def _lane_hot_need(self, request: Request) -> int:

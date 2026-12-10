@@ -1457,6 +1457,11 @@ class VllmConfig:
     the host KV SSD final flush is skipped.
     """
 
+    shutdown_engine_grace: float = Field(default=5.0, ge=0, allow_inf_nan=False)
+    """Extra time in seconds for the local EngineCore to clean up and report
+    retirement after the request-drain budget during normal shutdown.
+    """
+
     shutdown_reap_timeout: float | None = Field(default=None, ge=0)
     """Extra process-exit wait after a terminal retirement receipt. None uses
     shutdown_timeout; explicit values are capped by shutdown_timeout. This

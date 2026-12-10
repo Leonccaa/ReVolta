@@ -248,8 +248,8 @@ def run_headless(args: argparse.Namespace):
     finally:
         timeout = None
         if shutdown_requested:
-            timeout = vllm_config.shutdown_timeout
-            logger.info("Waiting up to %d seconds for processes to exit", timeout)
+            timeout = vllm_config.shutdown_timeout + vllm_config.shutdown_engine_grace
+            logger.info("Engine cleanup deadline is %.1f seconds", timeout)
         engine_manager.shutdown(timeout=timeout)
         logger.info("Shutting down.")
 
@@ -373,7 +373,7 @@ def run_multi_api_server(args: argparse.Namespace):
         if shutdown_requested:
             timeout = vllm_config.shutdown_timeout
             shutdown_by = time.monotonic() + timeout
-            logger.info("Waiting up to %d seconds for processes to exit", timeout)
+            logger.info("Waiting up to %d seconds for API processes to exit", timeout)
 
         def to_timeout(deadline: float | None) -> float | None:
             return (
@@ -382,6 +382,9 @@ def run_multi_api_server(args: argparse.Namespace):
 
         api_server_manager.shutdown(timeout=timeout)
         if local_engine_manager:
-            local_engine_manager.shutdown(timeout=to_timeout(shutdown_by))
+            engine_timeout = to_timeout(shutdown_by)
+            if engine_timeout is not None:
+                engine_timeout += vllm_config.shutdown_engine_grace
+            local_engine_manager.shutdown(timeout=engine_timeout)
         if coordinator:
             coordinator.shutdown(timeout=to_timeout(shutdown_by))

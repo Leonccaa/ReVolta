@@ -209,6 +209,25 @@ def _is_sm70_qwen38_decode_compile_contract(
     )
 
 
+# Device memory budget (total memory times gpu_memory_utilization) at or below
+# which combo-kernel benchmarking is off by default: 16 GB V100s. It is computed
+# over the participating cards the front end sees (_participating_cuda_device_ids);
+# with data-parallel replicas on cards of different sizes a replica can start
+# with another replica's default. Set
+# inductor_compile_config.benchmark_combo_kernel to override it either way.
+SM70_TIGHT_VRAM_BUDGET_BYTES = 18 << 30
+
+
+def _sm70_tight_vram(cfg: "VllmConfig", platform: Any) -> bool:
+    """Whether the smallest card the front end sees taking part has a 16 GB-class
+    budget."""
+    device_bytes = min(
+        platform.get_device_total_memory(d) for d in _participating_cuda_device_ids(cfg)
+    )
+    budget = device_bytes * cfg.cache_config.gpu_memory_utilization
+    return budget <= SM70_TIGHT_VRAM_BUDGET_BYTES
+
+
 def _participating_cuda_device_ids(cfg: "VllmConfig") -> tuple[int, ...]:
     """Local device assignment used by UniProc/Multiproc and GPUWorker.
 
@@ -3197,13 +3216,36 @@ class VllmConfig:
                         "DFlash2 release contract. Remove this override to reuse "
                         "compiled graph caches without AOT FX-graph reload."
                     )
-                self.compilation_config.inductor_compile_config["combo_kernels"] = True
-                self.compilation_config.inductor_compile_config[
-                    "benchmark_combo_kernel"
-                ] = True
+                inductor = self.compilation_config.inductor_compile_config
+                defaulted = self.compilation_config.inductor_compile_config_defaults
+                inductor["combo_kernels"] = True
+                # Combo-kernel benchmarking and compile-time Triton autotuning
+                # (which standalone_compile turns on) run kernels on random
+                # copies of the graph inputs (about 0.5 GiB seen for the MTP
+                # drafter) during the compile that the CUDA graph capture after
+                # the KV cache triggers; on 16 GB cards that can exceed the
+                # memory left. Without compile-time autotuning, kernels tune on
+                # their first run. Explicit values are kept.
+                tight_vram = _sm70_tight_vram(self, current_platform)
+                for key, value in (
+                    ("benchmark_combo_kernel", not tight_vram),
+                    ("triton.autotune_at_compile_time", False if tight_vram else None),
+                ):
+                    if key in inductor and key not in defaulted:
+                        continue
+                    if value is None:
+                        inductor.pop(key, None)
+                        defaulted.discard(key)
+                    else:
+                        inductor[key] = value
+                        defaulted.add(key)
                 logger.info_once(
-                    "Using combo_kernels=True and benchmark_combo_kernel=True "
-                    "for SM70 Flash-V100 0.0.3 compile graph quality parity."
+                    "Using combo_kernels=True and benchmark_combo_kernel=%s "
+                    "for SM70 Flash-V100 0.0.3 compile graph quality parity%s.",
+                    inductor["benchmark_combo_kernel"],
+                    "; compile-time Triton autotuning off on this device budget"
+                    if inductor.get("triton.autotune_at_compile_time") is False
+                    else "",
                 )
                 capture_sizes = self.compilation_config.cudagraph_capture_sizes
                 logger.info_once(

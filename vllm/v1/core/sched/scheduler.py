@@ -4424,6 +4424,11 @@ class Scheduler(SchedulerInterface):
                 return False
             if request.num_computed_tokens == 0:
                 self._inflight_prefills.discard(request)
+            elif self.ec_connector is not None:
+                # The lane confirmed the prefix: the host entries the request
+                # pinned for it and no longer reads go back now, not when the
+                # main path next confirms tokens.
+                self.ec_connector.unpin_request(request, request.num_computed_tokens)
             request.status = status
             return True
 

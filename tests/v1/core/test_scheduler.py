@@ -5962,12 +5962,12 @@ def test_ec_resumed_streaming_session_is_a_kv_holder(make_ec_cpu_scheduler):
     assert steps == [{"S": 1}] * 3 + [{"R": 1}, {"T": 192}]
 
 
-def _ec_lane_scheduler(make_ec_cpu_scheduler, ec_role, **lane):
+def _ec_lane_scheduler(make_ec_cpu_scheduler, ec_role, nixl=False, **lane):
     from vllm.config import PrefillLaneConfig
     from vllm.v1.core.sched.lane import PrefillLaneScheduler
     from vllm.v1.lane import lane_encodes_for_main
 
-    scheduler, delegate = make_ec_cpu_scheduler(ec_role, cpu_blocks=8)
+    scheduler, delegate = make_ec_cpu_scheduler(ec_role, cpu_blocks=8, nixl=nixl)
     config = PrefillLaneConfig(
         enabled=True, min_prompt_tokens=300, multimodal=True, **lane
     )
@@ -5996,9 +5996,9 @@ def _lane_step(scheduler):
     return output
 
 
-def _lane_report_step(scheduler, job_id, completed_saves=()):
+def _lane_report_step(scheduler, job_id, completed_saves=(), completed_loads=()):
     """A step whose worker output reports the lane job finished on every
-    rank and the CPU saves that have landed."""
+    rank and the CPU saves and loads that have landed."""
     from vllm.v1.lane.jobs import LaneReport
 
     output = scheduler.schedule()
@@ -6010,7 +6010,8 @@ def _lane_report_step(scheduler, job_id, completed_saves=()):
             lane_report=LaneReport(finished={job_id}),
             ec_connector_output=ECConnectorOutput(
                 ec_connector_worker_meta=ECCPUWorkerMetadata(
-                    completed_saves=list(completed_saves)
+                    completed_saves=list(completed_saves),
+                    completed_loads=list(completed_loads),
                 )
             ),
         ),
@@ -6095,6 +6096,49 @@ def test_ec_both_lane_writes_what_it_encodes_to_the_host_region(
     assert not delegate._cache.get("main").evictable
     scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
     assert request.request_id not in delegate._request_pins
+
+
+def test_ec_lane_confirmed_prefix_unpins_what_the_request_no_longer_reads(
+    make_ec_cpu_scheduler,
+):
+    """With NIXL, a request whose outputs the host region already has pins
+    them at admission, before its lane job reads them. Back on the main path,
+    it lets go at once of those the job computed past: they no longer hold
+    room the region admits other requests with while the main path runs the
+    rest. It keeps the pin of the output it still reads."""
+    scheduler, delegate = _ec_lane_scheduler(
+        make_ec_cpu_scheduler, "ec_both", nixl=True
+    )
+    for mm_hash in ("lane", "main"):
+        delegate._cache.alloc(mm_hash, 4, (4, 768))
+        delegate._cache.mark_ready(mm_hash)
+    (request,) = create_requests(
+        num_requests=1,
+        num_tokens=1000,
+        max_tokens=2,
+        mm_hashes_list=[["lane", "main"]],
+        mm_positions=[
+            [PlaceholderRange(offset=100, length=4), PlaceholderRange(996, 4)]
+        ],
+    )
+    request.ec_transfer_params = {"lane": {}, "main": {}}
+    scheduler.add_request(request)
+    (job,) = _lane_step(scheduler).lane_jobs
+    assert 104 <= job.end < 1000  # past "lane", short of the end of "main"
+    assert delegate._request_pins[request.request_id] == {"lane", "main"}
+    loads = job.ec_metadata.loads
+    assert set(loads) == {"lane", "main"}
+    _lane_report_step(
+        scheduler, job.job_id, completed_loads=[load[0] for load in loads.values()]
+    )
+
+    # The step that returns it to the main path, before it confirms a token.
+    output = scheduler.schedule()
+    assert request.request_id in output.num_scheduled_tokens
+    assert delegate._request_pins[request.request_id] == {"main"}
+    assert delegate._cache.get("lane").evictable
+    assert not delegate._cache.get("main").evictable
+    scheduler.finish_requests(request.request_id, RequestStatus.FINISHED_ABORTED)
 
 
 def test_ec_both_main_path_loads_what_the_host_region_has(make_ec_cpu_scheduler):
@@ -6204,7 +6248,7 @@ def test_ec_fetch_spared_by_a_main_cache_hit_only_on_the_main_path(
         ec_connector_extra_config={"shared_storage_path": str(tmp_path)},
     )
 
-    def make(ec_role, cpu_blocks):
+    def make(ec_role, cpu_blocks, nixl=False):
         scheduler = create_scheduler(use_ec_connector=config, max_num_seqs=1)
         scheduler.ec_connector._requires_remote = True
         return scheduler, scheduler.ec_connector

@@ -313,17 +313,27 @@ class ECCPUScheduler:
         """The cache entry for ``identifier``, or None."""
         return self._cache.get(identifier)
 
-    def pin_request(self, request: "Request", num_computed_tokens: int) -> None:
+    def pin_request(
+        self,
+        request: "Request",
+        num_computed_tokens: int,
+        skip_runner_hits: bool = False,
+    ) -> None:
         """Pin, once per request, the ready entries of the outputs the
         request still needs from ``num_computed_tokens`` on, until it has
         computed them (unpin_request) or finishes (request_finished): the main
         path loads each when a step reaches it, so none may be evicted before
-        that."""
+        that. With ``skip_runner_hits``, outputs the main runner already holds
+        are left unpinned, as can_admit leaves them free to evict."""
         pins = self._request_pins.setdefault(request.request_id, set())
-        for feature in request.mm_features:
+        for input_id, feature in enumerate(request.mm_features):
             pos = feature.mm_position
             mm_hash = feature.identifier
-            if pos.offset + pos.length <= num_computed_tokens or mm_hash in pins:
+            if (
+                pos.offset + pos.length <= num_computed_tokens
+                or mm_hash in pins
+                or (skip_runner_hits and self._has_runner_hit(request, input_id))
+            ):
                 continue
             entry = self._cache.pin_if_ready(mm_hash)
             if entry is not None and entry.ready:
@@ -439,7 +449,8 @@ class ECCPUScheduler:
             return True
         # can_admit counted the ready entries as the request's: pin them
         # before a remote read allocates, so its LRU eviction cannot take them.
-        self.pin_request(request, num_computed_tokens)
+        # Runner hits are not counted, so their copies stay free to evict.
+        self.pin_request(request, num_computed_tokens, skip_runner_hits=True)
         now = time.monotonic()
         pending = False
         for input_id, feature in enumerate(request.mm_features):

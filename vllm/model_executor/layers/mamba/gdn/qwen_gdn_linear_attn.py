@@ -2685,9 +2685,10 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         )
         if self._sm70_native_prefill:
             # Reserve before memory profiling and graph capture. Each layer
-            # requests the same capacity from the worker's shared workspace.
+            # requests the same capacity from the worker's shared workspace,
+            # for the main path's step (a lane reserves its own).
             _sm70_native_gdn_prefill_workspace(
-                vllm_config.scheduler_config.max_num_batched_tokens,
+                vllm_config.main_step_buffer_rows(),
                 max(12, local_heads[1]) if qwen4_head_geometry else 12,
             )
         self._sm70_spec_cache_stride = 1

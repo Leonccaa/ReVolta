@@ -210,6 +210,14 @@ class EngineCore:
             ):
                 # A worker found the lane unsupported or over its memory budget.
                 cast(Any, self.scheduler).lane = None
+            elif (
+                hasattr(self.scheduler, "lane")
+                and cast(Any, self.scheduler).lane is None
+                and vllm_config.prefill_lane_config.enabled
+            ):
+                # The scheduler turned the lane off after the KV cache was sized
+                # (host KV hot region too small); the workers keep theirs idle.
+                self.collective_rpc("prefill_lane_left_out")
             if getattr(self.scheduler, "lane", None) is not None:
                 cast(Any, self.scheduler).lane.reads_end_input = all(
                     self.collective_rpc("prefill_lane_reads_end_input")

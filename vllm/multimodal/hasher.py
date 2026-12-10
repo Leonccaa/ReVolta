@@ -14,7 +14,7 @@ from PIL import Image
 import vllm.envs as envs
 from vllm.logger import init_logger
 
-from .media import MediaWithBytes
+from .media.base import LazyMediaWithBytes, MediaWithBytes
 
 logger = init_logger(__name__)
 
@@ -73,6 +73,10 @@ class MultiModalHasher:
                     data["palette_rawmode"] = palette.rawmode
 
             return cls.iter_item_to_bytes("image", data)
+
+        if isinstance(obj, LazyMediaWithBytes):
+            # Hash the original bytes without decoding the image.
+            return cls.iter_item_to_bytes("image", obj.original_bytes)
 
         if isinstance(obj, MediaWithBytes) and isinstance(obj.media, Image.Image):
             exif = obj.media.getexif()

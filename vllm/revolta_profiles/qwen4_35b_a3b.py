@@ -123,6 +123,8 @@ class Qwen4_35BA3BProfile(RevoltaModelProfile):
     # pairs frames), each about 0.5 MP by the video pixel default (see the
     # ProcessingInfo): a video still takes at most about 2,048 tokens.
     MM_VIDEO_NUM_FRAMES = 8
+    # Multimodal encoder outputs are cached in an ECCPUConnector host region.
+    EC_CPU_CACHE_DEFAULT = True
 
     # A TP2 rank carries twice the TP4 width, and so do its decode graphs.
     # Graph reserve (MiB) of NVFP4 + MTP with a planar cache on TP2, by the

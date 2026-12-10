@@ -193,12 +193,14 @@ def test_has_held_entries_true_while_pinned():
 # ── eviction ─────────────────────────────────────────────────────────────────
 
 
-def test_eviction_frees_ready_unpinned_fifo():
+def test_eviction_frees_ready_unpinned_lru():
     cache = _cache(num_blocks=4)
     cache.alloc("a", 2)
     cache.mark_ready("a")
     cache.alloc("b", 2)
     cache.mark_ready("b")
+    # Ready, unpinned entries count as available.
+    assert cache.num_available_blocks() == 4
     # Pool full. Alloc should evict "a" (oldest).
     entry_c = cache.alloc("c", 2)
     assert entry_c is not None

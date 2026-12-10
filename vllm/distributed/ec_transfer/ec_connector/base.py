@@ -274,6 +274,31 @@ class ECConnectorBase(ABC):
         """
         return True
 
+    def can_admit(self, request: "Request", num_computed_tokens: int) -> bool:
+        """Whether the connector's cache can hold the encoder outputs of the
+        request from ``num_computed_tokens`` on beside the entries in use.
+        False keeps the request waiting; it is asked again on a later step.
+        """
+        return True
+
+    def lookup(self, identifier: str) -> Any | None:
+        """The connector's cache entry for ``identifier`` (``ready`` once its
+        output may be loaded), or None. Used when a prefill lane is the
+        instance's encoder (lane_encodes_for_main)."""
+        return None
+
+    def pin_request(self, request: "Request", num_computed_tokens: int) -> None:
+        """Keep the ready entries of the request's outputs from
+        ``num_computed_tokens`` on in the cache until the request has computed
+        them (unpin_request) or finishes."""
+        return None
+
+    def unpin_request(self, request: "Request", num_computed_tokens: int) -> None:
+        """Let go of the request's pins (pin_request) on the outputs it no
+        longer reads: those whose tokens all lie before
+        ``num_computed_tokens``. They stay cached until evicted."""
+        return None
+
     def take_unavailable_requests(self) -> set[str]:
         """Request IDs whose encoder inputs the connector can no longer obtain.
 

@@ -17,10 +17,12 @@ from collections.abc import Callable
 import numpy as np
 import torch
 
+from vllm import envs
 from vllm.distributed.device_communicators.cuda_wrapper import (
     clear_torch_cuda_last_error,
 )
 from vllm.logger import init_logger
+from vllm.utils.mem_utils import format_gib
 
 logger = init_logger(__name__)
 
@@ -94,6 +96,32 @@ def _reap_orphaned_regions() -> None:
             os.close(fd)
 
 
+def _preflight_host_memory(size_bytes: int) -> None:
+    """Refuse a region the host cannot hold: it is populated whole when
+    created. The available memory counts reclaimable pages and leaves out
+    what is already pinned (Host KV, PLE tables). VLLM_HOST_MEMORY_PREFLIGHT
+    turns the refusal into a warning (warn) or skips the check (off)."""
+    from vllm.models.qwen4_exp.common.ple import preflight_host_memory
+
+    mode = envs.VLLM_HOST_MEMORY_PREFLIGHT
+    if mode == "off":
+        return
+    _, available, source = preflight_host_memory()
+    if available is None or available >= size_bytes:
+        return
+    message = (
+        f"The EC host region needs {format_gib(size_bytes)} GiB of host "
+        f"memory; {format_gib(available)} GiB available ({source}). "
+        "Free host memory or set a smaller ec_cpu_bytes in "
+        "--ec-transfer-config (it must still hold the encoder outputs of a "
+        "max_model_len prompt plus the encoder cache kept pinned). The region "
+        "lives in /dev/shm, which must also have room for it."
+    )
+    if mode == "error":
+        raise RuntimeError(message)
+    logger.warning("%s", message)
+
+
 class ECSharedRegion:
     """Flat mmap-backed memory region shared across TP workers for
     encoder cache blocks.
@@ -132,6 +160,7 @@ class ECSharedRegion:
                 self._mmap_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600
             )
             _reap_orphaned_regions()
+            _preflight_host_memory(total_size_bytes)
             os.ftruncate(self._fd, total_size_bytes)
             self._is_creator = True
             logger.info(

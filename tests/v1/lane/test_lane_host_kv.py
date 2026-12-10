@@ -34,7 +34,7 @@ def _lane_scheduler(max_jobs=1, **kw):
         host_geometry=s.kv_cache_manager.admission_ledger.plan.geometry,
         host_spare=s._lane_hot_spare,
         host_need=s._lane_hot_need,
-        main_busy=lambda: bool(s.running or s._inflight_prefills),
+        main_busy=s._lane_main_busy,
     )
     assert s.lane.unsupported_reason is None
     return s, pool
@@ -568,6 +568,24 @@ def test_an_idle_short_region_waits_while_the_main_path_runs():
     assert s.lane.stats.main_path == {"hot region": 1}
 
 
+def test_a_returned_request_does_not_wait_for_itself():
+    """A request back from a lane job stays among the in-flight prefills
+    while it waits for its next one. With no lane job running and the region
+    short, it frees nothing by waiting: it takes the main path."""
+    s, pool = _lane_scheduler()
+    s.lane.retention_interval = 1664
+    request, job = _admit(s, pool)
+    assert job.end == 1664
+    _step(s, LaneReport(finished={job.job_id}))
+    # Back from its job (returned) next step; the region is short then.
+    s.lane.host_spare = lambda request: 0
+    out = _step(s)
+    assert request.num_computed_tokens > job.end
+    assert not out.lane_jobs
+    assert out.num_scheduled_tokens.get(request.request_id, 0) > 0
+    assert s.lane.stats.main_path == {"hot region": 1}
+
+
 def test_shared_share_counts_the_region_after_the_requests_own_blocks():
     """The shared mode's cap is a share of the region once the request's own
     blocks (allocated after admission) have left it."""
@@ -660,7 +678,8 @@ def test_shared_share_short_of_a_whole_history_waits():
     room = _working_set_ids(s)
     assert room < _history_ids(s, first)
     s.lane.config.host_hot_lane_share = (held + room) / (pool.num_donated() + held)
-    (second,) = make_requests(1, PROMPT, 4, tag="second")
+    # A prompt of its own: the first's pages are hit once its job is back.
+    second = make_requests(2, PROMPT, 4, tag="second")[1]
     s.add_request(second)
     out = _step(s)
     assert not out.lane_jobs

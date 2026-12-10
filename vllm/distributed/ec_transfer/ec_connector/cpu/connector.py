@@ -112,12 +112,15 @@ class ECCPUConnector(ECConnectorBase):
         encoder_cache: dict[str, torch.Tensor],
         mm_hashes: list[str],
         metadata: ECCPUConnectorMetadata,
-    ) -> None:
+        record_stream: bool = True,
+    ) -> torch.Event | None:
         """The prefill lane's saves (build_lane_meta); see
         ECCPUWorker.save_batch."""
         assert self.connector_worker is not None
         with self._worker_lock:
-            self.connector_worker.save_batch(encoder_cache, mm_hashes, metadata)
+            return self.connector_worker.save_batch(
+                encoder_cache, mm_hashes, metadata, record_stream
+            )
 
     def save_caches(
         self, encoder_cache: dict[str, torch.Tensor], mm_hash: str, **kwargs
@@ -148,6 +151,22 @@ class ECCPUConnector(ECConnectorBase):
         return self.connector_scheduler.ensure_cache_available(
             request, num_computed_tokens
         )
+
+    def can_admit(self, request: "Request", num_computed_tokens: int) -> bool:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.can_admit(request, num_computed_tokens)
+
+    def lookup(self, identifier: str) -> Any | None:
+        assert self.connector_scheduler is not None
+        return self.connector_scheduler.lookup(identifier)
+
+    def pin_request(self, request: "Request", num_computed_tokens: int) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.pin_request(request, num_computed_tokens)
+
+    def unpin_request(self, request: "Request", num_computed_tokens: int) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.unpin_request(request, num_computed_tokens)
 
     def take_unavailable_requests(self) -> set[str]:
         assert self.connector_scheduler is not None

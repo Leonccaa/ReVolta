@@ -62,6 +62,11 @@ class ECTransferConfig:
     producers at startup. It can exceed the LM embedding width (e.g. DeepStack).
     """
 
+    local_cache_default: bool = field(default=False, init=False)
+    """Set on the ec_both ECCPUConnector a model profile adds by default: a
+    cache of this instance's own encoder outputs, with no remote peer. It does
+    not make the instance accept embedding inputs a remote producer sends."""
+
     def compute_hash(self) -> str:
         """
         WARNING: Whenever a new field is added to this config,

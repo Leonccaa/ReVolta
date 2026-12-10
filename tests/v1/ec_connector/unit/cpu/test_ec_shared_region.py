@@ -528,3 +528,37 @@ def test_parallel_scans_of_one_orphan_do_not_signal_each_other():
             proc.kill()
         with contextlib.suppress(FileNotFoundError):
             os.unlink(path)
+
+
+@pytest.mark.parametrize(
+    ("mode", "available", "fails"),
+    [
+        ("error", 511, True),
+        ("error", 512, False),
+        ("warn", 511, False),
+        ("off", 511, False),
+    ],
+)
+def test_preflight_checks_the_region_once_against_available_memory(
+    monkeypatch, mode, available, fails
+):
+    """The creator checks the region against the available host memory that
+    preflight_host_memory reports, once, and VLLM_HOST_MEMORY_PREFLIGHT
+    decides whether a shortage stops startup."""
+    from vllm.distributed.ec_transfer.ec_connector.cpu import ec_shared_region
+    from vllm.models.qwen4_exp.common import ple
+
+    calls = []
+
+    def preflight_host_memory():
+        calls.append(())
+        return 1 << 40, available, "test"
+
+    monkeypatch.setattr(ple, "preflight_host_memory", preflight_host_memory)
+    monkeypatch.setattr(ec_shared_region.envs, "VLLM_HOST_MEMORY_PREFLIGHT", mode)
+    if fails:
+        with pytest.raises(RuntimeError, match="EC host region"):
+            _make_region(num_blocks=8, block_size_bytes=64)
+    else:
+        _make_region(num_blocks=8, block_size_bytes=64).cleanup()
+    assert len(calls) == (0 if mode == "off" else 1)

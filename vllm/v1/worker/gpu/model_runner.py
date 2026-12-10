@@ -65,6 +65,7 @@ from vllm.utils.math_utils import cdiv
 from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_utils import STR_DTYPE_TO_TORCH_DTYPE
+from vllm.v1.core.kv_cache_utils import long_context_host_kv_layers
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import (
     CircularBufferSpec,
@@ -72,6 +73,7 @@ from vllm.v1.kv_cache_interface import (
     MambaSpec,
     UniformTypeKVCacheSpecs,
 )
+from vllm.v1.lane.scope import scoped_max_tokens
 from vllm.v1.outputs import (
     DraftTokenIds,
     ECConnectorOutput,
@@ -253,6 +255,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.vocab_size = self.model_config.get_vocab_size()
         self.max_model_len = self.model_config.max_model_len
         self.max_num_tokens = self.scheduler_config.max_num_batched_tokens
+        # The main path's largest step, fixed here (VllmConfig.
+        # main_step_max_tokens), and the rows of this runner's per-token step
+        # buffers: that step, or in a lane the lane's largest chunk.
+        self.main_step_tokens = vllm_config.main_step_buffer_rows()
+        self.max_step_tokens = scoped_max_tokens(self.main_step_tokens)
         self.max_num_reqs = self.scheduler_config.max_num_seqs
         self.is_encoder_decoder = self.model_config.is_encoder_decoder
 
@@ -377,11 +384,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     compact_window=self.vllm_config.kernel_config.compact_window,
                 )
             self.prompt_logprobs_worker = PromptLogprobsWorker(self.max_num_reqs)
-            self.structured_outputs_worker = StructuredOutputsWorker(
-                max_num_logits=self.max_num_reqs * (self.num_speculative_steps + 1),
-                vocab_size=self.vocab_size,
-                device=self.device,
-            )
+            self.structured_outputs_worker = self._make_structured_outputs_worker()
 
         # For CUDA graphs, and will init cudagraph_manager after init_attn_backend.
         self.decode_query_len = self.num_speculative_steps + 1
@@ -643,6 +646,30 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             )
 
         get_offloader().post_init()
+        self._log_main_step()
+
+    def _log_main_step(self) -> None:
+        logger.info(
+            "Main path step: up to %d tokens (max_num_batched_tokens %d); its "
+            "per-token buffers are sized for it.",
+            self.main_step_tokens,
+            self.max_num_tokens,
+        )
+
+    def _make_structured_outputs_worker(self) -> StructuredOutputsWorker | None:
+        return StructuredOutputsWorker(
+            max_num_logits=self.max_num_reqs * (self.num_speculative_steps + 1),
+            vocab_size=self.vocab_size,
+            device=self.device,
+        )
+
+    def _check_step_tokens(self, num_tokens: int) -> None:
+        """Before a step writes its buffers: they have max_step_tokens rows."""
+        if num_tokens > self.max_step_tokens:
+            raise ValueError(
+                f"A step of {num_tokens} tokens is larger than the "
+                f"{self.max_step_tokens} the runner's buffers were sized for"
+            )
 
     def get_model(self) -> nn.Module:
         return self.model
@@ -677,6 +704,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         return get_kv_cache_spec(self.vllm_config)
 
     def initialize_kv_cache(self, kv_cache_config: KVCacheConfig) -> None:
+        if self.supports_mm_inputs and self.is_first_pp_rank:
+            # max_model_len is final here, also with --max-model-len -1.
+            self.model_state.encoder_runner.check_host_region(
+                self.vllm_config, MULTIMODAL_REGISTRY
+            )
         kv_cache_config = deepcopy(kv_cache_config)
         self.kv_cache_config = kv_cache_config
 
@@ -1208,21 +1240,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         assert self.pooling_runner is not None
         self.pooling_runner.dummy_pooler_run(hidden_states)
 
-    _profile_num_tokens: int | None = None
-
     @property
     def profile_num_tokens(self) -> int:
         """The largest forward of a main-path step, which memory profiling
-        and the warm-ups after the KV cache run. With the prefill lane on, the
-        scheduler's step (PrefillLaneConfig.main_step_tokens, or a given
-        max_num_scheduled_tokens) plus the draft slots a speculative method
-        may add, or the largest CUDA graph size if that is larger (a step may
-        run padded to it); else max_num_batched_tokens. Fixed at its first
-        use (profiling), so a lane that turns itself off later leaves it as
-        profiled."""
-        if self._profile_num_tokens is None:
-            self._profile_num_tokens = self.vllm_config.main_step_max_tokens()
-        return self._profile_num_tokens
+        and the warm-ups after the KV cache run (VllmConfig.
+        main_step_max_tokens, fixed at construction): a lane that turns
+        itself off later leaves it as profiled."""
+        return self.main_step_tokens
 
     @torch.inference_mode()
     def profile_run(self) -> None:
@@ -1240,6 +1264,27 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.encoder_profile_peak = torch.accelerator.max_memory_allocated(
                 self.device
             )
+        # The profile forward skips attention: create the workspaces the
+        # main path's attention grows on first use now, for its step and on
+        # this (its) stream, so they count before the KV cache. They stay
+        # allocated, outside the decoder activation peak below. The main
+        # speculator's draft too (its full-row prefill on mixed steps). Its
+        # readers depend on where each layer's main K/V lives.
+        host_kv_layers = (
+            long_context_host_kv_layers(self.vllm_config, self.get_kv_cache_spec())
+            if self.vllm_config.kernel_config.long_context_kv.enabled
+            else set()
+        )
+        models = [self.model]
+        if self.speculator is not None:
+            models.append(self.speculator.model)
+        for model in models:
+            for module in model.modules():
+                reserve = getattr(module, "reserve_main_step_workspaces", None)
+                if callable(reserve):
+                    reserve(
+                        self.profile_num_tokens, module.layer_name in host_kv_layers
+                    )
         # SM70 graph pools hold decoder activations only, so measure them
         # apart from the encoder profile's peak and the encoder cache it
         # leaves allocated. The KV budget still takes the larger peak.
@@ -2160,6 +2205,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         num_tokens_across_dp = (
             dp_sync_state.num_tokens_across_dp if dp_sync_state is not None else None
         )
+        self._check_step_tokens(batch_desc.num_tokens)
 
         if batch_desc.num_tokens == 0:
             # All DP ranks have zero tokens to run.

@@ -745,6 +745,10 @@ class Worker(WorkerBase):
                 )
             )
             lane.release_reserve()
+            # The main path's step workspaces are allocated already (the
+            # warm-up profile_run above, so outside torch_peak_increase): the
+            # free memory read here leaves them out, as the check after the
+            # KV cache does.
             if not lane.fits_after_fixed_kv(kv_cache_memory_bytes):
                 # Every rank decides alike; drop before the KV cache exists.
                 self.drop_prefill_lane()
@@ -936,6 +940,7 @@ class Worker(WorkerBase):
             self.model_runner._init_kv_zero_meta()
 
         if self._prefill_lane is not None and not self._prefill_lane.finish_setup():
+            self._main_path_encodes(self._prefill_lane)
             self._prefill_lane = None
 
     @instrument(span_name="Warmup (GPU)")
@@ -1536,6 +1541,24 @@ class Worker(WorkerBase):
         freed = torch.accelerator.get_memory_info(self.device)[0] - before
         return max(0, freed) + peak
 
+    def _main_path_encodes(self, lane) -> None:
+        """The lane stops, or its scheduler runs without it, after the KV
+        cache exists. If the main path was profiled without encoder memory
+        (the lane was to encode for it), it encodes from now on in what the
+        lane leaves; start-up fails when that is short
+        (check_main_path_encoder)."""
+        runner = cast(Any, self.model_runner)
+        if runner.profile_encoder_in_lane:
+            lane.check_main_path_encoder()
+            runner.profile_encoder_in_lane = False
+
+    def prefill_lane_left_out(self) -> None:
+        """The scheduler runs without the lane (engine start-up RPC, after the
+        KV cache): a lane started here stays idle and the main path encodes
+        (_main_path_encodes)."""
+        if self._prefill_lane is not None:
+            self._main_path_encodes(self._prefill_lane)
+
     def prefill_lane_running(self) -> bool:
         """Whether this worker's prefill lane started (engine start-up RPC)."""
         return self._prefill_lane is not None
@@ -1556,34 +1579,12 @@ class Worker(WorkerBase):
             return
         self._prefill_lane.submit(jobs)
 
-    def _take_lane_handover(self, report) -> None:
-        """Put the encoder outputs the finished lane jobs encoded for the
-        main path into the main runner's encoder cache, on this thread: the
-        scheduler registers them once every rank has reported the jobs, and
-        frees them as its own."""
-        assert self._prefill_lane is not None
-        outputs = self._prefill_lane.take_handover(report)
-        if not outputs:
-            return
-        from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
-
-        encoder_cache = self.model_runner.encoder_cache
-        assert isinstance(encoder_cache, EncoderCache)
-        # Made on the lane's stream, which has synchronized; read and freed
-        # in the main runner's stream order from here on.
-        stream = torch.cuda.current_stream(self.device)
-        for output in outputs.values():
-            output.record_stream(stream)
-        encoder_cache.encoder_outputs.update(outputs)
-
     def _attach_lane_report(self, output, idle: bool):
         """Put the lane jobs completed so far into ``output.lane_report``."""
         from vllm.v1.lane.jobs import LaneReport
 
         if self._prefill_lane is not None:
             report = self._prefill_lane.take_report(idle)
-            if report.finished:
-                self._take_lane_handover(report)
         else:
             report = LaneReport()
         report.failed |= self._lane_rejected

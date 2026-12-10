@@ -770,6 +770,7 @@ def union_gather_bytes(
     max_tokens: int | None = None,
     *,
     reader_reserved: bool = False,
+    grouped_plan: bool = True,
 ) -> int:
     """Per-worker device bytes of the selection-union gather union path (prefill
     transients) for steps of up to ``max_tokens`` rows (None: the largest
@@ -777,11 +778,16 @@ def union_gather_bytes(
     cached plan workspace and scratch (``union_reader_resident_bytes``),
     which the caller's stream already holds for that many rows from before
     the KV budget (the prefill lane's ``reserve_lane_buffers``, counted in
-    its warm-up residual); the per-call row copies stay billed."""
+    its warm-up residual); the per-call row copies stay billed.
+    ``grouped_plan=False`` leaves out the grouped page4 plan workspace, which
+    the main path creates when profiling, before the KV budget
+    (``GPUModelRunner.profile_run``)."""
     bill = _union_gather_bill(geometry, max_num_seqs, max_tokens)
     if reader_reserved:
         for key in _UNION_READER_RESIDENT:
             del bill[key]
+    elif not grouped_plan:
+        del bill["grouped_plan_workspace"]
     return sum(bill.values())
 
 
@@ -805,6 +811,7 @@ def plan_long_context_capacity(
     lane_chunk_tokens: int = 0,
     lane_reader_streams: int = 1,
     lane_tier_chunk_tokens: int | None = None,
+    reader_reserved: bool = True,
 ) -> LongContextCapacityPlan:
     """Split one worker's KV budget and the configured pools into domains.
 
@@ -817,7 +824,10 @@ def plan_long_context_capacity(
     workspace and scratch after the KV budget (the lane's restricted tiers
     when they did not run before it; 0 when every tier did), each for
     chunks of up to ``lane_tier_chunk_tokens`` (None: ``lane_chunk_tokens``).
-    The readers cache those per stream, so each such stream is billed."""
+    The readers cache those per stream, so each such stream is billed.
+    ``reader_reserved``: the budget already took the main path's grouped
+    plan, which profiling creates (a budget measured by profiling; not one
+    fixed by kv_cache_memory_bytes)."""
     lane_view = lane_chunk_tokens > 0 and _shared_region_enabled(geometry)
     if main_kv_on_gpu is None:
         main_kv_on_gpu = settings.main_kv_placement == "gpu"
@@ -847,7 +857,12 @@ def plan_long_context_capacity(
         # selection-union gather union windows: page-size-4 table, window output copies
         # and the
         # grouped workspace growth are prefill transients next to staging.
-        staging += union_gather_bytes(geometry, max_num_seqs)
+        # The main path's grouped plan is made when profiling, before a
+        # profiled budget (GPUModelRunner.profile_run): not billed twice. A
+        # budget fixed by kv_cache_memory_bytes leaves it out, so bill it.
+        staging += union_gather_bytes(
+            geometry, max_num_seqs, grouped_plan=not reader_reserved
+        )
         if lane_view:
             # The lane view's own transients, beside the main path's: one
             # request of one lane chunk; the lane runs one forward at a time.
@@ -1266,19 +1281,24 @@ class LongContextAdmissionLedger:
                 return domain
         if self.plan.hot_pool_unused:
             return None
-        need = self.plan.geometry.hot_reserve_groups(self.hot_tokens(request))
-        additional = max(need - self._hot.get(request.request_id, 0), 0)
+        hot_used = self.hot_used_after(request)
         if pool is not None:
             # The floor after this commit must stay DONATED next to the new
             # IDs: U_nonreclaimable + dU + R_gpu + ceil(F / k) <= A.
-            floor = self.plan.hot_floor_groups(self.hot_used + additional)
+            floor = self.plan.hot_floor_groups(hot_used)
             extra = pool.floor_blocks(floor) - pool.floor_blocks()
             if extra > 0 and demand[GPU_HISTORY] + extra > pool.get_num_free_blocks():
                 return HOT
             return None
-        if self.hot_used + additional > self.plan.hot_pool_groups:
+        if hot_used > self.plan.hot_pool_groups:
             return HOT
         return None
+
+    def hot_used_after(self, request: Request) -> int:
+        """``hot_used`` after ``request``'s commit: only what it has not
+        reserved yet is added."""
+        need = self.plan.geometry.hot_reserve_groups(self.hot_tokens(request))
+        return self.hot_used + max(need - self._hot.get(request.request_id, 0), 0)
 
     def admit(
         self,

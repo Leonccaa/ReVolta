@@ -329,6 +329,7 @@ def test_last_rows_match_full_draft(
         cache_config=SimpleNamespace(block_size=4),
         parallel_config=SimpleNamespace(decode_context_parallel_size=2),
         scheduler_config=SimpleNamespace(max_num_seqs=2, max_num_batched_tokens=6),
+        main_step_max_tokens=lambda: 6,
     )
     monkeypatch.setattr(qsa, "build_qsa_metadata", qsa_cache._build_qsa_metadata_torch)
     monkeypatch.setattr(

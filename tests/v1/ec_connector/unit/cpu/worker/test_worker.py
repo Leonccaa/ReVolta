@@ -384,15 +384,19 @@ def test_save_batch_leaves_the_step_batch_open(make_worker, monkeypatch):
     monkeypatch.setattr(
         worker,
         "save_caches",
-        lambda cache, h, meta: seen.append((h, worker._save_bufs, worker._save_count)),
+        lambda cache, h, meta, record: seen.append(
+            (h, record, worker._save_bufs, worker._save_count)
+        ),
     )
     monkeypatch.setattr(
         worker, "flush_saves", lambda: seen.append(("flush", worker._save_mm_hashes))
     )
 
-    worker.save_batch({}, ["a", "b"], _meta(saves={"a": [0], "b": [1]}))
+    meta = _meta(saves={"a": [0], "b": [1]})
+    end = worker.save_batch({}, ["a", "b"], meta, record_stream=False)
 
-    assert seen == [("a", None, 0), ("b", None, 0), ("flush", [])]
+    assert end is None  # Nothing to copy.
+    assert seen == [("a", False, None, 0), ("b", False, None, 0), ("flush", [])]
     assert (
         worker._save_bufs,
         worker._save_stream,
@@ -413,7 +417,8 @@ def test_save_batch_copies_beside_an_open_step_batch(make_worker):
     lane_src = step_src + _HIDDEN_DIM
     worker.save_caches({"s": step_src}, "s", _meta(saves={"s": [1]}))
 
-    worker.save_batch({"l": lane_src}, ["l"], _meta(saves={"l": [4]}))
+    end = worker.save_batch({"l": lane_src}, ["l"], _meta(saves={"l": [4]}))
+    assert end is worker._inflight_saves[-1].end_event
     _wait_for_completion(worker, "l", "saves")
     worker.flush_saves()
     _wait_for_completion(worker, "s", "saves")
@@ -652,7 +657,6 @@ def test_shutdown_calls_region_cleanup_and_swallows_errors(caplog_vllm):
     worker._save_count = 0
     worker._save_mm_hashes = []
     worker._inflight_saves = deque()
-    worker._inflight_loads = deque()
     worker._inflight_releases = deque()
     worker._stream_pool = []
     worker._event_pool = []
@@ -680,7 +684,7 @@ def test_shutdown_calls_region_cleanup_and_swallows_errors(caplog_vllm):
 def test_e2e_scheduler_worker_save_then_load(make_worker, monkeypatch):
     """Full pipeline: scheduler allocates blocks, worker saves a GPU tensor to
     mmap via flush_saves, the worker's completion report marks the entry ready,
-    the ec_both worker loads it back to the GPU, the encoder runner gathers
+    the ec_both worker makes it a host-resident entry, the encoder runner gathers
     its rows, and the result matches the original.
 
     Exercises the real scheduler + worker cooperation through a shared

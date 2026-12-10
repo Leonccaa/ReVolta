@@ -791,6 +791,69 @@ def test_restricted_tiers_run_before_the_kv_cache_with_a_given_reserve(
     assert released == ([] if ran else [48, 24])
 
 
+@pytest.mark.parametrize("jobs", [1, 2])
+def test_lane_instance_encoder_peak_holds_no_handover(monkeypatch, jobs):
+    """When the lane is the instance's encoder (ECCPU ec_both), its activation
+    peak is the larger of the forward's and the encoder's plus the outputs
+    its jobs hold (held_encoder_rows): nothing for the main path's encoder
+    cache or for outputs handed over to it, which no longer exist."""
+    import vllm.v1.worker.workspace as ws
+    from vllm.v1.lane import prefill
+
+    MiB = 1 << 20
+    monkeypatch.setattr(ws, "WorkspaceManager", lambda *a, **k: None)
+    monkeypatch.setattr(
+        prefill,
+        "LaneRuntime",
+        lambda *a, **k: SimpleNamespace(call=lambda fn, *args: fn(*args)),
+    )
+    monkeypatch.setattr(prefill, "lane_takes_multimodal", lambda config: True)
+    monkeypatch.setattr(torch, "empty", lambda *a, **k: "held")
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
+    held_rows = 6000
+    runner = SimpleNamespace(
+        reserve_buffers=lambda n: None,
+        warmup=lambda num_tokens, profile: 800 * MiB,
+        state_block_size=1072,
+        # A 605 MiB encoder run of which 137 MiB are its outputs.
+        encoder_peak=lambda: (605 * MiB, 137 * MiB),
+        model_state=SimpleNamespace(
+            # ec_both stages host-resident loads.
+            encoder_runner=SimpleNamespace(host_staging="staging")
+        ),
+        held_encoder_rows=lambda chunk, n: held_rows * n,
+    )
+    monkeypatch.setattr(prefill, "PrefillLaneRunner", lambda main, sizes=(): runner)
+    embeds = 2048
+    main = SimpleNamespace(
+        device=torch.device("cpu"),
+        supports_mm_inputs=True,
+        model_config=SimpleNamespace(
+            multimodal_config=SimpleNamespace(skip_mm_profiling=False),
+            dtype=torch.float16,
+            get_inputs_embeds_size=lambda: embeds,
+        ),
+        vllm_config=SimpleNamespace(
+            prefill_lane_config=SimpleNamespace(
+                hang_timeout_s=0,
+                comm_timing=False,
+                post_kv_reserve_mib=None,
+                cuda_graphs=False,
+                multimodal=True,
+                multimodal_max_jobs=jobs,
+            ),
+            cache_config=SimpleNamespace(kv_cache_memory_bytes=0),
+            is_ec_consumer_only=False,
+        ),
+    )
+    tiers = [SimpleNamespace(sms=80, stream=_FakeStream(), release=lambda: None)]
+
+    lane = PrefillLane(main, tiers, (4096, 8192))
+
+    assert lane.encoder_peak_bytes == 605 * MiB
+    assert lane.activation_peak == 800 * MiB + jobs * held_rows * embeds * 2
+
+
 def test_kv_only_draft_reserves_only_its_top_k_buffers(monkeypatch):
     # The draft's KV-only prefill reads the QSA top-k buffer but no attention
     # workspace, and runs no GDN prefill or MoE.
@@ -1101,6 +1164,49 @@ def test_lane_precheck_counts_peak_and_main_headroom(
     lane.shutdown = lambda: shut.append(True)
     assert lane.finish_setup() is ready
     assert shut == ([] if ready else [True])
+
+
+@pytest.mark.parametrize(
+    "free_mib, ready",
+    [
+        # The lane needs 800 + 512 MiB beyond the fixed KV cache less the
+        # grouped plan it bills (profile_run made that plan already) and the
+        # main path's headroom: 2700 - (1200 - 100) - 200 = 1400. Taking the
+        # billed plan as still to come would leave 1300.
+        (2700, True),
+        # Really short: 2600 - 1100 - 200 = 1300.
+        (2600, False),
+    ],
+)
+def test_fixed_kv_precheck_takes_back_the_billed_grouped_plan(
+    monkeypatch, free_mib, ready
+):
+    from vllm.v1.core import kv_cache_utils
+    from vllm.v1.lane import prefill
+
+    MiB = 1 << 20
+    monkeypatch.setattr(
+        torch.accelerator, "get_memory_info", lambda d: (free_mib * MiB, 0)
+    )
+    monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda d: 0)
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
+    monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
+    monkeypatch.setattr(
+        kv_cache_utils,
+        "long_context_fixed_kv_grouped_plan_bytes",
+        lambda config, specs: 100 * MiB,
+    )
+    lane = object.__new__(PrefillLane)
+    lane.main = SimpleNamespace(
+        device=torch.device("cpu"),
+        vllm_config=_lane_on(),
+        get_kv_cache_spec=lambda: {},
+    )
+    lane.post_kv_reserve = 512
+    lane.activation_peak = 800 * MiB
+    lane.main_headroom = 200 * MiB
+    lane.prebuilt_bytes = 0
+    assert lane.fits_after_fixed_kv(1200 * MiB) is ready
 
 
 class _Exited(Exception):
@@ -2258,14 +2364,14 @@ def _mm_runner(encoded, budget=1000, mtp=False):
     runner = SimpleNamespace(
         speculator=SimpleNamespace(supports_mm_inputs=True) if mtp else None,
         encoder_cache=EncoderCache(),
-        encoder_budget=budget,
+        profiled_encoder_budget=budget,
         model_state=SimpleNamespace(execute_mm_encoder=execute_mm_encoder),
         _job_encoder_ends={},
         _job_ec_pending={},
         _job_ec_loads={},
         _job_ec_saves={},
+        encodes_for_main=False,
         _cache_loads={},
-        _handover={},
         ec_steps=[],
     )
     for name in (
@@ -2277,12 +2383,13 @@ def _mm_runner(encoded, budget=1000, mtp=False):
         "free_encoder_outputs",
         "hand_over_encoder_outputs",
         "save_encoder_outputs",
-        "take_handover",
     ):
         setattr(runner, name, getattr(PrefillLaneRunner, name).__get__(runner))
     runner._ec_load = runner.ec_steps.append
     runner.ec_saves = []
-    runner._ec_save = lambda mm_hashes, meta: runner.ec_saves.append(mm_hashes)
+    runner._ec_save = lambda mm_hashes, meta, record_stream: runner.ec_saves.append(
+        mm_hashes
+    )
     return runner
 
 
@@ -2325,6 +2432,31 @@ def test_lane_encodes_in_batches_of_the_main_step_budget():
     assert runner._encoder_inputs(req, 0, 400) == {"L": [2, 3]}
     assert encoded == [[0, 1]]
     assert set(runner.encoder_cache.encoder_outputs) == {"a", "b"}
+
+
+def test_lane_chunk_encodes_in_batches_of_the_profiled_encoder_batch():
+    """An encoder cache set to one image's rows, below the per-step compute
+    budget: the encoder profile runs one image, so two of them in one chunk
+    are encoded one at a time, not in one tower forward."""
+    from vllm.config.scheduler import SchedulerConfig
+    from vllm.multimodal.encoder_budget import MultiModalBudget
+    from vllm.v1.core.encoder_cache_manager import compute_mm_encoder_budget
+
+    config = SchedulerConfig(
+        max_model_len=16384,
+        is_encoder_decoder=False,
+        max_num_batched_tokens=16384,
+        encoder_cache_size=2048,
+    )
+    compute, cache = compute_mm_encoder_budget(config, {"image": 2048})
+    assert compute > cache == 2048
+    budget = SimpleNamespace(encoder_compute_budget=compute, encoder_cache_size=cache)
+    encoded: list[list[int]] = []
+    runner = _mm_runner(encoded, budget=MultiModalBudget.get_encoder_budget(budget))
+    req = _mm_req([("a", 0, 2048), ("b", 2048, 2048)])
+
+    assert runner._encoder_inputs(req, 0, 4096) == {"L": [1]}
+    assert encoded == [[0]]
 
 
 def test_lane_encodes_a_repeated_item_once():
@@ -2458,6 +2590,71 @@ def test_lane_jobs_at_once_hold_what_another_encoded_ahead_of_them():
     assert peak <= runner.held_encoder_rows(10, 2)
 
 
+def test_job_that_only_encodes_holds_one_profiled_batch():
+    """The lane as the instance's encoder, its full-tier chunks smaller than
+    the main path's per-step encoder budget, and an encoder cache of a third
+    of it: a job that only encodes encodes the batch the encoder profile runs
+    (the cache's) and holds only it until its save has copied it out. It may
+    run beside the previous chunk's saves still in flight, so the rows held
+    count it on top of what a chunk reaches, each within a prompt's."""
+    batches: list[list[int]] = []
+    runner = _mm_runner(batches, budget=1200)
+    runner.prompt_encoder_rows = 36 * 100
+    runner.held_extra_rows = 2 * 100 + 6 * 100
+    reach = runner.held_encoder_rows(300, 1)
+    runner.encodes_for_main = True
+    held = runner.held_encoder_rows(300, 1)
+    assert reach < 1200 and held == reach + 1200 < runner.prompt_encoder_rows
+
+    req = _mm_req([(f"i{k}", 100 * k, 100) for k in range(36)])
+    job = _mm_job(0, req, 0, handover=tuple(range(36)))
+    runner.hand_over_encoder_outputs(job)
+    assert [100 * len(batch) for batch in batches] == [1200, 1200, 1200]
+
+    runner.prompt_encoder_rows = 1000
+    assert runner.held_encoder_rows(300, 1) == 1000 + 1000
+
+
+def test_job_that_only_encodes_saves_each_batch_before_the_next():
+    """Each batch's save is waited for before the next batch is encoded, and
+    the last one before the job returns; the batch's sources stay in the
+    lane's cache, not handed to the save stream, until their copy ended."""
+    log: list[Any] = []
+    runner = _mm_runner(log, budget=100)
+    cache = runner.encoder_cache.encoder_outputs
+
+    class End:
+        def __init__(self, mm_hashes):
+            self.mm_hashes = mm_hashes
+
+        def synchronize(self):
+            # The sources are still held while their copy runs.
+            assert all(h in cache for h in self.mm_hashes)
+            log.append(("wait", self.mm_hashes))
+
+    def ec_save(mm_hashes, meta, record_stream):
+        assert not record_stream
+        log.append(("save", mm_hashes))
+        return End(mm_hashes)
+
+    runner._ec_save = ec_save
+    req = _mm_req([(f"i{k}", 100 * k, 100) for k in range(3)])
+    runner._job_ec_saves[0] = (None, {f"i{k}" for k in range(3)})
+    runner.hand_over_encoder_outputs(_mm_job(0, req, 0, handover=(0, 1, 2)))
+    assert log == [
+        [0],
+        ("save", ["i0"]),
+        ("wait", ["i0"]),
+        [1],
+        ("save", ["i1"]),
+        ("wait", ["i1"]),
+        [2],
+        ("save", ["i2"]),
+        ("wait", ["i2"]),
+    ]
+    assert not cache  # Freed once copied; nothing left in flight.
+
+
 def test_lane_frees_an_output_jobs_share_once_every_job_passed_it():
     runner = _mm_runner([])
     cache = runner.encoder_cache.encoder_outputs
@@ -2475,33 +2672,10 @@ def test_lane_frees_an_output_jobs_share_once_every_job_passed_it():
     assert not cache
 
 
-def test_lane_hands_over_the_outputs_the_main_path_computes():
-    """At its end the job encodes the handover inputs its cache lacks, a
-    budget at a time, and keeps all of them for the main thread, which takes
-    them with the report; the lane lets go of its own references."""
-    encoded: list[list[int]] = []
-    runner = _mm_runner(encoded, budget=150)
-    runner.encoder_cache.add_request("L", None)
-    req = _mm_req([("a", 900, 200), ("b", 1100, 100), ("c", 1200, 100)])
-    runner.encoder_cache.mm_features["L"] = req.mm_features
-    job = _mm_job(5, req, 1000, handover=(0, 1, 2))
-    runner.hold_encoder_outputs(job)
-    runner.encoder_cache.encoder_outputs["a"] = "a-out"  # From its last chunk.
-
-    runner.hand_over_encoder_outputs(job)
-    runner.free_encoder_outputs(5)
-
-    assert encoded == [[1], [2]]
-    assert not runner.encoder_cache.encoder_outputs
-    assert runner.take_handover({5}) == {"a": "a-out", "b": 1, "c": 2}
-    assert runner.take_handover({5}) == {}
-
-
-def test_lane_job_that_only_encodes_hands_over_without_a_forward(monkeypatch):
+def test_lane_job_that_only_encodes_runs_without_a_forward(monkeypatch):
     """A job ending where it starts runs no chunk: it adds the request to the
-    lane's encoder cache, encodes the handover inputs a budget at a time on
-    the lane thread's stream, keeps them for the main thread and forgets the
-    request."""
+    lane's encoder cache, encodes its inputs a budget at a time on the lane
+    thread's stream, and forgets the request."""
     encoded: list[list[int]] = []
     runner = _mm_runner(encoded, budget=150)
     runner.state_block_size = None
@@ -2533,7 +2707,6 @@ def test_lane_job_that_only_encodes_hands_over_without_a_forward(monkeypatch):
 
     assert streams == [stream]
     assert encoded == [[0], [1], [2]]
-    assert runner.take_handover({4}) == {"a": 0, "b": 1, "c": 2}
     assert not runner.encoder_cache.encoder_outputs
     assert not runner.encoder_cache.mm_features
     assert not runner._job_encoder_ends
@@ -2602,47 +2775,6 @@ def test_lane_loads_each_ec_output_with_its_chunk_and_releases_it_once_passed():
     runner.free_encoder_outputs(3)
     assert runner.ec_steps[-1].releases == [9]
     assert not runner._job_ec_loads and not runner._job_ec_pending
-
-
-def test_lane_saves_what_it_encodes_and_loads_what_it_hands_over():
-    """On a producer, the job saves each output it encodes, in its part and
-    for the main path, once the lane's cache has it and before it lets go
-    of it; an output the connector has for the main path is loaded at the
-    job's end, handed over, and neither encoded nor saved."""
-    from vllm.distributed.ec_transfer.ec_connector.example_connector import (
-        ECExampleConnectorMetadata,
-        MMMeta,
-    )
-
-    encoded: list[list[int]] = []
-    runner = _mm_runner(encoded)
-    cache = runner.encoder_cache.encoder_outputs
-
-    def load(meta):
-        runner.ec_steps.append(meta)
-        cache.update({m.mm_hash: f"{m.mm_hash}-loaded" for m in meta.mm_datas})
-
-    runner._ec_load = load
-    req = _mm_req([("a", 100, 100), ("b", 1100, 100), ("c", 1300, 100)])
-    meta = ECExampleConnectorMetadata()
-    meta.add_mm_data(MMMeta.make_meta("c", 100))
-    meta.saves = ["a", "b"]
-    job = _mm_job(2, req, 1000, handover=(1, 2))
-    job.ec_metadata = meta
-    runner.hold_encoder_outputs(job)
-
-    cache["a"] = "a-out"  # Its chunk encoded it.
-    runner.save_encoder_outputs(2)
-    runner.free_encoder_outputs(2, 500)
-    assert runner.ec_saves == [["a"]] and "a" not in cache
-    runner.hand_over_encoder_outputs(job)
-    runner.free_encoder_outputs(2)
-
-    assert [[m.mm_hash for m in step.mm_datas] for step in runner.ec_steps] == [["c"]]
-    assert encoded == [[1]]
-    assert runner.ec_saves == [["a"], ["b"]]
-    assert runner.take_handover({2}) == {"b": 1, "c": "c-loaded"}
-    assert not cache and not runner._job_ec_saves
 
 
 def test_lane_keeps_a_load_while_another_job_reads_the_cached_output():
@@ -2736,3 +2868,87 @@ def test_lane_peak_encoder_beside_held_outputs():
     assert lane_peak_with_encoder(300 * MiB, 605 * MiB, 137 * MiB) == 468 * MiB
     # Host resident outputs are no held rows: the whole run comes on top.
     assert lane_peak_with_encoder(900 * MiB, 605 * MiB, None) == 1505 * MiB
+
+
+def test_lane_saves_what_it_encodes():
+    """On a producer, the job saves each output it encodes once the lane's
+    cache has it and before it lets go of it."""
+    from vllm.distributed.ec_transfer.ec_connector.example_connector import (
+        ECExampleConnectorMetadata,
+    )
+
+    runner = _mm_runner([])
+    cache = runner.encoder_cache.encoder_outputs
+    req = _mm_req([("a", 100, 100)])
+    meta = ECExampleConnectorMetadata()
+    meta.saves = ["a"]
+    job = _mm_job(2, req, 1000)
+    job.ec_metadata = meta
+    runner.hold_encoder_outputs(job)
+
+    cache["a"] = "a-out"  # Its chunk encoded it.
+    runner.save_encoder_outputs(2)
+    runner.free_encoder_outputs(2, 500)
+    assert runner.ec_saves == [["a"]] and "a" not in cache
+    runner.free_encoder_outputs(2)
+    assert not runner.ec_steps and not runner._job_ec_saves
+
+
+def test_lane_that_is_the_instance_encoder_writes_to_the_host_region_only():
+    """When the lane is the instance's encoder, a job that only encodes
+    encodes its inputs a budget at a time, saves each batch to the EC
+    connector's host region and lets go of it before the next (the lane
+    holds one budget of them), and keeps nothing for the main thread: the
+    main path loads them from the region once the saves have landed."""
+    from vllm.distributed.ec_transfer.ec_connector.cpu.common import (
+        ECCPUConnectorMetadata,
+    )
+
+    encoded: list[list[int]] = []
+    runner = _mm_runner(encoded, budget=150)
+    req = _mm_req([("a", 100, 100), ("b", 300, 100)])
+    req.num_computed_tokens = 50
+    job = _mm_job(4, req, 50, handover=(0, 1))
+    job.ec_metadata = ECCPUConnectorMetadata(saves={"a": [0], "b": [1]})
+    runner.hold_encoder_outputs(job)
+    cache = runner.encoder_cache.encoder_outputs
+    held = []
+    execute = runner.model_state.execute_mm_encoder
+
+    def execute_mm_encoder(batch):
+        held.append(sorted(cache))
+        execute(batch)
+
+    runner.model_state.execute_mm_encoder = execute_mm_encoder
+
+    runner.hand_over_encoder_outputs(job)
+
+    # Each batch was saved and let go of before the next was encoded.
+    assert encoded == [[0], [1]]
+    assert held == [[], []]
+    assert runner.ec_saves == [["a"], ["b"]]
+    assert not cache
+    runner.free_encoder_outputs(4)
+    assert not runner.encoder_cache.encoder_outputs
+
+
+def test_lane_load_keeps_an_output_another_job_holds():
+    """multimodal_max_jobs=2: job A encoded X and still needs it (its GPU
+    output; A holds no pin on X's host blocks). Job B's load of X does not
+    replace A's output, and B still releases its load once it passes X, so
+    A never reads host blocks B's release lets go of."""
+    runner = _mm_runner([])
+    cache = runner.encoder_cache.encoder_outputs
+    req_a = _mm_req([("x", 0, 100), ("x", 600, 100)], req_id="A")
+    req_b = _mm_req([("x", 0, 100)], req_id="B")
+    runner.hold_encoder_outputs(_mm_job(1, req_a, 999))
+    cache["x"] = "a-gpu"
+    runner.hold_encoder_outputs(_mm_job(2, req_b, 999, ec_loads={"x": 7}))
+
+    runner.load_encoder_outputs(2, 200)
+    assert cache["x"] == "a-gpu" and not runner.ec_steps
+    runner.free_encoder_outputs(2)
+    assert runner.ec_steps[-1].releases == [7] and not runner.ec_steps[-1].loads
+    assert cache["x"] == "a-gpu"
+    runner.free_encoder_outputs(1)
+    assert not cache

@@ -30,7 +30,6 @@ from vllm.distributed.ec_transfer.ec_connector.utils import (
     consumer_cannot_encode_locally,
 )
 from vllm.logger import init_logger
-from vllm.v1.worker.gpu.mm.encoder_cache import uses_host_encoder_cache
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -60,9 +59,6 @@ class ECCPUScheduler:
         assert ec_config is not None
         self._is_producer: bool = ec_config.is_ec_producer
         self._is_consumer: bool = ec_config.is_ec_consumer
-        # Loads stay pinned while the GPU encoder cache holds them only when
-        # the workers copy each step's rows from the host blocks.
-        self._host_resident = uses_host_encoder_cache(vllm_config)
 
         self._region = create_ec_shared_region(vllm_config)
         # Block allocator + LRU eviction policy for the shared region.
@@ -76,8 +72,8 @@ class ECCPUScheduler:
         self._pending_loads: dict[str, tuple[int, list[int], tuple[int, int]]] = {}
 
         # Loads awaiting completion reports, keyed by transfer id: transfer_id
-        # → (mm_hash, reports still outstanding). A load is reported once its
-        # copy lands or, when host resident, once it is released. The pin taken
+        # → (mm_hash, reports still outstanding). A load is reported once it
+        # is released (main path) or the lane lets go of it. The pin taken
         # at dispatch is released only once the count reaches zero.
         self._load_acks: dict[int, tuple[str, int]] = {}
         self._next_transfer_id = 0
@@ -86,6 +82,15 @@ class ECCPUScheduler:
         self._resident: dict[str, int] = {}
         # Transfer ids to release in the next connector metadata.
         self._pending_releases: list[int] = []
+        # request id → mm_hashes it pinned at admission (pin_request), until
+        # it has computed them (unpin_request) or finishes.
+        self._request_pins: dict[str, set[str]] = {}
+        # request_id → blocks can_admit counted for it this step and not yet
+        # allocated: later requests of the step cannot take them.
+        self._reserved: dict[str, int] = {}
+        # A request needing new blocks was refused this step: later ones
+        # needing new blocks wait behind it, in arrival order.
+        self._admit_blocked = False
 
         pc = vllm_config.parallel_config
         # Reports to expect per load. Only pipeline stage 0 runs the EC
@@ -255,7 +260,9 @@ class ECCPUScheduler:
             candidates = []
             for i, feature in enumerate(request.mm_features):
                 pos = feature.mm_position
-                if pos.offset + pos.length <= num_computed_tokens:
+                if pos.offset + pos.length <= num_computed_tokens or not self._caches(
+                    feature
+                ):
                     continue
                 try:
                     blocks = self._num_blocks(self._producer_shape(feature))
@@ -302,16 +309,148 @@ class ECCPUScheduler:
             self._poll_step()
         return self._nixl_consumer_admit(request, num_computed_tokens)
 
+    def lookup(self, identifier: str) -> Any | None:
+        """The cache entry for ``identifier``, or None."""
+        return self._cache.get(identifier)
+
+    def pin_request(
+        self,
+        request: "Request",
+        num_computed_tokens: int,
+        skip_runner_hits: bool = False,
+    ) -> None:
+        """Pin, once per request, the ready entries of the outputs the
+        request still needs from ``num_computed_tokens`` on, until it has
+        computed them (unpin_request) or finishes (request_finished): the main
+        path loads each when a step reaches it, so none may be evicted before
+        that. With ``skip_runner_hits``, outputs the main runner already holds
+        are left unpinned, as can_admit leaves them free to evict."""
+        pins = self._request_pins.setdefault(request.request_id, set())
+        for input_id, feature in enumerate(request.mm_features):
+            pos = feature.mm_position
+            mm_hash = feature.identifier
+            if (
+                pos.offset + pos.length <= num_computed_tokens
+                or mm_hash in pins
+                or (skip_runner_hits and self._has_runner_hit(request, input_id))
+            ):
+                continue
+            entry = self._cache.pin_if_ready(mm_hash)
+            if entry is not None and entry.ready:
+                pins.add(mm_hash)
+
+    def unpin_request(self, request: "Request", num_computed_tokens: int) -> None:
+        """Unpin the outputs the request pinned (pin_request) that it no
+        longer reads: every occurrence lies before ``num_computed_tokens``.
+        Any load still reading one holds a transfer pin of its own. A
+        preempted request looks them up again when it is admitted again
+        (pin_request, or a job encodes them if evicted)."""
+        pins = self._request_pins.get(request.request_id)
+        if not pins:
+            return
+        needed = {
+            feature.identifier
+            for feature in request.mm_features
+            if feature.mm_position.offset + feature.mm_position.length
+            > num_computed_tokens
+        }
+        for mm_hash in pins - needed:
+            pins.remove(mm_hash)
+            self._cache.unpin(mm_hash)
+
+    def can_admit(self, request: "Request", num_computed_tokens: int) -> bool:
+        """Whether the host region can hold every encoder output the request
+        still needs from ``num_computed_tokens`` on, beside the entries in
+        use.
+
+        Counts whole entries, in blocks, once per distinct mm_hash: two
+        inputs a single step reaches (the end of one image and the start of
+        the next) need both outputs in full, however few rows the step reads.
+        An output already in the region needs no new blocks, but its blocks
+        are no longer free to evict for the others. The space is the free
+        blocks and those of ready, unpinned entries; entries being written
+        (saves, remote reads) or pinned by loads are in use. A runner hit
+        and an output before ``num_computed_tokens`` need nothing.
+
+        False keeps the request waiting rather than failing it: space frees
+        as running requests release their loads. A request is never larger
+        than the region, which the startup check sizes for one prompt of
+        ``max_model_len`` tokens.
+
+        An admitted request reserves the new blocks it needs until the end of
+        the step, or until they are allocated for it: requests admitted after
+        it in the same step count only what is left, so two cannot each take
+        half of the room. A refused request reserves nothing.
+
+        Requests needing new blocks are admitted in arrival order (within a
+        priority level): once one is refused, later ones of the step that
+        need new blocks wait too, so smaller requests cannot keep passing a
+        large one. The scheduler visits them in arrival order. A request
+        needing no new blocks is admitted here, whatever the reservations.
+        """
+        if not self._is_consumer:
+            return True
+        params = request.ec_transfer_params or {}
+        needed = 0
+        taken = 0
+        seen: set[str] = set()
+        for input_id, feature in enumerate(request.mm_features):
+            mm_hash = feature.identifier
+            pos = feature.mm_position
+            if (
+                mm_hash in seen
+                or pos.offset + pos.length <= num_computed_tokens
+                or self._has_runner_hit(request, input_id)
+            ):
+                continue
+            seen.add(mm_hash)
+            entry = self._cache.get(mm_hash)
+            if entry is not None:
+                if entry.evictable:
+                    taken += len(entry.block_ids)
+                continue
+            remote = self._remote_announcement(params, mm_hash)
+            try:
+                if remote is not None:
+                    _, blocks = self._remote_load_spec(remote, pos.get_num_embeds())
+                elif self._is_producer:
+                    blocks = self._num_blocks(self._producer_shape(feature))
+                else:
+                    continue  # No source; admission fails or falls back.
+            except (_RemoteUnavailable, ValueError):
+                continue  # ensure_cache_available reports it.
+            needed += blocks
+        self._reserved.pop(request.request_id, None)
+        if not needed:
+            # ensure_cache_available still checks its entries are ready.
+            return True
+        if self._admit_blocked:
+            return False
+        reserved = sum(self._reserved.values())
+        if needed > self._cache.num_available_blocks() - taken - reserved:
+            self._admit_blocked = True
+            return False
+        self._reserved[request.request_id] = needed
+        return True
+
+    def _allocated(self, request: "Request", blocks: int) -> None:
+        """Turn ``blocks`` of the request's reservation into allocated ones."""
+        left = self._reserved.get(request.request_id, 0) - blocks
+        if left > 0:
+            self._reserved[request.request_id] = left
+        else:
+            self._reserved.pop(request.request_id, None)
+
     def _nixl_consumer_admit(
         self, request: "Request", num_computed_tokens: int
     ) -> bool:
         """Admit a request once its required remote encodings are ready."""
         if not request.ec_transfer_params and not self._requires_remote:
             return True
-        if len(request.mm_features) > 1 and not self._fits_cpu_cache(
-            request, num_computed_tokens
-        ):
-            return False
+        # can_admit counted the ready entries as the request's: pin them
+        # before a remote read allocates, so its LRU eviction cannot take them.
+        # Runner hits are not counted, so their copies stay free to evict.
+        self.pin_request(request, num_computed_tokens, skip_runner_hits=True)
         now = time.monotonic()
         pending = False
         for input_id, feature in enumerate(request.mm_features):
@@ -329,45 +468,6 @@ class ECCPUScheduler:
             and self._encoder_cache_query(request, input_id)
             == request.mm_features[input_id].mm_position.get_num_embeds()
         )
-
-    def _fits_cpu_cache(self, request: "Request", num_computed_tokens: int) -> bool:
-        # Admission waits for every remaining remote item. If they cannot
-        # coexist, allocating another READ would evict one we just fetched.
-        remaining = self._region.num_blocks
-        counted: set[str] = set()
-        for input_id, feature in enumerate(request.mm_features):
-            mm_hash = feature.identifier
-            pos = feature.mm_position
-            remote = self._remote_announcement(
-                request.ec_transfer_params or {}, mm_hash
-            )
-            if (
-                mm_hash in counted
-                or pos.offset + pos.length <= num_computed_tokens
-                or not (self._requires_remote or remote is not None)
-                or self._has_runner_hit(request, input_id)
-            ):
-                continue
-            counted.add(mm_hash)
-            entry = self._cache.get(mm_hash)
-            if entry is not None:
-                blocks = len(entry.block_ids)
-            elif remote is not None:
-                try:
-                    _, blocks = self._remote_load_spec(remote, pos.get_num_embeds())
-                except _RemoteUnavailable as error:
-                    if not self._fail_or_fallback(request, feature, str(error)):
-                        return False
-                    continue
-            else:
-                continue  # Admission handles a missing producer address.
-            if blocks <= remaining:
-                remaining -= blocks
-            elif not self._fail_or_fallback(
-                request, feature, "the remaining encodings exceed the CPU cache size"
-            ):
-                return False
-        return True
 
     def _admit_item(
         self,
@@ -427,6 +527,7 @@ class ECCPUScheduler:
             raise _RemoteUnavailable("the read could not be started") from error
         if started:
             self._in_flight.add(mm_hash)
+            self._allocated(request, blocks)
         return False
 
     def _fail_or_fallback(
@@ -604,10 +705,30 @@ class ECCPUScheduler:
         block_size = self._region.block_size_bytes
         return (size_bytes + block_size - 1) // block_size
 
+    @staticmethod
+    def _embeds_width(feature: "MultiModalFeatureSpec") -> int | None:
+        """Width of a precomputed embedding (``--enable-mm-embeds``) the
+        feature carries: the model passes it through as the encoder output."""
+        elem = feature.data.get(f"{feature.modality}_embeds") if feature.data else None
+        if elem is None or not isinstance(elem.data, torch.Tensor):
+            return None
+        return int(elem.data.shape[-1])
+
+    def _caches(self, feature: "MultiModalFeatureSpec") -> bool:
+        """Whether this producer caches ``feature``'s output: a modality it
+        measured at startup, or a precomputed embedding. A modality with a
+        limit of 0 is not measured; its embedding inputs carry their width."""
+        assert self._vllm_config.ec_transfer_config is not None
+        widths = self._vllm_config.ec_transfer_config.mm_encoder_output_widths
+        return feature.modality in widths or self._embeds_width(feature) is not None
+
     def _producer_shape(self, feature: "MultiModalFeatureSpec") -> tuple[int, int]:
+        assert self._vllm_config.ec_transfer_config is not None
+        widths = self._vllm_config.ec_transfer_config.mm_encoder_output_widths
+        width = None if feature.modality in widths else self._embeds_width(feature)
         return (
             feature.mm_position.get_num_embeds(),
-            get_encoder_output_width(self._vllm_config, feature.modality),
+            width or get_encoder_output_width(self._vllm_config, feature.modality),
         )
 
     def _remote_load_spec(
@@ -636,21 +757,28 @@ class ECCPUScheduler:
         self,
         feature: "MultiModalFeatureSpec",
         saves: dict[str, list[int]] | None = None,
-    ) -> None:
+    ) -> int:
         """Allocate CPU blocks for an output not in the CPU cache, to be saved
-        by the main runner's step, or by a prefill lane job (``saves``)."""
+        by the main runner's step, or by a prefill lane job (``saves``).
+        Returns the number of blocks allocated."""
         mm_hash = feature.identifier
-        if self._is_producer and self._cache.get(mm_hash) is None:
+        if (
+            self._is_producer
+            and self._caches(feature)
+            and self._cache.get(mm_hash) is None
+        ):
             shape = self._producer_shape(feature)
             entry = self._cache.alloc(mm_hash, self._num_blocks(shape), shape)
             if entry is not None:
                 if saves is None:
                     saves = self._pending_saves
                 saves[mm_hash] = list(entry.block_ids)
+                return len(entry.block_ids)
+        return 0
 
     def update_state_after_alloc(self, request: "Request", index: int) -> None:
         feature = request.mm_features[index]
-        self._prepare_save(feature)
+        self._allocated(request, self._prepare_save(feature))
         mm_hash = feature.identifier
         # An entry evicted and allocated again in one scheduling pass is never
         # freed on the worker, which still holds the load.
@@ -670,13 +798,7 @@ class ECCPUScheduler:
                     list(entry.block_ids),
                     entry.shape,
                 )
-                if self._host_resident:
-                    self._resident[mm_hash] = transfer_id
-                else:
-                    self._load_acks[transfer_id] = (
-                        mm_hash,
-                        self._expected_load_reports,
-                    )
+                self._resident[mm_hash] = transfer_id
 
     def build_lane_meta(
         self,
@@ -721,7 +843,7 @@ class ECCPUScheduler:
         # Pin all loads first, as the main path does: an allocation may
         # evict a ready entry not yet pinned.
         for feature in misses:
-            self._prepare_save(feature, saves)
+            self._allocated(request, self._prepare_save(feature, saves))
         if not loads and not saves:
             return None
         return ECCPUConnectorMetadata(loads=loads, saves=saves)
@@ -762,6 +884,8 @@ class ECCPUScheduler:
         self, scheduler_output: "SchedulerOutput"
     ) -> ECCPUConnectorMetadata:
         meta = ECCPUConnectorMetadata()
+        self._reserved.clear()
+        self._admit_blocked = False
         if self._is_producer:
             # CPU loads are already pinned, so republishing cannot evict them.
             if self._republish_candidates:
@@ -840,6 +964,8 @@ class ECCPUScheduler:
     ) -> tuple[bool, "dict[str, Any] | None"]:
         for feature in request.mm_features:
             self._deferred_since.pop((request.request_id, feature.identifier), None)
+        for mm_hash in self._request_pins.pop(request.request_id, ()):
+            self._cache.unpin(mm_hash)
         if not (self._nixl_enabled and self._is_producer):
             return False, None
         if not request.mm_features:
@@ -891,6 +1017,7 @@ class ECCPUScheduler:
         self._load_acks.clear()
         self._resident.clear()
         self._pending_releases.clear()
+        self._request_pins.clear()
         self._deferred_since.clear()
 
         self._is_producer = False

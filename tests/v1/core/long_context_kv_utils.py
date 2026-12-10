@@ -90,7 +90,9 @@ def production_config(
             max_num_seqs=max_num_seqs,
         ),
         cache_config=SimpleNamespace(
-            num_gpu_blocks_override=None, mamba_cache_mode="align"
+            num_gpu_blocks_override=None,
+            mamba_cache_mode="align",
+            kv_cache_memory_bytes=None,
         ),
         speculative_config=SimpleNamespace(
             use_dflash=lambda: dflash,

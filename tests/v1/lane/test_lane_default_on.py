@@ -100,6 +100,7 @@ def test_kv_cache_configs_drop_the_lane_when_short(
         prefill_lane_config=SimpleNamespace(enabled=enabled, enabled_by_default=True),
         cache_config=SimpleNamespace(kv_cache_memory_bytes=fixed),
         model_config=SimpleNamespace(max_model_len=1000),
+        scheduler_config=SimpleNamespace(max_num_scheduled_tokens=1760),
     )
     run = lambda: engine._kv_cache_configs_without_lane_if_needed(  # noqa: E731
         config, [None, None], [200, 200]
@@ -112,8 +113,10 @@ def test_kv_cache_configs_drop_the_lane_when_short(
             "drop_prefill_lane",
         ]
         assert engine.available_gpu_memory_for_kv_cache == 500
-        # The retry plans without the lane.
+        # The retry plans without the lane; the main path keeps the step its
+        # buffers were built for.
         assert config.prefill_lane_config.enabled is False
+        assert config.scheduler_config.max_num_scheduled_tokens == 1760
     else:
         with pytest.raises(ValueError, match="not enough"):
             run()
@@ -251,3 +254,64 @@ def test_kv_replan_credits_the_lane_but_keeps_the_main_encoder_reserve(
     assert worker.vllm_config.prefill_lane_config.enabled is False
     # Without a lane: nothing to give back.
     assert worker.drop_prefill_lane() == 0
+
+
+@pytest.mark.parametrize(
+    "fixed, free_mib, encoder_mib, skip, fits",
+    [
+        (False, 0, 300, False, True),
+        (False, 0, 301, False, False),
+        (True, 400, 300, False, True),
+        (True, 399, 300, False, False),
+        (False, 0, 0, True, False),
+    ],
+)
+def test_main_path_takes_the_encoder_when_the_lane_stops_late(
+    monkeypatch, fixed, free_mib, encoder_mib, skip, fits
+):
+    """The lane stops after the KV cache was sized without the main path's
+    encoder memory (it was to encode for the main path). The main path then
+    encodes; the worker goes on when its encoder peak, which holds its
+    encoder cache, fits in what the lane's activation peak kept out of the
+    KV cache, or with a fixed KV cache size in what is free beyond the main
+    path's headroom; and is no longer profiled as encoding in the lane.
+    Else, or with no encoder peak measured (skip_mm_profiling), start-up
+    fails."""
+    from vllm.v1.lane import prefill
+    from vllm.v1.lane.prefill import PrefillLane
+    from vllm.v1.worker import gpu_worker
+
+    MiB = 1 << 20
+    monkeypatch.setattr(prefill, "_any_rank", lambda flag: flag)
+    monkeypatch.setattr(
+        torch.accelerator, "get_memory_info", lambda d: (free_mib * MiB, 0)
+    )
+    monkeypatch.setattr(torch.accelerator, "memory_reserved", lambda d: 0)
+    monkeypatch.setattr(torch.accelerator, "memory_allocated", lambda d: 0)
+    lane = object.__new__(PrefillLane)
+    lane.activation_peak = 300 * MiB
+    lane.main_headroom = 100 * MiB
+    lane.encoder_peak_bytes = encoder_mib * MiB
+    lane.main = SimpleNamespace(
+        device=torch.device("cpu"),
+        model_config=SimpleNamespace(
+            multimodal_config=SimpleNamespace(skip_mm_profiling=skip)
+        ),
+        vllm_config=SimpleNamespace(
+            cache_config=SimpleNamespace(kv_cache_memory_bytes=fixed and 1 << 30)
+        ),
+    )
+    worker = object.__new__(gpu_worker.Worker)
+    worker.model_runner = SimpleNamespace(profile_encoder_in_lane=True)
+    worker._prefill_lane = lane
+
+    if fits:
+        worker.prefill_lane_left_out()
+        assert worker.model_runner.profile_encoder_in_lane is False
+    else:
+        with pytest.raises(RuntimeError, match="encoder"):
+            worker.prefill_lane_left_out()
+    # The main path was profiled with its encoder memory: nothing to check.
+    worker.model_runner.profile_encoder_in_lane = False
+    lane.activation_peak = 0
+    worker.prefill_lane_left_out()

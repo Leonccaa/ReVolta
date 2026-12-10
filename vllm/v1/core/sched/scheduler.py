@@ -500,12 +500,13 @@ class Scheduler(SchedulerInterface):
                 host_geometry=ledger.plan.geometry if ledger is not None else None,
                 host_spare=self._lane_hot_spare,
                 host_need=self._lane_hot_need,
-                main_busy=lambda: bool(self.running or self._inflight_prefills),
+                main_busy=self._lane_main_busy,
             )
             self.lane.store_metrics = self.store_metrics
             self.lane.ec_connector = self.ec_connector
-            if lane_encodes_for_main(vllm_config):
-                self.lane.encoder_cache_manager = self.encoder_cache_manager
+            # The lane is the instance's encoder: it writes every output to
+            # the EC connector's host region and the main path encodes none.
+            self.lane.encodes_to_host = lane_encodes_for_main(vllm_config)
             reason = None
             if self.host_history_pool is not None:
                 own, floor = self._lane_hot_start_up_need()
@@ -544,7 +545,7 @@ class Scheduler(SchedulerInterface):
                 logger.info(
                     "Prefill lane: prompts that cross a "
                     "prefix_cache_retention_interval boundary (every %d tokens) "
-                    "stay on the normal path, which keeps those states.",
+                    "take one lane job per interval, which keeps those states.",
                     self.mamba_state_retention_interval,
                 )
         # Full-chunk recurrent states need dense boundaries under contention
@@ -1518,7 +1519,11 @@ class Scheduler(SchedulerInterface):
                 if (
                     self.lane is not None
                     and request.status == RequestStatus.WAITING
-                    and request.num_computed_tokens == 0
+                    # Or the rest of a request back from a lane job.
+                    and (
+                        request.num_computed_tokens == 0
+                        or request_id in self.lane.returned
+                    )
                     and not load_kv_async
                     and not num_external_computed_tokens
                     # An exact-end hit may need a state gather in this step,
@@ -1552,11 +1557,16 @@ class Scheduler(SchedulerInterface):
                         num_computed_tokens,
                         lane_end if self.lane.reads_end_input else lane_end - 1,
                     )
+                # The host region must hold all of the request's outputs; else
+                # it waits (can_admit) before any read is started for it.
                 available = (
                     self.ec_connector is None
                     or not request.mm_features
-                    or self.ec_connector.ensure_cache_available(
-                        request, num_computed_tokens
+                    or (
+                        self.ec_connector.can_admit(request, num_computed_tokens)
+                        and self.ec_connector.ensure_cache_available(
+                            request, num_computed_tokens
+                        )
                     )
                 )
                 self._lane_reads = None
@@ -1692,8 +1702,11 @@ class Scheduler(SchedulerInterface):
                 if parked:
                     # Parked transfers cannot be preempted to recover memory.
                     # Protect earlier prefills and this load's first spec step.
+                    # A request back from a lane job is among the in-flight
+                    # prefills: its own demand is what it allocates now.
+                    others = self._inflight_prefills - {request}
                     reserved_blocks = (
-                        self._inflight_prefill_reserved_blocks()
+                        sum(self._request_remaining_blocks(r) for r in others)
                         + self._spec_decode_step_blocks
                     )
                     if self.kv_cache_manager.admission_ledger is not None:
@@ -1701,7 +1714,7 @@ class Scheduler(SchedulerInterface):
                             self.kv_cache_manager.coordinator.single_type_managers
                         )
                         reserved_per_group = [0] * len(managers)
-                        for inflight in self._inflight_prefills:
+                        for inflight in others:
                             remaining = self._request_remaining_blocks_per_group(
                                 inflight
                             )
@@ -1925,20 +1938,6 @@ class Scheduler(SchedulerInterface):
                 # one holder so the next step can make progress .
                 self._reclaim_idle_sessions(None, scheduled_timestamp, holders=True)
 
-        # Check the final batch from both the running and waiting queues.
-        if (
-            scheduled_encoder_inputs
-            and self.lane is not None
-            and self.lane.unsupported_reason is None
-            and lane_encodes_for_main(self.vllm_config)
-        ):
-            req_id = next(iter(scheduled_encoder_inputs))
-            raise RuntimeError(
-                f"Prefill lane did not supply encoder outputs for request {req_id!r}. "
-                "The main path would have to encode without a memory reserve. "
-                "Restart with --prefill-lane-config '{\"multimodal\": false}'."
-            )
-
         # Check if the scheduling constraints are satisfied.
         total_num_scheduled_tokens = sum(num_scheduled_tokens.values())
         assert total_num_scheduled_tokens <= self.max_num_scheduled_tokens
@@ -1974,7 +1973,12 @@ class Scheduler(SchedulerInterface):
                 )
                 for req in scheduled_new_reqs
             ]
-            if not self.send_worker_pixels:
+            # While the lane is the instance's encoder only lane jobs, which
+            # carry their own request data, encode: the main path's workers
+            # get no pixels. EngineCore may drop the lane after start-up.
+            if not self.send_worker_pixels or (
+                self.lane is not None and self.lane.encodes_to_host
+            ):
                 for req_data in new_reqs_data:
                     req_data.mm_features = _without_pixels(req_data.mm_features)
         else:
@@ -2329,6 +2333,14 @@ class Scheduler(SchedulerInterface):
 
     def _is_waiting_kv_holder(self, request: Request) -> bool:
         """A waiting request that holds KV and can run without a lookup."""
+        if (
+            self.kv_cache_manager.admission_ledger is None
+            and not self.kv_cache_manager.holds_blocks(request.request_id)
+        ):
+            # Without the ledger ask the KV cache manager directly: encode-only
+            # lane jobs, new arrivals and requests whose blocks were freed on
+            # preemption hold none.
+            return False
         if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
             return request.request_id in self.finished_recving_kv_req_ids
         if request.status == RequestStatus.WAITING_FOR_LANE:
@@ -2341,7 +2353,9 @@ class Scheduler(SchedulerInterface):
         )
 
     def _has_waiting_kv_holder(self, blocked: Request) -> bool:
-        if self.kv_cache_manager.admission_ledger is None:
+        # Without the long-context ledger only lane prefills count: the
+        # arrival-order queue choice can put a request before one.
+        if self.kv_cache_manager.admission_ledger is None and self.lane is None:
             return False
         return any(
             peer is not blocked and self._is_waiting_kv_holder(peer)
@@ -2462,7 +2476,15 @@ class Scheduler(SchedulerInterface):
             host_pool.cancel_scheduled(request.request_id)
         self.kv_cache_manager.free(request)
         self.encoder_cache_manager.free(request)
+        if self.ec_connector is not None:
+            # Give back the host entries the request pinned: requests waiting
+            # with pins could each keep out what another lacks. Admitted
+            # again, it pins those still there and has the rest encoded
+            # (encode_first). Loads in flight hold pins of their own.
+            self.ec_connector.unpin_request(request, request.num_tokens)
         self._inflight_prefills.discard(request)
+        if self.lane is not None:
+            self.lane.returned.discard(request.request_id)
         if not waiting_for_input:
             request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
@@ -3375,6 +3397,21 @@ class Scheduler(SchedulerInterface):
 
     def _select_waiting_queue_for_scheduling(self) -> RequestQueue | None:
         if self.policy == SchedulingPolicy.FCFS:
+            if (
+                self.ec_connector is not None
+                and self.ec_connector.is_consumer
+                and type(self.ec_connector).can_admit is not ECConnectorBase.can_admit
+                and self.waiting
+                and self.skipped_waiting
+            ):
+                # The EC connector admits requests to its host blocks in
+                # arrival order (can_admit): one preempted back to the waiting
+                # queue, or behind a text request there, goes before later
+                # ones that were skipped.
+                waiting_req = self.waiting.peek_request()
+                skipped_req = self.skipped_waiting.peek_request()
+                if waiting_req.arrival_time < skipped_req.arrival_time:
+                    return self.waiting
             return self.skipped_waiting or self.waiting or None
 
         # PRIORITY mode: compare queue heads when both queues are non-empty.
@@ -3444,13 +3481,6 @@ class Scheduler(SchedulerInterface):
         return new_token_ids, stopped
 
     def _free_encoder_inputs(self, request: Request) -> None:
-        cached_encoder_input_ids = self.encoder_cache_manager.get_cached_input_ids(
-            request
-        )
-        # OPTIMIZATION: Avoid list(set) if the set is empty.
-        if not cached_encoder_input_ids:
-            return
-
         # Steps scheduled ahead (async scheduling) may still be rejected and roll
         # num_computed_tokens back, and their drafts re-gather embeddings from
         # the confirmed position. Only confirmed tokens may release an input,
@@ -3458,12 +3488,18 @@ class Scheduler(SchedulerInterface):
         num_confirmed_tokens = (
             request.num_computed_tokens - request.num_in_flight_tokens
         )
-        # When the lane encodes for the main path, the main path cannot encode
-        # an input again: a recurring input keeps its reference until its last
-        # place is confirmed.
-        lane_encodes = (
-            self.lane is not None and self.lane.encoder_cache_manager is not None
+        if self.ec_connector is not None:
+            # Also the host entries the request pinned (lane_encodes_for_main),
+            # including those a lane job computed.
+            self.ec_connector.unpin_request(request, num_confirmed_tokens)
+
+        cached_encoder_input_ids = self.encoder_cache_manager.get_cached_input_ids(
+            request
         )
+        # OPTIMIZATION: Avoid list(set) if the set is empty.
+        if not cached_encoder_input_ids:
+            return
+
         # Here, we use list(set) to avoid modifying the set while iterating
         # over it.
         for input_id in list(cached_encoder_input_ids):
@@ -3471,12 +3507,6 @@ class Scheduler(SchedulerInterface):
             start_pos = mm_feature.mm_position.offset
             num_tokens = mm_feature.mm_position.length
             end_pos = start_pos + num_tokens
-            if lane_encodes:
-                end_pos = max(
-                    f.mm_position.offset + f.mm_position.length
-                    for f in request.mm_features
-                    if f.identifier == mm_feature.identifier
-                )
             if self.is_encoder_decoder and request.num_computed_tokens > 0:
                 # With Whisper, as soon as we've generated a single token,
                 # we know we're done with the encoder input. Cross Attention
@@ -3796,6 +3826,8 @@ class Scheduler(SchedulerInterface):
         assert request.is_finished()
 
         self._inflight_prefills.discard(request)
+        if self.lane is not None:
+            self.lane.returned.discard(request.request_id)
         connector_delay_free_blocks, kv_xfer_params = self._connector_finished(request)
         ec_xfer_params = None
         if self.ec_connector is not None:
@@ -4233,6 +4265,15 @@ class Scheduler(SchedulerInterface):
             apply_admission_cap=True,
         )
 
+    def _lane_main_busy(self) -> bool:
+        """Whether main-path work runs that gives blocks back: running
+        requests and in-flight prefills, not requests back from a lane job
+        (``returned``) that wait for their next one."""
+        assert self.lane is not None
+        return bool(self.running) or any(
+            r.request_id not in self.lane.returned for r in self._inflight_prefills
+        )
+
     def _lane_hot_need(self, request: Request) -> int:
         """History-pool blocks ``request`` still needs."""
         pool = self.host_history_pool
@@ -4271,13 +4312,14 @@ class Scheduler(SchedulerInterface):
         assert pool is not None and ledger is not None
         need = sum(
             self._lane_hot_need(r)
-            for r in (request, *self._inflight_prefills)
+            for r in self._inflight_prefills | {request}
             if not r.is_finished()
         )
-        hot = ledger.plan.geometry.hot_reserve_groups(ledger.hot_tokens(request))
         floor = max(
             pool.floor_blocks(),
-            pool.floor_blocks(ledger.plan.hot_floor_groups(ledger.hot_used + hot)),
+            pool.floor_blocks(
+                ledger.plan.hot_floor_groups(ledger.hot_used_after(request))
+            ),
         )
         return min(
             pool.num_donated() - pool.floor_blocks(),

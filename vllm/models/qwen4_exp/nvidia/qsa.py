@@ -74,7 +74,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheSpec,
     get_kv_quant_mode,
 )
-from vllm.v1.lane.scope import in_lane, scoped_buffer, scoped_get
+from vllm.v1.lane.scope import in_lane, scoped_buffer, scoped_get, scoped_max_tokens
 
 from ..common.qsa_cache import (
     QSAForwardMetadata,
@@ -159,7 +159,8 @@ class Qwen4ExpQSAMetadataBuilder(FlashAttentionMetadataBuilder):
             and not qsa_draft_dcp_sharded(vllm_config)
         )
         if self.replicated_draft:
-            max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+            # Per token of the running runner's largest step.
+            max_tokens = scoped_max_tokens(vllm_config.main_step_buffer_rows())
             self.draft_block_table_buffer: torch.Tensor | None = None
             self.draft_token_to_req = torch.empty(
                 max_tokens, dtype=torch.int32, device=device
@@ -1251,7 +1252,7 @@ def _sm70_qsa_paged_h12_admitted(
 
 def _scoped_dcp(buf: torch.Tensor | None, name: str) -> torch.Tensor | None:
     """The running forward's copy of a shared DCP workspace (None without DCP)."""
-    return None if buf is None else scoped_buffer(buf, name, buf)
+    return None if buf is None else scoped_buffer(buf, name, buf, per_token=True)
 
 
 def _reserve_dcp_a2a_workspace(layer: torch.nn.Module, max_tokens: int) -> None:
@@ -1460,9 +1461,8 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             and has_sm70_flashnext_prefill_ops()
         )
         if self.sm70_qsa_prefill_page4:
-            qsa_prefill_page4_workspace(
-                vllm_config.scheduler_config.max_num_batched_tokens, 8192
-            )
+            # The main path's step: a lane reserves its own (per thread).
+            qsa_prefill_page4_workspace(vllm_config.main_step_buffer_rows(), 8192)
         # Host KV prefill in passes reads the hot pool without positions,
         # which the native readers need (forward_qsa_host).
         self._qsa_host_passes = host_kv.enabled and host_kv.prefill_gather == "passes"
@@ -1599,7 +1599,9 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         )
         spec = vllm_config.speculative_config
         query_width = 1 if spec is None else spec.num_speculative_state_tokens() + 1
-        max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+        # The main path's largest step; a prefill lane's copy of the top-k
+        # buffer has a row for each token of its largest chunk.
+        max_tokens = vllm_config.main_step_buffer_rows()
         self._qsa_gpu_history_reserve_rows = min(
             max_tokens,
             QSA_GPU_HISTORY_MAX_ROWS,
@@ -1661,7 +1663,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         paths), never from a traced module body.
         """
         buf = self._topk_indices_buffer
-        return scoped_buffer(buf, "qsa_topk_indices", buf)
+        return scoped_buffer(buf, "qsa_topk_indices", buf, per_token=True)
 
     @topk_indices_buffer.setter
     def topk_indices_buffer(self, buf: torch.Tensor) -> None:
@@ -1695,6 +1697,19 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
     def dcp_partial_lse_buffer(self, buf: torch.Tensor | None) -> None:
         self._dcp_partial_lse_buffer = buf
 
+    def reserve_main_step_workspaces(self, max_tokens: int, kv_on_host: bool) -> None:
+        """Create the main path's attention workspaces for steps of up to
+        ``max_tokens`` (its step), on the current stream, before the KV
+        cache: memory profiling skips attention, so the first real prefill
+        would otherwise grow them after the KV cache took its memory.
+        ``kv_on_host``: this layer's main K/V is in the host store
+        (``KVCacheConfig.host_kv_layers``); otherwise it is read from the
+        GPU, whatever ``prefill_gather`` says."""
+        _ = self.topk_indices_buffer
+        self._reserve_reader_workspaces(
+            max_tokens, self._qsa_host_passes and kv_on_host
+        )
+
     def reserve_lane_buffers(self, max_tokens: int, kv_only: bool = False) -> None:
         """Create the running lane's copies of this layer's attention scratch
         (the lane's profile warm-up skips attention), for chunks of up to
@@ -1702,10 +1717,16 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
         copy; the native readers' workspaces are per stream, so this runs on
         each stream the lane prefills on. ``kv_only``: the layer only stores
         its K/V in the lane (a draft's KV-only prefill), which reads the
-        top-k buffer but no attention workspace."""
+        top-k buffer but no attention workspace. On the main thread the
+        scoped buffers are the main path's own and nothing is copied."""
         _ = self.topk_indices_buffer
         if kv_only:
             return
+        self._reserve_reader_workspaces(max_tokens, self._qsa_host_passes)
+
+    def _reserve_reader_workspaces(self, max_tokens: int, host_passes: bool) -> None:
+        """The readers' workspaces for chunks of up to ``max_tokens``;
+        ``host_passes``: the layer's prefill reads its host K/V in passes."""
         partial = self.dcp_partial_output_buffer
         local = self.dcp_local_indices_buffer
         _ = self.dcp_partial_lse_buffer
@@ -1722,7 +1743,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
             # prefill in passes gives them a pass (at most READ_ROWS rows) at
             # a time (for_each_pass), the all-to-all the whole batch.
             reserve_qsa_prefill_workspaces(
-                min(max_tokens, READ_ROWS) if self._qsa_host_passes else max_tokens,
+                min(max_tokens, READ_ROWS) if host_passes else max_tokens,
                 partial.shape[1],
                 self.kv_cache_dtype,
                 partial.dtype,
@@ -1738,7 +1759,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                 width=width,
             )
             _reserve_dcp_a2a_workspace(self, max_tokens)
-        elif not self._qsa_host_passes:
+        elif not host_passes:
             # The query's dtype, which the native readers require.
             reserve_qsa_prefill_workspaces(
                 max_tokens,

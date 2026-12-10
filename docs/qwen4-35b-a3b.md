@@ -289,6 +289,8 @@ The recipe keeps the main K/V history in host memory ([Host KV](#host-kv)) and i
   --kernel-config '{"ple_disk_cascade": false, "long_context_kv": {"enabled": true, "host_store_gib": 28, "main_kv_placement": "host", "draft_main_placement": "host", "prefill_gather": "union"}}' \
   --kv-transfer-config '{"kv_connector": "OffloadingConnector", "kv_role": "kv_both", "kv_connector_extra_config": {"spec_name": "TieringOffloadingSpec", "eviction_policy": "lru", "cpu.draft_offload": "window", "demote_superseded_states": true, "superseded_state_rule": "extend", "host_kv.ssd": {"enabled": false}}}' \
   --speculative-config '{"method": "mtp", "num_speculative_tokens": 3, "draft_sample_method": "greedy", "attention_backend": "FLASH_ATTN_V100", "use_local_argmax_reduction": false, "num_speculative_tokens_per_batch_size": [[1, 1, 3], [2, 4, 2]]}' \
+  --cpu-offload-gb 1 \
+  --cpu-offload-params embed_tokens \
   --prefill-lane-config '{"enabled": false}' \
 ```
 
@@ -301,12 +303,30 @@ export VLLM_SM70_MTP_HC_BATCH=0
 export VLLM_SM70_MTP_ROUTER_BATCH=0
 export VLLM_SM70_MTP_SHARED_BATCH=0
 export VLLM_SM70_INTERCONNECT=nccl
+export VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING=
 ```
 
 - `host_store_gib` 28 is the host memory for the four requests' K/V, summed over both workers; give the container a `--shm-size` larger than it.
 - `"use_local_argmax_reduction": false` leaves out the drafter's INT8 code table, about 144 MiB per card. One request decodes about 5% slower without it (97.1 against 101.8 tokens per second, measured on the GPU KV cache with the lane off).
 - The schedule drafts 3 tokens at one request and 2 at two to four.
 - `--max-num-batched-tokens 1024` and one image without video keep the profiled activations small; long prompts prefill 1024 tokens per step.
+
+The recipe sets two options that give weight memory back to the KV cache. Both are off by default:
+
+- `--cpu-offload-gb 1 --cpu-offload-params embed_tokens` keeps the input embedding in pinned host memory, read in place over PCIe (UVA). The MTP drafter shares the embedding, so it reads the host copy too. This takes 0.47 GiB off each card at TP2 and leaves the results unchanged.
+- `VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING=` (set to empty) turns off the drafter's static vocabulary. The drafter then reads the main `lm_head` over the full vocabulary instead of its own 147,456-row FP16 copy, which gives back 0.28 GiB per card.
+
+Measured on the simulated budget, recipe as above with the lane off, RevBench-Accept prompts:
+
+| Options | Weights (GiB/card) | KV budget (GiB/card) | 1 request (tokens/s) | 4 requests (tokens/s) |
+|---|---|---|---|---|
+| none | 13.14 | 1.17 | 108.6 | 316.0 |
+| embedding in host memory | 12.66 | 1.66 | 107.8 | 322.3 |
+| both | 12.38 | 1.98 | 103.2 | 314.7 |
+
+Acceptance stayed about the same: 2.19 tokens per round at one request in all three rows, and 2.11–2.12 at four. The embedding costs no measurable speed. The full-vocabulary draft head adds about 1 ms per round at one request (5% slower); at four requests the difference is within noise.
+
+Keep both options on 16 GB cards. Builds after 0.3.0.dev20261208 count more of the Host KV plan's GPU buffers (the union readers and the prefill lane's write staging). Without the options, an external test of 0.3.0.dev20261209 at a slightly smaller budget (`--gpu-memory-utilization 0.468` of 32 GB) stopped at startup with `--max-model-len 262144`: the plan held requests of at most about 143,000 tokens, with or without the lane. With both options and the lane left to decide at startup (no `--prefill-lane-config`), a development build started with the lane on and served four requests of about 250K tokens on the simulated budget, but device memory peaked at about 16,470 MiB per card, above what a 16 GB card has free (most of the excess was the allocator's cache), so the recipe keeps the lane off. Whether the startup plan holds a 262,144-token request with the lane on in this release is estimated from the plan's accounting, not measured.
 
 The memory reserved for CUDA graphs before the KV cache is sized follows the largest configured capture size: with 16 or less, as here, the profile reserves 350 MiB per card (capture sizes [4, 8, 16] took 0.22–0.23 GiB per card at four requests on the GPU KV cache and 0.29 GiB in this Host KV configuration, both measured when the graphs were captured at startup), and 1500 MiB for larger or default sizes. `VLLM_V2_CUDAGRAPH_MEM_MIB` overrides it. A value below what the graphs take lets them grow past the KV budget and can run out of memory on a 16 GB card; keep it at least 0.3 GiB with these capture sizes.
 

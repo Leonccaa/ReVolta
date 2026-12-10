@@ -54,8 +54,8 @@ The profiles set the main step to one state block (1072 or 1632 tokens) beside 1
 Other options:
 
 - `max_jobs` (none): how many long prompts the lane holds at once. They take turns one chunk at a time, so a medium prompt does not wait for a long one to finish. Each job holds a request slot, as a prompt queued on the main path would, so `--max-num-seqs` bounds them; set it to hold fewer (1: one long prompt at a time). A long prompt that comes while the lane holds `max_jobs` waits for the lane, keeping its place, while later requests are still admitted; it does not take the main path. More jobs take turns, so each long prompt's first token comes later. By default the lane runs every long prompt the hot pool can lend its history to, so long prompts that come together finish together: the total time is the same as one at a time, but the first one finishes much later (Qwen4-35B TP4/DCP2 Host KV, 8 prompts of 200K tokens: first done at 220 s against 31 s with `max_jobs` 1, last at 238 s in both). Set `{"max_jobs": 1}` when the first prompt should finish first.
-- `cuda_graphs` (off): capture the full-GPU tier's chunks as CUDA graphs; see below.
-- `multimodal_max_jobs` (1): how many prompts with images or video left to encode the lane runs at once. Each adds to the lane's memory, taken from the KV cache, the encoder outputs one prompt may have (at 1, those one full-tier chunk may hold).
+- `cuda_graphs` (on for Qwen4-35B where every pair of TP GPUs has NVLink, else off): capture the full-GPU tier's chunks as CUDA graphs; see [PCIe and NVLink](#pcie-and-nvlink).
+- `multimodal_max_jobs` (1): how many prompts with images or video left to encode the lane runs at once. Each adds to the lane's memory, taken from the KV cache, the encoder outputs one prompt may have (at 1, those one full-tier chunk may hold); when the lane encodes for the main path, also one prompt's outputs to hand over.
 - `post_kv_reserve_mib` (64; 192 for Qwen4-35B on TP2): GPU memory set aside for what the lane allocates once the KV cache exists. The lane's activations, buffers and attention workspaces are counted before the KV cache; only block tables and attention metadata are left after it.
 - `peer_copy_staging_mib` (64; 32 for Qwen4-35B): the size of one staging slot of the lane's collectives. Each GPU holds two slots for the TP group, and two more for the DCP group when DCP > 1. A collective larger than a slot is sent in several rounds.
 
@@ -80,15 +80,15 @@ The lane takes from the KV cache its start-up activation peak, its buffers and w
 
 On PCIe the lane's prefill is bound by the GPU: an idle 64K prompt takes about as long as without the lane (about 10.0 s against 9.8 s, Qwen4-35B FP8 TP4), and the gain is for everything that runs beside it.
 
-On NVLink the lane waits on the CPU launching its kernels, so an idle long prompt is slower with the lane than without it, and more so on a slower CPU. Capturing the lane's chunks as CUDA graphs (`"cuda_graphs": true`, off by default) removes part of that wait. Measured with a development build of it, Qwen4-35B FP8 TP4 on four V100-SXM2 32 GB (`max_jobs` 1, so the mixed-load numbers do not show the turn-taking gain):
+On NVLink the lane waits on the CPU launching its kernels, so an idle long prompt is slower with the lane than without it, and more so on a slower CPU. Capturing the lane's full-GPU chunks as CUDA graphs removes part of that wait. The Qwen4-35B profile turns them on where every pair of TP GPUs has NVLink and leaves them off elsewhere; `"cuda_graphs": false` or `true` overrides it. Measured on two machines with four V100-SXM2 32 GB, Qwen4-35B FP8 TP4, MTP3, 8192-token chunks, the same image on both (first token of an idle prompt, median; mixed load: requests completed in 4 minutes):
 
-| Lane | Idle 64K first token | KV tokens |
-|---|---|---|
-| off | 6.34 s | 2,113,884 |
-| on | 7.54 s | 1,773,655 |
-| on, CUDA graphs | 7.15 s | 1,614,695 |
+| Lane | 16K | 32K | 64K | Mixed load | KV cache per GPU | KV tokens |
+|---|---|---|---|---|---|---|
+| off | 1.37-1.42 s | 2.88-2.95 s | 6.34-6.46 s | 24-25 | 13.99 GiB | 2,135,265 |
+| on | 1.71-1.85 s | 3.43-3.70 s | 7.46-8.09 s | 111-114 | 13.42 GiB | 2,054,390 |
+| on, CUDA graphs | 1.57-1.70 s | 3.17-3.37 s | 6.82-7.32 s | 113-115 | 12.76 GiB | 1,953,065 |
 
-That machine had a 3.6 GHz Xeon E5-1650 v4; an earlier one with a 2.2 GHz Xeon E5-2698 v4 lost 1.71 s instead of 1.20 s on the same prompt. The graphs gave back about a third of the gap for 9% of the KV cache, so they stay off by default: an option for NVLink machines with a slower CPU. They take effect only with the peer-copy communicator, TP4, the lane's sequence-parallel view and a model with state blocks; elsewhere the lane runs eager and the log says why.
+The graphs gave back 0.63-0.77 s of an idle 64K prompt (8.5-9.5%; 16K and 32K 8-9%), about half of what the lane costs it, with mixed load the same, for 0.66 GiB of KV cache per GPU (5%). The start-up log line `Prefill lane CUDA graphs: X MiB set aside` gives the memory; capturing takes about 3 s. Halving the chunks (`chunk_tokens` and `chunk_tokens_full` 4288) leaves more KV cache but made idle prompts slower than the default with or without graphs. On four PCIe V100s the graphs gave back 0.09 s (1%) of the same prompt for 0.6 GiB, so they stay off there. They take effect only with the peer-copy communicator, TP4, the lane's sequence-parallel view and a model with state blocks; elsewhere the lane runs eager and the log says why.
 
 Not measured on 16 GB cards; the 16 GB configurations were checked on 32 GB cards limited to the same memory.
 

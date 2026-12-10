@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from vllm.config import DeviceConfig, SchedulerConfig
 from vllm.config.lane import PrefillLaneConfig
 from vllm.config.vllm import VllmConfig
 
@@ -114,6 +115,36 @@ def test_given_limits_fail_instead_of_being_lowered(given, error):
     else:
         with pytest.raises(ValueError, match=error):
             config.check_given_limits(given, 8192)
+
+
+def _vllm_config(**lane):
+    return VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        scheduler_config=SchedulerConfig(
+            max_num_batched_tokens=1024, max_model_len=8192, is_encoder_decoder=False
+        ),
+        prefill_lane_config=PrefillLaneConfig(enabled=True, **lane),
+    )
+
+
+def test_second_post_init_keeps_a_default_step_above_the_buffers():
+    # The engine core runs __post_init__ again after the handshake, on the
+    # resolved config; the default step (4096 here) is not the user's.
+    config = _vllm_config()
+    assert config.prefill_lane_config.main_step_tokens == 4096
+    config.__post_init__()
+
+
+def test_a_given_step_above_the_buffers_fails_at_construction():
+    with pytest.raises(ValueError, match="main_step_tokens=4096"):
+        _vllm_config(main_step_tokens=4096)
+
+
+def test_a_changed_profile_value_is_given():
+    config = PrefillLaneConfig(enabled=True)
+    config.resolve({"main_step_tokens": 1200})
+    config.main_step_tokens = 2048
+    assert config.given_limits() == {"main_step_tokens": 2048}
 
 
 @pytest.mark.parametrize(

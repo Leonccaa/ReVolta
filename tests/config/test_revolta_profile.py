@@ -3148,7 +3148,7 @@ def test_other_models_still_admit_tp4_only(profile, which):
     "profile_name,expected,tp,reserve",
     [("flash_next", 20, 4, 64), ("qwen4", 1, 4, 64), ("qwen4", 1, 2, 192)],
 )
-@pytest.mark.parametrize("mode", ["pex_p2p", "nvlink"])
+@pytest.mark.parametrize("mode", ["pex_p2p", "no_p2p", "nvlink"])
 def test_lane_main_coresident_sms(profile_name, expected, tp, reserve, mode):
     from vllm.revolta_profiles import RevoltaProfileContext
     from vllm.revolta_profiles.qwen38_flash_next import Qwen38FlashNextProfile
@@ -3174,7 +3174,27 @@ def test_lane_main_coresident_sms(profile_name, expected, tp, reserve, mode):
     }
     if profile_name == "qwen4":
         lane["peer_copy_staging_mib"] = 32
+        # Graphs remove kernel launches, which the lane waits on over NVLink.
+        lane["cuda_graphs"] = mode == "nvlink"
     assert profile[profile_name].prefill_lane_defaults(ctx) == lane
+
+
+@pytest.mark.parametrize("mode", ["pex_p2p", "no_p2p", "nvlink"])
+@pytest.mark.parametrize("given", [None, False, True])
+def test_lane_cuda_graphs_on_over_nvlink_unless_given(mode, given):
+    from vllm.config.lane import PrefillLaneConfig
+    from vllm.revolta_profiles import RevoltaProfileContext
+
+    ctx = RevoltaProfileContext(
+        is_sm70=True,
+        admitted=True,
+        interconnect_mode=mode,
+        serving=True,
+        tensor_parallel_size=4,
+    )
+    lane = PrefillLaneConfig(cuda_graphs=given)
+    lane.resolve(Qwen4_35BA3BProfile.prefill_lane_defaults(ctx))
+    assert lane.cuda_graphs is (mode == "nvlink" if given is None else given)
 
 
 def test_sm70_sizing_groups_leave_the_hash_at_defaults():

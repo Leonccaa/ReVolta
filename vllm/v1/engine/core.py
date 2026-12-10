@@ -175,80 +175,98 @@ class EngineCore:
 
         measure_encoder_output_widths(vllm_config, self.collective_rpc)
 
-        # Setup KV Caches and update CacheConfig after profiling.
-        kv_cache_config = self._initialize_kv_caches(vllm_config)
-        self.structured_output_manager = StructuredOutputManager(vllm_config)
+        try:
+            # Setup KV Caches and update CacheConfig after profiling.
+            kv_cache_config = self._initialize_kv_caches(vllm_config)
+            self.structured_output_manager = StructuredOutputManager(vllm_config)
 
-        # Setup scheduler.
-        Scheduler = vllm_config.scheduler_config.get_scheduler_cls()
+            # Setup scheduler.
+            Scheduler = vllm_config.scheduler_config.get_scheduler_cls()
 
-        if len(kv_cache_config.kv_cache_groups) == 0:  # noqa: SIM102
-            # Encoder models without KV cache don't support
-            # chunked prefill. But do SSM models?
-            if vllm_config.scheduler_config.enable_chunked_prefill:
-                logger.warning("Disabling chunked prefill for model without KVCache")
-                vllm_config.scheduler_config.enable_chunked_prefill = False
+            if len(kv_cache_config.kv_cache_groups) == 0:  # noqa: SIM102
+                # Encoder models without KV cache don't support
+                # chunked prefill. But do SSM models?
+                if vllm_config.scheduler_config.enable_chunked_prefill:
+                    logger.warning(
+                        "Disabling chunked prefill for model without KVCache"
+                    )
+                    vllm_config.scheduler_config.enable_chunked_prefill = False
 
-        scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
-            kv_cache_config, vllm_config
-        )
-
-        self.scheduler: SchedulerInterface = Scheduler(
-            vllm_config=vllm_config,
-            kv_cache_config=kv_cache_config,
-            structured_output_manager=self.structured_output_manager,
-            include_finished_set=include_finished_set,
-            log_stats=self.log_stats,
-            block_size=scheduler_block_size,
-            hash_block_size=hash_block_size,
-        )
-        if getattr(self.scheduler, "lane", None) is not None and not all(
-            self.collective_rpc("prefill_lane_running")
-        ):
-            # A worker found the lane unsupported or over its memory budget.
-            cast(Any, self.scheduler).lane = None
-        elif (
-            hasattr(self.scheduler, "lane")
-            and cast(Any, self.scheduler).lane is None
-            and vllm_config.prefill_lane_config.enabled
-        ):
-            # The scheduler turned the lane off after the KV cache was sized
-            # (host KV hot region too small); the workers keep theirs idle.
-            self.collective_rpc("prefill_lane_left_out")
-        if getattr(self.scheduler, "lane", None) is not None:
-            cast(Any, self.scheduler).lane.reads_end_input = all(
-                self.collective_rpc("prefill_lane_reads_end_input")
+            scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
+                kv_cache_config, vllm_config
             )
-        self.use_spec_decode = vllm_config.speculative_config is not None
-        if getattr(self.scheduler, "host_history_pool", None) is not None:
-            from vllm.v1.kv_offload.host.region import host_region_layout
 
-            host_layout = host_region_layout(kv_cache_config, vllm_config.instance_id)
-            host_scheduler = cast(Any, self.scheduler)
-            host_scheduler.host_region = host_layout.open(None)
-            # Every worker mapped the region in initialize_from_config and this
-            # is the last mapping; nothing reopens it by name. Remove the name
-            # now so the kernel frees the backing with the last mapping, even
-            # if every process is killed.
-            host_scheduler.host_region.unlink()
-            self._host_region_owner = None
-            from vllm.v1.kv_offload.host.persist import create_host_page_ssd
+            self.scheduler: SchedulerInterface = Scheduler(
+                vllm_config=vllm_config,
+                kv_cache_config=kv_cache_config,
+                structured_output_manager=self.structured_output_manager,
+                include_finished_set=include_finished_set,
+                log_stats=self.log_stats,
+                block_size=scheduler_block_size,
+                hash_block_size=hash_block_size,
+            )
+            if getattr(self.scheduler, "lane", None) is not None and not all(
+                self.collective_rpc("prefill_lane_running")
+            ):
+                # A worker found the lane unsupported or over its memory budget.
+                cast(Any, self.scheduler).lane = None
+            elif (
+                hasattr(self.scheduler, "lane")
+                and cast(Any, self.scheduler).lane is None
+                and vllm_config.prefill_lane_config.enabled
+            ):
+                # The scheduler turned the lane off after the KV cache was sized
+                # (host KV hot region too small); the workers keep theirs idle.
+                self.collective_rpc("prefill_lane_left_out")
+            if getattr(self.scheduler, "lane", None) is not None:
+                cast(Any, self.scheduler).lane.reads_end_input = all(
+                    self.collective_rpc("prefill_lane_reads_end_input")
+                )
+            self.use_spec_decode = vllm_config.speculative_config is not None
+            if getattr(self.scheduler, "host_history_pool", None) is not None:
+                from vllm.v1.kv_offload.host.region import host_region_layout
 
-            host_scheduler.host_kv_ssd = create_host_page_ssd(
-                vllm_config,
-                kv_cache_config,
-                host_scheduler.host_history_pool.host_pages,
-                host_scheduler.host_region,
-                host_layout,
-            )
-            connector_scheduler = getattr(
-                host_scheduler.connector, "connector_scheduler", None
-            )
-            if host_scheduler.host_kv_ssd is not None and connector_scheduler:
-                connector_scheduler.host_page_ssd = host_scheduler.host_kv_ssd
-                unified = getattr(connector_scheduler, "unified", None)
-                if unified is not None:
-                    unified.attach_ssd(host_scheduler.host_kv_ssd)
+                host_layout = host_region_layout(
+                    kv_cache_config, vllm_config.instance_id
+                )
+                host_scheduler = cast(Any, self.scheduler)
+                host_scheduler.host_region = host_layout.open(None)
+                # Every worker mapped the region in initialize_from_config and this
+                # is the last mapping; nothing reopens it by name. Remove the name
+                # now so the kernel frees the backing with the last mapping, even
+                # if every process is killed.
+                host_scheduler.host_region.unlink()
+                self._host_region_owner = None
+                from vllm.v1.kv_offload.host.persist import create_host_page_ssd
+
+                host_scheduler.host_kv_ssd = create_host_page_ssd(
+                    vllm_config,
+                    kv_cache_config,
+                    host_scheduler.host_history_pool.host_pages,
+                    host_scheduler.host_region,
+                    host_layout,
+                )
+                connector_scheduler = getattr(
+                    host_scheduler.connector, "connector_scheduler", None
+                )
+                if host_scheduler.host_kv_ssd is not None and connector_scheduler:
+                    connector_scheduler.host_page_ssd = host_scheduler.host_kv_ssd
+                    unified = getattr(connector_scheduler, "unified", None)
+                    if unified is not None:
+                        unified.attach_ssd(host_scheduler.host_kv_ssd)
+        except BaseException:
+            if self._host_region_owner is not None:
+                # Mapped workers can finish teardown on the unlinked inode.
+                # Any late worker can only open the name, never recreate it.
+                try:
+                    self._host_region_owner.cleanup()
+                except BaseException:
+                    logger.exception("Host KV cleanup failed during startup")
+                try:
+                    self.model_executor.shutdown()
+                except BaseException:
+                    logger.exception("Executor shutdown failed during Host KV startup")
+            raise
         if self.scheduler.connector is not None:  # type: ignore
             self.model_executor.init_kv_output_aggregator(self.scheduler.connector)  # type: ignore
         if self.scheduler.ec_connector is not None:  # type: ignore
@@ -488,29 +506,7 @@ class EngineCore:
             self._host_region_owner = HostRegionOwner(
                 host_region_layout(scheduler_kv_cache_config, vllm_config.instance_id)
             )
-        try:
-            self.model_executor.initialize_from_config(kv_cache_configs)
-        except BaseException:
-            # The name is already owned even if registration, allocation or
-            # warmup failed before scheduler construction. Never unlink after
-            # merely requesting worker termination: verify their exit first.
-            if self._host_region_owner is not None:
-                try:
-                    self.model_executor.shutdown()
-                    workers = getattr(self.model_executor, "workers", ())
-                    if any(w.proc.is_alive() for w in workers):
-                        logger.error(
-                            "Host KV startup quarantined: workers still alive; "
-                            "retaining %s",
-                            self._host_region_owner.mmap_path,
-                        )
-                    else:
-                        self._host_region_owner.cleanup()
-                except BaseException:
-                    logger.exception(
-                        "Host KV startup rollback failed; retaining backing"
-                    )
-            raise
+        self.model_executor.initialize_from_config(kv_cache_configs)
 
         elapsed = time.time() - start
         compile_time = vllm_config.compilation_config.compilation_time
@@ -1747,6 +1743,18 @@ class EngineCoreProc(EngineCore):
                     "Setting kv_transfer_config.engine_id to %s",
                     vllm_config.kv_transfer_config.engine_id,
                 )
+
+            # Unwind startup once so another SIGTERM cannot interrupt rollback.
+            startup_shutdown_requested = False
+
+            def startup_signal_handler(signum, frame):
+                nonlocal startup_shutdown_requested
+                if not startup_shutdown_requested:
+                    startup_shutdown_requested = True
+                    # Non-zero, as the default action would report.
+                    raise SystemExit(128 + signum)
+
+            signal.signal(signal.SIGTERM, startup_signal_handler)
 
             parallel_config.data_parallel_index = dp_rank
             if data_parallel and vllm_config.model_config.is_moe:

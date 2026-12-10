@@ -5,12 +5,44 @@ import mmap
 import os
 import shutil
 import time
+from pathlib import Path
 
 import torch
 
 from vllm.logger import init_logger
 
 logger = init_logger(__name__)
+_SHM_DIR = Path("/dev/shm")
+
+
+def warn_existing_offload_backings(instance_id: str) -> None:
+    """Report occupied backing files whose owners may be in other namespaces."""
+    current = f"vllm_offload_{instance_id}"
+    names = []
+    used_bytes = 0
+    for path in _SHM_DIR.glob("vllm_offload_*.mmap"):
+        if path.stem == current or path.name.startswith(
+            (f"{current}_g", "vllm_offload_host_v2_")
+        ):
+            continue
+        try:
+            size = path.stat().st_blocks * 512
+        except FileNotFoundError:
+            # Another instance can unlink its backing during this scan.
+            continue
+        if size:
+            used_bytes += size
+            names.append(path.name)
+    if used_bytes:
+        logger.warning(
+            "Existing CPU KV offload files in %s occupy %s bytes (%s). "
+            "They may belong to a running instance. After confirming that "
+            "no instance sharing this directory uses a file, remove it with "
+            "rm -- <path>.",
+            _SHM_DIR,
+            f"{used_bytes:,}",
+            ", ".join(names),
+        )
 
 
 def _wait_for_file_size(fd: int, expected_size: int, timeout: float = 30.0) -> None:
@@ -52,7 +84,7 @@ class SharedOffloadRegion:
         self.page_size = mmap.PAGESIZE
 
         self.total_size_bytes = total_size_bytes
-        self.mmap_path = f"/dev/shm/vllm_offload_{instance_id}.mmap"
+        self.mmap_path = str(_SHM_DIR / f"vllm_offload_{instance_id}.mmap")
         self._creator = False  # set True only if this worker creates the file
         self.num_blocks = num_blocks
         self.rank = rank
@@ -81,11 +113,11 @@ class SharedOffloadRegion:
             self.cleanup()
             # A full tmpfs can surface as EFAULT while prefaulting pages.
             if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EFAULT):
-                free = shutil.disk_usage("/dev/shm").free
+                free = shutil.disk_usage(_SHM_DIR).free
                 raise OSError(
                     exc.errno,
                     f"CPU KV offload needs {total_size_bytes:,} bytes in "
-                    f"/dev/shm. {free:,} bytes free. "
+                    f"{_SHM_DIR}. {free:,} bytes free. "
                     "Remove stale vllm_offload_*.mmap files that no process "
                     "has open and set a positive --shutdown-timeout.",
                     self.mmap_path,

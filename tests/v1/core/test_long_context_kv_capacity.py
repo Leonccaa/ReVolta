@@ -37,7 +37,7 @@ from vllm.v1.core.long_context_kv import (
 from vllm.v1.kv_cache_interface import FullAttentionSpec, KVQuantMode, MLAAttentionSpec
 from vllm.v1.kv_offload.cpu.gpu_worker import compute_sub_block_ptrs
 from vllm.v1.kv_offload.host.page_table import PageKind
-from vllm.v1.kv_offload.host.region import host_region_layout
+from vllm.v1.kv_offload.host.region import HostRegionOwner, host_region_layout
 from vllm.v1.kv_offload.unified.ledger import HostReservationLedger
 
 from .long_context_kv_utils import (
@@ -186,7 +186,7 @@ def test_host_replica_addresses(dedup, dcp, replicas, mtp):
         assert start == expected
         intervals.setdefault(key, set()).add((start, start + view.nbytes))
 
-    owner = layout.open(None)
+    owner = HostRegionOwner(layout)
     try:
         for rank in range(WORKERS):
             store = HostHistoryStore(

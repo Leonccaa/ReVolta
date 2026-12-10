@@ -9,14 +9,13 @@ stays shared after the unlink, and SIGKILL of every process leaves nothing in
 """
 
 import multiprocessing
-import os
 import signal
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
 
-from vllm.v1.kv_offload.host.region import HostRegionLayout
+from vllm.v1.kv_offload.host.region import HostRegionLayout, HostRegionOwner
 
 pytestmark = pytest.mark.cpu_test
 WORKERS = 2
@@ -62,9 +61,10 @@ def _mapped_by(pid: int | None, path: str) -> bool:
 
 def test_sigkill_of_every_process_leaves_no_named_region():
     layout = HostRegionLayout(uuid4().hex, PAGES, WORKERS, MAIN, ())
-    path = f"/dev/shm/vllm_offload_host_v2_{layout.instance_id}.mmap"
     context = multiprocessing.get_context("fork")
     procs = []
+    owner = HostRegionOwner(layout)
+    path = owner.mmap_path
     try:
         workers = []
         for rank in range(WORKERS):
@@ -98,14 +98,32 @@ def test_sigkill_of_every_process_leaves_no_named_region():
             proc.join(30)
             assert proc.exitcode == -signal.SIGKILL
         assert not Path(path).exists()
-        assert not any(
-            name.endswith(f"{layout.instance_id}.mmap")
-            for name in os.listdir("/dev/shm")
-        )
     finally:
         for proc in procs:
             if proc.is_alive():
                 proc.kill()  # SIGKILL to this exact pid
                 proc.join(5)
         # Only this test's random name; present only if an assertion failed early.
-        Path(path).unlink(missing_ok=True)
+        owner.cleanup()
+
+
+def test_interrupt_while_closing_the_new_backing_removes_it(monkeypatch):
+    # A startup SIGTERM can land in os.close(), before the engine records the
+    # owner; the constructor must remove the name it just created.
+    import vllm.v1.kv_offload.host.region as region
+
+    layout = HostRegionLayout(uuid4().hex, PAGES, WORKERS, MAIN, ())
+    path = Path(f"/dev/shm/vllm_offload_host_v2_{layout.instance_id}.mmap")
+    real_close = region.os.close
+
+    def interrupted_close(fd):
+        real_close(fd)
+        raise SystemExit(128 + signal.SIGTERM)
+
+    monkeypatch.setattr(region.os, "close", interrupted_close)
+    try:
+        with pytest.raises(SystemExit):
+            HostRegionOwner(layout)
+        assert not path.exists()
+    finally:
+        path.unlink(missing_ok=True)

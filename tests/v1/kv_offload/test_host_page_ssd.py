@@ -47,7 +47,7 @@ from vllm.v1.kv_offload.host.persist import (
     run_final_flush,
     shutdown_window_warning,
 )
-from vllm.v1.kv_offload.host.region import HostRegionLayout
+from vllm.v1.kv_offload.host.region import HostRegionLayout, HostRegionOwner
 from vllm.v1.kv_offload.host.ssd import HostKVLayout
 from vllm.v1.kv_offload.tiering.fs.config import host_kv_ssd_config
 
@@ -746,6 +746,7 @@ def test_host_page_dedup_uses_a_distinct_ssd_directory(tmp_path):
     directories = []
     for replicas in (1, 2):
         active_layout = replace(layout, replicas=replicas, num_pages=6 * replicas)
+        HostRegionOwner(active_layout)
         region = active_layout.open(None)
         try:
             table = HostPageTable(
@@ -778,6 +779,7 @@ def test_half_row_private_mtp_ssd_restore(tmp_path):
     )
     legacy = replace(layout, num_pages=3, replicas=1, private_index_members=())
     for arm, active_layout in (("legacy", legacy), ("write", layout), ("read", layout)):
+        HostRegionOwner(active_layout)
         region = active_layout.open(None)
         try:
             rows = region._base.view(active_layout.num_pages, active_layout.row_bytes)

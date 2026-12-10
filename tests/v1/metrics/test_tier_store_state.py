@@ -99,7 +99,7 @@ def test_host_kv_startup_reports_disabled_ssd(tmp_path, change):
     from tests.v1.kv_offload.test_unified_units import manager
     from vllm.v1.kv_offload.host import persist
     from vllm.v1.kv_offload.host.page_table import HostPageTable
-    from vllm.v1.kv_offload.host.region import HostRegionLayout
+    from vllm.v1.kv_offload.host.region import HostRegionLayout, HostRegionOwner
 
     spec, _ = options(tmp_path / "kv")
     model = Path(spec.vllm_config.model_config.model)
@@ -116,6 +116,7 @@ def test_host_kv_startup_reports_disabled_ssd(tmp_path, change):
     unified = manager(pages=6, workers=4)
     unified.spec.vllm_config = spec.vllm_config
     layout = HostRegionLayout(uuid4().hex, 6, 4, 256, (64, 64))
+    HostRegionOwner(layout)
     region = layout.open(None)
     try:
         table = HostPageTable(layout.num_pages, num_workers=4)

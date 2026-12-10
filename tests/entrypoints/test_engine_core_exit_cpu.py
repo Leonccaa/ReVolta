@@ -11,6 +11,7 @@ import weakref
 from contextlib import contextmanager
 from multiprocessing import connection
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import uvicorn
@@ -40,6 +41,7 @@ def _local_cores(*names):
     manager._reap_timeout = 0
     manager.manager_stopped = threading.Event()
     manager.failed_procs = {}
+    manager._parent_death_writer = MagicMock()
     manager._finalizer = weakref.finalize(manager, lambda: None)
     writers = []
     try:

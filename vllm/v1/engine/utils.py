@@ -119,6 +119,25 @@ def _peek_exitcode(proc: BaseProcess, *, wait: bool) -> int | None:
     return info.si_status if info.si_code == os.CLD_EXITED else -info.si_status
 
 
+def _shutdown_local_engines(
+    processes: list[BaseProcess],
+    *,
+    retirements: dict[BaseProcess, ProcessRetirement],
+    reap_timeout: float,
+    parent_death_writer: connection.Connection,
+    timeout: float | None = None,
+) -> None:
+    # Explicit shutdown owns the signal and reap budget. Keep the pipe open
+    # until it finishes so EOF is not the ordinary shutdown trigger.
+    with parent_death_writer:
+        shutdown(
+            processes,
+            timeout=timeout,
+            retirements=retirements,
+            reap_timeout=reap_timeout,
+        )
+
+
 class CoreEngineProcManager:
     """
     Utility class to handle creation, readiness, and shutdown
@@ -139,6 +158,7 @@ class CoreEngineProcManager:
         tensor_queue: Queue | None = None,
     ):
         context = get_mp_context()
+        parent_death_reader, self._parent_death_writer = context.Pipe(duplex=False)
         common_kwargs = {
             "vllm_config": vllm_config,
             "local_client": local_client,
@@ -146,7 +166,12 @@ class CoreEngineProcManager:
             "executor_class": executor_class,
             "log_stats": log_stats,
             "tensor_queue": tensor_queue,
+            "parent_death_pipe": parent_death_reader,
         }
+        if context.get_start_method() == "fork":
+            # Every local Core observes the same EOF and must close its own
+            # forked copy of the writer before creating any children.
+            common_kwargs["parent_death_writer_fd"] = self._parent_death_writer.fileno()
 
         if client_handshake_address:
             common_kwargs["client_handshake_address"] = client_handshake_address
@@ -186,10 +211,11 @@ class CoreEngineProcManager:
         self._reap_timeout = process_reap_timeout(vllm_config)
         self._finalizer = weakref.finalize(
             self,
-            shutdown,
+            _shutdown_local_engines,
             self.processes,
             retirements=self.retirements,
             reap_timeout=self._reap_timeout,
+            parent_death_writer=self._parent_death_writer,
         )
         self.manager_stopped = threading.Event()
         self.failed_procs: dict[str, int] = {}
@@ -229,6 +255,7 @@ class CoreEngineProcManager:
                 ):
                     proc.start()
         finally:
+            parent_death_reader.close()
             for writer in retirement_writers:
                 writer.close()
             # Kill other procs if not all are running.
@@ -242,11 +269,12 @@ class CoreEngineProcManager:
             # Capture any original failures the monitor has not seen before
             # signalling or reaping the children ourselves.
             self._record_failed_exits(self.processes, wait=False)
-            shutdown(
+            _shutdown_local_engines(
                 self.processes,
                 timeout=timeout,
                 retirements=self.retirements,
                 reap_timeout=self._reap_timeout,
+                parent_death_writer=self._parent_death_writer,
             )
 
     def monitor_engine_liveness(self) -> None:

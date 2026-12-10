@@ -445,6 +445,12 @@ def test_combo_benchmark_default_follows_the_device_budget(
     inductor = config.compilation_config.inductor_compile_config
     assert inductor["combo_kernels"] is True
     assert inductor["benchmark_combo_kernel"] is benchmark
+    # Compile-time Triton autotuning: off on a tight budget, else left to
+    # torch (standalone_compile turns it on).
+    if benchmark:
+        assert "triton.autotune_at_compile_time" not in inductor
+    else:
+        assert inductor["triton.autotune_at_compile_time"] is False
 
 
 def test_combo_benchmark_replaces_the_compilation_default(policy):
@@ -475,3 +481,13 @@ def test_explicit_combo_benchmark_is_kept(policy, card_gib, explicit):
         config.compilation_config.inductor_compile_config["benchmark_combo_kernel"]
         is explicit
     )
+
+
+def test_explicit_compile_time_autotune_is_kept(policy):
+    policy.current_platform.get_device_total_memory = lambda device_id=0: 16 << 30
+    config = _config(inductor_compile_config={"triton.autotune_at_compile_time": True})
+    config.cache_config.gpu_memory_utilization = 0.95
+    policy.apply_policy(config)
+    inductor = config.compilation_config.inductor_compile_config
+    assert inductor["triton.autotune_at_compile_time"] is True
+    assert inductor["benchmark_combo_kernel"] is False

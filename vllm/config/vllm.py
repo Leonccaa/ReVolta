@@ -3219,23 +3219,33 @@ class VllmConfig:
                 inductor = self.compilation_config.inductor_compile_config
                 defaulted = self.compilation_config.inductor_compile_config_defaults
                 inductor["combo_kernels"] = True
-                if (
-                    "benchmark_combo_kernel" not in inductor
-                    or "benchmark_combo_kernel" in defaulted
+                # Combo-kernel benchmarking and compile-time Triton autotuning
+                # (which standalone_compile turns on) run kernels on random
+                # copies of the graph inputs (about 0.5 GiB seen for the MTP
+                # drafter) during the compile that the CUDA graph capture after
+                # the KV cache triggers; on 16 GB cards that can exceed the
+                # memory left. Without compile-time autotuning, kernels tune on
+                # their first run. Explicit values are kept.
+                tight_vram = _sm70_tight_vram(self, current_platform)
+                for key, value in (
+                    ("benchmark_combo_kernel", not tight_vram),
+                    ("triton.autotune_at_compile_time", False if tight_vram else None),
                 ):
-                    # Combo-kernel benchmarking allocates trial inputs (512 MiB
-                    # seen for the MTP drafter) during the compile that the
-                    # CUDA graph capture after the KV cache triggers; on 16 GB
-                    # cards that can exceed the memory left. An explicit value
-                    # is kept.
-                    inductor["benchmark_combo_kernel"] = not _sm70_tight_vram(
-                        self, current_platform
-                    )
-                    defaulted.add("benchmark_combo_kernel")
+                    if key in inductor and key not in defaulted:
+                        continue
+                    if value is None:
+                        inductor.pop(key, None)
+                        defaulted.discard(key)
+                    else:
+                        inductor[key] = value
+                        defaulted.add(key)
                 logger.info_once(
                     "Using combo_kernels=True and benchmark_combo_kernel=%s "
-                    "for SM70 Flash-V100 0.0.3 compile graph quality parity.",
+                    "for SM70 Flash-V100 0.0.3 compile graph quality parity%s.",
                     inductor["benchmark_combo_kernel"],
+                    "; compile-time Triton autotuning off on this device budget"
+                    if tight_vram
+                    else "",
                 )
                 capture_sizes = self.compilation_config.cudagraph_capture_sizes
                 logger.info_once(

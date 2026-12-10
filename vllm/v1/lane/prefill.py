@@ -401,6 +401,10 @@ class PrefillLaneRunner(GPUModelRunner):
         self._job_ec_pending: dict[int, dict[str, tuple[int, Any]]] = {}
         self._job_ec_loads: dict[int, dict[str, int]] = {}
         self._job_ec_saves: dict[int, tuple[Any, set[str]]] = {}
+        # For a cached host-resident output whose loading job has passed it
+        # while other jobs still hold it: one load (transfer id) kept with the
+        # entry, released when the entry leaves the cache.
+        self._cache_loads: dict[str, int] = {}
         # GPUModelRunner.__init__ installs a fresh process-wide offloader; the
         # main runner's stays in place.
         offloader = get_offloader()
@@ -934,17 +938,44 @@ class PrefillLaneRunner(GPUModelRunner):
         token ``before`` (all of them when None), as the main scheduler frees
         them once computed: an output no job holds leaves the cache, and the
         job's EC loads of them are released (their pins drop once the copies
-        queued so far have run). The lane's stream has synchronized."""
+        queued so far have run). The lane's stream has synchronized.
+
+        A host-resident output stays readable only while a load pins its
+        blocks, and a job that found it cached reads it without a load of its
+        own. So when a job passes a host-resident output another job still
+        holds, one load stays with the cache entry until the entry leaves the
+        cache; any further one is released at once (one pin keeps the
+        blocks)."""
+        from vllm.v1.worker.gpu.mm.encoder_cache import HostEncoderOutput
+
         ends = self._job_encoder_ends.get(job_id, {})
+        # Every load is of an output the job holds (the same selection).
         loads = self._job_ec_loads.get(job_id, {})
         passed = [h for h, end in ends.items() if before is None or end <= before]
+        releases: list[int] = []
         for mm_hash in passed:
             del ends[mm_hash]
-            if not any(mm_hash in e for e in self._job_encoder_ends.values()):
+            load = loads.pop(mm_hash, None)
+            if any(mm_hash in e for e in self._job_encoder_ends.values()):
+                if load is None:
+                    continue
                 assert self.encoder_cache is not None
-                self.encoder_cache.free_encoder_cache(mm_hash)
-        # Every load is of an output the job holds (the same selection).
-        releases = [loads.pop(h) for h in passed if h in loads]
+                cached = self.encoder_cache.encoder_outputs.get(mm_hash)
+                if (
+                    isinstance(cached, HostEncoderOutput)
+                    and mm_hash not in self._cache_loads
+                ):
+                    self._cache_loads[mm_hash] = load
+                else:
+                    releases.append(load)
+                continue
+            assert self.encoder_cache is not None
+            self.encoder_cache.free_encoder_cache(mm_hash)
+            kept = self._cache_loads.pop(mm_hash, None)
+            if kept is not None:
+                releases.append(kept)
+            if load is not None:
+                releases.append(load)
         if before is None:
             self._job_encoder_ends.pop(job_id, None)
             self._job_ec_loads.pop(job_id, None)
@@ -956,7 +987,7 @@ class PrefillLaneRunner(GPUModelRunner):
                 ECCPUConnectorMetadata,
             )
 
-            self._ec_load(ECCPUConnectorMetadata(releases=list(releases)))
+            self._ec_load(ECCPUConnectorMetadata(releases=releases))
 
     def hand_over_encoder_outputs(self, job: LaneJob) -> None:
         """Encode the inputs a job that only encodes is for (those the lane's

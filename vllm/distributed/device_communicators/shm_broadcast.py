@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import weakref
+from collections.abc import Callable
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from multiprocessing import shared_memory
@@ -53,6 +54,9 @@ VLLM_RINGBUFFER_WARNING_INTERVAL = envs.VLLM_RINGBUFFER_WARNING_INTERVAL
 # but libzmq still queues an internal command per notification until the socket
 # is polled, so a reader that never goes idle would grow without bound.
 SHM_NOTIFY_POLL_INTERVAL_S = 2.0
+
+# Recheck startup cancellation while waiting for a subscription or READY.
+_READY_POLL_INTERVAL_MS = 100
 
 from_bytes_big = functools.partial(int.from_bytes, byteorder="big")
 
@@ -543,17 +547,30 @@ class MessageQueue:
         self._close_zmq_on_collect(context)
         return self
 
-    def wait_until_ready(self):
+    def wait_until_ready(self, should_abort: Callable[[], bool] | None = None) -> None:
         """This is a collective operation. All processes (including the
         readers and the writer) should call this function.
+
+        If should_abort returns true, raise RuntimeError. Exceptions from the
+        callback propagate to the caller.
         """
+
+        def recv(socket: zmq.Socket) -> bytes:
+            if should_abort is not None:
+                while True:
+                    if should_abort():
+                        raise RuntimeError("cancelled")
+                    if socket.poll(_READY_POLL_INTERVAL_MS):
+                        break
+            return socket.recv()
+
         if self._is_writer:
             # wait for all readers to connect
 
             # local readers
             for i in range(self.n_local_reader):
                 # wait for subscription messages from all local readers
-                self.local_socket.recv()
+                recv(self.local_socket)
             if self.n_local_reader > 0:
                 # send a message to all local readers
                 # to make sure the publish channel is working
@@ -562,19 +579,19 @@ class MessageQueue:
             # remote readers
             for i in range(self.n_remote_reader):
                 # wait for subscription messages from all remote readers
-                self.remote_socket.recv()
+                recv(self.remote_socket)
             if self.n_remote_reader > 0:
                 # send a message to all remote readers
                 # to make sure the publish channel is working
                 self.remote_socket.send(b"READY")
         elif self._is_local_reader:
             # wait for the writer to send a message
-            recv = self.local_socket.recv()
-            assert recv == b"READY"
+            message = recv(self.local_socket)
+            assert message == b"READY"
         elif self._is_remote_reader:
             # wait for the writer to send a message
-            recv = self.remote_socket.recv()
-            assert recv == b"READY"
+            message = recv(self.remote_socket)
+            assert message == b"READY"
 
     def shutdown(self):
         """If this is an idle reader, wakes it up so it can clean up and shut

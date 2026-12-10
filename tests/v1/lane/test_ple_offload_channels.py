@@ -81,7 +81,9 @@ def test_registration_adds_lane_channel(monkeypatch):
         )
         for tp in range(2)
     ]
-    socket = SimpleNamespace(recv=iter(registrations).__next__)
+    socket = SimpleNamespace(
+        poll=lambda timeout: zmq.POLLIN, recv=iter(registrations).__next__
+    )
     real_empty = torch.empty
     monkeypatch.setattr(
         ple_worker, "ForkingPickler", SimpleNamespace(loads=lambda x: x)
@@ -98,7 +100,7 @@ def test_registration_adds_lane_channel(monkeypatch):
         ple_worker.CpuGpuSemaphore, "from_ipc_tensor", lambda t: SimpleNamespace(t=t)
     )
 
-    runner.accept_registrations(socket, len(registrations))
+    runner.accept_registrations(socket, len(registrations), threading.Event())
 
     main, lane = (0, MAIN_CHANNEL), (0, LANE_CHANNEL)
     assert set(runner._worker_targets) == set(runner._input_bufs) == {main, lane}

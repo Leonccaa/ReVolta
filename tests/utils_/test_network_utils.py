@@ -14,6 +14,7 @@ from vllm.utils.network_utils import (
     make_zmq_socket,
     split_host_port,
     split_zmq_path,
+    zmq_socket_ctx,
 )
 
 
@@ -144,3 +145,28 @@ def test_split_host_port():
 def test_join_host_port():
     assert join_host_port("127.0.0.1", 5555) == "127.0.0.1:5555"
     assert join_host_port("::1", 5555) == "[::1]:5555"
+
+
+def test_zmq_socket_ctx_propagates_keyboard_interrupt(monkeypatch: pytest.MonkeyPatch):
+    """A KeyboardInterrupt inside the context must not be swallowed.
+
+    If it were, a SIGINT/SIGTERM during the engine startup handshake would let
+    the caller continue as if startup had succeeded.
+    """
+    destroyed: list[int] = []
+    real_destroy = zmq.Context.destroy
+
+    def tracking_destroy(self, linger=None):
+        destroyed.append(linger)
+        return real_destroy(self, linger=linger)
+
+    monkeypatch.setattr(zmq.Context, "destroy", tracking_destroy)
+
+    path = make_zmq_path("tcp", "127.0.0.1", get_open_port())
+    with (
+        pytest.raises(KeyboardInterrupt),
+        zmq_socket_ctx(path, zmq.ROUTER, bind=True) as sock,
+    ):
+        assert sock is not None
+        raise KeyboardInterrupt
+    assert destroyed == [0]

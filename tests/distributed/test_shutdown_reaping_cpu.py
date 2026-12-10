@@ -6,6 +6,7 @@ import ctypes
 import multiprocessing
 import os
 import platform
+import signal
 import threading
 import time
 from contextlib import ExitStack, nullcontext, suppress
@@ -21,6 +22,8 @@ from vllm.distributed.device_communicators.cuda_communicator import CudaCommunic
 from vllm.utils import process_reaping as reaping
 from vllm.v1 import utils as engine_utils
 from vllm.v1.executor import multiproc_executor as mp
+
+from .shutdown_utils import FakeProcessGroup
 
 
 class Clock:
@@ -38,6 +41,7 @@ class Process:
     """Leader has exited; is_alive remains true until its last thread exits."""
 
     pid = 123
+    name = "EngineCore"
 
     def __init__(self, clock, exits_at=float("inf")):
         self.clock = clock
@@ -48,8 +52,10 @@ class Process:
     def is_alive(self):
         return self.clock.now < self.exits_at
 
-    def join(self, timeout=None):
+    def join(self, timeout):
         self.joins.append(timeout)
+        if self.is_alive():
+            self.clock.now = min(self.exits_at, self.clock.now + timeout)
 
     def terminate(self):
         self.signals.append(("term", self.clock.now))
@@ -93,6 +99,97 @@ def test_unreported_process_keeps_original_four_plus_four(clock):
     assert [s for s, _ in process.signals] == ["term", "kill"]
     assert 104 <= process.signals[0][1] < 104.1
     assert 108 <= process.signals[1][1] < 108.2
+
+
+def test_reap_waits_for_real_child_after_direct_kill():
+    proc = multiprocessing.get_context("spawn").Process(target=time.sleep, args=(30,))
+    proc.start()
+    try:
+        assert (
+            reaping.reap_processes(
+                [proc], graceful_timeout=0, terminate_timeout=None, kill=type(proc).kill
+            )
+            == []
+        )
+        assert proc.exitcode == -signal.SIGKILL
+    finally:
+        if proc.is_alive():
+            proc.kill()
+        proc.join(5)
+        proc.close()
+
+
+def test_reap_shares_post_kill_budget(clock):
+    exits_after_kill = Process(clock, exits_at=100.25)
+    stuck = [Process(clock), Process(clock)]
+    procs = [exits_after_kill, *stuck]
+
+    assert (
+        reaping.reap_processes(procs, graceful_timeout=0, terminate_timeout=0) == stuck
+    )
+
+    killed_at = exits_after_kill.signals[-1][1]
+    assert all(proc.signals[-1] == ("kill", killed_at) for proc in procs)
+    assert 1 <= clock.now - killed_at < 1.25
+
+
+def test_late_batch_kill_still_gets_post_kill_wait(clock):
+    # A has no receipt: killed at about 108, exits at 108.3. B has an isolated
+    # receipt protecting it to 112: TERM then, killed at about 116, exits at
+    # 116.2. B's kill must still be followed by the post-kill wait.
+    a = Process(clock, exits_at=108.3)
+    b = Process(clock, exits_at=116.2)
+    retired = receipt(clock, isolated=True)
+
+    assert reaping.reap_processes([a, b], {b: retired}, reap_timeout=12) == []
+    assert [name for name, _ in a.signals] == ["term", "kill"]
+    assert [name for name, _ in b.signals] == ["term", "kill"]
+    assert 116 <= b.signals[-1][1] < 116.2
+    assert 116.2 <= clock.now < 116.3
+
+
+def test_early_unreaped_process_is_rechecked_before_return(clock):
+    # A has no receipt and is killed at 108, but exits only at 110, after the
+    # one-second post-kill wait. B is protected by its receipt until it exits
+    # at 114. By the time the call returns, A is gone and must not be reported.
+    a = Process(clock, exits_at=110)
+    b = Process(clock, exits_at=114)
+    retired = receipt(clock)
+
+    assert reaping.reap_processes([a, b], {b: retired}, reap_timeout=30) == []
+    assert [name for name, _ in a.signals] == ["term", "kill"]
+    assert b.signals == []
+    assert 114 <= clock.now < 114.1
+
+
+def test_engine_monitor_observes_exit_without_reaping(monkeypatch):
+    from vllm.v1.engine.utils import CoreEngineProcManager
+
+    proc = multiprocessing.get_context("spawn").Process(target=os._exit, args=(3,))
+    proc.start()
+    manager = CoreEngineProcManager.__new__(CoreEngineProcManager)
+    manager.processes = [proc]
+    manager.manager_stopped = threading.Event()
+    manager.failed_proc_name = None
+    shutdown = Mock()
+    monkeypatch.setattr(manager, "shutdown", shutdown)
+
+    try:
+        assert proc.pid is not None
+        # No pre-wait: the monitor sees the real sentinel, which can be ready
+        # before the exit status is waitable.
+        manager.monitor_engine_liveness()
+        assert manager.failed_proc_name == proc.name
+        shutdown.assert_called_once_with()
+
+        # Process.exitcode alone could return a status cached by an earlier reap.
+        info = os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        assert info is not None and info.si_status == 3
+        proc.join(5)
+        assert proc.exitcode == 3
+    finally:
+        proc.join(5)
+        proc.close()
 
 
 def test_retired_budget_expires_then_escalates(clock):
@@ -170,6 +267,8 @@ def test_engine_parent_honors_receipt_and_bounded_tree_kill(
     process = Process(clock, exits_at)
     states = {process: receipt(clock)} if retired else {}
     kills = []
+    warning = Mock()
+    monkeypatch.setattr(engine_utils.logger, "warning", warning)
     monkeypatch.setattr(
         engine_utils, "kill_process_tree", lambda pid: kills.append((pid, clock.now))
     )
@@ -178,10 +277,13 @@ def test_engine_parent_honors_receipt_and_bounded_tree_kill(
     assert process.signals == ([] if retired else [("term", 100.0)])
     if kills:
         assert (120 if retired else 105) <= kills[0][1] < (120.1 if retired else 105.1)
+        warning.assert_called_once()
+    else:
+        warning.assert_not_called()
 
 
 def test_six_half_second_aborts_run_in_parallel(monkeypatch):
-    order: list[str] = []
+    order: list[FakeProcessGroup] = []
     comms = []
     release = threading.Event()
     monkeypatch.setattr(
@@ -205,7 +307,8 @@ def test_six_half_second_aborts_run_in_parallel(monkeypatch):
         custom.ca_comm = custom.fi_ar_comm = custom.all2all_manager = None
         group = ps.GroupCoordinator.__new__(ps.GroupCoordinator)
         group.device_communicator = custom
-        group.device_group, group.cpu_group = name + ".nccl", name + ".gloo"
+        group.device_group = FakeProcessGroup(name + ".nccl")
+        group.cpu_group = FakeProcessGroup(name + ".gloo")
         group.mq_broadcaster = None
         monkeypatch.setattr(ps, name, group)
     started = time.monotonic()
@@ -304,8 +407,8 @@ def _slow_worker_entry(ready, death, retirement, events, release):
         result.device_communicator = SimpleNamespace(
             destroy=lambda: order.append(name + ".custom")
         )
-        result.device_group = name + ".device"
-        result.cpu_group = name + ".cpu"
+        result.device_group = FakeProcessGroup(name + ".device")
+        result.cpu_group = FakeProcessGroup(name + ".cpu")
         result.mq_broadcaster = None
         return result
 
@@ -323,7 +426,7 @@ def _slow_worker_entry(ready, death, retirement, events, release):
             patch.object(
                 ps.torch.distributed,
                 "destroy_process_group",
-                lambda pg=None: order.append(pg or "default"),
+                lambda pg=None: order.append(pg.label if pg is not None else "default"),
             )
         )
         stack.enter_context(patch.object(mp, "WorkerProc", Worker))
@@ -606,7 +709,10 @@ def test_unreaped_after_kill_blocks_executor_success(clock, reported, budget):
         executor.shutdown()
     assert process.is_alive()
     assert [name for name, _ in process.signals] == ["term", "kill"]
-    assert clock.now < 125
+    # The original kill deadline plus at most the one-second post-kill wait;
+    # the tolerance covers the 0.05 s polling of the TERM and KILL steps.
+    kill_deadline = 114 if reported and budget else 108
+    assert kill_deadline + 1 <= clock.now <= kill_deadline + 1 + 0.15
     with pytest.raises(teardown.ShutdownIncompleteError, match="remains unconfirmed"):
         executor.shutdown()
 

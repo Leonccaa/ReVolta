@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import queue
+import threading
 from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -853,6 +854,9 @@ def test_ple_offload_runner_groups_registrations_by_dp_rank(
         def __init__(self, registrations):
             self.registrations = iter(registrations)
 
+        def poll(self, timeout):
+            return True
+
         def recv(self):
             return next(self.registrations)
 
@@ -919,7 +923,9 @@ def test_ple_offload_runner_groups_registrations_by_dp_rank(
         lambda _: SimpleNamespace(),
     )
 
-    runner.accept_registrations(FakeSocket(registrations), len(registrations))
+    runner.accept_registrations(
+        FakeSocket(registrations), len(registrations), threading.Event()
+    )
 
     keys = {(0, 0), (1, 0)}
     assert set(runner._worker_targets) == keys

@@ -30,9 +30,6 @@ from vllm.config import (
 )
 from vllm.config.kernel import Sm70PleTuningConfig
 from vllm.distributed import tensor_model_parallel_all_reduce
-from vllm.distributed.device_communicators.cuda_wrapper import (
-    clear_torch_cuda_last_error,
-)
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.ple.ngram import (
@@ -81,6 +78,7 @@ from vllm.transformers_utils.configs.qwen4_exp import (
     Qwen4ExpTextConfig,
 )
 from vllm.triton_utils import tl, triton
+from vllm.utils.host_memory import register_host_range, unregister_host_range
 from vllm.utils.mem_utils import format_gib
 from vllm.utils.platform_utils import is_pin_memory_available
 from vllm.utils.torch_utils import (
@@ -703,11 +701,9 @@ _CUDA_HOST_REGISTER_PORTABLE_MAPPED = 0x01 | 0x02
 
 def _unregister_host_ptr(ptr: int) -> None:
     # Runs only when the table is garbage collected; process exit releases
-    # the registration together with the CUDA context. A failure is only
-    # CUDA's last error, cleared so that no later kernel launch check raises
-    # it as its own.
-    if torch.cuda.cudart().cudaHostUnregister(ptr).value != 0:
-        clear_torch_cuda_last_error()
+    # the registration together with the CUDA context. A failure only leaves
+    # CUDA's last error, which the helper clears.
+    unregister_host_range(ptr)
 
 
 def _pin_host_tensor_exact(tensor: torch.Tensor) -> None:
@@ -721,18 +717,16 @@ def _pin_host_tensor_exact(tensor: torch.Tensor) -> None:
     simple_kv_offload/cuda_mem_ops.py:pin_tensor uses for its CPU KV cache.
     """
     ptr = tensor.data_ptr()
-    err = torch.cuda.cudart().cudaHostRegister(
-        ptr, tensor.nbytes, _CUDA_HOST_REGISTER_PORTABLE_MAPPED
-    )
-    if err.value != 0:
+    err = register_host_range(ptr, tensor.nbytes, _CUDA_HOST_REGISTER_PORTABLE_MAPPED)
+    if err != 0:
         raise RuntimeError(
             f"cudaHostRegister of the {format_gib(tensor.nbytes)} PLE host "
-            f"share failed: {err}"
+            f"share failed (code={err})"
         )
     if not tensor.is_pinned():
         # get_cuda_view_from_cpu_tensor would otherwise take its unpinned
         # branch and cudaHostAlloc a second full copy of the table.
-        torch.cuda.cudart().cudaHostUnregister(ptr)
+        unregister_host_range(ptr)
         raise RuntimeError("PLE host share is not pinned after cudaHostRegister")
     finalizer = weakref.finalize(tensor, _unregister_host_ptr, ptr)
     # ``atexit`` is a documented writable property; typeshed's __slots__

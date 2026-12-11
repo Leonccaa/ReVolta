@@ -23,10 +23,7 @@ from vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region import (
     _wait_for_file_size,
 )
 
-_CLEAR_LAST_ERROR = (
-    "vllm.distributed.ec_transfer.ec_connector.cpu.ec_shared_region."
-    "clear_torch_cuda_last_error"
-)
+_CLEAR_LAST_ERROR = "vllm.utils.host_memory.clear_torch_cuda_last_error"
 
 
 def _make_region(num_blocks: int = 8, block_size_bytes: int = 64) -> ECSharedRegion:

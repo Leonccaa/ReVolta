@@ -47,11 +47,9 @@ import torch
 from numpy.typing import NDArray
 
 from vllm import envs
-from vllm.distributed.device_communicators.cuda_wrapper import (
-    clear_torch_cuda_last_error,
-)
 from vllm.logger import init_logger
 from vllm.triton_utils import triton
+from vllm.utils.host_memory import register_host_range, unregister_host_range
 from vllm.utils.torch_utils import (
     async_tensor_h2d,
     get_accelerator_view_from_cpu_tensor,
@@ -445,20 +443,17 @@ def _register_host(host: torch.Tensor) -> None:
     """Pin by registration: no power-of-two rounding of a large pool."""
     nbytes = host.numel() * host.element_size()
     # Portable | mapped: every device context, with a device alias for UVA.
-    result = torch.cuda.cudart().cudaHostRegister(host.data_ptr(), nbytes, 3)
-    if result.value != 0:
+    err = register_host_range(host.data_ptr(), nbytes, 3)
+    if err != 0:
         raise HostKVResourceError(
-            f"cudaHostRegister failed for {nbytes} host history bytes "
-            f"(code={result.value})"
+            f"cudaHostRegister failed for {nbytes} host history bytes (code={err})"
         )
 
 
 def _unregister_host(host: torch.Tensor) -> None:
     # The finalizer holds ``host``, so the memory outlives its registration.
-    # A failure is only CUDA's last error, cleared so that no later kernel
-    # launch check raises it as its own.
-    if torch.cuda.cudart().cudaHostUnregister(host.data_ptr()).value != 0:
-        clear_torch_cuda_last_error()
+    # A failure only leaves CUDA's last error, which the helper clears.
+    unregister_host_range(host.data_ptr())
 
 
 class _RunnerState:

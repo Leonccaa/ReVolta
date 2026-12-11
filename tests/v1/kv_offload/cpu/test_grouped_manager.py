@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from vllm.utils import host_memory
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     MambaSpec,
@@ -64,9 +65,14 @@ def test_mmap_registration_failure_is_fatal(monkeypatch, tmp_path, error_code):
     monkeypatch.setattr(
         torch.cuda, "cudart", lambda: SimpleNamespace(cudaHostRegister=register)
     )
+    cleared = []
+    monkeypatch.setattr(
+        host_memory, "clear_torch_cuda_last_error", lambda: cleared.append(True)
+    )
     with pytest.raises(RuntimeError, match="KV batch transfers require pinned memory"):
         worker.pin_mmap_region(region)
     assert calls == [(region._base.data_ptr(), 4096, 0)]
+    assert cleared == [True]  # The failure does not stay pending.
     assert not region.is_pinned
     backing.close()
 

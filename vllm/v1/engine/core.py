@@ -30,7 +30,6 @@ from vllm.distributed import (
 from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
     measure_encoder_output_widths,
 )
-from vllm.distributed.shutdown import shutdown_step
 from vllm.envs import enable_envs_cache
 from vllm.logger import init_logger
 from vllm.logging_utils.dump_input import dump_engine_exception
@@ -94,6 +93,16 @@ from vllm.v1.utils import IterationDetails, compute_iteration_details
 from vllm.version import __version__ as VLLM_VERSION
 
 logger = init_logger(__name__)
+
+
+@contextmanager
+def _shutdown_step(name: str):
+    """Time one shutdown step so a stop log shows which stage dominates."""
+    t0 = time.monotonic()
+    try:
+        yield
+    finally:
+        logger.info("Shutdown step=%s elapsed=%.3fs", name, time.monotonic() - t0)
 
 
 if TYPE_CHECKING:
@@ -1109,7 +1118,7 @@ class EngineCore:
             controller.lock.release()
 
     def _shutdown_model_executor(self) -> None:
-        with shutdown_step("model-executor-shutdown"):
+        with _shutdown_step("model-executor-shutdown"):
             # Worker cleanup shares the request-drain budget.
             self.model_executor._worker_shutdown_requested_at = (
                 self._shutdown_requested_at
@@ -1134,7 +1143,7 @@ class EngineCore:
                 and not getattr(self, "_host_kv_drained", False)
             ):
                 assert deadline is not None
-                with shutdown_step("drain-host-kv"):
+                with _shutdown_step("drain-host-kv"):
                     self._drain_host_kv(host_scheduler, host_pool, deadline)
             host_ssd = getattr(host_scheduler, "host_kv_ssd", None)
             if host_ssd is not None:
@@ -1158,13 +1167,13 @@ class EngineCore:
             # executor stops even if the SSD shutdown runs out of the deadline.
             try:
                 if self.scheduler and deadline is not None:
-                    with shutdown_step("scheduler-shutdown"):
+                    with _shutdown_step("scheduler-shutdown"):
                         self.scheduler.shutdown(deadline=deadline)
             finally:
                 if self.model_executor:
                     self._shutdown_model_executor()
             if self.scheduler and deadline is None:
-                with shutdown_step("scheduler-shutdown"):
+                with _shutdown_step("scheduler-shutdown"):
                     self.scheduler.shutdown()
         except TimeoutError as error:
             if host_pool is None:
@@ -1219,7 +1228,7 @@ class EngineCore:
         gc.unfreeze()
         # Tear down distributed state initialized in this EngineCore process
         # before it exits and release cached memory.
-        with shutdown_step("dist-env-cleanup"):
+        with _shutdown_step("dist-env-cleanup"):
             cleanup_dist_env_and_memory()
         if host_pool is not None:
             self._host_kv_shutdown_complete = True

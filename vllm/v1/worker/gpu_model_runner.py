@@ -55,7 +55,6 @@ from vllm.distributed.parallel_state import (
     is_last_pp_first_tp_rank,
     prepare_communication_buffer_for_model,
 )
-from vllm.distributed.shutdown import shutdown_step
 from vllm.forward_context import (
     BatchDescriptor,
     set_forward_context,
@@ -11920,17 +11919,14 @@ class GPUModelRunner(
         from vllm.v1.worker.workspace import reset_workspace_manager
 
         if self._ple_offload_connector is not None:
-            with shutdown_step("runner.ple-offload-connector"):
-                self._ple_offload_connector.close()
+            self._ple_offload_connector.close()
             self._ple_offload_connector = None
 
         # Calls torch.accelerator.synchronize()
-        with shutdown_step("runner.kv-cache"):
-            self._cleanup_profiling_kv_cache()
-        with shutdown_step("runner.model"):
-            self.compilation_config.static_forward_context.clear()
-            self.model = None  # type: ignore[assignment]
-            _ROPE_DICT.clear()
+        self._cleanup_profiling_kv_cache()
+        self.compilation_config.static_forward_context.clear()
+        self.model = None  # type: ignore[assignment]
+        _ROPE_DICT.clear()
 
         reset_workspace_manager()
 

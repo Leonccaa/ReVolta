@@ -4,6 +4,7 @@
 
 """A GPU worker class."""
 
+import copy
 import gc
 import os
 from collections.abc import Callable
@@ -69,7 +70,9 @@ from vllm.utils.torch_utils import (
 )
 from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+from vllm.v1.lane import lane_encodes_for_main
 from vllm.v1.outputs import (
+    EMPTY_MODEL_RUNNER_OUTPUT,
     AsyncModelRunnerOutput,
     DraftTokenIds,
     ModelRunnerOutput,
@@ -124,6 +127,12 @@ class AsyncIntermediateTensors(IntermediateTensors):
 
 
 class Worker(WorkerBase):
+    # Prefill lane (MRV2), started in determine_available_memory, and the
+    # lane jobs this worker could not take, to be reported failed.
+    _prefill_lane: Any | None = None
+    _lane_rejected: frozenset[int] = frozenset()
+    _lane_held_bytes = 0
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -190,7 +199,9 @@ class Worker(WorkerBase):
             )
         if envs.VLLM_PLE_DISK_OFFLOAD and not ple_offload_enabled(self.vllm_config):
             raise ValueError("VLLM_PLE_DISK_OFFLOAD requires VLLM_PLE_CPU_OFFLOAD=1")
-        self._ple_offload_enabled = self._has_ple_layers()
+        self._ple_offload_enabled = (
+            not vllm_config.is_encoder_only and self._has_ple_layers()
+        )
         if ple_offload_enabled(self.vllm_config):
             if self._ple_offload_enabled:
                 self._validate_ple_offload_config()
@@ -493,6 +504,8 @@ class Worker(WorkerBase):
             self.model_runner: GPUModelRunner = GPUModelRunnerV2(  # type: ignore
                 self.vllm_config, self.device
             )
+            # Lane jobs are queued at the runner's step head.
+            cast(Any, self.model_runner).submit_lane_jobs = self._submit_lane_jobs
         else:
             from vllm.v1.worker.gpu_model_runner import (
                 GPUModelRunner as GPUModelRunnerV1,
@@ -545,7 +558,9 @@ class Worker(WorkerBase):
             raise NotImplementedError(
                 "Weight reload is not supported with PLE CPU offload"
             )
-        self.model_runner.reload_weights(*args, **kwargs)
+        # The weight loader reads the current config, as in load_model().
+        with set_current_vllm_config(self.vllm_config):
+            self.model_runner.reload_weights(*args, **kwargs)
 
     def _warmup_profile_communicators(self) -> None:
         """Create c10d TP/DCP NCCL communicators before profiling peaks.
@@ -600,7 +615,39 @@ class Worker(WorkerBase):
         with warmup_allocator:
             self.model_runner.profile_run()
 
-        if kv_cache_memory_bytes := self.cache_config.kv_cache_memory_bytes:
+        if self.use_v2_model_runner:
+            # After the compile warm-up, before the measured profile: what the
+            # lane keeps allocated counts as warm-up residual below.
+            from vllm.v1.lane.prefill import PrefillLane
+
+            lane_before = torch.accelerator.memory_allocated(self.device)
+            self._prefill_lane = PrefillLane.create(
+                cast(Any, self.model_runner), self.vllm_config
+            )
+            cast(Any, self.model_runner).profile_encoder_in_lane = (
+                self._prefill_lane is not None
+                and lane_encodes_for_main(self.vllm_config)
+            )
+            if cast(Any, self.model_runner).profile_encoder_in_lane:
+                logger.info(
+                    "The prefill lane encodes images and video for the main "
+                    "path: the main path keeps no encoder memory."
+                )
+            # What the lane keeps allocated (its buffers, workspaces and the
+            # placeholder for after the KV cache): counted below as warm-up
+            # residual, so taken from the KV cache.
+            self._lane_held_bytes = (
+                torch.accelerator.memory_allocated(self.device) - lane_before
+            )
+        return self._profile_available_memory()
+
+    @torch.inference_mode()
+    def _profile_available_memory(self) -> int:
+        """Profile the main path's forward (and the lane's activation peak
+        while it runs) and return the KV cache memory this rank has. Runs a
+        forward with TP collectives: every rank calls it."""
+        kv_cache_memory_bytes = self.cache_config.kv_cache_memory_bytes
+        if kv_cache_memory_bytes:
             msg = (
                 f"Initial free memory {format_gib(self.init_snapshot.free_memory)} "
                 f"GiB, reserved {format_gib(kv_cache_memory_bytes)} GiB memory for "
@@ -613,8 +660,18 @@ class Worker(WorkerBase):
                 "where kv_cache_memory_bytes is suggested and update it "
                 "correspondingly."
             )
-            logger.info(msg)
-            return kv_cache_memory_bytes
+            if self._prefill_lane is None:
+                logger.info(msg)
+                return kv_cache_memory_bytes
+            # With the lane the profile below still runs: the lane may only
+            # use what the fixed KV cache leaves beyond the main path's
+            # forward scratch and graph pools, captured after its warm-up.
+            logger.info(
+                "KV cache fixed at %s GiB by kv_cache_memory_bytes; profiling "
+                "the main path anyway so the prefill lane leaves its scratch "
+                "and graph pools free.",
+                format_gib(kv_cache_memory_bytes),
+            )
 
         # The first forward triggers torch.compile, and a cold compile (cache
         # miss) is not steady-state serving: on a 27B NVFP4 model on a 48 GB
@@ -637,6 +694,12 @@ class Worker(WorkerBase):
             profile_torch_peak = torch.accelerator.memory_stats(self.device).get(
                 "allocated_bytes.all.peak", 0
             )
+            if self.use_v2_model_runner:
+                # MRV2 restarts the peak after profiling the encoder.
+                profile_torch_peak = max(
+                    profile_torch_peak,
+                    cast(Any, self.model_runner).encoder_profile_peak,
+                )
 
             # Profile CUDA graph memory if graphs will be captured and the
             # estimator is enabled. 0.0.3-style SM70 runs disable this startup
@@ -658,7 +721,7 @@ class Worker(WorkerBase):
 
                     cudagraph_memory_estimate = get_sm70_cudagraph_memory_reserve(
                         self.vllm_config.compilation_config.cudagraph_mode,
-                        profile_torch_peak - profile_result.before_profile.torch_peak,
+                        cast(Any, self.model_runner).decoder_activation_peak,
                     )
                     logger.info(
                         "SM70 graph memory reserve before KV allocation: %.2f GiB",
@@ -669,6 +732,33 @@ class Worker(WorkerBase):
         profile_result.torch_peak_increase = (
             profile_torch_peak - profile_result.before_profile.torch_peak
         )
+        if kv_cache_memory_bytes:
+            # Fixed KV cache with the lane: the main path's measured forward
+            # scratch plus the graph pools it captures later, from the warm
+            # decoder peak whether or not the profiler's graph estimate is on.
+            # finish_setup checks the lane against what is free beyond them.
+            from vllm.v1.worker.gpu.cudagraph_utils import (
+                get_sm70_cudagraph_memory_reserve,
+            )
+
+            lane = self._prefill_lane
+            assert lane is not None
+            lane.main_headroom = (
+                profile_result.torch_peak_increase
+                + get_sm70_cudagraph_memory_reserve(
+                    self.vllm_config.compilation_config.cudagraph_mode,
+                    cast(Any, self.model_runner).decoder_activation_peak,
+                )
+            )
+            lane.release_reserve()
+            # The main path's step workspaces are allocated already (the
+            # warm-up profile_run above, so outside torch_peak_increase): the
+            # free memory read here leaves them out, as the check after the
+            # KV cache does.
+            if not lane.fits_after_fixed_kv(kv_cache_memory_bytes):
+                # Every rank decides alike; drop before the KV cache exists.
+                self.drop_prefill_lane()
+            return kv_cache_memory_bytes
         warmup_torch_residual = max(
             0,
             profile_result.before_profile.torch_memory
@@ -681,6 +771,9 @@ class Worker(WorkerBase):
             + profile_result.weights_memory
             + warmup_torch_residual
         )
+        if self._prefill_lane is not None:
+            # The lane's activations coexist with the main forward's.
+            profile_result.non_kv_cache_memory += self._prefill_lane.activation_peak
 
         # On ROCm, cudagraph_memory_estimate is always 0 so this is a no-op.
         # On CUDA, respect the opt-in flag as originally designed.
@@ -730,6 +823,14 @@ class Worker(WorkerBase):
             "Available KV cache memory: %s GiB",
             format_gib(self.available_kv_cache_memory_bytes),
         )
+        if self._prefill_lane is not None:
+            logger.info(
+                "Prefill lane takes %s GiB from the KV cache on this rank "
+                "(%s GiB held, %s GiB activation peak beside the main forward).",
+                format_gib(self._lane_held_bytes + self._prefill_lane.activation_peak),
+                format_gib(self._lane_held_bytes),
+                format_gib(self._prefill_lane.activation_peak),
+            )
         if envs.VLLM_SM70_LOG_MEMORY_PEAKS:
             logger.info(
                 "Memory budget: requested %s GiB = weights %s + torch peak "
@@ -844,6 +945,10 @@ class Worker(WorkerBase):
         ):
             self.model_runner._init_kv_zero_meta()
 
+        if self._prefill_lane is not None and not self._prefill_lane.finish_setup():
+            self._main_path_encodes(self._prefill_lane)
+            self._prefill_lane = None
+
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
         if self.vllm_config.kernel_config.topology_all_reduce.enabled and not getattr(
@@ -881,6 +986,11 @@ class Worker(WorkerBase):
                 if not any(x in compile_range for x in all_sizes):
                     warmup_sizes.append(compile_range.end)
 
+        # Not beyond the main path's largest step, which memory profiling ran
+        # (smaller with the prefill lane on): the main path runs no larger.
+        step = getattr(self.model_runner, "profile_num_tokens", None)
+        if step is not None:
+            warmup_sizes = sorted({min(size, step) for size in warmup_sizes})
         # We skip EPLB here since we don't want to record dummy metrics
         for size in sorted(warmup_sizes, reverse=True):
             logger.info("Compile and warming up model for size %d", size)
@@ -890,13 +1000,18 @@ class Worker(WorkerBase):
         # Warmup and tune the kernels used during model execution before
         # cuda graph capture.
         kernel_warmup(self)
-        if hasattr(self.model_runner, "_warmup_sm70_aux_kernels"):
+        if not self.vllm_config.is_encoder_only and hasattr(
+            self.model_runner, "_warmup_sm70_aux_kernels"
+        ):
             self.model_runner._warmup_sm70_aux_kernels()
 
         if self.use_v2_model_runner:
             # Run full execute_model + sample_tokens before capture: a workspace
             # resize after capture frees what the graphs point at (vLLM #55341).
             warmup_kernels(self.model_runner, self.execute_model, self.sample_tokens)
+            # After warmup_kernels: the small-query builder buffers exist now.
+            if hasattr(self.model_runner, "_warmup_dflash2_grouped_metadata"):
+                self.model_runner._warmup_dflash2_grouped_metadata()
 
         cuda_graph_memory_bytes = 0
         if not self.model_config.enforce_eager:
@@ -1026,8 +1141,21 @@ class Worker(WorkerBase):
         activate_triton_jit_monitor()
         self._freeze_gc_after_warmup()
 
+        language_model_time = self.compilation_config.compilation_time
+        if self.use_v2_model_runner:
+            models = [self.model_runner.model]
+            speculator = self.model_runner.speculator  # type: ignore[attr-defined]
+            if speculator is not None:
+                models.append(speculator.model)
+            for model in models:
+                get_specialized_time = getattr(
+                    model, "get_specialized_compilation_time", None
+                )
+                if get_specialized_time is not None:
+                    language_model_time += get_specialized_time()
+
         return CompilationTimes(
-            language_model=self.compilation_config.compilation_time,
+            language_model=language_model_time,
             encoder=self.compilation_config.encoder_compilation_time,
         )
 
@@ -1171,7 +1299,10 @@ class Worker(WorkerBase):
         from vllm.v1.worker.gpu.spec_decode.dflash2.stats import begin_worker_activity
 
         begin_worker_activity(self)
-        return self.model_runner.sample_tokens(grammar_output)
+        output = self.model_runner.sample_tokens(grammar_output)
+        if self._prefill_lane is not None or self._lane_rejected:
+            output = self._attach_lane_report(output, idle=False)
+        return output
 
     def _use_sm70_static_pp_hidden_transfer(self, num_tokens: int) -> bool:
         """Whether this step has the exact metadata-free PP tensor contract."""
@@ -1266,6 +1397,9 @@ class Worker(WorkerBase):
         from vllm.v1.worker.gpu.spec_decode.dflash2.stats import begin_worker_activity
 
         begin_worker_activity(self)
+        if self._prefill_lane is not None:
+            # The lane picks the SM tier of its next chunk from this.
+            self._prefill_lane.main_load = len(scheduler_output.num_scheduled_tokens)
         # ensure any previous non-blocking PP sends are complete
         if self._pp_send_work:
             for handle in self._pp_send_work:
@@ -1348,6 +1482,12 @@ class Worker(WorkerBase):
             if isinstance(
                 output, ModelRunnerOutput | AsyncModelRunnerOutput | NoneType
             ):
+                if output is not None and (
+                    self._prefill_lane is not None or self._lane_rejected
+                ):
+                    output = self._attach_lane_report(
+                        output, idle=scheduler_output.total_num_scheduled_tokens == 0
+                    )
                 return output
 
         assert isinstance(output, IntermediateTensors)
@@ -1376,6 +1516,102 @@ class Worker(WorkerBase):
             )
 
         return None
+
+    def drop_prefill_lane(self) -> int | None:
+        """Turn the lane off before the KV cache exists (engine start-up RPC,
+        collective). Returns this rank's KV cache memory without the lane,
+        planned as if it had been off from the start: the lane, its
+        communicators and what it kept allocated are freed, then the main path
+        is profiled again, its encoder included where the lane was to encode
+        for it. Every rank started the lane or none did (PrefillLane.create
+        decides on all of them), so every rank profiles again or none does:
+        the profile runs TP collectives. Without a lane nothing is profiled
+        and None is returned (an encoder-only instance has no KV budget);
+        with a fixed KV cache size, that size. The main path
+        keeps its step limit (max_num_scheduled_tokens): its graphs and
+        compile cache were built for that step."""
+        self.vllm_config.prefill_lane_config.enabled = False
+        fixed = self.cache_config.kv_cache_memory_bytes
+        lane = self._prefill_lane
+        if lane is None:
+            return None
+        from vllm.distributed.parallel_state import destroy_tp_lane_groups
+
+        lane.shutdown()
+        lane._release_restricted_tiers()
+        self._prefill_lane = None
+        del lane
+        destroy_tp_lane_groups()
+        cast(Any, self.model_runner).profile_encoder_in_lane = False
+        gc.collect()
+        torch.accelerator.empty_cache()
+        if fixed:
+            return fixed
+        with_lane = self.available_kv_cache_memory_bytes
+        available = self._profile_available_memory()
+        logger.info(
+            "Prefill lane off: KV cache memory profiled again without it: %s "
+            "GiB (%s GiB with it).",
+            format_gib(available),
+            format_gib(with_lane),
+        )
+        return available
+
+    def _main_path_encodes(self, lane) -> None:
+        """The lane stops, or its scheduler runs without it, after the KV
+        cache exists. If the main path was profiled without encoder memory
+        (the lane was to encode for it), it encodes from now on in what the
+        lane leaves; start-up fails when that is short
+        (check_main_path_encoder)."""
+        runner = cast(Any, self.model_runner)
+        if runner.profile_encoder_in_lane:
+            lane.check_main_path_encoder()
+            runner.profile_encoder_in_lane = False
+
+    def prefill_lane_left_out(self) -> None:
+        """The scheduler runs without the lane (engine start-up RPC, after the
+        KV cache): a lane started here stays idle and the main path encodes
+        (_main_path_encodes)."""
+        if self._prefill_lane is not None:
+            self._main_path_encodes(self._prefill_lane)
+
+    def prefill_lane_running(self) -> bool:
+        """Whether this worker's prefill lane started (engine start-up RPC)."""
+        return self._prefill_lane is not None
+
+    def prefill_lane_reads_end_input(self) -> bool:
+        """Whether a lane job also reads the image or video at its end: the
+        drafter reads multimodal inputs ahead (engine start-up RPC)."""
+        speculator = getattr(self.model_runner, "speculator", None)
+        return speculator is not None and speculator.supports_mm_inputs
+
+    def _submit_lane_jobs(self, jobs) -> None:
+        if self._prefill_lane is None:
+            logger.warning(
+                "Prefill lane is not running on this worker; failing lane jobs %s",
+                [job.job_id for job in jobs],
+            )
+            self._lane_rejected = self._lane_rejected | {job.job_id for job in jobs}
+            return
+        self._prefill_lane.submit(jobs)
+
+    def _attach_lane_report(self, output, idle: bool):
+        """Put the lane jobs completed so far into ``output.lane_report``."""
+        from vllm.v1.lane.jobs import LaneReport
+
+        if self._prefill_lane is not None:
+            report = self._prefill_lane.take_report(idle)
+        else:
+            report = LaneReport()
+        report.failed |= self._lane_rejected
+        self._lane_rejected = frozenset()
+        if not report:
+            return output
+        target = getattr(output, "model_runner_output", output)
+        if target is EMPTY_MODEL_RUNNER_OUTPUT:
+            target = output = copy.copy(target)
+        target.lane_report = report
+        return output
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         return self.model_runner.take_draft_token_ids()
@@ -1670,13 +1906,18 @@ class Worker(WorkerBase):
         # has_kv_transfer_group can be None during interpreter shutdown.
         if ensure_kv_transfer_shutdown is not None:
             ensure_kv_transfer_shutdown()
-        if ensure_ec_transfer_shutdown is not None:
-            ensure_ec_transfer_shutdown()
         if self.profiler is not None:
             self.profiler.shutdown()
 
         if weight_transfer_engine := getattr(self, "weight_transfer_engine", None):
             weight_transfer_engine.shutdown()
+
+        # Before the PLE offload worker below closes: the lane stops its jobs
+        # (it aborts its collectives and drains its queue), and a lane job can
+        # be waiting on PLE results.
+        if self._prefill_lane is not None:
+            self._prefill_lane.shutdown()
+            self._prefill_lane = None
 
         if self._ple_offload_worker_handle is not None:
             self._ple_offload_worker_handle.close()
@@ -1686,6 +1927,10 @@ class Worker(WorkerBase):
         # can be reclaimed when running in-process
         if model_runner := getattr(self, "model_runner", None):
             model_runner.shutdown()
+        # After the runner has synchronized the GPU: queued encoder gathers
+        # still read the EC host region.
+        if ensure_ec_transfer_shutdown is not None:
+            ensure_ec_transfer_shutdown()
 
     def elastic_ep_execute(self, execute_method: str, *args, **kwargs):
         return self.elastic_ep_executor.execute(execute_method, *args, **kwargs)

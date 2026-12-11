@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""CPU tests of VLLM_SM70_QWEN38_GDN_NO_PACK admission and routing.
+"""CPU tests of SM70 fused GDN input admission and routing.
 
-No GPU arithmetic: the native dual launch is replaced by an FP64 emulation, so
-the switch, the 2..48 row range, the shape/layout/policy admission, the GDN
+The native dual launch is replaced by FP64 emulation, so
+the switch, the 2..64 row range, the shape/layout/policy admission, the GDN
 input route and the loader's pack skip are checked on a GPU-less host. Numerical
 evidence: tests/kernels/test_sm70_gdn_input_rowmajor.py (V100).
 """
+
+import os
+from types import SimpleNamespace as NS
 
 import pytest
 import torch
@@ -21,6 +24,10 @@ from vllm.models.qwen4_exp.nvidia import sm70_gdn_input_rowmajor as rowmajor
 pytestmark = pytest.mark.skip_global_cleanup
 
 ENV = "VLLM_SM70_QWEN38_GDN_NO_PACK"
+FUSED_ENV = "VLLM_SM70_QWEN38_FUSED_GDN_INPUT_FP16"
+QFN = (2560, (2560, 1536, 12, 12))
+QWEN4 = (2048, (2048, 1024, 8, 8))
+GEOMETRIES = (pytest.param(QFN, id="qfn"), pytest.param(QWEN4, id="qwen4"))
 
 
 @pytest.fixture(autouse=True)
@@ -66,19 +73,25 @@ def _half(*shape, seed=0, scale=1.0):
 
 
 @pytest.fixture(scope="module")
-def weights():
-    return _half(4096, 2560, seed=1, scale=0.02), _half(24, 2560, seed=2, scale=0.02)
+def weights(request):
+    k, (qkv, z, b, a) = getattr(request, "param", QFN)
+    return _half(qkv + z, k, seed=1, scale=0.02), _half(b + a, k, seed=2, scale=0.02)
+
+
+def _split(qkvz, ba):
+    b = ba.shape[-1] // 2
+    qkv = qkvz.shape[-1] - b * 128
+    return qkvz[:, :qkv], qkvz[:, qkv:], ba[:, :b], ba[:, b:]
 
 
 def _reference(x, wq, wb):
     y0 = (x.double() @ wq.double().t()).half()
     y1 = (x.double() @ wb.double().t()).half()
-    return y0[:, :2560], y0[:, 2560:], y1[:, :12], y1[:, 12:]
+    return _split(y0, y1)
 
 
 def _linear_split(x, wq, wb):
-    qkvz, ba = F.linear(x, wq), F.linear(x, wb)
-    return qkvz[:, :2560], qkvz[:, 2560:], ba[:, :12], ba[:, 12:]
+    return _split(F.linear(x, wq), F.linear(x, wb))
 
 
 def _assert_equal(actual, expected):
@@ -97,12 +110,12 @@ def test_env_default_off_and_opt_in(monkeypatch):
 
 
 def test_row_range_and_plan():
-    assert [m for m in range(0, 60) if rowmajor.rows_admitted(m)] == list(range(2, 49))
+    assert [m for m in range(0, 70) if rowmajor.rows_admitted(m)] == list(range(2, 65))
     # Same plan as the N=4120, K=2560 entry of the generic skinny table.
     assert rowmajor.SkinnyConfig(1, 1, 2, 1) == rowmajor.PLAN
 
 
-@pytest.mark.parametrize("m", (2, 5, 16, 17, 33, 48))
+@pytest.mark.parametrize("m", (2, 5, 16, 17, 33, 48, 49, 56, 57, 64))
 def test_helper_launch(fake_native, weights, m):
     wq, wb = weights
     x = _half(m, 2560, seed=m)
@@ -124,7 +137,7 @@ def test_helper_rejections(fake_native, weights, monkeypatch):
     x = _half(20, 2560, seed=4)
     rejected = {
         "m1": (x[:1], wq, wb),
-        "m49": (_half(49, 2560, seed=5), wq, wb),
+        "m65": (_half(65, 2560, seed=5), wq, wb),
         "3d": (x.view(4, 5, 2560), wq, wb),
         "x_dtype": (x.float(), wq, wb),
         "qkvz_shape": (x, wq[:4088].contiguous(), wb),
@@ -163,18 +176,54 @@ def test_route_unchanged_when_unset(fake_native, weights):
     assert not fake_native
 
 
-def test_route_serves_2_to_48_rows_when_set(fake_native, weights, monkeypatch):
+@pytest.mark.parametrize("weights", [QWEN4], indirect=True)
+def test_qwen4_uses_rowmajor_without_no_pack(fake_native, weights):
+    wq, wb = weights
+    for m in (4, 8, 16, 32, 64):
+        x = _half(m, 2048, seed=m)
+        _assert_equal(
+            gemv._qwen38_sm70_fp16_gdn_input(x, wq, wb), _reference(x, wq, wb)
+        )
+    assert fake_native == [(m, rowmajor.PLAN) for m in (4, 8, 16, 32, 64)]
+    x = _half(65, 2048, seed=65)
+    _assert_equal(gemv._qwen38_sm70_fp16_gdn_input(x, wq, wb), _linear_split(x, wq, wb))
+    assert len(fake_native) == 5
+
+
+@pytest.mark.parametrize("geometry", GEOMETRIES)
+def test_fake_output_shapes(geometry):
+    k, cols = geometry
+    qkv, z, b, a = cols
+    x = torch.empty((8, k), dtype=torch.float16, device="meta")
+    wq = x.new_empty((qkv + z, k))
+    wb = x.new_empty((b + a, k))
+    outs = torch.ops.vllm.qwen38_sm70_fp16_gdn_input(x, wq, wb)
+    assert [o.shape for o in outs] == [(8, n) for n in cols]
+
+
+@pytest.mark.skipif(os.getenv("TRITON_INTERPRET") != "1", reason="Triton interpreter")
+@pytest.mark.parametrize("weights", [QWEN4], indirect=True)
+def test_qwen4_single_row_triton_matches_linear(weights, monkeypatch):
+    wq, wb = weights
+    x = _half(1, 2048, seed=41)
+    monkeypatch.setattr(gemv, "_runtime_ok", lambda *_: True)
+    outs = gemv._qwen38_sm70_fp16_gdn_input(x, wq, wb)
+    for got, want in zip(outs, _linear_split(x, wq, wb), strict=True):
+        torch.testing.assert_close(got, want, atol=2e-3, rtol=1e-3)
+
+
+def test_route_serves_2_to_64_rows_when_set(fake_native, weights, monkeypatch):
     wq, wb = weights
     monkeypatch.setenv(ENV, "1")
-    for m in (2, 5, 8, 9, 16, 17, 24, 25, 40, 48):
+    for m in (2, 5, 8, 9, 16, 17, 24, 25, 40, 48, 49, 57, 64):
         x = _half(m, 2560, seed=20 + m)
         _assert_equal(
             gemv._qwen38_sm70_fp16_gdn_input(x, wq, wb), _reference(x, wq, wb)
         )
         assert fake_native[-1] == (m, rowmajor.PLAN)
     count = len(fake_native)
-    # M=1 (decode GEMV / prefill fallback) and M>48 keep the existing routes.
-    for m in (1, 49, 64):
+    # M=1 (decode GEMV / prefill fallback) and M>64 keep the existing routes.
+    for m in (1, 65, 80):
         x = _half(m, 2560, seed=30 + m)
         _assert_equal(
             gemv._qwen38_sm70_fp16_gdn_input(x, wq, wb), _linear_split(x, wq, wb)
@@ -223,6 +272,46 @@ def _gdn_layer():
     layer.weight = _CudaLikeWeight()
     layer._sm70_qwen38_prepare_gdn_batch = True
     return layer
+
+
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("geometry", GEOMETRIES)
+def test_fused_loader_marks_both_geometries_and_packs_only_qfn(
+    monkeypatch, geometry, fused
+):
+    k, (qkv, z, b, a) = geometry
+
+    class Linear(nn.Module):
+        def __init__(self, rows, suffix):
+            super().__init__()
+            self.weight = nn.Parameter(torch.empty(rows, k, dtype=torch.float16))
+            self.quant_method = UnquantizedLinearMethod()
+            self.prefix = f"model.layers.0{suffix}"
+
+    owner = nn.Module()
+    owner.in_proj_qkvz = Linear(qkv + z, gemv._GDN_QKVZ_SUFFIX)
+    owner.in_proj_ba = Linear(b + a, gemv._GDN_BA_SUFFIX)
+    owner.gqa_interleaved_layout = owner.disable_tp_for_ba_proj = False
+    config = NS(
+        model_config=NS(
+            architectures=["Qwen4MoeForConditionalGeneration"], dtype=torch.float16
+        ),
+        parallel_config=NS(tensor_parallel_size=4),
+        speculative_config=NS(),
+        kernel_config=NS(sm70_gdn_input_v154=False),
+    )
+    monkeypatch.setattr(gemv, "LinearBase", Linear)
+    monkeypatch.setattr(gemv, "_batch_runtime_contract", lambda _: True)
+    monkeypatch.setattr(gemv.current_platform, "is_device_capability", lambda *_: True)
+    monkeypatch.setenv("VLLM_SM70_QWEN38_FP16_GEMV", "1")
+    monkeypatch.setenv("VLLM_SM70_QWEN38_GDN_INPUT_BATCH", "1")
+    monkeypatch.setenv(FUSED_ENV, str(int(fused)))
+    gemv.enable_qwen38_sm70_fp16_gemv(owner, torch.float16, config)
+    assert getattr(owner, "sm70_qwen38_fp16_fused_input", False) is fused
+    for linear in (owner.in_proj_qkvz, owner.in_proj_ba):
+        assert isinstance(linear.quant_method, gemv.Qwen38SM70FP16LinearMethod)
+        expect_pack = fused and geometry == QFN
+        assert getattr(linear, "_sm70_qwen38_prepare_gdn_batch", False) is expect_pack
 
 
 @pytest.mark.parametrize("no_pack", (False, True))

@@ -49,10 +49,9 @@ def manager(pages=32, workers=4):
 
 
 def publish(table, k, kind=PageKind.MAIN):
-    h = table.reserve()
+    h = table.reserve(kind=kind)
     assert h is not None
     table.start_io(h, 100000)
-    table.get(h).kind = kind
     table.producer_result(h, compute=Result.OK, seal=Result.OK)
     assert table.publish(h, k)
     table.finish_io(h, 100000)

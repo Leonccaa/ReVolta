@@ -69,7 +69,7 @@ class CompletionRequest(OpenAIBaseModel):
 
     # --8<-- [start:completion-sampling-params]
     use_beam_search: bool = False
-    top_k: int | None = None
+    top_k: int | None = Field(None, le=_INT64_MAX)
     min_p: float | None = None
     repetition_penalty: float | None = None
     length_penalty: float = 1.0
@@ -166,6 +166,13 @@ class CompletionRequest(OpenAIBaseModel):
     kv_transfer_params: dict[str, Any] | None = Field(
         default=None,
         description="KVTransfer parameters used for disaggregated serving.",
+    )
+
+    ec_transfer_params: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "ECTransfer parameters used for encoder-cache disaggregated serving."
+        ),
     )
 
     vllm_xargs: dict[str, str | int | float] | None = Field(
@@ -312,6 +319,9 @@ class CompletionRequest(OpenAIBaseModel):
         if self.kv_transfer_params:
             # Pass in kv_transfer_params via extra_args
             extra_args["kv_transfer_params"] = self.kv_transfer_params
+        if self.ec_transfer_params:
+            # Pass in ec_transfer_params via extra_args
+            extra_args["ec_transfer_params"] = self.ec_transfer_params
         return SamplingParams.from_optional(
             n=self.n,
             presence_penalty=self.presence_penalty,
@@ -513,6 +523,11 @@ class CompletionResponse(OpenAIBaseModel):
     # vLLM-specific fields that are not in OpenAI spec
     kv_transfer_params: dict[str, Any] | None = Field(
         default=None, description="KVTransfer parameters."
+    )
+    ec_transfer_params: dict[str, Any] | None = Field(
+        default=None,
+        description="ECTransfer parameters.",
+        exclude_if=lambda value: value is None,
     )
 
 

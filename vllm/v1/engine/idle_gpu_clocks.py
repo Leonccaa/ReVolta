@@ -124,7 +124,12 @@ class IdleGpuClocks:
                 pynvml.nvmlDeviceResetGpuLockedClocks(handle)
                 handles[uuid] = handle
         except Exception as exc:
-            logger.warning("V100 idle clocks disabled for GPU %s: %s", uuid, exc)
+            logger.warning(
+                "V100 idle clocks disabled for GPU %s: %s. Changing GPU clocks "
+                "through NVML needs root (run the server as root).",
+                uuid,
+                exc,
+            )
             clocks.close()
             return None
         logger.info("V100 idle clocks enabled after %ds on %s", seconds, uuids)

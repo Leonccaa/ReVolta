@@ -108,6 +108,7 @@ def test_draft_steps_preserve_dummy_flag(monkeypatch, dummy):
         _build_draft_attn_metadata=build,
         current_draft_step=torch.zeros(1, dtype=torch.int32),
         generate_draft=Mock(),
+        multistep_cudagraph_manager=None,
     )
     speculator.EagleSpeculator.multi_step_decode(
         draft,

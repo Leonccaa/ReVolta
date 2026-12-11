@@ -2,11 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """--shutdown-timeout defaults to 0, as upstream."""
 
+import asyncio
 import dataclasses
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from pydantic import ValidationError
 
-from vllm.config import VllmConfig
+from vllm.config import DeviceConfig, VllmConfig
 from vllm.engine.arg_utils import EngineArgs
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
@@ -30,6 +34,80 @@ def test_dataclass_and_config_defaults_are_0():
     field = {f.name: f for f in dataclasses.fields(VllmConfig)}["shutdown_timeout"]
     default = getattr(field.default, "default", field.default)  # pydantic FieldInfo
     assert default == 0
+
+
+def test_engine_grace_defaults_validation_and_hash():
+    device = DeviceConfig(device="cpu")
+    config = VllmConfig(device_config=device)
+    assert _parse([]).shutdown_engine_grace == config.shutdown_engine_grace == 5.0
+
+    grace = _parse(["--shutdown-engine-grace", "2.5"]).shutdown_engine_grace
+    assert grace == 2.5
+    assert (
+        VllmConfig(device_config=device, shutdown_engine_grace=grace).compute_hash()
+        == config.compute_hash()
+    )
+    for invalid_grace in (-0.5, float("inf")):
+        with pytest.raises(ValidationError, match="shutdown_engine_grace"):
+            VllmConfig(device_config=device, shutdown_engine_grace=invalid_grace)
+
+
+@pytest.mark.parametrize("outcome", ["normal", "reset_failed", "body_failed", "dead"])
+def test_api_context_only_grants_engine_grace_on_normal_exit(monkeypatch, outcome):
+    from vllm.entrypoints.openai.api_server import (
+        build_async_engine_client_from_engine_args,
+    )
+    from vllm.v1.engine.async_llm import AsyncLLM
+
+    client = Mock(errored=outcome == "dead", reset_mm_cache=AsyncMock())
+    monkeypatch.setattr(AsyncLLM, "from_vllm_config", Mock(return_value=client))
+    engine_args = SimpleNamespace(
+        create_engine_config=Mock(
+            return_value=SimpleNamespace(shutdown_timeout=30, shutdown_engine_grace=5.0)
+        ),
+        enable_log_requests=False,
+        aggregate_engine_logging=False,
+        disable_log_stats=True,
+    )
+    failure = RuntimeError(outcome)
+    if outcome == "reset_failed":
+        client.reset_mm_cache.side_effect = failure
+
+    async def run():
+        async with build_async_engine_client_from_engine_args(engine_args) as engine:
+            assert engine is client
+            if outcome == "body_failed":
+                raise failure
+
+    if outcome in ("reset_failed", "body_failed"):
+        with pytest.raises(RuntimeError, match=outcome):
+            asyncio.run(run())
+    else:
+        asyncio.run(run())
+    client.shutdown.assert_called_once_with(timeout=35 if outcome == "normal" else 30)
+
+
+def test_http_startup_failure_return_keeps_original_shutdown_timeout(monkeypatch):
+    import uvicorn
+    from fastapi import FastAPI
+
+    from vllm.entrypoints.launcher import serve_http
+
+    async def failed_startup(server, sockets=None):
+        # Older Uvicorn returns normally with started=False on lifespan failure.
+        server.should_exit = True
+
+    monkeypatch.setattr(uvicorn.Server, "serve", failed_startup)
+    app = FastAPI()
+    client = Mock(vllm_config=SimpleNamespace(shutdown_timeout=30))
+    app.state.engine_client = client
+
+    async def run():
+        shutdown = await serve_http(app, sock=None, port=0)
+        await shutdown
+
+    asyncio.run(run())
+    client.shutdown.assert_called_once_with(timeout=30)
 
 
 def _engine_like(cleanup_s, ready):

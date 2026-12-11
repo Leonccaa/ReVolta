@@ -85,6 +85,28 @@ def test_qwen38_sm70_fused_shared_gate_uses_local_tp_shape() -> None:
     assert not _sm70_fused_shared_expert_gate_module_supported(gate_up, down)
 
 
+def test_qwen38_sm70_fused_shared_gate_accepts_qwen4_tp4_shape() -> None:
+    # Qwen4-35B-A3B TP4: hidden 2048, shared expert 512 / 4 = 128 per rank.
+    gate_up = SimpleNamespace(
+        input_size_per_partition=2048,
+        output_partition_sizes=(128, 128),
+    )
+    down = SimpleNamespace(
+        input_size_per_partition=128,
+        output_size_per_partition=2048,
+    )
+    assert _sm70_fused_shared_expert_gate_module_supported(gate_up, down)
+    x = torch.empty(4, 2048, dtype=torch.float16)
+    assert _sm70_fused_shared_expert_gate_shape_supported(x, torch.empty_like(x))
+
+    # Hidden and shared widths must belong to the same model.
+    gate_up.output_partition_sizes = (160, 160)
+    assert not _sm70_fused_shared_expert_gate_module_supported(gate_up, down)
+    assert not _sm70_fused_shared_expert_gate_shape_supported(
+        x, torch.empty(4, 2560, dtype=torch.float16)
+    )
+
+
 def test_qwen38_sm70_shared_expert_custom_silu_capability(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -295,3 +317,114 @@ def test_qwen38_sm70_hc_up_hidden_shards_are_bitwise() -> None:
                 num_warps=8,
             )
         assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+@pytest.mark.parametrize("n,k", ((320, 2560), (256, 2048)))
+def test_qwen38_sm70_shared_up_pack_matches_native_offsets(n: int, k: int) -> None:
+    from vllm.models.qwen4_exp.nvidia.sm70_fp16_gemv import _pack_shared_up_weight
+
+    weight = (torch.arange(n * k) % 2039).to(torch.float16).reshape(n, k)
+    packed = _pack_shared_up_weight(weight).contiguous()
+    assert packed.shape == (n // 32, k // 16, 2, 32, 8)
+    flat = packed.flatten()
+    k_groups, tiles = k // 16, n // 64
+    # shared_up_fused_silu_kernel: gate tile t, up tile t + N/64, half h at +256.
+    for tile, group, col in ((0, 0, 0), (tiles - 1, k_groups - 1, 31), (1, 7, 5)):
+        for half_index in (0, 1):
+            for tile_offset in (0, tiles):
+                base = ((tile + tile_offset) * k_groups + group) * 512
+                start = base + half_index * 256 + col * 8
+                row = (tile + tile_offset) * 32 + col
+                cols = slice(
+                    group * 16 + half_index * 8, group * 16 + half_index * 8 + 8
+                )
+                assert torch.equal(flat[start : start + 8], weight[row, cols])
+
+
+@pytest.fixture
+def restore_matmul_policy():
+    backend = torch.backends.cuda.matmul
+    before = backend.allow_fp16_reduced_precision_reduction
+    yield
+    backend.allow_fp16_reduced_precision_reduction = before
+    backend.allow_fp16_accumulation = False
+
+
+@pytest.mark.parametrize("rows", (1, 4, 8, 16, 64, 65))
+def test_qwen4_shared_up_routes_fp32_batch_kernel(
+    rows: int, monkeypatch: pytest.MonkeyPatch, restore_matmul_policy: None
+) -> None:
+    from vllm.models.qwen4_exp.nvidia import sm70_fp16_gemv as gemv
+
+    torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = False
+    torch.backends.cuda.matmul.allow_fp16_accumulation = False
+    monkeypatch.setenv("VLLM_SM70_MTP_SHARED_BATCH", "1")
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
+    envs.disable_envs_cache()
+    native: list[tuple[tuple[int, ...], ...]] = []
+
+    def record(out, partial, x, packed):
+        native.append((tuple(out.shape), tuple(x.shape), tuple(packed.shape)))
+
+    monkeypatch.setattr(
+        torch.ops._C, "qwen38_shared_up_batch_fp32_sm70_out", record, raising=False
+    )
+    monkeypatch.setattr(
+        torch.ops._C, "silu_and_mul", lambda out, gate_up: None, raising=False
+    )
+    weight = torch.zeros(256, 2048, dtype=torch.float16)
+    packed = gemv._pack_shared_up_weight(weight).contiguous()
+    x = torch.zeros(rows, 2048, dtype=torch.float16)
+    with monkeypatch.context() as m:
+        m.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+        out = gemv._qwen38_sm70_shared_up(x, weight, packed)
+    assert out.shape == (rows, 128)
+    assert gemv._qwen38_sm70_shared_up_fake(x, weight, packed).shape == (rows, 128)
+    expected = [((rows, 128), (rows, 2048), (8, 128, 2, 32, 8))]
+    assert native == (expected if 2 <= rows <= 64 else [])
+
+
+def test_qwen4_shared_reduced_precision_kernels_stay_k2560(
+    monkeypatch: pytest.MonkeyPatch, restore_matmul_policy: None
+) -> None:
+    from vllm.models.qwen4_exp.nvidia import sm70_fp16_gemv as gemv
+
+    torch.backends.cuda.matmul.allow_fp16_reduced_precision_reduction = True
+    torch.backends.cuda.matmul.allow_fp16_accumulation = False
+    monkeypatch.setenv("VLLM_SM70_MTP_SHARED_BATCH", "1")
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
+    envs.disable_envs_cache()
+    with monkeypatch.context() as m:
+        m.setattr(torch.Tensor, "is_cuda", property(lambda self: True))
+        assert gemv._shared_batch_runtime_ok(torch.zeros(5, 2560, dtype=torch.float16))
+        assert not gemv._shared_batch_runtime_ok(
+            torch.zeros(5, 2048, dtype=torch.float16)
+        )
+
+
+@pytest.mark.parametrize("rows,fused", ((4, True), (8, True), (16, False)))
+def test_qwen4_shared_down_gated_output_width(
+    rows: int, fused: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vllm.models.qwen4_exp.nvidia import sm70_fp16_gemv as gemv
+
+    calls: list[str] = []
+    monkeypatch.setattr(
+        torch.ops._C,
+        "qwen38_shared_down_gated_sm70_out",
+        lambda out, *args: calls.append("fused"),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        torch.ops._C,
+        "qwen38_shared_gate_dot_mul_sm70_out",
+        lambda out, *args: calls.append("dot_mul"),
+        raising=False,
+    )
+    x = torch.zeros(rows, 2048, dtype=torch.float16)
+    act = torch.zeros(rows, 128, dtype=torch.float16)
+    down = torch.zeros(2048, 128, dtype=torch.float16)
+    gate = torch.zeros(1, 2048, dtype=torch.float16)
+    out = gemv._qwen38_sm70_shared_down_gated(x, act, down, gate)
+    assert out.shape == (rows, 2048)
+    assert calls == (["fused"] if fused else ["dot_mul"])

@@ -27,6 +27,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroupSpec,
     KVCacheTensor,
     MambaSpec,
+    MLAAttentionSpec,
 )
 from vllm.v1.kv_offload.tiering.factory import SecondaryTierFactory
 from vllm.v1.kv_offload.tiering.fs.config import fs_tier_configs
@@ -232,6 +233,54 @@ def test_pool_resize_reuses_ssd_page(tmp_path, split):
         assert reader.lookup(key(1))
         assert _load(reader, key(1)) == [True]
         assert torch.equal(destination[1], source[0])
+    finally:
+        reader.shutdown()
+
+
+def test_qsa_index_format_selects_ssd_namespace(tmp_path):
+    spec, manifest = checkpoint_spec(tmp_path)
+    spec.vllm_config.cache_config.cache_dtype = "auto"
+    name = "model.layers.3.self_attn.indexer.compressed_key_cache"
+    fp16 = MLAAttentionSpec(
+        block_size=416,
+        num_kv_heads=1,
+        head_size=128,
+        dtype=torch.float16,
+        compress_ratio=4,
+    )
+    int8 = replace(fp16, head_size=132, dtype=torch.int8)
+
+    def open_tier(page):
+        spec.kv_cache_config = KVCacheConfig(
+            4,
+            [KVCacheTensor(4 * page.page_size_bytes, [name])],
+            [KVCacheGroupSpec([name], page)],
+        )
+        tensor, view = _view(4, page.page_size_bytes // 4)
+        tier = make_tier(tmp_path, view, spec=spec, content_manifest_path=manifest)
+        assert not tier.disabled
+        return tier, tensor
+
+    k = key(1)
+    writer, source = open_tier(fp16)
+    try:
+        path = _store(writer, source, k)
+    finally:
+        writer.shutdown()
+
+    reader, destination = open_tier(fp16)
+    try:
+        assert reader.file_mapper.get_file_name(k) == path
+        assert reader.lookup(k)
+        assert _load(reader, k) == [True]
+        assert torch.equal(destination[1], source[0])
+    finally:
+        reader.shutdown()
+
+    reader, _ = open_tier(int8)
+    try:
+        assert reader.file_mapper.get_file_name(k) != path
+        assert not reader.lookup(k)
     finally:
         reader.shutdown()
 

@@ -3,17 +3,15 @@
 """CPU teardown contracts; these doubles do not establish NCCL/GPU timing."""
 
 import multiprocessing
-import os
-import subprocess
-import sys
 import time
 import weakref
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from threading import Event, Thread
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
+import torch
 
 from vllm.compilation.cuda_graph import CUDAGraphWrapper
 from vllm.distributed import parallel_state as ps
@@ -21,6 +19,8 @@ from vllm.distributed import shutdown as teardown
 from vllm.distributed.device_communicators import pynccl
 from vllm.distributed.device_communicators.cuda_communicator import CudaCommunicator
 from vllm.v1.executor import multiproc_executor as mp
+
+from .shutdown_utils import FakeProcessGroup
 
 
 @pytest.fixture
@@ -45,8 +45,8 @@ def retained_wrapper(instances, released):
 
 def coordinator(name, order):
     group = ps.GroupCoordinator.__new__(ps.GroupCoordinator)
-    group.device_group = name + ".nccl"
-    group.cpu_group = name + ".gloo"
+    group.device_group = FakeProcessGroup(name + ".nccl")
+    group.cpu_group = FakeProcessGroup(name + ".gloo")
     group.device_communicator = SimpleNamespace(
         destroy=lambda: order.append(name + ".custom")
     )
@@ -73,9 +73,10 @@ def test_worker_releases_cached_graphs_before_all_groups(monkeypatch, wrappers, 
 
     def destroy(group=None):
         assert released.is_set(), "finalize is waiting for a retained CUDA graph"
+        label = group.label if group is not None else "default"
         if group is not None:
-            assert group.split(".")[0] + ".custom" in order
-        order.append(group or "default")
+            assert label.split(".")[0] + ".custom" in order
+        order.append(label)
 
     monkeypatch.setattr(ps.torch.distributed, "destroy_process_group", destroy)
     worker = mp.WorkerProc.__new__(mp.WorkerProc)
@@ -126,7 +127,7 @@ def test_real_tp4_dcp2_initialization_has_the_same_teardown_order(monkeypatch, r
 
     monkeypatch.setattr(ps, "init_model_parallel_group", build)
     monkeypatch.setattr(
-        ps.torch.distributed, "destroy_process_group", lambda pg: order.append(pg)
+        ps.torch.distributed, "destroy_process_group", lambda pg: order.append(pg.label)
     )
     ps.initialize_model_parallel(
         tensor_model_parallel_size=4,
@@ -189,7 +190,7 @@ def test_custom_communicator_keeps_rendezvous_alive_until_closed(monkeypatch):
     communicator.all2all_manager = SimpleNamespace(destroy=lambda: release("all2all"))
     group.device_communicator = communicator
     monkeypatch.setattr(
-        ps.torch.distributed, "destroy_process_group", lambda pg: order.append(pg)
+        ps.torch.distributed, "destroy_process_group", lambda pg: order.append(pg.label)
     )
     group.destroy()
     assert order == [
@@ -337,7 +338,9 @@ def test_contract_custom_close_error_continues_and_remains_failed(monkeypatch):
     )
     group = coordinator("tp", order)
     group.device_communicator = comm
-    monkeypatch.setattr(ps.torch.distributed, "destroy_process_group", order.append)
+    monkeypatch.setattr(
+        ps.torch.distributed, "destroy_process_group", lambda pg: order.append(pg.label)
+    )
     with pytest.raises(RuntimeError, match="custom AR"):
         group.destroy()
     assert order == ["ca.dispose", "ca.free.error", "all2all", "tp.nccl", "tp.gloo"]
@@ -371,77 +374,41 @@ def test_contract_runner_error_uses_retirement_proof(monkeypatch, wrappers, reti
     assert order == (["model", "world"] if retired else [])
 
 
-@pytest.mark.parametrize("delays", [(0, 0, 0), (None, None, None), (0.04, 0.04, 1.0)])
-def test_contract_pynccl_uses_one_deadline_and_requires_completion(
-    monkeypatch, wrappers, delays
-):
-    release = Event()
+def test_pynccl_waits_for_abort_before_destroying_groups(monkeypatch, wrappers):
     comms = []
     order: list[str] = []
-    monkeypatch.setattr(teardown, "SHUTDOWN_TIMEOUT_S", 0.2)
     monkeypatch.setattr(
         pynccl.torch.accelerator, "device_index", lambda *a: nullcontext()
     )
     for name in ("TP", "DCP", "PCP", "PP", "DP", "EP", "EPLB"):
         monkeypatch.setattr(ps, "_" + name, None)
-    for name, delay in zip(("TP", "DCP", "EP"), delays):
+    for name in ("TP", "DCP", "EP"):
         comm = pynccl.PyNcclCommunicator.__new__(pynccl.PyNcclCommunicator)
         comm.available = True
         comm.disabled = False
         comm.device = SimpleNamespace(index=0)
         comm.comm = object()
-        comm.nccl = SimpleNamespace(
-            ncclCommAbort=lambda *a, delay=delay: release.wait(delay)
-        )
+        comm.nccl = SimpleNamespace(ncclCommAbort=lambda *a: time.sleep(0.04))
         group = coordinator(name.lower(), order)
         group.device_communicator = cuda_communicator(comm)
         monkeypatch.setattr(ps, "_" + name, group)
         comms.append(comm)
     monkeypatch.setattr(ps, "context_isolated", lambda: False)
-    monkeypatch.setattr(ps.torch.distributed, "destroy_process_group", order.append)
+
+    def destroy_group(group):
+        comm = comms[("tp", "dcp", "ep").index(group.label.split(".")[0])]
+        assert not comm._abort_thread.is_alive()
+        order.append(group.label)
+
+    monkeypatch.setattr(ps.torch.distributed, "destroy_process_group", destroy_group)
     monkeypatch.setattr(
         mp, "destroy_distributed_environment", lambda: order.append("world")
     )
-    started = time.monotonic()
-    try:
-        if any(delays):
-            with pytest.raises(
-                teardown.ShutdownIncompleteError, match="abort incomplete"
-            ):
-                bare_worker(lambda: None).shutdown()
-            assert time.monotonic() - started < 0.5
-            assert "world" not in order
-            pending = next(
-                c
-                for c in comms
-                if hasattr(c, "_abort_thread") and c._abort_thread.is_alive()
-            )
-            assert pending.available and pending.disabled
-            assert ps._TP is not None or ps._EP is not None
-            assert not any("ep." in call for call in order)
-        else:
-            # All None delays block; zero delays return immediately.
-            if delays[0] is None:
-                with pytest.raises(
-                    teardown.ShutdownIncompleteError, match="abort incomplete"
-                ):
-                    bare_worker(lambda: None).shutdown()
-                assert time.monotonic() - started < 0.5
-                assert not order
-                assert ps._TP.device_communicator.pynccl_comm is comms[0]
-                assert comms[0].available and comms[0].disabled
-            else:
-                bare_worker(lambda: None).shutdown()
-                assert all(
-                    not c.available and not c._abort_thread.is_alive() for c in comms
-                )
-                assert order[-1] == "world"
-    finally:
-        release.set()
-        for comm in comms:
-            if hasattr(comm, "_abort_thread"):
-                comm._abort_thread.join(1)
-                assert not comm._abort_thread.is_alive()
+    bare_worker(lambda: None).shutdown()
+    assert all(not c.available and not c._abort_thread.is_alive() for c in comms)
+    assert order == [
+        name + suffix for name in ("tp", "dcp", "ep") for suffix in (".nccl", ".gloo")
+    ] + ["world"]
 
 
 def test_pynccl_abort_error_and_retry_are_not_success(monkeypatch):
@@ -481,7 +448,7 @@ def test_cleanup_errors_do_not_skip_later_groups_or_world(monkeypatch, wrappers)
     monkeypatch.setattr(
         ps.torch.distributed,
         "destroy_process_group",
-        lambda pg=None: order.append(pg or "default"),
+        lambda pg=None: order.append(pg.label if pg is not None else "default"),
     )
     with pytest.raises(teardown.ShutdownError, match="close failure"):
         bare_worker(lambda: None).shutdown()
@@ -499,7 +466,9 @@ def test_partial_group_inventory_cleanup(monkeypatch, present):
             coordinator(name.lower(), order) if name in present else None,
         )
     monkeypatch.setattr(ps, "context_isolated", lambda: False)
-    monkeypatch.setattr(ps.torch.distributed, "destroy_process_group", order.append)
+    monkeypatch.setattr(
+        ps.torch.distributed, "destroy_process_group", lambda pg: order.append(pg.label)
+    )
     ps.destroy_model_parallel()
     assert order == [
         n.lower() + suffix
@@ -566,10 +535,9 @@ def test_graph_release_error_attempts_other_registry_then_isolates(
 
 
 def _failed_entrypoint_child(ready, mode, events=None):
-    """Use the real entrypoint/guard; no native calls or peer processes."""
+    """Use the real entrypoint; no native calls or peer processes."""
     entry = mp.WorkerProc.worker_main
     real_shutdown = mp.WorkerProc.shutdown
-    real_guard = teardown.process_shutdown_guard
 
     def record(event):
         if events is not None:
@@ -580,13 +548,6 @@ def _failed_entrypoint_child(ready, mode, events=None):
         def __del__(self):
             record("unsafe.destructor")
             Event().wait()
-
-    @contextmanager
-    def guard():
-        record("guard.enter")
-        with real_guard():
-            yield
-        record("guard.leave")
 
     class Worker:
         READY_STR = "READY"
@@ -613,8 +574,6 @@ def _failed_entrypoint_child(ready, mode, events=None):
             def shutdown():
                 if mode == "retirement":
                     raise RuntimeError("retirement unconfirmed")
-                if mode == "synchronize":
-                    Event().wait()
 
             self.worker = SimpleNamespace(shutdown=shutdown)
 
@@ -632,19 +591,14 @@ def _failed_entrypoint_child(ready, mode, events=None):
 
         shutdown = real_shutdown
 
-    def destroy_groups():
-        if mode == "finalize":
-            Event().wait()
-
     with (
         patch.object(mp, "WorkerProc", Worker),
         patch.object(mp, "set_worker_net_device", lambda *a: None),
         patch.object(mp, "maybe_init_worker_tracer", lambda **kw: None),
         patch.object(mp, "start_watch_dog", lambda *a: None),
         patch.object(mp, "get_watch_dog", lambda: SimpleNamespace(stop=lambda: None)),
-        patch.object(mp, "destroy_model_parallel", destroy_groups),
+        patch.object(mp, "destroy_model_parallel", lambda: None),
         patch.object(mp, "destroy_distributed_environment", lambda: None),
-        patch.object(teardown, "process_shutdown_guard", guard),
     ):
         entry(
             local_rank=0,
@@ -668,14 +622,13 @@ def _failed_entrypoint_child(ready, mode, events=None):
         "runtime_owner",
         "cancelled",
         "retirement",
-        "synchronize",
-        "finalize",
     ],
 )
-def test_terminal_worker_preserves_failure_state_and_deadline(mode, tmp_path):
+def test_terminal_worker_preserves_failure_state(mode, tmp_path):
     context = multiprocessing.get_context("spawn")
     reader, writer = context.Pipe(duplex=False)
     events = tmp_path / "terminal.events"
+    events.write_text("")
     process = context.Process(
         target=_failed_entrypoint_child, args=(writer, mode, str(events))
     )
@@ -701,7 +654,6 @@ def test_terminal_worker_preserves_failure_state_and_deadline(mode, tmp_path):
         assert process.exitcode == (0 if mode == "cancelled" else 1)
         assert not signals
         assert time.monotonic() - started < 4
-        assert "guard.enter" in events.read_text().splitlines()
         assert "unsafe.destructor" not in events.read_text().splitlines()
     finally:
         if process.is_alive():
@@ -711,57 +663,14 @@ def test_terminal_worker_preserves_failure_state_and_deadline(mode, tmp_path):
         process.close()
 
 
-@pytest.mark.parametrize("expire", [False, True])
-@pytest.mark.parametrize("full_pipe", [False, True])
-def test_guard_preserves_shared_stderr_and_exits_under_backpressure(expire, full_pipe):
-    reader, writer = os.pipe()
-    child = None
-    try:
-        if full_pipe:
-            os.set_blocking(writer, False)
-            try:
-                while True:
-                    os.write(writer, b"x" * 4096)
-            except BlockingIOError:
-                pass
-            os.set_blocking(writer, True)
-        # Redirect only after imports: import warnings are outside the guard.
-        code = """
-import os, sys, threading
-from vllm.distributed import shutdown
-shutdown.PROCESS_SHUTDOWN_TIMEOUT_S = 0.1
-os.dup2(int(sys.argv[1]), 2)
-with shutdown.process_shutdown_guard():
-    if sys.argv[2] == 'True':
-        threading.Event().wait(30)
-"""
-        child = subprocess.Popen(
-            [sys.executable, "-c", code, str(writer), str(expire)],
-            pass_fds=(writer,),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        assert child.wait(timeout=20) == (1 if expire else 0)
-        assert os.get_blocking(writer), "guard changed shared file status flags"
-    finally:
-        if child is not None and child.poll() is None:
-            child.kill()
-            child.wait(timeout=3)
-        os.close(writer)
-        os.close(reader)
-
-
-@pytest.mark.parametrize("interrupt", [None, "raise", "before", "after"])
+@pytest.mark.parametrize("interrupt", [None, "raise"])
 def test_partial_close_error_survives_later_interruption(monkeypatch, interrupt):
     from vllm.distributed.device_communicators import custom_all_reduce
 
     calls = []
-    exhausted = False
 
     def free(pointer):
-        nonlocal exhausted
         calls.append("ca.free.failed")
-        exhausted = interrupt == "before"
         raise RuntimeError("partial custom AR free failed")
 
     monkeypatch.setattr(
@@ -776,15 +685,10 @@ def test_partial_close_error_survives_later_interruption(monkeypatch, interrupt)
     ar.meta_ptrs, ar.buffer_ptrs = [101], [102]
 
     def later_destroy():
-        nonlocal exhausted
         calls.append("all2all.destroy")
         if interrupt == "raise":
             raise teardown.ShutdownIncompleteError("later release incomplete")
-        exhausted = interrupt == "after"
 
-    monkeypatch.setattr(
-        teardown, "remaining_shutdown_time", lambda: 0.0 if exhausted else 3.0
-    )
     comm = CudaCommunicator.__new__(CudaCommunicator)
     comm.pynccl_comm = comm.fi_ar_comm = None
     comm.ca_comm = ar
@@ -799,3 +703,187 @@ def test_partial_close_error_survives_later_interruption(monkeypatch, interrupt)
     assert comm.ca_comm is ar and ar._ptr == 0
     assert comm._destroy_errors and calls == before_retry
     assert comm.all2all_manager is (manager if interrupt else None)
+
+
+def _peer_bank_owner(name, order):
+    return SimpleNamespace(
+        unmap_peers=lambda: order.append(name + ".unmap"),
+        free_own=lambda: order.append(name + ".free"),
+    )
+
+
+def test_peer_banks_are_freed_after_every_rank_unmaps(monkeypatch):
+    order: list[str] = []
+    comm = cuda_communicator(
+        pynccl_comm=SimpleNamespace(destroy=lambda: order.append("pynccl"))
+    )
+    comm.cpu_group = "tp.gloo"
+    comm.sm70_hc_prefill_peer = _peer_bank_owner("prefill", order)
+    comm.sm70_hc_ll = _peer_bank_owner("hc_ll", order)
+    comm.sm70_dcp2 = None
+    comm.ca_peer_banks = _peer_bank_owner("custom_ar", order)
+    monkeypatch.setattr(
+        ps.torch.distributed,
+        "monitored_barrier",
+        lambda group, timeout: order.append("barrier:" + group),
+        raising=False,
+    )
+    comm.destroy()
+    assert order == [
+        "prefill.unmap",
+        "hc_ll.unmap",
+        "custom_ar.unmap",
+        "barrier:tp.gloo",
+        "prefill.free",
+        "hc_ll.free",
+        "custom_ar.free",
+        "pynccl",
+    ]
+    assert comm.sm70_hc_prefill_peer is None and comm.sm70_hc_ll is None
+    assert comm.ca_peer_banks is None
+
+
+def _stub_custom_ar_backends(monkeypatch, order):
+    from vllm.distributed.device_communicators import cuda_communicator as cuda_module
+    from vllm.distributed.device_communicators import custom_all_reduce
+
+    def close_peer(pointer):
+        order.append(f"close:{pointer}")
+
+    monkeypatch.setattr(
+        custom_all_reduce,
+        "ops",
+        SimpleNamespace(
+            dispose=lambda ptr: order.append("dispose"),
+            sm70_ring_close_mem_handle=close_peer,
+            free_shared_buffer=lambda ptr: order.append(f"free:{ptr}"),
+        ),
+    )
+    monkeypatch.setattr(
+        torch.ops._C, "sm70_ring_close_mem_handle", close_peer, raising=False
+    )
+    monkeypatch.setattr(ps, "_ENABLE_CUSTOM_ALL_REDUCE", True)
+    monkeypatch.setattr(cuda_module, "is_symmetric_memory_enabled", lambda: False)
+    monkeypatch.setattr(
+        pynccl,
+        "PyNcclCommunicator",
+        lambda **kwargs: SimpleNamespace(destroy=lambda: None),
+    )
+    monkeypatch.setattr(
+        CudaCommunicator, "_log_all_reduce_backend_selection", lambda self: None
+    )
+
+
+@pytest.mark.parametrize("mode", ["tp2_pex_p2p", "nvlink"])
+def test_tp2_push_banks_follow_peer_bank_release_order(monkeypatch, mode):
+    from vllm.distributed.device_communicators import custom_all_reduce
+
+    order: list[str] = []
+    cpu_group = Mock()
+    cpu_group.size.return_value = 2
+
+    def init_custom_ar(ar, group, device, **kwargs):
+        ar.disabled, ar._ptr, ar.rank, ar.device = False, 1, group.rank(), device
+        ar.interconnect_mode = mode
+        ar.meta_ptrs = [10, 11]
+        ar.buffer_ptrs = [20, 21]
+        ar.tp2_push_buffer_ptrs = [30, 31]
+        ar.sm70_tp4_push_buffer_ptrs = None
+        ar.sm70_tp8_hierarchical_push_buffer_ptrs = None
+        ar.long_prefill_output_ptrs = None
+
+    def barrier(*, group, timeout):
+        assert group is cpu_group
+        order.append("barrier")
+
+    _stub_custom_ar_backends(monkeypatch, order)
+    monkeypatch.setattr(custom_all_reduce.CustomAllreduce, "__init__", init_custom_ar)
+    monkeypatch.setattr(torch.distributed, "monitored_barrier", barrier)
+
+    for rank in range(2):
+        cpu_group.rank.return_value = rank
+        comm = CudaCommunicator(
+            cpu_group, unique_name="tp:0", global_ranks=[0, 1], global_world_size=2
+        )
+        comm.destroy()
+        peer = 1 - rank
+        assert order == [
+            "dispose",
+            f"close:{10 + peer}",
+            f"close:{20 + peer}",
+            f"close:{30 + peer}",
+            "barrier",
+            f"free:{10 + rank}",
+            f"free:{20 + rank}",
+            f"free:{30 + rank}",
+        ]
+        order.clear()
+
+
+@pytest.mark.parametrize("failure", [None, "barrier"])
+def test_custom_ar_tp4_banks_follow_peer_bank_release_order(monkeypatch, failure):
+    from vllm.distributed.device_communicators import custom_all_reduce
+
+    order: list[str] = []
+    cpu_group = Mock()
+    cpu_group.rank.return_value = 0
+    cpu_group.size.return_value = 4
+
+    def init_custom_ar(ar, group, device, **kwargs):
+        ar.disabled, ar._ptr, ar.rank, ar.device = False, 1, 0, device
+        ar.interconnect_mode = "nvlink"
+        ar.meta_ptrs = [10, 11, 12, 13]
+        ar.buffer_ptrs = [20, 21, 22, 23]
+        ar.sm70_tp4_push_buffer_ptrs = [30, 31, 32, 33]
+        ar.long_prefill_output_ptrs = [40, 41, 42, 43]
+        ar.sm70_tp8_hierarchical_push_buffer_ptrs = None
+
+    def barrier(*, group, timeout):
+        assert group is cpu_group
+        order.append("barrier")
+        if failure == "barrier":
+            raise RuntimeError("barrier failed")
+
+    _stub_custom_ar_backends(monkeypatch, order)
+    monkeypatch.setattr(custom_all_reduce.CustomAllreduce, "__init__", init_custom_ar)
+    monkeypatch.setattr(torch.distributed, "monitored_barrier", barrier)
+
+    comm = CudaCommunicator(
+        cpu_group, unique_name="tp:0", global_ranks=list(range(4)), global_world_size=4
+    )
+    ar = comm.ca_comm
+    if failure:
+        with pytest.raises(teardown.ShutdownError, match=f"{failure} failed"):
+            comm.destroy()
+    else:
+        comm.destroy()
+    ar.close()
+
+    expected = ["dispose"]
+    for base in (10, 20, 30, 40):
+        expected.extend(f"close:{base + peer}" for peer in (1, 2, 3))
+    expected.append("barrier")
+    if failure is None:
+        expected.extend(f"free:{ptr}" for ptr in (10, 20, 30, 40))
+    assert order == expected
+
+
+def test_peer_banks_stay_allocated_when_a_rank_misses_the_barrier(monkeypatch):
+    order: list[str] = []
+    comm = cuda_communicator()
+    comm.cpu_group = "tp.gloo"
+    owner = _peer_bank_owner("hc_ll", order)
+    comm.sm70_hc_prefill_peer = None
+    comm.sm70_hc_ll = owner
+    comm.sm70_dcp2 = None
+
+    def barrier(group, timeout):
+        raise RuntimeError("rank 2 did not reach the barrier")
+
+    monkeypatch.setattr(
+        ps.torch.distributed, "monitored_barrier", barrier, raising=False
+    )
+    with pytest.raises(RuntimeError, match="did not reach"):
+        comm.destroy()
+    assert order == ["hc_ll.unmap"]
+    assert comm.sm70_hc_ll is owner

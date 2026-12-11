@@ -68,7 +68,8 @@ def resolve_mtp_draft_vocab_config(
 ) -> MTPDraftVocabConfig:
     """Resolve explicit controls or the model-specific default MTP vocabulary."""
     config = MTPDraftVocabConfig(
-        ranking_path=envs.VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING,
+        # An empty value turns the ranking off, as for an unset variable.
+        ranking_path=envs.VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING or None,
         shortlist_size=envs.VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_SIZE,
         dynamic_tail_size=envs.VLLM_SM70_MTP_DYNAMIC_DRAFT_VOCAB_TAIL_SIZE,
         full_refresh_interval=(
@@ -721,6 +722,19 @@ def remap_dynamic_draft_output(
     return global_token_ids, full_probs
 
 
+# Built-in ranking adapted from 1CatAI #1701 (sm70_mtp_head.py): the Qwen4
+# tokenizer orders BPE ranks 0..248043 by merge frequency, followed by its 33
+# special tokens at 248044..248076. Keep the top BPE ids plus every special.
+QWEN4_BPE_SPECIAL_RANKING = "qwen4_bpe_special"
+QWEN4_BPE_SPECIAL_DEFAULT_SIZE = 147_456
+
+
+def qwen4_bpe_special_ranking(shortlist_size: int) -> torch.Tensor:
+    special = torch.arange(248_044, 248_077, dtype=torch.int64)
+    num_bpe = max(0, shortlist_size - special.numel())
+    return torch.cat([torch.arange(num_bpe, dtype=torch.int64), special])
+
+
 def initialize_static_draft_vocab(
     target_lm_head: Any,
     ranking_path: str | Path,
@@ -731,16 +745,24 @@ def initialize_static_draft_vocab(
     from vllm.model_executor.layers.logits_processor import LogitsProcessor
     from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
-    payload = torch.load(ranking_path, map_location="cpu", weights_only=True)
+    tp_group = get_tp_group()
+    tp_size = tp_group.world_size
+    tp_rank = tp_group.rank_in_group
+
+    if ranking_path == QWEN4_BPE_SPECIAL_RANKING:
+        shortlist_size = shortlist_size or QWEN4_BPE_SPECIAL_DEFAULT_SIZE
+        payload: Any = {
+            "global_ranking": qwen4_bpe_special_ranking(shortlist_size),
+            "tp_size": tp_size,
+            "model_vocab_size": target_lm_head.num_embeddings_padded,
+        }
+    else:
+        payload = torch.load(ranking_path, map_location="cpu", weights_only=True)
     if not isinstance(payload, dict):
         raise ValueError("Static draft vocabulary artifact must be a dictionary.")
     global_ranking = payload.get("global_ranking")
     if not isinstance(global_ranking, torch.Tensor) or global_ranking.ndim != 1:
         raise ValueError("Artifact is missing a one-dimensional global_ranking.")
-
-    tp_group = get_tp_group()
-    tp_size = tp_group.world_size
-    tp_rank = tp_group.rank_in_group
     artifact_tp_size = int(payload.get("tp_size", -1))
     if artifact_tp_size != tp_size:
         raise ValueError(

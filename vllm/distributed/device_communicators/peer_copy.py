@@ -1,0 +1,831 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+"""Collectives in which no GPU kernel ever waits for a peer.
+
+NCCL and the custom all-reduce kernels synchronise ranks on the GPU: a kernel
+spins until its peers arrive. That is the fastest way to run one collective at
+a time, but two independent sequences of collectives on the same devices (for
+example a second runner on its own stream) can then block each other on every
+device at once.
+
+Here the ranks meet on the CPU instead. Every collective is built from one
+primitive:
+
+1. publish: copy the payload into this rank's staging buffer, which every
+   peer has mapped;
+2. confirm: once that copy has finished on this device, store the round
+   number in a host shared-memory page and sleep, on the CPU and without the
+   GIL, until every rank has stored it;
+3. pull: read the slices this rank needs straight out of the peers' buffers.
+
+All GPU work is ordinary copies and element-wise kernels that depend on the
+local stream only, so the collective cannot take part in a cross-device wait
+cycle. Each staging buffer has two slots used by alternating rounds: a rank
+confirms round ``k + 1`` only after its pulls of round ``k`` have finished, so
+the slot of round ``k`` is free again by the time round ``k + 2`` writes it.
+
+A payload larger than the staging slot is sent in several rounds.
+
+The CPU round trip makes this unsuitable for code that is captured into CUDA
+graphs. One communicator must be driven by one thread at a time.
+"""
+
+import ctypes
+import math
+import mmap
+import os
+import tempfile
+import time
+from collections.abc import Callable, Iterator
+from typing import Any
+
+import numpy as np
+import torch
+import torch.distributed as dist
+from torch.distributed import ProcessGroup
+
+from vllm.logger import init_logger
+
+from .base_device_communicator import DeviceCommunicatorBase
+
+logger = init_logger(__name__)
+
+_HEADER_BYTES = 4096
+# Each rank sleeps on a process-shared semaphore of its own in the header.
+_SEMAPHORES_AT = 2048
+# 1024 up to the counters: private state of the native path (csrc/peer_copy.cu).
+# Per rank, cumulative counters of the native path.
+_NATIVE_STATS_AT = 1280
+_NATIVE_STATS = ("calls", "call_ns", "rounds", "local_ns", "peer_ns")
+# The per-rank records in the header leave room for this many ranks.
+_MAX_RANKS = 16
+_SEMAPHORE_BYTES = 64
+# A sleeping rank looks at the abort flag and the clock this often at least.
+_WAIT_SLICE_S = 0.05
+# Giving up the GIL can cost a whole switch interval when another thread is
+# busy, so a wait is one blocking call, not a polling loop: only that call
+# releases the GIL, the other semaphore calls keep it.
+# Peers that run in step arrive within tens of microseconds: look for them
+# this long, keeping the GIL, before going to sleep.
+_SPIN_S = 5e-5
+_libc_blocking = ctypes.CDLL(None)
+_libc = ctypes.PyDLL(None)
+
+
+class _Timespec(ctypes.Structure):
+    _fields_ = [("tv_sec", ctypes.c_long), ("tv_nsec", ctypes.c_long)]
+
+
+class PeerCopyError(RuntimeError):
+    """The group timed out or was aborted and cannot be used any more."""
+
+
+def _not_capturing() -> None:
+    # Each step waits on the CPU for the peers; a captured graph would replay
+    # the copies without that wait.
+    if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "peer-copy collectives cannot run inside a CUDA graph; make the op "
+            "that calls them a splitting op (parallel_state.COLLECTIVE_OPS)"
+        )
+
+
+def _own_streams(device: torch.device, count: int) -> list[torch.cuda.Stream]:
+    """``count`` new non-blocking streams on ``device`` that nothing else uses.
+
+    Streams from PyTorch's pool are handed out round-robin to the whole
+    process, so a pull on one could queue behind unrelated work of the
+    process, which this module must never wait for."""
+    from cuda.bindings import runtime
+
+    streams: list[torch.cuda.Stream] = []
+    with torch.accelerator.device_index(device.index):
+        for _ in range(count):
+            err, handle = runtime.cudaStreamCreateWithFlags(
+                runtime.cudaStreamNonBlocking
+            )
+            if err != runtime.cudaError_t.cudaSuccess:
+                raise RuntimeError(f"cudaStreamCreateWithFlags failed: {err}")
+            streams.append(torch.cuda.ExternalStream(int(handle), device=device))
+    return streams
+
+
+class _CudaBytes:
+    """Lets ``torch.as_tensor`` wrap raw CUDA memory without copying it."""
+
+    def __init__(self, pointer: int, nbytes: int) -> None:
+        self.__cuda_array_interface__ = {
+            "shape": (nbytes,),
+            "typestr": "|u1",
+            "data": (pointer, False),
+            "version": 2,
+        }
+
+
+class PeerCopyCommunicator(DeviceCommunicatorBase):
+    """All-reduce, all-gather, reduce-scatter and all-to-all through
+    peer-visible buffers.
+
+    On a CUDA device the payloads are staged in CUDA memory shared between the
+    ranks over CUDA IPC, so peers read it directly across the interconnect. On
+    the CPU they are staged in host shared memory.
+
+    ``device_group`` should be an object ``torch.distributed`` rejects: the
+    collectives not provided here then fail instead of reaching another group.
+    """
+
+    def __init__(
+        self,
+        cpu_group: ProcessGroup,
+        device: torch.device | None = None,
+        device_group: ProcessGroup | None = None,
+        unique_name: str = "",
+        *,
+        capacity_bytes: int,
+        timeout_s: float = 60.0,
+        one_step_bytes: int = 64 << 10,
+        pairwise_min_bytes: int | None = None,
+        concurrent_min_bytes: int | None = None,
+    ) -> None:
+        super().__init__(cpu_group, device, device_group, unique_name)
+        world = self.world_size
+        # Slot offsets must stay aligned for every element size.
+        self.capacity = -(-capacity_bytes // 64) * 64
+        # Per round: how long a rank waits for its peers to arrive.
+        self.timeout_s = timeout_s
+        self.one_step_bytes = one_step_bytes
+        # From this size on, with a power-of-two group, all-reduce, all-gather
+        # and reduce-scatter pair ranks up instead: more rounds, but in each
+        # every rank talks to one peer only. On PCIe that moves data much
+        # faster than every rank reading from all others at once. Negative:
+        # never.
+        self.pairwise_min_bytes = (
+            -1 if pairwise_min_bytes is None else pairwise_min_bytes
+        )
+        # From this many bytes per peer on, the peers are read at the same
+        # time, one copy stream each: over links that join every pair of
+        # devices that takes several links at once. Negative: never.
+        self.concurrent_min_bytes = (
+            -1 if concurrent_min_bytes is None else concurrent_min_bytes
+        )
+        # world - 2 copy streams for reading the peers at the same time; the
+        # native path gets their handles. They only ever carry copies.
+        self._side_streams = (
+            _own_streams(self.device, world - 2)
+            if self.device.type == "cuda" and self.concurrent_min_bytes >= 0
+            else []
+        )
+        self._side_stream_handles = [s.cuda_stream for s in self._side_streams]
+        # All of them: set_concurrent(False) takes them out of use, not away.
+        self._copy_streams = self._side_streams
+        self._round = 0
+        self._pending: list[torch.cuda.Event] = []
+        self._device_pointers: list[int] = []
+
+        on_cuda = self.device.type == "cuda"
+        host_bytes = _HEADER_BYTES + (0 if on_cuda else world * 2 * self.capacity)
+        self._shm = self._map_shared_file(host_bytes)
+        # Per rank: its round counter, then its two agree_max() values. Last:
+        # the abort flag.
+        self._seq = np.frombuffer(self._shm, dtype=np.int64, count=3 * world + 1)
+        if world > _MAX_RANKS:
+            raise ValueError(f"peer-copy supports at most {_MAX_RANKS} ranks")
+        base = np.frombuffer(self._shm, dtype=np.uint8).ctypes.data
+        self._header = base
+        # One call per collective where the extension provides it: the calling
+        # thread then gives up the GIL once, not once per copy and per wait.
+        # What follows in Python is the same protocol, and the reference.
+        self.native = hasattr(torch.ops._C, "peer_copy_all_reduce")
+        self._semaphores = [
+            ctypes.c_void_p(base + _SEMAPHORES_AT + rank * _SEMAPHORE_BYTES)
+            for rank in range(world)
+        ]
+        _libc.sem_init(self._semaphores[self.rank], 1, 0)
+        dist.barrier(group=cpu_group)
+
+        if on_cuda:
+            from .custom_all_reduce import CustomAllreduce
+
+            with torch.accelerator.device_index(self.device.index):
+                self._device_pointers = CustomAllreduce.create_shared_buffer(
+                    2 * self.capacity, group=cpu_group
+                )
+                self._staging = [
+                    torch.as_tensor(
+                        _CudaBytes(pointer, 2 * self.capacity), device=self.device
+                    )
+                    for pointer in self._device_pointers
+                ]
+        else:
+            self._staging = [
+                torch.frombuffer(
+                    self._shm,
+                    dtype=torch.uint8,
+                    count=2 * self.capacity,
+                    offset=_HEADER_BYTES + rank * 2 * self.capacity,
+                )
+                for rank in range(world)
+            ]
+        logger.info(
+            "Peer-copy collectives enabled for %s (%d ranks, 2 x %d MiB staging "
+            "per rank, %s path).",
+            unique_name or "group",
+            world,
+            self.capacity >> 20,
+            "native" if self.native else "Python",
+        )
+
+    def _map_shared_file(self, nbytes: int) -> mmap.mmap:
+        """Map one zero-filled file in every rank, then drop its name."""
+        path = [""]
+        fd = -1
+        if self.rank == 0:
+            fd, path[0] = tempfile.mkstemp(prefix="vllm-peer-copy-", dir="/dev/shm")
+            os.ftruncate(fd, nbytes)
+        dist.broadcast_object_list(path, src=self.ranks[0], group=self.cpu_group)
+        if self.rank != 0:
+            fd = os.open(path[0], os.O_RDWR)
+        try:
+            shared = mmap.mmap(fd, nbytes)
+        finally:
+            os.close(fd)
+        dist.barrier(group=self.cpu_group)
+        if self.rank == 0:
+            os.unlink(path[0])
+        return shared
+
+    # ------------------------------------------------------------------
+    # The primitive.
+
+    @property
+    def aborted(self) -> bool:
+        return bool(self._seq[-1])
+
+    def abort(self) -> None:
+        """Make every rank's current and future collectives raise.
+
+        Safe to call from any thread, for example from a watchdog.
+        """
+        self._seq[-1] = 1
+        for semaphore in self._semaphores:
+            _libc.sem_post(semaphore)
+
+    def _confirm(self) -> None:
+        """Announce this rank's round and sleep until every rank has."""
+        world = self.world_size
+        mine = self._semaphores[self.rank]
+        # Wake-ups left over from rounds this rank did not have to sleep in.
+        while _libc.sem_trywait(mine) == 0:
+            pass
+        self._seq[self.rank] = self._round
+        for rank in range(world):
+            if rank != self.rank:
+                _libc.sem_post(self._semaphores[rank])
+        start = time.monotonic()
+        while True:
+            finished = self._seq[:world].min() >= self._round
+            # Checked after the round: a rank must not carry on with a round
+            # that a peer has already given up on.
+            if self.aborted:
+                raise PeerCopyError(f"peer-copy group {self.unique_name!r} was aborted")
+            if finished:
+                return
+            waited = time.monotonic() - start
+            if waited < _SPIN_S:
+                continue
+            left = self.timeout_s - waited
+            if left <= 0:
+                self.abort()
+                raise PeerCopyError(
+                    f"peer-copy group {self.unique_name!r} timed out after "
+                    f"{self.timeout_s:.0f}s waiting for its peers in round "
+                    f"{self._round}"
+                )
+            until = time.time() + min(left, _WAIT_SLICE_S)
+            _libc_blocking.sem_timedwait(
+                mine,
+                ctypes.byref(_Timespec(int(until), int(until % 1 * 1e9))),
+            )
+
+    def _mark(self, tensor: torch.Tensor) -> None:
+        """Remember that work touching the staging buffers was just queued."""
+        if tensor.is_cuda:
+            event = torch.cuda.Event()
+            event.record(torch.cuda.current_stream(tensor.device))
+            self._pending.append(event)
+
+    def _slot(
+        self, rank: int, offset: int, numel: int, dtype: torch.dtype
+    ) -> torch.Tensor:
+        staging = self._staging[rank]
+        return staging[offset : offset + numel * dtype.itemsize].view(dtype)
+
+    def _exchange(self, payload: torch.Tensor) -> int:
+        """Publish ``payload`` (at most one slot) and return the slot offset.
+
+        On return every rank's payload of this round is readable in its
+        staging buffer at that offset.
+        """
+        self._round = int(self._seq[self.rank]) + 1
+        offset = (self._round % 2) * self.capacity
+        slot = self._slot(self.rank, offset, payload.numel(), payload.dtype)
+        slot.view(payload.shape).copy_(payload)
+        self._mark(payload)
+        # Covers this publish and the pulls of the previous round.
+        # They depend on this device only, so the wait needs no timeout.
+        for event in self._pending:
+            if not event.query():
+                event.synchronize()
+        self._pending.clear()
+        self._confirm()
+        return offset
+
+    def _pieces(self, numel: int, element_bytes: int) -> list[tuple[int, int]]:
+        """Split ``numel`` elements into ranges that fit one slot."""
+        step = max(1, self.capacity // element_bytes)
+        return [(lo, min(numel, lo + step)) for lo in range(0, numel, step)]
+
+    def agree_max(self, value: int) -> int:
+        """The largest ``value`` any rank passed to this call. CPU only."""
+        world = self.world_size
+        self._round = int(self._seq[self.rank]) + 1
+        mine = world * (1 + self._round % 2)
+        self._seq[mine + self.rank] = value
+        self._confirm()
+        return int(self._seq[mine : mine + world].max())
+
+    # ------------------------------------------------------------------
+    # Collectives.
+
+    def stats(self) -> dict[str, int]:
+        """What the native path has spent so far on this rank: collectives
+        and the time in them, rounds, and the time waiting for this device's
+        own queued work and for the peers. All zero on the Python path."""
+        mine = np.frombuffer(
+            self._shm,
+            dtype=np.int64,
+            count=len(_NATIVE_STATS),
+            offset=_NATIVE_STATS_AT + self.rank * 8 * len(_NATIVE_STATS),
+        )
+        return dict(zip(_NATIVE_STATS, mine.tolist()))
+
+    def _call_native(self, op: Callable[..., Any], *args: Any) -> Any:
+        try:
+            return op(self._header, self.rank, self.timeout_s, self.capacity, *args)
+        except RuntimeError as error:
+            if not self.aborted:
+                raise
+            reason = str(error).splitlines()[0]
+            raise PeerCopyError(f"{self.unique_name!r}: {reason}") from None
+
+    @staticmethod
+    def _sum(out: torch.Tensor, parts: list[torch.Tensor]) -> None:
+        # Rank order on every rank keeps the result bitwise identical.
+        torch.add(parts[0], parts[1], out=out)
+        for part in parts[2:]:
+            out.add_(part)
+
+    def set_concurrent(self, on: bool) -> None:
+        """From the next collective on, read the peers at the same time (from
+        ``concurrent_min_bytes`` on, as constructed) or one after another."""
+        self._side_streams = self._copy_streams if on else []
+        self._side_stream_handles = [s.cuda_stream for s in self._side_streams]
+
+    def _concurrent(self, nbytes: int) -> bool:
+        return bool(self._side_streams) and nbytes >= self.concurrent_min_bytes
+
+    def _pull(self, copies: list[tuple[torch.Tensor, torch.Tensor]]) -> None:
+        """``dst.copy_(src)`` for every pair: the peers' data, read one after
+        another on the current stream, or at the same time: the first copy on
+        the current stream, each other one on a copy stream of its own. Either
+        way, work queued next on the current stream comes after all of them.
+        The copy streams only wait for the current stream, never for a peer."""
+        first = copies[0][1]
+        if not self._concurrent(first.numel() * first.element_size()):
+            for dst, src in copies:
+                dst.copy_(src)
+            return
+        current = torch.cuda.current_stream(self.device)
+        start = current.record_event()
+        for (dst, src), stream in zip(copies[1:], self._side_streams):
+            stream.wait_event(start)
+            with torch.cuda.stream(stream):
+                dst.copy_(src)
+        copies[0][0].copy_(copies[0][1])
+        for stream in self._side_streams:
+            current.wait_stream(stream)
+
+    def _sum_peers(self, out: torch.Tensor, parts: list[torch.Tensor]) -> None:
+        """``_sum(out, parts)``, where the parts of the other ranks are peer
+        memory. Read concurrently, they are first copied here: reading three
+        peers at once from a kernel is slower than the copy engines."""
+        if not self._concurrent(out.numel() * out.element_size()):
+            self._sum(out, parts)
+            return
+        peers = [rank for rank in range(self.world_size) if rank != self.rank]
+        scratch = torch.empty(
+            (len(peers), out.numel()), dtype=out.dtype, device=out.device
+        )
+        parts = list(parts)
+        copies = []
+        for dst, rank in zip(scratch, peers):
+            copies.append((dst, parts[rank]))
+            parts[rank] = dst
+        self._pull(copies)
+        self._sum(out, parts)
+
+    def _reduce(self, flat: torch.Tensor, out: torch.Tensor) -> None:
+        world = self.world_size
+        n = flat.numel()
+        itemsize = flat.element_size()
+
+        def reduce_range(lo: int, hi: int, offset: int) -> None:
+            self._sum_peers(
+                out[lo:hi],
+                [
+                    flat[lo:hi]
+                    if rank == self.rank
+                    else self._slot(rank, offset + lo * itemsize, hi - lo, flat.dtype)
+                    for rank in range(world)
+                ],
+            )
+
+        if n * itemsize <= self.one_step_bytes:
+            reduce_range(0, n, self._exchange(flat))
+            return
+        if self._pairwise(n * itemsize):
+            self._reduce_pairwise(flat, out)
+            return
+        # Each rank reduces one share of the elements, then the shares are
+        # gathered: the same traffic as a ring all-reduce.
+        bounds = [n * rank // world for rank in range(world + 1)]
+        lo, hi = bounds[self.rank], bounds[self.rank + 1]
+        reduce_range(lo, hi, self._exchange(flat))
+        offset = self._exchange(out[lo:hi])
+        self._pull(
+            [
+                (
+                    out[bounds[rank] : bounds[rank + 1]],
+                    self._slot(
+                        rank, offset, bounds[rank + 1] - bounds[rank], out.dtype
+                    ),
+                )
+                for rank in range(world)
+                if rank != self.rank
+            ]
+        )
+
+    def _pairwise(self, nbytes: int) -> bool:
+        world = self.world_size
+        return 0 <= self.pairwise_min_bytes <= nbytes and world & (world - 1) == 0
+
+    def _reduce_pairwise(self, flat: torch.Tensor, out: torch.Tensor) -> None:
+        """Recursive halving, then doubling: in round ``d`` rank ``r`` trades
+        half of its range with rank ``r ^ d``. Partial sums always put the
+        lower ranks first, so every rank ends with ((x0 + x1) + (x2 + x3)).
+        """
+        lo, hi = 0, flat.numel()
+        source = flat
+        parents = []
+        distance = 1
+        while distance < self.world_size:
+            parents.append((lo, hi))
+            mid = lo + (hi - lo) // 2
+            upper = bool(self.rank & distance)
+            keep, send = ((mid, hi), (lo, mid)) if upper else ((lo, mid), (mid, hi))
+            offset = self._exchange(source[send[0] : send[1]])
+            theirs = self._slot(
+                self.rank ^ distance, offset, keep[1] - keep[0], flat.dtype
+            )
+            mine = source[keep[0] : keep[1]]
+            self._sum(
+                out[keep[0] : keep[1]], [theirs, mine] if upper else [mine, theirs]
+            )
+            source = out
+            lo, hi = keep
+            distance <<= 1
+        while parents:
+            distance >>= 1
+            offset = self._exchange(out[lo:hi])
+            parent_lo, parent_hi = parents.pop()
+            mid = parent_lo + (parent_hi - parent_lo) // 2
+            other = (parent_lo, mid) if self.rank & distance else (mid, parent_hi)
+            out[other[0] : other[1]].copy_(
+                self._slot(self.rank ^ distance, offset, other[1] - other[0], out.dtype)
+            )
+            lo, hi = parent_lo, parent_hi
+
+    def _reduce_scatter_pairwise(self, parts: torch.Tensor, out: torch.Tensor) -> None:
+        """Recursive halving over the rows of ``parts`` (row ``p`` is meant
+        for rank ``p``): in round ``d`` rank ``r`` keeps the rows that agree
+        with ``r`` in bit ``d`` and sends the others to rank ``r ^ d``. The
+        rounds and sums are those of ``_reduce_pairwise``, so the result is
+        bitwise this rank's share of the pairwise all-reduce."""
+        world = self.world_size
+        # Partial sums of the rounds before the last; the last writes ``out``.
+        work: torch.Tensor | None = None
+        # A round carries up to world / 2 rows of a piece.
+        for lo, hi in self._pieces(parts.shape[1], parts.element_size() * world // 2):
+            source = parts
+            distance = 1
+            while distance < world:
+                step = 2 * distance
+                keep = self.rank & (step - 1)
+                send = keep ^ distance
+                offset = self._exchange(source[send::step, lo:hi])
+                count = world // step
+                theirs = self._slot(
+                    self.rank ^ distance, offset, count * (hi - lo), parts.dtype
+                ).view(count, hi - lo)
+                mine = source[keep::step, lo:hi]
+                if step >= world:
+                    target = out[lo:hi].view(1, -1)
+                else:
+                    if work is None:
+                        work = torch.empty_like(parts)
+                    target = work[keep::step, lo:hi]
+                    source = work
+                upper = bool(self.rank & distance)
+                self._sum(target, [theirs, mine] if upper else [mine, theirs])
+                distance = step
+
+    def _gather_pairwise(self, flat: torch.Tensor, out: torch.Tensor) -> None:
+        """Recursive doubling: in round ``d`` rank ``r`` trades the ``d`` rows
+        it has with rank ``r ^ d``."""
+        world = self.world_size
+        out[self.rank].copy_(flat)
+        # A round carries up to world / 2 rows of a piece.
+        for lo, hi in self._pieces(flat.numel(), flat.element_size() * world // 2):
+            distance = 1
+            while distance < world:
+                mine = self.rank & ~(distance - 1)
+                theirs = mine ^ distance
+                offset = self._exchange(out[mine : mine + distance, lo:hi])
+                out[theirs : theirs + distance, lo:hi].copy_(
+                    self._slot(
+                        self.rank ^ distance, offset, distance * (hi - lo), out.dtype
+                    ).view(distance, hi - lo)
+                )
+                distance <<= 1
+
+    @staticmethod
+    def _writes_in_place(input_: torch.Tensor, out: torch.Tensor, dim: int) -> bool:
+        """Whether ``out`` holds the per-rank rows of a gather or scatter
+        along ``dim`` one after another: only sizes 1 come before ``dim``."""
+        return out.is_contiguous() and math.prod(input_.shape[:dim]) == 1
+
+    def _all_reduce_into(self, input_: torch.Tensor, out: torch.Tensor) -> None:
+        flat, out = input_.reshape(-1), out.view(-1)
+        for lo, hi in self._pieces(flat.numel(), flat.element_size()):
+            self._reduce(flat[lo:hi], out[lo:hi])
+        self._mark(out)
+
+    def all_reduce(self, input_: torch.Tensor) -> torch.Tensor:
+        _not_capturing()
+        if self.native:
+            return self._call_native(
+                torch.ops._C.peer_copy_all_reduce,
+                self.one_step_bytes,
+                self.pairwise_min_bytes,
+                self.concurrent_min_bytes,
+                self._staging,
+                self._side_stream_handles,
+                input_,
+            )
+        out = torch.empty_like(input_, memory_format=torch.contiguous_format)
+        self._all_reduce_into(input_, out)
+        return out
+
+    def all_reduce_out(self, input_: torch.Tensor, out: torch.Tensor) -> None:
+        """``all_reduce`` written into ``out`` (contiguous, of the input's
+        shape and dtype, sharing no memory with it)."""
+        _not_capturing()
+        if self.native:
+            self._call_native(
+                torch.ops._C.peer_copy_all_reduce_out,
+                self.one_step_bytes,
+                self.pairwise_min_bytes,
+                self.concurrent_min_bytes,
+                self._staging,
+                self._side_stream_handles,
+                input_,
+                out,
+            )
+            return
+        self._all_reduce_into(input_, out)
+
+    def _gather_rows(self, input_: torch.Tensor, out: torch.Tensor) -> None:
+        """Row ``r`` of ``out`` (contiguous) gets the input of rank ``r``."""
+        world = self.world_size
+        flat = input_.reshape(-1)
+        out = out.view(world, flat.numel())
+        if self._pairwise(out.numel() * out.element_size()):
+            self._gather_pairwise(flat, out)
+        else:
+            for lo, hi in self._pieces(flat.numel(), flat.element_size()):
+                offset = self._exchange(flat[lo:hi])
+                out[self.rank, lo:hi].copy_(flat[lo:hi])
+                self._pull(
+                    [
+                        (
+                            out[rank, lo:hi],
+                            self._slot(rank, offset, hi - lo, flat.dtype),
+                        )
+                        for rank in range(world)
+                        if rank != self.rank
+                    ]
+                )
+        self._mark(out)
+
+    def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        _not_capturing()
+        if dim < 0:
+            dim += input_.dim()
+        if self.native:
+            return self._call_native(
+                torch.ops._C.peer_copy_all_gather,
+                self.pairwise_min_bytes,
+                self.concurrent_min_bytes,
+                self._staging,
+                self._side_stream_handles,
+                input_,
+                dim,
+            )
+        size = input_.size()
+        out = input_.new_empty((self.world_size,) + size)
+        self._gather_rows(input_, out)
+        return out.movedim(0, dim).reshape(
+            size[:dim] + (self.world_size * size[dim],) + size[dim + 1 :]
+        )
+
+    def all_gather_out(self, input_: torch.Tensor, out: torch.Tensor, dim: int) -> None:
+        """``all_gather`` along ``dim`` (not negative) written into ``out``,
+        of the result's shape and the input's dtype, sharing no memory with
+        the input."""
+        _not_capturing()
+        if not self._writes_in_place(input_, out, dim):
+            out.copy_(self.all_gather(input_, dim))
+            return
+        if self.native:
+            self._call_native(
+                torch.ops._C.peer_copy_all_gather_out,
+                self.pairwise_min_bytes,
+                self.concurrent_min_bytes,
+                self._staging,
+                self._side_stream_handles,
+                input_,
+                out,
+            )
+            return
+        self._gather_rows(input_, out)
+
+    def _exchange_parts(
+        self, parts: torch.Tensor
+    ) -> Iterator[tuple[int, int, list[torch.Tensor]]]:
+        """For ``parts`` of shape (world, n), where row ``p`` is meant for
+        rank ``p``: yield, piece by piece, the rows meant for this rank, one
+        per source rank."""
+        world = self.world_size
+        itemsize = parts.element_size()
+        for lo, hi in self._pieces(parts.shape[1], world * itemsize):
+            offset = self._exchange(parts[:, lo:hi])
+            mine = offset + self.rank * (hi - lo) * itemsize
+            yield (
+                lo,
+                hi,
+                [
+                    parts[self.rank, lo:hi]
+                    if rank == self.rank
+                    else self._slot(rank, mine, hi - lo, parts.dtype)
+                    for rank in range(world)
+                ],
+            )
+
+    def all_to_all(self, output: torch.Tensor, input_: torch.Tensor) -> None:
+        """Equal-split all-to-all over contiguous tensors, taken flat.
+
+        Rank ``r`` sends the ``p``-th of ``world_size`` equal parts of
+        ``input_`` to rank ``p``, and receives into the ``p``-th part of
+        ``output`` what rank ``p`` sent to it.
+        """
+        _not_capturing()
+        world = self.world_size
+        if (
+            output.dtype != input_.dtype
+            or output.numel() != input_.numel()
+            or input_.numel() % world
+        ):
+            raise ValueError(
+                "all_to_all needs input and output of one dtype and length, "
+                f"divisible by {world}"
+            )
+        if self.native:
+            self._call_native(
+                torch.ops._C.peer_copy_all_to_all,
+                self.concurrent_min_bytes,
+                self._staging,
+                self._side_stream_handles,
+                output,
+                input_,
+            )
+            return
+        received = output.view(world, -1)
+        for lo, hi, rows in self._exchange_parts(input_.view(world, -1)):
+            received[self.rank, lo:hi].copy_(rows[self.rank])
+            self._pull(
+                [
+                    (received[rank, lo:hi], row)
+                    for rank, row in enumerate(rows)
+                    if rank != self.rank
+                ]
+            )
+        self._mark(output)
+
+    def _reduce_scatter_rows(self, parts: torch.Tensor, out: torch.Tensor) -> None:
+        """Row ``p`` of ``parts`` (contiguous) is meant for rank ``p``; ``out``
+        (contiguous) gets the sum over ranks of this rank's row."""
+        out = out.view(-1)
+        if self._pairwise(parts.numel() * parts.element_size()):
+            self._reduce_scatter_pairwise(parts, out)
+        else:
+            for lo, hi, rows in self._exchange_parts(parts):
+                self._sum_peers(out[lo:hi], rows)
+        self._mark(out)
+
+    def _check_scatter(self, input_: torch.Tensor, dim: int) -> None:
+        if input_.shape[dim] % self.world_size:
+            raise ValueError(
+                f"reduce_scatter needs dim {dim} divisible by {self.world_size}"
+            )
+
+    def reduce_scatter(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        _not_capturing()
+        world = self.world_size
+        if dim < 0:
+            dim += input_.dim()
+        self._check_scatter(input_, dim)
+        if self.native:
+            return self._call_native(
+                torch.ops._C.peer_copy_reduce_scatter,
+                self.pairwise_min_bytes,
+                self.concurrent_min_bytes,
+                self._staging,
+                self._side_stream_handles,
+                input_,
+                dim,
+            )
+        moved = input_.movedim(dim, 0).contiguous()
+        out = moved.new_empty((moved.shape[0] // world,) + moved.shape[1:])
+        self._reduce_scatter_rows(moved.view(world, -1), out)
+        return out.movedim(0, dim).contiguous()
+
+    def reduce_scatter_out(
+        self, input_: torch.Tensor, out: torch.Tensor, dim: int
+    ) -> None:
+        """``reduce_scatter`` along ``dim`` (not negative) written into
+        ``out``, of the result's shape and the input's dtype, sharing no
+        memory with the input."""
+        _not_capturing()
+        if not self._writes_in_place(input_, out, dim):
+            out.copy_(self.reduce_scatter(input_, dim))
+            return
+        self._check_scatter(input_, dim)
+        if self.native:
+            self._call_native(
+                torch.ops._C.peer_copy_reduce_scatter_out,
+                self.pairwise_min_bytes,
+                self.concurrent_min_bytes,
+                self._staging,
+                self._side_stream_handles,
+                input_,
+                out,
+            )
+            return
+        self._reduce_scatter_rows(input_.contiguous().view(self.world_size, -1), out)
+
+    def destroy(self) -> None:
+        """Release this rank's staging memory. Collective over the group.
+
+        Every rank must have stopped issuing collectives on the group.
+        """
+        if self._device_pointers:
+            from vllm import _custom_ops as ops
+
+            torch.accelerator.synchronize(self.device)
+            if self.native:
+                torch.ops._C.peer_copy_close(self._header, self.rank)
+            self._staging = []
+            if self._copy_streams:
+                from cuda.bindings import runtime
+
+                for stream in self._copy_streams:
+                    runtime.cudaStreamDestroy(stream.cuda_stream)
+                self._copy_streams = self._side_streams = []
+                self._side_stream_handles = []
+            # CUDA IPC: every importer unmaps before the exporter frees.
+            for rank, pointer in enumerate(self._device_pointers):
+                if rank != self.rank:
+                    ops.sm70_ring_close_mem_handle(pointer)
+            dist.barrier(group=self.cpu_group)
+            ops.free_shared_buffer(self._device_pointers[self.rank])
+            self._device_pointers = []

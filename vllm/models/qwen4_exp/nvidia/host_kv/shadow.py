@@ -40,11 +40,25 @@ def hot_count_gather(Wanted, Misses, Counters):
 
 
 @triton.jit
-def hot_count_slots(Owner, Counters, N: tl.constexpr, B: tl.constexpr):
+def hot_count_slots(
+    Owner,
+    Counters,
+    N: tl.constexpr,
+    B: tl.constexpr,
+    Map=None,
+    Part=None,
+    K: tl.constexpr = 1,
+    SHARED: tl.constexpr = False,
+):
     i = tl.program_id(0) * B + tl.arange(0, B)
     owner = tl.load(Owner + i, i < N, -1)
-    valid = tl.sum((owner >= 0).to(tl.int64), 0)
-    tl.atomic_add(Counters + 2, valid, sem="relaxed")
+    valid = owner >= 0
+    if SHARED:
+        # As the capacity: main-partition slots its owner maps to.
+        part = tl.load(Part + i // K, i < N, 1).to(tl.int32)
+        mapped = tl.load(Map + tl.maximum(owner, 0), valid, -1)
+        valid = valid & (part == 0) & (mapped == i)
+    tl.atomic_add(Counters + 2, tl.sum(valid.to(tl.int64), 0), sem="relaxed")
 
 
 class HotCacheMetrics:
@@ -52,15 +66,22 @@ class HotCacheMetrics:
 
     Owns 24 device bytes and 24 pinned host bytes. Only the once-a-minute
     snapshot scans slots or queues D2H. Polling its event never synchronizes.
+    ``shared`` (``host_hot_mode=shared``) adds four cumulative counters the
+    hot-map kernels of both streams add to: migrations that succeeded and
+    failed, foreign copies a write unmapped, and orphans reclaimed. Its
+    occupancy then counts main-partition slots their owner maps to
+    (``main_partition``: layer-0 map, ``lane_part``, slots per ID).
     """
 
-    def __init__(self, device: torch.device) -> None:
-        self.counters = torch.zeros(3, dtype=torch.int64, device=device)
-        self.host = torch.zeros(3, dtype=torch.int64, pin_memory=device.type == "cuda")
+    def __init__(self, device: torch.device, shared: bool = False) -> None:
+        n = 7 if shared else 3
+        self.counters = torch.zeros(n, dtype=torch.int64, device=device)
+        self.host = torch.zeros(n, dtype=torch.int64, pin_memory=device.type == "cuda")
         self.device = device
         self.event: torch.cuda.Event | None = None
         self.pending: int | None = None
         self.next_snapshot = 0.0
+        self.main_partition: tuple[torch.Tensor, torch.Tensor, int] | None = None
 
     def reset(self) -> None:
         self.counters.zero_()
@@ -71,21 +92,22 @@ class HotCacheMetrics:
     def count(self, store) -> None:
         hot_count_gather[(1,)](store.wanted_count, store.miss_count, self.counters)
 
-    def harvest(
-        self, step: int, owner: torch.Tensor
-    ) -> tuple[int, int, int, int] | None:
+    def harvest(self, step: int, owner: torch.Tensor) -> tuple[int, ...] | None:
         result = None
         if self.pending is not None:
             if self.event is not None and not self.event.query():
                 return None
-            wanted, misses, valid = self.host.tolist()
-            result = (self.pending, wanted, misses, valid)
+            result = (self.pending, *self.host.tolist())
             self.pending = None
         now = time.monotonic()
         if now >= self.next_snapshot:
             self.counters[2:3].zero_()
+            shared = {}
+            if self.main_partition is not None:
+                hot_map, part, k = self.main_partition
+                shared = dict(Map=hot_map, Part=part, K=k, SHARED=True)
             hot_count_slots[(triton.cdiv(owner.numel(), 1024),)](
-                owner, self.counters, owner.numel(), 1024
+                owner, self.counters, owner.numel(), 1024, **shared
             )
             self.host.copy_(self.counters, non_blocking=True)
             if self.device.type == "cuda":

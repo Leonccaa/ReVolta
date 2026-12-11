@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 
+from datetime import timedelta
 from typing import TYPE_CHECKING
 
 import torch
@@ -24,6 +25,7 @@ from .base_device_communicator import DeviceCommunicatorBase
 
 if TYPE_CHECKING:
     from vllm.models.qwen4_exp.nvidia.ops.sm70_dcp2 import Sm70Dcp2Runtime
+    from vllm.models.qwen4_exp.nvidia.sm70_hc_prefill_peer import HcPrefillPeerRuntime
 
 logger = init_logger(__name__)
 _SM70_TP4_LONG_PREFILL_BUFFER_BYTES = 8192 * 5120 * 2
@@ -75,6 +77,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         global_ranks: list[int] | None = None,
         global_world_size: int | None = None,
         tcp_store_group: StatelessProcessGroup | None = None,
+        nccl_max_ctas: int | None = None,
     ):
         super().__init__(
             cpu_group,
@@ -84,7 +87,10 @@ class CudaCommunicator(DeviceCommunicatorBase):
             global_ranks,
             global_world_size,
         )
-        if "tp" not in unique_name:
+        # Match the group name exactly (as upstream vLLM does) so other groups
+        # whose names contain "tp", such as the prefill lane's "tp_lane", do
+        # not enable TP-only backends.
+        if unique_name.split(":")[0] != "tp":
             # custom allreduce or torch symm mem can be used only by tp
             use_custom_allreduce = False
             use_top1_custom_ar = False
@@ -136,14 +142,17 @@ class CudaCommunicator(DeviceCommunicatorBase):
             self.pynccl_comm = PyNcclCommunicator(
                 group=self.cpu_group if tcp_store_group is None else tcp_store_group,
                 device=self.device,
+                max_ctas=nccl_max_ctas,
             )
             if is_symmetric_memory_enabled():
                 register_nccl_symmetric_ops(self.pynccl_comm)
 
         self.ca_comm: CustomAllreduce | None = None
         self.sm70_hc_ll = None
+        self.sm70_hc_prefill_peer: HcPrefillPeerRuntime | None = None
         self.sm70_dcp2 = None
         self.sm70_dcp2_pex = None
+        self.ca_peer_banks: CustomAllreduce | None = None
         self.qr_comm: QuickAllReduce | None = None
         self.symm_mem_comm: SymmMemCommunicator | None = None
         self.fi_ar_comm: FlashInferAllReduce | None = None
@@ -186,6 +195,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
                 long_prefill_fusion_enabled=use_sm70_tp4_long_prefill_fused_norm,
                 disable_custom_all_reduce=not use_custom_allreduce,
             )
+            self.ca_peer_banks = self.ca_comm.peer_bank_owner()
 
             if current_platform.is_rocm():
                 # Initialize a custom quick all-reduce implementation for AMD.
@@ -251,7 +261,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             )
 
         if (
-            "tp" in unique_name
+            unique_name.split(":")[0] == "tp"
             and self.ca_comm is None
             and not use_custom_allreduce
             and self.world_size == 4
@@ -605,6 +615,21 @@ class CudaCommunicator(DeviceCommunicatorBase):
             _trace_all_reduce_path(self, "sm70_awq_mlp_down_tile_overlap", input_)
         return out
 
+    def all_gather(self, input_: torch.Tensor, dim: int = -1) -> torch.Tensor:
+        ca_comm = self.ca_comm
+        if ca_comm is not None and ca_comm.can_sm70_tp4_small_push_allgather(input_):
+            # Captured small TP4 gathers use the SM70 push mailbox (two
+            # launches) instead of an NCCL ring kernel.
+            if dim < 0:
+                dim += input_.dim()
+            gathered = ca_comm.try_sm70_tp4_push_allgather(input_.contiguous())
+            assert gathered is not None
+            size = input_.size()
+            return gathered.movedim(0, dim).reshape(
+                size[:dim] + (self.world_size * size[dim],) + size[dim + 1 :]
+            )
+        return super().all_gather(input_, dim)
+
     def reduce_scatter(self, input_: torch.Tensor, dim: int = -1):
         world_size = self.world_size
         pynccl_comm = self.pynccl_comm
@@ -705,33 +730,84 @@ class CudaCommunicator(DeviceCommunicatorBase):
         else:
             raise ValueError("No PyNCCL communicator found")
 
-    def destroy(self):
-        from vllm.distributed.shutdown import Cleanup, ShutdownError, shutdown_deadline
+    def prepare_sm70_hc_prefill_peer(self, max_rows: int) -> None:
+        from vllm._sm70_flashnext_prefill_ops import has_sm70_hc_prefill_peer_ops
 
-        with shutdown_deadline():
-            previous: list[str] = getattr(self, "_destroy_errors", [])
-            if previous:
-                raise ShutdownError("; ".join(previous))
-            cleanup = Cleanup()
-            # Publish the live error list before a later stage can interrupt
-            # teardown. A no-op retry must not erase a partial close failure.
-            self._destroy_errors = cleanup.errors
-            for name, method in (
-                ("sm70_hc_ll", "close"),
-                ("sm70_dcp2", "close"),
-                ("pynccl_comm", "destroy"),
-                ("ca_comm", "close"),
-                ("fi_ar_comm", "destroy"),
-                ("all2all_manager", "destroy"),
-            ):
-                resource = getattr(self, name, None)
-                # Keep failed owners: a no-op retry cannot prove that a partial
-                # IPC allocation was physically released.
-                if resource is not None and cleanup.run(
-                    name, getattr(resource, method)
-                ):
-                    setattr(self, name, None)
-            cleanup.finish()
+        from .custom_all_reduce import get_sm70_interconnect_mode
+
+        # HC LL admission verifies the six physical links and peer atomics.
+        if (
+            self.sm70_hc_prefill_peer is None
+            and self.sm70_hc_ll is not None
+            and get_sm70_interconnect_mode(self.ca_comm) == "nvlink"
+            and has_sm70_hc_prefill_peer_ops()
+        ):
+            from vllm.models.qwen4_exp.nvidia.sm70_hc_prefill_peer import (
+                HcPrefillPeerRuntime,
+            )
+
+            self.sm70_hc_prefill_peer = HcPrefillPeerRuntime(
+                self.cpu_group, self.device, self.rank_in_group, max_rows
+            )
+
+    def destroy(self):
+        from vllm.distributed.shutdown import Cleanup, ShutdownError
+
+        previous: list[str] = getattr(self, "_destroy_errors", [])
+        if previous:
+            raise ShutdownError("; ".join(previous))
+        cleanup = Cleanup()
+        # Publish the live error list before a later stage can interrupt
+        # teardown. A no-op retry must not erase a partial close failure.
+        self._destroy_errors = cleanup.errors
+        self._release_peer_banks(cleanup)
+        for name, method in (
+            ("pynccl_comm", "destroy"),
+            ("ca_comm", "close"),
+            ("fi_ar_comm", "destroy"),
+            ("all2all_manager", "destroy"),
+        ):
+            resource = getattr(self, name, None)
+            # Keep failed owners: a no-op retry cannot prove that a partial
+            # IPC allocation was physically released.
+            if resource is not None and cleanup.run(name, getattr(resource, method)):
+                setattr(self, name, None)
+        cleanup.finish()
+
+    def _release_peer_banks(self, cleanup) -> None:
+        """Free the SM70 IPC banks only after every rank has unmapped its peers'.
+
+        A rank that frees its exported bank while a slower peer still maps it
+        breaks the CUDA IPC release order, so all owners unmap first, the
+        group meets once, and only then each rank frees its own banks. A rank
+        that fails to unmap or never reaches the barrier keeps its banks
+        allocated until the process exits.
+        """
+        owners = [
+            (name, owner)
+            for name in (
+                "sm70_hc_prefill_peer",
+                "sm70_hc_ll",
+                "sm70_dcp2",
+                "ca_peer_banks",
+            )
+            if (owner := getattr(self, name, None)) is not None
+        ]
+        if not owners:
+            return
+        unmapped = [
+            cleanup.run(name + ".unmap", owner.unmap_peers) for name, owner in owners
+        ]
+        if not all(unmapped) or not cleanup.run(
+            "peer_banks.barrier",
+            lambda: torch.distributed.monitored_barrier(
+                group=self.cpu_group, timeout=timedelta(seconds=60)
+            ),
+        ):
+            return
+        for name, owner in owners:
+            if cleanup.run(name + ".free", owner.free_own):
+                setattr(self, name, None)
 
     def all_gatherv(
         self,

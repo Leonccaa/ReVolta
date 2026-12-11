@@ -275,13 +275,21 @@ class DelayedWriteQueue:
                 live.append(key)
         return live
 
-    def account(self, keys: list[OffloadKey], now_wall: float | None = None) -> None:
+    def account(
+        self,
+        keys: list[OffloadKey],
+        now_wall: float | None = None,
+        *,
+        nbytes: int | None = None,
+    ) -> None:
         """Count one submitted write job; the shared volume warns (hourly at
         most) above the rolling 24 h threshold. Never refuses the write."""
         self.stats["written"] += len(keys)
         if self.volume is None:
             return
-        over, warned = self.volume.record(len(keys) * self.page_bytes, now_wall)
+        if nbytes is None:
+            nbytes = len(keys) * self.page_bytes
+        over, warned = self.volume.record(nbytes, now_wall)
         if over:
             self.stats["over_threshold_jobs"] += 1
         if warned:

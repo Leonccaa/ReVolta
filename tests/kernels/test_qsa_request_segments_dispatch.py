@@ -8,6 +8,7 @@ import pytest
 import torch
 
 import vllm.envs as envs
+from vllm.config import KernelConfig
 from vllm.forward_context import set_forward_context
 from vllm.models.qwen4_exp.nvidia import indexer_qsa
 from vllm.models.qwen4_exp.nvidia.ops import qsa, qsa_shared_key
@@ -107,14 +108,23 @@ def test_flag_and_device_gate(monkeypatch):
 
 @pytest.mark.parametrize(
     "uniform,world,expected",
-    [(True, 1, "batched"), (False, 1, "segment"), (True, 2, "segment")],
+    [
+        (True, 1, "batched"),
+        (False, 1, "segment"),
+        (True, 2, "segment"),
+        (True, 1, "segment_over_native_limit"),
+    ],
 )
-def test_indexer_decode_score_routing(monkeypatch, uniform, world, expected):
+@pytest.mark.parametrize("int8", [False, True])
+def test_indexer_decode_score_routing(monkeypatch, uniform, world, expected, int8):
     # Exercise the actual indexer -> selection -> batched admission path. Only
     # projection, cache update, CUDA launches, and the DCP merge are substitutes.
-    rows, requests = 48, 8
+    over_native_limit = expected == "segment_over_native_limit"
+    rows, requests = (33, 33) if over_native_limit else (48, 8)
     starts = torch.tensor(
-        list(range(0, 49, 6)) if uniform else [0, 4, 12, 18, 24, 30, 36, 42, 48],
+        list(range(0, rows + 1, rows // requests))
+        if uniform
+        else [0, 4, 12, 18, 24, 30, 36, 42, 48],
         dtype=torch.int32,
     )
     counts = starts[1:] - starts[:-1]
@@ -131,6 +141,7 @@ def test_indexer_decode_score_routing(monkeypatch, uniform, world, expected):
         token_to_req=token_to_req,
         seq_lens=torch.full((requests,), 2000, dtype=torch.int32),
         k_work_metadata=None,
+        prefill_ranges=(),
         max_seq_len=None,
         seq_lens_cpu_upper_bound=None,
         index_dcp_world_size=world,
@@ -147,7 +158,13 @@ def test_indexer_decode_score_routing(monkeypatch, uniform, world, expected):
         index_head_dim=128,
         raw_key_cache=NS(kv_cache=torch.empty(0), rope_position_cache=None),
         compressed_key_cache=NS(
-            kv_cache=torch.empty(requests * 2, 208, 1, 128, dtype=torch.float16)
+            kv_cache=torch.empty(
+                requests * 2,
+                208,
+                1,
+                132 if int8 else 128,
+                dtype=torch.int8 if int8 else torch.float16,
+            )
         ),
         use_fused_pre_indexer=True,
         rotary_emb=NS(cos_sin_cache=torch.empty(0)),
@@ -157,17 +174,21 @@ def test_indexer_decode_score_routing(monkeypatch, uniform, world, expected):
         token_topk=2048,
         skip_topk=False,
         shared_key_scoring=True,
+        fused_topk=False,
+        prefill_tp_group=None,
     )
     calls = []
 
     def batched(scores, visible, q, cache, page_table, offsets, pos, lengths, *args):
         calls.append("batched")
+        assert cache is indexer.compressed_key_cache.kv_cache
         assert offsets is starts and page_table is table and pos is positions
         assert lengths is metadata.seq_lens
         visible.zero_()
 
     def segment(q, cache, page_table, req, pos, lengths, compress, **kwargs):
         calls.append("segment")
+        assert cache is indexer.compressed_key_cache.kv_cache
         assert torch.equal(req, token_to_req) and torch.equal(pos, positions)
         assert kwargs.get("index_dcp_world_size", 1) == world
         return torch.empty(rows, 416), torch.zeros(rows, dtype=torch.int32)
@@ -188,14 +209,23 @@ def test_indexer_decode_score_routing(monkeypatch, uniform, world, expected):
     monkeypatch.setattr(qsa, "expand_qsa_block_indices_cuda", lambda *a: a[-1])
     config = NS(
         parallel_config=NS(data_parallel_size=1),
-        compilation_config=NS(fast_moe_cold_start=False, static_forward_context={}),
+        kernel_config=KernelConfig(
+            sm70_qsa_tuning={"request_segments_min_rows_per_request": 1}
+            if over_native_limit
+            else None,
+        ),
+        compilation_config=NS(
+            fast_moe_cold_start=False,
+            static_forward_context={},
+            max_cudagraph_capture_size=None,
+        ),
     )
     with set_forward_context(None, config, is_uniform_decode=uniform):
         result = indexer_qsa.QSAIndexer.forward(
             indexer, torch.empty(rows, 1), positions
         )
     assert result.shape == (rows, 2051)
-    assert calls == [expected]
+    assert calls == ["segment" if over_native_limit else expected]
 
 
 def test_flag_default_off(monkeypatch):

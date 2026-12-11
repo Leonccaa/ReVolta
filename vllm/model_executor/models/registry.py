@@ -439,6 +439,10 @@ _MULTIMODAL_MODELS = {
         "hunyuan_vision",
         "HunYuanVLForConditionalGeneration",
     ),
+    "HYV4FlashVLForConditionalGeneration": (
+        "vllm.models.hy_v4_flash.nvidia.vl_model",
+        "HYV4FlashVLForConditionalGeneration",
+    ),
     "InternVLChatModel": ("internvl", "InternVLChatModel"),
     "InternS1ForConditionalGeneration": (
         "interns1",
@@ -579,6 +583,10 @@ _MULTIMODAL_MODELS = {
         "Qwen3_5MoeForConditionalGeneration",
     ),
     "Qwen4ExpForConditionalGeneration": (
+        "vllm.models.qwen4_exp",
+        "Qwen4ExpForConditionalGeneration",
+    ),
+    "Qwen4MoeForConditionalGeneration": (
         "vllm.models.qwen4_exp",
         "Qwen4ExpForConditionalGeneration",
     ),

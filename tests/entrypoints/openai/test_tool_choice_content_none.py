@@ -6,6 +6,7 @@ import pytest
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.entrypoints.openai.engine.serving import OpenAIServing
 from vllm.entrypoints.openai.responses.protocol import ResponsesRequest
+from vllm.outputs import CompletionOutput
 from vllm.parser.abstract_parser import DelegatingParser
 
 pytestmark = pytest.mark.skip_global_cleanup
@@ -60,6 +61,8 @@ def test_parse_tool_calls_from_content_allows_named_tool_choice_with_none_conten
         enable_auto_tools=True,
         tool_parser_cls=None,
         content=None,
+        output=CompletionOutput(0, "", [], None, None),
+        reasoning_parser=None,
     )
 
     assert content is None
@@ -88,6 +91,8 @@ def test_responses_parser_allows_named_tool_choice_with_none_content():
         request=request,
         content=None,
         enable_auto_tools=False,
+        model_output="",
+        model_output_token_ids=[],
     )
 
     assert content is None

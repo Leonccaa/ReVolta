@@ -399,6 +399,31 @@ class KVCacheManager:
         )
         return self.create_kv_cache_blocks(extended), hit
 
+    def keep_hit_pages(self, new_computed_blocks: KVCacheBlocks | None) -> None:
+        """Keep this candidate's local hit pages out of host reclaim.
+
+        Called after the local lookup, before an external lookup whose SSD
+        reservation may reclaim retired cached bindings, and again by
+        ``allocate_slots``; a hit page reclaimed in between would leave the
+        candidate admitted with unbound history IDs.
+        """
+        from vllm.v1.core.history_block_pool import HistoryBlockPool
+
+        if not (
+            isinstance(self.block_pool, HistoryBlockPool) and self.block_pool.elastic
+        ):
+            return
+        blocks = (
+            new_computed_blocks.blocks
+            if new_computed_blocks is not None
+            else self.empty_kv_cache_blocks.blocks
+        )
+        group_id = self.block_pool.host_group_id
+        self.block_pool.keep_hids = frozenset(
+            block.block_id
+            for block in (blocks[group_id] if group_id < len(blocks) else ())
+        )
+
     def allocate_slots(
         self,
         request: Request,
@@ -509,19 +534,7 @@ class KVCacheManager:
             new_computed_block_list = self.empty_kv_cache_blocks.blocks
         from vllm.v1.core.history_block_pool import HistoryBlockPool
 
-        if isinstance(self.block_pool, HistoryBlockPool) and self.block_pool.elastic:
-            # shared hot region HOST gate: this candidate's own hit pages are kept,
-            # never
-            # counted as reclaimable cached bindings.
-            group_id = self.block_pool.host_group_id
-            self.block_pool.keep_hids = frozenset(
-                block.block_id
-                for block in (
-                    new_computed_block_list[group_id]
-                    if group_id < len(new_computed_block_list)
-                    else ()
-                )
-            )
+        self.keep_hit_pages(new_computed_blocks)
 
         # The number of computed tokens is the number of computed tokens plus
         # the new prefix caching hits
@@ -548,7 +561,8 @@ class KVCacheManager:
         per_group_needed = ledger is not None or split
         if full_sequence_must_fit or num_tokens_to_reserve:
             reason = "async successor" if num_tokens_to_reserve else "full ISL"
-            # First check and fail if the full request sequence won't fit.
+            # Check the full-sequence free-pool demand, bounded by recycling
+            # for windowed groups. The per-step check below stays uncapped.
             full_num_tokens = min(request.num_tokens, self.max_model_len)
             reserve_num_tokens = min(
                 max(full_num_tokens, num_tokens_to_reserve), self.max_model_len
@@ -666,6 +680,21 @@ class KVCacheManager:
             new_computed_block_list is not self.empty_kv_cache_blocks.blocks
             or num_external_computed_tokens > 0
         ):
+            later_main_pages = 0
+            pool = self.block_pool
+            if (
+                delay_cache_blocks
+                and num_lookahead_tokens > 0
+                and isinstance(pool, HistoryBlockPool)
+            ):
+                width = self.coordinator.single_type_managers[
+                    pool.host_group_id
+                ].block_size
+                # SSD writeback during the receive must leave room for the
+                # lookahead pages admitted in the same allocation.
+                later_main_pages = cdiv(num_tokens_need_slot, width) - cdiv(
+                    total_computed_tokens, width
+                )
             # Append the new computed blocks to the request blocks until now to
             # avoid the case where the new blocks cannot be allocated.
             self.coordinator.allocate_new_computed_blocks(
@@ -673,6 +702,7 @@ class KVCacheManager:
                 new_computed_blocks=new_computed_block_list,
                 num_local_computed_tokens=num_local_computed_tokens,
                 num_external_computed_tokens=num_external_computed_tokens,
+                later_main_pages=later_main_pages,
             )
 
         # All hit blocks are touched and every capacity check passed. Transfer
@@ -880,6 +910,10 @@ class KVCacheManager:
     def get_blocks(self, request_id: str) -> KVCacheBlocks:
         """Get the blocks of a request."""
         return self.create_kv_cache_blocks(self.coordinator.get_blocks(request_id))
+
+    def holds_blocks(self, request_id: str) -> bool:
+        """Whether the request currently has blocks in any KV cache group."""
+        return any(self.coordinator.get_blocks(request_id))
 
     def get_block_ids(self, request_id: str) -> tuple[list[int], ...]:
         """Get the block ids of a request."""

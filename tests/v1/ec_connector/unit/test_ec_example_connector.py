@@ -9,17 +9,35 @@ from unittest.mock import Mock, patch
 
 import pytest
 import safetensors
+import safetensors.torch
 import torch
 
-from vllm.config import VllmConfig
+from vllm.config import DeviceConfig, ECTransferConfig, VllmConfig
 from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorRole
 from vllm.distributed.ec_transfer.ec_connector.example_connector import (
     ECExampleConnector,
     ECExampleConnectorMetadata,
     MMMeta,
 )
+from vllm.distributed.ec_transfer.ec_connector.utils import collect_ec_item_metadata
 from vllm.multimodal.inputs import MultiModalFeatureSpec, PlaceholderRange
 from vllm.v1.core.sched.output import SchedulerOutput
+
+
+@pytest.mark.parametrize("role", ["ec_producer", "ec_consumer"])
+def test_mrv2_accepts_ec_transfer(monkeypatch, role):
+    # Exercise the V2 feature check independently of CUDA/Triton availability.
+    monkeypatch.setattr("vllm.config.vllm.HAS_TRITON", True)
+    config = VllmConfig(
+        device_config=DeviceConfig(device="cpu"),
+        ec_transfer_config=ECTransferConfig(
+            ec_connector="ECExampleConnector", ec_role=role
+        ),
+    )
+
+    config._validate_v2_model_runner()
+
+    assert config.is_encoder_only == (role == "ec_producer")
 
 
 # ------------------ Mock Classes ------------------ #
@@ -43,6 +61,28 @@ class MockRequest:
         return self._token_counts[input_id]
 
 
+def test_metadata_preserves_repeated_item_positions():
+    request = MockRequest("request", ["A", "B", "A"], [4, 4, 4])
+    resolver = Mock()
+    resolver.fields_for.return_value = {"image_grid_thw"}
+    for feature in request.mm_features:
+        feature.data = Mock()
+        feature.data.get_data.return_value = {"image_grid_thw": torch.tensor([1, 2, 2])}
+    items = collect_ec_item_metadata(request.mm_features, resolver)
+    assert items == {
+        "A": {
+            "modality": "image",
+            "metadata": {"image_grid_thw": [1, 2, 2]},
+            "item_indices": [0, 2],
+        },
+        "B": {
+            "modality": "image",
+            "metadata": {"image_grid_thw": [1, 2, 2]},
+            "item_indices": [1],
+        },
+    }
+
+
 @pytest.fixture
 def temp_storage(tmp_path):
     """Fixture providing temporary storage path."""
@@ -56,6 +96,8 @@ def mock_vllm_config_producer(temp_storage):
     config.ec_transfer_config = Mock()
     config.ec_transfer_config.get_from_extra_config = Mock(return_value=temp_storage)
     config.ec_transfer_config.is_ec_producer = True
+    config.is_ec_consumer_only = False
+    config.model_config = Mock(model="model", dtype=torch.float16)
     return config
 
 
@@ -66,6 +108,8 @@ def mock_vllm_config_consumer(temp_storage):
     config.ec_transfer_config = Mock()
     config.ec_transfer_config.get_from_extra_config = Mock(return_value=temp_storage)
     config.ec_transfer_config.is_ec_producer = False
+    config.is_ec_consumer_only = False
+    config.model_config = Mock(model="model", dtype=torch.float16)
     return config
 
 
@@ -81,6 +125,86 @@ def mock_request_with_3_mm():
 
 
 # ------------------ Unit Tests ------------------ #
+def test_compatible_cache_loads_on_cpu(
+    mock_vllm_config_producer, mock_vllm_config_consumer
+):
+    producer = ECExampleConnector(mock_vllm_config_producer, ECConnectorRole.WORKER)
+    consumer = ECExampleConnector(mock_vllm_config_consumer, ECConnectorRole.WORKER)
+    expected = torch.arange(16, dtype=torch.float32).reshape(2, 8)
+    producer.save_caches({"image": expected}, "image")
+    assert consumer.has_cache_item("image")
+    metadata = ECExampleConnectorMetadata()
+    metadata.add_mm_data(MMMeta.make_meta("image", 2))
+    consumer.bind_connector_metadata(metadata)
+    loaded: dict[str, torch.Tensor] = {}
+    consumer.start_load_caches(loaded)
+    assert torch.equal(loaded["image"], expected)
+
+
+def _placed_request(items: list[tuple[str, int, int]]) -> MockRequest:
+    request = MockRequest("lane", [h for h, _, _ in items], [n for _, _, n in items])
+    for feature, (_, offset, length) in zip(request.mm_features, items):
+        feature.mm_position = PlaceholderRange(offset=offset, length=length)
+    return request
+
+
+def test_lane_meta_lists_the_files_a_lane_job_reaches(
+    mock_vllm_config_producer, mock_vllm_config_consumer
+):
+    """A lane job loads, each once, the outputs in the directory that its
+    range [start, end] reaches; missing files are left to the lane."""
+    producer = ECExampleConnector(mock_vllm_config_producer, ECConnectorRole.WORKER)
+    for mm_hash in ("before", "a", "end", "after"):
+        producer.save_caches({mm_hash: torch.zeros(2, 4)}, mm_hash)
+    consumer = ECExampleConnector(mock_vllm_config_consumer, ECConnectorRole.SCHEDULER)
+    request = _placed_request(
+        [
+            ("before", 0, 10),
+            ("a", 20, 30),
+            ("missing", 60, 10),
+            ("a", 80, 30),
+            ("end", 200, 10),
+            ("after", 300, 10),
+        ]
+    )
+
+    meta = consumer.build_lane_meta(request, 15, 200)
+
+    assert meta is not None
+    assert [(m.mm_hash, m.num_token) for m in meta.mm_datas] == [
+        ("a", 30),
+        ("end", 10),
+    ]
+    missing_only = _placed_request([("missing", 0, 10)])
+    assert consumer.build_lane_meta(missing_only, 0, 99) is None
+
+
+def test_lane_loads_into_its_own_cache(
+    mock_vllm_config_producer, mock_vllm_config_consumer
+):
+    """The lane loads with its own metadata into its own cache, through the
+    main path's load code, leaving the main runner's bound metadata alone."""
+    producer = ECExampleConnector(mock_vllm_config_producer, ECConnectorRole.WORKER)
+    expected = torch.arange(8, dtype=torch.float32).reshape(2, 4)
+    producer.save_caches({"lane": expected, "main": expected + 1}, "lane")
+    producer.save_caches({"lane": expected, "main": expected + 1}, "main")
+    consumer = ECExampleConnector(mock_vllm_config_consumer, ECConnectorRole.WORKER)
+    main_meta = ECExampleConnectorMetadata()
+    main_meta.add_mm_data(MMMeta.make_meta("main", 2))
+    consumer.bind_connector_metadata(main_meta)
+    lane_meta = ECExampleConnectorMetadata()
+    lane_meta.add_mm_data(MMMeta.make_meta("lane", 2))
+
+    lane_cache: dict[str, torch.Tensor] = {}
+    consumer.load_for_lane(lane_cache, lane_meta)
+    main_cache: dict[str, torch.Tensor] = {}
+    consumer.start_load_caches(main_cache)
+
+    assert list(lane_cache) == ["lane"] and torch.equal(lane_cache["lane"], expected)
+    assert list(main_cache) == ["main"]
+    assert torch.equal(main_cache["main"], expected + 1)
+
+
 class TestECExampleConnectorBasics:
     """Test basic EC connector functionality."""
 
@@ -477,6 +601,89 @@ class TestCacheLoading:
         # Cache should remain empty
         assert len(encoder_cache) == 0
 
+    def test_start_load_caches_pins_device_to_current_rank(
+        self, mock_vllm_config_producer, mock_vllm_config_consumer
+    ):
+        """Load must pin to the selected device under tensor parallelism."""
+        # Produce a real cache file so the load path has something to open.
+        producer = ECExampleConnector(
+            vllm_config=mock_vllm_config_producer,
+            role=ECConnectorRole.WORKER,
+        )
+        mm_hash = "rank_pinning_hash"
+        producer.save_caches({mm_hash: torch.zeros(4, 8)}, mm_hash)
+
+        consumer = ECExampleConnector(
+            vllm_config=mock_vllm_config_consumer,
+            role=ECConnectorRole.WORKER,
+        )
+        metadata = ECExampleConnectorMetadata()
+        metadata.add_mm_data(MMMeta.make_meta(mm_hash, 100))
+        consumer.bind_connector_metadata(metadata)
+
+        mock_platform = Mock()
+        mock_platform.device_type = "cuda"
+        mock_platform.is_cuda_alike.return_value = True
+        mock_platform.current_device.return_value = 2
+
+        # Simulate running on TP rank 2 without requiring a multi-GPU host.
+        captured: dict = {}
+
+        def fake_load_file(filename, device):
+            captured["device"] = device
+            return {"ec_cache": torch.zeros(4, 8)}
+
+        with (
+            patch("vllm.platforms.current_platform", mock_platform),
+            patch("safetensors.torch.load_file", side_effect=fake_load_file),
+        ):
+            encoder_cache: dict[str, torch.Tensor] = {}
+            consumer.start_load_caches(encoder_cache=encoder_cache)
+
+        assert captured["device"] == "cuda:2", (
+            f"Expected device='cuda:2' (pinned to current rank), "
+            f"got {captured['device']!r}. A bare 'cuda' string makes "
+            "safetensors load onto cuda:0, which breaks non-rank-0 TP workers."
+        )
+
+    def test_start_load_caches_non_cuda_platform_uses_device_type(
+        self, mock_vllm_config_producer, mock_vllm_config_consumer
+    ):
+        """Non-CUDA platforms pass `device_type` through unchanged (no rank suffix)."""
+        producer = ECExampleConnector(
+            vllm_config=mock_vllm_config_producer,
+            role=ECConnectorRole.WORKER,
+        )
+        mm_hash = "cpu_device_hash"
+        producer.save_caches({mm_hash: torch.zeros(2, 4)}, mm_hash)
+
+        consumer = ECExampleConnector(
+            vllm_config=mock_vllm_config_consumer,
+            role=ECConnectorRole.WORKER,
+        )
+        metadata = ECExampleConnectorMetadata()
+        metadata.add_mm_data(MMMeta.make_meta(mm_hash, 100))
+        consumer.bind_connector_metadata(metadata)
+
+        mock_platform = Mock()
+        mock_platform.device_type = "cpu"
+        mock_platform.is_cuda_alike.return_value = False
+
+        captured: dict = {}
+
+        def fake_load_file(filename, device):
+            captured["device"] = device
+            return {"ec_cache": torch.zeros(2, 4)}
+
+        with (
+            patch("vllm.platforms.current_platform", mock_platform),
+            patch("safetensors.torch.load_file", side_effect=fake_load_file),
+        ):
+            encoder_cache: dict[str, torch.Tensor] = {}
+            consumer.start_load_caches(encoder_cache=encoder_cache)
+
+        assert captured["device"] == "cpu"
+
 
 class TestFilenameGeneration:
     """Test filename and path generation."""
@@ -491,7 +698,7 @@ class TestFilenameGeneration:
         mm_hash = "test_folder_hash"
         folder = connector._generate_foldername_debug(mm_hash)
 
-        assert folder == os.path.join(temp_storage, mm_hash)
+        assert folder == os.path.join(temp_storage, connector._compat_hash, mm_hash)
         assert os.path.isdir(folder)  # Should be created
 
     def test_generate_filename(self, mock_vllm_config_producer, temp_storage):
@@ -504,9 +711,65 @@ class TestFilenameGeneration:
         mm_hash = "test_file_hash"
         filename = connector._generate_filename_debug(mm_hash)
 
-        expected = os.path.join(temp_storage, mm_hash, "encoder_cache.safetensors")
+        expected = os.path.join(
+            temp_storage, connector._compat_hash, mm_hash, "encoder_cache.safetensors"
+        )
         assert filename == expected
         assert os.path.isdir(os.path.dirname(filename))  # Folder created
+
+    def test_other_fingerprint_cannot_replace_admitted_file(
+        self, mock_vllm_config_producer, temp_storage
+    ):
+        """A producer with another fingerprint writes beside, not over, a file
+        a consumer has already admitted for the same mm_hash."""
+        ours = ECExampleConnector(
+            vllm_config=mock_vllm_config_producer, role=ECConnectorRole.WORKER
+        )
+        other = ECExampleConnector(
+            vllm_config=mock_vllm_config_producer, role=ECConnectorRole.WORKER
+        )
+        other._compat_hash = "f" * 64
+        mm_hash = "shared_hash"
+        ours.save_caches({mm_hash: torch.ones(2, 4)}, mm_hash)
+        assert ours.has_cache_item(mm_hash)
+        other.save_caches({mm_hash: torch.zeros(2, 4)}, mm_hash)
+
+        assert ours._generate_filename_debug(mm_hash) != other._generate_filename_debug(
+            mm_hash
+        )
+        loaded = safetensors.torch.load_file(ours._generate_filename_debug(mm_hash))
+        assert torch.equal(loaded["ec_cache"], torch.ones(2, 4))
+
+    @pytest.mark.parametrize("same_protocol", [True, False])
+    def test_protocol_version_not_vllm_version_decides_interop(
+        self,
+        mock_vllm_config_producer,
+        mock_vllm_config_consumer,
+        monkeypatch,
+        same_protocol,
+    ):
+        """An encoder on another vLLM release serves the decoder when the EC
+        protocol version matches; another protocol version is not found."""
+        import vllm
+        import vllm.version
+        from vllm.distributed.ec_transfer.ec_connector import example_connector
+
+        version = example_connector.EC_CONNECTOR_VERSION
+        for module in (vllm, vllm.version):
+            monkeypatch.setattr(module, "__version__", "0.2.1")
+        if not same_protocol:
+            monkeypatch.setattr(example_connector, "EC_CONNECTOR_VERSION", version - 1)
+        encoder = ECExampleConnector(
+            vllm_config=mock_vllm_config_producer, role=ECConnectorRole.WORKER
+        )
+        for module in (vllm, vllm.version):
+            monkeypatch.setattr(module, "__version__", "0.2.2")
+        monkeypatch.setattr(example_connector, "EC_CONNECTOR_VERSION", version)
+        decoder = ECExampleConnector(
+            vllm_config=mock_vllm_config_consumer, role=ECConnectorRole.SCHEDULER
+        )
+        encoder.save_caches({"h": torch.ones(2, 4)}, "h")
+        assert decoder.has_cache_item("h") == same_protocol
 
     def test_generate_filename_consistency(self, mock_vllm_config_producer):
         """Test filename generation is consistent."""
@@ -621,3 +884,72 @@ class TestEdgeCases:
         result = connector.has_cache_item("nonexistent_hash")
 
         assert result is False
+
+
+@pytest.mark.parametrize("prompt_rows, admitted", [(2, True), (3, False), (1, False)])
+def test_consumer_without_encoder_rejects_wrong_row_count(
+    mock_vllm_config_producer, mock_vllm_config_consumer, prompt_rows, admitted
+):
+    """The media hash ignores server-side processing defaults, so a producer
+    started with other sizes can publish the same hash with other rows. A
+    consumer that cannot encode locally must fail the request, not truncate."""
+    producer = ECExampleConnector(
+        vllm_config=mock_vllm_config_producer, role=ECConnectorRole.WORKER
+    )
+    producer.save_caches({"h": torch.ones(2, 4)}, "h")
+    consumer = ECExampleConnector(
+        vllm_config=mock_vllm_config_consumer, role=ECConnectorRole.SCHEDULER
+    )
+    consumer._requires_remote = True
+    request = MockRequest("req", ["h"], [prompt_rows])
+
+    assert consumer.ensure_cache_available(request, 0) is admitted
+    assert consumer.take_unavailable_requests() == (set() if admitted else {"req"})
+
+
+def test_qwen4_moe_consumer_requires_remote_encoding(
+    mock_vllm_config_producer, mock_vllm_config_consumer
+):
+    mock_vllm_config_consumer.is_ec_consumer_only = True
+    mock_vllm_config_consumer.model_config.architecture = (
+        "Qwen4MoeForConditionalGeneration"
+    )
+    consumer = ECExampleConnector(mock_vllm_config_consumer, ECConnectorRole.SCHEDULER)
+    request = MockRequest("req", ["h"], [2])
+
+    assert not consumer.ensure_cache_available(request, 0)
+    assert consumer.take_unavailable_requests() == {"req"}
+
+    producer = ECExampleConnector(mock_vllm_config_producer, ECConnectorRole.WORKER)
+    producer.save_caches({"h": torch.ones(2, 4)}, "h")
+    assert consumer.ensure_cache_available(request, 0)
+
+
+def test_ec_both_lane_saves_what_it_encodes_for_other_instances(
+    mock_vllm_config_producer, mock_vllm_config_consumer
+):
+    """An ec_both lane job loads the outputs the directory has, also those it
+    hands over to the main path, and lists for saving the ones it encodes
+    (not the one at its end, which only a drafter reads). The lane saves
+    them through the main path's save code; another instance finds them."""
+    both = mock_vllm_config_producer
+    both.ec_transfer_config.is_ec_consumer = True
+    scheduler = ECExampleConnector(both, ECConnectorRole.SCHEDULER)
+    worker = ECExampleConnector(both, ECConnectorRole.WORKER)
+    worker.save_caches({"have": torch.zeros(4, 8)}, "have")
+    request = _placed_request(
+        [("lane", 20, 4), ("end", 200, 4), ("have", 300, 4), ("main", 400, 4)]
+    )
+
+    meta = scheduler.build_lane_meta(request, 0, 200, handover=(2, 3))
+
+    assert meta is not None
+    assert [m.mm_hash for m in meta.mm_datas] == ["have"]
+    assert meta.saves == ["lane", "main"]
+    lane_out = torch.arange(32, dtype=torch.float32).reshape(4, 8)
+    lane_cache = {"lane": lane_out, "main": lane_out + 1}
+    worker.save_for_lane(lane_cache, meta.saves, meta)
+
+    mock_vllm_config_consumer.ec_transfer_config.is_ec_consumer = True
+    other = ECExampleConnector(mock_vllm_config_consumer, ECConnectorRole.WORKER)
+    assert other.has_cache_item("lane") and other.has_cache_item("main")

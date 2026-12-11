@@ -5,8 +5,12 @@
 from dataclasses import dataclass
 
 from vllm import envs
+from vllm.config.kernel import sm70_pcie_custom_ar_limits
+from vllm.logger import init_logger
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
+
+logger = init_logger(__name__)
 
 
 def _sm70_pcie_switch_tp4_mode(
@@ -83,17 +87,57 @@ def _select_interconnect(
     try:
         fully_connected = current_platform.is_fully_connected(physical_device_ids)
         nvml = f"NVLink={fully_connected}"
-    except Exception:
-        if not (scoped and requested in ("pex", "nvlink")):
-            raise
+    except Exception as error:
+        # A platform without NVML (CPU preflight, CI, a container that hides the
+        # driver) cannot answer the query. Treat the group as not fully
+        # connected, so no NVLink-only default is selected automatically; an
+        # explicit pex/nvlink request still resolves below, where P2P stays
+        # mandatory.
         fully_connected = False
-        nvml = "NVLink=query failed (explicit override)"
+        nvml = (
+            "NVLink=query failed (explicit override)"
+            if scoped and requested in ("pex", "nvlink")
+            else "NVLink=query failed (assumed not connected)"
+        )
+        logger.info(
+            "SM70 interconnect: the NVLink availability query failed (%s); "
+            "assuming the GPUs are not fully connected.",
+            type(error).__name__,
+        )
     source = f"env:{requested}" if scoped and requested != "auto" else "auto"
     if scoped and requested == "nvlink":
         # Explicit escape hatch for unavailable NVML. P2P is still mandatory.
         return _InterconnectDecision("nvlink", True, source, nvml)
     if fully_connected and not (scoped and requested == "pex"):
         return _InterconnectDecision("nvlink", True, source, nvml)
+    if (
+        world_size == 2
+        and capability == DeviceCapability(7, 0)
+        and current_platform.is_cuda()
+    ):
+        if (
+            not disable_custom_all_reduce
+            and requested in ("auto", "pex")
+            and (requested == "pex" or envs.VLLM_SM70_PCIE_SWITCH_CUSTOM_AR != "0")
+            and envs.VLLM_SM70_TP4_PUSH_ALLREDUCE
+        ):
+            pex = current_platform.is_pcie_switch_connected(physical_device_ids)
+            nvml += f"; PIX/PXB={pex}"
+            if pex:
+                return _InterconnectDecision(
+                    "tp2_pex_p2p",
+                    True,
+                    f"env:{requested}" if requested != "auto" else "auto",
+                    nvml,
+                    max_bytes=sm70_pcie_custom_ar_limits()[0],
+                    graph_only=True,
+                )
+        return _InterconnectDecision(
+            "no_p2p",
+            source=source,
+            nvml=nvml,
+            reason="TP2 PCIe push requires an enabled SM70 PIX/PXB pair",
+        )
     if scoped:
         pex = requested == "pex" or _sm70_pcie_switch_tp4_mode(
             world_size, capability, physical_device_ids
@@ -105,13 +149,14 @@ def _select_interconnect(
         else:
             nvml += f"; PIX/PXB={pex}"
         if pex:
+            max_bytes, graph_only = sm70_pcie_custom_ar_limits()
             return _InterconnectDecision(
                 "pex_p2p",
                 True,
                 source,
                 nvml,
-                max_bytes=envs.VLLM_SM70_PCIE_SWITCH_CAR_MAX_BYTES,
-                graph_only=envs.VLLM_SM70_PCIE_SWITCH_CAR_GRAPH_ONLY,
+                max_bytes=max_bytes,
+                graph_only=graph_only,
             )
     if (
         world_size == 8
@@ -119,6 +164,13 @@ def _select_interconnect(
         and envs.VLLM_SM70_TP8_HIERARCHICAL_CUSTOM_AR
     ):
         return _InterconnectDecision("tp8_hierarchical", False, "upstream", nvml)
+    if world_size == 2 and capability is not None and capability.major == 7:
+        return _InterconnectDecision(
+            "no_p2p",
+            source=source,
+            nvml=nvml,
+            reason="custom AR is not used on two PCIe-only SM70 GPUs",
+        )
     if world_size <= 2:
         return _InterconnectDecision("upstream", False, "upstream", nvml)
     return _InterconnectDecision(

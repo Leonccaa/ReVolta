@@ -7,6 +7,7 @@ import pytest
 import torch
 from torch import nn
 
+from vllm.config.kernel import KernelConfig, Sm70HeadConfig
 from vllm.model_executor.layers import logits_processor as lp
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     UnquantizedEmbeddingMethod,
@@ -32,11 +33,14 @@ def _head(rows=64, width=2560, start=64, padding=0):
     return head
 
 
-def _config(tp=4, method="mtp", draft="greedy", flag=True):
+def _config(tp=4, method="mtp", draft="greedy", flag=True, tuning=None):
+    kernel = KernelConfig(sm70_mtp_bounded_target_head=flag)
+    if tuning is not None:
+        kernel.sm70_head = tuning
     return SimpleNamespace(
         speculative_config=SimpleNamespace(method=method, draft_sample_method=draft),
         parallel_config=SimpleNamespace(tensor_parallel_size=tp),
-        kernel_config=SimpleNamespace(sm70_mtp_bounded_target_head=flag),
+        kernel_config=kernel,
         lora_config=None,
     )
 
@@ -48,7 +52,7 @@ def sm70(monkeypatch):
         "current_platform",
         SimpleNamespace(is_device_capability=lambda cap: cap == 70),
     )
-    # Keep the pre-pack FP8 codes and scales visible to the emulated GEMM.
+    # Keep the pre-pack INT8 codes and scales visible to the emulated GEMM.
     monkeypatch.setattr(
         bth.sm70_ops, "fp8_qpn8_prepare_sm70", lambda q, s: (q, s), raising=False
     )
@@ -95,59 +99,47 @@ def test_model_prepare_respects_flag_and_routes_top_tokens(sm70):
         assert (seen[0] is not head) is expect
 
 
-def test_draft_reuses_shared_codes(sm70, monkeypatch):
+def test_shared_int8_codes(sm70, monkeypatch):
     head = _head()
+    head.weight.data[3].zero_()
     prepared = bth.prepare_mtp_bounded_target_head(head, _config())
-    calls = []
-
-    def prepare(weight):
-        calls.append(weight)
-        return None, None
-
-    monkeypatch.setattr(sm70_mtp_head, "prepare_channel_qpn8_weight", prepare)
     draft = sm70_mtp_head.MTPQPN8LogitsProcessor(248320, head.weight)
-    assert not calls
     assert draft.codes is prepared.codes and draft.scales is prepared.scales
-
-
-def test_shared_codes_match_draft_quantization(monkeypatch):
-    # The draft head may read the target pack only if both quantize alike.
-    from vllm.model_executor.layers.quantization import sm70_online_qpn8
-
-    monkeypatch.setattr(
-        sm70_online_qpn8.sm70_ops, "fp8_qpn8_prepare_sm70", lambda q, s: (q, s)
+    assert draft.codes.dtype == torch.int8
+    independent_codes, independent_scales = sm70_mtp_head.prepare_mtp_draft_qpn8_weight(
+        head.weight
     )
-    monkeypatch.setattr(bth.sm70_ops, "fp8_qpn8_prepare_sm70", lambda q, s: (q, s))
-    weight = _head().weight
-    weight.data[3].zero_()
-    draft_q, draft_s = sm70_online_qpn8.prepare_channel_qpn8_weight(weight)
-    target_q, target_s, _ = bth._prepare_proposal(weight)
-    assert torch.equal(draft_q.view(torch.uint8), target_q.view(torch.uint8))
-    assert torch.equal(draft_s, target_s)
+    assert torch.equal(draft.codes, independent_codes)
+    assert torch.equal(draft.scales, independent_scales)
+    unshared = sm70_mtp_head.MTPQPN8LogitsProcessor(248320, head.weight.detach())
+    assert unshared.codes.dtype == torch.int8
+    assert torch.equal(unshared.codes, draft.codes)
+    assert torch.equal(unshared.scales, draft.scales)
 
 
-def test_local_pair_routing(sm70, monkeypatch):
-    # Batches above the row limit keep the dense head.
+@pytest.mark.parametrize("limit", [None, 2])
+def test_local_pair_routing(sm70, monkeypatch, limit):
     processor = lp.LogitsProcessor(256)
-    head = bth.prepare_mtp_bounded_target_head(_head(), _config())
+    tuning = None if limit is None else Sm70HeadConfig(mtp_bounded_max_rows=limit)
+    original = _head()
+    original.cpu_linear = torch.nn.functional.linear
+    head = bth.prepare_mtp_bounded_target_head(original, _config(tuning=tuning))
     sentinel = torch.tensor([[1.0, 2.0]])
     monkeypatch.setattr(bth, "_bounded_pair", lambda *a: sentinel)
-    monkeypatch.setattr(
-        processor,
-        "get_local_top1",
-        lambda *a: (torch.tensor([3.0]), torch.tensor([4])),
-    )
-    limit = bth._MAX_BOUNDED_ROWS
-    x = torch.zeros(limit + 1, 2560)
+    monkeypatch.setattr(original, "maybe_get_sm70_lm_head_top1", lambda *a: None)
+    limit = 12 if limit is None else limit
+    x = torch.randn(limit + 1, 2560, dtype=torch.float16)
     assert processor._get_local_top1_pair(head, x[:limit], None) is sentinel
-    assert processor._get_local_top1_pair(head, x, None).tolist() == [[3.0, 4.0]]
+    values, indices = torch.nn.functional.linear(x, original.weight).max(dim=-1)
+    expected = torch.stack([values.float(), (indices + head.start).float()], dim=-1)
+    torch.testing.assert_close(processor._get_local_top1_pair(head, x, None), expected)
 
 
 def _emulate_native(monkeypatch, dense_calls):
     def gemm(out, x, codes, scales, split_k, nacc, fast, prefetch):
-        represented = (
-            ((codes.float() / 256) * (scales * 256).half().float()).half().float()
-        )
+        assert codes.dtype == torch.int8
+        assert (nacc, fast, prefetch) == (2, True, False)
+        represented = (codes.half() * scales.half()).half().float()
         out.copy_((x.float() @ represented.t()).half())
 
     def candidate_scores(scores, x, weight, ids, tiled):

@@ -15,8 +15,12 @@ def max_local_tokens(length: int, dcp: int = 1, interleave: int = 1) -> int:
     return length // span * interleave + min(length % span, interleave)
 
 
-def history_groups(length: int, dcp: int = 1, interleave: int = 1) -> int:
-    return (max_local_tokens(length, dcp, interleave) + 3) // 4
+def history_groups(
+    length: int, dcp: int = 1, interleave: int = 1, group_tokens: int = 4
+) -> int:
+    return (
+        max_local_tokens(length, dcp, interleave) + group_tokens - 1
+    ) // group_tokens
 
 
 def pass_working_set(rows_by_req: Sequence[int], groups: Sequence[int]) -> int:

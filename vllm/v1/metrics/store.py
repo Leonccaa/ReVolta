@@ -82,6 +82,14 @@ def cover(intervals: list[tuple[int, int, str]], start: int, end: int, source: s
             intervals.append((lo, hi, label))
 
 
+SHARED_HOT_COUNTERS = (
+    "gpu_hot_migrate_ok_total",
+    "gpu_hot_migrate_fail_total",
+    "gpu_hot_cross_invalidate_total",
+    "gpu_hot_orphan_reclaimed_total",
+)
+
+
 class StoreMetrics:
     def __init__(self):
         self.counters: Counter[str] = Counter()
@@ -89,18 +97,24 @@ class StoreMetrics:
         self.observations: deque[tuple[str, str, float]] = deque(maxlen=4096)
         self.next_export = 0.0
         self.previous: dict[str, int] = {}
-        self.hot_previous: dict[int, tuple[int, int, int]] = {}
+        self.hot_previous: dict[int, tuple[int, ...]] = {}
         self.hot_valid_slots: int | None = None
 
-    def worker_hot(self, reports: dict[int, tuple[int, int, int, int]]) -> None:
-        """Layer 0 cumulative groups summed over ranks; occupancy from rank 0."""
-        for rank, (step, wanted, misses, valid) in reports.items():
+    def worker_hot(self, reports: dict[int, tuple[int, ...]]) -> None:
+        """Layer 0 cumulative groups summed over ranks; occupancy from rank 0.
+        A shared hot map (``host_hot_mode=shared``) reports four more
+        cumulative counters, summed the same way."""
+        for rank, (step, wanted, misses, valid, *shared) in reports.items():
             previous = self.hot_previous.get(rank, (-1, 0, 0))
             if step <= previous[0]:
                 continue
             self.counters["gpu_hot_wanted_groups_total"] += wanted - previous[1]
             self.counters["gpu_hot_miss_groups_total"] += misses - previous[2]
-            self.hot_previous[rank] = (step, wanted, misses)
+            for name, value, before in zip(
+                SHARED_HOT_COUNTERS, shared, previous[3:] or (0,) * len(shared)
+            ):
+                self.counters[name] += value - before
+            self.hot_previous[rank] = (step, wanted, misses, *shared)
             if rank == 0:
                 self.hot_valid_slots = valid
 
@@ -435,9 +449,15 @@ class StoreMetrics:
                     gpu_t_idx=pool.index_cache_target,
                     gpu_hot_capacity_slots=pool.hot_slots(),
                 )
+        from vllm.v1.kv_offload.tiering.manager import (
+            TieringGroupedOffloadingManager,
+            TieringOffloadingManager,
+        )
         from vllm.v1.kv_offload.unified.manager import UnifiedStoreManager
 
+        revolta_fs: dict[str, str | None] = {}
         if isinstance(manager, UnifiedStoreManager):
+            revolta_fs = manager.revolta_fs_disabled()
             snapshot = manager.snapshot()
             gauges.update(
                 {
@@ -453,6 +473,13 @@ class StoreMetrics:
             totals.update({f"unit_{k}": v for k, v in manager.units.events.items()})
             totals.update(
                 {f"reservation_{k}": v for k, v in manager.ledger.events.items()}
+            )
+        elif isinstance(
+            manager, (TieringOffloadingManager, TieringGroupedOffloadingManager)
+        ):
+            revolta_fs = manager.revolta_fs_disabled()
+            gauges.update(
+                {f"unified_{k}": v for k, v in manager.tier_snapshot().items()}
             )
         if exact_end is not None:
             totals.update({f"exact_end_{k}": v for k, v in exact_end.events.items()})
@@ -510,15 +537,23 @@ class StoreMetrics:
                 gauges[f"step_cpu_seconds_{name}"] = (
                     cpu[lo] + (cpu[min(lo + 1, len(cpu) - 1)] - cpu[lo]) * (i - lo)
                 ) / 1e9
+        # Reasons are strings, so they stay out of the Prometheus gauges.
+        disabled = {
+            name: reason for name, reason in revolta_fs.items() if reason is not None
+        }
         result = dict(
             counters=dict(self.counters),
             gauges=gauges,
             observations=list(self.observations),
+            revolta_fs_disabled=disabled,
         )
         self.counters.clear()
         self.observations.clear()
         self.cpu_ns.clear()
+        # Keep the Store stats line format; log reasons on their own line.
         logger.info("Store stats: counters=%s gauges=%s", result["counters"], gauges)
+        if disabled:
+            logger.info("Store stats revolta_fs_disabled=%s", disabled)
         return result
 
 

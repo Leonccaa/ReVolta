@@ -1,6 +1,6 @@
 # Getting started
 
-This tutorial installs ReVolta 0.2.0, prepares the default checkpoint and launches the reference configuration, then checks that the server answers.
+This tutorial installs ReVolta 0.2.1, prepares the default checkpoint and launches the reference configuration, then checks that the server answers.
 
 You need:
 
@@ -14,23 +14,23 @@ The reference configuration is Uncensored AWQ g32 with tensor parallelism of fou
 
 ## 1. Install
 
-The distribution is `revolta` (version `0.2.0`). The Python import name and the CLI stay **`vllm`** (`import vllm`, `vllm serve`). The build contains only compute capability 7.0 (V100), with CUDA 12.8, Python 3.12 and PyTorch 2.10.
+The distribution is `revolta` (version `0.2.1`). The Python import name and the CLI stay **`vllm`** (`import vllm`, `vllm serve`). The build contains only compute capability 7.0 (V100), with CUDA 12.8, Python 3.12 and PyTorch 2.10.
 
 From PyPI:
 
 ```bash
 python3.12 -m venv /data/revolta/venv
 . /data/revolta/venv/bin/activate
-pip install revolta==0.2.0
-vllm --version          # 0.2.0
+pip install revolta==0.2.1
+vllm --version          # 0.2.1
 ```
 
-The wheel pins `torch==2.10.0` (the CUDA 12.8 build on PyPI) with the matching `torchaudio` and `torchvision`. The first start compiles kernels, so a pip install needs the CUDA 12.8 Toolkit on the serving host: check that `nvcc --version` reports CUDA 12.8. The wheel attached to the [GitHub release](https://github.com/Leonccaa/ReVolta/releases/tag/v0.2.0) has the same files and installs the same PyTorch versions from `download.pytorch.org`.
+The wheel pins `torch==2.10.0` (the CUDA 12.8 build on PyPI) with the matching `torchaudio` and `torchvision`. The first start compiles kernels, so a pip install needs the CUDA 12.8 Toolkit on the serving host: check that `nvcc --version` reports CUDA 12.8. The wheel attached to the [GitHub release](https://github.com/Leonccaa/ReVolta/releases/tag/v0.2.1) has the same files and installs the same PyTorch versions from `download.pytorch.org`.
 
 Or use the Docker image, which includes the compiler tools for the first start:
 
 ```bash
-docker pull ghcr.io/leonccaa/revolta:0.2.0
+docker pull ghcr.io/leonccaa/revolta:0.2.1
 ```
 
 ReVolta does not report to the upstream vLLM statistics server. It sends its own anonymous usage report; see [Anonymous usage statistics](usage-stats.md) for what it contains and how to turn it off.
@@ -121,8 +121,8 @@ vllm serve /data/revolta/views/target-512k \
   --no-async-scheduling \
   --kv-cache-dtype auto \
   --no-language-model-only \
-  --limit-mm-per-prompt '{"image": 16, "video": 1}' \
-  --media-io-kwargs '{"video": {"num_frames": 16}}' \
+  --limit-mm-per-prompt '{"image": 128, "video": 1}' \
+  --media-io-kwargs '{"video": {"num_frames": 8}}' \
   --compilation-config '{"mode": 3, "cudagraph_mode": "FULL_AND_PIECEWISE"}' \
   --structured-outputs-config '{"backend": "xgrammar"}' \
   --seed 0 \
@@ -164,6 +164,7 @@ Notes:
 - **CPU KV pool.** `cpu_bytes_to_use` is the total for all four workers: 48 GiB, 12 GiB per worker. See [KV offload](kv-offload.md) for SSD tiers and other pool sizes.
 - **NVLink.** If all six GPU pairs have direct NVLink, remove `--no-async-scheduling` from either MTP launch on this page. The [NVLink profile](configuration.md#nvlink-tp4-auto-configuration) can then enable async scheduling without manual NVLink flags. DFlash2 remains synchronous with its default draft schedule. See the [0.2.0 measurements](performance.md#nvlink-tp4-acceptance).
 - **Wide verifier.** On a system whose GPUs share one PCIe switch with P2P, the profile also turns on the [AWQ MTP4 wide verifier](configuration.md#awq-mtp4-wide-verifier) for this configuration; the CPU KV pool does not prevent it. NVLink systems keep the standard verifier.
+- **HC sequence parallelism.** On PCIe, as on NVLink, the profile turns on `--enable-hc-sp` for these launches (local single-replica TP4): prompt chunks of at least 4,096 tokens without decode rows split the HyperConnection and PLE rows across the GPUs. With the NVFP4 checkpoint, MTP5, DCP2 and Host KV on four PCIe V100s, it took the first token of an idle 16K and 64K prompt from 4.04 and 16.12 s to 3.77 and 14.82 s. Decode at 4 to 16 requests, a fixed mixed load of long prompts and decoding requests, GSM8K, GPU memory and the KV pool were unchanged; decode at one request was about 1% lower in both comparisons. `--no-enable-hc-sp` turns it off.
 - **Cold startup** took 693 s (about 12 minutes) to reach readiness in the PCIe AWQ + MTP4 acceptance. This includes weight and PLE loading, `torch.compile` and CUDA graph capture. Later starts reuse the compile cache. The first start after an upgrade recompiles.
 
 See [Launch options](configuration.md#launch-options) for the meaning of each option.
@@ -209,7 +210,7 @@ docker run --rm --gpus all \
   -e VLLM_PLE_OFFLOAD_READY_TIMEOUT=1200 \
   -e TILELANG_CACHE_DIR=/data/revolta/cache/tilelang \
   -e VLLM_CACHE_ROOT=/data/revolta/cache/vllm \
-  ghcr.io/leonccaa/revolta:0.2.0 \
+  ghcr.io/leonccaa/revolta:0.2.1 \
   /data/revolta/views/target-512k \
   --served-model-name Qwen3.8-Flash-Next \
   --dtype half \
@@ -226,8 +227,8 @@ docker run --rm --gpus all \
   --no-async-scheduling \
   --kv-cache-dtype auto \
   --no-language-model-only \
-  --limit-mm-per-prompt '{"image": 16, "video": 1}' \
-  --media-io-kwargs '{"video": {"num_frames": 16}}' \
+  --limit-mm-per-prompt '{"image": 128, "video": 1}' \
+  --media-io-kwargs '{"video": {"num_frames": 8}}' \
   --compilation-config '{"mode": 3, "cudagraph_mode": "FULL_AND_PIECEWISE"}' \
   --structured-outputs-config '{"backend": "xgrammar"}' \
   --seed 0 \
@@ -266,7 +267,7 @@ Container notes:
 - **Shared memory.** The CPU KV pool is a file in `/dev/shm`, and so is the host store of [Host KV](kv-offload.md#host-kv-long-context). Make `--shm-size` larger than `cpu_bytes_to_use` (or `host_store_gib` with Host KV); the validated container used `128g`. The engine removes the file names once every process has mapped them, so a normal or forced stop releases the memory. Only a crash during startup can leave `vllm_offload_*.mmap` files behind; recreating the container removes them.
 - **Caches.** The compile cache lives under `VLLM_CACHE_ROOT` (default `/root/.cache/vllm` inside the container) and the TileLang cache under `TILELANG_CACHE_DIR`. Point both at the mounted volume, as above; otherwise a container started with `--rm` compiles everything again on each start.
 - **Privileges.** `--cap-add SYS_PTRACE` was required in the validated container: the workers share memory with each other through `pidfd_getfd`. The validated container also used `--security-opt seccomp=unconfined`; it has not been tested without it.
-- **Stopping.** Keep `--stop-timeout` above `--shutdown-timeout` plus the process-exit wait, which defaults to the same value (30 + 30 seconds here). See [Shutdown and diagnostics](configuration.md#shutdown-and-diagnostics).
+- **Stopping.** Keep `--stop-timeout` at 120 s or more, above `--shutdown-timeout` plus the process-exit wait, which defaults to the same value (30 + 30 seconds here): after those two, a stop still has to escalate the worker signals and release the page-locked host memory. `docker stop`'s default grace (10 s, or a `-t 35` override) runs out during that and force-kills the engine (exit code 137). See [Shutdown and diagnostics](configuration.md#shutdown-and-diagnostics).
 - **Derived images.** Do not bake `VLLM_SM70_*` switches into derived images: values from the environment override the profile.
 
 ## See also

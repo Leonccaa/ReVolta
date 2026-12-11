@@ -1889,9 +1889,7 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
                 num_accepted_tokens = state_contract.num_accepted_tokens
                 spec_state_slot_selectors = state_contract.spec_state_slot_selectors
             assert spec_query_start_loc is not None
-            if common_gdn_metadata is None:
-                assert spec_query_start_loc[-1].item() == num_spec_decode_tokens
-            else:
+            if common_gdn_metadata is not None:
                 assert (
                     common_gdn_metadata.num_spec_decode_tokens == num_spec_decode_tokens
                 )
@@ -2033,9 +2031,10 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             spec_query_start_loc_buffer[: num_spec_decodes + 1].copy_(
                 spec_query_start_loc, non_blocking=True
             )
-            spec_num_query_tokens = spec_query_start_loc[-1]  # type: ignore[index]
             spec_query_start_loc = spec_query_start_loc_buffer[: batch_size + 1]
-            spec_query_start_loc[num_spec_decodes + 1 :].fill_(spec_num_query_tokens)
+            spec_query_start_loc[num_spec_decodes + 1 :].fill_(
+                int(num_spec_decode_tokens)
+            )
 
             num_accepted_tokens_buffer[:num_spec_decodes].copy_(
                 num_accepted_tokens, non_blocking=True
@@ -2077,9 +2076,8 @@ class GDNAttentionMetadataBuilder(AttentionMetadataBuilder[GDNAttentionMetadata]
             self.non_spec_query_start_loc[: num_decodes + 1].copy_(
                 non_spec_query_start_loc, non_blocking=True
             )
-            non_spec_num_query_tokens = non_spec_query_start_loc[-1]  # type: ignore[index]
             non_spec_query_start_loc = self.non_spec_query_start_loc[: batch_size + 1]
-            non_spec_query_start_loc[num_decodes + 1 :].fill_(non_spec_num_query_tokens)
+            non_spec_query_start_loc[num_decodes + 1 :].fill_(int(num_decode_tokens))
 
         attn_metadata = GDNAttentionMetadata(
             num_prefills=num_prefills,

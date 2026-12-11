@@ -811,7 +811,8 @@ fptr_t init_custom_ar(const std::vector<int64_t>& fake_ipc_ptrs,
                       torch::Tensor& rank_data, int64_t rank,
                       const std::string& interconnect_mode);
 void all_reduce(fptr_t _fa, torch::Tensor& inp, torch::Tensor& out,
-                fptr_t reg_buffer, int64_t reg_buffer_sz_bytes);
+                fptr_t reg_buffer, int64_t reg_buffer_sz_bytes,
+                int64_t tp4_push_min_blocks);
 void sm70_tp2_all_reduce_gemma_rms_norm(
     fptr_t _fa, torch::Tensor& inp, torch::Tensor& residual,
     torch::Tensor& weight, torch::Tensor& normalized_out,
@@ -828,7 +829,11 @@ void sm70_tp4_reduce_scatter_gemma_rms_norm_all_gather(
     torch::Tensor& residual_out, fptr_t reg_input_buffer,
     fptr_t reg_output_buffer, int64_t reg_buffer_sz_bytes, double epsilon);
 void all_reduce_sum2(fptr_t _fa, torch::Tensor& inp_a, torch::Tensor& inp_b,
-                     torch::Tensor& out);
+                     torch::Tensor& out, int64_t tp4_push_min_blocks);
+void sm70_push_allreduce_hc_combine_norm(
+    fptr_t _fa, torch::Tensor& inp_a, const std::optional<torch::Tensor>& inp_b,
+    torch::Tensor& residual, torch::Tensor& injection, torch::Tensor& weight,
+    double eps, torch::Tensor& hidden_out, torch::Tensor& norm_out);
 void sm70_qwen38_hc_down_allgather(fptr_t _fa, torch::Tensor& input,
                                    torch::Tensor& output);
 void sm70_qwen38_hc_batch(fptr_t _fa, torch::Tensor input,
@@ -873,6 +878,7 @@ void tile_runtime_wait_reduce(fptr_t _fa, torch::Tensor& staging,
                               int64_t reducer_blocks);
 void dispose(fptr_t _fa);
 int64_t meta_size();
+int64_t sm70_tp2_push_allreduce_buffer_size();
 int64_t sm70_tp4_push_allreduce_buffer_size();
 int64_t sm70_dcp2_p2p_buffer_size();
 
@@ -885,6 +891,8 @@ void sm70_qsa_shard_merge(fptr_t _fa, const torch::Tensor& input,
                           torch::Tensor& output);
 int64_t sm70_tp8_hierarchical_push_allreduce_buffer_size();
 void register_buffer(fptr_t _fa, const std::vector<int64_t>& fake_ipc_ptrs);
+void register_sm70_tp2_push_allreduce_buffer(
+    fptr_t _fa, const std::vector<int64_t>& fake_ipc_ptrs);
 void register_sm70_tp4_push_allreduce_buffer(
     fptr_t _fa, const std::vector<int64_t>& fake_ipc_ptrs);
 void register_sm70_tp8_hierarchical_push_allreduce_buffer(
@@ -979,6 +987,17 @@ void sm70_gdn_verify_out(torch::Tensor qkv, torch::Tensor a, torch::Tensor b,
                          std::optional<torch::Tensor> ckt,
                          std::optional<torch::Tensor> cks);
 
+void sm70_gdn_verify_gated_norm_out(
+    torch::Tensor qkv, torch::Tensor a, torch::Tensor b, torch::Tensor A_log,
+    torch::Tensor dt_bias, torch::Tensor state, torch::Tensor o,
+    torch::Tensor cu, torch::Tensor idx, std::optional<torch::Tensor> nacc,
+    int64_t H, int64_t HV, double scale, int64_t cfg,
+    std::optional<torch::Tensor> rbuf, std::optional<torch::Tensor> rn,
+    std::optional<torch::Tensor> ctr, int64_t tmax,
+    std::optional<torch::Tensor> rmap, std::optional<torch::Tensor> ckt,
+    std::optional<torch::Tensor> cks, torch::Tensor z, torch::Tensor norm_w,
+    double norm_eps);
+
 void sm70_hcx_out(torch::Tensor p0, std::optional<torch::Tensor> p1,
                   torch::Tensor res, torch::Tensor inj, torch::Tensor nw,
                   double eps, torch::Tensor wd, torch::Tensor wu,
@@ -1000,6 +1019,9 @@ void sm70_qwen38_hc_batch_cta8(fptr_t _fa, torch::Tensor input,
                                torch::Tensor lora, torch::Tensor local_output,
                                torch::Tensor output, torch::Tensor injection);
 
+void sm70_hc_down_sk2_silu_out(torch::Tensor lora, torch::Tensor inj,
+                               torch::Tensor x, torch::Tensor full_down,
+                               torch::Tensor partial_f32);
 void sm70_hc_ll_down_out(torch::Tensor x, torch::Tensor wd, torch::Tensor part,
                          torch::Tensor cnt, std::vector<int64_t> ll,
                          torch::Tensor seq, int64_t rank, int64_t variant,

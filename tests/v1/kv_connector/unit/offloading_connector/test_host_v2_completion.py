@@ -308,8 +308,8 @@ def test_core_waits_for_all_rank_drains_before_executor_shutdown(monkeypatch, fa
         assert events == [
             "batch-result",
             "rank-drains",
-            "executor-shutdown",
             "scheduler-shutdown-close-unlink",
+            "executor-shutdown",
             "cleanup",
         ]
         # A completed shutdown stays completed even after its budget expires.

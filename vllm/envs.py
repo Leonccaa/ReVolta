@@ -172,7 +172,7 @@ if TYPE_CHECKING:
     LOCAL_RANK: int = 0
     CUDA_VISIBLE_DEVICES: str | None = None
     VLLM_ENGINE_ITERATION_TIMEOUT_S: int = 60
-    VLLM_ENGINE_READY_TIMEOUT_S: int = 600
+    VLLM_ENGINE_READY_TIMEOUT_S: int = 3600
     VLLM_API_KEY: str | None = None
     VLLM_DEBUG_LOG_API_SERVER_RESPONSE: bool = False
     S3_ACCESS_KEY_ID: str | None = None
@@ -218,7 +218,7 @@ if TYPE_CHECKING:
     VLLM_MAX_MEDIA_DOWNLOAD_SIZE_MB: int = 256
     VLLM_MAX_MEDIA_REQUEST_BYTES: int = 268435456
     VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES: int = 536870912
-    VLLM_MAX_MEDIA_REQUEST_ITEMS: int = 32
+    VLLM_MAX_MEDIA_REQUEST_ITEMS: int = 129
     VLLM_MAX_IMAGE_PIXELS: int = 16777216
     VLLM_MAX_VIDEO_FRAMES: int = 64
     VLLM_IMAGE_FETCH_TIMEOUT: int = 5
@@ -307,6 +307,7 @@ if TYPE_CHECKING:
     VLLM_SM70_AWQ_PRESERVE_DEFAULT_SPLITS_ONLY: bool = False
     VLLM_SM70_AWQ_TP2_FAST_SELECTOR: bool = True
     VLLM_SM70_AWQ_TP2_FAST_TARGETS: str | None = None
+    VLLM_SM70_MOE_GEMM_LAUNCHES: str | None = None
     VLLM_SM70_TP2_AR_GEMMA_RMS_FUSION: bool = False
     VLLM_SM70_TP4_LONG_PREFILL_FUSED_NORM: bool = False
     VLLM_SM70_TP4_LONG_FUSED_NORM_THREADS: int = 512
@@ -374,6 +375,9 @@ if TYPE_CHECKING:
     VLLM_SM70_GDN_CPU_SPEC_QSL_CHECK_FILE: str = ""
     VLLM_SM70_GDN_SKINNY_MPLAN: bool = False
     VLLM_SM70_HOST_DECODE_FAST: bool = True
+    VLLM_SM70_HOST_KV_COMPARE_REPLICAS: bool = False
+    VLLM_SM70_HOST_KV_HOT_MODE: str = ""
+    VLLM_SM70_HOST_KV_SHARED_CHECK: bool = False
     VLLM_SM70_QSA_LOCAL_INPUTS_FUSED: bool = True
     REVOLTA_QSA_GROUPED_LPT: bool = False
     REVOLTA_SKINNY_MPLAN: bool = False
@@ -424,7 +428,7 @@ if TYPE_CHECKING:
     VLLM_SM70_NVFP4_QWEN38_MOE_QPN_BATCH_FUSED_W2: bool = True
     VLLM_SM70_NVFP4_QWEN38_MOE_RAW_SCALE: bool = False
     VLLM_SM70_NVFP4_QWEN38_MOE_RAW_GROUPED_DECODE: bool = False
-    VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154: bool = False
+    VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154: bool = True
     VLLM_SM70_NVFP4_RAW_GROUPED_NARROW_V154: bool = False
     VLLM_SM70_NVFP4_QWEN38_MOE_W2_DIRECT_REDUCE: bool = True
     VLLM_SM70_NVFP4_QWEN38_MOE_INDEXED_PREFILL: bool = True
@@ -567,6 +571,8 @@ if TYPE_CHECKING:
     VLLM_SM70_DSV4_SPARSE_MLA_QK_DSPLIT: bool = False
     VLLM_SM70_FP8_MOE_DEQUANT_FALLBACK: bool = False
     VLLM_SM70_FP8_MOE_BATCHED_GEMM: bool = True
+    VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE: bool = False
+    VLLM_SM70_QWEN4_HC_ALLREDUCE_COMBINE: bool = False
     VLLM_SM70_FP8_MOE_BATCHED_W13_PER_EXPERT_DISPATCH: bool = False
     VLLM_SM70_FP8_MOE_BATCHED_W2_PER_EXPERT_DISPATCH: bool = False
     VLLM_SM70_FP8_MOE_COMPACT_STRICT_COMPARE_FAIL: bool = False
@@ -596,6 +602,7 @@ if TYPE_CHECKING:
     VLLM_SM70_MTP_PROFILE: bool = False
     VLLM_SM70_MTP_PROFILE_INTERVAL: int = 16
     VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS: bool = False
+    VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH: bool = False
     VLLM_SM70_MTP_CONCURRENCY_WARMUP: bool = False
     VLLM_SM70_MTP_CONTEXT_BUCKETS: str | None = None
     VLLM_SM70_DSV4_DECODE_CONTEXT_BUCKETS: str | None = None
@@ -963,6 +970,8 @@ if TYPE_CHECKING:
     VLLM_DISABLE_REQUEST_ID_RANDOMIZATION: bool = False
     VLLM_NIXL_SIDE_CHANNEL_HOST: str = "localhost"
     VLLM_NIXL_SIDE_CHANNEL_PORT: int = 5600
+    VLLM_EC_SIDE_CHANNEL_HOST: str = ""
+    VLLM_EC_SIDE_CHANNEL_PORT: int = 0
     VLLM_MOONCAKE_BOOTSTRAP_PORT: int = 8998
     VLLM_MOONCAKE_STORE_TIER_LOG: bool = False
     VLLM_MOONCAKE_DISK_STAGING_USABLE_RATIO: float = 0.9
@@ -1025,7 +1034,7 @@ if TYPE_CHECKING:
     VLLM_MULTI_STREAM_GEMM_TOKEN_THRESHOLD: int = 1024
     VLLM_COMPILE_CACHE_SAVE_FORMAT: Literal["binary", "unpacked"] = "binary"
     VLLM_USE_V2_MODEL_RUNNER: bool | None = None
-    VLLM_QWEN_REASONING_EOS_MASK: bool = False
+    VLLM_QWEN_REASONING_EOS_MASK: bool = True
     VLLM_PLE_CPU_OFFLOAD: bool = False
     VLLM_PLE_DISK_OFFLOAD: bool = False
     VLLM_PLE_DISK_OFFLOAD_NUM_THREADS: int = 0
@@ -1036,6 +1045,9 @@ if TYPE_CHECKING:
     VLLM_QWEN4EXP_PLE_HOST_GIB: float | None = None
     VLLM_QWEN4EXP_PLE_VRAM_RESERVE_GIB: float | None = None
     VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB: float | None = None
+    VLLM_HOST_MEMORY_PREFLIGHT: str = "error"
+    VLLM_HOST_MEMORY_WORKER_RESERVE_GIB: float = 0.0
+    VLLM_WORKER_MALLOC_MMAP_THRESHOLD: int = 0
     VLLM_SM70_CHECKPOINT_CACHE_DROP: bool = True
     REVOLTA_RESEARCH_CHECKPOINT_CACHE_DROP: bool = False
     VLLM_LOG_MODEL_INSPECTION: bool = False
@@ -1187,8 +1199,8 @@ def deprecated_env(
 
 
 # Research switches promoted to VLLM_SM70_* names (0.2.0rc5 and 0.2.0rc12):
-# old name -> registered name. The old names are honoured for one release
-# with a FutureWarning; the new name wins when both are set.
+# old name -> registered name. The old names stay honoured, with a
+# FutureWarning, until 0.3.0; the new name wins when both are set.
 PROMOTED_RESEARCH_ENVS = {
     "REVOLTA_QSA_GROUPED_LPT": "VLLM_SM70_QSA_GROUPED_LPT",
     "REVOLTA_SKINNY_MPLAN": "VLLM_SM70_GDN_SKINNY_MPLAN",
@@ -1198,11 +1210,11 @@ PROMOTED_RESEARCH_ENVS = {
 }
 # Release that drops each promoted switch's old alias, keyed by new name.
 _PROMOTED_REMOVALS = {
-    "VLLM_SM70_QSA_GROUPED_LPT": "0.2.0rc6",
-    "VLLM_SM70_GDN_SKINNY_MPLAN": "0.2.0rc6",
-    "VLLM_SM70_HOST_DECODE_FAST": "0.2.0rc13",
-    "VLLM_SM70_QSA_LOCAL_INPUTS_FUSED": "0.2.0rc13",
-    "VLLM_SM70_CHECKPOINT_CACHE_DROP": "0.2.0rc13",
+    "VLLM_SM70_QSA_GROUPED_LPT": "0.3.0",
+    "VLLM_SM70_GDN_SKINNY_MPLAN": "0.3.0",
+    "VLLM_SM70_HOST_DECODE_FAST": "0.3.0",
+    "VLLM_SM70_QSA_LOCAL_INPUTS_FUSED": "0.3.0",
+    "VLLM_SM70_CHECKPOINT_CACHE_DROP": "0.3.0",
 }
 
 
@@ -2177,7 +2189,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
                 "override is absent."
             ),
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '0' when all "
+                "vllm/revolta_profiles sets '0' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win."
             ),
@@ -2273,16 +2285,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
         user_visible=True,
     ),
     # Timeout in seconds for waiting for engine cores to become ready
-    # during startup. Default is 600 seconds (10 minutes).
+    # during startup. Default is 3600 seconds (1 hour): a cold-cache first
+    # start on V100 compiles kernels for far longer than 10 minutes.
     "VLLM_ENGINE_READY_TIMEOUT_S": env_var(
-        lambda: int(os.environ.get("VLLM_ENGINE_READY_TIMEOUT_S", "600")),
+        lambda: int(os.environ.get("VLLM_ENGINE_READY_TIMEOUT_S", "3600")),
         description=(
             "Timeout in seconds for waiting for engine cores to become ready "
-            "during startup. Default is 600 seconds (10 minutes)."
+            "during startup. Default is 3600 seconds (1 hour), long enough "
+            "for a cold-cache first start on V100 to compile its kernels."
         ),
         category="configuration",
-        declared_default="600",
-        effective_default="600",
+        declared_default="3600",
+        effective_default="3600",
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=True,
@@ -2851,14 +2865,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
         user_visible=True,
     ),
     "VLLM_MAX_MEDIA_REQUEST_ITEMS": env_var(
-        lambda: int(os.getenv("VLLM_MAX_MEDIA_REQUEST_ITEMS", "32")),
+        lambda: int(os.getenv("VLLM_MAX_MEDIA_REQUEST_ITEMS", "129")),
         description=(
             "Maximum total raw media items per request, shared across modalities."
             " Zero disables the limit."
         ),
         category="configuration",
-        declared_default="32",
-        effective_default="32",
+        declared_default="129",
+        effective_default="129",
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=True,
@@ -3428,7 +3442,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win."
             ),
@@ -3608,7 +3622,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win. "
                 "Only AWQ checkpoints; NVFP4 retains the upstream default for this "
@@ -3656,7 +3670,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win. "
                 "Only AWQ checkpoints; NVFP4 retains the upstream default for this "
@@ -3682,7 +3696,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '8' when all "
+                "vllm/revolta_profiles sets '8' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win. "
                 "Only AWQ checkpoints; NVFP4 retains the upstream default for this "
@@ -3709,13 +3723,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '40' when all "
+                "vllm/revolta_profiles sets '40' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win. "
                 "Only AWQ checkpoints; NVFP4 retains the upstream default for this "
                 "item."
             ),
-            "vllm/revolta_profile.py:apply_awq_mtp_wide_verify_defaults sets 48 "
+            "vllm/revolta_profiles (AWQ MTP4 wide verifier) sets 48 "
             "in the qualified AWQ MTP4 profile with DCP2, PCIe, GPU KV, "
             "synchronous scheduling and GDN state replay.",
         ),
@@ -3760,7 +3774,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '24' when all "
+                "vllm/revolta_profiles sets '24' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win. "
                 "Only AWQ checkpoints; NVFP4 retains the upstream default for this "
@@ -3806,7 +3820,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win."
             ),
@@ -3824,10 +3838,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
             )
         ),
         description=(
-            "Admit 2..48-token MTP verify batches to the fused mixed-QKV GDN "
+            "Admit 2..64-token MTP verify batches to the fused mixed-QKV GDN "
             "verifier (default 2..16, or 20 with VLLM_SM70_GDN_TAIL_COPY), and "
             "widen the opt-in VLLM_SM70_GDN_TAIL_COPY / "
-            "VLLM_SM70_MTP_GDN_DIRECT_OUTPUT token sets {5, 20} to 2..48."
+            "VLLM_SM70_MTP_GDN_DIRECT_OUTPUT token sets {5, 20} to 2..64."
         ),
         category="experimental",
         declared_default="False",
@@ -4015,7 +4029,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         declared_default="False",
         effective_default="False",
         automatic_conditions=(
-            "vllm/revolta_profile.py:apply_revolta_profile sets '1'. "
+            "vllm/revolta_profiles sets '1'. "
             "Only AWQ checkpoints with the qualified shape and compact metadata "
             "in hybrid serving.",
         ),
@@ -4171,7 +4185,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win. "
                 "Only AWQ checkpoints; NVFP4 retains the upstream default for this "
@@ -4239,6 +4253,34 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(),
         acceleration_paths=("TurboMindAwqLinearKernel",),
         user_visible=False,
+    ),
+    "VLLM_SM70_MOE_GEMM_LAUNCHES": env_var(
+        lambda: os.getenv("VLLM_SM70_MOE_GEMM_LAUNCHES", None),
+        description=(
+            "SM70 TurboMind launches of grouped (MoE) GEMMs fixed by "
+            "descriptor: entries `desc|cta_m x cta_n x cta_k:splits:swizzle:"
+            "mgroup[@kernel name part]` separated by `;`; the first entry for a "
+            "descriptor counts. A listed descriptor skips the startup "
+            "measurement, which times each candidate once on a cold L2 and can "
+            "rank them differently from a CUDA graph. Only GEMMs dispatched with "
+            "more than one group use the table (per-expert dispatch and dense "
+            "GEMMs do not), descriptors with a built-in fixed launch keep it, and "
+            "an imported or already measured cache entry for the same "
+            "descriptor takes precedence, so set the same value on every rank. "
+            "An entry that is not a candidate for its descriptor, or whose "
+            "splits do not fit the launched groups' workspace, is dispatched as "
+            "before (stage=no_match with TM_GEMM_TRACE=1). An explicit value "
+            "replaces the profile's whole table."
+        ),
+        category="tuning",
+        declared_default="None",
+        effective_default=(
+            "None (raw optional string); unset keeps each GEMM's dispatch "
+            "policy, which times candidates only where it measures."
+        ),
+        automatic_conditions=(),
+        acceleration_paths=("TurboMind FP8",),
+        user_visible=True,
     ),
     "VLLM_SM70_TP2_AR_GEMMA_RMS_FUSION": env_var(
         lambda: bool(int(os.getenv("VLLM_SM70_TP2_AR_GEMMA_RMS_FUSION", "0"))),
@@ -4599,7 +4641,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win."
             ),
@@ -4612,7 +4654,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         description=(
             "Do not build the packed copy of the Qwen3.8 GDN in_proj_qkvz/ba "
             "weights (725.6 MiB per TP4 rank) for the 2..16-row lane; serve "
-            "2..48 decode/verify rows with the SM70 FP16 skinny dual GEMM on "
+            "2..64 decode/verify rows with the SM70 FP16 skinny dual GEMM on "
             "the original row-major weights instead. Frees the memory for the "
             "KV cache."
         ),
@@ -4624,7 +4666,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win."
             ),
@@ -4651,7 +4693,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win."
             ),
@@ -4715,11 +4757,51 @@ environment_variables: dict[str, Callable[[], Any]] = {
         category="tuning",
         declared_default="True",
         effective_default=(
-            "True; REVOLTA_RESEARCH_HOST_DECODE_FAST also controls it until 0.2.0rc13."
+            "True; REVOLTA_RESEARCH_HOST_DECODE_FAST also controls it until 0.3.0."
         ),
         automatic_conditions=(),
         acceleration_paths=("Host-history decode (host KV)",),
         user_visible=True,
+    ),
+    "VLLM_SM70_HOST_KV_COMPARE_REPLICAS": env_var(
+        lambda: bool(int(os.getenv("VLLM_SM70_HOST_KV_COMPARE_REPLICAS", "0"))),
+        description=(
+            "Compare encoded host K/V and scales between same-head DCP1 "
+            "replicas in the scheduler, independently of host deduplication."
+        ),
+        category="debug",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
+    ),
+    "VLLM_SM70_HOST_KV_HOT_MODE": env_var(
+        lambda: os.getenv("VLLM_SM70_HOST_KV_HOT_MODE", "").strip().lower(),
+        description=(
+            "Overrides kernel_config.long_context_kv.host_hot_mode when set: "
+            "'lend' or 'shared' hot map for the prefill lane."
+        ),
+        category="configuration",
+        declared_default="''",
+        effective_default="'' (use kernel_config.long_context_kv.host_hot_mode).",
+        automatic_conditions=(),
+        acceleration_paths=("Active Host KV hot pages",),
+        user_visible=False,
+    ),
+    "VLLM_SM70_HOST_KV_SHARED_CHECK": env_var(
+        lambda: bool(int(os.getenv("VLLM_SM70_HOST_KV_SHARED_CHECK", "0"))),
+        description=(
+            "With host_hot_mode=shared, check the shared hot map's invariants "
+            "on the device at every main step head (not on the lane side) and "
+            "log violations (one synchronization per step)."
+        ),
+        category="debug",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=False,
     ),
     "VLLM_SM70_QSA_LOCAL_INPUTS_FUSED": env_var(
         _promoted_flag("VLLM_SM70_QSA_LOCAL_INPUTS_FUSED", "1"),
@@ -4732,7 +4814,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         declared_default="True",
         effective_default=(
             "True; REVOLTA_RESEARCH_QSA_LOCAL_INPUTS_FUSED also controls "
-            "it until 0.2.0rc13."
+            "it until 0.3.0."
         ),
         automatic_conditions=(),
         acceleration_paths=("QSA shared-key scoring (DCP shard)",),
@@ -4769,7 +4851,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win."
             ),
@@ -4789,10 +4871,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         category="tuning",
         declared_default="False",
         effective_default=(
-            "False; REVOLTA_QSA_GROUPED_LPT=1 also enables it until 0.2.0rc6."
+            "False; REVOLTA_QSA_GROUPED_LPT=1 also enables it until 0.3.0."
         ),
         automatic_conditions=(
-            "vllm/revolta_profile.py:apply_revolta_profile sets '1' for hybrid "
+            "vllm/revolta_profiles sets '1' for hybrid "
             "serving if neither spelling is supplied.",
         ),
         acceleration_paths=("SM70 QSA grouped page4 decode",),
@@ -4844,10 +4926,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
         category="tuning",
         declared_default="False",
         effective_default=(
-            "False; REVOLTA_SKINNY_MPLAN=1 also enables it until 0.2.0rc6."
+            "False; REVOLTA_SKINNY_MPLAN=1 also enables it until 0.3.0."
         ),
         automatic_conditions=(
-            "vllm/revolta_profile.py:apply_revolta_profile sets '1' for hybrid "
+            "vllm/revolta_profiles sets '1' for hybrid "
             "serving if neither spelling is supplied.",
         ),
         acceleration_paths=("SM70 Qwen3.8 GDN input projection",),
@@ -4856,7 +4938,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "REVOLTA_QSA_GROUPED_LPT": env_var(
         deprecated_env(
             "REVOLTA_QSA_GROUPED_LPT",
-            "0.2.0rc6",
+            "0.3.0",
             "Use VLLM_SM70_QSA_GROUPED_LPT.",
             _promoted_flag("VLLM_SM70_QSA_GROUPED_LPT"),
         ),
@@ -4871,7 +4953,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "REVOLTA_SKINNY_MPLAN": env_var(
         deprecated_env(
             "REVOLTA_SKINNY_MPLAN",
-            "0.2.0rc6",
+            "0.3.0",
             "Use VLLM_SM70_GDN_SKINNY_MPLAN.",
             _promoted_flag("VLLM_SM70_GDN_SKINNY_MPLAN"),
         ),
@@ -4886,7 +4968,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "REVOLTA_RESEARCH_HOST_DECODE_FAST": env_var(
         deprecated_env(
             "REVOLTA_RESEARCH_HOST_DECODE_FAST",
-            "0.2.0rc13",
+            "0.3.0",
             "Use VLLM_SM70_HOST_DECODE_FAST.",
             _promoted_flag("VLLM_SM70_HOST_DECODE_FAST", "1"),
         ),
@@ -4901,7 +4983,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "REVOLTA_RESEARCH_QSA_LOCAL_INPUTS_FUSED": env_var(
         deprecated_env(
             "REVOLTA_RESEARCH_QSA_LOCAL_INPUTS_FUSED",
-            "0.2.0rc13",
+            "0.3.0",
             "Use VLLM_SM70_QSA_LOCAL_INPUTS_FUSED.",
             _promoted_flag("VLLM_SM70_QSA_LOCAL_INPUTS_FUSED", "1"),
         ),
@@ -4916,7 +4998,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "REVOLTA_RESEARCH_CHECKPOINT_CACHE_DROP": env_var(
         deprecated_env(
             "REVOLTA_RESEARCH_CHECKPOINT_CACHE_DROP",
-            "0.2.0rc13",
+            "0.3.0",
             "Use VLLM_SM70_CHECKPOINT_CACHE_DROP.",
             _promoted_flag("VLLM_SM70_CHECKPOINT_CACHE_DROP", "1"),
         ),
@@ -4946,7 +5028,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win."
             ),
@@ -4970,7 +5052,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win."
             ),
@@ -4992,7 +5074,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win."
             ),
@@ -5016,7 +5098,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win."
             ),
@@ -5039,7 +5121,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win."
             ),
@@ -5062,7 +5144,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win."
             ),
@@ -5086,8 +5168,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         category="experimental",
         declared_default="False",
-        effective_default="False",
-        automatic_conditions=(),
+        effective_default=(
+            "False; the Qwen4-35B-A3B MTP and DFlash2 profile enables it."
+        ),
+        automatic_conditions=(
+            "vllm/revolta_profiles enables this for MTP "
+            "and DFlash2 on the Qwen4-35B-A3B geometry (hidden 2048, 16 key and "
+            "32 value GDN heads of dimension 128). Explicit values win.",
+        ),
         acceleration_paths=("MTP verifier",),
         user_visible=False,
     ),
@@ -5195,7 +5283,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             "Only ModelOpt NVFP4 checkpoints (including mixed NVFP4 layers). "
-            "vllm/revolta_profile.py:apply_revolta_profile sets '1' for unset "
+            "vllm/revolta_profiles sets '1' for unset "
             "values on FP16 QSA SM70 TP4. Only Q8_0 MTP experts use it.",
         ),
         acceleration_paths=("Flash-Next MTP draft",),
@@ -5964,7 +6052,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(
             (
                 "Only ModelOpt NVFP4 checkpoints (including mixed NVFP4 layers); "
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' "
+                "vllm/revolta_profiles sets '1' "
                 "for unset values on FP16 QSA SM70 TP4."
             ),
         ),
@@ -6048,7 +6136,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(
             (
                 "Only ModelOpt NVFP4 checkpoints (including mixed NVFP4 layers); "
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' "
+                "vllm/revolta_profiles sets '1' "
                 "for unset values on FP16 QSA SM70 TP4."
             ),
         ),
@@ -6070,7 +6158,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(
             (
                 "Only ModelOpt NVFP4 checkpoints (including mixed NVFP4 layers); "
-                "vllm/revolta_profile.py:apply_revolta_profile sets '0' "
+                "vllm/revolta_profiles sets '0' "
                 "for unset values on FP16 QSA SM70 TP4."
             ),
         ),
@@ -6170,7 +6258,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(
             (
                 "Only ModelOpt NVFP4 checkpoints (including mixed NVFP4 layers); "
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' "
+                "vllm/revolta_profiles sets '1' "
                 "for unset values on FP16 QSA SM70 TP4."
             ),
         ),
@@ -6193,7 +6281,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(
             (
                 "Only ModelOpt NVFP4 checkpoints (including mixed NVFP4 layers); "
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' "
+                "vllm/revolta_profiles sets '1' "
                 "for unset values on FP16 QSA SM70 TP4."
             ),
         ),
@@ -6201,15 +6289,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
         user_visible=False,
     ),
     "VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154": env_var(
-        lambda: bool(int(os.getenv("VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154", "0"))),
+        lambda: bool(int(os.getenv("VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154", "1"))),
         description=(
             "Use native v154 raw grouped NVFP4 MoE for 41-64 row target decode "
             "on SM70 TP4 Qwen3.8 with equal interleaved gate/up global scales. "
-            "Requires raw grouped decode and the V2 model runner."
+            "Requires raw grouped decode and the V2 model runner; other "
+            "deployments are unaffected. Set 0 to disable."
         ),
-        category="experimental",
-        declared_default="False",
-        effective_default="False",
+        category="tuning",
+        declared_default="True",
+        effective_default="True",
         automatic_conditions=(),
         acceleration_paths=("TurboMind NVFP4",),
         user_visible=False,
@@ -6366,7 +6455,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         declared_default="False",
         effective_default="False; the AWQ MTP4 wide verifier profile enables it.",
         automatic_conditions=(
-            "vllm/revolta_profile.py:apply_awq_mtp_wide_verify_defaults enables "
+            "vllm/revolta_profiles (AWQ MTP4 wide verifier) enables "
             "this for the qualified AWQ MTP4 profile with DCP2, PCIe, GPU KV, "
             "synchronous scheduling and GDN state replay. Explicit values win.",
         ),
@@ -7198,8 +7287,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         declared_default="False",
         effective_default="False",
         automatic_conditions=(
-            "vllm/revolta_profile.py:apply_revolta_profile sets '1' for hybrid "
-            "DFlash2 serving.",
+            "vllm/revolta_profiles sets '1' for hybrid DFlash2 serving.",
         ),
         acceleration_paths=("DFlash2 verifier",),
         user_visible=False,
@@ -7823,7 +7911,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win. "
                 "Only interconnect_mode=pex_p2p or nvlink; no_p2p retains upstream."
@@ -7893,37 +7981,39 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "still checks P2P. Auto preserves the legacy PCIe-switch switch; "
             "explicit modes override it. disable-custom-all-reduce wins. "
             "Use an explicit mode for diagnostics or unavailable NVML; auto "
-            "is the safe default. Other architectures and TP sizes retain "
-            "the upstream policy."
+            "is the safe default. On PCIe-only SM70 TP2, auto and pex require "
+            "PIX/PXB and fresh IPC and enable only captured FP16 push. "
+            "The nccl mode also disables PCIe push on SM70 TP2."
         ),
         category="configuration",
         declared_default="auto",
         effective_default="auto",
         automatic_conditions=(
             "CUDA SM70",
-            "tensor parallel size 4",
+            "tensor parallel size 2 or 4",
             "CPU group agrees on topology and P2P",
         ),
         acceleration_paths=("SM70 collectives",),
         user_visible=True,
     ),
-    # Legacy PEX admission: auto requires PIX/PXB; 1 bypasses NVML topology;
-    # 0 excludes only PEX. All PEX paths now require fresh all-peer IPC access.
+    # Legacy PEX admission: 1 bypasses the TP4 topology query; 0 excludes PEX.
     "VLLM_SM70_PCIE_SWITCH_CUSTOM_AR": env_var(
         lambda: os.getenv("VLLM_SM70_PCIE_SWITCH_CUSTOM_AR", "auto").strip().lower(),
         description=(
             "Custom all-reduce for four SM70 GPUs under one PCIe switch "
             "(nvidia-smi PIX/PXB, no NVLink): auto enables it when SM70, "
             "TP4 and the topology hold; 1 skips the topology query (the P2P "
-            "test still runs); 0 disables it. Explicit pex/nccl/nvlink values "
+            "test still runs); 0 disables it. On SM70 TP2, auto and 1 both "
+            "require PIX/PXB and allow only captured FP16 push. "
+            "Explicit pex/nccl/nvlink values "
             "of VLLM_SM70_INTERCONNECT take precedence. PEX always performs "
             "fresh all-peer IPC validation, ignoring VLLM_SKIP_P2P_CHECK and "
-            "the persistent P2P cache. Other topologies keep the upstream rule."
+            "the persistent P2P cache."
         ),
         category="experimental",
         declared_default="auto",
         effective_default="auto",
-        automatic_conditions=("SM70", "tensor parallel size 4", "PCIe switch"),
+        automatic_conditions=("SM70", "tensor parallel size 2 or 4", "PCIe switch"),
         acceleration_paths=("SM70 collectives",),
         user_visible=False,
     ),
@@ -7947,8 +8037,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SM70_PCIE_SWITCH_CAR_GRAPH_ONLY": env_var(
         lambda: bool(int(os.getenv("VLLM_SM70_PCIE_SWITCH_CAR_GRAPH_ONLY", "1"))),
         description=(
-            "In the SM70 PCIe-switch custom all-reduce mode, use custom "
-            "all-reduce only inside CUDA graph capture; eager calls use NCCL."
+            "In the SM70 TP4 PCIe-switch mode, use custom all-reduce only "
+            "inside CUDA graph capture; eager calls use NCCL. The SM70 TP2 "
+            "PCIe push mode always requires graph capture."
         ),
         category="tuning",
         declared_default="True",
@@ -8047,7 +8138,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         ),
         automatic_conditions=(
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' when all "
+                "vllm/revolta_profiles sets '1' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win."
             ),
@@ -8476,7 +8567,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(
             (
                 "Only ModelOpt NVFP4 checkpoints (including mixed NVFP4 layers); "
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' "
+                "vllm/revolta_profiles sets '1' "
                 "for unset values on FP16 QSA SM70 TP4."
             ),
         ),
@@ -8500,7 +8591,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(
             (
                 "Only ModelOpt NVFP4 checkpoints (including mixed NVFP4 layers); "
-                "vllm/revolta_profile.py:apply_revolta_profile sets '1' "
+                "vllm/revolta_profiles sets '1' "
                 "for unset values on FP16 QSA SM70 TP4."
             ),
         ),
@@ -8726,6 +8817,30 @@ environment_variables: dict[str, Callable[[], Any]] = {
         effective_default="True",
         automatic_conditions=(),
         acceleration_paths=("TurboMind FP8",),
+        user_visible=False,
+    ),
+    "VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE": env_var(
+        lambda: bool(int(os.getenv("VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE", "0"))),
+        description="Fuse the Qwen4 block-FP8 MoE verification stages on SM70.",
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("TurboMind FP8",),
+        user_visible=False,
+    ),
+    "VLLM_SM70_QWEN4_HC_ALLREDUCE_COMBINE": env_var(
+        lambda: bool(int(os.getenv("VLLM_SM70_QWEN4_HC_ALLREDUCE_COMBINE", "0"))),
+        description=(
+            "Hand Qwen4-35B-A3B block outputs to the next HC module unreduced "
+            "and fuse the captured TP4 push all-reduce with its combine and "
+            "RMSNorm on SM70 (1..16 rows)."
+        ),
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("MTP verifier", "DFlash2 verifier"),
         user_visible=False,
     ),
     # Stage-local dispatch choices for the native FP8 MoE batched route. They
@@ -9437,6 +9552,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
         acceleration_paths=("MTP verifier",),
         user_visible=True,
     ),
+    # Whole-round MTP draft graph (ported from 1CatAI b3f1229d8f,
+    # kernel_config.sm70_draft_single_graph).
+    "VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH": env_var(
+        lambda: bool(int(os.getenv("VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH", "0"))),
+        description=(
+            "Capture all MTP draft decode steps after the first, including "
+            "their slot mappings and attention metadata, as one CUDA graph "
+            "instead of one replay per step. Used for full-width rounds of "
+            "at least three draft tokens with FULL decode graphs; narrower "
+            "rounds keep the per-step graphs."
+        ),
+        category="experimental",
+        declared_default="False",
+        effective_default="False",
+        automatic_conditions=(),
+        acceleration_paths=("MTP proposal and verifier",),
+        user_visible=False,
+    ),
     # Compile alternate single/concurrent MTP helper signatures at startup.
     # Default-off until matched cold-start and steady-state evidence is complete.
     "VLLM_SM70_MTP_CONCURRENCY_WARMUP": env_var(
@@ -9693,8 +9826,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING": env_var(
         lambda: os.getenv("VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING"),
         description=(
-            "SM70: mtp static draft vocab ranking. The consumer locations and "
-            "unset defaults are listed below."
+            "SM70: mtp static draft vocab ranking: a ranking artifact path, or "
+            "the built-in name qwen4_bpe_special (top Qwen4 BPE ids plus the 33 "
+            "special tokens; size defaults to 147456). The consumer locations "
+            "and unset defaults are listed below."
         ),
         category="configuration",
         declared_default="None",
@@ -11998,7 +12133,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_DEBUG": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_DEBUG",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: bool(int(os.getenv("VLLM_DFLASH_DDTREE_DEBUG", "0"))),
         ),
@@ -12017,7 +12152,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_ENABLE_HYBRID_TREE_STATE": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_ENABLE_HYBRID_TREE_STATE",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: bool(
                 int(os.getenv("VLLM_DFLASH_DDTREE_ENABLE_HYBRID_TREE_STATE", "0"))
@@ -12038,7 +12173,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_FUSED_GDN": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_FUSED_GDN",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: bool(int(os.getenv("VLLM_DFLASH_DDTREE_FUSED_GDN", "1"))),
         ),
@@ -12057,7 +12192,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_TRITON_BRANCH_ATTN": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_TRITON_BRANCH_ATTN",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: bool(int(os.getenv("VLLM_DFLASH_DDTREE_TRITON_BRANCH_ATTN", "1"))),
         ),
@@ -12076,7 +12211,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_TRITON_BRANCH_ATTN_STRICT": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_TRITON_BRANCH_ATTN_STRICT",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: bool(
                 int(os.getenv("VLLM_DFLASH_DDTREE_TRITON_BRANCH_ATTN_STRICT", "0"))
@@ -12097,7 +12232,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_COMPACT_DRAFTER_CONTEXT": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_COMPACT_DRAFTER_CONTEXT",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: bool(
                 int(os.getenv("VLLM_DFLASH_DDTREE_COMPACT_DRAFTER_CONTEXT", "1"))
@@ -13149,11 +13284,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
         description="Use native SM70 GDN verification and accepted-state replay.",
         category="configuration",
         declared_default="False",
-        effective_default="False; the AWQ MTP4 wide verifier profile enables it.",
+        effective_default=(
+            "False; the AWQ MTP4 wide verifier profile and the Qwen4-35B-A3B "
+            "MTP profile enable it."
+        ),
         automatic_conditions=(
-            "vllm/revolta_profile.py:apply_awq_mtp_wide_verify_defaults enables "
+            "vllm/revolta_profiles (AWQ MTP4 wide verifier) enables "
             "this for the qualified AWQ MTP4 profile with DCP2, PCIe, GPU KV, "
             "synchronous scheduling and GDN state replay. Explicit values win.",
+            "vllm/revolta_profiles enables this for MTP "
+            "on the Qwen4-35B-A3B GDN geometry (16 key and 32 value heads of "
+            "dimension 128). Explicit values win.",
         ),
         acceleration_paths=("MTP verifier",),
         user_visible=True,
@@ -13204,7 +13345,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "An explicit environment value takes precedence."
         ),
         automatic_conditions=(
-            "vllm/revolta_profile.py:apply_revolta_profile enables the AWQ+DFlash2 "
+            "vllm/revolta_profiles enables the AWQ+DFlash2 "
             "profile setting under the conditions above. Other TP4 profile "
             "configurations receive '0'.",
             "vllm/config/vllm.py:_apply_sm70_qwen38_decode_defaults can enable "
@@ -13427,7 +13568,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
                 "environment override is absent."
             ),
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '0' when all "
+                "vllm/revolta_profiles sets '0' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win."
             ),
@@ -15150,6 +15291,32 @@ environment_variables: dict[str, Callable[[], Any]] = {
         acceleration_paths=(),
         user_visible=True,
     ),
+    "VLLM_EC_SIDE_CHANNEL_HOST": env_var(
+        lambda: os.getenv("VLLM_EC_SIDE_CHANNEL_HOST", ""),
+        description=(
+            "Optional address override for the encoder cache control plane. "
+            "An empty value uses the local address selected by vLLM."
+        ),
+        category="configuration",
+        declared_default="''",
+        effective_default="''",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "VLLM_EC_SIDE_CHANNEL_PORT": env_var(
+        lambda: int(os.getenv("VLLM_EC_SIDE_CHANNEL_PORT", "0")),
+        description=(
+            "Encoder cache control base port plus the data-parallel index. "
+            "Zero requests an OS-assigned port."
+        ),
+        category="configuration",
+        declared_default="0",
+        effective_default="0",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
     # Port used for Mooncake handshake between remote agents.
     "VLLM_MOONCAKE_BOOTSTRAP_PORT": env_var(
         lambda: int(os.getenv("VLLM_MOONCAKE_BOOTSTRAP_PORT", "8998")),
@@ -16150,11 +16317,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         user_visible=True,
     ),
     "VLLM_QWEN_REASONING_EOS_MASK": env_var(
-        lambda: os.getenv("VLLM_QWEN_REASONING_EOS_MASK", "0") == "1",
+        lambda: os.getenv("VLLM_QWEN_REASONING_EOS_MASK", "1") == "1",
         description="Mask model EOS during visible Qwen chat reasoning in MRv2.",
         category="configuration",
-        declared_default="False",
-        effective_default="False",
+        declared_default="True",
+        effective_default="True",
         automatic_conditions=(),
         acceleration_paths=(),
         user_visible=True,
@@ -16368,6 +16535,65 @@ environment_variables: dict[str, Callable[[], Any]] = {
         acceleration_paths=(),
         user_visible=True,
     ),
+    # Startup check for the combined configured host-memory demand.
+    "VLLM_HOST_MEMORY_PREFLIGHT": env_var(
+        env_with_choices(
+            "VLLM_HOST_MEMORY_PREFLIGHT", "error", ["error", "warn", "off"]
+        ),
+        description=(
+            "How to handle a host-memory budget that exceeds startup headroom: "
+            "error stops startup, warn logs the shortage, and off skips the "
+            "combined budget check. The automatic PLE placement check still runs."
+        ),
+        category="configuration",
+        declared_default="'error'",
+        effective_default="'error'",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    # Keep the default at zero pending December 9 worker RSS measurements.
+    "VLLM_HOST_MEMORY_WORKER_RESERVE_GIB": env_var(
+        lambda: float(os.getenv("VLLM_HOST_MEMORY_WORKER_RESERVE_GIB", "0")),
+        description=(
+            "Additional host memory in GiB reserved per local worker for runtime "
+            "growth in the startup host-memory budget check."
+        ),
+        category="configuration",
+        declared_default="0.0",
+        effective_default="0.0",
+        automatic_conditions=(),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
+    "VLLM_WORKER_MALLOC_MMAP_THRESHOLD": env_var(
+        lambda: int(os.getenv("VLLM_WORKER_MALLOC_MMAP_THRESHOLD", "0")),
+        description=(
+            "Bytes from which a GPU worker's host allocations get their own "
+            "mmap (glibc mallopt M_MMAP_THRESHOLD, set when each "
+            "multiprocessing worker process starts), so large buffers it "
+            "frees, such as decoded images, go back to the system instead of "
+            "staying resident in the heap. Each such allocation is mapped "
+            "afresh and pays its page faults on first use. 0 keeps glibc's "
+            "behaviour. An operator's MALLOC_MMAP_THRESHOLD_ takes "
+            "precedence. glibc only."
+        ),
+        category="configuration",
+        declared_default="0",
+        effective_default=(
+            "0; the Qwen QSA model profiles (Qwen3.8 Flash-Next, Qwen4-35B-A3B) "
+            "set '1048576' under automatic_conditions."
+        ),
+        automatic_conditions=(
+            (
+                "vllm/revolta_profiles sets '1048576' when all visible CUDA "
+                "devices are SM70 and selector metadata describes QSA; explicit "
+                "environment values win."
+            ),
+        ),
+        acceleration_paths=(),
+        user_visible=True,
+    ),
     "VLLM_SM70_CHECKPOINT_CACHE_DROP": env_var(
         _promoted_flag("VLLM_SM70_CHECKPOINT_CACHE_DROP", "1"),
         description=(
@@ -16382,8 +16608,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         category="configuration",
         declared_default="True",
         effective_default=(
-            "True; REVOLTA_RESEARCH_CHECKPOINT_CACHE_DROP also controls it "
-            "until 0.2.0rc13."
+            "True; REVOLTA_RESEARCH_CHECKPOINT_CACHE_DROP also controls it until 0.3.0."
         ),
         automatic_conditions=(),
         acceleration_paths=("Checkpoint loading (startup, GPU worker)",),
@@ -16605,11 +16830,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         automatic_conditions=(
             (
                 "Only ModelOpt NVFP4 checkpoints (including mixed NVFP4 layers); "
-                "vllm/revolta_profile.py:apply_revolta_profile sets '700' "
+                "vllm/revolta_profiles sets '700' "
                 "for unset values on FP16 QSA SM70 TP4."
             ),
             (
-                "vllm/revolta_profile.py:apply_revolta_profile sets '700' when all "
+                "vllm/revolta_profiles sets '700' when all "
                 "visible CUDA devices are SM70, selector metadata describes QSA, "
                 "activation dtype is FP16 and TP=4; explicit environment values win. "
                 "Only AWQ checkpoints in this condition."
@@ -16789,7 +17014,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_ATTN_COMPACT_BATCH": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_ATTN_COMPACT_BATCH",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_ATTN_COMPACT_BATCH"),
         ),
@@ -16813,7 +17038,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_CONV_KERNEL": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_CONV_KERNEL",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_CONV_KERNEL"),
         ),
@@ -16836,7 +17061,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_DISABLE_GDN_FAST_BUILD": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_DISABLE_GDN_FAST_BUILD",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_DISABLE_GDN_FAST_BUILD"),
         ),
@@ -16860,7 +17085,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_DISABLE_GDN_FAST_BUILD_CACHE": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_DISABLE_GDN_FAST_BUILD_CACHE",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_DISABLE_GDN_FAST_BUILD_CACHE"),
         ),
@@ -16884,7 +17109,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_ENABLE_GDN_FAST_BUILD": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_ENABLE_GDN_FAST_BUILD",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_ENABLE_GDN_FAST_BUILD"),
         ),
@@ -16908,7 +17133,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_ENABLE_GDN_FAST_BUILD_CACHE": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_ENABLE_GDN_FAST_BUILD_CACHE",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_ENABLE_GDN_FAST_BUILD_CACHE"),
         ),
@@ -16932,7 +17157,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_ENGINE_PROFILE": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_ENGINE_PROFILE",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_ENGINE_PROFILE"),
         ),
@@ -16954,7 +17179,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_FAST_BUILD_DEBUG": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_FAST_BUILD_DEBUG",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_FAST_BUILD_DEBUG"),
         ),
@@ -16973,7 +17198,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_FORCE_MAMBA_COMPACT": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_FORCE_MAMBA_COMPACT",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_FORCE_MAMBA_COMPACT"),
         ),
@@ -16997,7 +17222,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_GDN_FAST_BUILD_TRITON": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_GDN_FAST_BUILD_TRITON",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_GDN_FAST_BUILD_TRITON"),
         ),
@@ -17021,7 +17246,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_GDN_SHARED_COMMON": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_GDN_SHARED_COMMON",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_GDN_SHARED_COMMON"),
         ),
@@ -17045,7 +17270,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_GPU_SAMPLER": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_GPU_SAMPLER",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_GPU_SAMPLER"),
         ),
@@ -17067,7 +17292,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_LINEAR_GDN": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_LINEAR_GDN",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_LINEAR_GDN"),
         ),
@@ -17091,7 +17316,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_MAMBA_COMPACT_BATCH": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_MAMBA_COMPACT_BATCH",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_MAMBA_COMPACT_BATCH"),
         ),
@@ -17115,7 +17340,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_METADATA_PROFILE": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_METADATA_PROFILE",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_METADATA_PROFILE"),
         ),
@@ -17143,7 +17368,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_PATH_PROBE": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_PATH_PROBE",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_PATH_PROBE"),
         ),
@@ -17167,7 +17392,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_PATH_PROBE_LAYER": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_PATH_PROBE_LAYER",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_PATH_PROBE_LAYER"),
         ),
@@ -17192,7 +17417,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_PATH_PROBE_MAX_REPORTS": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_PATH_PROBE_MAX_REPORTS",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_PATH_PROBE_MAX_REPORTS"),
         ),
@@ -17216,7 +17441,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_PATH_PROBE_NODE_LIMIT": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_PATH_PROBE_NODE_LIMIT",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_PATH_PROBE_NODE_LIMIT"),
         ),
@@ -17240,7 +17465,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_PROFILE": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_PROFILE",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_PROFILE"),
         ),
@@ -17264,7 +17489,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_QLA_GDN": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_QLA_GDN",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_QLA_GDN"),
         ),
@@ -17288,7 +17513,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_SERIAL_GDN": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_SERIAL_GDN",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_SERIAL_GDN"),
         ),
@@ -17312,7 +17537,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_SKIP_MAMBA_COMPACT": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_SKIP_MAMBA_COMPACT",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_SKIP_MAMBA_COMPACT"),
         ),
@@ -17336,7 +17561,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_STOCHASTIC_TOPK_LOGITS": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_STOCHASTIC_TOPK_LOGITS",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_STOCHASTIC_TOPK_LOGITS"),
         ),
@@ -17359,7 +17584,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_TARGET_FORWARD_NVTX": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_TARGET_FORWARD_NVTX",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_TARGET_FORWARD_NVTX"),
         ),
@@ -17383,7 +17608,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_TARGET_FORWARD_PROFILER_STEP": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_TARGET_FORWARD_PROFILER_STEP",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_TARGET_FORWARD_PROFILER_STEP"),
         ),
@@ -17407,7 +17632,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_TRACE_JSONL": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_TRACE_JSONL",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_TRACE_JSONL"),
         ),
@@ -17439,7 +17664,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_TRACE_KV_CACHE_DIFF": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_TRACE_KV_CACHE_DIFF",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_TRACE_KV_CACHE_DIFF"),
         ),
@@ -17463,7 +17688,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_TRITON_SAMPLER": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_TRITON_SAMPLER",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_TRITON_SAMPLER"),
         ),
@@ -17491,7 +17716,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE"),
         ),
@@ -17519,7 +17744,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE_CONTEXT": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE_CONTEXT",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE_CONTEXT"),
         ),
@@ -17543,7 +17768,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE_TOPK": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE_TOPK",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_VERIFY_ROW_TRACE_TOPK"),
         ),
@@ -17567,7 +17792,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DDTREE_WORKER_PROFILE": env_var(
         deprecated_env(
             "VLLM_DFLASH_DDTREE_WORKER_PROFILE",
-            "0.2.0rc6",
+            "0.3.0",
             "DDTree (speculative method dflash_ddtree) is retired.",
             lambda: os.getenv("VLLM_DFLASH_DDTREE_WORKER_PROFILE"),
         ),
@@ -17616,7 +17841,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DEBUG_COORD_TRACE": env_var(
         deprecated_env(
             "VLLM_DFLASH_DEBUG_COORD_TRACE",
-            "0.2.0rc6",
+            "0.3.0",
             "glm5next is outside the supported models; the switch goes away with it.",
             lambda: os.getenv("VLLM_DFLASH_DEBUG_COORD_TRACE"),
         ),
@@ -17642,7 +17867,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_DFLASH_DEBUG_PP_AUX_DUMP_LIMIT": env_var(
         deprecated_env(
             "VLLM_DFLASH_DEBUG_PP_AUX_DUMP_LIMIT",
-            "0.2.0rc6",
+            "0.3.0",
             "glm5next is outside the supported models; the switch goes away with it.",
             lambda: os.getenv("VLLM_DFLASH_DEBUG_PP_AUX_DUMP_LIMIT"),
         ),
@@ -19159,10 +19384,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SM70_QSA_INDEXER_CUBLAS_MIN_ROWS": env_var(
         lambda: os.getenv("VLLM_SM70_QSA_INDEXER_CUBLAS_MIN_ROWS"),
         description=(
-            "Legacy override for SM70_QSA_TUNING.cublas_min_rows. The operator "
+            "Legacy override for sm70_qsa_tuning.cublas_min_rows. The operator "
             "tuning table uses 512 when unset; retain this alias only to "
-            "replay old tuning during one released compatibility cycle. Remove in "
-            "1.5.2."
+            "replay old tuning during one released compatibility cycle."
         ),
         category="deprecated",
         declared_default="None",
@@ -19171,7 +19395,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "compatibility alias is unset."
         ),
         automatic_conditions=(
-            "'512' at vllm/models/qwen4_exp/nvidia/ops/qsa.py:module",
+            "'512' at vllm/config/kernel.py:Sm70QsaTuningConfig.cublas_min_rows",
         ),
         acceleration_paths=("QSA sparse attention/indexer",),
         user_visible=False,
@@ -19179,10 +19403,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SM70_QSA_INDEXER_CUBLAS_MIN_SCORE_ELEMENTS": env_var(
         lambda: os.getenv("VLLM_SM70_QSA_INDEXER_CUBLAS_MIN_SCORE_ELEMENTS"),
         description=(
-            "Legacy override for SM70_QSA_TUNING.cublas_min_score_elements. "
+            "Legacy override for sm70_qsa_tuning.cublas_min_score_elements. "
             "The operator tuning table uses 1048576 when unset; retain this "
-            "alias only to replay old tuning during the 1.5.1 compatibility "
-            "cycle. Remove after one released compatibility version."
+            "alias only to replay old tuning during one released compatibility "
+            "cycle."
         ),
         category="deprecated",
         declared_default="None",
@@ -19191,7 +19415,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "compatibility alias is unset."
         ),
         automatic_conditions=(
-            "str(1024 ** 2) at vllm/models/qwen4_exp/nvidia/ops/qsa.py:module",
+            "str(1024 ** 2) at vllm/config/kernel.py:"
+            "Sm70QsaTuningConfig.cublas_min_score_elements",
         ),
         acceleration_paths=("QSA sparse attention/indexer",),
         user_visible=False,
@@ -19199,10 +19424,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SM70_QSA_INDEXER_SCORE_TILE_MB": env_var(
         lambda: os.getenv("VLLM_SM70_QSA_INDEXER_SCORE_TILE_MB"),
         description=(
-            "Legacy override for SM70_QSA_TUNING.score_tile_mb. The operator "
+            "Legacy override for sm70_qsa_tuning.score_tile_mb. The operator "
             "tuning table uses 64 when unset; retain this alias only to replay "
-            "old tuning during one released compatibility cycle. Remove after "
-            "one released compatibility version."
+            "old tuning during one released compatibility cycle."
         ),
         category="deprecated",
         declared_default="None",
@@ -19211,7 +19435,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "alias is unset."
         ),
         automatic_conditions=(
-            "'64' at vllm/models/qwen4_exp/nvidia/ops/qsa.py:module",
+            "'64' at vllm/config/kernel.py:Sm70QsaTuningConfig.score_tile_mb",
         ),
         acceleration_paths=("QSA sparse attention/indexer",),
         user_visible=False,
@@ -19284,10 +19508,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_SM70_QSA_XQA_PAGE4_MIN_ROWS": env_var(
         lambda: os.getenv("VLLM_SM70_QSA_XQA_PAGE4_MIN_ROWS"),
         description=(
-            "Legacy override for SM70_QSA_TUNING.xqa_page4_min_rows. The "
+            "Legacy override for sm70_qsa_tuning.xqa_page4_min_rows. The "
             "operator tuning table uses 64 when unset; retain this alias only "
-            "to replay old tuning during one released compatibility cycle. Remove "
-            "in 1.5.2."
+            "to replay old tuning during one released compatibility cycle."
         ),
         category="deprecated",
         declared_default="None",
@@ -19296,7 +19519,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
             "alias is unset."
         ),
         automatic_conditions=(
-            "'64' at vllm/models/qwen4_exp/nvidia/ops/qsa.py:module",
+            "'64' at vllm/config/kernel.py:Sm70QsaTuningConfig.xqa_page4_min_rows",
         ),
         acceleration_paths=("QSA sparse attention/indexer",),
         user_visible=False,
@@ -20479,7 +20702,7 @@ RETIRING_ENVS: dict[str, str] = {
 def validate_environ(hard_fail: bool) -> None:
     for name in sorted(set(RETIRING_ENVS) & set(os.environ)):
         logger.warning(
-            "%s is deprecated and will be removed in 0.2.0rc6: %s.",
+            "%s is deprecated and will be removed in 0.3.0: %s.",
             name,
             RETIRING_ENVS[name],
         )
@@ -20499,6 +20722,11 @@ def compile_factors(speculative_config: Any = None) -> dict[str, object]:
 
     ignored_factors: set[str] = {
         "MAX_JOBS",
+        # Startup host-memory accounting only.
+        "VLLM_HOST_MEMORY_PREFLIGHT",
+        "VLLM_HOST_MEMORY_WORKER_RESERVE_GIB",
+        # Host allocator policy of the worker process only.
+        "VLLM_WORKER_MALLOC_MMAP_THRESHOLD",
         # Engine idle policy does not change compiled code.
         "VLLM_SM70_IDLE_CLOCK_SECONDS",
         # Only the resolved physical mesh changes the traced HC graph.
@@ -20508,6 +20736,9 @@ def compile_factors(speculative_config: Any = None) -> dict[str, object]:
         # Runtime branches inside opaque QSA ops; no traced graph change.
         "VLLM_SM70_DCP2_P2P",
         "VLLM_SM70_HOST_DECODE_FAST",
+        "VLLM_SM70_HOST_KV_COMPARE_REPLICAS",
+        "VLLM_SM70_HOST_KV_HOT_MODE",
+        "VLLM_SM70_HOST_KV_SHARED_CHECK",
         "VLLM_SM70_QSA_LOCAL_INPUTS_FUSED",
         "REVOLTA_RESEARCH_HOST_DECODE_FAST",
         "REVOLTA_RESEARCH_QSA_LOCAL_INPUTS_FUSED",

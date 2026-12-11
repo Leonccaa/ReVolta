@@ -4,7 +4,7 @@
 """Hy4 Flash text MLA with a shared paged reader for both layer types."""
 
 from math import lcm
-from typing import cast
+from typing import TYPE_CHECKING, cast
 
 import torch
 from torch import nn
@@ -20,6 +20,7 @@ from vllm.model_executor.layers.linear import (
 )
 from vllm.model_executor.model_loader.weight_utils import sharded_weight_loader
 from vllm.model_executor.utils import set_weight_attrs
+from vllm.platforms import current_platform
 from vllm.v1.attention.ops.dcp_alltoall import dcp_a2a_lse_reduce
 from vllm.v1.kv_cache_interface import (
     MLAAttentionSpec,
@@ -28,19 +29,32 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.worker.workspace import current_workspace_manager
 
-from .cache import POOL_PAGE, FlashCache, FlashMetadata, FlashSWABackend
+from .cache import (
+    POOL_PAGE,
+    FlashCache,
+    FlashMetadata,
+    FlashSWABackend,
+    QuerySpan,
+    decode_query_len,
+)
+from .capture import SelectionCapture
 from .dcp import apply_attn_sink
 from .decode import decode_slots
 from .indexpool import FlashCompressedIndexer
 from .kernels import (
-    cache_fp8_ds_mla,
-    pack_fp8_ds_mla_torch,
+    cache_ds_mla,
+    is_ds_mla_cache,
+    pack_ds_mla_torch,
     paged_attention,
     paged_attention_torch,
 )
 from .rotary import apply_rotary, rotary_phases
 from .splitk import decode_workspace_specs, paged_attention_splitk
 from .swa import window_indices
+from .window_prefill import prefill_requests, window_prefill
+
+if TYPE_CHECKING:
+    from vllm.models.qwen4_exp.nvidia.host_kv.history import HostHistoryLayer
 
 
 class HYV4FlashAttention(nn.Module):
@@ -147,13 +161,16 @@ class HYV4FlashAttention(nn.Module):
             layers, _, attention = prefix.rsplit(".", 2)
             window_idx = config.layer_types.index("sliding_attention")
             self._swa_prefix = f"{layers}.{window_idx}.{attention}.attn"
-        fp8_kv = vllm_config.cache_config.cache_dtype == "fp8_ds_mla"
-        main_cache_dtype = "fp8_ds_mla" if fp8_kv else "auto"
+        main_cache_dtype = vllm_config.cache_config.cache_dtype
+        if main_cache_dtype not in ("fp8_ds_mla", "int8_ds_mla"):
+            main_cache_dtype = "auto"
         cache_args = dict(
             block_size=block_size,
             num_kv_heads=1,
             head_size=self.kv_lora_rank + self.qk_rope_head_dim,
-            dtype=torch.uint8 if fp8_kv else torch.float16,
+            dtype={"fp8_ds_mla": torch.uint8, "int8_ds_mla": torch.int8}.get(
+                main_cache_dtype, torch.float16
+            ),
             cache_dtype_str=main_cache_dtype,
             kv_quant_mode=get_kv_quant_mode(main_cache_dtype),
             dcp_sharded=sharded,
@@ -182,11 +199,14 @@ class HYV4FlashAttention(nn.Module):
             )
             self.width = self.indexer.width
         self.topk_indices_buffer = topk_indices_buffer
+        # Set by a DFly2 drafter to keep this layer's selection for some rows.
+        self.selection_capture: SelectionCapture | None = None
         self.dcp_group = self.indexer.dcp_group if self.indexer is not None else None
         self.dcp_world = world if sharded else 1
         self.dcp_rank = self.dcp_group.rank_in_group if self.dcp_group else 0
+        self.verify_rows = decode_query_len(vllm_config)
         self._decode_workspace_specs = decode_workspace_specs(
-            vllm_config.scheduler_config.max_num_seqs,
+            vllm_config.scheduler_config.max_num_seqs * self.verify_rows,
             self.num_local_heads * self.dcp_world,
             self.width // self.dcp_world,
             self.kv_lora_rank,
@@ -202,15 +222,18 @@ class HYV4FlashAttention(nn.Module):
         k_pe: torch.Tensor,
         hidden_states: torch.Tensor,
         q_c: torch.Tensor,
-        positions: torch.Tensor,
+        rope_positions: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
         metadata: dict[str, FlashMetadata],
     ) -> torch.Tensor:
         main = metadata[self.attn.prefix]
         tokens = main.num_actual_tokens
+        # Long-context host KV: the main cache lives in host pages and only
+        # selected rows are gathered into a hot pool before attention.
+        host: HostHistoryLayer | None = getattr(self.attn, "host_history", None)
         cache = self.attn.kv_cache
-        page = cache.shape[1]
+        page = cache.shape[1] if host is None else host.store.shape.kernel_block_tokens
         indices = self.topk_indices_buffer[:tokens, : self.width]
         slots = main.slot_mapping[:tokens]
         local_width = self.width // self.dcp_world
@@ -229,7 +252,7 @@ class HYV4FlashAttention(nn.Module):
                 groups = self.indexer.decode_groups(
                     hidden_states[:tokens],
                     q_c[:tokens],
-                    positions[:tokens],
+                    rope_positions[..., :tokens],
                     self.inv_freq,
                     cos[:tokens],
                     sin[:tokens],
@@ -252,7 +275,7 @@ class HYV4FlashAttention(nn.Module):
             )
         else:
             counts = self._eager_slots(
-                hidden_states, q_c, positions, cos, sin, metadata, indices, page
+                hidden_states, q_c, rope_positions, cos, sin, metadata, indices, page
             )
         if self.dcp_group is not None:
             indices = indices[:, :local_width]
@@ -262,13 +285,16 @@ class HYV4FlashAttention(nn.Module):
         else:
             lse = None
             sinks = self.learnable_sink_param
+        if self.selection_capture is not None:
+            self.selection_capture.record(
+                self.layer_idx, indices, counts, main.query_start_loc
+            )
+        if host is not None:
+            return self._host_aggregate(
+                host, q, kv_c, k_pe, slots, indices, counts, sinks, lse, main
+            )
         if q.is_cuda:
-            if cache.dtype == torch.uint8:
-                cache_fp8_ds_mla(kv_c[:tokens], k_pe[:tokens], cache, slots)
-            else:
-                ops.concat_and_cache_mla(
-                    kv_c[:tokens], k_pe[:tokens], cache, slots, "auto", self._k_scale
-                )
+            self._write_device_cache(kv_c[:tokens], k_pe[:tokens], slots)
             if main.decode:
                 state, acc = current_workspace_manager().get_simultaneous(
                     *self._decode_workspace_specs
@@ -285,19 +311,12 @@ class HYV4FlashAttention(nn.Module):
                     lse=lse,
                 )
             else:
-                latent = paged_attention(
-                    q[:tokens],
-                    cache,
-                    indices,
-                    counts,
-                    sinks,
-                    self.scaling,
-                    self.kv_lora_rank,
-                    lse=lse,
+                latent = self._prefill_aggregate(
+                    q[:tokens], cache, indices, counts, sinks, lse, main.spans, 0
                 )
             return self._merge_dcp(latent, lse) if lse is not None else latent
-        if cache.dtype == torch.uint8:
-            kv = pack_fp8_ds_mla_torch(kv_c[:tokens], k_pe[:tokens])
+        if is_ds_mla_cache(cache):
+            kv = pack_ds_mla_torch(kv_c[:tokens], k_pe[:tokens], cache.dtype)
         else:
             kv = torch.cat((kv_c[:tokens], k_pe[:tokens]), dim=-1)
         cache[slots // page, slots % page] = kv
@@ -310,6 +329,134 @@ class HYV4FlashAttention(nn.Module):
             self.scaling,
             self.kv_lora_rank,
         )
+
+    def _prefill_aggregate(
+        self,
+        q: torch.Tensor,
+        cache: torch.Tensor,
+        indices: torch.Tensor,
+        counts: torch.Tensor,
+        sinks: torch.Tensor | None,
+        lse: torch.Tensor | None,
+        spans: tuple[QuerySpan, ...],
+        offset: int,
+    ) -> torch.Tensor:
+        if (
+            self.indexer is not None
+            and self.kv_lora_rank == 512
+            and q.shape[2] == 576
+            and q.shape[1] <= 32
+            and current_platform.is_device_capability(70, q.device.index)
+        ):
+            from .dsa_prefill import sparse_prefill
+
+            end = offset + q.shape[0]
+            intervals = [
+                (max(begin, offset) - offset, min(stop, end) - offset)
+                for begin, stop, _, _ in spans
+                if begin < end and offset < stop
+            ]
+            return sparse_prefill(
+                q, cache, indices, counts, sinks, self.scaling, intervals, lse
+            )
+        return paged_attention(
+            q, cache, indices, counts, sinks, self.scaling, self.kv_lora_rank, lse=lse
+        )
+
+    def _write_device_cache(
+        self, kv_c: torch.Tensor, k_pe: torch.Tensor, slots: torch.Tensor
+    ) -> None:
+        cache = self.attn.kv_cache
+        if is_ds_mla_cache(cache):
+            cache_ds_mla(kv_c, k_pe, cache, slots)
+        else:
+            ops.concat_and_cache_mla(kv_c, k_pe, cache, slots, "auto", self._k_scale)
+
+    def _host_aggregate(
+        self,
+        host: "HostHistoryLayer",
+        q: torch.Tensor,
+        kv_c: torch.Tensor,
+        k_pe: torch.Tensor,
+        slots: torch.Tensor,
+        indices: torch.Tensor,
+        counts: torch.Tensor,
+        sinks: torch.Tensor | None,
+        lse: torch.Tensor | None,
+        main: FlashMetadata,
+    ) -> torch.Tensor:
+        from vllm.models.qwen4_exp.nvidia.host_kv.history import for_each_slot_pass
+
+        tokens = slots.shape[0]
+        dtype = self.attn.spec.dtype
+        # Encode this step's rows into staging, then write host pages (and
+        # resident hot slots) before this layer gathers anything.
+        staging = host.staging_rows(tokens)
+        rows = staging.view(dtype)
+        if not q.is_cuda:
+            if is_ds_mla_cache(rows):
+                kv = pack_ds_mla_torch(kv_c[:tokens], k_pe[:tokens], dtype)
+            else:
+                kv = torch.cat((kv_c[:tokens], k_pe[:tokens]), dim=-1)
+            rows[:, 0] = kv
+        else:
+            staged = torch.arange(tokens, device=slots.device)
+            if is_ds_mla_cache(rows):
+                cache_ds_mla(kv_c[:tokens], k_pe[:tokens], rows, staged)
+            else:
+                ops.concat_and_cache_mla(
+                    kv_c[:tokens], k_pe[:tokens], rows, staged, "auto", self._k_scale
+                )
+        host.write_rows(staging[:, 0], slots)
+        hot = host.hot_rows.view(dtype)
+        if q.is_cuda and main.decode:
+            # One fixed-shape pass, so decode and verify stay graph-capturable.
+            state, acc = current_workspace_manager().get_simultaneous(
+                *self._decode_workspace_specs
+            )
+            latent = paged_attention_splitk(
+                q[:tokens],
+                hot,
+                host.gather_slots(indices),
+                counts,
+                sinks,
+                self.scaling,
+                state,
+                acc,
+                lse=lse,
+            )
+            return self._merge_dcp(latent, lse) if lse is not None else latent
+
+        latent = q.new_empty(
+            (tokens, q.shape[1], self.kv_lora_rank),
+            dtype=q.dtype if lse is None else torch.float32,
+        )
+
+        def attend(start: int, end: int, hot_ids: torch.Tensor) -> None:
+            if q.is_cuda:
+                latent[start:end] = self._prefill_aggregate(
+                    q[start:end],
+                    hot,
+                    hot_ids,
+                    counts[start:end],
+                    sinks,
+                    None if lse is None else lse[start:end],
+                    main.spans,
+                    start,
+                )
+            else:
+                latent[start:end] = paged_attention_torch(
+                    q[start:end],
+                    hot,
+                    hot_ids,
+                    counts[start:end],
+                    self.learnable_sink_param,
+                    self.scaling,
+                    self.kv_lora_rank,
+                )
+
+        for_each_slot_pass(host, indices, attend, single_pass=False)
+        return self._merge_dcp(latent, lse) if lse is not None else latent
 
     def _merge_dcp(self, latent: torch.Tensor, lse: torch.Tensor) -> torch.Tensor:
         assert self.dcp_group is not None
@@ -337,7 +484,7 @@ class HYV4FlashAttention(nn.Module):
         self,
         hidden_states: torch.Tensor,
         q_c: torch.Tensor,
-        positions: torch.Tensor,
+        rope_positions: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
         metadata: dict[str, FlashMetadata],
@@ -350,7 +497,7 @@ class HYV4FlashAttention(nn.Module):
             self.indexer(
                 hidden_states[:tokens],
                 q_c[:tokens],
-                positions[:tokens],
+                rope_positions[..., :tokens],
                 self.inv_freq,
                 cos[:tokens],
                 sin[:tokens],
@@ -358,17 +505,30 @@ class HYV4FlashAttention(nn.Module):
                 metadata[self.indexer.tail_cache.prefix],
                 indices,
             )
-        elif self.is_window_layer:
-            for begin, end, prefix, length in main.spans:
-                indices[begin:end] = window_indices(
-                    torch.arange(prefix, length, device=indices.device),
-                    self.window,
-                )
+        return self._eager_physical_slots(main, indices, page)
+
+    def _eager_physical_slots(
+        self,
+        main: FlashMetadata,
+        indices: torch.Tensor,
+        page: int,
+        skip_requests: set[int] | None = None,
+    ) -> torch.Tensor:
         # Both selectors return compact, increasing logical slots with -1 padding.
         # Translate in place using the main cache table (not the IndexPool table).
-        counts = torch.empty(tokens, dtype=torch.int32, device=indices.device)
-        for req, (begin, end, _, _) in enumerate(main.spans):
+        counts = torch.empty(
+            main.num_actual_tokens, dtype=torch.int32, device=indices.device
+        )
+        for req, (begin, end, prefix, length) in enumerate(main.spans):
+            if skip_requests is not None and req in skip_requests:
+                continue
             rows = indices[begin:end]
+            if self.is_window_layer:
+                rows.copy_(
+                    window_indices(
+                        torch.arange(prefix, length, device=indices.device), self.window
+                    )
+                )
             if self.dcp_group is not None:
                 # All complete groups and the open group start on rank zero.
                 logical = rows[:, self.dcp_rank :: self.dcp_world] // self.dcp_world
@@ -382,50 +542,140 @@ class HYV4FlashAttention(nn.Module):
 
         return counts
 
+    def _window_prefill_output(
+        self,
+        q_nope: torch.Tensor,
+        q_pe: torch.Tensor,
+        kv_c: torch.Tensor,
+        k_pe: torch.Tensor,
+        main: FlashMetadata,
+        prefill: set[int],
+    ) -> torch.Tensor:
+        tokens = main.num_actual_tokens
+        self._write_device_cache(
+            kv_c[:tokens], k_pe[:tokens], main.slot_mapping[:tokens]
+        )
+        out = q_nope.new_empty((tokens, self.num_local_heads, self.v_head_dim))
+        legacy = []
+        for req, span in enumerate(main.spans):
+            begin, end, _, _ = span
+            if req in prefill:
+                out[begin:end] = window_prefill(
+                    self,
+                    q_nope[begin:end],
+                    q_pe[begin:end],
+                    main.block_table[req],
+                    span,
+                )
+            else:
+                legacy.append(torch.arange(begin, end, device=out.device))
+
+        # DFly2 still consumes the selected physical slots from the target layer.
+        capture = self.selection_capture
+        if legacy or capture is not None:
+            cache = self.attn.kv_cache
+            indices = self.topk_indices_buffer[:tokens, : self.width]
+            counts = self._eager_physical_slots(
+                main, indices, cache.shape[1], prefill if capture is None else None
+            )
+            if capture is not None:
+                capture.record(self.layer_idx, indices, counts, main.query_start_loc)
+            if legacy:
+                # These requests used eager paged attention in a mixed batch
+                # before the split; keep that path and scatter the projected V.
+                rows = torch.cat(legacy)
+                out.index_copy_(
+                    0,
+                    rows,
+                    self._project_latent(
+                        paged_attention(
+                            self._latent_query(q_nope[rows], q_pe[rows]),
+                            cache,
+                            indices[rows],
+                            counts[rows],
+                            self.learnable_sink_param,
+                            self.scaling,
+                            self.kv_lora_rank,
+                        )
+                    ),
+                )
+        return out
+
+    def _latent_query(self, q_nope: torch.Tensor, q_pe: torch.Tensor) -> torch.Tensor:
+        kv_b = self.kv_b_proj.weight.view(self.num_local_heads, -1, self.kv_lora_rank)
+        w_uk = kv_b[:, : self.qk_nope_head_dim]
+        latent_q = torch.bmm(q_nope.transpose(0, 1), w_uk).transpose(0, 1)
+        return torch.cat((latent_q, q_pe), dim=-1)
+
+    def _project_latent(self, latent: torch.Tensor) -> torch.Tensor:
+        kv_b = self.kv_b_proj.weight.view(self.num_local_heads, -1, self.kv_lora_rank)
+        w_uv = kv_b[:, self.qk_nope_head_dim :]
+        return torch.bmm(latent.transpose(0, 1), w_uv.transpose(1, 2)).transpose(0, 1)
+
     def forward(
-        self, positions: torch.Tensor, hidden_states: torch.Tensor
+        self, rope_positions: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
         q_c = self.q_a_layernorm(self.q_a_proj(hidden_states)[0])
         q = self.q_b_proj(q_c)[0].view(-1, self.num_local_heads, self.qk_head_dim)
         kv = self.kv_a_proj_with_mqa(hidden_states)[0]
         kv_c, k_pe = kv.split((self.kv_lora_rank, self.qk_rope_head_dim), -1)
         kv_c = self.kv_a_layernorm(kv_c.contiguous())
-        cos, sin = rotary_phases(positions, self.inv_freq)
+        cos, sin = rotary_phases(rope_positions, self.inv_freq)
         q_nope, q_pe = q.split((self.qk_nope_head_dim, self.qk_rope_head_dim), -1)
         q_pe = apply_rotary(q_pe, cos[:, None], sin[:, None])
         k_pe = apply_rotary(k_pe, cos, sin)
-        kv_b = self.kv_b_proj.weight.view(self.num_local_heads, -1, self.kv_lora_rank)
-        w_uk, w_uv = kv_b.split((self.qk_nope_head_dim, self.v_head_dim), dim=1)
-        latent_q = torch.bmm(q_nope.transpose(0, 1), w_uk).transpose(0, 1)
-        q = torch.cat((latent_q, q_pe), dim=-1)
 
         metadata = cast(
             dict[str, FlashMetadata] | None, get_forward_context().attn_metadata
         )
-        tokens = 0 if metadata is None else metadata[self.attn.prefix].num_actual_tokens
-        if tokens:
-            assert metadata is not None
-            latent = self._aggregate(
-                q, kv_c, k_pe, hidden_states, q_c, positions, cos, sin, metadata
-            )
+        main = None if metadata is None else metadata[self.attn.prefix]
+        tokens = 0 if main is None else main.num_actual_tokens
+        if (
+            q.is_cuda
+            and self.is_window_layer
+            and self.qk_head_dim == self.v_head_dim == 256
+            and main is not None
+            and not main.decode
+            and getattr(self.attn, "host_history", None) is None
+            and (prefill := prefill_requests(main.spans, self.verify_rows))
+            and current_platform.is_device_capability(70, q.device.index)
+        ):
+            out = self._window_prefill_output(q_nope, q_pe, kv_c, k_pe, main, prefill)
+            if tokens < q.shape[0]:
+                out = torch.nn.functional.pad(out, (0, 0, 0, 0, 0, q.shape[0] - tokens))
         else:
-            # Profile runs have no bound cache or scheduled slots.
-            if metadata is None and q.is_cuda:
-                # Reserve decode scratch before sizing the KV cache.
-                current_workspace_manager().get_simultaneous(
-                    *self._decode_workspace_specs
+            q = self._latent_query(q_nope, q_pe)
+            if tokens:
+                assert metadata is not None
+                latent = self._aggregate(
+                    q,
+                    kv_c,
+                    k_pe,
+                    hidden_states,
+                    q_c,
+                    rope_positions,
+                    cos,
+                    sin,
+                    metadata,
                 )
-                if self.dcp_group is not None:
-                    self._profile_dcp(q)
-                if self.indexer is not None:
-                    self.indexer.profile(q)
-            latent = torch.zeros_like(latent_q)
-        if 0 < tokens < q.shape[0]:
-            latent = torch.nn.functional.pad(
-                latent, (0, 0, 0, 0, 0, q.shape[0] - tokens)
-            )
-        out = torch.bmm(latent.transpose(0, 1), w_uv.transpose(1, 2))
-        out = out.transpose(0, 1).reshape(-1, self.num_local_heads * self.v_head_dim)
+                if tokens < q.shape[0]:
+                    latent = torch.nn.functional.pad(
+                        latent, (0, 0, 0, 0, 0, q.shape[0] - tokens)
+                    )
+            else:
+                # Profile runs have no bound cache or scheduled slots.
+                if metadata is None and q.is_cuda:
+                    # Reserve decode scratch before sizing the KV cache.
+                    current_workspace_manager().get_simultaneous(
+                        *self._decode_workspace_specs
+                    )
+                    if self.dcp_group is not None:
+                        self._profile_dcp(q)
+                    if self.indexer is not None:
+                        self.indexer.profile(q)
+                latent = torch.zeros_like(q[..., : self.kv_lora_rank])
+            out = self._project_latent(latent)
+        out = out.reshape(-1, self.num_local_heads * self.v_head_dim)
         out = out * torch.sigmoid(self.linear_gate(hidden_states)[0])
         out = self.o_proj(out)[0]
         return self.post_proj_norm(out) if self.post_proj_norm is not None else out

@@ -125,7 +125,7 @@ __global__ __launch_bounds__(256, 1) void hcx_batch_kernel(Args a) {
           asm volatile("ld.volatile.global.v2.u32 {%0,%1}, [%2];"
                        : "=r"(u3), "=r"(e3)
                        : "l"(ar(g, rk) + (p3 * NC + i) * 256 + t));
-          if (clock64() - start > 4000000000LL) __trap();
+          if (clock64() - start > kPeerWaitCycles) __trap();
         } while (e1 != tag || e2 != tag || e3 != tag);
         const float x1 = __uint_as_float(u1), x2 = __uint_as_float(u2),
                     x3 = __uint_as_float(u3);

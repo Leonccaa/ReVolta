@@ -123,3 +123,45 @@ def test_tp_forward_zeroes_other_ranks_rows_across_the_split(
         on_host = torch.tensor(local_ids) >= device_rows
         assert (gathered_ids[False][on_host] < 0).all()
         assert (gathered_ids[True][~on_host] < 0).all()
+
+
+@pytest.mark.parametrize(("device_rows", "host_rows"), [(0, 6), (6, 0), (2, 4)])
+def test_unquantized_rows_match_the_regular_embedding(
+    monkeypatch, device_rows, host_rows
+):
+    # BF16 checkpoint rows are held in the model dtype (FP16 on SM70) and
+    # gathered without a scale; the result equals F.embedding on that table.
+    gen = torch.Generator().manual_seed(2)
+    checkpoint = torch.randn(device_rows + host_rows, DIM, generator=gen).bfloat16()
+    local = checkpoint.to(torch.float16)
+    device_table = local[:device_rows].contiguous()
+    host_table = local[device_rows:].contiguous()
+    layer = SimpleNamespace(
+        tp_size=1,
+        _accelerator_weight_ptrs={0: host_table.data_ptr()},
+        _device_table_ptr=device_table.data_ptr(),
+        _device_rows=device_rows,
+        _host_rows=host_rows,
+        _disk_rows=0,
+        embedding_dim=DIM,
+        _output_dtype=torch.float16,
+        weight_scale=None,
+        layer_name="ple",
+    )
+    layer.embedding_lookup = lambda ids, remote_rows=None: (
+        ple_layer.Qwen4ExpPinnedHostEmbedding.embedding_lookup(layer, ids, remote_rows)
+    )
+    monkeypatch.setattr(torch.accelerator, "current_device_index", lambda: 0)
+    monkeypatch.setattr(
+        ple_layer,
+        "get_forward_context",
+        lambda: SimpleNamespace(no_compile_layers={"ple": layer}),
+    )
+    monkeypatch.setattr(ple_layer, "tensor_model_parallel_all_reduce", lambda t: t)
+
+    ids = torch.tensor([[5, 0, 3], [1, 4, 2], [0, 5, 5]])
+    out = ple_layer.Qwen4ExpPinnedHostEmbedding.forward(layer, ids)
+
+    assert out.dtype == torch.float16
+    expected = torch.nn.functional.embedding(ids, local)
+    _assert_bitwise(out, expected)

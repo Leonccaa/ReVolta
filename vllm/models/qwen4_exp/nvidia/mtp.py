@@ -52,6 +52,8 @@ from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs.qwen4_exp import (
     Qwen4ExpTextConfig,
 )
+from vllm.triton_utils import tl, triton
+from vllm.utils.torch_utils import direct_register_custom_op
 
 from ..common.qsa_cache import qsa_draft_dcp_sharded
 from .hyperconnection import GatedResidual, HyperConnectionConfig
@@ -75,13 +77,102 @@ from .model import (
     _QWEN4_EXP_IGNORED_MISSING_SUFFIXES,
     Qwen4ExpDecoderLayer,
     Qwen4ExpMixtureOfExperts,
+    Qwen4ExpSparseMoeBlock,
     _make_qwen38_decode_compile_config,
 )
 from .sm70_fp16_gemv import enable_qwen38_sm70_fp16_gemv
 from .sm70_fp16_hc import enable_qwen38_sm70_fp16_fused_hc
+from .sm70_moe_decode import prepare_q8_draft_shared, register_q8_draft
 from .sm70_mtp_head import MTPQPN8LogitsProcessor
 
 logger = init_logger(__name__)
+
+
+@triton.jit
+def _mtp_gemma_rms_norm(row, weight, eps, width: tl.constexpr):
+    x = row.to(tl.float32)
+    y = x * tl.rsqrt(tl.sum(x * x, axis=0) / width + eps)
+    y += y * weight.to(tl.float32)
+    return y.to(row.dtype)
+
+
+@triton.jit
+def _qwen4_mtp_pre_fc_norms_kernel(
+    embed,
+    embed_stride,
+    hidden,
+    hidden_stride,
+    embed_weight,
+    hidden_weight,
+    embed_out,
+    hidden_out,
+    embed_eps,
+    hidden_eps,
+):
+    # Two-width split-output variant from vLLM #67725 via 1Cat-vLLM 27f3c70b49.
+    row = tl.program_id(0)
+    e = tl.arange(0, 2048)
+    h = tl.arange(0, 8192)
+    e_norm = _mtp_gemma_rms_norm(
+        tl.load(embed + row * embed_stride + e),
+        tl.load(embed_weight + e),
+        embed_eps,
+        2048,
+    )
+    h_norm = _mtp_gemma_rms_norm(
+        tl.load(hidden + row * hidden_stride + h),
+        tl.load(hidden_weight + h),
+        hidden_eps,
+        8192,
+    )
+    tl.store(embed_out + row * 2048 + e, e_norm)
+    tl.store(hidden_out + row * 8192 + h, h_norm)
+
+
+def _qwen4_mtp_pre_fc_norms(
+    embedding: torch.Tensor,
+    hidden: torch.Tensor,
+    embed_weight: torch.Tensor,
+    hidden_weight: torch.Tensor,
+    embed_eps: float,
+    hidden_eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    e, h = _qwen4_mtp_pre_fc_norms_fake(
+        embedding, hidden, embed_weight, hidden_weight, embed_eps, hidden_eps
+    )
+    _qwen4_mtp_pre_fc_norms_kernel[(embedding.shape[0],)](
+        embedding,
+        embedding.stride(0),
+        hidden,
+        hidden.stride(0),
+        embed_weight,
+        hidden_weight,
+        e,
+        h,
+        embed_eps,
+        hidden_eps,
+        num_warps=8,
+    )
+    logger.info_once("SM70 Qwen4 fused MTP pre-FC norms enabled.")
+    return e, h
+
+
+def _qwen4_mtp_pre_fc_norms_fake(
+    embedding: torch.Tensor,
+    hidden: torch.Tensor,
+    embed_weight: torch.Tensor,
+    hidden_weight: torch.Tensor,
+    embed_eps: float,
+    hidden_eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    return embedding.new_empty(embedding.shape), hidden.new_empty(hidden.shape)
+
+
+direct_register_custom_op(
+    op_name="qwen4_mtp_pre_fc_norms",
+    op_func=_qwen4_mtp_pre_fc_norms,
+    fake_impl=_qwen4_mtp_pre_fc_norms_fake,
+)
 
 
 def _remap_ignored_layers(
@@ -239,6 +330,7 @@ def resolve_mtp_expert_default(vllm_config: VllmConfig) -> None:
     checkpoint stores them as floating-point or block-FP8 tensors."""
     from vllm.model_executor.layers.quantization.awq import AWQConfig
     from vllm.model_executor.layers.quantization.awq_marlin import AWQMarlinConfig
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
     from vllm.model_executor.layers.quantization.modelopt import (
         ModelOptMixedPrecisionConfig,
         ModelOptQuantConfigBase,
@@ -296,6 +388,10 @@ def resolve_mtp_expert_default(vllm_config: VllmConfig) -> None:
                     prefix, quant.modules_to_not_convert, skip_with_substr=True
                 )
             }
+        elif isinstance(quant, Fp8Config) and quant.is_checkpoint_fp8_serialized:
+            # The experts a serialized FP8 checkpoint does not convert are
+            # floating-point tensors.
+            remaining = set()
         if remaining:
             return
     spec.mtp_expert_quantization = "q8_0"
@@ -393,6 +489,15 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             and (self.hc_count, self.hidden_size) == (4, 2560)
             and get_tp_hc_ll() is not None
         )
+        self._sm70_mtp_pre_fc_norms = (
+            envs.VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH
+            and not envs.VLLM_BATCH_INVARIANT
+            and (self.hc_count, self.hidden_size) == (4, 2048)
+            # The fused norms are replicated per rank: TP2 and TP4 match.
+            and vllm_config.parallel_config.tensor_parallel_size in (2, 4)
+            and model_config.dtype == torch.float16
+            and current_platform.is_device_capability(70)
+        )
 
         self.embed_tokens = VocabParallelEmbedding(self.vocab_size, self.hidden_size)
         draft_vllm_config = _make_draft_vllm_config(
@@ -445,7 +550,7 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
                     raise NotImplementedError("Qwen4Exp QSA supports DCP1 or DCP2")
                 # Draft graphs capture their own addresses; do not borrow the
                 # target's workspaces or overwrite the draft's top-k selection.
-                max_tokens = draft_vllm_config.scheduler_config.max_num_batched_tokens
+                max_tokens = draft_vllm_config.main_step_max_tokens()
                 dcp_local_indices_buffer = torch.empty(
                     max_tokens,
                     int(config.indexer_budget) + int(config.indexer_compress_ratio) - 1,
@@ -479,6 +584,9 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
                 )
                 for idx in range(self.num_mtp_layers)
             )
+            for layer in self.layers:
+                if isinstance(layer.mlp, Qwen4ExpSparseMoeBlock):
+                    register_q8_draft(layer.mlp, vllm_config)
 
         self.pre_fc_norm_embedding = GemmaRMSNorm(
             self.hidden_size, eps=config.rms_norm_eps
@@ -495,11 +603,12 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
             rms_norm_eps=config.rms_norm_eps,
             hc_per_branch_norm=True,
         )
-        self.hyper_connection_mixer = GatedResidual(
-            hc_config,
-            use_combine=False,
-            prefix=maybe_prefix(prefix, "hyper_connection_mixer"),
-        )
+        with set_current_vllm_config(draft_vllm_config, prefix=prefix):
+            self.hyper_connection_mixer = GatedResidual(
+                hc_config,
+                use_combine=False,
+                prefix=maybe_prefix(prefix, "hyper_connection_mixer"),
+            )
         self.make_empty_intermediate_tensors = make_empty_intermediate_tensors_factory(
             ["hidden_states"], self.hidden_size * self.hc_count
         )
@@ -556,14 +665,30 @@ class Qwen4ExpMultiTokenPredictor(nn.Module):
     def _project_inputs(
         self, inputs_embeds: torch.Tensor, hidden_states: torch.Tensor
     ) -> torch.Tensor:
-        inputs_embeds = self.fc_embedding(self.pre_fc_norm_embedding(inputs_embeds))
-        # Normalize the whole pre-final-mixer row across all HC streams.
-        hidden_states = hidden_states.view(
-            hidden_states.shape[0], self.hc_count, self.hidden_size
-        )
-        hidden_states = self.pre_fc_norm_hidden(hidden_states.flatten(-2)).view_as(
-            hidden_states
-        )
+        if (
+            self._sm70_mtp_pre_fc_norms
+            and is_sm70_decode_graph_compiling()
+            and 1 <= inputs_embeds.shape[0] <= 64
+        ):
+            inputs_embeds, hidden_states = torch.ops.vllm.qwen4_mtp_pre_fc_norms(
+                inputs_embeds,
+                hidden_states.view(-1, self.hc_count * self.hidden_size),
+                self.pre_fc_norm_embedding.weight,
+                self.pre_fc_norm_hidden.weight,
+                self.pre_fc_norm_embedding.variance_epsilon,
+                self.pre_fc_norm_hidden.variance_epsilon,
+            )
+            inputs_embeds = self.fc_embedding(inputs_embeds)
+            hidden_states = hidden_states.view(-1, self.hc_count, self.hidden_size)
+        else:
+            inputs_embeds = self.fc_embedding(self.pre_fc_norm_embedding(inputs_embeds))
+            # Normalize the whole pre-final-mixer row across all HC streams.
+            hidden_states = hidden_states.view(
+                hidden_states.shape[0], self.hc_count, self.hidden_size
+            )
+            hidden_states = self.pre_fc_norm_hidden(hidden_states.flatten(-2)).view_as(
+                hidden_states
+            )
         hidden_states = self.fc_hidden(hidden_states)
         # Add the embedding residual on the local feature shard before gather.
         if self._sm70_nvlink_mtp_fc_peer and use_sm70_decode_graph_semantics():
@@ -768,8 +893,12 @@ class Qwen4ExpMTP(nn.Module, SupportsPP, Qwen4ExpMixtureOfExperts):
         enable_qwen38_sm70_fp16_fused_hc(self, config_dtype, vllm_config)
         object.__setattr__(self, "_sm70_decode_graph_model", None)
 
-    def prepare_sm70_mtp_draft_head(self) -> None:
-        weight = self.lm_head.weight
+    def prepare_sm70_mtp_draft_head(self, static_draft_vocab=None) -> None:
+        # A static draft vocabulary keeps its reduced head in the same format.
+        head = (
+            self.lm_head if static_draft_vocab is None else static_draft_vocab.lm_head
+        )
+        weight = head.weight
         n, k = weight.shape
         if (
             not current_platform.is_device_capability(70)
@@ -780,6 +909,14 @@ class Qwen4ExpMTP(nn.Module, SupportsPP, Qwen4ExpMixtureOfExperts):
             return
         # The draft-only pack only replaces greedy top-1 selection; full
         # logits still use the shared FP16 head.
+        if static_draft_vocab is not None:
+            static_draft_vocab.logits_processor = MTPQPN8LogitsProcessor(
+                n, weight, hot_start=head.shard_indices.org_vocab_start_index
+            )
+            logger.info_once(
+                "SM70 greedy MTP static draft vocabulary QPN8 head enabled."
+            )
+            return
         self.logits_processor = MTPQPN8LogitsProcessor(self.config.vocab_size, weight)
         logger.info_once("SM70 greedy MTP draft QPN8 head enabled.")
 
@@ -798,6 +935,12 @@ class Qwen4ExpMTP(nn.Module, SupportsPP, Qwen4ExpMixtureOfExperts):
                 "supported draft shapes reuse the common FP16 GEMV/HC routes."
             )
         return True
+
+    def get_specialized_compilation_time(self) -> float:
+        model = self._sm70_decode_graph_model
+        if model is None:
+            return 0.0
+        return model.vllm_config.compilation_config.compilation_time
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.model.embed_input_ids(input_ids)
@@ -834,18 +977,29 @@ class Qwen4ExpMTP(nn.Module, SupportsPP, Qwen4ExpMixtureOfExperts):
         inputs_embeds: torch.Tensor | None = None,
         spec_step_idx: int = 0,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor] | IntermediateTensors:
-        backbone = self.model
         if envs.VLLM_SM70_QWEN38_DUAL_COMPILE and is_sm70_decode_graph_compiling():
             backbone = self._sm70_decode_graph_model
             if backbone is None:
                 raise RuntimeError("SM70 Qwen3.8 MTP decode compiler was not prepared")
-        return backbone(
+            return backbone(
+                input_ids,
+                positions,
+                hidden_states,
+                intermediate_tensors,
+                inputs_embeds,
+                spec_step_idx=spec_step_idx,
+            )
+        # Pass row_indices explicitly: an AOT-compiled backbone does not keep
+        # the default of a keyword-only parameter. The decode-graph wrapper
+        # above has no such parameter.
+        return self.model(
             input_ids,
             positions,
             hidden_states,
             intermediate_tensors,
             inputs_embeds,
             spec_step_idx=spec_step_idx,
+            row_indices=None,
         )
 
     def compute_logits(
@@ -894,6 +1048,9 @@ class Qwen4ExpMTP(nn.Module, SupportsPP, Qwen4ExpMixtureOfExperts):
             )
         )
         _validate_mtp_expert_weights_loaded(self, loaded_weights)
+        for layer in self.model.layers:
+            if isinstance(layer.mlp, Qwen4ExpSparseMoeBlock):
+                prepare_q8_draft_shared(layer.mlp)
         # Phase 2: an E4M3 main KV cache makes the drafter's QSA layer E4M3 too.
         # Finalize its calibrated k/v scales strictly from the checkpoint (no
         # runtime fallback; missing names are listed). No-op for FP16/BF16 caches

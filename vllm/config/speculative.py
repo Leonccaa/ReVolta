@@ -96,6 +96,7 @@ EagleModelTypes = Literal[
     DSparkModelTypes,
 ]
 SpeculativeMethod = Literal[
+    "dfly2",
     "ngram",
     "medusa",
     "mlp_speculator",
@@ -107,6 +108,16 @@ SpeculativeMethod = Literal[
 ]
 RejectionSampleMethod = Literal["standard", "synthetic"]
 DraftSampleMethod = Literal["greedy", "probabilistic"]
+
+
+def _dfly2_block_size(model: str) -> int:
+    """Block size (anchor + drafts) declared by a local DFly2 drafter."""
+    import json
+    import os
+
+    path = os.path.join(model, "config.json")
+    with open(path) as f:
+        return int(json.load(f)["block_size"])
 
 
 def _get_dflash2_checkpoint_draft_tokens(hf_config: Any) -> int | None:
@@ -300,8 +311,8 @@ class SpeculativeConfig:
     for draft token generation. Reduces communication from O(vocab_size) to
     O(2 * tp_size) per token. Only applies to greedy draft selection in
     non-tree speculation. ``None`` automatically enables the SM70
-    FP16 Qwen4Exp TP4 MTP route with greedy drafts. Explicit booleans override
-    automatic selection; other routes retain full-logits selection."""
+    FP16 Qwen4Exp MTP route with greedy drafts at any TP size above 1. Explicit booleans
+    override automatic selection; other routes retain full-logits selection."""
 
     # Ngram proposer configuration
     prompt_lookup_max: int | None = Field(default=None, ge=1)
@@ -1285,6 +1296,32 @@ class SpeculativeConfig:
             self.prompt_lookup_min = 0
             self.draft_model_config = self.target_model_config
             self.draft_parallel_config = self.target_parallel_config
+        elif self.method == "dfly2":
+            # The DFly2 drafter shares the target's embedding, LM head and KV
+            # cache; DFly2Speculator loads its own weights from `model`.
+            if self.model is None:
+                raise ValueError("method='dfly2' requires the drafter path in 'model'")
+            if self.draft_sample_method != "greedy":
+                # The drafter only emits argmax tokens and no draft
+                # distribution, so rejection sampling needs one-hot drafts.
+                raise ValueError("method='dfly2' supports draft_sample_method='greedy'")
+            if (
+                self.target_model_config is not None
+                and self.target_model_config.hf_text_config.model_type != "hy_v4_flash"
+            ):
+                raise ValueError("method='dfly2' requires a Hy4 Flash target")
+            block_size = _dfly2_block_size(self.model)
+            if self.num_speculative_tokens is None:
+                self.num_speculative_tokens = block_size - 1
+            elif self.num_speculative_tokens != block_size - 1:
+                raise ValueError(
+                    f"method='dfly2' drafts {block_size - 1} tokens per step "
+                    f"(block_size {block_size}); got {self.num_speculative_tokens}"
+                )
+            self.prompt_lookup_max = 0
+            self.prompt_lookup_min = 0
+            self.draft_model_config = self.target_model_config
+            self.draft_parallel_config = self.target_parallel_config
         elif self.method == "extract_hidden_states":
             from vllm.transformers_utils.configs.extract_hidden_states import (
                 ExtractHiddenStatesConfig,
@@ -1599,7 +1636,9 @@ class SpeculativeConfig:
             and draft_config is not None
             and draft_config.hf_config.architectures == ["Qwen4ExpMTP"]
             and draft_config.dtype == torch.float16
-            and self.draft_parallel_config.tensor_parallel_size == 4
+            # The cross-rank top-1 merge works for any TP size > 1; which TP
+            # sizes a model runs at is up to its ReVolta profile.
+            and self.draft_parallel_config.tensor_parallel_size > 1
             and current_platform.is_cuda()
             and current_platform.is_device_capability((7, 0))
         )

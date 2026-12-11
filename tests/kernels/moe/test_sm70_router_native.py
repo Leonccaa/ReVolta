@@ -25,6 +25,41 @@ def buffers(m):
     ]
 
 
+def test_e256_k8_four_row_plan_matches_padded_plan():
+    def routed(logits):
+        rows = logits.size(0)
+        slots = rows * 8
+        weights = logits.new_empty((rows, 8), dtype=torch.float32)
+        perm = logits.new_empty((slots,), dtype=torch.int32)
+        gids = torch.empty_like(perm)
+        offsets = perm.new_empty((slots + 1,))
+        torch.ops.vllm_sm70_router.select_and_plan_e256_k8(
+            weights, perm, gids, offsets, logits
+        )
+
+        torch.testing.assert_close(
+            perm.sort().values,
+            torch.arange(slots, device=perm.device, dtype=perm.dtype),
+        )
+        sorted_ids = gids.repeat_interleave(offsets.diff(), output_size=slots)
+        ids = torch.empty_like(perm).scatter_(0, perm.long(), sorted_ids)
+        return weights, ids.view(rows, 8)
+
+    gen = torch.Generator(device="cuda").manual_seed(89)
+    logits = torch.randn(4, 256, device="cuda", dtype=torch.float16, generator=gen)
+    weights, ids = routed(logits)
+    ref_weights, ref_ids = routed(torch.cat((logits, logits[:1])))
+    assert torch.equal(ids, ref_ids[:4])
+    assert torch.equal(weights, ref_weights[:4])
+
+    # Equal maxima from both halves must still rank by ascending expert id.
+    logits[:, 120:132] = 8.0
+    weights, ids = routed(logits)
+    ref_weights, ref_ids = routed(torch.cat((logits, logits[:1])))
+    assert torch.equal(ids, ref_ids[:4])
+    assert torch.equal(weights, ref_weights[:4])
+
+
 def control(logits, output):
     m = logits.size(0)
     if m > 16:
@@ -172,3 +207,122 @@ def test_fused_topk_native_route_for_verifier_rows(m, monkeypatch):
         atol=1e-6,
         rtol=0,
     )
+
+
+def e256_k8_reference(logits):
+    """Stable descending order (ties by ascending expert id) and FP32 softmax."""
+    ids = torch.argsort(logits.float(), dim=1, descending=True, stable=True)[:, :8]
+    return logits.float().gather(1, ids).softmax(1), ids.int()
+
+
+def skinny_plan_ids(perm, gids, offsets):
+    """Expert id of every original slot; the order inside a group is free."""
+    slots = perm.numel()
+    torch.testing.assert_close(
+        perm.sort().values,
+        torch.arange(slots, device=perm.device, dtype=perm.dtype),
+    )
+    sorted_ids = gids.repeat_interleave(offsets.diff(), output_size=slots)
+    return torch.empty_like(perm).scatter_(0, perm.long(), sorted_ids)
+
+
+@pytest.mark.parametrize("m", [9, 16, 17, 24, 32, 40, 41, 48, 64])
+def test_e256_k8_batch_plan_matches_torch_and_graph(m):
+    slots = m * 8
+    gen = torch.Generator(device="cuda").manual_seed(m)
+    logits = torch.empty(m, 256, device="cuda", dtype=torch.float16)
+    weights = logits.new_empty((m, 8), dtype=torch.float32)
+    perm = logits.new_empty((slots,), dtype=torch.int32)
+    gids = torch.empty_like(perm)
+    offsets = perm.new_empty((slots + 1,))
+
+    def run():
+        torch.ops.vllm_sm70_router.select_and_plan_e256_k8(
+            weights, perm, gids, offsets, logits
+        )
+
+    logits.normal_(generator=gen)
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for case in range(3):
+        logits.normal_(generator=gen)
+        if case == 1:
+            # Every row picks expert 77; other routes stay random.
+            logits[:, 77] = 20.0
+        elif case == 2:
+            # Equal maxima rank by ascending expert id.
+            logits[:, 120:132] = 8.0
+        for tensor in (weights, perm, gids, offsets):
+            tensor.fill_(-777)
+        graph.replay()
+        ref_weights, ref_ids = e256_k8_reference(logits)
+        groups = int((offsets.diff() > 0).sum())
+        assert int(offsets[0]) == 0 and int(offsets[groups]) == slots
+        assert torch.equal(
+            offsets[groups:], offsets.new_full((slots + 1 - groups,), slots)
+        )
+        assert torch.equal(gids[groups:], gids.new_zeros(slots - groups))
+        assert bool((gids[1:groups] > gids[: groups - 1]).all())
+        ids = skinny_plan_ids(perm, gids, offsets).view(m, 8)
+        assert torch.equal(ids, ref_ids), (m, case)
+        torch.testing.assert_close(weights, ref_weights)
+
+        # The first eight rows match the M8 instance on the same input.
+        head = logits[:8].clone()
+        w8 = head.new_empty((8, 8), dtype=torch.float32)
+        p8 = head.new_empty((64,), dtype=torch.int32)
+        g8 = torch.empty_like(p8)
+        o8 = p8.new_empty((65,))
+        torch.ops.vllm_sm70_router.select_and_plan_e256_k8(w8, p8, g8, o8, head)
+        assert torch.equal(weights[:8], w8), (m, case)
+        assert torch.equal(ids[:8], skinny_plan_ids(p8, g8, o8).view(8, 8))
+
+
+@pytest.mark.parametrize("m", [9, 16, 17, 24, 32, 40, 41, 48, 64])
+def test_e256_k8_dense_plan_matches_torch_and_graph(m):
+    slots = m * 8
+    gen = torch.Generator(device="cuda").manual_seed(100 + m)
+    logits = torch.empty(m, 256, device="cuda", dtype=torch.float16)
+    weights = logits.new_empty((m, 8), dtype=torch.float32)
+    offsets = logits.new_empty((257,), dtype=torch.int32)
+    input_rows = offsets.new_empty((slots,))
+    inverse = offsets.new_empty((slots,))
+
+    def run():
+        torch.ops.vllm_sm70_router.select_and_plan_e256_k8_dense(
+            weights, offsets, input_rows, inverse, logits
+        )
+
+    logits.normal_(generator=gen)
+    run()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        run()
+    for case in range(3):
+        logits.normal_(generator=gen)
+        if case == 1:
+            logits[:, 77] = 20.0
+        elif case == 2:
+            logits[:, 120:132] = 8.0
+        for tensor in (weights, offsets, input_rows, inverse):
+            tensor.fill_(-777)
+        graph.replay()
+        ref_weights, ref_ids = e256_k8_reference(logits)
+        torch.testing.assert_close(weights, ref_weights)
+        assert int(offsets[0]) == 0 and int(offsets[256]) == slots
+        assert torch.equal(
+            offsets.diff(), ref_ids.flatten().bincount(minlength=256).int()
+        ), (m, case)
+        assert torch.equal(
+            inverse.sort().values, torch.arange(slots, device="cuda", dtype=torch.int32)
+        )
+        assert torch.equal(
+            torch.searchsorted(offsets[1:], inverse, right=True).int(),
+            ref_ids.flatten(),
+        ), (m, case)
+        assert torch.equal(
+            input_rows[inverse.long()],
+            torch.arange(m, device="cuda", dtype=torch.int32).repeat_interleave(8),
+        )

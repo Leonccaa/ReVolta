@@ -10,6 +10,8 @@ from torch.nn import Parameter
 from vllm import _sm70_ops as sm70_ops
 from vllm import envs
 from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+from vllm.compilation.sm70_decode_graph import use_sm70_decode_graph_semantics
+from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe import (
     FusedMoEMethodBase,
@@ -185,6 +187,20 @@ class Fp8SM70MoEMethod(FusedMoEMethodBase):
         layer.num_experts = num_experts
         layer.orig_dtype = params_dtype
         layer.weight_block_size = self.weight_block_size
+        layer.sm70_fp8_fused_decode = (
+            envs.VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE
+            and self.use_batched_gemm
+            and not _legacy_single_token_compact_enabled()
+            and not self.compact_compare_reference
+            and layer.moe_config.tp_size == 4
+            and layer.expert_map is None
+            and self.moe.experts_per_token == 8
+            and (num_experts, hidden_size, intermediate_size_per_partition)
+            == (256, 2048, 128)
+            and layer.vllm_config.model_config.architecture.startswith(
+                ("Qwen4ExpFor", "Qwen4MoeFor")
+            )
+        )
 
         params_dtype = torch.float8_e4m3fn
         block_n, block_k = self.weight_block_size
@@ -269,6 +285,7 @@ class Fp8SM70MoEMethod(FusedMoEMethodBase):
                 w13[expert_id],
                 w13_scale[expert_id],
                 self.group_size,
+                interleave_gated_silu=layer.sm70_fp8_fused_decode,
             )
             w13_tm_weights.append(r13[0])
             w13_tm_scales.append(r13[1])
@@ -351,6 +368,8 @@ class Fp8SM70MoEMethod(FusedMoEMethodBase):
             "batched" if self.use_batched_gemm else "per-expert dense",
             num_experts,
         )
+        if layer.sm70_fp8_fused_decode:
+            logger.info_once("SM70 Qwen4 FP8 MoE fused decode candidate loaded.")
 
     @eager_break_during_capture
     def _dense_moe_gemm_out(
@@ -764,7 +783,13 @@ class Fp8SM70MoEMethod(FusedMoEMethodBase):
         self._compact_compare_reports += 1
 
     def _get_buffers(
-        self, layer: RoutedExperts, total_slots: int, num_tokens: int
+        self,
+        layer: RoutedExperts,
+        total_slots: int,
+        num_tokens: int,
+        *,
+        indexed_prefill: bool = False,
+        fused_prefill_w2: bool = False,
     ) -> dict[str, torch.Tensor]:
         if (
             total_slots <= layer._fp8_buf_max_slots
@@ -814,35 +839,17 @@ class Fp8SM70MoEMethod(FusedMoEMethodBase):
             sort_workspace = torch.empty(
                 sort_workspace_size, dtype=torch.int8, device=device
             )
-            active_expert_offsets = torch.arange(
-                total_slots + 1, dtype=torch.int32, device=device
-            )
         else:
             sort_workspace = layer._fp8_buf_sort_workspace
-            active_expert_offsets = layer._fp8_buf_active_expert_offsets[
-                : total_slots + 1
-            ]
-        return {
+        buffers = {
             "output": torch.empty(
                 num_tokens, hidden_size, dtype=torch.float16, device=device
-            ),
-            "permuted_input": torch.empty(
-                total_slots, hidden_size, dtype=torch.float16, device=device
             ),
             "intermediate": torch.empty(
                 total_slots,
                 layer.sm70_intermediate_size,
                 dtype=torch.float16,
                 device=device,
-            ),
-            "gate_up": torch.empty(
-                total_slots,
-                layer.sm70_w13_n_dim,
-                dtype=torch.float16,
-                device=device,
-            ),
-            "sorted_output": torch.empty(
-                total_slots, hidden_size, dtype=torch.float16, device=device
             ),
             "expert_offsets": torch.empty(
                 layer.sm70_num_experts + 1, dtype=torch.int32, device=device
@@ -873,7 +880,6 @@ class Fp8SM70MoEMethod(FusedMoEMethodBase):
             "topk_ids_for_sort": torch.empty(
                 total_slots, dtype=torch.int32, device=device
             ),
-            "active_expert_offsets": active_expert_offsets,
             "sorted_weights": layer._fp8_buf_sorted_weights,
             "broadcast_input_indices": layer._fp8_buf_broadcast_input_indices,
             "compact_w13_ptrs_w": layer._fp8_buf_compact_w13_ptrs_w,
@@ -885,6 +891,23 @@ class Fp8SM70MoEMethod(FusedMoEMethodBase):
             "empty_weight": layer._fp8_buf_empty_weight,
             "empty_scale": layer._fp8_buf_empty_scale,
         }
+        if not indexed_prefill:
+            buffers["active_expert_offsets"] = (
+                torch.arange(total_slots + 1, dtype=torch.int32, device=device)
+                if self.use_permute_with_scratch
+                else layer._fp8_buf_active_expert_offsets[: total_slots + 1]
+            )
+            buffers["permuted_input"] = torch.empty(
+                total_slots, hidden_size, dtype=torch.float16, device=device
+            )
+            buffers["gate_up"] = torch.empty(
+                total_slots, layer.sm70_w13_n_dim, dtype=torch.float16, device=device
+            )
+        if not fused_prefill_w2:
+            buffers["sorted_output"] = torch.empty(
+                total_slots, hidden_size, dtype=torch.float16, device=device
+            )
+        return buffers
 
     @property
     def supports_eplb(self) -> bool:
@@ -1055,14 +1078,75 @@ class Fp8SM70MoEMethod(FusedMoEMethodBase):
         num_tokens = x.shape[0]
         top_k = topk_ids.shape[1]
         total_slots = num_tokens * top_k
-        buffers = self._get_buffers(layer, total_slots, num_tokens)
+        qwen4_batched_tp = (
+            num_tokens > 1
+            and x.shape[1] == 2048
+            and layer.local_num_experts == 256
+            and layer.sm70_w2_k_dim == 128
+            and top_k == 8
+            and layer.expert_map is None
+        )
+        indexed_prefill = (
+            num_tokens >= 128
+            and qwen4_batched_tp
+            and layer.sm70_fp8_fused_decode
+            and layer.sm70_fp8_moe_permute_with_scratch
+            and x.is_contiguous()
+            and is_forward_context_available()
+            and get_forward_context().additional_kwargs.get("qsa_has_prefill", False)
+            and hasattr(torch.ops._moe_C, "moe_permute_metadata_with_scratch")
+            and hasattr(torch.ops._C, "fp8_moe_indexed_gated_w13_sm70_out")
+        )
+        fused_prefill_w2 = (
+            indexed_prefill
+            and num_tokens >= 1536
+            and not layer.sm70_fp8_moe_batched_w2_per_expert_dispatch
+            and topk_weights.is_contiguous()
+            and hasattr(torch.ops._C, "qwen4_fp8_m64_w2_prefill_sm70_out")
+        )
+        if indexed_prefill:
+            buffers = self._get_buffers(
+                layer,
+                total_slots,
+                num_tokens,
+                indexed_prefill=True,
+                fused_prefill_w2=fused_prefill_w2,
+            )
+        else:
+            buffers = self._get_buffers(layer, total_slots, num_tokens)
         output = buffers["output"]
-        output.zero_()
+        # Unpermute writes the entire output for the multi-row TP route.
+        if not qwen4_batched_tp:
+            output.zero_()
         if total_slots == 0:
             return output
 
-        topk_ids_i32 = buffers["topk_ids"]
-        topk_ids_i32.copy_(topk_ids, non_blocking=True)
+        dense_permute = (
+            qwen4_batched_tp
+            and num_tokens <= 16
+            and layer.sm70_fp8_moe_permute_with_scratch
+            and x.is_contiguous()
+            and topk_ids.is_contiguous()
+            and hasattr(torch.ops._C, "qwen38_moe_permute_dense_sm70_out")
+        )
+        fused_w13 = (
+            layer.sm70_fp8_fused_decode
+            and 4 <= num_tokens <= 16
+            and use_sm70_decode_graph_semantics()
+        )
+        indexed_w13 = (
+            fused_w13
+            and dense_permute
+            and hasattr(torch.ops._C, "fp8_moe_indexed_gated_w13_sm70_out")
+        )
+        topk_ids_i32 = topk_ids
+        if not dense_permute and not (
+            qwen4_batched_tp
+            and topk_ids.dtype == torch.int32
+            and topk_ids.is_contiguous()
+        ):
+            topk_ids_i32 = buffers["topk_ids"]
+            topk_ids_i32.copy_(topk_ids, non_blocking=True)
         if (
             num_tokens == 1
             and layer.sm70_fp8_moe_batched_gemm
@@ -1200,8 +1284,47 @@ class Fp8SM70MoEMethod(FusedMoEMethodBase):
                     output,
                 )
             return output
-        if layer.sm70_fp8_moe_permute_with_scratch:
-            buffers["permuted_idx"].fill_(total_slots)
+        if indexed_w13:
+            torch.ops._C.qwen4_fp8_moe_indexed_plan_sm70_out(
+                topk_ids,
+                buffers["expert_offsets"],
+                buffers["sorted_row_idx"],
+                buffers["inv_permuted_idx"],
+            )
+        elif dense_permute:
+            torch.ops._C.qwen38_moe_permute_dense_sm70_out(
+                x,
+                topk_ids,
+                buffers["permuted_input"],
+                buffers["expert_offsets"],
+                buffers["sorted_row_idx"],
+                buffers["inv_permuted_idx"],
+            )
+            _log_runtime_route_once("SM70 Qwen4 FP8 fused dense MoE permute enabled.")
+        elif indexed_prefill:
+            torch.ops._moe_C.moe_permute_metadata_with_scratch(
+                x,
+                topk_ids_i32,
+                buffers["token_expert_indices"],
+                None,
+                layer.global_num_experts,
+                layer.local_num_experts,
+                top_k,
+                buffers["expert_offsets64"],
+                buffers["inv_permuted_idx"],
+                buffers["permuted_idx"],
+                buffers["sorted_expert_ids"],
+                buffers["sort_workspace"],
+                buffers["permuted_experts_id"],
+                buffers["sorted_row_idx"],
+                buffers["topk_ids_for_sort"],
+            )
+            _log_runtime_route_once(
+                "SM70 Qwen4 FP8 MoE indexed W13 with fused SwiGLU prefill enabled."
+            )
+        elif layer.sm70_fp8_moe_permute_with_scratch:
+            if not qwen4_batched_tp:
+                buffers["permuted_idx"].fill_(total_slots)
             torch.ops._moe_C.moe_permute_with_scratch(
                 x,
                 topk_ids_i32,
@@ -1233,7 +1356,10 @@ class Fp8SM70MoEMethod(FusedMoEMethodBase):
                 buffers["inv_permuted_idx"],
                 buffers["permuted_idx"],
             )
-        buffers["expert_offsets"].copy_(buffers["expert_offsets64"], non_blocking=True)
+        if not dense_permute:
+            buffers["expert_offsets"].copy_(
+                buffers["expert_offsets64"], non_blocking=True
+            )
 
         route_plan = select_sm70_quantized_moe_route(
             batched_enabled=layer.sm70_fp8_moe_batched_gemm,
@@ -1245,14 +1371,31 @@ class Fp8SM70MoEMethod(FusedMoEMethodBase):
             w2_per_expert_dispatch=(layer.sm70_fp8_moe_batched_w2_per_expert_dispatch),
         )
 
-        if route_plan.w13 == Sm70MoeStageRoute.PER_EXPERT_DISPATCH:
+        if fused_w13:
+            _log_runtime_route_once("SM70 Qwen4 FP8 MoE fused W13 SwiGLU enabled.")
+        w13_output = (
+            buffers["intermediate"]
+            if fused_w13 or indexed_prefill
+            else buffers["gate_up"]
+        )
+        if indexed_w13 or indexed_prefill:
+            torch.ops._C.fp8_moe_indexed_gated_w13_sm70_out(
+                w13_output,
+                x,
+                buffers["sorted_expert_ids" if indexed_prefill else "sorted_row_idx"],
+                buffers["expert_offsets"],
+                layer.w13_strided_ptrs_w,
+                layer.w13_strided_ptrs_s,
+                route_plan.w13 == Sm70MoeStageRoute.PER_EXPERT_DISPATCH,
+            )
+        elif route_plan.w13 == Sm70MoeStageRoute.PER_EXPERT_DISPATCH:
             _log_runtime_route_once(
                 "SM70 FP8 MoE batched W13 using per-expert dispatch "
                 "selection (experts=%d).",
                 layer.sm70_num_experts,
             )
             sm70_ops.fp8_moe_gemm_sm70_per_expert_dispatch_out(
-                buffers["gate_up"],
+                w13_output,
                 buffers["permuted_input"],
                 buffers["expert_offsets"],
                 layer.w13_strided_ptrs_w,
@@ -1261,11 +1404,11 @@ class Fp8SM70MoEMethod(FusedMoEMethodBase):
                 layer.sm70_w13_k_dim,
                 layer.sm70_w13_n_dim,
                 self.group_size,
-                False,
+                fused_w13,
             )
         elif route_plan.w13 == Sm70MoeStageRoute.BATCHED:
             sm70_ops.fp8_moe_gemm_sm70_out(
-                buffers["gate_up"],
+                w13_output,
                 buffers["permuted_input"],
                 buffers["expert_offsets"],
                 layer.w13_strided_ptrs_w,
@@ -1274,7 +1417,7 @@ class Fp8SM70MoEMethod(FusedMoEMethodBase):
                 layer.sm70_w13_k_dim,
                 layer.sm70_w13_n_dim,
                 self.group_size,
-                False,
+                fused_w13,
             )
         else:
             _log_runtime_route_once(
@@ -1293,7 +1436,37 @@ class Fp8SM70MoEMethod(FusedMoEMethodBase):
                 layer.sm70_w13_n_dim,
                 self.group_size,
             )
-        torch.ops._C.silu_and_mul(buffers["intermediate"], buffers["gate_up"])
+        if not (fused_w13 or indexed_prefill):
+            if layer.sm70_fp8_fused_decode:
+                sm70_ops.silu_and_mul_interleaved(
+                    buffers["intermediate"], buffers["gate_up"]
+                )
+            else:
+                torch.ops._C.silu_and_mul(buffers["intermediate"], buffers["gate_up"])
+        if fused_prefill_w2:
+            torch.ops._C.qwen4_fp8_m64_w2_prefill_sm70_out(
+                output,
+                buffers["intermediate"],
+                buffers["expert_offsets"],
+                buffers["permuted_idx"],
+                topk_weights,
+                layer.w2_tm_weight,
+                layer.w2_tm_scales,
+            )
+            _log_runtime_route_once("SM70 Qwen4 FP8 MoE M64 W2 reduce prefill enabled.")
+            return output
+        if fused_w13 and hasattr(torch.ops._C, "fp8_moe_w2_batch_reduce_sm70_out"):
+            torch.ops._C.fp8_moe_w2_batch_reduce_sm70_out(
+                output,
+                buffers["intermediate"],
+                layer.w2_tm_weight,
+                layer.w2_tm_scales,
+                buffers["expert_offsets"],
+                buffers["inv_permuted_idx"],
+                topk_weights,
+            )
+            _log_runtime_route_once("SM70 Qwen4 FP8 MoE fused W2 reduce enabled.")
+            return output
         if route_plan.w2 == Sm70MoeStageRoute.PER_EXPERT_DISPATCH:
             _log_runtime_route_once(
                 "SM70 FP8 MoE batched W2 using per-expert dispatch "
@@ -1342,7 +1515,7 @@ class Fp8SM70MoEMethod(FusedMoEMethodBase):
             buffers["sorted_output"],
             topk_weights,
             buffers["inv_permuted_idx"],
-            buffers["expert_offsets64"],
+            None if dense_permute else buffers["expert_offsets64"],
             top_k,
             output,
         )

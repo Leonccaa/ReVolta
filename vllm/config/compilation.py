@@ -741,6 +741,12 @@ class CompilationConfig:
     """time taken for compilation"""
     encoder_compilation_time: float = field(default=0.0, init=False)
     """time taken for multimodal encoder compilation"""
+    inductor_compile_config_defaults: set[str] = Field(
+        default_factory=set, init=False, exclude=True
+    )
+    """Keys of `inductor_compile_config` filled in by default rather than set by
+    the user; platform policies may replace these but keep explicit values.
+    Internal: not serialized or shown."""
 
     static_forward_context: dict[str, Any] = field(default_factory=dict, init=False)
     """Per-model forward context
@@ -772,6 +778,7 @@ class CompilationConfig:
         "vllm::qwen_gdn_attention_core_spec_commit",
         "vllm::qwen_gdn_attention_core_context",
         "vllm::qwen_gdn_attention_core_003_spec",
+        "vllm::qwen_gdn_attention_core_fused_norm",
         "vllm::qwen_gdn_full_forward",
         "vllm::qwen_gdn_input_projection_core",
         "vllm::qwen_gdn_input_projection",
@@ -805,6 +812,7 @@ class CompilationConfig:
             "traced_files",
             "compilation_time",
             "encoder_compilation_time",
+            "inductor_compile_config_defaults",
             "static_forward_context",
             "pass_config",  # handled separately below
             "dynamic_shapes_config",  # handled separately below
@@ -989,6 +997,7 @@ class CompilationConfig:
             # qk-rope when query and key have different shapes.
             self.inductor_compile_config["combo_kernels"] = True
             self.inductor_compile_config["benchmark_combo_kernel"] = True
+            self.inductor_compile_config_defaults.add("benchmark_combo_kernel")
 
         if self.use_inductor_graph_partition and not is_torch_equal_or_newer(
             "2.9.0.dev"

@@ -244,6 +244,24 @@ def test_qwen38_indexed_prefill_is_default_on_and_exact_shape_only(monkeypatch):
     assert not _use_qwen38_indexed_prefill(layer, x, topk_ids)
 
 
+def test_qwen4_indexed_prefill_uses_its_tp4_geometry(monkeypatch):
+    layer = SimpleNamespace(
+        moe_config=_qwen4_moe_contract(),
+        sm70_nvfp4_num_experts=256,
+        sm70_nvfp4_hidden_size=2048,
+        sm70_nvfp4_intermediate_size=128,
+        sm70_nvfp4_top_k=8,
+    )
+    x = torch.empty(3344, 2048, dtype=torch.float16)
+    topk_ids = torch.empty(3344, 8, dtype=torch.int32)
+    monkeypatch.delenv("VLLM_SM70_NVFP4_QWEN38_MOE_INDEXED_PREFILL", raising=False)
+    monkeypatch.delenv("VLLM_SM70_NVFP4_MOE_GROUPED_PREFILL", raising=False)
+    assert _use_qwen38_indexed_prefill(layer, x, topk_ids)
+    assert not _use_qwen38_indexed_prefill(layer, x[:16], topk_ids[:16])
+    monkeypatch.setenv("VLLM_SM70_NVFP4_QWEN38_MOE_INDEXED_PREFILL", "0")
+    assert not _use_qwen38_indexed_prefill(layer, x, topk_ids)
+
+
 @pytest.mark.parametrize("tokens", (2, 4, 8, 16))
 def test_qwen38_qpn_batch_decode_defaults_on_and_is_shape_gated(monkeypatch, tokens):
     layer = SimpleNamespace(
@@ -464,11 +482,11 @@ def _meta_layer() -> SimpleNamespace:
 
 def test_nvfp4_moe_weight_layout_is_explicit():
     layer = _meta_layer()
-    _validate_weight_layout(layer)
+    _validate_weight_layout(layer, checkpoint_format="modelopt")
 
     layer.w2_weight = torch.empty(256, 2048, 32, dtype=torch.uint8, device="meta")
     with pytest.raises(ValueError, match="w2_weight"):
-        _validate_weight_layout(layer)
+        _validate_weight_layout(layer, checkpoint_format="modelopt")
 
 
 def test_nvfp4_sm70_moe_owns_routing_without_generic_modular_wrapper():
@@ -635,6 +653,10 @@ def test_mixed_w4a16_moe_requires_turbomind_on_sm70():
     with (
         patch.object(modelopt, "RoutedExperts", FakeRoutedExperts),
         patch.object(sm70_tm, "is_exact_sm70_cuda_platform", return_value=True),
+        # On an SM70 GPU the Skinny backend would admit this shape first.
+        patch.object(
+            modelopt, "_sm70_moe_backend_requested_explicitly", return_value=False
+        ),
         patch.object(sm70_tm, "should_use_nvfp4_moe_turbomind", return_value=False),
         pytest.raises(NotImplementedError, match="TurboMind"),
     ):
@@ -653,6 +675,9 @@ def test_pure_nvfp4_qwen4_moe_uses_turbomind_w4a16_on_sm70():
     with (
         patch.object(modelopt, "RoutedExperts", FakeRoutedExperts),
         patch.object(sm70_tm, "is_exact_sm70_cuda_platform", return_value=True),
+        patch.object(
+            modelopt, "_sm70_moe_backend_requested_explicitly", return_value=False
+        ),
         patch.object(sm70_tm, "should_use_nvfp4_moe_turbomind", return_value=True),
     ):
         method = config.get_quant_method(

@@ -166,9 +166,40 @@ Start from the [reference launch](getting-started.md) and replace `--kernel-conf
 
 Give the container a `--shm-size` larger than the store. At startup each worker logs the Host KV plan with the pool sizes and how many full-length requests fit; the engine refuses to start, and says what to change, if one request of `--max-model-len` does not fit. Requirements, the SSD tier and every setting: [KV offload: Host KV](kv-offload.md#host-kv-long-context) and the [reference](kv-offload-reference.md).
 
+## INT8 index keys (0.2.1)
+
+On NVIDIA SM70 the compressed index keys of the QSA layers are stored as INT8 by default ([#414](https://github.com/Leonccaa/ReVolta/pull/414)). Each 128-wide key becomes a 132-byte row: 128 signed codes and one FP32 scale (`absmax / 127`). The readers dequantize to FP16 before the unchanged scoring. The index pages shrink by about 48%, so in Host KV mode the GPU history segment holds about **1.8 times as many blocks** in the same memory. The raw key ring and the main K/V are unchanged.
+
+Offline on real queries and keys (12 prompts from 8K to 989K tokens, all 12 QSA layers), top-k recall at decode was 0.994 on average (p1 0.984, minimum 0.982), and the groups that flipped were almost all at the selection boundary. End to end, 10 of 11 greedy prompts matched and the mean KL stayed at or below 0.013. Set `"qsa_index_int8": false` in `--kernel-config` to keep FP16 index pages. The page format is part of the SSD page identity: pages written in one format are not read back by a launch that uses the other.
+
+## 16 concurrent sessions
+
+For 16 concurrent requests with Host KV, use `--max-num-seqs 16`, `"num_speculative_tokens": 5` in `--speculative-config` (the reference launch uses 4, which caps the schedule's 5 at 4) and the MTP schedule `"num_speculative_tokens_per_batch_size": [[1,3,5],[4,8,3],[9,16,3]]`. Measurements and trade-offs: [Performance](performance.md#16-concurrent-requests).
+
+## DCP1 replica dedup
+
+With decode context parallel 1 (DCP1) and a tensor-parallel size of twice the model's KV heads, every KV head is held by two ranks, and both write the same main K/V to the host store. Replica dedup lets the two ranks share one half-row host copy of the target's main K/V instead of each keeping a full row ([#495](https://github.com/Leonccaa/ReVolta/pull/495)). MTP draft data stays private to each rank, and recurrent-state pages keep full rows.
+
+- **When it applies:** Host KV with `main_kv_placement: "host"` (the default), DCP1, and tensor parallel equal to twice the KV heads, for example TP4 with Qwen3.8 Flash-Next or Qwen4-35B-A3B. Other configurations, including the TP4 + DCP2 forms in the [support matrix](known-limits.md#support-matrix), are not affected.
+- **Default:** on. Set `"host_kv_dedup_replicas": false` inside `long_context_kv` in `--kernel-config` to keep full rows per rank.
+- **Capacity:** on the same host budget the store holds more main K/V tokens: 7,002,128 instead of 3,994,752 for Qwen3.8 Flash-Next with 107 GiB (+75%), and 4,593,520 instead of 2,823,648 for Qwen4-35B-A3B with 64 GiB (+63%). Sixteen 1M-token Qwen4-35B-A3B sessions need a store of at least about 215 GiB, which leaves almost no spare pages; 240 GiB is comfortable.
+- **Speed:** decode at 1, 4 and 8 requests was within run-to-run noise of full rows.
+- **SSD tier:** the setting changes the persistent page layout. Pages written with the other setting are not read back, and the new pages go to a new subdirectory of `root_dir`. After switching, remove the old subdirectories or point `root_dir` at an empty directory; until then they count as old-namespace orphan bytes and use quota.
+- **Validated:** four V100 32 GB GPUs, TP4 DCP1 with INT8 Host KV, on PCIe: Qwen3.8 Flash-Next and Qwen4-35B-A3B with decode speed, GSM8K, needle retrieval and full-length concurrent decode, and with SSD read-back after a host-pool eviction and after a restart (outputs token-exact against the first answers). Qwen4-35B-A3B (MTP3) on NVLink with decode speed, GSM8K, needle retrieval and host-page reuse. Qwen3.8 Flash-Next was not run on NVLink with dedup; the setting changes only the host storage layout, not the GPU interconnect path.
+
+## Qwen4-35B-A3B
+
+Host KV also serves Qwen4-35B-A3B: TP4 with DCP1 or DCP2 is supported, TP2 runs but is not optimized. Which weight and KV formats were run in each form is in the table there. How to turn it on, which configurations were tested and what they measured: [Qwen4-35B-A3B: Host KV](qwen4-35b-a3b.md#host-kv).
+
+## Shutdown order
+
+With Host KV, a stop first drains requests and the Host KV traffic, then shuts the scheduler down, which runs the final SSD flush, publishes the pages atomically and closes the pool, and only then stops the executor ([#415](https://github.com/Leonccaa/ReVolta/pull/415)). Releasing a large registered host pool can take longer than the shutdown budget; it used to run inside that budget and could skip the final flush. The executor is always stopped afterwards, also when the flush times out. With `--shutdown-timeout 0` requests are aborted and the final flush is skipped, as before. A real Host KV + SSD stop and the read-back after a restart were not run for this change. See [Shutdown and diagnostics](configuration.md#shutdown-and-diagnostics).
+
 ## Limits in 0.2.0
 
-- With FP16 main K/V in Host KV mode, decode reads the hot pages with the generic Triton reader; the native reader that 0.2.0 adds for Host KV covers INT8 only. In the 0.2.0 NVLink test FP16 Host KV took 0.8–2.9 ms more per round than INT8 and held half the tokens, so keep the INT8 default.
+- With FP16 main K/V in Host KV mode, 0.2.0 read the hot pages with the generic Triton reader; the native reader it added for Host KV covered INT8 only. In the 0.2.0 NVLink test FP16 Host KV took 0.8–2.9 ms more per round than INT8 and held half the tokens, so keep the INT8 default.
+- A public 1M-context report compared the two Host KV formats in 0.2.0 on one NVLink machine: the same launch with `--kv-cache-dtype` and the host pool size changed together (192 GiB INT8 against 384 GiB FP16) ([#398](https://github.com/Leonccaa/ReVolta/issues/398)). Against the INT8 run, FP16's output throughput came in 9.9–11.5% lower at concurrency 1, 4 and 8 and level at 2 (195.0 against 194.3 tok/s). On long requests FP16 took longer: 40.7 s against 29.3 s on a 211K five-needle retrieval (+39%), 241.0 s against 160.1 s on a 978,264-token request (+51%). Half the host memory held a pool that was close, not equal: 14,363,232 host tokens in 191.98 GiB of INT8 against 15,016,768 in 383.98 GiB of FP16. FP16 accepted 1.6 percentage points more draft tokens (48.1% against 46.5%); that report observed no answer-quality difference.
+- Since 0.2.1 the FP16 hot pool is read with the native paged H12 reader by default ([#400](https://github.com/Leonccaa/ReVolta/pull/400), [#406](https://github.com/Leonccaa/ReVolta/pull/406)); `"sm70_qsa_paged_fp16_h12": false` in `--kernel-config` turns it off. The target layer admits it only on a V100 under Model Runner V2, TP4 with main K/V sharded over DCP2, an FP16 model and `--kv-cache-dtype float16`; a launch that keeps the reference `--kv-cache-dtype auto` resolves to INT8 and uses the INT8 reader. Reader alone on one V100 at 8K–128K, against the Triton FP16 reader: 3.1–3.4× faster. On 4×V100 PCIe (TP4/DCP2), same window, option off against on, time per round with FP16 Host KV fell from 25.21 to 24.44 ms at 32K and from 25.08 to 24.09 ms at 128K (NVFP4 + MTP5), and from 25.98 to 24.80 ms and 25.50 to 24.36 ms (AWQ + DFlash2). Prefill was unchanged. INT8 stays the default choice.
 - Host KV with DFlash2 is supported but was not tested separately in the 0.2.0 acceptance.
 - Reading Host KV pages back from SSD after a restart was not measured in the 0.2.0 acceptance.
 - Changing `qsa_dcp_index_shard` changes the page layout; SSD pages written with the other value are not read back.

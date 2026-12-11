@@ -14,7 +14,7 @@ from vllm.models.qwen4_exp.nvidia.host_kv.history import (
     HostHistoryStore,
 )
 from vllm.models.qwen4_exp.nvidia.host_kv.staged_write import plan_write, prefill_slots
-from vllm.v1.kv_offload.host.region import HostRegionLayout
+from vllm.v1.kv_offload.host.region import HostRegionLayout, HostRegionOwner
 
 
 @pytest.mark.parametrize("dtype", [torch.uint8, torch.float16])
@@ -43,7 +43,7 @@ def test_staged_host_hot_and_neighbor_bytes(dtype, rank, chunk):
     try:
         for enabled in (False, True):
             layout = HostRegionLayout(uuid4().hex, 8, 2, shape.page_bytes, (96,))
-            owners.append(layout.open(None))
+            owners.append(HostRegionOwner(layout))
             store = HostHistoryStore(
                 replace(shape, staged_writethrough=enabled),
                 ["a", "b"],
@@ -214,7 +214,7 @@ def _planar_prefill_roundtrip(device, rank):
         staged_writethrough=True,
     )
     layout = HostRegionLayout(uuid4().hex, 8, 2, shape.page_bytes, (96,))
-    owner = layout.open(None)
+    owner = HostRegionOwner(layout)
     store = HostHistoryStore(
         shape, ["a", "b"], device=device, region_layout=layout, rank=rank
     )

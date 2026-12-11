@@ -12,8 +12,12 @@ window split.
 
 import dataclasses
 import functools
+import math
 import os
 import random
+import sys
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -32,6 +36,9 @@ from vllm.models.qwen4_exp.nvidia.host_kv.planning import (
     union_bound,
     union_fast_path,
     union_window_groups,
+)
+from vllm.models.qwen4_exp.nvidia.ops.qsa import (
+    qsa_dcp_sparse_paged_attention_sm70_grouped_page4,
 )
 
 from .test_host_kv_forward import Arms, _trace
@@ -97,17 +104,115 @@ def test_forward_union_matches_gpu_arm_for_every_window_split(
     assert stats["windows"] + stats["l3_groups"] >= 2
 
 
-@pytest.mark.parametrize("dcp", [(1, 0), (2, 1)])
-@pytest.mark.parametrize("groups", [None, 1, 2])
-def test_forward_union_split_k_with_windows(monkeypatch, dcp, groups):
+@pytest.mark.parametrize(
+    "dcp,groups,heads,dim",
+    [(dcp, groups, 2, 16) for dcp in ((1, 0), (2, 1)) for groups in (None, 1, 2)],
+)
+def test_forward_union_split_k_with_windows(monkeypatch, dcp, groups, heads, dim):
     # top-k 32: split-K + merge depend on the row count. The passes arm
     # needs one pass to match; the union arm keeps the full shape, so any
     # window split matches as long as no eight-row group falls back (L3).
     if groups is not None:
         _sweep(monkeypatch, groups)
-    arms = UnionArms(e4m3=True, topk=32, rows_per_pass=9, dcp=dcp)
+    arms = UnionArms(e4m3=True, topk=32, rows_per_pass=9, dcp=dcp, heads=heads, dim=dim)
     _trace(arms)
     assert arms.store.union_stats["l3_groups"] == 0
+
+
+@pytest.mark.parametrize(
+    "rows,heads,dtype,slice_heads,width",
+    [
+        (256, 8, "float16", 4, 1026),
+        # Interleave 4 leaves all 2051 columns live; the planner reads 2048.
+        (256, 8, "float16", 0, 2051),
+        (256, 8, "fp8_e4m3", 0, 1026),
+        (256, 8, "fp8_per_token_head", 0, 1026),
+        (255, 8, "float16", 0, 1026),
+        (256, 6, "auto", 6, 1026),
+        (256, 6, "fp8_e4m3", 6, 1026),
+        (256, 12, "float16", 6, 1026),
+        (256, 12, "fp8_e4m3", 6, 1026),
+    ],
+)
+def test_dcp_grouped_prefill_head_slices(
+    monkeypatch, rows, heads, dtype, slice_heads, width
+):
+    from vllm.models.qwen4_exp.nvidia.ops import qsa as ops
+    from vllm.models.qwen4_exp.nvidia.ops import qsa_int8
+
+    calls: list[str | tuple[torch.Size, str]] = []
+
+    def plan(_ids, _table, _reqs, _pos, _seq_lens, pages, masks, lengths, *args):
+        calls.append("plan")
+        pages.fill_(1)
+        masks.fill_(1)
+        lengths.fill_(1)
+
+    def forward(q, _k, _v, out, _pages, _masks, _lengths, lse, _scale, cache, *args):
+        calls.append((q.shape, cache))
+        out.copy_(q)
+        lse.copy_(q[..., 0])
+
+    native = SimpleNamespace(
+        grouped_sparse_page4_abi_version=lambda: 2,
+        grouped_sparse_page4_plan_fwd=plan,
+        grouped_sparse_page4_fwd=forward,
+    )
+    sm70 = SimpleNamespace(is_device_capability=(70).__eq__)
+    monkeypatch.setattr(ops, "current_platform", sm70)
+    monkeypatch.setattr(ops, "_SM70_QSA_XQA_PAGE4", True)
+    monkeypatch.setattr(ops, "_SM70_QSA_GROUPED_PAGE4", True)
+    monkeypatch.setattr(ops, "_SM70_QSA_GROUPED_PAGE4_WORKSPACES", {})
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda device: SimpleNamespace(cuda_stream=0)
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "flash_attn_v100.flash_attn_interface",
+        SimpleNamespace(flash_attn_v100_cuda=native),
+    )
+    planar_grouped = Mock(side_effect=AssertionError("unexpected planar grouped route"))
+    monkeypatch.setattr(qsa_int8, "native_grouped", planar_grouped)
+    query = torch.arange(heads, dtype=torch.float16)[None, :, None]
+    query = query.expand(rows, heads, 256).contiguous()
+    ids = torch.full((rows, 2051), -1, dtype=torch.int32)
+    ids[:, 0] = 0
+    table = torch.ones(1, 1, dtype=torch.int32)
+    reqs = torch.zeros(rows, dtype=torch.int32)
+    fp16 = dtype in ("auto", "float16")
+    kv = torch.zeros(2, 4, 1, 256, dtype=torch.float16 if fp16 else torch.uint8)
+    scales = torch.ones(kv.shape[:-1]) if dtype == "fp8_per_token_head" else None
+    out = torch.full_like(query, torch.nan, dtype=torch.float32)
+    lse = torch.full((rows, heads), torch.nan, dtype=torch.float32)
+    # The forward fixture replaces the module's grouped entry point.
+    written = qsa_dcp_sparse_paged_attention_sm70_grouped_page4(
+        query,
+        kv,
+        kv,
+        ids,
+        table,
+        reqs,
+        out,
+        lse,
+        dtype,
+        1.0,
+        1.0,
+        scales,
+        scales,
+        local_width=width,
+    )
+    planar_grouped.assert_not_called()
+    if not slice_heads:
+        assert written == 0 and not calls
+        return
+
+    assert written == rows
+    native_dtype = "auto" if fp16 else dtype
+    assert calls == ["plan"] + [((rows, slice_heads, 256), native_dtype)] * (
+        heads // slice_heads
+    )
+    torch.testing.assert_close(out, query.float())
+    torch.testing.assert_close(lse, query[..., 0].float() * math.log2(math.e))
 
 
 @pytest.mark.parametrize("dcp", [(1, 0), (2, 1)])
@@ -741,11 +846,12 @@ def test_mutations_are_caught(monkeypatch, mutation):
             )  # fmt: skip
 
 
-def test_union_bill_items():
+def test_union_bill_items(monkeypatch):
     from vllm.models.qwen4_exp.nvidia.host_kv.budget import (
         union_gather_memory_bytes,
     )
 
+    monkeypatch.setenv("VLLM_SM70_QSA_GROUPED_LPT", "0")
     bill = union_gather_memory_bytes(
         table_rows=8,
         table_tokens=1 << 19,
@@ -763,17 +869,169 @@ def test_union_bill_items():
         "request_classes": 32,
         "window_output": 8192 * 12 * 256 * 4,
         "window_lse": 8192 * 12 * 4,
-        "grouped_plan_workspace": 1024 * 4160 * 8,
         "grouped_slice_output": 8192 * 6 * 256 * 2,
+        "grouped_plan_workspace": 1024 * (4160 * 8 + 4 + 8 * 6 * 4),
+        "grouped_scratch": 8192 * 6 * 256 * (2 + 4),
+        "grouped_row_copies": 8192 * 6 * 256 * 2,
+        "grouped_reorder": 8192 * 6 * 4,
+        # The grouped call's transients exceed any split-K call's partials.
+        "splitk_partials": 0,
     }
-    # Production geometry: about 157 MiB, 251 history IDs of 655,832 B.
-    assert -(-sum(bill.values()) // 655_832) == 251
+    # Production geometry: about 253 MiB, 406 history IDs of 655,832 B.
+    assert -(-sum(bill.values()) // 655_832) == 406
     plain = union_gather_memory_bytes(
         table_rows=2, table_tokens=64, max_tokens=16, max_requests=2,
         output_heads=2, head_dim=16,
     )  # fmt: skip
     assert plain["window_lse"] == plain["grouped_slice_output"] == 0
     assert plain["window_output"] == 16 * 2 * 16 * 2
+
+
+@pytest.mark.parametrize(
+    "rows, heads, dcp",
+    [(1072, 8, 1), (1200, 8, 1), (1203, 4, 1), (1200, 6, 1), (1760, 12, 2)],
+)
+def test_union_bill_matches_the_grouped_reader_shapes(monkeypatch, rows, heads, dcp):
+    """The bill against the buffers the grouped page4 reader creates (its
+    reservation functions) and the row copies it makes, for H4, H6, H8
+    (folded) and DCP2."""
+    from vllm.models.qwen4_exp.nvidia.ops import qsa, qsa_int8
+    from vllm.v1.attention.kv_codecs import INT8
+
+    monkeypatch.setattr(
+        torch.cuda, "current_stream", lambda device=None: SimpleNamespace(cuda_stream=0)
+    )
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(qsa, "_SM70_QSA_GROUPED_PAGE4_WORKSPACES", {})
+    monkeypatch.setattr(qsa, "_SM70_QSA_GROUPED_PAGE4_SCRATCH", {})
+    device = torch.device("meta")
+    bill = qsa.page4_grouped_workspace_bytes(rows, heads, dcp=dcp > 1)
+    if dcp > 1:
+        # The DCP grouped route plans whole groups of a six-head slice;
+        # native_grouped (H12) keeps FP16 query and FP32 output scratch, and
+        # the FP16 wrapper copies each six-head query slice.
+        qsa_int8.reserve_dcp_grouped(rows, heads, torch.float32, device)
+        copies = rows // 8 * 8 * 6 * 256 * 2
+    else:
+        qsa_int8.reserve_sparse_attention(
+            rows, heads, torch.float16, device, codec=INT8
+        )
+        fold = heads == 8
+        read_rows = 2 * rows if fold else rows
+        padded = -(-read_rows // 8) * 8
+        index = torch.empty((rows, 2051), dtype=torch.int32, device=device)
+        requests = torch.empty((rows,), dtype=torch.int32, device=device)
+        positions = torch.empty((rows,), dtype=torch.int64, device=device)
+        copies = 0
+        if fold:
+            q = torch.empty((rows, 8, 256), dtype=torch.float16, device=device)
+            _, *copied, _ = qsa._qsa_page4_h8_pseudo_rows(
+                q, index, requests, positions, q
+            )
+            copies = sum(t.nbytes for t in copied)
+        # native_grouped pads the rows to eight with copies.
+        copies += padded * (index.nbytes + requests.nbytes + positions.nbytes) // rows
+
+    def held(cache):
+        return sum(
+            t.nbytes
+            for entry in cache.values()
+            for t in entry
+            if isinstance(t, torch.Tensor)
+        )
+
+    workspace = held(qsa._SM70_QSA_GROUPED_PAGE4_WORKSPACES)
+    assert workspace == bill["grouped_plan_workspace"]
+    assert held(qsa._SM70_QSA_GROUPED_PAGE4_SCRATCH) == bill["grouped_scratch"]
+    assert copies == bill["grouped_row_copies"]
+
+
+def test_bill_holds_split_k_partials_of_a_short_step(monkeypatch):
+    """A DCP step under the grouped reader's row floor (255 rows of a
+    256-token main step: 248 in whole groups) runs split-K with eight
+    splits of FP32 partial output and LSE: 24 MiB at H12, 16 MiB at H8."""
+    from vllm.models.qwen4_exp.nvidia.host_kv.budget import (
+        union_gather_memory_bytes,
+    )
+    from vllm.models.qwen4_exp.nvidia.ops import qsa
+
+    monkeypatch.setenv("VLLM_SM70_QSA_GROUPED_LPT", "1")
+    for heads, mib in ((12, 24), (8, 16)):
+        partials = qsa.sparse_splitk_workspace_bytes(255, heads)
+        assert partials == 8 * 255 * heads * 257 * 4
+        assert round(partials / (1 << 20)) == mib
+        bill = union_gather_memory_bytes(
+            table_rows=2,
+            table_tokens=1 << 15,
+            max_tokens=255,
+            max_requests=2,
+            output_heads=heads,
+            head_dim=256,
+            dcp_world_size=2,
+        )
+        grouped_call = (
+            bill["grouped_slice_output"]
+            + bill["grouped_row_copies"]
+            + bill["grouped_reorder"]
+        )
+        assert bill["splitk_partials"] + grouped_call == partials
+    # Without DCP: 31 rows of a 32-token main step at H6 are under the XQA
+    # page4 floor and run 32 splits (QFN TP4/DCP1 FP16).
+    bill = union_gather_memory_bytes(
+        table_rows=2,
+        table_tokens=1 << 15,
+        max_tokens=31,
+        max_requests=2,
+        output_heads=6,
+        head_dim=256,
+    )
+    assert bill["splitk_partials"] + bill["grouped_row_copies"] == (
+        32 * 31 * 6 * 257 * 4
+    )
+    # Past 512 rows one split writes the output directly: the peak stays.
+    assert qsa.sparse_splitk_workspace_bytes(8192, 12) == (
+        qsa.sparse_splitk_workspace_bytes(512, 12)
+    )
+    block_n, splits, _ = qsa._qsa_sparse_launch_profile(1024, 16, True)
+    assert splits == 1
+
+
+def test_dcp_bill_holds_the_lpt_reorder(monkeypatch):
+    """With LPT launch order the DCP wrapper reorders the plan and the whole
+    query, and keeps one restored slice's output and LSE into the next
+    slice's call: the bill against those shapes."""
+    from vllm.models.qwen4_exp.nvidia.ops import qsa
+
+    rows, heads, head_dim = 8160, 12, 256
+    sliced = 6
+    groups = rows // 8
+    device = torch.device("meta")
+    pages = qsa._SM70_QSA_GROUPED_PAGE4_OUTPUT_PAGES
+    plan = (
+        torch.empty((groups, pages), dtype=torch.int32, device=device),
+        torch.empty((groups, pages), dtype=torch.uint32, device=device),
+        torch.empty((groups,), dtype=torch.int32, device=device),
+        torch.empty((rows, heads, head_dim), dtype=torch.float16, device=device),
+    )
+    permuted = qsa._qsa_grouped_lpt_permute(*plan)
+    order = permuted[0]
+    out = torch.empty((rows, sliced, head_dim), dtype=torch.float16, device=device)
+    lse = torch.empty((rows, sliced), dtype=torch.float32, device=device)
+    restored = qsa._qsa_grouped_lpt_restore(order, out, lse)
+    # argsort's own int64 indices beside the order it returns.
+    held = sum(t.nbytes for t in (*permuted, *restored)) + order.nbytes
+    on = qsa.page4_grouped_workspace_bytes(rows, heads, dcp=True, lpt=True)
+    off = qsa.page4_grouped_workspace_bytes(rows, heads, dcp=True, lpt=False)
+    # Without LPT only the scaled LSE of a slice is added.
+    assert off["grouped_reorder"] == rows * sliced * 4
+    assert on["grouped_reorder"] - off["grouped_reorder"] == held
+    assert {k: v for k, v in on.items() if k != "grouped_reorder"} == {
+        k: v for k, v in off.items() if k != "grouped_reorder"
+    }
+    # The non-DCP readers do not reorder.
+    assert qsa.page4_grouped_workspace_bytes(1200, 8, lpt=True)["grouped_reorder"] == 0
+    monkeypatch.setenv("VLLM_SM70_QSA_GROUPED_LPT", "1")
+    assert qsa.page4_grouped_workspace_bytes(rows, heads, dcp=True) == on
 
 
 def test_store_bill_is_unchanged_by_the_union_scratch():
@@ -925,7 +1183,7 @@ def test_shared_region_union_under_u_step_floor():
     assert result.l3_groups > 0 and result.spans[-1][1] == 22
 
 
-def test_plan_bills_union_transients_only_for_the_union_arm():
+def test_plan_bills_union_transients_only_for_the_union_arm(monkeypatch):
     from types import SimpleNamespace
 
     from vllm.v1.core import long_context_kv as lc
@@ -939,9 +1197,12 @@ def test_plan_bills_union_transients_only_for_the_union_arm():
         hot_head_dim=256,
         hot_max_write_rows=8192,
     )
+    monkeypatch.setenv("VLLM_SM70_QSA_GROUPED_LPT", "0")
     bill = lc.union_gather_bytes(geometry, 8)  # type: ignore[arg-type]
-    # 4 MiB table (+1 block), 96 MiB window output, LSE, grouped workspace.
-    assert 156 << 20 < bill < 158 << 20
+    # 4 MiB table (+1 block), 96 MiB window output, LSE, the grouped
+    # reader's workspace, FP16 slice copies and native_grouped scratch
+    # (test_union_bill_items).
+    assert 253 << 20 < bill < 254 << 20
 
 
 def test_runner_hands_union_metadata_to_the_store_for_mixed_steps():

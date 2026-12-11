@@ -46,6 +46,7 @@ from vllm.model_executor.layers.quantization.utils.w8a8_utils import (
 from vllm.model_executor.parameter import PerTensorScaleParameter
 from vllm.model_executor.utils import replace_parameter
 from vllm.utils.torch_utils import direct_register_custom_op
+from vllm.v1.lane.scope import scoped_buffer
 
 __all__ = ["CompressedTensorsW8A16Fp8"]
 
@@ -64,13 +65,14 @@ def _sm70_ct_fp8_qpn8_dispatch(
 ) -> None:
     # Resolve scratch storage inside the opaque op. Passing its data_ptr as an
     # integer from apply_weights embeds a process-local address in AOT artifacts.
-    # Weight preparation already reserves this shared, bounded workspace.
+    # Weight preparation already reserves this shared, bounded workspace; a
+    # prefill lane uses its own copy, made by its warm-up (vllm.v1.lane.scope).
     workspace = _get_sm70_fp8_prefill_exact_dense_workspace(codes)
     if workspace is None:
         raise RuntimeError("SM70 channel-FP8 QPN8 prefill workspace is unavailable")
     sm70_ops.fp8_qpn8_dispatch_sm70_out(
         out,
-        workspace.data_ptr(),
+        scoped_buffer(workspace, "sm70_layer_workspace", workspace).data_ptr(),
         x,
         codes,
         scales,

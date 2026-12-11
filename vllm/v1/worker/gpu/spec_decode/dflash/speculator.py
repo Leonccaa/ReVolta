@@ -627,6 +627,9 @@ class DFlashSpeculator(DraftModelSpeculator):
                 self.hidden_states[:num_target_tokens],
                 self.context_positions[:num_target_tokens],
             )
+            if num_speculative_tokens == 0:
+                # Context-only proposal (prefill lane): no query pass.
+                return self.draft_tokens[:num_reqs]
             self._generate_draft(
                 num_reqs,
                 num_query_tokens,

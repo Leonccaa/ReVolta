@@ -22,24 +22,29 @@ Typical usage inside a transformer decoder layer::
     )
 """
 
+from contextlib import nullcontext
 from typing import NamedTuple
 
 import torch
 from torch import nn
 
 from vllm.compilation.sm70_decode_graph import use_sm70_decode_graph_semantics
+from vllm.config import get_current_vllm_config_or_none
 from vllm.config.compilation import CUDAGraphMode
-from vllm.distributed import tensor_model_parallel_all_reduce
+from vllm.distributed import get_tp_group, tensor_model_parallel_all_reduce
 from vllm.distributed.device_communicators.sm70_hc_ll import MAX_ROWS, get_tp_hc_ll
 from vllm.forward_context import get_forward_context, is_forward_context_available
+from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
 )
+from vllm.model_executor.layers.ple_offload_layer import is_offload_process
 from vllm.model_executor.layers.quantization.sm70_online_qpn8 import (
     maybe_apply_fused_hc,
 )
 from vllm.model_executor.models.utils import maybe_prefix
+from vllm.models.common.ops.sequence_parallel import sp_all_gather
 from vllm.utils.torch_utils import direct_register_custom_op
 
 from ..common.hyperconnection import (
@@ -54,11 +59,19 @@ from .ops.hc import (
     hc_silu,
 )
 from .sm70_fp16_hc import (
+    _QWEN4_HC_DIM,
+    _QWEN4_HC_RANK,
+    _QWEN4_HC_WIDTH,
+    hc_weight_source,
     maybe_apply_qwen38_sm70_fp16_fused_hc,
     maybe_apply_qwen38_sm70_fp16_fused_hc_no_combine,
+    maybe_apply_sm70_hc_prefill_down,
+    use_qwen4_hc_cpu_staging,
 )
-from .sm70_hcx import HD, INJ
+from .sm70_hcx import INJ
 from .sm70_hcx import MAX_ROWS as HCX_MAX_ROWS
+
+logger = init_logger(__name__)
 
 
 class HCTensorParallelPartial(NamedTuple):
@@ -77,10 +90,23 @@ def _hc_ll_combine_norm(
     hc_count: int,
     secondary: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    # Layers hand over partials only after the HC LL geometry admission.
-    ll = get_tp_hc_ll()
-    if ll is not None and 1 <= residual.shape[0] <= MAX_ROWS:
-        return ll.combine_norm(partial, residual, injection, weight, eps, secondary)
+    if partial.shape[-1] == 2048:
+        # Qwen4-35B-A3B: TP4 push all-reduce fused with this combine+norm.
+        ca = getattr(get_tp_group().device_communicator, "ca_comm", None)
+        if ca is not None:
+            fused = ca.try_sm70_push_allreduce_hc_combine_norm(
+                partial, secondary, residual, injection, weight, eps
+            )
+            if fused is not None:
+                logger.info_once(
+                    "SM70 Qwen4 HC combine+norm fused into the TP4 push all-reduce."
+                )
+                return fused
+    else:
+        # Layers hand over partials only after the HC LL geometry admission.
+        ll = get_tp_hc_ll()
+        if ll is not None and 1 <= residual.shape[0] <= MAX_ROWS:
+            return ll.combine_norm(partial, residual, injection, weight, eps, secondary)
     if secondary is not None:
         partial = partial + secondary
     return hc_combine_norm(
@@ -155,7 +181,7 @@ def _hc_hcx_combine_and_mix(
 def _hc_hcx_combine_and_mix_fake(partial, residual, injection, name, secondary=None):
     return (
         torch.empty_like(residual, memory_format=torch.contiguous_format),
-        partial.new_empty((residual.shape[0], HD)),
+        partial.new_empty((residual.shape[0], residual.shape[1] // 4)),
         injection.new_empty((residual.shape[0], INJ)),
     )
 
@@ -186,6 +212,7 @@ class GatedResidual(nn.Module):
     """
 
     _sm70_hcx_name: str | None = None
+    _sm70_hc_prefill_gathers = False
 
     def __init__(
         self,
@@ -217,42 +244,102 @@ class GatedResidual(nn.Module):
         # The merged skinny-GEMM shape is physically padded to 16 rows to ensure
         # good alignment and performant implementation chosen by CuBLAS heuristics.
         self.pad_size = (-(self.lora_rank + self.hc_count)) % 16 if use_combine else 0
-        if use_combine:
-            self.input_mix_weight_down_block_inject = MergedColumnParallelLinear(
-                self.hyper_hidden_size,
-                [self.lora_rank, self.hc_count]
-                + ([self.pad_size] if self.pad_size else []),
-                bias=False,
-                params_dtype=config.params_dtype,
-                quant_config=None,
-                prefix=maybe_prefix(prefix, "input_mix_weight_down_block_inject"),
-                return_bias=False,
-                disable_tp=True,
-            )
-        else:
-            self.input_mix_weight_down = ReplicatedLinear(
-                self.hyper_hidden_size,
+        runtime = get_current_vllm_config_or_none()
+        stage_on_cpu = (
+            runtime is not None
+            and runtime.kernel_config.sm70_hc_single_copy
+            and not runtime.is_speculative_draft
+            and not is_offload_process()
+            and self.hidden_size == _QWEN4_HC_DIM
+            and self.lora_rank == _QWEN4_HC_RANK
+            and self.hyper_hidden_size == _QWEN4_HC_WIDTH
+            and self.hc_norm.weight.is_cuda
+            and use_qwen4_hc_cpu_staging(runtime, config.params_dtype)
+        )
+        # Pack on CPU and transfer only the final layout. Releasing replicated
+        # checkpoint allocations can leave holes in shared GPU allocator segments.
+        with torch.device("cpu") if stage_on_cpu else nullcontext():
+            if use_combine:
+                self.input_mix_weight_down_block_inject = MergedColumnParallelLinear(
+                    self.hyper_hidden_size,
+                    [self.lora_rank, self.hc_count]
+                    + ([self.pad_size] if self.pad_size else []),
+                    bias=False,
+                    params_dtype=config.params_dtype,
+                    quant_config=None,
+                    prefix=maybe_prefix(prefix, "input_mix_weight_down_block_inject"),
+                    return_bias=False,
+                    disable_tp=True,
+                )
+            else:
+                self.input_mix_weight_down = ReplicatedLinear(
+                    self.hyper_hidden_size,
+                    self.lora_rank,
+                    bias=False,
+                    params_dtype=config.params_dtype,
+                    quant_config=None,
+                    prefix=maybe_prefix(prefix, "input_mix_weight_down"),
+                    return_bias=False,
+                )
+            self.input_mix_weight_up = ReplicatedLinear(
                 self.lora_rank,
+                self.hyper_hidden_size,
                 bias=False,
                 params_dtype=config.params_dtype,
                 quant_config=None,
-                prefix=maybe_prefix(prefix, "input_mix_weight_down"),
+                prefix=maybe_prefix(prefix, "input_mix_weight_up"),
                 return_bias=False,
             )
-        self.input_mix_weight_up = ReplicatedLinear(
-            self.lora_rank,
-            self.hyper_hidden_size,
-            bias=False,
-            params_dtype=config.params_dtype,
-            quant_config=None,
-            prefix=maybe_prefix(prefix, "input_mix_weight_up"),
-            return_bias=False,
+        if stage_on_cpu:
+            down = (
+                self.input_mix_weight_down_block_inject
+                if use_combine
+                else self.input_mix_weight_down
+            )
+            for layer in (down, self.input_mix_weight_up):
+                layer.weight._vllm_keep_on_cpu = True
+                layer._hc_cpu_staging = self.hc_norm.weight.device
+
+    def prepare_sm70_hc_prefill_projection(self) -> None:
+        from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+
+        from .sm70_fp16_gemv import Qwen38SM70FP16LinearMethod
+
+        if not self.use_combine or (self.hidden_size, self.lora_rank) != (2048, 256):
+            return
+        down = self.input_mix_weight_down_block_inject
+        up = self.input_mix_weight_up
+        self._sm70_hc_prefill_gathers = (
+            getattr(down, "_sm70_hc_weight_released", False)
+            or (down.weight.shape == (272, 8192) and up.weight.shape == (8192, 256))
+        ) and all(
+            type(layer.quant_method)
+            in (UnquantizedLinearMethod, Qwen38SM70FP16LinearMethod)
+            and layer.weight.dtype == torch.float16
+            and layer.weight.is_contiguous()
+            for layer in (down, up)
         )
 
     def _project(
         self, xn: torch.Tensor, *, hc_sp: bool = False
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         if self.use_combine:
+            if hc_sp and self._sm70_hc_prefill_gathers:
+                down = self.input_mix_weight_down_block_inject
+                args = (
+                    xn,
+                    hc_weight_source(down),
+                    hc_weight_source(self.input_mix_weight_up),
+                    getattr(down, "_sm70_hc_down_fixed_order", False),
+                )
+                if get_tp_group().emit_out_ops:
+                    # The prefill lane's group with graphs: the all-gather
+                    # stays outside the opaque op, where the graphs split.
+                    block, injection = (
+                        torch.ops.vllm.qwen4exp_sm70_hc_prefill_project_local(*args)
+                    )
+                    return sp_all_gather(block), injection
+                return torch.ops.vllm.qwen4exp_sm70_hc_prefill_project_allgather(*args)
             fused_fp16 = maybe_apply_qwen38_sm70_fp16_fused_hc(
                 self.input_mix_weight_down_block_inject,
                 self.input_mix_weight_up,
@@ -270,6 +357,14 @@ class GatedResidual(nn.Module):
             )
             if fused is not None:
                 return fused
+
+            fixed = maybe_apply_sm70_hc_prefill_down(
+                self.input_mix_weight_down_block_inject, xn
+            )
+            if fixed is not None:
+                lora, injection = fixed
+                gate = self.input_mix_weight_up(lora)
+                return hc_gate_mix(xn, gate, self.hc_count), injection
 
             split_sizes = [self.lora_rank, self.hc_count, self.pad_size]
             down_and_injection = self.input_mix_weight_down_block_inject(xn)
@@ -321,7 +416,17 @@ class GatedResidual(nn.Module):
         block's mix. Its combine with ``block_output`` is fused with this
         module's input RMSNorm.
         """
-        if isinstance(prev_block_output, HCTensorParallelPartial):
+        if hc_sp and isinstance(prev_block_output, HCTensorParallelPartial):
+            hidden_states, xn = torch.ops.vllm.qwen4exp_sm70_hc_prefill_combine_norm(
+                hidden_states,
+                prev_block_output.value,
+                prev_block_output.secondary,
+                prev_injection,
+                self.hc_norm.weight,
+                self.config.rms_norm_eps,
+                True,
+            )
+        elif isinstance(prev_block_output, HCTensorParallelPartial):
             hcx_name = self._sm70_hcx_name
             if (
                 hcx_name is not None
@@ -365,8 +470,21 @@ class GatedResidual(nn.Module):
         hidden_states: torch.Tensor,
         block_output: torch.Tensor | HCTensorParallelPartial,
         injection: torch.Tensor,
+        *,
+        hc_sp: bool = False,
     ) -> torch.Tensor:
         if isinstance(block_output, HCTensorParallelPartial):
+            if hc_sp:
+                updated, _ = torch.ops.vllm.qwen4exp_sm70_hc_prefill_combine_norm(
+                    hidden_states,
+                    block_output.value,
+                    block_output.secondary,
+                    injection,
+                    self.hc_norm.weight,
+                    self.config.rms_norm_eps,
+                    False,
+                )
+                return updated
             partial = block_output.value
             if block_output.secondary is not None:
                 partial = partial + block_output.secondary

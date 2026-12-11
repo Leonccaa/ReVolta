@@ -18,6 +18,7 @@ plus the causal tail of the open group.
 
 import os
 import random
+from dataclasses import replace
 from types import SimpleNamespace
 
 import numpy as np
@@ -40,8 +41,7 @@ KBS, DIM, QHEADS, REQS = 16, 16, 2, 2
 SCALES = LayerScales(0.375, 1.75)
 
 
-@pytest.fixture(autouse=True)
-def _cpu_kernels(monkeypatch):
+def _install_cpu_kernels(monkeypatch):
     from triton.runtime.interpreter import InterpreterBuilder, TensorHandle
 
     from vllm.models.qwen4_exp.nvidia.ops import qsa as ops
@@ -95,6 +95,11 @@ def _cpu_kernels(monkeypatch):
     )
     monkeypatch.setattr(qsa_dcp, "qsa_localize_dcp_indices", localize)
     monkeypatch.setattr("vllm.distributed.get_dcp_group", lambda: group)
+
+
+@pytest.fixture(autouse=True)
+def _cpu_kernels(monkeypatch):
+    _install_cpu_kernels(monkeypatch)
 
 
 class Arms:
@@ -158,6 +163,8 @@ class Arms:
             sm70_qsa_paged_int8_h6=False,
             sm70_qsa_paged_h12=False,
             sm70_qsa_device_history=False,
+            sm70_qsa_host_history=False,
+            sm70_qsa_prefill_page4=False,
         )
         self.blocks = {0: [1, 5, 9], 1: [3, 7, 11]}
         self.length = {0: 0, 1: 0}
@@ -234,6 +241,119 @@ class Arms:
         return out_gpu
 
 
+@pytest.mark.usefixtures("_int1_compares")
+@pytest.mark.parametrize(
+    ("heads", "rows", "draft", "dcp", "uses_h4"),
+    [
+        (4, 1, True, 1, True),
+        (4, 4, False, 1, True),
+        (6, 1, False, 1, False),
+        (4, 4, False, 2, False),
+    ],
+)
+def test_h4_reads_the_hot_pool(monkeypatch, heads, rows, draft, dcp, uses_h4):
+    from vllm.models.qwen4_exp.nvidia import qsa
+    from vllm.models.qwen4_exp.nvidia.ops import qsa as ops
+    from vllm.models.qwen4_exp.nvidia.ops import qsa_int8
+    from vllm.v1.worker import workspace
+
+    monkeypatch.setattr(qsa.current_platform, "is_device_capability", lambda _: True)
+    config = SimpleNamespace(
+        kernel_config=SimpleNamespace(
+            sm70_qsa_device_history=True,
+            long_context_kv=SimpleNamespace(enabled=True, main_kv_placement="host"),
+        ),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=4, decode_context_parallel_size=dcp
+        ),
+        model_config=SimpleNamespace(dtype=torch.float16),
+        is_speculative_draft=draft,
+        use_v2_model_runner=not draft,
+    )
+    arms = PlanarInt8Arms(
+        h12=False, topk=8, rows_per_pass=4, heads=heads, dim=256, dcp=(dcp, 0)
+    )
+    shape = replace(arms.store.shape, decode_rows=4)
+    arms.store = HostHistoryStore(shape, ["attn"], device="cpu")
+    arms.store.bind_pages([(hid, 17 - hid) for hid in range(1, 17)])
+    arms.host = arms.store.layer("attn")
+    arms.layer.sm70_qsa_host_history = qsa._sm70_qsa_history_admitted(
+        config, arms.kv_dtype, (heads, 1, 256)
+    )
+    arms.write(0, list(range(33)))
+    reads = []
+
+    def triton(q, k, v, idx, table, req, out, *, k_scale_cache, v_scale_cache,
+               lse=None, output_gate=None, **_):  # fmt: skip
+        gate = None if output_gate is None else output_gate.view_as(q)
+        return qsa_int8.triton_attention(
+            q, k, v, idx, table, req, out, k_scale_cache, v_scale_cache, lse, gate
+        )
+
+    def h4(q, k, v, sk, sv, ids, table, req, pos, lens, out, gate, *_):
+        assert k is arms.host.key_cache and v is arms.host.value_cache
+        assert sk is arms.host.key_scale_cache and sv is arms.host.value_scale_cache
+        assert table is arms.store.hot_block_table
+        assert q.shape == (rows, 4, 256)
+        masked = ids.masked_fill(
+            (ids > pos[:, None]) | (ids >= lens[req.long(), None]), -1
+        )
+        triton(
+            q, k, v, masked, table, req, out, output_gate=gate,
+            k_scale_cache=sk, v_scale_cache=sv,
+        )  # fmt: skip
+        reads.append((pos, lens))
+
+    monkeypatch.setattr(
+        workspace, "_manager", workspace.WorkspaceManager(torch.device("cpu"))
+    )
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    monkeypatch.setattr(ops, "qsa_sparse_paged_attention", triton)
+    monkeypatch.setattr(
+        torch.ops.vllm_sm70_qsa_device, "run_gpu_kv_int8", h4, raising=False
+    )
+    arms.step([(0, pos) for pos in range(33 - rows, 33)])
+    assert len(reads) == int(uses_h4)
+    if uses_h4:
+        ((pos, lens),) = reads
+        capacity = shape.hot_slots * shape.group_tokens
+        assert torch.equal(pos, torch.full((rows,), capacity - 1, dtype=torch.int64))
+        assert torch.equal(lens, torch.full((REQS,), capacity, dtype=torch.int32))
+
+
+def test_h4_host_decode_over_row_limit_uses_sparse(monkeypatch):
+    from vllm.models.qwen4_exp.nvidia import qsa
+    from vllm.models.qwen4_exp.nvidia.host_kv import history
+    from vllm.models.qwen4_exp.nvidia.ops import qsa as ops
+
+    rows = qsa.QSA_GPU_HISTORY_MAX_ROWS + 1
+    arms = Arms(e4m3=False, topk=8, rows_per_pass=4, heads=4, dim=256)
+    arms.layer.sm70_qsa_host_history = True
+    arms.layer.topk_indices_buffer = torch.zeros((rows, arms.width), dtype=torch.int32)
+    req = torch.arange(rows, dtype=torch.int32) // 4
+    block_table = torch.ones((17, 1), dtype=torch.int32)
+    lengths = torch.full((17,), 4, dtype=torch.int32)
+    arms.store.shape = replace(arms.store.shape, decode_rows=4)
+    queries = torch.zeros((rows, 4, 256), dtype=torch.float16)
+    seen = []
+
+    def single_pass(_host, selection, _req, _table, _lens, attend, *, single_pass):
+        assert single_pass
+        attend(0, rows, selection)
+
+    monkeypatch.setattr(history, "for_each_pass", single_pass)
+    monkeypatch.setattr(
+        ops, "qsa_sparse_paged_attention", lambda q, *a, **kw: seen.append(q.shape[0])
+    )
+    meta = SimpleNamespace(
+        num_actual_tokens=rows, max_query_len=4, block_table=block_table
+    )
+    arms.impl.forward_qsa_host(
+        arms.layer, arms.host, queries, meta, torch.empty_like(queries), req, lengths
+    )
+    assert seen == [rows]
+
+
 def _trace(arms):
     # Prefill request 0 in two chunks, request 1 in one, then decode both.
     arms.write(0, list(range(0, 20)))
@@ -278,6 +398,90 @@ def _int1_compares(monkeypatch):
                 return TensorHandle(op(builder, lhs, rhs).data, tl.int1)
 
             monkeypatch.setattr(InterpreterBuilder, name, compare)
+
+
+@pytest.mark.usefixtures("_int1_compares")
+@pytest.mark.parametrize("rank", [0, 1])
+def test_fp16_h12_reads_the_hot_pool(monkeypatch, rank):
+    """Compare real host remapping with the GPU arm and the Triton reader."""
+    import dataclasses
+    import math
+
+    from vllm.forward_context import set_forward_context
+    from vllm.models.qwen4_exp.nvidia import qsa
+
+    from .test_qsa_paged_fp16_h12_cpu import _forward_config
+
+    reads = []
+
+    def h12(q, k, v, ids, table, req, out, lse):
+        # One 64-column split: FP16 PV probabilities, FP32 normalization.
+        valid = ids >= 0
+        pos = ids.long().clamp_min(0)
+        page = table[req.long()[:, None], pos // k.shape[1]].long()
+        keys, values = (plane[page, pos % k.shape[1], 0].float() for plane in (k, v))
+        reads.append((k, v, table, ids, valid.clone(), keys.clone(), values.clone()))
+        scores = (q.float() @ keys.transpose(1, 2)) * (math.log2(math.e) / 16)
+        scores = scores.masked_fill(~valid[:, None], -torch.inf)
+        maximum = scores.amax(-1, keepdim=True)
+        probs = torch.exp2(scores - torch.where(maximum.isfinite(), maximum, 0))
+        denom = probs.sum(-1, keepdim=True)
+        out.copy_((probs.half().float() @ values) / denom.clamp_min(1))
+        lse.copy_(maximum.squeeze(-1) + denom.squeeze(-1).log2())
+
+    monkeypatch.setattr(qsa, "qsa_paged_h12", h12)
+
+    def run(arms, rows):
+        out = arms.step(rows)
+        n = len(rows)
+        return (
+            out,
+            arms.layer.dcp_partial_output_buffer[:n].clone(),
+            arms.layer.dcp_partial_lse_buffer[:n].clone(),
+        )
+
+    results = {}
+    for native in (True, False):
+        arms = Arms(
+            e4m3=False, topk=8, rows_per_pass=4, dcp=(2, rank), dim=256, heads=6
+        )
+        shape = dataclasses.replace(arms.store.shape, decode_rows=2)
+        arms.store = HostHistoryStore(shape, ["attn"], device="cpu")
+        arms.store.bind_pages([(hid, 17 - hid) for hid in range(1, 17)])
+        arms.host = arms.store.layer("attn")
+        arms.layer.sm70_qsa_paged_h12 = native
+        reads.clear()
+        arms.write(0, list(range(33)))
+        arms.write(1, [0])
+        with set_forward_context(None, _forward_config(), is_uniform_decode=True):
+            decode = run(arms, [(0, 32), (1, 0)])
+            arms.write(0, [33, 34])
+            arms.write(1, [1, 2])
+            verify = run(arms, [(0, 33), (0, 34), (1, 1), (1, 2)])
+        results[native] = (decode, verify)
+        if not native:
+            assert not reads
+            continue
+        assert len(reads) == 4
+        for gpu, host in zip(reads[::2], reads[1::2]):
+            assert gpu[0].data_ptr() == arms.paged[:, 0].data_ptr()
+            assert host[0].data_ptr() == arms.host.key_cache.data_ptr()
+            assert host[1].data_ptr() == arms.host.value_cache.data_ptr()
+            assert host[0].stride() == arms.host.key_cache.stride()
+            assert host[1].stride() == arms.host.value_cache.stride()
+            assert host[2] is arms.store.hot_block_table
+            assert host[3].data_ptr() == arms.store.indices.data_ptr()
+            assert gpu[3].shape[1] == host[3].shape[1] == 6
+            assert torch.equal(gpu[4], host[4])
+            for a, b in zip(gpu[5:], host[5:]):
+                assert torch.equal(a[gpu[4]], b[host[4]])
+        if rank == 1:
+            assert not reads[1][4][1].any()
+            assert not decode[1][1].any() and torch.isneginf(decode[2][1]).all()
+
+    for native, triton in zip(results[True], results[False]):
+        for a, b in zip(native, triton):
+            torch.testing.assert_close(a, b, rtol=2e-3, atol=2e-3)
 
 
 class PlanarInt8Arms(Arms):

@@ -32,6 +32,7 @@ def _layer():
     return SimpleNamespace(
         moe_config=SimpleNamespace(tp_size=4),
         sm70_awq_qwen38_active_grouped_decode=True,
+        sm70_awq_hy4_grouped_decode=False,
         sm70_awq_moe_batched_gemm=True,
         sm70_num_experts=512,
         sm70_hidden_logical_size=2560,

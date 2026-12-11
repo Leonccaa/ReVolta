@@ -604,11 +604,17 @@ def _resolve_chat_template_content_format(
         else load_chat_template(chat_template, is_literal=True)
     )
 
-    detected_format = (
-        "string"
-        if jinja_text is None
-        else _detect_content_format(jinja_text, default="string")
-    )
+    if jinja_text is None:
+        # A multimodal tokenizer that renders the chat itself, without a
+        # Jinja template, takes OpenAI-style content parts.
+        detected_format: ChatTemplateContentFormat = (
+            "openai"
+            if model_config.is_multimodal_model
+            and _has_custom_apply_chat_template(tokenizer)
+            else "string"
+        )
+    else:
+        detected_format = _detect_content_format(jinja_text, default="string")
 
     return detected_format
 
@@ -741,6 +747,14 @@ def resolve_chat_template_kwargs(
 
     accept_vars = (fn_kw | template_vars | hf_base_params) - unexpected_vars
     return {k: v for k, v in chat_template_kwargs.items() if k in accept_vars}
+
+
+def _has_custom_apply_chat_template(tokenizer: HfTokenizer) -> bool:
+    """Return True if tokenizer overrides apply_chat_template without Jinja."""
+    from transformers.tokenization_utils_base import PreTrainedTokenizerBase
+
+    fn = getattr(type(tokenizer), "apply_chat_template", None)
+    return fn is not None and fn is not PreTrainedTokenizerBase.apply_chat_template
 
 
 @overload
@@ -995,6 +1009,15 @@ class HfRenderer(BaseRenderer[HfTokenizer]):
             ),
         )
 
+    def _resolve_content_format(self, params: ChatParams) -> ChatTemplateContentFormat:
+        return resolve_chat_template_content_format(
+            chat_template=params.chat_template,
+            tools=params.chat_template_kwargs.get("tools"),
+            given_format=params.chat_template_content_format,
+            tokenizer=self.get_tokenizer(),
+            model_config=self.model_config,
+        )
+
     def render_messages(
         self,
         messages: list[ChatCompletionMessageParam],
@@ -1010,13 +1033,7 @@ class HfRenderer(BaseRenderer[HfTokenizer]):
             )
 
         messages = self._prepare_developer_messages(messages, params)
-        content_format = resolve_chat_template_content_format(
-            chat_template=params.chat_template,
-            tools=params.chat_template_kwargs.get("tools"),
-            given_format=params.chat_template_content_format,
-            tokenizer=tokenizer,
-            model_config=model_config,
-        )
+        content_format = self._resolve_content_format(params)
         conversation, mm_data, mm_uuids = parse_chat_messages(
             messages,
             model_config,
@@ -1124,13 +1141,7 @@ class HfRenderer(BaseRenderer[HfTokenizer]):
             )
 
         messages = self._prepare_developer_messages(messages, params)
-        content_format = resolve_chat_template_content_format(
-            chat_template=params.chat_template,
-            tools=params.chat_template_kwargs.get("tools"),
-            given_format=params.chat_template_content_format,
-            tokenizer=tokenizer,
-            model_config=model_config,
-        )
+        content_format = self._resolve_content_format(params)
         conversation, mm_data, mm_uuids = await parse_chat_messages_async(
             messages,
             model_config,

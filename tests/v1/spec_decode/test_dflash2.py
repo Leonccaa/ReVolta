@@ -765,6 +765,7 @@ def test_dflash_loader_preserves_draft_rope_layout(monkeypatch, draft_style):
         attention_backend="FLASH_ATTN_V100",
     )
     vllm_config = SimpleNamespace(
+        model_config=None,
         speculative_config=speculative_config,
         attention_config=SimpleNamespace(use_non_causal=False, backend=None),
         cache_config=SimpleNamespace(cache_dtype="auto"),
@@ -1195,6 +1196,10 @@ def test_sharded_selector_codebook_is_on_by_default_and_can_be_turned_off():
     assert "sharded_selector_codebook" not in policy.graph_options()
 
 
+# The selector reads the speculative config before the stubbed base init.
+_NO_SPEC_CONFIG = SimpleNamespace(speculative_config=None)
+
+
 def _stub_base(monkeypatch: pytest.MonkeyPatch, draft_logits):
     def init_base(self, _vllm_config, device):
         self.device = device
@@ -1217,7 +1222,7 @@ def _stub_base(monkeypatch: pytest.MonkeyPatch, draft_logits):
 
 def test_selector_leaves_greedy_without_proposal_logits(monkeypatch):
     _stub_base(monkeypatch, None)
-    speculator = DFlash2Speculator(None, torch.device("cpu"))
+    speculator = DFlash2Speculator(_NO_SPEC_CONFIG, torch.device("cpu"))
     assert speculator.draft_logits is None
 
 
@@ -1226,7 +1231,7 @@ def test_selector_default_path_does_not_allocate_sparse_score_cache(monkeypatch)
     _stub_base(monkeypatch, allocated)
     monkeypatch.setattr(envs, "VLLM_SM70_DFLASH2_SPARSE_TARGET_REJECTION", False)
     monkeypatch.setattr(envs, "VLLM_SPEC_DUMP_ALIGNMENT", False)
-    speculator = DFlash2Speculator(None, torch.device("cpu"))
+    speculator = DFlash2Speculator(_NO_SPEC_CONFIG, torch.device("cpu"))
     assert speculator.draft_logits is allocated
     assert torch.isneginf(speculator.draft_logits).all()
     assert speculator.get_sparse_draft_logits() is None
@@ -1237,7 +1242,7 @@ def test_selector_opt_in_allocates_sparse_score_cache(monkeypatch):
     allocated = torch.full((2, 7, 31), -float("inf"), dtype=torch.float32)
     _stub_base(monkeypatch, allocated)
     monkeypatch.setattr(envs, "VLLM_SM70_DFLASH2_SPARSE_TARGET_REJECTION", True)
-    speculator = DFlash2Speculator(None, torch.device("cpu"))
+    speculator = DFlash2Speculator(_NO_SPEC_CONFIG, torch.device("cpu"))
     sparse_logits = speculator.get_sparse_draft_logits()
     assert sparse_logits is not None
     candidate_ids, candidate_scores = sparse_logits
@@ -1252,7 +1257,7 @@ def test_selector_alignment_shadow_is_explicit_and_keeps_full_lattice(monkeypatc
     monkeypatch.setattr(envs, "VLLM_SM70_DFLASH2_SPARSE_TARGET_REJECTION", True)
     monkeypatch.setattr(envs, "VLLM_SPEC_DUMP_ALIGNMENT", True)
 
-    speculator = DFlash2Speculator(None, torch.device("cpu"))
+    speculator = DFlash2Speculator(_NO_SPEC_CONFIG, torch.device("cpu"))
     shadow = speculator.get_selector_alignment_shadow()
 
     assert shadow is not None
@@ -1281,7 +1286,7 @@ def test_selector_alignment_step_filter(raw, expected):
 
 def test_selector_uses_checkpoint_top16_and_fp32_proposal_cache(monkeypatch):
     _stub_base(monkeypatch, None)
-    speculator = DFlash2Speculator(None, torch.device("cpu"))
+    speculator = DFlash2Speculator(_NO_SPEC_CONFIG, torch.device("cpu"))
     dtype, fill = DFlash2Speculator.draft_logits_spec(None, None)
     assert speculator.selector_top_k == 16
     assert dtype is torch.float32
@@ -1290,7 +1295,7 @@ def test_selector_uses_checkpoint_top16_and_fp32_proposal_cache(monkeypatch):
 
 def test_probabilistic_dense_fallback_is_allocated_after_initialization(monkeypatch):
     _stub_base(monkeypatch, None)
-    speculator = DFlash2Speculator(None, torch.device("cpu"))
+    speculator = DFlash2Speculator(_NO_SPEC_CONFIG, torch.device("cpu"))
     speculator._draft_logits_init = (torch.float32, -float("inf"))
 
     assert speculator.draft_logits is None
@@ -1341,11 +1346,28 @@ def test_sparse_target_rejection_accepts_official_sampling_contract(num_reqs):
     assert _supports_sparse_sampling_contract(rejection_sampler, input_batch)
 
 
-def test_sparse_target_rejection_rejects_mixed_prefill_batch():
+def test_sparse_target_rejection_keeps_mixed_prefill_batch_dense(monkeypatch):
+    # The sampling contract admits a request in prefill (MTP compact sampling
+    # takes it as a one-row request); DFlash2 still samples such batches densely.
     rejection_sampler, input_batch = _sparse_sampling_contract_fixture(4)
     input_batch.is_prefilling_np[2] = True
+    assert _supports_sparse_sampling_contract(rejection_sampler, input_batch)
 
-    assert not _supports_sparse_sampling_contract(rejection_sampler, input_batch)
+    input_batch.has_structured_output_reqs = False
+    speculator = SimpleNamespace(get_sparse_draft_logits=Mock())
+    monkeypatch.setattr(sparse_rejection, "DFlash2Speculator", SimpleNamespace)
+    monkeypatch.setattr(sparse_rejection, "sm70_dflash2_enabled", lambda *_: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (7, 0))
+    out = sparse_rejection.try_dflash2_sparse_target_rejection(
+        SimpleNamespace(get_topk_tokens_and_logits=Mock()),
+        speculator,
+        rejection_sampler,
+        SimpleNamespace(device=torch.device("cuda")),
+        input_batch,
+        None,
+    )
+    assert out is None
+    speculator.get_sparse_draft_logits.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -1390,33 +1412,23 @@ def test_sparse_target_rejection_falls_back_for_unsupported_sampling(
 @pytest.mark.skipif(
     os.environ.get("TRITON_INTERPRET") != "1", reason="CPU Triton interpreter required"
 )
-@pytest.mark.parametrize("single_row", [False, True], ids=["top20-tie", "single-row"])
+@pytest.mark.parametrize(
+    "single_row", [False, True], ids=["uniform-rows", "single-row"]
+)
 def test_sparse_target_rejection_preserves_dense_filter_input(monkeypatch, single_row):
     rejection, batch = _sparse_sampling_contract_fixture(2)
     rejection.sampler.reasoning_eos = None
     states = rejection.sampler.sampling_states
     states.vocab_size = 32768
-    if single_row:
-        # At temperature 1.34 the top-20 nucleus boundary is close enough to
-        # 0.95 to trigger the existing reference check, even without strict k.
-        states.temperature.np[0] = 1.34
-        batch.cu_num_logits_np = np.array([0, 1, 3])
-        logits = torch.full((3, states.vocab_size), -20.0)
-        ids = torch.randperm(
-            states.vocab_size, generator=torch.Generator().manual_seed(425)
-        )[:24]
-        logits[0, ids[:18]] = 2.0
-        logits[0, ids[18:]] = 1.0
-        logits[1:, :64] = torch.linspace(4.0, -8.0, 64)
-    else:
-        # All ties fit in the top-64 probe. The dense full-vocabulary search
-        # can retain 24 tokens at p=0.99, not just the first 20.
-        states.top_p.np[:] = 0.99
-        batch.cu_num_logits_np = np.array([0, 2, 4])
-        logits = torch.arange(states.vocab_size).remainder(257) / 16 - 16
-        logits = logits.repeat(4, 1)
-        logits[:, :18] = torch.tensor(1.4, dtype=torch.float16).float()
-        logits[:, 18:24] = 1.0
+    rejection.compact_window = 64
+    # FP32 temperature scaling can make an unseen low-ID score tie with
+    # every boundary candidate returned by the raw-score window.
+    states.temperature.np[:] = 1.6
+    batch.cu_num_logits_np = np.array([0, 1, 3] if single_row else [0, 2, 4])
+    logits = torch.full((batch.cu_num_logits_np[-1], states.vocab_size), -20.0)
+    logits[:, :65] = 1.600000262260437
+    logits[:, 0] = 1.6000001430511475
+    logits[:, 65:83] = 2.0
     batch.has_structured_output_reqs = False
     batch.logits_indices = torch.arange(logits.shape[0])
     batch.expanded_idx_mapping = torch.from_numpy(
@@ -1432,8 +1444,8 @@ def test_sparse_target_rejection_preserves_dense_filter_input(monkeypatch, singl
     )
 
     def probe(_, width):
-        values, ids = logits.topk(width, dim=-1)
-        return ids, values, fallback
+        ids = logits.argsort(dim=-1, descending=True, stable=True)[:, :width]
+        return ids, logits.gather(-1, ids), fallback
 
     model = SimpleNamespace(
         get_topk_tokens_and_logits=Mock(),
@@ -1625,7 +1637,7 @@ def test_probabilistic_cache_keeps_ids_and_scores_in_request_slot_order(monkeypa
     dense_cache = torch.zeros((2, 7, 31), dtype=torch.float32, device=device)
     _stub_base(monkeypatch, dense_cache)
     monkeypatch.setattr(envs, "VLLM_SM70_DFLASH2_SPARSE_TARGET_REJECTION", True)
-    speculator = DFlash2Speculator(None, device)
+    speculator = DFlash2Speculator(_NO_SPEC_CONFIG, device)
     speculator.sample_idx_mapping = torch.tensor(
         [1] * 7 + [0] * 7,
         dtype=torch.int32,
@@ -1877,6 +1889,146 @@ def test_draft_candidates_use_reranked_lm_head_without_dense_logits(monkeypatch)
     dense_apply.assert_not_called()
     assert torch.equal(actual_ids, ids)
     assert torch.equal(actual_values, values.float())
+
+
+@pytest.mark.skipif(
+    os.environ.get("TRITON_INTERPRET") != "1", reason="CPU Triton interpreter required"
+)
+def test_dflash_topk_pack_unpack_interpreter():
+    from vllm.model_executor.layers.sm70_topk_gather import (
+        _pack_f32_stacked,
+        _unpack_f32_stacked,
+    )
+
+    rows, k, tp = 3, 16, 4
+    values = [
+        torch.arange(rows * k).reshape(rows, k).half() - rank for rank in range(tp)
+    ]
+    ids = [torch.arange(rows * k).reshape(rows, k) + rank * 60000 for rank in range(tp)]
+    ids[-1][-1, -1] = 248319
+    wires = []
+    for rank in range(tp):
+        wire = torch.empty((rows, tp * k * 2), dtype=torch.float32)
+        _pack_f32_stacked[(1,)](values[rank], ids[rank], wire, rows, k, tp, rank, 256)
+        wires.append(wire)
+    out_values = torch.empty((rows, tp * k), dtype=torch.float16)
+    out_ids = torch.empty((rows, tp * k), dtype=torch.int64)
+    _unpack_f32_stacked[(1,)](sum(wires), out_values, out_ids, rows * tp * k, True, 256)
+    assert torch.equal(out_values, torch.cat(values, dim=-1))
+    assert torch.equal(out_ids, torch.cat(ids, dim=-1))
+
+
+@pytest.mark.parametrize("rows", [1, 16, 17, 64])
+def test_dflash_topk_custom_ar_wiring(monkeypatch, rows):
+    from vllm.model_executor.layers import sm70_topk_gather as gather
+
+    class Launch:
+        def __init__(self, fn):
+            self.fn = fn
+
+        def __getitem__(self, grid):
+            return self.fn
+
+    k, tp = 16, 4
+    values = (torch.arange(rows * k).reshape(rows, k) / 8).half()
+    ids = torch.arange(rows * k).reshape(rows, k) % 248320
+    ids[0, 0] = 248319
+    rank_values = [values + rank for rank in range(tp)]
+    rank_ids = [(ids + rank * 60000) % 248320 for rank in range(tp)]
+
+    def pack(vals, tokens, out, nrows, width, nranks, rank, block):
+        wire = out.view(nrows, nranks, width, 2)
+        wire.zero_()
+        wire[:, rank, :, 0] = vals
+        wire[:, rank, :, 1] = tokens
+
+    def unpack(wire, out_values, out_ids, count, half, block):
+        pairs = wire.view(rows, tp * k, 2)
+        out_values.copy_(pairs[..., 0])
+        out_ids.copy_(pairs[..., 1].to(torch.int64))
+
+    def reduce(wire):
+        result = wire.clone()
+        for rank in range(1, tp):
+            peer = torch.empty_like(wire)
+            pack(rank_values[rank], rank_ids[rank], peer, rows, k, tp, rank, 256)
+            result += peer
+        return result
+
+    ca = SimpleNamespace(
+        disabled=False,
+        sm70_pcie_switch=False,
+        should_custom_ar=lambda x: True,
+        custom_all_reduce=reduce,
+    )
+    monkeypatch.setattr(gather, "_pack_f32_stacked", Launch(pack))
+    monkeypatch.setattr(gather, "_unpack_f32_stacked", Launch(unpack))
+    monkeypatch.setattr(gather, "get_tensor_model_parallel_rank", lambda: 0)
+    monkeypatch.setattr(
+        gather,
+        "get_tp_group",
+        lambda: SimpleNamespace(device_communicator=SimpleNamespace(ca_comm=ca)),
+    )
+    result = gather._try_custom_ar_topk_gather(
+        values, ids, vocab_size=248320, tp_size=tp
+    )
+    assert result is not None
+    torch.testing.assert_close(
+        result[0], torch.cat(rank_values, dim=-1), rtol=0, atol=0
+    )
+    assert torch.equal(result[1], torch.cat(rank_ids, dim=-1))
+    assert (
+        gather._try_custom_ar_topk_gather(values, ids, vocab_size=2**24, tp_size=tp)
+        is None
+    )
+    ca.disabled = True
+    assert (
+        gather._try_custom_ar_topk_gather(values, ids, vocab_size=248320, tp_size=tp)
+        is None
+    )
+    ca.disabled = False
+    ca.sm70_pcie_switch = True
+    assert (
+        gather._try_custom_ar_topk_gather(values, ids, vocab_size=248320, tp_size=tp)
+        is None
+    )
+    ca.sm70_pcie_switch = False
+    ca.should_custom_ar = lambda x: False
+    assert (
+        gather._try_custom_ar_topk_gather(values, ids, vocab_size=248320, tp_size=tp)
+        is None
+    )
+
+
+def test_dflash_topk_collective_fallback(monkeypatch):
+    values = torch.arange(16, dtype=torch.float16).reshape(1, 16)
+    ids = torch.arange(16, dtype=torch.int64).reshape(1, 16)
+    head = SimpleNamespace(
+        quant_method=UnquantizedEmbeddingMethod(),
+        maybe_get_sm70_dflash2_top20=lambda *args: (values, ids),
+        num_embeddings_padded=248320,
+    )
+    model = SimpleNamespace(
+        lm_head=head,
+        model=SimpleNamespace(candidate_selector=SimpleNamespace(top_k=16)),
+        output_multiplier=1.0,
+        final_logit_softcapping=None,
+    )
+    gather = Mock(side_effect=lambda x, dim: torch.cat([x, x], dim=dim))
+    monkeypatch.setattr(
+        dflash2_model, "get_tensor_model_parallel_world_size", lambda: 2
+    )
+    monkeypatch.setattr(
+        dflash2_model, "_try_custom_ar_topk_gather", lambda *a, **k: None
+    )
+    monkeypatch.setattr(dflash2_model, "tensor_model_parallel_all_gather", gather)
+    actual_ids, actual_values = DFlash2Qwen3ForCausalLM.compute_candidates(
+        model, torch.empty((1, 8))
+    )
+    expected_values, selected = torch.topk(torch.cat([values, values], dim=-1), 16)
+    assert torch.equal(actual_values, expected_values.float())
+    assert torch.equal(actual_ids, torch.cat([ids, ids], dim=-1).gather(-1, selected))
+    assert gather.call_count == 2
 
 
 def test_lm_head_candidate_interface_falls_back_when_rerank_is_disabled(monkeypatch):
@@ -2259,6 +2411,11 @@ def _dflash_context_proposal(monkeypatch, speculator_cls, *, k, sampled, rejecte
     return speculator, dispatch, output
 
 
+@pytest.mark.skipif(
+    torch.cuda.is_available(),
+    reason="runs its Triton kernels on CPU tensors through the interpreter; "
+    "on a CUDA host Triton needs device tensors",
+)
 @pytest.mark.parametrize("intermediate_prefill", [True, False])
 def test_dflash_materializes_context_and_keeps_query_width(
     monkeypatch, intermediate_prefill
@@ -2282,6 +2439,11 @@ def test_dflash_materializes_context_and_keeps_query_width(
         assert output.shape == (1, 7)
 
 
+@pytest.mark.skipif(
+    torch.cuda.is_available(),
+    reason="runs its Triton kernels on CPU tensors through the interpreter; "
+    "on a CUDA host Triton needs device tensors",
+)
 def test_dflash2_zero_drafts_materializes_context_without_query(monkeypatch):
     speculator, dispatch, output = _dflash_context_proposal(
         monkeypatch, DFlash2Speculator, k=0, sampled=3, rejected=1

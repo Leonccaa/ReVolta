@@ -63,21 +63,31 @@ def test_interpreted_e4m3_reader_against_float64():
 
 
 @pytest.mark.parametrize(
-    "heads,draft,reuse,expected",
+    "rows,heads,draft,reuse,xqa_page4,grouped_page4,expected",
     [
-        (6, False, False, "grouped"),
-        (6, True, True, "decode"),
-        (12, True, False, "grouped"),
-        (12, True, True, "triton"),
+        (8, 6, False, False, True, False, "grouped"),
+        (8, 6, True, True, False, True, "decode"),
+        (8, 12, True, False, True, True, "grouped"),
+        (8, 12, True, True, True, True, "triton"),
+        (4, 4, False, False, True, True, "decode"),
+        (1, 4, True, True, True, True, "decode"),
+        (8, 4, True, True, True, True, "decode"),
+        (4, 4, False, False, False, True, "triton"),
+        (8, 4, False, False, False, True, "grouped"),
+        (16, 4, False, False, True, True, "grouped"),
+        (32, 4, False, False, True, True, "grouped"),
+        (64, 4, False, False, True, True, "grouped"),
+        (8, 4, False, False, True, False, "triton"),
     ],
 )
-def test_per_vector_draft_decode_uses_h6_reader(
-    heads, draft, reuse, expected, monkeypatch
+def test_per_vector_native_reader_dispatch(
+    rows, heads, draft, reuse, xqa_page4, grouped_page4, expected, monkeypatch
 ):
     from vllm.forward_context import ForwardContext, override_forward_context
     from vllm.models.qwen4_exp.nvidia.ops import qsa
 
-    rows = 8
+    monkeypatch.setattr(qsa, "_SM70_QSA_XQA_PAGE4", xqa_page4)
+    monkeypatch.setattr(qsa, "_SM70_QSA_GROUPED_PAGE4", grouped_page4)
     _, _, view = cache()
     q = torch.empty((rows, heads, 256), dtype=torch.float16)
     indices = torch.empty((rows, 2051), dtype=torch.int32)

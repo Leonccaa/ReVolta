@@ -4,9 +4,9 @@
 
 Type, default, category and description come from vllm/envs.py (static
 parse; never imports vllm). Release, range, trade-off and metrics come from
-tools/env_docs_notes.py. The ReVolta profile value comes from
-vllm/revolta_profile.py. The speculative_config.sm70_dflash2 table reads the
-Sm70DFlash2Config fields.
+tools/env_docs_notes.py. The ReVolta profile value comes from the
+tables in tools.config_inventory.PROFILE_SOURCES. The
+speculative_config.sm70_dflash2 table reads the Sm70DFlash2Config fields.
 
   python tools/gen_env_docs.py           rewrite the generated block
   python tools/gen_env_docs.py --check   fail if the block is out of date
@@ -20,6 +20,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from tools.config_inventory import profile_tables  # noqa: E402
 from tools.env_docs_notes import (  # noqa: E402
     COMPACT_SECTIONS,
     DFLASH2_NOTES,
@@ -47,17 +48,20 @@ def annotations(envs_source: str) -> dict[str, str]:
     return out
 
 
-def profile_values(source: str) -> dict[str, list[str]]:
+def profile_values(tables: dict[str, dict]) -> dict[str, list[str]]:
     values: dict[str, list[str]] = {}
     labels = {
         "COMMON_DEFAULTS": "",
         "AWQ_DEFAULTS": "AWQ",
         "AWQ_MTP_WIDE_VERIFY_DEFAULTS": "AWQ MTP4 wide verifier",
+        "QWEN4_35B_SPEC_DEFAULTS": "Qwen4-35B-A3B with MTP or DFlash2",
+        "QWEN4_35B_MTP_DEFAULTS": "Qwen4-35B-A3B with MTP",
+        "QWEN4_35B_MTP_FP8_DEFAULTS": "Qwen4-35B-A3B FP8 with MTP",
         "NVFP4_DEFAULTS": "NVFP4",
         "DFLASH_DEFAULTS": "DFlash2",
         "AWQ_DFLASH_DEFAULTS": "AWQ+DFlash2",
         "AWQ_DFLASH_PLANAR_KV_DEFAULTS": "AWQ+DFlash2, planar KV",
-        "NVFP4_DFLASH_PLANAR_KV_DEFAULTS": "NVFP4+DFlash2, planar KV",
+        "NVFP4_DFLASH_PLANAR_KV_DEFAULTS": "NVFP4/FP8+DFlash2, planar KV",
         "MTP_PLANAR_KV_DEFAULTS": "fixed MTP, planar KV",
         "MTP_DSD_PLANAR_KV_DEFAULTS": "dynamic MTP, planar KV",
         "MTP_DSD_PLANAR_KV_WIDE_DEFAULTS": "dynamic MTP with 5+ drafts, planar KV",
@@ -68,17 +72,32 @@ def profile_values(source: str) -> dict[str, list[str]]:
         "HYBRID_SERVING_DEFAULTS": "vllm serve",
         "DFLASH_SERVING_DEFAULTS": "DFlash2, vllm serve",
     }
-    for node in ast.parse(source).body:
-        if (
-            isinstance(node, ast.Assign)
-            and isinstance(node.targets[0], ast.Name)
-            and node.targets[0].id in labels
-        ):
-            label = labels[node.targets[0].id]
-            for name, value in ast.literal_eval(node.value).items():
-                values.setdefault(name, []).append(
-                    f"`{value}` ({label})" if label else f"`{value}`"
-                )
+    # The order the tables had in one file, which orders a variable's values.
+    order = (
+        "COMMON_DEFAULTS",
+        "AWQ_DEFAULTS",
+        "AWQ_MTP_WIDE_VERIFY_DEFAULTS",
+        "QWEN4_35B_SPEC_DEFAULTS",
+        "QWEN4_35B_MTP_DEFAULTS",
+        "NVFP4_DEFAULTS",
+        "DFLASH_DEFAULTS",
+        "HYBRID_SERVING_DEFAULTS",
+        "DFLASH_SERVING_DEFAULTS",
+        "AWQ_DFLASH_DEFAULTS",
+        "AWQ_DFLASH_PLANAR_KV_DEFAULTS",
+        "AWQ_DFLASH_PLANAR_KV_MIXED_PREFILL_DEFAULTS",
+        "NVFP4_DFLASH_PLANAR_KV_DEFAULTS",
+        "MTP_PLANAR_KV_DEFAULTS",
+        "MTP_DSD_PLANAR_KV_DEFAULTS",
+        "MTP_DSD_PLANAR_KV_WIDE_DEFAULTS",
+        "CUSTOM_AR_DEFAULTS",
+    )
+    for table in order:
+        label = labels[table]
+        for name, value in tables.get(table, {}).items():
+            values.setdefault(name, []).append(
+                f"`{value}` ({label})" if label else f"`{value}`"
+            )
     return values
 
 
@@ -137,7 +156,7 @@ def render() -> str:
     if errors:
         raise SystemExit("envs.py metadata errors:\n" + "\n".join(errors))
     types = annotations(envs_source)
-    profile = profile_values((ROOT / "vllm/revolta_profile.py").read_text())
+    profile = profile_values(profile_tables(ROOT))
     missing = sorted(set(NOTES) - set(metadata))
     if missing:
         raise SystemExit(f"notes for unregistered variables: {missing}")

@@ -226,6 +226,17 @@ class HFConfigParser(ConfigParserBase):
                 trust_remote_code=trust_remote_code,
                 **kwargs,
             )
+        elif model_type == "qwen4_moe":
+            # Qwen4 MoE checkpoints run on the Qwen4Exp implementation; adapt
+            # their config until Transformers supports qwen4_moe configs.
+            for section in ("text", "vision"):
+                if f"{section}_config" in config_dict:
+                    config_dict[f"{section}_config"]["model_type"] = (
+                        f"qwen4_exp_{section}"
+                    )
+            config_dict["model_type"] = "qwen4_exp"
+            kwargs.setdefault("name_or_path", str(model))
+            config = _CONFIG_REGISTRY["qwen4_exp"].from_dict(config_dict, **kwargs)
         else:
             if model_type in _CONFIG_REGISTRY:
                 # Register the config class to AutoConfig to ensure it's used
@@ -519,6 +530,21 @@ def _uses_mrope(config: PretrainedConfig) -> bool:
 
 def uses_mrope(config: PretrainedConfig) -> bool:
     """Detect if the model with this config uses M-ROPE."""
+    if config.model_type == "hy_v4_flash":
+        from vllm.models.hy_v4_flash.configs import (
+            SLIDING_ATTENTION,
+            SPARSE_ATTENTION,
+            HYV4FlashVLConfig,
+        )
+
+        if isinstance(config, HYV4FlashVLConfig):
+            # Hy4 VL uses one MRoPE layout for both attention layer types.
+            rope = config.text_config.rope_parameters or {}
+            section = rope.get(SLIDING_ATTENTION, {}).get("mrope_section")
+            assert section == rope.get(SPARSE_ATTENTION, {}).get("mrope_section")
+            if section is not None:
+                return True
+
     return (
         _uses_mrope(config)
         or _uses_mrope(config.get_text_config())

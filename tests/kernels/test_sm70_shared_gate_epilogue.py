@@ -11,15 +11,16 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.mark.parametrize("hidden", [2560, 2048])
 @pytest.mark.parametrize("rows", [2, 3, 4, 5, 8, 15, 16])
-def test_batch_gate_replays_changed_inputs(rows):
+def test_batch_gate_replays_changed_inputs(rows, hidden):
     if not ops.has_qwen38_shared_gate_sigmoid_mul():
         pytest.skip("build the new native _C operator first")
     generator = torch.Generator(device="cuda").manual_seed(17)
     logits = torch.empty(rows, 1, dtype=torch.float16, device="cuda")
     # Aligned output view with guards on both sides, shared across replays.
-    storage = torch.full((rows * 2560 + 16,), -37, dtype=torch.float16, device="cuda")
-    out = storage[8:-8].view(rows, 2560)
+    storage = torch.full((rows * hidden + 16,), -37, dtype=torch.float16, device="cuda")
+    out = storage[8:-8].view(rows, hidden)
     source = torch.empty_like(out)
     logits.zero_()
     ops.qwen38_shared_gate_sigmoid_mul_out(out, logits)
@@ -55,3 +56,16 @@ def test_batch_gate_rejects_unaligned_output():
     logits = torch.empty(2, 1, dtype=torch.float16, device="cuda")
     with pytest.raises(RuntimeError, match="half2 aligned"):
         ops.qwen38_shared_gate_sigmoid_mul_out(storage[1:].view(2, 2560), logits)
+
+
+@pytest.mark.parametrize("hidden", [2560, 2048])
+def test_single_token_exact_gate_matches_eager(hidden):
+    if not ops.has_qwen38_shared_gate_exact():
+        pytest.skip("build the native _C operator first")
+    generator = torch.Generator(device="cuda").manual_seed(23)
+    x = torch.randn(1, hidden, generator=generator, device="cuda").half()
+    weight = (torch.randn(1, hidden, generator=generator, device="cuda") * 0.05).half()
+    out = torch.randn(1, hidden, generator=generator, device="cuda").half()
+    expected = torch.sigmoid(torch.nn.functional.linear(x, weight)) * out
+    ops.qwen38_shared_gate_exact_out(out, x, weight)
+    torch.testing.assert_close(out, expected, rtol=2e-3, atol=2e-3)

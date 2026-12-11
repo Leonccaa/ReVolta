@@ -32,6 +32,10 @@ def _ple_input_prepare_max_padded_requests() -> int:
 class Qwen4ExpModelState(MambaHybridModelState):
     """Add rollback-safe PLE n-gram context to the model inputs."""
 
+    # This runner's PLE offload results, set only when a prefill lane is
+    # configured (see PleOffloadLayer.wait_offloaded_output).
+    ple_offload_io: tuple | None = None
+
     def __init__(
         self,
         vllm_config: VllmConfig,
@@ -110,6 +114,8 @@ class Qwen4ExpModelState(MambaHybridModelState):
         req_states: RequestState,
     ) -> dict[str, Any]:
         model_inputs = super().prepare_inputs(input_batch, req_states)
+        if self.ple_offload_io is not None:
+            model_inputs["ple_offload_io"] = self.ple_offload_io
         if not self.uses_ngram_embedding:
             return model_inputs
 
@@ -179,6 +185,8 @@ class Qwen4ExpModelState(MambaHybridModelState):
         num_tokens: int,
     ) -> dict[str, Any]:
         model_inputs = super().prepare_dummy_inputs(num_reqs, num_tokens)
+        if self.ple_offload_io is not None:
+            model_inputs["ple_offload_io"] = self.ple_offload_io
         if not self.uses_ngram_embedding:
             return model_inputs
 

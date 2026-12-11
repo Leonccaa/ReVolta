@@ -12,6 +12,7 @@ from collections.abc import Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from dataclasses import replace
+from typing import cast
 
 import numpy as np
 import torch
@@ -27,11 +28,15 @@ from vllm.config import (
     get_current_vllm_config,
     get_current_vllm_config_or_none,
 )
+from vllm.config.kernel import Sm70PleTuningConfig
 from vllm.distributed import tensor_model_parallel_all_reduce
+from vllm.distributed.device_communicators.cuda_wrapper import (
+    clear_torch_cuda_last_error,
+)
 from vllm.forward_context import get_forward_context
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.ple.ngram import (
-    SM70_PLE_NGRAM,
+    Sm70PLENgramCapability,
     sm70_ple_ngram_ids,
 )
 from vllm.model_executor.layers.linear import ReplicatedLinear
@@ -60,6 +65,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     is_layer_skipped,
 )
 from vllm.model_executor.layers.vocab_parallel_embedding import (
+    UnquantizedEmbeddingMethod,
     VocabParallelEmbedding,
     get_masked_input_and_mask,
     pad_vocab_size,
@@ -88,6 +94,7 @@ from vllm.v1.attention.backends.short_conv_attn import (
 )
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.lane.scope import scoped_buffer
 
 from ..common.ple import (
     PLE_SHARD_PREFIX,
@@ -101,6 +108,7 @@ from ..common.ple import (
     copy_ple_embedding_shard_,
     copy_ple_embedding_shard_tiers_,
     kv_cache_bytes_for_max_model_len,
+    numa_host_memory,
     plan_ple_disk_segments,
     plan_ple_placement,
     ple_cascade_configured,
@@ -203,12 +211,14 @@ def _gather_ple_fp8_from_pinned_kernel(
     output_ptr,
     embedding_dim: tl.constexpr,
     BLOCK_D: tl.constexpr,
+    IS_FP8: tl.constexpr = True,
 ):
     """Gather and dequantize one PLE row per program from pinned host memory.
 
     A negative id marks a row this gather does not own; it is written as
     zeros without touching the table. Pointing such rows at a real row
     instead makes them all read the same address, which PCIe serializes.
+    Without IS_FP8 the table holds rows in the output dtype and is copied.
     """
 
     # int64 row offsets: row * embedding_dim overflows int32 past 2**31.
@@ -217,14 +227,18 @@ def _gather_ple_fp8_from_pinned_kernel(
     valid = local_idx >= 0
     offsets = tl.arange(0, BLOCK_D)
     mask = offsets < embedding_dim
-    byte_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.uint8))
+    element_type = tl.uint8 if IS_FP8 else output_ptr.dtype.element_ty
+    row_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(element_type))
     raw = tl.load(
-        byte_ptr + local_idx * embedding_dim + offsets,
+        row_ptr + local_idx * embedding_dim + offsets,
         mask=offsets < tl.where(valid, embedding_dim, 0),
         other=0,
     )
-    scale = tl.load(scale_ptr).to(tl.float32)
-    values = tl.where(valid, _e4m3fn_byte_to_float(raw) * scale, 0.0)
+    if IS_FP8:
+        scale = tl.load(scale_ptr).to(tl.float32)
+        values = tl.where(valid, _e4m3fn_byte_to_float(raw) * scale, 0.0)
+    else:
+        values = tl.where(valid, raw.to(tl.float32), 0.0)
     tl.store(output_ptr + row_idx * embedding_dim + offsets, values, mask=mask)
 
 
@@ -551,6 +565,13 @@ class Qwen4ExpPLEFp8EmbeddingMethod(QuantizeMethodBase):
             prepare_accelerator_weight()
 
 
+class Qwen4ExpPLEPinnedHostMethod(UnquantizedEmbeddingMethod):
+    """Unquantized PLE rows held by Qwen4ExpPinnedHostEmbedding's tables."""
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        layer.prepare_accelerator_weight()
+
+
 def _get_ple_embedding_quant_method(
     quant_config: QuantizationConfig | None,
     prefix: str,
@@ -619,29 +640,58 @@ def _should_use_pinned_host_ple(
     return capability is not None and capability.major < 8
 
 
-def full_fp8_ple_bytes_per_rank(config: VllmConfig) -> int:
-    """Return the unallocated FP8 table bytes on one PLE worker."""
+def ple_host_table_bytes_per_rank(
+    config: VllmConfig, budget: int | None
+) -> tuple[int, int]:
+    """Return required pinned bytes and a separate warning-only upper bound."""
+    from vllm.model_executor.layers.quantization.modelopt import (
+        ModelOptMixedPrecisionConfig,
+    )
+
     text = config.model_config.hf_text_config
-    if (
-        ple_offload_enabled(config)
-        or envs.VLLM_PLE_DISK_OFFLOAD
-        or getattr(text, "ple_embedding_dtype", None) == "nvfp4"
-        or not _should_use_pinned_host_ple(text, device_id=0)
-    ):
-        return 0
+    storage = str(getattr(text, "ple_embedding_dtype", "")).removeprefix("torch.")
+    cascade = config.kernel_config.ple_disk_cascade_active
+    hybrid = envs.VLLM_SM70_QWEN38_HYBRID_PLE
+    remote_only = (ple_offload_enabled(config) or envs.VLLM_PLE_DISK_OFFLOAD) and not (
+        hybrid or cascade
+    )
+    uses_cap = not remote_only and storage != "nvfp4"
+    if uses_cap and not cascade and not _should_use_pinned_host_ple(text, device_id=0):
+        return 0, 0
+
+    quant = config.quant_config
+    # The loader applies its prefix mapping before choosing each layer's
+    # quantization method. Without forced FP8, use model dtype as an upper
+    # bound when the checkpoint can mix FP8 and unquantized PLE layers.
+    mixed_dtype = storage != "float8_e4m3fn" and (
+        isinstance(quant, ModelOptMixedPrecisionConfig)
+        or isinstance(quant, Fp8Config)
+        and quant.is_checkpoint_fp8_serialized
+    )
     heads = (text.ngram_size - 1) * text.heads_per_ngram
-    rows = sum(
+    head_dim = text.ple_embed_dim // heads
+    model_dtype = cast(torch.dtype, config.model_config.dtype)
+    element_size = 1 if storage == "float8_e4m3fn" or cascade else model_dtype.itemsize
+    row_bytes = head_dim * element_size
+    tp_size = config.parallel_config.tensor_parallel_size
+    rows = (
         pad_vocab_size(
             sum(_ngram_vocab_sizes(text.ngram_vocab_size_base, heads, layer)),
             text.make_ngram_vocab_size_divisible_by,
         )
+        // tp_size
         for layer in range(len(set(text.ple_layer_ids)))
     )
-    return (
-        rows
-        * (text.ple_embed_dim // heads)
-        // config.parallel_config.tensor_parallel_size
-    )
+    # Without cascade, hybrid decode pins the whole local table as plain
+    # pinned placement does, so both are known.
+    known = uses_cap and not (cascade or mixed_dtype)
+    if uses_cap and budget is not None:
+        if known:
+            budget -= budget % row_bytes
+        table_bytes = sum(min(budget, layer_rows * row_bytes) for layer_rows in rows)
+    else:
+        table_bytes = sum(rows) * row_bytes
+    return (table_bytes, 0) if known else (0, table_bytes)
 
 
 # cudaHostRegisterPortable | cudaHostRegisterMapped. On a UVA system this is
@@ -653,8 +703,11 @@ _CUDA_HOST_REGISTER_PORTABLE_MAPPED = 0x01 | 0x02
 
 def _unregister_host_ptr(ptr: int) -> None:
     # Runs only when the table is garbage collected; process exit releases
-    # the registration together with the CUDA context.
-    torch.cuda.cudart().cudaHostUnregister(ptr)
+    # the registration together with the CUDA context. A failure is only
+    # CUDA's last error, cleared so that no later kernel launch check raises
+    # it as its own.
+    if torch.cuda.cudart().cudaHostUnregister(ptr).value != 0:
+        clear_torch_cuda_last_error()
 
 
 def _pin_host_tensor_exact(tensor: torch.Tensor) -> None:
@@ -698,7 +751,11 @@ def _long_context_host_placement() -> bool:
 
 
 class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
-    """TP-sharded FP8 PLE table split between device memory and pinned host.
+    """TP-sharded PLE table split between device memory and pinned host.
+
+    The table holds FP8 checkpoint rows with their global scale, or the rows
+    of an unquantized (BF16) checkpoint converted to the model dtype, as the
+    regular embedding does on load.
 
     The base embedding is constructed on the meta device, so nothing is
     allocated up front. The real tables are built lazily on the first
@@ -719,14 +776,13 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         params_dtype: torch.dtype | None,
         padding_size: int,
         prefix: str,
-        quant_method: QuantizeMethodBase,
+        quant_method: QuantizeMethodBase | None,
     ) -> None:
         if not is_pin_memory_available():
             raise RuntimeError("Qwen4Exp PLE host offload requires pinned host memory")
-        if not isinstance(quant_method, Qwen4ExpPLEFp8EmbeddingMethod):
-            raise NotImplementedError(
-                "Qwen4Exp pinned-host PLE currently requires FP8 checkpoint storage"
-            )
+        self._fp8 = isinstance(quant_method, Qwen4ExpPLEFp8EmbeddingMethod)
+        if quant_method is None:
+            quant_method = Qwen4ExpPLEPinnedHostMethod()
 
         with torch.device("meta"):
             super().__init__(
@@ -754,6 +810,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             raise ValueError(f"Duplicate layer name: {prefix}")
         static_forward_context[prefix] = self
         self._meta_weight_dtype = meta_weight.dtype
+        self._row_bytes = self.embedding_dim * meta_weight.element_size()
         # Placeholder parameter: keeps the loader contract (a CPU-resident
         # ``weight`` that must not be moved to the device) without holding
         # rows; the tables live in ple_device_table / ple_host_storage.
@@ -769,17 +826,21 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         )
         placeholder._vllm_keep_on_cpu = True
         self.weight = placeholder
-        self.weight_scale = create_fp8_scale_parameter(
-            PerTensorScaleParameter,
-            [self.num_embeddings_per_partition],
-            self.embedding_dim,
-            None,
-            self.weight_loader,
-            scale_dtype=params_dtype,
-        )
+        self.weight_scale: torch.Tensor | None = None
+        if self._fp8:
+            self.weight_scale = create_fp8_scale_parameter(
+                PerTensorScaleParameter,
+                [self.num_embeddings_per_partition],
+                self.embedding_dim,
+                None,
+                self.weight_loader,
+                scale_dtype=params_dtype,
+            )
+            self._output_dtype = self.weight_scale.dtype
+        else:
+            self._output_dtype = meta_weight.dtype
         self._accelerator_weight_views: dict[int, torch.Tensor] = {}
         self._accelerator_weight_ptrs: dict[int, int] = {}
-        self._output_dtype = self.weight_scale.dtype
         self._device_rows = 0
         self._host_rows = 0
         self._disk_rows = 0
@@ -830,9 +891,15 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         disk tier. A configured budget is checked once before the ranks start
         (check_ple_host_share) and used as given.
         """
-        host_available = available_host_bytes()
-        host_total = total_host_bytes()
-        if not budget or host_available is None or host_total is None:
+        if not budget:
+            return budget
+        numa_memory = numa_host_memory()
+        if numa_memory is None:
+            host_available = available_host_bytes()
+            host_total = total_host_bytes()
+        else:
+            host_total, host_available, _ = numa_memory
+        if host_available is None or host_total is None:
             return budget
         # The table lives on the first pipeline stage only, so its
         # tensor-parallel ranks are the ones sharing this host's memory.
@@ -871,7 +938,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         the rows beyond device and host are read from the mapped checkpoint on
         disk -- instead of overcommitting the device.
         """
-        row_bytes = self.embedding_dim
+        row_bytes = self._row_bytes
         total_rows = self._meta_weight_shape[0]
         table_bytes = total_rows * row_bytes
         explicit_host = ple_host_budget_bytes()
@@ -931,7 +998,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         return placement
 
     def materialize_tables(self) -> None:
-        """Allocate the device and host parts of the FP8 table (idempotent)."""
+        """Allocate the device and host parts of the table (idempotent)."""
         if self.ple_device_table is not None:
             return
         device = torch.device("cuda", torch.accelerator.current_device_index())
@@ -959,16 +1026,17 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         # the forward, the same reason the host pointer is cached below.
         self._device_table_ptr = self.ple_device_table.data_ptr()
         logger.info(
-            "Qwen4Exp PLE table placement: %d of %d rows in device memory "
+            "Qwen4Exp PLE table placement (%s): %d of %d rows in device memory "
             "(%s), %d rows in pinned host memory (%s), %d rows on the disk "
             "tier (%s)",
+            self._meta_weight_dtype,
             placement.vram_rows,
             placement.total_rows,
-            format_gib(placement.vram_rows * self.embedding_dim),
+            format_gib(placement.vram_rows * self._row_bytes),
             placement.host_rows,
-            format_gib(placement.host_rows * self.embedding_dim),
+            format_gib(placement.host_rows * self._row_bytes),
             placement.disk_rows,
-            format_gib(placement.disk_rows * self.embedding_dim),
+            format_gib(placement.disk_rows * self._row_bytes),
         )
 
     def load_shard(
@@ -979,11 +1047,14 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         tp_start: int,
         tp_end: int,
     ) -> int:
-        """Copy one checkpoint shard into whichever resident tier owns its rows."""
-        if loaded_weight.dtype != torch.float8_e4m3fn:
+        """Copy one checkpoint shard into whichever resident tier owns its rows.
+
+        Unquantized shards are converted to the table dtype by the copy.
+        """
+        if (loaded_weight.dtype == torch.float8_e4m3fn) != self._fp8:
             raise ValueError(
-                "PLE resident shard dtype mismatch: expected "
-                f"torch.float8_e4m3fn, got {loaded_weight.dtype}"
+                "PLE resident shard dtype mismatch: table holds "
+                f"{self._meta_weight_dtype}, got {loaded_weight.dtype}"
             )
         self.materialize_tables()
         assert self.ple_device_table is not None
@@ -1036,7 +1107,8 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
 
     def prepare_accelerator_weight(self) -> None:
         self.materialize_tables()
-        _validate_fp8_checkpoint(self)
+        if self._fp8:
+            _validate_fp8_checkpoint(self)
         if not self._checkpoint_shard_loaded and not self._accelerator_weight_views:
             # Dummy loading initializes only the zero-row parameter, not these
             # private tables. Ensure finite profiling data before graph capture.
@@ -1077,7 +1149,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
     def embedding_lookup(
         self, input_: torch.Tensor, remote_rows: torch.Tensor | None = None
     ) -> torch.Tensor:
-        """Gather FP8 rows from the device/host split, emit scaled values.
+        """Gather rows from the device/host split, emit model-dtype values.
 
         Both gathers always run: branching on whether any id falls into the
         host half would need a device-to-host sync on every decode step. Each
@@ -1085,9 +1157,10 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         without reading its table; negative input ids (another rank's rows)
         stay -1 in both.
 
-        ``remote_rows`` are the raw FP8 bytes the PLE offload worker wrote for
-        this batch, one row per id in ``input_`` order. Ids beyond the resident
-        rows skip the local read and take the worker's row in the final merge,
+        ``remote_rows`` (FP8 tables only) are the raw FP8 bytes the PLE
+        offload worker wrote for this batch, one row per id in ``input_``
+        order. Ids beyond the resident rows skip the local read and take the
+        worker's row in the final merge,
         dequantized by the same kernel arithmetic as the resident gathers.
         """
 
@@ -1263,6 +1336,8 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
         self._disk_shard_pointers: list[int] = []
         self._disk_mapped_paths: set[str] = set()
         runtime = get_current_vllm_config_or_none()
+        tuning = runtime.kernel_config.sm70_ple_tuning if runtime is not None else None
+        self._sm70_ple_ngram = Sm70PLENgramCapability(tuning or Sm70PleTuningConfig())
         self._release_disk_pages = bool(
             getattr(
                 getattr(runtime, "kernel_config", None), "ple_disk_release_pages", False
@@ -1331,9 +1406,10 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
                 num_threads,
             )
         elif _should_use_pinned_host_ple(config):
-            if quant_method is None:
+            if quant_method is None and self._cascade:
+                # The worker's disk tier transports FP8 bytes only.
                 raise NotImplementedError(
-                    "Qwen4Exp pinned-host PLE requires FP8 checkpoint storage"
+                    "Qwen4Exp PLE disk cascade requires FP8 checkpoint storage"
                 )
             self.ngram_embedding = Qwen4ExpPinnedHostEmbedding(
                 padded_vocab_size,
@@ -1594,7 +1670,7 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
             and self.ngram_size == 3
             and self.heads_per_ngram == 8
         ):
-            reason = SM70_PLE_NGRAM.reason(
+            reason = self._sm70_ple_ngram.reason(
                 input_ids,
                 query_start_loc,
                 ngram_context,
@@ -1617,10 +1693,10 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
 
         if (
             is_offload_process()
-            and num_tokens <= 16
             and self.ngram_size == 3
             and self.heads_per_ngram == 8
             and self.ngram_heads == 16
+            and num_tokens <= self._sm70_ple_ngram.tuning.ngram_cpu_max_tokens
             and self.layer_multipliers.numel() == 3
             and self.ngram_heads_vocab_sizes.numel() == 16
             and self.ngram_heads_offsets.numel() == 16
@@ -1661,7 +1737,9 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
             num_valid_tokens = num_tokens
 
         positions = self.positions_buffer[:num_tokens]
-        packed = self.padded_buffer[:num_reqs, :max_seq_len]
+        # A prefill lane gets its own copy (vllm.v1.lane.scope).
+        padded = scoped_buffer(self, "padded_buffer", self.padded_buffer)
+        packed = padded[:num_reqs, :max_seq_len]
         packed.fill_(self.eos_token_id)
         request_indices = torch.searchsorted(query_start_loc, positions, right=True) - 1
         request_indices.clamp_(max=num_reqs - 1)
@@ -1842,6 +1920,7 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
         query_start_loc: torch.Tensor,
         ngram_context: torch.Tensor,
         output_buffer: torch.Tensor | None = None,
+        ple_offload_io: tuple | None = None,
     ) -> torch.Tensor:
         input_ids = input_ids.reshape(-1)
         num_tokens = input_ids.shape[0]
@@ -1889,7 +1968,9 @@ class Qwen4ExpNGramEmbedding(PleOffloadLayer):
             # Only cascade merges resident tiers with the worker's rows.
             # Hybrid decode uses the complete local table and submits no
             # remote request, so it must not capture a wait on that result.
-            remote_rows = self.wait_offloaded_output(hidden_states, num_tokens)
+            remote_rows = self.wait_offloaded_output(
+                hidden_states, num_tokens, ple_offload_io
+            )
             return self.ngram_embedding(ngram_ids, remote_rows=remote_rows).flatten(-2)
         return self.ngram_embedding(ngram_ids).flatten(-2)
 
@@ -2741,6 +2822,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         hidden_size = x_spec.size(-1)
         # The native rollback clamp comes from the physical state width. DSD
         # narrows the segments in spec_query_start_loc, not that clamp.
+        # The native launcher caps the batch at 8 requests and 64 rows.
         if (
             envs.VLLM_SM70_MTP_PLE_CONV
             and 1 <= num_reqs <= 8
@@ -3092,6 +3174,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
         ngram_context: torch.Tensor,
         *,
         hc_sp: bool = False,
+        ple_offload_io: tuple | None = None,
     ) -> torch.Tensor:
         input_ids = input_ids.reshape(-1)
         if not hc_sp and input_ids.shape[0] != hidden_states.shape[0]:
@@ -3105,6 +3188,7 @@ class Qwen4ExpPLELayer(nn.Module, MambaBase):
             input_ids,
             query_start_loc,
             ngram_context,
+            ple_offload_io=ple_offload_io,
         )
         embeddings = self._dequantize_embeddings(embeddings, hidden_states.dtype)
         if hc_sp:
@@ -3235,7 +3319,7 @@ def qwen4_exp_compute_ple_ngram_ids_fake(
 def qwen4_exp_ple_pinned_gather(
     input_ids: torch.Tensor,
     output: torch.Tensor,
-    weight_scale: torch.Tensor,
+    weight_scale: torch.Tensor | None,
     layer_name: str,
     use_host_table: bool,
     embedding_dim: int,
@@ -3262,6 +3346,7 @@ def qwen4_exp_ple_pinned_gather(
         output,
         embedding_dim=embedding_dim,
         BLOCK_D=block_d,
+        IS_FP8=weight_scale is not None,
         num_warps=4,
     )
 
@@ -3269,7 +3354,7 @@ def qwen4_exp_ple_pinned_gather(
 def qwen4_exp_ple_pinned_gather_fake(
     input_ids: torch.Tensor,
     output: torch.Tensor,
-    weight_scale: torch.Tensor,
+    weight_scale: torch.Tensor | None,
     layer_name: str,
     use_host_table: bool,
     embedding_dim: int,

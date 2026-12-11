@@ -2,7 +2,9 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
+import sys
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -53,17 +55,19 @@ def _planar_cache():
     return raw, carrier, KVCacheView.bind(carrier, INT8, 256)
 
 
-# Host main K/V admits only the INT8 instance (see the admission test).
 @pytest.mark.parametrize(
-    "dtype,host", [("float16", False), ("int8", False), ("int8", True)]
+    "dtype,host",
+    [("float16", False), ("float16", True), ("int8", False), ("int8", True)],
 )
 @pytest.mark.parametrize(
     "enabled,phase,rows,topk,native",
     [
         (True, True, 48, 2048, True),
+        (True, True, 49, 2048, True),
+        (True, True, 64, 2048, True),
         (False, True, 48, 2048, False),
         (True, False, 48, 2048, False),
-        (True, True, 49, 2048, False),
+        (True, True, 65, 2048, False),
         (True, True, 48, 8192, False),
     ],
 )
@@ -124,9 +128,9 @@ def test_qsa_h12_dcp_reader(
     if dtype == "int8":
         raw, cache, view = _planar_cache()
     else:
-        cache = torch.empty(3, 2, 416, 1, 256, dtype=torch.float16)
+        cache = torch.empty(3, 2, 4 if host else 416, 1, 256, dtype=torch.float16)
         view = KVCacheView.bind(cache, FP16, 256)
-    table = torch.tensor([[2, 0, 1]], dtype=torch.int32)
+    table = torch.tensor([[0, 1, 2] if host else [2, 0, 1]], dtype=torch.int32)
     requests = torch.zeros(rows, dtype=torch.int32)
 
     def reader(q, k, v, ids, block_table, token_to_req, out, lse, *, paged, **scales):
@@ -140,6 +144,8 @@ def test_qsa_h12_dcp_reader(
         assert block_table is table and token_to_req.shape == (rows,)
         assert ids.shape == (rows, topk // 2 + 2)
         assert ids.stride(0) == topk + 3
+        if host:
+            assert torch.all(ids == 1)
         assert out.dtype == lse.dtype == torch.float32
         if dtype == "int8":
             planes = (k, v, scales["k_scale_cache"], scales["v_scale_cache"])
@@ -209,6 +215,8 @@ def test_qsa_h12_dcp_reader(
     ops = torch.ops.vllm_sm70_qsa_indexer
     monkeypatch.setattr(ops, "paged_fp16_h12", fp16_op, raising=False)
     monkeypatch.setattr(ops, "paged_int8_h12", int8_op, raising=False)
+    for op in ("paged_fp16_h8", "paged_int8_h8"):
+        monkeypatch.setattr(ops, op, Mock(side_effect=AssertionError), raising=False)
     monkeypatch.setattr(qsa_ops, "qsa_sparse_paged_attention", triton_reader)
     monkeypatch.setattr(
         qsa_ops, "_qsa_output_gate", lambda out, gate, *, merged: out.copy_(merged)
@@ -232,15 +240,15 @@ def test_qsa_h12_dcp_reader(
                 output_gate=torch.ones_like(query),
             )
         else:
-            # The planar view stands in for the hot pool and the localized
-            # selection for its remapped IDs (one remap pass, same columns).
+            # The cache view stands in for the hot pool; one remap pass
+            # supplies hot IDs instead of the original localized selection.
             def one_pass(store, ids, reqs, blocks, lengths, attend, *, single_pass):
                 assert single_pass
-                attend(0, ids.shape[0], ids)
+                attend(0, ids.shape[0], ids.fill_(1))
 
             monkeypatch.setattr(history, "for_each_pass", one_pass)
             shape = SimpleNamespace(
-                decode_rows=1, prefill_gather="union", planar_scales=True
+                decode_rows=1, prefill_gather="union", planar_scales=dtype == "int8"
             )
             hot = SimpleNamespace(
                 store=SimpleNamespace(shape=shape, hot_block_table=table),
@@ -292,10 +300,10 @@ def test_qsa_h12_admission(monkeypatch, placement, dtype):
         config = _h12_config(placement, **flags)
         return qsa._sm70_qsa_paged_h12_admitted(config, dtype, sharded, tp, geometry)
 
-    # GPU main K/V keeps K2's admission; host main K/V admits INT8 only.
+    # Both supported readers admit GPU and host main K/V.
     fp16 = dtype in ("float16", "auto")
-    assert admitted() == (dtype == "int8" or (fp16 and placement != "host"))
-    # Each instance has its own switch, default off.
+    assert admitted() == (dtype == "int8" or fp16)
+    # Each instance has its own switch.
     assert not admitted(int8=False, fp16=False)
     assert not admitted(int8=dtype != "int8", fp16=dtype == "int8")
     assert not any(
@@ -308,6 +316,19 @@ def test_qsa_h12_admission(monkeypatch, placement, dtype):
         qsa, "current_platform", SimpleNamespace(is_device_capability=(75).__eq__)
     )
     assert not admitted()
+
+
+def test_qsa_fp16_h12_default_and_fallback(monkeypatch):
+    monkeypatch.setattr(
+        qsa, "current_platform", SimpleNamespace(is_device_capability=(70).__eq__)
+    )
+    config = _h12_config("host", int8=False, fp16=True)
+    config.kernel_config = KernelConfig()
+    assert config.kernel_config.sm70_qsa_paged_fp16_h12 is True
+    assert qsa._sm70_qsa_paged_h12_admitted(config, "float16", True, 4, (6, 1, 256))
+    assert not qsa._sm70_qsa_paged_h12_admitted(config, "float16", True, 2, (6, 1, 256))
+    config.kernel_config.sm70_qsa_paged_fp16_h12 = False
+    assert not qsa._sm70_qsa_paged_h12_admitted(config, "float16", True, 4, (6, 1, 256))
 
 
 def h12_late_scale(q, k, v, sk, sv, valid):
@@ -345,8 +366,52 @@ def h12_late_scale(q, k, v, sk, sv, valid):
     return out, maximum.squeeze(-1) + denominator.log2()
 
 
+def test_paged_dcp_wrapper(monkeypatch):
+    manager = workspace.WorkspaceManager(torch.device("cpu"))
+    monkeypatch.setattr(workspace, "_manager", manager)
+    monkeypatch.setattr(torch.accelerator, "empty_cache", lambda: None)
+    monkeypatch.setitem(sys.modules, "vllm._sm70_qsa_indexer_C", SimpleNamespace())
+
+    q = torch.empty(2, 8, 256, dtype=torch.float16)
+    k = torch.empty(2, 64, 1, 256, dtype=torch.int8)
+    v = torch.empty_like(k)
+    sk, sv = torch.empty(k.shape[:-1]), torch.empty(k.shape[:-1])
+    indices = torch.empty(2, 67, dtype=torch.int32)
+    table = torch.tensor([[0, 1]], dtype=torch.int32)
+    requests = torch.zeros(2, dtype=torch.int32)
+    out, lse = torch.empty(q.shape), torch.empty(q.shape[:2])
+
+    def native(*args):
+        expected = (q, k, v, sk, sv, indices, table, requests, out, lse)
+        assert all(a is b for a, b in zip(args[:-2], expected, strict=True))
+        partial, state = args[-2:]
+        assert partial.shape == (2, 8, 2, 256)
+        assert state.shape == (2, 8, 2, 2)
+        assert partial.dtype == state.dtype == torch.float32
+
+    ns = torch.ops.vllm_sm70_qsa_indexer
+    h8 = Mock(side_effect=native)
+    monkeypatch.setattr(ns, "paged_int8_h8", h8, raising=False)
+    monkeypatch.setattr(
+        ns, "paged_int8_h12", Mock(side_effect=AssertionError), raising=False
+    )
+    qsa_paged_fp16_h12.load_qsa_paged_h12("int8", 8)
+    qsa_paged_fp16_h12.qsa_paged_h12(
+        q,
+        k,
+        v,
+        indices,
+        table,
+        requests,
+        out,
+        lse,
+        k_scale_cache=sk,
+        v_scale_cache=sv,
+    )
+    assert h8.call_count == 1
+
+
 def test_qsa_h12_workspace_survives_capture_lock(monkeypatch):
-    assert not KernelConfig().sm70_qsa_paged_fp16_h12
     default = KernelConfig()
     assert not default.sm70_qsa_paged_int8_h12
     assert (
@@ -361,6 +426,7 @@ def test_qsa_h12_workspace_survives_capture_lock(monkeypatch):
         dcp_partial_output_buffer=torch.empty(128, 12, 256),
         dcp_local_indices_buffer=torch.empty(128, 2051, dtype=torch.int32),
         sm70_qsa_paged_h12=True,
+        sm70_qsa_paged_heads=12,
         sm70_qsa_device_history=False,
         indexer=SimpleNamespace(token_topk=2048, compress_ratio=4),
         cp_kv_cache_interleave_size=1,
@@ -368,9 +434,9 @@ def test_qsa_h12_workspace_survives_capture_lock(monkeypatch):
     )
     qsa.Qwen4ExpQSAAttention.reserve_capture_workspace(layer)
     manager.lock()
-    partial, state = qsa_paged_fp16_h12.qsa_paged_h12_workspace(48, 1026)
-    assert partial.shape == (48, 12, 17, 256)
-    assert state.shape == (48, 12, 17, 2)
+    partial, state = qsa_paged_fp16_h12.qsa_paged_h12_workspace(64, 1026)
+    assert partial.shape == (64, 12, 17, 256)
+    assert state.shape == (64, 12, 17, 2)
     smaller, _ = qsa_paged_fp16_h12.qsa_paged_h12_workspace(6, 1026)
     assert smaller.data_ptr() == partial.data_ptr()
 

@@ -322,8 +322,11 @@ class ParallelConfig:
     """Node-local ZMQ IPC address for the PLE offload worker."""
 
     enable_hc_sp: bool | None = None
-    """Shard Flash-Next HC and PLE rows in large compiled prefill batches.
-    Unset lets the ReVolta profile select it for direct NVLink TP4."""
+    """Shard the HyperConnection (and Flash-Next PLE) rows of large compiled
+    prefill batches.
+    Unset lets the model's ReVolta profile select it for MTP or DFlash
+    serving with local single-replica TP4, whose interconnect the frontend
+    detects: on direct NVLink and on PCIe."""
 
     decode_context_parallel_size: int = 1
     """Number of decode context parallel groups, because the world size does

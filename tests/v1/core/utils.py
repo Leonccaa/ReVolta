@@ -59,7 +59,7 @@ def create_scheduler(
     skip_tokenizer_init: bool = False,
     async_scheduling: bool = False,
     pipeline_parallel_size: int = 1,
-    use_ec_connector: bool = False,
+    use_ec_connector: bool | ECTransferConfig = False,
     ec_role: str | None = None,
     kv_cache_spec: KVCacheSpec | None = None,
     mixed_prefill_latency_ms: float = SchedulerConfig.mixed_prefill_step_latency_ms,
@@ -139,7 +139,9 @@ def create_scheduler(
         )
 
     ec_transfer_config = (
-        ECTransferConfig(
+        use_ec_connector
+        if isinstance(use_ec_connector, ECTransferConfig)
+        else ECTransferConfig(
             ec_connector="ECExampleConnector",
             ec_role=ec_role,
             ec_connector_extra_config={"shared_storage_path": "/tmp/ec_test"},
@@ -167,7 +169,11 @@ def create_scheduler(
     kv_cache_config = KVCacheConfig(
         num_blocks=num_blocks,  # A large number of blocks to hold all requests
         kv_cache_tensors=[],
-        kv_cache_groups=[KVCacheGroupSpec(["layer"], kv_cache_spec)],
+        kv_cache_groups=(
+            []
+            if vllm_config.is_encoder_only
+            else [KVCacheGroupSpec(["layer"], kv_cache_spec)]
+        ),
     )
     cache_config.num_gpu_blocks = num_blocks
     scheduler_cls = AsyncScheduler if async_scheduling else Scheduler

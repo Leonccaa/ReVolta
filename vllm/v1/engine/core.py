@@ -27,6 +27,9 @@ from vllm.distributed import (
     cleanup_dist_env_and_memory,
     stateless_destroy_torch_distributed_process_group,
 )
+from vllm.distributed.ec_transfer.ec_connector.encoder_output_width import (
+    measure_encoder_output_widths,
+)
 from vllm.envs import enable_envs_cache
 from vllm.logger import init_logger
 from vllm.logging_utils.dump_input import dump_engine_exception
@@ -42,6 +45,7 @@ from vllm.utils.gc_utils import (
     maybe_attach_gc_debug_callback,
 )
 from vllm.utils.hashing import get_hash_fn_by_name
+from vllm.utils.mem_utils import format_gib
 from vllm.utils.network_utils import make_zmq_socket
 from vllm.utils.system_utils import decorate_logs, set_process_title
 from vllm.utils.watch_dog import get_watch_dog, start_watch_dog
@@ -169,65 +173,106 @@ class EngineCore:
         if envs.VLLM_ELASTIC_EP_SCALE_UP_LAUNCH:
             self._eep_scale_up_before_kv_init()
 
-        # Setup KV Caches and update CacheConfig after profiling.
-        kv_cache_config = self._initialize_kv_caches(vllm_config)
-        self.structured_output_manager = StructuredOutputManager(vllm_config)
+        measure_encoder_output_widths(vllm_config, self.collective_rpc)
 
-        # Setup scheduler.
-        Scheduler = vllm_config.scheduler_config.get_scheduler_cls()
+        try:
+            # Setup KV Caches and update CacheConfig after profiling.
+            kv_cache_config = self._initialize_kv_caches(vllm_config)
+            self.structured_output_manager = StructuredOutputManager(vllm_config)
 
-        if len(kv_cache_config.kv_cache_groups) == 0:  # noqa: SIM102
-            # Encoder models without KV cache don't support
-            # chunked prefill. But do SSM models?
-            if vllm_config.scheduler_config.enable_chunked_prefill:
-                logger.warning("Disabling chunked prefill for model without KVCache")
-                vllm_config.scheduler_config.enable_chunked_prefill = False
+            # Setup scheduler.
+            Scheduler = vllm_config.scheduler_config.get_scheduler_cls()
 
-        scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
-            kv_cache_config, vllm_config
-        )
+            if len(kv_cache_config.kv_cache_groups) == 0:  # noqa: SIM102
+                # Encoder models without KV cache don't support
+                # chunked prefill. But do SSM models?
+                if vllm_config.scheduler_config.enable_chunked_prefill:
+                    logger.warning(
+                        "Disabling chunked prefill for model without KVCache"
+                    )
+                    vllm_config.scheduler_config.enable_chunked_prefill = False
 
-        self.scheduler: SchedulerInterface = Scheduler(
-            vllm_config=vllm_config,
-            kv_cache_config=kv_cache_config,
-            structured_output_manager=self.structured_output_manager,
-            include_finished_set=include_finished_set,
-            log_stats=self.log_stats,
-            block_size=scheduler_block_size,
-            hash_block_size=hash_block_size,
-        )
-        self.use_spec_decode = vllm_config.speculative_config is not None
-        if getattr(self.scheduler, "host_history_pool", None) is not None:
-            from vllm.v1.kv_offload.host.region import host_region_layout
-
-            host_layout = host_region_layout(kv_cache_config, vllm_config.instance_id)
-            host_scheduler = cast(Any, self.scheduler)
-            host_scheduler.host_region = host_layout.open(None)
-            # Every worker mapped the region in initialize_from_config and this
-            # is the last mapping; nothing reopens it by name. Remove the name
-            # now so the kernel frees the backing with the last mapping, even
-            # if every process is killed.
-            host_scheduler.host_region.unlink()
-            self._host_region_owner = None
-            from vllm.v1.kv_offload.host.persist import create_host_page_ssd
-
-            host_scheduler.host_kv_ssd = create_host_page_ssd(
-                vllm_config,
-                kv_cache_config,
-                host_scheduler.host_history_pool.host_pages,
-                host_scheduler.host_region,
-                host_layout,
+            scheduler_block_size, hash_block_size = resolve_kv_cache_block_sizes(
+                kv_cache_config, vllm_config
             )
-            connector_scheduler = getattr(
-                host_scheduler.connector, "connector_scheduler", None
+
+            self.scheduler: SchedulerInterface = Scheduler(
+                vllm_config=vllm_config,
+                kv_cache_config=kv_cache_config,
+                structured_output_manager=self.structured_output_manager,
+                include_finished_set=include_finished_set,
+                log_stats=self.log_stats,
+                block_size=scheduler_block_size,
+                hash_block_size=hash_block_size,
             )
-            if host_scheduler.host_kv_ssd is not None and connector_scheduler:
-                connector_scheduler.host_page_ssd = host_scheduler.host_kv_ssd
-                unified = getattr(connector_scheduler, "unified", None)
-                if unified is not None:
-                    unified.attach_ssd(host_scheduler.host_kv_ssd)
+            if getattr(self.scheduler, "lane", None) is not None and not all(
+                self.collective_rpc("prefill_lane_running")
+            ):
+                # A worker found the lane unsupported or over its memory budget.
+                cast(Any, self.scheduler).lane = None
+            elif (
+                hasattr(self.scheduler, "lane")
+                and cast(Any, self.scheduler).lane is None
+                and vllm_config.prefill_lane_config.enabled
+            ):
+                # The scheduler turned the lane off after the KV cache was sized
+                # (host KV hot region too small); the workers keep theirs idle.
+                self.collective_rpc("prefill_lane_left_out")
+            if getattr(self.scheduler, "lane", None) is not None:
+                cast(Any, self.scheduler).lane.reads_end_input = all(
+                    self.collective_rpc("prefill_lane_reads_end_input")
+                )
+            self.use_spec_decode = vllm_config.speculative_config is not None
+            if getattr(self.scheduler, "host_history_pool", None) is not None:
+                from vllm.v1.kv_offload.host.region import host_region_layout
+
+                host_layout = host_region_layout(
+                    kv_cache_config, vllm_config.instance_id
+                )
+                host_scheduler = cast(Any, self.scheduler)
+                host_scheduler.host_region = host_layout.open(None)
+                # Every worker mapped the region in initialize_from_config and this
+                # is the last mapping; nothing reopens it by name. Remove the name
+                # now so the kernel frees the backing with the last mapping, even
+                # if every process is killed.
+                host_scheduler.host_region.unlink()
+                self._host_region_owner = None
+                from vllm.v1.kv_offload.host.persist import create_host_page_ssd
+
+                host_scheduler.host_kv_ssd = create_host_page_ssd(
+                    vllm_config,
+                    kv_cache_config,
+                    host_scheduler.host_history_pool.host_pages,
+                    host_scheduler.host_region,
+                    host_layout,
+                )
+                connector_scheduler = getattr(
+                    host_scheduler.connector, "connector_scheduler", None
+                )
+                if host_scheduler.host_kv_ssd is not None and connector_scheduler:
+                    connector_scheduler.host_page_ssd = host_scheduler.host_kv_ssd
+                    unified = getattr(connector_scheduler, "unified", None)
+                    if unified is not None:
+                        unified.attach_ssd(host_scheduler.host_kv_ssd)
+        except BaseException:
+            if self._host_region_owner is not None:
+                # Mapped workers can finish teardown on the unlinked inode.
+                # Any late worker can only open the name, never recreate it.
+                try:
+                    self._host_region_owner.cleanup()
+                except BaseException:
+                    logger.exception("Host KV cleanup failed during startup")
+                try:
+                    self.model_executor.shutdown()
+                except BaseException:
+                    logger.exception("Executor shutdown failed during Host KV startup")
+            raise
         if self.scheduler.connector is not None:  # type: ignore
             self.model_executor.init_kv_output_aggregator(self.scheduler.connector)  # type: ignore
+        if self.scheduler.ec_connector is not None:  # type: ignore
+            self.model_executor.init_ec_output_aggregator()
+        if vllm_config.prefill_lane_config.enabled:
+            self.model_executor.init_lane_output_aggregator()
 
         mm_registry = MULTIMODAL_REGISTRY
         self.mm_receiver_cache = mm_registry.engine_receiver_cache_from_config(
@@ -312,6 +357,88 @@ class EngineCore:
         # environment variable overrides after this point)
         enable_envs_cache()
 
+    def _kv_cache_configs_without_lane_if_needed(
+        self,
+        vllm_config: VllmConfig,
+        kv_cache_specs: list,
+        available_gpu_memory: list[int],
+    ) -> list[KVCacheConfig]:
+        """The KV cache configs, planned with the prefill lane only where it
+        runs. When they fail with it (the KV cache would not hold a
+        max_model_len request) and the lane is on by the model profile's
+        default, turn it off on every worker, profile the main path again as
+        if the lane had been off from the start and plan once more without
+        it. A fixed KV cache size is planned again with the same size. Turned
+        on explicitly, the lane makes start-up fail there instead."""
+        lane = vllm_config.prefill_lane_config
+        if lane.enabled and not all(
+            self.model_executor.collective_rpc("prefill_lane_running")
+        ):
+            # A worker found the lane unsupported: plan the KV cache (host
+            # KV's lane view included) without it.
+            self.model_executor.collective_rpc("drop_prefill_lane")
+            lane.enabled = False
+        max_model_len = vllm_config.model_config.max_model_len
+        try:
+            return get_kv_cache_configs(
+                vllm_config, kv_cache_specs, available_gpu_memory
+            )
+        except ValueError as error:
+            if not lane.enabled:
+                raise
+            without_lane = self.model_executor.collective_rpc("drop_prefill_lane")
+            lane.enabled = False
+            lane_bytes = [
+                max(0, without - memory)
+                for without, memory in zip(without_lane, available_gpu_memory)
+            ]
+            reason = str(error).splitlines()[0]
+            fixed = vllm_config.cache_config.kv_cache_memory_bytes
+            if not lane.enabled_by_default:
+                off = "--prefill-lane-config '{\"enabled\": false}'"
+                if fixed:
+                    raise ValueError(
+                        "Prefill lane cannot run: the fixed KV cache size "
+                        "would not hold a max_model_len request with the lane "
+                        f"on ({reason}). Raise "
+                        "kv_cache_memory_bytes or lower max_model_len, or turn "
+                        f"the lane off with {off}."
+                    ) from error
+                raise ValueError(
+                    "Prefill lane cannot run: the KV cache would not hold a "
+                    "max_model_len request with the lane, which takes "
+                    f"{format_gib(max(lane_bytes))} GiB per rank ({reason}). Raise "
+                    "gpu_memory_utilization or lower max_model_len, or turn "
+                    f"the lane off with {off}."
+                ) from error
+            # An auto-fit context length from the failed plan does not carry
+            # over.
+            vllm_config.model_config.max_model_len = max_model_len
+            if fixed:
+                # A fixed size does not take the lane's memory, but host KV
+                # plans the lane's view inside it: plan it again without the
+                # lane, with the same size.
+                logger.warning(
+                    "Prefill lane disabled: the fixed KV cache size would not "
+                    "hold a max_model_len request with it (%s); planning it "
+                    "again without the lane, with the same size.",
+                    reason,
+                )
+            else:
+                logger.warning(
+                    "Prefill lane disabled: the KV cache would not hold a "
+                    "max_model_len request with it (%s). Without it the KV "
+                    "cache has %s GiB more per rank (profiled again); planning "
+                    "it again without the lane.",
+                    reason,
+                    format_gib(max(lane_bytes)),
+                )
+            available_gpu_memory = without_lane
+            self.available_gpu_memory_for_kv_cache = available_gpu_memory[0]
+            return get_kv_cache_configs(
+                vllm_config, kv_cache_specs, available_gpu_memory
+            )
+
     @instrument(span_name="Prepare model")
     def _initialize_kv_caches(self, vllm_config: VllmConfig) -> KVCacheConfig:
         start = time.time()
@@ -342,7 +469,7 @@ class EngineCore:
         # Track max_model_len before KV cache config to detect auto-fit changes
         max_model_len_before = vllm_config.model_config.max_model_len
 
-        kv_cache_configs = get_kv_cache_configs(
+        kv_cache_configs = self._kv_cache_configs_without_lane_if_needed(
             vllm_config, kv_cache_specs, available_gpu_memory
         )
 
@@ -379,29 +506,7 @@ class EngineCore:
             self._host_region_owner = HostRegionOwner(
                 host_region_layout(scheduler_kv_cache_config, vllm_config.instance_id)
             )
-        try:
-            self.model_executor.initialize_from_config(kv_cache_configs)
-        except BaseException:
-            # The name is already owned even if registration, allocation or
-            # warmup failed before scheduler construction. Never unlink after
-            # merely requesting worker termination: verify their exit first.
-            if self._host_region_owner is not None:
-                try:
-                    self.model_executor.shutdown()
-                    workers = getattr(self.model_executor, "workers", ())
-                    if any(w.proc.is_alive() for w in workers):
-                        logger.error(
-                            "Host KV startup quarantined: workers still alive; "
-                            "retaining %s",
-                            self._host_region_owner.mmap_path,
-                        )
-                    else:
-                        self._host_region_owner.cleanup()
-                except BaseException:
-                    logger.exception(
-                        "Host KV startup rollback failed; retaining backing"
-                    )
-            raise
+        self.model_executor.initialize_from_config(kv_cache_configs)
 
         elapsed = time.time() - start
         compile_time = vllm_config.compilation_config.compilation_time
@@ -481,6 +586,15 @@ class EngineCore:
             logger.warning(
                 "Got kv_transfer_params, but no KVConnector found. "
                 "Disabling KVTransfer for this request."
+            )
+
+        if (
+            request.ec_transfer_params is not None
+            and self.scheduler.get_ec_connector() is None
+        ):
+            logger.warning(
+                "Got ec_transfer_params, but no ECConnector found. "
+                "Disabling ECTransfer for this request."
             )
 
         self.scheduler.add_request(request)
@@ -579,7 +693,7 @@ class EngineCore:
 
         # Check for any requests remaining in the scheduler - unfinished,
         # or finished and not yet removed from the batch.
-        if not self.scheduler.has_requests():
+        if not self._has_scheduler_work():
             return {}, False
         profile_part_t0 = time.perf_counter() if profile_ddtree_engine else 0.0
         scheduler_output = self.scheduler.schedule()
@@ -714,7 +828,7 @@ class EngineCore:
 
         model_executed = False
         deferred_scheduler_output = None
-        if self.scheduler.has_requests():
+        if self._has_scheduler_work():
             trace_schedule_t0 = time.perf_counter() if trace_log else 0.0
             scheduler_output = self.scheduler.schedule()
             if trace_log:
@@ -896,6 +1010,14 @@ class EngineCore:
             # More efficient to abort all as a single batch.
             self.abort_requests(request_ids)
 
+    def _has_scheduler_work(self) -> bool:
+        if self.scheduler.has_requests():
+            return True
+        if getattr(self, "_shutdown_requested_at", None) is not None:
+            return False
+        connector = self.scheduler.get_ec_connector()
+        return connector is not None and connector.needs_idle_poll()
+
     def request_shutdown(self) -> None:
         """Record t0 once, at REQUESTED, including request-drain time."""
         if getattr(self, "_shutdown_requested_at", None) is None:
@@ -966,6 +1088,8 @@ class EngineCore:
         return self.shutdown_deadline()
 
     def shutdown(self):
+        if getattr(self, "_shutdown_requested_at", None) is None:
+            self.request_shutdown()
         controller = getattr(self, "lookup_stats_shutdown", None)
         if controller is None:
             return self._shutdown_resources()
@@ -976,7 +1100,6 @@ class EngineCore:
                 return
             controller.started = True
             controller.protect_uniproc()
-            self.request_shutdown()
             shared = self.shutdown_deadline()
             assert shared is not None
             controller.drain_batches(shared)
@@ -989,10 +1112,18 @@ class EngineCore:
                 if not receipt.isolated and not getattr(
                     self, "_host_kv_quarantined", False
                 ):
-                    self.model_executor.shutdown()
+                    self._shutdown_model_executor()
             raise
         finally:
             controller.lock.release()
+
+    def _shutdown_model_executor(self) -> None:
+        with _shutdown_step("model-executor-shutdown"):
+            # Worker cleanup shares the request-drain budget.
+            self.model_executor._worker_shutdown_requested_at = (
+                self._shutdown_requested_at
+            )
+            self.model_executor.shutdown()
 
     def _shutdown_resources(self):
         if getattr(self, "_host_kv_shutdown_complete", False):
@@ -1003,7 +1134,6 @@ class EngineCore:
         host_pool = getattr(host_scheduler, "host_history_pool", None)
         deadline = None
         if host_pool is not None:
-            self.request_shutdown()
             deadline = self.shutdown_deadline()
             assert deadline is not None
         try:
@@ -1032,37 +1162,63 @@ class EngineCore:
                 if receipt.isolated:
                     return
             self.structured_output_manager.clear_backend()
-            if self.model_executor:
-                with _shutdown_step("model-executor-shutdown"):
-                    if deadline is None:
-                        self.model_executor.shutdown()
-                    else:
-                        from vllm.v1.kv_offload.host.shutdown import wait_until
-
-                        wait_until(
-                            self.model_executor.shutdown, deadline, "executor-stop"
-                        )
-            if self.scheduler:
-                with _shutdown_step("scheduler-shutdown"):
-                    if deadline is None:
-                        self.scheduler.shutdown()
-                    else:
+            # Host KV is drained: persist (SSD final flush) before the executor
+            # stop, whose host-memory release is bounded by worker reaping. The
+            # executor stops even if the SSD shutdown runs out of the deadline.
+            try:
+                if self.scheduler and deadline is not None:
+                    with _shutdown_step("scheduler-shutdown"):
                         self.scheduler.shutdown(deadline=deadline)
-        except TimeoutError:
+            finally:
+                if self.model_executor:
+                    self._shutdown_model_executor()
+            if self.scheduler and deadline is None:
+                with _shutdown_step("scheduler-shutdown"):
+                    self.scheduler.shutdown()
+        except TimeoutError as error:
             if host_pool is None:
                 raise
             self._host_kv_quarantined = True
-            logger.exception(
-                "Host KV shutdown quarantined (not a successful drain or SIGKILL): "
-                "deadline=%s status=%s pending_seals=%d missing_ranks=%s",
-                deadline,
-                host_pool.host_pages.diagnostics(),
-                sum([len(p) for p in getattr(host_pool, "pending_seals", {}).values()]),
-                sorted(
-                    set(range(host_pool.host_pages.num_workers))
-                    - set(getattr(self, "_host_kv_received_ranks", ()))
-                ),
-            )
+            skip_writeback = self.vllm_config.shutdown_timeout == 0
+            if skip_writeback:
+                logger.info(
+                    "Host KV final write-back skipped because --shutdown-timeout "
+                    "is 0; unwritten pages will miss after restart. To preserve "
+                    "them, set a positive timeout (recommended: 20 seconds)."
+                )
+            else:
+                logger.exception(
+                    "Host KV shutdown quarantined (not a successful drain or SIGKILL): "
+                    "deadline=%s status=%s pending_seals=%d missing_ranks=%s",
+                    deadline,
+                    host_pool.host_pages.diagnostics(),
+                    sum(
+                        len(p) for p in getattr(host_pool, "pending_seals", {}).values()
+                    ),
+                    sorted(
+                        set(range(host_pool.host_pages.num_workers))
+                        - set(getattr(self, "_host_kv_received_ranks", ()))
+                    ),
+                )
+            from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+
+            # Core keeps its mapping. Separate workers retire their own IO
+            # before unmapping; an in-process drain can still be using it.
+            if isinstance(self.model_executor, MultiprocExecutor) and not getattr(
+                self, "_host_kv_drained", False
+            ):
+                controller = getattr(self, "lookup_stats_shutdown", None)
+                if controller is not None:
+                    controller.finish(
+                        prerequisite_error=f"prerequisite_failed/{type(error).__name__}"
+                    )
+                # No final flush follows, so there is nothing to defer worker
+                # reaping for. Reap now: with a positive timeout the error below
+                # skips the later reap_workers() in _shutdown_for_process_exit.
+                self.model_executor._defer_worker_reap = False
+                self._shutdown_model_executor()
+            if skip_writeback:
+                return
             raise
 
         # Undo the gc.freeze() from __init__ so that the objects allocated
@@ -1320,6 +1476,7 @@ class EngineCoreProc(EngineCore):
 
     _input_queue_cls: type[queue.Queue[tuple[EngineCoreRequestType, Any]]] = queue.Queue
     ENGINE_CORE_DEAD = b"ENGINE_CORE_DEAD"
+    _abort_requests_on_shutdown = False
     addresses: EngineZmqAddresses
 
     @instrument(span_name="EngineCoreProc init")
@@ -1577,16 +1734,55 @@ class EngineCoreProc(EngineCore):
     def run_engine_core(*args, dp_rank: int = 0, local_dp_rank: int = 0, **kwargs):
         """Launch EngineCore busy loop in background process."""
 
-        # Ensure we can serialize transformer config after spawning
-        maybe_register_config_serialize_by_value()
-
+        parent_death_pipe = kwargs.pop("parent_death_pipe", None)
+        parent_death_writer_fd = kwargs.pop("parent_death_writer_fd", None)
+        if parent_death_writer_fd is not None:
+            os.close(parent_death_writer_fd)
         retirement_pipe = kwargs.pop("retirement_pipe", None)
         engine_core: EngineCoreProc | None = None
         signal_callback: SignalCallback | None = None
+        parent_exited = False
         try:
+            # Unwind startup once so another SIGTERM cannot interrupt rollback.
+            startup_shutdown_requested = False
+
+            def startup_signal_handler(signum, frame):
+                nonlocal startup_shutdown_requested
+                if not startup_shutdown_requested:
+                    startup_shutdown_requested = True
+                    # Non-zero, as the default action would report.
+                    raise SystemExit(128 + signum)
+
+            signal.signal(signal.SIGTERM, startup_signal_handler)
+
             vllm_config: VllmConfig = kwargs["vllm_config"]
             parallel_config: ParallelConfig = vllm_config.parallel_config
             data_parallel = parallel_config.data_parallel_size > 1 or dp_rank > 0
+            moe_data_parallel = data_parallel and vllm_config.model_config.is_moe
+            # MoE DP peers must stop together. An independent EOF can leave
+            # another rank waiting for this one in a new DP wave.
+            if parent_death_pipe is not None and moe_data_parallel:
+                parent_death_pipe.close()
+            elif parent_death_pipe is not None:
+
+                def monitor_parent():
+                    nonlocal parent_exited
+                    with parent_death_pipe:
+                        try:
+                            parent_death_pipe.recv_bytes()
+                        except EOFError:
+                            parent_exited = True
+                            # Reuse the startup rollback or the normal cleanup
+                            # path, whichever currently owns SIGTERM.
+                            os.kill(os.getpid(), signal.SIGTERM)
+
+                threading.Thread(
+                    target=monitor_parent, daemon=True, name="EngineCoreDeathMonitor"
+                ).start()
+
+            # Ensure we can serialize transformer config after spawning
+            maybe_register_config_serialize_by_value()
+
             idle_seconds = envs.VLLM_SM70_IDLE_CLOCK_SECONDS
             if data_parallel:
                 parallel_config.data_parallel_rank_local = local_dp_rank
@@ -1611,7 +1807,7 @@ class EngineCoreProc(EngineCore):
                 )
 
             parallel_config.data_parallel_index = dp_rank
-            if data_parallel and vllm_config.model_config.is_moe:
+            if moe_data_parallel:
                 # Set data parallel rank for this engine process.
                 parallel_config.data_parallel_rank = dp_rank
                 engine_core = DPEngineCoreProc(*args, **kwargs)
@@ -1652,6 +1848,10 @@ class EngineCoreProc(EngineCore):
             signal_callback = SignalCallback(wakeup_engine)
 
             def signal_handler(signum, frame):
+                nonlocal parent_exited
+                if parent_exited:
+                    engine_core._abort_requests_on_shutdown = True
+                    parent_exited = False
                 engine_core.request_shutdown()
                 signal_callback.trigger()
                 if signum == signal.SIGTERM:
@@ -1676,8 +1876,8 @@ class EngineCoreProc(EngineCore):
                 engine_core._send_engine_dead()
             raise e
         finally:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
             get_watch_dog().stop()
-            signal.signal(signal.SIGTERM, signal.SIG_DFL)
             signal.signal(signal.SIGINT, signal.SIG_DFL)
             if signal_callback is not None:
                 signal_callback.stop()
@@ -1705,9 +1905,7 @@ class EngineCoreProc(EngineCore):
     def has_work(self) -> bool:
         """Returns true if the engine should be stepped."""
         return (
-            self.engines_running
-            or self.scheduler.has_requests()
-            or bool(self.batch_queue)
+            self.engines_running or self._has_scheduler_work() or bool(self.batch_queue)
         )
 
     def is_running(self) -> bool:
@@ -1757,6 +1955,7 @@ class EngineCoreProc(EngineCore):
                         timeout = 1.0 if timeout is None else min(1.0, timeout)
                     req = self.input_queue.get(block=block, timeout=timeout)
                 self._handle_client_request(*req)
+                del req  # else kept while the loop waits
                 get_watch_dog().feed()
             except queue.Empty:
                 if persistence_pending:
@@ -1776,6 +1975,7 @@ class EngineCoreProc(EngineCore):
         while not self.input_queue.empty():
             req = self.input_queue.get_nowait()
             self._handle_client_request(*req)
+            del req
             get_watch_dog().feed()
 
     def _process_engine_step(self) -> bool:
@@ -1794,7 +1994,7 @@ class EngineCoreProc(EngineCore):
         # If no model execution happened but there is still scheduler work
         # (e.g. WAITING_FOR_REMOTE_KVS or delayed KV connector frees), yield
         # the GIL briefly to allow background transfer threads to make progress.
-        if not model_executed and self.scheduler.has_requests():
+        if not model_executed and self._has_scheduler_work():
             time.sleep(0.001)
 
         return model_executed
@@ -1809,13 +2009,19 @@ class EngineCoreProc(EngineCore):
         if self.shutdown_state == EngineShutdownState.RUNNING:
             return True
 
-        if self.shutdown_state == EngineShutdownState.REQUESTED:
+        abort_requests = self._abort_requests_on_shutdown
+        if self.shutdown_state == EngineShutdownState.REQUESTED or abort_requests:
             self.request_shutdown()
+            if abort_requests:
+                self._abort_requests_on_shutdown = False
             shutdown_timeout = self.vllm_config.shutdown_timeout
 
-            logger.info("Shutdown initiated (timeout=%d)", shutdown_timeout)
+            if abort_requests:
+                logger.info("Owner process exited, stopping request drain")
+            else:
+                logger.info("Shutdown initiated (timeout=%d)", shutdown_timeout)
 
-            if shutdown_timeout == 0:
+            if shutdown_timeout == 0 or abort_requests:
                 num_requests = self.scheduler.get_num_unfinished_requests()
                 if num_requests > 0:
                     logger.info("Aborting %d requests", num_requests)
@@ -1840,7 +2046,10 @@ class EngineCoreProc(EngineCore):
             and deadline is not None
             and time.monotonic() >= deadline
         ):
-            logger.error("Host KV request-drain budget exhausted; entering shutdown")
+            if self.vllm_config.shutdown_timeout:
+                logger.error(
+                    "Host KV request-drain budget exhausted; entering shutdown"
+                )
             return False
 
         # Exit when no work remaining
@@ -2024,39 +2233,52 @@ class EngineCoreProc(EngineCore):
             del ready_event
             while True:
                 for input_socket, _ in poller.poll():
-                    # (RequestType, RequestData)
-                    type_frame, *data_frames = input_socket.recv_multipart(copy=False)
-                    # NOTE(yongji): ignore READY message sent by DP coordinator
-                    # that is used to notify newly started engines
-                    if type_frame.buffer == b"READY":
-                        assert input_socket == coord_socket
-                        continue
-                    request_type = EngineCoreRequestType(bytes(type_frame.buffer))
+                    self._read_input(
+                        input_socket, coord_socket, add_request_decoder, generic_decoder
+                    )
 
-                    # Deserialize the request data.
-                    request: Any
-                    if request_type == EngineCoreRequestType.ADD:
-                        req: EngineCoreRequest = add_request_decoder.decode(data_frames)
-                        try:
-                            request = self.preprocess_add_request(req)
-                        except MultiModalCacheMissError as e:
-                            self._handle_mm_cache_miss(req, e)
-                            continue
-                        except Exception:
-                            self._handle_request_preproc_error(req)
-                            continue
-                    else:
-                        request = generic_decoder.decode(data_frames)
+    def _read_input(
+        self,
+        input_socket: zmq.Socket,
+        coord_socket: zmq.Socket | None,
+        add_request_decoder: MsgpackDecoder,
+        generic_decoder: MsgpackDecoder,
+    ) -> None:
+        """Read, decode and queue one input message. A method of its own so
+        the input thread keeps nothing of it (e.g. its images) once queued."""
+        # (RequestType, RequestData)
+        type_frame, *data_frames = input_socket.recv_multipart(copy=False)
+        # NOTE(yongji): ignore READY message sent by DP coordinator
+        # that is used to notify newly started engines
+        if type_frame.buffer == b"READY":
+            assert input_socket == coord_socket
+            return
+        request_type = EngineCoreRequestType(bytes(type_frame.buffer))
 
-                        if request_type == EngineCoreRequestType.ABORT:
-                            # Aborts are added to *both* queues, allows us to eagerly
-                            # process aborts while also ensuring ordering in the input
-                            # queue to avoid leaking requests. This is ok because
-                            # aborting in the scheduler is idempotent.
-                            self.aborts_queue.put_nowait(request)
+        # Deserialize the request data.
+        request: Any
+        if request_type == EngineCoreRequestType.ADD:
+            req: EngineCoreRequest = add_request_decoder.decode(data_frames)
+            try:
+                request = self.preprocess_add_request(req)
+            except MultiModalCacheMissError as e:
+                self._handle_mm_cache_miss(req, e)
+                return
+            except Exception:
+                self._handle_request_preproc_error(req)
+                return
+        else:
+            request = generic_decoder.decode(data_frames)
 
-                    # Push to input queue for core busy loop.
-                    self.input_queue.put_nowait((request_type, request))
+            if request_type == EngineCoreRequestType.ABORT:
+                # Aborts are added to *both* queues, allows us to eagerly
+                # process aborts while also ensuring ordering in the input
+                # queue to avoid leaking requests. This is ok because
+                # aborting in the scheduler is idempotent.
+                self.aborts_queue.put_nowait(request)
+
+        # Push to input queue for core busy loop.
+        self.input_queue.put_nowait((request_type, request))
 
     def process_output_sockets(
         self, output_paths: list[str], coord_output_path: str | None, engine_index: int

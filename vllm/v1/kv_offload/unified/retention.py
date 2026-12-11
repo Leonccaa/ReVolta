@@ -378,9 +378,9 @@ class LatestCheckpoints:
                 ssd._queue.drop([handle], "superseded")
                 ssd._deferred.pop(handle, None)
             if self.table.discard_cached(handle):
-                self.manager.events["superseded_freed_bytes"] += getattr(
-                    self.manager.spec, "unified_frame_bytes", 0
-                )
+                self.manager.events["superseded_freed_bytes"] += self.table.page_slots(
+                    c.kind
+                ) * getattr(self.manager.spec, "unified_frame_bytes", 0)
 
     def can_commit(self, uid: UnitId, witness: Unit) -> bool:
         self.refresh()

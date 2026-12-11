@@ -20,8 +20,213 @@ from vllm.logger import init_logger
 from vllm.model_executor.custom_op import PluggableLayer
 from vllm.model_executor.layers.vocab_parallel_embedding import VocabParallelEmbedding
 from vllm.platforms import current_platform
+from vllm.triton_utils import tl, triton
 
 logger = init_logger(__name__)
+
+
+@triton.jit
+def _tp_top1_pick_kernel(gathered_ptr, out_ptr, TP: tl.constexpr, TP_PAD: tl.constexpr):
+    # gathered[row] = TP (value, id) float32 pairs, rank-major.
+    row = tl.program_id(0)
+    rank = tl.arange(0, TP_PAD)
+    base = gathered_ptr + row * 2 * TP + rank * 2
+    values = tl.load(base, mask=rank < TP, other=float("-inf"))
+    ids = tl.load(base + 1, mask=rank < TP, other=0.0)
+    best = tl.argmax(values, axis=0)
+    token = tl.sum(tl.where(rank == best, ids, 0.0), axis=0)
+    tl.store(out_ptr + row, token.to(tl.int64))
+
+
+@triton.jit
+def _score_is_nan(value):
+    return (value.to(tl.uint32, bitcast=True) & 0x7FFFFFFF) > 0x7F800000
+
+
+@triton.jit
+def _matches_cutoff(value, cutoff):
+    return (value == cutoff) | (_score_is_nan(value) & _score_is_nan(cutoff))
+
+
+@triton.jit
+def _score_order(value):
+    # Unsigned order of FP32 scores: both zeros equal, NaN highest.
+    bits = tl.where(value == 0, 0, value.to(tl.uint32, bitcast=True))
+    ordered = bits ^ tl.where(bits >= 0x80000000, 0xFFFFFFFF, 0x80000000)
+    return tl.where(_score_is_nan(value), 0xFFFFFFFF, ordered)
+
+
+@triton.jit
+def _repair_cutoff_ties(
+    scores,
+    top_values,
+    top_indices,
+    out_values,
+    out_ids,
+    stride_row,
+    stride_col,
+    width: tl.constexpr,
+    block_width: tl.constexpr,
+    block: tl.constexpr,
+):
+    row = tl.program_id(0)
+    col = tl.arange(0, block_width)
+    cutoff = tl.load(top_values + row * width + width - 1)
+    value = tl.load(top_values + row * width + col, col < width, 0)
+    token = tl.load(top_indices + row * width + col, col < width, 0).to(tl.int32)
+    tied = (col < width) & _matches_cutoff(value, cutoff)
+    rank = tl.cumsum(tied.to(tl.int32)) - 1
+    budget = tl.sum(tied.to(tl.int32))
+
+    # The largest returned tie ID bounds the search. Scan in increasing ID
+    # order and stop once we have the first budget matches.
+    base = scores + row * stride_row
+    ids_row = out_ids + row * width
+    end = tl.max(tl.where(tied, token, 0)) + 1
+    found = 0
+    start = 0
+    while found < budget:
+        ids = start + tl.arange(0, block)
+        valid = ids < end
+        values = tl.load(base + ids * stride_col, valid, 0)
+        matches = valid & _matches_cutoff(values, cutoff)
+        count = tl.sum(matches.to(tl.int32))
+        if count > 0:
+            slots = found + tl.cumsum(matches.to(tl.int32)) - 1
+            tl.store(ids_row + slots, ids.to(tl.int64), matches & (slots < budget))
+        found += count
+        start += block
+
+    # Use the ID output as scratch for the ordered ties. The CTA must finish
+    # writing the scratch before reading it, and reading it before overwriting it.
+    tl.debug_barrier()
+    replacement = tl.load(ids_row + rank, tied, 0).to(tl.int32)
+    tl.debug_barrier()
+    token = tl.where(tied, replacement, token)
+
+    # Sort only the repaired window. Read the original scores for output so
+    # signed zeros and NaN payloads survive key construction.
+    value = tl.load(base + token * stride_col, col < width, 0)
+    key = (_score_order(value).to(tl.uint64) << 32) | (0xFFFFFFFF - token.to(tl.uint64))
+    key = tl.sort(tl.where(col < width, key, 0), descending=True)
+    token = (0xFFFFFFFF - (key & 0xFFFFFFFF)).to(tl.int32)
+    value = tl.load(base + token * stride_col, col < width, 0)
+    tl.store(out_values + row * width + col, value, col < width)
+    tl.store(ids_row + col, token.to(tl.int64), col < width)
+
+
+def _select_local_topk(
+    scores: torch.Tensor, k: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    values, positions = scores.topk(k, dim=-1)
+    out_values = torch.empty_like(values)
+    out_ids = torch.empty_like(positions)
+    _repair_cutoff_ties[(scores.shape[0],)](
+        scores,
+        values,
+        positions,
+        out_values,
+        out_ids,
+        *scores.stride(),
+        k,
+        triton.next_power_of_2(k),
+        # Eight warps load 32 FP32 scores per lane in a coalesced tile.
+        8192,
+        num_warps=8,
+    )
+    return out_values, out_ids
+
+
+def select_topk_by_score_and_id(
+    scores: torch.Tensor, k: int, ids: torch.Tensor | None = None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Select FP32 scores descending, breaking ties by ascending vocabulary ID."""
+    if scores.is_cuda or os.environ.get("TRITON_INTERPRET") == "1":
+        if ids is None:
+            return _select_local_topk(scores, k)
+        block = triton.next_power_of_2(scores.shape[1])
+        values = torch.empty(
+            (scores.shape[0], k), dtype=scores.dtype, device=scores.device
+        )
+        tokens = torch.empty((scores.shape[0], k), dtype=ids.dtype, device=ids.device)
+        _merge_topk_score_id_kernel[(scores.shape[0],)](
+            scores,
+            ids,
+            values,
+            tokens,
+            *scores.stride(),
+            *ids.stride(),
+            scores.shape[1],
+            k,
+            block,
+            block.bit_length() - 1,
+            triton.next_power_of_2(k),
+        )
+        return values, tokens
+
+    return _select_topk_score_id_keys(scores, k, ids)
+
+
+@triton.jit
+def _merge_topk_score_id_kernel(
+    scores,
+    ids,
+    out_values,
+    out_ids,
+    score_row_stride,
+    score_col_stride,
+    id_row_stride,
+    id_col_stride,
+    width: tl.constexpr,
+    k: tl.constexpr,
+    block: tl.constexpr,
+    pos_bits: tl.constexpr,
+    out_block: tl.constexpr,
+):
+    # Key: score order, then descending inverted ID (ascending ID), then the
+    # candidate position. IDs are unique within a row, so the position never
+    # decides the order; it only locates the original FP32 value. IDs must be
+    # below 2**(32 - pos_bits) (2**24 for 256 candidates).
+    row = tl.program_id(0)
+    col = tl.arange(0, block)
+    valid = col < width
+    value = tl.load(scores + row * score_row_stride + col * score_col_stride, valid, 0)
+    token = tl.load(ids + row * id_row_stride + col * id_col_stride, valid, 0)
+    id_limit = (1 << (32 - pos_bits)) - 1
+    key = (
+        (_score_order(value).to(tl.uint64) << 32)
+        | ((id_limit - token.to(tl.uint64)) << pos_bits)
+        | col.to(tl.uint64)
+    )
+    key = tl.sort(tl.where(valid, key, 0), descending=True)
+    out_col = tl.arange(0, out_block)
+    position = (tl.gather(key, out_col, axis=0) & (block - 1)).to(tl.int32)
+    out_valid = out_col < k
+    tl.store(
+        out_values + row * k + out_col, tl.gather(value, position, axis=0), out_valid
+    )
+    tl.store(out_ids + row * k + out_col, tl.gather(token, position, axis=0), out_valid)
+
+
+def _select_topk_score_id_keys(
+    scores: torch.Tensor, k: int, ids: torch.Tensor | None
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # Flip the lower bits of negative floats to get signed integer order.
+    # Normalize signed zeros only in the key. NaNs retain torch.topk priority.
+    bits = scores.view(torch.int32)
+    bits = bits.masked_fill(bits == -0x80000000, 0)
+    ordered = bits ^ ((bits >> 31) & 0x7FFFFFFF)
+    ordered.masked_fill_(scores.isnan(), 0x7FFFFFFF)
+    # Within a shard column order is global ID order. Across shards the IDs
+    # must be used explicitly because the input already contains a shortlist.
+    tie_ids = (
+        torch.arange(scores.shape[-1], device=scores.device) if ids is None else ids
+    )
+    keys = (ordered.to(torch.int64) << 32) | (0xFFFFFFFF - tie_ids)
+    positions = keys.topk(k, dim=-1).indices
+    selected_scores = scores.gather(-1, positions)
+    selected_ids = positions if ids is None else ids.gather(-1, positions)
+    return selected_scores, selected_ids
 
 
 def _ddtree_worker_profile_enabled() -> bool:
@@ -360,7 +565,47 @@ class LogitsProcessor(PluggableLayer):
             pair = pair_getter(hidden_states, embedding_bias)
             if pair is not None:
                 return pair
-        values, indices = self.get_local_top1(lm_head, hidden_states, embedding_bias)
+        rows = hidden_states.shape[0]
+        local_top1 = None
+        if (
+            self.soft_cap is None
+            and self.scale == 1.0
+            and 1 <= rows <= 128
+            and hidden_states.dtype == torch.float16
+            and lm_head.weight.dtype == torch.float16
+            and hidden_states.is_cuda
+            and current_platform.is_device_capability(70)
+            and hasattr(torch.ops._C, "qwen38_mtp_local_top1_sm70_out")
+        ):
+            local_top1 = lm_head.maybe_get_sm70_lm_head_top1(
+                hidden_states, embedding_bias
+            )
+            if local_top1 is None:
+                # Without a fused head top-1, one segmented top-1 pass over
+                # the local logits writes the pairs (as the MTP draft head).
+                logits = lm_head.quant_method.apply(
+                    lm_head, hidden_states, bias=embedding_bias
+                )
+                shard = lm_head.shard_indices
+                if logits.dtype == torch.float16:
+                    valid = shard.num_org_elements
+                    pairs = logits.new_empty((rows, 2), dtype=torch.float32)
+                    partial = logits.new_empty(
+                        (rows, (valid + 511) // 512, 2), dtype=torch.float32
+                    )
+                    torch.ops._C.qwen38_mtp_local_top1_sm70_out(
+                        pairs, partial, logits, valid, shard.org_vocab_start_index
+                    )
+                    return pairs
+                # An FP32 projection (DFlash2 fp32_logits) keeps its precision:
+                # the segmented kernel reads FP16 logits only.
+                if shard.num_org_vocab_padding > 0:
+                    logits[..., -shard.num_org_vocab_padding :] = -float("inf")
+                values, indices = logits.max(dim=-1)
+                local_top1 = (values, indices + shard.org_vocab_start_index)
+        if local_top1 is None:
+            local_top1 = self.get_local_top1(lm_head, hidden_states, embedding_bias)
+        values, indices = local_top1
         # Use float32 to avoid bf16 precision loss on vocabulary indices.
         return torch.stack([values.float(), indices.float()], dim=-1)
 
@@ -420,6 +665,19 @@ class LogitsProcessor(PluggableLayer):
 
         # [batch, 2] -> [batch, 2 * tp_size]
         gathered = tensor_model_parallel_all_gather(local_pair, dim=-1)
+        if gathered.is_cuda:
+            rows = hidden_states.shape[0]
+            top_tokens = gathered.new_empty((rows,), dtype=torch.int64)
+            _tp_top1_pick_kernel[(rows,)](
+                gathered,
+                top_tokens,
+                TP=tp_size,
+                TP_PAD=triton.next_power_of_2(tp_size),
+            )
+            self._maybe_dump_top_token_margin(
+                lm_head, hidden_states, embedding_bias, top_tokens
+            )
+            return top_tokens
         # [batch, tp_size, 2] where [:, :, 0]=values, [:, :, 1]=indices
         gathered = gathered.view(hidden_states.shape[0], tp_size, 2)
         max_rank_idx = gathered[:, :, 0].argmax(dim=-1, keepdim=True)
@@ -586,11 +844,9 @@ class LogitsProcessor(PluggableLayer):
         top_k: int,
         embedding_bias: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, Callable[[], torch.Tensor | None] | None]:
-        """Retain an existing dense projection for a possible sampling fallback.
+        """Select an exact target window and retain the local projection.
 
-        The callback gathers and transforms the original local logits only if
-        needed. Fused candidate kernels that never materialize dense logits
-        return no callback and retain their established fallback.
+        The callback gathers and transforms the local logits on demand.
         """
         return self._get_topk_tokens_and_logits(
             lm_head, hidden_states, top_k, embedding_bias, retain_local_logits=True
@@ -631,10 +887,14 @@ class LogitsProcessor(PluggableLayer):
 
         stage_start = _cuda_stage_start(profile_enabled)
         local_logits = None
-        local_candidates = lm_head.maybe_get_sm70_dflash2_top20(
-            hidden_states,
-            top_k,
-            embedding_bias,
+        # The QPN8 draft selector searches approximate support and cannot
+        # establish the exact target window, even when it returns Top21.
+        local_candidates = (
+            None
+            if retain_local_logits
+            else lm_head.maybe_get_sm70_dflash2_top20(
+                hidden_states, top_k, embedding_bias
+            )
         )
         if local_candidates is None:
             logits = lm_head.quant_method.apply(
@@ -661,11 +921,12 @@ class LogitsProcessor(PluggableLayer):
 
             local_k = min(top_k, logits_float.shape[-1])
             stage_start = _cuda_stage_start(profile_enabled)
-            local_vals, local_indices = torch.topk(
-                logits_float,
-                k=local_k,
-                dim=-1,
-            )
+            if retain_local_logits:
+                local_vals, local_indices = select_topk_by_score_and_id(
+                    logits_float, local_k
+                )
+            else:
+                local_vals, local_indices = torch.topk(logits_float, k=local_k, dim=-1)
             local_topk_ms = _cuda_stage_ms(profile_enabled, stage_start)
 
             stage_start = _cuda_stage_start(profile_enabled)
@@ -708,12 +969,15 @@ class LogitsProcessor(PluggableLayer):
 
             effective_k = min(top_k, gathered_vals.shape[-1])
             stage_start = _cuda_stage_start(profile_enabled)
-            top_vals, top_positions = torch.topk(
-                gathered_vals.float(),
-                k=effective_k,
-                dim=-1,
-            )
-            top_indices = gathered_indices.gather(-1, top_positions)
+            if retain_local_logits:
+                top_vals, top_indices = select_topk_by_score_and_id(
+                    gathered_vals, effective_k, gathered_indices
+                )
+            else:
+                top_vals, top_positions = torch.topk(
+                    gathered_vals.float(), k=effective_k, dim=-1
+                )
+                top_indices = gathered_indices.gather(-1, top_positions)
             merge_topk_ms = _cuda_stage_ms(profile_enabled, stage_start)
         else:
             top_vals = local_vals

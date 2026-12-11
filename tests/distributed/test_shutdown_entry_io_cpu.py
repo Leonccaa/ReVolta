@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Real terminal entrypoints under log backpressure, without CUDA resources."""
+"""Real terminal entrypoints without CUDA resources."""
 
 import json
 import logging
@@ -8,47 +8,32 @@ import multiprocessing
 import os
 import signal
 import time
-from contextlib import contextmanager
-from threading import Event, Thread
+from threading import Event, Thread, Timer
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import zmq
 
-from vllm.distributed import shutdown as teardown
 from vllm.distributed.device_communicators import shm_broadcast
 from vllm.distributed.device_communicators.shm_broadcast import (
     MessageQueue,
     SpinCondition,
 )
+from vllm.utils.process_reaping import ProcessRetirement
 from vllm.v1.executor import multiproc_executor as mp
 
 
-def _io_child(ready, mode, full_pipe, events):
+def _io_child(ready, retirement, mode, events):
     entry = mp.WorkerProc.worker_main
     real_shutdown = mp.WorkerProc.shutdown
     real_monitor = mp.WorkerProc.monitor_death_pipe
-    real_guard = teardown.process_shutdown_guard
     death = Event()
 
     def record(event):
         with open(events, "a") as stream:
             stream.write(event + "\n")
 
-    # Imports are complete before redirecting the actual logging streams.
-    read_fd, write_fd = os.pipe()
-    if full_pipe:
-        os.set_blocking(write_fd, False)
-        try:
-            while True:
-                os.write(write_fd, b"x" * 4096)
-        except BlockingIOError:
-            pass
-        os.set_blocking(write_fd, True)
-        os.dup2(write_fd, 1)
-        os.dup2(write_fd, 2)
-    os.close(write_fd)
     handler = logging.StreamHandler()
     handler.setLevel(logging.DEBUG)
     for logger in (mp.logger, shm_broadcast.logger):
@@ -64,23 +49,8 @@ def _io_child(ready, mode, full_pipe, events):
         record("log:" + log_record.getMessage())
         emit(log_record)
 
-    @contextmanager
-    def guard():
-        with real_guard():
-            record("guard.enter")
-            yield
-        record("guard.leave")
-
     def failure(reason):
         record("watchdog:" + reason)
-        if mode.endswith("watchdog"):
-            Event().wait(30)
-
-    class SlowError(RuntimeError):
-        def __str__(self):
-            record("error.str")
-            Event().wait(30)
-            return "cancelled"
 
     class DeathPipe:
         def recv(self):
@@ -92,6 +62,7 @@ def _io_child(ready, mode, full_pipe, events):
 
     class Worker:
         READY_STR = "READY"
+        _death_pipe_monitor: Thread
 
         def __init__(self, *args, **kwargs):
             if mode == "constructor":
@@ -106,7 +77,7 @@ def _io_child(ready, mode, full_pipe, events):
                 self.rpc_broadcast_mq = MessageQueue.__new__(MessageQueue)
                 self.rpc_broadcast_mq._spin_condition = condition
                 self.rpc_broadcast_mq.shutting_down = False
-                self.rpc_broadcast_mq.wait_until_ready = lambda: None
+                self.rpc_broadcast_mq.wait_until_ready = lambda **kwargs: None
             response_calls = 0
 
             def response_shutdown():
@@ -120,7 +91,7 @@ def _io_child(ready, mode, full_pipe, events):
 
             self.worker_response_mq = SimpleNamespace(
                 export_handle=lambda: None,
-                wait_until_ready=lambda: None,
+                wait_until_ready=lambda **kwargs: None,
                 shutdown=response_shutdown,
             )
             self.peer_response_handles = []
@@ -128,25 +99,34 @@ def _io_child(ready, mode, full_pipe, events):
 
         def monitor_death_pipe(self, pipe, requested):
             self.requested = requested
-            if mode.startswith("death"):
+            if mode.startswith("death") or mode == "signal_term":
                 real_monitor(self, pipe, requested)
-            elif mode in ("cancelled", "format", "inherited"):
+            elif mode in ("cancelled", "inherited"):
                 requested.set()
 
         def worker_busy_loop(self):
             record("serving")
-            if mode.startswith("signal"):
-                signal.raise_signal(
-                    signal.SIGINT if mode == "signal_int" else signal.SIGTERM
-                )
+            if mode == "signal_term":
+                self._death_pipe_monitor.join(timeout=2)
+                assert self.requested.is_set()
+                with zmq.Context() as ctx, ctx.socket(zmq.SUB) as subscriber:
+                    subscriber.bind("inproc://idle-remote")
+                    terminate = Timer(0.1, os.kill, args=(os.getpid(), signal.SIGTERM))
+                    terminate.start()
+                    try:
+                        MessageQueue.recv(subscriber, None)
+                    finally:
+                        terminate.cancel()
+            if mode == "signal_int":
+                signal.raise_signal(signal.SIGINT)
             if mode.startswith("death"):
                 assert self.rpc_broadcast_mq is not None
                 self.rpc_broadcast_mq._spin_condition.wait()
                 assert self.rpc_broadcast_mq.shutting_down
                 assert self.requested.is_set()
-            if mode == "format":
-                raise SlowError()
-            raise RuntimeError("peer lost" if mode == "runtime" else "cancelled")
+            raise RuntimeError(
+                "peer lost" if mode in ("runtime", "death_runtime") else "cancelled"
+            )
 
         shutdown = real_shutdown
 
@@ -165,55 +145,48 @@ def _io_child(ready, mode, full_pipe, events):
         ),
         patch.object(mp, "destroy_model_parallel", lambda: record("groups.destroy")),
         patch.object(mp, "destroy_distributed_environment", lambda: None),
-        patch.object(teardown, "process_shutdown_guard", guard),
     ):
         entry(
             ready_pipe=ready,
+            retirement_pipe=retirement,
             death_pipe=DeathPipe(),
+            input_shm_handle=None if mode.startswith("signal") else object(),
             inherited_fds=[-1] if mode == "inherited" else [],
             vllm_config=SimpleNamespace(
                 parallel_config=SimpleNamespace(numa_bind=False), watchdog_config=None
             ),
         )
     record("entry.returned")
-    # Avoid interpreter flushing redirected output after the terminal guard.
-    os.close(read_fd)
     os._exit(0)
 
 
 @pytest.mark.parametrize(
-    "mode,full_pipe,expected",
+    "mode,expected",
     [
-        ("cancelled", False, 0),
-        ("death", False, 0),
-        ("runtime", False, 1),
-        ("constructor", False, 1),
-        ("signal_int", False, 0),
-        ("signal_term", False, 0),
-        ("cancelled", True, 1),
-        ("runtime", True, 1),
-        ("constructor", True, 1),
-        ("signal_int", True, 1),
-        ("signal_term", True, 1),
-        ("death", True, 1),
-        ("death_watchdog", False, 1),
-        ("signal_watchdog", False, 1),
-        ("format", False, 1),
-        ("inherited", False, 0),
-        ("inherited", True, 1),
-        ("death_late_error", False, 1),
+        ("cancelled", 0),
+        ("death", 0),
+        ("death_runtime", 1),
+        ("runtime", 1),
+        ("constructor", 1),
+        ("signal_int", 0),
+        ("signal_term", 0),
+        ("inherited", 0),
+        ("death_late_error", 1),
     ],
 )
-def test_terminal_io_is_guarded(mode, full_pipe, expected, tmp_path):
+def test_terminal_io(mode, expected, tmp_path):
     context = multiprocessing.get_context("spawn")
     reader, writer = context.Pipe(duplex=False)
+    retirement_reader, retirement_writer = context.Pipe(duplex=False)
+    retirement = ProcessRetirement(retirement_reader)
     events = tmp_path / "terminal.events"
     child = context.Process(
-        target=_io_child, args=(writer, mode, full_pipe, str(events))
+        target=_io_child, args=(writer, retirement_writer, mode, str(events))
     )
     child.start()
     (tmp_path / "child.pid").write_text(str(child.pid))
     writer.close()
+    retirement_writer.close()
     signals = []
 
     def signal_child(name, action):
@@ -236,7 +209,6 @@ def test_terminal_io_is_guarded(mode, full_pipe, expected, tmp_path):
             json.dumps(
                 dict(
                     mode=mode,
-                    full_pipe=full_pipe,
                     pid=child.pid,
                     signals=signals,
                     exitcode=child.exitcode,
@@ -249,25 +221,25 @@ def test_terminal_io_is_guarded(mode, full_pipe, expected, tmp_path):
         assert not signals
         assert child.exitcode == expected
         assert time.monotonic() - started < 4
-        guard_index = order.index("guard.enter")
-        for index, event in enumerate(order):
-            if event.startswith(("log:", "watchdog:")) or event == "error.str":
-                assert index > guard_index
-        if full_pipe or mode.endswith("watchdog") or mode == "format":
-            assert "guard.leave" not in order
         if mode.startswith("death"):
             assert "serving" in order
+        if mode == "signal_term":
+            assert retirement.observe() and not retirement.isolated
+            assert "runner.retired" in order
+        if mode == "death_runtime":
+            assert "log:WorkerProc failed." in order
     finally:
         if child.is_alive():
             child.kill()
             child.join(2)
         reader.close()
+        retirement.close()
         child.close()
 
 
 def test_cancel_wakeup_is_nonblocking_and_survives_full_queue(monkeypatch):
     def unexpected_log(*args, **kwargs):
-        pytest.fail("cancellation must not log before the terminal guard")
+        pytest.fail("cancellation must not log before waking the worker")
 
     monkeypatch.setattr(shm_broadcast.logger, "debug", unexpected_log)
     context = zmq.Context()

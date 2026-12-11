@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import torch
 
+from vllm.config import PrefillLaneConfig
 from vllm.config.kernel import LongContextKVConfig
 from vllm.v1.kv_cache_interface import (
     CircularBufferSpec,
@@ -59,6 +60,10 @@ class ProductionModelConfig:
         del parallel_config
         return 24
 
+    def get_total_num_kv_heads(self) -> int:
+        # One KV head per rank at TP4: no replicated heads to deduplicate.
+        return 4
+
     def get_total_num_hidden_layers(self) -> int:
         return 48
 
@@ -85,13 +90,17 @@ def production_config(
             max_num_seqs=max_num_seqs,
         ),
         cache_config=SimpleNamespace(
-            num_gpu_blocks_override=None, mamba_cache_mode="align"
+            num_gpu_blocks_override=None,
+            mamba_cache_mode="align",
+            kv_cache_memory_bytes=None,
         ),
         speculative_config=SimpleNamespace(
             use_dflash=lambda: dflash,
             num_speculative_tokens=num_speculative_tokens,
         ),
         max_in_flight_tokens=8192,
+        max_concurrent_batches=1,
+        num_lookahead_tokens=num_speculative_tokens + 1 if dflash else 0,
         kernel_config=SimpleNamespace(
             long_context_kv=long_context or LongContextKVConfig()
         ),
@@ -102,6 +111,9 @@ def production_config(
             and long_context.main_kv_placement == "host"
             else None
         ),
+        prefill_lane_config=PrefillLaneConfig(),
+        # Lane off: max_num_batched_tokens (VllmConfig.main_step_max_tokens).
+        main_step_max_tokens=lambda: 8192,
     )
 
 

@@ -184,6 +184,7 @@ class Parser:
         enable_auto_tools: bool = False,
         tool_call_id_type: str = "random",
         logprobs: list[Logprob] | None = None,
+        prompt_token_ids: Sequence[int] | None = None,
     ) -> list[ResponseOutputItem]:
         """
         Extract reasoning, content, and tool calls from a complete
@@ -361,12 +362,13 @@ class DelegatingParser(Parser):
         enable_auto_tools: bool = False,
         tool_call_id_type: str = "random",
         logprobs: list[Logprob] | None = None,
+        prompt_token_ids: Sequence[int] | None = None,
     ) -> list[ResponseOutputItem]:
         # First extract reasoning
         if self._reasoning_parser is not None:
             reasoning, content = (
                 self._reasoning_parser.extract_reasoning_with_token_ids(
-                    model_output, model_output_token_ids, request
+                    model_output, model_output_token_ids, request, prompt_token_ids
                 )
             )
         else:
@@ -377,6 +379,8 @@ class DelegatingParser(Parser):
             request=request,
             content=content,
             enable_auto_tools=enable_auto_tools,
+            model_output=model_output,
+            model_output_token_ids=model_output_token_ids,
         )
 
         # Build output items
@@ -452,6 +456,8 @@ class DelegatingParser(Parser):
         request: ResponsesRequest,
         content: str | None,
         enable_auto_tools: bool,
+        model_output: str,
+        model_output_token_ids: Sequence[int],
     ) -> tuple[list[FunctionCall], str | None]:
         """
         TODO(qandrew): merge _parse_tool_calls_from_content
@@ -499,9 +505,12 @@ class DelegatingParser(Parser):
             and (request.tool_choice == "auto" or request.tool_choice is None)
         ):
             # Automatic Tool Call Parsing
-            tool_call_info = self._tool_parser.extract_tool_calls(
-                content if content is not None else "",
-                request=request,  # type: ignore
+            tool_call_info = self._tool_parser.extract_tool_calls_from_content(
+                content,
+                request,
+                model_output,
+                model_output_token_ids,
+                self._reasoning_parser,
             )
             if tool_call_info is not None and tool_call_info.tools_called:
                 function_calls.extend(
@@ -790,6 +799,27 @@ class DelegatingParser(Parser):
         state.previous_text = current_text
         state.previous_token_ids = current_token_ids
 
+        # A reasoning parser that waits for its delimiter in decoded text can
+        # still hold a truncated fragment when the stream stops; let it go as
+        # reasoning. After the boundary is confirmed it withholds nothing, so
+        # gating on the phase keeps this off the tool-call path.
+        if (
+            finished
+            and not state.reasoning_ended
+            and self._reasoning_parser is not None
+        ):
+            flush_delta = self._reasoning_parser.finish_streaming()
+            if flush_delta is not None:
+                if delta_message is None:
+                    delta_message = flush_delta
+                elif flush_delta.reasoning:
+                    # A buffered end-of-reasoning tail cannot carry content:
+                    # content means the delimiter completed, and then nothing
+                    # is withheld.
+                    delta_message.reasoning = (delta_message.reasoning or "") + (
+                        flush_delta.reasoning
+                    )
+
         # Follow upstream #44017's finish propagation and the engine adapters'
         # finish_streaming hook, so every serving entry point shares cleanup.
         if finished and self._in_tool_call_phase(state):
@@ -802,6 +832,23 @@ class DelegatingParser(Parser):
                     delta_message.content = (delta_message.content or "") + (
                         flush_delta.content or ""
                     )
+                    for call in flush_delta.tool_calls:
+                        sent = next(
+                            (
+                                tc
+                                for tc in delta_message.tool_calls
+                                if tc.index == call.index
+                            ),
+                            None,
+                        )
+                        if sent is None:
+                            delta_message.tool_calls.append(call)
+                        else:
+                            assert sent.function is not None
+                            assert call.function is not None
+                            sent.function.arguments = (
+                                sent.function.arguments or ""
+                            ) + (call.function.arguments or "")
         return delta_message
 
 

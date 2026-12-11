@@ -94,7 +94,8 @@ def test_qsa_attention_keeps_private_buffer_fallback() -> None:
 
     assert attention.topk_indices_buffer.shape == (16, 7)
     assert attention.topk_indices_buffer.dtype == torch.int32
-    assert "topk_indices_buffer" in attention._buffers
+    # Registered under the private name; the property returns it.
+    assert "_topk_indices_buffer" in attention._buffers
 
 
 def test_qsa_attention_rejects_invalid_shared_topk_indices_buffer() -> None:

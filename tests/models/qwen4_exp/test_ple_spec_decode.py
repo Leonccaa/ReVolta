@@ -241,7 +241,7 @@ def gate_inputs(step):
 def test_gate_norm_compilation_selection(enabled, decode, monkeypatch):
     step = PleStep(7, 1, 4, "cpu")
     hidden, key, value = gate_inputs(step)
-    step.layer.ple_embedding = lambda x, *_: x
+    step.layer.ple_embedding = lambda x, *_, **__: x
     step.layer.key_proj = lambda _: (key, None)
     step.layer.value_proj = lambda _: (value, None)
     meta = step.metadata([4], [1], full=decode, prefill=() if decode else (0,))

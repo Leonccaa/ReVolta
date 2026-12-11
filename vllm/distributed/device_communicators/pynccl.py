@@ -63,6 +63,7 @@ class PyNcclCommunicator:
         group: ProcessGroup | StatelessProcessGroup,
         device: int | str | torch.device,
         library_path: str | None = None,
+        max_ctas: int | None = None,
     ):
         """
         Args:
@@ -72,6 +73,8 @@ class PyNcclCommunicator:
                 it will be bound to f"cuda:{local_rank}".
             library_path: the path to the NCCL library. If None, it will
                 use the default library path.
+            max_ctas: at most this many CTAs per NCCL kernel (ncclConfig_t
+                maxCTAs); None leaves it to NCCL.
         It is the caller's responsibility to make sure each communicator
         is bind to a unique device.
         """
@@ -134,9 +137,14 @@ class PyNcclCommunicator:
         self.device = device
         # nccl communicator and stream will use this device
         with torch.accelerator.device_index(device.index):
-            self.comm: ncclComm_t = self.nccl.ncclCommInitRank(
-                self.world_size, self.unique_id, self.rank
-            )
+            if max_ctas is None:
+                self.comm: ncclComm_t = self.nccl.ncclCommInitRank(
+                    self.world_size, self.unique_id, self.rank
+                )
+            else:
+                self.comm = self.nccl.ncclCommInitRankConfig(
+                    self.world_size, self.unique_id, self.rank, max_ctas
+                )
 
             stream = current_stream()
             # A small all_reduce for warmup.
@@ -169,20 +177,13 @@ class PyNcclCommunicator:
             abort_thread.start()
 
     def destroy(self):
-        from vllm.distributed.shutdown import (
-            ShutdownIncompleteError,
-            remaining_shutdown_time,
-        )
+        from vllm.distributed.shutdown import ShutdownIncompleteError
 
         self.start_abort()
         abort_thread = getattr(self, "_abort_thread", None)
         if abort_thread is None:
             return
-        abort_thread.join(timeout=remaining_shutdown_time())
-        if abort_thread.is_alive():
-            raise ShutdownIncompleteError(
-                "PyNCCL abort incomplete at shutdown deadline"
-            )
+        abort_thread.join()
         if self._abort_error is not None:
             raise ShutdownIncompleteError(f"PyNCCL abort failed: {self._abort_error}")
         self.available = False

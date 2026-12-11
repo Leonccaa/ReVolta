@@ -11,6 +11,7 @@ from vllm.v1.kv_offload.host.page_table import SealTicket
 from vllm.v1.kv_offload.worker.worker import TransferSpec
 
 ReqId = str
+ReplicaWriteHashes = dict[tuple[int, int], dict[tuple[str, int, int], list[int]]]
 
 
 @dataclass
@@ -58,12 +59,15 @@ class OffloadingWorkerMetadata(KVConnectorWorkerMetadata):
     # one step late (see host_kv/shadow.py).
     value_counters: dict[int, tuple[int, tuple[int, ...]]] = field(default_factory=dict)
     # Rank -> (snapshot step, cumulative layer-0 wanted, misses, valid slots).
-    hot_metrics: dict[int, tuple[int, int, int, int]] = field(default_factory=dict)
+    hot_metrics: dict[int, tuple[int, ...]] = field(default_factory=dict)
     # ReceiveTxn attempts use rank masks across steps and duplicate outputs.
     receive_results: dict[int, tuple[int, int]] = field(default_factory=dict)
 
     job_results: dict[tuple[int, int], tuple[int, int]] = field(default_factory=dict)
     job_bytes: dict[tuple[int, int, int, str], int] = field(default_factory=dict)
+    # (Step, rank) -> (layer, page, row) -> encoded hashes in write order.
+    replica_write_hashes: ReplicaWriteHashes | None = None
+    replica_write_dropped: int = field(default=0, init=False)
 
     def mark_completed(self, job_id: int) -> None:
         """Record a transfer job completion from this worker."""
@@ -118,7 +122,10 @@ class OffloadingWorkerMetadata(KVConnectorWorkerMetadata):
         for identity, job_masks in other.job_results.items():
             prior = jobs.get(identity, (0, 0))
             jobs[identity] = (prior[0] | job_masks[0], prior[1] | job_masks[1])
-        return OffloadingWorkerMetadata(
+        hashes = self.replica_write_hashes
+        if other.replica_write_hashes is not None or hashes is not None:
+            hashes = (hashes or {}) | (other.replica_write_hashes or {})
+        result = OffloadingWorkerMetadata(
             job_results=jobs,
             job_bytes=self.job_bytes | other.job_bytes,
             completed_jobs=merged,
@@ -129,4 +136,10 @@ class OffloadingWorkerMetadata(KVConnectorWorkerMetadata):
             value_counters=counters,
             hot_metrics=self.hot_metrics | other.hot_metrics,
             receive_results=receives,
+            replica_write_hashes=hashes,
         )
+        if hashes is not None:
+            result.replica_write_dropped = (
+                self.replica_write_dropped + other.replica_write_dropped
+            )
+        return result

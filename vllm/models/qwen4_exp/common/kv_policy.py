@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """QSA cache format selection without loading model weights."""
 
-from vllm.revolta_profile import has_qsa_capability
+from vllm.revolta_profiles.qwen_qsa import has_qwen_qsa_capability
 from vllm.v1.attention.kv_codecs import (
     FP8_E4M3_PER_TOKEN_HEAD,
     INT8,
@@ -17,7 +17,7 @@ def resolve_qsa_int8_aliases(cfg) -> None:
     page layout, kernels and cache identity. Other backends resolve their own
     per-token-head layout.
     """
-    if not has_qsa_capability(cfg.model_config):
+    if not has_qwen_qsa_capability(cfg.model_config):
         return
     if cfg.cache_config.cache_dtype == INT8_PER_TOKEN_HEAD.name:
         cfg.cache_config.cache_dtype = INT8.name

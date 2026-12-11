@@ -9,6 +9,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY, MultiModalRegistry
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.distributed.ec_transfer.ec_connector.base import ECConnectorBase
     from vllm.distributed.kv_transfer.kv_connector.v1 import KVConnectorBase_V1
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
     from vllm.v1.engine import EngineCoreOutputs
@@ -182,10 +183,18 @@ class SchedulerInterface(ABC):
         """
         raise NotImplementedError
 
+    def get_ec_connector(self) -> "ECConnectorBase | None":
+        return None
+
     def has_requests(self) -> bool:
         """Returns True if there are unfinished requests, or finished requests
         not yet returned in SchedulerOutputs."""
-        return self.has_unfinished_requests() or self.has_finished_requests()
+        connector = self.get_ec_connector()
+        return (
+            self.has_unfinished_requests()
+            or self.has_finished_requests()
+            or (connector is not None and connector.has_pending_push_work())
+        )
 
     @property
     @abstractmethod

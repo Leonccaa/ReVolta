@@ -84,6 +84,7 @@ Keys of `long_context_kv` in `--kernel-config` (all inert while `enabled` is `fa
 | `host_pool_gib`, `host_pool_tokens` | float, int | none | > 0 | Older sizing of the main K/V pool only; with `cpu_bytes_to_use` the two are added into one store. Use `host_store_gib` instead. | 0.2.0 | experimental |
 | `main_kv_placement` | string | `host` | `host`, `gpu` | Leave at `host`. `gpu` is a comparison setting that keeps the main K/V on the GPU; a CPU pool behind the connector then needs its own `cpu_bytes_to_use` (or remove `--kv-transfer-config`). | 0.2.0 | experimental |
 | `draft_main_placement` | string | `host` | `host`, `gpu` | See [MTP draft placement](kv-offload.md#mtp-draft-placement). | 0.2.0 | experimental |
+| `host_kv_dedup_replicas` | bool | `true` | | At DCP1 with tensor parallel twice the KV heads, the two ranks of a KV head share one half-row host copy of the target's main K/V. No effect in other configurations. Part of the SSD page identity. See [DCP1 replica dedup](host-kv.md#dcp1-replica-dedup). | 0.2.2 | experimental |
 | `hot_pool_gib` | float or `"auto"` | unset (auto) | > 0 | Guaranteed minimum of hot slots, from a per-GPU GiB budget; not an upper limit. | 0.2.0 | experimental |
 | `hot_pool_ratio` | float | unset | (0, 1] | Guaranteed minimum of hot slots as a fraction of the host pool's tokens per rank. Not together with `hot_pool_gib`. | 0.2.0 | experimental |
 | `prefill_staging_gib` | float | `0` | ≥ 0 | GPU memory per GPU reserved for staging history during appended prefill. | 0.2.0 | experimental |
@@ -91,6 +92,7 @@ Keys of `long_context_kv` in `--kernel-config` (all inert while `enabled` is `fa
 | `latest_only` | bool | `true` | | See [Checkpoint retention](kv-offload.md#checkpoint-retention). | 0.2.0 | experimental |
 | `enable_junction_evidence` | bool | `true` | | See [Checkpoint retention](kv-offload.md#checkpoint-retention). | 0.2.0 | experimental |
 | `superseded_keep_ssd` | bool | `false` | | See [Checkpoint retention](kv-offload.md#checkpoint-retention). | 0.2.0 | experimental |
+| `kernel_config.qsa_index_int8` | bool | `true` | `true`, `false` | Store compressed 128-wide FP16 NVIDIA QSA index keys as 132-byte INT8 rows. Set `false` to use FP16. The effective page format is part of SSD identity. | 0.2.1 | stable |
 | `kernel_config.qsa_dcp_index_shard` | bool | unset | `true`, `false` | Split the compressed index over all TP ranks at DCP2. Unset turns it on under the ReVolta profile for DFlash2, and for MTP in Host KV mode. Needed for MTP draft placement on the host at DCP2. Part of the SSD page identity. | 0.2.0 | stable |
 | `speculative_config.gdn_state_replay` | bool | unset (on) | `true`, `false` | MTP recurrent-state replay; see [GDN state replay](speculative-decoding.md#gdn-state-replay). | 0.2.0 | stable |
 | `speculative_config.gdn_state_replay_graph` | bool | unset (on for MTP) | `true`, `false` | Run the replay as a CUDA graph for full verify shapes. | 0.2.0 | stable |
@@ -106,10 +108,13 @@ Keys of `long_context_kv` in `--kernel-config` (all inert while `enabled` is `fa
 | `vllm:kv_offload_cpu_resident_blocks{kind,status}` | Prometheus gauge | `cpu.residency_stats` or `cpu.enable_dependency_eviction` | Occupied CPU slots by kind and usability, sampled at most once a minute. |
 | `vllm:kv_offload_cpu_stored_blocks_total{kind}`, `vllm:kv_offload_lookup_shrink_tokens_total{cause}`, `vllm:kv_offload_hit_draft_window_needed_total{needed}` | Prometheus counters | `cpu.offload_counters` | Diagnostic counters for development. |
 | `vllm:store_events_total{event}`, `vllm:store_state` | Prometheus | store metrics (on by default; `--no-enable-store-metrics` turns them off) | Scheduler store counters and gauges. With Host KV, host store and SSD events such as `host_ssd_evict_unwritten`; with a disk tier, `delayed_revolta_fs_dropped_evicted` and `delayed_revolta_fs_dropped_superseded`. |
+| `vllm:store_state{metric="unified_revolta_fs_enabled_<tier>"}` | Prometheus gauge | store metrics with a `revolta_fs` tier | 1 while the tier is enabled, 0 after it disabled itself. `<tier>` is `main` and `component` with Host KV, and `tier<N>` (position in `secondary_tiers`) with GPU KV. The reason is in the `Store stats revolta_fs_disabled` log line. |
+| `vllm:store_state{metric="unified_ssd_unmanifested_main_bytes"}` | Prometheus gauge | Host KV with SSD | Single MAIN pages on disk that no manifest references. Not a leak: they are read back and are the first files deleted when the SSD budget is full. |
+| `vllm:store_state{metric="unified_ssd_unreferenced_component_bytes"}` | Prometheus gauge | Host KV with SSD | State and drafter files that no manifest references; they cannot be read after a restart. Normally close to 0. `unified_ssd_orphan_current_namespace_no_manifest_bytes` is the sum of these two gauges. |
 | `Offload counters: ...` | log, at most once a minute | CPU offload | Cumulative CPU pool totals (demoted states, stored and evicted blocks, skipped drafter blocks). |
 | `Delayed writes (revolta_fs)`, `SSD tier stats (revolta_fs)` | log, at most once a minute | disk tier with delayed writes | See [Set the SSD write delay](kv-offload.md#set-the-ssd-write-delay) and [Check that it works](kv-offload.md#4-check-that-it-works). |
 | `long-context KV worker=N ...` | log, startup | Host KV | The Host KV capacity plan. |
-| `Store stats: counters=... gauges=...` | log, at most once a minute | store metrics (on by default) | The same counters and gauges as `vllm:store_events_total` and `vllm:store_state`. |
+| `Store stats: counters=... gauges=...` | log, at most once a minute | store metrics (on by default) | The same counters and gauges as `vllm:store_events_total` and `vllm:store_state`. When a `revolta_fs` tier disabled itself, a second line `Store stats revolta_fs_disabled={...}` maps each disabled tier to its reason. |
 
 ## See also
 

@@ -6,7 +6,7 @@ Core abstractions for KV cache offloading in vLLM v1.
 
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any, NewType
 
@@ -91,6 +91,9 @@ class PrepareStoreOutput:
     keys_to_store: list[OffloadKey]
     store_spec: LoadStoreSpec
     evicted_keys: list[OffloadKey]
+    # Offered keys to retry, from each group's first retry key onward in
+    # offer order. These may include keys already resident in the cache.
+    keys_to_retry: list[OffloadKey] = field(default_factory=list)
 
 
 @dataclass
@@ -219,8 +222,8 @@ class OffloadingManager(ABC):
         Returns:
             A PrepareStoreOutput indicating which blocks need storing,
             where to store them (LoadStoreSpec), and list of blocks that
-            were evicted as a result.
-            None is returned if the blocks cannot be stored.
+            were evicted as a result. A partial store reports the keys to
+            offer again in keys_to_retry. None defers the entire offer.
         """
         pass
 

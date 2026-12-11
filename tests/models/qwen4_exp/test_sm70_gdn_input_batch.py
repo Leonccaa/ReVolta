@@ -100,6 +100,34 @@ def cuda_weights():
     return q, b, _pack_gdn_input_weight(q), _pack_gdn_input_weight(b)
 
 
+@pytest.mark.parametrize(
+    "rows,tp", [(m, 4) for m in (17, 24, 32, 48, 64)] + [(5, 2), (48, 2)]
+)
+def test_qwen4_wide_gdn_input_matches_linear(rows, tp):
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (7, 0):
+        pytest.skip("SM70 required")
+    from vllm import _custom_ops
+
+    x = torch.randn(rows, 2048, device="cuda", dtype=torch.float16)
+    qkv_cols, z_cols, heads = 8192 // tp, 4096 // tp, 32 // tp
+    q = torch.randn(qkv_cols + z_cols, 2048, device="cuda", dtype=torch.float16) * 0.02
+    ba = torch.randn(2 * heads, 2048, device="cuda", dtype=torch.float16) * 0.02
+    packed_q, packed_ba = _pack_gdn_input_weight(q), _pack_gdn_input_weight(ba)
+    # The forward pass reaches this kernel only through the admission check.
+    assert _can_use_packed_gdn_input(x, packed_q, packed_ba, 64)
+    outputs = tuple(
+        torch.empty(rows, width, device="cuda", dtype=torch.float16)
+        for width in (qkv_cols, z_cols, heads, heads)
+    )
+    _custom_ops.qwen4_gdn_input_splitk4_sm70_out(*outputs, x, packed_q, packed_ba)
+    qz = torch.nn.functional.linear(x, q)
+    ba_out = torch.nn.functional.linear(x, ba)
+    for actual, expected in zip(
+        outputs, (*qz.split((qkv_cols, z_cols), -1), *ba_out.chunk(2, -1))
+    ):
+        torch.testing.assert_close(actual, expected, rtol=2e-3, atol=2e-3)
+
+
 @pytest.mark.parametrize("m", range(2, 17))
 @pytest.mark.parametrize("row_major", (False, True))
 def test_dynamic_graph_bitwise(cuda_weights, monkeypatch, m, row_major):
@@ -144,7 +172,8 @@ def test_unsupported_batch_falls_back(cuda_weights, monkeypatch, m):
 def test_fp16_accumulation_falls_back(cuda_weights, monkeypatch, m):
     monkeypatch.setenv("VLLM_SM70_QWEN38_GDN_INPUT_BATCH", "1")
     monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
-    monkeypatch.setattr(torch.backends.cuda.matmul, "allow_fp16_accumulation", True)
+    # Assigned directly; the autouse fixture restores it.
+    torch.backends.cuda.matmul.allow_fp16_accumulation = True
     envs.disable_envs_cache()
     q, b, pq, pb = cuda_weights
     x = torch.randn(m, 2560, device="cuda", dtype=torch.float16)
@@ -229,6 +258,7 @@ def test_disabled_and_batch_invariant_fall_back(cuda_weights, monkeypatch):
     x = torch.randn(2, 2560, device="cuda", dtype=torch.float16)
     for enabled, invariant in (("0", "0"), ("1", "1")):
         monkeypatch.setenv("VLLM_SM70_QWEN38_BATCH_FASTPATH", enabled)
+        monkeypatch.setenv("VLLM_SM70_QWEN38_GDN_INPUT_BATCH", enabled)
         monkeypatch.setenv("VLLM_BATCH_INVARIANT", invariant)
         assert not _can_use_packed_gdn_input(x, pq, pb)
         for actual, expected in zip(
@@ -264,10 +294,20 @@ def test_wide_target_gdn_dispatch(monkeypatch, m, enabled, compiling, verify):
 
     no_pack = m == 3 and enabled and compiling and not verify
     monkeypatch.setenv("VLLM_SM70_QWEN38_GDN_NO_PACK", "1" if no_pack else "0")
+    monkeypatch.setenv("VLLM_SM70_QWEN38_GDN_INPUT_BATCH", "1")
+    monkeypatch.setenv("VLLM_BATCH_INVARIANT", "0")
     monkeypatch.setattr(torch.Tensor, "is_cuda", property(lambda _: True))
     monkeypatch.setattr(gemv.current_platform, "is_device_capability", lambda *_: True)
     monkeypatch.setattr(gemv, "is_sm70_decode_graph_compiling", lambda: compiling)
     monkeypatch.setattr(gemv, "_runtime_ok", lambda *_: False)
+    monkeypatch.setattr(
+        gemv,
+        "_split_gdn_projection_outputs",
+        lambda qkvz, ba: tuple(
+            part.contiguous()
+            for part in (*qkvz.split((2560, 1536), dim=-1), *ba.split(12, dim=-1))
+        ),
+    )
     native, batch = Mock(), Mock()
     monkeypatch.setattr(
         torch.ops._C, "qwen38_gdn_input_mtp_batch_sm70_out", native, raising=False

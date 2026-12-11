@@ -250,6 +250,16 @@ class DeepseekV4ForCausalLMConfig(VerifyAndUpdateConfig):
 
 class HYV4FlashForCausalLMConfig(VerifyAndUpdateConfig):
     @staticmethod
+    def verify_and_update_model_config(model_config: "ModelConfig") -> None:
+        # The shape rules cannot live in the config's own constructor:
+        # `--hf-overrides` patches the object after it is built.
+        # The loaded object may be Transformers' own config class for this
+        # model type; the rules only read checkpoint fields both share.
+        from vllm.models.hy_v4_flash.configs import HYV4FlashConfig
+
+        HYV4FlashConfig.check_flash_config(model_config.hf_text_config)
+
+    @staticmethod
     def verify_and_update_config(vllm_config: "VllmConfig") -> None:
         from vllm.config.compilation import CompilationMode, CUDAGraphMode
         from vllm.config.vllm import OptimizationLevel
@@ -264,11 +274,14 @@ class HYV4FlashForCausalLMConfig(VerifyAndUpdateConfig):
                 or parallel.prefill_context_parallel_size != 1
                 or parallel.cp_kv_cache_interleave_size != 1
                 or parallel.dcp_kv_cache_interleave_size > 1
-                or vllm_config.speculative_config is not None
+                or (
+                    vllm_config.speculative_config is not None
+                    and vllm_config.speculative_config.method != "dfly2"
+                )
             ):
                 raise NotImplementedError(
                     "Hy4 Flash DCP requires TP4, DCP2 or DCP4, interleave 1, "
-                    "PP1, PCP1 and no speculative decoding."
+                    "PP1, PCP1 and no speculative decoding other than DFly2."
                 )
             parallel.set_dcp_defaults(comm_backend="a2a")
             if parallel.dcp_comm_backend != "a2a":
@@ -277,6 +290,8 @@ class HYV4FlashForCausalLMConfig(VerifyAndUpdateConfig):
         compilation = vllm_config.compilation_config
         if compilation.mode is None:
             compilation.mode = CompilationMode.NONE
+        # DFly2 verify blocks run as uniform decode rows and take the same
+        # full decode graphs.
         if (
             compilation.cudagraph_mode is None
             and vllm_config.optimization_level != OptimizationLevel.O0
@@ -738,9 +753,10 @@ def _strip_qwen4_exp_mrope(model_config: "ModelConfig") -> None:
 
 
 # How a DFlash drafter's target features were reduced from Qwen4Exp's
-# hyper-connection streams during training. Only the plain stream mean of a
-# completed layer is implemented (Qwen4ExpModel aux capture).
-QWEN4_EXP_DFLASH_FEATURE_CONTRACTS = frozenset({"hc_mean"})
+# hyper-connection streams during training (Qwen4ExpModel aux capture):
+# "hc_mean" is the plain stream mean of a completed layer, "hc_block_input" the
+# gated stream mix that enters the next layer's attention block.
+QWEN4_EXP_DFLASH_FEATURE_CONTRACTS = frozenset({"hc_mean", "hc_block_input"})
 
 
 def qwen4_exp_dflash_feature_contract(spec_config: Any) -> str | None:
@@ -803,7 +819,8 @@ class Qwen4ExpForConditionalGenerationConfig(Qwen3_5ForConditionalGenerationConf
                     "dflash_config.target_feature_reduction in the draft config "
                     f"to one of {sorted(QWEN4_EXP_DFLASH_FEATURE_CONTRACTS)} "
                     f"(got {contract!r}). 'hc_mean' is the stream mean of a "
-                    "completed layer; learned HC contractions are not supported"
+                    "completed layer, 'hc_block_input' the gated stream mix that "
+                    "enters the next layer's attention block"
                 )
             if vllm_config.parallel_config.pipeline_parallel_size > 1:
                 # The CSA+linear drafter cache and the aux-state handoff are
@@ -883,6 +900,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "GteNewForSequenceClassification": GteNewModelConfig,
     "GteNewModel": GteNewModelConfig,
     "HYV4FlashForCausalLM": HYV4FlashForCausalLMConfig,
+    "HYV4FlashVLForConditionalGeneration": HYV4FlashForCausalLMConfig,
     "JambaForSequenceClassification": JambaForSequenceClassificationConfig,
     "JinaForRanking": JinaForRankingConfig,
     "JinaVLForRanking": JinaVLForSequenceClassificationConfig,
@@ -904,6 +922,7 @@ MODELS_CONFIG_MAP: dict[str, type[VerifyAndUpdateConfig]] = {
     "Qwen3_5MoeForConditionalGeneration": Qwen3_5ForConditionalGenerationConfig,
     "Qwen4ExpForCausalLM": Qwen4ExpForCausalLMConfig,
     "Qwen4ExpForConditionalGeneration": Qwen4ExpForConditionalGenerationConfig,
+    "Qwen4MoeForConditionalGeneration": Qwen4ExpForConditionalGenerationConfig,
     "Qwen4ExpMTP": Qwen4ExpMTPConfig,
     "VoyageQwen3BidirectionalEmbedModel": VoyageQwen3BidirectionalEmbedModelConfig,
     "XLMRobertaModel": JinaRobertaModelConfig,

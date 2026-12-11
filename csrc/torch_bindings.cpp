@@ -167,6 +167,11 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
 
   #ifdef ENABLE_SM70_TURBOMIND
   ops.def(
+      "sm70_hc_down_sk2_silu_out(Tensor(a!) lora, Tensor(b!) inj, Tensor x, "
+      "Tensor full_down, Tensor(c!) partial_f32) -> ()");
+  ops.impl("sm70_hc_down_sk2_silu_out", torch::kCUDA,
+           &sm70_hc_down_sk2_silu_out);
+  ops.def(
       "sm70_hc_ll_down_out(Tensor x, Tensor wd, Tensor(a!) part, Tensor(b!) "
       "cnt, "
       "int[] ll, Tensor(c!) seq, int rank, int variant, bool "
@@ -204,6 +209,15 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, ops) {
       "Tensor? rn, Tensor? ctr, int tmax, Tensor? rmap=None, "
       "Tensor? ckt=None, Tensor? cks=None) -> ()");
   ops.impl("sm70_gdn_verify_out", torch::kCUDA, &sm70_gdn_verify_out);
+  ops.def(
+      "sm70_gdn_verify_gated_norm_out(Tensor qkv, Tensor a, Tensor b, "
+      "Tensor A_log, Tensor dt_bias, Tensor(a!) state, Tensor(b!) o, "
+      "Tensor cu, Tensor idx, Tensor? nacc, int H, int HV, float scale, "
+      "int cfg, Tensor? rbuf, Tensor? rn, Tensor? ctr, int tmax, "
+      "Tensor? rmap, Tensor? ckt, Tensor? cks, Tensor z, Tensor norm_w, "
+      "float norm_eps) -> ()");
+  ops.impl("sm70_gdn_verify_gated_norm_out", torch::kCUDA,
+           &sm70_gdn_verify_gated_norm_out);
   ops.def(
       "sm70_dflash2_fp16_m8_out(Tensor(a!) output, Tensor input, Tensor "
       "packed, int tile, int warps) -> ()");
@@ -1216,7 +1230,7 @@ TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _custom_ar), custom_ar) {
   custom_ar.impl("init_custom_ar", torch::kCUDA, &init_custom_ar);
   custom_ar.def(
       "all_reduce(int fa, Tensor inp, Tensor! out, int reg_buffer, "
-      "int reg_buffer_sz_bytes) -> ()");
+      "int reg_buffer_sz_bytes, int tp4_push_min_blocks=0) -> ()");
   custom_ar.impl("all_reduce", torch::kCUDA, &all_reduce);
   custom_ar.def(
       "sm70_tp2_all_reduce_gemma_rms_norm(int fa, Tensor inp, Tensor "
@@ -1239,8 +1253,15 @@ TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _custom_ar), custom_ar) {
                  torch::kCUDA,
                  &sm70_tp4_reduce_scatter_gemma_rms_norm_all_gather);
   custom_ar.def(
-      "all_reduce_sum2(int fa, Tensor inp_a, Tensor inp_b, Tensor! out) -> ()");
+      "all_reduce_sum2(int fa, Tensor inp_a, Tensor inp_b, Tensor! out, "
+      "int tp4_push_min_blocks=0) -> ()");
   custom_ar.impl("all_reduce_sum2", torch::kCUDA, &all_reduce_sum2);
+  custom_ar.def(
+      "sm70_push_allreduce_hc_combine_norm(int fa, Tensor inp_a, Tensor? "
+      "inp_b, Tensor residual, Tensor injection, Tensor weight, float eps, "
+      "Tensor(a!) hidden_out, Tensor(b!) norm_out) -> ()");
+  custom_ar.impl("sm70_push_allreduce_hc_combine_norm", torch::kCUDA,
+                 &sm70_push_allreduce_hc_combine_norm);
   custom_ar.def(
       "sm70_qwen38_hc_down_allgather(int fa, Tensor inp, Tensor! out) -> ()");
   custom_ar.impl("sm70_qwen38_hc_down_allgather", torch::kCUDA,
@@ -1308,6 +1329,8 @@ TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _custom_ar), custom_ar) {
 
   custom_ar.def("dispose", &dispose);
   custom_ar.def("meta_size", &meta_size);
+  custom_ar.def("sm70_tp2_push_allreduce_buffer_size",
+                &sm70_tp2_push_allreduce_buffer_size);
   custom_ar.def("sm70_tp4_push_allreduce_buffer_size",
                 &sm70_tp4_push_allreduce_buffer_size);
   custom_ar.def("sm70_dcp2_p2p_buffer_size", &sm70_dcp2_p2p_buffer_size);
@@ -1326,6 +1349,8 @@ TORCH_LIBRARY_EXPAND(CONCAT(TORCH_EXTENSION_NAME, _custom_ar), custom_ar) {
                 &sm70_tp8_hierarchical_push_allreduce_buffer_size);
 
   custom_ar.def("register_buffer", &register_buffer);
+  custom_ar.def("register_sm70_tp2_push_allreduce_buffer",
+                &register_sm70_tp2_push_allreduce_buffer);
   custom_ar.def("register_sm70_tp4_push_allreduce_buffer",
                 &register_sm70_tp4_push_allreduce_buffer);
   custom_ar.def("register_sm70_tp8_hierarchical_push_allreduce_buffer",

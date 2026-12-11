@@ -54,6 +54,58 @@ __device__ __forceinline__ void fp8x8_to_half2x4_fast(uint2 q, half2 out[4]) {
   }
 }
 
+// Offset-binary INT8 (u = int8 + 128 in [0, 255]) -> exact FP16 (int8 / 128.0).
+// 0x4800 | u is exact FP16 (8.0 + u / 128.0); subtracting 9.0 gives int8 /
+// 128.0 with zero rounding error across all 256 codes and half the ALU ops of
+// E4M3.
+__device__ __forceinline__ void int8x8_to_half2x4_fast(uint2 q, half2 out[4]) {
+  constexpr unsigned kMask = 0x00ff00ffu;
+  constexpr unsigned kExp8 = 0x48004800u;
+  const half2 kNine = __float2half2_rn(9.0f);
+  unsigned permuted[4];
+  permuted[0] = (__byte_perm(q.x, q.y, 0x0400) & kMask) | kExp8;
+  permuted[1] = (__byte_perm(q.x, q.y, 0x0501) & kMask) | kExp8;
+  permuted[2] = (__byte_perm(q.x, q.y, 0x0602) & kMask) | kExp8;
+  permuted[3] = (__byte_perm(q.x, q.y, 0x0703) & kMask) | kExp8;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    out[i] = __hsub2(*reinterpret_cast<const half2*>(&permuted[i]), kNine);
+  }
+}
+
+template <bool Int8, bool FastDecoder = true>
+__device__ __forceinline__ void qpn8_to_half2(uint4 q, half2 weights[8]) {
+  if constexpr (Int8) {
+    const unsigned words[4] = {q.x, q.y, q.z, q.w};
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        // Same signed-byte conversion as qsa_rows_int8_sm70.cu, with
+        // QPN8's low/high bytes taken from different words.
+        const unsigned pair =
+            __byte_perm(words[2 * j], words[2 * j + 1], 0x0400u + 0x0101u * i);
+        const unsigned biased = (pair & 0x00ff00ffu) ^ 0x64806480u;
+        const unsigned bias = 0x64806480u;  // half2(1152, 1152)
+        weights[4 * j + i] = __hsub2(*reinterpret_cast<const half2*>(&biased),
+                                     *reinterpret_cast<const half2*>(&bias));
+      }
+    }
+  } else if constexpr (FastDecoder) {
+    fp8x8_to_half2x4_fast(make_uint2(q.x, q.y), weights);
+    fp8x8_to_half2x4_fast(make_uint2(q.z, q.w), weights + 4);
+  } else {
+    fp8x8_to_half2x4(make_uint2(q.x, q.y), weights);
+    fp8x8_to_half2x4(make_uint2(q.z, q.w), weights + 4);
+  }
+}
+
+// Unset keeps `fallback`; only an exact "1" enables a route.
+inline bool qpn8_env_exact_one(const char* name, bool fallback) {
+  const char* raw = std::getenv(name);
+  return raw ? raw[0] == '1' && raw[1] == '\0' : fallback;
+}
+
 constexpr int kQpn8PrepareThreads = 256;
 
 __device__ __forceinline__ int qpn8_col_from_lane(int lane) {
@@ -104,19 +156,70 @@ __global__ void fp8_qpn8_scale_sm70_kernel(half* __restrict__ group_scales,
 
   const int k_block = index / n_tiles;
   const int n_tile = index - k_block * n_tiles;
-  group_scales[index] =
-      __float2half(scales[(n_tile >> 2) * k_blocks + k_block] * 256.0f);
+  const float s = scales[(n_tile >> 2) * k_blocks + k_block];
+  const float scaled =
+      isfinite(s) ? fminf(fmaxf(s * 256.0f, -65504.0f), 65504.0f) : 0.0f;
+  group_scales[index] = __float2half(scaled);
 }
 
+template <bool Int8>
 __global__ void fp8_qpn8_channel_scale_sm70_kernel(
     half* __restrict__ channel_scales, const float* __restrict__ scales,
     int n) {
   const int col = blockIdx.x * blockDim.x + threadIdx.x;
   if (col < n) {
-    channel_scales[col] = __float2half(scales[col] * 256.0f);
+    // The FP8 bit decoder produces E4M3 values divided by 256.
+    const float s = scales[col] * (Int8 ? 1.0f : 256.0f);
+    const float scaled =
+        isfinite(s) ? fminf(fmaxf(s, -65504.0f), 65504.0f) : 0.0f;
+    channel_scales[col] = __float2half(scaled);
   }
 }
 
+__global__ void int8_qpn8_prepack_sm70_kernel(
+    uint8_t* __restrict__ codes, const int8_t* __restrict__ qweight, int n,
+    int k) {
+  const size_t index =
+      static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t numel = static_cast<size_t>(n) * k;
+  if (index >= numel) {
+    return;
+  }
+
+  const int row = static_cast<int>(index / k);
+  const int logical_k = static_cast<int>(index % k);
+  const int tile = row >> 5;
+  const int lane = qpn8_lane_from_col(row & 31);
+  const int group = logical_k >> 4;
+  const int physical_k = qpn8_physical_k(logical_k & 15);
+  const int groups_k16 = k >> 4;
+  const size_t packed_index =
+      (((static_cast<size_t>(tile) * groups_k16 + group) * 32 + lane) * 16 +
+       physical_k);
+  codes[packed_index] =
+      static_cast<uint8_t>(static_cast<int>(qweight[index]) + 128);
+}
+
+__global__ void int8_qpn8_row_group_scale_sm70_kernel(
+    half* __restrict__ group_scales, const float* __restrict__ scales, int n,
+    int k_blocks) {
+  const size_t index =
+      static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+  const size_t numel = static_cast<size_t>(k_blocks) * n;
+  if (index >= numel) {
+    return;
+  }
+  const int k_block = static_cast<int>(index / n);
+  const int col = static_cast<int>(index - static_cast<size_t>(k_block) * n);
+  const float s = scales[static_cast<size_t>(col) * k_blocks + k_block];
+  // Scale by 128.0f to cancel the 1/128 factor in int8x8_to_half2x4_fast and
+  // keep stored FP16 scales in the normal weight-magnitude range.
+  const float scaled =
+      isfinite(s) ? fminf(fmaxf(s * 128.0f, -65504.0f), 65504.0f) : 0.0f;
+  group_scales[index] = __float2half_rn(scaled);
+}
+
+template <bool RowGroupInt8 = false, bool Int8 = false>
 __global__ void fp8_qpn8_dequantize_sm70_kernel(
     half* __restrict__ output, const uint8_t* __restrict__ codes,
     const half* __restrict__ group_scales, int n, int k, bool channel_scales) {
@@ -134,14 +237,20 @@ __global__ void fp8_qpn8_dequantize_sm70_kernel(
   const int tile = static_cast<int>(tile_word / groups_k16);
   const int col = tile * 32 + qpn8_col_from_lane(lane);
   const int tiles_n32 = n >> 5;
-  const half scale = channel_scales
-                         ? group_scales[col]
-                         : group_scales[(group >> 3) * tiles_n32 + tile];
+  const half scale =
+      RowGroupInt8
+          ? group_scales[static_cast<size_t>(group >> 3) * n + col]
+          : (channel_scales ? group_scales[col]
+                            : group_scales[(group >> 3) * tiles_n32 + tile]);
   const half2 scale2 = __halves2half2(scale, scale);
   const uint4 packed = reinterpret_cast<const uint4*>(codes)[word_index];
   half2 weights[8];
-  fp8x8_to_half2x4_fast(make_uint2(packed.x, packed.y), weights);
-  fp8x8_to_half2x4_fast(make_uint2(packed.z, packed.w), weights + 4);
+  if constexpr (RowGroupInt8) {
+    int8x8_to_half2x4_fast(make_uint2(packed.x, packed.y), weights);
+    int8x8_to_half2x4_fast(make_uint2(packed.z, packed.w), weights + 4);
+  } else {
+    qpn8_to_half2<Int8>(packed, weights);
+  }
 
 #pragma unroll
   for (int pair = 0; pair < 8; ++pair) {
@@ -180,12 +289,9 @@ __global__ void fp8_qpn8_silu_and_mul_sm70_kernel(
 __global__ void fp8_qpn8_ba_split_copy_sm70_kernel(
     const half* __restrict__ qkvz, const half* __restrict__ ba,
     half* __restrict__ qkv, half* __restrict__ z, half* __restrict__ b,
-    half* __restrict__ a, int m) {
-  constexpr int kQkvN = 2560;
-  constexpr int kZN = 1536;
-  constexpr int kQkvzN = kQkvN + kZN;
-  constexpr int kBAN = 24;
-  constexpr int kOutputN = kQkvzN + kBAN;
+    half* __restrict__ a, int m, int kQkvN, int kZN, int kBAN) {
+  const int kQkvzN = kQkvN + kZN;
+  const int kOutputN = kQkvzN + kBAN;
   const int index = blockIdx.x * blockDim.x + threadIdx.x;
   if (index >= m * kOutputN) {
     return;
@@ -209,7 +315,7 @@ __global__ void fp8_qpn8_ba_split_copy_sm70_kernel(
 
 template <int SplitK, int NAcc, bool FastDecoder, bool PrefetchCodes,
           bool M1Only = false, bool FusedBA = false, bool SplitOutputs = false,
-          int RowTiles = 1>
+          int RowTiles = 1, bool RowGroupInt8 = false, bool Int8 = false>
 __global__ void fp8_qpn8_sm70_kernel(
     const uint8_t* __restrict__ codes, const half* __restrict__ group_scales,
     const half* __restrict__ input, half* __restrict__ output,
@@ -231,13 +337,16 @@ __global__ void fp8_qpn8_sm70_kernel(
     if (tile >= qpn_tiles) {
       constexpr int kBARowsPerBlock = 2;
       constexpr int kBAThreadsPerRow = 256;
-      const int ba_block = tile - qpn_tiles;
+      const int ba_blocks_per_token = (ba_n + 1) / kBARowsPerBlock;
+      const int token = M1Only ? 0 : (tile - qpn_tiles) / ba_blocks_per_token;
+      const int ba_block = (tile - qpn_tiles) % ba_blocks_per_token;
       const int ba_group = threadIdx.x / kBAThreadsPerRow;
       const int ba_thread = threadIdx.x % kBAThreadsPerRow;
       const int ba_warp = ba_thread >> 5;
       const int ba_row = ba_block * kBARowsPerBlock + ba_group;
       float value = 0.0f;
-      const half2* input2 = reinterpret_cast<const half2*>(input);
+      const half2* input2 = reinterpret_cast<const half2*>(
+          input + static_cast<size_t>(token) * k);
       const half2* weight2 = reinterpret_cast<const half2*>(
           ba_weight + static_cast<size_t>(ba_row) * k);
       for (int pair = ba_thread; pair < k / 2; pair += kBAThreadsPerRow) {
@@ -263,12 +372,15 @@ __global__ void fp8_qpn8_sm70_kernel(
         if (lane == 0 && ba_row < ba_n) {
           if constexpr (SplitOutputs) {
             if (ba_row < ba_n / 2) {
-              b_output[ba_row] = __float2half(value);
+              b_output[static_cast<size_t>(token) * (ba_n / 2) + ba_row] =
+                  __float2half(value);
             } else {
-              a_output[ba_row - ba_n / 2] = __float2half(value);
+              a_output[static_cast<size_t>(token) * (ba_n / 2) + ba_row -
+                       ba_n / 2] = __float2half(value);
             }
           } else {
-            ba_output[ba_row] = __float2half(value);
+            ba_output[static_cast<size_t>(token) * ba_n + ba_row] =
+                __float2half(value);
           }
         }
       }
@@ -296,21 +408,32 @@ __global__ void fp8_qpn8_sm70_kernel(
       }
     }
   }
+  const int col = tile * 32 + qpn8_col_from_lane(lane);
+  const half* row_group_scale_ptr = group_scales + col;
   int loaded_scale_group = -1;
-  half loaded_scale =
-      channel_scales
-          ? __ldg(group_scales + tile * 32 + qpn8_col_from_lane(lane))
-          : __float2half(0.0f);
+  half loaded_scale = (!RowGroupInt8 && channel_scales)
+                          ? __ldg(group_scales + col)
+                          : __float2half(0.0f);
   uint4 prefetched = make_uint4(0, 0, 0, 0);
   if constexpr (PrefetchCodes) {
     prefetched = __ldcs(code_ptr + static_cast<size_t>(group_begin) * 32);
   }
+  const half* single_input_row =
+      (RowTiles == 1 && m > 0)
+          ? (input + static_cast<size_t>(row < m ? row : (m - 1)) * k)
+          : nullptr;
 
 #pragma unroll 4
   for (int group = group_begin; group < group_begin + groups_per_warp;
        ++group) {
     const int scale_group = group >> 3;
-    if (!channel_scales && scale_group != loaded_scale_group) {
+    if constexpr (RowGroupInt8) {
+      if (scale_group != loaded_scale_group) {
+        loaded_scale =
+            __ldg(row_group_scale_ptr + static_cast<size_t>(scale_group) * n);
+        loaded_scale_group = scale_group;
+      }
+    } else if (!channel_scales && scale_group != loaded_scale_group) {
       loaded_scale =
           __ldg(scale_ptr + static_cast<size_t>(scale_group) * tiles_n32);
       loaded_scale_group = scale_group;
@@ -326,12 +449,11 @@ __global__ void fp8_qpn8_sm70_kernel(
       }
     }
     half2 weights[8];
-    if constexpr (FastDecoder) {
-      fp8x8_to_half2x4_fast(make_uint2(packed.x, packed.y), weights);
-      fp8x8_to_half2x4_fast(make_uint2(packed.z, packed.w), weights + 4);
+    if constexpr (RowGroupInt8) {
+      int8x8_to_half2x4_fast(make_uint2(packed.x, packed.y), weights);
+      int8x8_to_half2x4_fast(make_uint2(packed.z, packed.w), weights + 4);
     } else {
-      fp8x8_to_half2x4(make_uint2(packed.x, packed.y), weights);
-      fp8x8_to_half2x4(make_uint2(packed.z, packed.w), weights + 4);
+      qpn8_to_half2<Int8, FastDecoder>(packed, weights);
     }
 
     const half2 scale2 = __halves2half2(loaded_scale, loaded_scale);
@@ -345,11 +467,21 @@ __global__ void fp8_qpn8_sm70_kernel(
     for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
       uint4 input01 = make_uint4(0, 0, 0, 0);
       uint4 input23 = make_uint4(0, 0, 0, 0);
-      const int input_row_idx = row_tile * 8 + row;
-      if (input_row_idx < m) {
-        const half* input_row = input + static_cast<size_t>(input_row_idx) * k;
-        input01 = *reinterpret_cast<const uint4*>(input_row + group * 16);
-        input23 = *reinterpret_cast<const uint4*>(input_row + group * 16 + 8);
+      if constexpr (RowTiles == 1) {
+        if (single_input_row != nullptr) {
+          input01 =
+              *reinterpret_cast<const uint4*>(single_input_row + group * 16);
+          input23 = *reinterpret_cast<const uint4*>(single_input_row +
+                                                    group * 16 + 8);
+        }
+      } else {
+        const int input_row_idx = row_tile * 8 + row;
+        if (input_row_idx < m) {
+          const half* input_row =
+              input + static_cast<size_t>(input_row_idx) * k;
+          input01 = *reinterpret_cast<const uint4*>(input_row + group * 16);
+          input23 = *reinterpret_cast<const uint4*>(input_row + group * 16 + 8);
+        }
       }
 
       const unsigned* a0 = reinterpret_cast<const unsigned*>(&input01);
@@ -427,31 +559,45 @@ __global__ void fp8_qpn8_sm70_kernel(
       const int output_row = element >> 5;
       const int output_col = element & 31;
       if (output_row < m) {
-        output[static_cast<size_t>(output_row) * n + tile * 32 + output_col] =
-            __float2half(value);
+        const int col = tile * 32 + output_col;
+        if constexpr (SplitOutputs) {
+          if (col < qkv_n) {
+            output[static_cast<size_t>(output_row) * qkv_n + col] =
+                __float2half(value);
+          } else {
+            z_output[static_cast<size_t>(output_row) * (n - qkv_n) + col -
+                     qkv_n] = __float2half(value);
+          }
+        } else {
+          output[static_cast<size_t>(output_row) * n + col] =
+              __float2half(value);
+        }
       }
     }
   }
 }
 
 template <int SplitK, int NAcc, bool FastDecoder, bool PrefetchCodes,
-          bool M1Only = false, int RowTiles = 1>
+          bool M1Only = false, int RowTiles = 1, bool RowGroupInt8 = false,
+          bool Int8 = false>
 void launch_fp8_qpn8_sm70(const uint8_t* codes, const half* group_scales,
                           const half* input, half* output, int n, int k, int m,
                           bool channel_scales, cudaStream_t stream) {
   fp8_qpn8_sm70_kernel<SplitK, NAcc, FastDecoder, PrefetchCodes, M1Only, false,
-                       false, RowTiles><<<(n / 32), (32 * SplitK), 0, stream>>>(
-      codes, group_scales, input, output, nullptr, nullptr, nullptr, nullptr,
-      nullptr, 0, n, n, k, m, channel_scales);
+                       false, RowTiles, RowGroupInt8, Int8>
+      <<<(n / 32), (32 * SplitK), 0, stream>>>(
+          codes, group_scales, input, output, nullptr, nullptr, nullptr,
+          nullptr, nullptr, 0, n, n, k, m, channel_scales);
 }
 
-struct Fp8PairReader {
+template <bool Int8>
+struct Qpn8PairReader {
   static constexpr bool kFp4 = false;
   const uint4* codes;
   half2 scale;
 
-  __device__ Fp8PairReader(const uint8_t* w, const void* s, int tile,
-                           int groups, int lane, float) {
+  __device__ Qpn8PairReader(const uint8_t* w, const void* s, int tile,
+                            int groups, int lane, float) {
     codes = reinterpret_cast<const uint4*>(w) +
             static_cast<size_t>(tile) * groups * 32 + lane;
     const int col = ((lane >> 2) & 3) * 8 + (lane & 3) + ((lane & 16) ? 4 : 0);
@@ -461,48 +607,113 @@ struct Fp8PairReader {
 
   __device__ __forceinline__ void load(int group, half2* weights) const {
     const uint4 q = __ldcs(codes + static_cast<size_t>(group) * 32);
-    fp8x8_to_half2x4(make_uint2(q.x, q.y), weights);
-    fp8x8_to_half2x4(make_uint2(q.z, q.w), weights + 4);
+    qpn8_to_half2<Int8, false>(q, weights);
 #pragma unroll
     for (int j = 0; j < 8; ++j) weights[j] = __hmul2(weights[j], scale);
   }
 };
 
-// M32 needs four independent 8-row accumulator tiles. Keeping all logical
-// split-K warps resident would require 64 KiB of static reduction storage for
-// split-16. Instead, half as many physical warps execute the original logical
-// warp ranges in two ordered phases. The compact first-half sum lets the final
-// reduction retain the exact p0 + ... + p(SplitK-1) order. Each projection uses
-// (SplitK / 2 + 1) * 4 KiB of reduction storage and reuses B over all 32 rows.
-// Five-row-tile channel path from 1Cat-vLLM b68d40f88b.
+struct Int8RowGroupPairReader {
+  static constexpr bool kFp4 = false;
+  const uint4* codes;
+  const half* scale_col;
+  int n_stride;
+  int loaded_scale_group;
+  half2 scale;
+
+  __device__ Int8RowGroupPairReader(const uint8_t* w, const void* s, int tile,
+                                    int groups, int lane, float n_as_float) {
+    codes = reinterpret_cast<const uint4*>(w) +
+            static_cast<size_t>(tile) * groups * 32 + lane;
+    const int col = ((lane >> 2) & 3) * 8 + (lane & 3) + ((lane & 16) ? 4 : 0);
+    scale_col = static_cast<const half*>(s) + tile * 32 + col;
+    n_stride = static_cast<int>(n_as_float);
+    loaded_scale_group = -1;
+    scale = __float2half2_rn(0.0f);
+  }
+
+  __device__ __forceinline__ void load(int group, half2* weights) {
+    const int sg = group >> 3;
+    if (sg != loaded_scale_group) {
+      const half h = __ldg(scale_col + static_cast<size_t>(sg) * n_stride);
+      scale = __halves2half2(h, h);
+      loaded_scale_group = sg;
+    }
+    const uint4 q = __ldcs(codes + static_cast<size_t>(group) * 32);
+    int8x8_to_half2x4_fast(make_uint2(q.x, q.y), weights);
+    int8x8_to_half2x4_fast(make_uint2(q.z, q.w), weights + 4);
+#pragma unroll
+    for (int j = 0; j < 8; ++j) weights[j] = __hmul2(weights[j], scale);
+  }
+};
+
+// M32-class two-phase GEMM with a templated row-tile count: RowTiles=4 covers
+// M=17..32 (four independent 8-row accumulator tiles), RowTiles=2 covers
+// M=9..16. Keeping all logical split-K warps resident would require 64 KiB of
+// static reduction storage for split-16. Instead, half as many physical warps
+// execute the original logical warp ranges in two ordered phases. The compact
+// first-half sum lets the final reduction retain the exact
+// p0 + ... + p(SplitK-1) order. Each projection uses
+// (SplitK / 2 + 1) * RowTiles * 1 KiB of reduction storage and reuses B over
+// all RowTiles * 8 rows.
+// BlockScaled=true switches the scale operand from the channel layout
+// [N] (K-invariant, loaded once per column) to the block layout
+// [K/128, N_total/32] consumed in-loop every eight k16-groups, mirroring the
+// M<=8 packed kernel's reload pattern. false preserves the original channel
+// semantics bit-for-bit.
 template <int SplitK, bool PackedInput = false, bool Gated = false,
-          bool FullRows = false, int RowTiles = 4>
+          bool FullRows = false, bool FusedBA = false, bool BlockScaled = false,
+          int RowTiles = 4, int KUnroll = 0, bool RowGroupInt8 = false,
+          bool Int8 = false>
 __global__ __launch_bounds__(
     32 * (SplitK / 2) * (Gated ? 2 : 1),
-    FullRows
-        ? 2
-        : 1) void fp8_qpn8_m32_twophase_sm70_kernel(const uint8_t* __restrict__ codes,
+    (32 * (SplitK / 2) * (Gated ? 2 : 1) == 128)
+        ? 3
+        : 2) void fp8_qpn8_m32_twophase_sm70_kernel(const uint8_t* __restrict__ codes,
                                                     const half* __restrict__ channel_scales,
                                                     const half* __restrict__ input,
                                                     half* __restrict__ output,
-                                                    int n, int k, int m) {
+                                                    half* __restrict__ k16_output,
+                                                    int n, int k, int m,
+                                                    vllm::sm70::Sm70FusedBa
+                                                        fused_ba) {
   static_assert(SplitK == 8 || SplitK == 12 || SplitK == 16,
                 "M32 two-phase QPN8 supports split-8, split-12 or split-16");
-  static_assert(RowTiles == 4 || RowTiles == 5,
-                "two-phase QPN8 supports four or five row tiles");
+  static_assert(RowTiles == 2 || RowTiles == 4 || RowTiles == 5,
+                "two-phase QPN8 supports two, four or five row tiles");
+  static_assert(KUnroll == 0 || KUnroll == 1 || KUnroll == 2 || KUnroll == 4,
+                "M32 two-phase QPN8 K-unroll must be 0 (auto), 1, 2 or 4");
   if constexpr (FullRows) m = RowTiles * 8;
   constexpr int kPhysicalWarps = SplitK / 2;
   constexpr int kRowTiles = RowTiles;
   constexpr int kOutputElements = kRowTiles * 256;
-  // With four row tiles, unrolling four K groups exceeds 128 registers and
-  // prevents a second CTA from residing on an SM70 SM. Packing the activation
-  // makes the lower-unroll variant useful: reducing registers alone leaves
-  // the scattered row loads as the limiting factor.
-  constexpr int kKUnroll = PackedInput ? 1 : 4;
+  // With four or five row tiles, unrolling four K groups exceeds 128 registers
+  // and prevents a second CTA from residing on an SM70 SM.
+  constexpr int kKUnroll =
+      RowTiles >= 4 ? 1 : (KUnroll > 0 ? KUnroll : (PackedInput ? 1 : 4));
   constexpr int kProjections = Gated ? 2 : 1;
+  constexpr int kThreads = 32 * kPhysicalWarps * kProjections;
+  constexpr int kPartialSlots = (kOutputElements + kThreads - 1) / kThreads;
+  constexpr int kUpSmemSlots = (RowTiles == 5 && Gated && SplitK == 8) ? 2 : 0;
+  constexpr int kUpRegSlots =
+      (RowTiles == 5 && Gated) ? (kPartialSlots - kUpSmemSlots) : 1;
   __shared__ float reduction_storage[kProjections]
                                     [kPhysicalWarps + (RowTiles <= 4 ? 1 : 0)]
                                     [kOutputElements];
+  __shared__ float first_sum_smem[RowTiles == 5 ? kOutputElements : 1];
+  __shared__ float
+      first_sum_up_smem[kUpSmemSlots > 0 ? kUpSmemSlots * kThreads : 1];
+  if constexpr (FusedBA) {
+    const int tiles = n / 32;
+    if (blockIdx.x >= tiles) {
+      const int column_tiles = (fused_ba.ba_n + 31) / 32;
+      const int tile = blockIdx.x - tiles;
+      vllm::sm70::fused_ba_tile<kPhysicalWarps>(
+          input, fused_ba, &reduction_storage[0][0][0],
+          (tile / column_tiles) * 8, k, m, (tile % column_tiles) * 32);
+      return;
+    }
+  }
 
   const int lane = threadIdx.x & 31;
   const int warp =
@@ -515,22 +726,36 @@ __global__ __launch_bounds__(
   const int groups_per_warp = groups_k16 / SplitK;
   const uint4* code_ptr = reinterpret_cast<const uint4*>(codes) +
                           static_cast<size_t>(tile) * groups_k16 * 32 + lane;
-  const half scale =
-      __ldg(channel_scales + tile * 32 + qpn8_col_from_lane(lane));
-  const half2 scale2 = __halves2half2(scale, scale);
-  constexpr int kThreads = 32 * kPhysicalWarps * kProjections;
-  constexpr int kPartialSlots = (kOutputElements + kThreads - 1) / kThreads;
-  // Forty rows would exceed 48 KB with a shared first-phase sum. Each
-  // output-owning thread keeps its ordered partials in registers instead.
-  float first_sum[kProjections][RowTiles == 5 ? kPartialSlots : 1];
+  // Block scales reuse the [K/128, N_total/32] layout of the M<=8 packed
+  // kernel: one half per (scale_group, tile) pair, broadcast into a half2 for
+  // the weight dequant. With Gated, both projections' codes live in one tile
+  // stream, so the scale row stride spans both projections' tiles. Channel
+  // scales keep their per-column K-invariant semantics.
+  const int scale_row_tiles =
+      RowGroupInt8 ? ((Gated ? 2 : 1) * n) : ((Gated ? 2 : 1) * (n >> 5));
+  const half* block_scale_ptr =
+      RowGroupInt8 ? (channel_scales + tile * 32 + qpn8_col_from_lane(lane))
+                   : (channel_scales + tile);
+  half loaded_scale;
+  int loaded_scale_group = -1;
+  half next_scale = __float2half(0.0f);
+  half2 scale2;
+  if constexpr (BlockScaled) {
+    loaded_scale = __float2half(0.0f);
+  } else {
+    loaded_scale = __ldg(channel_scales + tile * 32 + qpn8_col_from_lane(lane));
+  }
+  scale2 = __halves2half2(loaded_scale, loaded_scale);
+  float first_sum_up[kUpRegSlots] = {};
 
+  constexpr int kNAcc = (RowTiles == 5) ? 1 : 2;
 #pragma unroll
   for (int phase = 0; phase < 2; ++phase) {
-    float accum[kRowTiles][2][8];
+    float accum[kRowTiles][kNAcc][8];
 #pragma unroll
     for (int row_tile = 0; row_tile < kRowTiles; ++row_tile) {
 #pragma unroll
-      for (int chain = 0; chain < 2; ++chain) {
+      for (int chain = 0; chain < kNAcc; ++chain) {
 #pragma unroll
         for (int index = 0; index < 8; ++index) {
           accum[row_tile][chain][index] = 0.0f;
@@ -540,24 +765,58 @@ __global__ __launch_bounds__(
 
     const int logical_warp = warp + phase * kPhysicalWarps;
     const int group_begin = logical_warp * groups_per_warp;
+    constexpr bool kPrefetch = FullRows;
     uint4 next_codes = make_uint4(0, 0, 0, 0);
-    if constexpr (FullRows) {
+    if constexpr (kPrefetch) {
       next_codes = __ldcs(code_ptr + static_cast<size_t>(group_begin) * 32);
+    }
+    if constexpr (BlockScaled) {
+      loaded_scale_group = -1;
+      next_scale = __float2half(0.0f);
+      if constexpr (kPrefetch) {
+        next_scale =
+            __ldg(block_scale_ptr +
+                  static_cast<size_t>(group_begin >> 3) * scale_row_tiles);
+      }
     }
 #pragma unroll kKUnroll
     for (int group = group_begin; group < group_begin + groups_per_warp;
          ++group) {
+      if constexpr (BlockScaled) {
+        const int scale_group = group >> 3;
+        if (scale_group != loaded_scale_group) {
+          if constexpr (kPrefetch) {
+            loaded_scale = next_scale;
+            const int next_sg = scale_group + 1;
+            if ((next_sg << 3) < group_begin + groups_per_warp) {
+              next_scale =
+                  __ldg(block_scale_ptr +
+                        static_cast<size_t>(next_sg) * scale_row_tiles);
+            }
+          } else {
+            loaded_scale =
+                __ldg(block_scale_ptr +
+                      static_cast<size_t>(scale_group) * scale_row_tiles);
+          }
+          loaded_scale_group = scale_group;
+          scale2 = __halves2half2(loaded_scale, loaded_scale);
+        }
+      }
       const uint4 packed =
-          FullRows ? next_codes
-                   : __ldcs(code_ptr + static_cast<size_t>(group) * 32);
-      if constexpr (FullRows) {
+          kPrefetch ? next_codes
+                    : __ldcs(code_ptr + static_cast<size_t>(group) * 32);
+      if constexpr (kPrefetch) {
         if (group + 1 < group_begin + groups_per_warp) {
           next_codes = __ldcs(code_ptr + static_cast<size_t>(group + 1) * 32);
         }
       }
       half2 weights[8];
-      fp8x8_to_half2x4_fast(make_uint2(packed.x, packed.y), weights);
-      fp8x8_to_half2x4_fast(make_uint2(packed.z, packed.w), weights + 4);
+      if constexpr (RowGroupInt8) {
+        int8x8_to_half2x4_fast(make_uint2(packed.x, packed.y), weights);
+        int8x8_to_half2x4_fast(make_uint2(packed.z, packed.w), weights + 4);
+      } else {
+        qpn8_to_half2<Int8>(packed, weights);
+      }
 #pragma unroll
       for (int index = 0; index < 8; ++index) {
         weights[index] = __hmul2(weights[index], scale2);
@@ -581,9 +840,11 @@ __global__ __launch_bounds__(
         const unsigned* a0 = reinterpret_cast<const unsigned*>(&input01);
         const unsigned* a1 = reinterpret_cast<const unsigned*>(&input23);
         VLLM_SM70_MMA_8N8K4(accum[row_tile][0], a0[0], a0[1], b[0], b[1]);
-        VLLM_SM70_MMA_8N8K4(accum[row_tile][1], a0[2], a0[3], b[2], b[3]);
+        VLLM_SM70_MMA_8N8K4(accum[row_tile][1 % kNAcc], a0[2], a0[3], b[2],
+                            b[3]);
         VLLM_SM70_MMA_8N8K4(accum[row_tile][0], a1[0], a1[1], b[4], b[5]);
-        VLLM_SM70_MMA_8N8K4(accum[row_tile][1], a1[2], a1[3], b[6], b[7]);
+        VLLM_SM70_MMA_8N8K4(accum[row_tile][1 % kNAcc], a1[2], a1[3], b[6],
+                            b[7]);
       }
     }
 
@@ -591,7 +852,9 @@ __global__ __launch_bounds__(
     for (int row_tile = 0; row_tile < kRowTiles; ++row_tile) {
 #pragma unroll
       for (int index = 0; index < 8; ++index) {
-        accum[row_tile][0][index] += accum[row_tile][1][index];
+        if constexpr (kNAcc == 2) {
+          accum[row_tile][0][index] += accum[row_tile][1][index];
+        }
         const int output_row =
             row_tile * 8 + (index & 2) + ((lane & 16) ? 4 : 0) + (lane & 1);
         const int output_col =
@@ -607,8 +870,11 @@ __global__ __launch_bounds__(
       float value = 0.0f, up = 0.0f;
       if (phase != 0) {
         if constexpr (RowTiles == 5) {
-          value = first_sum[0][slot];
-          if constexpr (Gated) up = first_sum[1][slot];
+          value = first_sum_smem[element];
+          if constexpr (Gated) {
+            up = slot < kUpSmemSlots ? first_sum_up_smem[element]
+                                     : first_sum_up[slot - kUpSmemSlots];
+          }
         } else {
           value = reduction_storage[0][kPhysicalWarps][element];
           if constexpr (Gated)
@@ -622,8 +888,14 @@ __global__ __launch_bounds__(
       }
       if (phase == 0) {
         if constexpr (RowTiles == 5) {
-          first_sum[0][slot] = value;
-          if constexpr (Gated) first_sum[1][slot] = up;
+          first_sum_smem[element] = value;
+          if constexpr (Gated) {
+            if (slot < kUpSmemSlots) {
+              first_sum_up_smem[element] = up;
+            } else {
+              first_sum_up[slot - kUpSmemSlots] = up;
+            }
+          }
         } else {
           reduction_storage[0][kPhysicalWarps][element] = value;
           if constexpr (Gated)
@@ -634,12 +906,24 @@ __global__ __launch_bounds__(
         const int output_col = element & 31;
         if (output_row < m) {
           if constexpr (Gated) value = (value / (1.0f + __expf(-value))) * up;
-          output[static_cast<size_t>(output_row) * n + blockIdx.x * 32 +
-                 output_col] = __float2half(value);
+          const half result = __float2half(value);
+          if constexpr (FusedBA) {
+            vllm::sm70::fused_ba_store(output, fused_ba, n, output_row,
+                                       blockIdx.x * 32 + output_col, result);
+          } else {
+            output[static_cast<size_t>(output_row) * n + blockIdx.x * 32 +
+                   output_col] = result;
+          }
+          if constexpr (Gated) {
+            if (k16_output != nullptr) {
+              k16_output[vllm::sm70::k16_half_index(
+                  output_row, blockIdx.x * 32 + output_col, m)] = result;
+            }
+          }
         }
       }
     };
-    if constexpr (RowTiles == 5 && !Gated) {
+    if constexpr (RowTiles == 5) {
       // Constant indices keep M40 first-phase partials in registers.
 #pragma unroll
       for (int slot = 0; slot < kPartialSlots; ++slot) {
@@ -647,7 +931,7 @@ __global__ __launch_bounds__(
         if (element < kOutputElements) reduce_slot(element, slot);
       }
     } else {
-      // Preserve the measured M32 and gated reduction schedule.
+      // Preserve the measured M32 reduction schedule.
       for (int element = threadIdx.x; element < kOutputElements;
            element += blockDim.x) {
         reduce_slot(element, element / kThreads);
@@ -656,48 +940,65 @@ __global__ __launch_bounds__(
     __syncthreads();
   }
 }
-template <int SplitK, bool PackedInput = false, bool Gated = false>
+template <int SplitK, bool PackedInput = false, bool Gated = false,
+          bool BlockScaled = false, int RowTiles = 4, int KUnroll = 0,
+          bool FullRows = false, bool RowGroupInt8 = false, bool Int8 = false>
 void launch_fp8_qpn8_m32_twophase_sm70(const uint8_t* codes,
                                        const half* channel_scales,
                                        const half* input, half* output, int n,
-                                       int k, int m, cudaStream_t stream) {
+                                       int k, int m, cudaStream_t stream,
+                                       half* k16_output = nullptr) {
   constexpr int kPhysicalWarps = SplitK / 2;
-  if (m > 32) {
-    auto kernel =
-        fp8_qpn8_m32_twophase_sm70_kernel<SplitK, PackedInput, Gated, false, 5>;
-    if (m == 40) {
-      kernel = fp8_qpn8_m32_twophase_sm70_kernel<SplitK, PackedInput, Gated,
-                                                 true, 5>;
-    }
-    kernel<<<(n / 32), (32 * kPhysicalWarps * (Gated ? 2 : 1)), 0, stream>>>(
-        codes, channel_scales, input, output, n, k, m);
-    return;
-  }
-  auto kernel = fp8_qpn8_m32_twophase_sm70_kernel<SplitK, PackedInput, Gated>;
-  if constexpr (PackedInput) {
-    if (m == 32) {
-      kernel = fp8_qpn8_m32_twophase_sm70_kernel<SplitK, true, Gated, true>;
+  if constexpr (!FullRows && RowTiles == 4) {
+    if (m > RowTiles * 8 && m <= (RowTiles + 1) * 8) {
+      launch_fp8_qpn8_m32_twophase_sm70<SplitK, PackedInput, Gated, BlockScaled,
+                                        RowTiles + 1, KUnroll, false,
+                                        RowGroupInt8, Int8>(
+          codes, channel_scales, input, output, n, k, m, stream, k16_output);
+      return;
     }
   }
+  auto kernel =
+      fp8_qpn8_m32_twophase_sm70_kernel<SplitK, PackedInput, Gated, FullRows,
+                                        false, BlockScaled, RowTiles, KUnroll,
+                                        RowGroupInt8, Int8>;
+  if constexpr (!FullRows) {
+    // A full row-tile set drops the per-group row guard; the math per row is
+    // identical, so this only fires when the batch fills the tile set.
+    if (m == RowTiles * 8) {
+      kernel =
+          fp8_qpn8_m32_twophase_sm70_kernel<SplitK, PackedInput, Gated, true,
+                                            false, BlockScaled, RowTiles,
+                                            KUnroll, RowGroupInt8, Int8>;
+    }
+  }
+  C10_CUDA_CHECK(cudaFuncSetAttribute(
+      kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
   kernel<<<(n / 32), (32 * kPhysicalWarps * (Gated ? 2 : 1)), 0, stream>>>(
-      codes, channel_scales, input, output, n, k, m);
+      codes, channel_scales, input, output, k16_output, n, k, m,
+      vllm::sm70::Sm70FusedBa{});
 }
 
-void launch_fp8_qpn8_ba_split_sm70(const uint8_t* codes,
-                                   const half* group_scales, const half* input,
-                                   half* qkv_output, half* z_output,
-                                   const half* ba_weight, half* b_output,
-                                   half* a_output, int ba_n, int qkv_n, int n,
-                                   int k, bool channel_scales,
-                                   cudaStream_t stream) {
-  fp8_qpn8_sm70_kernel<16, 2, true, false, true, true, true>
-      <<<(n / 32 + (ba_n + 1) / 2), 512, 0, stream>>>(
-          codes, group_scales, input, qkv_output, z_output, ba_weight, nullptr,
-          b_output, a_output, ba_n, qkv_n, n, k, 1, channel_scales);
+void launch_fp8_qpn8_ba_split_sm70(
+    const uint8_t* codes, const half* group_scales, const half* input,
+    half* qkv_output, half* z_output, const half* ba_weight, half* b_output,
+    half* a_output, int ba_n, int qkv_n, int n, int k, bool channel_scales,
+    cudaStream_t stream, bool row_group_int8 = false) {
+  if (row_group_int8) {
+    fp8_qpn8_sm70_kernel<16, 2, true, false, true, true, true, 1, true>
+        <<<(n / 32 + (ba_n + 1) / 2), 512, 0, stream>>>(
+            codes, group_scales, input, qkv_output, z_output, ba_weight,
+            nullptr, b_output, a_output, ba_n, qkv_n, n, k, 1, false);
+  } else {
+    fp8_qpn8_sm70_kernel<16, 2, true, false, true, true, true>
+        <<<(n / 32 + (ba_n + 1) / 2), 512, 0, stream>>>(
+            codes, group_scales, input, qkv_output, z_output, ba_weight,
+            nullptr, b_output, a_output, ba_n, qkv_n, n, k, 1, channel_scales);
+  }
 }
 
 template <int SplitK, int NAcc, bool FastDecoder, bool PrefetchCodes,
-          bool M1Only = false, int RowTiles = 1>
+          bool M1Only = false, int RowTiles = 1, bool Int8 = false>
 __global__ void fp8_qpn8_gated_pair_sm70_kernel(
     const uint8_t* __restrict__ codes, const half* __restrict__ group_scales,
     const half* __restrict__ input, half* __restrict__ output, int hidden,
@@ -744,6 +1045,10 @@ __global__ void fp8_qpn8_gated_pair_sm70_kernel(
   if constexpr (PrefetchCodes) {
     prefetched = __ldcs(code_ptr + static_cast<size_t>(group_begin) * 32);
   }
+  const half* single_input_row =
+      (RowTiles == 1 && m > 0)
+          ? (input + static_cast<size_t>(row < m ? row : (m - 1)) * k)
+          : nullptr;
 
 #pragma unroll 4
   for (int group = group_begin; group < group_begin + groups_per_warp;
@@ -765,13 +1070,7 @@ __global__ void fp8_qpn8_gated_pair_sm70_kernel(
       }
     }
     half2 weights[8];
-    if constexpr (FastDecoder) {
-      fp8x8_to_half2x4_fast(make_uint2(packed.x, packed.y), weights);
-      fp8x8_to_half2x4_fast(make_uint2(packed.z, packed.w), weights + 4);
-    } else {
-      fp8x8_to_half2x4(make_uint2(packed.x, packed.y), weights);
-      fp8x8_to_half2x4(make_uint2(packed.z, packed.w), weights + 4);
-    }
+    qpn8_to_half2<Int8, FastDecoder>(packed, weights);
     const half2 scale2 = __halves2half2(loaded_scale, loaded_scale);
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -783,11 +1082,21 @@ __global__ void fp8_qpn8_gated_pair_sm70_kernel(
     for (int row_tile = 0; row_tile < RowTiles; ++row_tile) {
       uint4 input01 = make_uint4(0, 0, 0, 0);
       uint4 input23 = make_uint4(0, 0, 0, 0);
-      const int input_row_idx = row_tile * 8 + row;
-      if (input_row_idx < m) {
-        const half* input_row = input + static_cast<size_t>(input_row_idx) * k;
-        input01 = *reinterpret_cast<const uint4*>(input_row + group * 16);
-        input23 = *reinterpret_cast<const uint4*>(input_row + group * 16 + 8);
+      if constexpr (RowTiles == 1) {
+        if (single_input_row != nullptr) {
+          input01 =
+              *reinterpret_cast<const uint4*>(single_input_row + group * 16);
+          input23 = *reinterpret_cast<const uint4*>(single_input_row +
+                                                    group * 16 + 8);
+        }
+      } else {
+        const int input_row_idx = row_tile * 8 + row;
+        if (input_row_idx < m) {
+          const half* input_row =
+              input + static_cast<size_t>(input_row_idx) * k;
+          input01 = *reinterpret_cast<const uint4*>(input_row + group * 16);
+          input23 = *reinterpret_cast<const uint4*>(input_row + group * 16 + 8);
+        }
       }
       const unsigned* a0 = reinterpret_cast<const unsigned*>(&input01);
       const unsigned* a1 = reinterpret_cast<const unsigned*>(&input23);
@@ -867,14 +1176,14 @@ __global__ void fp8_qpn8_gated_pair_sm70_kernel(
 }
 
 template <int SplitK, int NAcc, bool FastDecoder, bool PrefetchCodes,
-          bool M1Only = false, int RowTiles = 1>
+          bool M1Only = false, int RowTiles = 1, bool Int8 = false>
 void launch_fp8_qpn8_gated_pair_sm70(const uint8_t* codes,
                                      const half* group_scales,
                                      const half* input, half* output,
                                      int hidden, int k, int m,
                                      bool channel_scales, cudaStream_t stream) {
   fp8_qpn8_gated_pair_sm70_kernel<SplitK, NAcc, FastDecoder, PrefetchCodes,
-                                  M1Only, RowTiles>
+                                  M1Only, RowTiles, Int8>
       <<<(hidden / 32), (64 * SplitK), 0, stream>>>(
           codes, group_scales, input, output, hidden, k, m, channel_scales);
 }
@@ -1300,8 +1609,9 @@ std::vector<torch::Tensor> fp8_qpn8_prepare_sm70(torch::Tensor qweight,
                                                  torch::Tensor scales) {
   TORCH_CHECK(qweight.is_cuda() && scales.is_cuda(),
               "fp8_qpn8_prepare_sm70: tensors must be CUDA tensors");
-  TORCH_CHECK(qweight.scalar_type() == at::ScalarType::Float8_e4m3fn,
-              "fp8_qpn8_prepare_sm70: weight must be float8_e4m3fn");
+  const bool is_int8 = qweight.scalar_type() == torch::kInt8;
+  TORCH_CHECK(is_int8 || qweight.scalar_type() == at::ScalarType::Float8_e4m3fn,
+              "fp8_qpn8_prepare_sm70: weight must be float8_e4m3fn or int8");
   TORCH_CHECK(scales.scalar_type() == torch::kFloat32,
               "fp8_qpn8_prepare_sm70: scales must be float32");
   TORCH_CHECK(qweight.dim() == 2 && scales.dim() == 2,
@@ -1314,8 +1624,43 @@ std::vector<torch::Tensor> fp8_qpn8_prepare_sm70(torch::Tensor qweight,
   const int64_t n = qweight.size(0);
   const int64_t k = qweight.size(1);
   const bool channel_scales = scales.size(0) == n && scales.size(1) == 1;
+  // INT8 with [N, 1] scales keeps signed bytes for the channel-INT8 MTP draft
+  // projections; INT8 with [N, K/128] scales uses offset-binary row groups.
+  if (is_int8 && !channel_scales) {
+    TORCH_CHECK(n > 0 && n % 32 == 0 && k >= 256 && k % 128 == 0,
+                "fp8_qpn8_prepare_sm70: int8 row-group scales require "
+                "N%32=0, K>=256 and K%128=0");
+    TORCH_CHECK(scales.size(0) == n && scales.size(1) == k / 128,
+                "fp8_qpn8_prepare_sm70: int8 expected scales [N, K/128]");
+    const at::cuda::OptionalCUDAGuard device_guard(device_of(qweight));
+    const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    auto codes = torch::empty(
+        {k, n},
+        torch::TensorOptions().device(qweight.device()).dtype(torch::kUInt8));
+    auto group_scales = torch::empty(
+        {k / 128, n},
+        torch::TensorOptions().device(qweight.device()).dtype(torch::kFloat16));
+    const int64_t weight_numel = n * k;
+    const int weight_blocks = static_cast<int>(
+        (weight_numel + kQpn8PrepareThreads - 1) / kQpn8PrepareThreads);
+    int8_qpn8_prepack_sm70_kernel<<<weight_blocks, kQpn8PrepareThreads, 0,
+                                    stream>>>(
+        codes.data_ptr<uint8_t>(), qweight.data_ptr<int8_t>(),
+        static_cast<int>(n), static_cast<int>(k));
+    const int64_t scale_numel = group_scales.numel();
+    const int scale_blocks = static_cast<int>(
+        (scale_numel + kQpn8PrepareThreads - 1) / kQpn8PrepareThreads);
+    int8_qpn8_row_group_scale_sm70_kernel<<<scale_blocks, kQpn8PrepareThreads,
+                                            0, stream>>>(
+        reinterpret_cast<half*>(group_scales.data_ptr<at::Half>()),
+        scales.data_ptr<float>(), static_cast<int>(n),
+        static_cast<int>(k / 128));
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return {codes, group_scales};
+  }
+
   const bool block_scales =
-      scales.size(0) == n / 128 && scales.size(1) == k / 128;
+      !is_int8 && scales.size(0) == n / 128 && scales.size(1) == k / 128;
   TORCH_CHECK(channel_scales ? (n > 0 && n % 32 == 0 && k > 0 && k % 16 == 0)
                              : (n > 0 && n % 128 == 0 && k > 0 && k % 128 == 0),
               "fp8_qpn8_prepare_sm70: channel scales require N%32=K%16=0; "
@@ -1327,8 +1672,7 @@ std::vector<torch::Tensor> fp8_qpn8_prepare_sm70(torch::Tensor qweight,
   const at::cuda::OptionalCUDAGuard device_guard(device_of(qweight));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
   auto codes = torch::empty(
-      {k, n},
-      torch::TensorOptions().device(qweight.device()).dtype(torch::kUInt8));
+      {k, n}, qweight.options().dtype(is_int8 ? torch::kInt8 : torch::kUInt8));
   auto group_scales = torch::empty(
       {channel_scales ? 1 : k / 128, channel_scales ? n : n / 32},
       torch::TensorOptions().device(qweight.device()).dtype(torch::kFloat16));
@@ -1338,16 +1682,17 @@ std::vector<torch::Tensor> fp8_qpn8_prepare_sm70(torch::Tensor qweight,
       (weight_numel + kQpn8PrepareThreads - 1) / kQpn8PrepareThreads);
   fp8_qpn8_prepack_sm70_kernel<<<weight_blocks, kQpn8PrepareThreads, 0,
                                  stream>>>(
-      codes.data_ptr<uint8_t>(),
-      reinterpret_cast<const uint8_t*>(qweight.data_ptr()), static_cast<int>(n),
+      static_cast<uint8_t*>(codes.data_ptr()),
+      static_cast<const uint8_t*>(qweight.data_ptr()), static_cast<int>(n),
       static_cast<int>(k));
 
   const int64_t scale_numel = group_scales.numel();
   const int scale_blocks = static_cast<int>(
       (scale_numel + kQpn8PrepareThreads - 1) / kQpn8PrepareThreads);
   if (channel_scales) {
-    fp8_qpn8_channel_scale_sm70_kernel<<<scale_blocks, kQpn8PrepareThreads, 0,
-                                         stream>>>(
+    auto kernel = is_int8 ? fp8_qpn8_channel_scale_sm70_kernel<true>
+                          : fp8_qpn8_channel_scale_sm70_kernel<false>;
+    kernel<<<scale_blocks, kQpn8PrepareThreads, 0, stream>>>(
         reinterpret_cast<half*>(group_scales.data_ptr<at::Half>()),
         scales.data_ptr<float>(), static_cast<int>(n));
   } else {
@@ -1365,8 +1710,9 @@ void fp8_qpn8_dequantize_sm70_out(torch::Tensor out, torch::Tensor codes,
                                   torch::Tensor group_scales) {
   TORCH_CHECK(out.is_cuda() && codes.is_cuda() && group_scales.is_cuda(),
               "fp8_qpn8_dequantize_sm70_out: tensors must be CUDA tensors");
+  const bool int8_codes = codes.scalar_type() == torch::kInt8;
   TORCH_CHECK(out.scalar_type() == torch::kFloat16 &&
-                  codes.scalar_type() == torch::kUInt8 &&
+                  (int8_codes || codes.scalar_type() == torch::kUInt8) &&
                   group_scales.scalar_type() == torch::kFloat16,
               "fp8_qpn8_dequantize_sm70_out: dtype mismatch");
   TORCH_CHECK(out.dim() == 2 && codes.dim() == 2 && group_scales.dim() == 2,
@@ -1382,27 +1728,45 @@ void fp8_qpn8_dequantize_sm70_out(torch::Tensor out, torch::Tensor codes,
   const int64_t n = out.size(1);
   const bool channel_scales =
       group_scales.size(0) == 1 && group_scales.size(1) == n;
-  const bool block_scales =
-      group_scales.size(0) == k / 128 && group_scales.size(1) == n / 32;
-  TORCH_CHECK(channel_scales ? (n > 0 && n % 32 == 0 && k > 0 && k % 16 == 0)
-                             : (n > 0 && n % 128 == 0 && k > 0 && k % 128 == 0),
-              "fp8_qpn8_dequantize_sm70_out: channel scales require "
-              "N%32=K%16=0; block scales require N%128=K%128=0");
+  const bool row_group_int8 = !int8_codes && k >= 256 && k % 128 == 0 &&
+                              group_scales.size(0) == k / 128 &&
+                              group_scales.size(1) == n;
+  const bool block_scales = !int8_codes && group_scales.size(0) == k / 128 &&
+                            group_scales.size(1) == n / 32;
+  TORCH_CHECK(
+      channel_scales
+          ? (n > 0 && n % 32 == 0 && k > 0 && k % 16 == 0)
+          : (row_group_int8 ? (n > 0 && n % 32 == 0 && k >= 256 && k % 128 == 0)
+                            : (n > 0 && n % 128 == 0 && k > 0 && k % 128 == 0)),
+      "fp8_qpn8_dequantize_sm70_out: channel scales require "
+      "N%32=K%16=0; row-group int8 requires N%32=K%128=0; "
+      "block scales require N%128=K%128=0");
   TORCH_CHECK(codes.numel() == k * n,
               "fp8_qpn8_dequantize_sm70_out: packed code size mismatch");
-  TORCH_CHECK(channel_scales || block_scales,
+  TORCH_CHECK(channel_scales || row_group_int8 || block_scales,
               "fp8_qpn8_dequantize_sm70_out: scale shape mismatch");
 
   const at::cuda::OptionalCUDAGuard device_guard(device_of(out));
   const int64_t word_count = k * n / 16;
   const int blocks = static_cast<int>((word_count + kQpn8PrepareThreads - 1) /
                                       kQpn8PrepareThreads);
-  fp8_qpn8_dequantize_sm70_kernel<<<blocks, kQpn8PrepareThreads, 0,
-                                    at::cuda::getCurrentCUDAStream()>>>(
-      reinterpret_cast<half*>(out.data_ptr<at::Half>()),
-      codes.data_ptr<uint8_t>(),
-      reinterpret_cast<const half*>(group_scales.data_ptr<at::Half>()),
-      static_cast<int>(n), static_cast<int>(k), channel_scales);
+  if (row_group_int8) {
+    fp8_qpn8_dequantize_sm70_kernel<true>
+        <<<blocks, kQpn8PrepareThreads, 0, at::cuda::getCurrentCUDAStream()>>>(
+            reinterpret_cast<half*>(out.data_ptr<at::Half>()),
+            codes.data_ptr<uint8_t>(),
+            reinterpret_cast<const half*>(group_scales.data_ptr<at::Half>()),
+            static_cast<int>(n), static_cast<int>(k), false);
+  } else {
+    auto kernel = int8_codes ? fp8_qpn8_dequantize_sm70_kernel<false, true>
+                             : fp8_qpn8_dequantize_sm70_kernel<false, false>;
+    kernel<<<blocks, kQpn8PrepareThreads, 0,
+             at::cuda::getCurrentCUDAStream()>>>(
+        reinterpret_cast<half*>(out.data_ptr<at::Half>()),
+        static_cast<const uint8_t*>(codes.data_ptr()),
+        reinterpret_cast<const half*>(group_scales.data_ptr<at::Half>()),
+        static_cast<int>(n), static_cast<int>(k), channel_scales);
+  }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -1445,18 +1809,19 @@ void fp8_qpn8_prefill_sm70_out(torch::Tensor out, int64_t dense_weight_ptr,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-void fp8_qpn8_gemm_sm70_out(torch::Tensor out, torch::Tensor input,
-                            torch::Tensor codes, torch::Tensor group_scales,
-                            int64_t split_k, int64_t accumulator_chains,
-                            bool fast_decoder, bool prefetch_codes) {
+template <bool Int8>
+static void qpn8_gemm_sm70_out(torch::Tensor out, torch::Tensor input,
+                               torch::Tensor codes, torch::Tensor group_scales,
+                               int64_t split_k, int64_t accumulator_chains,
+                               bool fast_decoder, bool prefetch_codes) {
   TORCH_CHECK(input.is_cuda() && out.is_cuda() && codes.is_cuda() &&
                   group_scales.is_cuda(),
               "fp8_qpn8_gemm_sm70_out: tensors must be CUDA tensors");
   TORCH_CHECK(input.scalar_type() == torch::kFloat16 &&
                   out.scalar_type() == torch::kFloat16,
               "fp8_qpn8_gemm_sm70_out: input and output must be float16");
-  TORCH_CHECK(codes.scalar_type() == torch::kUInt8,
-              "fp8_qpn8_gemm_sm70_out: codes must be uint8");
+  TORCH_CHECK(Int8 || codes.scalar_type() == torch::kUInt8,
+              "fp8_qpn8_gemm_sm70_out: codes must be uint8 or int8");
   TORCH_CHECK(group_scales.scalar_type() == torch::kFloat16,
               "fp8_qpn8_gemm_sm70_out: group scales must be float16");
   TORCH_CHECK(input.dim() == 2 && out.dim() == 2 && group_scales.dim() == 2,
@@ -1479,17 +1844,22 @@ void fp8_qpn8_gemm_sm70_out(torch::Tensor out, torch::Tensor input,
               "fp8_qpn8_gemm_sm70_out: N must be a positive multiple of 32");
   const bool channel_scales =
       group_scales.size(0) == 1 && group_scales.size(1) == n;
-  const bool block_scales =
-      group_scales.size(0) == k / 128 && group_scales.size(1) == n / 32;
+  // Signed INT8 codes are channel-scaled only.
+  const bool row_group_int8 = !Int8 && k >= 256 && k % 128 == 0 &&
+                              group_scales.size(0) == k / 128 &&
+                              group_scales.size(1) == n;
+  const bool block_scales = !Int8 && group_scales.size(0) == k / 128 &&
+                            group_scales.size(1) == n / 32;
   TORCH_CHECK(channel_scales ? (k > 0 && k % 16 == 0) : (k > 0 && k % 128 == 0),
               "fp8_qpn8_gemm_sm70_out: channel scales require K%16=0; "
-              "block scales require K%128=0");
+              "block/row-group scales require K%128=0");
   TORCH_CHECK(codes.numel() == n * k,
               "fp8_qpn8_gemm_sm70_out: packed code size mismatch");
-  TORCH_CHECK(channel_scales || block_scales,
+  TORCH_CHECK(channel_scales || row_group_int8 || block_scales,
               "fp8_qpn8_gemm_sm70_out: scale shape mismatch");
-  TORCH_CHECK(m <= 8 || channel_scales,
-              "fp8_qpn8_gemm_sm70_out: M=9..40 requires channel scales");
+  TORCH_CHECK(m <= 8 || channel_scales || row_group_int8,
+              "fp8_qpn8_gemm_sm70_out: M=9..40 requires channel or row-group "
+              "int8 scales");
   TORCH_CHECK(split_k == 4 || split_k == 8 || split_k == 12 || split_k == 16 ||
                   split_k == 32,
               "fp8_qpn8_gemm_sm70_out: unsupported split_k");
@@ -1497,8 +1867,11 @@ void fp8_qpn8_gemm_sm70_out(torch::Tensor out, torch::Tensor input,
               "fp8_qpn8_gemm_sm70_out: K/16 must be divisible by split_k");
   TORCH_CHECK(m <= 8 || split_k <= 16,
               "fp8_qpn8_gemm_sm70_out: M=9..40 does not support split_k 32");
-  TORCH_CHECK(accumulator_chains == 1 || accumulator_chains == 2,
-              "fp8_qpn8_gemm_sm70_out: accumulator_chains must be 1 or 2");
+  TORCH_CHECK(
+      Int8 ? (accumulator_chains == 2 && fast_decoder && !prefetch_codes &&
+              (split_k == 8 || split_k == 12 || split_k == 16))
+           : (accumulator_chains == 1 || accumulator_chains == 2),
+      "fp8_qpn8_gemm_sm70_out: unsupported decoder config");
   TORCH_CHECK(!prefetch_codes || fast_decoder,
               "fp8_qpn8_gemm_sm70_out: prefetch experiment requires the "
               "fast decoder");
@@ -1515,22 +1888,119 @@ void fp8_qpn8_gemm_sm70_out(torch::Tensor out, torch::Tensor input,
 
   const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  const auto* code_ptr = codes.data_ptr<uint8_t>();
+  const auto* code_ptr = static_cast<const uint8_t*>(codes.data_ptr());
   const auto* scale_ptr =
       reinterpret_cast<const half*>(group_scales.data_ptr<at::Half>());
   const auto* input_ptr =
       reinterpret_cast<const half*>(input.data_ptr<at::Half>());
   auto* output_ptr = reinterpret_cast<half*>(out.data_ptr<at::Half>());
 
+  if (row_group_int8) {
+    if (m > 8 && m <= 16 && n >= 2048 && n % 64 == 0 && k >= 1536 &&
+        accumulator_chains == 2 && fast_decoder && !prefetch_codes) {
+      if (split_k == 12) {
+        vllm::sm70::launch_qpn_pair_m16<Int8RowGroupPairReader, 12, false>(
+            out, input, codes, group_scales, static_cast<float>(n), stream);
+        return;
+      }
+      if (split_k == 16) {
+        vllm::sm70::launch_qpn_pair_m16<Int8RowGroupPairReader, 16, false>(
+            out, input, codes, group_scales, static_cast<float>(n), stream);
+        return;
+      }
+    }
+    if (m > 16) {
+      if (n >= 2048 && ((split_k == 16 && k >= 4096) ||
+                        ((m % 8 == 0) && split_k == 12 && k >= 1536))) {
+        torch::Tensor packed_input;
+        auto* packed_ptr =
+            vllm::sm70::k16_packed_input(input, packed_input, stream);
+        if (split_k == 12) {
+          launch_fp8_qpn8_m32_twophase_sm70<12, true, false, true, 4, 0, false,
+                                            true>(
+              code_ptr, scale_ptr, packed_ptr, output_ptr, static_cast<int>(n),
+              static_cast<int>(k), static_cast<int>(m), stream);
+        } else {
+          launch_fp8_qpn8_m32_twophase_sm70<16, true, false, true, 4, 0, false,
+                                            true>(
+              code_ptr, scale_ptr, packed_ptr, output_ptr, static_cast<int>(n),
+              static_cast<int>(k), static_cast<int>(m), stream);
+        }
+      } else if (split_k == 12) {
+        launch_fp8_qpn8_m32_twophase_sm70<12, false, false, true, 4, 0, false,
+                                          true>(
+            code_ptr, scale_ptr, input_ptr, output_ptr, static_cast<int>(n),
+            static_cast<int>(k), static_cast<int>(m), stream);
+      } else {
+        launch_fp8_qpn8_m32_twophase_sm70<16, false, false, true, 4, 0, false,
+                                          true>(
+            code_ptr, scale_ptr, input_ptr, output_ptr, static_cast<int>(n),
+            static_cast<int>(k), static_cast<int>(m), stream);
+      }
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      return;
+    }
+    if (m == 1 && accumulator_chains == 2 && (split_k == 12 || split_k == 16)) {
+      if (split_k == 12) {
+        launch_fp8_qpn8_sm70<12, 2, true, false, true, 1, true>(
+            code_ptr, scale_ptr, input_ptr, output_ptr, static_cast<int>(n),
+            static_cast<int>(k), 1, false, stream);
+      } else {
+        launch_fp8_qpn8_sm70<16, 2, true, false, true, 1, true>(
+            code_ptr, scale_ptr, input_ptr, output_ptr, static_cast<int>(n),
+            static_cast<int>(k), 1, false, stream);
+      }
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
+      return;
+    }
+#define VLLM_LAUNCH_INT8_QPN8(SPLIT, NACC)                                 \
+  do {                                                                     \
+    if (m <= 8) {                                                          \
+      launch_fp8_qpn8_sm70<SPLIT, NACC, true, false, false, 1, true>(      \
+          code_ptr, scale_ptr, input_ptr, output_ptr, static_cast<int>(n), \
+          static_cast<int>(k), static_cast<int>(m), false, stream);        \
+    } else if constexpr (SPLIT <= 16) {                                    \
+      launch_fp8_qpn8_sm70<SPLIT, NACC, true, false, false, 2, true>(      \
+          code_ptr, scale_ptr, input_ptr, output_ptr, static_cast<int>(n), \
+          static_cast<int>(k), static_cast<int>(m), false, stream);        \
+    } else {                                                               \
+      TORCH_CHECK(false, "INT8 QPN8 M=9..16 does not support split_k ",    \
+                  SPLIT);                                                  \
+    }                                                                      \
+  } while (0)
+    if (split_k == 4 && accumulator_chains == 1) {
+      VLLM_LAUNCH_INT8_QPN8(4, 1);
+    } else if (split_k == 4) {
+      VLLM_LAUNCH_INT8_QPN8(4, 2);
+    } else if (split_k == 8 && accumulator_chains == 1) {
+      VLLM_LAUNCH_INT8_QPN8(8, 1);
+    } else if (split_k == 8) {
+      VLLM_LAUNCH_INT8_QPN8(8, 2);
+    } else if (split_k == 12) {
+      VLLM_LAUNCH_INT8_QPN8(12, 2);
+    } else if (split_k == 16 && accumulator_chains == 1) {
+      VLLM_LAUNCH_INT8_QPN8(16, 1);
+    } else if (split_k == 16) {
+      VLLM_LAUNCH_INT8_QPN8(16, 2);
+    } else if (split_k == 32 && accumulator_chains == 1) {
+      VLLM_LAUNCH_INT8_QPN8(32, 1);
+    } else {
+      VLLM_LAUNCH_INT8_QPN8(32, 2);
+    }
+#undef VLLM_LAUNCH_INT8_QPN8
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return;
+  }
+
   if (m > 8 && m <= 16 && channel_scales && n >= 2048 && n % 64 == 0 &&
       k >= 1536 && accumulator_chains == 2 && fast_decoder && !prefetch_codes) {
     if (split_k == 12) {
-      vllm::sm70::launch_qpn_pair_m16<Fp8PairReader, 12, false>(
+      vllm::sm70::launch_qpn_pair_m16<Qpn8PairReader<Int8>, 12, false>(
           out, input, codes, group_scales, 1.0f, stream);
       return;
     }
     if (split_k == 16) {
-      vllm::sm70::launch_qpn_pair_m16<Fp8PairReader, 16, false>(
+      vllm::sm70::launch_qpn_pair_m16<Qpn8PairReader<Int8>, 16, false>(
           out, input, codes, group_scales, 1.0f, stream);
       return;
     }
@@ -1541,29 +2011,29 @@ void fp8_qpn8_gemm_sm70_out(torch::Tensor out, torch::Tensor input,
     // A full M32 tile also benefits on short-K/split-12 projections. Partial
     // row tiles retain their established unroll tradeoff.
     if (n >= 2048 && ((split_k == 16 && k >= 4096) ||
-                      ((m == 32 || m == 40) && split_k == 12 && k >= 1536))) {
-      auto packed_input = torch::empty_like(input);
+                      ((m % 8 == 0) && split_k == 12 && k >= 1536))) {
+      torch::Tensor packed_input;
       auto* packed_ptr =
-          reinterpret_cast<half*>(packed_input.data_ptr<at::Half>());
-      constexpr int kThreads = 256;
-      vllm::sm70::pack_k16_input<<<
-          (input.numel() / 2 + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
-          input_ptr, packed_ptr, static_cast<int>(m), static_cast<int>(k));
+          vllm::sm70::k16_packed_input(input, packed_input, stream);
       if (split_k == 12) {
-        launch_fp8_qpn8_m32_twophase_sm70<12, true>(
+        launch_fp8_qpn8_m32_twophase_sm70<12, true, false, false, 4, 0, false,
+                                          false, Int8>(
             code_ptr, scale_ptr, packed_ptr, output_ptr, static_cast<int>(n),
             static_cast<int>(k), static_cast<int>(m), stream);
       } else {
-        launch_fp8_qpn8_m32_twophase_sm70<16, true>(
+        launch_fp8_qpn8_m32_twophase_sm70<16, true, false, false, 4, 0, false,
+                                          false, Int8>(
             code_ptr, scale_ptr, packed_ptr, output_ptr, static_cast<int>(n),
             static_cast<int>(k), static_cast<int>(m), stream);
       }
     } else if (split_k == 12) {
-      launch_fp8_qpn8_m32_twophase_sm70<12>(
+      launch_fp8_qpn8_m32_twophase_sm70<12, false, false, false, 4, 0, false,
+                                        false, Int8>(
           code_ptr, scale_ptr, input_ptr, output_ptr, static_cast<int>(n),
           static_cast<int>(k), static_cast<int>(m), stream);
     } else {
-      launch_fp8_qpn8_m32_twophase_sm70<16>(
+      launch_fp8_qpn8_m32_twophase_sm70<16, false, false, false, 4, 0, false,
+                                        false, Int8>(
           code_ptr, scale_ptr, input_ptr, output_ptr, static_cast<int>(n),
           static_cast<int>(k), static_cast<int>(m), stream);
     }
@@ -1577,11 +2047,11 @@ void fp8_qpn8_gemm_sm70_out(torch::Tensor out, torch::Tensor input,
   if (m == 1 && accumulator_chains == 2 && fast_decoder && !prefetch_codes &&
       (split_k == 12 || split_k == 16)) {
     if (split_k == 12) {
-      launch_fp8_qpn8_sm70<12, 2, true, false, true>(
+      launch_fp8_qpn8_sm70<12, 2, true, false, true, 1, false, Int8>(
           code_ptr, scale_ptr, input_ptr, output_ptr, static_cast<int>(n),
           static_cast<int>(k), 1, channel_scales, stream);
     } else {
-      launch_fp8_qpn8_sm70<16, 2, true, false, true>(
+      launch_fp8_qpn8_sm70<16, 2, true, false, true, 1, false, Int8>(
           code_ptr, scale_ptr, input_ptr, output_ptr, static_cast<int>(n),
           static_cast<int>(k), 1, channel_scales, stream);
     }
@@ -1589,22 +2059,32 @@ void fp8_qpn8_gemm_sm70_out(torch::Tensor out, torch::Tensor input,
     return;
   }
 
-#define VLLM_LAUNCH_QPN8(SPLIT, NACC, FAST, PREFETCH)                        \
-  do {                                                                       \
-    if (m <= 8) {                                                            \
-      launch_fp8_qpn8_sm70<SPLIT, NACC, FAST, PREFETCH, false, 1>(           \
-          code_ptr, scale_ptr, input_ptr, output_ptr, static_cast<int>(n),   \
-          static_cast<int>(k), static_cast<int>(m), channel_scales, stream); \
-    } else if constexpr (SPLIT <= 16) {                                      \
-      launch_fp8_qpn8_sm70<SPLIT, NACC, FAST, PREFETCH, false, 2>(           \
-          code_ptr, scale_ptr, input_ptr, output_ptr, static_cast<int>(n),   \
-          static_cast<int>(k), static_cast<int>(m), true, stream);           \
-    } else {                                                                 \
-      TORCH_CHECK(false, "QPN8 M=9..16 does not support split_k ", SPLIT);   \
-    }                                                                        \
+#define VLLM_LAUNCH_QPN8(SPLIT, NACC, FAST, PREFETCH)                          \
+  do {                                                                         \
+    if (m <= 8) {                                                              \
+      launch_fp8_qpn8_sm70<SPLIT, NACC, FAST, PREFETCH, false, 1, false,       \
+                           Int8>(code_ptr, scale_ptr, input_ptr, output_ptr,   \
+                                 static_cast<int>(n), static_cast<int>(k),     \
+                                 static_cast<int>(m), channel_scales, stream); \
+    } else if constexpr (SPLIT <= 16) {                                        \
+      launch_fp8_qpn8_sm70<SPLIT, NACC, FAST, PREFETCH, false, 2, false,       \
+                           Int8>(code_ptr, scale_ptr, input_ptr, output_ptr,   \
+                                 static_cast<int>(n), static_cast<int>(k),     \
+                                 static_cast<int>(m), true, stream);           \
+    } else {                                                                   \
+      TORCH_CHECK(false, "QPN8 M=9..16 does not support split_k ", SPLIT);     \
+    }                                                                          \
   } while (0)
 
-  if (prefetch_codes) {
+  if constexpr (Int8) {
+    if (split_k == 8) {
+      VLLM_LAUNCH_QPN8(8, 2, true, false);
+    } else if (split_k == 12) {
+      VLLM_LAUNCH_QPN8(12, 2, true, false);
+    } else {
+      VLLM_LAUNCH_QPN8(16, 2, true, false);
+    }
+  } else if (prefetch_codes) {
     if (split_k == 4 && accumulator_chains == 1) {
       VLLM_LAUNCH_QPN8(4, 1, true, true);
     } else if (split_k == 4 && accumulator_chains == 2) {
@@ -1664,6 +2144,16 @@ void fp8_qpn8_gemm_sm70_out(torch::Tensor out, torch::Tensor input,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+void fp8_qpn8_gemm_sm70_out(torch::Tensor out, torch::Tensor input,
+                            torch::Tensor codes, torch::Tensor group_scales,
+                            int64_t split_k, int64_t accumulator_chains,
+                            bool fast_decoder, bool prefetch_codes) {
+  auto gemm = codes.scalar_type() == torch::kInt8 ? qpn8_gemm_sm70_out<true>
+                                                  : qpn8_gemm_sm70_out<false>;
+  gemm(out, input, codes, group_scales, split_k, accumulator_chains,
+       fast_decoder, prefetch_codes);
+}
+
 void fp8_qpn8_gemm_ba_split_sm70_out(torch::Tensor qkv_out, torch::Tensor z_out,
                                      torch::Tensor b_out, torch::Tensor a_out,
                                      torch::Tensor input, torch::Tensor codes,
@@ -1696,22 +2186,33 @@ void fp8_qpn8_gemm_ba_split_sm70_out(torch::Tensor qkv_out, torch::Tensor z_out,
                   qkv_out.get_device() == ba_weight.get_device(),
               "fp8_qpn8_gemm_ba_split_sm70_out: tensors must share one device");
 
+  TORCH_CHECK(input.dim() == 2 && codes.dim() == 2 && qkv_out.dim() == 2 &&
+              ba_weight.dim() == 2);
   const int64_t k = input.size(1);
-  constexpr int64_t n = 4096;
-  constexpr int64_t qkv_n = 2560;
-  constexpr int64_t z_n = n - qkv_n;
-  constexpr int64_t ba_n = 24;
+  const int64_t n = codes.size(1);
+  const int64_t qkv_n = qkv_out.size(1);
+  const int64_t z_n = n - qkv_n;
+  const int64_t ba_n = ba_weight.size(0);
+  TORCH_CHECK(n > 0 && n % 32 == 0 && qkv_n > 0 && z_n > 0 &&
+              qkv_n + z_n == n && ba_n >= 0 && ba_n % 2 == 0);
   TORCH_CHECK(
-      input.dim() == 2 && input.size(0) == 1 && (k == 2560 || k == 5120),
-      "fp8_qpn8_gemm_ba_split_sm70_out: expected K=2560 or 5120");
+      input.dim() == 2 && input.size(0) == 1 &&
+          (k == 2048 || k == 2560 || k == 5120),
+      "fp8_qpn8_gemm_ba_split_sm70_out: expected K=2048, 2560, or 5120");
   TORCH_CHECK(qkv_out.numel() == qkv_n && z_out.numel() == z_n &&
                   b_out.numel() == ba_n / 2 && a_out.numel() == ba_n / 2,
               "fp8_qpn8_gemm_ba_split_sm70_out: output shape mismatch");
   TORCH_CHECK(codes.dim() == 2 && codes.size(0) == k && codes.size(1) == n,
               "fp8_qpn8_gemm_ba_split_sm70_out: code shape mismatch");
-  TORCH_CHECK(group_scales.dim() == 2 && group_scales.size(0) == 1 &&
-                  group_scales.size(1) == n,
-              "fp8_qpn8_gemm_ba_split_sm70_out: expected channel scales");
+  const bool channel_scales = group_scales.dim() == 2 &&
+                              group_scales.size(0) == 1 &&
+                              group_scales.size(1) == n;
+  const bool row_group_int8 = group_scales.dim() == 2 && k >= 256 &&
+                              k % 128 == 0 && group_scales.size(0) == k / 128 &&
+                              group_scales.size(1) == n;
+  TORCH_CHECK(channel_scales || row_group_int8,
+              "fp8_qpn8_gemm_ba_split_sm70_out: expected channel or row-group "
+              "int8 scales");
   TORCH_CHECK(ba_weight.dim() == 2 && ba_weight.size(0) == ba_n &&
                   ba_weight.size(1) == k,
               "fp8_qpn8_gemm_ba_split_sm70_out: b/a weight shape mismatch");
@@ -1728,7 +2229,7 @@ void fp8_qpn8_gemm_ba_split_sm70_out(torch::Tensor qkv_out, torch::Tensor z_out,
       reinterpret_cast<half*>(b_out.data_ptr<at::Half>()),
       reinterpret_cast<half*>(a_out.data_ptr<at::Half>()),
       static_cast<int>(ba_n), static_cast<int>(qkv_n), static_cast<int>(n),
-      static_cast<int>(k), true, stream);
+      static_cast<int>(k), channel_scales, stream, row_group_int8);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -1743,14 +2244,19 @@ void fp8_qpn8_dispatch_ba_split_sm70_out(
     torch::Tensor a_out, torch::Tensor qkvz_staging, torch::Tensor ba_staging,
     int64_t dense_weight_ptr, torch::Tensor input, torch::Tensor codes,
     torch::Tensor group_scales, torch::Tensor ba_weight) {
+  TORCH_CHECK(input.dim() == 2 && codes.dim() == 2 && qkv_out.dim() == 2 &&
+              ba_weight.dim() == 2);
   const int64_t k = input.size(1);
-  constexpr int64_t n = 4096;
-  constexpr int64_t qkv_n = 2560;
-  constexpr int64_t z_n = n - qkv_n;
-  constexpr int64_t ba_n = 24;
+  const int64_t n = codes.size(1);
+  const int64_t qkv_n = qkv_out.size(1);
+  const int64_t z_n = n - qkv_n;
+  const int64_t ba_n = ba_weight.size(0);
+  TORCH_CHECK(n > 0 && n % 64 == 0 && qkv_n > 0 && z_n > 0 &&
+              qkv_n + z_n == n && ba_n >= 0 && ba_n % 2 == 0);
   const int64_t m = input.size(0);
-  TORCH_CHECK(input.dim() == 2 && (k == 2560 || k == 5120) && m >= 1,
-              "fp8_qpn8_dispatch_ba_split_sm70_out: bad input shape");
+  TORCH_CHECK(
+      input.dim() == 2 && (k == 2048 || k == 2560 || k == 5120) && m >= 1,
+      "fp8_qpn8_dispatch_ba_split_sm70_out: bad input shape");
   TORCH_CHECK(qkv_out.is_cuda() && z_out.is_cuda() && b_out.is_cuda() &&
                   a_out.is_cuda() && qkvz_staging.is_cuda() &&
                   ba_staging.is_cuda() && input.is_cuda() && codes.is_cuda() &&
@@ -1777,7 +2283,8 @@ void fp8_qpn8_dispatch_ba_split_sm70_out(
   TORCH_CHECK(
       qkv_out.numel() == m * qkv_n && z_out.numel() == m * z_n &&
           b_out.numel() == m * ba_n / 2 && a_out.numel() == m * ba_n / 2 &&
-          qkvz_staging.numel() == m * n && ba_staging.numel() == m * ba_n,
+          (qkvz_staging.numel() == 0 || qkvz_staging.numel() == m * n) &&
+          (ba_staging.numel() == 0 || ba_staging.numel() == m * ba_n),
       "fp8_qpn8_dispatch_ba_split_sm70_out: output shape mismatch");
   TORCH_CHECK(
       qkv_out.get_device() == z_out.get_device() &&
@@ -1792,13 +2299,21 @@ void fp8_qpn8_dispatch_ba_split_sm70_out(
       "fp8_qpn8_dispatch_ba_split_sm70_out: tensors must share one device");
   TORCH_CHECK(codes.dim() == 2 && codes.size(0) == k && codes.size(1) == n,
               "fp8_qpn8_dispatch_ba_split_sm70_out: code shape mismatch");
-  TORCH_CHECK(group_scales.dim() == 2 && group_scales.size(0) == 1 &&
-                  group_scales.size(1) == n,
+  const bool channel_scales = group_scales.dim() == 2 &&
+                              group_scales.size(0) == 1 &&
+                              group_scales.size(1) == n;
+  const bool row_group_int8 = group_scales.dim() == 2 && k >= 256 &&
+                              k % 128 == 0 && group_scales.size(0) == k / 128 &&
+                              group_scales.size(1) == n;
+  TORCH_CHECK(channel_scales || row_group_int8,
               "fp8_qpn8_dispatch_ba_split_sm70_out: scale shape mismatch");
   TORCH_CHECK(ba_weight.dim() == 2 && ba_weight.size(0) == ba_n &&
                   ba_weight.size(1) == k,
               "fp8_qpn8_dispatch_ba_split_sm70_out: b/a weight mismatch");
-  TORCH_CHECK(m <= 8 || dense_weight_ptr != 0,
+  // The fused M2..40 routes are admitted for K=2048 projections only; K=5120
+  // keeps its M=1 GEMV and M>1 workspace route.
+  const bool fused_batch = m > 8 && m <= 40 && k == 2048;
+  TORCH_CHECK(m <= 8 || fused_batch || dense_weight_ptr != 0,
               "fp8_qpn8_dispatch_ba_split_sm70_out: large-M requires the "
               "dense QPN8 workspace");
 
@@ -1806,12 +2321,113 @@ void fp8_qpn8_dispatch_ba_split_sm70_out(
     static std::once_flag route_log_once;
     std::call_once(route_log_once, []() {
       std::fprintf(stderr,
-                   "SM70 GDN QPN8 N4096 + FP16 b/a N24 split C++ route "
-                   "enabled.\n");
+                   "SM70 GDN QPN8 + FP16 b/a split C++ route enabled.\n");
       std::fflush(stderr);
     });
     fp8_qpn8_gemm_ba_split_sm70_out(qkv_out, z_out, b_out, a_out, input, codes,
                                     group_scales, ba_weight);
+    return;
+  }
+
+  if (k == 2048 && m >= 2 && m <= 8) {
+    const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
+    // Preserve the M8 QPN8 accumulation order with masked inactive rows.
+    // Appended CTAs cover only the live b/a rows, avoiding padding and copies.
+    if (row_group_int8) {
+      fp8_qpn8_sm70_kernel<16, 2, true, false, false, true, true, 1, true>
+          <<<(n / 32 + m * ba_n / 2), 512, 0,
+             at::cuda::getCurrentCUDAStream()>>>(
+              codes.data_ptr<uint8_t>(),
+              reinterpret_cast<const half*>(group_scales.data_ptr<at::Half>()),
+              reinterpret_cast<const half*>(input.data_ptr<at::Half>()),
+              reinterpret_cast<half*>(qkv_out.data_ptr<at::Half>()),
+              reinterpret_cast<half*>(z_out.data_ptr<at::Half>()),
+              reinterpret_cast<const half*>(ba_weight.data_ptr<at::Half>()),
+              nullptr, reinterpret_cast<half*>(b_out.data_ptr<at::Half>()),
+              reinterpret_cast<half*>(a_out.data_ptr<at::Half>()),
+              static_cast<int>(ba_n), static_cast<int>(qkv_n),
+              static_cast<int>(n), static_cast<int>(k), static_cast<int>(m),
+              false);
+    } else {
+      fp8_qpn8_sm70_kernel<16, 2, true, false, false, true, true>
+          <<<(n / 32 + m * ba_n / 2), 512, 0,
+             at::cuda::getCurrentCUDAStream()>>>(
+              codes.data_ptr<uint8_t>(),
+              reinterpret_cast<const half*>(group_scales.data_ptr<at::Half>()),
+              reinterpret_cast<const half*>(input.data_ptr<at::Half>()),
+              reinterpret_cast<half*>(qkv_out.data_ptr<at::Half>()),
+              reinterpret_cast<half*>(z_out.data_ptr<at::Half>()),
+              reinterpret_cast<const half*>(ba_weight.data_ptr<at::Half>()),
+              nullptr, reinterpret_cast<half*>(b_out.data_ptr<at::Half>()),
+              reinterpret_cast<half*>(a_out.data_ptr<at::Half>()),
+              static_cast<int>(ba_n), static_cast<int>(qkv_n),
+              static_cast<int>(n), static_cast<int>(k), static_cast<int>(m),
+              true);
+    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return;
+  }
+
+  if (fused_batch) {
+    // Verify batches: b/a runs in appended CTAs of the QKVZ launch, which also
+    // writes z directly. This drops the GEMM, its reduction and the tail copy.
+    const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
+    const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+    const vllm::sm70::Sm70FusedBa fused{
+        reinterpret_cast<half*>(z_out.data_ptr<at::Half>()),
+        reinterpret_cast<const half*>(ba_weight.data_ptr<at::Half>()),
+        reinterpret_cast<half*>(b_out.data_ptr<at::Half>()),
+        reinterpret_cast<half*>(a_out.data_ptr<at::Half>()),
+        static_cast<int>(qkv_n),
+        static_cast<int>(ba_n)};
+    if (m <= 16) {
+      if (row_group_int8) {
+        vllm::sm70::launch_qpn_pair_m16_fused_ba<Int8RowGroupPairReader, 16>(
+            qkv_out, input, codes, group_scales, static_cast<int>(n), fused,
+            stream, static_cast<float>(n));
+      } else {
+        vllm::sm70::launch_qpn_pair_m16_fused_ba<Qpn8PairReader<false>, 16>(
+            qkv_out, input, codes, group_scales, static_cast<int>(n), fused,
+            stream);
+      }
+      return;
+    }
+    torch::Tensor packed_input;
+    auto* packed_ptr =
+        vllm::sm70::k16_packed_input(input, packed_input, stream);
+    auto kernel =
+        m > 32
+            ? (row_group_int8
+                   ? (m == 40
+                          ? fp8_qpn8_m32_twophase_sm70_kernel<
+                                16, true, false, true, true, true, 5, 0, true>
+                          : fp8_qpn8_m32_twophase_sm70_kernel<
+                                16, true, false, false, true, true, 5, 0, true>)
+                   : (m == 40 ? fp8_qpn8_m32_twophase_sm70_kernel<
+                                    16, true, false, true, true, false, 5>
+                              : fp8_qpn8_m32_twophase_sm70_kernel<
+                                    16, true, false, false, true, false, 5>))
+            : (row_group_int8
+                   ? (m == 32
+                          ? fp8_qpn8_m32_twophase_sm70_kernel<
+                                16, true, false, true, true, true, 4, 0, true>
+                          : fp8_qpn8_m32_twophase_sm70_kernel<
+                                16, true, false, false, true, true, 4, 0, true>)
+                   : (m == 32
+                          ? fp8_qpn8_m32_twophase_sm70_kernel<16, true, false,
+                                                              true, true>
+                          : fp8_qpn8_m32_twophase_sm70_kernel<16, true, false,
+                                                              false, true>));
+    const int ba_tiles = ((m + 7) / 8) * ((ba_n + 31) / 32);
+    C10_CUDA_CHECK(cudaFuncSetAttribute(
+        kernel, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
+    kernel<<<static_cast<int>(n / 32 + ba_tiles), 256, 0, stream>>>(
+        codes.data_ptr<uint8_t>(),
+        reinterpret_cast<const half*>(group_scales.data_ptr<at::Half>()),
+        packed_ptr, reinterpret_cast<half*>(qkv_out.data_ptr<at::Half>()),
+        nullptr, static_cast<int>(n), static_cast<int>(k), static_cast<int>(m),
+        fused);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
     return;
   }
 
@@ -1829,22 +2445,25 @@ void fp8_qpn8_dispatch_ba_split_sm70_out(
       reinterpret_cast<half*>(qkv_out.data_ptr<at::Half>()),
       reinterpret_cast<half*>(z_out.data_ptr<at::Half>()),
       reinterpret_cast<half*>(b_out.data_ptr<at::Half>()),
-      reinterpret_cast<half*>(a_out.data_ptr<at::Half>()), static_cast<int>(m));
+      reinterpret_cast<half*>(a_out.data_ptr<at::Half>()), static_cast<int>(m),
+      static_cast<int>(qkv_n), static_cast<int>(z_n), static_cast<int>(ba_n));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-void fp8_qpn8_gated_pair_sm70_out(torch::Tensor out, torch::Tensor input,
-                                  torch::Tensor codes,
-                                  torch::Tensor group_scales, int64_t split_k,
-                                  int64_t accumulator_chains, bool fast_decoder,
-                                  bool prefetch_codes) {
+template <bool Int8>
+static void qpn8_gated_pair_sm70_out(torch::Tensor out, torch::Tensor input,
+                                     torch::Tensor codes,
+                                     torch::Tensor group_scales,
+                                     int64_t split_k,
+                                     int64_t accumulator_chains,
+                                     bool fast_decoder, bool prefetch_codes) {
   TORCH_CHECK(out.is_cuda() && input.is_cuda() && codes.is_cuda() &&
                   group_scales.is_cuda(),
               "fp8_qpn8_gated_pair_sm70_out: tensors must be CUDA tensors");
   TORCH_CHECK(out.scalar_type() == torch::kFloat16 &&
                   input.scalar_type() == torch::kFloat16 &&
                   group_scales.scalar_type() == torch::kFloat16 &&
-                  codes.scalar_type() == torch::kUInt8,
+                  (Int8 || codes.scalar_type() == torch::kUInt8),
               "fp8_qpn8_gated_pair_sm70_out: dtype mismatch");
   TORCH_CHECK(out.is_contiguous() && input.is_contiguous() &&
                   codes.is_contiguous() && group_scales.is_contiguous(),
@@ -1873,7 +2492,7 @@ void fp8_qpn8_gated_pair_sm70_out(torch::Tensor out, torch::Tensor input,
       "block scales require K%128=0");
   TORCH_CHECK(codes.numel() == n * k,
               "fp8_qpn8_gated_pair_sm70_out: packed code size mismatch");
-  TORCH_CHECK(channel_scales || block_scales,
+  TORCH_CHECK(channel_scales || (!Int8 && block_scales),
               "fp8_qpn8_gated_pair_sm70_out: scale shape mismatch");
   TORCH_CHECK(m <= 8 || channel_scales,
               "fp8_qpn8_gated_pair_sm70_out: M=9..16 requires channel scales");
@@ -1883,9 +2502,10 @@ void fp8_qpn8_gated_pair_sm70_out(torch::Tensor out, torch::Tensor input,
               "fp8_qpn8_gated_pair_sm70_out: invalid split_k for K");
   TORCH_CHECK(m <= 8 || split_k <= 8,
               "fp8_qpn8_gated_pair_sm70_out: M=9..16 supports split_k 4 or 8");
-  TORCH_CHECK(
-      accumulator_chains == 1 || accumulator_chains == 2,
-      "fp8_qpn8_gated_pair_sm70_out: accumulator_chains must be 1 or 2");
+  TORCH_CHECK(Int8 ? (split_k == 8 && accumulator_chains == 2 && fast_decoder &&
+                      !prefetch_codes)
+                   : (accumulator_chains == 1 || accumulator_chains == 2),
+              "fp8_qpn8_gated_pair_sm70_out: unsupported decoder config");
   TORCH_CHECK(!prefetch_codes || fast_decoder,
               "fp8_qpn8_gated_pair_sm70_out: prefetch requires fast decoder");
   const bool native_m32 =
@@ -1897,7 +2517,7 @@ void fp8_qpn8_gated_pair_sm70_out(torch::Tensor out, torch::Tensor input,
 
   const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
-  const auto* code_ptr = codes.data_ptr<uint8_t>();
+  const auto* code_ptr = static_cast<const uint8_t*>(codes.data_ptr());
   const auto* scale_ptr =
       reinterpret_cast<const half*>(group_scales.data_ptr<at::Half>());
   const auto* input_ptr =
@@ -1909,31 +2529,30 @@ void fp8_qpn8_gated_pair_sm70_out(torch::Tensor out, torch::Tensor input,
   if (m > 8 && m <= 16 && channel_scales && k >= 4096 && hidden >= 2048 &&
       split_k == 8 && accumulator_chains == 2 && fast_decoder &&
       !prefetch_codes) {
-    vllm::sm70::launch_qpn_pair_m16<Fp8PairReader, 8, true>(
+    vllm::sm70::launch_qpn_pair_m16<Qpn8PairReader<Int8>, 8, true>(
         out, input, codes, group_scales, 1.0f, stream);
     return;
   }
 
   if (native_m32) {
-    auto packed_input = torch::empty_like(input);
+    torch::Tensor packed_input, twin;
     auto* packed_ptr =
-        reinterpret_cast<half*>(packed_input.data_ptr<at::Half>());
-    constexpr int kThreads = 256;
-    vllm::sm70::pack_k16_input<<<(input.numel() / 2 + kThreads - 1) / kThreads,
-                                 kThreads, 0, stream>>>(
-        input_ptr, packed_ptr, static_cast<int>(m), static_cast<int>(k));
+        vllm::sm70::k16_packed_input(input, packed_input, stream);
+    half* k16_output = vllm::sm70::k16_twin_for(out, twin);
     // Keep FP8 gate/up's FP32 SiLU and final FP16 rounding. FP4 has its
     // own established intermediate FP16 rounding and does not share this.
-    launch_fp8_qpn8_m32_twophase_sm70<8, true, true>(
+    launch_fp8_qpn8_m32_twophase_sm70<8, true, true, false, 4, 0, false, false,
+                                      Int8>(
         code_ptr, scale_ptr, packed_ptr, output_ptr, static_cast<int>(hidden),
-        static_cast<int>(k), static_cast<int>(m), stream);
+        static_cast<int>(k), static_cast<int>(m), stream, k16_output);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+    if (k16_output != nullptr) vllm::sm70::k16_publish(out, twin);
     return;
   }
 
   if (m == 1 && split_k == 8 && accumulator_chains == 2 && fast_decoder &&
       !prefetch_codes) {
-    launch_fp8_qpn8_gated_pair_sm70<8, 2, true, false, true>(
+    launch_fp8_qpn8_gated_pair_sm70<8, 2, true, false, true, 1, Int8>(
         code_ptr, scale_ptr, input_ptr, output_ptr, static_cast<int>(hidden),
         static_cast<int>(k), 1, channel_scales, stream);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -1943,12 +2562,14 @@ void fp8_qpn8_gated_pair_sm70_out(torch::Tensor out, torch::Tensor input,
 #define VLLM_LAUNCH_QPN8_GATED_PAIR(SPLIT, NACC, FAST, PREFETCH)              \
   do {                                                                        \
     if (m <= 8) {                                                             \
-      launch_fp8_qpn8_gated_pair_sm70<SPLIT, NACC, FAST, PREFETCH, false, 1>( \
+      launch_fp8_qpn8_gated_pair_sm70<SPLIT, NACC, FAST, PREFETCH, false, 1,  \
+                                      Int8>(                                  \
           code_ptr, scale_ptr, input_ptr, output_ptr,                         \
           static_cast<int>(hidden), static_cast<int>(k), static_cast<int>(m), \
           channel_scales, stream);                                            \
     } else if constexpr (SPLIT <= 8) {                                        \
-      launch_fp8_qpn8_gated_pair_sm70<SPLIT, NACC, FAST, PREFETCH, false, 2>( \
+      launch_fp8_qpn8_gated_pair_sm70<SPLIT, NACC, FAST, PREFETCH, false, 2,  \
+                                      Int8>(                                  \
           code_ptr, scale_ptr, input_ptr, output_ptr,                         \
           static_cast<int>(hidden), static_cast<int>(k), static_cast<int>(m), \
           true, stream);                                                      \
@@ -1958,7 +2579,9 @@ void fp8_qpn8_gated_pair_sm70_out(torch::Tensor out, torch::Tensor input,
     }                                                                         \
   } while (0)
 
-  if (prefetch_codes) {
+  if constexpr (Int8) {
+    VLLM_LAUNCH_QPN8_GATED_PAIR(8, 2, true, false);
+  } else if (prefetch_codes) {
     if (split_k == 4 && accumulator_chains == 1) {
       VLLM_LAUNCH_QPN8_GATED_PAIR(4, 1, true, true);
     } else if (split_k == 4 && accumulator_chains == 2) {
@@ -2003,6 +2626,24 @@ void fp8_qpn8_gated_pair_sm70_out(torch::Tensor out, torch::Tensor input,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+void fp8_qpn8_gated_pair_sm70_out(torch::Tensor out, torch::Tensor input,
+                                  torch::Tensor codes,
+                                  torch::Tensor group_scales, int64_t split_k,
+                                  int64_t accumulator_chains, bool fast_decoder,
+                                  bool prefetch_codes) {
+  auto gemm = codes.scalar_type() == torch::kInt8
+                  ? qpn8_gated_pair_sm70_out<true>
+                  : qpn8_gated_pair_sm70_out<false>;
+  gemm(out, input, codes, group_scales, split_k, accumulator_chains,
+       fast_decoder, prefetch_codes);
+}
+
+void fp8_qpn8_block_native_sm70_out(torch::Tensor out, torch::Tensor input,
+                                    torch::Tensor codes,
+                                    torch::Tensor group_scales, int64_t split_k,
+                                    int64_t k_unroll, bool packed_input,
+                                    bool gated);
+
 static bool try_fp8_qpn8_native_sm70_out(
     torch::Tensor out, torch::Tensor input, torch::Tensor codes,
     torch::Tensor group_scales, int64_t split_k, int64_t accumulator_chains,
@@ -2025,41 +2666,43 @@ static bool try_fp8_qpn8_native_sm70_out(
   // M=16. The old path reconstructed the complete channel-FP8 weight before
   // every GEMM. Enable the measured two-row-tile and two-phase kernels for
   // compatible projection geometry, independent of checkpoint identity.
-  const auto env_enabled = [](const char* name) {
-    const char* value = std::getenv(name);
-    return value == nullptr || (value[0] == '1' && value[1] == '\0');
-  };
-  const bool qpn8_m16_enabled = env_enabled("VLLM_SM70_FP8_QPN8_M16");
+  const bool qpn8_m16_enabled =
+      qpn8_env_exact_one("VLLM_SM70_FP8_QPN8_M16", true);
   const bool qpn8_m32_chunked_enabled =
-      env_enabled("VLLM_SM70_FP8_QPN8_M32_CHUNKED");
+      qpn8_env_exact_one("VLLM_SM70_FP8_QPN8_M32_CHUNKED", true);
   const bool qpn8_m32_native_enabled =
-      env_enabled("VLLM_SM70_FP8_QPN8_M32_NATIVE");
+      qpn8_env_exact_one("VLLM_SM70_FP8_QPN8_M32_NATIVE", true);
   const int64_t m = input.size(0);
   const int64_t k = input.size(1);
   const int64_t packed_n = codes.size(1);
   const bool channel_scales = group_scales.dim() == 2 &&
                               group_scales.size(0) == 1 &&
                               group_scales.size(1) == packed_n;
+  const bool row_group_int8 =
+      !gated_silu && group_scales.dim() == 2 && k >= 256 && k % 128 == 0 &&
+      group_scales.size(0) == k / 128 && group_scales.size(1) == packed_n;
   const bool aligned_shape =
       k > 0 && split_k > 0 && k % (16 * split_k) == 0 && packed_n > 0;
   const bool dense_shape = !gated_silu && aligned_shape && packed_n % 32 == 0;
   const bool gated_shape = gated_silu && aligned_shape && packed_n % 64 == 0;
   const bool native_gated_m32 =
       gated_shape && split_k == 8 && k >= 4096 && packed_n >= 4096;
-  const bool native_two_phase =
-      qpn8_m32_native_enabled && m > 16 && m <= native_rows &&
+  // Channel scales keep the caller's row limit; row-group INT8 projections
+  // use the M33..40 five-row-tile kernel.
+  const bool native_m32 =
+      qpn8_m32_native_enabled && m > 16 &&
+      m <= (row_group_int8 ? 40 : native_rows) &&
       ((dense_shape && (split_k == 12 || split_k == 16)) || native_gated_m32) &&
       accumulator_chains == 2 && !prefetch_codes;
   const bool admitted_m = (qpn8_m16_enabled && m <= 16) ||
-                          (qpn8_m32_chunked_enabled && m <= 32) ||
-                          native_two_phase;
-  if (admitted_m && channel_scales && split_k <= (gated_silu ? 8 : 16) &&
-      (dense_shape || gated_shape)) {
-    if (native_two_phase) {
+                          (qpn8_m32_chunked_enabled && m <= 32) || native_m32;
+  if (admitted_m && (channel_scales || row_group_int8) &&
+      split_k <= (gated_silu ? 8 : 16) && (dense_shape || gated_shape)) {
+    if (native_m32) {
       static std::once_flag qpn8_m32_native_log_once;
       std::call_once(qpn8_m32_native_log_once, []() {
         std::fprintf(stderr,
-                     "INFO SM70 channel-FP8 QPN8 native "
+                     "INFO SM70 channel-FP8 QPN8 native M=17..40 "
                      "two-phase dense/gated candidate enabled.\n");
       });
       if (gated_shape) {
@@ -2104,12 +2747,81 @@ void fp8_qpn8_dispatch_sm70_out(torch::Tensor out, int64_t dense_weight_ptr,
                                 torch::Tensor group_scales, int64_t split_k,
                                 int64_t accumulator_chains, bool prefetch_codes,
                                 bool gated_silu) {
-  if (!try_fp8_qpn8_native_sm70_out(out, input, codes, group_scales, split_k,
-                                    accumulator_chains, prefetch_codes,
-                                    gated_silu, 32)) {
-    fp8_qpn8_prefill_sm70_out(out, dense_weight_ptr, input, codes, group_scales,
-                              gated_silu);
+  if (try_fp8_qpn8_native_sm70_out(out, input, codes, group_scales, split_k,
+                                   accumulator_chains, prefetch_codes,
+                                   gated_silu, 32)) {
+    return;
   }
+  const int64_t m = input.size(0);
+  const int64_t k = input.size(1);
+  const int64_t packed_n = codes.size(1);
+  const bool channel_scales = group_scales.dim() == 2 &&
+                              group_scales.size(0) == 1 &&
+                              group_scales.size(1) == packed_n;
+  const bool aligned_shape =
+      k > 0 && split_k > 0 && k % (16 * split_k) == 0 && packed_n > 0;
+  // Reuse the family M32 chunk policy, bound at engine initialization. Block
+  // scales require an explicit opt-in; unset retains their qualified prefill
+  // fallback. Each row keeps the existing M<=8 reduction order. Only admit
+  // configurations the small-row kernel actually implements.
+  const bool block_scales =
+      group_scales.dim() == 2 && !channel_scales && k > 0 && k % 128 == 0 &&
+      packed_n > 0 && packed_n % (gated_silu ? 256 : 128) == 0 &&
+      group_scales.size(0) == k / 128 && group_scales.size(1) == packed_n / 32;
+  const bool native_block_split =
+      gated_silu ? split_k == 8 : (split_k == 12 || split_k == 16);
+  if (m > 16 && m <= 40 && block_scales && aligned_shape &&
+      native_block_split && accumulator_chains == 2 && !prefetch_codes &&
+      input.is_cuda() && input.scalar_type() == torch::kFloat16 &&
+      input.is_contiguous() && codes.is_contiguous() &&
+      group_scales.is_contiguous() &&
+      qpn8_env_exact_one("VLLM_SM70_FP8_QPN8_M32_NATIVE", false)) {
+    // Share the activation packing used by channel-FP8 M32. The block-scaled
+    // two-phase kernel then reads the weight once for all live rows.
+    const at::cuda::OptionalCUDAGuard device_guard(device_of(input));
+    torch::Tensor packed_holder;
+    auto* packed_ptr = vllm::sm70::k16_packed_input(
+        input, packed_holder, at::cuda::getCurrentCUDAStream());
+    auto packed_input =
+        torch::from_blob(packed_ptr, {k / 16, m, 16}, input.options());
+    fp8_qpn8_block_native_sm70_out(out, packed_input, codes, group_scales,
+                                   split_k, 1, true, gated_silu);
+    return;
+  }
+  const bool small_split =
+      gated_silu ? (split_k == 4 || split_k == 8 || split_k == 16)
+                 : (split_k == 4 || split_k == 8 || split_k == 12 ||
+                    split_k == 16 || split_k == 32);
+  const bool small_chains = accumulator_chains == 1 || accumulator_chains == 2;
+  const bool exact_split =
+      split_k != 12 || (accumulator_chains == 2 && !prefetch_codes);
+  if (m > 8 && m <= 32 && block_scales && aligned_shape && small_split &&
+      small_chains && exact_split &&
+      qpn8_env_exact_one("VLLM_SM70_FP8_QPN8_M32_CHUNKED", false)) {
+    static std::once_flag block_chunked_log_once;
+    std::call_once(block_chunked_log_once, []() {
+      std::fprintf(stderr,
+                   "INFO SM70 block-FP8 QPN8 M=9..32 chunked decode route "
+                   "engaged by fp8_qpn8_m32_chunked=1.\n");
+    });
+    for (int64_t row = 0; row < m; row += 8) {
+      const int64_t rows = std::min<int64_t>(8, m - row);
+      auto input_chunk = input.narrow(0, row, rows);
+      auto out_chunk = out.narrow(0, row, rows);
+      if (gated_silu) {
+        fp8_qpn8_gated_pair_sm70_out(out_chunk, input_chunk, codes,
+                                     group_scales, split_k, accumulator_chains,
+                                     true, prefetch_codes);
+      } else {
+        fp8_qpn8_gemm_sm70_out(out_chunk, input_chunk, codes, group_scales,
+                               split_k, accumulator_chains, true,
+                               prefetch_codes);
+      }
+    }
+    return;
+  }
+  fp8_qpn8_prefill_sm70_out(out, dense_weight_ptr, input, codes, group_scales,
+                            gated_silu);
 }
 
 void fp8_qpn8_draft_dispatch_sm70_out(

@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 import weakref
+from collections.abc import Callable
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from multiprocessing import shared_memory
@@ -48,11 +49,19 @@ if TYPE_CHECKING:
     from _typeshed import SizedBuffer
 
 VLLM_RINGBUFFER_WARNING_INTERVAL = envs.VLLM_RINGBUFFER_WARNING_INTERVAL
+# Cap on how long an idle reader parks before re-reading the authoritative SHM
+# written-flag. Bounds lost-notify recovery latency to ~5s while the periodic
+# wakeup stays negligible (one flag check per reader every 5s).
+SHM_READER_RECHECK_INTERVAL_MS = 5000
+
 
 # How often a busy reader polls its notify socket. CONFLATE keeps one message,
 # but libzmq still queues an internal command per notification until the socket
 # is polled, so a reader that never goes idle would grow without bound.
 SHM_NOTIFY_POLL_INTERVAL_S = 2.0
+
+# Recheck startup cancellation while waiting for a subscription or READY.
+_READY_POLL_INTERVAL_MS = 100
 
 from_bytes_big = functools.partial(int.from_bytes, byteorder="big")
 
@@ -543,17 +552,30 @@ class MessageQueue:
         self._close_zmq_on_collect(context)
         return self
 
-    def wait_until_ready(self):
+    def wait_until_ready(self, should_abort: Callable[[], bool] | None = None) -> None:
         """This is a collective operation. All processes (including the
         readers and the writer) should call this function.
+
+        If should_abort returns true, raise RuntimeError. Exceptions from the
+        callback propagate to the caller.
         """
+
+        def recv(socket: zmq.Socket) -> bytes:
+            if should_abort is not None:
+                while True:
+                    if should_abort():
+                        raise RuntimeError("cancelled")
+                    if socket.poll(_READY_POLL_INTERVAL_MS):
+                        break
+            return socket.recv()
+
         if self._is_writer:
             # wait for all readers to connect
 
             # local readers
             for i in range(self.n_local_reader):
                 # wait for subscription messages from all local readers
-                self.local_socket.recv()
+                recv(self.local_socket)
             if self.n_local_reader > 0:
                 # send a message to all local readers
                 # to make sure the publish channel is working
@@ -562,19 +584,19 @@ class MessageQueue:
             # remote readers
             for i in range(self.n_remote_reader):
                 # wait for subscription messages from all remote readers
-                self.remote_socket.recv()
+                recv(self.remote_socket)
             if self.n_remote_reader > 0:
                 # send a message to all remote readers
                 # to make sure the publish channel is working
                 self.remote_socket.send(b"READY")
         elif self._is_local_reader:
             # wait for the writer to send a message
-            recv = self.local_socket.recv()
-            assert recv == b"READY"
+            message = recv(self.local_socket)
+            assert message == b"READY"
         elif self._is_remote_reader:
             # wait for the writer to send a message
-            recv = self.remote_socket.recv()
-            assert recv == b"READY"
+            message = recv(self.remote_socket)
+            assert message == b"READY"
 
     def shutdown(self):
         """If this is an idle reader, wakes it up so it can clean up and shut
@@ -671,25 +693,22 @@ class MessageQueue:
             self.n_warning = 1
             self.timeout = timeout
 
-        def timeout_ms(self) -> int | None:
-            """Returns a timeout that is:
+        def timeout_ms(self) -> int:
+            """Returns a timeout, capped at the recheck interval, that is:
             - min(time to deadline, time to next warning) if we're logging warnings
             - time to deadline, if we're not logging warnings
-            - None if the timeout is None and we're not logging warnings
+            - recheck interval if the timeout is None and we're not logging warnings
             - raise TimeoutError if we are past the deadline
             """
-            warning_wait_time = self.warning_wait_time_ms
+            wait_ms = SHM_READER_RECHECK_INTERVAL_MS
+            if self.warning_wait_time_ms is not None:
+                wait_ms = min(wait_ms, self.warning_wait_time_ms)
             if self.timeout is None:
-                return warning_wait_time
-
+                return wait_ms
             time_left_ms = int((self.deadline - time.monotonic()) * 1000)
             if time_left_ms <= 0:
                 raise TimeoutError
-
-            if warning_wait_time and warning_wait_time < time_left_ms:
-                return warning_wait_time
-
-            return time_left_ms
+            return min(wait_ms, time_left_ms)
 
         def should_warn(self) -> bool:
             """Returns true if it's time to log a warning for a timeout that is not
@@ -750,18 +769,18 @@ class MessageQueue:
                 # found a block that is not read by this reader
                 # let caller read from the buffer
                 with self.buffer.get_data(self.current_idx) as buf:
-                    yield buf
-
-                # caller has read from the buffer
-                # set the read flag
-                metadata_buffer[self.local_reader_rank + 1] = 1
-                # Memory fence ensures the read flag is visible to the writer.
-                # Without this, writer may not see our read completion and
-                # could wait indefinitely for all readers to finish.
-                memory_fence()
-                self.current_idx = (self.current_idx + 1) % self.buffer.max_chunks
-
-                self._spin_condition.record_read()
+                    try:
+                        yield buf
+                    finally:
+                        # caller has read from the buffer; set the read flag.
+                        metadata_buffer[self.local_reader_rank + 1] = 1
+                        # Memory fence ensures the read flag is visible to the writer.
+                        # Without this, writer may not see our read completion and
+                        # could wait indefinitely for all readers to finish.
+                        memory_fence()
+                        next_idx = self.current_idx + 1
+                        self.current_idx = next_idx % self.buffer.max_chunks
+                        self._spin_condition.record_read()
                 break
 
     def enqueue(self, obj, timeout: float | None = None):
@@ -829,12 +848,32 @@ class MessageQueue:
                         all_buffers.append(buf[buf_offset:offset])
                     obj = pickle.loads(all_buffers[0], buffers=all_buffers[1:])
             if overflow:
-                obj = MessageQueue.recv(self.local_socket, timeout)
+                obj = self._recv_overflow(timeout)
         elif self._is_remote_reader:
             obj = MessageQueue.recv(self.remote_socket, timeout)
         else:
             raise RuntimeError("Only readers can dequeue")
         return obj
+
+    def _recv_overflow(self, timeout: float | None) -> Any:
+        """Receive an overflowed message over the local socket; a shutdown
+        (cancel ping) ends the wait as it does for the shared-memory read, so
+        a writer that died after flagging the overflow cannot hold the reader
+        until its timeout."""
+        cond = self._spin_condition
+        # Every local reader is built with the reader side of a SpinCondition.
+        assert cond is not None and cond.is_reader
+        poller = zmq.Poller()
+        poller.register(self.local_socket, zmq.POLLIN)
+        poller.register(cond.read_cancel_socket, zmq.POLLIN)
+        timeout_ms = None if timeout is None else int(timeout * 1000)
+        events = dict(poller.poll(timeout=timeout_ms))
+        if self.local_socket in events:
+            recv, *recv_oob = self.local_socket.recv_multipart(copy=False)
+            return pickle.loads(recv, buffers=recv_oob)
+        if self.shutting_down or cond.read_cancel_socket in events:
+            raise RuntimeError("cancelled")
+        raise TimeoutError
 
     @staticmethod
     def recv(socket: zmq.Socket, timeout: float | None) -> Any:

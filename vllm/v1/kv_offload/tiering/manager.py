@@ -22,9 +22,10 @@ Key Design Principles:
 
 import time
 from collections import defaultdict
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
+from typing import Any
 
 import numpy as np
 
@@ -40,7 +41,11 @@ from vllm.v1.kv_offload.base import (
     RequestOffloadingContext,
 )
 from vllm.v1.kv_offload.cpu.common import CPULoadStoreSpec
-from vllm.v1.kv_offload.cpu.manager import CPUOffloadingManager
+from vllm.v1.kv_offload.cpu.manager import (
+    CPUOffloadingManager,
+    GroupedCPUOffloadingManager,
+    ssd_snapshot,
+)
 from vllm.v1.kv_offload.cpu.shared_offload_region import SharedOffloadRegion
 from vllm.v1.kv_offload.tiering.base import (
     JobId,
@@ -102,6 +107,12 @@ class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
         ``view[b]``.
         """
         return self._kv_memoryview
+
+    def pool_bytes(self) -> tuple[int, int]:
+        """(capacity, in-use) bytes of the CPU pool across all workers."""
+        row = self._mmap_region._row_stride
+        used = self._num_blocks - self._get_num_free_blocks()
+        return self._num_blocks * row, used * row
 
     def shutdown(self) -> None:
         super().shutdown()
@@ -645,6 +656,38 @@ class TieringOffloadingManager(OffloadingManager):
             if queue.latest_only
         )
 
+    def tier_snapshot(self) -> dict[str, int]:
+        capacity, used = self.primary_tier.pool_bytes()
+        # An ungrouped CPU row holds every KV group, so it is not split by kind.
+        return {
+            "region_bytes": capacity,
+            "allocated_main_bytes": used,
+            "allocated_state_bytes": 0,
+            "allocated_draft_bytes": 0,
+            **ssd_snapshot(self.ssd_caches()),
+            **{
+                f"revolta_fs_enabled_{name}": int(reason is None)
+                for name, reason in self.revolta_fs_disabled().items()
+            },
+        }
+
+    def revolta_fs_disabled(self) -> dict[str, str | None]:
+        """Disable reason (None while enabled) per revolta_fs tier, named by
+        its secondary tier config position."""
+        tiers: Sequence[Any] = self.secondary_tiers
+        return {
+            f"tier{i}": tier.disabled_reason
+            for i, tier in enumerate(tiers)
+            if tier.tier_type == "revolta_fs"
+        }
+
+    def ssd_caches(self) -> list:
+        return [
+            cache
+            for tier in self.secondary_tiers
+            if (cache := getattr(tier, "_cache", None)) is not None
+        ]
+
     def delayed_write_stats(self) -> dict[str, dict[str, int]]:
         return {tier.tier_type: q.summary() for tier, q in self._delayed.items()}
 
@@ -746,3 +789,49 @@ class TieringOffloadingManager(OffloadingManager):
             bounded(tier.shutdown, "tiering-drain")
         # Do not release the primary view while any tier still owns IO.
         bounded(self.primary_tier.shutdown, "tiering-primary-close")
+
+
+class TieringGroupedOffloadingManager(GroupedCPUOffloadingManager):
+    """Grouped manager whose per-group pools are tiering managers."""
+
+    def __init__(
+        self,
+        managers: Mapping[int, TieringOffloadingManager],
+        state_groups: Collection[int],
+    ):
+        super().__init__(managers)
+        self.tiers = managers
+        self.state_groups = frozenset(state_groups)
+
+    def tier_snapshot(self) -> dict[str, int]:
+        """Store-state byte fields: per-kind CPU pool use and SSD tier use."""
+        snapshot = {
+            "region_bytes": 0,
+            "allocated_main_bytes": 0,
+            "allocated_state_bytes": 0,
+            "allocated_draft_bytes": 0,
+        }
+        caches: dict[int, Any] = {}
+        for group, manager in self.tiers.items():
+            capacity, used = manager.primary_tier.pool_bytes()
+            kind = "state" if group in self.state_groups else "main"
+            snapshot["region_bytes"] += capacity
+            snapshot[f"allocated_{kind}_bytes"] += used
+            caches.update((id(c), c) for c in manager.ssd_caches())
+        return {
+            **snapshot,
+            **ssd_snapshot(caches.values()),
+            **{
+                f"revolta_fs_enabled_{name}": int(reason is None)
+                for name, reason in self.revolta_fs_disabled().items()
+            },
+        }
+
+    def revolta_fs_disabled(self) -> dict[str, str | None]:
+        """One entry per config position; a disabled group's reason wins."""
+        reasons: dict[str, str | None] = {}
+        for manager in self.tiers.values():
+            for name, reason in manager.revolta_fs_disabled().items():
+                if reasons.get(name) is None:
+                    reasons[name] = reason
+        return reasons

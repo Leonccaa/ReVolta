@@ -1,19 +1,22 @@
-# Hy4-flash (validation support)
+# Hy4-flash
 
-This page shows how to serve [tencent/Hy4-flash](https://huggingface.co/tencent/Hy4-flash) as a text-only model on four V100 32 GB GPUs.
+This page shows how to serve [tencent/Hy4-flash](https://huggingface.co/tencent/Hy4-flash) on four V100 32 GB GPUs, with text, image and video input.
 
-**Status.** Hy4-flash has validation support: it was validated once, in 0.2.0rc13, and its model code ships unchanged in 0.2.0. The 0.2.0 release tests did not run it, and the engine and the shared quantized-MoE kernels changed after 0.2.0rc13. Later versions are not guaranteed to keep it working. All measurements on this page come from 0.2.0rc13.
+**Status.** Supported from 0.2.1rc2: AWQ and NVFP4 checkpoints, TP4 with decode context parallelism over the four GPUs (DCP4), contexts up to 512K tokens, an INT8 MLA KV cache kept in a host-memory pool (Host KV), prefix caching with optional SSD persistence, DFly2 speculative decoding, and image and video input. Speed and memory figures come from 0.2.1 release candidates on four V100 32 GB PCIe GPUs; the KL and top-1 quality figures come from 0.2.0rc13.
 
-Not supported: image and video input, the checkpoint's DFly2 draft layers (skipped at load), pipeline parallelism, and GPU counts other than four.
+Not supported: BF16 weights (the BF16 checkpoint does not fit in four V100 32 GB GPUs), pipeline parallelism, and GPU counts other than four.
 
 ## Checkpoints
 
-| Checkpoint | Format | Weights per GPU | Quality vs BF16: KL ↓ / top-1 ↑ | Status |
-| --- | --- | ---: | ---: | --- |
-| [leoncca/Hy4-flash-AWQ-g32](https://huggingface.co/leoncca/Hy4-flash-AWQ-g32) (revision `6a6ab55577a64d74426696f78a847491b5a127d6`) **(recommended)** | 4-bit AWQ g32 routed experts; FP8 Engram tables; other weights 16-bit | 25.5 GiB | 0.123 / 92.2% | Serving, long-context and quality checks passed |
-| [atakans/Hy4-flash-NVFP4](https://huggingface.co/atakans/Hy4-flash-NVFP4) (revision `922cbf11f2abf547951d22eabc76b876f2a9d03b`) | ModelOpt NVFP4 routed experts, shared experts and first dense layer; FP8 Engram tables | 23.9 GiB | 0.244 / 88.6% | Loads and serves; lower quality than AWQ |
+| Checkpoint | Format | Status |
+| --- | --- | --- |
+| [leoncca/Hy4-flash-AWQ-g32](https://huggingface.co/leoncca/Hy4-flash-AWQ-g32) **(recommended)** | 4-bit AWQ g32 routed experts; FP8 Engram tables; other weights 16-bit; vision tower BF16 (runs in FP16) | Release tests passed: serving, long context, quality, Host KV, prefix cache, SSD restart, image and video input |
+| [atakans/Hy4-flash-NVFP4](https://huggingface.co/atakans/Hy4-flash-NVFP4) | ModelOpt NVFP4 routed experts, shared experts and first dense layer; FP8 Engram tables | Serving, quality, image and video checks passed; lower quality than AWQ |
+| [AngelSlim/Hy4-flash-DFly2-B6](https://huggingface.co/AngelSlim/Hy4-flash-DFly2-B6) | DFly2 draft model | Used for speculative decoding with either checkpoint |
 
-Quality is the exact full-vocabulary KL and top-1 agreement on 8,675 teacher-forced positions from 28 held-out English, Chinese, code and math records, against the BF16 parent. V100 has no FP4 units, so NVFP4 weights run as W4A16 (FP16 activations; the checkpoint's activation scales are not used).
+V100 has no FP4 units, so NVFP4 weights run as W4A16 (FP16 activations; the checkpoint's activation scales are not used). The checkpoints' built-in DFly2 draft layers are skipped at load; speculative decoding uses the separate draft model above.
+
+Quality against the BF16 parent (exact full-vocabulary KL and top-1 agreement on 8,675 teacher-forced positions from 28 held-out English, Chinese, code and math records, measured on 0.2.0rc13): AWQ KL 0.123 / top-1 92.2%, NVFP4 KL 0.244 / top-1 88.6%. On 0.2.1 candidates a smaller teacher-forced check (4,071 positions, top-1 against the BF16 parent) gave 0.71 for AWQ and 0.67 for NVFP4, the same as earlier builds.
 
 The Engram tables stay in pinned host memory: about 60 GiB in total, split across the four ranks.
 
@@ -21,51 +24,94 @@ The Engram tables stay in pinned host memory: about 60 GiB in total, split acros
 
 <a id="default-configuration"></a>
 
-The default setup is the AWQ g32 checkpoint with an FP8 attention KV cache, decode context parallelism over the four GPUs (DCP4, up to 512K tokens) and thinking on.
+The recommended setup is the AWQ checkpoint with an INT8 MLA KV cache in the Host KV pool, DCP4, 512K tokens, up to eight concurrent requests, DFly2, and image and video input enabled.
 
 ```bash
-hf download leoncca/Hy4-flash-AWQ-g32 \
-  --revision 6a6ab55577a64d74426696f78a847491b5a127d6 --local-dir /data/revolta/models/hy4-flash-awq-g32
+hf download leoncca/Hy4-flash-AWQ-g32 --local-dir /data/revolta/models/hy4-flash-awq-g32
+hf download AngelSlim/Hy4-flash-DFly2-B6 --local-dir /data/revolta/models/hy4-flash-dfly2-b6
 
-export VLLM_USE_V2_MODEL_RUNNER=0 VLLM_SM70_QUANT_BACKEND=turbomind
-export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 vllm serve /data/revolta/models/hy4-flash-awq-g32 --served-model-name hy4-flash \
   --tensor-parallel-size 4 --decode-context-parallel-size 4 \
-  --dtype half --kv-cache-dtype fp8_ds_mla \
-  --max-model-len 524288 --max-num-batched-tokens 2048 --max-num-seqs 4 \
-  --enable-chunked-prefill --no-disable-hybrid-kv-cache-manager --enable-prefix-caching \
-  --gpu-memory-utilization 0.95 --enable-prompt-tokens-details \
+  --dtype half \
+  --max-model-len 524288 --gpu-memory-utilization 0.95 \
+  --enable-prompt-tokens-details --shutdown-timeout 20 \
+  --speculative-config '{"method":"dfly2","model":"/data/revolta/models/hy4-flash-dfly2-b6"}' \
+  --kernel-config '{"long_context_kv":{"enabled":true,"host_store_gib":48,"prefill_gather":"passes","staged_writethrough":false}}' \
+  --kv-transfer-config '{"kv_connector":"OffloadingConnector","kv_role":"kv_both","kv_connector_extra_config":{"cpu.draft_offload":"window"}}' \
   --reasoning-parser hy_v4 --tool-call-parser hy_v4 --enable-auto-tool-choice
 ```
+
+In a container, give `--shm-size` at least the Host KV pool plus some margin (64g for the 48 GiB pool above).
+
+No environment variables are needed. When `vllm serve` starts on four V100 GPUs with `--tensor-parallel-size 4` and `--dtype half`, the ReVolta profile sets the tuned Hy4-flash values for both checkpoints, unless you set them yourself:
+
+| Name | Value | Effect |
+| --- | --- | --- |
+| `VLLM_SM70_QUANT_BACKEND` | `turbomind` | Quantized linear layers use the TurboMind kernels. Not set when you set the switch for your checkpoint format yourself (`VLLM_SM70_AWQ_TURBOMIND` or `VLLM_SM70_NVFP4_TURBOMIND`). |
+| `VLLM_V2_CUDAGRAPH_MEM_MIB` | `384` | GPU memory reserved for CUDA graphs, measured for this launch. |
+| `OMP_NUM_THREADS` | `4` | CPU threads per GPU worker; without it vLLM uses one. |
+| `TOKENIZERS_PARALLELISM` | `false` | Same as the release image. |
+| `PYTORCH_CUDA_ALLOC_CONF`, `PYTORCH_ALLOC_CONF` | `expandable_segments:True` | Set only when neither is set and the KV connector is safe for expandable segments (`OffloadingConnector` is). `NCCL_GRAPH_REGISTER` is then set to `0`. |
+
+The profile also fills in these launch options when you leave them out: `--enable-prefix-caching`, `--max-num-seqs 8` and `--max-num-batched-tokens 2048` (the last only while chunked prefill, on by default, stays on). It applies them to `vllm serve` only. Pass an option to choose another value.
+
+The profile applies these values to the default single-node launch, where `vllm serve` starts its GPU workers as local processes. Offline use through the `LLM` class does not get them, and a Ray deployment uses the environment its worker processes were started with; export the values there.
+
+The release image sets `CUDA_DEVICE_ORDER=PCI_BUS_ID`; the profile does not set it. On a node with other GPUs besides the four V100s, select the V100s in `CUDA_VISIBLE_DEVICES` by UUID (from `nvidia-smi -L`) rather than by index.
+
+A value you export takes precedence. The startup log line `ReVolta profile {"enabled": true, ...}` lists the audited settings with their values and sources (`profile` or `environment`). See [Environment settings](configuration.md#environment-settings).
 
 - **Sampling** follows the official recommendation (`temperature=0.9`, `top_p=1.0`). The server reads these values from the checkpoint's `generation_config.json`, so requests that do not set them use them.
 - **Thinking** is on by default. Set it per request in `chat_template_kwargs` (with the OpenAI SDK, through `extra_body`):
     - `reasoning_effort`: `"high"` (default, thinking on), `"no_think"` (direct answer) or `"max"`. The chat template accepts `"max"`, but the official model card documents only the first two, and ReVolta has not tested it. The template rejects any other value.
     - `preserved_thinking`: whether earlier turns keep their reasoning in the prompt. When unset, it is `false` without tools and `true` with tools.
-- **KV cache.** `fp8_ds_mla` stores the attention cache as E4M3 with one FP32 scale per 128 values; the RoPE part stays FP16. On the held-out set it matched the FP16 cache (KL 0.1232 against 0.1236). Leave the option out to use an FP16 cache.
-- **DCP4** splits the main KV cache of the sparse MLA layers across the four GPUs instead of keeping a full copy on each one; the sliding-window layers keep their KV on every GPU. The pool grows to about 1.34 M tokens and short-context decode is about 5% slower. DCP also requires TP4, DCP2 or DCP4 and no speculative decoding. For the fastest single-request decode at up to 256K tokens, drop `--decode-context-parallel-size 4` and set `--max-model-len 262144`.
-- **`expandable_segments`** keeps the allocator from holding fragmented warm-up buffers; on the 0.2.0rc13 release image it raised the KV pool by about 30% with unchanged speed.
-- **NVFP4 checkpoint.** Also set `export VLLM_SM70_NVFP4_TURBOMIND=1`.
+- **KV cache.** On four V100 GPUs with TP4 and `--dtype half`, Hy4-flash uses `int8_ds_mla` when `--kv-cache-dtype` is left out or set to `auto`. It stores the 512-wide sparse MLA latent as INT8 with one FP32 scale per 128 values; the RoPE part stays FP16. The 128-wide index is stored separately as INT8 codes with one FP32 scale per key, controlled by `kernel_config.qsa_index_int8` (on by default). Pass `--kv-cache-dtype float16` for an FP16 cache or `--kv-cache-dtype fp8_ds_mla` for E4M3. Prefixes saved to the SSD tier with an explicit `int8_ds_mla` setting stay valid.
+- **Host KV.** With `long_context_kv` enabled, the main KV of long requests lives in a pinned host-memory pool (`host_store_gib`, split across the four ranks) and the GPUs keep only the pages each step needs. This is what makes 512K tokens with eight requests fit beside the weights: on the AWQ checkpoint the GPU KV budget is about 1 GiB per GPU, while the 48 GiB host pool holds about 6.2 M tokens. Decode speed is the same as with the KV on the GPUs. See [Host KV](host-kv.md).
+- **Prefix cache and SSD.** Prefix caching covers GPU KV and the Host KV pool, including image prompts (the image content is part of the cache key). The SSD tier (`host_kv.ssd` in `kv_connector_extra_config`) is optional and keeps prefixes across restarts; see [KV offload](kv-offload.md). Keep `--shutdown-timeout 20` when you enable it: with the default of 0 the server skips the final write-back of pending pages at shutdown, and those pages miss after a restart.
+- **DCP4** splits the main KV cache of the sparse MLA layers across the four GPUs; the sliding-window layers keep their KV on every GPU. DCP requires TP4 and DCP2 or DCP4. DFly2 is the only speculative method supported with DCP.
+- **DFly2** drafts with the separate draft model. It honors `--enforce-eager` and `cudagraph_mode=NONE`.
+- **Model runner.** Hy4-flash runs on Model Runner V2, which is selected automatically; setting `VLLM_USE_V2_MODEL_RUNNER=0` stops the server at startup.
+- **NVFP4 checkpoint.** Use the same command with the NVFP4 checkpoint path.
+
+### Image and video input
+
+The recommended command enables image and video input with the [out-of-the-box defaults](multimodal.md#defaults-and-overrides): up to 16 images and one video per request, 1,048,576 pixels per image as on Qwen3.8 Flash-Next, 16 sampled video frames, and a video pixel budget of 12,582,912 pixels (about 12,288 visual tokens; one visual token covers about 1,024 pixels). The startup memory profile uses the same limits. Image and video tokens get 3D MRoPE positions in the language model, and DFly2 drafts with the same positions.
+
+The image default was previously the checkpoint's 4,194,304 pixels. Small text in large images can now be blurrier; crop the relevant region, or restore the previous budget with `--mm-processor-kwargs '{"images_kwargs": {"max_pixels": 4194304}}'`. Earlier versions needed `--limit-mm-per-prompt '{"image":16,"video":1}'`, `--media-io-kwargs` and `--mm-processor-kwargs` for these limits; they are now the defaults, and existing settings keep working.
+
+Per-request `mm_processor_kwargs` are rejected unless the server is started with `--trust-request-mm-kwargs`, so clients cannot raise these limits. See [Multimodal input limits](multimodal.md).
+
+For text-only serving, add `--limit-mm-per-prompt '{"image":0,"video":0}'`. This added about 0.3 GiB of GPU KV budget per GPU (0.97 to 1.28 GiB on AWQ, measured with the previous 4,194,304-pixel image default), and short-request decode with the AWQ checkpoint was about 5% faster.
 
 ## Measurements
 
 <a id="measured-on-four-v100-32-gb-gpus"></a>
 
-0.2.0rc13 release image, AWQ checkpoint, four V100 32 GB GPUs, TP4, 200 W per GPU, FP8 KV cache, CUDA graphs for decode, `expandable_segments` on. The 122K-token rows and the needle checks come from development builds of the same code without `expandable_segments`.
+0.2.1 release candidates, four V100 32 GB PCIe GPUs, the recommended launch above with the AWQ checkpoint. The 128K decode, SSD and NVFP4 rows come from an earlier 0.2.1 candidate with the same launch (the SSD row with the SSD tier added); the other rows come from the candidate just before 0.2.1rc2.
 
-| | DCP1 (256K) | DCP4 (512K, default) |
-| --- | ---: | ---: |
-| GPU KV pool | 374,076 tokens | 1,343,083 tokens |
-| Decode, one request | 28.8 tok/s | 27.3 tok/s |
-| Decode, four requests (total) | 88.7 tok/s | 84.7 tok/s |
-| Time to first token, 2K / 7.2K prompt | 2.3 / 6.9 s (about 940 / 1,050 tok/s) | 2.2 / 6.0 s (about 990 / 1,210 tok/s) |
-| 122K-token prompt: first request / decode | 163 s (about 750 tok/s) / 40.7 ms per token | 140 s (about 870 tok/s) / 38.8 ms per token |
+| | AWQ |
+| --- | ---: |
+| Time to first token, 32K / 128K prompt | 20.3 s / 83.8 s (about 1,600 / 1,560 tok/s) |
+| Decode, one 128K request | 46.4 tok/s |
+| Decode, short requests: 1 / 4 / 8 concurrent (total) | 52.6 / 126.1 / 175.5 tok/s |
+| Eight 32K requests at once (wall time) | 271 s |
+| Prefix hit after restart from SSD, 128K prompt | 130,816 tokens cached, request done in 4.3 s |
 
-A needle-retrieval check passed at 16K, 65K, 122K and 256K tokens with DCP1, and at 16K, 122K and 307K tokens with DCP4. Prefill of very long prompts is slow: a 256K-token prompt took about 30 minutes with DCP1.
+The NVFP4 checkpoint decodes a 128K request at 45.7 tok/s and eight short requests at 167.8 tok/s in total; its time to first token (35.4 s at 32K) was measured before the sliding-window prefill kernel landed and has not been measured again since.
 
-DCP4 changes the attention accumulation order. On the held-out set its KL was 0.125 against 0.123 without DCP, with the same top-1 agreement.
+**GPU memory with image and video input.** Measured with the previous 4,194,304-pixel image default. With eight concurrent requests at the limits above (each with 16 images of 2048 × 2048 pixels or one 1080p video), the highest per-GPU use while serving (as reported by `nvidia-smi`, after the startup memory profile) was 32,084 MiB for AWQ (684 MiB free) and 32,272 MiB for NVFP4 (496 MiB free), with no out-of-memory errors. The same AWQ launch in text-only mode peaked at 31,572 MiB while serving. The startup memory profile briefly reaches about 32,480 MiB.
+
+## Known limits
+
+- Four V100 GPUs only (TP4 + DCP4); BF16 weights do not fit.
+- Long prefill is slow compared with decode: a 128K-token prompt takes about 84 s before the first token.
+- GPU memory headroom is thin when many large images or videos arrive together (see above). Lower `--gpu-memory-utilization` if you raise the multimodal limits.
+- `reasoning_effort: "max"` is untested.
 
 ## See also
 
+- [Host KV](host-kv.md)
+- [KV offload](kv-offload.md)
+- [Multimodal input limits](multimodal.md)
 - [Support and known limits](known-limits.md)
 - [Configuration reference](configuration.md)

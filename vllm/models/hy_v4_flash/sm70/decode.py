@@ -5,6 +5,7 @@
 
 import torch
 
+from vllm.models.qwen4_exp.nvidia.ops.qsa_index_codec import store_index_int8_row
 from vllm.triton_utils import tl, triton
 
 
@@ -20,8 +21,10 @@ def gather_decode_group(
     ring_table_stride,
     ring_page_stride,
     ring_row_stride,
+    group_axis_stride,
     RATIO: tl.constexpr,
     DIM: tl.constexpr,
+    RING: tl.constexpr,
 ):
     row = tl.program_id(0)
     length = tl.load(Lengths + row)
@@ -31,41 +34,40 @@ def gather_decode_group(
     d = tl.arange(0, DIM)
     ring_id = tl.load(RingTable + row * ring_table_stride, close, other=0)
     base = Ring + ring_id.to(tl.int64) * ring_page_stride
+    # The ring is addressed by absolute position; whole groups stay contiguous.
+    first = (length - RATIO) % RING
     current = tl.load(Keys + row * DIM + d, close, other=0).to(tl.float32)
     saved = tl.load(
-        base + member[:, None] * ring_row_stride + d[None, :],
+        base + (first + member[:, None]) * ring_row_stride + d[None, :],
         close & (member[:, None] < RATIO - 1),
         other=0,
     )
     raw = tl.where(member[:, None] == RATIO - 1, current[None, :], saved)
     tl.store(Raw + (row * RATIO + member[:, None]) * DIM + d[None, :], raw)
-    first_position = tl.load(base + DIM, close, other=0).to(tl.int64)
-    tl.store(GroupPositions + row, first_position)
+    for axis in tl.static_range(3):
+        first_position = tl.load(
+            base + first * ring_row_stride + DIM + axis, close, other=0
+        ).to(tl.int64)
+        tl.store(GroupPositions + axis * group_axis_stride + row, first_position)
 
 
 @triton.jit
 def store_decode_group(
-    Keys,
-    Positions,
     Pooled,
     Lengths,
     Slots,
     PoolTable,
-    RingTable,
     Pool,
-    Ring,
     pool_table_stride,
-    ring_table_stride,
     pool_page_stride,
     pool_row_stride,
-    ring_page_stride,
-    ring_row_stride,
     RATIO: tl.constexpr,
     DIM: tl.constexpr,
     PAGE: tl.constexpr,
     PAGES_PER_BLOCK: tl.constexpr,
     WORLD: tl.constexpr = 1,
     RANK: tl.constexpr = 0,
+    INT8: tl.constexpr = False,
 ):
     row = tl.program_id(0)
     if tl.load(Slots + row) >= 0:
@@ -82,13 +84,41 @@ def store_decode_group(
             physical = block * PAGES_PER_BLOCK + page % PAGES_PER_BLOCK
             pool_dst = Pool + physical.to(tl.int64) * pool_page_stride
             pool_dst += (group % PAGE) * pool_row_stride
-            tl.store(pool_dst + d, tl.load(Pooled + row * DIM + d))
-        elif member != RATIO - 1:
-            ring_id = tl.load(RingTable + row * ring_table_stride)
-            ring_dst = Ring + ring_id.to(tl.int64) * ring_page_stride
-            ring_dst += member * ring_row_stride
-            tl.store(ring_dst + d, tl.load(Keys + row * DIM + d).to(tl.float32))
-            tl.store(ring_dst + DIM, tl.load(Positions + row).to(tl.float32))
+            key = tl.load(Pooled + row * DIM + d)
+            if INT8:
+                store_index_int8_row(pool_dst, d, key)
+            else:
+                tl.store(pool_dst + d, key)
+
+
+@triton.jit
+def store_ring_keys(
+    Keys,
+    RopePositions,
+    Lengths,
+    Slots,
+    RingTable,
+    Ring,
+    ring_table_stride,
+    ring_page_stride,
+    ring_row_stride,
+    rope_axis_stride,
+    DIM: tl.constexpr,
+    RING: tl.constexpr,
+):
+    """Every key enters the position-addressed ring, closing members included:
+    a rejected verify tail can reopen a group closed in the same block."""
+    row = tl.program_id(0)
+    if tl.load(Slots + row) >= 0:
+        logical = tl.load(Lengths + row) - 1
+        d = tl.arange(0, DIM)
+        ring_id = tl.load(RingTable + row * ring_table_stride)
+        ring_dst = Ring + ring_id.to(tl.int64) * ring_page_stride
+        ring_dst += (logical % RING) * ring_row_stride
+        tl.store(ring_dst + d, tl.load(Keys + row * DIM + d).to(tl.float32))
+        for axis in tl.static_range(3):
+            position = tl.load(RopePositions + axis * rope_axis_stride + row)
+            tl.store(ring_dst + DIM + axis, position.to(tl.float32))
 
 
 @triton.jit

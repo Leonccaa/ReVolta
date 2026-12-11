@@ -18,6 +18,7 @@ import vllm.models.qwen4_exp.common.ple as ple_common
 import vllm.models.qwen4_exp.nvidia.ple_layer as ple_module
 from tests.utils import set_lazy_env
 from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.model_executor.kernels.ple.ngram import Sm70PLENgramCapability
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
 from vllm.model_executor.model_loader.utils import device_loading_context
 from vllm.models.qwen4_exp.common.ple import (
@@ -42,6 +43,7 @@ from vllm.models.qwen4_exp.nvidia.ple_layer import (
     Qwen4ExpPinnedHostEmbedding,
     Qwen4ExpPLEFp8EmbeddingMethod,
     Qwen4ExpPLELayer,
+    Qwen4ExpPLEPinnedHostMethod,
     _get_ple_embedding_quant_method,
 )
 
@@ -316,28 +318,38 @@ def test_configured_host_share_is_checked_once_before_the_ranks_start(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     gib = 1024**3
-    ple_config = SimpleNamespace(ple_layer_ids=[1])
+    ple_config = SimpleNamespace(
+        ple_layer_ids=[1],
+        ple_offload_embedding=True,
+        ple_embedding_dtype="float8_e4m3fn",
+        ngram_size=2,
+        heads_per_ngram=1,
+        ngram_vocab_size_base=20_000_000,
+        make_ngram_vocab_size_divisible_by=128,
+        ple_embed_dim=1024,
+    )
+    runtime = SimpleNamespace(
+        model_config=SimpleNamespace(hf_text_config=ple_config, dtype=torch.float16),
+        kernel_config=SimpleNamespace(ple_disk_cascade_active=False),
+        parallel_config=SimpleNamespace(tensor_parallel_size=2),
+        quant_config=None,
+    )
     set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_GIB", "6")
     set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB", None)
-    monkeypatch.setattr(ple_common, "total_host_bytes", lambda: 30 * gib)
+    monkeypatch.setattr(ple_common, "numa_host_memory", lambda **_: None)
+    monkeypatch.setattr(ple_common, "total_host_bytes", lambda *_: 30 * gib)
     monkeypatch.setattr(
         ple_common, "cgroup_host_memory", lambda **_: (None, None), raising=False
     )
     # 30 GiB host, 7.5 GiB reserve: two ranks of 6 GiB need 19.5 GiB available.
-    monkeypatch.setattr(ple_common, "available_host_bytes", lambda: int(19.5 * gib))
-    check_ple_host_share(ple_config, ranks_sharing_host=2)
-    monkeypatch.setattr(ple_common, "available_host_bytes", lambda: 19 * gib)
-    warnings = []
-    monkeypatch.setattr(
-        ple_common.logger, "warning", lambda msg, *args: warnings.append(msg % args)
-    )
-    # HOST_GIB is a cap; preflight cannot reject a smaller actual table.
-    check_ple_host_share(ple_config, ranks_sharing_host=2)
-    assert len(warnings) == 1
-    assert "PLE configured upper bound 12.0 GiB" in warnings[0]
+    monkeypatch.setattr(ple_common, "available_host_bytes", lambda *_: int(19.5 * gib))
+    check_ple_host_share(ple_config, ranks_sharing_host=2, config=runtime)
+    monkeypatch.setattr(ple_common, "available_host_bytes", lambda *_: 19 * gib)
+    with pytest.raises(RuntimeError, match="PLE configured upper bound 12.0 GiB"):
+        check_ple_host_share(ple_config, ranks_sharing_host=2, config=runtime)
     # A smaller reserve makes room again.
     set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB", "4")
-    check_ple_host_share(ple_config, ranks_sharing_host=2)
+    check_ple_host_share(ple_config, ranks_sharing_host=2, config=runtime)
 
     # Nothing to check: models without PLE, a derived share, an unknown host.
     set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB", None)
@@ -345,8 +357,8 @@ def test_configured_host_share_is_checked_once_before_the_ranks_start(
     set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_GIB", None)
     check_ple_host_share(ple_config, ranks_sharing_host=2)
     set_lazy_env(monkeypatch, "VLLM_QWEN4EXP_PLE_HOST_GIB", "6")
-    monkeypatch.setattr(ple_common, "available_host_bytes", lambda: None)
-    check_ple_host_share(ple_config, ranks_sharing_host=2)
+    monkeypatch.setattr(ple_common, "available_host_bytes", lambda *_: None)
+    check_ple_host_share(ple_config, ranks_sharing_host=2, config=runtime)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA pinned memory")
@@ -369,6 +381,7 @@ def test_derived_host_share_cut_by_the_host_goes_to_the_disk_tier(
 ) -> None:
     _patch_tp(monkeypatch, rank=0, world_size=1)
     _patch_cascade(monkeypatch, host_bytes=None)
+    monkeypatch.setattr(ple_module, "numa_host_memory", lambda: None)
     monkeypatch.setattr(ple_module, "available_host_bytes", lambda: 3 * 8)
     monkeypatch.setattr(ple_module, "total_host_bytes", lambda: 32 * 1024**3)
     monkeypatch.setattr(ple_module, "ple_host_reserve_bytes", lambda total: 0)
@@ -379,6 +392,48 @@ def test_derived_host_share_cut_by_the_host_goes_to_the_disk_tier(
     with set_current_vllm_config(VllmConfig()):
         layer.materialize_tables()
     assert (layer._device_rows, layer._host_rows, layer._disk_rows) == (6, 3, 7)
+
+
+def test_pinned_host_ple_holds_unquantized_rows_in_the_model_dtype(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_tp(monkeypatch, rank=0, world_size=1)
+    with set_current_vllm_config(VllmConfig()):
+        layer = Qwen4ExpPinnedHostEmbedding(
+            num_embeddings=8,
+            embedding_dim=8,
+            params_dtype=torch.float16,
+            padding_size=8,
+            prefix="model.layers.2.ple.ngram_embedding",
+            quant_method=None,
+        )
+        assert isinstance(layer.quant_method, Qwen4ExpPLEPinnedHostMethod)
+        assert layer.weight_scale is None
+        assert layer._output_dtype == torch.float16
+        # Two bytes per value: a host budget of three rows holds three rows.
+        monkeypatch.setattr(ple_module, "ple_host_budget_bytes", lambda: 3 * 8 * 2)
+        placement = layer._plan_placement(torch.device("cpu"))
+    assert (placement.vram_rows, placement.host_rows) == (5, 3)
+
+    # The CPU stands in for the device tier; materialize_tables keeps them.
+    layer.ple_device_table = torch.empty((5, 8), dtype=torch.float16)
+    layer.ple_host_storage = torch.empty((3, 8), dtype=torch.float16)
+    layer._device_rows, layer._host_rows = 5, 3
+    checkpoint = torch.randn(8, 8).bfloat16()
+    assert layer.load_shard(checkpoint, checkpoint_start=0, tp_start=0, tp_end=8)
+    expected = checkpoint.to(torch.float16)
+    table = torch.cat([layer.ple_device_table, layer.ple_host_storage])
+    assert torch.equal(table, expected)
+    ids = torch.tensor([7, 0, 4, 5])
+    assert torch.equal(F.embedding(ids, table), expected[ids])
+
+    with pytest.raises(ValueError, match="dtype mismatch"):
+        layer.load_shard(
+            checkpoint.to(torch.float8_e4m3fn),
+            checkpoint_start=0,
+            tp_start=0,
+            tp_end=8,
+        )
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -1423,6 +1478,7 @@ def test_ngram_cpu_small_ids_match_torch_with_eos_and_padding(
 ) -> None:
     module = Qwen4ExpNGramEmbedding.__new__(Qwen4ExpNGramEmbedding)
     nn.Module.__init__(module)
+    module._sm70_ple_ngram = Sm70PLENgramCapability()
     module.ngram_size = 3
     module.heads_per_ngram = 8
     module.ngram_heads = 16

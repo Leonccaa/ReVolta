@@ -16,7 +16,12 @@ from vllm.models.deepseek_v4.sm70.indexer import (
     _RELU_BLOCK_N,
     _relu_weight_headsum,
 )
-from vllm.triton_utils import tl, triton
+from vllm.models.qwen4_exp.common.qsa_index_codec import (
+    dequantize_qsa_index_int8,
+    encode_qsa_index_int8,
+)
+from vllm.models.qwen4_exp.nvidia.ops.qsa_index_codec import load_index_int8_scale
+from vllm.triton_utils import tl, tldevice, triton
 
 _INDEX_PREFILL_GROUP_TILE = 65536
 _INDEX_PREFILL_GEMM_BUDGET = _PREFILL_TILE_MB * 2**18
@@ -25,12 +30,17 @@ _INDEX_PREFILL_GEMM_BUDGET = _PREFILL_TILE_MB * 2**18
 @triton.jit
 def load_main_kv(kb, d, r, live, LATENT: tl.constexpr):
     k = tl.load(kb[:, None] + d[None, :], live[:, None], other=0)
-    if kb.dtype.element_ty == tl.uint8:
-        # vLLM fp8_ds_mla layout with an FP16 RoPE tail on SM70.
+    if kb.dtype.element_ty == tl.uint8 or kb.dtype.element_ty == tl.int8:
+        # fp8_ds_mla / int8_ds_mla: 128-wide groups with FP32 scales, then an
+        # FP16 RoPE tail.
         groups: tl.constexpr = LATENT // 128
         scales = (kb + LATENT).to(tl.pointer_type(tl.float32))
         scale = tl.load(scales[:, None] + tl.arange(0, groups), live[:, None], other=0)
-        decoded = fp8_e4m3fn_bits_to_fp32_bitcast(k).reshape((kb.shape[0], groups, 128))
+        if kb.dtype.element_ty == tl.uint8:
+            decoded = fp8_e4m3fn_bits_to_fp32_bitcast(k)
+        else:
+            decoded = k.to(tl.float32)
+        decoded = decoded.reshape((kb.shape[0], groups, 128))
         k = (decoded * scale[:, :, None]).reshape(k.shape).to(tl.float16)
         rope = (kb + LATENT + groups * 4).to(tl.pointer_type(tl.float16))
     else:
@@ -39,19 +49,35 @@ def load_main_kv(kb, d, r, live, LATENT: tl.constexpr):
     return k, kr
 
 
-def pack_fp8_ds_mla_torch(kv_c: torch.Tensor, k_pe: torch.Tensor) -> torch.Tensor:
-    """Torch reference for fp8_ds_mla with an FP16 RoPE tail."""
+def is_ds_mla_cache(cache: torch.Tensor) -> bool:
+    """True for the packed 656-byte rows (FP8 or INT8 latent + FP16 RoPE)."""
+    return cache.dtype in (torch.uint8, torch.int8)
+
+
+def pack_ds_mla_torch(
+    kv_c: torch.Tensor, k_pe: torch.Tensor, dtype: torch.dtype
+) -> torch.Tensor:
+    """Torch reference for fp8_ds_mla (uint8) / int8_ds_mla (int8) rows."""
     groups = kv_c.float().unflatten(-1, (-1, 128))
-    scales = (groups.abs().amax(-1) / 448.0).clamp_min(torch.finfo(torch.float32).tiny)
-    codes = (groups / scales[..., None]).to(torch.float8_e4m3fn).flatten(-2)
+    amax = groups.abs().amax(-1)
+    if dtype == torch.int8:
+        scales = (amax / 127.0).clamp_min(torch.finfo(torch.float32).tiny)
+        codes = (groups / scales[..., None]).round().clamp(-127, 127).to(torch.int8)
+    else:
+        scales = (amax / 448.0).clamp_min(torch.finfo(torch.float32).tiny)
+        codes = (groups / scales[..., None]).to(torch.float8_e4m3fn)
     return torch.cat(
-        (codes.view(torch.uint8), scales.view(torch.uint8), k_pe.view(torch.uint8)),
+        (
+            codes.flatten(-2).view(torch.uint8),
+            scales.view(torch.uint8),
+            k_pe.view(torch.uint8),
+        ),
         dim=-1,
-    )
+    ).view(dtype)
 
 
 @triton.jit
-def _cache_fp8_ds_mla(
+def _cache_ds_mla(
     Latent,
     Rope,
     Cache,
@@ -61,6 +87,7 @@ def _cache_fp8_ds_mla(
     stride_page,
     stride_row,
     PAGE: tl.constexpr,
+    INT8: tl.constexpr,
 ):
     token = tl.program_id(0)
     slot = tl.load(Slots + token)
@@ -72,8 +99,13 @@ def _cache_fp8_ds_mla(
     d = group[:, None] * 128 + tl.arange(0, 128)[None, :]
     values = tl.load(Latent + token * stride_latent + d).to(tl.float32)
     amax = tl.max(tl.abs(values), axis=1)
-    scale = tl.maximum(tl.div_rn(amax, 448.0), 2.0**-126)
-    codes = fp32_to_fp8_e4m3fn_bits(tl.div_rn(values, scale[:, None]))
+    if INT8:
+        scale = tl.maximum(tl.div_rn(amax, 127.0), 2.0**-126)
+        q = tldevice.rint(tl.div_rn(values, scale[:, None]))
+        codes = tl.minimum(tl.maximum(q, -127.0), 127.0).to(tl.int8)
+    else:
+        scale = tl.maximum(tl.div_rn(amax, 448.0), 2.0**-126)
+        codes = fp32_to_fp8_e4m3fn_bits(tl.div_rn(values, scale[:, None]))
     tl.store(row + d, codes)
     tl.store((row + 512).to(tl.pointer_type(tl.float32)) + group, scale)
 
@@ -82,10 +114,10 @@ def _cache_fp8_ds_mla(
     tl.store((row + 528).to(tl.pointer_type(tl.float16)) + r, rope)
 
 
-def cache_fp8_ds_mla(
+def cache_ds_mla(
     kv_c: torch.Tensor, k_pe: torch.Tensor, cache: torch.Tensor, slots: torch.Tensor
 ) -> None:
-    _cache_fp8_ds_mla[(slots.numel(),)](
+    _cache_ds_mla[(slots.numel(),)](
         kv_c,
         k_pe,
         cache,
@@ -95,16 +127,37 @@ def cache_fp8_ds_mla(
         cache.stride(0),
         cache.stride(1),
         cache.shape[1],
+        cache.dtype == torch.int8,
         num_warps=4,
     )
 
 
-def _unpack_fp8_ds_mla_torch(kv: torch.Tensor, latent: int) -> torch.Tensor:
+def encode_index_keys(keys: torch.Tensor, pool_dtype: torch.dtype) -> torch.Tensor:
+    """Rows for an IndexPool page: FP16 keys, or INT8 codes + one FP32 scale.
+
+    INT8 is symmetric per key (absmax / 127), rounded to nearest even.
+    """
+    if pool_dtype != torch.int8:
+        return keys.to(pool_dtype)
+    return encode_qsa_index_int8(keys)
+
+
+def decode_index_keys(rows: torch.Tensor) -> torch.Tensor:
+    """FP32 keys from IndexPool rows of either format."""
+    if rows.dtype != torch.int8:
+        return rows.float()
+    return dequantize_qsa_index_int8(rows)
+
+
+def unpack_ds_mla_torch(kv: torch.Tensor, latent: int) -> torch.Tensor:
     rope_offset = latent + latent // 128 * 4
-    scales = kv[..., latent:rope_offset].view(torch.float32)
-    groups = kv[..., :latent].view(torch.float8_e4m3fn).float().unflatten(-1, (-1, 128))
+    raw = kv.view(torch.uint8)
+    scales = raw[..., latent:rope_offset].view(torch.float32)
+    codes = raw[..., :latent]
+    codes = codes.view(torch.int8 if kv.dtype == torch.int8 else torch.float8_e4m3fn)
+    groups = codes.float().unflatten(-1, (-1, 128))
     kv_c = (groups * scales[..., None]).flatten(-2).to(torch.float16)
-    return torch.cat((kv_c, kv[..., rope_offset:].view(torch.float16)), dim=-1)
+    return torch.cat((kv_c, raw[..., rope_offset:].view(torch.float16)), dim=-1)
 
 
 @triton.jit
@@ -231,8 +284,8 @@ def paged_attention_torch(
         live = torch.arange(indices.shape[1], device=q.device) < counts[start:end, None]
         indices = indices.masked_fill(~live, 0)
         kv = cache[indices // page, indices % page]
-        if cache.dtype == torch.uint8:
-            kv = _unpack_fp8_ds_mla_torch(kv, latent)
+        if is_ds_mla_cache(cache):
+            kv = unpack_ds_mla_torch(kv, latent)
         kv = kv.float().masked_fill(~live[..., None], 0)
         scores = ((q[start:end].float() @ kv.transpose(1, 2)) * scale).masked_fill(
             ~live[:, None, :], -torch.inf
@@ -270,6 +323,7 @@ def _index_scores(
     DECODE: tl.constexpr,
     WORLD: tl.constexpr,
     RANK: tl.constexpr,
+    INT8: tl.constexpr = False,
 ):
     # Weighted ReLU head-sum as in the DeepSeek V4 SM70 indexer, with
     # plain FP16 pages in place of software-decoded FP8 keys.
@@ -295,14 +349,16 @@ def _index_scores(
             other=0,
         )
         page = page * PAGES_PER_BLOCK + logical_page % PAGES_PER_BLOCK
-        k = tl.load(
+        key_rows = (
             Pool
             + page[:, None].to(tl.int64) * stride_pool_p
             + (g % PAGE)[:, None] * stride_pool_g
-            + d[None, :],
-            g[:, None] < upper,
-            other=0,
         )
+        k = tl.load(key_rows + d[None, :], g[:, None] < upper, other=0)
+        if INT8:
+            # INT8 codes are exact in FP16. The per-key scale is positive, so
+            # it factors out of the ReLU and the head sum.
+            k = k.to(tl.float16)
         q = tl.load(
             Q + row * stride_qt + head[:, None] * stride_qh + d[None, :],
             head[:, None] < HEADS,
@@ -310,7 +366,11 @@ def _index_scores(
         )
         w = tl.load(W + row * HEADS + head, head < HEADS, other=0)
         scores = tl.maximum(tl.dot(q, tl.trans(k)), 0.0)
-        logits = tl.where(g < upper, tl.sum(scores * w[:, None], axis=0), float("-inf"))
+        summed = tl.sum(scores * w[:, None], axis=0)
+        if INT8:
+            rows = Pool + page.to(tl.int64) * stride_pool_p + (g % PAGE) * stride_pool_g
+            summed *= load_index_int8_scale(rows, g < upper)
+        logits = tl.where(g < upper, summed, float("-inf"))
     # DCP selection reads only the live prefix, so unused tiles need no fill.
     if not DECODE or WORLD == 1 or start < upper:
         tl.store(Logits + row * GROUPS + g, logits, g < GROUPS)
@@ -361,6 +421,7 @@ def index_scores(
         lengths is not None,
         world,
         rank,
+        pool.dtype == torch.int8,
         num_warps=4,
     )
     return logits
@@ -380,6 +441,7 @@ def _gather_index_prefill_keys(
     Pool,
     Table,
     Keys,
+    KeyScales,
     stride_pool_p,
     stride_pool_g,
     start,
@@ -388,6 +450,7 @@ def _gather_index_prefill_keys(
     PAGE: tl.constexpr,
     PAGES_PER_BLOCK: tl.constexpr,
     N: tl.constexpr,
+    INT8: tl.constexpr = False,
 ):
     # Adapted from the DeepSeek V4 SM70 paged index key gather.
     col = tl.program_id(0) * N + tl.arange(0, N)
@@ -396,14 +459,13 @@ def _gather_index_prefill_keys(
     page = tl.load(Table + logical_page // PAGES_PER_BLOCK, col < live, other=0)
     page = page * PAGES_PER_BLOCK + logical_page % PAGES_PER_BLOCK
     d = tl.arange(0, DIM)
-    keys = tl.load(
-        Pool
-        + page[:, None].to(tl.int64) * stride_pool_p
-        + (group % PAGE)[:, None] * stride_pool_g
-        + d[None, :],
-        col[:, None] < live,
-        other=0,
-    )
+    rows = Pool + page.to(tl.int64) * stride_pool_p + (group % PAGE) * stride_pool_g
+    keys = tl.load(rows[:, None] + d[None, :], col[:, None] < live, other=0)
+    if INT8:
+        # Exact codes into the FP16 GEMM tile; scales apply to its columns.
+        scale = load_index_int8_scale(rows, col < live)
+        tl.store(KeyScales + col, scale, col < live)
+        keys = keys.to(tl.float16)
     tl.store(Keys + col[:, None] * DIM + d[None, :], keys, col[:, None] < live)
 
 
@@ -467,7 +529,9 @@ def index_prefill_scores(
     if score_cols < key_rows:
         score_cols = score_cols // _RELU_BLOCK_N * _RELU_BLOCK_N or score_cols
     block_h = gcd(heads, _EPILOGUE_BLOCK_H)
-    keys = pool.new_empty((key_rows, dim))
+    keys = q.new_empty((key_rows, dim))
+    int8 = pool.dtype == torch.int8
+    key_scales = q.new_empty((key_rows if int8 else 0,), dtype=torch.float32)
     logits = q.new_empty((rows, groups), dtype=torch.float32)
     # The final group in the output can still be open, so only gather keys
     # visible to at least one row. Convert the bound to rank-local group IDs.
@@ -478,6 +542,7 @@ def index_prefill_scores(
             pool,
             table,
             keys,
+            key_scales,
             pool.stride(0),
             pool.stride(1),
             start,
@@ -486,12 +551,16 @@ def index_prefill_scores(
             pool.shape[1],
             pages_per_block,
             16,
+            int8,
         )
         for col in range(0, live, score_cols):
             key_tile = keys[col : min(col + score_cols, live)]
             # As in the DeepSeek V4 SM70 cuBLAS scorer, fold heads into M.
             # Keep the GEMM output in FP32 for the top-k score comparison.
             scores = torch.mm(q2, key_tile.t(), out_dtype=torch.float32)
+            if int8:
+                # Positive per-key scales commute with the ReLU epilogue.
+                scores.mul_(key_scales[col : col + scores.shape[1]])
             width = scores.shape[1]
             _index_prefill_epilogue[(rows, triton.cdiv(width, _EPILOGUE_BLOCK_K))](
                 scores,

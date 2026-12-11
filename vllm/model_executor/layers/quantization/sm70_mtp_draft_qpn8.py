@@ -5,7 +5,7 @@
 
 The drafter's BF16 checkpoint layer runs as FP16 TurboMind GEMMs, re-reading
 every weight byte at each of its draft steps. Its decoder projections are
-requantized once to channel FP8 and run with native QPN8 kernels.
+requantized once to channel FP8 or INT8 and run with native QPN8 kernels.
 """
 
 from __future__ import annotations
@@ -14,11 +14,11 @@ import torch
 from torch import nn
 
 from vllm import _sm70_ops
-from vllm.logger import init_logger
+from vllm.model_executor.layers.quantization.sm70_online_qpn8 import (
+    prepare_channel_qpn8_weight,
+)
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
-
-logger = init_logger(__name__)
 
 _MARK = "_sm70_mtp_draft_qpn8"
 _READY = "_sm70_mtp_draft_qpn8_ready"
@@ -54,6 +54,29 @@ def mark_mtp_draft_qpn8(model: nn.Module, *, max_capture_rows: int = 0) -> int:
     return count
 
 
+def quantize_channel_int8(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize with bounded FP32 scratch; prepare stores scales in FP16."""
+    rows = weight.shape[0]
+    qweight = torch.empty_like(weight, dtype=torch.int8)
+    scales = torch.empty((rows, 1), dtype=torch.float32, device=weight.device)
+    for begin in range(0, rows, 4096):
+        end = min(begin + 4096, rows)
+        values = weight[begin:end].float()
+        scale = values.abs().amax(dim=1, keepdim=True) / 127
+        scale = torch.where(scale == 0, torch.ones_like(scale), scale)
+        qweight[begin:end].copy_((values / scale).round_().clamp_(-127, 127))
+        scales[begin:end].copy_(scale)
+    return qweight, scales
+
+
+@torch.inference_mode()
+def prepare_mtp_draft_qpn8_weight(
+    weight: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    codes, scales = _sm70_ops.fp8_qpn8_prepare_sm70(*quantize_channel_int8(weight))
+    return codes, scales
+
+
 @torch.no_grad()
 def prepare_mtp_draft_qpn8(layer: nn.Module) -> bool:
     if not getattr(layer, _MARK, False):
@@ -67,11 +90,11 @@ def prepare_mtp_draft_qpn8(layer: nn.Module) -> bool:
     from vllm.model_executor.layers.quantization.compressed_tensors.schemes.compressed_tensors_w8a16_fp8 import (  # noqa: E501
         _SM70_CHANNEL_FP8_QPN8_CONFIGS,
     )
-    from vllm.model_executor.layers.quantization.sm70_online_qpn8 import (
-        prepare_channel_qpn8_weight,
-    )
 
-    codes, scales = prepare_channel_qpn8_weight(weight)
+    if layer.prefix.rsplit(".", 1)[-1] == "fc_hidden":
+        codes, scales = prepare_channel_qpn8_weight(weight)
+    else:
+        codes, scales = prepare_mtp_draft_qpn8_weight(weight)
     split_k, nacc, prefetch = _SM70_CHANNEL_FP8_QPN8_CONFIGS.get(
         (k, n), (8 if k % 256 else 16, 2, False)
     )
@@ -81,9 +104,6 @@ def prepare_mtp_draft_qpn8(layer: nn.Module) -> bool:
     layer._sm70_mtp_draft_qpn8_config = (split_k, nacc, prefetch)
     layer._unquantized_fused_silu_and_mul = apply_mtp_draft_qpn8_fused_silu
     setattr(layer, _READY, True)
-    logger.info_once(
-        "SM70 MTP drafter projections use channel-QPN8 (FP16 weights released)."
-    )
     return True
 
 

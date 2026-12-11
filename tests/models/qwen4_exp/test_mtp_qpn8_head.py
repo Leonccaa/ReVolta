@@ -73,10 +73,11 @@ def native(monkeypatch):
 
     def prepare(weight):
         assert weight.shape == (62080, 2560)
-        return torch.empty(1, dtype=torch.uint8), torch.ones(1, dtype=torch.float16)
+        return torch.empty(1, dtype=torch.int8), torch.ones(1, dtype=torch.float16)
 
     def gemm(logits, hidden, codes, scales, *params):
         assert hidden.is_contiguous() and params == (8, 2, True)
+        assert codes.dtype == torch.int8
         logits.fill_(0)
 
     calls = []
@@ -91,7 +92,7 @@ def native(monkeypatch):
     monkeypatch.setattr(
         torch.ops._C, "qwen38_mtp_local_top1_sm70_out", top1, raising=False
     )
-    monkeypatch.setattr(sm70_mtp_head, "prepare_channel_qpn8_weight", prepare)
+    monkeypatch.setattr(sm70_mtp_head, "prepare_mtp_draft_qpn8_weight", prepare)
     monkeypatch.setattr(sm70_mtp_head._sm70_ops, "fp8_qpn8_gemm_sm70_out", gemm)
     return calls
 
@@ -129,6 +130,7 @@ def test_mrv2_load_draft_head_route(
         method="mtp",
         use_local_argmax_reduction=local_argmax,
         _static_draft_vocab=None,
+        _draft_vocab_tail=None,
         _maybe_initialize_static_draft_vocab=lambda: None,
     )
     runner._validate_local_argmax_reduction = (
@@ -180,3 +182,121 @@ def test_more_than_eight_rows_use_the_fp16_head(monkeypatch, native):
     )
     pairs = processor._get_local_top1_pair(draft.lm_head, hidden, None)
     assert pairs.tolist() == [[9, 62081]] * 9 and not native
+
+
+def test_static_draft_vocabulary_uses_the_qpn8_head(monkeypatch):
+    # Qwen4-35B-A3B: hidden 2048, 65,536-entry static draft vocabulary at TP4.
+    monkeypatch.setattr(
+        mtp,
+        "current_platform",
+        SimpleNamespace(is_device_capability=lambda cap: cap == 70),
+    )
+    monkeypatch.setattr(
+        sm70_mtp_head,
+        "prepare_mtp_draft_qpn8_weight",
+        lambda weight: (torch.empty(1, dtype=torch.int8), torch.ones(1)),
+    )
+    monkeypatch.setattr(
+        sm70_mtp_head._sm70_ops,
+        "fp8_qpn8_gemm_sm70_out",
+        lambda logits, *a: logits.fill_(0),
+    )
+
+    def top1(pairs, partial, logits, valid, start):
+        assert logits.shape[1] == valid == 16384 and start == 16384
+        pairs[:, 0] = 6
+        pairs[:, 1] = start + 7
+
+    # A stand-in namespace: this case covers the route without the hot
+    # top-1 operator, which a host with the built extension would provide.
+    monkeypatch.setattr(
+        torch.ops,
+        "_C",
+        SimpleNamespace(qwen38_mtp_local_top1_sm70_out=top1),
+        raising=False,
+    )
+    draft = _make_admitted_draft()
+    original = draft.logits_processor
+    reduced = VocabParallelEmbedding.__new__(VocabParallelEmbedding)
+    nn.Module.__init__(reduced)
+    reduced.weight = SimpleNamespace(shape=(16384, 2048), dtype=torch.float16)
+    reduced.shard_indices = SimpleNamespace(
+        num_org_elements=16384, org_vocab_start_index=16384
+    )
+    runtime = SimpleNamespace(
+        lm_head=reduced,
+        logits_processor=lp.LogitsProcessor(65536),
+        token_id_map=torch.arange(65536) * 3,
+    )
+    draft.prepare_sm70_mtp_draft_head(runtime)
+    assert draft.logits_processor is original
+    assert isinstance(runtime.logits_processor, sm70_mtp_head.MTPQPN8LogitsProcessor)
+
+    monkeypatch.setattr(lp, "get_tensor_model_parallel_world_size", lambda: 4)
+    monkeypatch.setattr(
+        lp.LogitsProcessor, "_maybe_custom_top1_argmax", lambda *a: None
+    )
+    monkeypatch.setattr(
+        lp,
+        "tensor_model_parallel_all_gather",
+        lambda pair, *, dim: torch.cat([pair * 0, pair, pair * 0, pair * 0], dim=-1),
+    )
+    runner = SimpleNamespace(
+        _static_draft_vocab=runtime,
+        _draft_vocab_tail=None,
+        use_local_argmax_reduction=True,
+    )
+    actual = eagle.EagleSpeculator._sample_draft(
+        runner,
+        torch.zeros((1, 2048), dtype=torch.float16),
+        torch.zeros(1),
+        torch.zeros(1),
+        torch.zeros(1),
+        None,
+    )
+    assert actual.tolist() == [(16384 + 7) * 3]
+
+
+@pytest.mark.parametrize(
+    ("rows", "split_k"), [(1, 8), (12, 8), (16, 8), (20, 16), (33, None)]
+)
+def test_static_vocabulary_hot_top1_covers_multi_request_prefill(
+    monkeypatch, rows, split_k
+):
+    # Qwen4-35B-A3B: built-in 147,456-entry vocabulary, 36,864 rows per TP4 rank.
+    monkeypatch.setattr(
+        sm70_mtp_head,
+        "prepare_mtp_draft_qpn8_weight",
+        lambda weight: (torch.empty(1, dtype=torch.int8), torch.ones(1)),
+    )
+    gemms = []
+
+    def gemm(logits, hidden, codes, scales, *params):
+        gemms.append(params)
+        logits.fill_(0)
+
+    def hot_top1(pairs, logits, hot_ids):
+        assert logits.shape == (rows, 36864) and hot_ids.dtype == torch.int32
+        assert hot_ids[0].item() == 73728 and hot_ids[-1].item() == 73728 + 36863
+        pairs[:, 0] = 6
+        pairs[:, 1] = hot_ids[7].float()
+
+    monkeypatch.setattr(sm70_mtp_head._sm70_ops, "fp8_qpn8_gemm_sm70_out", gemm)
+    monkeypatch.setattr(
+        torch.ops._C, "sm70_mtp_hot_local_top1_out", hot_top1, raising=False
+    )
+    weight = SimpleNamespace(shape=(36864, 2048), device=torch.device("cpu"))
+    processor = sm70_mtp_head.MTPQPN8LogitsProcessor(36864, weight, hot_start=73728)
+    head = SimpleNamespace(weight=weight)
+    hidden = torch.zeros((rows, 2048), dtype=torch.float16)
+    if split_k is None:
+        fallback = torch.zeros((rows, 2))
+        monkeypatch.setattr(
+            lp.LogitsProcessor, "_get_local_top1_pair", lambda *a: fallback
+        )
+        assert processor._get_local_top1_pair(head, hidden, None) is fallback
+        assert not gemms
+        return
+    pairs = processor._get_local_top1_pair(head, hidden, None)
+    assert gemms == [(split_k, 2, True)]
+    assert pairs.tolist() == [[6, 73735]] * rows

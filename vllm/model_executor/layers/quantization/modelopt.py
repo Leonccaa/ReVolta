@@ -1872,6 +1872,7 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
 
         # Setup modular kernel.
         self.moe_quant_config = self.get_fused_moe_quant_config(layer)
+        assert self.moe_quant_config is not None
         assert self.experts_cls is not None
         self.moe_kernel = make_nvfp4_moe_kernel(
             moe_quant_config=self.moe_quant_config,
@@ -1881,7 +1882,9 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
         )
         self.moe_kernel.fused_experts.process_weights_after_loading(layer)
 
-    def get_fused_moe_quant_config(self, layer: RoutedExperts) -> FusedMoEQuantConfig:
+    def get_fused_moe_quant_config(
+        self, layer: torch.nn.Module
+    ) -> FusedMoEQuantConfig | None:
         return make_nvfp4_moe_quant_config(
             backend=self.nvfp4_backend,
             w13_scale=layer.w13_weight_scale,
@@ -1932,6 +1935,24 @@ class ModelOptNvFp4FusedMoE(FusedMoEMethodBase):
     ) -> torch.Tensor:
         assert not self.is_monolithic
         assert self.moe_kernel is not None
+        if shared_experts is not None and x.shape[0] > 64:
+            maybe_prefill = getattr(
+                self.moe_kernel.fused_experts, "maybe_apply_prefill_with_shared", None
+            )
+            if maybe_prefill is not None:
+                output = maybe_prefill(
+                    x,
+                    layer.w13_weight,
+                    layer.w2_weight,
+                    topk_weights,
+                    topk_ids,
+                    layer.activation,
+                    layer.expert_map,
+                    layer.apply_router_weight_on_input,
+                    shared_experts,
+                )
+                if output is not None:
+                    return output
         return self.moe_kernel.apply(
             x,
             layer.w13_weight,

@@ -53,6 +53,7 @@ from vllm.config import (
     ParallelConfig,
     PoolerConfig,
     PrefetchOffloadConfig,
+    PrefillLaneConfig,
     ProfilerConfig,
     ReasoningConfig,
     SchedulerConfig,
@@ -83,7 +84,12 @@ from vllm.config.model import (
     RunnerOption,
     TokenizerMode,
 )
-from vllm.config.multimodal import MMCacheType, MMEncoderTPMode, MMTensorIPC
+from vllm.config.multimodal import (
+    MMCacheType,
+    MMEncoderTPMode,
+    MMProcessorDevice,
+    MMTensorIPC,
+)
 from vllm.config.observability import DetailedTraceModules
 from vllm.config.parallel import (
     All2AllBackend,
@@ -608,6 +614,7 @@ class EngineArgs:
         MultiModalConfig.mm_shm_cache_max_object_size_mb
     )
     mm_encoder_only: bool = MultiModalConfig.mm_encoder_only
+    mm_encoder_backend: Literal["torch", "mtmd"] | None = None
     mm_encoder_tp_mode: MMEncoderTPMode | None = None
     mm_encoder_attn_backend: AttentionBackendEnum | str | None = (
         MultiModalConfig.mm_encoder_attn_backend
@@ -626,6 +633,7 @@ class EngineArgs:
     skip_mm_profiling: bool = MultiModalConfig.skip_mm_profiling
     video_pruning_rate: float | None = MultiModalConfig.video_pruning_rate
     mm_tensor_ipc: MMTensorIPC = MultiModalConfig.mm_tensor_ipc
+    mm_processor_device: MMProcessorDevice = "auto"
     # LoRA fields
     enable_lora: bool = False
     max_loras: int = LoRAConfig.max_loras
@@ -646,6 +654,7 @@ class EngineArgs:
 
     enable_chunked_prefill: bool | None = None
     disable_chunked_mm_input: bool = SchedulerConfig.disable_chunked_mm_input
+    encoder_cache_size: int | None = None
 
     scheduler_reserve_full_isl: bool = SchedulerConfig.scheduler_reserve_full_isl
 
@@ -693,6 +702,9 @@ class EngineArgs:
     attention_config: AttentionConfig = get_field(VllmConfig, "attention_config")
     mamba_config: MambaConfig = get_field(VllmConfig, "mamba_config")
     kernel_config: KernelConfig = get_field(VllmConfig, "kernel_config")
+    prefill_lane_config: PrefillLaneConfig = get_field(
+        VllmConfig, "prefill_lane_config"
+    )
     enable_flashinfer_autotune: bool = get_field(
         KernelConfig, "enable_flashinfer_autotune"
     )
@@ -755,6 +767,7 @@ class EngineArgs:
     tokens_only: bool = False
 
     shutdown_timeout: int = 0
+    shutdown_engine_grace: float = 5.0
     shutdown_reap_timeout: float | None = None
 
     watchdog_config: WatchdogConfig = get_field(VllmConfig, "watchdog_config")
@@ -799,6 +812,8 @@ class EngineArgs:
             self.mamba_config = MambaConfig(**self.mamba_config)
         if isinstance(self.kernel_config, dict):
             self.kernel_config = KernelConfig(**self.kernel_config)
+        if isinstance(self.prefill_lane_config, dict):
+            self.prefill_lane_config = PrefillLaneConfig(**self.prefill_lane_config)
         if isinstance(self.eplb_config, dict):
             self.eplb_config = EPLBConfig(**self.eplb_config)
         if isinstance(self.weight_transfer_config, dict):
@@ -1316,6 +1331,10 @@ class EngineArgs:
             "--mm-encoder-only", **multimodal_kwargs["mm_encoder_only"]
         )
         multimodal_group.add_argument(
+            "--mm-encoder-backend",
+            **{**multimodal_kwargs["mm_encoder_backend"], "default": None},
+        )
+        multimodal_group.add_argument(
             "--mm-encoder-tp-mode",
             **{**multimodal_kwargs["mm_encoder_tp_mode"], "default": None},
         )
@@ -1351,6 +1370,30 @@ class EngineArgs:
         )
         multimodal_group.add_argument(
             "--mm-tensor-ipc", **multimodal_kwargs["mm_tensor_ipc"]
+        )
+        multimodal_group.add_argument(
+            "--mm-processor-device",
+            choices=["auto", "cpu"]
+            + (
+                [current_platform.device_type]
+                if current_platform.device_type not in ("", "cpu")
+                else []
+            ),
+            default="auto",
+            help="Device the HF multi-modal processor runs the image/video "
+            "transform on. Convenience for `--mm-processor-kwargs "
+            "'{\"device\": ...}'`: the value is resolved here and stored there, "
+            "it is not kept as separate state. Only takes effect for HF "
+            '"fast" (torchvision-backed) processors, which accept a `device` '
+            "argument; the others ignore it and stay on CPU.\n\n"
+            '"auto" uses the accelerator on encoder instances of an '
+            "encode/prefill/decode deployment -- an EC producer that is not "
+            "also a consumer allocates no KV cache, so its accelerator is not "
+            "contended by the language model -- and then only when "
+            "`--mm-tensor-ipc=torch_shm` can carry device tensors, since every "
+            "other transport would copy the result back to the host and that "
+            'copy costs more than it saves. "auto" resolves to "cpu" '
+            "everywhere else.",
         )
 
         # LoRA related configs
@@ -1505,6 +1548,9 @@ class EngineArgs:
             "--disable-chunked-mm-input", **scheduler_kwargs["disable_chunked_mm_input"]
         )
         scheduler_group.add_argument(
+            "--encoder-cache-size", **scheduler_kwargs["encoder_cache_size"]
+        )
+        scheduler_group.add_argument(
             "--scheduler-cls", **scheduler_kwargs["scheduler_cls"]
         )
         scheduler_group.add_argument(
@@ -1592,6 +1638,9 @@ class EngineArgs:
         vllm_group.add_argument("--reasoning-config", **vllm_kwargs["reasoning_config"])
         vllm_group.add_argument("--kernel-config", **vllm_kwargs["kernel_config"])
         vllm_group.add_argument(
+            "--prefill-lane-config", **vllm_kwargs["prefill_lane_config"]
+        )
+        vllm_group.add_argument(
             "--additional-config", **vllm_kwargs["additional_config"]
         )
         vllm_group.add_argument(
@@ -1634,6 +1683,10 @@ class EngineArgs:
             type=int,
             default=0,
             help="Shutdown timeout in seconds. 0 = abort, >0 = wait.",
+        )
+
+        parser.add_argument(
+            "--shutdown-engine-grace", **vllm_kwargs["shutdown_engine_grace"]
         )
 
         parser.add_argument(
@@ -1721,6 +1774,7 @@ class EngineArgs:
             mm_processor_cache_type=self.mm_processor_cache_type,
             mm_shm_cache_max_object_size_mb=self.mm_shm_cache_max_object_size_mb,
             mm_encoder_only=self.mm_encoder_only,
+            mm_encoder_backend=self.mm_encoder_backend,
             mm_encoder_tp_mode=self.mm_encoder_tp_mode,
             mm_encoder_attn_backend=self.mm_encoder_attn_backend,
             mm_encoder_attn_dtype=self.mm_encoder_attn_dtype,
@@ -1737,6 +1791,7 @@ class EngineArgs:
             logits_processors=self.logits_processors,
             video_pruning_rate=self.video_pruning_rate,
             mm_tensor_ipc=self.mm_tensor_ipc,
+            mm_processor_device=self.mm_processor_device,
             io_processor_plugin=self.io_processor_plugin,
             renderer_num_workers=self.renderer_num_workers,
             sanitize_control_tokens=self.sanitize_control_tokens,
@@ -1826,77 +1881,12 @@ class EngineArgs:
         if not revolta_hybrid_serving:
             return spec
 
-        defaults: dict[str, Any] = {}
-        k = spec.num_speculative_tokens
-        dflash2_k7 = (
-            k == spec.resolved_dflash2_lookup.draft_tokens == 7
-            and not spec.ngram_assist
-        )
-        mtp_with_prefix_cache = spec.method == "mtp" and self.enable_prefix_caching
-        nvlink_mtp = False
-        if mtp_with_prefix_cache:
-            from vllm.revolta_profile import (
-                frontend_interconnect_mode,
-                is_nvlink_auto_profile,
-                local_tp4_device_ids,
-            )
+        from vllm.revolta_profiles import get_revolta_model_profile
 
-            mode = frontend_interconnect_mode(
-                disable_custom_all_reduce=target_parallel_config.disable_custom_all_reduce,
-                device_ids=local_tp4_device_ids(target_parallel_config),
-            )
-            nvlink_mtp = is_nvlink_auto_profile(target_model_config, mode)
-        if (
-            mtp_with_prefix_cache
-            and "gdn_state_replay" not in self.speculative_config
-            and (not nvlink_mtp or self.async_scheduling is False)
-        ):
-            defaults["gdn_state_replay"] = True
-
-        schedule_key = "num_speculative_tokens_per_batch_size"
-        nvlink_dsd = nvlink_mtp and k in (4, 5)
-        if (
-            schedule_key not in self.speculative_config
-            and "dflash_concurrency_drafts" not in self.speculative_config
-            and target_parallel_config.pipeline_parallel_size == 1
-        ):
-            if dflash2_k7:
-                defaults[schedule_key] = [
-                    (1, 3, 7),
-                    (4, 4, 3),
-                    (5, 8, 4),
-                ]
-            elif nvlink_dsd:
-                defaults[schedule_key] = [(1, 8, 3)]
-            elif k == 4 and mtp_with_prefix_cache:
-                defaults[schedule_key] = [
-                    (1, 3, 4),
-                    (4, 8, 3),
-                ]
-        if (
-            dflash2_k7
-            and lookup_source.root == "absent"
-            and not (lookup_source.prompt_fields or lookup_source.environment)
-        ):
-            defaults["dflash2_lookup"] = {
-                "enabled": True,
-                "policy": "longest",
-                "nmin": 5,
-                "nmax": 16,
-                "search_window": 65536,
-                "gate": "first_token",
-                "collect_stats": True,
-                "max_requests": 1,
-            }
-        spec = replace(spec, **defaults) if defaults else spec
-        if nvlink_dsd:
-            logger.info_once(
-                "ReVolta %s=%s value_source=%s",
-                schedule_key,
-                str(spec.num_speculative_tokens_per_batch_size),
-                "profile" if schedule_key in defaults else "explicit",
-            )
-        return spec
+        model_profile = get_revolta_model_profile(target_model_config)
+        assert model_profile is not None
+        defaults = model_profile.speculative_config_defaults(self, spec, lookup_source)
+        return replace(spec, **defaults) if defaults else spec
 
     def _maybe_apply_sm70_mtp_defaults(
         self,
@@ -1957,12 +1947,8 @@ class EngineArgs:
                 self.speculative_config = {
                     "method": "mtp",
                     "num_speculative_tokens": 4,
-                    "use_local_argmax_reduction": True,
                 }
                 profile_updates.append("speculative_config=mtp4")
-                profile_updates.append(
-                    "speculative_config.use_local_argmax_reduction=True"
-                )
             else:
                 if profile_updates:
                     logger.info_once(
@@ -2005,7 +1991,11 @@ class EngineArgs:
                 )
             return False
 
-        if "use_local_argmax_reduction" not in self.speculative_config:
+        # Qwen4Exp resolves local argmax using the final draft config.
+        if (
+            model_config.hf_config.model_type not in ("qwen4_exp", "qwen4_exp_text")
+            and "use_local_argmax_reduction" not in self.speculative_config
+        ):
             self.speculative_config["use_local_argmax_reduction"] = True
             profile_updates.append("speculative_config.use_local_argmax_reduction=True")
 
@@ -2027,9 +2017,12 @@ class EngineArgs:
 
     def _set_sm70_mtp_cudagraph_defaults(self) -> None:
         # With no explicit sequence limit, VllmConfig sizes the graphs from
-        # the resolved scheduler capacity.
+        # the resolved scheduler capacity. It also sizes them for a split MTP
+        # request cap: only VllmConfig knows whether the drafter graphs are
+        # split and the final token budget.
         if (
             self.max_num_seqs is None
+            or self.kernel_config.sm70_mtp_graph_max_requests is not None
             or self.cudagraph_capture_sizes is not None
             or self.max_cudagraph_capture_size is not None
             or self.compilation_config.cudagraph_capture_sizes is not None
@@ -2042,15 +2035,19 @@ class EngineArgs:
         decode_query_len = (
             int(self.speculative_config.get("num_speculative_tokens") or 0) + 1
         )
+        graph_sizes = self.kernel_config.sm70_graph_sizes
         if envs.VLLM_SM70_MTP_SPLIT_DRAFT_CUDAGRAPHS:
             sizes = _sm70_mtp_cudagraph_capture_sizes(
-                self.max_num_seqs, decode_query_len
+                self.max_num_seqs,
+                decode_query_len,
+                graph_sizes=graph_sizes,
             )
         else:
             graph_mode = self.compilation_config.cudagraph_mode
             sizes = _sm70_speculative_cudagraph_capture_sizes(
                 self.max_num_seqs,
                 decode_query_len,
+                graph_sizes=graph_sizes,
                 include_mixed_prefill=(
                     self.mixed_prefill_step_latency_ms > 0
                     and (graph_mode is None or graph_mode.has_piecewise_cudagraphs())
@@ -2104,46 +2101,44 @@ class EngineArgs:
         self.tokenizer = model_config.tokenizer
 
         self._check_feature_supported()
-        from vllm.revolta_profile import (
-            all_visible_devices_sm70,
-            apply_revolta_profile,
-            frontend_interconnect_mode,
-            has_nvfp4_weights,
+        from vllm.revolta_profile import has_nvfp4_weights
+        from vllm.revolta_profiles import (
+            get_revolta_model_profile,
+            revolta_profile_context,
         )
 
-        hybrid_serving = (
-            getattr(usage_context, "name", None) == "OPENAI_API_SERVER"
-            and model_config.is_hybrid
-            and model_config.runner_type == "generate"
-        )
-        # The profile controls whether the 1Cat MTP defaults apply.
-        revolta_profile_enabled = apply_revolta_profile(
+        api_server = getattr(usage_context, "name", None) == "OPENAI_API_SERVER"
+        model_profile = get_revolta_model_profile(model_config)
+        ctx = revolta_profile_context(
             model_config,
             self.tensor_parallel_size,
-            is_sm70=all_visible_devices_sm70(),
-            interconnect_mode=frontend_interconnect_mode(
-                disable_custom_all_reduce=self.disable_custom_all_reduce
-            ),
-            speculative_method=(self.speculative_config or {}).get("method"),
-            hybrid_serving=hybrid_serving,
-            allow_shared_expert_overlap=not (
-                self.enable_expert_parallel or self.enable_dbo
-            ),
+            disable_custom_all_reduce=self.disable_custom_all_reduce,
+            serving=api_server,
+            decode_context_parallel_size=self.decode_context_parallel_size,
         )
+        # The profile controls whether the 1Cat MTP defaults apply.
+        revolta_profile_enabled = model_profile is not None and ctx.admitted
+        if model_profile is not None and revolta_profile_enabled:
+            model_profile.apply_engine_defaults(self, model_config, ctx)
         use_sm70_mtp_graph_defaults = self._maybe_apply_sm70_mtp_defaults(
             usage_context, model_config
         )
-        revolta_hybrid_serving = revolta_profile_enabled and hybrid_serving
-        if revolta_hybrid_serving:
-            if self.enable_prefix_caching is None:
-                self.enable_prefix_caching = True
-            if self.max_num_seqs is None:
-                self.max_num_seqs = 8
-            if (
-                self.max_num_batched_tokens is None
-                and self.enable_chunked_prefill is not False
-            ):
-                self.max_num_batched_tokens = 8192
+        qwen_qsa_profile = (
+            model_profile is not None
+            and revolta_profile_enabled
+            and model_profile.QWEN_QSA_POLICY
+        )
+        # API serving of a hybrid generative model, with the Qwen QSA policy.
+        revolta_hybrid_serving = (
+            qwen_qsa_profile
+            and api_server
+            and model_config.is_hybrid
+            and model_config.runner_type == "generate"
+        )
+        # API serving of another admitted model.
+        revolta_profile_serving = (
+            revolta_profile_enabled and not qwen_qsa_profile and api_server
+        )
         self._set_default_chunked_prefill_and_prefix_caching_args(model_config)
         self._set_default_reasoning_config_args()
         sliding_window: int | None = None
@@ -2432,7 +2427,7 @@ class EngineArgs:
         )
         # Resolve the scheduling defaults before selecting graph capture sizes.
         use_fixed_prefill_profile = (
-            revolta_profile_enabled
+            qwen_qsa_profile
             and speculative_config is not None
             and speculative_config.method in ("mtp", "dflash")
             and (model_config.quantization == "awq" or has_nvfp4_weights(model_config))
@@ -2481,6 +2476,7 @@ class EngineArgs:
             max_model_len=model_config.max_model_len,
             enable_chunked_prefill=self.enable_chunked_prefill,
             disable_chunked_mm_input=self.disable_chunked_mm_input,
+            encoder_cache_size=self.encoder_cache_size,
             is_multimodal_model=model_config.is_multimodal_model,
             is_encoder_decoder=model_config.is_encoder_decoder,
             policy=self.scheduling_policy,
@@ -2690,6 +2686,7 @@ class EngineArgs:
             attention_config=attention_config,
             mamba_config=mamba_config,
             kernel_config=kernel_config,
+            prefill_lane_config=self.prefill_lane_config,
             lora_config=lora_config,
             speculative_config=speculative_config,
             structured_outputs_config=self.structured_outputs_config,
@@ -2704,8 +2701,10 @@ class EngineArgs:
             optimization_level=self.optimization_level,
             performance_mode=self.performance_mode,
             revolta_hybrid_serving=revolta_hybrid_serving,
+            revolta_profile_serving=revolta_profile_serving,
             weight_transfer_config=self.weight_transfer_config,
             shutdown_timeout=self.shutdown_timeout,
+            shutdown_engine_grace=self.shutdown_engine_grace,
             shutdown_reap_timeout=self.shutdown_reap_timeout,
             watchdog_config=self.watchdog_config,
         )
@@ -2725,6 +2724,8 @@ class EngineArgs:
             cpu_kv_bytes=cpu_kv_offload_bytes(config)
             * parallel_config.data_parallel_size_local,
             config=config if current_platform.is_cuda() else None,
+            local_worker_count=parallel_config.local_world_size
+            * parallel_config.data_parallel_size_local,
         )
 
         return config

@@ -11,7 +11,9 @@ expert-weight copy.
 from __future__ import annotations
 
 import os
-from typing import Final
+from contextlib import nullcontext
+from types import SimpleNamespace
+from typing import Any, ClassVar, Final, Literal
 
 import torch
 from torch.nn import Parameter
@@ -42,6 +44,7 @@ from vllm.model_executor.layers.quantization.utils.sm70_layer_workspaces import 
     workspace_pool,
 )
 from vllm.triton_utils import tl, triton
+from vllm.v1.lane.scope import in_lane, scoped_buffer, scoped_get, scoped_set
 
 logger = init_logger(__name__)
 
@@ -75,6 +78,9 @@ _COMPACT_GROUPED_MAX_SLOTS: Final = 80
 _QWEN38_QPN_M1_W13_SPLIT_K: Final = 16
 _QWEN38_QPN_M1_W2_SPLIT_K: Final = 1
 _QWEN38_INDEXED_PREFILL_MIN_TOKENS: Final = 128
+_QFN_PREFILL_GEOMETRY: Final = (512, 2560, 160, 10)
+_QWEN4_PREFILL_GEOMETRY: Final = (256, 2048, 128, 8)
+_INDEXED_PREFILL_GEOMETRIES: Final = (_QFN_PREFILL_GEOMETRY, _QWEN4_PREFILL_GEOMETRY)
 _QWEN38_QPN_MTP5_W13_SPLIT_K: Final = 4
 # Split choices retained by the per-width performance screen. The direct
 # kernel is deterministic, but TurboMind's grouped baseline can autotune to a
@@ -153,6 +159,64 @@ def _get_qwen38_raw_scale_workspace(device: torch.device) -> torch.Tensor:
         )
         _qwen38_raw_scale_workspaces[device_index] = workspace
     return workspace
+
+
+_RAW_SCALE_LANE_ATTRS = (
+    "w13_tm_scales",
+    "w2_tm_scales",
+    "w13_strided_ptrs_s",
+    "w2_strided_ptrs_s",
+    "w13_head_strided_ptrs_s",
+    "w13_tail_strided_ptrs_s",
+)
+
+
+def _shift_strided_ptrs(table: torch.Tensor, delta: int) -> torch.Tensor:
+    """Copy of a StridedPtr table with every pointer moved by ``delta`` bytes.
+
+    Entries are 16 bytes: an 8-byte (pointer | tag) word, then an int stride
+    and padding. Only the pointer word changes; ``delta`` must be a multiple
+    of 16 so the low tag bits survive.
+    """
+    assert delta % 16 == 0, "workspaces are allocator-aligned"
+    entries = table.detach().view(torch.int64).view(-1, 2).clone()
+    entries[:, 0] += delta
+    return entries.view(torch.uint8).view(-1)
+
+
+def _raw_scale_tables(layer: RoutedExperts, raw_scale: bool) -> Any:
+    """Scale views and scale pointer tables for the running forward.
+
+    With raw-scale storage every layer expands its scales into one shared
+    workspace, and the GEMM pointer tables point into it. The main runner uses
+    the layer's own attributes. A prefill lane (vllm.v1.lane.scope) gets its
+    own workspace, the same views on it, and copies of the scale pointer
+    tables shifted to it; the weight pointer tables are shared unchanged.
+    """
+    if not raw_scale or not in_lane():
+        return layer
+    tables = scoped_get(layer, "_sm70_raw_scale_lane_tables")
+    if tables is not None:
+        return tables
+    main = _get_qwen38_raw_scale_workspace(layer.w13_tm_scales.device)
+    lane = scoped_buffer(main, "nvfp4_raw_scale_workspace", main)
+    delta = lane.data_ptr() - main.data_ptr()
+    tables = SimpleNamespace()
+    for name in _RAW_SCALE_LANE_ATTRS:
+        src = getattr(layer, name, None)
+        if src is None:
+            continue
+        if name.endswith("_tm_scales"):
+            # Same geometry on the lane workspace.
+            setattr(
+                tables,
+                name,
+                lane.as_strided(src.size(), src.stride(), src.storage_offset()),
+            )
+        else:
+            setattr(tables, name, _shift_strided_ptrs(src, delta))
+    scoped_set(layer, "_sm70_raw_scale_lane_tables", tables)
+    return tables
 
 
 def _use_qwen38_raw_grouped_decode(
@@ -238,7 +302,13 @@ def _use_qwen38_indexed_prefill(
     x: torch.Tensor,
     topk_ids: torch.Tensor,
 ) -> bool:
-    """Admit only long exact Qwen3.8 TP4 W13 prefill batches."""
+    """Admit long TP4 W13 prefill batches for the supported expert layouts."""
+    geometry = (
+        layer.sm70_nvfp4_num_experts,
+        layer.sm70_nvfp4_hidden_size,
+        layer.sm70_nvfp4_intermediate_size,
+        layer.sm70_nvfp4_top_k,
+    )
     return bool(
         getattr(
             layer,
@@ -248,17 +318,14 @@ def _use_qwen38_indexed_prefill(
         and envs.VLLM_SM70_NVFP4_MOE_GROUPED_PREFILL
         and x.ndim == 2
         and x.shape[0] >= _QWEN38_INDEXED_PREFILL_MIN_TOKENS
-        and x.shape[1] == 2560
+        and x.shape[1] == layer.sm70_nvfp4_hidden_size
         and x.dtype == torch.float16
         and x.is_contiguous()
-        and topk_ids.shape == (x.shape[0], 10)
+        and topk_ids.shape == (x.shape[0], layer.sm70_nvfp4_top_k)
         and topk_ids.dtype == torch.int32
         and topk_ids.is_contiguous()
         and int(layer.moe_config.tp_size) == 4
-        and int(layer.sm70_nvfp4_num_experts) == 512
-        and int(layer.sm70_nvfp4_hidden_size) == 2560
-        and int(layer.sm70_nvfp4_intermediate_size) == 160
-        and int(layer.sm70_nvfp4_top_k) == 10
+        and geometry in _INDEXED_PREFILL_GEOMETRIES
     )
 
 
@@ -754,25 +821,51 @@ def validate_nvfp4_sm70_moe_contract(moe: FusedMoEConfig) -> None:
         )
 
 
-def _validate_weight_layout(layer: RoutedExperts) -> None:
+_CheckpointFormat = Literal["modelopt", "compressed-tensors"]
+_CHECKPOINT_FIELDS: Final = {
+    "modelopt": (
+        "w13_weight",
+        "w2_weight",
+        "w13_weight_scale_2",
+        "w2_weight_scale_2",
+        "w13_input_scale",
+        "w2_input_scale",
+    ),
+    "compressed-tensors": (
+        "w13_weight_packed",
+        "w2_weight_packed",
+        "w13_weight_global_scale",
+        "w2_weight_global_scale",
+        "w13_input_global_scale",
+        "w2_input_global_scale",
+    ),
+}
+
+
+def _validate_weight_layout(
+    layer: RoutedExperts, *, checkpoint_format: _CheckpointFormat
+) -> None:
+    w13_weight, w2_weight, w13_global, w2_global, *_ = _CHECKPOINT_FIELDS[
+        checkpoint_format
+    ]
     local_experts = int(layer.local_num_experts)
     hidden = int(layer.moe_config.hidden_dim)
     intermediate = int(layer.moe_config.intermediate_size_per_partition)
     expected = {
-        "w13_weight": (local_experts, 2 * intermediate, hidden // 2),
+        w13_weight: (local_experts, 2 * intermediate, hidden // 2),
         "w13_weight_scale": (
             local_experts,
             2 * intermediate,
             hidden // NVFP4_GROUP_SIZE,
         ),
-        "w13_weight_scale_2": (local_experts, 2),
-        "w2_weight": (local_experts, hidden, intermediate // 2),
+        w13_global: (local_experts, 2),
+        w2_weight: (local_experts, hidden, intermediate // 2),
         "w2_weight_scale": (
             local_experts,
             hidden,
             intermediate // NVFP4_GROUP_SIZE,
         ),
-        "w2_weight_scale_2": (local_experts,),
+        w2_global: (local_experts,),
     }
     tensors = {name: getattr(layer, name) for name in expected}
     for name, shape in expected.items():
@@ -781,7 +874,7 @@ def _validate_weight_layout(layer: RoutedExperts) -> None:
                 f"SM70 NVFP4 MoE layout mismatch for {name}: "
                 f"expected {shape}, got {tuple(tensors[name].shape)}."
             )
-    if layer.w13_weight.dtype != torch.uint8 or layer.w2_weight.dtype != torch.uint8:
+    if any(tensors[name].dtype != torch.uint8 for name in (w13_weight, w2_weight)):
         raise TypeError("SM70 NVFP4 MoE requires packed uint8 expert weights.")
     if (
         layer.w13_weight_scale.dtype != torch.float8_e4m3fn
@@ -790,21 +883,13 @@ def _validate_weight_layout(layer: RoutedExperts) -> None:
         raise TypeError("SM70 NVFP4 MoE requires FP8 E4M3 block scales.")
 
 
-class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
-    """ModelOpt NVFP4 experts with FP16 activations on native SM70."""
+class NvFp4SM70MoEMethod(FusedMoEMethodBase):
+    """Prepare and run native SM70 experts from loaded NVFP4 tensors."""
 
-    def __init__(
-        self,
-        quant_config: ModelOptNvFp4Config,
-        moe_config: FusedMoEConfig,
-    ) -> None:
+    _checkpoint_format: ClassVar[_CheckpointFormat] = "modelopt"
+
+    def __init__(self, moe_config: FusedMoEConfig) -> None:
         FusedMoEMethodBase.__init__(self, moe_config)
-        if quant_config.quant_method not in {"NVFP4", "W4A16_NVFP4"}:
-            raise NotImplementedError(
-                "SM70 TurboMind ModelOpt NVFP4 MoE requires NVFP4-family "
-                f"checkpoint weights, got {quant_config.quant_method}."
-            )
-        self.quant_config = quant_config
         self.use_a16 = True
         self.use_global_sf = False
         validate_nvfp4_sm70_moe_contract(moe_config)
@@ -818,7 +903,7 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
         routing_tables: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
     ) -> None:
         # This method owns routing, TurboMind expert GEMMs, and unpermutation.
-        # Do not wrap it in the generic ModelOpt modular-kernel path.
+        # Do not wrap it in the generic modular-kernel path.
         del routing_tables
         return None
 
@@ -915,17 +1000,32 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
             )
 
         validate_nvfp4_sm70_moe_contract(layer.moe_config)
-        _validate_weight_layout(layer)
+        checkpoint_format = self._checkpoint_format
+        _validate_weight_layout(layer, checkpoint_format=checkpoint_format)
+        checkpoint_fields = _CHECKPOINT_FIELDS[checkpoint_format]
+        w13_name, w2_name, w13_global_name, w2_global_name, *_ = checkpoint_fields
+        w13_weight = getattr(layer, w13_name).data
+        w2_weight = getattr(layer, w2_name).data
+        w13_globals = getattr(layer, w13_global_name).data.float()
+        w2_globals = getattr(layer, w2_global_name).data.float()
+        if checkpoint_format == "compressed-tensors":
+            # Compressed-tensors stores the inverse dequantization multiplier.
+            w13_globals = w13_globals.reciprocal()
+            w2_globals = w2_globals.reciprocal()
         num_experts = int(layer.local_num_experts)
         hidden = int(layer.moe_config.hidden_dim)
         intermediate = int(layer.moe_config.intermediate_size_per_partition)
+        prefill_geometry = (
+            num_experts,
+            hidden,
+            intermediate,
+            int(layer.moe_config.experts_per_token),
+        )
+        qfn_prefill = prefill_geometry == _QFN_PREFILL_GEOMETRY
         fused_swiglu_requested = bool(
             envs.VLLM_SM70_NVFP4_QWEN38_MOE_FUSED_SWIGLU_PREFILL
             and int(layer.moe_config.tp_size) == 4
-            and num_experts == 512
-            and hidden == 2560
-            and intermediate == 160
-            and int(layer.moe_config.experts_per_token) == 10
+            and prefill_geometry in _INDEXED_PREFILL_GEOMETRIES
             and layer.swiglu_limit is None
         )
         fused_swiglu_available = hasattr(
@@ -940,23 +1040,25 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
             and fused_swiglu_explicit
         ):
             raise RuntimeError(
-                "SM70 Qwen3.8 fused-SwiGLU prefill requires the TurboMind "
+                "SM70 NVFP4 fused-SwiGLU prefill requires the TurboMind "
                 "extension with nvfp4_moe_indexed_fused_swiglu_sm70_out."
             )
         if fused_swiglu_requested and not fused_swiglu_available:
             logger.warning_once(
-                "The default SM70 Qwen3.8 fused-SwiGLU prefill op is absent "
+                "The default SM70 NVFP4 fused-SwiGLU prefill op is absent "
                 "from the loaded extension; retaining the standalone "
                 "activation route. Explicit opt-in fails closed."
             )
         fused_swiglu_prefill = bool(fused_swiglu_requested and fused_swiglu_available)
         fused_swiglu_decode = bool(
             envs.VLLM_SM70_NVFP4_QWEN38_MOE_QPN_M1_DECODE
+            and qfn_prefill
             and fused_swiglu_prefill
             and sm70_ops.has_nvfp4_qwen38_w13_fused_swiglu()
         )
         if (
             envs.VLLM_SM70_NVFP4_QWEN38_MOE_QPN_M1_DECODE
+            and qfn_prefill
             and fused_swiglu_prefill
             and not fused_swiglu_decode
         ):
@@ -965,7 +1067,9 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
                 "retaining separate exact W13 and activation kernels."
             )
         fast_prefill = bool(
-            fused_swiglu_prefill and envs.VLLM_SM70_NVFP4_QWEN38_MOE_FAST_PREFILL
+            qfn_prefill
+            and fused_swiglu_prefill
+            and envs.VLLM_SM70_NVFP4_QWEN38_MOE_FAST_PREFILL
         )
         raw_scale_requested = bool(
             envs.VLLM_SM70_NVFP4_QWEN38_MOE_RAW_SCALE
@@ -1069,7 +1173,7 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
         for start in range(0, num_experts, chunk_size):
             end = min(start + chunk_size, num_experts)
 
-            w13_chunk = layer.w13_weight[start:end].data
+            w13_chunk = w13_weight[start:end]
             w13_unpacked = (
                 torch.stack(
                     (
@@ -1083,12 +1187,12 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
                 .contiguous()
             )
             w13_scales_chunk = layer.w13_weight_scale[start:end].float().clone()
-            w13_global_chunk = layer.w13_weight_scale_2[start:end].float()
+            w13_global_chunk = w13_globals[start:end]
             w13_scales_chunk[:, :intermediate].mul_(w13_global_chunk[:, 0:1, None])
             w13_scales_chunk[:, intermediate:].mul_(w13_global_chunk[:, 1:2, None])
             w13_scales_half = w13_scales_chunk.half().transpose(-1, -2).contiguous()
 
-            w2_chunk = layer.w2_weight[start:end].data
+            w2_chunk = w2_weight[start:end]
             w2_unpacked = (
                 torch.stack(
                     (
@@ -1101,9 +1205,7 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
                 .transpose(-1, -2)
                 .contiguous()
             )
-            w2_global_chunk = (
-                layer.w2_weight_scale_2[start:end].float().reshape(end - start, 1, 1)
-            )
+            w2_global_chunk = w2_globals[start:end].reshape(end - start, 1, 1)
             w2_scales_half = (
                 (layer.w2_weight_scale[start:end].float() * w2_global_chunk)
                 .half()
@@ -1139,10 +1241,20 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
         layer.w2_tm_weight = Parameter(torch.stack(w2_tm_weights), requires_grad=False)
         prepared_w13_scales = torch.stack(w13_tm_scales)
         prepared_w2_scales = torch.stack(w2_tm_scales)
+        w13_k_ld = int(w13_meta[0][0].item())
+        w13_q_ld = int(w13_meta[0][1].item())
+        w2_k_ld = int(w2_meta[0][0].item())
+        w2_q_ld = int(w2_meta[0][1].item())
+        # Free the per-expert prepare outputs before the persistent per-layer
+        # tables below are allocated. Otherwise those small tables land between
+        # the per-expert blocks and pin mostly empty pages once they are freed.
+        del w13_tm_weights, w13_tm_scales, w13_meta, prepared_w13
+        del w2_tm_weights, w2_tm_scales, w2_meta, prepared_w2
+        del w13_unpacked, w13_scales_chunk, w13_scales_half, w2_unpacked, w2_scales_half
         if raw_scale:
             # Extract the raw E4M3 scale codes once per layer from the
             # stacked prepared scales instead of once per expert.
-            raw_w13_globals = layer.w13_weight_scale_2.data.float().contiguous()
+            raw_w13_globals = w13_globals.contiguous()
             if fused_swiglu_prefill:
                 physical_global = raw_w13_globals.repeat(1, intermediate)
             else:
@@ -1153,11 +1265,8 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
                 .view(torch.uint8)
                 .contiguous()
             )
-            raw_w2_globals = (
-                layer.w2_weight_scale_2.data.float()
-                .reshape(num_experts, 1)
-                .contiguous()
-            )
+            del physical_global
+            raw_w2_globals = w2_globals.reshape(num_experts, 1).contiguous()
             raw_w2_codes = (
                 (prepared_w2_scales.float() / raw_w2_globals[:, :, None])
                 .to(torch.float8_e4m3fn)
@@ -1209,10 +1318,6 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
             layer.w13_tm_scales = Parameter(prepared_w13_scales, requires_grad=False)
             layer.w2_tm_scales = Parameter(prepared_w2_scales, requires_grad=False)
 
-        w13_k_ld = int(w13_meta[0][0].item())
-        w13_q_ld = int(w13_meta[0][1].item())
-        w2_k_ld = int(w2_meta[0][0].item())
-        w2_q_ld = int(w2_meta[0][1].item())
         w13_ptrs = sm70_ops.awq_moe_build_strided_ptrs(
             layer.w13_tm_weight,
             layer.w13_tm_scales,
@@ -1294,14 +1399,9 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
         self._prepare_raw_grouped_decode(layer)
         self._allocate_graph_safe_decode_buffers(layer)
 
-        del layer.w13_weight
-        del layer.w13_weight_scale
-        del layer.w13_weight_scale_2
-        del layer.w13_input_scale
-        del layer.w2_weight
-        del layer.w2_weight_scale
-        del layer.w2_weight_scale_2
-        del layer.w2_input_scale
+        del w13_weight, w2_weight
+        for name in (*checkpoint_fields, "w13_weight_scale", "w2_weight_scale"):
+            delattr(layer, name)
         # Release unused conversion blocks when allocator slack grows large
         # instead of synchronizing the device on every layer.
         if layer.w13_tm_weight.is_cuda:
@@ -1312,7 +1412,7 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
             if slack > 512 * 1024 * 1024:
                 torch.accelerator.empty_cache()
         logger.info_once(
-            "SM70 ModelOpt NVFP4 TurboMind MoE path enabled "
+            "SM70 NVFP4 TurboMind MoE path enabled "
             "(hidden=%d, local_intermediate=%d, local_experts=%d, top_k=%d, "
             "graph_safe_decode=B1-B%d, compact_grouped_decode<=%d routed rows).",
             hidden,
@@ -1329,8 +1429,9 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
             )
         if fused_swiglu_prefill:
             logger.info_once(
-                "SM70 Qwen3.8 indexed-A fused-SwiGLU prefill candidate "
-                "enabled (interleaved W13, exact FP16 epilogue arithmetic)."
+                "SM70 %s indexed-A fused-SwiGLU prefill candidate "
+                "enabled (interleaved W13, exact FP16 epilogue arithmetic).",
+                "Qwen3.8" if qfn_prefill else "Qwen4-35B-A3B",
             )
         if fused_swiglu_decode:
             logger.info_once(
@@ -1500,9 +1601,20 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
             _GROUPED_DECODE_MAX_TOKENS if grouped else _GRAPH_SAFE_MAX_TOKENS
         )
 
-        layer._nvfp4_sm70_output = torch.empty(
-            output_tokens, hidden, dtype=torch.float16, device=device
+        from vllm.distributed.device_communicators.custom_all_reduce import (
+            sm70_custom_ar_ipc_safe_allocation,
         )
+
+        # Reuse the FP8 allocation policy for the resident sum2 input.
+        allocation = (
+            sm70_custom_ar_ipc_safe_allocation()
+            if (hidden, intermediate, experts, top_k) == (2048, 128, 256, 8)
+            else nullcontext()
+        )
+        with allocation:
+            layer._nvfp4_sm70_output = torch.empty(
+                output_tokens, hidden, dtype=torch.float16, device=device
+            )
         config = get_current_vllm_config_or_none()
         share_scratch = device.type == "cuda" and (
             config is None or not config.parallel_config.use_ubatching
@@ -2123,6 +2235,16 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
             else:
                 _mtp_weighted_reduce(buffers["sorted_output"], topk_weights, output)
             return output
+        qwen4_batched_tp = (
+            hidden == 2048 and layer.sm70_nvfp4_intermediate_size == 128 and top_k == 8
+        )
+        dense_permute = (
+            qwen4_batched_tp
+            and _COMPACT_GROUPED_MAX_SLOTS < slots <= 16 * top_k
+            and x.is_contiguous()
+            and topk_ids.is_contiguous()
+            and hasattr(torch.ops._C, "qwen38_moe_permute_dense_sm70_out")
+        )
         if direct_single_token:
             _prepare_single_token_slots(
                 x,
@@ -2133,6 +2255,16 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
             stage_offsets = buffers["compact_offsets"]
             stage_expert_ids = buffers["active_expert_ids"]
             stage_experts = top_k
+        elif dense_permute:
+            torch.ops._C.qwen38_moe_permute_dense_sm70_out(
+                x,
+                topk_ids,
+                buffers["permuted_input"],
+                buffers["expert_offsets"],
+                buffers["sorted_row_idx"],
+                buffers["inv_permuted_idx"],
+            )
+            logger.info_once("SM70 Qwen4 NVFP4 fused dense MoE permute enabled.")
         elif glm53_fused_permute_q8:
             sm70_ops.sm70_glm53_moe_permute_q8_out(
                 x,
@@ -2147,10 +2279,17 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
             stage_expert_ids = buffers["active_expert_ids"]
             stage_experts = slots
         elif not use_m64_w13:
-            output.zero_()
-            topk_ids_i32 = buffers["topk_ids"]
-            topk_ids_i32.copy_(topk_ids, non_blocking=True)
-            buffers["permuted_idx"].fill_(slots)
+            if not qwen4_batched_tp:
+                output.zero_()
+                buffers["permuted_idx"].fill_(slots)
+            topk_ids_i32 = topk_ids
+            if not (
+                qwen4_batched_tp
+                and topk_ids.dtype == torch.int32
+                and topk_ids.is_contiguous()
+            ):
+                topk_ids_i32 = buffers["topk_ids"]
+                topk_ids_i32.copy_(topk_ids, non_blocking=True)
             if indexed_w13:
                 torch.ops._moe_C.moe_permute_metadata_with_scratch(
                     x,
@@ -2215,9 +2354,12 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
             stage_expert_ids = buffers["dense_expert_ids"]
             stage_experts = int(layer.sm70_nvfp4_num_experts)
 
+        # The main runner reads the layer's own tables; a prefill lane gets
+        # its own raw-scale workspace and scale pointer tables.
+        scales = _raw_scale_tables(layer, raw_scale)
         if raw_scale and not use_m64_w13:
             sm70_ops.nvfp4_expand_raw_scales_sm70_out(
-                layer.w13_tm_scales,
+                scales.w13_tm_scales,
                 layer.w13_raw_scale_codes,
                 layer.w13_raw_global_scales,
                 interleaved_w13,
@@ -2247,13 +2389,13 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
                 (
                     buffers["intermediate"][:, :128],
                     layer.w13_head_strided_ptrs_w,
-                    layer.w13_head_strided_ptrs_s,
+                    scales.w13_head_strided_ptrs_s,
                     256,
                 ),
                 (
                     buffers["intermediate"][:, 128:],
                     layer.w13_tail_strided_ptrs_w,
-                    layer.w13_tail_strided_ptrs_s,
+                    scales.w13_tail_strided_ptrs_s,
                     64,
                 ),
             ):
@@ -2272,8 +2414,8 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
                 )
         elif fused_indexed_w13:
             logger.info_once(
-                "SM70 Qwen3.8 NVFP4 indexed-A fused-SwiGLU W13 prefill "
-                "candidate enabled."
+                "SM70 %s NVFP4 indexed-A fused-SwiGLU W13 prefill candidate enabled.",
+                "Qwen4-35B-A3B" if hidden == 2048 else "Qwen3.8",
             )
             sm70_ops.nvfp4_moe_indexed_fused_swiglu_sm70_out(
                 buffers["intermediate"],
@@ -2282,7 +2424,7 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
                 stage_offsets,
                 stage_expert_ids,
                 layer.w13_strided_ptrs_w,
-                layer.w13_strided_ptrs_s,
+                scales.w13_strided_ptrs_s,
                 stage_experts,
                 layer.sm70_nvfp4_w13_k_dim,
                 layer.sm70_nvfp4_w13_n_dim,
@@ -2290,8 +2432,11 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
             )
         elif indexed_w13:
             logger.info_once(
-                "SM70 Qwen3.8 NVFP4 indexed-A W13 prefill route enabled "
-                "(TP4, E512/K10, materialized input rows skipped)."
+                "SM70 %s NVFP4 indexed-A W13 prefill route enabled "
+                "(TP4, E%d/K%d, materialized input rows skipped).",
+                "Qwen4-35B-A3B" if hidden == 2048 else "Qwen3.8",
+                layer.sm70_nvfp4_num_experts,
+                top_k,
             )
             sm70_ops.nvfp4_moe_indexed_dense_stage_sm70_out(
                 buffers["gate_up"],
@@ -2300,7 +2445,7 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
                 stage_offsets,
                 stage_expert_ids,
                 layer.w13_strided_ptrs_w,
-                layer.w13_strided_ptrs_s,
+                scales.w13_strided_ptrs_s,
                 stage_experts,
                 layer.sm70_nvfp4_w13_k_dim,
                 layer.sm70_nvfp4_w13_n_dim,
@@ -2315,7 +2460,7 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
                 buffers["gate_up"],
                 buffers["permuted_input"],
                 layer.w13_tm_weight,
-                layer.w13_tm_scales,
+                scales.w13_tm_scales,
                 topk_ids.view(-1),
                 buffers["sorted_row_idx"],
                 True,
@@ -2327,7 +2472,7 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
                 stage_offsets,
                 stage_expert_ids,
                 layer.w13_strided_ptrs_w,
-                layer.w13_strided_ptrs_s,
+                scales.w13_strided_ptrs_s,
                 stage_experts,
                 layer.sm70_nvfp4_w13_k_dim,
                 layer.sm70_nvfp4_w13_n_dim,
@@ -2342,7 +2487,7 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
             )
         if raw_scale:
             sm70_ops.nvfp4_expand_raw_scales_sm70_out(
-                layer.w2_tm_scales,
+                scales.w2_tm_scales,
                 layer.w2_raw_scale_codes,
                 layer.w2_raw_global_scales,
                 False,
@@ -2353,7 +2498,7 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
             stage_offsets,
             stage_expert_ids,
             layer.w2_strided_ptrs_w,
-            layer.w2_strided_ptrs_s,
+            scales.w2_strided_ptrs_s,
             stage_experts,
             layer.sm70_nvfp4_w2_k_dim,
             layer.sm70_nvfp4_w2_n_dim,
@@ -2368,7 +2513,9 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
                 buffers["sorted_output"],
                 topk_weights,
                 buffers["inv_permuted_idx"],
-                None if glm53_fused_permute_q8 else buffers["expert_offsets64"],
+                None
+                if glm53_fused_permute_q8 or dense_permute
+                else buffers["expert_offsets64"],
                 top_k,
                 output,
             )
@@ -2413,8 +2560,23 @@ class ModelOptNvFp4SM70MoEMethod(ModelOptNvFp4FusedMoE):
         del layer, x, router_logits, input_ids
         raise NotImplementedError("SM70 NVFP4 MoE is not a monolithic route.")
 
-    def get_fused_moe_quant_config(  # type: ignore[override]
-        self, layer: RoutedExperts
+    def get_fused_moe_quant_config(
+        self, layer: torch.nn.Module
     ) -> FusedMoEQuantConfig | None:
         del layer
         return None
+
+
+class ModelOptNvFp4SM70MoEMethod(NvFp4SM70MoEMethod, ModelOptNvFp4FusedMoE):
+    """Use the ModelOpt loader with the native SM70 implementation."""
+
+    def __init__(
+        self, quant_config: ModelOptNvFp4Config, moe_config: FusedMoEConfig
+    ) -> None:
+        if quant_config.quant_method not in {"NVFP4", "W4A16_NVFP4"}:
+            raise NotImplementedError(
+                "SM70 TurboMind ModelOpt NVFP4 MoE requires NVFP4-family "
+                f"checkpoint weights, got {quant_config.quant_method}."
+            )
+        super().__init__(moe_config)
+        self.quant_config = quant_config

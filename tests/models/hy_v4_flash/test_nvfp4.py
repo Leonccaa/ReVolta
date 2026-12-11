@@ -13,8 +13,12 @@ from torch.nn import functional as F
 from vllm.config import DeviceConfig
 from vllm.distributed import parallel_state
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+from vllm.model_executor.layers.quantization import modelopt
 from vllm.model_executor.layers.quantization import sm70_turbomind as sm70_tm
-from vllm.model_executor.layers.quantization.modelopt import ModelOptNvFp4Config
+from vllm.model_executor.layers.quantization.modelopt import (
+    ModelOptNvFp4Config,
+    ModelOptNvFp4FusedMoE,
+)
 from vllm.model_executor.layers.quantization.mxfp4_sm70_moe import Mxfp4SM70MoEMethod
 from vllm.model_executor.layers.quantization.nvfp4_sm70_moe import (
     ModelOptNvFp4SM70MoEMethod,
@@ -82,7 +86,7 @@ def sample(tmp_path):
     return path, reference
 
 
-def _load(sample, monkeypatch, vllm_config, device):
+def _load(sample, monkeypatch, vllm_config, device, backend="turbomind"):
     model = HYV4FlashModel.__new__(HYV4FlashModel)
     nn.Module.__init__(model)
     model.config = HYV4FlashConfig.from_dict(
@@ -110,6 +114,12 @@ def _load(sample, monkeypatch, vllm_config, device):
         monkeypatch.setattr(sm70_tm, "should_use_nvfp4_moe_turbomind", lambda: True)
     else:
         vllm_config.device_config = DeviceConfig(device=device)
+    if backend == "turbomind":
+        # Since 0.2.0 an admitted skinny kernel takes SM70 NVFP4 experts first.
+        monkeypatch.setattr(
+            modelopt, "_sm70_moe_backend_requested_explicitly", lambda layer: False
+        )
+        monkeypatch.setattr(sm70_tm, "should_use_nvfp4_moe_turbomind", lambda: True)
     model.layers = nn.ModuleList([nn.Module(), nn.Module()])
     with torch.device(device), set_default_torch_dtype(torch.float16):
         mlp = HYV4FlashMoE(model.config, quant_config, "model.layers.1.mlp")
@@ -122,8 +132,12 @@ def _load(sample, monkeypatch, vllm_config, device):
     )
     assert isinstance(mlp.routed_expert_down_proj.quant_method, UnquantizedLinearMethod)
     layer = mlp.experts
-    assert isinstance(layer.quant_method, ModelOptNvFp4SM70MoEMethod)
-    assert layer.quant_method.use_a16
+    if backend == "turbomind":
+        assert isinstance(layer.quant_method, ModelOptNvFp4SM70MoEMethod)
+        assert layer.quant_method.use_a16
+    else:
+        assert isinstance(layer.quant_method, ModelOptNvFp4FusedMoE)
+        assert layer.quant_method.nvfp4_backend.name == "SM70_SKINNY"
     assert layer.swiglu_limit == 10.0
     assert (layer.top_k, layer.local_num_experts) == (16, 512)
     assert (layer.hidden_size, layer.intermediate_size_per_partition) == (1536, 384)
@@ -158,7 +172,7 @@ def _dequant(packed, scale, global_scale):
 @torch.inference_mode()
 def test_hy4_nvfp4_loader_tp4_cpu(sample, monkeypatch, tp1):
     layer = _load(sample, monkeypatch, tp1, device="cpu")
-    _validate_weight_layout(layer)
+    _validate_weight_layout(layer, checkpoint_format="modelopt")
     _, reference = sample
     for expert in _LOADED_EXPERTS:
         for index, projection in enumerate(("gate_proj", "up_proj")):
@@ -265,3 +279,21 @@ def test_hy4_nvfp4_sm70_against_torch(sample, monkeypatch, tp1):
         target = expected[:tokens]
         assert (actual - target).norm() / target.norm() < 5e-3
         torch.testing.assert_close(actual, target, atol=0.02, rtol=1e-2)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not current_platform.is_device_capability(70),
+    reason="requires SM70 CUDA",
+)
+@torch.inference_mode()
+def test_hy4_nvfp4_sm70_default_skinny_keeps_swiglu_clamp(sample, monkeypatch, tp1):
+    layer = _load(sample, monkeypatch, tp1, device="cuda", backend="skinny")
+    # Exported checkpoints share one gate/up global factor; skinny needs it
+    # and would fall back to TurboMind otherwise.
+    layer.w13_weight_scale_2[:, 1] = layer.w13_weight_scale_2[:, 0]
+    method = layer.quant_method
+    method.process_weights_after_loading(layer)
+    assert layer.quant_method is method
+    # The kernel's quant config is built before the skinny repack consumes
+    # the scale tensors; it carries Hy4's SwiGLU clamp.
+    assert method.moe_quant_config.gemm1_clamp_limit == 10.0

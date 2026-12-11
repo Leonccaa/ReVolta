@@ -19,6 +19,7 @@ from vllm import envs
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.compilation.sm70_decode_graph import use_sm70_decode_graph_semantics
 from vllm.config import VllmConfig, get_current_vllm_config
+from vllm.config.kernel import Sm70GdnTuningConfig
 from vllm.config.sm70_dflash2 import (
     capture_sm70_dflash2_config,
     sm70_dflash2_enabled,
@@ -93,6 +94,7 @@ from vllm.v1.attention.backends.utils import (
     PAD_SLOT_ID,
     compute_causal_conv1d_metadata,
 )
+from vllm.v1.lane.scope import scoped_get, scoped_set
 from vllm.v1.worker.gpu.spec_decode import uses_dflash_selector_engine
 from vllm.v1.worker.workspace import current_workspace_manager
 
@@ -405,33 +407,35 @@ def _sm70_profile_trace_enabled() -> bool:
     return envs.VLLM_SM70_PROFILE_TRACE and not torch.compiler.is_compiling()
 
 
-# VLLM_SM70_QWEN38_WIDE_M_GDN: token bound of the widened verify admissions
-# (max_num_seqs 8 x MTP4 = 40 tokens; the Triton/copy kernels are M-generic).
-_SM70_GDN_WIDE_M_MAX_TOKENS = 48
-
-
-def _sm70_gdn_wide_tokens_ok(num_tokens: int) -> bool:
+def _sm70_gdn_wide_tokens_ok(num_tokens: int, tuning: Sm70GdnTuningConfig) -> bool:
+    # VLLM_SM70_QWEN38_WIDE_M_GDN; the Triton/copy kernels are M-generic.
     return bool(
-        envs.VLLM_SM70_QWEN38_WIDE_M_GDN
-        and 2 <= num_tokens <= _SM70_GDN_WIDE_M_MAX_TOKENS
+        envs.VLLM_SM70_QWEN38_WIDE_M_GDN and 2 <= num_tokens <= tuning.wide_max_tokens
     )
 
 
-def _sm70_gdn_tail_copy_tokens_ok(num_tokens: int) -> bool:
+def _sm70_gdn_tail_copy_tokens_ok(num_tokens: int, tuning: Sm70GdnTuningConfig) -> bool:
     """Token counts of the opt-in tail-copy / direct-output routes.
 
-    1CatAI #927/#928/#929/#936 admit the MTP4 verify widths 5 and 20 (1 and 4
-    requests); VLLM_SM70_QWEN38_WIDE_M_GDN admits 2..48 tokens.
+    The defaults from 1CatAI #927/#928/#929/#936 cover MTP4 verification at
+    1 and 4 requests (5 and 20 tokens). The wide profile defaults to 2..64.
     """
-    return num_tokens in (5, 20) or _sm70_gdn_wide_tokens_ok(num_tokens)
+    return num_tokens in tuning.tail_copy_tokens or _sm70_gdn_wide_tokens_ok(
+        num_tokens, tuning
+    )
 
 
-def _sm70_mixed_qkv_verify_tokens_ok(num_tokens: int) -> bool:
+def _sm70_mixed_qkv_verify_tokens_ok(
+    num_tokens: int, tuning: Sm70GdnTuningConfig
+) -> bool:
     """Token band of the fused mixed-QKV GDN verifier (default 2..16)."""
     return (
-        1 < num_tokens <= 16
-        or (envs.VLLM_SM70_GDN_TAIL_COPY and num_tokens == 20)
-        or _sm70_gdn_wide_tokens_ok(num_tokens)
+        1 < num_tokens <= tuning.mixed_qkv_verify_max_tokens
+        or (
+            envs.VLLM_SM70_GDN_TAIL_COPY
+            and num_tokens in tuning.mixed_qkv_verify_tail_copy_tokens
+        )
+        or _sm70_gdn_wide_tokens_ok(num_tokens, tuning)
     )
 
 
@@ -1092,6 +1096,8 @@ def _sm70_gdn_graph_buffer_copy(
         }
     else:
         _SM70_GDN_GRAPH_META[key].update(tensor_meta)
+    if label == "gdn_hidden_states":
+        flashnext_prefill_ops.wait_hc_ag_peers_if_needed()
     buffer.copy_(tensor)
 
 
@@ -1329,6 +1335,8 @@ def _sm70_gdn_projection_dump_impl(
     label: str,
     layer_name: LayerNameType,
 ) -> torch.Tensor:
+    if label.startswith("gdn_hidden_states"):
+        flashnext_prefill_ops.wait_hc_ag_peers_if_needed()
     _sm70_gdn_graph_buffer_copy(label, layer_name, tensor, "proj")
     if torch.cuda.is_current_stream_capturing():
         return tensor.clone()
@@ -1561,6 +1569,53 @@ direct_register_custom_op(
     op_func=_sm70_qwen_gdn_rmsnorm_gated_impl,
     fake_impl=_sm70_qwen_gdn_rmsnorm_gated_fake,
 )
+
+
+@triton.jit
+def _gdn_spec_replay_record_kernel(
+    qkv_ptr,
+    qkv_stride,
+    a_ptr,
+    a_stride,
+    b_ptr,
+    b_stride,
+    start_ptr,
+    start_stride,
+    replay_qkv_ptr,
+    replay_a_ptr,
+    replay_b_ptr,
+    table_ptr,
+    table_stride,
+    num_reqs,
+    QKV_WIDTH: tl.constexpr,
+    HEADS: tl.constexpr,
+    BLOCK_QKV: tl.constexpr,
+    BLOCK_HEADS: tl.constexpr,
+):
+    """Copy one verifier token's q/k/v, a and b rows into the replay buffers.
+
+    Program ``t < num_reqs`` also writes request ``t``'s running state block
+    into the last column of the replay table.
+    """
+    t = tl.program_id(0)
+    cols = tl.arange(0, BLOCK_QKV)
+    cmask = cols < QKV_WIDTH
+    row = tl.load(qkv_ptr + t * qkv_stride + cols, mask=cmask)
+    tl.store(replay_qkv_ptr + t * QKV_WIDTH + cols, row, mask=cmask)
+    heads = tl.arange(0, BLOCK_HEADS)
+    hmask = heads < HEADS
+    tl.store(
+        replay_a_ptr + t * HEADS + heads,
+        tl.load(a_ptr + t * a_stride + heads, mask=hmask),
+        mask=hmask,
+    )
+    tl.store(
+        replay_b_ptr + t * HEADS + heads,
+        tl.load(b_ptr + t * b_stride + heads, mask=hmask),
+        mask=hmask,
+    )
+    if t < num_reqs:
+        tl.store(table_ptr + t * table_stride, tl.load(start_ptr + t * start_stride))
 
 
 def _sm70_compile_graph_interleaved_indices(
@@ -1926,12 +1981,18 @@ def fi_chunk_gated_delta_rule(
         return result.unsqueeze(0), None
 
 
-def _sm70_native_gdn_prefill_workspace(tokens: int) -> list[torch.Tensor]:
-    scratch_shape = (1, tokens, 12, 64)
+_QWEN4_SM70_GDN_HEADS = ((4, 8), (8, 16))
+_SM70_NATIVE_GDN_HEADS = (*_QWEN4_SM70_GDN_HEADS, (4, 12))
+
+
+def _sm70_native_gdn_prefill_workspace(
+    tokens: int, num_v_heads: int = 12
+) -> list[torch.Tensor]:
+    scratch_shape = (1, tokens, num_v_heads, 64)
     return current_workspace_manager().get_simultaneous(
         (scratch_shape, torch.float16),
         (scratch_shape, torch.float16),
-        ((1, tokens, 12), torch.float32),
+        ((1, tokens, num_v_heads), torch.float32),
     )
 
 
@@ -1954,6 +2015,7 @@ def flashqla_sm70_chunk_gated_delta_rule(
     gate_is_exp: bool = False,
     *,
     allow_native: bool = False,
+    wide_batch: bool = False,
 ):
     use_original_tilelang = _sm70_flashqla_original_prefill_enabled()
     if use_original_tilelang:
@@ -2036,14 +2098,16 @@ def flashqla_sm70_chunk_gated_delta_rule(
         # The native kernel consumes chunk_indices but not chunk_offsets; this
         # call requests only the final state, not intermediate chunk states.
         # This also covers single-token rows already routed through the chunk path.
+        num_k_heads, num_v_heads = q_arg.shape[2], v_arg.shape[2]
         use_native = (
             allow_native
             and envs.VLLM_SM70_GDN_NATIVE_PREFILL
             and flashnext_prefill_ops.has_sm70_flashnext_prefill_ops()
             and q_arg.shape[0] == 1
-            and q_arg.shape[2:] == (4, 128)
+            and q_arg.shape[2:] == (num_k_heads, 128)
             and k_arg.shape == q_arg.shape
-            and v_arg.shape == (1, q_arg.shape[1], 12, 128)
+            and (num_k_heads, num_v_heads) in _SM70_NATIVE_GDN_HEADS
+            and v_arg.shape == (1, q_arg.shape[1], num_v_heads, 128)
             and g_arg.dtype == torch.float32
             and beta_arg.dtype in (torch.float16, torch.float32)
             and state_arg.dtype == torch.float32
@@ -2060,7 +2124,7 @@ def flashqla_sm70_chunk_gated_delta_rule(
             # Both native launches use the current model stream and neither
             # scratch nor its views escape this call. Capture uses TileLang.
             a_bar_buf, p_buf, g_cs_buf = _sm70_native_gdn_prefill_workspace(
-                q_arg.shape[1]
+                q_arg.shape[1], num_v_heads
             )
             out = torch.empty_like(v_arg) if output is None else output
             need_store = bool(output_final_state or inplace_final_state)
@@ -2068,7 +2132,7 @@ def flashqla_sm70_chunk_gated_delta_rule(
                 None
                 if (inplace_final_state or not output_final_state)
                 else torch.empty(
-                    (cu_arg.numel() - 1, 12, 128, 128),
+                    (cu_arg.numel() - 1, num_v_heads, 128, 128),
                     dtype=torch.float32,
                     device=q_arg.device,
                 )
@@ -2083,7 +2147,14 @@ def flashqla_sm70_chunk_gated_delta_rule(
                 if has_initial_state is not None
                 else None
             )
-            torch.ops.vllm_sm70_fn_prefill.gdn_chunk_fwd_fused_sm70(
+            use_wide = wide_batch and num_v_heads == 8 and cu_arg.numel() > 2
+            native = torch.ops.vllm_sm70_fn_prefill
+            launch_chunk = (
+                native.gdn_chunk_fwd_fused_wide_sm70
+                if use_wide
+                else native.gdn_chunk_fwd_fused_sm70
+            )
+            launch_chunk(
                 q_arg,
                 k_arg,
                 v_arg,
@@ -2106,7 +2177,8 @@ def flashqla_sm70_chunk_gated_delta_rule(
                 need_store,
             )
             _log_runtime_route_once(
-                "Using native SM70 80-CTA HMMA GDN chunk prefill path."
+                "Using native SM70 %d-CTA HMMA GDN chunk prefill path.",
+                32 if use_wide else (80 if num_v_heads == 12 else 64),
             )
         else:
             _, _, out, _, final_state = chunk_gated_delta_rule_fwd_sm70_tilelang(
@@ -2218,6 +2290,11 @@ class ChunkGatedDeltaRule(CustomOp):
         vllm_config = get_current_vllm_config()
         backend, active_backend = _resolve_gdn_prefill_backend(vllm_config)
         self.gdn_prefill_backend = active_backend
+        self._sm70_gdn_prefill_roofline = (
+            vllm_config.kernel_config.sm70_gdn_prefill_roofline
+            and vllm_config.model_config is not None
+            and vllm_config.model_config.get_hidden_size() == 2048
+        )
 
         if (
             backend in ("flashinfer", "cutedsl", "flashqla_sm70")
@@ -2340,6 +2417,7 @@ class ChunkGatedDeltaRule(CustomOp):
             core_attn_out=core_attn_out,
             gate_is_exp=gate_is_exp,
             allow_native=self._use_v2_model_runner,
+            wide_batch=self._sm70_gdn_prefill_roofline,
         )
         return o, final_state
 
@@ -2467,6 +2545,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self.sm70_gdn_input_skinny_k4 = (
             vllm_config.kernel_config.sm70_gdn_input_skinny_k4
         )
+        self.sm70_gdn_tuning = (
+            vllm_config.kernel_config.sm70_gdn_tuning or Sm70GdnTuningConfig()
+        )
         if current_platform.is_xpu():
             self._forward_method = self.forward_xpu
         elif current_platform.is_cpu():
@@ -2576,16 +2657,39 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self._prefill_kernels_warmed_up = False
         builds_on_accelerator = self.dt_bias.device.type not in ("cpu", "meta")
         is_sm70 = builds_on_accelerator and current_platform.is_device_capability(70)
-        if (
+        local_heads = (
+            self.num_k_heads // self.tp_size,
+            self.num_v_heads // self.tp_size,
+        )
+        qwen4_head_geometry = (
+            local_heads in _QWEN4_SM70_GDN_HEADS
+            and self.head_k_dim == self.head_v_dim == 128
+        )
+        self._sm70_prefill_sigmoid_norm = (
+            is_sm70
+            and vllm_config.use_v2_model_runner
+            and vllm_config.kernel_config.sm70_gdn_prefill_roofline
+            and self.hidden_size == 2048
+            and qwen4_head_geometry
+            and self.norm.activation == "sigmoid"
+            and self.norm.weight.dtype in (torch.float16, torch.float32)
+            and envs.VLLM_SM70_GDN_NATIVE_PREFILL
+            and flashnext_prefill_ops.has_sm70_flashnext_prefill_ops()
+        )
+        # Whether the native prefill may run.
+        self._sm70_native_prefill = (
             is_sm70
             and vllm_config.use_v2_model_runner
             and envs.VLLM_SM70_GDN_NATIVE_PREFILL
             and flashnext_prefill_ops.has_sm70_flashnext_prefill_ops()
-        ):
+        )
+        if self._sm70_native_prefill:
             # Reserve before memory profiling and graph capture. Each layer
-            # requests the same capacity from the worker's shared workspace.
+            # requests the same capacity from the worker's shared workspace,
+            # for the main path's step (a lane reserves its own).
             _sm70_native_gdn_prefill_workspace(
-                vllm_config.scheduler_config.max_num_batched_tokens
+                vllm_config.main_step_buffer_rows(),
+                max(12, local_heads[1]) if qwen4_head_geometry else 12,
             )
         self._sm70_spec_cache_stride = 1
         if vllm_config.speculative_config is not None:
@@ -2625,11 +2729,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             vllm_config.speculative_config is not None
             and vllm_config.speculative_config.gdn_spec_state_replay
         )
-        self._replay_general_geometry = bool(
-            self.spec_state_replay
-            and vllm_config.speculative_config is not None
-            and not vllm_config.speculative_config.use_dflash()
-        )
         if self.spec_state_replay:
             speculative = vllm_config.speculative_config
             assert speculative is not None
@@ -2647,6 +2746,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 )
             else:
                 self._init_spec_state_replay(vllm_config)
+        elif is_sm70:
+            # The ordinary state table is shared by both schedulers.
+            self._init_sm70_direct_verify_norm(vllm_config)
         self.enable_sm70_dflash2_fused_gdn_verify = bool(
             sm70_dflash2_enabled(
                 "fused_gdn_verify", capture_sm70_dflash2_config(vllm_config)
@@ -4111,6 +4213,21 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             out.copy_(kernel_out)
         return out.unsqueeze(0)
 
+    def reserve_lane_native_prefill_workspace(self, tokens: int) -> None:
+        """A prefill lane's: only when its prefill takes the native kernel
+        (flashqla_sm70_chunk_gated_delta_rule), at this layer's V heads. The
+        kernel takes FP32 recurrent states only."""
+        heads = (self.num_k_heads // self.tp_size, self.num_v_heads // self.tp_size)
+        if (
+            self._sm70_native_prefill
+            and self.get_state_dtype()[1] == torch.float32
+            and self.gdn_prefill_backend == "flashqla_sm70"
+            and _sm70_flashqla_original_prefill_enabled()
+            and heads in _SM70_NATIVE_GDN_HEADS
+            and self.head_k_dim == self.head_v_dim == 128
+        ):
+            _sm70_native_gdn_prefill_workspace(tokens, heads[1])
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -4163,28 +4280,27 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             return self.forward_cuda(hidden_states, output, defer_tp_reduce=True)
         return self._forward_method(hidden_states, output)
 
-    def _compute_output_projection(
+    def _gated_norm(
         self,
         core_attn_out: torch.Tensor,
         z: torch.Tensor,
         num_tokens: int,
-        defer_tp_reduce: bool = False,
+        layer_name: LayerNameType,
     ) -> torch.Tensor:
-        """Part 3: RMSNormGated + output linear projection.
-
-        The RMSNormGated + quant sequence is eligible for fusion
-        by the compilation pass when fuse_norm_quant is enabled.
-        """
-        layer_name = _encode_layer_name(self.prefix)
-        total_start = _sm70_gdn_prefill_profile_start()
-        z_shape_og = z.shape
-        core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
-        z = z.reshape(-1, z.shape[-1])
-        core_attn_out = _sm70_dump_gdn_projection_tensor(
-            "proj_core_in", layer_name, core_attn_out
-        )
-        z = _sm70_dump_gdn_projection_tensor("proj_z", layer_name, z)
-        profile_start = _sm70_gdn_prefill_profile_start()
+        """RMSNormGated of ``[tokens * heads, head_v_dim]`` rows."""
+        if (
+            not torch.compiler.is_compiling()
+            and self._sm70_prefill_sigmoid_norm
+            and num_tokens >= 256
+            and not envs.VLLM_BATCH_INVARIANT
+            and core_attn_out.dtype == z.dtype == torch.float16
+            and core_attn_out.is_contiguous()
+            and z.is_contiguous()
+            and _qwen_gdn_has_prefill(layer_name)
+        ):
+            return ops.sm70_gdn_prefill_sigmoid_norm(
+                core_attn_out, z, self.norm.weight, self.norm.eps, num_tokens
+            )
         use_sm70_onepass_norm = (
             self.enable_sm70_gdn_rmsnorm_onepass
             and num_tokens == 1
@@ -4238,6 +4354,33 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
         else:
             core_attn_out = self.norm(core_attn_out, z)
+        return core_attn_out
+
+    def _compute_output_projection(
+        self,
+        core_attn_out: torch.Tensor,
+        z: torch.Tensor,
+        num_tokens: int,
+        defer_tp_reduce: bool = False,
+    ) -> torch.Tensor:
+        """Part 3: RMSNormGated + output linear projection.
+
+        The RMSNormGated + quant sequence is eligible for fusion
+        by the compilation pass when fuse_norm_quant is enabled.
+        """
+        layer_name = _encode_layer_name(self.prefix)
+        total_start = _sm70_gdn_prefill_profile_start()
+        z_shape_og = z.shape
+        core_attn_out = core_attn_out.reshape(-1, core_attn_out.shape[-1])
+        z = z.reshape(-1, z.shape[-1])
+        core_attn_out = _sm70_dump_gdn_projection_tensor(
+            "proj_core_in", layer_name, core_attn_out
+        )
+        z = _sm70_dump_gdn_projection_tensor("proj_z", layer_name, z)
+        profile_start = _sm70_gdn_prefill_profile_start()
+        if not getattr(self, "_sm70_fused_verify_norm", False):
+            # Otherwise the recurrent core already applied the gated norm.
+            core_attn_out = self._gated_norm(core_attn_out, z, num_tokens, layer_name)
         _sm70_gdn_prefill_profile_end(
             layer_name,
             "projection_norm",
@@ -4251,7 +4394,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         core_attn_out = core_attn_out.flatten(-2)  # ... h d -> ... (h d)
         profile_start = _sm70_gdn_prefill_profile_start()
         if defer_tp_reduce:
-            proj_out, _ = self.out_proj(core_attn_out, reduce_results=False)
+            from vllm._sm70_flashnext_prefill_ops import (
+                maybe_hc_prefill_output_projection,
+            )
+
+            proj_out = maybe_hc_prefill_output_projection(core_attn_out, self.out_proj)
+            if proj_out is None:
+                proj_out, _ = self.out_proj(core_attn_out, reduce_results=False)
         else:
             proj_out, _ = self.out_proj(core_attn_out)
         _sm70_gdn_prefill_profile_end(
@@ -4377,9 +4526,12 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         """
         num_tokens = hidden_states.size(0)
         layer_name = _encode_layer_name(self.prefix)
-        # Replay is restricted to the MRv2 SM70 mixed-QKV verifier. Its core
-        # initializes this buffer after checking the per-batch metadata.
-        allocate_core_out = torch.empty if self.spec_state_replay else torch.zeros
+        # The SM70 verifier initializes this buffer after checking the batch.
+        allocate_core_out = (
+            torch.empty
+            if self.spec_state_replay or self._sm70_direct_verify_norm
+            else torch.zeros
+        )
         core_shape = (num_tokens, self.num_v_heads // self.tp_size, self.head_v_dim)
         if _sm70_qwen_gdn_input_core_boundary_enabled():
             z = torch.empty(
@@ -4466,6 +4618,11 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             layer_name,
             hidden_states,
         )
+        from vllm.models.qwen4_exp.nvidia.sm70_hc_prefill_peer import (
+            hc_prefill_peer_active,
+        )
+
+        peer_prefill = hc_prefill_peer_active()
         use_qwen38_fused_input = bool(
             getattr(self, "sm70_qwen38_fp16_fused_input", False)
             # A LoRA wrapper owns additional projection work. Only bypass plain
@@ -4473,6 +4630,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and isinstance(self.in_proj_qkvz, LinearBase)
             and isinstance(self.in_proj_ba, LinearBase)
             and use_sm70_decode_graph_semantics()
+            and not peer_prefill
             and not _sm70_gdn_projection_dump_requested(layer_name)
         )
         if use_qwen38_fused_input:
@@ -4488,8 +4646,18 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             )
             z = z.reshape(z.size(0), -1, self.head_v_dim)
         else:
-            mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
-            ba, _ = self.in_proj_ba(hidden_states)
+            if peer_prefill:
+                mixed_qkvz, ba = torch.ops.vllm.qwen_gdn_hc_prefill_input(
+                    hidden_states,
+                    layer_name,
+                    (2 * self.key_dim + 2 * self.value_dim) // self.tp_size,
+                    2
+                    * self.num_v_heads
+                    // (1 if self.disable_tp_for_ba_proj else self.tp_size),
+                )
+            else:
+                mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+                ba, _ = self.in_proj_ba(hidden_states)
             mixed_qkvz = _sm70_dump_gdn_projection_tensor(
                 "in_proj_qkvz", layer_name, mixed_qkvz
             )
@@ -4504,7 +4672,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 envs.VLLM_SM70_GDN_TAIL_COPY  # 1CatAI #936, opt-in here
                 and not self.gqa_interleaved_layout
                 and not self.disable_tp_for_ba_proj
-                and _sm70_gdn_tail_copy_tokens_ok(mixed_qkvz.shape[0])
+                and _sm70_gdn_tail_copy_tokens_ok(
+                    mixed_qkvz.shape[0], self.sm70_gdn_tuning
+                )
                 and (self.key_dim * 2 + self.value_dim) // self.tp_size == 2560
                 and self.value_dim // self.tp_size == 1536
                 and _can_fuse_gdn_projection_split(mixed_qkvz, ba)
@@ -4568,16 +4738,28 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             layer_name,
             core_attn_out,
         )
-        core_attn_out = _qwen_gdn_run_recurrent_core(
-            self,
-            mixed_qkv=mixed_qkv,
-            b=b,
-            a=a,
-            core_attn_out=core_attn_out,
-            layer_name=layer_name,
-            conv_state_cache=conv_state_cache,
-            ssm_state_cache=ssm_state_cache,
-        )
+        if self._sm70_fused_verify_norm:
+            core_attn_out = torch.ops.vllm.qwen_gdn_attention_core_fused_norm(
+                mixed_qkv,
+                b,
+                a,
+                z,
+                core_attn_out,
+                conv_state_cache,
+                ssm_state_cache,
+                layer_name,
+            )
+        else:
+            core_attn_out = _qwen_gdn_run_recurrent_core(
+                self,
+                mixed_qkv=mixed_qkv,
+                b=b,
+                a=a,
+                core_attn_out=core_attn_out,
+                layer_name=layer_name,
+                conv_state_cache=conv_state_cache,
+                ssm_state_cache=ssm_state_cache,
+            )
 
         # ============================================================
         # Part 3: Output Projection
@@ -4823,6 +5005,26 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                         validate_data=True,
                     )
                     conv_state_line.zero_()
+            if self.spec_state_replay:
+                # Mixed prefill/verification gathers the speculative rows into
+                # compact QKV and uses the full state-table width without
+                # fusing initialization of the verifier output.
+                width = self._sm70_spec_cache_stride
+                state_indices = torch.zeros(
+                    (1, width), device=device, dtype=torch.int32
+                )
+                causal_conv1d_update(
+                    torch.zeros((width, qkv_dim), device=device, dtype=dtype),
+                    conv_state,
+                    conv_weights,
+                    self.conv1d.bias,
+                    self.activation,
+                    conv_state_indices=state_indices[:, 0],
+                    num_accepted_tokens=state_indices.new_ones(1),
+                    query_start_loc=state_indices.new_tensor([0, width]),
+                    max_query_len=width,
+                    validate_data=False,
+                )
         except Exception:
             logger.warning(
                 "SM70 GDN causal-conv update warmup failed for layer %s. "
@@ -5491,10 +5693,17 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         )
 
     _native_spec_replay: SpecReplayState | None = None
+    # Native MTP verifier with the gated RMSNorm epilogue: the recurrent core
+    # returns normed rows for every batch (see qwen_gdn_attention_core_fused_norm).
+    _sm70_fused_verify_norm = False
+    _sm70_direct_verify_norm = False
+    _sm70_fused_norm_z: torch.Tensor | None = None
+    _sm70_norm_fused_done = False
 
     def bind_deferred_replay(self, replay: SpecReplayState, group: int) -> None:
-        self._native_spec_replay = replay
-        self._native_checkpoint_slots = replay.spec_ckpt_slot[group]
+        # Per runner: a prefill lane binds its own model state's replay.
+        scoped_set(self, "_native_spec_replay", replay)
+        scoped_set(self, "_native_checkpoint_slots", replay.spec_ckpt_slot[group])
 
     def _deferred_replay_out(
         self,
@@ -5541,7 +5750,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         counts: torch.Tensor,
         rmap: torch.Tensor,
     ) -> None:
-        replay = self._native_spec_replay
+        replay = scoped_get(self, "_native_spec_replay")
         assert replay is not None
         heads = self.num_v_heads // self.tp_size
         kv_width = (2 * self.key_dim + self.value_dim) // self.tp_size
@@ -5565,7 +5774,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
     def _flush_plain_deferred_replay(
         self, state: torch.Tensor, indices: torch.Tensor
     ) -> None:
-        replay = self._native_spec_replay
+        replay = scoped_get(self, "_native_spec_replay")
         if replay is not None:
             rows = indices.shape[0]
             self.commit_deferred_replay(
@@ -5580,6 +5789,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         self._replay_slots = spec_config.num_speculative_state_tokens() + 1
         max_reqs = vllm_config.scheduler_config.max_num_seqs
         max_tokens = max_reqs * self._replay_slots
+        num_k_heads = self.num_k_heads // self.tp_size
         num_v_heads = self.num_v_heads // self.tp_size
         qkv_width = (2 * self.key_dim + self.value_dim) // self.tp_size
         dtype = vllm_config.model_config.dtype
@@ -5614,12 +5824,50 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and (spec_config.use_qwen4_exp_mtp() or spec_config.use_dflash())
             and not envs.VLLM_BATCH_INVARIANT
             and dtype == torch.float16
-            and self.tp_size == 4
-            and self.num_k_heads == 16
-            and self.num_v_heads == 48
+            and (num_k_heads, num_v_heads) in _SM70_NATIVE_GDN_HEADS
             and self.head_k_dim == self.head_v_dim == 128
             and hasattr(torch.ops._C, "sm70_gdn_verify_out")
         )
+        self._sm70_fused_verify_norm = bool(
+            self._native_gdn_verify
+            and spec_config.use_qwen4_exp_mtp()
+            and self._supports_sm70_fused_verify_norm()
+        )
+
+    def _supports_sm70_fused_verify_norm(self) -> bool:
+        return (
+            hasattr(torch.ops._C, "sm70_gdn_verify_gated_norm_out")
+            and not _sm70_qwen_gdn_input_core_boundary_enabled()
+            and not envs.VLLM_SM70_QWEN_GDN_INPUT_PROJECTION_OP
+            and not envs.VLLM_SM70_QWEN_GDN_CONTEXT_CORE
+            and self.norm.weight.shape == (128,)
+            and self.norm.weight.dtype in (torch.float16, torch.float32)
+            and self.norm.group_size is None
+            and self.norm.norm_before_gate
+            and self.norm.activation in ("silu", "swish", "sigmoid")
+        )
+
+    def _init_sm70_direct_verify_norm(self, config: VllmConfig) -> None:
+        spec = config.speculative_config
+        self._sm70_direct_verify_norm = bool(
+            envs.VLLM_SM70_MTP_GDN_NATIVE_VERIFY
+            and spec is not None
+            and spec.use_qwen4_exp_mtp()
+            and config.use_v2_model_runner
+            and config.model_config.dtype == torch.float16
+            and not envs.VLLM_BATCH_INVARIANT
+            and not envs.VLLM_SM70_QWEN_GDN_003_SPEC_CORE_OP
+            and not envs.VLLM_SM70_QWEN_GDN_SPEC_CORE_OP
+            and self.hidden_size == 2048
+            and (
+                self.num_k_heads // self.tp_size,
+                self.num_v_heads // self.tp_size,
+            )
+            in _QWEN4_SM70_GDN_HEADS
+            and self.head_k_dim == self.head_v_dim == 128
+            and self._supports_sm70_fused_verify_norm()
+        )
+        self._sm70_fused_verify_norm = self._sm70_direct_verify_norm
 
     def native_gdn_verify_width(
         self, metadata: GDNAttentionMetadata, num_reqs: int, num_tokens: int
@@ -5627,7 +5875,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         """Use the same launch admission in verify and MRv2 postprocessing."""
         if (
             not self._native_gdn_verify
-            or not 1 <= num_reqs <= 8
+            or not 1 <= num_reqs <= 16
             or not 1 <= self._replay_slots <= 8
             or metadata.num_prefills
             or metadata.num_decodes
@@ -5651,8 +5899,23 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         cu_seqlens: torch.Tensor,
         selectors: torch.Tensor,
         width: int,
+        z: torch.Tensor | None = None,
     ) -> None:
         num_tokens = out.shape[0]
+        if z is not None:
+            self._launch_native_gdn_verify_gated_norm(
+                self._replay_qkv[:num_tokens],
+                self._replay_a[:num_tokens],
+                self._replay_b[:num_tokens],
+                state,
+                out,
+                cu_seqlens,
+                state_indices,
+                selectors,
+                width,
+                z[:num_tokens],
+            )
+            return
         ops.sm70_gdn_verify_out(
             self._replay_qkv[:num_tokens],
             self._replay_a[:num_tokens],
@@ -5664,8 +5927,8 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             cu_seqlens,
             state_indices,
             selectors,
-            4,
-            12,
+            self.num_k_heads // self.tp_size,
+            self.num_v_heads // self.tp_size,
             128**-0.5,
             1,
             None,
@@ -5674,6 +5937,121 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             width,
         )
 
+    def _launch_native_gdn_verify_gated_norm(
+        self,
+        qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        state: torch.Tensor,
+        out: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        state_indices: torch.Tensor,
+        selectors: torch.Tensor,
+        width: int,
+        z: torch.Tensor,
+    ) -> None:
+        ops.sm70_gdn_verify_gated_norm_out(
+            qkv,
+            a,
+            b,
+            self.A_log,
+            self.dt_bias,
+            state,
+            out,
+            cu_seqlens,
+            state_indices,
+            selectors,
+            self.num_k_heads // self.tp_size,
+            self.num_v_heads // self.tp_size,
+            128**-0.5,
+            1,
+            None,
+            None,
+            None,
+            width,
+            None,
+            None,
+            None,
+            z,
+            self.norm.weight,
+            # A negative epsilon selects the sigmoid gate in the kernel.
+            -float(self.norm.eps)
+            if self.norm.activation == "sigmoid"
+            else float(self.norm.eps),
+        )
+
+    def _forward_sm70_direct_verify_norm(
+        self,
+        metadata: GDNAttentionMetadata,
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        z: torch.Tensor,
+        out: torch.Tensor,
+        kv_cache: tuple[torch.Tensor, torch.Tensor],
+    ) -> bool:
+        """Verify linear MTP rows and write each speculative state slot."""
+        requests = metadata.num_spec_decodes
+        tokens = metadata.num_actual_tokens
+        indices = metadata.spec_state_indices_tensor
+        starts = metadata.spec_query_start_loc
+        selectors = metadata.spec_state_slot_selectors
+        if selectors is None:
+            selectors = metadata.num_accepted_tokens
+        conv_state, state = kv_cache
+        if (
+            metadata.num_prefills
+            or metadata.num_decodes
+            or not 1 <= requests <= 16
+            or indices is None
+            or starts is None
+            or selectors is None
+            or not 1 <= indices.shape[1] <= TMAX
+            or not 1 <= tokens <= requests * indices.shape[1]
+            or state.dtype != torch.float32
+            or state.stride()[-3:] != (128 * 128, 128, 1)
+            or mixed_qkv.dtype != torch.float16
+            or mixed_qkv.stride(1) != 1
+            or mixed_qkv.stride(0) % 4 != 0
+            or z.stride(0) % 4 != 0
+        ):
+            return False
+
+        indices = indices[:requests]
+        starts = starts[: requests + 1]
+        selectors = selectors[:requests]
+        width = indices.shape[1]
+        if not is_conv_state_dim_first():
+            conv_state = conv_state.transpose(-1, -2)
+        # Keep the ordinary verifier's convolution window. Also clear the
+        # full output allocation here, including rows skipped by a graph replay.
+        mixed_qkv = causal_conv1d_update(
+            mixed_qkv[:tokens],
+            conv_state,
+            self.conv1d.weight.squeeze(1),
+            self.conv1d.bias,
+            self.activation,
+            conv_state_indices=indices[:, 0],
+            num_accepted_tokens=selectors,
+            query_start_loc=starts,
+            max_query_len=width,
+            zero_core_out=out,
+        )
+        self._launch_native_gdn_verify_gated_norm(
+            mixed_qkv,
+            a[:tokens],
+            b[:tokens],
+            state,
+            out[:tokens],
+            starts,
+            indices,
+            selectors,
+            width,
+            z[:tokens],
+        )
+        _log_runtime_route_once("SM70 native MTP GDN per-position verifier hit.")
+        return True
+
     def _mixed_qkv_verify_admits(self, num_tokens: int) -> bool:
         """Token counts the mixed-QKV verifier takes for this layer.
 
@@ -5681,13 +6059,14 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         verify batch (up to max_num_seqs x (1 + drafts) tokens): the kernel
         loops per request and head, and the token band is admission only.
         """
-        return self.spec_state_replay or _sm70_mixed_qkv_verify_tokens_ok(num_tokens)
+        return self.spec_state_replay or _sm70_mixed_qkv_verify_tokens_ok(
+            num_tokens, self.sm70_gdn_tuning
+        )
 
     def _mixed_qkv_verify_geometry_supported(self) -> bool:
         # The legacy shape band is a dispatch policy, not a kernel limit.
-        # Non-DFlash replay uses the general kernel geometry; DFlash keeps
-        # its existing dispatch policy.
-        return self._replay_general_geometry or (
+        # Replay records this verifier's inputs, so it takes every geometry.
+        return self.spec_state_replay or (
             self.num_k_heads // self.tp_size == 4
             and self.num_v_heads // self.tp_size == 12
             and self.head_k_dim == self.head_v_dim == 128
@@ -5729,12 +6108,37 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         """
         num_tokens = mixed_qkv.shape[0]
         table = self._replay_table[:num_spec_decodes]
-        table[:, self._replay_slots].copy_(
-            spec_state_indices_tensor[:num_spec_decodes, 0]
-        )
-        self._replay_qkv[:num_tokens].copy_(mixed_qkv)
-        self._replay_a[:num_tokens].copy_(a)
-        self._replay_b[:num_tokens].copy_(b)
+        start = spec_state_indices_tensor[:num_spec_decodes, 0]
+        if mixed_qkv.is_cuda:
+            # One launch for the four copies below.
+            qkv_width = mixed_qkv.shape[1]
+            heads = a.shape[1]
+            _gdn_spec_replay_record_kernel[(num_tokens,)](
+                mixed_qkv,
+                mixed_qkv.stride(0),
+                a,
+                a.stride(0),
+                b,
+                b.stride(0),
+                start,
+                start.stride(0),
+                self._replay_qkv,
+                self._replay_a,
+                self._replay_b,
+                table[:, self._replay_slots],
+                table.stride(0),
+                num_spec_decodes,
+                QKV_WIDTH=qkv_width,
+                HEADS=heads,
+                BLOCK_QKV=triton.next_power_of_2(qkv_width),
+                BLOCK_HEADS=triton.next_power_of_2(heads),
+                num_warps=4,
+            )
+        else:
+            table[:, self._replay_slots].copy_(start)
+            self._replay_qkv[:num_tokens].copy_(mixed_qkv)
+            self._replay_a[:num_tokens].copy_(a)
+            self._replay_b[:num_tokens].copy_(b)
         return table, self._replay_selectors[:num_spec_decodes]
 
     def replay_spec_states(
@@ -5916,7 +6320,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 or (
                     envs.VLLM_SM70_GDN_TAIL_COPY  # 1CatAI #928
                     and attn_metadata.spec_sequence_masks is not None
-                    and _sm70_gdn_tail_copy_tokens_ok(mixed_qkv.shape[0])
+                    and _sm70_gdn_tail_copy_tokens_ok(
+                        mixed_qkv.shape[0], self.sm70_gdn_tuning
+                    )
                     and mixed_qkv.stride(1) == 1
                     and mixed_qkv.stride(0) >= mixed_qkv.shape[1]
                 )
@@ -5955,7 +6361,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
         )
         ssm_state = kv_cache[1]
         plain_rows = attn_metadata.num_decodes + attn_metadata.num_prefills
-        if self._native_spec_replay is not None and plain_rows:
+        if scoped_get(self, "_native_spec_replay") is not None and plain_rows:
             assert non_spec_state_indices_tensor is not None
             self._flush_plain_deferred_replay(
                 ssm_state, non_spec_state_indices_tensor[:plain_rows]
@@ -6019,15 +6425,13 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
 
         query_len = attn_metadata.max_query_len
         num_spec_reqs = attn_metadata.num_spec_decodes
-        num_k_heads = self.num_k_heads // self.tp_size
-        num_v_heads = self.num_v_heads // self.tp_size
         fuse_conv_zero = (
             self.spec_state_replay
             and spec_sequence_masks is not None
             and attn_metadata.num_prefills == attn_metadata.num_decodes == 0
             and ddtree_parent_ids is None
-            and 1 <= num_spec_reqs <= 8
-            and query_len in (4, 5, 8)
+            and 1 <= num_spec_reqs <= 16
+            and query_len in (2, 3, 4, 5, 8)
             and attn_metadata.num_spec_decode_tokens == num_spec_reqs * query_len
             and self.conv1d.bias is None
             and conv_weights.size(1) == 4
@@ -6039,7 +6443,6 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
             and ssm_state.dtype == torch.float32
             and self._replay_reads_strided_qkv(mixed_qkv)
             and core_attn_out.is_contiguous()
-            and num_v_heads == 3 * num_k_heads
             and self.head_k_dim == self.head_v_dim == 128
             and self._mixed_qkv_verify_geometry_supported()
         )
@@ -6324,14 +6727,16 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 or self._replay_reads_strided_qkv(mixed_qkv_spec)
                 or (
                     envs.VLLM_SM70_GDN_TAIL_COPY  # 1CatAI #928
-                    and _sm70_gdn_tail_copy_tokens_ok(mixed_qkv_spec.shape[0])
+                    and _sm70_gdn_tail_copy_tokens_ok(
+                        mixed_qkv_spec.shape[0], self.sm70_gdn_tuning
+                    )
                     and mixed_qkv_spec.stride(1) == 1
                     and mixed_qkv_spec.stride(0) >= mixed_qkv_spec.shape[1]
                 )
             )
             and self._mixed_qkv_verify_admits(mixed_qkv_spec.shape[0])
         )
-        replay = self._native_spec_replay
+        replay = scoped_get(self, "_native_spec_replay")
         if (
             replay is not None
             or use_dflash2_packed_gdn_verify
@@ -6468,7 +6873,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     replay.spec_replay[:rows],
                     replay.spec_map[:rows],
                     replay.spec_ckpt_token[:rows],
-                    self._native_checkpoint_slots[:rows],
+                    scoped_get(self, "_native_checkpoint_slots")[:rows],
                 )
                 core_attn_out_spec = spec_out.unsqueeze(0)
                 last_recurrent_state = ssm_state
@@ -6548,7 +6953,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     envs.VLLM_SM70_MTP_GDN_DIRECT_OUTPUT  # 1CatAI #929, opt-in
                     and spec_rows_are_batch
                     and num_actual_tokens == mixed_qkv_spec.shape[0]
-                    and _sm70_gdn_tail_copy_tokens_ok(num_actual_tokens)
+                    and _sm70_gdn_tail_copy_tokens_ok(
+                        num_actual_tokens, self.sm70_gdn_tuning
+                    )
                     and core_attn_out.is_contiguous()
                     and core_attn_out.dtype == mixed_qkv_spec.dtype
                 )
@@ -6575,6 +6982,7 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                     assert verify_state_indices is not None
                     assert verify_selectors is not None
                     spec_out = core_attn_out[:num_actual_tokens]
+                    fused_z = scoped_get(self, "_sm70_fused_norm_z")
                     self._launch_native_gdn_verify(
                         spec_out,
                         ssm_state,
@@ -6582,7 +6990,9 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                         verify_cu,
                         verify_selectors,
                         native_width,
+                        fused_z,
                     )
+                    scoped_set(self, "_sm70_norm_fused_done", fused_z is not None)
                     core_attn_out_spec = spec_out.unsqueeze(0)
                     last_recurrent_state = ssm_state
                     _log_runtime_route_once("SM70 native MTP GDN verifier hit.")
@@ -7189,6 +7599,95 @@ class QwenGatedDeltaNetAttention(GatedDeltaNetAttention):
                 ref_state,
             )
         return
+
+
+def qwen_gdn_attention_core_fused_norm(
+    mixed_qkv: torch.Tensor,
+    b: torch.Tensor,
+    a: torch.Tensor,
+    z: torch.Tensor,
+    core_attn_out: torch.Tensor,
+    conv_state_cache: torch.Tensor,
+    ssm_state_cache: torch.Tensor,
+    layer_name: LayerNameType,
+) -> torch.Tensor:
+    """Recurrent core followed by the gated RMSNorm, in place.
+
+    The native MTP verifier applies the norm in its epilogue; other batches
+    (prefill, warmup, other verifiers) take the projection's norm here.
+    """
+    layer_name = _resolve_layer_name(layer_name)
+    forward_context = get_forward_context()
+    self = forward_context.no_compile_layers[layer_name]
+    if self._sm70_direct_verify_norm:
+        attn_metadata = forward_context.attn_metadata
+        metadata = (
+            attn_metadata.get(layer_name) if isinstance(attn_metadata, dict) else None
+        )
+        if isinstance(metadata, GDNAttentionMetadata) and (
+            self._forward_sm70_direct_verify_norm(
+                metadata,
+                mixed_qkv,
+                a,
+                b,
+                z,
+                core_attn_out,
+                (conv_state_cache, ssm_state_cache),
+            )
+        ):
+            return core_attn_out
+        core_attn_out.zero_()
+    # Per runner: a prefill lane runs this op beside the main path.
+    scoped_set(self, "_sm70_fused_norm_z", z)
+    scoped_set(self, "_sm70_norm_fused_done", False)
+    try:
+        _qwen_gdn_run_recurrent_core(
+            self,
+            mixed_qkv=mixed_qkv,
+            b=b,
+            a=a,
+            core_attn_out=core_attn_out,
+            layer_name=layer_name,
+            conv_state_cache=conv_state_cache,
+            ssm_state_cache=ssm_state_cache,
+        )
+        if not scoped_get(self, "_sm70_norm_fused_done", False):
+            rows = core_attn_out.view(-1, core_attn_out.shape[-1])
+            rows.copy_(
+                self._gated_norm(
+                    rows, z.reshape(rows.shape), core_attn_out.shape[0], layer_name
+                )
+            )
+    finally:
+        scoped_set(self, "_sm70_fused_norm_z", None)
+        scoped_set(self, "_sm70_norm_fused_done", False)
+    return core_attn_out
+
+
+def qwen_gdn_attention_core_fused_norm_fake(
+    mixed_qkv: torch.Tensor,
+    b: torch.Tensor,
+    a: torch.Tensor,
+    z: torch.Tensor,
+    core_attn_out: torch.Tensor,
+    conv_state_cache: torch.Tensor,
+    ssm_state_cache: torch.Tensor,
+    layer_name: LayerNameType,
+) -> torch.Tensor:
+    return core_attn_out
+
+
+direct_register_custom_op(
+    op_name="qwen_gdn_attention_core_fused_norm",
+    op_func=qwen_gdn_attention_core_fused_norm,
+    mutates_args=[
+        "mixed_qkv",
+        "core_attn_out",
+        "conv_state_cache",
+        "ssm_state_cache",
+    ],
+    fake_impl=qwen_gdn_attention_core_fused_norm_fake,
+)
 
 
 def qwen_gdn_attention_core(
@@ -8143,6 +8642,39 @@ def _sm70_gdn_qpn8_ba_split_eligible(
     )
 
 
+def qwen_gdn_hc_prefill_input(
+    hidden_states: torch.Tensor,
+    layer_name: LayerNameType,
+    qkvz_size: int,
+    ba_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    layer = get_forward_context().no_compile_layers[_resolve_layer_name(layer_name)]
+    qkvz = flashnext_prefill_ops.hc_prefill_input_linear(
+        hidden_states, layer.in_proj_qkvz
+    )
+    ba, _ = layer.in_proj_ba(hidden_states)
+    return qkvz, ba
+
+
+def qwen_gdn_hc_prefill_input_fake(
+    hidden_states: torch.Tensor,
+    layer_name: LayerNameType,
+    qkvz_size: int,
+    ba_size: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    rows = hidden_states.shape[0]
+    return hidden_states.new_empty((rows, qkvz_size)), hidden_states.new_empty(
+        (rows, ba_size)
+    )
+
+
+direct_register_custom_op(
+    op_name="qwen_gdn_hc_prefill_input",
+    op_func=qwen_gdn_hc_prefill_input,
+    fake_impl=qwen_gdn_hc_prefill_input_fake,
+)
+
+
 def qwen_gdn_input_projection_core(
     hidden_states: torch.Tensor,
     z_out: torch.Tensor,
@@ -8187,7 +8719,9 @@ def qwen_gdn_input_projection_core(
         )
         z = z_out
     else:
-        mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+        mixed_qkvz = flashnext_prefill_ops.hc_prefill_input_linear(
+            hidden_states, self.in_proj_qkvz
+        )
         ba, _ = self.in_proj_ba(hidden_states)
         mixed_qkvz = _sm70_dump_gdn_projection_tensor(
             "input_core_in_proj_qkvz",
@@ -8205,7 +8739,7 @@ def qwen_gdn_input_projection_core(
             envs.VLLM_SM70_GDN_TAIL_COPY  # 1CatAI #927, opt-in here
             and not self.gqa_interleaved_layout
             and not self.disable_tp_for_ba_proj
-            and _sm70_gdn_tail_copy_tokens_ok(mixed_qkvz.shape[0])
+            and _sm70_gdn_tail_copy_tokens_ok(mixed_qkvz.shape[0], self.sm70_gdn_tuning)
             and (self.key_dim * 2 + self.value_dim) // self.tp_size == 2560
             and self.value_dim // self.tp_size == 1536
             and z_out.shape == (mixed_qkvz.shape[0], 12, 128)
@@ -8320,7 +8854,9 @@ def qwen_gdn_input_projection(
         )
         return
 
-    mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+    mixed_qkvz = flashnext_prefill_ops.hc_prefill_input_linear(
+        hidden_states, self.in_proj_qkvz
+    )
     assert self.in_proj_ba is not None
     ba, _ = self.in_proj_ba(hidden_states)
 

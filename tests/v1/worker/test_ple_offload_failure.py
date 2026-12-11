@@ -146,6 +146,48 @@ def test_intentional_close_does_not_fail_gpu_side(tmp_path):
         reader.close()
 
 
+def test_ple_registration_exits_when_parent_goes_away(monkeypatch):
+    """A PLE child waiting for registrations exits once its parent is gone.
+
+    The parent GPU worker can fail (or be killed) before it registers. Its
+    death-pipe writer is then closed by the kernel; simulate that by closing
+    it here without any other shutdown request.
+    """
+    context = multiprocessing.get_context("fork")
+    waiting_for_registration = context.Event()
+    accept_real_registrations = worker.PleOffloadRunner.accept_registrations
+
+    def accept_registrations(self, *args):
+        waiting_for_registration.set()
+        return accept_real_registrations(self, *args)
+
+    monkeypatch.setattr(worker, "get_mp_context", lambda: context)
+    monkeypatch.setattr(worker, "_configure_ple_numa_locality", lambda _: None)
+    monkeypatch.setattr(worker, "_init_offload_distributed", lambda: None)
+    monkeypatch.setattr(worker.PleOffloadRunner, "_load_weights", lambda _: None)
+    monkeypatch.setattr(
+        worker.PleOffloadRunner, "accept_registrations", accept_registrations
+    )
+    config = SimpleNamespace(parallel_config=SimpleNamespace(world_size=1))
+
+    handle = worker.PleOffloadWorker.make_process(config, 1, "inproc://registration")
+    try:
+        assert waiting_for_registration.wait(timeout=5), (
+            "PLE did not reach registration"
+        )
+        handle.death_writer.close()
+        handle.death_writer = None
+        handle.proc.join(timeout=3)
+        assert not handle.proc.is_alive(), "PLE child hung waiting for registration"
+        assert handle.proc.exitcode == 0
+    finally:
+        if handle.proc.is_alive():
+            handle.proc.kill()
+            handle.proc.join(timeout=5)
+        handle.close()
+        handle.proc.close()
+
+
 @pytest.mark.parametrize("num_tokens", [1, 5])
 def test_resident_only_cascade_h2d_selects_each_target_device(monkeypatch, num_tokens):
     # Zero device rows and zero disk rows still produce a nonempty result.
@@ -235,10 +277,10 @@ def test_resident_only_cascade_h2d_selects_each_target_device(monkeypatch, num_t
     runner._clamp_input_ids = False
     runner._layers = {"ple": layer}
     targets = [target(rank) for rank in range(4)]
-    runner._worker_targets = {0: {"ple": targets}}
-    runner._pinned_bufs = {0: {"ple": torch.full((8, 4), 77, dtype=torch.uint8)}}
+    runner._worker_targets = {(0, 0): {"ple": targets}}
+    runner._pinned_bufs = {(0, 0): {"ple": torch.full((8, 4), 77, dtype=torch.uint8)}}
     runner._input_bufs = {
-        0: worker.PleOffloadInputBuffers(
+        (0, 0): worker.PleOffloadInputBuffers(
             torch.ones(num_tokens, dtype=torch.int32),
             torch.tensor([0, num_tokens]),
             None,

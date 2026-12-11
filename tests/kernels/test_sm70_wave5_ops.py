@@ -32,16 +32,21 @@ def _neox_rope(
     return torch.cat([rotated, x[..., rot:]], dim=-1)
 
 
-@pytest.mark.parametrize("k_down", [160, 320, 640])
+# Flash-Next H2560 (K_DOWN 160/320/640) and Qwen4-35B-A3B TP4 H2048/K_DOWN 128.
+@pytest.mark.parametrize(
+    "hidden,k_down", [(2560, 160), (2560, 320), (2560, 640), (2048, 128)]
+)
 @pytest.mark.parametrize("rows", [1, 5, 10, 20, 40])
-def test_shared_down_gated_matches_reference_and_cudagraph(rows: int, k_down: int):
+def test_shared_down_gated_matches_reference_and_cudagraph(
+    rows: int, hidden: int, k_down: int
+):
     torch.manual_seed(1000 + rows * 7 + k_down)
     dev = torch.device("cuda")
-    hidden_x = torch.randn(rows, 2560, device=dev, dtype=torch.float16) * 0.5
+    hidden_x = torch.randn(rows, hidden, device=dev, dtype=torch.float16) * 0.5
     act_out = torch.randn(rows, k_down, device=dev, dtype=torch.float16) * 0.5
-    down_w = torch.randn(2560, k_down, device=dev, dtype=torch.float16) * 0.05
-    gate_w = torch.randn(1, 2560, device=dev, dtype=torch.float16) * 0.05
-    out = torch.empty(rows, 2560, device=dev, dtype=torch.float16)
+    down_w = torch.randn(hidden, k_down, device=dev, dtype=torch.float16) * 0.05
+    gate_w = torch.randn(1, hidden, device=dev, dtype=torch.float16) * 0.05
+    out = torch.empty(rows, hidden, device=dev, dtype=torch.float16)
 
     def ref_fn():
         down = (act_out.float() @ down_w.float().T).half()
@@ -60,6 +65,39 @@ def test_shared_down_gated_matches_reference_and_cudagraph(rows: int, k_down: in
     g.replay()
     torch.cuda.synchronize()
     torch.testing.assert_close(out, ref_fn(), rtol=2e-3, atol=2e-3)
+
+
+@pytest.mark.parametrize("hidden", [2560, 2048])
+@pytest.mark.parametrize("rows", [1, 4, 16, 64])
+def test_shared_gate_dot_mul_matches_reference(rows: int, hidden: int):
+    torch.manual_seed(1500 + rows + hidden)
+    dev = torch.device("cuda")
+    x = torch.randn(rows, hidden, device=dev, dtype=torch.float16) * 0.5
+    gate_w = torch.randn(1, hidden, device=dev, dtype=torch.float16) * 0.05
+    inout = torch.randn(rows, hidden, device=dev, dtype=torch.float16)
+    gate = torch.sigmoid((x.float() @ gate_w.float().T).half().float())
+    expected = (inout.float() * gate).half()
+    ops.qwen38_shared_gate_dot_mul_sm70_out(inout, x, gate_w)
+    torch.testing.assert_close(inout, expected, rtol=2e-3, atol=2e-3)
+
+
+@pytest.mark.parametrize("n,k", [(320, 2560), (256, 2048)])
+@pytest.mark.parametrize("rows", [2, 4, 8, 16, 64])
+def test_shared_up_fp32_batch_matches_silu_and_mul(rows: int, n: int, k: int):
+    from vllm.models.qwen4_exp.nvidia.sm70_fp16_gemv import _pack_shared_up_weight
+
+    torch.manual_seed(2000 + rows + n)
+    dev = torch.device("cuda")
+    x = torch.randn(rows, k, device=dev, dtype=torch.float16) * 0.5
+    weight = torch.randn(n, k, device=dev, dtype=torch.float16) * 0.02
+    packed = _pack_shared_up_weight(weight).contiguous()
+    out = torch.empty(rows, n // 2, device=dev, dtype=torch.float16)
+    partial = torch.empty(0, device=dev, dtype=torch.float32)
+    ops.qwen38_shared_up_batch_fp32_sm70_out(out, partial, x, packed)
+    gate_up = (x.float() @ weight.float().T).half()
+    gate, up = gate_up.float().chunk(2, dim=-1)
+    expected = (torch.nn.functional.silu(gate).half().float() * up).half()
+    torch.testing.assert_close(out, expected, rtol=2e-3, atol=2e-3)
 
 
 @pytest.mark.parametrize("rows", [1, 4, 5, 10, 20, 40, 64])

@@ -20,6 +20,7 @@ from vllm.model_executor.layers.quantization.awq_sm70_moe import AWQSM70MoEMetho
 from vllm.model_executor.models.registry import ModelRegistry
 from vllm.models.hy_v4_flash.configs import SPARSE_ATTENTION
 from vllm.models.hy_v4_flash.nvidia.model import HYV4FlashForCausalLM
+from vllm.models.hy_v4_flash.nvidia.vl_model import HYV4FlashVLForConditionalGeneration
 from vllm.platforms import current_platform
 from vllm.platforms.interface import DeviceCapability
 from vllm.transformers_utils.config import get_config, uses_mrope
@@ -48,14 +49,13 @@ def checkpoint_metadata():
 
 
 def test_checkpoint_config(checkpoint_metadata):
-    config = get_config(checkpoint_metadata, trust_remote_code=False)
-    assert config.get_text_config() is config
-    assert config.architectures == ["HYV4FlashForCausalLM"]
+    vl_config = get_config(checkpoint_metadata, trust_remote_code=False)
     model_config = SimpleNamespace(model_impl="auto")
-    assert ModelRegistry.resolve_model_cls(config.architectures, model_config)[0] is (
-        HYV4FlashForCausalLM
-    )
-    arch = ModelArchConfigConvertorBase(config, config)
+    assert ModelRegistry.resolve_model_cls(vl_config.architectures, model_config)[
+        0
+    ] is (HYV4FlashVLForConditionalGeneration)
+    config = vl_config.get_text_config()
+    arch = ModelArchConfigConvertorBase(vl_config, config)
     assert arch.is_deepseek_mla() and arch.get_head_size() == 576
     assert not uses_mrope(config)
     assert config.num_experts == 512 and config.num_shared_experts == 1
@@ -112,9 +112,10 @@ def _construct_model(checkpoint_metadata, cpu_vllm, monkeypatch, tmp_path, awq):
     module.__dict__.update(FlashEngram=IndexEngram, FlashNgramHashState=IndexHash)
     monkeypatch.setitem(sys.modules, path, module)
     monkeypatch.setattr(HYV4FlashForCausalLM, "_load_engram_tables", lambda self: None)
-    model_dir = checkpoint_metadata
+    # This test exercises the text-only loader against the real text index.
+    raw = json.loads((checkpoint_metadata / "config.json").read_text())
+    del raw["vision_config"]
     if awq:
-        raw = json.loads((checkpoint_metadata / "config.json").read_text())
         raw["quantization_config"] = {
             "quant_method": "awq",
             "bits": 4,
@@ -133,8 +134,6 @@ def _construct_model(checkpoint_metadata, cpu_vllm, monkeypatch, tmp_path, awq):
                 "vit",
             ],
         }
-        model_dir = tmp_path
-        (model_dir / "config.json").write_text(json.dumps(raw))
         # Exercise real SM70 AWQ dispatch without initializing CUDA.
         monkeypatch.setenv("VLLM_SM70_QUANT_BACKEND", "turbomind")
         monkeypatch.setenv("VLLM_SM70_AWQ_MOE_DISABLE", "0")
@@ -146,8 +145,9 @@ def _construct_model(checkpoint_metadata, cpu_vllm, monkeypatch, tmp_path, awq):
             current_platform, "has_device_capability", lambda c: c <= 70
         )
 
+    (tmp_path / "config.json").write_text(json.dumps(raw))
     cpu_vllm.model_config = ModelConfig(
-        model=str(model_dir),
+        model=str(tmp_path),
         dtype="half",
         max_model_len=8192,
         enforce_eager=True,

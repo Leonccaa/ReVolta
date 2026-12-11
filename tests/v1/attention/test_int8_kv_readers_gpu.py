@@ -3,6 +3,7 @@
 """Candidate-wheel qualification; run in the coordinated SM70 GPU window."""
 
 import math
+from itertools import product
 
 import pytest
 import torch
@@ -14,7 +15,7 @@ from vllm.v1.attention.kv_codecs import FP8_E4M3_PER_TOKEN_HEAD, INT8
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires SM70")
 
 
-def fixture(rows, member=1, padding=0, codec=INT8, block=16):
+def fixture(rows, member=1, padding=0, codec=INT8, block=16, heads=6):
     reader.require_row_scaled_page4_abi()
     torch.manual_seed(42)
     tokens = 832 if block == 64 else 816
@@ -44,18 +45,18 @@ def fixture(rows, member=1, padding=0, codec=INT8, block=16):
     view.value_scale.copy_(
         torch.logspace(-6, -1.7, 3 * tokens, device="cuda").view(view.key_scale.shape)
     )
-    q = torch.randn(rows, 6, 256, dtype=torch.float16, device="cuda") * 0.3
+    q = torch.randn(rows, heads, 256, dtype=torch.float16, device="cuda") * 0.3
     indices = torch.arange(2051, device="cuda", dtype=torch.int32).repeat(rows, 1)
     table = torch.stack(
         [
             torch.randperm(view.key.shape[0], device="cuda", dtype=torch.int32)
-            for _ in range(8)
+            for _ in range(max(8, math.ceil(rows / 5)))
         ]
     )
     req = torch.arange(rows, device="cuda", dtype=torch.int32) // 5
     pos = 2046 + torch.arange(rows, device="cuda", dtype=torch.int64) % 5
     indices.copy_(torch.where(indices <= pos[:, None], indices, -1))
-    lens = torch.full((8,), 2051, device="cuda", dtype=torch.int32)
+    lens = torch.full((table.shape[0],), 2051, device="cuda", dtype=torch.int32)
     return raw, view, q, indices, table, req, pos, lens
 
 
@@ -112,11 +113,22 @@ def test_triton_e4m3_partial_and_lse():
     assert torch.equal(saved, raw)
 
 
-@pytest.mark.parametrize("rows", [1, 5, 8, 17, 20, 40])
-@pytest.mark.parametrize("route", ["decode", "grouped"])
-@pytest.mark.parametrize("padding", [0, 816])
-def test_native_readers_and_graph(rows, route, padding):
-    raw, view, q, ids, table, req, pos, lens = fixture(rows, padding=padding)
+@pytest.mark.parametrize(
+    "padding,route,rows,heads",
+    list(product([0, 816], ["decode", "grouped"], [1, 5, 8, 17, 20, 40], [6]))
+    + [
+        pytest.param(0, "decode", 1, 4, id="h4-decode-m1"),
+        pytest.param(0, "decode", 4, 4, id="h4-decode-m4"),
+        pytest.param(0, "grouped", 8, 4, id="h4-grouped-m8"),
+        pytest.param(0, "grouped", 16, 4, id="h4-grouped-m16"),
+        pytest.param(0, "grouped", 32, 4, id="h4-grouped-m32"),
+        pytest.param(0, "grouped", 64, 4, id="h4-grouped-m64"),
+    ],
+)
+def test_native_readers_and_graph(padding, route, rows, heads):
+    raw, view, q, ids, table, req, pos, lens = fixture(
+        rows, padding=padding, heads=heads
+    )
     out = torch.empty_like(q)
     lse = torch.empty(q.shape[:2], dtype=torch.float32, device="cuda")
     call = reader.native_decode if route == "decode" else reader.native_grouped

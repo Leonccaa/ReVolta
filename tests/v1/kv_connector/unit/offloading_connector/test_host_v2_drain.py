@@ -197,7 +197,7 @@ def test_shutdown_deadline_quarantines_a_wait_that_does_not_return(
         assert finished.wait(1), "shutdown hung beyond the shared deadline"
         assert errors and isinstance(errors[0], TimeoutError)
         assert getattr(engine, "_host_kv_quarantined", False)
-        assert not events
+        assert events == (["executor-release"] if blocked == "multiproc-rank" else [])
         assert p.host_pages.get(handle).io == {1}
         with pytest.raises(RuntimeError, match="quarantin"):
             engine.shutdown()
@@ -266,7 +266,7 @@ def test_all_real_rank_receipts_reach_core_once_before_release(monkeypatch, retr
         events[1].failure = False
     engine.shutdown()
     assert not p._jobs and not p.host_pages.get(handle).io
-    assert released == ["executor", "unlink"]
+    assert released == ["unlink", "executor"]
     for worker in workers:
         assert worker.drain() == (set(), set(), None)
         worker.shutdown()

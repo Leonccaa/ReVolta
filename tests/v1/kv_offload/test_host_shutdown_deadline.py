@@ -3,6 +3,7 @@
 """One monotonic budget across request drain, worker control and tiering IO."""
 
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
@@ -105,3 +106,136 @@ def test_tiering_uses_scheduler_deadline_and_never_unlinks_live_io():
         tier.shutdown()
         region.cleanup()
         owner.cleanup()
+
+
+def _host_engine(monkeypatch, core, timeout, executor, scheduler):
+    monkeypatch.setattr(core, "cleanup_dist_env_and_memory", lambda: None)
+    engine = core.EngineCoreProc.__new__(core.EngineCoreProc)
+    engine.vllm_config = SimpleNamespace(shutdown_timeout=timeout)
+    engine.scheduler = scheduler
+    engine.model_executor = executor
+    engine.structured_output_manager = SimpleNamespace(clear_backend=lambda: None)
+    engine.batch_queue = []
+    return engine
+
+
+def test_slow_executor_stop_cannot_skip_ssd_final_flush(monkeypatch):
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.engine import core
+    from vllm.v1.kv_offload.host import persist
+    from vllm.v1.kv_offload.host.page_table import HostPageTable
+
+    events = []
+    logs = []
+    monkeypatch.setattr(core.logger, "info", lambda msg, *args: logs.append(msg % args))
+    monkeypatch.setattr(
+        persist, "run_final_flush", lambda ssd, plan, now: events.append("flush")
+    )
+    scheduler = Scheduler.__new__(Scheduler)
+    scheduler.kv_event_publisher = scheduler.connector = None
+    scheduler.ec_connector = scheduler.host_region = None
+    scheduler.host_history_pool = SimpleNamespace(host_pages=HostPageTable(2))
+    scheduler.host_kv_ssd = SimpleNamespace(
+        options={"shutdown_flush_timeout_s": 10.0},
+        clock=time.monotonic,
+        close=lambda deadline: events.append("ssd-close"),
+        quarantined=False,
+    )
+
+    def slow_stop():
+        # Host-memory release outlives the shared deadline (t0 + 0.1 s).
+        time.sleep(0.3)
+        events.append("executor-stop")
+
+    executor = SimpleNamespace(shutdown=slow_stop)
+    engine = _host_engine(monkeypatch, core, 5.1, executor, scheduler)
+    engine._host_kv_drained = True
+    engine.shutdown()
+    assert events == ["flush", "ssd-close", "executor-stop"]
+    assert not any("final write-back skipped" in message for message in logs)
+    assert executor._worker_shutdown_requested_at == engine._shutdown_requested_at
+    assert not getattr(engine, "_host_kv_quarantined", False)
+    assert engine._resources_shutdown_complete
+
+
+@pytest.mark.parametrize("timeout", [0, 3])
+def test_expired_host_drain_stops_multiproc_without_flushing(monkeypatch, timeout):
+    from vllm.v1.engine import core
+    from vllm.v1.executor.multiproc_executor import MultiprocExecutor
+    from vllm.v1.kv_offload.host.page_table import HostPageTable
+    from vllm.v1.spec_decode.lookup_shutdown import LookupStatsShutdown
+    from vllm.v1.spec_decode.lookup_stats import (
+        LookupStatsAccumulator,
+        LookupStatsRegistration,
+    )
+
+    events = []
+    logs = []
+    errors = []
+    monkeypatch.setattr(core.logger, "info", lambda msg, *args: logs.append(msg % args))
+    executor = MultiprocExecutor.__new__(MultiprocExecutor)
+    executor.collective_rpc = lambda *a, **k: events.append("drain")
+    executor.shutdown = lambda: events.append(
+        f"executor-stop(defer={executor._defer_worker_reap})"
+    )
+    executor.reap_workers = lambda: events.append("reap-retired")
+    scheduler = SimpleNamespace(
+        host_history_pool=SimpleNamespace(host_pages=HostPageTable(2)),
+        shutdown=lambda **_: events.append("flush"),
+        get_num_unfinished_requests=lambda: 0,
+        finish_requests=lambda *a: [],
+    )
+    engine = _host_engine(monkeypatch, core, timeout, executor, scheduler)
+    engine.lookup_stats = LookupStatsAccumulator(
+        LookupStatsRegistration(0, "owner", "generation", 0)
+    )
+    engine.lookup_stats_shutdown = LookupStatsShutdown(engine)
+    engine.shutdown_state = core.EngineShutdownState.REQUESTED
+    for level in ("error", "exception"):
+        monkeypatch.setattr(core.logger, level, lambda msg, *a: errors.append(msg % a))
+    assert engine._handle_shutdown() is False
+    expected = (
+        pytest.raises(TimeoutError, match="before rank-drain")
+        if timeout
+        else nullcontext()
+    )
+    with expected:
+        # The real process-exit path, which defers worker reaping and only
+        # reaches reap_workers() when shutdown() returns.
+        engine._shutdown_for_process_exit(None)
+    # Workers are reaped in the stop itself, so a positive timeout that skips
+    # reap_workers() leaves no retired worker unreaped.
+    assert events == ["executor-stop(defer=False)"] + (
+        [] if timeout else ["reap-retired"]
+    )
+    assert executor._worker_shutdown_requested_at == engine._shutdown_requested_at
+    receipt = engine.lookup_stats_shutdown.receipt
+    assert receipt is not None and not receipt.isolated and receipt.transport_retired
+    skip_log = (
+        "Host KV final write-back skipped because --shutdown-timeout is 0; "
+        "unwritten pages will miss after restart. To preserve them, set a "
+        "positive timeout (recommended: 20 seconds)."
+    )
+    assert (skip_log in logs) == (timeout == 0)
+    assert bool(errors) == (timeout > 0)
+    assert engine._host_kv_quarantined
+    assert not getattr(engine, "_resources_shutdown_complete", False)
+
+
+def test_positive_budget_exhaustion_keeps_error_log(monkeypatch):
+    from vllm.v1.engine import core
+
+    logs = []
+    monkeypatch.setattr(core.logger, "info", lambda msg, *args: logs.append(msg % args))
+    monkeypatch.setattr(
+        core.logger, "error", lambda msg, *args: logs.append(msg % args)
+    )
+    scheduler = SimpleNamespace(
+        host_history_pool=object(), get_num_unfinished_requests=lambda: 0
+    )
+    engine = _host_engine(monkeypatch, core, 3, None, scheduler)
+    engine.shutdown_state = core.EngineShutdownState.REQUESTED
+
+    assert engine._handle_shutdown() is False
+    assert "Host KV request-drain budget exhausted; entering shutdown" in logs
+    assert not any("final write-back skipped" in message for message in logs)

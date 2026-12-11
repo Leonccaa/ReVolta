@@ -155,8 +155,12 @@ class ReasoningParser:
         model_output: str,
         token_ids: Sequence[int],
         request: "ChatCompletionRequest | ResponsesRequest",
+        prompt_token_ids: Sequence[int] | None = None,
     ) -> tuple[str | None, str | None]:
-        """Token-aware entry point; legacy parsers keep their existing split."""
+        """Token-aware entry point; legacy parsers keep their existing split.
+
+        Callers pass the prompt token IDs when they have them, for parsers
+        whose chat template can close reasoning in the prompt."""
         return self.extract_reasoning(model_output, request)
 
     def is_reasoning_output_end(
@@ -182,6 +186,17 @@ class ReasoningParser:
         the current tokens/diffs, but also the information about what has
         previously been parsed and extracted (see constructor)
         """
+
+    def finish_streaming(self) -> "DeltaMessage | None":
+        """Release text this parser held back when the stream ends.
+
+        A parser that confirms its boundary in decoded text must withhold a
+        trailing fragment that could still turn out to be the delimiter; the
+        stream can end while it is still withheld. Called once on the final
+        delta. Only reasoning/content may come back; the default keeps parsers
+        that buffer nothing unchanged.
+        """
+        return None
 
     def adjust_request(
         self, request: "ChatCompletionRequest | ResponsesRequest"

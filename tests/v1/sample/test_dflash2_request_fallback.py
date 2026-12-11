@@ -20,12 +20,21 @@ from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import rejection_sam
 def test_reference_mask_keeps_safe_rows():
     probe = torch.arange(21, 0, -1, dtype=torch.float32)[None].repeat(4, 1) / 8
     probe[2, -1] = probe[2, -2]
-    mask = sparse_rejection._compact_target_reference_rows(probe, 0.7, 0.8)
-    np.testing.assert_array_equal(mask, [False, False, True, False])
+    assert not sparse_rejection._compact_target_reference_rows(probe).any()
+    scaled = np.array([False, False, True, False])
+    mask = sparse_rejection._compact_target_reference_rows(probe, scaled)
+    np.testing.assert_array_equal(mask, scaled)
 
 
-@pytest.mark.parametrize("fallback_kind", ["partial", "all", "callable", "reasoning"])
-def test_cached_fallback_gathers_only_reference_rows(monkeypatch, fallback_kind):
+@pytest.mark.parametrize(
+    "fallback_kind",
+    ["partial", "all", "callable", "mask_idle", "mask_guarded"],
+)
+def test_cached_fallback_gathers_only_reference_rows(
+    caplog_vllm, monkeypatch, fallback_kind
+):
+    caplog = caplog_vllm
+    caplog.set_level("DEBUG", logger=sparse_rejection.__name__)
     # Three ragged requests, with permuted slot and input-buffer mappings.
     slots = torch.tensor([7, 2, 5])
     cu = torch.tensor([0, 1, 4, 6])
@@ -49,6 +58,7 @@ def test_cached_fallback_gathers_only_reference_rows(monkeypatch, fallback_kind)
         has_structured_output_reqs=False,
         num_reqs=3,
         num_tokens=12,
+        is_prefilling_np=np.zeros(3, dtype=bool),
         idx_mapping=slots,
         idx_mapping_np=slots.numpy(),
         cu_num_logits=cu,
@@ -62,14 +72,16 @@ def test_cached_fallback_gathers_only_reference_rows(monkeypatch, fallback_kind)
     process = Mock(side_effect=lambda logits, *_: logits)
     states = SimpleNamespace(
         vocab_size=24,
-        temperature=SimpleNamespace(gpu=torch.ones(8)),
+        temperature=SimpleNamespace(np=np.ones(8), gpu=torch.ones(8)),
         top_p=SimpleNamespace(np=np.ones(8), gpu=torch.ones(8)),
         seeds=SimpleNamespace(gpu=torch.arange(8)),
         apply_temperature=Mock(),
     )
     reasoning_eos = (
         SimpleNamespace(active_requests=lambda _: [])
-        if fallback_kind == "reasoning"
+        if fallback_kind == "mask_idle"
+        else SimpleNamespace(active_requests=lambda _: [1])
+        if fallback_kind == "mask_guarded"
         else None
     )
     sampler = SimpleNamespace(
@@ -79,7 +91,7 @@ def test_cached_fallback_gathers_only_reference_rows(monkeypatch, fallback_kind)
         apply_sampling_params=process,
     )
     rejection = SimpleNamespace(
-        sampler=sampler, num_speculative_steps=2, fallback_count=None
+        sampler=sampler, num_speculative_steps=2, fallback_count=None, compact_window=64
     )
     speculator = SimpleNamespace(
         draft_logits=torch.zeros(8, 2, 48),
@@ -127,9 +139,19 @@ def test_cached_fallback_gathers_only_reference_rows(monkeypatch, fallback_kind)
             out.logits, torch.cat((local_logits, local_logits + 144), dim=1)
         )
         dense_sample.assert_not_called()
+        assert "route=dense reason=reference_all requests=3" in caplog.text
         return
+    guarded = int(fallback_kind == "mask_guarded")
+    assert (
+        "route=compact requests=3 reference_requests=1 "
+        f"guarded={guarded}" in caplog.text
+    )
     rows = slice(1, 4)
-    sent = local_logits[rows] if fallback_kind == "partial" else local_logits
+    # A mounted reasoning EOS mask with no guarded request gathers the very
+    # same rows as a disabled one. Only guarded rows, which come from rank
+    # local state, widen the gather to the whole batch.
+    packed = fallback_kind in ("partial", "mask_idle")
+    sent = local_logits[rows] if packed else local_logits
     torch.testing.assert_close(gather.call_args.args[0], sent)
     expected = torch.cat((local_logits[rows], local_logits[rows] + 144), dim=1)
     logits, reqs, reqs_np, pos, draft, local = process.call_args.args
@@ -183,9 +205,12 @@ def test_partial_fallback_matches_dense_with_request_slot_permutation(
     # exactly one row of each fallback request.
     target[:, :21] = torch.arange(21, 0, -1, device=device).float() / 8
     ambiguous = np.array([1] if batch_size < 8 else [1, 5])
-    for request in ambiguous:
+    for request in [0, *ambiguous]:
         target[int(cu_np[request]), : (80 if wide_probe else 24)] = 2.0
-    values, ids = target.topk(64 if wide_probe else 21, dim=-1)
+    ids = target.argsort(dim=-1, descending=True, stable=True)[
+        :, : (64 if wide_probe else 21)
+    ]
+    values = target.gather(-1, ids)
     draft_ids = torch.arange(16, device=device).expand(slots, steps, 16).contiguous()
     draft_scores = torch.randn(slots, steps, 16, device=device) * 0.5
     draft_dense = torch.full((slots, steps, vocab), -float("inf"), device=device)
@@ -199,6 +224,8 @@ def test_partial_fallback_matches_dense_with_request_slot_permutation(
     position_buffer[indices] = positions
     temp_np = np.resize(np.array([0.7, 1.0, 1.3], dtype=np.float32), slots)
     p_np = np.resize(np.array([0.8, 0.95, 1.0], dtype=np.float32), slots)
+    temp_np[mapping_np[ambiguous]] = 1.3
+    temp_np[mapping_np[0]] = 1.0
     temperatures = torch.tensor(temp_np, device=device)
     top_ps = torch.tensor(p_np, device=device)
     seeds = torch.arange(slots, device=device, dtype=torch.int64) + 20260926
@@ -230,12 +257,16 @@ def test_partial_fallback_matches_dense_with_request_slot_permutation(
         apply_sampling_params=process,
     )
     rejection = SimpleNamespace(
-        sampler=sampler, num_speculative_steps=steps, fallback_count=None
+        sampler=sampler,
+        num_speculative_steps=steps,
+        fallback_count=None,
+        compact_window=64,
     )
     batch = SimpleNamespace(
         has_structured_output_reqs=False,
         num_reqs=batch_size,
         idx_mapping_np=mapping_np,
+        is_prefilling_np=np.zeros(batch_size, dtype=bool),
         idx_mapping=mapping,
         cu_num_logits_np=cu_np,
         cu_num_logits=cu,
@@ -305,46 +336,29 @@ def test_partial_fallback_matches_dense_with_request_slot_permutation(
     assert all(call.args[0].shape[0] == fallback_rows for call in gather.call_args_list)
 
 
-def test_wide_reference_guard_retains_truncation_and_rounding_fallbacks():
+def test_wide_reference_guard_keeps_complete_cutoff_ties():
     probe = torch.full((5, 64), -20.0)
     probe[:, :24] = 1.0
     probe[:, :2] = 2.0
     probe[1].fill_(1.0)  # The shortlist truncates the top-k boundary.
-    probe[2, -1] = -float("nan")
-    probe[3, 0] = float("inf")
-    probe[4, 0] = 200.0  # Avoid changing underflow behavior at p=1.
-    mask = sparse_rejection._compact_target_reference_rows(
-        probe, 0.7, 1.0, vocab_ordered=True
-    )
-    np.testing.assert_array_equal(mask, [False, True, True, True, True])
+    probe[2, 0] = 200.0  # Underflow does not affect candidate ordering.
+    probe[3, 5:] = -float("inf")
+    probe[4, 24:] = -float("inf")
+    assert not sparse_rejection._compact_target_reference_rows(probe).any()
+    mask = sparse_rejection._compact_target_reference_rows(probe, True)
+    np.testing.assert_array_equal(mask, [False, True, False, False, False])
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @pytest.mark.parametrize("amplitude", [0.01, 1.0, 20.0, 400.0])
-def test_gpu_reference_guard_preserves_cpu_boundary_fallbacks(amplitude):
+def test_gpu_reference_guard_matches_cpu(amplitude):
     torch.manual_seed(270927)
-    rows = 256
-    probe = (torch.randn(rows, 64, device="cuda") * amplitude).half().float()
+    probe = (torch.randn(256, 64, device="cuda") * amplitude).half().float()
     probe = probe.sort(descending=True).values
     probe[0].fill_(1.0)  # Truncated top-k tie.
-    probe[1, -1] = -float("nan")
-    probe[2, 0] = float("inf")
-    probe[3, 0] = 20000.0  # Retained probability underflows.
-    probe[4].fill_(-float("inf"))
-    temperature = torch.linspace(0.4, 1.5, rows, device="cuda")
-    top_p = torch.linspace(0.6, 1.0, rows, device="cuda")
-    mapping = torch.randperm(rows, device="cuda").int()
-    # Explicitly hit a top-p boundary, with nonidentity request-slot mapping.
-    support = probe[5, :20] / temperature[mapping[5]]
-    top_p[mapping[5]] = support.softmax(0)[:4].sum()
-    apply_temperature(probe, mapping, temperature)
-    cpu = sparse_rejection._compact_target_reference_rows(
-        probe,
-        1.0,
-        top_p[mapping].cpu().numpy(),
-        vocab_ordered=True,
-    )
-    gpu = sparse_rejection._compact_target_reference_rows_gpu(probe, top_p, mapping)
-    assert gpu[:6].all()
-    # The GPU's wider rounding margin may add conservative reference rows.
-    assert not (cpu & ~gpu).any()
+    probe[1, 5:] = -float("inf")
+    scaled = np.arange(probe.shape[0]) % 2 == 0
+    cpu = sparse_rejection._compact_target_reference_rows(probe, scaled)
+    gpu = sparse_rejection._compact_target_reference_rows_gpu(probe, scaled)
+    np.testing.assert_array_equal(cpu[:2], [True, False])
+    np.testing.assert_array_equal(gpu, cpu)

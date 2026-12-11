@@ -3,11 +3,13 @@
 from abc import ABC, abstractmethod
 from collections import defaultdict
 from collections.abc import Callable, Generator, ItemsView, Iterable, Mapping, Sequence
+from concurrent.futures import Future, wait
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import lru_cache, partial
 from typing import (
     TYPE_CHECKING,
+    Any,
     Generic,
     NamedTuple,
     Protocol,
@@ -38,9 +40,11 @@ from ..inputs import (
     MultiModalKwargsOptionalItems,
     PlaceholderRange,
 )
+from ..media.connector import global_thread_pool
 from ..parse import (
     DictEmbeddingItems,
     EmbeddingItems,
+    ModalityDataItems,
     MultiModalDataItems,
     MultiModalUUIDItems,
 )
@@ -993,6 +997,21 @@ def find_mm_placeholders(
     return dict(full_groupby_modality(it))
 
 
+def _get_items(items: ModalityDataItems, idxs: Iterable[int]) -> list[object]:
+    """Get the items in parallel, since media items decode on first access.
+
+    An object that appears more than once is decoded once. On an error, wait
+    for the decodes already started before raising it.
+    """
+    raw = [(idx, items.get_item_for_hash(idx)) for idx in idxs]
+    futures = dict[int, Future]()
+    for idx, item in raw:
+        if id(item) not in futures:
+            futures[id(item)] = global_thread_pool.submit(items.get, idx)
+    wait(futures.values())
+    return [futures[id(item)].result() for _, item in raw]
+
+
 MultiModalIsCached = dict[str, list[bool]]
 """
 A collection of the `is_cached` flag for each item, with a similar structure as
@@ -1160,11 +1179,18 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         Call the HF processor on the prompt text and
         associated multi-modal data.
         """
-        return self.info.ctx.call_hf_processor(
+        return self.info.ctx.call_hf_processor_merged(
             self.info.get_hf_processor(**mm_kwargs),
             dict(text=prompt, **mm_data),
-            dict(**mm_kwargs, **tok_kwargs),
+            self._merge_hf_processor_kwargs({**mm_kwargs, **tok_kwargs}),
         )
+
+    def _merge_hf_processor_kwargs(
+        self,
+        mm_kwargs: Mapping[str, object],
+    ) -> dict[str, object]:
+        """Merge the configured and request kwargs passed to the HF processor."""
+        return self.info.ctx.get_merged_mm_kwargs(mm_kwargs)
 
     def _hf_processor_applies_updates(
         self,
@@ -1203,6 +1229,35 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         )
         processor_data, passthrough_data = self._get_hf_mm_data(valid_mm_items)
 
+        if passthrough_data:
+            # Pre-computed embedding inputs, such as the metadata-only items an
+            # EPD decoder receives, give the HF processor nothing to process,
+            # and it rejects a prompt whose placeholders have no media. Only
+            # the media items go through it; vLLM applies every prompt update.
+            from transformers.feature_extraction_utils import BatchFeature
+
+            prompt_ids = self._apply_hf_processor_text_only(
+                prompt_text, tokenization_kwargs
+            )
+            media_items = valid_mm_items.select(
+                {
+                    modality
+                    for modality, items in valid_mm_items.items()
+                    if not isinstance(items, (EmbeddingItems, DictEmbeddingItems))
+                }
+            )
+            processed_data = (
+                self._apply_hf_processor_mm_only(
+                    mm_items=media_items,
+                    hf_processor_mm_kwargs=hf_processor_mm_kwargs,
+                    tokenization_kwargs=tokenization_kwargs,
+                )
+                if media_items
+                else BatchFeature()
+            )
+            processed_data.update(passthrough_data)
+            return prompt_ids, processed_data, False
+
         processed_data = self._call_hf_processor(
             prompt=prompt_text,
             mm_data=processor_data,
@@ -1238,12 +1293,27 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         correspond to each other, we create dummy multi-modal items
         to go along with the text.
         """
-        prompt_ids, _, _ = self._apply_hf_processor_text_mm(
-            prompt_text=prompt_text,
-            mm_items=MultiModalDataItems({}),
-            hf_processor_mm_kwargs={},
-            tokenization_kwargs=tokenization_kwargs,
-        )
+        try:
+            prompt_ids, _, _ = self._apply_hf_processor_text_mm(
+                prompt_text=prompt_text,
+                mm_items=MultiModalDataItems({}),
+                hf_processor_mm_kwargs={},
+                tokenization_kwargs=tokenization_kwargs,
+            )
+        except ValueError:
+            # transformers>=5 HF processors (e.g. Qwen3VLProcessor) validate
+            # that placeholder tokens in the text match the passed multimodal
+            # items, so calling them with text only fails when the prompt
+            # already contains placeholders. Without multimodal items the
+            # processor would not update the prompt anyway, so plain
+            # tokenization yields the same ids.
+            tokenizer = self.info.get_tokenizer()
+            tok_kwargs: dict[str, Any] = {
+                k: v
+                for k, v in tokenization_kwargs.items()
+                if k in ("add_special_tokens", "truncation", "max_length")
+            }
+            prompt_ids = tokenizer.encode(prompt_text, **tok_kwargs)
 
         return prompt_ids
 
@@ -1296,13 +1366,15 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         )
         processor_data, passthrough_data = self._get_hf_mm_data(valid_mm_items)
 
-        processed_data = self.info.ctx.call_hf_processor(
+        processed_data = self.info.ctx.call_hf_processor_merged(
             partial(
                 call_hf_processor_mm_only,
                 self.info.get_hf_processor(**hf_processor_mm_kwargs),
             ),
             processor_data,
-            dict(**hf_processor_mm_kwargs, **tokenization_kwargs),
+            self._merge_hf_processor_kwargs(
+                {**hf_processor_mm_kwargs, **tokenization_kwargs}
+            ),
         )
         processed_data.update(passthrough_data)
 
@@ -1371,8 +1443,7 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         mm_missing_data = {}
         for modality, idxs in mm_missing_idxs.items():
             missing_modality_data = []
-            for idx in idxs:
-                data = mm_data_items[modality][idx]
+            for idx, data in zip(idxs, _get_items(mm_data_items[modality], idxs)):
                 if data is None:
                     raise ValueError(
                         f"Cache miss for {modality} at index {idx} "
@@ -1475,7 +1546,9 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
 
         # Use overrides if provided; fallback to data-dependent hashing.
         with timing_ctx.record("get_mm_hashes"):
-            mm_hashes = inputs.get_mm_hashes(self.info.model_id)
+            mm_hashes = inputs.get_mm_hashes(
+                self.info.model_id, self.info.allow_missing_mm_embeddings
+            )
 
         mm_prompt_updates = self._get_mm_prompt_updates(
             inputs.mm_data_items,
@@ -1502,12 +1575,18 @@ class BaseMultiModalProcessor(ABC, Generic[_I]):
         """
         cache = self.cache
 
-        _, passthrough_data = self._get_hf_mm_data(inputs.mm_data_items)
-        if cache is None or passthrough_data:
+        # Do not unwrap the media here: cached items are never decoded.
+        if cache is None or any(
+            items.get_passthrough_data() for items in inputs.mm_data_items.values()
+        ):
+            for items in inputs.mm_data_items.values():
+                _get_items(items, range(len(items)))
             return self._apply_hf_processor(inputs, timing_ctx)
 
         with timing_ctx.record("get_mm_hashes"):
-            mm_hashes = inputs.get_mm_hashes(self.info.model_id)
+            mm_hashes = inputs.get_mm_hashes(
+                self.info.model_id, self.info.allow_missing_mm_embeddings
+            )
 
         with timing_ctx.record("get_cache_missing_items"):
             mm_is_cached, mm_missing_data_items = self._get_cache_missing_items(

@@ -12,7 +12,7 @@ Terms used in the tables:
 
 <a id="settings-used-by-the-reference-deployment"></a>
 
-The engine turns on the ReVolta profile when all of these hold: every visible GPU is SM70 (V100), `--tensor-parallel-size 4`, the model has QSA selector metadata (Qwen3.8 Flash-Next) and `--dtype half`. The profile then sets tuned kernel switches and serving defaults for that server. A value you set yourself, as an environment variable or a launch option, always takes precedence.
+The engine turns on the ReVolta profile when all of these hold: every visible GPU is SM70 (V100), `--tensor-parallel-size 4`, the model has QSA selector metadata (Qwen3.8 Flash-Next or Hy4-flash) and `--dtype half`. Hy4-flash gets its own, smaller set of values; see [Hy4-flash](hy4-flash.md#default-configuration). The profile then sets tuned kernel switches and serving defaults for that server. A value you set yourself, as an environment variable or a launch option, always takes precedence.
 
 To check it, look for `ReVolta profile {"enabled": true, ...}` in the startup log. The line lists the audited settings with their values and sources (`profile`, `environment` or `upstream_default`); not every setting the profile applies is in that list.
 
@@ -43,9 +43,11 @@ The profile applies these defaults to the OpenAI-compatible server (`vllm serve`
 | `--max-num-batched-tokens` | `8192`, unless chunked prefill is disabled | Total token budget per scheduler step. |
 | `--long-prefill-token-threshold` | `4896`, capped at `--max-model-len` | Caps one long prefill when other requests may need the step. |
 | `--attention-backend` | `FLASH_ATTN_V100` | Selects the V100 FlashAttention backend for the target model. |
-| `gdn_state_replay` in `--speculative-config` | `true` for MTP with prefix caching, except by default on NVLink with async scheduling | Replays accepted GDN tokens instead of storing one state per draft position. |
+| `gdn_state_replay` in `--speculative-config` | `true` for MTP with prefix caching, except by default on NVLink and for Qwen4-35B-A3B, which use async scheduling | Replays accepted GDN tokens instead of storing one state per draft position. Replay needs synchronous scheduling; pass `--no-async-scheduling` to select it where the default is async. |
 | `num_speculative_tokens_per_batch_size` | A schedule for MTP with K=4 (also K=5 on fully connected NVLink TP4) with prefix caching, and for DFlash2 with K=7 | Chooses the number of drafts from the number of scheduled requests. The schedules are in [Default schedules](dynamic-speculative-decoding.md#default-schedules). |
 | `dflash2_lookup` and the `sm70_dflash2` verifier options | Native history lookup for single requests and the verifier fast paths, for the DFlash2 selector | See [What the profile sets](dflash2.md#what-the-profile-sets). |
+| `sm70_sparse_target_sampling` in `--kernel-config` | `"device_top64"` for MTP | Samples MTP verification on the GPU from the exact 64-candidate window (`compact_window`) instead of the full vocabulary, at any batch size and number of drafts, also while a request is reasoning. It applies to requests with `top_k` 20, any positive `temperature` and `top_p`, and no penalties, logit bias, bad words or logprobs; other requests sample over the full vocabulary. `true` selects the same mode, `false` turns it off. Before 0.2.2 this default applied only with the NVLink profile. |
+| `qsa_index_int8` in `--kernel-config` | `true` | Stores each 128-wide FP16 NVIDIA QSA compressed index key in 132 bytes: 128 signed codes and one FP32 scale. Set `false` to retain FP16 index pages. Does not change the raw key ring or main K/V. |
 | `qsa_dcp_index_shard` in `--kernel-config` | `true` for DFlash2, and for MTP with Host KV (`long_context_kv.enabled`), when the model selects 512 index groups (Qwen3.8 Flash-Next) | Splits the target QSA indexer keys over all tensor-parallel ranks; it takes effect at DCP2. MTP with GPU KV keeps the replicated layout. It is part of the SSD page identity; see [Configure Host KV](kv-offload.md#configure-host-kv). |
 | `VLLM_SM70_QSA_GROUPED_LPT`, `VLLM_SM70_GDN_SKINNY_MPLAN` | `1` | Longest-first grouped QSA work and row-count-based GDN input plans. |
 | `VLLM_SM70_DFLASH2_FUSED_QKV_PACK` | `1` for DFlash2 | Fuses eligible post-convolution QKV packing. |
@@ -62,7 +64,7 @@ With `VLLM_SM70_INTERCONNECT=auto`, the SM70 profile selects NVLink defaults for
 | Asynchronous scheduling for MTP | Remove `--no-async-scheduling` from the reference launch. DFlash2 with its default draft schedule stays synchronous. |
 | `--enable-hc-sp` | HyperConnection sequence parallelism for eligible prefill batches. |
 | Paged QSA readers | The [INT8 readers](#kv-cache-format) also apply on NVLink. With FP16 KV at DCP2, H12 applies to eligible GPU main KV and H6 to an eligible FP16 MTP draft without Host KV. FP16 main KV in host memory uses the Triton reader. |
-| MTP sampling and draft schedule | `sm70_sparse_target_sampling: "device_top64"`; with prefix caching and a configured maximum of four or five drafts, the default is `[[1, 8, 3]]` without changing the maximum. |
+| MTP draft schedule | With prefix caching and a configured maximum of four or five drafts, the default is `[[1, 8, 3]]` without changing the maximum. |
 
 See [NVLink TP4 acceptance](performance.md#nvlink-tp4-acceptance) for the measured configurations and the automatic versus manual comparisons.
 
@@ -102,6 +104,21 @@ When all hold, it sets the following. Explicit values take precedence.
 
 These kernels change the reduction order, so floating-point rounding and near-tie token choices can differ from the standard verifier. To keep the standard verifier, set the three variables to `0`, `0` and `40` and add `"sm70_gdn_input_v154": false` to `--kernel-config`.
 
+Since 0.2.1 (0.2.0 does not have this key and fails to start with it), for Flash-Next on SM70 under Model Runner V2, `"sm70_hc_down_fixed_order": true` in `--kernel-config` computes the HyperConnection down projection of prefill rows with a fixed-order two-segment FP32 kernel ([#403](https://github.com/Leonccaa/ReVolta/pull/403)). It is off by default. The default path uses cuBLAS, which picks its split-K from the number of rows in the batch, so the same row can round differently when `--max-num-batched-tokens` or the chunk boundaries change. If long-context retrieval is sensitive to the prefill chunking, you can try the option to remove this row-count-dependent rounding change in the HyperConnection down projection. It does not guarantee end-to-end identical results. The fixed-order kernel gives every row the same result at any row count and chunk offset (zero differing bits in the PR's single-GPU operator check). It does not improve accuracy against an FP64 reference: 99.2–99.3% correctly rounded, against 99.2–99.6% for cuBLAS. It applies only to batches that contain prefill rows, and those batches run without piecewise CUDA graph replay. On one GPU the kernel was slower than cuBLAS at 1024 rows and below, and faster from 1600 rows up. Measured on PCIe 4×V100, option on against off:
+
+| Setup | Cold prefill 1K / 32K | Mixed batch, two long decodes | 4 concurrent requests |
+| --- | --- | --- | --- |
+| NVFP4, MTP5, Host INT8 KV | +7.3% / +3.4% time | −6.4% / −3.5% tok/s | −5.7% tok/s overall |
+| AWQ, DFlash2, GPU KV | +6.1% / +5.1% time | −3.6% / −5.0% tok/s | unchanged, within 4% noise |
+
+Both setups got slower in prefill and in mixed batches, which is why the option stays off. NVLink was not measured.
+
+The experimental `VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE` switch defaults to `0`. Set it to `1` before loading Qwen4-35B-A3B on SM70 TP4 to fuse the routed block-FP8 expert stages for 4–16 decode rows.
+
+The experimental `VLLM_SM70_QWEN4_HC_ALLREDUCE_COMBINE` switch defaults to `0`. Set it to `1` before loading Qwen4-35B-A3B on SM70 TP4 to hand each attention and MLP block output to the next HyperConnection module unreduced; inside a captured CUDA graph with 1–16 rows, one kernel then performs the TP4 push all-reduce together with the HyperConnection combine and RMSNorm. Other shapes keep the separate all-reduce and combine.
+
+For Qwen4-35B-A3B with MTP or DFlash2 on SM70 TP4, the ReVolta profile turns on the routes that were measured together: in `--kernel-config`, `sm70_qsa_device_history`, `sm70_qsa_input_batch`, `sm70_hc_down_fixed_order` and, for NVFP4 weights, `sm70_skinny_moe`; in the environment, `VLLM_SM70_QWEN4_HC_ALLREDUCE_COMBINE=1` and `VLLM_SM70_QWEN38_GDN_NO_PACK=0`. MTP adds `VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH=1` and `VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING=qwen4_bpe_special`. With FP8 weights, both methods add `VLLM_SM70_QWEN4_FP8_MOE_FUSED_DECODE=1` with `VLLM_SM70_FP8_MOE_LEGACY_SINGLE_TOKEN_COMPACT=0`. A value given explicitly always wins, and the startup profile line reports each one with its source.
+
 ## Launch options
 
 All options in this section are deployment scope.
@@ -112,7 +129,7 @@ All options in this section are deployment scope.
 
 | Value | Status | Storage format |
 | --- | --- | --- |
-| `auto` (default) | stable | Planar INT8 for the QSA target on SM70 (the reference setting). Planar E4M3 for an eligible QSA target on other CUDA devices. |
+| `auto` (default) | stable | Planar INT8 for the QSA target on SM70 (the reference setting). Planar E4M3 for an eligible QSA target on other CUDA devices. `int8_ds_mla` for Hy4-flash under the ReVolta profile (see [Hy4-flash](hy4-flash.md)). |
 | `int8`, `int8_per_token_head` | stable | Planar INT8 with round-to-nearest-even and dynamic FP32 scales per token and head. For the QSA target, both names select the same format. |
 | `fp8_per_token_head` | experimental | Planar E4M3FN with dynamic FP32 scales per token and head. No KV scale pack is needed. |
 | `fp8`, `fp8_e4m3` | stable, frozen | Scalar E4M3 with calibrated per-layer K/V scales. It still works and is functionally tested, but it is no longer optimized (#348). On SM70 with FlashAttention-V100, `fp8` resolves to `fp8_e4m3`. Setup: [Scalar E4M3 KV](checkpoints.md#scalar-e4m3-kv-frozen). |
@@ -121,6 +138,8 @@ All options in this section are deployment scope.
 `auto` selects planar INT8 only when the model has QSA selector metadata, `--calculate-kv-scales` is not set and prefill context parallelism is 1. Otherwise the generic vLLM rules apply. Planar formats use four page regions `[K | V | sK | sV]`, not upstream vLLM's inline FP8 page layout. The old name `fp8_e4m3_per_token_head` is removed without an alias.
 
 The ReVolta profile enables native paged QSA decode by default with Model Runner V2 on SM70 TP4/DCP2 when main KV resolves to planar INT8, on both PCIe and NVLink. This covers eligible target decode (H12), including reads from the GPU hot pool in Host KV mode, and eligible INT8 MTP draft decode (H6). FP16 DFlash2 draft reads are unchanged. To keep the previous decode readers, add `"sm70_qsa_paged_int8_h12": false` to `--kernel-config`.
+
+With DCP1, the ReVolta profile turns on the paged H6 reader for Qwen3.8 Flash-Next (`sm70_qsa_paged_h6_dcp1`). It covers target and MTP draft decode with INT8 or FP16 main KV, on the GPU or in Host KV, where the Triton reader ran before; a batch wider than 64 rows (five MTP drafts at 16 requests) is split into reader calls of at most 64 rows. On four PCIe V100s with INT8 Host KV and five MTP drafts, each request ran 8% more decode steps per second at 4 requests and 13% more at 8. GSM8K gave 29, 30 and 29 of 30 at 1, 8 and 16 requests (29, 30 and 30 with the Triton reader), and retrieval at 32K and 128K tokens passed 6 of 6 with both. To keep the Triton reader, add `"sm70_qsa_paged_h6_dcp1": false` to `--kernel-config`.
 
 Draft KV:
 
@@ -160,7 +179,7 @@ Model Runner V2 cannot measure CUDA graph memory before it sizes the KV cache, s
 | MTP | Scalar E4M3 or FP16 | 700 MiB |
 | None | Any | 700 MiB |
 | DFlash2, AWQ | Planar | 1000 MiB (1150 MiB with a positive `--mixed-prefill-step-latency-ms`) |
-| DFlash2, NVFP4 | Planar | 1024 MiB |
+| DFlash2, NVFP4 or FP8 | Planar | 1024 MiB (FP8 takes the NVFP4 value; not measured with FP8) |
 | DFlash2 | Scalar E4M3 or FP16 | 1200 MiB |
 
 With DFlash2 the profile also turns off the single-request verifier tail graphs. An explicit `VLLM_V2_CUDAGRAPH_MEM_MIB` takes precedence.
@@ -171,7 +190,7 @@ If the startup log shows `CUDA graphs took … more than the reserve the KV cach
 
 | Option | Type | Reference value | Default on V100 | Since | Status | Effect and trade-offs |
 | --- | --- | --- | --- | --- | --- | --- |
-| `--limit-mm-per-prompt` | JSON | `{"image": 16, "video": 1}` | 1 image, no video | upstream | stable | Media items per request. With FlashAttention-V100, the engine allows 1 image and no video when the option is omitted, and a value without `"video"` disables video. A lower image count leaves more host memory for bursts of large images. |
+| `--limit-mm-per-prompt` | JSON | `{"image": 128, "video": 1}` | 128 images, 1 video (Hy4-flash: 16 images) | upstream | stable | Media items per request, counted when the request arrives ([what bounds a request first](multimodal.md#item-counts-per-request)). A modality left out keeps its default. A lower image count leaves more host memory for bursts of large images. |
 
 Image resizing, video frames and per-request media budgets are in [Multimodal input limits](multimodal.md).
 
@@ -188,17 +207,31 @@ Image resizing, video frames and per-request media budgets are in [Multimodal in
 
 `--sanitize-control-tokens` (boolean, default `false`, deployment scope) encodes control tokens that appear inside chat messages, tool results or documents as plain text: the special tokens and the added tokens the chat template uses. Only the chat template can then emit them, so a user cannot inject a control token by writing it literally. It applies to the Hugging Face chat template path. A tokenizer that does not forward the option, for example the Mistral tokenizer, ignores it. The setting cannot be turned off per request. Because sanitizing happens while the rendered chat template is tokenized, a request with multimodal input and the `string` chat template content format is rejected with a validation error. See [#157](https://github.com/Leonccaa/ReVolta/issues/157).
 
-`VLLM_QWEN_REASONING_EOS_MASK` (boolean, default `0`, deployment scope, since 0.2.0) suppresses the model's end-of-turn token while a request is still inside its reasoning block. It stops a Qwen chat model that writes the end-of-turn marker in its reasoning from ending the turn with reasoning only and no answer. Set `1` to enable it. It acts only when the request asks for reasoning content, uses the Qwen3 reasoning parser with thinking enabled, runs on Model Runner V2 and has a prompt that already contains an unclosed thinking start tag. A template that lets the model write the thinking start tag itself is not masked at the start of the request. See [#157](https://github.com/Leonccaa/ReVolta/issues/157).
+`VLLM_QWEN_REASONING_EOS_MASK` (boolean, default `1`, deployment scope, since 0.2.0) suppresses the model's end-of-turn token while a request is still inside its reasoning block. It stops a Qwen chat model that writes the end-of-turn marker in its reasoning from ending the turn with reasoning only and no answer. On by default since 0.2.1; set `0` to disable it. It acts only when the request asks for reasoning content, uses the Qwen3 reasoning parser with thinking enabled, runs on Model Runner V2 and has a prompt that already contains an unclosed thinking start tag. A request that restricts sampling to an explicit `allowed_token_ids` list is not masked, because the mask could otherwise leave no selectable token. A template that lets the model write the thinking start tag itself is not masked at the start of the request. See [#157](https://github.com/Leonccaa/ReVolta/issues/157).
+
+### QSA index keys, QPN8 and M48
+
+- `qsa_index_int8` in `--kernel-config` (default `true`, since 0.2.1, [#414](https://github.com/Leonccaa/ReVolta/pull/414)) stores the compressed index keys as 132-byte INT8 rows, about 48% smaller than FP16. With Host KV the GPU history segment holds about 1.8 times as many blocks. Offline top-k recall was 0.994 on average. `false` keeps FP16 pages. The format is part of the SSD page identity, so the two are never mixed across restarts. See [Host KV](host-kv.md#int8-index-keys-021).
+- `sm70_mtp_draft_qpn8` (default on) stores the MTP draft projections as per-channel INT8 since 0.2.1, except `fc_hidden`, which stays FP8 ([#410](https://github.com/Leonccaa/ReVolta/pull/410)). The SSD identity of MTP draft pages records the scheme.
+- With 49–64 target rows (16 requests with three drafts each), the native H12 paged reader and the GDN input projection now serve up to 64 rows instead of 48 ([#411](https://github.com/Leonccaa/ReVolta/pull/411), [#412](https://github.com/Leonccaa/ReVolta/pull/412)). `VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154` is on by default and, for NVFP4 deployments that meet its admission conditions, applies from 41 to 64 rows ([#413](https://github.com/Leonccaa/ReVolta/pull/413)). AWQ is not affected by it.
 
 ### Shutdown and diagnostics
 
 | Option | Type | Default | Since | Status | Effect and trade-offs |
 | --- | --- | --- | --- | --- | --- |
-| `--shutdown-timeout` | integer seconds, ≥ 0 | `0` | upstream | stable | With `0`, a stop aborts in-flight requests and stops the engine at once, and the host KV SSD final flush is skipped. A positive value lets in-flight requests run for up to that many seconds (with host KV, that value minus 5 s), then aborts the rest. With the host KV SSD tier, the rest of that window is used for a best-effort final flush; pages not written are misses on the next start. The reference launch uses `30`. |
+| `--shutdown-timeout` | integer seconds, ≥ 0 | `0` | upstream | stable | With `0`, a stop aborts in-flight requests immediately and skips the host KV SSD final flush. A positive value lets in-flight requests run for up to that many seconds (with host KV, that value minus 5 s), then aborts the rest. The host KV SSD tier uses the rest of that window for a best-effort final flush. Pages that were not written are misses on the next start. The reference launch uses `30`. |
+| `--shutdown-engine-grace` | float seconds, ≥ 0 | `5.0` | 0.3.0 | stable | Extra time for the local EngineCore to finish cleanup and report retirement during a normal shutdown. Adds to the outer engine manager's remaining request-drain budget. Use `0` to disable the extra wait. |
 | `--shutdown-reap-timeout` | float seconds, ≥ 0 | `--shutdown-timeout` | 0.2.0 | stable | Extra wait for processes to exit after a worker or the local engine core reports that it has retired. Capped by `--shutdown-timeout`; `0` disables the wait. It does not change request draining or SSD flush deadlines. Missing reports still lead to signal escalation. |
 | `--watchdog-config` | JSON | watchdog off | 0.1.4 | stable | Stack-dump watchdog (#33). Fields: `dump_dir` (empty default disables it), `timeout` (seconds without progress, default `300`, greater than 0) and `check_interval` (seconds between checks, default `10`). |
 
-Keep the container stop grace period (for example `docker stop --time 120`) above `--shutdown-timeout` plus `--shutdown-reap-timeout`.
+A stop first lets in-flight requests run for up to `--shutdown-timeout`. The host KV SSD tier uses the rest of that window for its final flush, then workers clean up and report retirement. With a positive timeout, the engine core waits for unreported workers until its own request time plus `--shutdown-timeout`, then sends SIGTERM and, 4 s later, SIGKILL. Retired workers retain their existing exit grace and `--shutdown-reap-timeout` allowance.
+
+- **Without an EngineCore retirement receipt**, the outer manager waits for `--shutdown-timeout` plus `--shutdown-engine-grace`. With multiple API processes, the manager adds the grace to the time left after stopping the API processes within the shared request-drain budget. With `--shutdown-timeout 0`, the outer manager still waits for `--shutdown-engine-grace`. At the deadline it sends SIGKILL to the engine process tree and waits up to 1 s more for the EngineCore to exit. The reference `--shutdown-timeout 30` with the default grace gives a 35 s wait before SIGKILL when the full drain budget is available.
+- **With an EngineCore retirement receipt**, `--shutdown-reap-timeout` still starts at the receipt timestamp and remains capped by `--shutdown-timeout`. The outer manager waits until the later of the original deadline including engine grace and the receipt-based exit deadline.
+
+The `docker stop` grace covers the entire container exit, including process exit after retirement, release of page-locked host memory, and API cleanup. The reference deployment uses `docker run --stop-timeout 120`. Use at least 120 s for the reference configuration when overriding the budget with `docker stop --time` or setting `TimeoutStopSec` in systemd. Allow for request drain, EngineCore cleanup, any post-receipt exit wait, and API cleanup when setting a different budget. The default 10 s Docker grace can expire after EngineCore finishes resource cleanup while the processes are still exiting. When Docker has the shorter deadline, it can terminate the container with exit code 137 before the engine manager's own deadline. The multi-port data-parallel supervisor also has its own child shutdown deadline of `--shutdown-timeout` plus 5 s.
+
+When an independent local EngineCore loses its owning frontend process, it stops draining requests and starts resource cleanup. MoE data parallel deployments require the supervisor to stop the whole replica group together. Outside a container, run the service under a supervisor that can stop the entire process group if any descendant stays blocked during cleanup.
 
 When the watchdog is enabled, a background thread runs in the engine core process (`engine_<dp_rank>`) and in each worker (`worker_<rank>`). If that process makes no progress for `timeout` seconds, it appends a numbered dump of all its Python thread stacks to `<dump_dir>/VLLM_STACK_DUMP_for_<name>_<pid>.log`, at most once per stall, and logs `[Watchdog]Dumped stack to ...`. The engine core also dumps its stacks on SIGTERM. Waiting for incoming work does not count as a stall. The watchdog only records stacks: it does not restart or kill the process. Example:
 
@@ -210,13 +243,58 @@ When the watchdog is enabled, a background thread runs in the engine core proces
 
 The engine selects the interconnect automatically and each worker logs `SM70 interconnect=<mode>`: `pex_p2p` (all GPUs under one PCIe switch with P2P), `nvlink` or `no_p2p`. On a PCIe switch, custom all-reduce runs inside CUDA graphs and larger payloads use NCCL.
 
+For a four-V100 tensor-parallel group, a missing peer path does not by itself block the start: with the default `auto` the whole group ends up on NCCL, and each worker's `SM70 interconnect=no_p2p` line reports why. A topology screen runs first: a group that is neither a full NVLink mesh nor four GPUs under one PCIe switch is not given a custom all-reduce candidate, so no peer probe runs and the reason reads `upstream excludes more than two PCIe-only GPUs`. `VLLM_SM70_INTERCONNECT=pex` or `nvlink` skips that screen but not the probes after it. Then every rank checks peer access to the other ranks of the group, and the group takes the common answer, so one failing rank moves the whole group: `P2P unavailable on at least one rank; entire group uses NCCL`. A PCIe-switch group can pass that driver check and still fail the fresh IPC probe, which reads `fresh IPC failed; entire group uses NCCL`. A group that lands on `no_p2p` gives up more than the all-reduce kernel: the SM70 push all-reduce buffers, the fused HC path and the QSA DCP2 peer exchange are all created from this same decision, so without them that traffic uses the ordinary NCCL collectives too. No partly connected board has been measured.
+
 | Name | Type | Default | Range | Since | Status | Effect and trade-offs |
 | --- | --- | --- | --- | --- | --- | --- |
 | `VLLM_SM70_INTERCONNECT` | string | `auto` | `auto`, `pex`, `nccl`, `nvlink` | 0.1.0 | stable | `auto` detects NVLink, then a PCIe switch topology (PIX/PXB) with a fresh P2P check. `pex` skips the topology query but still checks P2P. `nccl` disables custom all-reduce. `nvlink` forces the fully connected path and still checks P2P. `--disable-custom-all-reduce` overrides all of them. |
-| `VLLM_SM70_PCIE_SWITCH_CAR_MAX_BYTES` | integer bytes | `327680` (320 KiB) | ≥ 0 | 0.1.0 | stable | Largest payload the PCIe switch custom all-reduce handles; larger payloads use NCCL. The default covers 42–64 rows of width 2560 in FP16. `0` removes the byte cap but keeps the other custom all-reduce limits. |
+| `VLLM_SM70_PCIE_SWITCH_CAR_MAX_BYTES` | integer bytes | `327680` (320 KiB) | ≥ 0 | 0.1.0 | stable | Largest payload the PCIe switch custom all-reduce handles; larger payloads use NCCL. `0` removes the byte cap but keeps the other custom all-reduce limits. On a PCIe switch TP4 group, an explicit value also sets both TP4 push limits below (`sm70_tp4_push_max_bytes` and `sm70_tp4_push_sum2_max_bytes`) and takes precedence over them. |
+| `sm70_tp4_push_max_bytes`, `sm70_tp4_push_sum2_max_bytes` in `--kernel-config` | integer bytes | PCIe switch TP4: `245760` (240 KiB) for both; NVLink TP4: `327680` (320 KiB) for both | ≥ 0; `0` means the whole 327680-byte slot | 0.2.2 | stable | Largest captured FP16 payload that the SM70 TP4 one-stage push all-reduce takes for an ordinary all-reduce and for the fused residual add plus all-reduce (sum2); larger payloads use NCCL or a local add first. Push also needs a contiguous tensor with 16-byte aligned address and length. 327680 is the size of the registered push buffer slot. The PCIe defaults come from a four-GPU microbenchmark in which push is faster than NCCL up to 240 KiB and slower from 260 KiB. On four NVLink V100s (all six pairs connected) push was faster than the pull kernel and NCCL, and the fused sum2 faster than a local add followed by push, at every size up to the slot, so the NVLink defaults are the slot size. All ranks must use the same values. |
 | `VLLM_SM70_PCIE_SWITCH_CAR_GRAPH_ONLY` | boolean | `1` | `0`, `1` | 0.1.0 | stable | `1` uses custom all-reduce only inside CUDA graphs; eager calls use NCCL. With `0`, eager calls also use it, within the same byte cap. |
 | `VLLM_SM70_NVLINK_HC` | boolean | `0` | `0`, `1` | 0.2.0 | experimental | Flash-Next HC sharding, fused all-reduce and HC, and the QSA DCP2 query exchange and output merge over NVLink. All six GPU pairs must have direct NVLink and native peer atomics; `VLLM_SM70_INTERCONNECT=nvlink` does not bypass this check. The [NVLink TP4 profile](#nvlink-tp4-auto-configuration) sets it to `1` and sets `sm70_hc_ll_async: true` to allow it with asynchronous scheduling. The QSA route takes FP16 queries with six 256-element heads per rank and up to 64 rows. It can change floating-point rounding. |
+| `sm70_hc_chain_max_rows` in `--kernel-config` | integer rows | `48` | 2–64 | 0.2.2 | stable | Largest batch that the Qwen3.8 Flash-Next SM70 TP4 FP32 concurrent HyperConnection chain takes; larger batches use the dense projections. The chain sends every row's output over the TP links, so its cost grows with the row count. On four PCIe V100s with MTP5 it was faster than the dense projections at 32 and 48 rows (8 and 12 requests) and slower at 64 (16 requests). 64 is the kernel's row capacity. |
+| `sm70_mtp_graph_max_requests` in `--kernel-config` | integer requests | unset (16) | 1 or more | 0.2.2 | stable | Largest number of requests for which the SM70 Flash-V100 compile graph captures the split MTP verifier and draft CUDA graphs when no capture sizes are given; larger batches run without these graphs. The capture table uses `sm70_graph_sizes.speculative_request_sizes` up to this value, plus the limit itself, at most `--max-num-seqs`. |
 | `VLLM_SM70_DCP2_P2P` | boolean | `0` | `0`, `1` | 0.2.0 | experimental | QSA DCP2 query and packed output/LSE exchange through the registered PCIe switch push buffers, with the A2A DCP backend (the Flash-Next default). It covers eager uniform decode and dedicated FULL decode graphs up to 53 rows; PIECEWISE graphs keep NCCL. In 0.2.0 tests with four GPUs and AWQ, it gave no stable gain in cold time to first token or decode, and fixed-prompt outputs matched the NCCL path token for token. Needs the native extension from the same build. |
+
+### SM70 MoE, head, and graph sizing
+
+Set these tuning groups in `--kernel-config`. They do not enable the underlying kernels. Flash-Next, Hy4 and Qwen4-35B-A3B use the defaults below on their applicable routes across interconnects. Explicit `--compilation-config` capture sizes take precedence over the automatic SM70 verifier and prefill tables.
+
+| Group | Member | Type and range | Default | Effect |
+| --- | --- | --- | --- | --- |
+| `sm70_grouped_moe` | `qfn_grouped_min_rows`, `qfn_grouped_max_rows` | integer rows, 2–48, minimum ≤ maximum | 9, `null` (legacy environment value, normally 20) | QFN AWQ grouped TurboMind band. Outside it, keep the existing MoE routes. |
+| `sm70_grouped_moe` | `qfn_dflash_max_chunks`, `hy4_max_chunks` | positive integers | 2, 2 | Allow more calls to cover larger batches, or use ordinary MoE above the budget. The single-call native limits are 48 QPN rows and 32 Hy4 rows. The QFN profile's existing QPN row bands still apply. |
+| `sm70_head` | `mtp_bounded_max_rows` | positive integer | 12 | Above this row count, MTP target scoring keeps the dense head. |
+| `sm70_graph_sizes` | `decode_request_sizes` | array of positive integers | `[1,2,4,8,16,32]` | Automatic decode buckets without speculation, up to 32 requests (the largest concurrency with SM70 graph validation) and the minimum shapes. |
+| `sm70_graph_sizes` | `speculative_request_sizes` | array of positive integers | `[1,2,3,4,6,8,12,16]` | Automatic verifier request buckets. The single-request shape and the largest graphed request count are retained. The legacy wide-capture setting still adds 5 and 7. |
+| `sm70_graph_sizes` | `speculative_aux_token_sizes` | array of positive integers | `[1,2,4,8,9,18]` | Auxiliary token buckets in the shared speculative capture table. |
+| `sm70_graph_sizes` | `mixed_prefill_token_sizes` | array of positive integers | `[64,96,128,160,192,256]` | Extra mixed-prefill token buckets with piecewise graphs. |
+| `sm70_graph_sizes` | `dfly2_draft_request_sizes` | array of positive integers | `[1,2,4,8,16,32]` | Hy4 DFly2 draft buckets, clipped to and always including scheduler capacity. |
+| `sm70_graph_sizes` | `dflash2_tail_query_sizes` | array of integers 1–7 | `[7,6,5,4,3,2,1]` | Extra single-request target tail widths for the SM70 q8 path. The full q8 shape and widths selected by the speculative scheduler are independent. |
+
+For example, add exact buckets for five and seven verifier requests:
+
+```bash
+--kernel-config '{"sm70_graph_sizes":{"speculative_request_sizes":[1,2,3,4,5,6,7,8,12,16]}}'
+```
+
+### Measured all-reduce route selection (experimental)
+
+`topology_all_reduce` in `--kernel-config` opts a single-node tensor-parallel group into the measured peer all-reduce ported from 1CatAI/1Cat-vLLM#1245 ([#280](https://github.com/Leonccaa/ReVolta/pull/280)). Before the first model compilation and graph capture it maps which ranks reach each other directly, generates peer-reduction schedules for the activation widths this model and draft serve, compiles and qualifies them, and times each against the path the group already uses. It installs a schedule only when that measurement is more than 1% faster, so a group whose existing path wins keeps it; the winner is cached and requalified on later starts. It is off by default and the ReVolta profile never turns it on. TP1 groups, multi-node groups and tensors that do not match a tuned width, dtype or alignment keep the ordinary dispatch.
+
+| Key | Type | Default | Effect |
+| --- | --- | --- | --- |
+| `enabled` | bool | `false` | Qualify, measure and install at startup. |
+| `precision` | `fp16`, `fp32` | `fp16` | `fp32` sums and partial transfers round less, at the cost of conversions and more bytes on the wire. Inputs and outputs stay FP16 in both. |
+| `cache_dir` | path | `null` | Where to keep selections; `null` uses a `topology-selections` directory under PyTorch's extension build root. |
+
+```bash
+--kernel-config '{"topology_all_reduce": {"enabled": true}}'
+```
+
+Qualification needs `nvidia-smi`, CUDA IPC and a CUDA/Ninja toolchain, and it costs about a minute of startup. The `Topology all-reduce rank=... setup=... widths=[...]` line reports the time and which method won each width. On the two interconnects ReVolta is validated on (four GPUs under one PCIe switch with P2P, and four GPUs whose six pairs are directly connected by NVLink), the measurement kept the existing path at every width, so we see no gain on either.
+
+The layouts it was written for are ones we have not measured: a two-GPU NVLink group, two GPUs under one PCIe switch, eight GPUs mixing NVLink and PCIe peer links, and PCIe peer access across switches. The gains there are upstream estimates from collective timings, not served-model measurements. If you serve on such a board, try it and tell us in [an issue](https://github.com/Leonccaa/ReVolta/issues) what the startup line reported and how your tokens/s changed.
 
 ## Sampling parameters
 
@@ -231,6 +309,7 @@ These are request-scope settings. The server takes default sampling values from 
 - `presence_penalty` can only be set per request. `--override-generation-config` sets server defaults for `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty` and `max_new_tokens` only.
 - `top_k` and `min_p` are not standard OpenAI fields. With the OpenAI Python SDK, pass them in `extra_body`.
 - These are the model vendor's values. The `draft_sample_method` in the launch command applies only to drafting and draft verification, not to these request settings.
+- With MTP, requests that keep `top_k` 20 and use no penalties sample from a compact candidate window (`sm70_sparse_target_sampling`, see [ReVolta serving defaults](#revolta-serving-defaults)). The non-thinking values above include `presence_penalty`, so those requests sample over the full vocabulary.
 
 ## YaRN and native context
 
@@ -243,6 +322,8 @@ If your requests stay within 262,144 tokens, do not make YaRN views: use `--max-
 **128 GiB of RAM is recommended** for the default 48 GiB CPU KV pool. The AWQ PLE table uses about 47.7 GiB of pinned host memory even with KV offload disabled.
 
 Automatic FP8 PLE placement pins the whole table in host memory when the disk cascade is inactive. Startup reports an error if available host memory cannot hold the table across local ranks plus the host reserve. Free host memory, or set `VLLM_QWEN4EXP_PLE_HOST_GIB` to a smaller per-rank cap to keep the remaining rows on the GPU. FP4-Local keeps its full NVFP4 PLE table in host memory, about 26.8 GiB across four ranks.
+
+The startup host memory check (`VLLM_HOST_MEMORY_PREFLIGHT`) reads the limits it can see from inside the serving process: the container's cgroup memory limit, the memory of the NUMA nodes the process may use, and `/proc/meminfo` when LXCFS shows a limit there. **When Docker runs inside an LXC container or a VM, give the Docker container a `--memory` limit no larger than the outer limit.** The outer LXC or VM limit is outside the Docker container's view, so without `--memory` the check can accept a CPU KV pool or PLE table that the outer limit then cannot hold. Also leave room for anything else that runs inside the same outer container.
 
 | Container memory limit | KV offload | Result | Release |
 | --- | --- | --- | --- |
@@ -284,6 +365,7 @@ Every variable below is read once per process (deployment scope). Columns: type 
 | `VLLM_SM70_GDN_NATIVE_PREFILL` | bool | `True` | 0, 1 | tuning | 0.2.0 | Runs eligible GDN prefill chunks with the native SM70 kernel (Model Runner V2). It can change floating-point rounding. Set 0 to use the TileLang kernel. |
 | `VLLM_SM70_HOST_DECODE_FAST` | bool | `True` | 0, 1 | tuning | 0.2.0 | Host KV only: fused decode kernels for the history in host memory. Set 0 to use the original kernels. |
 | `VLLM_SM70_MTP_KV_ONLY_PREFILL` | bool | `True` | 0, 1 | tuning | 0.2.0 | Lets the MTP draft skip work during chunked prefill; see [MTP settings](speculative-decoding.md#mtp-settings-you-can-change). It can change floating-point rounding. Set 0 for full draft prefill. |
+| `VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154` | bool | `True` | 0, 1 | tuning | 0.2.0 | NVFP4 MoE decode kernel for 41–64 rows, on by default from 0.2.1. Applies only with raw grouped decode, Model Runner V2 and equal gate/up global scales; other deployments are unchanged. Set 0 to use the ordinary route. |
 | `VLLM_SM70_QSA_LOCAL_INPUTS_FUSED` | bool | `True` | 0, 1 | tuning | 0.2.0 | One fused kernel for the index metadata of the DCP-sharded QSA scorer. Set 0 to use the reference implementation. |
 | `VLLM_SM70_QSA_SHORT_APPEND` | bool | `True` | 0, 1 | tuning | 0.2.0 | Lets short prompt continuations on a long cached context use the faster cuBLAS QSA scorer. Near-tied block selection can differ from the paged scorer. Set 0 to keep the paged scorer. |
 
@@ -292,21 +374,24 @@ Every variable below is read once per process (deployment scope). Columns: type 
 | Name | Type | Default | Range | Category | Since | Effect and trade-off |
 |---|---|---|---|---|---|---|
 | `VLLM_1CAT_ADAPTIVE_MTP` | str | `off` | off/0/false/no, on/1/true/yes, auto | experimental | 0.2.0 | Adapts the draft width of a single decoding request to its recent acceptance. Needs a draft-width schedule and synchronous scheduling; `auto` acts only on SM70 with at least 5 draft tokens. See [Adaptive MTP depth](dynamic-speculative-decoding.md#adaptive-mtp-depth). |
+| `VLLM_HOST_MEMORY_PREFLIGHT` | str | `'error'` | error, warn, off | configuration | 0.2.2 | Checks the CPU KV pool, explicit PLE host budget, and reserves before workers start. `error` stops startup on shortage, `warn` logs it, and `off` skips the combined check. The separate automatic full-table PLE check still applies. |
+| `VLLM_HOST_MEMORY_WORKER_RESERVE_GIB` | float | `0.0` | non-negative GiB per local worker | configuration | 0.2.2 | Adds host-memory headroom for each local worker's runtime growth in the combined startup check. The default 0 adds no reserve. |
 | `VLLM_PLE_OFFLOAD_READY_TIMEOUT` | float | `600.0` | seconds | configuration | 1Cat | How long startup waits for the PLE offload worker. Raise it on slow storage; the reference deployment uses 1200. |
 | `VLLM_QWEN4EXP_PLE_HOST_GIB` | float \| None | `None` | GiB per TP rank; unset = automatic | configuration | 1Cat | Per-rank cap on pinned host memory for the FP8 PLE table. Unset pins the whole table; with a cap, the remaining rows stay on the GPU. |
 | `VLLM_QWEN4EXP_PLE_HOST_RESERVE_GIB` | float \| None | `None` | non-negative GiB or unset | configuration | 1Cat | Host memory that PLE placement keeps free. Unset reserves the smaller of a quarter of the host limit and 8 GiB. |
-| `VLLM_QWEN_REASONING_EOS_MASK` | bool | `False` | 0, 1 | configuration | 0.2.0 | 1 keeps a request from ending its turn while it is still inside its reasoning block; see [the reasoning end-of-turn mask](#chat-control-tokens-and-the-reasoning-end-of-turn-mask). |
+| `VLLM_QWEN_REASONING_EOS_MASK` | bool | `True` | 0, 1 | configuration | 0.2.0 | Keeps a request from ending its turn while it is still inside its reasoning block; on by default since 0.2.1, set 0 to disable. See [the reasoning end-of-turn mask](#chat-control-tokens-and-the-reasoning-end-of-turn-mask). |
 | `VLLM_SM70_AWQ_MOE_INT4_ZERO` | bool | `False` | 0, 1 | experimental | 0.1.0 | Stores AWQ zero points as 4-bit values: less GPU memory, same results. Under `vllm serve` the profile sets 1 for AWQ g32 checkpoints with compact metadata. |
 | `VLLM_SM70_FLASH_ATTN_V100` | bool | `True` | 0, 1 | configuration | 1Cat | The V100 FlashAttention path; set in the image. Set 0 only to diagnose backend selection; use `--attention-backend` to choose a backend. |
 | `VLLM_SM70_FLASH_V100_0DOT3_COMPILE_GRAPH` | bool | `False` | 0, 1 | configuration | 1Cat | Set to 1 in the image: torch.compile with FULL_AND_PIECEWISE CUDA graphs and small decode capture sizes. Leave as is. |
 | `VLLM_SM70_HOST_KV_STATIC_HOT_POOL` | bool | `False` | 0, 1 | configuration | 0.2.0 | Host KV only: 1 restores the separate static hot-page pool; the default lets hot pages share GPU memory with unused index pages. |
-| `VLLM_SM70_IDLE_CLOCK_SECONDS` | int | `0` | non-negative integer seconds | configuration | 0.2.0 | Locks exclusively assigned V100 GPUs at 405 MHz after this many idle seconds; 0 disables it. Needs NVML clock permission and one engine with TP1 or TP4 on one host. After an abnormal exit, reset the GPU clocks before reusing the GPUs. |
+| `VLLM_SM70_IDLE_CLOCK_SECONDS` | int | `0` | non-negative integer seconds | configuration | 0.2.0 | Locks exclusively assigned V100 GPUs at 405 MHz after this many idle seconds; 0 disables it. Needs root: CAP_SYS_ADMIN alone is not enough, a non-root service holding it still got Insufficient Permissions from NVML. Otherwise the call is refused, logged once, and serving continues without idle clocks ([#334](https://github.com/Leonccaa/ReVolta/issues/334)). Needs one engine with TP1 or TP4 on one host. After an abnormal exit, reset the GPU clocks before reusing the GPUs. |
 | `VLLM_SM70_MTP_PLE_CONV` | bool | `True` | 0, 1 | configuration | 1Cat | Fused PLE state update for MTP and DFlash2 batches. Set 0 only to diagnose a suspected kernel problem. |
 | `VLLM_SM70_PLE_GATE_NORM` | bool | `False` | 0, 1 | experimental | 0.2.0 | Opt-in fusion of the PLE gate and norm in decode graphs. It can change FP16 rounding. |
+| `VLLM_WORKER_MALLOC_MMAP_THRESHOLD` | int | `0` | bytes, up to 2147483647; 0 = glibc default | configuration | 0.3.0 | Host allocations of at least this size in a multiprocessing GPU worker get their own mapping, returned to the system when freed; each such allocation pays its page faults again. Over 40 turns of a 300-image dialogue (Qwen3.8 Flash-Next, TP4) the TP rank 0 worker's RSS grew by 477 MiB at 1 MiB against 1,513 MiB with glibc's default. The Qwen QSA profiles set 1 MiB; set 0 for glibc's behaviour. |
 
 ### Values applied by the ReVolta profile
 
-The ReVolta profile (`vllm/revolta_profile.py`) sets these on SM70 + TP4 + FP16 + QSA models when they are unset; explicit values win. The profile column shows the value it applies (AWQ-only and NVFP4-only entries apply to that checkpoint family only).
+The ReVolta profiles (`vllm/revolta_profiles/`) set these on SM70 + TP4 + FP16 + QSA models when they are unset; explicit values win. The profile column shows the value it applies (AWQ-only and NVFP4-only entries apply to that checkpoint family only).
 
 | Name | Type | Default | Profile | Range | Category | Since | Effect and trade-off |
 |---|---|---|---|---|---|---|---|
@@ -325,7 +410,8 @@ The ReVolta profile (`vllm/revolta_profile.py`) sets these on SM70 + TP4 + FP16 
 | `VLLM_SM70_DFLASH2_TAIL_CUDAGRAPHS` | bool | `True` | `0` (DFlash2) | 0, 1 | configuration | 1Cat | Single-request DFlash2 verifier tail graphs. The profile sets 0 for DFlash2 so that their memory goes to the KV cache; with 1, also raise `VLLM_V2_CUDAGRAPH_MEM_MIB`. |
 | `VLLM_SM70_GDN_SKINNY_MPLAN` | bool | `False` | `1` (vllm serve) | 0, 1 | tuning | 0.2.0 | Faster GDN projection plans for some batch sizes; needs `VLLM_SM70_QWEN38_GDN_NO_PACK`. |
 | `VLLM_SM70_GREEDY_VERIFY` | bool | `False` | `1` | 0, 1 | experimental | 0.1.0 | Faster MTP verification when every request in the batch is greedy. |
-| `VLLM_SM70_MTP_GDN_NATIVE_VERIFY` | bool | `False` | `1` (AWQ MTP4 wide verifier) | 0, 1 | configuration | 0.2.0 | Native GDN verification for the [AWQ MTP4 wide verifier](#awq-mtp4-wide-verifier). Set 0 to disable. |
+| `VLLM_SM70_MOE_GEMM_LAUNCHES` | str \| None | `None` | - | `;`-separated `desc\|cta_m x cta_n x cta_k:splits:swizzle:mgroup` entries | tuning | 0.2.2 | Fixes the TurboMind launch of the listed grouped (MoE) GEMM descriptors instead of measuring them at startup; dense GEMMs keep their own selection. An explicit value replaces the whole table, so copy the entries you want to keep. Set `TM_GEMM_TRACE=1` to see each descriptor string and the chosen launch. The fused Qwen4 FP8 MoE W13 decode goes through TurboMind up to 16 rows and launches 17 to 64 rows directly; its indexed prefill uses a usable entry when it is dispatched with more than one group. |
+| `VLLM_SM70_MTP_GDN_NATIVE_VERIFY` | bool | `False` | `1` (AWQ MTP4 wide verifier), `1` (Qwen4-35B-A3B with MTP or DFlash2) | 0, 1 | configuration | 0.2.0 | Native GDN verification for the [AWQ MTP4 wide verifier](#awq-mtp4-wide-verifier). Set 0 to disable. |
 | `VLLM_SM70_MTP_Q8_PREFILL_MMQ` | bool | `False` | `1` (NVFP4) | 0, 1 | configuration | 0.2.0 | Grouped kernel for large MTP draft prefill batches (above 64 rows). It uses more temporary GPU memory and can change rounding. Set 0 for the smaller per-row kernel. |
 | `VLLM_SM70_NVFP4_MOE_GROUPED_DECODE` | bool | `False` | `0` (NVFP4) | 0, 1 | experimental | 1Cat | Alternative NVFP4 MoE decode kernel; needs `VLLM_SM70_NVFP4_QWEN38_MOE_RAW_SCALE=0`. The profile keeps it off because its quality is not validated. |
 | `VLLM_SM70_NVFP4_MOE_GROUPED_PREFILL` | bool | `True` | `1` (NVFP4) | 0, 1 | configuration | 1Cat | One grouped call for all routed experts in NVFP4 prefill. |
@@ -341,19 +427,19 @@ The ReVolta profile (`vllm/revolta_profile.py`) sets these on SM70 + TP4 + FP16 
 | `VLLM_SM70_QSA_GROUPED_LPT` | bool | `False` | `1` (vllm serve) | 0, 1 | tuning | 0.2.0 | Starts the longest QSA work first, which shortens uneven decode batches. |
 | `VLLM_SM70_QSA_REQUEST_SEGMENTS` | bool | `False` | `1` | 0, 1 | experimental | 0.2.0 | Reads the QSA keys once per request in multi-request decode. |
 | `VLLM_SM70_QSA_SHARED_KEY` | bool | `False` | `1` | 0, 1 | experimental | 0.1.0 | Faster QSA indexer for the 2–8 verification queries of one request. |
-| `VLLM_SM70_QWEN38_GDN_NO_PACK` | bool | `False` | `1` | 0, 1 | experimental | 0.1.0 | Skips a packed copy of the GDN weights (about 0.7 GiB per GPU), which frees memory for the KV cache. |
+| `VLLM_SM70_QWEN38_GDN_NO_PACK` | bool | `False` | `1`, `0` (Qwen4-35B-A3B with MTP or DFlash2) | 0, 1 | experimental | 0.1.0 | Skips a packed copy of the GDN weights (about 0.7 GiB per GPU), which frees memory for the KV cache. |
 | `VLLM_SM70_QWEN38_HYBRID_PLE` | bool | `False` | `0` | 0, 1 | configuration | 1Cat | Per-rank pinned PLE shards for decode. The profile sets 0 (one shared PLE placement). |
 | `VLLM_SM70_QWEN38_NATIVE_ROUTER_TOPK` | bool | `False` | `1` (AWQ MTP4 wide verifier) | 0, 1 | experimental | 0.1.0 | Native MoE router for 17–64 rows in the [AWQ MTP4 wide verifier](#awq-mtp4-wide-verifier). Set 0 to disable. |
 | `VLLM_SM70_QWEN38_WIDE_M` | bool | `False` | `1` | 0, 1 | experimental | 0.1.0 | Extends the fast Qwen3.8 decode and verify kernels from 4 to 8 requests. |
 | `VLLM_SM70_SKIP_REJECTED_BATCH_PACKS` | bool | `False` | `1` | 0, 1 | experimental | 0.1.0 | Skips weight packs that are never used, about 199 MiB per GPU. |
 | `VLLM_USE_AOT_COMPILE` | bool | `False` | `0` | 0, 1 | configuration | 1Cat | Ahead-of-time compile reuse. The profile sets 0. |
-| `VLLM_V2_CUDAGRAPH_MEM_MIB` | float | `0.0` | `700` (AWQ), `700` (NVFP4), `1200` (DFlash2), `1000` (AWQ+DFlash2, planar KV), `1150` (AWQ+DFlash2, planar KV, positive mixed-prefill target), `1024` (NVFP4+DFlash2, planar KV), `600` (fixed MTP, planar KV), `705` (dynamic MTP, planar KV), `800` (dynamic MTP with 5+ drafts, planar KV) | MiB | configuration | 1Cat | CUDA graph memory reserved per GPU before the KV cache is sized. The profile picks the value by method, checkpoint and KV format; see [CUDA graph reserve](#cuda-graph-reserve). Raise it if the startup log warns that the graphs took more than the reserve. |
+| `VLLM_V2_CUDAGRAPH_MEM_MIB` | float | `0.0` | `700` (AWQ), `700` (NVFP4), `1200` (DFlash2), `1000` (AWQ+DFlash2, planar KV), `1150` (AWQ+DFlash2, planar KV, positive mixed-prefill target), `1024` (NVFP4/FP8+DFlash2, planar KV), `600` (fixed MTP, planar KV), `705` (dynamic MTP, planar KV), `800` (dynamic MTP with 5+ drafts, planar KV) | MiB | configuration | 1Cat | CUDA graph memory reserved per GPU before the KV cache is sized. The profile picks the value by method, checkpoint and KV format; see [CUDA graph reserve](#cuda-graph-reserve). Raise it if the startup log warns that the graphs took more than the reserve. |
 
 ### Experimental switches (off by default)
 
 | Name | Type | Default | Range | Category | Since | Effect and trade-off |
 |---|---|---|---|---|---|---|
-| `VLLM_SM70_NVFP4_RAW_GROUPED_M48_V154` | bool | `False` | 0, 1 | experimental | 0.2.0 | Opt-in NVFP4 MoE decode kernel for 41–64 rows. Needs raw grouped decode, Model Runner V2 and equal gate/up global scales. |
+| `VLLM_SM70_MTP_DRAFT_SINGLE_GRAPH` | bool | `False` | 0, 1 | experimental | 0.2.2 | Replays all MTP draft decode steps of a full-width round (three or more drafts) as one CUDA graph. Adds one graph per draft decode size to the pool. |
 | `VLLM_SM70_NVFP4_RAW_GROUPED_NARROW_V154` | bool | `False` | 0, 1 | experimental | 0.2.0 | Opt-in NVFP4 MoE decode kernel for 3–5 rows. Needs raw grouped decode, Model Runner V2 and equal gate/up global scales. |
 
 ### Anonymous usage statistics
@@ -389,6 +475,9 @@ These variables log, dump or switch internal paths for development. Leave them u
 - `VLLM_DFLASH_DEBUG_CORRUPTION`, `VLLM_DFLASH_DISABLE_AUX_OUTPUTS`, `VLLM_DFLASH_DUMP_DRAFT_LOGITS`, `VLLM_DFLASH_DUMP_FIRST_PASS`: DFlash diagnostics for Model Runner V1 only; no effect on Qwen3.8 Flash-Next, which runs Model Runner V2
 - `VLLM_DFLASH_PROFILE`, `VLLM_DFLASH_PROFILE_LOG_INTERVAL`: DFlash and DFlash2 proposal timing log and its interval
 - `VLLM_SM70_GDN_CPU_SPEC_QSL_CHECK_FILE`: validation file for `VLLM_SM70_GDN_CPU_SPEC_QSL`; do not set it for timing runs
+- `VLLM_SM70_HOST_KV_COMPARE_REPLICAS`: Set 1 to log mismatches between encoded K/V and scale rows from same-head DCP1 Host KV replicas. Works with either host layout. The readback adds latency.
+- `VLLM_SM70_HOST_KV_HOT_MODE`: `lend` or `shared`: overrides `kernel_config.long_context_kv.host_hot_mode`, the prefill lane's hot map with the shared GPU region.
+- `VLLM_SM70_HOST_KV_SHARED_CHECK`: Set 1 with `host_hot_mode=shared` to check the shared hot map's invariants at every main step head and log violations (the lane side is not checked). Adds one synchronization per step.
 - `VLLM_SM70_MTP_DYNAMIC_DRAFT_VOCAB_FULL_REFRESH_INTERVAL`, `VLLM_SM70_MTP_DYNAMIC_DRAFT_VOCAB_FUSED_PROPOSAL`, `VLLM_SM70_MTP_DYNAMIC_DRAFT_VOCAB_GPU_LRU`, `VLLM_SM70_MTP_DYNAMIC_DRAFT_VOCAB_PREFILL_TOPK`: Model Runner V1 only; setting one with Model Runner V2 is an error
 - `VLLM_SM70_MTP_DYNAMIC_DRAFT_VOCAB_TAIL_SIZE`, `VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_RANKING`, `VLLM_SM70_MTP_STATIC_DRAFT_VOCAB_SIZE`: experimental MTP draft vocabulary shortlist, outside release acceptance; it needs a ranking file that ReVolta does not provide
 - `VLLM_SM70_QWEN_GDN_DISABLE_FULL_FORWARD`, `VLLM_SM70_QWEN_GDN_FULL_FORWARD`, `VLLM_SM70_QWEN_GDN_SPEC_CORE_OP`: GDN compile-boundary diagnostics; the image sets 0

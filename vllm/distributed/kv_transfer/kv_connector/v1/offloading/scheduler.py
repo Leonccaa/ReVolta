@@ -3,7 +3,7 @@
 import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 import regex as re
 
@@ -13,6 +13,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadat
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
+    ReplicaWriteHashes,
     ReqId,
     TransferJob,
 )
@@ -64,6 +65,61 @@ from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 
+
+def _log_replica_write_differences(
+    reports: ReplicaWriteHashes,
+    metrics: "StoreMetrics | None" = None,
+    *,
+    job_id: int | None = None,
+) -> None:
+    from vllm.models.qwen4_exp.common.qsa_cache import is_mtp_draft_prefix
+
+    matched = mismatched = unpaired = 0
+    for (window, rank), first in reports.items():
+        # TP is the innermost worker dimension and R=2 pairs adjacent ranks.
+        peer = rank ^ 1
+        second = reports.get((window, peer))
+        if second is None:
+            unpaired += sum(map(len, first.values()))
+            continue
+        if rank % 2:
+            continue
+        mismatches: dict[tuple[str, int], int] = {}
+        for row_key in first.keys() | second.keys():
+            first_writes = first.get(row_key, ())
+            second_writes = second.get(row_key, ())
+            if first_writes != second_writes:
+                layer, page, _ = row_key
+                mismatches[layer, page] = mismatches.get((layer, page), 0) + 1
+                differences = sum(x != y for x, y in zip(first_writes, second_writes))
+                mismatched += differences
+                matched += min(len(first_writes), len(second_writes)) - differences
+                unpaired += abs(len(first_writes) - len(second_writes))
+            else:
+                matched += len(first_writes)
+        for (layer, page), rows in sorted(mismatches.items()):
+            if is_mtp_draft_prefix(layer):
+                log = logger.info
+                message = "Host KV MTP private write differences"
+            else:
+                log = logger.warning
+                message = "Host KV replica write mismatch"
+            log(
+                "%s: %s ranks=%d/%d page=%d layer=%s rows=%d",
+                message,
+                f"step={window}" if job_id is None else f"job={job_id} lo={window}",
+                rank,
+                peer,
+                page,
+                layer,
+                rows,
+            )
+    if metrics is not None:
+        metrics.counters["host_kv_replica_matched"] += matched
+        metrics.counters["host_kv_replica_mismatched"] += mismatched
+        metrics.counters["host_kv_replica_unpaired"] += unpaired
+
+
 # Unified pools retain their existing integer identity. Split pools must carry
 # the segment through every store fence, including destinations and zeroing.
 BlockIdentity = int | tuple[int, int]
@@ -71,7 +127,8 @@ BlockIdentity = int | tuple[int, int]
 if TYPE_CHECKING:
     from vllm.v1.kv_offload.cpu.dependency import CPUBlockDependencyIndex
     from vllm.v1.kv_offload.host.hit import HostKVHitManager
-    from vllm.v1.metrics.store import PrefixAttempt
+    from vllm.v1.kv_offload.unified.manager import UnifiedStoreManager
+    from vllm.v1.metrics.store import PrefixAttempt, StoreMetrics
 
 
 @dataclass(slots=True)
@@ -300,7 +357,10 @@ class SchedulerOffloadConfig(NamedTuple):
             if (
                 sliding_window_size_in_blocks is None
                 or sliding_window_size_in_blocks <= 1
-                or not is_draft_sliding_window_group(spec, group_idx)
+                or not (
+                    spec.kv_cache_config.host_kv_layers
+                    or is_draft_sliding_window_group(spec, group_idx)
+                )
             ):
                 return None
             kv_spec = spec.kv_cache_config.kv_cache_groups[group_idx].kv_cache_spec
@@ -527,6 +587,7 @@ class OffloadingConnectorScheduler:
     """Implementation of Scheduler side methods"""
 
     host_kv_hits: "HostKVHitManager | None" = None
+    _stateless_window_span: int | None = None
     # host SSD persistence host-page SSD controller (attached by EngineCore when
     # host_kv.ssd
     # is enabled) and the requests that already used their one prefetch
@@ -607,6 +668,18 @@ class OffloadingConnectorScheduler:
             and speculative_config.use_eagle_kv_cache()
             else None
         )
+
+        plan = self.kv_cache_config.long_context_plan
+        if self.kv_cache_config.host_kv_layers and plan is not None:
+            span = plan.geometry.block_tokens
+            # Keep NEW_LOAD on the host main-page grid even without Mamba.
+            self._mamba_align_size = self._mamba_align_size or span
+            if (
+                self.unified is not None
+                and spec.vllm_config.cache_config.enable_prefix_caching
+                and plan.geometry.hot_selection_width is not None
+            ):
+                self._stateless_window_span = span
 
         # Opt-in cross-group hit contract (kernel_config.qsa_cross_group_hit_check).
         self._hash_block_size: int = spec.hash_block_size
@@ -810,8 +883,7 @@ class OffloadingConnectorScheduler:
         )
         output = self.manager.prepare_store(keys, status.req_context)
         if index is not None:
-            # Even a rejected grouped reservation can already have evicted
-            # earlier groups. The observer has cleaned those records.
+            # The observer has already removed capacity evictions from the index.
             index.annotate(
                 keys,
                 [g.offload_keys for g in status.group_states],
@@ -954,6 +1026,24 @@ class OffloadingConnectorScheduler:
                     req_status.req_context,
                 )
 
+    def _published_window_end(
+        self, status: RequestOffloadState, end: int, start: int, span: int
+    ) -> int:
+        """Component pages can overlap without publishing a checkpoint here."""
+        from vllm.v1.kv_offload.unified.units import UnitId
+
+        # Stateless Host KV lookup only visits aligned, hashed main pages.
+        units = cast("UnifiedStoreManager", self.unified).units
+        rule = cast("HostKVHitManager", self.host_kv_hits).rule
+        chain = chain_hash_from_request(status.req.block_hashes, self._hash_block_size)
+        while end > start:
+            h_b = cast(bytes, chain(rule, end // span - 1))
+            unit = units.units.get(UnitId(h_b, units.reset_epoch))
+            if unit is not None and unit.complete:
+                break
+            end -= span
+        return end
+
     def _lookup(
         self,
         req_status: RequestOffloadState,
@@ -1091,16 +1181,15 @@ class OffloadingConnectorScheduler:
                     if shrink is not None and sliding_window_size_in_blocks is not None:
                         shrink.lower(max_hit_size_tokens)
                     if self._mamba_align_size is not None:
-                        # A group with smaller blocks (e.g. a drafter's sliding
-                        # window) can end its hit inside a Mamba page. The
-                        # recurrent lookup would then take the state at the
-                        # end of that page as the state at the hit. Keep the
-                        # hit on the page grid; a sliding-window group cut
-                        # back this way must be looked up again, as its
-                        # window has to end at the new hit.
+                        # A smaller group can end inside a Mamba or host main
+                        # page. Recheck any window cut back to the page grid.
                         aligned = round_down(
                             max_hit_size_tokens, self._mamba_align_size
                         )
+                        if (span := self._stateless_window_span) is not None:
+                            aligned = self._published_window_end(
+                                req_status, aligned, num_computed_tokens, span
+                            )
                         if (
                             aligned < max_hit_size_tokens
                             and sliding_window_size_in_blocks is not None
@@ -2016,8 +2105,20 @@ class OffloadingConnectorScheduler:
                 logger.warning("Request %s: cannot store blocks", req_id)
                 continue
 
-            # Offered (stored now or already resident): no longer deferred.
+            # Offers are ordered by block position within each group. Stop
+            # each group's cursor at its first rejected block.
+            retry_starts: dict[int, int] = {}
+            for key in store_output.keys_to_retry:
+                group_idx = get_offload_group_idx(key)
+                if group_idx not in retry_starts:
+                    retry_starts[group_idx] = req_status.group_states[
+                        group_idx
+                    ].offload_keys.index(key)
+
+            # Accepted draft offers no longer need to be deferred.
             for group_idx, selected in draft_selected.items():
+                if group_idx in retry_starts:
+                    selected = [b for b in selected if b < retry_starts[group_idx]]
                 deferred = req_status.draft_deferred.get(group_idx)
                 if deferred:
                     deferred.difference_update(selected)
@@ -2028,6 +2129,8 @@ class OffloadingConnectorScheduler:
 
             if not store_output.keys_to_store:
                 req_status.advance_stored_idx(num_offloadable_tokens)
+                for group_idx, start in retry_starts.items():
+                    req_status.group_states[group_idx].next_stored_block_idx = start
                 continue
 
             self._touch(req_status)
@@ -2085,7 +2188,9 @@ class OffloadingConnectorScheduler:
 
                 group_sizes[group_config.group_idx] = num_group_blocks
                 block_indices[group_config.group_idx] = start_gpu_block_idx or 0
-                group_state.next_stored_block_idx = num_blocks
+                group_state.next_stored_block_idx = retry_starts.get(
+                    group_config.group_idx, num_blocks
+                )
 
             src_spec = GPULoadStoreSpec(
                 src_block_ids, group_sizes=group_sizes, block_indices=block_indices
@@ -2460,6 +2565,31 @@ class OffloadingConnectorScheduler:
 
         return store_jobs
 
+    def _stateless_window_boundaries(
+        self, status: RequestOffloadState, cap: int, span: int
+    ) -> set[int]:
+        req = status.req
+        prefill_end = min(cap, req.num_prompt_tokens)
+        boundaries = set()
+        # Prompt tokens are already committed: offer the window in the same
+        # step that computes it, including when earlier chunks are in flight.
+        for boundary in (
+            round_down(prefill_end, span),
+            round_down(req.num_prompt_tokens - 1, span),
+        ):
+            if req.num_computed_tokens < boundary <= prefill_end:
+                boundaries.add(boundary)
+
+        # The previous store frontier was capped at the committed token count,
+        # unlike the computed position, which verify can advance past B.
+        boundary = round_down(cap, span)
+        if boundary > req.num_prompt_tokens:
+            group = self._group_config_by_idx[self._sliding_window_groups[0]]
+            frontier = status.group_states[group.group_idx].next_stored_block_idx
+            if frontier * group.offloaded_block_size < boundary:
+                boundaries.add(boundary)
+        return boundaries
+
     def _prepare_unified_boundaries(self, scheduler_output: SchedulerOutput) -> None:
         """Compile complete inventories before any component acquires an owner."""
         from vllm.v1.core.kv_cache_hit_contract import chain_hash_from_request
@@ -2484,26 +2614,33 @@ class OffloadingConnectorScheduler:
             # A request can reuse B from an earlier request and publish a new
             # branch A without offering the states again.
             junction = getattr(status.req, "shared_prefix_boundary", 0)
-            if (
+            offer_junction = (
                 isinstance(junction, int)
                 and junction > 0
                 and not status.unified_junction_offered
                 and req_id in scheduler_output.num_scheduled_tokens
-            ):
-                boundaries.add(junction)
-                status.unified_junction_offered = True
-            if not boundaries:
-                continue
-            status.update_offload_keys()
-            cap = min(
-                status.req.num_computed_tokens
-                + scheduler_output.num_scheduled_tokens.get(req_id, 0),
-                status.req.num_tokens,
             )
+            scheduled = scheduler_output.num_scheduled_tokens.get(req_id, 0)
+            stateless = self._stateless_window_span is not None and scheduled > 0
+            if not boundaries and not stateless and not offer_junction:
+                continue
+            cap = min(status.req.num_computed_tokens + scheduled, status.req.num_tokens)
             if status.max_offload_tokens is not None:
                 cap = min(cap, status.max_offload_tokens)
             if self.config.offload_prompt_only:
                 cap = min(cap, status.req.num_prompt_tokens)
+            if offer_junction and (
+                self._stateless_window_span is None or junction <= cap
+            ):
+                boundaries.add(junction)
+                status.unified_junction_offered = True
+            if stateless:
+                window_boundaries = self._stateless_window_boundaries(status, cap, span)
+                status.draft_window_boundaries.update(window_boundaries)
+                boundaries.update(window_boundaries)
+            if not boundaries:
+                continue
+            status.update_offload_keys()
             handoffs = {
                 (g, b) for g, source, b in status.pending_boundary_offloads if source
             }
@@ -2872,6 +3009,31 @@ class OffloadingConnectorScheduler:
                 self._current_batch_jobs_to_flush.update(
                     self._block_id_to_pending_jobs.get(identity, ())
                 )
+        # A prefill lane job starts writing its blocks of every group, and the
+        # index pages of its lent host KV hot IDs, after this step head; no
+        # fence above covers them. Only stores can be pending on them: the
+        # lane takes requests without external hits or async loads. A request
+        # preempted outside schedule() (reset_prefix_cache) registers its
+        # stores only when it is reported, so its freed blocks are not fenced
+        # here if this step hands them to a lane job.
+        if self._block_id_to_pending_jobs:
+            for job in getattr(scheduler_output, "lane_jobs", ()):
+                identities = [
+                    self._block_identity(group_idx, block_id)
+                    for group_idx, block_ids in enumerate(job.new_req.block_ids)
+                    for block_id in block_ids
+                ]
+                if job.host_hot_ids:
+                    host_group = self.kv_cache_config.host_kv_group_id
+                    assert host_group is not None  # lent only with host KV
+                    identities += [
+                        self._block_identity(host_group, block_id)
+                        for block_id in job.host_hot_ids
+                    ]
+                for identity in identities:
+                    self._current_batch_jobs_to_flush.update(
+                        self._block_id_to_pending_jobs.get(identity, ())
+                    )
 
         boundary_store_jobs = self._build_boundary_state_store_jobs(scheduler_output)
         normal_store_jobs = self._build_store_jobs(scheduler_output)
@@ -2907,6 +3069,13 @@ class OffloadingConnectorScheduler:
         if not isinstance(meta, OffloadingWorkerMetadata):
             assert meta is None
             meta = OffloadingWorkerMetadata()
+        if meta.replica_write_hashes is not None:
+            metrics = getattr(self, "store_metrics", None)
+            _log_replica_write_differences(meta.replica_write_hashes, metrics)
+            if metrics is not None:
+                metrics.counters["host_kv_replica_dropped"] += (
+                    meta.replica_write_dropped
+                )
         completed_receive_reqs = set()
         completed_jobs = dict(meta.completed_jobs)
         receive_candidates = self._receive_waiting.copy()

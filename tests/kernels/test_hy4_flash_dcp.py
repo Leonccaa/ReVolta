@@ -168,9 +168,9 @@ def test_hy4_dcp_graph_config(world):
 def test_cuda_shard_paged_and_splitk_lse(fp8):
     from vllm.models.hy_v4_flash.sm70.decode import decode_slots
     from vllm.models.hy_v4_flash.sm70.kernels import (
-        _unpack_fp8_ds_mla_torch,
-        cache_fp8_ds_mla,
+        cache_ds_mla,
         paged_attention,
+        unpack_ds_mla_torch,
     )
     from vllm.models.hy_v4_flash.sm70.splitk import (
         decode_workspace_specs,
@@ -198,13 +198,13 @@ def test_cuda_shard_paged_and_splitk_lse(fp8):
     kv = torch.randn(9 * page, 576, device=device, dtype=torch.float16)
     if fp8:
         cache = torch.empty((9, page, 656), dtype=torch.uint8, device=device)
-        cache_fp8_ds_mla(
+        cache_ds_mla(
             kv[:, :512].contiguous(),
             kv[:, 512:].contiguous(),
             cache,
             torch.arange(9 * page, device=device),
         )
-        kv = _unpack_fp8_ds_mla_torch(cache.cpu(), 512).flatten(0, 1).to(device)
+        kv = unpack_ds_mla_torch(cache.cpu(), 512).flatten(0, 1).to(device)
     else:
         cache = kv.view(9, page, 576)
     selected = kv[slots.clamp_min(0)].float()

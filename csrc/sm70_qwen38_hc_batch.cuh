@@ -37,7 +37,7 @@ __device__ __forceinline__ float sigmoid(float x) {
 // PairRows shares the same 16-byte weight load across two independent M8
 // accumulators. The K sequence in each accumulator is unchanged.
 template <bool PairRows, int Warps, int Unroll, bool FuseMix,
-          bool FullOutput = false>
+          bool FullOutput = false, int Hidden = 2560, int Rank = 320>
 __device__ __forceinline__ void hc_up_batch_body(
     const half* __restrict__ lora, const half* __restrict__ packed,
     const half* __restrict__ branches, half* __restrict__ out, int rows,
@@ -50,10 +50,10 @@ __device__ __forceinline__ void hc_up_batch_body(
   const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
   const int branch = (lane >> 2) & 3;
   const int col = branch * 8 + r;
-  const half* w = packed + static_cast<size_t>(tile) * 320 * 32;
+  const half* w = packed + static_cast<size_t>(tile) * Rank * 32;
   float accum[PairRows ? 2 : 1][8] = {};
 #pragma unroll Unroll
-  for (int g = 0; g < 20; ++g) {
+  for (int g = 0; g < Rank / 16; ++g) {
     const uint4 lo = *reinterpret_cast<const uint4*>(w + (g * 64 + col) * 8);
     const uint4 hi =
         *reinterpret_cast<const uint4*>(w + (g * 64 + 32 + col) * 8);
@@ -62,7 +62,7 @@ __device__ __forceinline__ void hc_up_batch_body(
       const int row = (group + p) * 8 + r;
       uint4 a = make_uint4(0, 0, 0, 0), b = a;
       if (row < rows) {
-        const half* x = lora + row * 320 + g * 16;
+        const half* x = lora + row * Rank + g * 16;
         a = *reinterpret_cast<const uint4*>(x);
         b = *reinterpret_cast<const uint4*>(x + 8);
       }
@@ -85,8 +85,8 @@ __device__ __forceinline__ void hc_up_batch_body(
         const float gate_f = __half2float(gate);
         float v = 0.0f;
         if (row < rows) {
-          v = __half2float(
-              branches[row * 10240 + branch * 2560 + hidden_offset + h]);
+          v = __half2float(branches[row * (4 * Hidden) + branch * Hidden +
+                                    hidden_offset + h]);
         }
         const float s = sigmoid(gate_f);
         float mixed = 0.0f;
@@ -99,7 +99,7 @@ __device__ __forceinline__ void hc_up_batch_body(
         }
         if (branch == 0 && row < rows) {
           const int offset =
-              FullOutput ? row * 2560 + hidden_offset + h : row * hidden + h;
+              FullOutput ? row * Hidden + hidden_offset + h : row * hidden + h;
           out[offset] = __float2half_rn(div_full(mixed, 4.0f));
         }
       } else if (row < rows) {
@@ -110,17 +110,17 @@ __device__ __forceinline__ void hc_up_batch_body(
 }
 
 template <bool PairRows, int Warps, int Unroll, bool FuseMix,
-          bool FullOutput = false>
+          bool FullOutput = false, int Hidden = 2560, int Rank = 320>
 __global__ __launch_bounds__(32 * Warps, 4) void hc_up_batch(
     const half* lora, const half* packed, const half* branches, half* out,
     int rows, int hidden, int hidden_offset) {
-  hc_up_batch_body<PairRows, Warps, Unroll, FuseMix, FullOutput>(
+  hc_up_batch_body<PairRows, Warps, Unroll, FuseMix, FullOutput, Hidden, Rank>(
       lora, packed, branches, out, rows, hidden, hidden_offset, blockIdx.x,
       blockIdx.y);
 }
 
 template <bool PairRows, int Warps, bool WarpM16, int N = 352,
-          bool RoundPartials = false, int Unroll = 4>
+          bool RoundPartials = false, int Unroll = 4, int K = 10240>
 __device__ __forceinline__ void hc_down_partials_body(
     const half* __restrict__ x, const half* __restrict__ packed,
     float* __restrict__ partials, int rows, int block_x, int block_y,
@@ -136,7 +136,7 @@ __device__ __forceinline__ void hc_down_partials_body(
   const int output_quad = WarpM16 ? quad % 2 : quad;
   const int col = output_quad * 8 + r;
   const int row_base = WarpM16 ? (quad / 2) * 8 : group * 8;
-  const half* w = packed + static_cast<size_t>(tile) * 10240 * TileN;
+  const half* w = packed + static_cast<size_t>(tile) * K * TileN;
   float accum[PairRows ? 2 : 1][8] = {};
 #pragma unroll Unroll
   for (int g = 0; g < 32; ++g) {
@@ -150,7 +150,7 @@ __device__ __forceinline__ void hc_down_partials_body(
       const int row = row_base + p * 8 + r;
       uint4 a = make_uint4(0, 0, 0, 0), b = a;
       if (row < rows) {
-        const half* input = x + row * 10240 + kg * 16;
+        const half* input = x + row * K + kg * 16;
         a = *reinterpret_cast<const uint4*>(input);
         b = *reinterpret_cast<const uint4*>(input + 8);
       }
@@ -182,10 +182,10 @@ __device__ __forceinline__ void hc_down_partials_body(
 }
 
 template <bool PairRows, int Warps, bool WarpM16, int N = 352,
-          bool RoundPartials = false>
+          bool RoundPartials = false, int K = 10240>
 __global__ __launch_bounds__(32 * Warps, 4) void hc_down_partials(
     const half* x, const half* packed, float* partials, int rows) {
-  hc_down_partials_body<PairRows, Warps, WarpM16, N, RoundPartials>(
+  hc_down_partials_body<PairRows, Warps, WarpM16, N, RoundPartials, 4, K>(
       x, packed, partials, rows, blockIdx.x, blockIdx.y, blockIdx.z);
 }
 
@@ -214,21 +214,213 @@ __global__ void down_local_packet(const float* partials, half* output, int rank,
   output[index] = value;
 }
 
-__global__ void down_replicated_reduce(const float* partials, half* lora,
-                                       half* injection, int rows) {
-  const int index = blockIdx.x * blockDim.x + threadIdx.x;
-  if (index >= rows * 324) return;
-  const int row = index / 324, col = index % 324;
-  float acc = 0.0f;
+// Tile arrival counters for hc_down_reduce_replicated. The last split CTA of
+// a tile resets its counter, so every launch starts from zero.
+constexpr int kReplicatedQwen4MaxRows = 64;
+constexpr int kReplicatedTileCounters = 72;
+__device__ uint32_t replicated_tile_counters[kReplicatedTileCounters];
+
+// Split-K down partials whose last arriving split CTA per (tile, row group)
+// reduces that tile: FP32 sum in split order, Half boundary, then SiLU for
+// the LoRA columns. Same arithmetic as a separate ordered reduction launch.
+template <int Rank, int N, int K>
+__global__ __launch_bounds__(32, 4) void hc_down_reduce_replicated(
+    const half* x, const half* packed, float* partials, half* lora,
+    half* injection, int rows) {
+  constexpr int Splits = K / 512;
+  constexpr int Columns = Rank + 4;
+  hc_down_partials_body<false, 1, false, N, false, 4, K>(
+      x, packed, partials, rows, blockIdx.x, blockIdx.y, blockIdx.z);
+  __shared__ uint32_t ticket;
+  uint32_t* counter =
+      replicated_tile_counters + blockIdx.y * gridDim.x + blockIdx.x;
+  __threadfence();
+  __syncthreads();
+  if (threadIdx.x == 0) ticket = atomicAdd(counter, 1u);
+  __syncthreads();
+  if (ticket != static_cast<uint32_t>(Splits - 1)) return;
+  __threadfence();
+  const int col = blockIdx.x * 32 + threadIdx.x;
+  if (col < Columns) {
 #pragma unroll
-  for (int split = 0; split < 20; ++split)
-    acc = __fadd_rn(acc, partials[(split * rows + row) * 352 + col]);
-  const half value = __float2half_rn(acc);
-  if (col < 320) {
-    const float x = div_full(__half2float(value), 4.0f);
-    lora[row * 320 + col] = __float2half_rn(__fmul_rn(x, sigmoid(x)));
-  } else {
-    injection[row * 4 + col - 320] = value;
+    for (int i = 0; i < 8; ++i) {
+      const int row = blockIdx.y * 8 + i;
+      if (row < rows) {
+        float acc = 0.0f;
+#pragma unroll
+        for (int split = 0; split < Splits; ++split)
+          acc =
+              __fadd_rn(acc, __ldcg(partials + (split * rows + row) * N + col));
+        const half value = __float2half_rn(acc);
+        if (col < Rank) {
+          const float v = div_full(__half2float(value), 4.0f);
+          lora[row * Rank + col] = __float2half_rn(__fmul_rn(v, sigmoid(v)));
+        } else {
+          injection[row * 4 + col - Rank] = value;
+        }
+      }
+    }
+  }
+  if (threadIdx.x == 0) *counter = 0u;
+}
+
+// hc_down_reduce_replicated with K split among Warps warps inside each CTA,
+// as in hc_down_cta_split: every warp walks 32 / Warps K16 groups instead of
+// all 32, and the warp sums are added in warp order through shared memory.
+// Columns at or past Rank + 4 never reach the reduction, so their weights
+// are not read (Qwen4: 28 of the 32 columns in the last tile).
+template <int Warps, int Rank, int N, int K>
+__global__ __launch_bounds__(32 * Warps) void hc_down_reduce_replicated_cta(
+    const half* x, const half* packed, float* partials, half* lora,
+    half* injection, int rows) {
+  constexpr int Splits = K / 512;
+  constexpr int Columns = Rank + 4;
+  static_assert(Warps * 32 >= 256 && 32 % Warps == 0);
+  __shared__ float sums[Warps][8][32];
+  __shared__ uint32_t ticket;
+  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  const int tile = blockIdx.x, group = blockIdx.y, split = blockIdx.z;
+  const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int quad = (lane >> 2) & 3, col = quad * 8 + r;
+  const int row = group * 8 + r;
+  const bool live = tile * 32 + col < Columns;
+  const half* w = packed + static_cast<size_t>(tile) * K * 32;
+  float accum[8] = {};
+  for (int g = warp * (32 / Warps); g < (warp + 1) * (32 / Warps); ++g) {
+    const int kg = split * 32 + g;
+    uint4 lo = {}, hi = {};
+    if (live) {
+      lo = *reinterpret_cast<const uint4*>(w + (kg * 64 + col) * 8);
+      hi = *reinterpret_cast<const uint4*>(w + (kg * 64 + 32 + col) * 8);
+    }
+    uint4 a = {}, b = {};
+    if (row < rows) {
+      const half* input = x + row * K + kg * 16;
+      a = *reinterpret_cast<const uint4*>(input);
+      b = *reinterpret_cast<const uint4*>(input + 8);
+    }
+    mma(accum, a.x, a.y, lo.x, lo.y);
+    mma(accum, a.z, a.w, lo.z, lo.w);
+    mma(accum, b.x, b.y, hi.x, hi.y);
+    mma(accum, b.z, b.w, hi.z, hi.w);
+  }
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int rr = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+    const int cc = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+    sums[warp][rr][quad * 8 + cc] = accum[i];
+  }
+  __syncthreads();
+  const int t = threadIdx.x;
+  const int out_row = group * 8 + t / 32, out_col = tile * 32 + t % 32;
+  if (t < 256 && out_row < rows) {
+    float value = 0.0f;
+#pragma unroll
+    for (int v = 0; v < Warps; ++v)
+      value = __fadd_rn(value, sums[v][t / 32][t % 32]);
+    partials[(split * rows + out_row) * N + out_col] = value;
+  }
+  uint32_t* counter = replicated_tile_counters + group * gridDim.x + tile;
+  __threadfence();
+  __syncthreads();
+  if (t == 0) ticket = atomicAdd(counter, 1u);
+  __syncthreads();
+  if (ticket != static_cast<uint32_t>(Splits - 1)) return;
+  __threadfence();
+  if (t < 256 && out_row < rows && out_col < Columns) {
+    float acc = 0.0f;
+#pragma unroll
+    for (int s = 0; s < Splits; ++s)
+      acc =
+          __fadd_rn(acc, __ldcg(partials + (s * rows + out_row) * N + out_col));
+    const half value = __float2half_rn(acc);
+    if (out_col < Rank) {
+      const float v = div_full(__half2float(value), 4.0f);
+      lora[out_row * Rank + out_col] =
+          __float2half_rn(__fmul_rn(v, sigmoid(v)));
+    } else {
+      injection[out_row * 4 + out_col - Rank] = value;
+    }
+  }
+  if (t == 0) *counter = 0u;
+}
+
+// hc_up_batch<false, 1, 4, true, false, Hidden, Rank> with the Rank / 16 K16
+// groups split among Warps warps, as in hc_up_cta_split_gather without the
+// TP gather. Gate Half boundary, sigmoid mix order and /4 are unchanged.
+// Weights and branch values are fetched before the LoRA input.
+template <int Warps, int Hidden, int Rank>
+__global__ __launch_bounds__(32 * Warps) void hc_up_replicated_cta(
+    const half* lora, const half* packed, const half* branches, half* out,
+    int rows) {
+  constexpr int Groups = Rank / 16;
+  constexpr int PerWarp = Groups / Warps;
+  static_assert(Warps * 32 >= 256 && Groups % Warps == 0);
+  __shared__ float sums[Warps][8][32];
+  __shared__ half gates[8][32];
+  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+  const int tile = blockIdx.x, group = blockIdx.y;
+  const int r = (lane & 3) + ((lane & 16) ? 4 : 0);
+  const int branch = (lane >> 2) & 3, col = branch * 8 + r;
+  const int row = group * 8 + r;
+  const half* w = packed + static_cast<size_t>(tile) * Rank * 32;
+  uint4 lo[PerWarp], hi[PerWarp];
+#pragma unroll
+  for (int i = 0; i < PerWarp; ++i) {
+    const int g = warp * PerWarp + i;
+    lo[i] = *reinterpret_cast<const uint4*>(w + (g * 64 + col) * 8);
+    hi[i] = *reinterpret_cast<const uint4*>(w + (g * 64 + 32 + col) * 8);
+  }
+  const int t = threadIdx.x;
+  const int mix_row = t / 8, h = tile * 8 + t % 8;
+  const int out_row = group * 8 + mix_row;
+  const bool mix = t < 64 && out_row < rows;
+  float values[4] = {};
+  if (mix) {
+#pragma unroll
+    for (int b = 0; b < 4; ++b)
+      values[b] =
+          __half2float(branches[out_row * (4 * Hidden) + b * Hidden + h]);
+  }
+  float accum[8] = {};
+#pragma unroll
+  for (int i = 0; i < PerWarp; ++i) {
+    const int g = warp * PerWarp + i;
+    uint4 a = {}, b = {};
+    if (row < rows) {
+      const uint4* input =
+          reinterpret_cast<const uint4*>(lora + row * Rank + g * 16);
+      a = input[0];
+      b = input[1];
+    }
+    mma(accum, a.x, a.y, lo[i].x, lo[i].y);
+    mma(accum, a.z, a.w, lo[i].z, lo[i].w);
+    mma(accum, b.x, b.y, hi[i].x, hi[i].y);
+    mma(accum, b.z, b.w, hi[i].z, hi[i].w);
+  }
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    const int rr = (i & 2) | ((lane & 16) ? 4 : 0) | (lane & 1);
+    const int cc = (i & 1) | (((lane >> 1) & 1) << 1) | ((i >> 2) << 2);
+    sums[warp][rr][branch * 8 + cc] = accum[i];
+  }
+  __syncthreads();
+  if (t < 256) {
+    float value = 0.0f;
+#pragma unroll
+    for (int v = 0; v < Warps; ++v)
+      value = __fadd_rn(value, sums[v][t / 32][t % 32]);
+    gates[t / 32][t % 32] = __float2half_rn(value);
+  }
+  __syncthreads();
+  if (mix) {
+    float mixed = 0.0f;
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+      const float gate = __half2float(gates[mix_row][b * 8 + t % 8]);
+      mixed = fmaf(sigmoid(gate), values[b], mixed);
+    }
+    out[out_row * Hidden + h] = __float2half_rn(div_full(mixed, 4.0f));
   }
 }
 
@@ -238,7 +430,8 @@ __device__ __forceinline__ void gather_body(RankData buffers, const void* input,
                                             int rank, int rows, int block) {
   constexpr int cols = Down ? 88 : 640;
   constexpr int packs_per_row = cols / 8;
-  constexpr int stride = 16 * cols;
+  constexpr int stride =
+      (Down ? kSm70Qwen38HcBatchMaxRows : kSm70Qwen38HcBatchOutputRows) * cols;
   constexpr size_t channel =
       Down ? kSm70Qwen38HcBatchDownOffset : kSm70Qwen38HcBatchOutputOffset;
   auto* local =
@@ -431,7 +624,7 @@ __global__ __launch_bounds__(32 * Warps, 4) void hc_up_batch_fused_gather(
     }
   }
   if constexpr (FuseGather) {
-    constexpr int stride = 16 * 640;
+    constexpr int stride = kSm70Qwen38HcBatchMaxRows * 640;
     constexpr int header = kSm70Qwen38HcBatchFusedBlocks * sizeof(uint32_t);
     constexpr size_t channel = kSm70Qwen38HcBatchFusedOffset;
     const int block = group * 80 + tile;
@@ -490,7 +683,7 @@ __global__ __launch_bounds__(32 * Warps, 4) void hc_up_batch_fused_gather(
 __global__ void down_gather_coalesced(RankData buffers, const float* partials,
                                       half* lora, half* injection, int rank,
                                       int rows) {
-  constexpr int cols = 88, stride = 16 * cols;
+  constexpr int cols = 88, stride = kSm70Qwen38HcBatchMaxRows * cols;
   constexpr size_t channel = kSm70Qwen38HcBatchDownOffset;
   __shared__ __align__(16) uint32_t packets[128];
   auto* local =
@@ -607,7 +800,7 @@ __device__ __forceinline__ void hc_publish_packets(RankData buffers, int rank,
                                                    const uint32_t* packets,
                                                    half* gathered, int rows) {
   const int lane = threadIdx.x % 32;
-  constexpr int stride = 16 * 640;
+  constexpr int stride = kSm70Qwen38HcBatchMaxRows * 640;
   constexpr int header = kSm70Qwen38HcBatchFusedBlocks * sizeof(uint32_t);
   constexpr size_t channel = kSm70Qwen38HcBatchFusedOffset;
   const int block = group * 80 + tile;

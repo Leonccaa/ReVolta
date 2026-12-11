@@ -152,6 +152,10 @@ def _sm70_qwen_layer_dump_impl(
     layer_idx: int,
     layer_type: str,
 ) -> torch.Tensor:
+    if label == "moe_input":
+        from vllm._sm70_flashnext_prefill_ops import wait_hc_ag_peers_if_needed
+
+        wait_hc_ag_peers_if_needed()
     # The custom-op schema has no output alias annotation. Returning the input
     # can corrupt AOT buffer reuse and change the tensors being diagnosed.
     tensor = tensor.clone()
@@ -429,6 +433,12 @@ class Qwen3NextSparseMoeBlock(nn.Module):
     def _prepare_expert_inputs(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        from vllm.models.qwen4_exp.nvidia.sm70_hc_prefill_peer import (
+            hc_prefill_peer_active,
+        )
+
+        if hc_prefill_peer_active() and not self.experts.is_internal_router:
+            hidden_states = torch.ops.vllm.sm70_clone_after_hc_ag(hidden_states)
         hidden_states = _sm70_dump_qwen_layer_tensor(
             "moe_input",
             self.layer_idx,

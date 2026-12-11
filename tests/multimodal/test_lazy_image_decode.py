@@ -5,6 +5,7 @@
 import threading
 import time
 import uuid
+import weakref
 from io import BytesIO
 
 import numpy as np
@@ -142,6 +143,37 @@ def test_missing_images_are_decoded_in_parallel(processor, monkeypatch):
     assert all(image._loader is None for image in images)
 
 
+def test_split_images_release_each_raster_and_match_batch(processor, monkeypatch):
+    processor.cache.clear_cache()
+    datas = [
+        _png((7, 8, 9)),
+        _jpeg_with_exif(),
+        _png((7, 8, 10), (112, 84)),
+    ]
+    batched = _apply(processor, [ImageMediaIO().load_bytes(data) for data in datas])
+    processor.cache.clear_cache()
+    monkeypatch.setattr(processor, "supports_image_batch_splitting", True)
+
+    rasters: list[weakref.ReferenceType[Image.Image]] = []
+    original = ImageMediaIO._decode
+
+    def decode(self, image):
+        assert all(raster() is None for raster in rasters)
+        raster = original(self, image)
+        rasters.append(weakref.ref(raster))
+        return raster
+
+    monkeypatch.setattr(ImageMediaIO, "_decode", decode)
+    images = [ImageMediaIO().load_bytes(data) for data in datas]
+    split = _apply(processor, images)
+    _assert_same_output(batched, split)
+    assert len(rasters) == len(images)
+    assert all(raster() is None for raster in rasters)
+
+    _assert_same_output(split, _apply(processor, images))
+    assert len(rasters) == len(images)
+
+
 def test_decoded_budget_counts_only_missing_images(processor, monkeypatch):
     processor.cache.clear_cache()
     size = (56, 56)
@@ -230,8 +262,12 @@ def test_keys_without_media_bytes_are_unchanged(processor, decodes):
     assert inputs.get_mm_hashes(MODEL_ID) == {"image": [pixel_key]}
 
 
-def test_same_object_twice_is_decoded_and_charged_once(processor, decodes, monkeypatch):
+@pytest.mark.parametrize("split_images", [False, True])
+def test_same_object_twice_is_decoded_and_charged_once(
+    processor, monkeypatch, split_images
+):
     processor.cache.clear_cache()
+    monkeypatch.setattr(processor, "supports_image_batch_splitting", split_images)
     size = (2048, 2048)
     monkeypatch.setattr(
         envs,

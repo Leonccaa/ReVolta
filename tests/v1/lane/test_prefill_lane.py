@@ -1032,6 +1032,8 @@ def test_qsa_prefill_reserve_follows_the_reader_routes(
     from vllm.models.qwen4_exp.nvidia.ops import qsa_int8
 
     monkeypatch.setattr(qsa_ops, "_SM70_QSA_GROUPED_PAGE4", True)
+    # The FP16 plan is checked separately. This test records INT8 reservations.
+    monkeypatch.setattr(qsa_ops, "_reserve_grouped_page4_plan", lambda *args: None)
     seen: list[tuple[int, int]] = []
     monkeypatch.setattr(
         qsa_int8,

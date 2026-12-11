@@ -423,8 +423,12 @@ def test_save_batch_copies_beside_an_open_step_batch(make_worker):
     worker.flush_saves()
     _wait_for_completion(worker, "s", "saves")
 
-    assert torch.equal(worker._region.blocks[4], lane_src.cpu().view(torch.uint8))
-    assert torch.equal(worker._region.blocks[1], step_src.cpu().view(torch.uint8))
+    assert torch.equal(
+        worker._region.blocks[4].view(torch.uint8), lane_src.cpu().view(torch.uint8)
+    )
+    assert torch.equal(
+        worker._region.blocks[1].view(torch.uint8), step_src.cpu().view(torch.uint8)
+    )
 
 
 class _HighAddress:

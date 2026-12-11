@@ -277,6 +277,7 @@ def build_random_awq_layer(seed: int = 4242, device: str = "cuda") -> torch.nn.M
     layer.local_num_experts = EXPERTS
     layer.expert_map = None
     layer.apply_router_weight_on_input = False
+    layer.swiglu_limit = None
     method = AWQSM70MoEMethod(4, GROUP, True, layer)
     with torch.device(device):
         method.create_weights(layer, EXPERTS, HIDDEN, INTERMEDIATE, torch.float16)

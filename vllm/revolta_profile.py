@@ -316,13 +316,22 @@ def _select_sm70_interconnect(
     )
 
 
-def _logged_interconnect_mode(mode: InterconnectMode, policy: str) -> str:
-    """Distinguish the frontend NVLink candidate from worker admission."""
-    if mode == "nvlink" and policy.strip().lower() == "auto":
+def _logged_interconnect_mode(
+    mode: InterconnectMode, policy: str, disable_custom_all_reduce: bool = False
+) -> str:
+    """Distinguish the frontend NVLink candidate from worker admission, and
+    say where a frontend no_p2p came from: the frontend never checks P2P."""
+    requested = policy.strip().lower()
+    if mode == "nvlink" and requested == "auto":
         return "nvlink (pending worker admission)"
+    if mode == "no_p2p":
+        if disable_custom_all_reduce:
+            return "no_p2p (custom all-reduce disabled; P2P not checked)"
+        if requested == "nccl":
+            return "no_p2p (VLLM_SM70_INTERCONNECT=nccl; P2P not checked)"
+        return "no_p2p (topology; P2P not checked)"
     if mode != "pex_p2p":
         return mode
-    requested = policy.strip().lower()
     if requested == "pex":
         return mode
     if requested == "auto":
@@ -524,6 +533,7 @@ def profile_audit(
     *,
     enabled: bool,
     interconnect_mode: InterconnectMode = "pex_p2p",
+    disable_custom_all_reduce: bool = False,
     quantization: str | None = None,
     kernel_config: Any = None,
     config_values: dict[str, dict[str, Any]] | None = None,
@@ -561,7 +571,9 @@ def profile_audit(
     return json.dumps(
         {
             "enabled": enabled,
-            "interconnect_mode": _logged_interconnect_mode(interconnect_mode, policy),
+            "interconnect_mode": _logged_interconnect_mode(
+                interconnect_mode, policy, disable_custom_all_reduce
+            ),
             "interconnect_policy": policy,
             "quantization": quantization,
             "values": values,

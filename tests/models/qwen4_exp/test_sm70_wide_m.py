@@ -147,10 +147,9 @@ def test_mtp_capture_sizes(wide, max_num_seqs, default, widened):
 )
 @pytest.mark.parametrize("silu", [False, True])
 def test_native_gated_norm_wide_rows_match_row_slices(silu):
-    """Rows above the former 192 bound compute exactly what <=192-row calls
-    compute (one warp per row), up to the new 576-row bound."""
+    """The native op matches row slices even above Python's 576-row limit."""
     torch.manual_seed(7)
-    rows = 576
+    rows = 577
     x = torch.randn(rows, 128, device="cuda").half()
     z = torch.randn(rows, 128, device="cuda").half()
     weight = (torch.rand(128, device="cuda") + 0.5).half()
@@ -167,14 +166,9 @@ def test_native_gated_norm_wide_rows_match_row_slices(silu):
             silu,
         )
         assert torch.equal(part, full[start : start + 192]), start
-    for size in (193, 480):
+    for size in (193, 480, 576):
         out = torch.empty_like(x[:size])
         torch.ops._C.sm70_rmsnorm_gated_exact_out(
             out, x[:size].contiguous(), z[:size].contiguous(), weight, 1e-6, silu
         )
         assert torch.equal(out, full[:size]), size
-    big = torch.zeros(rows + 1, 128, device="cuda").half()
-    with pytest.raises(RuntimeError):
-        torch.ops._C.sm70_rmsnorm_gated_exact_out(
-            torch.empty_like(big), big, big.clone(), weight, 1e-6, silu
-        )

@@ -20,6 +20,12 @@ from vllm.v1.worker.gpu.sample.sampler import Sampler
 from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS, SamplingStates
 from vllm.v1.worker.gpu.spec_decode import mtp_compact_target as compact
 from vllm.v1.worker.gpu.spec_decode.rejection_sampler import RejectionSampler
+from vllm.v1.worker.gpu.spec_decode.rejection_sampler_utils import (
+    _dflash2_compact_target_row,
+)
+
+# The top-k Qwen recommends; any top-k up to the window samples compactly.
+_TOP_K = 20
 
 
 @triton.jit
@@ -68,6 +74,7 @@ def make_batch(
     drafts=None,
     temperatures=None,
     top_ps=None,
+    top_ks=None,
 ):
     slots = max(12, c + 4)
     drafts = np.full(c, k, dtype=np.int32) if drafts is None else np.asarray(drafts)
@@ -98,7 +105,7 @@ def make_batch(
             slot,
             SamplingParams(
                 temperature=1 if temperatures is None else temperatures[i],
-                top_k=20,
+                top_k=_TOP_K if top_ks is None else top_ks[i],
                 top_p=0.95 if top_ps is None else top_ps[i],
                 seed=17 + int(slot),
             ),
@@ -446,6 +453,7 @@ def test_batch_with_requests_in_prefill_uses_compact(device):
         "lora",
         "temperature",
         "top_k",
+        "no_top_k",
         "min_p",
         "penalties",
         "logit_bias",
@@ -471,9 +479,12 @@ def test_unsupported_batch_does_not_project(monkeypatch, reason):
     elif reason == "grammar":
         batch.has_structured_output_reqs = True
     elif reason in ("temperature", "top_k", "min_p"):
-        getattr(states, reason).np[slot] = dict(temperature=0, top_k=40, min_p=0.1)[
+        # top_k: wider than the default window of 64.
+        getattr(states, reason).np[slot] = dict(temperature=0, top_k=65, min_p=0.1)[
             reason
         ]
+    elif reason == "no_top_k":
+        states.top_k.np[slot] = states.vocab_size  # top_k=-1
     elif reason == "penalties":
         sampler.penalties_state.use_penalty[slot] = True
     elif reason == "logit_bias":
@@ -490,12 +501,12 @@ def test_unsupported_batch_does_not_project(monkeypatch, reason):
         del runner.model.get_mtp_target_topk_with_fallback
     elif reason == "window_too_small":
         runner.rejection_sampler.compact_window = (
-            compact.compact_window_needed(False) - 1
+            compact.compact_window_needed(_TOP_K, False) - 1
         )
     elif reason == "reasoning_window_too_small":
         sampler.reasoning_eos = NS(active_requests=lambda _: [1])
         runner.rejection_sampler.compact_window = (
-            compact.compact_window_needed(True) - 1
+            compact.compact_window_needed(_TOP_K, True) - 1
         )
     assert (
         compact.try_mtp_compact_target_rejection(
@@ -585,6 +596,47 @@ def _window(scores, width):
     return order.contiguous(), scores.gather(-1, order).contiguous()
 
 
+@triton.jit
+def _compact_keep_kernel(ids, logits, top_ks, top_ps, keep_out, WIDTH: tl.constexpr):
+    row = tl.program_id(0)
+    _, _, keep, _ = _dflash2_compact_target_row(
+        ids,
+        logits,
+        WIDTH,
+        row,
+        tl.load(top_ps + row),
+        tl.load(top_ks + row),
+        TOP_K=WIDTH,
+        BLOCK_K=WIDTH,
+    )
+    col = tl.arange(0, WIDTH)
+    tl.store(keep_out + row * WIDTH + col, keep.to(tl.int8))
+
+
+def _kept_sets(runner, batch, target, reasoning=None):
+    """IDs the compact window kernel keeps and IDs dense top-k/top-p keeps."""
+    states = runner.sampler.sampling_states
+    expanded = batch.expanded_idx_mapping
+    top_ks, top_ps = states.top_k.gpu[expanded], states.top_p.gpu[expanded]
+    scores = target.float()
+    window = runner.rejection_sampler.compact_window
+    ids, logits = _window(scores, window)
+    dense = scores.clone()
+    if reasoning is not None:
+        drafts = batch.input_ids[batch.logits_indices]
+        local = batch.expanded_local_pos
+        ids, logits = reasoning.mask_window(ids, logits, expanded, drafts, local)
+        reasoning.mask(dense, expanded, drafts, local)
+    keep = torch.empty(ids.shape, dtype=torch.int8, device=ids.device)
+    _compact_keep_kernel[(ids.shape[0],)](
+        ids, logits.contiguous(), top_ks, top_ps, keep, WIDTH=window
+    )
+    dense = apply_top_k_top_p_pytorch(dense, top_ks, top_ps)
+    compact_sets = [set(i[k.bool()].tolist()) for i, k in zip(ids, keep)]
+    dense_sets = [set(row.isfinite().nonzero().flatten().tolist()) for row in dense]
+    return compact_sets, dense_sets
+
+
 def _mask_inputs(device):
     # Request 0 reasons on rows 0..4; request 1 does not (rows 5..7).
     expanded = torch.tensor([0, 0, 0, 0, 0, 1, 1, 1], dtype=torch.int32, device=device)
@@ -598,7 +650,7 @@ def test_reasoning_window_bound_matches_the_mask(device):
     # mask: the window must hold the sampled top-k plus every ID the dense
     # mask can remove. The default window must meet it, and the dense mask
     # must remove no more IDs than the bound allows for.
-    assert KernelConfig().compact_window >= compact.compact_window_needed(True)
+    assert KernelConfig().compact_window >= compact.compact_window_needed(_TOP_K, True)
     vocab = 512
     state = object.__new__(ReasoningEOSState)
     slots = torch.tensor([[7 + 1, 300, 5, 6]], dtype=torch.int32, device=device)
@@ -612,7 +664,7 @@ def test_reasoning_window_bound_matches_the_mask(device):
 @pytest.mark.parametrize("eos_rank", [0, 19, 21, 40, None])
 @torch.inference_mode()
 def test_window_mask_matches_dense_mask(device, eos_rank):
-    vocab, width = 512, compact.compact_window_needed(True)
+    vocab, width = 512, compact.compact_window_needed(_TOP_K, True)
     torch.manual_seed(5)
     scores = torch.randn(8, vocab, device=device).half().float()
     expanded, local = _mask_inputs(device)
@@ -630,12 +682,12 @@ def test_window_mask_matches_dense_mask(device, eos_rank):
 
     dense = scores.clone()
     state.mask(dense, expanded, input_ids, local)
-    want_ids, want_scores = _window(dense, compact._TARGET_TOP_K)
+    want_ids, want_scores = _window(dense, _TOP_K)
 
     ids, window = _window(scores, width)
     ids, window = state.mask_window(ids, window, expanded, input_ids, local)
-    assert torch.equal(ids[:, : compact._TARGET_TOP_K], want_ids)
-    assert torch.equal(window[:, : compact._TARGET_TOP_K], want_scores)
+    assert torch.equal(ids[:, :_TOP_K], want_ids)
+    assert torch.equal(window[:, :_TOP_K], want_scores)
     masked = torch.isneginf(dense).any(dim=-1).tolist()
     assert masked == [True, True, False, False, False, False, False, False]
 
@@ -669,3 +721,87 @@ def test_temperature_and_top_p_requests_match_dense(device):
         )
     assert runner.model.get_mtp_target_topk_with_fallback.call_count == 3
     fallback.assert_not_called()
+
+
+@pytest.mark.parametrize("c", [1, 2, 5, 8])
+@torch.inference_mode()
+def test_per_request_top_k_with_ties_matches_dense(caplog, device, c):
+    # Each request keeps its own top-k from the window, at any batch position;
+    # a top-k equal to the window still samples compactly.
+    caplog.set_level("DEBUG", logger=compact.__name__)
+    top_ks = [[1, 7, 20, 64, 33, 2, 64, 13][(i + c) % 8] for i in range(c)]
+    runner, batch, hidden, target, fallback = make_batch(
+        c, device, 248320, k=3, max_k=3, top_ks=top_ks
+    )
+    # On each request's second row, 70 IDs tie above every other score, so
+    # both the k-th score and the top-p boundary fall inside the tie.
+    target[batch.cu_num_logits_np[:-1] + 1, :70] = 24
+    compact_sets, dense_sets = _kept_sets(runner, batch, target)
+    assert compact_sets == dense_sets
+    seeds = runner.sampler.sampling_states.seeds
+    config = runner.vllm_config.kernel_config
+    for seed in (3, 51):
+        seeds.np[batch.idx_mapping_np] = seed + np.arange(c)
+        seeds.gpu.copy_(torch.from_numpy(seeds.np))
+        config.sm70_sparse_target_sampling = False
+        dense, dense_counts, dense_rejected = GPUModelRunner.sample(
+            runner, hidden, batch, None
+        )
+        config.sm70_sparse_target_sampling = "device_top64"
+        actual, counts, rejected = GPUModelRunner.sample(runner, hidden, batch, None)
+        assert torch.equal(counts, dense_counts)
+        assert torch.equal(rejected, dense_rejected)
+        valid = torch.arange(4, device=device) < counts[:, None]
+        assert torch.equal(
+            actual.sampled_token_ids[valid], dense.sampled_token_ids[valid]
+        )
+    assert "SM70 MTP compact target route=dense" not in caplog.text
+    assert runner.model.get_mtp_target_topk_with_fallback.call_count == 2
+    fallback.assert_not_called()
+
+
+@pytest.mark.parametrize("top_k,route", [(62, "compact"), (63, "dense")])
+@torch.inference_mode()
+def test_reasoning_top_k_needs_room_for_masked_eos(caplog, device, top_k, route):
+    caplog.set_level("DEBUG", logger=compact.__name__)
+    # top_p=1 keeps the whole top-k, so 63 would need a candidate past the
+    # window once both EOS IDs are masked.
+    runner, batch, hidden, target, _ = make_batch(
+        2, device, 248320, k=3, max_k=3, top_ks=[top_k, 5], top_ps=[1.0, 0.95]
+    )
+    eos, eos2 = target[0].float().topk(2).indices.tolist()
+    reasoning = set_reasoning(
+        runner, batch, device, [0], eos, end=248319, tool=248318, eos2=eos2
+    )
+    compact_sets, dense_sets = _kept_sets(runner, batch, target, reasoning)
+    assert (compact_sets == dense_sets) == (route == "compact")
+    config = runner.vllm_config.kernel_config
+    config.sm70_sparse_target_sampling = False
+    dense, dense_counts, _ = GPUModelRunner.sample(runner, hidden, batch, None)
+    config.sm70_sparse_target_sampling = "device_top64"
+    actual, counts, _ = GPUModelRunner.sample(runner, hidden, batch, None)
+    assert f"SM70 MTP compact target route={route}" in caplog.text
+    assert torch.equal(counts, dense_counts)
+    valid = torch.arange(4, device=device) < counts[:, None]
+    assert torch.equal(actual.sampled_token_ids[valid], dense.sampled_token_ids[valid])
+
+
+@torch.inference_mode()
+def test_eos_room_applies_only_to_reasoning_requests(caplog, device):
+    # Only the reasoning request (top_k=5) needs room for the masked EOS IDs;
+    # the request that has finished reasoning may use the whole window.
+    caplog.set_level("DEBUG", logger=compact.__name__)
+    runner, batch, hidden, target, _ = make_batch(
+        2, device, 248320, k=3, max_k=3, top_ks=[64, 5]
+    )
+    eos = int(target[4].argmax())
+    set_reasoning(runner, batch, device, [1], eos, end=248319, tool=248318)
+    config = runner.vllm_config.kernel_config
+    config.sm70_sparse_target_sampling = False
+    dense, dense_counts, _ = GPUModelRunner.sample(runner, hidden, batch, None)
+    config.sm70_sparse_target_sampling = "device_top64"
+    actual, counts, _ = GPUModelRunner.sample(runner, hidden, batch, None)
+    assert "SM70 MTP compact target route=compact" in caplog.text
+    assert torch.equal(counts, dense_counts)
+    valid = torch.arange(4, device=device) < counts[:, None]
+    assert torch.equal(actual.sampled_token_ids[valid], dense.sampled_token_ids[valid])

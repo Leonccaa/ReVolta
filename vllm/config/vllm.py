@@ -3936,6 +3936,9 @@ class VllmConfig:
                 profile_audit(
                     enabled=revolta_profile_enabled,
                     interconnect_mode=interconnect_mode,
+                    disable_custom_all_reduce=(
+                        self.parallel_config.disable_custom_all_reduce
+                    ),
                     quantization=getattr(self.model_config, "quantization", None),
                     kernel_config=self.kernel_config,
                     config_values=config_values,

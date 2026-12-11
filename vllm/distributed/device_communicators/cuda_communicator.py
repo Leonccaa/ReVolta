@@ -264,7 +264,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
             unique_name.split(":")[0] == "tp"
             and self.ca_comm is None
             and not use_custom_allreduce
-            and self.world_size == 4
+            and self.world_size > 1
             and current_platform.is_cuda()
             and current_platform.is_device_capability(70)
         ):

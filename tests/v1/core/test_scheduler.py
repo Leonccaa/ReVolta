@@ -5836,19 +5836,20 @@ def test_ec_encode_only_lane_request_is_not_a_kv_holder(make_ec_cpu_scheduler):
 
 
 def test_ec_requeued_lane_prefill_stays_a_kv_holder(make_ec_cpu_scheduler):
-    # Consumer R is prefilled by the lane to 320 of 336 tokens. Its tail image
-    # is evicted meanwhile, so R goes back to WAITING with its 20 blocks and
-    # fetches the tail again. Once the tail is ready R runs before T.
+    # Consumer R is prefilled by the lane to 320 of 336 tokens while T decodes.
+    # A's chunked prefill uses the step's prefill-pressure budget, so R goes
+    # back to WAITING with its 20 blocks. It runs before C, which arrived later.
     scheduler, delegate = _ec_state_aligned_lane(
-        make_ec_cpu_scheduler, "ec_consumer", nixl=True
+        make_ec_cpu_scheduler,
+        "ec_consumer",
+        nixl=True,
+        prefill_pressure_token_budget=32,
     )
-    _ec_test_sessions(delegate, "encoder")
+    assert delegate._cache.alloc("tail", 1, (1, 768)) is not None
+    delegate._cache.mark_ready("tail")
 
-    def ready(key):
-        assert delegate._cache.alloc(key, 1, (1, 768)) is not None
-        delegate._cache.mark_ready(key)
-
-    (text,) = create_requests(1, 174, req_ids=["T"], max_tokens=10)
+    (text,) = create_requests(1, 30, req_ids=["T"], max_tokens=10)
+    prefill = create_requests(3, 96, req_ids=["u", "v", "A"], max_tokens=10)[2]
     (_, lane_request) = create_requests(
         2,
         336,
@@ -5857,39 +5858,26 @@ def test_ec_requeued_lane_prefill_stays_a_kv_holder(make_ec_cpu_scheduler):
         mm_hashes_list=[["unrelated"], ["tail"]],
         mm_positions=[[PlaceholderRange(offset=330, length=1)]] * 2,
     )
-    lane_request.ec_transfer_params = _ec_media_request(
-        "remote-meta", "tail"
-    ).ec_transfer_params
-    cold = _ec_media_request("B", "cold")
-    text.arrival_time, lane_request.arrival_time, cold.arrival_time = 1, 2, 3
-    ready("tail")
-    for i in range(407):
-        ready(f"warm{i}")
+    later = create_requests(4, 64, req_ids=["u", "v", "w", "C"], max_tokens=10)[3]
+    text.arrival_time, prefill.arrival_time = 1, 2
+    lane_request.arrival_time, later.arrival_time = 3, 4
     scheduler.add_request(text)
-    _ec_lane_step(scheduler)
+    assert _ec_lane_step(scheduler).num_scheduled_tokens == {"T": 30}
+    scheduler.add_request(prefill)
     scheduler.add_request(lane_request)
-    (job,) = _ec_lane_step(scheduler).lane_jobs
+    output = _ec_lane_step(scheduler)
+    assert output.num_scheduled_tokens == {"T": 1, "A": 32}
+    (job,) = output.lane_jobs
     assert job.end == 320
-    # The tail is evicted while the lane job runs. NIXL admission pins it
-    # until R has computed it, so the test drops that pin, as a preemption
-    # would, and evicts the tail before R is admitted again.
-    delegate.unpin_request(lane_request, lane_request.num_tokens)
-    cache = delegate._cache
-    free = len(cache._free_blocks)
-    with cache._lock:
-        cache._entries_free_list.move_to_end("tail", last=False)
-        cache._evict_until(free + 1)
-    scheduler.add_request(cold)
     _ec_lane_step(scheduler, finished=[job.job_id])
-    assert delegate._cache.get("tail") is None
-    assert not _ec_lane_step(scheduler).num_scheduled_tokens
-    assert not _ec_lane_step(scheduler).num_scheduled_tokens
+    scheduler.add_request(later)
+    assert _ec_lane_step(scheduler).num_scheduled_tokens == {"T": 1, "A": 32}
     assert lane_request.status == RequestStatus.WAITING
     assert lane_request.num_computed_tokens == 320
-    assert "tail" in delegate._in_flight
-    _ec_ack(delegate, "encoder", "tail")
-    assert _ec_lane_step(scheduler).num_scheduled_tokens == {"R": 16}
-    assert "T" in _ec_lane_step(scheduler).num_scheduled_tokens
+    assert scheduler.kv_cache_manager.holds_blocks("R")
+    scheduled = _ec_lane_step(scheduler).num_scheduled_tokens
+    assert scheduled["R"] == 16 and "C" not in scheduled
+    assert "C" in _ec_lane_step(scheduler).num_scheduled_tokens
 
 
 def test_ec_resumed_streaming_session_is_a_kv_holder(make_ec_cpu_scheduler):

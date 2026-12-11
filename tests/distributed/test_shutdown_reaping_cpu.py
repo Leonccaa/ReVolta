@@ -483,7 +483,7 @@ def _slow_worker_entry(ready, death, retirement, events, release):
             self.rpc_broadcast_mq = None
             self.worker_response_mq = SimpleNamespace(
                 export_handle=lambda: None,
-                wait_until_ready=lambda: None,
+                wait_until_ready=lambda should_abort=None: None,
                 shutdown=lambda: order.append("response"),
             )
             self.peer_response_handles = []
@@ -650,7 +650,8 @@ def _receipt_worker_entry(ready, writer, mode):
                 raise RuntimeError("partial initialization")
             self.rpc_broadcast_mq = None
             self.worker_response_mq = SimpleNamespace(
-                export_handle=lambda: None, wait_until_ready=lambda: None
+                export_handle=lambda: None,
+                wait_until_ready=lambda should_abort=None: None,
             )
             self.peer_response_handles = []
 

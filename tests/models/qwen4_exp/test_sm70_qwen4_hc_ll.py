@@ -9,6 +9,7 @@ import pytest
 import torch
 
 from vllm import _custom_ops as ops
+from vllm.config.kernel import KernelConfig
 from vllm.distributed import parallel_state
 from vllm.model_executor import parameter
 from vllm.model_executor.layers.linear import ReplicatedLinear
@@ -155,7 +156,7 @@ def test_qwen4_admission_follows_hc_ll(monkeypatch, ll, fused, replicated):
     config = SimpleNamespace(
         parallel_config=SimpleNamespace(tensor_parallel_size=4),
         speculative_config=None,
-        kernel_config=SimpleNamespace(sm70_hc_down_fixed_order=True),
+        kernel_config=KernelConfig(sm70_hc_down_fixed_order=True),
     )
     model = _qwen4_modules(monkeypatch)
     sm70_fp16_hc.enable_qwen38_sm70_fp16_fused_hc(model, torch.float16, config)

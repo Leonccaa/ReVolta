@@ -13,7 +13,8 @@ ReVolta is built for four or more V100 32 GB GPUs and validated on four. We reco
 | 4 × V100 32 GB PCIe under one PCIe switch (PIX/PXB in `nvidia-smi topo -m`), P2P enabled | Reference system, with a 128 GiB container memory limit. Release acceptance runs here. |
 | 4 × V100-SXM2 32 GB, all six pairs directly connected by NVLink | Passed [0.2.0 acceptance](performance.md#nvlink-tp4-acceptance). Also tested by the community: [@jttdev](https://github.com/jttdev) ([#2](https://github.com/Leonccaa/ReVolta/issues/2)): speed, retrieval to about 490K tokens, vision (0.1.2); also [#37](https://github.com/Leonccaa/ReVolta/issues/37) and [#38](https://github.com/Leonccaa/ReVolta/issues/38) |
 | The reference system with P2P disabled | Correct output; about 30–55% of P2P throughput (0.1.0 release test) |
-| V100 16 GB, TP2, TP8, other GPU counts | Not tested |
+| Qwen4-35B-A3B on two V100 16 GB, TP2 | Experimental: a smoke test on two V100 32 GB cards limited to a 16 GB budget, not on 16 GB cards; the prefill lane is off there. See [16 GB cards (experimental)](qwen4-35b-a3b.md#16-gb-cards-experimental) |
+| Qwen3.8 Flash-Next on V100 16 GB, other 16 GB setups, TP8, other GPU counts | Not tested |
 
 The release builds for SM70 only. Other GPU architectures, ROCm, CPU, XPU, TPU and GGUF are outside the build. There is no GPU CI. The 0.2.0 package was tested on both the PCIe reference system and the fully connected NVLink system.
 
@@ -54,6 +55,8 @@ The PCIe FP4-Local + MTP5 smoke test also passed; it did not run the full accept
 | AWQ g32 | DFlash2, 7 drafts with DSD | GPU KV, INT8 | Passed output speed, cold TTFT, quality and RevBench checks |
 | NVFP4 | MTP, 5 drafts with DSD | Host KV, INT8 and FP16 | Startup, capacity and short-prompt timing; no separate quality gate or SSD-backed restart test |
 
+A community report ran FP4-Local with MTP, 4 drafts, and Host KV with INT8 and asynchronous scheduling on this hardware at 200 W, 256K context ([#377](https://github.com/Leonccaa/ReVolta/issues/377)): output speed at one, four and eight requests, cold prefill to about 131K tokens, a 187K-token prompt, a coherence check with sampled concurrent requests and a one-hour mixed soak with no errors. This combination is outside the release acceptance.
+
 Hy4-flash is supported from 0.2.1rc2 on four V100 GPUs (AWQ and NVFP4, text, image and video input); its status and limits are in [Hy4-flash](hy4-flash.md).
 
 Qwen4-35B-A3B is experimental (from 0.2.2rc1); the validated configuration, its speed and its limits are in [Qwen4-35B-A3B](qwen4-35b-a3b.md). Host KV is supported for it with TP4 at DCP1 or DCP2 and runs, not optimized, with TP2; the tested configurations are in [its Host KV section](qwen4-35b-a3b.md#host-kv).
@@ -89,7 +92,7 @@ Instead of pinned host memory, the whole PLE table can stay as file-backed mappi
 
 Measured in 0.1.4 (Uncensored AWQ, DFlash2, E4M3 KV, 250 W, table on a local NVMe or SATA SSD): the engine started and served under 64 GiB and 32 GiB container memory limits, also with a 32 GiB CPU KV pool under 64 GiB, and greedy outputs matched the pinned-memory path. Single-request decoding was about 23–25% slower (101.5–104.9 against 135.5 tokens/s), and a cold first token took 1.6–2.3 times as long; once the table pages for a prompt had been read, the first token was within 2–8% of the pinned path. Peak memory of the serving container was about 57 GiB under the 64 GiB limit and 30 GiB under 32 GiB. Not measured: a machine with little physical RAM (the limits were set on the container) and long-running stability.
 
-With the prefill lane (experimental in 0.3.0): the lane runs with the table on disk as above. Before it queues each chunk, it waits on the CPU for the PLE process's results. The same code serves `VLLM_PLE_CPU_OFFLOAD=1` without the disk, where the PLE process holds the table in its memory. Tested on Qwen4-35B-A3B NVFP4 at TP2 with MTP, one run per arm, with the PLE files dropped from the page cache before each arm: first with the checkpoint on a network file system, then with the PLE shards on a local SSD.
+With the prefill lane and the PLE CPU offload worker (experimental in 0.3.0): the lane runs with the table on disk as above. Before it queues each chunk, it waits on the CPU for the PLE process's results. The same code serves `VLLM_PLE_CPU_OFFLOAD=1` without the disk, where the PLE process holds the table in its memory. Tested on Qwen4-35B-A3B NVFP4 at TP2 with MTP, one run per arm, with the PLE files dropped from the page cache before each arm: first with the checkpoint on a network file system, then with the PLE shards on a local SSD.
 
 - Greedy outputs of nine fixed prompts matched the pinned-memory path text for text.
 - Long-prompt retrieval passed 8/8.
@@ -142,7 +145,7 @@ Release retrieval was tested at 211K tokens, and the production build retrieved 
 - A lane job that fails while serving stops the engine; see [Prefill lane](prefill-lane.md#a-lane-job-that-fails-stops-the-server).
 - With the PLE CPU offload worker it is experimental; see [Whole PLE table on disk](#whole-ple-table-on-disk-experimental).
 - Without CUDA peer access the lane is off by default. `{"peer_copy_staging": "host"}` runs it through host shared memory instead; this is experimental in 0.3.0 and not yet run on a machine without peer access. See [Prefill lane](prefill-lane.md).
-- Not measured on NVLink with the turn-taking build, nor on 16 GB cards; see [Prefill lane](prefill-lane.md#pcie-and-nvlink).
+- On NVLink, the turn-taking lane has run in one external test: 0.3.0.dev20261210, Qwen4-35B-A3B NVFP4, TP4 with MTP and the lane's CUDA graphs on, six cold starts, each with two bursts of five ~149K-token prompts sent at once, with no lane failure. Its speed there against the lane off has not been measured, and the lane has not been measured on 16 GB cards; see [Prefill lane](prefill-lane.md#pcie-and-nvlink).
 - Some long prompts stay on the main path (multimodal ones the multimodal lane does not take, prompt embeddings, pooling, prompt logprobs, a shared prefix that ends inside the prompt before it is cached, a retention-interval checkpoint inside it, no chunk plan); they are prefilled correctly but in main-path steps, so their first token comes later than through the lane. When the lane turns itself off at start-up, the main path keeps its step limit. See [Prefill lane](prefill-lane.md#options).
 
 ## See also

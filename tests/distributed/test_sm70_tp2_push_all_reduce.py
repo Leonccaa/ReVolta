@@ -152,7 +152,7 @@ def test_tp2_pex_requires_driver_and_fresh_ipc(
     assert decision.mode == ("tp2_pex_p2p" if driver_ok and ipc_ok else "no_p2p")
     driver.assert_called_once_with(0, 1)
     if driver_ok:
-        fresh.assert_called_once_with([0, 1])
+        fresh.assert_called_once_with([0, 1], timeout_s=60.0)
     else:
         fresh.assert_not_called()
 

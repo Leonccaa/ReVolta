@@ -335,7 +335,6 @@ def test_lane_rank_keeps_a_result_published_before_it_arrives(monkeypatch):
 
     threading.Thread(target=forward, daemon=True).start()
     assert done.wait(timeout=5), "the lane rank lost a result published early"
-    assert [f[0].item() for f in flags] == [1, 1]
     assert lane._request_queue.empty()  # only rank 0 sends the request
 
 

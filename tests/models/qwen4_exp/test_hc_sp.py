@@ -530,6 +530,7 @@ def test_main_and_lane_sp_views_swap_their_own_forward():
     assert _model_hash_key(main_view.forward) != _model_hash_key(lane_view.forward)
     view = object.__new__(lane_view)
     compiled = (lambda: None).__code__
+    object.__setattr__(view, "_original_code", lane_code)
     object.__setattr__(view, "_compiled_bytecode", compiled)
     with view._dispatch_to_compiled_code():
         assert lane_view.forward.__code__ is compiled

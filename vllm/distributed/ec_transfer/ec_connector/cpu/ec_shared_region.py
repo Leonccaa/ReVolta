@@ -18,10 +18,8 @@ import numpy as np
 import torch
 
 from vllm import envs
-from vllm.distributed.device_communicators.cuda_wrapper import (
-    clear_torch_cuda_last_error,
-)
 from vllm.logger import init_logger
+from vllm.utils.host_memory import register_host_range, unregister_host_range
 from vllm.utils.mem_utils import format_gib
 
 logger = init_logger(__name__)
@@ -207,17 +205,12 @@ class ECSharedRegion:
         """
         if self._is_pinned or not torch.cuda.is_available():
             return
-        result = torch.cuda.cudart().cudaHostRegister(
-            self._blocks_ptr, self._blocks_nbytes, 0
-        )
-        if result.value != 0:
-            # The failure is also CUDA's last error; left set, the next kernel
-            # launch check would raise it as its own.
-            clear_torch_cuda_last_error()
+        err = register_host_range(self._blocks_ptr, self._blocks_nbytes)
+        if err != 0:
             logger.warning(
                 "cudaHostRegister of the EC region failed (code=%d); it stays "
                 "unpinned: transfers still work, slower (unpinned DMA)",
-                result.value,
+                err,
             )
         else:
             logger.debug("cudaHostRegister %.2f MB", self._blocks_nbytes / 1e6)
@@ -248,10 +241,9 @@ class ECSharedRegion:
             )
             return
         if self._is_pinned:
-            result = torch.cuda.cudart().cudaHostUnregister(self._blocks_ptr)
-            if result.value != 0:
-                clear_torch_cuda_last_error()
-                logger.warning("cudaHostUnregister failed (code=%d)", result.value)
+            err = unregister_host_range(self._blocks_ptr)
+            if err != 0:
+                logger.warning("cudaHostUnregister failed (code=%d)", err)
             self._is_pinned = False
         if hasattr(self, "blocks"):
             del self.blocks

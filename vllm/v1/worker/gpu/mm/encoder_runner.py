@@ -172,13 +172,35 @@ class EncoderRunner:
         also when the multimodal profile is skipped (``--skip-mm-profiling``)."""
         if self.host_staging is None:
             return
+        self.check_host_capacity(vllm_config, mm_registry, self._cache_width())
+
+    @classmethod
+    def preflight_host_region(
+        cls, vllm_config: VllmConfig, mm_registry: MultiModalRegistry
+    ) -> None:
+        """Check the configured row width before loading model weights."""
+        model = vllm_config.model_config
+        if model.original_max_model_len == -1:
+            # The KV budget may reduce the auto-fit context after loading.
+            return
+        vision = getattr(model.hf_config, "vision_config", None)
+        width = getattr(vision, "out_hidden_size", model.get_inputs_embeds_size())
+        if vision is not None:
+            width *= 1 + len(getattr(vision, "deepstack_visual_indexes", None) or ())
+        cls.check_host_capacity(vllm_config, mm_registry, width)
+
+    @classmethod
+    def check_host_capacity(
+        cls, vllm_config: VllmConfig, mm_registry: MultiModalRegistry, width: int
+    ) -> None:
         budget = MultiModalBudget(vllm_config, mm_registry)
         if budget.get_encoder_budget() > 0:
-            self._check_host_region(vllm_config, budget, self._cache_width())
+            cls._check_host_region(vllm_config, budget, width)
         budget.reset_cache()
 
+    @staticmethod
     def _check_host_region(
-        self, vllm_config: VllmConfig, budget: MultiModalBudget, width: int
+        vllm_config: VllmConfig, budget: MultiModalBudget, width: int
     ) -> None:
         """The ECCPU region holds, in whole blocks, the outputs a full encoder
         cache keeps pinned and the encoder outputs of one request: a request
@@ -196,10 +218,9 @@ class EncoderRunner:
         ec_config = vllm_config.ec_transfer_config
         assert ec_config is not None
         cpu_bytes = int(ec_config.get_from_extra_config("ec_cpu_bytes", 0))
-        row_bytes = width * self.dtype.itemsize
-        block_bytes = (
-            vllm_config.model_config.get_inputs_embeds_size() * self.dtype.itemsize
-        )
+        itemsize = vllm_config.model_config.dtype.itemsize
+        row_bytes = width * itemsize
+        block_bytes = vllm_config.model_config.get_inputs_embeds_size() * itemsize
         request_rows = budget.max_model_len
         # Embedding inputs are not counted against the limits; the context
         # is their item bound.

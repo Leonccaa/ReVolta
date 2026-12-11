@@ -146,6 +146,9 @@ def config(mode="data", consumer=False, **mm_kwargs):
         parallel_config=SimpleNamespace(tensor_parallel_size=TP),
         model_config=SimpleNamespace(
             max_model_len=524288,
+            original_max_model_len=524288,
+            dtype=torch.float16,
+            hf_config=SimpleNamespace(),
             multimodal_config=mm_config,
             get_multimodal_config=lambda: mm_config,
             get_inputs_embeds_size=lambda: HIDDEN_SIZE,
@@ -331,8 +334,8 @@ def test_host_ec_region_holds_one_request(
     """An ECCPUConnector consumer (consumer-only or ec_both) keeps loaded
     encoder outputs in host memory. Startup fails unless the host region
     holds the outputs a full encoder cache keeps pinned plus one request up
-    to its context, also with --skip-mm-profiling. The check runs once, when
-    the KV cache is set up and max_model_len is final, not in profile_run.
+    to its context, also with --skip-mm-profiling. Check before loading
+    weights and again when the KV cache has settled an auto-fit context.
     A consumer-only instance reserves no encoder cache, only the staging
     buffer allocated at init."""
     cfg = config("weights", consumer=consumer, skip_mm_profiling=skip_mm_profiling)
@@ -340,6 +343,11 @@ def test_host_ec_region_holds_one_request(
     cfg.ec_transfer_config = SimpleNamespace(
         get_from_extra_config=lambda key, default: {"ec_cpu_bytes": cpu_bytes}[key]
     )
+    if cpu_bytes < HOST_REGION_BYTES:
+        with pytest.raises(ValueError, match=f"at least {HOST_REGION_BYTES}"):
+            EncoderRunner.preflight_host_region(cfg, registry)
+        cfg.model_config.original_max_model_len = -1
+    EncoderRunner.preflight_host_region(cfg, registry)
     runner, encoder, _, allocations, _ = runner_fixture(monkeypatch, cfg, registry)
     encoder.host_staging = torch.empty(8192 * HIDDEN_SIZE * 2, dtype=torch.uint8)
     runner._dummy_run = lambda num_tokens, **kwargs: (torch.ones(8, 1),) * 2
@@ -615,13 +623,12 @@ QFN = {"image": 128, "video": 1}
 def _check_floor(
     width, hidden, resident, limits, max_model_len, cpu_bytes, embeds=False
 ):
-    encoder = object.__new__(EncoderRunner)
-    encoder.dtype = torch.bfloat16
     cfg = SimpleNamespace(
         ec_transfer_config=SimpleNamespace(
             get_from_extra_config=lambda key, default: cpu_bytes
         ),
         model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
             get_inputs_embeds_size=lambda: hidden,
             get_multimodal_config=lambda: SimpleNamespace(enable_mm_embeds=embeds),
         ),
@@ -629,7 +636,7 @@ def _check_floor(
     budget = SimpleNamespace(
         encoder_cache_size=resident, mm_limits=limits, max_model_len=max_model_len
     )
-    encoder._check_host_region(cfg, budget, width)
+    EncoderRunner._check_host_region(cfg, budget, width)
 
 
 QWEN4 = {"image": 128, "video": 1}

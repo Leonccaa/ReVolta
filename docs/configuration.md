@@ -56,7 +56,7 @@ Outside the fully connected [NVLink TP4 profile](#nvlink-tp4-auto-configuration)
 
 ### NVLink TP4 auto-configuration
 
-With `VLLM_SM70_INTERCONNECT=auto` (the default), the SM70 profile selects NVLink defaults for AWQ or NVFP4 with MTP or DFlash2 when all six pairs among the four TP ranks have direct NVLink. `VLLM_SM70_INTERCONNECT=nvlink` declares that mesh and takes the same defaults on a host whose NVML cannot report the links it has, such as one that hands the GPUs to the job through a device cgroup, where `nvidia-smi topo -m` prints `TNS`. Either way a worker still admits each NVLink path on its own checks: P2P for the group, and native peer atomics for HC LL. This is a single-node, single-replica setup with pipeline parallelism 1. Explicit environment, CLI and JSON settings take precedence.
+With `VLLM_SM70_INTERCONNECT=auto` (the default), the SM70 profile selects NVLink defaults for AWQ or NVFP4 with MTP or DFlash2 when all six pairs among the four TP ranks have direct NVLink. Some hosts cannot report links that are there, for example a Slurm job that hands the GPUs over through a device cgroup, where `nvidia-smi topo -m` shows no `NV#` entries for them. On such a host, `VLLM_SM70_INTERCONNECT=nvlink` declares the mesh and takes the same defaults. Either way a worker still admits each NVLink path on its own checks: P2P for the group, and native peer atomics for HC LL. This is a single-node, single-replica setup with pipeline parallelism 1. Explicit environment, CLI and JSON settings take precedence.
 
 | Default | What it enables |
 | --- | --- |
@@ -68,7 +68,7 @@ With `VLLM_SM70_INTERCONNECT=auto` (the default), the SM70 profile selects NVLin
 
 See [NVLink TP4 acceptance](performance.md#nvlink-tp4-acceptance) for the measured configurations and the automatic versus manual comparisons.
 
-With the default `auto`, if the selected GPUs do not form a six-pair direct mesh, startup warns that they are not fully connected and does not apply the NVLink profile. Check `nvidia-smi topo -m` and select a fully connected group in `CUDA_VISIBLE_DEVICES`, or declare the mesh with `VLLM_SM70_INTERCONNECT=nvlink` where NVML reports `TNS` for links that are there.
+With the default `auto`, if the selected GPUs do not form a six-pair direct mesh, startup warns that they are not fully connected and does not apply the NVLink profile. Check `nvidia-smi topo -m` and select a fully connected group in `CUDA_VISIBLE_DEVICES`, or declare the mesh with `VLLM_SM70_INTERCONNECT=nvlink` where NVML does not report links that are there.
 
 When HC LL is active, the final HyperConnection mixers in the target and MTP draft use the fused down/up projection for up to 64 rows. Larger batches and sequence-parallel prefill keep the generic projection.
 

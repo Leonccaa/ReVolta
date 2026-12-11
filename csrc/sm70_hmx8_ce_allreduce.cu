@@ -22,7 +22,8 @@ int64_t sm70_hmx8_ce_buffer_size() {
 }
 
 fptr_t init_sm70_hmx8_ce(const std::vector<int64_t>& fake_ipc_ptrs,
-                         int64_t rank, const std::vector<int64_t>& pix_order) {
+                         int64_t rank, const std::vector<int64_t>& pix_order,
+                         int64_t bits) {
 #if defined(USE_ROCM)
   TORCH_CHECK(false, "SM70 H-MX8-CE all-reduce is unavailable on ROCm");
 #else
@@ -37,7 +38,7 @@ fptr_t init_sm70_hmx8_ce(const std::vector<int64_t>& fake_ipc_ptrs,
     order.push_back(static_cast<int>(r));
   }
   auto* comm = new vllm::sm70_hmx8_ce::Sm70Hmx8CeAllreduce(
-      ptrs, static_cast<int>(rank), order);
+      ptrs, static_cast<int>(rank), order, static_cast<int>(bits));
   return reinterpret_cast<fptr_t>(comm);
 #endif
 }

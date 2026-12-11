@@ -84,6 +84,7 @@ class Sm70Hmx8CeCommunicator:
         self.pix_order = pix_order
         self.min_bytes = min_bytes
         self.world_size = len(pix_order)
+        self.bits = envs.VLLM_SM70_HMX8_CE_BITS
         self.disabled = True
         self._handle = 0
         # Sequence-parallel prefill reduces with reduce-scatter and all-gather
@@ -96,12 +97,13 @@ class Sm70Hmx8CeCommunicator:
         with torch.accelerator.device_index(device.index):
             ipc_ptrs = CustomAllreduce.create_shared_buffer(buf_size, group=group)
             self._banks = CustomAllreducePeerBanks([ipc_ptrs], rank, device)
-            self._handle = ops.init_sm70_hmx8_ce(ipc_ptrs, rank, pix_order)
+            self._handle = ops.init_sm70_hmx8_ce(ipc_ptrs, rank, pix_order, self.bits)
         self.disabled = False
         logger.info(
             "SM70 H-MX8-CE Copy-Engine all-reduce enabled "
-            "(TP%d, pix_order=%s, min_bytes=%d, "
+            "(%d bits, TP%d, pix_order=%s, min_bytes=%d, "
             "reduce_scatter/all_gather=%s, workspace=%.2f MiB/GPU).",
+            self.bits,
             self.world_size,
             pix_order,
             min_bytes,

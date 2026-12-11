@@ -293,17 +293,18 @@ def _default_pairwise_min_kib(nvlink: bool | None) -> int | None:
     return None if nvlink else 1024
 
 
-def _hmx8_min_bytes() -> int | None:
+def _hmx8_packets() -> tuple[int, int] | None:
     """From how many bytes the lane's peer-copy collectives send float16 as
-    H-MX8 packets: the threshold of the main path's SM70 H-MX8-CE, when that
-    is on (it is PCIe only) and VLLM_SM70_HMX8_CE_LANE is; else never."""
+    H-MX8 packets, and with how many bits per element: the threshold and bit
+    width of the main path's SM70 H-MX8-CE, when that is on (it is PCIe only)
+    and VLLM_SM70_HMX8_CE_LANE is; else never."""
     import vllm.envs as envs
     from vllm.distributed.parallel_state import get_tp_group
 
     hmx8 = getattr(get_tp_group().device_communicator, "sm70_hmx8_ce", None)
     if hmx8 is None or hmx8.disabled or not envs.VLLM_SM70_HMX8_CE_LANE:
         return None
-    return int(hmx8.min_bytes)
+    return int(hmx8.min_bytes), int(hmx8.bits)
 
 
 def _default_concurrent_min_kib(nvlink: bool | None) -> int | None:
@@ -1781,9 +1782,9 @@ class PrefillLane:
                 peer_copy["pairwise_min_bytes"] = pairwise_kib << 10
                 # The packets go through the pairwise rounds, between device
                 # slots: host-mapped staging keeps the exact copies.
-                hmx8_min_bytes = _hmx8_min_bytes()
-                if hmx8_min_bytes is not None and staging == "device":
-                    peer_copy["hmx8_min_bytes"] = hmx8_min_bytes
+                hmx8_packets = _hmx8_packets()
+                if hmx8_packets is not None and staging == "device":
+                    peer_copy["hmx8_min_bytes"], peer_copy["hmx8_bits"] = hmx8_packets
             concurrent_kib = config.peer_copy_concurrent_min_kib
             if concurrent_kib is None:
                 concurrent_kib = _default_concurrent_min_kib(nvlink)

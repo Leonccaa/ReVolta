@@ -14,8 +14,11 @@ import torch.multiprocessing as mp
 # payload one ragged piece longer than the 16 MiB kernel chunk.
 _NUMELS = (256, 64 * 1001, 1024 * 5120, 64 * (131072 + 37))
 # Gaussian payloads measure about 41 dB after the two quantizations of a TP4
-# all-reduce; an indexing or scaling error falls far below this floor.
-_MIN_SQNR_DB = 36.0
+# all-reduce, and about 12 dB less with 6 bits per element (H-MX6); an indexing
+# or scaling error falls far below these floors.
+_MIN_SQNR_DB = {8: 36.0, 6: 24.0}
+# A 6-bit result above this was not quantized to 6 bits.
+_MAX_SQNR_DB = {8: math.inf, 6: 36.0}
 
 
 def _init_gloo(rank: int, world_size: int, rendezvous: str) -> None:
@@ -45,6 +48,7 @@ def _all_reduce_worker(rank: int, world_size: int, rendezvous: str) -> None:
     comm = Sm70Hmx8CeCommunicator(
         dist.group.WORLD, device, rank, list(range(world_size)), min_bytes=0
     )
+    floor, ceiling = _MIN_SQNR_DB[comm.bits], _MAX_SQNR_DB[comm.bits]
     try:
         for case, numel in enumerate(_NUMELS):
             torch.manual_seed(1000 * case + rank)
@@ -65,7 +69,7 @@ def _all_reduce_worker(rank: int, world_size: int, rendezvous: str) -> None:
                     other.view(torch.int16), outputs[0].view(torch.int16)
                 ), f"ranks disagree on {numel} elements"
             sqnr = _sqnr_db(outputs[0], exact)
-            assert sqnr >= _MIN_SQNR_DB, f"{sqnr:.1f} dB on {numel} elements"
+            assert floor <= sqnr < ceiling, f"{sqnr:.1f} dB on {numel} elements"
 
         # Sequence-parallel prefill: reduce-scatter, then all-gather of the
         # result. The last shape is a full 8192-token chunk, which takes more
@@ -85,14 +89,14 @@ def _all_reduce_worker(rank: int, world_size: int, rendezvous: str) -> None:
             gathered = comm.all_gather(reduced)
             torch.accelerator.synchronize()
             own = exact[rank * rows : (rank + 1) * rows]
-            assert _sqnr_db(reduced.cpu(), own) >= _MIN_SQNR_DB
+            assert floor <= _sqnr_db(reduced.cpu(), own) < ceiling
             outputs = [torch.empty_like(inputs[0]) for _ in range(world_size)]
             dist.all_gather(outputs, gathered.cpu())
             for other in outputs[1:]:
                 assert torch.equal(
                     other.view(torch.int16), outputs[0].view(torch.int16)
                 ), f"ranks disagree on {rows} gathered rows"
-            assert _sqnr_db(outputs[0], exact) >= _MIN_SQNR_DB
+            assert _sqnr_db(outputs[0], exact) >= floor
 
         flat = x.flatten()
         assert not comm.should_use(flat.float())
@@ -108,7 +112,12 @@ def _all_reduce_worker(rank: int, world_size: int, rendezvous: str) -> None:
 
 
 @pytest.mark.parametrize("world_size", [2, 4])
-def test_all_reduce_is_bitwise_equal_across_ranks(tmp_path, world_size):
+@pytest.mark.parametrize("bits", [8, 6])
+def test_all_reduce_is_bitwise_equal_across_ranks(
+    tmp_path, monkeypatch, world_size, bits
+):
+    # The ranks' processes read it when they create the communicator.
+    monkeypatch.setenv("VLLM_SM70_HMX8_CE_BITS", str(bits))
     if (
         torch.accelerator.device_count() < world_size
         or torch.cuda.get_device_capability() != (7, 0)

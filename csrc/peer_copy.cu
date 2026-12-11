@@ -66,6 +66,8 @@ struct Group {
   // H-MX8 packets: 8 bits per element of the block-64 Walsh-Hadamard
   // transform and one float16 scale per block. Negative: never.
   int64_t hmx8_min_bytes;
+  // Bits per element of those packets: 8, or 6 (H-MX6).
+  int hmx8_bits;
   const std::vector<torch::Tensor>& staging;
   // world - 2 copy streams of this rank (cudaStream_t), for reading the
   // peers at the same time, or none. They only ever wait for the caller's
@@ -435,7 +437,8 @@ void check_out(const torch::Tensor& input, const torch::Tensor& out,
 // The rounds are those of the pairwise collectives, and so is the rule that
 // no kernel waits for a peer: a rank packs into its own slot, the ranks meet
 // on the CPU, and each then copies its peer's packet to local memory before a
-// kernel unpacks it. A packet is 66 bytes per 128 bytes of float16.
+// kernel unpacks it. A packet is 66 bytes per 128 bytes of float16, or 50
+// with 6 bits per element (Group::hmx8_bits).
 //
 // A reduce-scatter result is written from float32 partial sums, so it is
 // rounded once. An all-gather writes this rank's own rows from the packet it
@@ -445,13 +448,19 @@ using Half = __half;
 
 constexpr int64_t kBlock = hmx8::kBlockElems;
 
-int64_t packet_bytes(int64_t blocks) {
-  return static_cast<int64_t>(hmx8::packet_bytes(static_cast<size_t>(blocks)));
+// Bytes of one block's elements in a packet; its scale adds two.
+int64_t block_q_bytes(const Group& g) {
+  return static_cast<int64_t>(hmx8::packet_q_bytes(g.hmx8_bits));
+}
+
+int64_t packet_bytes(const Group& g, int64_t blocks) {
+  return static_cast<int64_t>(
+      hmx8::packet_bytes(static_cast<size_t>(blocks), g.hmx8_bits));
 }
 
 // Blocks of one row that a round carries when it carries `rows` rows.
 int64_t hmx8_piece_blocks(const Group& g, int64_t rows) {
-  return (g.capacity / rows - 256) / 66;
+  return (g.capacity / rows - 256) / (block_q_bytes(g) + 2);
 }
 
 // Whether `rows` (the per-rank rows, `row_numel` elements each, read from
@@ -482,9 +491,9 @@ struct Packet {
   Half* s;
 };
 
-Packet packet_at(char* base, int64_t blocks) {
+Packet packet_at(const Group& g, char* base, int64_t blocks) {
   return {reinterpret_cast<int8_t*>(base),
-          reinterpret_cast<Half*>(base + blocks * kBlock)};
+          reinterpret_cast<Half*>(base + blocks * block_q_bytes(g))};
 }
 
 char* staging_at(const Group& g, int64_t rank, int64_t offset) {
@@ -497,10 +506,12 @@ void copy_bytes(cudaStream_t stream, char* dst, const char* src,
                                  cudaMemcpyDeviceToDevice, stream));
 }
 
-void hmx8_decode(cudaStream_t stream, char* packet, Half* dst, int64_t blocks) {
-  const Packet p = packet_at(packet, blocks);
+void hmx8_decode(const Group& g, cudaStream_t stream, char* packet, Half* dst,
+                 int64_t blocks) {
+  const Packet p = packet_at(g, packet, blocks);
   hmx8::hmx8_decode_kernel<<<hmx8_grid(blocks), hmx8::kThreadsPerCta, 0,
-                             stream>>>(p.q, p.s, dst, static_cast<int>(blocks));
+                             stream>>>(p.q, p.s, dst, static_cast<int>(blocks),
+                                       g.hmx8_bits);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -523,7 +534,8 @@ void reduce_scatter_hmx8(const Group& g, const torch::Tensor& parts,
     return src + rank * row_numel + block * kBlock;
   };
   const auto bytes = parts.options().dtype(at::kByte);
-  torch::Tensor received = at::empty({packet_bytes(step * world / 2)}, bytes);
+  torch::Tensor received =
+      at::empty({packet_bytes(g, step * world / 2)}, bytes);
   char* recv = static_cast<char*>(received.data_ptr());
   torch::Tensor partial;
   if (world == 4) {
@@ -536,50 +548,52 @@ void reduce_scatter_hmx8(const Group& g, const torch::Tensor& parts,
     if (world == 2) {
       const int64_t peer = g.rank ^ 1;
       const Round round = begin_round(g);
-      const Packet send = packet_at(staging_at(g, g.rank, round.offset), n);
+      const Packet send = packet_at(g, staging_at(g, g.rank, round.offset), n);
       hmx8::hmx8_encode_kernel<<<grid, hmx8::kThreadsPerCta, 0, stream>>>(
-          row(peer, block), send.q, send.s, blocks);
+          row(peer, block), send.q, send.s, blocks, g.hmx8_bits);
       C10_CUDA_KERNEL_LAUNCH_CHECK();
       finish_round(g, round);
       copy_bytes(stream, recv, staging_at(g, peer, round.offset),
-                 packet_bytes(n));
-      const Packet theirs = packet_at(recv, n);
+                 packet_bytes(g, n));
+      const Packet theirs = packet_at(g, recv, n);
       hmx8::hmx8_scatter_tp2_kernel<<<grid, hmx8::kThreadsPerCta, 0, stream>>>(
-          row(g.rank, block), theirs.q, theirs.s, dst + block * kBlock, blocks);
+          row(g.rank, block), theirs.q, theirs.s, dst + block * kBlock, blocks,
+          g.hmx8_bits);
       C10_CUDA_KERNEL_LAUNCH_CHECK();
       continue;
     }
     const int64_t near = g.rank ^ 1, far = g.rank ^ 2, diagonal = g.rank ^ 3;
     // Round 1: [the row of `near` | the row of `diagonal`] to `near`.
     const Round first = begin_round(g);
-    Packet send = packet_at(staging_at(g, g.rank, first.offset), 2 * n);
+    Packet send = packet_at(g, staging_at(g, g.rank, first.offset), 2 * n);
     hmx8::hmx8_encode_kernel<<<grid, hmx8::kThreadsPerCta, 0, stream>>>(
-        row(near, block), send.q, send.s, blocks);
+        row(near, block), send.q, send.s, blocks, g.hmx8_bits);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     hmx8::hmx8_encode_kernel<<<grid, hmx8::kThreadsPerCta, 0, stream>>>(
-        row(diagonal, block), send.q + n * kBlock, send.s + n, blocks);
+        row(diagonal, block), send.q + n * block_q_bytes(g), send.s + n, blocks,
+        g.hmx8_bits);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     finish_round(g, first);
     copy_bytes(stream, recv, staging_at(g, near, first.offset),
-               packet_bytes(2 * n));
+               packet_bytes(g, 2 * n));
     // Round 2: the row of `far`, summed over this rank and `near`, to `far`.
     // This rank's own row stays here in float32.
     const Round second = begin_round(g);
-    Packet theirs = packet_at(recv, 2 * n);
-    send = packet_at(staging_at(g, g.rank, second.offset), n);
+    Packet theirs = packet_at(g, recv, 2 * n);
+    send = packet_at(g, staging_at(g, g.rank, second.offset), n);
     hmx8::hmx8_scatter_pix_tp4_kernel<<<hmx8_grid(2 * n), hmx8::kThreadsPerCta,
                                         0, stream>>>(
         row(g.rank, block), row(far, block), theirs.q, theirs.s,
-        partial.data_ptr<float>(), send.q, send.s, blocks);
+        partial.data_ptr<float>(), send.q, send.s, blocks, g.hmx8_bits);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     finish_round(g, second);
     copy_bytes(stream, recv, staging_at(g, far, second.offset),
-               packet_bytes(n));
-    theirs = packet_at(recv, n);
+               packet_bytes(g, n));
+    theirs = packet_at(g, recv, n);
     hmx8::hmx8_scatter_final_tp4_kernel<<<grid, hmx8::kThreadsPerCta, 0,
                                           stream>>>(
         partial.data_ptr<float>(), theirs.q, theirs.s, dst + block * kBlock,
-        blocks);
+        blocks, g.hmx8_bits);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
 }
@@ -603,24 +617,24 @@ void gather_hmx8(const Group& g, const torch::Tensor& input,
   auto row = [&](int64_t rank, int64_t block) {
     return dst + rank * row_numel + block * kBlock;
   };
-  torch::Tensor received = at::empty({world / 2 * packet_bytes(step)},
+  torch::Tensor received = at::empty({world / 2 * packet_bytes(g, step)},
                                      input.options().dtype(at::kByte));
   char* recv = static_cast<char*>(received.data_ptr());
   for (int64_t block = 0; block < row_blocks; block += step) {
     const int64_t n = std::min(step, row_blocks - block);
-    const int64_t nbytes = packet_bytes(n);
+    const int64_t nbytes = packet_bytes(g, n);
     const Round first = begin_round(g);
     char* mine = staging_at(g, g.rank, first.offset);
-    const Packet send = packet_at(mine, n);
+    const Packet send = packet_at(g, mine, n);
     hmx8::hmx8_encode_local_kernel<<<hmx8_grid(n), hmx8::kThreadsPerCta, 0,
-                                     stream>>>(src + block * kBlock, send.q,
-                                               send.s, row(g.rank, block),
-                                               static_cast<int>(n));
+                                     stream>>>(
+        src + block * kBlock, send.q, send.s, row(g.rank, block),
+        static_cast<int>(n), g.hmx8_bits);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     finish_round(g, first);
     if (world == 2) {
       copy_bytes(stream, recv, staging_at(g, g.rank ^ 1, first.offset), nbytes);
-      hmx8_decode(stream, recv, row(g.rank ^ 1, block), n);
+      hmx8_decode(g, stream, recv, row(g.rank ^ 1, block), n);
       continue;
     }
     const int64_t near = g.rank ^ 1, far = g.rank ^ 2;
@@ -630,11 +644,11 @@ void gather_hmx8(const Group& g, const torch::Tensor& input,
     char* from_far = both + (far > g.rank ? nbytes : 0);
     copy_bytes(stream, both + (far > g.rank ? 0 : nbytes), mine, nbytes);
     copy_bytes(stream, from_far, staging_at(g, far, first.offset), nbytes);
-    hmx8_decode(stream, from_far, row(far, block), n);
+    hmx8_decode(g, stream, from_far, row(far, block), n);
     finish_round(g, second);
     copy_bytes(stream, recv, staging_at(g, near, second.offset), 2 * nbytes);
-    hmx8_decode(stream, recv, row(near & 1, block), n);
-    hmx8_decode(stream, recv + nbytes, row(near | 2, block), n);
+    hmx8_decode(g, stream, recv, row(near & 1, block), n);
+    hmx8_decode(g, stream, recv + nbytes, row(near | 2, block), n);
   }
 }
 
@@ -676,7 +690,7 @@ torch::Tensor all_reduce(int64_t header, int64_t rank, double timeout_s,
                          int64_t capacity, int64_t one_step_bytes,
                          int64_t pairwise_min_bytes,
                          int64_t concurrent_min_bytes, int64_t hmx8_min_bytes,
-                         std::vector<torch::Tensor> staging,
+                         int64_t hmx8_bits, std::vector<torch::Tensor> staging,
                          std::vector<int64_t> side_streams,
                          torch::Tensor input) {
   const Group g{reinterpret_cast<char*>(header),
@@ -687,6 +701,7 @@ torch::Tensor all_reduce(int64_t header, int64_t rank, double timeout_s,
                 pairwise_min_bytes,
                 concurrent_min_bytes,
                 hmx8_min_bytes,
+                static_cast<int>(hmx8_bits),
                 staging,
                 side_streams};
   const CallTimer timer{g.stats()};
@@ -698,7 +713,8 @@ torch::Tensor all_reduce(int64_t header, int64_t rank, double timeout_s,
 void all_reduce_out(int64_t header, int64_t rank, double timeout_s,
                     int64_t capacity, int64_t one_step_bytes,
                     int64_t pairwise_min_bytes, int64_t concurrent_min_bytes,
-                    int64_t hmx8_min_bytes, std::vector<torch::Tensor> staging,
+                    int64_t hmx8_min_bytes, int64_t hmx8_bits,
+                    std::vector<torch::Tensor> staging,
                     std::vector<int64_t> side_streams, torch::Tensor input,
                     torch::Tensor out) {
   check_out(input, out, input.numel());
@@ -710,6 +726,7 @@ void all_reduce_out(int64_t header, int64_t rank, double timeout_s,
                 pairwise_min_bytes,
                 concurrent_min_bytes,
                 hmx8_min_bytes,
+                static_cast<int>(hmx8_bits),
                 staging,
                 side_streams};
   const CallTimer timer{g.stats()};
@@ -770,7 +787,7 @@ void gather_rows(const Group& g, const torch::Tensor& input,
 torch::Tensor all_gather(int64_t header, int64_t rank, double timeout_s,
                          int64_t capacity, int64_t pairwise_min_bytes,
                          int64_t concurrent_min_bytes, int64_t hmx8_min_bytes,
-                         std::vector<torch::Tensor> staging,
+                         int64_t hmx8_bits, std::vector<torch::Tensor> staging,
                          std::vector<int64_t> side_streams, torch::Tensor input,
                          int64_t dim) {
   const Group g{reinterpret_cast<char*>(header),
@@ -781,6 +798,7 @@ torch::Tensor all_gather(int64_t header, int64_t rank, double timeout_s,
                 pairwise_min_bytes,
                 concurrent_min_bytes,
                 hmx8_min_bytes,
+                static_cast<int>(hmx8_bits),
                 staging,
                 side_streams};
   const CallTimer timer{g.stats()};
@@ -799,7 +817,7 @@ torch::Tensor all_gather(int64_t header, int64_t rank, double timeout_s,
 void all_gather_out(int64_t header, int64_t rank, double timeout_s,
                     int64_t capacity, int64_t pairwise_min_bytes,
                     int64_t concurrent_min_bytes, int64_t hmx8_min_bytes,
-                    std::vector<torch::Tensor> staging,
+                    int64_t hmx8_bits, std::vector<torch::Tensor> staging,
                     std::vector<int64_t> side_streams, torch::Tensor input,
                     torch::Tensor out) {
   const Group g{reinterpret_cast<char*>(header),
@@ -810,6 +828,7 @@ void all_gather_out(int64_t header, int64_t rank, double timeout_s,
                 pairwise_min_bytes,
                 concurrent_min_bytes,
                 hmx8_min_bytes,
+                static_cast<int>(hmx8_bits),
                 staging,
                 side_streams};
   const CallTimer timer{g.stats()};
@@ -832,6 +851,7 @@ void all_to_all(int64_t header, int64_t rank, double timeout_s,
                 -1,
                 concurrent_min_bytes,
                 -1,
+                8,
                 staging,
                 side_streams};
   const CallTimer timer{g.stats()};
@@ -921,7 +941,7 @@ void reduce_scatter_rows(const Group& g, const torch::Tensor& parts,
 torch::Tensor reduce_scatter(int64_t header, int64_t rank, double timeout_s,
                              int64_t capacity, int64_t pairwise_min_bytes,
                              int64_t concurrent_min_bytes,
-                             int64_t hmx8_min_bytes,
+                             int64_t hmx8_min_bytes, int64_t hmx8_bits,
                              std::vector<torch::Tensor> staging,
                              std::vector<int64_t> side_streams,
                              torch::Tensor input, int64_t dim) {
@@ -933,6 +953,7 @@ torch::Tensor reduce_scatter(int64_t header, int64_t rank, double timeout_s,
                 pairwise_min_bytes,
                 concurrent_min_bytes,
                 hmx8_min_bytes,
+                static_cast<int>(hmx8_bits),
                 staging,
                 side_streams};
   const CallTimer timer{g.stats()};
@@ -952,7 +973,7 @@ torch::Tensor reduce_scatter(int64_t header, int64_t rank, double timeout_s,
 void reduce_scatter_out(int64_t header, int64_t rank, double timeout_s,
                         int64_t capacity, int64_t pairwise_min_bytes,
                         int64_t concurrent_min_bytes, int64_t hmx8_min_bytes,
-                        std::vector<torch::Tensor> staging,
+                        int64_t hmx8_bits, std::vector<torch::Tensor> staging,
                         std::vector<int64_t> side_streams, torch::Tensor input,
                         torch::Tensor out, std::optional<torch::Tensor> work) {
   const Group g{reinterpret_cast<char*>(header),
@@ -963,6 +984,7 @@ void reduce_scatter_out(int64_t header, int64_t rank, double timeout_s,
                 pairwise_min_bytes,
                 concurrent_min_bytes,
                 hmx8_min_bytes,
+                static_cast<int>(hmx8_bits),
                 staging,
                 side_streams};
   const CallTimer timer{g.stats()};
@@ -993,25 +1015,29 @@ TORCH_LIBRARY_FRAGMENT(_C, m) {
   m.def(
       "peer_copy_all_reduce(int header, int rank, float timeout_s, "
       "int capacity, int one_step_bytes, int pairwise_min_bytes, "
-      "int concurrent_min_bytes, int hmx8_min_bytes, Tensor[] staging, "
+      "int concurrent_min_bytes, int hmx8_min_bytes, int hmx8_bits, Tensor[] "
+      "staging, "
       "int[] side_streams, Tensor input) -> Tensor",
       &all_reduce);
   m.def(
       "peer_copy_all_reduce_out(int header, int rank, float timeout_s, "
       "int capacity, int one_step_bytes, int pairwise_min_bytes, "
-      "int concurrent_min_bytes, int hmx8_min_bytes, Tensor[] staging, "
+      "int concurrent_min_bytes, int hmx8_min_bytes, int hmx8_bits, Tensor[] "
+      "staging, "
       "int[] side_streams, Tensor input, Tensor(a!) out) -> ()",
       &all_reduce_out);
   m.def(
       "peer_copy_all_gather(int header, int rank, float timeout_s, "
       "int capacity, int pairwise_min_bytes, int concurrent_min_bytes, "
-      "int hmx8_min_bytes, Tensor[] staging, int[] side_streams, Tensor input, "
+      "int hmx8_min_bytes, int hmx8_bits, Tensor[] staging, int[] "
+      "side_streams, Tensor input, "
       "int dim) -> Tensor",
       &all_gather);
   m.def(
       "peer_copy_all_gather_out(int header, int rank, float timeout_s, "
       "int capacity, int pairwise_min_bytes, int concurrent_min_bytes, "
-      "int hmx8_min_bytes, Tensor[] staging, int[] side_streams, Tensor input, "
+      "int hmx8_min_bytes, int hmx8_bits, Tensor[] staging, int[] "
+      "side_streams, Tensor input, "
       "Tensor(a!) out) -> ()",
       &all_gather_out);
   m.def(
@@ -1022,13 +1048,15 @@ TORCH_LIBRARY_FRAGMENT(_C, m) {
   m.def(
       "peer_copy_reduce_scatter(int header, int rank, float timeout_s, "
       "int capacity, int pairwise_min_bytes, int concurrent_min_bytes, "
-      "int hmx8_min_bytes, Tensor[] staging, int[] side_streams, Tensor input, "
+      "int hmx8_min_bytes, int hmx8_bits, Tensor[] staging, int[] "
+      "side_streams, Tensor input, "
       "int dim) -> Tensor",
       &reduce_scatter);
   m.def(
       "peer_copy_reduce_scatter_out(int header, int rank, float timeout_s, "
       "int capacity, int pairwise_min_bytes, int concurrent_min_bytes, "
-      "int hmx8_min_bytes, Tensor[] staging, int[] side_streams, Tensor input, "
+      "int hmx8_min_bytes, int hmx8_bits, Tensor[] staging, int[] "
+      "side_streams, Tensor input, "
       "Tensor(a!) out, Tensor(b!)? work=None) -> ()",
       &reduce_scatter_out);
   m.def("peer_copy_close(int header, int rank) -> ()", &close_group);

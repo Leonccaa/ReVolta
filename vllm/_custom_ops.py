@@ -3445,8 +3445,12 @@ def sm70_hmx8_ce_buffer_size() -> int:
     return _custom_ar_owner_namespace().sm70_hmx8_ce_buffer_size()
 
 
-def init_sm70_hmx8_ce(ipc_ptrs: list[int], rank: int, pix_order: list[int]) -> int:
-    return _custom_ar_owner_namespace().init_sm70_hmx8_ce(ipc_ptrs, rank, pix_order)
+def init_sm70_hmx8_ce(
+    ipc_ptrs: list[int], rank: int, pix_order: list[int], bits: int
+) -> int:
+    return _custom_ar_owner_namespace().init_sm70_hmx8_ce(
+        ipc_ptrs, rank, pix_order, bits
+    )
 
 
 def sm70_hmx8_ce_all_reduce(handle: int, inp: torch.Tensor, out: torch.Tensor) -> None:

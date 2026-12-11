@@ -2307,7 +2307,7 @@ def _stub_peer_copy_queries(
     monkeypatch.setattr(
         prefill, "_default_concurrent_min_kib", lambda nvlink: concurrent
     )
-    monkeypatch.setattr(prefill, "_hmx8_min_bytes", lambda: hmx8)
+    monkeypatch.setattr(prefill, "_hmx8_packets", lambda: hmx8)
 
 
 @pytest.mark.parametrize(
@@ -2361,10 +2361,20 @@ def test_pairwise_default_follows_the_interconnect(
     "hmx8,flag,expected",
     [
         # The main path's H-MX8-CE is on (PCIe only): its threshold.
-        (SimpleNamespace(disabled=False, min_bytes=512 << 10), "1", 512 << 10),
-        (SimpleNamespace(disabled=False, min_bytes=512 << 10), "0", None),
+        (
+            SimpleNamespace(disabled=False, min_bytes=512 << 10, bits=8),
+            "1",
+            (512 << 10, 8),
+        ),
+        # Its bit width too: the lane never reads the variable itself.
+        (
+            SimpleNamespace(disabled=False, min_bytes=512 << 10, bits=6),
+            "1",
+            (512 << 10, 6),
+        ),
+        (SimpleNamespace(disabled=False, min_bytes=512 << 10, bits=8), "0", None),
         # Off there, or a communicator without it: exact collectives.
-        (SimpleNamespace(disabled=True, min_bytes=512 << 10), "1", None),
+        (SimpleNamespace(disabled=True, min_bytes=512 << 10, bits=8), "1", None),
         (None, "1", None),
     ],
 )
@@ -2375,9 +2385,9 @@ def test_lane_hmx8_follows_the_main_path(monkeypatch, hmx8, flag, expected):
     tp = SimpleNamespace(device_communicator=SimpleNamespace(sm70_hmx8_ce=hmx8))
     monkeypatch.setattr(parallel_state, "get_tp_group", lambda: tp)
     monkeypatch.setenv("VLLM_SM70_HMX8_CE_LANE", flag)
-    assert prefill._hmx8_min_bytes() == expected
+    assert prefill._hmx8_packets() == expected
     del tp.device_communicator.sm70_hmx8_ce
-    assert prefill._hmx8_min_bytes() is None
+    assert prefill._hmx8_packets() is None
 
 
 def _peer_access_world(monkeypatch, ca_comm, probe, rank, peer_answers, nvlink=False):
@@ -2570,7 +2580,9 @@ def test_lane_sets_switch_interval_and_one_step(monkeypatch):
     monkeypatch.setattr(sys, "setswitchinterval", intervals.append)
     _stub_partitions(monkeypatch, [])
     main, vllm_config, _ = _declared_main(monkeypatch, lambda flag, config: flag)
-    _stub_peer_copy_queries(monkeypatch, pairwise=1024, concurrent=2048, hmx8=512 << 10)
+    _stub_peer_copy_queries(
+        monkeypatch, pairwise=1024, concurrent=2048, hmx8=(512 << 10, 6)
+    )
     config = vllm_config.prefill_lane_config
     config.comm_backend = "peer_copy"
     config.peer_copy_one_step_kib = 16 << 10
@@ -2586,6 +2598,7 @@ def test_lane_sets_switch_interval_and_one_step(monkeypatch):
     assert calls[0]["concurrent_min_bytes"] == 2 << 20
     # H-MX8 packets, where the main path has them, go with the pairwise rounds.
     assert calls[0]["hmx8_min_bytes"] == 512 << 10
+    assert calls[0]["hmx8_bits"] == 6
     # An explicit 0 turns it off; None takes the interconnect's default.
     config.peer_copy_pairwise_min_kib = 0
     with pytest.raises(Stop):

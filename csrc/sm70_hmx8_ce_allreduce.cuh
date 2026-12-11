@@ -32,8 +32,15 @@ constexpr size_t align256(size_t n) { return (n + 255u) & ~size_t(255u); }
 //   [0 .. N*64 - 1]           : int8_t q[N * 64]   (64B aligned)
 //   [N*64 .. N*64 + N*2 - 1]  : half   scales[N]   (64B aligned)
 // Total contiguous DMA bytes = align256(N * 66) -> 1.939x wire compression.
-constexpr size_t packet_bytes(size_t num_blocks) {
-  return num_blocks == 0 ? 0 : align256(num_blocks * 66u);
+//
+// With 6 bits per element (H-MX6, VLLM_SM70_HMX8_CE_BITS=6) q takes 48 bytes
+// per block, four element pairs fill three 16-bit words: 50 bytes per block,
+// 2.56x. The buffers below are sized for 8 bits and hold either.
+constexpr size_t packet_q_bytes(int bits) { return bits == 6 ? 48u : 64u; }
+
+constexpr size_t packet_bytes(size_t num_blocks, int bits = 8) {
+  return num_blocks == 0 ? 0
+                         : align256(num_blocks * (packet_q_bytes(bits) + 2u));
 }
 
 constexpr size_t kMaxHalfPacketBytes = packet_bytes(kMaxHalfBlocks);
@@ -86,16 +93,23 @@ __device__ __forceinline__ void wht64_warp(float& a, float& b, int lane) {
   b *= 0.125f;
 }
 
+// `bits` is 8 or 6, the same for every lane of the warp. With 6, lane l holds
+// 12 bits and lanes 4g .. 4g + 3 fill the 16-bit words 3g .. 3g + 2 of the
+// block.
 __device__ __forceinline__ void quantize_block64_warp(
     float a, float b, int lane, int blk, int8_t* __restrict__ dst_q,
-    half* __restrict__ dst_s, float& deq_a, float& deq_b) {
+    half* __restrict__ dst_s, float& deq_a, float& deq_b, int bits) {
   float amax = fmaxf(fabsf(a), fabsf(b));
 #pragma unroll
   for (int d = 16; d > 0; d >>= 1) {
     amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, d));
   }
 
-  half scale_h = __float2half_rn(amax * (1.0f / 127.0f));
+  const float qmax = (bits == 6) ? 31.0f : 127.0f;
+  // The reciprocal is a constant per bit width, so the 8-bit scale rounds
+  // exactly as it did before the 6-bit mode existed.
+  const float inv_qmax = (bits == 6) ? (1.0f / 31.0f) : (1.0f / 127.0f);
+  half scale_h = __float2half_rn(amax * inv_qmax);
   float scale_f = __half2float(scale_h);
   if (amax > 0.0f && scale_f == 0.0f) {
     // Guard tiny subnormal blocks against scale underflow to 0.
@@ -104,13 +118,29 @@ __device__ __forceinline__ void quantize_block64_warp(
   }
   const float inv_s = (scale_f > 0.0f) ? (1.0f / scale_f) : 0.0f;
 
-  const int qa = __float2int_rn(fmaxf(-127.0f, fminf(127.0f, a * inv_s)));
-  const int qb = __float2int_rn(fmaxf(-127.0f, fminf(127.0f, b * inv_s)));
+  const int qa = __float2int_rn(fmaxf(-qmax, fminf(qmax, a * inv_s)));
+  const int qb = __float2int_rn(fmaxf(-qmax, fminf(qmax, b * inv_s)));
 
-  const uint16_t packed =
-      static_cast<uint16_t>(static_cast<uint8_t>(qa)) |
-      (static_cast<uint16_t>(static_cast<uint8_t>(qb)) << 8);
-  reinterpret_cast<uint16_t*>(dst_q)[blk * 32 + lane] = packed;
+  if (bits == 6) {
+    const uint32_t mine = (static_cast<uint32_t>(qa) & 0x3fu) |
+                          ((static_cast<uint32_t>(qb) & 0x3fu) << 6);
+    const uint32_t next = __shfl_down_sync(0xffffffffu, mine, 1);
+    auto* words =
+        reinterpret_cast<uint16_t*>(dst_q) + blk * 24 + (lane >> 2) * 3;
+    const int j = lane & 3;
+    if (j == 0) {
+      words[0] = static_cast<uint16_t>(mine | ((next & 0xfu) << 12));
+    } else if (j == 1) {
+      words[1] = static_cast<uint16_t>((mine >> 4) | ((next & 0xffu) << 8));
+    } else if (j == 2) {
+      words[2] = static_cast<uint16_t>((mine >> 8) | (next << 4));
+    }
+  } else {
+    const uint16_t packed =
+        static_cast<uint16_t>(static_cast<uint8_t>(qa)) |
+        (static_cast<uint16_t>(static_cast<uint8_t>(qb)) << 8);
+    reinterpret_cast<uint16_t*>(dst_q)[blk * 32 + lane] = packed;
+  }
   if (lane == 0) {
     dst_s[blk] = scale_h;
   }
@@ -120,11 +150,31 @@ __device__ __forceinline__ void quantize_block64_warp(
 
 __device__ __forceinline__ void dequantize_block64_warp(
     const int8_t* __restrict__ src_q, const half* __restrict__ src_s, int lane,
-    int blk, float& a, float& b) {
-  const uint16_t packed =
-      reinterpret_cast<const uint16_t*>(src_q)[blk * 32 + lane];
-  const int8_t qa = static_cast<int8_t>(packed & 0xffu);
-  const int8_t qb = static_cast<int8_t>(packed >> 8);
+    int blk, float& a, float& b, int bits) {
+  int qa, qb;
+  if (bits == 6) {
+    const auto* words =
+        reinterpret_cast<const uint16_t*>(src_q) + blk * 24 + (lane >> 2) * 3;
+    const int j = lane & 3;
+    uint32_t mine;
+    if (j == 0) {
+      mine = words[0] & 0xfffu;
+    } else if (j == 1) {
+      mine = (words[0] >> 12) | ((words[1] & 0xffu) << 4);
+    } else if (j == 2) {
+      mine = (words[1] >> 8) | ((words[2] & 0xfu) << 8);
+    } else {
+      mine = words[2] >> 4;
+    }
+    // Sign-extend the two 6-bit values.
+    qa = static_cast<int>(mine << 26) >> 26;
+    qb = static_cast<int>(mine << 20) >> 26;
+  } else {
+    const uint16_t packed =
+        reinterpret_cast<const uint16_t*>(src_q)[blk * 32 + lane];
+    qa = static_cast<int8_t>(packed & 0xffu);
+    qb = static_cast<int8_t>(packed >> 8);
+  }
   const float scale_f = __half2float(src_s[blk]);
   a = static_cast<float>(qa) * scale_f;
   b = static_cast<float>(qb) * scale_f;
@@ -169,7 +219,7 @@ static __global__ void __launch_bounds__(32, 1)
 // Forward WHT64 + MXINT8 encode: FP16 -> packed (int8[N*64] || half[N]).
 static __global__ void __launch_bounds__(kThreadsPerCta)
     hmx8_encode_kernel(const half* __restrict__ src, int8_t* __restrict__ dst_q,
-                       half* __restrict__ dst_s, int num_blocks) {
+                       half* __restrict__ dst_s, int num_blocks, int bits) {
   const int warp_id = (blockIdx.x * kWarpsPerCta) + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
   const int stride = gridDim.x * kWarpsPerCta;
@@ -181,7 +231,7 @@ static __global__ void __launch_bounds__(kThreadsPerCta)
     float b = __half2float(v.y);
     wht64_warp(a, b, lane);
     float da, db;
-    quantize_block64_warp(a, b, lane, blk, dst_q, dst_s, da, db);
+    quantize_block64_warp(a, b, lane, blk, dst_q, dst_s, da, db, bits);
   }
 }
 
@@ -189,7 +239,7 @@ static __global__ void __launch_bounds__(kThreadsPerCta)
 static __global__ void __launch_bounds__(kThreadsPerCta)
     hmx8_decode_kernel(const int8_t* __restrict__ src_q,
                        const half* __restrict__ src_s, half* __restrict__ dst,
-                       int num_blocks) {
+                       int num_blocks, int bits) {
   const int warp_id = (blockIdx.x * kWarpsPerCta) + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
   const int stride = gridDim.x * kWarpsPerCta;
@@ -197,7 +247,7 @@ static __global__ void __launch_bounds__(kThreadsPerCta)
 
   for (int blk = warp_id; blk < num_blocks; blk += stride) {
     float a, b;
-    dequantize_block64_warp(src_q, src_s, lane, blk, a, b);
+    dequantize_block64_warp(src_q, src_s, lane, blk, a, b, bits);
     wht64_warp(a, b, lane);
     dst2[blk * 32 + lane] = __floats2half2_rn(a, b);
   }
@@ -213,7 +263,8 @@ static __global__ void __launch_bounds__(kThreadsPerCta)
                                  const half* __restrict__ peer_s,
                                  int8_t* __restrict__ send_q,
                                  half* __restrict__ send_s,
-                                 half* __restrict__ out_dst, int num_blocks) {
+                                 half* __restrict__ out_dst, int num_blocks,
+                                 int bits) {
   const int warp_id = (blockIdx.x * kWarpsPerCta) + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
   const int stride = gridDim.x * kWarpsPerCta;
@@ -227,10 +278,11 @@ static __global__ void __launch_bounds__(kThreadsPerCta)
     wht64_warp(la, lb, lane);
 
     float pa, pb;
-    dequantize_block64_warp(peer_q, peer_s, lane, blk, pa, pb);
+    dequantize_block64_warp(peer_q, peer_s, lane, blk, pa, pb, bits);
 
     float da, db;
-    quantize_block64_warp(la + pa, lb + pb, lane, blk, send_q, send_s, da, db);
+    quantize_block64_warp(la + pa, lb + pb, lane, blk, send_q, send_s, da, db,
+                          bits);
     wht64_warp(da, db, lane);
     dst2[blk * 32 + lane] = __floats2half2_rn(da, db);
   }
@@ -240,13 +292,11 @@ static __global__ void __launch_bounds__(kThreadsPerCta)
 // - Kept quarter stays in exact FP32 (Hadamard domain) in local_fp32_accum.
 // - Sent quarter is quantized directly into send_buf for Stage 2 PXB DMA.
 static __global__ void __launch_bounds__(kThreadsPerCta)
-    hmx8_reduce_pix_tp4_kernel(const half* __restrict__ local_src,
-                               const int8_t* __restrict__ peer_q,
-                               const half* __restrict__ peer_s,
-                               float* __restrict__ keep_fp32,
-                               int8_t* __restrict__ send_q,
-                               half* __restrict__ send_s, int split_blk,
-                               int total_half_blocks, bool keep_first) {
+    hmx8_reduce_pix_tp4_kernel(
+        const half* __restrict__ local_src, const int8_t* __restrict__ peer_q,
+        const half* __restrict__ peer_s, float* __restrict__ keep_fp32,
+        int8_t* __restrict__ send_q, half* __restrict__ send_s, int split_blk,
+        int total_half_blocks, bool keep_first, int bits) {
   const int warp_id = (blockIdx.x * kWarpsPerCta) + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
   const int stride = gridDim.x * kWarpsPerCta;
@@ -260,7 +310,7 @@ static __global__ void __launch_bounds__(kThreadsPerCta)
     wht64_warp(la, lb, lane);
 
     float pa, pb;
-    dequantize_block64_warp(peer_q, peer_s, lane, blk, pa, pb);
+    dequantize_block64_warp(peer_q, peer_s, lane, blk, pa, pb, bits);
     const float sa = la + pa;
     const float sb = lb + pb;
 
@@ -271,7 +321,7 @@ static __global__ void __launch_bounds__(kThreadsPerCta)
     } else {
       const int sblk = keep_first ? (blk - split_blk) : blk;
       float da, db;
-      quantize_block64_warp(sa, sb, lane, sblk, send_q, send_s, da, db);
+      quantize_block64_warp(sa, sb, lane, sblk, send_q, send_s, da, db, bits);
     }
   }
 }
@@ -286,7 +336,8 @@ static __global__ void __launch_bounds__(kThreadsPerCta)
                                  const half* __restrict__ peer_s,
                                  int8_t* __restrict__ send_q,
                                  half* __restrict__ send_s,
-                                 half* __restrict__ out_dst, int num_blocks) {
+                                 half* __restrict__ out_dst, int num_blocks,
+                                 int bits) {
   const int warp_id = (blockIdx.x * kWarpsPerCta) + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
   const int stride = gridDim.x * kWarpsPerCta;
@@ -296,11 +347,11 @@ static __global__ void __launch_bounds__(kThreadsPerCta)
   for (int blk = warp_id; blk < num_blocks; blk += stride) {
     const float2 lv = keep2[blk * 32 + lane];
     float pa, pb;
-    dequantize_block64_warp(peer_q, peer_s, lane, blk, pa, pb);
+    dequantize_block64_warp(peer_q, peer_s, lane, blk, pa, pb, bits);
 
     float da, db;
     quantize_block64_warp(lv.x + pa, lv.y + pb, lane, blk, send_q, send_s, da,
-                          db);
+                          db, bits);
     wht64_warp(da, db, lane);
     dst2[blk * 32 + lane] = __floats2half2_rn(da, db);
   }
@@ -319,7 +370,7 @@ static __global__ void __launch_bounds__(kThreadsPerCta)
     hmx8_encode_local_kernel(const half* __restrict__ src,
                              int8_t* __restrict__ dst_q,
                              half* __restrict__ dst_s, half* __restrict__ out,
-                             int num_blocks) {
+                             int num_blocks, int bits) {
   const int warp_id = (blockIdx.x * kWarpsPerCta) + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
   const int stride = gridDim.x * kWarpsPerCta;
@@ -332,7 +383,7 @@ static __global__ void __launch_bounds__(kThreadsPerCta)
     float b = __half2float(v.y);
     wht64_warp(a, b, lane);
     float da, db;
-    quantize_block64_warp(a, b, lane, blk, dst_q, dst_s, da, db);
+    quantize_block64_warp(a, b, lane, blk, dst_q, dst_s, da, db, bits);
     wht64_warp(da, db, lane);
     out2[blk * 32 + lane] = __floats2half2_rn(da, db);
   }
@@ -343,7 +394,8 @@ static __global__ void __launch_bounds__(kThreadsPerCta)
     hmx8_scatter_tp2_kernel(const half* __restrict__ local_src,
                             const int8_t* __restrict__ peer_q,
                             const half* __restrict__ peer_s,
-                            half* __restrict__ out_dst, int num_blocks) {
+                            half* __restrict__ out_dst, int num_blocks,
+                            int bits) {
   const int warp_id = (blockIdx.x * kWarpsPerCta) + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
   const int stride = gridDim.x * kWarpsPerCta;
@@ -356,7 +408,7 @@ static __global__ void __launch_bounds__(kThreadsPerCta)
     float lb = __half2float(v.y);
     wht64_warp(la, lb, lane);
     float pa, pb;
-    dequantize_block64_warp(peer_q, peer_s, lane, blk, pa, pb);
+    dequantize_block64_warp(peer_q, peer_s, lane, blk, pa, pb, bits);
     float sa = la + pa;
     float sb = lb + pb;
     wht64_warp(sa, sb, lane);
@@ -369,13 +421,11 @@ static __global__ void __launch_bounds__(kThreadsPerCta)
 // The first part is added to `src_keep` and kept in FP32; the second is added
 // to `src_fwd` and packed for the PXB peer.
 static __global__ void __launch_bounds__(kThreadsPerCta)
-    hmx8_scatter_pix_tp4_kernel(const half* __restrict__ src_keep,
-                                const half* __restrict__ src_fwd,
-                                const int8_t* __restrict__ peer_q,
-                                const half* __restrict__ peer_s,
-                                float* __restrict__ keep_fp32,
-                                int8_t* __restrict__ send_q,
-                                half* __restrict__ send_s, int num_blocks) {
+    hmx8_scatter_pix_tp4_kernel(
+        const half* __restrict__ src_keep, const half* __restrict__ src_fwd,
+        const int8_t* __restrict__ peer_q, const half* __restrict__ peer_s,
+        float* __restrict__ keep_fp32, int8_t* __restrict__ send_q,
+        half* __restrict__ send_s, int num_blocks, int bits) {
   const int warp_id = (blockIdx.x * kWarpsPerCta) + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
   const int stride = gridDim.x * kWarpsPerCta;
@@ -392,14 +442,14 @@ static __global__ void __launch_bounds__(kThreadsPerCta)
     wht64_warp(la, lb, lane);
 
     float pa, pb;
-    dequantize_block64_warp(peer_q, peer_s, lane, blk, pa, pb);
+    dequantize_block64_warp(peer_q, peer_s, lane, blk, pa, pb, bits);
     const float sa = la + pa;
     const float sb = lb + pb;
     if (keep) {
       keep2[lblk * 32 + lane] = make_float2(sa, sb);
     } else {
       float da, db;
-      quantize_block64_warp(sa, sb, lane, lblk, send_q, send_s, da, db);
+      quantize_block64_warp(sa, sb, lane, lblk, send_q, send_s, da, db, bits);
     }
   }
 }
@@ -409,7 +459,8 @@ static __global__ void __launch_bounds__(kThreadsPerCta)
     hmx8_scatter_final_tp4_kernel(const float* __restrict__ keep_fp32,
                                   const int8_t* __restrict__ peer_q,
                                   const half* __restrict__ peer_s,
-                                  half* __restrict__ out_dst, int num_blocks) {
+                                  half* __restrict__ out_dst, int num_blocks,
+                                  int bits) {
   const int warp_id = (blockIdx.x * kWarpsPerCta) + (threadIdx.x >> 5);
   const int lane = threadIdx.x & 31;
   const int stride = gridDim.x * kWarpsPerCta;
@@ -419,7 +470,7 @@ static __global__ void __launch_bounds__(kThreadsPerCta)
   for (int blk = warp_id; blk < num_blocks; blk += stride) {
     const float2 lv = keep2[blk * 32 + lane];
     float pa, pb;
-    dequantize_block64_warp(peer_q, peer_s, lane, blk, pa, pb);
+    dequantize_block64_warp(peer_q, peer_s, lane, blk, pa, pb, bits);
     float sa = lv.x + pa;
     float sb = lv.y + pb;
     wht64_warp(sa, sb, lane);
@@ -436,12 +487,15 @@ class Sm70Hmx8CeAllreduce {
   int pxb_peer_ = 0;
   int diag_peer_ = 0;  // the PIX peer's PXB peer (TP4)
   uint32_t seq_ = 0;
+  int bits_ = 8;  // per element of a packet: 8, or 6 (H-MX6)
   std::array<char*, 4> peer_bases_{};
   float* local_fp32_accum_ = nullptr;
 
   Sm70Hmx8CeAllreduce(const std::vector<void*>& ipc_ptrs, int rank,
-                      const std::vector<int>& pix_order)
-      : rank_(rank), world_size_(static_cast<int>(ipc_ptrs.size())) {
+                      const std::vector<int>& pix_order, int bits)
+      : rank_(rank),
+        world_size_(static_cast<int>(ipc_ptrs.size())),
+        bits_(bits) {
     // Sm70Hmx8CeCommunicator.maybe_create admits TP2 and TP4 only and passes
     // one mapped pointer per rank and a permutation of the ranks.
     for (int i = 0; i < world_size_; ++i) {
@@ -565,10 +619,10 @@ class Sm70Hmx8CeAllreduce {
            (epoch * 2 + sub) * kMaxQuarterPacketBytes;
   }
 
-  static inline void split_packet_ptrs(char* base, size_t num_blocks,
-                                       int8_t*& q_ptr, half*& s_ptr) {
+  inline void split_packet_ptrs(char* base, size_t num_blocks, int8_t*& q_ptr,
+                                half*& s_ptr) const {
     q_ptr = reinterpret_cast<int8_t*>(base);
-    s_ptr = reinterpret_cast<half*>(base + num_blocks * kBlockElems);
+    s_ptr = reinterpret_cast<half*>(base + num_blocks * packet_q_bytes(bits_));
   }
 
   void run_chunk_tp2(cudaStream_t stream, const half* inp, half* out,
@@ -592,9 +646,10 @@ class Sm70Hmx8CeAllreduce {
       split_packet_ptrs(send_buf(), h_len[send_h], sq, ss);
       hmx8_encode_kernel<<<grid_for_blocks(h_len[send_h]), kThreadsPerCta, 0,
                            stream>>>(inp + h_start[send_h] * kBlockElems, sq,
-                                     ss, static_cast<int>(h_len[send_h]));
+                                     ss, static_cast<int>(h_len[send_h]),
+                                     bits_);
       C10_CUDA_CHECK(cudaMemcpyAsync(rs_pix_buf(pix_peer_, epoch), send_buf(),
-                                     packet_bytes(h_len[send_h]),
+                                     packet_bytes(h_len[send_h], bits_),
                                      cudaMemcpyDeviceToDevice, stream));
     }
     hmx8_signal_kernel<<<1, 32, 0, stream>>>(
@@ -611,12 +666,13 @@ class Sm70Hmx8CeAllreduce {
       hmx8_reduce_tp2_final_kernel<<<grid_for_blocks(h_len[own_h]),
                                      kThreadsPerCta, 0, stream>>>(
           inp + h_start[own_h] * kBlockElems, pq, ps, sq, ss,
-          out + h_start[own_h] * kBlockElems, static_cast<int>(h_len[own_h]));
+          out + h_start[own_h] * kBlockElems, static_cast<int>(h_len[own_h]),
+          bits_);
 
       // Stage 2: PIX All-Gather
-      C10_CUDA_CHECK(cudaMemcpyAsync(ag_pix_buf(pix_peer_, epoch, 0),
-                                     send_buf(), packet_bytes(h_len[own_h]),
-                                     cudaMemcpyDeviceToDevice, stream));
+      C10_CUDA_CHECK(cudaMemcpyAsync(
+          ag_pix_buf(pix_peer_, epoch, 0), send_buf(),
+          packet_bytes(h_len[own_h], bits_), cudaMemcpyDeviceToDevice, stream));
     }
     hmx8_signal_kernel<<<1, 32, 0, stream>>>(
         flag_ptr(pix_peer_, epoch, kStageAgPix), seq);
@@ -630,7 +686,7 @@ class Sm70Hmx8CeAllreduce {
       hmx8_decode_kernel<<<grid_for_blocks(h_len[send_h]), kThreadsPerCta, 0,
                            stream>>>(pq, ps,
                                      out + h_start[send_h] * kBlockElems,
-                                     static_cast<int>(h_len[send_h]));
+                                     static_cast<int>(h_len[send_h]), bits_);
     }
   }
 
@@ -674,9 +730,10 @@ class Sm70Hmx8CeAllreduce {
       split_packet_ptrs(send_buf(), h_len[other_h], sq, ss);
       hmx8_encode_kernel<<<grid_for_blocks(h_len[other_h]), kThreadsPerCta, 0,
                            stream>>>(inp + h_start[other_h] * kBlockElems, sq,
-                                     ss, static_cast<int>(h_len[other_h]));
+                                     ss, static_cast<int>(h_len[other_h]),
+                                     bits_);
       C10_CUDA_CHECK(cudaMemcpyAsync(rs_pix_buf(pix_peer_, epoch), send_buf(),
-                                     packet_bytes(h_len[other_h]),
+                                     packet_bytes(h_len[other_h], bits_),
                                      cudaMemcpyDeviceToDevice, stream));
     }
     hmx8_signal_kernel<<<1, 32, 0, stream>>>(
@@ -691,13 +748,13 @@ class Sm70Hmx8CeAllreduce {
                                    kThreadsPerCta, 0, stream>>>(
           inp + h_start[own_h] * kBlockElems, pq, ps, local_fp32_accum_, sq, ss,
           static_cast<int>(q_len[q_first]), static_cast<int>(h_len[own_h]),
-          keep_first);
+          keep_first, bits_);
     }
 
     // Stage 2: PXB Reduce-Scatter (0.25M per GPU across inter-switch link)
     if (q_len[q_send] > 0) {
       C10_CUDA_CHECK(cudaMemcpyAsync(rs_pxb_buf(pxb_peer_, epoch), send_buf(),
-                                     packet_bytes(q_len[q_send]),
+                                     packet_bytes(q_len[q_send], bits_),
                                      cudaMemcpyDeviceToDevice, stream));
     }
     hmx8_signal_kernel<<<1, 32, 0, stream>>>(
@@ -711,13 +768,14 @@ class Sm70Hmx8CeAllreduce {
       hmx8_reduce_pxb_final_kernel<<<grid_for_blocks(q_len[q_keep]),
                                      kThreadsPerCta, 0, stream>>>(
           local_fp32_accum_, pq, ps, sq, ss,
-          out + q_start[q_keep] * kBlockElems, static_cast<int>(q_len[q_keep]));
+          out + q_start[q_keep] * kBlockElems, static_cast<int>(q_len[q_keep]),
+          bits_);
     }
 
     // Stage 3: PXB All-Gather (0.25M per GPU across inter-switch link)
     if (q_len[q_keep] > 0) {
       C10_CUDA_CHECK(cudaMemcpyAsync(ag_pxb_buf(pxb_peer_, epoch), send_buf(),
-                                     packet_bytes(q_len[q_keep]),
+                                     packet_bytes(q_len[q_keep], bits_),
                                      cudaMemcpyDeviceToDevice, stream));
     }
     hmx8_signal_kernel<<<1, 32, 0, stream>>>(
@@ -731,12 +789,13 @@ class Sm70Hmx8CeAllreduce {
 
     if (q_len[q_first] > 0) {
       C10_CUDA_CHECK(cudaMemcpyAsync(ag_pix_buf(pix_peer_, epoch, 0), src_first,
-                                     packet_bytes(q_len[q_first]),
+                                     packet_bytes(q_len[q_first], bits_),
                                      cudaMemcpyDeviceToDevice, stream));
     }
     if (q_len[q_second] > 0) {
       C10_CUDA_CHECK(cudaMemcpyAsync(ag_pix_buf(pix_peer_, epoch, 1),
-                                     src_second, packet_bytes(q_len[q_second]),
+                                     src_second,
+                                     packet_bytes(q_len[q_second], bits_),
                                      cudaMemcpyDeviceToDevice, stream));
     }
     hmx8_signal_kernel<<<1, 32, 0, stream>>>(
@@ -747,7 +806,7 @@ class Sm70Hmx8CeAllreduce {
       hmx8_decode_kernel<<<grid_for_blocks(q_len[q_send]), kThreadsPerCta, 0,
                            stream>>>(pq, ps,
                                      out + q_start[q_send] * kBlockElems,
-                                     static_cast<int>(q_len[q_send]));
+                                     static_cast<int>(q_len[q_send]), bits_);
     }
 
     hmx8_wait_kernel<<<1, 32, 0, stream>>>(flag_ptr(rank_, epoch, kStageAgPix),
@@ -759,7 +818,7 @@ class Sm70Hmx8CeAllreduce {
       hmx8_decode_kernel<<<grid_for_blocks(q_len[peer_q_first]), kThreadsPerCta,
                            0, stream>>>(
           pq, ps, out + q_start[peer_q_first] * kBlockElems,
-          static_cast<int>(q_len[peer_q_first]));
+          static_cast<int>(q_len[peer_q_first]), bits_);
     }
     if (q_len[peer_q_second] > 0) {
       split_packet_ptrs(ag_pix_buf(rank_, epoch, 1), q_len[peer_q_second], pq,
@@ -767,14 +826,14 @@ class Sm70Hmx8CeAllreduce {
       hmx8_decode_kernel<<<grid_for_blocks(q_len[peer_q_second]),
                            kThreadsPerCta, 0, stream>>>(
           pq, ps, out + q_start[peer_q_second] * kBlockElems,
-          static_cast<int>(q_len[peer_q_second]));
+          static_cast<int>(q_len[peer_q_second]), bits_);
     }
   }
 
   inline void encode(cudaStream_t stream, const half* src, int8_t* q, half* s,
                      size_t n) const {
     hmx8_encode_kernel<<<grid_for_blocks(n), kThreadsPerCta, 0, stream>>>(
-        src, q, s, static_cast<int>(n));
+        src, q, s, static_cast<int>(n), bits_);
   }
 
   inline void decode(cudaStream_t stream, char* packet, half* dst,
@@ -783,12 +842,12 @@ class Sm70Hmx8CeAllreduce {
     half* ps = nullptr;
     split_packet_ptrs(packet, n, pq, ps);
     hmx8_decode_kernel<<<grid_for_blocks(n), kThreadsPerCta, 0, stream>>>(
-        pq, ps, dst, static_cast<int>(n));
+        pq, ps, dst, static_cast<int>(n), bits_);
   }
 
   inline void copy_packet(cudaStream_t stream, char* dst, const char* src,
                           size_t n) const {
-    C10_CUDA_CHECK(cudaMemcpyAsync(dst, src, packet_bytes(n),
+    C10_CUDA_CHECK(cudaMemcpyAsync(dst, src, packet_bytes(n, bits_),
                                    cudaMemcpyDeviceToDevice, stream));
   }
 
@@ -812,7 +871,7 @@ class Sm70Hmx8CeAllreduce {
     half* ps = nullptr;
     split_packet_ptrs(rs_pix_buf(rank_, epoch), n, pq, ps);
     hmx8_scatter_tp2_kernel<<<grid_for_blocks(n), kThreadsPerCta, 0, stream>>>(
-        parts[rank_], pq, ps, out, static_cast<int>(n));
+        parts[rank_], pq, ps, out, static_cast<int>(n), bits_);
   }
 
   // Recursive halving, PIX first: only the already reduced quarter crosses
@@ -830,7 +889,8 @@ class Sm70Hmx8CeAllreduce {
     // Stage 1 (PIX): the parts of the PIX peer and of its PXB peer.
     split_packet_ptrs(send_buf(), 2 * n, sq, ss);
     encode(stream, parts[pix_peer_], sq, ss, n);
-    encode(stream, parts[diag_peer_], sq + n * kBlockElems, ss + n, n);
+    encode(stream, parts[diag_peer_], sq + n * packet_q_bytes(bits_), ss + n,
+           n);
     copy_packet(stream, rs_pix_buf(pix_peer_, epoch), send_buf(), 2 * n);
     hmx8_signal_kernel<<<1, 32, 0, stream>>>(
         flag_ptr(pix_peer_, epoch, kStageRsPix), seq);
@@ -842,7 +902,7 @@ class Sm70Hmx8CeAllreduce {
     hmx8_scatter_pix_tp4_kernel<<<grid_for_blocks(2 * n), kThreadsPerCta, 0,
                                   stream>>>(parts[rank_], parts[pxb_peer_], pq,
                                             ps, local_fp32_accum_, sq, ss,
-                                            static_cast<int>(n));
+                                            static_cast<int>(n), bits_);
 
     // Stage 2 (PXB): the PXB peer's part, summed over this PIX pair.
     copy_packet(stream, rs_pxb_buf(pxb_peer_, epoch), send_buf(), n);
@@ -854,7 +914,7 @@ class Sm70Hmx8CeAllreduce {
     split_packet_ptrs(rs_pxb_buf(rank_, epoch), n, pq, ps);
     hmx8_scatter_final_tp4_kernel<<<grid_for_blocks(n), kThreadsPerCta, 0,
                                     stream>>>(local_fp32_accum_, pq, ps, out,
-                                              static_cast<int>(n));
+                                              static_cast<int>(n), bits_);
   }
 
   void gather_chunk_tp2(cudaStream_t stream, const half* inp,
@@ -866,7 +926,7 @@ class Sm70Hmx8CeAllreduce {
     half* ss = nullptr;
     split_packet_ptrs(send_buf(), n, sq, ss);
     hmx8_encode_local_kernel<<<grid_for_blocks(n), kThreadsPerCta, 0, stream>>>(
-        inp, sq, ss, parts[rank_], static_cast<int>(n));
+        inp, sq, ss, parts[rank_], static_cast<int>(n), bits_);
     copy_packet(stream, ag_pix_buf(pix_peer_, epoch, 0), send_buf(), n);
     hmx8_signal_kernel<<<1, 32, 0, stream>>>(
         flag_ptr(pix_peer_, epoch, kStageAgPix), seq);
@@ -886,7 +946,7 @@ class Sm70Hmx8CeAllreduce {
     half* ss = nullptr;
     split_packet_ptrs(send_buf(), n, sq, ss);
     hmx8_encode_local_kernel<<<grid_for_blocks(n), kThreadsPerCta, 0, stream>>>(
-        inp, sq, ss, parts[rank_], static_cast<int>(n));
+        inp, sq, ss, parts[rank_], static_cast<int>(n), bits_);
 
     // Stage 1 (PXB)
     copy_packet(stream, ag_pxb_buf(pxb_peer_, epoch), send_buf(), n);

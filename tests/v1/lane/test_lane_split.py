@@ -151,6 +151,19 @@ def test_short_rest_takes_the_main_path():
     assert scheduler.lane.stats.main_path == {}
 
 
+def test_main_path_logs_first_admission_and_reason_changes(caplog_vllm):
+    lane = _scheduler().lane
+    request = _long()
+    for reason in ("hot region", "hot region", "shared prefix boundary"):
+        lane._main_path(request, reason)
+        lane.scheduled_on_main_path(request)
+    assert caplog_vllm.text.count("long prompt on the main path: hot region") == 1
+    assert (
+        caplog_vllm.text.count("long prompt on the main path: shared prefix boundary")
+        == 1
+    )
+
+
 def test_main_path_reason_counts_once_after_the_lane_jobs():
     """A request whose rest reaches a boundary too close for a job counts
     once, by that reason, when it takes the main path."""

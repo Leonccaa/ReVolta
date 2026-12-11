@@ -390,6 +390,7 @@ class ModelConfig:
     media_io_kwargs: InitVar[dict[str, dict[str, Any]] | None] = None
     mm_processor_kwargs: InitVar[dict[str, Any] | None] = None
     mm_processor_cache_gb: InitVar[float | None] = None
+    mm_max_new_images: InitVar[int | None] = None
     mm_processor_cache_type: InitVar[MMCacheType | None] = None
     mm_shm_cache_max_object_size_mb: InitVar[int | None] = None
     mm_encoder_only: InitVar[bool | None] = None
@@ -449,6 +450,7 @@ class ModelConfig:
             "media_io_kwargs",
             "mm_processor_kwargs",
             "mm_processor_cache_gb",
+            "mm_max_new_images",
             "mm_processor_cache_type",
             "mm_shm_cache_max_object_size_mb",
             "mm_encoder_tp_mode",
@@ -523,6 +525,7 @@ class ModelConfig:
         media_io_kwargs: dict[str, dict[str, Any]] | None,
         mm_processor_kwargs: dict[str, Any] | None,
         mm_processor_cache_gb: float | None,
+        mm_max_new_images: int | None,
         mm_processor_cache_type: MMCacheType | None,
         mm_shm_cache_max_object_size_mb: int | None,
         mm_encoder_only: bool | None,
@@ -756,6 +759,7 @@ class ModelConfig:
                 media_io_kwargs=media_io_kwargs,
                 mm_processor_kwargs=mm_processor_kwargs,
                 mm_processor_cache_gb=mm_processor_cache_gb,
+                mm_max_new_images=mm_max_new_images,
                 mm_processor_cache_type=mm_processor_cache_type,
                 mm_shm_cache_max_object_size_mb=mm_shm_cache_max_object_size_mb,
                 mm_encoder_only=mm_encoder_only,

@@ -351,6 +351,8 @@ class HYV4VLDummyInputsBuilder(BaseDummyInputsBuilder[HYV4VLProcessingInfo]):
 
 
 class HYV4VLMultiModalProcessor(BaseMultiModalProcessor[HYV4VLProcessingInfo]):
+    supports_image_batch_splitting = True
+
     def apply(self, inputs, timing_ctx):
         processor = self.info.get_hf_processor(**inputs.hf_processor_mm_kwargs)
         prompt = inputs.prompt

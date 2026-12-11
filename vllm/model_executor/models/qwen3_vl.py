@@ -1267,6 +1267,8 @@ class Qwen3VLDummyInputsBuilder(BaseDummyInputsBuilder[Qwen3VLProcessingInfo]):
 
 
 class Qwen3VLMultiModalProcessor(BaseMultiModalProcessor[Qwen3VLProcessingInfo]):
+    supports_image_batch_splitting = True
+
     def _apply_hf_processor_main(
         self,
         prompt: str | list[int],
